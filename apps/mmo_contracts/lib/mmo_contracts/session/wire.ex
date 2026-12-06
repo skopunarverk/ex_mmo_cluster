@@ -73,18 +73,27 @@ defmodule MmoContracts.Session.Wire do
     :crypto.hash(:sha256, ["voxim-profile-v2\n", encode_profile(profile), blocking_hash])
   end
 
-  defp write_fields(fields, value),
-    do: Enum.map(fields, fn {key, type} -> write(type, Map.fetch!(value, key)) end)
+  @doc "按字段定义表编码为二进制，供领域 codec 复用同一线布局（如 PropertyBatch 预编码与压缩尾段）。"
+  def encode_fields(fields, value), do: IO.iodata_to_binary(write_fields(fields, value))
 
-  defp read_fields(fields, bytes, module) do
+  @doc "按单个线类型解码一个字段，返回 `{值, 剩余字节}`。"
+  def decode_field(type, bytes), do: read(type, bytes)
+
+  @doc "按字段定义表解码并合并预设键值对后构造结构体，返回 `{struct, 剩余字节}`。"
+  def decode_fields(fields, bytes, module, extra \\ []) do
     {pairs, rest} =
       Enum.map_reduce(fields, bytes, fn {key, type}, input ->
         {value, tail} = read(type, input)
         {{key, value}, tail}
       end)
 
-    {struct!(module, pairs), rest}
+    {struct!(module, extra ++ pairs), rest}
   end
+
+  defp write_fields(fields, value),
+    do: Enum.map(fields, fn {key, type} -> write(type, Map.fetch!(value, key)) end)
+
+  defp read_fields(fields, bytes, module), do: decode_fields(fields, bytes, module)
 
   defp write(:u8, value), do: <<value::unsigned-big-8>>
   defp write(:u16, value), do: <<value::unsigned-big-16>>

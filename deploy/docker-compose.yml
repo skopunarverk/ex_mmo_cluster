@@ -65,9 +65,12 @@ services:
     volumes:
       - hindsight_data:/home/hindsight/.pg0
     # 用户 2026-11-20 定：青岚同机 app 4600m + Hindsight 2048m（M-3c 实跑同一限额，3 人峰值 1838 MiB）；不许换出。
-    # 内存守护只看 app 容器，Hindsight 靠这条硬限额。
+    # 2026-12-05 线上事故根因：无 CPU 限额时 Hindsight 的 ONNX/flashrank 可在 2 vCPU 主机吃满 170%+ CPU 饿死游戏服，
+    # 必须硬限 cpus=0.5 与低 cpu_shares，保证游戏主容器稳定获得绝大部分 CPU 时间片。
     mem_limit: 2048m
     memswap_limit: 2048m
+    cpus: 0.5
+    cpu_shares: 256
     # start-all.sh 收到 SIGTERM 后最多等 30 s 让 pg0 落盘（镜像 /app/start-all.sh 的 cleanup），这里留余量。
     stop_grace_period: 45s
 

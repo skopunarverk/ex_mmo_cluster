@@ -25,19 +25,19 @@ defmodule VoxelRegion.CanonicalFeed do
           end
         end)
 
-        loop(subscriber, world)
+        loop(subscriber, world, %{})
       end)
 
     pid
   end
 
-  defp loop(subscriber, world) do
+  defp loop(subscriber, world, chunk_cache) do
     receive do
-      {:snapshot, token, request, box, include_chunks, capacity} ->
+      {:snapshot, token, request, box, include_chunks, capacity, opts} ->
         started = System.monotonic_time(:microsecond)
 
-        case snapshot(world, token, box, include_chunks, capacity) do
-          {:ok, snapshot, payloads} ->
+        case snapshot(world, token, box, include_chunks, capacity, chunk_cache, opts) do
+          {:ok, snapshot, payloads, next_cache} ->
             send(subscriber, {:canonical_snapshot, request, snapshot})
             :ok = GenServer.call(world, {:window_finished, token, :ok, payloads}, 300_000)
 
@@ -46,7 +46,7 @@ defmodule VoxelRegion.CanonicalFeed do
                 "chunks=#{length(snapshot.chunks)} elapsed_us=#{System.monotonic_time(:microsecond) - started} pid=#{inspect(self())}"
             )
 
-            loop(subscriber, world)
+            loop(subscriber, world, next_cache)
 
           {:error, reason} = error ->
             Logger.error(
@@ -58,12 +58,12 @@ defmodule VoxelRegion.CanonicalFeed do
 
       {:canonical_delta, _} = delta ->
         send(subscriber, delta)
-        loop(subscriber, world)
+        loop(subscriber, world, chunk_cache)
     end
   end
 
-  defp snapshot(world, token, box, include_chunks, capacity) do
-    with {:ok, snapshot, payloads} <- assemble(world, token, box) do
+  defp snapshot(world, token, box, include_chunks, capacity, chunk_cache, opts) do
+    with {:ok, snapshot, payloads} <- assemble(world, token, box, opts) do
       # 组装输入（微格、epochs、目录等）不再被调用帧引用。先在发送进程释放它们，避免碰撞投影反复回收整份旧输入。
       # World 不执行这次回收；快照与已排队的增量仍由同一发送进程持有。
       started = System.monotonic_time(:microsecond)
@@ -75,23 +75,23 @@ defmodule VoxelRegion.CanonicalFeed do
           "memory_bytes=#{bytes} elapsed_us=#{System.monotonic_time(:microsecond) - started} pid=#{inspect(self())}"
       )
 
-      chunks =
+      {chunks, next_cache} =
         if include_chunks,
-          do: CollisionSource.snapshot_chunks(snapshot.regions, capacity),
-          else: []
+          do: CollisionSource.snapshot_chunks_with_cache(snapshot.regions, capacity, chunk_cache),
+          else: {[], %{}}
 
-      {:ok, %{snapshot | chunks: chunks}, payloads}
+      {:ok, %{snapshot | chunks: chunks}, payloads, next_cache}
     end
   rescue
     error -> {:error, {:canonical_assembly, Exception.message(error)}}
   end
 
-  defp assemble(world, token, box) do
+  defp assemble(world, token, box, opts) do
     started = System.monotonic_time(:microsecond)
     with {:ok, view, pulls} <- input(world, token, %{}, 0),
          :ok <- log_input(started, pulls, view.seq),
          {:ok, snapshot, %{cache: _cache, snapshot_geometry: geometry} = prepared} <-
-           WindowSnapshot.build(view, box) do
+           WindowSnapshot.build(view, box, opts) do
       for rows <- Enum.chunk_every(geometry, 16),
           do: :ok = GenServer.call(world, {:window_geometry, token, rows}, 300_000)
 

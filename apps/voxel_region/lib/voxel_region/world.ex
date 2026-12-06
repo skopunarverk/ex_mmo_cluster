@@ -902,7 +902,8 @@ defmodule VoxelRegion.World do
         l0_box,
         subscriber_pid,
         request_ref,
-        include_chunks \\ true
+        include_chunks \\ true,
+        opts \\ []
       ) do
     started = System.monotonic_time(:microsecond)
 
@@ -917,7 +918,7 @@ defmodule VoxelRegion.World do
 
       VoxelRegion.World.PageLoad.call(
         world_ref,
-        {:canonical_snapshot, l0_box, subscriber_pid, request_ref, include_chunks, token},
+        {:canonical_snapshot, l0_box, subscriber_pid, request_ref, include_chunks, opts, token},
         300_000
       )
     end)
@@ -2519,12 +2520,19 @@ defmodule VoxelRegion.World do
   end
 
   # 同回合冻结输入并登记订阅；编码与属性汇总均由同一个发送进程完成，后续增量排在快照标记之后。
-  defp call({:canonical_snapshot, box, pid, request, include_chunks, token}, from, state) do
+  defp call({:canonical_snapshot, box, pid, request, include_chunks, opts, token}, from, state) do
     state = VoxelRegion.World.PageLoad.release_preparation(state, token, elem(from, 0))
-    call({:canonical_snapshot, box, pid, request, include_chunks}, from, state)
+    call({:canonical_snapshot, box, pid, request, include_chunks, opts}, from, state)
   end
 
-  defp call({:canonical_snapshot, box, pid, request, include_chunks}, from, state) do
+  defp call({:canonical_snapshot, box, pid, request, include_chunks, token}, from, state)
+       when not is_list(token) do
+    state = VoxelRegion.World.PageLoad.release_preparation(state, token, elem(from, 0))
+    call({:canonical_snapshot, box, pid, request, include_chunks, []}, from, state)
+  end
+
+  defp call({:canonical_snapshot, box, pid, request, include_chunks, opts}, from, state)
+       when is_list(opts) do
     started = System.monotonic_time(:microsecond)
 
     Logger.info(
@@ -2549,7 +2557,10 @@ defmodule VoxelRegion.World do
       cursor: VoxelRegion.World.WindowSnapshot.freeze(state, box)
     }
 
-    send(feed, {:snapshot, token, request, box, include_chunks, Canonical.liquid_capacity(state)})
+    send(
+      feed,
+      {:snapshot, token, request, box, include_chunks, Canonical.liquid_capacity(state), opts}
+    )
 
     Logger.info(
       "voxel_window_stage stage=world_send request=#{inspect(request)} pid=#{inspect(self())} at_us=#{System.system_time(:microsecond)} elapsed_us=#{System.monotonic_time(:microsecond) - started}"

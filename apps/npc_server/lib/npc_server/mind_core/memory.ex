@@ -264,7 +264,16 @@ defmodule NpcServer.MindCore.Memory do
     now_ms = Keyword.get(opts, :now_ms, System.system_time(:millisecond))
     lane = Keyword.get(opts, :lane, :interactive)
     cid = get_field(observe, :cid) || get_in(observe, [:self, :entity_id])
-    queries = build_recall_queries(store, observe, opts)
+    queries =
+      store
+      |> build_recall_queries(observe, opts)
+      |> then(fn list ->
+        # 后台思考（:background）全路由统一使用 budget="low"，压低同机 ONNX/flashrank CPU 占用，
+        # 避免 4 名 NPC 的 R1/R2 后台召回持续打满 2 vCPU 宿主机。
+        if lane == :background,
+          do: Enum.map(list, &Map.put(&1, :budget, "low")),
+          else: list
+      end)
 
     base_cfg =
       cfg
@@ -273,25 +282,32 @@ defmodule NpcServer.MindCore.Memory do
       |> then(fn c -> if lane == :background, do: Hindsight.for_background_recall(c), else: c end)
 
     stream_timeout = cfg.recall_timeout_ms + 4_000
+    max_concurrency = recall_concurrency(lane, length(queries))
 
     outcomes =
-      queries
-      |> Enum.with_index(1)
-      |> Task.async_stream(
-        fn {desc, idx} ->
-          res =
-            MemoryLimiter.with_permit(cfg.recall_timeout_ms, fn ->
-              adapter.recall(base_cfg, desc, now_ms)
-            end)
+      if max_concurrency == 1 do
+        # 串行召回（后台车道或单并发限流）一旦命中 :timeout / :limiter_timeout 立即熔断本批剩余路由，
+        # 防止继续向已过载的 Hindsight 灌入必超时的 ONNX 请求。
+        run_sequential_recall(queries, adapter, base_cfg, cfg.recall_timeout_ms, now_ms)
+      else
+        queries
+        |> Enum.with_index(1)
+        |> Task.async_stream(
+          fn {desc, idx} ->
+            res =
+              MemoryLimiter.with_permit(cfg.recall_timeout_ms, fn ->
+                adapter.recall(base_cfg, desc, now_ms)
+              end)
 
-          {idx, desc, res}
-        end,
-        max_concurrency: min(@max_per_recall_concurrency, max(1, length(queries))),
-        timeout: stream_timeout,
-        on_timeout: :kill_task,
-        ordered: true
-      )
-      |> Enum.to_list()
+            {idx, desc, res}
+          end,
+          max_concurrency: max_concurrency,
+          timeout: stream_timeout,
+          on_timeout: :kill_task,
+          ordered: true
+        )
+        |> Enum.to_list()
+      end
 
     {routes, failed} =
       Enum.reduce(outcomes, {[], 0}, fn
@@ -352,6 +368,35 @@ defmodule NpcServer.MindCore.Memory do
     else
       {:error, reason} -> {:error, reason, ensured?}
     end
+  end
+
+  # ---------------------------------------------------------------- 内部：召回并发与熔断
+
+  defp recall_concurrency(:background, _count), do: 1
+
+  defp recall_concurrency(_lane, count) do
+    min(MemoryLimiter.configured_max_inflight(), min(@max_per_recall_concurrency, max(1, count)))
+  end
+
+  defp run_sequential_recall(queries, adapter, base_cfg, recall_timeout_ms, now_ms) do
+    {outcomes, _halted?} =
+      queries
+      |> Enum.with_index(1)
+      |> Enum.reduce({[], false}, fn {desc, idx}, {acc, halted?} ->
+        if halted? do
+          {[{:ok, {idx, desc, {:error, :recall_batch_short_circuited}}} | acc], true}
+        else
+          res =
+            MemoryLimiter.with_permit(recall_timeout_ms, fn ->
+              adapter.recall(base_cfg, desc, now_ms)
+            end)
+
+          trip? = match?({:error, reason} when reason in [:timeout, :limiter_timeout], res)
+          {[{:ok, {idx, desc, res}} | acc], trip?}
+        end
+      end)
+
+    Enum.reverse(outcomes)
   end
 
   # ---------------------------------------------------------------- 内部：经历条目构造

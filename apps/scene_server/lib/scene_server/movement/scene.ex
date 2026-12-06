@@ -1477,13 +1477,24 @@ defmodule SceneServer.Movement.Scene do
     {pid, monitor} =
       Node.spawn_monitor(source_node, fn ->
         result =
-          world_api.canonical_snapshot_and_subscribe(
-            world_ref,
-            l0,
-            scene,
-            request,
-            include_chunks
-          )
+          if function_exported?(world_api, :canonical_snapshot_and_subscribe, 6) do
+            world_api.canonical_snapshot_and_subscribe(
+              world_ref,
+              l0,
+              scene,
+              request,
+              include_chunks,
+              compact_property_batch: true
+            )
+          else
+            world_api.canonical_snapshot_and_subscribe(
+              world_ref,
+              l0,
+              scene,
+              request,
+              include_chunks
+            )
+          end
 
         send(scene, {:snapshot_result, request, result})
       end)

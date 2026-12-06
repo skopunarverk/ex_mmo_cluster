@@ -181,7 +181,11 @@ defmodule VoxelRegion.CollisionStream do
 
     {_, monitor} =
       Node.spawn_monitor(node(authority), fn ->
-        result = World.canonical_snapshot_and_subscribe(authority, box, receiver, ref)
+        result =
+          World.canonical_snapshot_and_subscribe(authority, box, receiver, ref, true,
+            compact_property_batch: true
+          )
+
         send(receiver, {:source_result, result})
       end)
 

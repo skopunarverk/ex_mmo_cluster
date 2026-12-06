@@ -62,6 +62,23 @@ defmodule VoxelRegion.EpochChunk do
   def flat(table, box \\ nil),
     do: for({coord, chunk} <- table, box == nil or CollisionSource.in_box?(coord, box), row <- chunk, into: %{}, do: row)
 
+  @doc """
+  直接将窗口内的紧凑 `EpochChunk` 列表经 DirtyCpu NIF 排序并编码为 `PropertyBatch.epochs` 大端 20 B/条线字节，
+  返回 `{entry_count, wire_binary}`，避免在 BEAM 堆展平百万级 Elixir Map。
+  """
+  @spec encode_wire(map(), tuple() | nil) :: {non_neg_integer(), binary()}
+  def encode_wire(table, box \\ nil) do
+    chunks =
+      for {{cx, cy, cz} = coord, %__MODULE__{count: count, data: data}} <- table,
+          count > 0 and (box == nil or CollisionSource.in_box?(coord, box)),
+          do: {cx, cy, cz, data}
+
+    case chunks do
+      [] -> {0, <<>>}
+      list -> VoxelRegion.ProjectionNative.encode_epoch_chunks(list)
+    end
+  end
+
   defp validate_row({x, y, z} = cell, epoch)
       when is_integer(x) and is_integer(y) and is_integer(z) and is_integer(epoch) and epoch in 0..@max_epoch do
     coord = CollisionSource.chunk_coord(cell)

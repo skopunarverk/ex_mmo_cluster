@@ -228,7 +228,7 @@ defmodule VoxelRegion.World.WindowSnapshot do
   end
 
   @doc "在发送进程重建可丢弃索引，沿唯一观察算法组装快照。"
-  def build(view, box) do
+  def build(view, box, opts \\ []) do
     cached = view.payloads
     view = Map.drop(view, [:payloads])
 
@@ -259,7 +259,8 @@ defmodule VoxelRegion.World.WindowSnapshot do
       %{view | snapshot_geometry: geometry},
       box,
       geometry,
-      cached
+      cached,
+      opts
     )
   end
 end

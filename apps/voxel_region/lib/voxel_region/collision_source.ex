@@ -3,8 +3,9 @@ defmodule VoxelRegion.CollisionSource do
 
   import Bitwise
 
-  alias MmoContracts.Voxel.{ChunkOccupancy, Payload}
+  alias MmoContracts.Voxel.{ChunkOccupancy, Codec, Payload}
   alias MmoContracts.VoxelMaterialCatalog
+  alias VoxelRegion.ProjectionNative
 
   @chunk_size VoxelRegion.Spatial.chunk_size()
   @micro VoxelRegion.Spatial.micro_resolution()
@@ -24,6 +25,19 @@ defmodule VoxelRegion.CollisionSource do
                   else: VoxelMaterialCatalog.surface_class(id)
               end)
               |> List.to_tuple()
+  @macro_lut VoxelMaterialCatalog.table()
+             |> Enum.map(fn %{"id" => id} -> <<VoxelMaterialCatalog.cell_code(id)>> end)
+             |> IO.iodata_to_binary()
+  @micro_lut VoxelMaterialCatalog.table()
+             |> Enum.map(fn %{"id" => id} ->
+               code =
+                 if id == @water_material_id,
+                   do: @water_micro_code,
+                   else: VoxelMaterialCatalog.surface_class(id)
+
+               <<code>>
+             end)
+             |> IO.iodata_to_binary()
   @compile {:inline, macro_code: 1, micro_code: 1, cell_code: 3}
   defp macro_code(material), do: elem(@macro_code, material)
   defp micro_code(material), do: elem(@micro_code, material)
@@ -50,27 +64,94 @@ defmodule VoxelRegion.CollisionSource do
     {Integer.floor_div(x, n), Integer.floor_div(y, n), Integer.floor_div(z, n)}
   end
 
-  @doc "窗口快照的碰撞 chunk：按多核并发解码 L0 载荷字节并按 chunk 粒度快路径投影全部 chunk，按坐标排序。"
+  @doc "窗口快照的碰撞 chunk：按多核并发经 DirtyCpu NIF 直接投影 L0 载荷字节，按坐标排序。"
   def snapshot_chunks(regions, capacity) do
-    concurrency = max(1, min(length(regions), System.schedulers_online()))
-
-    regions
-    |> Task.async_stream(
-      fn {_coord, bytes} ->
-        {:ok, payload} = Payload.decode(bytes)
-        capture_region_chunks(payload, capacity)
-      end,
-      ordered: false,
-      max_concurrency: concurrency,
-      timeout: :infinity
-    )
-    |> Enum.flat_map(fn {:ok, chunks} -> chunks end)
-    |> Enum.sort_by(& &1.coord)
+    {chunks, _cache} = snapshot_chunks_with_cache(regions, capacity, %{})
+    chunks
   end
 
-  # 按单个 L0 区域一次性将稀疏细化与有限数量分桶到 4³ chunk：无细化/液体的普通 chunk 直接走连续行快路径，
-  # 含细化/液体的少数 chunk 也复用同一连续行底图，只叠加稀疏槽位或水层覆写（非阻挡水绝不触发 128³ 细化）。
-  defp capture_region_chunks(%Payload{level: 0} = payload, capacity) do
+  @doc """
+  带相邻换窗复用缓存的碰撞 chunk 投影：同一区域字节未变时（相邻步进通常 18/27 个 tile）直接复用原 chunk 列表，
+  仅对新进入或发生编辑的区域调用 DirtyCpu NIF 投影。返回的缓存只保留本次窗口的 27 个区域，严格有界。
+  """
+  def snapshot_chunks_with_cache(regions, capacity, prev_cache) when is_map(prev_cache) do
+    {hits, misses} =
+      Enum.split_with(regions, fn {coord, bytes} ->
+        case Map.fetch(prev_cache, coord) do
+          {:ok, {^bytes, _chunks}} -> true
+          _ -> false
+        end
+      end)
+
+    hit_entries =
+      Enum.map(hits, fn {coord, bytes} ->
+        {^bytes, chunks} = Map.fetch!(prev_cache, coord)
+        {coord, bytes, chunks}
+      end)
+
+    miss_entries =
+      case misses do
+        [] ->
+          []
+
+        list ->
+          concurrency = max(1, min(length(list), System.schedulers_online()))
+
+          list
+          |> Task.async_stream(
+            fn {coord, bytes} ->
+              {coord, bytes, project_region_bytes(coord, bytes, capacity)}
+            end,
+            ordered: false,
+            max_concurrency: concurrency,
+            timeout: :infinity
+          )
+          |> Enum.map(fn {:ok, entry} -> entry end)
+      end
+
+    all_entries = hit_entries ++ miss_entries
+    next_cache = Map.new(all_entries, fn {coord, bytes, chunks} -> {coord, {bytes, chunks}} end)
+
+    chunks =
+      all_entries
+      |> Enum.flat_map(fn {_coord, _bytes, chunks} -> chunks end)
+      |> Enum.sort_by(& &1.coord)
+
+    {chunks, next_cache}
+  end
+
+  @doc "单个已验证 L0 区域字节的 DirtyCpu NIF 快速碰撞投影，输出与 `capture_region_chunks/2` 逐字节等价。"
+  def project_region_bytes({rx, ry, rz}, bytes, capacity) do
+    {:ok, header, raw} = Codec.decode_payload_body(bytes)
+    n = div(@region_size, @chunk_size)
+
+    ProjectionNative.project_region_body(
+      header.version,
+      raw,
+      @macro_lut,
+      @micro_lut,
+      @water_material_id,
+      @water_micro_code,
+      capacity
+    )
+    |> Enum.map(fn {dx, dy, dz, edge, cells} ->
+      cx = rx * n + dx
+      cy = ry * n + dy
+      cz = rz * n + dz
+      scale = if edge == @chunk_size, do: 1.0, else: 1.0 / @micro
+
+      %ChunkOccupancy{
+        coord: {cx, cy, cz},
+        n: edge,
+        scale_m: scale,
+        origin_m: {cx * @chunk_size * 1.0, cy * @chunk_size * 1.0, cz * @chunk_size * 1.0},
+        cells: cells
+      }
+    end)
+  end
+
+  @doc "纯 Elixir 参考实现：按单个 L0 区域 payload 投影 4³ chunk 占用（供与 Rust DirtyCpu NIF 做逐字节等价对拍）。"
+  def capture_region_chunks(%Payload{level: 0} = payload, capacity) do
     buckets = chunk_detail_buckets(payload, capacity)
     {rx, ry, rz} = payload.region
     n = div(@region_size, @chunk_size)

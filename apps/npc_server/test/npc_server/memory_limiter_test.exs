@@ -91,4 +91,23 @@ defmodule NpcServer.MemoryLimiterTest do
     Process.sleep(30)
     assert %{inflight: 0, queued: 0} = MemoryLimiter.observe(limiter)
   end
+
+  test "LIM-4: 上游返回 {:error, :timeout} 时槽位进入排空冷却窗，防止叠加 ONNX 重试风暴" do
+    limiter = start_supervised!({MemoryLimiter, name: nil, max_inflight: 1, timeout_cooldown_ms: 120})
+
+    assert {:error, :timeout} =
+             MemoryLimiter.with_permit(limiter, 1_000, fn -> {:error, :timeout} end)
+
+    # 冷却期内槽位仍被占用，后续请求不得立即打入 Hindsight
+    assert %{inflight: 0, cooldowns: 1} = MemoryLimiter.observe(limiter)
+
+    t0 = System.monotonic_time(:millisecond)
+
+    assert :ok =
+             MemoryLimiter.with_permit(limiter, 1_000, fn -> :ok end)
+
+    elapsed = System.monotonic_time(:millisecond) - t0
+    assert elapsed >= 90
+    assert %{inflight: 0, cooldowns: 0, queued: 0} = MemoryLimiter.observe(limiter)
+  end
 end

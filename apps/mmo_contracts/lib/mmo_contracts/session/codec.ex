@@ -19,7 +19,9 @@ defmodule MmoContracts.Session.Codec do
   # Hello 59：PropertyBatch 结构记录的 anchor_type 开放 2（施法者身体）；记录字节布局不变。
   # Hello 60：全服权威天气与世界钟（control 流 kind 35..36：WorldClock / WeatherFrame；新增 `:i64` 线类型；
   #           WorldClock 使用 `day_duration_s: :u32` 精确支持 70 分钟游戏日，WeatherFrame 携带四季与时空平滑语义）。
-  @protocol_version 60
+  # Hello 61：大窗口 PropertyBatch 透明 zlib 压缩（voxel 流新增 kind 7，承载 identity 24 B + raw_bytes:u32 + zlib(kind 5 尾段)；
+  #           小批次仍发 kind 5，冻结样本字节不变，两端解码统一产出同一 `Voxel.PropertyBatch` 契约值）。
+  @protocol_version 61
   @max_weather_frame_span_us 86_400_000_000
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()

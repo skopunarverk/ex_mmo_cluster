@@ -144,9 +144,46 @@ defmodule SceneServer.Movement.PlayerWire do
 
   @doc """
   构建属性批 `PropertyBatch` 消息及其可观测字节统计；输入不含 `:property_context` 时返回 `:skip`。
+
+  若快照已由 `CanonicalFeed` 在后台预编码并压缩（`preencoded_property_batch` 且盒与完整标记一致），
+  直接挂载当前会话 `identity` 透传，避免在单调度器 Scene/Player 主 tick 循环里同步排序与编码百万级 epochs。
   """
   @spec property_batch(Session.Identity.t(), map(), boolean(), l0_box()) ::
           :skip | {:ok, Voxel.PropertyBatch.t(), property_batch_stats()}
+  def property_batch(
+        identity,
+        %{
+          property_context: context,
+          preencoded_property_batch: %{
+            transaction_seq: seq,
+            l0_min: low,
+            l0_max_exclusive: high,
+            complete: 1,
+            payload: payload,
+            stats: stats
+          }
+        },
+        true,
+        {low, high}
+      ) do
+    message = %Voxel.PropertyBatch{
+      identity: identity,
+      transaction_seq: seq,
+      l0_min: low,
+      l0_max_exclusive: high,
+      complete: 1,
+      hp_enabled: if(context.hp_enabled, do: 1, else: 0),
+      digest: context.digest,
+      thermal_enabled: if(context.thermal_enabled, do: 1, else: 0),
+      ambient_kelvin: context.ambient_kelvin,
+      epochs: <<>>,
+      states: [],
+      preencoded_payload: payload
+    }
+
+    {:ok, message, stats}
+  end
+
   def property_batch(identity, value, complete, {low, high}) do
     case Map.fetch(value, :property_context) do
       :error ->

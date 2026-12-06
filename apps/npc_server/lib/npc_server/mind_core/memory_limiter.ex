@@ -12,9 +12,12 @@ defmodule NpcServer.MindCore.MemoryLimiter do
   use GenServer
 
   @default_max_inflight 2
+  @default_timeout_cooldown_ms 5_000
 
   defstruct max_inflight: @default_max_inflight,
+            timeout_cooldown_ms: @default_timeout_cooldown_ms,
             inflight: %{},
+            cooldowns: MapSet.new(),
             waiters: :queue.new()
 
   @doc "返回默认最大并发许可数（可通过 `NPC_HINDSIGHT_MAX_CONCURRENCY` 覆盖）。"
@@ -28,6 +31,21 @@ defmodule NpcServer.MindCore.MemoryLimiter do
         case Integer.parse(String.trim(raw)) do
           {n, ""} when n > 0 -> n
           _ -> @default_max_inflight
+        end
+    end
+  end
+
+  @doc "返回上游 `:timeout` 后的槽位排空冷却毫秒数（`NPC_HINDSIGHT_TIMEOUT_COOLDOWN_MS` 可覆盖，0 关闭）。"
+  @spec configured_timeout_cooldown_ms() :: non_neg_integer()
+  def configured_timeout_cooldown_ms do
+    case System.get_env("NPC_HINDSIGHT_TIMEOUT_COOLDOWN_MS") do
+      nil ->
+        @default_timeout_cooldown_ms
+
+      raw ->
+        case Integer.parse(String.trim(raw)) do
+          {n, ""} when n >= 0 -> n
+          _ -> @default_timeout_cooldown_ms
         end
     end
   end
@@ -55,10 +73,28 @@ defmodule NpcServer.MindCore.MemoryLimiter do
 
     case acquire(server, token, timeout_ms) do
       :ok ->
+        # 客户端 HTTP 超时断开不会立刻中止 Hindsight 侧已进入 ONNX/flashrank 线程池的推理；
+        # 返回 {:error, :timeout} 时按冷却窗口延迟归还槽位，避免在 2 vCPU 主机上叠加出无限重试 CPU 活锁。
+        release_kind = :release
+
         try do
-          fun.()
-        after
-          GenServer.cast(server, {:release, token})
+          result = fun.()
+
+          if match?({:error, :timeout}, result) do
+            GenServer.cast(server, {:release_cooldown, token})
+          else
+            GenServer.cast(server, {release_kind, token})
+          end
+
+          result
+        rescue
+          error ->
+            GenServer.cast(server, {:release, token})
+            reraise error, __STACKTRACE__
+        catch
+          kind, reason ->
+            GenServer.cast(server, {:release, token})
+            :erlang.raise(kind, reason, __STACKTRACE__)
         end
 
       :noproc ->
@@ -91,12 +127,20 @@ defmodule NpcServer.MindCore.MemoryLimiter do
   @impl true
   def init(opts) do
     max_inflight = Keyword.get(opts, :max_inflight, configured_max_inflight())
-    {:ok, %__MODULE__{max_inflight: max(1, max_inflight)}}
+
+    timeout_cooldown_ms =
+      Keyword.get(opts, :timeout_cooldown_ms, configured_timeout_cooldown_ms())
+
+    {:ok,
+     %__MODULE__{
+       max_inflight: max(1, max_inflight),
+       timeout_cooldown_ms: max(0, timeout_cooldown_ms)
+     }}
   end
 
   @impl true
   def handle_call({:acquire, token}, {pid, _} = from, state) do
-    if map_size(state.inflight) < state.max_inflight do
+    if busy_slots(state) < state.max_inflight do
       {:reply, :ok, grant(state, token, pid)}
     else
       mon = Process.monitor(pid)
@@ -110,6 +154,7 @@ defmodule NpcServer.MindCore.MemoryLimiter do
      %{
        max_inflight: state.max_inflight,
        inflight: map_size(state.inflight),
+       cooldowns: MapSet.size(state.cooldowns),
        queued: :queue.len(state.waiters)
      }, state}
   end
@@ -117,6 +162,10 @@ defmodule NpcServer.MindCore.MemoryLimiter do
   @impl true
   def handle_cast({:release, token}, state) do
     {:noreply, release_token(state, token)}
+  end
+
+  def handle_cast({:release_cooldown, token}, state) do
+    {:noreply, release_token_with_cooldown(state, token)}
   end
 
   def handle_cast({:cancel, token}, state) do
@@ -130,6 +179,15 @@ defmodule NpcServer.MindCore.MemoryLimiter do
   end
 
   @impl true
+  def handle_info({:cooldown_done, token}, state) do
+    if MapSet.member?(state.cooldowns, token) do
+      next = %{state | cooldowns: MapSet.delete(state.cooldowns, token)}
+      {:noreply, drain_waiters(next)}
+    else
+      {:noreply, state}
+    end
+  end
+
   def handle_info({:DOWN, mon, :process, _pid, _reason}, state) do
     case Enum.find(state.inflight, fn {_token, m} -> m == mon end) do
       {token, _mon} ->
@@ -141,6 +199,8 @@ defmodule NpcServer.MindCore.MemoryLimiter do
   end
 
   # ---- 内部辅助 ----
+
+  defp busy_slots(state), do: map_size(state.inflight) + MapSet.size(state.cooldowns)
 
   defp grant(state, token, pid) do
     mon = Process.monitor(pid)
@@ -158,8 +218,23 @@ defmodule NpcServer.MindCore.MemoryLimiter do
     end
   end
 
+  defp release_token_with_cooldown(%{timeout_cooldown_ms: 0} = state, token),
+    do: release_token(state, token)
+
+  defp release_token_with_cooldown(state, token) do
+    case Map.pop(state.inflight, token) do
+      {nil, _} ->
+        state
+
+      {mon, rest} ->
+        Process.demonitor(mon, [:flush])
+        Process.send_after(self(), {:cooldown_done, token}, state.timeout_cooldown_ms)
+        %{state | inflight: rest, cooldowns: MapSet.put(state.cooldowns, token)}
+    end
+  end
+
   defp drain_waiters(state) do
-    if map_size(state.inflight) >= state.max_inflight do
+    if busy_slots(state) >= state.max_inflight do
       state
     else
       case :queue.out(state.waiters) do

@@ -1,0 +1,37 @@
+defmodule VoxelRegion.ProjectionNative do
+  @moduledoc """
+  全局系统功能：窗口快照热路径的纯计算 DirtyCpu NIF 边界（不持有状态、不改变内容身份）。
+
+  - `encode_epoch_chunks/1`：从 `EpochChunk` 紧凑正文直接排序并编码为 `PropertyBatch.epochs` 线字节；
+  - `project_region_body/7`：从解压后的 L0 region body 直接投影 64 个碰撞 chunk（`16³` / `128³`），
+    与 `VoxelRegion.CollisionSource` 纯 Elixir 投影逐字节等价。
+  """
+
+  use Rustler, otp_app: :voxel_region, crate: "voxim_projection"
+
+  @doc "将 `{cx, cy, cz, epoch_chunk_data}` 列表直接排序并编码为大端 20 B/条 `PropertyBatch.epochs` 二进制。"
+  @spec encode_epoch_chunks([{integer(), integer(), integer(), binary()}]) ::
+          {non_neg_integer(), binary()}
+  def encode_epoch_chunks(_chunks), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc "将解压后的 L0 region body 投影为 64 个 `{dx, dy, dz, n, cells_binary}` 碰撞块。"
+  @spec project_region_body(
+          non_neg_integer(),
+          binary(),
+          binary(),
+          binary(),
+          non_neg_integer(),
+          non_neg_integer(),
+          non_neg_integer()
+        ) :: [{non_neg_integer(), non_neg_integer(), non_neg_integer(), 16 | 128, binary()}]
+  def project_region_body(
+        _version,
+        _raw,
+        _macro_lut,
+        _micro_lut,
+        _water_id,
+        _water_micro_code,
+        _capacity
+      ),
+      do: :erlang.nif_error(:nif_not_loaded)
+end

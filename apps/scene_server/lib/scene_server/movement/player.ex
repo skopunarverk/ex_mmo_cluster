@@ -3418,7 +3418,7 @@ defmodule SceneServer.Movement.Player do
         reliable(state, :voxel, message)
 
         Logger.info(
-          "voxel_property_batch seq=#{message.transaction_seq} complete=#{complete} states=#{stats.states} epochs=#{stats.epochs} body_bytes=#{stats.body_bytes} box=#{inspect(box)}"
+          "voxel_property_batch seq=#{message.transaction_seq} complete=#{complete} states=#{stats.states} epochs=#{stats.epochs} body_bytes=#{stats.body_bytes} wire_bytes=#{Map.get(stats, :wire_bytes, stats.body_bytes)} box=#{inspect(box)}"
         )
     end
   end

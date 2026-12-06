@@ -44,7 +44,13 @@ defmodule VoxelRegion.World.Observation do
   def public_properties(value), do: value
 
   # 从同一 seq 的只读输入组装区域字节与属性；canonical 路径由 Feed 调用，Replica 旧入口仍在 World 调用。
-  def capture_canonical_snapshot(state, {l0_min, l0_max} = box, geometry \\ nil, captured \\ %{}) do
+  def capture_canonical_snapshot(
+        state,
+        {l0_min, l0_max} = box,
+        geometry \\ nil,
+        captured \\ %{},
+        opts \\ []
+      ) do
     started = System.monotonic_time(:microsecond)
 
     with {:ok, regions, state} <- Payloads.canonical_regions(state, CollisionSource.regions(box), captured) do
@@ -56,6 +62,13 @@ defmodule VoxelRegion.World.Observation do
         |> Structures.stationary_contact_solids()
         |> Enum.filter(&VoxelRegion.PropertyObservation.solid_in_window?(&1, box))
 
+      properties =
+        if Keyword.get(opts, :compact_property_batch, false) do
+          compact_property_snapshot(state, box, geometry)
+        else
+          property_snapshot(state, box, geometry)
+        end
+
       snapshot =
         %CanonicalSnapshot{
           content_version: state.cv,
@@ -66,7 +79,7 @@ defmodule VoxelRegion.World.Observation do
           chunks: [],
           solids: solids
         }
-        |> Map.merge(property_snapshot(state, box, geometry))
+        |> Map.merge(properties)
         |> Map.put(:food_receipts, state.food_receipts)
 
       Logger.info(
@@ -255,7 +268,7 @@ defmodule VoxelRegion.World.Observation do
     end)
   end
 
-  def property_snapshot(state, box, geometry \\ nil) do
+  defp property_state_rows(state, box, geometry) do
     macros =
       for {_, t} <- state.damage,
           t.granularity in [0, 1, 4],
@@ -267,10 +280,17 @@ defmodule VoxelRegion.World.Observation do
       |> Map.new(&{Damage.key(&1), &1})
       |> Map.values()
 
-    components = if geometry == nil, do: component_observations(state, box), else: component_rows(state, box, geometry)
+    components =
+      if geometry == nil,
+        do: component_observations(state, box),
+        else: component_rows(state, box, geometry)
+
+    macros ++ components ++ attachment_observations(state, box)
+  end
+
+  def property_snapshot(state, box, geometry \\ nil) do
     %{
-      property_states:
-        macros ++ components ++ attachment_observations(state, box),
+      property_states: property_state_rows(state, box, geometry),
       property_context: property_context(state),
       epochs: VoxelRegion.EpochChunk.flat(state.epochs, box),
       protection: state.protection.regions,
@@ -281,14 +301,99 @@ defmodule VoxelRegion.World.Observation do
     |> VoxelRegion.PropertyObservation.project(box)
   end
 
+  # CanonicalFeed 流送快照专用紧凑属性视图：在后台发送进程直接经 Rust NIF 编码排序后的 epochs、
+  # 编码 states 并完成 PropertyBatch 尾段预编码与 zlib 压缩，彻底消除 200 万条 epochs 的平铺表分配、
+  # 跨节点 50 MB Erlang 分发拷贝，以及 Scene/Player 主 tick 循环中的同步排序冻结。
+  defp compact_property_snapshot(state, {l0_min, l0_max} = box, geometry) do
+    context = property_context(state)
+
+    rows =
+      state
+      |> property_state_rows(box, geometry)
+      |> Enum.reduce([], fn row, acc ->
+        if VoxelRegion.PropertyObservation.relevant?(row, box),
+          do: [public_property(row) | acc],
+          else: acc
+      end)
+      |> Enum.reverse()
+
+    {epoch_count, epochs_bin} = VoxelRegion.EpochChunk.encode_wire(state.epochs, box)
+
+    states =
+      Enum.map(rows, fn row ->
+        {:ok, bytes} = Codec.encode({:voxel_property_state, row})
+        IO.iodata_to_binary(bytes)
+      end)
+
+    projected =
+      VoxelRegion.PropertyObservation.project(
+        %{
+          protection: state.protection.regions,
+          structures: VoxelRegion.World.Structures.records(state),
+          casts: Map.new(state.pending_casts, fn {cid, pending} -> {cid, pending.record} end)
+        },
+        box
+      )
+
+    payload =
+      Codec.encode_property_batch_payload(%{
+        transaction_seq: state.seq,
+        l0_min: l0_min,
+        l0_max_exclusive: l0_max,
+        complete: 1,
+        hp_enabled: if(context.hp_enabled, do: 1, else: 0),
+        digest: context.digest,
+        thermal_enabled: if(context.thermal_enabled, do: 1, else: 0),
+        ambient_kelvin: context.ambient_kelvin,
+        epochs: epochs_bin,
+        states: states,
+        protection: Codec.encode_protection(projected.protection),
+        structures: Codec.encode_structures(projected.structures),
+        casts: Codec.encode_casts(projected.casts),
+        structure_states: <<>>,
+        bursts: <<>>
+      })
+
+    states_bytes = Enum.reduce(states, 0, &(byte_size(&1) + &2))
+    body_bytes = byte_size(epochs_bin) + states_bytes
+
+    wire_bytes =
+      case payload do
+        {:zlib, _raw_bytes, compressed} -> byte_size(compressed) + 4
+        {:raw, tail} -> byte_size(tail)
+      end
+
+    %{
+      property_context: context,
+      property_states: [],
+      epochs: %{},
+      protection: %{},
+      structures: %{},
+      casts: %{},
+      preencoded_property_batch: %{
+        transaction_seq: state.seq,
+        l0_min: l0_min,
+        l0_max_exclusive: l0_max,
+        complete: 1,
+        payload: payload,
+        stats: %{
+          states: length(rows),
+          epochs: epoch_count,
+          body_bytes: body_bytes,
+          wire_bytes: wire_bytes
+        }
+      }
+    }
+  end
+
   # cells：只取这些宏格（nil = 全部）；提交只需 owner 或纪元变化的宏格，不再逐个物化全世界的实例宏格。
   def owned_macro_observations(state, box, cells \\ nil)
   def owned_macro_observations(%{properties: nil}, _box, _cells), do: []
   def owned_macro_observations(state, box, cells) do
     owned = if cells == nil, do: Map.keys(state.macro_owners), else: Enum.filter(cells, &Map.has_key?(state.macro_owners, &1))
     for cell <- owned,
-        micro = Prefab.micro_coord(cell,0),
-        box == nil or VoxelRegion.PropertyObservation.relevant?(%{micro: micro,granularity: 0},box) do
+        box == nil or VoxelRegion.PropertyObservation.contains?(cell, box),
+        micro = Prefab.micro_coord(cell, 0) do
       {target,_} = target_at(micro,state)
       property_state(state,target)
     end

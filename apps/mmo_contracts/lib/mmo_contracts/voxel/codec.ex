@@ -1,6 +1,27 @@
 defmodule MmoContracts.Voxel.Codec do
   alias MmoContracts.Voxel
 
+  @property_batch_tail_fields [
+    transaction_seq: :u64,
+    l0_min: :coord,
+    l0_max_exclusive: :coord,
+    complete: :bool,
+    hp_enabled: :bool,
+    digest: :hash,
+    thermal_enabled: :bool,
+    ambient_kelvin: :f64,
+    epochs: :bytes,
+    states: {:array, :u32, :bytes},
+    protection: :bytes,
+    structures: :bytes,
+    casts: :bytes,
+    structure_states: :bytes,
+    # Hello 49：能量爆发记录（`encode_bursts/1`，每条 69 B），只在增量批次出现。
+    bursts: :bytes
+  ]
+  @property_batch_compress_min_bytes 4096
+  @max_property_batch_raw_bytes 268_435_456
+
   @m1_messages %{
     1 =>
       {Voxel.CollisionApplied,
@@ -44,35 +65,97 @@ defmodule MmoContracts.Voxel.Codec do
          regions: {:array, :u32, :region},
          solids: {:array, :u32, :solid}
        ]},
-    5 =>
-      {Voxel.PropertyBatch,
-       [
-         identity: :identity,
-         transaction_seq: :u64,
-         l0_min: :coord,
-         l0_max_exclusive: :coord,
-         complete: :bool,
-         hp_enabled: :bool,
-         digest: :hash,
-         thermal_enabled: :bool,
-         ambient_kelvin: :f64,
-         epochs: :bytes,
-         states: {:array, :u32, :bytes},
-         protection: :bytes,
-         structures: :bytes,
-         casts: :bytes,
-         structure_states: :bytes,
-         # Hello 49：能量爆发记录（`encode_bursts/1`，每条 69 B），只在增量批次出现。
-         bursts: :bytes
-       ]},
+    5 => {Voxel.PropertyBatch, [{:identity, :identity} | @property_batch_tail_fields]},
     # 身体闭环 H2（Hello 31）/ 动量切片 2（Hello 51）：重定位，末尾 flags:u8（bit 0 清待应用冲量默认 1，bit 1 保留现有速度默认 0）。
     6 => {Voxel.Relocate, [identity: :identity, apply_tick: :u64, state: :state, flags: :u8]}
   }
 
-  @doc "新增 M1 Voxel envelope；既有 R6 入口和内嵌字节不变。"
+  @doc """
+  预编码 `PropertyBatch` 中与会话 `identity` 无关的尾段，用于后台进程（如 `CanonicalFeed`）一次性编码与压缩。
+  小于 #{@property_batch_compress_min_bytes} B 或压缩无收益时返回 `{:raw, tail}`（线上发 kind 5，保持既有冻结样本逐字节不变）；
+  否则返回 `{:zlib, raw_bytes, compressed}`（线上发 kind 7，Hello 61）。
+  """
+  @spec encode_property_batch_payload(map()) ::
+          {:raw, binary()} | {:zlib, pos_integer(), binary()}
+  def encode_property_batch_payload(batch) do
+    tail = MmoContracts.Session.Wire.encode_fields(@property_batch_tail_fields, batch)
+    raw_bytes = byte_size(tail)
+
+    if raw_bytes >= @property_batch_compress_min_bytes do
+      compressed = zlib_compress_fast(tail)
+
+      if byte_size(compressed) + 4 < raw_bytes do
+        {:zlib, raw_bytes, compressed}
+      else
+        {:raw, tail}
+      end
+    else
+      {:raw, tail}
+    end
+  end
+
+  defp zlib_compress_fast(binary) do
+    z = :zlib.open()
+
+    try do
+      :ok = :zlib.deflateInit(z, 1)
+      IO.iodata_to_binary(:zlib.deflate(z, binary, :finish))
+    after
+      :zlib.close(z)
+    end
+  end
+
+  @doc "新增 M1 Voxel envelope；既有 R6 入口和内嵌字节不变。Hello 61 起大体积 PropertyBatch 自动经 kind 7 透明 zlib 传输。"
+  def encode_m1(%Voxel.PropertyBatch{preencoded_payload: {:zlib, raw_bytes, compressed}} = msg)
+      when is_integer(raw_bytes) and raw_bytes > 0 and raw_bytes <= @max_property_batch_raw_bytes and
+             is_binary(compressed) and byte_size(compressed) > 0 do
+    id_bytes = MmoContracts.Session.Wire.encode_fields([identity: :identity], msg)
+    body = <<id_bytes::binary, raw_bytes::unsigned-big-32, compressed::binary>>
+    {:ok, <<255, 1::16, 3, 7, byte_size(body)::32, body::binary>>}
+  end
+
+  def encode_m1(%Voxel.PropertyBatch{preencoded_payload: {:raw, tail}} = msg)
+      when is_binary(tail) do
+    id_bytes = MmoContracts.Session.Wire.encode_fields([identity: :identity], msg)
+    body = <<id_bytes::binary, tail::binary>>
+    {:ok, <<255, 1::16, 3, 5, byte_size(body)::32, body::binary>>}
+  end
+
+  def encode_m1(%Voxel.PropertyBatch{preencoded_payload: nil} = msg) do
+    encode_m1(%{msg | preencoded_payload: encode_property_batch_payload(msg)})
+  end
+
   def encode_m1(message), do: MmoContracts.Session.Wire.encode(3, @m1_messages, message)
 
-  @doc "在网络边界一次解析 M1 Voxel envelope。"
+  @doc "在网络边界一次解析 M1 Voxel envelope；同时支持 kind 5（原始）与 Hello 61 kind 7（zlib 压缩 PropertyBatch）。"
+  def decode_m1(<<255, 1::16, 3, 7, size::32, body::binary-size(size)>>) do
+    try do
+      {identity, <<raw_bytes::unsigned-big-32, compressed::binary>>} =
+        MmoContracts.Session.Wire.decode_field(:identity, body)
+
+      true =
+        raw_bytes > 0 and raw_bytes <= @max_property_batch_raw_bytes and
+          byte_size(compressed) > 0
+
+      {:ok, tail} = decode_raw_body(compressed, 1, raw_bytes)
+      true = byte_size(tail) == raw_bytes
+
+      {value, <<>>} =
+        MmoContracts.Session.Wire.decode_fields(
+          @property_batch_tail_fields,
+          tail,
+          Voxel.PropertyBatch,
+          identity: identity
+        )
+
+      accept_m1(value)
+      {:ok, value}
+    rescue
+      _ in [MatchError, FunctionClauseError, KeyError, ArgumentError, ErlangError] ->
+        {:error, :invalid_m1_message}
+    end
+  end
+
   def decode_m1(bytes), do: MmoContracts.Session.Wire.decode(3, bytes, @m1_messages, &accept_m1/1)
 
   @moduledoc "现行体素编辑/订阅/结果帧与小端 region、日志字节的唯一 owner。"

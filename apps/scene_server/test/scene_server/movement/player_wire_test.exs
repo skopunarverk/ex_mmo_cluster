@@ -109,6 +109,55 @@ defmodule SceneServer.Movement.PlayerWireTest do
     assert byte_size(batch.bursts) == 69
   end
 
+  test "property_batch 命中 CanonicalFeed 预编码直通时与常规路径产出的线帧逐字节全等" do
+    id = %Session.Identity{session_epoch: 7, scene_id: 2, scene_epoch: 3}
+    box = {{60, 3, 0}, {63, 4, 2}}
+    digest = :binary.copy(<<0xCD>>, 32)
+
+    epochs_map =
+      for i <- 0..399, into: %{} do
+        {{60 * 64 + i, 3 * 64, 0}, i + 1}
+      end
+
+    value = %{
+      transaction_seq: 77,
+      property_context: %{
+        hp_enabled: true,
+        digest: digest,
+        thermal_enabled: true,
+        ambient_kelvin: 293.15
+      },
+      epochs: epochs_map,
+      property_states: []
+    }
+
+    assert {:ok, direct_batch, direct_stats} = PlayerWire.property_batch(id, value, true, box)
+    assert {:ok, direct_wire} = Voxel.Codec.encode_m1(direct_batch)
+
+    payload = Voxel.Codec.encode_property_batch_payload(direct_batch)
+
+    compact_snapshot = %{
+      transaction_seq: 77,
+      property_context: value.property_context,
+      preencoded_property_batch: %{
+        transaction_seq: 77,
+        l0_min: {60, 3, 0},
+        l0_max_exclusive: {63, 4, 2},
+        complete: 1,
+        payload: payload,
+        stats: Map.put(direct_stats, :wire_bytes, byte_size(elem(payload, 2)) + 4)
+      }
+    }
+
+    assert {:ok, fast_batch, fast_stats} = PlayerWire.property_batch(id, compact_snapshot, true, box)
+    assert fast_batch.preencoded_payload == payload
+    assert fast_stats.epochs == direct_stats.epochs
+    assert fast_stats.body_bytes == direct_stats.body_bytes
+    assert {:ok, fast_wire} = Voxel.Codec.encode_m1(fast_batch)
+    assert fast_wire == direct_wire
+    assert {:ok, ^direct_batch} = Voxel.Codec.decode_m1(fast_wire)
+  end
+
   test "collision_window、collision_applied、relocate 与 body_state 投影保留完整字段" do
     id = identity()
 

@@ -904,5 +904,53 @@ defmodule NpcServer.MindCoreMemoryTest do
       assert store3.retain_diary_cursor == 9
       assert {[], 0, 9} = Memory.pending_episodes(store3, 9709)
     end
+
+    test "BG-LOW-1: 后台车道召回全路由统一 budget=low 且首路超时立即熔断剩余路由" do
+      defmodule TimeoutCaptureAdapter do
+        def recall(cfg, desc, _now_ms) do
+          pid = Application.fetch_env!(:npc_server, :test_bg_timeout_pid)
+          send(pid, {:recalled, cfg, desc})
+          {:error, :timeout}
+        end
+      end
+
+      Application.put_env(:npc_server, :test_bg_timeout_pid, self())
+      on_exit(fn -> Application.delete_env(:npc_server, :test_bg_timeout_pid) end)
+
+      now = %{day: 1, minute: 600}
+
+      store =
+        Store.new()
+        |> Store.commit!(:accept, :note_region, %{
+          name: "west_plaza",
+          min: [10, 500, 10],
+          max: [30, 520, 30],
+          note: "plaza",
+          at: now
+        })
+
+      obs = %{
+        self: %{entity_id: 9710, position: {15.0, 512.0, 15.0}},
+        entities: [
+          %{entity_id: 9711, name: "Alice", position: {16.0, 512.0, 15.0}},
+          %{entity_id: 9712, name: "Bob", position: {17.0, 512.0, 15.0}}
+        ]
+      }
+
+      cfg =
+        Memory.config(%{hindsight: %{url: "http://127.0.0.1:24650", adapter: TimeoutCaptureAdapter}}, 9710)
+
+      # 共 4 路查询（R1×2 + R2×1 + R3×1）：后台首路超时后应立即熔断，仅实际发 1 次请求，且带 budget="low"
+      _log =
+        capture_log(fn ->
+          assert {:ok, %{items: [], failed_routes: 4}} =
+                   Memory.recall(cfg, store, obs, lane: :background, focus_text: "west_plaza")
+        end)
+
+      assert_receive {:recalled, rec_cfg, rec_desc}, 1_000
+      assert rec_cfg[:recall_kind] == :background
+      assert rec_desc[:budget] == "low"
+      refute_receive {:recalled, _, _}, 50
+    end
   end
 end
