@@ -101,7 +101,10 @@ defmodule MmoContracts.WorldTime do
   end
 
   @doc "游戏时间（微秒，自游戏零点起，可为负；精确整数向下取整，无浮点漂移）。"
-  def game_us(t_us, %{epoch_us: epoch_us, game0: game0, day_duration_s: day_duration_s} \\ @params)
+  def game_us(
+        t_us,
+        %{epoch_us: epoch_us, game0: game0, day_duration_s: day_duration_s} \\ @params
+      )
       when is_integer(day_duration_s) and day_duration_s > 0 do
     game0 + Integer.floor_div((t_us - epoch_us) * @day_seconds, day_duration_s)
   end

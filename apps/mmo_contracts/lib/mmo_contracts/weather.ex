@@ -291,7 +291,13 @@ defmodule MmoContracts.Weather do
           daily_temp_next_c: t_next,
           daily_temp_min_c: climate.daily_temp_min_c,
           season_appearance:
-            evaluate_season_appearance_local(t, t_prev, t_next, climate.daily_temp_min_c, ref_precip)
+            evaluate_season_appearance_local(
+              t,
+              t_prev,
+              t_next,
+              climate.daily_temp_min_c,
+              ref_precip
+            )
         }
 
       grid ->
@@ -340,7 +346,8 @@ defmodule MmoContracts.Weather do
   纯函数宏观天气学求值（与 3D 位置解耦）：返回 `{macro_endpoint, meta}`，供服务端经 `:pg` 广播，
   再由各 `Player` 与 `NpcServer` 调用 `evaluate_from_macro/4` 按各自 3D 位置无锁投影。
   """
-  @spec evaluate_macro(map(), map(), map(), track(), float(), float(), integer()) :: {map(), map()}
+  @spec evaluate_macro(map(), map(), map(), track(), float(), float(), integer()) ::
+          {map(), map()}
   def evaluate_macro(clock, params, climate, track, minute, hour, effective_us) do
     minute_int = floor(minute)
     {prev_seg, seg} = find_segment_pair(track, minute_int)
@@ -426,11 +433,13 @@ defmodule MmoContracts.Weather do
       end
 
     track = base_track |> extend(clock, config.climate, minute_i) |> trim(minute_i)
+
     day_params = %{
       epoch_us: clock.epoch_us,
       game0: clock.game0_us,
       day_duration_s: clock.day_duration_s
     }
+
     hour = WorldTime.hour_of_day(effective_us, day_params)
 
     {macro, meta} =
@@ -451,7 +460,10 @@ defmodule MmoContracts.Weather do
     bg = sample_climatology(climate, x_m, z_m, macro.doy)
     env = macro.env
     hemisphere = if climate.anchor_lat_deg >= 0.0, do: 1.0, else: -1.0
-    diurnal = 0.5 * bg.diurnal_range_c * :math.cos(@two_pi * (macro.hour - params.warmest_hour) / 24.0)
+
+    diurnal =
+      0.5 * bg.diurnal_range_c * :math.cos(@two_pi * (macro.hour - params.warmest_hour) / 24.0)
+
     spatial = Map.get(climate, :spatial)
 
     {air_c, season, precip_mm_h, wind_speed, cloud, fog, dust} =
@@ -481,7 +493,9 @@ defmodule MmoContracts.Weather do
           )
 
         # Liston & Elder (2006) MicroMet Eq. 33：次网格地形降水修正，钳位在 [0.5, 2.0] 防发散。
-        chi_dz = clamp(spatial.precip_elevation_chi_per_km * (delta_z_sub / 1000.0), -0.333333, 0.333333)
+        chi_dz =
+          clamp(spatial.precip_elevation_chi_per_km * (delta_z_sub / 1000.0), -0.333333, 0.333333)
+
         f_oro = clamp((1.0 + chi_dz) / (1.0 - chi_dz), 0.5, 2.0)
 
         local_precip =
@@ -492,13 +506,16 @@ defmodule MmoContracts.Weather do
           )
 
         # 高程风速暴露修正（Stull 1988 / MicroMet §2e）。
-        f_wind = clamp(1.0 + spatial.wind_elevation_gain_per_km * (delta_z_local / 1000.0), 0.7, 1.8)
+        f_wind =
+          clamp(1.0 + spatial.wind_elevation_gain_per_km * (delta_z_local / 1000.0), 0.7, 1.8)
+
         local_wind = clamp(bg.wind_speed_mps * env.wind_speed_factor * f_wind, 0.0, 500.0)
 
         # Slingo (1987) 相对湿度云量调制；单站点时 rh - ref_rh == 0 严格恒等。
         local_cloud =
           clamp(
-            env.cloud_coverage + spatial.cloud_rh_gain * (bg.relative_humidity - bg.ref_relative_humidity),
+            env.cloud_coverage +
+              spatial.cloud_rh_gain * (bg.relative_humidity - bg.ref_relative_humidity),
             0.0,
             1.0
           )
@@ -546,7 +563,12 @@ defmodule MmoContracts.Weather do
         }
       end
 
-    wind_dir = fmod_pos(bg.wind_direction_deg + macro.meander_deg + hemisphere * env.wind_offset_deg, 360.0)
+    wind_dir =
+      fmod_pos(
+        bg.wind_direction_deg + macro.meander_deg + hemisphere * env.wind_offset_deg,
+        360.0
+      )
+
     snow = snow_share(params, air_c)
 
     base = %{
@@ -720,7 +742,17 @@ defmodule MmoContracts.Weather do
     n01 = elem(nodes, (iz0 + 1) * nx + ix0)
     n11 = elem(nodes, (iz0 + 1) * nx + ix0 + 1)
 
-    elev = bilerp_scalar(n00.elevation_m, n10.elevation_m, n01.elevation_m, n11.elevation_m, w00, w10, w01, w11)
+    elev =
+      bilerp_scalar(
+        n00.elevation_m,
+        n10.elevation_m,
+        n01.elevation_m,
+        n11.elevation_m,
+        w00,
+        w10,
+        w01,
+        w11
+      )
 
     t_min =
       bilerp_scalar(
@@ -734,12 +766,68 @@ defmodule MmoContracts.Weather do
         w11
       )
 
-    m_temp = bilerp_tuple12(n00.month_temp_ref_c, n10.month_temp_ref_c, n01.month_temp_ref_c, n11.month_temp_ref_c, w00, w10, w01, w11)
-    m_dtr = bilerp_tuple12(n00.month_dtr_c, n10.month_dtr_c, n01.month_dtr_c, n11.month_dtr_c, w00, w10, w01, w11)
-    m_precip = bilerp_tuple12(n00.month_precip_mm_day, n10.month_precip_mm_day, n01.month_precip_mm_day, n11.month_precip_mm_day, w00, w10, w01, w11)
-    m_rh = bilerp_tuple12(n00.month_rh, n10.month_rh, n01.month_rh, n11.month_rh, w00, w10, w01, w11)
-    m_ux = bilerp_tuple12(n00.month_wind_ux_mps, n10.month_wind_ux_mps, n01.month_wind_ux_mps, n11.month_wind_ux_mps, w00, w10, w01, w11)
-    m_uz = bilerp_tuple12(n00.month_wind_uz_mps, n10.month_wind_uz_mps, n01.month_wind_uz_mps, n11.month_wind_uz_mps, w00, w10, w01, w11)
+    m_temp =
+      bilerp_tuple12(
+        n00.month_temp_ref_c,
+        n10.month_temp_ref_c,
+        n01.month_temp_ref_c,
+        n11.month_temp_ref_c,
+        w00,
+        w10,
+        w01,
+        w11
+      )
+
+    m_dtr =
+      bilerp_tuple12(
+        n00.month_dtr_c,
+        n10.month_dtr_c,
+        n01.month_dtr_c,
+        n11.month_dtr_c,
+        w00,
+        w10,
+        w01,
+        w11
+      )
+
+    m_precip =
+      bilerp_tuple12(
+        n00.month_precip_mm_day,
+        n10.month_precip_mm_day,
+        n01.month_precip_mm_day,
+        n11.month_precip_mm_day,
+        w00,
+        w10,
+        w01,
+        w11
+      )
+
+    m_rh =
+      bilerp_tuple12(n00.month_rh, n10.month_rh, n01.month_rh, n11.month_rh, w00, w10, w01, w11)
+
+    m_ux =
+      bilerp_tuple12(
+        n00.month_wind_ux_mps,
+        n10.month_wind_ux_mps,
+        n01.month_wind_ux_mps,
+        n11.month_wind_ux_mps,
+        w00,
+        w10,
+        w01,
+        w11
+      )
+
+    m_uz =
+      bilerp_tuple12(
+        n00.month_wind_uz_mps,
+        n10.month_wind_uz_mps,
+        n01.month_wind_uz_mps,
+        n11.month_wind_uz_mps,
+        w00,
+        w10,
+        w01,
+        w11
+      )
 
     t = RymesMyers.eval_continuous(m_temp, d)
     t_prev = RymesMyers.eval_continuous(m_temp, fmod_pos(d - 20.0, 365.0))

@@ -730,7 +730,9 @@ defmodule MmoContracts.WeatherTest do
     assert {:error, :duplicate_or_missing_sekai_month} =
              Calibration.build_from_export(
                %{export | "months" => dup_months},
-               String.duplicate("a", 64), years: 1)
+               String.duplicate("a", 64),
+               years: 1
+             )
 
     assert {:error, {:invalid_k, -1.0}} =
              Calibration.build_from_export(export, String.duplicate("a", 64), years: 1, k: -1.0)
@@ -834,6 +836,7 @@ defmodule MmoContracts.WeatherTest do
     fast_buckets = Calibration.simulate_start_month_precip(clk, p, cl, 0, 1)
 
     track = Weather.extend([], clk, cl, 365 * 1440)
+
     day_params = %{
       epoch_us: clk.epoch_us,
       game0: clk.game0_us,
@@ -892,6 +895,7 @@ defmodule MmoContracts.WeatherTest do
   test "垂直海拔递减：y=y_ref 恒等、爬山降温驱动雨→雨夹雪→雪与霜冻渐增，且 v1 旧配置零影响" do
     clk = fixture_clock()
     p = %{fixture_params() | in_segment_variation: 0.0, wind_meander_amplitude_deg: 0.0}
+
     base_cl =
       Map.merge(uniform_climate(), %{
         daily_temperature_c: Tuple.duplicate(2.5, 365),
@@ -916,21 +920,36 @@ defmodule MmoContracts.WeatherTest do
     seg_d = %{index: 0, start_minute: 0, duration_minutes: 600, regime: 3, variant: 42}
 
     # 参考高度 y = 400 m：无海拔冷却（2.5°C 全雨），风速与降水均无偏移
-    {s_ref, _} = Weather.evaluate(clk, p, spatial_cl, [seg_d], 300.0, {0.0, 400.0, 0.0}, 12.0, clk.epoch_us)
-    {s_v1, _} = Weather.evaluate(clk, p, base_cl, [seg_d], 300.0, {0.0, 900.0, 0.0}, 12.0, clk.epoch_us)
+    {s_ref, _} =
+      Weather.evaluate(clk, p, spatial_cl, [seg_d], 300.0, {0.0, 400.0, 0.0}, 12.0, clk.epoch_us)
+
+    {s_v1, _} =
+      Weather.evaluate(clk, p, base_cl, [seg_d], 300.0, {0.0, 900.0, 0.0}, 12.0, clk.epoch_us)
+
     assert_in_delta s_ref.air_temperature_c, 2.5, 1.0e-9
     assert s_ref.snow_share == 0.0
     assert_in_delta s_v1.air_temperature_c, 2.5, 1.0e-9
 
     # 爬升至 y = 630.77 m（+230.77 m → -1.5°C → 1.0°C）：雨雪各半（0.5）
     {s_mid, _} =
-      Weather.evaluate(clk, p, spatial_cl, [seg_d], 300.0, {0.0, 400.0 + 1.5 / 0.0065, 0.0}, 12.0, clk.epoch_us)
+      Weather.evaluate(
+        clk,
+        p,
+        spatial_cl,
+        [seg_d],
+        300.0,
+        {0.0, 400.0 + 1.5 / 0.0065, 0.0},
+        12.0,
+        clk.epoch_us
+      )
 
     assert_in_delta s_mid.air_temperature_c, 1.0, 1.0e-6
     assert_in_delta s_mid.snow_share, 0.5, 1.0e-6
 
     # 爬升至 y = 900 m（+500 m → -3.25°C → -0.75°C）：全雪、霜冻显著升高、风速与地形雨抬升
-    {s_peak, _} = Weather.evaluate(clk, p, spatial_cl, [seg_d], 300.0, {0.0, 900.0, 0.0}, 12.0, clk.epoch_us)
+    {s_peak, _} =
+      Weather.evaluate(clk, p, spatial_cl, [seg_d], 300.0, {0.0, 900.0, 0.0}, 12.0, clk.epoch_us)
+
     assert_in_delta s_peak.air_temperature_c, -0.75, 1.0e-9
     assert s_peak.snow_share == 1.0
     assert s_peak.season_frost > s_ref.season_frost + 0.5
@@ -939,7 +958,15 @@ defmodule MmoContracts.WeatherTest do
 
     # GM 覆写气温 -5°C 但不指定 snow_share：自动联动转为全雪；显式指定 snow_share=0.25 时尊重显式值
     {macro, _} = Weather.evaluate_macro(clk, p, spatial_cl, [seg_d], 300.0, 12.0, clk.epoch_us)
-    ov_temp = Weather.evaluate_from_macro(%{macro | override_fields: %{air_temperature_c: -5.0}}, p, spatial_cl, {0.0, 400.0, 0.0})
+
+    ov_temp =
+      Weather.evaluate_from_macro(
+        %{macro | override_fields: %{air_temperature_c: -5.0}},
+        p,
+        spatial_cl,
+        {0.0, 400.0, 0.0}
+      )
+
     assert ov_temp.air_temperature_c == -5.0
     assert ov_temp.snow_share == 1.0
 
@@ -956,9 +983,24 @@ defmodule MmoContracts.WeatherTest do
 
   test "Sekai v3 多格空间网格导入、去趋势无重复计数、跨气候带与跨 0° 风向平滑过渡及反例拒绝" do
     caps = [
-      %{"id" => "steering_wind", "availability" => "available", "reason" => nil, "substitute" => nil},
-      %{"id" => "eady_growth_rate", "availability" => "available", "reason" => nil, "substitute" => nil},
-      %{"id" => "relative_humidity", "availability" => "available", "reason" => nil, "substitute" => nil}
+      %{
+        "id" => "steering_wind",
+        "availability" => "available",
+        "reason" => nil,
+        "substitute" => nil
+      },
+      %{
+        "id" => "eady_growth_rate",
+        "availability" => "available",
+        "reason" => nil,
+        "substitute" => nil
+      },
+      %{
+        "id" => "relative_humidity",
+        "availability" => "available",
+        "reason" => nil,
+        "substitute" => nil
+      }
     ]
 
     make_months = fn temp_c, precip, rh, speed, bearing ->
@@ -1016,10 +1058,50 @@ defmodule MmoContracts.WeatherTest do
         "kernel_sigma_m" => 61_000.0,
         "lapse_rate_c_per_m" => 0.0065,
         "nodes" => [
-          %{"ix" => 0, "iz" => 0, "x_m" => -1000.0, "z_m" => -1000.0, "lat_deg" => 36.0, "lon_deg" => 105.0, "elevation_m" => 1500.0, "land_fraction" => 1.0, "months" => nw_months},
-          %{"ix" => 1, "iz" => 0, "x_m" => 1000.0, "z_m" => -1000.0, "lat_deg" => 36.0, "lon_deg" => 107.0, "elevation_m" => 1000.0, "land_fraction" => 1.0, "months" => ne_months},
-          %{"ix" => 0, "iz" => 1, "x_m" => -1000.0, "z_m" => 1000.0, "lat_deg" => 34.0, "lon_deg" => 105.0, "elevation_m" => 1000.0, "land_fraction" => 1.0, "months" => sw_months},
-          %{"ix" => 1, "iz" => 1, "x_m" => 1000.0, "z_m" => 1000.0, "lat_deg" => 34.0, "lon_deg" => 107.0, "elevation_m" => 500.0, "land_fraction" => 1.0, "months" => se_months}
+          %{
+            "ix" => 0,
+            "iz" => 0,
+            "x_m" => -1000.0,
+            "z_m" => -1000.0,
+            "lat_deg" => 36.0,
+            "lon_deg" => 105.0,
+            "elevation_m" => 1500.0,
+            "land_fraction" => 1.0,
+            "months" => nw_months
+          },
+          %{
+            "ix" => 1,
+            "iz" => 0,
+            "x_m" => 1000.0,
+            "z_m" => -1000.0,
+            "lat_deg" => 36.0,
+            "lon_deg" => 107.0,
+            "elevation_m" => 1000.0,
+            "land_fraction" => 1.0,
+            "months" => ne_months
+          },
+          %{
+            "ix" => 0,
+            "iz" => 1,
+            "x_m" => -1000.0,
+            "z_m" => 1000.0,
+            "lat_deg" => 34.0,
+            "lon_deg" => 105.0,
+            "elevation_m" => 1000.0,
+            "land_fraction" => 1.0,
+            "months" => sw_months
+          },
+          %{
+            "ix" => 1,
+            "iz" => 1,
+            "x_m" => 1000.0,
+            "z_m" => 1000.0,
+            "lat_deg" => 34.0,
+            "lon_deg" => 107.0,
+            "elevation_m" => 500.0,
+            "land_fraction" => 1.0,
+            "months" => se_months
+          }
         ]
       }
     }
@@ -1044,12 +1126,37 @@ defmodule MmoContracts.WeatherTest do
     # 玩家站在 (-1000, y=1500, -1000) 时（日较差正交时刻 hour=9.0 -> cos=0），局部气温严格回到 -3.5°C！
     p_clean = %{decoded.params | in_segment_variation: 0.0, wind_meander_amplitude_deg: 0.0}
     seg_d = %{index: 0, start_minute: 0, duration_minutes: 600, regime: 3, variant: 7}
-    {macro, _} = Weather.evaluate_macro(decoded.clock, p_clean, decoded.climate, [seg_d], 300.0, 9.0, decoded.clock.epoch_us)
+
+    {macro, _} =
+      Weather.evaluate_macro(
+        decoded.clock,
+        p_clean,
+        decoded.climate,
+        [seg_d],
+        300.0,
+        9.0,
+        decoded.clock.epoch_us
+      )
+
     # 令包络风偏置归零以独立验证背景矢量风跨 0° 插值
     macro_zero_off = put_in(macro, [:env, :wind_offset_deg], 0.0)
 
-    s_nw = Weather.evaluate_from_macro(macro_zero_off, p_clean, decoded.climate, {-1000.0, 1500.0, -1000.0})
-    s_se = Weather.evaluate_from_macro(macro_zero_off, p_clean, decoded.climate, {1000.0, 500.0, 1000.0})
+    s_nw =
+      Weather.evaluate_from_macro(
+        macro_zero_off,
+        p_clean,
+        decoded.climate,
+        {-1000.0, 1500.0, -1000.0}
+      )
+
+    s_se =
+      Weather.evaluate_from_macro(
+        macro_zero_off,
+        p_clean,
+        decoded.climate,
+        {1000.0, 500.0, 1000.0}
+      )
+
     assert_in_delta s_nw.air_temperature_c, -3.5, 1.0e-5
     assert_in_delta s_se.air_temperature_c, 22.0, 1.0e-5
 
@@ -1088,6 +1195,7 @@ defmodule MmoContracts.WeatherTest do
 
     # 信任边界反例：非法递减率、非法网格维数、越界节点数全部拒绝
     raw = Jason.decode!(json)
+
     assert {:error, {:out_of_range_float, "lapse_rate_c_per_m"}} =
              Weather.validate_config(put_in(raw, ["spatial", "lapse_rate_c_per_m"], -0.001))
 

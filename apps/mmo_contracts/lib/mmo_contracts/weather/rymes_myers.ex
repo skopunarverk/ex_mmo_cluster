@@ -64,6 +64,7 @@ defmodule MmoContracts.Weather.RymesMyers do
   basis_by_month =
     for m <- 0..11 do
       unit = List.replace_at(List.duplicate(0.0, 12), m, 1.0)
+
       List.to_tuple(
         (fn ->
            init =

@@ -93,7 +93,8 @@ defmodule NpcServer.MemoryLimiterTest do
   end
 
   test "LIM-4: 上游返回 {:error, :timeout} 时槽位进入排空冷却窗，防止叠加 ONNX 重试风暴" do
-    limiter = start_supervised!({MemoryLimiter, name: nil, max_inflight: 1, timeout_cooldown_ms: 120})
+    limiter =
+      start_supervised!({MemoryLimiter, name: nil, max_inflight: 1, timeout_cooldown_ms: 120})
 
     assert {:error, :timeout} =
              MemoryLimiter.with_permit(limiter, 1_000, fn -> {:error, :timeout} end)

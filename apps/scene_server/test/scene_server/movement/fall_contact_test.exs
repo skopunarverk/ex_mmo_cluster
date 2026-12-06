@@ -243,10 +243,16 @@ defmodule SceneServer.Movement.FallContactTest do
     assert injured.body.traumas[:legs].heal == 0.0
 
     assert {:noreply, ^injured} =
-             Player.handle_info({:body_repair, world, injured.life_generation - 1, 2.5, 0.5}, injured)
+             Player.handle_info(
+               {:body_repair, world, injured.life_generation - 1, 2.5, 0.5},
+               injured
+             )
 
     assert {:noreply, ^injured} =
-             Player.handle_info({:body_repair, make_ref(), injured.life_generation, 2.5, 0.5}, injured)
+             Player.handle_info(
+               {:body_repair, make_ref(), injured.life_generation, 2.5, 0.5},
+               injured
+             )
 
     {:noreply, natural} = Player.handle_info(:body_tick, injured)
 
@@ -259,7 +265,10 @@ defmodule SceneServer.Movement.FallContactTest do
         result
       end)
 
-    assert_in_delta boosted.body.traumas[:legs].heal, natural.body.traumas[:legs].heal * 1.75, 1.0e-12
+    assert_in_delta boosted.body.traumas[:legs].heal,
+                    natural.body.traumas[:legs].heal * 1.75,
+                    1.0e-12
+
     assert boosted.body.protein_g < natural.body.protein_g
     assert boosted.body.reserve_j < natural.body.reserve_j
     assert log =~ ~s("repair_factor":1.75)

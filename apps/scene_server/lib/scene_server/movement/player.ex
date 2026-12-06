@@ -3874,7 +3874,10 @@ defmodule SceneServer.Movement.Player do
 
   defp send_weather(%{weather: nil} = state, false), do: state
 
-  defp send_weather(%{weather: {clock, macro_snapshot, config_id, recv_mono}} = state, force_clock?) do
+  defp send_weather(
+         %{weather: {clock, macro_snapshot, config_id, recv_mono}} = state,
+         force_clock?
+       ) do
     if force_clock? or clock != state.last_weather_clock do
       reliable(state, :control, %{clock | identity: state.identity})
     end
@@ -3948,7 +3951,9 @@ defmodule SceneServer.Movement.Player do
 
           teleport? = dist >= @spatial_weather_teleport_dist_m
           moved? = dy >= @spatial_weather_min_dy_m or dxz >= @spatial_weather_min_dxz_m
-          cooldown_ok? = now_us - state.last_spatial_weather_us >= @spatial_weather_min_interval_us
+
+          cooldown_ok? =
+            now_us - state.last_spatial_weather_us >= @spatial_weather_min_interval_us
 
           cond do
             teleport? or (moved? and cooldown_ok?) ->

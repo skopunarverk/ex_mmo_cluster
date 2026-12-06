@@ -452,7 +452,13 @@ defmodule SceneServer.Movement.WeatherSyncTest do
           scale_m: 1.0,
           origin_m: {0.0, 0.0, 0.0},
           cells:
-            for(_z <- 0..15, y <- 0..15, _x <- 0..15, into: <<>>, do: <<if(y == 0, do: 1, else: 0)>>)
+            for(
+              _z <- 0..15,
+              y <- 0..15,
+              _x <- 0..15,
+              into: <<>>,
+              do: <<if(y == 0, do: 1, else: 0)>>
+            )
         },
         %Voxel.ChunkOccupancy{
           coord: {1, 0, 0},
@@ -460,14 +466,22 @@ defmodule SceneServer.Movement.WeatherSyncTest do
           scale_m: 1.0,
           origin_m: {16.0, 0.0, 0.0},
           cells:
-            for(_z <- 0..15, y <- 0..15, _x <- 0..15, into: <<>>, do: <<if(y == 14, do: 1, else: 0)>>)
+            for(
+              _z <- 0..15,
+              y <- 0..15,
+              _x <- 0..15,
+              into: <<>>,
+              do: <<if(y == 14, do: 1, else: 0)>>
+            )
         }
       ],
       regions: for(x <- -1..0, y <- -1..0, z <- -1..0, do: {{x, y, z}, <<>>})
     }
 
     sp_clock = :atomics.new(1, signed: true)
-    sp_source = start_supervised!(Supervisor.child_spec({TestSource, high_low_snapshot}, id: :sp_src))
+
+    sp_source =
+      start_supervised!(Supervisor.child_spec({TestSource, high_low_snapshot}, id: :sp_src))
 
     sp_cfg =
       scene_config(%{
@@ -495,7 +509,9 @@ defmodule SceneServer.Movement.WeatherSyncTest do
         )
       )
 
-    await(fn -> Scene.observe(sp_scene).initialized and :sys.get_state(sp_scene).weather != nil end)
+    await(fn ->
+      Scene.observe(sp_scene).initialized and :sys.get_state(sp_scene).weather != nil
+    end)
 
     low_id = %Session.Identity{session_epoch: 51, scene_id: 9, scene_epoch: 1}
     high_id = %Session.Identity{session_epoch: 52, scene_id: 9, scene_epoch: 1}
@@ -547,7 +563,10 @@ defmodule SceneServer.Movement.WeatherSyncTest do
 
     assert_in_delta f_moved.from.air_temperature_c, expected_from.air_temperature_c, 1.0e-9
     assert f_moved.t1_us - f_moved.t0_us == 2_000_000
-    assert_in_delta expected_from.air_temperature_c - f_moved.to.air_temperature_c, 0.0065 * 20.0, 0.02
+
+    assert_in_delta expected_from.air_temperature_c - f_moved.to.air_temperature_c,
+                    0.0065 * 20.0,
+                    0.02
 
     # 推进 2.1 秒（126 tick）到达 settle 终点，补发 1 帧稳态帧覆盖剩余宏观周期，之后静默
     for _ <- 1..126, do: tick(sp_scene, sp_clock)

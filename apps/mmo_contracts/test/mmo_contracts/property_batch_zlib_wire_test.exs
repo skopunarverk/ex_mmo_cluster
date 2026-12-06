@@ -27,7 +27,8 @@ defmodule MmoContracts.PropertyBatchZlibWireTest do
   defp large_batch(count) do
     epochs =
       for i <- 0..(count - 1), into: <<>> do
-        <<60 * 64 + i::signed-32, 3 * 64 + rem(i, 4)::signed-32, div(i, 64)::signed-32, i + 1::64>>
+        <<60 * 64 + i::signed-32, 3 * 64 + rem(i, 4)::signed-32, div(i, 64)::signed-32,
+          i + 1::64>>
       end
 
     states =
@@ -86,6 +87,7 @@ defmodule MmoContracts.PropertyBatchZlibWireTest do
     assert {:ok, ^small} = Voxel.Codec.decode_m1(small_wire)
 
     large = large_batch(600)
+
     assert {:ok, <<255, 1::16, 3, 7, body_len::32, body::binary-size(body_len)>> = large_wire} =
              Voxel.Codec.encode_m1(large)
 
@@ -114,6 +116,7 @@ defmodule MmoContracts.PropertyBatchZlibWireTest do
 
   test "kind 7 异常头、损坏 zlib、声明长度不符与超限解压统一 fail-closed 拒绝" do
     large = large_batch(400)
+
     {:ok, <<255, 1::16, 3, 7, _len::32, id::binary-size(24), raw_bytes::32, compressed::binary>>} =
       Voxel.Codec.encode_m1(large)
 

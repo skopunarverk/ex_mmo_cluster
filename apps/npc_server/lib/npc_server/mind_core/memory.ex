@@ -264,6 +264,7 @@ defmodule NpcServer.MindCore.Memory do
     now_ms = Keyword.get(opts, :now_ms, System.system_time(:millisecond))
     lane = Keyword.get(opts, :lane, :interactive)
     cid = get_field(observe, :cid) || get_in(observe, [:self, :entity_id])
+
     queries =
       store
       |> build_recall_queries(observe, opts)

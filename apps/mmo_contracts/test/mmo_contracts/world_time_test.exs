@@ -26,7 +26,11 @@ defmodule MmoContracts.WorldTimeTest do
   ]
 
   test "参数三元组是客户端现行冻结值" do
-    assert WorldTime.params() == %{epoch_us: @epoch, game0: 6 * 3_600 * @sec, day_duration_s: 4_200}
+    assert WorldTime.params() == %{
+             epoch_us: @epoch,
+             game0: 6 * 3_600 * @sec,
+             day_duration_s: 4_200
+           }
   end
 
   for {offset, day, hour, minute, weekday} <- @cases do
@@ -86,7 +90,11 @@ defmodule MmoContracts.WorldTimeTest do
              }
     end
 
-    assert WorldTime.params() == %{epoch_us: @epoch, game0: 6 * 3_600 * @sec, day_duration_s: 4_200}
+    assert WorldTime.params() == %{
+             epoch_us: @epoch,
+             game0: 6 * 3_600 * @sec,
+             day_duration_s: 4_200
+           }
   end
 
   test "偏移原值不是十进制整数秒：raise，消息带变量名与原值" do

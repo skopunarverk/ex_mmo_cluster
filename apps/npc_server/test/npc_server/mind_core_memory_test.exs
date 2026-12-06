@@ -938,7 +938,10 @@ defmodule NpcServer.MindCoreMemoryTest do
       }
 
       cfg =
-        Memory.config(%{hindsight: %{url: "http://127.0.0.1:24650", adapter: TimeoutCaptureAdapter}}, 9710)
+        Memory.config(
+          %{hindsight: %{url: "http://127.0.0.1:24650", adapter: TimeoutCaptureAdapter}},
+          9710
+        )
 
       # 共 4 路查询（R1×2 + R2×1 + R3×1）：后台首路超时后应立即熔断，仅实际发 1 次请求，且带 budget="low"
       _log =

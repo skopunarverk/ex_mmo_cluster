@@ -193,6 +193,7 @@ defmodule MmoContracts.MagicWireTest do
 
     [{id, fields}] =
       Map.to_list(delta(sample("structure_record_v2_lamp_born"), &structure_fields/1))
+
     attached = %{id => %{fields | anchor_type: 2}}
 
     assert Codec.decode_structures(body) == {:ok, attached}

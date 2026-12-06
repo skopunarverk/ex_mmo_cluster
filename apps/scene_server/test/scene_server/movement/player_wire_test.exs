@@ -149,7 +149,9 @@ defmodule SceneServer.Movement.PlayerWireTest do
       }
     }
 
-    assert {:ok, fast_batch, fast_stats} = PlayerWire.property_batch(id, compact_snapshot, true, box)
+    assert {:ok, fast_batch, fast_stats} =
+             PlayerWire.property_batch(id, compact_snapshot, true, box)
+
     assert fast_batch.preencoded_payload == payload
     assert fast_stats.epochs == direct_stats.epochs
     assert fast_stats.body_bytes == direct_stats.body_bytes
