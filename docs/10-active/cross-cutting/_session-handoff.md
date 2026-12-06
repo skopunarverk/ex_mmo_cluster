@@ -1,7 +1,13 @@
-# 当前会话接力：青岚 `20261205-qinglan-r8`（Hello 60）全线收口上线与后续方向（2026-12-05）
+# 当前会话接力：青岚 `20261206-qinglan`（Hello 61）如园性能与稳定性根治上线与后续方向（2026-12-06）
 
-**当前停点（双仓主干统一：`ex_mmo_cluster` `master` + 同级 `../Voxim` `main`，历史已合入分支与 worktree 已清理）**：
-- **最新全线收口与上线（2026-12-05，`20261205-qinglan-r8`，Hello 60）**：
+**当前停点（双仓主干统一：`ex_mmo_cluster` `master` + 同级 `../Voxim` `main`）**：
+- **最新上线（2026-12-06，`20261206-qinglan`，Hello 61）**：
+  - **如园（Scene 2）空气墙与移动拉回三大根因全量根治并上线**（服务端 `14e5393d` / 客户端 `9da1cd23`）：
+    1. `deploy/docker-compose.yml` 为 `hindsight` 施加 `cpus: "0.5"` / `cpu_shares: 256` 硬上限，`NpcServer.MindCore.MemoryLimiter` 新增按操作超时冷却退避（`5000 ms`）与 `:background` 串行低预算快速失败；
+    2. 新增独立 Rust DirtyCpu NIF `apps/voxel_region/native/voxim_projection`（`encode_epoch_chunks` + `project_region_body`）与 `CanonicalFeed` 18/27 碰撞区块缓存（`EpochChunk` 编码 16.1× 提速、碰撞重投影 22.5× 提速，未触动 `voxim_worldgen` 与 `VoximMovement/Native`）；
+    3. 协议升级至 **Hello 61**：M1 Voxel 新增 `kind 7` 透明 zlib 压缩 `PropertyBatch`（`>= 4096 B` 压缩，有界 `:zlib.safeInflate` 上限 `256 MiB`）+ `CanonicalFeed` 后台预编码 + `PlayerWire` 零拷贝热路径（`0.002 ms`），如园线流量由 `47.72 MiB` 压至 `6.73 MiB`（7.09×）。
+  - **青岚生产已上线**：`voxim-server:20261206-qinglan` + `Package-20261206-qinglan` 通过包边界 8/8、本地同镜像硬门禁 26/26、生产零玩家门禁全量备份热切 29/29（`hindsight` 稳锁 `0.5` vCPU / `~1.0 GiB`，4/4 NPC 运行中，0 报错，宿主机 `load average` 由 `5.7–7.4` 降至 `1.34`）与公网启动器 `public` 频道激活及 HTTPS Ed25519 增量升级校验（87/87，仅 `12.55 MiB`，耗时 `2.76 s`）；详见 `../Voxim/Docs/Playtest/release-20261206-qinglan.md`。
+- **前序全线收口与上线（2026-12-05，`20261205-qinglan-r8`，Hello 60）**：
   - **全线合入主干并推送 `origin`**：融合 `r6`/`r7` 与 MindCore 降本增强（`41cc394d`）、Hello 59 自我伤口促愈（`3dc3f9fe` / `2b87fecb`，魔法目录 `52ef1a0e…` 20 预设含 `self_wound_repair`）、施法符文分阶段视觉特效（`24873809`）与 S1–S4 服务端权威时空天气（`6d86d204` / `f89a7a09`，Hello 60：`WorldClock kind 35` + `WeatherFrame kind 36`，保留 70 分钟游戏日 `day_duration_s=4200`，退役 `DA_WeatherClimate_TestOnly`）；清理双仓全部已合入分支与 worktree（保留 4 条历史 stash、`Voxim` 实验分支 `dyzdyz010/npc-locomotion-mm-probe` 及未跟踪素材 `Captures/*` / `Docs/UI/Prototypes/*`）。
   - **青岚生产已上线**：`voxim-server:20261205-qinglan-r8` + `Package-20261205-qinglan-r8` 通过包边界 8/8、本地同镜像硬门禁 23/23、生产零玩家门禁全量备份热切 27/27（Hindsight 未重启，4/4 NPC 运行中，0 报错）与公网启动器 `public` 频道激活及 HTTPS Ed25519 增量升级校验（87/87，仅 26.73 MiB）；详见 `../Voxim/Docs/Playtest/release-20261205-qinglan-r8.md`。
 - **前序已完成（2026-12-04）**：**6 批生产修复原子提交（`18c42e4c` → `e0d49592`）+ 修复后 48 游戏小时跨日复测全量通过**：
