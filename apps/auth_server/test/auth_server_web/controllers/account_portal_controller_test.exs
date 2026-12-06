@@ -155,4 +155,35 @@ defmodule AuthServerWeb.AccountPortalControllerTest do
       refute body =~ "access_token"
     end
   end
+
+  test "account pages embed the Voxim C1 brand mark and favicon matching static logo.svg" do
+    body = build_conn() |> get("/auth/login") |> html_response(200)
+
+    [_, encoded_favicon] =
+      Regex.run(
+        ~r/<link rel="icon" type="image\/svg\+xml" href="data:image\/svg\+xml;base64,([^"]+)"/,
+        body
+      )
+
+    decoded_svg = Base.decode64!(encoded_favicon)
+
+    static_svg =
+      Path.expand("../../../priv/static/images/logo.svg", __DIR__)
+      |> File.read!()
+      |> String.replace("\r\n", "\n")
+      |> String.trim()
+
+    assert decoded_svg == static_svg
+    assert decoded_svg =~ ~s(viewBox="0 0 64 64")
+    assert decoded_svg =~ "#0d0f12"
+    assert decoded_svg =~ "#5AC4B8"
+    assert decoded_svg =~ "#C78A52"
+    refute decoded_svg =~ "#FD4F00"
+
+    [brand_mark] = Regex.run(~r/<span class="sk-brand__mark"[^>]*>.*?<\/span>/s, body)
+    assert brand_mark =~ ~s(class="sk-brand__svg")
+    assert brand_mark =~ "#5AC4B8"
+    refute brand_mark =~ "<title>"
+    assert body =~ ~s(<span class="sk-brand__name">VOXIM</span>)
+  end
 end

@@ -20,7 +20,9 @@ defmodule AuthServerWeb.AccountUI do
     violet: "#8c7cff",
     magenta: "#ff7bcb",
     gold: "#ffcc7a",
-    positive: "#79f0cb"
+    positive: "#79f0cb",
+    # Voxim C1「素石 · 玉衡」青玉主色，供账号页标志框与邮件页眉共用。
+    jade: "#5ac4b8"
   ]
   @fonts [
     sans: ~s(Inter, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif),
@@ -35,14 +37,22 @@ defmodule AuthServerWeb.AccountUI do
 
   @css_path Path.join(__DIR__, "account_ui.css")
   @js_path Path.join(__DIR__, "account_ui.js")
+  # 品牌图标唯一来源：由 Voxim 仓 Docs/Brand/Voxim/svg/voxim-appicon-dark.svg（同 favicon.svg）同步。
+  @logo_path Path.expand("../../../priv/static/images/logo.svg", __DIR__)
   @external_resource @css_path
   @external_resource @js_path
+  @external_resource @logo_path
   @style "<style>" <> @root <> File.read!(@css_path) <> "</style>"
   @script "<script>" <> File.read!(@js_path) <> "</script>"
-  @favicon "data:image/svg+xml;base64," <>
-             Base.encode64(
-               ~S|<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse"><stop stop-color="#61d9ff"/><stop offset=".55" stop-color="#8c7cff"/><stop offset="1" stop-color="#ff7bcb"/></linearGradient></defs><path fill="none" stroke="url(#g)" stroke-width="4" d="M32 6 54 19v26L32 58 10 45V19Z"/><path fill="url(#g)" d="m32 17 13 8v15l-13 8-13-8V25Zm0 6-7 4v10l7 4 7-4V27Z"/></svg>|
-             )
+  @logo_svg @logo_path |> File.read!() |> String.replace("\r\n", "\n") |> String.trim()
+  @favicon "data:image/svg+xml;base64," <> Base.encode64(@logo_svg)
+  # 页头内联标志只作视觉装饰（外层链接已带 aria-label），去掉 <title> 避免悬停弹出多余提示。
+  @brand_mark_svg @logo_svg
+                  |> String.replace(~r/\s*<title>.*?<\/title>\s*/s, "\n")
+                  |> String.replace(
+                    ~s(role="img" aria-label="Voxim"),
+                    ~s(class="sk-brand__svg" aria-hidden="true" focusable="false")
+                  )
 
   @doc "设计 token 色值，供无法使用 CSS 变量的邮件内联样式读取。"
   def color(name), do: Keyword.fetch!(@tokens, name)
@@ -65,7 +75,8 @@ defmodule AuthServerWeb.AccountUI do
       assign(assigns,
         style: Phoenix.HTML.raw(@style),
         script: Phoenix.HTML.raw(@script),
-        favicon: @favicon
+        favicon: @favicon,
+        brand_mark: Phoenix.HTML.raw(@brand_mark_svg)
       )
 
     ~H"""
@@ -78,7 +89,7 @@ defmodule AuthServerWeb.AccountUI do
         <meta name="theme-color" content="#060812" />
         <meta name="robots" content="noindex" />
         <title>{@title} · Voxim 账号</title>
-        <link rel="icon" href={@favicon} />
+        <link rel="icon" type="image/svg+xml" href={@favicon} />
         {@style}
       </head>
       <body class="sk-shell ac">
@@ -89,7 +100,7 @@ defmodule AuthServerWeb.AccountUI do
         <header class="sk-header">
           <div class="sk-container sk-header__inner">
             <a class="sk-brand" href={@home} aria-label="Voxim 账号首页">
-              <span class="sk-brand__mark" aria-hidden="true"></span>
+              <span class="sk-brand__mark" aria-hidden="true">{@brand_mark}</span>
               <span class="sk-brand__copy">
                 <span class="sk-brand__name">VOXIM</span>
                 <span class="sk-brand__tagline">{@tagline}</span>

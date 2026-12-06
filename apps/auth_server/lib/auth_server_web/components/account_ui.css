@@ -18,20 +18,18 @@
   }
   .sk-brand { display: inline-flex; align-items: center; gap: 0.75rem; color: inherit; text-decoration: none; }
   .sk-brand__mark {
-    position: relative; display: grid; width: 2rem; aspect-ratio: 1; place-items: center;
-    border: 1px solid color-mix(in srgb, var(--sk-color-violet) 55%, transparent); border-radius: 50%;
-    box-shadow: 0 0 18px color-mix(in srgb, var(--sk-color-violet) 12%, transparent);
-    transition: rotate 350ms var(--sk-ease-emphasized), border-color 220ms, box-shadow 220ms;
+    position: relative; display: inline-flex; flex: none; width: 2.25rem; height: 2.25rem;
+    align-items: center; justify-content: center; overflow: hidden;
+    border: 1px solid color-mix(in srgb, var(--sk-color-jade) 42%, transparent); border-radius: 22.5%;
+    background: #0d0f12;
+    box-shadow: 0 0 18px color-mix(in srgb, var(--sk-color-jade) 18%, transparent);
+    transition: transform 220ms var(--sk-ease-emphasized), border-color 220ms, box-shadow 220ms;
   }
-  .sk-brand__mark::before, .sk-brand__mark::after { position: absolute; content: ""; border-radius: 50%; }
-  .sk-brand__mark::before { inset: 0.32rem; border: 1px solid color-mix(in srgb, var(--sk-color-cyan) 45%, transparent); }
-  .sk-brand__mark::after {
-    width: 0.22rem; aspect-ratio: 1; background: var(--sk-color-text);
-    box-shadow: 0 -0.72rem 0 var(--sk-color-violet), 0 0 10px var(--sk-color-cyan);
-  }
+  .sk-brand__svg { display: block; width: 100%; height: 100%; }
   .sk-brand:hover .sk-brand__mark {
-    rotate: 24deg; border-color: var(--sk-color-cyan);
-    box-shadow: 0 0 24px color-mix(in srgb, var(--sk-color-cyan) 18%, transparent);
+    transform: translateY(-1px) scale(1.03);
+    border-color: color-mix(in srgb, var(--sk-color-jade) 78%, transparent);
+    box-shadow: 0 0 24px color-mix(in srgb, var(--sk-color-jade) 30%, transparent);
   }
   .sk-brand__copy { display: grid; gap: 0.28rem; }
   .sk-brand__name { display: block; font: 650 0.76rem/1 var(--sk-font-sans); letter-spacing: 0.18em; }
@@ -75,7 +73,7 @@
     .sk-footer__meta { justify-items: start; }
   }
   @media (prefers-reduced-motion: reduce) {
-    .sk-product-nav a, .sk-link, .sk-button, .sk-skip-link { transition-duration: 0.01ms; }
+    .sk-brand__mark, .sk-product-nav a, .sk-link, .sk-button, .sk-skip-link { transition-duration: 0.01ms; }
   }
 }
 

@@ -122,7 +122,7 @@ defmodule AuthServerWeb.AccountEmail do
               >
                 <tr>
                   <td style={"padding:0 4px 20px;color:#{@c.(:text)};font:600 12px/1 #{@mono};letter-spacing:4px;"}>
-                    <span style={"color:#{@c.(:violet)};"}>◆</span>&nbsp; VOXIM
+                    <span style={"color:#{@c.(:jade)};"}>◆</span>&nbsp; VOXIM
                     <span style={"color:#{@c.(:dim)};"}>/ ACCOUNT</span>
                   </td>
                 </tr>

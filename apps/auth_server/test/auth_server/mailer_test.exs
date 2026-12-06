@@ -66,6 +66,10 @@ defmodule AuthServer.MailerTest do
 
     assert text =~ "邮箱验证码：042517"
     assert html =~ ">042517</div>"
+    assert html =~ "color:#5ac4b8;"
+    assert html =~ "VOXIM"
+    refute html =~ "<img"
+    refute html =~ "<svg"
     refute html =~ "href="
   end
 end

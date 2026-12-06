@@ -471,4 +471,66 @@ defmodule SceneServer.Movement.SurfaceResponseTest do
     assert abs(vx_rev1) < 1.0e-6
     assert vx_rev2 > 1.0
   end
+
+  test "深水（3 m）按住 ACTION_JUMP 经真实 NIF 踩水上浮并登上 +1 m 堤岸，浅水按住 ACTION_JUMP 坠落仍产生腿伤",
+       %{body_store: bs} do
+    # 构造 x ∈ [0, 8) 为 3 m 满水池（池底 y=1.0、水面 y=4.0），x ∈ [8, 16) 为高出水面 1 m 的实心堤岸（岸顶 y=5.0）。
+    cells =
+      for _z <- 0..15, y <- 0..15, x <- 0..15, into: <<>> do
+        code =
+          cond do
+            y == 0 -> 1
+            x < 8 and y in 1..3 -> 136
+            x >= 8 and y in 1..4 -> 1
+            true -> 0
+          end
+
+        <<code::8>>
+      end
+
+    pool_with_bank = %ChunkOccupancy{
+      coord: {0, 0, 0},
+      n: 16,
+      scale_m: 1.0,
+      origin_m: {0.0, 0.0, 0.0},
+      cells: cells
+    }
+
+    jump = Movement.Codec.action_jump()
+    p0 = build_player(bs, [pool_with_bank], 8041, {6.5, 1.91, 8.0}, 1)
+
+    {final, landed?} =
+      Enum.reduce_while(1..240, {p0, false}, fn tick, {st, _} ->
+        flags = if tick == 1 or st.water_immersion > 0.05, do: jump, else: 0
+        next = step_ticks(st, tick..tick, fn _ -> {32767, 0, flags} end)
+        {px, py, _pz} = next.state.position
+        foot_y = py - @profile_struct.half_height
+
+        if px > 8.2 and foot_y >= 4.99 and next.state.grounded == 1 and
+             next.water_immersion == 0.0 do
+          {:halt, {next, true}}
+        else
+          {:cont, {next, false}}
+        end
+      end)
+
+    assert landed?,
+           "3m pool player should climb +1m bank (y=5.0), got pos=#{inspect(final.state.position)} grounded=#{final.state.grounded} alpha=#{final.water_immersion}"
+
+    # 浅水（0.375 m）10 m 坠落全程按住 ACTION_JUMP，仍须高接近速度触底产生腿伤（防免摔漏洞）。
+    shallow_pool =
+      layer_chunk({0, 0, 0}, fn
+        0 -> 1
+        1 -> 131
+        _ -> 0
+      end)
+
+    shallow_final =
+      build_player(bs, [shallow_pool], 8042, {8.0, 1.0 + 0.9 + 0.01 + 10.0, 8.0}, 0)
+      |> step_ticks(1..120, fn _ -> {0, 0, jump} end)
+
+    assert shallow_final.body.traumas[:legs] != nil
+    assert shallow_final.body.traumas[:legs].depth > 0.20
+    assert Body.life(shallow_final.body) < 85
+  end
 end
