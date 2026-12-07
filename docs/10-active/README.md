@@ -97,3 +97,7 @@
 旧 XZ tile column、VHI/heightmap、finite-Y、近远交接与 VLOD 阶段稿已移入 [`../20-archive/voxel-far-field/`](../20-archive/voxel-far-field/)；只保留历史证据，不得作为当前设计。
 
 - [施法前摇与移动约束（Hello34）](movement-sync/2026-09-29-cast-actions.md)：当前动作 owner、工具互斥与验证入口。
+
+### floating-island
+
+- [`2026-12-07-galaxia-floating-island-design.md`](floating-island/2026-12-07-galaxia-floating-island-design.md) — 大规模定时移动浮空岛（Galaxia 公会本部，5 km 直径 / 1 km 离地 / 16 m 对齐路径点 / 断桥保留与航道清障 / 主城+玩家领域 / 客户端双域 LOD）正式路线与 F1–F6 切片设计；F1 空间契约与公会领地权限基座已完成。

@@ -1,0 +1,163 @@
+---
+status: active
+subsystem: floating-island
+created: 2026-12-07
+owner: ex_mmo_cluster + Voxim
+---
+
+# 大规模定时移动浮空岛（Galaxia 公会本部）架构设计与实施路线
+
+> **分类**：全局系统功能（跨服务端多体素域基础设施、权威调度、航道清障、混合领地权限与客户端双域 LOD 合成）。
+>
+> **状态**：`active`（2026-12-07 拍板并建双仓工作区 `feat/floating-island`，当前正在推进 **切片 F1**）。
+
+---
+
+## 1. 产品目标与已拍板口径
+
+为世界上最大公会 **Galaxia** 的本部建立一套可长期演化的浮空岛运行时能力，用户已拍板核心约束如下：
+
+1. **体量与空间尺度**：直径 **5 km**（`5000 m`，半径 `2500 m`），悬停高度约 **离地 1 km**（`Y ≈ +1000 m`）。
+2. **离散对齐移动**：
+   - 不需要连续物理飞行或旋转；与昼夜时钟（`MmoContracts.WorldTime`）同源定时离散移动（例如每游戏日移动若干格，或沿路径点序列周期步进）。
+   - **锚点严格对齐整数格网**：默认强制对齐到 `16 m`（`1 chunk`）整数倍（可配置为 `16 m` 或 `64 m` 区域倍数，不允许亚格或旋转）。
+3. **直达大桥、断桥与航道清障规则**：
+   - 大陆玩家可在主世界修建直达浮空岛的高空大桥，上桥过程中应从远景到近景（L5 → L0）**平滑逐步看到岛上真实内容**，并在桥头平滑踏上浮空岛。
+   - **岛移走后，原大陆一侧的桥保留为断桥**（不随岛删除，下次岛巡航回到同一路径点时严丝合缝重新对接）。
+   - **岛移向新路径点时，与新位置岛体包络重叠的主世界障碍直接拆除**（保障新落位空间洁净、杜绝两域实体重叠穿模）。
+4. **岛内混合领地模式**：
+   - 兼顾 **主城**（系统保留 `:reserved` 或 Galaxia 公会组织权限 `{:guild, org_id}`）与 **玩家领域**（公会成员/玩家个人领地认领）。
+
+---
+
+## 2. 证据优先决策：为什么采用「独立体素域 + 对齐锚点」
+
+### 2.1 体量约束（排除“主世界内搬运体素”）
+
+- 直径 `5000 m` 投影面积约 `19.6 km²`；若岛体平均厚度 `200–400 m`，宏格体量达 **40 亿–80 亿格**，覆盖 **2 万–4 万个 `64³ m` L0 region**。
+- 若直接将浮空岛存为单一主世界 overlay 并在定时移动时擦除重写：单次移位将引发几十亿格写入、全部建筑/Prefab/附件/属性行重定位与全图 L1–L5 粗层雪崩重建，工程不可行。
+
+### 2.2 工业界既有实践依据（`AGENTS.md` §2.2 #8）
+
+| 参考实践 | 核心思想 | 与本项目约束的对应与取舍 |
+| --- | --- | --- |
+| **Valkyrien Skies**（Minecraft Shipyard / Local Frame） | 将可移动体素结构隔离在独立的局部坐标系（Shipyard）中，块更新、光照、实体都在局部静态网格运行，通过局部↔世界变换矩阵映射外部可见与碰撞。 | **采纳“独立静态局部域 + 坐标变换”**；**舍弃任意旋转与 6-DoF 连续刚体**，因为用户只需要定时离散平移且网格对齐，从而消除非轴对齐碰撞与旋转网格开销。 |
+| **Space Engineers / VRage Multi-Grid** | 每个独立结构是顶层 Grid 实体，拥有独立稀疏体素存储与局部写权威，渲染通过单份变换偏移提交 GPU。 | **采纳独立权威域（多 `VoxelRegion.World` 实例）与 GPU/ISM 整域偏移**；岛内编辑、热、液体、保护区完全复用既有 `VoxelRegion.World` 零特判。 |
+| **Unreal Engine 5 LWC (`double` / `FDFVector`)** | CPU 使用 64 位双精度坐标，渲染按相机/相对原点提交以避免远距浮点抖动。 | **采纳**：Voxim 已经按 `FInt64Vector` / `double` 处理 canonical 坐标，外部域只需以相对观察点 $P_{\text{island}} = P_{\text{main}} - A$ 驱动现有 `FVoxelLodWorld` 并给呈现实例加整数偏移 $+A$，即可复用全部 L0–L5 管线与 Nanite ISM。 |
+
+### 2.3 核心架构总览
+
+```mermaid
+flowchart TB
+  Clock["MmoContracts.WorldTime<br/>全服唯一昼夜钟 SSOT"] --> Schedule["MmoContracts.FloatingIsland<br/>纯路径点/对齐锚点/包络与清障契约"]
+  Schedule --> Coord["WorldServer.FloatingIsland<br/>定时移位协调者 & 航道清障编排"]
+
+  subgraph MainDomain["主世界域 (world_id = 0)"]
+    MW["VoxelRegion.World (main)"]
+    MS["Scene(s) (main)"]
+  end
+
+  subgraph IslandDomain["Galaxia 浮空岛域 (world_id = 1)"]
+    IW["VoxelRegion.World (galaxia)<br/>5 km 浮空岛 baseline + overlay + 混合保护区"]
+    IS["Scene(s) (galaxia)"]
+  end
+
+  Coord -- "1. 到达换泊时刻：向主世界提交新包络清障事务" --> MW
+  Coord -- "2. 广播新锚点 A(step) & 清障完成 seq" --> MS
+  Coord -- "2. 广播新锚点 A(step)" --> IS
+  MS <-- "桥头 3D 接缝：碰撞 chunk 注入 + 跨世界移交" --> IS
+
+  subgraph Client["Voxim 客户端"]
+    CW0["FVoxelLodWorld (active)<br/>P_active → L0..L5 + 碰撞 + 交互"]
+    CW1["FVoxelLodWorld (external)<br/>P_ext = P_active ∓ A → L0..L5 只读渲染 (+A 偏移)"]
+  end
+```
+
+---
+
+## 3. 系统正交自查清单（开工前必过）
+
+对照 [`docs/30-reference/overview/2026-06-27-架构设计指导思想-系统正交.md`](../../30-reference/overview/2026-06-27-架构设计指导思想-系统正交.md)：
+
+1. **对外承诺的不变量与时间性维护**：
+   - **锚点唯一性与对齐不变量**：任意时刻 `t_us`，所有节点对同一浮空岛配置算出的目标步骤 `step` 与锚点 `anchor`（16 m 对齐）完全一致；权威生效锚点 `active_step` 只有在**主世界航道清障事务持久化提交成功后**才推进，绝不出现“岛已经挪到新位置但旧障碍还没拆、两域体素重叠”的半态。
+   - **时间性活性**：由 `WorldServer.FloatingIsland` 自己维护定时器与重启冷恢复对齐（对比 `WorldTime` 目标步与持久化已清障步 `applied_step`），不依赖外部一次性触发；客户端登录/重连时随会话快照一次下发当前权威锚点与下一次移动时刻，移动切换时走可靠广播。
+2. **跨系统依赖（显式契约 vs 隐式假设）**：
+   - 主世界与浮空岛两个 `VoxelRegion.World` **互不持有对方引用，不做跨 World 分布式事务**。
+   - 清障由编排者 `WorldServer.FloatingIsland` 以 `:operator` 主体向主世界提交幂等清障批（带唯一 `clearance_key = {island_id, step}` 防重）；失败显式停留在旧 `active_step` 并打结构化错误日志，**禁止静默跳过清障直接切锚点**。
+   - 客户端双域视图彼此只共享只读不可变 `anchor` 偏移，外部域绝不反向写入权威世界，也不参与另一域的编辑意图裁决。
+3. **正交性核查**：
+   - 浮空岛拥有独立 `VoxelRegion.World` 后，其 2D XZ `Protection` 与 `Climate` 天然与主世界正下方地面彻底正交，无需把全服 `Protection` 强行改复杂成 3D 八叉树索引即可零冲突共存。
+   - 岛内仅需按 `protection.ex` 既有预留（`holder` 类型开放）增加 `{:guild, org_id}` 写权限模型与分区准入，不破坏既有单人认领和 `:reserved`。
+4. **单域交互边界**：
+   - 玩家在主世界桥上只与主世界体素交互；踏过桥头切入浮空岛域后只与浮空岛体素交互。视觉上两域全级 LOD 平滑可见，接缝处只读注入边界碰撞 chunk，保持写路径绝对单域。
+
+---
+
+## 4. 关键机制细则
+
+### 4.1 定时路径点与对齐契约（Slice F1 落地）
+
+- **时间源**：严格复用 `MmoContracts.WorldTime.at(t_us, clock_params)` 的昼夜日 `day` 与 `minute_of_day`（不另建日历）。
+- **调度模式**（同一纯数据结构 `MmoContracts.FloatingIsland.Route` 表达，两种常见设定自然统一）：
+  - **循环/往返路径点序列（`waypoints`）**：显式列出若干 `16 m` 对齐的 `{x, y, z}` 锚点，按 `interval_days`（如每 1 游戏日）与 `move_minute_of_day`（如每日 06:00，即 `360`）推进到下一路径点；支持 `:loop`（首尾循环）与 `:ping_pong`（折返往复）模式。
+  - **定步巡航生成辅助**：若策划希望“每天沿路径挪几格（如 16 m / 64 m）”，可在构造路径点时用线性插值展开为对齐路径点序列，运行时只消费唯一一种 `waypoints` 契约（极简、零双轨）。
+- **步号（`step`）定义**：
+  - 给定配置 `start_day`、`move_minute_of_day`、`interval_days`：
+    - 当 `day < start_day`（或 `day == start_day and minute_of_day < move_minute_of_day`）时 `step = 0`（停在 0 号起始点）；
+    - 否则每经过 `interval_days` 个昼夜日，`step` 单调加 1。
+  - 每个 `step` 唯一映射到 `waypoint_index` 与 `anchor = {ax, ay, az}`（要求 `rem(ax, alignment) == 0`、`rem(ay, alignment) == 0`、`rem(az, alignment) == 0`，默认 `alignment = 16`）。
+
+### 4.2 岛体包络、断桥保留与航道障碍拆除
+
+- 浮空岛在局部坐标系内拥有不可变的几何包络 `envelope = %{bounds: {{lx0, ly0, lz0}, {lx1, ly1, lz1}}, radius_m: r, shape: :cylinder | :box}`（默认直径 5 km → `radius_m = 2500`，局部半开盒包围整个倒锥底部到最高安全净空）。
+- **离开旧锚点 $A_{\text{old}}$**：**不对主世界做任何删除**，原有直达大桥留在主世界原地成为断桥；当未来 `anchor` 再次回到 $A_{\text{old}}$ 时，断桥与岛体重新对齐。
+- **落位新锚点 $A_{\text{new}}$**：
+  - 障碍清障空间 = 新包络在主世界坐标系的投影 `clearance_box(envelope, A_new)`（可带外扩安全余量 `margin_m`）；
+  - **关键优化**：主世界高空 `Y ≈ 800–1300 m` 绝大多数区域是纯空气，**绝不能逐格扫描几十亿空气格**！清障只扫描主世界与 `clearance_box` 相交的**非空 overlay 宏格、细化槽（refined）、Prefab 实例根树、附件与有限液/散体**，只把实际存在的障碍物置空（空气 `0`）并清理受影响实例树与附件；
+  - 航道包络内如触及主世界某玩家的保护区：因为高空航道清障以 `:operator` 权威执行，允许直接清除处于新包络三维空间内的主世界障碍体素（只清包络内 3D 空间，不销毁下方地面的保护区记录与地面建筑！）。
+
+### 4.3 岛内混合领地（主城 + 玩家领域）
+
+- `VoxelRegion.Protection` 保持现有纯值结构与 256 m 桶索引，扩展点：
+  1. 新增组织持有者 `{:guild, org_id}`（与既有 `{:character, cid}`、`:reserved` 并列）；
+  2. `Access.authorize_cells/4` 增加可选角色组织上下文（如 `actor.guild_id` / 权限角色），使属于该公会的授权成员可修改 `{:guild, org_id}` 区域（或按配置：主城核心区用 `:reserved` 全员只读、公会公共区用 `{:guild, org_id}` 限公会授权成员编辑、外围玩家区开放个人 `{:character, cid}` 认领）；
+  3. 岛内可划定“允许个人认领的合法区域/禁止在主城附近认领”，由既有的 `Claims` 规则门控，不污染主世界规则。
+
+### 4.4 客户端直达大桥的渐进视觉与接缝体验（Slice F5–F6）
+
+- 客户端同时持有两个 `FVoxelLodWorld`（主活跃域 + 外部可见域）：
+  - 玩家在主世界桥上（位置 $P_{\text{main}}$）：外部域（浮空岛）以 $P_{\text{island}} = P_{\text{main}} - A$ 运行 `UpdateView`（L5 → L0 随爬桥距离自动渐进细化），渲染 ISM 统一施加世界平移 $+A$；
+  - 玩家踏上浮空岛后（位置 $P_{\text{island}}$）：主世界成为外部域，以 $P_{\text{main}} = P_{\text{island}} + A$ 运行 `UpdateView` 并施加平移 $-A$（或始终保持渲染原点在主世界坐标、仅对浮空岛加 $+A$，避免切域瞬间整屏坐标跳变）。
+- **接缝碰撞桥接**：当角色进入距浮空岛包络 `<= 64 m` 的接驳带时，服务端与客户端在移动碰撞层按对齐偏移 `±A` 将对面域的边界只读 chunk 碰撞体并入碰撞 world，直到角色跨过切域面完成跨 World Scene 移交。
+
+---
+
+## 5. 分阶段垂直切片路线（F1–F6）
+
+| 切片 | 范围与可验证交付物 | 依赖 | 状态 |
+| --- | --- | --- | --- |
+| **F1（本轮）** | 纯空间与路径点调度契约 `MmoContracts.FloatingIsland`（16 m 对齐、复用 `WorldTime`、循环/折返步进、双域坐标换算、3D 包络与清障空间计算）+ `VoxelRegion.Protection` 组织持有者 `{:guild, org_id}` 与 `Access` 授权扩展 + 完整算法/单元与权限测试 | 无 | **进行中** |
+| **F2** | 服务端多 `VoxelRegion.World` 实例注册与路由（`world_id` 标识、独立目录/页存储/HTTP Region 接口扩展）+ 浮空岛 5 km 地形生成基底 kernel（倒锥岩体+平坦/山丘顶面+L1–L5 预烘） | F1 | 待开展 |
+| **F3** | 服务端 `WorldServer.FloatingIsland` 定时调度器 + 主世界“稀疏障碍三维清障提交”（只清非空 overlay/实例/附件，零扫描纯空气，幂等防重 `clearance_key`）+ 断桥保留集成测试 | F1, F2 | 待开展 |
+| **F4** | 跨 World 传送信标（按实时锚点算距离）+ 岛边跳落越界切回主世界 + 岛内主城/公会区/玩家领地认领准入规则 | F2, F3 | 待开展 |
+| **F5** | 客户端双域 `FVoxelLodWorld` 合成渲染（外部域按相对观察点驱动 L0–L5 渐进细化 + 整数偏移渲染）+ 锚点同步线协议 + 1 km 高空云雾与 `LoadRadiusY` 校准 | F3 | 待开展 |
+| **F6** | 桥头接缝双域只读碰撞 chunk 注入 + 跨 World 无缝走上桥/上岛移交 + 真实双客户端短场景验收（地面仰望→上桥渐进看清→上岛→定时移位变断桥→航道障碍拆除） | F4, F5 | 待开展 |
+
+---
+
+## 6. 测试矩阵（遵循 `Voxim/Docs/Testing.md`）
+
+### F1 测试说明（当前切片）
+
+- **契约与不变量**：
+  1. `MmoContracts.FloatingIsland` 路径配置一次校验：非空路径点、全部路径点按 `alignment`（默认 16 m）三轴整除对齐、合法 `interval_days >= 1`、`move_minute_of_day in 0..1439`、合法 `mode in [:loop, :ping_pong]`、合法 3D 包络；非法配置在边界显式返回 `{:error, reason}`。
+  2. 确定性定时步进：基于 `MmoContracts.WorldTime.at/2` 手算样例，验证起始日前停留在 step 0、跨过 `move_minute_of_day` 瞬间步进、`:loop` 与 `:ping_pong` 周期行为、`next_move_at_us/3` 与 `step_at/3` 严格自洽（下一时刻恰好步进 +1，早 1 微秒仍为当前步）。
+  3. 双域坐标互换可逆性：宏格、chunk、region 及浮点坐标在 `local_to_main` ↔ `main_to_local` 往返严格恒等（含负坐标）。
+  4. 3D 包络与清障判定：圆柱/盒形包络内障碍命中检测、离散移动后“旧锚点桥不在新清障区内（断桥保留）”与“新锚点航道内高塔/桥梁命中清障区（障碍拆除）”。
+  5. `VoxelRegion.Protection` + `VoxelRegion.Access`：支持 `{:guild, org_id}` 持有者；所属公会成员凭公会身份获准编辑、非公会成员被拒 `:protected_region`；`:reserved` 保持全员角色不可写；既有 `{:character, cid}` 与野外逻辑零回归。
+- **层次与依赖**：2.1 纯算法单测（不启 DB/World/网络）+ `VoxelRegion.Access` / `Protection` 现有回归测试。
+- **不覆盖范围**：F1 不涉及多 World 进程启动、PostgreSQL 持久化、Rust worldgen kernel、QUIC 协议或 UE 客户端渲染（分别在 F2–F6 覆盖）。
+- **执行命令（WSL Linux）**：
+  - `cd apps/mmo_contracts && mix test test/mmo_contracts/floating_island_test.exs`
+  - `cd apps/voxel_region && mix test --no-start test/access_test.exs test/protection_identity_test.exs`

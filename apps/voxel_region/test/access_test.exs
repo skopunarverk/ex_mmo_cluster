@@ -40,7 +40,10 @@ defmodule VoxelRegion.AccessTest do
       assert {:error, :forbidden} = Access.authorize({:genesis, 1}, :world_authoring)
       assert :ok = Access.authorize(:operator, :gm_build, %{gm_tools: true})
       assert {:error, :gm_disabled} = Access.authorize(:operator, :gm_build)
-      assert {:error, :forbidden} = Access.authorize({:character, 1}, :gm_build, %{gm_tools: true})
+
+      assert {:error, :forbidden} =
+               Access.authorize({:character, 1}, :gm_build, %{gm_tools: true})
+
       assert :ok = Access.authorize({:character, 1}, :read)
     end)
   end
@@ -99,11 +102,87 @@ defmodule VoxelRegion.AccessTest do
 
     capture_log(fn ->
       assert {:error, :protected_region} =
-               Access.authorize_writes({:character, 1}, p, fn -> MapSet.new([{20, 0, 20}, {5, 0, 5}]) end)
+               Access.authorize_writes({:character, 1}, p, fn ->
+                 MapSet.new([{20, 0, 20}, {5, 0, 5}])
+               end)
     end)
 
     refute Access.writable?({:genesis, 1}, p, [{5, 0, 5}])
     assert Access.writable?(:operator, p, [{5, 0, 5}])
+  end
+
+  test "混合领地（Galaxia 浮空岛模式）：主城 :reserved 全员不可写、公会区 {:guild, id} 限本会成员、个人领地限本人" do
+    p =
+      VoxelRegion.Protection.apply(
+        VoxelRegion.Protection.new(),
+        %{
+          {1, 1} => %{
+            holder: :reserved,
+            min: {0, 0},
+            max: {9, 9},
+            created_seq: 1,
+            created_by: nil
+          },
+          {2, 1} => %{
+            holder: {:guild, 77},
+            min: {20, 0},
+            max: {39, 19},
+            created_seq: 2,
+            created_by: nil
+          },
+          {3, 1} => %{
+            holder: {:character, 101},
+            min: {50, 0},
+            max: {59, 9},
+            created_seq: 3,
+            created_by: 101
+          }
+        }
+      )
+
+    galaxia_member = {:character, 101, 77}
+    galaxia_teammate = {:character, 102, 77}
+    outsider = {:character, 201, 88}
+    guildless = {:character, 202, nil}
+
+    assert :ok = Access.authorize(galaxia_member, :character_intent)
+
+    # 主城核心区（:reserved）：公会成员与外人均不可改，运维可改
+    refute Access.writable?(galaxia_member, p, [{5, 1008, 5}])
+    refute Access.writable?(outsider, p, [{5, 1008, 5}])
+    assert Access.writable?(:operator, p, [{5, 1008, 5}])
+
+    # 公会公共区（{:guild, 77}）：本会成员均可改，外会与无会成员被拒
+    assert Access.writable?(galaxia_member, p, [{25, 1008, 5}])
+    assert Access.writable?(galaxia_teammate, p, [{25, 1008, 5}])
+    refute Access.writable?(outsider, p, [{25, 1008, 5}])
+    refute Access.writable?(guildless, p, [{25, 1008, 5}])
+
+    # 个人领地（{:character, 101}）：仅本人可改，同公会队友不可越界改
+    assert Access.writable?(galaxia_member, p, [{55, 1008, 5}])
+    refute Access.writable?(galaxia_teammate, p, [{55, 1008, 5}])
+
+    # 野外（未保护区）：均可改；单笔横跨公会区与主城整笔拒绝
+    assert Access.writable?(outsider, p, [{80, 1008, 80}])
+    assert Access.writable?(galaxia_member, p, [{25, 1008, 5}, {55, 1008, 5}])
+
+    capture_log(fn ->
+      assert {:error, :protected_region} =
+               Access.authorize_cells(
+                 galaxia_member,
+                 p,
+                 [{25, 1008, 5}, {5, 1008, 5}],
+                 :character_intent
+               )
+
+      assert {:error, :protected_region} =
+               Access.authorize_cells(outsider, p, [{25, 1008, 5}], :character_intent)
+    end)
+
+    # 物理边界仍保持隔离：公会区与主城、公会区与个人领地之间不连通；公会区内部连通
+    assert VoxelRegion.Protection.same_holder?(p, {21, 1008, 1}, {38, 1008, 18})
+    refute VoxelRegion.Protection.same_holder?(p, {21, 1008, 1}, {5, 1008, 5})
+    refute VoxelRegion.Protection.same_holder?(p, {21, 1008, 1}, {55, 1008, 5})
   end
 
   # 两个执行点之外不再判保护区：规则只在 Access，提交只经 World.Log 一个入口。

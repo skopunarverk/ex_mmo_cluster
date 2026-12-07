@@ -5,7 +5,7 @@ defmodule VoxelRegion.Protection do
 
   - 区域 = x/z 闭区间宏格矩形，y 不限；`%{holder, min: {x, z}, max: {x, z}, created_seq, created_by}`，
     id `{创建事务 seq, 序号}`。区域两两不重叠；不在任何区域内的格是野外（holder nil），任何人可改。
-  - 持有者 holder：`{:character, cid}` | `:reserved`；类型保持开放（以后的组织/政体区域加新 holder 形式），
+  - 持有者 holder：`{:character, cid}` | `{:guild, org_id}` | `:reserved`；类型保持开放（以后的政体/联盟区域加新 holder 形式），
     本模块只比较相等，不含任何玩家规则。认领工具（上限、面积、占用）与作者保留入口是调用方的两个适配。
   - 查询索引：256 m × 256 m 地面桶 → 与之相交的区域 id 列表；一次查询 = 一次 map 读取 + 桶内少量矩形包含判断。
     没有区域时所有查询直接返回（物理与无此功能时逐位相同）。
@@ -43,7 +43,13 @@ defmodule VoxelRegion.Protection do
   @doc "两格持有者相同（含同为野外）才互相连通；物理边界过滤的唯一判据。"
   def same_holder?(p, a, b), do: empty?(p) or holder(p, a) == holder(p, b)
 
-  @doc "每个受影响格都是野外或属于 holder 时允许；只读查询不经此判定。"
+  @doc """
+  每个受影响格都是野外或属于允许的持有者（单个 holder 或 holder 列表，如角色自身与所属公会）时允许；
+  只读查询不经此判定。
+  """
+  def permitted?(p, holders, cells) when is_list(holders),
+    do: empty?(p) or Enum.all?(cells, &(holder(p, &1) in [nil | holders]))
+
   def permitted?(p, holder, cells),
     do: empty?(p) or Enum.all?(cells, &(holder(p, &1) in [nil, holder]))
 
