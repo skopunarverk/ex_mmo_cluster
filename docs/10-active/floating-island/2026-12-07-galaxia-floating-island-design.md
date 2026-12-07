@@ -9,7 +9,7 @@ owner: ex_mmo_cluster + Voxim
 
 > **分类**：全局系统功能（跨服务端多体素域基础设施、权威调度、航道清障、混合领地权限与客户端双域 LOD 合成）。
 >
-> **状态**：`active`（2026-12-07 拍板并建双仓工作区 `feat/floating-island`，当前正在推进 **切片 F1**）。
+> **状态**：`active`（2026-12-07 拍板并建双仓工作区 `feat/floating-island`，当前 **F1–F3 已完成实现**，下一步进入 **F4**）。
 
 ---
 
@@ -137,9 +137,9 @@ flowchart TB
 
 | 切片 | 范围与可验证交付物 | 依赖 | 状态 |
 | --- | --- | --- | --- |
-| **F1（本轮）** | 纯空间与路径点调度契约 `MmoContracts.FloatingIsland`（16 m 对齐、复用 `WorldTime`、循环/折返步进、双域坐标换算、3D 包络与清障空间计算）+ `VoxelRegion.Protection` 组织持有者 `{:guild, org_id}` 与 `Access` 授权扩展 + 完整算法/单元与权限测试 | 无 | **进行中** |
-| **F2** | 服务端多 `VoxelRegion.World` 实例注册与路由（`world_id` 标识、独立目录/页存储/HTTP Region 接口扩展）+ 浮空岛 5 km 地形生成基底 kernel（倒锥岩体+平坦/山丘顶面+L1–L5 预烘） | F1 | 待开展 |
-| **F3** | 服务端 `WorldServer.FloatingIsland` 定时调度器 + 主世界“稀疏障碍三维清障提交”（只清非空 overlay/实例/附件，零扫描纯空气，幂等防重 `clearance_key`）+ 断桥保留集成测试 | F1, F2 | 待开展 |
+| **F1** | 纯空间与路径点调度契约 `MmoContracts.FloatingIsland`（16 m 对齐、复用 `WorldTime`、循环/折返步进、双域坐标换算、3D 包络与清障空间计算）+ `VoxelRegion.Protection` 组织持有者 `{:guild, org_id}` 与 `Access` 授权扩展 + 完整算法/单元与权限测试 | 无 | **已完成** |
+| **F2** | 服务端多 `VoxelRegion.World` 实例注册与路由（`VoxelRegion.WorldRegistry` + `WorldSupervisor` + `IngameController` 可选 `world_id` 寻址）+ 独立 5 km 浮空岛地形生成基底 Rust NIF `voxim_floating_island`（中央主城高台 / 外围领地丘陵 / 倒锥钟乳岩底 / 岛外 O(1) 纯空气剪枝 / L0–L5 递归表皮归约，零改动主世界 `voxim_worldgen`）+ `VoxelRegion.FloatingIslandStore` | F1 | **已完成** |
+| **F3** | `WorldServer.FloatingIsland` 定时换泊协调器（复用 `WorldTime`、先清障后切锚点、失败停留旧位、订阅活性监视）+ `VoxelRegion.World.AirwayClearance` 主世界三维稀疏航道障碍拆除提交（只扫稀疏非空 overlay/refined/实例树/附件/液体，零扫空气，幂等回执，保留旧断桥与地面保护区） | F1, F2 | **已完成** |
 | **F4** | 跨 World 传送信标（按实时锚点算距离）+ 岛边跳落越界切回主世界 + 岛内主城/公会区/玩家领地认领准入规则 | F2, F3 | 待开展 |
 | **F5** | 客户端双域 `FVoxelLodWorld` 合成渲染（外部域按相对观察点驱动 L0–L5 渐进细化 + 整数偏移渲染）+ 锚点同步线协议 + 1 km 高空云雾与 `LoadRadiusY` 校准 | F3 | 待开展 |
 | **F6** | 桥头接缝双域只读碰撞 chunk 注入 + 跨 World 无缝走上桥/上岛移交 + 真实双客户端短场景验收（地面仰望→上桥渐进看清→上岛→定时移位变断桥→航道障碍拆除） | F4, F5 | 待开展 |

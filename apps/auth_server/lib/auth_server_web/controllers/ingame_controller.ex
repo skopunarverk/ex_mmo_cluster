@@ -108,10 +108,8 @@ defmodule AuthServerWeb.IngameController do
   end
 
   defp do_voxel_prefabs(conn) do
-    scene_id = Application.fetch_env!(:auth_server, :voxel_scene_id)
-
     result =
-      with {:ok, %{world_ref: world_ref}} <- WorldServer.Movement.route(scene_id) do
+      with {:ok, world_ref} <- resolve_world_ref(conn) do
         VoxelRegion.World.published_prefabs(world_ref)
       end
 
@@ -122,7 +120,11 @@ defmodule AuthServerWeb.IngameController do
         |> send_resp(200, MmoContracts.Voxel.Codec.encode_prefab_list(rows))
 
       {:error, reason} ->
-        Logger.warning(%{event: :voxel_prefabs_unavailable, scene_id: scene_id, reason: reason})
+        Logger.warning(%{
+          event: :voxel_prefabs_unavailable,
+          world_id: conn.query_params["world_id"],
+          reason: reason
+        })
 
         conn
         |> put_status(:service_unavailable)
@@ -134,8 +136,7 @@ defmodule AuthServerWeb.IngameController do
     {:ok, body, conn} = Plug.Conn.read_body(conn, length: 16_000_000, read_length: 1_000_000)
 
     result =
-      with {:ok, %{world_ref: world_ref}} <-
-             WorldServer.Movement.route(Application.fetch_env!(:auth_server, :voxel_scene_id)) do
+      with {:ok, world_ref} <- resolve_world_ref(conn) do
         VoxelRegion.World.serve(world_ref, body)
       end
 
@@ -148,10 +149,33 @@ defmodule AuthServerWeb.IngameController do
       {:error, :invalid_request} ->
         send_resp(conn, 400, "invalid_request")
 
+      {:error, :unknown_world} ->
+        conn
+        |> put_status(:not_found)
+        |> json(%{error: "unknown_world"})
+
       _ ->
         conn
         |> put_status(:service_unavailable)
         |> json(%{error: "voxel_region_root_unavailable"})
+    end
+  end
+
+  # 多体素域路由：显式携带 `world_id` 时按 `WorldRegistry` 寻址（如浮空岛 `"galaxia"`），
+  # 缺省保持既有主 Scene 路由，完全向后兼容单世界客户端。
+  defp resolve_world_ref(conn) do
+    conn = Plug.Conn.fetch_query_params(conn)
+
+    case Map.get(conn.query_params, "world_id") do
+      world_id when is_binary(world_id) and byte_size(world_id) > 0 ->
+        VoxelRegion.WorldRegistry.fetch(world_id)
+
+      _ ->
+        scene_id = Application.fetch_env!(:auth_server, :voxel_scene_id)
+
+        with {:ok, %{world_ref: world_ref}} <- WorldServer.Movement.route(scene_id) do
+          {:ok, world_ref}
+        end
     end
   end
 

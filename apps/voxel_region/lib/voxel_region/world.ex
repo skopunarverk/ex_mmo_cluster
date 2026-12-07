@@ -551,6 +551,14 @@ defmodule VoxelRegion.World do
   end
 
   @doc """
+  全局系统维护：主世界高空航道三维稀疏障碍拆除（`VoxelRegion.World.AirwayClearance`）。
+  浮空岛落位新锚点前由调度器以 `:operator` 权限调用；同 `key` 幂等防重，返回 `{:ok, 回执}`。
+  只经编排层或维护入口调用，不接 Gate。
+  """
+  def clear_airway(server \\ @name, key, island, step, opts \\ []),
+    do: VoxelRegion.World.PageLoad.call(server, {:clear_airway, key, island, step, opts}, 300_000)
+
+  @doc """
   全局系统维护：安装一座传送信标的记录（`VoxelRegion.World.Beacons`）。record = `%{id, name, core, landing}`：
   core 为核心内一个微格坐标、须已是锚心石；landing 为落点探针（米）。同 key 只装一次，返回 `{:ok, 回执}`。
   信标几何经 prefab／地块入口先放好；本入口只写记录。维护窗口内经 release rpc 调用，不接 Gate。
@@ -2126,6 +2134,9 @@ defmodule VoxelRegion.World do
   defp call({:beacon_install, key, record}, _, state),
     do: VoxelRegion.World.Beacons.install(state, key, record)
 
+  defp call({:clear_airway, key, island, step, opts}, _, state),
+    do: VoxelRegion.World.AirwayClearance.clear(state, key, island, step, opts)
+
   defp call({:beacon_directory, cid}, _, state),
     do: {:reply, VoxelRegion.World.Beacons.directory(state, cid), state}
 
@@ -2629,7 +2640,9 @@ defmodule VoxelRegion.World do
       case Map.get(state.canonical_snapshots, token) do
         %{feed: ^feed, seq: seq, properties: properties}
         when seq == state.seq and properties == state.properties ->
-          live_rows = Enum.filter(rows, fn {owner, _} -> Map.has_key?(state.refined_owners, owner) end)
+          live_rows =
+            Enum.filter(rows, fn {owner, _} -> Map.has_key?(state.refined_owners, owner) end)
+
           VoxelRegion.World.Observation.remember_component_geometry(state, live_rows)
 
         _ ->
@@ -3310,6 +3323,7 @@ defmodule VoxelRegion.World do
       |> Residency.referenced(VoxelRegion.World.PageLoad.preparation_needs(state, pid))
       |> VoxelRegion.World.PageLoad.release_preparations(pid)
       |> Residency.request()
+
     state = VoxelRegion.World.MagicAdmission.down(state, pid)
     {windows, changed} = VoxelRegion.World.SimulationWindows.remove(state.simulation_windows, pid)
 
@@ -3705,7 +3719,12 @@ defmodule VoxelRegion.World do
 
     keepalive? =
       is_tuple(message) and
-        elem(message, 0) in [:body_contact, :body_coherence, :caster_presence, :structure_contact_load]
+        elem(message, 0) in [
+          :body_contact,
+          :body_coherence,
+          :caster_presence,
+          :structure_contact_load
+        ]
 
     state =
       if not keepalive? and

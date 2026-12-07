@@ -23,6 +23,11 @@ defmodule VoxelRegion.Application do
     pg_scope = VoxelRegion.Weather.default_pg_scope()
     pg_child = %{id: :voxim_weather_pg, start: {:pg, :start_link, [pg_scope]}}
 
+    registry_children = [
+      {Registry, keys: :unique, name: VoxelRegion.WorldRegistry.Registry},
+      {DynamicSupervisor, strategy: :one_for_one, name: VoxelRegion.WorldSupervisor}
+    ]
+
     children =
       case Application.get_env(:voxel_region, :replica) do
         nil ->
@@ -37,10 +42,10 @@ defmodule VoxelRegion.Application do
                ]}
           }
 
-          [weather_sup | authority_children()]
+          registry_children ++ [weather_sup | authority_children()]
 
         opts ->
-          [pg_child, {VoxelRegion.Replica, opts}]
+          registry_children ++ [pg_child, {VoxelRegion.Replica, opts}]
       end
 
     Supervisor.start_link(children, strategy: :one_for_one, name: VoxelRegion.Supervisor)

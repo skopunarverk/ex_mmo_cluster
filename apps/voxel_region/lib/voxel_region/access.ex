@@ -100,6 +100,7 @@ defmodule VoxelRegion.Access do
     parcel_install: :world_authoring,
     parcel_export: :world_authoring,
     beacon_install: :world_authoring,
+    clear_airway: :world_authoring,
     place_prefab: :world_authoring,
     remove_prefab: :world_authoring,
     replace_prefab: :world_authoring,

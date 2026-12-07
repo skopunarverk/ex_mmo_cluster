@@ -1,0 +1,19 @@
+[package]
+name = "voxim_floating_island"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rustler = "=0.37.3"
+
+[build-dependencies]
+sha2 = "0.10"
+
+[profile.release]
+panic = "unwind"
+
+[profile.test]
+opt-level = 2

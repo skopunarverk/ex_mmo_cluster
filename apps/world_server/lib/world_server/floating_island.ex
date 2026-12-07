@@ -1,0 +1,274 @@
+defmodule WorldServer.FloatingIsland do
+  @moduledoc """
+  分类：全局系统功能。浮空岛定时换泊协调器（切片 F3）。
+
+  设计稿：`docs/10-active/floating-island/2026-12-07-galaxia-floating-island-design.md`。
+  职责正交单一：
+  1. 复用全服唯一昼夜钟 `MmoContracts.WorldTime` 与纯路径契约 `MmoContracts.FloatingIsland`，
+     自维护换泊定时器与冷启动对齐；
+  2. 换泊前**必须先向主世界提交幂等航道清障事务**（`clear_airway`），**仅在清障持久化成功后**
+     才推进 `active_step` / `active_anchor` 并通知订阅者；清障失败显式停留在旧锚点并排退避重试，
+     绝不产生“岛已落位而旧障碍仍在”的重叠半态；
+  3. 离开旧锚点不对主世界做删除，原直达大桥保留为断桥；
+  4. 监视全部订阅进程，进程退出自动摘除（自维护活性）。
+  """
+
+  use GenServer
+  require Logger
+
+  alias MmoContracts.{FloatingIsland, ServerTime, WorldTime}
+
+  @default_retry_ms 5_000
+  @max_timer_ms 3_600_000
+
+  @type snapshot :: %{
+          island_id: String.t(),
+          active_step: non_neg_integer(),
+          active_anchor: FloatingIsland.vec3i(),
+          waypoint_index: non_neg_integer(),
+          next_step: pos_integer(),
+          next_move_at_us: integer(),
+          status: :ok | {:clearance_failed, term()},
+          last_clearance: map() | nil
+        }
+
+  @doc """
+  启动一座浮空岛的定时换泊协调器。
+
+  选项：
+  - `:island`（必填）：已校验的 `%MmoContracts.FloatingIsland{}`；
+  - `:main_world`（必填）：主世界引用（`pid` / 注册名），用于航道障碍拆除；
+  - `:island_world`（可选）：浮空岛独立世界引用，仅作观测与元数据记录；
+  - `:initial_step`（可选）：冷启动已知已生效步号，缺省 0；
+  - `:margin_m`（可选）：航道清障安全余量米数，缺省 0；
+  - `:clock_fn`（可选）：`(() -> integer())` 返回 Unix 微秒，默认 `&MmoContracts.ServerTime.server_us/0`；
+  - `:clock_params`（可选）：世界钟三元组，默认读取 `MmoContracts.WorldTime.configured_params/0`；
+  - `:clear_fn`（可选）：`(main_world, key, island, step, opts -> {:ok, receipt} | {:error, reason})`，
+    默认 `&VoxelRegion.World.clear_airway/5`；
+  - `:auto_schedule`（可选）：是否启动定时唤醒，默认 `true`；
+  - `:retry_ms`（可选）：清障失败后退避重试毫秒数，默认 `5000`。
+  """
+  def start_link(opts) when is_list(opts) do
+    name = Keyword.get(opts, :name)
+    GenServer.start_link(__MODULE__, opts, if(name, do: [name: name], else: []))
+  end
+
+  @doc "只读观测当前浮空岛权威锚点、步号、下次换泊时刻与最近一次清障回执。"
+  @spec current_state(GenServer.server()) :: snapshot()
+  def current_state(server), do: GenServer.call(server, :current_state)
+
+  @doc "立即按当前世界钟推进换泊与清障（同步返回最新快照或失败原因，供运维 CLI 与确定性测试使用）。"
+  @spec sync_now(GenServer.server()) :: {:ok, snapshot()} | {:error, term(), snapshot()}
+  def sync_now(server), do: GenServer.call(server, :sync_now, 60_000)
+
+  @doc "订阅锚点变更：立即返回当前快照，后续每次换泊成功推 `{:floating_island_anchor, snapshot}`；断连自动摘除。"
+  @spec subscribe(GenServer.server(), pid()) :: {:ok, snapshot()}
+  def subscribe(server, pid \\ self()) when is_pid(pid),
+    do: GenServer.call(server, {:subscribe, pid})
+
+  @doc "显式退订锚点变更。"
+  @spec unsubscribe(GenServer.server(), pid()) :: :ok
+  def unsubscribe(server, pid \\ self()) when is_pid(pid),
+    do: GenServer.call(server, {:unsubscribe, pid})
+
+  @impl true
+  def init(opts) do
+    %FloatingIsland{} = island = Keyword.fetch!(opts, :island)
+    main_world = Keyword.fetch!(opts, :main_world)
+    initial_step = Keyword.get(opts, :initial_step, 0)
+    true = is_integer(initial_step) and initial_step >= 0
+
+    state = %{
+      island: island,
+      main_world: main_world,
+      island_world: Keyword.get(opts, :island_world),
+      margin_m: Keyword.get(opts, :margin_m, 0),
+      clock_fn: Keyword.get(opts, :clock_fn, &ServerTime.server_us/0),
+      clock_params: Keyword.get(opts, :clock_params, WorldTime.configured_params()),
+      clear_fn: Keyword.get(opts, :clear_fn, &VoxelRegion.World.clear_airway/5),
+      auto_schedule: Keyword.get(opts, :auto_schedule, true),
+      retry_ms: Keyword.get(opts, :retry_ms, @default_retry_ms),
+      active_step: initial_step,
+      active_anchor: FloatingIsland.anchor_at_step(island, initial_step),
+      status: :ok,
+      last_clearance: nil,
+      subscribers: %{},
+      timer_ref: nil
+    }
+
+    {_result, state} = align_to_clock(state)
+    {:ok, schedule_next(state)}
+  end
+
+  @impl true
+  def handle_call(:current_state, _from, state) do
+    {:reply, build_snapshot(state), state}
+  end
+
+  def handle_call(:sync_now, _from, state) do
+    {result, state} = align_to_clock(state)
+    state = schedule_next(state)
+    snap = build_snapshot(state)
+
+    case result do
+      :ok -> {:reply, {:ok, snap}, state}
+      {:error, reason} -> {:reply, {:error, reason, snap}, state}
+    end
+  end
+
+  def handle_call({:subscribe, pid}, _from, state) do
+    state =
+      if Map.has_key?(state.subscribers, pid) do
+        state
+      else
+        ref = Process.monitor(pid)
+        %{state | subscribers: Map.put(state.subscribers, pid, ref)}
+      end
+
+    {:reply, {:ok, build_snapshot(state)}, state}
+  end
+
+  def handle_call({:unsubscribe, pid}, _from, state) do
+    case Map.pop(state.subscribers, pid) do
+      {nil, _} ->
+        {:reply, :ok, state}
+
+      {ref, rest} ->
+        Process.demonitor(ref, [:flush])
+        {:reply, :ok, %{state | subscribers: rest}}
+    end
+  end
+
+  @impl true
+  def handle_info(:scheduled_tick, state) do
+    {_result, state} = align_to_clock(%{state | timer_ref: nil})
+    {:noreply, schedule_next(state)}
+  end
+
+  def handle_info({:DOWN, ref, :process, pid, _reason}, state) do
+    case Map.get(state.subscribers, pid) do
+      ^ref -> {:noreply, %{state | subscribers: Map.delete(state.subscribers, pid)}}
+      _ -> {:noreply, state}
+    end
+  end
+
+  def handle_info(_other, state), do: {:noreply, state}
+
+  # ---- 内部换泊编排与自维护定时
+
+  defp align_to_clock(state) do
+    now_us = state.clock_fn.()
+    target_step = FloatingIsland.step_at(state.island, now_us, state.clock_params)
+
+    if target_step <= state.active_step do
+      {:ok, %{state | status: :ok}}
+    else
+      plan =
+        FloatingIsland.transition_plan(
+          state.island,
+          state.active_step,
+          target_step,
+          state.margin_m
+        )
+
+      if plan.moved? do
+        key = clearance_key(state.island.id, target_step)
+
+        case safe_clear(state, key, target_step) do
+          {:ok, receipt} ->
+            next = %{
+              state
+              | active_step: target_step,
+                active_anchor: plan.to_anchor,
+                status: :ok,
+                last_clearance: receipt
+            }
+
+            Logger.info(
+              "floating_island_moved island=#{state.island.id} from_step=#{plan.from_step} " <>
+                "to_step=#{target_step} from_anchor=#{inspect(plan.from_anchor)} " <>
+                "to_anchor=#{inspect(plan.to_anchor)} cleared_cells=#{Map.get(receipt, :cleared_cells, 0)}"
+            )
+
+            broadcast(next)
+            {:ok, next}
+
+          {:error, reason} ->
+            Logger.warning(
+              "floating_island_move_blocked island=#{state.island.id} active_step=#{state.active_step} " <>
+                "target_step=#{target_step} reason=#{inspect(reason)}"
+            )
+
+            {{:error, reason}, %{state | status: {:clearance_failed, reason}}}
+        end
+      else
+        next = %{
+          state
+          | active_step: target_step,
+            active_anchor: plan.to_anchor,
+            status: :ok
+        }
+
+        broadcast(next)
+        {:ok, next}
+      end
+    end
+  end
+
+  defp safe_clear(state, key, target_step) do
+    state.clear_fn.(
+      state.main_world,
+      key,
+      state.island,
+      target_step,
+      margin_m: state.margin_m
+    )
+  catch
+    :exit, reason -> {:error, {:main_world_exit, reason}}
+  end
+
+  defp schedule_next(%{auto_schedule: false} = state), do: state
+
+  defp schedule_next(state) do
+    if state.timer_ref, do: Process.cancel_timer(state.timer_ref)
+
+    delay_ms =
+      case state.status do
+        {:clearance_failed, _} ->
+          state.retry_ms
+
+        :ok ->
+          now_us = state.clock_fn.()
+
+          next_us =
+            FloatingIsland.move_at_us(state.island, state.active_step + 1, state.clock_params)
+
+          raw_ms = div(max(next_us - now_us, 1_000) + 999, 1_000)
+          min(raw_ms, @max_timer_ms)
+      end
+
+    ref = Process.send_after(self(), :scheduled_tick, delay_ms)
+    %{state | timer_ref: ref}
+  end
+
+  defp broadcast(state) do
+    snap = build_snapshot(state)
+    Enum.each(Map.keys(state.subscribers), &send(&1, {:floating_island_anchor, snap}))
+  end
+
+  defp build_snapshot(state) do
+    %{
+      island_id: state.island.id,
+      active_step: state.active_step,
+      active_anchor: state.active_anchor,
+      waypoint_index: FloatingIsland.waypoint_index(state.island, state.active_step),
+      next_step: state.active_step + 1,
+      next_move_at_us:
+        FloatingIsland.move_at_us(state.island, state.active_step + 1, state.clock_params),
+      status: state.status,
+      last_clearance: state.last_clearance
+    }
+  end
+
+  defp clearance_key(island_id, step), do: "#{island_id}:step:#{step}"
+end

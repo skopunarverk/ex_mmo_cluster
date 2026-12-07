@@ -100,4 +100,4 @@
 
 ### floating-island
 
-- [`2026-12-07-galaxia-floating-island-design.md`](floating-island/2026-12-07-galaxia-floating-island-design.md) — 大规模定时移动浮空岛（Galaxia 公会本部，5 km 直径 / 1 km 离地 / 16 m 对齐路径点 / 断桥保留与航道清障 / 主城+玩家领域 / 客户端双域 LOD）正式路线与 F1–F6 切片设计；F1 空间契约与公会领地权限基座已完成。
+- [`2026-12-07-galaxia-floating-island-design.md`](floating-island/2026-12-07-galaxia-floating-island-design.md) — 大规模定时移动浮空岛（Galaxia 公会本部，5 km 直径 / 1 km 离地 / 16 m 对齐路径点 / 断桥保留与航道清障 / 主城+玩家领域 / 客户端双域 LOD）正式路线与 F1–F6 切片设计；F1–F3 已完成并验证。

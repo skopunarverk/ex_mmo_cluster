@@ -45,7 +45,7 @@ sequenceDiagram
 | 页与缓存 | `Pages`、`Residency`、`Cache`、`DecodedCache`、`Payloads`、`WindowSnapshot` | 页索引与脏单元、驻留与单调 `retire_epoch` 退休、有界 LRU 载荷缓存、有界字节计权解码基线缓存、区域载荷物化、窗口快照 |
 | 读取 | `Canonical`、`Observation`、`Canopy` | 权威格读取与材料判定；订阅者视图与增量；树冠派生 |
 | 玩法意图 | `Tools`、`Production`、`Prefabs`、`Definitions`、`AttachmentOps`、`Casting`、`MagicAdmission`、`Beacons`、`Claims`、`Phases`、`Edits` | 工具、建造与合成、预制件、附件、施法、魔法分区容量（准入、在场、触发预算、热节点休眠规则）、信标、领地认领、相态操作、逐格编辑批次；灵炁场规则在纯模块 `VoxelRegion.AnimaField`，记录 `anima` 与场账 `anima_ledger` 随日志、检查点与页段 11 持久化（〈聚〉写入口待按目录 v5 移植） |
-| 运维与作者 | `Catalogs`、`Parcel`、`Gm` | 目录发布、地块导出与安装、只测试的 GM 施工 |
+| 运维与作者 | `Catalogs`、`Parcel`、`AirwayClearance`、`Gm` | 目录发布、地块导出与安装、浮空岛航道三维稀疏障碍拆除（幂等防重）、只测试的 GM 施工 |
 | 模拟 | `Thermal`、`HeatCommit`、`Liquids`、`Structures`、`Projectiles`、`CircuitGraph`、`CircuitAdmission` | 热步与热提交的世界后果、液体流动、魔法结构的运行时（物理体、逐拍步进、记录与持久化）、飞行中结构的墙钟飞行驱动（地形求交、人物采样、接触结算）、电路图与新增连接的接纳 |
 | 迁移 | `SemblanceMigration` | 旧存档拟态的一次性散解（恢复时，魔法 v2 Q4-6；退出条件见模块头注） |
 
