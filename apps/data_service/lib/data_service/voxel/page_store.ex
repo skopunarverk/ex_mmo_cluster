@@ -407,6 +407,149 @@ defmodule DataService.Voxel.PageStore do
     end
   end
 
+  @doc "切片 S6：查询在已发布前缀内、且最大 `cut_seq <= max_cut_seq` 的全部冷页 `{level, region}`。"
+  def cold_page_keys(content_version, max_cut_seq, opts \\ []) do
+    case prefix(content_version, opts) do
+      nil ->
+        []
+
+      p ->
+        Ecto.Adapters.SQL.query!(
+          repo(opts),
+          "SELECT level, region_x, region_y, region_z FROM voxel_page_segment " <>
+            "WHERE content_version = $1 AND cut_seq <= $2 " <>
+            "GROUP BY level, region_x, region_y, region_z HAVING MAX(cut_seq) <= $3 " <>
+            "ORDER BY level, region_x, region_y, region_z",
+          [signed(content_version), p, max_cut_seq]
+        ).rows
+        |> Enum.map(fn [l, x, y, z] -> {l, {x, y, z}} end)
+    end
+  end
+
+  @doc "切片 S6：在只读 `REPEATABLE READ` 快照下抽取指定 `{level, region}` 集合的最新可见段行，供 `.vxarchive` 归档。"
+  def snapshot_pages(content_version, keys, opts \\ []) do
+    repo = repo(opts)
+    cv = signed(content_version)
+
+    {:ok, loaded} =
+      repo.transaction(fn ->
+        Ecto.Adapters.SQL.query!(
+          repo,
+          "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
+          []
+        )
+
+        case Ecto.Adapters.SQL.query!(
+               repo,
+               "SELECT seq FROM voxel_safe_prefix WHERE content_version = $1",
+               [cv]
+             ).rows do
+          [] ->
+            %{prefix: nil, rows: []}
+
+          [[p]] ->
+            rows =
+              keys
+              |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+              |> Enum.flat_map(fn {level, regions} ->
+                {xs, ys, zs} = axes(regions)
+
+                Ecto.Adapters.SQL.query!(
+                  repo,
+                  "SELECT DISTINCT ON (level, region_x, region_y, region_z, segment, chunk_x, chunk_y, chunk_z) " <>
+                    "level, region_x, region_y, region_z, segment, chunk_x, chunk_y, chunk_z, payload " <>
+                    "FROM voxel_page_segment s JOIN unnest($4::int[], $5::int[], $6::int[]) AS k(x, y, z) " <>
+                    "ON s.region_x = k.x AND s.region_y = k.y AND s.region_z = k.z " <>
+                    "WHERE s.content_version = $1 AND s.cut_seq <= $2 AND s.level = $3 " <>
+                    "ORDER BY level, region_x, region_y, region_z, segment, chunk_x, chunk_y, chunk_z, cut_seq DESC",
+                  [cv, p, level, xs, ys, zs]
+                ).rows
+              end)
+              |> Enum.map(&segment_row/1)
+
+            %{prefix: p, rows: rows}
+        end
+      end)
+
+    loaded
+  end
+
+  @doc "切片 S6：两阶段归档第二步——仅删除 `cut_seq <= max_cut_seq` 的已归档页行，绝不误删并发新提交。"
+  def delete_archived_pages(content_version, keys, max_cut_seq, opts \\ [])
+  def delete_archived_pages(_content_version, [], _max_cut_seq, _opts), do: 0
+
+  def delete_archived_pages(content_version, keys, max_cut_seq, opts) do
+    repo = repo(opts)
+    cv = signed(content_version)
+
+    {:ok, deleted} =
+      repo.transaction(fn ->
+        keys
+        |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+        |> Enum.reduce(0, fn {level, regions}, acc ->
+          {xs, ys, zs} = axes(regions)
+
+          %{num_rows: n} =
+            Ecto.Adapters.SQL.query!(
+              repo,
+              "DELETE FROM voxel_page_segment s USING unnest($4::int[], $5::int[], $6::int[]) AS k(x, y, z) " <>
+                "WHERE s.content_version = $1 AND s.cut_seq <= $2 AND s.level = $3 " <>
+                "AND s.region_x = k.x AND s.region_y = k.y AND s.region_z = k.z",
+              [cv, max_cut_seq, level, xs, ys, zs]
+            )
+
+          acc + n
+        end)
+      end)
+
+    deleted
+  end
+
+  @doc "切片 S6：将归档中的冷页段行原子插回 `voxel_page_segment`（同主键幂等忽略）。"
+  def restore_pages(content_version, cut_seq, rows, opts \\ [])
+  def restore_pages(_content_version, _cut_seq, [], _opts), do: :ok
+
+  def restore_pages(content_version, cut_seq, rows, opts) do
+    repo = repo(opts)
+    cv = signed(content_version)
+
+    {:ok, :ok} =
+      repo.transaction(fn ->
+        rows
+        |> Enum.chunk_every(@batch)
+        |> Enum.each(fn chunk ->
+          values =
+            chunk
+            |> Enum.with_index()
+            |> Enum.map_join(", ", fn {_row, i} ->
+              "(" <> Enum.map_join(1..@columns, ", ", &"$#{i * @columns + &1}") <> ")"
+            end)
+
+          params =
+            Enum.flat_map(chunk, fn %{
+                                      level: l,
+                                      region: {x, y, z},
+                                      segment: s,
+                                      chunk: {cx, cy, cz},
+                                      payload: payload
+                                    } ->
+              [cv, l, x, y, z, s, cx, cy, cz, cut_seq, payload]
+            end)
+
+          Ecto.Adapters.SQL.query!(
+            repo,
+            "INSERT INTO voxel_page_segment (content_version, level, region_x, region_y, region_z, segment, chunk_x, chunk_y, chunk_z, cut_seq, payload) VALUES " <>
+              values <> " ON CONFLICT DO NOTHING",
+            params
+          )
+        end)
+
+        :ok
+      end)
+
+    :ok
+  end
+
   defp axes(tuples) do
     {Enum.map(tuples, &elem(&1, 0)), Enum.map(tuples, &elem(&1, 1)),
      Enum.map(tuples, &elem(&1, 2))}

@@ -281,7 +281,11 @@ $$\text{Truth}(p) = \text{DynamicPG}(p) \;\triangleright\; \text{OverrideParcel}
     - `voxel_region` 核心存储/烘焙/碰撞/投影/快照套件（6 个文件，含新增 `storage_s3_baseline_container_test.exs`）：**54/54 通过**；
     - `voxel_region` 驻留/热力学与 `world_server` 拓扑套件（5 个文件）：**24/24 通过**；
     - `mix format --check-formatted` 与 `.github/test_test_scope.py`（11/11）全部通过。
-- **2026-12-08（切片 S5 落地与 WSL Linux 验证）**：在工作树 `feat/voxel-storage-opt` 完成 Sekai `.vxatlas` 紧凑图集格式、`voxim_sekai_synth` 局部合成 NIF 与 `SekaiStore` 接入：
+- **2026-12-08（切片 S4 客户端落地与 UE 5.8 验证）**：在客户端工作树 `Voxim` 分支 `feat/voxel-storage-opt` 完成运行期有界磁盘 LRU、原子写盘与 `.vxpack` 打包接线（提交 `edc3c981`）：
+  - `FVoxelRegionFetcher`（[`VoxelRegionFetcher.h`](../../../../Voxim/Source/Voxim/Voxel/Net/VoxelRegionFetcher.h) / [`VoxelRegionFetcher.cpp`](../../../../Voxim/Source/Voxim/Voxel/Net/VoxelRegionFetcher.cpp)）：新增 O(1) 双向链表内存 LRU（`FCacheLru`），由启动 `TrimCache()` 初始化并跟踪 `L0..(ResidentLevel-1)` 磁盘副本；网络载荷落盘改原子 `temp + Move`，在 `DrainDecodes` / `DrainWrites` / `Pump` 中增量执行运行期预算淘汰（`MaxRuntimeEvictionsPerPump = 16`，`WaitAll` / `FlushWriteBacks` 确定性排干），缓存命中时 O(1) 提热，永不淘汰常驻层（`>= ResidentLevel`）、在飞 `Pending`/`Writer` 路径或刚写入文件；`AdoptContentVersion` 切换版本时同步重置并清理旧版目录；
+  - `Config/DefaultGame.ini` 补齐 `+DirectoriesToAlwaysStageAsNonUFS=(Path="VoxelWorld")`，随包分发 `Content/VoxelWorld/<content_version>/L4-L5.vxpack`；
+  - **Windows UE 5.8 验证**：`VoximEditor Win64 Development` 零错编过；无头 Automation `Voxim.Net.+Voxim.WorldBake.` **39/39 通过（0 失败 0 遗漏）**（含新增 `Voxim.Net.RuntimeCacheEnforcesBudgetWithLruAndProtectsHotAndResident`）；`python Scripts/check_runtime_catalog.py` 零错误（`levels=78 parameters=24`）。
+- **2026-12-08（切片 S5 落地与 WSL Linux 验证）**：在工作树 `feat/voxel-storage-opt` 完成 Sekai `.vxatlas` 紧凑图集格式、`voxim_sekai_synth` 局部合成 NIF 与 `SekaiStore` 接入（提交 `fff4e780`）：
   - **核心实现**：
     - `VoxelRegion.SekaiAtlas`（[`sekai_atlas.ex`](../../../apps/voxel_region/lib/voxel_region/sekai_atlas.ex)）：`"VXAT"` v1 角点对齐（默认 `1024 m / 8 m → 129×129`、8 平面通道 10 B/采样点 + OTP 29 `:zstd` + 64 位 SHA-256 校验），按 `8×8` 瓦片组封装为 `shards/a_<sx>_<sz>.vxatlas`（复用 `WorldPackShard` + `pread`），运行期由 ETS 有界内存 LRU（默认 `VOXEL_REGION_SEKAI_ATLAS_RAM_MB=128` MiB，off-heap refc binary 零拷贝传入 Rust）托管热瓦片；
     - `voxim_sekai_synth` 独立 Rust crate（[`synth.rs`](../../../apps/voxel_region/native/voxim_sekai_synth/src/synth.rs) + [`sekai_native.ex`](../../../apps/voxel_region/lib/voxel_region/sekai_native.ex)）：复用 `skin.rs` / `noise.rs` / `tree_shapes.rs` 且绝不触碰原主世界 `voxim_worldgen` 内核身份；双线性无接缝插值高程/水面/林密/温湿度，支持有界微起伏（`FLAG_FLATTEN` 城路压平区零微起伏、零树木）、海/湖/坡度河与冰面合成、紧凑 20 B `Profile` + `CAVE`/`VEIN` 八叉树上界剪枝与保守列边界证明；
@@ -290,3 +294,10 @@ $$\text{Truth}(p) = \text{DynamicPG}(p) \;\triangleright\; \text{OverrideParcel}
     - `voxim_sekai_synth` `cargo test --lib`：**10/10 通过**（0.05s）；
     - `voxel_region` `mix compile --warnings-as-errors` 零警告；`storage_s5_sekai_atlas_synth_test.exs`：**3/3 通过**（覆盖 `.vxat` 编解码与损坏拒绝、ETS 有界内存 LRU 淘汰与无损重载、负坐标跨瓦片零接缝/城路压平/冰湖/沙漠/S3 烘焙+磁盘 LRU 及真实 `VoxelRegion.World` 进程接入，且验证 `voxim_worldgen` 身份未受影响）；
     - `mix format --check-formatted` 与 `.github/test_test_scope.py`（11/11）全部通过。
+- **2026-12-08（切片 S6 落地与 WSL Linux + PG 16 验证）**：在工作树 `feat/voxel-storage-opt` 完成静态城市/POI `.vxparcel` 紧凑编码与 PG 冷页两阶段归档：
+  - `VoxelRegion.ParcelCodec`（[`parcel_codec.ex`](../../../apps/voxel_region/lib/voxel_region/parcel_codec.ex)）：`"VXPL"` v1 格式，宏格按 `16³` 分砖（整砖同材质仅 3 B，混合砖按局部调色板）、预制体定义复用 S1 `Prefab.DiskCodec`（`VXPZ`）并强校 `SHA-256`、微格细化层复用 S1 `PageCodec.encode_refined/2`、外层 `:zstd`（level 9）+ 64 位 SHA-256 校验；32×32×32 城市地块实测相对原始 ETF 压缩 **> 50×** 且完全无损；
+  - `VoxelRegion.PageArchive`（[`page_archive.ex`](../../../apps/voxel_region/lib/voxel_region/page_archive.ex)）+ `DataService.Voxel.PageStore`（[`page_store.ex`](../../../apps/data_service/lib/data_service/voxel/page_store.ex)）：`"VXAR"` v1 两阶段冷页归档（`REPEATABLE READ` 抽样 → 原子落盘并回读验签 → 仅删 `cut_seq <= archive_prefix` 防误删并发新提交）与无损原子回迁；
+  - **WSL Linux + PostgreSQL 16 验证（全部通过）**：
+    - 全 umbrella `mix compile --warnings-as-errors` 零警告；
+    - `storage_s6_parcel_and_archive_test.exs` + `parcel_world_test.exs`：**10/10 通过**（覆盖真实双 `World` 导出 → `.vxparcel` → 安装 → 冷重启、32×32×32 压缩比、真实 PG 16 冷页归档/并发写保护/回迁/损坏拒绝）；
+    - `data_service/test/data_service/voxel/`：**5/5 通过**；`mix format --check-formatted` 与 `.github/test_test_scope.py`（11/11）全部通过。
