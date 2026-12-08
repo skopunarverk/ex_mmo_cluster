@@ -4,8 +4,15 @@ use std::collections::HashMap;
 pub(crate) const EXTENT: usize = 66;
 pub(crate) const OWNED: i32 = 64;
 pub(crate) const MAX_MAP: usize = 4;
+/// 距离自适应表皮边长（切片 S2）：
+/// - L0：1（无表皮场）
+/// - L1–L3：2×2（L1 1 m/texel、L2 2 m/texel、L3 4 m/texel；L2 体积 −47%、L3 −53%）
+/// - L4+：1×1 FaceOnly（保留六面独立材质 ID，零亚格贴图；L4 −85.5%、L5 −87.0%）
 pub(crate) fn map_extent(level: i32) -> usize {
-    (1usize << level).min(MAX_MAP)
+    match level {
+        1..=3 => 2,
+        _ => 1,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -137,7 +144,7 @@ pub(crate) fn reduce(children: &[Value; 8], level: i32) -> Value {
             skins.ids[face] = mode(column);
             uniform &= column.iter().all(|&m| m == column[0]);
         }
-        if !uniform {
+        if !uniform && extent > 1 {
             skins.extent = extent;
             for (face, column) in columns.iter().enumerate() {
                 for v in 0..extent {
@@ -176,8 +183,11 @@ pub(crate) fn reduce(children: &[Value; 8], level: i32) -> Value {
                     }
                 }
             }
-            if combined == extent {
+            if extent == 1 {
+                skins.ids[face] = mode(&merged[..combined * combined]);
+            } else if combined == extent {
                 skins.texels[face][..extent * extent].copy_from_slice(&merged[..extent * extent]);
+                skins.ids[face] = mode(&skins.texels[face][..extent * extent]);
             } else {
                 for j in 0..extent {
                     for i in 0..extent {
@@ -190,8 +200,8 @@ pub(crate) fn reduce(children: &[Value; 8], level: i32) -> Value {
                         ]) as u8;
                     }
                 }
+                skins.ids[face] = mode(&skins.texels[face][..extent * extent]);
             }
-            skins.ids[face] = mode(&skins.texels[face][..extent * extent]);
         }
     }
     Value { material, skins }
@@ -407,5 +417,55 @@ mod tests {
         assert_eq!(mode(&[0u16, 0, 0, 7, 3]), 3);
         assert_eq!(mode(&[7u16, 3, 7, 3, 9]), 3);
         assert_eq!(mode(&[0u16; 8]), 0);
+    }
+
+    #[test]
+    fn adaptive_map_extent_and_face_only_l4_l5_reduction() {
+        assert_eq!(map_extent(0), 1);
+        assert_eq!(map_extent(1), 2);
+        assert_eq!(map_extent(2), 2);
+        assert_eq!(map_extent(3), 2);
+        assert_eq!(map_extent(4), 1);
+        assert_eq!(map_extent(5), 1);
+
+        // L3(2x2) -> L4(1x1 FaceOnly): +Y 面 4 个上层子格共 16 个子 texel。
+        // 让 3 个子格顶面为 {5,5,5,9}（9×3, 5×9）、1 个子格顶面全空气 0 但其下层背格顶面为 {9,9,9,9}，
+        // 合并后 16 texel 中 5 有 9 个、9 有 7 个 -> 全局众数必须为 5，且 L4 仅存面单色。
+        let mut l3_children = [Value::uniform(1); 8];
+        let mut s_mixed = Skins::uniform(1);
+        s_mixed.extent = 2;
+        s_mixed.ids[3] = 5;
+        s_mixed.texels[3][..4].copy_from_slice(&[5, 5, 5, 9]);
+        let mut s_air_top = Skins::uniform(0);
+        s_air_top.extent = 2;
+        let mut s_back_nine = Skins::uniform(9);
+        s_back_nine.extent = 2;
+        s_back_nine.texels[3][..4].copy_from_slice(&[9, 9, 9, 9]);
+        for oct in [2, 3, 6] {
+            l3_children[oct] = Value { material: 1, skins: s_mixed };
+        }
+        l3_children[7] = Value { material: 0, skins: s_air_top };
+        l3_children[5] = Value { material: 9, skins: s_back_nine };
+        let l4 = reduce(&l3_children, 4);
+        assert_eq!(l4.skins.extent, 1);
+        assert_eq!(l4.skins.ids[3], 5);
+        assert!(l4.skins.face_uniform(3));
+
+        // L4(1x1) -> L5(1x1 FaceOnly): +Y 面 4 个子格 face id 为 {7, 3, 7, 0(回退背格3)} -> 平局取较小 ID 3。
+        let mut l4_children = [Value::uniform(1); 8];
+        l4_children[2] = Value::uniform(7);
+        l4_children[3] = Value::uniform(3);
+        l4_children[6] = Value::uniform(7);
+        l4_children[7] = Value::uniform(0);
+        l4_children[5] = Value::uniform(3);
+        let l5 = reduce(&l4_children, 5);
+        assert_eq!(l5.skins.extent, 1);
+        assert_eq!(l5.skins.ids[3], 3);
+        assert!(l5.skins.face_uniform(3));
+
+        // encode(level >= 4) 必须产出 map_extent=1 且 maps 长度=0。
+        let encoded = encode(&vec![1u16; EXTENT * EXTENT * EXTENT], &[(0, l4.skins)], 4);
+        let maps_len = u32::from_le_bytes(encoded[encoded.len() - 4..].try_into().unwrap());
+        assert_eq!(maps_len, 0);
     }
 }

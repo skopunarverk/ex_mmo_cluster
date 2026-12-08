@@ -561,8 +561,16 @@ defmodule VoxelRegion.WorldTest do
     assert IO.iodata_to_binary(Codec.encode_transaction(txn)) == wire
     regions = Enum.filter(txn.entries, &Map.has_key?(&1, :payload))
     assert regions != []
-    # near 订阅即使世界级门槛是 L4，也必须收到相交的 L1/L2。
-    assert [0,1,2] == Enum.map(regions,fn e -> {:ok,h}=Codec.decode_payload_header(e.payload);h.level end)
+    # near 订阅即使世界级门槛是 L4，也必须收到相交的 L1/L2（整区 payload 或稀疏 coarse 择小下发，由下方成本断言精确核对）。
+    region_levels =
+      Enum.map(regions, fn e ->
+        {:ok, h} = Codec.decode_payload_header(e.payload)
+        h.level
+      end)
+
+    delivered_levels = Enum.sort(Enum.uniq(region_levels ++ Enum.map(txn.coarse, & &1.level)))
+    assert [0, 1, 2] == delivered_levels
+    assert 0 in region_levels
     for e <- regions do
       {:ok, h} = Codec.decode_payload_header(e.payload)
       if h.level == 0, do: assert(13 + byte_size(e.payload) < length(edits) * 28)

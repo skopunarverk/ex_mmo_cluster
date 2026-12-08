@@ -58,10 +58,12 @@ defmodule VoxelRegion.FloatingIslandF2F3Test do
       assert {:ok, ^center_bytes, _} = FloatingIslandStore.read(store, 0, {0, 0, 0})
       assert FloatingIslandStore.generated(store) == 1
 
-      # 3. 粗层 L5（覆盖 2048 m/region）正确生成并解码，供 1 km 下大陆仰望
+      # 3. 粗层 L5（覆盖 2048 m/region）正确生成并解码，且 S2 自适应 MapExtent 降为 1×1 FaceOnly
       assert {:ok, l5_bytes, l5_header} = FloatingIslandStore.read(store, 5, {0, 0, 0})
       assert l5_header.level == 5
-      assert {:ok, _} = Payload.decode(l5_bytes)
+      assert {:ok, l5_payload} = Payload.decode(l5_bytes)
+      assert Payload.skin_extent(l5_payload) == 1
+      assert Payload.skin_stats(l5_payload).maps_bytes == 0
     end
 
     test "WorldRegistry 可并行托管 main 与 galaxia 两个独立 World，编辑完全隔离，退出后自动摘除", %{

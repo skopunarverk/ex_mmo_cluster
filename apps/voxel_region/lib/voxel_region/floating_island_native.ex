@@ -5,6 +5,10 @@ defmodule VoxelRegion.FloatingIslandNative do
   独立 crate `voxim_floating_island`，绝不修改主世界 `voxim_worldgen` 的内容身份与缓存。
   """
 
+  # 浮空岛 crate 通过 #[path] 复用主世界表皮与噪声源码，声明外部依赖确保共享源码变更触发重建。
+  @external_resource Path.expand("../../native/voxim_worldgen/src/skin.rs", __DIR__)
+  @external_resource Path.expand("../../native/voxim_worldgen/src/noise.rs", __DIR__)
+
   use Rustler, otp_app: :voxel_region, crate: "voxim_floating_island"
 
   @type config ::

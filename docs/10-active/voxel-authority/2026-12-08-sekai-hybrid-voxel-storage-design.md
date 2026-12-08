@@ -170,32 +170,28 @@ $$\text{Truth}(p) = \text{DynamicPG}(p) \;\triangleright\; \text{OverrideParcel}
    - 保持 `DefinitionId = SHA-256(VXPD_v5_bytes)` 内容寻址（旧 v1–v4 兼容解码保留，新发布与打包统一写 v5）；
    - v5 布局：魔数 `"VXPD"` + `ver=5` + 局部包围盒原点 `(min_x, min_y, min_z: i32×3)` + 坐标位宽 `coord_width ∈ {1, 2}` + 局部材质调色板 `u16[k]` + 平面化的相对坐标流 `(dx[], dy[], dz[])` + 材质索引流 `u8[]` + 既有子引用/附件/宏格/表现绑定段 + **`Zstd-12`** 外层压缩。
 
-### 3.3 远景粗层、线协议与容器演进（`VXR-Zstd` + 距离自适应 `MapExtent`）
+### 3.3 远景粗层与距离自适应 `MapExtent`（S2 实测精简落地）
 
-#### 1. 线协议与载荷编码升级（最小侵入，复用既有头结构）
-复用 [`VoxelRegionCodec.h:27-31`](../../../../Voxim/Source/Voxim/Voxel/Net/VoxelRegionCodec.h#L27-L31) 和 [`codec.ex`](../../../apps/mmo_contracts/lib/mmo_contracts/voxel/codec.ex#L1027) 已预留的 `encoding: u8` 字段：
-- `encoding = 0`：Raw
-- `encoding = 1`：Zlib（兼容既有数据）
-- **`encoding = 2`：Zstd**（服务端热生成/实时下发用 `Zstd-3`，解压快 **3.0–3.2×**；离线远景包与冷分片用 `Zstd-15`）
+#### 1. 为什么 S2 优先采用「距离自适应 `MapExtent` + 保持现行 VXR4–VXR13 + Zlib」而非强塞 `libzstd` 进 UE
+在真实 16 km 语料上对比了「不变 VXR4 正文 + 距离自适应 `MapExtent`」分别用 `zlib-6` / `Zstd-3` / `Zstd-15` 的结果：
+- `L2 (2×2)`：`zlib-6` 为 **37.5–40.5 KB（−54.1%）**，已优于 `Zstd-3`（41.8 KB）；
+- `L3 (2×2)`：`zlib-6` 为 **72.5–80.3 KB（−55.4%）**，已优于 `Zstd-3`（82.7 KB）；
+- `L4 (1×1)`：`zlib-6` 为 **43.9 KB（−86.4%）**，原始 map 池从 `523.1 KB → 0.0 KB`，解码从 `53.5 → 11.9 ms`（**快 4.5×**）；
+- `L5 (1×1)`：`zlib-6` 为 **36.1 KB（−87.7%）**，原始 map 池从 `507.3 KB → 0.0 KB`，解码从 `45.9 → 10.4 ms`（**快 4.4×**）。
 
-#### 2. `SkinField` 精简 v5（No-D4）+ 距离自适应 `MapExtent`
-结合实验 B 的实测结论：
-- **格式精简（无损，省 8%–19%）**：
-  - `RowStart` 改为逐行长度 `u8[4356]`（每行最多 66 格，从 `17.4 KB` 降至 `4.3 KB`）；
-  - `ColX` 改为 `u8[n]`（取值 `0..65`，减半）；
-  - `MapMask` 改为 `u8[n]`（仅 6 bit，减半）；
-  - `FaceMapIndex` 按频次降序重排 + 拆高低字节平面（**不引入 D4 对称变换码**，避免实测已证伪的负收益）。
-- **距离自适应 `MapExtent` 策略（省 55%–90%，零新 Shader 变更）**：
+同时查证 UE 5.8 Core（`Compression.h`）仅内置 `NAME_Zlib / NAME_LZ4 / NAME_Gzip / NAME_Oodle`，**不内置 `libzstd`**。遵循极简与 KISS 原则，S2 切片**不向 UE C++ 引入第三方 `libzstd`、不改 VXR4–VXR13 冻结线协议与 Shader**，直接通过双端共享的 `MapExtent` 契约拿到 **−54%～−88% 体积削减 + 1.6×～4.5× 解码加速 + 远景 `FVoxelSkinAtlas` 零占用**。后续仅在 S3/S6 服务端内部离线分片包（`.vxpack`/`.vxparcel`）和 OTP 29 侧使用原生 `:zstd`（或客户端若未来需要更低带宽再评估 UE 原生 `Oodle`）。
 
-| LOD 级别 | 格尺 / 典型视距 | 现行 `MapExtent` | **新默认 `MapExtent`** | 实测单区体积变化 | 视觉保持说明 |
-|---|---|---|---|---:|---|
-| **L1** | 2 m / 64–192 m | `2×2` | **`2×2`**（不变） | 37.9 → **30.9 KB (−19%)** | 1 m/texel，与 L0 等效 |
-| **L2** | 4 m / 192–450 m | `4×4` | **`2×2`** | 76.8 → **34.3 KB (−55%)** | 2 m/texel，中远景肉眼几乎无差 |
-| **L3** | 8 m / 450–1000 m | `4×4` | **`2×2`**（128 km+ 可选 `1×1`） | 172.0 → **72.3 KB (−58%)** | 4 m/texel，保留海岸/悬崖过渡 |
-| **L4** | 16 m / 1–2 km | `4×4` | **`1×1`（FaceOnly）** | 299.2 → **34.7 KB (−88.4%)** | 完整保留 6 面独立材质（草顶/岩壁分离） |
-| **L5+** | 32 m+ / 2–6 km+ | `4×4` | **`1×1`（FaceOnly）** | 295.7 → **30.2 KB (−89.8%)** | 超远地平线单格不足几像素，零图集压力 |
+#### 2. 距离自适应 `MapExtent` 契约（双端统一，零新 Shader 变更）
 
-> **视觉门禁**：`L2/L3 → 2×2` 与 `L4/L5 → 1×1 FaceOnly` 在正式切默认前，必须在真实渲染场景（`L_Qinglan` 高空/地平线/悬崖/海岸定机位）做 A/B 截图对比验收，保留 `MapExtent` 为 manifest 可配置项，若某近岸机位需要 `L4` 保留 `2×2` 可无代码改动回切（`L4 2×2` 仍省 60%）。
+| LOD 级别 | 格尺 / 典型视距 | 原 `MapExtent` | **S2 默认 `MapExtent`** | 16 km 真实语料同坐标实测（前 → 后） | 原始 SkinMap 池（前 → 后） | 解码耗时（前 → 后） |
+|---|---|---|---|---:|---:|---:|
+| **L1** | 2 m / 64–192 m | `2×2` | **`2×2`**（不变） | 21.7 → **21.7 KB（0.0%）** | 0.8 → 0.8 KB | 8.53 → 5.52 ms |
+| **L2** | 4 m / 192–450 m | `4×4` | **`2×2`** | 81.8 → **37.5 KB（−54.1%）** | 103.8 → **2.8 KB（37×↓）** | 13.27 → **8.46 ms** |
+| **L3** | 8 m / 450–1000 m | `4×4` | **`2×2`** | 162.7 → **72.5 KB（−55.4%）** | 235.3 → **6.8 KB（34.6×↓）** | 25.89 → **13.78 ms** |
+| **L4** | 16 m / 1–2 km | `4×4` | **`1×1`（FaceOnly）** | 322.2 → **43.9 KB（−86.4%）** | 523.1 → **0.0 KB（清零）** | 53.48 → **11.94 ms（4.5×↑）** |
+| **L5+** | 32 m+ / 2–6 km+ | `4×4` | **`1×1`（FaceOnly）** | 294.2 → **36.1 KB（−87.7%）** | 507.3 → **0.0 KB（清零）** | 45.94 → **10.36 ms（4.4×↑）** |
+
+> **向后兼容与视觉说明**：客户端解码器保留 `VoxelSkinMapMaxExtent = 4`，仍可无损解码旧 `4×4` 历史载荷；`L4/L5` 仍完整保留每格六面独立材质（草顶、土坡、岩壁分离），且因不再带贴图使 `VoxelSurfaceBuilder` greedy 合并率上升、远景实例数与图集压力同步下降。正式合入主干发版前仍保留在 `L_Qinglan` Real-RHI 视口做远景/高空/悬崖定机位视觉复核的门禁。
 
 #### 3. 消灭百万小文件：服务端分层存储 + 客户端缓存容器
 - **服务端 `L3..L5`（只读远景基线）**：按 **`8×8` XZ 宏块**打成 `Linear Shard Pack`（`WorldPackShard` 偏移表 + `pread`），64 km 全图 `L3–L5` 仅需 **~100 个打包文件**（原 144 万个零碎文件彻底消失）。
@@ -240,7 +236,7 @@ $$\text{Truth}(p) = \text{DynamicPG}(p) \;\triangleright\; \text{OverrideParcel}
 | 切片 | 核心交付 | 触及边界 | 最小充分验证（改前红 / 改后绿） |
 |---|---|---|---|
 | **S1：PG `@page_format 3` + `.vxpd` v5** | 去除 `pages.ex` Map 反展开、`base` 存紧凑载荷、`refined` 加子块局部 owner 调色板、`SET STORAGE EXTERNAL`、`.vxpd` v5 压缩 | 服务端持久化与预制体读写 | ① M2b 读写往返与如园 dump 迁移前后体素/属性/身份位一致断言；② `.vxpd` v1–v4 兼容读 + v5 往返逐格一致且压缩比 ≥ 10×；③ 单 `16³` refined 装页耗时回归。 |
-| **S2：`VXR-Zstd` + `SkinField` 精简 v5 + 距离自适应 `MapExtent`** | 双端支持 `encoding=2 (Zstd)`、Compact CSR（u8 行长/列/掩码 + 频次索引）、`L2–L3: 2×2` 与 `L4–L5: 1×1` 配置化 | `mmo_contracts` + Rust `skin.rs` + UE `VoxelRegionCodec` | ① 双端 golden 互解（Elixir/Rust 编码 ↔ UE C++ 解码逐字节/逐格一致，坏校验显式拒绝）；② `L_Qinglan` Real-RHI 远景/海岸/悬崖定机位 A/B 视觉截图对比验收。 |
+| **S2：距离自适应 `MapExtent`（`L1–L3: 2×2, L4–L5: 1×1`）** | 服务端 Rust `skin.rs` + Elixir `reducer.ex` + 客户端 UE `VoxelSkin.h` / `VoxelLodReduce.cpp` 同步切换自适应 `MapExtent` 并支持 `1×1 FaceOnly` 全局众数归约；零线协议破坏、零 UE 第三方依赖；修复 `FloatingIslandNative` 共享 `skin.rs` 的 `@external_resource` 重建依赖 | `voxel_region`（`voxim_worldgen` + `voxim_floating_island` + `reducer`）+ `Voxim`（`VoxelSkin` + `VoxelLodReduce`） | ① Rust/Elixir/UE 三端 `L0→L5` 逐格归约一致与 `L4/L5 maps_bytes == 0` 断言；② 真实 16 km 语料同坐标前后体积与解码耗时实测；③ UE 无头自动化测试套件回归；④ Real-RHI 远景视觉复核（合入主干发版前门禁）。 |
 | **S3：基线容器化 + `L1` 退出强制全图预烘 + `col_bounds.vxb`** | `L3–L5` 改 `8×8` Linear Shard Pack；`L0–L2` 走有界磁盘 LRU 容器；`index.etf` 改为紧凑二进制 `col_bounds.vxb` | `VoxelRegion.GeneratedStore` + `Bake` + `AssetPack` | ① 满预算淘汰后再次读取可确定性重算且 hash 不变；② 启动无需全图 `L1` 文件即过就绪门；③ `col_bounds.vxb` 与旧 `Native.column_bounds` 抽样全等且零 Elixir Map 膨胀。 |
 | **S4：客户端 `Saved/VoxelCache` 容器化 + `.vxpack` 打包接线** | 客户端本地缓存改为 SQLite WAL / 定长 Slab + 后台增量 LRU；`DefaultGame.ini` 接入 `.vxpack` 分发 | `Voxim` `VoxelRegionFetcher` + 打包脚本 | ① 单局写入超预算后后台自动淘汰至预算内；② 重启冷/热加载 `unchanged` 命中与坏块拒绝重拉；③ 打包客户端真实冒烟验证 `.vxpack` 离线地平线与首载流量。 |
 | **S5：Sekai `.vxatlas` 导出器 + `SekaiSynth` Rust NIF 接入** | Sekai 导出 `256×256` 瓦片 `.vxatlas`；服务端新增 `SekaiStore`（实现与 `GeneratedStore` 同一行为契约）+ `128 MiB` 瓦片 LRU 池 | `sekai` 导出模块 + `apps/voxel_region/native` | ① 同一 `(atlas, region)` 多次/跨线程/跨进程合成位一致；② 连续漫游跨数十瓦片时 NIF 瓦片缓存 RSS 严格 $\le$ 预算；③ 矢量河道/道路跨瓦片边界连续无接缝。 |
@@ -258,3 +254,15 @@ $$\text{Truth}(p) = \text{DynamicPG}(p) \;\triangleright\; \text{OverrideParcel}
     - `apps/mmo_contracts`、`apps/data_service`、`apps/voxel_region` 严格编译 `--warnings-as-errors` 全零警告通过；
     - `apps/voxel_region` 14 个存储/页/预制体/地块测试文件：**118 passed, 0 failed**（含新增 `storage_s1_compact_codec_test.exs`，并显式更新 5 处原 format-2 写入契约测试，同时保留旧 format-2 前向兼容读断言）；
     - `apps/mmo_contracts`（12/12）、`apps/gate_server` 预制体发布（1/1）、`apps/auth_server` 预制体 HTTP + PG 迁移（3/3）、`.github/test_test_scope.py`（11/11）全部通过。
+- **2026-12-08（切片 S2 落地、双端验证与真实语料实测）**：在配对工作树分支 `feat/voxel-storage-opt` 完成服务端与客户端 S2 距离自适应 `MapExtent` 落地：
+  - **KISS 工程收敛**：结合真实 16 km 语料消融实测与 UE 5.8 Core 查证（UE Core 仅内置 Zlib/LZ4/Gzip/Oodle、不含 `libzstd`），不变 VXR4+Zlib 配合自适应 `MapExtent` 已在所有层级优于 `Zstd-3`；因此 S2 零线协议改动、零 UE 第三方依赖，保留 `VoxelSkinMapMaxExtent = 4` 前向解码兼容。
+  - **三端同步**：服务端 Rust [`skin.rs`](../../../apps/voxel_region/native/voxim_worldgen/src/skin.rs)（主世界与浮空岛共用，并补齐 [`floating_island_native.ex`](../../../apps/voxel_region/lib/voxel_region/floating_island_native.ex) 的 `@external_resource` 触发重建）、Elixir [`reducer.ex`](../../../apps/voxel_region/lib/voxel_region/reducer.ex)、客户端 UE [`VoxelSkin.h`](../../../../Voxim/Source/Voxim/Voxel/VoxelSkin.h) 与 [`VoxelLodReduce.cpp`](../../../../Voxim/Source/Voxim/Voxel/Lod/VoxelLodReduce.cpp) 统一为 `L1–L3: 2×2`、`L4–L5: 1×1 FaceOnly`，并修正 `extent == 1` 的全局众数归约路径。
+  - **真实 16 km 语料同坐标前后实测**：
+    - `L2`：`81.8 → 37.5 KB（−54.1%）`，原始 map 池 `103.8 → 2.8 KB（37×↓）`，解码 `13.27 → 8.46 ms`；
+    - `L3`：`162.7 → 72.5 KB（−55.4%）`，原始 map 池 `235.3 → 6.8 KB（34.6×↓）`，解码 `25.89 → 13.78 ms`；
+    - `L4`：`322.2 → 43.9 KB（−86.4%）`，原始 map 池 `523.1 → 0.0 KB`，解码 `53.48 → 11.94 ms（4.5×↑）`；
+    - `L5`：`294.2 → 36.1 KB（−87.7%）`，原始 map 池 `507.3 → 0.0 KB`，解码 `45.94 → 10.36 ms（4.4×↑）`。
+  - **双端自动化验证（全部通过）**：
+    - 服务端 WSL Linux：`voxim_worldgen` `cargo test --lib`（8/8）、`voxim_floating_island` `cargo test --lib`（10/10）、`mix compile --warnings-as-errors`（两份 `.so` 均重建）、`voxel_region`（14 个测试文件覆盖 `reducer/reducer_v2/coarse_rebuild/floating_island/generated_store/skin_page/storage_s1/world/damage/canopy/decoded_cache/structure` 合计 **168/168**，并更新 `world_test.exs` L2 稀疏更优后的交付层级断言）、`mmo_contracts` 全量（299/299）、`mix format --check-formatted`、`.github/test_test_scope.py`（11/11）；
+    - 客户端 Windows UE 5.8：`VoximEditor Win64 Development` 零错编过；无头 Automation `Voxim.SkinMap/Skin/Lod/LodSource/Net/WorldBake`（79/79）+ `Voxim.LodBoundary/LodHandoff/LodEdit/LodManifest/LodRuntime/WorldGen`（46/46）合计 **125/125 通过**。
+  - **验收状态区分**：已实现、已完成双端无头验证与真实语料体积/解码实测；`L_Qinglan` Real-RHI 远景/高空/悬崖定机位视觉对比尚未执行（保留为合入主干前视觉门禁，不用 NullRHI 替代视觉验收）。

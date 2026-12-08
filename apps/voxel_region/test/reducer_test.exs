@@ -19,7 +19,12 @@ defmodule VoxelRegion.ReducerTest do
   defp check_level(level, {rx, ry, rz} = parent) do
     {coarse, parent_us} = generate(level, parent)
     assert Payload.skin_count(coarse) > 0, "fixture must contain surface skin records"
-    assert Payload.skin_stats(coarse).maps_bytes > 0, "fixture must exercise non-uniform skin maps"
+
+    if Reducer.skin_extent(level) > 1 do
+      assert Payload.skin_stats(coarse).maps_bytes > 0, "fixture must exercise non-uniform skin maps"
+    else
+      assert Payload.skin_stats(coarse).maps_bytes == 0, "L4+ FaceOnly must store zero sub-texel maps"
+    end
 
     {children, child_us} =
       for dz <- 0..1, dy <- 0..1, dx <- 0..1, reduce: {%{}, 0} do
@@ -76,11 +81,41 @@ defmodule VoxelRegion.ReducerTest do
   end
 
   test "L2 generated region equals reduction of its eight L1 child regions" do
-    assert check_level(2, {0, 1, -1}) == 4
+    assert check_level(2, {0, 1, -1}) == 2
   end
 
   test "L3 generated region equals reduction of its eight L2 child regions" do
-    assert check_level(3, {-1, 0, 0}) == 4
+    assert check_level(3, {-1, 0, 0}) == 2
+  end
+
+  test "L4 FaceOnly generated region equals reduction of its eight L3 child regions" do
+    assert check_level(4, {0, 0, 0}) == 1
+  end
+
+  test "L5 FaceOnly reduces L4 FaceOnly child faces by mode with back-child fallback and tie-break" do
+    assert Reducer.skin_extent(4) == 1
+    assert Reducer.skin_extent(5) == 1
+
+    uniform = fn m -> {m, {1, List.to_tuple(List.duplicate({m, nil}, 6))}} end
+
+    # +Y 面（index 3）四块外层子格：octant 2=7, 3=3, 6=7, 7=0（回退背格 octant 5=3）
+    # 合并为 [7, 3, 7, 3]，平局取较小 ID 3，且输出保持 FaceOnly（map == nil）。
+    children = [
+      uniform.(1),
+      uniform.(1),
+      uniform.(7),
+      uniform.(3),
+      uniform.(1),
+      uniform.(3),
+      uniform.(7),
+      uniform.(0)
+    ]
+
+    {mat, {out_ext, faces}} = Reducer.reduce_cell(children, 5)
+    assert mat == 1
+    assert out_ext == 1
+    assert elem(faces, 3) == {3, nil}
+    assert Enum.all?(Tuple.to_list(faces), fn {_id, map} -> map == nil end)
   end
 
   test "mode: non-zero majority, ties to the smallest id, all zero -> 0" do

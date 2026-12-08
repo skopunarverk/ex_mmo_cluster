@@ -15,10 +15,9 @@ defmodule VoxelRegion.Reducer do
   import Bitwise
   alias MmoContracts.VoxelMaterialCatalog, as: Materials
 
-  @max_extent 4
-
-  @doc "level-L 的表皮贴图边长 = min(2^L, 4)。"
-  def skin_extent(level) when level >= 0, do: min(1 <<< level, @max_extent)
+  @doc "level-L 的距离自适应表皮贴图边长（切片 S2）：L1–L3 = 2×2，L0 与 L4+ = 1（FaceOnly）。"
+  def skin_extent(level) when level in 1..3, do: 2
+  def skin_extent(level) when level >= 0, do: 1
 
   @doc "非零众数，平局最小 id，全零 → 0（`VoxelMaterialMode`）。"
   def mode(ids) when is_list(ids) do
@@ -83,7 +82,7 @@ defmodule VoxelRegion.Reducer do
           c = for k <- 0..3, do: Map.fetch!(columns, k)
           id = mode(c)
 
-          if Enum.all?(c, &(&1 == hd(c))) do
+          if out_ext == 1 or Enum.all?(c, &(&1 == hd(c))) do
             {id, nil}
           else
             half = div(out_ext, 2)
@@ -109,17 +108,27 @@ defmodule VoxelRegion.Reducer do
               end)
             end)
 
+          if out_ext == 1 do
+            all_texels =
+              for j <- 0..(combined - 1), i <- 0..(combined - 1), do: Map.fetch!(merged, {i, j})
+
+            {mode(all_texels), nil}
+          else
             texels =
               if combined == out_ext do
                 for j <- 0..(out_ext - 1), i <- 0..(out_ext - 1), into: <<>>, do: <<Map.fetch!(merged, {i, j})>>
               else
-                for j <- 0..(out_ext - 1), i <- 0..(out_ext - 1), into: <<>> do
-                  block = [Map.fetch!(merged, {2 * i, 2 * j}), Map.fetch!(merged, {2 * i + 1, 2 * j}), Map.fetch!(merged, {2 * i, 2 * j + 1}), Map.fetch!(merged, {2 * i + 1, 2 * j + 1})]
-                  <<mode(block)>>
-                end
+                for j <- 0..(out_ext - 1), i <- 0..(out_ext - 1), into: <<>>, do:
+                  <<mode([
+                      Map.fetch!(merged, {2 * i, 2 * j}),
+                      Map.fetch!(merged, {2 * i + 1, 2 * j}),
+                      Map.fetch!(merged, {2 * i, 2 * j + 1}),
+                      Map.fetch!(merged, {2 * i + 1, 2 * j + 1})
+                    ])>>
               end
 
-          {mode(texels), texels}
+            {mode(texels), texels}
+          end
         end
       end
 
