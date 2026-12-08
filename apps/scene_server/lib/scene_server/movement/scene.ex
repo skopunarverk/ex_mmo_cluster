@@ -87,8 +87,9 @@ defmodule SceneServer.Movement.Scene do
   def retire_transfer_bridge_async(scene, fresh),
     do: GenServer.cast(scene, {:retire_transfer_bridge, fresh})
 
+  @doc "在目标 Scene 预创建移交 Player 并导入碰撞 checkpoint（高精微格城镇 checkpoint 体积较大，显式放宽至 25 s）。"
   def prepare_transfer(scene, identity, cut, gate),
-    do: GenServer.call(scene, {:prepare_transfer, identity, cut, gate})
+    do: GenServer.call(scene, {:prepare_transfer, identity, cut, gate}, 25_000)
 
   def detach_transfer(scene, old, next), do: GenServer.call(scene, {:detach_transfer, old, next})
 
@@ -693,28 +694,45 @@ defmodule SceneServer.Movement.Scene do
         tail: tail
       ]
 
-      {:ok, player} = DynamicSupervisor.start_child(state.players, {Player, opts})
+      case DynamicSupervisor.start_child(state.players, {Player, opts}) do
+        {:ok, player} ->
+          character = %{
+            id: cut.id,
+            identity: identity,
+            epoch: cut.epoch,
+            kind: cut.kind,
+            name: cut.profile.name || "",
+            slot: nil,
+            gate: gate,
+            player: player,
+            monitor: Process.monitor(player),
+            source_scene_id: cut.identity.scene_id,
+            observation: nil,
+            npc_status: %{thinking: false, activity: ""}
+          }
 
-      character = %{
-        id: cut.id,
-        identity: identity,
-        epoch: cut.epoch,
-        kind: cut.kind,
-        name: cut.profile.name || "",
-        slot: nil,
-        gate: gate,
-        player: player,
-        monitor: Process.monitor(player),
-        source_scene_id: cut.identity.scene_id,
-        observation: nil,
-        npc_status: %{thinking: false, activity: ""}
-      }
+          # 移交封口携带的大块碰撞 checkpoint 已导入并转交 Player，回收 Scene 旧堆二进制引用避免长驻。
+          :erlang.garbage_collect(self())
 
-      # 移交封口携带的大块碰撞 checkpoint 已导入并转交 Player，回收 Scene 旧堆二进制引用避免长驻。
-      :erlang.garbage_collect(self())
+          {:reply, {:ok, player},
+           %{state | characters: Map.put(state.characters, identity, character)}}
 
-      {:reply, {:ok, player},
-       %{state | characters: Map.put(state.characters, identity, character)}}
+        {:error, reason} ->
+          # 移交期间源流或连接提前退出导致目标 Player 启动失败时，显式返回错误并立即回收大块 checkpoint 二进制，避免崩溃 Scene。
+          :erlang.garbage_collect(self())
+
+          Logger.warning(
+            Jason.encode!(%{
+              schema: "voxim-scene-v1",
+              event: "transfer_prepare_player_start_failed",
+              scene_id: state.scene_id,
+              session_epoch: identity.session_epoch,
+              reason: inspect(reason)
+            })
+          )
+
+          {:reply, {:error, reason}, state}
+      end
     else
       {:error, :incompatible_transfer} ->
         {:reply, {:error, :incompatible_transfer}, state}

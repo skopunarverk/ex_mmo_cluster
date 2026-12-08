@@ -95,8 +95,12 @@ defmodule WorldServer.Session do
   @doc "准备跨 Scene 移交；调用者必须仍是该身份的 owner。"
   @spec prepare_transfer(GenServer.server(), Identity.t(), pos_integer(), map()) ::
           {:ok, Identity.t(), map(), pid()} | {:error, term()}
-  def prepare_transfer(server, identity, target_scene_id, artifact),
-    do: GenServer.call(server, {:prepare_transfer, identity, target_scene_id, artifact})
+  def prepare_transfer(server, identity, target_scene_id, artifact) do
+    # 目标 Scene 导入高精微格碰撞 checkpoint 与拉起 Player 可能超过默认 5 s，与 commit_transfer 对齐显式超时。
+    GenServer.call(server, {:prepare_transfer, identity, target_scene_id, artifact}, 30_000)
+  catch
+    :exit, {:timeout, _} = reason -> {:error, {:prepare_timeout, reason}}
+  end
 
   @doc "提交已经准备好的移交；提交前旧 Scene 保持 owner。"
   @spec commit_transfer(GenServer.server(), Identity.t(), Identity.t(), integer()) ::
