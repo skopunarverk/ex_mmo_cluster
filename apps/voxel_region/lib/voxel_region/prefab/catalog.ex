@@ -1,6 +1,7 @@
 defmodule VoxelRegion.Prefab.Catalog do
   @moduledoc "Prefab唯一内容目录：常驻轻描述与原始字节位置，完整定义仅属于按id准备请求。"
   alias VoxelRegion.Prefab
+  alias VoxelRegion.Prefab.DiskCodec
 
   defmodule Descriptor do
     @moduledoc "已验证定义的轻描述；不含原字节、nodes或坐标列表。source只供服务端按id读取。"
@@ -48,9 +49,9 @@ defmodule VoxelRegion.Prefab.Catalog do
     |> Enum.map(&elem(&1, 1))
   end
 
-  @doc "只读取指定已接纳id的原始字节；原版本与SHA身份不通过重新编码猜测。"
+  @doc "只读取指定已接纳id的原始字节；支持旧未压缩 VXPD 与紧凑 VXPZ，不通过重编码猜测身份。"
   def read(%Descriptor{id: id, source: path}) do
-    with {:ok, bytes} <- File.read(path),
+    with {:ok, bytes} <- DiskCodec.read_file(path),
          true <- :crypto.hash(:sha256, bytes) == id do
       {:ok, bytes}
     else
@@ -78,7 +79,7 @@ defmodule VoxelRegion.Prefab.Catalog do
   defp read_directory(path) do
       for name <- File.ls!(path), Path.extname(name) == ".vxpd", into: %{} do
         source = Path.expand(name, path)
-        bytes = File.read!(source)
+        bytes = DiskCodec.read_file!(source)
         {:ok, definition} = Prefab.decode(bytes)
         {:crypto.hash(:sha256, bytes), %{source: source, bytes: byte_size(bytes), definition: definition}}
       end

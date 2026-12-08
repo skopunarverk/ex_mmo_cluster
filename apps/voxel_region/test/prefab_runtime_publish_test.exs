@@ -121,7 +121,9 @@ defmodule VoxelRegion.PrefabRuntimePublishTest do
       refute MmoContracts.VoxelMaterialCatalog.blocks_movement?(material)
       refute MmoContracts.VoxelMaterialCatalog.supports_attachments?(material)
       assert {:ok,id} = World.publish_prefab(c.world,c.actor,bytes,"如园叶宏格")
-      assert File.read!(Path.join([c.root,"prefabs",Base.encode16(id,case: :lower)<>".vxpd"])) == bytes
+      path = Path.join([c.root,"prefabs",Base.encode16(id,case: :lower)<>".vxpd"])
+      assert <<"VXPZ", 1::8, _::binary>> = File.read!(path)
+      assert VoxelRegion.Prefab.DiskCodec.read_file!(path) == bytes
       # 公开目录只给轻描述；完整定义按 id 取回原字节解码。
       assert {:ok,^bytes} = World.prefab_definition(c.world,id)
       assert {:ok,definition} = Prefab.decode(bytes)
@@ -140,7 +142,9 @@ defmodule VoxelRegion.PrefabRuntimePublishTest do
     assert {:ok,id}=World.publish_prefab(c.world,c.actor,bytes)
     assert World.seq(c.world)==0
     assert id==:crypto.hash(:sha256,bytes)
-    assert File.read!(Path.join([c.root,"prefabs",Base.encode16(id,case: :lower)<>".vxpd"]))==bytes
+    path = Path.join([c.root,"prefabs",Base.encode16(id,case: :lower)<>".vxpd"])
+    assert <<"VXPZ", 1::8, _::binary>> = File.read!(path)
+    assert VoxelRegion.Prefab.DiskCodec.read_file!(path)==bytes
     assert {:ok,^bytes}=World.prefab_definition(c.world,id)
     assert Prefab.decode(bytes)=={:ok,draft(c)}
     assert {:ok,^id}=World.publish_prefab(c.world,c.actor,bytes)
@@ -226,7 +230,8 @@ defmodule VoxelRegion.PrefabRuntimePublishTest do
     assert id==:crypto.hash(:sha256,bytes)
     target=Path.join([c.root,"prefabs",Base.encode16(id,case: :lower)<>".vxpd"])
     assert File.exists?(target)
-    assert File.read!(target)==bytes
+    assert <<"VXPZ", 1::8, _::binary>> = File.read!(target)
+    assert VoxelRegion.Prefab.DiskCodec.read_file!(target)==bytes
     stop_supervised(World)
     world=start_supervised!({World,Keyword.put(c.opts,:prefab_catalog_path,nil)})
     assert {:ok,^bytes}=World.prefab_definition(world,id)

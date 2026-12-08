@@ -43,10 +43,15 @@ defmodule VoxelRegion.RefinedCompactWorldTest do
     assert :ok = World.compact(c.world)
 
     %{rows: rows} = OverlayLog.File.read_pages(Path.join(c.root, "overlay.log"), [{0, @region}], [])
-    stored = for %{segment: 2, payload: bytes} <- rows,
-      {cell, slots} <- VoxelRegion.World.Pages.decode(bytes), into: %{}, do: {cell, slots}
-    assert is_map(stored[@cell]) and not is_struct(stored[@cell])
-    assert map_size(stored[@cell]) == 33
+    stored =
+      for %{segment: 2, payload: bytes} = row <- rows,
+          assert(match?(<<"VXP3", 1::8, _::binary>>, bytes)),
+          {_, cell_map} = VoxelRegion.World.Pages.unit_value(row),
+          {cell, slots} <- cell_map,
+          into: %{},
+          do: {cell, slots}
+    assert is_struct(stored[@cell], VoxelRegion.RefinedSlots)
+    assert VoxelRegion.RefinedSlots.size(stored[@cell]) == 33
 
     world = Enum.reduce([:http, :replica, :feed], c.world, fn reader, _world ->
       stop_supervised!(World)

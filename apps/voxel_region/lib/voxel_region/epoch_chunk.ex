@@ -29,6 +29,29 @@ defmodule VoxelRegion.EpochChunk do
   end
   def from_map(_, _), do: raise(ArgumentError, "epoch chunk requires a coordinate and a map with at most 4096 entries")
 
+  @doc "从紧凑持久二进制一次性校验并构造自然单元；要求 local 严格升序且独立复制，不拖住父 binary。"
+  def from_records({cx, cy, cz} = coord, data)
+      when is_integer(cx) and is_integer(cy) and is_integer(cz) and is_binary(data) and
+             rem(byte_size(data), @record_bytes) == 0 do
+    count = div(byte_size(data), @record_bytes)
+    if count > @slots, do: raise(ArgumentError, "epoch chunk exceeds #{@slots} entries: #{count}")
+    validate_sorted_records(data, -1)
+    %__MODULE__{coord: coord, count: count, data: :binary.copy(data)}
+  end
+
+  def from_records(_, _),
+    do: raise(ArgumentError, "epoch chunk records require a chunk coordinate and 10-byte aligned binary")
+
+  defp validate_sorted_records(<<>>, _prev), do: :ok
+
+  defp validate_sorted_records(<<local::16-little, _epoch::64-little, rest::binary>>, prev)
+       when local > prev and local < @slots do
+    validate_sorted_records(rest, local)
+  end
+
+  defp validate_sorted_records(bad, prev),
+    do: raise(ArgumentError, "invalid or unsorted epoch record after local #{prev}: #{inspect(binary_part(bad, 0, min(10, byte_size(bad))))}")
+
   @doc "合法自然单元的记录数，不扫描正文。"
   def size(%__MODULE__{count: count}), do: count
 

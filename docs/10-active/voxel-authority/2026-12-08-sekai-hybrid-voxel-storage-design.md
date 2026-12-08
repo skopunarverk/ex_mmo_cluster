@@ -1,0 +1,260 @@
+---
+status: active
+---
+
+# 路线 3：Sekai 宏观蓝图接入与分层体素存储架构规格（决策稿，2026-12-08）
+
+> **分类**：全局系统功能（体素世界基线来源、静态覆盖地块、远景粗层编码、PG 动态持久化与客户端缓存）。
+> **状态**：**路线 3（混合路线）已获用户确认（2026-12-08）；已完成真实 16 km 语料无侵入离线压缩与解码基准实测，形成本规格稿待分阶段切片实施。**
+> **关联真相源**：
+> - 系统正交与自维护不变量纲领：[`docs/30-reference/overview/2026-06-27-架构设计指导思想-系统正交.md`](../../30-reference/overview/2026-06-27-架构设计指导思想-系统正交.md)
+> - 共同测试设计规则：[`Voxim/Docs/Testing.md`](../../../../Voxim/Docs/Testing.md)
+> - 现行 Region 载荷与日志设计：[`2026-09-02-voxim-region-payload-and-overlay-log-design.md`](../voxel-far-field/2026-09-02-voxim-region-payload-and-overlay-log-design.md)
+> - 现行分页与内存驻留：[`2026-10-24-world-region-paging/`](2026-10-24-world-region-paging/) · [`2026-12-03-world-memory-residency-and-expansion.md`](2026-12-03-world-memory-residency-and-expansion.md)
+> - 上游世界生成源：同级仓库 `../sekai` 与 `../sekai-cities-roads`（`AtlasTerrainSnapshot`、`SettlementRouteSnapshot`、`CityPlan`）
+
+---
+
+## 1. 背景、约束与真实语料实测基线
+
+### 1.1 问题背景
+当前 `VoxelRegion.GeneratedStore` + `VoxelRegion.Bake` 使用临时纯噪声 WorldGen（`worldgen_density_v3@1`）并在开服前全量预烘 `L1..L5` 为独立 `.vxr` 文件。后续临时 WorldGen 将替换为 **Sekai 产出的世界地图**，同时世界边长将从 16 km 扩展至 32 / 64 / 128 / 256 km。若沿用现行落盘方式：
+
+- **16 km 实测**（`.demo/observe/s0-q5-prepare-20261028/deploy-1x/world/4ecf1f7864707144/baseline`）：`L1–L5` 共 **90,310 个 `.vxr` 文件、3.05 GB**（`L1` 占 52.1% 空间与 84.0% 文件数，`L2` 占 34.3% 空间，`L1+L2` 合计占 **86.4%** 空间与 **97.4%** 文件数）；672 份真实 `.vxpd` 预制体未压缩占 **40.68 MB**。
+- **按 $E^2$ 外推**：64 km 仅 `L1–L5` 即达 **~49 GB / 144 万文件**（含全探 L0 达 ~62 GB）；256 km 将达 **~1 TB / 5,500 万文件**，硬盘体积、文件系统 inode、启动核对与客户端远景包均不可接受。
+
+### 1.2 真实语料离线无侵入实测结果（2026-12-08）
+
+为避免凭空拍脑袋设计格式（遵循 `AGENTS.md §2.2 第 8 条`），在不动生产代码的前提下，直接对上述 16 km 真实青岚世界语料运行了离线压缩与无损往返验证基准（全部无损编码均通过逐格 / 逐面回环断言）。
+
+#### 实验 A：静态 `L0` 存储（32 个真实混合 `L0` region，均含 36.2/64 均匀 `16³` 砖块、27.8/64 混合砖块）
+
+| 编码方案 | 单区均体积 | 占现行比例 | 压缩倍率 | 备注 |
+|---|---:|---:|---:|---|
+| 现行 `VXR4`（`66³` + `zlib-6`） | **6.68 KB** | 100.0% | 1.00× | 含 9.7% 的 1-cell 冗余环 |
+| `VXR4` 仅换 `Zstd-3` | 7.28 KB | 109.0% | 0.92× | 未拆砖块时低级 Zstd 反略大 |
+| `VXR4` 仅换 `Zstd-15` | 4.73 KB | 70.8% | 1.41× | — |
+| **`64³` 核心 → `16³` 稀疏砖块 + 局部调色板 + Y-major + `Zstd-3`** | **2.97 KB** | **44.4%** | **2.25×** | **100% 无损**，适合热读写 |
+| **`64³` 核心 → `16³` 稀疏砖块 + 局部调色板 + Y-major + `Zstd-15`** | **2.11 KB** | **31.5%** | **3.17×** | **100% 无损，推荐作为静态覆盖区存储格式** |
+| 上述砖块 + `Zstd-3` 预训练字典（64 KB） | 3.24 KB | 48.5% | 2.06× | **证伪**：比无字典 `Zstd-3` 大 +4.8%，**不采纳** |
+
+#### 实验 B：粗层 `L1..L5` `SkinField` 消融与解码速度（每级 16 个近原点连续混合 region）
+
+| 级别 | 现行 `VXR4-zlib` | Z15 分段构成<br>`Cells / CSR+Face / Idx / Maps` | 无损 Compact CSR<br>(No-D4, `Zstd-15`) | 无损 + D4 对称<br>(`Zstd-15`) | 远景 2 色量化<br>(`Zstd-15` 16区组) | **`MapExtent=2`**<br>(`2×2`, No-D4, Z15) | **`MapExtent=1`**<br>(`FaceOnly`, Z15) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **L1** | 37.9 KB | `4.1 / 13.4 / 10.4 / 0.4 KB` | **30.9 KB (81%)** | 34.2 KB (90%) | 32.7 KB (86%) | 30.9 KB (81%) | 15.0 KB (40%) |
+| **L2** | 76.8 KB | `3.3 / 12.1 / 34.4 / 16.3 KB` | 70.7 KB (92%) | 66.0 KB (86%) | 54.5 KB (71%) | **34.3 KB (45%)** | 13.4 KB (17%) |
+| **L3** | 172.0 KB | `4.7 / 22.5 / 62.0 / 64.5 KB` | 152.9 KB (89%) | 149.5 KB (87%) | 104.3 KB (61%) | **72.3 KB (42%)** | **23.5 KB (14%)** |
+| **L4** | 299.2 KB | `5.8 / 34.0 / 91.6 / 140.6 KB` | 263.2 KB (88%) | 261.2 KB (87%) | 170.4 KB (57%) | **119.7 KB (40%)** | **34.7 KB (12%)** |
+| **L5** | 295.7 KB | `4.5 / 31.0 / 79.6 / 155.3 KB` | 249.5 KB (84%) | 255.8 KB (87%) | 158.3 KB (54%) | **106.5 KB (36%)** | **30.2 KB (10%)** |
+
+- **解码吞吐实测**（纯压缩器层）：`L1` zlib `1.11 ms/reg` vs `Zstd-3` **`0.35 ms/reg`（快 3.2×）**；`L4` zlib `4.39 ms/reg` vs `Zstd-3` **`1.48 ms/reg`（快 3.0×）**。切换 `FaceOnly` / `2×2` 后整区解码将再加速 3×–5×。
+- **两个被实测证伪的直觉假设（明确不采纳）**：
+  1. **D4 8 对称贴图归约不划算**：`L1` 贴图池本身仅 0.4 KB，每面加 3–4 bit 随机旋转码反而净增体积（34.2 KB > 30.9 KB）；`L3–L5` 因多层地貌融合，80%–92% 的 `4×4` 贴图含 3–5+ 色，D4 仅去重 13%–27%，节省的贴图池几乎被高熵对称码抵消。
+  2. **对已位打包 `L0` 砖块加 Zstd 字典不划算**：高熵位图缺少重复结构头，加 64 KB 字典反增 4.8%。
+- **实测确认的真正杠杆**：`L2–L5` 的体积大头是 `FaceMapIndex + Maps`（在 `L4–L5` 占 **78%–80%**）。而 `FVoxelSkinField` 本身已原生支持 `MapExtent ∈ {1, 2, 4}`（[`skin.rs:252`](../../../apps/voxel_region/native/voxim_worldgen/src/skin.rs#L252)），仅通过**距离自适应 `MapExtent`**（`L1–L3` 用 `2×2`，`L4–L5+` 用 `1×1 FaceOnly`——仍完整保留每格 6 个独立面材质 ID），即可在**零新 Shader 契约变更**下将 `L2–L3` 压缩 **55%–58%**、`L4–L5` 压缩 **88%–90%**！
+
+#### 实验 C：预制体定义 `.vxpd`（全部 672 份真实青岚 `.vxpd`）
+
+| 编码方案 | 总体积（672 份） | 占现行比例 | 压缩倍率 |
+|---|---:|---:|---:|
+| 现行未压缩 `.vxpd`（`14 B/微格`） | **40.68 MB** | 100.0% | 1.0× |
+| 原始 `.vxpd` + `Zstd-12` | 2.39 MB | 5.9% | 17.0× |
+| **`VXPD v5`（局部包围盒相对坐标平面化 + 局部材质调色板）+ `Zstd-12`** | **0.33 MB** | **0.8%** | **123.9×（100% 无损验证通过）** |
+
+---
+
+## 2. 架构总览：三层正交真值叠加（路线 3）
+
+### 2.1 分层数据流与唯一所有权
+
+```mermaid
+flowchart TB
+  subgraph Immutable["只读世界基底（随 content_version 不可变）"]
+    ATLAS["Layer 0：Sekai 宏观蓝图包 (.vxatlas)<br/>256×256 地理瓦片 + 河/湖/路矢量 + 聚落/建筑清单<br/>mmap/LRU 内存上限 ≤ 256 MiB"]
+    SYNTH["确定性局部体素合成器 (Rust DirtyCpu NIF)<br/>SekaiSynth(atlas_slice, level, region) -> L0/L1/L2"]
+    PARCEL["Layer 1：精修覆盖地块 (.vxparcel)<br/>主城/剧情精修区：16³ 稀疏砖块 (2.1 KB/区)<br/>+ Prefab 实例清单 + 压缩 .vxpd 库"]
+    FARPACK["远景粗层打包分片 (L3–L5 Linear Shard)<br/>8×8 XZ 宏块 + Compact CSR + 距离自适应 MapExtent + Zstd"]
+  end
+
+  subgraph Cache["可丢弃本地有界磁盘缓存（非真值）"]
+    LRU["服务端 L0–L2 有界磁盘 LRU 容器<br/>固定上限 4–16 GB，可随时清空重算"]
+  end
+
+  subgraph Dynamic["权威动态世界真值（PostgreSQL @page_format 3）"]
+    PG["热工作集 PG：voxel_page_segment + voxel_overlay_log<br/>紧凑二进制（去 Map 反展开）+ Prefab 稀疏 Diff + SET STORAGE EXTERNAL"]
+    COLD["冷区归档（对象存储 / Zstd-19 冷包）<br/>超过 T 天未访问且无活动模拟的冷页"]
+  end
+
+  subgraph Runtime["VoxelRegion.World 单写者运行时"]
+    SUPER["确定性叠加合成：Dynamic PG ＞ Override Parcel ＞ Sekai Synth"]
+    MEM["有界内存：World.Cache + DecodedCache + Residency (30s 退页)"]
+  end
+
+  subgraph Client["Voxim 客户端"]
+    VXPACK["随包远景 .vxpack (L4/L5/L6 自适应)<br/>MapExtent=1 FaceOnly + Zstd"]
+    CLICACHE["Saved/VoxelCache<br/>Slab/SQLite WAL 容器 + 后台增量 LRU (≤ 2 GiB)"]
+  end
+
+  ATLAS --> SYNTH --> LRU --> SUPER
+  PARCEL --> SUPER
+  FARPACK --> SUPER
+  PG <--> COLD
+  PG --> SUPER --> MEM
+  MEM -->|HTTP / QUIC VXR-Zstd| Client
+  FARPACK -.离线打包.-> VXPACK
+```
+
+### 2.2 严格叠加优先级与不变量（SSOT）
+
+对任意空间坐标 `p`（宏格或微格），其最终权威真值由唯一确定性偏序定义：
+
+$$\text{Truth}(p) = \text{DynamicPG}(p) \;\triangleright\; \text{OverrideParcel}(p) \;\triangleright\; \text{SekaiSynth}(p)$$
+
+1. **Layer 0（`SekaiSynth`）**：读取 `p` 所在 `.vxatlas` 瓦片（及邻域光环），由确定性 Rust NIF 合成自然地形、水系河床、地层矿脉、道路表面与程序化野生植被种子。未修改、未覆盖的区域**零永久体素落盘**。
+2. **Layer 1（`OverrideParcel`）**：若 `p` 落入已登记的精修覆盖地块（AABB 索引命中，重叠地块按 manifest 显式 `priority` 升序覆盖，拒绝同优先级重叠），以覆盖地块的静态 `16³` 砖块 + 预制体实例清单替代 Layer 0；覆盖地块边界采用 1-cell 显式声明的融合带或精确接缝，且离线打包时同步重算受影响的 `L3–L5` 粗层分片，保证远近景完全一致。
+3. **Layer 2（`DynamicPG`）**：玩家在线编辑、战斗破坏、建造、热/液体/灵炁等一切运行时变更只落 PostgreSQL（及冷归档）。缺失行语义保持现行不变量 I4（无行 = 未偏离只读基底；清空恢复基线写显式空值）。
+4. **`content_version` 唯一身份推导**：沿用 MD5-64 机制，升级为 `voxim-content-version-md5-64-v4`，输入为：
+   - `synth_kernel_identity`（Rust NIF 算法指纹）
+   - `atlas_manifest_sha256`（Sekai 蓝图包整体清单哈希）
+   - `parcel_manifest_sha256`（精修覆盖地块列表与顺序哈希）
+   - 任何一项变化必换 `content_version`，拒绝跨版本混用缓存或旧远景包。
+
+---
+
+## 3. 核心格式与存储引擎规格
+
+### 3.1 Sekai 宏观蓝图瓦片容器（`.vxatlas`）
+
+对接 `sekai` / `sekai-cities-roads` 既有产出契约，将行星/大陆投影为游戏坐标系（Y-up，单位米）下的**只读瓦片化底图包**，严禁整图常驻内存。
+
+#### 目录与文件布局
+```text
+<world_root>/<content_version>/atlas/
+  manifest.json              # 投影参数、world_half_extent_m、px_scale_m (16 或 32)、瓦片尺寸 256、各分片 sha256
+  raster/t_<tx>_<tz>.vxa     # 256×256 像素地理瓦片（16 m/px 时单瓦片覆盖 4,096 m × 4,096 m）
+  vectors/v_<bx>_<bz>.vxv    # 按 4,096 m 桶切分的河段/湖面多边形/道路样条/海岸线（预拓宽 256 m 检索卤环）
+  placements/p_<bx>_<bz>.vxp # 城镇地块边界、CityPlan 骨架与预制体放置清单（不存野生森林逐树坐标）
+  col_bounds.vxb             # 紧凑定长二进制列高度边界表（取代 O(E^2) 的 Elixir Map index.etf）
+```
+
+#### 单瓦片栅格通道（`.vxa`，`256×256` 像素，分平面差分 + `Zstd-15`）
+
+| 通道 | 类型 | 语义（对应 Sekai 真值源） | 压缩预处理 |
+|---|---|---|---|
+| `bed_height_m` | `i16`（精度 0.25 m 存定点数 `i16 * 0.25` 或 `i16` 整米 + `u8` 细部） | 地形床面高程（`AtlasTerrainSnapshot`） | 2D Paeth/差分预测 + Zstd |
+| `water_surface_m` | `i16`（特殊值 `-32768` = 无水） | 海面 / 湖面 / 河面权威水位 | 差分 + Zstd |
+| `water_depth_dm` | `u16` | 水深（分米），区分陆架/深海/河床 | 差分 + Zstd |
+| `biome_id` | `u8` | 生物群系与潜在植被带（Whittaker–Ricklefs + 柯本） | 原始平面 + Zstd |
+| `strata_id` | `u8` | 表层地质/岩性/矿脉带先验（决定表土与基岩材质） | 原始平面 + Zstd |
+| `climate_pack` | `u32`（4×`u8`） | 年均温、年降水、干燥度、坡度/粗糙度权重（驱动局部细节振幅与积雪线） | 分字节平面 + Zstd |
+| `detail_flags` | `u8` | 位标志：海岸带、河口、农田、道路掩码、城墙内、精修覆盖区标记 | 原始平面 + Zstd |
+
+- **内存硬上限**：Rust NIF 内部持有一个固定容量的瓦片缓存池（`ATLAS_TILE_CACHE_MB`，默认 **`128 MiB`**，上限 `256 MiB`），采用只读 `mmap` 或 `pread` + LRU 淘汰。无论世界 32 km 还是 256 km，蓝图内存恒定 $\le 256\text{ MiB}$。
+- **列边界索引 `col_bounds.vxb`（消灭 `index.etf` 内存炸弹）**：
+  - 现行 `baseline/index.etf` 为 Elixir Map（`%{{L, rx, rz} => {hmin, hmax, pmin, pmax}}`），256 km 时会膨胀至数百 MB 堆内存。
+  - 新格式改为定长二进制网格文件（每列 **8 字节**：`hmin:i16, hmax:i16, pmin:i16, pmax:i16`），按 `(level, rz, rx)` 线性寻址。即使 256 km 全图 `L1`（$2048^2 = 419$ 万列）也仅占 **32 MB 连续只读二进制**（零 BEAM 堆对象，Rust NIF 直接 `O(1)` 切片寻址），`L3–L5` 更仅占 **2 MB**。
+
+### 3.2 精修覆盖地块容器（`.vxparcel`）与 `.vxpd` v5
+
+用于承载美术/策划手工精修的主城（如青岚主城、如园）、地下城、剧情地标。
+
+1. **目录与叠加索引**：
+   - `parcels/manifest.json` 声明每个地块的 `parcel_id`、世界空间 AABB（以 L0 region 对齐）、`priority`、文件哈希。
+   - **正交铁律**：地块内**自然/雕刻地形**存 `16³` 稀疏砖块；**建筑、城墙模块、桥梁、树木、道具**严禁烧录进地形体素阵列，一律以 **Prefab 实例记录（85 B/条）** 存入地块实例段。
+2. **地形段格式（已由实验 A 验证：`2.11 KB/region`，比现行小 3.17×）**：
+   - 仅存 `64³` 核心（不存 1-cell ring）；
+   - 按 `4³ = 64` 个 `16³` 砖块组织：`uniform_mask: u64` + 均匀砖块材质表 `u16[]` + 混合砖块局部调色板头 `(bpv ∈ {1,2,4,8}, k: u8, palette: u16[k])` + **Y-major（垂直列优先）**位打包数据 + 整区 `Zstd-15`；
+   - 外层采用 `footer-table` 随机定位容器（同 `WorldPackShard`），按 `(rx, ry, rz)` `pread` 定位。
+3. **预制体定义库 `.vxpd` v5（已由实验 C 验证：40.68 MB → 0.33 MB，小 123.9×）**：
+   - 保持 `DefinitionId = SHA-256(VXPD_v5_bytes)` 内容寻址（旧 v1–v4 兼容解码保留，新发布与打包统一写 v5）；
+   - v5 布局：魔数 `"VXPD"` + `ver=5` + 局部包围盒原点 `(min_x, min_y, min_z: i32×3)` + 坐标位宽 `coord_width ∈ {1, 2}` + 局部材质调色板 `u16[k]` + 平面化的相对坐标流 `(dx[], dy[], dz[])` + 材质索引流 `u8[]` + 既有子引用/附件/宏格/表现绑定段 + **`Zstd-12`** 外层压缩。
+
+### 3.3 远景粗层、线协议与容器演进（`VXR-Zstd` + 距离自适应 `MapExtent`）
+
+#### 1. 线协议与载荷编码升级（最小侵入，复用既有头结构）
+复用 [`VoxelRegionCodec.h:27-31`](../../../../Voxim/Source/Voxim/Voxel/Net/VoxelRegionCodec.h#L27-L31) 和 [`codec.ex`](../../../apps/mmo_contracts/lib/mmo_contracts/voxel/codec.ex#L1027) 已预留的 `encoding: u8` 字段：
+- `encoding = 0`：Raw
+- `encoding = 1`：Zlib（兼容既有数据）
+- **`encoding = 2`：Zstd**（服务端热生成/实时下发用 `Zstd-3`，解压快 **3.0–3.2×**；离线远景包与冷分片用 `Zstd-15`）
+
+#### 2. `SkinField` 精简 v5（No-D4）+ 距离自适应 `MapExtent`
+结合实验 B 的实测结论：
+- **格式精简（无损，省 8%–19%）**：
+  - `RowStart` 改为逐行长度 `u8[4356]`（每行最多 66 格，从 `17.4 KB` 降至 `4.3 KB`）；
+  - `ColX` 改为 `u8[n]`（取值 `0..65`，减半）；
+  - `MapMask` 改为 `u8[n]`（仅 6 bit，减半）；
+  - `FaceMapIndex` 按频次降序重排 + 拆高低字节平面（**不引入 D4 对称变换码**，避免实测已证伪的负收益）。
+- **距离自适应 `MapExtent` 策略（省 55%–90%，零新 Shader 变更）**：
+
+| LOD 级别 | 格尺 / 典型视距 | 现行 `MapExtent` | **新默认 `MapExtent`** | 实测单区体积变化 | 视觉保持说明 |
+|---|---|---|---|---:|---|
+| **L1** | 2 m / 64–192 m | `2×2` | **`2×2`**（不变） | 37.9 → **30.9 KB (−19%)** | 1 m/texel，与 L0 等效 |
+| **L2** | 4 m / 192–450 m | `4×4` | **`2×2`** | 76.8 → **34.3 KB (−55%)** | 2 m/texel，中远景肉眼几乎无差 |
+| **L3** | 8 m / 450–1000 m | `4×4` | **`2×2`**（128 km+ 可选 `1×1`） | 172.0 → **72.3 KB (−58%)** | 4 m/texel，保留海岸/悬崖过渡 |
+| **L4** | 16 m / 1–2 km | `4×4` | **`1×1`（FaceOnly）** | 299.2 → **34.7 KB (−88.4%)** | 完整保留 6 面独立材质（草顶/岩壁分离） |
+| **L5+** | 32 m+ / 2–6 km+ | `4×4` | **`1×1`（FaceOnly）** | 295.7 → **30.2 KB (−89.8%)** | 超远地平线单格不足几像素，零图集压力 |
+
+> **视觉门禁**：`L2/L3 → 2×2` 与 `L4/L5 → 1×1 FaceOnly` 在正式切默认前，必须在真实渲染场景（`L_Qinglan` 高空/地平线/悬崖/海岸定机位）做 A/B 截图对比验收，保留 `MapExtent` 为 manifest 可配置项，若某近岸机位需要 `L4` 保留 `2×2` 可无代码改动回切（`L4 2×2` 仍省 60%）。
+
+#### 3. 消灭百万小文件：服务端分层存储 + 客户端缓存容器
+- **服务端 `L3..L5`（只读远景基线）**：按 **`8×8` XZ 宏块**打成 `Linear Shard Pack`（`WorldPackShard` 偏移表 + `pread`），64 km 全图 `L3–L5` 仅需 **~100 个打包文件**（原 144 万个零碎文件彻底消失）。
+- **服务端 `L0..L2`（合成热缓存）**：`VoxelRegion.Bake` 不再全量预烘 `L1/L2`；改为本地有界磁盘 LRU 容器（`VOXEL_BASELINE_CACHE_GB`，默认 4–8 GB），按需合成后写入，超限时后台按 LRU 淘汰最冷块（支持主城/出生点/信标周边开机预热）。
+- **客户端 `Saved/VoxelCache`**：替换现行 [`VoxelRegionFetcher.cpp:227-290`](../../../../Voxim/Source/Voxim/Voxel/Net/VoxelRegionFetcher.cpp#L227-L290) 的“一区一 `.bin` + 主线程启动同步 `FindFiles`”，改为 **单库 SQLite WAL（或定长 Slab 桶 + 轻量内存索引）**，并增加运行期后台增量 LRU 裁剪，严守 `RegionCacheBudgetMB`（2 GiB）上限。
+- **客户端 `.vxpack` 打包接线与自适应 `Lasset`**：修复当前 `DefaultGame.ini` 未将 `Content/VoxelWorld/` 纳入打包的缺口；32 km 以下随包 `L4–L5`，64–128 km 随包 `L5–L6`（`L4` 走 CDN 静态缓存），256 km 随包 `L6–L7`。
+
+### 3.4 动态世界 PG `@page_format 3` 与冷热分层
+
+1. **清理 Format 2 历史兼容展开（[`pages.ex:787-804`](../../../apps/voxel_region/lib/voxel_region/world/pages.ex#L787-L804)）**：
+   - 升至 `@page_format 3`：不再把 `RefinedSlots`、`EpochChunk` 和 `SkinField` 反展开成 Elixir Map 后再 `term_to_binary`；
+   - `base`（segment 20）直接存紧凑 `VXR-Zstd` 字节（从 ~561 KB 降至 **~6–10 KB**）；
+   - `refined`（segment 2）在 `16³` 子块内引入**局部 `owner_table` + `mat_table` 调色板编码**（单微槽从 `16 B` 降至 `3 B`，压缩 **5×+**)；下一步再演进为 **Prefab 实例引用 + 稀疏破损 Diff**（未破损预制体不落盘 `refined`，高密度城镇再省 **10×–50×**）。
+2. **PostgreSQL 引擎与生命周期治理**：
+   - 迁移执行 `ALTER TABLE voxel_page_segment / voxel_overlay_log / voxel_world_globals ALTER COLUMN payload SET STORAGE EXTERNAL`，停止 PG 对已压缩 `bytea` 做无用 pglz/lz4 探测；
+   - `rebase_overlay`（[`log.ex:217`](../../../apps/voxel_region/lib/voxel_region/world/log.ex#L217)）改为按**稀疏增量字节 > 紧凑 `base` 字节**触发，取代固定 `4,096` 格阈值；
+   - `voxel_identity_locator` 增加销毁后跨 `safe_prefix` 的后台清理；`epochs` 支持周期 `epoch_floor` 归档；魔法 v2 `thermal` 活跃结构按既有计划拆出增量流；
+   - **冷页归档**：连续 $T$ 天（默认 30 天）未访问、非信标锚点且 `activity = false` 的冷页按 `4×4` 聚合以 `Zstd-19` 归档至对象存储（S3/MinIO），PG 仅留轻量索引行并定期 `pg_repack` 回收 TOAST 死元组。
+
+---
+
+## 4. 按实测数据修正后的 32–256 km 硬盘与内存预算
+
+代入实验 A/B/C 的**真实测量压缩比**（尤其 `L4–L5 FaceOnly` 达 −89%、`L3 2×2` 达 −58%、`.vxpd` 达 123.9×），实际盘占用比此前理论估算更优：
+
+| 世界尺度 | 服务端永久硬盘<br>（蓝图 + `L3–L5` 包 + 精修区 + 热 PG） | 其中 `L3–L5` 实测外推<br>（`L3:2×2, L4-5:1×1`） | 服务端热缓存盘<br>（`L0–L2` LRU 上限） | 客户端随包 `.vxpack`<br>（`L4–L5 FaceOnly`） | 服务端 RSS<br>（100 / 500 人） | 客户端 RAM |
+|---|---:|---:|---:|---:|---:|---:|
+| **16 km** | **~0.4 – 0.8 GB** | **~145 MB**（原 410 MB） | 2 GB | **~9 MB**（原 59 MB） | 2–3 / 4–6 GB | ~2.5–3.8 GB |
+| **32 km** | **~0.9 – 1.7 GB** | **~580 MB**（原 1.64 GB） | 2–4 GB | **~35 MB**（原 237 MB） | 2–3.5 / 4–7 GB | ~2.5–3.8 GB |
+| **64 km** | **~2.8 – 4.5 GB** | **~2.3 GB**（L3 占 2.1 + L4/5 占 0.2 GB） | 4–8 GB | **~140 MB**（原 950 MB） | 2–3.5 / 5–9 GB | ~2.5–3.8 GB |
+| **128 km** | **~3.0 – 5.5 GB***<br>（含全图 L3 为 ~11 GB） | L4–L5 仅 **~0.85 GB**<br>（L3 移入冷/缓存） | 4–12 GB | L5–L6 **~55 MB**<br>（L4 走 CDN） | 2.5–4 / 5–10 GB | ~2.5–3.8 GB |
+| **256 km** | **~8.5 – 14 GB***<br>（含全图 L3 为 ~42 GB） | L4–L5 仅 **~3.4 GB**<br>（L3 移入冷/缓存） | 8–16 GB | L5–L6 **~220 MB**<br>（或 L6+ ~55 MB） | 2.5–4 / 6–12 GB | ~2.5–3.8 GB |
+
+> **关键发现**：采用 `L4–L5 FaceOnly (1×1)` 后，**哪怕 64 km 全世界的 `L4–L5` 客户端资产包也只有 ~140 MB**（原 950 MB），甚至无需急着上移 `Lasset` 就能轻松打进客户端安装包！
+
+---
+
+## 5. 分阶段可运行切片与最小充分测试矩阵（遵循 `Voxim/Docs/Testing.md`）
+
+按“先低风险解耦、可独立交付、每切片自带证伪测试”原则拆为 6 个正交切片：
+
+| 切片 | 核心交付 | 触及边界 | 最小充分验证（改前红 / 改后绿） |
+|---|---|---|---|
+| **S1：PG `@page_format 3` + `.vxpd` v5** | 去除 `pages.ex` Map 反展开、`base` 存紧凑载荷、`refined` 加子块局部 owner 调色板、`SET STORAGE EXTERNAL`、`.vxpd` v5 压缩 | 服务端持久化与预制体读写 | ① M2b 读写往返与如园 dump 迁移前后体素/属性/身份位一致断言；② `.vxpd` v1–v4 兼容读 + v5 往返逐格一致且压缩比 ≥ 10×；③ 单 `16³` refined 装页耗时回归。 |
+| **S2：`VXR-Zstd` + `SkinField` 精简 v5 + 距离自适应 `MapExtent`** | 双端支持 `encoding=2 (Zstd)`、Compact CSR（u8 行长/列/掩码 + 频次索引）、`L2–L3: 2×2` 与 `L4–L5: 1×1` 配置化 | `mmo_contracts` + Rust `skin.rs` + UE `VoxelRegionCodec` | ① 双端 golden 互解（Elixir/Rust 编码 ↔ UE C++ 解码逐字节/逐格一致，坏校验显式拒绝）；② `L_Qinglan` Real-RHI 远景/海岸/悬崖定机位 A/B 视觉截图对比验收。 |
+| **S3：基线容器化 + `L1` 退出强制全图预烘 + `col_bounds.vxb`** | `L3–L5` 改 `8×8` Linear Shard Pack；`L0–L2` 走有界磁盘 LRU 容器；`index.etf` 改为紧凑二进制 `col_bounds.vxb` | `VoxelRegion.GeneratedStore` + `Bake` + `AssetPack` | ① 满预算淘汰后再次读取可确定性重算且 hash 不变；② 启动无需全图 `L1` 文件即过就绪门；③ `col_bounds.vxb` 与旧 `Native.column_bounds` 抽样全等且零 Elixir Map 膨胀。 |
+| **S4：客户端 `Saved/VoxelCache` 容器化 + `.vxpack` 打包接线** | 客户端本地缓存改为 SQLite WAL / 定长 Slab + 后台增量 LRU；`DefaultGame.ini` 接入 `.vxpack` 分发 | `Voxim` `VoxelRegionFetcher` + 打包脚本 | ① 单局写入超预算后后台自动淘汰至预算内；② 重启冷/热加载 `unchanged` 命中与坏块拒绝重拉；③ 打包客户端真实冒烟验证 `.vxpack` 离线地平线与首载流量。 |
+| **S5：Sekai `.vxatlas` 导出器 + `SekaiSynth` Rust NIF 接入** | Sekai 导出 `256×256` 瓦片 `.vxatlas`；服务端新增 `SekaiStore`（实现与 `GeneratedStore` 同一行为契约）+ `128 MiB` 瓦片 LRU 池 | `sekai` 导出模块 + `apps/voxel_region/native` | ① 同一 `(atlas, region)` 多次/跨线程/跨进程合成位一致；② 连续漫游跨数十瓦片时 NIF 瓦片缓存 RSS 严格 $\le$ 预算；③ 矢量河道/道路跨瓦片边界连续无接缝。 |
+| **S6：精修覆盖地块 `.vxparcel` + Prefab 稀疏 Diff + PG 冷归档** | `.vxparcel` 砖块 + 实例清单叠加在 `SekaiSynth` 之上；未受损预制体不展开落盘 `refined`；超期冷页归档对象存储 | `VoxelRegion.World` + `DataService` | ① 三层优先级反例测试（PG > Parcel > Sekai，破坏恢复与重连后一致）；② 重叠同优先级 Parcel 启动显式拒绝；③ 冷页归档→PG 清理→玩家重返自动回捞完整闭环。 |
+
+---
+
+## 6. 进度日志
+
+- **2026-12-08（架构定型与离线实测）**：完成服务端/客户端全链路盘点与用户架构定型（确认采用路线 3：Sekai 宏观蓝图局部合成 + 局部精修覆盖地块）；完成真实 16 km 青岚语料三项无侵入离线压缩与解码基准（实证 `L0` 稀疏砖块 3.17×、`L4–L5 FaceOnly` 8.6–9.8×、`Zstd-3` 解码快 3.0–3.2×、672 份 `.vxpd` 压缩 123.9×，并证伪 D4 对称与砖块字典两项负收益方案）；落盘本架构与格式规格稿。
+- **2026-12-08（切片 S1 落地与 WSL Linux 验证）**：在独立工作树分支 `feat/voxel-storage-opt` 完成切片 S1 全部实现：
+  - **PG `@page_format 3`（`VXP3` + OTP 29 原生 `:zstd`）**：新增 `VoxelRegion.World.PageCodec`，去除 `pages.ex` 对 `refined` / `epochs` / `base` 的旧 Map 反展开；`refined` 改按 `16³` 子块共享 `owner_table` + `mat_table` 紧凑编码、`epochs` 直接存 10 B/条有序记录、`base` 直接存 `Payload.encode_terrain_body/1` VXR4 地形正文，同时在 `install_globals/2` 与 `decode_unit/2` 前向兼容旧 `@page_format 2`（zlib ETF）库实现零停机平滑升级；新增 PG 迁移 `20261208000001_set_voxel_payload_storage_external.exs` 将三张体素大表 `payload` 设为 `SET STORAGE EXTERNAL`。
+  - **`.vxpd` 透明落盘压缩（`VXPZ` v1）**：新增 `VoxelRegion.Prefab.DiskCodec`（包围盒相对坐标平面化 + 局部材质调色板 + `:zstd` level 12）并接入 `world/prefabs.ex`、`world/parcel.ex`、`prefab/catalog.ex`、`prefab.ex`，完全保持原 `VXPD` v1–v4 冻结字节与 `SHA-256` 身份、零线协议改动；在 672 份真实青岚 `.vxpd` 语料上实测 **`40.68 MB → 0.30 MB`（缩小 135.6×，全部逐字节往返一致）**。
+  - **WSL Linux（OTP 29.1.2 / Elixir 1.20.5 + PostgreSQL 16）验证**：
+    - `apps/mmo_contracts`、`apps/data_service`、`apps/voxel_region` 严格编译 `--warnings-as-errors` 全零警告通过；
+    - `apps/voxel_region` 14 个存储/页/预制体/地块测试文件：**118 passed, 0 failed**（含新增 `storage_s1_compact_codec_test.exs`，并显式更新 5 处原 format-2 写入契约测试，同时保留旧 format-2 前向兼容读断言）；
+    - `apps/mmo_contracts`（12/12）、`apps/gate_server` 预制体发布（1/1）、`apps/auth_server` 预制体 HTTP + PG 迁移（3/3）、`.github/test_test_scope.py`（11/11）全部通过。

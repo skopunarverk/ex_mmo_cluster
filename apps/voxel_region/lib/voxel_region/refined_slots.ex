@@ -33,6 +33,29 @@ defmodule VoxelRegion.RefinedSlots do
   end
   def from_map(_), do: raise(ArgumentError, "refined slots require a map with at most 512 entries")
 
+  @doc "从紧凑持久二进制一次性校验并构造合法槽；按 slot 严格升序且独立复制，不拖住更大父 binary。"
+  def from_records(data) when is_binary(data) and rem(byte_size(data), 16) == 0 do
+    count = div(byte_size(data), 16)
+    if count > 512, do: raise(ArgumentError, "refined slots exceed 512 entries: #{count}")
+    validate_sorted_records(data, -1)
+    %__MODULE__{count: count, data: :binary.copy(data)}
+  end
+
+  def from_records(_), do: raise(ArgumentError, "refined slots records must be a 16-byte aligned binary")
+
+  defp validate_sorted_records(<<>>, _prev), do: :ok
+
+  defp validate_sorted_records(
+         <<slot::16-little, material::16-little, _birth::64-little, _occ::32-little, rest::binary>>,
+         prev
+       )
+       when slot > prev and slot <= 511 and material >= 1 do
+    validate_sorted_records(rest, slot)
+  end
+
+  defp validate_sorted_records(bad, prev),
+    do: raise(ArgumentError, "invalid or unsorted refined record after slot #{prev}: #{inspect(binary_part(bad, 0, min(16, byte_size(bad))))}")
+
   @doc "合法值的槽数，不扫描记录。"
   def size(%__MODULE__{count: count}), do: count
 

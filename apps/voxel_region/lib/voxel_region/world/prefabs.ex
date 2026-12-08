@@ -924,7 +924,7 @@ defmodule VoxelRegion.World.Prefabs do
     listed = Enum.any?(state.published, &(&1.id == id))
     ordinal = length(state.published) + 1
 
-    with :ok <- write_new(stem <> ".vxpd", bytes),
+    with :ok <- write_new_prefab(stem <> ".vxpd", bytes),
          :ok <-
            if(listed,
              do: :ok,
@@ -935,6 +935,10 @@ defmodule VoxelRegion.World.Prefabs do
         else: {:ok, state.published ++ [%{id: id, publisher: cid, name: name}]}
     end
   end
+
+  @doc "以紧凑 VXPZ 落盘预制体定义（原子改名，内容寻址身份与原 VXPD 一致）。"
+  def write_new_prefab(target, bytes),
+    do: write_new(target, VoxelRegion.Prefab.DiskCodec.encode!(bytes))
 
   # 完整文件原子改名成功后才暴露，临时文件不参与恢复。
   def write_new(target, bytes) do

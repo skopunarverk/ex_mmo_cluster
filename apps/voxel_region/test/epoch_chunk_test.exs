@@ -20,8 +20,9 @@ defmodule VoxelRegion.EpochChunkTest do
                fresh.data
              end) <= byte_size(value.data)
       if count == 4096, do: assert(:erts_debug.flat_size(value) * 4 < :erts_debug.flat_size(cells))
-      assert Pages.decode(Pages.row(unit, value).payload) == cells
-      assert Pages.unit_value(Pages.row(unit, value)) == {unit, value}
+      new_row = Pages.row(unit, value)
+      assert <<"VXP3", 2::8, _::binary>> = new_row.payload
+      assert Pages.unit_value(new_row) == {unit, value}
     end
   end
 
@@ -80,7 +81,13 @@ defmodule VoxelRegion.EpochChunkTest do
     assert World.simulation_snapshot(world, [], box).epochs == %{a => 1, b => 1}
     assert :ok = World.compact(world)
     %{rows: rows} = OverlayLog.File.read_pages(Path.join(root, "overlay.log"), [{0, {-1, 0, -1}}, {0, {0, 0, 0}}], [])
-    stored_epochs = for %{segment: 6, payload: bytes} <- rows, row <- Pages.decode(bytes), into: %{}, do: row
+    stored_epochs =
+      for %{segment: 6, payload: bytes} = row <- rows,
+          assert(match?(<<"VXP3", 2::8, _::binary>>, bytes)),
+          {_, chunk_val} = Pages.unit_value(row),
+          entry <- chunk_val,
+          into: %{},
+          do: entry
     assert stored_epochs == %{a => 1, b => 1}
     # 这一笔不压实，重启必须从既有页接纳再回放合法epoch后缀。
     assert {:ok, 2} = World.apply_edits(world, [{a, 19}])

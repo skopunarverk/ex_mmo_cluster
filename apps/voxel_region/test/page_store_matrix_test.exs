@@ -353,14 +353,13 @@ defmodule VoxelRegion.PageStoreMatrixTest do
     path = Path.join(c.root, "fresh-vm-input.etf")
     File.write!(path, :erlang.term_to_binary(%{segments: loaded.segments, globals: loaded.globals}))
     paths = Enum.flat_map(:code.get_path(), &["-pa", List.to_string(&1)])
-    # 与冷重启相同：World 已加载，其余模块按需惰性加载；先全部按 :safe 接纳，
-    # 再经正常writer边界导出旧格式值，与原始ETF比较，不把内部紧凑类型当持久格式。
+    # 与冷重启相同：World 已加载，其余模块按需惰性加载；全新 VM 经统一 Pages 入口解码全部段与全局行并重编码往返一致。
     code = ~s|{:module, _} = Code.ensure_loaded(VoxelRegion.World); | <>
       ~s|d = :erlang.binary_to_term(File.read!(#{inspect(path)})); | <>
-      ~s|safe = {Enum.map(d.segments, fn row -> {unit, value} = VoxelRegion.World.Pages.unit_value(row); | <>
-      ~s|{unit, VoxelRegion.World.Pages.decode(VoxelRegion.World.Pages.row(unit, value).payload)} end), VoxelRegion.OverlayLog.term(d.globals)}; | <>
-      ~s|unsafe = {Enum.map(d.segments, &{elem(VoxelRegion.World.Pages.unit_value(&1), 0), :erlang.binary_to_term(&1.payload).value}), | <>
-      ~s|:erlang.binary_to_term(d.globals)}; IO.write(inspect(safe == unsafe))|
+      ~s|decoded = Enum.map(d.segments, &VoxelRegion.World.Pages.unit_value/1); | <>
+      ~s|roundtrip = Enum.map(decoded, fn {unit, value} -> VoxelRegion.World.Pages.unit_value(VoxelRegion.World.Pages.row(unit, value)) end); | <>
+      ~s|g = VoxelRegion.World.Pages.decode(d.globals); | <>
+      ~s|IO.write(inspect(decoded == roundtrip and g.page_format == 3))|
     assert {"true", 0} = System.cmd("elixir", paths ++ ["-e", code], stderr_to_stdout: true)
   end
 

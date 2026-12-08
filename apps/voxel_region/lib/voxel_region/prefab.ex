@@ -26,7 +26,7 @@ defmodule VoxelRegion.Prefab do
     # expand 统一分隔符：wildcard 把 Windows 反斜杠当转义。
     Path.wildcard(Path.expand("*.pub",dir)) |> Enum.map(fn path ->
       <<ordinal::32,cid::64,name::binary>> = File.read!(path)
-      bytes = File.read!(Path.rootname(path)<>".vxpd")
+      bytes = VoxelRegion.Prefab.DiskCodec.read_file!(Path.rootname(path)<>".vxpd")
       {ordinal,%{id: :crypto.hash(:sha256,bytes),publisher: cid,name: name,bytes: bytes}}
     end) |> Enum.sort_by(&elem(&1,0)) |> Enum.map(&elem(&1,1))
   end
@@ -40,7 +40,7 @@ defmodule VoxelRegion.Prefab do
   defp read_definitions(nil),do: %{}
   defp read_definitions(path) do
     File.ls!(path) |> Enum.filter(&(Path.extname(&1) == ".vxpd")) |> Map.new(fn name ->
-      bytes = File.read!(Path.join(path,name))
+      bytes = VoxelRegion.Prefab.DiskCodec.read_file!(Path.join(path,name))
       {:ok, definition} = decode(bytes)
       {:crypto.hash(:sha256,bytes),definition}
     end)

@@ -1,5 +1,4 @@
 defmodule VoxelRegion.World.Pages do
-  alias VoxelRegion.RefinedSlots
   @moduledoc """
   全局系统功能（M2a 页表 + M2b 按需装页，`docs/10-active/voxel-authority/2026-10-24-world-region-paging/m2a-page-store.md`、
   `m2b-on-demand-pages.md`）：页的归属、页索引、脏单元判定与装页接纳。只派生，不持久，不是第二真值。
@@ -775,38 +774,41 @@ defmodule VoxelRegion.World.Pages do
   @doc "粗层片段段的存储编码（装页时按 `(level, L0 页)` 选行）。"
   def fragment_codes, do: Enum.map(@fragment_segments, &Map.fetch!(@segment_codes, &1))
 
-  # 页存储格式：2 = M2b（覆盖页、活动、粗层片段、定位行）。M2a 写的库缺这些段，读到即显式失败。
-  @page_format 2
+  # 页存储格式：2 = M2b 旧兼容行（可读）；3 = S1 紧凑 VXP3 Zstd 二进制行（默认写，同时前向兼容读 2）。
+  # M2a（format 1）缺覆盖页 / 活动 / 片段 / 定位段，读到即显式失败。
+  @page_format 3
+  @supported_page_formats [2, 3]
 
   # 全局账：每个切点一行（m2a §3）；thermal 去掉逐格的 sources（进页）。灵炁场账在这里，逐格记录进页（段 anima）。
   # 旧库的全局行没有 anima_ledger / trade_receipts：装入时保留构造时的空账。
   @globals [:seq, :material_balances, :caster_energy, :anima_ledger, :material_supplies, :trade_receipts, :craft_ledger, :food_ledger, :food_receipts,
     :beacons, :beacon_attunements, :phase_inventory, :attachment_serial, :material_units_per_micro, :interaction_history, :interaction_floor]
 
-  @doc "单元与值 → 存储行（`term_to_binary` 压缩；空值也写，表示该单元已清空，不以缺行表示）。已删除身份的定位单元返回 nil（不写）。"
+  @doc "单元与值 → 存储行（`VXP3` Zstd 紧凑编码；空值也写，表示该单元已清空，不以缺行表示）。已删除身份的定位单元返回 nil（不写）。"
   def row({:chunk, :refined, chunk}, value) do
-    # format2 的旧 map 只在 writer 编码边界展开；运输预算仍计实际紧凑输入的 ETF。
-    legacy = Map.new(value, fn {cell, slots} -> {cell, RefinedSlots.to_map(slots)} end)
-    %{level: 0, region: chunk_region(chunk), segment: Map.fetch!(@segment_codes, :refined), chunk: chunk, payload: encode(legacy)}
+    %{level: 0, region: chunk_region(chunk), segment: Map.fetch!(@segment_codes, :refined), chunk: chunk,
+      payload: VoxelRegion.World.PageCodec.encode_refined(chunk, value)}
   end
 
   def row({:chunk, :epochs, chunk}, value),
     do: %{level: 0, region: chunk_region(chunk), segment: Map.fetch!(@segment_codes, :epochs), chunk: chunk,
-      payload: encode(VoxelRegion.EpochChunk.to_map(value))}
+      payload: VoxelRegion.World.PageCodec.encode_epochs(chunk, value)}
 
   def row({:chunk, segment, chunk} = _unit, value),
-    do: %{level: 0, region: chunk_region(chunk), segment: Map.fetch!(@segment_codes, segment), chunk: chunk, payload: encode(value)}
+    do: %{level: 0, region: chunk_region(chunk), segment: Map.fetch!(@segment_codes, segment), chunk: chunk,
+      payload: VoxelRegion.World.PageCodec.encode_term(value)}
 
-  # format2 仍写旧 Payload map；新表示只存在于接纳后的进程内，允许旧 release 回滚读取。
   def row({:page, :base, {level, region}}, %MmoContracts.Voxel.Payload{} = value),
     do: %{level: level, region: region, segment: Map.fetch!(@segment_codes, :base), chunk: {0, 0, 0},
-      payload: encode(MmoContracts.Voxel.Payload.persisted(value))}
+      payload: VoxelRegion.World.PageCodec.encode_base({level, region}, value)}
 
   def row({:page, segment, {level, region}}, value),
-    do: %{level: level, region: region, segment: Map.fetch!(@segment_codes, segment), chunk: {0, 0, 0}, payload: encode(value)}
+    do: %{level: level, region: region, segment: Map.fetch!(@segment_codes, segment), chunk: {0, 0, 0},
+      payload: VoxelRegion.World.PageCodec.encode_term(value)}
 
   def row({:fragment, segment, {level, page}}, value),
-    do: %{level: level, region: page, segment: Map.fetch!(@segment_codes, segment), chunk: {0, 0, 0}, payload: encode(value)}
+    do: %{level: level, region: page, segment: Map.fetch!(@segment_codes, segment), chunk: {0, 0, 0},
+      payload: VoxelRegion.World.PageCodec.encode_term(value)}
 
   def row({:locator, _key}, nil), do: nil
   def row({:locator, key}, %{root: root, home: home}), do: %{locator: key, root: root, home: home}
@@ -820,14 +822,7 @@ defmodule VoxelRegion.World.Pages do
         segment -> {:page, segment, {level, region}}
       end
 
-    value = decode(payload)
-    value = case unit do
-      {:chunk, :refined, _} -> Map.new(value, fn {cell, slots} -> {cell, RefinedSlots.from_map(slots)} end)
-      {:chunk, :epochs, chunk} -> VoxelRegion.EpochChunk.from_map(chunk, value)
-      {:page, :base, _} when not is_nil(value) -> MmoContracts.Voxel.Payload.admit(value)
-      _ -> value
-    end
-    {unit, value}
+    {unit, VoxelRegion.World.PageCodec.decode_unit(unit, payload)}
   end
 
   @doc "切点冻结的持久字段引用（同进程零拷贝；不钉住订阅、保留历史与任务，评审 A4.1）。"
@@ -838,21 +833,25 @@ defmodule VoxelRegion.World.Pages do
 
   @doc "冻结状态的全局账行。"
   def globals(state) do
-    encode(state |> Map.take(@globals) |> Map.put(:protection, state.protection.regions)
+    VoxelRegion.World.PageCodec.encode_term(
+      state
+      |> Map.take(@globals)
+      |> Map.put(:protection, state.protection.regions)
       |> Map.put(:thermal, state.thermal && VoxelRegion.World.Structures.persisted_thermal(Map.delete(state.thermal, :sources)))
-      |> Map.put(:page_format, @page_format))
+      |> Map.put(:page_format, @page_format)
+    )
   end
 
-  defp encode(value), do: :erlang.term_to_binary(%{format: 1, value: value}, compressed: 6)
-  @doc "存储行载荷解码。"
-  def decode(bytes), do: VoxelRegion.OverlayLog.term(bytes).value
+  @doc "通用存储行载荷解码（支持 `VXP3` 通用项与旧 format 2 ETF）。"
+  def decode(bytes), do: VoxelRegion.World.PageCodec.decode_term(bytes)
 
-  @doc "全局行装入（启动读头部之后）：格式不是本版即显式失败（M2a 库缺覆盖页 / 片段 / 定位段，不能按需装页）。"
+  @doc "全局行装入（启动读头部之后）：接受 format 2/3（前向兼容升级），M2a（format 1）或未知版本显式失败。"
   def install_globals(state, globals) do
     g = decode(globals)
+    format = Map.get(g, :page_format)
 
-    if Map.get(g, :page_format) != @page_format do
-      raise "voxel page store format #{inspect(Map.get(g, :page_format, 1))} != #{@page_format}: restore from the log dump and re-migrate"
+    if format not in @supported_page_formats do
+      raise "voxel page store format #{inspect(Map.get(g, :page_format, 1))} not in #{inspect(@supported_page_formats)}: restore from the log dump and re-migrate"
     end
 
     %{Map.merge(state, Map.take(g, @globals)) |

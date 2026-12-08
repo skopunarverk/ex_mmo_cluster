@@ -238,7 +238,7 @@ defmodule VoxelRegion.World.Parcel do
   defp publish_definitions(state, incoming, prepared) do
     Enum.reduce_while(incoming, {:ok, state}, fn {id, bytes}, {:ok, current} ->
       target = Path.join(current.prefab_dir, Base.encode16(id, case: :lower) <> ".vxpd")
-      case Prefabs.write_new(target, bytes) do
+      case Prefabs.write_new_prefab(target, bytes) do
         :ok ->
           row = %{Map.fetch!(prepared, id) | source: target}
           {:cont, {:ok, %{current | prefabs: Map.put(current.prefabs, id, row)}}}

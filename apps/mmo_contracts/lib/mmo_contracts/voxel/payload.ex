@@ -578,6 +578,9 @@ defmodule MmoContracts.Voxel.Payload do
   def encode(%__MODULE__{} = p, overrides, seq, content_version),
     do: encode_with_details(terrain_raw(p, overrides), p, seq, content_version)
 
+  @doc "纯地形 VXR4 未压缩正文（格 + 规范表皮场），供页存储直接压缩落盘（DRY/SSOT）。"
+  def encode_terrain_body(%__MODULE__{} = p), do: terrain_raw(p, %{})
+
   @doc """
   同 encode/4，但已知完整载荷不短于 `limit` 字节时返回 `:not_smaller`，不编细节尾部、不压缩完整 body。
 
