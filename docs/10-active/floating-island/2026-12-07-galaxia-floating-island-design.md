@@ -170,3 +170,30 @@ flowchart TB
 - **客户端实机验证（UE 5.8 `VoximEditor`，`L_VoxelR6Demo`）**：
   - `Scripts/check_runtime_catalog.py`：`levels=76 parameters=24 collections=checked errors=0`
   - `Voxel.R5.Stand 0 3004 -1112 -22 -105`：角色冻结等待主世界与浮空岛双域碰撞 chunk 均就绪后释放重力，稳落于 3 km 悬崖草地（`Viewer=(1,3002,-1110)`、`Grounded=1`、`IslandColBoxes=89`、`MainInst=426640`、`IslandInst=247841`、`Ready=1`），截图见 `Captures/FloatingIsland/f6_grounded_on_3km_cliff.png`。
+
+---
+
+## 7. 地形精修与 Sekai 首都「帕尔明」+ 星环大教堂还原（已合入主线并实机验收）
+
+### 7.1 浮空岛地形精修（`apps/voxel_region/native/voxim_floating_island/src/island.rs`）
+
+- **悬崖与底部山脊重塑**：将柱状直崖与高频噪声替换为平滑渐变倒锥龙骨（主岛 `(1 - rho^1.55)^1.25`、卫星岛 `(1 - rho^1.50)^1.32`）叠加低中频斜向冲沟，消除崖壁垂直棋盘锯齿；
+- **分层岩层地质**：自顶向下由 `Limestone(10)` 洁白崖冠、薄层暖色 `Sandstone(9)` 岩带、`Stone(11)`、`Granite(12)` 到深色 `Basalt(13)` 山根自然过渡，岩层波幅严格收敛于 `±8 m` 以保持 `uniform_rock_band` 与 `classify_region` 的 O(1) 剪枝精确性；
+- **首都高原与教堂高台**：主岛中央形成平缓首都高原（`r <= 437 m, Y = 20 m`）与抬升 4 m 的「大教堂圣坛高台」（`r <= 92 m, Y = 24 m`），四向仪式大道平滑过渡，外围自然草坪在 `Grass(1) / Moss(3) / DryGrass(2)` 间柔和晕染；
+- **单测验证**：Rust `cargo test` 9/9 通过，Elixir `floating_island_f2_f3_test.exs` 4/4 通过。
+
+### 7.2 Sekai 首都还原与中央星环大教堂（`../Voxim/Docs/Prefab/tools/galaxia_capital/`）
+
+- **真实 Sekai 数据源**：从 `sekai-cities-roads` Seed 42 `Standard` 级别首都 **帕尔明（Palmin，米辛政权，方格礼制城）** 导出完整城市拓扑（`sekai_capital.json`），包含 12 个命名坊区、弧形外城墙与 28 座棱堡塔楼、4 座双塔城门 + 南礼仪门、王城内堡与 9 座内堡塔楼、7 座公园、206 棵林木及约 1,450 栋欧式建筑；
+- **中央 136 m 哥特式「星环大教堂」**（`cathedral.py`，中心 `(0, 24, 0)`，尖塔顶达局部 `Y = 160 m` / 世界 `3168 m`）：
+  - 针对 Voxim `skin::reduce` 的 `2×2×2` 多数表决 LOD 归约特性，采用 **2–3 m 实体石砌壁体、3 m 实心铜/石板屋面与金脊装饰、2 m 双层飞扶壁、3 m 实体双钟楼（`Y = 128 m`）及实芯八角交叉采光塔与 136 m 铜金尖塔**，确保 L0–L5 全距离远景饱满无抽稀；
+  - 包含三重尖券正门、13 m 南立面与 12 m 翼廊发光玫瑰窗、半圆形后殿、可步入拱顶圣坛与高祭坛，以及 4 组微体素 `.vxpd` 细部（高耸小尖塔、广场石灯柱、水晶喷泉、玫瑰窗星徽）；
+- **生成与灌注产物**：`Content/TestOnly/CapitalCity/GalaxiaPalmin/`（`city.vxcity` 1.95 MB / 465,404 稀疏宏格 / 1,793 点位、68 组 `.vxpd`、清单 `manifest.json`），配套增量/全量灌注与双域预览服务 `seed_and_serve_galaxia.exs`。
+- **客户端防护修复**（`Source/Voxim/VoxelRender/VoxelWorldActor.cpp`）：为缺少透明/树叶资产的测试地图补充 `CreateFloatingIslandComponent` 空网格回退至 `SurfaceMesh + FloatingIslandSurfaceMaterial`，并为无 `PropertyCatalog` 关卡补充默认 `512 units/macro` 液体满容配置。
+
+### 7.3 UE 5.8 四视角实机验收（`L_VoxelR6Demo`，`galaxia@0,3008,0`，`seq=2071`）
+
+1. `galaxia_cap_1_cathedral_hero.png`（`Voxel.R5.View -72 3084 -152 4 65`，`IslandInst=1,310,860`，`Ready=1`）：教堂 3/4 主视角，双钟楼、铜金三尖塔、玫瑰窗、三重尖券门、飞扶壁与黑白棋盘大理石高台饱满锐利；
+2. `galaxia_cap_2_aerial_capital.png`（`Voxel.R5.View -260 3260 -360 -28 54`，`IslandInst=1,002,009`，`Ready=1`）：首都俯瞰全景，L2/L3 远景下大教堂轮廓坚挺完整，帕尔明弧形城墙、12 坊区、王城内堡、礼仪大道与卫星浮空岛及 3 km 云海层次清晰；
+3. `galaxia_cap_3_cathedral_plaza_stand.png`（`Voxel.R5.Stand 0 3036 -86 30 90`，`LocalViewer=(-1,25,-89)`，`Grounded=1`，`IslandColBoxes=72`，`IslandInst=1,485,638`，`Ready=1`）：真实物理重力稳落于教堂圣坛大理石广场并仰望大教堂正立面与微体素玫瑰星徽；
+4. `galaxia_cap_4_refined_cliff_vista.png`（`Voxel.R5.View -1650 3050 -1450 -10 38`，`Ready=1`）：精修后的白石灰岩崖冠、分层暖色岩带、平滑倒锥山根、绿意卫星群岛与脚下云海大陆。
