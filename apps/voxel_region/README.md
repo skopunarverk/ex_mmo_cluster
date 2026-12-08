@@ -18,7 +18,7 @@
 ```mermaid
 flowchart LR
   subgraph authority[权威节点]
-    App[Application.start] -->|同步等待| Bake[Bake：烘好 L1–L5 全世界基底]
+    App[Application.start] -->|同步等待| Bake[Bake：col_bounds.vxb + L3–L5 .vxshard 基底]
     App --> World[VoxelRegion.World]
     App --> WSup[WeatherSupervisor / rest_for_one]
     WSup --> PG[":pg :voxim_weather_pg"]
@@ -45,7 +45,7 @@ flowchart LR
 |---|---|---|
 | 权威 | `World` 与 `world/` 下的子模块 | 唯一写者：接请求、装页、裁决、提交、模拟推进。详见 [World 子系统](lib/voxel_region/world/README.md) |
 | 授权 | `Access`、`Protection` | `Access` 定义谁能做哪类动作、能改哪些格；`Protection` 只回答“这格归谁” |
-| 基底来源 | `GeneratedStore`、`FileStore`、`Native`、`Bake`、`AssetPack` | 在线生成或读取离线烘焙的 region 载荷；`Bake` 是启动就绪门 |
+| 基底来源 | `GeneratedStore`、`ColumnBoundsIndex`、`BaselineShard`、`BaselineCacheLru`、`FileStore`、`Native`、`Bake`、`AssetPack` | 读取离线烘焙的 L3–L5 线性分片（`.vxshard`）与 `col_bounds.vxb` 紧凑列边界索引，L0–L2 按需在线生成并落有界磁盘 LRU；`Bake` 是启动就绪门 |
 | 持久化 | `OverlayLog`、`LogProjection` | 事务日志的追加、回放与空间投影 |
 | 派生视图 | `Replica`、`CollisionStream`、`CollisionSource`、`CanonicalFeed`、`PropertyObservation` | 给 Scene 与客户端的只读投影；不持有世界真值 |
 | 几何与内容 | `Prefab`、`Attachments`、`RefinedSlots`、`Structure`、`Reducer`、`EpochChunk`、`Blueprint`、`EditBounds` | 预制件、附件、细化格与粗层规约等纯计算 |

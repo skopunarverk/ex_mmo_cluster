@@ -1,5 +1,6 @@
 defmodule VoxelRegion.World.WindowSnapshot do
   alias VoxelRegion.RefinedSlots
+
   @moduledoc """
   全局系统功能：窗口观察切点的只读输入。World 冻结引用，发送进程按信用 1 拉取条目，
   在自己的堆里重建派生索引并调用既有观察算法。运输批次不改变输入或快照语义。
@@ -54,8 +55,11 @@ defmodule VoxelRegion.World.WindowSnapshot do
         case Map.fetch(state.refined, cell) do
           {:ok, slots} ->
             case RefinedSlots.fetch(slots, 0) do
-              {:ok, {_, owner}} -> MapSet.union(MapSet.put(cells, cell), Map.fetch!(state.refined_owners, owner))
-              :error -> MapSet.put(cells, cell)
+              {:ok, {_, owner}} ->
+                MapSet.union(MapSet.put(cells, cell), Map.fetch!(state.refined_owners, owner))
+
+              :error ->
+                MapSet.put(cells, cell)
             end
 
           :error ->
@@ -91,6 +95,7 @@ defmodule VoxelRegion.World.WindowSnapshot do
       for chunk <- chunks,
           key <- Map.get(state.pages.unit_damage, {:chunk, :damage, chunk}, MapSet.new()),
           do: key
+
     damage_keys = damage_keys ++ Enum.map(owners, &{2, &1}) ++ Enum.map(aids, &{3, &1})
 
     overlay_keys =
@@ -167,8 +172,8 @@ defmodule VoxelRegion.World.WindowSnapshot do
         [[:source_state, :index, :bounds], [:protection, :regions]],
         {view, []},
         fn path, {view, tables} ->
-          case get_in(view, path) do
-            table when is_map(table) ->
+          case safe_get_in(view, path) do
+            table when is_map(table) and not is_struct(table) ->
               {_, view} = pop_in(view, path)
               {view, [{{:table, path}, table} | tables]}
 
@@ -180,6 +185,18 @@ defmodule VoxelRegion.World.WindowSnapshot do
 
     Map.to_list(view) ++ Enum.reverse(tables)
   end
+
+  # `%ColumnBoundsIndex{}` 等结构体本身已是 off-heap refc 二进制，不实现 Access 且无需按表拆分运输。
+  defp safe_get_in(current, []), do: current
+
+  defp safe_get_in(current, [key | rest]) when is_map(current) and not is_struct(current) do
+    case Map.fetch(current, key) do
+      {:ok, next} -> safe_get_in(next, rest)
+      :error -> nil
+    end
+  end
+
+  defp safe_get_in(_current, _path), do: nil
 
   @doc "抽取至多一批冻结条目；游标仅承担运输，不读取当前世界。"
   def next(cursor), do: take(cursor, @batch, [])

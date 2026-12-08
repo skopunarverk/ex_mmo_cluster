@@ -20,7 +20,9 @@ defmodule VoxelRegion.AssetPack do
 
     for level <- min_level..max_level do
       {ry_lo, ry_hi} = ry_range(store, level)
-      regions = for {rx, rz} <- GeneratedStore.columns(store, level), ry <- ry_lo..ry_hi, do: {rx, ry, rz}
+
+      regions =
+        for {rx, rz} <- GeneratedStore.columns(store, level), ry <- ry_lo..ry_hi, do: {rx, ry, rz}
 
       entries =
         Enum.map(regions, fn region ->
@@ -31,7 +33,14 @@ defmodule VoxelRegion.AssetPack do
       {:ok, pack} = WorldPackShard.encode(entries)
       path = Path.join(dir, "L#{level}.vxpack")
       File.write!(path, pack)
-      %{level: level, path: path, regions: length(regions), bytes: byte_size(pack), ry_range: {ry_lo, ry_hi}}
+
+      %{
+        level: level,
+        path: path,
+        regions: length(regions),
+        bytes: byte_size(pack),
+        ry_range: {ry_lo, ry_hi}
+      }
     end
   end
 
@@ -43,8 +52,7 @@ defmodule VoxelRegion.AssetPack do
 
   defp ry_range(store, level) do
     rows =
-      for {{l, _rx, _rz}, bounds} <- store.index.bounds,
-          l == level,
+      for {_coord, bounds} <- GeneratedStore.level_bounds(store, level),
           ry <- Native.mixed_rows(level, bounds, store.config),
           do: ry
 

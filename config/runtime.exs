@@ -277,6 +277,16 @@ config :voxel_region,
        :decoded_cache_bytes,
        String.to_integer(System.get_env("VOXEL_REGION_DECODED_CACHE_MB", "64")) * 1024 * 1024
 
+# 切片 S3：强制预烘起始层级（默认 3，即 L3–L5 走 8×8 线性分片，L0–L2 按需合成）；
+# 按需合成的 L0–L2 磁盘 LRU 字节上限（默认 4096 MiB；设为 0 表示无上限）。
+config :voxel_region,
+       :bake_min_level,
+       String.to_integer(System.get_env("VOXEL_REGION_BAKE_MIN_LEVEL", "3"))
+
+config :voxel_region,
+       :baseline_cache_bytes,
+       String.to_integer(System.get_env("VOXEL_REGION_BASELINE_CACHE_MB", "4096")) * 1024 * 1024
+
 # ---------------------------------------------------------------------------
 # Production-only: secrets, DB, cluster disable
 # ---------------------------------------------------------------------------

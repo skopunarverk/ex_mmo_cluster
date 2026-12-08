@@ -266,3 +266,18 @@ $$\text{Truth}(p) = \text{DynamicPG}(p) \;\triangleright\; \text{OverrideParcel}
     - 服务端 WSL Linux：`voxim_worldgen` `cargo test --lib`（8/8）、`voxim_floating_island` `cargo test --lib`（10/10）、`mix compile --warnings-as-errors`（两份 `.so` 均重建）、`voxel_region`（14 个测试文件覆盖 `reducer/reducer_v2/coarse_rebuild/floating_island/generated_store/skin_page/storage_s1/world/damage/canopy/decoded_cache/structure` 合计 **168/168**，并更新 `world_test.exs` L2 稀疏更优后的交付层级断言）、`mmo_contracts` 全量（299/299）、`mix format --check-formatted`、`.github/test_test_scope.py`（11/11）；
     - 客户端 Windows UE 5.8：`VoximEditor Win64 Development` 零错编过；无头 Automation `Voxim.SkinMap/Skin/Lod/LodSource/Net/WorldBake`（79/79）+ `Voxim.LodBoundary/LodHandoff/LodEdit/LodManifest/LodRuntime/WorldGen`（46/46）合计 **125/125 通过**。
   - **验收状态区分**：已实现、已完成双端无头验证与真实语料体积/解码实测；`L_Qinglan` Real-RHI 远景/高空/悬崖定机位视觉对比尚未执行（保留为合入主干前视觉门禁，不用 NullRHI 替代视觉验收）。
+- **2026-12-08（切片 S3 落地、16 km 实测与全量校验）**：在工作树 `feat/voxel-storage-opt` 完成服务端基底容器化、列边界二进制索引与 `L0–L2` 退出强制全图预烘：
+  - **核心实现**：
+    - `VoxelRegion.ColumnBoundsIndex`（[`column_bounds_index.ex`](../../../apps/voxel_region/lib/voxel_region/column_bounds_index.ex)）：`"VXCB"` v1 紧凑二进制索引（`baseline/col_bounds.vxb`，每列 `16 B = 4 × i32-little-signed` 无损覆盖完整高度与 `u16` 省号），以 off-heap refc binary 承载、O(1) `binary_part` 查询、跨进程零拷贝投影；前向兼容旧 `index.etf` 读取；
+    - `VoxelRegion.BaselineShard`（[`baseline_shard.ex`](../../../apps/voxel_region/lib/voxel_region/baseline_shard.ex)）：`L3–L5` 按 `8×8` XZ 线性分片打包为 `baseline/shards/L<n>/s_<sx>_<sz>.vxshard`（复用 `MmoContracts.WorldPackShard` `"VXFT"` footer-table + `pread` 随机读 + tmp/rename 原子合写），损坏 shard 显式返回 `:invalid_cache`；
+    - `VoxelRegion.BaselineCacheLru`（[`baseline_cache_lru.ex`](../../../apps/voxel_region/lib/voxel_region/baseline_cache_lru.ex)）：ETS 驱动的有界磁盘 LRU（默认 `VOXEL_REGION_BASELINE_CACHE_MB=4096`，90% 迟滞水位，冷重启按 `mtime` 重建，永不淘汰刚发布条目），专管 `level < bake_min_level`（默认 `L0–L2`）的按需在线生成缓存；
+    - `GeneratedStore` / `Bake` / `AssetPack` / `WindowSnapshot` / `config/runtime.exs` 接线：默认 `VOXEL_REGION_BAKE_MIN_LEVEL=3`，`Bake` 直接产出 `col_bounds.vxb` 与 `L3–L5` `.vxshard`（无中间松散 `.vxr`、无中间 Elixir Map）；修复 `WindowSnapshot.transport_fields/1` 对 `%ColumnBoundsIndex{}` 结构体的零拷贝透传；同步修复 `collision_source_test.exs` 原有 5 元组快照的已有红灯。
+  - **真实 16 km 语料 S3 实测（`scratch/bench_s3_real_corpus.exs`）**：
+    - `col_bounds.vxb` vs `index.etf`（21,824 列，0 误差）：磁盘 `571.2 KB → 341.1 KB（−40.3%）`，解码 `8.99 ms → < 0.01 ms`，BEAM 进程堆 **`2,211,360 B → 488 B`（缩小 4,531×，正文常驻 off-heap refc binary）**；
+    - 强制基底文件数：**`90,311 → 25`（减少 3,612.4×）**——`L3` 1,913 regions → 16 个 `.vxshard`（均 `pread 407 µs`）、`L4` 328 regions → 4 个 `.vxshard`（`504 µs`）、`L5` 64 regions → 4 个 `.vxshard`（`300 µs`）+ 1 个 `col_bounds.vxb`；
+    - S2 + S3 叠加 16 km 强制预烘基线：`3.05 GB / 90,311 文件` → **`~153 MiB / 25 文件`（体积缩小 ~20×、文件数缩小 3,612×）**。
+  - **WSL Linux 验证（全部通过）**：
+    - 全 umbrella `mix compile --warnings-as-errors` 零警告；
+    - `voxel_region` 核心存储/烘焙/碰撞/投影/快照套件（6 个文件，含新增 `storage_s3_baseline_container_test.exs`）：**54/54 通过**；
+    - `voxel_region` 驻留/热力学与 `world_server` 拓扑套件（5 个文件）：**24/24 通过**；
+    - `mix format --check-formatted` 与 `.github/test_test_scope.py`（11/11）全部通过。

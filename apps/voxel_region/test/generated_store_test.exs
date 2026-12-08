@@ -23,7 +23,10 @@ defmodule VoxelRegion.GeneratedStoreTest do
 
   setup_all do
     template =
-      Path.join(System.tmp_dir!(), "voxel_region_baked_#{System.pid()}_#{System.unique_integer([:positive])}")
+      Path.join(
+        System.tmp_dir!(),
+        "voxel_region_baked_#{System.pid()}_#{System.unique_integer([:positive])}"
+      )
 
     manifest_path = Path.join(template, "worldgen.json")
     File.mkdir_p!(template)
@@ -36,7 +39,10 @@ defmodule VoxelRegion.GeneratedStoreTest do
 
   setup %{template: template, baked: baked} do
     root =
-      Path.join(System.tmp_dir!(), "voxel_region_generated_#{System.pid()}_#{System.unique_integer([:positive])}")
+      Path.join(
+        System.tmp_dir!(),
+        "voxel_region_generated_#{System.pid()}_#{System.unique_integer([:positive])}"
+      )
 
     manifest_path = Path.join(root, "worldgen.json")
     File.mkdir_p!(root)
@@ -51,34 +57,45 @@ defmodule VoxelRegion.GeneratedStoreTest do
     {:ok, root: root, manifest_path: manifest_path}
   end
 
-  test "bake enumerates the world's columns, generates only mixed L1+ regions once, and later boots only verify",
+  test "bake enumerates the world's columns into col_bounds.vxb, packs mixed L3+ shards once, and later boots only verify",
        %{
          baked: baked,
          bake_stats: stats,
          root: root,
          manifest_path: manifest_path
        } do
-    # 2×2 列 × 5 级；每列至少含地表所在的 mixed 行；索引落盘。
+    # 2×2 列 × 5 级全部写入紧凑 col_bounds.vxb；仅 L3..L5 进强制分片预烘，L1/L2 不再预烘落盘。
     assert stats.columns == 4 * 5
-    assert stats.mixed >= 20 and stats.generated == stats.mixed
+    assert stats.bake_min_level == 3
+    assert stats.mixed >= 12 and stats.generated == stats.mixed
+
+    # 跨原点的 4 列 {-1,0}×{-1,0} 落在 4 个 8×8 象限分片，L3..L5 共 3×4 = 12 个分片。
+    assert stats.shards == 12
     assert File.exists?(baked.index_path)
+    assert String.ends_with?(baked.index_path, "col_bounds.vxb")
+    assert %VoxelRegion.ColumnBoundsIndex{} = baked.index
 
     mixed =
-      for {{level, rx, rz}, bounds} <- baked.index.bounds,
+      for level <- baked.bake_min_level..5,
+          {{rx, rz}, bounds} <- GeneratedStore.level_bounds(baked, level),
           ry <- Native.mixed_rows(level, bounds, baked.config),
           do: {level, {rx, ry, rz}}
 
     assert length(mixed) == stats.mixed
 
     assert Enum.all?(mixed, fn {level, region} ->
-             File.exists?(GeneratedStore.path(baked, level, region))
+             {:ok, _bytes} = VoxelRegion.BaselineShard.read_region(baked.world_dir, level, region)
+             true
            end)
 
-    refute Enum.any?(mixed, fn {level, _} -> level == 0 end)
+    # L0/L1/L2 不在强制预烘门内：磁盘上无预烘散落文件。
+    for level <- 0..2 do
+      assert MapSet.size(GeneratedStore.present(baked, level)) == 0
+    end
 
-    # 复制出来的根：索引已在，第二次 run 只核对、不生成。
+    # 复制出来的根：索引与分片均在，第二次 run 只核对、不生成。
     {:ok, store} = GeneratedStore.open(root: root, manifest_path: manifest_path)
-    assert store.index.bounds == baked.index.bounds
+    assert store.index == baked.index
     {:ok, _store, again} = Bake.run(store)
 
     assert again.generated == 0 and again.missing == 0 and again.mixed == stats.mixed and
@@ -87,30 +104,34 @@ defmodule VoxelRegion.GeneratedStoreTest do
 
   test "uniform regions are synthesized byte-for-byte like the kernel and never touch the disk",
        %{
-         baked: store
+         root: root,
+         manifest_path: manifest_path
        } do
-    # L2 列 (0,0)：地表之上为空气、最低地表 deep 之下为岩石；两者都不在 mixed_rows 里、也没有文件。
-    bounds = GeneratedStore.bounds(store, 2, {0, 0})
-    [lo | _] = rows = Native.mixed_rows(2, bounds, store.config)
+    {:ok, store} = GeneratedStore.open(root: root, manifest_path: manifest_path)
+
+    # L3 列 (0,0)：地表之上为空气、最低地表 deep 之下为岩石；两者都不在 mixed_rows 里、也没有文件。
+    bounds = GeneratedStore.bounds(store, 3, {0, 0})
+    [lo | _] = rows = Native.mixed_rows(3, bounds, store.config)
     hi = List.last(rows)
 
     for {ry, kind} <- [{hi + 1, :air}, {lo - 1, :rock}] do
       region = {0, ry, 0}
-      assert {:uniform, material} = GeneratedStore.classify(store, 2, region)
+      assert {:uniform, material} = GeneratedStore.classify(store, 3, region)
       if kind == :air, do: assert(material == 0), else: assert(material in [12, 13])
-      refute File.exists?(GeneratedStore.path(store, 2, region))
-      assert {:ok, bytes, header} = GeneratedStore.read(store, 2, region)
-      assert header.level == 2 and header.region == region
+      refute File.exists?(GeneratedStore.path(store, 3, region))
+      assert {:ok, bytes, header} = GeneratedStore.read(store, 3, region)
+      assert header.level == 3 and header.region == region
       {:ok, _header, raw} = Codec.decode_payload_body(bytes)
-      assert raw == Native.generate_region(2, region, store.config)
+      assert raw == Native.generate_region(3, region, store.config)
     end
 
-    # mixed 的 L1+ 缺文件是硬错误，不在线生成。
-    File.rm!(GeneratedStore.path(store, 2, {0, lo, 0}))
-    assert {:error, :not_baked} = GeneratedStore.read(store, 2, {0, lo, 0})
-    assert {:error, :not_baked} = GeneratedStore.ensure(store, 2, {0, lo, 0})
-    assert :ok = GeneratedStore.bake_region(store, 2, {0, lo, 0})
-    assert {:ok, _bytes, _header} = GeneratedStore.read(store, 2, {0, lo, 0})
+    # mixed 的预烘层级（L3+）缺分片与散落文件仍是硬错误，不在线生成；单块 bake_region 可补回。
+    shard_path = VoxelRegion.BaselineShard.shard_path(store.world_dir, 3, {0, lo, 0})
+    File.rm!(shard_path)
+    assert {:error, :not_baked} = GeneratedStore.read(store, 3, {0, lo, 0})
+    assert {:error, :not_baked} = GeneratedStore.ensure(store, 3, {0, lo, 0})
+    assert :ok = GeneratedStore.bake_region(store, 3, {0, lo, 0})
+    assert {:ok, _bytes, _header} = GeneratedStore.read(store, 3, {0, lo, 0})
   end
 
   test "native returns the existing raw payload body", _context do
@@ -134,6 +155,7 @@ defmodule VoxelRegion.GeneratedStoreTest do
     end
 
     assert Native.kernel_identity() == identity.(input)
+
     # 测试内最后一份源码字节只变一字节，身份即须拒绝；不改生产源码或已加载 NIF。
     refute Native.kernel_identity() == identity.([input, 0])
 
@@ -152,8 +174,10 @@ defmodule VoxelRegion.GeneratedStoreTest do
     # 只测试：固定输入向量，避免把会随 Rust 源码变化的 identity 写死为历史世界 ID。
     # 独立 Python hashlib/struct：MD5=d3d32a24a11856262295ceaf245810ba，前 8 字节小端。
     frozen_kernel = "worldgen_density_v3@1+sha256:" <> String.duplicate("0", 64)
-    assert GeneratedStore.content_version(frozen_kernel, config()) == 2762422501813965779
-    assert GeneratedStore.content_version(store) == GeneratedStore.content_version(Native.kernel_identity(), config())
+    assert GeneratedStore.content_version(frozen_kernel, config()) == 2_762_422_501_813_965_779
+
+    assert GeneratedStore.content_version(store) ==
+             GeneratedStore.content_version(Native.kernel_identity(), config())
 
     for field <- [
           "seed",
@@ -182,19 +206,31 @@ defmodule VoxelRegion.GeneratedStoreTest do
 
     # 追加材质不换世界：manifest 只列目录前缀也打开同一个版本目录。
     prefix_path = Path.join(root, "prefix.json")
-    File.write!(prefix_path, Jason.encode!(Map.put(@manifest, "materials", Enum.take(@manifest["materials"], 19))))
+
+    File.write!(
+      prefix_path,
+      Jason.encode!(Map.put(@manifest, "materials", Enum.take(@manifest["materials"], 19)))
+    )
+
     {:ok, prefix_store} = GeneratedStore.open(root: root, manifest_path: prefix_path)
     assert GeneratedStore.content_version(prefix_store) == GeneratedStore.content_version(store)
     assert prefix_store.world_dir == store.world_dir
   end
 
   test "v2 世界用 manifest 钉住原版本，kernel 或配置变了则拒绝", %{root: root} do
-    identity = GeneratedStore.hex(GeneratedStore.content_version(Native.kernel_identity(), config()))
+    identity =
+      GeneratedStore.hex(GeneratedStore.content_version(Native.kernel_identity(), config()))
+
     pinned_path = Path.join(root, "pinned.json")
 
     File.write!(
       pinned_path,
-      Jason.encode!(Map.put(@manifest, "content_version", %{"identity" => identity, "pinned" => "1d08aa1ebbb050f3"}))
+      Jason.encode!(
+        Map.put(@manifest, "content_version", %{
+          "identity" => identity,
+          "pinned" => "1d08aa1ebbb050f3"
+        })
+      )
     )
 
     {:ok, store} = GeneratedStore.open(root: root, manifest_path: pinned_path)
@@ -206,7 +242,10 @@ defmodule VoxelRegion.GeneratedStoreTest do
     File.write!(
       stale_path,
       Jason.encode!(
-        Map.put(Map.update!(@manifest, "seed", &different/1), "content_version", %{"identity" => identity, "pinned" => "1d08aa1ebbb050f3"})
+        Map.put(Map.update!(@manifest, "seed", &different/1), "content_version", %{
+          "identity" => identity,
+          "pinned" => "1d08aa1ebbb050f3"
+        })
       )
     )
 
@@ -346,6 +385,7 @@ defmodule VoxelRegion.GeneratedStoreTest do
     old_material = Payload.material(payload, {33, surface_y, 33})
     new_material = if old_material == 23, do: 22, else: 23
     l1_region = {div(elem(coord, 0), 128), div(elem(coord, 1), 128), div(elem(coord, 2), 128)}
+
     # 只测试缓存损坏：独立打开同一个夹具源，仅损坏可重建的磁盘缓存。
     {:ok, store} = GeneratedStore.open(root: root, manifest_path: manifest_path)
     assert {:ok, coarse, _header} = GeneratedStore.read(store, 1, l1_region)
@@ -362,19 +402,25 @@ defmodule VoxelRegion.GeneratedStoreTest do
     refute_receive {:voxel_log_entry_payload, _}, 100
   end
 
-  test "ground flora sits on grass or moss and disappears in the same transaction as its support", %{
-    root: root,
-    manifest_path: manifest_path
-  } do
+  test "ground flora sits on grass or moss and disappears in the same transaction as its support",
+       %{
+         root: root,
+         manifest_path: manifest_path
+       } do
     opts = [source: GeneratedStore, root: root, manifest_path: manifest_path]
     {:ok, _world} = World.start_link(Keyword.put(opts, :name, :flora_world))
     cv = World.content_version(:flora_world)
+
     # 原点一带是雪线以上；这个 region 是草地（橡 / 桦 / 枫各一棵，约 800 格花草）。
     region = {-32, 7, -32}
     {:ok, payload} = Payload.decode(fetch_payload(:flora_world, cv, 0, region))
 
     flora =
-      for x <- 2..63, z <- 2..63, y <- 2..63, Payload.material(payload, {x, y, z}) in 32..39, do: {x, y, z}
+      for x <- 2..63,
+          z <- 2..63,
+          y <- 2..63,
+          Payload.material(payload, {x, y, z}) in 32..39,
+          do: {x, y, z}
 
     assert flora != []
 
@@ -390,7 +436,12 @@ defmodule VoxelRegion.GeneratedStoreTest do
     [a, b] = [{33, 58, 33}, {40, 58, 40}]
     for {x, y, z} <- [a, b], dy <- 0..1, do: assert(Payload.material(base, {x, y + dy, z}) == 0)
     up = fn {x, y, z} -> {x, y + 1, z} end
-    assert {:ok, 1} = World.apply_edits(:flora_world, for(c <- [a, b], e <- [{world.(c), 1}, {world.(up.(c)), 35}], do: e))
+
+    assert {:ok, 1} =
+             World.apply_edits(
+               :flora_world,
+               for(c <- [a, b], e <- [{world.(c), 1}, {world.(up.(c)), 35}], do: e)
+             )
 
     # 挖掉支撑：一笔事务（seq 1 → 2）同时清掉草格与上面的花。
     assert {:ok, 2} = World.apply_edit(:flora_world, world.(a), 0)
@@ -534,7 +585,12 @@ defmodule VoxelRegion.GeneratedStoreTest do
 
     assert GeneratedStore.bounds(store, 0, column) == expected
     assert {:call_count, 1} = :erlang.trace_info({Native, :column_bounds, 3}, :call_count)
-    assert classes == Enum.map([hd(rows) - 1 | rows], &Native.classify_region(0, &1, expected, store.config))
+
+    assert classes ==
+             Enum.map(
+               [hd(rows) - 1 | rows],
+               &Native.classify_region(0, &1, expected, store.config)
+             )
   end
 
   test "asset pack holds every L4+ region of the world box as the bytes the store serves", %{

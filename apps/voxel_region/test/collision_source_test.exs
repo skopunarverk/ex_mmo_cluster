@@ -38,11 +38,23 @@ defmodule VoxelRegion.CollisionSourceTest do
   end
 
   setup_all do
-    template = Path.join(System.tmp_dir!(), "voxim_w1_#{System.pid()}_#{System.unique_integer([:positive])}")
+    template =
+      Path.join(
+        System.tmp_dir!(),
+        "voxim_w1_#{System.pid()}_#{System.unique_integer([:positive])}"
+      )
+
     File.mkdir_p!(template)
     manifest = Path.expand("../../../../Voxim/Docs/R6/runtime/s4_worldgen_manifest.json", __DIR__)
     manifest_path = Path.join(template, "manifest.json")
-    data = manifest |> File.read!() |> Jason.decode!() |> Map.put("world_half_extent_m", 64) |> Map.delete("content_version")
+
+    data =
+      manifest
+      |> File.read!()
+      |> Jason.decode!()
+      |> Map.put("world_half_extent_m", 64)
+      |> Map.delete("content_version")
+
     File.write!(manifest_path, Jason.encode!(data))
     {:ok, store} = GeneratedStore.open(root: template, manifest_path: manifest_path)
     {:ok, _, _} = Bake.run(store)
@@ -79,7 +91,12 @@ defmodule VoxelRegion.CollisionSourceTest do
     request = make_ref()
     Application.put_env(:voxel_region, :w1_prepare_observer, self())
     Application.put_env(:voxel_region, :w1_read_barrier, {0, {-1, 7, -1}})
-    join = Task.async(fn -> World.canonical_snapshot_and_subscribe(world, @box, subscriber, request) end)
+
+    join =
+      Task.async(fn ->
+        World.canonical_snapshot_and_subscribe(world, @box, subscriber, request)
+      end)
+
     assert_receive {:reading, reader}, 10_000
     Application.delete_env(:voxel_region, :w1_read_barrier)
     probe = Task.async(fn -> World.seq(world) end)
@@ -92,7 +109,11 @@ defmodule VoxelRegion.CollisionSourceTest do
     refute_receive {:canonical_snapshot, ^request, _}
     send(reader, :continue_read)
     assert :ok = Task.await(join, 300_000)
-    assert_receive {:canonical_snapshot, ^request, %CanonicalSnapshot{transaction_seq: 0} = baseline}, 10_000
+
+    assert_receive {:canonical_snapshot, ^request,
+                    %CanonicalSnapshot{transaction_seq: 0} = baseline},
+                   10_000
+
     assert occupancy_at(baseline.chunks, {40, 558, 40}) == 0
     assert_receive {:canonical_delta, %CanonicalDelta{transaction_seq: 1, chunks: chunks}}, 10_000
     assert occupancy_at(chunks, {40, 558, 40}) == 1
@@ -165,7 +186,12 @@ defmodule VoxelRegion.CollisionSourceTest do
       subscriber = spawn(fn -> receive do: (:stop -> :ok) end)
       Application.put_env(:voxel_region, :w1_prepare_observer, self())
       Application.put_env(:voxel_region, :w1_read_barrier, {0, {-1, 7, -1}})
-      join = Task.async(fn -> World.canonical_snapshot_and_subscribe(world, @box, subscriber, make_ref()) end)
+
+      join =
+        Task.async(fn ->
+          World.canonical_snapshot_and_subscribe(world, @box, subscriber, make_ref())
+        end)
+
       assert_receive {:reading, reader}, 10_000
       Application.delete_env(:voxel_region, :w1_read_barrier)
       monitor = Process.monitor(reader)
@@ -173,6 +199,7 @@ defmodule VoxelRegion.CollisionSourceTest do
       assert {:error, :canonical_feed_down} = Task.await(join, 10_000)
       assert_receive {:DOWN, ^monitor, :process, ^reader, _}, 10_000
       assert World.seq(world) == 0
+
       # 只测试资源生命周期，不回填任何权威状态；禁止在真实基准节点这样取 state。
       assert :sys.get_state(world).canonical_snapshots == %{}
       send(subscriber, :stop)
@@ -185,13 +212,16 @@ defmodule VoxelRegion.CollisionSourceTest do
     request = make_ref()
     Application.put_env(:voxel_region, :w1_prepare_observer, self())
     Application.put_env(:voxel_region, :w1_read_barrier, {0, {-1, 7, -1}})
-    join = Task.async(fn ->
-      try do
-        World.canonical_snapshot_and_subscribe(world, @box, subscriber, request)
-      catch
-        :exit, _ -> :authority_down
-      end
-    end)
+
+    join =
+      Task.async(fn ->
+        try do
+          World.canonical_snapshot_and_subscribe(world, @box, subscriber, request)
+        catch
+          :exit, _ -> :authority_down
+        end
+      end)
+
     assert_receive {:reading, reader}, 10_000
     Application.delete_env(:voxel_region, :w1_read_barrier)
     monitor = Process.monitor(reader)
@@ -214,6 +244,7 @@ defmodule VoxelRegion.CollisionSourceTest do
     :sys.replace_state(world, fn state ->
       VoxelRegion.World.Payloads.cache_delete(state, {0, {-1, 7, -1}})
     end)
+
     Application.put_env(:voxel_region, :w1_prepare_observer, self())
     subscriber = self()
     request = make_ref()
@@ -228,10 +259,14 @@ defmodule VoxelRegion.CollisionSourceTest do
     send(preparing, :continue)
     assert :ok = Task.await(task, 300_000)
     assert {:ok, 3} = World.apply_edits(world, [{{40, 558, 40}, 11}])
-    assert_receive message when elem(message, 0) in [:canonical_delta, :canonical_snapshot], 10_000
+
+    assert_receive message when elem(message, 0) in [:canonical_delta, :canonical_snapshot],
+                   10_000
+
     assert {:canonical_delta, %CanonicalDelta{transaction_seq: 2}} = message
 
     assert_receive message when elem(message, 0) in [:canonical_delta, :canonical_snapshot]
+
     assert {:canonical_snapshot, ^request, %CanonicalSnapshot{transaction_seq: 2} = baseline} =
              message
 
@@ -252,15 +287,30 @@ defmodule VoxelRegion.CollisionSourceTest do
     subscriber = self()
     request = make_ref()
     :sys.suspend(world)
-    join = Task.async(fn -> GenServer.call(world, {:canonical_snapshot, @box, subscriber, request, true}, 300_000) end)
+
+    join =
+      Task.async(fn ->
+        GenServer.call(world, {:canonical_snapshot, @box, subscriber, request, true, []}, 300_000)
+      end)
+
     queued(world, 1)
-    edit = Task.async(fn -> GenServer.call(world, {:apply_edits, :operator, [{{40, 558, 40}, 0}]}, 300_000) end)
+
+    edit =
+      Task.async(fn ->
+        GenServer.call(world, {:apply_edits, :operator, [{{40, 558, 40}, 0}]}, 300_000)
+      end)
+
     queued(world, 2)
     :sys.resume(world)
     assert {:ok, 2} = Task.await(edit, 300_000)
     assert :ok = Task.await(join, 300_000)
-    assert_receive message when elem(message, 0) in [:canonical_delta, :canonical_snapshot], 10_000
-    assert {:canonical_snapshot, ^request, %CanonicalSnapshot{transaction_seq: 1} = baseline} = message
+
+    assert_receive message when elem(message, 0) in [:canonical_delta, :canonical_snapshot],
+                   10_000
+
+    assert {:canonical_snapshot, ^request, %CanonicalSnapshot{transaction_seq: 1} = baseline} =
+             message
+
     assert occupancy_at(baseline.chunks, {40, 558, 40}) == 1
     assert_receive message when elem(message, 0) in [:canonical_delta, :canonical_snapshot]
     assert {:canonical_delta, %CanonicalDelta{transaction_seq: 2, chunks: [chunk]}} = message
@@ -278,7 +328,10 @@ defmodule VoxelRegion.CollisionSourceTest do
     assert_receive message when elem(message, 0) in [:canonical_delta, :canonical_snapshot]
     assert {:canonical_delta, %CanonicalDelta{transaction_seq: 1, chunks: [first]} = d1} = message
     assert_receive message when elem(message, 0) in [:canonical_delta, :canonical_snapshot]
-    assert {:canonical_delta, %CanonicalDelta{transaction_seq: 2, chunks: [second]} = d2} = message
+
+    assert {:canonical_delta, %CanonicalDelta{transaction_seq: 2, chunks: [second]} = d2} =
+             message
+
     assert_receive message when elem(message, 0) in [:canonical_delta, :canonical_snapshot]
     assert {:canonical_delta, %CanonicalDelta{transaction_seq: 3, chunks: third} = d3} = message
     assert first.coord == second.coord
@@ -291,12 +344,14 @@ defmodule VoxelRegion.CollisionSourceTest do
     # canonical 附带窗口属性上下文；几何事务仍与持久日志逐字节相同。
     assert Enum.map([d1, d2, d3], &Codec.encode_transaction(&1.transaction)) ==
              Enum.map(World.entries_after(world, 0), &Codec.encode_transaction/1)
+
     assert_received ^unrelated
   end
 
-  test "no-op and raw liquid edits do not commit; solid material swaps have no collision update", %{
-    world: world
-  } do
+  test "no-op and raw liquid edits do not commit; solid material swaps have no collision update",
+       %{
+         world: world
+       } do
     snapshot(world)
     assert {:ok, 0} = World.apply_edits(world, [{{40, 558, 40}, 0}])
     refute_receive {:canonical_delta, _}
@@ -305,9 +360,16 @@ defmodule VoxelRegion.CollisionSourceTest do
     assert World.seq(world) == 0
     refute_receive {:canonical_delta, _}
     assert {:ok, 1} = World.apply_edit(world, {40, 558, 40}, 11)
-    assert_receive {:canonical_delta, %CanonicalDelta{transaction_seq: 1, chunks: [_], transaction: txn}}
+
+    assert_receive {:canonical_delta,
+                    %CanonicalDelta{transaction_seq: 1, chunks: [_], transaction: txn}}
+
     assert {:ok, %{seq: 1, entries: [%{coord: {40, 558, 40}, material: 11}]}} =
-             txn |> Codec.encode_transaction() |> IO.iodata_to_binary() |> Codec.decode_transaction()
+             txn
+             |> Codec.encode_transaction()
+             |> IO.iodata_to_binary()
+             |> Codec.decode_transaction()
+
     assert {:ok, 2} = World.apply_edit(world, {40, 558, 40}, 12)
     assert_receive {:canonical_delta, %CanonicalDelta{transaction_seq: 2, chunks: []}}
   end
@@ -367,7 +429,8 @@ defmodule VoxelRegion.CollisionSourceTest do
     assert_receive {:canonical_delta,
                     %CanonicalDelta{transaction_seq: 1, chunks: [], transaction: txn}}
 
-    assert [Codec.encode_transaction(txn)] == Enum.map(World.entries_after(world, 0), &Codec.encode_transaction/1)
+    assert [Codec.encode_transaction(txn)] ==
+             Enum.map(World.entries_after(world, 0), &Codec.encode_transaction/1)
   end
 
   test "skin-only payload differences do not change projected occupancy", %{world: world} do
@@ -409,7 +472,15 @@ defmodule VoxelRegion.CollisionSourceTest do
   end
 
   defp queued(world, n),
-    do: true = Enum.find_value(1..1000, fn _ -> elem(Process.info(world, :message_queue_len), 1) >= n || (Process.sleep(1); nil) end)
+    do:
+      true =
+        Enum.find_value(1..1000, fn _ ->
+          elem(Process.info(world, :message_queue_len), 1) >= n ||
+            (
+              Process.sleep(1)
+              nil
+            )
+        end)
 
   defp snapshot(world) do
     request = make_ref()

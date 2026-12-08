@@ -2,8 +2,9 @@ defmodule VoxelRegion.Application do
   @moduledoc """
   Voxim R6 的 region 真值应用（S4 在线生成基底 + overlay 日志）。
 
-  `config :voxel_region, :root` 与 `:manifest_path` 非空时先跑 `VoxelRegion.Bake`（L1–L5 全世界 baseline 齐全才算 ready，
-  之前本应用不完成启动、依赖它的 auth/gate 也不会开始监听），再启动一个 `VoxelRegion.World`：
+  `config :voxel_region, :root` 与 `:manifest_path` 非空时先跑 `VoxelRegion.Bake`（构建 `L1–L5` 紧凑列边界
+  `col_bounds.vxb` 并预烘 `bake_min_level..5`（默认 `L3–L5`）的 `8×8` 分片 baseline 齐全才算 ready；`L0–L2`
+  按需生成并受有界磁盘 LRU 约束；就绪前本应用不完成启动、依赖它的 auth/gate 也不会开始监听），再启动一个 `VoxelRegion.World`：
   truth = 显式生成 manifest ⊕ overlay 日志。auth_server 的 `POST /ingame/voxel/regions` 与 gate_server 的
   `0x76 OverlaySubscribe` / `0x70 VoxelEditIntent`（Voxim 会话）/ `0x77 VoxelLogEntry` 都打到它。
 
