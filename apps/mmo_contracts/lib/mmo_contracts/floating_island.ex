@@ -398,7 +398,221 @@ defmodule MmoContracts.FloatingIsland do
     }
   end
 
+  @doc """
+  将任意域（主世界 `"main"` 或该浮空岛域 `island_id`）的局部坐标换算为主世界统一浮点坐标（米），
+  供跨世界传送信标按实时锚点计算距离与读条时长。
+  """
+  @spec resolve_world_position(String.t(), vec3f(), String.t(), vec3i()) ::
+          {:ok, {float(), float(), float()}} | {:error, :unknown_world}
+  def resolve_world_position("main", {x, y, z}, _island_id, _anchor),
+    do: {:ok, {x * 1.0, y * 1.0, z * 1.0}}
+
+  def resolve_world_position(world_id, {_, _, _} = pos, world_id, {_, _, _} = anchor),
+    do: {:ok, to_float_vec(local_to_main(pos, anchor))}
+
+  def resolve_world_position(_world_id, _pos, _island_id, _anchor),
+    do: {:error, :unknown_world}
+
+  @doc "按实时锚点计算任意两域坐标之间的三维欧氏距离（米）。"
+  @spec cross_world_distance_m(String.t(), vec3f(), String.t(), vec3f(), String.t(), vec3i()) ::
+          {:ok, float()} | {:error, :unknown_world}
+  def cross_world_distance_m(from_world, from_pos, to_world, to_pos, island_id, anchor) do
+    with {:ok, {ax, ay, az}} <- resolve_world_position(from_world, from_pos, island_id, anchor),
+         {:ok, {bx, by, bz}} <- resolve_world_position(to_world, to_pos, island_id, anchor) do
+      dx = ax - bx
+      dy = ay - by
+      dz = az - bz
+      {:ok, :math.sqrt(dx * dx + dy * dy + dz * dz)}
+    end
+  end
+
+  @doc """
+  带滞回区的双域无感切换裁决（F4 / F6 单一契约）：
+
+  - 在浮空岛域内（`current_world == island.id`）：
+    - 当 `y < env.min_y - fall_margin_m`（默认 32 m，已跌出倒锥底之下）时切回 `"main"`，原样保留速度向量，原因 `:island_fall_off`；
+    - 当水平或顶部越出包络外扩 `exit_margin_m`（默认 24 m）时切回 `"main"`，原因 `:island_bridge_exit`；
+  - 在主世界内（`current_world == "main"`）：
+    - 当沿大桥或飞行进入包络内缩 `entry_inset_m`（默认 0 m）时切入 `island.id`，原因 `:island_bridge_entry`；
+  - 入口与出口之间存在 `exit_margin_m > 0` 的滞回带，防止在桥头接缝往返走动产生切域抖动。
+  """
+  @spec domain_transition(String.t(), vec3f(), vec3f(), t(), vec3i(), keyword()) ::
+          :stay
+          | {:transfer,
+             %{
+               from_world: String.t(),
+               to_world: String.t(),
+               position: {float(), float(), float()},
+               velocity: vec3f(),
+               reason: :island_fall_off | :island_bridge_exit | :island_bridge_entry
+             }}
+  def domain_transition(current_world, pos, vel, island, anchor, opts \\ [])
+
+  def domain_transition(
+        current_world,
+        {_lx, ly, _lz} = pos,
+        vel,
+        %__MODULE__{id: island_id, envelope: env},
+        anchor,
+        opts
+      )
+      when current_world == island_id do
+    fall_margin = Keyword.get(opts, :fall_margin_m, 32)
+    exit_margin = Keyword.get(opts, :exit_margin_m, 24)
+    min_y = envelope_min_y(env)
+
+    cond do
+      ly < min_y - fall_margin ->
+        {:transfer,
+         %{
+           from_world: island_id,
+           to_world: "main",
+           position: to_float_vec(local_to_main(pos, anchor)),
+           velocity: vel,
+           reason: :island_fall_off
+         }}
+
+      not in_local_envelope_f?(env, pos, exit_margin) ->
+        {:transfer,
+         %{
+           from_world: island_id,
+           to_world: "main",
+           position: to_float_vec(local_to_main(pos, anchor)),
+           velocity: vel,
+           reason: :island_bridge_exit
+         }}
+
+      true ->
+        :stay
+    end
+  end
+
+  def domain_transition(
+        "main",
+        pos,
+        vel,
+        %__MODULE__{id: island_id, envelope: env},
+        anchor,
+        opts
+      ) do
+    entry_inset = Keyword.get(opts, :entry_inset_m, 0)
+    local_pos = to_float_vec(main_to_local(pos, anchor))
+
+    if in_local_envelope_f?(env, local_pos, -entry_inset) do
+      {:transfer,
+       %{
+         from_world: "main",
+         to_world: island_id,
+         position: local_pos,
+         velocity: vel,
+         reason: :island_bridge_entry
+       }}
+    else
+      :stay
+    end
+  end
+
+  def domain_transition(_other_world, _pos, _vel, _island, _anchor, _opts), do: :stay
+
+  @doc """
+  判断角色是否处于两域接缝碰撞注入带内（距浮空岛包络 `<= seam_margin_m`，默认 64 m）。
+
+  - 远离浮空岛（例如主世界 3 km 下的普通地面玩家）直接返回 `:none`，零碰撞开销；
+  - 进入接缝带时返回 `{:inject, %{other_world, other_center_chunk, chunk_offset_to_current, radius_chunks}}`，
+    其中 `chunk_offset_to_current` 可直接把对面域的 chunk 坐标平移到当前域（`16 m` 严格整除对齐）。
+  """
+  @spec seam_collision_query(String.t(), vec3f(), t(), vec3i(), keyword()) ::
+          :none
+          | {:inject,
+             %{
+               other_world: String.t(),
+               other_center_chunk: vec3i(),
+               chunk_offset_to_current: vec3i(),
+               radius_chunks: pos_integer()
+             }}
+  def seam_collision_query(current_world, pos, %__MODULE__{} = island, anchor, opts \\ []) do
+    seam_margin = Keyword.get(opts, :seam_margin_m, 64)
+    radius_chunks = Keyword.get(opts, :radius_chunks, 2)
+
+    if not aligned?(anchor, 16) do
+      :none
+    else
+      {ax, ay, az} = anchor
+      chunk_shift = {div(ax, 16), div(ay, 16), div(az, 16)}
+
+      case current_world do
+        "main" ->
+          local_pos = to_float_vec(main_to_local(pos, anchor))
+
+          if in_local_envelope_f?(island.envelope, local_pos, seam_margin) do
+            {:inject,
+             %{
+               other_world: island.id,
+               other_center_chunk: float_chunk_coord(local_pos),
+               chunk_offset_to_current: chunk_shift,
+               radius_chunks: radius_chunks
+             }}
+          else
+            :none
+          end
+
+        id when id == island.id ->
+          # 在岛内只要靠近边缘或整个岛域内（桥可能接在任何一处）且靠近包络壳，按 seam_margin 判断是否需要注入主世界桥头碰撞。
+          if near_envelope_shell_f?(island.envelope, pos, seam_margin) do
+            main_pos = to_float_vec(local_to_main(pos, anchor))
+            {sx, sy, sz} = chunk_shift
+
+            {:inject,
+             %{
+               other_world: "main",
+               other_center_chunk: float_chunk_coord(main_pos),
+               chunk_offset_to_current: {-sx, -sy, -sz},
+               radius_chunks: radius_chunks
+             }}
+          else
+            :none
+          end
+
+        _ ->
+          :none
+      end
+    end
+  end
+
   # ---- 内部校验与纯几何
+
+  defp to_float_vec({x, y, z}), do: {x * 1.0, y * 1.0, z * 1.0}
+
+  defp envelope_min_y(%{shape: :cylinder, min_y: min_y}), do: min_y
+  defp envelope_min_y(%{shape: :box, bounds: {{_, y0, _}, _}}), do: y0
+
+  defp float_chunk_coord({x, y, z}),
+    do: {Integer.floor_div(floor(x), 16), Integer.floor_div(floor(y), 16), Integer.floor_div(floor(z), 16)}
+
+  defp in_local_envelope_f?(
+         %{shape: :cylinder, radius_m: r, min_y: min_y, max_y: max_y},
+         {lx, ly, lz},
+         margin_m
+       ) do
+    eff_r = r + margin_m
+    eff_r > 0 and ly >= min_y - margin_m and ly <= max_y + margin_m and
+      lx * lx + lz * lz <= eff_r * eff_r
+  end
+
+  defp in_local_envelope_f?(
+         %{shape: :box, bounds: {{x0, y0, z0}, {x1, y1, z1}}},
+         {lx, ly, lz},
+         margin_m
+       ) do
+    lx >= x0 - margin_m and lx <= x1 + margin_m and
+      ly >= y0 - margin_m and ly <= y1 + margin_m and
+      lz >= z0 - margin_m and lz <= z1 + margin_m
+  end
+
+  defp near_envelope_shell_f?(env, pos, seam_margin) do
+    in_local_envelope_f?(env, pos, seam_margin) and
+      not in_local_envelope_f?(env, pos, -seam_margin)
+  end
 
   defp in_local_envelope?(
          %{shape: :cylinder, radius_m: r, min_y: min_y, max_y: max_y},

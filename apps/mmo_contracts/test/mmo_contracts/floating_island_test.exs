@@ -216,4 +216,142 @@ defmodule MmoContracts.FloatingIslandTest do
       assert FloatingIsland.obstructs_at?(island, {-71, 1008, -71}, 0)
     end
   end
+
+  describe "F4/F6: 跨世界距离、滞回切域（坠落/跨桥）与接缝碰撞查询" do
+    test "resolve_world_position 与 cross_world_distance_m 按实时锚点计算精确三维距离" do
+      anchor = {0, 3008, 0}
+
+      assert {:ok, {10.0, 100.0, 20.0}} =
+               FloatingIsland.resolve_world_position("main", {10, 100, 20}, "galaxia", anchor)
+
+      assert {:ok, {10.0, 3008.0, 20.0}} =
+               FloatingIsland.resolve_world_position("galaxia", {10, 0, 20}, "galaxia", anchor)
+
+      assert {:error, :unknown_world} =
+               FloatingIsland.resolve_world_position("other", {0, 0, 0}, "galaxia", anchor)
+
+      # 正下方 (0, 8, 0) 到岛心 (0, 0, 0) @ anchor (0, 3008, 0)：垂直距离精确 3000.0 m
+      assert {:ok, dist} =
+               FloatingIsland.cross_world_distance_m(
+                 "main",
+                 {0.0, 8.0, 0.0},
+                 "galaxia",
+                 {0.0, 0.0, 0.0},
+                 "galaxia",
+                 anchor
+               )
+
+      assert_in_delta dist, 3000.0, 1.0e-6
+
+      # 岛移动 4000 m 后，距离变为 sqrt(4000^2 + 3000^2) = 5000.0 m
+      assert {:ok, moved_dist} =
+               FloatingIsland.cross_world_distance_m(
+                 "main",
+                 {0.0, 8.0, 0.0},
+                 "galaxia",
+                 {0.0, 0.0, 0.0},
+                 "galaxia",
+                 {4000, 3008, 0}
+               )
+
+      assert_in_delta moved_dist, 5000.0, 1.0e-6
+    end
+
+    test "domain_transition 正确处理岛缘坠落保留速度、桥头入岛与滞回防抖动" do
+      {:ok, island} = FloatingIsland.galaxia_default()
+      anchor = {0, 3008, 0}
+
+      # 1. 岛内正常行走：不切域
+      assert :stay =
+               FloatingIsland.domain_transition(
+                 "galaxia",
+                 {100.0, 12.0, -500.0},
+                 {3.0, 0.0, 0.0},
+                 island,
+                 anchor
+               )
+
+      # 2. 跳崖跌出倒锥下界（min_y = -640, fall_margin = 32 -> -672）：切回主世界并完整保留下落速度
+      assert {:transfer,
+              %{
+                from_world: "galaxia",
+                to_world: "main",
+                position: {1200.0, 2328.0, -50.0},
+                velocity: {2.5, -45.0, -1.0},
+                reason: :island_fall_off
+              }} =
+               FloatingIsland.domain_transition(
+                 "galaxia",
+                 {1200.0, -680.0, -50.0},
+                 {2.5, -45.0, -1.0},
+                 island,
+                 anchor
+               )
+
+      # 3. 滞回带验证：刚走过 r = 2500 m 到 r = 2510 m（仍在 exit_margin=24 m 内）仍停留在岛域不抖动
+      assert :stay =
+               FloatingIsland.domain_transition(
+                 "galaxia",
+                 {2510.0, 0.0, 0.0},
+                 {4.0, 0.0, 0.0},
+                 island,
+                 anchor
+               )
+
+      # 4. 走出滞回带 r = 2530 m -> 桥头退回主世界
+      assert {:transfer, %{to_world: "main", position: exit_pos, reason: :island_bridge_exit}} =
+               FloatingIsland.domain_transition(
+                 "galaxia",
+                 {2530.0, 0.0, 0.0},
+                 {4.0, 0.0, 0.0},
+                 island,
+                 anchor
+               )
+
+      assert exit_pos == {2530.0, 3008.0, 0.0}
+
+      # 5. 从主世界大桥走入包络内 r = 2495 m -> 平滑切入浮空岛域
+      assert {:transfer,
+              %{
+                from_world: "main",
+                to_world: "galaxia",
+                position: entry_pos,
+                reason: :island_bridge_entry
+              }} =
+               FloatingIsland.domain_transition(
+                 "main",
+                 {2495.0, 3008.0, 0.0},
+                 {-4.0, 0.0, 0.0},
+                 island,
+                 anchor
+               )
+
+      assert entry_pos == {2495.0, 0.0, 0.0}
+    end
+
+    test "seam_collision_query 远地面零开销，靠近岛缘桥头返回精确 16 m 对齐 chunk 偏移" do
+      {:ok, island} = FloatingIsland.galaxia_default()
+      anchor = {64, 3008, -32}
+
+      # 3 km 下地面玩家：不触发接缝注入
+      assert :none = FloatingIsland.seam_collision_query("main", {64.0, 100.0, -32.0}, island, anchor)
+
+      # 主世界高空桥上距岛外缘 30 m（r = 2530 <= 2500 + 64）：注入 galaxia 接缝 chunk，偏移 = {4, 188, -2}
+      assert {:inject,
+              %{
+                other_world: "galaxia",
+                other_center_chunk: {158, 0, 0},
+                chunk_offset_to_current: {4, 188, -2},
+                radius_chunks: 2
+              }} =
+               FloatingIsland.seam_collision_query("main", {2594.0, 3010.0, -32.0}, island, anchor)
+
+      # 岛内深处（距边缘 > 64 m）：不注入主世界碰撞
+      assert :none = FloatingIsland.seam_collision_query("galaxia", {0.0, 10.0, 0.0}, island, anchor)
+
+      # 岛边缘桥头内侧（r = 2480 >= 2500 - 64）：注入主世界桥头 chunk，反向偏移 = {-4, -188, 2}
+      assert {:inject, %{other_world: "main", chunk_offset_to_current: {-4, -188, 2}}} =
+               FloatingIsland.seam_collision_query("galaxia", {2480.0, 2.0, 0.0}, island, anchor)
+    end
+  end
 end

@@ -9,7 +9,7 @@ owner: ex_mmo_cluster + Voxim
 
 > **分类**：全局系统功能（跨服务端多体素域基础设施、权威调度、航道清障、混合领地权限与客户端双域 LOD 合成）。
 >
-> **状态**：`active`（2026-12-07 拍板并建双仓工作区 `feat/floating-island`，当前 **F1–F3 与 F5 双域渲染已完成实机验证并按实机观感升级为方案 A 浮空群岛**，下一步进入 **F4 / F6**）。
+> **状态**：`active`（2026-12-07 拍板并建双仓工作区 `feat/floating-island`；**F1–F6 核心能力与实机验证均已落地**：5 km 方案 A 浮空群岛 @ 3008 m、跨世界实时计距信标、岛内混合领地权限/认领政策、服务端接缝碰撞合并、客户端双域 LOD 合成渲染与双域重力物理着地已实测通过；残余生产接线项见 §5 末注）。
 
 ---
 
@@ -140,9 +140,13 @@ flowchart TB
 | **F1** | 纯空间与路径点调度契约 `MmoContracts.FloatingIsland`（16 m 对齐、复用 `WorldTime`、循环/折返步进、双域坐标换算、3D 包络与清障空间计算）+ `VoxelRegion.Protection` 组织持有者 `{:guild, org_id}` 与 `Access` 授权扩展 + 完整算法/单元与权限测试 | 无 | **已完成** |
 | **F2** | 服务端多 `VoxelRegion.World` 实例注册与路由（`VoxelRegion.WorldRegistry` + `WorldSupervisor` + `IngameController` 可选 `world_id` 寻址）+ 独立 5 km 浮空岛地形生成基底 Rust NIF `voxim_floating_island`（中央主城高台 / 外围领地丘陵 / 倒锥钟乳岩底 / 岛外 O(1) 纯空气剪枝 / L0–L5 递归表皮归约，零改动主世界 `voxim_worldgen`）+ `VoxelRegion.FloatingIslandStore` | F1 | **已完成** |
 | **F3** | `WorldServer.FloatingIsland` 定时换泊协调器（复用 `WorldTime`、先清障后切锚点、失败停留旧位、订阅活性监视）+ `VoxelRegion.World.AirwayClearance` 主世界三维稀疏航道障碍拆除提交（只扫稀疏非空 overlay/refined/实例树/附件/液体，零扫空气，幂等回执，保留旧断桥与地面保护区） | F1, F2 | **已完成** |
-| **F4** | 跨 World 传送信标（按实时锚点算距离）+ 岛边跳落越界切回主世界 + 岛内主城/公会区/玩家领地认领准入规则 | F2, F3 | 待开展 |
-| **F5** | 客户端双域 `FVoxelLodWorld` 合成渲染（外部域按相对观察点驱动 L0–L5 渐进细化 + 整数偏移渲染）+ 锚点同步线协议 + 1 km 高空云雾与 `LoadRadiusY` 校准 | F3 | 待开展 |
-| **F6** | 桥头接缝双域只读碰撞 chunk 注入 + 跨 World 无缝走上桥/上岛移交 + 真实双客户端短场景验收（地面仰望→上桥渐进看清→上岛→定时移位变断桥→航道障碍拆除） | F4, F5 | 待开展 |
+| **F4** | 跨 World 传送信标（`WorldServer.FloatingIsland.beacon_directory/2`、`prepare_cross_world_beacon/3`、`commit_cross_world_beacon/3` 按实时锚点动态计距与读条、锚毁拒绝 `:beacon_lost`）+ 岛缘坠落/桥头滞回切域契约（`FloatingIsland.domain_transition/6`、`WorldServer.FloatingIsland.evaluate_transition/5`）+ 岛内主城 `:reserved` / 公会 `{:guild, org_id}` / `claim_policy`（禁认领主城半径 + 公会成员准入） | F2, F3 | **已完成** |
+| **F5** | 客户端双域 `FVoxelLodWorld` 合成渲染（`AVoxelWorldActor` 外部域按相对观察点驱动 L0–L5 渐进细化 + `FloatingIslandRoot` 整数偏移、`-MmoFloatingIsland`、`Voxel.R5.IslandAnchor`）+ 3 km 高空 `LoadRadiusY` 与主世界 L5 宽视野（~14 km 大陆无洞俯瞰）+ `Ready` 队列闭合门控 | F3 | **已完成**（静态/动态锚点命令已落地；QUIC 实时推送锚点帧待接主链路） |
+| **F6** | 服务端接缝只读碰撞 chunk 精确 16 m 偏移并集合并（`VoxelRegion.FloatingIslandSeam` + `FloatingIsland.seam_collision_query/5`）+ 客户端双域物理碰撞（`FloatingIslandCollision` 挂接 `Movable` `FloatingIslandRoot`、组件命名隔离、双域共同就绪才解冻防穿岛、双域 `AutoStep`、`Voxel.R5.Stand` 3 km 悬崖实机重力着地验证 `Grounded=1, IslandColBoxes=89`） | F4, F5 | **已完成（核心层与单机实机验收）**；待接生产多 World Scene 实时会话移交与双客户端联调 |
+
+> **残余生产接线项（刻意与核心算法/渲染/物理拆开，不冒充已接公网生产链）**：
+> 1. **QUIC 线协议锚点广播帧**：客户端已暴露 `SetFloatingIslandAnchor` / `Voxel.R5.IslandAnchor`，服务端 `WorldServer.FloatingIsland` 已维护订阅广播；后续在 Gate/Session 协议中冻结锚点下发帧即可把定时换泊自动推到在线客户端。
+> 2. **跨 World Scene 在线会话移交**：`WorldServer.FloatingIsland.evaluate_transition/5` 与 `VoxelRegion.FloatingIslandSeam` 已就绪，待接入 `SceneServer.Movement` 跨 World 玩家会话切换与双客户端联调。
 
 ---
 
@@ -159,5 +163,10 @@ flowchart TB
 - **层次与依赖**：2.1 纯算法单测（不启 DB/World/网络）+ `VoxelRegion.Access` / `Protection` 现有回归测试。
 - **不覆盖范围**：F1 不涉及多 World 进程启动、PostgreSQL 持久化、Rust worldgen kernel、QUIC 协议或 UE 客户端渲染（分别在 F2–F6 覆盖）。
 - **执行命令（WSL Linux）**：
-  - `cd apps/mmo_contracts && mix test test/mmo_contracts/floating_island_test.exs`
-  - `cd apps/voxel_region && mix test --no-start test/access_test.exs test/protection_identity_test.exs`
+  - `cd apps/mmo_contracts && mix test test/mmo_contracts/floating_island_test.exs --warnings-as-errors`（11 passed）
+  - `cd apps/voxel_region && mix test --no-start test/floating_island_f2_f3_test.exs test/floating_island_f4_f6_test.exs test/access_test.exs test/beacon_world_test.exs`（25 passed）
+  - `cd apps/world_server && mix test --no-start test/world_server/floating_island_test.exs --warnings-as-errors`（3 passed）
+  - Rust NIF：`cd apps/voxel_region/native/voxim_floating_island && cargo test`（9 passed）
+- **客户端实机验证（UE 5.8 `VoximEditor`，`L_VoxelR6Demo`）**：
+  - `Scripts/check_runtime_catalog.py`：`levels=76 parameters=24 collections=checked errors=0`
+  - `Voxel.R5.Stand 0 3004 -1112 -22 -105`：角色冻结等待主世界与浮空岛双域碰撞 chunk 均就绪后释放重力，稳落于 3 km 悬崖草地（`Viewer=(1,3002,-1110)`、`Grounded=1`、`IslandColBoxes=89`、`MainInst=426640`、`IslandInst=247841`、`Ready=1`），截图见 `Captures/FloatingIsland/f6_grounded_on_3km_cliff.png`。

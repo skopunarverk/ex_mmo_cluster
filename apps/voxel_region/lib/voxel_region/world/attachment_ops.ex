@@ -34,7 +34,7 @@ defmodule VoxelRegion.World.AttachmentOps do
                  state.circuit_component_limit) do
             target = %{material: request.material, micro: request.anchor, granularity: 3, incarnation: request.id}
             metadata = Observation.operation_metadata(before,actor,request,if(request.action == 0,do: 2,else: 1),target)
-            commit_attachment(before, state, {:character, actor.cid}, slots, Map.merge(settlement,metadata))
+            commit_attachment(before, state, VoxelRegion.Access.character_principal(actor), slots, Map.merge(settlement,metadata))
           else
             :error -> {:error, :invalid_tool}
             error -> error
@@ -80,7 +80,7 @@ defmodule VoxelRegion.World.AttachmentOps do
     case commit_attachment(
            before,
            state,
-           {:character, actor.cid},
+           VoxelRegion.Access.character_principal(actor),
            slots,
            settlement |> Map.put(:property_states, [tombstone]) |> Map.merge(Observation.operation_metadata(before,actor,request,1,target))
          ) do

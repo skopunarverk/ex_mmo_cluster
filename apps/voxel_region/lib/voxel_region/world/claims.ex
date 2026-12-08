@@ -30,7 +30,13 @@ defmodule VoxelRegion.World.Claims do
       length(Enum.uniq_by(cells, &Protection.holder(state.protection, &1))) <= 1
 
     if single,
-      do: VoxelRegion.Access.authorize_cells({:character, actor.cid}, state.protection, cells, :character_intent),
+      do:
+        VoxelRegion.Access.authorize_cells(
+          VoxelRegion.Access.character_principal(actor),
+          state.protection,
+          cells,
+          :character_intent
+        ),
       else: {:error, :protected_region}
   end
 
@@ -60,11 +66,24 @@ defmodule VoxelRegion.World.Claims do
         state = %{state | claim_corners: corners}
 
         cond do
-          Protection.area(region) > tool["region_max_area_m2"] -> {:reply, {:error, :region_too_large}, state}
-          length(Protection.held(p, holder)) >= tool["region_max_count"] -> {:reply, {:error, :region_limit}, state}
-          Protection.overlaps?(p, min, max) -> {:reply, {:error, :region_overlap}, state}
-          region_occupied?(state, region, actor.cid) -> {:reply, {:error, :region_occupied}, state}
-          true -> commit_protection(state, state, {:character, actor.cid}, %{{state.seq + 1, 1} => region})
+          Protection.area(region) > tool["region_max_area_m2"] ->
+            {:reply, {:error, :region_too_large}, state}
+
+          length(Protection.held(p, holder)) >= tool["region_max_count"] ->
+            {:reply, {:error, :region_limit}, state}
+
+          (policy_error = check_claim_policy(Map.get(state, :claim_policy), actor, min, max)) !=
+              :ok ->
+            {:reply, policy_error, state}
+
+          Protection.overlaps?(p, min, max) ->
+            {:reply, {:error, :region_overlap}, state}
+
+          region_occupied?(state, region, actor.cid) ->
+            {:reply, {:error, :region_occupied}, state}
+
+          true ->
+            commit_protection(state, state, {:character, actor.cid}, %{{state.seq + 1, 1} => region})
         end
 
       match?({_, %{holder: ^holder}}, Protection.region_at(p, cell)) ->
@@ -74,9 +93,53 @@ defmodule VoxelRegion.World.Claims do
       Protection.holder(p, cell) != nil ->
         {:reply, {:error, :region_overlap}, state}
 
+      (policy_error = check_claim_policy_point(Map.get(state, :claim_policy), actor, cell)) != :ok ->
+        {:reply, policy_error, state}
+
       true ->
         {:reply, {:ok, state.seq}, %{state | claim_corners: Map.put(state.claim_corners, actor.player, cell)}}
     end
+  end
+
+  # 世界级认领准入（F4 浮空岛主城核心禁认领区 + 可选限本公会成员认领；主世界 claim_policy 为 nil 零开销通过）。
+  defp check_claim_policy(nil, _actor, _min, _max), do: :ok
+
+  defp check_claim_policy(policy, actor, {x0, z0}, {x1, z1}) when is_map(policy) do
+    req_guild = Map.get(policy, :required_guild_id)
+    forbid_r = Map.get(policy, :forbidden_radius_m, 0)
+
+    cond do
+      is_integer(req_guild) and req_guild > 0 and Map.get(actor, :guild_id) != req_guild ->
+        {:error, :guild_membership_required}
+
+      is_integer(forbid_r) and forbid_r > 0 and rect_intersects_disk?({x0, z0}, {x1, z1}, forbid_r) ->
+        {:error, :claim_forbidden_zone}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp check_claim_policy_point(nil, _actor, _cell), do: :ok
+
+  defp check_claim_policy_point(policy, actor, {x, _y, z}),
+    do: check_claim_policy(policy, actor, {x, z}, {x, z})
+
+  # 闭区间矩形 [x0..x1] × [z0..z1] 与圆心在原点、半径 r 的禁认领圆盘精确相交判定。
+  defp rect_intersects_disk?({x0, z0}, {x1, z1}, r) do
+    nx = cond do
+      x1 < 0 -> x1
+      x0 > 0 -> x0
+      true -> 0
+    end
+
+    nz = cond do
+      z1 < 0 -> z1
+      z0 > 0 -> z0
+      true -> 0
+    end
+
+    nx * nx + nz * nz <= r * r
   end
 
   # 矩形内有别的角色花材料放下的格或他人建造的 Prefab 实例时不能认领；作者格与天然地形不算占用。

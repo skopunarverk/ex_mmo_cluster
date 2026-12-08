@@ -376,7 +376,7 @@ defmodule VoxelRegion.World do
 
   @doc """
   全局系统作者入口：一笔事务写入受保护区域 `[%{holder, min: {x, z}, max: {x, z}}]`（闭区间宏格，y 不限），
-  holder 为 `:reserved` 或 `{:character, cid}`；与既有区域或彼此重叠时整体拒绝。不经 Gate 暴露。
+  holder 为 `:reserved`、`{:character, cid}` 或 `{:guild, org_id}`；与既有区域或彼此重叠时整体拒绝。不经 Gate 暴露。
   """
   def author_regions(server, regions) do
     if valid_author_regions?(regions),
@@ -388,7 +388,9 @@ defmodule VoxelRegion.World do
     Enum.all?(regions, fn
       %{holder: holder, min: {min_x, min_z}, max: {max_x, max_z}}
       when is_integer(min_x) and is_integer(min_z) and is_integer(max_x) and is_integer(max_z) ->
-        (holder == :reserved or match?({:character, cid} when is_integer(cid) and cid > 0, holder)) and
+        (holder == :reserved or
+           match?({:character, cid} when is_integer(cid) and cid > 0, holder) or
+           match?({:guild, org_id} when is_integer(org_id) and org_id > 0, holder)) and
           min_x <= max_x and min_z <= max_z
 
       _ ->
@@ -569,6 +571,19 @@ defmodule VoxelRegion.World do
   @doc "全局系统功能：角色的信标目录（全部信标，各带是否已调谐），供 Gate 下发 0x87。"
   def beacon_directory(server \\ @name, cid),
     do: VoxelRegion.World.PageLoad.call(server, {:beacon_directory, cid}, 300_000)
+
+  @doc "全局系统功能（F4）：校验本世界源信标完好且在交互距离内，供跨世界信标编排复用。"
+  def beacon_check_source(server \\ @name, actor, beacon_id),
+    do: VoxelRegion.World.PageLoad.call(server, {:beacon_check_source, actor, beacon_id}, 300_000)
+
+  @doc "全局系统功能（F4）：校验本世界目的信标完好及调谐态，供跨世界信标编排复用。"
+  def beacon_check_destination(server \\ @name, cid, beacon_id, opts \\ []),
+    do:
+      VoxelRegion.World.PageLoad.call(
+        server,
+        {:beacon_check_destination, cid, beacon_id, opts},
+        300_000
+      )
 
   @doc "全局系统功能：同一事务位置下的指定角色余额与格占用投影；detail=:micro 增加细化格精确坐标，不读取热/液体模拟状态。"
   def material_snapshot(server, characters, cells, detail \\ :summary)
@@ -1166,6 +1181,8 @@ defmodule VoxelRegion.World do
           macro_owner_cells: %{},
           # 受保护区域（全局系统）：唯一真值，随日志/检查点持久化；物理边界与意图许可都只读它。
           protection: Protection.new(),
+          # 可选世界级认领准入策略（F4 浮空岛主城禁认领半径 / 限公会成员认领；主世界默认 nil 不限制）。
+          claim_policy: Keyword.get(opts, :claim_policy),
           # 传送信标（全局系统）：信标记录与角色调谐，随日志/检查点持久化（World.Beacons）。
           beacons: %{},
           beacon_attunements: %{},
@@ -2140,6 +2157,16 @@ defmodule VoxelRegion.World do
   defp call({:beacon_directory, cid}, _, state),
     do: {:reply, VoxelRegion.World.Beacons.directory(state, cid), state}
 
+  defp call({:beacon_check_source, actor, beacon_id}, _, state) do
+    {result, state} = VoxelRegion.World.Beacons.check_source(state, actor, beacon_id)
+    {:reply, result, state}
+  end
+
+  defp call({:beacon_check_destination, cid, beacon_id, opts}, _, state) do
+    {result, state} = VoxelRegion.World.Beacons.check_destination(state, cid, beacon_id, opts)
+    {:reply, result, state}
+  end
+
   defp call({:liquid_fill, cid, key, material, seed, level_y, max_cells} = message, from, state) do
     case Map.fetch(state.material_supplies, {cid, {:liquid_fill, key}}) do
       {:ok, receipt} ->
@@ -2294,7 +2321,7 @@ defmodule VoxelRegion.World do
         true ->
           {:reply, reply, next} =
             case Access.authorize_cells(
-                   {:character, actor.cid},
+                   Access.character_principal(actor),
                    state.protection,
                    Prefabs.prefab_intent_cells(state, kind, request, geometry),
                    :character_intent
@@ -2766,7 +2793,7 @@ defmodule VoxelRegion.World do
           # 受保护区域许可（先于玩法原因报出）：认领工具自身的规则在其适配里裁决；信标调谐不改世界，不受区域限制。
           tool["action"] not in ["protection.claim", "beacon.use"] and
               Access.authorize_cells(
-                {:character, actor.cid},
+                Access.character_principal(actor),
                 state.protection,
                 Claims.target_cells(state, target),
                 :character_intent

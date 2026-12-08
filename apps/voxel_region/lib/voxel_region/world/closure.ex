@@ -33,6 +33,8 @@ defmodule VoxelRegion.World.Closure do
       {:parcel_export, 2},
       {:parcel_install, 5},
       {:beacon_install, 3},
+      {:beacon_check_source, 3},
+      {:beacon_check_destination, 4},
       {:clear_airway, 5},
       {:liquid_fill, 7},
       {:production_intent, 3},
@@ -288,6 +290,9 @@ defmodule VoxelRegion.World.Closure do
     do: box_macros({shift(lo, delta), shift(hi, delta)})
 
   defp seeds(state, {:beacon_install, _key, %{core: core}}), do: micro(state, [core])
+
+  defp seeds(state, {:beacon_check_source, _actor, id}), do: beacons(state, [id])
+  defp seeds(state, {:beacon_check_destination, _cid, id, _opts}), do: beacons(state, [id])
 
   defp seeds(state, {:clear_airway, key, island, step, opts}),
     do: VoxelRegion.World.AirwayClearance.closure_seeds(state, key, island, step, opts)

@@ -162,6 +162,8 @@ defmodule VoxelRegion.Access do
     protected_cells: :read,
     material_catalog: :read,
     beacon_directory: :read,
+    beacon_check_source: :read,
+    beacon_check_destination: :read,
     prefab_catalog: :read,
     published_prefab_metadata: :read,
     instance_cells: :read,
@@ -237,6 +239,17 @@ defmodule VoxelRegion.Access do
       {:ok, _action} -> :ok
     end
   end
+
+  @doc """
+  从角色上下文 map 构造受保护区主体：携带正整数 `guild_id` 时返回 `{:character, cid, guild_id}`，
+  否则退回 `{:character, cid}`，供 World 与各玩法适配层统一复用（DRY）。
+  """
+  @spec character_principal(%{required(:cid) => integer(), optional(:guild_id) => integer() | nil}) ::
+          principal()
+  def character_principal(%{cid: cid, guild_id: gid}) when is_integer(gid) and gid > 0,
+    do: {:character, cid, gid}
+
+  def character_principal(%{cid: cid}), do: {:character, cid}
 
   @doc """
   主体能否改这些宏格（保护区）。运维与系统不受保护区约束；角色与创世 NPC 只能改野外和自己持有的区域。

@@ -348,7 +348,7 @@ defmodule VoxelRegion.World.Tools do
             destroy_target(
               before,
               %{state | damage: Map.put(state.damage, Damage.key(target), target)},
-              {:character, actor.cid},
+              VoxelRegion.Access.character_principal(actor),
               target,
               settlement
               |> Map.put(:recovery_cid, actor.cid)
@@ -373,7 +373,7 @@ defmodule VoxelRegion.World.Tools do
               |> Map.merge(Observation.operation_metadata(before, actor, request, 0, target))
               |> VoxelRegion.World.Interactions.settle(state)
 
-            case Log.append_log(before, state, txn, {:character, actor.cid}) do
+            case Log.append_log(before, state, txn, VoxelRegion.Access.character_principal(actor)) do
               :ok ->
                 state = Log.remember_entry(state, txn)
                 Observation.fanout(state, txn)
@@ -412,7 +412,7 @@ defmodule VoxelRegion.World.Tools do
       next = %{state | seq: state.seq + 1, damage: Map.put(state.damage, Damage.key(row), row)}
       txn = %{seq: next.seq, entries: [], coarse: [], property_states: [row], epochs: %{}}
 
-      case Log.append_log(before, next, txn, {:character, actor.cid}) do
+      case Log.append_log(before, next, txn, VoxelRegion.Access.character_principal(actor)) do
         :ok ->
           next = Log.remember_entry(next, txn)
           Observation.fanout(next, txn)
@@ -525,7 +525,7 @@ defmodule VoxelRegion.World.Tools do
         commit_combustion(
           before,
           %{state | thermal: thermal},
-          {:character, actor.cid},
+          VoxelRegion.Access.character_principal(actor),
           row,
           settlement
         )
@@ -595,7 +595,7 @@ defmodule VoxelRegion.World.Tools do
     destroy_target(
       before,
       state,
-      {:character, actor.cid},
+      VoxelRegion.Access.character_principal(actor),
       target,
       settlement
       |> Map.put(:recovery_cid, actor.cid)
@@ -645,7 +645,7 @@ defmodule VoxelRegion.World.Tools do
       case Prefabs.prefab_reply(
              damaged,
              Prefabs.clear_subtree(state, ids, cells),
-             {:character, actor.cid},
+             VoxelRegion.Access.character_principal(actor),
              cells,
              settlement
            ) do

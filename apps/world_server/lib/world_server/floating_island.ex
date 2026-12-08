@@ -71,6 +71,113 @@ defmodule WorldServer.FloatingIsland do
   def unsubscribe(server, pid \\ self()) when is_pid(pid),
     do: GenServer.call(server, {:unsubscribe, pid})
 
+  @doc """
+  合并主世界与本浮空岛世界的传送信标目录（F4），每条记录附带 `world_id` 与按实时锚点换算的
+  主世界统一坐标 `world_core_m`（不阻塞协调器进程）。
+  """
+  @spec beacon_directory(GenServer.server(), integer()) :: [map()]
+  def beacon_directory(server, cid) when is_integer(cid) do
+    %{island: island, active_anchor: anchor, main_world: main_w, island_world: island_w} =
+      GenServer.call(server, :routing_info)
+
+    main_entries =
+      main_w
+      |> VoxelRegion.World.beacon_directory(cid)
+      |> Enum.map(fn entry ->
+        Map.merge(entry, %{world_id: "main", world_core_m: entry.core})
+      end)
+
+    island_entries =
+      if island_w != nil do
+        island_w
+        |> VoxelRegion.World.beacon_directory(cid)
+        |> Enum.map(fn entry ->
+          {:ok, world_core} =
+            FloatingIsland.resolve_world_position(island.id, entry.core, island.id, anchor)
+
+          Map.merge(entry, %{world_id: island.id, world_core_m: world_core})
+        end)
+      else
+        []
+      end
+
+    Enum.sort_by(main_entries ++ island_entries, &{&1.world_id, &1.id})
+  end
+
+  @doc """
+  跨世界传送信标出发校验（F4）：在源世界核对源信标完好且可达、在目的世界核对目的信标完好且已调谐，
+  并按协调器当前实时 `active_anchor` 计算三维欧氏距离与读条秒数。
+  """
+  @spec prepare_cross_world_beacon(
+          GenServer.server(),
+          %{cid: integer(), position: FloatingIsland.vec3f()},
+          %{from_world: String.t(), from: String.t(), to_world: String.t(), to: String.t()}
+        ) :: {:ok, %{windup_s: float(), distance_m: float(), anchor: FloatingIsland.vec3i()}} | {:error, term()}
+  def prepare_cross_world_beacon(
+        server,
+        actor,
+        %{from_world: from_w, from: from_id, to_world: to_w, to: to_id}
+      ) do
+    info = GenServer.call(server, :routing_info)
+
+    with :ok <- if(from_w == to_w and from_id == to_id, do: {:error, :same_beacon}, else: :ok),
+         {:ok, src_pid} <- resolve_world_ref(info, from_w),
+         {:ok, dst_pid} <- resolve_world_ref(info, to_w),
+         {:ok, source} <- VoxelRegion.World.beacon_check_source(src_pid, actor, from_id),
+         {:ok, dest} <-
+           VoxelRegion.World.beacon_check_destination(dst_pid, actor.cid, to_id, check_attuned: true),
+         {:ok, dist_m} <-
+           FloatingIsland.cross_world_distance_m(
+             from_w,
+             source.core_m,
+             to_w,
+             dest.core_m,
+             info.island.id,
+             info.active_anchor
+           ) do
+      windup_s = source.windup_base_s + source.windup_per_km_s * (dist_m / 1000.0)
+      {:ok, %{windup_s: windup_s, distance_m: dist_m, anchor: info.active_anchor}}
+    else
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc "跨世界传送信标读条结束提交（F4）：复核目的信标仍完好，返回目的世界、落点探针与实时锚点。"
+  @spec commit_cross_world_beacon(
+          GenServer.server(),
+          %{cid: integer()},
+          %{to_world: String.t(), to: String.t()}
+        ) :: {:ok, %{world_id: String.t(), landing: FloatingIsland.vec3f(), anchor: FloatingIsland.vec3i()}} | {:error, term()}
+  def commit_cross_world_beacon(server, actor, %{to_world: to_w, to: to_id}) do
+    info = GenServer.call(server, :routing_info)
+
+    with {:ok, dst_pid} <- resolve_world_ref(info, to_w),
+         {:ok, %{landing: landing}} <-
+           VoxelRegion.World.beacon_check_destination(dst_pid, actor.cid, to_id, check_attuned: false) do
+      {:ok, %{world_id: to_w, landing: landing, anchor: info.active_anchor}}
+    end
+  end
+
+  @doc "按当前实时锚点裁决角色是否应发生岛缘坠落/跨桥切域（F4 / F6）。"
+  @spec evaluate_transition(
+          GenServer.server(),
+          String.t(),
+          FloatingIsland.vec3f(),
+          FloatingIsland.vec3f(),
+          keyword()
+        ) :: :stay | {:transfer, map()}
+  def evaluate_transition(server, current_world, pos, vel, opts \\ []) do
+    %{island: island, active_anchor: anchor} = GenServer.call(server, :routing_info)
+    FloatingIsland.domain_transition(current_world, pos, vel, island, anchor, opts)
+  end
+
+  defp resolve_world_ref(%{main_world: main_w}, "main") when main_w != nil, do: {:ok, main_w}
+
+  defp resolve_world_ref(%{island: %{id: id}, island_world: island_w}, id) when island_w != nil,
+    do: {:ok, island_w}
+
+  defp resolve_world_ref(_info, _world_id), do: {:error, :unknown_world}
+
   @impl true
   def init(opts) do
     %FloatingIsland{} = island = Keyword.fetch!(opts, :island)
@@ -103,6 +210,16 @@ defmodule WorldServer.FloatingIsland do
   @impl true
   def handle_call(:current_state, _from, state) do
     {:reply, build_snapshot(state), state}
+  end
+
+  def handle_call(:routing_info, _from, state) do
+    {:reply,
+     %{
+       island: state.island,
+       active_anchor: state.active_anchor,
+       main_world: state.main_world,
+       island_world: state.island_world
+     }, state}
   end
 
   def handle_call(:sync_now, _from, state) do

@@ -184,7 +184,7 @@ defmodule VoxelRegion.World.Prefabs do
 
   def prefab_settle(before, state, cells, actor, _settlement) do
     case prefab_reach(state, actor, cells) do
-      :ok -> prefab_reply(before, state, {:character, actor.cid}, cells, %{prefab_actor: actor})
+      :ok -> prefab_reply(before, state, VoxelRegion.Access.character_principal(actor), cells, %{prefab_actor: actor})
       {:error, reason} -> {:reply, {:error, reason}, before}
     end
   end

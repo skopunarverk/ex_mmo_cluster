@@ -101,28 +101,56 @@ defmodule VoxelRegion.World.Beacons do
     |> Enum.map(&%{id: &1.id, name: &1.name, core: core_m(&1), landing: &1.landing, attuned: attuned?(state, cid, &1.id)})
   end
 
-  @doc "出发开始：源在可达距离内且完好、目的已调谐且完好；返回 `{{:ok, windup_s} | {:error, reason}, state}`。"
-  def prepare(state, actor, %{from: from, to: to}) do
+  @doc "校验源信标完好且在角色交互距离内，返回 `{:ok, %{id, core_m, windup_base_s, windup_per_km_s}}` 供单域与跨世界传送复用（DRY）。"
+  def check_source(state, actor, id) do
     tool = tool(state)
 
-    with {:ok, source, state} <- intact(state, from),
-         {:ok, dest, state} <- intact(state, to),
-         true <- from != to || {:error, :same_beacon},
-         true <- attuned?(state, actor.cid, to) || {:error, :not_attuned},
+    with {:ok, source, state} <- intact(state, id),
          true <- distance(actor.position, core_m(source)) <= tool["reach_m"] || {:error, :too_far} do
-      km = distance(core_m(source), core_m(dest)) / 1000
-      {{:ok, tool["windup_base_s"] + tool["windup_per_km_s"] * km}, state}
+      {{:ok,
+        %{
+          id: source.id,
+          core_m: core_m(source),
+          windup_base_s: tool["windup_base_s"],
+          windup_per_km_s: tool["windup_per_km_s"]
+        }}, state}
     else
       {:error, reason, state} -> {{:error, reason}, state}
       {:error, reason} -> {{:error, reason}, state}
     end
   end
 
-  @doc "读条结束：目的仍完好即放行，返回落点探针。"
-  def commit_travel(state, _actor, %{to: to}) do
-    case intact(state, to) do
-      {:ok, dest, state} -> {{:ok, dest.landing}, state}
+  @doc "校验目的信标完好（以及可选的已调谐检查），返回 `{:ok, %{id, core_m, landing}}`。"
+  def check_destination(state, cid, id, opts \\ []) do
+    check_attuned? = Keyword.get(opts, :check_attuned, true)
+
+    with {:ok, dest, state} <- intact(state, id),
+         true <- not check_attuned? or attuned?(state, cid, id) || {:error, :not_attuned} do
+      {{:ok, %{id: dest.id, core_m: core_m(dest), landing: dest.landing}}, state}
+    else
       {:error, reason, state} -> {{:error, reason}, state}
+      {:error, reason} -> {{:error, reason}, state}
+    end
+  end
+
+  @doc "出发开始：源在可达距离内且完好、目的已调谐且完好；返回 `{{:ok, windup_s} | {:error, reason}, state}`。"
+  def prepare(state, actor, %{from: from, to: to}) do
+    with {{:ok, source}, state} <- check_source(state, actor, from),
+         {{:ok, dest}, state} <- check_destination(state, actor.cid, to, check_attuned: true),
+         true <- from != to || {:error, :same_beacon} do
+      km = distance(source.core_m, dest.core_m) / 1000
+      {{:ok, source.windup_base_s + source.windup_per_km_s * km}, state}
+    else
+      {{:error, reason}, state} -> {{:error, reason}, state}
+      {:error, reason} -> {{:error, reason}, state}
+    end
+  end
+
+  @doc "读条结束：目的仍完好即放行，返回落点探针。"
+  def commit_travel(state, actor, %{to: to}) do
+    case check_destination(state, actor.cid, to, check_attuned: false) do
+      {{:ok, %{landing: landing}}, state} -> {{:ok, landing}, state}
+      {{:error, reason}, state} -> {{:error, reason}, state}
     end
   end
 
