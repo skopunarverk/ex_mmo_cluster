@@ -173,6 +173,54 @@ defmodule VoxelRegion.SekaiAtlas do
     )
   end
 
+  @doc """
+  将 Sekai 仓库 `export_vxatlas` 导出的原始平面目录（`export_meta.json` + `tiles/t_<tx>_<tz>.vxatraw`）
+  压缩并打包为 `8×8` `.vxatlas` 分片图集目录（SSOT 归本模块，不让 Sekai 复制压缩与容器代码）。
+  """
+  @spec pack_raw_export(String.t(), String.t(), keyword()) :: {:ok, t()}
+  def pack_raw_export(raw_dir, out_dir, opts \\ []) do
+    meta = raw_dir |> Path.join("export_meta.json") |> File.read!() |> Jason.decode!()
+    "voxim-sekai-raw-export-v1" = Map.fetch!(meta, "schema")
+    tile_size_m = Map.fetch!(meta, "tile_size_m")
+    grid_step_m = Map.fetch!(meta, "grid_step_m")
+    side = Map.fetch!(meta, "samples_per_side")
+    true = side == div(tile_size_m, grid_step_m) + 1
+    sea_level_m = Map.fetch!(meta, "sea_level_m")
+    atlas_id = Map.fetch!(meta, "atlas_id")
+    [tx_min, tz_min, tx_max, tz_max] = Map.fetch!(meta, "tile_grid")
+    compression_level = Keyword.get(opts, :compression_level, 6)
+    concurrency = Keyword.get(opts, :concurrency, System.schedulers_online())
+    tiles_dir = Path.join(raw_dir, "tiles")
+
+    coords = for tz <- tz_min..tz_max, tx <- tx_min..tx_max, do: {tx, tz}
+
+    tiles =
+      coords
+      |> Task.async_stream(
+        fn {tx, tz} ->
+          raw = tiles_dir |> Path.join("t_#{tx}_#{tz}.vxatraw") |> File.read!()
+
+          vxat =
+            encode_tile({tx, tz}, grid_step_m, side, raw, compression_level: compression_level)
+
+          {{tx, tz}, vxat}
+        end,
+        max_concurrency: concurrency,
+        ordered: false,
+        timeout: :infinity
+      )
+      |> Enum.map(fn {:ok, item} -> item end)
+
+    write_tiles(out_dir, tiles,
+      atlas_id: atlas_id,
+      tile_size_m: tile_size_m,
+      grid_step_m: grid_step_m,
+      sea_level_m: sea_level_m,
+      tile_grid: {tx_min, tz_min, tx_max, tz_max},
+      ram_limit_bytes: Keyword.get(opts, :ram_limit_bytes)
+    )
+  end
+
   @doc "将已编码的 `{{tx, tz}, vxat_binary}` 集合按 `8×8` 分片写入目录并生成 `manifest.json`。"
   @spec write_tiles(String.t(), [{{integer(), integer()}, binary()}], keyword()) :: {:ok, t()}
   def write_tiles(dir, encoded_tiles, opts) do

@@ -246,4 +246,56 @@ defmodule VoxelRegion.StorageS5SekaiAtlasSynthTest do
     assert [ground_m, 0, 20, 21] = probes
     assert ground_m != 0
   end
+
+  test "SekaiAtlas.pack_raw_export/3 打包 export_vxatlas 原始目录并校验往返无损" do
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "sekai_pack_raw_test_#{System.unique_integer([:positive])}"
+      )
+
+    on_exit(fn -> File.rm_rf(dir) end)
+    raw_dir = Path.join(dir, "raw_export")
+    tiles_dir = Path.join(raw_dir, "tiles")
+    out_dir = Path.join(dir, "packed_atlas")
+    File.mkdir_p!(tiles_dir)
+
+    side = 17
+    n = side * side
+    tile_size_m = 128
+    grid_step_m = 8
+
+    # 构造 1 块 17x17 原始平面瓦片（精确 10 B/采样点）
+    h_bin = for i <- 0..(n - 1), into: <<>>, do: <<1024 + rem(i, 16)::16-little-signed>>
+    w_bin = :binary.copy(<<SekaiAtlas.no_water_q4()::16-little-signed>>, n)
+    b_bin = :binary.copy(<<7>>, n)
+    r_bin = :binary.copy(<<11>>, n)
+    f_bin = :binary.copy(<<180>>, n)
+    m_bin = :binary.copy(<<160>>, n)
+    t_bin = :binary.copy(<<14::8-signed>>, n)
+    fl_bin = :binary.copy(<<0>>, n)
+
+    raw =
+      <<h_bin::binary, w_bin::binary, b_bin::binary, r_bin::binary, f_bin::binary, m_bin::binary,
+        t_bin::binary, fl_bin::binary>>
+
+    File.write!(Path.join(tiles_dir, "t_0_0.vxatraw"), raw)
+
+    meta = %{
+      "schema" => "voxim-sekai-raw-export-v1",
+      "atlas_id" => "sekai-raw-test",
+      "tile_size_m" => tile_size_m,
+      "grid_step_m" => grid_step_m,
+      "samples_per_side" => side,
+      "sea_level_m" => 64,
+      "tile_grid" => [0, 0, 0, 0]
+    }
+
+    File.write!(Path.join(raw_dir, "export_meta.json"), Jason.encode!(meta))
+
+    {:ok, atlas} = SekaiAtlas.pack_raw_export(raw_dir, out_dir, compression_level: 3)
+    assert atlas.atlas_id == "sekai-raw-test"
+    assert {:ok, loaded_raw} = SekaiAtlas.fetch_tile(atlas, {0, 0})
+    assert loaded_raw == raw
+  end
 end

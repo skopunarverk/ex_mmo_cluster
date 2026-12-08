@@ -301,3 +301,23 @@ $$\text{Truth}(p) = \text{DynamicPG}(p) \;\triangleright\; \text{OverrideParcel}
     - 全 umbrella `mix compile --warnings-as-errors` 零警告；
     - `storage_s6_parcel_and_archive_test.exs` + `parcel_world_test.exs`：**10/10 通过**（覆盖真实双 `World` 导出 → `.vxparcel` → 安装 → 冷重启、32×32×32 压缩比、真实 PG 16 冷页归档/并发写保护/回迁/损坏拒绝）；
     - `data_service/test/data_service/voxel/`：**5/5 通过**；`mix format --check-formatted` 与 `.github/test_test_scope.py`（11/11）全部通过。
+- **2026-12-08（青岚 `L_Qinglan` S1–S4 隔离实跑与 S2 Real-RHI 视觉门禁通过）**：在独立端口（HTTP `24940` / QUIC `24943`）、独立 PG 库（`voxim_storage_s2_test`）与独立目录（`/tmp/storage-s2-qinglan`，不触碰任何既有内测库或进程）跑通 S1–S4 端到端闭环：
+  - **部署注记（S2 版本隔离实证）**：原青岚 `worldgen-manifest.json` 钉住的旧 `content_version.identity`（`3b7fb6f35a422623`）被 `GeneratedStore.open/1` 显式拒绝启动，证实 S2 新内核绝不静默混用旧格式缓存；在隔离副本去掉旧 pin 后导出新版本 `4e3884197a1eb247`。
+  - **S1–S4 实测指标（真实 16 km 青岚）**：
+    - 服务端强制预烘基线（`VOXEL_REGION_BAKE_MIN_LEVEL=3`）：`col_bounds.vxb` **344 KB** + `shards/`（24 个 `L3–L5` `.vxshard`）**151 MB** = **151.3 MB / 25 文件**（对比优化前 `3.05 GB / 90,311 文件`，体积缩小 **20.7×**、文件数缩小 **3,612×**），重启就绪检查仅 **263 ms**；
+    - 玩家登录加载全 `L0–L5` 后，服务端按需合成的 `L0/L1/L2` 磁盘缓存仅占 **`544 KB + 2.4 MB + 3.1 MB = 6.0 MB`**（全服务端总基线盘占用 **157.4 MB**）；
+    - 客户端 S4 远景包：`L4.vxpack`（1,024 regions / **12.3 MB**）+ `L5.vxpack`（192 regions / **2.57 MB**）= **14.9 MB** 全本地命中，冷登录全 `L0–L5` 网络传输 **9.13 MB**，热登录复用 404 个本地缓存（`9.0 MB`，启动 `TrimCache` 耗时 **5.3 ms**）网络仅传 **0.12 MB**；
+    - 全链零错误：`Actual Voxel/Net Error count: 0`、`errors=0 / missing=0 / rejected=0 / holes=0 / dup=0`，`L0–L5` 全部 100% resident & presentable，场景稳定呈现 **913,867** 个 Nanite 实例（`GT = 3.82 ms`）。
+  - **Real-RHI 视觉读图验收（D3D12 SM6，`1440×900`，经 `-PrefabApiPort=24999` `/view` + `/capture` 无 UI 截帧并实际读图确认）**：
+    - 抓拍并检查 3 组全景帧（存本地 gitignored `Voxim/Captures/StorageS2/`：`01_north_horizon_l0_l5.png`、`02_east_mountains_l1_l5.png`、`03_southwest_coast_ridge.png`），覆盖北向盆地远山、东向山脊墙与西南海岸地平线；
+    - 实看结果：`L0` 近景雪阶、`L1–L3`（`2×2` skin）中景山坡/秋色林带与 `L4–L5`（`1×1 FaceOnly` skin）远山轮廓与海平线连续无破洞、无黑块、无 z-fighting 与远景穿帮；注记：按当前世界钟抓拍于冬季暮色（`month=12`），若合入前需补充正午强光对照，可在隔离服设 `VOXIM_TEST_WORLD_CLOCK_OFFSET_S` 复拍。
+- **2026-12-08（真实 `sekai` → `.vxatlas` 导出器与 `SekaiStore` / `VoxelRegion.World` 端到端联调通过）**：
+  - **正交职责分工（零重复容器代码、零新依赖）**：
+    - 在隔离 `sekai` 工作树（分支 `feat/vxatlas-exporter`）新增零新 Cargo 依赖的 [`src/bin/export_vxatlas.rs`](../../../../sekai/src/bin/export_vxatlas.rs)，复用 `AtlasTerrainGenerator` 与 Snyder (1987) 球心投影 `gnomonic_inverse/forward` 将真实行星锚点周围陆地/海洋/湖泊/河道/Whittaker–Ricklefs 群落/气候/岩带导出为角点对齐原始平面瓦片（`tiles/t_<tx>_<tz>.vxatraw` + `export_meta.json`）；
+    - 在 `ex_mmo_cluster` 新增 `VoxelRegion.SekaiAtlas.pack_raw_export/3` 与 CLI [`apps/voxel_region/bench/pack_sekai_atlas.exs`](../../../apps/voxel_region/bench/pack_sekai_atlas.exs)，由服务端作为唯一事实源完成 OTP 29 `:zstd` 压缩、SHA-256 校验与 `8×8` `.vxatlas` 分片打包。
+  - **真实 16 km × 16 km Sekai Standard 大陆切片端到端实测（`seed=1337`，锚点 `(-37.876°, -69.636°)`，`h_scale=8, v_scale=0.25`）**：
+    - `export_vxatlas`：`gen = 3.00 s`、`export = 0.79 s`，产出 `256` 块 `129×129` 瓦片（`4,260,096` 采样点，含 325 万陆地 / 101 万海洋 / 6,201 河道，高程 `-124.3 m ~ +786.4 m`）；
+    - `SekaiAtlas.pack_raw_export/3`：**`40.63 MiB → 3.20 MiB`（`12.69×` 压缩，仅 4 个 `.vxatlas` 分片，耗时 `3.2–4.1 s`）**——按面积外推 `64 km` 仅 `~51 MiB`、`256 km` 仅 `~820 MiB`，比设计预算再低 3 倍；
+    - `SekaiAtlas` 有界 ETS RAM LRU（4 MiB 严苛上限扫完全部 256 块瓦片）：`peak_ram = 3.97 MiB <= 4.0 MiB`（`live_tiles = 24, evictions = 232`）；
+    - `SekaiStore` + 真实 `VoxelRegion.World` 进程：2 km 活跃窗 S3 烘焙 25.2 s；真实地表 `L0 {0, 4, 0}`（`12.2 KB`）冷合成 **`90.7 ms`**、LRU 热命中 **`2.05 ms`**（逐字节一致）；跨瓦片缝 `x = -1..1, z = 0` 查询 `%{-1 => {279, 1}, 0 => {279, 1}, 1 => {279, 1}}`，`|Δy| = 0 m` 严格零接缝。
+  - **验证**：`sekai` `cargo test --bin export_vxatlas` **2/2 通过**（零警告）；`ex_mmo_cluster` `mix format --check-formatted`、`mix compile --warnings-as-errors`、`storage_s5_sekai_atlas_synth_test.exs` **4/4 通过**、`.github/test_test_scope.py` **11/11 通过**。
