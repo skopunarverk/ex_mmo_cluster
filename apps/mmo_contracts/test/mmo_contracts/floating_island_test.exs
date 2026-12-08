@@ -12,14 +12,14 @@ defmodule MmoContracts.FloatingIslandTest do
   @day_real_us 4_200 * 1_000_000
 
   describe "信任边界校验与默认 Galaxia 尺度" do
-    test "galaxia_default 符合 5 km 群岛跨度、1600 m 离地、16 m 对齐口径" do
+    test "galaxia_default 符合 5 km 群岛跨度、3008 m (~3 km) 离地、16 m 对齐口径" do
       assert {:ok, island} = FloatingIsland.galaxia_default()
       assert island.id == "galaxia"
       assert island.alignment_m == 16
       assert island.envelope.shape == :cylinder
       assert island.envelope.radius_m == 2_500
       assert island.envelope.min_y == -640
-      assert [{0, 1_600, 0}] = island.waypoints
+      assert [{0, 3_008, 0}] = island.waypoints
       assert FloatingIsland.aligned?(hd(island.waypoints), 16)
     end
 
