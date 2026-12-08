@@ -197,3 +197,22 @@ flowchart TB
 2. `galaxia_cap_2_aerial_capital.png`（`Voxel.R5.View -260 3260 -360 -28 54`，`IslandInst=1,002,009`，`Ready=1`）：首都俯瞰全景，L2/L3 远景下大教堂轮廓坚挺完整，帕尔明弧形城墙、12 坊区、王城内堡、礼仪大道与卫星浮空岛及 3 km 云海层次清晰；
 3. `galaxia_cap_3_cathedral_plaza_stand.png`（`Voxel.R5.Stand 0 3036 -86 30 90`，`LocalViewer=(-1,25,-89)`，`Grounded=1`，`IslandColBoxes=72`，`IslandInst=1,485,638`，`Ready=1`）：真实物理重力稳落于教堂圣坛大理石广场并仰望大教堂正立面与微体素玫瑰星徽；
 4. `galaxia_cap_4_refined_cliff_vista.png`（`Voxel.R5.View -1650 3050 -1450 -10 38`，`Ready=1`）：精修后的白石灰岩崖冠、分层暖色岩带、平滑倒锥山根、绿意卫星群岛与脚下云海大陆。
+
+### 7.4 V2 立体山城地形、方格街道规划与城外生态升级（已实机验收）
+
+针对 V1 存在的「城内草皮空洞缺街道层级、地形偏平、城外材质单调」三项短板，完成全链路 V2 升级：
+
+- **立体山城三级台地 + 环抱高山群峰（`island.rs`）**：
+  - 城内形成三级显著高差：外城基准 `Y = 20 m` → 中央大教堂双层石砌扶壁圣台 `Y = 30 m`（`+10 m`，四向双段大理石阶梯与翠绿花台裙带，尖塔顶达局部 `Y = 166 m` / 世界 `3174 m`）→ 西北/北侧「王城内堡」独立岩石高丘 `Y = 34 m`（`+14 m` 悬崖石堡 + 皇家大阶梯坡道）；
+  - 主岛北/东北/西北/东侧环抱隆起 `Y = 65..125 m` 雪冠高山岩脊与柔化阶地悬崖，大幅下调露岩坡度阈值（`max_diff >= 3..6` 依次裸露青苔岩/碎石/暖砂岩/石灰岩/花岗岩，峰顶 `Y >= 92 m` 覆雪），外圈卫星浮岛同样升级为非对称山峰地形；
+  - Rust `cargo test` 9/9 通过（新增王城高丘 `Y=34m` 与北侧主峰 `Y>=75m` 断言），Elixir `floating_island_f2_f3_test.exs` 4/4 通过。
+- **帕尔明「方格礼制城」街道网、石城铺装与城外生态（`generate_galaxia_capital.py`、`island_height.py`）**：
+  - 城墙内 100% 铺装分区石材地坪（内环暖白石灰岩、东坊暖砂岩/鹅卵石、西坊青灰地砖），彻底消除建筑间草皮空洞；
+  - 补齐 8–17 m 全 LOD 锐利三级街网（南北/东西十字仪典御道、内外双环大道、52 m 模数正交方格次街与宽化 Sekai 城门干道）、五大主题石砖广场（含御前大集市与南门迎宾广场）、七座石沿翠绿公园，以及沿街围合落位的欧式街区建筑群；
+  - 基于与 Rust 逐位一致的 `island_height.py`，在城外铺设 5 条蜿蜒石砌官道与悬崖哨塔、4 片有机曲边金色麦田与风车庄园、及 1,744 棵高山松/云杉/橡/白桦/秋枫林木（总计 `1,100,096` 宏体素、`1,019` 成功 Prefab、`seq=1043`）；
+  - 客户端 `VoximEditor` 增量编入 `InitializeFloatingIsland` 默认液体满容修复，实机近景含井水 Prefab 零崩溃。
+- **UE 5.8 V2 四视角实机证据**（`L_VoxelR6Demo`，`galaxia@0,3008,0`，`seq=1043`，`Ready=1`）：
+  - `galaxia_v2_1_aerial_capital.png`（`Voxel.R5.View -280 3280 -380 -28 53`，`IslandInst=759,563`）
+  - `galaxia_v2_2_cathedral_and_street.png`（`Voxel.R5.View -78 3095 -168 3 64`，`IslandInst=955,587`）
+  - `galaxia_v2_3_street_level_stand.png`（`Voxel.R5.Stand 0 3032 -208 18 90`，`LocalViewer=(-1,21,-211)`，`Grounded=1`，`IslandColBoxes=1,020`，`IslandInst=952,725`）
+  - `galaxia_v2_4_mountains_and_citadel.png`（`Voxel.R5.View 380 3220 -240 -20 132`，`IslandInst=851,565`）

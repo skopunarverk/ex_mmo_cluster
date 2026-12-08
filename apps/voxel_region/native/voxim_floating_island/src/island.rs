@@ -60,17 +60,23 @@ const MAIN_RADIUS_RATIO: f64 = 0.46;
 const EDGE_JITTER: f64 = 0.11;
 /// 主城首都台地相对基准面的抬升（米）：保证 `surface_y = 0` 时首都基底稳在 `Y = 20 m`。
 const CITADEL_PLATEAU_BOOST: f64 = 20.0;
-/// 中央大教堂圣台相对首都平面的额外抬升（米）：`Y = 24 m`。
-const CATHEDRAL_ACROPOLIS_BOOST: f64 = 4.0;
+/// 中央大教堂圣台相对首都平面的额外抬升（米）：`Y = 30 m`（+10 m 宏伟双层石砌台基）。
+const CATHEDRAL_ACROPOLIS_BOOST: f64 = 10.0;
+/// 帕尔明「王城内堡」独立岩石山丘相对首都平面的额外抬升（米）：`Y = 34 m`（+14 m 峭壁内堡）。
+const ROYAL_CITADEL_BOOST: f64 = 14.0;
+/// 王城内堡在 Galaxia 主岛上的中心坐标（严格对齐 Sekai 帕尔明 `wall[1]` 内堡核心）。
+const ROYAL_CITADEL_CX: f64 = -93.0;
+const ROYAL_CITADEL_CZ: f64 = 310.0;
 /// 地质层理最大水平波幅（米），与 `uniform_rock_band` 保守留白严格一致。
 const STRATA_WARP_MAX: i32 = 8;
 const SLOPE_STEP: i32 = 4;
 
-// 现行 `voxim_materials.json` / `vxpd.py` 材质 ID（精修后使用真实石灰岩 10 + 砂岩 9 + 青灰岩 11 + 花岗岩 12 + 玄武岩 13）
+// 现行 `voxim_materials.json` / `vxpd.py` 材质 ID（高山雪冠 + 石灰岩 + 砂岩 + 青灰岩 + 花岗岩 + 玄武岩 + 岩苔）
 const MAT_AIR: u16 = 0;
 const MAT_GRASS: u16 = 1;
 const MAT_DRY_GRASS: u16 = 2;
 const MAT_MOSS: u16 = 3;
+const MAT_SNOW: u16 = 4;
 const MAT_GRAVEL: u16 = 6;
 const MAT_SOIL: u16 = 7;
 const MAT_SANDSTONE: u16 = 9;
@@ -78,6 +84,7 @@ const MAT_LIMESTONE: u16 = 10;
 const MAT_STONE: u16 = 11;
 const MAT_GRANITE: u16 = 12;
 const MAT_BASALT: u16 = 13;
+const MAT_ROCK_MOSS: u16 = 72;
 
 /// 卫星浮岛与悬空岩礁的归一化蓝图（全部按 `radius_m` / `max_depth_m` 等比缩放）。
 #[derive(Clone, Copy)]
@@ -218,7 +225,20 @@ impl Column {
     };
 }
 
-/// 采样中央主城巨岛（直径 ~2.3 km，三层阶地台地 + 流畅倒锥山根）。
+/// 柔和地质阶地折弯：让山地缓坡呈现自然台坎层次（类似手绘动画中的山坡阶地），而不破坏平滑性。
+#[inline]
+fn soft_terrace(h: f64, step: f64, strength: f64) -> f64 {
+    if step <= 0.0 || strength <= 0.0 {
+        return h;
+    }
+    let u = h / step;
+    let base = u.floor();
+    let f = u - base;
+    let shaped = base + smooth(smooth(f));
+    h * (1.0 - strength) + shaped * step * strength
+}
+
+/// 采样中央主城巨岛（直径 ~2.3 km，三级立体山城台地 + 环抱高山岩脊 + 流畅倒锥山根）。
 fn sample_main_body(xf: f64, zf: f64, c: &Config) -> Option<(i32, i32)> {
     let main_r = (c.radius_m as f64) * MAIN_RADIUS_RATIO;
     let max_r = main_r * (1.0 + EDGE_JITTER);
@@ -244,44 +264,90 @@ fn sample_main_body(xf: f64, zf: f64, c: &Config) -> Option<(i32, i32)> {
     }
     let rho_clamped = rho.max(0.0);
 
-    // 1. 顶面高程：
-    //    - r <= 0.78 * citadel_r（Galaxia ~437 m）：绝对平缓的首都建城台地（Y = 20 m）；
-    //    - r <= 0.165 * citadel_r（Galaxia ~92 m）：柔和抬升 +4 m 的中央大教堂圣台（Y = 24 m）；
-    //    - citadel_r..main_r：外围阶地丘陵与四向缓坡干道，边缘柔和收崖避免生硬刀切。
+    // 1. 城内三级立体山城台地（仅在完整尺度主岛启用王城高丘，小尺寸测试配置保持简洁）：
+    //    - 首都基准台地（r <= 437 m）：Y = 20 m；
+    //    - 中央大教堂圣台（r <= 92 m，92..116 m 过渡）：Y = 30 m（+10 m 宏伟石基高台）；
+    //    - 东北/北侧王城内堡独立岩丘（(-93, 310), r <= 56 m，56..82 m 过渡）：Y = 34 m（+14 m 峭壁内堡）。
     let citadel_r = (c.citadel_radius_m as f64).min(main_r * 0.85);
     let city_flat_r = citadel_r * 0.78;
     let acropolis_r = (citadel_r * 0.165).max(8.0);
     let acropolis_blend = if citadel_r >= 100.0 {
-        1.0 - smoothstep(acropolis_r, acropolis_r * 1.28, dist)
+        1.0 - smoothstep(acropolis_r, acropolis_r * 1.26, dist)
+    } else {
+        0.0
+    };
+    let royal_hill_blend = if citadel_r >= 200.0 {
+        let rc_dist = ((xf - ROYAL_CITADEL_CX).powi(2) + (zf - ROYAL_CITADEL_CZ).powi(2)).sqrt();
+        1.0 - smoothstep(56.0, 82.0, rc_dist)
     } else {
         0.0
     };
     let outer_blend = if citadel_r > 0.0 {
-        smoothstep(city_flat_r, citadel_r * 1.12, dist)
+        smoothstep(city_flat_r, citadel_r * 1.06, dist)
     } else {
         1.0
     };
-    let rim_falloff = 1.0 - smoothstep(0.78, 1.0, rho_clamped);
+    let rim_falloff = 1.0 - smoothstep(0.80, 1.0, rho_clamped);
 
-    // 四向门户干道（沿 X / Z 轴宽 ~64 m 缓坡通道）减轻外围起伏，便于连接卫星岛天桥。
+    // 2. 城外宏伟环抱山地与四向垭口（彻底打破平面大绿饼！）：
+    //    - 北/东/西北外弧隆起 +45..+110 m 的环抱高山岩脊与阶地悬崖，形成史诗天际线背景；
+    //    - 南向礼仪轴（z < -350, |x| < 120）保持缓降观景阶地，不遮挡大教堂南立面与大陆天桥视野；
+    //    - 四向门户官道沿线留出自然山谷垭口，便于铺设出城石道。
+    let inv_dist = 1.0 / dist.max(1.0);
+    let nx = xf * inv_dist;
+    let nz = zf * inv_dist;
+    // 北/东/西侧环抱山脉弧：南向（nz < -0.55）自然开口，北/东北/西北雄浑抬升
+    let north_arc = smoothstep(-0.35, 0.45, nz);
+    let east_arc = smoothstep(0.15, 0.82, nx) * 0.55;
+    let west_arc = smoothstep(0.25, 0.88, -nx) * 0.35;
+    let mountain_arc = (north_arc * 0.92 + east_arc + west_arc).min(1.15);
+
+    // 南向礼仪大道豁口 + 四向城门官道垭口
+    let south_vista_open = if zf < -320.0 {
+        smoothstep(45.0, 180.0, xf.abs())
+    } else {
+        1.0
+    };
     let axis_dist = xf.abs().min(zf.abs());
-    let causeway_damp = 0.35 + 0.65 * smoothstep(28.0, 96.0, axis_dist);
+    let pass_damp = 0.28 + 0.72 * smoothstep(26.0, 108.0, axis_dist);
 
     let hill_base = fbm2(
         xf,
         zf,
         seed.wrapping_add(101),
-        &[(420.0, 1.0), (180.0, 0.5), (84.0, 0.22)],
+        &[(380.0, 1.0), (165.0, 0.55), (72.0, 0.28)],
     );
-    let ridge = ridged2(xf, zf, seed.wrapping_add(211), &[(320.0, 1.0), (136.0, 0.4)]);
-    let outer_relief =
-        ((hill_base - 0.48) * 1.15 + (ridge - 0.38) * 0.55) * c.top_amplitude * causeway_damp;
+    let ridge_macro = ridged2(
+        xf,
+        zf,
+        seed.wrapping_add(211),
+        &[(440.0, 1.0), (205.0, 0.56), (92.0, 0.26)],
+    );
+    let ridge_fine = ridged2(xf, zf, seed.wrapping_add(317), &[(140.0, 1.0), (62.0, 0.42)]);
 
-    let plateau_y = CITADEL_PLATEAU_BOOST * (1.0 - outer_blend)
+    // 环抱主峰带集中在 rho = 0.52..0.86，内外两端柔和收坡
+    let ring_arch = smoothstep(0.40, 0.62, rho_clamped) * (1.0 - smoothstep(0.76, 0.96, rho_clamped));
+    let alpine_massif = (ridge_macro.powf(1.25) * 0.72 + ridge_fine * 0.28)
+        * (c.top_amplitude * 2.45)
+        * mountain_arc
+        * ring_arch
+        * pass_damp;
+    let highland_hills = ((hill_base - 0.36) * 1.45 + (ridge_fine - 0.35) * 0.75)
+        * (c.top_amplitude * 1.25)
+        * pass_damp
+        * south_vista_open;
+    let raw_outer = (alpine_massif + highland_hills).max(-18.0);
+    let terraced_outer = soft_terrace(raw_outer, 14.0, 0.34);
+
+    let city_base_y = CITADEL_PLATEAU_BOOST * (1.0 - outer_blend)
         + CATHEDRAL_ACROPOLIS_BOOST * acropolis_blend
-        + 8.0 * outer_blend * rim_falloff;
-    let rim_bevel = 14.0 * smoothstep(0.76, 1.0, rho_clamped).powf(1.35);
-    let top_f = (c.surface_y as f64) + plateau_y + outer_relief * outer_blend * rim_falloff - rim_bevel;
+        + ROYAL_CITADEL_BOOST * royal_hill_blend
+        + 16.0 * outer_blend * rim_falloff;
+    let rim_bevel = 16.0 * smoothstep(0.80, 1.0, rho_clamped).powf(1.35);
+    let top_f = (c.surface_y as f64)
+        + city_base_y
+        + terraced_outer * outer_blend * rim_falloff
+        - rim_bevel;
     let top = (top_f + 0.5).floor() as i32;
 
     // 2. 底部倒锥山体：自然收束的圆锥轮廓（无垂直桶壁）+ 低中频粗犷岩脊（彻底消除棋盘噪点）。
@@ -348,23 +414,42 @@ fn sample_satellite_body(
     let rho_clamped = rho.max(0.0);
 
     let base_y = (c.surface_y as f64) + spec.y_offset_ratio * (c.max_depth_m as f64);
-    let rim_falloff = 1.0 - smoothstep(0.72, 1.0, rho_clamped);
-    let relief_scale = if spec.is_spire { 0.42 } else { 0.48 };
+    let rim_falloff = 1.0 - smoothstep(0.76, 1.0, rho_clamped);
     let hill = fbm2(
         dx,
         dz,
         seed.wrapping_add(137),
-        &[((sat_r * 0.72).max(28.0), 1.0), ((sat_r * 0.34).max(14.0), 0.42)],
+        &[((sat_r * 0.62).max(26.0), 1.0), ((sat_r * 0.28).max(12.0), 0.48)],
+    );
+    let crag = ridged2(
+        dx,
+        dz,
+        seed.wrapping_add(269),
+        &[((sat_r * 0.55).max(24.0), 1.0), ((sat_r * 0.24).max(12.0), 0.44)],
     );
     let top_f = if spec.is_spire {
-        // 悬空岩礁：中间微尖、边缘顺滑收尖
-        base_y + (1.0 - rho_clamped).powf(0.85) * (c.top_amplitude * 0.95)
-            + (hill - 0.5) * c.top_amplitude * relief_scale * (1.0 - rho_clamped * 0.6)
+        // 悬空岩礁：险峻尖峰岩柱
+        base_y + (1.0 - rho_clamped).powf(0.78) * (c.top_amplitude * 1.45)
+            + (crag - 0.35) * c.top_amplitude * 0.72 * (1.0 - rho_clamped * 0.5)
     } else {
-        // 卫星浮岛：自然微穹丘陵顶面（打破铁饼平面）+ 柔和斜坡崖缘
-        let dome = (1.0 - rho_clamped * rho_clamped).max(0.0).powf(0.75) * (c.top_amplitude * 0.38);
-        base_y + dome + (hill - 0.5) * c.top_amplitude * relief_scale * rim_falloff
-            - 9.0 * smoothstep(0.72, 1.0, rho_clamped).powf(1.3)
+        // 卫星浮岛：非对称立体山峰 + 阶地草甸（彻底摆脱扁平绿色铁饼）
+        let peak_ang = ((idx as f64) * 1.7 + 0.6).sin() * std::f64::consts::PI;
+        let pk_x = peak_ang.cos() * sat_r * 0.26;
+        let pk_z = peak_ang.sin() * sat_r * 0.26;
+        let pk_rho = (((dx - pk_x).powi(2) + (dz - pk_z).powi(2)).sqrt() / (sat_r * 0.78)).min(1.0);
+        let peak_amp = if idx == 0 {
+            // 南向门户垫脚岛保持略低平缓以便承接主桥
+            c.top_amplitude * 0.52
+        } else {
+            c.top_amplitude * (1.15 + 0.28 * ((idx % 3) as f64))
+        };
+        let peak = (1.0 - pk_rho.powf(1.35)).max(0.0).powf(1.45) * peak_amp;
+        let sculpted = soft_terrace(
+            peak + (crag * 0.62 + (hill - 0.42) * 0.58) * (peak_amp * 0.65),
+            12.0,
+            0.35,
+        );
+        base_y + sculpted * rim_falloff - 10.0 * smoothstep(0.76, 1.0, rho_clamped).powf(1.3)
     };
     let top = (top_f + 0.5).floor() as i32;
 
@@ -433,24 +518,64 @@ fn sample_column(x: i32, z: i32, c: &Config) -> Column {
     let zf = z as f64;
     let seed = c.seed as u32;
     let dist = (xf * xf + zf * zf).sqrt();
-    let in_capital_plateau = dist <= (c.citadel_radius_m as f64) * 0.82;
+    let in_capital_plateau = dist <= (c.citadel_radius_m as f64) * 0.78;
 
-    let steep = max_diff >= 5;
-    let surface_mat = if steep {
-        if near_edge || max_diff >= 8 {
+    // 显著降低露岩坡度阈值，让山脊、台坎与峭壁自然裸露石灰岩/花岗岩/暖砂岩/青苔岩，消除单调大绿饼
+    let steep = max_diff >= 4;
+    let biome = fbm2(xf, zf, seed.wrapping_add(733), &[(155.0, 1.0), (62.0, 0.5), (26.0, 0.25)]);
+    let moisture = fbm2(xf, zf, seed.wrapping_add(859), &[(210.0, 1.0), (88.0, 0.45)]);
+    let high_alpine = top >= c.surface_y + 92;
+    let mid_upland = top >= c.surface_y + 54;
+
+    let surface_mat = if max_diff >= 6 || near_edge {
+        if top >= c.surface_y + 68 {
+            MAT_GRANITE
+        } else {
             MAT_LIMESTONE
+        }
+    } else if max_diff >= 4 {
+        if top >= c.surface_y + 72 {
+            MAT_GRANITE
+        } else if moisture < 0.46 {
+            MAT_SANDSTONE
+        } else {
+            MAT_LIMESTONE
+        }
+    } else if max_diff >= 3 {
+        if moisture > 0.54 {
+            MAT_ROCK_MOSS
         } else {
             MAT_GRAVEL
         }
     } else if in_capital_plateau {
+        // 城内王城高丘斜坡露青白/石灰岩；平地底色留绿草（城建阶段由全城石砖铺装覆盖）
         MAT_GRASS
-    } else {
-        // 自然草甸调色：绿草为主，崖边与谷地揉入青苔，向阳高坡点缀浅金干草
-        let biome = fbm2(xf, zf, seed.wrapping_add(733), &[(140.0, 1.0), (54.0, 0.45)]);
-        if near_edge || biome < 0.34 {
-            MAT_MOSS
-        } else if biome > 0.72 && top > c.surface_y + 12 {
+    } else if high_alpine {
+        // 最高峰顶覆盖薄雪冠与花岗岩脊
+        if biome > 0.32 {
+            MAT_SNOW
+        } else {
+            MAT_GRANITE
+        }
+    } else if mid_upland {
+        // 高山草甸与碎石苔岩过渡带：青苔岩 + 浅金高山干草 + 深苔 + 碎石
+        if biome > 0.66 {
             MAT_DRY_GRASS
+        } else if biome < 0.34 {
+            MAT_ROCK_MOSS
+        } else if moisture < 0.42 {
+            MAT_GRAVEL
+        } else {
+            MAT_MOSS
+        }
+    } else {
+        // 低山丘陵牧场：绿草 + 幽谷青苔 + 向阳浅金草坡 + 局部碎石溪道
+        if biome < 0.33 || moisture > 0.64 {
+            MAT_MOSS
+        } else if biome > 0.66 && moisture < 0.52 {
+            MAT_DRY_GRASS
+        } else if biome > 0.80 {
+            MAT_GRAVEL
         } else {
             MAT_GRASS
         }
@@ -812,13 +937,30 @@ mod tests {
     #[test]
     fn galaxia_archipelago_has_cathedral_acropolis_flat_capital_plateau_and_satellites() {
         let cfg = Config::default();
-        // 1. 中央大教堂圣台（Y = 24 m）与首都平缓台地（Y = 20 m）及 500 m+ 深厚山根
+        // 1. 中央大教堂圣台（Y = 30 m）、王城内堡岩丘（Y = 34 m）、首都台地（Y = 20 m）及 500 m+ 山根
         let (center_b, center_t) = sample_heights(0, 0, &cfg).expect("中心必须在主岛内");
-        assert_eq!(center_t, 24, "中央大教堂圣台应稳在 Y=24m: {center_t}");
+        assert_eq!(center_t, 30, "中央大教堂圣台应稳在 Y=30m: {center_t}");
         assert!(center_b <= -500, "主岛中心倒锥应有 500m+ 厚实山体: {center_b}");
+
+        let (_, citadel_t) = sample_heights(-93, 310, &cfg).expect("王城内堡岩丘必须在主岛内");
+        assert_eq!(citadel_t, 34, "王城内堡独立高丘应稳在 Y=34m: {citadel_t}");
 
         let (_, plateau_t) = sample_heights(220, 180, &cfg).expect("首都台地必须在主岛内");
         assert_eq!(plateau_t, 20, "首都平缓台地应稳在 Y=20m: {plateau_t}");
+
+        // 1b. 北侧外围环抱山脊应显著高于首都台地（不再平坦）
+        let mut max_north_peak = i32::MIN;
+        for z in (560..=980).step_by(20) {
+            for x in (-600..=600).step_by(20) {
+                if let Some((_, t)) = sample_heights(x, z, &cfg) {
+                    max_north_peak = max_north_peak.max(t);
+                }
+            }
+        }
+        assert!(
+            max_north_peak >= 75,
+            "北侧环抱高山主峰应至少达 Y>=75m: {max_north_peak}"
+        );
 
         // 2. 主岛与卫星岛之间存在采光云隙（约 1400 m 处南向空隙）
         assert!(
