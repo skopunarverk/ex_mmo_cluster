@@ -617,20 +617,27 @@ defmodule VoxelRegion.SekaiAtlas do
 
   defp clamp(v, lo, hi), do: v |> max(lo) |> min(hi)
 
-  defp ensure_tables do
-    for {table, opts} <- [
-          {@lru_table, [:named_table, :set, :public, {:read_concurrency, true}]},
-          {@meta_table, [:named_table, :set, :public, {:read_concurrency, true}]},
-          {@lock_table, [:named_table, :set, :public]}
-        ] do
-      if :ets.whereis(table) == :undefined do
-        try do
-          :ets.new(table, opts)
-        rescue
-          ArgumentError -> :ok
+  @doc "确保图集 ETS 缓存与锁表已创建；建议由长生命周期监督进程调用，避免短命任务退出销毁表。"
+  @spec ensure_tables() :: :ok
+  def ensure_tables do
+    Enum.each(
+      [
+        {@lru_table, [:named_table, :set, :public, {:read_concurrency, true}]},
+        {@meta_table, [:named_table, :set, :public, {:read_concurrency, true}]},
+        {@lock_table, [:named_table, :set, :public]}
+      ],
+      fn {table, opts} ->
+        if :ets.whereis(table) == :undefined do
+          try do
+            :ets.new(table, opts)
+          rescue
+            ArgumentError -> :ok
+          end
         end
       end
-    end
+    )
+
+    :ok
   end
 
   defp with_lock(dir, fun) do

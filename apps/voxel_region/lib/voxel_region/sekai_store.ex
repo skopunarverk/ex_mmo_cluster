@@ -512,18 +512,25 @@ defmodule VoxelRegion.SekaiStore do
   defp normalize_cache_limit(0), do: nil
   defp normalize_cache_limit(bytes) when is_integer(bytes) and bytes > 0, do: bytes
 
-  defp ensure_tables do
-    for {table, opts} <- [
-          {@lock_table, [:named_table, :set, :public]},
-          {@bounds_table, [:named_table, :set, :public, {:read_concurrency, true}]}
-        ] do
-      if :ets.whereis(table) == :undefined do
-        try do
-          :ets.new(table, opts)
-        rescue
-          ArgumentError -> :ok
+  @doc "确保 SekaiStore 并发生成锁与列边界缓存表已创建；由应用启动进程持有，避免短命 Bake 任务退出销毁表。"
+  @spec ensure_tables() :: :ok
+  def ensure_tables do
+    Enum.each(
+      [
+        {@lock_table, [:named_table, :set, :public]},
+        {@bounds_table, [:named_table, :set, :public, {:read_concurrency, true}]}
+      ],
+      fn {table, opts} ->
+        if :ets.whereis(table) == :undefined do
+          try do
+            :ets.new(table, opts)
+          rescue
+            ArgumentError -> :ok
+          end
         end
       end
-    end
+    )
+
+    :ok
   end
 end

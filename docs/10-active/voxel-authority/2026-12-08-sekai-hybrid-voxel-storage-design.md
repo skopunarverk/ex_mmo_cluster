@@ -321,3 +321,9 @@ $$\text{Truth}(p) = \text{DynamicPG}(p) \;\triangleright\; \text{OverrideParcel}
     - `SekaiAtlas` 有界 ETS RAM LRU（4 MiB 严苛上限扫完全部 256 块瓦片）：`peak_ram = 3.97 MiB <= 4.0 MiB`（`live_tiles = 24, evictions = 232`）；
     - `SekaiStore` + 真实 `VoxelRegion.World` 进程：2 km 活跃窗 S3 烘焙 25.2 s；真实地表 `L0 {0, 4, 0}`（`12.2 KB`）冷合成 **`90.7 ms`**、LRU 热命中 **`2.05 ms`**（逐字节一致）；跨瓦片缝 `x = -1..1, z = 0` 查询 `%{-1 => {279, 1}, 0 => {279, 1}, 1 => {279, 1}}`，`|Δy| = 0 m` 严格零接缝。
   - **验证**：`sekai` `cargo test --bin export_vxatlas` **2/2 通过**（零警告）；`ex_mmo_cluster` `mix format --check-formatted`、`mix compile --warnings-as-errors`、`storage_s5_sekai_atlas_synth_test.exs` **4/4 通过**、`.github/test_test_scope.py` **11/11 通过**。
+- **2026-12-08（真实 16 km Sekai 切片接入正式运行根并完成 Real-RHI UE 5.8 全地平线实景联调）**：
+  - 在 `config/runtime.exs` 与 `VoxelRegion.Application` 接入正交环境变量 `VOXEL_REGION_SEKAI_ATLAS_DIR` / `VOXEL_REGION_SEKAI_EXTENT`，并在应用主进程预先调用 `SekaiAtlas.ensure_tables/0` 与 `SekaiStore.ensure_tables/0` 持有 ETS 缓存表（防短命 Bake 任务退出销表）。
+  - 在隔离端口（`24950/24953`）以 `extent=8192` + `VOXEL_REGION_BAKE_MIN_LEVEL=4` 跑通完整 **16 km × 16 km** 真实 Sekai 世界，启动 Real-RHI UE 5.8（D3D12 SM6，`1440×900`，上午 10:30 晴天光照）抓拍并读图核验 4 组实景帧（存本地 gitignored `Voxim/Captures/SekaiPreview/`：`01_sekai16_river_forest_ne.png`、`02_sekai16_mountains_far_ne.png`、`03_sekai16_coast_ocean_sw.png`、`04_sekai16_panorama_west.png`）：
+    - 画面表现：近中景真实 Sekai 温带混交林与野花草地、真实 Sekai 河道顺林坡流下、东北远景出现随直减率降温形成的雪顶山脉、西南远景延伸至碧蓝海洋海岸湾；
+    - 运行指标：`L0–L5` 全部 100% resident & presentable（**823,001** Nanite 实例，`GT = 3.09 ms`，`Actual Voxel/Net Error count = 0`，无本地 `.vxpack` 下全量网传仅 **7.53 MB**）；
+    - 整张 16 km 真实 Sekai 世界服务端总落盘仅 **18.6 MB**（`.vxatlas` 3.3 MB + `col_bounds.vxb` 344 KB + 全图 `L4–L5` `.vxshard` 6.6 MB + 在线按需 `L0–L3` 8.4 MB），相对旧方案 3.05 GB 缩小 **~168×**。

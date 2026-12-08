@@ -76,9 +76,14 @@ if mail_host = System.get_env("VOXIM_MAIL_HOST") do
   config :auth_server, :smtp, smtp
 end
 
-# Voxim R6 S4: 在线生成 baseline cache 与 overlay 日志根。非空时必须同时提供显式生成 manifest。
+# Voxim R6 S4: 在线生成 baseline cache 与 overlay 日志根。非空时必须同时提供显式生成 manifest（或 S5 Sekai 图集目录）。
 config :voxel_region, :root, System.get_env("VOXEL_REGION_ROOT")
 config :voxel_region, :manifest_path, System.get_env("VOXEL_REGION_MANIFEST")
+config :voxel_region, :sekai_atlas_dir, System.get_env("VOXEL_REGION_SEKAI_ATLAS_DIR")
+
+if sekai_extent = System.get_env("VOXEL_REGION_SEKAI_EXTENT") do
+  config :voxel_region, :sekai_extent, String.to_integer(sekai_extent)
+end
 
 # 魔法 v2 切片 5：飞行中结构的人物采样后端（Harm 判定点 1；World 只在 ends_on_contact 且施法者是 Player 时调用）。
 # 测试环境不配：各 app 单独跑测试时 world_server 未必编译；需要后端的 World 用例以 `projectile_backend:` 显式注入替身。
