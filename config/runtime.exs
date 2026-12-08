@@ -287,6 +287,11 @@ config :voxel_region,
        :baseline_cache_bytes,
        String.to_integer(System.get_env("VOXEL_REGION_BASELINE_CACHE_MB", "4096")) * 1024 * 1024
 
+# 切片 S5：Sekai 宏观图集（.vxatlas）热瓦片 ETS 内存 LRU 上限（默认 128 MiB）。
+config :voxel_region,
+       :sekai_atlas_ram_bytes,
+       String.to_integer(System.get_env("VOXEL_REGION_SEKAI_ATLAS_RAM_MB", "128")) * 1024 * 1024
+
 # ---------------------------------------------------------------------------
 # Production-only: secrets, DB, cluster disable
 # ---------------------------------------------------------------------------

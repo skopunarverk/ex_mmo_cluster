@@ -1,0 +1,600 @@
+defmodule VoxelRegion.SekaiAtlas do
+  @moduledoc """
+  分类：全局系统功能。Sekai 宏观地形图集（`.vxatlas` / `.vxat`）的读写与有界内存 LRU 缓存（切片 S5）。
+
+  ## 瓦片格式（`.vxat` v1）
+
+  每块瓦片覆盖 `tile_size_m × tile_size_m`（默认 `1024 m`），按 `grid_step_m`（默认 `8 m`）角点对齐采样，
+  共 `side = tile_size_m / grid_step_m + 1`（默认 `129 × 129 = 16,641` 个采样点），保证跨瓦片双线性插值
+  C0 连续零接缝。平面原始通道共 `10 B/采样点`（Z 主序、X 次序）：
+
+  1. `height_q4`（`i16-little`，1/16 m 高程）
+  2. `water_q4`（`i16-little`，1/16 m 水面，`-32768` = 无水）
+  3. `biome`（`u8`，生物群落 ID）
+  4. `rock_province`（`u8`，基岩材质 ID 9..14）
+  5. `forest_density`（`u8`，0..255）
+  6. `moisture`（`u8`，0..255）
+  7. `temperature_i8`（`i8`，°C）
+  8. `flags`（`u8`，bit0=河 bit1=湖 bit2=海 bit3=海岸崖 bit4=城路压平）
+
+  落盘正文经 OTP 29 原生 `:zstd` 压缩并携带 64 位 SHA-256 截断校验，按 `8×8` 瓦片组打包为
+  `shards/a_<sx>_<sz>.vxatlas`（复用 `MmoContracts.WorldPackShard` `"VXFT"` footer + `pread` 随机读）。
+  运行期通过 ETS 有界内存 LRU（默认 `128 MiB`）承载已解压的 off-heap refc binary，传给 Rust NIF 零拷贝。
+  """
+
+  alias MmoContracts.WorldPackShard
+
+  @schema "voxim-sekai-atlas-v1"
+  @tile_magic "VXAT"
+  @tile_version 1
+  @flag_zstd 1
+  @header_bytes 32
+  @shard_span 8
+  @default_ram_bytes 128 * 1024 * 1024
+  @hysteresis_num 9
+  @hysteresis_den 10
+  @no_water_q4 -32_768
+
+  @lru_table :voxel_region_sekai_atlas_lru
+  @meta_table :voxel_region_sekai_atlas_meta
+  @lock_table :voxel_region_sekai_atlas_lock
+
+  defstruct [
+    :dir,
+    :atlas_id,
+    :fingerprint,
+    :tile_size_m,
+    :grid_step_m,
+    :samples_per_side,
+    :sea_level_m,
+    :tile_min_x,
+    :tile_min_z,
+    :tile_max_x,
+    :tile_max_z,
+    :ram_limit_bytes,
+    :counters
+  ]
+
+  @type t :: %__MODULE__{
+          dir: String.t(),
+          atlas_id: String.t(),
+          fingerprint: String.t(),
+          tile_size_m: pos_integer(),
+          grid_step_m: pos_integer(),
+          samples_per_side: pos_integer(),
+          sea_level_m: integer(),
+          tile_min_x: integer(),
+          tile_min_z: integer(),
+          tile_max_x: integer(),
+          tile_max_z: integer(),
+          ram_limit_bytes: pos_integer(),
+          counters: :counters.counters_ref()
+        }
+
+  @doc "无地表水哨兵值（`i16::MIN`）。"
+  @spec no_water_q4() :: integer()
+  def no_water_q4, do: @no_water_q4
+
+  @doc "编码单块 `.vxat` v1 压缩瓦片；`raw` 必须为 `samples_per_side² × 10` 字节平面数据。"
+  @spec encode_tile(
+          {integer(), integer()},
+          pos_integer(),
+          pos_integer(),
+          binary(),
+          keyword()
+        ) :: binary()
+  def encode_tile({tx, tz}, grid_step_m, samples_per_side, raw, opts \\ [])
+      when is_integer(tx) and is_integer(tz) and is_integer(grid_step_m) and grid_step_m > 0 and
+             is_integer(samples_per_side) and samples_per_side >= 2 and is_binary(raw) do
+    expected = samples_per_side * samples_per_side * 10
+
+    if byte_size(raw) != expected do
+      raise ArgumentError, "vxat raw size mismatch: got #{byte_size(raw)}, expected #{expected}"
+    end
+
+    level = Keyword.get(opts, :compression_level, 6)
+    hash64 = hash64(raw)
+    body = IO.iodata_to_binary(:zstd.compress(raw, %{compressionLevel: level}))
+
+    <<@tile_magic, @tile_version::16-little, @flag_zstd::16-little, grid_step_m::16-little,
+      samples_per_side::16-little, tx::32-little-signed, tz::32-little-signed,
+      byte_size(raw)::32-little, byte_size(body)::32-little, hash64::64-little, body::binary>>
+  end
+
+  @doc "解码并校验单块 `.vxat` v1 瓦片，返回 `{:ok, %{tx, tz, grid_step_m, samples_per_side, raw}}` 或显式错误。"
+  @spec decode_tile(binary()) :: {:ok, map()} | {:error, term()}
+  def decode_tile(
+        <<@tile_magic, @tile_version::16-little, flags::16-little, grid_step_m::16-little,
+          samples_per_side::16-little, tx::32-little-signed, tz::32-little-signed,
+          raw_bytes::32-little, body_bytes::32-little, expected_hash::64-little, body::binary>>
+      )
+      when grid_step_m > 0 and samples_per_side >= 2 and byte_size(body) == body_bytes do
+    expected_raw = samples_per_side * samples_per_side * 10
+
+    if raw_bytes != expected_raw do
+      {:error, :invalid_tile_dimensions}
+    else
+      with {:ok, raw} <- decompress_tile_body(flags, body, raw_bytes),
+           true <- hash64(raw) == expected_hash || {:error, :checksum_mismatch} do
+        {:ok,
+         %{
+           tx: tx,
+           tz: tz,
+           grid_step_m: grid_step_m,
+           samples_per_side: samples_per_side,
+           raw: raw
+         }}
+      end
+    end
+  end
+
+  def decode_tile(bin) when is_binary(bin) and byte_size(bin) < @header_bytes,
+    do: {:error, :truncated_tile}
+
+  def decode_tile(_), do: {:error, :invalid_tile_format}
+
+  @doc """
+  由回调 `sample_fn.(wx, wz)` 生成完整 `.vxatlas` 图集目录（`manifest.json` + `8×8` `.vxatlas` 分片）。
+
+  `sample_fn.(wx, wz)` 返回 8 元组：
+  `{height_m, water_m_or_nil, biome, rock_province, forest_u8, moisture_u8, temp_i8, flags_u8}`。
+  """
+  @spec write_from_sampler(
+          String.t(),
+          keyword(),
+          (integer(), integer() ->
+             {number(), number() | nil, non_neg_integer(), non_neg_integer(), non_neg_integer(),
+              non_neg_integer(), integer(), non_neg_integer()})
+        ) :: {:ok, t()}
+  def write_from_sampler(dir, opts, sample_fn) when is_function(sample_fn, 2) do
+    tile_size_m = Keyword.get(opts, :tile_size_m, 1024)
+    grid_step_m = Keyword.get(opts, :grid_step_m, 8)
+    true = rem(tile_size_m, grid_step_m) == 0
+    side = div(tile_size_m, grid_step_m) + 1
+    sea_level_m = Keyword.get(opts, :sea_level_m, 64)
+    atlas_id = Keyword.get(opts, :atlas_id, "sekai-custom")
+    {tx_min, tz_min, tx_max, tz_max} = Keyword.fetch!(opts, :tile_grid)
+    compression_level = Keyword.get(opts, :compression_level, 6)
+
+    tiles =
+      for tz <- tz_min..tz_max, tx <- tx_min..tx_max do
+        raw = build_raw_tile(tx, tz, tile_size_m, grid_step_m, side, sample_fn)
+        vxat = encode_tile({tx, tz}, grid_step_m, side, raw, compression_level: compression_level)
+        {{tx, tz}, vxat}
+      end
+
+    write_tiles(dir, tiles,
+      atlas_id: atlas_id,
+      tile_size_m: tile_size_m,
+      grid_step_m: grid_step_m,
+      sea_level_m: sea_level_m,
+      tile_grid: {tx_min, tz_min, tx_max, tz_max},
+      ram_limit_bytes: Keyword.get(opts, :ram_limit_bytes)
+    )
+  end
+
+  @doc "将已编码的 `{{tx, tz}, vxat_binary}` 集合按 `8×8` 分片写入目录并生成 `manifest.json`。"
+  @spec write_tiles(String.t(), [{{integer(), integer()}, binary()}], keyword()) :: {:ok, t()}
+  def write_tiles(dir, encoded_tiles, opts) do
+    tile_size_m = Keyword.fetch!(opts, :tile_size_m)
+    grid_step_m = Keyword.fetch!(opts, :grid_step_m)
+    side = div(tile_size_m, grid_step_m) + 1
+    sea_level_m = Keyword.get(opts, :sea_level_m, 64)
+    atlas_id = Keyword.get(opts, :atlas_id, "sekai-custom")
+    {tx_min, tz_min, tx_max, tz_max} = Keyword.fetch!(opts, :tile_grid)
+
+    shards_dir = Path.join(dir, "shards")
+    File.mkdir_p!(shards_dir)
+
+    sorted_tiles = Enum.sort_by(encoded_tiles, fn {{tx, tz}, _} -> {tz, tx} end)
+
+    # 确定性计算整个图集的 SHA-256 指纹（元数据 + 按序全部瓦片字节）。
+    hash_ctx =
+      :crypto.hash_init(:sha256)
+      |> :crypto.hash_update(@schema)
+      |> :crypto.hash_update(
+        <<0, tile_size_m::32-little, grid_step_m::32-little, sea_level_m::32-little-signed>>
+      )
+      |> :crypto.hash_update(
+        <<tx_min::32-little-signed, tz_min::32-little-signed, tx_max::32-little-signed,
+          tz_max::32-little-signed>>
+      )
+
+    fingerprint =
+      sorted_tiles
+      |> Enum.reduce(hash_ctx, fn {{tx, tz}, vxat}, acc ->
+        acc
+        |> :crypto.hash_update(
+          <<tx::32-little-signed, tz::32-little-signed, byte_size(vxat)::32-little>>
+        )
+        |> :crypto.hash_update(vxat)
+      end)
+      |> :crypto.hash_final()
+      |> Base.encode16(case: :lower)
+
+    # 按 8x8 瓦片组写入 .vxatlas 分片（原子 tmp -> rename）。
+    sorted_tiles
+    |> Enum.group_by(fn {{tx, tz}, _} -> shard_of(tx, tz) end)
+    |> Enum.each(fn {{sx, sz}, group} ->
+      entries =
+        group
+        |> Enum.sort_by(fn {{tx, tz}, _} -> {tz, tx} end)
+        |> Enum.map(fn {{tx, tz}, vxat} -> %{local_coord: {tx, 0, tz}, payload: vxat} end)
+
+      {:ok, blob} = WorldPackShard.encode(entries)
+      target = shard_path(dir, sx, sz)
+      tmp = "#{target}.tmp.#{System.unique_integer([:positive])}"
+      File.write!(tmp, blob)
+      File.rename!(tmp, target)
+    end)
+
+    manifest = %{
+      "schema" => @schema,
+      "version" => @tile_version,
+      "atlas_id" => atlas_id,
+      "fingerprint" => fingerprint,
+      "tile_size_m" => tile_size_m,
+      "grid_step_m" => grid_step_m,
+      "samples_per_side" => side,
+      "sea_level_m" => sea_level_m,
+      "tile_grid" => [tx_min, tz_min, tx_max, tz_max]
+    }
+
+    manifest_path = Path.join(dir, "manifest.json")
+    tmp_manifest = "#{manifest_path}.tmp.#{System.unique_integer([:positive])}"
+    File.write!(tmp_manifest, Jason.encode!(manifest, pretty: true))
+    File.rename!(tmp_manifest, manifest_path)
+
+    open(dir, ram_limit_bytes: Keyword.get(opts, :ram_limit_bytes))
+  end
+
+  @doc "打开一个 `.vxatlas` 图集目录，读取并校验 `manifest.json`。"
+  @spec open(String.t(), keyword()) :: {:ok, t()} | {:error, term()}
+  def open(dir, opts \\ []) do
+    manifest_path = Path.join(dir, "manifest.json")
+
+    with {:ok, raw} <- File.read(manifest_path),
+         {:ok, m} <- Jason.decode(raw),
+         @schema <- Map.get(m, "schema"),
+         @tile_version <- Map.get(m, "version"),
+         tile_size_m when is_integer(tile_size_m) and tile_size_m > 0 <- Map.get(m, "tile_size_m"),
+         grid_step_m when is_integer(grid_step_m) and grid_step_m > 0 <- Map.get(m, "grid_step_m"),
+         0 <- rem(tile_size_m, grid_step_m),
+         [tx_min, tz_min, tx_max, tz_max]
+         when is_integer(tx_min) and is_integer(tz_min) and is_integer(tx_max) and
+                is_integer(tz_max) and tx_min <= tx_max and tz_min <= tz_max <-
+           Map.get(m, "tile_grid"),
+         fingerprint when is_binary(fingerprint) and byte_size(fingerprint) > 0 <-
+           Map.get(m, "fingerprint") do
+      ensure_tables()
+
+      ram_limit =
+        case Keyword.get(opts, :ram_limit_bytes) do
+          nil -> Application.get_env(:voxel_region, :sekai_atlas_ram_bytes, @default_ram_bytes)
+          value when is_integer(value) and value > 0 -> value
+        end
+
+      side = div(tile_size_m, grid_step_m) + 1
+      # counters: 1=hits, 2=misses, 3=evictions, 4=access_seq
+      counters = :counters.new(4, [:atomics])
+
+      {:ok,
+       %__MODULE__{
+         dir: Path.expand(dir),
+         atlas_id: Map.get(m, "atlas_id", "sekai"),
+         fingerprint: fingerprint,
+         tile_size_m: tile_size_m,
+         grid_step_m: grid_step_m,
+         samples_per_side: side,
+         sea_level_m: Map.get(m, "sea_level_m", 64),
+         tile_min_x: tx_min,
+         tile_min_z: tz_min,
+         tile_max_x: tx_max,
+         tile_max_z: tz_max,
+         ram_limit_bytes: ram_limit,
+         counters: counters
+       }}
+    else
+      {:error, reason} -> {:error, reason}
+      _ -> {:error, :invalid_atlas_manifest}
+    end
+  end
+
+  @doc "按图集边界将任意世界米范围 `(min_x..max_x, min_z..max_z)` 涉及的全部瓦片从有界 RAM LRU 取出。"
+  @spec fetch_tiles_for_box(t(), {integer(), integer()}, {integer(), integer()}) ::
+          {:ok, [{{integer(), integer()}, binary()}]} | {:error, term()}
+  def fetch_tiles_for_box(%__MODULE__{} = atlas, {min_x, max_x}, {min_z, max_z}) do
+    ts = atlas.tile_size_m
+
+    tx_lo = clamp(Integer.floor_div(min_x, ts), atlas.tile_min_x, atlas.tile_max_x)
+    tx_hi = clamp(Integer.floor_div(max_x, ts), atlas.tile_min_x, atlas.tile_max_x)
+    tz_lo = clamp(Integer.floor_div(min_z, ts), atlas.tile_min_z, atlas.tile_max_z)
+    tz_hi = clamp(Integer.floor_div(max_z, ts), atlas.tile_min_z, atlas.tile_max_z)
+
+    coords = for tz <- tz_lo..tz_hi, tx <- tx_lo..tx_hi, do: {tx, tz}
+    protected = MapSet.new(coords)
+
+    Enum.reduce_while(coords, {:ok, []}, fn coord, {:ok, acc} ->
+      case fetch_tile(atlas, coord, protected) do
+        {:ok, raw} -> {:cont, {:ok, [{coord, raw} | acc]}}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+    |> case do
+      {:ok, list} -> {:ok, Enum.reverse(list)}
+      {:error, _} = err -> err
+    end
+  end
+
+  @doc "取单块已解压瓦片（优先命中 ETS 有界 RAM LRU，未命中则 `pread` 分片并写入 LRU）。"
+  @spec fetch_tile(t(), {integer(), integer()}, MapSet.t()) :: {:ok, binary()} | {:error, term()}
+  def fetch_tile(%__MODULE__{} = atlas, {_tx, _tz} = coord, protected \\ MapSet.new()) do
+    ensure_tables()
+    key = {atlas.dir, coord}
+
+    case :ets.lookup(@lru_table, key) do
+      [{^key, raw, _size, _seq}] ->
+        seq = next_seq(atlas)
+        :counters.add(atlas.counters, 1, 1)
+        :ets.update_element(@lru_table, key, {4, seq})
+        {:ok, raw}
+
+      [] ->
+        :counters.add(atlas.counters, 2, 1)
+
+        with {:ok, raw} <- load_tile_from_disk(atlas, coord) do
+          put_in_lru(atlas, coord, raw, MapSet.put(protected, coord))
+          {:ok, raw}
+        end
+    end
+  end
+
+  @doc "查询当前图集在内存 LRU 中的占用、命中与淘汰统计。"
+  @spec ram_stats(t()) :: map()
+  def ram_stats(%__MODULE__{} = atlas) do
+    ensure_tables()
+    entries = list_atlas_entries(atlas.dir)
+    bytes = Enum.reduce(entries, 0, fn {_coord, size, _seq}, acc -> acc + size end)
+
+    %{
+      tiles: length(entries),
+      bytes: bytes,
+      limit_bytes: atlas.ram_limit_bytes,
+      hits: :counters.get(atlas.counters, 1),
+      misses: :counters.get(atlas.counters, 2),
+      evictions: :counters.get(atlas.counters, 3)
+    }
+  end
+
+  @doc "清空指定图集在 ETS 中的全部内存缓存（用于冷重启或测试隔离）。"
+  @spec reset_ram_cache(t() | String.t()) :: :ok
+  def reset_ram_cache(%__MODULE__{dir: dir}), do: reset_ram_cache(dir)
+
+  def reset_ram_cache(dir) when is_binary(dir) do
+    ensure_tables()
+    expanded = Path.expand(dir)
+
+    with_lock(expanded, fn ->
+      :ets.select_delete(@lru_table, [{{{expanded, :_}, :_, :_, :_}, [], [true]}])
+      :ets.delete(@meta_table, {:bytes, expanded})
+      :ok
+    end)
+  end
+
+  @doc "瓦片所在 `8×8` 分片坐标。"
+  @spec shard_of(integer(), integer()) :: {integer(), integer()}
+  def shard_of(tx, tz),
+    do: {Integer.floor_div(tx, @shard_span), Integer.floor_div(tz, @shard_span)}
+
+  @doc "分片文件路径。"
+  @spec shard_path(String.t(), integer(), integer()) :: String.t()
+  def shard_path(dir, sx, sz), do: Path.join([dir, "shards", "a_#{sx}_#{sz}.vxatlas"])
+
+  @doc "松散瓦片回退路径。"
+  @spec loose_tile_path(String.t(), integer(), integer()) :: String.t()
+  def loose_tile_path(dir, tx, tz), do: Path.join([dir, "tiles", "t_#{tx}_#{tz}.vxat"])
+
+  # ---------------------------------------------------------------------------
+  # 内部实现
+  # ---------------------------------------------------------------------------
+
+  defp load_tile_from_disk(%__MODULE__{} = atlas, {tx, tz}) do
+    {sx, sz} = shard_of(tx, tz)
+    spath = shard_path(atlas.dir, sx, sz)
+
+    bytes_result =
+      case WorldPackShard.fetch_file(spath, {tx, 0, tz}) do
+        {:ok, bytes} ->
+          {:ok, bytes}
+
+        {:error, reason} when reason in [:enoent, :not_found] ->
+          case File.read(loose_tile_path(atlas.dir, tx, tz)) do
+            {:ok, bytes} -> {:ok, bytes}
+            {:error, :enoent} -> {:error, {:tile_missing, {tx, tz}}}
+            {:error, other} -> {:error, {:tile_read_failed, other}}
+          end
+
+        {:error, reason} ->
+          {:error, {:invalid_atlas_shard, spath, reason}}
+      end
+
+    with {:ok, bytes} <- bytes_result,
+         {:ok, decoded} <- decode_tile(bytes),
+         true <-
+           (decoded.tx == tx and decoded.tz == tz and
+              decoded.grid_step_m == atlas.grid_step_m and
+              decoded.samples_per_side == atlas.samples_per_side) ||
+             {:error, :tile_metadata_mismatch} do
+      {:ok, decoded.raw}
+    end
+  end
+
+  defp put_in_lru(%__MODULE__{} = atlas, coord, raw, protected) do
+    size = byte_size(raw)
+    seq = next_seq(atlas)
+    key = {atlas.dir, coord}
+
+    with_lock(atlas.dir, fn ->
+      prev_size =
+        case :ets.lookup(@lru_table, key) do
+          [{^key, _old, old_size, _old_seq}] -> old_size
+          [] -> 0
+        end
+
+      :ets.insert(@lru_table, {key, raw, size, seq})
+
+      total =
+        case :ets.lookup(@meta_table, {:bytes, atlas.dir}) do
+          [{{:bytes, _}, current}] -> current - prev_size + size
+          [] -> size
+        end
+
+      final_total =
+        if total > atlas.ram_limit_bytes do
+          target = max(div(atlas.ram_limit_bytes * @hysteresis_num, @hysteresis_den), size)
+          evict_coldest(atlas, total, target, protected)
+        else
+          total
+        end
+
+      :ets.insert(@meta_table, {{:bytes, atlas.dir}, max(final_total, 0)})
+      :ok
+    end)
+  end
+
+  defp evict_coldest(%__MODULE__{} = atlas, total, target, protected) do
+    atlas.dir
+    |> list_atlas_entries()
+    |> Enum.reject(fn {coord, _size, _seq} -> MapSet.member?(protected, coord) end)
+    |> Enum.sort_by(fn {_coord, _size, seq} -> seq end)
+    |> Enum.reduce_while(total, fn {coord, size, _seq}, acc ->
+      if acc <= target do
+        {:halt, acc}
+      else
+        :ets.delete(@lru_table, {atlas.dir, coord})
+        :counters.add(atlas.counters, 3, 1)
+        {:cont, acc - size}
+      end
+    end)
+  end
+
+  defp list_atlas_entries(dir) do
+    :ets.select(@lru_table, [
+      {{{dir, :"$1"}, :_, :"$2", :"$3"}, [], [{{:"$1", :"$2", :"$3"}}]}
+    ])
+  end
+
+  defp build_raw_tile(tx, tz, tile_size_m, grid_step_m, side, sample_fn) do
+    n = side * side
+    heights = :array.new(n, default: 0)
+    waters = :array.new(n, default: @no_water_q4)
+    biomes = :array.new(n, default: 0)
+    rocks = :array.new(n, default: 11)
+    forests = :array.new(n, default: 0)
+    moistures = :array.new(n, default: 128)
+    temps = :array.new(n, default: 12)
+    flags = :array.new(n, default: 0)
+
+    {heights, waters, biomes, rocks, forests, moistures, temps, flags} =
+      Enum.reduce(
+        0..(side - 1),
+        {heights, waters, biomes, rocks, forests, moistures, temps, flags},
+        fn gz, acc_z ->
+          wz = tz * tile_size_m + gz * grid_step_m
+
+          Enum.reduce(0..(side - 1), acc_z, fn gx, {h_a, w_a, b_a, r_a, f_a, m_a, t_a, fl_a} ->
+            wx = tx * tile_size_m + gx * grid_step_m
+            idx = gz * side + gx
+            {h_m, w_m, bio, rock, forest, moist, temp, fl} = sample_fn.(wx, wz)
+            hq = clamp(round(h_m * 16.0), -32_767, 32_767)
+
+            wq =
+              case w_m do
+                nil -> @no_water_q4
+                val -> clamp(round(val * 16.0), -32_767, 32_767)
+              end
+
+            {
+              :array.set(idx, hq, h_a),
+              :array.set(idx, wq, w_a),
+              :array.set(idx, clamp(bio, 0, 255), b_a),
+              :array.set(idx, clamp(rock, 0, 255), r_a),
+              :array.set(idx, clamp(forest, 0, 255), f_a),
+              :array.set(idx, clamp(moist, 0, 255), m_a),
+              :array.set(idx, clamp(temp, -128, 127), t_a),
+              :array.set(idx, clamp(fl, 0, 255), fl_a)
+            }
+          end)
+        end
+      )
+
+    h_bin = for i <- 0..(n - 1), into: <<>>, do: <<:array.get(i, heights)::16-little-signed>>
+    w_bin = for i <- 0..(n - 1), into: <<>>, do: <<:array.get(i, waters)::16-little-signed>>
+    b_bin = for i <- 0..(n - 1), into: <<>>, do: <<:array.get(i, biomes)::8>>
+    r_bin = for i <- 0..(n - 1), into: <<>>, do: <<:array.get(i, rocks)::8>>
+    f_bin = for i <- 0..(n - 1), into: <<>>, do: <<:array.get(i, forests)::8>>
+    m_bin = for i <- 0..(n - 1), into: <<>>, do: <<:array.get(i, moistures)::8>>
+    t_bin = for i <- 0..(n - 1), into: <<>>, do: <<:array.get(i, temps)::8-signed>>
+    fl_bin = for i <- 0..(n - 1), into: <<>>, do: <<:array.get(i, flags)::8>>
+
+    <<h_bin::binary, w_bin::binary, b_bin::binary, r_bin::binary, f_bin::binary, m_bin::binary,
+      t_bin::binary, fl_bin::binary>>
+  end
+
+  defp decompress_tile_body(0, body, raw_bytes) when byte_size(body) == raw_bytes, do: {:ok, body}
+  defp decompress_tile_body(0, _body, _raw_bytes), do: {:error, :raw_size_mismatch}
+
+  defp decompress_tile_body(@flag_zstd, body, raw_bytes) do
+    try do
+      raw = IO.iodata_to_binary(:zstd.decompress(body))
+      if byte_size(raw) == raw_bytes, do: {:ok, raw}, else: {:error, :decompressed_size_mismatch}
+    rescue
+      _ -> {:error, :zstd_decompress_failed}
+    catch
+      _, _ -> {:error, :zstd_decompress_failed}
+    end
+  end
+
+  defp decompress_tile_body(_, _, _), do: {:error, :unsupported_tile_flags}
+
+  defp hash64(raw) do
+    <<h::64-little, _::binary>> = :crypto.hash(:sha256, raw)
+    h
+  end
+
+  defp next_seq(%__MODULE__{counters: counters}) do
+    :counters.add(counters, 4, 1)
+    :counters.get(counters, 4)
+  end
+
+  defp clamp(v, lo, hi), do: v |> max(lo) |> min(hi)
+
+  defp ensure_tables do
+    for {table, opts} <- [
+          {@lru_table, [:named_table, :set, :public, {:read_concurrency, true}]},
+          {@meta_table, [:named_table, :set, :public, {:read_concurrency, true}]},
+          {@lock_table, [:named_table, :set, :public]}
+        ] do
+      if :ets.whereis(table) == :undefined do
+        try do
+          :ets.new(table, opts)
+        rescue
+          ArgumentError -> :ok
+        end
+      end
+    end
+  end
+
+  defp with_lock(dir, fun) do
+    if :ets.insert_new(@lock_table, {dir, self()}) do
+      try do
+        fun.()
+      after
+        :ets.delete(@lock_table, dir)
+      end
+    else
+      Process.sleep(1)
+      with_lock(dir, fun)
+    end
+  end
+end

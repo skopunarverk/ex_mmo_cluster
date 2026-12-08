@@ -45,7 +45,7 @@ flowchart LR
 |---|---|---|
 | 权威 | `World` 与 `world/` 下的子模块 | 唯一写者：接请求、装页、裁决、提交、模拟推进。详见 [World 子系统](lib/voxel_region/world/README.md) |
 | 授权 | `Access`、`Protection` | `Access` 定义谁能做哪类动作、能改哪些格；`Protection` 只回答“这格归谁” |
-| 基底来源 | `GeneratedStore`、`ColumnBoundsIndex`、`BaselineShard`、`BaselineCacheLru`、`FileStore`、`Native`、`Bake`、`AssetPack` | 读取离线烘焙的 L3–L5 线性分片（`.vxshard`）与 `col_bounds.vxb` 紧凑列边界索引，L0–L2 按需在线生成并落有界磁盘 LRU；`Bake` 是启动就绪门 |
+| 基底来源 | `GeneratedStore`、`SekaiStore`、`SekaiAtlas`、`SekaiNative`、`ColumnBoundsIndex`、`BaselineShard`、`BaselineCacheLru`、`FileStore`、`Native`、`Bake`、`AssetPack` | 读取离线烘焙的 L3–L5 线性分片（`.vxshard`）与 `col_bounds.vxb` 紧凑列边界索引，L0–L2 按需在线生成并落有界磁盘 LRU；支持 Sekai `.vxatlas` 宏观图集（有界内存 LRU）+ 局部合成；`Bake` 是启动就绪门 |
 | 持久化 | `OverlayLog`、`LogProjection` | 事务日志的追加、回放与空间投影 |
 | 派生视图 | `Replica`、`CollisionStream`、`CollisionSource`、`CanonicalFeed`、`PropertyObservation` | 给 Scene 与客户端的只读投影；不持有世界真值 |
 | 几何与内容 | `Prefab`、`Attachments`、`RefinedSlots`、`Structure`、`Reducer`、`EpochChunk`、`Blueprint`、`EditBounds` | 预制件、附件、细化格与粗层规约等纯计算 |

@@ -281,3 +281,12 @@ $$\text{Truth}(p) = \text{DynamicPG}(p) \;\triangleright\; \text{OverrideParcel}
     - `voxel_region` 核心存储/烘焙/碰撞/投影/快照套件（6 个文件，含新增 `storage_s3_baseline_container_test.exs`）：**54/54 通过**；
     - `voxel_region` 驻留/热力学与 `world_server` 拓扑套件（5 个文件）：**24/24 通过**；
     - `mix format --check-formatted` 与 `.github/test_test_scope.py`（11/11）全部通过。
+- **2026-12-08（切片 S5 落地与 WSL Linux 验证）**：在工作树 `feat/voxel-storage-opt` 完成 Sekai `.vxatlas` 紧凑图集格式、`voxim_sekai_synth` 局部合成 NIF 与 `SekaiStore` 接入：
+  - **核心实现**：
+    - `VoxelRegion.SekaiAtlas`（[`sekai_atlas.ex`](../../../apps/voxel_region/lib/voxel_region/sekai_atlas.ex)）：`"VXAT"` v1 角点对齐（默认 `1024 m / 8 m → 129×129`、8 平面通道 10 B/采样点 + OTP 29 `:zstd` + 64 位 SHA-256 校验），按 `8×8` 瓦片组封装为 `shards/a_<sx>_<sz>.vxatlas`（复用 `WorldPackShard` + `pread`），运行期由 ETS 有界内存 LRU（默认 `VOXEL_REGION_SEKAI_ATLAS_RAM_MB=128` MiB，off-heap refc binary 零拷贝传入 Rust）托管热瓦片；
+    - `voxim_sekai_synth` 独立 Rust crate（[`synth.rs`](../../../apps/voxel_region/native/voxim_sekai_synth/src/synth.rs) + [`sekai_native.ex`](../../../apps/voxel_region/lib/voxel_region/sekai_native.ex)）：复用 `skin.rs` / `noise.rs` / `tree_shapes.rs` 且绝不触碰原主世界 `voxim_worldgen` 内核身份；双线性无接缝插值高程/水面/林密/温湿度，支持有界微起伏（`FLAG_FLATTEN` 城路压平区零微起伏、零树木）、海/湖/坡度河与冰面合成、紧凑 20 B `Profile` + `CAVE`/`VEIN` 八叉树上界剪枝与保守列边界证明；
+    - `VoxelRegion.SekaiStore`（[`sekai_store.ex`](../../../apps/voxel_region/lib/voxel_region/sekai_store.ex)）：实现完整 `World` `source` 契约，无缝复用 S3 的 `col_bounds.vxb`、`L3–L5` `.vxshard` 与 `L0–L2` 有界磁盘 LRU，并兼容 `AssetPack`。
+  - **WSL Linux 验证（全部通过）**：
+    - `voxim_sekai_synth` `cargo test --lib`：**10/10 通过**（0.05s）；
+    - `voxel_region` `mix compile --warnings-as-errors` 零警告；`storage_s5_sekai_atlas_synth_test.exs`：**3/3 通过**（覆盖 `.vxat` 编解码与损坏拒绝、ETS 有界内存 LRU 淘汰与无损重载、负坐标跨瓦片零接缝/城路压平/冰湖/沙漠/S3 烘焙+磁盘 LRU 及真实 `VoxelRegion.World` 进程接入，且验证 `voxim_worldgen` 身份未受影响）；
+    - `mix format --check-formatted` 与 `.github/test_test_scope.py`（11/11）全部通过。
