@@ -39,7 +39,9 @@ defmodule VoxelRegion.FloatingIslandF2F3Test do
       # 1. 岛外 4000 m 处与极高空/深空均由边界 O(1) 证纯空气，不触发 NIF 完整生成
       assert {:uniform, 0} = FloatingIslandStore.classify(store, 0, {60, 0, 0})
       assert {:uniform, 0} = FloatingIslandStore.classify(store, 0, {0, 4, 0})
-      assert {:uniform, 0} = FloatingIslandStore.classify(store, 0, {0, -10, 0})
+      assert {:uniform, 0} = FloatingIslandStore.classify(store, 0, {0, -14, 0})
+      # 主岛与卫星岛之间的采光天空隙（Z ≈ -1408 m）也零生成直接返纯空气
+      assert {:uniform, 0} = FloatingIslandStore.classify(store, 0, {0, 0, -22})
       assert {:ok, air_bytes, air_header} = FloatingIslandStore.read(store, 0, {60, 0, 0})
       assert air_header.level == 0
       assert {:ok, air_payload} = Payload.decode(air_bytes)

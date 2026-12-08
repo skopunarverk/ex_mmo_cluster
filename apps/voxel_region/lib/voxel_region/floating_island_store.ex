@@ -20,11 +20,11 @@ defmodule VoxelRegion.FloatingIslandStore do
   @default_config %{
     seed: 20_261_207,
     radius_m: 2_500,
-    citadel_radius_m: 600,
+    citadel_radius_m: 560,
     surface_y: 0,
-    max_depth_m: 220,
-    top_amplitude: 36.0,
-    bottom_roughness: 55.0,
+    max_depth_m: 520,
+    top_amplitude: 42.0,
+    bottom_roughness: 120.0,
     soil_depth: 4
   }
 

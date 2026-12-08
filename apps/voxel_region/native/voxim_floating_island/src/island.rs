@@ -1,6 +1,10 @@
-//! 5 km 级浮空岛地形生成：中央主城台地、外围玩家领地丘陵、倒锥钟乳岩底与 L0–L5 递归表皮归约。
+//! 5 km 级浮空群岛地形生成（Galaxia 方案 A）：
+//! - 中央主城巨岛（直径 ~2.3 km、平坦主城高台 + 外围阶地 + 深 520 m 倒锥钟乳玄武岩底）；
+//! - 外圈 9 座错落卫星浮岛（直径 500–800 m、高度差 -70..+85 m，供玩家领地与浮空港口使用，
+//!   主岛与卫星岛之间留出 250–500 m 采光云隙，彻底消除 5 km 实心铁饼压顶感）；
+//! - 6 座悬空岩礁/浮空尖塔点缀其间，强化地面仰望与岛崖俯瞰的纵深层次。
 //!
-//! 坐标系为浮空岛局部 canonical Y-up（原点为岛水平圆心，`surface_y` 为台地基准高度）。
+//! 坐标系为浮空岛局部 canonical Y-up（原点为群岛水平中心，`surface_y` 为主岛基准高度）。
 //! 所有区间分类（`classify_region`）与八叉树评估（`Evaluator::evaluate`）共用同一保守上下界，
 //! 保证 `classify_region == Some(m)` 时 `generate_body` 逐格产出均匀材质 `m`。
 
@@ -14,17 +18,17 @@ use crate::{
 pub struct Config {
     /// 随机种子。
     pub seed: i64,
-    /// 岛体基准半径（米）；Galaxia = 2500（直径 5 km）。
+    /// 整个浮空群岛领地外接半径（米）；Galaxia = 2500（总跨度 5 km）。
     pub radius_m: i32,
-    /// 中央主城平缓高台半径（米）；如 600（直径 1.2 km）。
+    /// 中央主城平缓高台半径（米）；如 560（直径 ~1.1 km）。
     pub citadel_radius_m: i32,
-    /// 局部基准地表标高（米，默认 0）。
+    /// 主岛局部基准地表标高（米，默认 0）。
     pub surface_y: i32,
-    /// 底部倒锥最大下探深度（米，如 220）。
+    /// 主岛底部倒锥最大下探深度（米，如 520）。
     pub max_depth_m: i32,
-    /// 外围玩家领地丘陵振幅（米，如 36.0）。
+    /// 外围玩家领地丘陵振幅（米，如 42.0）。
     pub top_amplitude: f64,
-    /// 底部倒锥钟乳岩脊起伏（米，如 55.0）。
+    /// 底部倒锥钟乳岩脊起伏（米，如 120.0）。
     pub bottom_roughness: f64,
     /// 平缓地表土层深度（米，如 4）。
     pub soil_depth: i32,
@@ -35,20 +39,22 @@ impl Default for Config {
         Self {
             seed: 20261207,
             radius_m: 2500,
-            citadel_radius_m: 600,
+            citadel_radius_m: 560,
             surface_y: 0,
-            max_depth_m: 220,
-            top_amplitude: 36.0,
-            bottom_roughness: 55.0,
+            max_depth_m: 520,
+            top_amplitude: 42.0,
+            bottom_roughness: 120.0,
             soil_depth: 4,
         }
     }
 }
 
-/// 边缘海岸线最大径向扰动比例（±6%），外圈剪枝直接据此建立严格保守界。
-const EDGE_JITTER: f64 = 0.06;
+/// 主岛相对总领地半径的比例（0.46 × 2500 = 1150 m → 主岛直径 ~2.3 km）。
+const MAIN_RADIUS_RATIO: f64 = 0.46;
+/// 海岸线最大径向自然扰动比例（±11%，打破规则圆盘、形成半岛与海湾悬崖）。
+const EDGE_JITTER: f64 = 0.11;
 /// 主城台地相对基准面的温和抬升（米）。
-const CITADEL_PLATEAU_BOOST: f64 = 12.0;
+const CITADEL_PLATEAU_BOOST: f64 = 18.0;
 const SLOPE_STEP: i32 = 4;
 
 // 现行 `voxim_materials.json` 材质 ID
@@ -59,6 +65,53 @@ const MAT_SOIL: u16 = 7;
 const MAT_LIMESTONE: u16 = 11;
 const MAT_GRANITE: u16 = 12;
 const MAT_BASALT: u16 = 13;
+
+/// 卫星浮岛与悬空岩礁的归一化蓝图（全部按 `radius_m` / `max_depth_m` 等比缩放，
+/// 确保大尺寸 5 km Galaxia 与小尺寸单测都具有一致且严守外接圆的群岛结构）。
+#[derive(Clone, Copy)]
+struct SatelliteSpec {
+    /// 相对原点的方位角（度，0° = +X，90° = +Z，-90° = -Z 南向主视角方向）。
+    angle_deg: f64,
+    /// 中心距 / `radius_m`。
+    dist_ratio: f64,
+    /// 自身半径 / `radius_m`。
+    radius_ratio: f64,
+    /// 顶面基准高度偏移 / `max_depth_m`（正高负低，营造错落立体空岛群）。
+    y_offset_ratio: f64,
+    /// 倒锥下探深度 / `max_depth_m`。
+    depth_ratio: f64,
+    /// 是否为陡峭悬空岩礁（true 时顶面小、岩底尖锐，强化奇观层次）。
+    is_spire: bool,
+}
+
+const SATELLITES: &[SatelliteSpec] = &[
+    // 9 座可建领地/浮空港口的卫星浮岛（直径 500–800 m，分布于 0.72–0.84 R 环带，与主岛隔开 250–500 m 天空缝隙）
+    // 南向门户垫脚岛（-88°，略低 -68 m，天然承接大陆南侧跨空大桥上岛）
+    SatelliteSpec { angle_deg: -88.0,  dist_ratio: 0.82, radius_ratio: 0.105, y_offset_ratio: -0.13, depth_ratio: 0.44, is_spire: false },
+    // 西南浮空港口岛（主相机近景左侧，大岛）
+    SatelliteSpec { angle_deg: -116.0, dist_ratio: 0.74, radius_ratio: 0.155, y_offset_ratio: -0.06, depth_ratio: 0.56, is_spire: false },
+    // 东南高台浮岛（主相机近景右侧，偏高形成错落天际线）
+    SatelliteSpec { angle_deg: -60.0,  dist_ratio: 0.76, radius_ratio: 0.145, y_offset_ratio:  0.09, depth_ratio: 0.52, is_spire: false },
+    // 东侧空中圣塔领地岛（高耸）
+    SatelliteSpec { angle_deg: -14.0,  dist_ratio: 0.74, radius_ratio: 0.150, y_offset_ratio:  0.14, depth_ratio: 0.55, is_spire: false },
+    // 东北花园领地岛
+    SatelliteSpec { angle_deg:  34.0,  dist_ratio: 0.78, radius_ratio: 0.135, y_offset_ratio:  0.04, depth_ratio: 0.46, is_spire: false },
+    // 北侧公会船坞大岛
+    SatelliteSpec { angle_deg:  82.0,  dist_ratio: 0.74, radius_ratio: 0.160, y_offset_ratio: -0.05, depth_ratio: 0.54, is_spire: false },
+    // 西北高原浮岛
+    SatelliteSpec { angle_deg: 130.0,  dist_ratio: 0.77, radius_ratio: 0.140, y_offset_ratio:  0.11, depth_ratio: 0.50, is_spire: false },
+    // 西侧外港大岛
+    SatelliteSpec { angle_deg: 172.0,  dist_ratio: 0.72, radius_ratio: 0.150, y_offset_ratio: -0.09, depth_ratio: 0.52, is_spire: false },
+    // 西南外缘哨塔岛
+    SatelliteSpec { angle_deg: -148.0, dist_ratio: 0.80, radius_ratio: 0.115, y_offset_ratio:  0.06, depth_ratio: 0.45, is_spire: false },
+    // 6 座悬空岩礁 / 浮空石笋（错落分布在主岛与卫星岛之间的云隙中，强化景深与奇观剪影）
+    SatelliteSpec { angle_deg: -102.0, dist_ratio: 0.60, radius_ratio: 0.042, y_offset_ratio: -0.22, depth_ratio: 0.36, is_spire: true },
+    SatelliteSpec { angle_deg: -74.0,  dist_ratio: 0.62, radius_ratio: 0.038, y_offset_ratio: -0.15, depth_ratio: 0.34, is_spire: true },
+    SatelliteSpec { angle_deg: -36.0,  dist_ratio: 0.61, radius_ratio: 0.045, y_offset_ratio:  0.13, depth_ratio: 0.38, is_spire: true },
+    SatelliteSpec { angle_deg:  58.0,  dist_ratio: 0.60, radius_ratio: 0.040, y_offset_ratio: -0.18, depth_ratio: 0.35, is_spire: true },
+    SatelliteSpec { angle_deg: 150.0,  dist_ratio: 0.61, radius_ratio: 0.044, y_offset_ratio:  0.08, depth_ratio: 0.36, is_spire: true },
+    SatelliteSpec { angle_deg: -132.0, dist_ratio: 0.62, radius_ratio: 0.036, y_offset_ratio: -0.25, depth_ratio: 0.32, is_spire: true },
+];
 
 #[inline]
 fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
@@ -102,13 +155,14 @@ fn ridged2(x: f64, z: f64, seed: u32, octaves: &[(f64, f64)]) -> f64 {
     }
 }
 
-/// 岛体最大可能水平外接半径（含边缘噪声上界与坡度采样余量）。
+/// 整个群岛的最大可能水平外接半径（含边缘噪声上界与坡度采样余量）。
+/// 所有卫星浮岛均满足 `dist_ratio + radius_ratio * (1 + EDGE_JITTER) < 0.96`，因此此界严格保守。
 #[inline]
 fn outer_bound_radius(c: &Config) -> f64 {
-    (c.radius_m as f64) * (1.0 + EDGE_JITTER) + (SLOPE_STEP as f64) + 2.0
+    (c.radius_m as f64) * 1.02 + (SLOPE_STEP as f64) + 2.0
 }
 
-/// 判断水平矩形 `[min_x, max_x] × [min_z, max_z]` 是否完全在岛体水平外接圆之外。
+/// 判断水平矩形 `[min_x, max_x] × [min_z, max_z]` 是否完全在群岛水平外接圆之外。
 fn rect_outside_island(min_x: i32, max_x: i32, min_z: i32, max_z: i32, c: &Config) -> bool {
     let nearest_x = if max_x < 0 {
         max_x as f64
@@ -145,69 +199,70 @@ impl Column {
     };
 }
 
-/// 仅计算单列 `(bottom, top)`，供坡度评估与列构建共用（DRY）。
-fn sample_heights(x: i32, z: i32, c: &Config) -> Option<(i32, i32)> {
-    let r_f = c.radius_m as f64;
-    let xf = x as f64;
-    let xf_dist_sq = xf * xf + (z as f64) * (z as f64);
-    let max_r = r_f * (1.0 + EDGE_JITTER);
-    if xf_dist_sq > max_r * max_r {
+/// 采样中央主城巨岛（直径 ~2.3 km，厚重倒锥山体）。
+fn sample_main_body(xf: f64, zf: f64, c: &Config) -> Option<(i32, i32)> {
+    let main_r = (c.radius_m as f64) * MAIN_RADIUS_RATIO;
+    let max_r = main_r * (1.0 + EDGE_JITTER);
+    let dist_sq = xf * xf + zf * zf;
+    if dist_sq > max_r * max_r {
         return None;
     }
 
     let seed = c.seed as u32;
-    let zf = z as f64;
-    let dist = xf_dist_sq.sqrt();
-    let edge_scale = (r_f * 0.32).max(32.0);
+    let dist = dist_sq.sqrt();
+    let edge_scale = (main_r * 0.42).max(32.0);
     let edge_noise = fbm2(
         xf,
         zf,
         seed.wrapping_add(17),
-        &[(edge_scale, 1.0), (edge_scale * 0.45, 0.45), (edge_scale * 0.2, 0.2)],
+        &[(edge_scale, 1.0), (edge_scale * 0.45, 0.5), (edge_scale * 0.2, 0.25)],
     ) * 2.0
         - 1.0;
 
-    let rho = (dist / r_f) + EDGE_JITTER * edge_noise;
+    let rho = (dist / main_r) + EDGE_JITTER * edge_noise;
     if rho >= 1.0 {
         return None;
     }
     let rho_clamped = rho.max(0.0);
 
-    // 1. 顶面高程：中央主城台地平缓抬升，外围玩家领地温和起伏，边缘收口成悬崖。
-    let citadel_ratio = ((c.citadel_radius_m as f64) / r_f).clamp(0.0, 0.85);
+    // 1. 顶面高程：中央主城台地平缓高耸，外围阶地丘陵起伏，边缘收成陡峭悬崖。
+    let citadel_ratio = ((c.citadel_radius_m as f64) / main_r).clamp(0.0, 0.85);
     let citadel_blend = if citadel_ratio > 0.0 {
-        smoothstep(citadel_ratio * 0.85, citadel_ratio * 1.15, rho_clamped)
+        smoothstep(citadel_ratio * 0.82, citadel_ratio * 1.15, rho_clamped)
     } else {
         1.0
     };
-    let rim_falloff = 1.0 - smoothstep(0.86, 1.0, rho_clamped);
+    let rim_falloff = 1.0 - smoothstep(0.84, 1.0, rho_clamped);
 
     let hill_base = fbm2(
         xf,
         zf,
         seed.wrapping_add(101),
-        &[(512.0, 1.0), (192.0, 0.55), (64.0, 0.25)],
+        &[(384.0, 1.0), (160.0, 0.55), (64.0, 0.25)],
     );
-    let ridge = ridged2(xf, zf, seed.wrapping_add(211), &[(384.0, 1.0), (128.0, 0.45)]);
-    let outer_relief = ((hill_base - 0.5) * 1.2 + (ridge - 0.35) * 0.65) * c.top_amplitude;
-    let citadel_micro = (fbm2(xf, zf, seed.wrapping_add(307), &[(128.0, 1.0), (48.0, 0.4)]) - 0.5) * 3.0;
-    let citadel_height = CITADEL_PLATEAU_BOOST * (1.0 - citadel_blend) + citadel_micro * (1.0 - citadel_blend);
+    let ridge = ridged2(xf, zf, seed.wrapping_add(211), &[(288.0, 1.0), (112.0, 0.45)]);
+    let outer_relief = ((hill_base - 0.5) * 1.25 + (ridge - 0.35) * 0.7) * c.top_amplitude;
+    let citadel_micro =
+        (fbm2(xf, zf, seed.wrapping_add(307), &[(128.0, 1.0), (48.0, 0.4)]) - 0.5) * 3.0;
+    let citadel_height =
+        CITADEL_PLATEAU_BOOST * (1.0 - citadel_blend) + citadel_micro * (1.0 - citadel_blend);
     let top_f = (c.surface_y as f64) + citadel_height + outer_relief * citadel_blend * rim_falloff
-        - 6.0 * (1.0 - rim_falloff);
+        - 10.0 * (1.0 - rim_falloff);
     let top = (top_f + 0.5).floor() as i32;
 
-    // 2. 底部倒锥高程：经典厚核倒锥 + 底部钟乳岩脊，仰望有强烈层次。
-    let core = (1.0 - rho_clamped * rho_clamped).max(0.0).powf(0.72);
+    // 2. 底部倒锥高程：深厚浮空山体锥芯 + 强烈倒悬钟乳岩脊（厚重立体，不再像扁飞碟）。
+    let core = (1.0 - rho_clamped * rho_clamped).max(0.0).powf(0.88);
+    let central_spire = (1.0 - (rho_clamped * 1.65).min(1.0)).powf(1.6) * 0.22;
     let stalactite = ridged2(
         xf,
         zf,
         seed.wrapping_add(419),
-        &[(240.0, 1.0), (96.0, 0.55), (36.0, 0.25)],
+        &[(220.0, 1.0), (96.0, 0.6), (40.0, 0.3)],
     );
-    let detail = fbm2(xf, zf, seed.wrapping_add(523), &[(96.0, 1.0), (32.0, 0.45)]);
-    let raw_depth = (c.max_depth_m as f64) * core
-        + c.bottom_roughness * core * (stalactite.powf(1.3) - 0.28 + (detail - 0.5) * 0.35);
-    let min_thickness = (4.0 * core).max(2.0);
+    let detail = fbm2(xf, zf, seed.wrapping_add(523), &[(96.0, 1.0), (36.0, 0.45)]);
+    let raw_depth = (c.max_depth_m as f64) * (core + central_spire)
+        + c.bottom_roughness * core * (stalactite.powf(1.25) - 0.22 + (detail - 0.5) * 0.35);
+    let min_thickness = (10.0 * core).max(4.0);
     let bottom = (top as f64 - min_thickness)
         .min((c.surface_y as f64) - raw_depth)
         .floor() as i32;
@@ -217,6 +272,109 @@ fn sample_heights(x: i32, z: i32, c: &Config) -> Option<(i32, i32)> {
     } else {
         Some((bottom, top))
     }
+}
+
+/// 采样单座卫星浮岛或悬空岩礁。
+fn sample_satellite_body(
+    xf: f64,
+    zf: f64,
+    idx: usize,
+    spec: &SatelliteSpec,
+    c: &Config,
+) -> Option<(i32, i32)> {
+    let domain_r = c.radius_m as f64;
+    let rad = spec.angle_deg.to_radians();
+    let cx = rad.cos() * spec.dist_ratio * domain_r;
+    let cz = rad.sin() * spec.dist_ratio * domain_r;
+    let sat_r = (spec.radius_ratio * domain_r).max(12.0);
+    let max_r = sat_r * (1.0 + EDGE_JITTER);
+
+    let dx = xf - cx;
+    let dz = zf - cz;
+    let dist_sq = dx * dx + dz * dz;
+    if dist_sq > max_r * max_r {
+        return None;
+    }
+
+    let seed = (c.seed as u32).wrapping_add(((idx + 1) as u32).wrapping_mul(7919));
+    let dist = dist_sq.sqrt();
+    let edge_scale = (sat_r * 0.55).max(16.0);
+    let edge_noise = fbm2(
+        dx,
+        dz,
+        seed.wrapping_add(31),
+        &[(edge_scale, 1.0), (edge_scale * 0.45, 0.5)],
+    ) * 2.0
+        - 1.0;
+
+    let rho = (dist / sat_r) + EDGE_JITTER * edge_noise;
+    if rho >= 1.0 {
+        return None;
+    }
+    let rho_clamped = rho.max(0.0);
+
+    let base_y = (c.surface_y as f64) + spec.y_offset_ratio * (c.max_depth_m as f64);
+    let rim_falloff = 1.0 - smoothstep(0.78, 1.0, rho_clamped);
+    let relief_scale = if spec.is_spire { 0.45 } else { 0.58 };
+    let hill = fbm2(
+        dx,
+        dz,
+        seed.wrapping_add(137),
+        &[((sat_r * 0.65).max(24.0), 1.0), ((sat_r * 0.28).max(12.0), 0.45)],
+    );
+    let top_f = if spec.is_spire {
+        // 悬空岩礁：中间微尖、周边陡落，像天空碎岩山峰
+        base_y + (1.0 - rho_clamped).powf(0.75) * (c.top_amplitude * 0.85)
+            + (hill - 0.5) * c.top_amplitude * relief_scale
+    } else {
+        // 玩家领地卫星浮岛：中部平缓宜建、边缘温和收 cliff
+        base_y + (hill - 0.5) * c.top_amplitude * relief_scale * rim_falloff
+            - 6.0 * (1.0 - rim_falloff)
+    };
+    let top = (top_f + 0.5).floor() as i32;
+
+    let core_exp = if spec.is_spire { 1.15 } else { 0.85 };
+    let core = (1.0 - rho_clamped * rho_clamped).max(0.0).powf(core_exp);
+    let stalactite = ridged2(
+        dx,
+        dz,
+        seed.wrapping_add(443),
+        &[((sat_r * 0.5).max(20.0), 1.0), ((sat_r * 0.22).max(10.0), 0.5)],
+    );
+    let sat_depth = (c.max_depth_m as f64) * spec.depth_ratio;
+    let raw_depth = sat_depth * core
+        + (c.bottom_roughness * spec.depth_ratio) * core * (stalactite.powf(1.2) - 0.2);
+    let min_thickness = (6.0 * core).max(3.0);
+    let bottom = (top as f64 - min_thickness)
+        .min(base_y - raw_depth)
+        .floor() as i32;
+
+    if bottom > top {
+        None
+    } else {
+        Some((bottom, top))
+    }
+}
+
+/// 仅计算单列 `(bottom, top)`，供坡度评估与列构建共用（DRY）。
+fn sample_heights(x: i32, z: i32, c: &Config) -> Option<(i32, i32)> {
+    let xf = x as f64;
+    let zf = z as f64;
+    let outer = outer_bound_radius(c);
+    if xf * xf + zf * zf > outer * outer {
+        return None;
+    }
+
+    let mut acc = sample_main_body(xf, zf, c);
+    for (idx, spec) in SATELLITES.iter().enumerate() {
+        if let Some((b, t)) = sample_satellite_body(xf, zf, idx, spec, c) {
+            acc = match acc {
+                None => Some((b, t)),
+                Some((ab, at)) => Some((ab.min(b), at.max(t))),
+            };
+        }
+    }
+    acc
 }
 
 fn sample_column(x: i32, z: i32, c: &Config) -> Column {
@@ -403,7 +561,7 @@ impl Evaluator<'_> {
         let max_y = min_y + scale - 1;
         let node = self.columns.node(l, cell);
 
-        // 保守剪枝 1：整块完全在岛外或岛体垂直区间之外 -> 必为空气。
+        // 保守剪枝 1：整块完全在群岛外或岛体垂直区间之外 -> 必为空气。
         if !node.any_present || min_y > node.max_top || max_y < node.min_bottom {
             return Value::uniform(MAT_AIR);
         }
@@ -444,7 +602,7 @@ pub fn generate_body(level: i32, coord: [i32; 3], config: &Config) -> Vec<u8> {
     let max_x = canonical[0] + span as i32 - 1;
     let max_z = canonical[2] + span as i32 - 1;
 
-    // 水平外接圆外直接 O(1) 返回全空气，避免为 5 km 浮空岛外的空域做无意义采样。
+    // 水平外接圆外直接 O(1) 返回全空气，避免为 5 km 浮空群岛外的空域做无意义采样。
     if rect_outside_island(canonical[0], max_x, canonical[2], max_z, config) {
         return uniform_body(level, MAT_AIR);
     }
@@ -569,33 +727,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn galaxia_center_has_citadel_plateau_and_deep_tapered_keel() {
+    fn galaxia_archipelago_has_deep_main_island_sky_gaps_and_satellites() {
         let cfg = Config::default();
-        let (center_b, center_t) = sample_heights(0, 0, &cfg).expect("中心必须在岛内");
-        assert!(center_t >= 8 && center_t <= 16, "主城台地高度应在基准之上平缓抬升: {center_t}");
-        assert!(center_b <= -160, "中心倒锥应有厚实深度: {center_b}");
+        // 1. 中央主城高台与深厚倒锥山体
+        let (center_b, center_t) = sample_heights(0, 0, &cfg).expect("中心必须在主岛内");
+        assert!(center_t >= 14 && center_t <= 22, "主城台地应平缓抬升: {center_t}");
+        assert!(center_b <= -500, "主岛中心倒锥应有 500m+ 厚实山体: {center_b}");
 
-        // 2500 m 外围远端必须彻底为空（浮空岛有限半径）
+        // 2. 主岛与卫星岛之间存在采光云隙（约 1400 m 处南向空隙）
+        assert!(
+            sample_heights(0, -1400, &cfg).is_none(),
+            "主岛外缘与外圈卫星岛之间应留有采光天空缝隙"
+        );
+
+        // 3. 外圈卫星浮岛真实存在且比主岛更薄（验证南向门户垫脚岛 -88° @ 0.82 R）
+        let sat_rad = (-88.0_f64).to_radians();
+        let sx = (sat_rad.cos() * 0.82 * cfg.radius_m as f64) as i32;
+        let sz = (sat_rad.sin() * 0.82 * cfg.radius_m as f64) as i32;
+        let (sat_b, sat_t) = sample_heights(sx, sz, &cfg).expect("南向门户卫星岛必须存在");
+        assert!(sat_t < center_t, "南向垫脚卫星岛应略低于主岛以便接桥: {sat_t} vs {center_t}");
+        assert!((center_t - center_b) > (sat_t - sat_b));
+
+        // 4. 5 km 外围远端必须彻底为空
         assert!(sample_heights(3000, 0, &cfg).is_none());
         assert!(sample_heights(0, -3000, &cfg).is_none());
-
-        // 中心比边缘厚（倒锥特征）
-        let (edge_b, edge_t) = sample_heights(2250, 0, &cfg).expect("2250 m 仍在 2500 m 岛内");
-        assert!((center_t - center_b) > (edge_t - edge_b));
     }
 
     #[test]
     fn classify_region_matches_generated_body_exactly() {
         let cfg = Config {
             radius_m: 160,
-            citadel_radius_m: 48,
+            citadel_radius_m: 40,
             max_depth_m: 96,
             top_amplitude: 16.0,
-            bottom_roughness: 18.0,
+            bottom_roughness: 20.0,
             ..Config::default()
         };
         for level in [0, 1, 2] {
-            for (rx, rz) in [(0, 0), (-1, 0), (10, 10)] {
+            for (rx, rz) in [(0, 0), (-1, 0), (1, -2), (10, 10)] {
                 let bounds = column_bounds(level, [rx, rz], &cfg);
                 for ry in -4..=3 {
                     if let Some(m) = classify_region(level, ry, bounds, &cfg) {

@@ -16,8 +16,8 @@ defmodule MmoContracts.FloatingIsland do
 
   @default_alignment_m 16
   @galaxia_default_radius_m 2_500
-  @galaxia_default_altitude_m 1_000
-  @galaxia_default_min_y -256
+  @galaxia_default_altitude_m 1_600
+  @galaxia_default_min_y -640
   @galaxia_default_max_y 384
 
   @day_seconds 24 * 60 * 60
@@ -109,12 +109,13 @@ defmodule MmoContracts.FloatingIsland do
   def new(_), do: {:error, :invalid_config}
 
   @doc """
-  按 Galaxia 公会本部已拍板尺度构造配置：直径 5 km（半径 2500 m）、默认离地 1000 m（若未传 `waypoints` 则生成默认对齐路径）、
-  默认 16 m chunk 对齐。仍经 `new/1` 统一校验。
+  按 Galaxia 公会本部已拍板尺度（方案 A 浮空群岛）构造配置：领地外接直径 5 km（半径 2500 m，
+  中央 ~2.3 km 主城巨岛 + 9 座环绕卫星浮岛）、默认高度 1600 m（严格 16 m chunk 对齐）、底部包络覆盖 520 m+ 倒锥岩底。
+  仍经 `new/1` 统一校验。
   """
   @spec galaxia_default(map()) :: {:ok, t()} | {:error, term()}
   def galaxia_default(overrides \\ %{}) when is_map(overrides) do
-    # 1000 m 向下取 16 m 对齐为 992 m，向上为 1008 m；默认选用 1008 m（最接近 1 km 且严格 16 m 对齐）。
+    # 1600 m = 100 × 16 m，严格满足 16 m chunk 对齐，且位于体积云海之上、兼顾仰望比例与跨空大桥可施工性。
     altitude = aligned_nearest(@galaxia_default_altitude_m, @default_alignment_m)
 
     defaults = %{
