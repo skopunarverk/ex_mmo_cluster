@@ -149,7 +149,7 @@ impl Sim {
             .map(|&slot| self.node(slot))
             .collect::<Option<Vec<_>>>()?;
         let mut duration = duration;
-        for &(power, remaining) in sources.values() { duration = duration.min(remaining / power); }
+        for &(power, remaining) in sources.values() { duration = duration.min(remaining / power.abs()); }
         for n in &world {
             if n.burning && n.power > 0.0 { duration = duration.min(n.fuel.unwrap_or(0.0) / n.power); }
         }
@@ -182,7 +182,7 @@ impl Sim {
             let n = self.nodes.get_mut(slot as usize).and_then(Option::as_mut)?;
             if let Some(cell) = n.macro_cell {
                 if let Some(&(power, remaining)) = sources.get(&cell) {
-                    let rest = (remaining - power * elapsed).max(0.0);
+                    let rest = (remaining - power.abs() * elapsed).max(0.0);
                     if rest > 1.0e-9 { step.sources.push((cell, rest)); }
                 }
             }
@@ -353,6 +353,19 @@ mod tests {
         assert!(step.losses.is_empty() && step.combustion == 0.0 && step.changed == vec![0]);
         let n = s.node(0).unwrap();
         assert_eq!((n.hp, n.baseline, n.temperature), (7.0, Some(5.0), 301.0));
+    }
+
+    #[test]
+    fn negative_source_cools_cell_and_spends_absolute_remaining() {
+        let node = Node { temperature: 400.0, ambient: 300.0, capacity: 1000.0, faces: 0.0, ignition: None, ..sample() };
+        let (mut s, order) = sim(vec![node]);
+        s.hot.insert(7);
+        let step = s.step(&order, vec![], (vec![], vec![]), 1.0, 0.0, 0.01, EPSILON,
+                          &[(7, -2000.0, 1000.0)], &HashMap::new(), vec![], vec![], &[]).unwrap();
+        assert!((step.elapsed - 0.5).abs() < 1.0e-12);
+        assert!((step.supplied - (-1000.0)).abs() < 1.0e-6);
+        assert!((s.node(0).unwrap().temperature - 399.0).abs() < 1.0e-6);
+        assert!(step.sources.is_empty());
     }
 
     #[test]

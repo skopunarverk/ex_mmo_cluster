@@ -265,6 +265,39 @@ defmodule VoxelRegion.Magic.Program do
     end
   end
 
+  # 施法者远程调节（P2-B `act.adjust`）：
+  # - `target_op == "knob"`：校验 knob 存在于目录、允许 `"caster_adjust"` 调用、且 value_raw 落在旋钮区间；
+  # - `target_op` 为 `"release"` / `"rebuild_vent"`：强制 knob 与 value_raw 均为 0，保持唯一规范编码。
+  defp port_params(%Symbol{id: "act.adjust"}, values, catalog) do
+    by_name = Map.new(values, fn {slot, value, at} -> {slot.name, {value, at}} end)
+    {op, _op_at} = by_name["target_op"]
+    {code, knob_at} = by_name["knob"]
+    {value, val_at} = by_name["value_raw"]
+
+    case op do
+      "knob" ->
+        with {:ok, knob} <- fetch_port(catalog.knobs, code, {:unknown_knob, knob_at, code}),
+             :ok <-
+               expect(
+                 "caster_adjust" in knob.callable_by,
+                 {:knob_not_caster_adjustable, knob_at, knob.id}
+               ),
+             :ok <-
+               expect(
+                 knob_value_valid?(knob, value),
+                 {:out_of_range, val_at, "value_raw", value}
+               ) do
+          {:ok, %{"knob_id" => knob.id}}
+        end
+
+      _ ->
+        with :ok <- expect(code == 0, {:out_of_range, knob_at, "knob", code}),
+             :ok <- expect(value == 0, {:out_of_range, val_at, "value_raw", value}) do
+          {:ok, %{}}
+        end
+    end
+  end
+
   defp port_params(_symbol, _values, _catalog), do: {:ok, %{}}
 
   defp fetch_port(table, code, error) when is_map(table) do

@@ -1308,15 +1308,33 @@ defmodule VoxelRegion.World.Thermal do
   @doc "热账累加一项。"
   def ledger(thermal, key, value), do: Map.update(thermal, key, value, &(&1 + value))
 
-  # 同格已有热源（同一施法的脚下与目标、连续施法）时并入：余量与功率相加，仍在一个热提交内放完。
+  # 同格已有热源（同一施法的脚下与目标、连续施法或冷热叠加）时合并净余量：正值加热、负值吸热，均在一个热提交内放完。
   @doc "把能量作为 0.5 s 放完的有限热源落到目标宏格。"
   def deposit_heat(thermal, _target, energy) when energy <= 0, do: thermal
+  def deposit_heat(thermal, target, energy), do: apply_finite_heat(thermal, target, energy * 1.0)
 
-  def deposit_heat(thermal, target, energy) do
+  @doc "从目标宏格抽取有限热量（0.5 s 内完成的负功率吸热源，供 P2-A 冷端口释放与冷端温差取能使用）。"
+  def extract_heat(thermal, _target, energy) when energy <= 0, do: thermal
+  def extract_heat(thermal, target, energy), do: apply_finite_heat(thermal, target, -energy * 1.0)
+
+  defp apply_finite_heat(thermal, target, signed_j) do
     cell = Damage.macro(target)
-    source = Map.get(thermal.sources, cell, %{target: target, power_w: 0.0, remaining_j: 0.0})
-    source = %{source | power_w: source.power_w + energy / @deposit_seconds, remaining_j: source.remaining_j + energy}
-    %{thermal | sources: Map.put(thermal.sources, cell, source)}
+
+    prev_signed =
+      case Map.get(thermal.sources, cell) do
+        %{power_w: p, remaining_j: r} when p < 0 -> -r
+        %{remaining_j: r} -> r
+        nil -> 0.0
+      end
+
+    net = prev_signed + signed_j
+
+    if abs(net) < 1.0e-9 do
+      %{thermal | sources: Map.delete(thermal.sources, cell)}
+    else
+      source = %{target: target, power_w: net / @deposit_seconds, remaining_j: abs(net)}
+      %{thermal | sources: Map.put(thermal.sources, cell, source)}
+    end
   end
 
   # ---- 受保护区域：物理边界（理想绝热镜面）；无区域时全部原样返回。

@@ -1333,18 +1333,27 @@ defmodule VoxelRegion.World.Structures do
 
   @doc """
   结构节点在本次内核调用时的端口温度 T_port = T_ref + (E_th + 本拍已累计净热) / C_th（决策稿 §4.1）与限流参数
-  `{Φ_cap, t_lo, t_hi}`（设计 §5.3.1：t_lo = T_ref（P1 只有热端口），t_hi = min(T_ref + (E_cap − E_op)/C_th, T_chk)）。
+  `{Φ_cap, t_lo, t_hi}`（设计 §5.3.1：热端口 t_lo = T_ref，Q8 冷端口 t_lo = max(100 K, T_ref − (E_cap − E_op)/C_th)；
+  t_hi = min(T_ref + (E_cap − E_op)/C_th, T_chk)）。
   """
   def port(%Structure{} = s, heat_j, %Catalog{runtime: rt}) do
     temperature = s.t_ref_k + (s.e_th_mj / 1000 + heat_j) / s.c_th_j_per_k
+    room_k = (s.e_cap_mj - s.e_op_mj) / 1000 / s.c_th_j_per_k
+
+    t_lo =
+      if s.cold_port do
+        max(100.0, s.t_ref_k - room_k)
+      else
+        s.t_ref_k * 1.0
+      end
 
     t_hi =
       min(
-        s.t_ref_k + (s.e_cap_mj - s.e_op_mj) / 1000 / s.c_th_j_per_k,
+        s.t_ref_k + room_k,
         rt.thermal_check_temperature_k * 1.0
       )
 
-    {temperature, {s.phi_cap_w * 1.0, s.t_ref_k * 1.0, t_hi * 1.0}}
+    {temperature, {s.phi_cap_w * 1.0, t_lo * 1.0, t_hi * 1.0}}
   end
 
   # ---------------------------------------------------------------------------
@@ -1650,7 +1659,7 @@ defmodule VoxelRegion.World.Structures do
         {:terminated, type} ->
           # 终止类型即线上事件（Codec 唯一定义编号）。在飞行中终止（衰竭、〈满〉〈时〉触发的〈散〉等）的结构就地释放：
           # 终态快照的落点与飞行终点取飞行驱动已推进到的位置（释放落不进格，全部计入辐射账，见 `site/3`）。
-          ending = if contact?, do: :contact, else: type
+          ending = if contact? and body.ends_on_contact, do: :contact, else: type
           live = Codec.structure_end_live(ending)
 
           released_mj =
@@ -1661,6 +1670,7 @@ defmodule VoxelRegion.World.Structures do
             )
 
           state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, id))}
+          {state, spawned_records} = spawn_split_fragments(state, entry, requests, site)
 
           {state, bursts} =
             release(state, id, site.position, released_mj, body, wire.temperature_k)
@@ -1672,6 +1682,7 @@ defmodule VoxelRegion.World.Structures do
             "voxel_structure_end seq=#{state.seq + 1} sid=#{inspect(id)} cid=#{body.caster} live=#{live} type=#{ending} tick=#{tick} " <>
               "released_mj=#{released_mj} heat_mj=#{deposit.heat_mj} radiation_mj=#{deposit.radiation_mj} " <>
               "thermal_mj=#{deposit.thermal_mj} cell=#{inspect(site.deposit && Damage.macro(site.deposit))} protected=#{site.protected}" <>
+              if(map_size(spawned_records) > 0, do: " split_spawned=#{map_size(spawned_records)}", else: "") <>
               if(cell_count > 1, do: " cells=#{cell_count}", else: "") <>
               if(flight,
                 do: " in_flight=true flight_s=#{body.flight_s} path_m=#{path_m(body)}",
@@ -1682,7 +1693,10 @@ defmodule VoxelRegion.World.Structures do
           %{
             acc
             | state: state,
-              records: Map.put(acc.records, id, record(body, with_flight(wire, false), live)),
+              records:
+                acc.records
+                |> Map.put(id, record(body, with_flight(wire, false), live))
+                |> Map.merge(spawned_records),
               bursts: Map.merge(acc.bursts, bursts),
               ended: acc.ended + 1,
               rounding: acc.rounding + rounding
@@ -2103,15 +2117,24 @@ defmodule VoxelRegion.World.Structures do
       {put_entry(state, id, %{entry | structure: final, wire: wire}),
        %{structures: %{id => record(body, wire, 1)}}}
     else
+      ending = if ending == :contact and not body.ends_on_contact, do: :released, else: ending
+
       released_mj =
         Enum.sum(for o <- outputs, {:terminated, _, %{released_mj: mj}} <- o.events, do: mj)
 
       state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, id))}
+
+      {state, spawned_records} =
+        spawn_split_fragments(state, entry, Enum.flat_map(outputs, & &1.requests), site)
+
       {state, bursts} = release(state, id, body.rest, released_mj, body, wire.temperature_k)
       log_end(state, id, body, ending, s.last_tick + 1, released_mj, deposit, site, "hit=#{hit}")
 
-      {state,
-       with_bursts(%{structures: %{id => record(body, wire, Codec.structure_end_live(ending))}}, bursts)}
+      records =
+        %{id => record(body, wire, Codec.structure_end_live(ending))}
+        |> Map.merge(spawned_records)
+
+      {state, with_bursts(%{structures: records}, bursts)}
     end
   end
 
@@ -2224,10 +2247,22 @@ defmodule VoxelRegion.World.Structures do
       {:deposit_heat, mj, _cause}, {body, radiation} ->
         {body + mj, radiation}
 
-      {:release_thermal, mj, port}, {body, radiation} ->
+      {:extract_heat, mj, _limit, _cause}, {body, radiation} ->
+        {body, radiation - mj}
+
+      {:vent_heat, _dir, mj}, {body, radiation} ->
+        {body, radiation + mj}
+
+      {:vent_thermal, _dir, mj, _port}, {body, radiation} ->
+        {body, radiation + mj}
+
+      {:release_thermal, mj, port}, {body, radiation} when mj > 0 ->
         cap = max(0, trunc(target.tissue_c_j_per_k * (port - target.tissue_k) * 1000))
-        into = if mj > 0, do: min(mj, cap), else: 0
+        into = min(mj, cap)
         {body + into, radiation + mj - into}
+
+      {:release_thermal, mj, _port}, {body, radiation} ->
+        {body, radiation + mj}
     end)
   end
 
@@ -2501,10 +2536,93 @@ defmodule VoxelRegion.World.Structures do
             {deposit(state, site.deposit, mj), d |> Map.update!(key, &(&1 + mj)) |> Map.put(:cells, cells)}
         end
 
+      {:extract_heat, mj, limit_k, _cause}, {state, d} ->
+        if site.deposit == nil or mj <= 0 do
+          {state, %{d | radiation_mj: d.radiation_mj - mj}}
+        else
+          floor_k = max(100.0, limit_k)
+          cap = max(0, trunc(site.cell_c * (site.temperature_k - floor_k) * 1000))
+          drawn = min(mj, cap)
+          cells = if drawn > 0, do: MapSet.put(d.cells, Damage.macro(site.deposit)), else: d.cells
+
+          {extract(state, site.deposit, drawn),
+           %{
+             d
+             | thermal_mj: d.thermal_mj - drawn,
+               radiation_mj: d.radiation_mj - (mj - drawn),
+               cells: cells
+           }}
+        end
+
+      {:vent_heat, dir, mj}, {state, d} ->
+        case vent_target(state, site, dir) do
+          {nil, state} ->
+            {state, %{d | radiation_mj: d.radiation_mj + mj}}
+
+          {target, state} ->
+            cells = if mj > 0, do: MapSet.put(d.cells, Damage.macro(target)), else: d.cells
+            {deposit(state, target, mj), %{d | heat_mj: d.heat_mj + mj, cells: cells}}
+        end
+
+      {:vent_thermal, dir, mj, port}, {state, d} ->
+        case vent_target(state, site, dir) do
+          {nil, state} ->
+            {state, %{d | radiation_mj: d.radiation_mj + mj}}
+
+          {target, state} ->
+            cell_c = heat_capacity(state, target)
+            cell_t = temperature(state, target)
+            apply_thermal_release_single(state, d, target, cell_c, cell_t, mj, port)
+        end
+
+      {:split_spawn, _spec}, {state, d} ->
+        {state, d}
+
       {:release_thermal, mj, port}, {state, d} ->
         cond do
-          site.deposit == nil or mj <= 0 ->
+          site.deposit == nil or mj == 0 ->
             {state, %{d | radiation_mj: d.radiation_mj + mj}}
+
+          mj < 0 ->
+            if multi_cell_release?(site, abs(mj)) do
+              {weighted, state} = multi_cell_targets(state, site, abs(mj))
+              shares = distribute_mj(abs(mj), weighted)
+              floor_k = max(100.0, port)
+
+              {state, drawn_sum, rad_sum, cells} =
+                Enum.reduce(shares, {state, 0, 0, d.cells}, fn {target, share}, {s, dr, rad, cells} ->
+                  cell_c = heat_capacity(s, target)
+                  cell_t = temperature(s, target)
+                  cap = max(0, trunc(cell_c * (cell_t - floor_k) * 1000))
+                  drawn = min(share, cap)
+                  surplus = share - drawn
+
+                  if drawn > 0 do
+                    {extract(s, target, drawn), dr + drawn, rad + surplus,
+                     MapSet.put(cells, Damage.macro(target))}
+                  else
+                    {s, dr, rad + surplus, cells}
+                  end
+                end)
+
+              {state,
+               %{
+                 d
+                 | thermal_mj: d.thermal_mj - drawn_sum,
+                   radiation_mj: d.radiation_mj - rad_sum,
+                   cells: cells
+               }}
+            else
+              apply_thermal_release_single(
+                state,
+                d,
+                site.deposit,
+                site.cell_c,
+                site.temperature_k,
+                mj,
+                port
+              )
+            end
 
           multi_cell_release?(site, mj) ->
             {weighted, state} = multi_cell_targets(state, site, mj)
@@ -2535,16 +2653,15 @@ defmodule VoxelRegion.World.Structures do
              }}
 
           true ->
-            into = min(mj, max(0, trunc(site.cell_c * (port - site.temperature_k) * 1000)))
-            cells = if into > 0, do: MapSet.put(d.cells, Damage.macro(site.deposit)), else: d.cells
-
-            {deposit(state, site.deposit, into),
-             %{
-               d
-               | thermal_mj: d.thermal_mj + into,
-                 radiation_mj: d.radiation_mj + mj - into,
-                 cells: cells
-             }}
+            apply_thermal_release_single(
+              state,
+              d,
+              site.deposit,
+              site.cell_c,
+              site.temperature_k,
+              mj,
+              port
+            )
         end
     end)
   end
@@ -2620,6 +2737,76 @@ defmodule VoxelRegion.World.Structures do
           )
     }
 
+  defp extract(state, _target, 0), do: state
+
+  defp extract(state, target, mj),
+    do: %{
+      state
+      | thermal:
+          VoxelRegion.World.Thermal.extract_heat(
+            %{state.thermal | active: true},
+            target,
+            mj / 1000
+          )
+    }
+
+  defp apply_thermal_release_single(state, d, target, cell_c, cell_t, mj, port) when mj > 0 do
+    into = min(mj, max(0, trunc(cell_c * (port - cell_t) * 1000)))
+    cells = if into > 0, do: MapSet.put(d.cells, Damage.macro(target)), else: d.cells
+
+    {deposit(state, target, into),
+     %{
+       d
+       | thermal_mj: d.thermal_mj + into,
+         radiation_mj: d.radiation_mj + mj - into,
+         cells: cells
+     }}
+  end
+
+  defp apply_thermal_release_single(state, d, target, cell_c, cell_t, mj, port) when mj < 0 do
+    floor_k = max(100.0, port)
+    drawn = min(-mj, max(0, trunc(cell_c * (cell_t - floor_k) * 1000)))
+    cells = if drawn > 0, do: MapSet.put(d.cells, Damage.macro(target)), else: d.cells
+
+    {extract(state, target, drawn),
+     %{
+       d
+       | thermal_mj: d.thermal_mj - drawn,
+         radiation_mj: d.radiation_mj - (-mj - drawn),
+         cells: cells
+     }}
+  end
+
+  defp apply_thermal_release_single(state, d, _target, _cell_c, _cell_t, 0, _port), do: {state, d}
+
+  # 〈泄〉定向泄放目标格：沿 dir 取结构中心邻近宏格（先检查紧邻 1 格，跳过自身所在空气格时取同向第 1 个未细分可写热节点）。
+  # 若落入他人保护区或无实体热节点，返回 nil（余量进辐射账，不越权写他人地块）。
+  defp vent_target(state, %{position: {px, py, pz}, caster: caster}, dir) do
+    {dx, dy, dz} = vent_offset(dir)
+    base = {floor(px), floor(py), floor(pz)}
+    cell = {elem(base, 0) + dx, elem(base, 1) + dy, elem(base, 2) + dz}
+
+    if Access.writable?({:character, caster}, state.protection, [cell]) do
+      {cx, cy, cz} = cell
+      {target, state} = target_at({cx * 8 + 4, cy * 8 + 4, cz * 8 + 4}, state)
+
+      if match?(%{granularity: 0}, target) and heat_node?(state, target) do
+        {target, state}
+      else
+        {nil, state}
+      end
+    else
+      {nil, state}
+    end
+  end
+
+  defp vent_offset(:up), do: {0, 1, 0}
+  defp vent_offset(:down), do: {0, -1, 0}
+  defp vent_offset(:north), do: {0, 0, -1}
+  defp vent_offset(:south), do: {0, 0, 1}
+  defp vent_offset(:east), do: {1, 0, 0}
+  defp vent_offset(:west), do: {-1, 0, 0}
+
   # 按去向记账（Q4-8，整数 mJ）：净热、发光、灵炁辐射（泄漏与释放的辐射半、活动能、落不进格的热），
   # 沉积进格的泄漏热与终止释放（运转储能热半 + 热份额 + 动能）。
   defp account(state, ledgers, deposit) do
@@ -2628,8 +2815,8 @@ defmodule VoxelRegion.World.Structures do
     rounding = Enum.sum(for l <- ledgers, do: l.heat_rounding_mj)
 
     radiated =
-      sum.(:leak_radiation_mj) + sum.(:release_radiation_mj) + sum.(:activity_mj) +
-        deposit.radiation_mj
+      sum.(:leak_radiation_mj) + sum.(:release_radiation_mj) + sum.(:vent_radiation_mj) +
+        sum.(:memo_radiation_mj) + sum.(:activity_mj) + deposit.radiation_mj
 
     thermal =
       Enum.reduce(
@@ -2691,6 +2878,214 @@ defmodule VoxelRegion.World.Structures do
     |> Enum.sort_by(fn {other, n} -> {-n.leak_w * (1 - n.distance_m / r), other} end)
     |> Enum.take(rt.env_neighbor_max)
     |> Enum.map(&elem(&1, 1))
+  end
+
+  # ---------------------------------------------------------------------------
+  # P2-B：〈分〉碎片生成与〈改〉施法者远程调节
+  # ---------------------------------------------------------------------------
+
+  # 处理 `{:split_spawn, %{count, spread_deg, fragments}}`：
+  # - 受施法者单人结构上限 `structures_per_caster` 约束（T7 有界生成）；
+  # - 获准生成的碎片在命中/终止点周围按 `spread_deg` 对称展开，体积按 1/n 缩放、规则清空；
+  # - 超出配额未能生成的碎片立即走 `Structure.dissipate/2` 释放，保证全链路整数热账闭差恒为 0。
+  defp spawn_split_fragments(state, parent_entry, requests, site) do
+    case Enum.find(requests, &match?({:split_spawn, _}, &1)) do
+      nil ->
+        {state, %{}}
+
+      {:split_spawn, %{count: n, spread_deg: spread_deg, fragments: frags}} ->
+        parent_body = parent_entry.body
+        caster = parent_body.caster
+        own_count = Enum.count(all(state), fn {_, e} -> e.body.caster == caster end)
+        slots = max(0, state.magic.quotas.structures_per_caster - own_count)
+        {admitted, overflow} = Enum.split(frags, slots)
+        scale = :math.pow(n, -1.0 / 3.0)
+        {hx, hy, hz} = parent_body.half
+        child_half = {max(0.02, hx * scale), max(0.02, hy * scale), max(0.02, hz * scale)}
+        {cx, cy, cz} = site.position
+        spread_r = max(0.15, elem(child_half, 0) * 1.5) * :math.sin(spread_deg * :math.pi() / 180.0)
+        now_us = MmoContracts.ServerTime.server_us(state.server_clock)
+
+        {state, records} =
+          admitted
+          |> Enum.with_index()
+          |> Enum.reduce({state, %{}}, fn {frag, idx}, {acc_state, acc_rec} ->
+            angle = 2.0 * :math.pi() * idx / max(1, length(admitted))
+            pos = {cx + spread_r * :math.cos(angle), cy, cz + spread_r * :math.sin(angle)}
+
+            child_coupling =
+              Enum.filter(parent_body.coupling, &(&1 in [:thermal, :glow]))
+
+            child_body = %{
+              parent_body
+              | half: child_half,
+                size1_m: max(0.02, parent_body.size1_m * scale),
+                size2_mm:
+                  if(parent_body.shape == 0,
+                    do: 0,
+                    else: max(1, round(parent_body.size2_mm * scale))
+                  ),
+                size3_mm:
+                  if(parent_body.shape == 0,
+                    do: 0,
+                    else: max(1, round(parent_body.size3_mm * scale))
+                  ),
+                mass_g: parent_body.mass_g && parent_body.mass_g / n,
+                ends_on_contact: false,
+                coupling: child_coupling,
+                origin: pos,
+                velocity: {0.0, 0.0, 0.0},
+                t0_us: now_us,
+                flight_s: 0.0,
+                rest: pos,
+                flight: nil
+            }
+
+            child_wire =
+              Structure.refresh_wire(frag, with_flight(parent_entry.wire, false), state.magic)
+
+            child_entry = %{structure: frag, body: child_body, wire: child_wire}
+            acc_state = put_entry(acc_state, frag.id, child_entry)
+            {acc_state, Map.put(acc_rec, frag.id, record(child_body, child_wire, 1))}
+          end)
+
+        state =
+          Enum.reduce(overflow, state, fn frag, acc_state ->
+            {_ended, ov_out} = Structure.dissipate(frag, acc_state.magic)
+            {acc_state, ov_dep} = execute(acc_state, site, ov_out.requests)
+            account(acc_state, [ov_out.ledger], ov_dep)
+          end)
+
+        {state, records}
+    end
+  end
+
+  @doc """
+  施法者眼睛射线对自有运行中结构求交（P2-B `act.adjust` 目标锁定）：
+  在 `max_distance` 射程内返回最近命中的自有世界结构 `{:ok, id, distance, center}`；未命中返回 `:none`。
+  """
+  def raycast_own_structure(state, cid, {ox, oy, oz}, {dx, dy, dz}, max_distance) do
+    len = :math.sqrt(dx * dx + dy * dy + dz * dz)
+
+    if len < 1.0e-9 do
+      :none
+    else
+      dir = {dx / len, dy / len, dz / len}
+      now_us = MmoContracts.ServerTime.server_us(state.server_clock)
+
+      all(state)
+      |> Enum.reduce(nil, fn {id, entry}, best ->
+        body = entry.body
+
+        if entry.structure.status == :running and body.caster == cid and
+             body.anchor_type != @body_anchor and not is_map_key(entry, :delivery) do
+          center = position(entry, now_us)
+
+          case ray_hit_body({ox, oy, oz}, dir, center, body, max_distance) do
+            {:ok, t} when best == nil or t < elem(best, 1) -> {id, t, center}
+            _ -> best
+          end
+        else
+          best
+        end
+      end)
+      |> case do
+        nil -> :none
+        {id, dist, center} -> {:ok, id, dist, center}
+      end
+    end
+  end
+
+  defp ray_hit_body({ox, oy, oz}, {dx, dy, dz}, {cx, cy, cz}, %{shape: 0, size1_m: r}, max_d) do
+    mx = ox - cx
+    my = oy - cy
+    mz = oz - cz
+    b = mx * dx + my * dy + mz * dz
+    c = mx * mx + my * my + mz * mz - r * r
+    disc = b * b - c
+
+    if disc >= 0.0 do
+      sq = :math.sqrt(disc)
+      t = if -b - sq >= 0.0, do: -b - sq, else: -b + sq
+      if t >= 0.0 and t <= max_d, do: {:ok, t}, else: :miss
+    else
+      :miss
+    end
+  end
+
+  defp ray_hit_body({ox, oy, oz}, {dx, dy, dz}, {cx, cy, cz}, %{half: {hx, hy, hz}}, max_d) do
+    slabs = [
+      {ox, dx, cx - hx, cx + hx},
+      {oy, dy, cy - hy, cy + hy},
+      {oz, dz, cz - hz, cz + hz}
+    ]
+
+    Enum.reduce_while(slabs, {0.0, max_d}, fn {o, d, lo, hi}, {tmin, tmax} ->
+      if abs(d) < 1.0e-9 do
+        if o >= lo and o <= hi, do: {:cont, {tmin, tmax}}, else: {:halt, :miss}
+      else
+        t1 = (lo - o) / d
+        t2 = (hi - o) / d
+        {nmin, nmax} = {max(tmin, min(t1, t2)), min(tmax, max(t1, t2))}
+        if nmin <= nmax, do: {:cont, {nmin, nmax}}, else: {:halt, :miss}
+      end
+    end)
+    |> case do
+      :miss -> :miss
+      {tmin, _tmax} when tmin >= 0.0 and tmin <= max_d -> {:ok, tmin}
+      _ -> :miss
+    end
+  end
+
+  @doc """
+  对自有运行中结构执行施法者远程调节（P2-B `act.adjust`）：
+  由 `World.Casting.settle_adjust/5` 调用，执行旋钮调节、主动终止释放或重建泄放口并更新结构热账。
+  """
+  def apply_caster_adjust(state, id, cid, action, catalog) do
+    case Map.fetch(all(state), id) do
+      :error ->
+        {:error, :no_target}
+
+      {:ok, %{body: %{caster: other}}} when other != cid ->
+        {:error, :not_owner}
+
+      {:ok, %{delivery: _}} ->
+        {:error, :not_running}
+
+      {:ok, entry} ->
+        now_us = MmoContracts.ServerTime.server_us(state.server_clock)
+
+        case Structure.caster_adjust(entry.structure, action, catalog, now_us) do
+          {:error, reason} ->
+            {:error, reason}
+
+          {:ok, next_s, out} ->
+            {site, state} = site_at(state, entry.body)
+            {state, deposit} = execute(state, site, out.requests)
+            state = account(state, [out.ledger], deposit)
+            wire = Structure.refresh_wire(next_s, entry.wire, catalog)
+
+            if next_s.status != :running do
+              released_mj =
+                Enum.sum(for {:terminated, _, %{released_mj: mj}} <- out.events, do: mj)
+
+              state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, id))}
+              {state, bursts} = release(state, id, site.position, released_mj, entry.body, wire.temperature_k)
+              live = Codec.structure_end_live(:released)
+
+              extra =
+                with_bursts(
+                  %{structures: %{id => record(entry.body, with_flight(wire, false), live)}},
+                  bursts
+                )
+
+              {:ok, state, extra}
+            else
+              state = put_entry(state, id, %{entry | structure: next_s, wire: wire})
+              {:ok, state, %{structure_states: %{id => record(entry.body, wire, 1)}}}
+            end
+        end
+    end
   end
 
   # ---------------------------------------------------------------------------

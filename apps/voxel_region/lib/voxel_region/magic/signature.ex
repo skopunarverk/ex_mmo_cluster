@@ -59,7 +59,18 @@ defmodule VoxelRegion.Magic.Signature do
         missing -> [violation(position, nil, nil, :group_requires_all, missing)]
       end
 
-    per_glyph = Enum.flat_map(placed, &glyph_violations(&1, tags, position, catalog))
+    memo_enforced? = Map.has_key?(catalog.symbols, 43)
+
+    memo_rules =
+      MapSet.new(
+        for %{symbol: %{id: "cond.memo"}, glyph: g} <- placed,
+            r = g.params["rule"],
+            r != nil,
+            do: r
+      )
+
+    per_glyph =
+      Enum.flat_map(placed, &glyph_violations(&1, tags, memo_rules, memo_enforced?, position, catalog))
 
     per_symbol =
       placed
@@ -109,6 +120,8 @@ defmodule VoxelRegion.Magic.Signature do
   defp glyph_violations(
          %{glyph: glyph, symbol: symbol, priority: priority, part_index: part_index},
          tags,
+         memo_rules,
+         memo_enforced?,
          position,
          catalog
        ) do
@@ -123,7 +136,11 @@ defmodule VoxelRegion.Magic.Signature do
       {:requires_any, if(any_met, do: [], else: symbol.requires_any)},
       {:requires_by_param, missing(by_param(symbol.requires_by_param, glyph, symbol), tags)},
       {:excludes, Enum.filter(symbol.excludes, &MapSet.member?(tags, &1))},
-      {:refs, Enum.reject(symbol.refs, &earlier?(&1, glyph, symbol, position, priority))},
+      {:refs,
+       Enum.reject(
+         symbol.refs,
+         &earlier?(&1, glyph, symbol, memo_rules, memo_enforced?, position, priority)
+       )},
       {:callable_by, callable_missing}
     ]
     |> Enum.reject(fn {_, detail} -> detail == [] end)
@@ -146,10 +163,45 @@ defmodule VoxelRegion.Magic.Signature do
 
   defp port_requirements(_glyph, _symbol, _catalog), do: {[], []}
 
-  # 引用规则（设计 §11.4.3 第 6 条；v2.5 S1、v2.6 S4）：“在前”指严格在前；组引用 < 本组序号，规则引用 < 本规则
-  # 优先级。不另判越界：越界的值必然不在前，同样以 `refs` 报出。0xFF（无）解码为 nil，总是满足；
-  # 字节层已保证 `refs_enabled = false` 的槽只能是 0xFF。
-  defp earlier?(ref, glyph, symbol, position, priority) do
+  # 引用规则（设计 §11.4.3 第 6 条；v2.5 S1、v2.6 S4；P2-B N1 见证）：“在前”指严格在前；
+  # 组引用 < 本组序号，规则引用 < 本规则优先级。
+  # - `cond.memo` 的 `rule` 槽不得为 nil（0xFF），必须指向严格在前的规则；
+  # - `cond.timer` 的 `from` 槽若非 nil，除须严格在前外，本组还必须存在引用同一规则的 `cond.memo` 见证。
+  defp earlier?(
+         ref,
+         glyph,
+         %{id: "cond.memo"} = symbol,
+         _memo_rules,
+         _memo_enforced?,
+         _position,
+         priority
+       ) do
+    case param_value(glyph, symbol, ref.param) do
+      nil -> false
+      value -> priority != nil and value < priority
+    end
+  end
+
+  defp earlier?(
+         ref,
+         glyph,
+         %{id: "cond.timer"} = symbol,
+         memo_rules,
+         memo_enforced?,
+         _position,
+         priority
+       ) do
+    case param_value(glyph, symbol, ref.param) do
+      nil ->
+        true
+
+      value ->
+        priority != nil and value < priority and
+          (not memo_enforced? or MapSet.member?(memo_rules, value))
+    end
+  end
+
+  defp earlier?(ref, glyph, symbol, _memo_rules, _memo_enforced?, position, priority) do
     case {param_value(glyph, symbol, ref.param), ref.kind} do
       {nil, _} -> true
       {value, :group} -> value < position

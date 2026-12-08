@@ -242,6 +242,13 @@ defmodule VoxelRegion.Magic.Structure do
     failed_segments: 0,
     # 动量切片 4b（C5）：〈铰〉geo.hinge 确定性分段运动状态
     hinge: nil,
+    # 魔法 v3 P2-A：Q8 冷端口标记、〈泄〉定向泄放口（%{dir: atom, remaining: 0..3}）与〈汲〉温差取能开关
+    cold_port: false,
+    vent: nil,
+    harvest_enabled: nil,
+    # 魔法 v3 P2-B：〈记〉规则记忆锁存（%{rule_idx => latched_tick}）与发光耦合存在标记（便于远程调 0 W 后再调亮）
+    memos: %{},
+    glow_capable: false,
     # 欠账（1e-6 相干度）与其中来自干预剂量的部分
     debt_micro: 0,
     debt_int_micro: 0,
@@ -259,8 +266,17 @@ defmodule VoxelRegion.Magic.Structure do
     :release_radiation_mj,
     :release_thermal_mj,
     :kinetic_mj,
-    :structure_mech_work_mj
+    :structure_mech_work_mj,
+    :harvest_heat_mj,
+    :vent_heat_mj,
+    :vent_radiation_mj,
+    :vent_thermal_mj,
+    :memo_heat_mj,
+    :memo_radiation_mj,
+    :split_transfer_mj
   ]
+
+  @vent_dirs [:up, :down, :north, :south, :east, :west]
 
   @doc "热提交拍长（毫秒）。结构的一切计时都按拍号乘以它（D4）；World 的热提交节拍也取这个值（R9）。"
   def tick_ms, do: @tick_ms
@@ -297,7 +313,9 @@ defmodule VoxelRegion.Magic.Structure do
   ]
   @v6_record_keys @v5_record_keys ++ [:rate_mods, :knob_cooldowns, :thermal_enabled]
   @v6_contact_record_keys @v6_record_keys ++ [:contact_layer, :failed_segments]
-  @record_keys @v6_contact_record_keys ++ [:hinge]
+  @v6_hinge_record_keys @v6_contact_record_keys ++ [:hinge]
+  @v6_p2a_record_keys @v6_hinge_record_keys ++ [:cold_port, :vent, :harvest_enabled]
+  @record_keys @v6_p2a_record_keys ++ [:memos, :glow_capable]
   @rate_blocks [:thermal_transport, :combustion_chem, :mech_dissipation, :bio_metabolism]
   @signal_ops [:trigger, :gt, :lt, :eq, :rise, :fall]
 
@@ -338,6 +356,8 @@ defmodule VoxelRegion.Magic.Structure do
     with :ok <-
            check(
              sorted_keys == Enum.sort(@record_keys) or
+               sorted_keys == Enum.sort(@v6_p2a_record_keys) or
+               sorted_keys == Enum.sort(@v6_hinge_record_keys) or
                sorted_keys == Enum.sort(@v6_contact_record_keys) or
                sorted_keys == Enum.sort(@v6_record_keys) or
                sorted_keys == Enum.sort(@v5_record_keys),
@@ -351,7 +371,12 @@ defmodule VoxelRegion.Magic.Structure do
                thermal_enabled: true,
                contact_layer: nil,
                failed_segments: 0,
-               hinge: nil
+               hinge: nil,
+               cold_port: false,
+               vent: nil,
+               harvest_enabled: nil,
+               memos: %{},
+               glow_capable: Map.get(record, :glow_w, 0) > 0
              },
              record
            ),
@@ -393,6 +418,12 @@ defmodule VoxelRegion.Magic.Structure do
              :failed_segments
            ),
          :ok <- check(hinge?(record.hinge), :hinge),
+         :ok <- check(is_boolean(record.cold_port), :cold_port),
+         :ok <- check(vent?(record.vent), :vent),
+         :ok <-
+           check(record.harvest_enabled == nil or is_boolean(record.harvest_enabled), :harvest_enabled),
+         :ok <- check(memos?(record.memos), :memos),
+         :ok <- check(is_boolean(record.glow_capable), :glow_capable),
          :ok <-
            check(
              is_integer(record.debt_micro) and record.debt_micro >= 0 and
@@ -473,6 +504,19 @@ defmodule VoxelRegion.Magic.Structure do
   end
 
   defp hinge?(_), do: false
+
+  defp vent?(nil), do: true
+
+  defp vent?(%{dir: dir, remaining: rem} = v) when map_size(v) == 2,
+    do: dir in @vent_dirs and is_integer(rem) and rem in 0..3
+
+  defp vent?(_), do: false
+
+  defp memos?(%{} = m) do
+    Enum.all?(m, fn {k, v} -> is_integer(k) and k >= 0 and is_integer(v) and v >= 0 end)
+  end
+
+  defp memos?(_), do: false
 
   defp rate_mods?(mods) when is_map(mods) do
     Enum.all?(mods, fn {block, bp} ->
@@ -555,6 +599,12 @@ defmodule VoxelRegion.Magic.Structure do
          is_binary(sig) and op in @signal_ops and is_integer(t) and t >= 0 and is_boolean(p) and
            (last == nil or is_boolean(last))
 
+  defp reading?(%{kind: :timer_from, from: f, ticks: t, done: d} = r) when map_size(r) == 4,
+    do: is_integer(f) and f >= 0 and is_integer(t) and t >= 1 and is_boolean(d)
+
+  defp reading?(%{kind: :memo, rule: rule_idx, last_holds: last} = r) when map_size(r) == 3,
+    do: is_integer(rule_idx) and rule_idx >= 0 and (last == nil or is_boolean(last))
+
   defp reading?(_), do: false
 
   defp glyph_from_record(%{index: index, id: id, params: params} = g, %Catalog{symbols: symbols})
@@ -597,6 +647,8 @@ defmodule VoxelRegion.Magic.Structure do
 
     %Glyph{params: %{"energy_mj" => e_op}} = glyph!(group.energy, "energy.load")
 
+    vent_state = vent(group.shape)
+
     %__MODULE__{
       id: id,
       born_tick: born_tick,
@@ -616,8 +668,13 @@ defmodule VoxelRegion.Magic.Structure do
       glow_w: glow_w(group.quality),
       activity: activity(group.quality, e_op, e_min),
       rate_mods: rate_mods(group.quality),
-      contact_layer: contact_layer(group.quality),
+      contact_layer: contact_layer(group.quality, vent_state != nil),
       hinge: hinge(group.shape),
+      cold_port: e_th0 < 0,
+      vent: vent_state,
+      harvest_enabled: harvest_init(group.quality),
+      memos: %{},
+      glow_capable: Enum.any?(group.quality, &(&1.id == "cpl.glow")),
       rules: Enum.map(group.rules, &rule(&1, born_tick))
     }
   end
@@ -715,7 +772,7 @@ defmodule VoxelRegion.Magic.Structure do
     end
   end
 
-  defp contact_layer(quality) do
+  defp contact_layer(quality, has_vent?) do
     case Enum.find(quality, &(&1.id == "cpl.contact")) do
       %Glyph{
         params: %{
@@ -724,8 +781,10 @@ defmodule VoxelRegion.Magic.Structure do
           "enabled_init" => enabled_init
         }
       } ->
+        cap = if has_vent?, do: round(load_cap_mj * 0.85), else: load_cap_mj
+
         %{
-          load_cap_mj: load_cap_mj,
+          load_cap_mj: cap,
           thickness_mm: thickness_mm,
           enabled: enabled_init == "on" or enabled_init == 1,
           absorbed_mj: 0
@@ -734,6 +793,24 @@ defmodule VoxelRegion.Magic.Structure do
       nil ->
         nil
     end
+  end
+
+  defp vent(shape) do
+    case Enum.find(shape, &(&1.id == "geo.vent")) do
+      %Glyph{params: %{"dir" => dir}} -> %{dir: vent_dir(dir), remaining: 3}
+      nil -> nil
+    end
+  end
+
+  defp vent_dir("up"), do: :up
+  defp vent_dir("down"), do: :down
+  defp vent_dir("north"), do: :north
+  defp vent_dir("south"), do: :south
+  defp vent_dir("east"), do: :east
+  defp vent_dir("west"), do: :west
+
+  defp harvest_init(quality) do
+    if Enum.any?(quality, &(&1.id == "cpl.harvest")), do: true, else: nil
   end
 
   defp glyph!(glyphs, id),
@@ -776,8 +853,8 @@ defmodule VoxelRegion.Magic.Structure do
   # 〈时〉到期后在被消费前保持待决（`done` 为 false）；〈满〉的“上次量化值”只在未丢失的求值后更新（`last_q`）。
   defp reading(%Glyph{id: "cond.contact"}, _born_tick), do: %{kind: :contact, pending: false}
 
-  # P1 的〈时〉只能从出生起计（`from` 槽未启用引用，解码后恒为 nil）；P2 开放〈记〉起点时这里须一起实现。
-  # 到期拍 = 出生拍 + ⌈duration ÷ 拍长⌉（§5.4）。
+  # P1 的〈时〉从出生起计（`from == nil`）；P2-B 起允许 `from` 指向严格在前的规则号（须有同组〈记〉见证）。
+  # 到期拍 = 起点拍 + ⌈duration ÷ 拍长⌉（§5.4）。
   defp reading(
          %Glyph{id: "cond.timer", params: %{"duration_cs" => cs, "from" => nil}},
          born_tick
@@ -787,6 +864,22 @@ defmodule VoxelRegion.Magic.Structure do
          due_tick: born_tick + div(cs * 10 + @tick_ms - 1, @tick_ms),
          done: false
        }
+
+  defp reading(
+         %Glyph{id: "cond.timer", params: %{"duration_cs" => cs, "from" => from_rule}},
+         _born_tick
+       )
+       when is_integer(from_rule),
+       do: %{
+         kind: :timer_from,
+         from: from_rule,
+         ticks: max(1, div(cs * 10 + @tick_ms - 1, @tick_ms)),
+         done: false
+       }
+
+  defp reading(%Glyph{id: "cond.memo", params: %{"rule" => rule_idx}}, _born_tick)
+       when is_integer(rule_idx),
+       do: %{kind: :memo, rule: rule_idx, last_holds: nil}
 
   defp reading(
          %Glyph{
@@ -872,6 +965,11 @@ defmodule VoxelRegion.Magic.Structure do
     accepted = Enum.min([offered, trunc(s.phi_cap_w * @tick_ms), max(0, s.e_cap_mj - load_mj(s))])
     s = %{s | e_op_mj: s.e_op_mj + accepted}
 
+    # 第 4 步：〈汲〉温差取能（P2-A，设计 §5.2）：按卡诺效率 η = 1 − T_low/T_high 从热份额与环境温差转入 E_op，
+    # 每拍产出 ≤ 0.8·P_run·Δt（不能净覆盖底费），严格热力学闭账。
+    {s, harvest_requests, harvest_in, harvest_out, harvest_w} =
+      harvest_step(s, temperature_k, catalog)
+
     # 第 1、5 步：env、装载、修复上限；第 6 步：修复与欠账（含干预剂量），再加邻近终止释放剂量（不计入 debt_int，§5.5 R4）。
     env = environment(temperature_k, neighbors, embedded, catalog) + Map.get(inputs, :rate_env, 0.0)
     x = load_ratio(s)
@@ -898,9 +996,12 @@ defmodule VoxelRegion.Magic.Structure do
     # 第 8 步：泄漏批量沉积，阈值 Q_dep = min(10 kJ, 2 K × 所在格热容)。
     {s, deposit_requests, deposit_out} = deposit_leak(s, cell_c, rt)
 
-    # 第 10 步：终止检查。x* 用本拍按存续时长加权的 env（§7.3“按存续时长比例计入”）。
+    # 第 9 步：自动过载泄放（P2-A，设计 §5.5）：有〈泄〉且剩余次数 > 0，当 x ≥ 0.95 或欠账 ≥ 0.4 时沿泄放方向卸荷到 0.9·x*。
     effective_env = env + Enum.sum(Enum.map(fields, &(&1.env * &1.seconds / @tick_s)))
     x_star = steady_load(s, effective_env, feed_w, catalog)
+    {s, auto_vent_requests, auto_vent_out} = auto_vent(s, x_star, rt)
+
+    # 第 10 步：终止检查。x* 用本拍按存续时长加权的 env（§7.3“按存续时长比例计入”）。
     x_now = load_ratio(s)
 
     metrics = %{
@@ -913,14 +1014,20 @@ defmodule VoxelRegion.Magic.Structure do
       coherence: coherence(s, rt),
       dose: line.dose,
       leak_w: leak_paid / @tick_ms,
-      field_s: field_s
+      field_s: field_s,
+      harvest_w: harvest_w
     }
 
-    inflow = %{heat_mj: heat_mj, feed_mj: offered}
-    outflow = %{feed_rejected_mj: offered - accepted, light_mj: light, activity_mj: activity}
+    inflow = Map.merge(%{heat_mj: heat_mj, feed_mj: offered}, harvest_in)
+
+    outflow =
+      %{feed_rejected_mj: offered - accepted, light_mj: light, activity_mj: activity}
+      |> add_out(harvest_out)
+      |> add_out(deposit_out)
+      |> add_out(auto_vent_out)
+
     rejected = if offered > accepted, do: [{:caster_heat, offered - accepted}], else: []
-    requests = rejected ++ deposit_requests
-    outflow = add_out(outflow, deposit_out)
+    requests = rejected ++ harvest_requests ++ deposit_requests ++ auto_vent_requests
 
     {s, requests, outflow, events, triggered} =
       case termination(s, x_now, x_star, rt) do
@@ -930,11 +1037,29 @@ defmodule VoxelRegion.Magic.Structure do
             contact: contact,
             contact_hit: Map.get(inputs, :contact_hit, contact),
             contact_pressure: Map.get(inputs, :contact_pressure, 0),
+            heat_in_w: max(0, round(net_heat_j / @tick_s)),
+            heat_out_w: max(0, round(-net_heat_j / @tick_s)),
+            harvest_w: harvest_w,
             now_us: Map.get(inputs, :now_us, tick * @tick_ms * 1000)
           }
 
+          memos_before = map_size(s.memos)
           {s, triggered} = evaluate_rules(s, obs, tick, catalog)
-          {s, requests, outflow, [], triggered}
+          new_memos = map_size(s.memos) - memos_before
+
+          # 〈记〉写入锁存耗散（§2.3：每次新写入付 500 J 调整耗散，按释放热/辐射比例闭合出账）。
+          {s, memo_reqs, memo_out} =
+            if new_memos > 0 do
+              paid = min(new_memos * 500_000, max(0, s.e_op_mj - s.e_min_mj))
+              {m_heat, m_rad} = split(paid, rt.release_heat_fraction)
+
+              {%{s | e_op_mj: s.e_op_mj - paid}, deposit(m_heat, :memo),
+               %{memo_heat_mj: m_heat, memo_radiation_mj: m_rad}}
+            else
+              {s, [], %{}}
+            end
+
+          {s, requests ++ memo_reqs, add_out(outflow, memo_out), [], triggered}
 
         type ->
           {s, release_requests, release_out, event} = terminate(s, type, rt)
@@ -1100,9 +1225,9 @@ defmodule VoxelRegion.Magic.Structure do
     before = stored_mj(s)
     effective_now_us = now_us || tick * @tick_ms * 1000
 
-    s =
+    {s, requests, out} =
       if tick < Map.get(s.knob_cooldowns, knob.id, 0) do
-        s
+        {s, [], %{}}
       else
         dissipation_mj = round(knob.adjust_dissipation_j * 1000)
         paid_mj = min(dissipation_mj, max(0, s.e_op_mj - s.e_min_mj))
@@ -1119,29 +1244,235 @@ defmodule VoxelRegion.Magic.Structure do
 
     {s,
      %{
-       requests: [],
+       requests: requests,
        events: [],
        triggered: [],
-       ledger: ledger(before, s, %{}, %{}),
+       ledger: ledger(before, s, %{}, out),
        metrics: %{}
      }}
   end
 
+  # 〈分〉resp.split（P2-B，设计 §2.3 / T7）：
+  # 终止原结构，将全部剩余运转能、热份额、动能按整数均分（余数依次归前 rem 片）转移到 n 片无规则子碎片；
+  # 待沉积泄漏按常规热/辐射比例立刻结算。碎片无规则、无泄放口，永不再分裂，整笔账严格零和。
+  def respond(
+        %__MODULE__{status: :running, id: {seq, base_n}} = s,
+        %Glyph{id: "resp.split", params: %{"count" => n, "spread_deg" => spread_deg}},
+        %Catalog{runtime: rt},
+        _now_us
+      )
+      when is_integer(n) and n in 2..4 do
+    before = stored_mj(s)
+
+    {leak_heat, leak_rad} =
+      if s.pending_leak_mj > 0,
+        do: split(s.pending_leak_mj, rt.leak_heat_fraction),
+        else: {0, 0}
+
+    op_shares = divide_signed_int(s.e_op_mj, n)
+    th_shares = divide_signed_int(s.e_th_mj, n)
+    kin_shares = divide_signed_int(s.kinetic_mj, n)
+
+    fragments =
+      for i <- 0..(n - 1) do
+        %__MODULE__{
+          id: {seq, base_n + i + 1},
+          born_tick: s.last_tick,
+          last_tick: s.last_tick,
+          units: max(1, s.units / n),
+          precision: s.precision,
+          volume_m3: s.volume_m3 / n,
+          e_cap_mj: max(1, div(s.e_cap_mj, n)),
+          e_min_mj: max(1, div(s.e_min_mj, n)),
+          phi_cap_w: s.phi_cap_w / n,
+          r_base_per_s: s.r_base_per_s,
+          c_th_j_per_k: s.c_th_j_per_k && s.c_th_j_per_k / n,
+          t_ref_k: s.t_ref_k,
+          e_op_mj: Enum.at(op_shares, i),
+          e_th_mj: Enum.at(th_shares, i),
+          kinetic_mj: Enum.at(kin_shares, i),
+          pending_leak_mj: 0,
+          glow_w: div(s.glow_w, n),
+          activity: nil,
+          rate_mods: %{},
+          knob_cooldowns: %{},
+          thermal_enabled: s.thermal_enabled,
+          contact_layer: nil,
+          failed_segments: 0,
+          hinge: nil,
+          cold_port: s.cold_port,
+          vent: nil,
+          harvest_enabled: nil,
+          memos: %{},
+          glow_capable: s.glow_capable,
+          debt_micro: s.debt_micro,
+          debt_int_micro: s.debt_int_micro,
+          rules: [],
+          status: :running
+        }
+      end
+
+    transferred_mj = Enum.sum(Enum.map(fragments, &stored_mj/1))
+
+    s_end = %{
+      s
+      | e_op_mj: 0,
+        e_th_mj: 0,
+        kinetic_mj: 0,
+        pending_leak_mj: 0,
+        status: {:terminated, :released}
+    }
+
+    out = %{
+      leak_heat_mj: leak_heat,
+      leak_radiation_mj: leak_rad,
+      split_transfer_mj: transferred_mj
+    }
+
+    reqs =
+      deposit(leak_heat, :leak) ++
+        [{:split_spawn, %{count: n, spread_deg: spread_deg, fragments: fragments}}]
+
+    {s_end,
+     %{
+       requests: reqs,
+       events: [{:terminated, :released, %{released_mj: 0, split_count: n}}],
+       triggered: [],
+       ledger: ledger(before, s_end, %{}, out),
+       metrics: %{}
+     }}
+  end
+
+  @doc """
+  施法者远程调节（P2-B `act.adjust`，设计 §2.3 / v3 §3.1）：
+  调整耗散已由施法者远程支付，本函数不扣目标结构自身 `e_op_mj`。支持三种操作：
+  - `"knob"`：校验目标具备该旋钮对应能力且冷却已满，改写旋钮并登记冷却；
+  - `"release"`：主动终止并闭合释放目标结构；
+  - `"rebuild_vent"`：校验目标带有 `geo.vent`，将泄放余次重置为 3（清除 `:vent_damaged`）。
+  """
+  @spec caster_adjust(t(), Glyph.t(), Catalog.t(), non_neg_integer() | nil) ::
+          {:ok, t(), outputs()} | {:error, atom()}
+  def caster_adjust(s, glyph, catalog, now_us \\ nil)
+
+  def caster_adjust(
+        %__MODULE__{status: :running} = s,
+        %Glyph{id: "act.adjust", params: %{"target_op" => "release"}},
+        %Catalog{runtime: rt},
+        _now_us
+      ) do
+    before = stored_mj(s)
+    {s_end, requests, out, event} = terminate(s, :released, rt)
+
+    {:ok, s_end,
+     %{
+       requests: requests,
+       events: [event],
+       triggered: [],
+       ledger: ledger(before, s_end, %{}, out),
+       metrics: %{}
+     }}
+  end
+
+  def caster_adjust(
+        %__MODULE__{status: :running, vent: nil},
+        %Glyph{id: "act.adjust", params: %{"target_op" => "rebuild_vent"}},
+        %Catalog{},
+        _now_us
+      ),
+      do: {:error, :no_vent}
+
+  def caster_adjust(
+        %__MODULE__{status: :running, vent: %{} = v} = s,
+        %Glyph{id: "act.adjust", params: %{"target_op" => "rebuild_vent"}},
+        %Catalog{},
+        _now_us
+      ) do
+    before = stored_mj(s)
+    s_new = %{s | vent: %{v | remaining: 3}}
+
+    {:ok, s_new,
+     %{
+       requests: [],
+       events: [],
+       triggered: [],
+       ledger: ledger(before, s_new, %{}, %{}),
+       metrics: %{}
+     }}
+  end
+
+  def caster_adjust(
+        %__MODULE__{status: :running, last_tick: tick} = s,
+        %Glyph{
+          id: "act.adjust",
+          params: %{"target_op" => "knob", "knob_id" => knob_id, "value_raw" => value}
+        },
+        %Catalog{} = catalog,
+        now_us
+      ) do
+    knob = Map.fetch!(catalog.knobs, knob_id)
+
+    cond do
+      not supports_knob?(s, knob.id) ->
+        {:error, :unsupported_knob}
+
+      tick < Map.get(s.knob_cooldowns, knob.id, 0) ->
+        {:error, :knob_cooldown}
+
+      true ->
+        before = stored_mj(s)
+        effective_now_us = now_us || tick * @tick_ms * 1000
+        cooldown_ticks = div(knob.cooldown_cs * 10 + @tick_ms - 1, @tick_ms)
+
+        {s_new, requests, out} =
+          %{s | knob_cooldowns: Map.put(s.knob_cooldowns, knob.id, tick + cooldown_ticks)}
+          |> apply_knob(knob.id, value, catalog, effective_now_us)
+
+        {:ok, s_new,
+         %{
+           requests: requests,
+           events: [],
+           triggered: [],
+           ledger: ledger(before, s_new, %{}, out),
+           metrics: %{}
+         }}
+    end
+  end
+
+  def caster_adjust(_s, _glyph, _catalog, _now_us), do: {:error, :not_running}
+
+  defp supports_knob?(s, "glow.power"), do: s.glow_capable or s.glow_w > 0
+  defp supports_knob?(s, "rate.k"), do: map_size(s.rate_mods) > 0
+  defp supports_knob?(s, "thermal.enabled"), do: s.c_th_j_per_k != nil
+  defp supports_knob?(s, "contact.enabled"), do: s.contact_layer != nil
+  defp supports_knob?(s, "hinge.target_angle"), do: s.hinge != nil
+  defp supports_knob?(s, "vent.discharge_to"), do: s.vent != nil
+  defp supports_knob?(s, "harvest.enabled"), do: is_boolean(s.harvest_enabled)
+  defp supports_knob?(_s, _id), do: false
+
+  # 整数有符号守恒均分：保证所有份额之和精确等于 total（支持负热份额）。
+  defp divide_signed_int(total, n) when is_integer(total) and is_integer(n) and n > 0 do
+    q = div(total, n)
+    r = rem(total, n)
+    step = if r >= 0, do: 1, else: -1
+    count = abs(r)
+    for i <- 0..(n - 1), do: if(i < count, do: q + step, else: q)
+  end
+
   defp apply_knob(s, "glow.power", value, _catalog, _now_us),
-    do: %{s | glow_w: min(value, trunc(s.phi_cap_w))}
+    do: {%{s | glow_w: min(value, trunc(s.phi_cap_w))}, [], %{}}
 
   defp apply_knob(s, "rate.k", value, %Catalog{rate_modulation: rm}, _now_us) do
     clamped = value |> max(rm.rate_k_bp_min) |> min(rm.rate_k_bp_max)
-    %{s | rate_mods: Map.new(s.rate_mods, fn {block, _} -> {block, clamped} end)}
+    {%{s | rate_mods: Map.new(s.rate_mods, fn {block, _} -> {block, clamped} end)}, [], %{}}
   end
 
   defp apply_knob(s, "thermal.enabled", value, _catalog, _now_us),
-    do: %{s | thermal_enabled: value != 0}
+    do: {%{s | thermal_enabled: value != 0}, [], %{}}
 
   defp apply_knob(%__MODULE__{contact_layer: %{} = layer} = s, "contact.enabled", value, _catalog, _now_us),
-    do: %{s | contact_layer: %{layer | enabled: value != 0}}
+    do: {%{s | contact_layer: %{layer | enabled: value != 0}}, [], %{}}
 
-  defp apply_knob(s, "contact.enabled", _value, _catalog, _now_us), do: s
+  defp apply_knob(s, "contact.enabled", _value, _catalog, _now_us), do: {s, [], %{}}
 
   defp apply_knob(%__MODULE__{hinge: %{} = h} = s, "hinge.target_angle", value, _catalog, now_us) do
     target = value |> max(0) |> min(h.travel_cdeg) |> Kernel.*(1.0)
@@ -1155,19 +1486,151 @@ defmodule VoxelRegion.Magic.Structure do
         max(1, round(delta / h.speed_cdeg_s * 1_000_000))
       end
 
-    %{
-      s
-      | hinge: %{
-          h
-          | angle0_cdeg: cur,
-            target_cdeg: target,
-            t0_us: now_us,
-            t1_us: now_us + duration_us
-        }
-    }
+    {%{
+       s
+       | hinge: %{
+           h
+           | angle0_cdeg: cur,
+             target_cdeg: target,
+             t0_us: now_us,
+             t1_us: now_us + duration_us
+         }
+     }, [], %{}}
   end
 
-  defp apply_knob(s, "hinge.target_angle", _value, _catalog, _now_us), do: s
+  defp apply_knob(s, "hinge.target_angle", _value, _catalog, _now_us), do: {s, [], %{}}
+
+  defp apply_knob(%__MODULE__{vent: %{remaining: rem}} = s, "vent.discharge_to", value, %Catalog{runtime: rt}, _now_us)
+       when rem > 0 do
+    target_x = min(max(value, 0), 9500) / @basis_points
+    discharge_vent(s, target_x, rt)
+  end
+
+  defp apply_knob(s, "vent.discharge_to", _value, _catalog, _now_us), do: {s, [], %{}}
+
+  defp apply_knob(%__MODULE__{harvest_enabled: h} = s, "harvest.enabled", value, _catalog, _now_us)
+       when is_boolean(h),
+       do: {%{s | harvest_enabled: value != 0}, [], %{}}
+
+  defp apply_knob(s, "harvest.enabled", _value, _catalog, _now_us), do: {s, [], %{}}
+
+  # 〈汲〉温差取能（P2-A，设计 §5.2）：按卡诺效率 η = 1 − T_low/T_high 将温差热能转入 E_op，
+  # 单拍转入量 ≤ 0.8 × P_run(E) × Δt（无法净覆盖底费），且热/冷两方向严格守恒。
+  defp harvest_step(%__MODULE__{harvest_enabled: true, c_th_j_per_k: c_th} = s, t_env, catalog)
+       when is_number(c_th) do
+    t_port = port_temperature(s)
+    dt_k = abs(t_port - t_env)
+
+    if dt_k < 0.01 or t_port <= 0.0 or t_env <= 0.0 do
+      {s, [], %{}, %{}, 0}
+    else
+      t_low = min(t_port, t_env)
+      t_high = max(t_port, t_env)
+      eta = 1.0 - t_low / t_high
+      max_gain_mj = floor(0.8 * running_loss_w(s, load_mj(s), catalog) * @tick_s * 1000)
+      room_mj = max(0, s.e_cap_mj - load_mj(s))
+
+      cond do
+        # 热端口（T_port > T_env 且 E_th > 0）：从热份额消耗 q_h，转入 E_op 为 gain，余量 q_c 排废热。
+        t_port > t_env and s.e_th_mj > 0 ->
+          avail_qh = min(s.e_th_mj, floor(c_th * (t_port - t_env) * 1000))
+          gain = min(max_gain_mj, floor(avail_qh * eta))
+
+          if gain > 0 do
+            q_h = min(avail_qh, ceil(gain / eta))
+            gain = min(gain, q_h)
+            q_c = q_h - gain
+            s = %{s | e_th_mj: s.e_th_mj - q_h, e_op_mj: s.e_op_mj + gain}
+            reqs = if q_c > 0, do: [{:deposit_heat, q_c, :harvest}], else: []
+            {s, reqs, %{}, %{harvest_heat_mj: q_c}, round(gain / @tick_ms)}
+          else
+            {s, [], %{}, %{}, 0}
+          end
+
+        # 冷端口（T_port < T_env 且 E_th < 0）：从环境吸热 q_h = gain + q_c，转入 E_op 为 gain，冷端升温 q_c。
+        # 注意 |E_th| 减少 q_c，同时 E_op 增加 gain，净装载变化为 gain - q_c。
+        t_port < t_env and s.e_th_mj < 0 and eta < 1.0 ->
+          avail_qc = min(abs(s.e_th_mj), floor(c_th * (t_env - t_port) * 1000))
+          max_by_qc = floor(avail_qc * eta / (1.0 - eta))
+          # 装载增量 gain - q_c <= room_mj 必然对低 eta 成立，保守再钳制到 room_mj + avail_qc
+          gain = Enum.min([max_gain_mj, max_by_qc, room_mj + avail_qc])
+
+          if gain > 0 do
+            q_c = min(avail_qc, max(1, ceil(gain * (1.0 - eta) / eta)))
+            q_h = gain + q_c
+            s = %{s | e_th_mj: s.e_th_mj + q_c, e_op_mj: s.e_op_mj + gain}
+            reqs = [{:extract_heat, q_h, t_port, :harvest}]
+            {s, reqs, %{harvest_extract_mj: q_h}, %{}, round(gain / @tick_ms)}
+          else
+            {s, [], %{}, %{}, 0}
+          end
+
+        true ->
+          {s, [], %{}, %{}, 0}
+      end
+    end
+  end
+
+  defp harvest_step(s, _t_env, _catalog), do: {s, [], %{}, %{}, 0}
+
+  # 第 9 步自动过载泄放（设计 §5.5）：有〈泄〉且剩余次数 > 0，x ≥ 0.95 或欠账 ≥ 0.4 时泄放至 0.9·x*。
+  defp auto_vent(%__MODULE__{vent: %{remaining: rem}} = s, x_star, rt) when rem > 0 do
+    x_now = load_ratio(s)
+
+    if x_now >= 0.95 or s.debt_micro / @micro >= 0.4 do
+      target_x = min(max(0.9 * x_star, 0.0), x_now)
+      discharge_vent(s, target_x, rt)
+    else
+      {s, [], %{}}
+    end
+  end
+
+  defp auto_vent(s, _x_star, _rt), do: {s, [], %{}}
+
+  # 定向泄放执行：优先卸热份额 |E_th|，不足再卸 E_op（不低于 E_min），剩余次数减 1；严格闭账。
+  defp discharge_vent(%__MODULE__{vent: %{dir: dir, remaining: rem} = v} = s, target_x, rt) when rem > 0 do
+    target_load_mj = floor(target_x * s.e_cap_mj)
+    excess_mj = max(0, load_mj(s) - target_load_mj)
+
+    if excess_mj <= 0 do
+      {s, [], %{}}
+    else
+      # 1. 优先卸热份额（保持原有符号方向：热端口排正热，冷端口排负热份额吸热）
+      abs_th = abs(s.e_th_mj)
+      drop_th_abs = min(abs_th, excess_mj)
+      signed_th = if s.e_th_mj >= 0, do: drop_th_abs, else: -drop_th_abs
+      port_t = port_temperature(s)
+
+      # 2. 余量从 E_op 卸出（保底不低于 E_min）
+      rem_excess = excess_mj - drop_th_abs
+      drop_op = min(rem_excess, max(0, s.e_op_mj - s.e_min_mj))
+
+      if drop_th_abs == 0 and drop_op == 0 do
+        {s, [], %{}}
+      else
+        {vent_heat, vent_rad} = split(drop_op, rt.release_heat_fraction)
+
+        reqs =
+          (if signed_th != 0, do: [{:vent_thermal, dir, signed_th, port_t}], else: []) ++
+            (if vent_heat > 0, do: [{:vent_heat, dir, vent_heat}], else: [])
+
+        out = %{
+          vent_thermal_mj: signed_th,
+          vent_heat_mj: vent_heat,
+          vent_radiation_mj: vent_rad
+        }
+
+        s = %{
+          s
+          | e_th_mj: s.e_th_mj - signed_th,
+            e_op_mj: s.e_op_mj - drop_op,
+            vent: %{v | remaining: rem - 1}
+        }
+
+        {s, reqs, out}
+      end
+    end
+  end
 
   @doc "结构是否带有开启状态的接触层〈层〉（C3 护盾/硬墙阻挡判定）。"
   @spec contact_enabled?(t()) :: boolean()
@@ -1603,20 +2066,25 @@ defmodule VoxelRegion.Magic.Structure do
       contact: contact,
       contact_hit: contact_hit,
       contact_pressure: Map.get(obs, :contact_pressure, 0),
+      heat_in_w: Map.get(obs, :heat_in_w, 0),
+      heat_out_w: Map.get(obs, :heat_out_w, 0),
+      harvest_w: Map.get(obs, :harvest_w, 0),
       now_us: Map.get(obs, :now_us, tick * @tick_ms * 1000)
     }
 
     lost = reading_lost?(s, tick, rt)
+    watched = watched_memo_rules(s.rules)
 
-    {rules, triggered} =
+    {rules, {memos, triggered}} =
       s.rules
       |> Enum.with_index()
-      |> Enum.map_reduce([], fn {rule, index}, acc ->
-        observed = Enum.map(rule.readings, &observe(&1, s, obs_ctx, tick, rt))
+      |> Enum.map_reduce({s.memos, []}, fn {rule, index}, {memos_acc, acc} ->
+        s_view = %{s | memos: memos_acc}
+        observed = Enum.map(rule.readings, &observe(&1, s_view, obs_ctx, tick, rt))
         pending = %{rule | readings: Enum.map(observed, & &1.pending)}
 
         if rule.fired_tick == tick or not Enum.any?(observed, & &1.dirty) do
-          {pending, acc}
+          {pending, {memos_acc, acc}}
         else
           {outcome, rule} =
             cond do
@@ -1625,27 +2093,44 @@ defmodule VoxelRegion.Magic.Structure do
               true -> {:unmet, consumed(rule, observed)}
             end
 
+          # 被本组〈记〉监听的规则首次满足时，锁存发生拍号供后续规则读取或起算计时。
+          memos_next =
+            if outcome == :met and MapSet.member?(watched, index) and
+                 not Map.has_key?(memos_acc, index) do
+              Map.put(memos_acc, index, tick)
+            else
+              memos_acc
+            end
+
           case responses(rule, outcome) do
             [] ->
-              {rule, acc}
+              {rule, {memos_next, acc}}
 
             responses ->
               {%{rule | fired_tick: tick},
-               [
-                 %{
-                   rule: index,
-                   priority: rule.priority,
-                   outcome: outcome,
-                   responses: responses,
-                   contact: Enum.any?(rule.readings, &contact_reading?/1)
-                 }
-                 | acc
-               ]}
+               {memos_next,
+                [
+                  %{
+                    rule: index,
+                    priority: rule.priority,
+                    outcome: outcome,
+                    responses: responses,
+                    contact: Enum.any?(rule.readings, &contact_reading?/1)
+                  }
+                  | acc
+                ]}}
           end
         end
       end)
 
-    {%{s | rules: rules}, Enum.reverse(triggered)}
+    {%{s | rules: rules, memos: memos}, Enum.reverse(triggered)}
+  end
+
+  defp watched_memo_rules(rules) do
+    for rule <- rules,
+        %{kind: :memo, rule: r} <- rule.readings,
+        into: MapSet.new(),
+        do: r
   end
 
   defp consumed(rule, observed), do: %{rule | readings: Enum.map(observed, & &1.consumed)}
@@ -1683,6 +2168,34 @@ defmodule VoxelRegion.Magic.Structure do
       consumed: %{reading | done: due?},
       dirty: due? and not reading.done,
       holds: due?
+    }
+  end
+
+  defp observe(%{kind: :timer_from, from: r, ticks: dt, done: done} = reading, s, _obs, tick, _rt) do
+    case Map.get(s.memos, r) do
+      nil ->
+        %{pending: reading, consumed: reading, dirty: false, holds: false}
+
+      latched ->
+        due? = tick >= latched + dt
+
+        %{
+          pending: reading,
+          consumed: %{reading | done: due?},
+          dirty: due? and not done,
+          holds: due?
+        }
+    end
+  end
+
+  defp observe(%{kind: :memo, rule: r, last_holds: last} = reading, s, _obs, _tick, _rt) do
+    holds = Map.has_key?(s.memos, r)
+
+    %{
+      pending: reading,
+      consumed: %{reading | last_holds: holds},
+      dirty: last == nil or holds != last,
+      holds: holds
     }
   end
 
@@ -1778,6 +2291,11 @@ defmodule VoxelRegion.Magic.Structure do
 
   defp read_signal("contact.pressure", _s, obs, _rt), do: Map.get(obs, :contact_pressure, 0)
   defp read_signal("hinge.angle", s, obs, _rt), do: round(hinge_angle_cdeg(s, obs.now_us))
+  defp read_signal("thermal.heat_in", _s, obs, _rt), do: min(65_535, Map.get(obs, :heat_in_w, 0))
+  defp read_signal("thermal.heat_out", _s, obs, _rt), do: min(65_535, Map.get(obs, :heat_out_w, 0))
+  defp read_signal("vent.remaining", %__MODULE__{vent: %{remaining: rem}}, _obs, _rt), do: rem
+  defp read_signal("vent.remaining", _s, _obs, _rt), do: 0
+  defp read_signal("harvest.power", _s, obs, _rt), do: min(65_535, Map.get(obs, :harvest_w, 0))
 
   defp compare_signal(:gt, val, threshold), do: val > threshold
   defp compare_signal(:lt, val, threshold), do: val < threshold
@@ -1891,7 +2409,14 @@ defmodule VoxelRegion.Magic.Structure do
       load: unit_byte(x),
       coherence: unit_byte(coherence),
       status:
-        Enum.filter([overline: x > x_star, feeding: feed_mj > 0], &elem(&1, 1))
+        Enum.filter(
+          [
+            overline: x > x_star,
+            feeding: feed_mj > 0,
+            vent_damaged: match?(%{remaining: 0}, s.vent)
+          ],
+          &elem(&1, 1)
+        )
         |> Enum.map(&elem(&1, 0)),
       failed_segments: s.failed_segments,
       temperature_k: wire_temperature(s, port),
@@ -1926,7 +2451,10 @@ defmodule VoxelRegion.Magic.Structure do
 
   # 总装载 E = E_op + |E_th|（mJ）与装载比 x = E / E_cap（§4.3、§5.2）。
   defp load_mj(s), do: s.e_op_mj + abs(s.e_th_mj)
-  defp load_ratio(s), do: load_mj(s) / s.e_cap_mj
+
+  @doc "结构当前装载比 x = (E_op + |E_th|) / E_cap（§4.3、§5.2）。"
+  @spec load_ratio(t()) :: float()
+  def load_ratio(s), do: load_mj(s) / s.e_cap_mj
 
   # 相干度 C = 1 − c_d·debt（§4.3）。
   defp coherence(s, rt), do: 1 - rt.coherence_loss_per_debt * s.debt_micro / @micro
@@ -1939,7 +2467,7 @@ defmodule VoxelRegion.Magic.Structure do
     %{
       stored_before_mj: before,
       stored_after_mj: stored_mj(s),
-      in: Map.merge(%{heat_mj: 0, feed_mj: 0}, inflow),
+      in: Map.merge(%{heat_mj: 0, feed_mj: 0, harvest_extract_mj: 0}, inflow),
       out: Map.merge(Map.new(@out_keys, &{&1, 0}), outflow),
       heat_rounding_mj: 0.0
     }

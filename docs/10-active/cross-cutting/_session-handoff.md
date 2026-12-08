@@ -1,4 +1,20 @@
-# 当前会话接力：青岚 `20261206-qinglan`（Hello 61）如园性能与稳定性根治上线与后续方向（2026-12-06）
+# 当前会话接力：魔法 v3 P2-A / P2-B 双端闭环与全符号白话 UI（2026-12-08）
+
+**当前停点（双仓主干：`ex_mmo_cluster` `master` + 同级 `../Voxim` `main`）**：
+- **最新进度（2026-12-08，魔法 v3 P2-A & P2-B 双端闭环，零线协议变更，详见 [`../magic/2026-12-06-magic-p2-ports-and-rules-decision.md`](../magic/2026-12-06-magic-p2-ports-and-rules-decision.md)）**：
+  - **目录 v6 发布**：`apps/voxel_region/priv/magic/04b76e05ab30f6dc843283cff7bbf04ba1848d39af7ecccffae6ccdd5329559b.json`（27 已发布 / 20 预留 / 18 封存，0..64 连续无空洞；24 个预设，前 20 个既有预设逐字节不变；同步烘焙至 `../Voxim/Content/Voxel/Magic/DA_MagicCatalogV5.uasset`）。
+  - **P2-A（已闭环）**：完成 `circuit.ex` Seebeck-Peltier 卡诺效率审计（$\eta \le \eta_{\text{Carnot}}$），解除 `cpl.thermal` 的 `ambient_floor` 开放 Q8 冷端口制冷（最小功 $W_{\text{cold}}$ + 施法者脚下排热 `:cast_cold_reject_j` + 冷下界 `T_lo >= 100 K` + Rust `voxim_thermal` 负功率吸热源 + 负热份额终止吸热）；新增热流信号 `thermal.heat_in(8)` / `thermal.heat_out(9)`；晋升定向泄压口 `geo.vent(3)`（`-15%` 容量/承重、3 次过载/主动泄放、`:vent_damaged` 状态位、遵守保护区边界）与卡诺温差取能 `cpl.harvest(24)`（$\le 0.8 P_{\text{run}}\Delta t$，热/冷双侧守恒不可永动）；新增预设 `cold_trap`（「冷阱」）与 `thermal_harvester`（「温差取能炉」）。
+  - **P2-B（已闭环）**：开放 `limits.backup_modes = [0, 1, 2]` 与 `cond.timer(35)` 的 `from` 规则起点引用；晋升 `cond.memo(43)`「记住状态」（首次锁存扣 500 J 写入耗散 + N1 见证校验）、`resp.split(45)`「拆分」（整数守恒切分至 2–4 片无规则碎片，受单人配额约束且溢出自动闭账）、`resp.backup(53, in_program=false)`「兜底」（`:unmet` / `:undecidable` 分支 + 计价叠加）、`act.adjust(1)`「远程调节」（0x82 眼睛射线锁定自有运行中结构，支持改旋钮 / 主动消散 / 重建泄压口）；新增预设 `split_burst`（「分裂火球」）与 `staged_beacon`（「记忆延时灯」）。
+  - **Voxim 客户端直白命名与全量 Hover 卡片（已闭环）**：`VoxelSpellEditor.cpp` 与 `DA_VoxelGameplayConfig.uasset` 彻底去除单字尖括号与文言占位名，将全部 33 个符号、分段标题、参数与 12 信号 / 7 可调项改为直白中文名（`form.semblance` →「形状」、`geo.vent` →「泄压口」、`cpl.harvest` →「温差取能」等），并为左栏符石库与中栏步骤统一挂上带作用说明、前置依赖与可调参数的 `BuildHoverCard`。
+  - **实跑验证证据**：Rust `voxim_thermal` **26/26 passed**；Elixir `MIX_ENV=test mix compile --warnings-as-errors` **0 warnings**，`apps/voxel_region` 魔法全量 **192/192 passed**（含 `magic_p2a{,_world}_test.exs` 与 `magic_p2b{,_world}_test.exs` 全部真实 World+NIF 闭环 `gap == 0`），`apps/mmo_contracts` **288/288 passed**；UE 5.8 `VoximEditor` 编译通过，`Automation RunTests Voxim.Magic` **46/46 passed**（含 `PublishedP2APresets`、`PublishedP2BPresets`、`SymbolPlainLabelsAndHover`）。
+  - **下一步待推进**：
+    1. **魔法 P2-C**：接收供能（`cpl.receive` 21）、密钥锁（`cpl.key` 22）、传能链（`feed.chain` 28）、灵能护盾（`cpl.anima` 20）；
+    2. **魔法 P2-D**：外观（`cpl.appearance` 17）、折叠（`move.fold` 32）；
+    3. 后续联机视觉演示与 P2 整批推远端（推远端前需跑完整 CI 等价检查）。
+
+---
+
+# 历史会话接力：青岚 `20261206-qinglan`（Hello 61）如园性能与稳定性根治上线与后续方向（2026-12-06）
 
 **当前停点（双仓主干统一：`ex_mmo_cluster` `master` + 同级 `../Voxim` `main`）**：
 - **最新上线（2026-12-06，`20261206-qinglan`，Hello 61）**：

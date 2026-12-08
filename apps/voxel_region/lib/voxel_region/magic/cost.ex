@@ -145,13 +145,29 @@ defmodule VoxelRegion.Magic.Cost do
           %{}
       end
 
+    # 施法者远程调节（P2-B `act.adjust`）：调整耗散作为物理支出计入总价与注能耗时。
+    physical =
+      case action do
+        %Glyph{id: "act.adjust", params: %{"target_op" => "knob", "knob_id" => knob_id}} ->
+          %{"act.adjust" => round(Map.fetch!(catalog.knobs, knob_id).adjust_dissipation_j * 1000)}
+
+        %Glyph{id: "act.adjust", params: %{"target_op" => "release"}} ->
+          %{"act.adjust" => 500_000}
+
+        %Glyph{id: "act.adjust", params: %{"target_op" => "rebuild_vent"}} ->
+          %{"act.adjust" => 2_000_000}
+
+        _ ->
+          %{}
+      end
+
     %{
       units: Enum.sum(Enum.map(placed, & &1.units)),
       precision: 1 + Enum.sum(Enum.map(placed, & &1.precision)),
       # 只有施放处读数：施法者动作段只能声明 T6（目录加载时保证），T6 只读 site。
       rejects: rejects(placed, %{site: site}, catalog)
     }
-    |> Map.merge(construction(placed, %{}, 0.0, catalog, inject_s))
+    |> Map.merge(construction(placed, physical, 0.0, catalog, inject_s))
   end
 
   def quote_structure(
@@ -170,11 +186,16 @@ defmodule VoxelRegion.Magic.Cost do
     energy = glyph(group.energy, "energy.load").params["energy_mj"]
     kinetic = kinetic_mj(shape.params["mass_g"], find(group.motion, "act.throw"))
 
+    vent_factor = if find(group.shape, "geo.vent") != nil, do: 0.85, else: 1.0
+
     upkeep = %{
       units: units,
       precision: precision,
       volume_m3: volume,
-      e_cap_mj: round(rt.storage_density_j_per_m3 * volume * grade(group, "storage", rt) * 1000),
+      e_cap_mj:
+        round(
+          rt.storage_density_j_per_m3 * volume * grade(group, "storage", rt) * vent_factor * 1000
+        ),
       e_min_mj: round(rt.min_energy_per_complexity_j * units * precision * 1000),
       # Φ_cap = φ_A·A·g_Φ（§4.4）。P1 目录只发布〈热〉phi_grade = 1（槽区间 [1, 1]，v2.9 A3），g_Φ ≡ 1，
       # 所以这里不读该槽；P2 随〈容 吞吐〉开放 2、3 级时须在此乘上 g_Φ = grade_multipliers[grade − 1]
@@ -183,6 +204,8 @@ defmodule VoxelRegion.Magic.Cost do
       r_base_per_s:
         rt.repair_rate_per_s * repair_quality(placed, rt) * grade(group, "repair", rt),
       e_th0_mj: thermal.e_th0_mj,
+      w_cold_mj: thermal.w_cold_mj,
+      cold_reject_mj: thermal.cold_reject_mj,
       c_th_j_per_k: thermal.c_th_j_per_k,
       t_ref_k: t_ref_dk / 10,
       kinetic_mj: kinetic
@@ -190,7 +213,7 @@ defmodule VoxelRegion.Magic.Cost do
 
     physical = %{
       "energy.load" => energy,
-      "cpl.thermal" => max(0, thermal.e_th0_mj),
+      "cpl.thermal" => if(thermal.e_th0_mj < 0, do: thermal.w_cold_mj, else: thermal.e_th0_mj),
       "act.throw" => kinetic
     }
 
@@ -266,6 +289,12 @@ defmodule VoxelRegion.Magic.Cost do
   # 本组全部部件，按构造顺序排好：{符号, glyph, 部件序号, 单元, 精度, 性质类}，单元与精度已含从零定义的附加量。
   # 部件序号是规范字节中的 0 起序号（签名同一编号）。
   defp placements(%Group{} = group, catalog) do
+    backup_bonus =
+      case Map.get(catalog.symbols, 53) do
+        %{id: "resp.backup", units: u, precision: p} -> {u, p}
+        _ -> {0, 0}
+      end
+
     segments =
       [
         [group.form_anchor],
@@ -282,10 +311,34 @@ defmodule VoxelRegion.Magic.Cost do
         {Enum.with_index(glyphs, next), next + length(glyphs)}
       end)
 
+    # 带有〈否〉兜底的规则，将其内联响应所在部件叠加目录 resp.backup(53) 的 1/0 单元（不偏移其他部件的 part_index）。
+    backup_indices =
+      segments
+      |> Enum.drop(6)
+      |> Enum.chunk_every(3)
+      |> Enum.flat_map(fn
+        [_reads, _resps, [{_g, idx}]] -> [idx]
+        _ -> []
+      end)
+      |> MapSet.new()
+
     {ordered, _} =
       Enum.flat_map_reduce(segments, catalog.construction.rest_pose, fn segment, pose ->
         nearest_first(segment, pose, catalog, [])
       end)
+
+    ordered =
+      if MapSet.size(backup_indices) == 0 do
+        ordered
+      else
+        {bu, bp} = backup_bonus
+
+        Enum.map(ordered, fn part ->
+          if MapSet.member?(backup_indices, part.part_index),
+            do: %{part | units: part.units + bu, precision: part.precision + bp},
+            else: part
+        end)
+      end
 
     from_scratch(ordered, catalog)
   end
@@ -491,21 +544,50 @@ defmodule VoxelRegion.Magic.Cost do
   end
 
   # 〈热〉：E_th0_mJ = mass_g·c·(t0_dk − T_ref_dk)/10（整数；c 为奇数时对商四舍五入）；C_th = mass_g·c/1000 J/K。
+  # Q8 冷端口（T0 < T_ref 且目录已放开 ambient_floor）：最小制冷功
+  # W_cold = ⌈C_th·[T_ref·ln(T_ref/T0) − (T_ref − T0)]·1000⌉ mJ，
+  # 施法者脚下排热 cold_reject_mj = |E_th0| + W_cold，满足施法者/环境/结构三方严格零和；
+  # 若目录仍声明 ambient_floor（v5 P1 目录），沿用 P1 语义（w_cold_mj = 0、热份额项取 max(0, E_th0)）。
   # 签名保证写〈热〉必有质量（`requires_all: mass`）。
-  defp thermal(group, shape, t_ref_dk, %Catalog{semblance: %{specific_heat_j_per_kg_k: c}}) do
+  defp thermal(group, shape, t_ref_dk, %Catalog{
+         semblance: %{specific_heat_j_per_kg_k: c},
+         symbols: symbols
+       }) do
     case find(group.quality, "cpl.thermal") do
-      %Glyph{params: %{"t0_dk" => t0_dk}} ->
+      %Glyph{index: index, params: %{"t0_dk" => t0_dk}} ->
         mass_g = shape["mass_g"]
+        e_th0_mj = div_round(mass_g * c * (t0_dk - t_ref_dk), 10)
+        c_th = mass_g * c / 1000
+        cold_allowed? = "ambient_floor" not in symbols[index].numeric_checks
+
+        {w_cold_mj, cold_reject_mj} =
+          if cold_allowed? and t0_dk < t_ref_dk do
+            t0_k = t0_dk / 10
+            t_ref_k = t_ref_dk / 10
+            w_cold = ceil(c_th * (t_ref_k * :math.log(t_ref_k / t0_k) - (t_ref_k - t0_k)) * 1000)
+            {w_cold, abs(e_th0_mj) + w_cold}
+          else
+            {0, 0}
+          end
 
         %{
-          e_th0_mj: div_round(mass_g * c * (t0_dk - t_ref_dk), 10),
-          c_th_j_per_k: mass_g * c / 1000,
+          e_th0_mj: e_th0_mj,
+          w_cold_mj: w_cold_mj,
+          cold_reject_mj: cold_reject_mj,
+          c_th_j_per_k: c_th,
           t0_dk: t0_dk,
           t_ref_dk: t_ref_dk
         }
 
       nil ->
-        %{e_th0_mj: 0, c_th_j_per_k: nil, t0_dk: nil, t_ref_dk: t_ref_dk}
+        %{
+          e_th0_mj: 0,
+          w_cold_mj: 0,
+          cold_reject_mj: 0,
+          c_th_j_per_k: nil,
+          t0_dk: nil,
+          t_ref_dk: t_ref_dk
+        }
     end
   end
 

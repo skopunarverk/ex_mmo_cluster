@@ -219,7 +219,7 @@ fn domain_step(domain: ResourceArc<DomainResource>, duration: f64, exchange: f64
                sources: Vec<(u32, f64, f64)>, powers: Vec<(u32, f64)>, extra: Vec<AdvanceInput>,
                extra_contacts: Vec<(usize,usize,f64)>, extra_ambient: Vec<f64>, prefix: Radiation,
                requested: Vec<usize>) -> NifResult<StepOut> {
-    if sources.iter().any(|&(_, p, r)| !finite(&[p, r]) || p <= 0.0) || powers.iter().any(|&(_, p)| !p.is_finite()) {
+    if sources.iter().any(|&(_, p, r)| !finite(&[p, r]) || p == 0.0 || r < 0.0) || powers.iter().any(|&(_, p)| !p.is_finite()) {
         return Err(Error::BadArg);
     }
     let mut guard = lock_domain(&domain)?;
