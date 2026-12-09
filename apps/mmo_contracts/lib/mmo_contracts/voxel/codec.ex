@@ -426,15 +426,19 @@ defmodule MmoContracts.Voxel.Codec do
 
   def decode(<<0x83, _::binary>>), do: {:error, :invalid_message}
 
-  # 传送信标出发（Hello 41，Voxim Docs/Gameplay/Beacon.md），大端：request_id u64、client_intent_seq u32、scene u64、
-  # 出发信标 id（u8 长度 + UTF-8）、目的信标 id（同）。
+  # 传送信标出发（Hello 41，Voxim Docs/Gameplay/Beacon.md；Hello 63 允许 `from == ""` 表示从大地图任意位置无源信标出发），
+  # 大端：request_id u64、client_intent_seq u32、scene u64、出发信标 id（u8 长度 + UTF-8，可为空）、目的信标 id（u8 长度 + UTF-8，非空）。
   def decode(
         <<0x87, rid::64, seq::32, scene::64, nf, from::binary-size(nf), nt, to::binary-size(nt)>>
       )
-      when nf > 0 and nt > 0 do
-    {:ok,
-     {:voxel_beacon_travel,
-      %{request_id: rid, client_intent_seq: seq, logical_scene_id: scene, from: from, to: to}}}
+      when nf >= 0 and nt > 0 do
+    if String.valid?(from) and String.valid?(to) do
+      {:ok,
+       {:voxel_beacon_travel,
+        %{request_id: rid, client_intent_seq: seq, logical_scene_id: scene, from: from, to: to}}}
+    else
+      {:error, :invalid_message}
+    end
   end
 
   def decode(<<0x87, _::binary>>), do: {:error, :invalid_message}

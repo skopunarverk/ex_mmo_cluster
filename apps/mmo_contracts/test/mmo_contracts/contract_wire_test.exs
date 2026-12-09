@@ -136,19 +136,19 @@ defmodule MmoContracts.ContractWireTest do
   >>
 
   test "Hello 60 升级且拒绝旧版 Hello 59 / 57 / 56 / 55 / 54 / 53" do
-    assert Session.Codec.protocol_version() == 62
+    assert Session.Codec.protocol_version() == 63
 
     {:ok, packet} =
       Session.Codec.encode(%Session.Hello{
-        protocol_version: 62,
+        protocol_version: 63,
         kernel_id: <<1::256>>,
         profile_id: <<2::256>>
       })
 
-    <<prefix::binary-size(9), 62::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 63::16, tail::binary>> = IO.iodata_to_binary(packet)
 
-    assert {:ok, %Session.Hello{protocol_version: 62}} =
-             Session.Codec.decode(prefix <> <<62::16>> <> tail)
+    assert {:ok, %Session.Hello{protocol_version: 63}} =
+             Session.Codec.decode(prefix <> <<63::16>> <> tail)
 
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<59::16>> <> tail)
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<57::16>> <> tail)

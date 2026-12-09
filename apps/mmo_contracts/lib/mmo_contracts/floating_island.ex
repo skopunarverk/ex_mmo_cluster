@@ -587,7 +587,9 @@ defmodule MmoContracts.FloatingIsland do
   defp envelope_min_y(%{shape: :box, bounds: {{_, y0, _}, _}}), do: y0
 
   defp float_chunk_coord({x, y, z}),
-    do: {Integer.floor_div(floor(x), 16), Integer.floor_div(floor(y), 16), Integer.floor_div(floor(z), 16)}
+    do:
+      {Integer.floor_div(floor(x), 16), Integer.floor_div(floor(y), 16),
+       Integer.floor_div(floor(z), 16)}
 
   defp in_local_envelope_f?(
          %{shape: :cylinder, radius_m: r, min_y: min_y, max_y: max_y},
@@ -595,6 +597,7 @@ defmodule MmoContracts.FloatingIsland do
          margin_m
        ) do
     eff_r = r + margin_m
+
     eff_r > 0 and ly >= min_y - margin_m and ly <= max_y + margin_m and
       lx * lx + lz * lz <= eff_r * eff_r
   end

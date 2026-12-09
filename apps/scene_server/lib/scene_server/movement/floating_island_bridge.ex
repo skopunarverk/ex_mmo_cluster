@@ -94,7 +94,45 @@ defmodule SceneServer.Movement.FloatingIslandBridge do
 
   def cross_world_beacon?(_, _), do: false
 
-  @doc "异步执行跨世界传送信标出发校验，结果以 `{:beacon_prepared, key, result}` 发回调用方 Player。"
+  @doc "异步执行跨世界传送信标出发校验（Hello 63 支持 `from == \"\"` 从主世界任意位置无源信标出发），结果以 `{:beacon_prepared, key, result}` 发回调用方 Player。"
+  def prepare_beacon_async(
+        %{
+          routing: %{island: island, main_world: main_w, island_world: island_w} = routing,
+          snap: %{active_anchor: anchor}
+        },
+        key,
+        actor,
+        %{from: "", to: wire_to}
+      ) do
+    owner = self()
+    public_beacons = Map.get(routing, :public_beacons, MapSet.new())
+
+    spawn(fn ->
+      {to_w, to_id} = FloatingIsland.parse_wire_beacon_id(wire_to, island.id)
+      check_attuned? = not (to_w == island.id and MapSet.member?(public_beacons, to_id))
+
+      res =
+        with {:ok, dst_pid} <- resolve_world(to_w, main_w, island.id, island_w),
+             {:ok, dest} <-
+               VoxelRegion.World.beacon_check_destination(dst_pid, actor.cid, to_id,
+                 check_attuned: check_attuned?
+               ),
+             {:ok, dist_m} <-
+               FloatingIsland.cross_world_distance_m(
+                 "main",
+                 actor.position,
+                 to_w,
+                 dest.core_m,
+                 island.id,
+                 anchor
+               ) do
+          {:ok, dest.windup_base_s + dest.windup_per_km_s * (dist_m / 1000.0)}
+        end
+
+      send(owner, {:beacon_prepared, key, res})
+    end)
+  end
+
   def prepare_beacon_async(
         %{
           routing: %{island: island, main_world: main_w, island_world: island_w} = routing,
@@ -140,7 +178,10 @@ defmodule SceneServer.Movement.FloatingIslandBridge do
 
   @doc "异步执行跨世界传送信标落点提交，将浮空岛局部落点换算为主世界统一坐标后以 `{:beacon_committed, key, result}` 发回。"
   def commit_beacon_async(
-        %{routing: %{island: island, main_world: main_w, island_world: island_w}, snap: %{active_anchor: anchor}},
+        %{
+          routing: %{island: island, main_world: main_w, island_world: island_w},
+          snap: %{active_anchor: anchor}
+        },
         key,
         actor,
         %{to: wire_to}

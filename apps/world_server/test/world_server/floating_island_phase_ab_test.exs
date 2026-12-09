@@ -39,14 +39,51 @@ defmodule WorldServer.FloatingIslandPhaseABTest do
 
   defp start_test_world(root, cv, tag, opts \\ []) do
     vr_fixtures = Path.expand("../../../voxel_region/test/fixtures", __DIR__)
-    base = Jason.decode!(File.read!(Path.join(vr_fixtures, "combustion/b1aca50376c972b4d40b75f19bc6fb36a535e897e0ae73223e8b0e52235aa3ec.json")))
-    zero = for a <- ~w(damage damage.impact damage.impact.pick), do: %{"action" => a, "multiplier" => 0}
-    anchor_def = %{"material_id" => 88, "display_name" => "Anchor", "tags" => ["material.rock"],
-      "max_hp_per_macro" => 100, "defense" => 8, "density_kg_m3" => 2700, "beacon_anchor" => true, "responses" => zero}
-    tool_def = %{"tool_id" => 21, "id" => "beacon.use", "action" => "beacon.use", "power" => 1, "range_macro" => 8,
-      "interval_seconds" => 0.5, "reach_m" => 3, "windup_base_s" => 3, "windup_per_km_s" => 1}
-    catalog_data = %{base | "materials" => base["materials"] ++ [anchor_def], "tools" => base["tools"] ++ [tool_def],
-      "tags" => base["tags"] ++ [%{"id" => "beacon.use", "display_name" => "beacon.use"}]}
+
+    base =
+      Jason.decode!(
+        File.read!(
+          Path.join(
+            vr_fixtures,
+            "combustion/b1aca50376c972b4d40b75f19bc6fb36a535e897e0ae73223e8b0e52235aa3ec.json"
+          )
+        )
+      )
+
+    zero =
+      for a <- ~w(damage damage.impact damage.impact.pick),
+          do: %{"action" => a, "multiplier" => 0}
+
+    anchor_def = %{
+      "material_id" => 88,
+      "display_name" => "Anchor",
+      "tags" => ["material.rock"],
+      "max_hp_per_macro" => 100,
+      "defense" => 8,
+      "density_kg_m3" => 2700,
+      "beacon_anchor" => true,
+      "responses" => zero
+    }
+
+    tool_def = %{
+      "tool_id" => 21,
+      "id" => "beacon.use",
+      "action" => "beacon.use",
+      "power" => 1,
+      "range_macro" => 8,
+      "interval_seconds" => 0.5,
+      "reach_m" => 3,
+      "windup_base_s" => 3,
+      "windup_per_km_s" => 1
+    }
+
+    catalog_data = %{
+      base
+      | "materials" => base["materials"] ++ [anchor_def],
+        "tools" => base["tools"] ++ [tool_def],
+        "tags" => base["tags"] ++ [%{"id" => "beacon.use", "display_name" => "beacon.use"}]
+    }
+
     catalog_path = Path.join(root, "properties.json")
     File.write!(catalog_path, Jason.encode!(catalog_data))
     env_path = Path.join(vr_fixtures, "combustion/environment-radiation.json")
@@ -82,8 +119,17 @@ defmodule WorldServer.FloatingIslandPhaseABTest do
     main_r = {0, 47, 0}
     local_r = {0, 0, 0}
 
-    main_p = %Payload{level: 0, region: main_r, cells: :binary.copy(<<0::16-little>>, 66 * 66 * 66)}
-    island_p = %Payload{level: 0, region: local_r, cells: :binary.copy(<<10::16-little>>, 66 * 66 * 66)}
+    main_p = %Payload{
+      level: 0,
+      region: main_r,
+      cells: :binary.copy(<<0::16-little>>, 66 * 66 * 66)
+    }
+
+    island_p = %Payload{
+      level: 0,
+      region: local_r,
+      cells: :binary.copy(<<10::16-little>>, 66 * 66 * 66)
+    }
 
     main_snap = %CanonicalSnapshot{
       content_version: 9001,
@@ -92,7 +138,13 @@ defmodule WorldServer.FloatingIslandPhaseABTest do
       l0_max_exclusive: {1, 48, 1},
       regions: [{main_r, Payload.encode(main_p, %{}, 42, 9001)}],
       chunks: [
-        %ChunkOccupancy{coord: {0, 188, 0}, n: 16, scale_m: 1, origin_m: {0, 3008, 0}, cells: empty_cells}
+        %ChunkOccupancy{
+          coord: {0, 188, 0},
+          n: 16,
+          scale_m: 1,
+          origin_m: {0, 3008, 0},
+          cells: empty_cells
+        }
       ]
     }
 
@@ -103,7 +155,13 @@ defmodule WorldServer.FloatingIslandPhaseABTest do
       l0_max_exclusive: {1, 1, 1},
       regions: [{local_r, Payload.encode(island_p, %{}, 1043, 7777)}],
       chunks: [
-        %ChunkOccupancy{coord: {0, 0, 0}, n: 16, scale_m: 1, origin_m: {0, 0, 0}, cells: solid_cells}
+        %ChunkOccupancy{
+          coord: {0, 0, 0},
+          n: 16,
+          scale_m: 1,
+          origin_m: {0, 0, 0},
+          cells: solid_cells
+        }
       ]
     }
 
@@ -137,6 +195,7 @@ defmodule WorldServer.FloatingIslandPhaseABTest do
 
     # 1. 旧锚点（step 0）旁大陆直达桥（位于 step 1 包络外，换泊后须保留为“历史断桥”）
     bridge_cells = for y <- 2940..2945, do: {{0, y, -140}, 10}
+
     # 2. 新锚点（step 1 = {1600, 3008, 0}）航道内阻碍高塔（换泊前须被 AirwayClearance 拆除）
     tower_cells = for y <- 2990..2998, do: {{1600, y, 0}, 11}
     assert {:ok, _} = World.apply_edits(main_w, :operator, bridge_cells ++ tower_cells)
@@ -179,8 +238,14 @@ defmodule WorldServer.FloatingIslandPhaseABTest do
     assert bridge.snap.active_anchor == {0, 3008, 0}
 
     dir0 = WorldServer.FloatingIsland.merged_wire_beacon_directory(coord, 1)
-    assert Enum.any?(dir0, fn e -> e.id == "qinglan_square" and abs(elem(e.core, 1) - 65.0625) < 0.01 end)
-    assert Enum.any?(dir0, fn e -> e.id == "galaxia:palmin_cathedral" and abs(elem(e.core, 1) - 3039.0625) < 0.01 end)
+
+    assert Enum.any?(dir0, fn e ->
+             e.id == "qinglan_square" and abs(elem(e.core, 1) - 65.0625) < 0.01
+           end)
+
+    assert Enum.any?(dir0, fn e ->
+             e.id == "galaxia:palmin_cathedral" and abs(elem(e.core, 1) - 3039.0625) < 0.01
+           end)
 
     {:ok, prep0} =
       WorldServer.FloatingIsland.prepare_cross_world_beacon(
@@ -206,13 +271,16 @@ defmodule WorldServer.FloatingIslandPhaseABTest do
 
     # 6. 订阅收到实时锚点推送；岛上玩家随岛平移，主世界玩家原地不动
     assert_receive {:floating_island_anchor, ^snap1}, 1_000
+
     {_b_island, {:ride, {1600.5, 3039.0, -64.5}}} =
       FloatingIslandBridge.on_anchor_update(bridge, snap1, {0.5, 3039.0, -64.5})
+
     {_b_main, :stay} =
       FloatingIslandBridge.on_anchor_update(bridge, snap1, {0.5, 65.5, 0.5})
 
     # 7. 换泊后信标目录坐标与读条秒数随实时距离动态增长
     dir1 = WorldServer.FloatingIsland.merged_wire_beacon_directory(coord, 1)
+
     assert Enum.any?(dir1, fn e ->
              e.id == "galaxia:palmin_cathedral" and abs(elem(e.core, 0) - 1600.0625) < 0.01 and
                abs(elem(e.core, 1) - 3039.0625) < 0.01
@@ -258,7 +326,9 @@ defmodule WorldServer.FloatingIslandPhaseABTest do
 
   test "青岚上线收口：:global 跨节点发现协调器且 public_beacons (skybridge_gate) 免调谐登岛，其余岛信标仍需到场调谐" do
     main_w = start_test_world(tmp_dir("ql_main"), 7_701, :ql_main, beacons_all_attuned: false)
-    island_w = start_test_world(tmp_dir("ql_island"), 7_702, :ql_island, beacons_all_attuned: false)
+
+    island_w =
+      start_test_world(tmp_dir("ql_island"), 7_702, :ql_island, beacons_all_attuned: false)
 
     {:ok, island} =
       FloatingIsland.galaxia_default(%{
@@ -333,7 +403,12 @@ defmodule WorldServer.FloatingIslandPhaseABTest do
              WorldServer.FloatingIsland.prepare_cross_world_beacon(
                coord,
                actor,
-               %{from_world: "main", from: "qinglan_square", to_world: "galaxia", to: "skybridge_gate"}
+               %{
+                 from_world: "main",
+                 from: "qinglan_square",
+                 to_world: "galaxia",
+                 to: "skybridge_gate"
+               }
              )
 
     assert w > 3.0
@@ -355,7 +430,12 @@ defmodule WorldServer.FloatingIslandPhaseABTest do
              WorldServer.FloatingIsland.prepare_cross_world_beacon(
                coord,
                actor,
-               %{from_world: "main", from: "qinglan_square", to_world: "galaxia", to: "palmin_cathedral"}
+               %{
+                 from_world: "main",
+                 from: "qinglan_square",
+                 to_world: "galaxia",
+                 to: "palmin_cathedral"
+               }
              )
 
     key_deny = make_ref()
@@ -368,5 +448,57 @@ defmodule WorldServer.FloatingIslandPhaseABTest do
     )
 
     assert_receive {:beacon_prepared, ^key_deny, {:error, :not_attuned}}, 2_000
+
+    # 3. Hello 63 大地图无源信标远程出发（from: ""）：玩家远离任意信标，仍可经公共信标登岛并按玩家主世界位置计距
+    far_actor = %{cid: 777, position: {1000.0, 65.5, 0.0}}
+
+    assert FloatingIslandBridge.cross_world_beacon?(bridge, %{
+             from: "",
+             to: "galaxia:skybridge_gate"
+           })
+
+    key_map_ok = make_ref()
+
+    FloatingIslandBridge.prepare_beacon_async(
+      bridge,
+      key_map_ok,
+      far_actor,
+      %{from: "", to: "galaxia:skybridge_gate"}
+    )
+
+    assert_receive {:beacon_prepared, ^key_map_ok, {:ok, windup_map}}, 2_000
+
+    # 手算：按协调器当前实时锚点 {ax, ay, az}，skybridge_gate 局部核心 = (74.0625, -35.9375, -1859.9375)
+    # 主世界核心 = (ax + 74.0625, ay - 35.9375, az - 1859.9375)，到 far_actor (1000.0, 65.5, 0.0) 的欧氏距离：
+    {ax, ay, az} = bridge.snap.active_anchor
+    dx = 1000.0 - (ax + 74.0625)
+    dy = 65.5 - (ay - 35.9375)
+    dz = 0.0 - (az - 1859.9375)
+    expected_windup = 3.0 + 1.0 * (:math.sqrt(dx * dx + dy * dy + dz * dz) / 1000.0)
+    assert_in_delta windup_map, expected_windup, 1.0e-6
+
+    key_map_commit = make_ref()
+
+    FloatingIslandBridge.commit_beacon_async(
+      bridge,
+      key_map_commit,
+      far_actor,
+      %{from: "", to: "galaxia:skybridge_gate"}
+    )
+
+    expected_landing = {ax + 74.5, ay - 35.0, az - 1858.5}
+    assert_receive {:beacon_committed, ^key_map_commit, {:ok, ^expected_landing}}, 2_000
+
+    # 非公共岛信标走无源信标出发同样须已调谐，未调谐显式拒绝 :not_attuned
+    key_map_deny = make_ref()
+
+    FloatingIslandBridge.prepare_beacon_async(
+      bridge,
+      key_map_deny,
+      far_actor,
+      %{from: "", to: "galaxia:palmin_cathedral"}
+    )
+
+    assert_receive {:beacon_prepared, ^key_map_deny, {:error, :not_attuned}}, 2_000
   end
 end

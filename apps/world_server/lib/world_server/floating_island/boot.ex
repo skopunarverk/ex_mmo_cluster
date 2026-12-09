@@ -104,7 +104,9 @@ defmodule WorldServer.FloatingIsland.Boot do
     end
   end
 
-  defp parse_waypoints(nil), do: [{0, 3008, 0}, {1600, 3008, 0}, {1600, 3008, 1600}, {0, 3008, 1600}]
+  defp parse_waypoints(nil),
+    do: [{0, 3008, 0}, {1600, 3008, 0}, {1600, 3008, 1600}, {0, 3008, 1600}]
+
   defp parse_waypoints(""), do: parse_waypoints(nil)
 
   defp parse_waypoints(raw) do

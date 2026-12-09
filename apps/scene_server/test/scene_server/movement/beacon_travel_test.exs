@@ -206,15 +206,15 @@ defmodule SceneServer.Movement.BeaconTravelTest do
     {ctx, p, start}
   end
 
-  defp depart(p) do
+  defp depart(p, from \\ "qinglan", to \\ "ruyuan", seq \\ 50) do
     ref = make_ref()
 
     request = %{
       request_id: 3,
-      client_intent_seq: 50,
+      client_intent_seq: seq,
       logical_scene_id: 1,
-      from: "qinglan",
-      to: "ruyuan"
+      from: from,
+      to: to
     }
 
     Player.beacon_travel(p, identity(), request, {self(), ref})
@@ -225,6 +225,186 @@ defmodule SceneServer.Movement.BeaconTravelTest do
 
   test "放行：落点在当前窗口里，下一个 tick 直接 Relocate 到落点柱上的地面、不请求新窗口，回执一次" do
     released(enter())
+  end
+
+  # Hello 63：大地图任意位置无源信标出发（from == ""），真实流送 Scene + Player 透传空 from 与玩家当前位置，
+  # 读条完成直接 Relocate 落地；读条中走开超 0.25 m 照样打断回 :beacon_moved。
+  test "大地图无源信标出发（Hello 63，from: \"\"）：远离任意信标正常读条落地 Relocate" do
+    released(enter(), "")
+  end
+
+  test "大地图无源信标出发（Hello 63，from: \"\"）：读条中移动超 0.25 m 打断回 :beacon_moved" do
+    {ctx, p, _} = enter()
+    {ref, key, request} = depart(p, "", "ruyuan", 51)
+    assert request.from == ""
+    send(p, {:beacon_prepared, key, {:ok, 30.0}})
+    origin = Player.observe(p).state.position
+
+    Enum.reduce_while(5..80, nil, fn seq, _ ->
+      step(ctx, p, seq, 32767)
+      if :sys.get_state(p).action == nil, do: {:halt, seq}, else: {:cont, nil}
+    end)
+
+    assert_receive {^ref, {:error, :beacon_moved}}, 2000
+    {x0, _, _} = origin
+    {x1, _, _} = Player.observe(p).state.position
+    assert x1 - x0 > 0.25
+    refute_receive {:authority, {:commit_beacon, _, _, _}}, 50
+    refute_receive {:reliable, _, :voxel, %Voxel.Relocate{}}, 0
+  end
+
+  # Hello 63 跨世界浮空岛无源信标出发：真实流送 Scene + Player 挂载 FloatingIslandBridge 后，
+  # 远离任何信标直接发 from: "" → to: "galaxia:skybridge_gate"，经桥接跳过源信标、免调谐校验公共信标并完成 Relocate 落地。
+  test "浮空岛无源信标出发（Hello 63，from: \"\" → galaxia:skybridge_gate）：真实 Scene + Player 远程登岛且非公共信标拒未调谐" do
+    test_pid = self()
+    {:ok, island} = MmoContracts.FloatingIsland.galaxia_default()
+    anchor = {0, 3008, 0}
+
+    # 轻量岛域 World 替身：只响应 beacon_check_destination（校验绝不调用 beacon_check_source）。
+    island_world =
+      start_supervised!(%{
+        id: :island_world_stub,
+        start:
+          {Task, :start_link,
+           [
+             fn ->
+               loop = fn loop ->
+                 receive do
+                   {:"$gen_call", from,
+                    {:page_request, _req, {:beacon_check_destination, cid, id, opts}}} ->
+                     send(test_pid, {:island_dest_check, cid, id, opts})
+                     check_attuned? = Keyword.get(opts, :check_attuned, true)
+
+                     reply =
+                       cond do
+                         id == "skybridge_gate" and not check_attuned? ->
+                           {:ok,
+                            %{
+                              id: "skybridge_gate",
+                              core_m: {74.0625, -35.9375, -1859.9375},
+                              landing: {70.5, 558.0 - 3008.0, 40.5},
+                              windup_base_s: 0.02,
+                              windup_per_km_s: 0.01
+                            }}
+
+                         id == "palmin_cathedral" and check_attuned? ->
+                           {:error, :not_attuned}
+
+                         true ->
+                           {:error, :unexpected_check}
+                       end
+
+                     GenServer.reply(from, reply)
+                     loop.(loop)
+
+                   {:"$gen_call", from, {:page_request, _req, {:beacon_check_source, _, _}}} ->
+                     send(test_pid, :unexpected_source_check)
+                     GenServer.reply(from, {:error, :unexpected_source_check})
+                     loop.(loop)
+                 end
+               end
+
+               loop.(loop)
+             end
+           ]}
+      })
+
+    coord_name = :"Elixir.WorldServer.FloatingIsland.Galaxia"
+
+    _coord =
+      start_supervised!(%{
+        id: :galaxia_coord_stub,
+        start:
+          {Task, :start_link,
+           [
+             fn ->
+               Process.register(self(), coord_name)
+
+               snap = %{
+                 island_id: "galaxia",
+                 active_step: 0,
+                 active_anchor: anchor,
+                 next_move_at_us: 0
+               }
+
+               routing = %{
+                 island: island,
+                 active_anchor: anchor,
+                 main_world: self(),
+                 island_world: island_world,
+                 public_beacons: MapSet.new(["skybridge_gate"])
+               }
+
+               loop = fn loop ->
+                 receive do
+                   {:"$gen_call", from, {:subscribe, _pid}} ->
+                     GenServer.reply(from, {:ok, snap})
+                     loop.(loop)
+
+                   {:"$gen_call", from, :routing_info} ->
+                     GenServer.reply(from, routing)
+                     loop.(loop)
+                 end
+               end
+
+               loop.(loop)
+             end
+           ]}
+      })
+
+    wait(fn -> Process.whereis(coord_name) != nil end)
+    {ctx, p, start} = enter()
+
+    # 1. 非公共浮空岛信标：未调谐显式拒绝，且绝不触发源信标校验
+    deny_ref = make_ref()
+
+    Player.beacon_travel(
+      p,
+      identity(),
+      %{
+        request_id: 90,
+        client_intent_seq: 52,
+        logical_scene_id: 1,
+        from: "",
+        to: "galaxia:palmin_cathedral"
+      },
+      {self(), deny_ref}
+    )
+
+    assert_receive {:island_dest_check, 20, "palmin_cathedral", [check_attuned: true]}, 2000
+    assert_receive {^deny_ref, {:error, :not_attuned}}, 2000
+    refute_receive :unexpected_source_check, 50
+
+    # 2. 公共登岛信标 galaxia:skybridge_gate：from: "" 跳过源信标、免调谐通过读条并完成 Relocate 落地
+    ok_ref = make_ref()
+
+    Player.beacon_travel(
+      p,
+      identity(),
+      %{
+        request_id: 91,
+        client_intent_seq: 53,
+        logical_scene_id: 1,
+        from: "",
+        to: "galaxia:skybridge_gate"
+      },
+      {self(), ok_ref}
+    )
+
+    assert_receive {:island_dest_check, 20, "skybridge_gate", [check_attuned: false]}, 2000
+    assert_receive {:island_dest_check, 20, "skybridge_gate", [check_attuned: false]}, 2000
+    assert_receive {^ok_ref, {:ok, 0}}, 2000
+
+    assert_receive {:reliable, _, :voxel, %Voxel.Relocate{state: spawned}}, 2000
+    {lx, _, lz} = @landing
+    {_, ground_y, _} = start.state.position
+    assert spawned.position == {lx, ground_y, lz}
+    refute_receive :unexpected_source_check, 50
+    refute_receive {:authority, {:prepare_beacon, _, _, _}}, 50
+
+    step(ctx, p, 5, 0)
+    {x, _, z} = Player.observe(p).state.position
+    assert {x, z} == {lx, lz}
   end
 
   # 青岚驿 → 如园（出生窗口 y≈518，如园 y≈306）：落点在更低的窗口里。落脚点按新窗口的移动域向下找，不沿用首个窗口的下沿
@@ -261,8 +441,8 @@ defmodule SceneServer.Movement.BeaconTravelTest do
     assert :sys.get_state(p).failure == nil
   end
 
-  defp released({ctx, p, start}) do
-    {ref, key, request} = depart(p)
+  defp released({ctx, p, start}, from \\ "qinglan") do
+    {ref, key, request} = depart(p, from)
     assert {:error, :casting} = Player.tool_context(p, identity())
 
     send(p, {:beacon_prepared, key, {:ok, 0.05}})

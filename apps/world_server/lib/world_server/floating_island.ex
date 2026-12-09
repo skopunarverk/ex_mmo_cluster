@@ -183,7 +183,9 @@ defmodule WorldServer.FloatingIsland do
           GenServer.server(),
           %{cid: integer(), position: FloatingIsland.vec3f()},
           %{from_world: String.t(), from: String.t(), to_world: String.t(), to: String.t()}
-        ) :: {:ok, %{windup_s: float(), distance_m: float(), anchor: FloatingIsland.vec3i()}} | {:error, term()}
+        ) ::
+          {:ok, %{windup_s: float(), distance_m: float(), anchor: FloatingIsland.vec3i()}}
+          | {:error, term()}
   def prepare_cross_world_beacon(
         server,
         actor,
@@ -221,13 +223,22 @@ defmodule WorldServer.FloatingIsland do
           GenServer.server(),
           %{cid: integer()},
           %{to_world: String.t(), to: String.t()}
-        ) :: {:ok, %{world_id: String.t(), landing: FloatingIsland.vec3f(), anchor: FloatingIsland.vec3i()}} | {:error, term()}
+        ) ::
+          {:ok,
+           %{
+             world_id: String.t(),
+             landing: FloatingIsland.vec3f(),
+             anchor: FloatingIsland.vec3i()
+           }}
+          | {:error, term()}
   def commit_cross_world_beacon(server, actor, %{to_world: to_w, to: to_id}) do
     info = GenServer.call(server, :routing_info)
 
     with {:ok, dst_pid} <- resolve_world_ref(info, to_w),
          {:ok, %{landing: landing}} <-
-           VoxelRegion.World.beacon_check_destination(dst_pid, actor.cid, to_id, check_attuned: false) do
+           VoxelRegion.World.beacon_check_destination(dst_pid, actor.cid, to_id,
+             check_attuned: false
+           ) do
       {:ok, %{world_id: to_w, landing: landing, anchor: info.active_anchor}}
     end
   end
@@ -261,7 +272,10 @@ defmodule WorldServer.FloatingIsland do
 
   # 把本地注册名解析为集群可跨节点投递的 PID（如 peer Scene 节点调主节点 VoxelRegion.World）。
   defp resolve_pid(pid) when is_pid(pid), do: pid
-  defp resolve_pid(name) when is_atom(name) and not is_nil(name), do: Process.whereis(name) || name
+
+  defp resolve_pid(name) when is_atom(name) and not is_nil(name),
+    do: Process.whereis(name) || name
+
   defp resolve_pid(other), do: other
 
   defp normalize_public_beacons(nil), do: MapSet.new()

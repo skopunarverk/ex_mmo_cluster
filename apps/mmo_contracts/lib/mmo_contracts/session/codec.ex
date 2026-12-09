@@ -23,7 +23,9 @@ defmodule MmoContracts.Session.Codec do
   #           小批次仍发 kind 5，冻结样本字节不变，两端解码统一产出同一 `Voxel.PropertyBatch` 契约值）。
   # Hello 62：浮空岛权威锚点同步（control 流新增 kind 37 Session.FloatingIslandState，携带 island_id、active_step、
   #           16 m 对齐三维锚点、next_move_at_us 与 flags，客户端零重建平移浮空岛渲染根并自动初始化外部域）。
-  @protocol_version 62
+  # Hello 63：0x87 上行传送信标出发允许 `from == ""` 表示从大地图任意位置无源信标出发，
+  #           由服务端按玩家当前位置到目的信标核心计算读条时长；目的信标仍须非空、完好且已调谐（公共信标除外）。
+  @protocol_version 63
   @max_weather_frame_span_us 86_400_000_000
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()

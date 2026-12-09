@@ -20,7 +20,13 @@ defmodule MmoContracts.Voxel.ChunkOccupancy do
   def compact_128?(_), do: false
 
   @doc "按局部坐标 `{lx, ly, lz}` 读取单格增强 u8 编码（透明支持 16³ 扁平、128³ 扁平与 128³ `VXSC`）。"
-  def cell_at(%__MODULE__{n: 128, cells: <<"VXSC", macros::binary-size(4096), count::little-16, entries::binary>>}, {lx, ly, lz})
+  def cell_at(
+        %__MODULE__{
+          n: 128,
+          cells: <<"VXSC", macros::binary-size(4096), count::little-16, entries::binary>>
+        },
+        {lx, ly, lz}
+      )
       when lx >= 0 and lx < 128 and ly >= 0 and ly < 128 and lz >= 0 and lz < 128 do
     m_idx = div(lx, 8) + 16 * (div(ly, 8) + 16 * div(lz, 8))
 

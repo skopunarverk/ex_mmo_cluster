@@ -148,14 +148,51 @@ defmodule WorldServer.FloatingIslandTest do
 
     # 复用 voxel_region 测试目录并附加锚心石材料 88 与信标工具 21（同 BeaconWorldTest 口径）
     vr_fixtures = Path.expand("../../../voxel_region/test/fixtures", __DIR__)
-    base = Jason.decode!(File.read!(Path.join(vr_fixtures, "combustion/b1aca50376c972b4d40b75f19bc6fb36a535e897e0ae73223e8b0e52235aa3ec.json")))
-    zero = for a <- ~w(damage damage.impact damage.impact.pick), do: %{"action" => a, "multiplier" => 0}
-    anchor_def = %{"material_id" => 88, "display_name" => "Anchor", "tags" => ["material.rock"],
-      "max_hp_per_macro" => 100, "defense" => 8, "density_kg_m3" => 2700, "beacon_anchor" => true, "responses" => zero}
-    tool_def = %{"tool_id" => 21, "id" => "beacon.use", "action" => "beacon.use", "power" => 1, "range_macro" => 8,
-      "interval_seconds" => 0.5, "reach_m" => 3, "windup_base_s" => 3, "windup_per_km_s" => 1}
-    catalog_data = %{base | "materials" => base["materials"] ++ [anchor_def], "tools" => base["tools"] ++ [tool_def],
-      "tags" => base["tags"] ++ [%{"id" => "beacon.use", "display_name" => "beacon.use"}]}
+
+    base =
+      Jason.decode!(
+        File.read!(
+          Path.join(
+            vr_fixtures,
+            "combustion/b1aca50376c972b4d40b75f19bc6fb36a535e897e0ae73223e8b0e52235aa3ec.json"
+          )
+        )
+      )
+
+    zero =
+      for a <- ~w(damage damage.impact damage.impact.pick),
+          do: %{"action" => a, "multiplier" => 0}
+
+    anchor_def = %{
+      "material_id" => 88,
+      "display_name" => "Anchor",
+      "tags" => ["material.rock"],
+      "max_hp_per_macro" => 100,
+      "defense" => 8,
+      "density_kg_m3" => 2700,
+      "beacon_anchor" => true,
+      "responses" => zero
+    }
+
+    tool_def = %{
+      "tool_id" => 21,
+      "id" => "beacon.use",
+      "action" => "beacon.use",
+      "power" => 1,
+      "range_macro" => 8,
+      "interval_seconds" => 0.5,
+      "reach_m" => 3,
+      "windup_base_s" => 3,
+      "windup_per_km_s" => 1
+    }
+
+    catalog_data = %{
+      base
+      | "materials" => base["materials"] ++ [anchor_def],
+        "tools" => base["tools"] ++ [tool_def],
+        "tags" => base["tags"] ++ [%{"id" => "beacon.use", "display_name" => "beacon.use"}]
+    }
+
     catalog_path = Path.join(root, "properties.json")
     File.write!(catalog_path, Jason.encode!(catalog_data))
     env_path = Path.join(vr_fixtures, "combustion/environment-radiation.json")
@@ -164,7 +201,10 @@ defmodule WorldServer.FloatingIslandTest do
     # 仅使用极简空磁盘源（无需 worldgen 烘焙），在两座真实 VoxelRegion.World 上安装锚心石信标
     defmodule EmptySource do
       alias MmoContracts.Voxel.{Codec, Payload}
-      def open(opts), do: {:ok, %{root: Keyword.fetch!(opts, :root), cv: Keyword.fetch!(opts, :cv)}}
+
+      def open(opts),
+        do: {:ok, %{root: Keyword.fetch!(opts, :root), cv: Keyword.fetch!(opts, :cv)}}
+
       def content_version(s), do: s.cv
       def world_dir(s), do: s.root
       def ensure(_s, _l, _r), do: :ok

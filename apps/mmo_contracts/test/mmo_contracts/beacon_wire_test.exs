@@ -1,15 +1,26 @@
 defmodule MmoContracts.BeaconWireTest do
   @moduledoc """
-  只测试：传送信标线格式（Hello 41，Voxim `Docs/Gameplay/Beacon.md`）冻结样本，客户端 C++ 编解码对同一串手写字节。
+  只测试：传送信标线格式（Hello 41 / Hello 63，Voxim `Docs/Gameplay/Beacon.md`）冻结样本，客户端 C++ 编解码对同一串手写字节。
 
-  - 上行 0x87 出发：request_id u64、client_intent_seq u32、scene u64、出发 id（u8 长度 + UTF-8）、目的 id（同），大端。
+  - 上行 0x87 出发：request_id u64、client_intent_seq u32、scene u64、出发 id（u8 长度 + UTF-8，Hello 63 起允许为空串表示大地图无源信标出发）、目的 id（u8 长度 + UTF-8，非空），大端。
   - 下行 0x87 目录：request_id u64、条数 u16，每条 id（u8 长度）、站名（u16 长度 + UTF-8）、核心 x/y/z f64、已调谐 u8。
   """
   use ExUnit.Case, async: true
   @moduletag :t0
-  alias MmoContracts.Voxel.Codec
+  alias MmoContracts.{Session, Voxel.Codec}
 
-  test "上行出发帧解码；空 id 与截断拒绝" do
+  test "Hello 协议版本升至 63 且拒绝旧版本 62" do
+    assert Session.Codec.protocol_version() == 63
+    hello = %Session.Hello{protocol_version: 63, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+    assert {:ok, packet} = Session.Codec.encode(hello)
+    bytes = IO.iodata_to_binary(packet)
+    assert {:ok, ^hello} = Session.Codec.decode(bytes)
+
+    <<prefix::binary-size(9), 63::16, tail::binary>> = bytes
+    assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<62::16>> <> tail)
+  end
+
+  test "上行出发帧解码：正常源目的、Hello 63 空 from 无源信标出发、空 to 与非法 UTF-8 及截断拒绝" do
     bytes =
       <<0x87, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 1, 7, "qinglan", 6,
         "ruyuan">>
@@ -25,8 +36,32 @@ defmodule MmoContracts.BeaconWireTest do
                  to: "ruyuan"
                }}}
 
-    assert Codec.decode(<<0x87, 7::64, 9::32, 1::64, 0, 6, "ruyuan">>) ==
+    # Hello 63：from 长度 0（nf == 0）合法，表示从大地图任意位置无源信标出发。
+    map_bytes =
+      <<0x87, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 1, 0, 6, "ruyuan">>
+
+    assert Codec.decode(map_bytes) ==
+             {:ok,
+              {:voxel_beacon_travel,
+               %{
+                 request_id: 7,
+                 client_intent_seq: 9,
+                 logical_scene_id: 1,
+                 from: "",
+                 to: "ruyuan"
+               }}}
+
+    # 空 to（nt == 0）一律拒绝（无论 from 是否为空）。
+    assert Codec.decode(<<0x87, 7::64, 9::32, 1::64, 7, "qinglan", 0>>) ==
              {:error, :invalid_message}
+
+    assert Codec.decode(<<0x87, 7::64, 9::32, 1::64, 0, 0>>) == {:error, :invalid_message}
+
+    # 非法 UTF-8 字节序列拒绝。
+    assert Codec.decode(<<0x87, 7::64, 9::32, 1::64, 1, 0xFF, 6, "ruyuan">>) ==
+             {:error, :invalid_message}
+
+    assert Codec.decode(<<0x87, 7::64, 9::32, 1::64, 0, 1, 0xFF>>) == {:error, :invalid_message}
 
     assert Codec.decode(binary_part(bytes, 0, byte_size(bytes) - 1)) == {:error, :invalid_message}
   end

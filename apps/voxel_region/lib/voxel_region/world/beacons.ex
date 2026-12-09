@@ -10,8 +10,9 @@ defmodule VoxelRegion.World.Beacons do
     射线首个命中落在核心所在放置根 `{birth, 0}` 的实例子树任一格即可，不看命中格材料；核心不属于任何 prefab
     （旧式单格信标）时首个命中须就是核心格。开发期部署开关 `VOXIM_BEACONS_ALL_ATTUNED=1`（`config :voxel_region, :beacons_all_attuned`，
     测试用 World opt `:beacons_all_attuned`，不持久化）开启时，每个角色都视为已调谐全部信标，不写调谐账；关掉即回到只认调谐账。
-  - **出发**：Player 是读条 owner；World 只在开始（`prepare/3`）与结束（`commit/3`）各校验一次，返回读条秒数与落点。
-    读条 = 目录 `windup_base_s` + `windup_per_km_s` × 两核心距离（km）。
+  - **出发**：Player 是读条 owner；World 只在开始（`prepare/3`）与结束（`commit_travel/3`）各校验一次，返回读条秒数与落点。
+    从源信标出发时读条 = 目录 `windup_base_s` + `windup_per_km_s` × 两核心距离（km）；Hello 63 允许 `from == ""` 从地图任意位置
+    无源信标出发，此时不校验源信标与可达距离，按玩家当前位置到目的信标核心的距离计算读条。
   """
   import VoxelRegion.World.Canonical
   alias VoxelRegion.World.{Edits, Log, Observation, Prefabs, Tools}
@@ -120,20 +121,45 @@ defmodule VoxelRegion.World.Beacons do
     end
   end
 
-  @doc "校验目的信标完好（以及可选的已调谐检查），返回 `{:ok, %{id, core_m, landing}}`。"
+  @doc "校验目的信标完好（以及可选的已调谐检查），返回 `{:ok, %{id, core_m, landing, windup_base_s, windup_per_km_s}}` 供单域与跨世界桥接复用（DRY）。"
   def check_destination(state, cid, id, opts \\ []) do
     check_attuned? = Keyword.get(opts, :check_attuned, true)
+    tool = tool(state)
 
     with {:ok, dest, state} <- intact(state, id),
          true <- not check_attuned? or attuned?(state, cid, id) || {:error, :not_attuned} do
-      {{:ok, %{id: dest.id, core_m: core_m(dest), landing: dest.landing}}, state}
+      {{:ok,
+        %{
+          id: dest.id,
+          core_m: core_m(dest),
+          landing: dest.landing,
+          windup_base_s: tool["windup_base_s"],
+          windup_per_km_s: tool["windup_per_km_s"]
+        }}, state}
     else
       {:error, reason, state} -> {{:error, reason}, state}
       {:error, reason} -> {{:error, reason}, state}
     end
   end
 
-  @doc "出发开始：源在可达距离内且完好、目的已调谐且完好；返回 `{{:ok, windup_s} | {:error, reason}, state}`。"
+  @doc """
+  出发开始：
+  - `from == ""`（Hello 63，地图任意位置无源信标出发）：不校验源信标与可达距离、不判 `:same_beacon`，
+    目的须完好且已调谐，按玩家当前位置到目的信标核心计算读条；
+  - `from != ""`：源在可达距离内且完好、目的已调谐且完好、源目的不同，按两核心距离计算读条。
+  返回 `{{:ok, windup_s} | {:error, reason}, state}`。
+  """
+  def prepare(state, actor, %{from: "", to: to}) do
+    case check_destination(state, actor.cid, to, check_attuned: true) do
+      {{:ok, dest}, state} ->
+        km = distance(actor.position, dest.core_m) / 1000
+        {{:ok, dest.windup_base_s + dest.windup_per_km_s * km}, state}
+
+      {{:error, reason}, state} ->
+        {{:error, reason}, state}
+    end
+  end
+
   def prepare(state, actor, %{from: from, to: to}) do
     with {{:ok, source}, state} <- check_source(state, actor, from),
          {{:ok, dest}, state} <- check_destination(state, actor.cid, to, check_attuned: true),

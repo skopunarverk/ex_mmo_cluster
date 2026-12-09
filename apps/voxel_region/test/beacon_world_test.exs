@@ -232,6 +232,33 @@ defmodule VoxelRegion.BeaconWorldTest do
     assert {:error, :beacon_lost} = travel(w, :prepare_beacon, {12.5, 1.9, 0.5}, %{from: "ruyuan", to: "qinglan"})
   end
 
+  # Hello 63：大地图任意位置无源信标出发（from == ""），跳过源信标 / 3 m / same_beacon，按玩家当前位置到目的核心算读条。
+  # 手算：如园核心中心 = (10.5625, 2.5625, 0.5625)；玩家远在 (100.5625, 2.5625, 0.5625) 时距核心恰好 90.0 m →
+  # 读条 = 3 + 1 × 90/1000 = 3.09 s；站在如园核心处距核心 0 m → 读条 = 3.0 s（不判 :same_beacon）。
+  test "无源信标出发（Hello 63，from: \"\"）：按玩家位置到目的核心手算读条，拒绝未调谐、未知与核心已毁", c do
+    w = c |> start() |> build()
+    {:ok, _} = World.beacon_install(w, "q1", @qinglan)
+    {:ok, _} = World.beacon_install(w, "r1", @ruyuan)
+    far_pos = {100.5625, 2.5625, 0.5625}
+    go = %{from: "", to: "ruyuan"}
+
+    assert {:error, :not_attuned} = travel(w, :prepare_beacon, far_pos, go)
+    assert {:error, :unknown_beacon} = travel(w, :prepare_beacon, far_pos, %{from: "", to: "nowhere"})
+
+    {:ok, _} = attune(w, 10)
+    assert {:ok, windup_far} = travel(w, :prepare_beacon, far_pos, go)
+    assert_in_delta windup_far, 3.09, 1.0e-9
+
+    assert {:ok, windup_here} = travel(w, :prepare_beacon, {10.5625, 2.5625, 0.5625}, go)
+    assert_in_delta windup_here, 3.0, 1.0e-9
+
+    assert {:ok, {10.5, 3.5, 1.5}} = travel(w, :commit_beacon, far_pos, go)
+
+    {:ok, _} = World.apply_edits(w, [{{10, 2, 0}, 0}])
+    assert {:error, :beacon_lost} = travel(w, :prepare_beacon, far_pos, go)
+    assert {:error, :beacon_lost} = travel(w, :commit_beacon, far_pos, go)
+  end
+
   # 回归（2026-12-05 信标传送）：目的地如园整树退休后，每次出发都要在读条开始前冷装 13 s。信标核心闭包是常驻需求：
   # 其余需求全部释放后显式维护（不等工作集窗口）仍保留两座核心所在页，同时照常退休无需求的远处页。
   # 手算：核心宏格 (0,2,0) 与 (10,2,0) 都在 L0 页 {0,0,0}；宏格 (1282,129,-127) 在 L0 页 {20,2,-2}。

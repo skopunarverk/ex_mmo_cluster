@@ -334,7 +334,8 @@ defmodule MmoContracts.FloatingIslandTest do
       anchor = {64, 3008, -32}
 
       # 3 km 下地面玩家：不触发接缝注入
-      assert :none = FloatingIsland.seam_collision_query("main", {64.0, 100.0, -32.0}, island, anchor)
+      assert :none =
+               FloatingIsland.seam_collision_query("main", {64.0, 100.0, -32.0}, island, anchor)
 
       # 主世界高空桥上距岛外缘 30 m（r = 2530 <= 2500 + 64）：注入 galaxia 接缝 chunk，偏移 = {4, 188, -2}
       assert {:inject,
@@ -344,10 +345,16 @@ defmodule MmoContracts.FloatingIslandTest do
                 chunk_offset_to_current: {4, 188, -2},
                 radius_chunks: 2
               }} =
-               FloatingIsland.seam_collision_query("main", {2594.0, 3010.0, -32.0}, island, anchor)
+               FloatingIsland.seam_collision_query(
+                 "main",
+                 {2594.0, 3010.0, -32.0},
+                 island,
+                 anchor
+               )
 
       # 岛内深处（距边缘 > 64 m）：不注入主世界碰撞
-      assert :none = FloatingIsland.seam_collision_query("galaxia", {0.0, 10.0, 0.0}, island, anchor)
+      assert :none =
+               FloatingIsland.seam_collision_query("galaxia", {0.0, 10.0, 0.0}, island, anchor)
 
       # 岛边缘桥头内侧（r = 2480 >= 2500 - 64）：注入主世界桥头 chunk，反向偏移 = {-4, -188, 2}
       assert {:inject, %{other_world: "main", chunk_offset_to_current: {-4, -188, 2}}} =
