@@ -21,6 +21,9 @@ docker compose exec -T hindsight true
 docker compose stop app
 docker compose exec -T db pg_dump -U "$MMO_DB_USER" -Fc "$MMO_DB_NAME" > "backups/$stamp-$old.dump"
 tar -czf "backups/$stamp-$old-prefabs.tgz" -C "$VOXIM_DATA_DIR" $(cd "$VOXIM_DATA_DIR" && ls -d world/*/prefabs 2>/dev/null) || true
+if [ -d "$VOXIM_DATA_DIR/floating-islands" ]; then
+  tar -czf "backups/$stamp-$old-floating-islands.tgz" -C "$VOXIM_DATA_DIR" floating-islands
+fi
 docker compose exec -T hindsight hindsight-admin backup /tmp/hindsight-backup.zip
 docker compose cp hindsight:/tmp/hindsight-backup.zip "backups/$stamp-hindsight.zip"
 docker compose exec -T hindsight rm /tmp/hindsight-backup.zip

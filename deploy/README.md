@@ -56,6 +56,7 @@ it for per-client rate limits; without it, every player shares one 60-request/mi
 worldgen-manifest.json      # explicit generation manifest → content_version
 kernel-manifest.bin         # published movement kernel; kernel_id = sha256(file)
 world/<content_version>/    # generated baseline cache (L0 on demand, L1–L5 baked) + prefabs/ (player-published, back up)
+floating-islands/galaxia/   # optional: compacted Galaxia floating island bundle (~68 MB, owned by 1000:1000)
 scenes/scene-*.json         # Scene configs (L0 window, travel bounds, spawn, profile)
 scenes/topology.json        # which Scenes run where (see below)
 catalogs/                   # properties.json, environment.json, magic-catalog.json, prefabs/
@@ -112,6 +113,11 @@ L1–L5 baseline before anything listens) → Scenes (topology) → Auth + Gate.
   在青岚落地属 E9、另行授权（见“Hindsight”的“青岚落地”）。
 - Host networking is required when the host routes traffic through a TUN proxy (bridged container UDP replies are lost).
 - UE's default `HttpActivityTimeout` (30 s) is shorter than a cold region request; the client sets 120–180 s.
+- **Floating Island (Galaxia, Hello 62+)**:
+  - Compacted bundle (`compact_galaxia_bundle.exs`) is **68.45 MB** on disk (`pages.etf` 42.34 MB, zero dead `overlay.log`), cold boot **~1.1 s** (`resident=0`), idle RSS overhead minimal; loading the densest 3×3×3 Cathedral collision window (`27 L0 regions`) adds **~950 MiB RSS** (single-world benchmark `VmRSS=1193.8 MiB`, `VmHWM=1271.5 MiB`) and auto-evicts after `VOXIM_FLOATING_ISLAND_RESIDENCY_IDLE_S` (recommended `180` s on Qinglan `4600m` app container).
+  - Multi-Scene peer topology (`scene-1` local + `scene-2` peer at `X = 41 m`): `WorldServer.FloatingIsland` registers in `:global` and returns cluster-routable PIDs; `SceneServer.Movement.FloatingIslandBridge` discovers it across peer nodes and re-attaches on Scene handoff.
+  - Public entry beacon (Option A): `VOXIM_FLOATING_ISLAND_PUBLIC_BEACONS=skybridge_gate` marks `galaxia:skybridge_gate` as `attuned: true` for all players even when `VOXIM_BEACONS_ALL_ATTUNED` is unset; `palmin_cathedral` and `palmin_south_gate` remain visit-to-attune. Qinglan `scene-1`/`scene-2` `travel_min_m`/`travel_max_exclusive_m` already cover `Y ∈ [-8192, 8192)` (`Y = 3008 m` included).
+  - Protocol bump: **Hello 61 → Hello 62** (`Session.FloatingIslandState`, Domain 1 kind 37) requires shipping the matching Voxim client together with the new `voxim-server` image. Nginx `^/(game|playtest)/` already proxies `/game/regions?world_id=galaxia` with no nginx change needed.
 
 ## NPC 常驻应用
 

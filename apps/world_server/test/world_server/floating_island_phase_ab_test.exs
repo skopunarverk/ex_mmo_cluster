@@ -37,7 +37,7 @@ defmodule WorldServer.FloatingIslandPhaseABTest do
     dir
   end
 
-  defp start_test_world(root, cv, tag) do
+  defp start_test_world(root, cv, tag, opts \\ []) do
     vr_fixtures = Path.expand("../../../voxel_region/test/fixtures", __DIR__)
     base = Jason.decode!(File.read!(Path.join(vr_fixtures, "combustion/b1aca50376c972b4d40b75f19bc6fb36a535e897e0ae73223e8b0e52235aa3ec.json")))
     zero = for a <- ~w(damage damage.impact damage.impact.pick), do: %{"action" => a, "multiplier" => 0}
@@ -62,7 +62,7 @@ defmodule WorldServer.FloatingIslandPhaseABTest do
        property_catalog_path: catalog_path,
        thermal_environment_path: env_path,
        prefab_catalog_path: prefabs_dir,
-       beacons_all_attuned: true},
+       beacons_all_attuned: Keyword.get(opts, :beacons_all_attuned, true)},
       id: {tag, System.unique_integer([:positive])}
     )
   end
@@ -254,5 +254,119 @@ defmodule WorldServer.FloatingIslandPhaseABTest do
     assert merged.scale_m == 0.125
     assert merged.origin_m == {0.0, 3008.0, -176.0}
     assert byte_size(merged.cells) == 128 * 128 * 128
+  end
+
+  test "青岚上线收口：:global 跨节点发现协调器且 public_beacons (skybridge_gate) 免调谐登岛，其余岛信标仍需到场调谐" do
+    main_w = start_test_world(tmp_dir("ql_main"), 7_701, :ql_main, beacons_all_attuned: false)
+    island_w = start_test_world(tmp_dir("ql_island"), 7_702, :ql_island, beacons_all_attuned: false)
+
+    {:ok, island} =
+      FloatingIsland.galaxia_default(%{
+        waypoints: [{0, 3008, 0}, {1600, 3008, 0}],
+        interval_days: 7
+      })
+
+    assert {:ok, _} = World.apply_edits(main_w, [{{0, 65, 0}, 88}])
+    assert {:ok, _} = World.apply_edits(island_w, [{{0, 31, -66}, 88}, {{74, -36, -1860}, 88}])
+
+    assert {:ok, _} =
+             World.beacon_install(main_w, "install_ql_sq", %{
+               id: "qinglan_square",
+               name: "青岚广场",
+               core: {0, 65 * 8, 0},
+               landing: {0.5, 66.0, 2.5}
+             })
+
+    assert {:ok, _} =
+             World.beacon_install(island_w, "install_ql_cat", %{
+               id: "palmin_cathedral",
+               name: "帕尔明星环大教堂",
+               core: {0, 31 * 8, -66 * 8},
+               landing: {0.5, 32.0, -64.5}
+             })
+
+    assert {:ok, _} =
+             World.beacon_install(island_w, "install_ql_sky", %{
+               id: "skybridge_gate",
+               name: "云海天桥门港",
+               core: {74 * 8, -36 * 8, -1860 * 8},
+               landing: {74.5, -35.0, -1858.5}
+             })
+
+    # 仅注册 :global（不注册本节点名），模拟青岚 scene-2 peer 节点跨节点寻址场景
+    coord =
+      start_supervised!(
+        {WorldServer.FloatingIsland,
+         register_global: WorldServer.FloatingIsland.default_name(),
+         island: island,
+         main_world: main_w,
+         island_world: island_w,
+         public_beacons: ["skybridge_gate"],
+         auto_schedule: false},
+        id: :coord_qinglan_global
+      )
+
+    on_exit(fn -> :global.unregister_name(WorldServer.FloatingIsland.default_name()) end)
+
+    assert Process.whereis(WorldServer.FloatingIsland.default_name()) == nil
+    assert WorldServer.FloatingIsland.active() == coord
+
+    # peer Scene 无参 attach() 走 :global 发现，且路由句柄均为集群可直达的 PID
+    bridge = FloatingIslandBridge.attach()
+    assert bridge != nil
+    assert bridge.coordinator == coord
+    assert is_pid(bridge.routing.main_world)
+    assert is_pid(bridge.routing.island_world)
+    assert MapSet.member?(bridge.routing.public_beacons, "skybridge_gate")
+
+    # 未调谐的新角色（cid = 777）：skybridge_gate 自动 attuned: true，palmin_cathedral 仍为 false
+    dir = WorldServer.FloatingIsland.merged_wire_beacon_directory(coord, 777)
+    sky_entry = Enum.find(dir, &(&1.id == "galaxia:skybridge_gate"))
+    cat_entry = Enum.find(dir, &(&1.id == "galaxia:palmin_cathedral"))
+    assert sky_entry.attuned == true
+    assert cat_entry.attuned == false
+
+    actor = %{cid: 777, position: {0.5, 65.5, 0.5}}
+
+    # 1. 公共登岛入口：未调谐也可通过协调器与 FloatingIslandBridge 异步出发校验
+    assert {:ok, %{windup_s: w}} =
+             WorldServer.FloatingIsland.prepare_cross_world_beacon(
+               coord,
+               actor,
+               %{from_world: "main", from: "qinglan_square", to_world: "galaxia", to: "skybridge_gate"}
+             )
+
+    assert w > 3.0
+
+    key_ok = make_ref()
+
+    FloatingIslandBridge.prepare_beacon_async(
+      bridge,
+      key_ok,
+      actor,
+      %{from: "qinglan_square", to: "galaxia:skybridge_gate"}
+    )
+
+    assert_receive {:beacon_prepared, ^key_ok, {:ok, windup_bridge}}, 2_000
+    assert abs(windup_bridge - w) < 0.01
+
+    # 2. 非公共岛信标：未调谐被显式拒绝（:not_attuned）
+    assert {:error, :not_attuned} =
+             WorldServer.FloatingIsland.prepare_cross_world_beacon(
+               coord,
+               actor,
+               %{from_world: "main", from: "qinglan_square", to_world: "galaxia", to: "palmin_cathedral"}
+             )
+
+    key_deny = make_ref()
+
+    FloatingIslandBridge.prepare_beacon_async(
+      bridge,
+      key_deny,
+      actor,
+      %{from: "qinglan_square", to: "galaxia:palmin_cathedral"}
+    )
+
+    assert_receive {:beacon_prepared, ^key_deny, {:error, :not_attuned}}, 2_000
   end
 end

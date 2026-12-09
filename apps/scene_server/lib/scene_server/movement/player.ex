@@ -417,7 +417,21 @@ defmodule SceneServer.Movement.Player do
           :ok =
             CollisionStream.attach(stream, self(), cut.stream_cursor, simulation_windows(state))
 
-          state
+          # 跨 Scene 移交（含 peer 节点）后重新订阅全局浮空岛协调器并同步最新锚点到复用流，
+          # 避免跨越 scene-1/scene-2 分界后丢失锚点推送、随岛伴行或跨世界信标路由。
+          floating_island =
+            if state.kind == 1,
+              do: nil,
+              else: SceneServer.Movement.FloatingIslandBridge.attach(opts)
+
+          if floating_island != nil do
+            CollisionStream.set_floating_island(
+              stream,
+              SceneServer.Movement.FloatingIslandBridge.stream_spec(floating_island)
+            )
+          end
+
+          %{state | floating_island: floating_island}
 
         nil ->
           if state.config.streaming_radius > 0 do

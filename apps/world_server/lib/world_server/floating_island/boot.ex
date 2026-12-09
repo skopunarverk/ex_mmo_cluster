@@ -8,7 +8,9 @@ defmodule WorldServer.FloatingIsland.Boot do
   - `VOXIM_FLOATING_ISLAND_PREFABS`（可选）：浮空岛 `.vxpd` 预制体目录；
   - `VOXIM_FLOATING_ISLAND_WAYPOINTS`（可选）：分号分隔 `x,y,z` 路径点（如 `"0,3008,0;1600,3008,0"`，均须 64 m 对齐）；
   - `VOXIM_FLOATING_ISLAND_INTERVAL_DAYS`（可选，默认 `7`）；
-  - `VOXIM_FLOATING_ISLAND_AUTO_SCHEDULE`（可选，`"0"`/`"false"` 关闭定时自动推进，便于确定性验收）。
+  - `VOXIM_FLOATING_ISLAND_AUTO_SCHEDULE`（可选，`"0"`/`"false"` 关闭定时自动推进，便于确定性验收）；
+  - `VOXIM_FLOATING_ISLAND_PUBLIC_BEACONS`（可选，逗号分隔免调谐公共登岛信标原始 ID，默认 `"skybridge_gate"`，设为 `"none"` 或 `""` 关闭公共免调谐）；
+  - `VOXIM_FLOATING_ISLAND_RESIDENCY_IDLE_S`（可选，无人访问后回收岛页缓存的空闲秒数，默认 `300`）。
   """
 
   require Logger
@@ -31,6 +33,8 @@ defmodule WorldServer.FloatingIsland.Boot do
     interval_days = parse_int(System.get_env("VOXIM_FLOATING_ISLAND_INTERVAL_DAYS"), 7)
     auto_schedule = System.get_env("VOXIM_FLOATING_ISLAND_AUTO_SCHEDULE") not in ["0", "false"]
     waypoints = parse_waypoints(System.get_env("VOXIM_FLOATING_ISLAND_WAYPOINTS"))
+    public_beacons = parse_public_beacons(System.get_env("VOXIM_FLOATING_ISLAND_PUBLIC_BEACONS"))
+    residency_idle_s = parse_int(System.get_env("VOXIM_FLOATING_ISLAND_RESIDENCY_IDLE_S"), 300)
 
     {:ok, island} =
       FloatingIsland.galaxia_default(%{
@@ -47,7 +51,7 @@ defmodule WorldServer.FloatingIsland.Boot do
         source: VoxelRegion.FloatingIslandStore,
         root: root,
         claim_policy: %{forbidden_radius_m: 440, required_guild_id: 1},
-        residency_idle_s: 300,
+        residency_idle_s: residency_idle_s,
         log: VoxelRegion.OverlayLog.File
       ]
       |> maybe_put(:prefab_catalog_path, prefabs_dir)
@@ -62,18 +66,23 @@ defmodule WorldServer.FloatingIsland.Boot do
           pid
       end
 
-    main_world = VoxelRegion.WorldRegistry.whereis("main") || VoxelRegion.World
+    main_world =
+      VoxelRegion.WorldRegistry.whereis("main") ||
+        Process.whereis(VoxelRegion.World) ||
+        VoxelRegion.World
 
     Logger.info(
       "floating_island_boot island=#{island_id} root=#{root} waypoints=#{inspect(waypoints)} " <>
-        "interval_days=#{interval_days} auto_schedule=#{auto_schedule}"
+        "interval_days=#{interval_days} auto_schedule=#{auto_schedule} public_beacons=#{inspect(public_beacons)}"
     )
 
     WorldServer.FloatingIsland.start_link(
       name: WorldServer.FloatingIsland.default_name(),
+      register_global: true,
       island: island,
       main_world: main_world,
       island_world: island_world_pid,
+      public_beacons: public_beacons,
       auto_schedule: auto_schedule
     )
   end
@@ -109,6 +118,22 @@ defmodule WorldServer.FloatingIsland.Boot do
 
       {x, y, z}
     end)
+  end
+
+  defp parse_public_beacons(nil), do: ["skybridge_gate"]
+  defp parse_public_beacons(""), do: []
+
+  defp parse_public_beacons(raw) do
+    trimmed = String.trim(raw)
+
+    if String.downcase(trimmed) in ["", "none", "false", "0"] do
+      []
+    else
+      trimmed
+      |> String.split(",", trim: true)
+      |> Enum.map(&String.trim/1)
+      |> Enum.reject(&(&1 == ""))
+    end
   end
 
   defp maybe_put(opts, _key, nil), do: opts

@@ -22,9 +22,16 @@ defmodule WorldServer.FloatingIsland do
   @max_timer_ms 3_600_000
   @default_name __MODULE__.Galaxia
 
-  @doc "查询当前节点活跃的默认浮空岛协调器进程（未启用浮空岛时返回 `nil`）。"
+  @doc "查询当前集群活跃的默认浮空岛协调器进程（优先本节点，再查 `:global`，未启用浮空岛时返回 `nil`）。"
   @spec active() :: pid() | nil
-  def active, do: Process.whereis(@default_name)
+  def active, do: Process.whereis(@default_name) || global_whereis(@default_name)
+
+  defp global_whereis(name) do
+    case :global.whereis_name(name) do
+      pid when is_pid(pid) -> pid
+      :undefined -> nil
+    end
+  end
 
   @doc "默认协调器注册名，供 `WorldServer.FloatingIsland.Boot` 与测试使用。"
   def default_name, do: @default_name
@@ -125,11 +132,18 @@ defmodule WorldServer.FloatingIsland do
   @doc """
   合并主世界与本浮空岛世界的传送信标目录（F4），每条记录附带 `world_id` 与按实时锚点换算的
   主世界统一坐标 `world_core_m`（不阻塞协调器进程）。
+
+  列入 `:public_beacons` 的浮空岛信标对所有角色返回 `attuned: true`，作为公共登岛入口。
   """
   @spec beacon_directory(GenServer.server(), integer()) :: [map()]
   def beacon_directory(server, cid) when is_integer(cid) do
-    %{island: island, active_anchor: anchor, main_world: main_w, island_world: island_w} =
-      GenServer.call(server, :routing_info)
+    %{
+      island: island,
+      active_anchor: anchor,
+      main_world: main_w,
+      island_world: island_w,
+      public_beacons: public_beacons
+    } = GenServer.call(server, :routing_info)
 
     main_entries =
       main_w
@@ -146,7 +160,13 @@ defmodule WorldServer.FloatingIsland do
           {:ok, world_core} =
             FloatingIsland.resolve_world_position(island.id, entry.core, island.id, anchor)
 
-          Map.merge(entry, %{world_id: island.id, world_core_m: world_core})
+          attuned = entry.attuned or MapSet.member?(public_beacons, entry.id)
+
+          Map.merge(entry, %{
+            world_id: island.id,
+            world_core_m: world_core,
+            attuned: attuned
+          })
         end)
       else
         []
@@ -156,8 +176,8 @@ defmodule WorldServer.FloatingIsland do
   end
 
   @doc """
-  跨世界传送信标出发校验（F4）：在源世界核对源信标完好且可达、在目的世界核对目的信标完好且已调谐，
-  并按协调器当前实时 `active_anchor` 计算三维欧氏距离与读条秒数。
+  跨世界传送信标出发校验（F4）：在源世界核对源信标完好且可达、在目的世界核对目的信标完好且已调谐
+  （列入 `:public_beacons` 的浮空岛信标豁免调谐要求），并按协调器当前实时 `active_anchor` 计算三维欧氏距离与读条秒数。
   """
   @spec prepare_cross_world_beacon(
           GenServer.server(),
@@ -170,13 +190,16 @@ defmodule WorldServer.FloatingIsland do
         %{from_world: from_w, from: from_id, to_world: to_w, to: to_id}
       ) do
     info = GenServer.call(server, :routing_info)
+    check_attuned? = not public_beacon?(info, to_w, to_id)
 
     with :ok <- if(from_w == to_w and from_id == to_id, do: {:error, :same_beacon}, else: :ok),
          {:ok, src_pid} <- resolve_world_ref(info, from_w),
          {:ok, dst_pid} <- resolve_world_ref(info, to_w),
          {:ok, source} <- VoxelRegion.World.beacon_check_source(src_pid, actor, from_id),
          {:ok, dest} <-
-           VoxelRegion.World.beacon_check_destination(dst_pid, actor.cid, to_id, check_attuned: true),
+           VoxelRegion.World.beacon_check_destination(dst_pid, actor.cid, to_id,
+             check_attuned: check_attuned?
+           ),
          {:ok, dist_m} <-
            FloatingIsland.cross_world_distance_m(
              from_w,
@@ -229,6 +252,29 @@ defmodule WorldServer.FloatingIsland do
 
   defp resolve_world_ref(_info, _world_id), do: {:error, :unknown_world}
 
+  defp public_beacon?(%{island: %{id: id}, public_beacons: set}, world_id, beacon_id)
+       when world_id == id do
+    MapSet.member?(set, beacon_id)
+  end
+
+  defp public_beacon?(_info, _world_id, _beacon_id), do: false
+
+  # 把本地注册名解析为集群可跨节点投递的 PID（如 peer Scene 节点调主节点 VoxelRegion.World）。
+  defp resolve_pid(pid) when is_pid(pid), do: pid
+  defp resolve_pid(name) when is_atom(name) and not is_nil(name), do: Process.whereis(name) || name
+  defp resolve_pid(other), do: other
+
+  defp normalize_public_beacons(nil), do: MapSet.new()
+  defp normalize_public_beacons(%MapSet{} = set), do: set
+
+  defp normalize_public_beacons(list) when is_list(list) do
+    list
+    |> Enum.map(&to_string/1)
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == ""))
+    |> MapSet.new()
+  end
+
   @impl true
   def init(opts) do
     %FloatingIsland{} = island = Keyword.fetch!(opts, :island)
@@ -236,10 +282,17 @@ defmodule WorldServer.FloatingIsland do
     initial_step = Keyword.get(opts, :initial_step, 0)
     true = is_integer(initial_step) and initial_step >= 0
 
+    case Keyword.get(opts, :register_global, false) do
+      true -> :global.re_register_name(Keyword.get(opts, :name, @default_name), self())
+      key when is_atom(key) and key != false -> :global.re_register_name(key, self())
+      _ -> :ok
+    end
+
     state = %{
       island: island,
       main_world: main_world,
       island_world: Keyword.get(opts, :island_world),
+      public_beacons: normalize_public_beacons(Keyword.get(opts, :public_beacons)),
       margin_m: Keyword.get(opts, :margin_m, 0),
       clock_fn: Keyword.get(opts, :clock_fn, &ServerTime.server_us/0),
       clock_params: Keyword.get(opts, :clock_params, WorldTime.configured_params()),
@@ -268,8 +321,9 @@ defmodule WorldServer.FloatingIsland do
      %{
        island: state.island,
        active_anchor: state.active_anchor,
-       main_world: state.main_world,
-       island_world: state.island_world
+       main_world: resolve_pid(state.main_world),
+       island_world: resolve_pid(state.island_world),
+       public_beacons: state.public_beacons
      }, state}
   end
 

@@ -231,3 +231,8 @@ flowchart TB
     - `galaxia_v3_2_cathedral_beacon_altar.png`（大教堂圣台：`TransparentSurfaceMesh` 彩绘玫瑰窗 + `palmin_cathedral` 发光信标祭坛 + 远景雪山）；
     - `galaxia_v3_3_cloud_skybridge_vista.png`（南悬崖天桥北港南望 863 m 六跨云端石拱桥与云海卫星群岛）；
     - `galaxia_v3_4_qinglan_skybridge_lookback.png`（云端天桥第 2 跨高空实站回望白大理石鎏金铜冠浮空拱门与主岛崖壁）。
+- **青岚生产上线收口（2026-12-08）**：
+  - **双 Scene peer 跨节点寻址**：`WorldServer.FloatingIsland.Boot` 启用 `register_global: true` 并向集群暴露可跨节点投递的 `main_world`/`island_world` PID；`SceneServer.Movement.FloatingIslandBridge.attach/1` 改用本节点 + `:global` 双级发现且安全规避远端 PID `Process.alive?/1`；`SceneServer.Movement.Player.finish_init/2` 在跨 Scene 移交导入分支重新绑定 `floating_island` 与 `CollisionStream`；`CollisionStream` 在 `node(island_world)` 上执行岛侧快照读取。
+  - **Option A 公共免调谐登岛信标**：新增 `VOXIM_FLOATING_ISLAND_PUBLIC_BEACONS`（默认 `"skybridge_gate"`），在 `VOXIM_BEACONS_ALL_ATTUNED` 关闭的青岚生产环境下，所有玩家打开信标列表即可见 `galaxia:skybridge_gate`（`attuned: true`）并直飞云海天桥门港；`palmin_cathedral` 与 `palmin_south_gate` 仍保持到场调谐。
+  - **数据包压实与青岚内存摸底**：`compact_galaxia_bundle.exs` 清理 256 个历史页版本并裁剪冗余 613 MB `overlay.log`，总目录由 **655.86 MB → 68.45 MB**（`pages.etf` 42.34 MB），冷启 `1.1 s`（`resident=0`）；装入大教堂最密 3×3×3 碰撞窗（27 个 L0 region）增量 **~950 MiB RSS**（`VmRSS=1193.8 MiB`, `VmHWM=1271.5 MiB`），配 `VOXIM_FLOATING_ISLAND_RESIDENCY_IDLE_S=180` 自动回收，适配青岚 `4600m` 容器与 `qinglan-memory-guard.py`。
+  - **部署模板与备份**：`deploy/.env.example`、`deploy/README.md` 与 `deploy/upgrade.sh`（自动备份 `floating-islands` 目录）已补齐。

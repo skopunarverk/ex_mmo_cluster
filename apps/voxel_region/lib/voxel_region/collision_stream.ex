@@ -220,8 +220,10 @@ defmodule VoxelRegion.CollisionStream do
       parent = self()
       ref = make_ref()
 
+      target_node = if is_pid(island_world), do: node(island_world), else: node()
+
       {pid, mon} =
-        spawn_monitor(fn ->
+        Node.spawn_monitor(target_node, fn ->
           # 浮空岛接缝只合并碰撞 chunks 与 64 m L0 regions，不消费岛侧属性批次，跳过无用压缩与编码。
           case World.canonical_snapshot_and_subscribe(
                  island_world,

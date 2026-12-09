@@ -13,12 +13,15 @@ defmodule SceneServer.Movement.FloatingIslandBridge do
 
   @default_coordinator :"Elixir.WorldServer.FloatingIsland.Galaxia"
 
-  @doc "发现并订阅活跃浮空岛协调器（未启用浮空岛时返回 `nil`）。"
+  @doc "发现并订阅活跃浮空岛协调器（优先显式注入，其次本节点，再次 `:global` 跨节点发现；未启用浮空岛时返回 `nil`）。"
   @spec attach(keyword()) :: map() | nil
   def attach(opts \\ []) do
-    coord = Keyword.get(opts, :floating_island) || Process.whereis(@default_coordinator)
+    coord =
+      Keyword.get(opts, :floating_island) ||
+        Process.whereis(@default_coordinator) ||
+        global_whereis(@default_coordinator)
 
-    if is_pid(coord) and Process.alive?(coord) do
+    if reachable_pid?(coord) do
       try do
         {:ok, snap} = GenServer.call(coord, {:subscribe, self()}, 5_000)
         routing = GenServer.call(coord, :routing_info, 5_000)
@@ -30,6 +33,17 @@ defmodule SceneServer.Movement.FloatingIslandBridge do
       nil
     end
   end
+
+  defp global_whereis(name) do
+    case :global.whereis_name(name) do
+      pid when is_pid(pid) -> pid
+      :undefined -> nil
+    end
+  end
+
+  # 注意：对远端 peer 节点的 PID 调用 Process.alive?/1 会抛 ArgumentError，只对本节点 PID 检查 alive?。
+  defp reachable_pid?(pid) when is_pid(pid), do: node(pid) != node() or Process.alive?(pid)
+  defp reachable_pid?(_), do: false
 
   @doc "构建传入 `VoxelRegion.CollisionStream` 的只读浮空岛叠加参数。"
   @spec stream_spec(map() | nil) :: map() | nil
@@ -82,16 +96,21 @@ defmodule SceneServer.Movement.FloatingIslandBridge do
 
   @doc "异步执行跨世界传送信标出发校验，结果以 `{:beacon_prepared, key, result}` 发回调用方 Player。"
   def prepare_beacon_async(
-        %{routing: %{island: island, main_world: main_w, island_world: island_w}, snap: %{active_anchor: anchor}},
+        %{
+          routing: %{island: island, main_world: main_w, island_world: island_w} = routing,
+          snap: %{active_anchor: anchor}
+        },
         key,
         actor,
         %{from: wire_from, to: wire_to}
       ) do
     owner = self()
+    public_beacons = Map.get(routing, :public_beacons, MapSet.new())
 
     spawn(fn ->
       {from_w, from_id} = FloatingIsland.parse_wire_beacon_id(wire_from, island.id)
       {to_w, to_id} = FloatingIsland.parse_wire_beacon_id(wire_to, island.id)
+      check_attuned? = not (to_w == island.id and MapSet.member?(public_beacons, to_id))
 
       res =
         with :ok <- if(from_w == to_w and from_id == to_id, do: {:error, :same_beacon}, else: :ok),
@@ -101,7 +120,7 @@ defmodule SceneServer.Movement.FloatingIslandBridge do
              {:ok, source} <- VoxelRegion.World.beacon_check_source(src_pid, local_actor, from_id),
              {:ok, dest} <-
                VoxelRegion.World.beacon_check_destination(dst_pid, actor.cid, to_id,
-                 check_attuned: true
+                 check_attuned: check_attuned?
                ),
              {:ok, dist_m} <-
                FloatingIsland.cross_world_distance_m(
