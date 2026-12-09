@@ -2,11 +2,15 @@ defmodule VoxelRegion.CollisionStream do
   @moduledoc "角色连接的有序 canonical 来源；跨 Scene 移交只切换接收者，不重建订阅。"
   use GenServer
   require Logger
-  alias VoxelRegion.World
+  alias VoxelRegion.{FloatingIslandSeam, World}
 
-  @doc "建立随 Gate 存活的 canonical 来源，异步准备首次窗口。"
-  def start(authority, gate, owner, box),
-    do: GenServer.start(__MODULE__, {authority, gate, owner, box})
+  @doc "建立随 Gate 存活的 canonical 来源，异步准备首次窗口；可选携带活跃浮空岛只读碰撞叠加源。"
+  def start(authority, gate, owner, box, floating_island \\ nil),
+    do: GenServer.start(__MODULE__, {authority, gate, owner, box, floating_island})
+
+  @doc "动态更新活跃浮空岛锚点/世界引用（换泊时由 Player 调用，零重建流进程）。"
+  def set_floating_island(stream, floating_island),
+    do: GenServer.cast(stream, {:set_floating_island, self(), floating_island})
 
   @doc "当前 Player 请求新窗口，同时携带其当前／未来／请求中的完整窗口集合。"
   def window(stream, box, windows), do: GenServer.cast(stream, {:window, self(), box, windows})
@@ -46,7 +50,7 @@ defmodule VoxelRegion.CollisionStream do
   end
 
   @impl true
-  def init({authority, gate, owner, box}) do
+  def init({authority, gate, owner, box, floating_island}) do
     gate_monitor = Process.monitor(gate)
     owner_monitor = Process.monitor(owner)
     lifetime = [gate_monitor, Process.monitor(authority)]
@@ -58,6 +62,7 @@ defmodule VoxelRegion.CollisionStream do
       cursor: 0,
       pending: :queue.new(),
       box: box,
+      floating_island: floating_island,
       worker: nil,
       lifetime: lifetime,
       gate_monitor: gate_monitor,
@@ -102,6 +107,9 @@ defmodule VoxelRegion.CollisionStream do
   def handle_cast({:simulation_windows, owner, windows}, %{owner: owner} = state),
     do: {:noreply, publish_windows(state, windows)}
 
+  def handle_cast({:set_floating_island, owner, floating_island}, %{owner: owner} = state),
+    do: {:noreply, %{state | floating_island: floating_island}}
+
   def handle_cast(message, state) when elem(message, 0) in [:window, :simulation_windows] do
     Logger.warning(
       "voxel_simulation_windows stream=#{inspect(self())} reason=stale_owner sender=#{inspect(elem(message, 1))} owner=#{inspect(state.owner)}"
@@ -126,6 +134,7 @@ defmodule VoxelRegion.CollisionStream do
       "voxel_window_stage stage=stream_receive request=#{inspect(ref)} pid=#{inspect(self())} owner=#{inspect(state.owner)} cursor=#{state.cursor + 1} at_us=#{System.system_time(:microsecond)}"
     )
 
+    snapshot = maybe_merge_floating_island_snapshot(snapshot, state.box, state.floating_island)
     state = emit(%{state | worker: nil}, {:window, snapshot})
 
     Logger.info(
@@ -197,4 +206,75 @@ defmodule VoxelRegion.CollisionStream do
     send(state.owner, {:collision_stream, self(), id, event})
     %{state | cursor: id, pending: :queue.in({id, event}, state.pending)}
   end
+
+  defp maybe_merge_floating_island_snapshot(snapshot, _box, nil), do: snapshot
+
+  defp maybe_merge_floating_island_snapshot(
+         snapshot,
+         box,
+         %{island: island, anchor: anchor, island_world: island_world}
+       )
+       when island_world != nil do
+    if FloatingIslandSeam.box_overlaps_island?(box, island, anchor) do
+      local_box = FloatingIslandSeam.island_local_box(box, anchor)
+      parent = self()
+      ref = make_ref()
+
+      {pid, mon} =
+        spawn_monitor(fn ->
+          # 浮空岛接缝只合并碰撞 chunks 与 64 m L0 regions，不消费岛侧属性批次，跳过无用压缩与编码。
+          case World.canonical_snapshot_and_subscribe(
+                 island_world,
+                 local_box,
+                 self(),
+                 ref,
+                 true,
+                 compact_property_batch: false
+               ) do
+            :ok ->
+              receive do
+                {:canonical_snapshot, ^ref, island_snap} ->
+                  send(parent, {:island_seam_snapshot, ref, {:ok, island_snap}})
+              after
+                60_000 ->
+                  send(parent, {:island_seam_snapshot, ref, {:error, :timeout}})
+              end
+
+            other ->
+              send(parent, {:island_seam_snapshot, ref, {:error, other}})
+          end
+        end)
+
+      result =
+        receive do
+          {:island_seam_snapshot, ^ref, res} ->
+            Process.demonitor(mon, [:flush])
+            res
+
+          {:DOWN, ^mon, :process, ^pid, reason} ->
+            {:error, reason}
+        after
+          65_000 ->
+            Process.demonitor(mon, [:flush])
+            Process.exit(pid, :kill)
+            {:error, :timeout}
+        end
+
+      case result do
+        {:ok, island_snap} ->
+          FloatingIslandSeam.merge_with_island_snapshot(snapshot, island_snap, anchor)
+
+        {:error, reason} ->
+          Logger.warning(
+            "floating_island_seam_merge_failed island=#{island.id} box=#{inspect(box)} reason=#{inspect(reason)}"
+          )
+
+          snapshot
+      end
+    else
+      snapshot
+    end
+  end
+
+  defp maybe_merge_floating_island_snapshot(snapshot, _box, _), do: snapshot
 end

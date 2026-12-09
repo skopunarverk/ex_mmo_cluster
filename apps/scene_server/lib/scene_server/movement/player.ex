@@ -257,6 +257,12 @@ defmodule SceneServer.Movement.Player do
   """
   def gm_teleport(player, position), do: GenServer.call(player, {:gm_teleport, position})
 
+  @doc """
+  只测试 GM 跨窗口传送（受 `VOXIM_GM_TOOLS=1` 保护，不进分发）：走与传送信标相同的 `travel/2` 窗口流送与
+  `Relocate` 路径，支持跨碰撞窗口（如主世界 ↔ Galaxia 浮空岛）安全着地。
+  """
+  def gm_travel(player, position), do: GenServer.call(player, {:gm_travel, position})
+
   def seal(player, identity), do: GenServer.call(player, {:seal, identity})
   def activate(player, identity), do: GenServer.call(player, {:activate, identity})
 
@@ -355,7 +361,9 @@ defmodule SceneServer.Movement.Player do
         last_spatial_weather_us: 0,
         weather_settle_at_us: nil,
         # 周期身体快照落盘节流时间（monotonic ms）；死亡/受伤/进食/停机/移交仍立即同步落盘。
-        body_persisted_at_ms: 0
+        body_persisted_at_ms: 0,
+        # 活跃浮空岛桥接（订阅锚点推送、CollisionStream 叠加源与跨世界信标路由）。
+        floating_island: nil
       })
 
     case Keyword.get(opts, :import) do
@@ -413,17 +421,29 @@ defmodule SceneServer.Movement.Player do
 
         nil ->
           if state.config.streaming_radius > 0 do
+            floating_island =
+              if state.kind == 1,
+                do: nil,
+                else: SceneServer.Movement.FloatingIslandBridge.attach(opts)
+
             box =
               CollisionStream.box(state.probe, state.config.streaming_radius)
 
             {:ok, stream} =
-              CollisionStream.start(Keyword.fetch!(opts, :authority_ref), state.gate, self(), box)
+              CollisionStream.start(
+                Keyword.fetch!(opts, :authority_ref),
+                state.gate,
+                self(),
+                box,
+                SceneServer.Movement.FloatingIslandBridge.stream_spec(floating_island)
+              )
 
             Process.monitor(stream)
 
             %{
               state
               | stream: stream,
+                floating_island: floating_island,
                 private_timeline: true,
                 requested_window: box,
                 window_pending: true,
@@ -713,6 +733,21 @@ defmodule SceneServer.Movement.Player do
     end
   end
 
+  def handle_call({:gm_travel, {x, y, z} = probe}, _, state)
+      when is_float(x) and is_float(y) and is_float(z) do
+    cond do
+      not VoxelRegion.World.Gm.enabled?() ->
+        {:reply, {:error, :gm_disabled}, state}
+
+      not (state.ready and state.failure == nil and state.transfer == nil) ->
+        {:reply, {:error, :invalid_state}, state}
+
+      true ->
+        Logger.info("voxim_gm_travel entity=#{state.id} probe=#{inspect(probe)}")
+        {:reply, :ok, travel(state, probe)}
+    end
+  end
+
   def handle_call(:observe, _, state), do: {:reply, observation(state), state}
 
   def handle_call(:body_snapshot, _, state), do: {:reply, Snapshot.take(state), state}
@@ -738,6 +773,7 @@ defmodule SceneServer.Movement.Player do
             %{state | transfer: nil, deferred: [], body_owned: true, boundary_miss_logged: false}
             |> register_body_contact()
             |> send_weather(true)
+            |> send_floating_island()
             |> advance()
             |> publish()
             |> sync_embedded_to_controller()
@@ -792,7 +828,21 @@ defmodule SceneServer.Movement.Player do
 
       true ->
         key = MmoContracts.Action.key(identity, request.client_intent_seq)
-        send(state.authority_ref, {@channel_prepare[kind], key, actor_context(state), request})
+
+        if kind == :beacon and
+             SceneServer.Movement.FloatingIslandBridge.cross_world_beacon?(
+               state.floating_island,
+               request
+             ) do
+          SceneServer.Movement.FloatingIslandBridge.prepare_beacon_async(
+            state.floating_island,
+            key,
+            actor_context(state),
+            request
+          )
+        else
+          send(state.authority_ref, {@channel_prepare[kind], key, actor_context(state), request})
+        end
 
         action = %{
           key: key,
@@ -1069,6 +1119,40 @@ defmodule SceneServer.Movement.Player do
     {:noreply, state}
   end
 
+  # 浮空岛换泊锚点实时推送（Hello 62）：向客户端同步新锚点，更新碰撞流叠加源；岛上角色自动随岛平稳平移。
+  def handle_info({:floating_island_anchor, snap}, %{floating_island: bridge} = state)
+      when bridge != nil do
+    player_pos = if state.state != nil, do: state.state.position, else: nil
+
+    {next_bridge, ride} =
+      SceneServer.Movement.FloatingIslandBridge.on_anchor_update(bridge, snap, player_pos)
+
+    if state.stream != nil do
+      CollisionStream.set_floating_island(
+        state.stream,
+        SceneServer.Movement.FloatingIslandBridge.stream_spec(next_bridge)
+      )
+    end
+
+    state = %{state | floating_island: next_bridge}
+
+    state =
+      if state.state != nil and state.transfer == nil and state.failure == nil do
+        state = send_floating_island(state)
+
+        case ride do
+          {:ride, new_pos} -> travel(state, new_pos)
+          :stay -> state
+        end
+      else
+        state
+      end
+
+    {:noreply, state}
+  end
+
+  def handle_info({:floating_island_anchor, _snap}, state), do: {:noreply, state}
+
   # 传送信标：World 校验开始 → 读条；读条起点记下，移动超过 0.25 m 即打断（`interrupt_channel/1`）。
   def handle_info(
         {:beacon_prepared, key, result},
@@ -1128,10 +1212,23 @@ defmodule SceneServer.Movement.Player do
     if state.body.status == :dead or state.failure != nil or state.transfer != nil do
       {:noreply, cancel_cast(state, :cast_cancelled)}
     else
-      send(
-        state.authority_ref,
-        {@channel_commit[kind], key, actor_context(state), action.request}
-      )
+      if kind == :beacon and
+           SceneServer.Movement.FloatingIslandBridge.cross_world_beacon?(
+             state.floating_island,
+             action.request
+           ) do
+        SceneServer.Movement.FloatingIslandBridge.commit_beacon_async(
+          state.floating_island,
+          key,
+          actor_context(state),
+          action.request
+        )
+      else
+        send(
+          state.authority_ref,
+          {@channel_commit[kind], key, actor_context(state), action.request}
+        )
+      end
 
       {:noreply, %{state | action: %{action | phase: :committing, timer: nil}}}
     end
@@ -1332,6 +1429,7 @@ defmodule SceneServer.Movement.Player do
               |> publish_movement_scale(state.body)
               |> publish_body(Body.report(state.body, 1.0))
               |> send_weather(true)
+              |> send_floating_island()
 
             schedule_body()
 
@@ -3923,6 +4021,20 @@ defmodule SceneServer.Movement.Player do
       :error ->
         %{state | last_weather_clock: clock}
     end
+  end
+
+  # 向人类玩家客户端在有序 :control 流推送活跃浮空岛权威锚点（Hello 62 kind 37）。
+  defp send_floating_island(%{kind: 1} = state), do: state
+  defp send_floating_island(%{floating_island: nil} = state), do: state
+
+  defp send_floating_island(%{floating_island: bridge} = state) do
+    reliable(
+      state,
+      :control,
+      SceneServer.Movement.FloatingIslandBridge.wire_msg(state.identity, bridge)
+    )
+
+    state
   end
 
   # 20 Hz 节拍下检查玩家垂直/水平位移：仅在空间气候启用且位移超过死区（或传送瞬移）时，链式续推 2s/1s 局部过渡帧；

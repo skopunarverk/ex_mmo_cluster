@@ -20,6 +20,57 @@ defmodule WorldServer.FloatingIsland do
 
   @default_retry_ms 5_000
   @max_timer_ms 3_600_000
+  @default_name __MODULE__.Galaxia
+
+  @doc "查询当前节点活跃的默认浮空岛协调器进程（未启用浮空岛时返回 `nil`）。"
+  @spec active() :: pid() | nil
+  def active, do: Process.whereis(@default_name)
+
+  @doc "默认协调器注册名，供 `WorldServer.FloatingIsland.Boot` 与测试使用。"
+  def default_name, do: @default_name
+
+  @doc "读取只读路由信息（含 `%MmoContracts.FloatingIsland{}`、实时锚点、主/岛世界引用）。"
+  @spec routing_info(GenServer.server()) :: map()
+  def routing_info(server), do: GenServer.call(server, :routing_info)
+
+  @doc "将权威快照投影为 Hello 62 `:control` 流 `Session.FloatingIslandState`（kind 37）。"
+  def wire_state_msg(identity, snap), do: FloatingIsland.wire_state_msg(identity, snap)
+
+  @doc """
+  合并主世界与浮空岛传送信标目录，并投影为 `0x87` 兼容条目：
+  - 主世界信标保持原 `id` 与坐标不变；
+  - 浮空岛信标使用 `\"<island_id>:<id>\"` 作为线 ID，`core` 换算为实时主世界坐标 `world_core_m`。
+  """
+  @spec merged_wire_beacon_directory(GenServer.server(), integer()) :: [map()]
+  def merged_wire_beacon_directory(server, cid) when is_integer(cid) do
+    server
+    |> beacon_directory(cid)
+    |> Enum.map(fn entry ->
+      wire_id =
+        if entry.world_id == "main" do
+          entry.id
+        else
+          "#{entry.world_id}:#{entry.id}"
+        end
+
+      %{
+        id: wire_id,
+        name: entry.name,
+        core: entry.world_core_m,
+        attuned: entry.attuned
+      }
+    end)
+  end
+
+  @doc "解析 `0x87` 线信标 ID 为 `{world_id, raw_beacon_id}`。"
+  def parse_wire_beacon_id(wire_id, island_id),
+    do: FloatingIsland.parse_wire_beacon_id(wire_id, island_id)
+
+  @doc "运维/验收确定性推进至目标换泊步号（严格复用与定时换泊同一清障 -> 切锚 -> 广播管线）。"
+  @spec force_step(GenServer.server(), non_neg_integer()) ::
+          {:ok, snapshot()} | {:error, term(), snapshot()}
+  def force_step(server, target_step) when is_integer(target_step) and target_step >= 0,
+    do: GenServer.call(server, {:force_step, target_step}, 60_000)
 
   @type snapshot :: %{
           island_id: String.t(),
@@ -233,6 +284,17 @@ defmodule WorldServer.FloatingIsland do
     end
   end
 
+  def handle_call({:force_step, target_step}, _from, state) do
+    {result, state} = advance_to_step(state, target_step)
+    state = schedule_next(state)
+    snap = build_snapshot(state)
+
+    case result do
+      :ok -> {:reply, {:ok, snap}, state}
+      {:error, reason} -> {:reply, {:error, reason, snap}, state}
+    end
+  end
+
   def handle_call({:subscribe, pid}, _from, state) do
     state =
       if Map.has_key?(state.subscribers, pid) do
@@ -276,7 +338,10 @@ defmodule WorldServer.FloatingIsland do
   defp align_to_clock(state) do
     now_us = state.clock_fn.()
     target_step = FloatingIsland.step_at(state.island, now_us, state.clock_params)
+    advance_to_step(state, target_step)
+  end
 
+  defp advance_to_step(state, target_step) do
     if target_step <= state.active_step do
       {:ok, %{state | status: :ok}}
     else

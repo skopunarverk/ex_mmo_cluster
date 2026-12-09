@@ -951,7 +951,12 @@ defmodule GateServer.Session.Dispatch do
   end
 
   defp send_beacon_directory(state, request_id) do
-    entries = VoxelRegion.World.beacon_directory(state.world_ref, state.cid)
+    entries =
+      case WorldServer.FloatingIsland.active() do
+        nil -> VoxelRegion.World.beacon_directory(state.world_ref, state.cid)
+        pid -> WorldServer.FloatingIsland.merged_wire_beacon_directory(pid, state.cid)
+      end
+
     send_encoded(state, {:voxel_beacon_directory, %{request_id: request_id, entries: entries}})
   end
 

@@ -1056,6 +1056,55 @@ defmodule MmoContracts.Voxel.Codec do
     <<prefix::binary, seq::64-little, rest::binary>>
   end
 
+  @doc """
+  将浮空岛同构 L0 区域载荷无损重标到主世界 64 m 对齐区域坐标、seq 与 content_version：
+  - VXR4（纯地形，体中无绝对坐标）走零解压 37 B 头重写；
+  - VXR5–VXRD（含 refined / instances / attachments / canopy）保留全部宏观/微格/液体碰撞真值，
+    将实例 `anchor` 按精确微格偏移 `{dx*512, dy*512, dz*512}` 平移，剥离视觉专用的 canopy/attachments
+    （岛可视化由客户端 `FloatingIslandWorld` 独立拥有）后重新编码为合规载荷。
+  """
+  def restamp_payload(
+        <<"VXR4", 4::32-little, level::8, _ox::32-little-signed, _oy::32-little-signed,
+          _oz::32-little-signed, _old_seq::64-little, _old_cv::64-little, tail::binary>>,
+        {nx, ny, nz},
+        seq,
+        cv
+      ) do
+    <<"VXR4", 4::32-little, level::8, nx::32-little-signed, ny::32-little-signed,
+      nz::32-little-signed, seq::64-little, cv::64-little, tail::binary>>
+  end
+
+  def restamp_payload(bytes, {nx, ny, nz} = new_region, seq, cv) when is_binary(bytes) do
+    alias MmoContracts.Voxel.Payload
+    {:ok, p} = Payload.decode(bytes)
+    {ox, oy, oz} = p.region
+    {mdx, mdy, mdz} = {(nx - ox) * 512, (ny - oy) * 512, (nz - oz) * 512}
+
+    shifted_instances =
+      Map.new(p.instances, fn {id, %{anchor: {ax, ay, az}} = inst} ->
+        {id, %{inst | anchor: {ax + mdx, ay + mdy, az + mdz}}}
+      end)
+
+    shifted = %{
+      p
+      | region: new_region,
+        records: %{},
+        fmi: <<>>,
+        maps: <<>>,
+        map_extent: 1,
+        instances: shifted_instances,
+        attachments: %{},
+        canopy: %{},
+        canopy_instances: %{},
+        canopy_residual: %{},
+        canopy_residual_structure: %{},
+        base_instances: nil,
+        base_format_version: nil
+    }
+
+    Payload.encode(shifted, %{}, seq, cv)
+  end
+
   @doc "接纳原始body的binary或iodata，在唯一边界物化后生成头与原zlib正文。"
   def encode_payload(level, {x, y, z}, seq, content_version, raw_body, version \\ 4)
       when is_binary(raw_body) or is_list(raw_body) do

@@ -216,3 +216,18 @@ flowchart TB
   - `galaxia_v2_2_cathedral_and_street.png`（`Voxel.R5.View -78 3095 -168 3 64`，`IslandInst=955,587`）
   - `galaxia_v2_3_street_level_stand.png`（`Voxel.R5.Stand 0 3032 -208 18 90`，`LocalViewer=(-1,21,-211)`，`Grounded=1`，`IslandColBoxes=1,020`，`IslandInst=952,725`）
   - `galaxia_v2_4_mountains_and_citadel.png`（`Voxel.R5.View 380 3220 -240 -20 132`，`IslandInst=851,565`）
+- **2026-12-08 Phase A + B + C 全栈接入与正式 `L_Qinglan` 真实 QUIC Hello 62 端到端实机闭环验收完成**：
+  - **Phase A（正式主线协议与碰撞/视觉/信标无缝合流）**：
+    - 协议步进至 **Hello 62**，在 Domain 1（`:control`）新增 `Session.FloatingIslandState`（kind `37`，67 B 大端布局：`identity + island_id + active_step + anchor_{x,y,z} + next_move_at_us + flags`，信任边界校验 16 m 锚点对齐、1..64 B UTF-8 与 `flags ∈ 0..1`）；
+    - 服务端新增 `WorldServer.FloatingIsland.Boot`（由 `VOXIM_FLOATING_ISLAND_ROOT` 显式开关引导，缺省零侵入）、`SceneServer.Movement.FloatingIslandBridge`（无循环依赖 `world_server`）、`VoxelRegion.CollisionStream` 双域碰撞自动叠加（同步合并 16 m Rapier chunks 与 64 m 重标 L0 区域载荷，跨分辨率宏/微格无损融合；`restamp_payload/4` 对 VXR4 零解压、对 VXR5–VXRD 按精确微格偏移 `{dx*512, dy*512, dz*512}` 平移实例并剥离视觉专用 canopy）；
+    - `GateServer.Session.Dispatch` 接入 `WorldServer.FloatingIsland.merged_wire_beacon_directory/2`，主世界与浮空岛信标经 `0x87` 统一按 `"galaxia:<id>"` + 实时 `world_core_m` 推送；
+    - 客户端 `VoxelM1Client` 与 `VoxelWorldActor` 接入 `FMmoFloatingIslandState`，**不传 `-MmoFloatingIsland`** 即可自动初始化并平滑平移 `FloatingIslandRoot`，同时对岛包络内主渲染树剥离可视化以避免 z-fighting（保留全量 `FMmoCollisionHistory` 碰撞预测）。
+  - **Phase B（定时换泊、航道清障、历史断桥与岛上玩家随岛共移）**：
+    - `WorldServer.FloatingIsland.force_step/2` 复用完整 `AirwayClearance -> anchor advance -> subscriber broadcast` 管线；自动化集成测试 `apps/world_server/test/world_server/floating_island_phase_ab_test.exs` 与真实 `L_Qinglan` QUIC 实机双验证：换泊拆除新航道高塔、保留旧锚点直达大桥为断桥、岛上站立玩家实时随岛平移（实机 `Step 132 -> 133`：`[18.5, 3011.91, -1210.5] -> [1618.5, 3011.91, -1210.5]`，`grounded=1`，0 漂移不断线）。
+  - **Phase C（863 m 六跨云端石拱天桥、卫星岛门户港与三座真实传送信标仪典台）**：
+    - `Docs/Prefab/tools/galaxia_capital/skybridge.py` 构筑 144,396 宏格实体结构：南御门大道延伸段、南悬崖云端天桥北港广场 `(0, 14, -1000)`、863 m 六跨石拱高架桥与 5 座悬空石灯塔墩、南门户卫星岛登岛港 `(74, -38, -1860)`，以及 3 座真实 `MAT_ANCHOR_STONE (88)` 跨世界传送信标仪典台（`palmin_cathedral`、`palmin_south_gate`、`skybridge_gate`，已写入 `/tmp/galaxia-capital-v3/galaxia` `seq=1049`）。
+  - **正式 `L_Qinglan` 实机视觉与协议证据**（`.demo/observe/galaxia-e2e/`）：
+    - `galaxia_v3_1_qinglan_boulevard_foliage.png`（帕尔明南星环大道：真实 `LeavesMeshes` 阳光风摆林荫树、石砌街区与 136 m 中央大教堂正面）；
+    - `galaxia_v3_2_cathedral_beacon_altar.png`（大教堂圣台：`TransparentSurfaceMesh` 彩绘玫瑰窗 + `palmin_cathedral` 发光信标祭坛 + 远景雪山）；
+    - `galaxia_v3_3_cloud_skybridge_vista.png`（南悬崖天桥北港南望 863 m 六跨云端石拱桥与云海卫星群岛）；
+    - `galaxia_v3_4_qinglan_skybridge_lookback.png`（云端天桥第 2 跨高空实站回望白大理石鎏金铜冠浮空拱门与主岛崖壁）。

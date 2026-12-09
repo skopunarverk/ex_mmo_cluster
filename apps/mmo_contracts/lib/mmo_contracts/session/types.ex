@@ -578,3 +578,26 @@ defmodule MmoContracts.Session.WeatherFrame do
   @enforce_keys [:identity, :source, :t0_us, :t1_us, :from, :to]
   defstruct @enforce_keys
 end
+
+defmodule MmoContracts.Session.FloatingIslandState do
+  @moduledoc """
+  全局系统功能 Hello62：服务端权威浮空岛锚点与换泊状态（kind 37，可靠 `:control` 流）。
+  - `island_id`: 浮空岛世界标识（1..64 B UTF-8，如 `"galaxia"`）；
+  - `active_step`: 当前已生效换泊步号；
+  - `anchor_x / anchor_y / anchor_z`: 主世界对齐锚点（严格 16 m 整除，canonical 米）；
+  - `next_move_at_us`: 下次预定换泊的 Unix 微秒时刻；
+  - `flags`: bit 0 = active（1 激活，0 停用）。
+  客户端收到后零网格重建平移 `FloatingIslandRoot`，并按 `island_id` 懒初始化外部浮空岛域。
+  """
+  @enforce_keys [
+    :identity,
+    :island_id,
+    :active_step,
+    :anchor_x,
+    :anchor_y,
+    :anchor_z,
+    :next_move_at_us,
+    :flags
+  ]
+  defstruct @enforce_keys
+end

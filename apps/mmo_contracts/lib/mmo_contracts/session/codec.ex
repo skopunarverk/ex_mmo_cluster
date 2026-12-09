@@ -21,7 +21,9 @@ defmodule MmoContracts.Session.Codec do
   #           WorldClock 使用 `day_duration_s: :u32` 精确支持 70 分钟游戏日，WeatherFrame 携带四季与时空平滑语义）。
   # Hello 61：大窗口 PropertyBatch 透明 zlib 压缩（voxel 流新增 kind 7，承载 identity 24 B + raw_bytes:u32 + zlib(kind 5 尾段)；
   #           小批次仍发 kind 5，冻结样本字节不变，两端解码统一产出同一 `Voxel.PropertyBatch` 契约值）。
-  @protocol_version 61
+  # Hello 62：浮空岛权威锚点同步（control 流新增 kind 37 Session.FloatingIslandState，携带 island_id、active_step、
+  #           16 m 对齐三维锚点、next_move_at_us 与 flags，客户端零重建平移浮空岛渲染根并自动初始化外部域）。
+  @protocol_version 62
   @max_weather_frame_span_us 86_400_000_000
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
@@ -481,6 +483,19 @@ defmodule MmoContracts.Session.Codec do
          t1_us: :i64,
          from: @weather_sample,
          to: @weather_sample
+       ]},
+    # Hello 62：浮空岛权威锚点与换泊步态（kind 37，控制流 S->C 推送，供客户端自动挂接与零重建平移）。
+    37 =>
+      {Session.FloatingIslandState,
+       [
+         identity: :identity,
+         island_id: :utf8,
+         active_step: :u32,
+         anchor_x: :i32,
+         anchor_y: :i32,
+         anchor_z: :i32,
+         next_move_at_us: :i64,
+         flags: :u8
        ]}
   }
 
@@ -866,6 +881,21 @@ defmodule MmoContracts.Session.Codec do
     true = source in [0, 1] and t1_us > t0_us and t1_us - t0_us <= @max_weather_frame_span_us
     valid_weather_sample!(from)
     valid_weather_sample!(to)
+    :ok
+  end
+
+  defp accept_m1(%Session.FloatingIslandState{
+         island_id: island_id,
+         anchor_x: ax,
+         anchor_y: ay,
+         anchor_z: az,
+         flags: flags
+       }) do
+    true =
+      byte_size(island_id) in 1..64 and
+        flags in 0..1 and
+        rem(ax, 16) == 0 and rem(ay, 16) == 0 and rem(az, 16) == 0
+
     :ok
   end
 

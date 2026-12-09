@@ -680,4 +680,55 @@ defmodule MmoContracts.FloatingIsland do
        do: :ok
 
   defp validate_envelope(_), do: {:error, :invalid_envelope}
+
+  @doc "判断主世界浮点坐标 `{x, y, z}` 是否位于给定锚点下浮空岛三维包络内。"
+  @spec contains_main_point?(vec3f(), t(), vec3i(), number()) :: boolean()
+  def contains_main_point?({mx, my, mz}, %__MODULE__{envelope: env}, {ax, ay, az}, margin_m \\ 0) do
+    {lx, ly, lz} = {mx - ax, my - ay, mz - az}
+
+    case env do
+      %{shape: :cylinder, radius_m: r, min_y: min_y, max_y: max_y} ->
+        rm = r + margin_m
+        ly >= min_y - margin_m and ly <= max_y + margin_m and lx * lx + lz * lz <= rm * rm
+
+      %{shape: :box, bounds: {{x0, y0, z0}, {x1, y1, z1}}} ->
+        lx >= x0 - margin_m and lx <= x1 + margin_m and
+          ly >= y0 - margin_m and ly <= y1 + margin_m and
+          lz >= z0 - margin_m and lz <= z1 + margin_m
+    end
+  end
+
+  @doc "将浮空岛快照投影为 Hello 62 `:control` 流 `%Session.FloatingIslandState{}`。"
+  def wire_state_msg(identity, %{
+        island_id: island_id,
+        active_step: active_step,
+        active_anchor: {ax, ay, az},
+        next_move_at_us: next_move_at_us
+      }) do
+    %MmoContracts.Session.FloatingIslandState{
+      identity: identity,
+      island_id: island_id,
+      active_step: active_step,
+      anchor_x: ax,
+      anchor_y: ay,
+      anchor_z: az,
+      next_move_at_us: next_move_at_us,
+      flags: 1
+    }
+  end
+
+  @doc "解析 `0x87` 跨世界线信标 ID 为 `{world_id, raw_beacon_id}`。"
+  @spec parse_wire_beacon_id(String.t(), String.t()) :: {String.t(), String.t()}
+  def parse_wire_beacon_id(wire_id, island_id) when is_binary(wire_id) and is_binary(island_id) do
+    prefix = island_id <> ":"
+    prefix_size = byte_size(prefix)
+
+    case wire_id do
+      <<^prefix::binary-size(^prefix_size), raw_id::binary>> when byte_size(raw_id) > 0 ->
+        {island_id, raw_id}
+
+      _ ->
+        {"main", wire_id}
+    end
+  end
 end

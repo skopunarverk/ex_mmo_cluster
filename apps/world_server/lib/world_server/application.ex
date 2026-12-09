@@ -12,13 +12,14 @@ defmodule WorldServer.Application do
         path -> [{WorldServer.Topology, path}]
       end
 
-    children = [
-      {WorldServer.Session, name: WorldServer.Session},
-      {WorldServer.Party, name: WorldServer.Party},
-      {WorldServer.Economy.Reconciler, name: WorldServer.Economy.Reconciler},
-      {WorldServer.Market.Maintainer, name: WorldServer.Market.Maintainer}
-      | children
-    ]
+    children =
+      [
+        {WorldServer.Session, name: WorldServer.Session},
+        {WorldServer.Party, name: WorldServer.Party},
+        {WorldServer.Economy.Reconciler, name: WorldServer.Economy.Reconciler},
+        {WorldServer.Market.Maintainer, name: WorldServer.Market.Maintainer}
+        | children
+      ] ++ WorldServer.FloatingIsland.Boot.child_specs()
 
     Supervisor.start_link(children, strategy: :one_for_one, name: WorldServer.Supervisor)
   end
