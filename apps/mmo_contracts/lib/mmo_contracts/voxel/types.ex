@@ -1,7 +1,118 @@
 defmodule MmoContracts.Voxel.ChunkOccupancy do
-  @moduledoc "M1 ChunkOccupancy 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。"
+  @moduledoc """
+  M1 ChunkOccupancy 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。
+
+  `n == 16` 时 `cells` 为 4,096 B 扁平数组；`n == 128` 时支持两种等价表示：
+  1. 紧凑两级稀疏格式 `<<"VXSC", macro::binary-size(4096), count::little-16, entries::binary>>`
+     （每条 `514 B = <<m_idx::little-16, micro::binary-size(512)>>`，按 `m_idx` 严格升序；
+     已展开的宏格在头部 4096 B 中归零，水体宏格保留 `0x80 | layers` 原码）；
+  2. 2,097,152 B 扁平 `128³` 数组（向后兼容测试与旧构造方）。
+  """
+  import Bitwise
+
   @enforce_keys [:coord, :n, :scale_m, :origin_m, :cells]
   defstruct @enforce_keys
+
+  @water_micro_code 0x81
+
+  @doc "判断 `cells` 是否为 `VXSC` 紧凑两级稀疏 128³ 编码。"
+  def compact_128?(<<"VXSC", _::binary-size(4096), _::little-16, _::binary>>), do: true
+  def compact_128?(_), do: false
+
+  @doc "按局部坐标 `{lx, ly, lz}` 读取单格增强 u8 编码（透明支持 16³ 扁平、128³ 扁平与 128³ `VXSC`）。"
+  def cell_at(%__MODULE__{n: 128, cells: <<"VXSC", macros::binary-size(4096), count::little-16, entries::binary>>}, {lx, ly, lz})
+      when lx >= 0 and lx < 128 and ly >= 0 and ly < 128 and lz >= 0 and lz < 128 do
+    m_idx = div(lx, 8) + 16 * (div(ly, 8) + 16 * div(lz, 8))
+
+    case find_vxsc_entry(entries, count, m_idx) do
+      {:ok, micro512} ->
+        :binary.at(micro512, rem(lx, 8) + 8 * (rem(ly, 8) + 8 * rem(lz, 8)))
+
+      :not_found ->
+        code = :binary.at(macros, m_idx)
+        water_or_macro(code, rem(ly, 8))
+    end
+  end
+
+  def cell_at(%__MODULE__{n: n, cells: cells}, {lx, ly, lz}) do
+    :binary.at(cells, lx + n * (ly + n * lz))
+  end
+
+  @doc "将 `VXSC` 紧凑 128³ 字节展开为逐字节等价的 2,097,152 B 扁平 `128³` 二进制（仅用于极少数双域接缝合并或测试对拍）。"
+  def unpack_dense(<<"VXSC", macros::binary-size(4096), count::little-16, entries::binary>>) do
+    refined_map = parse_vxsc_entries(entries, count, %{})
+
+    for mz <- 0..15, sz <- 0..7, into: <<>> do
+      for my <- 0..15, sy <- 0..7, into: <<>> do
+        for mx <- 0..15, into: <<>> do
+          m_idx = mx + 16 * (my + 16 * mz)
+
+          case Map.fetch(refined_map, m_idx) do
+            {:ok, micro512} ->
+              binary_part(micro512, sz * 64 + sy * 8, 8)
+
+            :error ->
+              byte = water_or_macro(:binary.at(macros, m_idx), sy)
+              :binary.copy(<<byte>>, 8)
+          end
+        end
+      end
+    end
+  end
+
+  def unpack_dense(dense) when is_binary(dense), do: dense
+
+  @doc "判断任意 `cells`（扁平或 `VXSC`）是否全零（无实心也无水体）。"
+  def all_zero?(<<"VXSC", macros::binary-size(4096), count::little-16, entries::binary>>) do
+    binary_all_zero?(macros) and vxsc_entries_all_zero?(entries, count)
+  end
+
+  def all_zero?(bin) when is_binary(bin), do: binary_all_zero?(bin)
+
+  defp water_or_macro(code, sy) when code >= 128 do
+    if sy < band(code, 0x7F), do: @water_micro_code, else: 0
+  end
+
+  defp water_or_macro(code, _sy), do: code
+
+  defp find_vxsc_entry(_entries, 0, _target), do: :not_found
+
+  defp find_vxsc_entry(entries, count, target) do
+    bsearch_vxsc(entries, 0, count - 1, target)
+  end
+
+  defp bsearch_vxsc(_entries, lo, hi, _target) when lo > hi, do: :not_found
+
+  defp bsearch_vxsc(entries, lo, hi, target) do
+    mid = div(lo + hi, 2)
+    off = mid * 514
+    <<m_idx::little-16>> = binary_part(entries, off, 2)
+
+    cond do
+      m_idx == target -> {:ok, binary_part(entries, off + 2, 512)}
+      m_idx < target -> bsearch_vxsc(entries, mid + 1, hi, target)
+      true -> bsearch_vxsc(entries, lo, mid - 1, target)
+    end
+  end
+
+  defp parse_vxsc_entries(<<>>, 0, acc), do: acc
+
+  defp parse_vxsc_entries(<<m_idx::little-16, micro512::binary-size(512), rest::binary>>, n, acc)
+       when n > 0 do
+    parse_vxsc_entries(rest, n - 1, Map.put(acc, m_idx, micro512))
+  end
+
+  defp vxsc_entries_all_zero?(<<>>, 0), do: true
+
+  defp vxsc_entries_all_zero?(<<_m_idx::little-16, micro512::binary-size(512), rest::binary>>, n)
+       when n > 0 do
+    binary_all_zero?(micro512) and vxsc_entries_all_zero?(rest, n - 1)
+  end
+
+  defp binary_all_zero?(<<>>), do: true
+  defp binary_all_zero?(<<0::64, rest::binary>>), do: binary_all_zero?(rest)
+  defp binary_all_zero?(<<0, rest::binary>>), do: binary_all_zero?(rest)
+  defp binary_all_zero?(_), do: false
 end
 
 defmodule MmoContracts.Voxel.SolidCollider do

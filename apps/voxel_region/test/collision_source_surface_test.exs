@@ -33,8 +33,8 @@ defmodule VoxelRegion.CollisionSourceSurfaceTest do
     <<prefix::binary, val::little-16, suffix::binary>>
   end
 
-  defp cell_at(%ChunkOccupancy{n: n, cells: cells}, {lx, ly, lz}) do
-    :binary.at(cells, lx + n * (ly + n * lz))
+  defp cell_at(%ChunkOccupancy{} = chunk, coord) do
+    ChunkOccupancy.cell_at(chunk, coord)
   end
 
   test "表面分类与水体 1..8 层均编码为增强 u8，非阻挡水保持 16³（4 KB）不触发 128³ 细化" do

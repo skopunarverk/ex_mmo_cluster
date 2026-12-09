@@ -384,15 +384,57 @@ defmodule VoxelRegion.CollisionSource do
   end
 
   defp capture_prepared({cx, cy, cz} = coord, blocks, refined) do
-    n = if map_size(refined) == 0, do: @chunk_size, else: @chunk_size*@micro
-    sampling = if n == @chunk_size, do: 1, else: @micro
-    %ChunkOccupancy{
-      coord: coord,
-      n: n,
-      scale_m: 1.0/sampling,
-      origin_m: {cx * @chunk_size * 1.0, cy * @chunk_size * 1.0, cz * @chunk_size * 1.0},
-      cells: occupancy_cells(blocks, refined, @chunk_size, sampling)
-    }
+    if map_size(refined) == 0 do
+      %ChunkOccupancy{
+        coord: coord,
+        n: @chunk_size,
+        scale_m: 1.0,
+        origin_m: {cx * @chunk_size * 1.0, cy * @chunk_size * 1.0, cz * @chunk_size * 1.0},
+        cells: blocks
+      }
+    else
+      %ChunkOccupancy{
+        coord: coord,
+        n: @chunk_size * @micro,
+        scale_m: 1.0 / @micro,
+        origin_m: {cx * @chunk_size * 1.0, cy * @chunk_size * 1.0, cz * @chunk_size * 1.0},
+        cells: encode_vxsc_128(blocks, refined)
+      }
+    end
+  end
+
+  # 与 `voxim_projection` NIF 输出逐字节一致的紧凑两级稀疏 128³ 编码（`VXSC`）：
+  # 4096 B 宏格头部中已细化位置归零，随后按 `local_macro` 升序存放 `<<m_idx::little-16, micro::512>>`。
+  defp encode_vxsc_128(blocks, refined) do
+    sorted =
+      refined
+      |> Enum.map(fn {{mx, my, mz}, slots} ->
+        {mx + @chunk_size * (my + @chunk_size * mz), slots}
+      end)
+      |> Enum.sort_by(&elem(&1, 0))
+
+    zero_overrides = Map.new(sorted, fn {m_idx, _} -> {m_idx, 0} end)
+    header_macros = patch_blocks_by_index(blocks, zero_overrides)
+
+    entries =
+      for {m_idx, slots} <- sorted, into: <<>> do
+        base_code = :binary.at(blocks, m_idx)
+        micro512 = macro_cells(base_code, slots)
+        <<m_idx::little-16, micro512::binary>>
+      end
+
+    <<"VXSC", header_macros::binary-size(4096), length(sorted)::little-16, entries::binary>>
+  end
+
+  defp patch_blocks_by_index(blocks, overrides) when map_size(overrides) == 0, do: blocks
+
+  defp patch_blocks_by_index(blocks, overrides) do
+    {parts, pos} =
+      Enum.reduce(Enum.sort(overrides), {[], 0}, fn {index, value}, {parts, pos} ->
+        {[<<value>>, binary_part(blocks, pos, index - pos) | parts], index + 1}
+      end)
+
+    IO.iodata_to_binary(Enum.reverse([binary_part(blocks, pos, byte_size(blocks) - pos) | parts]))
   end
 
   defp macro_cells(code, slots) do

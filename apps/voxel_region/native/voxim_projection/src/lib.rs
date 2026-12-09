@@ -16,7 +16,6 @@ const REGION_INTERIOR: usize = 64;
 const CHUNKS_PER_AXIS: usize = 4;
 const CHUNK_COUNT: usize = CHUNKS_PER_AXIS * CHUNKS_PER_AXIS * CHUNKS_PER_AXIS;
 const MACRO_CHUNK_LEN: usize = 16 * 16 * 16;
-const MICRO_CHUNK_LEN: usize = 128 * 128 * 128;
 const EPOCH_RECORD_BYTES: usize = 10;
 const EPOCH_WIRE_BYTES: usize = 20;
 const WATER_CELL_FLAG: u8 = 0x80;
@@ -326,97 +325,73 @@ fn project_region_body_impl(
                     continue;
                 }
 
-                // 4. 展开为 128³（2 MB），按与 CollisionSource.occupancy_cells 完全相同的规则展开并覆写
-                let mut micro = vec![0u8; MICRO_CHUNK_LEN];
-                for mz in 0..16usize {
-                    for my in 0..16usize {
-                        let macro_row = 16 * (my + 16 * mz);
-                        let mut has_water = false;
-                        for mx in 0..16usize {
-                            if blocks[macro_row + mx] >= 128 {
-                                has_water = true;
-                                break;
+                // 4. 紧凑两级稀疏编码 `"VXSC"`（4 KiB 宏格 + 仅非均匀宏格的 512 B 微格），
+                // 避免每块分配与跨节点复制 2 MiB 扁平 128³ 数组；水体宏格（0x80|layers）留存单字节原码。
+                let mut touched: Vec<usize> = Vec::with_capacity(detail.phase_slots.len() + detail.refined.len());
+                for &(local_macro, _, _) in &detail.phase_slots {
+                    touched.push(local_macro);
+                }
+                for &(local_macro, _) in &detail.refined {
+                    touched.push(local_macro);
+                }
+                touched.sort_unstable();
+                touched.dedup();
+
+                let mut out = Vec::with_capacity(4102 + touched.len() * 514);
+                out.extend_from_slice(b"VXSC");
+                let macro_start = out.len();
+                out.extend_from_slice(&blocks);
+                out.extend_from_slice(&(touched.len() as u16).to_le_bytes());
+
+                for &local_macro in &touched {
+                    let base_code = blocks[local_macro];
+                    let mut micro512 = [0u8; 512];
+                    if base_code >= 128 {
+                        let layers = (base_code & 0x7F) as usize;
+                        for sz in 0..8usize {
+                            for sy in 0..8usize {
+                                let v = if sy < layers { water_micro_code } else { 0 };
+                                let off = sz * 64 + sy * 8;
+                                micro512[off..off + 8].fill(v);
                             }
                         }
+                    } else if base_code != 0 {
+                        micro512.fill(base_code);
+                    }
 
-                        if !has_water {
-                            // 构建一条 128 字节 x 行，复制 8 个 dy 与 8 个 dz
-                            let mut xrow = [0u8; 128];
-                            for mx in 0..16usize {
-                                let code = blocks[macro_row + mx];
-                                xrow[mx * 8..(mx + 1) * 8].fill(code);
-                            }
-                            for dz_m in 0..8usize {
-                                let z_base = (mz * 8 + dz_m) * (128 * 128);
-                                for dy_m in 0..8usize {
-                                    let row_off = z_base + (my * 8 + dy_m) * 128;
-                                    micro[row_off..row_off + 128].copy_from_slice(&xrow);
+                    // 先写 phase_slots（非水体有限数量宏格向上取整层），再写显式 refined 槽覆盖
+                    for &(lm, layers, mc) in &detail.phase_slots {
+                        if lm == local_macro {
+                            for sz in 0..8usize {
+                                for sy in 0..8usize {
+                                    let val = if sy < layers { mc } else { 0 };
+                                    let off = sz * 64 + sy * 8;
+                                    micro512[off..off + 8].fill(val);
                                 }
                             }
-                        } else {
-                            // 含水行：按 dy_m 区分水面上下层
-                            let mut slab = [0u8; 8 * 128];
-                            for dy_m in 0..8usize {
-                                let y_off = dy_m * 128;
-                                for mx in 0..16usize {
-                                    let code = blocks[macro_row + mx];
-                                    let b = if code >= 128 {
-                                        if dy_m < (code & 0x7F) as usize {
-                                            water_micro_code
-                                        } else {
-                                            0
-                                        }
-                                    } else {
-                                        code
-                                    };
-                                    slab[y_off + mx * 8..y_off + (mx + 1) * 8].fill(b);
+                        }
+                    }
+                    for &(lm, slots_bytes) in &detail.refined {
+                        if lm == local_macro {
+                            for rec in slots_bytes.chunks_exact(16) {
+                                let slot = u16::from_le_bytes([rec[0], rec[1]]) as usize;
+                                let mat = u16::from_le_bytes([rec[2], rec[3]]) as usize;
+                                if slot >= 512 {
+                                    return Err(Error::BadArg);
                                 }
-                            }
-                            for dz_m in 0..8usize {
-                                let dst_off = ((mz * 8 + dz_m) * 128 + my * 8) * 128;
-                                micro[dst_off..dst_off + 8 * 128].copy_from_slice(&slab);
+                                let code = *micro_lut.get(mat).ok_or(Error::BadArg)?;
+                                micro512[slot] = code;
                             }
                         }
                     }
+
+                    // 规范化：已展开进稀疏表的宏格在 4096 B 头部清零，保证同内容字节唯一。
+                    out[macro_start + local_macro] = 0;
+                    out.extend_from_slice(&(local_macro as u16).to_le_bytes());
+                    out.extend_from_slice(&micro512);
                 }
 
-                // 5. 先写 phase_slots（非水体有限数量宏格向上取整层），再写显式 refined 槽覆盖
-                for &(local_macro, layers, mc) in &detail.phase_slots {
-                    let mx = local_macro & 15;
-                    let my = (local_macro >> 4) & 15;
-                    let mz = local_macro >> 8;
-                    for sz in 0..8usize {
-                        let z_base = (mz * 8 + sz) * (128 * 128);
-                        for sy in 0..8usize {
-                            let val = if sy < layers { mc } else { 0 };
-                            let off = z_base + (my * 8 + sy) * 128 + mx * 8;
-                            micro[off..off + 8].fill(val);
-                        }
-                    }
-                }
-
-                for &(local_macro, slots_bytes) in &detail.refined {
-                    let mx = local_macro & 15;
-                    let my = (local_macro >> 4) & 15;
-                    let mz = local_macro >> 8;
-                    for rec in slots_bytes.chunks_exact(16) {
-                        let slot = u16::from_le_bytes([rec[0], rec[1]]) as usize;
-                        let mat = u16::from_le_bytes([rec[2], rec[3]]) as usize;
-                        if slot >= 512 {
-                            return Err(Error::BadArg);
-                        }
-                        let sx = slot & 7;
-                        let sy = (slot >> 3) & 7;
-                        let sz = slot >> 6;
-                        let x = mx * 8 + sx;
-                        let y = my * 8 + sy;
-                        let z = mz * 8 + sz;
-                        let code = *micro_lut.get(mat).ok_or(Error::BadArg)?;
-                        micro[x + 128 * (y + 128 * z)] = code;
-                    }
-                }
-
-                results.push((dx as u8, dy as u8, dz as u8, 128u16, micro));
+                results.push((dx as u8, dy as u8, dz as u8, 128u16, out));
             }
         }
     }

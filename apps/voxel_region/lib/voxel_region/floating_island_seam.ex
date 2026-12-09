@@ -37,8 +37,8 @@ defmodule VoxelRegion.FloatingIslandSeam do
   def merge_chunk_cells(primary, secondary)
       when is_binary(primary) and is_binary(secondary) and byte_size(primary) == byte_size(secondary) do
     cond do
-      all_zero?(secondary) -> primary
-      all_zero?(primary) -> secondary
+      ChunkOccupancy.all_zero?(secondary) -> primary
+      ChunkOccupancy.all_zero?(primary) -> secondary
       true -> do_merge_cells(primary, secondary, [])
     end
   end
@@ -188,24 +188,30 @@ defmodule VoxelRegion.FloatingIslandSeam do
 
   defp merge_two_chunks(%ChunkOccupancy{cells: a} = primary, %ChunkOccupancy{cells: b} = secondary) do
     cond do
-      all_zero?(b) ->
+      ChunkOccupancy.all_zero?(b) ->
         primary
 
-      all_zero?(a) ->
+      ChunkOccupancy.all_zero?(a) ->
         secondary
 
-      byte_size(a) == byte_size(b) and primary.n == secondary.n ->
-        %{primary | cells: merge_chunk_cells(a, b)}
+      true ->
+        dense_a = ChunkOccupancy.unpack_dense(a)
+        dense_b = ChunkOccupancy.unpack_dense(b)
 
-      primary.n < secondary.n and rem(secondary.n, primary.n) == 0 ->
-        ratio = div(secondary.n, primary.n)
-        upsampled = upsample_cells(a, primary.n, ratio)
-        %{secondary | cells: merge_chunk_cells(upsampled, b)}
+        cond do
+          byte_size(dense_a) == byte_size(dense_b) and primary.n == secondary.n ->
+            %{primary | cells: merge_chunk_cells(dense_a, dense_b)}
 
-      secondary.n < primary.n and rem(primary.n, secondary.n) == 0 ->
-        ratio = div(primary.n, secondary.n)
-        upsampled = upsample_cells(b, secondary.n, ratio)
-        %{primary | cells: merge_chunk_cells(a, upsampled)}
+          primary.n < secondary.n and rem(secondary.n, primary.n) == 0 ->
+            ratio = div(secondary.n, primary.n)
+            upsampled = upsample_cells(dense_a, primary.n, ratio)
+            %{secondary | cells: merge_chunk_cells(upsampled, dense_b)}
+
+          secondary.n < primary.n and rem(primary.n, secondary.n) == 0 ->
+            ratio = div(primary.n, secondary.n)
+            upsampled = upsample_cells(dense_b, secondary.n, ratio)
+            %{primary | cells: merge_chunk_cells(dense_a, upsampled)}
+        end
     end
   end
 
@@ -222,11 +228,6 @@ defmodule VoxelRegion.FloatingIslandSeam do
   end
 
   defp ceil_div(a, b) when b > 0, do: -Integer.floor_div(-a, b)
-
-  defp all_zero?(<<>>), do: true
-  defp all_zero?(<<0::64, rest::binary>>), do: all_zero?(rest)
-  defp all_zero?(<<0, rest::binary>>), do: all_zero?(rest)
-  defp all_zero?(_), do: false
 
   defp do_merge_cells(<<>>, <<>>, acc), do: acc |> Enum.reverse() |> IO.iodata_to_binary()
 

@@ -131,6 +131,7 @@ fn profile(term:Term)->NifResult<Profile> {
 fn coord(term:Term)->NifResult<ChunkCoord> { let (x,y,z)=term.decode::<(i32,i32,i32)>()?; Ok(ChunkCoord{x,y,z}) }
 enum Operation<'a> {
     Set(ChunkCoord,usize,f64,Vec3,Binary<'a>),
+    SetVxsc(ChunkCoord,f64,Vec3,Binary<'a>),
     Remove(ChunkCoord),
 }
 fn operation(term:Term<'_>)->NifResult<Operation<'_>> {
@@ -140,6 +141,13 @@ fn operation(term:Term<'_>)->NifResult<Operation<'_>> {
         [tag,c,n,scale,origin,cells] if tag.decode::<Atom>()?==atoms::set() => {
             let n=n.decode::<u32>()? as usize;
             let cells=cells.decode::<Binary>()?;
+            if n == 128 && cells.len() >= 4102 && &cells.as_slice()[0..4] == b"VXSC" {
+                let count = u16::from_le_bytes([cells.as_slice()[4100], cells.as_slice()[4101]]) as usize;
+                if count > 4096 || cells.len() != 4102 + count * 514 {
+                    return Err(Error::BadArg);
+                }
+                return Ok(Operation::SetVxsc(coord(*c)?, finite(scale.decode()?)?, vector(origin.decode()?)?, cells));
+            }
             if n.checked_pow(3)!=Some(cells.len()) {return Err(Error::BadArg);}
             Ok(Operation::Set(coord(*c)?,n,finite(scale.decode()?)?,vector(origin.decode()?)?,cells))
         },
@@ -249,7 +257,7 @@ fn decode_chunk_operations<'a>(operations:Vec<Term<'a>>)->NifResult<Vec<Operatio
     let operations=operations.into_iter().map(operation).collect::<NifResult<Vec<_>>>()?;
     let mut previous=None;
     for operation in &operations {
-        let c=match operation { Operation::Set(c,..)|Operation::Remove(c)=>*c };
+        let c=match operation { Operation::Set(c,..)|Operation::SetVxsc(c,..)|Operation::Remove(c)=>*c };
         if previous.is_some_and(|p|p>=c) {return Err(Error::BadArg);}
         previous=Some(c);
     }
@@ -284,9 +292,13 @@ fn set_chunks<'a>(env:Env<'a>, resource:ResourceArc<WorldResource>, operations:V
     let operations=decode_chunk_operations(operations)?;
     // Rapier 克隆 collider/BVH 索引，SharedShape 继续引用未修改的几何。
     let mut world=resource.0.clone();
+    let mut scratch = Vec::new();
     for operation in operations {
         match operation {
             Operation::Set(c,n,scale,origin,cells)=>world.set_chunk(c,cells.as_slice(),n,scale,origin),
+            Operation::SetVxsc(c,scale,origin,cells)=>{
+                world.set_chunk_vxsc(c,cells.as_slice(),scale,origin,&mut scratch).map_err(|_| Error::BadArg)?;
+            }
             Operation::Remove(c)=>world.remove_chunk(c),
         }
     }
@@ -315,9 +327,13 @@ fn apply_updates<'a>(
     let chunk_operations=decode_chunk_operations(chunk_operations)?;
     let solid_operations=decode_solid_operations(solid_operations)?;
     let mut world=resource.0.clone();
+    let mut scratch = Vec::new();
     for operation in chunk_operations {
         match operation {
             Operation::Set(c,n,scale,origin,cells)=>world.set_chunk(c,cells.as_slice(),n,scale,origin),
+            Operation::SetVxsc(c,scale,origin,cells)=>{
+                world.set_chunk_vxsc(c,cells.as_slice(),scale,origin,&mut scratch).map_err(|_| Error::BadArg)?;
+            }
             Operation::Remove(c)=>world.remove_chunk(c),
         }
     }

@@ -98,8 +98,24 @@ defmodule VoxelRegion.ProjectionNativeTest do
     actual = CollisionSource.project_region_bytes(region_coord, payload_bytes, capacity)
 
     assert actual == expected
-    assert Enum.any?(actual, &(&1.n == 128))
+    refined_chunks = Enum.filter(actual, &(&1.n == 128))
+    assert refined_chunks != []
     assert Enum.any?(actual, &(&1.n == 16))
+
+    # 回归（2026-12-09 奥尔图托尔海埠码头 128³ 碰撞窗 314 MiB×5 OOM）：
+    # 128³ 细化块采用 VXSC 两级稀疏表示，单块体积从 2,097,152 B 降至数 KiB，且展开与逐格采样完全等价。
+    for chunk <- refined_chunks do
+      assert MmoContracts.Voxel.ChunkOccupancy.compact_128?(chunk.cells)
+      assert byte_size(chunk.cells) < 20_000
+      dense = MmoContracts.Voxel.ChunkOccupancy.unpack_dense(chunk.cells)
+      assert byte_size(dense) == 128 * 128 * 128
+
+      for pt <- [{0, 0, 0}, {1, 0, 0}, {8, 0, 0}, {24, 24, 24}, {127, 127, 127}] do
+        {lx, ly, lz} = pt
+        assert MmoContracts.Voxel.ChunkOccupancy.cell_at(chunk, pt) ==
+                 :binary.at(dense, lx + 128 * (ly + 128 * lz))
+      end
+    end
 
     # 缓存命中复用：同字节直接复用，离窗区域被裁剪
     {chunks1, cache1} =

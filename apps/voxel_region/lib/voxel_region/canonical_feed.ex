@@ -46,6 +46,8 @@ defmodule VoxelRegion.CanonicalFeed do
                 "chunks=#{length(snapshot.chunks)} elapsed_us=#{System.monotonic_time(:microsecond) - started} pid=#{inspect(self())}"
             )
 
+            # 释放本次快照组装／回传的临时堆与 refc 二进制引用，避免发送进程长时间挂住旧窗口内存。
+            :erlang.garbage_collect()
             loop(subscriber, world, next_cache)
 
           {:error, reason} = error ->

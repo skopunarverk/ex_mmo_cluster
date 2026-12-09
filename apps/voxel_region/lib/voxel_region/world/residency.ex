@@ -59,14 +59,48 @@ defmodule VoxelRegion.World.Residency do
       idle: %{}, timer: nil, timer_at: nil, sampled_at: nil, referenced: [], evaluations: 0}
   end
 
-  @doc "读取当前 BEAM 进程常驻内存（Linux 下取 `/proc/self/status` `VmRSS`，包含 ETS / 二进制 / Rust NIF；其他平台回退 `:erlang.memory(:total)`）。"
+  @doc """
+  读取当前容器／进程常驻内存字节数：
+  - 受限容器环境（Linux cgroup v2 `memory.max` 为有限整数，或 cgroup v1 `memory.limit_in_bytes` 有限）优先读 cgroup 总内存，
+    精确涵盖同容器内主节点与 `scene-*` peer 节点（与 Linux OOM killer 看同一份账）；
+  - 非受限宿主／WSL 环境回退 `/proc/self/status` `VmRSS`；
+  - 其他平台回退 `:erlang.memory(:total)`。
+  """
   @spec process_memory_bytes() :: non_neg_integer()
   def process_memory_bytes do
+    read_cgroup_memory_bytes() || read_proc_rss_bytes() || :erlang.memory(:total)
+  end
+
+  # 1 PiB：cgroup v1 无上限时常见 9223372036854771712（~8 EiB），低于此值视为受限容器。
+  @cgroup_finite_cap 1_125_899_906_842_624
+
+  defp read_cgroup_memory_bytes do
+    with {:ok, max_raw} <- File.read("/sys/fs/cgroup/memory.max"),
+         {max_val, ""} <- Integer.parse(String.trim(max_raw)),
+         true <- max_val > 0 and max_val < @cgroup_finite_cap,
+         {:ok, cur_raw} <- File.read("/sys/fs/cgroup/memory.current"),
+         {cur_val, ""} <- Integer.parse(String.trim(cur_raw)) do
+      cur_val
+    else
+      _ ->
+        with {:ok, lim_raw} <- File.read("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+             {lim_val, ""} <- Integer.parse(String.trim(lim_raw)),
+             true <- lim_val > 0 and lim_val < @cgroup_finite_cap,
+             {:ok, use_raw} <- File.read("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+             {use_val, ""} <- Integer.parse(String.trim(use_raw)) do
+          use_val
+        else
+          _ -> nil
+        end
+    end
+  end
+
+  defp read_proc_rss_bytes do
     with {:ok, status} <- File.read("/proc/self/status"),
          [_, kb] <- Regex.run(~r/^VmRSS:\s+(\d+)\s+kB$/m, status) do
       String.to_integer(kb) * 1024
     else
-      _ -> :erlang.memory(:total)
+      _ -> nil
     end
   end
 
