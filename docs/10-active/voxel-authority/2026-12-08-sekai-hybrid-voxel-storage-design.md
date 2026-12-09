@@ -335,3 +335,11 @@ $$\text{Truth}(p) = \text{DynamicPG}(p) \;\triangleright\; \text{OverrideParcel}
     - 实看结果：近景 1 m L0 野花草阶直抵灰蓝裸岩陡壁，中景丘陵起伏、林间空地、山谷陡坡与雪顶远山（1.78 km）层次显著拉开，河谷呈自然 S 弯下切，西南远眺云层与碧海海岸清晰完整；
     - 运行指标：`M1 ready sent=1`、`LogVoxim: Error = 0`、`L0–L5` 全部 100% resident & presentable（**773,210** Nanite 实例，`GT = 3.45 ms`，`holes=0 / dup=0 / errors=0 / missing=0 / rejected=0`，冷网传 **8.55 MB**）；服务端总落盘 **21.1 MB**（`.vxatlas` 4.6 MB + `col_bounds.vxb` 344 KB + 全图 `L4–L5` shards 8.1 MB + 按需 `L0–L3` 8.1 MB）。
     - 已知局限（诚实记录）：高落差山地河道在立方体体素上仍呈离散水阶（平滑瀑布/急流属后续水体表现层范围）；16 km 预览切片外角可见世界边界（正式 64–256 km 切片边界远超 L5 的 6 km 视距）。
+- **2026-12-09（三仓 Rebase 空岛最新主线 + 方案 B Galaxia S2 真实迁移与全量回归验收通过）**：
+  - 三仓隔离工作树零冲突 rebase 至空岛合入后的最新主线（`ex_mmo_cluster` 丢弃过时格式提交 `7e1d3e19`，8 个实质提交与空岛 0 文件重叠；`Voxim` 与 `sekai` 0 文件重叠）。
+  - **方案 B（空岛 Galaxia 共用 S2 `skin.rs` 并迁移存量包）实测验收**：
+    - `voxim_floating_island` 随新 S2 `skin.rs` 升至 `cv=0455a2cbeb3edd1e`（原 `65070412a59906e7`）；更新 `Voxim` 的 `Docs/Prefab/tools/galaxia_capital/compact_galaxia_bundle.exs` 自动识别跨内核升级、跳过旧 `content_version` 基线文件、执行 `World.rebuild_coarse` 并压实回检；
+    - 对真实 **68.45 MB** Galaxia 生产包（`/tmp/galaxia-qinglan-bundle/galaxia` → `/tmp/galaxia-qinglan-bundle-s2/galaxia`）实跑完成：`canonical_equal=true`（全部 **654 个 L0 region**、**9,846 个预制体实例**、**86,846 个附着物**、`3` 座信标及 Option A 免调谐 100% 无损保留，`seq 1049 → 1050`，`coarse_cells=404,450`）；
+    - 磁盘体积实降：**`pages.etf` `42.34 MB → 20.44 MB`（−51.7%），整包 `68.45 MB → 29.96 MB`（−56.2%）**；
+    - 独立进程 `--verify-only` 冷启校验通过：冷启 `VmRSS = 220.0 MiB / VmHWM = 233.8 MiB`，大教堂 27-region 碰撞窗 `beam_total_mb = 868.1 MB`、`VmRSS = 1335.0 MiB`、`VmHWM = 1526.0 MiB`（注意离线 `World.rebuild_coarse` 需在构建机执行，不在 8 GB 生产机运行）。
+  - **全量回归门禁**：`ex_mmo_cluster` `mix compile --warnings-as-errors` 零警告、`voxim_worldgen` 8/8、`voxim_sekai_synth` 11/11、`voxel_region` S1–S6 + 浮空岛 11/11、`world_server` 浮空岛全绿、`scene_server` 传送 8/8、`.github/test_test_scope.py` 11/11；`Voxim` `Build.bat VoximEditor Win64 Development` 17/17 成功、`Voxim.Skin + Voxim.SkinMap` 20/20、`Voxim.Net` S4 LRU 2/2 全绿；`sekai` `cargo test --bin export_vxatlas` 3/3 全绿。
