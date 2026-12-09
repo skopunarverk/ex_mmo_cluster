@@ -92,6 +92,8 @@ defmodule VoxelRegion.PageEvictionTest do
     opts = [source: context[:source] || Source, root: root, observer: self(), name: nil,
       prefab_catalog_path: Path.join(root, "prefabs"), production_materials: [11, 19],
       log: context[:log] || OverlayLog.File, residency_idle_s: context[:idle_s] || 0]
+    opts = if context[:max_idle_pages], do: Keyword.put(opts, :residency_max_idle_pages, context[:max_idle_pages]), else: opts
+    opts = if context[:pressure_bytes], do: Keyword.put(opts, :residency_pressure_bytes, context[:pressure_bytes]), else: opts
     opts = if context[:idle_s], do: Keyword.put(opts, :clock, {WorldClock, start_supervised!({WorldClock, 0})}), else: opts
     opts = if context[:properties], do: Keyword.put(opts, :property_catalog_path, VoxelRegion.TestSupport.catalog()), else: opts
     opts = if context[:thermal] do
@@ -274,6 +276,81 @@ defmodule VoxelRegion.PageEvictionTest do
     # t = 50 s：距最后一次引用满 τ，按时退休。
     WorldClock.advance(clock, 5_000)
     await(fn -> not Pages.resident?(:sys.get_state(c.world), key) end)
+  end
+
+  # 回归（2026-12-09 线上连续跨城跳点 4600m cgroup OOM）：
+  # τ 窗口内若只按时间退休，短时间连跳 3 个冷城会把多城工作集同时叠在 idle 里撑爆容器内存；
+  # 达到压力水线时立即提前退休全部无需求干净页，同时保持当前需求页驻留。
+  @tag idle_s: 30
+  test "内存压力水线：低水位保持τ窗口不抖动；超水线立即提前退休全部无需求干净页且保护当前需求页", c do
+    mem = :atomics.new(1, signed: false)
+    :atomics.put(mem, 1, 500_000_000)
+    clock = elem(Keyword.fetch!(c.opts, :clock), 1)
+    world =
+      start_supervised!(
+        {World,
+         Keyword.merge(c.opts,
+           residency_pressure_bytes: 1_000_000_000,
+           residency_memory_fun: fn -> :atomics.get(mem, 1) end
+         )},
+        id: :pressure_world
+      )
+
+    idle_key = {0, {0, 0, 0}}
+    active_key = {0, {4, 0, 0}}
+    assert :ok = World.set_simulation_windows(world, [{{0, 0, 0}, {1, 1, 1}}, {{4, 0, 0}, {5, 1, 1}}])
+    assert [%{material: 0}] = World.material_snapshot(world, [], [{2, 1, 2}]).probe_occupancy
+    assert [%{material: 0}] = World.material_snapshot(world, [], [{4 * 64 + 2, 1, 2}]).probe_occupancy
+
+    # 离开第一城，仅保留第二城；低水位（500 MB < 1000 MB）下第一城留在 τ 空闲窗口内。
+    assert :ok = World.set_simulation_windows(world, [{{4, 0, 0}, {5, 1, 1}}])
+    WorldClock.advance(clock, 2_000)
+    await(fn -> World.residency_status(world).idle_pages > 0 end)
+    assert Pages.resident?(:sys.get_state(world), idle_key)
+    assert Pages.resident?(:sys.get_state(world), active_key)
+
+    # 模拟进程 RSS 触达压力水线（1200 MB >= 1000 MB）并继续跳往第三城：
+    # 未满 τ（仅过 4 s）即立刻退休全部空闲城页，但当前活跃城页仍驻留。
+    :atomics.put(mem, 1, 1_200_000_000)
+    WorldClock.advance(clock, 2_000)
+    third_key = {0, {8, 0, 0}}
+    assert :ok = World.set_simulation_windows(world, [{{8, 0, 0}, {9, 1, 1}}])
+    assert [%{material: 0}] = World.material_snapshot(world, [], [{8 * 64 + 2, 1, 2}]).probe_occupancy
+    await(fn -> not Pages.resident?(:sys.get_state(world), idle_key) end)
+    assert not Pages.resident?(:sys.get_state(world), active_key)
+    assert Pages.resident?(:sys.get_state(world), third_key)
+    status = World.residency_status(world)
+    assert status.pressure_evicted > 0
+    assert status.idle_pages == 0
+  end
+
+  # 回归（2026-12-09 线上空闲页无界堆积）：即使未触达 RSS 水线，空闲等待页超过上限时按最久未用（at 升序）提前退休最旧页。
+  # 第一城释放后整批驻留页数记为 cap（含其 L0–L5 3×3×3 邻域，共 162 页）；设上限 162 页，
+  # 第二城释放后总空闲页超限 → 更旧的第一城页按最久未用提前退休，较新的第二城页保留。
+  @tag idle_s: 30, max_idle_pages: 162
+  test "空闲页上限：超限时按最久未用提前退休最早离开的页，保留较新的空闲页", c do
+    clock = elem(Keyword.fetch!(c.opts, :clock), 1)
+    old_key = {0, {0, 0, 0}}
+    new_key = {0, {5, 0, 0}}
+
+    assert :ok = World.set_simulation_windows(c.world, [{{0, 0, 0}, {1, 1, 1}}])
+    assert [%{material: 0}] = World.material_snapshot(c.world, [], [{2, 1, 2}]).probe_occupancy
+    assert :ok = World.set_simulation_windows(c.world, [])
+    WorldClock.advance(clock, 1_000)
+    await(fn -> World.residency_status(c.world).idle_pages == 162 end)
+    assert Pages.resident?(:sys.get_state(c.world), old_key)
+
+    # t = 5 s：装入并释放第二城；两城均未满 τ（30 s），总空闲页超过 162 → 更旧的第一城（t=0）被提前退休，较新的第二城保留。
+    WorldClock.advance(clock, 4_000)
+    assert :ok = World.set_simulation_windows(c.world, [{{5, 0, 0}, {6, 1, 1}}])
+    assert [%{material: 0}] = World.material_snapshot(c.world, [], [{5 * 64 + 2, 1, 2}]).probe_occupancy
+    assert :ok = World.set_simulation_windows(c.world, [])
+    WorldClock.advance(clock, 1_000)
+    await(fn -> not Pages.resident?(:sys.get_state(c.world), old_key) end)
+    assert Pages.resident?(:sys.get_state(c.world), new_key)
+    status = World.residency_status(c.world)
+    assert status.cap_evicted > 0
+    assert status.idle_pages == 162
   end
 
   @tag source: HeldEnsure

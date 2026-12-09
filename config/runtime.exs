@@ -297,6 +297,25 @@ config :voxel_region,
        :sekai_atlas_ram_bytes,
        String.to_integer(System.get_env("VOXEL_REGION_SEKAI_ATLAS_RAM_MB", "128")) * 1024 * 1024
 
+# 驻留页空闲工作集护栏（缺省或 0 不启用，生产 4600m 容器按需配置防连续跨城跳点叠加 OOM）。
+case System.get_env("VOXEL_REGION_RESIDENCY_MAX_IDLE_PAGES") do
+  raw when is_binary(raw) and raw != "" ->
+    val = String.to_integer(String.trim(raw))
+    if val > 0, do: config(:voxel_region, :residency_max_idle_pages, val)
+
+  _ ->
+    :ok
+end
+
+case System.get_env("VOXEL_REGION_RESIDENCY_PRESSURE_MB") do
+  raw when is_binary(raw) and raw != "" ->
+    val = String.to_integer(String.trim(raw))
+    if val > 0, do: config(:voxel_region, :residency_pressure_bytes, val * 1024 * 1024)
+
+  _ ->
+    :ok
+end
+
 # ---------------------------------------------------------------------------
 # Production-only: secrets, DB, cluster disable
 # ---------------------------------------------------------------------------

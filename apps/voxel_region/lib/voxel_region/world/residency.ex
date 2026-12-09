@@ -23,18 +23,55 @@ defmodule VoxelRegion.World.Residency do
   @idle_retain_s 30
   # 采样周期上限：远小于 τ，退休时刻误差不超过一个周期；单次求值成本按此摊薄到 World 时间的几个百分点。
   @sample_ms 1_000
+  # 单次退休页数达到该阈值（或发生内存水线压力退休）时主动触发一次进程 GC，及时归还旧代大 map 与 refc 二进制。
+  @gc_retire_threshold 16
 
   @doc """
   World 构造时的派生维护状态；不保存第二份页内容或活动真值。`idle` 只记“最后一次被引用后首次无需求”的时刻，
   每次维护按当前候选整表重建，规模不超过驻留页数。τ 可由 World 启动选项 `residency_idle_s` 覆盖，缺省读应用环境。
   `referenced` 是上次采样后已结束的准备作用域 `{需求, 释放时刻}`，每次采样清空；`evaluations` 计需求集合求值次数。
+
+  可选有界护栏（WSClock 压力老化 / 空闲页上限）：
+  - `:residency_max_idle_pages`：空闲等待页上限；超出时按最久未用（`at` 升序）提前退休最旧的无需求干净页。
+  - `:residency_pressure_bytes`：进程 RSS 水线（字节）；达到时立即提前退休全部无需求干净空闲页并主动 GC，
+    防止短时间连续跨城传送把多城工作集同时叠在 τ 窗口内触发容器 cgroup OOM；正常低内存时完整保留 τ 窗口防抖动。
+  - `:residency_memory_fun`：读取当前进程内存字节数的零参函数，缺省读 Linux `/proc/self/status` `VmRSS`
+    （非 Linux 环境回退 `:erlang.memory(:total)`），测试可注入确定性读数。
   """
   def new(opts \\ []) do
     idle_s = Keyword.get(opts, :residency_idle_s, Application.get_env(:voxel_region, :residency_idle_s, @idle_retain_s))
     idle_ms = round(idle_s * 1000)
+
+    max_idle_pages =
+      opts
+      |> Keyword.get(:residency_max_idle_pages, Application.get_env(:voxel_region, :residency_max_idle_pages))
+      |> normalize_positive_int()
+
+    pressure_bytes =
+      opts
+      |> Keyword.get(:residency_pressure_bytes, Application.get_env(:voxel_region, :residency_pressure_bytes))
+      |> normalize_positive_int()
+
+    memory_fun = Keyword.get(opts, :residency_memory_fun, &__MODULE__.process_memory_bytes/0)
+
     %{wanted: false, retired_pages: 0, last: %{status: :idle}, idle_ms: idle_ms, sample_ms: min(idle_ms, @sample_ms),
+      max_idle_pages: max_idle_pages, pressure_bytes: pressure_bytes, memory_fun: memory_fun,
       idle: %{}, timer: nil, timer_at: nil, sampled_at: nil, referenced: [], evaluations: 0}
   end
+
+  @doc "读取当前 BEAM 进程常驻内存（Linux 下取 `/proc/self/status` `VmRSS`，包含 ETS / 二进制 / Rust NIF；其他平台回退 `:erlang.memory(:total)`）。"
+  @spec process_memory_bytes() :: non_neg_integer()
+  def process_memory_bytes do
+    with {:ok, status} <- File.read("/proc/self/status"),
+         [_, kb] <- Regex.run(~r/^VmRSS:\s+(\d+)\s+kB$/m, status) do
+      String.to_integer(kb) * 1024
+    else
+      _ -> :erlang.memory(:total)
+    end
+  end
+
+  defp normalize_positive_int(v) when is_integer(v) and v > 0, do: v
+  defp normalize_positive_int(_), do: nil
 
   @doc "合法生命周期边界请求一次维护，同回合多次请求合并。"
   def request(state), do: put_in(state.residency.wanted, true)
@@ -154,14 +191,17 @@ defmodule VoxelRegion.World.Residency do
       # 全量迁移只在首个已发布边界转为有限页集；其后一直由装页owner登记。
       resident = if state.resident == :all, do: MapSet.union(Pages.loaded_keys(state), required), else: state.resident
       unneeded = resident |> MapSet.union(state.page_load.staged) |> MapSet.difference(required) |> MapSet.difference(blocked)
-      {candidates, idle} = settle_idle(state, unneeded, idle_ms, now, recent, referenced)
+      {candidates, idle, pressure_evicted, cap_evicted} = settle_idle(state, unneeded, idle_ms, now, recent, referenced)
       state = %{state | resident: resident}
       count = MapSet.size(candidates)
       state = if count == 0, do: state, else: state |> Pages.retire(candidates) |> Thermal.release_residency(candidates)
-      if count > 0, do: Logger.info("voxel_page_retire pages=#{count} resident=#{MapSet.size(state.resident)} idle=#{map_size(idle)} published=#{state.page_store.published}")
+      if pressure_evicted > 0 or count >= @gc_retire_threshold, do: :erlang.garbage_collect(self())
+      if count > 0, do: Logger.info("voxel_page_retire pages=#{count} resident=#{MapSet.size(state.resident)} idle=#{map_size(idle)} pressure=#{pressure_evicted} cap=#{cap_evicted} published=#{state.page_store.published}")
       state = %{state | residency: %{state.residency | retired_pages: state.residency.retired_pages + count, idle: idle,
         last: %{status: :ready, required_pages: MapSet.size(required), reasons: reasons,
-          persistent_blocked_pages: MapSet.size(blocked), retired_last: count, resident_pages: MapSet.size(state.resident),
+          persistent_blocked_pages: MapSet.size(blocked), retired_last: count,
+          pressure_evicted: pressure_evicted, cap_evicted: cap_evicted,
+          resident_pages: MapSet.size(state.resident),
           evaluate_us: System.monotonic_time(:microsecond) - started}}}
       # 仍有等待中的无需求页时按最早到期时刻排一次唤醒，安静世界也会按时收回内存。
       if map_size(idle) > 0, do: arm(state, Enum.min(Map.values(idle)) + idle_ms), else: state
@@ -178,9 +218,10 @@ defmodule VoxelRegion.World.Residency do
 
   # 无需求页沿用首次观察到无需求的时刻（重新被需要即从表中消失、下次重新计时）；连续无需求满 τ 的才退休。
   # 上次采样后被已结束准备作用域引用过的页，从最近一次释放时刻重新计时（合并引用取最晚时刻，只会保留更久）。
+  # 当进程 RSS 达到 `pressure_bytes` 水线，或空闲页数超过 `max_idle_pages` 上限时，提前退休无需求干净页（按最久未用优先）。
   defp settle_idle(state, unneeded, idle_ms, now, recent, referenced) do
     if MapSet.size(unneeded) == 0,
-      do: {unneeded, %{}},
+      do: {unneeded, %{}, 0, 0},
       else: settle_waiting(state, unneeded, idle_ms, now, recent, referenced)
   end
 
@@ -196,7 +237,27 @@ defmodule VoxelRegion.World.Residency do
       end)
 
     {due, waiting} = Enum.split_with(since, fn {_page, at} -> now - at >= idle_ms end)
-    {MapSet.new(due, &elem(&1, 0)), Map.new(waiting)}
+    {due, waiting, pressure_evicted, cap_evicted} = apply_idle_bounds(state.residency, due, waiting)
+    {MapSet.new(due, &elem(&1, 0)), Map.new(waiting), pressure_evicted, cap_evicted}
+  end
+
+  defp apply_idle_bounds(_residency, due, []), do: {due, [], 0, 0}
+
+  defp apply_idle_bounds(%{pressure_bytes: pressure, max_idle_pages: cap, memory_fun: memory_fun}, due, waiting) do
+    under_pressure? = is_integer(pressure) and pressure > 0 and memory_fun.() >= pressure
+
+    cond do
+      under_pressure? ->
+        {waiting ++ due, [], length(waiting), 0}
+
+      is_integer(cap) and length(waiting) > cap ->
+        excess = length(waiting) - cap
+        {evict, keep} = waiting |> Enum.sort_by(fn {page, at} -> {at, page} end) |> Enum.split(excess)
+        {evict ++ due, keep, 0, excess}
+
+      true ->
+        {due, waiting, 0, 0}
+    end
   end
 
   # 单一唤醒定时器：已排的唤醒不晚于 `at` 时保留，否则改排到 `at`（旧定时器到达时按过期忽略）。
