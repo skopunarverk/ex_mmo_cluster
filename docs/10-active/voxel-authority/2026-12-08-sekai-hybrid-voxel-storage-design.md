@@ -327,3 +327,11 @@ $$\text{Truth}(p) = \text{DynamicPG}(p) \;\triangleright\; \text{OverrideParcel}
     - 画面表现：近中景真实 Sekai 温带混交林与野花草地、真实 Sekai 河道顺林坡流下、东北远景出现随直减率降温形成的雪顶山脉、西南远景延伸至碧蓝海洋海岸湾；
     - 运行指标：`L0–L5` 全部 100% resident & presentable（**823,001** Nanite 实例，`GT = 3.09 ms`，`Actual Voxel/Net Error count = 0`，无本地 `.vxpack` 下全量网传仅 **7.53 MB**）；
     - 整张 16 km 真实 Sekai 世界服务端总落盘仅 **18.6 MB**（`.vxatlas` 3.3 MB + `col_bounds.vxb` 344 KB + 全图 `L4–L5` `.vxshard` 6.6 MB + 在线按需 `L0–L3` 8.4 MB），相对旧方案 3.05 GB 缩小 **~168×**。
+- **2026-12-08（Sekai v2 中尺度起伏 / 河谷曲流增强与 Real-RHI UE 5.8 复拍验收通过）**：针对 v1 实机图中高坡过缓与 Voronoi 直线河段偏直的反馈，按系统正交分工完成升级：
+  - `voxim_sekai_synth`（[`synth.rs`](../../../apps/voxel_region/native/voxim_sekai_synth/src/synth.rs)）：新增 `FLAG_VALLEY = 1 << 5` 与水体/河谷双线性衰减 `valley_damp`；抽取单一事实源 `relief_amplitudes/3` 供 `column_height` 与 `column_bounds` 共用，在海岸以上平滑叠加两阶丘陵波（`220 m / 92 m`，`±12–30 m`）与 Musgrave (1989) 山脊锐化（`360 m / 145 m`，`±27 m`），城路压平区与河谷内零扰动且列边界 100% 保守；新增 `140 m` 林间草地空窗并把裸岩陡坡阈值从 `slope >= 5` 降至 `slope >= 4`。
+  - `sekai` 导出器（[`export_vxatlas.rs`](../../../../sekai/src/bin/export_vxatlas.rs)）：依据 Leopold & Wolman (1960) 河谷曲流几何新增端点钉死（`sin(πt)` 包络零交汇断口）的 `meander_polyline`（河谷尺度波长 `420–1400 m`、振幅 `0.22×波长`）与 U 型河谷下切（`valley_half_width = 4.5×half_width`，写 `FLAG_VALLEY`）；以 `h_scale=6.0, v_scale=0.65` 重导 16 km 真实切片（高程 `-235.5 m ~ +1776.9 m`，`8,856` 曲流河道采样点，`.vxatlas = 4.53 MiB`）。
+  - **Real-RHI UE 5.8 复拍读图验收（D3D12 SM6，`1440×900`，上午 10:30 晴天，严格 `3×3×3` `M1 ready sent=1`）**：
+    - 抓拍并读图核验 4 组帧（存本地 gitignored `Voxim/Captures/SekaiPreviewV2/`：`01_sekai_v2_close_hills_glades.png`、`02_sekai_v2_meander_river_ne.png`、`03_sekai_v2_mountains_far_ne.png`、`04_sekai_v2_coast_ocean_sw.png`）；
+    - 实看结果：近景 1 m L0 野花草阶直抵灰蓝裸岩陡壁，中景丘陵起伏、林间空地、山谷陡坡与雪顶远山（1.78 km）层次显著拉开，河谷呈自然 S 弯下切，西南远眺云层与碧海海岸清晰完整；
+    - 运行指标：`M1 ready sent=1`、`LogVoxim: Error = 0`、`L0–L5` 全部 100% resident & presentable（**773,210** Nanite 实例，`GT = 3.45 ms`，`holes=0 / dup=0 / errors=0 / missing=0 / rejected=0`，冷网传 **8.55 MB**）；服务端总落盘 **21.1 MB**（`.vxatlas` 4.6 MB + `col_bounds.vxb` 344 KB + 全图 `L4–L5` shards 8.1 MB + 按需 `L0–L3` 8.1 MB）。
+    - 已知局限（诚实记录）：高落差山地河道在立方体体素上仍呈离散水阶（平滑瀑布/急流属后续水体表现层范围）；16 km 预览切片外角可见世界边界（正式 64–256 km 切片边界远超 L5 的 6 km 视距）。

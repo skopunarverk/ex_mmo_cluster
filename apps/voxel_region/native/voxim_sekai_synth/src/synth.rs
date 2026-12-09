@@ -20,6 +20,8 @@ pub const FLAG_LAKE: u8 = 1 << 1;
 pub const FLAG_OCEAN: u8 = 1 << 2;
 pub const FLAG_COASTAL_CLIFF: u8 = 1 << 3;
 pub const FLAG_FLATTEN: u8 = 1 << 4;
+/// 河谷/滨水过渡缓坡掩码（平滑衰减中尺度丘陵起伏，防止河岸陡坎或壅水）。
+pub const FLAG_VALLEY: u8 = 1 << 5;
 
 const MAT_AIR: u16 = 0;
 const MAT_GRASS: u16 = 1;
@@ -51,6 +53,33 @@ const TREE_WOOD: [u16; 4] = [19, 25, 26, 27];
 const TREE_LEAVES: u16 = 28;
 const FLORA_SALT: u32 = 0x534b464c;
 const MICRO_SALT: u32 = 0x534b4d52;
+const HILL_SALT_A: u32 = 0x534b4831;
+const HILL_SALT_B: u32 = 0x534b4832;
+const RIDGE_SALT_A: u32 = 0x534b5231;
+const RIDGE_SALT_B: u32 = 0x534b5232;
+const GLADE_SALT: u32 = 0x534b474c;
+
+#[inline]
+fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// 给定宏观海拔，返回中尺度丘陵 + 锐脊山脉放大的严格上界幅度（米）。
+/// 基于 Musgrave (1989) 坡度/海拔调制分形放大原则：近海与水面平滑归零，高地与山地逐级增强，
+/// 同时供 `column_height` 与 `column_bounds` 共用（SSOT），保证列边界 100% 保守。
+#[inline]
+fn relief_amplitudes(height_m: f64, sea_level: i32, micro_relief_m: f64) -> (f64, f64) {
+    let meso_scale = (micro_relief_m.max(0.0) / 2.0).clamp(0.0, 4.0);
+    if meso_scale <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let above_sea = (height_m - sea_level as f64).max(0.0);
+    let coast_ramp = smoothstep(4.0, 36.0, above_sea);
+    let hill_amp = (12.0 + 18.0 * smoothstep(24.0, 200.0, above_sea)) * coast_ramp * meso_scale;
+    let ridge_amp = 42.0 * smoothstep(90.0, 400.0, above_sea) * coast_ramp * meso_scale;
+    (hill_amp, ridge_amp)
+}
 
 /// Sekai 合成参数配置。
 #[derive(Clone, Copy, Debug)]
@@ -178,6 +207,7 @@ struct MacroSample {
     temperature_c: f64,
     flags: u8,
     flatten: f64,
+    valley_damp: f64,
 }
 
 impl<'a> TileWindow<'a> {
@@ -266,6 +296,7 @@ impl<'a> TileWindow<'a> {
                         temperature_c: 12.0,
                         flags: FLAG_OCEAN,
                         flatten: 1.0,
+                        valley_damp: 1.0,
                     };
                 }
             }
@@ -340,6 +371,15 @@ impl<'a> TileWindow<'a> {
             + (if tile.flags(i01) & FLAG_FLATTEN != 0 { w01 } else { 0.0 })
             + (if tile.flags(i11) & FLAG_FLATTEN != 0 { w11 } else { 0.0 });
 
+        let is_damp = |idx: usize| -> bool {
+            tile.water_q4(idx) != NO_WATER_Q4
+                || tile.flags(idx) & (FLAG_RIVER | FLAG_LAKE | FLAG_OCEAN | FLAG_VALLEY) != 0
+        };
+        let valley_damp = (if is_damp(i00) { w00 } else { 0.0 })
+            + (if is_damp(i10) { w10 } else { 0.0 })
+            + (if is_damp(i01) { w01 } else { 0.0 })
+            + (if is_damp(i11) { w11 } else { 0.0 });
+
         let n_idx = match (fx >= 0.5, fz >= 0.5) {
             (false, false) => i00,
             (true, false) => i10,
@@ -363,24 +403,44 @@ impl<'a> TileWindow<'a> {
             temperature_c,
             flags: tile.flags(n_idx),
             flatten,
+            valley_damp,
         }
     }
 
     fn column_height(&self, x: i32, z: i32) -> (i32, MacroSample) {
         let m = self.sample_macro(x, z);
         let underwater = m.water_m.is_some_and(|w| w > m.height_m + 0.25);
+        let land_mask = (1.0 - m.flatten) * (1.0 - m.valley_damp);
         let micro_scale = if underwater { 0.25 } else { 1.0 } * (1.0 - m.flatten);
-        let micro = if self.config.micro_relief_m > 0.0 && micro_scale > 0.0 {
-            let n = noise2(
-                x as f64 / 24.0,
-                z as f64 / 24.0,
-                (self.config.seed as u32) ^ MICRO_SALT,
-            );
-            (n - 0.5) * 2.0 * self.config.micro_relief_m * micro_scale
-        } else {
-            0.0
-        };
-        let height = (m.height_m + micro + 0.5).floor() as i32;
+
+        let mut delta = 0.0;
+        if self.config.micro_relief_m > 0.0 {
+            let seed = self.config.seed as u32;
+            let fx = x as f64;
+            let fz = z as f64;
+            if micro_scale > 0.0 {
+                let n = noise2(fx / 28.0, fz / 28.0, seed ^ MICRO_SALT);
+                delta += (n - 0.5) * 2.0 * self.config.micro_relief_m * micro_scale;
+            }
+            if land_mask > 0.0 {
+                let (hill_amp, ridge_amp) =
+                    relief_amplitudes(m.height_m, self.config.sea_level, self.config.micro_relief_m);
+                if hill_amp > 0.0 {
+                    // 双频中尺度丘陵（220 m + 92 m 波长），消除低频大平面在 L4/L5 上的规整台阶感。
+                    let h1 = noise2(fx / 220.0, fz / 220.0, seed ^ HILL_SALT_A) * 2.0 - 1.0;
+                    let h2 = noise2(fx / 92.0, fz / 92.0, seed ^ HILL_SALT_B) * 2.0 - 1.0;
+                    delta += (0.68 * h1 + 0.32 * h2) * hill_amp * land_mask;
+                }
+                if ridge_amp > 0.0 {
+                    // Musgrave 锐脊分形（360 m + 145 m 波长），高地与山地雕出山脊、山谷与岩崖轮廓。
+                    let r1 = 1.0 - (noise2(fx / 360.0, fz / 360.0, seed ^ RIDGE_SALT_A) * 2.0 - 1.0).abs();
+                    let r2 = 1.0 - (noise2(fx / 145.0, fz / 145.0, seed ^ RIDGE_SALT_B) * 2.0 - 1.0).abs();
+                    let ridge = 0.70 * (r1 * r1) + 0.30 * (r2 * r2); // [0, 1]
+                    delta += (ridge * 2.0 - 1.0) * 0.65 * ridge_amp * land_mask;
+                }
+            }
+        }
+        let height = (m.height_m + delta + 0.5).floor() as i32;
         (height, m)
     }
 }
@@ -446,7 +506,7 @@ fn ground_from_macro(height: i32, slope: i32, m: MacroSample) -> Profile {
             MAT_SAND
         };
         soil = if cover == MAT_SAND { MAT_SAND } else { MAT_CLAY };
-    } else if slope >= 5 || (m.flags & FLAG_COASTAL_CLIFF != 0 && slope >= 3) {
+    } else if slope >= 4 || (m.flags & FLAG_COASTAL_CLIFF != 0 && slope >= 3) {
         cover = province;
         soil = province;
     } else if slope >= 3 {
@@ -824,7 +884,13 @@ impl Columns {
                 if cm.flatten >= 0.25 || cm.forest_density <= 0.01 {
                     continue;
                 }
-                if ((hash >> 20) % 1000) as f64 >= cm.forest_density * 920.0 {
+                // 林间空地/草甸调制（140 m 波长），避免森林均匀铺满整片山坡，留出自然视野与花草空地。
+                let glade = noise2(cx as f64 / 140.0, cz as f64 / 140.0, seed ^ GLADE_SALT);
+                let glade_factor = smoothstep(0.28, 0.58, glade);
+                let effective_density = cm.forest_density * glade_factor;
+                if effective_density <= 0.01
+                    || ((hash >> 20) % 1000) as f64 >= effective_density * 920.0
+                {
                     continue;
                 }
                 let center = if cx >= origin[0]
@@ -1081,8 +1147,12 @@ pub fn column_bounds(level: i32, coord: [i32; 2], window: &TileWindow) -> [i32; 
         let mut x = sx0;
         while x <= sx1 {
             let m = window.sample_macro(x, z);
-            let h_lo = m.height_m.floor() as i32 - margin;
-            let h_hi = m.height_m.ceil() as i32 + margin;
+            let (hill_amp, ridge_amp) =
+                relief_amplitudes(m.height_m, window.config.sea_level, window.config.micro_relief_m);
+            let meso_pad = (hill_amp + 0.65 * ridge_amp).ceil() as i32;
+            let total_pad = margin + meso_pad;
+            let h_lo = m.height_m.floor() as i32 - total_pad;
+            let h_hi = m.height_m.ceil() as i32 + total_pad;
             let water_hi = match m.water_m {
                 Some(w) => w.ceil() as i32 + 1,
                 None => i32::MIN,
@@ -1277,6 +1347,51 @@ mod tests {
         assert_eq!(
             generate_body(0, [0, -10, 0], &window),
             uniform_body(0, MAT_BASALT)
+        );
+    }
+
+    #[test]
+    fn highland_meso_relief_amplifies_and_respects_bounds_and_valley_mask() {
+        let cfg = SynthConfig {
+            tile_size_m: 128,
+            grid_step_m: 8,
+            micro_relief_m: 2.0,
+            ..Default::default()
+        };
+        let t0 = build_tile(0, 0, &cfg, |wx, _wz| {
+            // x < 32 为河谷过渡带（FLAG_VALLEY），其余为 320m 高原山坡
+            let flags = if wx < 32 { FLAG_VALLEY } else { 0 };
+            (320.0, None, 7, 12, 180, 150, 8, flags)
+        });
+        let side = cfg.samples_per_side();
+        let window = TileWindow::new(
+            vec![AtlasTileRef { tx: 0, tz: 0, data: &t0, side }],
+            cfg,
+        );
+        let bounds = column_bounds(0, [0, 0], &window);
+        let mut min_high = i32::MAX;
+        let mut max_high = i32::MIN;
+        for z in 0..64 {
+            for x in 0..64 {
+                let (h, m) = window.column_height(x, z);
+                assert!(
+                    h >= bounds[0] && h < bounds[1],
+                    "height {h} outside conservative bounds [{}, {}) at ({x},{z})",
+                    bounds[0],
+                    bounds[1]
+                );
+                if m.valley_damp >= 0.99 {
+                    assert!((h - 320).abs() <= 3, "valley should suppress meso relief: {h}");
+                } else if m.valley_damp <= 0.01 {
+                    min_high = min_high.min(h);
+                    max_high = max_high.max(h);
+                }
+            }
+        }
+        assert!(
+            max_high - min_high >= 10,
+            "highland should exhibit real meso-scale relief, got span {}",
+            max_high - min_high
         );
     }
 }
