@@ -12,7 +12,7 @@ version: v3
 
 > **分类**：全局系统功能（跨 `sekai-cities-roads`、`ex_mmo_cluster`、`Voxim` 三仓的城市级规划契约、单点确定性编译器、Voxim 内置 3D 沙盘交互，以及出口 A / 出口 B 双路径）。
 >
-> **状态**：**v3 已达成架构评审共识（2026-12-10）；P0 切片已实现并完成双仓单元测试、Clippy/WASM 门禁与真实 Seed 42 跨仓双向往返实跑验证**（见 §10 进度日志）。P1–P4 待续。
+> **状态**：**v3 已达成架构评审共识（2026-12-10）；P0 切片与服务端单点编译器/出口 A 闭环（P2 服务端半部）均已实现并验证通过**（见 §10 进度日志）。下一步：Voxim 客户端 P1/P2 沙盘接入、P3 与 P4。
 >
 > **用户已拍板的 4 项顶层方向（2026-12-10）**：
 > 1. **双出口先 A 后 B 都要做**：统一底层规划契约与编译语义，先交付**出口 A（作者/创作者造城与维护安装）**，再交付**出口 B（游戏内玩家/公会/NPC 协作建城）**。
@@ -290,5 +290,18 @@ GeoAnchor {
   2. WSL Elixir `MmoContracts.CityPlan.from_json/1` 零错解析并无损 JSON 往返，随后在反射目标帧将 0 号城门平移 `(+2.5, -1.25)`、改城名/门名/坊名并由 `LocalOverride.from_plan_changes/2` 反变换产出 `CityLocalOverride` JSON（Sekai 增量精确为 `(+2.5, +1.25)`）；
   3. Rust `city_plan_bridge apply-override` 单命令应用回写并确认 `global_fp_unchanged=true`；
   4. WSL Elixir 复读回写后导出的 `CityPlan` JSON，验证城名 `青岚奥尔图托尔`、门名 `青岚御门`、坊名 `青岚御匠坊` 与 0 号门精确位移 `(+2.5, +1.25)` 全部吻合。
-- **尚未开始**：P1（Voxim 内置 3D 规划沙盘只读叠览）、P2（交互编辑 + Linux 单点编译器 + 出口 A 落地）、P3、P4。
+- **尚未开始**：P1（Voxim 内置 3D 规划沙盘只读叠览）、P2 客户端交互编辑、P3、P4。
+
+### 2026-12-10 · 服务端单点编译器与出口 A 真实 World / VXPL 闭环落地（已实现、已实跑、已验收）
+
+- **新增模块（`ex_mmo_cluster/apps/voxel_region/lib/voxel_region/city_plan/`）**：
+  - [`compiler.ex`](../../../apps/voxel_region/lib/voxel_region/city_plan/compiler.ex)（`VoxelRegion.CityPlan.Compiler`）：纯确定性编译器，直接消费 `World.parcel_export/2` 冻结切点与 `World.prefab_geometry/2` 定义闭包，严格复用 `VoxelRegion.Prefab` 既有几何展开与 `Prefabs.prefab_alignment/2`；覆盖 `terrace_pad` / `channel_basin` 挖填方账本、普通道路与独立 `bridge` 边（桥面+桥墩+3 m 净空）、城墙 `gate_openings -> nodes[].id` 净空留门、`auto_plinth` / `cut_to_anchor` 地基及 `required` / `optional` 3D 冲突裁决；
+  - [`author.ex`](../../../apps/voxel_region/lib/voxel_region/city_plan/author.ex)（`VoxelRegion.CityPlan.Author`）：出口 A 编排入口——支持活世界场址经 `World.parcel_export/2 → World.parcel_install/4` 复制到隔离作者 World（保证编译与执行同基面）、按需 `World.prefab_geometry/2` 加载引用几何、落地 `World.apply_edits/2` 与 `World.place_prefab/4`、编码 `"VXPL"` 并经 `World.parcel_install/4`（独立修订 key）安装回目标 World，实体落盘后再显式挂载 `World.author_regions/2` 与 `World.beacon_install/3`；
+  - [`cli.ex`](../../../apps/voxel_region/lib/voxel_region/city_plan/cli.ex)（`VoxelRegion.CityPlan.Cli`）：Linux 离线作者 CLI（`validate` / `compile`），供运维与后续 Voxim 沙盘共用同一编译内核；
+  - [`README.md`](../../../apps/voxel_region/lib/voxel_region/city_plan/README.md)：子目录职责与数据流图。
+- **验证（WSL Linux · OTP 29.1.2 / Elixir 1.20.5，改前红 0/4 → 改后绿）**：
+  - `mix compile --warnings-as-errors` 零警告、`mix format --check-formatted` 通过；
+  - [`city_plan_compiler_test.exs`](../../../apps/voxel_region/test/city_plan_compiler_test.exs)（3/3）+ [`city_plan_export_a_world_test.exs`](../../../apps/voxel_region/test/city_plan_export_a_world_test.exs)（1/1）+ 既有 `parcel_world_test.exs` / `storage_s6_parcel_and_archive_test.exs`（10/10）共 **14/14 通过**；
+  - 真实双 World 端到端闭环实证：活世界斜坡复制到隔离作者 World → 台地 + 城墙门洞 + 斜桥 + 带 `auto_plinth` 的 2×2×2 VXPD 木屋编译落地 → `VXPL` 打包与 `World.parcel_install/4`（同 key 幂等 + 新修订 key 整盒替换 + 后置 `World.author_regions/2`）→ 目标 World 冷重启后逐格与实例树完全恢复 → 经 `VoxelRegion.Reducer.reduce_cell/2` 实测 L0 → L1 → L2 → L3 真实粗层规约结果。
+- **尚未开始**：Voxim 客户端 P1/P2 3D 沙盘与 Prefab 编辑器参考笼联动、P3 批量填装与临时脚本退役、P4 出口 B 线上施工闭环。
 
