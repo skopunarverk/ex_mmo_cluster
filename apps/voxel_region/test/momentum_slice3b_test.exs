@@ -42,9 +42,10 @@ defmodule VoxelRegion.MomentumSlice3bTest do
            inspect(l)
   end
 
-  test "目录 v6 开放 cpl.contact / mech_dissipation / contact.hit / contact.enabled 及 3 个新预设全部合法报价", %{
-    catalog: catalog
-  } do
+  test "目录 v6 开放 cpl.contact / mech_dissipation / contact.hit / contact.enabled 及 3 个新预设全部合法报价",
+       %{
+         catalog: catalog
+       } do
     assert catalog.symbols[19].id == "cpl.contact"
     assert catalog.symbols[19].property_class == "mechanical"
     assert catalog.signals["contact.hit"].code == 5
@@ -66,7 +67,14 @@ defmodule VoxelRegion.MomentumSlice3bTest do
     assert Codec.burst_source(:mechanical_impact) == 2
 
     bursts =
-      Bursts.mechanical_impact({201, 0}, {10.5, 525.0, 20.0}, 1.2, 1_440_000, 1_700_000_000_000_000, 0.0)
+      Bursts.mechanical_impact(
+        {201, 0},
+        {10.5, 525.0, 20.0},
+        1.2,
+        1_440_000,
+        1_700_000_000_000_000,
+        0.0
+      )
 
     bin = Codec.encode_bursts(bursts)
     assert byte_size(bin) == 69
@@ -115,7 +123,13 @@ defmodule VoxelRegion.MomentumSlice3bTest do
   test "Semblance.segment_aabb Minkowski 和扫掠求交：正面命中、擦边错过与法线方向" do
     # 护盾中心 (10, 5, 0)，半尺寸 (0.9, 1.2, 0.9)；弹体半尺寸 (0.25, 0.25, 0.25) → 扩展 X=[8.85, 11.15]
     assert {frac, {px, py, pz}, {nx, ny, nz}} =
-             Semblance.segment_aabb({5.0, 5.0, 0.0}, {15.0, 5.0, 0.0}, {0.25, 0.25, 0.25}, {10.0, 5.0, 0.0}, {0.9, 1.2, 0.9})
+             Semblance.segment_aabb(
+               {5.0, 5.0, 0.0},
+               {15.0, 5.0, 0.0},
+               {0.25, 0.25, 0.25},
+               {10.0, 5.0, 0.0},
+               {0.9, 1.2, 0.9}
+             )
 
     assert_in_delta nx, -1.0, 1.0e-9
     assert_in_delta ny, 0.0, 1.0e-9
@@ -127,7 +141,13 @@ defmodule VoxelRegion.MomentumSlice3bTest do
 
     # 高飞越过顶部（y=7.0 > 5.0 + 1.2 + 0.25 = 6.45）不命中
     assert nil ==
-             Semblance.segment_aabb({5.0, 7.0, 0.0}, {15.0, 7.0, 0.0}, {0.25, 0.25, 0.25}, {10.0, 5.0, 0.0}, {0.9, 1.2, 0.9})
+             Semblance.segment_aabb(
+               {5.0, 7.0, 0.0},
+               {15.0, 7.0, 0.0},
+               {0.25, 0.25, 0.25},
+               {10.0, 5.0, 0.0},
+               {0.9, 1.2, 0.9}
+             )
   end
 
   test "Structure.apply_contact_load 遵循 3b-E1：最弱处分段 0→1→2→3→4 失效、超限崩解与整数 mJ 闭账", %{
@@ -174,8 +194,19 @@ defmodule VoxelRegion.MomentumSlice3bTest do
     assert {:ok, restored} = Structure.from_record(rec, catalog)
     assert restored == s1
 
-    # 旧 25 键记录缺失 contact_layer / failed_segments / hinge 仍向后兼容
-    old_v6 = Map.drop(rec, [:contact_layer, :failed_segments, :hinge])
+    # 旧 25 键记录缺失 contact_layer / failed_segments / hinge 及后续 P2-A/P2-B 键仍向后兼容
+    old_v6 =
+      Map.drop(rec, [
+        :contact_layer,
+        :failed_segments,
+        :hinge,
+        :cold_port,
+        :vent,
+        :harvest_enabled,
+        :memos,
+        :glow_capable
+      ])
+
     assert {:ok, legacy} = Structure.from_record(old_v6, catalog)
     assert legacy.contact_layer == nil
     assert legacy.failed_segments == 0
@@ -188,7 +219,9 @@ defmodule VoxelRegion.MomentumSlice3bTest do
     boulder = Structure.new({102, 0}, group, q, 1)
     assert boulder.kinetic_mj == 1_440_000
 
-    damp = Momentum.viscous_damping(5000, {24.0, 0.0, 0.0}, boulder.kinetic_mj, k_eff: 4.0, dt_s: 0.25)
+    damp =
+      Momentum.viscous_damping(5000, {24.0, 0.0, 0.0}, boulder.kinetic_mj, k_eff: 4.0, dt_s: 0.25)
+
     # exp(-(4-1)*2*0.25) = exp(-1.5) ≈ 0.22313 → 速度由 24 m/s 骤降至 ~5.355 m/s
     assert_in_delta damp.speed_after, 24.0 * :math.exp(-1.5), 1.0e-5
     assert damp.dissipated_mj > 1_300_000
@@ -205,7 +238,12 @@ defmodule VoxelRegion.MomentumSlice3bTest do
     shield = Structure.new({103, 0}, group, q, 1)
     assert Structure.contact_enabled?(shield)
 
-    toggle_off = %Program.Glyph{index: 64, id: "resp.adjust", params: %{"knob_id" => "contact.enabled", "value_raw" => 0}}
+    toggle_off = %Program.Glyph{
+      index: 64,
+      id: "resp.adjust",
+      params: %{"knob_id" => "contact.enabled", "value_raw" => 0}
+    }
+
     {s_off, out} = Structure.respond(shield, toggle_off, catalog)
     assert_closed(out)
     refute Structure.contact_enabled?(s_off)
@@ -233,7 +271,13 @@ defmodule VoxelRegion.MomentumSlice3bTest do
         shield_group,
         catalog,
         %{cid: 10, controller: nil},
-        %{origin: {10.0, 5.0, 0.0}, velocity: {0.0, 0.0, 0.0}, flight_s: 0.0, rest: {10.0, 5.0, 0.0}, contact: nil},
+        %{
+          origin: {10.0, 5.0, 0.0},
+          velocity: {0.0, 0.0, 0.0},
+          flight_s: 0.0,
+          rest: {10.0, 5.0, 0.0},
+          contact: nil
+        },
         1_000_000,
         :open
       )
@@ -243,7 +287,13 @@ defmodule VoxelRegion.MomentumSlice3bTest do
         boulder_group,
         catalog,
         %{cid: 20, controller: nil},
-        %{origin: {2.0, 5.0, 0.0}, velocity: {24.0, 0.0, 0.0}, flight_s: 1.0, rest: {26.0, 5.0, 0.0}, contact: nil},
+        %{
+          origin: {2.0, 5.0, 0.0},
+          velocity: {24.0, 0.0, 0.0},
+          flight_s: 1.0,
+          rest: {26.0, 5.0, 0.0},
+          contact: nil
+        },
         1_000_000,
         :open
       )
@@ -324,7 +374,13 @@ defmodule VoxelRegion.MomentumSlice3bTest do
         field_group,
         catalog,
         %{cid: 10, controller: nil},
-        %{origin: {5.0, 5.0, 0.0}, velocity: {0.0, 0.0, 0.0}, flight_s: 0.0, rest: {5.0, 5.0, 0.0}, contact: nil},
+        %{
+          origin: {5.0, 5.0, 0.0},
+          velocity: {0.0, 0.0, 0.0},
+          flight_s: 0.0,
+          rest: {5.0, 5.0, 0.0},
+          contact: nil
+        },
         1_000_000,
         :open
       )
@@ -334,7 +390,13 @@ defmodule VoxelRegion.MomentumSlice3bTest do
         boulder_group,
         catalog,
         %{cid: 20, controller: nil},
-        %{origin: {5.0, 5.0, 0.0}, velocity: {24.0, 0.0, 0.0}, flight_s: 1.0, rest: {29.0, 5.0, 0.0}, contact: nil},
+        %{
+          origin: {5.0, 5.0, 0.0},
+          velocity: {24.0, 0.0, 0.0},
+          flight_s: 1.0,
+          rest: {29.0, 5.0, 0.0},
+          contact: nil
+        },
         1_000_000,
         :open
       )
@@ -392,7 +454,13 @@ defmodule VoxelRegion.MomentumSlice3bTest do
         boulder_group,
         catalog,
         %{cid: 11, controller: nil},
-        %{origin: {20.0, 5.0, 0.0}, velocity: {24.0, 0.0, 0.0}, flight_s: 1.0, rest: {26.0, 5.0, 0.0}, contact: nil},
+        %{
+          origin: {20.0, 5.0, 0.0},
+          velocity: {24.0, 0.0, 0.0},
+          flight_s: 1.0,
+          rest: {26.0, 5.0, 0.0},
+          contact: nil
+        },
         1_000_000,
         :open
       )

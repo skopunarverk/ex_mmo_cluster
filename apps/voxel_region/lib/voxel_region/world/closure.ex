@@ -51,6 +51,7 @@ defmodule VoxelRegion.World.Closure do
       {:apply_edit, 4},
       {:canonical_snapshot, 5},
       {:canonical_snapshot, 6},
+      {:canonical_snapshot, 7},
       {:replica_snapshot, 3},
       {:apply_edits, 3},
       {:reference, 2},
@@ -170,6 +171,10 @@ defmodule VoxelRegion.World.Closure do
 
   defp seeds(_state, {:canonical_snapshot, box, _pid, _request, _chunks}), do: box(box)
   defp seeds(_state, {:canonical_snapshot, box, _pid, _request, _chunks, _token}), do: box(box)
+
+  defp seeds(_state, {:canonical_snapshot, box, _pid, _request, _chunks, _opts, _token}),
+    do: box(box)
+
   defp seeds(_state, {:replica_snapshot, box, _pid}), do: box(box)
 
   defp seeds(_state, {:apply_edit, _principal, coord, _material}),

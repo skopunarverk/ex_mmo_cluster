@@ -105,7 +105,7 @@ defmodule VoxelRegion.WorldRegistry do
   defp registry_lookup(world_id) do
     if Process.whereis(@registry) do
       case Registry.lookup(@registry, world_id) do
-        [{pid, _}] -> pid
+        [{pid, _}] -> if Process.alive?(pid), do: pid, else: nil
         [] -> nil
       end
     else
