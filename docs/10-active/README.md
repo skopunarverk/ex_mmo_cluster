@@ -45,6 +45,7 @@
 - [`2026-10-07-character-capability-library.md`](cross-cutting/2026-10-07-character-capability-library.md) — 角色能力函数库（统一执行入口 Intent、能力库 Abilities 与 LLM / 行为树投影、NPC 补齐、gather + Settler 行为树、NPC 施法）；2026-10-08 设计定稿，I1 实施中
 - [`2026-10-29-npc-motion-hast-sec-evaluation.md`](cross-cutting/2026-10-29-npc-motion-hast-sec-evaluation.md) — NPC 动作表现调研：HAST-SEC 实为动捕片段检索、不引入；会商业化、先走跑后交互；Motion Matching 走跑进入隔离 probe，Control Rig IK 交互与离线生成未批准
 - [`2026-11-10-player-telemetry.md`](cross-cutting/2026-11-10-player-telemetry.md) — 玩家使用遥测：Gate 把 `session_start` / `session_end` / `first_edit` 追加进 `auth_audit`，供 D1/D7 留存、时长与注册漏斗统计；已实现，未部署
+- [`2026-12-10-city-planner-architecture-design.md`](cross-cutting/2026-12-10-city-planner-architecture-design.md) — 城市级规划系统（City Planner）跨三仓架构设计：对接 Sekai `LocalCityPlan` 双向闭环、五层声明式总规、Voxim 内置 3D 沙盘、出口 A（`.vxparcel` 作者造城）与出口 B（线上公会虚影/工单/NPC 协作建城）；方向已拍板，待按 P0–P4 切片立项实施
 
 ### field-emergence
 

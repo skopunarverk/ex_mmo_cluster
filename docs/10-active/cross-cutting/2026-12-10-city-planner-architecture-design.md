@@ -1,0 +1,294 @@
+---
+status: active
+subsystem: cross-cutting
+created: 2026-12-10
+updated: 2026-12-10
+owner: ex_mmo_cluster + Voxim + sekai-cities-roads
+doc_type: architecture-design
+version: v3
+---
+
+# 城市级规划系统（City Planner）跨三仓架构设计稿（v3 · 评审共识版）
+
+> **分类**：全局系统功能（跨 `sekai-cities-roads`、`ex_mmo_cluster`、`Voxim` 三仓的城市级规划契约、单点确定性编译器、Voxim 内置 3D 沙盘交互，以及出口 A / 出口 B 双路径）。
+>
+> **状态**：**v3 已达成架构评审共识（2026-12-10）；P0 切片已实现并完成双仓单元测试、Clippy/WASM 门禁与真实 Seed 42 跨仓双向往返实跑验证**（见 §10 进度日志）。P1–P4 待续。
+>
+> **用户已拍板的 4 项顶层方向（2026-12-10）**：
+> 1. **双出口先 A 后 B 都要做**：统一底层规划契约与编译语义，先交付**出口 A（作者/创作者造城与维护安装）**，再交付**出口 B（游戏内玩家/公会/NPC 协作建城）**。
+> 2. **先做在 Voxim 内部，后期再考虑分离**：在 Voxim 内提供直连真实地形 LOD 的 3D 规划沙盘，同时严格隔离纯规划数据结构与 UE 呈现层。
+> 3. **与 `sekai-cities-roads` 深度双向协同**：对接 `LocalCityPlan`（R14, v9）并建立定向回写闭环。
+> 4. **严格正交边界**：城市层只表达参数化整地、路网与线性设施、功能区划与地块、白模占位与 Prefab 引用（含地基策略），绝不塞入逐格体素编辑。
+>
+> **关联真相源**：
+> - 系统正交纲领：[`docs/30-reference/overview/2026-06-27-架构设计指导思想-系统正交.md`](../../30-reference/overview/2026-06-27-架构设计指导思想-系统正交.md)
+> - 共同测试设计规则：[`../../../../Voxim/Docs/Testing.md`](../../../../Voxim/Docs/Testing.md)
+> - Prefab 编辑器规格：[`../../../../Voxim/Docs/Prefab/Editor-UX.md`](../../../../Voxim/Docs/Prefab/Editor-UX.md)
+> - 路线 3 存储与 Sekai 接入：[`../voxel-authority/2026-12-08-sekai-hybrid-voxel-storage-design.md`](../voxel-authority/2026-12-08-sekai-hybrid-voxel-storage-design.md)
+> - Galaxia 浮空岛设计：[`../floating-island/2026-12-07-galaxia-floating-island-design.md`](../floating-island/2026-12-07-galaxia-floating-island-design.md)
+> - 组队与创世拓荒 NPC：[`2026-12-05-party-system-and-genesis-pioneers-design.md`](2026-12-05-party-system-and-genesis-pioneers-design.md)
+> - Sekai M6 局部城图规格：[`../../../../sekai-cities-roads/docs/superpowers/specs/2026-12-05-m6-local-city-plan-design.md`](../../../../sekai-cities-roads/docs/superpowers/specs/2026-12-05-m6-local-city-plan-design.md)
+
+---
+
+## 1. 背景与现状边界
+
+### 1.1 四级建造尺度中的缺口
+
+- **L1 微观体素层（`0.125 m – 1 m`）**：世界内工具、附件、电路、热/液涌现（已有）。
+- **L2 单体建筑层（`1 m – 828 m`）**：Prefab 编辑器（`WBP_PrefabEditor` / `VXPD`），单定义运行时上限由 [`VoxelRegion.Prefab.limits/0`](../../../apps/voxel_region/lib/voxel_region/prefab.ex#L4-L12) 规定（作者目录不受运行时上限限制）（已有）。
+- **L3 城市与聚落规划层（`100 m – 5 km`）**：**当前缺失层**。
+- **L4 宏观地理层（`16 km – 256 km`）**：`sekai-cities-roads`（`LocalCityPlan` R14）与 `SekaiAtlas` / `SekaiStore`（已有）。
+
+### 1.2 现有造城脚本的真实经验与局限
+
+仓库中已存在两套针对具体展示城的一次性 Python 生成脚本：
+- `Voxim/Docs/Prefab/tools/ortutol_city/generate_ortutol.py`（自造 `VCTY` 45 B/条实例格式，安装脚本 `install_ortutol_qinglan.exs` 最终仍调用既有作者入口 `apply_edits` 与 `place_prefab`）；
+- `Voxim/Docs/Prefab/tools/galaxia_capital/generate_galaxia_capital.py`（硬编码 `PLATEAU_Y = 20`、`ACROPOLIS_Y = 30`、`CITADEL_Y = 34` 与手性翻转 `sekai_to_galaxia`）。
+
+它们证明了“多级台地 + 道路铺装 + 无冲突 Prefab 群落 + 服务端作者落地”的工程可行性，也暴露了缺口：缺乏统一的跨仓规划格式、可交互 3D 沙盘、以及面向线上玩法的权威施工通道。
+
+---
+
+## 2. 证据优先决策与外部依据（`AGENTS.md §2.2 #8`）
+
+| 决策项 | 本设计方案 | 权威依据 / 业界先例 | 与本项目约束的对应与取舍 |
+| --- | --- | --- | --- |
+| 城市骨架与拓扑来源 | 定向导入 `sekai-cities-roads` 的 `LocalCityPlan`（共享顶点街区 + 门/桥/路拓扑） | Parish & Müller (*SIGGRAPH 2001*); Vanegas et al. (*CGF 2012*); Watabou *TownGeneratorOS*; 本仓 `sekai-cities-roads` R1–R14 | 复用已验证的水文/坡度/文化因果与 M5 实名；只导入域内有效语义，不做无意义的制图冗余字段搬运。 |
+| 声明式总规与单点编译 | `CityPlan` 纯 JSON 文档不存体素；**服务端/Linux 侧唯一确定性编译器**负责精确展开、校验与落地 | Pixar *OpenUSD* 非破坏性分层组合; Esri *CityEngine* 分层规划; `AGENTS.md §1`（服务端仅 Linux）与 `§2.2` DRY/SSOT | 彻底消除 C++ 与 Elixir 双实现漂移；Voxim 客户端只负责轻量交互草稿编辑与渲染服务端返回的编译结果/诊断。 |
+| 坐标配准（含手性反射） | 显式正交 `2×2` 带符号置换基矩阵（每行每列恰一个 `±1`）+ 来源窗口与目标 Frame，导入时一次配准 | [`VoximMapMath.h`](../../../../Voxim/Source/Voxim/Map/VoximMapMath.h#L1-L2)（`+X` 东、`+Z` 南）与 `generate_galaxia_capital.py` 实测（南向翻转反射） | 单轴 `north_axis` 旋转无法表达手性反射，仅限行列式会混入剪切；带符号置换矩阵数学完备且仅 4 个整数，导入后全稿统一处于目标 Frame 避免二次变换。 |
+| 在线施工权威收敛 | `CityProject` 持有已批准修订与编译单元；角色只提交施工键，服务端查规范操作与分期资格后由 `VoxelRegion.World` 单次结算并同笔落完工回执 | *Factorio* Blueprint Ghost; 本仓 `World` 幂等回执模式（`material_supplies` / `food_receipts`）与 `Access.ex` 主体边界 | 防止普通放置附键冒充完工；施工资格与完工事实各只留一个权威入口，零客户端自报完成，零租约替代提交事实，零二次全量扫描。 |
+
+---
+
+## 3. 总体架构与正交边界
+
+### 3.1 跨三仓数据流
+
+```mermaid
+flowchart LR
+  subgraph Sekai["sekai-cities-roads (宏观真值 T + M6 城图)"]
+    M6["LocalCityPlan (R14, v9)"]
+    Override["Sekai 局部聚落覆盖 (城门/路口/实名)"]
+  end
+
+  subgraph Voxim["Voxim 客户端 (内置 3D 规划沙盘)"]
+    Draft["CityPlan v1 轻量 JSON 草稿 + 叠览"]
+    PE["Prefab 编辑器 (只读参考笼 + 0x71 ack 回填)"]
+    Ghost["出口 B: 近场分期虚影呈现"]
+    Draft <-->|"双击精修 / 异步 ack 回填"| PE
+  end
+
+  subgraph Server["ex_mmo_cluster (Linux 唯一编译器与权威世界)"]
+    Compiler["单点确定性编译器 (复用 World / Prefab 几何 owner)"]
+    World["VoxelRegion.World (体素 / 实例 / 余额 / Protection 唯一真值)"]
+    ParcelOut["出口 A: 隔离作者 World 冻结切点 -> 编译执行 -> VXPL -> World.parcel_install/4"]
+    ProjectOut["出口 B: CityProject 持有已批准单元与分期资格 / 消费 World 完工回执"]
+    Compiler -->|"出口 A (同隔离作者 World 基面)"| ParcelOut
+    ParcelOut --> World
+    Compiler -->|"出口 B (批准修订 + 编译单元)"| ProjectOut
+    World -->|"同笔持久化完工回执"| ProjectOut
+  end
+
+  M6 -->|"一次配准导入 (GeoAnchor)"| Draft
+  Draft -->|"局部覆盖回写 (逆变换, 单命令)"| Override
+  Draft -->|"提交编译 / 预览 / 发布"| Compiler
+  Compiler -->|"返回诊断 + 预览结果"| Draft
+  World -->|"只读地形 / 保护区 / 作品库"| Draft
+  ProjectOut -->|"窗口内未完成虚影"| Ghost
+  Ghost -->|"玩家 / NPC 提交施工键 -> CityProject 查规范操作"| ProjectOut
+  ProjectOut -->|"规范角色施工意图"| World
+```
+
+### 3.2 唯一事实源（SSOT）与内核边界
+
+1. **体素、实例、材料余额与保护区**：唯一归属 `VoxelRegion.World`（货币账本归 `DataService.Economy`，Prefab 内容目录归 `VoxelRegion.Prefab`）。
+2. **精确编译唯一 Owner**：归属服务端 Linux 侧（`apps/voxel_region`），直接复用既有 `VoxelRegion.Prefab` 与 `VoxelRegion.World` 的对齐、占用、支撑与边界规则；输入为**同一冻结基面**的有界 L0 场地切点（出口 A 即隔离作者 World 的冻结切点，出口 B 即权威 World 的当前切点，带 `seq`）与 Prefab 定义闭包。
+   - **Voxim 端边界**：只维护轻量 `CityPlan` 草稿编辑状态、在真实 `FVoxelLodWorld` 上做 3D 几何叠览（多边形/样条/白模/坡度），以及展示服务端编译器返回的精确结果与诊断；**绝不在 C++ 复制第二套体素/冲突编译器**。
+   - **可分离预留**：`CityPlan` 读写与交互状态封装在独立模块 `Source/Voxim/CityPlan/`，与 UE 视口组件解耦，后期可按需抽离。
+3. **三维 XYZ 契约**：规划层的地块/区划可以是 2D XZ 地图数据，但所有编译输出、占用键与依赖范围严格遵守完整 3D XYZ 契约（`AGENTS.md §2 #11`）。
+
+---
+
+## 4. Sekai ↔ Voxim 双向协同契约
+
+### 4.1 精确地理锚定（`GeoAnchor`）
+
+彻底取代含混的 `north_axis` 与 `hex64`，用最小且数学完备的字段定义跨仓坐标配准与反变换：
+
+```text
+GeoAnchor {
+  # 来源身份（严格区分 Sekai 256-bit 指纹与 Voxim 64-bit content_version）
+  sekai_world_fingerprint_hex: string(64) | null,  # [u8; 32] 小写 hex
+  sekai_settlement_id: uint32 | null,
+  sekai_generator_version: uint32 | null,          # 当前为 9
+  source_window_m: [width_m, height_m],            # Sekai 局部切平面窗口（左上原点，+x 东，+y 南）
+
+  # 目标世界身份与运行期坐标 Frame（不硬编码 0/1 槽位）
+  target_world_key: string,                        # 如 "qinglan_main" / "galaxia_island"
+  target_frame: "world" | "island_local",          # 浮空岛使用局部静态坐标系，运行期由 IslandAnchor 映射
+  voxim_content_version_hex: string(16),           # u64 小写 hex
+
+  # 显式正交 2x2 带符号置换基矩阵（按目标轴行存储，每行每列恰一个 ±1，其余为 0；严禁剪切，允许手性反射 det = ±1）
+  # 将局部中心偏移 (dx_e, dy_s) 映射到目标 Frame 宏格 XZ 偏移:
+  #   wx = origin_macro[0] + basis[0][0]*dx_e + basis[0][1]*dy_s
+  #   wz = origin_macro[2] + basis[1][0]*dx_e + basis[1][1]*dy_s
+  origin_macro: [x, y, z],                         # 来源窗口中心在目标 Frame 内的宏格坐标
+  basis_2x2: [[east_x, south_x], [east_z, south_z]],
+  elevation_datum: "world_surface" | "fixed_y",    # 标高基准模式
+  elevation_offset_m: int32                        # 标高偏移（整米）
+}
+```
+
+- **导入一次配准、禁止二次变换**：从 Sekai 导入时按 `GeoAnchor` 将全部点、标高、朝向与多边形绕序（`det == -1` 翻转绕序与镜像朝向）**一次性变换到声明的 `target_frame`**；落盘在 `CityPlan` 中的所有点、标高、方向和 `anchor_micro` **全部已处于 `target_frame`**。`GeoAnchor` 仅保留作溯源与 `CityLocalOverride` 反变换回写之用；编译期不再二次应用 `GeoAnchor`，仅在栅格化边界对未量化参数做一次量化（浮空岛 `island_local` 与主世界视觉对齐继续走运行期既有 `IslandAnchor`）。
+
+### 4.2 Sekai `LocalCityPlan` → `CityPlan` 定向导入（不搬运制图冗余）
+
+直接从 [`city_plan.rs`](../../../../sekai-cities-roads/src/world/human/city_plan.rs) 定向导入工程有效语义，保留源 `LocalCityPlan` 引用而不复制其纯制图辅助数据（如 `grad_x/y`、`urban_dist_m`、`tensor_samples`）：
+
+- **拓扑保留**：保留城门位于道路穿墙处的绑定关系、独立桥梁段与河道/桥头的衔接、以及 `CityDistrict` 的多 polygon 成员结构；
+- **语义对齐**：
+  - `boundary` → 城市名、文化原型、入境官道方位与 M5 实名；
+  - `roads` / `bridges` / `wall_chains` / `gates` / `piers` → Layer C 显式拓扑路网与线性设施（道路附带显式体素宽度与铺装材质参数，由作者调整而非写死魔法宽度）；
+  - `districts` / `landmarks` / `parks` / `farms` → Layer D 实名坊区、地标地块与绿地/农田；
+  - `buildings` → Layer E 初始白模占位（`MassingBox`），后续由作者手选或替换具体 `VXPD`。
+
+### 4.3 双向回写拆分：局部覆盖 vs 离线图集发布
+
+遵循 `sekai-cities-roads` 单层真值 T 约束（M6 规格 §1.1）与 `SekaiAtlas` / `SekaiStore` / `PageStore` 的真实版本契约（修改 `.vxatlas` 会改变 `content_version` 并切换 PG 页命名空间；且 [`synth.rs`](../../../apps/voxel_region/native/voxim_sekai_synth/src/synth.rs#L369-L372) 中 `FLAG_FLATTEN` 仅衰减微起伏与植被，不改高程与水位通道）：
+
+1. **轻量日常双向闭环（Sekai 局部聚落覆盖）**：
+   - Voxim 导出轻量 `CityLocalOverride`（按 `sekai_world_fingerprint_hex + settlement_id + source_version` 定位），承载修改后的**城门位置、入境道路接点、城墙外廓与坊区/地标实名**，通过单条命令确认回写 Sekai 局部覆盖层，**不碰全球真值 T 与线上 `content_version`**。
+2. **离线重导 `.vxatlas`（仅在刻意发布新世界版本时，独立于局部覆盖）**：
+   - 仅当新建世界或计划换代 `content_version` 时，由显式离线图集发布流程（届时定位并统一可交付的 `export_vxatlas` 版本，不阻塞 P0 局部回写闭环）消费覆盖掩码，按需写入 `FLAG_FLATTEN` 或显式高程/水位修正，绝不在线上活世界静默漂移图集。
+3. **线上玩家新建城邦（出口 B）**：
+   - 完工后先作为世界大地图（`WBP_WorldMap`）的实名注记与地标呈现，不反向篡改离线 Sekai 全球图集。
+
+---
+
+## 5. 「城市总规（`CityPlan` v1）」极简五层模型
+
+**首版格式铁律**：仅采用**单一普通版本化 JSON（`schema_version: 1`）**，不提前叠加自定义二进制封装；砍掉 `utility_trunks`、内置 A\* 自动寻路、独立 `StyleKit` 规则引擎与热风险预测叠层（全部待出现真实调用方后再按需正交外挂）。
+
+1. **Header**：`schema_version: 1`、`plan_id`、`display_name`、`geo_anchor: GeoAnchor`、`bounds_macro_xyz`（有界 3D 盒）、`phases[]`（分期列表）。
+2. **Layer A · 场地引用（运行期只读，不落盘地形）**：读取目标世界当前冻结的有界 L0（编译期）或驻留 LOD（沙盘叠览）地表高程、水体与已有 `Protection`。
+3. **Layer B · 参数化土方（`earthworks[]`）**：有序列表，每条携带 `id`、`phase_id`：
+   - `TerracePad`：`polygon_xz`、`target_y`、`surface_material`、`fill_material`、`edge_mode`（`retaining_wall` / `natural_slope(max_deg)` / `buttress`）；
+   - `ChannelBasin`：`polyline_or_polygon_xz`、`width_m`、`bed_y`、`water_y`、`bank_material`。
+4. **Layer C · 拓扑网络与线性设施（`networks`）**：
+   - `nodes[]`：`{ id, pos_xz, y_override?, kind: junction | gate | bridgehead | plaza_entry }`（唯一拓扑连接点）；
+   - `road_edges[]`：`{ id, from_node_id, to_node_id, control_points[], kind (含 major_arterial | citadel_approach | secondary_inner | secondary_suburb | bridge), width_m, paving_material, stair_slope_deg, bridge_prefab_id?, phase_id }`——**桥梁作为连接两个 `bridgehead` 节点的独立道路边**显式表达；
+   - `linear_chains[]`：`{ id, kind: wall | quay | pier | props_line, points[], closed, segment_prefab_id, corner_prefab_id, tower_prefab_id?, spacing_m, gate_openings: [{ node_id, segment_index, width_m, gate_prefab_id? }], phase_id }`——**城门洞口直接引用 `nodes[].id`**，与穿墙道路共享同一 `gate` 节点，编译期零空间最近邻猜测。
+5. **Layer D · 功能区划与地块（`districts[]` & `lots[]`）**：
+   - `districts[]`：`id`、`name_zh`、`zone`（对齐 `CityBuildingZone`）、`polygons_xz[]`、`is_inner`；
+   - `lots[]`：`id`、`district_id`、`footprint_xz`、`front_dir`、`max_height_m`、`phase_id`。
+   - **与 `Protection` 正交解耦**：[`Protection`](../../../apps/voxel_region/lib/voxel_region/protection.ex#L3-L9) 是互斥全 Y 矩形且跨不同持有者会隔绝热/电/液体；因此**坊区与地块只表达规划语义，禁止自动把 `lease_plot` 投影为 `Protection` 或认领白名单**。需要行政保护区或信标时，在独立管理清单中显式声明，落地后走既有 `World.author_regions` 与 `World.beacon_install`。
+6. **Layer E · 白模与建筑落位（`massings[]` & `placements[]`）**：
+   - `massings[]`：`id`、`lot_id?`、`bounds_macro_xyz`、`orientation_4`、`label_zh`、`phase_id`；
+   - `placements[]`：`id`、`lot_id?`、`prefab_id`（SHA-256）、**最终规范 `anchor_micro`**、`orientation_24`、`plinth_policy`（`none` / `auto_plinth(material, max_depth_m)` / `cut_to_anchor`）、`required: bool`、`phase_id`。
+   - **批量辅助原则**：后续若提供按风格批量填地块的辅助按钮，只作为一次性编辑器命令生成普通的 `placements[]`，不引入运行时隐藏规则引擎，作者对每栋落位保留直接控制权。
+
+---
+
+## 6. 唯一确定性编译器与双出口落地
+
+### 6.1 唯一确定性编译语义（Linux 服务端）
+
+输入：已处于目标 Frame 的 `CityPlan` JSON + **同一基面**的有界 L0 冻结切点（含 `seq`）+ `Prefab` 定义闭包。
+
+1. **校验与单次量化**：直接校验 `CityPlan` 在声明 `target_frame` 内的参数合法性、`nodes[].id` 拓扑引用完整性、`prefab_id` 存在性、宏格对齐与 3D 包围盒边界，仅在栅格化边界对未量化参数做一次量化（不再二次应用 `GeoAnchor`）。
+2. **整地与线性设施展开**：按顺序求值 Layer B 土方与 Layer C 路基/铺装，生成目标地表与挡土墙；展开城墙/城门/桥/码头等线性模块为规范 `micro` 锚点与 `orientation_24`。
+3. **单次真实几何裁决（含支承与净空）**：直接复用 `VoxelRegion.Prefab` 既有展开与占用规则计算实际 macro/micro/attachment 足迹，把每个落位的 `plinth_policy`（支承）与道路/门洞净空作为显式几何贡献统一裁决：
+   - `required: true`（地标、城墙、城门、桥梁、手工落位）发生冲突 → **显式报错并定位冲突坐标与对象 ID 返回作者**，绝不静默丢弃；
+   - `required: false`（可选散布树木/路灯等）发生冲突 → 允许跳过并记入诊断摘要。
+4. **首版全量有界编译**：先对有界小场址做按需完整编译，**不提前承诺“全城毫秒级增量 region 重编”**；后续按真实耗时证据再基于 XYZ 读写依赖做增量优化。
+
+### 6.2 出口 A：作者 / 创作者造城（先交付，严守现行 `VXPL` 契约）
+
+对齐 [`ParcelCodec`](../../../apps/voxel_region/lib/voxel_region/parcel_codec.ex#L24-L49) 与 [`World.Parcel`](../../../apps/voxel_region/lib/voxel_region/world/parcel.ex#L90-L143) 的真实语义（`VXPL` 编码完整半开 XYZ 盒内全部格数据，`16³` 是压缩分砖粒度，实例等元数据以 ETF 随包携带；`World.parcel_install/4` 整体替换目标盒、拒绝保护区相交与跨盒实例树，并严格按 `key` 幂等返回旧回执）：
+
+1. **首版正式落地链路（编译与执行共用同一隔离作者 World 基面）**：
+   - 首版直接以**隔离作者 `VoxelRegion.World` 的冻结切点**作为编译与执行的唯一共同基面（若场址来自活世界，先用既有完整 `World.parcel_export/2 → World.parcel_install/4` 把该有界场址复制到隔离作者 World，再在作者 World 取样编译与执行，确保地形、净空与已有实例 100% 一致）；
+   - 在该隔离作者 World 上经既有受控维护入口（`apply_edits` 写整地与铺装、`place_prefab` 落实例树）执行编译产物；
+   - 导出分发或安装回目标世界时，对**可控尺寸的完整半开盒**经 `World.parcel_export/2 → ParcelCodec ("VXPL") → World.parcel_install/4` 整体替换安装；
+   - **明确硬规则**：
+     - 每次修订发布必须使用**独立安装 `key`**（避免命中旧回执）；
+     - 明确标注**目标盒整体替换**语义，**安装顺序为“先装实体，再经 `World.author_regions` / `World.beacon_install` 显式挂管理保护区与信标”**；
+     - 不默认把 `5 km × 5 km × 64 m`（16 亿格）整城塞进单个 `VXPL` 盒，也不按 64 m region 任意切开 Prefab 实例树；大型城邦先走可控小场址闭环，超大城按不切树的有界片区或直接受控维护入口分批安装。
+2. **静态只读 `OverrideParcel` 后置边界**：
+   - 现行 [`SekaiStore.read/3`](../../../apps/voxel_region/lib/voxel_region/sekai_store.ex#L153-L176) 尚未实现 `parcels/manifest.json` 静态叠加层；因此出口 A 首版**不承诺**静态基底覆盖，等 `SekaiStore`（source owner）补齐正式的 `L0 + col_bounds + 粗层` 组合契约后再接入。
+
+### 6.3 出口 B：游戏内玩家 / 公会 / NPC 线上建城（后交付，极简首条闭环）
+
+对齐 [`Access.ex`](../../../apps/voxel_region/lib/voxel_region/access.ex#L80-L105) 与 `0x7A` 现行边界（`apply_edits` / `place_prefab` 是作者/运维权限，普通角色建造必须经 `:character_intent` 与真实材料结算）：
+
+1. **首版最小可施工单元（Minimal Buildable Unit）**：
+   - 把线上可执行的城市施工明确收敛为角色可真实操作的原子单元：单栋已发布 Prefab 落位单元，以及受单次作业上限约束的块级整地/铺装单元；全部经**角色建造入口 + 真实库存扣料 + 既有权限（`Protection` 真实授权 holder）**结算。
+2. **唯一施工资格与现实提交边界（防冒充完工、消除崩溃撕裂与二次扫描）**：
+   - `WorldServer.CityProject` 持久化并唯一拥有**已批准的计划修订（`plan_rev`）、对应编译好的规范施工单元表（每个 `unit_id` 的精确操作内容与所属 `phase`）以及当前激活分期 `active_phase`**；
+   - 角色（玩家或 NPC）只提交施工键 `{project_id, plan_rev, unit_id}`（不向普通任意放置附键，杜绝无关施工冒充完工）；
+   - 服务端由 `CityProject` 按该施工键查出唯一的规范施工操作并核验分期资格，随后转入 **`VoxelRegion.World` 既有角色提交边界**按真实材料与权限一次性结算，并在**同一笔提交事务中持久化 `{project_id, plan_rev, unit_id}` 完工回执**（随日志与检查点落盘，可重放幂等）；
+   - `CityProject` 的完成进度纯粹从 `World` 持久化完工回执派生；
+   - **彻底删去**：客户端自报完工、普通放置附带未绑定施工键、用工单租约超时代替提交事实、以及项目层对世界做第二遍全量占用校验。
+3. **首条可玩闭环收窄（反过度设计）**：
+   - **P4 首版**：玩家经近场虚影一键对齐触发角色施工 + 现有 `NpcServer` 既有的 `Skills.Build` 消费同一施工单元清单与 World 持久回执；
+   - **后续按需正交扩展**（不在 P4 首版硬塞）：工单租约、`WorldServer.Economy` 施工发包契约、以及 `Skills.HouseDesign` 自动填白模——待出现独立玩法需求时各自落在对应 owner 边界。
+
+---
+
+## 7. Voxim 内置 3D 沙盘交互与 Prefab 编辑器闭环
+
+- **三视角**：自由鸟瞰（基于既有 `FVoxelLodWorld` 驻留地形）+ 正交顶视 + `1.7 m` 行人视廊检查。
+- **四组精简工具**：整地（台地/水渠）、路网与城墙折线、坊区与地块、白模与 Prefab 手选落位（+ 分期标记）。
+- **三组核心叠览**：坡度可建性（`> 20.5°` 标红）、Sekai 原始城图/坊名与既有 `Protection` 边界、服务端编译器返回的冲突/土方诊断。
+- **Prefab 编辑器异步回填闭环**：
+  - 双击白模或地块进入 `BP_PrefabWorkbench`，仅传入只读地块引用与展示参考笼（尺寸框、限高、临街朝向，不进草稿与 `VXPD`）；
+  - 保持既有 `Enter → 0x71` 异步发布链路不变：客户端记住发送 `0x71` 时的 `(client_intent_seq, submitted_content_id, target_lot_or_massing_id)`，收到成功回执后自动把该地块白模替换为该 `content_id`（按实际包围盒与临街入口定位规范 `anchor_micro`），发布被拒则保留原白模；
+  - 离线作者路径通过同一定义输出入口接入作者目录闭包。
+
+---
+
+## 8. 分阶段可运行切片与最小充分测试矩阵（遵循 `Voxim/Docs/Testing.md`）
+
+| 切片 | 核心交付 | 涉及仓库 | 最小充分验证（改前红 / 改后绿） |
+| --- | --- | --- | --- |
+| **P0 · 契约、坐标配准与 Sekai 桥接** | 冻结 `CityPlan` v1 JSON Schema（含 `nodes[].id` 桥/门显式拓扑）与 `GeoAnchor`（带符号置换基、导入一次配准）；`sekai-cities-roads` 新增 `LocalCityPlan → CityPlan` 定向导出与 `CityLocalOverride` 单命令导入（不依赖离线 `export_vxatlas` 发布） | `sekai-cities-roads` + `ex_mmo_cluster` | ① **非对称带标高窗口手算测试**：验证东南点、`det = -1` 反射绕序、朝向角与宏格/微格精确值及反变换往返一致，剪切矩阵显式拒绝；② Seed 42 真实聚落定向导出通过校验，保留独立桥边与墙链 `gate_openings -> nodes[].id` 绑定；③ 修改城门/坊名走 `CityLocalOverride` 生效且不改动全球真值指纹。 |
+| **P1 · Voxim 3D 沙盘只读叠览** | 客户端 `CityPlan` JSON 读写、鸟瞰/顶视/1.7 m 视廊相机、真实 `FVoxelLodWorld` 上叠加渲染道路/城墙/地块/白模/实名与坡度叠层 | `Voxim` | ① 无头单测覆盖 `target_frame` 展示投影与坡度读数手算反例；② Real-RHI 实跑：在真实世界地形上加载 P0 导出城图，检查俯视/视廊截图与零 `LogVoxim Error`。 |
+| **P2 · 沙盘交互编辑 + 单点编译 + 出口 A 小场址闭环** | 沙盘四组编辑工具 + Prefab 编辑器参考笼与 `0x71` ack 回填；Linux 服务端单点编译器（以隔离作者 World 冻结切点为唯一基面，Voxim 离线调用同一 Linux 作者 CLI 入口）；隔离作者 World 执行 → `World.parcel_export/2` → `VXPL` → `World.parcel_install/4`（独立 key）+ 显式 `author_regions` / `beacon_install` | `Voxim` + `ex_mmo_cluster` | ① **编译器纯单测**：仅证明同输入确定性逐字节相等、`required` 冲突报错反例、`auto_plinth` 斜坡手算、门/桥节点连接与输入校验；② **World 安装集成测试**：覆盖活世界场址复制到作者 World、重复 key 幂等与独立修订 key 整盒替换；③ **可见性实证**：一条带门洞/斜桥的真实短场景直接比对 L0 与 L2/L3 `Reducer` 表面结果（不凭宽度假设）；④ 端到端小场址实跑：沙盘编一台地 + 道路 + 双击建房回填 → 经 Linux 作者 CLI 编译发布安装入隔离真实 World → CLI 核对回执、冷重启逐格与实例树匹配 + 步行视廊截图复核。 |
+| **P3 · 批量填装辅助与退役临时脚本** | 一次性批量填装辅助命令（仅产出普通 `placements[]`）+ 用正式 `CityPlan` 出口 A 复现标杆城并退役一次性 `VCTY` 脚本；按实测性能基线再决定是否引入基于 XYZ 依赖的局部增量重编 | `Voxim` + `ex_mmo_cluster` | ① 标杆城完整编译零 3D 冲突断言与实测编译耗时基线；② 安装包体积与冷重启回归。 |
+| **P4 · 出口 B 线上首条可玩闭环** | 定义角色可执行最小施工单元；`WorldServer.CityProject` 持有已批准修订与编译单元表；角色提交施工键 → 服务端查规范操作与分期资格 → `World` 结算并同笔持久化 `{project_id, plan_rev, unit_id}` 完工回执；客户端近场分期虚影 + 玩家与 `NpcServer` `Skills.Build` 共用同一施工入口 | `ex_mmo_cluster` + `Voxim` | ① 权威守恒测试：未批准单元/未解锁分期/冒充放置均拒绝、未扣料不得产出完工回执、断线/崩溃重放回执幂等不重复推进、他人占用格显式拒绝；② 真实双客户端 + 1 名 `Skills.Build` NPC 协同完成“小台地 + 1 段路 + 2 栋建筑”两期蓝图，核对库存守恒与冷重启恢复。 |
+
+---
+
+## 9. 明确不做（反过度设计红线）
+
+- 不在城市层引入逐格体素画笔或任意角度非正交体素旋转。
+- 不在客户端 C++ 复制第二套体素/冲突编译器。
+- 不在首版引入自定义二进制 `CityPlan` 格式、`utility_trunks`、自动 A\* 寻路、运行时 `StyleKit` 规则引擎或热风险预测叠层。
+- 不把规划地块自动投影为隔绝热/电/液的 `Protection`，不在项目层重复校验世界占用或用租约替代 `World` 持久回执。
+- 不做 Google Docs 式多人实时同编规划草稿（规划按版本提交，多人实时协作发生在出口 B 的并行施工阶段）。
+
+---
+
+## 10. 进度日志
+
+### 2026-12-10 · 切片 P0 落地与跨双仓验证通过（已实现、已实跑、P0 已验收）
+
+- **`ex_mmo_cluster`（Elixir `apps/mmo_contracts`）**：
+  - 新增 [`MmoContracts.CityPlan.GeoAnchor`](../../../apps/mmo_contracts/lib/mmo_contracts/city_plan/geo_anchor.ex)：按目标轴行存储的 `2×2` 带符号置换基矩阵校验（允许 `det = ±1` 手性反射，显式拒绝剪切与缩放）、64-hex Sekai 指纹与 16-hex Voxim CV 分离、`forward/inverse` 点/高程/朝向/多边形绕序与 `floor` 宏微格单次量化；
+  - 新增 [`MmoContracts.CityPlan`](../../../apps/mmo_contracts/lib/mmo_contracts/city_plan.ex)：冻结 `CityPlan` v1 JSON 单次信任边界校验（显式校验 `nodes[].id`、`bridge` 边连接 `bridgehead`、墙链 `gate_openings[].node_id` 连接 `gate`、3D `bounds_macro_xyz` 与全量 `phase_id`）；
+  - 新增 [`MmoContracts.CityPlan.LocalOverride`](../../../apps/mmo_contracts/lib/mmo_contracts/city_plan/local_override.ex)：`CityLocalOverride` v1 校验与通过 `GeoAnchor` 反变换生成未量化 Sekai 回写补丁；
+  - 新增手算单测 [`city_plan_test.exs`](../../../apps/mmo_contracts/test/mmo_contracts/city_plan_test.exs)（改前红 0/6 → 改后绿 6/6）；
+  - **WSL Linux（OTP 29.1.2 / Elixir 1.20.5）验证**：`mix compile --warnings-as-errors` 零警告、`mix format --check-formatted` 通过、`apps/mmo_contracts` 全量 `mix test --no-start` **310/310 通过**。
+- **`sekai-cities-roads`（Rust）**：
+  - 新增 [`src/world/human/city_plan_bridge.rs`](../../../../sekai-cities-roads/src/world/human/city_plan_bridge.rs)（零新增 Cargo 依赖，纯 Rust 且兼容 WASM）：同源 `CityPlanGeoAnchor`、`CityPlanV1`、`CityLocalOverrideV1`、`export_local_city_plan_to_v1`（保留独立桥边、墙链门洞节点绑定与多 polygon 坊区，一次配准至 `target_frame`）及 `apply_local_override`（仅作用于局部城图副本，零触碰全球真值层 T 指纹）；
+  - 新增单命令 CLI [`src/bin/city_plan_bridge.rs`](../../../../sekai-cities-roads/src/bin/city_plan_bridge.rs)（`export` / `apply-override`）；
+  - 新增跨仓同源测试 [`tests/p0_city_plan_bridge.rs`](../../../../sekai-cities-roads/tests/p0_city_plan_bridge.rs)；
+  - **验证**：`cargo test --test p0_city_plan_bridge --release` **2/2 通过**（2.55 s）、`cargo clippy --bin city_plan_bridge --test p0_city_plan_bridge -- -D warnings` 零警告、`cargo check --target wasm32-unknown-unknown --all-features --lib` 零警告、`rustfmt --check` 通过。
+- **跨双仓真实双向往返实跑（Seed 42 真实首都「奥尔图托尔」，`det = -1` 南向反射）**：
+  1. Rust `city_plan_bridge export --seed 42 --flip-south --frame island_local --world-key galaxia_island` 导出 `settlement=5`（`nodes=12, roads=8, bridges=1, walls/piers=10, gate_openings=3, districts=13, massings=2198`）；
+  2. WSL Elixir `MmoContracts.CityPlan.from_json/1` 零错解析并无损 JSON 往返，随后在反射目标帧将 0 号城门平移 `(+2.5, -1.25)`、改城名/门名/坊名并由 `LocalOverride.from_plan_changes/2` 反变换产出 `CityLocalOverride` JSON（Sekai 增量精确为 `(+2.5, +1.25)`）；
+  3. Rust `city_plan_bridge apply-override` 单命令应用回写并确认 `global_fp_unchanged=true`；
+  4. WSL Elixir 复读回写后导出的 `CityPlan` JSON，验证城名 `青岚奥尔图托尔`、门名 `青岚御门`、坊名 `青岚御匠坊` 与 0 号门精确位移 `(+2.5, +1.25)` 全部吻合。
+- **尚未开始**：P1（Voxim 内置 3D 规划沙盘只读叠览）、P2（交互编辑 + Linux 单点编译器 + 出口 A 落地）、P3、P4。
+
