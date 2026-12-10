@@ -37,7 +37,8 @@ defmodule NpcServer.MindCoreLiveWiringTest do
         who: "Lin, a calm resident",
         groups: [:move, :sense, :act, :build, :inventory, :dialogue, :skill],
         tools: %{1 => "Pickaxe"},
-        skills: %{build: %{}, gather: %{}, travel: %{}, dig_cell: %{}}
+        skills: %{build: %{}, gather: %{}, travel: %{}, dig_cell: %{}},
+        memory_store: nil
       },
       extra
     )

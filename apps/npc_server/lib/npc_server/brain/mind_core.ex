@@ -2419,12 +2419,17 @@ defmodule NpcServer.Brain.MindCore do
 
   defp seed_initial_concerns(store, _concerns), do: store
 
+  # 仅在未提供 `:memory_store` 键时按默认规则回退到已启动的 `DataService.NpcMemory`；
+  # 显式传入 `memory_store: nil` 表示禁用持久化，绝不静默读写 PostgreSQL。
   defp resolve_memory_store(profile) do
-    case Map.get(profile, :memory_store) do
-      nil ->
+    case Map.fetch(profile, :memory_store) do
+      :error ->
         if Process.whereis(DataService.Repo) != nil, do: DataService.NpcMemory, else: nil
 
-      adapter ->
+      {:ok, nil} ->
+        nil
+
+      {:ok, adapter} ->
         adapter
     end
   end

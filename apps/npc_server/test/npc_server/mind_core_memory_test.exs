@@ -955,5 +955,56 @@ defmodule NpcServer.MindCoreMemoryTest do
       assert rec_desc[:budget] == "low"
       refute_receive {:recalled, _, _}, 50
     end
+
+    test "显式传入 memory_store: nil 时即使 DataService.Repo 运行也不读写 PostgreSQL，省略该键时仍默认接管 DataService.NpcMemory" do
+      MmoTest.Database.start!()
+      cid = 980_000 + System.unique_integer([:positive])
+      now = %{day: 1, minute: 600}
+
+      seeded_store =
+        Store.new()
+        |> Store.commit!(:body, :append_fact, %{
+          kind: :heard,
+          text: "Persisted fact in PG.",
+          at: now
+        })
+        |> Store.commit!(:accept, :append_diary, %{
+          text: "Persisted diary in PG.",
+          at: now
+        })
+
+      seeded_map = Store.to_map(seeded_store)
+      :ok = DataService.NpcMemory.put(cid, "mind_core", "store", seeded_map)
+      on_exit(fn -> DataService.NpcMemory.delete(cid, "mind_core", "store") end)
+
+      # 1. 显式 memory_store: nil：不得从 PostgreSQL 恢复，也不得覆盖写回 PostgreSQL
+      disabled_state = Brain.MindCore.init(base_profile(%{cid: cid, memory_store: nil}))
+      assert disabled_state.memory_store == nil
+      assert disabled_state.store.facts == []
+      assert disabled_state.store.diary == []
+
+      {_, _next_disabled} =
+        Brain.MindCore.handle_event(
+          {:heard,
+           %{
+             speaker_id: 500,
+             speaker_name: "Alice",
+             conversation_id: 31,
+             target_id: cid,
+             turn: 1,
+             text: "In-memory only."
+           }},
+          disabled_state
+        )
+
+      assert DataService.NpcMemory.get(cid, "mind_core", "store") == seeded_map
+
+      # 2. 省略 :memory_store 键（生产默认）：DataService.Repo 运行时自动绑定 DataService.NpcMemory 并还原旧行
+      default_profile = base_profile(%{cid: cid}) |> Map.delete(:memory_store)
+      default_state = Brain.MindCore.init(default_profile)
+      assert default_state.memory_store == DataService.NpcMemory
+      assert Enum.any?(default_state.store.facts, &(&1.text == "Persisted fact in PG."))
+      assert Enum.any?(default_state.store.diary, &(&1.text == "Persisted diary in PG."))
+    end
   end
 end
