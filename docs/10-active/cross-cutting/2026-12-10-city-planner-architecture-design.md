@@ -303,5 +303,20 @@ GeoAnchor {
   - `mix compile --warnings-as-errors` 零警告、`mix format --check-formatted` 通过；
   - [`city_plan_compiler_test.exs`](../../../apps/voxel_region/test/city_plan_compiler_test.exs)（3/3）+ [`city_plan_export_a_world_test.exs`](../../../apps/voxel_region/test/city_plan_export_a_world_test.exs)（1/1）+ 既有 `parcel_world_test.exs` / `storage_s6_parcel_and_archive_test.exs`（10/10）共 **14/14 通过**；
   - 真实双 World 端到端闭环实证：活世界斜坡复制到隔离作者 World → 台地 + 城墙门洞 + 斜桥 + 带 `auto_plinth` 的 2×2×2 VXPD 木屋编译落地 → `VXPL` 打包与 `World.parcel_install/4`（同 key 幂等 + 新修订 key 整盒替换 + 后置 `World.author_regions/2`）→ 目标 World 冷重启后逐格与实例树完全恢复 → 经 `VoxelRegion.Reducer.reduce_cell/2` 实测 L0 → L1 → L2 → L3 真实粗层规约结果。
-- **尚未开始**：Voxim 客户端 P1/P2 3D 沙盘与 Prefab 编辑器参考笼联动、P3 批量填装与临时脚本退役、P4 出口 B 线上施工闭环。
+- **尚未开始**：Voxim 客户端 P2 沙盘交互编辑与 Prefab 编辑器参考笼联动、P3 批量填装与临时脚本退役、P4 出口 B 线上施工闭环。
+
+### 2026-12-10 · 切片 P1 Voxim 3D 规划沙盘只读叠览落地与 Real-RHI 视觉验收通过（已实现、已实跑、已视觉验收）
+
+- **独立工作树**：`D:\hemifuture\Voxim-city-planner`（分支 `feat/city-planner-p1`，与 `D:\hemifuture\Voxim` 主工作树完全隔离）。
+- **新增与修改模块**：
+  - `Source/Voxim/CityPlan/VoximCityPlanData.{h,cpp}`：纯 C++ 域模型、`FCityPlanGeoAnchor`（与 `MmoContracts.CityPlan.GeoAnchor` 逐项对齐）、`ParseCityPlanJson` 单次信任边界校验及 `ComputeSlopeGrid`（`20.5°` 可建坡度分析）；
+  - `Source/Voxim/CityPlan/VoximCityPlanSandboxActor.{h,cpp}`：按需生成的 3D 沙盘叠加 Actor——从 `AVoxelWorldActor::LodWorld()` 采样真实起伏体素地形高度，分层渲染分区色白模（含两级退台地标与贴地基座）、贴地路网与独立跨谷桥/桥墩、自动留门洞城墙与鎏金门楼、坊区边界、节点柱与法线贴地坡度热图，支持鸟瞰 / 真 Orthographic 上北正交俯视 / 1.7 m 步行视廊三态相机及 `Voxel.CityPlan.*` 控制台命令；
+  - `Source/Voxim/VoxelRender/VoxelWorldActor.h`：新增只读 1 行 `LodWorld()` 访问器；
+  - `Source/VoximTestOnly/VoxelRender/VoxelPrefabApiServer.cpp`：新增测试期 `/cityplan/{load,clear,camera,layers,state}` HTTP 入口；
+  - `Source/VoximTestOnly/Tests/VoximCityPlanTests.cpp` + `Docs/R5/tools/test-scopes.json`：3 项无头自动化单测（`Voxim.CityPlan.GeoAnchor` / `JsonAndTopology` / `SlopeHeatmap`）。
+- **验证证据**：
+  - **构建与单测**：`build.ps1`（Rust 1.98.0 + UE 5.8）零警告通过；`python Docs/R5/tools/run_tests.py filter=Voxim.CityPlan.` **3/3 通过**（0 failed / 0 missing / 0 unexpected，rc=0）。
+  - **Real-RHI 真实地形实跑与逐图视觉验收**：连接本地 WSL 真实地形服务端启动 `/Game/Playtest/Maps/L_Qinglan`（1440×900，零 `LogVoxim: Error`），加载 Sekai Seed 42 真实首都「奥尔图托尔」`CityPlan` v1（`massings=2198, roads=324, bridges=22, walls=357, gates=3, districts=970, nodes=12, slope_valid=4028 [可建 1786 / 超坡 2242], terrain_hits=3623, y=[460.0, 582.0]`），实拍并人工查图通过全部 4 张验收图（`D:\hemifuture\Voxim-city-planner\Captures\CityPlan\P1\01..04_*.png`）。
+- **尚未开始**：P2 沙盘交互编辑 + Prefab 参考笼回填 + 客户端离线调用 Linux 作者 CLI 闭环、P3 批量填装与临时脚本退役、P4 出口 B 线上协同施工。
+
 
