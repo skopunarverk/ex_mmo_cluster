@@ -334,4 +334,19 @@ GeoAnchor {
     - After（同一机位关闭蓝图叠层）：`03_after_built_town_birdseye_ui.png`、`04_after_built_town_birdseye_clean.png`、`05_after_built_town_street_170cm.png`（实建落盘后 `y=[421,462]`，坡度可建率跃升至 `27.0%`，三级石台地、广场喷泉、清溪镇主堂、商肆工坊、六座角楼/卫楼与东郊风车与规划蓝图逐建筑严格吻合）。
 - **尚未开始**：客户端视口内鼠标交互式拖放编辑（台地/道路/城墙/白模落位与撤销）、Prefab 编辑器参考笼与 `0x71` 发布回执回填、客户端内嵌触发 Linux 作者 CLI、P3 批量填装与脚本退役、P4 出口 B 线上协同施工。
 
+### 2026-12-10 · 切片 P2（阶段二 · 第一步）城市天际线式视口交互编辑、吸附条、撤销重做与规范 JSON 落盘（已实现、已实跑、已跨仓复核与视觉验收）
+
+- **参考成熟城市建造 UX 依据**：采用 *Cities: Skylines II*（Paradox 官方文档/Wiki）验证的「上帝相机 + 吸附条（节点磁吸 > 90° 正交锁 > 宏格吸附 + 坡度/等高线开关）+ 幽灵预览 + 连续折线绘路 + 右键吸取台地高程 + `B` 推土机拆除 + `Ctrl+Z/Y` 撤销栈」范式，同时结合 Voxim 正交体素与服务端权威铁律主动砍掉自由贝塞尔曲线与客户端直接篡改真实地形。
+- **核心改动（`D:\hemifuture\Voxim-city-planner`，分支 `feat/city-planner-p1`）**：
+  - `Source/Voxim/CityPlan/VoximCityPlanData.{h,cpp}`：新增 `SerializeCityPlanJson` / `SaveCityPlanToFile`（保留 `plinth_policy` 与全量 v1 字段）、`SnapCursorXZ`（节点磁吸 > 90° 正交 > 宏格）、`ComputeRoadAlignedOrientation4`（临街自动朝向）、`HitTestPlanXZ`、`FCityPlanEditHistory`（64 层不可变快照撤销/重做栈）及 7 个纯编辑函数（白模增/移/旋 90°、道路跨渠自动成桥与 `bridgehead`、城墙穿路自动开城门洞与 `gate`、矩形护坡台地、推土机拆除与孤立节点清理）；
+  - `Source/Voxim/CityPlan/VoximCityPlanSandboxActor.{h,cpp}`：通过 `AVoximPlayerController::AcquireInputLock("CityPlan")` 正交接管输入，实现天际线式 `WASD`/`Q`/`E`/右中键轨道旋转/滚轮缩放、`Tab` 切三态视角、鼠标地面体素射线拾取、半透翠绿/朱红实时幽灵预览、连续折线绘路绘墙、右键吸取高程、`R` 旋转 90°、`PgUp/Dn` 调目标高程、`Ctrl+Z/Y/S` 及全套编辑提交；
+  - `Source/Voxim/CityPlan/VoximCityPlanWidget.{h,cpp}`：顶栏新增 `撤销/重做/保存草稿` 按钮，左栏新增 `B · 推土机拆除`，底栏新增可点击天际线式吸附条（`[G] 网格`、`[O] 90°正交`、`[N] 节点磁吸`、`[H] 坡度热图`、目标高程与朝向读数）及 `IsCursorOverInteractivePanel()` 防鼠标穿透；
+  - `Source/Voxim/VoximPlayerController.cpp`：新增 8 行 `CityPlan->HandleInputKey` 正交输入转发，并在 `PlayerTick` 自动恢复 UI 判据中排除 `!HasInputLock("CityPlan")`（修复光标开启后常规 HUD/加载层误复现）；
+  - `Source/VoximTestOnly/VoxelRender/VoxelPrefabApiServer.cpp`：新增 `POST /cityplan/edit` 自动化验收入口；
+  - `Source/VoximTestOnly/Tests/VoximCityPlanTests.cpp`：新增 `Voxim.CityPlan.SnapAndHitTest` 与 `Voxim.CityPlan.InteractiveEditAndRoundTrip`。
+- **验证证据**：
+  - **构建与单测**：`build.ps1` 零警告通过；`python Docs/R5/tools/run_tests.py filter=Voxim.CityPlan.` **5/5 通过**（`failed=0, missing=0, unexpected=0, rc=0`）。
+  - **Real-RHI 实跑与跨仓真值校验**：隔离活世界上完成幽灵预览、新增 `东苑藏书阁` 并旋转 90°、新增跨渠桥梁（自动 `bridge + bridgehead`）、新增外城墙（自动开城门）、新增台地、Undo/Redo 与落盘 `qingxi_town_edited.cityplan.json`，落盘文件直接通过 WSL Elixir `MmoContracts.CityPlan.from_json/1` 严格校验（`ELIXIR_CONTRACT_OK plan=qingxi_town_p2_demo massings=20 roads=5 walls=2 earthworks=5`）；两张实拍图（`Captures/CityPlan/P2_Stage2/01..02_*.png`）人工查图通过，`CityPlanP2Stage2.log` 零 `LogVoxim: Error`。
+- **尚未开始**：P2 阶段二第二步（双击白模带参考笼进入 `WBP_PrefabEditor` 与 `0x71` 发布回执自动回填 + 规划台内嵌调用 Linux 作者 CLI 一键校验/编译）、P3 批量填装与临时脚本退役、P4 出口 B 线上协同施工。
+
 
