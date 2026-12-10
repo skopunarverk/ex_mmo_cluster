@@ -91,6 +91,7 @@ RUN groupadd --system --gid 1000 voxim \
 # (COPY --chown only changes the copied files).
 WORKDIR /app
 COPY --from=builder --chown=voxim:voxim /build/ex_mmo_cluster/_build/prod/rel/voxim_server ./
+RUN chmod +x /app/bin/server /app/bin/voxim_server
 USER voxim
 
 # Distribution is required: Scene peer nodes connect back to this node. Secrets
