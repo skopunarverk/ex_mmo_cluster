@@ -319,4 +319,19 @@ GeoAnchor {
   - **Real-RHI 真实地形实跑与逐图视觉验收**：连接本地 WSL 真实地形服务端启动 `/Game/Playtest/Maps/L_Qinglan`（1440×900，零 `LogVoxim: Error`），加载 Sekai Seed 42 真实首都「奥尔图托尔」`CityPlan` v1（`massings=2198, roads=324, bridges=22, walls=357, gates=3, districts=970, nodes=12, slope_valid=4028 [可建 1786 / 超坡 2242], terrain_hits=3623, y=[460.0, 582.0]`），实拍并人工查图通过全部 4 张验收图（`D:\hemifuture\Voxim-city-planner\Captures\CityPlan\P1\01..04_*.png`）。
 - **尚未开始**：P2 沙盘交互编辑 + Prefab 参考笼回填 + 客户端离线调用 Linux 作者 CLI 闭环、P3 批量填装与临时脚本退役、P4 出口 B 线上协同施工。
 
+### 2026-12-10 · 切片 P2（阶段一）原生规划台 HUD + 半透蓝图叠层 + 出口 A 真实落盘 Before ↔ After 视觉闭环（已实现、已实跑、已视觉验收）
+
+- **客户端新增与升级（`D:\hemifuture\Voxim-city-planner`，分支 `feat/city-planner-p1`）**：
+  - `Source/Voxim/CityPlan/VoximCityPlanWidget.{h,cpp}`：纯 C++ Slate/UMG「素石 · 玉衡」原生城市规划台 HUD（顶栏总规名/高程/三态相机切换/出口 A 状态胶囊、左栏 6 类规划工具、右栏图层开关+实时场址统计与可建率+选中体块 `VXPD` 检视器、底栏横幅与指北标），复用正式中文体 `F_HudTitle` / `F_HudBody`；
+  - `Source/Voxim/CityPlan/VoximCityPlanSandboxActor.{h,cpp}`：升级为 `/Game/Voxel/Materials/M_ActionAreaPreview.M_ActionAreaPreview` 半透全息建筑蓝图 + 12 棱鎏金线框 + 选中体块高亮框 + 台地边框/河渠水体，并与 HUD 双向同步；
+  - `Source/VoximTestOnly/VoxelRender/VoxelPrefabApiServer.cpp`：新增 `POST /cityplan/ui` 与 `/capture` 的 `show_ui` 选项，支持自动化验收含 UI 的完整规划工作台。
+- **真实端到端「清溪古镇」出口 A 落盘闭环（隔离环境，零污染主干与原库）**：
+  - 在绿林山谷场址（`X ∈ [-64..64], Y ∈ [404..472], Z ∈ [-640..-512]`）构造 `qingxi_town.cityplan.json`（3 级台地 + 10 m 水渠 + 十字干道与独立跨渠石桥 + 双门洞围合城墙 + 4 坊区 + 19 白模 + 25 处真实 Ortutol `VXPD` 建筑/园林树阵）；
+  - 经服务端真实 `VoxelRegion.CityPlan.Author` 编译产出 `qingxi_town.vxpl`（473,794 B，零冲突、`skipped_optional=[]`）；
+  - 经 `World.parcel_install(VoxelRegion.World, "qingxi_town_rev1", parcel, {0, 0, 0})` 落盘至隔离活世界（回执 `seq=2347, cells=1,114,112, instances=214, attachments=34, liquid_cells=36`），并经冷重启隔离服验证持久化与零热追赶积压；
+  - **Real-RHI 逐图视觉验收（5/5 通过，零 `LogVoxim: Error` / `Warning`）**：
+    - Before（规划蓝图 + 规划台 UI）：`01_before_planner_birdseye_ui.png`、`02_before_planner_ortho_ui.png`（原自然山谷 `y=[419,458]`，坡度可建率 `8.7%`）；
+    - After（同一机位关闭蓝图叠层）：`03_after_built_town_birdseye_ui.png`、`04_after_built_town_birdseye_clean.png`、`05_after_built_town_street_170cm.png`（实建落盘后 `y=[421,462]`，坡度可建率跃升至 `27.0%`，三级石台地、广场喷泉、清溪镇主堂、商肆工坊、六座角楼/卫楼与东郊风车与规划蓝图逐建筑严格吻合）。
+- **尚未开始**：客户端视口内鼠标交互式拖放编辑（台地/道路/城墙/白模落位与撤销）、Prefab 编辑器参考笼与 `0x71` 发布回执回填、客户端内嵌触发 Linux 作者 CLI、P3 批量填装与脚本退役、P4 出口 B 线上协同施工。
+
 
