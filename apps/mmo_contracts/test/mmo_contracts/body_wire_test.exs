@@ -51,29 +51,29 @@ defmodule MmoContracts.BodyWireTest do
     protein_g: 42.5
   }
 
-  test "Hello 60 rejects older wire versions" do
-    assert Session.Codec.protocol_version() == 63
+  test "Hello 64 rejects older wire versions" do
+    assert Session.Codec.protocol_version() == 64
 
     {:ok, packet} =
       Session.Codec.encode(%Session.Hello{
-        protocol_version: 63,
+        protocol_version: 64,
         kernel_id: <<1::256>>,
         profile_id: <<2::256>>
       })
 
-    <<prefix::binary-size(9), 63::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 64::16, tail::binary>> = IO.iodata_to_binary(packet)
 
-    for old <- [31, 32, 34, 35, 36, 37, 38, 42, 43, 44, 45, 48, 49, 54, 55, 56, 57, 58] do
+    for old <- [31, 32, 34, 35, 36, 37, 38, 42, 43, 44, 45, 48, 49, 54, 55, 56, 57, 58, 61] do
       assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<old::16>> <> tail)
     end
   end
 
-  # 身体闭环 H2（Hello 31）/ 动量切片 2（Hello 51）：复活瞬移 Voxel.Relocate（M1 Voxel 领域 3、kind 6，大端）。体 84 字节 = 0x54：
-  # identity (1, 2, 3) 24 + apply_tick 45 (0x2D) 8 + 状态 51 + flags 1（0x01 清待应用冲量）。
+  # 身体闭环 H2（Hello 31）/ 动量切片 2（Hello 51）/ 蹬墙翻越（Hello 62）：复活瞬移 Voxel.Relocate（M1 Voxel 领域 3、kind 6，大端）。
+  # 体 111 字节 = 0x6F：identity (1, 2, 3) 24 + apply_tick 45 (0x2D) 8 + 状态 78 + flags 1（0x01 清待应用冲量）。
   test "Relocate 冻结样本：编码逐字节相等、解码还原并拒绝非法 flags" do
     sample =
       Base.decode16!(
-        "FF0001030600000054" <>
+        "FF000103060000006F" <>
           "0000000000000001" <>
           "0000000000000002" <>
           "0000000000000003" <>
@@ -81,7 +81,16 @@ defmodule MmoContracts.BodyWireTest do
           "4044000000000000" <>
           "407F480000000000" <>
           "4044000000000000" <>
-          "0000000000000000" <> "0000000000000000" <> "0000000000000000" <> "01" <> "4000" <> "01"
+          "0000000000000000" <>
+          "0000000000000000" <>
+          "0000000000000000" <>
+          "01" <>
+          "4000" <>
+          "000000" <>
+          "0000000000000000" <>
+          "0000000000000000" <>
+          "0000000000000000" <>
+          "01"
       )
 
     value = %MmoContracts.Voxel.Relocate{

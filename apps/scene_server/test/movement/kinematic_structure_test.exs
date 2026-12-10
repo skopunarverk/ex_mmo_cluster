@@ -577,7 +577,7 @@ defmodule SceneServer.Movement.KinematicStructureTest do
     assert_in_delta Physics.kinematic_dv_bound(stream_imp.world), bound_v2, 1.0e-9
 
     # query_bounds/4 按 kinematic_dv_bound 扩展保守查询域。
-    s = {{0.0, 2.0, 0.0}, {0.0, 0.0, 0.0}, 1}
+    s = {{0.0, 2.0, 0.0}, {0.0, 0.0, 0.0}, 1, 0, 0, 0, {0.0, 0.0, 0.0}}
     {{x0_min, _, _}, {x0_max, _, _}} = Physics.query_bounds(@profile_tuple, s, 0.0, 0.0)
     {{xk_min, _, _}, {xk_max, _, _}} = Physics.query_bounds(@profile_tuple, s, 0.0, 30.0)
     assert xk_min < x0_min and xk_max > x0_max

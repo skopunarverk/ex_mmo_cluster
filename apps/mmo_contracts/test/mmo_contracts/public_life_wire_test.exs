@@ -4,9 +4,9 @@ defmodule MmoContracts.PublicLifeWireTest do
   @moduletag :t0
   alias MmoContracts.Movement
 
-  # 体长：identity 24 + tick 8 + count 2 + record 92 = 126；state 固定 51 字节全零。
-  @packet <<255, 0, 1, 2, 3, 126::32, 1::64, 2::64, 3::64, 10::64, 1::16, 7::64, 4::64, 5::64,
-            6::64, 0::408, 9::64, 2>>
+  # 体长：identity 24 + tick 8 + count 2 + record 119 = 153；Hello 62 state 固定 78 字节（624 位）全零。
+  @packet <<255, 0, 1, 2, 3, 153::32, 1::64, 2::64, 3::64, 10::64, 1::16, 7::64, 4::64, 5::64,
+            6::64, 0::624, 9::64, 2>>
 
   test "手写死亡快照具有完整生命代次并原字节重编码" do
     assert {:ok, %Movement.Snapshot{records: [record]} = message} = Movement.Codec.decode(@packet)

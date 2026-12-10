@@ -503,18 +503,25 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
     profile = for(<<v::float-64 <- bytes>>, do: v) |> List.to_tuple()
 
     expected =
-      Enum.reduce(1..25, {anchor.position, anchor.velocity, anchor.grounded}, fn seq, state ->
-        world = if seq >= 13, do: edited, else: world
-        {x, z} = {0.0, 0.0}
+      Enum.reduce(
+        1..25,
+        {anchor.position, anchor.velocity, anchor.grounded, anchor.wall_kick_used,
+         anchor.mantle_phase, anchor.mantle_ticks_left, anchor.mantle_target},
+        fn seq, state ->
+          world = if seq >= 13, do: edited, else: world
+          {x, z} = {0.0, 0.0}
 
-        [{20, next, _, _}] =
-          native.step_characters(world, profile, [{20, state, {x, z, 0}, 1.0, 1.0, []}])
+          [{20, next, _, _}] =
+            native.step_characters(world, profile, [{20, state, {x, z, 0}, 1.0, 1.0, []}])
 
-        next
-      end)
+          next
+        end
+      )
 
     actual = hd(recovered.characters).state
-    assert {actual.position, actual.velocity, actual.grounded} == expected
+
+    assert {actual.position, actual.velocity, actual.grounded, actual.wall_kick_used,
+            actual.mantle_phase, actual.mantle_ticks_left, actual.mantle_target} == expected
 
     for frames <- Enum.chunk_every(commands, 6) do
       Player.input(player(ctx.scene, identity()), identity(), %Movement.InputBatch{
@@ -969,7 +976,12 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
       velocity =
         if mode == :query, do: put_elem({0.0, 0.0, 0.0}, axis, 2000.0), else: {0.0, 0.0, 0.0}
 
-      Application.put_env(:scene_server, :s1_native_candidate, {position, velocity, 0})
+      Application.put_env(
+        :scene_server,
+        :s1_native_candidate,
+        {position, velocity, 0, 0, 0, 0, {0.0, 0.0, 0.0}}
+      )
+
       advance(%{ctx | scene: scene}, 2)
       assert_receive {:native_stepped, [20]}
       Application.delete_env(:scene_server, :s1_native_candidate)
@@ -1314,8 +1326,13 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
     operations = &SceneServer.Movement.CollisionUpdates.operations/1
     base = native.set_chunks(native.new_world(), operations.(snapshot().chunks))
     edited = native.set_chunks(base, operations.([raised]))
-    {:ok, {before_position, _, _}} = native.find_spawn(base, profile, {40.0, 558.0, 40.0}, 464.0)
-    {:ok, {after_position, _, _}} = native.find_spawn(edited, profile, {40.0, 558.0, 40.0}, 464.0)
+
+    {:ok, {before_position, _, _, _, _, _, _}} =
+      native.find_spawn(base, profile, {40.0, 558.0, 40.0}, 464.0)
+
+    {:ok, {after_position, _, _, _, _, _, _}} =
+      native.find_spawn(edited, profile, {40.0, 558.0, 40.0}, 464.0)
+
     assert elem(after_position, 1) - elem(before_position, 1) == 1.0
     assert start.state.position == after_position
 
@@ -1550,7 +1567,7 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
     assert length(snapshot.regions) == 8 and length(snapshot.chunks) == 512
 
     # 当前自然资源 kernel 的完整 body 金样（含 cells、CSR、面贴图）；旧 S1 快照保留给历史 FileStore 测试。
-    # 这些几何 body 金样继续保留；当前 kernel 源码身份为 2be89007…e278a
+    # 这些几何 body 金样继续保留；当前 kernel 源码身份为 eb726b12…6ce07
     # （native/voxim_worldgen 六个源文件的 SHA256，见其 build.rs），新世界 content_version 由该身份与
     # manifest 八项生成参数按 MD5-64 v3 决定（generated_store.ex 文档），不沿用旧源码的 header 身份。
     # 期望值由独立 Python（hashlib/struct）按上述两处规格重算，不调用本实现；kernel 源码一变，此值必须随之更换。
@@ -1571,7 +1588,7 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
       assert Base.encode16(:crypto.hash(:sha256, body), case: :lower) ==
                Map.fetch!(expected, coord)
 
-      assert header.content_version == 0x3B7FB6F35A422623
+      assert header.content_version == 0x4E3884197A1EB247
       assert header.seq == 0
     end
 

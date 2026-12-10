@@ -500,7 +500,7 @@ defmodule SceneServer.Movement.VoximInstrumentationTest do
       for {arguments, result} <- steps, {10, _, {_, _, 1}, _, _, _, _} <- arguments, do: result
 
     assert length(jumps) == 1
-    assert [{10, {_, {_, jump_speed, _}, 0}, _, _}] = hd(jumps)
+    assert [{10, {_, {_, jump_speed, _}, 0, _, _, _, _}, _, _}] = hd(jumps)
     assert jump_speed > 0.0
 
     IO.puts(

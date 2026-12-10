@@ -25,7 +25,9 @@ defmodule MmoContracts.Session.Codec do
   #           16 m 对齐三维锚点、next_move_at_us 与 flags，客户端零重建平移浮空岛渲染根并自动初始化外部域）。
   # Hello 63：0x87 上行传送信标出发允许 `from == ""` 表示从大地图任意位置无源信标出发，
   #           由服务端按玩家当前位置到目的信标核心计算读条时长；目的信标仍须非空、完好且已调谐（公共信标除外）。
-  @protocol_version 63
+  # Hello 64：水陆通用单次蹬墙跳 + 摸沿翻越——Session.State 扩展 wall_kick_used / mantle_phase / mantle_ticks_left / mantle_target
+  #           （51 B → 78 B）；Movement.InputFrame.action_flags 开放 bit 2 = ACTION_JUMP_HOLD (4)（@valid_action_mask = 7）。
+  @protocol_version 64
   @max_weather_frame_span_us 86_400_000_000
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()

@@ -256,12 +256,15 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
     profile = for(<<v::float-64 <- bytes>>, do: v) |> List.to_tuple()
     {x, z} = Movement.Codec.axes(frame(0, axis_x))
 
-    [{20, next, _, _}] =
+    [{20, {pos, vel, grounded, _, _, _, _}, _, _}] =
       native.step_characters(world, profile, [
-        {20, {spawned.position, spawned.velocity, spawned.grounded}, {x, z, 0}, 1.0, 1.0, []}
+        {20,
+         {spawned.position, spawned.velocity, spawned.grounded, spawned.wall_kick_used,
+          spawned.mantle_phase, spawned.mantle_ticks_left, spawned.mantle_target}, {x, z, 0}, 1.0,
+         1.0, []}
       ])
 
-    next
+    {pos, vel, grounded}
   end
 
   defp revived(p) do

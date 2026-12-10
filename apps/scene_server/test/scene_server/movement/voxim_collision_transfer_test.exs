@@ -267,7 +267,7 @@ defmodule SceneServer.Movement.VoximCollisionTransferTest do
 
   defp spawn_y(updates, tick) do
     {world, _} = CollisionUpdates.at_tick(updates, tick)
-    {:ok, {{_, y, _}, _, _}} = P1.find_spawn(world, profile(), {0.5, 8.0, 0.5}, -4.0)
+    {:ok, {{_, y, _}, _, _, _, _, _, _}} = P1.find_spawn(world, profile(), {0.5, 8.0, 0.5}, -4.0)
     y
   end
 

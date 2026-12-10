@@ -4,7 +4,8 @@ defmodule MmoContracts.Movement.Codec do
 
   @action_jump 1
   @action_brace 2
-  @valid_action_mask 3
+  @action_jump_hold 4
+  @valid_action_mask 7
 
   @frame [input_seq: :seq, axis_x: :axis, axis_z: :axis, yaw: :u16, action_flags: :u8]
   @record [
@@ -75,10 +76,15 @@ defmodule MmoContracts.Movement.Codec do
   @doc "action_flags 位常量：蓄势缓冲（bit 1）。"
   def action_brace, do: @action_brace
 
-  @doc "限制输入幅度，不二次乘速度；前摇不能起跳，保留 brace 位。"
+  @doc "action_flags 位常量：跳跃按住持续态（bit 2，水中踩水上浮与贴墙摸沿翻越）。"
+  def action_jump_hold, do: @action_jump_hold
+
+  @doc "限制输入幅度，不二次乘速度；前摇不能起跳、蹬墙或翻越，保留 brace 位。"
   def constrain({x, z, flags}, limit) do
     scale = max(1.0, :math.sqrt(x * x + z * z) / limit)
-    {x / scale, z / scale, if(limit < 1.0, do: band(flags, bnot(@action_jump)), else: flags)}
+
+    {x / scale, z / scale,
+     if(limit < 1.0, do: band(flags, bnot(bor(@action_jump, @action_jump_hold))), else: flags)}
   end
 
   defp accept_m1(%Movement.InputBatch{frames: frames}) do

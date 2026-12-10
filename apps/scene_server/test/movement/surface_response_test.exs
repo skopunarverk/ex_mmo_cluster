@@ -445,7 +445,7 @@ defmodule SceneServer.Movement.SurfaceResponseTest do
     {w_rev1, 1} = CollisionUpdates.at_tick(u2, 5)
     {w_rev2, 2} = CollisionUpdates.at_tick(u2, 10)
 
-    stand = {{8.0, 1.91, 8.0}, {0.0, 0.0, 0.0}, 1}
+    stand = {{8.0, 1.91, 8.0}, {0.0, 0.0, 0.0}, 1, 0, 0, 0, {0.0, 0.0, 0.0}}
 
     [{1, _, _, energy_rev1}] =
       Physics.step_characters(w_rev1, @profile_tuple, [{1, stand, {0.0, 0.0, 0}, 1.0, 1.0, []}])
@@ -458,12 +458,12 @@ defmodule SceneServer.Movement.SurfaceResponseTest do
     assert elem(energy_rev2, 9) == 2
 
     # 同一 120 N·s 水平冲量在 rev 1（石）被抓地吸收，在 rev 2（冰）产生明显滑移速度。
-    [{1, {_, {vx_rev1, _, _}, _}, _, _}] =
+    [{1, {_, {vx_rev1, _, _}, _, _, _, _, _}, _, _}] =
       Physics.step_characters(w_rev1, @profile_tuple, [
         {1, stand, {0.0, 0.0, 0}, 1.0, 1.0, [{{120.0, 0.0, 0.0}, 0}]}
       ])
 
-    [{1, {_, {vx_rev2, _, _}, _}, _, _}] =
+    [{1, {_, {vx_rev2, _, _}, _, _, _, _, _}, _, _}] =
       Physics.step_characters(w_rev2, @profile_tuple, [
         {1, stand, {0.0, 0.0, 0}, 1.0, 1.0, [{{120.0, 0.0, 0.0}, 0}]}
       ])

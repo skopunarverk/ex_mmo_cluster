@@ -444,7 +444,9 @@ defmodule SceneServer.Movement.VoximPlayerTest do
     expected =
       Enum.reduce(
         commands,
-        {anchor.state.position, anchor.state.velocity, anchor.state.grounded},
+        {anchor.state.position, anchor.state.velocity, anchor.state.grounded,
+         anchor.state.wall_kick_used, anchor.state.mantle_phase, anchor.state.mantle_ticks_left,
+         anchor.state.mantle_target},
         fn f, state ->
           world = if f.input_seq < 13, do: old_world, else: edited
           {x, z} = Movement.Codec.axes(f)
@@ -458,7 +460,9 @@ defmodule SceneServer.Movement.VoximPlayerTest do
         end
       )
 
-    assert {recovered.state.position, recovered.state.velocity, recovered.state.grounded} ==
+    assert {recovered.state.position, recovered.state.velocity, recovered.state.grounded,
+            recovered.state.wall_kick_used, recovered.state.mantle_phase,
+            recovered.state.mantle_ticks_left, recovered.state.mantle_target} ==
              expected
 
     for frames <- Enum.chunk_every(commands, 6),

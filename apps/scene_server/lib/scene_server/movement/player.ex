@@ -718,25 +718,22 @@ defmodule SceneServer.Movement.Player do
 
       true ->
         case find_spawn(state, probe) do
-          {:ok, {position, velocity, grounded}} ->
+          {:ok, native_state} ->
+            spawned = from_pod(native_state, state.state.yaw)
+
             Logger.info(
-              "voxim_gm_teleport entity=#{state.id} probe=#{inspect(probe)} from=#{inspect(state.state.position)} to=#{inspect(position)}"
+              "voxim_gm_teleport entity=#{state.id} probe=#{inspect(probe)} from=#{inspect(state.state.position)} to=#{inspect(spawned.position)}"
             )
 
             next_state =
               %{
                 state
-                | state: %{
-                    state.state
-                    | position: position,
-                      velocity: velocity,
-                      grounded: grounded
-                  },
+                | state: spawned,
                   embedded: false
               }
               |> maybe_notify_embedded(state.embedded, :gm_teleport)
 
-            {:reply, {:ok, position}, next_state}
+            {:reply, {:ok, spawned.position}, next_state}
 
           :outside ->
             {:reply, {:error, :outside_collision_window}, state}
@@ -3035,7 +3032,7 @@ defmodule SceneServer.Movement.Player do
                 state.updates.native.recover_geometry(world, profile, pod(state.state), travel)
 
               if status == :recovered do
-                {new_pos, _v, new_grounded} = recovered_pod
+                {new_pos, _v, new_grounded, _, _, _, _} = recovered_pod
 
                 character_event(state, state, :movement_geometry_recovered, %{
                   simulation_tick: tick,
@@ -3049,7 +3046,8 @@ defmodule SceneServer.Movement.Player do
               {status, recovered_pod, true, status == :recovered}
             else
               if prev_embedded do
-                {:embedded, {state.state.position, {0.0, 0.0, 0.0}, 0}, false, false}
+                {:embedded, {state.state.position, {0.0, 0.0, 0.0}, 0, 0, 0, 0, {0.0, 0.0, 0.0}},
+                 false, false}
               else
                 {:clear, pod(state.state), false, false}
               end
@@ -3058,7 +3056,7 @@ defmodule SceneServer.Movement.Player do
           {us, result, contacts, energy, constrained, next_embedded} =
             if recovery_status == :embedded do
               # 显式 Embedded：冻结普通步进并清零速度，消灭假重力与撞击累积；保留输入 ACK、yaw 更新与碰撞推进。
-              frozen = {state.state.position, {0.0, 0.0, 0.0}, 0}
+              frozen = {state.state.position, {0.0, 0.0, 0.0}, 0, 0, 0, 0, {0.0, 0.0, 0.0}}
 
               {0, frozen, [], {{0.0, 0.0, 0.0}, 0.0, 0.0, 0.0, 0, 0, 0, 0.0, 0.0, 0}, frozen,
                true}
@@ -3151,7 +3149,7 @@ defmodule SceneServer.Movement.Player do
     {v_pre, _impulse_dk, _fric_j, safety_cap_removed_j, _dropped, _support_seq, _support_n,
      _support_work_j, water_immersion, _foot_surface_class} = energy
 
-    {_pos, v_post, _grounded} = result
+    {_pos, v_post, _grounded, _, _, _, _} = result
     pt = state.config.profile_tuple
     mass_kg = elem(pt, 15)
 
@@ -3816,7 +3814,7 @@ defmodule SceneServer.Movement.Player do
   end
 
   defp try_spawn_probe(state, probe, floor, domain) do
-    start = from_pod({probe, {0.0, 0.0, 0.0}, 0}, 0)
+    start = from_pod({probe, {0.0, 0.0, 0.0}, 0, 0, 0, 0, {0.0, 0.0, 0.0}}, 0)
     finish = %{start | position: put_elem(probe, 1, floor)}
 
     if query_allowed?(state, start, domain) and query_allowed?(state, finish, domain) do
@@ -4161,8 +4159,24 @@ defmodule SceneServer.Movement.Player do
     macro_snapshot.t0_us + max(0, Clock.monotonic(state) - recv_mono)
   end
 
-  defp pod(state), do: {state.position, state.velocity, state.grounded}
+  defp pod(state),
+    do:
+      {state.position, state.velocity, state.grounded, state.wall_kick_used, state.mantle_phase,
+       state.mantle_ticks_left, state.mantle_target}
 
-  defp from_pod({position, velocity, grounded}, yaw),
-    do: %Session.State{position: position, velocity: velocity, grounded: grounded, yaw: yaw}
+  defp from_pod(
+         {position, velocity, grounded, wall_kick_used, mantle_phase, mantle_ticks_left,
+          mantle_target},
+         yaw
+       ),
+       do: %Session.State{
+         position: position,
+         velocity: velocity,
+         grounded: grounded,
+         yaw: yaw,
+         wall_kick_used: wall_kick_used,
+         mantle_phase: mantle_phase,
+         mantle_ticks_left: mantle_ticks_left,
+         mantle_target: mantle_target
+       }
 end

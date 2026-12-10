@@ -71,7 +71,7 @@ defmodule SceneServer.Movement.VoximImmutableNativeTest do
     for task <- readers, do: send(task.pid, :go)
     next = Native.set_chunks(world, [{:remove, {0, 0, 0}}])
     assert Enum.map(readers, &Task.await/1) == baseline
-    assert {{_, y, _}, _, 0} = replay.(next, 0)
+    assert {{_, y, _}, _, 0, _, _, _, _} = replay.(next, 0)
     assert y < -10.0
     assert Native.find_spawn(world, p, {0.5, 8.0, 0.5}, -20.0) == {:ok, start}
   end

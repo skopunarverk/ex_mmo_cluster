@@ -6,7 +6,17 @@ defmodule MmoContracts.Session.Wire do
   @profile_fields ~w(radius half_height speed acceleration braking air_braking friction braking_friction_factor air_control gravity jump_speed step_height snap_distance skin slope_radians mass_kg ground_slide_friction air_drag_coeff max_speed_mps)a
   @profile Enum.map(@profile_fields, &{&1, :profile_f64}) ++ [fixed_hz: {:constant, :u16, 60}]
   @identity [session_epoch: :u64, scene_id: :u64, scene_epoch: :u64]
-  @state [position: :vec3, velocity: :vec3, grounded: :bool, yaw: :u16]
+  @state [
+    position: :vec3,
+    velocity: :vec3,
+    grounded: :bool,
+    yaw: :u16,
+    wall_kick_used: :bool,
+    mantle_phase: :u8,
+    mantle_ticks_left: :u8,
+    mantle_target: :vec3
+  ]
+  @mantle_max_ticks 30
   @u32_max 0xFFFF_FFFF
   @u64_max 0xFFFF_FFFF_FFFF_FFFF
   @max_linear_vel_mps 60.0
@@ -203,7 +213,13 @@ defmodule MmoContracts.Session.Wire do
 
   defp read({:struct, module, fields}, bytes), do: read_fields(fields, bytes, module)
   defp read(:identity, bytes), do: read_fields(@identity, bytes, Session.Identity)
-  defp read(:state, bytes), do: read_fields(@state, bytes, Session.State)
+
+  defp read(:state, bytes) do
+    {state, rest} = read_fields(@state, bytes, Session.State)
+    valid_state!(state)
+    {state, rest}
+  end
+
   defp read(:profile, bytes), do: read_fields(@profile, bytes, Session.Profile)
 
   defp read(:region, bytes) do
@@ -368,6 +384,24 @@ defmodule MmoContracts.Session.Wire do
        t0_us: t0_us,
        t1_us: t1_us
      }), rest}
+  end
+
+  defp valid_state!(%Session.State{
+         wall_kick_used: wall_kick_used,
+         mantle_phase: phase,
+         mantle_ticks_left: ticks,
+         mantle_target: target
+       }) do
+    true = wall_kick_used in [0, 1]
+
+    true =
+      case phase do
+        0 -> ticks == 0 and target == {0.0, 0.0, 0.0}
+        p when p in 1..2 -> ticks in 1..@mantle_max_ticks
+        _ -> false
+      end
+
+    :ok
   end
 
   defp valid_solid_id?(seq, n),

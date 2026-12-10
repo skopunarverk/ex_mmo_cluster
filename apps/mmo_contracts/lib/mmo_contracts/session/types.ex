@@ -11,9 +11,15 @@ defmodule MmoContracts.Session.Identity do
 end
 
 defmodule MmoContracts.Session.State do
-  @moduledoc "M1 State 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。"
+  @moduledoc "M1 State 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2；Hello 62 扩展单次蹬墙与摸沿翻越状态。"
   @enforce_keys [:position, :velocity, :grounded, :yaw]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++
+              [
+                wall_kick_used: 0,
+                mantle_phase: 0,
+                mantle_ticks_left: 0,
+                mantle_target: {0.0, 0.0, 0.0}
+              ]
 end
 
 defmodule MmoContracts.Session.Profile do

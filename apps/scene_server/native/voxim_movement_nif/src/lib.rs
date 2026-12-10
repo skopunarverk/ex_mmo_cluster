@@ -3,7 +3,7 @@ use rustler::{Atom, Binary, Encoder, Env, Error, NifResult, ResourceArc, Term};
 use voxim_movement::{
     movement::{
         ContactFact, ImpulseInput, Input, Profile, RecoveryStatus, State, StepOutput,
-        MOTION_LINEAR, MOTION_REVOLUTE,
+        MANTLE_MAX_TICKS, MOTION_LINEAR, MOTION_REVOLUTE,
     },
     online::{self, ChunkCoord, KinematicSpec, Vec3, World},
 };
@@ -29,8 +29,8 @@ mod atoms {
 struct WorldResource(World);
 #[rustler::resource_impl]
 impl rustler::Resource for WorldResource {}
-type Triple = (f64,f64,f64);
-type StateTuple = (Triple,Triple,u32);
+type Triple = (f64, f64, f64);
+type StateTuple = (Triple, Triple, u32, u8, u8, u8, Triple);
 
 const MAX_LINEAR_SPEED_MPS: f64 = 60.0;
 const MAX_REVOLUTE_OMEGA_RAD_S: f64 = 20.0;
@@ -76,12 +76,53 @@ fn vector(t:Triple)->NifResult<Vec3> { Ok(Vec3{x:finite(t.0)?,y:finite(t.1)?,z:f
 fn positive_vector(t:Triple)->NifResult<Vec3> { Ok(Vec3{x:positive(t.0)?,y:positive(t.1)?,z:positive(t.2)?}) }
 fn structure_seq(seq:u64)->NifResult<u64> { if seq>=1 {Ok(seq)} else {Err(Error::BadArg)} }
 fn bit(x:u32)->NifResult<u32> { if x<=1 {Ok(x)} else {Err(Error::BadArg)} }
-fn action_flags(x:u32)->NifResult<u32> { if x<=3 {Ok(x)} else {Err(Error::BadArg)} }
-fn state(t:StateTuple)->NifResult<State> {
-    let p=vector(t.0)?; let v=vector(t.1)?;
-    Ok(State{position:[p.x,p.y,p.z],velocity:[v.x,v.y,v.z],grounded:bit(t.2)?})
+fn action_flags(x: u32) -> NifResult<u32> {
+    if x <= 7 {
+        Ok(x)
+    } else {
+        Err(Error::BadArg)
+    }
 }
-fn tuple(s:State)->StateTuple { ((s.position[0],s.position[1],s.position[2]),(s.velocity[0],s.velocity[1],s.velocity[2]),s.grounded) }
+fn state(t: StateTuple) -> NifResult<State> {
+    let p = vector(t.0)?;
+    let v = vector(t.1)?;
+    let grounded = bit(t.2)?;
+    let wall_kick_used = t.3;
+    let mantle_phase = t.4;
+    let mantle_ticks_left = t.5;
+    let target = vector(t.6)?;
+    if wall_kick_used > 1 || mantle_phase > 2 {
+        return Err(Error::BadArg);
+    }
+    if mantle_phase == 0 {
+        if mantle_ticks_left != 0 || target.x != 0.0 || target.y != 0.0 || target.z != 0.0 {
+            return Err(Error::BadArg);
+        }
+    } else if mantle_ticks_left == 0 || mantle_ticks_left > MANTLE_MAX_TICKS {
+        return Err(Error::BadArg);
+    }
+    Ok(State {
+        position: [p.x, p.y, p.z],
+        velocity: [v.x, v.y, v.z],
+        grounded,
+        wall_kick_used,
+        mantle_phase,
+        mantle_ticks_left,
+        _pad_motion: 0,
+        mantle_target: [target.x, target.y, target.z],
+    })
+}
+fn tuple(s: State) -> StateTuple {
+    (
+        (s.position[0], s.position[1], s.position[2]),
+        (s.velocity[0], s.velocity[1], s.velocity[2]),
+        s.grounded,
+        s.wall_kick_used,
+        s.mantle_phase,
+        s.mantle_ticks_left,
+        (s.mantle_target[0], s.mantle_target[1], s.mantle_target[2]),
+    )
+}
 fn contact_tuple(c:ContactFact)->ContactTuple {
     ContactTuple {
         point: (c.point[0],c.point[1],c.point[2]),
