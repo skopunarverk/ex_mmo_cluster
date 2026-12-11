@@ -63,6 +63,39 @@ defmodule VoxelRegion.CityPlan.Author do
     end
   end
 
+  @doc "在给定隔离作者 World 上一站式编译落地并导出 `VXPL` 文件，返回耗时与包体基线指标。"
+  @spec export_plan_to_vxpl_file(GenServer.server(), CityPlan.t(), String.t()) ::
+          {:ok, map()} | {:error, term()}
+  def export_plan_to_vxpl_file(author_world, %CityPlan{} = plan, out_path)
+      when is_binary(out_path) do
+    t0 = System.monotonic_time(:millisecond)
+
+    with {:ok, %{compiled: compiled, after_seq: after_seq}} <-
+           apply_to_author_world(author_world, plan),
+         t_exp0 = System.monotonic_time(:millisecond),
+         {:ok, vxpl_bytes} <- export_vxpl(author_world, plan.bounds_macro_xyz) do
+      now = System.monotonic_time(:millisecond)
+      File.mkdir_p!(Path.dirname(out_path))
+      File.write!(out_path, vxpl_bytes)
+
+      {:ok,
+       %{
+         status: "ok",
+         plan_id: plan.plan_id,
+         after_seq: after_seq,
+         out_path: out_path,
+         vxpl_bytes: byte_size(vxpl_bytes),
+         edits_count: length(compiled.edits),
+         prefabs_count: length(compiled.prefabs),
+         earthwork_summary: compiled.earthwork_summary,
+         skipped_optional: compiled.diagnostics.skipped_optional,
+         apply_ms: t_exp0 - t0,
+         export_ms: now - t_exp0,
+         total_ms: now - t0
+       }}
+    end
+  end
+
   @doc """
   将 `"VXPL"` 二进制经公共 `World.parcel_install/4` 安装到目标 World（整盒替换、按 `key` 幂等）。
 

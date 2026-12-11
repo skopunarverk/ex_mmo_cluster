@@ -367,4 +367,22 @@ GeoAnchor {
     - `CityPlanP2Step2.log` 零 `LogVoxim: Error` / `Warning`，隔离服正常关闭。
 - **尚未开始**：P3 批量填装与临时脚本退役、P4 出口 B 线上 `CityProject` 权威工单与玩家/NPC 协同施工闭环。
 
+### 2026-12-11 · 切片 P3 一次性批量填装辅助 + 完整作者 CLI 工具链 + 标杆城编译耗时基线（已实现、已实跑、P3 收口）
+
+- **新增与升级模块（`ex_mmo_cluster/apps/voxel_region/lib/voxel_region/city_plan/`）**：
+  - [`bulk_fill.ex`](../../../apps/voxel_region/lib/voxel_region/city_plan/bulk_fill.ex)（`VoxelRegion.CityPlan.BulkFill`）：纯确定性一次性批量填装辅助——按 `district.zone -> prefab_id` 显式映射为未绑定白模生成普通 `placements[]`（`:erlang.phash2({plan_id, massing.id}, len)` 稳定选型），严格复用 `Prefab.macro_footprint/3` 与 `Prefab.footprint/3` 以最低点坐落 `massing.bounds_macro_xyz` 底面；保留全部已有手工 `placements[]`，遇规则内未知定义显式返回 `{:error, {:unknown_prefab_in_rules, hex}}`，零运行时规则引擎；
+  - [`author.ex`](../../../apps/voxel_region/lib/voxel_region/city_plan/author.ex)：新增 `export_plan_to_vxpl_file/3` 直接产出标准 `.vxpl` 文件并返回 `edits_count`、`prefabs_count`、`vxpl_bytes`、`apply_ms`、`export_ms`、`total_ms` 基线指标；
+  - [`cli.ex`](../../../apps/voxel_region/lib/voxel_region/city_plan/cli.ex)：统一 Linux 作者 CLI 扩展 `bulk-fill`、`export-vxpl` 与 `export-override`（与既有 `validate`、`compile` 合并为完整作者工作流），并在 `compile` 输出 `compile_ms` / `total_ms` 实测耗时；
+  - [`README.md`](../../../apps/voxel_region/lib/voxel_region/city_plan/README.md)：同步子目录模块职责文档；
+  - [`city_plan_bulk_fill_test.exs`](../../../apps/voxel_region/test/city_plan_bulk_fill_test.exs)：新增单测覆盖确定性、手工保留、底面坐落、编译器零冲突、未知定义显式拒绝与 CLI `bulk-fill` / `compile` / `export-override` 端到端链路。
+- **验证证据与性能基线（WSL Linux · OTP 29.1.2 / Elixir 1.20.5）**：
+  - `mix compile --warnings-as-errors` 零警告、`mix format --check-formatted` 通过；
+  - `city_plan_compiler_test.exs` + `city_plan_bulk_fill_test.exs` + `city_plan_export_a_world_test.exs` **6/6 全部通过**（9.3 s）；
+  - **标杆城「清溪古镇」实测基线**（`128 × 68 × 128 m` 有界场址、25 栋真实 Ortutol `VXPD` 建筑、`46,013` 格土方/路墙编辑、零 3D 冲突、`skipped_optional: []`）：
+    - **`compile_ms = 341 ms`**（纯编译仅 0.34 s，含加载完整 Ortutol 目录 `total_ms = 4,647 ms`）；
+    - **`vxpl_bytes = 473,794 B`**（P2 真实 World `parcel_install/4` + 冷重启回归已证伪）；
+    - **证据驱动取舍（§8 P3）**：完整小城单次编译实测仅 341 ms，远低于作者交互阈值，当前不提前引入基于 XYZ 读写依赖的增量重编缓存复杂度。
+- **尚未开始**：P4 出口 B 线上 `WorldServer.CityProject` 权威批准修订/施工单元表、`VoxelRegion.World` 角色结算与同笔持久化完工回执、玩家与 `NpcServer` 共用同一施工入口闭环。
+
+
 
