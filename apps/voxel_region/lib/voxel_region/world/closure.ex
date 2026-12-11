@@ -45,6 +45,7 @@ defmodule VoxelRegion.World.Closure do
       {:replacement_cells, 3},
       {:place_prefab, 5},
       {:prefab_intent, 5},
+      {:city_unit_intent, 5},
       {:remove_prefab, 2},
       {:replace_prefab, 3},
       {:serve_item, 4},
@@ -139,7 +140,8 @@ defmodule VoxelRegion.World.Closure do
       {:commit_sort, 4},
       {:simulation_windows, 4},
       {:settle_trade, 4},
-      {:cancel_trade_receipt, 2}
+      {:cancel_trade_receipt, 2},
+      {:city_unit_receipts, 2}
     ]
 
     %{page: page, none: none}
@@ -244,6 +246,18 @@ defmodule VoxelRegion.World.Closure do
 
   defp seeds(state, {:prefab_intent, _actor, :voxel_prefab_replace_v1, r, geometry}),
     do: replacement(state, r.instance_id, geometry)
+
+  defp seeds(
+         state,
+         {:city_unit_intent, _actor, _key,
+          %{kind: :prefab, anchor_micro: anchor, orientation: orientation}, geometry}
+       ),
+       do: definition(state, geometry, anchor, orientation)
+
+  defp seeds(_state, {:city_unit_intent, _actor, _key, %{kind: :edits, edits: edits}, _geometry}),
+    do: {Edits.edit_keys(Enum.map(edits, &elem(&1, 0))), []}
+
+  defp seeds(_state, {:city_unit_intent, _actor, _key, _unit, _geometry}), do: :none
 
   defp seeds(state, {:remove_prefab, id}), do: tree(state, id)
   defp seeds(state, {:replace_prefab, id, definition}), do: replacement(state, id, definition)

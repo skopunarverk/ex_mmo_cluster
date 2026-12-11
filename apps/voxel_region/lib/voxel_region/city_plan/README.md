@@ -11,6 +11,7 @@
   - 在隔离作者 World 上经既有 `World.apply_edits/2` 与 `World.place_prefab/4` 落地；
   - 经 `World.parcel_export/2 → ParcelCodec ("VXPL") → World.parcel_install/4`（独立修订 `key`）打包安装回目标世界（另提供 `export_plan_to_vxpl_file/3` 输出 `.vxpl` 文件与耗时/包体积基线），并在实体安装完成后显式执行 `World.author_regions/2` 与 `World.beacon_install/3`。
 - `VoxelRegion.CityPlan.Cli`：Linux 作者离线 CLI 入口（`validate` / `bulk-fill` / `compile` / `export-vxpl` / `export-override`），供运维脚本与 Voxim 沙盘统一调用同一编译内核，零双实现漂移。
+- `VoxelRegion.CityPlan.Units`（P4 出口 B）：将 `Compiler` 输出确定性切分为角色可执行的最小原子施工单元（受单次作业上限约束的 `:edits` 块级整地/铺装单元与 1 栋 = 1 单元的 `:prefab` 落位单元），供 `WorldServer.CityProject` 冻结为批准修订表，并由 `VoxelRegion.World.CityConstruction` 在既有角色权限、射程、材料账本边界内结算且同笔写入 `material_supplies[{0, {:city_unit, {project_id, plan_rev, unit_id}}}]` 持久完工回执。
 
 ```mermaid
 flowchart LR

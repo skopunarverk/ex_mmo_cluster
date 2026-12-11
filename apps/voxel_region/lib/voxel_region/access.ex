@@ -62,6 +62,7 @@ defmodule VoxelRegion.Access do
     production_intent: :character_intent,
     attachment_intent: :character_intent,
     prefab_intent: :character_intent,
+    city_unit_intent: :character_intent,
     publish_prefab: :character_intent,
     prepare_beacon: :character_intent,
     commit_beacon: :character_intent,
@@ -176,7 +177,8 @@ defmodule VoxelRegion.Access do
     serve_item: :read,
     serve_result: :read,
     subscribe: :read,
-    entries_after: :read
+    entries_after: :read,
+    city_unit_receipts: :read
   }
 
   # 动作类除主体类别外还要求的部署开关：动作类 => {开关属性, 开关关闭时的拒绝原因}。

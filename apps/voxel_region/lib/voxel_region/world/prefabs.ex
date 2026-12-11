@@ -182,14 +182,23 @@ defmodule VoxelRegion.World.Prefabs do
   def prefab_settle(before, state, cells, nil, settlement),
     do: prefab_reply(before, state, :operator, cells, settlement)
 
-  def prefab_settle(before, state, cells, actor, _settlement) do
+  def prefab_settle(before, state, cells, actor, settlement) do
     case prefab_reach(state, actor, cells) do
-      :ok -> prefab_reply(before, state, VoxelRegion.Access.character_principal(actor), cells, %{prefab_actor: actor})
-      {:error, reason} -> {:reply, {:error, reason}, before}
+      :ok ->
+        prefab_reply(
+          before,
+          state,
+          VoxelRegion.Access.character_principal(actor),
+          cells,
+          Map.put(settlement, :prefab_actor, actor)
+        )
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, before}
     end
   end
 
-  def prefab_payment(before, state, cells, %{prefab_actor: actor}) do
+  def prefab_payment(before, state, cells, %{prefab_actor: actor} = settlement) do
     # 支撑裁剪完成后，只按实际前后差额一次结算；可用本次回收支付替换，不从模板退款。
     removed_macros = changed_prefab_macros(before, state, cells)
     added_macros = changed_prefab_macros(state, before, cells)
@@ -287,9 +296,20 @@ defmodule VoxelRegion.World.Prefabs do
           {s, Map.merge(b, paid.material_balances)}
         end)
 
+      {next, extra_settlement} =
+        case Map.get(settlement, :material_supplies) do
+          supplies when is_map(supplies) and map_size(supplies) > 0 ->
+            {%{next | material_supplies: Map.merge(next.material_supplies, supplies)},
+             %{material_supplies: supplies}}
+
+          _ ->
+            {next, %{}}
+        end
+
       {:ok, next,
        phase
        |> Map.put(:material_balances, balances)
+       |> Map.merge(extra_settlement)
        |> Map.merge(prefab_operation(before, state, cells, actor))}
     else
       {:error, _} = error -> error

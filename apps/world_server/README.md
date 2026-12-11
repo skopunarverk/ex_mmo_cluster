@@ -16,6 +16,8 @@
 `WorldServer.Session` 是玩家和 NPC 共用的角色会话占用 owner，由本应用常驻监督。
 控制器通过 `claim/4`、`prepare_transfer/4`、`commit_transfer/4` 协作，原调用进程是被监视的 owner；Gate 停止不撤销 NPC 会话。
 
+`WorldServer.CityProject` 是城市规划出口 B（线上协同建城）的权威批准修订与分期单元 owner，由 `WorldServer.Application` 常驻监督。玩家与 NPC（经 `NpcServer.Skills.CityBuild`）共用 `execute_unit/4` 提交施工键 `{project_id, plan_rev, unit_id}`，由本服务核验批准修订与分期解锁资格后交 `VoxelRegion.World.city_unit_intent/4` 按角色权限与真实材料扣款原子提交并落盘持久完工回执；项目进度纯粹从 `World.city_unit_receipts/3` 派生，零影子状态。
+
 `WorldServer.Movement` 按 `:movement_routes` 把 scene_id 解析到 Scene 与 canonical `VoxelRegion.World`，并在控制面连接相邻 Scene。
 配置了拓扑文件（`VOXIM_TOPOLOGY` → `:world_server, :topology`）时，`WorldServer.Application` 启动 `WorldServer.Topology`：
 按文件在本节点起本地 Scene（可经本地 Replica）、用 `:peer` 在本机起 Scene 节点（同步透传 `:mmo_contracts` 世界钟配置，并按 `:voxel_region, :weather` 显式配置决定天气开关），写路由、连接相邻 Scene，全部就绪后应用才启动完毕，

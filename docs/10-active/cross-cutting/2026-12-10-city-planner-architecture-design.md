@@ -384,5 +384,24 @@ GeoAnchor {
     - **证据驱动取舍（§8 P3）**：完整小城单次编译实测仅 341 ms，远低于作者交互阈值，当前不提前引入基于 XYZ 读写依赖的增量重编缓存复杂度。
 - **尚未开始**：P4 出口 B 线上 `WorldServer.CityProject` 权威批准修订/施工单元表、`VoxelRegion.World` 角色结算与同笔持久化完工回执、玩家与 `NpcServer` 共用同一施工入口闭环。
 
+### 2026-12-11 · 切片 P4 出口 B 线上协同建城权威闭环落地（已实现、已实跑、服务端 P4 闭环收口）
+
+- **新增与修改模块（`ex_mmo_cluster`）**：
+  - [`units.ex`](../../../apps/voxel_region/lib/voxel_region/city_plan/units.ex)（`VoxelRegion.CityPlan.Units`）：纯确定性最小可施工单元切分器，把 `Compiler.compile/3` 产物切分为受单次作业上限约束的 `:edits` 块级整地/铺装单元（默认 `<= 64` 宏格）与 1 栋 = 1 单元的 `:prefab` 已发布建筑落位单元；
+  - [`city_construction.ex`](../../../apps/voxel_region/lib/voxel_region/world/city_construction.ex)（`VoxelRegion.World.CityConstruction`）+ [`world.ex`](../../../apps/voxel_region/lib/voxel_region/world.ex) + [`prefabs.ex`](../../../apps/voxel_region/lib/voxel_region/world/prefabs.ex) + [`access.ex`](../../../apps/voxel_region/lib/voxel_region/access.ex) + [`closure.ex`](../../../apps/voxel_region/lib/voxel_region/world/closure.ex)：
+    - 新增 `World.city_unit_intent/4`（`:character_intent`）与 `World.city_unit_receipts/3`（`:read`）并完整登记于 `Access` 与 `Closure`；
+    - 复用既有角色权限（`Access.authorize_cells`）、工具射程（`Prefabs.prefab_reach`）、细化/实例/他人占用格检查（`:occupied` / `:occupied_by_other`）与真实库存扣款（`Prefabs.prefab_payment` / `Production.settle_material`）；
+    - 将 `{0, {:city_unit, {project_id, plan_rev, unit_id}}} => receipt` 原子写入 `state.material_supplies`（与体素变更/扣款同一笔 World 日志与 PageStore 全局行事务落盘），重放命中直接返回原回执、零二次扣料；
+  - [`city_project.ex`](../../../apps/world_server/lib/world_server/city_project.ex)（`WorldServer.CityProject`，已接入 [`WorldServer.Application`](../../../apps/world_server/lib/world_server/application.ex) 监督树）：唯一持有已批准计划修订（`plan_rev`）与冻结规范施工单元表；角色仅提交施工键 `{project_id, plan_rev, unit_id}`，防无关放置冒充完工；进度与分期解锁纯粹从 `World.city_unit_receipts/3` 派生，零影子状态；
+  - [`city_build.ex`](../../../apps/npc_server/lib/npc_server/skills/city_build.ex)（`NpcServer.Skills.CityBuild`）：实现 `NpcServer.Skill` 行为并直接复用 `WorldServer.CityProject.execute_unit/4`，与玩家共用同一施工键与权威结算路径（超射程自动复用 `Blueprint.stands/2` + `Travel.walk/2`）；
+  - 同步更新 [`apps/voxel_region/lib/voxel_region/city_plan/README.md`](../../../apps/voxel_region/lib/voxel_region/city_plan/README.md) 与 [`apps/world_server/README.md`](../../../apps/world_server/README.md)。
+- **验证证据（WSL Linux · OTP 29.1.2 / Elixir 1.20.5）**：
+  - 全仓 `mix compile --warnings-as-errors` 零警告、`mix format` 通过；
+  - [`city_plan_test.exs`](../../../apps/mmo_contracts/test/mmo_contracts/city_plan_test.exs)（6/6）+ [`access_test.exs`](../../../apps/voxel_region/test/access_test.exs) & `city_plan_*_test.exs`（15/15，确认 `Access` / `Closure` 完整性与 `npc_server` 零调用运维写 API 白名单）+ [`city_project_export_b_test.exs`](../../../apps/npc_server/test/city_project_export_b_test.exs)（2/2）**全部通过**；
+  - 权威守恒与冷重启实证：覆盖 6 类显式拒绝（未批准/版本错/未知单元/未解锁分期/超射程/材料不足/他人占用格/保护区）、玩家 A + 玩家 B + NPC 工匠协同完成两期蓝图（期 1 整地铺路挖填守恒自动解锁期 2 双栋 VXPD 建筑）、重放幂等零二次扣料、以及 `VoxelRegion.World` + `CityProject` 冷重启后纯从 World 持久回执 100% 恢复。
+- **残余边界（按 §6.3 后续按需接入，未在首版硬塞）**：
+  - 线上客户端近场分期虚影协议（将客户端按键对齐触发转发至 `WorldServer.CityProject.execute_unit/4`）以及可选的工单发包/经济托管（`WorldServer.Economy`）待线上多人联机玩法联调时正交挂载。
+
+
 
 

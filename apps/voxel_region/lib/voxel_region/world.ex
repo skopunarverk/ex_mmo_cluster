@@ -808,6 +808,46 @@ defmodule VoxelRegion.World do
     end
   end
 
+  @doc "城市规划出口 B 角色规范施工单元提交：按 `{project_id, plan_rev, unit_id}` 幂等结算并同笔持久化完工回执。"
+  def city_unit_intent(server \\ @name, actor, key, unit)
+
+  def city_unit_intent(server, actor, key, %{kind: :prefab} = unit) do
+    with {:ok, geometry} <- prefab_geometry(server, unit.definition_id),
+         {:ok, cells, _} <-
+           VoxelRegion.World.Prefabs.definition_cells(geometry, unit.anchor_micro, unit.orientation) do
+      prepare(server, prefab_keys(cells), fn ->
+        VoxelRegion.World.PageLoad.call(
+          server,
+          {:city_unit_intent, actor, key, unit, geometry},
+          300_000
+        )
+      end)
+    end
+  end
+
+  def city_unit_intent(server, actor, key, %{kind: :edits, edits: edits} = unit) do
+    coords = Enum.map(edits, &elem(&1, 0))
+
+    if Enum.all?(coords, &Edits.valid_edit_coord?/1) do
+      prepare(server, Edits.edit_keys(coords), fn ->
+        VoxelRegion.World.PageLoad.call(
+          server,
+          {:city_unit_intent, actor, key, unit, nil},
+          300_000
+        )
+      end)
+    else
+      {:error, :invalid_coordinate}
+    end
+  end
+
+  def city_unit_intent(_server, _actor, _key, _unit), do: {:error, :invalid_city_unit}
+
+  @doc "查询指定 `{project_id, plan_rev}` 在本 World 中全部已持久化完工回执，返回 `%{unit_id => receipt}`。"
+  def city_unit_receipts(server \\ @name, project_id, plan_rev) do
+    VoxelRegion.World.PageLoad.call(server, {:city_unit_receipts, project_id, plan_rev})
+  end
+
   def remove_prefab(server \\ @name, instance_id),
     do: VoxelRegion.World.PageLoad.call(server, {:remove_prefab, instance_id}, 300_000)
 
@@ -2347,6 +2387,14 @@ defmodule VoxelRegion.World do
     else
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
+  end
+
+  defp call({:city_unit_intent, actor, key, unit, geometry}, _from, state) do
+    VoxelRegion.World.CityConstruction.execute(state, actor, key, unit, geometry)
+  end
+
+  defp call({:city_unit_receipts, project_id, plan_rev}, _from, state) do
+    {:reply, VoxelRegion.World.CityConstruction.receipts(state, project_id, plan_rev), state}
   end
 
   defp call({:remove_prefab, id}, _from, state) do
