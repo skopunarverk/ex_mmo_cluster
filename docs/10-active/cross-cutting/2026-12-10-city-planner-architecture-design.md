@@ -349,4 +349,22 @@ GeoAnchor {
   - **Real-RHI 实跑与跨仓真值校验**：隔离活世界上完成幽灵预览、新增 `东苑藏书阁` 并旋转 90°、新增跨渠桥梁（自动 `bridge + bridgehead`）、新增外城墙（自动开城门）、新增台地、Undo/Redo 与落盘 `qingxi_town_edited.cityplan.json`，落盘文件直接通过 WSL Elixir `MmoContracts.CityPlan.from_json/1` 严格校验（`ELIXIR_CONTRACT_OK plan=qingxi_town_p2_demo massings=20 roads=5 walls=2 earthworks=5`）；两张实拍图（`Captures/CityPlan/P2_Stage2/01..02_*.png`）人工查图通过，`CityPlanP2Stage2.log` 零 `LogVoxim: Error`。
 - **尚未开始**：P2 阶段二第二步（双击白模带参考笼进入 `WBP_PrefabEditor` 与 `0x71` 发布回执自动回填 + 规划台内嵌调用 Linux 作者 CLI 一键校验/编译）、P3 批量填装与临时脚本退役、P4 出口 B 线上协同施工。
 
+### 2026-12-10 · 切片 P2（阶段二 · 第二步）编辑器静止昼夜预览 + Prefab 参考笼 / `0x71` 回执自动回填 + 一键 Linux 作者 CLI 闭环（已实现、已实跑、P2 完整收口）
+
+- **核心改动（`D:\hemifuture\Voxim-city-planner`，分支 `feat/city-planner-p1`）**：
+  - **编辑器本地静止昼夜预览**：复用 `UVoximEnvironmentSubsystem::SetPreviewWeather` / `ClearPreviewWeather`，进入规划台默认锁定 `10:30` 晴日静止光照（不自动推进、继承当前季节权重、退出规划台自动恢复服务端实时昼夜与天气）；顶栏提供 `−1h` / `10:30 日·静` / `+1h` 按钮及 `T`（晨/日/暮/夜循环）与 `,`/`.` 快捷键；
+  - **白模 ↔ `WBP_PrefabEditor` 参考笼与 `0x71` 自动回填**：
+    - `VoximCityPlanData.{h,cpp}` 新增纯编辑函数 `EditBindPrefabToMassing`（更新或新建地块 `Placement`，计算精确 `AnchorMicro`、继承朝向与 `auto_plinth`，可撤销）；
+    - `VoxelInteractionComponent.h` / `VoxelPrefabEditorInteraction.cpp` 新增零耦合广播委托 `OnPrefabPublishResult`、`OnPrefabEditorActiveChanged` 及只读参考笼 `SetExternalReferenceCage`（不修改草稿体素）；
+    - `VoximCityPlanSandboxActor` + `VoximCityPlanWidget` 接入 `[在 Prefab 编辑器细修（带参考笼 · Enter）]` 上下钻与 `0x71` 发布回执自动回填（拒绝时保留原白模）；
+  - **规划台一键异步调用 Linux 作者 CLI**：顶栏新增 `[校验编译]` 按钮，自动保存当前草稿并在后台线程池调用 WSL `VoxelRegion.CityPlan.Cli`（`validate` / `compile`），将结构化结果实时回显到状态横幅；
+  - **自动化单测与 HTTP 验收入口**：`VoximCityPlanTests.cpp` 新增 `Voxim.CityPlan.PrefabBackfill`；`VoxelPrefabApiServer.cpp` 新增 `/cityplan/time`、`/cityplan/prefab_backfill`、`/cityplan/cli_check`。
+- **验证证据**：
+  - **构建与单测**：`build.ps1` 零警告通过；`python Docs/R5/tools/run_tests.py filter=Voxim.CityPlan.` **6/6 全部通过**（`failed=0, missing=0, unexpected=0, rc=0`）。
+  - **Real-RHI 实跑与逐图视觉验收**：
+    - 锁定 `10:30 日·静` 等待 3 秒验证时刻绝对静止（`preview_time_of_day = 1050.0`），拍摄 `01_frozen_daylight_1030_ui.png`（明亮晴日无偏暗）；
+    - 新增 `东苑藏书阁` → 回填 `VXPD`（`pl_prefab_1`，`placements: 25 -> 26`）→ 客户端异步调用 WSL `VoxelRegion.CityPlan.Cli` 返回 `作者 CLI 契约校验通过 · 白模 20 · 道路 4 · 城墙 1` → 同机位一键切至 `17:15 暮·静` 拍摄 `02_frozen_sunset_1715_backfill_cli.png`；
+    - `CityPlanP2Step2.log` 零 `LogVoxim: Error` / `Warning`，隔离服正常关闭。
+- **尚未开始**：P3 批量填装与临时脚本退役、P4 出口 B 线上 `CityProject` 权威工单与玩家/NPC 协同施工闭环。
+
 
