@@ -501,9 +501,9 @@ defmodule VoxelRegion.World.PageLoad do
   # 闭包在任务里按 PG 行闭合（评审 A1 / F2）：每轮读页、在任务里解码、增量求闭包（`Pages.closure_add/2`），并把解码结果按固定规模分批
   # 交 World 暂存（`:page_stage`，每批一个 World 回合，回合有上界）；整树闭合后一次 `:page_commit` 标记驻留。暂存页在此之前不驻留，
   # 别的请求过闸时仍要等，看不到半棵树。撞上别的任务正在暂存的页即让出（`:page_yield`）。
-  # 每批：解码后单元的压缩字节与行数上限（一个 World 接纳回合 ≲ 百毫秒级）。
-  @stage_bytes 64 * 1024
-  @stage_rows 16
+  # 每批：解码后单元的压缩字节与行数上限（在 O(|delta|) 装页与批量去重失效后，放大批次可把同轮同步往返缩减约 4 倍）。
+  @stage_bytes 256 * 1024
+  @stage_rows 64
 
   defp empty, do: %{pages: MapSet.new(), located: %{}, asked: MapSet.new(), closure: Pages.closure_new()}
 

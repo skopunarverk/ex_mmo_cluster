@@ -216,9 +216,11 @@ defmodule VoxelRegion.World do
   end
 
   defp ensure_source(source, source_state, missing) do
+    default_concurrency = max(1, min(System.schedulers_online(), 4))
+
     missing
     |> Task.async_stream(fn {level, region} -> source.ensure(source_state, level, region) end,
-      max_concurrency: Application.get_env(:voxel_region, :generation_concurrency, 8),
+      max_concurrency: Application.get_env(:voxel_region, :generation_concurrency, default_concurrency),
       ordered: false,
       timeout: :infinity
     )

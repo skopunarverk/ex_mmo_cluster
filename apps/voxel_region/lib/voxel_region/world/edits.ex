@@ -78,6 +78,29 @@ defmodule VoxelRegion.World.Edits do
     end
   end
 
+  @doc "装页批量写入 overlay 与 overlay_regions：不判脏、不逐格清缓存（由 `Pages.install` 按批去重失效）。"
+  def put_overlay_loaded(state, level, cells) do
+    Enum.reduce(cells, state, fn {cell, value}, s ->
+      if Map.get(s.overlay, {level, cell}) == value do
+        s
+      else
+        regions = Payloads.region_keys([{level, cell}])
+
+        Enum.reduce(
+          regions,
+          %{s | overlay: Map.put(s.overlay, {level, cell}, value)},
+          fn key, acc ->
+            %{
+              acc
+              | overlay_regions:
+                  Map.update(acc.overlay_regions, key, MapSet.new([cell]), &MapSet.put(&1, cell))
+            }
+          end
+        )
+      end
+    end)
+  end
+
   # 粗层格由 L0 写逐级归约而来，授权写集只记 L0 宏格。
   defp written(state, 0, cell), do: Pages.wrote(state, cell)
   defp written(state, _level, _cell), do: state

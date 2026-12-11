@@ -940,17 +940,25 @@ defmodule VoxelRegion.World.Pages do
     {identity, rest} = Enum.split_with(units, fn {unit, _} -> match?({:page, segment, _} when segment in [:identity, :covers], unit) end)
     state = Enum.reduce(identity ++ rest, state, fn {unit, value}, s -> put_unit(s, unit, value) end)
 
-    new_instances = Map.drop(state.instances, Map.keys(before_instances))
-    new_aids = Map.drop(state.attachment_owners, Map.keys(before_owners))
+    # 仅 `:identity` 单元会新增 instances / attachment_owners；按增量提取 O(|delta|)，避免每批对全世界做 Map.drop。
+    {new_instances, new_aids} =
+      if identity == [] do
+        {%{}, %{}}
+      else
+        {
+          for({{:page, :identity, _}, v} <- identity, {id, rec} <- v.instances, not Map.has_key?(before_instances, id), into: %{}, do: {id, rec}),
+          for({{:page, :identity, _}, v} <- identity, {aid, rec} <- v.attachment_owners, not Map.has_key?(before_owners, aid), into: %{}, do: {aid, rec})
+        }
+      end
     loaded_rows = for {unit, value} <- units, row <- unit_rows(unit, value), do: row
     state = index_loaded(state, new_instances, new_aids, loaded_rows)
     loaded = %{instances: new_instances, attachment_owners: new_aids,
       liquid_active: for({{:chunk, :liquid_active, _}, cells} <- units, cell <- cells, into: MapSet.new(), do: cell),
       sources: for({{:chunk, :sources, _}, cells} <- units, kv <- cells, into: %{}, do: kv)}
     state = %{state | pages: remember_loaded(state.pages, loaded)}
-    # 只有真装入了内容的页才可能让此前按 baseline 物化的缓存过时（PG 无行 = 从未编辑 = baseline）。
+    # 只有真装入了内容的页才可能让此前按 baseline 物化的缓存过时（PG 无行 = 从未编辑 = baseline）；按批汇总去重后再失效。
     filled = for {unit, _} <- units, uniq: true, do: unit_key(unit)
-    state = Enum.reduce(filled, state, &invalidate(&2, &1))
+    state = invalidate_keys(state, filled)
     {Map.merge(state, %{page_dirty: dirty, owners_touched: touched, written: written}), new_instances, loaded_rows}
   end
 
@@ -1006,15 +1014,31 @@ defmodule VoxelRegion.World.Pages do
       sources: Map.merge(r.sources || %{}, loaded.sources)}}
   end
 
-  # 新驻留页及其邻页的载荷缓存可能是装页前按缺页物化的：丢掉（粗层载荷读 L0 页上的片段，一并丢）。
-  defp invalidate(state, {0, page} = key) do
-    coarse = for level <- 1..@max_level, do: {level, coarse_region(level, page)}
-    Enum.reduce(expand([key | coarse]), state, fn k, s ->
-      %{Payloads.cache_delete(s, k) | liquid_adopted: Map.delete(s.liquid_adopted, elem(k, 1))}
-    end)
-  end
+  # 新驻留页及其邻页的载荷缓存可能是装页前按缺页物化的：批量展开去重后再清缓存，避免同批重叠邻页重复失效。
+  defp invalidate_keys(state, []), do: state
 
-  defp invalidate(state, key), do: Enum.reduce(expand([key]), state, &Payloads.cache_delete(&2, &1))
+  defp invalidate_keys(state, keys) do
+    {cache_keys, liquid_regions} =
+      Enum.reduce(keys, {MapSet.new(), MapSet.new()}, fn
+        {0, page} = key, {ck, lr} ->
+          coarse = for level <- 1..@max_level, do: {level, coarse_region(level, page)}
+          expanded = expand([key | coarse])
+          ck = Enum.into(expanded, ck)
+          lr = Enum.reduce(expanded, lr, fn {_, coord}, acc -> MapSet.put(acc, coord) end)
+          {ck, lr}
+
+        key, {ck, lr} ->
+          {Enum.into(expand([key]), ck), lr}
+      end)
+
+    state = Enum.reduce(cache_keys, state, &Payloads.cache_delete(&2, &1))
+
+    if MapSet.size(liquid_regions) == 0 do
+      state
+    else
+      %{state | liquid_adopted: Map.drop(state.liquid_adopted, MapSet.to_list(liquid_regions))}
+    end
+  end
 
   defp follow_ups(state, keys, new_instances, located) do
     homes = for {_, %{home: home}} <- located, not resident?(state, {0, home}), do: {0, home}
@@ -1058,8 +1082,8 @@ defmodule VoxelRegion.World.Pages do
   end
 
   defp put_unit(s, _unit, nil), do: s
-  defp put_unit(s, {:chunk, :overlay, _}, cells), do: Enum.reduce(cells, s, fn {cell, v}, s -> Edits.put_overlay(s, 0, cell, v) end)
-  defp put_unit(s, {:page, :coarse_overlay, {level, _}}, cells), do: Enum.reduce(cells, s, fn {cell, v}, s -> Edits.put_overlay(s, level, cell, v) end)
+  defp put_unit(s, {:chunk, :overlay, _}, cells), do: Edits.put_overlay_loaded(s, 0, cells)
+  defp put_unit(s, {:page, :coarse_overlay, {level, _}}, cells), do: Edits.put_overlay_loaded(s, level, cells)
   defp put_unit(s, {:chunk, :refined, _}, cells), do: cells |> Enum.reduce(s, fn {cell, slots}, s -> Canonical.put_refined(s, cell, slots) end) |> snapshot(Map.keys(cells))
   defp put_unit(s, {:chunk, :attachments, _}, slots), do: s |> Canonical.put_attachments(slots) |> snapshot(Attachments.macros(Map.keys(slots)))
   defp put_unit(s, {:chunk, :liquid_units, _}, cells), do: s |> Canonical.put_liquid(cells) |> snapshot(Map.keys(cells))

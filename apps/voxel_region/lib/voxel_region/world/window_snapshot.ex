@@ -9,8 +9,8 @@ defmodule VoxelRegion.World.WindowSnapshot do
   alias VoxelRegion.CollisionSource
   alias VoxelRegion.World.{Canonical, Observation, Payloads}
 
-  # r125 运输回合非 GC 最长 21 ms；64 条减少同步往返，回合耗时与峰值仍由同一基准验证。
-  @batch 64
+  # 256 条一批兼顾单次运输峰值（满足 flat_size 上界）并把跨进程同步往返次数缩减为原 1/4。
+  @batch 256
 
   @doc "在 World 堆上冻结窗口输入引用；不编码，不跨进程复制。"
   def freeze(state, box) do

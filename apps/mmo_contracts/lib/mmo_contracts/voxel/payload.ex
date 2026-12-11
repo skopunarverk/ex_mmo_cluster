@@ -838,22 +838,23 @@ defmodule MmoContracts.Voxel.Payload do
   defp build_csr(records, p) do
     rows = @extent * @extent
 
-    {ids_rev, masks_rev, col_x, fmi, maps, _pool, by_row, _canonical} =
-      Enum.reduce(records, {[], [], [], [], <<>>, %{}, %{}, %{}}, fn {{x, y, z}, record},
-                                                                     {ids_rev, masks_rev, col_x,
-                                                                      fmi, maps, pool, by_row,
-                                                                      canonical} ->
-        {{ids, mask, fmi, maps, pool}, canonical} =
-          csr_faces(record, p, 0, {[], 0, fmi, maps, pool}, canonical)
+    {ids_rev, masks_rev, col_x, fmi, maps_rev, _pool, by_row, _canonical} =
+      Enum.reduce(records, {[], [], [], [], [], %{}, %{}, %{}}, fn {{x, y, z}, record},
+                                                                   {ids_rev, masks_rev, col_x,
+                                                                    fmi, maps_rev, pool, by_row,
+                                                                    canonical} ->
+        {{ids, mask, fmi, maps_rev, pool}, canonical} =
+          csr_faces(record, p, 0, {[], 0, fmi, maps_rev, pool}, canonical)
 
         row = y + @extent * z
 
-        {[List.to_tuple(Enum.reverse(ids)) | ids_rev], [mask | masks_rev], [x | col_x], fmi, maps,
-         pool, Map.update(by_row, row, 1, &(&1 + 1)), canonical}
+        {[List.to_tuple(Enum.reverse(ids)) | ids_rev], [mask | masks_rev], [x | col_x], fmi,
+         maps_rev, pool, Map.update(by_row, row, 1, &(&1 + 1)), canonical}
       end)
 
     ids = Enum.reverse(ids_rev)
     faces = IO.iodata_to_binary(for face <- 0..5, do: Enum.map(ids, &<<elem(&1, face)>>))
+    maps = IO.iodata_to_binary(Enum.reverse(maps_rev))
 
     {row_start_rev, _total} =
       Enum.reduce(0..(rows - 1), {[0], 0}, fn row, {acc, count} ->
@@ -903,13 +904,13 @@ defmodule MmoContracts.Voxel.Payload do
   defp csr_face({id, nil}, _face, {ids, mask, fmi, maps, pool}),
     do: {[id | ids], mask, fmi, maps, pool}
 
-  defp csr_face({id, texels}, face, {ids, mask, fmi, maps, pool}) do
-    {index, maps, pool} =
+  defp csr_face({id, texels}, face, {ids, mask, fmi, maps_rev, pool}) do
+    {index, maps_rev, pool} =
       case Map.fetch(pool, texels) do
-        {:ok, i} -> {i, maps, pool}
-        :error -> {map_size(pool), maps <> texels, Map.put(pool, texels, map_size(pool))}
+        {:ok, i} -> {i, maps_rev, pool}
+        :error -> {map_size(pool), [texels | maps_rev], Map.put(pool, texels, map_size(pool))}
       end
 
-    {[id | ids], mask ||| 1 <<< face, [index | fmi], maps, pool}
+    {[id | ids], mask ||| 1 <<< face, [index | fmi], maps_rev, pool}
   end
 end

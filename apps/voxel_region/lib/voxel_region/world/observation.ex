@@ -391,12 +391,20 @@ defmodule VoxelRegion.World.Observation do
   def owned_macro_observations(%{properties: nil}, _box, _cells), do: []
   def owned_macro_observations(state, box, cells) do
     owned = if cells == nil, do: Map.keys(state.macro_owners), else: Enum.filter(cells, &Map.has_key?(state.macro_owners, &1))
-    for cell <- owned,
-        box == nil or VoxelRegion.PropertyObservation.contains?(cell, box),
-        micro = Prefab.micro_coord(cell, 0) do
-      {target,_} = target_at(micro,state)
-      property_state(state,target)
-    end
+
+    # 串联返回的新 state 以保留 DecodedCache，避免同区域内每个宏格重复从磁盘读解 .vxr。
+    {rows, _state} =
+      Enum.reduce(owned, {[], state}, fn cell, {acc, s} ->
+        if box == nil or VoxelRegion.PropertyObservation.contains?(cell, box) do
+          micro = Prefab.micro_coord(cell, 0)
+          {target, s} = target_at(micro, s)
+          {[property_state(s, target) | acc], s}
+        else
+          {acc, s}
+        end
+      end)
+
+    Enum.reverse(rows)
   end
 
   # 安全定位整宏格目标：跳过细化格、空气与未驻留区域。

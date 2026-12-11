@@ -191,8 +191,8 @@ fn domain_reload(domain: ResourceArc<DomainResource>, nodes: Vec<(u32, NodeDynam
     Ok(rustler::types::atom::ok())
 }
 
-// 热格集合（World 的 ThermalWork.hot，宏格编号）。
-#[cfg_attr(not(test), rustler::nif(schedule = "DirtyCpu"))]
+// 热格集合（World 的 ThermalWork.hot，宏格编号）；微秒级内存更新，走常规调度器避免被 DirtyCpu 队列饿死。
+#[cfg_attr(not(test), rustler::nif)]
 fn domain_hot(domain: ResourceArc<DomainResource>, cells: Vec<u32>) -> NifResult<rustler::Atom> {
     lock_domain(&domain)?.sim.set_hot(cells);
     Ok(rustler::types::atom::ok())
@@ -237,8 +237,9 @@ fn domain_step(domain: ResourceArc<DomainResource>, duration: f64, exchange: f64
                s.extinguished, s.changed, s.sources, s.requested, (k.steps, k.throttled, k.clamped, k.min_scale)))
 }
 
-// 取回自上次取回以来变化的节点当前值 {槽位, 动态量}，交 World 写回属性记录。
-#[cfg_attr(not(test), rustler::nif(schedule = "DirtyCpu"))]
+// 取回自上次取回以来变化的节点当前值 {槽位, 动态量}，交 World 写回属性记录；
+// 仅读脏列表（微秒级），与 `domain_values`/`domain_positions` 同走常规调度器，避免在低核主机上排在 DirtyCpu 队列尾部拖死 World。
+#[cfg_attr(not(test), rustler::nif)]
 fn domain_flush(domain: ResourceArc<DomainResource>) -> NifResult<Vec<(u32, NodeDynamic)>> {
     Ok(lock_domain(&domain)?.sim.take_dirty().iter().map(|(slot, n)| (*slot, dynamic(n))).collect())
 }

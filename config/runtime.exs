@@ -268,11 +268,18 @@ if materials = System.get_env("VOXIM_PRODUCTION_MATERIALS") do
          |> Enum.map(&String.to_integer(String.trim(&1)))
 end
 
-# 冷 miss 生成在每个请求进程里的并发上限；各级编码载荷与 prefab 共用的 LRU 字节上限；
-# baseline 源解码缓存（`state.decoded`）的独立 LRU 字节上限（默认 64 MiB）。
-config :voxel_region,
-       :generation_concurrency,
-       String.to_integer(System.get_env("VOXEL_REGION_GENERATION_CONCURRENCY", "8"))
+# 冷 miss 生成在每个请求进程里的并发上限（默认按 CPU 核数自适应上限 4，避免低核主机上单请求打满 DirtyCpu）；
+# 各级编码载荷与 prefab 共用的 LRU 字节上限；baseline 源解码缓存（`state.decoded`）的独立 LRU 字节上限（默认 64 MiB）。
+default_gen_concurrency = max(1, min(System.schedulers_online(), 4))
+
+gen_concurrency =
+  case System.get_env("VOXEL_REGION_GENERATION_CONCURRENCY") do
+    nil -> default_gen_concurrency
+    "" -> default_gen_concurrency
+    val -> String.to_integer(val)
+  end
+
+config :voxel_region, :generation_concurrency, gen_concurrency
 
 config :voxel_region,
        :payload_cache_bytes,
