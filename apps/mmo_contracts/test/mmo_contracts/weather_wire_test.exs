@@ -59,12 +59,12 @@ defmodule MmoContracts.WeatherWireTest do
   end
 
   test "Hello 60 接纳，Hello 59 及更旧版本拒绝" do
-    assert Codec.protocol_version() == 64
-    hello = %Session.Hello{protocol_version: 64, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+    assert Codec.protocol_version() == 65
+    hello = %Session.Hello{protocol_version: 65, kernel_id: <<1::256>>, profile_id: <<2::256>>}
     packet = encode_bin(hello)
     assert {:ok, ^hello} = Codec.decode(packet)
 
-    <<prefix::binary-size(9), 64::16, tail::binary>> = packet
+    <<prefix::binary-size(9), 65::16, tail::binary>> = packet
 
     for old <- [61, 60, 59, 58, 57, 56, 55] do
       assert {:error, :invalid_m1_message} =

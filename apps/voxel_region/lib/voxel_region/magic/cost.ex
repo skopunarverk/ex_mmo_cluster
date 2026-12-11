@@ -184,7 +184,11 @@ defmodule VoxelRegion.Magic.Cost do
     t_ref_dk = round(site.ambient_k * 10)
     thermal = thermal(group, shape.params, t_ref_dk, catalog)
     energy = glyph(group.energy, "energy.load").params["energy_mj"]
-    kinetic = kinetic_mj(shape.params["mass_g"], find(group.motion, "act.throw"))
+    throw_glyph = find(group.motion, "act.throw")
+    conduct_glyph = find(group.quality, "cpl.conduct")
+    base_kinetic = kinetic_mj(shape.params["mass_g"], throw_glyph)
+    em = electromagnetic_accel(shape.params["mass_g"], throw_glyph, conduct_glyph)
+    kinetic = base_kinetic + em.added_kinetic_mj
 
     vent_factor = if find(group.shape, "geo.vent") != nil, do: 0.85, else: 1.0
 
@@ -208,13 +212,16 @@ defmodule VoxelRegion.Magic.Cost do
       cold_reject_mj: thermal.cold_reject_mj,
       c_th_j_per_k: thermal.c_th_j_per_k,
       t_ref_k: t_ref_dk / 10,
-      kinetic_mj: kinetic
+      kinetic_mj: kinetic,
+      launch_speed_mps: em.launch_speed_mps,
+      em_arc_loss_mj: em.arc_loss_mj
     }
 
     physical = %{
       "energy.load" => energy,
       "cpl.thermal" => if(thermal.e_th0_mj < 0, do: thermal.w_cold_mj, else: thermal.e_th0_mj),
-      "act.throw" => kinetic
+      "cpl.conduct" => em.total_cost_mj,
+      "act.throw" => base_kinetic
     }
 
     construction = construction(placed, physical, volume, catalog)
@@ -596,6 +603,35 @@ defmodule VoxelRegion.Magic.Cost do
     do: div_round(mass_g * v * v, 2_000_000)
 
   defp kinetic_mj(_mass_g, _throw), do: 0
+
+  # 电磁耦合加速（路线 C，`cpl.conduct` + `act.throw` + 有质量）：统一调用 `VoxelRegion.Electromagnetism.accelerate/5`
+  # 计算加速后的出膛速度、新增动能与电弧损耗，确保路线 B/C 共用同一电磁物理事实源。
+  defp electromagnetic_accel(
+         mass_g,
+         %Glyph{params: %{"speed_mmps" => v_mmps}},
+         %Glyph{params: %{"current_a" => current_a, "rail_length_mm" => rail_length_mm}}
+       )
+       when is_integer(mass_g) and mass_g > 0 do
+    em =
+      VoxelRegion.Electromagnetism.accelerate(
+        mass_g,
+        v_mmps / 1000.0,
+        current_a,
+        rail_length_mm / 1000.0,
+        :infinity
+      )
+
+    %{
+      launch_speed_mps: em.v_final_mps,
+      added_kinetic_mj: em.added_kinetic_mj,
+      total_cost_mj: em.total_cost_mj,
+      arc_loss_mj: em.arc_loss_mj
+    }
+  end
+
+  defp electromagnetic_accel(_mass_g, _throw, _conduct) do
+    %{launch_speed_mps: nil, added_kinetic_mj: 0, total_cost_mj: 0, arc_loss_mj: 0}
+  end
 
   # 〈容〉等级倍率（§4.4 g_E、§4.3 g_R）：目录 `grade_multipliers` 按等级 1..3 取；未写该种〈容〉为 1 级。
   defp grade(group, kind, rt) do

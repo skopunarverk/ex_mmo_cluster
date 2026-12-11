@@ -94,10 +94,11 @@ defmodule MmoContracts.VoximM1ContractTest do
     end
   end
 
-  test "历史双方 v42..v58 Hello、旧 51 B State 帧与旧 Voxel solids 帧拒绝；Hello 64 匹配 v2 profile_id" do
+  test "历史双方 v42..v64 Hello、旧 51 B State 帧与旧 Voxel solids 帧拒绝；Hello 65 匹配 v2 profile_id" do
     {1, value, current} = packet("hello")
-    assert value.protocol_version == 64
+    assert value.protocol_version == 65
     assert {:ok, ^value} = Codec.decode(current)
+    assert {:error, :invalid_m1_message} = Codec.decode(replace(current, 9, <<64::16>>))
     assert {:error, :invalid_m1_message} = Codec.decode(replace(current, 9, <<63::16>>))
     assert {:error, :invalid_m1_message} = Codec.decode(replace(current, 9, <<62::16>>))
     assert {:error, :invalid_m1_message} = Codec.decode(replace(current, 9, <<61::16>>))
@@ -113,7 +114,8 @@ defmodule MmoContracts.VoximM1ContractTest do
           {55, @v55},
           {56, @v56},
           {57, @v57},
-          {58, @v58}
+          {58, @v58},
+          {64, @v64}
         ],
         File.dir?(fixtures),
         producer <- ["elixir", "ue"] do
@@ -121,9 +123,9 @@ defmodule MmoContracts.VoximM1ContractTest do
       assert binary_part(old, 9, 2) == <<version::16>>
       assert {:error, :invalid_m1_message} = Codec.decode(old)
 
-      if version in [57, 58] do
-        # Hello 64 只改变 Hello 帧本身的 protocol_version。
-        assert replace(old, 9, <<64::16>>) == current
+      if version in [57, 58, 64] do
+        # Hello 65 只改变 Hello 帧本身的 protocol_version。
+        assert replace(old, 9, <<65::16>>) == current
       end
     end
 
@@ -145,10 +147,12 @@ defmodule MmoContracts.VoximM1ContractTest do
       end
     end
 
-    # 保持历史样本不变：若存在 v64 黄金夹具则全量对拍，否则在 v58 对拍全部非 Hello/State 矢量与 profile/profile_id。
+    # 保持历史样本不变：若存在 v64 黄金夹具则对拍全部非 Hello 矢量（含 78 B State）与 profile/profile_id；
+    # 否则在 v58 对拍全部非 Hello/State 矢量。
     cond do
       File.dir?(@v64) ->
         for {name, domain, value} <- VoximM1Vectors.vectors(),
+            name != "hello",
             producer <- ["elixir", "ue"] do
           golden = File.read!(Path.join(@v64, "#{producer}_#{name}.bin"))
           assert {:ok, ^value} = VoximM1Vectors.decode(domain, golden)

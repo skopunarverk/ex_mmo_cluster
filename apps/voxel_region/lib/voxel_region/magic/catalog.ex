@@ -203,11 +203,12 @@ defmodule VoxelRegion.Magic.Catalog do
     "mm/s" => {:lin16, "_mmps", 1, "_mmps"},
     "cs" => {:lin16, "_cs", 1, "_cs"},
     "cdeg" => {:lin16, "_cdeg", 1, "_cdeg"},
-    "bp" => {:lin16, "_bp", 1, "_bp"}
+    "bp" => {:lin16, "_bp", 1, "_bp"},
+    "A" => {:dec, "_a", 1, "_a"}
   }
   @class_max %{dec: 4095 * 10 ** 15, lin16: 0xFFFF, u8: 0xFF}
-  # 性质类别（设计 v2.9 §4.5、魔法 v3）：P1 发布 thermal（〈热〉）与 emission（〈辉〉），P2 起 appearance、mechanical、rate_modulation。
-  @property_classes ~w(thermal emission appearance mechanical rate_modulation)
+  # 性质类别（设计 v2.9 §4.5、魔法 v3）：P1 发布 thermal（〈热〉）与 emission（〈辉〉），P2 起 appearance、mechanical、rate_modulation、electromagnetic。
+  @property_classes ~w(thermal emission appearance mechanical rate_modulation electromagnetic)
   # 读数来源（设计 v2.10 E2、魔法 v3）：读数段符号必填；v6 的通用〈读〉由所引信号决定来源，写 dynamic。
   @reading_sources %{"external" => :external, "self" => :self}
   @reading_sources_v6 Map.put(@reading_sources, "dynamic", :dynamic)
@@ -244,7 +245,7 @@ defmodule VoxelRegion.Magic.Catalog do
     leak_heat_fraction release_heat_fraction thermal_sleep_delta_k thermal_sleep_power_w quote_life_slices
     scratch_unit_step scratch_precision_step)a
 
-  @published_digest "04b76e05ab30f6dc843283cff7bbf04ba1848d39af7ecccffae6ccdd5329559b"
+  @published_digest "596cab4c4a7e174bb35c71e3f8e2dc612ca0283e11ef1ac1b81353c95aeaeb06"
 
   @doc "当前正式发布目录（v6）的 sha256 十六进制摘要。"
   def published_digest, do: @published_digest

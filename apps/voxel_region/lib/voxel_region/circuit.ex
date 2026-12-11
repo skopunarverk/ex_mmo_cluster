@@ -212,7 +212,7 @@ defmodule VoxelRegion.Circuit do
     end)
     temperature=&temperature(damage,environment,&1)
     # owner 保留原遍历和前插次序；纯计算按同一边顺序求解，避免浮点累加漂移。
-    {contact_edges,{luminous,cells}}=Enum.flat_map_reduce(contacts,{luminous,%{}},fn {target,other,area},{luminous,cells} ->
+    {contact_pairs,{luminous,cells}}=Enum.flat_map_reduce(contacts,{luminous,%{}},fn {target,other,area},{luminous,cells} ->
       ma=catalog.materials[target.material]; mb=catalog.materials[other.material]
       {axis,side}=side(target,other)
       if not contact_allowed?(target,other,catalog) do
@@ -239,14 +239,20 @@ defmodule VoxelRegion.Circuit do
         e=%{edge({:solid,a},{:solid,b},ra+rb,[{a,ra/(ra+rb),la},{b,rb/(ra+rb),lb}]) |
           te: Enum.reduce(parts,0.0,fn {_,v},t->t+v end),te_parts: parts,peltier: peltier,batteries: batteries,
           sides: [{a,side,axis},{b,-side,axis}]}
-        {[e],{luminous |> glowing(a,target,la) |> glowing(b,other,lb),cells}}
+        {[{e,{target,other,a,b,axis,side}}],{luminous |> glowing(a,target,la) |> glowing(b,other,lb),cells}}
       end
     end)
+    {contact_edges,contact_meta}=Enum.unzip(contact_pairs)
     edges=contact_edges++edges
     stored=Map.new(cells,fn {key,c}->{key,Map.get(Map.get(damage,Damage.key(c.target),%{}),:stored_j,0.0)} end)
     {result,flat}=solve(edges,stored,MapSet.new(),MapSet.new())
     currents=Enum.map(result.currents,fn i->if abs(i)<1.0e-10,do: 0.0,else: i end)
-    {currents,idle}=threshold(edges,currents,flat,Map.fetch!(environment,"circuit_min_power_w"))
+    {currents,idle,network}=threshold(edges,currents,flat,Map.fetch!(environment,"circuit_min_power_w"))
+    # 实测实体接触支路电流（供电磁轨道炮涌现判定直接消费，不重复求解网络）。
+    solid_currents=Enum.zip_with(contact_meta,currents,fn {target,other,a,b,axis,side},i ->
+      %{a: target,b: other,a_key: a,b_key: b,axis: axis,side: side,current_a: i}
+    end)
+    solid_networks=for {{:solid,key},net}<-network,into: %{},do: {key,net}
     {heat,light_w,electric,cells,te_w,{absorbed_w,released_w}}=Enum.zip(edges,currents) |> Enum.reduce({%{},0.0,%{},cells,0.0,{0.0,0.0}},fn {e,i},{heat,light,electric,cells,te_w,{absorbed,released}}->
       watts=i*i*e.r
       {heat,light}=Enum.reduce(e.heat,{heat,light},fn {key,weight,lum},{h,light}->
@@ -297,6 +303,7 @@ defmodule VoxelRegion.Circuit do
     sources=Map.new(cells,fn {key,c}->{key,source_view(c)} end)
     %{duration: done,powers: Map.reject(heat,fn {_,w}->w==0.0 end),supplied_j: supplied,charged_j: charged,
       thermoelectric_j: te_w*done,peltier_absorbed_j: absorbed_w*done,peltier_released_j: released_w*done,light_j: light_w*done,electric: electric,sources: sources,
+      solid_currents: solid_currents,solid_networks: solid_networks,
       nodes: map_size(result.volts),edges: length(edges),idle_networks: elem(idle,0),idle_w: elem(idle,1),
       elapsed_us: System.monotonic_time(:microsecond)-started}
   end
@@ -304,7 +311,7 @@ defmodule VoxelRegion.Circuit do
   # 零功率判据（R8-05／R8-09）：按连通网络（全部支路的连通分量）累计电源输出功率 Σ max(ε升·i, 0)
   # （= 该网络的焦耳热 + 光 + 充入储能，Tellegen）；低于热环境资产 `circuit_min_power_w` 的网络本段断流：
   # 电流记 0，于是不产生焦耳热、光、放电／充电与佩尔捷项——电能不转换，温度场照常由热内核演化，账不变。
-  # 返回 {电流, {被断流的有电流网络数, 它们本可转换的功率 W}}。
+  # 返回 {电流, {被断流的有电流网络数, 它们本可转换的功率 W}, 节点所属连通网络表}。
   defp threshold(edges,currents,flat,minimum) do
     graph=Enum.reduce(edges,%{},fn e,g->g |> Map.update(e.a,[e.b],&[e.b|&1]) |> Map.update(e.b,[e.a],&[e.a|&1]) end)
     network=for {nodes,n}<-Enum.with_index(DCNetwork.components(graph)),node<-nodes,into: %{},do: {node,n}
@@ -314,7 +321,8 @@ defmodule VoxelRegion.Circuit do
     end)
     idle=for {n,w}<-power,w<minimum,into: %{},do: {n,w}
     {Enum.zip_with(edges,currents,fn e,i->if Map.has_key?(idle,network[e.a]),do: 0.0,else: i end),
-     {Enum.count(idle,fn {_,w}->w>0.0 end),idle |> Enum.sort() |> Enum.reduce(0.0,fn {_,w},sum->sum+w end)}}
+     {Enum.count(idle,fn {_,w}->w>0.0 end),idle |> Enum.sort() |> Enum.reduce(0.0,fn {_,w},sum->sum+w end)},
+     network}
   end
 
   # 求解；放电方向上已空的蓄能石按电动势 0 重解；按 0 重解后电流反成充电方向的空格断开（电流 0）。直到状态不再变化；

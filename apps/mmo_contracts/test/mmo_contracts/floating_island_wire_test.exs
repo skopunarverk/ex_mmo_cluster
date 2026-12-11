@@ -11,13 +11,13 @@ defmodule MmoContracts.FloatingIslandWireTest do
   @id %Session.Identity{session_epoch: 7, scene_id: 1, scene_epoch: 3}
 
   test "Hello 协议版本升至 64 且严格拒绝旧版本 63 / 61" do
-    assert Codec.protocol_version() == 64
-    hello = %Session.Hello{protocol_version: 64, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+    assert Codec.protocol_version() == 65
+    hello = %Session.Hello{protocol_version: 65, kernel_id: <<1::256>>, profile_id: <<2::256>>}
     assert {:ok, packet} = Codec.encode(hello)
     bytes = IO.iodata_to_binary(packet)
     assert {:ok, ^hello} = Codec.decode(bytes)
 
-    <<prefix::binary-size(9), 64::16, tail::binary>> = bytes
+    <<prefix::binary-size(9), 65::16, tail::binary>> = bytes
     assert {:error, _} = Codec.decode(prefix <> <<63::16>> <> tail)
     assert {:error, _} = Codec.decode(prefix <> <<61::16>> <> tail)
   end

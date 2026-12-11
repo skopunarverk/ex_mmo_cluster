@@ -27,7 +27,8 @@ defmodule MmoContracts.Session.Codec do
   #           由服务端按玩家当前位置到目的信标核心计算读条时长；目的信标仍须非空、完好且已调谐（公共信标除外）。
   # Hello 64：水陆通用单次蹬墙跳 + 摸沿翻越——Session.State 扩展 wall_kick_used / mantle_phase / mantle_ticks_left / mantle_target
   #           （51 B → 78 B）；Movement.InputFrame.action_flags 开放 bit 2 = ACTION_JUMP_HOLD (4)（@valid_action_mask = 7）。
-  @protocol_version 64
+  # Hello 65：超电磁炮双路线——Voxel.Codec 结构 `coupling_mask` 开放位 6（`:conduct` = 64），允许 `caster == 0` 承载世界电路发射的物理轨道炮弹丸。
+  @protocol_version 65
   @max_weather_frame_span_us 86_400_000_000
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()

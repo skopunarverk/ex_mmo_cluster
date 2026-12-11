@@ -1802,6 +1802,40 @@ defmodule VoxelRegion.Magic.Structure do
   end
 
   @doc """
+  电磁穿甲动能机械做功出账（路线 B / C）：高速穿甲击碎体素格时，从飞行结构的 `kinetic_mj` 中扣除实际机械做功
+  `actual = min(kinetic_mj, work_mj)` 并记入 `structure_mech_work_mj`（不再重复沉积为热）；账目严格整数闭合。
+  """
+  @spec consume_kinetic_work(t(), non_neg_integer()) :: {t(), outputs()}
+  def consume_kinetic_work(%__MODULE__{status: :running, kinetic_mj: kinetic} = s, work_mj)
+      when is_integer(work_mj) and work_mj > 0 do
+    before = stored_mj(s)
+    actual = min(kinetic, work_mj)
+    next_s = %{s | kinetic_mj: kinetic - actual}
+
+    {next_s,
+     %{
+       requests: [],
+       events: [],
+       triggered: [],
+       ledger: ledger(before, next_s, %{}, %{structure_mech_work_mj: actual}),
+       metrics: %{mech_work_mj: actual}
+     }}
+  end
+
+  def consume_kinetic_work(%__MODULE__{} = s, _work_mj) do
+    before = stored_mj(s)
+
+    {s,
+     %{
+       requests: [],
+       events: [],
+       triggered: [],
+       ledger: ledger(before, s, %{}, %{}),
+       metrics: %{mech_work_mj: 0}
+     }}
+  end
+
+  @doc """
   散解即终止（断供衰竭类型 `:exhausted`，线上 live 3）：不经规则、不收调整耗散，按释放形态一次释放全部储能。
   World 只在两处调用（决策稿 §5.1“恢复”、切片 5 §14）：冷重启恢复时仍在飞行的结构（飞行以墙钟与当时人物为准，
   停机间隙不可追溯，W5-5），以及飞行离开 World 能读出 canonical 的范围（`World.Projectiles` 的显式终止规则）。

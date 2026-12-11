@@ -247,7 +247,11 @@ defmodule VoxelRegion.World.Projectiles do
         commit(Structures.hit_structure(state, id, target_id, t, point, normal))
 
       {:terrain, t, point, target} ->
-        commit(Structures.land(state, id, t, point, target))
+        if :conduct in body.coupling and is_number(body.mass_g) and body.mass_g > 0 do
+          commit(Structures.pierce_terrain(state, id, t, point, target, age, sampled_us))
+        else
+          commit(Structures.land(state, id, t, point, target))
+        end
 
       {:domain, t, reason} ->
         Logger.warning(
@@ -310,15 +314,21 @@ defmodule VoxelRegion.World.Projectiles do
         }
 
         macros = for t <- dead, t.granularity == 0, do: {VoxelRegion.Damage.macro(t), 0}
+        removed_micros = for t <- dead, t.granularity == 1, do: t.micro
         owners = MapSet.new(for t <- dead, t.granularity == 2, do: t.owner)
         attachments = MapSet.new(for t <- dead, t.granularity == 3, do: t.incarnation)
+
+        settlement =
+          %{property_states: rows}
+          |> Map.merge(clean)
+          |> then(&if(removed_micros != [], do: Map.put(&1, :removed_micros, removed_micros), else: &1))
 
         {:ok, next} =
           VoxelRegion.World.Liquids.commit_liquid(
             state,
             :system,
             %{},
-            Map.merge(%{property_states: rows}, clean),
+            settlement,
             macros,
             owners,
             attachments

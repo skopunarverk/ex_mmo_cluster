@@ -121,6 +121,7 @@ defmodule VoxelRegion.World.Edits do
     {liquid_changes, settlement} = Map.pop(settlement, :liquid_changes, %{})
     {liquid_wake, settlement} = Map.pop(settlement, :liquid_wake, true)
     {placed, settlement} = Map.pop(settlement, :placed, %{})
+    {removed_micros, settlement} = Map.pop(settlement, :removed_micros, [])
 
     liquid_dirty = Enum.map(Map.keys(liquid_changes), &{0,&1})
     state = put_liquid(state, liquid_changes)
@@ -143,6 +144,43 @@ defmodule VoxelRegion.World.Edits do
           |> then(fn s ->
             %{s | instances: Payloads.prune_instances(s)}
           end)
+
+    # 精确移除单个微格槽（例如工坊轨道炮电枢出膛），保留同宏格内导轨与其余微格槽不受牵连。
+    {micro_removed_cells, state} =
+      Enum.reduce(removed_micros, {[], state}, fn micro, {cells, s} ->
+        {cell, slot} = VoxelRegion.Prefab.macro_slot(micro)
+
+        case Map.fetch(s.refined, cell) do
+          {:ok, refined} ->
+            slots = VoxelRegion.RefinedSlots.to_map(refined)
+
+            if Map.has_key?(slots, slot) do
+              next_slots = Map.delete(slots, slot)
+              s = put_refined(s, cell, next_slots)
+
+              s =
+                if map_size(next_slots) == 0 do
+                  s
+                  |> put_macro_owner(cell, nil)
+                  |> put_liquid(%{cell => 0})
+                  |> Map.put(:placed_by, chunk_delete(s.placed_by, cell))
+                else
+                  s
+                end
+
+              # 与 `Prefabs.clear_subtree/3` 同口径：细分格宏层 overlay 始终为空格 0，写入后供 `Payloads.region_afterimages/4` 增量复用。
+              s = put_overlay(s, 0, cell, {0, MmoContracts.Voxel.Skins.uniform(0)})
+              {[cell | cells], s}
+            else
+              {cells, s}
+            end
+
+          :error ->
+            {cells, s}
+        end
+      end)
+
+    removed_cells = Enum.uniq(removed_cells ++ micro_removed_cells)
 
     # 地面花草失去支撑即消失：下方格变成不挡移动的材质（挖空、液体、花草）时，同一事务里清掉上面的花草。
     # 本笔已写格的查找集合：逐格查上方是否也在本笔里（列表 keymember 会使大批量编辑 O(E²)）。

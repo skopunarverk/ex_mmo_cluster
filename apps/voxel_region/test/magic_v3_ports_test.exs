@@ -98,8 +98,8 @@ defmodule VoxelRegion.MagicV3PortsTest do
 
     assert c.v6.version == 6
     assert Base.encode16(c.v6.digest, case: :lower) == @v6_digest
-    assert map_size(c.v6.symbols) == 27
-    assert map_size(c.v6.reserved) == 20
+    assert map_size(c.v6.symbols) == 28
+    assert map_size(c.v6.reserved) == 19
     assert map_size(c.v6.retired) == 18
     assert length(@retired_indices) == 18
     assert c.v6.limits.counts.n_rule == 4
