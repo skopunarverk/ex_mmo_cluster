@@ -402,6 +402,21 @@ GeoAnchor {
 - **残余边界（按 §6.3 后续按需接入，未在首版硬塞）**：
   - 线上客户端近场分期虚影协议（将客户端按键对齐触发转发至 `WorldServer.CityProject.execute_unit/4`）以及可选的工单发包/经济托管（`WorldServer.Economy`）待线上多人联机玩法联调时正交挂载。
 
+---
+
+## 11. 2026-12-11 交接快照与下步计划
+
+- **当前状态**：P0–P4 核心主线全部实现并本地提交（未推送）：
+  - `ex_mmo_cluster`（`master` `42bb5c4c`）：契约、单点编译器、出口 A `VXPL`、P3 批量填装与 CLI、P4 出口 B 权威闭环（WSL 全仓零警告编译，23/23 联合测试全绿）；
+  - `Voxim-city-planner`（`feat/city-planner-p1` `54d90369`）：3D 规划沙盘、CS2 交互编辑、静止预览昼夜、Prefab 参考笼回填、一键异步调用 WSL 作者 CLI（6/6 无头单测 + Real-RHI 零报错，主工作树 `../Voxim` 保持洁净）；
+  - `sekai-cities-roads`（`research/cities-and-roads` `a180704`）：`LocalCityPlan <-> CityPlan` 双向桥接与 `LocalOverride` CLI。
+- **下一步优先级（新会话接力顺序）**：
+  1. 消化用户对 `Voxim-city-planner` 3D 规划台的实际试用反馈；
+  2. 补齐出口 B 线上联机最后一公里：`WorldServer.CityProject` 批准修订 PG 持久化 + `mmo_contracts`/`gate_server` 薄施工键 opcode + Voxim 客户端近场分期虚影按键触发施工 + 真实双客户端与 `NpcServer.Skills.CityBuild` 联机实跑验收；
+  3. 复审将 `Voxim-city-planner` 合回主仓 `../Voxim`、退役历史一次性 `VCTY` 脚本并在用户批准后推送。
+- 详细接力索引与试用操作说明同步维护于 [`_session-handoff.md`](./_session-handoff.md)。
+
+
 
 
 
