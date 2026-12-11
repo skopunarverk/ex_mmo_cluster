@@ -197,7 +197,7 @@ defmodule VoxelRegion.World.Structures do
     has_contact? = has_contact_coupling?(group)
     half = half(shape)
     massless = shape["mass_g"] == nil
-    velocity = throw_velocity(group, direction)
+    velocity = throw_velocity(group, quote, direction)
     horizon = fn {_, y, _} -> flight_horizon_s(quote, velocity, massless, drop_m(actor, y)) end
 
     case group.form_anchor.id do
@@ -347,7 +347,7 @@ defmodule VoxelRegion.World.Structures do
   下降高度（t_fall 随 D 单调增，取上界）。与 `launch/7` 的预测同一套公式。
   """
   def flight_plan(actor, request, %Group{} = group, quote, %Catalog{} = catalog) do
-    velocity = throw_velocity(group, request.direction)
+    velocity = throw_velocity(group, quote, request.direction)
 
     if velocity != {0.0, 0.0, 0.0} do
       massless = shape_params(group)["mass_g"] == nil
@@ -372,11 +372,18 @@ defmodule VoxelRegion.World.Structures do
     end
   end
 
-  # 〈投〉初速（m/s）：方向 × speed_mmps / 1000；没有〈投〉为零。
-  defp throw_velocity(group, {dx, dy, dz}) do
-    case Enum.find(group.motion, &(&1.id == "act.throw")) do
-      %{params: %{"speed_mmps" => v}} -> {dx * v / 1000, dy * v / 1000, dz * v / 1000}
-      nil -> {0.0, 0.0, 0.0}
+  # 〈投〉初速（m/s）：带电磁耦合 `cpl.conduct` 时取报价经 `Electromagnetism.accelerate/5` 算出的加速后终速；
+  # 否则取方向 × speed_mmps / 1000；没有〈投〉为零。
+  defp throw_velocity(group, quote, {dx, dy, dz}) do
+    case {Enum.find(group.motion, &(&1.id == "act.throw")), Map.get(quote, :launch_speed_mps)} do
+      {%{}, speed} when is_number(speed) and speed > 0 ->
+        {dx * speed, dy * speed, dz * speed}
+
+      {%{params: %{"speed_mmps" => v}}, _} ->
+        {dx * v / 1000, dy * v / 1000, dz * v / 1000}
+
+      {nil, _} ->
+        {0.0, 0.0, 0.0}
     end
   end
 
@@ -529,7 +536,8 @@ defmodule VoxelRegion.World.Structures do
             capacity: "cpl.capacity",
             disrupt: "int.disrupt",
             contact: "cpl.contact",
-            rate: "cpl.rate"
+            rate: "cpl.rate",
+            conduct: "cpl.conduct"
           ],
           Enum.any?(group.quality, &(&1.id == id)),
           do: name
@@ -754,7 +762,7 @@ defmodule VoxelRegion.World.Structures do
       size1_m: body.size1_m,
       size2_mm: body.size2_mm,
       size3_mm: body.size3_mm,
-      proto_id: 0,
+      proto_id: Map.get(body, :proto_id, 0),
       coupling: body.coupling,
       anchor_type: body.anchor_type,
       anchor_ref: <<0::96>>,
@@ -985,8 +993,9 @@ defmodule VoxelRegion.World.Structures do
   结构（没有收件人的队列在释放时就已删除），每条事件形状合法、`seq` 早于恢复时的事务序号（事件随它自己的终止事务或其后的
   事务落盘）。不合法时抛出 `voxel_structure_restore_failed releases reason=…`。
   """
-  def restore(%{thermal: %{structures: records} = thermal, magic: magic} = state) do
+  def restore(%{thermal: %{structures: records} = thermal} = state) do
     commit_tick = Map.get(thermal, :commit_tick, 0)
+    magic = catalog_for(state)
 
     structures =
       Map.new(records, fn {id, record} ->
@@ -1072,12 +1081,15 @@ defmodule VoxelRegion.World.Structures do
                origin velocity t0_us flight_s rest contact flight)a
 
   defp body?(%{shape: shape, half: {a, b, c}, flight_s: flight, caster: caster, anchor_type: anchor} = body) do
-    keys = if anchor == @body_anchor, do: [:target_life_generation | @body_keys], else: @body_keys
+    keys = @body_keys
+    keys = if anchor == @body_anchor, do: [:target_life_generation | keys], else: keys
+    keys = if Map.has_key?(body, :proto_id), do: [:proto_id | keys], else: keys
 
     Enum.sort(Map.keys(body)) == Enum.sort(keys) and shape in 0..2 and
       Enum.all?([a, b, c], &(is_number(&1) and &1 > 0)) and
       is_number(flight) and flight >= 0 and is_integer(caster) and
-      body.controller in MagicAdmission.controllers() and
+      body.controller in [:world | MagicAdmission.controllers()] and
+      (not Map.has_key?(body, :proto_id) or (is_integer(body.proto_id) and body.proto_id in 0..65_535)) and
       Enum.all?([body.origin, body.rest, body.velocity], &vector?/1) and
       (body.contact == nil or
          match?(%{target: %{granularity: _}, key: _, cell: {_, _, _}}, body.contact)) and
@@ -1378,7 +1390,7 @@ defmodule VoxelRegion.World.Structures do
     else
       started = System.monotonic_time(:microsecond)
       now_us = MmoContracts.ServerTime.server_us(state.server_clock)
-      catalog = state.magic
+      catalog = catalog_for(state)
 
       # 已冻结人物命中交付的结构不步进（不出账、不计时、不触发），等目标接纳结果在投射物提交点终止（沿 v1 合同）；
       # 它们也不是干预场的目标（设计 §7.3 末条“冻结期不可驱散”）。
@@ -1722,9 +1734,10 @@ defmodule VoxelRegion.World.Structures do
   """
   def land(state, id, age_s, point, target) do
     entry = Map.fetch!(all(state), id)
+    catalog = catalog_for(state)
     body = %{entry.body | flight: nil, flight_s: age_s, rest: point, contact: contact(target)}
     v_p = Semblance.velocity(body.velocity, age_s, body.massless)
-    has_contact_layer = Structure.contact_enabled?(entry.structure)
+    has_contact_layer = Structure.contact_enabled?(entry.structure) or :conduct in body.coupling
 
     {state, damage_rows, dead_targets, impact_burst} =
       if has_contact_layer and is_number(body.mass_g) and body.mass_g > 0 do
@@ -1741,7 +1754,7 @@ defmodule VoxelRegion.World.Structures do
     {s, kinetic} = Structure.settle_kinetic(entry.structure)
 
     {s, triggered} =
-      Structure.evaluate_rules(s, %{contact: true, contact_hit: true}, s.last_tick + 1, state.magic)
+      Structure.evaluate_rules(s, %{contact: true, contact_hit: true}, s.last_tick + 1, catalog)
 
     {site, state} = site_at(state, body)
     {state, extra} = finish_contact(state, id, %{entry | body: body}, s, [kinetic], triggered, site, :terrain)
@@ -1755,6 +1768,397 @@ defmodule VoxelRegion.World.Structures do
       end
 
     {state, extra}
+  end
+
+  # 单拍连续穿甲上限，防止异常零防御几何死循环。
+  @max_pierce_voxels 8
+  # 与 Momentum.voxel_mechanical_damage 同口径的体素击碎机械能换算（200 J/HP）。
+  @pierce_j_per_hp 200.0
+
+  @doc """
+  电磁高速多格连续穿甲（路线 B 工坊轨道炮与路线 C 魔法 `cpl.conduct` 共用）：
+  当携带 `:conduct` 耦合且 `mass_g > 0` 的飞行结构命中可破坏非液体体素格时：
+  - 以与 `Momentum.voxel_mechanical_damage/2` 同口径计算击碎该格所需动能 `break_j = (hp + defense) * 200.0`；
+  - 若结构当前动能 `kinetic_mj > break_mj`，立即击碎该格并记入 `dead`，按 `Structure.consume_kinetic_work/2`
+    整数扣除 `kinetic_mj` 计入 `structure_mech_work_mj`，追加独立 `Bursts.mechanical_impact`，按剩余动能重算速度
+    `v' = sqrt(2 * E'_k / m)` 并沿当前射线继续穿行后续格（单拍上限 8 格）；
+  - 剩余动能不足以击穿下一格时，在阻停格走正常 `land/5` 结算机械伤与终态 `fire.blast`；
+  - 穿出墙体进入空域时，刷新飞行弹道锚点并保留降低后的速度继续飞行。
+  """
+  def pierce_terrain(state, id, t_hit, point, target, age, sampled_us) do
+    entry = Map.fetch!(all(state), id)
+    body = entry.body
+    launch_origin = Map.get(body, :launch_origin, body.origin)
+    now_us = sampled_us || MmoContracts.ServerTime.server_us(state.server_clock)
+    v_hit = Semblance.velocity(body.velocity, t_hit, body.massless)
+    rem_dt = max(0.0, age - t_hit)
+
+    acc = %{
+      rows: [],
+      dead: [],
+      bursts: %{},
+      broken_keys: MapSet.new(),
+      count: 0,
+      launch_origin: launch_origin
+    }
+
+    pierce_step(state, id, entry, entry.structure, body, t_hit, point, target, v_hit, rem_dt, now_us, acc)
+  end
+
+  defp pierce_step(state, id, entry, s, body, t_hit, point, target, v_now, rem_dt, now_us, acc) do
+    case pierce_break_mj(state, body, target, acc.count) do
+      {:pierce, existing, break_mj} when s.kinetic_mj > break_mj ->
+        row = %{existing | hp: 0.0, flags: 1, seq: state.seq + 1, request_id: 0}
+        {next_s, work_out} = Structure.consume_kinetic_work(s, break_mj)
+        state = account(state, [work_out.ledger], zero_deposit())
+
+        # 每击穿一格产出唯一引用键的机械撞击事件，避免同拍多格穿甲互相覆盖。
+        burst_id = {state.seq + 1, acc.count + 1}
+        rad = max(elem(body.half, 0) * 2.0, 0.5)
+        impact_burst = Bursts.mechanical_impact(burst_id, target_center(target), rad, break_mj, now_us, entry.wire.temperature_k)
+
+        m_kg = body.mass_g / 1000.0
+        v_rem = :math.sqrt(2.0 * (next_s.kinetic_mj / 1000.0) / m_kg)
+        {ux, uy, uz} = unit_velocity(v_now, body.velocity)
+        next_v = {ux * v_rem, uy * v_rem, uz * v_rem}
+
+        next_acc = %{
+          acc
+          | rows: [row | acc.rows],
+            dead: [row | acc.dead],
+            bursts: Map.merge(acc.bursts, impact_burst),
+            broken_keys: MapSet.put(acc.broken_keys, Damage.key(target)),
+            count: acc.count + 1
+        }
+
+        Logger.info(
+          "voxel_railgun_pierce sid=#{inspect(id)} cid=#{body.caster} step=#{next_acc.count} " <>
+            "cell=#{inspect(Damage.macro(target))} material=#{target.material} break_mj=#{break_mj} " <>
+            "rem_kinetic_mj=#{next_s.kinetic_mj} v_rem_mps=#{Float.round(v_rem, 2)}"
+        )
+
+        continue_after_pierce(state, id, entry, next_s, body, point, next_v, rem_dt, now_us, next_acc)
+
+      _ ->
+        # 阻停格：先同步已扣除的动能与当前弹道锚点，再走正常 `land/5` 触发终态撞击与爆发。
+        {state, land_age} =
+          if acc.count > 0 do
+            anchored = %{
+              body
+              | origin: point,
+                velocity: v_now,
+                t0_us: now_us,
+                flight_s: 0.0,
+                rest: point,
+                flight: %{body.flight | age_s: 0.0}
+            }
+
+            {put_entry(state, id, %{entry | structure: s, body: anchored}), 0.0}
+          else
+            {state, t_hit}
+          end
+
+        {state, land_extra} = land(state, id, land_age, point, target)
+        land_extra = preserve_launch_origin(land_extra, id, acc.launch_origin)
+        {state, merge_pierce_extra(land_extra, acc)}
+    end
+  end
+
+  defp continue_after_pierce(state, id, entry, s, body, from_point, next_v, rem_dt, now_us, acc) do
+    # 沿更新后的速度在本拍剩余时长内继续分段求交（最小保留一小步以便穿出当前格并命中紧邻下层墙）。
+    probe_dt = max(rem_dt, 0.005)
+    segments = Semblance.flight_segments(%{origin: from_point, velocity: next_v, age_s: 0.0, massless: body.massless}, probe_dt)
+
+    case walk_piercing(segments, body.half, state, acc.broken_keys) do
+      {{:terrain, dt_used, next_point, next_target}, state} ->
+        v_at_next = Semblance.velocity(next_v, dt_used, body.massless)
+        next_rem = max(0.0, rem_dt - dt_used)
+        pierce_step(state, id, entry, s, body, dt_used, next_point, next_target, v_at_next, next_rem, now_us, acc)
+
+      {{:domain, _dt_used, reason}, state} ->
+        Logger.warning("voxel_structure_out_of_domain sid=#{inspect(id)} reason=#{inspect(reason)} after_pierce=#{acc.count}")
+        anchored = %{body | origin: from_point, velocity: next_v, t0_us: now_us, flight_s: 0.0, rest: from_point, flight: %{body.flight | age_s: 0.0}}
+        state = put_entry(state, id, %{entry | structure: s, body: anchored})
+        {state, disp_extra} = dissipate(state, id, :out_of_domain)
+        disp_extra = preserve_launch_origin(disp_extra, id, acc.launch_origin)
+        {state, merge_pierce_extra(disp_extra, acc)}
+
+      {nil, state} ->
+        # 穿出墙体进入空域：按剩余时长推进位置并刷新飞行锚点，同时保留原始出膛点以便终态线记录绘出完整弹道。
+        end_pos = Semblance.position(from_point, next_v, rem_dt, body.massless)
+        end_v = Semblance.velocity(next_v, rem_dt, body.massless)
+
+        next_body =
+          %{
+            body
+            | origin: end_pos,
+              velocity: end_v,
+              t0_us: now_us,
+              flight_s: 0.0,
+              rest: end_pos,
+              flight: %{body.flight | age_s: 0.0}
+          }
+          |> Map.put(:launch_origin, acc.launch_origin)
+
+        state = put_entry(state, id, %{entry | structure: s, body: next_body})
+        base_extra = %{structures: %{id => record(next_body, entry.wire, 1)}}
+        {state, merge_pierce_extra(base_extra, acc)}
+    end
+  end
+
+  # 穿甲终态线记录保留最初出膛点作为 `origin`，确保客户端电离光柱完整覆盖炮口到末次落点全段。
+  defp preserve_launch_origin(extra, id, launch_origin) do
+    case extra do
+      %{structures: %{^id => %{live: live} = rec} = structs} when live != 1 ->
+        %{extra | structures: Map.put(structs, id, %{rec | origin: launch_origin})}
+
+      _ ->
+        extra
+    end
+  end
+
+  defp walk_piercing([], _half, state, _broken_keys), do: {nil, state}
+
+  defp walk_piercing([{t0, t1, a, b} | rest], half, state, broken_keys) do
+    case VoxelRegion.World.Projectiles.readable(state, a, b) do
+      {:error, reason, state} ->
+        {{:domain, t0, reason}, state}
+
+      {:ok, state} ->
+        cast_fn = fn orig, dir, len, s -> cast_skipping(orig, dir, len, s, broken_keys) end
+
+        case Semblance.segment(a, b, half, state, cast_fn) do
+          {nil, state} ->
+            walk_piercing(rest, half, state, broken_keys)
+
+          {{fraction, point, target}, state} ->
+            {{:terrain, t0 + (t1 - t0) * fraction, point, target}, state}
+        end
+    end
+  end
+
+  defp cast_skipping(origin, direction, length, state, broken_keys) do
+    at = fn micro, s ->
+      {target, s} = target_at(micro, s)
+
+      if target != nil and not MapSet.member?(broken_keys, Damage.key(target)) do
+        {{target, micro}, s}
+      else
+        {nil, s}
+      end
+    end
+
+    case Damage.raycast(origin, direction, length, state, at) do
+      {:ok, hit, state} -> {hit, state}
+      {:error, :no_target, state} -> {nil, state}
+    end
+  end
+
+  defp pierce_break_mj(%{properties: nil}, _body, _target, _count), do: :stop
+  defp pierce_break_mj(_state, _body, _target, count) when count >= @max_pierce_voxels, do: :stop
+
+  defp pierce_break_mj(state, body, target, _count) do
+    macro = Damage.macro(target)
+
+    cond do
+      not Access.writable?({:character, body.caster}, state.protection, [macro]) ->
+        :stop
+
+      VoxelRegion.Phase.liquid?(target.material) ->
+        :stop
+
+      true ->
+        existing = VoxelRegion.World.Canonical.property_state(state, target)
+        material = Map.get(state.properties.materials, target.material)
+        defense = if material, do: Map.get(material, "defense", 0.0), else: 0.0
+        break_j = (existing.hp + defense) * @pierce_j_per_hp
+        break_mj = max(1, round(break_j * 1000.0))
+        {:pierce, existing, break_mj}
+    end
+  end
+
+  defp merge_pierce_extra(extra, %{rows: [], dead: [], bursts: b}) when map_size(b) == 0, do: extra
+
+  defp merge_pierce_extra(extra, acc) do
+    extra = merge_bursts(extra, acc.bursts)
+    pierce_rows = Enum.reverse(acc.rows)
+    pierce_dead = Enum.reverse(acc.dead)
+
+    case Map.get(extra, :_voxel_damage) do
+      nil ->
+        Map.put(extra, :_voxel_damage, %{rows: pierce_rows, dead: pierce_dead})
+
+      %{rows: r, dead: d} ->
+        Map.put(extra, :_voxel_damage, %{rows: pierce_rows ++ r, dead: pierce_dead ++ d})
+    end
+  end
+
+  defp target_center(%{granularity: 0} = target) do
+    {mx, my, mz} = Damage.macro(target)
+    {mx + 0.5, my + 0.5, mz + 0.5}
+  end
+
+  defp target_center(%{micro: {x, y, z}}), do: {(x + 0.5) / 8.0, (y + 0.5) / 8.0, (z + 0.5) / 8.0}
+
+  defp unit_velocity({vx, vy, vz}, fallback) do
+    len = :math.sqrt(vx * vx + vy * vy + vz * vz)
+
+    if len > 1.0e-9 do
+      {vx / len, vy / len, vz / len}
+    else
+      {fx, fy, fz} = fallback
+      flen = :math.sqrt(fx * fx + fy * fy + fz * fz)
+      if flen > 1.0e-9, do: {fx / flen, fy / flen, fz / flen}, else: {1.0, 0.0, 0.0}
+    end
+  end
+
+  defp zero_deposit, do: %{leak_mj: 0, heat_mj: 0, thermal_mj: 0, radiation_mj: 0, cells: MapSet.new()}
+
+  @doc """
+  工坊轨道炮涌现发射（路线 B，`World.Thermal.settle_run/2` 调用）：
+  将 `Electromagnetism.detect_launches/4` 产出的电枢发射记录转化为 `caster: 0`、`controller: :world` 的高速飞行结构，
+  写入 `state.thermal.structures`、计入 `structure_created_mj` 并产出炮口 `Bursts.mechanical_impact` 与结构出生记录。
+  """
+  def spawn_railgun_launches(state, [], _tick), do: {state, %{}}
+
+  def spawn_railgun_launches(state, launches, tick) do
+    catalog = catalog_for(state)
+    now_us = MmoContracts.ServerTime.server_us(state.server_clock)
+    next_seq = state.seq + 1
+    {release_index, _} = Enum.find(catalog.symbols, fn {_, sym} -> sym.id == "resp.release" end)
+
+    release_rule = %{
+      priority: 0,
+      readings: [%{kind: :contact, pending: false}],
+      responses: [%VoxelRegion.Magic.Program.Glyph{index: release_index, id: "resp.release", params: %{}}],
+      backup: :none,
+      backup_response: nil,
+      fired_tick: nil
+    }
+
+    {state, records, bursts} =
+      launches
+      |> Enum.with_index()
+      |> Enum.reduce({state, %{}, %{}}, fn {launch, idx}, {s_acc, recs, b_acc} ->
+        id = {next_seq, idx}
+        {dx, dy, dz} = launch.direction
+        velocity = {dx * launch.speed_mps, dy * launch.speed_mps, dz * launch.speed_mps}
+        # 纯物理金属电枢只携带电磁加速转化出的真实动能 `kinetic_mj`，不虚构额外魔法储能 `e_op_mj`，
+        # 撞停时仅按真实剩余动能结算机械破损、碎石撞击与局部热沉积，不凭空引爆大火球。
+        e_cap_mj = max(1_000_000, launch.kinetic_mj * 2)
+
+        struct_val = %Structure{
+          id: id,
+          born_tick: tick,
+          last_tick: tick,
+          units: 2.0,
+          precision: 1.0,
+          volume_m3: 0.125 * 0.125 * 0.125,
+          e_cap_mj: e_cap_mj,
+          e_min_mj: 1,
+          phi_cap_w: 500_000.0,
+          r_base_per_s: 0.0,
+          t_ref_k: 293.15,
+          c_th_j_per_k: nil,
+          e_op_mj: 1,
+          e_th_mj: 0,
+          kinetic_mj: launch.kinetic_mj,
+          pending_leak_mj: 0,
+          glow_w: 0,
+          glow_capable: false,
+          contact_layer: %{
+            load_cap_mj: max(200_000_000, launch.kinetic_mj * 4),
+            thickness_mm: 50,
+            enabled: true,
+            absorbed_mj: 0
+          },
+          rules: [release_rule],
+          status: :running
+        }
+
+        body = %{
+          caster: 0,
+          controller: :world,
+          combat_scope: nil,
+          shape: 1,
+          half: {0.0625, 0.0625, 0.0625},
+          size1_m: 0.0625,
+          size2_mm: 63,
+          size3_mm: 63,
+          proto_id: launch.armature.material,
+          mass_g: launch.mass_g,
+          massless: false,
+          ends_on_contact: true,
+          coupling: [:conduct, :contact],
+          anchor_type: 0,
+          origin: launch.origin,
+          velocity: velocity,
+          t0_us: now_us,
+          flight_s: 1.0,
+          rest: launch.origin,
+          contact: nil,
+          flight: %{age_s: 0.0, source: nil}
+        }
+
+        wire = %{
+          load: 0,
+          coherence: 255,
+          status: [:flying],
+          failed_segments: 0,
+          temperature_k: 950.0,
+          glow_w: 0.0
+        }
+
+        entry = %{structure: struct_val, body: body, wire: wire}
+        created_mj = stored_mj(%{id => entry})
+
+        thermal =
+          s_acc.thermal
+          |> Map.put(:active, true)
+          |> Map.put(:commit_tick, tick)
+          |> Map.update(:structures, %{id => entry}, &Map.put(&1, id, entry))
+          |> Map.update(:structure_created_mj, created_mj, &(&1 + created_mj))
+
+        muzzle_burst =
+          Bursts.mechanical_impact(
+            {next_seq, idx + 1000},
+            launch.origin,
+            0.5,
+            launch.kinetic_mj,
+            now_us,
+            1600.0
+          )
+
+        Logger.info(
+          "voxel_railgun_launch sid=#{inspect(id)} micro=#{inspect(launch.armature.material)} " <>
+            "origin=#{inspect(launch.origin)} direction=#{inspect(launch.direction)} speed_mps=#{Float.round(launch.speed_mps, 2)} " <>
+            "current_a=#{Float.round(launch.current_a, 1)} rail_length_m=#{Float.round(launch.rail_length_m, 3)} " <>
+            "kinetic_mj=#{launch.kinetic_mj} total_cost_mj=#{launch.total_cost_mj} arc_loss_mj=#{launch.arc_loss_mj}"
+        )
+
+        {%{s_acc | thermal: thermal}, Map.put(recs, id, record(body, wire, 1)), Map.merge(b_acc, muzzle_burst)}
+      end)
+
+    extra =
+      [structures: records, bursts: bursts]
+      |> Enum.reject(fn {_, m} -> m == %{} end)
+      |> Map.new()
+
+    {state, extra}
+  end
+
+  defp catalog_for(%{magic: %Catalog{} = catalog}), do: catalog
+
+  defp catalog_for(_state) do
+    case :persistent_term.get({__MODULE__, :default_catalog}, nil) do
+      %Catalog{} = catalog ->
+        catalog
+
+      nil ->
+        catalog = Catalog.load(Catalog.published_path())
+        :persistent_term.put({__MODULE__, :default_catalog}, catalog)
+        catalog
+    end
   end
 
   @doc """
@@ -1776,8 +2180,9 @@ defmodule VoxelRegion.World.Structures do
         e_op_mj: entry.structure.e_op_mj
       )
 
+    catalog = catalog_for(state)
     now_us = MmoContracts.ServerTime.server_us(state.server_clock)
-    {shield_s, load_out} = Structure.apply_contact_load(shield_entry.structure, load_mj, state.magic)
+    {shield_s, load_out} = Structure.apply_contact_load(shield_entry.structure, load_mj, catalog)
     {shield_site, state} = site_at(state, shield_entry.body)
     {state, shield_extra, shield_collapsed, shield_failed} =
       settle_shield_hit(state, target_id, shield_entry, shield_s, load_out, shield_site)
@@ -1790,7 +2195,7 @@ defmodule VoxelRegion.World.Structures do
     {s, kinetic} = Structure.settle_kinetic(entry.structure)
 
     {s, triggered} =
-      Structure.evaluate_rules(s, %{contact: true, contact_hit: true}, s.last_tick + 1, state.magic)
+      Structure.evaluate_rules(s, %{contact: true, contact_hit: true}, s.last_tick + 1, catalog)
 
     {site, state} = site_at(state, body)
     {state, proj_extra} =
@@ -1809,13 +2214,14 @@ defmodule VoxelRegion.World.Structures do
   end
 
   defp settle_shield_hit(state, target_id, shield_entry, shield_s, load_out, shield_site) do
+    catalog = catalog_for(state)
     {state, deposit} = execute(state, shield_site, load_out.requests)
     state = account(state, [load_out.ledger], deposit)
 
     if shield_s.status != :running do
       {:terminated, ending} = shield_s.status
       released_mj = Enum.sum(for {:terminated, _, %{released_mj: mj}} <- load_out.events, do: mj)
-      wire = Structure.refresh_wire(shield_s, shield_entry.wire, state.magic)
+      wire = Structure.refresh_wire(shield_s, shield_entry.wire, catalog)
       state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, target_id))}
       {state, bursts} = release(state, target_id, shield_entry.body.rest, released_mj, shield_entry.body, wire.temperature_k)
       log_end(state, target_id, shield_entry.body, ending, shield_s.last_tick + 1, released_mj, deposit, shield_site, "hit=shield_collapsed")
@@ -1829,13 +2235,13 @@ defmodule VoxelRegion.World.Structures do
           shield_s,
           %{contact: false, contact_hit: true, now_us: now_us},
           shield_s.last_tick + 1,
-          state.magic
+          catalog
         )
 
-      {final_s, resp_outs, ending} = apply_contact_triggers(shield_s, triggered, state.magic, now_us)
+      {final_s, resp_outs, ending} = apply_contact_triggers(shield_s, triggered, catalog, now_us)
       {state, resp_deposit} = execute(state, shield_site, Enum.flat_map(resp_outs, & &1.requests))
       state = account(state, Enum.map(resp_outs, & &1.ledger), resp_deposit)
-      wire = Structure.refresh_wire(final_s, shield_entry.wire, state.magic)
+      wire = Structure.refresh_wire(final_s, shield_entry.wire, catalog)
 
       if ending != nil do
         released_mj = Enum.sum(for o <- resp_outs, {:terminated, _, %{released_mj: mj}} <- o.events, do: mj)
@@ -2042,12 +2448,14 @@ defmodule VoxelRegion.World.Structures do
     entry = %{entry | body: body, wire: with_flight(entry.wire, false)}
     tick = entry.structure.last_tick + 1
 
+    catalog = catalog_for(state)
+
     {s, triggered} =
-      Structure.evaluate_rules(entry.structure, %{contact: true}, tick, state.magic)
+      Structure.evaluate_rules(entry.structure, %{contact: true}, tick, catalog)
 
     case release_trigger(triggered) do
       {release, contact?} ->
-        {requests, _ledgers, _events} = body_release(s, release, state.magic)
+        {requests, _ledgers, _events} = body_release(s, release, catalog)
         {raw_q_mj, _radiation_mj} = tissue_split(requests, hit.target)
         # 动量切片 3（设计 §8.2）：有质量弹体命中时算唯一非弹性接触分账；转给目标动能的部分不再重复计为热。
         v_p = Semblance.velocity(body.velocity, age_s, body.massless)
@@ -2098,14 +2506,15 @@ defmodule VoxelRegion.World.Structures do
   # 地形落地、结构碰撞与人物命中（丢失）的共同收尾：按优先级依次执行非终止响应（如 resp.adjust），
   # 遇 resp.release 即终止并记账；产出终止记录或停住的存在记录。
   defp finish_contact(state, id, entry, s, outputs, triggered, site, hit) do
+    catalog = catalog_for(state)
     # `ending` 是终止事件（未触发时为 nil，结构停住）；线上 live 与日志 type 都由它求出。
-    {final, resp_outs, ending} = apply_contact_triggers(s, triggered, state.magic)
+    {final, resp_outs, ending} = apply_contact_triggers(s, triggered, catalog)
     outputs = outputs ++ resp_outs
 
     {state, deposit} = execute(state, site, Enum.flat_map(outputs, & &1.requests))
     state = account(state, Enum.map(outputs, & &1.ledger), deposit)
     body = entry.body
-    wire = final |> Structure.refresh_wire(with_flight(entry.wire, false), state.magic)
+    wire = final |> Structure.refresh_wire(with_flight(entry.wire, false), catalog)
 
     Logger.info(
       "voxel_structure_flight sid=#{inspect(id)} cid=#{body.caster} phase=#{if body.ends_on_contact, do: "contact", else: "landed"} " <>
@@ -2148,7 +2557,7 @@ defmodule VoxelRegion.World.Structures do
     %{structure: s, body: body, delivery: delivery} = entry = Map.fetch!(all(state), id)
     accepted = match?({:ok, _}, result)
     {release, contact?} = fired_release(s, delivery.tick)
-    {requests, ledgers, events} = body_release(s, release, state.magic)
+    {requests, ledgers, events} = body_release(s, release, catalog_for(state))
     total = Enum.sum(for request <- requests, do: elem(request, 1))
     target_dk_mj = if accepted, do: Map.get(delivery, :target_dk_mj, 0), else: 0
     into_body = if accepted, do: delivery.q_mj + target_dk_mj, else: 0
@@ -2201,7 +2610,7 @@ defmodule VoxelRegion.World.Structures do
   def dissipate(state, id, reason) do
     %{structure: s, body: body} = entry = Map.fetch!(all(state), id)
     {body, _} = settle_flight(body)
-    {ended, out} = Structure.dissipate(s, state.magic)
+    {ended, out} = Structure.dissipate(s, catalog_for(state))
     site = %{deposit: nil, protected: false}
     {state, deposit} = execute(state, site, out.requests)
     state = account(state, [out.ledger], deposit)

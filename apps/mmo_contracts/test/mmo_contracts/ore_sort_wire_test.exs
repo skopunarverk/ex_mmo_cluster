@@ -62,19 +62,19 @@ defmodule MmoContracts.OreSortWireTest do
   end
 
   test "Hello 60：Hello 43/44/45/48/49/53/54/55/56/57 在线边界拒绝" do
-    assert Session.Codec.protocol_version() == 64
+    assert Session.Codec.protocol_version() == 65
 
     {:ok, packet} =
       Session.Codec.encode(%Session.Hello{
-        protocol_version: 64,
+        protocol_version: 65,
         kernel_id: <<1::256>>,
         profile_id: <<2::256>>
       })
 
-    <<prefix::binary-size(9), 0x00, 0x40, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 0x00, 0x41, tail::binary>> = IO.iodata_to_binary(packet)
 
-    assert {:ok, %Session.Hello{protocol_version: 64}} =
-             Session.Codec.decode(prefix <> <<64::16>> <> tail)
+    assert {:ok, %Session.Hello{protocol_version: 65}} =
+             Session.Codec.decode(prefix <> <<65::16>> <> tail)
 
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<57::16>> <> tail)
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<56::16>> <> tail)

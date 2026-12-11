@@ -357,7 +357,7 @@ defmodule VoxelRegion.World.Thermal do
     if continues?(state) do
       run = %{ref: make_ref(), scheduled_due: scheduled_due, damage: state.damage, visited: MapSet.new(),
         remaining: @tick_s, segment: nil, seq: state.seq, busy_us: 0, steps: 0, structure_heat: %{}, structure_edges: %{},
-        kernel: nil, started: System.monotonic_time(:microsecond), powered: false, disturbed: false}
+        railgun_launches: [], kernel: nil, started: System.monotonic_time(:microsecond), powered: false, disturbed: false}
       # 燃烧行在提交之间可被工具、放置等事务改写（已由 touch 并入）或删除：首轮按当前记录过滤。
       work = state.thermal_work
       %{state | thermal_run: run, thermal_work: %{work | builds: 0, burning: ThermalWork.live_burning(work.burning, state.damage)}}
@@ -447,8 +447,18 @@ defmodule VoxelRegion.World.Thermal do
         case prepare_circuit(state, run.visited) do
           {:needs_pages, keys, state} -> {:needs_pages, keys, state}
           {:ready, graph, state} ->
-            {state, visited, duration, powered} = circuit_segment(state, graph, run.remaining, run.visited)
-            {seen(state), %{run | visited: visited, remaining: run.remaining - duration, powered: run.powered or powered}}
+            already_launched = MapSet.new(run.railgun_launches, &Damage.key(&1.armature))
+            {state, visited, duration, powered, launches} =
+              circuit_segment(state, graph, run.remaining, run.visited, already_launched)
+
+            {seen(state),
+             %{
+               run
+               | visited: visited,
+                 remaining: run.remaining - duration,
+                 powered: run.powered or powered,
+                 railgun_launches: run.railgun_launches ++ launches
+             }}
         end
     end
   end
@@ -544,18 +554,41 @@ defmodule VoxelRegion.World.Thermal do
 
     # 零功率、步间无其他事务、本次没有改写任何记录：下一次求解的输入与本次相同，电路不再自行推进。
     # `settled`：交给提交后的转化重判的行键。
-    quiet = not run.powered and not run.disturbed and rows == [] and phase_changes == %{}
+    railgun_launches = Map.get(run, :railgun_launches, [])
+    quiet = not run.powered and not run.disturbed and rows == [] and phase_changes == %{} and railgun_launches == []
     state = if quiet, do: put_in(state.thermal_work.circuit, nil), else: state
     # 结构步进（设计 §5.3 第 1–13 步）：本次提交即热提交拍 tick；沉积请求作为有限热源随同一笔事务提交。
     # 拍号只在有结构时推进（拍号的唯一读者是结构；没有结构的世界热状态与引入结构前逐位相同）。
     tick = Structures.commit_tick(state) + 1
     log_throttle(tick, run.kernel)
     {state, extra} = Structures.tick(state, tick, run.structure_heat, run.structure_edges)
+    {state, railgun_extra} = Structures.spawn_railgun_launches(state, railgun_launches, tick)
+
+    extra =
+      Map.merge(extra, railgun_extra, fn
+        :structures, a, b -> Map.merge(a, b)
+        :structure_states, a, b -> Map.merge(a, b)
+        :bursts, a, b -> Map.merge(a, b)
+        _k, _a, b -> b
+      end)
+
+    removed_micros = Enum.map(railgun_launches, & &1.armature.micro)
+
+    state =
+      if removed_micros != [] do
+        # 清理已被发射出膛的电枢微格热属性行，防止删除格后残余旧行。
+        arm_keys = MapSet.new(railgun_launches, &Damage.key(&1.armature))
+        %{state | damage: Map.drop(state.damage, MapSet.to_list(arm_keys))}
+      else
+        state
+      end
+
     state = if Structures.all(state) != %{} or extra != %{},
       do: %{state | thermal: Map.put(state.thermal, :commit_tick, tick)}, else: state
     {state, %{rows: rows, phase_changes: phase_changes, settled: settled,
       quiet: quiet,
       dead: Enum.filter(rows, &(&1.hp == 0.0 and not phase_target?(state, &1))),
+      removed_micros: removed_micros,
       extra: extra,
       busy_us: run.busy_us + System.monotonic_time(:microsecond) - stepped, started: run.started, steps: run.steps}}
   end
@@ -588,7 +621,7 @@ defmodule VoxelRegion.World.Thermal do
     end
   end
 
-  defp circuit_segment(state, graph, remaining, visited) do
+  defp circuit_segment(state, graph, remaining, visited, already_launched) do
     input = VoxelRegion.Circuit.prepare(graph.slots, state.damage, state.properties, remaining,
       state.thermal.config, graph.domain)
     plan = VoxelRegion.Circuit.plan(input, graph.hosts, graph.contacts)
@@ -600,6 +633,25 @@ defmodule VoxelRegion.World.Thermal do
     {damage, visited} = electric_rows(state.damage, visited, plan.electric, candidates)
     {damage, visited} = source_rows(state, damage, visited, plan.sources, candidates)
 
+    # 工坊轨道炮涌现检测（路线 B）：从本段实测电流识别 U 型导轨电枢，额外扣除供电蓄能石的加速电能并记账。
+    launches =
+      VoxelRegion.Electromagnetism.detect_launches(plan, graph.contacts, damage, state.properties)
+      |> Enum.reject(&MapSet.member?(already_launched, Damage.key(&1.armature)))
+
+    {damage, visited, em_launch_j, em_kinetic_j, em_arc_j} =
+      Enum.reduce(launches, {damage, visited, 0.0, 0.0, 0.0}, fn launch, {dmg, vis, tot_j, kin_j, arc_j} ->
+        {dmg, vis} =
+          Enum.reduce(launch.sources, {dmg, vis}, fn src, {d_acc, v_acc} ->
+            dk = src.damage_key
+            row = Map.get_lazy(d_acc, dk, fn -> property_state(%{state | damage: d_acc}, src.target) end)
+            left = max(0.0, Map.get(row, :stored_j, 0.0) - src.deducted_j)
+            {Map.put(d_acc, dk, Map.put(row, :stored_j, left)), MapSet.put(v_acc, dk)}
+          end)
+
+        {dmg, vis, tot_j + launch.total_cost_mj / 1000.0, kin_j + launch.kinetic_mj / 1000.0,
+         arc_j + launch.arc_loss_mj / 1000.0}
+      end)
+
     # 佩尔捷两键在 R8-09 片 1 引入；之前已累计热电做功的世界升级后它们从 0 起算、不补造历史值，
     # 所以“吸热 − 放热 = 热电做功”只对键引入之后的增量成立（基线 = 引入时的热电做功）。
     thermal =
@@ -610,12 +662,23 @@ defmodule VoxelRegion.World.Thermal do
       |> Map.update(:circuit_peltier_absorbed_j, plan.peltier_absorbed_j, &(&1 + plan.peltier_absorbed_j))
       |> Map.update(:circuit_peltier_released_j, plan.peltier_released_j, &(&1 + plan.peltier_released_j))
       |> Map.update(:circuit_light_j, plan.light_j, &(&1 + plan.light_j))
+      |> then(fn t ->
+        if em_launch_j > 0.0 do
+          t
+          |> Map.update(:circuit_em_launch_j, em_launch_j, &(&1 + em_launch_j))
+          |> Map.update(:circuit_em_kinetic_j, em_kinetic_j, &(&1 + em_kinetic_j))
+          |> Map.update(:circuit_em_arc_j, em_arc_j, &(&1 + em_arc_j))
+        else
+          t
+        end
+      end)
 
     Logger.info(
-      "voxel_circuit simulated_s=#{plan.duration} nodes=#{plan.nodes} edges=#{plan.edges} solve_us=#{plan.elapsed_us} supplied_j=#{plan.supplied_j} charged_j=#{plan.charged_j} thermoelectric_j=#{plan.thermoelectric_j} peltier_absorbed_j=#{plan.peltier_absorbed_j} peltier_released_j=#{plan.peltier_released_j} light_j=#{plan.light_j} luminous=#{map_size(plan.electric)} sources=#{map_size(plan.sources)} idle_networks=#{plan.idle_networks} idle_w=#{plan.idle_w}"
+      "voxel_circuit simulated_s=#{plan.duration} nodes=#{plan.nodes} edges=#{plan.edges} solve_us=#{plan.elapsed_us} supplied_j=#{plan.supplied_j} charged_j=#{plan.charged_j} thermoelectric_j=#{plan.thermoelectric_j} peltier_absorbed_j=#{plan.peltier_absorbed_j} peltier_released_j=#{plan.peltier_released_j} light_j=#{plan.light_j} luminous=#{map_size(plan.electric)} sources=#{map_size(plan.sources)} idle_networks=#{plan.idle_networks} idle_w=#{plan.idle_w} railgun_launches=#{length(launches)}"
     )
 
-    {%{state | damage: damage, thermal: thermal}, visited, plan.duration, plan.powers != %{}}
+    {%{state | damage: damage, thermal: thermal}, visited, plan.duration,
+     plan.powers != %{} or launches != [], launches}
   end
 
   # 全局系统功能（R8-04 增量 3）：蓄能石的储能 `stored_j` 是格属性行上的真值；本段求解的电动势与带号电流

@@ -18,26 +18,34 @@ defmodule VoxelRegion.World.HeatCommit do
   # `commit.extra` 是随同这笔事务下发的附加字段（结构记录与状态增量，`World.Structures`），只广播、不另写日志键。
   def commit_thermal(state, %{rows: rows, dead: dead, phase_changes: phase_changes, extra: extra} = commit) do
     committing = System.monotonic_time(:microsecond)
+    removed_micros = Map.get(commit, :removed_micros, [])
 
     state =
       cond do
-        dead == [] and map_size(phase_changes) > 0 ->
+        dead == [] and removed_micros == [] and map_size(phase_changes) > 0 ->
           {:ok, state} = Liquids.commit_liquid(state, :system, phase_changes, Map.merge(%{property_states: rows}, extra))
           state
 
-        dead == [] ->
+        dead == [] and removed_micros == [] ->
           thermal_commit(state, rows, extra)
 
         true ->
-          # 归零与占用删除在原宏格损伤事务中一起持久化，不能留下已提交的零血量实体。
+          # 归零与占用删除（含工坊轨道炮出膛电枢微格）在原宏格损伤事务中一起持久化，不能留下已提交的零血量实体。
           # 同一步其他节点的温度、热源余量也属于这笔事务；热损伤不发放采掘奖励。
           rows = Enum.map(rows, fn t -> if t.hp == 0.0, do: %{t | flags: 1}, else: t end)
           state = %{state | damage: Enum.reduce(rows, state.damage, fn t, all -> Map.put(all, Damage.key(t), t) end)}
           macros = for t <- dead, t.granularity == 0, do: {Damage.macro(t), 0}
           owners = MapSet.new(for t <- dead, t.granularity == 2, do: t.owner)
           attachments = MapSet.new(for t <- dead, t.granularity == 3, do: t.incarnation)
-          {:ok, state} = Liquids.commit_liquid(state, :system, phase_changes, Map.merge(%{property_states: rows}, extra),
-            macros, owners, attachments)
+
+          settlement =
+            %{property_states: rows}
+            |> Map.merge(extra)
+            |> then(&if(removed_micros != [], do: Map.put(&1, :removed_micros, removed_micros), else: &1))
+
+          {:ok, state} =
+            Liquids.commit_liquid(state, :system, phase_changes, settlement, macros, owners, attachments)
+
           state
       end
 
@@ -53,7 +61,9 @@ defmodule VoxelRegion.World.HeatCommit do
           "voxel_thermal_callback elapsed_us=#{commit.busy_us + now - committing} wall_us=#{now - commit.started} kernel_steps=#{commit.steps} transform_us=#{now - transformed} sim_s=#{state.thermal.elapsed_s} seq=#{state.seq}"
         )
 
-    Structures.publish_body_repair(state)
+    state
+    |> Structures.publish_body_repair()
+    |> VoxelRegion.World.Projectiles.wake()
   end
 
   def thermal_commit(state, rows, extra \\ %{}) do

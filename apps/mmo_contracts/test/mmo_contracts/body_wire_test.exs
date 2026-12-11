@@ -52,16 +52,16 @@ defmodule MmoContracts.BodyWireTest do
   }
 
   test "Hello 64 rejects older wire versions" do
-    assert Session.Codec.protocol_version() == 64
+    assert Session.Codec.protocol_version() == 65
 
     {:ok, packet} =
       Session.Codec.encode(%Session.Hello{
-        protocol_version: 64,
+        protocol_version: 65,
         kernel_id: <<1::256>>,
         profile_id: <<2::256>>
       })
 
-    <<prefix::binary-size(9), 64::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 65::16, tail::binary>> = IO.iodata_to_binary(packet)
 
     for old <- [31, 32, 34, 35, 36, 37, 38, 42, 43, 44, 45, 48, 49, 54, 55, 56, 57, 58, 61] do
       assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<old::16>> <> tail)

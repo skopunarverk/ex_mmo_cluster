@@ -37,24 +37,24 @@ defmodule MmoContracts.MagicWireTest do
     do:
       Enum.find(@ir["samples"], &(&1["id"] == id))["program_hex"] |> Base.decode16!(case: :lower)
 
-  test "Hello 60 接纳当前握手，拒绝 Hello 58 与更早版本" do
-    assert Session.Codec.protocol_version() == 64
+  test "Hello 65 接纳当前握手，拒绝 Hello 64 与更早版本" do
+    assert Session.Codec.protocol_version() == 65
 
     # 魔法 v2 冻结样本在 Hello 46 冻结，Hello 47 扩展 0x7E 灵炁后缀，Hello 48 追加经济帧 18..26、不改样本字节；
     # Hello 49 给 PropertyBatch 追加 bursts；Hello 50..53 演进动量与结构碰撞线契约；
     # Hello 54 合并云端法术书与技能栏帧 27..29，Hello 55 追加时间原点与运动学碰撞体，
     # Hello 56 追加经济 E4 帧 30..33，Hello 57 升级 voxim-blocking-v3，Hello 58 扩展对话。
-    # Hello 60 开放身体锚，PropertyBatch 布局保持不变。
+    # Hello 60 开放身体锚，Hello 65 开放 coupling_mask 位 6（:conduct），PropertyBatch 布局保持不变。
     assert @wire["protocol_version"] == 46
     assert @wire["property_batch_protocol_version"] == 49
-    hello = %Session.Hello{protocol_version: 64, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+    hello = %Session.Hello{protocol_version: 65, kernel_id: <<1::256>>, profile_id: <<2::256>>}
     {:ok, packet} = Session.Codec.encode(hello)
-    <<prefix::binary-size(9), 64::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 65::16, tail::binary>> = IO.iodata_to_binary(packet)
 
-    assert {:ok, %Session.Hello{protocol_version: 64}} =
-             Session.Codec.decode(prefix <> <<64::16>> <> tail)
+    assert {:ok, %Session.Hello{protocol_version: 65}} =
+             Session.Codec.decode(prefix <> <<65::16>> <> tail)
 
-    for old <- [58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 35, 29] do
+    for old <- [64, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 35, 29] do
       assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<old::16>> <> tail)
     end
   end
@@ -149,9 +149,19 @@ defmodule MmoContracts.MagicWireTest do
     assert lives == [nil, 1, 1, 2, 3, 4, 5, 6]
     assert Codec.encode_structures(%{}) == <<>>
 
-    # 位表与 golden 同一张（客户端按 golden 的位表解码）。
-    assert Enum.map(Codec.structure_couplings(), &Atom.to_string/1) ==
+    # 前 6 位与 golden 同一张（Hello 65 追加位 6 :conduct，不改旧位）。
+    assert Enum.take(Enum.map(Codec.structure_couplings(), &Atom.to_string/1), length(@wire["structure_coupling_bits"])) ==
              @wire["structure_coupling_bits"]
+
+    assert Codec.structure_couplings() == [
+             :thermal,
+             :glow,
+             :capacity,
+             :disrupt,
+             :contact,
+             :rate,
+             :conduct
+           ]
 
     assert Enum.map(Codec.structure_status_bits(), &Atom.to_string/1) ==
              @wire["structure_status_bits"]
@@ -286,19 +296,39 @@ defmodule MmoContracts.MagicWireTest do
     assert {:ok, ^complete} = Codec.decode_m1(elem(Codec.encode_m1(complete), 1))
   end
 
+  test "Hello 65：coupling_mask 位 6（:conduct = 64）与 caster == 0（世界轨道炮）放行，保留位 7 拒绝" do
+    # 沿用历史反例 structure_coupling_reserved（coupling_mask = 0x0042 = :glow + :conduct）作为 Hello 65 正例。
+    conduct_fixture = Enum.find(@wire["negatives"], &(&1["id"] == "structure_coupling_reserved"))
+    conduct_bytes = bytes(conduct_fixture)
+    assert {:ok, decoded} = Codec.decode_structures(conduct_bytes)
+    [{id, fields}] = Map.to_list(decoded)
+    assert fields.coupling == [:glow, :conduct]
+    assert Codec.encode_structures(%{id => fields}) == conduct_bytes
+
+    # 放行 caster == 0（世界电路发射的物理轨道炮弹丸）与完整 0..6 位耦合。
+    world_railgun = %{fields | caster: 0, coupling: Codec.structure_couplings(), proto_id: 24}
+    encoded_world = Codec.encode_structures(%{id => world_railgun})
+    assert byte_size(encoded_world) == 160
+    assert {:ok, %{^id => ^world_railgun}} = Codec.decode_structures(encoded_world)
+
+    # 位 7（0x0080）仍是保留位，必须显式拒绝。
+    <<head::binary-size(141), _::16, tail::binary>> = conduct_bytes
+    assert {:error, :invalid_structure} = Codec.decode_structures(head <> <<0x0082::16>> <> tail)
+  end
+
   test "结构记录 / 状态增量 / PropertyBatch 反例（golden negatives）：各在对应边界显式拒绝" do
     negatives =
       Enum.filter(
         @wire["negatives"],
         fn fixture ->
           id = fixture["id"]
-          # Hello 58 的冻结反例由上方 Hello 60 正例覆盖。
+          # Hello 58/64 的冻结反例分别由 Hello 60（身体锚）与 Hello 65（:conduct 位 6）正例覆盖。
           String.starts_with?(id, ["structure", "property_batch"]) and
-            id != "structure_anchor_type_2"
+            id not in ["structure_anchor_type_2", "structure_coupling_reserved"]
         end
       )
 
-    assert length(negatives) == 19
+    assert length(negatives) == 18
 
     for n <- negatives do
       result =

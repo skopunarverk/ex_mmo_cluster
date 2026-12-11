@@ -193,24 +193,30 @@ defmodule VoxelRegion.World.MagicAdmission do
 
     Enum.reduce(VoxelRegion.World.Structures.all(state), zero, fn {_, entry}, u ->
       body = entry.body
-      awake = awake_thermal?(entry)
-      units = weight(quotas, awake, length(entry.structure.rules))
-      flight = if body.flight != nil, do: 1, else: 0
-      mine = Map.get(u.casters, body.caster, %{units: 0.0, structures: 0, flights: 0})
 
-      %{
+      # 世界物理轨道炮弹丸（controller == :world）不占用玩家/NPC/分区魔法结构配额。
+      if body.controller == :world do
         u
-        | units: u.units + units,
-          npc_units: u.npc_units + if(body.controller == :npc, do: units, else: 0.0),
-          flights: u.flights + flight,
-          awake_nodes: u.awake_nodes + if(awake, do: 1, else: 0),
-          casters:
-            Map.put(u.casters, body.caster, %{
-              units: mine.units + units,
-              structures: mine.structures + 1,
-              flights: mine.flights + flight
-            })
-      }
+      else
+        awake = awake_thermal?(entry)
+        units = weight(quotas, awake, length(entry.structure.rules))
+        flight = if body.flight != nil, do: 1, else: 0
+        mine = Map.get(u.casters, body.caster, %{units: 0.0, structures: 0, flights: 0})
+
+        %{
+          u
+          | units: u.units + units,
+            npc_units: u.npc_units + if(body.controller == :npc, do: units, else: 0.0),
+            flights: u.flights + flight,
+            awake_nodes: u.awake_nodes + if(awake, do: 1, else: 0),
+            casters:
+              Map.put(u.casters, body.caster, %{
+                units: mine.units + units,
+                structures: mine.structures + 1,
+                flights: mine.flights + flight
+              })
+        }
+      end
     end)
   end
 

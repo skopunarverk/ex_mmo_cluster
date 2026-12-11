@@ -1567,15 +1567,15 @@ defmodule MmoContracts.Voxel.Codec do
   # 记录 `flags` 字节：第 0 位 ends_on_contact（程序有〈遇〉→〈散〉规则），第 1 位 massless（无质量即不受重力，
   # 用户 Q4-2）；其余位必须为 0。
   @structure_flags [:ends_on_contact, :massless]
-  # `coupling_mask` u16：第 0–5 位依次为〈热〉〈辉〉〈容〉〈乱〉〈层〉〈速〉（Hello 52 开放位 4–5）；其余位保留为 0。
-  @structure_couplings [:thermal, :glow, :capacity, :disrupt, :contact, :rate]
+  # `coupling_mask` u16：第 0–6 位依次为〈热〉〈辉〉〈容〉〈乱〉〈层〉〈速〉〈导〉（Hello 52 开放位 4–5，Hello 65 开放位 6）；其余位保留为 0。
+  @structure_couplings [:thermal, :glow, :capacity, :disrupt, :contact, :rate, :conduct]
   # `status` u8：第 0–5 位；第 6–7 位保留为 0。
   @structure_status [:overline, :folded, :feeding, :vent_damaged, :flying, :asleep]
   # 终止事件（live 2–6，用户 Q4-W3）：接触触发的〈散〉为 2；非接触读数（〈时〉〈满〉）触发的〈散〉为 6；
   # 3–5 对应 `VoxelRegion.Magic.Structure` 的终止类型。live 0 只表示无事件删除，live 1 表示存在。
   @structure_ends [contact: 2, exhausted: 3, collapsed: 4, dispelled: 5, released: 6]
 
-  @doc "结构记录 `coupling_mask` 的位序：第 i 位 = 第 i 个名字（〈热〉〈辉〉〈容〉〈乱〉〈层〉〈速〉）。"
+  @doc "结构记录 `coupling_mask` 的位序：第 i 位 = 第 i 个名字（〈热〉〈辉〉〈容〉〈乱〉〈层〉〈速〉〈导〉）。"
   def structure_couplings, do: @structure_couplings
 
   @doc "结构 `status` 字节的位序：第 i 位 = 第 i 个名字（越线、折叠、供能中、泄放口已损、飞行、热节点休眠）。"
@@ -1733,7 +1733,7 @@ defmodule MmoContracts.Voxel.Codec do
   # 整数字段在各自宽度内（编码端防截断）。
   defp structure_fields_valid?(f) do
     f.live in 1..6 and (f.live != 2 or Bitwise.band(f.flags, 1) == 1) and
-      f.flags in 0..3 and f.coupling_mask in 0..63 and f.status in 0..63 and
+      f.flags in 0..3 and f.coupling_mask in 0..127 and f.status in 0..63 and
       f.shape in 0..2 and
       if(f.shape == 0,
         do: f.size2_mm == 0 and f.size3_mm == 0,

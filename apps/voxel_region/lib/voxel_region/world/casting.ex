@@ -976,7 +976,8 @@ defmodule VoxelRegion.World.Casting do
 
         entry = Structures.entry(s, body, quote)
         created_mj = Structures.stored_mj(%{s.id => entry})
-        waste_mj = quote.total_mj - quote.physical_mj
+        # 电磁加速的电弧损耗属于建构物理支出中的耗散热，记入施法者脚下废热以保持总账精确闭合。
+        waste_mj = quote.total_mj - quote.physical_mj + Map.get(quote, :em_arc_loss_mj, 0)
 
         cold_reject_mj = Map.get(quote, :cold_reject_mj, 0)
 
