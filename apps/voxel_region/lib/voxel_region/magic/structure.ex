@@ -78,6 +78,7 @@ defmodule VoxelRegion.Magic.Structure do
   @neighbor_power_unit_w 1000
   @dose_power_unit_w 1000
   @release_energy_unit_mj 1_000_000
+  @sample_threshold_mj 1_000_000
   # 过载崩解要求 x ≥ 0.8·x*（§5.5）。
   @overload_share 0.8
   # 〈满〉读数按 1/32 量化（§5.4）；阈值槽单位为基点（1/10000）。
@@ -233,6 +234,13 @@ defmodule VoxelRegion.Magic.Structure do
     # 耦合：发光功率（W）；干预活动 %{power_w, radius_m, duration_s}（duration_s 为名义存续 τ）
     glow_w: 0,
     activity: nil,
+    receive_enabled: nil,
+    receive_policy: :owner_only,
+    caster_party_id: nil,
+    anima_enabled: nil,
+    absorber: nil,
+    absorbed_mj: 0,
+    samples: %{},
     # 魔法 v3：速率耦合倍率表（%{block_atom => rate_k_bp}）、旋钮防振荡冷却（%{knob_id => until_tick}）、热端口开关
     rate_mods: %{},
     knob_cooldowns: %{},
@@ -315,7 +323,17 @@ defmodule VoxelRegion.Magic.Structure do
   @v6_contact_record_keys @v6_record_keys ++ [:contact_layer, :failed_segments]
   @v6_hinge_record_keys @v6_contact_record_keys ++ [:hinge]
   @v6_p2a_record_keys @v6_hinge_record_keys ++ [:cold_port, :vent, :harvest_enabled]
-  @record_keys @v6_p2a_record_keys ++ [:memos, :glow_capable]
+  @v6_p2b_record_keys @v6_p2a_record_keys ++ [:memos, :glow_capable]
+  @ports [
+    :receive_enabled,
+    :receive_policy,
+    :caster_party_id,
+    :anima_enabled,
+    :absorber,
+    :absorbed_mj,
+    :samples
+  ]
+  @record_keys @v6_p2b_record_keys ++ @ports
   @rate_blocks [:thermal_transport, :combustion_chem, :mech_dissipation, :bio_metabolism]
   @signal_ops [:trigger, :gt, :lt, :eq, :rise, :fall]
 
@@ -326,7 +344,12 @@ defmodule VoxelRegion.Magic.Structure do
   @spec to_record(t()) :: map()
   def to_record(%__MODULE__{status: :running} = s) do
     s
-    |> Map.take(@record_keys)
+    |> Map.take(
+      if(s.receive_enabled == nil and s.anima_enabled == nil and s.caster_party_id == nil,
+        do: @v6_p2b_record_keys,
+        else: @record_keys
+      )
+    )
     |> Map.update!(:rules, fn rules -> Enum.map(rules, &rule_record/1) end)
   end
 
@@ -356,6 +379,7 @@ defmodule VoxelRegion.Magic.Structure do
     with :ok <-
            check(
              sorted_keys == Enum.sort(@record_keys) or
+               sorted_keys == Enum.sort(@v6_p2b_record_keys) or
                sorted_keys == Enum.sort(@v6_p2a_record_keys) or
                sorted_keys == Enum.sort(@v6_hinge_record_keys) or
                sorted_keys == Enum.sort(@v6_contact_record_keys) or
@@ -378,7 +402,7 @@ defmodule VoxelRegion.Magic.Structure do
                memos: %{},
                glow_capable: Map.get(record, :glow_w, 0) > 0
              },
-             record
+             Map.merge(Map.take(struct(__MODULE__), @ports), record)
            ),
          %{id: {seq, n}} when is_integer(seq) and seq >= 0 and is_integer(n) and n >= 0 <- record,
          :ok <- check(tick_pair?(record.born_tick, record.last_tick), :ticks),
@@ -408,6 +432,7 @@ defmodule VoxelRegion.Magic.Structure do
            ),
          :ok <- check(is_integer(record.e_th_mj), :e_th_mj),
          :ok <- check(activity?(record.activity), :activity),
+         :ok <- check(ports?(record), :ports),
          :ok <- check(rate_mods?(record.rate_mods), :rate_mods),
          :ok <- check(knob_cooldowns?(record.knob_cooldowns), :knob_cooldowns),
          :ok <- check(is_boolean(record.thermal_enabled), :thermal_enabled),
@@ -450,6 +475,34 @@ defmodule VoxelRegion.Magic.Structure do
 
   defp tick_pair?(born, last),
     do: is_integer(born) and is_integer(last) and born >= 0 and last >= born
+
+  defp ports?(r) do
+    policy =
+      case r.receive_policy do
+        {:secret, token} -> is_binary(token) and byte_size(token) == 16
+        other -> other in [:owner_only, :party]
+      end
+
+    absorb =
+      case r.absorber do
+        nil ->
+          r.absorbed_mj == 0 and r.samples == %{}
+
+        %{power_w: w, radius_m: m} ->
+          is_integer(w) and w > 0 and positive?(m) and r.activity == nil
+
+        _ ->
+          false
+      end
+
+    policy and absorb and r.receive_enabled in [nil, false, true] and
+      (is_nil(r.anima_enabled) or
+         (is_boolean(r.anima_enabled) and (r.activity != nil or r.absorber != nil))) and
+      is_integer(r.absorbed_mj) and r.absorbed_mj >= 0 and is_map(r.samples) and
+      Enum.all?(r.samples, fn {cid, n} ->
+        is_integer(cid) and is_integer(n) and n >= 0 and n < @sample_threshold_mj
+      end)
+  end
 
   defp activity?(nil), do: true
 
@@ -667,6 +720,10 @@ defmodule VoxelRegion.Magic.Structure do
       kinetic_mj: kinetic,
       glow_w: glow_w(group.quality),
       activity: activity(group.quality, e_op, e_min),
+      receive_enabled: if(Enum.any?(group.quality, &(&1.id == "cpl.receive")), do: true),
+      receive_policy: policy(group.quality, id),
+      anima_enabled: if(Enum.any?(group.quality, &(&1.id == "cpl.anima")), do: true),
+      absorber: absorber(group.quality),
       rate_mods: rate_mods(group.quality),
       contact_layer: contact_layer(group.quality, vent_state != nil),
       hinge: hinge(group.shape),
@@ -823,8 +880,73 @@ defmodule VoxelRegion.Magic.Structure do
     end
   end
 
+  # 纯值构造以结构唯一标识作占位，World 在提交前绑定本次施放的私有随机值。
+  defp policy(quality, {seq, n}) do
+    case Enum.find_value(quality, &(&1.id == "cpl.key" && &1.params["level"])) do
+      2 -> {:secret, <<seq::64, n::64>>}
+      1 -> :party
+      nil -> :owner_only
+    end
+  end
+
+  @doc "〈纳〉的身份选择；签名只代替默认匹配，不代替队籍或本次密钥。"
+  def admits?(s, owner, actor, sampled, token) do
+    s.receive_enabled == true and
+      case s.receive_policy do
+        :owner_only ->
+          actor.cid == owner or sampled
+
+        :party ->
+          actor.cid == owner or
+            (s.caster_party_id != nil and actor[:party_id] == s.caster_party_id)
+
+        {:secret, key} ->
+          actor.cid == owner and key == token
+      end
+  end
+
+  defp absorber(quality) do
+    Enum.find_value(quality, fn
+      %Glyph{id: "cpl.anima", params: %{"mode" => "absorb"} = p} ->
+        %{power_w: p["activity_w"], radius_m: p["radius_mm"] / 1000}
+
+      _ ->
+        nil
+    end)
+  end
+
+  # 当前热拍内已结算的吸收与内核热通量共用吞吐。吸收可在两次热提交之间发生。
+  defp intake(s, offer, heat_mj) do
+    phi = trunc(s.phi_cap_w * @tick_ms) - abs(heat_mj) - s.absorbed_mj
+    capacity = s.e_cap_mj - s.e_op_mj - abs(s.e_th_mj + heat_mj)
+    max(0, min(offer, min(phi, capacity)))
+  end
+
+  @doc "灵炁转入运转池，返回新结构、实收量与每满 1 kJ 的采样事件。调用者只转出实收量。"
+  def absorb(%{absorber: %{power_w: w}, anima_enabled: true} = s, sampler, source, offer, heat_mj) do
+    accepted = intake(s, min(offer, w * @tick_ms - s.absorbed_mj), heat_mj)
+    s = %{s | e_op_mj: s.e_op_mj + accepted, absorbed_mj: s.absorbed_mj + accepted}
+
+    if accepted > 0 and source != nil and source != sampler do
+      total = Map.get(s.samples, source, 0) + accepted
+
+      events =
+        if total >= @sample_threshold_mj, do: [{:signature_sampled, sampler, source}], else: []
+
+      {%{s | samples: Map.put(s.samples, source, rem(total, @sample_threshold_mj))}, accepted,
+       events}
+    else
+      {s, accepted, []}
+    end
+  end
+
+  def absorb(s, _, _, _, _), do: {s, 0, []}
+
   defp activity(quality, e_op, e_min) do
-    case Enum.find(quality, &(&1.id == "int.disrupt")) do
+    case Enum.find(
+           quality,
+           &(&1.id == "int.disrupt" or (&1.id == "cpl.anima" and &1.params["mode"] == "disrupt"))
+         ) do
       %Glyph{params: %{"activity_w" => power, "radius_mm" => radius}} ->
         # τ = 有效能量 / 活动功率（模拟秒）；mJ / W = ms。
         %{
@@ -958,12 +1080,13 @@ defmodule VoxelRegion.Magic.Structure do
 
     # 第 2 步：热份额吃进内核净热（换算 mJ 时四舍五入、半数远离零，残差单列）。
     heat_mj = round(net_heat_j * 1000)
-    s = %{s | e_th_mj: s.e_th_mj + heat_mj}
-
     # 第 3 步：供能 min(链功率, Φ_cap, (E_cap − E)/Δt)·Δt；推不进的部分留在施法者一侧。W × ms = mJ。
-    offered = feed_w * @tick_ms
-    accepted = Enum.min([offered, trunc(s.phi_cap_w * @tick_ms), max(0, s.e_cap_mj - load_mj(s))])
-    s = %{s | e_op_mj: s.e_op_mj + accepted}
+    offered = Map.get(inputs, :feed_mj, round(feed_w * @tick_ms))
+    accepted = if s.receive_enabled == false, do: 0, else: intake(s, offered, heat_mj)
+    feed_w = if s.receive_enabled == false, do: 0, else: feed_w
+    input_power_w = round(accepted / @tick_ms)
+    absorbed_power_w = round(s.absorbed_mj / @tick_ms)
+    s = %{s | e_th_mj: s.e_th_mj + heat_mj, e_op_mj: s.e_op_mj + accepted, absorbed_mj: 0}
 
     # 第 4 步：〈汲〉温差取能（P2-A，设计 §5.2）：按卡诺效率 η = 1 − T_low/T_high 从热份额与环境温差转入 E_op，
     # 每拍产出 ≤ 0.8·P_run·Δt（不能净覆盖底费），严格热力学闭账。
@@ -1015,7 +1138,9 @@ defmodule VoxelRegion.Magic.Structure do
       dose: line.dose,
       leak_w: leak_paid / @tick_ms,
       field_s: field_s,
-      harvest_w: harvest_w
+      harvest_w: harvest_w,
+      input_power_w: input_power_w,
+      absorbed_power_w: absorbed_power_w
     }
 
     inflow = Map.merge(%{heat_mj: heat_mj, feed_mj: offered}, harvest_in)
@@ -1040,6 +1165,8 @@ defmodule VoxelRegion.Magic.Structure do
             heat_in_w: max(0, round(net_heat_j / @tick_s)),
             heat_out_w: max(0, round(-net_heat_j / @tick_s)),
             harvest_w: harvest_w,
+            input_power_w: input_power_w,
+            absorbed_power_w: absorbed_power_w,
             now_us: Map.get(inputs, :now_us, tick * @tick_ms * 1000)
           }
 
@@ -1447,6 +1574,12 @@ defmodule VoxelRegion.Magic.Structure do
   defp supports_knob?(s, "hinge.target_angle"), do: s.hinge != nil
   defp supports_knob?(s, "vent.discharge_to"), do: s.vent != nil
   defp supports_knob?(s, "harvest.enabled"), do: is_boolean(s.harvest_enabled)
+  defp supports_knob?(s, "receive.enabled"), do: is_boolean(s.receive_enabled)
+  defp supports_knob?(s, "anima.enabled"), do: is_boolean(s.anima_enabled)
+
+  defp supports_knob?(s, "anima.activity_power"),
+    do: is_boolean(s.anima_enabled) and s.activity != nil
+
   defp supports_knob?(_s, _id), do: false
 
   # 整数有符号守恒均分：保证所有份额之和精确等于 total（支持负热份额）。
@@ -1457,6 +1590,12 @@ defmodule VoxelRegion.Magic.Structure do
     count = abs(r)
     for i <- 0..(n - 1), do: if(i < count, do: q + step, else: q)
   end
+
+  defp apply_knob(s, "receive.enabled", v, _, _), do: {%{s | receive_enabled: v != 0}, [], %{}}
+  defp apply_knob(s, "anima.enabled", v, _, _), do: {%{s | anima_enabled: v != 0}, [], %{}}
+
+  defp apply_knob(s, "anima.activity_power", v, _, _),
+    do: {%{s | activity: %{s.activity | power_w: v}}, [], %{}}
 
   defp apply_knob(s, "glow.power", value, _catalog, _now_us),
     do: {%{s | glow_w: min(value, trunc(s.phi_cap_w))}, [], %{}}
@@ -1977,9 +2116,14 @@ defmodule VoxelRegion.Magic.Structure do
   def windup_dose(%{env: env, seconds: seconds}, %Catalog{} = catalog),
     do: disruption_rate(%{precision: 1}, 0, env, catalog) * seconds
 
+  @doc "按实付时长与径向衰减后的剂量折算链损上限（毫焦），和前摇扰乱共用同一场。"
+  def disruption_energy_mj(field),
+    do: round(field.env * field.seconds * @dose_power_unit_w * 1000)
+
   # 第 0′ 步的预付（§5.3.3 v2.9 A1），只读拍首状态：返回 {预付活动能 mJ, t_eff 秒}。
   # 预付额 = min(名义存续内的活动能, max(0, E_op − E_min))，整数 mJ；t_eff = 预付额 ÷ P_act（mJ / W = ms），
   # 所以扣款与场的存续逐位对应。无〈乱〉时为 {0, 0.0}。
+  defp prepayment(%__MODULE__{anima_enabled: false}, _tick), do: {0, 0.0}
   defp prepayment(%__MODULE__{activity: nil}, _tick), do: {0, 0.0}
 
   defp prepayment(%__MODULE__{activity: activity} = s, tick) do
@@ -1989,6 +2133,8 @@ defmodule VoxelRegion.Magic.Structure do
   end
 
   # 名义存续时长：τ = (E₀_op − E_min) / P_act 在拍 `tick` 内剩余的部分（A.4：τ = 0.595 s 时第 1 拍 0.5 s、第 2 拍 0.095 s）。
+  defp nominal_field_seconds(%__MODULE__{anima_enabled: true}, _tick), do: @tick_s
+
   defp nominal_field_seconds(%__MODULE__{activity: activity, born_tick: born}, tick),
     do: min(@tick_s, max(0.0, activity.duration_s - (tick - born - 1) * @tick_s))
 
@@ -2103,6 +2249,8 @@ defmodule VoxelRegion.Magic.Structure do
       heat_in_w: Map.get(obs, :heat_in_w, 0),
       heat_out_w: Map.get(obs, :heat_out_w, 0),
       harvest_w: Map.get(obs, :harvest_w, 0),
+      input_power_w: Map.get(obs, :input_power_w, 0),
+      absorbed_power_w: Map.get(obs, :absorbed_power_w, 0),
       now_us: Map.get(obs, :now_us, tick * @tick_ms * 1000)
     }
 
@@ -2329,6 +2477,8 @@ defmodule VoxelRegion.Magic.Structure do
   defp read_signal("thermal.heat_out", _s, obs, _rt), do: min(65_535, Map.get(obs, :heat_out_w, 0))
   defp read_signal("vent.remaining", %__MODULE__{vent: %{remaining: rem}}, _obs, _rt), do: rem
   defp read_signal("vent.remaining", _s, _obs, _rt), do: 0
+  defp read_signal("receive.input_power", _, obs, _), do: min(65_535, obs.input_power_w)
+  defp read_signal("anima.absorbed_power", _, obs, _), do: min(65_535, obs.absorbed_power_w)
   defp read_signal("harvest.power", _s, obs, _rt), do: min(65_535, Map.get(obs, :harvest_w, 0))
 
   defp compare_signal(:gt, val, threshold), do: val > threshold
@@ -2428,7 +2578,7 @@ defmodule VoxelRegion.Magic.Structure do
         {%__MODULE__{} = s,
          %{
            metrics: %{load: x, steady_load: x_star, coherence: coherence},
-           ledger: %{in: %{feed_mj: feed_mj}, out: %{light_mj: light_mj}},
+           ledger: %{in: %{feed_mj: feed_mj}, out: %{light_mj: light_mj} = out},
            requests: requests
          }}
       ) do
@@ -2446,7 +2596,7 @@ defmodule VoxelRegion.Magic.Structure do
         Enum.filter(
           [
             overline: x > x_star,
-            feeding: feed_mj > 0,
+            feeding: feed_mj > Map.get(out, :feed_rejected_mj, 0),
             vent_damaged: match?(%{remaining: 0}, s.vent)
           ],
           &elem(&1, 1)

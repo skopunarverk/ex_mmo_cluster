@@ -508,6 +508,20 @@ defmodule SceneServer.Movement.Player do
 
   def handle_call({:cancel_sort, _}, _, state), do: {:reply, {:error, :already_released}, state}
 
+  # 供能是已建结构的持续结算，读取确认姿态不发起工具操作，不与新一轮前摇互斥。
+  def handle_call(
+        {VoxelRegion.World.Supply, identity},
+        _,
+        %{identity: identity, ready: true, transfer: nil, failure: nil} = state
+      ) do
+    if state.body.status == :dead,
+      do: {:reply, {:error, :dead}, state},
+      else: {:reply, {:ok, supply_context(state)}, state}
+  end
+
+  def handle_call({VoxelRegion.World.Supply, _}, _, state),
+    do: {:reply, {:error, :invalid_state}, state}
+
   def handle_call({:tool_context, identity}, _, %{identity: identity, action: action} = state)
       when action != nil,
       do: {:reply, {:error, :casting}, state}
@@ -2284,21 +2298,30 @@ defmodule SceneServer.Movement.Player do
   @doc "canonical Y-up 角色中心到工具／观察眼点；所有调用共用同一偏移。"
   def eye_position({x, y, z}), do: {x, y + 0.6, z}
 
-  defp actor_context(state) do
+  defp supply_context(state) do
     {x, y, z} = state.state.position
-    eye = eye_position(state.state.position)
-    aim_eyes = predicted_aim_eyes(state, eye)
 
     %{
-      player: self(),
-      gate: state.gate,
       cid: state.id,
       identity: state.identity,
-      eye: eye,
+      eye: eye_position(state.state.position),
+      feet: {x, y - state.config.profile.half_height, z},
+      life_generation: state.life_generation,
+      combat_scope: Map.get(state.config, :combat_scope)
+    }
+    |> Map.merge(Map.take(state, [:party_id]))
+  end
+
+  defp actor_context(state) do
+    pose = supply_context(state)
+
+    Map.merge(pose, %{
+      player: self(),
+      gate: state.gate,
       # 服务端权威预测眼点序列（首项为当前 simulation_tick 眼点，后续为沿已收缓冲移动输入在权威碰撞体上步进出的预测眼点），
       # 用于消除客户端预测超前 lead_ticks (133 ms) 导致的移动/急停平行射线偏移；静止时仅含 [eye]。
-      aim_eyes: aim_eyes,
-      position: {x, y, z},
+      aim_eyes: predicted_aim_eyes(state, pose.eye),
+      position: state.state.position,
       profile: state.config.profile,
       scene: state.scene,
       # 该确认位置对应的模拟 tick；只进 voxel_area_tool 与身体准入观察日志。
@@ -2307,18 +2330,13 @@ defmodule SceneServer.Movement.Player do
       embedded: state.embedded,
       # 已确认姿态的 yaw（canonical Y-up 量化角）；战斗招式据此复核出招朝向（World.AreaTool）。
       yaw: state.state.yaw,
-      feet: {x, y - state.config.profile.half_height, z},
       tick_us: Clock.deadline(state, 1) - Clock.deadline(state, 0),
       coherence_factor: Body.coherence_factor(state.body),
       body_repair_ready: Body.Repair.available?(state.body),
-      life_generation: state.life_generation,
-      # 本场战斗范围（`MmoContracts.Harm`）：施法快照带进 World，结构存下施放时的值，驱散脉冲作用于他人结构与他人前摇前据此判
-      # （魔法 v2 切片 6，决策稿 §6.1、Q6-3）。
-      combat_scope: Map.get(state.config, :combat_scope),
       # 施法者身份（魔法 v2 切片 7，决策稿 Q7-2）：入场时由入口声明的角色 kind（`Scene.join` 一处映射，客户端不能自报），
       # World 的分区准入按它区分玩家与 NPC 配额（`VoxelRegion.World.MagicAdmission`）。
       controller: controller(state)
-    }
+    })
   end
 
   # 仅沿本进程权威碰撞世界与已收到的真实输入槽向前推演最多 8 步（+ 移动中至多 2 步在途输入延续），

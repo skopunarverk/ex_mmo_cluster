@@ -4,7 +4,7 @@ defmodule VoxelRegion.Magic.Program do
   切片 3 删除（决策稿 `2026-11-19-slice3-protocol.md` §6），线上只有 IR v2 一种表示。
 
   `decode_ir/2` 按设计 v2.6 §11.4（TheWorldBook `docs/2026-11-19-glyph-composition-game-design.md`）的文字规范
-  解码二进制程序（字节层；签名层与计价层的分工见 §11.4.3 三层分工表）：大端；`version = 2`；`kind = 0` 为施法者动作（恰好 1 个 `caster_action` 符号），`kind = 1` 为
+  解码二进制程序（字节层；签名层与计价层的分工见 §11.4.3 三层分工表）：大端；`version = 2`；`kind = 0` 为施法者动作（恰好 1 个 `caster_action` 符号或外链 `feed.chain`），`kind = 1` 为
   结构组序列。每个结构组按固定段序（形成锚 → 参考锚 → 形 → 质 → 能 → 动 → 应）布局，Glyph = u16 目录下标 + 按
   目录槽序排列的槽字节。
 
@@ -202,12 +202,16 @@ defmodule VoxelRegion.Magic.Program do
     with {:ok, index, cursor} <- u16(cursor),
          {:ok, symbol} <- published(catalog, index, at),
          :ok <- expect(symbol.in_program, {:not_in_program, at, symbol.id}),
-         :ok <- expect(symbol.section == section, {:section, at, symbol.id, section}),
+         :ok <- expect(allowed_section?(symbol, section), {:section, at, symbol.id, section}),
          {:ok, raw, cursor} <- take(cursor, slots_width(symbol)),
          {:ok, params} <- params(symbol, raw, at + 2, catalog) do
       {:ok, {%Glyph{index: index, id: symbol.id, params: params}, {index, raw}, at}, cursor}
     end
   end
+
+  # V3-Q5：独立〈链〉复用唯一动作槽，接收前提由射线命中的外部结构提供。
+  defp allowed_section?(%Symbol{id: "feed.chain", section: :energy}, :caster_action), do: true
+  defp allowed_section?(symbol, section), do: symbol.section == section
 
   defp published(catalog, index, at) do
     case Map.fetch(catalog.symbols, index) do

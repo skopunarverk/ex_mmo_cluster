@@ -141,7 +141,7 @@ defmodule VoxelRegion.World.Structures do
   alias VoxelRegion.{Access, Damage, Phase}
   alias VoxelRegion.Magic.{Catalog, Momentum, Semblance, Structure}
   alias VoxelRegion.Magic.Program.Group
-  alias VoxelRegion.World.{Bursts, MagicAdmission, Thermal, Tools}
+  alias VoxelRegion.World.{Bursts, MagicAdmission, Supply, Thermal, Tools}
   import VoxelRegion.World.Canonical
 
   # 空间网格边长（m）：每拍开始建一次，邻居查找只看相邻 27 格（设计 §5.3 第 1 步“8 m 空间网格”）。
@@ -156,7 +156,14 @@ defmodule VoxelRegion.World.Structures do
     :structure_leak_heat_mj,
     :structure_released_mj,
     :structure_body_mj,
-    :structure_mech_work_mj
+    :structure_mech_work_mj,
+    :structure_feed_mj,
+    :chain_paid_mj,
+    :chain_waste_mj,
+    :chain_loss_mj,
+    :chain_absorbed_mj,
+    :projectile_absorbed_mj,
+    :feed_collapses
   ]
 
   @doc "账目科目（整数 mJ），观察快照与热提交日志按这张表列出；另有浮点 `structure_rounding_mj`。"
@@ -539,7 +546,11 @@ defmodule VoxelRegion.World.Structures do
             rate: "cpl.rate",
             conduct: "cpl.conduct"
           ],
-          Enum.any?(group.quality, &(&1.id == id)),
+          Enum.any?(
+            group.quality,
+            &(&1.id == id or
+                (name == :disrupt and &1.id == "cpl.anima" and &1.params["mode"] == "disrupt"))
+          ),
           do: name
         ),
       anchor_type: anchor_type,
@@ -994,6 +1005,15 @@ defmodule VoxelRegion.World.Structures do
   事务落盘）。不合法时抛出 `voxel_structure_restore_failed releases reason=…`。
   """
   def restore(%{thermal: %{structures: records} = thermal} = state) do
+    signatures = Map.get(thermal, :sampled_signatures, %{})
+
+    unless is_map(signatures) and
+             Enum.all?(signatures, fn
+               {{a, b}, expires} -> is_integer(a) and is_integer(b) and is_integer(expires)
+               _ -> false
+             end),
+           do: raise("voxel_structure_restore_failed reason=signatures")
+
     commit_tick = Map.get(thermal, :commit_tick, 0)
     magic = catalog_for(state)
 
@@ -1051,7 +1071,7 @@ defmodule VoxelRegion.World.Structures do
 
   # 条目的可选键：冻结交付（切片 5）、触发推迟队列与连续平静拍数（切片 7）、〈遇〉结构已出现过首次导热边（决策稿 §11.3
   # #16；只在为 true 时出现，冷重启后不再把仍在的边当作首次）。
-  @optional_keys [:delivery, :deferred, :calm, :conducted]
+  @optional_keys [:feeds, :delivery, :deferred, :calm, :conducted]
 
   defp from_record(id, %{structure: s, body: body, wire: wire} = record, magic, commit_tick) do
     delivery = Map.get(record, :delivery)
@@ -1062,6 +1082,7 @@ defmodule VoxelRegion.World.Structures do
          {:ok, %Structure{id: ^id} = s} <- Structure.from_record(s, magic),
          true <- s.last_tick == commit_tick or delivery != nil or {:error, :tick_or_id},
          true <- body?(body) or {:error, :body},
+         true <- Supply.valid?(%{record | structure: s}, magic) or {:error, :feeds},
          true <- body_rate?(body, s.rate_mods) or {:error, :body_rate},
          true <- wire?(wire) or {:error, :wire},
          true <- delivery == nil or delivery?(delivery) or {:error, :delivery},
@@ -1365,7 +1386,8 @@ defmodule VoxelRegion.World.Structures do
         rt.thermal_check_temperature_k * 1.0
       )
 
-    {temperature, {s.phi_cap_w * 1.0, t_lo * 1.0, t_hi * 1.0}}
+    {temperature,
+     {max(0.0, s.phi_cap_w - s.absorbed_mj / Structure.tick_ms()), t_lo * 1.0, t_hi * 1.0}}
   end
 
   # ---------------------------------------------------------------------------
@@ -1383,13 +1405,14 @@ defmodule VoxelRegion.World.Structures do
   `%{structures: 删除或终止记录, structure_states: 完整记录, bursts: 本拍终止的能量爆发}`（没有变化的键省略）。调用方负责把 `thermal.commit_tick` 置为 `tick`。
   """
   def tick(state, tick, heat, edges) do
+    now_us = MmoContracts.ServerTime.server_us(state.server_clock)
+    state = Supply.expire(state, now_us)
     structures = all(state)
 
     if structures == %{} do
       {state, %{}}
     else
       started = System.monotonic_time(:microsecond)
-      now_us = MmoContracts.ServerTime.server_us(state.server_clock)
       catalog = catalog_for(state)
 
       # 已冻结人物命中交付的结构不步进（不出账、不计时、不触发），等目标接纳结果在投射物提交点终止（沿 v1 合同）；
@@ -1398,6 +1421,9 @@ defmodule VoxelRegion.World.Structures do
         structures |> Enum.reject(fn {_, e} -> Map.has_key?(e, :delivery) end) |> Enum.sort()
 
       neighbors = neighbor_index(ordered, catalog, now_us)
+
+      {state, feeds, balances} =
+        Supply.prepare(state, ordered, neighbors.sites, heat, tick, now_us)
 
       # 第 0′ 步（设计 §5.3、§7.3）：任何结构步进之前，用拍首状态为全部目标取齐干预场，并给前摇中的施法者累计扰乱量。
       emitters = emitters(ordered, neighbors, tick, catalog)
@@ -1434,10 +1460,13 @@ defmodule VoxelRegion.World.Structures do
       }
 
       acc =
-        Enum.reduce(ordered, acc, fn {id, entry}, acc ->
+        Enum.reduce(ordered, acc, fn {id, _}, acc ->
           step_started = System.monotonic_time(:microsecond)
 
+          entry = state.thermal.structures[id]
+
           imposed = %{
+            feeds: Map.get(feeds, id, []),
             fields: Map.get(fields, id, []),
             release_doses: Map.get(doses, id, []),
             contact_loads: Map.get(contact_loads, id, %{})
@@ -1474,7 +1503,12 @@ defmodule VoxelRegion.World.Structures do
       )
 
       extra =
-        [structures: acc.records, structure_states: acc.states, bursts: acc.bursts]
+        [
+          structures: acc.records,
+          structure_states: acc.states,
+          bursts: acc.bursts,
+          caster_energy: balances
+        ]
         |> Enum.reject(fn {_, m} -> m == %{} end)
         |> Map.new()
 
@@ -1547,6 +1581,7 @@ defmodule VoxelRegion.World.Structures do
       end
 
     if s.status != :running do
+      state = Supply.settle(state, imposed.feeds, 0)
       {:terminated, ending} = s.status
       {end_out, end_deposit, reason_tag} = early_end
       claimed = Map.get(acc.claimed, id, [])
@@ -1581,9 +1616,12 @@ defmodule VoxelRegion.World.Structures do
     else
       rate_env = rate_disturbance_env(state, s, body, catalog)
 
+      offered = Supply.total(imposed.feeds)
+
       inputs = %{
         net_heat_j: heat_j,
-        feed_w: 0,
+        feed_w: offered / Structure.tick_ms(),
+        feed_mj: offered,
         temperature_k: site.temperature_k,
         cell_heat_capacity_j_per_k: site.cell_c,
         embedded: site.embedded,
@@ -1598,6 +1636,13 @@ defmodule VoxelRegion.World.Structures do
       }
 
       {stepped, out} = Structure.step(s, inputs, tick, catalog)
+      state = Supply.settle(state, imposed.feeds, offered - out.ledger.out.feed_rejected_mj)
+
+      if offered > 0 or out.metrics.absorbed_power_w > 0 do
+        Logger.info(
+          "voxel_feed_input sid=#{inspect(id)} tick=#{tick} input_w=#{out.metrics.input_power_w} absorbed_w=#{out.metrics.absorbed_power_w} waste_mj=#{out.ledger.out.feed_rejected_mj}"
+        )
+      end
 
       # 第 12 步之后（设计 §5.4、魔法 v3）：先执行本结构已预占预算的推迟项（按首次推迟拍号），再按优先级为本拍新触发取预算；
       # 取不到的推迟（同一规则至多一项）。非终止响应（resp.adjust）执行后继续推进其余触发；遇到终止响应（resp.release）即终止。
@@ -1618,7 +1663,10 @@ defmodule VoxelRegion.World.Structures do
 
       acc = %{acc | budget: budget, fired: acc.fired + fired}
 
-      requests = out.requests ++ Enum.flat_map(responses_out, & &1.requests)
+      requests =
+        Enum.reject(out.requests, &match?({:caster_heat, _}, &1)) ++
+          Enum.flat_map(responses_out, & &1.requests)
+
       {state, deposit} = execute(state, site, requests)
       ledgers = [out.ledger | Enum.map(responses_out, & &1.ledger)]
       state = account(state, ledgers, deposit)
@@ -1672,6 +1720,13 @@ defmodule VoxelRegion.World.Structures do
           # 终止类型即线上事件（Codec 唯一定义编号）。在飞行中终止（衰竭、〈满〉〈时〉触发的〈散〉等）的结构就地释放：
           # 终态快照的落点与飞行终点取飞行驱动已推进到的位置（释放落不进格，全部计入辐射账，见 `site/3`）。
           ending = if contact? and body.ends_on_contact, do: :contact, else: type
+
+          state =
+            if ending == :collapsed and (is_boolean(s.receive_enabled) or s.absorber != nil),
+              do:
+                update_in(state.thermal, &Map.update(&1, :feed_collapses, 1, fn n -> n + 1 end)),
+              else: state
+
           live = Codec.structure_end_live(ending)
 
           released_mj =
@@ -3370,10 +3425,10 @@ defmodule VoxelRegion.World.Structures do
   end
 
   @doc """
-  施法者眼睛射线对自有运行中结构求交（P2-B `act.adjust` 目标锁定）：
-  在 `max_distance` 射程内返回最近命中的自有世界结构 `{:ok, id, distance, center}`；未命中返回 `:none`。
+  施法者眼睛射线对自有结构（角色编号）或接收端口（`:receiver`）求交：
+  在 `max_distance` 射程内返回最近命中的合格世界结构 `{:ok, id, distance, center}`；未命中返回 `:none`。
   """
-  def raycast_own_structure(state, cid, {ox, oy, oz}, {dx, dy, dz}, max_distance) do
+  def raycast_structure(state, cid, {ox, oy, oz}, {dx, dy, dz}, max_distance) do
     len = :math.sqrt(dx * dx + dy * dy + dz * dz)
 
     if len < 1.0e-9 do
@@ -3386,7 +3441,12 @@ defmodule VoxelRegion.World.Structures do
       |> Enum.reduce(nil, fn {id, entry}, best ->
         body = entry.body
 
-        if entry.structure.status == :running and body.caster == cid and
+        eligible =
+          if cid == :receiver,
+            do: is_boolean(entry.structure.receive_enabled),
+            else: body.caster == cid
+
+        if entry.structure.status == :running and eligible and
              body.anchor_type != @body_anchor and not is_map_key(entry, :delivery) do
           center = position(entry, now_us)
 

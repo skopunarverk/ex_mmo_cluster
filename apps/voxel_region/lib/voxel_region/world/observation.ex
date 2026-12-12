@@ -120,7 +120,34 @@ defmodule VoxelRegion.World.Observation do
 
     case thermal do
       %{structures: structures} ->
-        Map.merge(ledger, %{structures: map_size(structures), structure_stored_mj: VoxelRegion.World.Structures.stored_mj(structures)})
+        chains =
+          for {id, e} <- structures,
+              {cid, l} <- Map.get(e, :feeds, %{}),
+              into: %{},
+              do: {{id, cid}, Map.take(l, [:power_w, :length_m])}
+
+        ports =
+          for {id, %{structure: s}} <- structures,
+              is_boolean(s.receive_enabled) or is_boolean(s.anima_enabled),
+              into: %{},
+              do:
+                {id,
+                 Map.take(s, [
+                   :receive_enabled,
+                   :anima_enabled,
+                   :absorbed_mj,
+                   :e_op_mj,
+                   :e_cap_mj,
+                   :debt_micro
+                 ])}
+
+        Map.merge(ledger, %{
+          structures: map_size(structures),
+          structure_stored_mj: VoxelRegion.World.Structures.stored_mj(structures),
+          feed_chains: chains,
+          magic_ports: ports,
+          sampled_signatures: Map.get(thermal, :sampled_signatures, %{})
+        })
 
       _ ->
         ledger

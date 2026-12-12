@@ -108,6 +108,12 @@ defmodule VoxelRegion.World.MagicAdmission do
   def presence(state, cid, pid, :present) do
     presence = state.magic_presence
 
+    state =
+      case presence[cid] do
+        %{pid: old} when old != pid -> VoxelRegion.World.Supply.detach(state, old)
+        _ -> state
+      end
+
     presence =
       case Map.get(presence, cid) do
         %{pid: ^pid} ->
@@ -126,7 +132,7 @@ defmodule VoxelRegion.World.MagicAdmission do
       %{pid: ^pid, monitor: monitor} ->
         Process.demonitor(monitor, [:flush])
         state = %{state | magic_presence: Map.delete(state.magic_presence, cid)}
-        state = maybe_clear_caster(state, cid, pid)
+        state = VoxelRegion.World.Supply.detach(state, pid) |> maybe_clear_caster(cid, pid)
         log_presence(state, cid, pid, :absent)
 
       _ ->
@@ -140,7 +146,7 @@ defmodule VoxelRegion.World.MagicAdmission do
     |> Enum.filter(fn {_, p} -> p.pid == pid end)
     |> Enum.reduce(state, fn {cid, _}, state ->
       state = %{state | magic_presence: Map.delete(state.magic_presence, cid)}
-      state = maybe_clear_caster(state, cid, pid)
+      state = VoxelRegion.World.Supply.detach(state, pid) |> maybe_clear_caster(cid, pid)
       log_presence(state, cid, pid, :down)
     end)
   end

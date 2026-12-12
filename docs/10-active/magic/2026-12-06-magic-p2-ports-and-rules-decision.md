@@ -1,7 +1,7 @@
 # 魔法 v3 P2 核心端口与规则原语实施决策稿（2026-12-06）
 
 > **分类**：全局系统功能（魔法目录 v6、纯值运行时、`VoxelRegion.World` 物理接入与 `Voxim` 客户端目录同步）。
-> **状态**：**P2-A 实施中**（用户 2026-12-06 批准优先推进 P2 核心端口与规则原语）；不改动已有 P1/v3 21 个已发布符号与 20 个既有预设字节，不改 IR v2 帧结构。
+> **状态**：P2-A/B 已闭环，P2-C 服务端已闭环（待客户端同步）。Hello 65、IR v2 帧结构不变，P2-C 在含 `cpl.conduct(25)` 和 `railgun_coin` 的 28 符号、25 预设基线上增量发布。
 > **上游真相源**：
 > - 接口与端口规范：[`TheWorldBook/docs/2026-11-28-glyph-v3-interface-design.md`](../../../../TheWorldBook/docs/2026-11-28-glyph-v3-interface-design.md)
 > - 构型与热力学账目正典：[`TheWorldBook/docs/2026-11-19-glyph-composition-game-design.md`](../../../../TheWorldBook/docs/2026-11-19-glyph-composition-game-design.md)（含 §5.2、§5.3.1、§5.5、§14 Q8）
@@ -16,7 +16,7 @@
 |---|---|---|---|
 | **P2-A** | **热力学冷端口 + 热流读数 + 定向泄放 + 温差取能**：解除 Q8 制冷守卫（`W_cold` 最小功 + 脚下排热 + 冷 `T_lo` 限流 + 负热份额终止吸热）、`thermal.heat_in` / `thermal.heat_out` 读数、〈泄〉`geo.vent`（下标 3、`E_cap/F_cap -15%`、3 次定向泄放、旋钮 `vent.discharge_to`、信号 `vent.remaining`、状态位 `:vent_damaged`）、〈汲〉`cpl.harvest`（下标 24、卡诺效率取能 `≤ 0.8·P_run·Δt`、信号 `harvest.power`、旋钮 `harvest.enabled`） | 零线协议结构变更（沿用 IR v2 + 目录 v6） | **已闭环** |
 | **P2-B** | **规则高阶原语 + 再次施法**：`cond.memo`（43，记住状态）、`resp.split`（45，拆分）、`resp.backup`（53，兜底）、`act.adjust`（1，远程调节：复用 `knobs[]` + 主动消散 + 重建泄压口） | 零线协议结构变更（沿用 IR v2 + 0x82 射线锁定） | **已闭环** |
-| **P2-C** | **供能链、防篡改密钥与灵炁吸收盾**：〈纳〉`cpl.receive`（21）、〈印〉`cpl.key`（22）、〈链〉`feed.chain`（28）、〈灵〉`cpl.anima`（20：`absorb`/`disrupt` 模式、签名采样与跨结构灌能/截流） | 复用 IR v2（目录启用 `entry` / `seals`） | 待启动 |
+| **P2-C** | **供能链、防篡改密钥与灵炁吸收盾**：〈纳〉`cpl.receive`（21）、〈印〉`cpl.key`（22）、〈链〉`feed.chain`（28）、〈灵〉`cpl.anima`（20：`absorb`/`disrupt` 模式、签名采样与跨结构灌能/截流） | 复用 IR v2（目录启用 `entry` / `seals`） | **服务端已闭环（待客户端同步）** |
 | **P2-D** | **光学外观感知与折叠**：〈貌〉`cpl.appearance`（17：`appearance.illuminance` / `appearance.enabled`）、〈折〉`move.fold`（32：`fold.state` 信号与旋钮） | 复用 IR v2 | 待启动 |
 
 ---
@@ -153,7 +153,49 @@ flowchart LR
 
 ---
 
-## 5. 进度日志
+## 6. P2-C 详细契约与不变量
+
+依据世界书组合设计 §3.2、§4.4、§5.3 R7、§13 #18、Q1/Q7/Q15/Q20 与接口设计 §4.2、V3-Q5。沿用 P2-B 施法者动作与射线，〈链〉在组内依赖〈纳〉，独立动作由目标提供〈纳〉。同一目标每位供能者最多一条链，重施同一动作撤销自己的链。结构拥有入账与密钥，World 拥有活性、授权、扣款、截流和签名到期。客户端只收既有结构状态和施法余额。
+
+- 纯值测试从旧版发布物和手写 IR 证明 28 个符号、25 个预设、签名、计价、门禁、旋钮和整数守恒。真实 World 用独立临时目录、真实热内核、登录开户、手动时钟和 Player 契约替身，逐拍观察余额、热、储能、事件及冷恢复。验收范围为服务端，客户端同步和双机验收另行完成。
+- 观测以热事务、结构 id、角色、供能实付、接收、吸收、废热、扰乱损耗和采样期限为准。空间截流采用 [Ericson §5.1.2](https://realtimecollisiondetection.net/books/rtcd/toc/) 的点到线段最近点，参数夹在两端内，处理零长度，避免误截延长线。沿用既有预付活动和径向衰减，守恒验证见下方实跑记录。
+
+### 6.1 目录与施放
+
+发布 SHA256 为 `f0a65c1d0a722842ed2f4cc387122ed213e3edbc9a637c2b806b344129b8e8e9`，文件在 `apps/voxel_region/priv/magic/<sha256>.json`。保留 `596cab4c…` 和旧版本。三表按原下标晋升，32 已发布、15 预留、18 封存，连续覆盖 0..64。原 28 个定义、原 25 个预设及次序、信号 0..11、旋钮 0..6 不变。
+
+| 下标 | 符号与槽顺序 | 约束 |
+|---|---|---|
+| 20 | `cpl.anima(mode:enum8, activity_w:dec, radius_mm:lin16)` | 0 吸收、1 持续扰乱，1–500 kW，0.5–4 m。模式标签按目录提供，与 54 互斥。54 保留原预付寿命和字节，持续模式只要启用且能预付就继续。 |
+| 21 | `cpl.receive(throughput_grade:u8)` | 1..3 级引用 `grade_multipliers`，每组一个。新增 `entry = charge`。 |
+| 22 | `cpl.key(level:u8)` | 需接收或吸收。1 级本人及同队，精度 +0.2。2 级只允许本次内链，精度 +0.4，并用 `seals_by_param` 封口。 |
+| 28 | `feed.chain(power_w:dec, length_m:u8)` | 1–500000 W、1–6 m。结构的能段上限从 1 开到 IR v2 已有的 2，必须先 27 后 28，签名需要 `coupling:receive`。 |
+
+- 独立动作固定为 `02 00 01 00 1c <power_w:dec> <length_m:u8>`，不带目标 ID。0x82 的原射线选最近运行中接收口。既有动作不走结构组签名，外链由 World 在准备与出手时依次核对实际距离、对他人作用的 Harm 和端口策略。相同会话重施到已连目标即断开，仍支付动作构型损耗。原 `int.charge(58)` 继续封存。
+- 读数 12 `receive.input_power`、13 `anima.absorbed_power` 为本拍实收 mJ 除以 500 ms，取整并按 lin16 饱和，均为外部读数，支持 gt、lt、rise、fall。旋钮 7 `receive.enabled`、8 `anima.enabled` 为布尔，9 `anima.activity_power` 仅持续扰乱可用。规则与〈改〉共用 200 cs 冷却和 500 J 耗散，规则从结构支付，〈改〉由施法者支付。入口审计按部件解释 `entry`、`entry_by_param`、`seals`、`seals_by_param`，任一封口则本组为零，缺字段视为未声明。
+- 客户端同步原始文件和摘要、放宽能段计数、实现上述独立动作例外、模式标签、入口审计和各端口姿态。四个末尾预设依序为 `sustained_lamp`、`keyed_shield`、`anima_absorb_shield`、`chain_overcharge`，最后一个冻结为 `020001001c27d006`。客户端继续只读既有结构状态位与 0x83 余额。
+
+### 6.2 生命周期和账目
+
+```mermaid
+flowchart LR
+  C[施法者实付] --> R[沿链截流]
+  R -->|实收| A[吸收体 E_op]
+  R -->|扰乱损耗| L[链路辐射]
+  R -->|到达| T[接收口]
+  T -->|容量与吞吐内| E[目标 E_op]
+  T -->|余量| W[供能者脚下有限热源]
+  P[投射物 E_op] -->|真实命中前的弦段| A
+  A -->|按来源累计 1 kJ| S[签名有效 600 s]
+```
+
+1. 每个供能会话每拍只查询一次。Scene Player 响应 `{VoxelRegion.World.Supply, identity}`，只返回确认眼点、脚点、角色、生命代次、战斗范围和已有队籍。工具查询在新一轮前摇中返回 `:casting`，持续供能仍有效。采用本机 OTP 29 [gen_server.send_request 与 receive_response](https://www.erlang.org/doc/apps/stdlib/gen_server.html#receive_response/2) 并行发送、共用一拍绝对截止，避免逐角色串行叠加超时。超时、离线或 NPC 卸载、死亡、换代、范围或授权失效、无法支付整拍、无合法废热落点、关阀或完全截流时断链，旧结构用自身余能继续运行。目标终止即移除其链。
+2. 默认只认本人，采样者可代签。等级 1 只比较非空的权威 `actor[:party_id]` 与落成队籍，未提供队籍时仅本人可用。等级 2 用 OTP [crypto.strong_rand_bytes/1](https://www.erlang.org/doc/apps/crypto/crypto.html#strong_rand_bytes/1) 在 World 生成每次施放独有的 16 字节随机量，纯值核不读随机源。密钥不进投影、不参与采样。每吸收同一施法者 1,000,000 mJ 产生一次采样并保留余数，`thermal.sampled_signatures[{sampler, source}]` 取 ServerTime 加 600,000,000 µs，等于截止时间即失效。恢复时保留绝对期限，下一拍重新检查连接。
+3. 投射物只转出被实际吸收的运转能，热份额和动能仍归原有内核。按到达顺序处理沿途吸收与扰乱，扰乱损耗上限取同一预付场的作用功率乘实付时长及距离衰减。整拍共用吞吐与容量，接收量不超过剩余吞吐和 `E_cap − E_op − |E_th|`。多条链按目标、供能者升序入账，溢出逆序逐笔归还到各供能者脚下的 `cast_waste_j`。修复上限使用到达的推送功率并受 Φ_cap 限制。E4 在灌满后撤链，按原 §5.5 的相干度和装载条件崩解，避免写入见满就炸的独立判据。
+4. 整数毫焦链账满足 `chain_paid_mj = structure_feed_mj + chain_waste_mj + chain_loss_mj`。其中 `chain_absorbed_mj` 已计入 `structure_feed_mj`，`chain_loss_mj` 是链路辐射。结构账满足 `created + heat_in + feed = stored + light + anima_radiated + leak_heat + released + body + mech_work`。投射物吸收在结构间一减一加，`projectile_absorbed_mj` 只供观察。余额与结构、热源、采样共用热事务，经过 OverlayLog 和 Pages 全局行。旧记录按原键集加载。
+5. 只读 `World.simulation_snapshot/3` 的 `thermal_accounting` 查看 `magic_ports`、`feed_chains`、`sampled_signatures` 和上述账目。日志检索 `voxel_feed`、`voxel_feed_cut`、`voxel_feed_input`、`voxel_feed_intercept`、`voxel_anima_absorb`、`voxel_signature_sampled`、`voxel_structure_end`。
+
+## 7. 进度日志
 
 - **2026-12-06**：完成 Q8 热电石卡诺效率源码审计（`circuit.ex` 严格满足 $\eta \le \eta_{\text{Carnot}}$），定稿本 P2 决策稿，进入 **P2-A** 实施。
 - **2026-12-06（P2-A 双端闭环）**：
@@ -175,3 +217,8 @@ flowchart LR
     - Elixir `apps/voxel_region`：P2-B 新增 10 条（`magic_p2b_test.exs` 7 条 + `magic_p2b_world_test.exs` 3 条真实 World+NIF 闭环）+ 签名/P2-A/v3 端口共 **34/34 passed**，连同全量魔法回归其余 **158/158 passed**（合计 **192/192 passed**）；
     - Elixir `apps/mmo_contracts`：`mix test --no-start` → **288/288 passed**；
     - UE 5.8 Voxim：`Build.bat VoximEditor Win64 Development` 增量编译通过；`UnrealEditor-Cmd.exe ... -ExecCmds="Automation RunTests Voxim.Magic;Quit"` → **46/46 passed, 0 failed**。
+- **2026-12-12（P2-C 服务端已闭环，待客户端同步）**：基线 `2fb40cc7`，目录 v6 SHA256 `f0a65c1d0a722842ed2f4cc387122ed213e3edbc9a637c2b806b344129b8e8e9`。WSL Linux 使用 OTP 29.1.2、Elixir 1.20.5 和与 Hello 65 匹配的 Voxim `4ca7824d` 移动内核及空间常量。本机 Voxim 更新后的移动接口多一个参数，验证时在独立构建目录取匹配版本。未改客户端，未运行网络或压力测试。
+  - `mix format --check-formatted` 通过，`MIX_ENV=test mix compile --warnings-as-errors` 通过，编译零告警。根格式化另修正既有 `magic_wire_test.exs` 中一条断言的换行与一个空行。
+  - `cd apps/voxel_region && mix test test/magic_*_test.exs --no-start` 通过 210、失败 0、默认排除 3 个 `:load` 用例。其中 P2-C 纯值 7、真实 World 与热 NIF 11，各拍结构和供能整数账差为 0。覆盖 E4、同队续能、秘印与广播、规则关阀、两种路径截流、超距、余额不足、会话失效、换代、日志重放与压实后恢复。测试辅助代码仍有两条既有告警。
+  - `cd apps/scene_server && mix test --no-start test/scene_server/movement/cast_action_test.exs` 通过 16、失败 0。新增回归覆盖准备施法期间工具互斥与供能连续、死亡与离线拒绝。既有错误参数反例会报告一条类型告警。
+  - `cd apps/mmo_contracts && mix test --no-start` 通过 305、失败 0。既有测试文件匹配、浮点模式和位串模式合计 14 条告警。对应本次验收产物位于 `.demo/observe/magic-p2c-58c1d747/`。

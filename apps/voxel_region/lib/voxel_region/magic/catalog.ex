@@ -72,6 +72,10 @@ defmodule VoxelRegion.Magic.Catalog do
       :pose,
       :property_class,
       :reading_source,
+      :entry,
+      entry_by_param: %{},
+      seals: [],
+      seals_by_param: %{},
       in_program: true,
       ranges_by_param: %{},
       provides: [],
@@ -225,7 +229,7 @@ defmodule VoxelRegion.Magic.Catalog do
     default_adjust_dissipation_j)
   @anima_fields ~w(background_j_per_m3 recovery_s snap_j gather_radius_m gather_power_w)a
   @symbol_fields ~w(index id section phase in_program property_class reading_source params ranges_by_param provides
-    provides_by_param
+    provides_by_param entry entry_by_param seals seals_by_param
     requires_all requires_any requires_by_param excludes max_per_group max_per_rule unique_by refs numeric_checks units
     units_by_param precision precision_by_param pose)
   @slot_fields ~w(name class unit min max enum bits zero_means_absent refs_enabled)
@@ -245,7 +249,7 @@ defmodule VoxelRegion.Magic.Catalog do
     leak_heat_fraction release_heat_fraction thermal_sleep_delta_k thermal_sleep_power_w quote_life_slices
     scratch_unit_step scratch_precision_step)a
 
-  @published_digest "596cab4c4a7e174bb35c71e3f8e2dc612ca0283e11ef1ac1b81353c95aeaeb06"
+  @published_digest "f0a65c1d0a722842ed2f4cc387122ed213e3edbc9a637c2b806b344129b8e8e9"
 
   @doc "当前正式发布目录（v6）的 sha256 十六进制摘要。"
   def published_digest, do: @published_digest
@@ -302,6 +306,16 @@ defmodule VoxelRegion.Magic.Catalog do
 
     catalog =
       build_catalog(bytes, data, 6, symbols, reserved, retired, signals, knobs, rate_modulation)
+
+    if match?(%Symbol{id: "feed.chain"}, symbols[28]) do
+      length = Enum.find(symbols[28].params, &(&1.name == "length_m"))
+
+      check!(
+        length != nil and is_integer(length.max) and length.max <= catalog.limits.local_domain_m,
+        "feed.chain.length_m",
+        "链长不得超过本地施法域"
+      )
+    end
 
     %{catalog | presets: presets!(list!(data, "presets"), catalog)}
   end
@@ -734,6 +748,10 @@ defmodule VoxelRegion.Magic.Catalog do
       "段符号必须写明"
     )
 
+    for field <- ["entry_by_param", "seals_by_param"], Map.has_key?(entry, field) do
+      check!(is_map(entry[field]), "#{at}.#{field}", "须为按参数取值的对象")
+    end
+
     unique_by = Map.get(entry, "unique_by", [])
 
     check!(
@@ -808,6 +826,12 @@ defmodule VoxelRegion.Magic.Catalog do
       property_class: property_class,
       reading_source: reading_source,
       params: params,
+      entry: if(Map.has_key?(entry, "entry"), do: entry!(entry["entry"], "#{at}.entry")),
+      entry_by_param:
+        by_param!(entry["entry_by_param"], params, &entry!/2, "#{at}.entry_by_param"),
+      seals: seals!(Map.get(entry, "seals", []), "#{at}.seals"),
+      seals_by_param:
+        by_param!(entry["seals_by_param"], params, &seals!/2, "#{at}.seals_by_param"),
       ranges_by_param: ranges,
       provides: tags!(Map.get(entry, "provides", []), "#{at}.provides"),
       provides_by_param:
@@ -1007,6 +1031,15 @@ defmodule VoxelRegion.Magic.Catalog do
   defp key_allowed?(_slot, "present"), do: true
   defp key_allowed?(%Slot{class: :enum8, enum: enum}, key), do: key in Map.values(enum)
   defp key_allowed?(%Slot{class: :ref8}, _key), do: false
+
+  defp key_allowed?(%Slot{class: :u8, min: lo, max: hi}, key)
+       when is_integer(lo) and is_integer(hi) do
+    case Integer.parse(key) do
+      {n, ""} -> n in lo..hi and Integer.to_string(n) == key
+      _ -> false
+    end
+  end
+
   defp key_allowed?(_slot, key), do: match?({_, ""}, Integer.parse(key))
 
   defp ref!(entry, params, at) do
@@ -1088,6 +1121,14 @@ defmodule VoxelRegion.Magic.Catalog do
     )
 
     value
+  end
+
+  defp entry!("charge", _at), do: :charge
+  defp entry!(other, at), do: fail!(at, "未知入口 #{inspect(other)}")
+
+  defp seals!(values, at) do
+    check!(is_list(values) and Enum.uniq(values) == values, at, "须为不重复的入口数组")
+    Enum.map(values, &entry!(&1, at))
   end
 
   defp tags!(value, at) do

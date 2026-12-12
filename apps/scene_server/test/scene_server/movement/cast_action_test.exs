@@ -61,6 +61,27 @@ defmodule SceneServer.Movement.CastActionTest do
     %{state: state, request: request, id: id, from: {self(), make_ref()}}
   end
 
+  test "持续供能可在新施法准备时读姿态，死亡与会话失效拒绝", c do
+    assert {:noreply, s} =
+             Player.handle_call(
+               {:spell, c.id, c.request, %{caster_recipient: {self(), make_ref()}}},
+               c.from,
+               c.state
+             )
+
+    req = {VoxelRegion.World.Supply, c.id}
+    assert {:reply, {:error, :casting}, ^s} = Player.handle_call({:tool_context, c.id}, c.from, s)
+    assert {:reply, {:ok, pose}, ^s} = Player.handle_call(req, c.from, s)
+    assert pose.eye == {1.0, 2.6, 3.0} and pose.feet == {1.0, 1.1, 3.0}
+    assert pose.life_generation == 1 and pose.cid == 10
+
+    assert {:reply, {:error, :dead}, _} =
+             Player.handle_call(req, c.from, put_in(s.body.status, :dead))
+
+    assert {:reply, {:error, :invalid_state}, _} =
+             Player.handle_call(req, c.from, %{s | ready: false})
+  end
+
   test "准备立即互斥工具；取消先于授权时旧到期消息不能释放", c do
     recipient = {self(), make_ref()}
 
