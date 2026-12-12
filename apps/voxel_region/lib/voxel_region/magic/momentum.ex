@@ -75,9 +75,24 @@ defmodule VoxelRegion.Magic.Momentum do
   `occluded_fn.(origin, unit_dir, dist, acc_state) :: {boolean(), acc_state}` 在 World 权威体素态执行遮挡射线检测。
   返回 `{%{mech_budget_mj, delivered_mj, fallback_mj, deliveries}, acc_state}`。
   """
-  def burst_targets(center, radius_m, released_mj, targets, occluded_fn, acc_state)
+  def burst_targets(center, radius_m, released_mj, targets, occluded_fn, acc_state, opts \\ [])
+
+  def burst_targets(center, radius_m, released_mj, targets, occluded_fn, acc_state, opts)
       when is_integer(released_mj) and released_mj > 0 and radius_m > 0.0 do
-    mech_budget_mj = round(released_mj * @eta_mech)
+    mech_budget_mj = Keyword.get_lazy(opts, :mech_budget_mj, fn -> round(released_mj * @eta_mech) end)
+
+    if mech_budget_mj <= 0 do
+      {%{mech_budget_mj: 0, delivered_mj: 0, fallback_mj: 0, deliveries: []}, acc_state}
+    else
+      do_burst_targets(center, radius_m, mech_budget_mj, targets, occluded_fn, acc_state)
+    end
+  end
+
+  def burst_targets(_center, _radius_m, _released_mj, _targets, _occluded_fn, acc_state, _opts) do
+    {%{mech_budget_mj: 0, delivered_mj: 0, fallback_mj: 0, deliveries: []}, acc_state}
+  end
+
+  defp do_burst_targets(center, radius_m, mech_budget_mj, targets, occluded_fn, acc_state) do
     {cx, cy, cz} = center
 
     {raw, acc_state} =
@@ -161,10 +176,6 @@ defmodule VoxelRegion.Magic.Momentum do
        fallback_mj: fallback_mj,
        deliveries: deliveries
      }, acc_state}
-  end
-
-  def burst_targets(_center, _radius_m, _released_mj, _targets, _occluded_fn, acc_state) do
-    {%{mech_budget_mj: 0, delivered_mj: 0, fallback_mj: 0, deliveries: []}, acc_state}
   end
 
   @doc "投掷反冲冲量 J_recoil = -m_p · v_0（设计 §8.3）；无质量或零速返回 nil。"

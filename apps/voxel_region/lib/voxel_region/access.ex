@@ -133,8 +133,9 @@ defmodule VoxelRegion.Access do
     thermal_tick: :simulation,
     thermal_step: :simulation,
     projectile_tick: :simulation,
-    # 动量切片 3：爆发冲击波候选路由回报（主体 :system，过页闭包后按射线遮挡分发冲量）
+    # 动量切片 3：爆发冲击波候选路由回报与投递回执（主体 :system）
     burst_shockwave_candidates: :simulation,
+    burst_shockwave_result: :simulation,
     input_continue: :simulation,
     timeout: :simulation,
     reference: :simulation,

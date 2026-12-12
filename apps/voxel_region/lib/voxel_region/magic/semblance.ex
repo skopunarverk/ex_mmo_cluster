@@ -279,6 +279,136 @@ defmodule VoxelRegion.Magic.Semblance do
     end
   end
 
+  @doc """
+  线段 `a → b` 与目标 AABB（中心 `center`、半尺寸 `half`）的相交参数区间 `{t_enter, t_exit}`（`0 <= t_enter <= t_exit <= 1`）；
+  不相交返回 `nil`。供黏滞场弦段滞留时长计算复用。
+  """
+  def segment_aabb_interval({ax, ay, az}, {bx, by, bz}, {cx, cy, cz}, {hx, hy, hz}) do
+    {dx, dy, dz} = {bx - ax, by - ay, bz - az}
+
+    axes = [
+      {ax, dx, cx - hx, cx + hx},
+      {ay, dy, cy - hy, cy + hy},
+      {az, dz, cz - hz, cz + hz}
+    ]
+
+    Enum.reduce_while(axes, {0.0, 1.0}, fn {o, d, lo, hi}, {t_enter, t_exit} ->
+      if abs(d) <= 1.0e-12 do
+        if o >= lo and o <= hi, do: {:cont, {t_enter, t_exit}}, else: {:halt, nil}
+      else
+        t1 = (lo - o) / d
+        t2 = (hi - o) / d
+        next_enter = max(t_enter, min(t1, t2))
+        next_exit = min(t_exit, max(t1, t2))
+
+        if next_enter > next_exit or next_exit < 0.0 or next_enter > 1.0,
+          do: {:halt, nil},
+          else: {:cont, {next_enter, next_exit}}
+      end
+    end)
+  end
+
+  @doc """
+  线段 `a → b` 与目标 OBB（中心 `center`、原始半尺寸 `half`、旋转 `nil | {axis, theta_rad}`）的相交参数区间 `{t_enter, t_exit}`；
+  不相交返回 `nil`。对旋转盒先反旋转到局部系再复用 `segment_aabb_interval/4`，避免外包盒空角误挡。
+  """
+  def segment_obb_interval(a, b, center, half, nil),
+    do: segment_aabb_interval(a, b, center, half)
+
+  def segment_obb_interval(a, b, center, half, {axis, theta_rad}) do
+    a_local = rotate_vec(vec_sub(a, center), axis, -theta_rad)
+    b_local = rotate_vec(vec_sub(b, center), axis, -theta_rad)
+    segment_aabb_interval(a_local, b_local, {0.0, 0.0, 0.0}, half)
+  end
+
+  @doc """
+  点 `point` 到 OBB（中心 `center`、原始半尺寸 `half`、旋转 `nil | {axis, theta_rad}`）的最短距离平方（m²）。
+  """
+  def point_obb_distance_sq(point, center, {hx, hy, hz}, rot) do
+    rel = vec_sub(point, center)
+    {lx, ly, lz} = if rot, do: rotate_vec(rel, elem(rot, 0), -elem(rot, 1)), else: rel
+    dx = max(abs(lx) - hx, 0.0)
+    dy = max(abs(ly) - hy, 0.0)
+    dz = max(abs(lz) - hz, 0.0)
+    dx * dx + dy * dy + dz * dz
+  end
+
+  defp vec_sub({ax, ay, az}, {bx, by, bz}), do: {ax - bx, ay - by, az - bz}
+
+  defp rotate_vec({vx, vy, vz}, {kx, ky, kz}, theta) do
+    c = :math.cos(theta)
+    s = :math.sin(theta)
+    one_minus_c = 1.0 - c
+    dot = kx * vx + ky * vy + kz * vz
+    cx = ky * vz - kz * vy
+    cy = kz * vx - kx * vz
+    cz = kx * vy - ky * vx
+
+    {
+      vx * c + cx * s + kx * dot * one_minus_c,
+      vy * c + cy * s + ky * dot * one_minus_c,
+      vz * c + cz * s + kz * dot * one_minus_c
+    }
+  end
+
+  @doc """
+  球（半径 `radius`）沿有限线段 `a → b` 扫掠 Y-up 胶囊（中心 `center`、`profile: %{radius, half_height}`），
+  返回 `{:ok, fraction}`（`0..1`）或 `:miss`；与 `SceneServer.Movement.ToolHit.sweep/5` 同几何口径，供穿甲余程复判墙后角色。
+  """
+  def segment_capsule({ax, ay, az}, {bx, by, bz}, radius, {cx, cy, cz}, %{
+        radius: pr,
+        half_height: ph
+      }) do
+    r = pr + radius
+    h = ph - pr
+    dy0 = max(abs(ay - cy) - h, 0.0)
+    dx_ab = bx - ax
+    dy_ab = by - ay
+    dz_ab = bz - az
+    len = :math.sqrt(dx_ab * dx_ab + dy_ab * dy_ab + dz_ab * dz_ab)
+
+    cond do
+      (ax - cx) * (ax - cx) + dy0 * dy0 + (az - cz) * (az - cz) <= r * r ->
+        {:ok, 0.0}
+
+      len <= 1.0e-12 ->
+        :miss
+
+      true ->
+        {dx, dy, dz} = {dx_ab / len, dy_ab / len, dz_ab / len}
+        {x, y, z} = {ax - cx, ay - cy, az - cz}
+
+        cylinder =
+          for t <- quad_roots(dx * dx + dz * dz, x * dx + z * dz, x * x + z * z - r * r),
+              abs(y + t * dy) <= h,
+              do: t
+
+        caps =
+          for cap <- [-h, h],
+              t <-
+                quad_roots(
+                  1.0,
+                  x * dx + (y - cap) * dy + z * dz,
+                  x * x + (y - cap) * (y - cap) + z * z - r * r
+                ),
+              (cap < 0 and y + t * dy <= -h) or (cap >= 0 and y + t * dy >= h),
+              do: t
+
+        case Enum.filter(cylinder ++ caps, &(&1 >= 0.0 and &1 <= len)) do
+          [] -> :miss
+          hits -> {:ok, Enum.min(hits) / len}
+        end
+    end
+  end
+
+  defp quad_roots(a, b, c) do
+    disc = b * b - a * c
+
+    if a == 0.0 or disc < 0.0,
+      do: [],
+      else: [(-b - :math.sqrt(disc)) / a, (-b + :math.sqrt(disc)) / a]
+  end
+
   @doc "接触候选宏格：包围盒覆盖或贴面的全部宏格（热内核的种子与接触查找范围）。"
   def span(body) do
     {lo, hi} = box(body)

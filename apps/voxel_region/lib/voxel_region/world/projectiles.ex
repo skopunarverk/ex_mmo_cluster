@@ -190,8 +190,13 @@ defmodule VoxelRegion.World.Projectiles do
     next
   end
 
-  defp flown(state, id, body, {:sample, age, actor, hit, sampled_us}) do
+  defp flown(state, id, body, {:sample, age, actor, hit, sampled_us}),
+    do: flown(state, id, body, {:sample, age, actor, hit, sampled_us, nil})
+
+  defp flown(state, id, body, {:sample, age, actor, hit, sampled_us, candidates}) do
     from = body.flight.age_s
+    # C7 (#16)：一次裁决开始统一取一次位姿时间，贯穿初段、余程候选几何、受击规则、释放爆心与护盾遮挡快照。
+    pose_now_us = MmoContracts.ServerTime.server_us(state.server_clock)
 
     segments =
       Semblance.flight_segments(
@@ -203,7 +208,13 @@ defmodule VoxelRegion.World.Projectiles do
     limit = if terrain, do: elem(terrain, 1), else: :infinity
 
     # 动量切片 3b（C3 结构 ↔ 结构）：沿同一组弦段求与开启 `cpl.contact` 运行中结构的最早接触。
-    shield_hit = walk_structures(segments, body.half, Structures.contact_targets(state, id))
+    shield_hit =
+      Structures.walk_structures(
+        segments,
+        body.half,
+        Structures.contact_targets(state, id, MapSet.new(), pose_now_us)
+      )
+
     shield_limit = if shield_hit, do: elem(shield_hit, 1), else: :infinity
 
     person =
@@ -233,25 +244,58 @@ defmodule VoxelRegion.World.Projectiles do
 
     case earliest do
       {:person, {t, target}} ->
+        {state, t_eff, _rem_age, damp_extra} =
+          pre_contact_viscous(state, id, from, t, age, sampled_us, pose_now_us)
+
         point = Semblance.position(body.origin, body.velocity, t, body.massless)
 
-        commit(
-          Structures.hit_body(state, id, t, point, %{
+        {state, hit_extra} =
+          Structures.hit_body(state, id, t_eff, point, %{
             actor: actor,
             target: target,
-            sampled_us: sampled_us
+            sampled_us: sampled_us,
+            pose_now_us: pose_now_us
           })
-        )
+
+        commit({state, merge_viscous_extra(damp_extra, hit_extra)})
 
       {:structure, t, target_id, point, normal} ->
-        commit(Structures.hit_structure(state, id, target_id, t, point, normal))
+        {state, t_eff, rem_age, damp_extra} =
+          pre_contact_viscous(state, id, from, t, age, sampled_us, pose_now_us)
+
+        {state, hit_extra} =
+          if :conduct in body.coupling and is_number(body.mass_g) and body.mass_g > 0 do
+            Structures.pierce_structure(state, id, target_id, t_eff, point, normal, rem_age, %{
+              actor: actor,
+              hit: hit,
+              candidates: candidates,
+              sampled_us: sampled_us,
+              pose_now_us: pose_now_us
+            })
+          else
+            Structures.hit_structure(state, id, target_id, t_eff, point, normal, pose_now_us)
+          end
+
+        commit({state, merge_viscous_extra(damp_extra, hit_extra)})
 
       {:terrain, t, point, target} ->
-        if :conduct in body.coupling and is_number(body.mass_g) and body.mass_g > 0 do
-          commit(Structures.pierce_terrain(state, id, t, point, target, age, sampled_us))
-        else
-          commit(Structures.land(state, id, t, point, target))
-        end
+        {state, t_eff, rem_age, damp_extra} =
+          pre_contact_viscous(state, id, from, t, age, sampled_us, pose_now_us)
+
+        {state, hit_extra} =
+          if :conduct in body.coupling and is_number(body.mass_g) and body.mass_g > 0 do
+            Structures.pierce_terrain(state, id, t_eff, point, target, rem_age, %{
+              actor: actor,
+              hit: hit,
+              candidates: candidates,
+              sampled_us: sampled_us,
+              pose_now_us: pose_now_us
+            })
+          else
+            Structures.land(state, id, t_eff, point, target, pose_now_us)
+          end
+
+        commit({state, merge_viscous_extra(damp_extra, hit_extra)})
 
       {:domain, t, reason} ->
         Logger.warning(
@@ -262,7 +306,14 @@ defmodule VoxelRegion.World.Projectiles do
 
       nil ->
         # 动量切片 3b（C3-C）：未碰撞时检查是否处于 `cpl.rate(mech_dissipation)` 黏滞减速场内。
-        case Structures.apply_viscous_damping(state, id, age, max(0.0, age - from), sampled_us) do
+        case Structures.apply_viscous_damping(
+               state,
+               id,
+               age,
+               max(0.0, age - from),
+               sampled_us,
+               pose_now_us
+             ) do
           {next_state, extra, true} ->
             commit({next_state, extra})
 
@@ -272,29 +323,60 @@ defmodule VoxelRegion.World.Projectiles do
     end
   end
 
-  defp walk_structures(segments, _half, targets) when targets == [] or segments == [], do: nil
+  # C8 (#09)：同拍先穿黏滞场再命中时，先结算 `[from, t_hit]` 场内阻尼，再让接触与续飞消费同一剩余速度与动能。
+  defp pre_contact_viscous(state, id, from, t_hit, age, sampled_us, pose_now_us) do
+    dt_before = max(0.0, t_hit - from)
 
-  defp walk_structures(segments, half, targets) do
-    Enum.reduce_while(segments, nil, fn {t0, t1, a, b}, nil ->
-      best =
-        Enum.reduce(targets, nil, fn {tid, tbody}, acc ->
-          case Semblance.segment_aabb(a, b, half, tbody.rest, tbody.half) do
-            {frac, point, normal} ->
-              t = t0 + (t1 - t0) * frac
+    if dt_before > 1.0e-9 do
+      case Structures.apply_viscous_damping(state, id, t_hit, dt_before, sampled_us, pose_now_us) do
+        {next_state, extra, true} ->
+          {next_state, 0.0, max(0.0, age - t_hit), extra}
 
-              case acc do
-                nil -> {:structure, t, tid, point, normal}
-                {:structure, prev_t, _, _, _} when t < prev_t -> {:structure, t, tid, point, normal}
-                _ -> acc
-              end
+        {next_state, _extra, false} ->
+          {next_state, t_hit, age, %{}}
+      end
+    else
+      {state, t_hit, age, %{}}
+    end
+  end
 
-            nil ->
-              acc
-          end
+  defp merge_viscous_extra(damp_extra, hit_extra) when map_size(damp_extra) == 0, do: hit_extra
+
+  defp merge_viscous_extra(damp_extra, hit_extra) do
+    Map.merge(damp_extra, hit_extra, fn
+      :structures, a, b -> Map.merge(a, b)
+      :bursts, a, b -> Map.merge(a, b)
+      _k, _a, b -> b
+    end)
+  end
+
+  @doc "贴墙零时有初速发射的即时接触结算：复走统一穿甲/落地接触出口，不绕过地形伤害与〈遇〉规则。"
+  def settle_zero_flight(state, id, target, actor) do
+    entry = Map.fetch!(Structures.all(state), id)
+    body = entry.body
+    now_us = MmoContracts.ServerTime.server_us(state.server_clock)
+
+    if :conduct in body.coupling and is_number(body.mass_g) and body.mass_g > 0 do
+      sampled_body = Structures.sampled(%{body | contact: nil, flight: %{age_s: 0.0, source: nil}}, actor)
+
+      state =
+        update_in(state.thermal.structures[id], fn e ->
+          %{e | body: sampled_body}
         end)
 
-      if best != nil, do: {:halt, best}, else: {:cont, nil}
-    end)
+      commit(
+        Structures.pierce_terrain(state, id, 0.0, body.rest, target, 0.0, %{
+          actor: actor,
+          hit: nil,
+          candidates: nil,
+          sampled_us: now_us,
+          pose_now_us: now_us
+        })
+      )
+      |> wake()
+    else
+      commit(Structures.land(state, id, 0.0, body.rest, target, now_us))
+    end
   end
 
   defp commit({state, extra}) do

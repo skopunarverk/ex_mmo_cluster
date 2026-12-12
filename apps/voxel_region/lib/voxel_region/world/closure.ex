@@ -64,7 +64,7 @@ defmodule VoxelRegion.World.Closure do
       {:check_cast, 4},
       {:prepare_beacon, 4},
       {:commit_beacon, 4},
-      {:burst_shockwave_candidates, 6},
+      {:burst_shockwave_candidates, 8},
       {:liquid_commit, 0},
       {:thermal_commit, 0}
     ]
@@ -122,6 +122,7 @@ defmodule VoxelRegion.World.Closure do
       {:compact, 0},
       {:timeout, 3},
       {:projectile_tick, 0},
+      {:burst_shockwave_result, 5},
       {:thermal_tick, 0},
       {:thermal_tick, 2},
       {:input_continue, 0},
@@ -230,8 +231,12 @@ defmodule VoxelRegion.World.Closure do
   defp seeds(_state, {:body_tool, actor, _request, distance}),
     do: {Tools.tool_regions(actor, distance), []}
 
-  defp seeds(_state, {:burst_shockwave_candidates, _id, burst, _caster_cid, _scope, _candidates}),
-    do: {Tools.tool_regions(%{eye: burst.center}, burst.radius_m), []}
+  defp seeds(
+         _state,
+         {:burst_shockwave_candidates, _id, burst, _caster_cid, _scope, _mech_budget_mj,
+          _shield_obstacles, _candidates}
+       ),
+       do: {Tools.tool_regions(%{eye: burst.center}, burst.radius_m), []}
 
   defp seeds(state, {:spell_intent, actor, _request}), do: magic(state, actor)
 

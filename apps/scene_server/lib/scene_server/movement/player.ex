@@ -1701,7 +1701,10 @@ defmodule SceneServer.Movement.Player do
         %{item | reply_to: nil}
       end)
 
-    state = %{state | pending_impulses: carried_impulses} |> persist_body()
+    state =
+      %{state | pending_impulses: carried_impulses}
+      |> flush_structure_loads()
+      |> persist_body()
     fence(state)
 
     checkpoint =
@@ -1947,11 +1950,11 @@ defmodule SceneServer.Movement.Player do
 
       next = publish_effect(next, effect, receipt)
 
-      # F2：外源强推记录单槽推落归因标签（非本人、source_kind 0/1/2）。
+      # F2：外源强推记录单槽推落归因标签（非本人、真实角色 cid > 0、source_kind 0/1/2；世界源 cid=0 不虚构玩家归因）。
       next =
         case effect do
           %{actor: %{cid: cid, identity: actor_identity}}
-          when cid != next.id and item.source_kind in [0, 1, 2] ->
+          when is_integer(cid) and cid > 0 and cid != next.id and item.source_kind in [0, 1, 2] ->
             %{
               next
               | push_attribution: %{
@@ -2743,6 +2746,7 @@ defmodule SceneServer.Movement.Player do
   defp died(state) do
     state =
       %{state | brace_recover_until_tick: nil}
+      |> flush_structure_loads()
       |> cancel_pending_impulses(:target_revived, :target_dead)
       |> cancel_cast(:cast_cancelled)
 
@@ -2761,7 +2765,7 @@ defmodule SceneServer.Movement.Player do
   end
 
   defp revive(state) do
-    state = cancel_pending_impulses(state, :target_revived, :target_dead)
+    state = state |> flush_structure_loads() |> cancel_pending_impulses(:target_revived, :target_dead)
     character_event(state, state, :body_revived, %{position: Tuple.to_list(state.state.position)})
 
     %{
@@ -2801,7 +2805,7 @@ defmodule SceneServer.Movement.Player do
       {:ok, native} ->
         tick = state.simulation_tick + 1
         spawned = from_pod(native, state.state.yaw)
-        state = cancel_pending_impulses(state, :target_relocated, :target_relocated)
+        state = state |> flush_structure_loads() |> cancel_pending_impulses(:target_relocated, :target_relocated)
 
         reliable(state, :voxel, PlayerWire.relocate(state.identity, tick, spawned, 1))
 

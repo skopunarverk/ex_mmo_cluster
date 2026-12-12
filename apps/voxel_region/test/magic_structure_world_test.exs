@@ -426,20 +426,23 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     keys = [
       :structure_created_mj,
       :structure_heat_in_mj,
+      :structure_gravity_work_mj,
       :structure_light_mj,
       :anima_radiated_mj,
       :structure_leak_heat_mj,
       :structure_released_mj,
       :structure_body_mj,
+      :structure_mech_work_mj,
       :structure_stored_mj
     ]
 
     assert Enum.all?(keys, &is_integer(get.(&1))), inspect(Map.take(thermal, keys))
 
-    assert get.(:structure_created_mj) + get.(:structure_heat_in_mj) ==
+    assert get.(:structure_created_mj) + get.(:structure_heat_in_mj) +
+             get.(:structure_gravity_work_mj) ==
              get.(:structure_light_mj) + get.(:anima_radiated_mj) + get.(:structure_leak_heat_mj) +
                get.(:structure_released_mj) + get.(:structure_body_mj) +
-               get.(:structure_stored_mj),
+               get.(:structure_mech_work_mj) + get.(:structure_stored_mj),
            inspect(Map.take(thermal, keys))
   end
 

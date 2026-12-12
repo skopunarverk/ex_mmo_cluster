@@ -151,6 +151,7 @@ defmodule VoxelRegion.World.Structures do
   @accounts [
     :structure_created_mj,
     :structure_heat_in_mj,
+    :structure_gravity_work_mj,
     :structure_light_mj,
     :anima_radiated_mj,
     :structure_leak_heat_mj,
@@ -501,7 +502,7 @@ defmodule VoxelRegion.World.Structures do
       ) do
     direction = Map.get(launch, :direction, {1.0, 0.0, 0.0})
     shape = oriented_shape(shape_params(group), direction, has_contact_coupling?(group))
-    flying = launch.velocity != {0.0, 0.0, 0.0} and launch.flight_s > 0
+    flying = launch.velocity != {0.0, 0.0, 0.0} and (launch.flight_s > 0 or launch.contact == nil)
     anchor_type =
       Map.fetch!(
         %{"anchor.hand" => 0, "anchor.surface" => 1, "anchor.body" => @body_anchor},
@@ -637,6 +638,33 @@ defmodule VoxelRegion.World.Structures do
           t0_us: t0_us
         })
     end
+  end
+
+  # 投掷带〈铰〉结构落地后按实际落点重绑枢轴，保持 pivot_m + arm_m == point；
+  # 统一起始角为 0，避免飞行中调角后零时长落地导致 World（取 target）与 SolidCollider（取 angle0）分叉。
+  defp rebind_hinge(%Structure{hinge: nil} = s, _point, _now_us), do: s
+
+  defp rebind_hinge(%Structure{hinge: %{arm_m: {ax, ay, az}} = h} = s, {px, py, pz}, now_us) do
+    target = h.target_cdeg
+
+    duration_us =
+      if target > 1.0e-6 and h.speed_cdeg_s > 0.0 do
+        max(1, round(target / h.speed_cdeg_s * 1_000_000))
+      else
+        0
+      end
+
+    %{
+      s
+      | hinge: %{
+          h
+          | pivot_m: {px * 1.0 - ax, py * 1.0 - ay, pz * 1.0 - az},
+            angle0_cdeg: 0.0,
+            target_cdeg: if(duration_us > 0, do: target, else: 0.0),
+            t0_us: now_us,
+            t1_us: now_us + duration_us
+        }
+    }
   end
 
   @doc "物理体或结构条目此刻的中心：飞行中取弹道位置，〈铰〉结构按 `now_us` 解析求值，否则取落点。"
@@ -798,7 +826,7 @@ defmodule VoxelRegion.World.Structures do
         is_integer(seq) and seq >= 1 and is_integer(n) and n >= 0,
         not Map.has_key?(entry, :delivery),
         Structure.contact_enabled?(s),
-        body.flight == nil and zero_velocity?(body.velocity),
+        body.flight == nil,
         {hx, hy, hz} = body.half,
         hx > 0 and hy > 0 and hz > 0 do
       build_solid_collider(seq, n, s, body)
@@ -891,9 +919,6 @@ defmodule VoxelRegion.World.Structures do
       t1_us: h.t1_us
     }
   end
-
-  defp zero_velocity?({vx, vy, vz}), do: vx == 0 and vy == 0 and vz == 0
-  defp zero_velocity?(_), do: false
 
   @doc """
   动量切片 3c（C4）：累计角色 `cid` 上报的单向结构接触载荷到本拍待结算表 `thermal.pending_contact_loads`；
@@ -1084,12 +1109,14 @@ defmodule VoxelRegion.World.Structures do
     keys = @body_keys
     keys = if anchor == @body_anchor, do: [:target_life_generation | keys], else: keys
     keys = if Map.has_key?(body, :proto_id), do: [:proto_id | keys], else: keys
+    keys = if Map.has_key?(body, :launch_origin), do: [:launch_origin | keys], else: keys
 
     Enum.sort(Map.keys(body)) == Enum.sort(keys) and shape in 0..2 and
       Enum.all?([a, b, c], &(is_number(&1) and &1 > 0)) and
       is_number(flight) and flight >= 0 and is_integer(caster) and
       body.controller in [:world | MagicAdmission.controllers()] and
       (not Map.has_key?(body, :proto_id) or (is_integer(body.proto_id) and body.proto_id in 0..65_535)) and
+      (not Map.has_key?(body, :launch_origin) or vector?(body.launch_origin)) and
       Enum.all?([body.origin, body.rest, body.velocity], &vector?/1) and
       (body.contact == nil or
          match?(%{target: %{granularity: _}, key: _, cell: {_, _, _}}, body.contact)) and
@@ -1118,6 +1145,9 @@ defmodule VoxelRegion.World.Structures do
 
   defp flight?(_), do: false
 
+  @delivery_required_keys [:key, :actor, :target, :q_mj, :tick, :live, :position, :sampled_us]
+  @delivery_optional_keys [:impulse_ns, :mech_loss_j, :target_dk_mj, :release_rule, :release_outcome]
+
   defp delivery?(
          %{
            key: {_, _, _},
@@ -1127,11 +1157,14 @@ defmodule VoxelRegion.World.Structures do
            tick: tick,
            live: live
          } = d
-       )
-       when map_size(d) in [8, 11],
-       do:
-         is_integer(q) and q >= 0 and is_integer(tick) and live in [2, 6] and vector?(d.position) and
-           is_integer(d.sampled_us)
+       ) do
+    extra = Map.keys(d) -- (@delivery_required_keys ++ @delivery_optional_keys)
+
+    extra == [] and is_integer(q) and q >= 0 and is_integer(tick) and live in [2, 6] and
+      vector?(d.position) and is_integer(d.sampled_us) and
+      (not Map.has_key?(d, :release_rule) or is_integer(d.release_rule)) and
+      (not Map.has_key?(d, :release_outcome) or d.release_outcome in [:met, :unmet, :undecidable])
+  end
 
   defp delivery?(_), do: false
 
@@ -1529,9 +1562,17 @@ defmodule VoxelRegion.World.Structures do
     {s, state, early_end} =
       if impact_load_mj > 0 do
         {s_loaded, load_out} = Structure.apply_contact_load(s, impact_load_mj, catalog)
-        {state, load_deposit} = execute(state, site, load_out.requests)
-        state = account(state, [load_out.ledger], load_deposit)
-        {s_loaded, state, if(s_loaded.status != :running, do: {load_out, load_deposit, "hit=character_load"})}
+
+        {reqs, ledgers, mech_budget_mj} =
+          reserve_burst_mech(state, load_out.requests, [load_out.ledger], load_out.events, body, catalog)
+
+        {state, load_deposit} = execute(state, site, reqs)
+        state = account(state, ledgers, load_deposit)
+
+        {s_loaded, state,
+         if(s_loaded.status != :running,
+           do: {load_out, load_deposit, mech_budget_mj, "hit=character_load"}
+         )}
       else
         {s, state, nil}
       end
@@ -1539,16 +1580,24 @@ defmodule VoxelRegion.World.Structures do
     {s, state, early_end} =
       if s.status == :running and total_work_mj > 0 do
         {s_worked, work_out} = Structure.apply_mech_work(s, total_work_mj, catalog)
-        {state, work_deposit} = execute(state, site, work_out.requests)
-        state = account(state, [work_out.ledger], work_deposit)
-        {s_worked, state, if(s_worked.status != :running, do: {work_out, work_deposit, "cause=mech_work"})}
+
+        {reqs, ledgers, mech_budget_mj} =
+          reserve_burst_mech(state, work_out.requests, [work_out.ledger], work_out.events, body, catalog)
+
+        {state, work_deposit} = execute(state, site, reqs)
+        state = account(state, ledgers, work_deposit)
+
+        {s_worked, state,
+         if(s_worked.status != :running,
+           do: {work_out, work_deposit, mech_budget_mj, "cause=mech_work"}
+         )}
       else
         {s, state, early_end}
       end
 
     if s.status != :running do
       {:terminated, ending} = s.status
-      {end_out, end_deposit, reason_tag} = early_end
+      {end_out, end_deposit, mech_budget_mj, reason_tag} = early_end
       claimed = Map.get(acc.claimed, id, [])
 
       budget =
@@ -1561,7 +1610,13 @@ defmodule VoxelRegion.World.Structures do
 
       wire = Structure.refresh_wire(s, entry.wire, catalog)
       state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, id))}
-      {state, bursts} = release(state, id, site.position, released_mj, body, wire.temperature_k)
+
+      {state, bursts} =
+        release(state, id, site.position, released_mj, body, wire.temperature_k,
+          mech_budget_mj: mech_budget_mj,
+          now_us: now_us
+        )
+
       {body, _flight} = settle_flight(body)
       log_end(state, id, body, ending, tick, released_mj, end_deposit, site, reason_tag)
 
@@ -1604,23 +1659,64 @@ defmodule VoxelRegion.World.Structures do
       claimed = Map.get(acc.claimed, id, [])
       queue = Map.get(entry, :deferred, []) -- claimed
 
-      {final, responses_out, contact?, budget, queue, fired} =
+      run_step = fn base_s ->
+        {st, o} = Structure.step(base_s, inputs, tick, catalog)
+
+        {fin, resps, ct?, bud, q, fi} =
+          if st.status == :running do
+            cands = Enum.map(claimed, &{:paid, &1}) ++ Enum.map(o.triggered, &{:new, &1})
+            run_triggers(st, cands, acc.budget, queue, body.caster, tick, catalog, now_us, 0, [])
+          else
+            # 本拍先行终止（衰竭等）：预占的预算退回给其后的结构，推迟队列随结构消失。
+            {st, [], false,
+             Enum.reduce(claimed, acc.budget, fn _, b ->
+               MagicAdmission.return_trigger(b, body.caster)
+             end), [], 0}
+          end
+
+        {st, o, fin, resps, ct?, bud, q, fi}
+      end
+
+      {stepped, out, final, responses_out, contact?, budget, queue, fired} =
         if stepped.status == :running do
-          candidates = Enum.map(claimed, &{:paid, &1}) ++ Enum.map(out.triggered, &{:new, &1})
-          run_triggers(stepped, candidates, acc.budget, queue, body.caster, tick, catalog, now_us, 0, [])
+          cands = Enum.map(claimed, &{:paid, &1}) ++ Enum.map(out.triggered, &{:new, &1})
+          {fin, resps, ct?, bud, q, fi} =
+            run_triggers(stepped, cands, acc.budget, queue, body.caster, tick, catalog, now_us, 0, [])
+
+          {stepped, out, fin, resps, ct?, bud, q, fi}
         else
-          # 本拍先行终止（衰竭等）：预占的预算退回给其后的结构，推迟队列随结构消失。
-          {stepped, [], false,
+          {stepped, out, stepped, [], false,
            Enum.reduce(claimed, acc.budget, fn _, b ->
              MagicAdmission.return_trigger(b, body.caster)
            end), [], 0}
         end
 
+      # C6 / C8 (#07)：飞行中有质量结构若在本拍终止或分裂，按已推进的飞行中心先结清本段重力功并重跑本拍终止/切分，
+      # 保证分裂子体动能与瞬时速度守恒一致；正常存活热拍保持原锚点不动。
+      {state, stepped, out, final, responses_out, contact?, budget, queue, fired} =
+        if final.status != :running and body.flight != nil and not body.massless and
+             is_number(body.mass_g) and body.mass_g > 0 do
+          {state_g, s_g} = settle_gravity(state, s, body, position(body))
+          {st, o, fin, resps, ct?, bud, q, fi} = run_step.(s_g)
+          {state_g, st, o, fin, resps, ct?, bud, q, fi}
+        else
+          {state, stepped, out, final, responses_out, contact?, budget, queue, fired}
+        end
+
       acc = %{acc | budget: budget, fired: acc.fired + fired}
 
-      requests = out.requests ++ Enum.flat_map(responses_out, & &1.requests)
+      raw_requests = out.requests ++ Enum.flat_map(responses_out, & &1.requests)
+      raw_ledgers = [out.ledger | Enum.map(responses_out, & &1.ledger)]
+      all_events = out.events ++ Enum.flat_map(responses_out, & &1.events)
+
+      {requests, ledgers, mech_budget_mj} =
+        if final.status != :running do
+          reserve_burst_mech(state, raw_requests, raw_ledgers, all_events, body, catalog)
+        else
+          {raw_requests, raw_ledgers, 0}
+        end
+
       {state, deposit} = execute(state, site, requests)
-      ledgers = [out.ledger | Enum.map(responses_out, & &1.ledger)]
       state = account(state, ledgers, deposit)
       rounding = out.ledger.heat_rounding_mj
       wire_source = if final.status == :running, do: final, else: stepped
@@ -1685,7 +1781,9 @@ defmodule VoxelRegion.World.Structures do
           {state, spawned_records} = spawn_split_fragments(state, entry, requests, site)
 
           {state, bursts} =
-            release(state, id, site.position, released_mj, body, wire.temperature_k)
+            release(state, id, site.position, released_mj, body, wire.temperature_k,
+              mech_budget_mj: mech_budget_mj
+            )
 
           {body, flight} = settle_flight(body)
           cell_count = deposit |> Map.get(:cells, MapSet.new()) |> MapSet.size()
@@ -1732,18 +1830,19 @@ defmodule VoxelRegion.World.Structures do
   Q5-3（已定：实现决策，见决策稿 §11.3 #13）：从上一拍到命中这段不足一拍的维持费不补记，差额随释放入账（账目仍闭合）。
   返回 `{state, extra}`，`extra` 是这笔投射物提交事务随附下发的结构记录。
   """
-  def land(state, id, age_s, point, target) do
+  def land(state, id, age_s, point, target, pose_now_us \\ nil) do
     entry = Map.fetch!(all(state), id)
     catalog = catalog_for(state)
+    now_us = pose_now_us || MmoContracts.ServerTime.server_us(state.server_clock)
     body = %{entry.body | flight: nil, flight_s: age_s, rest: point, contact: contact(target)}
     v_p = Semblance.velocity(body.velocity, age_s, body.massless)
+    traj_pos = Semblance.position(body.origin, body.velocity, age_s, body.massless)
     has_contact_layer = Structure.contact_enabled?(entry.structure) or :conduct in body.coupling
 
     {state, damage_rows, dead_targets, impact_burst} =
       if has_contact_layer and is_number(body.mass_g) and body.mass_g > 0 do
         impact_mj = Momentum.structure_contact_load_mj(body.mass_g, v_p)
         {state, rows, dead} = apply_voxel_mechanical_hit(state, body, target, impact_mj)
-        now_us = MmoContracts.ServerTime.server_us(state.server_clock)
         rad = max(elem(body.half, 0) * 2.0, 0.5)
         burst = Bursts.mechanical_impact(id, point, rad, impact_mj, now_us, entry.wire.temperature_k)
         {state, rows, dead, burst}
@@ -1751,13 +1850,17 @@ defmodule VoxelRegion.World.Structures do
         {state, [], [], %{}}
       end
 
-    {s, kinetic} = Structure.settle_kinetic(entry.structure)
+    # C8 (#08)：重力功严格按命中时刻的弹道中心 traj_pos 计算（不吃贴面外移半尺寸），零时不产生假重力功；
+    # 投掷带〈铰〉结构落地后按实际落点重绑枢轴，避免沿用施放时预测落点导致运动几何错位。
+    {state, s} = settle_gravity(state, entry.structure, body, traj_pos)
+    s = rebind_hinge(s, point, now_us)
+    {s, kinetic} = Structure.settle_kinetic(s)
 
     {s, triggered} =
-      Structure.evaluate_rules(s, %{contact: true, contact_hit: true}, s.last_tick + 1, catalog)
+      Structure.evaluate_rules(s, %{contact: true, contact_hit: true, now_us: now_us}, s.last_tick + 1, catalog)
 
     {site, state} = site_at(state, body)
-    {state, extra} = finish_contact(state, id, %{entry | body: body}, s, [kinetic], triggered, site, :terrain)
+    {state, extra} = finish_contact(state, id, %{entry | body: body}, s, [kinetic], triggered, site, :terrain, now_us)
     extra = merge_bursts(extra, impact_burst)
 
     extra =
@@ -1785,27 +1888,115 @@ defmodule VoxelRegion.World.Structures do
   - 剩余动能不足以击穿下一格时，在阻停格走正常 `land/5` 结算机械伤与终态 `fire.blast`；
   - 穿出墙体进入空域时，刷新飞行弹道锚点并保留降低后的速度继续飞行。
   """
-  def pierce_terrain(state, id, t_hit, point, target, age, sampled_us) do
+  def pierce_terrain(state, id, t_hit, point, target, age, sampled_or_ctx) do
     entry = Map.fetch!(all(state), id)
     body = entry.body
-    launch_origin = Map.get(body, :launch_origin, body.origin)
-    now_us = sampled_us || MmoContracts.ServerTime.server_us(state.server_clock)
+    ctx = normalize_pierce_ctx(sampled_or_ctx, state)
     v_hit = Semblance.velocity(body.velocity, t_hit, body.massless)
     rem_dt = max(0.0, age - t_hit)
+    acc = new_pierce_acc(body, ctx)
 
-    acc = %{
+    pierce_step(
+      state,
+      id,
+      entry,
+      entry.structure,
+      body,
+      t_hit,
+      point,
+      target,
+      v_hit,
+      rem_dt,
+      ctx.sampled_us,
+      ctx.pose_now_us,
+      acc
+    )
+  end
+
+  @doc """
+  高速电磁弹（`:conduct` + `mass_g > 0`）命中 `cpl.contact` 护盾的统一贯通入口（D3-A）：
+  若当前动能大于护盾剩余承载破盾功 `break_mj`，扣除破盾功并按余速在真实 `rem_dt` 内继续沿同一
+  地形 / 护盾 / 人物优先级贯通；否则按普通 `hit_structure/7` 阻停。
+  """
+  def pierce_structure(state, id, target_id, t_hit, point, normal, age, sampled_or_ctx) do
+    entry = Map.fetch!(all(state), id)
+    body = entry.body
+    ctx = normalize_pierce_ctx(sampled_or_ctx, state)
+    v_hit = Semblance.velocity(body.velocity, t_hit, body.massless)
+    rem_dt = max(0.0, age - t_hit)
+    acc = new_pierce_acc(body, ctx)
+
+    pierce_structure_step(
+      state,
+      id,
+      entry,
+      entry.structure,
+      body,
+      target_id,
+      t_hit,
+      point,
+      normal,
+      v_hit,
+      rem_dt,
+      ctx.sampled_us,
+      ctx.pose_now_us,
+      acc
+    )
+  end
+
+  defp normalize_pierce_ctx(%{sampled_us: sampled_us} = ctx, state) do
+    candidates =
+      case Map.get(ctx, :candidates) do
+        list when is_list(list) ->
+          list
+
+        nil ->
+          case Map.get(ctx, :hit) do
+            {_frac, target} -> [target]
+            _ -> []
+          end
+      end
+
+    now = MmoContracts.ServerTime.server_us(state.server_clock)
+
+    %{
+      sampled_us: sampled_us || now,
+      pose_now_us: Map.get(ctx, :pose_now_us) || now,
+      actor: Map.get(ctx, :actor),
+      candidates: candidates
+    }
+  end
+
+  defp normalize_pierce_ctx(sampled_us, state) do
+    now = MmoContracts.ServerTime.server_us(state.server_clock)
+
+    %{
+      sampled_us: sampled_us || now,
+      pose_now_us: sampled_us || now,
+      actor: nil,
+      candidates: []
+    }
+  end
+
+  defp new_pierce_acc(body, ctx) do
+    %{
       rows: [],
       dead: [],
       bursts: %{},
+      extra: %{},
       broken_keys: MapSet.new(),
+      broken_shields: MapSet.new(),
       count: 0,
-      launch_origin: launch_origin
+      launch_origin: Map.get(body, :launch_origin, body.origin),
+      actor: ctx.actor,
+      candidates: ctx.candidates
     }
-
-    pierce_step(state, id, entry, entry.structure, body, t_hit, point, target, v_hit, rem_dt, now_us, acc)
   end
 
-  defp pierce_step(state, id, entry, s, body, t_hit, point, target, v_now, rem_dt, now_us, acc) do
+  defp pierce_step(state, id, entry, s, body, t_hit, point, target, v_now, rem_dt, sampled_us, pose_now_us, acc) do
+    traj_pos = Semblance.position(body.origin, body.velocity, t_hit, body.massless)
+    {state, s} = settle_gravity(state, s, body, traj_pos)
+
     case pierce_break_mj(state, body, target, acc.count) do
       {:pierce, existing, break_mj} when s.kinetic_mj > break_mj ->
         row = %{existing | hp: 0.0, flags: 1, seq: state.seq + 1, request_id: 0}
@@ -1815,7 +2006,7 @@ defmodule VoxelRegion.World.Structures do
         # 每击穿一格产出唯一引用键的机械撞击事件，避免同拍多格穿甲互相覆盖。
         burst_id = {state.seq + 1, acc.count + 1}
         rad = max(elem(body.half, 0) * 2.0, 0.5)
-        impact_burst = Bursts.mechanical_impact(burst_id, target_center(target), rad, break_mj, now_us, entry.wire.temperature_k)
+        impact_burst = Bursts.mechanical_impact(burst_id, target_center(target), rad, break_mj, pose_now_us, entry.wire.temperature_k)
 
         m_kg = body.mass_g / 1000.0
         v_rem = :math.sqrt(2.0 * (next_s.kinetic_mj / 1000.0) / m_kg)
@@ -1837,73 +2028,346 @@ defmodule VoxelRegion.World.Structures do
             "rem_kinetic_mj=#{next_s.kinetic_mj} v_rem_mps=#{Float.round(v_rem, 2)}"
         )
 
-        continue_after_pierce(state, id, entry, next_s, body, point, next_v, rem_dt, now_us, next_acc)
+        continue_after_pierce(state, id, entry, next_s, body, point, next_v, rem_dt, sampled_us, pose_now_us, next_acc)
 
       _ ->
-        # 阻停格：先同步已扣除的动能与当前弹道锚点，再走正常 `land/5` 触发终态撞击与爆发。
+        # 阻停格：重力功已按弹道中心 traj_pos 结清，锚定到 traj_pos 后走正常 `land/6` 触发终态撞击与爆发（不再二次计重力功）。
         {state, land_age} =
-          if acc.count > 0 do
-            anchored = %{
-              body
-              | origin: point,
-                velocity: v_now,
-                t0_us: now_us,
-                flight_s: 0.0,
-                rest: point,
-                flight: %{body.flight | age_s: 0.0}
-            }
+          anchor_for_stop(
+            state,
+            id,
+            entry,
+            s,
+            body,
+            t_hit,
+            traj_pos,
+            v_now,
+            sampled_us,
+            acc.count > 0 or t_hit > 0.0
+          )
 
-            {put_entry(state, id, %{entry | structure: s, body: anchored}), 0.0}
-          else
-            {state, t_hit}
-          end
-
-        {state, land_extra} = land(state, id, land_age, point, target)
+        {state, land_extra} = land(state, id, land_age, point, target, pose_now_us)
         land_extra = preserve_launch_origin(land_extra, id, acc.launch_origin)
         {state, merge_pierce_extra(land_extra, acc)}
     end
   end
 
-  defp continue_after_pierce(state, id, entry, s, body, from_point, next_v, rem_dt, now_us, acc) do
-    # 沿更新后的速度在本拍剩余时长内继续分段求交（最小保留一小步以便穿出当前格并命中紧邻下层墙）。
-    probe_dt = max(rem_dt, 0.005)
-    segments = Semblance.flight_segments(%{origin: from_point, velocity: next_v, age_s: 0.0, massless: body.massless}, probe_dt)
+  defp pierce_structure_step(
+         state,
+         id,
+         entry,
+         s,
+         body,
+         target_id,
+         t_hit,
+         point,
+         normal,
+         v_now,
+         rem_dt,
+         sampled_us,
+         pose_now_us,
+         acc
+       ) do
+    traj_pos = Semblance.position(body.origin, body.velocity, t_hit, body.massless)
+    {state, s} = settle_gravity(state, s, body, traj_pos)
+    catalog = catalog_for(state)
+    shield_entry = Map.get(all(state), target_id)
 
-    case walk_piercing(segments, body.half, state, acc.broken_keys) do
-      {{:terrain, dt_used, next_point, next_target}, state} ->
-        v_at_next = Semblance.velocity(next_v, dt_used, body.massless)
-        next_rem = max(0.0, rem_dt - dt_used)
-        pierce_step(state, id, entry, s, body, dt_used, next_point, next_target, v_at_next, next_rem, now_us, acc)
+    # C8 (#11)：先消费已到达 World 的护盾待结算角色载荷与做功；若已因此崩解则直接续飞，避免丢功或重复扣破盾功。
+    {state, shield_entry, acc} =
+      case shield_entry do
+        nil ->
+          {state, nil, acc}
 
-      {{:domain, _dt_used, reason}, state} ->
-        Logger.warning("voxel_structure_out_of_domain sid=#{inspect(id)} reason=#{inspect(reason)} after_pierce=#{acc.count}")
-        anchored = %{body | origin: from_point, velocity: next_v, t0_us: now_us, flight_s: 0.0, rest: from_point, flight: %{body.flight | age_s: 0.0}}
-        state = put_entry(state, id, %{entry | structure: s, body: anchored})
-        {state, disp_extra} = dissipate(state, id, :out_of_domain)
-        disp_extra = preserve_launch_origin(disp_extra, id, acc.launch_origin)
-        {state, merge_pierce_extra(disp_extra, acc)}
+        se ->
+          {shield_site, state} = site_at(state, se, pose_now_us)
 
-      {nil, state} ->
-        # 穿出墙体进入空域：按剩余时长推进位置并刷新飞行锚点，同时保留原始出膛点以便终态线记录绘出完整弹道。
-        end_pos = Semblance.position(from_point, next_v, rem_dt, body.massless)
-        end_v = Semblance.velocity(next_v, rem_dt, body.massless)
+          case consume_pending_load_for(state, target_id, se, shield_site, catalog, pose_now_us) do
+            {:running, state, updated_s} ->
+              updated_se = %{se | structure: updated_s}
+              {put_entry(state, target_id, updated_se), updated_se, acc}
 
-        next_body =
-          %{
-            body
-            | origin: end_pos,
-              velocity: end_v,
-              t0_us: now_us,
-              flight_s: 0.0,
-              rest: end_pos,
-              flight: %{body.flight | age_s: 0.0}
-          }
-          |> Map.put(:launch_origin, acc.launch_origin)
+            {:terminated, state, end_extra, e3_job} ->
+              e3_job.()
+              next_acc = %{
+                acc
+                | extra: merge_extra(acc.extra, end_extra),
+                  broken_shields: MapSet.put(acc.broken_shields, target_id)
+              }
 
-        state = put_entry(state, id, %{entry | structure: s, body: next_body})
-        base_extra = %{structures: %{id => record(next_body, entry.wire, 1)}}
-        {state, merge_pierce_extra(base_extra, acc)}
+              {state, nil, next_acc}
+          end
+      end
+
+    case shield_entry do
+      nil ->
+        continue_after_pierce(state, id, entry, s, body, point, v_now, rem_dt, sampled_us, pose_now_us, acc)
+
+      se ->
+        # D3-A (#03)：直接由 Structure.break_load_mj/2 用与 apply_contact_load 同一微单位整数口径给出最小破盾载荷。
+        break_opt =
+          if acc.count < @max_pierce_voxels,
+            do: Structure.break_load_mj(se.structure, catalog),
+            else: :none
+
+        case break_opt do
+          {:ok, break_mj} when s.kinetic_mj > break_mj ->
+            {shield_s, load_out} = Structure.apply_contact_load(se.structure, break_mj, catalog)
+            {shield_site, state} = site_at(state, se, pose_now_us)
+
+            {state, shield_extra, true = _collapsed, shield_failed} =
+              settle_shield_hit(state, target_id, se, shield_s, load_out, shield_site, pose_now_us)
+
+            {next_s, work_out} = Structure.consume_kinetic_work(s, break_mj)
+            state = account(state, [work_out.ledger], zero_deposit())
+
+            burst_id = {state.seq + 1, acc.count + 1}
+            impact_radius = max(elem(se.body.half, 0), elem(body.half, 0))
+            impact_temp = max(entry.wire.temperature_k, se.wire.temperature_k)
+            impact_burst = Bursts.mechanical_impact(burst_id, point, impact_radius, break_mj, pose_now_us, impact_temp)
+
+            m_kg = body.mass_g / 1000.0
+            v_rem = :math.sqrt(2.0 * (next_s.kinetic_mj / 1000.0) / m_kg)
+            {ux, uy, uz} = unit_velocity(v_now, body.velocity)
+            next_v = {ux * v_rem, uy * v_rem, uz * v_rem}
+
+            next_acc = %{
+              acc
+              | bursts: Map.merge(acc.bursts, impact_burst),
+                extra: merge_extra(acc.extra, shield_extra),
+                broken_shields: MapSet.put(acc.broken_shields, target_id),
+                count: acc.count + 1
+            }
+
+            Logger.info(
+              "voxel_railgun_pierce_shield sid=#{inspect(id)} target_sid=#{inspect(target_id)} cid=#{body.caster} " <>
+                "step=#{next_acc.count} break_mj=#{break_mj} shield_failed=#{shield_failed} " <>
+                "rem_kinetic_mj=#{next_s.kinetic_mj} v_rem_mps=#{Float.round(v_rem, 2)}"
+            )
+
+            continue_after_pierce(state, id, entry, next_s, body, point, next_v, rem_dt, sampled_us, pose_now_us, next_acc)
+
+          _ ->
+            {state, stop_age} = anchor_for_stop(state, id, entry, s, body, t_hit, traj_pos, v_now, sampled_us, true)
+            {state, hit_extra} = hit_structure(state, id, target_id, stop_age, point, normal, pose_now_us)
+            hit_extra = preserve_launch_origin(hit_extra, id, acc.launch_origin)
+            {state, merge_pierce_extra(hit_extra, acc)}
+        end
     end
+  end
+
+  defp anchor_for_stop(state, id, entry, s, body, _t_hit, point, v_now, now_us, true) do
+    anchored = %{
+      body
+      | origin: point,
+        velocity: v_now,
+        t0_us: now_us,
+        flight_s: 0.0,
+        rest: point,
+        contact: nil,
+        flight: %{body.flight | age_s: 0.0}
+    }
+
+    {put_entry(state, id, %{entry | structure: s, body: anchored}), 0.0}
+  end
+
+  defp anchor_for_stop(state, _id, _entry, _s, _body, t_hit, _point, _v_now, _now_us, false),
+    do: {state, t_hit}
+
+  defp continue_after_pierce(state, id, entry, s, body, from_point, next_v, rem_dt, sampled_us, pose_now_us, acc) do
+    # 严格按本拍真实余时 `rem_dt` 继续仲裁（不前探 5ms 越过采样时刻）；余时归零则直接以余速锚定等下一拍。
+    if rem_dt <= 1.0e-9 do
+      anchor_pierced_flight(state, id, entry, s, body, from_point, next_v, sampled_us, acc)
+    else
+      segments =
+        Semblance.flight_segments(
+          %{origin: from_point, velocity: next_v, age_s: 0.0, massless: body.massless},
+          rem_dt
+        )
+
+      {terrain, state} = walk_piercing(segments, body.half, state, acc.broken_keys)
+      terrain_limit = if terrain, do: elem(terrain, 1), else: :infinity
+
+      shield_hit =
+        walk_structures(segments, body.half, contact_targets(state, id, acc.broken_shields, pose_now_us))
+
+      shield_limit = if shield_hit, do: elem(shield_hit, 1), else: :infinity
+
+      person_hit = walk_person(segments, body.half, acc.candidates)
+      person_limit = if person_hit, do: elem(person_hit, 1), else: :infinity
+
+      earliest =
+        cond do
+          person_hit != nil and person_limit < terrain_limit and person_limit < shield_limit ->
+            person_hit
+
+          shield_hit != nil and shield_limit <= terrain_limit ->
+            shield_hit
+
+          terrain != nil ->
+            terrain
+
+          true ->
+            nil
+        end
+
+      case earliest do
+        {:person, dt_used, p_point, target} ->
+          {state, s, body_after, t_eff, _v_eff} =
+            damp_pierce_subsegment(state, id, entry, s, body, from_point, next_v, dt_used, sampled_us, pose_now_us)
+
+          state = put_entry(state, id, %{entry | structure: s, body: body_after})
+
+          {state, hit_extra} =
+            hit_body(state, id, t_eff, p_point, %{
+              actor: acc.actor,
+              target: target,
+              sampled_us: sampled_us,
+              pose_now_us: pose_now_us
+            })
+
+          hit_extra = preserve_launch_origin(hit_extra, id, acc.launch_origin)
+          {state, merge_pierce_extra(hit_extra, acc)}
+
+        {:structure, dt_used, tid, s_point, normal} ->
+          {state, s, step_body, t_eff, v_at_next} =
+            damp_pierce_subsegment(state, id, entry, s, body, from_point, next_v, dt_used, sampled_us, pose_now_us)
+
+          next_rem = max(0.0, rem_dt - dt_used)
+
+          pierce_structure_step(
+            state,
+            id,
+            entry,
+            s,
+            step_body,
+            tid,
+            t_eff,
+            s_point,
+            normal,
+            v_at_next,
+            next_rem,
+            sampled_us,
+            pose_now_us,
+            acc
+          )
+
+        {:terrain, dt_used, next_point, next_target} ->
+          {state, s, step_body, t_eff, v_at_next} =
+            damp_pierce_subsegment(state, id, entry, s, body, from_point, next_v, dt_used, sampled_us, pose_now_us)
+
+          next_rem = max(0.0, rem_dt - dt_used)
+
+          pierce_step(
+            state,
+            id,
+            entry,
+            s,
+            step_body,
+            t_eff,
+            next_point,
+            next_target,
+            v_at_next,
+            next_rem,
+            sampled_us,
+            pose_now_us,
+            acc
+          )
+
+        {:domain, _dt_used, reason} ->
+          Logger.warning("voxel_structure_out_of_domain sid=#{inspect(id)} reason=#{inspect(reason)} after_pierce=#{acc.count}")
+          anchored = %{body | origin: from_point, velocity: next_v, t0_us: sampled_us, flight_s: 0.0, rest: from_point, contact: nil, flight: %{body.flight | age_s: 0.0}}
+          state = put_entry(state, id, %{entry | structure: s, body: anchored})
+          {state, disp_extra} = dissipate(state, id, :out_of_domain)
+          disp_extra = preserve_launch_origin(disp_extra, id, acc.launch_origin)
+          {state, merge_pierce_extra(disp_extra, acc)}
+
+        nil ->
+          end_pos = Semblance.position(from_point, next_v, rem_dt, body.massless)
+          {state, s, end_body, _t_eff, end_v} =
+            damp_pierce_subsegment(state, id, entry, s, body, from_point, next_v, rem_dt, sampled_us, pose_now_us)
+
+          {state, s} =
+            if end_body.origin == end_pos,
+              do: {state, s},
+              else: settle_gravity(state, s, end_body, end_pos)
+
+          anchor_pierced_flight(state, id, entry, s, body, end_pos, end_v, sampled_us, acc)
+      end
+    end
+  end
+
+  # C8 (#09)：穿甲余程子段内若穿过黏滞场，同步结算阻尼并刷新锚点速度与动能，避免余程跳过黏滞耗散。
+  defp damp_pierce_subsegment(state, id, entry, s, body, from_point, next_v, dt_used, sampled_us, pose_now_us) do
+    step_body = %{
+      body
+      | origin: from_point,
+        velocity: next_v,
+        t0_us: sampled_us,
+        flight_s: 0.0,
+        rest: from_point,
+        contact: nil,
+        flight: %{body.flight | age_s: 0.0}
+    }
+
+    if dt_used > 1.0e-9 and not body.massless and is_number(body.mass_g) and body.mass_g > 0 do
+      tmp_state = put_entry(state, id, %{entry | structure: s, body: step_body})
+
+      case apply_viscous_damping(tmp_state, id, dt_used, dt_used, sampled_us, pose_now_us) do
+        {damped_state, _damp_extra, true} ->
+          damped_entry = Map.fetch!(all(damped_state), id)
+          {damped_state, damped_entry.structure, damped_entry.body, 0.0, damped_entry.body.velocity}
+
+        {_unchanged, _extra, false} ->
+          {state, s, step_body, dt_used, Semblance.velocity(next_v, dt_used, body.massless)}
+      end
+    else
+      {state, s, step_body, dt_used, Semblance.velocity(next_v, dt_used, body.massless)}
+    end
+  end
+
+  defp anchor_pierced_flight(state, id, entry, s, body, pos, vel, now_us, acc) do
+    # C3 (#05)：恢复续飞时清除首碰 contact 并同步开启线上 :flying，避免零时击穿后客户端误判静止。
+    next_body =
+      %{
+        body
+        | origin: pos,
+          velocity: vel,
+          t0_us: now_us,
+          flight_s: 0.0,
+          rest: pos,
+          contact: nil,
+          flight: %{body.flight | age_s: 0.0}
+      }
+      |> Map.put(:launch_origin, acc.launch_origin)
+
+    wire = with_flight(entry.wire, true)
+    state = put_entry(state, id, %{entry | structure: s, body: next_body, wire: wire})
+    base_extra = %{structures: %{id => record(next_body, wire, 1)}}
+    {state, merge_pierce_extra(base_extra, acc)}
+  end
+
+  defp walk_person(_segments, _half, []), do: nil
+  defp walk_person([], _half, _candidates), do: nil
+
+  defp walk_person(segments, half, candidates) do
+    radius = half |> Tuple.to_list() |> Enum.max()
+
+    Enum.reduce_while(segments, nil, fn {t0, t1, a, b}, nil ->
+      hits =
+        for %{position: pos, profile: profile} = target <- candidates,
+            {:ok, frac} <- [Semblance.segment_capsule(a, b, radius, pos, profile)] do
+          {ax, ay, az} = a
+          {bx, by, bz} = b
+          pt = {ax + (bx - ax) * frac, ay + (by - ay) * frac, az + (bz - az) * frac}
+          {t0 + (t1 - t0) * frac, target.id, pt, target}
+        end
+
+      case Enum.min_by(hits, fn {t, tid, _, _} -> {t, tid} end, fn -> nil end) do
+        {t, _tid, pt, target} -> {:halt, {:person, t, pt, target}}
+        nil -> {:cont, nil}
+      end
+    end)
   end
 
   # 穿甲终态线记录保留最初出膛点作为 `origin`，确保客户端电离光柱完整覆盖炮口到末次落点全段。
@@ -1977,19 +2441,29 @@ defmodule VoxelRegion.World.Structures do
     end
   end
 
-  defp merge_pierce_extra(extra, %{rows: [], dead: [], bursts: b}) when map_size(b) == 0, do: extra
+  defp merge_pierce_extra(extra, %{rows: [], dead: [], bursts: b, extra: pe})
+       when map_size(b) == 0 and map_size(pe) == 0,
+       do: extra
 
   defp merge_pierce_extra(extra, acc) do
-    extra = merge_bursts(extra, acc.bursts)
+    extra =
+      acc.extra
+      |> merge_extra(extra)
+      |> merge_bursts(acc.bursts)
+
     pierce_rows = Enum.reverse(acc.rows)
     pierce_dead = Enum.reverse(acc.dead)
 
-    case Map.get(extra, :_voxel_damage) do
-      nil ->
-        Map.put(extra, :_voxel_damage, %{rows: pierce_rows, dead: pierce_dead})
+    if pierce_rows == [] and pierce_dead == [] do
+      extra
+    else
+      case Map.get(extra, :_voxel_damage) do
+        nil ->
+          Map.put(extra, :_voxel_damage, %{rows: pierce_rows, dead: pierce_dead})
 
-      %{rows: r, dead: d} ->
-        Map.put(extra, :_voxel_damage, %{rows: pierce_rows ++ r, dead: pierce_dead ++ d})
+        %{rows: r, dead: d} ->
+          Map.put(extra, :_voxel_damage, %{rows: pierce_rows ++ r, dead: pierce_dead ++ d})
+      end
     end
   end
 
@@ -2097,7 +2571,11 @@ defmodule VoxelRegion.World.Structures do
           flight_s: 1.0,
           rest: launch.origin,
           contact: nil,
-          flight: %{age_s: 0.0, source: nil}
+          # D1-A①：工坊轨道炮走世界源人物采样（遵循目标 Harm，不虚构玩家反冲与 F2）。
+          flight: %{
+            age_s: 0.0,
+            source: %{kind: :world, cid: 0, identity: nil, life_generation: 0, position: launch.origin}
+          }
         }
 
         wire = %{
@@ -2168,11 +2646,12 @@ defmodule VoxelRegion.World.Structures do
   2. 结算来袭飞行体的动能与接触规则（终止或停在碰撞点）；
   3. 同事务广播机械撞击事件 `burst(source=2)` 供客户端驱动护盾挡弹/破盾粒子与冲击反馈。
   """
-  def hit_structure(state, id, target_id, age_s, point, normal) do
+  def hit_structure(state, id, target_id, age_s, point, normal, pose_now_us \\ nil) do
     entry = Map.fetch!(all(state), id)
     shield_entry = Map.fetch!(all(state), target_id)
     body = %{entry.body | flight: nil, flight_s: age_s, rest: point, contact: nil}
     v_p = Semblance.velocity(body.velocity, age_s, body.massless)
+    traj_pos = Semblance.position(body.origin, body.velocity, age_s, body.massless)
 
     load_mj =
       Momentum.structure_contact_load_mj(body.mass_g, v_p,
@@ -2181,25 +2660,37 @@ defmodule VoxelRegion.World.Structures do
       )
 
     catalog = catalog_for(state)
-    now_us = MmoContracts.ServerTime.server_us(state.server_clock)
-    {shield_s, load_out} = Structure.apply_contact_load(shield_entry.structure, load_mj, catalog)
-    {shield_site, state} = site_at(state, shield_entry.body)
+    now_us = pose_now_us || MmoContracts.ServerTime.server_us(state.server_clock)
+    {shield_site, state} = site_at(state, shield_entry, now_us)
+
+    # C8 (#11)：先消费已到达 World 的护盾待结算角色载荷与做功；若因此已崩解则直接收尾，否则叠加本次弹体载荷。
     {state, shield_extra, shield_collapsed, shield_failed} =
-      settle_shield_hit(state, target_id, shield_entry, shield_s, load_out, shield_site)
+      case consume_pending_load_for(state, target_id, shield_entry, shield_site, catalog, now_us) do
+        {:terminated, state, end_extra, e3_job} ->
+          e3_job.()
+          {state, end_extra, true, 4}
+
+        {:running, state, shield_base_s} ->
+          shield_entry = %{shield_entry | structure: shield_base_s}
+          {shield_s, load_out} = Structure.apply_contact_load(shield_base_s, load_mj, catalog)
+          settle_shield_hit(state, target_id, shield_entry, shield_s, load_out, shield_site, now_us)
+      end
 
     Logger.info(
       "voxel_structure_contact sid=#{inspect(id)} target_sid=#{inspect(target_id)} cid=#{body.caster} " <>
         "load_mj=#{load_mj} shield_failed=#{shield_failed} shield_collapsed=#{shield_collapsed} point=#{inspect(point)}"
     )
 
-    {s, kinetic} = Structure.settle_kinetic(entry.structure)
+    {state, s} = settle_gravity(state, entry.structure, body, traj_pos)
+    s = rebind_hinge(s, point, now_us)
+    {s, kinetic} = Structure.settle_kinetic(s)
 
     {s, triggered} =
-      Structure.evaluate_rules(s, %{contact: true, contact_hit: true}, s.last_tick + 1, catalog)
+      Structure.evaluate_rules(s, %{contact: true, contact_hit: true, now_us: now_us}, s.last_tick + 1, catalog)
 
     {site, state} = site_at(state, body)
     {state, proj_extra} =
-      finish_contact(state, id, %{entry | body: body}, s, [kinetic], triggered, site, :structure)
+      finish_contact(state, id, %{entry | body: body}, s, [kinetic], triggered, site, :structure, now_us)
 
     impact_radius = max(elem(shield_entry.body.half, 0), elem(body.half, 0))
     impact_temp = max(entry.wire.temperature_k, shield_entry.wire.temperature_k)
@@ -2213,23 +2704,42 @@ defmodule VoxelRegion.World.Structures do
     {state, merged}
   end
 
-  defp settle_shield_hit(state, target_id, shield_entry, shield_s, load_out, shield_site) do
+  defp settle_shield_hit(state, target_id, shield_entry, shield_s, load_out, shield_site, now_us) do
     catalog = catalog_for(state)
-    {state, deposit} = execute(state, shield_site, load_out.requests)
-    state = account(state, [load_out.ledger], deposit)
+
+    {load_reqs, load_ledgers, load_mech_mj} =
+      if shield_s.status != :running do
+        reserve_burst_mech(
+          state,
+          load_out.requests,
+          [load_out.ledger],
+          load_out.events,
+          shield_entry.body,
+          catalog
+        )
+      else
+        {load_out.requests, [load_out.ledger], 0}
+      end
+
+    {state, deposit} = execute(state, shield_site, load_reqs)
+    state = account(state, load_ledgers, deposit)
 
     if shield_s.status != :running do
       {:terminated, ending} = shield_s.status
       released_mj = Enum.sum(for {:terminated, _, %{released_mj: mj}} <- load_out.events, do: mj)
       wire = Structure.refresh_wire(shield_s, shield_entry.wire, catalog)
       state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, target_id))}
-      {state, bursts} = release(state, target_id, shield_entry.body.rest, released_mj, shield_entry.body, wire.temperature_k)
+
+      {state, bursts} =
+        release(state, target_id, shield_site.position, released_mj, shield_entry.body, wire.temperature_k,
+          mech_budget_mj: load_mech_mj,
+          now_us: now_us
+        )
+
       log_end(state, target_id, shield_entry.body, ending, shield_s.last_tick + 1, released_mj, deposit, shield_site, "hit=shield_collapsed")
       extra = with_bursts(%{structures: %{target_id => record(shield_entry.body, wire, Codec.structure_end_live(ending))}}, bursts)
       {state, extra, true, shield_s.failed_segments}
     else
-      now_us = MmoContracts.ServerTime.server_us(state.server_clock)
-
       {shield_s, triggered} =
         Structure.evaluate_rules(
           shield_s,
@@ -2239,16 +2749,41 @@ defmodule VoxelRegion.World.Structures do
         )
 
       {final_s, resp_outs, ending} = apply_contact_triggers(shield_s, triggered, catalog, now_us)
-      {state, resp_deposit} = execute(state, shield_site, Enum.flat_map(resp_outs, & &1.requests))
-      state = account(state, Enum.map(resp_outs, & &1.ledger), resp_deposit)
+      raw_reqs = Enum.flat_map(resp_outs, & &1.requests)
+      raw_ledgers = Enum.map(resp_outs, & &1.ledger)
+      resp_events = Enum.flat_map(resp_outs, & &1.events)
+
+      {resp_requests, resp_ledgers, resp_mech_mj} =
+        if ending != nil do
+          reserve_burst_mech(state, raw_reqs, raw_ledgers, resp_events, shield_entry.body, catalog)
+        else
+          {raw_reqs, raw_ledgers, 0}
+        end
+
+      {state, resp_deposit} = execute(state, shield_site, resp_requests)
+      state = account(state, resp_ledgers, resp_deposit)
       wire = Structure.refresh_wire(final_s, shield_entry.wire, catalog)
 
       if ending != nil do
-        released_mj = Enum.sum(for o <- resp_outs, {:terminated, _, %{released_mj: mj}} <- o.events, do: mj)
+        # 与 finish_contact 统一口径：非 ends_on_contact 结构不得编码为 live=2，并消费 resp.split 碎片。
+        ending = if ending == :contact and not shield_entry.body.ends_on_contact, do: :released, else: ending
+        released_mj = Enum.sum(for {:terminated, _, %{released_mj: mj}} <- resp_events, do: mj)
         state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, target_id))}
-        {state, bursts} = release(state, target_id, shield_entry.body.rest, released_mj, shield_entry.body, wire.temperature_k)
+        {state, spawned_records} = spawn_split_fragments(state, shield_entry, resp_requests, shield_site)
+
+        {state, bursts} =
+          release(state, target_id, shield_site.position, released_mj, shield_entry.body, wire.temperature_k,
+            mech_budget_mj: resp_mech_mj,
+            now_us: now_us
+          )
+
         log_end(state, target_id, shield_entry.body, ending, final_s.last_tick + 1, released_mj, resp_deposit, shield_site, "hit=shield_rule")
-        extra = with_bursts(%{structures: %{target_id => record(shield_entry.body, wire, Codec.structure_end_live(ending))}}, bursts)
+
+        records =
+          %{target_id => record(shield_entry.body, wire, Codec.structure_end_live(ending))}
+          |> Map.merge(spawned_records)
+
+        extra = with_bursts(%{structures: records}, bursts)
         {state, extra, true, final_s.failed_segments}
       else
         state = put_entry(state, target_id, %{shield_entry | structure: final_s, wire: wire})
@@ -2288,60 +2823,64 @@ defmodule VoxelRegion.World.Structures do
   def viscous_rate_at(_state, _point), do: {1.0, []}
 
   @doc """
-  动量切片 3b（C3-C）：对位于黏滞减速场（`k_eff > 1.0`）中的带质量飞行结构施加一步指数阻尼，
-  刷新弹道锚点并产出 `live: 1` 记录通知客户端实时减速；扣除的动能整数 mJ 沉积为共处格有限热源，
-  同时登记耗散功率用于调速结构的扰乱反噬。返回 `{state, extra, damped?}`。
+  动量切片 3b（C3-C）：对经过黏滞减速场（`k_eff > 1.0`）的带质量飞行结构按弦段实际滞留时长施加一步指数阻尼，
+  刷新弹道锚点并产出 `live: 1` 记录通知客户端实时减速；扣除的动能整数 mJ 沉积到权威可写热节点（空气/保护区进辐射账），
+  并按热拍累积整数 mJ 用于调速结构的扰乱反噬。返回 `{state, extra, damped?}`。
   """
-  def apply_viscous_damping(state, id, age_s, dt_s, now_us) do
+  def apply_viscous_damping(state, id, age_s, dt_s, now_us, pose_now_us \\ nil) do
     entry = Map.fetch!(all(state), id)
     body = entry.body
+    field_now_us = pose_now_us || now_us
 
     if body.massless or not is_number(body.mass_g) or body.mass_g <= 0 or dt_s <= 0.0 do
       {state, %{}, false}
     else
+      from_s = max(0.0, age_s - dt_s)
       pos = Semblance.position(body.origin, body.velocity, age_s, false)
-      {k_eff, field_ids} = viscous_rate_at(state, pos)
+
+      segments =
+        Semblance.flight_segments(
+          %{origin: body.origin, velocity: body.velocity, age_s: from_s, massless: false},
+          age_s
+        )
+
+      {k_eff, field_weights, sample_point} =
+        if segments != [] do
+          viscous_chord_overlap(state, segments, dt_s, field_now_us)
+        else
+          # 兼容单点旧测例（age_s == 0.0, dt_s > 0.0）：沿用与区间法完全同一的乘积合成规则。
+          {k_pt, fids} = viscous_rate_at(state, pos)
+          {k_pt, Enum.map(fids, &{&1, max(0.0, k_pt - 1.0) * dt_s}), pos}
+        end
 
       if k_eff <= 1.0 + 1.0e-6 do
         {state, %{}, false}
       else
         v_now = Semblance.velocity(body.velocity, age_s, false)
-        damp = Momentum.viscous_damping(body.mass_g, v_now, entry.structure.kinetic_mj, k_eff: k_eff, dt_s: dt_s)
-        {s, out} = Structure.dissipate_kinetic(entry.structure, damp.dissipated_mj)
-        cell = {floor(elem(pos, 0)), floor(elem(pos, 1)), floor(elem(pos, 2))}
-        deposit_target = %{micro: {elem(cell, 0) * 8, elem(cell, 1) * 8, elem(cell, 2) * 8}, granularity: 0}
-        writable? = Access.writable?({:character, body.caster}, state.protection, [cell])
-        site = if writable?, do: %{deposit: deposit_target, protected: false}, else: %{deposit: nil, protected: true}
+        {state, s} = settle_gravity(state, entry.structure, body, pos)
+
+        damp =
+          Momentum.viscous_damping(body.mass_g, v_now, s.kinetic_mj, k_eff: k_eff, dt_s: dt_s)
+
+        {s, out} = Structure.dissipate_kinetic(s, damp.dissipated_mj)
+        {site, state} = viscous_deposit_site(state, body.caster, sample_point || pos)
         {state, deposit} = execute(state, site, out.requests)
         state = account(state, [out.ledger], deposit)
 
-        # 把黏滞耗散功率记入调速结构的反噬功率表（每热拍消费后清空）。
-        power_w = if damp.dissipated_mj > 0, do: damp.dissipated_mj / 1000.0 / dt_s, else: 0.0
+        # 按各黏滞场权重分摊本步耗散，统一按热拍时长 0.5 s 换算平均功率记入 :mech_dissipation_w（避免小 dt_s 放大反噬）。
+        state = accumulate_viscous_w(state, field_weights, damp.dissipated_mj)
 
-        state =
-          if power_w > 0.0 and field_ids != [] do
-            share = power_w / length(field_ids)
-
-            %{
-              state
-              | thermal:
-                  Map.update(state.thermal, :mech_dissipation_w, Map.new(field_ids, &{&1, share}), fn map ->
-                    Enum.reduce(field_ids, map, fn fid, acc -> Map.update(acc, fid, share, &(&1 + share)) end)
-                  end)
-            }
-          else
-            state
-          end
-
-        next_body = %{
-          body
-          | origin: pos,
-            velocity: damp.velocity,
-            t0_us: now_us,
-            flight_s: 0.0,
-            rest: pos,
-            flight: %{body.flight | age_s: 0.0}
-        }
+        next_body =
+          %{
+            body
+            | origin: pos,
+              velocity: damp.velocity,
+              t0_us: now_us,
+              flight_s: 0.0,
+              rest: pos,
+              flight: %{body.flight | age_s: 0.0}
+          }
+          |> Map.put(:launch_origin, Map.get(body, :launch_origin, body.origin))
 
         state = put_entry(state, id, %{entry | structure: s, body: next_body})
 
@@ -2356,12 +2895,144 @@ defmodule VoxelRegion.World.Structures do
     end
   end
 
-  @doc "返回所有当前开启 `cpl.contact` 且未冻结交付的运行中结构（排除 `exclude_id`），供 C3/C5 投射物求交（〈铰〉按当前时刻求值位姿与保守包围盒）。"
-  def contact_targets(state, exclude_id) do
-    now_us = MmoContracts.ServerTime.server_us(state.server_clock)
+  # C8 (#10)：按所有黏滞场（含 k < 1 与 k > 1）的进出断点切分活动集合恒定子区间，
+  # 在每个子区间上复用与 `viscous_rate_at/2` 完全同一的乘积与 [k_min, k_max] 钳制规则，消除多场叠加口径分叉。
+  defp viscous_chord_overlap(
+         %{magic: %Catalog{rate_modulation: %{} = rm} = catalog} = state,
+         segments,
+         dt_s,
+         now_us
+       )
+       when segments != [] and dt_s > 0.0 do
+    k_min = rm.rate_k_bp_min / 10_000.0
+    k_max = rm.rate_k_bp_max / 10_000.0
+
+    fields =
+      for {fid, %{structure: s, body: fbody} = entry} <- all(state) |> Enum.sort(),
+          k_bp when is_integer(k_bp) <- [Map.get(s.rate_mods, :mech_dissipation)],
+          s.status == :running and fbody.flight == nil and not is_map_key(entry, :delivery) do
+        coh = Structure.coherence_value(s, catalog) |> max(0.0) |> min(1.0)
+        k_field = rate_multiplier(k_bp, coh, k_min, k_max)
+        {fid, k_field, position(entry, now_us), fbody.half}
+      end
+
+    {total_exp, weight_map, sample_point} =
+      Enum.reduce(segments, {0.0, %{}, nil}, fn {t0, t1, a, b}, {exp_acc, w_acc, pt_acc} ->
+        seg_dt = t1 - t0
+
+        intervals =
+          for {fid, k_field, center, half} <- fields,
+              {te, tx} <- [Semblance.segment_aabb_interval(a, b, center, half)],
+              tx > te do
+            {fid, k_field, te, tx}
+          end
+
+        if intervals == [] do
+          {exp_acc, w_acc, pt_acc}
+        else
+          pts =
+            ([0.0, 1.0] ++ Enum.flat_map(intervals, fn {_, _, te, tx} -> [te, tx] end))
+            |> Enum.uniq()
+            |> Enum.sort()
+
+          pts
+          |> Enum.chunk_every(2, 1, :discard)
+          |> Enum.reduce({exp_acc, w_acc, pt_acc}, fn [u0, u1], {e_a, wm_a, p_a} ->
+            if u1 - u0 <= 1.0e-12 do
+              {e_a, wm_a, p_a}
+            else
+              mid = (u0 + u1) * 0.5
+              sub_dt = (u1 - u0) * seg_dt
+              active = Enum.filter(intervals, fn {_, _, te, tx} -> mid >= te and mid <= tx end)
+
+              k_prod =
+                Enum.reduce(active, 1.0, fn {_, k_f, _, _}, k_acc ->
+                  (k_acc * k_f) |> max(k_min) |> min(k_max)
+                end)
+
+              if k_prod > 1.0 + 1.0e-6 do
+                exp_delta = (k_prod - 1.0) * sub_dt
+                slowers = Enum.filter(active, fn {_, k_f, _, _} -> k_f > 1.0 + 1.0e-6 end)
+                slower_sum = Enum.reduce(slowers, 0.0, fn {_, k_f, _, _}, s -> s + (k_f - 1.0) end)
+
+                next_wm =
+                  if slower_sum > 0.0 do
+                    Enum.reduce(slowers, wm_a, fn {fid, k_f, _, _}, m ->
+                      share = exp_delta * ((k_f - 1.0) / slower_sum)
+                      Map.update(m, fid, share, &(&1 + share))
+                    end)
+                  else
+                    wm_a
+                  end
+
+                next_pt =
+                  p_a ||
+                    (
+                      {ax, ay, az} = a
+                      {bx, by, bz} = b
+                      {ax + (bx - ax) * mid, ay + (by - ay) * mid, az + (bz - az) * mid}
+                    )
+
+                {e_a + exp_delta, next_wm, next_pt}
+              else
+                {e_a, wm_a, p_a}
+              end
+            end
+          end)
+        end
+      end)
+
+    k_eff = (1.0 + total_exp / dt_s) |> max(1.0) |> min(k_max)
+    {k_eff, Map.to_list(weight_map), sample_point}
+  end
+
+  defp viscous_chord_overlap(_state, _segments, _dt_s, _now_us), do: {1.0, [], nil}
+
+  defp viscous_deposit_site(state, caster, pos) do
+    {target, state} = target_at(micro(pos), state)
+
+    cond do
+      match?(%{granularity: 0}, target) and heat_node?(state, target) and
+          Access.writable?({:character, caster}, state.protection, [Damage.macro(target)]) ->
+        {%{deposit: target, protected: false}, state}
+
+      match?(%{granularity: 0}, target) and heat_node?(state, target) ->
+        {%{deposit: nil, protected: true}, state}
+
+      true ->
+        {%{deposit: nil, protected: false}, state}
+    end
+  end
+
+  defp accumulate_viscous_w(state, [], _mj), do: state
+  defp accumulate_viscous_w(state, _weights, mj) when mj <= 0, do: state
+
+  defp accumulate_viscous_w(state, weights, mj) do
+    total_w = Enum.reduce(weights, 0.0, fn {_, w}, s -> s + w end)
+    tick_s = Structure.tick_ms() / 1000.0
+    total_power_w = mj / 1000.0 / tick_s
+
+    shares = Enum.map(weights, fn {fid, w} -> {fid, total_power_w * (w / total_w)} end)
+
+    %{
+      state
+      | thermal:
+          Map.update(state.thermal, :mech_dissipation_w, Map.new(shares), fn map ->
+            Enum.reduce(shares, map, fn {fid, share}, acc ->
+              Map.update(acc, fid, share, &(&1 + share))
+            end)
+          end)
+    }
+  end
+
+  @doc "返回所有当前开启 `cpl.contact` 且未冻结交付的运行中非飞行结构（排除 `exclude_id` 及 `skip_ids`），供 C3/C5 投射物与穿甲求交。"
+  def contact_targets(state, exclude_id, skip_ids \\ MapSet.new(), pose_now_us \\ nil) do
+    now_us = pose_now_us || MmoContracts.ServerTime.server_us(state.server_clock)
 
     for {id, %{structure: s, body: body} = entry} <- all(state),
         id != exclude_id,
+        not MapSet.member?(skip_ids, id),
+        body.flight == nil,
         not Map.has_key?(entry, :delivery),
         Structure.contact_enabled?(s) do
       case s.hinge do
@@ -2376,6 +3047,32 @@ defmodule VoxelRegion.World.Structures do
           {id, %{body | rest: hinge_center(s, now_us), half: rotated_half(body.half, h.axis_vec, theta)}}
       end
     end
+  end
+
+  @doc "沿一组弦段求与 `contact_targets` 的最早接触，返回 `{:structure, t, target_id, point, normal}` 或 `nil`。"
+  def walk_structures(segments, _half, targets) when targets == [] or segments == [], do: nil
+
+  def walk_structures(segments, half, targets) do
+    Enum.reduce_while(segments, nil, fn {t0, t1, a, b}, nil ->
+      best =
+        Enum.reduce(targets, nil, fn {tid, tbody}, acc ->
+          case Semblance.segment_aabb(a, b, half, tbody.rest, tbody.half) do
+            {frac, point, normal} ->
+              t = t0 + (t1 - t0) * frac
+
+              case acc do
+                nil -> {:structure, t, tid, point, normal}
+                {:structure, prev_t, _, _, _} when t < prev_t -> {:structure, t, tid, point, normal}
+                _ -> acc
+              end
+
+            nil ->
+              acc
+          end
+        end)
+
+      if best != nil, do: {:halt, best}, else: {:cont, nil}
+    end)
   end
 
   # C3-A 石弹砸体素机械扣血：仅对可写、非保护、非液体的实占用格按防御扣血；HP 归零标记销毁。
@@ -2447,15 +3144,28 @@ defmodule VoxelRegion.World.Structures do
     body = %{entry.body | flight: nil, flight_s: age_s, rest: point, contact: nil}
     entry = %{entry | body: body, wire: with_flight(entry.wire, false)}
     tick = entry.structure.last_tick + 1
-
+    pose_now_us = Map.get(hit, :pose_now_us) || hit.sampled_us
     catalog = catalog_for(state)
+    traj_pos = Semblance.position(body.origin, body.velocity, age_s, body.massless)
+
+    {state, s} = settle_gravity(state, entry.structure, body, traj_pos)
 
     {s, triggered} =
-      Structure.evaluate_rules(entry.structure, %{contact: true}, tick, catalog)
+      Structure.evaluate_rules(s, %{contact: true, contact_hit: true, now_us: pose_now_us}, tick, catalog)
 
-    case release_trigger(triggered) do
-      {release, contact?} ->
-        {requests, _ledgers, _events} = body_release(s, release, catalog)
+    case release_plan(triggered) do
+      {pre_resps, trigger, release} ->
+        {site, state} = site_at(state, body)
+        {s, pre_outs} = run_pre_release_responses(s, pre_resps, catalog, pose_now_us)
+        {state, pre_dep} = execute(state, site, Enum.flat_map(pre_outs, & &1.requests))
+        state = account(state, Enum.map(pre_outs, & &1.ledger), pre_dep)
+
+        # C5 (#02)：冻结组织热前先用同一终止分账预留 E3 机械预算，防止组织吸收吞掉冲击波预算。
+        {raw_requests, raw_ledgers, raw_events} = body_release(s, release, catalog)
+
+        {requests, _ledgers, _mech_budget_mj} =
+          reserve_burst_mech(state, raw_requests, raw_ledgers, raw_events, body, catalog)
+
         {raw_q_mj, _radiation_mj} = tissue_split(requests, hit.target)
         # 动量切片 3（设计 §8.2）：有质量弹体命中时算唯一非弹性接触分账；转给目标动能的部分不再重复计为热。
         v_p = Semblance.velocity(body.velocity, age_s, body.massless)
@@ -2465,12 +3175,14 @@ defmodule VoxelRegion.World.Structures do
             %{mass_kg: m} when is_number(m) and m > 0 -> m * 1.0
             _ -> 74.4
           end
+
         {px, py, pz} = point
         {tx, ty, tz} = hit.target.position
         contact = Momentum.projectile_contact(body.mass_g, v_p, target_mass, hit.target.velocity, {tx - px, ty - py, tz - pz})
         target_dk_mj = max(0, min(s.kinetic_mj, round(contact.target_dk_j * 1000)))
         q_mj = max(0, raw_q_mj - target_dk_mj)
         {seq, n} = id
+        ending = if trigger.contact and not body.ends_on_contact, do: :released, else: release_end(trigger.contact)
 
         delivery = %{
           key: {state.cv, seq, n},
@@ -2478,12 +3190,14 @@ defmodule VoxelRegion.World.Structures do
           target: Map.take(hit.target, [:id, :identity, :life_generation, :position, :velocity]),
           q_mj: q_mj,
           tick: tick,
-          live: Codec.structure_end_live(release_end(contact?)),
+          live: Codec.structure_end_live(ending),
           position: point,
           sampled_us: hit.sampled_us,
           impulse_ns: contact.impulse_ns,
           mech_loss_j: contact.mech_loss_j,
-          target_dk_mj: target_dk_mj
+          target_dk_mj: target_dk_mj,
+          release_rule: trigger.rule,
+          release_outcome: trigger.outcome
         }
 
         Logger.info(
@@ -2492,28 +3206,40 @@ defmodule VoxelRegion.World.Structures do
             "tissue_k=#{hit.target.tissue_k} sampled_us=#{hit.sampled_us}"
         )
 
-        entry = entry |> Map.put(:structure, s) |> Map.put(:delivery, delivery)
-        {put_entry(state, id, entry), %{structures: %{id => record(body, entry.wire, 1)}}}
+        wire = Structure.refresh_wire(s, entry.wire, catalog)
+        entry = entry |> Map.put(:structure, s) |> Map.put(:wire, wire) |> Map.put(:delivery, delivery)
+        {put_entry(state, id, entry), %{structures: %{id => record(body, wire, 1)}}}
 
       nil ->
-        # 丢失：停在命中点、接触待决；动能落不进格（空气），计入辐射账。
+        # 丢失、无〈散〉或先遇 resp.split：按实际停住点重绑铰链并走 finish_contact 统一收尾。
+        s = rebind_hinge(s, point, pose_now_us)
         {s, kinetic} = Structure.settle_kinetic(s)
         {site, state} = site_at(state, body)
-        finish_contact(state, id, entry, s, [kinetic], [], site, :body)
+        finish_contact(state, id, entry, s, [kinetic], triggered, site, :body, pose_now_us)
     end
   end
 
   # 地形落地、结构碰撞与人物命中（丢失）的共同收尾：按优先级依次执行非终止响应（如 resp.adjust），
   # 遇 resp.release 即终止并记账；产出终止记录或停住的存在记录。
-  defp finish_contact(state, id, entry, s, outputs, triggered, site, hit) do
+  defp finish_contact(state, id, entry, s, outputs, triggered, site, hit, now_us) do
     catalog = catalog_for(state)
     # `ending` 是终止事件（未触发时为 nil，结构停住）；线上 live 与日志 type 都由它求出。
-    {final, resp_outs, ending} = apply_contact_triggers(s, triggered, catalog)
+    {final, resp_outs, ending} = apply_contact_triggers(s, triggered, catalog, now_us)
     outputs = outputs ++ resp_outs
-
-    {state, deposit} = execute(state, site, Enum.flat_map(outputs, & &1.requests))
-    state = account(state, Enum.map(outputs, & &1.ledger), deposit)
     body = entry.body
+    raw_requests = Enum.flat_map(outputs, & &1.requests)
+    raw_ledgers = Enum.map(outputs, & &1.ledger)
+    all_events = Enum.flat_map(outputs, & &1.events)
+
+    {requests, ledgers, mech_budget_mj} =
+      if ending != nil do
+        reserve_burst_mech(state, raw_requests, raw_ledgers, all_events, body, catalog)
+      else
+        {raw_requests, raw_ledgers, 0}
+      end
+
+    {state, deposit} = execute(state, site, requests)
+    state = account(state, ledgers, deposit)
     wire = final |> Structure.refresh_wire(with_flight(entry.wire, false), catalog)
 
     Logger.info(
@@ -2529,14 +3255,19 @@ defmodule VoxelRegion.World.Structures do
       ending = if ending == :contact and not body.ends_on_contact, do: :released, else: ending
 
       released_mj =
-        Enum.sum(for o <- outputs, {:terminated, _, %{released_mj: mj}} <- o.events, do: mj)
+        Enum.sum(for {:terminated, _, %{released_mj: mj}} <- all_events, do: mj)
 
       state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, id))}
 
       {state, spawned_records} =
-        spawn_split_fragments(state, entry, Enum.flat_map(outputs, & &1.requests), site)
+        spawn_split_fragments(state, entry, requests, site)
 
-      {state, bursts} = release(state, id, body.rest, released_mj, body, wire.temperature_k)
+      {state, bursts} =
+        release(state, id, body.rest, released_mj, body, wire.temperature_k,
+          mech_budget_mj: mech_budget_mj,
+          now_us: now_us
+        )
+
       log_end(state, id, body, ending, s.last_tick + 1, released_mj, deposit, site, "hit=#{hit}")
 
       records =
@@ -2555,13 +3286,20 @@ defmodule VoxelRegion.World.Structures do
   """
   def deliver(state, id, result) do
     %{structure: s, body: body, delivery: delivery} = entry = Map.fetch!(all(state), id)
-    accepted = match?({:ok, _}, result)
-    {release, contact?} = fired_release(s, delivery.tick)
-    {requests, ledgers, events} = body_release(s, release, catalog_for(state))
+    catalog = catalog_for(state)
+    # 取消冲量的重投回执 `{:ok, {:cancelled, reason}}` 不是接纳收据 map，必须判为未接纳。
+    accepted = match?({:ok, receipt} when is_map(receipt), result)
+    {release, contact?} = delivery_release(s, delivery)
+    {raw_requests, raw_ledgers, events} = body_release(s, release, catalog)
+
+    # C5 (#02)：复用与 hit_body 冻结前完全相同的终止 E3 预留；未进组织的有符号余额归辐射，不截断负热份额。
+    {requests, ledgers, mech_budget_mj} =
+      reserve_burst_mech(state, raw_requests, raw_ledgers, events, body, catalog)
+
     total = Enum.sum(for request <- requests, do: elem(request, 1))
     target_dk_mj = if accepted, do: Map.get(delivery, :target_dk_mj, 0), else: 0
     into_body = if accepted, do: delivery.q_mj + target_dk_mj, else: 0
-    deposit = %{leak_mj: 0, heat_mj: 0, thermal_mj: 0, radiation_mj: max(0, total - into_body)}
+    deposit = %{leak_mj: 0, heat_mj: 0, thermal_mj: 0, radiation_mj: total - into_body}
     state = account(state, ledgers, deposit)
 
     thermal =
@@ -2580,8 +3318,11 @@ defmodule VoxelRegion.World.Structures do
 
     state = %{state | thermal: Map.update!(thermal, :structures, &Map.delete(&1, id))}
     released_mj = Enum.sum(for {:terminated, _, %{released_mj: mj}} <- events, do: mj)
+
     {state, bursts} =
-      release(state, id, delivery.position, released_mj, body, entry.wire.temperature_k)
+      release(state, id, delivery.position, released_mj, body, entry.wire.temperature_k,
+        mech_budget_mj: mech_budget_mj
+      )
 
     site = %{deposit: nil, protected: false}
 
@@ -2608,26 +3349,47 @@ defmodule VoxelRegion.World.Structures do
   （`World.Projectiles` 的显式终止规则）。`reason` 进日志。返回 `{state, extra}`。
   """
   def dissipate(state, id, reason) do
-    %{structure: s, body: body} = entry = Map.fetch!(all(state), id)
-    {body, _} = settle_flight(body)
-    {ended, out} = Structure.dissipate(s, catalog_for(state))
-    site = %{deposit: nil, protected: false}
-    {state, deposit} = execute(state, site, out.requests)
-    state = account(state, [out.ledger], deposit)
-    state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, id))}
-    {:terminated, type} = ended.status
-    live = Codec.structure_end_live(type)
-    released_mj = Enum.sum(for {:terminated, _, %{released_mj: mj}} <- out.events, do: mj)
-    {state, bursts} = release(state, id, body.rest, released_mj, body, entry.wire.temperature_k)
+    %{body: body} = entry = Map.fetch!(all(state), id)
+    catalog = catalog_for(state)
+    now_us = MmoContracts.ServerTime.server_us(state.server_clock)
+    site = %{deposit: nil, protected: false, position: position(entry, now_us)}
 
-    Logger.info(
-      "voxel_structure_flight sid=#{inspect(id)} cid=#{body.caster} phase=#{reason} target=none t_s=#{body.flight_s} " <>
-        "path_m=#{path_m(body)} rest=#{inspect(body.rest)}"
-    )
+    case consume_pending_load_for(state, id, entry, site, catalog, now_us) do
+      {:terminated, state, end_extra, e3_job} ->
+        e3_job.()
+        {state, end_extra}
 
-    log_end(state, id, body, type, s.last_tick, released_mj, deposit, site, "reason=#{reason}")
-    {state,
-     with_bursts(%{structures: %{id => record(body, with_flight(entry.wire, false), live)}}, bursts)}
+      {:running, state, s} ->
+        {body, was_flying?} = settle_flight(body)
+        {state, s} = if was_flying?, do: settle_gravity(state, s, body, body.rest), else: {state, s}
+        {ended, out} = Structure.dissipate(s, catalog)
+
+        {reqs, ledgers, mech_budget_mj} =
+          reserve_burst_mech(state, out.requests, [out.ledger], out.events, body, catalog)
+
+        {state, deposit} = execute(state, site, reqs)
+        state = account(state, ledgers, deposit)
+        state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, id))}
+        {:terminated, type} = ended.status
+        live = Codec.structure_end_live(type)
+        released_mj = Enum.sum(for {:terminated, _, %{released_mj: mj}} <- out.events, do: mj)
+
+        {state, bursts} =
+          release(state, id, body.rest, released_mj, body, entry.wire.temperature_k,
+            mech_budget_mj: mech_budget_mj,
+            now_us: now_us
+          )
+
+        Logger.info(
+          "voxel_structure_flight sid=#{inspect(id)} cid=#{body.caster} phase=#{reason} target=none t_s=#{body.flight_s} " <>
+            "path_m=#{path_m(body)} rest=#{inspect(body.rest)}"
+        )
+
+        log_end(state, id, body, type, s.last_tick, released_mj, deposit, site, "reason=#{reason}")
+
+        {state,
+         with_bursts(%{structures: %{id => record(body, with_flight(entry.wire, false), live)}}, bursts)}
+    end
   end
 
   # 冻结的〈散〉在交付结果时重放：settle_kinetic 后 respond（与冻结时求 q 的同一组纯函数，结果逐位相同）。
@@ -2637,7 +3399,18 @@ defmodule VoxelRegion.World.Structures do
     {kinetic.requests ++ out.requests, [kinetic.ledger, out.ledger], out.events}
   end
 
-  # 冻结时触发的规则（fired_tick = 求值拍号）里的〈散〉：持久化后重放用，不另存响应符号。
+  # 冻结时记录的精确规则下标与结果（含 :unmet / :undecidable 兜底）；兼容旧持久化记录无 release_rule 时回退到 fired_release。
+  defp delivery_release(s, %{release_rule: rule_idx, release_outcome: outcome}) do
+    rule = Enum.at(s.rules, rule_idx)
+    resps = Structure.trigger_responses(s, rule_idx, outcome)
+    release = Enum.find(resps, &(&1.id == "resp.release"))
+    contact? = Enum.any?(rule.readings, &(&1.kind == :contact or match?(%{kind: :signal, signal: "contact.hit"}, &1)))
+    {release, contact?}
+  end
+
+  defp delivery_release(s, %{tick: tick}), do: fired_release(s, tick)
+
+  # 冻结时触发的规则（fired_tick = 求值拍号）里的〈散〉：兼容旧持久化记录重放。
   defp fired_release(s, tick),
     do:
       release_trigger(
@@ -2648,6 +3421,41 @@ defmodule VoxelRegion.World.Structures do
               contact: Enum.any?(rule.readings, &(&1.kind == :contact))
             }
       )
+
+  # C8 (#01)：按执行顺序认第一个终止响应；若先遇 resp.split 则返回 nil 走 finish_contact 分裂出口，
+  # 仅当先遇 resp.release 时才执行其前置调整并冻结人物交付。
+  defp release_plan(triggered) do
+    Enum.reduce_while(triggered, [], fn trigger, pre_acc ->
+      case Enum.split_while(trigger.responses, &(&1.id not in ["resp.release", "resp.split"])) do
+        {before_term, [%{id: "resp.release"} = release | _]} ->
+          {:halt, {:found, pre_acc ++ before_term, trigger, release}}
+
+        {_before_term, [%{id: "resp.split"} | _]} ->
+          {:halt, :split_first}
+
+        {non_term, []} ->
+          {:cont, pre_acc ++ non_term}
+      end
+    end)
+    |> case do
+      {:found, pre_resps, trigger, release} -> {pre_resps, trigger, release}
+      _ -> nil
+    end
+  end
+
+  defp run_pre_release_responses(s, [], _catalog, _now_us), do: {s, []}
+
+  defp run_pre_release_responses(s, resps, catalog, now_us) do
+    Enum.reduce_while(resps, {s, []}, fn resp, {curr_s, outs} ->
+      {updated, out} = Structure.respond(curr_s, resp, catalog, now_us)
+
+      if updated.status == :running do
+        {:cont, {updated, outs ++ [out]}}
+      else
+        {:halt, {updated, outs ++ [out]}}
+      end
+    end)
+  end
 
   # Q5-2：请求 → {进入组织的 mJ, 计入辐射的 mJ}。有限热源（泄漏热半、E_op 热半、动能）整笔进组织；热份额至多把组织块
   # 加热到端口温度 C_tissue·(T_port − T_tissue)，余下计入辐射。组织块温度与热容取命中采样时的目标上下文。
@@ -2767,7 +3575,7 @@ defmodule VoxelRegion.World.Structures do
   defp rate_disturbance_env(_state, _s, _body, _catalog), do: 0.0
 
   # 接触事件即时触发执行（C3/C5）：按优先级依次执行各触发中的响应（如 contact.hit → resp.adjust），遇 resp.release 立即终止。
-  defp apply_contact_triggers(s, triggered, catalog, now_us \\ nil) do
+  defp apply_contact_triggers(s, triggered, catalog, now_us) do
     Enum.reduce_while(triggered, {s, [], nil}, fn trigger, {curr_s, outs, _ending} ->
       {next_s, resp_outs} =
         Enum.reduce_while(trigger.responses, {curr_s, outs}, fn resp, {st, acc} ->
@@ -3221,6 +4029,7 @@ defmodule VoxelRegion.World.Structures do
   defp account(state, ledgers, deposit) do
     sum = fn key -> Enum.sum(for l <- ledgers, do: Map.get(l.out, key, 0)) end
     heat_in = Enum.sum(for l <- ledgers, do: l.in.heat_mj)
+    gravity_in = Enum.sum(for l <- ledgers, do: Map.get(l.in, :gravity_work_mj, 0))
     rounding = Enum.sum(for l <- ledgers, do: l.heat_rounding_mj)
 
     radiated =
@@ -3231,6 +4040,7 @@ defmodule VoxelRegion.World.Structures do
       Enum.reduce(
         [
           structure_heat_in_mj: heat_in,
+          structure_gravity_work_mj: gravity_in,
           structure_light_mj: sum.(:light_mj),
           anima_radiated_mj: radiated,
           structure_leak_heat_mj: deposit.leak_mj,
@@ -3241,6 +4051,11 @@ defmodule VoxelRegion.World.Structures do
         state.thermal,
         fn {key, value}, thermal -> Map.update(thermal, key, value, &(&1 + value)) end
       )
+
+    thermal =
+      if gravity_in != 0,
+        do: Thermal.ledger(thermal, :semblance_gravity_work_j, gravity_in / 1000),
+        else: thermal
 
     %{state | thermal: thermal}
   end
@@ -3315,6 +4130,17 @@ defmodule VoxelRegion.World.Structures do
         spread_r = max(0.15, elem(child_half, 0) * 1.5) * :math.sin(spread_deg * :math.pi() / 180.0)
         now_us = MmoContracts.ServerTime.server_us(state.server_clock)
 
+        # 父体若仍在飞行中，等质量碎片继承当前质心速度与飞行态，保证总动量与总动能精确守恒（不产生悬停幽灵动能）。
+        {frag_vel, frag_flight, frag_flying?} =
+          case parent_body.flight do
+            %{age_s: age_s} ->
+              v_now = Semblance.velocity(parent_body.velocity, age_s, parent_body.massless)
+              {v_now, %{age_s: 0.0, source: nil}, true}
+
+            nil ->
+              {{0.0, 0.0, 0.0}, nil, false}
+          end
+
         {state, records} =
           admitted
           |> Enum.with_index()
@@ -3343,15 +4169,16 @@ defmodule VoxelRegion.World.Structures do
                 ends_on_contact: false,
                 coupling: child_coupling,
                 origin: pos,
-                velocity: {0.0, 0.0, 0.0},
+                velocity: frag_vel,
                 t0_us: now_us,
                 flight_s: 0.0,
                 rest: pos,
-                flight: nil
+                contact: nil,
+                flight: frag_flight
             }
 
             child_wire =
-              Structure.refresh_wire(frag, with_flight(parent_entry.wire, false), state.magic)
+              Structure.refresh_wire(frag, with_flight(parent_entry.wire, frag_flying?), state.magic)
 
             child_entry = %{structure: frag, body: child_body, wire: child_wire}
             acc_state = put_entry(acc_state, frag.id, child_entry)
@@ -3390,7 +4217,7 @@ defmodule VoxelRegion.World.Structures do
              body.anchor_type != @body_anchor and not is_map_key(entry, :delivery) do
           center = position(entry, now_us)
 
-          case ray_hit_body({ox, oy, oz}, dir, center, body, max_distance) do
+          case ray_hit_entry({ox, oy, oz}, dir, center, entry, now_us, max_distance) do
             {:ok, t} when best == nil or t < elem(best, 1) -> {id, t, center}
             _ -> best
           end
@@ -3404,6 +4231,17 @@ defmodule VoxelRegion.World.Structures do
       end
     end
   end
+
+  # 旋转〈铰〉结构把射线反旋到局部系后按原生半尺寸盒求交，避免旋转门沿旧轴对齐盒误判。
+  defp ray_hit_entry({ox, oy, oz}, dir, {cx, cy, cz}, %{structure: %Structure{hinge: %{motion_kind: :revolute} = h} = s, body: %{flight: nil} = body}, now_us, max_d) do
+    theta = Structure.hinge_angle_cdeg(s, now_us) * :math.pi() / 18_000.0
+    local_o = rotate_vec({ox - cx, oy - cy, oz - cz}, h.axis_vec, -theta)
+    local_d = rotate_vec(dir, h.axis_vec, -theta)
+    ray_hit_body(local_o, local_d, {0.0, 0.0, 0.0}, body, max_d)
+  end
+
+  defp ray_hit_entry(origin, dir, center, %{body: body}, _now_us, max_d),
+    do: ray_hit_body(origin, dir, center, body, max_d)
 
   defp ray_hit_body({ox, oy, oz}, {dx, dy, dz}, {cx, cy, cz}, %{shape: 0, size1_m: r}, max_d) do
     mx = ox - cx
@@ -3446,11 +4284,103 @@ defmodule VoxelRegion.World.Structures do
     end
   end
 
+  # 单弹重力做功（设计稿 §8 L298）：带质量飞行体在自然结算或重锚点按高度差同步一次 kinetic_mj 与机械功账目。
+  defp settle_gravity(state, s, %{massless: false, mass_g: mass_g, origin: {_, oy, _}}, {_, py, _})
+       when is_number(mass_g) and mass_g > 0 do
+    delta_g_mj = round(mass_g * Semblance.gravity() * (oy - py))
+    {next_s, g_out} = Structure.apply_gravity_work(s, delta_g_mj)
+    {account(state, [g_out.ledger], zero_deposit()), next_s}
+  end
+
+  defp settle_gravity(state, s, _body, _point), do: {state, s}
+
+  # C8 (#11)：在热拍外终止/受击前消费该结构已到达 World 的待结算接触载荷（含撞击与做功）；
+  # 若载荷本身已导致结构崩解或衰竭，直接产出终止记录与延迟 E3 闭包，不再把已终止结构送入运行态操作。
+  defp consume_pending_load_for(%{thermal: thermal} = state, id, entry, site, catalog, now_us) do
+    case Map.get(thermal, :pending_contact_loads) do
+      %{^id => by_cid} = pending ->
+        state = %{state | thermal: Map.put(thermal, :pending_contact_loads, Map.delete(pending, id))}
+        s = entry.structure
+        body = entry.body
+        {_p, _h, impact_load_mj, work_mj} = summarize_contact_loads(by_cid, s)
+
+        {s, state, early_end} =
+          if s.status == :running and impact_load_mj > 0 do
+            {s_loaded, load_out} = Structure.apply_contact_load(s, impact_load_mj, catalog)
+
+            {reqs, ledgers, mech_budget_mj} =
+              reserve_burst_mech(state, load_out.requests, [load_out.ledger], load_out.events, body, catalog)
+
+            {state, load_dep} = execute(state, site, reqs)
+            state = account(state, ledgers, load_dep)
+
+            {s_loaded, state,
+             if(s_loaded.status != :running,
+               do: {load_out, load_dep, mech_budget_mj, "hit=character_load"}
+             )}
+          else
+            {s, state, nil}
+          end
+
+        {s, state, early_end} =
+          if s.status == :running and work_mj > 0 do
+            {s_worked, work_out} = Structure.apply_mech_work(s, work_mj, catalog)
+
+            {reqs, ledgers, mech_budget_mj} =
+              reserve_burst_mech(state, work_out.requests, [work_out.ledger], work_out.events, body, catalog)
+
+            {state, work_dep} = execute(state, site, reqs)
+            state = account(state, ledgers, work_dep)
+
+            {s_worked, state,
+             if(s_worked.status != :running,
+               do: {work_out, work_dep, mech_budget_mj, "cause=mech_work"}
+             )}
+          else
+            {s, state, early_end}
+          end
+
+        if s.status != :running do
+          {:terminated, ending} = s.status
+          {end_out, end_dep, mech_budget_mj, reason_tag} = early_end
+          released_mj = Enum.sum(for {:terminated, _, %{released_mj: mj}} <- end_out.events, do: mj)
+          wire = Structure.refresh_wire(s, entry.wire, catalog)
+          state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, id))}
+
+          {state, bursts, e3_job} =
+            release(state, id, site.position, released_mj, body, wire.temperature_k,
+              mech_budget_mj: mech_budget_mj,
+              now_us: now_us,
+              defer_e3: true
+            )
+
+          {settled_body, _} = settle_flight(body)
+          log_end(state, id, settled_body, ending, s.last_tick, released_mj, end_dep, site, reason_tag)
+
+          extra =
+            with_bursts(
+              %{structures: %{id => record(settled_body, with_flight(wire, false), Codec.structure_end_live(ending))}},
+              bursts
+            )
+
+          {:terminated, state, extra, e3_job}
+        else
+          {:running, state, s}
+        end
+
+      _ ->
+        {:running, state, entry.structure}
+    end
+  end
+
   @doc """
   对自有运行中结构执行施法者远程调节（P2-B `act.adjust`）：
   由 `World.Casting.settle_adjust/5` 调用，执行旋钮调节、主动终止释放或重建泄放口并更新结构热账。
+  传入 `defer_e3: true` 时返回 `{:ok, state, extra, e3_job}`，由调用方在事务落盘成功后再触发 E3 冲击波派发。
   """
-  def apply_caster_adjust(state, id, cid, action, catalog) do
+  def apply_caster_adjust(state, id, cid, action, catalog, opts \\ []) do
+    defer_e3? = Keyword.get(opts, :defer_e3, false)
+
     case Map.fetch(all(state), id) do
       :error ->
         {:error, :no_target}
@@ -3463,35 +4393,81 @@ defmodule VoxelRegion.World.Structures do
 
       {:ok, entry} ->
         now_us = MmoContracts.ServerTime.server_us(state.server_clock)
+        {site, state} = site_at(state, entry, now_us)
 
-        case Structure.caster_adjust(entry.structure, action, catalog, now_us) do
-          {:error, reason} ->
-            {:error, reason}
+        pending_res =
+          if action.params["target_op"] == "release" do
+            consume_pending_load_for(state, id, entry, site, catalog, now_us)
+          else
+            {:running, state, entry.structure}
+          end
 
-          {:ok, next_s, out} ->
-            {site, state} = site_at(state, entry.body)
-            {state, deposit} = execute(state, site, out.requests)
-            state = account(state, [out.ledger], deposit)
-            wire = Structure.refresh_wire(next_s, entry.wire, catalog)
-
-            if next_s.status != :running do
-              released_mj =
-                Enum.sum(for {:terminated, _, %{released_mj: mj}} <- out.events, do: mj)
-
-              state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, id))}
-              {state, bursts} = release(state, id, site.position, released_mj, entry.body, wire.temperature_k)
-              live = Codec.structure_end_live(:released)
-
-              extra =
-                with_bursts(
-                  %{structures: %{id => record(entry.body, with_flight(wire, false), live)}},
-                  bursts
-                )
-
-              {:ok, state, extra}
+        case pending_res do
+          {:terminated, state, end_extra, e3_job} ->
+            if defer_e3? do
+              {:ok, state, end_extra, e3_job}
             else
-              state = put_entry(state, id, %{entry | structure: next_s, wire: wire})
-              {:ok, state, %{structure_states: %{id => record(entry.body, wire, 1)}}}
+              e3_job.()
+              {:ok, state, end_extra}
+            end
+
+          {:running, state, base_s} ->
+            # C6 / C8 (#07)：飞行中有质量结构远程释放时先按当前飞行位置结清重力功。
+            {state, base_s} =
+              if action.params["target_op"] == "release" and entry.body.flight != nil do
+                settle_gravity(state, base_s, entry.body, position(entry.body))
+              else
+                {state, base_s}
+              end
+
+            case Structure.caster_adjust(base_s, action, catalog, now_us) do
+              {:error, reason} ->
+                {:error, reason}
+
+              {:ok, next_s, out} ->
+                {reqs, ledgers, mech_budget_mj} =
+                  if next_s.status != :running do
+                    reserve_burst_mech(state, out.requests, [out.ledger], out.events, entry.body, catalog)
+                  else
+                    {out.requests, [out.ledger], 0}
+                  end
+
+                {state, deposit} = execute(state, site, reqs)
+                state = account(state, ledgers, deposit)
+                wire = Structure.refresh_wire(next_s, entry.wire, catalog)
+
+                if next_s.status != :running do
+                  released_mj =
+                    Enum.sum(for {:terminated, _, %{released_mj: mj}} <- out.events, do: mj)
+
+                  state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, id))}
+
+                  {state, bursts, e3_job} =
+                    release(state, id, site.position, released_mj, entry.body, wire.temperature_k,
+                      mech_budget_mj: mech_budget_mj,
+                      now_us: now_us,
+                      defer_e3: true
+                    )
+
+                  live = Codec.structure_end_live(:released)
+
+                  extra =
+                    with_bursts(
+                      %{structures: %{id => record(entry.body, with_flight(wire, false), live)}},
+                      bursts
+                    )
+
+                  if defer_e3? do
+                    {:ok, state, extra, e3_job}
+                  else
+                    e3_job.()
+                    {:ok, state, extra}
+                  end
+                else
+                  state = put_entry(state, id, %{entry | structure: next_s, wire: wire})
+                  extra = %{structure_states: %{id => record(entry.body, wire, 1)}}
+                  if defer_e3?, do: {:ok, state, extra, fn -> :ok end}, else: {:ok, state, extra}
+                end
             end
         end
     end
@@ -3626,10 +4602,110 @@ defmodule VoxelRegion.World.Structures do
   # 2. 能量爆发（Hello 49，规则在 `World.Bursts`）：同一释放位置、同一 E，温度取终态记录的端口温度 `temperature_k`，
   #    t0 取服务器时间线此刻。返回 `{state, 爆发增量}`，调用方把爆发随终止记录放进同一笔事务（只广播、不落盘）。
   # 自身锚没有世界接触格，也不产生爆发或邻近造物的释放扰乱剂量。
-  defp release(state, _id, _position, _released_mj, %{anchor_type: @body_anchor}, _temperature_k),
-    do: {state, %{}}
+  defp positive_released_mj(events) do
+    Enum.sum(
+      for {:terminated, _, info} <- events do
+        Map.get(info, :positive_released_mj, Map.get(info, :released_mj, 0))
+      end
+    )
+  end
 
-  defp release(state, id, position, released_mj, body, temperature_k) do
+  @doc "按需加载已配置的异步后端模块并检查指定可选能力（避免 BEAM 首次懒加载前 `function_exported?/3` 误判 false）。"
+  def backend_exported?(backend, fun, arity) when is_atom(backend) and backend != nil do
+    Code.ensure_loaded?(backend) and function_exported?(backend, fun, arity)
+  end
+
+  def backend_exported?(_backend, _fun, _arity), do: false
+
+  defp burst_shockwave_enabled?(state),
+    do: backend_exported?(Map.get(state, :projectile_backend), :burst_candidates, 0)
+
+  # C5：结构终止满足 E3 爆发门槛且 World 接入冲击波后端时，从正释放能（E_op + max(0, E_th)）
+  # 一次性按 η_mech 预留整数机械预算记入 structure_mech_work_mj，并从热/辐射请求与账目扣减同等额度，消除双重造能。
+  defp reserve_burst_mech(state, requests, ledgers, events, body, catalog) do
+    pos_mj = positive_released_mj(events)
+
+    if body.anchor_type != @body_anchor and burst_shockwave_enabled?(state) and
+         pos_mj >= Bursts.threshold_mj() do
+      budget = round(pos_mj * Momentum.eta_mech())
+      deduct_mech_from_termination(requests, ledgers, budget, catalog.runtime.release_heat_fraction)
+    else
+      {requests, ledgers, 0}
+    end
+  end
+
+  defp deduct_mech_from_termination(requests, ledgers, budget, heat_frac) when budget > 0 do
+    op_heat_avail = Enum.sum(for l <- ledgers, do: Map.get(l.out, :release_heat_mj, 0))
+    op_rad_avail = Enum.sum(for l <- ledgers, do: Map.get(l.out, :release_radiation_mj, 0))
+    th_pos_avail = Enum.sum(for l <- ledgers, do: max(0, Map.get(l.out, :release_thermal_mj, 0)))
+    op_avail = op_heat_avail + op_rad_avail
+
+    op_deduct0 = min(op_avail, min(budget, round(op_avail * Momentum.eta_mech())))
+    th_deduct = min(th_pos_avail, budget - op_deduct0)
+    op_deduct = min(op_avail, budget - th_deduct)
+
+    heat_deduct0 = min(op_heat_avail, round(op_deduct * heat_frac))
+    rad_deduct = min(op_rad_avail, op_deduct - heat_deduct0)
+    heat_deduct = min(op_heat_avail, op_deduct - rad_deduct)
+    reserved = heat_deduct + rad_deduct + th_deduct
+
+    if reserved == 0 do
+      {requests, ledgers, 0}
+    else
+      {next_reqs, 0, 0} =
+        Enum.reduce(requests, {[], heat_deduct, th_deduct}, fn req, {acc, h_rem, t_rem} ->
+          case req do
+            {:deposit_heat, mj, :release} when h_rem > 0 ->
+              cut = min(mj, h_rem)
+              rem_mj = mj - cut
+              acc = if rem_mj > 0, do: [{:deposit_heat, rem_mj, :release} | acc], else: acc
+              {acc, h_rem - cut, t_rem}
+
+            {:release_thermal, mj, port} when mj > 0 and t_rem > 0 ->
+              cut = min(mj, t_rem)
+              rem_mj = mj - cut
+              acc = if rem_mj > 0, do: [{:release_thermal, rem_mj, port} | acc], else: acc
+              {acc, h_rem, t_rem - cut}
+
+            other ->
+              {[other | acc], h_rem, t_rem}
+          end
+        end)
+
+      {next_ledgers, 0, 0, 0} =
+        Enum.reduce(ledgers, {[], heat_deduct, rad_deduct, th_deduct}, fn l, {acc, h_rem, r_rem, t_rem} ->
+          out = l.out
+          h_cut = min(Map.get(out, :release_heat_mj, 0), h_rem)
+          r_cut = min(Map.get(out, :release_radiation_mj, 0), r_rem)
+          t_cut = min(max(0, Map.get(out, :release_thermal_mj, 0)), t_rem)
+          cut_total = h_cut + r_cut + t_cut
+
+          out =
+            if cut_total > 0 do
+              out
+              |> Map.update!(:release_heat_mj, &(&1 - h_cut))
+              |> Map.update!(:release_radiation_mj, &(&1 - r_cut))
+              |> Map.update!(:release_thermal_mj, &(&1 - t_cut))
+              |> Map.update(:structure_mech_work_mj, cut_total, &(&1 + cut_total))
+            else
+              out
+            end
+
+          {[%{l | out: out} | acc], h_rem - h_cut, r_rem - r_cut, t_rem - t_cut}
+        end)
+
+      {Enum.reverse(next_reqs), Enum.reverse(next_ledgers), reserved}
+    end
+  end
+
+  defp deduct_mech_from_termination(requests, ledgers, _budget, _heat_frac),
+    do: {requests, ledgers, 0}
+
+  defp release(state, _id, _position, _released_mj, %{anchor_type: @body_anchor}, _temperature_k, opts) do
+    if Keyword.get(opts, :defer_e3, false), do: {state, %{}, fn -> :ok end}, else: {state, %{}}
+  end
+
+  defp release(state, id, position, released_mj, body, temperature_k, opts) do
     event = %{
       id: id,
       position: position,
@@ -3646,31 +4722,72 @@ defmodule VoxelRegion.World.Structures do
         do: Map.delete(thermal, :structure_releases),
         else: Map.update(thermal, :structure_releases, [event], &(&1 ++ [event]))
 
-    t0_us = MmoContracts.ServerTime.server_us(state.server_clock)
-    bursts = Bursts.structure_release(id, position, released_mj, temperature_k, t0_us)
+    now_us = Keyword.get(opts, :now_us) || MmoContracts.ServerTime.server_us(state.server_clock)
+    bursts = Bursts.structure_release(id, position, released_mj, temperature_k, now_us)
     log_burst(id, body, released_mj, bursts)
-    dispatch_burst_shockwave(state, id, body, bursts)
-    {%{state | thermal: thermal}, bursts}
+    mech_budget_mj = Keyword.get(opts, :mech_budget_mj, 0)
+    next_state = %{state | thermal: thermal}
+    backend = Map.get(next_state, :projectile_backend)
+
+    e3_job =
+      if bursts != %{} and mech_budget_mj > 0 and backend_exported?(backend, :burst_candidates, 0) do
+        %{{:structure, ^id} => burst} = bursts
+        # D2-A (#12)：保留存活护盾原始半尺寸与旋转姿态，按爆心到 OBB 最短距离筛选，避免漏盾角或旋转空角误挡。
+        obstacles = shield_obstacles_near(next_state, id, burst.center, burst.radius_m, now_us)
+        fn -> dispatch_burst_shockwave(backend, id, body, burst, mech_budget_mj, obstacles) end
+      else
+        fn -> :ok end
+      end
+
+    if Keyword.get(opts, :defer_e3, false) do
+      {next_state, bursts, e3_job}
+    else
+      e3_job.()
+      {next_state, bursts}
+    end
   end
 
-  # 动量切片 3（E3 能量预算法）：结构爆发达到门槛时，异步经 backend 采集存活角色上下文，回到 World 做权威体素遮挡与立体角分账。
-  defp dispatch_burst_shockwave(state, id, body, bursts) when bursts != %{} do
-    backend = Map.get(state, :projectile_backend)
+  defp shield_obstacles_near(state, exclude_id, center, radius_m, now_us) do
+    r2 = radius_m * radius_m
 
-    if backend != nil and function_exported?(backend, :burst_candidates, 0) do
-      %{{:structure, ^id} => burst} = bursts
-      world_pid = self()
+    Enum.reduce(all(state), [], fn {tid, %{structure: s, body: body} = entry}, acc ->
+      if tid != exclude_id and body.flight == nil and not Map.has_key?(entry, :delivery) and
+           Structure.contact_enabled?(s) do
+        pos = position(entry, now_us)
+        rot = entry_rotation(s, now_us)
 
-      Task.start(fn ->
-        candidates = backend.burst_candidates()
-        send(world_pid, {:burst_shockwave_candidates, id, burst, body.caster, body.combat_scope, candidates})
-      end)
-    end
+        if Semblance.point_obb_distance_sq(center, pos, body.half, rot) <= r2 do
+          [%{center: pos, half: body.half, rot: rot} | acc]
+        else
+          acc
+        end
+      else
+        acc
+      end
+    end)
+  end
+
+  defp entry_rotation(%Structure{hinge: %{motion_kind: :revolute} = h} = s, now_us),
+    do: {h.axis_vec, Structure.hinge_angle_cdeg(s, now_us) * :math.pi() / 18_000.0}
+
+  defp entry_rotation(_s, _now_us), do: nil
+
+  # 动量切片 3（E3 能量预算法）：异步采集存活角色上下文，回到 World 做权威体素与护盾遮挡分账。
+  defp dispatch_burst_shockwave(backend, id, body, burst, mech_budget_mj, shield_obstacles) do
+    world_pid = self()
+
+    Task.start(fn ->
+      candidates = backend.burst_candidates()
+
+      send(
+        world_pid,
+        {:burst_shockwave_candidates, id, burst, body.caster, body.combat_scope, mech_budget_mj,
+         shield_obstacles, candidates}
+      )
+    end)
 
     :ok
   end
-
-  defp dispatch_burst_shockwave(_state, _id, _body, _bursts), do: :ok
 
   # 可观测面（AGENTS §3）：每次终止一行；爆发时带全部线上字段，未到门槛时带门槛，便于直接对照 `voxel_structure_end`。
   defp log_burst(id, body, released_mj, bursts) when bursts == %{},
@@ -3714,14 +4831,20 @@ defmodule VoxelRegion.World.Structures do
 
   defp summarize_contact_loads(by_cid, s) do
     dt_s = Structure.tick_ms() / 1000.0
+    contact_enabled? = Structure.contact_enabled?(s)
 
-    {total_impulse_ns, total_hits, max_approach, support_force_n, total_work_mj} =
-      Enum.reduce(by_cid, {0.0, 0, 0.0, 0.0, 0}, fn {_cid, l}, {imp, hits, app, sup, work} ->
+    {total_impulse_ns, total_hits, support_force_n, impact_load_mj, total_work_mj} =
+      Enum.reduce(by_cid, {0.0, 0, 0.0, 0, 0}, fn {_cid, l}, {imp, hits, sup, impact, work} ->
+        cid_impact_mj =
+          if contact_enabled? and l.impulse_ns > 0.0 and l.max_approach_mps >= 1.5,
+            do: round(0.5 * l.impulse_ns * l.max_approach_mps * 1000),
+            else: 0
+
         {
           imp + l.impulse_ns,
           hits + l.hit_count,
-          max(app, l.max_approach_mps),
           sup + min(l.support_ticks / 30.0, 1.0) * l.weight_n,
+          impact + cid_impact_mj,
           work + Map.get(l, :work_mj, 0)
         }
       end)
@@ -3729,11 +4852,6 @@ defmodule VoxelRegion.World.Structures do
     raw_n = total_impulse_ns / dt_s + support_force_n
     pressure_n = raw_n |> max(0.0) |> min(65_535.0) |> round()
     mech_hit? = total_impulse_ns > 0.0 or total_hits > 0
-
-    impact_load_mj =
-      if total_impulse_ns > 0.0 and max_approach >= 1.5 and Structure.contact_enabled?(s),
-        do: round(0.5 * total_impulse_ns * max_approach * 1000),
-        else: 0
 
     {pressure_n, mech_hit?, impact_load_mj, total_work_mj}
   end

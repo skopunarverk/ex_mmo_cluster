@@ -3158,7 +3158,11 @@ defmodule VoxelRegion.World do
     {:noreply, next}
   end
 
-  defp info({:burst_shockwave_candidates, id, burst, caster_cid, _scope, candidates}, state) do
+  defp info(
+         {:burst_shockwave_candidates, id, burst, caster_cid, _scope, mech_budget_mj,
+          shield_obstacles, candidates},
+         state
+       ) do
     backend = state.projectile_backend
 
     eligible =
@@ -3167,36 +3171,49 @@ defmodule VoxelRegion.World do
           MmoContracts.Harm.permitted?(target.scope, burst.center, target.position)
       end)
 
+    occluded_fn = fn origin, dir, dist, st ->
+      if shield_occluded?(origin, dir, dist, shield_obstacles) do
+        {true, st}
+      else
+        Tools.body_occluded?(st, origin, dir, dist)
+      end
+    end
+
     {plan, state} =
       VoxelRegion.Magic.Momentum.burst_targets(
         burst.center,
         burst.radius_m,
         burst.energy_mj,
         eligible,
-        fn origin, dir, dist, st -> Tools.body_occluded?(st, origin, dir, dist) end,
-        state
+        occluded_fn,
+        state,
+        mech_budget_mj: mech_budget_mj
       )
 
     Logger.info(
       "voxel_burst_shockwave sid=#{inspect(id)} cid=#{caster_cid} center=#{inspect(burst.center)} " <>
         "radius_m=#{Float.round(burst.radius_m, 3)} energy_mj=#{burst.energy_mj} " <>
         "mech_budget_mj=#{plan.mech_budget_mj} delivered_mj=#{plan.delivered_mj} " <>
-        "fallback_mj=#{plan.fallback_mj} targets=#{length(plan.deliveries)}"
+        "fallback_mj=#{plan.fallback_mj} targets=#{length(plan.deliveries)} shields=#{length(shield_obstacles)}"
     )
 
+    # 未分配给任何目标的预留机械份额立即退回灵炁辐射账并随热账提交落盘，避免冷重启丢退款；
+    # 已交付分项仅在目标真实接纳回执到达时记账，避免拒绝后与 fallback 重复统计。
     state =
-      if state.thermal do
+      if state.thermal != nil and plan.fallback_mj > 0 do
         thermal =
           state.thermal
-          |> Thermal.ledger(:burst_mech_delivered_j, plan.delivered_mj / 1000)
+          |> refund_burst_mech_to_radiation(plan.fallback_mj)
           |> Thermal.ledger(:burst_mech_fallback_j, plan.fallback_mj / 1000)
 
-        %{state | thermal: thermal}
+        HeatCommit.thermal_commit(%{state | thermal: thermal}, [], %{})
       else
         state
       end
 
-    if backend != nil and function_exported?(backend, :deliver, 1) do
+    if VoxelRegion.World.Structures.backend_exported?(backend, :deliver, 1) do
+      world_pid = self()
+
       for d <- plan.deliveries do
         hit = %{
           key: {:burst_shockwave, state.cv, id, d.target.id},
@@ -3209,9 +3226,37 @@ defmodule VoxelRegion.World do
           position: burst.center
         }
 
-        Task.start(fn -> backend.deliver(hit) end)
+        Task.start(fn ->
+          res = backend.deliver(hit)
+          send(world_pid, {:burst_shockwave_result, id, d.target.id, d.energy_mj, res})
+        end)
       end
     end
+
+    {:noreply, state}
+  end
+
+  defp info({:burst_shockwave_result, _id, _target_id, energy_mj, result}, state) do
+    accepted? = match?({:ok, receipt} when is_map(receipt), result)
+    # 显式拒绝（非 map 回执且非瞬态 retry）把对应预留机械能退回环境辐射账并落盘；瞬态 retry 不退款。
+    refund? = not accepted? and result != {:retry, :target_unavailable}
+
+    state =
+      cond do
+        accepted? and energy_mj > 0 and state.thermal != nil ->
+          %{state | thermal: Thermal.ledger(state.thermal, :burst_mech_delivered_j, energy_mj / 1000)}
+
+        refund? and energy_mj > 0 and state.thermal != nil ->
+          thermal =
+            state.thermal
+            |> refund_burst_mech_to_radiation(energy_mj)
+            |> Thermal.ledger(:burst_mech_fallback_j, energy_mj / 1000)
+
+          HeatCommit.thermal_commit(%{state | thermal: thermal}, [], %{})
+
+        true ->
+          state
+      end
 
     {:noreply, state}
   end
@@ -3484,6 +3529,25 @@ defmodule VoxelRegion.World do
   defp info({:retry_death_drop, input}, state), do: {:noreply, replay(input, state, 1)}
 
   defp info(_msg, state), do: {:noreply, state}
+
+  defp refund_burst_mech_to_radiation(thermal, 0), do: thermal
+
+  defp refund_burst_mech_to_radiation(thermal, mj) when mj > 0 do
+    thermal
+    |> Map.update(:structure_mech_work_mj, -mj, &(&1 - mj))
+    |> Map.update(:anima_radiated_mj, mj, &(&1 + mj))
+  end
+
+  defp shield_occluded?(_origin, _dir, _dist, []), do: false
+
+  defp shield_occluded?({ox, oy, oz} = origin, {dx, dy, dz}, dist, obstacles) do
+    dest = {ox + dx * dist, oy + dy * dist, oz + dz * dist}
+
+    Enum.any?(obstacles, fn %{center: c, half: h} = obs ->
+      VoxelRegion.Magic.Semblance.segment_obb_interval(origin, dest, c, h, Map.get(obs, :rot)) !=
+        nil
+    end)
+  end
 
   defp track_caster_monitor(monitors, _cid, nil), do: monitors
 

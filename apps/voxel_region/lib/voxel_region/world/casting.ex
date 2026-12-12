@@ -925,30 +925,40 @@ defmodule VoxelRegion.World.Casting do
 
   # 〈改〉建成（P2-B `act.adjust`）：对施法域内自有结构执行远程调参、主动终止或重建泄放口；
   # 构型损耗与调整耗散合计扣施法者余额并计入脚下排热（`cast_waste_j`），目标结构不扣自身 E_op。
-  defp settle_adjust(state, pending, checked, quote, funding) do
+  defp settle_adjust(before, pending, checked, quote, funding) do
     %{actor: actor, program: %Program{action: action}} = pending
     sid = checked.effect.target_structure_id
 
-    case Structures.apply_caster_adjust(state, sid, actor.cid, action, state.magic) do
+    case Structures.apply_caster_adjust(before, sid, actor.cid, action, before.magic,
+           defer_e3: true
+         ) do
       {:error, reason} ->
-        settle_rejected(state, pending, :release, reason, checked.effect)
+        settle_rejected(before, pending, :release, reason, checked.effect)
 
-      {:ok, state, extra} ->
+      {:ok, adjusted, extra, e3_job} ->
         thermal =
-          %{state.thermal | active: true}
+          %{adjusted.thermal | active: true}
           |> cast_waste(checked.foot, quote.total_mj / 1000)
 
-        commit_settlement(state, pending, checked, quote, %{
-          thermal: thermal,
-          rows: [],
-          balance_mj: funding.balance_mj,
-          left_mj: funding.balance_mj - quote.total_mj,
-          spent_mj: quote.total_mj,
-          outcome: nil,
-          record: %{live: 0, outcome: 0, fail_step: 0},
-          extra: extra,
-          log: "outcome=adjusted sid=#{inspect(sid)} op=#{action.params["target_op"]}"
-        })
+        # 保留改前原始 `before` 供日志与规范扇出比对，且仅在事务落盘成功后才派发 E3 冲击波。
+        case commit_settlement(before, pending, checked, quote, %{
+               thermal: thermal,
+               rows: [],
+               balance_mj: funding.balance_mj,
+               left_mj: funding.balance_mj - quote.total_mj,
+               spent_mj: quote.total_mj,
+               outcome: nil,
+               record: %{live: 0, outcome: 0, fail_step: 0},
+               extra: extra,
+               log: "outcome=adjusted sid=#{inspect(sid)} op=#{action.params["target_op"]}"
+             }) do
+          {{:ok, _}, _settled} = ok ->
+            e3_job.()
+            ok
+
+          other ->
+            other
+        end
     end
   end
 
@@ -1004,22 +1014,39 @@ defmodule VoxelRegion.World.Casting do
                 "predicted_flight_s=#{body.flight_s} predicted_rest=#{inspect(body.rest)}"
             )
 
-        {reply, settled} =
-          commit_settlement(state, pending, checked, quote, %{
-            thermal: thermal,
-            rows: [],
-            balance_mj: funding.balance_mj,
-            left_mj: funding.balance_mj - quote.total_mj,
-            spent_mj: quote.total_mj,
-            outcome: nil,
-            record: %{live: 0, outcome: 0, fail_step: 0},
-            extra: %{structures: %{s.id => Structures.record(body, entry.wire, 1)}},
-            log: "outcome=built sid=#{inspect(s.id)} created_mj=#{created_mj} waste_mj=#{waste_mj}"
-          })
+        case commit_settlement(state, pending, checked, quote, %{
+               thermal: thermal,
+               rows: [],
+               balance_mj: funding.balance_mj,
+               left_mj: funding.balance_mj - quote.total_mj,
+               spent_mj: quote.total_mj,
+               outcome: nil,
+               record: %{live: 0, outcome: 0, fail_step: 0},
+               extra: %{structures: %{s.id => Structures.record(body, entry.wire, 1)}},
+               log: "outcome=built sid=#{inspect(s.id)} created_mj=#{created_mj} waste_mj=#{waste_mj}"
+             }) do
+          {{:ok, _} = reply, settled} ->
+            # 动量切片 3（设计 §8.3）：仅在事务提交成功后向施法者交付反冲 J_recoil = -m_p·v_0。
+            dispatch_throw_recoil(settled, seq, actor, body)
 
-        # 动量切片 3（设计 §8.3）：发射有质量结构时异步向施法者交付反冲 J_recoil = -m_p·v_0（不阻塞 World 提交）。
-        dispatch_throw_recoil(settled, seq, actor, body)
-        {reply, settled}
+            # 贴墙零时有初速发射：提交出生记录后立即走统一接触结算出口，避免绕过首碰伤害与接触规则。
+            settled =
+              if body.velocity != {0.0, 0.0, 0.0} and body.flight == nil and launch.contact != nil do
+                VoxelRegion.World.Projectiles.settle_zero_flight(
+                  settled,
+                  s.id,
+                  launch.contact.target,
+                  actor
+                )
+              else
+                settled
+              end
+
+            {reply, settled}
+
+          other ->
+            other
+        end
 
       {:error, reason, state} ->
         settle_rejected(state, pending, :release, reason, checked.effect)
@@ -1030,7 +1057,7 @@ defmodule VoxelRegion.World.Casting do
     backend = Map.get(state, :projectile_backend)
 
     with j when j != nil <- Momentum.throw_recoil(body.mass_g, body.velocity),
-         true <- backend != nil and function_exported?(backend, :deliver, 1) do
+         true <- Structures.backend_exported?(backend, :deliver, 1) do
       hit = %{
         key: {:throw_recoil, state.cv, seq},
         actor: %{cid: cid, position: Map.get(actor, :position, body.origin), identity: identity},
