@@ -156,7 +156,7 @@ defmodule MmoContracts.Voxel.SolidOp do
 end
 
 defmodule MmoContracts.Voxel.CanonicalSnapshot do
-  @moduledoc "M1 CanonicalSnapshot 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。"
+  @moduledoc "M1 CanonicalSnapshot 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。`solid_casters` 为服务端内部 `{seq, n} => caster_cid` 归因映射，不下发客户端。"
   @enforce_keys [
     :content_version,
     :transaction_seq,
@@ -165,13 +165,13 @@ defmodule MmoContracts.Voxel.CanonicalSnapshot do
     :regions,
     :chunks
   ]
-  defstruct @enforce_keys ++ [solids: []]
+  defstruct @enforce_keys ++ [solids: [], solid_casters: %{}]
 end
 
 defmodule MmoContracts.Voxel.CanonicalDelta do
-  @moduledoc "M1 CanonicalDelta 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。"
+  @moduledoc "M1 CanonicalDelta 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。`solid_casters` 为服务端内部 `{seq, n} => caster_cid` 归因映射，不下发客户端。"
   @enforce_keys [:transaction_seq, :transaction, :chunks]
-  defstruct @enforce_keys ++ [solid_ops: []]
+  defstruct @enforce_keys ++ [solid_ops: [], solid_casters: %{}]
 end
 
 defmodule MmoContracts.Voxel.CollisionApplied do

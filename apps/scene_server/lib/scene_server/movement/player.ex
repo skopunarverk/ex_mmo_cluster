@@ -1911,20 +1911,45 @@ defmodule SceneServer.Movement.Player do
     end)
   end
 
-  defp settle_due_impulses(state, [], _tick, _v_before, _v_after, _impulse_dk), do: state
+  defp settle_due_impulses(
+         state,
+         [],
+         _tick,
+         _v_before,
+         _v_after,
+         _impulse_dk,
+         _effective_pusher_slot
+       ),
+       do: state
 
-  defp settle_due_impulses(state, due_impulses, tick, v_before, v_after, impulse_dk) do
-    Enum.reduce(due_impulses, state, fn item, acc ->
+  defp settle_due_impulses(
+         state,
+         due_impulses,
+         tick,
+         v_before,
+         v_after,
+         impulse_dk,
+         effective_pusher_slot
+       ) do
+    batch_size = length(due_impulses)
+
+    due_impulses
+    |> Enum.with_index(1)
+    |> Enum.reduce(state, fn {item, slot}, acc ->
       effect = item.effect
       {receipt, next} = apply_effect(acc, effect)
+      effective_pusher? = slot == effective_pusher_slot
 
+      # 多冲量同拍时 impulse_dk 为整步净动能变化，不得逐笔复制到 delta_k_j 冒充单笔增量；单笔时保持原字段兼容。
       receipt =
         if is_map(receipt) do
           Map.merge(receipt, %{
             apply_tick: tick,
             impulse_seq: item.impulse_seq,
             impulse_ns: item.impulse_ns,
-            delta_k_j: impulse_dk
+            delta_k_j: if(batch_size == 1, do: impulse_dk, else: nil),
+            step_delta_k_j: impulse_dk,
+            step_impulse_count: batch_size
           })
         else
           receipt
@@ -1950,23 +1975,27 @@ defmodule SceneServer.Movement.Player do
 
       next = publish_effect(next, effect, receipt)
 
-      # F2：外源强推记录单槽推落归因标签（非本人、真实角色 cid > 0、source_kind 0/1/2；世界源 cid=0 不虚构玩家归因）。
+      # F2：仅当内核判定本槽位为当拍主导有效外源推力（未被抓地/翻越完全吸收，且为非本人真实角色 cid > 0）时写推落归因。
       next =
-        case effect do
-          %{actor: %{cid: cid, identity: actor_identity}}
-          when is_integer(cid) and cid > 0 and cid != next.id and item.source_kind in [0, 1, 2] ->
-            %{
-              next
-              | push_attribution: %{
-                  actor_cid: cid,
-                  actor_identity: actor_identity,
-                  expires_tick: tick + @push_attribution_ttl_ticks,
-                  grounded_since_tick: nil
-                }
-            }
+        if effective_pusher? do
+          case effect do
+            %{actor: %{cid: cid, identity: actor_identity}}
+            when is_integer(cid) and cid > 0 and cid != next.id and item.source_kind in [0, 1, 2] ->
+              %{
+                next
+                | push_attribution: %{
+                    actor_cid: cid,
+                    actor_identity: actor_identity,
+                    expires_tick: tick + @push_attribution_ttl_ticks,
+                    grounded_since_tick: nil
+                  }
+              }
 
-          _ ->
-            next
+            _ ->
+              next
+          end
+        else
+          next
         end
 
       character_event(next, next, :movement_impulse, %{
@@ -1977,13 +2006,38 @@ defmodule SceneServer.Movement.Player do
         impulse_ns: Tuple.to_list(item.impulse_ns),
         v_before: Tuple.to_list(v_before),
         v_after: Tuple.to_list(v_after),
-        delta_k_j: impulse_dk,
+        delta_k_j: if(batch_size == 1, do: impulse_dk, else: nil),
+        step_delta_k_j: impulse_dk,
+        step_impulse_count: batch_size,
+        effective_pusher: effective_pusher?,
         disposition: :applied
       })
 
       if item.reply_to, do: GenServer.reply(item.reply_to, {:ok, receipt})
       next
     end)
+  end
+
+  # K3：直接消费共享核在主动推挡求解点产出的主导运动学推飞结构 `{seq, n}`（仅在主动推挡达到 F2 失控门槛时非零，
+  # 平台被动随行绝不触发），沿用同 R 的 `solid_casters` 解析真实非本人施法者写入服务端 F2 推落归因。
+  defp attribute_kinematic_push(state, _tick, _revision, {0, _}), do: state
+
+  defp attribute_kinematic_push(state, tick, revision, {seq, n}) do
+    case CollisionUpdates.solid_casters_at(state.updates, revision) |> Map.get({seq, n}) do
+      cid when is_integer(cid) and cid > 0 and cid != state.id ->
+        %{
+          state
+          | push_attribution: %{
+              actor_cid: cid,
+              actor_identity: nil,
+              expires_tick: tick + @push_attribution_ttl_ticks,
+              grounded_since_tick: nil
+            }
+        }
+
+      _ ->
+        state
+    end
   end
 
   defp update_push_attribution(%{push_attribution: nil} = state, _tick, _prev, _flags, _walk),
@@ -3028,12 +3082,21 @@ defmodule SceneServer.Movement.Player do
             lag_ticks: state.tick - tick
           })
 
-          # 1b：仅在角色首次跨入新碰撞版本（revision != prev_revision）时执行共享核纯几何有界恢复；
+          step_time_us = Clock.step_time_us(state, tick)
+
+          # 1b/K1：仅在角色首次跨入新碰撞版本（revision != prev_revision）时执行共享核纯几何有界恢复
+          # （一并检查当前步 t0 时刻的运动学结构，仅静态无解才锁 Embedded）；
           # 普通无几何变更帧（!prev_embedded 且 revision == prev_revision）零额外 overlap 查询，逐位保持原固定步。
           {recovery_status, pre_step_pod, recovery_checked?, recovered?} =
             if revision != prev_revision do
               {status, recovered_pod} =
-                state.updates.native.recover_geometry(world, profile, pod(state.state), travel)
+                state.updates.native.recover_geometry(
+                  world,
+                  profile,
+                  pod(state.state),
+                  travel,
+                  step_time_us
+                )
 
               if status == :recovered do
                 {new_pos, _v, new_grounded, _, _, _, _} = recovered_pod
@@ -3062,11 +3125,9 @@ defmodule SceneServer.Movement.Player do
               # 显式 Embedded：冻结普通步进并清零速度，消灭假重力与撞击累积；保留输入 ACK、yaw 更新与碰撞推进。
               frozen = {state.state.position, {0.0, 0.0, 0.0}, 0, 0, 0, 0, {0.0, 0.0, 0.0}}
 
-              {0, frozen, [], {{0.0, 0.0, 0.0}, 0.0, 0.0, 0.0, 0, 0, 0, 0.0, 0.0, 0}, frozen,
-               true}
+              {0, frozen, [],
+               {{0.0, 0.0, 0.0}, 0.0, 0.0, 0.0, 0, 0, 0, 0.0, 0.0, 0, [], 0, {0, 0}}, frozen, true}
             else
-              step_time_us = Clock.step_time_us(state, tick)
-
               {step_us, [{_, step_result, step_contacts, step_energy}]} =
                 :timer.tc(fn ->
                   state.updates.native.step_characters(world, profile, [
@@ -3093,7 +3154,8 @@ defmodule SceneServer.Movement.Player do
           next = from_pod(constrained, yaw)
 
           {_v_pre, impulse_dk, _fric_j, _cap_j, _dropped, _support_seq, _support_n,
-           _support_work_j, water_immersion, foot_surface_class} = energy
+           _support_work_j, water_immersion, foot_surface_class, _structure_works,
+           effective_pusher_slot, kinematic_pusher} = energy
 
           state = %{
             state
@@ -3116,14 +3178,24 @@ defmodule SceneServer.Movement.Player do
           }
 
           state = maybe_notify_embedded(state, prev_embedded, :step)
+          walk_speed = elem(profile, 2) * movement_factor
 
           state =
-            settle_due_impulses(state, due_impulses, tick, v_before, next.velocity, impulse_dk)
+            settle_due_impulses(
+              state,
+              due_impulses,
+              tick,
+              v_before,
+              next.velocity,
+              impulse_dk,
+              effective_pusher_slot
+            )
 
           # 运行域保护（constrain_travel 拦截越界）不具备物理耗散含义，绝不产生撞伤或接触日志（设计 §6）。
           state =
             if constrained == result do
               state
+              |> attribute_kinematic_push(tick, revision, kinematic_pusher)
               |> apply_movement_contacts(tick, revision, action_flags, result, contacts, energy)
               |> accumulate_structure_loads(tick, contacts, energy)
             else
@@ -3136,7 +3208,7 @@ defmodule SceneServer.Movement.Player do
               tick,
               prev_grounded,
               action_flags,
-              elem(profile, 2) * movement_factor
+              walk_speed
             )
 
           state
@@ -3151,7 +3223,8 @@ defmodule SceneServer.Movement.Player do
   # Body.mechanical_wound/1 产伤；受伤或蓄势缓冲收势当拍立即发布 SpeedScale（I5、I4），不等 1 Hz body_tick。
   defp apply_movement_contacts(state, tick, revision, action_flags, result, contacts, energy) do
     {v_pre, _impulse_dk, _fric_j, safety_cap_removed_j, _dropped, _support_seq, _support_n,
-     _support_work_j, water_immersion, _foot_surface_class} = energy
+     _support_work_j, water_immersion, _foot_surface_class, _structure_works,
+     _effective_pusher_slot, _kinematic_pusher} = energy
 
     {_pos, v_post, _grounded, _, _, _, _} = result
     pt = state.config.profile_tuple
@@ -3314,10 +3387,9 @@ defmodule SceneServer.Movement.Player do
   # 动量切片 3c/4b（C4/C5）：从固定步接触、支撑与运动学正机械功事实聚合结构接触载荷；
   # 存在新鲜法向冲量或距上次汇报满 @structure_load_flush_interval_ticks（15 拍 / ~250 ms）即单向刷新到 World。
   defp accumulate_structure_loads(state, tick, contacts, energy) do
-    {_v_pre, _impulse_dk, _fric_j, _cap_j, _dropped, support_seq, support_n, support_work_j,
-     _water_immersion, _foot_surface_class} = energy
-
-    work_mj = round(max(0.0, support_work_j * 1.0) * 1000.0)
+    {_v_pre, _impulse_dk, _fric_j, _cap_j, _dropped, support_seq, support_n, _support_work_j,
+     _water_immersion, _foot_surface_class, structure_works, _effective_pusher_slot,
+     _kinematic_pusher} = energy
 
     default_entry = %{
       impulse_ns: 0.0,
@@ -3327,11 +3399,11 @@ defmodule SceneServer.Movement.Player do
       work_mj: 0
     }
 
-    {loads, fresh_impact?, best_contact} =
-      Enum.reduce(contacts, {state.pending_structure_loads, false, nil}, fn
+    {loads, fresh_impact?} =
+      Enum.reduce(contacts, {state.pending_structure_loads, false}, fn
         {_p, _n, _ly, approach_mps, _t, impulse_n_ns, _dj, _kind, _walkable, _surface_class, seq,
          n},
-        {acc, hit?, best}
+        {acc, hit?}
         when seq > 0 ->
           key = {seq, n}
           imp = max(impulse_n_ns * 1.0, 0.0)
@@ -3346,14 +3418,7 @@ defmodule SceneServer.Movement.Player do
               hit_count: entry.hit_count + if(imp > 0.0, do: 1, else: 0)
           }
 
-          best =
-            case best do
-              nil -> {key, imp}
-              {_prev_key, prev_imp} when imp > prev_imp -> {key, imp}
-              _ -> best
-            end
-
-          {Map.put(acc, key, updated), hit? or imp > 0.0, best}
+          {Map.put(acc, key, updated), hit? or imp > 0.0}
 
         _, acc ->
           acc
@@ -3368,21 +3433,17 @@ defmodule SceneServer.Movement.Player do
         loads
       end
 
-    work_target =
-      cond do
-        work_mj <= 0 -> nil
-        support_seq > 0 -> {support_seq, support_n}
-        best_contact != nil -> elem(best_contact, 0)
-        true -> nil
-      end
-
+    # K3：直接按共享核输出的按结构机械功逐条归属，不再靠单标量猜 support/best_contact。
     loads =
-      if work_target != nil do
-        entry = Map.get(loads, work_target, default_entry)
-        Map.put(loads, work_target, %{entry | work_mj: entry.work_mj + work_mj})
-      else
-        loads
-      end
+      Enum.reduce(structure_works, loads, fn
+        {seq, n, work_j}, acc when seq > 0 and work_j > 0.0 ->
+          key = {seq, n}
+          entry = Map.get(acc, key, default_entry)
+          Map.put(acc, key, %{entry | work_mj: entry.work_mj + round(work_j * 1000.0)})
+
+        _, acc ->
+          acc
+      end)
 
     state = %{state | pending_structure_loads: loads}
 

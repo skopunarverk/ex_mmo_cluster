@@ -843,6 +843,28 @@ defmodule VoxelRegion.World.Structures do
   @doc "兼容别名，指向 `contact_solids_map/1`。"
   def stationary_contact_solids_map(state_or_structures), do: contact_solids_map(state_or_structures)
 
+  @doc "按给定的结构碰撞体或 `:set` 操作列表提取服务端内部施法者映射 `%{{seq, n} => caster_cid}`（仅含 `caster > 0`）。"
+  def contact_solid_casters(%{thermal: nil}, _items), do: %{}
+
+  def contact_solid_casters(%{thermal: thermal}, items),
+    do: contact_solid_casters(Map.get(thermal, :structures, %{}), items)
+
+  def contact_solid_casters(structures, items) when is_map(structures) and is_list(items) do
+    Enum.reduce(items, %{}, fn
+      %{op: :remove}, acc ->
+        acc
+
+      %{seq: seq, n: n}, acc ->
+        case Map.get(structures, {seq, n}) do
+          %{body: %{caster: cid}} when is_integer(cid) and cid > 0 -> Map.put(acc, {seq, n}, cid)
+          _ -> acc
+        end
+
+      _, acc ->
+        acc
+    end)
+  end
+
   defp build_solid_collider(seq, n, %Structure{hinge: nil}, %{rest: {cx, cy, cz}, half: {hx, hy, hz}}) do
     %SolidCollider{
       seq: seq,

@@ -54,6 +54,7 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
     defdelegate constrain_travel(previous, next, bounds), to: P1
     defdelegate find_spawn(world, profile, probe, min_y), to: P1
     defdelegate recover_geometry(world, profile, state, bounds), to: P1
+    defdelegate recover_geometry(world, profile, state, bounds, step_time_us), to: P1
 
     def set_chunks(world, operations) do
       observer = Application.fetch_env!(:scene_server, :e1_observer)

@@ -77,7 +77,8 @@ defmodule VoxelRegion.World.Observation do
           l0_max_exclusive: l0_max,
           regions: regions,
           chunks: [],
-          solids: solids
+          solids: solids,
+          solid_casters: Structures.contact_solid_casters(state, solids)
         }
         |> Map.merge(properties)
         |> Map.put(:food_receipts, state.food_receipts)
@@ -746,11 +747,14 @@ defmodule VoxelRegion.World.Observation do
           box_max: Tuple.to_list(hi),
           source: Enum.map(falls.transfers, fn {{x,y,z},units} -> [x,y,z,units] end)}))
       end
+      projected_solid_ops = project_solid_ops(all_solid_ops, prev_solids, box)
+
       delta = %CanonicalDelta{
         transaction_seq: state.seq,
         transaction: VoxelRegion.PropertyObservation.project(transaction, box),
         chunks: Enum.filter(chunks, &CollisionSource.in_box?(&1.coord, box)),
-        solid_ops: project_solid_ops(all_solid_ops, prev_solids, box)
+        solid_ops: projected_solid_ops,
+        solid_casters: Structures.contact_solid_casters(state, projected_solid_ops)
       }
 
       send(Map.fetch!(state.canonical_feeds, pid), {:canonical_delta, delta})
@@ -794,11 +798,14 @@ defmodule VoxelRegion.World.Observation do
     Enum.each(state.replica_subs, fn {pid, box} ->
       wanted = MapSet.new(CollisionSource.regions(box))
 
+      projected_solid_ops = project_solid_ops(all_solid_ops, prev_solids, box)
+
       delta = %CanonicalDelta{
         transaction_seq: state.seq,
         transaction: VoxelRegion.PropertyObservation.project(transaction, box),
         chunks: Enum.filter(chunks, &CollisionSource.in_box?(&1.coord, box)),
-        solid_ops: project_solid_ops(all_solid_ops, prev_solids, box)
+        solid_ops: projected_solid_ops,
+        solid_casters: Structures.contact_solid_casters(state, projected_solid_ops)
       }
 
       send(

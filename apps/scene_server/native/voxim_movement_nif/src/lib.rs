@@ -2,7 +2,7 @@
 use rustler::{Atom, Binary, Encoder, Env, Error, NifResult, ResourceArc, Term};
 use voxim_movement::{
     movement::{
-        ContactFact, ImpulseInput, Input, Profile, RecoveryStatus, State, StepOutput,
+        ContactFact, ImpulseInput, Input, Profile, RecoveryStatus, ServerStepOutput, State,
         MANTLE_MAX_TICKS, MOTION_LINEAR, MOTION_REVOLUTE,
     },
     online::{self, ChunkCoord, KinematicSpec, Vec3, World},
@@ -53,7 +53,7 @@ struct ContactTuple {
     structure_n: u32,
 }
 
-/// 步进能量、脚下支撑结构、运动学结构正机械功、水体淹没与脚下表面分类精确 10-tuple。
+/// 步进能量、脚下支撑结构、运动学结构正机械功、水体淹没、脚下表面分类、无界按结构拆分机械功、有效推飞源槽位与主动运动学推飞结构精确 13-tuple。
 #[derive(rustler::NifTuple)]
 struct EnergyTuple {
     pre_contact_velocity: Triple,
@@ -66,6 +66,9 @@ struct EnergyTuple {
     support_work_j: f64,
     water_immersion: f64,
     foot_surface_class: u8,
+    structure_works: Vec<(u64, u32, f64)>,
+    effective_pusher_slot: u32,
+    kinematic_pusher: (u64, u32),
 }
 
 fn finite(x:f64)->NifResult<f64> { if x.is_finite() {Ok(x)} else {Err(Error::BadArg)} }
@@ -139,11 +142,25 @@ fn contact_tuple(c:ContactFact)->ContactTuple {
         structure_n: c.structure_n,
     }
 }
-fn output_tuple(out:StepOutput)->(StateTuple,Vec<ContactTuple>,EnergyTuple) {
-    let count=(out.contact_count as usize).min(out.contacts.len());
-    let contacts=out.contacts[..count].iter().copied().map(contact_tuple).collect();
-    let energy=EnergyTuple {
-        pre_contact_velocity: (out.pre_contact_velocity[0],out.pre_contact_velocity[1],out.pre_contact_velocity[2]),
+fn output_tuple(res: ServerStepOutput) -> (StateTuple, Vec<ContactTuple>, EnergyTuple) {
+    let out = res.output;
+    let count = (out.contact_count as usize).min(out.contacts.len());
+    let contacts = out.contacts[..count]
+        .iter()
+        .copied()
+        .map(contact_tuple)
+        .collect();
+    let structure_works = res
+        .structure_works
+        .into_iter()
+        .map(|w| (w.structure_seq, w.structure_n, w.work_j))
+        .collect();
+    let energy = EnergyTuple {
+        pre_contact_velocity: (
+            out.pre_contact_velocity[0],
+            out.pre_contact_velocity[1],
+            out.pre_contact_velocity[2],
+        ),
         impulse_delta_k_j: out.impulse_delta_k_j,
         friction_dissipated_j: out.friction_dissipated_j,
         safety_cap_removed_j: out.safety_cap_removed_j,
@@ -153,8 +170,11 @@ fn output_tuple(out:StepOutput)->(StateTuple,Vec<ContactTuple>,EnergyTuple) {
         support_work_j: out.support_work_j,
         water_immersion: out.water_immersion,
         foot_surface_class: out.foot_surface_class,
+        structure_works,
+        effective_pusher_slot: out.effective_pusher_slot,
+        kinematic_pusher: (res.kinematic_pusher_seq, res.kinematic_pusher_n),
     };
-    (tuple(out.state),contacts,energy)
+    (tuple(out.state), contacts, energy)
 }
 fn profile(term:Term)->NifResult<Profile> {
     let fields=rustler::types::tuple::get_tuple(term)?;
@@ -480,7 +500,7 @@ fn step_characters(
     #[cfg(feature = "concurrency-test")]
     concurrency::meet(env);
     Ok(characters.into_iter().map(|(id,s,i,mf,il,impulses,step_time_us)| {
-        let (next,contacts,energy)=output_tuple(world.step(&p,s,i,mf,il,&impulses,step_time_us));
+        let (next,contacts,energy)=output_tuple(world.step_server(&p,s,i,mf,il,&impulses,step_time_us));
         (id,next,contacts,energy)
     }).collect())
 }
@@ -509,18 +529,19 @@ fn find_spawn<'a>(env:Env<'a>,resource:ResourceArc<WorldResource>,p:Term,probe:T
     Ok(if found.found==1 {(atoms::ok(),tuple(found.state)).encode(env)} else {atoms::not_found().encode(env)})
 }
 
-/// 几何变更拍上的纯几何有界恢复；返回 `{:clear | :recovered | :embedded, state}`。
+/// 几何变更拍上的纯几何有界恢复（含当前步 t0 运动学结构）；返回 `{:clear | :recovered | :embedded, state}`。
 #[rustler::nif(schedule = "DirtyCpu")]
 fn recover_geometry(
     resource:ResourceArc<WorldResource>,
     p:Term,
     s:StateTuple,
     travel_bounds:(Triple,Triple),
+    step_time_us:u64,
 )->NifResult<(Atom,StateTuple)> {
     let p=profile(p)?;
     let s=state(s)?;
     let bounds=online::Aabb{min:vector(travel_bounds.0)?,max:vector(travel_bounds.1)?};
-    let res=resource.0.recover_from_geometry_change(&p,s,bounds);
+    let res=resource.0.recover_from_geometry_change(&p,s,bounds,step_time_us);
     let status=match res.status {
         x if x==RecoveryStatus::Clear as u32 => atoms::clear(),
         x if x==RecoveryStatus::Recovered as u32 => atoms::recovered(),

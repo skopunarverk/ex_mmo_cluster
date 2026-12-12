@@ -59,6 +59,7 @@ defmodule VoxelRegion.Replica do
           chunks: Map.new(snapshot.chunks, &{&1.coord, &1}),
           # 动量切片 3c（C4）：静止结构运动学碰撞体视图（仅镜像 World 真值，不自行推断）。
           solids: Map.new(Map.get(snapshot, :solids, []), &{{&1.seq, &1.n}, &1}),
+          solid_casters: Map.get(snapshot, :solid_casters, %{}),
           damage: Map.new(Map.get(snapshot,:property_states,[]),&{VoxelRegion.Damage.key(&1),&1}),
           property_context: Map.get(snapshot, :property_context),
           epochs: Map.get(snapshot, :epochs, %{}),
@@ -149,7 +150,9 @@ defmodule VoxelRegion.Replica do
         l0_max_exclusive: max,
         regions: regions,
         chunks: chunks,
-        solids: solids
+        solids: solids,
+        solid_casters:
+          Map.take(Map.get(state, :solid_casters, %{}), Enum.map(solids, &{&1.seq, &1.n}))
       }
 
       snapshot = Map.merge(snapshot, %{property_states: Enum.map(state.damage,fn {_,t}->%{t | seq: state.seq,request_id: 0} end), property_context: state.property_context, epochs: state.epochs, food_receipts: state.food_receipts, protection: state.protection, structures: state.structures, casts: state.casts}) |> VoxelRegion.PropertyObservation.project(box)
@@ -199,39 +202,55 @@ defmodule VoxelRegion.Replica do
     end)
     prev_solids = state.solids
     solid_ops = Map.get(delta, :solid_ops, [])
+    delta_solid_casters = Map.get(delta, :solid_casters, %{})
 
-    solids =
-      Enum.reduce(solid_ops, prev_solids, fn
-        %SolidOp{op: :remove, seq: seq, n: n}, acc ->
-          Map.delete(acc, {seq, n})
+    {solids, solid_casters} =
+      Enum.reduce(solid_ops, {prev_solids, Map.get(state, :solid_casters, %{})}, fn
+        %SolidOp{op: :remove, seq: seq, n: n}, {acc, casters} ->
+          {Map.delete(acc, {seq, n}), Map.delete(casters, {seq, n})}
 
-        %SolidOp{op: :set} = op, acc ->
-          Map.put(acc, {op.seq, op.n}, %SolidCollider{
-            seq: op.seq,
-            n: op.n,
-            center_m: op.center_m,
-            half_m: op.half_m,
-            motion_kind: op.motion_kind,
-            vel_mps: op.vel_mps,
-            arm_m: op.arm_m,
-            axis: op.axis,
-            angle0_rad: op.angle0_rad,
-            omega_rad_s: op.omega_rad_s,
-            t0_us: op.t0_us,
-            t1_us: op.t1_us
-          })
+        %SolidOp{op: :set} = op, {acc, casters} ->
+          key = {op.seq, op.n}
+
+          next_casters =
+            case Map.fetch(delta_solid_casters, key) do
+              {:ok, cid} when is_integer(cid) and cid > 0 -> Map.put(casters, key, cid)
+              _ -> casters
+            end
+
+          {Map.put(acc, key, %SolidCollider{
+             seq: op.seq,
+             n: op.n,
+             center_m: op.center_m,
+             half_m: op.half_m,
+             motion_kind: op.motion_kind,
+             vel_mps: op.vel_mps,
+             arm_m: op.arm_m,
+             axis: op.axis,
+             angle0_rad: op.angle0_rad,
+             omega_rad_s: op.omega_rad_s,
+             t0_us: op.t0_us,
+             t1_us: op.t1_us
+           }), next_casters}
       end)
 
-    state = %{state | solids: solids, damage: damage, protection: protection, structures: structures, casts: casts, epochs: Map.merge(state.epochs, Map.get(delta.transaction,:epochs,%{})),
+    state =
+      state
+      |> Map.put(:solid_casters, solid_casters)
+      |> Map.merge(%{solids: solids, damage: damage, protection: protection, structures: structures, casts: casts, epochs: Map.merge(state.epochs, Map.get(delta.transaction,:epochs,%{})),
       food_receipts: VoxelRegion.World.Production.merge_food_receipts(state.food_receipts, Map.get(delta.transaction, :food_receipts, %{})),
-      property_context: Map.get(delta.transaction,:property_context,state.property_context)}
+      property_context: Map.get(delta.transaction,:property_context,state.property_context)})
     Enum.each(state.subscribers, fn {pid, box} ->
+      projected_ops = VoxelRegion.World.Observation.project_solid_ops(solid_ops, prev_solids, box)
+      projected_set_keys = for %SolidOp{op: :set, seq: seq, n: n} <- projected_ops, do: {seq, n}
+
       send(
         pid,
         {:canonical_delta,
          %{delta | transaction: VoxelRegion.PropertyObservation.project(delta.transaction,box),
            chunks: Enum.filter(delta.chunks, &CollisionSource.in_box?(&1.coord, box)),
-           solid_ops: VoxelRegion.World.Observation.project_solid_ops(solid_ops, prev_solids, box)}}
+           solid_ops: projected_ops,
+           solid_casters: Map.take(solid_casters, projected_set_keys)}}
       )
     end)
 

@@ -161,8 +161,8 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
       Native.find_spawn(world, profile, probe, min_y)
     end
 
-    def recover_geometry({world, _observer}, profile, state, bounds),
-      do: Native.recover_geometry(world, profile, state, bounds)
+    def recover_geometry({world, _observer}, profile, state, bounds, step_time_us \\ 0),
+      do: Native.recover_geometry(world, profile, state, bounds, step_time_us)
   end
 
   defmodule Source do

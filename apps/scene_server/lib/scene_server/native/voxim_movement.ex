@@ -28,7 +28,7 @@ defmodule SceneServer.Native.VoximMovement do
   @doc "返回当前世界所有活跃运动学结构的最大表面速度上界（m/s）；无运动结构时为 0.0。"
   def kinematic_dv_bound(_world), do: :erlang.nif_error(:nif_not_loaded)
 
-  @doc "按 entity_id 升序以 1/60 秒各推进一次（输入项为 {id, state, {x, z, action_flags}, movement_factor, input_limit, impulses, step_time_us}，亦兼容省略 step_time_us 的 6-tuple），返回同序 {id, state, contacts, energy}（contacts 每项为 12-tuple 含 surface_class，energy 为 10-tuple 含 support_work_j、water_immersion 与 foot_surface_class）。"
+  @doc "按 entity_id 升序以 1/60 秒各推进一次（输入项为 {id, state, {x, z, action_flags}, movement_factor, input_limit, impulses, step_time_us}，亦兼容省略 step_time_us 的 6-tuple），返回同序 {id, state, contacts, energy}（contacts 每项为 12-tuple 含 surface_class，energy 为 13-tuple 含 support_work_j、water_immersion、foot_surface_class、无界 structure_works、effective_pusher_slot 与 kinematic_pusher）。"
   def step_characters(_world, _profile, _characters), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc "返回共享内核本步查询的保守米制 AABB（impulse_dv_bound 为本步外力冲量 Δv 上界，kinematic_dv_bound 为活跃运动学结构最大表面速度上界）。"
@@ -43,7 +43,10 @@ defmodule SceneServer.Native.VoximMovement do
   @doc "沿 probe 下扫至 min_center_y，首个接触合法才返回出生状态。"
   def find_spawn(_world, _profile, _probe, _min_center_y), do: :erlang.nif_error(:nif_not_loaded)
 
-  @doc "几何变更拍上的纯几何有界恢复；返回 `{:clear | :recovered | :embedded, state}`，普通无变更帧不得调用。"
-  def recover_geometry(_world, _profile, _state, _travel_bounds),
+  @doc "几何变更拍上的纯几何有界恢复（兼容省略 `step_time_us` 的 4 参数调用，默认 0）；返回 `{:clear | :recovered | :embedded, state}`，普通无变更帧不得调用。"
+  def recover_geometry(world, profile, state, travel_bounds),
+    do: recover_geometry(world, profile, state, travel_bounds, 0)
+
+  def recover_geometry(_world, _profile, _state, _travel_bounds, _step_time_us),
     do: :erlang.nif_error(:nif_not_loaded)
 end
