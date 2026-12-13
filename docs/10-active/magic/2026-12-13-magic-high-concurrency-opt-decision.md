@@ -242,3 +242,37 @@ WSL 原生、工具链和场景同基线，独占本地 PG 14.24 端口 58149，
 |L8-2|183|{242, 0}|85|102|1.11|100.89|仍未定因|`1.9..3.0:Enum.-reduce/3-lists^foldl/2-0-`|
 
 </details>
+
+## 用户批准的收口门禁（2026-12-13）
+
+用户批准把单步门槛修订为**每档完整窗口内所有结构单步的 p99.9 ≤ 100 µs**。普通 BEAM 和 WSL 不承诺硬实时调度；保留每个墙钟异常样本、最大值与超过 100 µs 的次数，只改变单步判定。此前 0/3 均是原门禁的实际结论，不重判旧窗口。其余硬门槛、原百分位算法、负载、预热、持久化与广播不变。
+
+测试侧采用 [OTP Trace Sessions](https://www.erlang.org/docs/29/apps/kernel/trace.html) 的隔离会话，仅跟踪本档 World 对 step_times/2 的本地调用，每拍一次。按已完成拍的结构日志拍号读取同一批起止时间，排除预热后逐拍对照 structures，窗口样本总数也必须与日志之和相同。默认不开 running、GC、逐函数追踪或文件端口。深度诊断仍可独立开启。新单步分布用 [PostgreSQL percentile_disc](https://www.postgresql.org/docs/current/functions-aggregate.html) 同义的离散最近秩，即 n 个升序样本从 1 起取 ceil(n × p)，以整数运算避免小数边界偏差。验证矩阵为无数据库的 1000 样本单测（1 / 2 个超时、逐拍缺样反例）、编译、魔法回归和无诊断环境变量的默认三档。只有新窗口实际 3/3 才按原退出条件关闭例外。
+
+### 正式收口实测（3/3 passed）
+
+本次基于 `77ed148f`，只改测试和文档。WSL Linux 原生，i7-13700F、24 调度器、OTP 29、Elixir 1.20.5，独占本机 PostgreSQL 14.24（127.0.0.1:58151）。沿用同一预热、手动热拍、正常补施、两个订阅、正式数据库写入、分页与计量。每档预热 120 拍，正式命令未设置 LOAD_OUT、LOAD_STEP_TRACE_DIR 或任何时长覆盖，原生时钟间隔 500 ms。测试 VM 串行执行 L8-2、a、b，单轮限时 1100 s。2026-12-13 13:14:32 至 13:27:49（本机时间），seed 923760，ExUnit 用时 789.3 s，输出 `Result: 3 passed`。
+
+|档|完成拍 / 窗口|结构 / 醒着热节点 / 规则 p50|单步数|单步 p50 / p95 / p99 / p99.9 / max（µs）|超 100 µs 次数|逐拍最坏 p50 / p95 / max（µs）|
+|---|---:|---:|---:|---:|---:|---:|
+|a|480/480 · 240 s|256 / 16 / 64|123724|4 / 8 / 20 / **59** / 573|29|48 / 117 / 573|
+|b|480/480 · 240 s|224 / 16 / 64|107520|5 / 9 / 26 / **69** / 662|31|50 / 108 / 662|
+|L8-2|240/240 · 120 s|224 / 16 / 64|53760|5 / 9 / 24 / **60** / 138|7|49 / 91 / 138|
+
+|档|平均 µs|分区合计 p50 / p95 / max µs|结构整拍 p50 / p95 / max µs|热事务 p95 B|World 回调 p95 µs|每 50 ms 子步最大|积压变化|判定|
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+|a|4.92|1160 / 1688 / 2990|3529 / 5717 / 6410|13809|18009|1.0000000000000018|0|通过|
+|b|5.48|1130 / 1652 / 2584|3620 / 5724 / 6946|12036|17439|1.0000000000000007|0|通过|
+|L8-2|5.57|1147 / 1642 / 2175|3690 / 5758 / 6568|9617|15668|1.4444444444444446|0|通过|
+
+每档每拍采集数与结构日志相等，总数也与对应窗口的 structures 之和一致。三档共 285004 次，超过 100 µs 的 67 次（0.02351%）全部保留。L8-2 的 82 g、41 J/K 反例在窗口中有 30 拍端口温度至少 1500 K。新门禁满足用户批准的尾分布目标，仍存在超过 100 µs 的单次停顿。下游看单步分布用 JSON 的 `structure_step_us`，旧的 `world_tick_us.structure_step_max` 仍是每拍最大值的分布。
+
+### 复现、验证及合拢
+
+在 WSL 的 `apps/voxel_region` 运行，工具链 PATH 与前述基线一致，MMO_DB_HOST、MMO_DB_PORT、MMO_DB_USER 指向独立测试集群，不设置 MMO_TEST_DB_NAME。原始证据保存在本工作树 `.demo/observe/magic3/`。
+
+- `mix test --no-start test/magic_step_trace_test.exs` 改前 0/1、改后 1 passed（red、green）。同一窗口两拍共 1000 个样本，1 个与 2 个 200 µs 分别得到 p99.9 = 100 和 200，只有前者通过；末拍少 1 个样本显式失败。
+- 单独在冻结的第 118 拍同时启用默认和深度跟踪，两个通道的 222 次单步严格相同（compat.exs、compat.log、compat/）。正式三档没有开启此诊断。
+- `MIX_ENV=test mix compile --warnings-as-errors` 退出码 0，零警告（compile）。`mix test --no-start test/magic_*_test.exs` 串行复测 196 passed、3 excluded，48.1 s（regression，seed 407198，排除项另跑）。首次回归与独立诊断 VM 启动重叠，既有 `magic_world_test.exs:299` 未读到脚下热源（magic，195/196）；未确认其原因。`mix test --no-start test/magic_world_test.exs:299 --seed 809498` 独立重跑 1 passed、14 excluded（isolated）。未改该用例。测试文件仍有原有的 unused require Logger 警告。
+- `mix test --no-start --only load test/magic_load_test.exs` 完整通过，见 `accept/run.log` 和 `accept/{tier_a,tier_b,l8_2}.json`。主机 UDP 基线 107，运行中 107 / 112，结束 107。测试库已销毁，临时 PG 集群已停并清理，无遗留观测进程。
+- 已按退出条件从 `docs/00-current-truth/impl/known_gaps.md` 移除魔法 v2 P1 性能例外。等待 `dyzdyz010/magic-p2c-server` 合入 `master` 后再统一合拢。依次保留 `f832753d` 的增量存储、`77ed148f` 的步进与本次测试门禁。合并时核对新增结构字段的完整记录和后像、拍首位置与接触权限、step_times/2 的拍号和起止参数、voxel_structure_tick 的计数字段，按合并后的目录与负载重跑同一组命令。本次未操作 master 或其他工作树。

@@ -53,7 +53,11 @@ defmodule VoxelRegion.MagicLoadTest do
 
   ## 判定（阈值只在测试侧，AGENTS §2.2-9）
 
-  设计 §5.6 / §5.9 的数值：每拍 World 时间 p95 ≤ 500 ms（一拍）；`Structure.step` 平均 ≤ 30 µs、最坏 ≤ 100 µs / 结构 / 拍、
+  2026-12-13 用户拍板：普通 BEAM 调度存在非硬实时尾噪，单步门槛改为每档窗口内全部单步的 p99.9 ≤ 100 µs。
+  默认仅跟踪 World 每拍一次的 step_times/2，按日志拍号和结构数核对完整性。用离散最近秩统计单步墙钟，
+  包含调度停顿，保留单步最大值、超过 100 µs 次数及逐拍最大值分布供诊断。
+
+  其余设计 §5.6 / §5.9 的数值：每拍 World 时间 p95 ≤ 500 ms（一拍）；结构步进平均 ≤ 30 µs、
   每分区最坏 ≤ 26 ms；持久化 ≤ 16 KB / 拍（p95）；积压分级不触发；T15：每个 50 ms 段的内核子步 ≤ 2。另有窗口有效性（拍数
   足额、组成达标）。全部数字与判定写进摘要 JSON（`LOAD_OUT`，缺省新建临时目录）并打印；任一判定不过，用例失败（不把失败改成通过）。
 
@@ -87,7 +91,7 @@ defmodule VoxelRegion.MagicLoadTest do
   @budget %{
     tick_us: 500_000,
     step_mean_us: 30,
-    step_max_us: 100,
+    step_p999_us: 100,
     region_step_us: 26_000,
     persist_bytes: 16 * 1024,
     steps_per_50ms: 2
@@ -822,6 +826,7 @@ defmodule VoxelRegion.MagicLoadTest do
       Map.merge(t, %{
         tick: tick,
         warmup: warmup?,
+        step_us: if(is_map(t.callback), do: MagicStepTrace.take!(c.w, t.structure)),
         census: Map.drop(n, [:per_caster]),
         top_up_ms: topped - started,
         casts: length(run.cast_us) - before,
@@ -907,7 +912,8 @@ defmodule VoxelRegion.MagicLoadTest do
     structure = Enum.map(done, &get(&1.structure, "elapsed_us"))
     step_total = Enum.map(done, &get(&1.structure, "step_us_total"))
     step_max = Enum.map(done, &get(&1.structure, "step_us_max"))
-    structures = Enum.map(done, &get(&1.structure, "structures"))
+    step_count = Enum.sum(Enum.map(done, &get(&1.structure, "structures")))
+    steps = MagicStepTrace.distribution!(done, step_count)
     kernel_calls = Enum.flat_map(done, & &1.kernel)
     nif_tick = Enum.map(done, fn t -> Enum.sum(Enum.map(t.kernel, &get(&1, "nif_us"))) end)
     steps_tick = Enum.map(done, &get(&1.throttle, "kernel_steps"))
@@ -987,11 +993,8 @@ defmodule VoxelRegion.MagicLoadTest do
         broadcast: dist(Enum.map(done, &get(&1.commit, "broadcast_us"))),
         commit_wall_ms: dist(Enum.map(done, & &1.commit_wall_ms))
       },
-      structure_step_mean_us:
-        if(Enum.sum(structures) > 0,
-          do: Float.round(Enum.sum(step_total) / Enum.sum(structures), 2),
-          else: nil
-        ),
+      structure_step_us: steps,
+      structure_step_mean_us: Float.round(Enum.sum(step_total) / step_count, 2),
       active_set: %{
         hot: dist(Enum.map(done, &get(&1.sim, "hot"))),
         candidates: dist(Enum.map(done, &get(&1.sim, "candidates"))),
@@ -1095,8 +1098,7 @@ defmodule VoxelRegion.MagicLoadTest do
         "每拍 World 时间 p95 #{s.world_tick_us.callback.p95} µs ≤ 500 ms"},
        {:structure_step_mean, s.structure_step_mean_us <= @budget.step_mean_us,
         "结构步进平均 #{s.structure_step_mean_us} µs ≤ 30"},
-       {:structure_step_max, s.world_tick_us.structure_step_max.max <= @budget.step_max_us,
-        "单结构单拍最坏 #{s.world_tick_us.structure_step_max.max} µs ≤ 100"},
+       MagicStepTrace.verdict(s.structure_step_us, @budget.step_p999_us),
        {:region_step, s.world_tick_us.structure_step_total.max <= @budget.region_step_us,
         "每分区每拍结构步进最坏 #{s.world_tick_us.structure_step_total.max} µs ≤ 26 ms"},
        {:persist_16kb, s.persistence.thermal_txn_bytes.p95 <= @budget.persist_bytes,
@@ -1113,6 +1115,7 @@ defmodule VoxelRegion.MagicLoadTest do
     MAGIC_LOAD #{name} window=#{s.window.simulated_s}s ticks=#{s.window.completed_ticks}/#{s.window.window_ticks} json=#{path}
       composition #{inspect(s.composition)}
       world_tick_us #{inspect(s.world_tick_us)} step_mean_us=#{s.structure_step_mean_us}
+      structure_step_us #{inspect(s.structure_step_us)}
       active_set #{inspect(s.active_set)}
       kernel #{inspect(s.kernel)}
       persistence #{inspect(s.persistence)}
