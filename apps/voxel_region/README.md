@@ -74,6 +74,12 @@ VoxelRegion.Magic.MassCoupling.sample(unit, [mass], {0, 0, 0})
 
 在 `apps/voxel_region` 运行 `MIX_ENV=test mix run --no-start bench/mass_coupling.exs`。该离线入口读取现有目录，用 `Magic.Structure` 结算供能和终止，`VerticalMotion` 只根据给定的力、势能与热功率推进运动。输出包含下方排斥、上方吸引及热过载三组 JSON 轨迹。[试验边界与复跑方法](../../docs/20-archive/magic/2026-12-13-mass-coupling-motion.md) 列出供能夹具、时间口径与能量验证。
 
+### 实体装配与离线试飞
+
+`Assembly` 从已编译预制件与部署物性目录求质量、质心和完整惯量。`RigidMotion` 推进质心与姿态。`Magic.CouplingProgram` 只在内存提供吸斥与阻尼的试验 IR。`CoupledAssembly` 连接材料挂点、独立驱动和刚体载荷，复用 `Magic.FieldEnergy` 的建场与供能入口。
+
+使用 [Voxim 的独立 R0 工作台](../../../Voxim/Docs/Gameplay/IslandWorkshop.md) 在本机编辑并回放，或在本目录执行 `mix test --no-start test/coupled_assembly_test.exs test/workshop_flight_test.exs` 复核。试验独立于 Galaxia 调度与正式目录。物性来源、部署路径、失效条件和共用运动内核测试见[验证记录](../../docs/20-archive/magic/2026-12-13-player-assemblies.md)。
+
 ## 坐标与分页约定
 
 - 一个**宏格**是 1 m³，坐标是整数 `{x, y, z}`（Y 向上）；一个宏格可细分成 `Spatial.micro_resolution/0`³ 个微格。
