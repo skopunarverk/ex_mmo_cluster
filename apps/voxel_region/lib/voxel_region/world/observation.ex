@@ -128,18 +128,27 @@ defmodule VoxelRegion.World.Observation do
 
         ports =
           for {id, %{structure: s}} <- structures,
-              is_boolean(s.receive_enabled) or is_boolean(s.anima_enabled),
+              is_boolean(s.receive_enabled) or is_boolean(s.anima_enabled) or s.appearance != nil or
+                s.fold != nil,
               into: %{},
               do:
                 {id,
                  Map.take(s, [
+                   :appearance,
+                   :appearance_enabled,
+                   :illuminance_bp,
+                   :fold_state,
+                   :unfold_remaining_ticks,
+                   :e_th_mj,
                    :receive_enabled,
                    :anima_enabled,
                    :absorbed_mj,
                    :e_op_mj,
                    :e_cap_mj,
                    :debt_micro
-                 ])}
+                 ])
+                 |> Map.put(:folded, VoxelRegion.Magic.Structure.folded?(s))
+                 |> Map.put(:capacity_mj, VoxelRegion.Magic.Structure.capacity_mj(s))}
 
         Map.merge(ledger, %{
           structures: map_size(structures),

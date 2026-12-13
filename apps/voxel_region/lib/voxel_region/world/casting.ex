@@ -1309,7 +1309,7 @@ defmodule VoxelRegion.World.Casting do
 
   defp spell_effect(state, actor, request, %Program{
          kind: :caster_action,
-         action: %{id: action, params: params}
+         action: %{id: action, params: params} = glyph
        })
        when action in ["act.adjust", "feed.chain"] do
     chain = action == "feed.chain"
@@ -1322,7 +1322,17 @@ defmodule VoxelRegion.World.Casting do
            state.magic.limits.range_m
          ) do
       {:ok, sid, distance, center} ->
-        with :ok <- if(chain, do: Supply.authorize(state, sid, actor, params, center), else: :ok) do
+        with :ok <-
+               if(chain,
+                 do: Supply.authorize(state, sid, actor, params, center),
+                 else:
+                   MagicAdmission.admit_adjust(
+                     state,
+                     actor.cid,
+                     state.thermal.structures[sid].structure,
+                     glyph
+                   )
+               ) do
           {:ok,
            %{
              kind: :caster_action,

@@ -111,7 +111,7 @@ defmodule VoxelRegion.World.Supply do
       actor.cid != owner and not Harm.permitted?(actor[:combat_scope], actor.eye, center) ->
         {:error, :harm_forbidden}
 
-      s.receive_enabled != true ->
+      Structure.folded?(s) or s.receive_enabled != true ->
         {:error, :receive_closed}
 
       Structure.admits?(s, owner, actor, is_integer(expires) and expires > now, token) ->
@@ -190,6 +190,7 @@ defmodule VoxelRegion.World.Supply do
 
     fields =
       for {id, e} <- ordered,
+          not Structure.folded?(e.structure),
           e.structure.activity != nil or e.structure.absorber != nil,
           do: {id, sites[id].position}
 
@@ -353,7 +354,9 @@ defmodule VoxelRegion.World.Supply do
       end
 
     receivers =
-      for {sid, %{structure: %{absorber: %{radius_m: r}, anima_enabled: true}} = e} <-
+      for {sid,
+           %{structure: %{fold_state: :unfolded, absorber: %{radius_m: r}, anima_enabled: true}} =
+             e} <-
             Structures.all(state),
           not Map.has_key?(e, :delivery),
           sid != id,

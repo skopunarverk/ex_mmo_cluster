@@ -10,7 +10,7 @@ defmodule VoxelRegion.MagicP2CTest do
 
   test "发布清单连续且原 28 个定义和 25 个预设字节逐一不变", %{c: c} do
     old = Catalog.load(Application.app_dir(:voxel_region, "priv/magic/#{@old}.json"))
-    assert {map_size(c.symbols), map_size(c.reserved), map_size(c.retired)} == {32, 15, 18}
+    assert {map_size(c.symbols), map_size(c.reserved), map_size(c.retired)} == {34, 13, 18}
     assert Map.take(c.symbols, Map.keys(old.symbols)) == old.symbols
     assert length(old.presets) == 25
     assert Enum.all?([20, 21, 22, 28], &Map.has_key?(c.symbols, &1))
@@ -26,7 +26,7 @@ defmodule VoxelRegion.MagicP2CTest do
 
     for p <-
           Enum.map([20, 21, 22, 28], fn i -> Enum.find(data["symbols"], &(&1["index"] == i)) end) ++
-            Enum.take(data["signals"], -2) ++ Enum.take(data["knobs"], -3) do
+            Enum.slice(data["signals"], 12, 2) ++ Enum.slice(data["knobs"], 7, 3) do
       assert length(p["pose"]) == 6 and
                Enum.all?(p["pose"], &(abs(&1) <= 175 and rem(&1, 5) == 0))
 
@@ -35,7 +35,7 @@ defmodule VoxelRegion.MagicP2CTest do
 
     assert Enum.take(c.presets, 25) == old.presets
 
-    assert Enum.map(Enum.drop(c.presets, 25), & &1.id) ==
+    assert Enum.map(Enum.slice(c.presets, 25, 4), & &1.id) ==
              ~w(sustained_lamp keyed_shield anima_absorb_shield chain_overcharge)
 
     for p <- c.presets do

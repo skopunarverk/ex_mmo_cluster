@@ -129,7 +129,8 @@ defmodule VoxelRegion.World.Thermal do
     work = state.thermal_work
     contacts = for {_, b} <- state.bodies, {_, _, cell, _} <- b.contacts, do: cell
 
-    [MapSet.to_list(work.hot), Map.keys(state.thermal.sources), current_cells(state), contacts]
+    # 读闭包扩 26 邻页。以实际感光点作种子，覆盖 8 m 局部光线和上方 64 格。
+    [MapSet.to_list(work.hot), Map.keys(state.thermal.sources), current_cells(state), contacts, sensor_cells(state)]
     |> Enum.concat()
     |> Enum.map(&{0, region_of(&1)})
     |> Enum.uniq()
@@ -165,7 +166,7 @@ defmodule VoxelRegion.World.Thermal do
     # 结构：落点包围盒覆盖的宏格（飞行中的结构也保有未来落点）与接触格；接触格按身份保有。
     fixed = for {_, %{body: body}} <- Structures.all(state), cell <- Semblance.span(body), do: cell
     contacts = for {_, %{body: %{contact: %{target: target}}}} <- Structures.all(state), do: target
-    cells = Enum.concat([work.hot, Map.keys(state.thermal.sources), bodies, fixed, held_cells(state),
+    cells = Enum.concat([work.hot, Map.keys(state.thermal.sources), bodies, fixed, held_cells(state), sensor_cells(state),
       Enum.flat_map(burning, &elem(&1, 1)), Enum.flat_map(rows ++ contacts, &ThermalWork.cells/1)])
     keys = cells |> Enum.map(&{0, region_of(&1)}) |> Enum.uniq() |> with_sight_halo(state) |> Pages.with_ancestors()
     ids = Enum.flat_map(rows ++ contacts, &residency_id(state, &1)) |> Enum.uniq()
@@ -201,6 +202,11 @@ defmodule VoxelRegion.World.Thermal do
   end
 
   defp with_sight_halo(keys, _state), do: keys
+
+  defp sensor_cells(state) do
+    for {_, %{structure: %{appearance_enabled: true}} = e} <- Structures.all(state),
+        do: Semblance.macro(Structures.position(e, MmoContracts.ServerTime.server_us(state.server_clock)))
+  end
 
   # 步前准备只读进行中 run 或原生未写回值的当前计算域；已结束提交的历史几何不在下一步开始前装入。
   defp current_cells(state) do

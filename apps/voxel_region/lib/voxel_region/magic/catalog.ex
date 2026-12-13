@@ -249,7 +249,7 @@ defmodule VoxelRegion.Magic.Catalog do
     leak_heat_fraction release_heat_fraction thermal_sleep_delta_k thermal_sleep_power_w quote_life_slices
     scratch_unit_step scratch_precision_step)a
 
-  @published_digest "f0a65c1d0a722842ed2f4cc387122ed213e3edbc9a637c2b806b344129b8e8e9"
+  @published_digest "d39a545d70621e3d6940e31c7f3e2d1f35e5d5ac410506362b4a7817f3eb104e"
 
   @doc "当前正式发布目录（v6）的 sha256 十六进制摘要。"
   def published_digest, do: @published_digest
@@ -361,7 +361,7 @@ defmodule VoxelRegion.Magic.Catalog do
         rest_pose: pose!(construction["rest_pose"], "construction.rest_pose")
       },
       limits: limits!(limits),
-      quotas: numbers!(object!(data, "quotas"), @quotas, "quotas"),
+      quotas: quotas!(object!(data, "quotas")),
       runtime: runtime!(object!(data, "runtime")),
       semblance: %{
         specific_heat_j_per_kg_k: positive!(semblance, "specific_heat_j_per_kg_k", "semblance"),
@@ -1100,6 +1100,12 @@ defmodule VoxelRegion.Magic.Catalog do
       value when is_list(value) -> value
       _ -> fail!(field, "须为数组")
     end
+  end
+
+  defp quotas!(values) do
+    q = numbers!(Map.put_new(values, "folded_per_caster", 3), @quotas, "quotas")
+    check!(q.folded_per_caster in 1..3, "quotas.folded_per_caster", "每人每区折叠核须为 1 至 3 个")
+    q
   end
 
   defp numbers!(data, keys, at, list_fields \\ []) do

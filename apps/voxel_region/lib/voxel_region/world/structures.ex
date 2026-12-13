@@ -1028,6 +1028,8 @@ defmodule VoxelRegion.World.Structures do
         end
       end)
 
+    MagicAdmission.validate_cores!(structures, magic)
+
     case releases?(Map.get(thermal, :structure_releases), structures, state.seq) do
       :ok ->
         :ok
@@ -1085,6 +1087,7 @@ defmodule VoxelRegion.World.Structures do
          true <- Supply.valid?(%{record | structure: s}, magic) or {:error, :feeds},
          true <- body_rate?(body, s.rate_mods) or {:error, :body_rate},
          true <- wire?(wire) or {:error, :wire},
+         true <- :folded in wire.status == Structure.folded?(s) or {:error, :fold_status},
          true <- delivery == nil or delivery?(delivery) or {:error, :delivery},
          true <- deferred?(Map.get(record, :deferred, []), s, commit_tick) or {:error, :deferred},
          true <- Map.get(record, :calm, 0) in 0..MagicAdmission.sleep_after() or {:error, :calm},
@@ -1225,7 +1228,8 @@ defmodule VoxelRegion.World.Structures do
   # 能作为热内核外部节点的结构：带〈热〉（C_th 非空）、热端口开启、已落地、不在冻结交付中。
   defp thermal_node?(%{structure: s, body: body} = e),
     do:
-      s.c_th_j_per_k != nil and s.thermal_enabled and body.flight == nil and
+      not Structure.folded?(s) and s.c_th_j_per_k != nil and s.thermal_enabled and
+        body.flight == nil and
         not Map.has_key?(e, :delivery)
 
   defp woken?(state, id, %{structure: s, body: body} = e) do
@@ -1262,7 +1266,8 @@ defmodule VoxelRegion.World.Structures do
     |> Enum.reduce(%{}, fn {_id, entry}, acc ->
       %{structure: s, body: body} = entry
 
-      if s.status == :running and body.anchor_type != @body_anchor and s.rate_mods != %{} and
+      if not Structure.folded?(s) and s.status == :running and body.anchor_type != @body_anchor and
+           s.rate_mods != %{} and
            not Map.has_key?(entry, :delivery) do
         coh = Structure.coherence_value(s, catalog) |> max(0.0) |> min(1.0)
         cells = rate_cells(state, body, rm.max_cells)
@@ -1303,7 +1308,9 @@ defmodule VoxelRegion.World.Structures do
         {_id,
          %{
            body: %{anchor_type: @body_anchor, caster: cid, target_life_generation: life},
-           structure: %Structure{status: :running, rate_mods: %{bio_metabolism: bp}} = structure
+           structure:
+             %Structure{fold_state: :unfolded, status: :running, rate_mods: %{bio_metabolism: bp}} =
+                 structure
          } = entry},
         acc
         when not is_map_key(entry, :delivery) ->
@@ -1422,6 +1429,9 @@ defmodule VoxelRegion.World.Structures do
 
       neighbors = neighbor_index(ordered, catalog, now_us)
 
+      {readings, state} =
+        VoxelRegion.World.LightSample.read(state, ordered, neighbors.sites, now_us)
+
       {state, feeds, balances} =
         Supply.prepare(state, ordered, neighbors.sites, heat, tick, now_us)
 
@@ -1466,6 +1476,7 @@ defmodule VoxelRegion.World.Structures do
           entry = state.thermal.structures[id]
 
           imposed = %{
+            illuminance_bp: Map.get(readings, id),
             feeds: Map.get(feeds, id, []),
             fields: Map.get(fields, id, []),
             release_doses: Map.get(doses, id, []),
@@ -1514,6 +1525,12 @@ defmodule VoxelRegion.World.Structures do
 
       {state, extra}
     end
+  end
+
+  defp log_optics(s) do
+    Logger.info(
+      "voxel_magic_ports sid=#{inspect(s.id)} tick=#{s.last_tick} folded=#{Structure.folded?(s)} fold_state=#{s.fold_state} unfold_remaining_ticks=#{s.unfold_remaining_ticks} appearance_enabled=#{inspect(s.appearance_enabled)} illuminance_bp=#{inspect(s.illuminance_bp)}"
+    )
   end
 
   defp log_triggers(state, tick, acc) do
@@ -1619,6 +1636,7 @@ defmodule VoxelRegion.World.Structures do
       offered = Supply.total(imposed.feeds)
 
       inputs = %{
+        illuminance_bp: imposed.illuminance_bp,
         net_heat_j: heat_j,
         feed_w: offered / Structure.tick_ms(),
         feed_mj: offered,
@@ -1652,7 +1670,19 @@ defmodule VoxelRegion.World.Structures do
       {final, responses_out, contact?, budget, queue, fired} =
         if stepped.status == :running do
           candidates = Enum.map(claimed, &{:paid, &1}) ++ Enum.map(out.triggered, &{:new, &1})
-          run_triggers(stepped, candidates, acc.budget, queue, body.caster, tick, catalog, now_us, 0, [])
+
+          run_triggers(
+            stepped,
+            candidates,
+            acc.budget,
+            queue,
+            body.caster,
+            tick,
+            state,
+            now_us,
+            0,
+            []
+          )
         else
           # 本拍先行终止（衰竭等）：预占的预算退回给其后的结构，推迟队列随结构消失。
           {stepped, [], false,
@@ -1681,7 +1711,7 @@ defmodule VoxelRegion.World.Structures do
           was_asleep = MagicAdmission.asleep?(entry)
 
           calm =
-            if s.c_th_j_per_k != nil and body.flight == nil do
+            if not Structure.folded?(final) and s.c_th_j_per_k != nil and body.flight == nil do
               port_k = elem(port(final, 0.0, catalog), 0)
               net_w = heat_j / (Structure.tick_ms() / 1000)
 
@@ -1706,6 +1736,11 @@ defmodule VoxelRegion.World.Structures do
                 "voxel_structure_state sid=#{inspect(id)} tick=#{tick} load=#{out.metrics.load} x_star=#{out.metrics.steady_load} " <>
                   "env=#{out.metrics.env} coherence=#{out.metrics.coherence} status=#{inspect(wire.status)} temperature_k=#{site.temperature_k}"
               )
+
+          if final.fold_state != s.fold_state or final.illuminance_bp != s.illuminance_bp or
+               final.appearance_enabled != s.appearance_enabled do
+            log_optics(final)
+          end
 
           entry =
             %{entry | structure: final, wire: wire}
@@ -2293,7 +2328,9 @@ defmodule VoxelRegion.World.Structures do
           catalog
         )
 
-      {final_s, resp_outs, ending} = apply_contact_triggers(shield_s, triggered, catalog, now_us)
+      {final_s, resp_outs, ending} =
+        apply_contact_triggers(state, shield_entry.body.caster, shield_s, triggered, now_us)
+
       {state, resp_deposit} = execute(state, shield_site, Enum.flat_map(resp_outs, & &1.requests))
       state = account(state, Enum.map(resp_outs, & &1.ledger), resp_deposit)
       wire = Structure.refresh_wire(final_s, shield_entry.wire, catalog)
@@ -2325,7 +2362,9 @@ defmodule VoxelRegion.World.Structures do
       %{structure: s, body: body} = entry
 
       case Map.get(s.rate_mods, :mech_dissipation) do
-        k_bp when is_integer(k_bp) and s.status == :running and not is_map_key(entry, :delivery) ->
+        k_bp
+        when is_integer(k_bp) and s.fold_state == :unfolded and s.status == :running and
+               not is_map_key(entry, :delivery) ->
           if Semblance.contains_point?(point, body.rest, body.half) do
             coh = Structure.coherence_value(s, catalog) |> max(0.0) |> min(1.0)
             k_eff = rate_multiplier(k_bp, coh, k_min, k_max)
@@ -2562,8 +2601,9 @@ defmodule VoxelRegion.World.Structures do
   # 遇 resp.release 即终止并记账；产出终止记录或停住的存在记录。
   defp finish_contact(state, id, entry, s, outputs, triggered, site, hit) do
     catalog = catalog_for(state)
+
     # `ending` 是终止事件（未触发时为 nil，结构停住）；线上 live 与日志 type 都由它求出。
-    {final, resp_outs, ending} = apply_contact_triggers(s, triggered, catalog)
+    {final, resp_outs, ending} = apply_contact_triggers(state, entry.body.caster, s, triggered)
     outputs = outputs ++ resp_outs
 
     {state, deposit} = execute(state, site, Enum.flat_map(outputs, & &1.requests))
@@ -2747,14 +2787,44 @@ defmodule VoxelRegion.World.Structures do
   defp release_end(true), do: :contact
   defp release_end(false), do: :released
 
+  # 预算内热拍响应与即时接触响应共用准入，在实际执行时按前序结构已提交的状态计数。
+  defp respond_all(state, caster, s, responses, now_us, outs) do
+    Enum.reduce_while(responses, {s, outs}, fn glyph, {current, acc} ->
+      case MagicAdmission.admit_adjust(state, caster, current, glyph) do
+        :ok ->
+          {updated, out} = Structure.respond(current, glyph, state.magic, now_us)
+          op = if updated.status == :running, do: :cont, else: :halt
+          {op, {updated, [out | acc]}}
+
+        {:error, reason} ->
+          Logger.warning(
+            "voxel_magic_adjust sid=#{inspect(s.id)} cid=#{caster} decision=reject reason=#{reason}"
+          )
+
+          {:cont, {current, acc}}
+      end
+    end)
+  end
+
   # 触发执行（设计 §5.4、魔法 v3）：`candidates` 为 `[{:paid | :new, 触发或推迟项}]`，已预占的在前。
   # 新触发向预算取一份，取不到就推迟（`%{since, rule, outcome, contact}`，同一规则在队列里至多一项）。
   # 非终止响应（resp.adjust）执行后继续推进其余触发；一旦某响应终止结构（resp.release），退回剩余已预占预算并结束。
   # 返回 {结构, [respond 输出], 是否接触触发, 预算, 推迟队列, 本结构执行的触发数}。
-  defp run_triggers(s, [], budget, queue, _caster, _tick, _catalog, _now_us, fired, outs),
+  defp run_triggers(s, [], budget, queue, _caster, _tick, _state, _now_us, fired, outs),
     do: {s, Enum.reverse(outs), false, budget, queue, fired}
 
-  defp run_triggers(s, [{kind, item} | rest], budget, queue, caster, tick, catalog, now_us, fired, outs) do
+  defp run_triggers(
+         s,
+         [{kind, item} | rest],
+         budget,
+         queue,
+         caster,
+         tick,
+         state,
+         now_us,
+         fired,
+         outs
+       ) do
     paid = if kind == :paid, do: {:ok, budget}, else: MagicAdmission.take_trigger(budget, caster)
 
     case paid do
@@ -2762,15 +2832,7 @@ defmodule VoxelRegion.World.Structures do
         responses = Structure.trigger_responses(s, item.rule, item.outcome)
 
         {next_s, next_outs} =
-          Enum.reduce_while(responses, {s, outs}, fn resp, {curr_s, acc_outs} ->
-            {updated_s, resp_out} = Structure.respond(curr_s, resp, catalog, now_us)
-
-            if updated_s.status == :running do
-              {:cont, {updated_s, [resp_out | acc_outs]}}
-            else
-              {:halt, {updated_s, [resp_out | acc_outs]}}
-            end
-          end)
+          respond_all(state, caster, s, responses, now_us, outs)
 
         if next_s.status != :running do
           budget =
@@ -2780,7 +2842,18 @@ defmodule VoxelRegion.World.Structures do
 
           {next_s, Enum.reverse(next_outs), item.contact, budget, [], fired + 1}
         else
-          run_triggers(next_s, rest, budget, queue, caster, tick, catalog, now_us, fired + 1, next_outs)
+          run_triggers(
+            next_s,
+            rest,
+            budget,
+            queue,
+            caster,
+            tick,
+            state,
+            now_us,
+            fired + 1,
+            next_outs
+          )
         end
 
       :exhausted ->
@@ -2791,11 +2864,12 @@ defmodule VoxelRegion.World.Structures do
               queue ++
                 [%{since: tick, rule: item.rule, outcome: item.outcome, contact: item.contact}]
 
-        run_triggers(s, rest, budget, queue, caster, tick, catalog, now_us, fired, outs)
+        run_triggers(s, rest, budget, queue, caster, tick, state, now_us, fired, outs)
     end
   end
 
   # 速率耦合扰乱反噬（目录 v6 R5）：共处可写体素内活跃燃烧功率 + 本拍黏滞减速耗散功率按 disturbance_per_kw 计入结构 env。
+  defp rate_disturbance_env(_, %{fold_state: phase}, _, _) when phase != :unfolded, do: 0.0
   defp rate_disturbance_env(_state, _s, %{anchor_type: @body_anchor}, _catalog), do: 0.0
 
   defp rate_disturbance_env(state, %Structure{id: id, rate_mods: mods}, body, %Catalog{
@@ -2822,18 +2896,10 @@ defmodule VoxelRegion.World.Structures do
   defp rate_disturbance_env(_state, _s, _body, _catalog), do: 0.0
 
   # 接触事件即时触发执行（C3/C5）：按优先级依次执行各触发中的响应（如 contact.hit → resp.adjust），遇 resp.release 立即终止。
-  defp apply_contact_triggers(s, triggered, catalog, now_us \\ nil) do
+  defp apply_contact_triggers(state, caster, s, triggered, now_us \\ nil) do
     Enum.reduce_while(triggered, {s, [], nil}, fn trigger, {curr_s, outs, _ending} ->
       {next_s, resp_outs} =
-        Enum.reduce_while(trigger.responses, {curr_s, outs}, fn resp, {st, acc} ->
-          {updated, out} = Structure.respond(st, resp, catalog, now_us)
-
-          if updated.status == :running do
-            {:cont, {updated, acc ++ [out]}}
-          else
-            {:halt, {updated, acc ++ [out]}}
-          end
-        end)
+        respond_all(state, caster, curr_s, trigger.responses, now_us, outs)
 
       if next_s.status != :running do
         {:halt, {next_s, resp_outs, release_end(trigger.contact)}}
@@ -2841,6 +2907,7 @@ defmodule VoxelRegion.World.Structures do
         {:cont, {next_s, resp_outs, nil}}
       end
     end)
+    |> then(fn {final, outs, ending} -> {final, Enum.reverse(outs), ending} end)
   end
 
   # 投射物提交点（〈遇〉命中）：按优先级取第一个带〈散〉的触发。事件驱动、不计入每拍触发预算。
@@ -3529,6 +3596,7 @@ defmodule VoxelRegion.World.Structures do
             {:error, reason}
 
           {:ok, next_s, out} ->
+            if next_s.fold || next_s.appearance, do: log_optics(next_s)
             {site, state} = site_at(state, entry.body)
             {state, deposit} = execute(state, site, out.requests)
             state = account(state, [out.ledger], deposit)

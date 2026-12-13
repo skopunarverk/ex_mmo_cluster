@@ -650,28 +650,33 @@ defmodule VoxelRegion.Magic.Cost do
     # 出生时的结构（报价用的出生值，不进入世界，id 无意义）：发光、活动与出生装载都从这里读。
     born = Structure.new({0, 0}, group, upkeep, 0)
     env = Structure.environment(site.ambient_k, [], false, catalog)
-    activity_w = if born.activity, do: born.activity.power_w, else: 0
+    glow_w = Structure.emission_w(born)
+
+    activity_w =
+      if born.activity && not Structure.folded?(born), do: born.activity.power_w, else: 0
+
     tick_s = Structure.tick_ms() / 1000
     born_load = born.e_op_mj + abs(born.e_th_mj)
-    born_upkeep_w = upkeep_w(upkeep, born_load, env, catalog)
+    born_upkeep_w = upkeep_w(born, born_load, env, catalog)
 
     # 出生一拍的运转出账（T13）：运行 + 修复 + 发光按整拍，活动按本拍内的存续（τ 可能短于一拍）。
     first_tick_j =
-      (born_upkeep_w + born.glow_w) * tick_s +
+      (born_upkeep_w + glow_w) * tick_s +
         activity_w * min(tick_s, if(born.activity, do: born.activity.duration_s, else: 0))
 
     # 静持可察觉功率（§4.2，v2.9 A5）：leak_heat_fraction × (出生时 P_run + P_rep，env = 1) + glow_w。
     # 热端口自身的放热是效果本身，不计入；活动整笔计为灵炁辐射（§5.3.3 R3），也不计入。
     detect_w =
       catalog.runtime.leak_heat_fraction *
-        upkeep_w(upkeep, born_load, 1, catalog) + born.glow_w
+        upkeep_w(born, born_load, 1, catalog) + glow_w
 
     %{
-      x0: born_load / upkeep.e_cap_mj,
-      x_star: Structure.steady_load(upkeep, env, 0, catalog),
-      p_maint_w: born_upkeep_w + born.glow_w + activity_w,
-      first_tick_min_mj: upkeep.e_min_mj + round(first_tick_j * 1000),
-      life_s: life_s(born, upkeep, env, born.glow_w + activity_w, catalog),
+      x0: Structure.load_ratio(born),
+      initial_cap_mj: Structure.capacity_mj(born),
+      x_star: Structure.steady_load(born, env, 0, catalog),
+      p_maint_w: born_upkeep_w + glow_w + activity_w,
+      first_tick_min_mj: born.e_min_mj + round(first_tick_j * 1000),
+      life_s: life_s(born, env, glow_w + activity_w, catalog),
       detect_w: detect_w
     }
   end
@@ -719,7 +724,7 @@ defmodule VoxelRegion.Magic.Cost do
 
   # 运行 + 修复损耗（W）：P_run(E) + e_r·min(D, R_max)，D 按装载 x = E / E_cap（§4.3；P1 无供能）。
   defp upkeep_w(upkeep, load_mj, env, catalog) do
-    x = load_mj / upkeep.e_cap_mj
+    x = load_mj / Structure.capacity_mj(upkeep)
 
     Structure.running_loss_w(upkeep, load_mj, catalog) +
       Structure.repair_unit_cost_j(upkeep, catalog) *
@@ -731,17 +736,17 @@ defmodule VoxelRegion.Magic.Cost do
 
   # 预计寿命（§4.2，C1-13）：能量切片求积 Σ h / drain(E_min + (k + ½)·h)，h = (E₀_op − E_min) / n，n = 目录
   # `quote_life_slices`；drain(E) = P_run + P_rep + 发光 + 活动 − 供能（P1 无供能），热份额按出生值计。
-  defp life_s(born, upkeep, env, fixed_w, %Catalog{runtime: rt} = catalog) do
+  defp life_s(born, env, fixed_w, %Catalog{runtime: rt} = catalog) do
     slices = rt.quote_life_slices
-    h_mj = (born.e_op_mj - upkeep.e_min_mj) / slices
+    h_mj = (born.e_op_mj - born.e_min_mj) / slices
 
     if h_mj <= 0 do
       0.0
     else
       Enum.sum(
         for k <- 0..(slices - 1) do
-          load_mj = upkeep.e_min_mj + (k + 0.5) * h_mj + abs(born.e_th_mj)
-          h_mj / 1000 / (upkeep_w(upkeep, load_mj, env, catalog) + fixed_w)
+          load_mj = born.e_min_mj + (k + 0.5) * h_mj + abs(born.e_th_mj)
+          h_mj / 1000 / (upkeep_w(born, load_mj, env, catalog) + fixed_w)
         end
       )
     end
@@ -763,12 +768,12 @@ defmodule VoxelRegion.Magic.Cost do
   end
 
   # T5：E₀_op + |E_th0| ≤ E_cap；〈辉〉功率 ≤ Φ_cap（〈链〉功率为 P2）。
-  defp violations(:capacity, %{group: group, upkeep: upkeep}, _catalog) do
+  defp violations(:capacity, %{group: group, upkeep: upkeep, runtime: runtime}, _catalog) do
     load_mj = glyph(group.energy, "energy.load").params["energy_mj"] + abs(upkeep.e_th0_mj)
     glow_w = Enum.find_value(group.quality, 0, &(&1.id == "cpl.glow" && &1.params["power_w"]))
 
     [
-      load_mj > upkeep.e_cap_mj && %{load_mj: load_mj, e_cap_mj: upkeep.e_cap_mj},
+      load_mj > runtime.initial_cap_mj && %{load_mj: load_mj, e_cap_mj: runtime.initial_cap_mj},
       Enum.any?(
         group.energy,
         &(&1.id == "feed.chain" and &1.params["power_w"] > upkeep.phi_cap_w)
