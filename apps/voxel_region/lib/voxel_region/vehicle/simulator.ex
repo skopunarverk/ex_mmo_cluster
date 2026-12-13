@@ -12,7 +12,8 @@ defmodule VoxelRegion.Vehicle.Simulator do
 
   alias MmoContracts.Vehicle.{ControlInput, Passenger, PowerEnvelope, Spec, State}
   alias MmoContracts.VoxelMaterialCatalog
-  alias VoxelRegion.Vehicle.{Propulsion, Repulsor}
+  alias VoxelRegion.RigidMotion
+  alias VoxelRegion.Vehicle.{Propulsion, Repulsor, WorldBridge}
 
   @fixed_hz 60
   @dt 1.0 / @fixed_hz
@@ -41,7 +42,8 @@ defmodule VoxelRegion.Vehicle.Simulator do
     :propulsion,
     :state,
     :sim_tick,
-    :ground_y_m
+    :ground_y_m,
+    :world_bridge
   ]
 
   @type t :: %__MODULE__{}
@@ -57,6 +59,8 @@ defmodule VoxelRegion.Vehicle.Simulator do
     ambient_k = Keyword.get(opts, :ambient_temp_k, 293.15) * 1.0
     yaw = Keyword.get(opts, :yaw_rad, 0.0) * 1.0
     server_us = Keyword.get(opts, :server_us, 0)
+    bridge = Keyword.get(opts, :world_bridge)
+    {floor_y, _, _, kind, density} = initial_surface(bridge, spec.kind, ox, oz, yaw, ground_y)
 
     passengers =
       Keyword.get_lazy(opts, :passengers, fn ->
@@ -70,25 +74,24 @@ defmodule VoxelRegion.Vehicle.Simulator do
       Propulsion.step(prop, controls, %{
         ambient_temp_k: ambient_k,
         passengers: passengers,
-        altitude_agl_m: oy - ground_y
+        altitude_agl_m: oy - floor_y
       })
 
-    {floor_y, env, bank} =
+    env = %{env | substrate_kind: kind, substrate_density_kg_m3: density}
+
+    {env, bank} =
       if spec.kind == :mass_repulsor do
-        substrate = substrate_at(ox, oz, ground_y)
         bank = Repulsor.new(spec.anima_cell_count)
 
         env = %{
           env
-          | substrate_kind: substrate.kind,
-            substrate_density_kg_m3: substrate.density_kg_m3,
-            anima_capacity_j: bank.capacity_mj / 1000,
+          | anima_capacity_j: bank.capacity_mj / 1000,
             anima_remaining_j: bank.balance_mj / 1000
         }
 
-        {substrate.surface_y, env, bank}
+        {env, bank}
       else
-        {ground_y, env, nil}
+        {env, nil}
       end
 
     pos = {ox * 1.0, max(oy * 1.0, floor_y), oz * 1.0}
@@ -116,9 +119,31 @@ defmodule VoxelRegion.Vehicle.Simulator do
       propulsion: prop,
       state: state,
       sim_tick: 0,
-      ground_y_m: ground_y
+      ground_y_m: ground_y,
+      world_bridge: bridge
     }
   end
+
+  defp initial_surface(nil, kind, _, _, _, ground) when kind != :mass_repulsor,
+    do: {ground, 0.0, 0.0, :flat, 0.0}
+
+  defp initial_surface(bridge, kind, x, z, yaw, ground),
+    do: terrain_surface(kind, x, z, yaw, bridge || ground)
+
+  @doc "席位裁决成功后立即同步驾驶和步行姿态，非席位命令不改变乘员。"
+  def station_transition(sim, {action, actor, _})
+      when action in [:claim_station, :release_station] do
+    mode = if action == :claim_station, do: :piloting, else: :walking_deck
+
+    update_in(sim.state.passengers, fn passengers ->
+      Enum.map(passengers, fn
+        %{id: ^actor} = p -> %{p | mode: mode}
+        p -> p
+      end)
+    end)
+  end
+
+  def station_transition(sim, _), do: sim
 
   @doc "默认两位乘员：船长（舵位，75 kg）与副手/司炉员（70 kg，按载具甲板布局自动站位）。"
   @spec default_crew(Spec.t()) :: [Passenger.t()]
@@ -194,7 +219,7 @@ defmodule VoxelRegion.Vehicle.Simulator do
         %{sim.state | ledger: next_prop.ledger},
         next_envelope,
         controls,
-        ground_y,
+        sim.world_bridge || ground_y,
         next_tick,
         server_us
       )
@@ -220,7 +245,7 @@ defmodule VoxelRegion.Vehicle.Simulator do
           State.t(),
           PowerEnvelope.t(),
           ControlInput.t(),
-          float(),
+          float() | WorldBridge.t(),
           non_neg_integer(),
           non_neg_integer()
         ) :: State.t()
@@ -229,11 +254,12 @@ defmodule VoxelRegion.Vehicle.Simulator do
         %State{} = st,
         %PowerEnvelope{} = env,
         %ControlInput{} = controls,
-        ground_y,
+        terrain,
         next_tick,
         server_us
       ) do
-    {st, env, torque} = apply_support(spec, st, env, controls, ground_y)
+    {st, env, torque, {support_x, support_z}} = apply_support(spec, st, env, controls, terrain)
+    ground_y = if is_number(terrain), do: terrain, else: st.ground_y_m
     mass = max(env.mass_kg, 1.0)
     {px, py, pz} = st.pos
     {vx, vy, vz} = st.vel
@@ -306,8 +332,8 @@ defmodule VoxelRegion.Vehicle.Simulator do
     eff_drag_vert = if venting_dive?, do: f_drag_vert * 0.22, else: f_drag_vert
     f_vent_dive = if venting_dive?, do: -mass * 15.0, else: 0.0
 
-    fx = f_fwd_total * elem(fwd, 0) + f_lat_total * elem(right, 0) + f_ground_x
-    fz = f_fwd_total * elem(fwd, 2) + f_lat_total * elem(right, 2) + f_ground_z
+    fx = f_fwd_total * elem(fwd, 0) + f_lat_total * elem(right, 0) + f_ground_x + support_x
+    fz = f_fwd_total * elem(fwd, 2) + f_lat_total * elem(right, 2) + f_ground_z + support_z
     fy = env.buoyancy_n - env.weight_n + eff_drag_vert + f_vent_dive
 
     ax = fx / mass
@@ -345,9 +371,8 @@ defmodule VoxelRegion.Vehicle.Simulator do
     raw_py = py + nvy * @dt
     npz = pz + nvz * @dt
 
-    # 战车使用丘陵，浮舟使用三段地层，其他载具使用平坦起降台。
-    {surf_y, terrain_pitch, terrain_roll} =
-      terrain_surface(spec.kind, npx, npz, st.yaw_rad, ground_y)
+    {surf_y, terrain_pitch, terrain_roll, kind, density} =
+      terrain_surface(spec.kind, npx, npz, st.yaw_rad, terrain)
 
     {npy, nvy, grounded} =
       if raw_py <= surf_y do
@@ -481,7 +506,7 @@ defmodule VoxelRegion.Vehicle.Simulator do
         npitch,
         nroll,
         nyaw_rate,
-        ground_y,
+        terrain,
         t_s
       )
 
@@ -498,16 +523,17 @@ defmodule VoxelRegion.Vehicle.Simulator do
         pitch_rate: npitch_rate,
         roll_rate: nroll_rate,
         grounded: grounded,
-        ground_y_m: ground_y,
+        ground_y_m:
+          if(is_number(terrain) and spec.kind != :mass_repulsor, do: ground_y, else: surf_y),
         propeller_angle_rad: (nport_angle + nstbd_angle) * 0.5,
         port_prop_angle_rad: nport_angle,
         starboard_prop_angle_rad: nstbd_angle,
         passengers: next_passengers,
-        envelope: env,
+        envelope: %{env | substrate_kind: kind, substrate_density_kg_m3: density},
         controls: controls
     }
 
-    settle_support(spec, next, ground_y)
+    settle_support(spec, next, terrain)
   end
 
   @doc "演示地层。分区标签按中心线切换，物性在边缘两侧各 2.5 米连续过渡。"
@@ -533,24 +559,32 @@ defmodule VoxelRegion.Vehicle.Simulator do
   defp apply_support(%{kind: :mass_repulsor} = spec, st, env, c, ground) do
     corners = corners(spec, st, env, ground)
 
+    source =
+      case ground do
+        %WorldBridge{} ->
+          %{world: ground, mass_kg: env.mass_kg, previous_radius_m: st.controls.repulsor_radius_m}
+
+        _ ->
+          @bedrock_density
+      end
+
     {bank, ledger, loads} =
-      Repulsor.engage(st.repulsor, st.ledger, corners, c, @dt, @bedrock_density)
+      Repulsor.engage(st.repulsor, st.ledger, corners, c, @dt, source)
 
     env = %{
       env
       | buoyancy_n: loads.force,
+        yaw_torque_nm: env.yaw_torque_nm + loads.yaw,
         damping_heat_w: loads.heat,
         anima_maintenance_w: loads.maintenance_w
     }
 
-    {%{st | repulsor: bank, ledger: ledger}, env, {loads.pitch, loads.roll}}
+    {%{st | repulsor: bank, ledger: ledger}, env, {loads.pitch, loads.roll}, {loads.x, loads.z}}
   end
 
-  defp apply_support(_, st, env, _, _), do: {st, env, nil}
+  defp apply_support(_, st, env, _, _), do: {st, env, nil, {0.0, 0.0}}
 
   defp settle_support(%{kind: :mass_repulsor} = spec, st, ground) do
-    {px, _, pz} = st.pos
-    soil = substrate_at(px, pz, ground)
     corners = corners(spec, st, st.envelope, ground)
 
     {bank, ledger, env} =
@@ -560,12 +594,39 @@ defmodule VoxelRegion.Vehicle.Simulator do
       st
       | repulsor: bank,
         ledger: ledger,
-        ground_y_m: soil.surface_y,
-        envelope: %{env | substrate_kind: soil.kind, substrate_density_kg_m3: soil.density_kg_m3}
+        envelope: env
     }
   end
 
   defp settle_support(_, st, _), do: st
+
+  defp corners(spec, st, env, %WorldBridge{} = bridge) do
+    {cx, cy, cz} = spec.center_of_mass
+    {dx, dy, dz} = env.com_shift_m
+    rotate = &local_vec_to_world(&1, st.yaw_rad, st.pitch_rad, st.roll_rad)
+
+    # 依次绕世界负 Y、偏航后的 Z、俯仰后的 X 转动。轴同时供角速度合成与广义力矩投影。
+    {rx, ry, rz} = roll_axis = rotate.({1, 0, 0})
+    {px, _, pz} = pitch_axis = local_vec_to_world({0, 0, 1}, st.yaw_rad, 0, 0)
+
+    omega =
+      {rx * st.roll_rate + px * st.pitch_rate, ry * st.roll_rate - st.yaw_rate,
+       rz * st.roll_rate + pz * st.pitch_rate}
+
+    motion = %RigidMotion{position_m: st.pos, velocity_m_s: st.vel, omega_rad_s: omega}
+    com = RigidMotion.point(motion, rotate.({cx + dx, cy + dy, cz + dz})).position_m
+
+    for %{id: id, pos: pos} <- spec.repulsor_units do
+      %{
+        id: id,
+        bridge: bridge,
+        point: RigidMotion.point(motion, rotate.(pos)),
+        com: com,
+        pitch_axis: pitch_axis,
+        roll_axis: roll_axis
+      }
+    end
+  end
 
   defp corners(spec, st, env, ground) do
     {px, py, pz} = st.pos
@@ -862,7 +923,9 @@ defmodule VoxelRegion.Vehicle.Simulator do
     nwz = wz + nvz * @dt
 
     ground_y =
-      if kind == :mass_repulsor, do: substrate_at(nwx, nwz, ground_y).surface_y, else: ground_y
+      if kind == :mass_repulsor or is_struct(ground_y, WorldBridge),
+        do: elem(terrain_surface(kind, nwx, nwz, ship_yaw, ground_y), 0),
+        else: ground_y
 
     if raw_wy <= ground_y do
       %{
@@ -1230,8 +1293,13 @@ defmodule VoxelRegion.Vehicle.Simulator do
   defp avoid_furnace(_other_kind, _old, {nx, nz}), do: {nx, nz}
 
   # 陆地战车连续起伏丘陵地形高程与解析坡度（供 60 Hz 悬挂与表观重力直接消费）
-  defp terrain_surface(:mass_repulsor, px, pz, _yaw, ground_y),
-    do: {substrate_at(px, pz, ground_y).surface_y, 0.0, 0.0}
+  defp terrain_surface(_, px, pz, yaw, %WorldBridge{} = bridge),
+    do: WorldBridge.terrain_at(bridge, px, pz, yaw)
+
+  defp terrain_surface(:mass_repulsor, px, pz, _yaw, ground_y) do
+    soil = substrate_at(px, pz, ground_y)
+    {soil.surface_y, 0.0, 0.0, soil.kind, soil.density_kg_m3}
+  end
 
   defp terrain_surface(:ground_vehicle, px, pz, yaw, ground_y) do
     amp = 1.35
@@ -1245,10 +1313,10 @@ defmodule VoxelRegion.Vehicle.Simulator do
     # 沿车头 (+fwd) 与右舷 (+right) 方向投影地形坡度
     slope_fwd = dh_dx * cy + dh_dz * sy
     slope_right = dh_dx * -sy + dh_dz * cy
-    {h, :math.atan(slope_fwd), -:math.atan(slope_right)}
+    {h, :math.atan(slope_fwd), -:math.atan(slope_right), :flat, 0.0}
   end
 
-  defp terrain_surface(_air_kind, _px, _pz, _yaw, ground_y), do: {ground_y, 0.0, 0.0}
+  defp terrain_surface(_air_kind, _px, _pz, _yaw, ground_y), do: {ground_y, 0.0, 0.0, :flat, 0.0}
 
   defp sync_passengers_world(passengers, pos, vel, yaw, pitch, roll, yaw_rate) do
     Enum.map(passengers, fn pax ->

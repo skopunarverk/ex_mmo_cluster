@@ -1,6 +1,6 @@
 # 从玩家装配到多人驾驶
 
-2026-12-13 · M-V1 · `feat/airship-prototype` 基线 `4eeddba6`。本稿接续[本地网格方案 A](2026-12-12-local-grid-vehicle-design.md)，取代其第 6 节的接入顺序。当前可执行范围是隔离的 Linux 服务端和回环 HTTP probe/compatibility。Hello 65、Gate、生产 World、固定航线、客户端与发布目录保持原状。
+2026-12-13 · M-V1 至 M-V2 主线接入切片 · `feat/airship-prototype`。本稿接续[本地网格方案 A](2026-12-12-local-grid-vehicle-design.md)，取代其第 6 节的接入顺序。当前可执行范围是 Linux 服务端的 [Vehicle 公共入口](../../../apps/voxel_region/lib/voxel_region/vehicle.ex)、只读 World 宏格快照和回环 HTTP probe/compatibility。Hello 65、Gate、生产 World、固定航线、客户端与发布目录保持原状。
 
 ## 决策依据与边界
 
@@ -90,4 +90,29 @@ stateDiagram-v2
 
 在 WSL 使用任务指定工具链和缓存执行 `mix test apps/voxel_region/test/vehicle_airship_test.exs apps/voxel_region/test/vehicle_control_router_test.exs --no-start`，前者覆盖共享 ControlInput、乘员与展示兼容。命令、版本、原始输出及 JSON 见 `.demo/observe/universal-control-stage1/report.md`。
 
-2026-12-13 M-V1 已实跑。改前无 control_profile，接桥前 HTTP 缺少同一字段，重名控件反例原先错误通过编译。修正后 15 项原有测试与 8 项新测试全部通过，无编译警告。已覆盖反装转向、混装多行分配、接管后下一拍、近身开关与真实负势保持。M-V2 至 M-V4 尚未接线或验收。
+2026-12-13 M-V1 在 `4eeddba6` 基线上实跑。改前无 control_profile，接桥前 HTTP 缺少同一字段，重名控件反例原先错误通过编译。修正后 15 项原有测试与 8 项新测试全部通过，无编译警告。已覆盖反装转向、混装多行分配、接管后下一拍、近身开关与真实负势保持。
+
+### M-V2 主线接入切片 · 2026-12-13
+
+在合并基线 `f1bd63d6` 上先验证服务端纯运行时。依据同版 [Assembly](../../../apps/voxel_region/lib/voxel_region/assembly.ex) 的体积积分约定，装配直接继承质量、质心与惯量，局部演示格才按 1 m 箱体独立求矩。宏格承载功能，点载与微格只参与装配质量属性。按 [World.material_snapshot](../../../apps/voxel_region/lib/voxel_region/world.ex) 的格占用和序号取一次不可变快照，宏格按满格计，不推测细化槽或部分液位。参考 [中心差分](https://numpy.org/doc/stable/reference/generated/numpy.gradient.html)，以米制高程邻点投影到前、右轴，碰撞仍取本列顶面。沿用 [RigidMotion.point](../../../apps/voxel_region/lib/voxel_region/rigid_motion.ex) 的刚体挂点速度、[MassCoupling](../../../apps/voxel_region/lib/voxel_region/magic/mass_coupling.ex) 的世界系载荷、[FieldEnergy](../../../apps/voxel_region/lib/voxel_region/magic/field_energy.ex) 的势权重上界和原逐角毫焦账。静态地层承受反作用，本切片不写回世界。
+
+验收由 `vehicle_world_bridge_test.exs` 逐例构造独立网格、真实预制件和 Damage 目录。仅快照用例启动受监督 World（空基底替身、隔离临时目录、公共编辑入口）。用 Vehicle 命令、步进与快照核对空挂点、重复控制、张量、缺密度、石阶坡向和接地、交接与驱动、石水悬高差、空谷下落、负势冻结与两笔毫焦等式。共享静态契约与耦合边界还需回归原两组载具、Assembly、CoupledAssembly 和 Magic.MassCoupling。WSL 命令与完整结果见 `.demo/observe/mv2-mainline-bridge/report.md`。
+
+```mermaid
+flowchart LR
+  A[Assembly + 宏格角色] --> G[Grid + ControlCompiler]
+  G --> V[Vehicle]
+  C[多乘员命令] --> R[ControlRouter] --> V
+  W[World.material_snapshot] --> B[WorldBridge]
+  B -->|列顶与坡度| S[Simulator]
+  B -->|球内质量| M[Magic.MassCoupling]
+  M --> P[Repulsor 毫焦账]
+  V --> S
+  P --> S
+  S -->|乘员同步| R
+  S --> T[Vehicle.snapshot]
+```
+
+**标定与实跑。** 真实宏格满增益按 0.24 J/kg 请求，半径 10 m 的一米厚水层可托起内置浮舟。沿用主线配对阻尼，按 [Box2D 阻尼说明](https://box2d.org/documentation/md_simulation.html) 对固定步长下强阻尼的约束，将阻尼映射为每秒至多 0.12，且总加权阻尼系数不超过整船质量的每秒 6 倍（60 Hz 平动项单步至多 10%）。这些数值只标定本次载具。质量权重由主线单位强度势取得，同半径直接复用上拍末势与实际强度的比值。旧固定阻尼在四层石地第 30 拍将横向速度放大至 21.96 m/s，修正后为 0.15 m/s。解除担保按快照总质量与球包围盒最大质量的较小值预限强度，实际按各角解除额向上取整。大快照可能保守限幅。
+
+M-V2 **服务端接入切片已完成**。WSL 指定六组 58 项通过，含新增 7 项、原载具 23 项，零编译警告。接管后履带车实际登阶，浮舟第 600 拍距石层 4.38 m、距水层 2.79 m，吸引过程逐拍毫焦差为零。当前碰撞取所在列顶，完整惯量随 Spec 提供，姿态仍沿用既有载具积分器。上方路线中的在线装配支付、动态页更新、混合执行器和 World 能源写回仍待接入。M-V3 的会话身份、跨 Scene 权威及 QUIC 复制、M-V4 的生产根与双客户端验收均未开展。

@@ -6,10 +6,26 @@ defmodule VoxelRegion.Vehicle.Repulsor do
 
   alias VoxelRegion.AnimaField
   alias VoxelRegion.Magic.Catalog
+  alias VoxelRegion.Vehicle.WorldBridge
 
   @q_base 0.00517
   @damping 0.52
   @stone_mu 500.0
+
+  # 一米薄层标定，强度单位 J/kg，阻尼和整船平动衰减率上限单位均为每秒。
+  @voxel_q 0.24
+  @voxel_b 0.12
+  @decay_per_s 6.0
+  @zero_load %{
+    x: 0.0,
+    force: 0.0,
+    z: 0.0,
+    pitch: 0.0,
+    roll: 0.0,
+    yaw: 0.0,
+    heat: 0.0,
+    potential: 0.0
+  }
 
   defstruct [:params, :capacity_mj, :balance_mj, q: 0.0, potential_j: 0.0, reserves_mj: %{}]
 
@@ -32,15 +48,20 @@ defmodule VoxelRegion.Vehicle.Repulsor do
   end
 
   @doc "在旧位姿结算本拍调参和维持费，返回可施加的合力与广义力矩。"
-  def engage(bank, ledger, corners, c, dt, max_density) do
+  def engage(bank, ledger, corners, c, dt, source) do
     l = c.repulsor_radius_m
+
+    {q_base, b_base} =
+      if is_map(source),
+        do: {@voxel_q, @voxel_b},
+        else: {@q_base, @damping}
 
     requested =
       if c.burner_lit and not c.emergency_vent,
-        do: @q_base * c.burner_open * c.repulsor_q_scale,
+        do: q_base * c.burner_open * c.repulsor_q_scale,
         else: 0.0
 
-    damping = if c.repulsor_damping_on and not c.emergency_vent, do: @damping, else: 0.0
+    damping = if c.repulsor_damping_on and not c.emergency_vent, do: b_base, else: 0.0
     recovered = recover(bank, dt)
     balance = bank.balance_mj + recovered
     old = round(bank.potential_j * 1000)
@@ -51,36 +72,32 @@ defmodule VoxelRegion.Vehicle.Repulsor do
     leak =
       round(
         dt * 1000 *
-          (abs(requested / @q_base) * 2400 + 600 * damping / @damping +
+          (abs(requested / q_base) * 2400 + 600 * damping / b_base +
              repair_w)
       )
 
-    {q, b, paid} =
+    {q, loads, paid} =
       if balance - reserve(bank) >= leak do
-        {limit(requested, l, corners, max_density, balance - leak, old, bank.capacity_mj),
-         damping, leak}
+        current = coupled_mass(source, corners, l, bank)
+        count = length(corners)
+        peak = count * peak_mass(source, l)
+
+        q =
+          limit(
+            requested,
+            count,
+            peak * 1000,
+            current * 1000,
+            balance - leak,
+            old,
+            bank.capacity_mj
+          )
+
+        b = damping_rate(source, damping, current)
+        {q, loads(corners, l, q, b), leak}
       else
-        {0.0, 0.0, 0}
+        {0.0, @zero_load, 0}
       end
-
-    loads =
-      Enum.reduce(
-        corners,
-        %{force: 0.0, pitch: 0.0, roll: 0.0, heat: 0.0, potential: 0.0},
-        fn corner, sum ->
-          {support, u} = half_space(corner.h, l, corner.rho, q)
-          drag = b * corner.rho * max(1 - (corner.h / l) ** 2, 0.0) ** 2
-          force = support - drag * corner.v
-
-          %{
-            force: sum.force + force,
-            pitch: sum.pitch + force * corner.pitch_arm,
-            roll: sum.roll + force * corner.roll_arm,
-            heat: sum.heat + drag * corner.v * corner.v,
-            potential: sum.potential + u
-          }
-        end
-      )
 
     # 参数释放的能量从本地结构泄放，不用建场释放的负参数功给自己担保。
     work = round(loads.potential * 1000) - old
@@ -99,22 +116,78 @@ defmodule VoxelRegion.Vehicle.Repulsor do
     {bank, ledger, Map.put(loads, :maintenance_w, paid / 1000 / dt)}
   end
 
-  # 在最密地层、零高度预核本拍可能达到的最大负势，防止先做功后补担保。
-  # 若减弱吸引，需同时支付旧负势解除差额：B >= 峰值 + max(旧欠额 - 当前额度, 0)。
-  defp limit(request, l, corners, rho_max, balance, old, capacity) do
-    count = length(corners)
-    peak = count * elem(half_space(0.0, l, rho_max, 1.0), 1) * 1000
-    current = Enum.sum_by(corners, fn c -> elem(half_space(c.h, l, c.rho, 1.0), 1) * 1000 end)
+  # 势对强度线性，单位强度的势数值就是参与径向阻尼的加权质量。
+  # 同一静态快照、同一半径下，步首与上拍结算位姿相同，可直接使用已结算的势。
+  defp coupled_mass(%{previous_radius_m: l}, _, l, %{q: q, potential_j: u}) when q != 0, do: u / q
 
-    if request < 0.0 do
-      # 每角向上取整至毫焦，另留合计舍入的一个毫焦。
-      budget = max(balance - count - 1, 0)
-      headroom = max(budget + min(old, 0), 0)
-      release_limit = if peak > current, do: headroom / (peak - current), else: -request
-      -min(-request, min(budget / peak, release_limit))
-    else
-      funded = if current > 0, do: max(balance + old, 0) / current, else: request
-      min(request, min(capacity / peak, funded))
+  defp coupled_mass(_, corners, l, _) do
+    Enum.sum_by(corners, fn c -> elem(sample(c, l, 1.0, 0.0), 2) end)
+  end
+
+  defp loads(corners, l, q, b) do
+    Enum.reduce(corners, @zero_load, fn c, sum ->
+      {{fx, fy, fz}, {pitch, roll, yaw}, u, heat, _} = sample(c, l, q, b)
+
+      %{
+        x: sum.x + fx,
+        force: sum.force + fy,
+        z: sum.z + fz,
+        pitch: sum.pitch + pitch,
+        roll: sum.roll + roll,
+        yaw: sum.yaw + yaw,
+        heat: sum.heat + heat,
+        potential: sum.potential + u
+      }
+    end)
+  end
+
+  defp sample(%{bridge: bridge} = c, l, q, b) do
+    unit = Map.merge(c.point, %{radius_m: l, q_j_kg: q, b_per_s: b})
+
+    {force, {_, ty, _} = torque, u, heat, release} =
+      WorldBridge.sample_repulsor_corner(bridge, unit, c.com)
+
+    {force, {dot(torque, c.pitch_axis), dot(torque, c.roll_axis), -ty}, u, heat, release}
+  end
+
+  defp sample(c, l, q, b) do
+    {support, u} = half_space(c.h, l, c.rho, q)
+    drag = b * c.rho * max(1 - (c.h / l) ** 2, 0.0) ** 2
+    force = support - drag * c.v
+
+    {{0.0, force, 0.0}, {force * c.pitch_arm, force * c.roll_arm, 0.0}, u, drag * c.v * c.v,
+     max(-u, 0.0)}
+  end
+
+  defp dot({x, y, z}, {a, b, c}), do: x * a + y * b + z * c
+
+  # 与主线 FieldEnergy 一致，每个微元的势权重至多为一，任意位置的球内质量
+  # 同时受快照总质量和包围盒内最多格数限制。演示半空间仍用最密地层的零高度峰值。
+  defp peak_mass(%{world: b}, l), do: min(b.mass_kg, ceil(2 * l) ** 3 * b.max_density)
+  defp peak_mass(rho, l), do: elem(half_space(0.0, l, rho, 1.0), 1)
+
+  # 厚地层的径向阻尼随质量累加。按整船质量限制总阻尼系数，避免单拍反向加速。
+  defp damping_rate(%{mass_kg: mass}, b, current) when current > 0,
+    do: min(b, @decay_per_s * mass / current)
+
+  defp damping_rate(_, b, _), do: b
+
+  # 若减弱吸引，需同时支付旧负势解除差额。
+  defp limit(request, count, peak, current, balance, old, capacity) do
+    cond do
+      peak == 0 ->
+        request
+
+      request < 0.0 ->
+        # 每角向上取整至毫焦，另留合计舍入的一个毫焦。
+        budget = max(balance - count - 1, 0)
+        headroom = max(budget + min(old, 0), 0)
+        release_limit = if peak > current, do: headroom / (peak - current), else: -request
+        -min(-request, min(budget / peak, release_limit))
+
+      true ->
+        funded = if current > 0, do: max(balance + old, 0) / current, else: request
+        min(request, min(capacity / peak, funded))
     end
   end
 
@@ -135,8 +208,8 @@ defmodule VoxelRegion.Vehicle.Repulsor do
   def settle(bank, ledger, corners, l, env) do
     {potential, reserves} =
       Enum.reduce(corners, {0.0, %{}}, fn c, {total, locks} ->
-        {_, u} = half_space(c.h, l, c.rho, bank.q)
-        {total + u, Map.put(locks, c.id, ceil(max(-u, 0.0) * 1000))}
+        {_, _, u, _, release} = sample(c, l, bank.q, 0.0)
+        {total + u, Map.put(locks, c.id, ceil(release * 1000))}
       end)
 
     motion = round(bank.potential_j * 1000) - round(potential * 1000)

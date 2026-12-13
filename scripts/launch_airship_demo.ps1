@@ -9,10 +9,19 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$RepoName = Split-Path -Leaf $RepoRoot
+$ParentDir = Split-Path -Parent $RepoRoot
+$ClientDir = if ($RepoName -eq "ex_mmo_cluster-airship" -and (Test-Path (Join-Path $ParentDir "Voxim-airship\Voxim.uproject"))) {
+    Join-Path $ParentDir "Voxim-airship"
+} else {
+    Join-Path $ParentDir "Voxim"
+}
+$WslRepoRoot = "/mnt/" + $RepoRoot.Substring(0, 1).ToLower() + ($RepoRoot.Substring(2) -replace '\\', '/')
 $AutoFlag = if ($ManualStart) { "0" } else { "1" }
 
-Write-Host "[1/2] Starting WSL Elixir Airship DemoServer on http://127.0.0.1:$Port ..."
-$wslProc = Start-Process -FilePath "wsl.exe" -ArgumentList @("-d", "Ubuntu-22.04", "--", "bash", "/mnt/d/hemifuture/ex_mmo_cluster-airship/scripts/run_airship_demo.sh") -PassThru
+Write-Host "[1/2] Starting WSL Elixir Airship DemoServer on http://127.0.0.1:$Port ($RepoRoot) ..."
+$wslProc = Start-Process -FilePath "wsl.exe" -ArgumentList @("-d", "Ubuntu-22.04", "--", "bash", "$WslRepoRoot/scripts/run_airship_demo.sh") -PassThru
 
 $ready = $false
 for ($i = 0; $i -lt 40; $i++) {
@@ -24,13 +33,13 @@ for ($i = 0; $i -lt 40; $i++) {
 }
 if (-not $ready) { throw "WSL Airship DemoServer did not respond on port $Port" }
 
-Write-Host "[2/2] Launching UE 5.8 Voxim Airship Demo Client ..."
+Write-Host "[2/2] Launching UE 5.8 Voxim Airship Demo Client ($ClientDir) ..."
 $editor = "C:\Program Files\Epic Games\UE_5.8\Engine\Binaries\Win64\UnrealEditor.exe"
-$outDir = "D:\hemifuture\ex_mmo_cluster-airship\.demo\observe\interactive"
+$outDir = Join-Path $RepoRoot ".demo\observe\interactive"
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
 $argv = @(
-    "D:\hemifuture\Voxim-airship\Voxim.uproject",
+    (Join-Path $ClientDir "Voxim.uproject"),
     $Map,
     "-game", "-windowed", "-ResX=1440", "-ResY=810",
     "-nosplash", "-NoScreenMessages", "-NoLiveCoding",
@@ -46,6 +55,6 @@ $argv = @(
 if (-not $ManualStart) { $argv += "-AirshipShowcase" }
 
 Write-Host "Controls: [2] Airship  [3] QuadRotor  [4] SteamRover  [5] RepulsorBarge  |  [Tab] Crew  [P] Claim/Rel Helm  [B] Damping  [N] Repel/Attract  [E] Pilot/Walk  [I] Wood/IceDeck  [Shift] Brace  [V] Cut/ZeroG  [Space] JumpOff  [F/R/T] Power  [G/H] Sw41  [W/S/A/D] Move  [C] Cam"
-$ueProc = Start-Process -FilePath $editor -ArgumentList $argv -WorkingDirectory "D:\hemifuture\Voxim-airship" -PassThru
+$ueProc = Start-Process -FilePath $editor -ArgumentList $argv -WorkingDirectory $ClientDir -PassThru
 $ueProc.WaitForExit()
 Stop-Process -Id $wslProc.Id -Force -ErrorAction SilentlyContinue

@@ -13,6 +13,7 @@ defmodule VoxelRegion.Vehicle.Grid do
 
   alias MmoContracts.Vehicle.{Cell, CollisionSphere, Spec, Thruster}
   alias MmoContracts.VoxelMaterialCatalog
+  alias VoxelRegion.Assembly
   alias VoxelRegion.Vehicle.ControlCompiler
 
   # 现有真实材料 ID（来自 MmoContracts.VoxelMaterialCatalog / voxim_materials.json）
@@ -283,28 +284,46 @@ defmodule VoxelRegion.Vehicle.Grid do
 
   @doc "信任边界一次编译：校验材料与格点唯一性，派生质量、质心、空腔体积、推进器力臂与甲板包络。"
   @spec compile(map()) :: {:ok, Spec.t()} | {:error, term()}
-  def compile(%{id: id, name: name, kind: kind, cells: raw_cells} = attrs)
-      when is_binary(id) and byte_size(id) > 0 and is_binary(name) and is_list(raw_cells) and
-             raw_cells != [] do
+  def compile(attrs), do: compile_grid(attrs, nil)
+
+  @doc """
+  以主线装配为质量属性唯一来源。roles 仅能指向实体宏格，未标注的宏格按船体处理。
+  微格和点载仍计入刚体，不能冒充宏格挂点。甲板默认取底层上表面，可显式给定。
+  """
+  @spec from_assembly(Assembly.t(), map()) :: {:ok, Spec.t()} | {:error, term()}
+  def from_assembly(%Assembly{} = body, %{roles: roles} = attrs) when is_map(roles) do
+    cells =
+      for %{key: {:macro, pos}, material_id: material, mass_kg: mass} <- body.cells do
+        %Cell{pos: pos, material: material, role: Map.get(roles, pos, :hull), mass_kg: mass}
+      end
+
+    mounts = MapSet.new(cells, & &1.pos)
+
+    cond do
+      cells == [] or not Enum.all?(Map.keys(roles), &MapSet.member?(mounts, &1)) ->
+        {:error, :empty_mount}
+
+      not Enum.all?(
+        Map.values(roles),
+        &(Map.has_key?(@role_mass_kg, &1) or &1 in @rotors or &1 in @units)
+      ) ->
+        {:error, :invalid_role}
+
+      true ->
+        compile_grid(Map.put(attrs, :cells, cells), body)
+    end
+  end
+
+  def from_assembly(_, _), do: {:error, :invalid_vehicle_grid}
+
+  defp compile_grid(%{id: id, name: name, kind: kind, cells: raw_cells} = attrs, body)
+       when is_binary(id) and byte_size(id) > 0 and is_binary(name) and is_list(raw_cells) and
+              raw_cells != [] do
     with :ok <- validate_cells(raw_cells),
          {:ok, rotors, units, area} <- compile_mounts(kind, raw_cells) do
-      cells =
-        raw_cells
-        |> Enum.map(fn %Cell{} = c ->
-          mass =
-            cond do
-              c.mass_kg > 0.0 -> c.mass_kg * 1.0
-              c.role in @units -> 14.0
-              c.role in @rotors -> 12.0
-              true -> Map.get(@role_mass_kg, c.role, 8.0)
-            end
-
-          %{c | mass_kg: mass}
-        end)
-        |> Enum.sort_by(& &1.pos)
-
-      bounds = compute_bounds(cells)
-      {total_mass, com} = compute_mass_and_com(cells)
+      sorted = Enum.sort_by(raw_cells, & &1.pos)
+      {cells, total_mass, com, inertia} = mass_properties(sorted, body)
+      {{x0, y0, z0}, {x1, _, z1}} = bounds = compute_bounds(cells)
       {env_vol, env_surface} = compute_envelope_cavity(cells, bounds)
       {front_a, lat_a, vert_a} = compute_projected_areas(cells)
       spheres = derive_collision_spheres(cells, bounds)
@@ -327,11 +346,16 @@ defmodule VoxelRegion.Vehicle.Grid do
             {sx / n, sy / n, sz / n}
         end
 
-      # 舵位位于船头舵盘后方 1.0 m，站在 y=1.0 甲板面中央（支持蓝图显式覆盖）
-      helm_cell = average_pos(cells, :helm, {3.5, 1.5, 0.5})
-      helm_pos = Map.get(attrs, :helm_pos, {elem(helm_cell, 0) - 1.1, 1.0, elem(helm_cell, 2)})
+      floor_y = if body, do: Map.get(attrs, :deck_floor_y, y0 + 1.0), else: 1.0
 
-      deck_bounds = Map.get(attrs, :deck_bounds, {{-2.5, -0.65}, {2.5, 1.65}})
+      deck =
+        if body,
+          do: {{x0 + 0.5, z0 + 0.5}, {x1 + 0.5, z1 + 0.5}},
+          else: {{-2.5, -0.65}, {2.5, 1.65}}
+
+      deck_bounds = Map.get(attrs, :deck_bounds, deck)
+      {hx, _, hz} = average_pos(cells, :helm, if(body, do: com, else: {3.5, 1.5, 0.5}))
+      helm_pos = Map.get(attrs, :helm_pos, {if(body, do: hx, else: hx - 1.1), floor_y, hz})
       max_pitch_rad = Map.get(attrs, :max_pitch_rad, 0.35)
       max_roll_rad = Map.get(attrs, :max_roll_rad, 0.35)
       powertrain_summary = Map.get(attrs, :powertrain_summary, "Thermal Buoyancy + Dual DC Props")
@@ -346,6 +370,7 @@ defmodule VoxelRegion.Vehicle.Grid do
         cells: cells,
         total_mass_kg: total_mass,
         center_of_mass: com,
+        inertia_kg_m2: inertia,
         envelope_volume_m3: env_vol * 1.0,
         envelope_surface_m2: env_surface * 1.0,
         frontal_area_m2: front_a * 1.0,
@@ -357,7 +382,7 @@ defmodule VoxelRegion.Vehicle.Grid do
         thrusters: thrusters,
         helm_pos: helm_pos,
         deck_bounds: deck_bounds,
-        deck_floor_y: 1.0,
+        deck_floor_y: floor_y,
         fuel_cell_count: fuel_count,
         battery_cell_count: battery_count,
         anima_cell_count: Enum.count(cells, &(&1.material == @mat_anima_stone)),
@@ -373,7 +398,7 @@ defmodule VoxelRegion.Vehicle.Grid do
     end
   end
 
-  def compile(_), do: {:error, :invalid_vehicle_grid}
+  defp compile_grid(_, _), do: {:error, :invalid_vehicle_grid}
 
   # ---------------------------------------------------------------------------
   # 青岚载人双桨飞空艇本地网格几何定义
@@ -581,14 +606,45 @@ defmodule VoxelRegion.Vehicle.Grid do
     {{Enum.min(xs), Enum.min(ys), Enum.min(zs)}, {Enum.max(xs), Enum.max(ys), Enum.max(zs)}}
   end
 
-  defp compute_mass_and_com(cells) do
+  defp mass_properties(cells, %Assembly{} = body),
+    do: {cells, body.mass_kg, body.center_m, body.inertia_kg_m2}
+
+  defp mass_properties(raw, nil) do
+    cells =
+      Enum.map(raw, fn c ->
+        mass =
+          cond do
+            c.mass_kg > 0.0 -> c.mass_kg * 1.0
+            c.role in @units -> 14.0
+            c.role in @rotors -> 12.0
+            true -> Map.get(@role_mass_kg, c.role, 8.0)
+          end
+
+        %{c | mass_kg: mass}
+      end)
+
     {mass, sx, sy, sz} =
       Enum.reduce(cells, {0.0, 0.0, 0.0, 0.0}, fn %Cell{pos: {x, y, z}, mass_kg: m},
                                                   {tm, ax, ay, az} ->
         {tm + m, ax + (x + 0.5) * m, ay + (y + 0.5) * m, az + (z + 0.5) * m}
       end)
 
-    {mass, {sx / mass, sy / mass, sz / mass}}
+    {cx, cy, cz} = center = {sx / mass, sy / mass, sz / mass}
+
+    # 仅本地蓝图需要积分，所有格边长均为一米，自转项之和为总质量的六分之一。
+    own = mass / 6
+
+    {xx, yy, zz, xy, xz, yz} =
+      Enum.reduce(cells, {own, own, own, 0.0, 0.0, 0.0}, fn c, {xx, yy, zz, xy, xz, yz} ->
+        {x, y, z} = c.pos
+        {dx, dy, dz} = {x + 0.5 - cx, y + 0.5 - cy, z + 0.5 - cz}
+        m = c.mass_kg
+
+        {xx + m * (dy * dy + dz * dz), yy + m * (dx * dx + dz * dz), zz + m * (dx * dx + dy * dy),
+         xy - m * dx * dy, xz - m * dx * dz, yz - m * dy * dz}
+      end)
+
+    {cells, mass, center, {{xx, xy, xz}, {xy, yy, yz}, {xz, yz, zz}}}
   end
 
   defp derive_thrusters(cells, {cx, cy, cz}) do

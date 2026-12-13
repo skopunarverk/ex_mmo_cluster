@@ -648,17 +648,11 @@ defmodule VoxelRegion.Vehicle.DemoServer do
   end
 
   # 同一次串行裁决中同步驾驶姿态，下一运动拍只需按正常乘员状态推进。
-  defp station_transition(state, {action, actor, _})
+  defp station_transition(state, {action, actor, _} = cmd)
        when action in [:claim_station, :release_station] do
     mode = if action == :claim_station, do: :piloting, else: :walking_deck
 
-    next =
-      update_in(state.sim.state.passengers, fn passengers ->
-        Enum.map(passengers, fn
-          %{id: ^actor} = p -> %{p | mode: mode}
-          p -> p
-        end)
-      end)
+    next = %{state | sim: Simulator.station_transition(state.sim, cmd)}
 
     if actor == "captain", do: put_in(next.controls.captain_mode, mode), else: next
   end

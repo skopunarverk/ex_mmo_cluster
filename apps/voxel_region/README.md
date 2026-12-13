@@ -53,6 +53,12 @@ flowchart LR
 | 坐标 | `Spatial` | 宏格 / 微格 / region 尺寸、最大层级与 `region_of/1` 的唯一定义 |
 | 天气 | `Weather` | 全服权威天气进程（由 `:rest_for_one` `WeatherSupervisor` 与 `:pg` 同子树监管，与 `World` 解耦）：基于 `MmoContracts.ServerTime` 推帧，经 `:pg.monitor` 向全部在线与新入 Scene 有序推送，同步原子写入应用级只读 ETS `:voxim_weather_state` 供 `sample_at/3` 无锁查询；支持不冻结未覆写字段的局部 GM 覆写（`set_override/3`、`clear_override/2`）与 `status/1` 观测 |
 
+## 载具运行时
+
+[VoxelRegion.Vehicle](lib/voxel_region/vehicle.ex) 是服务端调用入口。用 `catalog/0` 和 `spec/1` 选择内置载具，也可用 `compile_grid/1` 编译本地网格，或用 `from_assembly/2` 给主线装配的实体宏格指定角色。调用者串行保存 `new/2`、`command/2` 和 `step/2` 返回的状态，拒绝时保留错误元组里的回执。用 `snapshot/1` 查看乘员、席位、控制设定、位姿、实际动力与毫焦账。
+
+传入 `world_bridge:` 可启用真实宏格地表和质量耦合。[WorldBridge](lib/voxel_region/vehicle/world_bridge.ex) 接收完整宏格映射或从 World 只读一次半开 XYZ 盒。调用方应覆盖运动路径与作用半径，空列按深谷处理。未传入桥时沿用演示地形。当前未接入线上会话、世界写回或客户端，见[分阶段设计与验证](../../docs/10-active/vehicles/2026-12-13-universal-vehicle-control-and-mainline-design.md)。
+
 ## 质量耦合与径向阻尼的离线计算
 
 `Magic.MassCoupling.sample/3` 按 [WB-PROP-antigravity-v3](../../../TheWorldBook/docs/worldbuilding/decisions/2026-12-13-magic-antigravity-v3.md) 和[卷一第四章](../../../TheWorldBook/src/Volume1_WorldBasics/chapters/Chapter4_ObservableLaws/chapter4.typ) 求单元与一组普通质量微元的缓变响应。输入为同一时刻、同一坐标系的点位置与点速度，调用方提供刚体归属、互不重复的质量采样和力矩参考点。单元安装处承受的力含同体作用，刚体合力与力矩只计外部作用。势能、最低解除留存和耗散功率按单元分别结算，多单元组合时先逐个算留存再求和。

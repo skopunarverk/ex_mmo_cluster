@@ -213,6 +213,7 @@ defmodule MmoContracts.Vehicle do
     defstruct @enforce_keys ++
                 [
                   control_profile: nil,
+                  inertia_kg_m2: nil,
                   rotor_swept_area_m2: 0.0,
                   rotors: [],
                   repulsor_units: [],
@@ -238,6 +239,7 @@ defmodule MmoContracts.Vehicle do
             cells: [Cell.t()],
             total_mass_kg: float(),
             center_of_mass: vec3f(),
+            inertia_kg_m2: {vec3f(), vec3f(), vec3f()} | nil,
             envelope_volume_m3: float(),
             envelope_surface_m2: float(),
             frontal_area_m2: float(),
