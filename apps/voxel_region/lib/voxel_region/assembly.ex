@@ -31,15 +31,22 @@ defmodule VoxelRegion.Assembly do
   面线附件缺少统一的实体截面和采样约定，含这些槽的预制件整体拒绝。
   """
   @spec build(map(), map() | nil) :: {:ok, t()} | {:error, atom() | {:missing_density, integer()}}
-  def build(%{summary: %{attachment_slots: n}}, _) when n > 0,
+  def build(compiled, properties) do
+    with {:ok, cells} <- elements(compiled, properties), do: from_elements(cells)
+  end
+
+  @doc "展开编译几何，按目录密度生成分区前的全部实心格。"
+  def elements(%{summary: %{attachment_slots: n}}, _) when n > 0,
     do: {:error, :unsupported_attachments}
 
-  def build(compiled, properties) do
+  def elements(compiled, properties) do
     with {:ok, densities} <- densities(compiled.material_counts, properties),
-         cells = volume_cells(compiled, densities),
-         :ok <- connected(cells) do
-      integrate(cells)
-    end
+         do: {:ok, volume_cells(compiled, densities)}
+  end
+
+  @doc "将 elements/2 返回的无重复实体格子集作为一个面连通刚体积分。"
+  def from_elements(cells) do
+    with :ok <- connected(cells), do: integrate(cells)
   end
 
   @doc """

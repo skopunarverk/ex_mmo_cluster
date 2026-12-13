@@ -1,3 +1,5 @@
+Code.require_file("workshop_mechanism.exs", __DIR__)
+
 defmodule VoxelRegion.WorkshopDesign do
   @moduledoc """
   只测试。将工作台提交的宏格、挂点和可选站位编译成局部装配体和有序的术式 IR。
@@ -20,7 +22,10 @@ defmodule VoxelRegion.WorkshopDesign do
   defguardp inside(x, y, z) when x in 0..15 and y in 0..15 and z in 0..15
 
   @doc "接收 Jason 解码的完整设计与服务端目录。任意一项失败则返回错误，不生成部分装配。"
-  @spec compile(term(), map() | nil, Catalog.t()) :: {:ok, design()} | {:error, term()}
+  @spec compile(term(), map() | nil, Catalog.t()) :: {:ok, design() | map()} | {:error, term()}
+  def compile(%{"mode" => "mechanism"} = request, properties, catalog),
+    do: VoxelRegion.WorkshopMechanism.compile(request, properties, catalog)
+
   def compile(
         %{"revision" => revision, "cells" => cells, "mounts" => mounts} = request,
         properties,

@@ -79,6 +79,12 @@ defmodule VoxelRegion.RigidMotion do
     0.5 * (mass * dot(s.velocity_m_s, s.velocity_m_s) + dot(omega, mul(inertia, omega)))
   end
 
+  @doc "绕质心的世界系角动量，供接触与冲量结算使用。"
+  def angular_momentum(s, props) do
+    q = orientation!(s)
+    rotate(q, mul(props.inertia_kg_m2, rotate(conjugate(q), s.omega_rad_s)))
+  end
+
   defp orientation!(%__MODULE__{rotation: {w, x, y, z} = q} = s)
        when vec(s.position_m) and vec(s.velocity_m_s) and vec(s.omega_rad_s) and
               is_number(w) and is_number(x) and is_number(y) and is_number(z) and

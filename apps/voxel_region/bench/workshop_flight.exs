@@ -15,7 +15,14 @@ defmodule VoxelRegion.WorkshopFlight do
   @dt Structure.tick_ms() / 1000 / @substeps
 
   @doc "每一帧按时间、世界质心、wxyz 旋转、剩余运转储能（J）排列。"
-  def run(request, properties, catalog, opts \\ []) do
+  def run(request, properties, catalog, opts \\ [])
+
+  def run(%{"mode" => "mechanism"} = request, properties, catalog, _opts) do
+    with {:ok, d} <- WorkshopDesign.compile(request, properties, catalog),
+         do: VoxelRegion.WorkshopMechanism.run(d, catalog)
+  end
+
+  def run(request, properties, catalog, opts) do
     initial_mj = round(catalog.caster.capacity_j * 1000)
 
     with {:ok, layout, stop} <- controls(request, opts),

@@ -10,6 +10,8 @@ defmodule VoxelRegion.Magic.CouplingProgram do
 
   alias VoxelRegion.Magic.{Catalog, Cost, Program, Structure}
 
+  # 离线 IR 的 65、66 属于这个不可变基线的扩展空间，不能随线上新目录滚动解释。
+  @base_digest "596cab4c4a7e174bb35c71e3f8e2dc612ca0283e11ef1ac1b81353c95aeaeb06"
   @mass 65
   @damping 66
   @bias 32_768
@@ -21,12 +23,16 @@ defmodule VoxelRegion.Magic.CouplingProgram do
   }
   @options [radius_m: nil, q_j_kg: 0, b_per_s: 0, size_mm: 250, energy_j: 100_000]
 
+  @doc "试验 IR 对应的已发布基线文件，独立于当前生产目录选择。"
+  @spec base_path() :: Path.t()
+  def base_path, do: Path.join(Path.dirname(Catalog.published_path()), "#{@base_digest}.json")
+
   @doc "核对发布字节摘要，追加试验符号，交给正式目录入口校验并解码。"
   @spec catalog() :: Catalog.t()
   def catalog do
-    bytes = File.read!(Catalog.published_path())
+    bytes = File.read!(base_path())
 
-    unless Base.encode16(:crypto.hash(:sha256, bytes), case: :lower) == Catalog.published_digest(),
+    unless Base.encode16(:crypto.hash(:sha256, bytes), case: :lower) == @base_digest,
       do: raise(ArgumentError, "发布魔法目录的字节与摘要不符")
 
     %{"version" => 6, "symbols" => symbols} = json = Jason.decode!(bytes)
@@ -76,6 +82,17 @@ defmodule VoxelRegion.Magic.CouplingProgram do
   """
   @spec compile(Catalog.t(), keyword()) :: {:ok, binary()} | {:error, term()}
   def compile(%Catalog{} = catalog, opts) do
+    with {:ok, bytes} <- encode_mechanical(opts),
+         {:ok, _, _, _} <- checked(catalog, bytes),
+         do: {:ok, bytes}
+  end
+
+  @doc "从参数直接建立独立机械驱动，编码后只解码和报价一次。"
+  def mechanical(catalog, opts, id) do
+    with {:ok, bytes} <- encode_mechanical(opts), do: build(catalog, bytes, id)
+  end
+
+  defp encode_mechanical(opts) do
     with true <- Keyword.keyword?(opts),
          {:ok, args} <- Keyword.validate(opts, @options),
          {:ok, r} <- fixed(args, :radius_m, 100, 1..65_535),
@@ -85,16 +102,39 @@ defmodule VoxelRegion.Magic.CouplingProgram do
          {:ok, energy} <- dec(args[:energy_j], 0) do
       quality = encode_quality(r, q, b)
 
-      # 〈附〉指向表面（无前组引用），〈形〉为球，无质量槽值，〈蓄〉后不附动作与规则。
-      bytes =
-        <<2, 1, 1, 8::16, 0xFF, 0, 1, 2::16, 0, size::16, 0::48, quality::binary, 1, 27::16,
-          energy::binary, 0, 0>>
-
-      with {:ok, _, _, _} <- checked(catalog, bytes), do: {:ok, bytes}
+      {:ok, encode(size, quality, energy)}
     else
       false -> {:error, :invalid_options}
       {:error, _} = error -> error
     end
+  end
+
+  @doc "用正式发光符号 16 构造独立的表面发光驱动，功率与装载均按十进槽校验。"
+  def glow(catalog, power_w, energy_j, id) do
+    with {:ok, power} <- encode_power(power_w),
+         {:ok, energy} <- dec(energy_j, 0),
+         bytes = encode(250, <<1, 16::16, power::binary>>, energy),
+         {:ok, group, nil, quote} <- checked(catalog, bytes, :glow) do
+      drive = Structure.new(id, group, quote, 0)
+
+      if power_w <= drive.phi_cap_w,
+        do: {:ok, %{unit: nil, drive: drive, quote: quote}},
+        else: {:error, :throughput}
+    end
+  end
+
+  defp encode_power(w) do
+    case dec(w, 0) do
+      {:ok, _} = ok -> ok
+      _ -> {:error, {:invalid_parameter, :glow_w}}
+    end
+  end
+
+  defp encode(size, quality, energy) do
+    # 〈附〉指向表面（无前组引用），〈形〉为球，无质量槽值，〈蓄〉后不附动作与规则。
+
+    <<2, 1, 1, 8::16, 0xFF, 0, 1, 2::16, 0, size::16, 0::48, quality::binary, 1, 27::16,
+      energy::binary, 0, 0>>
   end
 
   defp fixed(args, key, scale, first..last//1) do
@@ -141,10 +181,10 @@ defmodule VoxelRegion.Magic.CouplingProgram do
 
   def build(_, _, _), do: {:error, :invalid_input}
 
-  defp checked(catalog, bytes) do
+  defp checked(catalog, bytes, kind \\ :mechanical) do
     with {:ok, %Program{kind: :structure, groups: [group]} = program} <-
            Program.decode_ir(bytes, catalog),
-         {:ok, unit} <- unit(group),
+         {:ok, unit} <- unit(kind, group),
          quote = Cost.quote_structure(program, catalog, @site),
          [] <- quote.rejects,
          nil <-
@@ -163,7 +203,9 @@ defmodule VoxelRegion.Magic.CouplingProgram do
   end
 
   # 正式 IR 可包含其他形态、触发或运动指令。此试验只接纳能完整执行的组合。
-  defp unit(%Program.Group{
+  defp unit(:glow, %Program.Group{quality: [%{id: "cpl.glow"}]}), do: {:ok, nil}
+
+  defp unit(:mechanical, %Program.Group{
          form_anchor: %{id: "anchor.surface"},
          ref_anchors: [],
          shape: [%{id: "form.semblance", params: %{"shape" => "sphere", "mass_g" => nil}}],
@@ -173,7 +215,7 @@ defmodule VoxelRegion.Magic.CouplingProgram do
        }),
        do: responses(quality)
 
-  defp unit(_), do: {:error, :unsupported_program}
+  defp unit(_, _), do: {:error, :unsupported_program}
 
   defp responses([%{id: "cpl.mass_coupling", params: m}]), do: response_unit(m, nil)
   defp responses([%{id: "cpl.radial_damping", params: b}]), do: response_unit(nil, b)

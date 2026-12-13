@@ -13,16 +13,22 @@ defmodule VoxelRegion.MagicCouplingProgramTest do
   end
 
   test "隔离目录只增两项，旧预设与保留位不动，生产解码器拒绝两种新指令", %{published: published, catalog: c} do
+    base = Catalog.load(CouplingProgram.base_path())
+
+    assert Base.encode16(base.digest, case: :lower) ==
+             "596cab4c4a7e174bb35c71e3f8e2dc612ca0283e11ef1ac1b81353c95aeaeb06"
+
     assert c.version == 6
     refute c.digest == published.digest
-    assert Map.drop(c.symbols, [65, 66]) == published.symbols
-    assert %{c | symbols: published.symbols, digest: published.digest} == published
+    assert Map.drop(c.symbols, [65, 66]) == base.symbols
+    assert %{c | symbols: base.symbols, digest: base.digest} == base
     assert c.reserved[26] == "cpl.mass"
 
     for {params, index} <- [{[q_j_kg: 4], 65}, {[b_per_s: 9], 66}] do
       assert {:ok, bytes} = CouplingProgram.compile(c, [radius_m: 2] ++ params)
       assert {:ok, %{groups: [%{quality: [%{index: ^index}]}]}} = Program.decode_ir(bytes, c)
-      assert {:error, {:unknown_index, _, ^index}} = Program.diagnose_ir(bytes, published)
+      assert {:error, {:unknown_index, _, ^index}} = Program.diagnose_ir(bytes, base)
+      assert {:error, _} = Program.decode_ir(bytes, published)
       assert {:error, _} = CouplingProgram.build(published, bytes, {1, 0})
       assert {:error, _} = CouplingProgram.compile(published, [radius_m: 2] ++ params)
     end
