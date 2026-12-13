@@ -207,22 +207,24 @@ defmodule SceneServer.Movement.WeatherSyncTest do
     weather_name = :"scene_weather_srv_#{System.unique_integer([:positive])}"
 
     # 使用与生产一致的 :rest_for_one 监督策略（:pg scope 在前，Weather 在后）
-    {:ok, weather_sup} =
-      Supervisor.start_link(
-        [
-          %{id: pg_scope, start: {:pg, :start_link, [pg_scope]}},
-          {WeatherServer,
-           name: weather_name,
-           config: sample_weather_config(),
-           pg_scope: pg_scope,
-           ets_table: ets_table,
-           now_us_fn: fn -> :atomics.get(wclock, 1) end,
-           auto_tick: false}
-        ],
-        strategy: :rest_for_one
-      )
+    # 测试结束时由 ExUnit 按依赖的逆序统一停机，避免与 on_exit 重复关闭。
+    children =
+      [
+        %{id: pg_scope, start: {:pg, :start_link, [pg_scope]}},
+        {WeatherServer,
+         name: weather_name,
+         config: sample_weather_config(),
+         pg_scope: pg_scope,
+         ets_table: ets_table,
+         now_us_fn: fn -> :atomics.get(wclock, 1) end,
+         auto_tick: false}
+      ]
 
-    on_exit(fn -> if Process.alive?(weather_sup), do: Supervisor.stop(weather_sup) end)
+    start_supervised!(%{
+      id: pg_scope,
+      type: :supervisor,
+      start: {Supervisor, :start_link, [children, [strategy: :rest_for_one]]}
+    })
 
     cfg =
       if tags[:transfer] do
@@ -271,6 +273,44 @@ defmodule SceneServer.Movement.WeatherSyncTest do
       wclock: wclock,
       t0: t0
     }
+  end
+
+  test "局部凝结仅影响接收者的雾浓度，未饱和不生雾，陈旧回执无效，离开恢复自然帧", ctx do
+    assert SceneServer.Atmosphere.condensation([{285.0, 1.0}], %{
+             air_temperature_c: 20.0,
+             relative_humidity: 0.2
+           }) == 0.0
+
+    identity = %Session.Identity{session_epoch: 1, scene_id: 1, scene_epoch: 7}
+    {player, _} = join_and_anchor(ctx.scene, ctx.clock, identity, 101, "player")
+    assert_receive {:mmo_reliable, ^identity, 1, %Session.WeatherFrame{} = base}, 2_000
+
+    # 使用已锚定 Player 的只读快照，独立调用响应入口，不向活会话注入热源。
+    ref = make_ref()
+
+    # 远端 Scene 的 ETS 只有空间配置，宏观帧经 :pg 发给玩家，不可依赖 Weather 主进程的本地采样表。
+    local_table = :"scene_fog_#{System.unique_integer([:positive])}"
+    :ok = WeatherServer.ensure_table(local_table)
+    state = :sys.get_state(player)
+    {_, _, config_id, _} = state.weather
+    {:ok, config} = WeatherServer.get_spatial_config(ctx.ets_table, config_id)
+    :ok = WeatherServer.put_spatial_config(local_table, config_id, config)
+    state = %{state | condensation_ref: ref, weather_ets_table: local_table}
+
+    assert {:noreply, ^state} =
+             Player.handle_info({:condensation, make_ref(), [{245.0, 1.0}]}, state)
+
+    assert {:noreply, mist} = Player.handle_info({:condensation, ref, [{245.0, 1.0}]}, state)
+    assert_receive {:mmo_reliable, ^identity, 1, %Session.WeatherFrame{} = cloud}
+    assert cloud.from.fog > base.from.fog
+
+    assert %{cloud | from: %{cloud.from | fog: base.from.fog}, to: %{cloud.to | fog: base.to.fog}} ==
+             base
+
+    assert {:noreply, _} =
+             Player.handle_info({:condensation, ref, []}, %{mist | condensation_ref: ref})
+
+    assert_receive {:mmo_reliable, ^identity, 1, ^base}
   end
 
   test "登录收 WorldClock+WeatherFrame、NPC 跳过、时钟去重、Weather 重启与 :pg scope 重启双自愈", ctx do

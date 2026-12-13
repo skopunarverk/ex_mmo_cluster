@@ -38,6 +38,7 @@ defmodule VoxelRegion.World do
     AttachmentOps,
     Canonical,
     Casting,
+    Volley,
     Catalogs,
     Claims,
     Economy,
@@ -1191,6 +1192,7 @@ defmodule VoxelRegion.World do
           # 施放前摇（Voxim Docs/Magic.md §13.6）：待施放（cid => 广播记录、调用方与开始时捕获的施法者、
           # 意图、程序、报价），每施法者至多一条；不持久化，冷重启即丢（未扣能）。
           pending_casts: %{},
+          volleys: %{},
           # 报价限频（决策稿 P7）：cid => 最近 1 s 内已接纳报价的 World 单调时刻（ms），每施法者至多目录限额个；不持久化。
           quote_admissions: %{},
           # 魔法 v2 切片 7：在场的玩家施法者（cid => %{pid, monitor}），只由 Scene 推送（`caster_presence/3`），World 监视推送者，
@@ -3030,7 +3032,8 @@ defmodule VoxelRegion.World do
   # 魔法增量 4：Scene 的 Player 每秒报一次身体（脚位、身高、半径、皮肤温度与热容、体表面积、局部接触组织块的温度 / 热容 /
   # 与皮肤的导热）；本次算出的接触边留到下一次热提交使用。无接触且组织块与皮肤已在容差内平衡即注销。无热环境的世界忽略。
   defp info({:body_contact, cid, pid, body}, %{thermal: thermal} = state) when thermal != nil do
-    {contacts, immersed, sole, state} = Thermal.body_contacts(state, body)
+    {request, body} = Map.pop(body, :condensation)
+    {contacts, immersed, sole, state} = Thermal.body_contacts(state, body, {pid, request})
 
     bodies =
       if contacts == [] and abs(body.tissue_k - body.skin_k) <= thermal.config["tolerance_kelvin"] do
@@ -3083,6 +3086,7 @@ defmodule VoxelRegion.World do
   # 全局系统功能：Scene seal/退出等待此 fence，先吸收旧 owner 已收到的热量，再交接身体。
   # 热内核每步同步回传；后续步从当前 bodies 取节点。迟到的旧 PID 不得摘掉新 Scene 的接触或新会话的施法缓存。
   defp info({:body_detach, cid, pid, ref}, state) do
+    state = Volley.cancel(state, cid, :body_detach, pid)
     {bodies, detached?} =
       case Map.get(state.bodies, cid) do
         %{pid: ^pid} -> {Thermal.detach_body(state.bodies, cid), true}
@@ -3131,8 +3135,10 @@ defmodule VoxelRegion.World do
   end
 
   # 魔法 v2 切片 7：在场集合只读写派生状态，不读写属性记录（所以在 @unflushed 里）。
-  defp info({:caster_presence, cid, pid, status}, state),
-    do: {:noreply, VoxelRegion.World.MagicAdmission.presence(state, cid, pid, status)}
+  defp info({:caster_presence, cid, pid, status}, state) do
+    state = if status == :absent, do: Volley.cancel(state, cid, :absent, pid), else: state
+    {:noreply, VoxelRegion.World.MagicAdmission.presence(state, cid, pid, status)}
+  end
 
   # 进食收据退休回执：角色持久完 food_cursors 后通知 World 以墓碑事务清理历史收据。
   defp info({:food_receipt_ack, cid, cursor_seq}, state),
@@ -3140,6 +3146,7 @@ defmodule VoxelRegion.World do
 
   # 身体闭环 H2：角色死亡（Scene 送来脚位），按 `death_drop/3` 裁决掉落并记账。
   defp info({:body_death, cid, feet}, state) do
+    state = Volley.cancel(state, cid, :body_death)
     {result, state} = Production.death_drop(state, cid, feet)
 
     Logger.info(
@@ -3272,6 +3279,9 @@ defmodule VoxelRegion.World do
         {:noreply, next}
     end
   end
+
+  defp info({:volley_step, cid, token}, state),
+    do: {:noreply, Casting.volley_step(state, cid, token)}
 
   defp info({:authorize_cast, key, actor, request}, state) do
     case Casting.authorized_pending(state, key, actor) do
@@ -3445,6 +3455,10 @@ defmodule VoxelRegion.World do
       |> Residency.request()
 
     state = VoxelRegion.World.MagicAdmission.down(state, pid)
+    state =
+      Enum.reduce(state.volleys, state, fn {cid, _}, acc ->
+        Volley.cancel(acc, cid, :player_down, pid)
+      end)
     {windows, changed} = VoxelRegion.World.SimulationWindows.remove(state.simulation_windows, pid)
 
     if changed,
@@ -3647,6 +3661,10 @@ defmodule VoxelRegion.World do
   defp redo(entry, attempt, reason, state),
     do: redo(Admission.input(entry, Clock.monotonic(state)), attempt, reason, state)
 
+  defp page_failed({:volley_step, cid, token}, error, state) do
+    if Volley.next(state, cid, token), do: Volley.cancel(state, cid, error), else: state
+  end
+
   defp page_failed({:prepare_cast, key, actor, _request, from}, error, state) do
     send(actor.player, {:cast_failed, key})
     GenServer.reply(from, {:error, error})
@@ -3727,6 +3745,7 @@ defmodule VoxelRegion.World do
                 :body_detach,
                 :body_death,
                 :prepare_cast,
+                :volley_step,
                 :authorize_cast,
                 :check_cast,
                 :prepare_beacon,

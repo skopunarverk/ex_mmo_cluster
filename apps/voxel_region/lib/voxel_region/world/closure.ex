@@ -60,6 +60,7 @@ defmodule VoxelRegion.World.Closure do
       {:body_death, 3},
       {:quote_cast, 4},
       {:prepare_cast, 5},
+      {:volley_step, 3},
       {:authorize_cast, 4},
       {:check_cast, 4},
       {:prepare_beacon, 4},
@@ -142,7 +143,7 @@ defmodule VoxelRegion.World.Closure do
       {:simulation_windows, 4},
       {:settle_trade, 4},
       {:cancel_trade_receipt, 2},
-      {:city_unit_receipts, 2}
+      {:city_unit_receipts, 3}
     ]
 
     %{page: page, none: none}
@@ -337,6 +338,17 @@ defmodule VoxelRegion.World.Closure do
 
   # 已取消 / 已结算的旧授权在入口是空操作，不读页；否则前摇取消后施法区域已退休，旧授权会白白起一个冷装页任务。
   # 同序排队先于闭包（`PageLoad.held?/2`），挂起中的准备之后到达的授权仍排在其后，不会因这里返回 :none 越过它。
+  defp seeds(state, {:volley_step, cid, token}) do
+    case VoxelRegion.World.Volley.next(state, cid, token) do
+      %{pending: %{actor: actor, request: request} = pending} ->
+        {keys, ids} = magic(state, actor)
+        {keys ++ Casting.flight_keys(state, pending, actor, request), ids}
+
+      nil ->
+        :none
+    end
+  end
+
   defp seeds(state, {:authorize_cast, key, actor, request}),
     do: pending_cast(state, key, actor, request)
 

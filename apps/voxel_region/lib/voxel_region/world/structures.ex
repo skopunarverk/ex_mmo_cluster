@@ -141,7 +141,7 @@ defmodule VoxelRegion.World.Structures do
   alias VoxelRegion.{Access, Damage, Phase}
   alias VoxelRegion.Magic.{Catalog, Momentum, Semblance, Structure}
   alias VoxelRegion.Magic.Program.Group
-  alias VoxelRegion.World.{Bursts, MagicAdmission, Thermal, Tools}
+  alias VoxelRegion.World.{Bursts, MagicAdmission, Thermal, Tools, Volley}
   import VoxelRegion.World.Canonical
 
   # 空间网格边长（m）：每拍开始建一次，邻居查找只看相邻 27 格（设计 §5.3 第 1 步“8 m 空间网格”）。
@@ -192,7 +192,7 @@ defmodule VoxelRegion.World.Structures do
   已不再命中 `target` 时 `{:error, :stale_target, state}`。
   """
   def launch(state, actor, request, %Group{} = group, target, quote, %Catalog{} = catalog) do
-    {dx, dy, dz} = direction = request.direction
+    {dx, dy, dz} = direction = Volley.direction(group, request.direction)
     {ex, ey, ez} = eye = actor.eye
     shape = oriented_shape(shape_params(group), direction, has_contact_coupling?(group))
     has_contact? = has_contact_coupling?(group)
@@ -202,6 +202,17 @@ defmodule VoxelRegion.World.Structures do
     horizon = fn {_, y, _} -> flight_horizon_s(quote, velocity, massless, drop_m(actor, y)) end
 
     case group.form_anchor.id do
+      "anchor.volley" ->
+        # 生成点来自 World 锁定的圆盘，眼点至该点不可穿墙。后续飞行走普通结构的首碰路径。
+        {trace, state} =
+          Semblance.trace(eye, target, velocity, half, horizon.(target), state, &predict_cast/4, massless)
+
+        case trace do
+          {:hit, t, _, _} when t == 0 -> {:error, :stale_target, state}
+          {:miss, t} when t == 0 -> {:error, :stale_target, state}
+          _ -> {:ok, launch(trace, target, velocity, massless), state}
+        end
+
       "anchor.body" ->
         {:ok, launch({:free, actor.position}, eye, velocity, massless), state}
 
@@ -348,7 +359,7 @@ defmodule VoxelRegion.World.Structures do
   下降高度（t_fall 随 D 单调增，取上界）。与 `launch/7` 的预测同一套公式。
   """
   def flight_plan(actor, request, %Group{} = group, quote, %Catalog{} = catalog) do
-    velocity = throw_velocity(group, quote, request.direction)
+    velocity = throw_velocity(group, quote, Volley.direction(group, request.direction))
 
     if velocity != {0.0, 0.0, 0.0} do
       massless = shape_params(group)["mass_g"] == nil
@@ -358,6 +369,11 @@ defmodule VoxelRegion.World.Structures do
 
       starts =
         case group.form_anchor.id do
+          "anchor.volley" ->
+            # 施法域内的任一出发点，共用竖直弹道的平移包围盒。
+            r = catalog.limits.local_domain_m
+            [{ex - r, ey - r, ez - r}, {ex + r, ey + r, ez + r}]
+
           "anchor.hand" -> [hand_point(actor, request.direction)]
           "anchor.surface" -> [eye, {ex + dx * range, ey + dy * range, ez + dz * range}]
         end
@@ -505,7 +521,7 @@ defmodule VoxelRegion.World.Structures do
     flying = launch.velocity != {0.0, 0.0, 0.0} and (launch.flight_s > 0 or launch.contact == nil)
     anchor_type =
       Map.fetch!(
-        %{"anchor.hand" => 0, "anchor.surface" => 1, "anchor.body" => @body_anchor},
+        %{"anchor.hand" => 0, "anchor.surface" => 1, "anchor.volley" => 1, "anchor.body" => @body_anchor},
         group.form_anchor.id
       )
 

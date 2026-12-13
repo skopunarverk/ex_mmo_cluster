@@ -357,6 +357,8 @@ defmodule SceneServer.Movement.Player do
           Keyword.get(opts, :weather_ets_table, VoxelRegion.Weather.default_ets_table()),
         last_weather_clock: nil,
         last_weather_frame: nil,
+        local_fog: 0.0,
+        condensation_ref: nil,
         last_weather_pos: nil,
         last_spatial_weather_us: 0,
         weather_settle_at_us: nil,
@@ -1129,6 +1131,18 @@ defmodule SceneServer.Movement.Player do
 
     {:noreply, state}
   end
+
+  # 仅当前身体报告可改变这位观察者的局部雾，迟到的冷端样本不能重新开启已解除的雾。
+  def handle_info(
+        {:condensation, ref, sources},
+        %{condensation_ref: ref, transfer: nil, failure: nil} = state
+      )
+      when is_reference(ref) do
+    fog = sample_condensation(state, sources)
+    {:noreply, set_local_fog(%{state | condensation_ref: nil}, fog)}
+  end
+
+  def handle_info({:condensation, _, _}, state), do: {:noreply, state}
 
   # 浮空岛换泊锚点实时推送（Hello 62）：向客户端同步新锚点，更新碰撞流叠加源；岛上角色自动随岛平稳平移。
   def handle_info({:floating_island_anchor, snap}, %{floating_island: bridge} = state)
@@ -2947,6 +2961,13 @@ defmodule SceneServer.Movement.Player do
           state.body_heat
         )
 
+      # 每秒更新观察点。上一轮仍在等待时先撤回过期贡献，沿用身体节拍，不另设超时器。
+      state = if state.condensation_ref, do: set_local_fog(state, 0.0), else: state
+      ref = if state.kind == 0 and state.last_weather_frame != nil, do: make_ref()
+
+      contact =
+        if ref, do: Map.put(contact, :condensation, {ref, state.local_fog > 0.0}), else: contact
+
       send(authority, {:body_contact, state.id, self(), contact})
 
       send(
@@ -2954,9 +2975,11 @@ defmodule SceneServer.Movement.Player do
         {:body_coherence, state.id, self(), Body.coherence_factor(state.body), state.gate,
          state.identity}
       )
-    end
 
-    state
+      %{state | condensation_ref: ref}
+    else
+      state
+    end
   end
 
   defp highest(nil, k), do: k
@@ -3715,6 +3738,7 @@ defmodule SceneServer.Movement.Player do
       movement_apply_tick: movement_apply_tick,
       movement_speed: elem(state.config.profile_tuple, 2) * movement_factor,
       water_immersion: state.water_immersion,
+      local_fog: state.local_fog,
       foot_surface_class: state.foot_surface_class,
       collision_revision: state.simulation_revision,
       embedded: state.embedded,
@@ -4037,6 +4061,53 @@ defmodule SceneServer.Movement.Player do
 
   defp sync_embedded_to_controller(state), do: state
 
+  defp sample_condensation(_state, []), do: 0.0
+
+  # 远端 Scene 只有本机配置和经 :pg 收到的宏观帧，取样与空间平滑使用同一时钟。
+  defp sample_condensation(state, sources) do
+    {_, snapshot, config_id, recv_mono} = state.weather
+
+    case VoxelRegion.Weather.get_spatial_config(state.weather_ets_table, config_id) do
+      {:ok, config} ->
+        now = weather_now_us(state, snapshot, recv_mono)
+
+        air =
+          VoxelRegion.Weather.evaluate_snapshot_at(
+            snapshot,
+            config,
+            current_weather_pos(state),
+            now
+          )
+
+        SceneServer.Atmosphere.condensation(sources, air)
+
+      :error ->
+        Logger.warning(
+          "voxel_local_fog_weather_unavailable id=#{state.id} config_id=#{inspect(config_id)}"
+        )
+
+        0.0
+    end
+  end
+
+  defp set_local_fog(%{local_fog: fog} = state, fog), do: state
+
+  defp set_local_fog(state, fog) do
+    if fog == 0.0 or state.local_fog == 0.0 do
+      Logger.info("voxel_local_fog cid=#{state.id} contribution=#{fog} background=#{state.last_weather_frame.to.fog}")
+    end
+
+    next = %{state | local_fog: fog}
+    emit_weather(next, state.last_weather_frame)
+    next
+  end
+
+  # 只在发包时投影。缓存与空间平滑的插值始终读背景帧，离开冷源能精确还原。
+  defp emit_weather(%{local_fog: fog} = state, frame) do
+    apply_fog = fn sample -> %{sample | fog: max(sample.fog, fog)} end
+    reliable(state, :control, %{frame | from: apply_fog.(frame.from), to: apply_fog.(frame.to)})
+  end
+
   # 向人类玩家客户端在有序 :control 流下发权威世界钟与局部空间天气帧（Hello 60）；NPC（kind == 1）由 NpcServer.Runtime 无锁直读 ETS。
   # 世界钟与天气正交解耦：即使当前未配天气进程，登录与移交激活仍无条件下发 WorldClock，确保客户端昼夜一致。
   defp send_weather(%{kind: 1} = state, _force_clock?), do: state
@@ -4083,7 +4154,7 @@ defmodule SceneServer.Movement.Player do
             to: to_s
           })
 
-        reliable(state, :control, frame)
+        emit_weather(state, frame)
         now_us = weather_now_us(state, macro_snapshot, recv_mono)
 
         %{
@@ -4164,7 +4235,7 @@ defmodule SceneServer.Movement.Player do
                   to: to_s
                 })
 
-              reliable(state, :control, frame)
+              emit_weather(state, frame)
 
               %{
                 state
@@ -4188,7 +4259,7 @@ defmodule SceneServer.Movement.Player do
                   to: to_s
                 })
 
-              reliable(state, :control, frame)
+              emit_weather(state, frame)
 
               %{
                 state

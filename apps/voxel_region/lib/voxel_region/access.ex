@@ -54,6 +54,7 @@ defmodule VoxelRegion.Access do
     spell_intent: :character_intent,
     quote_cast: :character_intent,
     prepare_cast: :character_intent,
+    volley_step: :character_intent,
     authorize_cast: :character_intent,
     check_cast: :character_intent,
     cancel_cast: :character_intent,
