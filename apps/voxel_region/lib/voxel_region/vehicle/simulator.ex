@@ -12,7 +12,7 @@ defmodule VoxelRegion.Vehicle.Simulator do
 
   alias MmoContracts.Vehicle.{ControlInput, Passenger, PowerEnvelope, Spec, State}
   alias MmoContracts.VoxelMaterialCatalog
-  alias VoxelRegion.Vehicle.Propulsion
+  alias VoxelRegion.Vehicle.{Propulsion, Repulsor}
 
   @fixed_hz 60
   @dt 1.0 / @fixed_hz
@@ -22,7 +22,7 @@ defmodule VoxelRegion.Vehicle.Simulator do
   @cd_forward 0.16
   @cd_lateral 0.55
   @cd_vertical 0.85
-  @air_density 1.204
+  @bedrock_density 2700.0
 
   # 飞空艇偏航转动惯量（kg·m²，近似长 16 m、质量 1450 kg 的细长体）与气动偏航阻尼
   @yaw_inertia_kg_m2 12_500.0
@@ -65,9 +65,33 @@ defmodule VoxelRegion.Vehicle.Simulator do
 
     prop = Propulsion.new(spec, ambient_k)
     controls = %ControlInput{}
-    {prop, env} = Propulsion.step(prop, controls, %{ambient_temp_k: ambient_k, passengers: passengers})
 
-    pos = {ox * 1.0, max(oy * 1.0, ground_y), oz * 1.0}
+    {prop, env} =
+      Propulsion.step(prop, controls, %{
+        ambient_temp_k: ambient_k,
+        passengers: passengers,
+        altitude_agl_m: oy - ground_y
+      })
+
+    {floor_y, env, bank} =
+      if spec.kind == :mass_repulsor do
+        substrate = substrate_at(ox, oz, ground_y)
+        bank = Repulsor.new(spec.anima_cell_count)
+
+        env = %{
+          env
+          | substrate_kind: substrate.kind,
+            substrate_density_kg_m3: substrate.density_kg_m3,
+            anima_capacity_j: bank.capacity_mj / 1000,
+            anima_remaining_j: bank.balance_mj / 1000
+        }
+
+        {substrate.surface_y, env, bank}
+      else
+        {ground_y, env, nil}
+      end
+
+    pos = {ox * 1.0, max(oy * 1.0, floor_y), oz * 1.0}
 
     state = %State{
       spec_id: spec.id,
@@ -78,8 +102,9 @@ defmodule VoxelRegion.Vehicle.Simulator do
       yaw_rad: yaw,
       pitch_rad: 0.0,
       roll_rad: 0.0,
-      grounded: oy <= ground_y + 0.05,
-      ground_y_m: ground_y,
+      grounded: oy <= floor_y + 0.05,
+      ground_y_m: floor_y,
+      repulsor: bank,
       passengers: sync_passengers_world(passengers, pos, {0.0, 0.0, 0.0}, yaw, 0.0, 0.0, 0.0),
       envelope: env,
       controls: controls,
@@ -95,9 +120,24 @@ defmodule VoxelRegion.Vehicle.Simulator do
     }
   end
 
-  @doc "默认两位乘员：船长（舵位，75 kg）与司炉员（炉膛旁，70 kg）。"
+  @doc "默认两位乘员：船长（舵位，75 kg）与副手/司炉员（70 kg，按载具甲板布局自动站位）。"
   @spec default_crew(Spec.t()) :: [Passenger.t()]
   def default_crew(%Spec{} = spec) do
+    stoker_pos =
+      case spec.kind do
+        :ground_vehicle -> {-1.5, spec.deck_floor_y, -0.25}
+        :quad_rotor -> {-0.6, spec.deck_floor_y, -0.75}
+        _ -> {0.3, spec.deck_floor_y, -0.45}
+      end
+
+    stoker_name =
+      case spec.kind do
+        :ground_vehicle -> "机修兵"
+        :quad_rotor -> "机师"
+        :mass_repulsor -> "魔导士"
+        _ -> "司炉员"
+      end
+
     [
       %Passenger{
         id: "captain",
@@ -110,17 +150,17 @@ defmodule VoxelRegion.Vehicle.Simulator do
       },
       %Passenger{
         id: "stoker",
-        name: "司炉员",
+        name: stoker_name,
         role: :stoker,
         mass_kg: 70.0,
         mode: :walking_deck,
-        local_pos: {0.3, spec.deck_floor_y, -0.45},
+        local_pos: stoker_pos,
         local_yaw_rad: :math.pi() * 0.5
       }
     ]
   end
 
-  @doc "推进一个 60 Hz 固定运动拍；每满 30 拍自动推进 2 Hz 涌现动力层。"
+  @doc "推进一个 60 Hz 固定运动拍；热机每 30 拍更新，电艇随拍响应。"
   @spec step(t(), ControlInput.t(), map()) :: t()
   def step(%__MODULE__{} = sim, %ControlInput{} = raw_controls, env \\ %{}) do
     controls = ControlInput.normalize(raw_controls)
@@ -129,7 +169,7 @@ defmodule VoxelRegion.Vehicle.Simulator do
     server_us = Map.get(env, :server_us, sim.state.server_us + 16_667)
 
     {next_prop, next_envelope} =
-      if rem(next_tick, @emergence_stride) == 0 do
+      if sim.spec.kind in [:quad_rotor, :mass_repulsor] or rem(next_tick, @emergence_stride) == 0 do
         {vx, vy, vz} = sim.state.vel
         {wx, wy, wz} = Map.get(env, :wind_vec_mps, {0.0, 0.0, 0.0})
         airspeed = :math.sqrt((vx - wx) ** 2 + (vy - wy) ** 2 + (vz - wz) ** 2)
@@ -137,19 +177,31 @@ defmodule VoxelRegion.Vehicle.Simulator do
         Propulsion.step(
           sim.propulsion,
           controls,
-          env |> Map.put(:airspeed_mps, airspeed) |> Map.put(:passengers, sim.state.passengers)
+          Map.merge(env, %{
+            airspeed_mps: airspeed,
+            passengers: sim.state.passengers,
+            dt_s: @dt,
+            altitude_agl_m: elem(sim.state.pos, 1) - sim.state.ground_y_m
+          })
         )
       else
         {sim.propulsion, sim.state.envelope}
       end
 
     next_state =
-      step_kinematics(sim.spec, sim.state, next_envelope, controls, ground_y, next_tick, server_us)
-      |> Map.put(:ledger, next_prop.ledger)
+      step_kinematics(
+        sim.spec,
+        %{sim.state | ledger: next_prop.ledger},
+        next_envelope,
+        controls,
+        ground_y,
+        next_tick,
+        server_us
+      )
 
     %{
       sim
-      | propulsion: next_prop,
+      | propulsion: %{next_prop | ledger: next_state.ledger},
         state: next_state,
         sim_tick: next_tick,
         ground_y_m: ground_y
@@ -181,6 +233,7 @@ defmodule VoxelRegion.Vehicle.Simulator do
         next_tick,
         server_us
       ) do
+    {st, env, torque} = apply_support(spec, st, env, controls, ground_y)
     mass = max(env.mass_kg, 1.0)
     {px, py, pz} = st.pos
     {vx, vy, vz} = st.vel
@@ -199,22 +252,57 @@ defmodule VoxelRegion.Vehicle.Simulator do
     v_lat_air = rel_x * elem(right, 0) + rel_z * elem(right, 2)
     v_vert_air = rel_y
 
-    f_drag_fwd = -0.5 * @air_density * @cd_forward * spec.frontal_area_m2 * v_fwd_air * abs(v_fwd_air) - 18.0 * v_fwd_air
-    f_drag_lat = -0.5 * @air_density * @cd_lateral * spec.lateral_area_m2 * v_lat_air * abs(v_lat_air) - 42.0 * v_lat_air
-    f_drag_vert = -0.5 * @air_density * @cd_vertical * spec.vertical_area_m2 * v_vert_air * abs(v_vert_air) - 35.0 * v_vert_air
+    f_drag_fwd =
+      -0.5 * env.air_density_kg_m3 * @cd_forward * spec.frontal_area_m2 * v_fwd_air *
+        abs(v_fwd_air) - 18.0 * v_fwd_air
+
+    f_drag_lat =
+      -0.5 * env.air_density_kg_m3 * @cd_lateral * spec.lateral_area_m2 * v_lat_air *
+        abs(v_lat_air) - 42.0 * v_lat_air
+
+    # 定轴功率下，悬停附近的轴向来流线性阻力系数为 T/(3v_i)。停转时桨盘项为零。
+    disk_drag =
+      if spec.kind == :quad_rotor do
+        :math.sqrt(2 * env.air_density_kg_m3 * spec.rotor_swept_area_m2 * env.buoyancy_n) / 3
+      else
+        0.0
+      end
+
+    f_drag_vert =
+      -0.5 * env.air_density_kg_m3 * @cd_vertical * spec.vertical_area_m2 * v_vert_air *
+        abs(v_vert_air) - (35.0 + disk_drag) * v_vert_air
 
     {f_ground_x, f_ground_z} =
-      if st.grounded do
-        {-mass * 1.8 * vx, -mass * 1.8 * vz}
-      else
-        {0.0, 0.0}
+      cond do
+        not st.grounded ->
+          {0.0, 0.0}
+
+        spec.kind == :ground_vehicle ->
+          # 陆地履带战车：低纵向滚阻 + 高横向履带抓地力（高速急弯允许轻微受控漂移！）
+          v_fwd_g = vx * elem(fwd, 0) + vz * elem(fwd, 2)
+          v_lat_g = vx * elem(right, 0) + vz * elem(right, 2)
+          f_roll = -mass * 0.30 * v_fwd_g
+          f_grip = -mass * 4.4 * v_lat_g
+
+          {f_roll * elem(fwd, 0) + f_grip * elem(right, 0),
+           f_roll * elem(fwd, 2) + f_grip * elem(right, 2)}
+
+        true ->
+          {-mass * 1.8 * vx, -mass * 1.8 * vz}
       end
 
     f_fwd_total = env.actual_thrust_n + f_drag_fwd
     f_lat_total = f_drag_lat
 
-    # 紧急放气急坠（[V]）：泄放气囊顶阀并压低俯仰，在安全高度以上产生真实抛物线失重/微负G
-    venting_dive? = controls.emergency_vent and not st.grounded and py > ground_y + 14.0
+    # 紧急放气急坠（[V]）：
+    # - 热气艇泄压，电艇切断托力，在安全高度以上产生真实抛物线失重；
+    # - 陆地履带战车：高速冲坡飞跃弹射（[V] Turbo Ramp Launch），产生真实坡道腾空短暂失重！
+    venting_dive? =
+      spec.kind == :airship and controls.emergency_vent and not st.grounded and
+        py > ground_y + 14.0
+
+    ramp_launch? = spec.kind == :ground_vehicle and controls.emergency_vent and st.grounded
+
     eff_drag_vert = if venting_dive?, do: f_drag_vert * 0.22, else: f_drag_vert
     f_vent_dive = if venting_dive?, do: -mass * 15.0, else: 0.0
 
@@ -227,76 +315,150 @@ defmodule VoxelRegion.Vehicle.Simulator do
     az = fz / mass
 
     nvx = vx + ax * @dt
-    nvy = vy + ay * @dt
+    nvy = if ramp_launch?, do: 7.4, else: vy + ay * @dt
     nvz = vz + az * @dt
+
+    max_spd =
+      case spec.kind do
+        :quad_rotor -> 26.0
+        :ground_vehicle -> 18.0
+        _ -> @max_speed_mps
+      end
 
     horiz_speed = :math.sqrt(nvx * nvx + nvz * nvz)
 
     {nvx, nvz} =
-      if horiz_speed > @max_speed_mps do
-        scale = @max_speed_mps / horiz_speed
+      if horiz_speed > max_spd do
+        scale = max_spd / horiz_speed
         {nvx * scale, nvz * scale}
       else
         {nvx, nvz}
       end
 
-    min_vy = if venting_dive?, do: -24.0, else: -9.5
-    nvy = clamp(nvy, min_vy, 7.5)
+    # 浮舟的无阻尼振荡由势能与重力交换，不能用飞空艇的限速器截掉峰值。
+    nvy =
+      if spec.kind == :mass_repulsor,
+        do: nvy,
+        else: clamp(nvy, if(venting_dive?, do: -24.0, else: -12.0), 9.0)
 
     npx = px + nvx * @dt
     raw_py = py + nvy * @dt
     npz = pz + nvz * @dt
 
+    # 战车使用丘陵，浮舟使用三段地层，其他载具使用平坦起降台。
+    {surf_y, terrain_pitch, terrain_roll} =
+      terrain_surface(spec.kind, npx, npz, st.yaw_rad, ground_y)
+
     {npy, nvy, grounded} =
-      if raw_py <= ground_y do
-        {ground_y, max(nvy, 0.0), true}
+      if raw_py <= surf_y do
+        {surf_y, max(nvy, 0.0), true}
       else
         {raw_py, nvy, false}
       end
 
-    # 100% 涌现差动偏航动力学：由双侧推进器真实力矩 τ_yaw = Σ(-r_z · F_x) 驱动！
-    # （尾翼只提供微小气动定直阻尼，着地时增加地面转向阻尼）
-    ground_yaw_damp = if grounded, do: 3.5, else: 0.0
-    yaw_accel = env.yaw_torque_nm / @yaw_inertia_kg_m2 - (@yaw_damping + ground_yaw_damp) * st.yaw_rate
-    nyaw_rate = clamp(st.yaw_rate + yaw_accel * @dt, -@max_yaw_rate, @max_yaw_rate)
+    # 100% 涌现差动偏航动力学：由双侧推进器/履带真实力矩 τ_yaw = Σ(-r_z · F_x) 驱动！
+    # （四旋翼艇转动惯量小极灵巧；陆地履带车支持零半径原地坦克掉头！）
+    {yaw_inertia, yaw_damp, max_yr} =
+      case spec.kind do
+        :quad_rotor -> {4_800.0, 1.45, 1.05}
+        :ground_vehicle -> {5_200.0, 1.85, 1.15}
+        _ -> {@yaw_inertia_kg_m2, @yaw_damping + if(grounded, do: 3.5, else: 0.0), @max_yaw_rate}
+      end
+
+    yaw_accel = env.yaw_torque_nm / yaw_inertia - yaw_damp * st.yaw_rate
+    nyaw_rate = clamp(st.yaw_rate + yaw_accel * @dt, -max_yr, max_yr)
     nyaw = wrap_angle(st.yaw_rad + nyaw_rate * @dt)
 
-    # 连续有界 Pitch / Roll（融合爬升、加速度、转弯向心力、侧风阵风以及乘员走动带来的质心偏移！）
+    # 连续有界 Pitch / Roll（融合爬升、加速度、转弯向心力、侧风阵风、地形坡度以及乘员走动质心偏移！）
     a_fwd = ax * elem(fwd, 0) + az * elem(fwd, 2)
     v_fwd = nvx * elem(fwd, 0) + nvz * elem(fwd, 2)
     {com_dx, _com_dy, com_dz} = env.com_shift_m
 
     t_s = next_tick * @dt
-    gust_wave = env.wind_gust_mps * (0.6 * :math.sin(t_s * 1.7) + 0.4 * :math.sin(t_s * 3.1 + 0.8))
+
+    gust_wave =
+      env.wind_gust_mps * (0.6 * :math.sin(t_s * 1.7) + 0.4 * :math.sin(t_s * 3.1 + 0.8))
 
     target_pitch =
-      if grounded do
-        0.0
-      else
-        # 质心前移 (com_dx > 0) 使船头略微下沉 (-pitch)；紧急放气急坠时压低机头强化俯冲感
-        com_pitch_trim = -0.35 * com_dx
-        vent_pitch_trim = if venting_dive?, do: -0.28, else: 0.0
-        clamp(0.065 * nvy + 0.055 * a_fwd + com_pitch_trim + vent_pitch_trim + 0.014 * gust_wave, -spec.max_pitch_rad, spec.max_pitch_rad)
+      cond do
+        spec.kind == :ground_vehicle ->
+          # 陆地战车悬挂俯仰：地形坡度 + 急加速抬头/急刹点头 + 腾空抛物线仰角
+          air_pitch = if grounded, do: 0.0, else: 0.045 * nvy
+
+          clamp(
+            terrain_pitch + 0.032 * a_fwd + air_pitch - 0.15 * com_dx,
+            -spec.max_pitch_rad,
+            spec.max_pitch_rad
+          )
+
+        grounded ->
+          0.0
+
+        true ->
+          com_pitch_trim = -0.35 * com_dx
+          vent_pitch_trim = if venting_dive?, do: -0.28, else: 0.0
+
+          clamp(
+            0.065 * nvy + 0.055 * a_fwd + com_pitch_trim + vent_pitch_trim + 0.014 * gust_wave,
+            -spec.max_pitch_rad,
+            spec.max_pitch_rad
+          )
       end
 
     target_roll =
-      if grounded do
-        0.0
-      else
-        centripetal = v_fwd * nyaw_rate
-        crosswind_roll = -0.018 * v_lat_air + 0.022 * gust_wave
-        # 质心右移 (com_dz > 0) 使右舷略微下倾 (+roll)
-        com_roll_trim = 0.45 * com_dz
-        clamp(0.090 * centripetal + crosswind_roll + com_roll_trim, -spec.max_roll_rad, spec.max_roll_rad)
+      cond do
+        spec.kind == :ground_vehicle ->
+          # 陆地战车悬挂侧倾：地形横坡 + 高速急弯外倾悬挂压缩
+          centripetal = v_fwd * nyaw_rate
+
+          clamp(
+            terrain_roll - 0.045 * centripetal + 0.20 * com_dz,
+            -spec.max_roll_rad,
+            spec.max_roll_rad
+          )
+
+        grounded ->
+          0.0
+
+        true ->
+          centripetal = v_fwd * nyaw_rate
+          crosswind_roll = -0.018 * v_lat_air + 0.022 * gust_wave
+          com_roll_trim = 0.45 * com_dz
+          roll_gain = if spec.kind == :quad_rotor, do: 0.115, else: 0.090
+
+          clamp(
+            roll_gain * centripetal + crosswind_roll + com_roll_trim,
+            -spec.max_roll_rad,
+            spec.max_roll_rad
+          )
       end
 
-    pitch_accel = @pitch_stiffness * (target_pitch - st.pitch_rad) - @pitch_damping * st.pitch_rate
+    {pitch_accel, roll_accel} =
+      case torque do
+        nil ->
+          {@pitch_stiffness * (target_pitch - st.pitch_rad) - @pitch_damping * st.pitch_rate,
+           @roll_stiffness * (target_roll - st.roll_rad) - @roll_damping * st.roll_rate}
+
+        {pitch_nm, roll_nm} ->
+          # 以等质量矩形甲板估算惯量。空中只由四角广义力矩驱动，不叠加姿态弹簧。
+          {{x0, _, z0}, {x1, _, z1}} = spec.bounds
+
+          {12 * pitch_nm / (mass * (x1 - x0 + 1) ** 2),
+           12 * roll_nm / (mass * (z1 - z0 + 1) ** 2)}
+      end
+
     npitch_rate = st.pitch_rate + pitch_accel * @dt
     npitch = clamp(st.pitch_rad + npitch_rate * @dt, -spec.max_pitch_rad, spec.max_pitch_rad)
 
-    roll_accel = @roll_stiffness * (target_roll - st.roll_rad) - @roll_damping * st.roll_rate
     nroll_rate = st.roll_rate + roll_accel * @dt
     nroll = clamp(st.roll_rad + nroll_rate * @dt, -spec.max_roll_rad, spec.max_roll_rad)
+
+    {npitch, nroll, npitch_rate, nroll_rate} =
+      if spec.kind == :mass_repulsor and grounded do
+        {0.0, 0.0, 0.0, 0.0}
+      else
+        {npitch, nroll, npitch_rate, nroll_rate}
+      end
 
     # 双侧独立螺旋桨积分（左右电流各自驱动各自转速）
     rpm_to_rad_s = 2.0 * :math.pi() / 60.0
@@ -323,7 +485,7 @@ defmodule VoxelRegion.Vehicle.Simulator do
         t_s
       )
 
-    %State{
+    next = %{
       st
       | sim_tick: next_tick,
         server_us: server_us,
@@ -344,6 +506,94 @@ defmodule VoxelRegion.Vehicle.Simulator do
         envelope: env,
         controls: controls
     }
+
+    settle_support(spec, next, ground_y)
+  end
+
+  @doc "演示地层。分区标签按中心线切换，物性在边缘两侧各 2.5 米连续过渡。"
+  def substrate_at(px, _pz, ground_y) do
+    t = clamp((abs(px) - 19.5) / 5.0, 0.0, 1.0)
+    mix = t * t * (3 - 2 * t)
+
+    kind =
+      cond do
+        px > 22.0 -> :water
+        px < -22.0 -> :chasm
+        true -> :bedrock
+      end
+
+    %{
+      kind: kind,
+      density_kg_m3:
+        @bedrock_density - if(px > 0, do: mix * (@bedrock_density - 1000.0), else: 0.0),
+      surface_y: ground_y - if(px < 0, do: 16.0 * mix, else: 0.0)
+    }
+  end
+
+  defp apply_support(%{kind: :mass_repulsor} = spec, st, env, c, ground) do
+    corners = corners(spec, st, env, ground)
+
+    {bank, ledger, loads} =
+      Repulsor.engage(st.repulsor, st.ledger, corners, c, @dt, @bedrock_density)
+
+    env = %{
+      env
+      | buoyancy_n: loads.force,
+        damping_heat_w: loads.heat,
+        anima_maintenance_w: loads.maintenance_w
+    }
+
+    {%{st | repulsor: bank, ledger: ledger}, env, {loads.pitch, loads.roll}}
+  end
+
+  defp apply_support(_, st, env, _, _), do: {st, env, nil}
+
+  defp settle_support(%{kind: :mass_repulsor} = spec, st, ground) do
+    {px, _, pz} = st.pos
+    soil = substrate_at(px, pz, ground)
+    corners = corners(spec, st, st.envelope, ground)
+
+    {bank, ledger, env} =
+      Repulsor.settle(st.repulsor, st.ledger, corners, st.controls.repulsor_radius_m, st.envelope)
+
+    %{
+      st
+      | repulsor: bank,
+        ledger: ledger,
+        ground_y_m: soil.surface_y,
+        envelope: %{env | substrate_kind: soil.kind, substrate_density_kg_m3: soil.density_kg_m3}
+    }
+  end
+
+  defp settle_support(_, st, _), do: st
+
+  defp corners(spec, st, env, ground) do
+    {px, py, pz} = st.pos
+    {_, vy, _} = st.vel
+    {cx, cy, cz} = spec.center_of_mass
+    {dx, dy, dz} = env.com_shift_m
+    cp = :math.cos(st.pitch_rad)
+
+    {com_x, _, com_z} =
+      local_vec_to_world({cx + dx, cy + dy, cz + dz}, 0.0, st.pitch_rad, st.roll_rad)
+
+    cyaw = :math.cos(st.yaw_rad)
+    syaw = :math.sin(st.yaw_rad)
+
+    for %{id: id, pos: pos} <- spec.repulsor_units do
+      # 角速度贡献按网格原点求高度导数，力臂则相对载重质心。
+      {x, y, z} = local_vec_to_world(pos, 0.0, st.pitch_rad, st.roll_rad)
+      soil = substrate_at(px + x * cyaw - z * syaw, pz + x * syaw + z * cyaw, ground)
+
+      %{
+        id: id,
+        h: max(py + y - soil.surface_y, 0.0),
+        rho: soil.density_kg_m3,
+        pitch_arm: x - com_x,
+        roll_arm: -(z - com_z) * cp,
+        v: vy + x * st.pitch_rate - z * cp * st.roll_rate
+      }
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -357,18 +607,45 @@ defmodule VoxelRegion.Vehicle.Simulator do
     end
   end
 
-  defp step_passengers(passengers, spec, controls, ship_pos, ship_vel, ship_accel, yaw, pitch, roll, yaw_rate, ground_y, t_s) do
+  defp step_passengers(
+         passengers,
+         spec,
+         controls,
+         ship_pos,
+         ship_vel,
+         ship_accel,
+         yaw,
+         pitch,
+         roll,
+         yaw_rate,
+         ground_y,
+         t_s
+       ) do
     deck_mu = deck_friction_mu(controls.deck_material_id)
 
     Enum.map(passengers, fn %Passenger{} = pax ->
       case pax.role do
         :captain ->
-          step_captain(pax, spec, controls, deck_mu, ship_pos, ship_vel, ship_accel, yaw, pitch, roll, yaw_rate, ground_y)
+          step_captain(
+            pax,
+            spec,
+            controls,
+            deck_mu,
+            ship_pos,
+            ship_vel,
+            ship_accel,
+            yaw,
+            pitch,
+            roll,
+            yaw_rate,
+            ground_y
+          )
 
         :stoker ->
-          # 司炉员也受完全相同的真实表观重力与甲板摩擦约束（不稳姿，结冰甲板下会真实打滑撞栏杆！）
+          # 副手/司炉员/魔导士也受完全相同的真实表观重力与甲板摩擦约束
           {lx, _ly, _lz} = pax.local_pos
-          target_x = 0.2 + 0.75 * :math.sin(t_s * 0.45)
+          base_x = if spec.kind == :ground_vehicle, do: -1.3, else: 0.2
+          target_x = base_x + 0.65 * :math.sin(t_s * 0.45)
           want_fwd = clamp((target_x - lx) * 1.4, -0.45, 0.45)
 
           step_on_deck_passenger(
@@ -390,18 +667,53 @@ defmodule VoxelRegion.Vehicle.Simulator do
           )
 
         _ ->
-          {wp, wv} = local_to_world_pos_vel(pax.local_pos, {0.0, 0.0, 0.0}, ship_pos, ship_vel, yaw, pitch, roll, yaw_rate)
+          {wp, wv} =
+            local_to_world_pos_vel(
+              pax.local_pos,
+              {0.0, 0.0, 0.0},
+              ship_pos,
+              ship_vel,
+              yaw,
+              pitch,
+              roll,
+              yaw_rate
+            )
+
           %{pax | world_pos: wp, world_vel: wv}
       end
     end)
   end
 
-  defp step_captain(pax, spec, controls, deck_mu, ship_pos, ship_vel, ship_accel, yaw, pitch, roll, yaw_rate, ground_y) do
+  defp step_captain(
+         pax,
+         spec,
+         controls,
+         deck_mu,
+         ship_pos,
+         ship_vel,
+         ship_accel,
+         yaw,
+         pitch,
+         roll,
+         yaw_rate,
+         ground_y
+       ) do
     cond do
       # 重新登船回到舵位
       controls.captain_mode == :piloting and pax.mode == :free_world ->
         local_p = spec.helm_pos
-        {wp, wv} = local_to_world_pos_vel(local_p, {0.0, 0.0, 0.0}, ship_pos, ship_vel, yaw, pitch, roll, yaw_rate)
+
+        {wp, wv} =
+          local_to_world_pos_vel(
+            local_p,
+            {0.0, 0.0, 0.0},
+            ship_pos,
+            ship_vel,
+            yaw,
+            pitch,
+            roll,
+            yaw_rate
+          )
 
         %{
           pax
@@ -428,7 +740,16 @@ defmodule VoxelRegion.Vehicle.Simulator do
         {vlx, vlz} = pax.local_vel
 
         {wp, {wvx, wvy, wvz}} =
-          local_to_world_pos_vel(pax.local_pos, {vlx, 4.2, vlz + 1.8}, ship_pos, ship_vel, yaw, pitch, roll, yaw_rate)
+          local_to_world_pos_vel(
+            pax.local_pos,
+            {vlx, 4.2, vlz + 1.8},
+            ship_pos,
+            ship_vel,
+            yaw,
+            pitch,
+            roll,
+            yaw_rate
+          )
 
         %{
           pax
@@ -449,7 +770,7 @@ defmodule VoxelRegion.Vehicle.Simulator do
 
       # 已在主世界自由落体（保留轻微空中微调 Air Control，方便调整落点）
       pax.mode == :free_world ->
-        step_free_world(pax, controls, yaw, ground_y)
+        step_free_world(pax, controls, yaw, ground_y, spec.kind)
 
       # 在船上（驾驶位握舵 或 甲板步行，统一走 4 级表观重力物理）
       controls.captain_mode == :walking_deck ->
@@ -506,14 +827,20 @@ defmodule VoxelRegion.Vehicle.Simulator do
           )
 
         if at_helm? and next.mode != :free_world do
-          %{next | mode: :piloting, local_pos: spec.helm_pos, local_yaw_rad: 0.0, walk_speed_mps: 0.0}
+          %{
+            next
+            | mode: :piloting,
+              local_pos: spec.helm_pos,
+              local_yaw_rad: 0.0,
+              walk_speed_mps: 0.0
+          }
         else
           %{next | mode: if(next.mode == :free_world, do: :free_world, else: :piloting)}
         end
     end
   end
 
-  defp step_free_world(pax, controls, ship_yaw, ground_y) do
+  defp step_free_world(pax, controls, ship_yaw, ground_y, kind) do
     {wx, wy, wz} = pax.world_pos
     {vx, vy, vz} = pax.world_vel
 
@@ -531,8 +858,16 @@ defmodule VoxelRegion.Vehicle.Simulator do
     raw_wy = wy + nvy * @dt
     nwz = wz + nvz * @dt
 
+    ground_y =
+      if kind == :mass_repulsor, do: substrate_at(nwx, nwz, ground_y).surface_y, else: ground_y
+
     if raw_wy <= ground_y do
-      %{pax | world_pos: {nwx, ground_y, nwz}, world_vel: {nvx * 0.7, 0.0, nvz * 0.7}, grounded: true}
+      %{
+        pax
+        | world_pos: {nwx, ground_y, nwz},
+          world_vel: {nvx * 0.7, 0.0, nvz * 0.7},
+          grounded: true
+      }
     else
       %{pax | world_pos: {nwx, raw_wy, nwz}, world_vel: {nvx, nvy, nvz}, grounded: false}
     end
@@ -581,8 +916,12 @@ defmodule VoxelRegion.Vehicle.Simulator do
     up_z = -gz_l
     target_up_pitch = clamp(-:math.atan2(up_x, up_y), -0.46, 0.46)
     target_up_roll = clamp(:math.atan2(up_z, up_y), -0.46, 0.46)
-    up_pitch = pax.upright_pitch_rad + (target_up_pitch - pax.upright_pitch_rad) * min(1.0, 10.0 * @dt)
-    up_roll = pax.upright_roll_rad + (target_up_roll - pax.upright_roll_rad) * min(1.0, 10.0 * @dt)
+
+    up_pitch =
+      pax.upright_pitch_rad + (target_up_pitch - pax.upright_pitch_rad) * min(1.0, 10.0 * @dt)
+
+    up_roll =
+      pax.upright_roll_rad + (target_up_roll - pax.upright_roll_rad) * min(1.0, 10.0 * @dt)
 
     # 自动扶栏判据：已扶住栏杆且仍在栏杆 0.16m 范围内，或贴近栏杆主动稳姿时持续握持扶手
     near_railing? =
@@ -601,7 +940,11 @@ defmodule VoxelRegion.Vehicle.Simulator do
       end
 
     input_len = :math.sqrt(want_fwd * want_fwd + want_right * want_right)
-    {in_x, in_z} = if input_len > 1.0, do: {want_fwd / input_len, want_right / input_len}, else: {want_fwd, want_right}
+
+    {in_x, in_z} =
+      if input_len > 1.0,
+        do: {want_fwd / input_len, want_right / input_len},
+        else: {want_fwd, want_right}
 
     # 两段式失重判据：
     # - 阶段 A（舱内本地失重漂浮）：g_perp <= 0.45 m/s²（≤ 0.045 G）且未锚定时双脚离地漂浮，支持 WASD 微推与靠近栏杆按 Shift 拉回；
@@ -622,7 +965,17 @@ defmodule VoxelRegion.Vehicle.Simulator do
       raw_ly = ly + nvly0 * @dt
 
       if raw_ly > floor_y + 2.35 and g_perp < -2.4 and not anchored? and not pulling_down? do
-        {wp, wv} = local_to_world_pos_vel({lx, raw_ly, lz}, {vlx, max(nvly0, 1.0), vlz}, ship_pos, ship_vel, yaw, pitch, roll, yaw_rate)
+        {wp, wv} =
+          local_to_world_pos_vel(
+            {lx, raw_ly, lz},
+            {vlx, max(nvly0, 1.0), vlz},
+            ship_pos,
+            ship_vel,
+            yaw,
+            pitch,
+            roll,
+            yaw_rate
+          )
 
         %{
           pax
@@ -648,9 +1001,10 @@ defmodule VoxelRegion.Vehicle.Simulator do
         nvlz = clamp(vlz + (in_z * 1.9 + gz_l * 0.18 - 0.55 * vlz) * @dt, -2.2, 2.2)
         raw_x = clamp(lx + nvlx * @dt, min_x, max_x)
         raw_z = clamp(lz + nvlz * @dt, min_z, max_z)
-        {nlx, nlz} = avoid_furnace({lx, lz}, {raw_x, raw_z})
+        {nlx, nlz} = avoid_furnace(spec.kind, {lx, lz}, {raw_x, raw_z})
 
         max_cabin_y = floor_y + 1.35
+
         {nly, final_vly, still_floating?, landed_grab?} =
           cond do
             raw_ly <= floor_y ->
@@ -668,7 +1022,18 @@ defmodule VoxelRegion.Vehicle.Simulator do
         move_speed = :math.sqrt(actual_vx * actual_vx + actual_vz * actual_vz)
         facing = if input_len > 0.15, do: :math.atan2(in_z, in_x), else: pax.local_yaw_rad
         local_p = {nlx, nly, nlz}
-        {wp, wv} = local_to_world_pos_vel(local_p, {actual_vx, final_vly, actual_vz}, ship_pos, ship_vel, yaw, pitch, roll, yaw_rate)
+
+        {wp, wv} =
+          local_to_world_pos_vel(
+            local_p,
+            {actual_vx, final_vly, actual_vz},
+            ship_pos,
+            ship_vel,
+            yaw,
+            pitch,
+            roll,
+            yaw_rate
+          )
 
         %{
           pax
@@ -707,7 +1072,8 @@ defmodule VoxelRegion.Vehicle.Simulator do
           true -> min(grace_window_s, pax.slip_timer_s + @dt)
         end
 
-      active_slide? = exceeds_friction? and not holding_rail? and next_slip_timer >= grace_window_s - 1.0e-5
+      active_slide? =
+        exceeds_friction? and not holding_rail? and next_slip_timer >= grace_window_s - 1.0e-5
 
       {nvlx, nvlz, sliding?} =
         if active_slide? do
@@ -761,7 +1127,11 @@ defmodule VoxelRegion.Vehicle.Simulator do
           grip_rate = clamp(5.0 + 18.0 * mu_eff, 5.0, 20.0)
           vx1 = vlx + (target_vx - vlx) * min(1.0, grip_rate * @dt)
           vz1 = vlz + (target_vz - vlz) * min(1.0, grip_rate * @dt)
-          still_sliding? = :math.sqrt(vx1 * vx1 + vz1 * vz1) > 0.55 and input_len < 0.05 and not holding_rail? and not bracing?
+
+          still_sliding? =
+            :math.sqrt(vx1 * vx1 + vz1 * vz1) > 0.55 and input_len < 0.05 and not holding_rail? and
+              not bracing?
+
           {vx1, vz1, still_sliding?}
         end
 
@@ -771,7 +1141,7 @@ defmodule VoxelRegion.Vehicle.Simulator do
       clamped_z = clamp(raw_z, min_z, max_z)
       hit_railing? = raw_x < min_x or raw_x > max_x or raw_z < min_z or raw_z > max_z
 
-      {nlx, nlz} = avoid_furnace({lx, lz}, {clamped_x, clamped_z})
+      {nlx, nlz} = avoid_furnace(spec.kind, {lx, lz}, {clamped_x, clamped_z})
       actual_vx = (nlx - lx) / @dt
       actual_vz = (nlz - lz) / @dt
 
@@ -800,7 +1170,18 @@ defmodule VoxelRegion.Vehicle.Simulator do
         end
 
       local_p = {nlx, floor_y, nlz}
-      {wp, wv} = local_to_world_pos_vel(local_p, {actual_vx, 0.0, actual_vz}, ship_pos, ship_vel, yaw, pitch, roll, yaw_rate)
+
+      {wp, wv} =
+        local_to_world_pos_vel(
+          local_p,
+          {actual_vx, 0.0, actual_vz},
+          ship_pos,
+          ship_vel,
+          yaw,
+          pitch,
+          roll,
+          yaw_rate
+        )
 
       %{
         pax
@@ -812,7 +1193,8 @@ defmodule VoxelRegion.Vehicle.Simulator do
           walk_speed_mps: move_speed,
           bracing: bracing?,
           sliding: final_sliding,
-          railing_arrested: caught_rail? or (pax.railing_arrested and next_railing_grab and move_speed < 0.15),
+          railing_arrested:
+            caught_rail? or (pax.railing_arrested and next_railing_grab and move_speed < 0.15),
           railing_grab: next_railing_grab,
           zero_g_floating: false,
           slip_timer_s: final_slip_timer,
@@ -828,13 +1210,12 @@ defmodule VoxelRegion.Vehicle.Simulator do
     end
   end
 
-  # 避开中央煤炉实体（占据 x ∈ [-1..2], z ∈ [0..1]，居中在 z = 0.5）
-  defp avoid_furnace({old_x, old_z}, {nx, nz}) do
+  # 仅飞空艇中央有独立煤炉障碍（x ∈ [-1..2], z ∈ [0..1]）；四旋翼艇与履带车货厢中央完全敞开！
+  defp avoid_furnace(:airship, {old_x, old_z}, {nx, nz}) do
     if nx > -1.25 and nx < 2.25 and nz > -0.20 and nz < 1.20 do
       if old_z <= -0.20 or old_z >= 1.20 do
         {nx, old_z}
       else
-        # 沿右舷/左舷平滑绕开煤炉，避免单 tick 瞬移
         step_z = if nz >= 0.5, do: min(old_z + 0.08, 1.28), else: max(old_z - 0.08, -0.28)
         {old_x, step_z}
       end
@@ -843,9 +1224,43 @@ defmodule VoxelRegion.Vehicle.Simulator do
     end
   end
 
+  defp avoid_furnace(_other_kind, _old, {nx, nz}), do: {nx, nz}
+
+  # 陆地战车连续起伏丘陵地形高程与解析坡度（供 60 Hz 悬挂与表观重力直接消费）
+  defp terrain_surface(:mass_repulsor, px, pz, _yaw, ground_y),
+    do: {substrate_at(px, pz, ground_y).surface_y, 0.0, 0.0}
+
+  defp terrain_surface(:ground_vehicle, px, pz, yaw, ground_y) do
+    amp = 1.35
+    kx = 0.13
+    kz = 0.09
+    h = ground_y + amp * :math.sin(px * kx) * :math.cos(pz * kz)
+    dh_dx = amp * kx * :math.cos(px * kx) * :math.cos(pz * kz)
+    dh_dz = -amp * kz * :math.sin(px * kx) * :math.sin(pz * kz)
+    cy = :math.cos(yaw)
+    sy = :math.sin(yaw)
+    # 沿车头 (+fwd) 与右舷 (+right) 方向投影地形坡度
+    slope_fwd = dh_dx * cy + dh_dz * sy
+    slope_right = dh_dx * -sy + dh_dz * cy
+    {h, :math.atan(slope_fwd), -:math.atan(slope_right)}
+  end
+
+  defp terrain_surface(_air_kind, _px, _pz, _yaw, ground_y), do: {ground_y, 0.0, 0.0}
+
   defp sync_passengers_world(passengers, pos, vel, yaw, pitch, roll, yaw_rate) do
     Enum.map(passengers, fn pax ->
-      {wp, wv} = local_to_world_pos_vel(pax.local_pos, {0.0, 0.0, 0.0}, pos, vel, yaw, pitch, roll, yaw_rate)
+      {wp, wv} =
+        local_to_world_pos_vel(
+          pax.local_pos,
+          {0.0, 0.0, 0.0},
+          pos,
+          vel,
+          yaw,
+          pitch,
+          roll,
+          yaw_rate
+        )
+
       %{pax | world_pos: wp, world_vel: wv}
     end)
   end
@@ -890,7 +1305,16 @@ defmodule VoxelRegion.Vehicle.Simulator do
     {x1, y1 * cr + z1 * sr, -y1 * sr + z1 * cr}
   end
 
-  defp local_to_world_pos_vel(local_pos, {vlx, vly, vlz}, {px, py, pz}, {vx, vy, vz}, yaw, pitch, roll, yaw_rate) do
+  defp local_to_world_pos_vel(
+         local_pos,
+         {vlx, vly, vlz},
+         {px, py, pz},
+         {vx, vy, vz},
+         yaw,
+         pitch,
+         roll,
+         yaw_rate
+       ) do
     {rx, ry, rz} = local_vec_to_world(local_pos, yaw, pitch, roll)
     cy = :math.cos(yaw)
     sy = :math.sin(yaw)

@@ -30,6 +30,10 @@ defmodule VoxelRegion.Vehicle.Grid do
   @mat_red_lacquer_wood 76
   @mat_natural_oiled_wood 85
 
+  @mat_anima_stone 91
+  @rotors [:rotor_fl, :rotor_fr, :rotor_rl, :rotor_rr]
+  @units [:repulsor_fl, :repulsor_fr, :repulsor_rl, :repulsor_rr]
+
   @role_mass_kg %{
     keel: 13.0,
     hull: 8.5,
@@ -48,6 +52,10 @@ defmodule VoxelRegion.Vehicle.Grid do
     thruster: 18.0,
     thruster_port: 18.0,
     thruster_starboard: 18.0,
+    duct: 1.5,
+    anima: 18.0,
+    generator: 28.0,
+    track_pod: 26.0,
     rigging: 3.5,
     envelope: 1.35,
     envelope_stripe: 1.45,
@@ -78,20 +86,218 @@ defmodule VoxelRegion.Vehicle.Grid do
       id: "qinglan_airship_v2",
       name: "青岚载人双桨飞空艇",
       kind: :airship,
+      powertrain_summary: "Thermal Buoyancy + Dual DC Props",
+      deck_bounds: {{-2.5, -0.65}, {2.5, 1.65}},
+      max_pitch_rad: 0.35,
+      max_roll_rad: 0.35,
       cells: cells
     })
   end
 
+  @doc "兼容旧蓝图调用，始终构造涵道四旋翼艇。"
+  def arcane_skiff, do: quad_rotor_skiff()
+
+  @doc "星穹涵道四旋翼艇。四个涵道围绕左右两列蓄能石，侧推器各有独立开关。"
+  def quad_rotor_skiff do
+    hull =
+      for x <- -4..4, z <- -2..2, abs(x) + abs(z) <= 5 do
+        cond do
+          abs(z) == 2 and x in -3..2 -> cell({x, 0, z}, @mat_energy_stone, :battery)
+          z == 0 -> cell({x, 0, z}, @mat_gilded_stone, :keel)
+          true -> cell({x, 0, z}, @mat_timber_boards, :hull)
+        end
+      end
+
+    ducts =
+      for {id, x, z} <- [
+            {:rotor_fl, 3, -5},
+            {:rotor_fr, 3, 5},
+            {:rotor_rl, -3, -5},
+            {:rotor_rr, -3, 5}
+          ] do
+        # 四根桨臂连接轴心与涵道内壁，留出直径三米的桨盘。
+        ring =
+          for dx <- -2..2, dz <- -2..2, max(abs(dx), abs(dz)) == 2 do
+            cell({x + dx, 0, z + dz}, @mat_copper, :duct)
+          end
+
+        arms =
+          for {dx, dz} <- [{1, 0}, {-1, 0}, {0, 1}, {0, -1}],
+              do: cell({x + dx, 0, z + dz}, @mat_bamboo_culm, :rigging)
+
+        [cell({x, 0, z}, @mat_copper, id) | ring ++ arms]
+      end
+
+    trim = [
+      cell({3, 1, 0}, @mat_natural_oiled_wood, :helm),
+      cell({4, 1, 0}, @mat_glass, :glass),
+      cell({-2, 1, -2}, @mat_switch, :switch_port),
+      cell({-2, 1, 2}, @mat_switch, :switch_starboard),
+      cell({-3, 1, -2}, @mat_copper, :thruster_port),
+      cell({-3, 1, 2}, @mat_copper, :thruster_starboard)
+    ]
+
+    compile(%{
+      id: "quad_rotor_skiff_v1",
+      name: "星穹涵道四旋翼艇",
+      kind: :quad_rotor,
+      powertrain_summary: "Electric Ducted Quad Rotor + Dual Vector Thrusters",
+      deck_bounds: {{-2.4, -1.25}, {2.2, 1.85}},
+      max_pitch_rad: 0.38,
+      max_roll_rad: 0.42,
+      cells: hull ++ trim ++ List.flatten(ducts)
+    })
+  end
+
+  @doc "灵穹质量排斥浮舟。四根石柱向甲板传力，聚灵石和侧推电源嵌入船底。"
+  def mass_repulsor_barge do
+    deck =
+      for x <- -5..5, z <- -3..3 do
+        cond do
+          abs(x) in [3, 4] and abs(z) == 2 -> cell({x, 0, z}, @mat_anima_stone, :anima)
+          abs(x) == 1 and abs(z) == 2 -> cell({x, 0, z}, @mat_energy_stone, :battery)
+          true -> cell({x, 0, z}, @mat_timber_boards, :hull)
+        end
+      end
+
+    rail =
+      for x <- -4..4, z <- [-3, 3] do
+        case {x, z} do
+          {-2, -3} -> cell({x, 1, z}, @mat_switch, :switch_port)
+          {-2, 3} -> cell({x, 1, z}, @mat_switch, :switch_starboard)
+          _ -> cell({x, 1, z}, @mat_red_lacquer_wood, :railing)
+        end
+      end
+
+    corners =
+      for {id, x, z} <- [
+            {:repulsor_fl, 5, -3},
+            {:repulsor_fr, 5, 3},
+            {:repulsor_rl, -5, -3},
+            {:repulsor_rr, -5, 3}
+          ] do
+        [
+          cell({x, 1, z}, @mat_stone, :keel),
+          cell({x, 2, z}, @mat_gilded_stone, :keel),
+          cell({x, 3, z}, @mat_glowstone, id)
+        ]
+      end
+
+    trim = [
+      cell({4, 1, 0}, @mat_gilded_stone, :helm),
+      cell({-2, 1, -4}, @mat_copper, :thruster_port),
+      cell({-2, 1, 4}, @mat_copper, :thruster_starboard)
+    ]
+
+    compile(%{
+      id: "mass_repulsor_barge_v1",
+      name: "灵穹质量排斥浮舟",
+      kind: :mass_repulsor,
+      powertrain_summary: "Mass Coupling + Radial Damping + Twin DC Trim",
+      deck_bounds: {{-4.25, -1.75}, {3.5, 2.75}},
+      cells: deck ++ rail ++ trim ++ List.flatten(corners)
+    })
+  end
+
+  @doc """
+  构建并编译「赤铁蒸汽履带战车」（`ironclad_rover_v1`，`:ground_vehicle`）。
+
+  动力涌现特征（完全区别于空中载具）：
+  - **燃煤蒸汽锅炉 → 卡诺热机实时发电充能 → 双侧履带直流差动驱动**（油电/煤电混动陆地装甲车）；
+  - 双侧独立履带动力舱 + 独立开关 41，支持零半径坦克原地掉头；
+  - 敞开式后部木质载人货厢，随起伏地形与急加速/制动/坡道飞跃实时传递真实表观重力与短暂飞跃失重！
+  """
+  @spec ironclad_rover() :: {:ok, Spec.t()} | {:error, term()}
+  def ironclad_rover do
+    cells =
+      []
+      |> add_rover_chassis()
+      |> add_rover_steam_electric()
+      |> add_rover_tracks()
+      |> dedup_cells()
+
+    compile(%{
+      id: "ironclad_rover_v1",
+      name: "赤铁蒸汽履带战车",
+      kind: :ground_vehicle,
+      powertrain_summary: "Coal Steam-Electric Gen + Dual Tracked Drive",
+      deck_bounds: {{-2.6, -0.75}, {0.9, 1.75}},
+      helm_pos: {0.5, 1.0, 0.5},
+      max_pitch_rad: 0.32,
+      max_roll_rad: 0.30,
+      cells: cells
+    })
+  end
+
+  @doc "按载具 ID 查找并编译内置多动力载具目录。"
+  @spec by_id(String.t() | atom()) :: {:ok, Spec.t()} | {:error, :unknown_vehicle}
+  def by_id(id) when id in ["qinglan_airship_v2", "qinglan_airship", "airship", :airship],
+    do: qinglan_airship()
+
+  def by_id(id)
+      when id in [
+             "quad_rotor_skiff_v1",
+             "quad_rotor_skiff",
+             "quad_rotor",
+             :quad_rotor,
+             "arcane_skiff_v1",
+             "arcane_skiff",
+             "skiff",
+             "magic_flyer",
+             :magic_flyer
+           ],
+      do: quad_rotor_skiff()
+
+  def by_id(id)
+      when id in [
+             "mass_repulsor_barge_v1",
+             "mass_repulsor_barge",
+             "mass_repulsor",
+             :mass_repulsor,
+             "barge"
+           ],
+      do: mass_repulsor_barge()
+
+  def by_id(id)
+      when id in [
+             "ironclad_rover_v1",
+             "ironclad_rover",
+             "rover",
+             "ground_vehicle",
+             :ground_vehicle
+           ],
+      do: ironclad_rover()
+
+  def by_id(_), do: {:error, :unknown_vehicle}
+
+  @doc "返回全部可用多动力载具 ID 列表。"
+  @spec catalog() :: [String.t()]
+  def catalog,
+    do: [
+      "qinglan_airship_v2",
+      "quad_rotor_skiff_v1",
+      "ironclad_rover_v1",
+      "mass_repulsor_barge_v1"
+    ]
+
   @doc "信任边界一次编译：校验材料与格点唯一性，派生质量、质心、空腔体积、推进器力臂与甲板包络。"
   @spec compile(map()) :: {:ok, Spec.t()} | {:error, term()}
-  def compile(%{id: id, name: name, kind: kind, cells: raw_cells})
+  def compile(%{id: id, name: name, kind: kind, cells: raw_cells} = attrs)
       when is_binary(id) and byte_size(id) > 0 and is_binary(name) and is_list(raw_cells) and
              raw_cells != [] do
-    with :ok <- validate_cells(raw_cells) do
+    with :ok <- validate_cells(raw_cells),
+         {:ok, rotors, units, area} <- compile_mounts(kind, raw_cells) do
       cells =
         raw_cells
         |> Enum.map(fn %Cell{} = c ->
-          mass = if c.mass_kg > 0.0, do: c.mass_kg * 1.0, else: Map.get(@role_mass_kg, c.role, 8.0)
+          mass =
+            cond do
+              c.mass_kg > 0.0 -> c.mass_kg * 1.0
+              c.role in @units -> 14.0
+              c.role in @rotors -> 12.0
+              true -> Map.get(@role_mass_kg, c.role, 8.0)
+            end
+
           %{c | mass_kg: mass}
         end)
         |> Enum.sort_by(& &1.pos)
@@ -106,22 +312,28 @@ defmodule VoxelRegion.Vehicle.Grid do
 
       thruster_pos =
         case thrusters do
-          [] -> {-4.5, 1.5, 0.5}
+          [] ->
+            {-4.5, 1.5, 0.5}
+
           list ->
             n = length(list)
+
             {sx, sy, sz} =
               Enum.reduce(list, {0.0, 0.0, 0.0}, fn %Thruster{pos: {x, y, z}}, {ax, ay, az} ->
                 {ax + x, ay + y, az + z}
               end)
+
             {sx / n, sy / n, sz / n}
         end
 
-      # 舵位位于船头舵盘后方 1.0 m，站在 y=1.0 甲板面中央
+      # 舵位位于船头舵盘后方 1.0 m，站在 y=1.0 甲板面中央（支持蓝图显式覆盖）
       helm_cell = average_pos(cells, :helm, {3.5, 1.5, 0.5})
-      helm_pos = {elem(helm_cell, 0) - 1.1, 1.0, elem(helm_cell, 2)}
+      helm_pos = Map.get(attrs, :helm_pos, {elem(helm_cell, 0) - 1.1, 1.0, elem(helm_cell, 2)})
 
-      # 吊舱甲板内部可行走范围（z=-1 格 [-1..0] 为左舷通道，z=0 格 [0..1] 为中轴，z=1 格 [1..2] 为右舷通道）
-      deck_bounds = {{-2.5, -0.65}, {2.5, 1.65}}
+      deck_bounds = Map.get(attrs, :deck_bounds, {{-2.5, -0.65}, {2.5, 1.65}})
+      max_pitch_rad = Map.get(attrs, :max_pitch_rad, 0.35)
+      max_roll_rad = Map.get(attrs, :max_roll_rad, 0.35)
+      powertrain_summary = Map.get(attrs, :powertrain_summary, "Thermal Buoyancy + Dual DC Props")
       fuel_count = Enum.count(cells, &(&1.role == :fuel))
       battery_count = Enum.count(cells, &(&1.role == :battery))
 
@@ -147,7 +359,14 @@ defmodule VoxelRegion.Vehicle.Grid do
          deck_bounds: deck_bounds,
          deck_floor_y: 1.0,
          fuel_cell_count: fuel_count,
-         battery_cell_count: battery_count
+         battery_cell_count: battery_count,
+         anima_cell_count: Enum.count(cells, &(&1.material == @mat_anima_stone)),
+         rotors: rotors,
+         rotor_swept_area_m2: area,
+         repulsor_units: units,
+         max_pitch_rad: max_pitch_rad,
+         max_roll_rad: max_roll_rad,
+         powertrain_summary: powertrain_summary
        }}
     end
   end
@@ -265,12 +484,12 @@ defmodule VoxelRegion.Vehicle.Grid do
       |> Enum.reject(&is_nil/1)
 
     fins =
-      (for x <- -9..-7, y <- 9..11, not MapSet.member?(envelope_set, {x, y, 0}) do
-         cell({x, y, 0}, @mat_red_lacquer_wood, :fin)
-       end) ++
-        (for x <- -9..-7, z <- [-4, 4], not MapSet.member?(envelope_set, {x, 8, z}) do
-           cell({x, 8, z}, @mat_red_lacquer_wood, :fin)
-         end)
+      for x <- -9..-7, y <- 9..11, not MapSet.member?(envelope_set, {x, y, 0}) do
+        cell({x, y, 0}, @mat_red_lacquer_wood, :fin)
+      end ++
+        for x <- -9..-7, z <- [-4, 4], not MapSet.member?(envelope_set, {x, 8, z}) do
+          cell({x, 8, z}, @mat_red_lacquer_wood, :fin)
+        end
 
     acc ++ shell_cells ++ fins
   end
@@ -294,12 +513,56 @@ defmodule VoxelRegion.Vehicle.Grid do
       length(positions) != length(Enum.uniq(positions)) ->
         {:error, :duplicate_cell_position}
 
-      not Enum.all?(cells, fn %Cell{material: m} -> m > 0 and VoxelMaterialCatalog.valid_id?(m) end) ->
+      not Enum.all?(cells, fn %Cell{material: m} ->
+        m > 0 and VoxelMaterialCatalog.valid_id?(m)
+      end) ->
         {:error, :invalid_material_id}
 
       true ->
         :ok
     end
+  end
+
+  defp compile_mounts(kind, cells) do
+    rotors = mounts(cells, @rotors)
+    units = mounts(cells, @units)
+    walls = for %Cell{role: :duct, pos: pos} <- cells, do: pos
+    radii = Enum.map(rotors, &duct_radius(&1.pos, walls))
+
+    cond do
+      kind == :quad_rotor and (Enum.map(rotors, & &1.id) != @rotors or 0.0 in radii) ->
+        {:error, :invalid_ducts}
+
+      kind == :mass_repulsor and Enum.map(units, & &1.id) != @units ->
+        {:error, :invalid_repulsors}
+
+      true ->
+        {:ok, rotors, units, Enum.reduce(radii, 0.0, fn r, a -> a + :math.pi() * r * r end)}
+    end
+  end
+
+  defp mounts(cells, ids) do
+    for %Cell{role: id, pos: {x, y, z}} <- cells, id in ids do
+      %{id: id, pos: {x + 0.5, y + 0.5, z + 0.5}}
+    end
+    |> Enum.sort_by(& &1.id)
+  end
+
+  # 沿四条半轴量到最近内壁。缺少任一侧的壁，编译时拒绝该涵道。
+  defp duct_radius({cx, cy, cz}, walls) do
+    for {dx, dz} <- [{1, 0}, {-1, 0}, {0, 1}, {0, -1}] do
+      for {x, y, z} <- walls,
+          y + 0.5 == cy,
+          rx = x + 0.5 - cx,
+          rz = z + 0.5 - cz,
+          rx * dz == rz * dx,
+          distance = rx * dx + rz * dz,
+          distance > 0 do
+        distance - 0.5
+      end
+      |> Enum.min(fn -> 0.0 end)
+    end
+    |> Enum.min()
   end
 
   defp compute_bounds(cells) do
@@ -406,7 +669,10 @@ defmodule VoxelRegion.Vehicle.Grid do
   defp compute_projected_areas(cells) do
     front = cells |> Enum.map(fn %Cell{pos: {_, y, z}} -> {y, z} end) |> Enum.uniq() |> length()
     lateral = cells |> Enum.map(fn %Cell{pos: {x, y, _}} -> {x, y} end) |> Enum.uniq() |> length()
-    vertical = cells |> Enum.map(fn %Cell{pos: {x, _, z}} -> {x, z} end) |> Enum.uniq() |> length()
+
+    vertical =
+      cells |> Enum.map(fn %Cell{pos: {x, _, z}} -> {x, z} end) |> Enum.uniq() |> length()
+
     {front, lateral, vertical}
   end
 
@@ -469,5 +735,83 @@ defmodule VoxelRegion.Vehicle.Grid do
 
   defp neighbors6({x, y, z}) do
     [{x - 1, y, z}, {x + 1, y, z}, {x, y - 1, z}, {x, y + 1, z}, {x, y, z - 1}, {x, y, z + 1}]
+  end
+
+  # ---------------------------------------------------------------------------
+  # 赤铁蒸汽履带战车（ironclad_rover_v1）：燃煤蒸汽锅炉 → 实时发电充能 → 双侧履带差动驱动
+  # ---------------------------------------------------------------------------
+
+  defp add_rover_chassis(acc) do
+    # 装甲底盘 + 敞开式后部木质载人货厢（y=0，x=-3..3, z=-1..1）
+    floor =
+      for x <- -3..3, z <- -1..1 do
+        cond do
+          x >= 2 -> cell({x, 0, z}, @mat_stone, :keel)
+          z == 0 -> cell({x, 0, z}, @mat_natural_oiled_wood, :keel)
+          true -> cell({x, 0, z}, @mat_timber_boards, :hull)
+        end
+      end
+
+    # 重装甲前车头与敞开货厢护栏（y=1）
+    armor =
+      [
+        cell({3, 1, -1}, @mat_stone, :hull),
+        cell({3, 1, 0}, @mat_stone, :hull),
+        cell({3, 1, 1}, @mat_stone, :hull),
+        cell({3, 2, -1}, @mat_glowstone, :lantern),
+        cell({3, 2, 1}, @mat_glowstone, :lantern),
+        cell({1, 1, 0}, @mat_natural_oiled_wood, :helm),
+        # 后部敞开货厢四周护栏（方便双人站在车厢里随起伏地形晃动/打滑/抓栏！）
+        cell({-3, 1, -1}, @mat_red_lacquer_wood, :railing),
+        cell({-3, 1, 0}, @mat_red_lacquer_wood, :railing),
+        cell({-3, 1, 1}, @mat_red_lacquer_wood, :railing),
+        cell({-2, 1, -2}, @mat_red_lacquer_wood, :railing),
+        cell({-1, 1, -2}, @mat_red_lacquer_wood, :railing),
+        cell({0, 1, -2}, @mat_red_lacquer_wood, :railing),
+        cell({-2, 1, 2}, @mat_red_lacquer_wood, :railing),
+        cell({-1, 1, 2}, @mat_red_lacquer_wood, :railing),
+        cell({0, 1, 2}, @mat_red_lacquer_wood, :railing)
+      ]
+
+    acc ++ floor ++ armor
+  end
+
+  defp add_rover_steam_electric(acc) do
+    # 前置大型蒸汽燃煤锅炉（2 格煤矿 1600 MJ + 铜质蒸汽发电机组 + 4 格蓄能石缓冲电容）
+    power = [
+      cell({2, 1, 0}, @mat_coal_ore, :fuel),
+      cell({2, 2, 0}, @mat_coal_ore, :fuel),
+      cell({2, 1, -1}, @mat_stone, :furnace_wall),
+      cell({2, 1, 1}, @mat_stone, :furnace_wall),
+      cell({1, 1, -1}, @mat_copper, :generator),
+      cell({1, 1, 1}, @mat_copper, :generator),
+      cell({1, 2, -1}, @mat_energy_stone, :battery),
+      cell({1, 2, 1}, @mat_energy_stone, :battery),
+      cell({-3, 1, -2}, @mat_energy_stone, :battery),
+      cell({-3, 1, 2}, @mat_energy_stone, :battery),
+      # 左右履带离合开关 41
+      cell({1, 1, -2}, @mat_switch, :switch_port),
+      cell({1, 1, 2}, @mat_switch, :switch_starboard)
+    ]
+
+    acc ++ power
+  end
+
+  defp add_rover_tracks(acc) do
+    # 左右重型装甲履带箱（z=-2 / z=+2，x=-3..3），中段设双侧推进挂载点
+    tracks =
+      for z <- [-2, 2], x <- -3..3 do
+        role =
+          cond do
+            x == 0 and z < 0 -> :thruster_port
+            x == 0 and z > 0 -> :thruster_starboard
+            true -> :track_pod
+          end
+
+        mat = if role in [:thruster_port, :thruster_starboard], do: @mat_copper, else: @mat_stone
+        cell({x, 0, z}, mat, role)
+      end
+
+    acc ++ tracks
   end
 end

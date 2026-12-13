@@ -2,7 +2,7 @@ defmodule VoxelRegion.VehicleAirshipTest do
   use ExUnit.Case, async: true
 
   alias MmoContracts.Vehicle.{ControlInput, Spec}
-  alias VoxelRegion.Vehicle.{DemoServer, Grid, Propulsion, Simulator}
+  alias VoxelRegion.Vehicle.{DemoServer, Grid, Propulsion, Repulsor, Simulator}
 
   test "载人双桨飞空艇本地网格编译出双侧推进器力臂、封闭气囊空腔与可步行甲板" do
     assert {:ok, %Spec{} = spec} = Grid.qinglan_airship()
@@ -26,7 +26,12 @@ defmodule VoxelRegion.VehicleAirshipTest do
     {prop1, env_straight} =
       Propulsion.step(
         prop0,
-        %ControlInput{port_switch_closed: true, starboard_switch_closed: true, throttle: 0.8, yaw_input: 0.0},
+        %ControlInput{
+          port_switch_closed: true,
+          starboard_switch_closed: true,
+          throttle: 0.8,
+          yaw_input: 0.0
+        },
         %{ambient_temp_k: 293.15}
       )
 
@@ -38,7 +43,12 @@ defmodule VoxelRegion.VehicleAirshipTest do
     {prop2, env_asym} =
       Propulsion.step(
         prop1,
-        %ControlInput{port_switch_closed: true, starboard_switch_closed: false, throttle: 0.8, yaw_input: 0.0},
+        %ControlInput{
+          port_switch_closed: true,
+          starboard_switch_closed: false,
+          throttle: 0.8,
+          yaw_input: 0.0
+        },
         %{ambient_temp_k: 293.15}
       )
 
@@ -135,7 +145,10 @@ defmodule VoxelRegion.VehicleAirshipTest do
 
     # 5. 整数 mJ 闭账全程零误差
     l = sim.state.ledger
-    assert l.fuel_spent_mj == l.bag_heat_gain_mj + l.cooling_loss_mj + l.furnace_loss_mj + l.rounding_mj
+
+    assert l.fuel_spent_mj ==
+             l.bag_heat_gain_mj + l.cooling_loss_mj + l.furnace_loss_mj + l.rounding_mj
+
     assert l.battery_spent_mj == l.propulsion_work_mj + l.electrical_loss_mj
   end
 
@@ -182,8 +195,10 @@ defmodule VoxelRegion.VehicleAirshipTest do
 
     cap_wood = Enum.find(sim_wood.state.passengers, &(&1.id == "captain"))
     assert cap_wood.deck_mu == 0.6
+
     assert cap_wood.sliding == false,
            "expected wood steady, got sliding=#{cap_wood.sliding} tilt=#{cap_wood.apparent_tilt_deg} pitch=#{sim_wood.state.pitch_rad} roll=#{sim_wood.state.roll_rad} vel=#{inspect(cap_wood.local_vel)} pos=#{inspect(cap_wood.local_pos)}"
+
     assert cap_wood.upright_pitch_rad < -0.15
 
     # 1b. 级别 2 坡度行走阻力：船头抬头时，向船尾下坡走（walk_forward=-1）快于向船头上坡走（walk_forward=+1）
@@ -454,6 +469,155 @@ defmodule VoxelRegion.VehicleAirshipTest do
     assert stk_landed.grounded == true
   end
 
+  test "星穹涵道四旋翼艇：零煤无气囊，3 支路直流旋翼瞬时起飞、0 mJ 电账误差、支持急坠失重" do
+    {:ok, spec} = Grid.arcane_skiff()
+    assert spec.kind == :quad_rotor
+    assert spec.id == "quad_rotor_skiff_v1"
+    assert length(spec.rotors) == 4
+    assert_in_delta spec.rotor_swept_area_m2, 9 * :math.pi(), 1.0e-10
+    missing = Enum.reject(spec.cells, &(&1.pos == {5, 0, -5}))
+    assert {:error, :invalid_ducts} = Grid.compile(%{spec | cells: missing})
+
+    assert Grid.catalog() == [
+             "qinglan_airship_v2",
+             "quad_rotor_skiff_v1",
+             "ironclad_rover_v1",
+             "mass_repulsor_barge_v1"
+           ]
+
+    assert spec.fuel_cell_count == 0
+    assert spec.envelope_volume_m3 == 0.0
+    assert spec.battery_cell_count == 12
+    assert length(spec.thrusters) == 2
+
+    sim = Simulator.new(spec, origin: {0.0, 2.0, 0.0}, ground_y_m: 2.0, ambient_temp_k: 293.15)
+    env = %{ambient_temp_k: 293.15, wind_vec_mps: {0.0, 0.0, 0.0}, wind_gust_mps: 0.0}
+
+    # 1. 打开涵道旋翼（burner_lit=true, burner_open=0.9）+ 双侧推进器：零预热直接起飞，且升力电流 > 0 A
+    sim_air =
+      Simulator.step_many(
+        sim,
+        240,
+        %ControlInput{
+          burner_lit: true,
+          burner_open: 0.92,
+          port_switch_closed: true,
+          starboard_switch_closed: true,
+          throttle: 0.85,
+          yaw_input: 0.75,
+          captain_mode: :piloting
+        },
+        env
+      )
+
+    assert sim_air.state.grounded == false
+    assert elem(sim_air.state.pos, 1) > 22.0
+    assert sim_air.state.envelope.lift_current_a > 30.0
+    assert sim_air.state.ledger.fuel_spent_mj == 0
+    assert sim_air.state.ledger.battery_spent_mj > 0
+
+    assert sim_air.state.ledger.battery_spent_mj ==
+             sim_air.state.ledger.propulsion_work_mj + sim_air.state.ledger.electrical_loss_mj
+
+    # 2. 关闭涵道旋翼：升力电流严格归零，浮力归零
+    sim_cut =
+      Simulator.step_many(
+        sim_air,
+        35,
+        %ControlInput{
+          burner_lit: false,
+          burner_open: 0.0,
+          port_switch_closed: false,
+          starboard_switch_closed: false
+        },
+        env
+      )
+
+    assert sim_cut.state.envelope.lift_current_a == 0.0
+    assert sim_cut.state.envelope.buoyancy_n == 0.0
+  end
+
+  test "赤铁蒸汽履带战车（ironclad_rover）：燃煤蒸汽发电机实时充能电容（0 mJ 误差）+ 零半径原地坦克掉头 + 起伏丘陵冲坡飞跃" do
+    {:ok, spec} = Grid.ironclad_rover()
+    assert spec.kind == :ground_vehicle
+    assert spec.fuel_cell_count == 2
+    assert spec.battery_cell_count == 4
+    assert length(spec.thrusters) == 2
+
+    sim = Simulator.new(spec, origin: {0.0, 2.0, 0.0}, ground_y_m: 2.0, ambient_temp_k: 293.15)
+    env = %{ambient_temp_k: 293.15, wind_vec_mps: {0.0, 0.0, 0.0}, wind_gust_mps: 0.0}
+
+    # 1. 点燃燃煤锅炉 + 原地零半径坦克掉头（throttle=0.0, yaw_input=1.0 → 左履带正转、右履带反转！）
+    sim_spin =
+      Simulator.step_many(
+        sim,
+        180,
+        %ControlInput{
+          burner_lit: true,
+          burner_open: 1.0,
+          port_switch_closed: true,
+          starboard_switch_closed: true,
+          throttle: 0.0,
+          yaw_input: 1.0,
+          captain_mode: :piloting
+        },
+        env
+      )
+
+    assert sim_spin.state.grounded == true
+    assert sim_spin.state.envelope.port_rpm > 10.0
+    assert sim_spin.state.envelope.starboard_rpm < -10.0
+    assert abs(sim_spin.state.yaw_rate) > 0.35
+
+    # 锅炉升温后，蒸汽发电机必须真实向蓄能电容充能，且热/电双账本 0 mJ 闭合！
+    assert sim_spin.state.envelope.generator_power_w > 1_000.0
+    assert sim_spin.state.ledger.generator_recharge_mj > 0
+
+    l = sim_spin.state.ledger
+
+    assert l.fuel_spent_mj ==
+             l.bag_heat_gain_mj + l.cooling_loss_mj + l.furnace_loss_mj + l.generator_recharge_mj +
+               l.rounding_mj
+
+    assert l.battery_spent_mj == l.propulsion_work_mj + l.electrical_loss_mj
+
+    # 2. 全速驶过起伏丘陵后按 [V] 冲坡飞跃弹射：战车短暂腾空离地，货厢未稳姿乘员进入短暂失重！
+    sim_drive =
+      Simulator.step_many(
+        sim_spin,
+        120,
+        %ControlInput{
+          burner_lit: true,
+          burner_open: 0.9,
+          port_switch_closed: true,
+          starboard_switch_closed: true,
+          throttle: 0.95,
+          yaw_input: 0.0,
+          captain_mode: :walking_deck
+        },
+        env
+      )
+
+    sim_jump =
+      Simulator.step_many(
+        sim_drive,
+        15,
+        %ControlInput{
+          burner_lit: true,
+          burner_open: 0.9,
+          port_switch_closed: true,
+          starboard_switch_closed: true,
+          throttle: 0.95,
+          captain_mode: :walking_deck,
+          emergency_vent: true
+        },
+        env
+      )
+
+    assert sim_jump.state.grounded == false
+    assert elem(sim_jump.state.pos, 1) > sim_drive.state.pos |> elem(1)
+  end
+
   test "DemoServer 暴露双侧推进器、左右开关与全体乘员状态" do
     {:ok, pid} = DemoServer.start_link(name: nil, port: 0, auto_demo: false)
     spec = DemoServer.get_spec(pid)
@@ -462,8 +626,310 @@ defmodule VoxelRegion.VehicleAirshipTest do
     st = DemoServer.get_state(pid)
     assert length(st.passengers) == 2
 
-    updated = DemoServer.update_control(pid, %{"port_switch_closed" => true, "starboard_switch_closed" => false, "throttle" => 0.9})
+    updated =
+      DemoServer.update_control(pid, %{
+        "port_switch_closed" => true,
+        "starboard_switch_closed" => false,
+        "throttle" => 0.9
+      })
+
     assert updated.throttle == 0.9
     GenServer.stop(pid)
+  end
+
+  test "四个盘面等载，升力取自实际轴功率，地效和密度随离地高度衰减" do
+    {:ok, spec} = Grid.quad_rotor_skiff()
+
+    for id <- ["arcane_skiff_v1", "arcane_skiff", :magic_flyer],
+        do: assert(Grid.by_id(id) == {:ok, spec})
+
+    assert Enum.sort(Enum.map(spec.rotors, & &1.id)) == [
+             :rotor_fl,
+             :rotor_fr,
+             :rotor_rl,
+             :rotor_rr
+           ]
+
+    controls = %ControlInput{burner_lit: true, burner_open: 0.65}
+
+    [low, mid, high] =
+      for h <- [0.0, 20.0, 480.0] do
+        sim = Simulator.new(spec, origin: {0.0, 2.0 + h, 0.0}, ground_y_m: 2.0)
+        e = Simulator.step(sim, controls).state.envelope
+        assert e.battery_capacity_j == 120_000_000
+        assert e.lift_current_a > 0
+        assert_in_delta e.air_density_kg_m3, 1.204 * :math.exp(-h / 240), 1.0e-9
+        assert_in_delta e.ground_effect_factor, 1 + 0.18 * :math.exp(-h / 4), 1.0e-9
+
+        expected =
+          :math.pow(
+            2 * e.air_density_kg_m3 * spec.rotor_swept_area_m2 * (e.electric_power_w * 0.78) ** 2,
+            1 / 3
+          )
+
+        assert_in_delta e.buoyancy_n, expected * e.ground_effect_factor, 1.0e-6
+        e
+      end
+
+    assert low.buoyancy_n > low.weight_n
+    assert low.buoyancy_n > mid.buoyancy_n and mid.buoyancy_n > high.buoyancy_n
+    assert mid.buoyancy_n < mid.weight_n
+    hover = Simulator.step_many(Simulator.new(spec), 1200, controls, %{})
+    assert_in_delta elem(hover.state.pos, 1) - 2, 6.0, 0.5
+    assert abs(elem(hover.state.vel, 1)) < 0.1
+    # 同一大开度在地面有余力，超出密度升限后仍有电流但已托不住船。
+    climb = %{controls | burner_open: 0.92}
+
+    ceiling =
+      Simulator.new(spec, origin: {0.0, 502.0, 0.0}, ground_y_m: 2.0) |> Simulator.step(climb)
+
+    assert ceiling.state.envelope.lift_current_a > 0
+    assert elem(ceiling.state.vel, 1) < 0
+  end
+
+  test "有限半空间在边界外为零，势能负梯度给出带符号的力" do
+    for q <- [-0.003, 0.005], h <- [0.1, 9.0, 24.0] do
+      delta = 1.0e-4
+      eval = fn y -> Repulsor.half_space(y, 26.0, 2700.0, q) end
+      {force, _} = eval.(h)
+      assert_in_delta force, :math.pi() * 2700 * q * 676 / 3 * (1 - h * h / 676) ** 3, 1.0e-8
+
+      assert_in_delta force,
+                      (elem(eval.(h - delta), 1) - elem(eval.(h + delta), 1)) / (2 * delta),
+                      1.0e-5
+
+      assert eval.(26.0) == {0.0, 0.0}
+      assert eval.(27.0) == {0.0, 0.0}
+    end
+  end
+
+  @hover %ControlInput{burner_lit: true, burner_open: 1.0}
+  test "浮舟四角托举，岩层稳悬、水面降低、深谷下沉，关阻尼持续振荡" do
+    {:ok, spec} = Grid.mass_repulsor_barge()
+    assert length(spec.cells) in 90..120
+    assert length(spec.repulsor_units) == 4
+    assert spec.anima_cell_count == 8 and Enum.count(spec.cells, &(&1.material == 91)) == 8
+    assert spec.battery_cell_count == 4 and spec.fuel_cell_count == 0
+    assert spec.envelope_volume_m3 == 0.0
+    start = Simulator.new(spec)
+    rising = Simulator.step_many(start, 30, @hover, %{})
+    assert rising.state.envelope.damping_heat_w > 0
+    steady = Simulator.step_many(rising, 1170, @hover, %{})
+    assert 9.0 <= elem(steady.state.pos, 1) - 2 and elem(steady.state.pos, 1) - 2 <= 12.0
+    assert abs(elem(steady.state.vel, 1)) < 0.05
+    assert steady.state.envelope.anima_maintenance_w > 0
+    assert steady.state.ledger.anima_recovered_mj > 0
+    assert_anima(steady)
+    off = %{@hover | repulsor_damping_on: false}
+    bouncing = Simulator.step_many(start, 360, off, %{})
+
+    {speeds, _} =
+      Enum.map_reduce(1..300, bouncing, fn _, sim ->
+        sim = Simulator.step(sim, off)
+        assert sim.state.envelope.damping_heat_w == 0.0
+        {elem(sim.state.vel, 1), sim}
+      end)
+
+    assert Enum.max(speeds) > 1 and Enum.min(speeds) < -1
+
+    water =
+      Simulator.new(spec, origin: {40.0, 2.0, 0.0}) |> Simulator.step_many(1200, @hover, %{})
+
+    assert water.state.envelope.substrate_kind == :water
+    assert 2.5 <= elem(water.state.pos, 1) - 2 and elem(water.state.pos, 1) - 2 <= 5.0
+
+    canyon =
+      Simulator.new(spec, origin: {-40.0, 2.0, 0.0}) |> Simulator.step_many(600, @hover, %{})
+
+    assert canyon.state.envelope.substrate_kind == :chasm
+    assert elem(canyon.state.pos, 1) < 0.0
+    dive = Simulator.step_many(steady, 24, %{@hover | emergency_vent: true}, %{})
+    assert dive.state.envelope.repulsor_potential_j == 0.0
+    assert Enum.any?(dive.state.passengers, & &1.zero_g_floating)
+  end
+
+  test "零耦合可单独开阻尼，四角的机械损失只计一次" do
+    c = ControlInput.normalize(%{repulsor_q_scale: -2, repulsor_radius_m: 50})
+    assert {c.repulsor_q_scale, c.repulsor_radius_m, c.repulsor_damping_on} == {-1.0, 45.0, true}
+    {:ok, spec} = Grid.by_id("mass_repulsor")
+
+    # 无乘员、水平、只受重力的首拍使四角获得相同下落速度，第二拍仅开阻尼。
+    start = Simulator.new(spec, origin: {0.0, 8.0, 0.0}, ground_y_m: 2.0, passengers: [])
+    free = Simulator.step(start, %ControlInput{repulsor_damping_on: false})
+    damped = Simulator.step(free, %ControlInput{})
+    e = damped.state.envelope
+    vy = elem(free.state.vel, 1)
+    assert_in_delta vy, -9.81 / 60, 1.0e-9
+    assert e.repulsor_q == 0.0 and e.repulsor_potential_j == 0.0
+    assert e.buoyancy_n > 0.0
+    assert_in_delta e.damping_heat_w, -e.buoyancy_n * vy, 1.0e-8
+    assert damped.state.ledger.damping_heat_mj == round(e.damping_heat_w * 1000 / 60)
+    assert_anima(damped)
+  end
+
+  test "负势能在接近、换号、调半径与解除时足额，缩小储能阵列限幅" do
+    {:ok, spec} = Grid.mass_repulsor_barge()
+    anchor = %{@hover | repulsor_q_scale: -0.6}
+    start = Simulator.new(spec) |> Simulator.step_many(600, @hover, %{})
+
+    held =
+      Enum.reduce(1..240, start, fn _, sim ->
+        sim = Simulator.step(sim, anchor)
+        e = sim.state.envelope
+        assert e.repulsor_potential_j < 0
+        assert e.attraction_reserve_j >= -e.repulsor_potential_j
+        assert e.anima_remaining_j >= e.attraction_reserve_j
+        assert_anima(sim)
+        sim
+      end)
+
+    assert held.state.grounded
+    resized = Simulator.step(held, %{anchor | repulsor_radius_m: 45.0})
+    assert resized.state.envelope.repulsor_potential_j < held.state.envelope.repulsor_potential_j
+    # 已锚定，改半径时没有位移功，参数功必须等于势能差。
+    assert resized.state.ledger.repulsor_motion_work_mj ==
+             held.state.ledger.repulsor_motion_work_mj
+
+    assert resized.state.ledger.repulsor_parameter_work_mj -
+             held.state.ledger.repulsor_parameter_work_mj ==
+             round(resized.state.envelope.repulsor_potential_j * 1000) -
+               round(held.state.envelope.repulsor_potential_j * 1000)
+
+    assert_anima(resized)
+    released = Simulator.step(resized, %ControlInput{})
+    assert released.state.envelope.attraction_reserve_j == 0
+    assert_anima(released)
+    [stone | _] = Enum.filter(spec.cells, &(&1.material == 91))
+    cells = [stone | Enum.reject(spec.cells, &(&1.material == 91))]
+    {:ok, small} = Grid.compile(%{spec | cells: cells})
+    demand = %{anchor | repulsor_radius_m: 45.0, repulsor_q_scale: -1.0}
+    scarce = Simulator.step(Simulator.new(small), demand)
+    full = Simulator.step(Simulator.new(spec), demand)
+    e = scarce.state.envelope
+    assert -full.state.envelope.repulsor_potential_j > e.anima_capacity_j
+    assert e.repulsor_q < 0 and e.repulsor_q > full.state.envelope.repulsor_q
+    assert e.attraction_reserve_j >= -e.repulsor_potential_j
+    assert e.attraction_reserve_j <= e.anima_remaining_j
+    assert_anima(scarce)
+  end
+
+  test "演示通过驾驶输入完成跨区、四角配平、降落和锚定释放，旋翼急坠后恢复" do
+    {:ok, spec} = Grid.mass_repulsor_barge()
+    frames = replay(spec, 36)
+    assert frames[2].envelope.damping_heat_w == 0.0
+    assert elem(frames[2].pos, 1) > elem(frames[5].pos, 1) + 5
+    assert abs(elem(frames[10].vel, 1)) < 0.2
+    assert frames[18].envelope.substrate_kind == :water
+    assert elem(frames[18].pos, 1) < elem(frames[10].pos, 1) - 5
+    assert frames[24].envelope.substrate_kind == :chasm
+    assert abs(frames[24].pitch_rad) > 0.05
+    assert elem(frames[25].pos, 1) < elem(frames[22].pos, 1) - 3
+    assert frames[27].envelope.substrate_kind == :bedrock
+    assert elem(frames[27].pos, 1) > elem(frames[25].pos, 1) + 2
+    assert frames[30].grounded and frames[30].envelope.repulsor_q < 0
+    assert frames[35].envelope.repulsor_q > 0
+    assert frames[35].envelope.attraction_reserve_j == 0
+    assert frames[35].ledger.battery_spent_mj > 0
+
+    assert frames[35].ledger.battery_spent_mj ==
+             frames[35].ledger.propulsion_work_mj + frames[35].ledger.electrical_loss_mj
+
+    {:ok, quad} = Grid.quad_rotor_skiff()
+    flight = replay(quad, 12)
+    assert abs(flight[6].roll_rad) > 0.15
+    assert flight[10].envelope.lift_current_a == 0
+    assert Enum.any?(flight[10].passengers, & &1.zero_g_floating)
+    assert Enum.all?(flight[12].passengers, &(not &1.zero_g_floating))
+  end
+
+  defp replay(spec, seconds) do
+    {_, frames} =
+      Enum.reduce(1..(seconds * 60), {Simulator.new(spec), %{}}, fn i, {sim, frames} ->
+        next = Simulator.step(sim, DemoServer.showcase_controls(sim, i / 60))
+        frames = if rem(i, 60) == 0, do: Map.put(frames, div(i, 60), next.state), else: frames
+        {next, frames}
+      end)
+
+    frames
+  end
+
+  test "演示桥真实 HTTP 接收吸斥、半径和阻尼，返回两艇挂点与遥测" do
+    server = start_supervised!({DemoServer, name: nil, port: 0, vehicle_id: "barge"})
+    port = DemoServer.port(server)
+    spec = http(port, "GET", "spec", %{})
+    assert spec["anima_cell_count"] == 8
+    assert length(spec["repulsor_units"]) == 4
+    assert %{"id" => "repulsor_fl", "pos" => [5.5, 3.5, -2.5]} = hd(spec["repulsor_units"])
+
+    response =
+      http(port, "POST", "control", %{
+        repulsor_q_scale: -0.6,
+        repulsor_radius_m: 38.0,
+        repulsor_damping_on: false
+      })
+
+    assert response["repulsor_q_scale"] == -0.6
+    assert response["repulsor_radius_m"] == 38.0
+    assert response["repulsor_damping_on"] == false
+    st = http(port, "GET", "state", %{})
+    assert st["substrate_kind"] == "bedrock"
+    assert st["substrate_density_kg_m3"] == 2700.0
+    assert st["anima_capacity_mj_total"] == 8.0
+
+    for key <-
+          ~w(repulsor_potential_j attraction_reserve_j damping_heat_w anima_remaining_mj_total anima_maintenance_kw),
+        do: assert(is_number(st[key]))
+
+    quad =
+      http(port, "POST", "control", %{
+        action: "select_vehicle",
+        vehicle_id: "arcane_skiff_v1",
+        demo_mode: "manual"
+      })
+
+    assert quad["vehicle_kind"] == "quad_rotor"
+    assert quad["air_density_kg_m3"] == 1.204
+    assert quad["ground_effect_factor"] == 1.18
+    spec = http(port, "GET", "spec", %{})
+    assert length(spec["rotors"]) == 4
+    assert spec["rotor_swept_area_m2"] == quad["rotor_swept_area_m2"]
+  end
+
+  defp http(port, method, path, params) do
+    {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false], 2000)
+
+    try do
+      body = if method == "GET", do: "", else: Jason.encode!(params)
+
+      :ok =
+        :gen_tcp.send(
+          socket,
+          "#{method} /airship/#{path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: #{byte_size(body)}\r\n\r\n#{body}"
+        )
+
+      bytes =
+        Stream.repeatedly(fn -> :gen_tcp.recv(socket, 0, 2000) end)
+        |> Enum.reduce_while([], fn
+          {:ok, data}, acc -> {:cont, [data | acc]}
+          {:error, :closed}, acc -> {:halt, IO.iodata_to_binary(Enum.reverse(acc))}
+        end)
+
+      ["HTTP/1.1 200 OK" <> _, json] = String.split(bytes, "\r\n\r\n", parts: 2)
+      Jason.decode!(json)
+    after
+      :gen_tcp.close(socket)
+    end
+  end
+
+  defp assert_anima(sim) do
+    l = sim.state.ledger
+    e = sim.state.envelope
+
+    assert round(e.anima_capacity_j * 1000) + l.anima_recovered_mj ==
+             round(e.anima_remaining_j * 1000) + l.anima_maintenance_mj +
+               l.repulsor_parameter_work_mj + l.repulsor_release_loss_mj
+
+    assert l.repulsor_parameter_work_mj ==
+             round(e.repulsor_potential_j * 1000) + l.repulsor_motion_work_mj
   end
 end

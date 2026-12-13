@@ -1,8 +1,8 @@
 defmodule VoxelRegion.Vehicle.DemoServer do
   @moduledoc """
-  方案 A 载人双桨飞空艇实时演示桥：
+  方案 A 多载具实时演示桥：
   - 优先无锁读取 `VoxelRegion.Weather.sample_at/3`（若全服天气 ETS 未启动则回退为可配置风场）；
-  - 驱动 2 Hz 真实双支路差动涌现 + 60 Hz 连续运动学 + 乘员甲板本地附着与行走；
+  - 驱动热机 2 Hz、电艇与运动学 60 Hz + 乘员甲板本地附着与行走；
   - 通过轻量级本地 HTTP/JSON（默认 `127.0.0.1:18190`）向 UE 5.8 客户端同步规格、位姿与全体乘员状态。
   """
 
@@ -34,13 +34,19 @@ defmodule VoxelRegion.Vehicle.DemoServer do
     GenServer.start_link(__MODULE__, opts, name: name)
   end
 
+  @doc "取得本实例实际监听的本地 HTTP 端口，支持由系统分配端口。"
+  def port(server), do: GenServer.call(server, :port)
+
   def get_spec(server \\ __MODULE__), do: GenServer.call(server, :get_spec)
   def get_state(server \\ __MODULE__), do: GenServer.call(server, :get_state)
-  def update_control(server \\ __MODULE__, params) when is_map(params), do: GenServer.call(server, {:control, params})
+
+  def update_control(server \\ __MODULE__, params) when is_map(params),
+    do: GenServer.call(server, {:control, params})
 
   @impl true
   def init(opts) do
-    {:ok, %Spec{} = spec} = Grid.qinglan_airship()
+    vehicle_id = Keyword.get(opts, :vehicle_id, "qinglan_airship_v2")
+    {:ok, %Spec{} = spec} = Grid.by_id(vehicle_id)
     origin = Keyword.get(opts, :origin, {0.0, 2.0, 0.0})
     ground_y = Keyword.get(opts, :ground_y_m, 2.0)
     ambient_k = Keyword.get(opts, :ambient_temp_k, 293.15)
@@ -92,6 +98,7 @@ defmodule VoxelRegion.Vehicle.DemoServer do
   end
 
   @impl true
+  def handle_call(:port, _from, state), do: {:reply, state.port, state}
   def handle_call(:get_spec, _from, state), do: {:reply, encode_spec(state.sim.spec), state}
   def handle_call(:get_state, _from, state), do: {:reply, encode_state(state), state}
 
@@ -108,7 +115,7 @@ defmodule VoxelRegion.Vehicle.DemoServer do
       case state.demo_mode do
         :showcase ->
           t = state.demo_elapsed_s + 1.0 / 60.0
-          {showcase_controls(t), t}
+          {showcase_controls(state.sim, t), t}
 
         :manual ->
           {state.controls, state.demo_elapsed_s}
@@ -132,7 +139,10 @@ defmodule VoxelRegion.Vehicle.DemoServer do
 
   # 优先尝试无锁采样全服 VoxelRegion.Weather ETS；独立演示未起天气进程时平滑回退到可配置风场
   defp sample_environment(state) do
-    case VoxelRegion.Weather.sample_at(VoxelRegion.Weather.default_ets_table(), state.sim.state.pos) do
+    case VoxelRegion.Weather.sample_at(
+           VoxelRegion.Weather.default_ets_table(),
+           state.sim.state.pos
+         ) do
       {:ok, sample} ->
         temp_k = Map.get(sample, :air_temperature_c, 20.0) + 273.15
         ws = Map.get(sample, :wind_speed_mps, state.wind_speed_mps) * 1.0
@@ -143,21 +153,191 @@ defmodule VoxelRegion.Vehicle.DemoServer do
 
       :unavailable ->
         rad = state.wind_dir_deg * :math.pi() / 180.0
-        wind_vec = {state.wind_speed_mps * :math.cos(rad), 0.0, state.wind_speed_mps * :math.sin(rad)}
+
+        wind_vec =
+          {state.wind_speed_mps * :math.cos(rad), 0.0, state.wind_speed_mps * :math.sin(rad)}
+
         {state.ambient_temp_k, wind_vec, state.wind_gust_mps}
     end
   end
 
-  # 4 级表观重力 + 两段式失重综合演示编排（45 秒循环）：
-  # 0..12.5s    干木甲板满火爬升至安全高空（Alt ~ 55m）
-  # 12.5..14.5s 干木甲板步行至右舷中段（Alt ~ 68m，+1.0 G，STEADY）
-  # 14.5..16.5s 紧急放气急坠（[V] Zero-G Dive，G ≈ -0.15 G）+ 船长稳姿抓地 vs 未稳姿司炉员真实离地失重漂浮！
-  # 16.5..18.5s 急坠中船长松开稳姿 → 双人同时在船舱内失重飘起（local_y ≈ 2.2~2.9m）并可微推调姿！
-  # 18.5..22.5s 关闭放气阀拉平（+1.6 G 过载拉起）→ 两人从空中平滑落回木质甲板重新站稳！
-  # 22.5..27.5s 甲板结冰（ice 20, μ=0.05）→ 接地可控侧切滑行并自动扶栏稳住
-  # 27.5..33s   冰面扶栏走回船头
-  # 33..45s     解冻熄火平稳着陆
-  defp showcase_controls(t) do
+  @doc "按当前权威位姿与演示时间生成普通驾驶输入，支持离线按拍复演。"
+  def showcase_controls(%Simulator{spec: %{kind: :mass_repulsor}, state: st}, t) do
+    cycle = :math.fmod(t, 36.0)
+    {x, _, _} = st.pos
+    {vx, _, _} = st.vel
+
+    # 以剩余制动距离控制双侧电推，抵抗风漂。全程只发开关和油门，不回填位置。
+    target =
+      cond do
+        cycle < 11.0 -> 0.0
+        cycle < 19.0 -> 32.0
+        cycle < 24.0 -> -25.0
+        true -> 0.0
+      end
+
+    error = target - x
+    braking = if error > 0, do: 9.0, else: 8.0
+    desired = min(:math.sqrt(2 * braking * abs(error)), abs(error) * 3.0)
+    throttle = max(-0.5, min(1.0, (if(error > 0, do: desired, else: -desired) - vx) * 0.36))
+
+    %ControlInput{
+      burner_lit: true,
+      burner_open: 1.0,
+      repulsor_damping_on: cycle >= 6.0,
+      repulsor_q_scale: if(cycle >= 27 and cycle < 32, do: -0.6, else: 1.0),
+      switch_closed: true,
+      throttle: throttle
+    }
+  end
+
+  def showcase_controls(%Simulator{spec: %{kind: kind}}, t), do: script(kind, t)
+
+  defp script(:quad_rotor, t) do
+    cycle = :math.fmod(t, 30.0)
+    c = %ControlInput{burner_lit: true, burner_open: 0.92, switch_closed: true, throttle: 0.65}
+
+    cond do
+      cycle < 4.0 ->
+        c
+
+      cycle < 7.6 ->
+        %{c | burner_open: 0.68, yaw_input: if(cycle < 6.5, do: 0.9, else: -0.9)}
+
+      # 收舵爬升后断电，跨过抛物线顶点时乘员随艇共同自由落体。
+      cycle < 9.0 ->
+        %{c | burner_open: 0.92}
+
+      cycle < 10.6 ->
+        %{
+          c
+          | emergency_vent: true,
+            captain_mode: :walking_deck,
+            bracing: false,
+            throttle: 0.0
+        }
+
+      cycle < 13.0 ->
+        %{c | captain_mode: :walking_deck, walk_right: 0.3}
+
+      cycle < 19.0 ->
+        %{
+          c
+          | burner_open: 0.66,
+            yaw_input: 0.7,
+            captain_mode: :walking_deck,
+            deck_material_id: 20
+        }
+
+      cycle < 26.0 ->
+        %{c | burner_open: 0.55, throttle: 0.2}
+
+      true ->
+        %{c | burner_open: 0.48, throttle: 0.0}
+    end
+  end
+
+  defp script(:ground_vehicle, t) do
+    # 赤铁蒸汽履带战车（燃煤蒸汽发电充能 + 双履带差动，28 秒循环）：
+    # 0..4s   点亮前置燃煤锅炉（升温发电），原地零半径坦克掉头（左履带前进 + 右履带反转！）
+    # 4..10s  双履带全速冲过起伏丘陵测试场，蒸汽发电机实时向蓄能电容充能！
+    # 10..11.2s [V] 冲坡飞跃弹射（短暂腾空失重，车厢后部乘员浮起再落地！）
+    # 11.2..16s 急转弯侧倾 + 冰面货厢可控滑行抓栏杆
+    # 16..22s  单侧履带断电差动急弯
+    # 22..28s  回位减速停稳
+    cycle = :math.fmod(t, 28.0)
+
+    cond do
+      cycle < 4.0 ->
+        # 原地零半径坦克掉头！（throttle=0, yaw_input=1.0 → 左履带正转 + 右履带反转）
+        %ControlInput{
+          burner_lit: true,
+          burner_open: 1.0,
+          port_switch_closed: true,
+          starboard_switch_closed: true,
+          throttle: 0.0,
+          yaw_input: 1.0,
+          captain_mode: :piloting,
+          deck_material_id: 49,
+          emergency_vent: false
+        }
+
+      cycle < 10.0 ->
+        # 全速冲过起伏丘陵，双人站在敞开货厢里随地形悬挂俯仰反倾直立！
+        %ControlInput{
+          burner_lit: true,
+          burner_open: 0.95,
+          port_switch_closed: true,
+          starboard_switch_closed: true,
+          throttle: 0.95,
+          yaw_input: if(cycle < 7.0, do: 0.30, else: -0.35),
+          captain_mode: :walking_deck,
+          walk_forward: 0.20,
+          walk_right: 0.15,
+          bracing: false,
+          deck_material_id: 49,
+          emergency_vent: false
+        }
+
+      cycle < 10.4 ->
+        # [V] 冲坡飞跃弹射！战车短暂腾空 0G，货厢乘员浮起！
+        %ControlInput{
+          burner_lit: true,
+          burner_open: 0.95,
+          port_switch_closed: true,
+          starboard_switch_closed: true,
+          throttle: 0.95,
+          yaw_input: 0.0,
+          captain_mode: :walking_deck,
+          bracing: false,
+          deck_material_id: 49,
+          emergency_vent: true
+        }
+
+      cycle < 16.5 ->
+        %ControlInput{
+          burner_lit: true,
+          burner_open: 0.85,
+          port_switch_closed: true,
+          starboard_switch_closed: true,
+          throttle: 0.85,
+          yaw_input: 0.72,
+          captain_mode: :walking_deck,
+          walk_right: -0.40,
+          bracing: false,
+          deck_material_id: if(cycle > 13.0, do: 20, else: 49),
+          emergency_vent: false
+        }
+
+      cycle < 22.0 ->
+        %ControlInput{
+          burner_lit: true,
+          burner_open: 0.80,
+          port_switch_closed: true,
+          starboard_switch_closed: false,
+          throttle: 0.80,
+          yaw_input: 0.0,
+          captain_mode: :piloting,
+          deck_material_id: 49,
+          emergency_vent: false
+        }
+
+      true ->
+        %ControlInput{
+          burner_lit: false,
+          burner_open: 0.0,
+          port_switch_closed: false,
+          starboard_switch_closed: false,
+          throttle: 0.0,
+          yaw_input: 0.0,
+          captain_mode: :piloting,
+          deck_material_id: 49,
+          emergency_vent: false
+        }
+    end
+  end
+
+  defp script(_airship, t) do
     cycle = :math.fmod(t, 45.0)
 
     cond do
@@ -293,14 +473,56 @@ defmodule VoxelRegion.Vehicle.DemoServer do
     action = Map.get(params, "action") || Map.get(params, :action)
 
     case action do
+      "select_vehicle" ->
+        vid =
+          Map.get(params, "vehicle_id") || Map.get(params, :vehicle_id) || "qinglan_airship_v2"
+
+        case Grid.by_id(vid) do
+          {:ok, %Spec{} = spec} ->
+            sim =
+              Simulator.new(spec,
+                origin: {0.0, state.sim.ground_y_m, 0.0},
+                ground_y_m: state.sim.ground_y_m,
+                ambient_temp_k: state.ambient_temp_k
+              )
+
+            next_mode =
+              if fetch_opt(params, "demo_mode", nil) == "manual", do: :manual, else: :showcase
+
+            %{
+              state
+              | sim: sim,
+                controls: %ControlInput{},
+                demo_mode: next_mode,
+                demo_elapsed_s: 0.0
+            }
+
+          {:error, _} ->
+            state
+        end
+
       "reset" ->
-        {:ok, spec} = Grid.qinglan_airship()
-        sim = Simulator.new(spec, origin: {0.0, state.sim.ground_y_m, 0.0}, ground_y_m: state.sim.ground_y_m, ambient_temp_k: state.ambient_temp_k)
+        {:ok, spec} = Grid.by_id(state.sim.spec.id)
+
+        sim =
+          Simulator.new(spec,
+            origin: {0.0, state.sim.ground_y_m, 0.0},
+            ground_y_m: state.sim.ground_y_m,
+            ambient_temp_k: state.ambient_temp_k
+          )
+
         %{state | sim: sim, controls: %ControlInput{}, demo_mode: :manual, demo_elapsed_s: 0.0}
 
       "showcase" ->
-        {:ok, spec} = Grid.qinglan_airship()
-        sim = Simulator.new(spec, origin: {0.0, state.sim.ground_y_m, 0.0}, ground_y_m: state.sim.ground_y_m, ambient_temp_k: state.ambient_temp_k)
+        {:ok, spec} = Grid.by_id(state.sim.spec.id)
+
+        sim =
+          Simulator.new(spec,
+            origin: {0.0, state.sim.ground_y_m, 0.0},
+            ground_y_m: state.sim.ground_y_m,
+            ambient_temp_k: state.ambient_temp_k
+          )
+
         %{state | sim: sim, demo_mode: :showcase, demo_elapsed_s: 0.0}
 
       _ ->
@@ -328,6 +550,9 @@ defmodule VoxelRegion.Vehicle.DemoServer do
           ControlInput.normalize(%ControlInput{
             burner_lit: fetch_opt(params, "burner_lit", c.burner_lit),
             burner_open: fetch_opt(params, "burner_open", c.burner_open),
+            repulsor_q_scale: fetch_opt(params, "repulsor_q_scale", c.repulsor_q_scale),
+            repulsor_radius_m: fetch_opt(params, "repulsor_radius_m", c.repulsor_radius_m),
+            repulsor_damping_on: fetch_opt(params, "repulsor_damping_on", c.repulsor_damping_on),
             port_switch_closed: port_sw,
             starboard_switch_closed: stbd_sw,
             throttle: fetch_opt(params, "throttle", c.throttle),
@@ -371,6 +596,10 @@ defmodule VoxelRegion.Vehicle.DemoServer do
   # JSON 序列化
   # ---------------------------------------------------------------------------
 
+  defp encode_mounts(mounts) do
+    for %{id: id, pos: pos} <- mounts, do: %{id: Atom.to_string(id), pos: Tuple.to_list(pos)}
+  end
+
   defp encode_spec(%Spec{} = spec) do
     {{x0, y0, z0}, {x1, y1, z1}} = spec.bounds
     {cx, cy, cz} = spec.center_of_mass
@@ -382,6 +611,8 @@ defmodule VoxelRegion.Vehicle.DemoServer do
       id: spec.id,
       name: spec.name,
       kind: Atom.to_string(spec.kind),
+      powertrain_summary: spec.powertrain_summary,
+      available_vehicles: Grid.catalog(),
       bounds_min: [x0, y0, z0],
       bounds_max: [x1, y1, z1],
       total_mass_kg: Float.round(spec.total_mass_kg, 2),
@@ -402,10 +633,19 @@ defmodule VoxelRegion.Vehicle.DemoServer do
         end),
       fuel_cell_count: spec.fuel_cell_count,
       battery_cell_count: spec.battery_cell_count,
+      anima_cell_count: spec.anima_cell_count,
+      rotor_swept_area_m2: spec.rotor_swept_area_m2,
+      rotors: encode_mounts(spec.rotors),
+      repulsor_units: encode_mounts(spec.repulsor_units),
       collision_spheres:
         Enum.map(spec.collision_spheres, fn s ->
           {sx, sy, sz} = s.center
-          %{center: [Float.round(sx, 2), Float.round(sy, 2), Float.round(sz, 2)], radius_m: Float.round(s.radius_m, 2), zone: Atom.to_string(s.zone)}
+
+          %{
+            center: [Float.round(sx, 2), Float.round(sy, 2), Float.round(sz, 2)],
+            radius_m: Float.round(s.radius_m, 2),
+            zone: Atom.to_string(s.zone)
+          }
         end),
       cells:
         Enum.map(spec.cells, fn c ->
@@ -426,6 +666,9 @@ defmodule VoxelRegion.Vehicle.DemoServer do
 
     %{
       spec_id: st.spec_id,
+      vehicle_kind: Atom.to_string(srv.sim.spec.kind),
+      vehicle_name: srv.sim.spec.name,
+      powertrain_summary: srv.sim.spec.powertrain_summary,
       sim_tick: st.sim_tick,
       emergence_tick: env.tick,
       demo_mode: Atom.to_string(srv.demo_mode),
@@ -446,6 +689,21 @@ defmodule VoxelRegion.Vehicle.DemoServer do
       passenger_mass_kg: Float.round(env.passenger_mass_kg, 1),
       com_shift_m: [Float.round(cdx, 3), Float.round(cdy, 3), Float.round(cdz, 3)],
       weight_n: Float.round(env.weight_n, 1),
+      air_density_kg_m3: env.air_density_kg_m3,
+      ground_effect_factor: env.ground_effect_factor,
+      rotor_swept_area_m2: srv.sim.spec.rotor_swept_area_m2,
+      repulsor_q_scale: srv.controls.repulsor_q_scale,
+      repulsor_q: env.repulsor_q,
+      repulsor_radius_m: srv.controls.repulsor_radius_m,
+      repulsor_damping_on: srv.controls.repulsor_damping_on,
+      substrate_kind: Atom.to_string(env.substrate_kind),
+      substrate_density_kg_m3: env.substrate_density_kg_m3,
+      repulsor_potential_j: env.repulsor_potential_j,
+      attraction_reserve_j: env.attraction_reserve_j,
+      damping_heat_w: env.damping_heat_w,
+      anima_remaining_mj_total: env.anima_remaining_j / 1_000_000.0,
+      anima_capacity_mj_total: env.anima_capacity_j / 1_000_000.0,
+      anima_maintenance_kw: env.anima_maintenance_w / 1000.0,
       buoyancy_n: Float.round(env.buoyancy_n, 1),
       net_vertical_n: Float.round(env.buoyancy_n - env.weight_n, 1),
       actual_thrust_n: Float.round(env.actual_thrust_n, 1),
@@ -467,6 +725,8 @@ defmodule VoxelRegion.Vehicle.DemoServer do
       circuit_current_a: Float.round(env.circuit_current_a, 2),
       port_current_a: Float.round(env.port_current_a, 2),
       starboard_current_a: Float.round(env.starboard_current_a, 2),
+      lift_current_a: Float.round(env.lift_current_a, 2),
+      generator_power_kw: Float.round(env.generator_power_w / 1000.0, 2),
       circuit_voltage_v: Float.round(env.circuit_voltage_v, 2),
       electric_power_kw: Float.round(env.electric_power_w / 1000.0, 2),
       fuel_remaining_mj_total: Float.round(env.fuel_remaining_j / 1_000_000.0, 3),
@@ -483,6 +743,7 @@ defmodule VoxelRegion.Vehicle.DemoServer do
         Enum.map(st.passengers, fn %Passenger{} = p ->
           {lx, ly, lz} = p.local_pos
           {wpx, wpy, wpz} = p.world_pos
+
           %{
             id: p.id,
             name: p.name,
@@ -557,7 +818,10 @@ defmodule VoxelRegion.Vehicle.DemoServer do
         acc
 
       {:ok, {:http_header, _, key, _, value}} ->
-        read_headers(socket, Map.put(acc, key |> to_string() |> String.downcase(), to_string(value)))
+        read_headers(
+          socket,
+          Map.put(acc, key |> to_string() |> String.downcase(), to_string(value))
+        )
 
       _ ->
         acc

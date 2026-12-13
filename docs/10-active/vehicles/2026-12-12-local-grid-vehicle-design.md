@@ -96,3 +96,29 @@ flowchart LR
 - **V2**：接入 `SceneServer.Movement` 60 Hz 权威与 `CollisionStream` 代理球扫掠；
 - **V3**：玩家甲板本地坐标附着 + 跨 Scene 原子移交；
 - **V4**：接入目录 v6 `SignalDef` / `KnobDef` 魔法飞控与陆地载具虚拟悬架。
+
+## 7. 2026-12-13 方案 A 四旋翼与质量排斥浮舟
+
+- 范围只含本地载具演示桥。目录第二项改为星穹涵道四旋翼艇，旧标识仍可查询，第四项为灵穹质量排斥浮舟。Hello 65、World、Gate 与 UE 不在本次服务端验证内。
+- [Caltech, Veismann 2022 第 2 章](https://thesis.library.caltech.edu/14485/4/Veismann_Marcel_2022.pdf#page=21) 的理想悬停致动盘满足 `P=T^(3/2)/sqrt(2ρA)`。四个同载、不交叠涵道共享第三支路，按舱内径求总面积，电功率乘 0.78 得轴功率。仿真沿用任务给定密度和地效曲线，不模拟尾流干涉。普通电池串内阻 0.6 Ω 时即使忽略线路损耗，288 V 最多输出 34.56 kW，无法托起本艇。故旋翼艇采用低内阻高倍率电池和并联铜线，保留 12 格串联电压、容量与真实网络损耗。
+- 世界书决策 `WB-PROP-antigravity-v3` A1–A5、D1，卷一第一章 mass-coupling 与第四章 mass-support、maintenance-cost 提供缓变边界。每角在平厚半空间上取样。对势能括号求导为 `-1+3u²-3u⁴+u⁶=-(1-u²)³`，再乘 `1/L` 即得负托力。水上单元若高 6.7 m，则同强度岩层高度由密度比的立方根确定为约 15 m。四根角柱的单元中心高 3.5 m，故船底分别约 3.2 和 11.5 m。边缘插值为演示取样，外部地层视作固定，范围外作用为零。本切片不声称验证传播瞬态、真实地形积分或世界书未定的容量和损耗实值。
+- Simulator 在 60 Hz 采样角点位姿，质量耦合模块拥有势能、参数功、就地额度与维持账。位移改变势能单独记机械交换，阻尼热只记一次。背景按已发布魔法目录与 AnimaField 闭式回补。侧推只经 DCNetwork。控制台和 UE 同用 /airship/spec、/airship/state 与 /airship/control。
+- 用 WSL Linux 在本分支运行 `MIX_ENV=test MIX_BUILD_ROOT=/home/dyz/.cache/airship_build MIX_DEPS_PATH=/mnt/d/hemifuture/ex_mmo_cluster/deps mix test apps/voxel_region/test/vehicle_airship_test.exs --no-start`。各例独立从 Grid 和 Simulator.new 建船。用解析解、差分、跨区轨迹、急坠乘员状态、稀缺供能与毫焦账检验上述契约，桥接测试独占临时 TCP 端口。证据为 ExUnit 输出，客户端视觉另验。
+
+### 电艇标定与接口
+
+热机仍以 2 Hz 刷新。两款电艇随 60 Hz 固定运动拍求解电流，按下 [V] 当拍切除桨盘升力或浮舟吸斥和阻尼，每拍电量以实际步长结算。电艇采用每格 1 mΩ 内阻与 4 mΩ 总铜线电阻。旋翼艇满开等效负载 0.155 Ω，电导按目标转速开度的三次方缩放。四个直径 3 m 的涵道合计 9π m²。沿用上引轴向动量关系，在固定轴功率下对悬停点线性化，来流阻力系数取 `T/(3v_i) = sqrt(2ρAT)/3`，停桨时为零。该项归空气阻力，不改变静推力公式。
+
+浮舟 110 格，空载 1,068.5 kg，两人登船后 1,213.5 kg。每角 `q = 0.00517 × burner_open × repulsor_q_scale`，`b = 0.52` 或零。有限范围内采用任务给定的竖向阻尼近似，四角高度与速度独立取样，俯仰、横滚来自相对载重质心的力矩。演示用维持预算按请求强度的绝对倍率每倍 2.4 kW、开启阻尼 0.6 kW 和工作期间每秒 0.3% 在场势能绝对值计。聚灵石 μ=500，按目录背景每格静息 1 MJ。参数释放的能量就地耗散，未设回充通路。调参前用岩层零高度峰值预核可负担强度，负势每角向上取整至 mJ 冻结解除额度。总余额包含冻结额。毫焦账遵循以下等式。
+
+- 初始量 + 背景回补 = 当前量 + 维持费 + 带符号参数功 + 调参释放损耗。
+- 带符号参数功 = 当前势能 + 累积位移功。地层切换造成的势能变化也在位移项内。阻尼热来自机械能，不再扣灵炁。
+
+| 演示 HTTP | 新增字段 |
+|---|---|
+| GET /airship/spec | `rotors`、`repulsor_units` 以 `{id,pos:[x,y,z]}` 输出本地米制格心，另有 `rotor_swept_area_m2`、`anima_cell_count` |
+| POST /airship/control 与 GET /airship/state | `repulsor_q_scale`、`repulsor_radius_m`、`repulsor_damping_on` 为控制设定值 |
+| GET /airship/state | `air_density_kg_m3`、`ground_effect_factor`、`rotor_swept_area_m2`、`repulsor_q`（有效值）、`substrate_kind`、`substrate_density_kg_m3`、`repulsor_potential_j`、`attraction_reserve_j`、`damping_heat_w`、`anima_remaining_mj_total`、`anima_capacity_mj_total`、`anima_maintenance_kw` |
+| GET /airship/state 内 ledger_mj | `anima_recovered_mj`、`anima_maintenance_mj`、`repulsor_parameter_work_mj`、`repulsor_motion_work_mj`、`repulsor_release_loss_mj`、`damping_heat_mj` |
+
+演示时 POST `{"action":"select_vehicle","vehicle_id":"mass_repulsor_barge_v1"}` 或选择 `quad_rotor_skiff_v1`。浮舟按 36 秒循环，地层标签按 X 分区，密度与地面高度在边界两侧各 2.5 m 平滑插值。峡谷内 `altitude_agl_m` 相对局部谷底，观察下沉应看世界坐标 `pos[1]`。航迹用驾驶输入控制，侧风仍能引起漂移。

@@ -1,11 +1,11 @@
 defmodule MmoContracts.Vehicle do
   @moduledoc """
-  全局系统功能：本地网格载具（飞空艇、魔导飞行器、陆地载具）的纯数据契约单一事实源（SSOT）。
+  全局系统功能：本地网格载具（飞空艇、四旋翼艇、质量排斥浮舟、陆地载具）的纯数据契约单一事实源（SSOT）。
 
   覆盖：
   - `Spec`：本地静态体素网格经信任边界一次编译后的物理包（含多推进器力臂、甲板可行走范围与碰撞代理球）；
   - `Passenger`：本地坐标系附着乘客（驾驶位 `:piloting`、飞行甲板自由行走 `:walking_deck`、跳船脱离 `:free_world`）；
-  - `PowerEnvelope`：2 Hz 涌现层产出的不可变动力/力矩包（双支路直流电路电流、差动偏航力矩、含乘客动态质心偏移）；
+  - `PowerEnvelope`：热机 2 Hz、电艇 60 Hz 产出的不可变动力/力矩包（并联直流电路电流、差动偏航力矩、含乘客动态质心偏移）；
   - `ControlInput`：驾驶与乘客步行输入；
   - `State`：60 Hz 连续位姿、有界姿态与全体乘客实时状态。
   """
@@ -32,6 +32,18 @@ defmodule MmoContracts.Vehicle do
             | :thruster
             | :thruster_port
             | :thruster_starboard
+            | :rotor_fl
+            | :rotor_fr
+            | :rotor_rl
+            | :rotor_rr
+            | :duct
+            | :repulsor_fl
+            | :repulsor_fr
+            | :repulsor_rl
+            | :repulsor_rr
+            | :anima
+            | :generator
+            | :track_pod
             | :helm
             | :rigging
             | :envelope
@@ -124,7 +136,16 @@ defmodule MmoContracts.Vehicle do
       :fuel_cell_count,
       :battery_cell_count
     ]
-    defstruct @enforce_keys ++ [max_pitch_rad: 0.35, max_roll_rad: 0.35]
+    defstruct @enforce_keys ++
+                [
+                  rotor_swept_area_m2: 0.0,
+                  rotors: [],
+                  repulsor_units: [],
+                  anima_cell_count: 0,
+                  max_pitch_rad: 0.35,
+                  max_roll_rad: 0.35,
+                  powertrain_summary: "Thermal Buoyancy + Dual DC Props"
+                ]
 
     @type vec3f :: {float(), float(), float()}
     @type vec3i :: {integer(), integer(), integer()}
@@ -132,7 +153,11 @@ defmodule MmoContracts.Vehicle do
     @type t :: %__MODULE__{
             id: String.t(),
             name: String.t(),
-            kind: :airship | :magic_flyer | :ground_vehicle,
+            kind: :airship | :quad_rotor | :ground_vehicle | :mass_repulsor,
+            rotor_swept_area_m2: float(),
+            rotors: [%{id: atom(), pos: vec3f()}],
+            repulsor_units: [%{id: atom(), pos: vec3f()}],
+            anima_cell_count: non_neg_integer(),
             bounds: {vec3i(), vec3i()},
             cells: [Cell.t()],
             total_mass_kg: float(),
@@ -160,6 +185,9 @@ defmodule MmoContracts.Vehicle do
     @moduledoc "驾驶员操控、左右独立开关 41 状态、船长甲板行走/稳姿（brace）以及甲板材质状态。"
     defstruct burner_lit: false,
               burner_open: 0.0,
+              repulsor_q_scale: 1.0,
+              repulsor_radius_m: 26.0,
+              repulsor_damping_on: true,
               switch_closed: false,
               port_switch_closed: nil,
               starboard_switch_closed: nil,
@@ -178,13 +206,22 @@ defmodule MmoContracts.Vehicle do
     @doc "在信任边界一次规范化控制输入范围；未单独指定左右开关时继承 `switch_closed`。"
     @spec normalize(map() | t()) :: t()
     def normalize(%__MODULE__{} = c) do
-      port_sw = if is_nil(c.port_switch_closed), do: !!c.switch_closed, else: !!c.port_switch_closed
-      stbd_sw = if is_nil(c.starboard_switch_closed), do: !!c.switch_closed, else: !!c.starboard_switch_closed
+      port_sw =
+        if is_nil(c.port_switch_closed), do: !!c.switch_closed, else: !!c.port_switch_closed
+
+      stbd_sw =
+        if is_nil(c.starboard_switch_closed),
+          do: !!c.switch_closed,
+          else: !!c.starboard_switch_closed
+
       deck_mat = if c.deck_material_id in [20, 49], do: c.deck_material_id, else: 49
 
       %__MODULE__{
         burner_lit: !!c.burner_lit,
         burner_open: clamp(c.burner_open, 0.0, 1.0),
+        repulsor_q_scale: clamp(c.repulsor_q_scale, -1.0, 1.6),
+        repulsor_radius_m: clamp(c.repulsor_radius_m, 10.0, 45.0),
+        repulsor_damping_on: c.repulsor_damping_on == true,
         switch_closed: port_sw or stbd_sw,
         port_switch_closed: port_sw,
         starboard_switch_closed: stbd_sw,
@@ -208,6 +245,9 @@ defmodule MmoContracts.Vehicle do
       normalize(%__MODULE__{
         burner_lit: !!Map.get(map, :burner_lit, false),
         burner_open: Map.get(map, :burner_open, 0.0),
+        repulsor_q_scale: Map.get(map, :repulsor_q_scale, 1.0),
+        repulsor_radius_m: Map.get(map, :repulsor_radius_m, 26.0),
+        repulsor_damping_on: Map.get(map, :repulsor_damping_on, true),
         switch_closed: base_sw,
         port_switch_closed: port_raw,
         starboard_switch_closed: stbd_raw,
@@ -234,7 +274,7 @@ defmodule MmoContracts.Vehicle do
   end
 
   defmodule PowerEnvelope do
-    @moduledoc "2 Hz 涌现层每 500 ms 产出的不可变动力/力矩/环境包，是涌现与运动层之间的唯一契约。"
+    @moduledoc "热机每 500 ms、电艇每运动拍产出的不可变动力/力矩/环境包，是涌现与运动层之间的唯一契约。"
     @enforce_keys [
       :tick,
       :mass_kg,
@@ -266,7 +306,25 @@ defmodule MmoContracts.Vehicle do
       :port_switch_closed,
       :starboard_switch_closed
     ]
-    defstruct @enforce_keys ++ [propeller_rpm: 0.0, port_rpm: 0.0, starboard_rpm: 0.0]
+    defstruct @enforce_keys ++
+                [
+                  propeller_rpm: 0.0,
+                  port_rpm: 0.0,
+                  starboard_rpm: 0.0,
+                  air_density_kg_m3: 1.204,
+                  ground_effect_factor: 1.0,
+                  substrate_kind: :flat,
+                  substrate_density_kg_m3: 0.0,
+                  repulsor_q: 0.0,
+                  repulsor_potential_j: 0.0,
+                  attraction_reserve_j: 0.0,
+                  damping_heat_w: 0.0,
+                  anima_remaining_j: 0.0,
+                  anima_capacity_j: 0.0,
+                  anima_maintenance_w: 0.0,
+                  lift_current_a: 0.0,
+                  generator_power_w: 0.0
+                ]
 
     @type t :: %__MODULE__{}
   end
@@ -277,9 +335,16 @@ defmodule MmoContracts.Vehicle do
               bag_heat_gain_mj: 0,
               cooling_loss_mj: 0,
               furnace_loss_mj: 0,
+              generator_recharge_mj: 0,
               battery_spent_mj: 0,
               propulsion_work_mj: 0,
               electrical_loss_mj: 0,
+              anima_recovered_mj: 0,
+              anima_maintenance_mj: 0,
+              repulsor_parameter_work_mj: 0,
+              repulsor_motion_work_mj: 0,
+              repulsor_release_loss_mj: 0,
+              damping_heat_mj: 0,
               rounding_mj: 0
 
     @type t :: %__MODULE__{
@@ -290,6 +355,12 @@ defmodule MmoContracts.Vehicle do
             battery_spent_mj: non_neg_integer(),
             propulsion_work_mj: non_neg_integer(),
             electrical_loss_mj: non_neg_integer(),
+            anima_recovered_mj: non_neg_integer(),
+            anima_maintenance_mj: non_neg_integer(),
+            repulsor_parameter_work_mj: integer(),
+            repulsor_motion_work_mj: integer(),
+            repulsor_release_loss_mj: non_neg_integer(),
+            damping_heat_mj: non_neg_integer(),
             rounding_mj: integer()
           }
   end
@@ -309,6 +380,7 @@ defmodule MmoContracts.Vehicle do
                   starboard_prop_angle_rad: 0.0,
                   passengers: [],
                   envelope: nil,
+                  repulsor: nil,
                   controls: %ControlInput{},
                   ledger: %EnergyLedger{}
                 ]

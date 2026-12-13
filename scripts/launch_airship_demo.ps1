@@ -4,6 +4,7 @@ param(
     [int]$Port = 18190,
     [switch]$ManualStart,
     [int]$CameraMode = 0,
+    [string]$VehicleId = "qinglan_airship_v2",
     [string]$Map = "/Game/UltraDynamicSky/Maps/DemoMap"
 )
 
@@ -37,13 +38,14 @@ $argv = @(
     "-AirshipDemoUrl=http://127.0.0.1:$Port",
     "-AirshipOffsetX=0", "-AirshipOffsetY=0", "-AirshipOffsetZ=2200",
     "-AirshipCameraMode=$CameraMode",
+    "-AirshipVehicleId=$VehicleId",
     "-UserDir=$outDir\User",
     "-abslog=$outDir\ue_airship.log",
     "-ExecCmds=t.MaxFPS 60"
 )
 if (-not $ManualStart) { $argv += "-AirshipShowcase" }
 
-Write-Host "Controls: [E] Pilot/WalkDeck  [I] Wood/IceDeck  [Shift] Brace  [V] ZeroGDive  [Space] JumpOff/Board  [F] Furnace  [G/H] Port/Stbd Sw41  [W/S/A/D] Fly or Walk  [R/T] Damper  [1] Showcase  [0] Reset  [C] Camera (0-3)"
+Write-Host "Controls: [2] Airship  [3] QuadRotor  [4] SteamRover  [5] RepulsorBarge  |  [B] Damping  [N] Repel/Attract  [E] Pilot/Walk  [I] Wood/IceDeck  [Shift] Brace  [V] ZeroG/Jump  [Space] JumpOff  [F] Lift/Furnace  [G/H] Sw41  [W/S/A/D] Move  [C] Cam"
 $ueProc = Start-Process -FilePath $editor -ArgumentList $argv -WorkingDirectory "D:\hemifuture\Voxim-airship" -PassThru
 $ueProc.WaitForExit()
 Stop-Process -Id $wslProc.Id -Force -ErrorAction SilentlyContinue
