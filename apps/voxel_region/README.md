@@ -53,6 +53,27 @@ flowchart LR
 | 坐标 | `Spatial` | 宏格 / 微格 / region 尺寸、最大层级与 `region_of/1` 的唯一定义 |
 | 天气 | `Weather` | 全服权威天气进程（由 `:rest_for_one` `WeatherSupervisor` 与 `:pg` 同子树监管，与 `World` 解耦）：基于 `MmoContracts.ServerTime` 推帧，经 `:pg.monitor` 向全部在线与新入 Scene 有序推送，同步原子写入应用级只读 ETS `:voxim_weather_state` 供 `sample_at/3` 无锁查询；支持不冻结未覆写字段的局部 GM 覆写（`set_override/3`、`clear_override/2`）与 `status/1` 观测 |
 
+## 质量耦合与径向阻尼的离线计算
+
+`Magic.MassCoupling.sample/3` 按 [WB-PROP-antigravity-v3](../../../TheWorldBook/docs/worldbuilding/decisions/2026-12-13-magic-antigravity-v3.md) 和[卷一第四章](../../../TheWorldBook/src/Volume1_WorldBasics/chapters/Chapter4_ObservableLaws/chapter4.typ) 求单元与一组普通质量微元的缓变响应。输入为同一时刻、同一坐标系的点位置与点速度，调用方提供刚体归属、互不重复的质量采样和力矩参考点。单元安装处承受的力含同体作用，刚体合力与力矩只计外部作用。势能、最低解除留存和耗散功率按单元分别结算，多单元组合时先逐个算留存再求和。
+
+取径向相对速度的做法可对照 [LAMMPS 的成对阻尼](https://docs.lammps.org/pair_dpd.html)。这里只采用相对速度投影与成对反作用，权重、带符号的势和独立阻尼按世界书计算。重合且共速的微元按零阻尼处理。重合点有相对运动且阻尼开启时，当前作用律缺少径向定义，显式拒绝该采样。结果使用 SI 浮点量，适用范围为给定参数下的一次计算。时步积分、整数能量入账、储备可用性、地形选样与过载裁决留给调用系统。保留符号 `cpl.mass` 的拟态自身质量语义与此处对普通物质的吸斥分开。
+
+从 `apps/voxel_region` 在 Linux 执行 `mix test --no-start test/magic_mass_coupling_test.exs --seed 0`。T0 纯函数用手算质量对、能量差、同体抵消、力矩及平坦半空间解析解验算。无需启动 World、数据库、网络或 UE，测试结果在 ExUnit 标准输出。本接口独立于线上目录和浮空岛调度。
+
+在同一目录用 `MIX_ENV=test iex -S mix run --no-start` 可复核一次快照。下例的排斥力为 12 N，阻尼力为 −9 N，平台与地面分别受 +3 N 和 −3 N，瞬时生热 18 W。
+
+```elixir
+unit = %{body: :platform, position_m: {0, 1, 0}, velocity_m_s: {3, 2, 0},
+         radius_m: 2, q_j_kg: 4, b_per_s: 2}
+mass = %{body: :ground, position_m: {0, 0, 0}, velocity_m_s: {0, 0, 0}, mass_kg: 4}
+VoxelRegion.Magic.MassCoupling.sample(unit, [mass], {0, 0, 0})
+```
+
+### 沿竖直导轨验证运动与能量收支
+
+在 `apps/voxel_region` 运行 `MIX_ENV=test mix run --no-start bench/mass_coupling.exs`。该离线入口读取现有目录，用 `Magic.Structure` 结算供能和终止，`VerticalMotion` 只根据给定的力、势能与热功率推进运动。输出包含下方排斥、上方吸引及热过载三组 JSON 轨迹。[试验边界与复跑方法](../../docs/20-archive/magic/2026-12-13-mass-coupling-motion.md) 列出供能夹具、时间口径与能量验证。
+
 ## 坐标与分页约定
 
 - 一个**宏格**是 1 m³，坐标是整数 `{x, y, z}`（Y 向上）；一个宏格可细分成 `Spatial.micro_resolution/0`³ 个微格。
