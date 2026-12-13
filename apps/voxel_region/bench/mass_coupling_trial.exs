@@ -5,7 +5,7 @@ defmodule VoxelRegion.MassCouplingTrial do
   没有独立补给来源。支座接住静止平台，飞行中的动力学只算到首次着陆。
   """
 
-  alias VoxelRegion.Magic.{Cost, MassCoupling, Program, Semblance, Structure}
+  alias VoxelRegion.Magic.{Cost, FieldEnergy, MassCoupling, Program, Semblance, Structure}
   alias VoxelRegion.VerticalMotion
 
   @mass_kg 100.0
@@ -37,39 +37,24 @@ defmodule VoxelRegion.MassCouplingTrial do
     field = %{unit: %{body: :platform, radius_m: 2, q_j_kg: q, b_per_s: 9}, fixed: fixed}
     initial = sample(field, 0.0, 0.0)
 
-    # 仅限固定样本试验。0 ≤ w ≤ 1，故此额度覆盖运动中的全部负势。
-    reserve = max(0.0, -q * (@mass_kg + @fixed_mass_kg))
-    charge_mj = ceil((initial.potential_j + reserve) * 1000)
+    total_mass = @mass_kg + @fixed_mass_kg
 
-    cond do
-      charge_mj > source.e_op_mj - source.e_min_mj ->
-        {:error, :insufficient_energy}
+    with {:ok, payment} <- FieldEnergy.start(source, catalog, q, total_mass, initial.potential_j) do
+      ledger = payment.ledger
 
-      charge_mj > source.phi_cap_w * Structure.tick_ms() ->
-        {:error, :throughput}
-
-      true ->
-        {drive, out} = Structure.apply_mech_work(source, charge_mj, catalog)
-        paid_j = out.ledger.out.structure_mech_work_mj / 1000
-
-        {:ok,
-         %{
-           catalog: catalog,
-           drive: drive,
-           ledger: out.ledger,
-           field: field,
-           height_m: 0.0,
-           velocity_m_s: 0.0,
-           force_n: initial.force_n,
-           potential_j: initial.potential_j,
-           reserve_j: reserve,
-           rounding_j: paid_j - (initial.potential_j + reserve),
-           field_j: paid_j,
-           release_j: 0.0,
-           heat_j: 0.0,
-           balance_error_j:
-             (out.ledger.stored_before_mj - out.ledger.stored_after_mj) / 1000 - paid_j
-         }}
+      {:ok,
+       Map.merge(payment, %{
+         catalog: catalog,
+         field: field,
+         height_m: 0.0,
+         velocity_m_s: 0.0,
+         force_n: initial.force_n,
+         potential_j: initial.potential_j,
+         release_j: 0.0,
+         heat_j: 0.0,
+         balance_error_j:
+           (ledger.stored_before_mj - ledger.stored_after_mj) / 1000 - payment.field_j
+       })}
     end
   end
 
@@ -78,22 +63,10 @@ defmodule VoxelRegion.MassCouplingTrial do
     press = Keyword.get(opts, :press_n, 0)
     feed = Keyword.get(opts, :feed_w, 0)
 
-    unless is_integer(feed) and feed >= 0 and is_number(press) and press >= 0,
-      do: raise(ArgumentError, "推送功率必须为非负整数，外加压力必须非负")
+    unless is_number(press) and press >= 0, do: raise(ArgumentError, "外加压力必须非负")
 
-    inputs = %{
-      net_heat_j: 0.0,
-      feed_w: feed,
-      temperature_k: Keyword.get(opts, :temperature_k, @site.ambient_k),
-      cell_heat_capacity_j_per_k: 1200.0,
-      embedded: false,
-      neighbors: [],
-      fields: [],
-      release_doses: [],
-      contact: false
-    }
-
-    {drive, out} = Structure.step(state.drive, inputs, state.drive.last_tick + 1, state.catalog)
+    temperature_k = Keyword.get(opts, :temperature_k, @site.ambient_k)
+    {drive, out} = FieldEnergy.step(state.drive, state.catalog, feed, temperature_k)
     next = %{state | drive: drive, ledger: out.ledger}
 
     updated =
