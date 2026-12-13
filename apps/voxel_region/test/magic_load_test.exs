@@ -1,3 +1,5 @@
+Code.require_file("support/magic_step_trace.exs", __DIR__)
+
 defmodule VoxelRegion.MagicLoadTest do
   @moduledoc """
   只测试（`@moduletag :load`，默认排除）：魔法 v2 切片 8a，Linux 合成负载（决策稿
@@ -55,6 +57,7 @@ defmodule VoxelRegion.MagicLoadTest do
   每分区最坏 ≤ 26 ms；持久化 ≤ 16 KB / 拍（p95）；积压分级不触发；T15：每个 50 ms 段的内核子步 ≤ 2。另有窗口有效性（拍数
   足额、组成达标）。全部数字与判定写进摘要 JSON（`LOAD_OUT`，缺省新建临时目录）并打印；任一判定不过，用例失败（不把失败改成通过）。
 
+  可选诊断：LOAD_STEP_TRACE_DIR 指向本次新建的 Linux 本地目录，按档输出原始 OTP 调度、GC 与逐结构墙钟样本。
   运行（WSL）：`cd apps/voxel_region && mix test --no-start --only load test/magic_load_test.exs`
   """
   use ExUnit.Case, async: false
@@ -64,7 +67,7 @@ defmodule VoxelRegion.MagicLoadTest do
   alias DataService.Voxel.OverlayLogStore
   alias VoxelRegion.{OverlayLog, World}
   alias VoxelRegion.Magic.{Catalog, Cost, Program}
-  alias VoxelRegion.TestSupport.Actor
+  alias VoxelRegion.TestSupport.{Actor, MagicStepTrace}
 
   @properties "b1aca50376c972b4d40b75f19bc6fb36a535e897e0ae73223e8b0e52235aa3ec"
   @fixtures Path.expand("fixtures", __DIR__)
@@ -771,7 +774,7 @@ defmodule VoxelRegion.MagicLoadTest do
       ticks: []
     }
 
-  defp drive(c, spec, warmup_s, window_s) do
+  defp drive(c, spec, name, warmup_s, window_s) do
     warmup = round(warmup_s * 1000 / @tick_ms)
     total = warmup + round(window_s * 1000 / @tick_ms)
     :persistent_term.put({MeteredLog, :meter}, self())
@@ -779,6 +782,8 @@ defmodule VoxelRegion.MagicLoadTest do
     Logger.configure(level: :info)
     :ok = :logger.set_handler_config(:default, :level, :warning)
     :ok = :logger.add_handler(:magic_load, Capture, %{level: :info, config: %{pid: self()}})
+
+    trace = MagicStepTrace.start(c.w, name, warmup)
 
     try do
       # 规则结构（寿命长于整个运行）一次建成，出生在第 0 拍之前。
@@ -795,6 +800,7 @@ defmodule VoxelRegion.MagicLoadTest do
       :logger.set_handler_config(:default, :level, :all)
       Logger.configure(level: :warning)
       :persistent_term.erase({MeteredLog, :meter})
+      MagicStepTrace.stop(trace)
     end
   end
 
@@ -1136,7 +1142,7 @@ defmodule VoxelRegion.MagicLoadTest do
   test "L8-1 档 a（设计原数，probe B = 512）：256 结构 / 16 醒着热节点 / 64 规则，持久化开启", c do
     c = start_world(c, %{"region_budget_units" => 512})
     spec = %{scorch: 16, ember: 64, total: 256}
-    {run, warmup} = drive(c, spec, seconds("LOAD_WARMUP_S", 60), seconds("LOAD_WINDOW_S", 240))
+    {run, warmup} = drive(c, spec, "tier_a", seconds("LOAD_WARMUP_S", 60), seconds("LOAD_WINDOW_S", 240))
     summary = summarize("tier_a", c, run, warmup, spec)
     assert_verdicts(summary)
   end
@@ -1144,7 +1150,7 @@ defmodule VoxelRegion.MagicLoadTest do
   test "L8-1 档 b（发布目录，正常准入上限）：16 醒着热节点 + 64 规则，其余灯填到准入拒绝", c do
     c = start_world(c, %{})
     spec = %{scorch: 16, ember: 64, total: :fill}
-    {run, warmup} = drive(c, spec, seconds("LOAD_WARMUP_S", 60), seconds("LOAD_WINDOW_S", 240))
+    {run, warmup} = drive(c, spec, "tier_b", seconds("LOAD_WARMUP_S", 60), seconds("LOAD_WINDOW_S", 240))
     summary = summarize("tier_b", c, run, warmup, spec)
     assert_verdicts(summary)
   end
@@ -1156,7 +1162,7 @@ defmodule VoxelRegion.MagicLoadTest do
     spec = %{scorch: 15, probe: 1, ember: 64, total: :fill}
 
     {run, warmup} =
-      drive(c, spec, seconds("LOAD_WARMUP_S", 60), seconds("LOAD_L82_WINDOW_S", 120))
+      drive(c, spec, "l8_2", seconds("LOAD_WARMUP_S", 60), seconds("LOAD_L82_WINDOW_S", 120))
 
     summary = summarize("l8_2", c, run, warmup, spec)
     assert_verdicts(summary)

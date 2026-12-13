@@ -13,7 +13,7 @@ defmodule VoxelRegion.MagicStructureNeighborsTest do
     `Cost.quote_structure/3`、`Structure.new/4` 出生（同 `magic_structure_test.exs`），物理体只给静止位置 `rest` 或飞行中的
     `origin/velocity/age_s`（`Structures.position/1` 的两种输入）。位置是手排的边界情形（跨桶边界、负坐标、重合、恰好
     r_N、贡献相同按 id、> 16 个候选）与固定种子的随机散布。
-  - 计数（不用墙钟，生产代码不插桩）：比较次数用 BEAM 的 `call_count` 跟踪数 `Structures.distance/2` 的调用（每个候选算一次
+  - 计数（不用墙钟，生产代码不插桩）：比较次数用 BEAM 的 `call_count` 跟踪数 `Structures.distance/2` 的调用（每对不同候选位置算一次
     距离）；总工作量用本进程的 reductions。改前实现同样只对相邻桶的候选算距离，平方项在“遍历整张索引”上，所以只有 reductions
     能分辨新旧，规模用例同时对参照量一次，确认这个计量对平方增长是红的。
   - 不覆盖：`Structure.step/4` 对邻居项的消费（`magic_structure_test.exs`）、World 拍内接线（`magic_structure_world_test.exs`
@@ -243,12 +243,13 @@ defmodule VoxelRegion.MagicStructureNeighborsTest do
     assert assert_equivalent(ordered, c.catalog).truncated == 36
     index = Structures.neighbor_index(ordered, c.catalog)
 
-    calls =
-      count_distance_calls(fn ->
-        Structures.neighbors_of(index, {1001, 0}, {0.0, 0.0, 0.0}, c.catalog)
-      end)
+    # 两个位置的两个查询方向各一次；所有 36 次取值都必须复用拍首排序。
+    assert count_distance_calls(fn -> Structures.neighbor_index(ordered, c.catalog) end) == 2
 
-    assert calls == 1
+    assert count_distance_calls(fn ->
+             for {id, site} <- index.sites,
+                 do: Structures.neighbors_of(index, id, site.position, c.catalog)
+           end) == 0
   end
 
   test "规模：密度不变时每拍查找的比较次数与总工作量与结构数成线性；同一计量下改前的全表扫描按平方增长", c do
@@ -260,7 +261,8 @@ defmodule VoxelRegion.MagicStructureNeighborsTest do
         queries = for {id, site} <- index.sites, do: {id, site.position}
 
         lookup = fn ->
-          for {id, at} <- queries, do: Structures.neighbors_of(index, id, at, c.catalog)
+          prepared = Structures.neighbor_index(ordered, c.catalog)
+          for {id, at} <- queries, do: Structures.neighbors_of(prepared, id, at, c.catalog)
         end
 
         # 比较次数：每个候选（相邻 27 桶内的其他结构）恰好算一次距离；候选对数由测试独立数出。

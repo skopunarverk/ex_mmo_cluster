@@ -954,15 +954,14 @@ defmodule VoxelRegion.Magic.Structure do
 
     # 第 0′ 步：干预活动按拍首 E_op 预付并立即扣除（§5.3.3 v2.9 A1）；目标收到的场存续即同一个 t_eff。
     {activity, field_s} = prepayment(s, tick)
-    s = %{s | e_op_mj: s.e_op_mj - activity}
 
     # 第 2 步：热份额吃进内核净热（换算 mJ 时四舍五入、半数远离零，残差单列）。
     heat_mj = round(net_heat_j * 1000)
-    s = %{s | e_th_mj: s.e_th_mj + heat_mj}
+    s = %{s | e_op_mj: s.e_op_mj - activity, e_th_mj: s.e_th_mj + heat_mj}
 
     # 第 3 步：供能 min(链功率, Φ_cap, (E_cap − E)/Δt)·Δt；推不进的部分留在施法者一侧。W × ms = mJ。
     offered = feed_w * @tick_ms
-    accepted = Enum.min([offered, trunc(s.phi_cap_w * @tick_ms), max(0, s.e_cap_mj - load_mj(s))])
+    accepted = min(min(offered, trunc(s.phi_cap_w * @tick_ms)), max(0, s.e_cap_mj - load_mj(s)))
     s = %{s | e_op_mj: s.e_op_mj + accepted}
 
     # 第 4 步：〈汲〉温差取能（P2-A，设计 §5.2）：按卡诺效率 η = 1 − T_low/T_high 从热份额与环境温差转入 E_op，
@@ -980,7 +979,10 @@ defmodule VoxelRegion.Magic.Structure do
     # 活动已在第 0′ 步预付；其余按 泄漏 → 发光 的顺序从余额支付，E_op 不为负；未付的部分不发生（§5.3.3 R7②）。
     run_j = running_loss_w(s, load_mj(s), catalog) * @tick_s
     leak_mj = round((run_j + line.repair_j + line.overline_j + line.repay_j) * 1000)
-    {[leak_paid, light], e_op} = pay([leak_mj, s.glow_w * @tick_ms], s.e_op_mj)
+    leak_paid = min(leak_mj, s.e_op_mj)
+    balance = s.e_op_mj - leak_paid
+    light = min(s.glow_w * @tick_ms, balance)
+    e_op = balance - light
 
     debt_micro = round(debt * @micro)
 
@@ -1031,6 +1033,9 @@ defmodule VoxelRegion.Magic.Structure do
 
     {s, requests, outflow, events, triggered} =
       case termination(s, x_now, x_star, rt) do
+        nil when s.rules == [] ->
+          {s, requests, outflow, [], []}
+
         nil ->
           # 第 12 步：条件求值（只产出触发，响应由 World 按触发预算调用 `respond/2` 执行）。
           obs = %{
@@ -1155,14 +1160,6 @@ defmodule VoxelRegion.Magic.Structure do
         unit * energy / @release_energy_unit_mj * falloff * falloff
       end)
     )
-  end
-
-  # 本拍出账按顺序付款，每项至多付到运转储能耗尽（§5.3.3 R7②：未付的部分本拍没有发生，不透支）。
-  defp pay(items, available) do
-    Enum.map_reduce(items, available, fn item, left ->
-      paid = min(item, left)
-      {paid, left - paid}
-    end)
   end
 
   defp deposit_leak(s, cell_c, rt) do
@@ -2093,9 +2090,6 @@ defmodule VoxelRegion.Magic.Structure do
   """
   @spec evaluate_rules(t(), %{contact: boolean()}, non_neg_integer(), Catalog.t()) ::
           {t(), [trigger()]}
-  def evaluate_rules(%__MODULE__{status: :running, rules: []} = s, %{contact: _}, _tick, %Catalog{}),
-    do: {s, []}
-
   def evaluate_rules(%__MODULE__{status: :running} = s, %{contact: contact} = obs, tick, %Catalog{
         runtime: rt
       }) do
@@ -2444,19 +2438,15 @@ defmodule VoxelRegion.Magic.Structure do
         _ -> nil
       end)
 
+    # 从末位往前构造，保持线上状态顺序。
+    status = if match?(%{remaining: 0}, s.vent), do: [:vent_damaged], else: []
+    status = if feed_mj > 0, do: [:feeding | status], else: status
+    status = if x > x_star, do: [:overline | status], else: status
+
     %{
       load: unit_byte(x),
       coherence: unit_byte(coherence),
-      status:
-        Enum.filter(
-          [
-            overline: x > x_star,
-            feeding: feed_mj > 0,
-            vent_damaged: match?(%{remaining: 0}, s.vent)
-          ],
-          &elem(&1, 1)
-        )
-        |> Enum.map(&elem(&1, 0)),
+      status: status,
       failed_segments: s.failed_segments,
       temperature_k: wire_temperature(s, port),
       # 运行中结构本拍必然已全额支付发光（未付全必触发 E_op < E_min 衰竭终止），
@@ -2500,6 +2490,7 @@ defmodule VoxelRegion.Magic.Structure do
 
   defp stored_mj(s), do: s.e_op_mj + s.e_th_mj + s.kinetic_mj + s.pending_leak_mj
 
+  defp add_out(a, b) when map_size(b) == 0, do: a
   defp add_out(a, b), do: Map.merge(a, b, fn _key, x, y -> x + y end)
 
   @empty_out Map.from_keys(@out_keys, 0)

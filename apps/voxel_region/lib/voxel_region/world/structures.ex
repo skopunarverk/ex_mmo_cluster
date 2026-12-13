@@ -1469,6 +1469,7 @@ defmodule VoxelRegion.World.Structures do
       ordered =
         structures |> Enum.reject(fn {_, e} -> Map.has_key?(e, :delivery) end) |> Enum.sort()
 
+      reserve_step_heap(length(ordered))
       neighbors = neighbor_index(ordered, catalog, now_us)
 
       # 第 0′ 步（设计 §5.3、§7.3）：任何结构步进之前，用拍首状态为全部目标取齐干预场，并给前摇中的施法者累计扰乱量。
@@ -1497,8 +1498,9 @@ defmodule VoxelRegion.World.Structures do
         records: %{},
         states: %{},
         bursts: %{},
-        ranked: %{},
-        step_us: [],
+        readings: %{},
+        logs: [],
+        step_spans: [],
         rounding: 0.0,
         budget: budget,
         claimed: claimed,
@@ -1507,44 +1509,46 @@ defmodule VoxelRegion.World.Structures do
       }
 
       acc =
-        with_step_heap(length(ordered), fn ->
-          Enum.reduce(ordered, acc, fn {id, entry}, acc ->
-            step_started = System.monotonic_time(:microsecond)
+        Enum.reduce(ordered, acc, fn {id, entry}, acc ->
+          step_started = System.monotonic_time(:microsecond)
 
-            imposed = %{
-              fields: Map.get(fields, id, []),
-              release_doses: Map.get(doses, id, []),
-              contact_loads: Map.get(contact_loads, id, %{})
-            }
+          imposed = %{
+            fields: Map.get(fields, id, []),
+            release_doses: Map.get(doses, id, []),
+            contact_loads: Map.get(contact_loads, id, %{})
+          }
 
-            acc =
-              step_one(
-                acc,
-                id,
-                entry,
-                tick,
-                Map.get(heat, id, 0.0),
-                Map.get(edges, id),
-                neighbors,
-                imposed,
-                catalog,
-                now_us
-              )
+          acc =
+            step_one(
+              acc,
+              id,
+              entry,
+              tick,
+              Map.get(heat, id, 0.0),
+              Map.get(edges, id),
+              neighbors,
+              imposed,
+              catalog,
+              now_us
+            )
 
-            %{acc | step_us: [System.monotonic_time(:microsecond) - step_started | acc.step_us]}
-          end)
+          ended_at = System.monotonic_time(:microsecond)
+          %{acc | step_spans: [{id, step_started, ended_at} | acc.step_spans]}
         end)
 
       state =
         %{acc.state | thermal: Map.delete(acc.state.thermal, :mech_dissipation_w)}
 
       ended = acc.ended
+      # 按结构处理顺序同步发出本拍事件，格式化与日志处理仍计入整拍 elapsed_us。
+      Enum.each(Enum.reverse(acc.logs), &emit_step_log/1)
       log_triggers(state, tick, acc)
       log_sleep(tick, acc.sleep)
+      {total_us, max_us} = step_times(tick, acc.step_spans)
 
       Logger.info(
         "voxel_structure_tick tick=#{tick} structures=#{map_size(structures)} awake_nodes=#{map_size(heat)} " <>
-          "step_us_total=#{Enum.sum(acc.step_us)} step_us_max=#{Enum.max(acc.step_us, fn -> 0 end)} ended=#{ended} " <>
+          "step_us_total=#{total_us} step_us_max=#{max_us} ended=#{ended} " <>
           "deltas=#{map_size(acc.states)} rounding_mj=#{acc.rounding} elapsed_us=#{System.monotonic_time(:microsecond) - started}"
       )
 
@@ -1557,9 +1561,17 @@ defmodule VoxelRegion.World.Structures do
     end
   end
 
-  # 按各结构短命值的实测分配量预留本拍工作空间。仅在年轻代余量不足时提前回收，
+  # 拍号和起止时间供 OTP 调用追踪对齐 GC 与调度事件，日志仍统计完整单步墙钟。
+  defp step_times(_tick, spans) do
+    Enum.reduce(spans, {0, 0}, fn {_, started, ended}, {total, worst} ->
+      elapsed = ended - started
+      {total + elapsed, max(worst, elapsed)}
+    end)
+  end
+
+  # 在拍首建索引前按实测分配量预留本拍空间，仅在年轻代余量不足时回收，
   # 避免步进中途复制 World 活值。回收仍计入整拍墙钟，退出时恢复原进程设置。
-  defp with_step_heap(count, run) do
+  defp reserve_step_heap(count) do
     {:garbage_collection_info, info} = Process.info(self(), :garbage_collection_info)
     reserve = count * 4096
 
@@ -1569,13 +1581,47 @@ defmodule VoxelRegion.World.Structures do
 
       try do
         :erlang.garbage_collect(self(), type: :minor)
-        run.()
       after
         Process.flag(:min_heap_size, min_heap)
       end
-    else
-      run.()
     end
+  end
+
+  defp emit_step_log({:contact, id, caster, tick, peers, asleep}) do
+    Logger.info(
+      "voxel_structure_contact sid=#{inspect(id)} cid=#{caster} tick=#{tick} peers=#{peers |> Enum.sort() |> Enum.join(",")} " <>
+        "woke=#{asleep}"
+    )
+  end
+
+  defp emit_step_log({:state, id, tick, metrics, status, temperature}) do
+    Logger.info(
+      "voxel_structure_state sid=#{inspect(id)} tick=#{tick} load=#{metrics.load} x_star=#{metrics.steady_load} " <>
+        "env=#{metrics.env} coherence=#{metrics.coherence} status=#{inspect(status)} temperature_k=#{temperature}"
+    )
+  end
+
+  defp emit_step_log({:burst, id, body, released_mj, bursts}),
+    do: log_burst(id, body, released_mj, bursts)
+
+  defp emit_step_log({:load_end, seq, id, body, ending, tick, released_mj, deposit, site, reason}),
+    do: log_end(%{seq: seq}, id, body, ending, tick, released_mj, deposit, site, reason)
+
+  defp emit_step_log({:end, seq, id, body, live, ending, tick, released_mj, deposit, site,
+                      spawned, flight}) do
+    cell_count = deposit |> Map.get(:cells, MapSet.new()) |> MapSet.size()
+
+    Logger.info(
+      "voxel_structure_end seq=#{seq + 1} sid=#{inspect(id)} cid=#{body.caster} live=#{live} type=#{ending} tick=#{tick} " <>
+        "released_mj=#{released_mj} heat_mj=#{deposit.heat_mj} radiation_mj=#{deposit.radiation_mj} " <>
+        "thermal_mj=#{deposit.thermal_mj} cell=#{inspect(site.deposit && Damage.macro(site.deposit))} protected=#{site.protected}" <>
+        if(spawned > 0, do: " split_spawned=#{spawned}", else: "") <>
+        if(cell_count > 1, do: " cells=#{cell_count}", else: "") <>
+        if(flight,
+          do: " in_flight=true flight_s=#{body.flight_s} path_m=#{path_m(body)}",
+          else: ""
+        )
+    )
   end
 
   defp log_triggers(state, tick, acc) do
@@ -1602,19 +1648,22 @@ defmodule VoxelRegion.World.Structures do
   defp step_one(acc, id, entry, tick, heat_j, peers, neighbors, imposed, catalog, now_us) do
     %{structure: s, body: body} = entry
     state = acc.state
-    site = site(state, entry, tick, now_us)
+    position = Map.fetch!(neighbors.sites, id).position
+    {site, readings} = step_site(state, body, position, acc.readings)
+    acc = %{acc | readings: readings}
 
     # 〈遇〉（设计 §5.4“热拍中本节点首次出现导热边”，决策稿 §11.3 #16）：一生只有一次，出生时就贴着的边在第 1 拍算首次
     # （用户 2026-11-26 裁定 ②）；投射物命中 / 落地是另一个求值点，之后的首次导热边照样再算一次（裁定 ③）。读数丢失时
     # 接触由 `Structure` 的读数待决保持到下一拍（R5），这里不重复给。
     first_edge = peers != nil and awaiting_contact?(entry)
 
-    if first_edge,
-      do:
-        Logger.info(
-          "voxel_structure_contact sid=#{inspect(id)} cid=#{body.caster} tick=#{tick} peers=#{peers |> Enum.sort() |> Enum.join(",")} " <>
-            "woke=#{MagicAdmission.asleep?(entry)}"
-        )
+    acc =
+      if first_edge do
+        event = {:contact, id, body.caster, tick, peers, MagicAdmission.asleep?(entry)}
+        %{acc | logs: [event | acc.logs]}
+      else
+        acc
+      end
 
     # 动量切片 3c / 4b（C4 / C5）：汇总本热拍（0.5 s）内角色对本结构的单向接触载荷，求出 contact.pressure（N，lin16）、
     # 机械冲击载荷与平台抬升/推挡正机械功 work_mj（整数 mJ）；静立支撑不触发冲量破坏，高速撞击按 cpl.contact 承载扣段，
@@ -1657,13 +1706,16 @@ defmodule VoxelRegion.World.Structures do
 
       wire = Structure.refresh_wire(s, entry.wire, catalog)
       state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, id))}
-      {state, bursts} = release(state, id, site.position, released_mj, body, wire.temperature_k)
+      {state, bursts, logs} =
+        step_release(state, id, site.position, released_mj, body, wire.temperature_k, acc.logs)
+
       {body, _flight} = settle_flight(body)
-      log_end(state, id, body, ending, tick, released_mj, end_deposit, site, reason_tag)
+      event = {:load_end, state.seq, id, body, ending, tick, released_mj, end_deposit, site, reason_tag}
 
       %{
         acc
         | state: state,
+          logs: [event | logs],
           budget: budget,
           records:
             Map.put(
@@ -1677,15 +1729,13 @@ defmodule VoxelRegion.World.Structures do
     else
       rate_env = rate_disturbance_env(state, s, body, catalog)
 
-      {nearby, ranked} = neighbors_at(neighbors, id, site.position, catalog, acc.ranked)
-
       inputs = %{
         net_heat_j: heat_j,
         feed_w: 0,
         temperature_k: site.temperature_k,
         cell_heat_capacity_j_per_k: site.cell_c,
         embedded: site.embedded,
-        neighbors: nearby,
+        neighbors: neighbors_of(neighbors, id, position, catalog),
         fields: imposed.fields,
         release_doses: imposed.release_doses,
         contact: first_edge,
@@ -1714,7 +1764,7 @@ defmodule VoxelRegion.World.Structures do
            end), [], 0}
         end
 
-      acc = %{acc | ranked: ranked, budget: budget, fired: acc.fired + fired}
+      acc = %{acc | budget: budget, fired: acc.fired + fired}
 
       requests = out.requests ++ Enum.flat_map(responses_out, & &1.requests)
       {state, deposit} = execute(state, site, requests)
@@ -1735,8 +1785,9 @@ defmodule VoxelRegion.World.Structures do
               port_k = elem(port(final, 0.0, catalog), 0)
               net_w = heat_j / (Structure.tick_ms() / 1000)
 
-              calm? =
-                MagicAdmission.calm?(port_k, contact_temperatures(state, body), net_w, catalog)
+              # 平静判据先看净热流；只有需要检查温差时才展开接触格，判据仍由准入模块持有。
+              temperatures = Stream.flat_map([body], &contact_temperatures(state, &1))
+              calm? = MagicAdmission.calm?(port_k, temperatures, net_w, catalog)
 
               MagicAdmission.next_calm(Map.get(entry, :calm, 0), calm?)
             else
@@ -1750,12 +1801,12 @@ defmodule VoxelRegion.World.Structures do
           states = if changed, do: Map.put(acc.states, id, record(body, wire, 1)), else: acc.states
 
           # 可观测面（AGENTS §3）：随状态增量（分箱改变时，每结构每拍至多一行）记下装载、稳态线与 env，越线可直接对照 x*。
-          if changed,
-            do:
-              Logger.info(
-                "voxel_structure_state sid=#{inspect(id)} tick=#{tick} load=#{out.metrics.load} x_star=#{out.metrics.steady_load} " <>
-                  "env=#{out.metrics.env} coherence=#{out.metrics.coherence} status=#{inspect(wire.status)} temperature_k=#{site.temperature_k}"
-              )
+          logs =
+            if changed do
+              [{:state, id, tick, out.metrics, wire.status, site.temperature_k} | acc.logs]
+            else
+              acc.logs
+            end
 
           entry =
             %{entry | structure: final, wire: wire}
@@ -1764,7 +1815,7 @@ defmodule VoxelRegion.World.Structures do
             |> optional(:conducted, Map.get(entry, :conducted, false) or first_edge, false)
 
           state = put_entry(state, id, entry)
-          %{acc | state: state, states: states, rounding: acc.rounding + rounding}
+          %{acc | state: state, states: states, logs: logs, rounding: acc.rounding + rounding}
 
         {:terminated, type} ->
           # 终止类型即线上事件（Codec 唯一定义编号）。在飞行中终止（衰竭、〈满〉〈时〉触发的〈散〉等）的结构就地释放：
@@ -1782,27 +1833,17 @@ defmodule VoxelRegion.World.Structures do
           state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, id))}
           {state, spawned_records} = spawn_split_fragments(state, entry, requests, site)
 
-          {state, bursts} =
-            release(state, id, site.position, released_mj, body, wire.temperature_k)
+          {state, bursts, logs} =
+            step_release(state, id, site.position, released_mj, body, wire.temperature_k, acc.logs)
 
           {body, flight} = settle_flight(body)
-          cell_count = deposit |> Map.get(:cells, MapSet.new()) |> MapSet.size()
-
-          Logger.info(
-            "voxel_structure_end seq=#{state.seq + 1} sid=#{inspect(id)} cid=#{body.caster} live=#{live} type=#{ending} tick=#{tick} " <>
-              "released_mj=#{released_mj} heat_mj=#{deposit.heat_mj} radiation_mj=#{deposit.radiation_mj} " <>
-              "thermal_mj=#{deposit.thermal_mj} cell=#{inspect(site.deposit && Damage.macro(site.deposit))} protected=#{site.protected}" <>
-              if(map_size(spawned_records) > 0, do: " split_spawned=#{map_size(spawned_records)}", else: "") <>
-              if(cell_count > 1, do: " cells=#{cell_count}", else: "") <>
-              if(flight,
-                do: " in_flight=true flight_s=#{body.flight_s} path_m=#{path_m(body)}",
-                else: ""
-              )
-          )
+          event = {:end, state.seq, id, body, live, ending, tick, released_mj, deposit, site,
+                   map_size(spawned_records), flight}
 
           %{
             acc
             | state: state,
+              logs: [event | logs],
               records:
                 acc.records
                 |> Map.put(id, record(body, with_flight(wire, false), live))
@@ -2110,7 +2151,8 @@ defmodule VoxelRegion.World.Structures do
     end
   end
 
-  defp zero_deposit, do: %{leak_mj: 0, heat_mj: 0, thermal_mj: 0, radiation_mj: 0, cells: MapSet.new()}
+  @zero_deposit %{leak_mj: 0, heat_mj: 0, thermal_mj: 0, radiation_mj: 0, cells: MapSet.new()}
+  defp zero_deposit, do: @zero_deposit
 
   @doc """
   工坊轨道炮涌现发射（路线 B，`World.Thermal.settle_run/2` 调用）：
@@ -2896,8 +2938,11 @@ defmodule VoxelRegion.World.Structures do
     end)
   end
 
-  defp with_sleep(wire, true), do: %{wire | status: Enum.uniq(wire.status ++ [:asleep])}
-  defp with_sleep(wire, false), do: %{wire | status: wire.status -- [:asleep]}
+  # 本拍 wire 刚由 Structure.wire/1 构造，不含上拍休眠标志。
+  defp with_sleep(wire, true), do: %{wire | status: wire.status ++ [:asleep]}
+  defp with_sleep(wire, false), do: wire
+
+  defp sleep_counts(c, false, false), do: c
 
   defp sleep_counts(c, was, now) do
     %{
@@ -2928,50 +2973,61 @@ defmodule VoxelRegion.World.Structures do
     |> Enum.reduce(0.0, fn {_, _, a, b}, sum -> sum + distance(a, b) end)
   end
 
-  defp put_entry(state, id, entry),
-    do: %{state | thermal: Map.update!(state.thermal, :structures, &Map.put(&1, id, entry))}
+  defp put_entry(state, id, entry) do
+    thermal = state.thermal
+    %{state | thermal: %{thermal | structures: Map.put(thermal.structures, id, entry)}}
+  end
 
   # 本拍读数的位置：落地后取落点（〈铰〉按当前时刻求值）；飞行中取飞行驱动已推进到的位置（墙钟飞行，设计 §5.8）。沉积格（接触格）只在落地后
   # 存在，并按执行时复核。
-  defp site(state, entry, _tick, now_us), do: elem(site_at(state, entry, now_us), 0)
+  # 同拍沉积只改变有限热源，不改占用、保护区和格温。细分格和有限液面要求
+  # 精确到微格；有接触时还要区分原目标及施法者，不能复用另一人的写权限。
+  defp step_site(state, body, position, readings) do
+    at = micro(position)
+    contact = if body.flight == nil && body.contact, do: {body.contact, body.caster}
+    key = {at, contact}
 
-  defp site_at(state, %{body: body} = entry, now_us) do
-    landed = body.flight == nil
-    position = position(entry, now_us)
-    site_at_pos(state, body, landed, position)
+    case readings do
+      %{^key => reading} ->
+        {site_geometry(reading, body, position), readings}
+
+      _ ->
+        {reading, _} = site_reading(state, body, position, at)
+        {site_geometry(reading, body, position), Map.put(readings, key, reading)}
+    end
   end
 
   defp site_at(state, body) do
-    landed = body.flight == nil
     position = position(body)
-    site_at_pos(state, body, landed, position)
+    {reading, state} = site_reading(state, body, position, micro(position))
+    {site_geometry(reading, body, position), state}
   end
 
-  defp site_at_pos(state, body, landed, position) do
-    cell = Semblance.macro(position)
-    {own, state} = target_at(micro(position), state)
+  defp site_geometry(reading, %{half: {x, y, z}, caster: caster}, position) do
+    Map.merge(reading, %{position: position, max_half: max(max(x, y), z), caster: caster})
+  end
+
+  defp site_reading(state, body, position, at) do
+    {own, state} = target_at(at, state)
 
     {deposit, protected, state} =
-      if landed, do: release_cell(state, body), else: {nil, false, state}
+      if body.flight == nil, do: release_cell(state, body), else: {nil, false, state}
 
     temperature =
       cond do
         deposit -> temperature(state, deposit)
         own != nil and heat_node?(state, own) -> temperature(state, own)
-        true -> ambient_at(state, cell)
+        true -> ambient_at(state, Semblance.macro(position))
       end
 
     cell_c = if deposit, do: heat_capacity(state, deposit), else: 0.0
 
     {%{
-       position: position,
        deposit: deposit,
        protected: protected,
        temperature_k: temperature * 1.0,
        cell_c: cell_c * 1.0,
-       embedded: own != nil,
-       max_half: body.half |> Tuple.to_list() |> Enum.max(),
-       caster: body.caster
+       embedded: own != nil
      }, state}
   end
 
@@ -2998,13 +3054,14 @@ defmodule VoxelRegion.World.Structures do
 
   def release_cell(state, _body), do: {nil, false, state}
 
-  defp temperature(state, target),
-    do:
-      Map.get(
-        property_state(state, target),
-        :temperature_kelvin,
-        ambient_at(state, Damage.macro(target))
-      )
+  # 这里只读 target_at 返回的实占用格。结算后的格温由稀疏属性行持有，
+  # 无温度记录时取该格环境值，不为一次读温构造 HP、防御和灵炁字段。
+  defp temperature(state, target) do
+    case Map.get(state.damage, Damage.key(target)) do
+      %{temperature_kelvin: kelvin} -> kelvin
+      _ -> ambient_at(state, Damage.macro(target))
+    end
+  end
 
   defp heat_capacity(state, target),
     do: Map.get(state.properties.materials[target.material], "heat_capacity_per_macro", 0.0)
@@ -3014,9 +3071,7 @@ defmodule VoxelRegion.World.Structures do
   # 更大尺度或更高能量释放在物理半径内按 1/(1+d²) 精确整数分配到可写热节点宏格（余数归主接触格），
   # 严格满足 Σ deposited_mj + radiation_mj == mj。
   defp execute(state, site, requests) do
-    zero = %{leak_mj: 0, heat_mj: 0, thermal_mj: 0, radiation_mj: 0, cells: MapSet.new()}
-
-    Enum.reduce(requests, {state, zero}, fn
+    Enum.reduce(requests, {state, zero_deposit()}, fn
       {:deposit_heat, mj, cause}, {state, d} ->
         cond do
           site.deposit == nil ->
@@ -3317,28 +3372,32 @@ defmodule VoxelRegion.World.Structures do
   # 按去向记账（Q4-8，整数 mJ）：净热、发光、灵炁辐射（泄漏与释放的辐射半、活动能、落不进格的热），
   # 沉积进格的泄漏热与终止释放（运转储能热半 + 热份额 + 动能）。
   defp account(state, ledgers, deposit) do
-    sum = fn key -> Enum.reduce(ledgers, 0, fn l, n -> n + Map.get(l.out, key, 0) end) end
-    heat_in = Enum.reduce(ledgers, 0, fn l, n -> n + l.in.heat_mj end)
-    rounding = Enum.reduce(ledgers, 0, fn l, n -> n + l.heat_rounding_mj end)
+    # 同一结构的步进与响应账按原顺序做一次归约。只有舍入尾差是浮点，先求本结构小计再累加。
+    {heat, light, radiation, work, rounding} =
+      Enum.reduce(ledgers, {0, 0, 0, 0, 0}, fn ledger, {heat, light, rad, work, rounding} ->
+        out = ledger.out
 
-    radiated =
-      sum.(:leak_radiation_mj) + sum.(:release_radiation_mj) + sum.(:vent_radiation_mj) +
-        sum.(:memo_radiation_mj) + sum.(:activity_mj) + deposit.radiation_mj
+        radiated =
+          out.leak_radiation_mj + out.release_radiation_mj + out.vent_radiation_mj +
+            out.memo_radiation_mj + out.activity_mj
+
+        {heat + ledger.in.heat_mj, light + out.light_mj, rad + radiated,
+         work + out.structure_mech_work_mj, rounding + ledger.heat_rounding_mj}
+      end)
+
+    t = state.thermal
 
     thermal =
-      Enum.reduce(
-        [
-          structure_heat_in_mj: heat_in,
-          structure_light_mj: sum.(:light_mj),
-          anima_radiated_mj: radiated,
-          structure_leak_heat_mj: deposit.leak_mj,
-          structure_released_mj: deposit.heat_mj + deposit.thermal_mj,
-          structure_mech_work_mj: sum.(:structure_mech_work_mj),
-          structure_rounding_mj: rounding
-        ],
-        state.thermal,
-        fn {key, value}, thermal -> Map.update(thermal, key, value, &(&1 + value)) end
-      )
+      Map.merge(t, %{
+        structure_heat_in_mj: Map.get(t, :structure_heat_in_mj, 0) + heat,
+        structure_light_mj: Map.get(t, :structure_light_mj, 0) + light,
+        anima_radiated_mj: Map.get(t, :anima_radiated_mj, 0) + radiation + deposit.radiation_mj,
+        structure_leak_heat_mj: Map.get(t, :structure_leak_heat_mj, 0) + deposit.leak_mj,
+        structure_released_mj:
+          Map.get(t, :structure_released_mj, 0) + deposit.heat_mj + deposit.thermal_mj,
+        structure_mech_work_mj: Map.get(t, :structure_mech_work_mj, 0) + work,
+        structure_rounding_mj: Map.get(t, :structure_rounding_mj, 0) + rounding
+      })
 
     %{state | thermal: thermal}
   end
@@ -3346,7 +3405,7 @@ defmodule VoxelRegion.World.Structures do
   @doc """
   拍首邻居索引（设计 §5.3 第 1 步“本拍开始时建一次 8 m 空间网格”、§5.3.2）：`ordered` 是本拍步进的 `[{id, 条目}]`。
 
-  返回 `%{sites: %{id => site}, buckets: %{网格桶 => [{位置, [{id, leak_w}]}]}}`，`site = %{position, leak_w, bucket}`：位置取拍首，
+  返回包含 `sites`（按 id）、`buckets`（按桶分组）与 `ranked`（按 XYZ 排序的候选）的索引，`site = %{position, leak_w, bucket}`：位置取拍首，
   P_leak 取拍首的运行损耗（已定：实现决策，见决策稿 §11.3 #5），`bucket` 是边长 #{@grid_m} m 的网格桶。`sites` 供干预场按 id 取位置，
   `buckets` 供 `neighbors_of/4` 只看相邻 27 个桶，使每拍邻居查找的工作量与结构数成线性而不是平方。
   """
@@ -3359,12 +3418,17 @@ defmodule VoxelRegion.World.Structures do
       end
 
     # 同一位置的发射者共享几何距离，但功率和身份各自参与排序。
-    buckets =
-      sites
-      |> Enum.group_by(fn {_, site} -> site.position end, fn {id, site} -> {id, site.leak_w} end)
-      |> Enum.group_by(fn {position, _} -> bucket(position) end)
+    positions =
+      Enum.group_by(sites, fn {_, site} -> site.position end, fn {id, site} -> {id, site.leak_w} end)
 
-    %{sites: sites, buckets: buckets}
+    buckets = Enum.group_by(positions, fn {position, _} -> bucket(position) end)
+
+    ranked =
+      Map.new(positions, fn {position, _} ->
+        {position, rank_neighbors(buckets, position, catalog.runtime)}
+      end)
+
+    %{sites: sites, buckets: buckets, ranked: ranked}
   end
 
   defp bucket({x, y, z}), do: {floor(x / @grid_m), floor(y / @grid_m), floor(z / @grid_m)}
@@ -3374,39 +3438,35 @@ defmodule VoxelRegion.World.Structures do
   距离 < 目录 `env_neighbor_radius_m` 的其他结构，按贡献 P_leak·(1 − d/r_N) 降序、并列按 id 升序，取前 `env_neighbor_max`
   个（设计 §5.3.2“只计贡献最大的 16 个邻居，并列按 id”）。排序键含唯一的 id，是全序，所以结果与桶内、桶间的遍历顺序无关。
   """
-  def neighbors_of(index, id, position, catalog),
-    do: elem(neighbors_at(index, id, position, catalog, %{}), 0)
+  def neighbors_of(index, id, position, %Catalog{runtime: rt}) do
+    # 生产步进只查拍首位置；独立空间查询可以指定索引外的任意探查点。
+    ranked =
+      case index.ranked do
+        %{^position => items} -> items
+        _ -> rank_neighbors(index.buckets, position, rt)
+      end
 
-  # 同一拍首 XYZ 共享同一个全序。把自己也放进排序，取前 K+1 后去掉自身，
-  # 即使自己排在 K 之外也能给出原先的前 K。第一次查找仍计入该结构的步进时间。
-  defp neighbors_at(index, id, position, %Catalog{runtime: rt}, cache) do
-    limit = rt.env_neighbor_max
+    select_neighbors(ranked, id, rt.env_neighbor_max)
+  end
 
-    case cache do
-      %{^position => ranked} ->
-        {select_neighbors(ranked, id, limit), cache}
+  # 同一 XYZ 共享全序，先取 K+1 再按 id 去掉自身。
+  defp rank_neighbors(buckets, position, rt) do
+    {bx, by, bz} = bucket(position)
+    radius = rt.env_neighbor_radius_m
 
-      _ ->
-        {bx, by, bz} = bucket(position)
-        radius = rt.env_neighbor_radius_m
-
-        ranked =
-          for dx <- -1..1,
-              dy <- -1..1,
-              dz <- -1..1,
-              {at, group} <- Map.get(index.buckets, {bx + dx, by + dy, bz + dz}, []),
-              d = if(at === position, do: 0.0, else: distance(position, at)),
-              d < radius,
-              weight = 1 - d / radius,
-              {other, leak} <- group do
-            {-leak * weight, other, leak, d}
-          end
-          |> Enum.sort()
-          |> Enum.take(limit + 1)
-          |> Enum.map(fn {_, other, leak, d} -> {other, %{leak_w: leak, distance_m: d}} end)
-
-        {select_neighbors(ranked, id, limit), Map.put(cache, position, ranked)}
+    for dx <- -1..1,
+        dy <- -1..1,
+        dz <- -1..1,
+        {at, group} <- Map.get(buckets, {bx + dx, by + dy, bz + dz}, []),
+        d = if(at === position, do: 0.0, else: distance(position, at)),
+        d < radius,
+        weight = 1 - d / radius,
+        {other, leak} <- group do
+      {-leak * weight, other, leak, d}
     end
+    |> Enum.sort()
+    |> Enum.take(rt.env_neighbor_max + 1)
+    |> Enum.map(fn {_, other, leak, d} -> {other, %{leak_w: leak, distance_m: d}} end)
   end
 
   defp select_neighbors(_, _, 0), do: []
@@ -3755,10 +3815,16 @@ defmodule VoxelRegion.World.Structures do
   # 2. 能量爆发（Hello 49，规则在 `World.Bursts`）：同一释放位置、同一 E，温度取终态记录的端口温度 `temperature_k`，
   #    t0 取服务器时间线此刻。返回 `{state, 爆发增量}`，调用方把爆发随终止记录放进同一笔事务（只广播、不落盘）。
   # 自身锚没有世界接触格，也不产生爆发或邻近造物的释放扰乱剂量。
-  defp release(state, _id, _position, _released_mj, %{anchor_type: @body_anchor}, _temperature_k),
-    do: {state, %{}}
-
   defp release(state, id, position, released_mj, body, temperature_k) do
+    {state, bursts, logs} = step_release(state, id, position, released_mj, body, temperature_k, [])
+    Enum.each(logs, &emit_step_log/1)
+    {state, bursts}
+  end
+
+  defp step_release(state, _id, _position, _released_mj, %{anchor_type: @body_anchor}, _temperature_k, logs),
+    do: {state, %{}, logs}
+
+  defp step_release(state, id, position, released_mj, body, temperature_k, logs) do
     event = %{
       id: id,
       position: position,
@@ -3775,11 +3841,16 @@ defmodule VoxelRegion.World.Structures do
         do: Map.delete(thermal, :structure_releases),
         else: Map.update(thermal, :structure_releases, [event], &(&1 ++ [event]))
 
-    t0_us = MmoContracts.ServerTime.server_us(state.server_clock)
-    bursts = Bursts.structure_release(id, position, released_mj, temperature_k, t0_us)
-    log_burst(id, body, released_mj, bursts)
+    bursts =
+      if released_mj >= Bursts.threshold_mj() do
+        t0_us = MmoContracts.ServerTime.server_us(state.server_clock)
+        Bursts.structure_release(id, position, released_mj, temperature_k, t0_us)
+      else
+        %{}
+      end
+
     dispatch_burst_shockwave(state, id, body, bursts)
-    {%{state | thermal: thermal}, bursts}
+    {%{state | thermal: thermal}, bursts, [{:burst, id, body, released_mj, bursts} | logs]}
   end
 
   # 动量切片 3（E3 能量预算法）：结构爆发达到门槛时，异步经 backend 采集存活角色上下文，回到 World 做权威体素遮挡与立体角分账。

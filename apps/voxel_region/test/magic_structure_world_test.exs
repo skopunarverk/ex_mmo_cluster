@@ -1370,6 +1370,31 @@ defmodule VoxelRegion.MagicStructureWorldTest do
         do: {String.to_integer(tick), peers, woke}
   end
 
+  test "同一叶格两位施法者的释放权限分别判定，爆发与终止日志按结构顺序完整输出", c do
+    other = %{c | a: actor(%{cid: 2002})}
+    fund(c, 1_000_000, 1_000_000)
+    fund(other, 1_000_000, 1_500_000)
+    <<head::binary-size(31), 3000::16, tail::binary>> = program("timed_ember")
+    bytes = legal!(head <> <<50::16>> <> tail)
+
+    assert {:ok, %{seq: first}} = spell(c, @leaf_micro, bytes, at: 2_000_000)
+    assert {:ok, %{seq: second}} = spell(other, @leaf_micro, bytes, at: 3_000_000)
+
+    {:ok, _} =
+      World.author_regions(c.w, [%{holder: {:character, 2002}, min: {0, 3}, max: {0, 3}}])
+
+    log = info_log(fn -> commit(c) end)
+
+    assert Regex.scan(~r/voxel_(burst|structure_end) .*?sid=\{(\d+), 0\}/, log,
+             capture: :all_but_first
+           ) == for(seq <- [first, second], event <- ~w(burst structure_end),
+                    do: [event, to_string(seq)])
+
+    assert log =~ ~r/voxel_structure_end .*sid=\{#{first}, 0\} .*cell=nil protected=true/
+    assert log =~ ~r/voxel_structure_end .*sid=\{#{second}, 0\} .*cell=\{0, 2, 3\} protected=false/
+    assert_accounts_closed(observe(c.w).thermal)
+  end
+
   test "§11.3 #16 静止〈附〉〈热〉〈遇〉〈散〉贴在墙面：出生时就有的导热边在第 1 拍算首次出现，当拍以 live 2 终止、释放进墙格，账目闭合", c do
     fund(c, 1_000_000, 1_000_000)
     subscribe(c)
