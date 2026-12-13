@@ -15,8 +15,11 @@ defmodule VoxelRegion.World.HeatCommit do
   @micro VoxelRegion.Spatial.micro_resolution()
 
   # 一次热提交的记录写成一笔事务，再处理其几何后果（材料转化）。
-  # `commit.extra` 是随同这笔事务下发的附加字段（结构记录与状态增量，`World.Structures`），只广播、不另写日志键。
-  def commit_thermal(state, %{rows: rows, dead: dead, phase_changes: phase_changes, extra: extra} = commit) do
+  # `commit.extra` 携带本次结构增量和供能者余额。后者与目标实收写进同一笔日志。
+  def commit_thermal(
+        state,
+        %{rows: rows, dead: dead, phase_changes: phase_changes, extra: extra} = commit
+      ) do
     committing = System.monotonic_time(:microsecond)
     removed_micros = Map.get(commit, :removed_micros, [])
 
@@ -48,6 +51,16 @@ defmodule VoxelRegion.World.HeatCommit do
 
           state
       end
+
+    # 仅在热事务已提交后推送供能者实付余额。
+    for {cid, _} <- Map.get(extra, :caster_energy, %{}),
+        recipient = Map.get(state.caster_recipients, cid) do
+      VoxelRegion.World.Casting.publish_caster_state(
+        recipient,
+        0,
+        VoxelRegion.World.Casting.caster_status(state, cid)
+      )
+    end
 
     # 零功率电路记到本事务为止；此后任何事务（含下面的转化）都使下一拍重新求解（`Thermal.begin/1`）。
     state = if commit.quiet, do: %{state | thermal_quiet_seq: state.seq}, else: state

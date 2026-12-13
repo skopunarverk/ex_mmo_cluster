@@ -201,10 +201,8 @@ defmodule VoxelRegion.Magic.Cost do
           rt.storage_density_j_per_m3 * volume * grade(group, "storage", rt) * vent_factor * 1000
         ),
       e_min_mj: round(rt.min_energy_per_complexity_j * units * precision * 1000),
-      # Φ_cap = φ_A·A·g_Φ（§4.4）。P1 目录只发布〈热〉phi_grade = 1（槽区间 [1, 1]，v2.9 A3），g_Φ ≡ 1，
-      # 所以这里不读该槽；P2 随〈容 吞吐〉开放 2、3 级时须在此乘上 g_Φ = grade_multipliers[grade − 1]
-      # （v2.10 E5，§4.4，与 `grade/3` 同一张倍率表）并按 `units_by_param` 计单元。
-      phi_cap_w: rt.throughput_density_w_per_m2 * area,
+      # Φ_cap = φ_A·A·g_Φ（§4.4）。〈纳〉提供吞吐等级，旧目录不含时保持 1 级。
+      phi_cap_w: rt.throughput_density_w_per_m2 * area * throughput_grade(group, rt),
       r_base_per_s:
         rt.repair_rate_per_s * repair_quality(placed, rt) * grade(group, "repair", rt),
       e_th0_mj: thermal.e_th0_mj,
@@ -230,7 +228,7 @@ defmodule VoxelRegion.Magic.Cost do
     upkeep
     |> Map.merge(construction)
     |> Map.merge(runtime)
-    |> Map.merge(entries(group, catalog))
+    |> Map.merge(entries(placed, catalog))
     |> Map.put(
       :rejects,
       rejects(
@@ -633,7 +631,12 @@ defmodule VoxelRegion.Magic.Cost do
     %{launch_speed_mps: nil, added_kinetic_mj: 0, total_cost_mj: 0, arc_loss_mj: 0}
   end
 
-  # 〈容〉等级倍率（§4.4 g_E、§4.3 g_R）：目录 `grade_multipliers` 按等级 1..3 取；未写该种〈容〉为 1 级。
+  # 〈纳〉吞吐档位与〈容〉共用等级倍率。未写该种等级时为 1 级。
+  defp throughput_grade(group, rt) do
+    grade = Enum.find_value(group.quality, 1, & &1.params["throughput_grade"])
+    Enum.at(rt.grade_multipliers, grade - 1)
+  end
+
   defp grade(group, kind, rt) do
     case Enum.find(group.quality, &(&1.id == "cpl.capacity" and &1.params["cap_kind"] == kind)) do
       %Glyph{params: %{"grade" => grade}} -> Enum.at(rt.grade_multipliers, grade - 1)
@@ -647,28 +650,33 @@ defmodule VoxelRegion.Magic.Cost do
     # 出生时的结构（报价用的出生值，不进入世界，id 无意义）：发光、活动与出生装载都从这里读。
     born = Structure.new({0, 0}, group, upkeep, 0)
     env = Structure.environment(site.ambient_k, [], false, catalog)
-    activity_w = if born.activity, do: born.activity.power_w, else: 0
+    glow_w = Structure.emission_w(born)
+
+    activity_w =
+      if born.activity && not Structure.folded?(born), do: born.activity.power_w, else: 0
+
     tick_s = Structure.tick_ms() / 1000
     born_load = born.e_op_mj + abs(born.e_th_mj)
-    born_upkeep_w = upkeep_w(upkeep, born_load, env, catalog)
+    born_upkeep_w = upkeep_w(born, born_load, env, catalog)
 
     # 出生一拍的运转出账（T13）：运行 + 修复 + 发光按整拍，活动按本拍内的存续（τ 可能短于一拍）。
     first_tick_j =
-      (born_upkeep_w + born.glow_w) * tick_s +
+      (born_upkeep_w + glow_w) * tick_s +
         activity_w * min(tick_s, if(born.activity, do: born.activity.duration_s, else: 0))
 
     # 静持可察觉功率（§4.2，v2.9 A5）：leak_heat_fraction × (出生时 P_run + P_rep，env = 1) + glow_w。
     # 热端口自身的放热是效果本身，不计入；活动整笔计为灵炁辐射（§5.3.3 R3），也不计入。
     detect_w =
       catalog.runtime.leak_heat_fraction *
-        upkeep_w(upkeep, born_load, 1, catalog) + born.glow_w
+        upkeep_w(born, born_load, 1, catalog) + glow_w
 
     %{
-      x0: born_load / upkeep.e_cap_mj,
-      x_star: Structure.steady_load(upkeep, env, 0, catalog),
-      p_maint_w: born_upkeep_w + born.glow_w + activity_w,
-      first_tick_min_mj: upkeep.e_min_mj + round(first_tick_j * 1000),
-      life_s: life_s(born, upkeep, env, born.glow_w + activity_w, catalog),
+      x0: Structure.load_ratio(born),
+      initial_cap_mj: Structure.capacity_mj(born),
+      x_star: Structure.steady_load(born, env, 0, catalog),
+      p_maint_w: born_upkeep_w + glow_w + activity_w,
+      first_tick_min_mj: born.e_min_mj + round(first_tick_j * 1000),
+      life_s: life_s(born, env, glow_w + activity_w, catalog),
       detect_w: detect_w
     }
   end
@@ -677,19 +685,33 @@ defmodule VoxelRegion.Magic.Cost do
   #
   # - `entries_spoof`：规则所读、目录 `reading_source = external` 的读数种类数；同一种读数在多条规则中出现只计 1。
   #   只看这个显式字段，不从签名的耦合要求推断（v2.10 E2：P3 的〈至〉依赖参考锚而非耦合，推断会误判）。
-  # - `entries_charge`：P1 恒为 0（v2.10 E1 确认）。P2 开放〈纳〉前，目录按 v2.10 E1（§4.2、§11.4.5）加入符号字段
-  #   `entry` / `entry_by_param` 与 `seals`，届时这里按数据计数：本组 `entry = "charge"` 的符号数，本组有 `seals`
-  #   含 "charge" 的符号则为 0。
-  defp entries(%Group{rules: rules}, catalog) do
+  # - `entries_charge`：按已计价部件的目录声明统计入口，同一部件只计一次，组内封口优先。
+  defp entries(placed, catalog) do
     spoof =
-      rules
-      |> Enum.flat_map(& &1.readings)
-      |> Enum.map(&external_reading_key(&1, catalog))
+      placed
+      |> Enum.map(&external_reading_key(&1.glyph, catalog))
       |> Enum.reject(&is_nil/1)
       |> Enum.uniq()
       |> length()
 
-    %{entries_charge: 0, entries_spoof: spoof}
+    entries =
+      Enum.reduce_while(placed, 0, fn %{glyph: g}, n ->
+        sym = catalog.symbols[g.index]
+        seals = sym.seals ++ Enum.concat(Signature.by_param_values(sym.seals_by_param, g, sym))
+
+        cond do
+          :charge in seals ->
+            {:halt, 0}
+
+          sym.entry == :charge or :charge in Signature.by_param_values(sym.entry_by_param, g, sym) ->
+            {:cont, n + 1}
+
+          true ->
+            {:cont, n}
+        end
+      end)
+
+    %{entries_charge: entries, entries_spoof: spoof}
   end
 
   defp external_reading_key(%Glyph{id: "cond.read", params: %{"signal_id" => id}}, catalog) do
@@ -702,7 +724,7 @@ defmodule VoxelRegion.Magic.Cost do
 
   # 运行 + 修复损耗（W）：P_run(E) + e_r·min(D, R_max)，D 按装载 x = E / E_cap（§4.3；P1 无供能）。
   defp upkeep_w(upkeep, load_mj, env, catalog) do
-    x = load_mj / upkeep.e_cap_mj
+    x = load_mj / Structure.capacity_mj(upkeep)
 
     Structure.running_loss_w(upkeep, load_mj, catalog) +
       Structure.repair_unit_cost_j(upkeep, catalog) *
@@ -714,17 +736,17 @@ defmodule VoxelRegion.Magic.Cost do
 
   # 预计寿命（§4.2，C1-13）：能量切片求积 Σ h / drain(E_min + (k + ½)·h)，h = (E₀_op − E_min) / n，n = 目录
   # `quote_life_slices`；drain(E) = P_run + P_rep + 发光 + 活动 − 供能（P1 无供能），热份额按出生值计。
-  defp life_s(born, upkeep, env, fixed_w, %Catalog{runtime: rt} = catalog) do
+  defp life_s(born, env, fixed_w, %Catalog{runtime: rt} = catalog) do
     slices = rt.quote_life_slices
-    h_mj = (born.e_op_mj - upkeep.e_min_mj) / slices
+    h_mj = (born.e_op_mj - born.e_min_mj) / slices
 
     if h_mj <= 0 do
       0.0
     else
       Enum.sum(
         for k <- 0..(slices - 1) do
-          load_mj = upkeep.e_min_mj + (k + 0.5) * h_mj + abs(born.e_th_mj)
-          h_mj / 1000 / (upkeep_w(upkeep, load_mj, env, catalog) + fixed_w)
+          load_mj = born.e_min_mj + (k + 0.5) * h_mj + abs(born.e_th_mj)
+          h_mj / 1000 / (upkeep_w(born, load_mj, env, catalog) + fixed_w)
         end
       )
     end
@@ -746,20 +768,31 @@ defmodule VoxelRegion.Magic.Cost do
   end
 
   # T5：E₀_op + |E_th0| ≤ E_cap；〈辉〉功率 ≤ Φ_cap（〈链〉功率为 P2）。
-  defp violations(:capacity, %{group: group, upkeep: upkeep}, _catalog) do
+  defp violations(:capacity, %{group: group, upkeep: upkeep, runtime: runtime}, _catalog) do
     load_mj = glyph(group.energy, "energy.load").params["energy_mj"] + abs(upkeep.e_th0_mj)
     glow_w = Enum.find_value(group.quality, 0, &(&1.id == "cpl.glow" && &1.params["power_w"]))
 
     [
-      load_mj > upkeep.e_cap_mj && %{load_mj: load_mj, e_cap_mj: upkeep.e_cap_mj},
+      load_mj > runtime.initial_cap_mj && %{load_mj: load_mj, e_cap_mj: runtime.initial_cap_mj},
+      Enum.any?(
+        group.energy,
+        &(&1.id == "feed.chain" and &1.params["power_w"] > upkeep.phi_cap_w)
+      ) && %{chain: :throughput, phi_cap_w: upkeep.phi_cap_w},
       glow_w > upkeep.phi_cap_w && %{glow_w: glow_w, phi_cap_w: upkeep.phi_cap_w}
     ]
     |> Enum.filter(& &1)
   end
 
   # T6：形成位置须在本地施法域内（P1 没有〈传〉）。结构与〈取〉共用：〈取〉的形成位置是能源目标（见 `site/0`）。
-  defp violations(:domain, %{site: site}, catalog) do
-    limit = catalog.limits.local_domain_m
+  defp violations(:domain, %{site: site} = inputs, catalog) do
+    limit =
+      case inputs do
+        %{group: group} ->
+          Enum.find_value(group.energy, catalog.limits.local_domain_m, & &1.params["length_m"])
+
+        _ ->
+          catalog.limits.local_domain_m
+      end
 
     if site.formation_distance_m > limit,
       do: [%{distance_m: site.formation_distance_m, local_domain_m: limit}],

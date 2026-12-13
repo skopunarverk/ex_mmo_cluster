@@ -97,7 +97,10 @@ flowchart LR
   C[Casting 结算] -->|new/4 + 物理体| S[(thermal.structures)]
   S -->|落地且带〈热〉| K[Thermal 内核调用<br/>受限外部节点 Φ_cap / t_lo / t_hi]
   K -->|净热累计 run.structure_heat| T[Thermal.settle_run]
-  T -->|tick = commit_tick + 1| ST[Structures.tick/3<br/>按 id 升序 step → respond]
+  T -->|tick = commit_tick + 1| ST[Structures.tick/4<br/>按 id 升序 step → respond]
+  S -->|按供能者取确认姿态| F[Supply 供能、截流与签名]
+  PJ -->|命中前的真实弦段| F
+  F -->|各目标实付输入| ST
   ST -->|沉积请求 → 有限热源 / 辐射账| S
   ST -->|structures（live 0、2–6）+ structure_states + bursts| TX[同一笔热事务 → PropertyBatch]
   ST -->|终止 → 释放事件| RQ[(thermal.structure_releases)]
@@ -127,11 +130,19 @@ flowchart LR
   变了才发状态增量（随事务运输完整记录，编码时投影成 20 B）。`Replica` 与 `PropertyObservation` 按位置投影、按 §3.2 物化。
 - 持久化：条目随每笔带 `thermal` 的事务写出，写出前 `Structures.persisted_thermal/1` 换成显式字段 map（`Log` 的事务元数据与
   `Pages.globals/1` 两处），恢复后 `Structures.restore/1` 一次校验（含 `last_tick = commit_tick`）。
-- 账目（整数 mJ，按去向）：`structure_created_mj + structure_heat_in_mj = structure_light_mj + anima_radiated_mj +
-  structure_leak_heat_mj + structure_released_mj + Δstored`；内核 f64 → mJ 的残差列在 `structure_rounding_mj`。
+- 账目（整数 mJ，按去向）：`structure_created_mj + structure_heat_in_mj + structure_feed_mj = structure_light_mj + anima_radiated_mj +
+  structure_leak_heat_mj + structure_released_mj + structure_body_mj + structure_mech_work_mj + Δstored`；内核 f64 → mJ 的残差列在 `structure_rounding_mj`。
 - 可观测：`voxel_structure_tick`、`voxel_structure_end`、`voxel_thermal_throttle`、`voxel_structure_restored`、
   `voxel_structure_migrated`；`voxel_thermal_commit` 行尾追加上述科目与 `commit_tick`；观察快照的 `thermal_accounting`
   带同名科目与 `commit_tick`、`structures`、`structure_stored_mj`。
+
+### P2-C 供能与灵炁
+
+独立〈链〉沿用施法者动作与准星，组内〈链〉在施放时绑定。每个供能会话通过
+`{VoxelRegion.World.Supply, identity}` 只读角色的确认姿态、生命代次、战斗范围和可选队籍。新一轮前摇不打断已有供能。
+`Supply` 结算角色实付和路径损耗，`Structure` 限流，`HeatCommit` 在同一笔热事务内提交余额并回推 0x83。
+`thermal_accounting` 增加 `feed_chains`、`magic_ports`、`sampled_signatures` 及链账，私钥只存内部结构和原链。
+恢复、失效、能量恒等式与回归入口见 [P2 决策稿 §6](../../../../../docs/10-active/magic/2026-12-06-magic-p2-ports-and-rules-decision.md)。
 
 ## 分区容量：准入、在场、触发预算与热节点休眠（魔法 v2，切片 7）
 

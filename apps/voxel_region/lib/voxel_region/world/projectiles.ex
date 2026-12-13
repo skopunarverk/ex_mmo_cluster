@@ -231,6 +231,17 @@ defmodule VoxelRegion.World.Projectiles do
           nil
       end
 
+    # 仅处理真实命中之前的弦段，不允许隔墙采样。
+    stop =
+      case earliest do
+        {:person, {t, _}} -> t
+        nil -> age
+        hit -> elem(hit, 1)
+      end
+
+    {state, absorbed?} =
+      VoxelRegion.World.Supply.projectile(state, id, segments, stop, sampled_us)
+
     case earliest do
       {:person, {t, target}} ->
         point = Semblance.position(body.origin, body.velocity, t, body.massless)
@@ -267,7 +278,10 @@ defmodule VoxelRegion.World.Projectiles do
             commit({next_state, extra})
 
           {next_state, _extra, false} ->
-            Structures.advance(next_state, id, age)
+            next_state = Structures.advance(next_state, id, age)
+
+            # 无碰撞时，只有发生实际能量转移才需要把飞行进度、双方储能与签名立即一并持久化。
+            if absorbed?, do: commit({next_state, %{}}), else: next_state
         end
     end
   end

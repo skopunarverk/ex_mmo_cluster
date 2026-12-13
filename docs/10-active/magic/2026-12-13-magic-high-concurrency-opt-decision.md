@@ -276,3 +276,67 @@ WSL 原生、工具链和场景同基线，独占本地 PG 14.24 端口 58149，
 - `MIX_ENV=test mix compile --warnings-as-errors` 退出码 0，零警告（compile）。`mix test --no-start test/magic_*_test.exs` 串行复测 196 passed、3 excluded，48.1 s（regression，seed 407198，排除项另跑）。首次回归与独立诊断 VM 启动重叠，既有 `magic_world_test.exs:299` 未读到脚下热源（magic，195/196）；未确认其原因。`mix test --no-start test/magic_world_test.exs:299 --seed 809498` 独立重跑 1 passed、14 excluded（isolated）。未改该用例。测试文件仍有原有的 unused require Logger 警告。
 - `mix test --no-start --only load test/magic_load_test.exs` 完整通过，见 `accept/run.log` 和 `accept/{tier_a,tier_b,l8_2}.json`。主机 UDP 基线 107，运行中 107 / 112，结束 107。测试库已销毁，临时 PG 集群已停并清理，无遗留观测进程。
 - 已按退出条件从 `docs/00-current-truth/impl/known_gaps.md` 移除魔法 v2 P1 性能例外。等待 `dyzdyz010/magic-p2c-server` 合入 `master` 后再统一合拢。依次保留 `f832753d` 的增量存储、`77ed148f` 的步进与本次测试门禁。合并时核对新增结构字段的完整记录和后像、拍首位置与接触权限、step_times/2 的拍号和起止参数、voxel_structure_tick 的计数字段，按合并后的目录与负载重跑同一组命令。本次未操作 master 或其他工作树。
+
+## P2-C、P2-D 合并验收计划
+
+在 46f4ccbc 上按双亲历史合入 89310dbf（分叉点 2fb40cc7）。复用 [P2 端口和规则决策](2026-12-06-magic-p2-ports-and-rules-decision.md) §6–7 及本稿的持久化、步进与测试口径。仅服务端，不改目录、字节、门槛和客户端。保留一步一账、拍首先扣供能与冻结光样本、折叠阀及同序日志。新字段变化的结构须保留完整后像，不按字段名猜测可省项。
+
+最小交接测试使用 MagicWorld 独立日志，真实 World、热内核、时钟和角色替身；先吸收并产生签名，再造持续供能灯与守门核。核对遮挡、透光的两拍实际日志、完整检查点、页切点接后缀和 World 重启。验证链身份、签名、光感、展开计时、余额与整数账一致；复用原有断链、三核、旧记录、损坏拒绝与冻结样本。按三个应用编译、跨应用合同、魔法、日志页热及动量定向回归，最后在最新发布目录复跑原负载命令。
+
+### 双亲合拢与语义核查
+
+本次在 `dyzdyz010/magic-concurrency-opt` 执行 `git merge --no-commit dyzdyz010/magic-p2c-server`，第一父提交 `46f4ccbc`，第二父提交 `89310dbf`，保留 P2-C `7967db06` 和 P2-D 的历史。冲突仅在 `magic/structure.ex` 与 `world/structures.ex`。
+
+- `Magic.Structure.step/4` 先扣干预预付，再按整数到达能量、热通量、已吸收量、当前容量和阀门决定实收。光耗取 emission_w，保留泄漏先于发光的支付顺序。运行态用响应后负载和有效发光功率，终止态沿用终止前读数。状态列表保持 folded、overline、feeding、vent_damaged 的原序，只有实收正值才报 feeding。
+- `World.Structures` 先按时间淘汰签名，同一位置快照供邻居、光源、传输路径和扰乱场共用。折叠核仍计算邻居、光感、规则、欠账和释放剂量，折叠及过渡时关闭对外端口，按拍末状态判平静。Supply.prepare 可能改变吸收体、签名和链，步进读取准备后的条目，按 id 顺序维护触发预算和三核准入。实付余额随热事务提交，拒收余量按原链退热一次。供能读数、光感与折叠变化和拒绝事件并入同一拍末日志序列；即时接触仍在接触提交时输出。
+- 前缀是完整记录。结构新增字段和 feeds 出现任何变化时，短记录重构后无法与新条目严格全等，故落完整记录；其余常变热字段仍走原短后像。sampled_signatures 和热账保留原 thermal 整值替换，余额走同一事务的 caster_energy。恢复时校验链、折叠标志、核数、读数与签名。没有更改 World.Log、页格式、步进计时位置和验收阈值。协议与目录按传入分支保留，负载测试只更新了原文中已过期的目录说明。
+
+```mermaid
+flowchart LR
+    I[拍首 XYZ 和邻居排序] --> L[LightSample 冻结读数]
+    L --> S[Supply 扣款和截流]
+    S --> T[按 id 读准备后的条目并步进]
+    T --> A[结算实收、退热与响应]
+    A --> J[供能余额、结构增量和热账同笔追加]
+    P[完整页或旧检查点] --> R[按 seq 重放]
+    J --> R
+    R --> V[校验结构、链、签名与折叠状态]
+```
+
+### 合拢验证
+
+- P2-C 的密钥盾测试原先假设末帧为全表，合并初跑 30/31（`p2-first`）；改为检查出生增量的完整私密记录，仍验证广播中没有密钥。新增组合用例先通过正式吸收取得签名，结清火球终止和下一拍的释放剂量后再建灯与守门核。原夹具在火球附近提前建灯，日志证实下一拍的剂量摧毁了灯（`release`），没有修改物理结果。隔墙移除后同一条热事务含持续供能灯短后像、守门核展开完整记录。经 PG 行编解码对照完整热状态，将相同后缀分别接到已发布页和旧检查点，实际重启 World 两次，逐字段比较结构、链、光感、签名、余额及整数账。再推进一拍，累计供能从 1000000 到 1500000 mJ，展开计时减一。角色替身保持同一有效会话，不推断真实角色进程退出后旧链仍可扣费。
+- 四个同时折叠的日志反例实测顺序 11、5、7、9，拒绝日志提前（`order`）。修复后按 5、7、9、11 输出，P2-C/D 定向 `mix test --no-start test/magic_p2{c,d}*_test.exs` 32 passed（`p2-after`）。
+- WSL Linux，OTP 29、Elixir 1.20.5。Scene 的移动内核构建脚本会生成相邻客户端头文件，所以把当前合并源码与 Hello 65 对应的 Voxim `4ca7824d` 移动内核及空间常量导出到临时构建目录，单独编译 Scene；未改任何其他工作树。独占 PG 14.24 使用 127.0.0.1:58153，测试 VM 独立建库和销毁。证据根为本工作树 `.demo/observe/magic4/`。
+
+|应用|命令|结果|
+|---|---|---|
+|mmo_contracts、scene_server、voxel_region 各自目录|`MIX_ENV=test mix compile --warnings-as-errors`|三项通过，门禁零告警（gate-*）。初次准备依赖有既有第三方与 Rust slope 告警。|
+|mmo_contracts|`mix test --no-start test/mmo_contracts/magic_wire_test.exs`|22 passed（contracts）|
+|scene_server|`mix test --no-start test/scene_server/movement/cast_action_test.exs`|16 passed（scene-final）|
+|voxel_region|`mix test --no-start test/magic_*_test.exs`|228 passed，3 个 load 另跑（magic）|
+|voxel_region|`mix test --no-start test/overlay_log*_test.exs test/page_*_test.exs test/thermal*_test.exs test/momentum_slice*_test.exs`|186 passed，8 excluded（related）|
+
+测试文件既有的类型反例、未用 Logger 和浮点模式等告警仍可见。只验证服务端，未做 UE 输入、渲染或网络联调。
+
+### 合拢后正式三档（3/3 passed）
+
+`cd apps/voxel_region && mix test --no-start --only load test/magic_load_test.exs`。WSL Linux，i7-13700F，24 调度器，OTP 29、Elixir 1.20.5。无 LOAD_* 变量，无深度跟踪，保持两个订阅、真实写库与自动页切点。单 VM，预热各 60 s，按 b、L8-2、a 串行，整轮超时 1100 s。2026-12-13 本机 13:54:01 至 14:07:15，seed 117411，ExUnit 788.4 s，`Result: 3 passed`。原始证据为 `.demo/observe/magic4/accept/run.log` 和同目录三份 JSON。b、L8-2 实际加载摘要与仓库发布文件 SHA256 同为 `d39a545d70621e3d6940e31c7f3e2d1f35e5d5ac410506362b4a7817f3eb104e`。a 仍从该目录生成 B=512 的 probe，摘要 `1abe37a0…`。三个场景的组成、窗口、积压、内核子步和耗时门槛全部通过。
+
+|档|拍数 / 正式窗口|结构 / 醒着节点 / 规则 p50|单步数|单步 p50 / p95 / p99 / p99.9 / max（µs）|超过 100 µs|每拍最大值 p50 / p95 / max（µs）|
+|---|---:|---:|---:|---:|---:|---:|
+|a|480/480 · 240 s|256 / 16 / 64|123724|4 / 9 / 22 / **64** / 499|23|56 / 97 / 499|
+|b|480/480 · 240 s|224 / 16 / 64|107520|5 / 10 / 26 / **70** / 250|39|57 / 124 / 250|
+|L8-2|240/240 · 120 s|224 / 16 / 64|53760|5 / 11 / 30 / **74** / 2384|26|58 / 116 / 2384|
+
+**合并前 → 合并后**，以 46f4ccbc 收口窗口和本窗口作对照。时间均为 µs。
+
+|档|单步平均 ≤30|单步 p99.9 ≤100|分区最大 ≤26000|持久化 p95 B ≤16384|回调 p95 ≤500000|子步最大 ≤2|积压变化|判定|
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+|a|4.92 → 5.48|59 → 64|2990 → 2637|13809 → 13815|18009 → 19289|1.0000000000000018 → 同值|0 → 0|通过|
+|b|5.48 → 6.01|69 → 70|2584 → 2510|12036 → 12034|17439 → 17294|1.0000000000000007 → 同值|0 → 0|通过|
+|L8-2|5.57 → 6.38|60 → 74|2175 → 7497|9617 → 9620|15668 → 15751|1.4444444444444446 → 同值|0 → 0|通过|
+
+共 1200 拍、285004 步，超过 100 µs 的 88 次（0.03088%）全部计入。含拍首和全部同序日志的结构整拍 p50 / p95 / max 分别为 a 3771 / 6261 / 8476、b 3789 / 6030 / 8470、L8-2 3885 / 6218 / 11552 µs。L8-2 高温反例实测 30 拍。单步平均增加 0.53–0.81 µs，L8-2 分区峰值增加 5322 µs，均在门槛内。两次独立运行不能证明零耗时变化或单独归因于 P2-C/D；标准负载仍是热节点、定时火种和灯，新增端口组合由定向用例覆盖，未测全部结构同时供能、采光或触发展开的极限负载。原性能例外保持关闭。
+
+主机 UDP 端点基线 108，验收前 107，运行期间 109 和 106，结束 106。未创建 Gate / QUIC 服务。临时 PG、测试 VM、导出的移动内核与隔离构建目录均已清理。未推送或合入 master。

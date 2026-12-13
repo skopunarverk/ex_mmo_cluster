@@ -68,7 +68,18 @@ defmodule VoxelRegion.World.Casting do
   require Logger
   alias VoxelRegion.{Access, AnimaField, Damage}
   alias VoxelRegion.Magic.{Cost, Momentum, Program, Structure}
-  alias VoxelRegion.World.{Clock, Log, MagicAdmission, Observation, Structures, Thermal, Tools}
+
+  alias VoxelRegion.World.{
+    Clock,
+    Log,
+    MagicAdmission,
+    Observation,
+    Structures,
+    Supply,
+    Thermal,
+    Tools
+  }
+
   import VoxelRegion.World.Canonical
 
   @hand_reach 0.5
@@ -796,7 +807,7 @@ defmodule VoxelRegion.World.Casting do
               {action, %{gather: gather}} when action in [:gather, :draw] and gather != nil ->
                 settle_anima_take(next, pending, checked, quote, funding)
 
-              {:adjust, _} ->
+              {action, _} when action in [:adjust, :chain] ->
                 settle_adjust(next, pending, checked, quote, funding)
             end
 
@@ -923,19 +934,26 @@ defmodule VoxelRegion.World.Casting do
     end
   end
 
-  # 〈改〉建成（P2-B `act.adjust`）：对施法域内自有结构执行远程调参、主动终止或重建泄放口；
+  # 〈改〉与独立〈链〉共用目标动作结算，提交前不改变原状态。
   # 构型损耗与调整耗散合计扣施法者余额并计入脚下排热（`cast_waste_j`），目标结构不扣自身 E_op。
   defp settle_adjust(state, pending, checked, quote, funding) do
     %{actor: actor, program: %Program{action: action}} = pending
     sid = checked.effect.target_structure_id
 
-    case Structures.apply_caster_adjust(state, sid, actor.cid, action, state.magic) do
+    result =
+      if action.id == "feed.chain" do
+        {:ok, Supply.toggle(state, sid, actor, action.params), %{}}
+      else
+        Structures.apply_caster_adjust(state, sid, actor.cid, action, state.magic)
+      end
+
+    case result do
       {:error, reason} ->
         settle_rejected(state, pending, :release, reason, checked.effect)
 
-      {:ok, state, extra} ->
+      {:ok, adjusted, extra} ->
         thermal =
-          %{state.thermal | active: true}
+          %{adjusted.thermal | active: true}
           |> cast_waste(checked.foot, quote.total_mj / 1000)
 
         commit_settlement(state, pending, checked, quote, %{
@@ -947,7 +965,8 @@ defmodule VoxelRegion.World.Casting do
           outcome: nil,
           record: %{live: 0, outcome: 0, fail_step: 0},
           extra: extra,
-          log: "outcome=adjusted sid=#{inspect(sid)} op=#{action.params["target_op"]}"
+          log:
+            "outcome=adjusted sid=#{inspect(sid)} op=#{action.params["target_op"] || action.id}"
         })
     end
   end
@@ -974,7 +993,7 @@ defmodule VoxelRegion.World.Casting do
           Structure.new({seq, 0}, group, quote, Structures.commit_tick(state))
           |> Structures.bind_hinge(body, launch)
 
-        entry = Structures.entry(s, body, quote)
+        entry = Structures.entry(s, body, quote) |> Supply.bind(actor, group)
         created_mj = Structures.stored_mj(%{s.id => entry})
         # 电磁加速的电弧损耗属于建构物理支出中的耗散热，记入施法者脚下废热以保持总账精确闭合。
         waste_mj = quote.total_mj - quote.physical_mj + Map.get(quote, :em_arc_loss_mj, 0)
@@ -1179,7 +1198,8 @@ defmodule VoxelRegion.World.Casting do
     end
   end
 
-  defp cast_waste(thermal, foot, energy),
+  @doc "在已授权的脚下宏格结算施法或供能溢出废热（J）。"
+  def cast_waste(thermal, foot, energy),
     do: thermal |> Thermal.deposit_heat(foot, energy) |> Thermal.ledger(:cast_waste_j, energy)
 
   # Q8 冷端口排热：把 |E_th0| + W_cold 排到施法者脚下格（施法者/环境/结构三方严格零和）。
@@ -1289,26 +1309,43 @@ defmodule VoxelRegion.World.Casting do
 
   defp spell_effect(state, actor, request, %Program{
          kind: :caster_action,
-         action: %{id: "act.adjust"}
-       }) do
-    case Structures.raycast_own_structure(
+         action: %{id: action, params: params} = glyph
+       })
+       when action in ["act.adjust", "feed.chain"] do
+    chain = action == "feed.chain"
+
+    case Structures.raycast_structure(
            state,
-           actor.cid,
+           if(chain, do: :receiver, else: actor.cid),
            actor.eye,
            request.direction,
            state.magic.limits.range_m
          ) do
-      {:ok, sid, distance, _center} ->
-        {:ok,
-         %{
-           kind: :caster_action,
-           action: :adjust,
-           target_structure_id: sid,
-           target: nil,
-           formation: hand_cell(actor, request),
-           formation_distance_m: distance,
-           cells: []
-         }, state}
+      {:ok, sid, distance, center} ->
+        with :ok <-
+               if(chain,
+                 do: Supply.authorize(state, sid, actor, params, center),
+                 else:
+                   MagicAdmission.admit_adjust(
+                     state,
+                     actor.cid,
+                     state.thermal.structures[sid].structure,
+                     glyph
+                   )
+               ) do
+          {:ok,
+           %{
+             kind: :caster_action,
+             action: if(chain, do: :chain, else: :adjust),
+             target_structure_id: sid,
+             target: nil,
+             formation: hand_cell(actor, request),
+             formation_distance_m: distance,
+             cells: []
+           }, state}
+        else
+          {:error, reason} -> {:error, reason, state}
+        end
 
       :none ->
         {:error, :no_target, state}
@@ -1408,7 +1445,9 @@ defmodule VoxelRegion.World.Casting do
   # 作用对象：〈取〉支持未细分蓄能石，或启用灵炁场（目录含 anima 段）时的任意未细分整宏格；
   # 〈聚〉取自手边球内灵炁场，不要求实体目标；结构的作用面已由形成锚确定。
   defp spell_subject(_state, %{kind: :caster_action, action: :gather}), do: :ok
-  defp spell_subject(_state, %{kind: :caster_action, action: :adjust}), do: :ok
+
+  defp spell_subject(_state, %{kind: :caster_action, action: op}) when op in [:adjust, :chain],
+    do: :ok
 
   defp spell_subject(state, %{kind: :caster_action, action: :draw, target: target}) do
     cond do

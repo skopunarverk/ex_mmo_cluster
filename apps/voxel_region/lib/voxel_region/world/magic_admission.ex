@@ -86,7 +86,7 @@ defmodule VoxelRegion.World.MagicAdmission do
   - `World.stats/1` 的 `magic_admission`（`observe/1`）：当前用量、预算、在场集合、NPC 合计、飞行与醒着的热节点数。
   """
   require Logger
-  alias VoxelRegion.Magic.{Catalog, Program}
+  alias VoxelRegion.Magic.{Catalog, Program, Structure}
   alias VoxelRegion.Magic.Program.Group
 
   @controllers [:player, :npc]
@@ -108,6 +108,12 @@ defmodule VoxelRegion.World.MagicAdmission do
   def presence(state, cid, pid, :present) do
     presence = state.magic_presence
 
+    state =
+      case presence[cid] do
+        %{pid: old} when old != pid -> VoxelRegion.World.Supply.detach(state, old)
+        _ -> state
+      end
+
     presence =
       case Map.get(presence, cid) do
         %{pid: ^pid} ->
@@ -126,7 +132,7 @@ defmodule VoxelRegion.World.MagicAdmission do
       %{pid: ^pid, monitor: monitor} ->
         Process.demonitor(monitor, [:flush])
         state = %{state | magic_presence: Map.delete(state.magic_presence, cid)}
-        state = maybe_clear_caster(state, cid, pid)
+        state = VoxelRegion.World.Supply.detach(state, pid) |> maybe_clear_caster(cid, pid)
         log_presence(state, cid, pid, :absent)
 
       _ ->
@@ -140,7 +146,7 @@ defmodule VoxelRegion.World.MagicAdmission do
     |> Enum.filter(fn {_, p} -> p.pid == pid end)
     |> Enum.reduce(state, fn {cid, _}, state ->
       state = %{state | magic_presence: Map.delete(state.magic_presence, cid)}
-      state = maybe_clear_caster(state, cid, pid)
+      state = VoxelRegion.World.Supply.detach(state, pid) |> maybe_clear_caster(cid, pid)
       log_presence(state, cid, pid, :down)
     end)
   end
@@ -236,7 +242,13 @@ defmodule VoxelRegion.World.MagicAdmission do
   defp candidate(%Group{} = group, quotas) do
     thermal = Enum.any?(group.quality, &(&1.id == "cpl.thermal"))
     flight = Enum.any?(group.motion, &(&1.id == "act.throw"))
-    %{units: weight(quotas, thermal, length(group.rules)), thermal: thermal, flight: flight}
+
+    %{
+      units: weight(quotas, thermal, length(group.rules)),
+      thermal: thermal,
+      flight: flight,
+      folded: Structure.born_folded?(group)
+    }
   end
 
   # ---------------------------------------------------------------------------
@@ -244,7 +256,7 @@ defmodule VoxelRegion.World.MagicAdmission do
   # ---------------------------------------------------------------------------
 
   @doc """
-  施放准入：`:ok` 或 `{:error, :structure_quota | :flight_quota | :region_budget}`（规则见 moduledoc）。
+  施放准入：`:ok` 或 `{:error, :structure_quota | :folded_limit | :flight_quota | :region_budget}`（规则见 moduledoc）。
   施法者动作（〈取〉）不建结构，直接 `:ok`。`actor.controller` 必须是 `:player` 或 `:npc`。
   """
   def admit(_state, _actor, %Program{kind: :caster_action}), do: :ok
@@ -274,6 +286,7 @@ defmodule VoxelRegion.World.MagicAdmission do
 
     decision =
       with :ok <- structures(facts, quotas),
+           :ok <- admit_core(state, cid, candidate.folded, nil),
            :ok <- flights(facts, quotas),
            :ok <- awake_nodes(facts, quotas),
            :ok <- flight_slots(facts, quotas) do
@@ -282,6 +295,36 @@ defmodule VoxelRegion.World.MagicAdmission do
 
     log(facts, quotas, decision)
     decision
+  end
+
+  @doc "规则与施法者调节共用折叠核准入。展开过渡期间仍占名额。"
+  def admit_adjust(state, cid, s, %Program.Glyph{
+        params: %{"knob_id" => "fold.state", "value_raw" => 1}
+      }),
+      do: admit_core(state, cid, s.fold != nil and not Structure.folded?(s), s.id)
+
+  def admit_adjust(_, _, _, _), do: :ok
+
+  @doc "从持久化世界恢复时校验各施法者的折叠核总额。"
+  def validate_cores!(structures, magic) do
+    cores = for {_, e} <- structures, Structure.folded?(e.structure), do: e.body.caster
+
+    for {cid, count} <- Enum.frequencies(cores), count > magic.quotas.folded_per_caster do
+      raise "voxel_structure_restore_failed cid=#{cid} reason=folded_limit count=#{count}"
+    end
+
+    :ok
+  end
+
+  defp admit_core(_, _, false, _), do: :ok
+
+  defp admit_core(state, cid, true, current) do
+    cores =
+      Enum.count(VoxelRegion.World.Structures.all(state), fn {id, e} ->
+        id != current and e.body.caster == cid and Structure.folded?(e.structure)
+      end)
+
+    below(cores, state.magic.quotas.folded_per_caster, :folded_limit)
   end
 
   defp structures(%{controller: :player, mine: mine}, q),

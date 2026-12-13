@@ -77,6 +77,12 @@ defmodule VoxelRegion.TestSupport do
     def start_link(state),do: GenServer.start_link(__MODULE__,state)
     def init(state),do: {:ok, state |> Map.put_new(:coherence_factor, 1.0) |> Map.put(:caster_recipient, {state.gate, state.identity})}
     def tool_context(player,id),do: GenServer.call(player,{:tool_context,id})
+    # 只测试：模拟角色复活，原会话内生命代次递增。
+    def handle_call(:next_life, _, state),
+      do: {:reply, :ok, Map.update(state, :life_generation, 1, &(&1 + 1))}
+    def handle_call({VoxelRegion.World.Supply, id}, _, %{identity: id} = state),
+      do: {:reply, {:ok, state}, state}
+    def handle_call({VoxelRegion.World.Supply, _}, _, state), do: {:reply, {:error, :invalid_state}, state}
     def handle_call({:tool_context,id},_,%{identity: id}=state),do: {:reply,{:ok,Map.put(state,:player,self())},state}
     def handle_call({:tool_context,_},_,state),do: {:reply,{:error,:invalid_state},state}
     def handle_call({:coherence, factor}, _, state), do: {:reply, :ok, %{state | coherence_factor: factor}}
