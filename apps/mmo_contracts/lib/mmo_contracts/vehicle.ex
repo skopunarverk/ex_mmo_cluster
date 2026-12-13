@@ -111,6 +111,80 @@ defmodule MmoContracts.Vehicle do
     @type t :: %__MODULE__{}
   end
 
+  defmodule ControlChannel do
+    @moduledoc "本地物理控件。名称供界面显示，快捷键只作提示，身份和权限由服务端给出。"
+    @enforce_keys [
+      :id,
+      :label,
+      :domain,
+      :type,
+      :min,
+      :max,
+      :default,
+      :pos,
+      :access,
+      :interact_radius_m,
+      :key_hint
+    ]
+    defstruct @enforce_keys
+
+    @type value :: boolean() | number()
+    @type t :: %__MODULE__{
+            id: atom(),
+            label: String.t(),
+            domain: :thermal | :electric | :repulsor | :deck | :safety,
+            type: :toggle | :axis | :signed_axis | :momentary,
+            min: value(),
+            max: value(),
+            default: value(),
+            pos: {float(), float(), float()},
+            access: :helm_or_direct | :direct_only | :helm_only,
+            interact_radius_m: float(),
+            key_hint: String.t() | nil
+          }
+  end
+
+  defmodule ControlStation do
+    @moduledoc "驾驶站的本地位置、占用半径和可用意图轴。"
+    @enforce_keys [:id, :label, :kind, :pos, :interact_radius_m, :axes]
+    defstruct @enforce_keys
+
+    @type axis :: :surge | :yaw | :heave | :cut
+    @type t :: %__MODULE__{
+            id: atom(),
+            label: String.t(),
+            kind: :helm,
+            pos: {float(), float(), float()},
+            interact_radius_m: float(),
+            axes: [axis()]
+          }
+  end
+
+  defmodule ControlAllocation do
+    @moduledoc "驾驶意图到执行通道的一行分配，模式区分手握量、保持量与瞬时动作。"
+    @enforce_keys [:axis, :target_channel, :gain, :mode]
+    defstruct @enforce_keys
+
+    @type t :: %__MODULE__{
+            axis: ControlStation.axis(),
+            target_channel: atom(),
+            gain: float(),
+            mode: :held | :latched | :momentary
+          }
+  end
+
+  defmodule ControlProfile do
+    @moduledoc "装配时一次生成的驾驶席、物理控件与意图分配。"
+    @enforce_keys [:stations, :channels, :allocations]
+    defstruct @enforce_keys
+
+    @type t :: %__MODULE__{
+            stations: [ControlStation.t()],
+            channels: [ControlChannel.t()],
+            allocations: [ControlAllocation.t()]
+          }
+  end
+
   defmodule Spec do
     @moduledoc "载具本地网格经信任边界一次编译后的不可变静态物理包。"
     @enforce_keys [
@@ -138,6 +212,7 @@ defmodule MmoContracts.Vehicle do
     ]
     defstruct @enforce_keys ++
                 [
+                  control_profile: nil,
                   rotor_swept_area_m2: 0.0,
                   rotors: [],
                   repulsor_units: [],
@@ -154,6 +229,7 @@ defmodule MmoContracts.Vehicle do
             id: String.t(),
             name: String.t(),
             kind: :airship | :quad_rotor | :ground_vehicle | :mass_repulsor,
+            control_profile: ControlProfile.t() | nil,
             rotor_swept_area_m2: float(),
             rotors: [%{id: atom(), pos: vec3f()}],
             repulsor_units: [%{id: atom(), pos: vec3f()}],
@@ -220,7 +296,7 @@ defmodule MmoContracts.Vehicle do
         burner_lit: !!c.burner_lit,
         burner_open: clamp(c.burner_open, 0.0, 1.0),
         repulsor_q_scale: clamp(c.repulsor_q_scale, -1.0, 1.6),
-        repulsor_radius_m: clamp(c.repulsor_radius_m, 10.0, 45.0),
+        repulsor_radius_m: clamp(c.repulsor_radius_m, 4.0, 45.0),
         repulsor_damping_on: c.repulsor_damping_on == true,
         switch_closed: port_sw or stbd_sw,
         port_switch_closed: port_sw,

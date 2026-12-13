@@ -13,6 +13,7 @@ defmodule VoxelRegion.Vehicle.Grid do
 
   alias MmoContracts.Vehicle.{Cell, CollisionSphere, Spec, Thruster}
   alias MmoContracts.VoxelMaterialCatalog
+  alias VoxelRegion.Vehicle.ControlCompiler
 
   # 现有真实材料 ID（来自 MmoContracts.VoxelMaterialCatalog / voxim_materials.json）
   @mat_stone 11
@@ -337,37 +338,38 @@ defmodule VoxelRegion.Vehicle.Grid do
       fuel_count = Enum.count(cells, &(&1.role == :fuel))
       battery_count = Enum.count(cells, &(&1.role == :battery))
 
-      {:ok,
-       %Spec{
-         id: id,
-         name: name,
-         kind: kind,
-         bounds: bounds,
-         cells: cells,
-         total_mass_kg: total_mass,
-         center_of_mass: com,
-         envelope_volume_m3: env_vol * 1.0,
-         envelope_surface_m2: env_surface * 1.0,
-         frontal_area_m2: front_a * 1.0,
-         lateral_area_m2: lat_a * 1.0,
-         vertical_area_m2: vert_a * 1.0,
-         collision_spheres: spheres,
-         burner_pos: burner_pos,
-         thruster_pos: thruster_pos,
-         thrusters: thrusters,
-         helm_pos: helm_pos,
-         deck_bounds: deck_bounds,
-         deck_floor_y: 1.0,
-         fuel_cell_count: fuel_count,
-         battery_cell_count: battery_count,
-         anima_cell_count: Enum.count(cells, &(&1.material == @mat_anima_stone)),
-         rotors: rotors,
-         rotor_swept_area_m2: area,
-         repulsor_units: units,
-         max_pitch_rad: max_pitch_rad,
-         max_roll_rad: max_roll_rad,
-         powertrain_summary: powertrain_summary
-       }}
+      spec = %Spec{
+        id: id,
+        name: name,
+        kind: kind,
+        bounds: bounds,
+        cells: cells,
+        total_mass_kg: total_mass,
+        center_of_mass: com,
+        envelope_volume_m3: env_vol * 1.0,
+        envelope_surface_m2: env_surface * 1.0,
+        frontal_area_m2: front_a * 1.0,
+        lateral_area_m2: lat_a * 1.0,
+        vertical_area_m2: vert_a * 1.0,
+        collision_spheres: spheres,
+        burner_pos: burner_pos,
+        thruster_pos: thruster_pos,
+        thrusters: thrusters,
+        helm_pos: helm_pos,
+        deck_bounds: deck_bounds,
+        deck_floor_y: 1.0,
+        fuel_cell_count: fuel_count,
+        battery_cell_count: battery_count,
+        anima_cell_count: Enum.count(cells, &(&1.material == @mat_anima_stone)),
+        rotors: rotors,
+        rotor_swept_area_m2: area,
+        repulsor_units: units,
+        max_pitch_rad: max_pitch_rad,
+        max_roll_rad: max_roll_rad,
+        powertrain_summary: powertrain_summary
+      }
+
+      {:ok, %{spec | control_profile: ControlCompiler.compile(spec)}}
     end
   end
 
@@ -509,9 +511,16 @@ defmodule VoxelRegion.Vehicle.Grid do
   defp validate_cells(cells) do
     positions = Enum.map(cells, & &1.pos)
 
+    # 当前控制契约只为每个舵位和左右闸刀各分配一个身份，不能平均或覆盖它们的位置。
+    controls =
+      for %Cell{role: role} <- cells, role in [:helm, :switch_port, :switch_starboard], do: role
+
     cond do
       length(positions) != length(Enum.uniq(positions)) ->
         {:error, :duplicate_cell_position}
+
+      controls != Enum.uniq(controls) ->
+        {:error, :duplicate_control_role}
 
       not Enum.all?(cells, fn %Cell{material: m} ->
         m > 0 and VoxelMaterialCatalog.valid_id?(m)

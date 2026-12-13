@@ -45,7 +45,7 @@ $argv = @(
 )
 if (-not $ManualStart) { $argv += "-AirshipShowcase" }
 
-Write-Host "Controls: [2] Airship  [3] QuadRotor  [4] SteamRover  [5] RepulsorBarge  |  [B] Damping  [N] Repel/Attract  [E] Pilot/Walk  [I] Wood/IceDeck  [Shift] Brace  [V] ZeroG/Jump  [Space] JumpOff  [F] Lift/Furnace  [G/H] Sw41  [W/S/A/D] Move  [C] Cam"
+Write-Host "Controls: [2] Airship  [3] QuadRotor  [4] SteamRover  [5] RepulsorBarge  |  [Tab] Crew  [P] Claim/Rel Helm  [B] Damping  [N] Repel/Attract  [E] Pilot/Walk  [I] Wood/IceDeck  [Shift] Brace  [V] Cut/ZeroG  [Space] JumpOff  [F/R/T] Power  [G/H] Sw41  [W/S/A/D] Move  [C] Cam"
 $ueProc = Start-Process -FilePath $editor -ArgumentList $argv -WorkingDirectory "D:\hemifuture\Voxim-airship" -PassThru
 $ueProc.WaitForExit()
 Stop-Process -Id $wslProc.Id -Force -ErrorAction SilentlyContinue

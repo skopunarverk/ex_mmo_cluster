@@ -625,11 +625,14 @@ defmodule VoxelRegion.Vehicle.Simulator do
 
     Enum.map(passengers, fn %Passenger{} = pax ->
       case pax.role do
-        :captain ->
+        role when role == :captain or (role == :stoker and pax.mode == :piloting) ->
+          # 接管的副手沿用握舵附着，不继承船长的步行或跳船输入。
+          pilot_controls = if role == :captain, do: controls, else: %ControlInput{}
+
           step_captain(
             pax,
             spec,
-            controls,
+            pilot_controls,
             deck_mu,
             ship_pos,
             ship_vel,

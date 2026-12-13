@@ -10,13 +10,14 @@ defmodule VoxelRegion.Vehicle.DemoServer do
   require Logger
 
   alias MmoContracts.Vehicle.{ControlInput, Passenger, Spec, State, Thruster}
-  alias VoxelRegion.Vehicle.{Grid, Simulator}
+  alias VoxelRegion.Vehicle.{ControlRouter, Grid, Simulator}
 
   @default_port 18_190
   @tick_ms 16
 
   defstruct [
     :sim,
+    :control_router,
     :controls,
     :ambient_temp_k,
     :wind_speed_mps,
@@ -78,6 +79,7 @@ defmodule VoxelRegion.Vehicle.DemoServer do
     {:ok,
      %__MODULE__{
        sim: sim,
+       control_router: ControlRouter.new(spec, sim.state.passengers),
        controls: %ControlInput{},
        ambient_temp_k: ambient_k,
        wind_speed_mps: Keyword.get(opts, :wind_speed_mps, 3.2),
@@ -132,9 +134,22 @@ defmodule VoxelRegion.Vehicle.DemoServer do
     }
 
     next_sim = Simulator.step(state.sim, controls, env)
-    # 一次性跳船脉冲在消费后复位
-    next_controls = %{controls | jump_off: false}
-    {:noreply, %{state | sim: next_sim, controls: next_controls, demo_elapsed_s: demo_elapsed}}
+    router = ControlRouter.sync_passengers(state.control_router, next_sim.state.passengers)
+    next = %{state | sim: next_sim, demo_elapsed_s: demo_elapsed, control_router: router}
+
+    # 展示脚本可以在船长步行时操作整船，逐拍记录实际输入，不能把离席复位当成脚本输入。
+    case state.demo_mode do
+      :showcase ->
+        {:noreply, sync_legacy(next, controls)}
+
+      :manual ->
+        base =
+          if controls.jump_off,
+            do: %{controls | jump_off: false, captain_mode: :free_world},
+            else: controls
+
+        {:noreply, project(next, router, base)}
+    end
   end
 
   # 优先尝试无锁采样全服 VoxelRegion.Weather ETS；独立演示未起天气进程时平滑回退到可配置风场
@@ -473,57 +488,29 @@ defmodule VoxelRegion.Vehicle.DemoServer do
     action = Map.get(params, "action") || Map.get(params, :action)
 
     case action do
+      a when a in ["claim_station", "release_station", "helm_intent", "set_channel"] ->
+        apply_universal(state, decode_command(a, params))
+
       "select_vehicle" ->
         vid =
           Map.get(params, "vehicle_id") || Map.get(params, :vehicle_id) || "qinglan_airship_v2"
 
         case Grid.by_id(vid) do
           {:ok, %Spec{} = spec} ->
-            sim =
-              Simulator.new(spec,
-                origin: {0.0, state.sim.ground_y_m, 0.0},
-                ground_y_m: state.sim.ground_y_m,
-                ambient_temp_k: state.ambient_temp_k
-              )
-
-            next_mode =
+            mode =
               if fetch_opt(params, "demo_mode", nil) == "manual", do: :manual, else: :showcase
 
-            %{
-              state
-              | sim: sim,
-                controls: %ControlInput{},
-                demo_mode: next_mode,
-                demo_elapsed_s: 0.0
-            }
+            restart_demo(state, spec, mode)
 
           {:error, _} ->
             state
         end
 
       "reset" ->
-        {:ok, spec} = Grid.by_id(state.sim.spec.id)
-
-        sim =
-          Simulator.new(spec,
-            origin: {0.0, state.sim.ground_y_m, 0.0},
-            ground_y_m: state.sim.ground_y_m,
-            ambient_temp_k: state.ambient_temp_k
-          )
-
-        %{state | sim: sim, controls: %ControlInput{}, demo_mode: :manual, demo_elapsed_s: 0.0}
+        restart_demo(state, state.sim.spec, :manual)
 
       "showcase" ->
-        {:ok, spec} = Grid.by_id(state.sim.spec.id)
-
-        sim =
-          Simulator.new(spec,
-            origin: {0.0, state.sim.ground_y_m, 0.0},
-            ground_y_m: state.sim.ground_y_m,
-            ambient_temp_k: state.ambient_temp_k
-          )
-
-        %{state | sim: sim, demo_mode: :showcase, demo_elapsed_s: 0.0}
+        restart_demo(state, state.sim.spec, :showcase)
 
       _ ->
         c = state.controls
@@ -551,7 +538,7 @@ defmodule VoxelRegion.Vehicle.DemoServer do
             burner_lit: fetch_opt(params, "burner_lit", c.burner_lit),
             burner_open: fetch_opt(params, "burner_open", c.burner_open),
             repulsor_q_scale: fetch_opt(params, "repulsor_q_scale", c.repulsor_q_scale),
-            repulsor_radius_m: fetch_opt(params, "repulsor_radius_m", c.repulsor_radius_m),
+            repulsor_radius_m: legacy_radius(params, c.repulsor_radius_m),
             repulsor_damping_on: fetch_opt(params, "repulsor_damping_on", c.repulsor_damping_on),
             port_switch_closed: port_sw,
             starboard_switch_closed: stbd_sw,
@@ -568,8 +555,7 @@ defmodule VoxelRegion.Vehicle.DemoServer do
 
         %{
           state
-          | controls: next_controls,
-            demo_mode:
+          | demo_mode:
               case fetch_opt(params, "demo_mode", nil) do
                 "showcase" -> :showcase
                 "manual" -> :manual
@@ -579,7 +565,124 @@ defmodule VoxelRegion.Vehicle.DemoServer do
             wind_dir_deg: fetch_opt(params, "wind_dir_deg", state.wind_dir_deg) * 1.0,
             wind_gust_mps: fetch_opt(params, "wind_gust_mps", state.wind_gust_mps) * 1.0
         }
+        |> sync_legacy(next_controls)
     end
+  end
+
+  defp restart_demo(state, spec, mode) do
+    sim =
+      Simulator.new(spec,
+        origin: {0.0, state.sim.ground_y_m, 0.0},
+        ground_y_m: state.sim.ground_y_m,
+        ambient_temp_k: state.ambient_temp_k
+      )
+
+    %{
+      state
+      | sim: sim,
+        control_router: ControlRouter.new(spec, sim.state.passengers),
+        controls: sim.state.controls,
+        demo_mode: mode,
+        demo_elapsed_s: 0.0
+    }
+  end
+
+  # 旧面板显式提交半径仍沿用 10 米下限，其他字段的局部更新不修改通用面板的半径。
+  defp legacy_radius(params, current) do
+    if has_opt?(params, "repulsor_radius_m") do
+      case fetch_opt(params, "repulsor_radius_m", current) do
+        r when is_number(r) -> max(10.0, r)
+        _ -> 10.0
+      end
+    else
+      current
+    end
+  end
+
+  defp decode_command(action, params) do
+    actor = fetch_opt(params, "actor_id", nil)
+
+    case action do
+      "claim_station" ->
+        {:claim_station, actor, fetch_opt(params, "station_id", nil)}
+
+      "release_station" ->
+        {:release_station, actor, fetch_opt(params, "station_id", nil)}
+
+      "set_channel" ->
+        {:set_channel, actor, fetch_opt(params, "channel_id", nil),
+         fetch_opt(params, "value", nil)}
+
+      "helm_intent" ->
+        axes =
+          for axis <- [:surge, :yaw, :heave, :cut],
+              key = Atom.to_string(axis),
+              has_opt?(params, key),
+              into: %{},
+              do: {axis, fetch_opt(params, key, nil)}
+
+        {:helm_intent, actor, axes}
+    end
+  end
+
+  defp apply_universal(state, cmd) do
+    case ControlRouter.apply_command(
+           state.control_router,
+           state.sim.spec,
+           state.sim.state.passengers,
+           cmd
+         ) do
+      {:ok, router} ->
+        next = station_transition(%{state | demo_mode: :manual}, cmd)
+        project(next, router, next.controls)
+
+      {:error, reason, router} ->
+        Logger.warning("vehicle_control_rejected " <> Jason.encode!(router.last_event),
+          action: router.last_event.action,
+          reason: reason,
+          vehicle_id: state.sim.spec.id
+        )
+
+        %{state | control_router: router}
+    end
+  end
+
+  # 同一次串行裁决中同步驾驶姿态，下一运动拍只需按正常乘员状态推进。
+  defp station_transition(state, {action, actor, _})
+       when action in [:claim_station, :release_station] do
+    mode = if action == :claim_station, do: :piloting, else: :walking_deck
+
+    next =
+      update_in(state.sim.state.passengers, fn passengers ->
+        Enum.map(passengers, fn
+          %{id: ^actor} = p -> %{p | mode: mode}
+          p -> p
+        end)
+      end)
+
+    if actor == "captain", do: put_in(next.controls.captain_mode, mode), else: next
+  end
+
+  defp station_transition(state, _), do: state
+
+  defp sync_legacy(state, controls) do
+    {:ok, router} =
+      ControlRouter.apply_command(
+        state.control_router,
+        state.sim.spec,
+        state.sim.state.passengers,
+        {:sync_legacy_control, controls}
+      )
+
+    project(state, router, controls)
+  end
+
+  defp project(state, router, base) do
+    %{
+      state
+      | control_router: router,
+        controls: ControlRouter.to_control_input(router, state.sim.spec, base)
+    }
   end
 
   defp has_opt?(map, key), do: Map.has_key?(map, key) or Map.has_key?(map, String.to_atom(key))
@@ -600,6 +703,16 @@ defmodule VoxelRegion.Vehicle.DemoServer do
     for %{id: id, pos: pos} <- mounts, do: %{id: Atom.to_string(id), pos: Tuple.to_list(pos)}
   end
 
+  defp encode_profile(profile) do
+    positioned = fn item -> Map.put(Map.from_struct(item), :pos, Tuple.to_list(item.pos)) end
+
+    %{
+      stations: Enum.map(profile.stations, positioned),
+      channels: Enum.map(profile.channels, positioned),
+      allocations: Enum.map(profile.allocations, &Map.from_struct/1)
+    }
+  end
+
   defp encode_spec(%Spec{} = spec) do
     {{x0, y0, z0}, {x1, y1, z1}} = spec.bounds
     {cx, cy, cz} = spec.center_of_mass
@@ -609,6 +722,7 @@ defmodule VoxelRegion.Vehicle.DemoServer do
 
     %{
       id: spec.id,
+      control_profile: encode_profile(spec.control_profile),
       name: spec.name,
       kind: Atom.to_string(spec.kind),
       powertrain_summary: spec.powertrain_summary,
@@ -666,6 +780,9 @@ defmodule VoxelRegion.Vehicle.DemoServer do
 
     %{
       spec_id: st.spec_id,
+      channel_values: srv.control_router.channel_values,
+      station_locks: srv.control_router.station_locks,
+      last_control_event: srv.control_router.last_event,
       vehicle_kind: Atom.to_string(srv.sim.spec.kind),
       vehicle_name: srv.sim.spec.name,
       powertrain_summary: srv.sim.spec.powertrain_summary,
