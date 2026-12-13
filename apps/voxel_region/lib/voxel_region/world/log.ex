@@ -10,7 +10,7 @@ defmodule VoxelRegion.World.Log do
   alias VoxelRegion.{Liquid, Protection}
   alias MmoContracts.Voxel.{Codec, Payload}
   import VoxelRegion.World.Canonical
-  alias VoxelRegion.World.{Pages, Payloads, Edits, Production}
+  alias VoxelRegion.World.{Pages, Payloads, Edits, Production, Structures}
 
   # ---- 日志
 
@@ -59,26 +59,38 @@ defmodule VoxelRegion.World.Log do
 
   @doc "旧格式整世界检查点的整表元数据（只供 `build_checkpoint/1`：检查点正文是整份世界，整表即完整真值）。"
   def attachment_metadata(state, txn),
-    do: Map.merge(journal(state, txn), %{attachment_owners: state.attachment_owners, prefab_instances: state.instances})
+    do: Map.merge(journal_metadata(state, txn) |> persist_thermal(:checkpoint), %{attachment_owners: state.attachment_owners, prefab_instances: state.instances})
 
   # 附件 ID 分配水位与活动液体集随同一日志持久化；网络槽副本仍只需要全局ID。
   # 运行中结构以显式字段 map 落盘（魔法 v2 切片 4c，决策稿 Q4-7；恢复时 `World.Structures.restore/1` 一次校验）。
   defp journal(state, txn),
+    do: journal_metadata(state, txn) |> persist_thermal(Map.get(state, :logged_structures, %{}))
+
+  defp journal_metadata(state, txn),
     do:
       Map.merge(txn, %{
         attachment_serial: state.attachment_serial,
         material_units_per_micro: state.material_units_per_micro,
         liquid_active: Enum.to_list(state.liquid_active)
       })
-      |> persist_thermal()
 
-  defp persist_thermal(%{thermal: thermal} = journal) when thermal != nil,
-    do: %{journal | thermal: VoxelRegion.World.Structures.persisted_thermal(thermal)}
+  defp persist_thermal(%{thermal: thermal} = journal, :checkpoint),
+    do: %{journal | thermal: Structures.persisted_thermal(thermal)}
 
-  defp persist_thermal(journal), do: journal
+  defp persist_thermal(%{thermal: thermal} = journal, previous),
+    do: %{journal | thermal: Structures.journal_thermal(thermal, previous)}
+
+  defp persist_thermal(journal, _), do: journal
 
   # 事务正文唯一持有；区域索引只由成功提交、重放或压实的同一条目派生。
   def remember_entry(state, full) do
+    # 热提交的 before 已含步进结果，飞行还可能只推进了内存进度。仅在热事务成功后
+    # 记住同一张不可变表的引用供下笔日志比较，仿真和页切点始终只读当前 thermal。
+    state =
+      if Map.has_key?(full, :thermal),
+        do: Map.put(state, :logged_structures, Structures.all(state)),
+        else: state
+
     # 写集只属于刚提交的这一笔。
     state = Map.put(state, :written, MapSet.new())
     state = VoxelRegion.World.Pages.remember(state, full)
@@ -479,7 +491,7 @@ defmodule VoxelRegion.World.Log do
         material_units_per_micro:
           Map.get(txn, :material_units_per_micro, state.material_units_per_micro),
         liquid_active: MapSet.new(Map.get(txn, :liquid_active, Liquid.neighborhood(Map.keys(state.liquid_units)))),
-        thermal: Map.get(txn, :thermal, state.thermal),
+        thermal: if(is_map_key(txn, :thermal), do: Structures.replay_thermal(state.thermal, txn.thermal), else: state.thermal),
         phase_inventory: Map.merge(state.phase_inventory, Map.get(txn, :phase_inventory, %{})),
         material_supplies: Map.merge(state.material_supplies, Map.get(txn, :material_supplies, %{})),
         trade_receipts: VoxelRegion.World.Economy.merge_trade_receipts(state.trade_receipts, Map.get(txn, :trade_receipts, %{})),

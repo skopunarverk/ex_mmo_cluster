@@ -1128,6 +1128,8 @@ defmodule VoxelRegion.Magic.Structure do
   end
 
   # 每个场从拍首起存续 seconds；按各场结束时刻切段，返回 [{段长, 段内活动场的 env 增量之和}]，覆盖整拍。
+  defp pieces([]), do: [{@tick_s, 0}]
+
   defp pieces(fields) do
     bounds =
       fields |> Enum.map(& &1.seconds) |> Enum.concat([@tick_s]) |> Enum.uniq() |> Enum.sort()
@@ -1142,6 +1144,8 @@ defmodule VoxelRegion.Magic.Structure do
   end
 
   # §5.5：Δdebt = D0·P·(1 + κx²)·a_X·k_rel·(E_释放 / 1 kJ)·(1 − d / release_dose_radius_m)²。
+  defp release_debt(_, _, [], _), do: 0
+
   defp release_debt(s, x, doses, %Catalog{runtime: rt} = catalog) do
     unit = disruption_rate(s, x, 1, catalog) * rt.disruption_dose_gain * rt.release_dose_ratio
 
@@ -2014,11 +2018,9 @@ defmodule VoxelRegion.Magic.Structure do
           float()
   def environment(temperature_k, neighbors, embedded, %Catalog{runtime: rt}) do
     neighbor =
-      Enum.sum(
-        Enum.map(neighbors, fn %{leak_w: leak_w, distance_m: d} ->
-          leak_w / @neighbor_power_unit_w * max(0.0, 1 - d / rt.env_neighbor_radius_m)
-        end)
-      )
+      Enum.reduce(neighbors, 0, fn %{leak_w: leak_w, distance_m: d}, sum ->
+        sum + leak_w / @neighbor_power_unit_w * max(0.0, 1 - d / rt.env_neighbor_radius_m)
+      end)
 
     1 +
       rt.env_temperature_gain *
@@ -2091,6 +2093,9 @@ defmodule VoxelRegion.Magic.Structure do
   """
   @spec evaluate_rules(t(), %{contact: boolean()}, non_neg_integer(), Catalog.t()) ::
           {t(), [trigger()]}
+  def evaluate_rules(%__MODULE__{status: :running, rules: []} = s, %{contact: _}, _tick, %Catalog{}),
+    do: {s, []}
+
   def evaluate_rules(%__MODULE__{status: :running} = s, %{contact: contact} = obs, tick, %Catalog{
         runtime: rt
       }) do
@@ -2497,12 +2502,14 @@ defmodule VoxelRegion.Magic.Structure do
 
   defp add_out(a, b), do: Map.merge(a, b, fn _key, x, y -> x + y end)
 
+  @empty_out Map.from_keys(@out_keys, 0)
+
   defp ledger(before, s, inflow, outflow) do
     %{
       stored_before_mj: before,
       stored_after_mj: stored_mj(s),
       in: Map.merge(%{heat_mj: 0, feed_mj: 0, harvest_extract_mj: 0}, inflow),
-      out: Map.merge(Map.new(@out_keys, &{&1, 0}), outflow),
+      out: Map.merge(@empty_out, outflow),
       heat_rounding_mj: 0.0
     }
   end

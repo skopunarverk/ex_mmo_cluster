@@ -331,7 +331,7 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     |> Map.merge(Map.take(target, [:micro, :granularity, :incarnation, :owner, :material]))
   end
 
-  defp spell(c, micro, bytes, opts \\ []) do
+  defp spell(c, micro, bytes, opts) do
     request = request(c, micro, bytes, opts)
     at = Keyword.get(opts, :at, request.client_intent_seq * 1_000_000)
 
@@ -523,6 +523,8 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     s = observe(c.w)
     assert s.structures == %{}
     assert s.thermal.structures == 0 and s.thermal.structure_stored_mj == 0
+    assert %{thermal: %{structures_delta: %{^id => nil}}} = List.last(replay_log(c))
+    assert last_thermal(c).thermal.structures == %{}
 
     # 灯悬在手边空气里：泄漏与释放的热落不进任何格，全部计入灵炁辐射账；发光逐拍计入光账。
     assert Map.get(s.thermal, :structure_leak_heat_mj, 0) == 0 and
@@ -532,6 +534,48 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     assert_accounts_closed(s.thermal)
   end
 
+  test "结构增量在整世界检查点和页切点后都能独立重放，缺基底、错拍与双表示必须拒绝", c do
+    alias VoxelRegion.TestSupport.LegacySave
+    fund(c, 1_000_000, 1_000_000)
+    subscribe(c)
+    {id, _, _} = build(c, @leaf_micro, "lamp", 2_000_000)
+    commit(c)
+    checkpoint = LegacySave.checkpoint(c.w)
+    assert %{structures: %{^id => _}} = checkpoint.thermal
+    refute Map.has_key?(checkpoint.thermal, :structures_delta)
+
+    :ok = World.compact(c.w)
+    commit(c)
+    expected = LegacySave.checkpoint(c.w).thermal
+    raw = List.last(replay_log(c))
+    assert %{structures_delta: %{^id => {:step, 2, _, _, _, _, _, _}}} = raw.thermal
+    refute Map.has_key?(raw.thermal, :structures)
+    [txn] = raw |> OverlayLog.rows() |> OverlayLog.transactions()
+    assert Structures.replay_thermal(checkpoint.thermal, txn.thermal) === expected
+
+    for {base, change} <- [
+          {%{}, txn.thermal},
+          {expected, txn.thermal},
+          {checkpoint.thermal, Map.put(txn.thermal, :structures, %{})}
+        ] do
+      assert_raise RuntimeError, ~r/voxel_structure_delta_invalid/, fn ->
+        Structures.replay_thermal(base, change)
+      end
+    end
+
+    # 先让正式页前缀装入同一条后缀，再以旧检查点替换前缀，独立验证全量日志路径。
+    c = restart(c)
+    assert LegacySave.checkpoint(c.w).thermal.structures === expected.structures
+    assert_accounts_closed(observe(c.w).thermal)
+    :ok = stop_supervised(:world)
+    path = Path.join(c.root, "overlay.log")
+    LegacySave.install(path, checkpoint)
+    :ok = OverlayLog.File.append(path, txn)
+    w = start(c.root, clock: c.clock)
+    assert LegacySave.checkpoint(w).thermal.structures === expected.structures
+    assert_accounts_closed(observe(w).thermal)
+  end
+
   test "W4-4 冷重启：持久化的结构记录与观察逐位相同，从 commit_tick + 1 继续，不补算停机时间", c do
     fund(c, 1_000_000, 1_000_000)
     subscribe(c)
@@ -539,14 +583,7 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     for _ <- 1..10, do: commit(c)
     before = observe(c.w)
 
-    persisted = fn ->
-      Path.join(c.root, "overlay.log")
-      |> OverlayLog.File.replay()
-      |> Enum.filter(&Map.has_key?(&1, :thermal))
-      |> List.last()
-    end
-
-    %{thermal: %{structures: %{^id => stored}, commit_tick: tick}} = persisted.()
+    %{thermal: %{structures: %{^id => stored}, commit_tick: tick}} = last_thermal(c)
     # 落盘的是显式字段 map（Q4-7），拍号与结构的最后一拍一致。
     refute is_struct(stored.structure)
     assert stored.structure.last_tick == tick and tick == before.thermal.commit_tick
@@ -567,7 +604,7 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     assert Map.take(after_restart.thermal, keys) == Map.take(before.thermal, keys)
 
     commit(c)
-    %{thermal: %{structures: %{^id => next}, commit_tick: next_tick}} = persisted.()
+    %{thermal: %{structures: %{^id => next}, commit_tick: next_tick}} = last_thermal(c)
     assert next_tick == tick + 1 and next.structure.last_tick == tick + 1
 
     # 只走了一拍：运转储能恰好少一拍的出账（灯无供能、无热，出账为正），没有按停机时长补算。
@@ -741,11 +778,7 @@ defmodule VoxelRegion.MagicStructureWorldTest do
 
   # 日志里最后一份持久化的结构值（显式字段 map 经 `Structure.from_record/2` 换回）。
   defp persisted(c, id) do
-    %{thermal: %{structures: %{^id => %{structure: record}}}} =
-      Path.join(c.root, "overlay.log")
-      |> OverlayLog.File.replay()
-      |> Enum.filter(&Map.has_key?(&1, :thermal))
-      |> List.last()
+    %{thermal: %{structures: %{^id => %{structure: record}}}} = last_thermal(c)
 
     {:ok, s} = Structure.from_record(record, Catalog.load(@catalog))
     s
@@ -1776,12 +1809,15 @@ defmodule VoxelRegion.MagicStructureWorldTest do
   end
 
   # 日志里最后一份持久化的 `thermal`。
-  defp last_thermal(c),
-    do:
-      Path.join(c.root, "overlay.log")
-      |> OverlayLog.File.replay()
-      |> Enum.filter(&Map.has_key?(&1, :thermal))
-      |> List.last()
+  defp last_thermal(c) do
+    Enum.reduce(replay_log(c), nil, fn
+      %{thermal: thermal} = txn, prev ->
+        %{txn | thermal: Structures.replay_thermal(prev && prev.thermal, thermal)}
+
+      _, prev ->
+        prev
+    end)
+  end
 
   # 火球自默认手边瞄向墙石 (2, 2, 4)：返回 {结构 id, 施放时预测的落点}。预测落点即施放时弹道求交的命中点（z = 4 面外一个
   # 半径）；真实飞行按 50 ms 弦段求交，与预测相差毫米级（W5-1）。施放后飞行不推进，直到 `fly_into_wall/2`。

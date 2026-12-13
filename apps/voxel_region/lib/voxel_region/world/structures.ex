@@ -44,7 +44,7 @@ defmodule VoxelRegion.World.Structures do
 
   ## 持久化（Q4-7）
 
-  条目随每笔带 `thermal` 的事务落盘；写出前 `persisted_thermal/1` 把条目换成显式字段 map（`Structure.to_record/1` 与物理体、
+  带 `thermal` 的日志按 id 写结构增量；页切点和旧检查点用 `persisted_thermal/1` 写完整显式字段 map（`Structure.to_record/1` 与物理体、
   动态字段的普通 map），World 启动恢复后 `restore/1` 一次校验并换回运行值（`Structure.from_record/2`），同时核对
   `last_tick = commit_tick`（每次提交都步进全部结构，所以这是恢复时必须成立的不变量）。待生效的终止释放队列
   `thermal.structure_releases`（下节）是普通 map 的列表，随同一份 `thermal` 落盘；为空时不写这个键，所以没有魔法的世界
@@ -55,7 +55,7 @@ defmodule VoxelRegion.World.Structures do
   设计 §5.5：任何结构终止时，对 3 m 内每个其他结构施加剂量 Δdebt = D0·P·(1 + κx²)·a_X·k_rel·(E/1 kJ)·(1 − d/3 m)²
   （`Structure.step/4` 第 6 步，不计入 `debt_int`）。World 的编排：
 
-  - 每次终止——热拍内（`step_one/9`）、投射物提交点的〈遇〉→〈散〉（`land/5`；`hit_body/5` 触发时先冻结交付，读数丢失时
+  - 每次终止——热拍内（`step_one/10`）、投射物提交点的〈遇〉→〈散〉（`land/5`；`hit_body/5` 触发时先冻结交付，读数丢失时
     停住，都不是终止）、冻结交付的接纳结果（`deliver/3`）、飞行散解（`dissipate/3`，含冷重启恢复时的散解）——产生一条
     释放事件，追加到 World 唯一的待生效队列 `thermal.structure_releases`（本模块拥有；不给每个目标各存一份收件箱）。
   - 下一次结构热拍的第 6 步，按拍首位置（与邻居项、干预场同一快照）对**全部**运行中结构计算剂量，用完清空。连锁因此在
@@ -970,7 +970,7 @@ defmodule VoxelRegion.World.Structures do
   # 持久化（Q4-7）
   # ---------------------------------------------------------------------------
 
-  @doc "写出前的 `thermal`：结构条目换成显式字段 map（`Log` 的事务元数据与分页全局行共用），并剔除临时载荷表。"
+  @doc "检查点和分页全局行的 `thermal`：结构条目换成显式字段 map，并剔除临时载荷表。"
   def persisted_thermal(%{structures: structures} = thermal) do
     thermal
     |> Map.drop([:pending_contact_loads, :mech_dissipation_w])
@@ -981,6 +981,78 @@ defmodule VoxelRegion.World.Structures do
     do: Map.drop(thermal, [:pending_contact_loads, :mech_dissipation_w])
 
   def persisted_thermal(thermal), do: thermal
+
+  @doc """
+  日志只写上次成功提交后有变化的结构。整条替换用于出生及一般变化，nil 用于删除。
+  常规步进用短后像，只有它能精确重建整个新条目时才采用，避免漏掉新字段或可选键删除。
+  """
+  def journal_thermal(%{structures: now} = thermal, previous) do
+    removed = for {id, _} <- previous, not is_map_key(now, id), into: %{}, do: {id, nil}
+
+    delta =
+      Enum.reduce(now, removed, fn {id, entry}, acc ->
+        case Map.get(previous, id) do
+          ^entry -> acc
+          old -> Map.put(acc, id, change(old, entry))
+        end
+      end)
+
+    thermal |> Map.delete(:structures) |> persisted_thermal() |> Map.put(:structures_delta, delta)
+  end
+
+  def journal_thermal(thermal, _previous), do: persisted_thermal(thermal)
+
+  defp change(%{structure: %{last_tick: last}} = old, %{structure: s} = entry)
+       when s.last_tick == last + 1 do
+    step = {:step, s.last_tick, s.e_op_mj, s.e_th_mj, s.pending_leak_mj, s.debt_micro,
+            s.debt_int_micro, entry.wire}
+
+    if apply_step(old, step) === entry, do: step, else: to_record(entry)
+  end
+
+  defp change(_, entry), do: to_record(entry)
+
+  # 写入时用运行值比较，回放时更新显式字段 map，共用同一份后像定义。
+  defp apply_step(entry, {:step, tick, op, th, leak, debt, internal, wire}) do
+    s = %{entry.structure | last_tick: tick, e_op_mj: op, e_th_mj: th, pending_leak_mj: leak,
+          debt_micro: debt, debt_int_micro: internal}
+
+    %{entry | structure: s, wire: wire}
+  end
+
+  @doc "从完整前缀按序叠加结构后像。其余热字段仍整值替换，旧日志和检查点沿用全量语义。"
+  def replay_thermal(_, %{structures: _, structures_delta: _}),
+    do: raise("voxel_structure_delta_invalid reason=ambiguous")
+
+  def replay_thermal(previous, %{structures_delta: delta} = thermal) when is_map(delta) do
+    base = Map.get(previous || %{}, :structures, %{})
+
+    records =
+      Enum.reduce(delta, base, fn
+        {id, nil}, records when is_map_key(records, id) ->
+          Map.delete(records, id)
+
+        {id, %{structure: _, body: _, wire: _} = entry}, records ->
+          Map.put(records, id, entry)
+
+        {id, {:step, tick, _, _, _, _, _, _} = step}, records ->
+          case records do
+            %{^id => %{structure: %{last_tick: last}} = entry} when tick == last + 1 ->
+              Map.put(records, id, apply_step(entry, step))
+
+            _ ->
+              raise "voxel_structure_delta_invalid id=#{inspect(id)} tick=#{inspect(tick)} reason=base"
+          end
+
+        {id, _}, _ ->
+          raise "voxel_structure_delta_invalid id=#{inspect(id)} reason=change"
+      end)
+
+    thermal |> Map.delete(:structures_delta) |> Map.put(:structures, records)
+  end
+
+  def replay_thermal(_, %{structures_delta: _}), do: raise("voxel_structure_delta_invalid reason=shape")
+  def replay_thermal(_, thermal), do: thermal
 
   defp to_record(%{structure: s} = entry), do: %{entry | structure: Structure.to_record(s)}
 
@@ -1021,7 +1093,7 @@ defmodule VoxelRegion.World.Structures do
         "releases=#{length(Map.get(thermal, :structure_releases, []))}"
     )
 
-    %{state | thermal: %{thermal | structures: structures}}
+    Map.put(%{state | thermal: %{thermal | structures: structures}}, :logged_structures, structures)
   end
 
   def restore(%{thermal: %{structure_releases: _}}),
@@ -1377,7 +1449,7 @@ defmodule VoxelRegion.World.Structures do
   §11.3 #6），按 id 升序对每个运行中结构取读数、调用 `Structure.step/4`，对触发的〈散〉调用 `respond/3`，执行沉积请求并
   记账；终止的结构移除、产出终止记录（live 2–6）并把释放事件追加进新的队列（下一热拍生效），其余按 Q4-4 分箱比较决定是否
   发状态增量。`heat` 是本拍内核给各结构节点的净热（J，`World.Thermal` 按调用累计）；`edges` 是本拍连上过导热边的结构
-  及对端种类（`%{id => [:cell | :body]}`，同样按调用累计），用于〈遇〉的首次导热边（`step_one/9`）。
+  及对端种类（`%{id => [:cell | :body]}`，同样按调用累计），用于〈遇〉的首次导热边（`step_one/10`）。
 
   返回 `{state, extra}`，`extra` 是随本次热事务下发的
   `%{structures: 删除或终止记录, structure_states: 完整记录, bursts: 本拍终止的能量爆发}`（没有变化的键省略）。调用方负责把 `thermal.commit_tick` 置为 `tick`。
@@ -1425,6 +1497,7 @@ defmodule VoxelRegion.World.Structures do
         records: %{},
         states: %{},
         bursts: %{},
+        ranked: %{},
         step_us: [],
         rounding: 0.0,
         budget: budget,
@@ -1434,30 +1507,32 @@ defmodule VoxelRegion.World.Structures do
       }
 
       acc =
-        Enum.reduce(ordered, acc, fn {id, entry}, acc ->
-          step_started = System.monotonic_time(:microsecond)
+        with_step_heap(length(ordered), fn ->
+          Enum.reduce(ordered, acc, fn {id, entry}, acc ->
+            step_started = System.monotonic_time(:microsecond)
 
-          imposed = %{
-            fields: Map.get(fields, id, []),
-            release_doses: Map.get(doses, id, []),
-            contact_loads: Map.get(contact_loads, id, %{})
-          }
+            imposed = %{
+              fields: Map.get(fields, id, []),
+              release_doses: Map.get(doses, id, []),
+              contact_loads: Map.get(contact_loads, id, %{})
+            }
 
-          acc =
-            step_one(
-              acc,
-              id,
-              entry,
-              tick,
-              Map.get(heat, id, 0.0),
-              Map.get(edges, id),
-              neighbors,
-              imposed,
-              catalog,
-              now_us
-            )
+            acc =
+              step_one(
+                acc,
+                id,
+                entry,
+                tick,
+                Map.get(heat, id, 0.0),
+                Map.get(edges, id),
+                neighbors,
+                imposed,
+                catalog,
+                now_us
+              )
 
-          %{acc | step_us: [System.monotonic_time(:microsecond) - step_started | acc.step_us]}
+            %{acc | step_us: [System.monotonic_time(:microsecond) - step_started | acc.step_us]}
+          end)
         end)
 
       state =
@@ -1479,6 +1554,27 @@ defmodule VoxelRegion.World.Structures do
         |> Map.new()
 
       {state, extra}
+    end
+  end
+
+  # 按各结构短命值的实测分配量预留本拍工作空间。仅在年轻代余量不足时提前回收，
+  # 避免步进中途复制 World 活值。回收仍计入整拍墙钟，退出时恢复原进程设置。
+  defp with_step_heap(count, run) do
+    {:garbage_collection_info, info} = Process.info(self(), :garbage_collection_info)
+    reserve = count * 4096
+
+    if info[:heap_block_size] - info[:heap_size] - info[:stack_size] < reserve do
+      {:min_heap_size, min_heap} = Process.info(self(), :min_heap_size)
+      Process.flag(:min_heap_size, max(min_heap, reserve * 2))
+
+      try do
+        :erlang.garbage_collect(self(), type: :minor)
+        run.()
+      after
+        Process.flag(:min_heap_size, min_heap)
+      end
+    else
+      run.()
     end
   end
 
@@ -1581,13 +1677,15 @@ defmodule VoxelRegion.World.Structures do
     else
       rate_env = rate_disturbance_env(state, s, body, catalog)
 
+      {nearby, ranked} = neighbors_at(neighbors, id, site.position, catalog, acc.ranked)
+
       inputs = %{
         net_heat_j: heat_j,
         feed_w: 0,
         temperature_k: site.temperature_k,
         cell_heat_capacity_j_per_k: site.cell_c,
         embedded: site.embedded,
-        neighbors: neighbors_of(neighbors, id, site.position, catalog),
+        neighbors: nearby,
         fields: imposed.fields,
         release_doses: imposed.release_doses,
         contact: first_edge,
@@ -1616,7 +1714,7 @@ defmodule VoxelRegion.World.Structures do
            end), [], 0}
         end
 
-      acc = %{acc | budget: budget, fired: acc.fired + fired}
+      acc = %{acc | ranked: ranked, budget: budget, fired: acc.fired + fired}
 
       requests = out.requests ++ Enum.flat_map(responses_out, & &1.requests)
       {state, deposit} = execute(state, site, requests)
@@ -3219,9 +3317,9 @@ defmodule VoxelRegion.World.Structures do
   # 按去向记账（Q4-8，整数 mJ）：净热、发光、灵炁辐射（泄漏与释放的辐射半、活动能、落不进格的热），
   # 沉积进格的泄漏热与终止释放（运转储能热半 + 热份额 + 动能）。
   defp account(state, ledgers, deposit) do
-    sum = fn key -> Enum.sum(for l <- ledgers, do: Map.get(l.out, key, 0)) end
-    heat_in = Enum.sum(for l <- ledgers, do: l.in.heat_mj)
-    rounding = Enum.sum(for l <- ledgers, do: l.heat_rounding_mj)
+    sum = fn key -> Enum.reduce(ledgers, 0, fn l, n -> n + Map.get(l.out, key, 0) end) end
+    heat_in = Enum.reduce(ledgers, 0, fn l, n -> n + l.in.heat_mj end)
+    rounding = Enum.reduce(ledgers, 0, fn l, n -> n + l.heat_rounding_mj end)
 
     radiated =
       sum.(:leak_radiation_mj) + sum.(:release_radiation_mj) + sum.(:vent_radiation_mj) +
@@ -3248,7 +3346,7 @@ defmodule VoxelRegion.World.Structures do
   @doc """
   拍首邻居索引（设计 §5.3 第 1 步“本拍开始时建一次 8 m 空间网格”、§5.3.2）：`ordered` 是本拍步进的 `[{id, 条目}]`。
 
-  返回 `%{sites: %{id => site}, buckets: %{网格桶 => [{id, site}]}}`，`site = %{position, leak_w, bucket}`：位置取拍首，
+  返回 `%{sites: %{id => site}, buckets: %{网格桶 => [{位置, [{id, leak_w}]}]}}`，`site = %{position, leak_w, bucket}`：位置取拍首，
   P_leak 取拍首的运行损耗（已定：实现决策，见决策稿 §11.3 #5），`bucket` 是边长 #{@grid_m} m 的网格桶。`sites` 供干预场按 id 取位置，
   `buckets` 供 `neighbors_of/4` 只看相邻 27 个桶，使每拍邻居查找的工作量与结构数成线性而不是平方。
   """
@@ -3260,7 +3358,13 @@ defmodule VoxelRegion.World.Structures do
         {id, %{position: position, leak_w: leak_w, bucket: bucket(position)}}
       end
 
-    %{sites: sites, buckets: Enum.group_by(sites, fn {_, site} -> site.bucket end)}
+    # 同一位置的发射者共享几何距离，但功率和身份各自参与排序。
+    buckets =
+      sites
+      |> Enum.group_by(fn {_, site} -> site.position end, fn {id, site} -> {id, site.leak_w} end)
+      |> Enum.group_by(fn {position, _} -> bucket(position) end)
+
+    %{sites: sites, buckets: buckets}
   end
 
   defp bucket({x, y, z}), do: {floor(x / @grid_m), floor(y / @grid_m), floor(z / @grid_m)}
@@ -3270,24 +3374,49 @@ defmodule VoxelRegion.World.Structures do
   距离 < 目录 `env_neighbor_radius_m` 的其他结构，按贡献 P_leak·(1 − d/r_N) 降序、并列按 id 升序，取前 `env_neighbor_max`
   个（设计 §5.3.2“只计贡献最大的 16 个邻居，并列按 id”）。排序键含唯一的 id，是全序，所以结果与桶内、桶间的遍历顺序无关。
   """
-  def neighbors_of(%{buckets: buckets}, id, position, %Catalog{runtime: rt}) do
-    {bx, by, bz} = bucket(position)
-    r = rt.env_neighbor_radius_m
+  def neighbors_of(index, id, position, catalog),
+    do: elem(neighbors_at(index, id, position, catalog, %{}), 0)
 
-    for(
-      dx <- -1..1,
-      dy <- -1..1,
-      dz <- -1..1,
-      {other, n} <- Map.get(buckets, {bx + dx, by + dy, bz + dz}, []),
-      other != id,
-      d = distance(position, n.position),
-      d < r,
-      do: {other, %{leak_w: n.leak_w, distance_m: d}}
-    )
-    |> Enum.sort_by(fn {other, n} -> {-n.leak_w * (1 - n.distance_m / r), other} end)
-    |> Enum.take(rt.env_neighbor_max)
-    |> Enum.map(&elem(&1, 1))
+  # 同一拍首 XYZ 共享同一个全序。把自己也放进排序，取前 K+1 后去掉自身，
+  # 即使自己排在 K 之外也能给出原先的前 K。第一次查找仍计入该结构的步进时间。
+  defp neighbors_at(index, id, position, %Catalog{runtime: rt}, cache) do
+    limit = rt.env_neighbor_max
+
+    case cache do
+      %{^position => ranked} ->
+        {select_neighbors(ranked, id, limit), cache}
+
+      _ ->
+        {bx, by, bz} = bucket(position)
+        radius = rt.env_neighbor_radius_m
+
+        ranked =
+          for dx <- -1..1,
+              dy <- -1..1,
+              dz <- -1..1,
+              {at, group} <- Map.get(index.buckets, {bx + dx, by + dy, bz + dz}, []),
+              d = if(at === position, do: 0.0, else: distance(position, at)),
+              d < radius,
+              weight = 1 - d / radius,
+              {other, leak} <- group do
+            {-leak * weight, other, leak, d}
+          end
+          |> Enum.sort()
+          |> Enum.take(limit + 1)
+          |> Enum.map(fn {_, other, leak, d} -> {other, %{leak_w: leak, distance_m: d}} end)
+
+        {select_neighbors(ranked, id, limit), Map.put(cache, position, ranked)}
+    end
   end
+
+  defp select_neighbors(_, _, 0), do: []
+  defp select_neighbors([], _, _), do: []
+
+  defp select_neighbors([{id, _} | rest], id, n),
+    do: select_neighbors(rest, id, n)
+
+  defp select_neighbors([{_, item} | rest], id, n),
+    do: [item | select_neighbors(rest, id, n - 1)]
 
   # ---------------------------------------------------------------------------
   # P2-B：〈分〉碎片生成与〈改〉施法者远程调节
@@ -3761,14 +3890,15 @@ defmodule VoxelRegion.World.Structures do
           dx <- -reach..reach,
           dy <- -reach..reach,
           dz <- -reach..reach,
-          {id, site} <- Map.get(neighbors.buckets, {bx + dx, by + dy, bz + dz}, []),
-          elem(id, 0) <= r.seq,
-          d = distance(r.position, site.position),
+          {at, group} <- Map.get(neighbors.buckets, {bx + dx, by + dy, bz + dz}, []),
+          d = distance(r.position, at),
           d < radius,
+          {id, _} <- group,
+          elem(id, 0) <= r.seq,
           do:
             {id, d,
              casters[id] == r.caster or
-               MmoContracts.Harm.permitted?(r.scope, r.position, site.position)}
+               MmoContracts.Harm.permitted?(r.scope, r.position, at)}
         )
         |> Enum.sort()
 

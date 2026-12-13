@@ -45,7 +45,7 @@ defmodule VoxelRegion.MagicLoadTest do
   - 热活动集：`voxel_thermal_sim hot / candidates`、`voxel_thermal_kernel nodes`（世界格无魔法时为 0，所以即增量）。
   - 热内核：`voxel_thermal_kernel nif_us / kernel_steps / simulated_s`、`voxel_thermal_throttle`。
   - 持久化字节：计量包装 `MeteredLog` 按行统计每笔追加与页切点写入的 payload 字节（与 `OverlayLog.Db` 同一行表示，只多一次求和）；
-    热事务的元数据行另抽样解码，估算 `thermal.structures` 的份额。
+    热事务的元数据行另抽样解码，估算 `thermal.structures_delta` 的份额。
   - 日志字节：World 进程每拍发出的 `voxel_*` 结构化日志行字节数。
   - 积压：`voxel_persist_backlog` 级别变化、`voxel_page_cut`。
 
@@ -862,13 +862,13 @@ defmodule VoxelRegion.MagicLoadTest do
         do: get(k, "kernel_steps") / (get(k, "simulated_s") / 0.05)
       )
 
-  # 热事务元数据行抽样解码：`thermal.structures`（显式字段 map）单独压缩后的字节，估算其在每拍持久化里的份额。
+  # 热事务元数据行抽样解码：结构增量（含删除）单独压缩后的字节，估算其在每拍持久化里的份额。
   defp structures_share(ticks) do
     samples =
       for t <- Enum.take_every(ticks, 20), a <- t.appends, a.thermal and a.meta != nil do
         meta = OverlayLog.term(a.meta)
-        structures = get_in(meta, [:thermal, :structures]) || %{}
-        bare = put_in(meta, [:thermal, :structures], %{})
+        structures = Map.get(meta.thermal, :structures_delta, %{})
+        bare = put_in(meta, [:thermal, :structures_delta], %{})
 
         %{
           meta_bytes: byte_size(a.meta),

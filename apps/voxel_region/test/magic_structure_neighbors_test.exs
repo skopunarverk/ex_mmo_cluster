@@ -233,6 +233,24 @@ defmodule VoxelRegion.MagicStructureNeighborsTest do
     assert assert_equivalent(Enum.sort(dense), c.catalog).truncated > 60
   end
 
+  test "多个结构重合时每个不同位置只求一次距离，前 K 名中排除自身后仍取足 K 个", c do
+    ordered =
+      for n <- 1..36 do
+        at = if n <= 18, do: {0.0, 0.0, 0.0}, else: {1.0, 0.0, 0.0}
+        entry(c, n, at)
+      end
+
+    assert assert_equivalent(ordered, c.catalog).truncated == 36
+    index = Structures.neighbor_index(ordered, c.catalog)
+
+    calls =
+      count_distance_calls(fn ->
+        Structures.neighbors_of(index, {1001, 0}, {0.0, 0.0, 0.0}, c.catalog)
+      end)
+
+    assert calls == 1
+  end
+
   test "规模：密度不变时每拍查找的比较次数与总工作量与结构数成线性；同一计量下改前的全表扫描按平方增长", c do
     [{256, small}, {1024, large}] =
       for n <- [256, 1024] do
