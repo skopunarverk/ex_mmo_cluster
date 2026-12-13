@@ -1,0 +1,135 @@
+defmodule VoxelRegion.MagicCouplingProgramTest do
+  @moduledoc """
+  T0 隔离装配。用发布目录对比派生目录，手写一组 IR 字节核对正负号和 SI 单位。
+  真实解码、报价与建构，不启动 World，不接入线上目录或扣玩家余额。
+  """
+  use ExUnit.Case, async: true
+
+  @moduletag :t0
+  alias VoxelRegion.Magic.{Catalog, CouplingProgram, Program, Structure}
+
+  setup_all do
+    %{published: Catalog.load(Catalog.published_path()), catalog: CouplingProgram.catalog()}
+  end
+
+  test "隔离目录只增两项，旧预设与保留位不动，生产解码器拒绝两种新指令", %{published: published, catalog: c} do
+    assert c.version == 6
+    refute c.digest == published.digest
+    assert Map.drop(c.symbols, [65, 66]) == published.symbols
+    assert %{c | symbols: published.symbols, digest: published.digest} == published
+    assert c.reserved[26] == "cpl.mass"
+
+    for {params, index} <- [{[q_j_kg: 4], 65}, {[b_per_s: 9], 66}] do
+      assert {:ok, bytes} = CouplingProgram.compile(c, [radius_m: 2] ++ params)
+      assert {:ok, %{groups: [%{quality: [%{index: ^index}]}]}} = Program.decode_ir(bytes, c)
+      assert {:error, {:unknown_index, _, ^index}} = Program.diagnose_ir(bytes, published)
+      assert {:error, _} = CouplingProgram.build(published, bytes, {1, 0})
+      assert {:error, _} = CouplingProgram.compile(published, [radius_m: 2] ++ params)
+    end
+  end
+
+  test "负千分之一与独立阻尼共用作用半径，手写字节可直接建构", %{catalog: c} do
+    # 表面锚，无惯性质量的 250 mm 球，作用半径 200.25 m。
+    # q 的偏置整数部为 −1 + 32768，千分部为 999。储能 1000 × 10² J。
+    golden =
+      <<2, 1, 1, 8::16, 255, 0, 1, 2::16, 0, 250::16, 0::48, 2, 65::16, 20_025::16, 32_767::16,
+        999::16, 66::16, 20_025::16, 925::16, 1, 27::16, 2::4, 1000::12, 0, 0>>
+
+    assert {:ok, ^golden} =
+             CouplingProgram.compile(c, q_j_kg: -0.001, b_per_s: 9.25, radius_m: 200.25)
+
+    assert {:ok, %{unit: unit, drive: %Structure{} = drive, quote: quote}} =
+             CouplingProgram.build(c, golden, {7, 1})
+
+    assert unit == %{q_j_kg: -0.001, b_per_s: 9.25, radius_m: 200.25}
+    assert drive.id == {7, 1}
+    assert drive.status == :running and drive.last_tick == 0
+    assert drive.e_op_mj == 100_000_000
+    assert drive.e_cap_mj == 1_047_197_551
+    assert_in_delta drive.phi_cap_w, 50_000 * :math.pi(), 1.0e-8
+    assert quote.rejects == []
+    assert quote.physical_mj == drive.e_op_mj
+    assert quote.total_mj > quote.physical_mj
+    assert quote.total_mj <= c.caster.capacity_j * 1000
+    assert drive.e_op_mj >= quote.first_tick_min_mj
+  end
+
+  test "独立吸斥、纯阻尼和全关对照按相同 SI 单位还原", %{catalog: c} do
+    for {q, b} <- [{0, 0}, {0, 100}, {0.001, 0}, {-27.251, 0}, {3200.125, 0.01}] do
+      assert {:ok, bytes} =
+               CouplingProgram.compile(c,
+                 q_j_kg: q,
+                 b_per_s: b,
+                 radius_m: 655.35,
+                 energy_j: 500_000,
+                 size_mm: 200
+               )
+
+      assert {:ok, %{unit: unit, drive: drive}} = CouplingProgram.build(c, bytes, {3, 0})
+      assert unit == %{q_j_kg: q, b_per_s: b, radius_m: 655.35}
+      assert drive.e_op_mj == 500_000_000
+    end
+  end
+
+  test "拒绝不可表示的值、错误选项和超出首拍或施法者预算的组合", %{catalog: c} do
+    for opts <- [
+          [],
+          [radius_m: 0],
+          [radius_m: 655.36],
+          [radius_m: 0.001],
+          [radius_m: 2, b_per_s: -1],
+          [radius_m: 2, b_per_s: 100.01],
+          [radius_m: 2, q_j_kg: -32769],
+          [radius_m: 2, q_j_kg: 1.0001],
+          [radius_m: 2, energy_j: 10_001],
+          [radius_m: 2, size_mm: 65_786],
+          [radius_m: 2, q: 3]
+        ] do
+      assert {:error, _} = CouplingProgram.compile(c, opts)
+    end
+
+    assert {:error, {:quote_rejected, [%{check: :capacity}]}} =
+             CouplingProgram.compile(c, radius_m: 2, q_j_kg: 1, size_mm: 50)
+
+    assert {:error, {:quote_rejected, [%{check: :first_tick}]}} =
+             CouplingProgram.compile(c, radius_m: 2, q_j_kg: 1, energy_j: 1)
+
+    assert {:error, {:caster_limit, :energy}} =
+             CouplingProgram.compile(c, radius_m: 2, q_j_kg: 1, size_mm: 500, energy_j: 5_000_000)
+  end
+
+  test "外来字节仍受试验边界与报价约束", %{catalog: c} do
+    assert {:ok, bytes} = CouplingProgram.compile(c, q_j_kg: 4, b_per_s: 2, radius_m: 2)
+    <<prefix::binary-size(28), 66::16, 200::16, tail::binary>> = bytes
+    wrong_radius = <<prefix::binary, 66::16, 300::16, tail::binary>>
+    assert {:ok, _} = Program.decode_ir(wrong_radius, c)
+    assert {:error, :radius_mismatch} = CouplingProgram.build(c, wrong_radius, {0, 0})
+
+    <<header::binary-size(11), 250::16, rest::binary>> = bytes
+    too_small = <<header::binary, 50::16, rest::binary>>
+
+    assert {:error, {:quote_rejected, [%{check: :capacity}]}} =
+             CouplingProgram.build(c, too_small, {0, 0})
+
+    assert {:error, :invalid_program} = CouplingProgram.build(c, bytes <> <<0>>, {0, 0})
+    lamp = Enum.find(c.presets, &(&1.id == "lamp"))
+    assert {:error, :unsupported_program} = CouplingProgram.build(c, lamp.program, {1, 0})
+  end
+
+  test "目录本身阻止非法槽值和手持锚，直接提交 IR 也不能绕过", %{catalog: c} do
+    assert {:ok, bytes} = CouplingProgram.compile(c, radius_m: 2, q_j_kg: 1, b_per_s: 9)
+    <<2, 1, 1, 8::16, 0xFF, group::binary>> = bytes
+    hand = <<2, 1, 1, 7::16, group::binary>>
+    assert {:error, {:signature, _}} = Program.diagnose_ir(hand, c)
+
+    for {offset, value, slot} <- [
+          {22, 0, "radius_cm_raw"},
+          {26, 1000, "q_milli_raw"},
+          {32, 10_001, "b_centi_raw"}
+        ] do
+      <<head::binary-size(^offset), _::16, tail::binary>> = bytes
+      invalid = <<head::binary, value::16, tail::binary>>
+      assert {:error, {:out_of_range, ^offset, ^slot, ^value}} = Program.diagnose_ir(invalid, c)
+    end
+  end
+end
