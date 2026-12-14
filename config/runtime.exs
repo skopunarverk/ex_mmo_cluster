@@ -165,6 +165,7 @@ if config_path = System.get_env("VOXIM_M1_CONFIG") do
       scene_id: 1,
       scene_epoch: 1,
       world_ref: {VoxelRegion.World, node()},
+      party_source: WorldServer.Party.source(),
       weather_ref:
         if(System.get_env("VOXIM_WEATHER_CLIMATE_PATH"), do: {VoxelRegion.Weather, node()}),
       config_path: config_path

@@ -9,6 +9,10 @@ defmodule SceneServer.Movement.CastActionTest do
     def reliable(pid, _, _, event), do: send(pid, {:wire, event})
   end
 
+  defmodule PartySource do
+    def party_id(ref, 10), do: {:ok, Agent.get(ref, & &1)}
+  end
+
   # Test-only：直接驱动 owner 回调和消息顺序；World 支付另由真实 World 测试证明。
   # World 前摇计划里的各步 {调整, 注能} 秒（取灯的报价样本 `quote-v2-samples.json` lamp，四舍五入到 0.1 ms）。
   @steps [
@@ -80,6 +84,24 @@ defmodule SceneServer.Movement.CastActionTest do
 
     assert {:reply, {:error, :invalid_state}, _} =
              Player.handle_call(req, c.from, %{s | ready: false})
+  end
+
+  test "起手只取权威队籍，出手前退队显式清除旧队号", c do
+    party = start_supervised!({Agent, fn -> 7 end})
+    state = Map.put(c.state, :party_source, {PartySource, party})
+    {:noreply, s} = Player.handle_call({:spell, c.id, c.request, %{party_id: 99}}, c.from, state)
+    assert_receive {:player_spell_request, _, _, {:prepare_cast, key, %{party_id: 7}, _, _}}
+
+    {:noreply, s} =
+      Player.handle_info(
+        {:cast_prepared, key,
+         %{windup_s: 10.0, checkpoint_s: nil, steps: @steps, basic_attack: false}},
+        s
+      )
+
+    Agent.update(party, fn _ -> nil end)
+    {:noreply, _} = Player.handle_info({:release_cast, key}, s)
+    assert_receive {:authorize_cast, ^key, %{party_id: nil}, _}
   end
 
   test "准备立即互斥工具；取消先于授权时旧到期消息不能释放", c do
@@ -309,12 +331,10 @@ defmodule SceneServer.Movement.CastActionTest do
 
     refute_receive {{:npc_cast, 3}, _}, 0
 
-    assert_raise FunctionClauseError, fn ->
-      Player.cast_spell(self(), c.id, c.request, %{}, reply_to)
-    end
-
-    assert_raise FunctionClauseError, fn ->
-      Player.cast_spell(self(), c.id, c.request, %{caster_recipient: recipient}, :nowhere)
+    for {ingress, reply} <- [{%{}, reply_to}, {%{caster_recipient: recipient}, :nowhere}] do
+      assert_raise FunctionClauseError, fn ->
+        Player.cast_spell(self(), c.id, c.request, ingress, reply)
+      end
     end
   end
 

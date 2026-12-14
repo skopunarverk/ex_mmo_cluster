@@ -518,7 +518,7 @@ defmodule SceneServer.Movement.Player do
       ) do
     if state.body.status == :dead,
       do: {:reply, {:error, :dead}, state},
-      else: {:reply, {:ok, supply_context(state)}, state}
+      else: {:reply, supply_context(state), state}
   end
 
   def handle_call({VoxelRegion.World.Supply, _}, _, state),
@@ -1087,11 +1087,8 @@ defmodule SceneServer.Movement.Player do
         {:cast_checkpoint, key},
         %{action: %{key: key, phase: :windup} = action} = state
       ) do
-    if state.body.status == :dead or state.failure != nil or state.transfer != nil do
-      {:noreply, cancel_cast(state, :cast_cancelled)}
-    else
-      actor = actor_context(state)
-
+    with true <- state.body.status != :dead and state.failure == nil and state.transfer == nil,
+         {:ok, actor} <- spell_context(state) do
       character_event(state, state, :cast_checkpoint, %{
         client_intent_seq: action.request.client_intent_seq,
         checkpoint_s: action.checkpoint_s,
@@ -1100,6 +1097,9 @@ defmodule SceneServer.Movement.Player do
 
       send(state.authority_ref, {:check_cast, key, actor, action.request})
       {:noreply, %{state | action: %{action | phase: :checking, timer: nil}}}
+    else
+      false -> {:noreply, cancel_cast(state, :cast_cancelled)}
+      {:error, reason} -> {:noreply, cancel_cast(state, reason)}
     end
   end
 
@@ -1338,11 +1338,8 @@ defmodule SceneServer.Movement.Player do
   def handle_info({:cast_failed, _}, state), do: {:noreply, state}
 
   def handle_info({:release_cast, key}, %{action: %{key: key, phase: :windup} = action} = state) do
-    if state.body.status == :dead or state.failure != nil or state.transfer != nil do
-      {:noreply, cancel_cast(state, :cast_cancelled)}
-    else
-      actor = actor_context(state)
-
+    with true <- state.body.status != :dead and state.failure == nil and state.transfer == nil,
+         {:ok, actor} <- spell_context(state) do
       character_event(state, state, :cast_authorized, %{
         client_intent_seq: action.request.client_intent_seq,
         position: Tuple.to_list(actor.position),
@@ -1352,6 +1349,9 @@ defmodule SceneServer.Movement.Player do
 
       send(state.authority_ref, {:authorize_cast, key, actor, action.request})
       {:noreply, clear_cast(state)}
+    else
+      false -> {:noreply, cancel_cast(state, :cast_cancelled)}
+      {:error, reason} -> {:noreply, cancel_cast(state, reason)}
     end
   end
 
@@ -2369,7 +2369,26 @@ defmodule SceneServer.Movement.Player do
   @doc "canonical Y-up 角色中心到工具／观察眼点；所有调用共用同一偏移。"
   def eye_position({x, y, z}), do: {x, y + 0.6, z}
 
+  # 只在施法和续能时取队籍。离队显式回填 nil，覆盖前摇快照中的旧队号。
   defp supply_context(state) do
+    case state[:party_source] do
+      {source, server} ->
+        with {:ok, party_id} <- source.party_id(server, state.id) do
+          {:ok, Map.put(pose_context(state), :party_id, party_id)}
+        end
+
+      nil ->
+        {:ok, Map.put(pose_context(state), :party_id, nil)}
+    end
+  end
+
+  defp spell_context(state, ingress \\ %{}) do
+    with {:ok, pose} <- supply_context(state) do
+      {:ok, Map.merge(ingress, actor_context(state, pose))}
+    end
+  end
+
+  defp pose_context(state) do
     {x, y, z} = state.state.position
 
     %{
@@ -2380,12 +2399,11 @@ defmodule SceneServer.Movement.Player do
       life_generation: state.life_generation,
       combat_scope: Map.get(state.config, :combat_scope)
     }
-    |> Map.merge(Map.take(state, [:party_id]))
   end
 
-  defp actor_context(state) do
-    pose = supply_context(state)
+  defp actor_context(state), do: actor_context(state, pose_context(state))
 
+  defp actor_context(state, pose) do
     Map.merge(pose, %{
       player: self(),
       gate: state.gate,
@@ -2562,43 +2580,50 @@ defmodule SceneServer.Movement.Player do
 
     case {request.action, state.action} do
       {0, _} ->
-        {state, reply_to} = track_spell(state, ref, from, nil)
+        with {:ok, actor} <- spell_context(state, ingress) do
+          {state, reply_to} = track_spell(state, ref, from, nil)
 
-        send(
-          state.authority_ref,
-          {:player_spell_request, ref, reply_to,
-           {:quote_cast, Map.merge(actor_context(state), ingress), request, reply_to}}
-        )
+          send(
+            state.authority_ref,
+            {:player_spell_request, ref, reply_to,
+             {:quote_cast, actor, request, reply_to}}
+          )
 
-        {:noreply, state}
+          {:noreply, state}
+        else
+          {:error, _} = error -> {:reply, error, state}
+        end
 
       # 死亡统一拒绝为 dead（与 tool_context 同一原因），不再混作 cast_too_soon。
       {1, _} when state.body.status == :dead ->
         {:reply, {:error, :dead}, state}
 
       {1, nil} when request.client_intent_seq > state.action_seq ->
-        actor = Map.merge(actor_context(state), ingress)
-        {state, reply_to} = track_spell(state, ref, from, key)
+        with {:ok, actor} <- spell_context(state, ingress) do
+          {state, reply_to} = track_spell(state, ref, from, key)
 
-        send(
-          state.authority_ref,
-          {:player_spell_request, ref, reply_to, {:prepare_cast, key, actor, request, reply_to}}
-        )
+          send(
+            state.authority_ref,
+            {:player_spell_request, ref, reply_to, {:prepare_cast, key, actor, request, reply_to}}
+          )
 
-        next = %{
-          state
-          | action: %{
-              key: key,
-              kind: :spell,
-              request: request,
-              phase: :preparing,
-              timer: nil,
-              origin: state.state.position
-            },
-            action_seq: request.client_intent_seq
-        }
+          next = %{
+            state
+            | action: %{
+                key: key,
+                kind: :spell,
+                request: request,
+                phase: :preparing,
+                timer: nil,
+                origin: state.state.position
+              },
+              action_seq: request.client_intent_seq
+          }
 
-        {:noreply, publish_movement_scale(next, next.body)}
+          {:noreply, publish_movement_scale(next, next.body)}
+        else
+          {:error, _} = error -> {:reply, error, state}
+        end
 
       {1, _} ->
         {:reply, {:error, :cast_too_soon}, state}

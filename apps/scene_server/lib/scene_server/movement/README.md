@@ -5,6 +5,12 @@
 [研究稿](../../../../../docs/10-active/movement-sync/2026-11-04-momentum-contact-research.md)只保留证据与候选方案。
 本导航不表示动量、接触损伤或新运动事件已接入；下述既有运行状态与未完成项继续有效。
 
+施法与持续供能的队籍由部署根注入 `party_source`（模块与服务引用）。Scene 在加入和跨区预建时传给 Player，
+由 Player 在报价、起手、检查、授权和热拍供能时调用 `party_id(server, cid)`。成功返回 `{:ok, id | nil}`，
+未入队的 `nil` 会覆盖旧快照。队伍服务失败返回 `{:error, :party_unavailable}`，拒绝本次操作或撤销前摇；
+无队伍服务的独立测试场景不授予同队资格。World 按落成队籍与供能者当前队籍判定一级密钥，见
+[P2 决策 §8](../../../../../docs/10-active/magic/2026-12-06-magic-p2-ports-and-rules-decision.md)。
+
 Player接纳移交后只保留已导入的碰撞／输入／有序队列，删除一次性的`import`与`tail`原件。
 Player仍为temporary，DynamicSupervisor不会保留其重启参数；该监督者空闲1000ms后休眠，
 回收交接时的垃圾二进制引用，活跃Player自身不增加休眠或强制GC。WorldServer.Session同样采用空闲休眠。

@@ -94,6 +94,21 @@ defmodule WorldServer.Party do
     :exit, {:noproc, _} -> :none
   end
 
+  @doc "由部署根注入 Scene；peer 使用 World 所在节点的注册名，Party 重启无需刷新 PID。"
+  def source, do: {__MODULE__, {__MODULE__, node()}}
+
+  @doc "只读角色当前队号。未入队返回空值，服务不可用独立报错，避免玩家进程长时间等待。"
+  @spec party_id(GenServer.server(), integer()) ::
+          {:ok, integer() | nil} | {:error, :party_unavailable}
+  def party_id(server, cid) do
+    # 读取只查索引，等待预算为三个 60 Hz 移动步，短于供能拍截止时间。
+    GenServer.call(server, {:party_id, cid}, 50)
+  catch
+    :exit, reason ->
+      Logger.warning("world_party_lookup_failed cid=#{cid} reason=#{inspect(reason)}")
+      {:error, :party_unavailable}
+  end
+
   @doc "按 `slug` 查询队伍快照。"
   @spec party_by_slug(GenServer.server(), String.t()) :: {:ok, map()} | :none
   def party_by_slug(server \\ __MODULE__, slug) do
@@ -261,6 +276,9 @@ defmodule WorldServer.Party do
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
+
+  def handle_call({:party_id, cid}, _from, state),
+    do: {:reply, {:ok, Map.get(state.member_party, cid)}, state}
 
   def handle_call({:party_of, cid}, _from, state) do
     case Map.get(state.member_party, cid) do

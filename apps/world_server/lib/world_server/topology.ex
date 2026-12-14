@@ -89,6 +89,7 @@ defmodule WorldServer.Topology do
            scene_epoch: 1,
            world_ref: world_ref,
            world_api: world_api,
+           party_source: WorldServer.Party.source(),
            weather_ref: weather_ref,
            timeline_origin_us: origin_us,
            config_path: scene["config"]},
@@ -207,6 +208,7 @@ defmodule WorldServer.Topology do
             scene_epoch: 1,
             world_ref: replica,
             world_api: Replica,
+            party_source: WorldServer.Party.source(),
             weather_ref: weather_ref,
             timeline_origin_us: origin_us,
             config_path: scene["config"]
