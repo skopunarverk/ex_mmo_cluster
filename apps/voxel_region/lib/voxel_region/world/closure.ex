@@ -31,6 +31,7 @@ defmodule VoxelRegion.World.Closure do
       {:gm, 4},
       {:gm, 5},
       {:parcel_export, 2},
+      {:release_frozen_region, 4},
       {:parcel_install, 5},
       {:parcel_install, 6},
       {:beacon_install, 3},
@@ -91,6 +92,9 @@ defmodule VoxelRegion.World.Closure do
       {:source, 0},
       {:author_regions, 2},
       {:claim_guild_region, 5},
+      {:freeze_protection_regions, 3},
+      {:unfreeze_protection_region, 2},
+      {:inspect_frozen_box, 3},
       {:magic_range, 0},
       {:magic_digest, 0},
       {:validate_spell_program, 3},
@@ -319,6 +323,11 @@ defmodule VoxelRegion.World.Closure do
   end
 
   defp seeds(_state, {:parcel_export, box}), do: box_macros(box)
+
+  defp seeds(_state, {:release_frozen_region, _region_id, box, _opts}) when is_tuple(box),
+    do: box_macros(box)
+
+  defp seeds(_state, {:release_frozen_region, _region_id, _box, _opts}), do: :none
 
   defp seeds(_state, {:parcel_install, _key, %{box: {lo, hi}}, delta, _definitions}),
     do: box_macros({shift(lo, delta), shift(hi, delta)})

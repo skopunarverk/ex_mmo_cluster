@@ -180,6 +180,26 @@ defmodule DataService.Sovereignty do
     %{zones: zones, cells: cells}
   end
 
+  @doc "查询指定世界与分区占用的全部 32 m 行政格，返回闭区间宏格矩形列表 `[{{x0, z0}, {x1, z1}}]`（供 Sov-5 冻结区域匹配）。"
+  @spec zone_boxes(String.t(), pos_integer()) :: [{{integer(), integer()}, {integer(), integer()}}]
+  def zone_boxes(world_id, zone_id) when is_binary(world_id) and is_integer(zone_id) and zone_id > 0 do
+    size = Contract.cell_size_m()
+
+    Ecto.Adapters.SQL.query!(
+      Repo,
+      """
+      SELECT zx, zz
+      FROM sovereignty_zone_cells
+      WHERE world_id = $1 AND zone_id = $2
+      ORDER BY zx ASC, zz ASC
+      """,
+      [world_id, zone_id]
+    ).rows
+    |> Enum.map(fn [zx, zz] ->
+      {{zx * size, zz * size}, {zx * size + size - 1, zz * size + size - 1}}
+    end)
+  end
+
   defp fetch_zone(world_id, zone_id) do
     case Ecto.Adapters.SQL.query!(
            Repo,

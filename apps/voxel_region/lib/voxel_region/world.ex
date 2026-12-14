@@ -400,6 +400,37 @@ defmodule VoxelRegion.World do
     )
   end
 
+  @doc """
+  全局系统维护（Sov-5）：将命中指定矩形集合或区域 ID 的活跃玩家/公会保护区切入 `:frozen_grace` 冻结宽限期；
+  系统保留区（`:reserved`）与中立公共行会飞地（`{:order, _}`）永不冻结。
+  """
+  def freeze_protection_regions(server, targets, opts \\ []) when is_list(targets) do
+    VoxelRegion.World.PageLoad.call(
+      server,
+      {:freeze_protection_regions, targets, opts},
+      300_000
+    )
+  end
+
+  @doc "全局系统维护（Sov-5）：将 `:frozen_grace` 保护区解冻恢复为 `:active`（新主权方续租 / 补缴欠费）。"
+  def unfreeze_protection_region(server, region_id) do
+    VoxelRegion.World.PageLoad.call(server, {:unfreeze_protection_region, region_id}, 300_000)
+  end
+
+  @doc "全局系统只读查询（Sov-5）：计算处于 `:frozen_grace` 的保护区紧凑 3D 导出盒（供 `parcel_export/2` 打包 VXPL）。"
+  def inspect_frozen_box(server, region_id, opts \\ []) do
+    VoxelRegion.World.PageLoad.call(server, {:inspect_frozen_box, region_id, opts}, 300_000)
+  end
+
+  @doc "全局系统维护（Sov-5）：在 VXPL 安全入库后将冻结地块恢复自然基线并释放保护区占用。"
+  def release_frozen_region(server, region_id, box, opts \\ []) do
+    VoxelRegion.World.PageLoad.call(
+      server,
+      {:release_frozen_region, region_id, box, opts},
+      300_000
+    )
+  end
+
   defp valid_author_regions?(regions) when is_list(regions) and regions != [] do
     Enum.all?(regions, fn
       %{holder: holder, min: {min_x, min_z}, max: {max_x, max_z}} = r
@@ -1461,6 +1492,9 @@ defmodule VoxelRegion.World do
     :beacon_install,
     :author_regions,
     :claim_guild_region,
+    :freeze_protection_regions,
+    :unfreeze_protection_region,
+    :release_frozen_region,
     :liquid_experiment,
     :thermal_experiment,
     :publish_properties,
@@ -2088,6 +2122,22 @@ defmodule VoxelRegion.World do
 
   defp call({:claim_guild_region, actor, min_xz, max_xz, opts}, _, state) do
     Claims.claim_guild_region(state, state, actor, min_xz, max_xz, opts)
+  end
+
+  defp call({:freeze_protection_regions, targets, opts}, _, state) do
+    Claims.freeze_regions(state, state, targets, opts)
+  end
+
+  defp call({:unfreeze_protection_region, region_id}, _, state) do
+    Claims.unfreeze_region(state, state, region_id)
+  end
+
+  defp call({:inspect_frozen_box, region_id, opts}, _, state) do
+    Claims.inspect_frozen_box(state, region_id, opts)
+  end
+
+  defp call({:release_frozen_region, region_id, box, opts}, _, state) do
+    Claims.release_frozen_region(state, region_id, box, opts)
   end
 
   defp call(:magic_range, _, state),

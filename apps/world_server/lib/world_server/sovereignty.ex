@@ -100,6 +100,14 @@ defmodule WorldServer.Sovereignty do
     Contract.evaluate_claim(zones, actor, {min_xz, max_xz}, holder_kind)
   end
 
+  @doc "查询指定分区占用的全部 32 m 行政格宏格矩形列表（供 Sov-5 主权失效冻结区内保护地块）。"
+  @spec zone_boxes(GenServer.server(), String.t(), pos_integer()) :: [
+          {{integer(), integer()}, {integer(), integer()}}
+        ]
+  def zone_boxes(_server \\ __MODULE__, world_id, zone_id) do
+    Store.zone_boxes(world_id, zone_id)
+  end
+
   @impl true
   def init(opts) do
     zones_table = :ets.new(:sovereignty_zones_cache, [:set, :protected, read_concurrency: true])

@@ -100,6 +100,10 @@ defmodule VoxelRegion.Access do
 
     # 运维 / 作者 / 维护写世界
     author_regions: :world_authoring,
+    freeze_protection_regions: :world_authoring,
+    unfreeze_protection_region: :world_authoring,
+    inspect_frozen_box: :read,
+    release_frozen_region: :world_authoring,
     publish_properties: :world_authoring,
     publish_parameters: :world_authoring,
     publish_prefabs: :world_authoring,

@@ -99,6 +99,13 @@ defmodule MmoContracts.StateRegistry do
       app: :data_service,
       spec: "国家主权与公会结构 Sov-4",
       note: "零安实体主权核心（sovereignty_hubs：锚点、燃料、易伤窗口与状态机截止时间）PostgreSQL 真值"
+    },
+    %{
+      holder: DataService.PlotVaults,
+      state_class: :durable_authoritative,
+      app: :data_service,
+      spec: "国家主权与公会结构 Sov-5",
+      note: "主权变更冻结宽限记录（plot_grace_records）与 VXPL 地块安全寄存库（plot_vaults）PostgreSQL 真值"
     }
   ]
 

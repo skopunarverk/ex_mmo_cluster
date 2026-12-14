@@ -11,9 +11,10 @@ defmodule VoxelRegion.World.Claims do
   require Logger
   alias VoxelRegion.Damage
   alias VoxelRegion.Protection
+  alias VoxelRegion.RefinedSlots
   alias VoxelRegion.World.Thermal
   import VoxelRegion.World.Canonical
-  alias VoxelRegion.World.{Observation, Log, Liquids}
+  alias VoxelRegion.World.{Edits, Liquids, Log, Observation, Prefabs}
 
   # ---- 受保护区域：意图许可的受影响格、玩家认领适配、提交
 
@@ -231,6 +232,280 @@ defmodule VoxelRegion.World.Claims do
 
       {:error, reason} ->
         {:reply, {:error, reason}, before}
+    end
+  end
+
+  # ---- Sov-5：冻结宽限期、续租解冻、安全撤离盒计算与清理释放
+
+  @doc """
+  批量将命中指定矩形集合（如失守行政分区的 32 m 格列表）或指定区域 ID 的活跃玩家/公会保护区
+  切入 `:frozen_grace` 冻结宽限期。
+
+  铁律：系统保留区（`:reserved`）与中立公共行会飞地（`{:order, _}`）永不受主权易手冻结影响。
+  """
+  def freeze_regions(before, state, targets, opts \\ []) when is_list(targets) do
+    grace_expires_at = Keyword.get(opts, :grace_expires_at)
+    reason = Keyword.get(opts, :reason, :sovereignty_lost)
+
+    matched =
+      for {id, region} <- state.protection.regions,
+          freezable_holder?(region.holder),
+          Map.get(region, :lifecycle, :active) != :frozen_grace,
+          region_matches_targets?(id, region, targets) do
+        updated =
+          region
+          |> Map.put(:lifecycle, :frozen_grace)
+          |> Map.put(:grace_expires_at, grace_expires_at)
+          |> Map.put(:freeze_reason, reason)
+
+        {id, updated}
+      end
+
+    case matched do
+      [] ->
+        {:reply, {:ok, %{seq: state.seq, frozen_regions: []}}, state}
+
+      entries ->
+        delta = Map.new(entries)
+
+        case commit_protection(before, state, :operator, delta) do
+          {:reply, {:ok, seq}, next} ->
+            summary =
+              Enum.map(entries, fn {id, r} ->
+                %{
+                  region_id: id,
+                  holder: r.holder,
+                  min: r.min,
+                  max: r.max,
+                  grace_expires_at: r.grace_expires_at,
+                  freeze_reason: r.freeze_reason
+                }
+              end)
+
+            {:reply, {:ok, %{seq: seq, frozen_regions: summary}}, next}
+
+          other ->
+            other
+        end
+    end
+  end
+
+  @doc "将处于 `:frozen_grace` 的保护区解冻恢复为 `:active`（用于新主权方续租或补缴欠费）。"
+  def unfreeze_region(before, state, region_id) do
+    case Map.fetch(state.protection.regions, region_id) do
+      :error ->
+        {:reply, {:error, :region_not_found}, state}
+
+      {:ok, %{lifecycle: :frozen_grace} = region} ->
+        restored = Map.drop(region, [:lifecycle, :grace_expires_at, :freeze_reason])
+
+        case commit_protection(before, state, :operator, %{region_id => restored}) do
+          {:reply, {:ok, seq}, next} ->
+            {:reply, {:ok, %{seq: seq, region_id: region_id, holder: restored.holder}}, next}
+
+          other ->
+            other
+        end
+
+      {:ok, _region} ->
+        {:reply, {:error, :region_not_frozen}, state}
+    end
+  end
+
+  @doc "只读检查冻结保护区并计算其紧凑 3D 导出盒 `{{x0, y0, z0}, {x1, y1, z1}}`（供 `World.parcel_export/2` 打包 VXPL）。"
+  def inspect_frozen_box(state, region_id, opts \\ []) do
+    case Map.fetch(state.protection.regions, region_id) do
+      :error ->
+        {:reply, {:error, :region_not_found}, state}
+
+      {:ok, %{lifecycle: :frozen_grace, min: {x0, z0}, max: {x1, z1}} = region} ->
+        {y0, y1} =
+          case Keyword.get(opts, :y_range) do
+            {lo_y, hi_y} when is_integer(lo_y) and is_integer(hi_y) and lo_y < hi_y ->
+              {lo_y, hi_y}
+
+            _ ->
+              infer_vertical_bounds(state, region)
+          end
+
+        box = {{x0, y0, z0}, {x1 + 1, y1, z1 + 1}}
+        {:reply, {:ok, %{region_id: region_id, region: region, box: box}}, state}
+
+      {:ok, _region} ->
+        {:reply, {:error, :region_not_frozen}, state}
+    end
+  end
+
+  @doc """
+  在 VXPL 地块包已持久化入安全库后，清理冻结地块内的玩家建造内容还原自然基线，并释放保护区占用。
+  """
+  def release_frozen_region(state, region_id, box, opts \\ []) do
+    case Map.fetch(state.protection.regions, region_id) do
+      :error ->
+        {:reply, {:error, :region_not_found}, state}
+
+      {:ok, %{lifecycle: :frozen_grace} = region} ->
+        clear? = Keyword.get(opts, :clear_to_baseline, true)
+
+        with {:ok, cleared_state} <- maybe_clear_box_to_baseline(state, box, clear?),
+             {:reply, {:ok, seq}, final_state} <-
+               commit_protection(cleared_state, cleared_state, :operator, %{region_id => nil}) do
+          {:reply, {:ok, %{seq: seq, region_id: region_id, holder: region.holder}}, final_state}
+        else
+          {:error, reason} -> {:reply, {:error, reason}, state}
+          {:reply, {:error, reason}, next_state} -> {:reply, {:error, reason}, next_state}
+        end
+
+      {:ok, _region} ->
+        {:reply, {:error, :region_not_frozen}, state}
+    end
+  end
+
+  defp freezable_holder?({:character, _}), do: true
+  defp freezable_holder?({:guild, _}), do: true
+  defp freezable_holder?(_), do: false
+
+  defp region_matches_targets?(id, region, targets) do
+    Enum.any?(targets, fn
+      {{tx0, tz0}, {tx1, tz1}} ->
+        {rx0, rz0} = region.min
+        {rx1, rz1} = region.max
+        rx0 <= tx1 and tx0 <= rx1 and rz0 <= tz1 and tz0 <= rz1
+
+      target_id ->
+        target_id == id
+    end)
+  end
+
+  defp infer_vertical_bounds(state, region) do
+    inside? = &Protection.contains?(region, &1)
+
+    overlay_ys =
+      for {{0, {_, y, _} = cell}, _} <- state.overlay, inside?.(cell), do: y
+
+    placed_ys =
+      for {_, chunk_cells} <- state.placed_by,
+          {{_, y, _} = cell, _} <- chunk_cells,
+          inside?.(cell),
+          do: y
+
+    refined_ys =
+      for {{_, y, _} = cell, _} <- state.refined, inside?.(cell), do: y
+
+    owner_ys =
+      for {{_, y, _} = cell, _} <- state.macro_owners, inside?.(cell), do: y
+
+    liquid_ys =
+      for {{_, y, _} = cell, _} <- state.liquid_units, inside?.(cell), do: y
+
+    attach_ys =
+      for {slot, _} <- state.attachments,
+          {_, y, _} = cell <- Attachments.macros([slot]),
+          inside?.(cell),
+          do: y
+
+    case overlay_ys ++ placed_ys ++ refined_ys ++ owner_ys ++ liquid_ys ++ attach_ys do
+      [] -> {0, 1}
+      ys -> {Enum.min(ys), Enum.max(ys) + 1}
+    end
+  end
+
+  defp maybe_clear_box_to_baseline(state, _box, false), do: {:ok, state}
+  defp maybe_clear_box_to_baseline(state, nil, true), do: {:ok, state}
+
+  defp maybe_clear_box_to_baseline(state, {{x0, y0, z0}, {x1, y1, z1}}, true) do
+    inside? = fn {x, y, z} -> x >= x0 and x < x1 and y >= y0 and y < y1 and z >= z0 and z < z1 end
+
+    # 收集盒内所有存在非基线改动的宏格与整棵实例树
+    refined_cells = for {cell, _} <- state.refined, inside?.(cell), do: cell
+    owner_cells = for {cell, _} <- state.macro_owners, inside?.(cell), do: cell
+    overlay_cells = for {{0, cell}, _} <- state.overlay, inside?.(cell), do: cell
+    liquid_cells = for {cell, _} <- state.liquid_units, inside?.(cell), do: cell
+
+    placed_cells =
+      for {_, chunk_cells} <- state.placed_by,
+          {cell, _} <- chunk_cells,
+          inside?.(cell),
+          do: cell
+
+    attach_slots =
+      for {slot, _} <- state.attachments,
+          Enum.any?(Attachments.macros([slot]), inside?),
+          do: slot
+
+    attach_cells = Attachments.macros(attach_slots)
+
+    instance_owners =
+      for(cell <- refined_cells, {_, {_, owner}} <- RefinedSlots.to_map(state.refined[cell]), do: owner) ++
+        for(cell <- owner_cells, do: state.macro_owners[cell])
+
+    roots =
+      for id <- MmoContracts.Voxel.Refined.ancestors(state.instances, Enum.uniq(instance_owners)),
+          Map.get(state.instances[id], :parent_id, {0, 0}) == {0, 0},
+          do: id
+
+    removed_ids =
+      Enum.reduce(roots, MapSet.new(), fn root, acc ->
+        MapSet.union(acc, Prefabs.subtree_ids(state, root))
+      end)
+
+    subtree_cells = Prefabs.subtree_cells(state, removed_ids)
+
+    dirty_cells =
+      Enum.uniq(
+        overlay_cells ++
+          placed_cells ++
+          refined_cells ++
+          owner_cells ++
+          liquid_cells ++
+          attach_cells ++
+          subtree_cells
+      )
+
+    if dirty_cells == [] and MapSet.size(removed_ids) == 0 and attach_slots == [] do
+      {:ok, state}
+    else
+      before = state
+      next = Prefabs.clear_subtree(state, removed_ids, subtree_cells)
+      next = drop_attachments(next, attach_slots)
+      next = Edits.ensure_sources(next, dirty_cells)
+
+      next =
+        Enum.reduce(dirty_cells, next, fn cell, s ->
+          {baseline, s} = natural_baseline_value(s, cell)
+
+          s =
+            %{
+              (s
+               |> put_refined(cell, %{})
+               |> put_macro_owner(cell, nil)
+               |> put_liquid(%{cell => 0}))
+              | placed_by: chunk_delete(s.placed_by, cell)
+            }
+
+          Edits.put_overlay(s, 0, cell, baseline)
+        end)
+
+      case Prefabs.prefab_reply(before, next, :operator, dirty_cells, %{}) do
+        {:reply, {:ok, _seq}, committed} -> {:ok, committed}
+        {:reply, {:error, reason}, _} -> {:error, reason}
+      end
+    end
+  end
+
+  defp natural_baseline_value(state, cell) do
+    region = region_of(cell)
+
+    case decoded(state, 0, region) do
+      {:ok, payload, next_state} ->
+        {MmoContracts.Voxel.Payload.value(payload, MmoContracts.Voxel.Payload.local(region, cell)),
+         next_state}
+
+      {:error, :missing, next_state} ->
+        {{0, MmoContracts.Voxel.Skins.uniform(0)}, next_state}
+
+      {:error, _reason, next_state} ->
+        {{0, MmoContracts.Voxel.Skins.uniform(0)}, next_state}
     end
   end
 end
