@@ -45,6 +45,22 @@ defmodule VoxelRegion.Protection do
   @doc "两格持有者相同（含同为野外）才互相连通；物理边界过滤的唯一判据。"
   def same_holder?(p, a, b), do: empty?(p) or holder(p, a) == holder(p, b)
 
+  @doc "宏格是否位于公共/行业行会（如冒险者公会 `{:order, id}`）中立分会飞地内。"
+  def order_enclave?(p, cell) do
+    case holder(p, cell) do
+      {:order, _} -> true
+      _ -> false
+    end
+  end
+
+  @doc """
+  中立分会飞地停火判据（Sov-2）：攻击者或目标任一方处于 `{:order, _}` 中立分会飞地内时触发停火，
+  即使双方所属国家/联盟正处于国战锁定敌对状态也不结算互相伤害。
+  """
+  def enclave_truce?(p, attacker_cell, target_cell) do
+    not empty?(p) and (order_enclave?(p, attacker_cell) or order_enclave?(p, target_cell))
+  end
+
   @doc "宏格所在区域是否处于冻结宽限期（`:frozen_grace`）；野外或活跃区返回 false。"
   def frozen?(p, cell) do
     case region_at(p, cell) do

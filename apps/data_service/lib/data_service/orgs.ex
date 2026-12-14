@@ -17,7 +17,120 @@ defmodule DataService.Orgs do
   @doc "按名字取或建国家。"
   def ensure_nation(name), do: ensure(%{kind: "nation", name: name})
 
-  @doc "按名字取或建公会；`nation_id` 为 nil 表示不属于任何国家。自动幂等初始化 4 个预设职位。"
+  @doc "按名字取或建玩家联盟（可选指定 `executor_guild_id`）。"
+  def ensure_alliance(name, opts \\ []) do
+    attrs =
+      %{kind: "alliance", name: name}
+      |> then(fn m ->
+        case Keyword.get(opts, :executor_guild_id) do
+          gid when is_integer(gid) and gid > 0 -> Map.put(m, :executor_guild_id, gid)
+          _ -> m
+        end
+      end)
+
+    ensure(attrs)
+  end
+
+  @doc """
+  由指定玩家公会牵头创建玩家联盟（玩家国家），并在同一事务内：
+  1. 新建 `kind = "alliance"` 且 `executor_guild_id = executor_guild_id`；
+  2. 将执政公会的顶层归属 `nation_id` 设为该联盟，并同步更新其全部成员的 `characters.nation_id`。
+  """
+  @spec create_alliance(String.t(), pos_integer()) :: {:ok, Org.t()} | {:error, term()}
+  def create_alliance(name, executor_guild_id)
+      when is_binary(name) and is_integer(executor_guild_id) and executor_guild_id > 0 do
+    Repo.transaction(fn ->
+      case Repo.get(Org, executor_guild_id) do
+        %Org{kind: "guild"} = guild ->
+          case %Org{}
+               |> Org.changeset(%{
+                 kind: "alliance",
+                 name: name,
+                 executor_guild_id: guild.id
+               })
+               |> Repo.insert() do
+            {:ok, alliance} ->
+              {:ok, _} =
+                guild
+                |> Org.changeset(%{nation_id: alliance.id})
+                |> Repo.update()
+
+              Repo.update_all(
+                from(c in Character, where: c.guild_id == ^guild.id),
+                set: [nation_id: alliance.id]
+              )
+
+              Logger.info(
+                "org_alliance_created alliance_id=#{alliance.id} name=#{alliance.name} executor_guild_id=#{guild.id}"
+              )
+
+              alliance
+
+            {:error, changeset} ->
+              Repo.rollback(changeset)
+          end
+
+        _ ->
+          Repo.rollback(:executor_guild_not_found)
+      end
+    end)
+  end
+
+  @doc """
+  设置玩家公会的顶层政体归属（`nil` = 自由中立；`nation` = 效忠系统国家；`alliance` = 加入玩家联盟）。
+  在同一事务内同步更新该公会全部成员的 `characters.nation_id`，维护三层政治主链强一致。
+  """
+  @spec set_guild_sovereign(pos_integer(), pos_integer() | nil) ::
+          {:ok, Org.t()} | {:error, term()}
+  def set_guild_sovereign(guild_id, sovereign_id)
+      when is_integer(guild_id) and guild_id > 0 and
+             (is_nil(sovereign_id) or (is_integer(sovereign_id) and sovereign_id > 0)) do
+    Repo.transaction(fn ->
+      guild =
+        case Repo.get(Org, guild_id) do
+          %Org{kind: "guild"} = g -> g
+          _ -> Repo.rollback(:guild_not_found)
+        end
+
+      if sovereign_id != nil do
+        case Repo.get(Org, sovereign_id) do
+          %Org{kind: kind} when kind in ["nation", "alliance"] -> :ok
+          _ -> Repo.rollback(:sovereign_not_found)
+        end
+      end
+
+      {:ok, updated} = guild |> Org.changeset(%{nation_id: sovereign_id}) |> Repo.update()
+
+      Repo.update_all(
+        from(c in Character, where: c.guild_id == ^guild_id),
+        set: [nation_id: sovereign_id]
+      )
+
+      Logger.info(
+        "org_guild_sovereign_changed guild_id=#{guild_id} prev_sovereign=#{inspect(guild.nation_id)} new_sovereign=#{inspect(sovereign_id)}"
+      )
+
+      updated
+    end)
+  end
+
+  @doc "更换玩家联盟的执政公会；目标公会必须属于该联盟。"
+  @spec set_alliance_executor(pos_integer(), pos_integer()) :: {:ok, Org.t()} | {:error, term()}
+  def set_alliance_executor(alliance_id, guild_id)
+      when is_integer(alliance_id) and alliance_id > 0 and is_integer(guild_id) and guild_id > 0 do
+    case {Repo.get(Org, alliance_id), Repo.get(Org, guild_id)} do
+      {%Org{kind: "alliance"} = alliance, %Org{kind: "guild", nation_id: ^alliance_id}} ->
+        alliance |> Org.changeset(%{executor_guild_id: guild_id}) |> Repo.update()
+
+      {%Org{kind: "alliance"}, _} ->
+        {:error, :guild_not_in_alliance}
+
+      _ ->
+        {:error, :alliance_not_found}
+    end
+  end
+
+  @doc "按名字取或建公会；`nation_id` 为 nil 表示不属于任何国家或联盟。自动幂等初始化 4 个预设职位。"
   def ensure_guild(name, nation_id) do
     with {:ok, org} <- ensure(%{kind: "guild", name: name, nation_id: nation_id}),
          :ok <- ensure_default_roles(org.id) do
@@ -197,7 +310,8 @@ defmodule DataService.Orgs do
           guild: prof.guild,
           nation: prof.nation,
           role: role,
-          permissions: prof.guild_permissions
+          permissions: prof.guild_permissions,
+          orders: DataService.Orders.list_memberships(cid)
         }
     end
   end
@@ -278,7 +392,7 @@ defmodule DataService.Orgs do
 
           updated
 
-        "nation" ->
+        kind when kind in ["nation", "alliance"] ->
           guild = character.guild_id && Repo.get!(Org, character.guild_id)
           keep = guild != nil and guild.nation_id == org.id
 
@@ -292,10 +406,13 @@ defmodule DataService.Orgs do
             |> Repo.update()
 
           Logger.info(
-            "org_membership_changed cid=#{cid} org_id=#{org.id} kind=nation action=join kept_guild=#{keep}"
+            "org_membership_changed cid=#{cid} org_id=#{org.id} kind=#{kind} action=join kept_guild=#{keep}"
           )
 
           updated
+
+        "order" ->
+          Repo.rollback(:use_orders_register)
       end
     end)
   end

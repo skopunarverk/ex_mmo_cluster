@@ -10,7 +10,7 @@ doc_type: architecture-decision
 
 > **分类**：全局系统架构设计（跨 `mmo_contracts`、`data_service`、`world_server`、`scene_server`、`voxel_region`、`gate_server` 与 `Voxim` 客户端）。
 >
-> **状态**：**Sov-1 已实现并完成双仓自动化实跑验收（2026-12-14）**；Sov-2–Sov-6 待按片推进。
+> **状态**：**Sov-1（双仓已提交：`ex_mmo_cluster b8c4693b` / `Voxim 0c9c9ea6`）与 Sov-2（服务端已实现并实跑全绿）均已落地（2026-12-14）**；Sov-3–Sov-6 待按片推进。
 >
 > **前置事实与相关文档**：
 > - 阵营与关系蓝图：[`../../../Voxim/Docs/Factions.md`](../../../../Voxim/Docs/Factions.md)（P1 已上线：[`orgs`](../../../apps/data_service/priv/repo/migrations/20261007000001_create_orgs.exs) / [`MmoContracts.Relation`](../../../apps/mmo_contracts/lib/mmo_contracts/relation.ex)）
@@ -364,3 +364,11 @@ stateDiagram-v2
     - 改后绿（WSL Linux OTP 29.1.2 / Elixir 1.20.5 + 隔离 `postgres:16-alpine`）：`mmo_contracts`（`org_permissions_test` + `protection_wire_test` + `relation_test`）**14/14**、`data_service`（`orgs_test`）**5/5**、`voxel_region`（`access_test` + `floating_island_f4_f6_test`）**13/13**、`scene_server`（`intent_test`）通过、`world_server`（`orgs_sync_test`）**1/1**；
     - 客户端（Windows UE 5.8 Win64 Dev）：`VoximEditor` 增量编译成功，`python Docs/R5/tools/run_tests.py filter=Voxim.R8.Protection.` **2/2 通过**（`Voxim.R8.Protection.Wire` + `Voxim.R8.Protection.Mirror`，日志 `D:\hemifuture\Voxim\Saved\Logs\Automation_20261214_043832_b0.log`）。
   - **残余项**：尚未在双客户端真实运行服上做可视化地图/HUD 实拍验收；待进入 **Sov-2（联盟实体 + 冒险者公会 MVP）**。
+- **2026-12-14（Sov-2 已实现、已实跑）**：完成 **Sov-2（玩家联盟三层主链 + 非排他冒险者公会 MVP + 中立分会飞地停火契约）**：
+  - **纯契约（`mmo_contracts`）**：新增 `MmoContracts.OrderRanks`（6 阶见习→秘银规范门槛与晋升规则，直接复用 `MmoContracts.Reputation.standing_tier/1` 的敌对吊销阈值）；在 `MmoContracts.StateRegistry` 登记 `DataService.Orders`（PERS-5）。
+  - **持久化（`data_service`）**：新增迁移 `20261214000003_expand_orgs_alliance_and_orders.exs`（`orgs.kind` 扩展支持 `'alliance'` 与 `'order'`，新增 `orgs.executor_guild_id` 与多对多 `order_memberships`）；`DataService.Orgs` 补齐 `ensure_alliance/2`、`create_alliance/2`、`set_guild_sovereign/2`、`set_alliance_executor/2`（同事务同步更新全体成员 `characters.nation_id`）及 `inspect_member/1` 输出 `orders`；新增 `DataService.Orders` 实现非排他行会注册（含 `ensure_adventurer_guild/0`）、职阶晋升与声望同步自动吊销/复权。
+  - **跨服编排与飞地停火（`world_server` / `voxel_region`）**：`WorldServer.Orgs` 补齐 `create_alliance/3` 与 `set_guild_sovereign/3` 在线成员档案热推送；新增 `WorldServer.Orders` 实现冒险者委托单笔复式零和结算（赏金 + 服务费黑洞回收 + 小队共享幂等声望）与中立分会飞地落盘 `bootstrap_enclave/3`；`VoxelRegion.Protection` 新增 `order_enclave?/2` 与 `enclave_truce?/3` 中立停火判据。
+  - **验证证据（先红后绿）**：
+    - 改前红：`mmo_contracts/order_ranks_test` 0/2、`data_service/orders_and_alliances_test` 0/2；
+    - 改后绿（WSL Linux OTP 29.1.2 / Elixir 1.20.5 + 隔离 `postgres:16-alpine`）：`mmo_contracts` **21/21**、`data_service` **7/7**、`voxel_region` **13/13**、`world_server` **3/3**（合计 **44/44 全绿**，零警告，复式账本 `audit_zero_sum` 严格 `total_balance == 0`）。
+  - **残余项**：客户端冒险者公会委托板 UI 面板与名牌徽章展示、以及战斗链路直接接入 `Protection.enclave_truce?/3` 留作 Sov-2 交互展示/Sov-6 战斗合法性闭环衔接。

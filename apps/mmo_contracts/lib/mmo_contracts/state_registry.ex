@@ -78,6 +78,13 @@ defmodule MmoContracts.StateRegistry do
       app: :data_service,
       spec: "Hello 50 云端法术书与战斗技能栏",
       note: "角色个人已保存咒语（character_spells）与 9 格战斗技能栏（character_skill_bars）PostgreSQL 真值"
+    },
+    %{
+      holder: DataService.Orders,
+      state_class: :durable_authoritative,
+      app: :data_service,
+      spec: "国家主权与公会结构 Sov-2",
+      note: "非排他公共/行业行会（冒险者公会等）成员职阶与徽章状态（order_memberships）PostgreSQL 真值"
     }
   ]
 

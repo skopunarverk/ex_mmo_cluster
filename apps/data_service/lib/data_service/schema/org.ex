@@ -1,5 +1,5 @@
 defmodule DataService.Schema.Org do
-  @moduledoc "全局系统功能：国家或公会（Voxim Docs/Factions.md §2）。公会最多挂在一个国家下。"
+  @moduledoc "全局系统功能：国家、联盟、公会或公共/行业行会（Sov-2）。公会最多挂在一个国家或联盟下。"
   use Ecto.Schema
   use MmoContracts.StateClassed, class: :durable_authoritative
   import Ecto.Changeset
@@ -8,6 +8,7 @@ defmodule DataService.Schema.Org do
     field(:kind, :string)
     field(:name, :string)
     field(:nation_id, :id)
+    field(:executor_guild_id, :id)
     field(:tax_bps, :integer, default: 0)
 
     timestamps()
@@ -15,11 +16,12 @@ defmodule DataService.Schema.Org do
 
   def changeset(org, attrs) do
     org
-    |> cast(attrs, [:kind, :name, :nation_id, :tax_bps])
+    |> cast(attrs, [:kind, :name, :nation_id, :executor_guild_id, :tax_bps])
     |> validate_required([:kind, :name])
-    |> validate_inclusion(:kind, ["nation", "guild"])
+    |> validate_inclusion(:kind, ["nation", "alliance", "guild", "order"])
     |> validate_number(:tax_bps, greater_than_or_equal_to: 0, less_than_or_equal_to: 2_000)
     |> check_constraint(:nation_id, name: :nation_has_no_nation)
+    |> check_constraint(:executor_guild_id, name: :alliance_executor_only)
     |> check_constraint(:tax_bps, name: :orgs_valid_tax_bps)
     |> unique_constraint(:name)
   end
@@ -130,5 +132,32 @@ defmodule DataService.Schema.OrgMembership do
     membership
     |> cast(attrs, [:character_id, :org_id, :role_id])
     |> validate_required([:character_id, :org_id, :role_id])
+  end
+end
+
+defmodule DataService.Schema.OrderMembership do
+  @moduledoc "全局系统功能：非排他公共/行业行会（如冒险者公会）成员职阶与状态（Sov-2，与政治主链正交）。"
+  use Ecto.Schema
+  use MmoContracts.StateClassed, class: :durable_authoritative
+  import Ecto.Changeset
+
+  @primary_key false
+  schema "order_memberships" do
+    field(:character_id, :id, primary_key: true)
+    field(:order_org_id, :id, primary_key: true)
+    field(:rank, :integer, default: 1)
+    field(:status, :string, default: "active")
+    field(:joined_at, :utc_datetime_usec)
+    field(:promoted_at, :utc_datetime_usec)
+
+    timestamps()
+  end
+
+  def changeset(membership, attrs) do
+    membership
+    |> cast(attrs, [:character_id, :order_org_id, :rank, :status, :joined_at, :promoted_at])
+    |> validate_required([:character_id, :order_org_id, :rank, :status, :joined_at])
+    |> validate_number(:rank, greater_than_or_equal_to: 1, less_than_or_equal_to: 6)
+    |> validate_inclusion(:status, ["active", "suspended"])
   end
 end

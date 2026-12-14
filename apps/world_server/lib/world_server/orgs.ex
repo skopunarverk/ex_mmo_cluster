@@ -56,6 +56,28 @@ defmodule WorldServer.Orgs do
     end
   end
 
+  @doc "由执政公会创建玩家联盟，并立刻向该公会全部在线成员热推送最新顶层主权档案。"
+  @spec create_alliance(String.t(), pos_integer(), keyword()) ::
+          {:ok, struct(), map()} | {:error, term()}
+  def create_alliance(name, executor_guild_id, opts \\ []) do
+    with {:ok, alliance} <- OrgStore.create_alliance(name, executor_guild_id) do
+      cids = OrgStore.member_cids(executor_guild_id)
+      sync = sync_online_members(cids, opts)
+      {:ok, alliance, sync}
+    end
+  end
+
+  @doc "变更公会效忠的国家/联盟或退回自由中立，并立刻向该公会全部在线成员热推送最新档案。"
+  @spec set_guild_sovereign(pos_integer(), pos_integer() | nil, keyword()) ::
+          {:ok, struct(), map()} | {:error, term()}
+  def set_guild_sovereign(guild_id, sovereign_id, opts \\ []) do
+    with {:ok, guild} <- OrgStore.set_guild_sovereign(guild_id, sovereign_id) do
+      cids = OrgStore.member_cids(guild_id)
+      sync = sync_online_members(cids, opts)
+      {:ok, guild, sync}
+    end
+  end
+
   @doc """
   向给定角色 ID 列表中的在线会话热推送最新阵营与权限档案。
   返回 `%{synced: [cid], offline: [cid], failed: [{cid, reason}]}`。
