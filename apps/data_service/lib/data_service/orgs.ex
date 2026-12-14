@@ -358,6 +358,18 @@ defmodule DataService.Orgs do
     )
   end
 
+  @doc "按来源删除指定定向立场（如战争结束后仅清除来源为 `\"guild_war\"` 的锁定敌对立场）。"
+  def delete_standing(from_id, to_id, source)
+      when is_integer(from_id) and is_integer(to_id) and is_binary(source) do
+    Repo.delete_all(
+      from(s in OrgStanding,
+        where: s.from_org_id == ^from_id and s.to_org_id == ^to_id and s.source == ^source
+      )
+    )
+
+    :ok
+  end
+
   @doc """
   把角色放进组织。加入公会时国家随公会（无国家的公会则清空国家），并在同一事务内写入 `org_memberships`
   （默认分配公会默认职位 `member`，可通过 `role: role_id | system_key | name` 指定）；直接入籍国家时，

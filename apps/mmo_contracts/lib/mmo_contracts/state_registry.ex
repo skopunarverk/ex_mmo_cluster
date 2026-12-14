@@ -106,6 +106,13 @@ defmodule MmoContracts.StateRegistry do
       app: :data_service,
       spec: "国家主权与公会结构 Sov-5",
       note: "主权变更冻结宽限记录（plot_grace_records）与 VXPL 地块安全寄存库（plot_vaults）PostgreSQL 真值"
+    },
+    %{
+      holder: DataService.GuildWars,
+      state_class: :durable_authoritative,
+      app: :data_service,
+      spec: "国家主权与公会结构 Sov-6",
+      note: "公会 / 联盟正式宣战记录（guild_wars：战争总部、预告期、续费到期与 7 天冷却）PostgreSQL 真值"
     }
   ]
 
