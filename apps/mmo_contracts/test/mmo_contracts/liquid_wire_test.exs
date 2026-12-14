@@ -8,7 +8,7 @@ defmodule MmoContracts.LiquidWireTest do
   defp water(quantity) do
     index = Payload.cell_index({64, 31, 4})
     cells = :binary.copy(<<0, 0>>, 66 * 66 * 66)
-    <<head::binary-size(index * 2), _::16, tail::binary>> = cells
+    <<head::binary-size(^index * 2), _::16, tail::binary>> = cells
 
     {%Payload{
        region: {-1, 8, 0},
@@ -17,12 +17,12 @@ defmodule MmoContracts.LiquidWireTest do
      }, index}
   end
 
-  test "B7 Hello16 and explicit scoop/pour retain the production envelope" do
-    assert Session.Codec.protocol_version() == 65
-    hello = %Session.Hello{protocol_version: 65, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+  test "Hello 66 and explicit scoop/pour retain the production envelope" do
+    assert Session.Codec.protocol_version() == 66
+    hello = %Session.Hello{protocol_version: 66, kernel_id: <<1::256>>, profile_id: <<2::256>>}
     {:ok, packet} = Session.Codec.encode(hello)
     assert {:ok, ^hello} = Session.Codec.decode(packet)
-    <<prefix::binary-size(9), 65::16, tail::binary>> = packet
+    <<prefix::binary-size(9), 66::16, tail::binary>> = packet
 
     for version <- [10, 15, 16, 17, 18, 19, 20, 21, 22] do
       assert {:error, :invalid_m1_message} =
@@ -122,7 +122,7 @@ defmodule MmoContracts.LiquidWireTest do
 
   test "VXRA preserves partial Ice quantity and rejects Ice in legacy VXR9" do
     {p, index} = water(128)
-    <<head::binary-size(index * 2), _::16, tail::binary>> = p.cells
+    <<head::binary-size(^index * 2), _::16, tail::binary>> = p.cells
     p = %{p | cells: head <> <<20, 0>> <> tail}
     packet = Payload.encode(p, %{}, 48, 9)
     assert {:ok, %{version: 10}, raw} = Voxel.Codec.decode_payload_body(packet)
@@ -134,7 +134,7 @@ defmodule MmoContracts.LiquidWireTest do
 
   test "VXRB承载Snow Basalt Lava有限量，旧版本不能重解释其后缀" do
     {p, index} = water(128)
-    <<head::binary-size(index * 2), _::16, tail::binary>> = p.cells
+    <<head::binary-size(^index * 2), _::16, tail::binary>> = p.cells
 
     for material <- [4, 13, 22] do
       payload = %{p | cells: head <> <<material::little-16>> <> tail}
@@ -156,7 +156,7 @@ defmodule MmoContracts.LiquidWireTest do
 
   test "VXRC承载任意非空气宏格的散体有限量，旧版本不能重解释，空气仍拒绝" do
     {p, index} = water(128)
-    <<head::binary-size(index * 2), _::16, tail::binary>> = p.cells
+    <<head::binary-size(^index * 2), _::16, tail::binary>> = p.cells
     sand = %{p | cells: head <> <<5::little-16>> <> tail, liquid_units: %{index => 524_288}}
     packet = Payload.encode(sand, %{}, 50, 9)
     assert binary_part(packet, 0, 50) == @vxrc_header

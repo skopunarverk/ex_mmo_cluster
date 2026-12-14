@@ -216,7 +216,7 @@ defmodule SceneServer.Movement.GeometryRecoveryTest do
 
     trapped = {{12.048487, 512.9101, 22.36}, {0.0, -4.0, 0.0}, 0, 0, 0, 0, {0.0, 0.0, 0.0}}
 
-    assert {:recovered, {{rx, ry, _rz}, {vx, vy, vz}, 1, 0, 0, 0, {0.0, 0.0, 0.0}}} =
+    assert {:recovered, {{rx, ry, _rz}, {vx, vy, vz}, 1, 0, 0, 0, {+0.0, +0.0, +0.0}}} =
              Physics.recover_geometry(single_world, @profile_tuple, trapped, @travel)
 
     assert vx == 0.0 and vy == 0.0 and vz == 0.0
@@ -245,7 +245,7 @@ defmodule SceneServer.Movement.GeometryRecoveryTest do
 
     at_center = {{12.5, 512.9101, 22.5}, {1.0, -2.0, 0.0}, 1, 0, 0, 0, {0.0, 0.0, 0.0}}
 
-    assert {:embedded, {{12.5, 512.9101, 22.5}, {evx, evy, evz}, 0, 0, 0, 0, {0.0, 0.0, 0.0}}} =
+    assert {:embedded, {{12.5, 512.9101, 22.5}, {evx, evy, evz}, 0, 0, 0, 0, {+0.0, +0.0, +0.0}}} =
              Physics.recover_geometry(boxed_world, @profile_tuple, at_center, @travel)
 
     assert evx == 0.0 and evy == 0.0 and evz == 0.0

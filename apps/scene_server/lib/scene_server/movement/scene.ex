@@ -3,8 +3,8 @@ defmodule SceneServer.Movement.Scene do
   use GenServer
   require Logger
   alias MmoContracts.{Session, Voxel}
-  alias SceneServer.{Dialogue, Trade}
-  alias SceneServer.Movement.{Player, CollisionUpdates, Replication, Clock}
+  alias SceneServer.{Dialogue, Trade, Vehicles}
+  alias SceneServer.Movement.{AOI, Player, CollisionUpdates, Replication, Clock}
 
   @doc "从明确的 route 和资产导出启动唯一 writer。"
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
@@ -25,6 +25,19 @@ defmodule SceneServer.Movement.Scene do
   @doc "读取当前 Scene 内可听见 NPC 新话题的 `{entity_id, entity_epoch}`；提交时由 say 裁决。"
   def dialogue_topic_targets(scene, cid),
     do: GenServer.call(scene, {:dialogue_topic_targets, cid})
+
+  @doc "以已就绪的会话身份请求一次载具动作，成功返回权威船号。"
+  def vehicle_action(scene, identity, request),
+    do: GenServer.call(scene, {:vehicle_action, identity, request})
+
+  @doc "读取本场景的载具、乘员索引和控制审计。"
+  def observe_vehicles(scene), do: GenServer.call(scene, :observe_vehicles)
+
+  @doc "从源场景移出整船及乘员，返回不可变运行态。"
+  def export_vehicle(scene, id), do: GenServer.call(scene, {:export_vehicle, id})
+
+  @doc "接纳源场景导出的载具，返回船号。"
+  def import_vehicle(scene, snapshot), do: GenServer.call(scene, {:import_vehicle, snapshot})
 
   @doc "经济切片 E2：面对面交易动作唯一权威入口；双方确认后返回不可变结算计划，不阻塞 Scene 主循环。"
   def trade_action(scene, identity, request),
@@ -256,6 +269,9 @@ defmodule SceneServer.Movement.Scene do
       failure: nil,
       content_version: nil,
       characters: %{},
+      vehicles: Vehicles.new(),
+      vehicle_views: %{},
+      vehicle_opts: Keyword.take(opts, [:world_bridge]),
       dialogue: Dialogue.new(),
       dialogue_timer: nil,
       trade:
@@ -452,6 +468,42 @@ defmodule SceneServer.Movement.Scene do
     end
 
     {:reply, result, state}
+  end
+
+  def handle_call(:observe_vehicles, _, state), do: {:reply, state.vehicles, state}
+
+  def handle_call({:vehicle_action, identity, %Session.VehicleAction{} = request}, _, state) do
+    case state.characters[identity] do
+      %{kind: 0} = c when request.identity == identity ->
+        if vehicle_ready?(c) and state.failure == nil do
+          vehicle_action_reply(state, c, request)
+        else
+          {:reply, {:error, :not_ready}, state}
+        end
+
+      _ ->
+        {:reply, {:error, :invalid_session}, state}
+    end
+  end
+
+  def handle_call({:export_vehicle, id}, _, state) do
+    case Vehicles.export_vehicle(state.vehicles, id) do
+      {:ok, entry, vehicles} ->
+        {:reply, {:ok, entry}, retire_vehicle(%{state | vehicles: vehicles}, id, 1)}
+
+      error ->
+        {:reply, error, state}
+    end
+  end
+
+  def handle_call({:import_vehicle, snapshot}, _, state) do
+    case Vehicles.import_vehicle(state.vehicles, snapshot) do
+      {:ok, entry, vehicles} ->
+        {:reply, {:ok, entry.id}, broadcast_vehicle(%{state | vehicles: vehicles}, entry.id)}
+
+      error ->
+        {:reply, error, state}
+    end
   end
 
   def handle_call(:observe_trades, _, state),
@@ -774,6 +826,7 @@ defmodule SceneServer.Movement.Scene do
             trade: trade
         }
 
+        state = remove_vehicle_member(state, old, c.id)
         push_trade_updates(state, trade_updates)
 
         {:reply, {:ok, observer}, schedule_trade(state)}
@@ -1326,9 +1379,16 @@ defmodule SceneServer.Movement.Scene do
         was_available = previous != nil and previous.dialogue_available
         now_available = result.dialogue_available and state.failure == nil
 
-        if c.kind == 0 and not was_available and now_available do
-          push_existing_npc_statuses(state, result.identity, c.gate)
-        end
+        state =
+          if c.kind == 0 and not was_available and now_available do
+            push_existing_npc_statuses(state, result.identity, c.gate)
+
+            Enum.reduce(state.vehicles.entries, state, fn {id, _}, acc ->
+              publish_vehicle(acc, id, result.identity, acc.characters[result.identity])
+            end)
+          else
+            state
+          end
 
         state =
           if map_size(state.trade.trades) > 0 do
@@ -1433,6 +1493,8 @@ defmodule SceneServer.Movement.Scene do
         {Voxel.Codec.encode_transaction(delta.transaction) |> IO.iodata_to_binary(),
          delta.transaction_seq, revision, delta.chunks, delta}
       end
+
+    state = if map_size(state.vehicles.entries) > 0, do: step_vehicles(state), else: state
 
     for {_, c} <- state.characters do
       send(
@@ -1575,7 +1637,8 @@ defmodule SceneServer.Movement.Scene do
             {:ok, finish_drop(state, identity, c, reason)}
 
           {:error, stop_reason} ->
-            {:error, stop_reason, state}
+            # 身体落盘未结束仍保留成员，连接离场已足以撤销驾驶权限。
+            {:error, stop_reason, remove_vehicle_member(state, identity, c.id)}
         end
     end
   end
@@ -1619,8 +1682,140 @@ defmodule SceneServer.Movement.Scene do
         trade: trade
     }
 
+    next = remove_vehicle_member(next, identity, c.id)
     push_trade_updates(next, trade_updates)
     schedule_trade(next)
+  end
+
+  defp vehicle_ready?(%{kind: 0, observation: %{dialogue_available: true}}), do: true
+  defp vehicle_ready?(_), do: false
+
+  defp vehicle_action_reply(state, c, request) do
+    v = state.vehicles
+    cid = c.id
+    id = request.vehicle_id
+    pos = c.observation.state.position
+
+    result =
+      case request.action_kind do
+        0 -> Vehicles.spawn(v, cid, request.target_id, pos, state.vehicle_opts)
+        1 -> Vehicles.board(v, cid, id, pos)
+        2 -> Vehicles.disembark(v, cid, id)
+        3 -> Vehicles.claim_station(v, cid, id, request.target_id)
+        4 -> Vehicles.release_station(v, cid, id, request.target_id)
+        5 -> Vehicles.helm_intent(v, cid, id, request)
+        6 -> Vehicles.set_channel(v, cid, id, request)
+        7 -> Vehicles.despawn(v, cid, id)
+      end
+
+    case result do
+      {:ok, point, vehicles} when request.action_kind == 2 ->
+        send(c.player, {:vehicle_pose, state.tick + 1, point.position_m, point.velocity_m_s, 0})
+        {:reply, {:ok, id}, broadcast_vehicle(%{state | vehicles: vehicles}, id)}
+
+      {:ok, _, vehicles} when request.action_kind == 7 ->
+        {:reply, {:ok, id}, retire_vehicle(%{state | vehicles: vehicles}, id, 0)}
+
+      {:ok, entry, vehicles} ->
+        {:reply, {:ok, entry.id}, broadcast_vehicle(%{state | vehicles: vehicles}, entry.id)}
+
+      {:error, reason, vehicles} ->
+        {:reply, {:error, reason}, %{state | vehicles: vehicles}}
+
+      {:error, _} = error ->
+        {:reply, error, state}
+    end
+  end
+
+  defp remove_vehicle_member(state, identity, cid) do
+    views = Map.new(state.vehicle_views, fn {id, seen} -> {id, MapSet.delete(seen, identity)} end)
+    state = %{state | vehicle_views: views}
+
+    case state.vehicles.rider_index[cid] do
+      nil ->
+        state
+
+      id ->
+        vehicles = Vehicles.on_player_leave(state.vehicles, cid)
+        broadcast_vehicle(%{state | vehicles: vehicles}, id)
+    end
+  end
+
+  defp step_vehicles(state) do
+    vehicles = Vehicles.step(state.vehicles, %{})
+    players = Map.new(state.characters, fn {_, c} -> {c.id, c.player} end)
+
+    Enum.reduce(vehicles.entries, %{state | vehicles: vehicles}, fn {id, entry}, acc ->
+      # 同一 Scene 先发送乘员步后值，再发送公共时间线。移交中的乘员可能尚未到达目标场景。
+      for p <- entry.vehicle.sim.state.passengers, player = players[Vehicles.rider_cid(p)] do
+        send(
+          player,
+          {:vehicle_pose, state.tick, p.world_pos, p.world_vel, if(p.grounded, do: 1, else: 0)}
+        )
+      end
+
+      if state.tick - entry.last_broadcast_tick >= 3, do: broadcast_vehicle(acc, id), else: acc
+    end)
+  end
+
+  defp broadcast_vehicle(state, id) do
+    state = put_in(state.vehicles.entries[id].last_broadcast_tick, state.tick)
+
+    Enum.reduce(state.characters, state, fn {identity, c}, acc ->
+      publish_vehicle(acc, id, identity, c)
+    end)
+  end
+
+  defp publish_vehicle(state, id, identity, c) do
+    entry = state.vehicles.entries[id]
+    seen = Map.get(state.vehicle_views, id, MapSet.new())
+    known = MapSet.member?(seen, identity)
+
+    visible =
+      vehicle_ready?(c) and
+        (state.vehicles.rider_index[c.id] == id or
+           AOI.visible?(c.observation.state.position, entry.vehicle.sim.state.pos, known))
+
+    cond do
+      visible ->
+        unless known do
+          state.sink.reliable(
+            c.gate,
+            identity,
+            :control,
+            Vehicles.enter_msg(identity, entry, state.tick)
+          )
+        end
+
+        state.sink.reliable(
+          c.gate,
+          identity,
+          :control,
+          Vehicles.state_msg(identity, entry, state.tick)
+        )
+
+        if known, do: state, else: put_in(state.vehicle_views[id], MapSet.put(seen, identity))
+
+      known ->
+        state.sink.reliable(c.gate, identity, :control, Vehicles.leave_msg(identity, id, 2))
+        put_in(state.vehicle_views[id], MapSet.delete(seen, identity))
+
+      true ->
+        state
+    end
+  end
+
+  defp retire_vehicle(state, id, reason) do
+    for identity <- Map.get(state.vehicle_views, id, []) do
+      state.sink.reliable(
+        state.characters[identity].gate,
+        identity,
+        :control,
+        Vehicles.leave_msg(identity, id, reason)
+      )
+    end
+
+    %{state | vehicle_views: Map.delete(state.vehicle_views, id)}
   end
 
   defp dialogue_roster(state) do

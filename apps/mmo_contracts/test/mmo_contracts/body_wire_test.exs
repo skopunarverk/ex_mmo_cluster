@@ -51,17 +51,17 @@ defmodule MmoContracts.BodyWireTest do
     protein_g: 42.5
   }
 
-  test "Hello 64 rejects older wire versions" do
-    assert Session.Codec.protocol_version() == 65
+  test "Hello 66 rejects older wire versions" do
+    assert Session.Codec.protocol_version() == 66
 
     {:ok, packet} =
       Session.Codec.encode(%Session.Hello{
-        protocol_version: 65,
+        protocol_version: 66,
         kernel_id: <<1::256>>,
         profile_id: <<2::256>>
       })
 
-    <<prefix::binary-size(9), 65::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 66::16, tail::binary>> = IO.iodata_to_binary(packet)
 
     for old <- [31, 32, 34, 35, 36, 37, 38, 42, 43, 44, 45, 48, 49, 54, 55, 56, 57, 58, 61] do
       assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<old::16>> <> tail)
@@ -144,7 +144,8 @@ defmodule MmoContracts.BodyWireTest do
   test "BodyState 冻结样本：编码逐字节相等、解码还原" do
     {:ok, bytes} = Session.Codec.encode(@value)
     assert IO.iodata_to_binary(bytes) == @sample
-    assert {:ok, @value} = Session.Codec.decode(@sample)
+    value = @value
+    assert {:ok, ^value} = Session.Codec.decode(@sample)
   end
 
   test "BodyState 拒绝：生命 > 100、生命 + 可恢复 > 100、状态 > 2、严重度 0、愈合进度 > 100、剩余为约定外负值、蛋白为负、截断" do

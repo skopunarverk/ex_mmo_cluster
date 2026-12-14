@@ -43,7 +43,8 @@ defmodule MmoContracts.EntityEnterWireTest do
     packet = IO.iodata_to_binary(packet)
 
     assert binary_part(packet, byte_size(packet) - byte_size(@tail), byte_size(@tail)) == @tail
-    assert {:ok, @value} = Session.Codec.decode(packet)
+    value = @value
+    assert {:ok, ^value} = Session.Codec.decode(packet)
   end
 
   test "截掉阵营字段的旧格式拒绝" do

@@ -11,6 +11,8 @@ defmodule MmoContracts.MixProject do
       lockfile: "../../mix.lock",
       elixir: "~> 1.15",
       elixirc_paths: elixirc_paths(Mix.env()),
+      # G0 外部运行器按路径加载的输出格式器，本身不定义测试。
+      test_ignore_filters: [&(&1 == "test/mmo_contracts/voxim_current_wire_formatter.exs")],
       start_permanent: Mix.env() == :prod,
       deps: deps()
     ]

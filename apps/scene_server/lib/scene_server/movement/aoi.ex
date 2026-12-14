@@ -68,7 +68,7 @@ defmodule SceneServer.Movement.AOI do
           Enum.reduce(ordered, {visible, []}, fn target, {seen, events} ->
             case Map.fetch(by_key, target) do
               {:ok, entity} ->
-                if near?(observer, entity, @leave_m),
+                if visible?(observer.state.position, entity.state.position, true),
                   do: {seen, events},
                   else:
                     {Map.delete(seen, target),
@@ -88,7 +88,7 @@ defmodule SceneServer.Movement.AOI do
               target = key(entity)
 
               if entity.entity_id != observer.entity_id and not Map.has_key?(seen, target) and
-                   near?(observer, entity, @enter_m) do
+                   visible?(observer.state.position, entity.state.position, false) do
                 gen = gen + 1
                 seen_by = Map.get(observer, :profile, Relation.blank())
                 profile = Map.get(entity, :profile, Relation.blank())
@@ -214,9 +214,9 @@ defmodule SceneServer.Movement.AOI do
         do: entity
   end
 
-  defp near?(a, b, radius) do
-    {ax, ay, az} = a.state.position
-    {bx, by, bz} = b.state.position
+  @doc "角色与载具共用三维可见距离和滞回边界。"
+  def visible?({ax, ay, az}, {bx, by, bz}, was_visible) do
+    radius = if was_visible, do: @leave_m, else: @enter_m
     dx = ax - bx
     dy = ay - by
     dz = az - bz

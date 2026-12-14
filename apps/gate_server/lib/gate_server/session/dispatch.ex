@@ -86,6 +86,53 @@ defmodule GateServer.Session.Dispatch do
     {:ok, state}
   end
 
+  # 车辆动作与其他编辑共用串行入口。投递超时不能假设未提交，尤其不能重试生成。
+  def handle({:vehicle_action, request}, %{status: :in_scene} = state) do
+    result =
+      try do
+        state.scene.vehicle_action(state.scene_ref, state.identity, request)
+      catch
+        :exit, reason ->
+          Logger.warning(
+            "vehicle_delivery_unknown request_id=#{request.request_id} reason=#{inspect(reason)}"
+          )
+
+          {:error, :delivery_unknown}
+      end
+
+    {id, ok, reason} =
+      case result do
+        {:ok, id} -> {id, 1, "ok"}
+        {:error, reason} -> {request.vehicle_id, 0, to_string(reason)}
+      end
+
+    {gate, _} = state.sink.ref
+
+    reply = %MmoContracts.Session.VehicleActionResult{
+      identity: state.identity,
+      request_id: request.request_id,
+      vehicle_id: id,
+      action_kind: request.action_kind,
+      ok: ok,
+      reason: reason
+    }
+
+    Sink.reliable(gate, state.identity, :control, reply)
+
+    emit(state, "vehicle.action_result", %{
+      cid: state.cid,
+      scene_id: state.identity.scene_id,
+      session_epoch: state.identity.session_epoch,
+      request_id: reply.request_id,
+      action_kind: reply.action_kind,
+      vehicle_id: id,
+      ok: ok,
+      reason: reason
+    })
+
+    {:ok, state}
+  end
+
   # 经济 E1：钱包只读查询复用串行动作 worker，权威余额来自 PostgreSQL 复式账本。
   def handle({:wallet_query, request}, %{status: :in_scene, cid: cid} = state) do
     %{balance: balance, revision: revision} = read_wallet(state, cid)

@@ -607,3 +607,97 @@ defmodule MmoContracts.Session.FloatingIslandState do
   ]
   defstruct @enforce_keys
 end
+
+defmodule MmoContracts.Session.VehicleCell do
+  @moduledoc "Hello 66 局部米格坐标、目录材质与功能编号。"
+  @enforce_keys [:x, :y, :z, :material, :role]
+  defstruct @enforce_keys
+
+  # 只追加，编号与列表位置一一对应。
+  @roles ~w(
+    hull keel railing ornament glass lantern furnace_wall fuel battery switch switch_port switch_starboard
+    conductor thruster thruster_port thruster_starboard rotor_fl rotor_fr rotor_rl rotor_rr duct
+    repulsor_fl repulsor_fr repulsor_rl repulsor_rr anima generator track_pod helm rigging envelope envelope_stripe fin
+  )a |> Enum.with_index() |> Map.new()
+  @doc "将本地功能角色投影为冻结的线编号。"
+  def role_id(role), do: Map.fetch!(@roles, role)
+end
+
+defmodule MmoContracts.Session.VehicleAction do
+  @moduledoc "Hello 66 载具请求，操作者由会话决定。"
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :vehicle_id,
+    :action_kind,
+    :target_id,
+    :surge,
+    :yaw,
+    :heave,
+    :value,
+    :flags
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.VehicleActionResult do
+  @moduledoc "Hello 66 载具动作回执，生成成功时返回新船号。"
+  @enforce_keys [:identity, :request_id, :vehicle_id, :action_kind, :ok, :reason]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.VehicleEnter do
+  @moduledoc "Hello 66 进入视野的载具与完整局部网格。"
+  @enforce_keys [
+    :identity,
+    :vehicle_id,
+    :spec_id,
+    :name,
+    :vehicle_kind,
+    :server_tick,
+    :pos,
+    :vel,
+    :yaw_rad,
+    :pitch_rad,
+    :roll_rad,
+    :helm_holder_cid,
+    :grounded,
+    :cells
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.VehicleState do
+  @moduledoc "Hello 66 载具绝对状态、能量遥测与乘员。"
+  @enforce_keys [
+    :identity,
+    :vehicle_id,
+    :server_tick,
+    :pos,
+    :vel,
+    :yaw_rad,
+    :pitch_rad,
+    :roll_rad,
+    :helm_holder_cid,
+    :grounded,
+    :flags,
+    :port_rpm,
+    :starboard_rpm,
+    :lift_current_a,
+    :repulsor_q,
+    :repulsor_potential_j,
+    :attraction_reserve_j,
+    :substrate_kind,
+    :rider_cids
+  ]
+  defstruct @enforce_keys
+
+  @doc "单艘载具可复制的最大乘员数。"
+  def max_riders, do: 32
+end
+
+defmodule MmoContracts.Session.VehicleLeave do
+  @moduledoc "Hello 66 离开视野，原因依次为删除、移交、超距。"
+  @enforce_keys [:identity, :vehicle_id, :reason]
+  defstruct @enforce_keys
+end
