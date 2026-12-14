@@ -85,7 +85,12 @@ defmodule VoxelRegion.World.Casting do
 
   @hand_reach 0.5
   # 前摇打断原因（决策稿 Q6-4；Player 给出，作为 0x68 原因串与结算 outcome）。
-  @windup_interrupts [:interrupted_cancelled, :interrupted_moved, :interrupted_disrupted, :interrupted_wounded]
+  @windup_interrupts [
+    :interrupted_cancelled,
+    :interrupted_moved,
+    :interrupted_disrupted,
+    :interrupted_wounded
+  ]
   # 报价限频的滑动窗口（World 单调时钟，毫秒）。
   @quote_window_ms 1_000
   # 开户一次性充能（整数 mJ）：5 000 000 000 mJ（5 000 kJ = 5 MJ，与目录默认容量上限对齐，grant/2 内再按目录上限钳制），
@@ -529,7 +534,10 @@ defmodule VoxelRegion.World.Casting do
   def prune_expired_anima(%{magic: nil} = state, _limit), do: state
   def prune_expired_anima(%{magic: %{anima: nil}} = state, _limit), do: state
   def prune_expired_anima(%{anima: anima} = state, _limit) when map_size(anima) == 0, do: state
-  def prune_expired_anima(%{page_store: %{level: level}} = state, _limit) when level in [:mid, :hard], do: state
+
+  def prune_expired_anima(%{page_store: %{level: level}} = state, _limit)
+      when level in [:mid, :hard], do: state
+
   def prune_expired_anima(state, limit) when is_integer(limit) and limit <= 0, do: state
 
   def prune_expired_anima(%{magic: %{anima: params}} = state, limit) do
@@ -723,7 +731,9 @@ defmodule VoxelRegion.World.Casting do
         state = %{state | pending_casts: Map.delete(state.pending_casts, cid)}
 
         if k == 0 do
-          {:ok, next} = commit_casts(state, :system, %{cid => %{live: 0, outcome: 2, fail_step: 0}})
+          {:ok, next} =
+            commit_casts(state, :system, %{cid => %{live: 0, outcome: 2, fail_step: 0}})
+
           log_cancel(next, pending, reason, 0, 0, 2)
           GenServer.reply(pending.from, {:error, reason})
           next
@@ -742,7 +752,9 @@ defmodule VoxelRegion.World.Casting do
     quote = spell_quote(state, actor, program, checked.effect)
     funding = cast_funding(state, actor.cid, checked.effect)
     {^k, spent_mj} = Cost.charge_through(quote, k, funding.available_mj)
-    {reply, next} = settle_interrupted(state, pending, checked, quote, funding, {k, spent_mj, reason})
+
+    {reply, next} =
+      settle_interrupted(state, pending, checked, quote, funding, {k, spent_mj, reason})
 
     case reply do
       {:ok, settled} -> log_cancel(next, pending, reason, k, settled.caster.spent_j * 1000, 1)
@@ -836,7 +848,9 @@ defmodule VoxelRegion.World.Casting do
   defp settle_draw(state, pending, checked, quote, funding) do
     %{draw: draw, balance_mj: balance_mj} = funding
     total_mj = quote.total_mj
-    row = Map.put(draw.stone, :stored_j, Map.get(draw.stone, :stored_j, 0.0) - draw.taken_mj / 1000)
+
+    row =
+      Map.put(draw.stone, :stored_j, Map.get(draw.stone, :stored_j, 0.0) - draw.taken_mj / 1000)
 
     thermal =
       %{state.thermal | active: true}
@@ -945,7 +959,9 @@ defmodule VoxelRegion.World.Casting do
       if action.id == "feed.chain" do
         {:ok, Supply.toggle(before, sid, actor, action.params), %{}, fn -> :ok end}
       else
-        Structures.apply_caster_adjust(before, sid, actor.cid, action, before.magic, defer_e3: true)
+        Structures.apply_caster_adjust(before, sid, actor.cid, action, before.magic,
+          defer_e3: true
+        )
       end
 
     case result do
@@ -967,7 +983,8 @@ defmodule VoxelRegion.World.Casting do
                outcome: nil,
                record: %{live: 0, outcome: 0, fail_step: 0},
                extra: extra,
-               log: "outcome=adjusted sid=#{inspect(sid)} op=#{action.params["target_op"] || action.id}"
+               log:
+                 "outcome=adjusted sid=#{inspect(sid)} op=#{action.params["target_op"] || action.id}"
              }) do
           {{:ok, _}, _settled} = ok ->
             e3_job.()
@@ -1025,17 +1042,32 @@ defmodule VoxelRegion.World.Casting do
   defp settle_structure(state, pending, checked, quote, funding) do
     %{actor: actor, request: request, program: %Program{groups: [group]} = program} = pending
     seq = state.seq + 1
+
     launch_actor =
       case Map.get(checked.effect, :aim_eye) do
         nil -> actor
         aim_eye -> %{actor | eye: aim_eye}
       end
 
-    case Structures.launch(state, launch_actor, request, group, checked.effect.target, quote, state.magic) do
+    case Structures.launch(
+           state,
+           launch_actor,
+           request,
+           group,
+           checked.effect.target,
+           quote,
+           state.magic
+         ) do
       {:ok, launch, state} ->
         body =
-          Structures.body(group, state.magic, actor, launch,
-            MmoContracts.ServerTime.server_us(state.server_clock), Map.get(actor, :combat_scope))
+          Structures.body(
+            group,
+            state.magic,
+            actor,
+            launch,
+            MmoContracts.ServerTime.server_us(state.server_clock),
+            Map.get(actor, :combat_scope)
+          )
           |> Structures.sampled(actor)
 
         s =
@@ -1044,6 +1076,7 @@ defmodule VoxelRegion.World.Casting do
 
         entry = Structures.entry(s, body, quote) |> Supply.bind(actor, group)
         created_mj = Structures.stored_mj(%{s.id => entry})
+
         # 电磁加速的电弧损耗属于建构物理支出中的耗散热，记入施法者脚下废热以保持总账精确闭合。
         waste_mj = quote.total_mj - quote.physical_mj + Map.get(quote, :em_arc_loss_mj, 0)
 
@@ -1081,11 +1114,14 @@ defmodule VoxelRegion.World.Casting do
                outcome: nil,
                record: %{live: 0, outcome: 0, fail_step: 0},
                extra: %{structures: %{s.id => Structures.record(body, entry.wire, 1)}},
-               log: "outcome=built sid=#{inspect(s.id)} created_mj=#{created_mj} waste_mj=#{waste_mj}"
+               log:
+                 "outcome=built sid=#{inspect(s.id)} created_mj=#{created_mj} waste_mj=#{waste_mj}"
              }) do
           {{:ok, _} = reply, settled} ->
-            # 动量切片 3（设计 §8.3）：仅在事务提交成功后向施法者交付反冲 J_recoil = -m_p·v_0。
-            dispatch_throw_recoil(settled, seq, actor, body)
+            # 只有手边发射由施法者承受反冲，贴墙零时接触也一样。
+            if group.form_anchor.id == "anchor.hand" do
+              dispatch_throw_recoil(settled, seq, actor, body)
+            end
 
             # 贴墙零时有初速发射：提交出生记录后立即走统一接触结算出口，避免绕过首碰伤害与接触规则。
             settled =
@@ -1113,7 +1149,12 @@ defmodule VoxelRegion.World.Casting do
     end
   end
 
-  defp dispatch_throw_recoil(state, seq, %{cid: cid, identity: identity, life_generation: life} = actor, body) do
+  defp dispatch_throw_recoil(
+         state,
+         seq,
+         %{cid: cid, identity: identity, life_generation: life} = actor,
+         body
+       ) do
     backend = Map.get(state, :projectile_backend)
 
     with j when j != nil <- Momentum.throw_recoil(body.mass_g, body.velocity),
@@ -1213,20 +1254,21 @@ defmodule VoxelRegion.World.Casting do
         anima_ledger: Map.get(extra, :anima_ledger, before.anima_ledger)
     }
 
-    txn = %{
-      seq: seq,
-      entries: [],
-      coarse: [],
-      property_states: rows,
-      thermal: settlement.thermal,
-      caster_energy: %{cid => settlement.left_mj},
-      casts: %{cid => settlement.record}
-    }
-    |> Map.merge(extra)
-    |> then(fn txn ->
-      # 余次只发布新结构，不能重复结束首发读条或覆盖后来的施法。
-      if Map.get(checked.effect, :index, 0) > 0, do: Map.delete(txn, :casts), else: txn
-    end)
+    txn =
+      %{
+        seq: seq,
+        entries: [],
+        coarse: [],
+        property_states: rows,
+        thermal: settlement.thermal,
+        caster_energy: %{cid => settlement.left_mj},
+        casts: %{cid => settlement.record}
+      }
+      |> Map.merge(extra)
+      |> then(fn txn ->
+        # 余次只发布新结构，不能重复结束首发读条或覆盖后来的施法。
+        if Map.get(checked.effect, :index, 0) > 0, do: Map.delete(txn, :casts), else: txn
+      end)
 
     case Log.append_log(before, next, txn, {:character, cid}) do
       :ok ->
@@ -1278,7 +1320,8 @@ defmodule VoxelRegion.World.Casting do
   defp cast_cold_reject(thermal, _foot, energy) when energy <= 0, do: thermal
 
   defp cast_cold_reject(thermal, foot, energy),
-    do: thermal |> Thermal.deposit_heat(foot, energy) |> Thermal.ledger(:cast_cold_reject_j, energy)
+    do:
+      thermal |> Thermal.deposit_heat(foot, energy) |> Thermal.ledger(:cast_cold_reject_j, energy)
 
   # ---------------------------------------------------------------------------
   # 校验、作用面与施放处读数
@@ -1584,7 +1627,12 @@ defmodule VoxelRegion.World.Casting do
   （`Structures.flight_horizon_s/4`，与出手时的弹道预测同一上界）；其余程序为空。预计寿命只取决于程序与施法者所在格的
   气候温度（`Cost` 的 life_s 不读形成距离），所以这里以形成距离 0 报价，与结算时的报价给出同一 life_s。
   """
-  def flight_keys(state, %{program: %Program{kind: :structure, groups: [group]} = program}, actor, request) do
+  def flight_keys(
+        state,
+        %{program: %Program{kind: :structure, groups: [group]} = program},
+        actor,
+        request
+      ) do
     quote = Cost.quote_structure(program, state.magic, site(state, actor, 0.0))
 
     case Structures.flight_plan(actor, request, group, quote, state.magic) do

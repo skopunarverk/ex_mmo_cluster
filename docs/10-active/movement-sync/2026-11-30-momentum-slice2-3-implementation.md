@@ -17,7 +17,7 @@
 2. **切片 3（跨 owner 弹体、爆发冲击波与投掷反冲）**：
    - `Semblance.velocity/3` 与重力功账；替换 `Structure.settle_kinetic/1` 为唯一接触分账（§8.2，目标动能增量不再重复计热）；带 `mass` 标签的投射物命中角色时通过 `Projectiles` 冻结收据同时交付冲量 `J`、机械外伤与剩余热账。
    - **爆发冲击波（E3 能量预算法）**：结构终止释放 $E \ge 25\text{ kJ}$ 产生爆发时，按候选目录常数 $\eta_{\text{mech}} = 0.15$ 分出机械能份额，异步收集爆发半径内活体目标，在 `World` 权威体素态执行 `Tools.body_occluded?` 遮挡裁剪与立体角 $\Omega_t / 4\pi$ 分配（单目标上限 50%，总和归一化 $\le 1$），反解 $J = m_t(-v_r + \sqrt{v_r^2 + 2E_t/m_t})$ 经 `Player.receive_effect/2` 径向击飞；未被目标截获与被拒绝份额回落环境热，能量账严格闭合。
-   - `act.throw` 反冲：发射带质量结构（`mass_g > 0`）时异步向施法者交付 $J_{\text{recoil}} = -m_p v_0$（`source_kind = 3`，自作用绕过 `combat_scope` 门禁）。
+   - `act.throw` 反冲按[设计 §8.3](2026-11-04-momentum-contact-design.md)限定为手边发射，异步交付给施法者（`source_kind = 3`，自作用绕过 `combat_scope` 门禁）。
 
 ## 2. 候选标定与实施决策
 
@@ -40,6 +40,9 @@
 5. **实机魔法联合演练录屏**：隔离 WSL `voxim_server` + 实机 UE5.8 `L_Qinglan` 施放魔法（`fireball` / `hot_throw` 爆发冲击波），录屏验证**被魔法炸飞 → 空中 `LeftControl` 蓄势缓冲落地 / 撞墙二次伤 / 墙后遮挡免疫**。
 
 ## 4. 进度日志
+
+- 2026-12-13 青岚 take02：参考 [Box2D 的单体冲量接口](https://box2d.org/documentation/group__body.html)显式指定受力体的做法。由 `Casting` 在创建成功后按原始形成锚决定是否向施法者交付，保留既有动量计算和独立接触结算，不从弹速、飞行时长或施法者身份推断受力体。
+  WSL 在 `apps/voxel_region` 执行 `mix test test/magic_sky_lightning_test.exs --no-start`。每例独立 World 经正式施放入口和出生事务观察弹体，以角色、时钟和投射物后端替身核对手边火球、超电磁炮的精确冲量及神雷、火雨首发与续发、格面发射的零反冲。证据和版本见 `.demo/observe/fix-volley-recoil/`，不覆盖 UE 或真实角色移动。
 
 - 2026-11-30：完成两仓代码接缝只读审计与本实施稿，开始按 2a → 2b → 2c → 2d → 3 实施。
 - 2026-12-01：完成 Slice 2（Rust 核站地静摩擦阈值 `J_brace = μ_k·m·g·0.34` + 6 元组 NIF + Hello 51 `Movement.Impulse` / `Voxel.Relocate.flags` 双端编解码与黄金字节 + 服务端 `Player` 延迟单终态回执/归因/撤回/跨服随体搬运 + UE `MmoPrediction` / `VoxelM1Client` 预测重放）与 Slice 3（`Magic.Momentum` E3 爆发冲击波 + 体素遮挡 + 质量弹体非弹性接触分账 + `act.throw` 施法后坐力）。

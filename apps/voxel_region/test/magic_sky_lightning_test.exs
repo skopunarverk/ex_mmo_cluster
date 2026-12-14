@@ -2,11 +2,12 @@ defmodule VoxelRegion.MagicSkyLightningTest do
   @moduledoc """
   只测试。真实 World 使用发布配方向下释放导电结构。通过热电石的开路读数，
   区分世界中实际发生的热电变化与单纯的光柱表现。角色授权和时钟使用测试替身。
+  同一射线对照不同形成锚。投射物后端只记录交付，不模拟其他角色接触或移动。
   """
   use ExUnit.Case, async: false
 
   alias VoxelRegion.{TestSupport, World}
-  alias VoxelRegion.Magic.Catalog
+  alias VoxelRegion.Magic.{Catalog, Momentum, Program}
   alias VoxelRegion.TestSupport.{Actor, Log, Source, WorldClock}
 
   @fixtures Path.expand("fixtures/combustion", __DIR__)
@@ -17,6 +18,20 @@ defmodule VoxelRegion.MagicSkyLightningTest do
 
   @doc "共用测试时钟的同一时间线，服务器时间接口的单位为微秒。"
   def now(clock), do: WorldClock.now(clock) * 1_000
+
+  defmodule Backend do
+    @moduledoc "施法者身份取每例独立的测试进程，异步交付直接发回该进程。"
+    def deliver(hit), do: send(hit.actor.identity, {:delivered, hit})
+
+    def poll(shots, clock) do
+      now = MmoContracts.ServerTime.server_us(clock)
+
+      for {id, shot} <- shots do
+        age = (now - shot.t0_us) / 1.0e6
+        {id, shot.age_s, {:sample, age, shot.projectile_source, nil, now}}
+      end
+    end
+  end
 
   setup do
     root =
@@ -38,6 +53,7 @@ defmodule VoxelRegion.MagicSkyLightningTest do
       log: Log,
       clock: {WorldClock, clock},
       server_clock: {__MODULE__, clock},
+      projectile_backend: Backend,
       prefab_catalog_path: prefabs,
       property_catalog_path: Path.join(@fixtures, @materials),
       thermal_environment_path: Path.join(@fixtures, "environment-radiation.json"),
@@ -62,7 +78,9 @@ defmodule VoxelRegion.MagicSkyLightningTest do
     actor = %{
       cid: @cid,
       gate: self(),
-      identity: make_ref(),
+      identity: self(),
+      life_generation: 1,
+      position: {0.5625, 6.0, 1.5625},
       refresh: &Actor.tool_context/2,
       eye: {0.5625, 7.5, 1.5625},
       feet: {0.5625, 6.0, 1.5625},
@@ -72,13 +90,12 @@ defmodule VoxelRegion.MagicSkyLightningTest do
 
     actor = Map.put(actor, :player, start_supervised!({Actor, actor}))
     assert {:ok, _} = World.send_caster_state(w, @cid, 0, {self(), actor.identity})
-    %{w: w, actor: actor, clock: clock}
+    %{w: w, actor: actor, clock: clock, catalog: Catalog.load(Catalog.published_path())}
   end
 
-  test "天降神雷从准星落点上方生成，接触释放后热电石升温并产生开路电动势", c do
-    catalog = Catalog.load(Catalog.published_path())
-    assert %{program: program} = Enum.find(catalog.presets, &(&1.id == "sky_lightning"))
+  defp preset(c, id), do: Enum.find(c.catalog.presets, &(&1.id == id)).program
 
+  defp launch(c, program, aim \\ %{}) do
     # 视线与竖直方向有夹角。若错误沿用手边或准星方向，起点与落点均不符。
     norm = :math.sqrt(29.0)
 
@@ -96,6 +113,7 @@ defmodule VoxelRegion.MagicSkyLightningTest do
       material: 0
     }
 
+    query = Map.merge(query, aim)
     assert {:ok, %{material: 11} = hit} = World.tool_intent(c.w, c.actor, query)
 
     request =
@@ -106,7 +124,7 @@ defmodule VoxelRegion.MagicSkyLightningTest do
         client_intent_seq: 2,
         logical_scene_id: 1,
         action: 1,
-        catalog_digest: catalog.digest,
+        catalog_digest: c.catalog.digest,
         direction: query.direction,
         program: program
       })
@@ -116,7 +134,72 @@ defmodule VoxelRegion.MagicSkyLightningTest do
     assert_receive {:canonical_snapshot, ^ref, _}, 5_000
     actor = Map.merge(c.actor, %{received_us: now(c.clock), clock_node: node()})
     assert {:ok, %{outcome: nil}} = TestSupport.spell(c.w, actor, request)
-    assert [{id, %{caster: @cid, live: 1} = shot}] = Map.to_list(observe(c.w).structures)
+    birth()
+  end
+
+  defp birth do
+    assert_receive {:canonical_delta, %{transaction: %{structures: entries}}}, 5_000
+    assert [{id, %{caster: @cid, live: 1, massless: false} = shot}] = Map.to_list(entries)
+    refute shot.velocity == {0.0, 0.0, 0.0}
+    {id, shot}
+  end
+
+  for id <- ~w(fireball railgun_coin) do
+    test "手边发射 #{id} 只向本次施法者交付一次精确反冲", c do
+      program = preset(c, unquote(id))
+      assert {:ok, %{groups: [%{shape: [shape]}]}} = Program.decode_ir(program, c.catalog)
+      {{seq, 0}, shot} = launch(c, program)
+      expected = Momentum.throw_recoil(shape.params["mass_g"], shot.velocity)
+      caster = self()
+
+      assert_receive {:delivered,
+                      %{
+                        key: {:throw_recoil, _, ^seq},
+                        target: %{id: @cid, identity: ^caster, life_generation: 1},
+                        impulse_ns: ^expected,
+                        source_kind: 3
+                      }},
+                     5_000
+
+      refute_receive {:delivered, %{key: {:throw_recoil, _, _}}}
+    end
+  end
+
+  test "手边火球贴墙零时接触仍向施法者交付反冲", c do
+    assert {:ok, _} = World.apply_edits(c.w, [{{1, 7, 1}, 11}])
+    aim = %{direction: {1.0, 0.0, 0.0}, micro: {8, 60, 12}}
+    {{seq, 0}, shot} = launch(c, preset(c, "fireball"), aim)
+    assert shot.flight_s == 0.0
+    assert_receive {:delivered, %{key: {:throw_recoil, _, ^seq}, target: %{id: @cid}}}, 5_000
+  end
+
+  test "格面发射有初速的火球不向施法者交付反冲", c do
+    # 只把发布火球的〈握〉换成无引用的〈附〉，由正式入口解码并裁决格面。
+    <<2, 1, 1, 7::16, rest::binary>> = preset(c, "fireball")
+    {_, shot} = launch(c, <<2, 1, 1, 8::16, 255, rest::binary>>)
+    assert shot.anchor_type == 1
+    refute_receive {:delivered, %{key: {:throw_recoil, _, _}}}
+  end
+
+  test "火雨首发与后续两发都不向施法者交付反冲", c do
+    {first, _} = launch(c, preset(c, "fire_rain"))
+
+    ids =
+      for _ <- 1..2 do
+        WorldClock.advance(c.clock, 500)
+        {id, shot} = birth()
+        assert {0.0, -1.5, 0.0} == shot.velocity
+        id
+      end
+
+    assert length(Enum.uniq([first | ids])) == 3
+    refute_receive {:delivered, %{key: {:throw_recoil, _, _}}}
+  end
+
+  test "天降神雷从准星落点上方生成，施法者无反冲，接触释放后热电石升温并产生开路电动势", c do
+    {id, shot} = launch(c, preset(c, "sky_lightning"))
+    assert %{^id => ^shot} = observe(c.w).structures
+    refute_receive {:delivered, %{key: {:throw_recoil, _, _}}}
     assert :conduct in shot.coupling
     assert :flying in shot.status
     {x, y, z} = shot.origin

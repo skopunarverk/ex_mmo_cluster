@@ -308,7 +308,7 @@ pub fn query_bounds(p: &Profile, s: State, impulse_dv_bound: f64) -> Aabb {
        - 最终全部耗散为热量 $Q_{\text{mech\_heat}}$（机械变形耗散最终成为热，因此进入热账的总热 = 拟态显热 + 未用发光预算 + $Q_{\text{mech\_heat}}$，**不再把已经转给目标动能的 $\Delta K_{\text{target}}$ 重复计作热量**！）。
      - 若目标迎面高速撞向弹体导致 $\Delta K_{\text{target}} < 0$（目标自身动能也被弹体消耗），该额外损失归入 $E_{\text{mech\_loss}}$，账目仍严格闭合。
 3. **魔法 P4 反冲与推力接缝**：
-   - `act.throw` 赋予有质量拟态初动量 $p_0 = m_p v_0$ 时，施法者承受反冲 $J_{\text{recoil}} = -m_p v_0$，与拟态创建在同一 World 施放提交中冻结，并经 `Player.receive_effect/2` 投递给施法者；推力法术（`push`）按同样 `Movement.Impulse` 契约冻结供能预算并投递，悬停维持损耗、抬升 $mgh$ 与场源废热各自独立分账。
+   - 仅当形成锚为 `anchor.hand` 且 `act.throw` 赋予有质量拟态初动量 $p_0 = m_p v_0$ 时，施法者承受反冲 $J_{\text{recoil}} = -m_p v_0$，与拟态创建在同一 World 施放提交中冻结，并经 `Player.receive_effect/2` 投递给施法者。高空连施各发和格面发射均不向施法者交付发射反冲。推力法术（`push`）按同样 `Movement.Impulse` 契约冻结供能预算并投递，悬停维持损耗、抬升 $mgh$ 与场源废热各自独立分账。
 
 ## 9. 联网、回放、协议与跨 Owner 结算（切片 2 & 3 核心）
 
