@@ -258,3 +258,6 @@ flowchart LR
   - `mix format --check-formatted` 通过。`MIX_ENV=test mix compile --warnings-as-errors` 通过，编译零告警。
   - `cd apps/voxel_region && mix test test/magic_*_test.exs --no-start` 通过 223，失败 0，默认排除 3 项 `:load`。其中 P2-D 纯值 6、真实 World 加热 NIF 7。覆盖照度阈值、八米边界和最近八源、昼夜、遮挡、采煤点火、关阀断链、过渡、回折卸荷、同拍配额、E2、重放与压实，结构及链账整数差额为 0。
   - `cd apps/scene_server && mix test --no-start test/scene_server/movement/cast_action_test.exs` 通过 16，失败 0。`cd apps/mmo_contracts && mix test --no-start` 通过 305，失败 0。三个测试入口分别有 2、1、14 条既有测试告警。
+- **2026-12-13（P2-C 权威队籍注入，服务端回归）** 在 `2398fd93` 上移植 `b2be7573`，提交 `a78862cd`。单 Scene 配置与多 Scene 拓扑均注入 `WorldServer.Party.source/0`，Scene 在加入和跨区预建时传给 Player。报价、起手、检查、授权与热拍供能都按角色查询当前队号。未入队时用 `nil` 清除旧队号，查询失败或超出 50 ms 预算时返回 `:party_unavailable`。等级 1 比较结构落成队号与供能者当前队号。
+  - `party_supply_test.exs` 使用真实 Party 和 Player 供能回调，隔离持久化与聊天，验证入队放行、退队和解散后拒绝、服务停止时显式失败。`cast_action_test.exs` 使用队籍替身，验证入口自报队号被覆盖、前摇中退队在授权时清空队号。未运行跨节点或 UE 联调。
+  - WSL Linux、OTP 29.1.2、Elixir 1.20.5、Voxim 移动核 `6caef449`。测试环境编译通过，World 5、Scene 27、Voxel 99、协议 313 项通过。协议首轮缺 M0 夹具，补齐同版夹具后复跑通过。根格式检查仍有基线 9 个文件未通过。目录 `Catalog.published_digest/0` 与文件 SHA256 均为 `000dd48c1c0bd6001d4fe0d93803020783c2e3422b9f8045d988716d200b44d2`，整个 `apps/voxel_region` 与基线一致。命令、原始日志与范围见 `.demo/observe/magic-p2-party-on-2398fd93/report.md`。

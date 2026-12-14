@@ -2585,8 +2585,7 @@ defmodule SceneServer.Movement.Player do
 
           send(
             state.authority_ref,
-            {:player_spell_request, ref, reply_to,
-             {:quote_cast, actor, request, reply_to}}
+            {:player_spell_request, ref, reply_to, {:quote_cast, actor, request, reply_to}}
           )
 
           {:noreply, state}
