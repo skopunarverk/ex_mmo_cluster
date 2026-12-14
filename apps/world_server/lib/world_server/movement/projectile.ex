@@ -6,7 +6,7 @@ defmodule WorldServer.Movement.Projectile do
   Player 接纳交付时 `receive_effect` 再复核一次；不另设第三处。
   """
   alias MmoContracts.Harm
-  alias SceneServer.Movement.{Player, Scene, ToolHit}
+  alias SceneServer.Movement.{Player, Scene}
   alias VoxelRegion.Magic.Semblance
 
   @doc """
@@ -26,47 +26,75 @@ defmodule WorldServer.Movement.Projectile do
     end)
   end
 
-  defp contexts(scene_id) do
-    with {:ok, route} <- WorldServer.Movement.route(scene_id),
-         {:ok, players} <- Scene.tool_candidates(route.scene_ref) do
-      for player <- players, {:ok, context} <- [Player.hit_context(player)], do: context
-    else
-      {:error, _} -> []
+  # 沿全集群已部署 Scene 路由收集可命中候选人物（单区未启动时优雅跳过），解决跨 Scene 弹丸对邻区玩家隐身。
+  defp all_contexts do
+    routes = Application.get_env(:world_server, :movement_routes, %{})
+
+    for {_scene_id, route} <- Enum.sort(routes),
+        {:ok, players} <- [safe_scene_call(fn -> Scene.tool_candidates(route.scene_ref) end)],
+        player <- players,
+        {:ok, context} <- [Player.hit_context(player)] do
+      context
     end
+  end
+
+  defp safe_scene_call(fun) do
+    fun.()
+  catch
+    :exit, {:noproc, _} -> {:error, :scene_unavailable}
+    :exit, {:nodedown, _} -> {:error, :scene_unavailable}
+    :exit, {:normal, _} -> {:error, :scene_unavailable}
+    :exit, {:shutdown, _} -> {:error, :scene_unavailable}
   end
 
   # 飞行体是 World 的结构形状（魔法 v2 切片 5，`VoxelRegion.World.Projectiles`）：施法者身份、弹道（origin、velocity、
   # massless）、t0、已推进时长与扫掠半径。没有寿命上限：飞行的终止（接触、衰竭、离开可读范围）都由 World 判定，
   # 这里只把墙钟时长推进到当前采样时刻。
+  #
+  # 规则口径：
+  # - 已离膛的玩家物理弹丸不受施法者随后死亡或切区影响：施法者仍存活时刷新其当前位置，否则沿用发射时冻结的 `source.position`。
+  # - 工坊轨道炮等世界源（`kind: :world, cid: 0, identity: nil`）按发射位置与目标 `Harm` 战斗域判定命中，不虚构玩家身份。
   defp sample(s, clock) do
     source = s.projectile_source
-    targets = contexts(source.identity.scene_id)
+    targets = all_contexts()
     now = MmoContracts.ServerTime.server_us(clock)
     age = max(s.age_s, (now - s.t0_us) / 1.0e6)
+    world_source? = Map.get(source, :kind) == :world
 
-    actor =
-      Enum.find(
-        targets,
-        &(&1.id == source.cid and &1.identity == source.identity and
-            &1.life_generation == source.life_generation and &1.status != :dead)
-      )
+    live_actor =
+      if world_source? do
+        nil
+      else
+        Enum.find(
+          targets,
+          &(&1.id == source.cid and &1.identity == source.identity and
+              &1.life_generation == source.life_generation and &1.status != :dead)
+        )
+      end
+
+    actor_pos = if live_actor, do: live_actor.position, else: source.position
+    actor = if live_actor, do: Map.put(source, :position, live_actor.position), else: source
+
+    eligible_targets =
+      for target <- targets,
+          world_source? or target.id != source.cid,
+          target.status != :dead,
+          Harm.permitted?(target.scope, actor_pos, target.position) do
+        target
+      end
 
     hits =
-      if actor do
+      if age > s.age_s do
         for {t0, t1, a, b} <- Semblance.flight_segments(s, age),
-            target <- targets,
-            target.id != source.cid,
-            target.status != :dead,
-            Harm.permitted?(target.scope, actor.position, target.position),
-            {:ok, t} <- [ToolHit.sweep(a, b, s.radius_m, target.position, target.profile)],
+            target <- eligible_targets,
+            {:ok, t} <- [Semblance.segment_capsule(a, b, s.radius_m, target.position, target.profile)],
             do: {(t0 + (t1 - t0) * t - s.age_s) / (age - s.age_s), target}
       else
         []
       end
 
     hit = Enum.min_by(hits, fn {t, target} -> {t, target.id} end, fn -> nil end)
-    actor = if actor, do: Map.put(source, :position, actor.position), else: source
-    {:sample, age, actor, hit, now}
+    {:sample, age, actor, hit, now, eligible_targets}
   end
 
   @doc "动量切片 3（E3）：异步收集全集群当前存活角色的实时上下文（位置、速度、质量、胶囊），供 World 裁决爆发冲击波。"
@@ -74,7 +102,7 @@ defmodule WorldServer.Movement.Projectile do
     routes = Application.get_env(:world_server, :movement_routes, %{})
 
     for {_scene_id, route} <- Enum.sort(routes),
-        {:ok, players} <- [Scene.burst_candidates(route.scene_ref)],
+        {:ok, players} <- [safe_scene_call(fn -> Scene.burst_candidates(route.scene_ref) end)],
         player <- players,
         {:ok, context} <- [Player.hit_context(player)],
         context.status != :dead do
@@ -96,13 +124,13 @@ defmodule WorldServer.Movement.Projectile do
     end
   end
 
-  @doc "最终 World 事务之后向双方当前匹配生命/会话发送相同收据。"
+  @doc "最终 World 事务之后向双方当前匹配生命/会话发送相同收据（跳过无玩家身份的世界源）。"
   def notify(hit, seq) do
-    for {id, identity, life} <- [
+    for {id, %{scene_id: scene_id} = identity, life} <- [
           {hit.actor.cid, hit.actor.identity, hit.actor.life_generation},
           {hit.target.id, hit.target.identity, hit.target.life_generation}
         ] do
-      with {:ok, route} <- WorldServer.Movement.route(identity.scene_id) do
+      with {:ok, route} <- WorldServer.Movement.route(scene_id) do
         send(route.scene_ref, {:projectile_receipt, id, identity, life, hit, seq})
       end
     end

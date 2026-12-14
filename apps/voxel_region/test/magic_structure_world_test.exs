@@ -152,6 +152,11 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     @impl true
     def now(_), do: 0
     @impl true
+    def schedule(test, _, {:volley_step, _, _} = msg, delay) when is_pid(test) do
+      send(test, {:scheduled, msg, delay})
+      make_ref()
+    end
+
     def schedule(_, _, _, _), do: make_ref()
     @impl true
     def cancel(_, _), do: false
@@ -211,6 +216,7 @@ defmodule VoxelRegion.MagicStructureWorldTest do
 
   defp world_spec(root, opts) do
     {clock, opts} = Keyword.pop(opts, :clock)
+    {observer, opts} = Keyword.pop(opts, :timer_observer)
 
     world_opts =
       [
@@ -219,7 +225,7 @@ defmodule VoxelRegion.MagicStructureWorldTest do
         root: root,
         observer: self(),
         name: nil,
-        clock: {ManualClock, nil},
+        clock: {ManualClock, observer},
         property_catalog_path: Path.join(root, "properties.json"),
         thermal_environment_path: Path.join(root, "environment.json"),
         magic_catalog_path: Path.join(root, "magic.json")
@@ -426,21 +432,97 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     keys = [
       :structure_created_mj,
       :structure_heat_in_mj,
+      :structure_gravity_work_mj,
       :structure_light_mj,
       :anima_radiated_mj,
       :structure_leak_heat_mj,
       :structure_released_mj,
       :structure_body_mj,
+      :structure_mech_work_mj,
       :structure_stored_mj
     ]
 
     assert Enum.all?(keys, &is_integer(get.(&1))), inspect(Map.take(thermal, keys))
 
-    assert get.(:structure_created_mj) + get.(:structure_heat_in_mj) ==
+    assert get.(:structure_created_mj) + get.(:structure_heat_in_mj) +
+             get.(:structure_gravity_work_mj) ==
              get.(:structure_light_mj) + get.(:anima_radiated_mj) + get.(:structure_leak_heat_mj) +
                get.(:structure_released_mj) + get.(:structure_body_mj) +
-               get.(:structure_stored_mj),
+               get.(:structure_mech_work_mj) + get.(:structure_stored_mj),
            inspect(Map.take(thermal, keys))
+  end
+
+  test "连施锚复用无质量光弹：两次独立提交，余次不重开读条，重复定时消息无效", c do
+    c = restart(c, timer_observer: self())
+    fund(c, 1_000_000, 1_000_000)
+    subscribe(c)
+    <<2, 1, 1, 7::16, rest::binary>> = bolt()
+    bytes = <<2, 1, 1, 65::16, 2, 50::16, 3000::16, 0::16, rest::binary>>
+    before = energy(c)
+    assert {:ok, %{caster: quote}} = spell(c, @ground_micro, bytes, action: 0, at: 1_500_000)
+    assert quote.rejects == []
+    {first, record} = build_program(c, @ground_micro, bytes, 2_000_000)
+    assert record.origin == {2.5, 4.0, 2.5}
+    assert record.velocity == {0.0, -30.0, 0.0}
+    assert_in_delta before - energy(c), quote.quote_j / 2, 1.0e-6
+    assert_receive {:scheduled, msg, 500}
+    send(c.w, msg)
+    assert_receive {:canonical_delta, %{transaction: %{structures: entries} = txn}}, 5_000
+    assert [{second, %{origin: origin, live: 1}}] = Map.to_list(entries)
+    assert origin == record.origin and second != first
+    refute Map.has_key?(txn, :casts)
+    assert_in_delta before - energy(c), quote.quote_j, 1.0e-6
+    seq = World.seq(c.w)
+    send(c.w, msg)
+    assert World.seq(c.w) == seq
+    refute_received {:scheduled, _, _}
+  end
+
+  test "正式火雨预设每发占一个在飞名额，满额即停，未生成的余次不扣费", c do
+    c = restart(c, timer_observer: self())
+    fund(c, 2_000_000, 1_000_000)
+    subscribe(c)
+    rain = Enum.find(Catalog.load(@catalog).presets, &(&1.id == "fire_rain"))
+    assert {:ok, %{caster: quote}} = spell(c, @ground_micro, rain.program, action: 0, at: 1_500_000)
+    before = energy(c)
+    {first, record} = build_program(c, @ground_micro, rain.program, 2_000_000)
+    assert record.origin == {2.5, 5.5, 2.5}
+    # 解 4.5 = 1.5 t + 4.905 t²。第二颗到时第一颗仍在飞，然后冻结飞行时钟以撞到三颗上限。
+    assert_in_delta record.flight_s, 0.817, 0.001
+    fly(c, 0.5)
+    assert :flying in observe(c.w).structures[first].status
+
+    for count <- 2..3 do
+      assert_receive {:scheduled, msg, 500}
+      send(c.w, msg)
+      assert_receive {:canonical_delta, %{transaction: %{structures: entries}}}, 5_000
+      assert [%{origin: {x, 5.5, z}, velocity: {_, vy, _}, live: 1}] = Map.values(entries)
+      radius2 = (x - 2.5) ** 2 + (z - 2.5) ** 2
+      assert vy == -1.5 and radius2 > 0 and radius2 <= 1.4 * 1.4
+      assert Enum.count(observe(c.w).structures, fn {_, shot} -> :flying in shot.status end) == count
+    end
+
+    assert_receive {:scheduled, fourth, 500}
+    log = capture_log(fn ->
+      send(c.w, fourth)
+      assert_in_delta before - energy(c), 3 * quote.quote_j / 16, 1.0e-6
+    end)
+    assert log =~ "reason=:flight_quota"
+    refute_received {:scheduled, _, _}
+  end
+
+  test "角色离场后已经投递的余次失效", c do
+    c = restart(c, timer_observer: self())
+    fund(c, 1_000_000, 1_000_000)
+    subscribe(c)
+    rain = Enum.find(Catalog.load(@catalog).presets, &(&1.id == "fire_rain"))
+    build_program(c, @ground_micro, rain.program, 2_000_000)
+    assert_receive {:scheduled, msg, 500}
+    after_first = energy(c)
+    send(c.w, {:caster_presence, @cid, c.a.player, :absent})
+    send(c.w, msg)
+    assert energy(c) == after_first
+    refute_received {:scheduled, _, _}
   end
 
   test "W4-1 灯经 spell_intent 建成：扣费 = 报价；同一事务里施放记录 live 0 与结构记录 live 1；load 56、温度 0、发光 100 W", c do

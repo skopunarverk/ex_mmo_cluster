@@ -340,3 +340,114 @@ flowchart LR
 共 1200 拍、285004 步，超过 100 µs 的 88 次（0.03088%）全部计入。含拍首和全部同序日志的结构整拍 p50 / p95 / max 分别为 a 3771 / 6261 / 8476、b 3789 / 6030 / 8470、L8-2 3885 / 6218 / 11552 µs。L8-2 高温反例实测 30 拍。单步平均增加 0.53–0.81 µs，L8-2 分区峰值增加 5322 µs，均在门槛内。两次独立运行不能证明零耗时变化或单独归因于 P2-C/D；标准负载仍是热节点、定时火种和灯，新增端口组合由定向用例覆盖，未测全部结构同时供能、采光或触发展开的极限负载。原性能例外保持关闭。
 
 主机 UDP 端点基线 108，验收前 107，运行期间 109 和 106，结束 106。未创建 Gate / QUIC 服务。临时 PG、测试 VM、导出的移动内核与隔离构建目录均已清理。未推送或合入 master。
+
+## 合并主干与统一目录
+
+目标为在 5f1337f6 所在隔离分支保留双亲历史合入 0cb03a58。实际 merge-base 为 afc81198，2fb40cc7 对应两边已经共有的电磁结算内容，可作为逐文件校对参照。保留主干机制、载具、物理与 [连施合同](2026-12-13-bounded-volley.md)，以及前述 P2 端口、日志增量和负载门禁；不切换主工作树，不改客户端。
+
+目录沿用两个父版本的 v6、IR v2、三类下标和 SHA256 文件命名。以 P2-D 的符号、信号、旋钮和预设顺序为前缀，追加主干新符号与预设。保留 P2-C 所需的双能量槽、P2-D 允许关闭的 glow.power 调节范围，保持出生槽不变。先以两个原始文件按稳定身份核对新目录并集，再检查现有报价、回放、动量、机构和 Scene 接口；保留两方历史 JSON。重点验证重力结算和供能账不会丢失或重复，连施子体读取修改后的权威状态。最后在 WSL 独占临时库跑三档原命令，默认预热及窗口，原门槛全保留。
+
+### 合并接缝与验收前剖析
+
+- 实际十个冲突文件包括契约测试、魔法目录、报价、纯结构、施法、投射物、结构编排与三份测试。对 Player、Observation、Thermal、MagicAdmission、HeatCommit 和结构 World 测试的自动合并逐项复核。主干的机构、吊灯和载具保留原 owner。离线 CouplingProgram 固定在 596cab4c 上解释 65、66，线上 65 仅表示 anchor.volley。连施仍按每个子体独立授权、扣款和发布；人物射线用新接口的 cid 模式，接收器用 :receiver。
+- 投射物按首个真实命中裁剪吸收路径，保留主干连续接触与位姿结算。存活者只算一次结构步进；有质量飞行体的终止或分裂按主干规则用结清重力的候选重新求值。预付链、退热、机械功预留、触发预算与日志只消费最终结果一次，远程动作落库后才执行延迟冲击任务。热账新增重力功仍用原顺序整数归约，供能与重力共同计入守恒。折叠标志、光感及缺席接触压力分别保留。短后像完整性保护未动。
+- 初次扩大测试覆盖主干新增的动量、机构与载具，73/75。旋转门用例仍调用已更名的射线入口，已改为同一 cid 语义；未单独配置魔法目录的工坊世界在即时接触时把 nil 传给响应内核，改为统一使用既有 catalog_for。两条反例均由红转绿。第一次正式负载 L8-2 p99.9 为 108 µs，超出 100 µs；同期回调 p95 为 72421 µs、追加 p95 为 52691 µs。窗口间波动不能直接归于某个函数。保留失败窗口，另取该档冻结拍核实实际成本。检查发现热路径对同一状态计算三次修复单价、两次修复上限，空供能亦执行容量计算，空响应分配临时列表。依据前文 OTP 分配准则复用同一拍的纯值结果，保持冷分支原顺序和完整墙钟。用冻结输入严格比对结果和事件，再重跑回归与完整窗口。
+
+### 统一 v6 发布物
+
+`apps/voxel_region/priv/magic/000dd48c1c0bd6001d4fe0d93803020783c2e3422b9f8045d988716d200b44d2.json`
+
+- SHA256 为 `000dd48c1c0bd6001d4fe0d93803020783c2e3422b9f8045d988716d200b44d2`，保留全部前导零。Catalog.published_digest/0 与 published_path/0 使用该发布物。分支历史目录均按原路径原字节保留。客户端同步由主控安排。
+- 逐字段比较两份父目录。顶层仅 symbols、reserved_symbols、signals、knobs、presets 及 limits 有差异。以 d39a545d 为前缀，保留 17/20/21/22/28/32 已发布定义；追加 7903d8e8 的 65 anchor.volley 及 fire_rain、steam_mist、sky_lightning。已发布 35、预留 13、封存 18，共 66 项，0..65 无重复无空洞。全部符号参数槽和预设程序字节不变。共享的前 25 个预设没有重复，P2-C/D 的 7 个和主干的 3 个均保留，共 35 个。16 个信号与 12 个旋钮的 code 分别连续覆盖 0..15 和 0..11。glow.power 沿用 P2-D 的调节下界 0，出生槽未变；n_energy 沿用 P2-C 的 2，其余限制相同。
+- 新增父目录对照用例，检查旧摘要、符号、封存、信号、旋钮和预设字节。另用 `MIX_ENV=test mix run --no-start` 遍历 priv/magic，逐个 Catalog.load、核对文件名并用各自目录 Program.diagnose_ir。12 个文件、合计 278 个预设实例全部成功（history）。
+
+### 性能修正与最终验收
+
+初跑 seed 39053，790.7 s，结果 1/3。a、b、L8-2 的 p99.9 分别为 122、84、108 µs，只有该项失败（accept 目录）。独立诊断用默认预热后的短窗口截取 L8-2 第 118 拍；短窗没有覆盖高温反例，不作为正式验收。复用同拍修复单价和修复上限、保留原浮点顺序线性计算邻居项，无供能和无触发时跳过无效更新。223 个结构的冻结拍用原始时间读数在前后各回放 140 次，热状态与 extra 确定性 ETF、无耗时字段的事件文本 cmp 一致。整段 reductions 中位 225817 → 209697，分区总步进中位 1316 → 1007 µs，结构整拍中位 2660 → 2035 µs，纯步进每拍归属堆字 120515 → 116278（pre、post）。实际窗口还受宿主负载与磁盘影响，不将全部变化归因于代码。
+
+本轮证据目录为 `.demo/observe/magic5/`，最终日志在 `validated/`。WSL Linux 原生，OTP 29、Elixir 1.20.5、i7-13700F，24 调度器，独占 PostgreSQL 14.24，127.0.0.1:58155。按合入主干的 CI 固定版本 610f5fb7 导出 Voxim 移动内核和空间常量，Scene 使用隔离目录构建，避免向邻接客户端生成头文件。常规体素回归在分配的工作树内执行。最终压测使用 WSL 本地隔离构建副本，按暂存树导出核对四应用、配置与构建文件，895 个文件逐字节相同。测试未启动 Gate/QUIC，独占测试库随 VM 销毁，临时 PG、构建副本与本轮探针已清理。主机 UDP 端点基线 99，期间采样 100–115，结束 110。
+
+|目录|命令|结果|
+|---|---|---|
+|mmo_contracts、scene_server、voxel_region 各自目录|`MIX_ENV=test mix compile --warnings-as-errors`|各自通过，门禁 0 警告（gate-*）|
+|mmo_contracts|`mix test --no-start test/mmo_contracts/magic_wire_test.exs`|22 passed|
+|scene_server|`mix test --no-start test/scene_server/movement/cast_action_test.exs`|16 passed|
+|voxel_region|`mix test --no-start test/magic_*_test.exs`|267 passed，3 个 load 另跑|
+|voxel_region|`mix test --no-start test/overlay_log*_test.exs test/page_*_test.exs test/thermal*_test.exs test/momentum_slice*_test.exs test/prefab_mechanism_test.exs test/coupled_mechanism_test.exs`|192 passed，8 excluded|
+|voxel_region|`mix test --no-start test/electromagnetism_test.exs test/momentum_magic_wiring_batch1*_test.exs test/vehicle_*_test.exs test/mechanism_auto_trim_test.exs test/workshop_mechanism_test.exs test/world_mechanisms_test.exs test/coupled_assembly_test.exs`|81 passed|
+|voxel_region|`mix test --no-start --only load test/magic_load_test.exs`|**3/3 passed**，787.0 s|
+
+测试文件的既有类型反例、浮点模式、未用 Logger、可选 eprof 和第三方依赖准备告警独立于三应用编译门禁。最终负载 seed 99615，2026-12-13 本机 21:02:18 至 21:15:26，L8-2、b、a 串行，整轮超时 1100 s，无 LOAD_* 覆盖或额外诊断，保持 60 s 预热、两路订阅及真实写库。b 与 L8-2 的实际目录摘要与新发布物完全相同，a 按既有 B=512 规则在新目录上派生探针（摘要 2feebe24…）。原始日志及三份 JSON 位于 `validated/accept/`，已按日志中的实际输出路径和对应判定逐项核对。
+
+|档|完成拍 / 窗口|结构 / 热节点 / 规则 p50|步数|单步平均 µs|p50 / p95 / p99 / p99.9 / max µs|大于 100 µs 次数|
+|---|---:|---:|---:|---:|---:|---:|
+|a|480/480 · 240 s|256 / 16 / 64|123724|5.76|4 / 11 / 32 / **82** / 4099|56|
+|b|480/480 · 240 s|224 / 16 / 64|107520|5.58|5 / 9 / 25 / **67** / 272|35|
+|L8-2|240/240 · 120 s|224 / 16 / 64|53760|6.16|5 / 11 / 33 / **83** / 338|25|
+
+|档|分区合计 p50 / p95 / max µs|结构整拍 p50 / p95 / max µs|热事务 p95 B|World 回调 p95 µs|子步/50 ms 最大|积压变化|判定|
+|---|---:|---:|---:|---:|---:|---:|---|
+|a|1221 / 2491 / 7834|3839 / 6906 / 22595|13825|22622|1.0000000000000018|0|通过|
+|b|1143 / 1676 / 2132|3690 / 5837 / 7895|12042|18434|1.0000000000000007|0|通过|
+|L8-2|1242 / 1867 / 2685|3922 / 6009 / 7644|9628|17929|1.4444444444444446|0|通过|
+
+完整覆盖 1200 拍、285004 步，116 步超过 100 µs（0.04070%），L8-2 有 30 拍高温反例。仍按批准的 p99.9 门槛判断，绝对最大值包含调度尾部，不能据此声称硬实时。原性能例外保持关闭。标准负载没有替代 UE 演示、多人联网或以所有新预设同时满载为目标的性能测试。
+
+<details>
+<summary>相对 0cb03a58 的 49 个文件（A 新增，M 修改）</summary>
+
+两路历史比基于 2fb40cc7 估计的范围更宽。包括原分支已有的页、快照、热 NIF、运行配置及启动权限差异，无 city_plan 或 liquids 文件。主控快进前仍需在主工作区按实时脏文件集合复核。可由 `git diff --name-status 0cb03a58 <合并提交>` 重建。
+
+```text
+M	Dockerfile
+M	apps/mmo_contracts/lib/mmo_contracts/voxel/payload.ex
+M	apps/scene_server/lib/scene_server/movement/player.ex
+M	apps/scene_server/test/scene_server/movement/cast_action_test.exs
+M	apps/voxel_region/lib/voxel_region/magic/catalog.ex
+M	apps/voxel_region/lib/voxel_region/magic/cost.ex
+M	apps/voxel_region/lib/voxel_region/magic/program.ex
+M	apps/voxel_region/lib/voxel_region/magic/structure.ex
+M	apps/voxel_region/lib/voxel_region/world.ex
+M	apps/voxel_region/lib/voxel_region/world/README.md
+M	apps/voxel_region/lib/voxel_region/world/casting.ex
+M	apps/voxel_region/lib/voxel_region/world/edits.ex
+M	apps/voxel_region/lib/voxel_region/world/heat_commit.ex
+A	apps/voxel_region/lib/voxel_region/world/light_sample.ex
+M	apps/voxel_region/lib/voxel_region/world/log.ex
+M	apps/voxel_region/lib/voxel_region/world/magic_admission.ex
+M	apps/voxel_region/lib/voxel_region/world/observation.ex
+M	apps/voxel_region/lib/voxel_region/world/page_load.ex
+M	apps/voxel_region/lib/voxel_region/world/pages.ex
+M	apps/voxel_region/lib/voxel_region/world/projectiles.ex
+M	apps/voxel_region/lib/voxel_region/world/structures.ex
+A	apps/voxel_region/lib/voxel_region/world/supply.ex
+M	apps/voxel_region/lib/voxel_region/world/thermal.ex
+M	apps/voxel_region/lib/voxel_region/world/window_snapshot.ex
+M	apps/voxel_region/native/voxim_thermal/src/lib.rs
+A	apps/voxel_region/priv/magic/000dd48c1c0bd6001d4fe0d93803020783c2e3422b9f8045d988716d200b44d2.json
+A	apps/voxel_region/priv/magic/d39a545d70621e3d6940e31c7f3e2d1f35e5d5ac410506362b4a7817f3eb104e.json
+A	apps/voxel_region/priv/magic/f0a65c1d0a722842ed2f4cc387122ed213e3edbc9a637c2b806b344129b8e8e9.json
+M	apps/voxel_region/test/electromagnetism_test.exs
+M	apps/voxel_region/test/magic_load_test.exs
+M	apps/voxel_region/test/magic_p2b_test.exs
+A	apps/voxel_region/test/magic_p2c_test.exs
+A	apps/voxel_region/test/magic_p2c_world_test.exs
+A	apps/voxel_region/test/magic_p2d_test.exs
+A	apps/voxel_region/test/magic_p2d_world_test.exs
+A	apps/voxel_region/test/magic_step_trace_test.exs
+M	apps/voxel_region/test/magic_structure_neighbors_test.exs
+M	apps/voxel_region/test/magic_structure_world_test.exs
+M	apps/voxel_region/test/magic_v3_ports_test.exs
+M	apps/voxel_region/test/momentum_magic_wiring_batch1a_test.exs
+A	apps/voxel_region/test/support/magic_step_trace.exs
+A	apps/voxel_region/test/support/magic_world.exs
+M	apps/voxel_region/test/support/world_fixtures.exs
+M	apps/voxel_region/test/test_helper.exs
+M	config/runtime.exs
+M	docs/00-current-truth/impl/known_gaps.md
+M	docs/10-active/magic/2026-12-06-magic-p2-ports-and-rules-decision.md
+A	docs/10-active/magic/2026-12-13-magic-high-concurrency-opt-decision.md
+M	rel/overlays/bin/server
+```
+
+</details>

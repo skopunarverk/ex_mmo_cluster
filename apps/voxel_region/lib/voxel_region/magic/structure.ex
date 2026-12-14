@@ -1005,6 +1005,8 @@ defmodule VoxelRegion.Magic.Structure do
   end
 
   # 当前热拍内已结算的吸收与内核热通量共用吞吐。吸收可在两次热提交之间发生。
+  defp intake(_s, 0, _heat_mj), do: 0
+
   defp intake(s, offer, heat_mj) do
     phi = trunc(s.phi_cap_w * @tick_ms) - abs(heat_mj) - s.absorbed_mj
     capacity = capacity_mj(s) - s.e_op_mj - abs(s.e_th_mj + heat_mj)
@@ -1171,7 +1173,7 @@ defmodule VoxelRegion.Magic.Structure do
 
     # 第 0′ 步：干预活动按拍首 E_op 预付并立即扣除（§5.3.3 v2.9 A1）；目标收到的场存续即同一个 t_eff。
     {activity, field_s} = prepayment(s, tick)
-    s = %{s | e_op_mj: s.e_op_mj - activity}
+    s = if activity == 0, do: s, else: %{s | e_op_mj: s.e_op_mj - activity}
 
     # 第 2 步：热份额吃进内核净热（换算 mJ 时四舍五入、半数远离零，残差单列）。
     heat_mj = round(net_heat_j * 1000)
@@ -1182,7 +1184,10 @@ defmodule VoxelRegion.Magic.Structure do
     feed_w = if closed, do: 0, else: feed_w
     input_power_w = round(accepted / @tick_ms)
     absorbed_power_w = round(s.absorbed_mj / @tick_ms)
-    s = %{s | e_th_mj: s.e_th_mj + heat_mj, e_op_mj: s.e_op_mj + accepted, absorbed_mj: 0}
+    s =
+      if heat_mj == 0 and accepted == 0 and s.absorbed_mj == 0,
+        do: s,
+        else: %{s | e_th_mj: s.e_th_mj + heat_mj, e_op_mj: s.e_op_mj + accepted, absorbed_mj: 0}
 
     # 第 4 步：〈汲〉温差取能（P2-A，设计 §5.2）：按卡诺效率 η = 1 − T_low/T_high 从热份额与环境温差转入 E_op，
     # 每拍产出 ≤ 0.8·P_run·Δt（不能净覆盖底费），严格热力学闭账。
@@ -1220,7 +1225,8 @@ defmodule VoxelRegion.Magic.Structure do
 
     # 第 9 步：自动过载泄放（P2-A，设计 §5.5）：有〈泄〉且剩余次数 > 0，当 x ≥ 0.95 或欠账 ≥ 0.4 时沿泄放方向卸荷到 0.9·x*。
     effective_env = env + Enum.sum(Enum.map(fields, &(&1.env * &1.seconds / @tick_s)))
-    x_star = steady_load(s, effective_env, feed_w, catalog)
+    # 本拍修复上限只取决于额定参数及供能功率，不随第 7、8 步的支出改变。
+    x_star = steady_load_at_cap(s, effective_env, line.repair_cap, rt)
     {s, auto_vent_requests, auto_vent_out} = auto_vent(s, x_star, rt)
 
     # 第 10 步：终止检查。x* 用本拍按存续时长加权的 env（§7.3“按存续时长比例计入”）。
@@ -1317,8 +1323,8 @@ defmodule VoxelRegion.Magic.Structure do
   # 调用方再把 debt_int 截到不超过 debt（§5.1“始终 ≤ debt”）。
   defp line(s, x, env, fields, feed_w, %Catalog{runtime: rt} = catalog) do
     unit_rate = disruption_rate(s, x, 1, catalog)
-    repair_cap = repair_cap(s, feed_w, catalog)
     unit_cost = repair_unit_cost_j(s, catalog)
+    repair_cap = repair_cap_at_cost(s, feed_w, unit_cost)
     base_rate = unit_rate * env
     base_over = max(0.0, base_rate - repair_cap)
 
@@ -1916,6 +1922,58 @@ defmodule VoxelRegion.Magic.Structure do
   def contact_enabled?(_), do: false
 
   @doc """
+  计算击溃当前 `cpl.contact` 结构所需的最小整数载荷（mJ，与 `apply_contact_load/3` 共用同一微单位取整与严格小于判定）。
+  非运行态或未开启接触层时返回 `:none`。
+  """
+  @spec break_load_mj(t(), Catalog.t()) :: {:ok, pos_integer()} | :none
+  def break_load_mj(
+        %__MODULE__{status: :running, contact_layer: %{enabled: true} = layer} = s,
+        %Catalog{runtime: rt}
+      ) do
+    cap_break = max(1, layer.load_cap_mj - layer.absorbed_mj)
+
+    debt_break =
+      if rt.segment_debt_limit > 0 and rt.coherence_loss_per_debt > 0 do
+        need_debt_micro =
+          max(0.0, (1.0 - rt.coherence_min) / rt.coherence_loss_per_debt * @micro - s.debt_micro)
+
+        est =
+          need_debt_micro
+          |> Kernel./(rt.segment_debt_limit * @micro)
+          |> Kernel.*(layer.load_cap_mj)
+          |> floor()
+          |> max(1)
+          |> min(cap_break)
+
+        refine_break_load_mj(s, layer.load_cap_mj, rt, est, cap_break)
+      else
+        cap_break
+      end
+
+    {:ok, min(cap_break, debt_break)}
+  end
+
+  def break_load_mj(_s, _catalog), do: :none
+
+  defp refine_break_load_mj(s, cap_mj, rt, mj, cap_break) do
+    cond do
+      mj < cap_break and not load_breaks_coherence?(s, cap_mj, rt, mj) ->
+        refine_break_load_mj(s, cap_mj, rt, mj + 1, cap_break)
+
+      mj > 1 and load_breaks_coherence?(s, cap_mj, rt, mj - 1) ->
+        refine_break_load_mj(s, cap_mj, rt, mj - 1, cap_break)
+
+      true ->
+        mj
+    end
+  end
+
+  defp load_breaks_coherence?(s, cap_mj, rt, load_mj) do
+    delta_debt = max(1, round(load_mj / cap_mj * rt.segment_debt_limit * @micro))
+    coherence(%{s | debt_micro: s.debt_micro + delta_debt}, rt) < rt.coherence_min
+  end
+
+  @doc """
   动量切片 3b（C3-B 护盾挡弹 / 〈破〉最弱处失效，3b-E1）：
   结构承受一次法向机械冲击载荷 `load_mj`（整数 mJ）：
   - 累计 `absorbed_mj`，按 `load_mj / load_cap_mj * segment_debt_limit` 增加相干欠账 `debt_micro`；
@@ -2118,6 +2176,42 @@ defmodule VoxelRegion.Magic.Structure do
   end
 
   @doc """
+  单弹重力做功整数账目更新（设计稿 §8 L298）：带质量飞行结构从高度 `y0` 到 `y1` 时，重力做功
+  `delta_g_mj = round(mass_g * g * (y0 - y1))` 直接同步到 `kinetic_mj`（下限 0），并在账本流入端
+  `in.gravity_work_mj` 记 `actual_delta`，严格保持整数账闭合。
+  """
+  @spec apply_gravity_work(t(), integer()) :: {t(), outputs()}
+  def apply_gravity_work(%__MODULE__{status: :running, kinetic_mj: kinetic} = s, delta_g_mj)
+      when is_integer(delta_g_mj) and delta_g_mj != 0 do
+    before = stored_mj(s)
+    next_k = max(0, kinetic + delta_g_mj)
+    actual_delta = next_k - kinetic
+    next_s = %{s | kinetic_mj: next_k}
+
+    {next_s,
+     %{
+       requests: [],
+       events: [],
+       triggered: [],
+       ledger: ledger(before, next_s, %{gravity_work_mj: actual_delta}, %{}),
+       metrics: %{gravity_work_mj: actual_delta}
+     }}
+  end
+
+  def apply_gravity_work(%__MODULE__{} = s, _delta_g_mj) do
+    before = stored_mj(s)
+
+    {s,
+     %{
+       requests: [],
+       events: [],
+       triggered: [],
+       ledger: ledger(before, s, %{}, %{}),
+       metrics: %{gravity_work_mj: 0}
+     }}
+  end
+
+  @doc """
   散解即终止（断供衰竭类型 `:exhausted`，线上 live 3）：不经规则、不收调整耗散，按释放形态一次释放全部储能。
   World 只在两处调用（决策稿 §5.1“恢复”、切片 5 §14）：冷重启恢复时仍在飞行的结构（飞行以墙钟与当时人物为准，
   停机间隙不可追溯，W5-5），以及飞行离开 World 能读出 canonical 的范围（`World.Projectiles` 的显式终止规则）。
@@ -2172,7 +2266,12 @@ defmodule VoxelRegion.Magic.Structure do
         kinetic_mj: s.kinetic_mj
       })
 
-    event = {:terminated, type, %{released_mj: s.e_op_mj + abs(s.e_th_mj)}}
+    event =
+      {:terminated, type,
+       %{
+         released_mj: s.e_op_mj + abs(s.e_th_mj),
+         positive_released_mj: s.e_op_mj + max(0, s.e_th_mj)
+       }}
 
     s = %{
       s
@@ -2306,15 +2405,19 @@ defmodule VoxelRegion.Magic.Structure do
   @spec environment(number(), [%{leak_w: number(), distance_m: number()}], boolean(), Catalog.t()) ::
           float()
   def environment(temperature_k, neighbors, embedded, %Catalog{runtime: rt}) do
-    neighbor =
-      Enum.reduce(neighbors, 0, fn %{leak_w: leak_w, distance_m: d}, sum ->
-        sum + leak_w / @neighbor_power_unit_w * max(0.0, 1 - d / rt.env_neighbor_radius_m)
-      end)
+    neighbor = neighbor_sum(neighbors, rt.env_neighbor_radius_m, 0)
 
     1 +
       rt.env_temperature_gain *
         max(0.0, (temperature_k - rt.env_temperature_ref_k) / rt.env_temperature_scale_k) +
       rt.env_neighbor_gain * neighbor + if(embedded, do: rt.env_embedded_gain, else: 0)
+  end
+
+  # 保留贡献排序后的浮点累加次序，整段共用同一个半径。
+  defp neighbor_sum([], _, sum), do: sum
+
+  defp neighbor_sum([%{leak_w: w, distance_m: d} | rest], radius, sum) do
+    neighbor_sum(rest, radius, sum + w / @neighbor_power_unit_w * max(0.0, 1 - d / radius))
   end
 
   @doc "扰乱速度 D = D0·P·env·(1 + κ·x²)（相干度单位 / s，§4.3；P1 无承载项）。"
@@ -2333,7 +2436,10 @@ defmodule VoxelRegion.Magic.Structure do
   """
   @spec repair_cap(upkeep_params(), number(), Catalog.t()) :: float()
   def repair_cap(params, feed_w, %Catalog{} = catalog),
-    do: params.r_base_per_s + min(feed_w, params.phi_cap_w) / repair_unit_cost_j(params, catalog)
+    do: repair_cap_at_cost(params, feed_w, repair_unit_cost_j(params, catalog))
+
+  defp repair_cap_at_cost(params, feed_w, unit_cost),
+    do: params.r_base_per_s + min(feed_w, params.phi_cap_w) / unit_cost
 
   @doc """
   运行损耗 P_run = ρ_run·b0·max(b_floor, S·P + V/V_ref + E/E_ref)^α（W，§4.3；底数下限见 §11.4.7）。
@@ -2358,9 +2464,11 @@ defmodule VoxelRegion.Magic.Structure do
   稳态线 x* = √(max(0, (R_max / (D0·P·env) − 1) / κ))，上限 1（§4.3）；R_max 见 `repair_cap/3`。
   """
   @spec steady_load(upkeep_params(), number(), number(), Catalog.t()) :: float()
-  def steady_load(params, env, feed_w, %Catalog{runtime: rt} = catalog) do
-    ratio =
-      repair_cap(params, feed_w, catalog) / (rt.disruption_rate_per_s * params.precision * env)
+  def steady_load(params, env, feed_w, %Catalog{runtime: rt} = catalog),
+    do: steady_load_at_cap(params, env, repair_cap(params, feed_w, catalog), rt)
+
+  defp steady_load_at_cap(params, env, cap, rt) do
+    ratio = cap / (rt.disruption_rate_per_s * params.precision * env)
 
     min(1.0, :math.sqrt(max(0.0, (ratio - 1) / rt.disruption_load_gain)))
   end
@@ -2392,7 +2500,7 @@ defmodule VoxelRegion.Magic.Structure do
     obs_ctx = %{
       contact: contact,
       contact_hit: contact_hit,
-      contact_pressure: Map.get(obs, :contact_pressure, 0),
+      contact_pressure: Map.get(obs, :contact_pressure, :absent),
       heat_in_w: Map.get(obs, :heat_in_w, 0),
       heat_out_w: Map.get(obs, :heat_out_w, 0),
       harvest_w: Map.get(obs, :harvest_w, 0),
@@ -2574,6 +2682,11 @@ defmodule VoxelRegion.Magic.Structure do
     # 关阀期间无样本，重新开启时先建立边沿基线。
     reset = %{r | last_holds: nil}
     %{pending: reset, consumed: reset, dirty: r.last_holds != nil, holds: :unknown}
+  end
+
+  # 事件驱动求值（如弹体受击）未携带 contact_pressure 读数时跳过边沿更新，不把上一拍压力清零。
+  defp observe(%{kind: :signal, signal: "contact.pressure"} = reading, _s, %{contact_pressure: :absent}, _tick, _rt) do
+    %{pending: reading, consumed: reading, dirty: false, holds: false}
   end
 
   defp observe(%{kind: :signal} = reading, s, obs, _tick, rt) do
@@ -2828,7 +2941,7 @@ defmodule VoxelRegion.Magic.Structure do
     %{
       stored_before_mj: before,
       stored_after_mj: stored_mj(s),
-      in: Map.merge(%{heat_mj: 0, feed_mj: 0, harvest_extract_mj: 0}, inflow),
+      in: Map.merge(%{heat_mj: 0, feed_mj: 0, harvest_extract_mj: 0, gravity_work_mj: 0}, inflow),
       out: Map.merge(@empty_out, outflow),
       heat_rounding_mj: 0.0
     }

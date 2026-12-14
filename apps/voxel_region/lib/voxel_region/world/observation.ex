@@ -77,7 +77,8 @@ defmodule VoxelRegion.World.Observation do
           l0_max_exclusive: l0_max,
           regions: regions,
           chunks: [],
-          solids: solids
+          solids: solids,
+          solid_casters: Structures.contact_solid_casters(state, solids)
         }
         |> Map.merge(properties)
         |> Map.put(:food_receipts, state.food_receipts)
@@ -114,7 +115,7 @@ defmodule VoxelRegion.World.Observation do
     ledger = Map.put(ledger, :sources, sources)
 
     # 结构账（魔法 v2 切片 4c，决策稿 §4.2 按去向记的整数 mJ 科目）与存量快照：闭合式
-    # created + heat_in = light + anima_radiated + leak_heat + released + stored（+ 内核舍入残差另列 rounding_mj）。
+    # created + heat_in + feed + gravity_work = light + anima_radiated + leak_heat + released + body + mech_work + stored（+ 内核舍入残差另列 rounding_mj）。
     # 只在出现过结构的世界里有（科目与拍号同 thermal 里的键，`structures` 为个数，`structure_stored_mj` 为存量快照）。
     ledger = Map.merge(ledger, Map.take(thermal, VoxelRegion.World.Structures.accounts() ++ [:structure_rounding_mj, :commit_tick]))
 
@@ -790,11 +791,14 @@ defmodule VoxelRegion.World.Observation do
           box_max: Tuple.to_list(hi),
           source: Enum.map(falls.transfers, fn {{x,y,z},units} -> [x,y,z,units] end)}))
       end
+      projected_solid_ops = project_solid_ops(all_solid_ops, prev_solids, box)
+
       delta = %CanonicalDelta{
         transaction_seq: state.seq,
         transaction: VoxelRegion.PropertyObservation.project(transaction, box),
         chunks: Enum.filter(chunks, &CollisionSource.in_box?(&1.coord, box)),
-        solid_ops: project_solid_ops(all_solid_ops, prev_solids, box)
+        solid_ops: projected_solid_ops,
+        solid_casters: Structures.contact_solid_casters(state, projected_solid_ops)
       }
 
       send(Map.fetch!(state.canonical_feeds, pid), {:canonical_delta, delta})
@@ -838,11 +842,14 @@ defmodule VoxelRegion.World.Observation do
     Enum.each(state.replica_subs, fn {pid, box} ->
       wanted = MapSet.new(CollisionSource.regions(box))
 
+      projected_solid_ops = project_solid_ops(all_solid_ops, prev_solids, box)
+
       delta = %CanonicalDelta{
         transaction_seq: state.seq,
         transaction: VoxelRegion.PropertyObservation.project(transaction, box),
         chunks: Enum.filter(chunks, &CollisionSource.in_box?(&1.coord, box)),
-        solid_ops: project_solid_ops(all_solid_ops, prev_solids, box)
+        solid_ops: projected_solid_ops,
+        solid_casters: Structures.contact_solid_casters(state, projected_solid_ops)
       }
 
       send(

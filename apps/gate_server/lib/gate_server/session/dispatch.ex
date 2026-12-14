@@ -19,6 +19,7 @@ defmodule GateServer.Session.Dispatch do
     :voxel_tool_intent,
     :voxel_production_intent,
     :voxel_attachment_intent,
+    :voxel_mechanism_intent,
     :voxel_prefab_place_v1,
     :voxel_prefab_remove_v1,
     :voxel_prefab_replace_v1,

@@ -1110,8 +1110,8 @@ defmodule VoxelRegion.World.Thermal do
   # 接触边只连本次域内的世界节点与作为热节点的结构。
 
   # 本次报告的接触：脚下偏离环境的实体格、脚所在列与身体竖向重叠的液体格（浸没比例一并回传）、碰到的已落地热结构。
-  @doc "身体本次报告的热接触：脚下偏离环境的实体格、浸没液体格、碰到的已落地热结构。"
-  def body_contacts(state, %{feet: {fx, fy, fz} = feet, height: height, radius: radius, area: area}) do
+  @doc "本次身体热接触报告；请求观察时，沿同一次结构遍历回送表面冷端温度和三维距离权重。"
+  def body_contacts(state, %{feet: {fx, fy, fz} = feet, height: height, radius: radius, area: area}, observer \\ nil) do
     config = state.thermal.config
 
     {sole, state} =
@@ -1150,15 +1150,44 @@ defmodule VoxelRegion.World.Thermal do
 
     # 结构按包围盒的最大半尺寸当作球处理（`BodyContact` 的接触判据与导热都按半径）。可触碰的除热内核节点外，还有仍在等
     # 首次导热边的休眠〈遇〉结构：碰到即接触开始，下一次组装内核节点时被唤醒（`Structures.touchable/1`，决策稿 §11.3 #16）。
-    touched =
-      for {id, %{body: body}} <- Structures.touchable(state), r = body.half |> Tuple.to_list() |> Enum.max(),
-          VoxelRegion.BodyContact.touching?(body.rest, r, feet, height, radius),
-          do: {:structure, id, VoxelRegion.BodyContact.touch(r, state.magic.semblance.thermal_conductivity_w_per_m_k)}
+    observer_center = {fx, fy + height / 2, fz}
+    {touched, cold} =
+      Enum.flat_map_reduce(Structures.touchable(state), [], fn {id, %{body: body, structure: s}}, acc ->
+        r = body.half |> Tuple.to_list() |> Enum.max()
+        edges =
+          if VoxelRegion.BodyContact.touching?(body.rest, r, feet, height, radius) do
+            [{:structure, id, VoxelRegion.BodyContact.touch(r, state.magic.semblance.thermal_conductivity_w_per_m_k)}]
+          else
+            []
+          end
+
+        {edges, cold_sample(observer, observer_center, body, s, r, acc)}
+      end)
+
+    case observer do
+      {pid, {ref, active}} when active or cold != [] -> send(pid, {:condensation, ref, cold})
+      _ -> :ok
+    end
 
     immersed = min(1.0, Enum.sum(Enum.map(wet, &elem(&1, 0))) / height)
     sole_key = Enum.find_value(sole, fn {:node, key, _cell, _g} -> key end)
     {sole ++ Enum.map(wet, &elem(&1, 1)) ++ touched, immersed, sole_key, state}
   end
+
+  # 可触热节点已保证启用端口且不在飞行中。水汽只取已提交冷端，不使用本拍进行中的工作温度。
+  defp cold_sample({_, {_, _}}, {px, py, pz}, %{anchor_type: 1, rest: {x, y, z}}, %{cold_port: true} = s, r, acc) do
+    distance = :math.sqrt((px - x) ** 2 + (py - y) ** 2 + (pz - z) ** 2)
+    reach = 12.0 * min(r, 1.0)
+
+    if distance < reach do
+      weight = MmoContracts.Weather.smoothstep(reach, 0.0, distance)
+      [{VoxelRegion.Magic.Structure.port_temperature(s), weight} | acc]
+    else
+      acc
+    end
+  end
+
+  defp cold_sample(_, _, _, _, _, acc), do: acc
 
   # 格的当前温度：热提交进行中尚未写回的节点读原生侧工作副本（只读这一格，不为它写回整个工作集），其余读记录。
   defp temperature(state, target, ambient) do

@@ -77,4 +77,23 @@ defmodule GateServer.VoximPrefabPublishDispatchTest do
 
     assert World.published_prefabs(c.world) == [{1001, "石屋", @vxpd}]
   end
+
+  test "机构主动订阅沿真实角色入口回复，未知根的冲量被 World 拒绝", c do
+    assert {:ok, subscribe} = Codec.decode(<<0x88, 7::64, 1::32, 3::64, 0::112>>)
+    assert {:ok, _} = Dispatch.handle(subscribe, c.state)
+    assert_receive {:mmo_reliable, _, 2, %MmoContracts.Voxel.MechanismSnapshot{instances: []}}
+
+    assert_receive {:mmo_voxel_bytes, :session,
+                    <<0x68, 7::64, 1::32, 3::64, 0, 0::64, 0::16, 2::16, "ok">>}
+
+    assert {:ok, kick} =
+             Codec.decode(
+               <<0x88, 8::64, 2::32, 3::64, 4::64, 0::32, 1, 1, 0.1::float-64, 0::320>>
+             )
+
+    assert {:ok, _} = Dispatch.handle(kick, c.state)
+
+    assert_receive {:mmo_voxel_bytes, :session,
+                    <<0x68, 8::64, 2::32, 3::64, 2, 0::64, 0::16, _::16, ":instance_not_found">>}
+  end
 end

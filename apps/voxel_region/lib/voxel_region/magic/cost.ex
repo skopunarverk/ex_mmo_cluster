@@ -637,6 +637,7 @@ defmodule VoxelRegion.Magic.Cost do
     Enum.at(rt.grade_multipliers, grade - 1)
   end
 
+  # 〈容〉等级倍率（§4.4 g_E、§4.3 g_R）：目录 `grade_multipliers` 按等级 1..3 取；未写该种〈容〉为 1 级。
   defp grade(group, kind, rt) do
     case Enum.find(group.quality, &(&1.id == "cpl.capacity" and &1.params["cap_kind"] == kind)) do
       %Glyph{params: %{"grade" => grade}} -> Enum.at(rt.grade_multipliers, grade - 1)

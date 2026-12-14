@@ -8,9 +8,11 @@ defmodule SceneServer.Movement.CollisionUpdates do
     :baseline_world,
     :baseline_transaction_seq,
     baseline_solids: %{},
+    baseline_solid_casters: %{},
     seed_chunks: nil,
     artifacts: %{},
     solid_artifacts: %{},
+    solid_casters: %{},
     revisions: [],
     queue: :queue.new(),
     revision: 0,
@@ -22,8 +24,14 @@ defmodule SceneServer.Movement.CollisionUpdates do
   @doc "Scene 发布只读派生 world；覆盖 artifact 只引用收到的不可变 chunk 与静止结构碰撞体。"
   def new(native), do: %__MODULE__{native: native, world: native.new_world()}
 
-  @doc "当前已安装碰撞版本对应的静止结构碰撞体表（%{{seq, n} => %SolidCollider{}}）。"
+  @doc "当前已安装碰撞版本对应的结构碰撞体表（%{{seq, n} => %SolidCollider{}}）。"
   def solids(updates), do: Map.get(updates.solid_artifacts, updates.revision, %{})
+
+  @doc "指定碰撞版本 `revision` 对应的结构碰撞体表（%{{seq, n} => %SolidCollider{}}）。"
+  def solids_at(updates, revision), do: Map.get(updates.solid_artifacts, revision, %{})
+
+  @doc "指定碰撞版本 `revision` 对应的服务端内部结构施法者映射（%{{seq, n} => caster_cid}）。"
+  def solid_casters_at(updates, revision), do: Map.get(updates.solid_casters, revision, %{})
 
   @doc "仅在无角色的首次快照安装完整世界。"
   def initialize(updates, %CanonicalSnapshot{} = snapshot) do
@@ -35,6 +43,7 @@ defmodule SceneServer.Movement.CollisionUpdates do
       end)
 
     solids_map = solids_map(solids)
+    casters_map = Map.get(snapshot, :solid_casters, %{})
 
     %{
       updates
@@ -45,9 +54,11 @@ defmodule SceneServer.Movement.CollisionUpdates do
         baseline_world: world,
         baseline_transaction_seq: snapshot.transaction_seq,
         baseline_solids: solids_map,
+        baseline_solid_casters: casters_map,
         revisions: [{0, 1, world}],
         artifacts: %{1 => %{}},
-        solid_artifacts: %{1 => solids_map}
+        solid_artifacts: %{1 => solids_map},
+        solid_casters: %{1 => casters_map}
     }
   end
 
@@ -61,6 +72,7 @@ defmodule SceneServer.Movement.CollisionUpdates do
   def initialize_stream(updates, %CanonicalSnapshot{} = snapshot) do
     new_chunks = Map.new(snapshot.chunks, &{&1.coord, &1})
     new_solids = solids_map(Map.get(snapshot, :solids, []))
+    new_casters = Map.get(snapshot, :solid_casters, %{})
 
     {us, world} =
       if updates.seed_chunks != nil do
@@ -92,10 +104,12 @@ defmodule SceneServer.Movement.CollisionUpdates do
         baseline_world: nil,
         baseline_transaction_seq: nil,
         baseline_solids: %{},
+        baseline_solid_casters: %{},
         seed_chunks: nil,
         revisions: [{0, 1, world}],
         artifacts: %{1 => new_chunks},
-        solid_artifacts: %{1 => new_solids}
+        solid_artifacts: %{1 => new_solids},
+        solid_casters: %{1 => new_casters}
     }
   end
 
@@ -106,6 +120,7 @@ defmodule SceneServer.Movement.CollisionUpdates do
     old_chunks = Map.get(updates.artifacts, updates.revision, %{})
     new_solids = solids_map(Map.get(snapshot, :solids, []))
     old_solids = Map.get(updates.solid_artifacts, updates.revision, %{})
+    new_casters = Map.get(snapshot, :solid_casters, %{})
 
     {us, world} =
       apply_window_diff(
@@ -126,7 +141,8 @@ defmodule SceneServer.Movement.CollisionUpdates do
         build_us: updates.build_us + us,
         revisions: [{tick, revision, world} | updates.revisions],
         artifacts: Map.put(updates.artifacts, revision, new_chunks),
-        solid_artifacts: Map.put(updates.solid_artifacts, revision, new_solids)
+        solid_artifacts: Map.put(updates.solid_artifacts, revision, new_solids),
+        solid_casters: Map.put(updates.solid_casters, revision, new_casters)
     }
   end
 
@@ -177,6 +193,7 @@ defmodule SceneServer.Movement.CollisionUpdates do
       revision: updates.revision,
       revisions: revisions,
       solid_artifacts: Map.take(updates.solid_artifacts, revision_ids),
+      solid_casters: Map.take(updates.solid_casters, revision_ids),
       queue: updates.queue
     }
   end
@@ -184,6 +201,7 @@ defmodule SceneServer.Movement.CollisionUpdates do
   @doc "从交接的权威占用与静止结构碰撞体增量重建历史碰撞：优先复用目标 Scene 已建边界 seed，多版本之间仅应用增量差。"
   def import_stream_checkpoint(updates, checkpoint) do
     solid_arts = Map.get(checkpoint, :solid_artifacts, %{})
+    caster_arts = Map.get(checkpoint, :solid_casters, %{})
 
     {seed_world, seed_chunks, seed_solids} =
       if updates.seed_chunks != nil do
@@ -218,12 +236,15 @@ defmodule SceneServer.Movement.CollisionUpdates do
       | baseline_world: nil,
         baseline_transaction_seq: nil,
         baseline_solids: %{},
+        baseline_solid_casters: %{},
         seed_chunks: nil,
         world: elem(hd(revisions), 2),
         revisions: revisions,
         artifacts: Map.new(checkpoint.revisions, fn {_, r, chunks} -> {r, chunks} end),
         solid_artifacts:
           Map.new(checkpoint.revisions, fn {_, r, _} -> {r, Map.get(solid_arts, r, %{})} end),
+        solid_casters:
+          Map.new(checkpoint.revisions, fn {_, r, _} -> {r, Map.get(caster_arts, r, %{})} end),
         transaction_seq: checkpoint.transaction_seq,
         revision: checkpoint.revision,
         build_us: updates.build_us + total_us,
@@ -242,9 +263,13 @@ defmodule SceneServer.Movement.CollisionUpdates do
     Enum.reduce(events, updates, fn
       {:delta, %{chunks: chunks} = delta, revision, _}, u ->
         solid_ops = Map.get(delta, :solid_ops, [])
+        delta_casters = Map.get(delta, :solid_casters, %{})
 
         if chunks != [] or solid_ops != [] do
-          u = u |> record_artifact(revision, chunks) |> record_solid_artifact(revision, solid_ops)
+          u =
+            u
+            |> record_artifact(revision, chunks)
+            |> record_solid_artifact(revision, solid_ops, delta_casters)
 
           seed_chunks =
             if u.seed_chunks != nil and chunks != [] do
@@ -271,9 +296,10 @@ defmodule SceneServer.Movement.CollisionUpdates do
       Enum.reduce(events, updates, fn
         {_, _, r, chunks, delta}, u ->
           solid_ops = if is_map(delta), do: Map.get(delta, :solid_ops, []), else: []
+          delta_casters = if is_map(delta), do: Map.get(delta, :solid_casters, %{}), else: %{}
 
           if chunks != [] or solid_ops != [] do
-            u |> record_artifact(r, chunks) |> record_solid_artifact(r, solid_ops)
+            u |> record_artifact(r, chunks) |> record_solid_artifact(r, solid_ops, delta_casters)
           else
             u
           end
@@ -312,7 +338,8 @@ defmodule SceneServer.Movement.CollisionUpdates do
       transaction_seq: updates.transaction_seq,
       revision: updates.revision,
       revisions: revisions,
-      solid_artifacts: Map.take(updates.solid_artifacts, revision_ids)
+      solid_artifacts: Map.take(updates.solid_artifacts, revision_ids),
+      solid_casters: Map.take(updates.solid_casters, revision_ids)
     }
   end
 
@@ -320,6 +347,7 @@ defmodule SceneServer.Movement.CollisionUpdates do
   def import_checkpoint(updates, %{baseline_transaction_seq: baseline} = checkpoint)
       when baseline == updates.baseline_transaction_seq do
     solid_arts = Map.get(checkpoint, :solid_artifacts, %{})
+    caster_arts = Map.get(checkpoint, :solid_casters, %{})
 
     {us, {revisions, _, _, _}} =
       :timer.tc(fn ->
@@ -356,6 +384,11 @@ defmodule SceneServer.Movement.CollisionUpdates do
         {revision, Map.get(solid_arts, revision, updates.baseline_solids)}
       end)
 
+    solid_casters =
+      Map.new(checkpoint.revisions, fn {_, revision, _} ->
+        {revision, Map.get(caster_arts, revision, updates.baseline_solid_casters)}
+      end)
+
     {:ok,
      %{
        updates
@@ -363,6 +396,7 @@ defmodule SceneServer.Movement.CollisionUpdates do
          revisions: revisions,
          artifacts: artifacts,
          solid_artifacts: solid_artifacts,
+         solid_casters: solid_casters,
          transaction_seq: checkpoint.transaction_seq,
          revision: checkpoint.revision,
          queue: :queue.new(),
@@ -385,7 +419,15 @@ defmodule SceneServer.Movement.CollisionUpdates do
     keep = Enum.map(revisions, &elem(&1, 1))
     artifacts = Map.take(updates.artifacts, keep)
     solid_artifacts = Map.take(updates.solid_artifacts, keep)
-    %{updates | revisions: revisions, artifacts: artifacts, solid_artifacts: solid_artifacts}
+    solid_casters = Map.take(updates.solid_casters, keep)
+
+    %{
+      updates
+      | revisions: revisions,
+        artifacts: artifacts,
+        solid_artifacts: solid_artifacts,
+        solid_casters: solid_casters
+    }
   end
 
   defp retained_revisions(revisions, tick) do
@@ -402,10 +444,32 @@ defmodule SceneServer.Movement.CollisionUpdates do
     %{updates | artifacts: Map.put(updates.artifacts, revision, overrides)}
   end
 
-  defp record_solid_artifact(updates, revision, solid_ops) do
+  defp record_solid_artifact(updates, revision, solid_ops, delta_casters) do
     prev = Map.get(updates.solid_artifacts, revision - 1, %{})
     next = apply_solid_ops(prev, solid_ops)
-    %{updates | solid_artifacts: Map.put(updates.solid_artifacts, revision, next)}
+    prev_casters = Map.get(updates.solid_casters, revision - 1, %{})
+    next_casters = apply_solid_casters(prev_casters, solid_ops, delta_casters)
+
+    %{
+      updates
+      | solid_artifacts: Map.put(updates.solid_artifacts, revision, next),
+        solid_casters: Map.put(updates.solid_casters, revision, next_casters)
+    }
+  end
+
+  defp apply_solid_casters(casters, ops, delta_casters) do
+    Enum.reduce(ops, casters, fn
+      %SolidOp{op: :remove, seq: seq, n: n}, acc ->
+        Map.delete(acc, {seq, n})
+
+      %SolidOp{op: :set, seq: seq, n: n}, acc ->
+        key = {seq, n}
+
+        case Map.fetch(delta_casters, key) do
+          {:ok, cid} when is_integer(cid) and cid > 0 -> Map.put(acc, key, cid)
+          _ -> acc
+        end
+    end)
   end
 
   defp consume(updates, now, changed, events) do

@@ -321,7 +321,7 @@ defmodule VoxelRegion.World.Supply do
   end
 
   @doc "本拍实际到达目标的链能量，单位 mJ。"
-  def total(items), do: Enum.sum(for {_, n} <- items, do: n)
+  def total(items), do: Enum.reduce(items, 0, fn {_, n}, sum -> sum + n end)
 
   # 无印吸收体拦截他人的灵炁；队印只接本人或同队，秘印不匹配其他施放的通路。
   defp absorbable?(e, cid, party) do

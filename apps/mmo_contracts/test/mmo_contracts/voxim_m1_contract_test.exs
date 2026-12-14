@@ -1013,6 +1013,7 @@ defmodule MmoContracts.VoximM1ContractTest do
     assert Map.keys(delta) |> Enum.sort() == [
              :__struct__,
              :chunks,
+             :solid_casters,
              :solid_ops,
              :transaction,
              :transaction_seq

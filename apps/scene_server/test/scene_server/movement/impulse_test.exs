@@ -279,4 +279,44 @@ defmodule SceneServer.Movement.ImpulseTest do
 
     assert_received {:reliable, _, :voxel, %Movement.Impulse{source_kind: 3}}
   end
+
+  test "D1-A① & C8g: 世界源轨道炮(cid=0)施加冲量不写玩家 F2 归因，且死亡前刷新待报结构载荷", %{
+    body_store: bs
+  } do
+    state = build_player(bs, 705, wall_x: nil)
+    ref = make_ref()
+
+    world_railgun = %{
+      key: {1, 20, 0},
+      actor: %{cid: 0, identity: nil, position: {6.5, 1.9, 8.0}},
+      target: %{id: 705, identity: identity(), life_generation: state.life_generation},
+      q_j: 0.0,
+      impulse_ns: {400.0, 0.0, 0.0},
+      source_kind: 2
+    }
+
+    assert {:noreply, state} =
+             Player.handle_call({:receive_effect, world_railgun}, {self(), ref}, state)
+
+    state = step_ticks(state, 1..1)
+    assert_received {^ref, {:ok, receipt}}
+    assert is_map(receipt)
+    # 世界源 cid=0 不得虚构玩家 F2 推落归因
+    assert state.push_attribution == nil
+
+    # 挂起一笔待报结构载荷后触发死亡：死亡处理前必须顺手向 authority_ref 刷新待报载荷
+    pending_load = %{
+      {99, 0} => %{impulse_ns: 25.0, support_ticks: 2, max_approach_mps: 2.0, hit_count: 1, work_mj: 1500}
+    }
+
+    dead_state =
+      state
+      |> Map.put(:body, %{state.body | status: :dead})
+      |> Map.put(:authority_ref, self())
+      |> Map.put(:pending_structure_loads, pending_load)
+
+    assert {:noreply, after_death} = Player.handle_info(:body_tick, dead_state)
+    assert_receive {:structure_contact_load, 705, _, %{{99, 0} => %{work_mj: 1500}}}
+    assert after_death.pending_structure_loads == %{}
+  end
 end

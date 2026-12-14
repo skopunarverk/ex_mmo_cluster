@@ -150,10 +150,7 @@ defmodule MmoContracts.MagicWireTest do
     assert Codec.encode_structures(%{}) == <<>>
 
     # 前 6 位与 golden 同一张（Hello 65 追加位 6 :conduct，不改旧位）。
-    assert Enum.take(
-             Enum.map(Codec.structure_couplings(), &Atom.to_string/1),
-             length(@wire["structure_coupling_bits"])
-           ) ==
+    assert Enum.take(Enum.map(Codec.structure_couplings(), &Atom.to_string/1), length(@wire["structure_coupling_bits"])) ==
              @wire["structure_coupling_bits"]
 
     assert Codec.structure_couplings() == [
@@ -325,7 +322,6 @@ defmodule MmoContracts.MagicWireTest do
         @wire["negatives"],
         fn fixture ->
           id = fixture["id"]
-
           # Hello 58/64 的冻结反例分别由 Hello 60（身体锚）与 Hello 65（:conduct 位 6）正例覆盖。
           String.starts_with?(id, ["structure", "property_batch"]) and
             id not in ["structure_anchor_type_2", "structure_coupling_reserved"]

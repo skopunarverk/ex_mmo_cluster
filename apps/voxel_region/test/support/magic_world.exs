@@ -163,7 +163,7 @@ defmodule VoxelRegion.TestSupport.MagicWorld do
     l = ledger(c)
     sum = fn keys -> Enum.sum(for k <- keys, do: Map.get(l, k, 0)) end
 
-    assert sum.([:structure_created_mj, :structure_heat_in_mj, :structure_feed_mj]) ==
+    assert sum.([:structure_created_mj, :structure_heat_in_mj, :structure_gravity_work_mj, :structure_feed_mj]) ==
              sum.([
                :structure_light_mj,
                :anima_radiated_mj,

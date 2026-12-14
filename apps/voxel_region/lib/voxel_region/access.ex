@@ -54,6 +54,7 @@ defmodule VoxelRegion.Access do
     spell_intent: :character_intent,
     quote_cast: :character_intent,
     prepare_cast: :character_intent,
+    volley_step: :character_intent,
     authorize_cast: :character_intent,
     check_cast: :character_intent,
     cancel_cast: :character_intent,
@@ -62,6 +63,10 @@ defmodule VoxelRegion.Access do
     production_intent: :character_intent,
     attachment_intent: :character_intent,
     prefab_intent: :character_intent,
+    mechanism_intent: :character_intent,
+    mechanism_snapshot: :read,
+    mechanism_tick: :simulation,
+    city_unit_intent: :character_intent,
     publish_prefab: :character_intent,
     prepare_beacon: :character_intent,
     commit_beacon: :character_intent,
@@ -132,8 +137,9 @@ defmodule VoxelRegion.Access do
     thermal_tick: :simulation,
     thermal_step: :simulation,
     projectile_tick: :simulation,
-    # 动量切片 3：爆发冲击波候选路由回报（主体 :system，过页闭包后按射线遮挡分发冲量）
+    # 动量切片 3：爆发冲击波候选路由回报与投递回执（主体 :system）
     burst_shockwave_candidates: :simulation,
+    burst_shockwave_result: :simulation,
     input_continue: :simulation,
     timeout: :simulation,
     reference: :simulation,
@@ -176,7 +182,8 @@ defmodule VoxelRegion.Access do
     serve_item: :read,
     serve_result: :read,
     subscribe: :read,
-    entries_after: :read
+    entries_after: :read,
+    city_unit_receipts: :read
   }
 
   # 动作类除主体类别外还要求的部署开关：动作类 => {开关属性, 开关关闭时的拒绝原因}。

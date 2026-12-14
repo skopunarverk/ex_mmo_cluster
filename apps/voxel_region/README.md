@@ -53,6 +53,39 @@ flowchart LR
 | 坐标 | `Spatial` | 宏格 / 微格 / region 尺寸、最大层级与 `region_of/1` 的唯一定义 |
 | 天气 | `Weather` | 全服权威天气进程（由 `:rest_for_one` `WeatherSupervisor` 与 `:pg` 同子树监管，与 `World` 解耦）：基于 `MmoContracts.ServerTime` 推帧，经 `:pg.monitor` 向全部在线与新入 Scene 有序推送，同步原子写入应用级只读 ETS `:voxim_weather_state` 供 `sample_at/3` 无锁查询；支持不冻结未覆写字段的局部 GM 覆写（`set_override/3`、`clear_override/2`）与 `status/1` 观测 |
 
+## 载具运行时
+
+[VoxelRegion.Vehicle](lib/voxel_region/vehicle.ex) 是服务端调用入口。用 `catalog/0` 和 `spec/1` 选择内置载具，也可用 `compile_grid/1` 编译本地网格，或用 `from_assembly/2` 给主线装配的实体宏格指定角色。调用者串行保存 `new/2`、`command/2` 和 `step/2` 返回的状态，拒绝时保留错误元组里的回执。用 `snapshot/1` 查看乘员、席位、控制设定、位姿、实际动力与毫焦账。
+
+传入 `world_bridge:` 可启用真实宏格地表和质量耦合。[WorldBridge](lib/voxel_region/vehicle/world_bridge.ex) 接收完整宏格映射或从 World 只读一次半开 XYZ 盒。调用方应覆盖运动路径与作用半径，空列按深谷处理。未传入桥时沿用演示地形。当前未接入线上会话、世界写回或客户端，见[分阶段设计与验证](../../docs/10-active/vehicles/2026-12-13-universal-vehicle-control-and-mainline-design.md)。
+
+## 质量耦合与径向阻尼的离线计算
+
+`Magic.MassCoupling.sample/3` 按 [WB-PROP-antigravity-v3](../../../TheWorldBook/docs/worldbuilding/decisions/2026-12-13-magic-antigravity-v3.md) 和[卷一第四章](../../../TheWorldBook/src/Volume1_WorldBasics/chapters/Chapter4_ObservableLaws/chapter4.typ) 求单元与一组普通质量微元的缓变响应。输入为同一时刻、同一坐标系的点位置与点速度，调用方提供刚体归属、互不重复的质量采样和力矩参考点。单元安装处承受的力含同体作用，刚体合力与力矩只计外部作用。势能、最低解除留存和耗散功率按单元分别结算，多单元组合时先逐个算留存再求和。
+
+取径向相对速度的做法可对照 [LAMMPS 的成对阻尼](https://docs.lammps.org/pair_dpd.html)。这里只采用相对速度投影与成对反作用，权重、带符号的势和独立阻尼按世界书计算。重合且共速的微元按零阻尼处理。重合点有相对运动且阻尼开启时，当前作用律缺少径向定义，显式拒绝该采样。结果使用 SI 浮点量，适用范围为给定参数下的一次计算。时步积分、整数能量入账、储备可用性、地形选样与过载裁决留给调用系统。保留符号 `cpl.mass` 的拟态自身质量语义与此处对普通物质的吸斥分开。
+
+从 `apps/voxel_region` 在 Linux 执行 `mix test --no-start test/magic_mass_coupling_test.exs --seed 0`。T0 纯函数用手算质量对、能量差、同体抵消、力矩及平坦半空间解析解验算。无需启动 World、数据库、网络或 UE，测试结果在 ExUnit 标准输出。本接口独立于线上目录和浮空岛调度。
+
+在同一目录用 `MIX_ENV=test iex -S mix run --no-start` 可复核一次快照。下例的排斥力为 12 N，阻尼力为 −9 N，平台与地面分别受 +3 N 和 −3 N，瞬时生热 18 W。
+
+```elixir
+unit = %{body: :platform, position_m: {0, 1, 0}, velocity_m_s: {3, 2, 0},
+         radius_m: 2, q_j_kg: 4, b_per_s: 2}
+mass = %{body: :ground, position_m: {0, 0, 0}, velocity_m_s: {0, 0, 0}, mass_kg: 4}
+VoxelRegion.Magic.MassCoupling.sample(unit, [mass], {0, 0, 0})
+```
+
+### 沿竖直导轨验证运动与能量收支
+
+在 `apps/voxel_region` 运行 `MIX_ENV=test mix run --no-start bench/mass_coupling.exs`。该离线入口读取现有目录，用 `Magic.Structure` 结算供能和终止，`VerticalMotion` 只根据给定的力、势能与热功率推进运动。输出包含下方排斥、上方吸引及热过载三组 JSON 轨迹。[试验边界与复跑方法](../../docs/20-archive/magic/2026-12-13-mass-coupling-motion.md) 列出供能夹具、时间口径与能量验证。
+
+### 实体装配与离线试飞
+
+`Assembly` 从已编译预制件与部署物性目录求质量、质心和完整惯量。`RigidMotion` 推进质心与姿态。`Magic.CouplingProgram` 只在内存提供吸斥与阻尼的试验 IR。`CoupledAssembly` 连接材料挂点、独立驱动和刚体载荷，复用 `Magic.FieldEnergy` 的建场与供能入口。
+
+使用 [Voxim 的独立 R0 工作台](../../../Voxim/Docs/Gameplay/IslandWorkshop.md) 在本机编辑并回放，或在本目录执行 `mix test --no-start test/coupled_assembly_test.exs test/workshop_flight_test.exs` 复核。试验独立于 Galaxia 调度与正式目录。物性来源、部署路径、失效条件和共用运动内核测试见[验证记录](../../docs/20-archive/magic/2026-12-13-player-assemblies.md)。
+
 ## 坐标与分页约定
 
 - 一个**宏格**是 1 m³，坐标是整数 `{x, y, z}`（Y 向上）；一个宏格可细分成 `Spatial.micro_resolution/0`³ 个微格。

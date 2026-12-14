@@ -10,6 +10,7 @@ defmodule VoxelRegion.World.Prefabs do
   require Logger
   alias VoxelRegion.Damage
   alias VoxelRegion.Prefab
+  alias VoxelRegion.World.Mechanisms
   alias VoxelRegion.Phase
   import VoxelRegion.World.Canonical
 
@@ -133,7 +134,8 @@ defmodule VoxelRegion.World.Prefabs do
 
     %{
       drop_attachments(next, slots)
-      | instances: Map.drop(next.instances, MapSet.to_list(dead)),
+      | mechanisms: Map.drop(next.mechanisms, MapSet.to_list(dead)),
+        instances: Map.drop(next.instances, MapSet.to_list(dead)),
         attachment_owners: Map.drop(next.attachment_owners, MapSet.to_list(owned))
     }
   end
@@ -182,14 +184,23 @@ defmodule VoxelRegion.World.Prefabs do
   def prefab_settle(before, state, cells, nil, settlement),
     do: prefab_reply(before, state, :operator, cells, settlement)
 
-  def prefab_settle(before, state, cells, actor, _settlement) do
+  def prefab_settle(before, state, cells, actor, settlement) do
     case prefab_reach(state, actor, cells) do
-      :ok -> prefab_reply(before, state, VoxelRegion.Access.character_principal(actor), cells, %{prefab_actor: actor})
-      {:error, reason} -> {:reply, {:error, reason}, before}
+      :ok ->
+        prefab_reply(
+          before,
+          state,
+          VoxelRegion.Access.character_principal(actor),
+          cells,
+          Map.put(settlement, :prefab_actor, actor)
+        )
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, before}
     end
   end
 
-  def prefab_payment(before, state, cells, %{prefab_actor: actor}) do
+  def prefab_payment(before, state, cells, %{prefab_actor: actor} = settlement) do
     # 支撑裁剪完成后，只按实际前后差额一次结算；可用本次回收支付替换，不从模板退款。
     removed_macros = changed_prefab_macros(before, state, cells)
     added_macros = changed_prefab_macros(state, before, cells)
@@ -264,6 +275,7 @@ defmodule VoxelRegion.World.Prefabs do
         Map.update(d, m, n, &(&1 + n))
       end)
 
+    delta = Mechanisms.payment(delta, before, state)
     delta = Map.reject(delta, fn {_, n} -> n == 0 end)
 
     with :ok <-
@@ -287,9 +299,20 @@ defmodule VoxelRegion.World.Prefabs do
           {s, Map.merge(b, paid.material_balances)}
         end)
 
+      {next, extra_settlement} =
+        case Map.get(settlement, :material_supplies) do
+          supplies when is_map(supplies) and map_size(supplies) > 0 ->
+            {%{next | material_supplies: Map.merge(next.material_supplies, supplies)},
+             %{material_supplies: supplies}}
+
+          _ ->
+            {next, %{}}
+        end
+
       {:ok, next,
        phase
        |> Map.put(:material_balances, balances)
+       |> Map.merge(extra_settlement)
        |> Map.merge(prefab_operation(before, state, cells, actor))}
     else
       {:error, _} = error -> error
@@ -581,21 +604,21 @@ defmodule VoxelRegion.World.Prefabs do
         settlement \\ %{}
       ) do
     # settlement 只给无玩家的作者／GM 放置随带事务元数据（如 GM 审计回执）；玩家放置的结算在 prefab_payment。
-    case prefab_alignment(definition, anchor) do
-      :ok ->
-        place_aligned_tree(
-          before,
-          state,
-          definition,
-          anchor,
-          orientation,
-          parent,
-          slot,
-          changed,
-          actor,
-          settlement
-        )
-
+    with :ok <- prefab_alignment(definition, anchor),
+         {:ok, state, definition} <- Mechanisms.stage(state, definition, anchor, orientation, actor) do
+      place_aligned_tree(
+        before,
+        state,
+        definition,
+        anchor,
+        orientation,
+        parent,
+        slot,
+        changed,
+        actor,
+        settlement
+      )
+    else
       {:error, reason} ->
         {:reply, {:error, reason}, before}
     end
@@ -894,6 +917,7 @@ defmodule VoxelRegion.World.Prefabs do
             "fanout_us=#{System.monotonic_time(:microsecond) - log_done}"
         )
 
+        state = Mechanisms.committed(before, state)
         {:reply, {:ok, state.seq}, Liquids.schedule_liquid(state)}
       else
         {:error, reason} -> {:reply, {:error, reason}, before}

@@ -91,25 +91,25 @@ defmodule VoxelRegion.MagicV3PortsTest do
     )
   end
 
-  test "目录 v6 加载、digest 校验、0..64 连续无空洞，且 v5 目录保持向后兼容", c do
+  test "目录 v6 加载、digest 校验、0..65 连续无空洞，且 v5 目录保持向后兼容", c do
     assert c.v5.version == 5
     assert Base.encode16(c.v5.digest, case: :lower) == @v5_digest
     assert c.v5.retired == %{}
 
     assert c.v6.version == 6
     assert Base.encode16(c.v6.digest, case: :lower) == @v6_digest
-    assert map_size(c.v6.symbols) == 34
+    assert map_size(c.v6.symbols) == 35
     assert map_size(c.v6.reserved) == 13
     assert map_size(c.v6.retired) == 18
     assert length(@retired_indices) == 18
     assert c.v6.limits.counts.n_rule == 4
 
-    # 已发布、预留与封存共同覆盖 0..64，无空洞。
+    # 已发布、预留与封存共同覆盖 0..65，无空洞。
     all_indices =
       (Map.keys(c.v6.symbols) ++ Map.keys(c.v6.reserved) ++ Map.keys(c.v6.retired))
       |> Enum.sort()
 
-    assert all_indices == Enum.to_list(0..64)
+    assert all_indices == Enum.to_list(0..65)
 
     # signals 与 knobs 均同时支持 code 与 id 查找。
     assert c.v6.signals[0].id == "load.ratio"
@@ -124,6 +124,28 @@ defmodule VoxelRegion.MagicV3PortsTest do
     for {id, bytes} <- v5_presets, do: assert(v6_presets[id] == bytes, id)
     assert Map.has_key?(v6_presets, "explosion")
     assert Map.has_key?(v6_presets, "sky_pillar")
+  end
+
+  test "上方连施保留原有预设字节，受次数、间隔与投掷约束", %{v6: catalog} do
+    old_digest = "596cab4c4a7e174bb35c71e3f8e2dc612ca0283e11ef1ac1b81353c95aeaeb06"
+    previous = Catalog.load(Application.app_dir(:voxel_region, "priv/magic/#{old_digest}.json"))
+    assert Enum.take(catalog.presets, 25) == previous.presets
+
+    preset = fn id -> Enum.find(catalog.presets, &(&1.id == id)).program end
+    <<2, 1, 1, 65::16, 16, 50::16, 4500::16, 1400::16, tail::binary>> = preset.("fire_rain")
+    wrap = fn n, interval, body ->
+      <<2, 1, 1, 65::16, n, interval::16, 4500::16, 1400::16, body::binary>>
+    end
+
+    assert {:error, {:out_of_range, _, "count", 17}} =
+             Program.diagnose_ir(wrap.(17, 50, tail), catalog)
+
+    assert {:error, {:out_of_range, _, "interval_cs", 24}} =
+             Program.diagnose_ir(wrap.(1, 24, tail), catalog)
+
+    <<2, 1, 1, 7::16, lamp::binary>> = preset.("lamp")
+    assert {:error, {:signature, [%{symbol: "anchor.volley", check: :requires_all}]}} =
+             Program.diagnose_ir(wrap.(1, 25, lamp), catalog)
   end
 
   test "18 个 retired 下标不进入 symbols，解码器一律按 {:unknown_index, offset, index} 拒绝", c do

@@ -737,6 +737,7 @@ defmodule GateServer.Session.QuicConnection do
              :voxel_tool_intent,
              :voxel_spell_intent,
              :voxel_beacon_travel,
+             :voxel_mechanism_intent,
              :voxel_prefab_publish_v1
            ] and
              state.voxim_overlay ->

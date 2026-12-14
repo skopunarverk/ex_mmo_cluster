@@ -45,6 +45,7 @@ defmodule VoxelRegion.World.Closure do
       {:replacement_cells, 3},
       {:place_prefab, 5},
       {:prefab_intent, 5},
+      {:city_unit_intent, 5},
       {:remove_prefab, 2},
       {:replace_prefab, 3},
       {:serve_item, 4},
@@ -59,11 +60,12 @@ defmodule VoxelRegion.World.Closure do
       {:body_death, 3},
       {:quote_cast, 4},
       {:prepare_cast, 5},
+      {:volley_step, 3},
       {:authorize_cast, 4},
       {:check_cast, 4},
       {:prepare_beacon, 4},
       {:commit_beacon, 4},
-      {:burst_shockwave_candidates, 6},
+      {:burst_shockwave_candidates, 8},
       {:liquid_commit, 0},
       {:thermal_commit, 0}
     ]
@@ -100,6 +102,9 @@ defmodule VoxelRegion.World.Closure do
       {:beacon_directory, 2},
       {:publish_prefabs, 2},
       {:prefab_catalog, 0},
+      {:mechanism_intent, 3},
+      {:mechanism_snapshot, 0},
+      {:mechanism_tick, 2},
       {:published_prefab_metadata, 0},
       {:material_catalog, 0},
       {:parcel_prepare, 2},
@@ -121,6 +126,7 @@ defmodule VoxelRegion.World.Closure do
       {:compact, 0},
       {:timeout, 3},
       {:projectile_tick, 0},
+      {:burst_shockwave_result, 5},
       {:thermal_tick, 0},
       {:thermal_tick, 2},
       {:input_continue, 0},
@@ -139,7 +145,8 @@ defmodule VoxelRegion.World.Closure do
       {:commit_sort, 4},
       {:simulation_windows, 4},
       {:settle_trade, 4},
-      {:cancel_trade_receipt, 2}
+      {:cancel_trade_receipt, 2},
+      {:city_unit_receipts, 3}
     ]
 
     %{page: page, none: none}
@@ -228,8 +235,12 @@ defmodule VoxelRegion.World.Closure do
   defp seeds(_state, {:body_tool, actor, _request, distance}),
     do: {Tools.tool_regions(actor, distance), []}
 
-  defp seeds(_state, {:burst_shockwave_candidates, _id, burst, _caster_cid, _scope, _candidates}),
-    do: {Tools.tool_regions(%{eye: burst.center}, burst.radius_m), []}
+  defp seeds(
+         _state,
+         {:burst_shockwave_candidates, _id, burst, _caster_cid, _scope, _mech_budget_mj,
+          _shield_obstacles, _candidates}
+       ),
+       do: {Tools.tool_regions(%{eye: burst.center}, burst.radius_m), []}
 
   defp seeds(state, {:spell_intent, actor, _request}), do: magic(state, actor)
 
@@ -244,6 +255,18 @@ defmodule VoxelRegion.World.Closure do
 
   defp seeds(state, {:prefab_intent, _actor, :voxel_prefab_replace_v1, r, geometry}),
     do: replacement(state, r.instance_id, geometry)
+
+  defp seeds(
+         state,
+         {:city_unit_intent, _actor, _key,
+          %{kind: :prefab, anchor_micro: anchor, orientation: orientation}, geometry}
+       ),
+       do: definition(state, geometry, anchor, orientation)
+
+  defp seeds(_state, {:city_unit_intent, _actor, _key, %{kind: :edits, edits: edits}, _geometry}),
+    do: {Edits.edit_keys(Enum.map(edits, &elem(&1, 0))), []}
+
+  defp seeds(_state, {:city_unit_intent, _actor, _key, _unit, _geometry}), do: :none
 
   defp seeds(state, {:remove_prefab, id}), do: tree(state, id)
   defp seeds(state, {:replace_prefab, id, definition}), do: replacement(state, id, definition)
@@ -318,6 +341,17 @@ defmodule VoxelRegion.World.Closure do
 
   # 已取消 / 已结算的旧授权在入口是空操作，不读页；否则前摇取消后施法区域已退休，旧授权会白白起一个冷装页任务。
   # 同序排队先于闭包（`PageLoad.held?/2`），挂起中的准备之后到达的授权仍排在其后，不会因这里返回 :none 越过它。
+  defp seeds(state, {:volley_step, cid, token}) do
+    case VoxelRegion.World.Volley.next(state, cid, token) do
+      %{pending: %{actor: actor, request: request} = pending} ->
+        {keys, ids} = magic(state, actor)
+        {keys ++ Casting.flight_keys(state, pending, actor, request), ids}
+
+      nil ->
+        :none
+    end
+  end
+
   defp seeds(state, {:authorize_cast, key, actor, request}),
     do: pending_cast(state, key, actor, request)
 

@@ -357,6 +357,8 @@ defmodule SceneServer.Movement.Player do
           Keyword.get(opts, :weather_ets_table, VoxelRegion.Weather.default_ets_table()),
         last_weather_clock: nil,
         last_weather_frame: nil,
+        local_fog: 0.0,
+        condensation_ref: nil,
         last_weather_pos: nil,
         last_spatial_weather_us: 0,
         weather_settle_at_us: nil,
@@ -1144,6 +1146,18 @@ defmodule SceneServer.Movement.Player do
     {:noreply, state}
   end
 
+  # 仅当前身体报告可改变这位观察者的局部雾，迟到的冷端样本不能重新开启已解除的雾。
+  def handle_info(
+        {:condensation, ref, sources},
+        %{condensation_ref: ref, transfer: nil, failure: nil} = state
+      )
+      when is_reference(ref) do
+    fog = sample_condensation(state, sources)
+    {:noreply, set_local_fog(%{state | condensation_ref: nil}, fog)}
+  end
+
+  def handle_info({:condensation, _, _}, state), do: {:noreply, state}
+
   # 浮空岛换泊锚点实时推送（Hello 62）：向客户端同步新锚点，更新碰撞流叠加源；岛上角色自动随岛平稳平移。
   def handle_info({:floating_island_anchor, snap}, %{floating_island: bridge} = state)
       when bridge != nil do
@@ -1715,7 +1729,10 @@ defmodule SceneServer.Movement.Player do
         %{item | reply_to: nil}
       end)
 
-    state = %{state | pending_impulses: carried_impulses} |> persist_body()
+    state =
+      %{state | pending_impulses: carried_impulses}
+      |> flush_structure_loads()
+      |> persist_body()
     fence(state)
 
     checkpoint =
@@ -1922,20 +1939,45 @@ defmodule SceneServer.Movement.Player do
     end)
   end
 
-  defp settle_due_impulses(state, [], _tick, _v_before, _v_after, _impulse_dk), do: state
+  defp settle_due_impulses(
+         state,
+         [],
+         _tick,
+         _v_before,
+         _v_after,
+         _impulse_dk,
+         _effective_pusher_slot
+       ),
+       do: state
 
-  defp settle_due_impulses(state, due_impulses, tick, v_before, v_after, impulse_dk) do
-    Enum.reduce(due_impulses, state, fn item, acc ->
+  defp settle_due_impulses(
+         state,
+         due_impulses,
+         tick,
+         v_before,
+         v_after,
+         impulse_dk,
+         effective_pusher_slot
+       ) do
+    batch_size = length(due_impulses)
+
+    due_impulses
+    |> Enum.with_index(1)
+    |> Enum.reduce(state, fn {item, slot}, acc ->
       effect = item.effect
       {receipt, next} = apply_effect(acc, effect)
+      effective_pusher? = slot == effective_pusher_slot
 
+      # 多冲量同拍时 impulse_dk 为整步净动能变化，不得逐笔复制到 delta_k_j 冒充单笔增量；单笔时保持原字段兼容。
       receipt =
         if is_map(receipt) do
           Map.merge(receipt, %{
             apply_tick: tick,
             impulse_seq: item.impulse_seq,
             impulse_ns: item.impulse_ns,
-            delta_k_j: impulse_dk
+            delta_k_j: if(batch_size == 1, do: impulse_dk, else: nil),
+            step_delta_k_j: impulse_dk,
+            step_impulse_count: batch_size
           })
         else
           receipt
@@ -1961,23 +2003,27 @@ defmodule SceneServer.Movement.Player do
 
       next = publish_effect(next, effect, receipt)
 
-      # F2：外源强推记录单槽推落归因标签（非本人、source_kind 0/1/2）。
+      # F2：仅当内核判定本槽位为当拍主导有效外源推力（未被抓地/翻越完全吸收，且为非本人真实角色 cid > 0）时写推落归因。
       next =
-        case effect do
-          %{actor: %{cid: cid, identity: actor_identity}}
-          when cid != next.id and item.source_kind in [0, 1, 2] ->
-            %{
-              next
-              | push_attribution: %{
-                  actor_cid: cid,
-                  actor_identity: actor_identity,
-                  expires_tick: tick + @push_attribution_ttl_ticks,
-                  grounded_since_tick: nil
-                }
-            }
+        if effective_pusher? do
+          case effect do
+            %{actor: %{cid: cid, identity: actor_identity}}
+            when is_integer(cid) and cid > 0 and cid != next.id and item.source_kind in [0, 1, 2] ->
+              %{
+                next
+                | push_attribution: %{
+                    actor_cid: cid,
+                    actor_identity: actor_identity,
+                    expires_tick: tick + @push_attribution_ttl_ticks,
+                    grounded_since_tick: nil
+                  }
+              }
 
-          _ ->
-            next
+            _ ->
+              next
+          end
+        else
+          next
         end
 
       character_event(next, next, :movement_impulse, %{
@@ -1988,13 +2034,38 @@ defmodule SceneServer.Movement.Player do
         impulse_ns: Tuple.to_list(item.impulse_ns),
         v_before: Tuple.to_list(v_before),
         v_after: Tuple.to_list(v_after),
-        delta_k_j: impulse_dk,
+        delta_k_j: if(batch_size == 1, do: impulse_dk, else: nil),
+        step_delta_k_j: impulse_dk,
+        step_impulse_count: batch_size,
+        effective_pusher: effective_pusher?,
         disposition: :applied
       })
 
       if item.reply_to, do: GenServer.reply(item.reply_to, {:ok, receipt})
       next
     end)
+  end
+
+  # K3：直接消费共享核在主动推挡求解点产出的主导运动学推飞结构 `{seq, n}`（仅在主动推挡达到 F2 失控门槛时非零，
+  # 平台被动随行绝不触发），沿用同 R 的 `solid_casters` 解析真实非本人施法者写入服务端 F2 推落归因。
+  defp attribute_kinematic_push(state, _tick, _revision, {0, _}), do: state
+
+  defp attribute_kinematic_push(state, tick, revision, {seq, n}) do
+    case CollisionUpdates.solid_casters_at(state.updates, revision) |> Map.get({seq, n}) do
+      cid when is_integer(cid) and cid > 0 and cid != state.id ->
+        %{
+          state
+          | push_attribution: %{
+              actor_cid: cid,
+              actor_identity: nil,
+              expires_tick: tick + @push_attribution_ttl_ticks,
+              grounded_since_tick: nil
+            }
+        }
+
+      _ ->
+        state
+    end
   end
 
   defp update_push_attribution(%{push_attribution: nil} = state, _tick, _prev, _flags, _walk),
@@ -2761,6 +2832,7 @@ defmodule SceneServer.Movement.Player do
   defp died(state) do
     state =
       %{state | brace_recover_until_tick: nil}
+      |> flush_structure_loads()
       |> cancel_pending_impulses(:target_revived, :target_dead)
       |> cancel_cast(:cast_cancelled)
 
@@ -2779,7 +2851,7 @@ defmodule SceneServer.Movement.Player do
   end
 
   defp revive(state) do
-    state = cancel_pending_impulses(state, :target_revived, :target_dead)
+    state = state |> flush_structure_loads() |> cancel_pending_impulses(:target_revived, :target_dead)
     character_event(state, state, :body_revived, %{position: Tuple.to_list(state.state.position)})
 
     %{
@@ -2819,7 +2891,7 @@ defmodule SceneServer.Movement.Player do
       {:ok, native} ->
         tick = state.simulation_tick + 1
         spawned = from_pod(native, state.state.yaw)
-        state = cancel_pending_impulses(state, :target_relocated, :target_relocated)
+        state = state |> flush_structure_loads() |> cancel_pending_impulses(:target_relocated, :target_relocated)
 
         reliable(state, :voxel, PlayerWire.relocate(state.identity, tick, spawned, 1))
 
@@ -2907,6 +2979,13 @@ defmodule SceneServer.Movement.Player do
           state.body_heat
         )
 
+      # 每秒更新观察点。上一轮仍在等待时先撤回过期贡献，沿用身体节拍，不另设超时器。
+      state = if state.condensation_ref, do: set_local_fog(state, 0.0), else: state
+      ref = if state.kind == 0 and state.last_weather_frame != nil, do: make_ref()
+
+      contact =
+        if ref, do: Map.put(contact, :condensation, {ref, state.local_fog > 0.0}), else: contact
+
       send(authority, {:body_contact, state.id, self(), contact})
 
       send(
@@ -2914,9 +2993,11 @@ defmodule SceneServer.Movement.Player do
         {:body_coherence, state.id, self(), Body.coherence_factor(state.body), state.gate,
          state.identity}
       )
-    end
 
-    state
+      %{state | condensation_ref: ref}
+    else
+      state
+    end
   end
 
   defp highest(nil, k), do: k
@@ -3042,12 +3123,21 @@ defmodule SceneServer.Movement.Player do
             lag_ticks: state.tick - tick
           })
 
-          # 1b：仅在角色首次跨入新碰撞版本（revision != prev_revision）时执行共享核纯几何有界恢复；
+          step_time_us = Clock.step_time_us(state, tick)
+
+          # 1b/K1：仅在角色首次跨入新碰撞版本（revision != prev_revision）时执行共享核纯几何有界恢复
+          # （一并检查当前步 t0 时刻的运动学结构，仅静态无解才锁 Embedded）；
           # 普通无几何变更帧（!prev_embedded 且 revision == prev_revision）零额外 overlap 查询，逐位保持原固定步。
           {recovery_status, pre_step_pod, recovery_checked?, recovered?} =
             if revision != prev_revision do
               {status, recovered_pod} =
-                state.updates.native.recover_geometry(world, profile, pod(state.state), travel)
+                state.updates.native.recover_geometry(
+                  world,
+                  profile,
+                  pod(state.state),
+                  travel,
+                  step_time_us
+                )
 
               if status == :recovered do
                 {new_pos, _v, new_grounded, _, _, _, _} = recovered_pod
@@ -3076,11 +3166,9 @@ defmodule SceneServer.Movement.Player do
               # 显式 Embedded：冻结普通步进并清零速度，消灭假重力与撞击累积；保留输入 ACK、yaw 更新与碰撞推进。
               frozen = {state.state.position, {0.0, 0.0, 0.0}, 0, 0, 0, 0, {0.0, 0.0, 0.0}}
 
-              {0, frozen, [], {{0.0, 0.0, 0.0}, 0.0, 0.0, 0.0, 0, 0, 0, 0.0, 0.0, 0}, frozen,
-               true}
+              {0, frozen, [],
+               {{0.0, 0.0, 0.0}, 0.0, 0.0, 0.0, 0, 0, 0, 0.0, 0.0, 0, [], 0, {0, 0}}, frozen, true}
             else
-              step_time_us = Clock.step_time_us(state, tick)
-
               {step_us, [{_, step_result, step_contacts, step_energy}]} =
                 :timer.tc(fn ->
                   state.updates.native.step_characters(world, profile, [
@@ -3107,7 +3195,8 @@ defmodule SceneServer.Movement.Player do
           next = from_pod(constrained, yaw)
 
           {_v_pre, impulse_dk, _fric_j, _cap_j, _dropped, _support_seq, _support_n,
-           _support_work_j, water_immersion, foot_surface_class} = energy
+           _support_work_j, water_immersion, foot_surface_class, _structure_works,
+           effective_pusher_slot, kinematic_pusher} = energy
 
           state = %{
             state
@@ -3130,14 +3219,24 @@ defmodule SceneServer.Movement.Player do
           }
 
           state = maybe_notify_embedded(state, prev_embedded, :step)
+          walk_speed = elem(profile, 2) * movement_factor
 
           state =
-            settle_due_impulses(state, due_impulses, tick, v_before, next.velocity, impulse_dk)
+            settle_due_impulses(
+              state,
+              due_impulses,
+              tick,
+              v_before,
+              next.velocity,
+              impulse_dk,
+              effective_pusher_slot
+            )
 
           # 运行域保护（constrain_travel 拦截越界）不具备物理耗散含义，绝不产生撞伤或接触日志（设计 §6）。
           state =
             if constrained == result do
               state
+              |> attribute_kinematic_push(tick, revision, kinematic_pusher)
               |> apply_movement_contacts(tick, revision, action_flags, result, contacts, energy)
               |> accumulate_structure_loads(tick, contacts, energy)
             else
@@ -3150,7 +3249,7 @@ defmodule SceneServer.Movement.Player do
               tick,
               prev_grounded,
               action_flags,
-              elem(profile, 2) * movement_factor
+              walk_speed
             )
 
           state
@@ -3165,7 +3264,8 @@ defmodule SceneServer.Movement.Player do
   # Body.mechanical_wound/1 产伤；受伤或蓄势缓冲收势当拍立即发布 SpeedScale（I5、I4），不等 1 Hz body_tick。
   defp apply_movement_contacts(state, tick, revision, action_flags, result, contacts, energy) do
     {v_pre, _impulse_dk, _fric_j, safety_cap_removed_j, _dropped, _support_seq, _support_n,
-     _support_work_j, water_immersion, _foot_surface_class} = energy
+     _support_work_j, water_immersion, _foot_surface_class, _structure_works,
+     _effective_pusher_slot, _kinematic_pusher} = energy
 
     {_pos, v_post, _grounded, _, _, _, _} = result
     pt = state.config.profile_tuple
@@ -3328,10 +3428,9 @@ defmodule SceneServer.Movement.Player do
   # 动量切片 3c/4b（C4/C5）：从固定步接触、支撑与运动学正机械功事实聚合结构接触载荷；
   # 存在新鲜法向冲量或距上次汇报满 @structure_load_flush_interval_ticks（15 拍 / ~250 ms）即单向刷新到 World。
   defp accumulate_structure_loads(state, tick, contacts, energy) do
-    {_v_pre, _impulse_dk, _fric_j, _cap_j, _dropped, support_seq, support_n, support_work_j,
-     _water_immersion, _foot_surface_class} = energy
-
-    work_mj = round(max(0.0, support_work_j * 1.0) * 1000.0)
+    {_v_pre, _impulse_dk, _fric_j, _cap_j, _dropped, support_seq, support_n, _support_work_j,
+     _water_immersion, _foot_surface_class, structure_works, _effective_pusher_slot,
+     _kinematic_pusher} = energy
 
     default_entry = %{
       impulse_ns: 0.0,
@@ -3341,11 +3440,11 @@ defmodule SceneServer.Movement.Player do
       work_mj: 0
     }
 
-    {loads, fresh_impact?, best_contact} =
-      Enum.reduce(contacts, {state.pending_structure_loads, false, nil}, fn
+    {loads, fresh_impact?} =
+      Enum.reduce(contacts, {state.pending_structure_loads, false}, fn
         {_p, _n, _ly, approach_mps, _t, impulse_n_ns, _dj, _kind, _walkable, _surface_class, seq,
          n},
-        {acc, hit?, best}
+        {acc, hit?}
         when seq > 0 ->
           key = {seq, n}
           imp = max(impulse_n_ns * 1.0, 0.0)
@@ -3360,14 +3459,7 @@ defmodule SceneServer.Movement.Player do
               hit_count: entry.hit_count + if(imp > 0.0, do: 1, else: 0)
           }
 
-          best =
-            case best do
-              nil -> {key, imp}
-              {_prev_key, prev_imp} when imp > prev_imp -> {key, imp}
-              _ -> best
-            end
-
-          {Map.put(acc, key, updated), hit? or imp > 0.0, best}
+          {Map.put(acc, key, updated), hit? or imp > 0.0}
 
         _, acc ->
           acc
@@ -3382,21 +3474,17 @@ defmodule SceneServer.Movement.Player do
         loads
       end
 
-    work_target =
-      cond do
-        work_mj <= 0 -> nil
-        support_seq > 0 -> {support_seq, support_n}
-        best_contact != nil -> elem(best_contact, 0)
-        true -> nil
-      end
-
+    # K3：直接按共享核输出的按结构机械功逐条归属，不再靠单标量猜 support/best_contact。
     loads =
-      if work_target != nil do
-        entry = Map.get(loads, work_target, default_entry)
-        Map.put(loads, work_target, %{entry | work_mj: entry.work_mj + work_mj})
-      else
-        loads
-      end
+      Enum.reduce(structure_works, loads, fn
+        {seq, n, work_j}, acc when seq > 0 and work_j > 0.0 ->
+          key = {seq, n}
+          entry = Map.get(acc, key, default_entry)
+          Map.put(acc, key, %{entry | work_mj: entry.work_mj + round(work_j * 1000.0)})
+
+        _, acc ->
+          acc
+      end)
 
     state = %{state | pending_structure_loads: loads}
 
@@ -3668,6 +3756,7 @@ defmodule SceneServer.Movement.Player do
       movement_apply_tick: movement_apply_tick,
       movement_speed: elem(state.config.profile_tuple, 2) * movement_factor,
       water_immersion: state.water_immersion,
+      local_fog: state.local_fog,
       foot_surface_class: state.foot_surface_class,
       collision_revision: state.simulation_revision,
       embedded: state.embedded,
@@ -3990,6 +4079,53 @@ defmodule SceneServer.Movement.Player do
 
   defp sync_embedded_to_controller(state), do: state
 
+  defp sample_condensation(_state, []), do: 0.0
+
+  # 远端 Scene 只有本机配置和经 :pg 收到的宏观帧，取样与空间平滑使用同一时钟。
+  defp sample_condensation(state, sources) do
+    {_, snapshot, config_id, recv_mono} = state.weather
+
+    case VoxelRegion.Weather.get_spatial_config(state.weather_ets_table, config_id) do
+      {:ok, config} ->
+        now = weather_now_us(state, snapshot, recv_mono)
+
+        air =
+          VoxelRegion.Weather.evaluate_snapshot_at(
+            snapshot,
+            config,
+            current_weather_pos(state),
+            now
+          )
+
+        SceneServer.Atmosphere.condensation(sources, air)
+
+      :error ->
+        Logger.warning(
+          "voxel_local_fog_weather_unavailable id=#{state.id} config_id=#{inspect(config_id)}"
+        )
+
+        0.0
+    end
+  end
+
+  defp set_local_fog(%{local_fog: fog} = state, fog), do: state
+
+  defp set_local_fog(state, fog) do
+    if fog == 0.0 or state.local_fog == 0.0 do
+      Logger.info("voxel_local_fog cid=#{state.id} contribution=#{fog} background=#{state.last_weather_frame.to.fog}")
+    end
+
+    next = %{state | local_fog: fog}
+    emit_weather(next, state.last_weather_frame)
+    next
+  end
+
+  # 只在发包时投影。缓存与空间平滑的插值始终读背景帧，离开冷源能精确还原。
+  defp emit_weather(%{local_fog: fog} = state, frame) do
+    apply_fog = fn sample -> %{sample | fog: max(sample.fog, fog)} end
+    reliable(state, :control, %{frame | from: apply_fog.(frame.from), to: apply_fog.(frame.to)})
+  end
+
   # 向人类玩家客户端在有序 :control 流下发权威世界钟与局部空间天气帧（Hello 60）；NPC（kind == 1）由 NpcServer.Runtime 无锁直读 ETS。
   # 世界钟与天气正交解耦：即使当前未配天气进程，登录与移交激活仍无条件下发 WorldClock，确保客户端昼夜一致。
   defp send_weather(%{kind: 1} = state, _force_clock?), do: state
@@ -4036,7 +4172,7 @@ defmodule SceneServer.Movement.Player do
             to: to_s
           })
 
-        reliable(state, :control, frame)
+        emit_weather(state, frame)
         now_us = weather_now_us(state, macro_snapshot, recv_mono)
 
         %{
@@ -4117,7 +4253,7 @@ defmodule SceneServer.Movement.Player do
                   to: to_s
                 })
 
-              reliable(state, :control, frame)
+              emit_weather(state, frame)
 
               %{
                 state
@@ -4141,7 +4277,7 @@ defmodule SceneServer.Movement.Player do
                   to: to_s
                 })
 
-              reliable(state, :control, frame)
+              emit_weather(state, frame)
 
               %{
                 state

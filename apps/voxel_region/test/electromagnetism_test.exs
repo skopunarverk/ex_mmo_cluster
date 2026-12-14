@@ -383,6 +383,7 @@ defmodule VoxelRegion.ElectromagnetismTest do
   defp assert_structure_ledger_closed(thermal) do
     created = Map.get(thermal, :structure_created_mj, 0)
     heat_in = Map.get(thermal, :structure_heat_in_mj, 0)
+    gravity_in = Map.get(thermal, :structure_gravity_work_mj, 0)
     light = Map.get(thermal, :structure_light_mj, 0)
     rad = Map.get(thermal, :anima_radiated_mj, 0)
     leak = Map.get(thermal, :structure_leak_heat_mj, 0)
@@ -391,8 +392,8 @@ defmodule VoxelRegion.ElectromagnetismTest do
     mech = Map.get(thermal, :structure_mech_work_mj, 0)
     stored = Structures.stored_mj(Map.get(thermal, :structures, %{}))
 
-    assert created + heat_in == light + rad + leak + released + body + mech + stored,
-           "结构整数能量账未闭合: created=#{created} heat_in=#{heat_in} vs out=#{light + rad + leak + released + body + mech} + stored=#{stored}"
+    assert created + heat_in + gravity_in == light + rad + leak + released + body + mech + stored,
+           "结构整数能量账未闭合: created=#{created} heat_in=#{heat_in} gravity_in=#{gravity_in} vs out=#{light + rad + leak + released + body + mech} + stored=#{stored}"
   end
 
   # ---------------------------------------------------------------------------
@@ -643,7 +644,7 @@ defmodule VoxelRegion.ElectromagnetismTest do
     assert catalog.version == 6
     assert catalog.symbols[25].id == "cpl.conduct"
     assert catalog.symbols[25].property_class == "electromagnetic"
-    assert length(catalog.presets) == 25
+    assert length(catalog.presets) == 35
     preset = Enum.find(catalog.presets, &(&1.id == "railgun_coin"))
     assert preset != nil and preset.name == "超电磁炮"
 

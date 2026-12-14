@@ -77,7 +77,8 @@ defmodule VoxelRegion.World.Casting do
     Structures,
     Supply,
     Thermal,
-    Tools
+    Tools,
+    Volley
   }
 
   import VoxelRegion.World.Canonical
@@ -357,7 +358,7 @@ defmodule VoxelRegion.World.Casting do
   # 报价回复（action 0）：前 73 B 加扩展段。施法者动作程序只有 fail_step 与 rejects（设计 v2.10 E4），结构类字段为 0。
   defp quote_view(state, actor, program, quote, failure) do
     fields = %{
-      quote_j: quote.total_mj / 1000,
+      quote_j: Map.get(quote, :planned_mj, quote.total_mj) / 1000,
       quote_s: sp(quote) * 1.0,
       quote_windup_s: quote.windup_s,
       fail_step: fail_step(failure),
@@ -391,7 +392,7 @@ defmodule VoxelRegion.World.Casting do
   defp settled_view(state, actor, quote, spent_j),
     do:
       caster_view(state, actor.cid, resolution_eff(state, actor), %{
-        quote_j: quote.total_mj / 1000,
+        quote_j: Map.get(quote, :planned_mj, quote.total_mj) / 1000,
         quote_s: sp(quote) * 1.0,
         spent_j: spent_j
       })
@@ -936,43 +937,91 @@ defmodule VoxelRegion.World.Casting do
 
   # 〈改〉与独立〈链〉共用目标动作结算，提交前不改变原状态。
   # 构型损耗与调整耗散合计扣施法者余额并计入脚下排热（`cast_waste_j`），目标结构不扣自身 E_op。
-  defp settle_adjust(state, pending, checked, quote, funding) do
+  defp settle_adjust(before, pending, checked, quote, funding) do
     %{actor: actor, program: %Program{action: action}} = pending
     sid = checked.effect.target_structure_id
 
     result =
       if action.id == "feed.chain" do
-        {:ok, Supply.toggle(state, sid, actor, action.params), %{}}
+        {:ok, Supply.toggle(before, sid, actor, action.params), %{}, fn -> :ok end}
       else
-        Structures.apply_caster_adjust(state, sid, actor.cid, action, state.magic)
+        Structures.apply_caster_adjust(before, sid, actor.cid, action, before.magic, defer_e3: true)
       end
 
     case result do
       {:error, reason} ->
-        settle_rejected(state, pending, :release, reason, checked.effect)
+        settle_rejected(before, pending, :release, reason, checked.effect)
 
-      {:ok, adjusted, extra} ->
+      {:ok, adjusted, extra, e3_job} ->
         thermal =
           %{adjusted.thermal | active: true}
           |> cast_waste(checked.foot, quote.total_mj / 1000)
 
-        commit_settlement(state, pending, checked, quote, %{
-          thermal: thermal,
-          rows: [],
-          balance_mj: funding.balance_mj,
-          left_mj: funding.balance_mj - quote.total_mj,
-          spent_mj: quote.total_mj,
-          outcome: nil,
-          record: %{live: 0, outcome: 0, fail_step: 0},
-          extra: extra,
-          log:
-            "outcome=adjusted sid=#{inspect(sid)} op=#{action.params["target_op"] || action.id}"
-        })
+        # 保留改前原始 `before` 供日志与规范扇出比对，且仅在事务落盘成功后才派发 E3 冲击波。
+        case commit_settlement(before, pending, checked, quote, %{
+               thermal: thermal,
+               rows: [],
+               balance_mj: funding.balance_mj,
+               left_mj: funding.balance_mj - quote.total_mj,
+               spent_mj: quote.total_mj,
+               outcome: nil,
+               record: %{live: 0, outcome: 0, fail_step: 0},
+               extra: extra,
+               log: "outcome=adjusted sid=#{inspect(sid)} op=#{action.params["target_op"] || action.id}"
+             }) do
+          {{:ok, _}, _settled} = ok ->
+            e3_job.()
+            ok
+
+          other ->
+            other
+        end
     end
   end
 
-  # 结构建成（决策稿 §4.1）：扣报价总价；物理体按出手时的眼睛射线与当时世界求出；结构 id = {本事务 seq, 0}（设计 B6），
-  # 出生拍号 = 最近一次完成的热提交拍号，第一次步进在下一拍（Q4-9）。
+  @doc "读取闭包已就绪，消费当前连施消息。各次独立准入和结算，不再创建新的施法请求。"
+  def volley_step(state, cid, token) do
+    case Volley.next(state, cid, token) do
+      nil ->
+        state
+
+      %{pending: pending, effect: effect, quote: quote} ->
+        actor = pending.actor
+        session = state.spell_sessions[actor.player]
+        funding = cast_funding(state, cid, effect)
+
+        with :ok <- current_catalog(state, pending.request),
+             true <- session != nil || {:error, :invalid_session},
+             {identity, factor} when identity == actor.identity <- state.caster_coherence[cid],
+             true <- factor * state.magic.caster.resolution_omega >= sp(quote) || {:error, :omega},
+             true <- funding.balance_mj >= quote.total_mj || {:error, :energy},
+             :ok <- MagicAdmission.admit(state, actor, pending.program),
+             {:ok, foot, next} <- foot_target(state, actor),
+             :ok <- authorize_formation(next, actor, foot, effect) do
+          checked = %{previous: session, session: session, foot: foot, effect: effect}
+          next = %{next | volleys: Map.delete(next.volleys, cid)}
+
+          case settle_structure(next, pending, checked, quote, funding) do
+            {{:ok, _}, settled} ->
+              if recipient = settled.caster_recipients[cid] do
+                publish_caster_state(recipient, 0, caster_status(settled, cid))
+              end
+
+              settled
+
+            {{:error, reason}, failed} ->
+              log_rejected(failed, actor, pending.request, :volley, reason, effect)
+              failed
+          end
+        else
+          {:error, reason} -> Volley.cancel(state, cid, reason)
+          {:error, reason, next} -> Volley.cancel(next, cid, reason)
+          _ -> Volley.cancel(state, cid, :invalid_session)
+        end
+    end
+  end
+
+  # 每个主体扣单次报价，结构 id = {本事务 seq, 0}。出生拍号取最近完成的热提交拍号。
   defp settle_structure(state, pending, checked, quote, funding) do
     %{actor: actor, request: request, program: %Program{groups: [group]} = program} = pending
     seq = state.seq + 1
@@ -1023,25 +1072,44 @@ defmodule VoxelRegion.World.Casting do
                 "predicted_flight_s=#{body.flight_s} predicted_rest=#{inspect(body.rest)}"
             )
 
-        {reply, settled} =
-          commit_settlement(state, pending, checked, quote, %{
-            thermal: thermal,
-            rows: [],
-            balance_mj: funding.balance_mj,
-            left_mj: funding.balance_mj - quote.total_mj,
-            spent_mj: quote.total_mj,
-            outcome: nil,
-            record: %{live: 0, outcome: 0, fail_step: 0},
-            extra: %{structures: %{s.id => Structures.record(body, entry.wire, 1)}},
-            log: "outcome=built sid=#{inspect(s.id)} created_mj=#{created_mj} waste_mj=#{waste_mj}"
-          })
+        case commit_settlement(state, pending, checked, quote, %{
+               thermal: thermal,
+               rows: [],
+               balance_mj: funding.balance_mj,
+               left_mj: funding.balance_mj - quote.total_mj,
+               spent_mj: quote.total_mj,
+               outcome: nil,
+               record: %{live: 0, outcome: 0, fail_step: 0},
+               extra: %{structures: %{s.id => Structures.record(body, entry.wire, 1)}},
+               log: "outcome=built sid=#{inspect(s.id)} created_mj=#{created_mj} waste_mj=#{waste_mj}"
+             }) do
+          {{:ok, _} = reply, settled} ->
+            # 动量切片 3（设计 §8.3）：仅在事务提交成功后向施法者交付反冲 J_recoil = -m_p·v_0。
+            dispatch_throw_recoil(settled, seq, actor, body)
 
-        # 动量切片 3（设计 §8.3）：发射有质量结构时异步向施法者交付反冲 J_recoil = -m_p·v_0（不阻塞 World 提交）。
-        dispatch_throw_recoil(settled, seq, actor, body)
-        {reply, settled}
+            # 贴墙零时有初速发射：提交出生记录后立即走统一接触结算出口，避免绕过首碰伤害与接触规则。
+            settled =
+              if body.velocity != {0.0, 0.0, 0.0} and body.flight == nil and launch.contact != nil do
+                VoxelRegion.World.Projectiles.settle_zero_flight(
+                  settled,
+                  s.id,
+                  launch.contact.target,
+                  actor
+                )
+              else
+                settled
+              end
+
+            {reply, Volley.advance(settled, pending, checked.effect, quote, seq)}
+
+          other ->
+            other
+        end
 
       {:error, reason, state} ->
-        settle_rejected(state, pending, :release, reason, checked.effect)
+        if Map.get(checked.effect, :index, 0) > 0,
+          do: {{:error, reason}, state},
+          else: settle_rejected(state, pending, :release, reason, checked.effect)
     end
   end
 
@@ -1049,7 +1117,7 @@ defmodule VoxelRegion.World.Casting do
     backend = Map.get(state, :projectile_backend)
 
     with j when j != nil <- Momentum.throw_recoil(body.mass_g, body.velocity),
-         true <- backend != nil and function_exported?(backend, :deliver, 1) do
+         true <- Structures.backend_exported?(backend, :deliver, 1) do
       hit = %{
         key: {:throw_recoil, state.cv, seq},
         actor: %{cid: cid, position: Map.get(actor, :position, body.origin), identity: identity},
@@ -1155,6 +1223,10 @@ defmodule VoxelRegion.World.Casting do
       casts: %{cid => settlement.record}
     }
     |> Map.merge(extra)
+    |> then(fn txn ->
+      # 余次只发布新结构，不能重复结束首发读条或覆盖后来的施法。
+      if Map.get(checked.effect, :index, 0) > 0, do: Map.delete(txn, :casts), else: txn
+    end)
 
     case Log.append_log(before, next, txn, {:character, cid}) do
       :ok ->
@@ -1217,19 +1289,14 @@ defmodule VoxelRegion.World.Casting do
     previous = Map.get(state.spell_sessions, actor.player)
 
     with {:ok, session} <- admit_cast(previous, request, actor, state.magic),
+         :ok <- available_anchor(state, actor.cid, program),
          :ok <- MagicAdmission.admit(state, actor, program),
          {:ok, effect, state} <- spell_effect(state, actor, request, program),
          :ok <- repairable_wound(effect, actor),
          {:ok, foot, state} <- foot_target(state, actor),
          :ok <- spell_subject(state, effect),
          # 作用格不全是本笔写集（〈附〉的结构到切片 4 才落地），提交入口查不到，所以在意图处按作用格判定。
-         :ok <-
-           Access.authorize_cells(
-             {:character, actor.cid},
-             state.protection,
-             effect.cells ++ [Damage.macro(foot)],
-             :character_intent
-           ) do
+         :ok <- authorize_formation(state, actor, foot, effect) do
       {:ok, %{session: session, previous: previous, effect: effect, foot: foot}, state}
     else
       {:error, reason} -> {:error, reason}
@@ -1237,11 +1304,26 @@ defmodule VoxelRegion.World.Casting do
     end
   end
 
+  defp authorize_formation(state, actor, foot, effect) do
+    Access.authorize_cells(
+      {:character, actor.cid},
+      state.protection,
+      effect.cells ++ [Damage.macro(foot)],
+      :character_intent
+    )
+  end
+
   defp repairable_wound(%{kind: :structure, anchor: :body}, actor) do
     if Map.get(actor, :body_repair_ready) == true, do: :ok, else: {:error, :no_repairable_wound}
   end
 
   defp repairable_wound(_effect, _actor), do: :ok
+
+  defp available_anchor(state, cid, %Program{groups: [%{form_anchor: %{id: "anchor.volley"}}]}) do
+    if Map.has_key?(state.volleys, cid), do: {:error, :cast_too_soon}, else: :ok
+  end
+
+  defp available_anchor(_, _, _), do: :ok
 
   # 施法间隔与工具同一 GCRA（Gate 入口时钟、一个权威 tick 的相位借用）；过快即 cast_too_soon。
   defp admit_cast(previous, request, actor, magic) do
@@ -1349,6 +1431,15 @@ defmodule VoxelRegion.World.Casting do
 
       :none ->
         {:error, :no_target, state}
+    end
+  end
+
+  defp spell_effect(state, actor, request, %Program{
+         kind: :structure,
+         groups: [%{form_anchor: %{id: "anchor.volley", params: params}}]
+       }) do
+    with {:ok, target, distance, eye, next} <- spell_target(state, actor, request) do
+      {:ok, Volley.lock(target, distance, eye, params), next}
     end
   end
 
@@ -1467,9 +1558,12 @@ defmodule VoxelRegion.World.Casting do
   # 施放处读数（`Cost.site/0`）：环境温度取施法者所在格的空气温度（气候区，设计 §4.2：只按施法者所在格，不含邻近干扰），
   # 形成距离来自作用面，发射率与换热系数是 World 热环境参数（设计 v2.9 A2，不进目录）。
   defp spell_quote(state, actor, program, effect) do
-    program
-    |> Cost.quote_structure(state.magic, site(state, actor, effect.formation_distance_m))
-    |> basic_windup(state, program)
+    quote =
+      program
+      |> Cost.quote_structure(state.magic, site(state, actor, effect.formation_distance_m))
+      |> basic_windup(state, program)
+
+    Map.put(quote, :planned_mj, quote.total_mj * Map.get(effect, :count, 1))
   end
 
   defp site(state, actor, formation_distance_m) do

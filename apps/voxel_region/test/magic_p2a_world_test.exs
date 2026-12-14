@@ -261,6 +261,46 @@ defmodule VoxelRegion.MagicP2aWorldTest do
            "结构整数账不闭合 gap=#{gap}: #{inspect(Map.take(thermal, [:structure_stored_mj | Structures.accounts()]))}"
   end
 
+  test "水汽凝结：自组的表面冷球只向三维范围内的观察者报告，结束后清空" do
+    c = setup_world([{{0, 0, 0}, @stone}, {{2, 1, 2}, @stone}], [])
+    fund(c, 2)
+    # 与雾预设使用同样的形状和能量，额外加短时消散验证解除。
+    orb =
+      <<2, 1, 1, 8::16, 255, 0, 1, 2::16, 0, 1000::16, 0::16, 0::16, dec(5000)::binary, 1, 15::16,
+        2450::16, 1, 1, 27::16, dec(250_000)::binary, 0, 1, 0, 1, 35::16, 100::16, 255, 1, 44::16,
+        0>>
+
+    assert {:ok, %{outcome: nil}} = spell(c, {20, 12, 20}, orb, at: 5_000_000)
+
+    sample = fn y ->
+      ref = make_ref()
+
+      body = %{
+        feet: {2.5, y, 2.5},
+        height: 1.8,
+        radius: 0.3,
+        skin_k: 307.15,
+        capacity: 24_430.0,
+        area: 1.8,
+        tissue_k: 307.15,
+        tissue_capacity: 209.4,
+        tissue_g: 0.378207,
+        condensation: {ref, true}
+      }
+
+      send(World.authority_ref(c.w), {:body_contact, @cid, self(), body})
+      assert_receive {:condensation, ^ref, samples}, 1_000
+      samples
+    end
+
+    assert [{245.0, strength}] = sample.(4.0)
+    assert strength > 0.5
+    assert sample.(15.0) == []
+    commit(c)
+    commit(c)
+    assert sample.(4.0) == []
+  end
+
   test "Q8 冷阱施放：脚下格排热升温，目标高温石格被持续吸热降温，终止释放负热份额后热账严格闭合" do
     ground = for x <- -2..4, z <- -2..4, do: {{x, 0, z}, @stone}
     c = setup_world(ground ++ [{{2, 1, 2}, @stone}], [{{2, 1, 2}, 600.0}])

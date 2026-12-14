@@ -26,6 +26,7 @@ defmodule SceneServer.Body.Thermo do
   """
 
   alias SceneServer.Body
+  import SceneServer.Atmosphere, only: [saturation_kpa: 1]
 
   @type inputs :: %{
           required(:q_j) => float(),
@@ -245,12 +246,6 @@ defmodule SceneServer.Body.Thermo do
 
     t = (lo + hi) / 2
     {(t - air_k) / air_r, evap.(t)}
-  end
-
-  # Magnus 式饱和水汽压（kPa，水面；Alduchov & Eskridge 1996），T 为开尔文。
-  defp saturation_kpa(k) do
-    c = k - 273.15
-    0.61094 * :math.exp(17.625 * c / (c + 243.04))
   end
 
   # 湿度：先减去本步蒸发掉的水（drying_j / 潜热 / 湿透含水），再让浸水部分按 soak_s 趋于湿透（只升不降）；夹在 [0, 1]。

@@ -54,26 +54,58 @@ defmodule VoxelRegion.MagicP2DTest do
     {s, l.out}
   end
 
-  test "连续发布，保留原符号和旧预设原始字节，追加三个可报价构型", %{c: c} do
+  test "统一 v6 保留两个发布目录的符号、槽位、端口和预设字节", %{c: c} do
+    parents = ~w(
+      7903d8e8dd88e03cb874ea419f4c0aadcec02090ae97f8cafa0de161932dc4b8
+      d39a545d70621e3d6940e31c7f3e2d1f35e5d5ac410506362b4a7817f3eb104e
+    )
+
+    assert length(c.presets) == 35
+    assert c.limits.counts.n_energy == 2
+    assert c.knobs["glow.power"].min == 0
+    presets = Map.new(c.presets, &{&1.id, &1.program})
+
+    for digest <- parents do
+      old = Catalog.load(Application.app_dir(:voxel_region, "priv/magic/#{digest}.json"))
+      assert Base.encode16(old.digest, case: :lower) == digest
+      assert Map.take(c.symbols, Map.keys(old.symbols)) === old.symbols
+      assert c.retired === old.retired
+      assert Map.take(c.signals, Map.keys(old.signals)) === old.signals
+
+      for {key, knob} <- old.knobs do
+        # P2-D 允许熄灯，只扩展调节下界，未改变发光符号的参数槽。
+        expected = if knob.id == "glow.power", do: %{knob | min: 0}, else: knob
+        assert Map.fetch!(c.knobs, key) === expected
+      end
+
+      for preset <- old.presets, do: assert(Map.fetch!(presets, preset.id) === preset.program)
+    end
+  end
+
+  test "连续发布，保留原符号和旧预设原始字节，追加光感、折叠与连施构型", %{c: c} do
     old = Catalog.load(Application.app_dir(:voxel_region, "priv/magic/#{@old}.json"))
-    assert {map_size(c.symbols), map_size(c.reserved), map_size(c.retired)} == {34, 13, 18}
+    assert {map_size(c.symbols), map_size(c.reserved), map_size(c.retired)} == {35, 13, 18}
 
     assert Enum.sort(Map.keys(c.symbols) ++ Map.keys(c.reserved) ++ Map.keys(c.retired)) ==
-             Enum.to_list(0..64)
+             Enum.to_list(0..65)
 
     assert Map.take(c.symbols, Map.keys(old.symbols)) == old.symbols
     assert Enum.take(c.presets, 29) == old.presets
     raw = Jason.decode!(File.read!(Catalog.published_path()))
     poses = for k <- ~w(symbols signals knobs), item <- raw[k], do: item["pose"]
 
-    for k <- ~w(symbols signals knobs), item <- Enum.take(raw[k], -2) do
+    new_ports =
+      Enum.filter(raw["symbols"], &(&1["index"] in [17, 32])) ++
+        Enum.take(raw["signals"], -2) ++ Enum.take(raw["knobs"], -2)
+
+    for item <- new_ports do
       pose = item["pose"]
       assert length(pose) == 6 and Enum.all?(pose, &(abs(&1) <= 175 and rem(&1, 5) == 0))
       assert Enum.count(poses, &(&1 == pose)) == 1
     end
 
     assert Enum.map(Enum.drop(c.presets, 29), & &1.id) ==
-             ~w(daylight_lantern door_alarm folded_guardian)
+             ~w(daylight_lantern door_alarm folded_guardian fire_rain steam_mist sky_lightning)
 
     assert c.signals[14].id == "appearance.illuminance" and
              c.signals[15].enum == %{0 => "unfolded", 1 => "folded"}

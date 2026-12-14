@@ -16,6 +16,7 @@ defmodule WorldServer.Application do
       [
         {WorldServer.Session, name: WorldServer.Session},
         {WorldServer.Party, name: WorldServer.Party},
+        {WorldServer.CityProject, name: WorldServer.CityProject},
         {WorldServer.Economy.Reconciler, name: WorldServer.Economy.Reconciler},
         {WorldServer.Market.Maintainer, name: WorldServer.Market.Maintainer}
         | children

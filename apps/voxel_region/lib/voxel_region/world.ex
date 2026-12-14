@@ -31,6 +31,7 @@ defmodule VoxelRegion.World do
   alias VoxelRegion.{OverlayLog, Damage}
   alias VoxelRegion.{CollisionSource, FileStore, Prefab}
   alias VoxelRegion.{Access, Phase, Protection}
+  alias VoxelRegion.World.Mechanisms
   alias MmoContracts.Voxel.{Codec, Payload}
   alias VoxelRegion.World.{Admission, Cache, Clock, DecodedCache, Residency, Thermal}
 
@@ -38,6 +39,7 @@ defmodule VoxelRegion.World do
     AttachmentOps,
     Canonical,
     Casting,
+    Volley,
     Catalogs,
     Claims,
     Economy,
@@ -750,11 +752,19 @@ defmodule VoxelRegion.World do
   @doc "B6 玩家燃烧意图，复用 DamageInput 的目标、会话、射程与速率校验。"
   def combustion_intent(server, actor, request), do: tool_intent(server, actor, request)
 
+  @doc "权威机构交互与会话订阅。"
+  def mechanism_intent(server, actor, request),
+    do: VoxelRegion.World.PageLoad.call(server, {:mechanism_intent, actor, request})
+
+  @doc "读取全体活动机构的当前连续位姿和能量。"
+  def mechanism_snapshot(server), do: VoxelRegion.World.PageLoad.call(server, :mechanism_snapshot)
+
   def place_prefab(server \\ @name, definition_id, anchor, orientation) do
     with {:ok, geometry} <- prefab_geometry(server, definition_id),
-         {:ok, cells, _} <-
+         {:ok, _, macros} <-
            VoxelRegion.World.Prefabs.definition_cells(geometry, anchor, orientation) do
-      prepare(server, prefab_keys(cells), fn ->
+      keys = Payloads.region_keys(Enum.map(Mechanisms.preparation(geometry, macros), &{0, &1}))
+      prepare(server, keys, fn ->
         VoxelRegion.World.PageLoad.call(
           server,
           {:place_prefab, definition_id, anchor, orientation, geometry},
@@ -802,12 +812,54 @@ defmodule VoxelRegion.World do
       end
 
       case cells do
-        {:ok, cells} -> prepare(server, Payloads.region_keys(Enum.map(cells, &{0, &1})), commit)
+        {:ok, cells} ->
+          cells = Mechanisms.preparation(geometry, cells)
+          prepare(server, Payloads.region_keys(Enum.map(cells, &{0, &1})), commit)
         # 预查格只决定要准备哪些页，不是裁决：实例已不存在时（如已成功拆除的同一请求重发）
         # 仍交 World 按 build_sessions 幂等重放或给出它自己的权威错误，不在 wrapper 先行拒绝。
         {:error, _} -> commit.()
       end
     end
+  end
+
+  @doc "城市规划出口 B 角色规范施工单元提交：按 `{project_id, plan_rev, unit_id}` 幂等结算并同笔持久化完工回执。"
+  def city_unit_intent(server \\ @name, actor, key, unit)
+
+  def city_unit_intent(server, actor, key, %{kind: :prefab} = unit) do
+    with {:ok, geometry} <- prefab_geometry(server, unit.definition_id),
+         {:ok, cells, _} <-
+           VoxelRegion.World.Prefabs.definition_cells(geometry, unit.anchor_micro, unit.orientation) do
+      prepare(server, prefab_keys(cells), fn ->
+        VoxelRegion.World.PageLoad.call(
+          server,
+          {:city_unit_intent, actor, key, unit, geometry},
+          300_000
+        )
+      end)
+    end
+  end
+
+  def city_unit_intent(server, actor, key, %{kind: :edits, edits: edits} = unit) do
+    coords = Enum.map(edits, &elem(&1, 0))
+
+    if Enum.all?(coords, &Edits.valid_edit_coord?/1) do
+      prepare(server, Edits.edit_keys(coords), fn ->
+        VoxelRegion.World.PageLoad.call(
+          server,
+          {:city_unit_intent, actor, key, unit, nil},
+          300_000
+        )
+      end)
+    else
+      {:error, :invalid_coordinate}
+    end
+  end
+
+  def city_unit_intent(_server, _actor, _key, _unit), do: {:error, :invalid_city_unit}
+
+  @doc "查询指定 `{project_id, plan_rev}` 在本 World 中全部已持久化完工回执，返回 `%{unit_id => receipt}`。"
+  def city_unit_receipts(server \\ @name, project_id, plan_rev) do
+    VoxelRegion.World.PageLoad.call(server, {:city_unit_receipts, project_id, plan_rev})
   end
 
   def remove_prefab(server \\ @name, instance_id),
@@ -879,6 +931,7 @@ defmodule VoxelRegion.World do
              {:replacement_cells, instance_id, geometry},
              300_000
            ) do
+      cells = Mechanisms.preparation(geometry, cells)
       prepare(server, Payloads.region_keys(Enum.map(cells, &{0, &1})), fn ->
         VoxelRegion.World.PageLoad.call(server, {:replace_prefab, instance_id, geometry}, 300_000)
       end)
@@ -1153,6 +1206,7 @@ defmodule VoxelRegion.World do
           # 施放前摇（Voxim Docs/Magic.md §13.6）：待施放（cid => 广播记录、调用方与开始时捕获的施法者、
           # 意图、程序、报价），每施法者至多一条；不持久化，冷重启即丢（未扣能）。
           pending_casts: %{},
+          volleys: %{},
           # 报价限频（决策稿 P7）：cid => 最近 1 s 内已接纳报价的 World 单调时刻（ms），每施法者至多目录限额个；不持久化。
           quote_admissions: %{},
           # 魔法 v2 切片 7：在场的玩家施法者（cid => %{pid, monitor}），只由 Scene 推送（`caster_presence/3`），World 监视推送者，
@@ -1208,6 +1262,11 @@ defmodule VoxelRegion.World do
           prefab_dir: Path.join(world_dir, "prefabs"),
           published: published,
           prefabs: prefabs,
+          mechanisms: %{},
+          mechanism_subs: %{},
+          mechanism_sessions: %{},
+          mechanism_frame: 0,
+          mechanism_due: nil,
           prefab_requests: %{},
           prefab_source_bytes: 0,
           overlay_regions: %{},
@@ -2237,6 +2296,11 @@ defmodule VoxelRegion.World do
     {:reply, :ok, %{state | prefabs: Map.merge(state.prefabs, catalog)}}
   end
 
+  defp call(:mechanism_snapshot, _, state), do: {:reply, Mechanisms.snapshot(state), state}
+
+  defp call({:mechanism_intent, actor, request}, _, state),
+    do: Mechanisms.intent(state, actor, request)
+
   defp call(:prefab_catalog, _, state),
     do: {:reply, VoxelRegion.Prefab.Catalog.public(state.prefabs), state}
 
@@ -2265,6 +2329,7 @@ defmodule VoxelRegion.World do
 
   defp call({:publish_prefab, actor, {id, bytes, geometry}, name}, _, state) do
     with {:ok, actor} <- Tools.current_actor(actor),
+         :ok <- Mechanisms.validate(state, geometry),
          {:ok, cache} <- Cache.put(state.cache, {:prefab, id}, bytes, id),
          {:ok, published} <- Prefabs.persist_prefab(state, actor.cid, name, id, bytes) do
       descriptor =
@@ -2349,6 +2414,14 @@ defmodule VoxelRegion.World do
     else
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
+  end
+
+  defp call({:city_unit_intent, actor, key, unit, geometry}, _from, state) do
+    VoxelRegion.World.CityConstruction.execute(state, actor, key, unit, geometry)
+  end
+
+  defp call({:city_unit_receipts, project_id, plan_rev}, _from, state) do
+    {:reply, VoxelRegion.World.CityConstruction.receipts(state, project_id, plan_rev), state}
   end
 
   defp call({:remove_prefab, id}, _from, state) do
@@ -2898,6 +2971,8 @@ defmodule VoxelRegion.World do
        else: info(message, state)
   end
 
+  defp info({:mechanism_tick, due}, state), do: {:noreply, Mechanisms.tick(state, due)}
+
   defp info({:prefab_ready, token, result}, state),
     do: {:noreply, VoxelRegion.World.Definitions.finish(state, token, result)}
 
@@ -2984,7 +3059,8 @@ defmodule VoxelRegion.World do
   # 魔法增量 4：Scene 的 Player 每秒报一次身体（脚位、身高、半径、皮肤温度与热容、体表面积、局部接触组织块的温度 / 热容 /
   # 与皮肤的导热）；本次算出的接触边留到下一次热提交使用。无接触且组织块与皮肤已在容差内平衡即注销。无热环境的世界忽略。
   defp info({:body_contact, cid, pid, body}, %{thermal: thermal} = state) when thermal != nil do
-    {contacts, immersed, sole, state} = Thermal.body_contacts(state, body)
+    {request, body} = Map.pop(body, :condensation)
+    {contacts, immersed, sole, state} = Thermal.body_contacts(state, body, {pid, request})
 
     bodies =
       if contacts == [] and abs(body.tissue_k - body.skin_k) <= thermal.config["tolerance_kelvin"] do
@@ -3037,6 +3113,7 @@ defmodule VoxelRegion.World do
   # 全局系统功能：Scene seal/退出等待此 fence，先吸收旧 owner 已收到的热量，再交接身体。
   # 热内核每步同步回传；后续步从当前 bodies 取节点。迟到的旧 PID 不得摘掉新 Scene 的接触或新会话的施法缓存。
   defp info({:body_detach, cid, pid, ref}, state) do
+    state = Volley.cancel(state, cid, :body_detach, pid)
     {bodies, detached?} =
       case Map.get(state.bodies, cid) do
         %{pid: ^pid} -> {Thermal.detach_body(state.bodies, cid), true}
@@ -3085,8 +3162,10 @@ defmodule VoxelRegion.World do
   end
 
   # 魔法 v2 切片 7：在场集合只读写派生状态，不读写属性记录（所以在 @unflushed 里）。
-  defp info({:caster_presence, cid, pid, status}, state),
-    do: {:noreply, VoxelRegion.World.MagicAdmission.presence(state, cid, pid, status)}
+  defp info({:caster_presence, cid, pid, status}, state) do
+    state = if status == :absent, do: Volley.cancel(state, cid, :absent, pid), else: state
+    {:noreply, VoxelRegion.World.MagicAdmission.presence(state, cid, pid, status)}
+  end
 
   # 进食收据退休回执：角色持久完 food_cursors 后通知 World 以墓碑事务清理历史收据。
   defp info({:food_receipt_ack, cid, cursor_seq}, state),
@@ -3094,6 +3173,7 @@ defmodule VoxelRegion.World do
 
   # 身体闭环 H2：角色死亡（Scene 送来脚位），按 `death_drop/3` 裁决掉落并记账。
   defp info({:body_death, cid, feet}, state) do
+    state = Volley.cancel(state, cid, :body_death)
     {result, state} = Production.death_drop(state, cid, feet)
 
     Logger.info(
@@ -3112,7 +3192,11 @@ defmodule VoxelRegion.World do
     {:noreply, next}
   end
 
-  defp info({:burst_shockwave_candidates, id, burst, caster_cid, _scope, candidates}, state) do
+  defp info(
+         {:burst_shockwave_candidates, id, burst, caster_cid, _scope, mech_budget_mj,
+          shield_obstacles, candidates},
+         state
+       ) do
     backend = state.projectile_backend
 
     eligible =
@@ -3121,36 +3205,49 @@ defmodule VoxelRegion.World do
           MmoContracts.Harm.permitted?(target.scope, burst.center, target.position)
       end)
 
+    occluded_fn = fn origin, dir, dist, st ->
+      if shield_occluded?(origin, dir, dist, shield_obstacles) do
+        {true, st}
+      else
+        Tools.body_occluded?(st, origin, dir, dist)
+      end
+    end
+
     {plan, state} =
       VoxelRegion.Magic.Momentum.burst_targets(
         burst.center,
         burst.radius_m,
         burst.energy_mj,
         eligible,
-        fn origin, dir, dist, st -> Tools.body_occluded?(st, origin, dir, dist) end,
-        state
+        occluded_fn,
+        state,
+        mech_budget_mj: mech_budget_mj
       )
 
     Logger.info(
       "voxel_burst_shockwave sid=#{inspect(id)} cid=#{caster_cid} center=#{inspect(burst.center)} " <>
         "radius_m=#{Float.round(burst.radius_m, 3)} energy_mj=#{burst.energy_mj} " <>
         "mech_budget_mj=#{plan.mech_budget_mj} delivered_mj=#{plan.delivered_mj} " <>
-        "fallback_mj=#{plan.fallback_mj} targets=#{length(plan.deliveries)}"
+        "fallback_mj=#{plan.fallback_mj} targets=#{length(plan.deliveries)} shields=#{length(shield_obstacles)}"
     )
 
+    # 未分配给任何目标的预留机械份额立即退回灵炁辐射账并随热账提交落盘，避免冷重启丢退款；
+    # 已交付分项仅在目标真实接纳回执到达时记账，避免拒绝后与 fallback 重复统计。
     state =
-      if state.thermal do
+      if state.thermal != nil and plan.fallback_mj > 0 do
         thermal =
           state.thermal
-          |> Thermal.ledger(:burst_mech_delivered_j, plan.delivered_mj / 1000)
+          |> refund_burst_mech_to_radiation(plan.fallback_mj)
           |> Thermal.ledger(:burst_mech_fallback_j, plan.fallback_mj / 1000)
 
-        %{state | thermal: thermal}
+        HeatCommit.thermal_commit(%{state | thermal: thermal}, [], %{})
       else
         state
       end
 
-    if backend != nil and function_exported?(backend, :deliver, 1) do
+    if VoxelRegion.World.Structures.backend_exported?(backend, :deliver, 1) do
+      world_pid = self()
+
       for d <- plan.deliveries do
         hit = %{
           key: {:burst_shockwave, state.cv, id, d.target.id},
@@ -3163,9 +3260,37 @@ defmodule VoxelRegion.World do
           position: burst.center
         }
 
-        Task.start(fn -> backend.deliver(hit) end)
+        Task.start(fn ->
+          res = backend.deliver(hit)
+          send(world_pid, {:burst_shockwave_result, id, d.target.id, d.energy_mj, res})
+        end)
       end
     end
+
+    {:noreply, state}
+  end
+
+  defp info({:burst_shockwave_result, _id, _target_id, energy_mj, result}, state) do
+    accepted? = match?({:ok, receipt} when is_map(receipt), result)
+    # 显式拒绝（非 map 回执且非瞬态 retry）把对应预留机械能退回环境辐射账并落盘；瞬态 retry 不退款。
+    refund? = not accepted? and result != {:retry, :target_unavailable}
+
+    state =
+      cond do
+        accepted? and energy_mj > 0 and state.thermal != nil ->
+          %{state | thermal: Thermal.ledger(state.thermal, :burst_mech_delivered_j, energy_mj / 1000)}
+
+        refund? and energy_mj > 0 and state.thermal != nil ->
+          thermal =
+            state.thermal
+            |> refund_burst_mech_to_radiation(energy_mj)
+            |> Thermal.ledger(:burst_mech_fallback_j, energy_mj / 1000)
+
+          HeatCommit.thermal_commit(%{state | thermal: thermal}, [], %{})
+
+        true ->
+          state
+      end
 
     {:noreply, state}
   end
@@ -3181,6 +3306,9 @@ defmodule VoxelRegion.World do
         {:noreply, next}
     end
   end
+
+  defp info({:volley_step, cid, token}, state),
+    do: {:noreply, Casting.volley_step(state, cid, token)}
 
   defp info({:authorize_cast, key, actor, request}, state) do
     case Casting.authorized_pending(state, key, actor) do
@@ -3354,6 +3482,10 @@ defmodule VoxelRegion.World do
       |> Residency.request()
 
     state = VoxelRegion.World.MagicAdmission.down(state, pid)
+    state =
+      Enum.reduce(state.volleys, state, fn {cid, _}, acc ->
+        Volley.cancel(acc, cid, :player_down, pid)
+      end)
     {windows, changed} = VoxelRegion.World.SimulationWindows.remove(state.simulation_windows, pid)
 
     if changed,
@@ -3411,6 +3543,8 @@ defmodule VoxelRegion.World do
         tool_sessions: Map.delete(state.tool_sessions, pid),
         spell_sessions: Map.delete(state.spell_sessions, pid),
         claim_corners: Map.delete(state.claim_corners, pid),
+        mechanism_subs: Map.delete(state.mechanism_subs, pid),
+        mechanism_sessions: Map.delete(state.mechanism_sessions, pid),
         build_sessions: Map.delete(state.build_sessions, pid)
     }
 
@@ -3438,6 +3572,25 @@ defmodule VoxelRegion.World do
   defp info({:retry_death_drop, input}, state), do: {:noreply, replay(input, state, 1)}
 
   defp info(_msg, state), do: {:noreply, state}
+
+  defp refund_burst_mech_to_radiation(thermal, 0), do: thermal
+
+  defp refund_burst_mech_to_radiation(thermal, mj) when mj > 0 do
+    thermal
+    |> Map.update(:structure_mech_work_mj, -mj, &(&1 - mj))
+    |> Map.update(:anima_radiated_mj, mj, &(&1 + mj))
+  end
+
+  defp shield_occluded?(_origin, _dir, _dist, []), do: false
+
+  defp shield_occluded?({ox, oy, oz} = origin, {dx, dy, dz}, dist, obstacles) do
+    dest = {ox + dx * dist, oy + dy * dist, oz + dz * dist}
+
+    Enum.any?(obstacles, fn %{center: c, half: h} = obs ->
+      VoxelRegion.Magic.Semblance.segment_obb_interval(origin, dest, c, h, Map.get(obs, :rot)) !=
+        nil
+    end)
+  end
 
   defp track_caster_monitor(monitors, _cid, nil), do: monitors
 
@@ -3537,6 +3690,10 @@ defmodule VoxelRegion.World do
   defp redo(entry, attempt, reason, state),
     do: redo(Admission.input(entry, Clock.monotonic(state)), attempt, reason, state)
 
+  defp page_failed({:volley_step, cid, token}, error, state) do
+    if Volley.next(state, cid, token), do: Volley.cancel(state, cid, error), else: state
+  end
+
   defp page_failed({:prepare_cast, key, actor, _request, from}, error, state) do
     send(actor.player, {:cast_failed, key})
     GenServer.reply(from, {:error, error})
@@ -3617,6 +3774,7 @@ defmodule VoxelRegion.World do
                 :body_detach,
                 :body_death,
                 :prepare_cast,
+                :volley_step,
                 :authorize_cast,
                 :check_cast,
                 :prepare_beacon,

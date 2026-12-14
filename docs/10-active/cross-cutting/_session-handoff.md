@@ -1,4 +1,51 @@
-# 当前会话接力：魔法 v3 P2-A / P2-B 双端闭环与全符号白话 UI（2026-12-08）
+# 当前会话接力：城市级规划系统（City Planner P0–P4）当前状态与下步计划（2026-12-11）
+
+> 设计与进度总账：[`2026-12-10-city-planner-architecture-design.md`](./2026-12-10-city-planner-architecture-design.md)（v3 共识版 + §10–§11 全量进度与验收证据）。
+
+## 1. 当前三仓停点（全部本地提交，**均未 `git push`**，工作区干净）
+
+- **`D:\hemifuture\ex_mmo_cluster`（`master` 最新 `42bb5c4c`）**：
+  - `3554e166`：**P0** `MmoContracts.CityPlan` / `GeoAnchor` / `LocalOverride`（310/310）；
+  - `c7418449`：**P2 服务端** `VoxelRegion.CityPlan.{Compiler,Author,Cli}` 单点确定性编译器与出口 A 真实 World/`VXPL` 闭环（14/14）；
+  - `8cc0749a`：**P3** `VoxelRegion.CityPlan.BulkFill` 一次性批量填装辅助 + 完整作者 CLI（`validate`/`bulk-fill`/`compile`/`export-vxpl`/`export-override`）+ 清溪古镇编译基线（`compile_ms = 341 ms`，`vxpl_bytes = 473,794 B`，零 3D 冲突）；
+  - `42bb5c4c`：**P4 出口 B 服务端权威闭环** `VoxelRegion.CityPlan.Units` + `VoxelRegion.World.CityConstruction`（`World.city_unit_intent/4` 与 `World.city_unit_receipts/3`，已登记 `Access` / `Closure`，`material_supplies` 同笔原子持久回执）+ `WorldServer.CityProject`（唯一批准修订与单元表，纯从 World 回执派生进度）+ `NpcServer.Skills.CityBuild`（玩家与 NPC 共用同一 `{project_id, plan_rev, unit_id}` 施工入口）。
+  - 全仓 WSL Linux 验证：`mix compile --warnings-as-errors` 零警告、`mix format` 通过，联合测试 **23/23 全绿**（`city_plan_test` 6/6 + `access_test` & `city_plan_*_test` 15/15 + `city_project_export_b_test` 2/2）。
+- **`D:\hemifuture\Voxim-city-planner`（独立工作树，分支 `feat/city-planner-p1`，最新 `54d90369`）**：
+  - `db65507b`：**P1** 纯 C++ `VoximCityPlanData` + 3D 规划沙盘叠加 `VoximCityPlanSandboxActor` + 坡度热图 + 三态相机；
+  - `3a76ca8e`：**P2 阶段一** 原生「素石 · 玉衡」HUD（`VoximCityPlanWidget`）+ 半透建筑蓝图叠层 + 清溪古镇 Before/After Real-RHI 验收（可建坡度率 `8.7% → 27.0%`）；
+  - `cc7ad0aa`：**P2 阶段二·一** 城市天际线式（CS2）视口交互编辑（`WASD/Q/E`/轨道/缩放、幽灵预览、连续折线绘路跨渠自动成桥、城墙穿路自动开城门、`B` 推土机、吸附条 `G/O/N/H`、64 层撤销重做、`SaveCityPlanToFile` 通过 Elixir 校验）；
+  - `54d90369`：**P2 阶段二·二** 编辑器本地静止昼夜预览（默认 `10:30 日·静`，绝不自动推进，`−1h/+1h`/`T`/`,`/`.`, 退出恢复实时昼夜）+ 白模带只读参考笼进 `WBP_PrefabEditor` 与 `0x71` 发布回执自动回填 + 顶栏 `[校验编译]` 异步调用 WSL Linux 作者 CLI。
+  - 验证：`build.ps1` 零警告、`Voxim.CityPlan.*` 无头单测 **6/6 通过**、Real-RHI 实拍零 `LogVoxim: Error`。
+- **`D:\hemifuture\sekai-cities-roads`（分支 `research/cities-and-roads`，含提交 `a180704`）**：
+  - **P0** `city_plan_bridge.rs` + CLI（`export` / `apply-override`）+ 跨仓 Seed 42 真实双向往返验证通过（WASM + clippy 零警告）。
+- **隔离红线（后续会话务必继续遵守）**：
+  - 严禁污染主工作树 `D:\hemifuture\Voxim`（`main`）与只读参考目录 `/home/dyz/p2-showcase-20261210`；
+  - 未获用户明确指令前不 `git push`。
+
+## 2. 用户上手试用入口（现阶段已可直接试玩 3D 规划台）
+
+- **启动客户端**：直接打开 `D:\hemifuture\Voxim-city-planner\Voxim.uproject`（或按 `C:\Users\DYZ\.gemini\antigravity-cli\brain\c25eca91-9e24-4225-953b-599c489889ae\scratch\run_p2_stage2_step2_verify.py` 参数连接隔离服 `p2_isolated_srv.py` 进入 `/Game/Playtest/Maps/L_Qinglan`）。
+- **控制台打开规划台**：按 `~` 输入 `Voxel.CityPlan.Load <cityplan.json 路径>`（样板见 `qingxi_town.cityplan.json`），自动加载蓝图叠层并打开规划台 HUD 与静止 `10:30` 预览光。
+- **核心操作键位**：`WASD/Q/E` 漫游、右键拖拽轨道旋转、滚轮缩放、`Tab` 切三态视角（鸟瞰/正交顶视/1.7 m 步行）、左栏 7 类工具（含 `B` 推土机）、`R` 旋 90°、`PgUp/PgDn` 调高程、底栏 `G/O/N/H` 吸附/热图、`T`/`,`/`.` 调静止时刻、`Ctrl+Z/Y/S` 撤销/重做/存盘、右侧检视器点「在 Prefab 编辑器细修（带参考笼 · Enter）」上下钻回填、顶栏 `[校验编译]` 调 WSL 编译器；退出用 `Voxel.CityPlan.Clear` 或点右上关闭。
+
+## 3. 下一步计划（换新会话按用户试用反馈择优推进）
+
+1. **体验反馈与 UX 打磨（优先听取用户本次试用意见）**：
+   - 收集用户在 `Voxim-city-planner` 实操后的镜头手感、吸附精度、蓝图配色/尺寸表达、工具切换与 Prefab 上下钻反馈并定向收口。
+2. **补齐出口 B 线上多人协同建城“最后一公里”**：
+   - **项目批准态 PG 持久化**：为 `WorldServer.CityProject` 补轻量 PG 持久化表（复用 `DataService` 既有迁移模式），使整服重启后无需人工重新调用 `approve_project` 即可连同 `World.city_unit_receipts/3` 完整恢复；
+   - **Gate 线协议与客户端近场分期虚影**：在 `mmo_contracts` + `gate_server` 新增薄施工提交 opcode，将玩家客户端对着近场分期虚影按交互键提交的 `{project_id, plan_rev, unit_id}` 转发至 `WorldServer.CityProject.execute_unit/4`；
+   - **真实双客户端 + NPC 联机实跑验收**：在隔离服完成 2 玩家 + 1 名 `NpcServer.Skills.CityBuild` NPC 协同完成两期蓝图并录屏/截图验库存守恒与冷重启。
+3. **收口合入主干与历史脚本退役**：
+   - 复审 `Voxim-city-planner`（`feat/city-planner-p1`）并无损合回 `D:\hemifuture\Voxim`（`main`）；
+   - 按设计稿 §8 P3 退役历史一次性 `VCTY` 建城脚本，经用户确认后统一推送远端。
+4. **按需正交后置（暂不提前硬塞）**：
+   - `SekaiStore` 补齐 `L0 + col_bounds + 粗层` 静态叠加契约后再接入静态只读 `OverrideParcel`；
+   - 出现“出钱雇外人建城”独立玩法后再将工单发包/货币托管正交接入 `WorldServer.Economy`。
+
+---
+
+# 历史会话接力：魔法 v3 P2-A / P2-B 双端闭环与全符号白话 UI（2026-12-08）
 
 **当前停点（双仓主干：`ex_mmo_cluster` `master` + 同级 `../Voxim` `main`）**：
 - **最新进度（2026-12-08，魔法 v3 P2-A & P2-B 双端闭环，零线协议变更，详见 [`../magic/2026-12-06-magic-p2-ports-and-rules-decision.md`](../magic/2026-12-06-magic-p2-ports-and-rules-decision.md)）**：

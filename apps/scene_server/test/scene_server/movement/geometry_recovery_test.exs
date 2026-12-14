@@ -41,8 +41,8 @@ defmodule SceneServer.Movement.GeometryRecoveryTest do
       Physics.step_characters(world, profile, inputs)
     end
 
-    def recover_geometry(world, profile, state, travel) do
-      result = Physics.recover_geometry(world, profile, state, travel)
+    def recover_geometry(world, profile, state, travel, step_time_us \\ 0) do
+      result = Physics.recover_geometry(world, profile, state, travel, step_time_us)
       send(self(), {:native_recover, state, result})
       result
     end

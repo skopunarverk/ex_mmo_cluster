@@ -263,8 +263,8 @@ defmodule VoxelRegion.PrefabRuntimePublishTest do
     root=%{empty | macro_cells: for(x<-0..7,y<-0..7,z<-0..7,do: {{x,y,if(z==7,do: 15,else: z)},11}),
       children: [%{slot: 0,definition_id: parent,anchor: {0,0,0},orientation: 0}]}
     bytes=Prefab.encode(root)
-    catalog=World.prefab_catalog(c.world)
-    {compile_us,{:ok,id,compiled}}=:timer.tc(fn -> Prefab.compile(bytes,catalog) end)
+    # 公开目录仅含轻描述，按实际发布路径在准备进程读取完整子闭包。
+    {compile_us,{:ok,id,compiled}}=:timer.tc(fn -> World.compile_prefab(c.world,bytes) end)
     assert compiled.summary == %{macro_cells: 512,micro_cells: 8192,nodes: 64,depth: 8,
       bounds: {{0,0,0},{128,128,128}},attachment_slots: 0}
     if artifact=System.get_env("D1_COMBINED_ARTIFACT"),do: File.write!(artifact,:erlang.term_to_binary(compiled))
