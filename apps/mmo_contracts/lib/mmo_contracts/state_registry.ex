@@ -92,6 +92,13 @@ defmodule MmoContracts.StateRegistry do
       app: :data_service,
       spec: "国家主权与公会结构 Sov-3",
       note: "按 world_id 隔离的 32 m 行政分区表（sovereignty_zones / sovereignty_zone_cells）PostgreSQL 真值"
+    },
+    %{
+      holder: DataService.SovereigntyHubs,
+      state_class: :durable_authoritative,
+      app: :data_service,
+      spec: "国家主权与公会结构 Sov-4",
+      note: "零安实体主权核心（sovereignty_hubs：锚点、燃料、易伤窗口与状态机截止时间）PostgreSQL 真值"
     }
   ]
 

@@ -1,0 +1,176 @@
+defmodule WorldServer.SovereigntyHubTest do
+  @moduledoc """
+  只测试（Sov-4 集成）：
+  - `WorldServer.SovereigntyHub` 锚定权限（`:manage_sov_hub`）与零安准入门禁；
+  - 定时推进（锚定完成自动将 `ZoneGrid` 主权赋予联盟，停服跨越到期时间戳冷重启后自动推进并剥夺主权）；
+  - 核心体素被摧毁立即触发主权剥夺回调与 `sovereignty_hub_transition` 结构化日志。
+  """
+  use ExUnit.Case, async: false
+
+  alias DataService.{Orgs, Repo}
+  alias DataService.Schema.{Character, Org, OrgMembership, OrgRole, OrgStanding}
+  alias WorldServer.{Sovereignty, SovereigntyHub}
+
+  setup_all do
+    MmoTest.Database.start!()
+    :ok
+  end
+
+  setup do
+    Ecto.Adapters.SQL.query!(Repo, "DELETE FROM sovereignty_hubs", [])
+    Ecto.Adapters.SQL.query!(Repo, "DELETE FROM sovereignty_zone_cells", [])
+    Ecto.Adapters.SQL.query!(Repo, "DELETE FROM sovereignty_zones", [])
+    Repo.delete_all(OrgMembership)
+    Repo.delete_all(OrgRole)
+    Repo.update_all(Character, set: [guild_id: nil, nation_id: nil])
+    Repo.delete_all(OrgStanding)
+    Repo.update_all(Org, set: [executor_guild_id: nil, nation_id: nil])
+    Repo.delete_all(Org)
+    Repo.delete_all(Character)
+    :ok
+  end
+
+  test "零安主权核心全生命周期：权限校验、锚定自动赋权、停服冷重启断供自动失权与核心被毁触发剥夺回调" do
+    {:ok, qinglan} = Orgs.ensure_nation("青岚国")
+    {:ok, guild_a} = Orgs.ensure_guild("星火公会", nil)
+    {:ok, alliance} = Orgs.create_alliance("苍穹联盟", guild_a.id)
+
+    {:ok, sov} = Sovereignty.start_link(name: nil, worlds: ["qinglan"])
+
+    # 定义高安区 zone 1 与无主零安区 zone 10 / zone 11
+    {:ok, _} =
+      Sovereignty.define_zone(sov, %{
+        world_id: "qinglan",
+        zone_id: 1,
+        name: "青岚高安",
+        sovereign_id: qinglan.id,
+        security_tier: :high_sec
+      })
+
+    {:ok, _} = Sovereignty.assign_zone_rect(sov, "qinglan", 1, {{0, 0}, {31, 31}})
+
+    for zid <- [10, 11] do
+      {:ok, _} =
+        Sovereignty.define_zone(sov, %{
+          world_id: "qinglan",
+          zone_id: zid,
+          name: "苍原零安#{zid}",
+          sovereign_id: nil,
+          security_tier: :null_sec
+        })
+
+      x0 = zid * 32
+      {:ok, _} = Sovereignty.assign_zone_rect(sov, "qinglan", zid, {{x0, 0}, {x0 + 31, 31}})
+    end
+
+    parent = self()
+
+    {:ok, hub_srv} =
+      SovereigntyHub.start_link(
+        name: nil,
+        sovereignty_server: sov,
+        auto_tick_ms: :disabled,
+        on_sovereignty_lost_fn: fn world_id, zone_id, prev_sov, reason ->
+          send(parent, {:sov_lost, world_id, zone_id, prev_sov, reason})
+        end
+      )
+
+    t0 = ~U[2026-12-14 00:00:00Z]
+
+    leader = %{
+      cid: 1,
+      guild_id: guild_a.id,
+      nation_id: alliance.id,
+      guild_permissions: [:manage_sov_hub]
+    }
+
+    builder = %{
+      cid: 2,
+      guild_id: guild_a.id,
+      nation_id: alliance.id,
+      guild_permissions: [:build_on_guild_plot]
+    }
+
+    # 1. 无 manage_sov_hub 权限拒绝；非零安区拒绝
+    assert {:error, :sov_hub_permission_required} =
+             SovereigntyHub.anchor_hub(
+               hub_srv,
+               builder,
+               %{world_id: "qinglan", zone_id: 10, anchor: {325, 10, 5}, initial_fuel: 200},
+               now_utc: t0
+             )
+
+    assert {:error, :not_null_sec_zone} =
+             SovereigntyHub.anchor_hub(
+               hub_srv,
+               leader,
+               %{world_id: "qinglan", zone_id: 1, anchor: {5, 10, 5}, initial_fuel: 200},
+               now_utc: t0
+             )
+
+    # 2. 合法在零安 zone 10 锚定核心，同区重复锚定被拒
+    {:ok, hub10} =
+      SovereigntyHub.anchor_hub(
+        hub_srv,
+        leader,
+        %{world_id: "qinglan", zone_id: 10, anchor: {325, 10, 5}, initial_fuel: 200},
+        now_utc: t0
+      )
+
+    assert hub10.state == :anchoring
+
+    assert {:error, :zone_already_has_hub} =
+             SovereigntyHub.anchor_hub(
+               hub_srv,
+               leader,
+               %{world_id: "qinglan", zone_id: 10, anchor: {330, 10, 5}, initial_fuel: 200},
+               now_utc: t0
+             )
+
+    # 3. 推进 24h：锚定完成，zone 10 主权自动切给苍穹联盟
+    :ok = SovereigntyHub.tick(hub_srv, ~U[2026-12-15 00:00:00Z])
+    assert %{sovereign_id: a_id} = Sovereignty.inspect_zone(sov, "qinglan", {325, 5})
+    assert a_id == alliance.id
+
+    # 4. 模拟停服冷重启并跨过 10 天（燃料耗尽 + 72h 断供宽限期满）→ 启动自推进自动吊销主权，零幽灵主权
+    GenServer.stop(hub_srv)
+
+    {:ok, hub_srv2} =
+      SovereigntyHub.start_link(
+        name: nil,
+        sovereignty_server: sov,
+        auto_tick_ms: :disabled,
+        initial_tick_now_utc: ~U[2026-12-25 00:00:00Z],
+        on_sovereignty_lost_fn: fn world_id, zone_id, prev_sov, reason ->
+          send(parent, {:sov_lost, world_id, zone_id, prev_sov, reason})
+        end
+      )
+
+    assert %{sovereign_id: nil} = Sovereignty.inspect_zone(sov, "qinglan", {325, 5})
+    assert_received {:sov_lost, "qinglan", 10, ^a_id, :fuel_exhausted}
+
+    # 5. 在 zone 11 锚定并激活后，模拟实体核心体素被摧毁 → 立即剥夺主权并回调
+    {:ok, hub11} =
+      SovereigntyHub.anchor_hub(
+        hub_srv2,
+        leader,
+        %{world_id: "qinglan", zone_id: 11, anchor: {357, 10, 5}, initial_fuel: 500},
+        now_utc: ~U[2026-12-25 00:00:00Z]
+      )
+
+    :ok = SovereigntyHub.tick(hub_srv2, ~U[2026-12-26 00:00:00Z])
+    assert %{sovereign_id: ^a_id} = Sovereignty.inspect_zone(sov, "qinglan", {357, 5})
+
+    {:ok, destroyed} =
+      SovereigntyHub.report_core_destroyed(hub_srv2, hub11.id, nil,
+        now_utc: ~U[2026-12-26 01:00:00Z]
+      )
+
+    assert destroyed.state == :expired
+    assert %{sovereign_id: nil} = Sovereignty.inspect_zone(sov, "qinglan", {357, 5})
+    assert_received {:sov_lost, "qinglan", 11, ^a_id, :core_destroyed}
+
+    GenServer.stop(hub_srv2)
+    GenServer.stop(sov)
+  end
+end
