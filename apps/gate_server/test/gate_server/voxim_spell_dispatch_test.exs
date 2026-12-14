@@ -372,12 +372,16 @@ defmodule GateServer.VoximSpellDispatchTest do
     v1 =
       ~s({"v":1,"target":{"kind":"aim"},"emit":"at_target","steps":[{"sym":"energy.draw","args":{"energy_j":1000000}}]})
 
-    dispatch(c.state, spell(1, @digest, v1))
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        dispatch(c.state, spell(1, @digest, v1))
 
-    assert_receive {:mmo_voxel_bytes, :session,
-                    <<0x68, 7::64, 8::32, 1::64, 2, 0::64, 0::16, 16::16, ":invalid_program">>},
-                   2_000
+        assert_receive {:mmo_voxel_bytes, :session,
+                        <<0x68, 7::64, 8::32, 1::64, 2, 0::64, 0::16, 16::16, ":invalid_program">>},
+                       2_000
+      end)
 
+    assert log =~ "voxel_magic_program_rejected"
     assert World.seq(c.world) == seq
   end
 

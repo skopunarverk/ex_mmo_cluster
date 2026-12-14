@@ -58,7 +58,12 @@ defmodule GateServer.DialogueDispatchTest do
           {"非法目标", "invalid_target"},
           {"超时", "delivery_unknown"}
         ] do
-      Dispatch.handle({:say, %{request() | text: text}}, context())
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          Dispatch.handle({:say, %{request() | text: text}}, context())
+        end)
+
+      if reason == "delivery_unknown", do: assert(log =~ "dialogue_delivery_unknown")
 
       assert_receive {:mmo_reliable, _, 1,
                       %Session.SayResult{
@@ -152,7 +157,12 @@ defmodule GateServer.DialogueDispatchTest do
     ctx = context()
 
     for unknown <- [:unexpected_atom, {}] do
-      assert {:ok, ^ctx} = Dispatch.handle(unknown, ctx)
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:ok, ^ctx} = Dispatch.handle(unknown, ctx)
+        end)
+
+      assert log =~ "Unhandled message: #{inspect(unknown)}"
       assert_receive {:mmo_voxel_bytes, _, _}
     end
   end

@@ -7,7 +7,7 @@ defmodule VoxelRegion.Vehicle do
   3. Simulator 以 60 Hz 推进动力、刚体、乘员和能量账。
   4. WorldBridge 提供只读宏格地表和主线质量耦合（M-V2）。未提供时沿用演示地形。
 
-  M-V3 的会话、跨场景权威与协议，M-V4 的生产根与客户端尚未接入。
+  M-V3 由 SceneServer.Vehicles 托管在线乘员，未指定乘员的本地示例沿用演示船员。
 
       {:ok, spec} = VoxelRegion.Vehicle.spec("ironclad_rover_v1")
       v = VoxelRegion.Vehicle.new(spec, world_bridge: bridge)
@@ -66,13 +66,31 @@ defmodule VoxelRegion.Vehicle do
     end
   end
 
+  @doc "添加已获准登船的真人，立即安装世界位姿。"
+  def board(v, passenger) do
+    update_in(v.sim.state.passengers, &(&1 ++ [Simulator.attach(v.sim, passenger)]))
+  end
+
+  @doc "移除已登船成员并同步撤销席位，返回离船点与速度，保留动力和储能。"
+  def disembark(v, actor) do
+    {[passenger], rest} = Enum.split_with(v.sim.state.passengers, &(&1.id == actor))
+    point = Simulator.deck_point(v.sim, passenger.local_pos)
+    router = ControlRouter.sync_passengers(v.control_router, rest)
+    {point, %{put_in(v.sim.state.passengers, rest) | control_router: router}}
+  end
+
+  @doc "立即读取当前指令的动力输入，不等待热机采样。"
+  def controls(v) do
+    captain = Enum.find(v.sim.state.passengers, &(&1.role == :captain))
+    base = %ControlInput{captain_mode: if(captain, do: captain.mode, else: :walking_deck)}
+    ControlRouter.to_control_input(v.control_router, v.spec, base)
+  end
+
   @doc "以当前通道推进一拍，按实际乘员同步租约。环境参数沿用 Simulator.step/3。"
   @spec step(t(), map()) :: t()
   def step(v, env \\ %{}) do
     state = v.sim.state
-    captain = Enum.find(state.passengers, &(&1.role == :captain))
-    base = %ControlInput{captain_mode: if(captain, do: captain.mode, else: :walking_deck)}
-    controls = ControlRouter.to_control_input(v.control_router, v.spec, base)
+    controls = controls(v)
 
     sim =
       Simulator.step(

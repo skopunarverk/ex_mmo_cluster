@@ -470,3 +470,7 @@ sequenceDiagram
 Global system：`Scene` 在 `init/1` 紧邻采样移动时钟锚点（`monotonic` + `ServerTime.server_us/0`）后，非阻塞加入本地 `:pg` 组（默认 `:voxim_weather_pg`）并 `Process.monitor(pg_scope)`（scope 重启后延迟自愈重入），由主节点 `VoxelRegion.Weather` 的 `:pg.monitor` 在同一条有序消息流上推送初始与后续 `{:weather_update, clock, frame}`，不在 `Scene.init` 内做阻塞跨节点 RPC。
 - 世界钟与天气正交解耦：人类玩家（`kind == 0`）在登录锚定（`SessionStart` → `CanonicalBootstrap` → `TimelineFence` → `BodyState` 之后）与跨 Scene 移交激活时，必经有序 `:control` 流下发 `Session.WorldClock`（取自 `WorldTime.configured/0`）；有天气帧时随即下发 `Session.WeatherFrame`；在线期间收到天气更新广播时转发在线人类玩家（`WorldClock` 仅变更时重发）。NPC（`kind == 1`）不走线协议，由 `NpcServer.Runtime` 无锁直读 ETS。
 - 设计与验证：`docs/10-active/cross-cutting/2026-11-26-server-authoritative-weather-and-clock-design.md`；测试 `apps/scene_server/test/scene_server/movement/weather_sync_test.exs`。
+
+### Hello 66 载具
+
+[阶段决策、协议与验收范围](../../../../../docs/10-active/vehicles/2026-12-13-universal-vehicle-control-and-mainline-design.md)。Gate 将已绑定身份的动作送入 `Scene.vehicle_action/3`。Scene 从 Ready 成员取角色和位置，将纯状态交给 `SceneServer.Vehicles`，只在有船时推进公共 60 Hz 步。乘员位姿与同拍 timeline 按序交给 Player，输入等待时按 simulation_tick 消费。可见关系使用 `AOI.visible?/3`，Ready、动作、离场和三拍节奏驱动可靠复制。单个角色离场和转区摘除都撤销席位，整船移交显式使用 `Scene.export_vehicle/2`、`Scene.import_vehicle/2`。在连接到场景的 IEx 里用 `SceneServer.Movement.Scene.observe_vehicles(scene_ref)` 读取 entries、rider_index 与车辆控制审计。

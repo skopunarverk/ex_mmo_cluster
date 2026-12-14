@@ -996,6 +996,29 @@ defmodule GateServer.Session.QuicConnection do
     end
   end
 
+  defp control(%{identity: identity} = state, %Session.VehicleAction{} = request)
+       when identity != nil do
+    reason =
+      cond do
+        request.identity != identity -> "invalid_session"
+        state.pending_transfer != nil -> "transfer_in_progress"
+        true -> nil
+      end
+
+    if reason do
+      send_message(state, 1, %Session.VehicleActionResult{
+        identity: identity,
+        request_id: request.request_id,
+        vehicle_id: request.vehicle_id,
+        action_kind: request.action_kind,
+        ok: 0,
+        reason: reason
+      })
+    else
+      enqueue_edit(state, {:vehicle_action, request})
+    end
+  end
+
   defp control(%{identity: identity} = state, %Session.TradeAction{} = request)
        when identity != nil do
     reason =

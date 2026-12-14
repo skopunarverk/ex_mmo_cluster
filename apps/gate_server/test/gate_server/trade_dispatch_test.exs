@@ -37,7 +37,7 @@ defmodule GateServer.TradeDispatchTest do
   defp id_a, do: %Session.Identity{session_epoch: 1, scene_id: 2, scene_epoch: 3}
   defp id_b, do: %Session.Identity{session_epoch: 4, scene_id: 2, scene_epoch: 3}
 
-  defp action_msg(identity \\ id_a(), attrs \\ %{}) do
+  defp action_msg(identity, attrs \\ %{}) do
     struct!(
       Session.TradeAction,
       Map.merge(

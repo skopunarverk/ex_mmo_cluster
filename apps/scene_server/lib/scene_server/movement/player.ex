@@ -325,6 +325,8 @@ defmodule SceneServer.Movement.Player do
         impulse_seq: 0,
         # 动量切片 2（设计 §11.2 F2）：单槽推落归因标签（外力推飞后 10 s 内二次撞伤归责，站稳 1.5 s 或主动起跳清除）。
         push_attribution: nil,
+        # 仅保存输入槽尚未消费的甲板位姿。
+        vehicle_poses: %{},
         # 动量切片 3c（C4）：静止结构单向载荷聚合器（%{{seq, n} => %{impulse_ns, support_ticks, max_approach_mps, hit_count}}）与上次刷新拍号。
         pending_structure_loads: %{},
         structure_load_flush_tick: 0,
@@ -1468,6 +1470,16 @@ defmodule SceneServer.Movement.Player do
     # 流送首窗的 27 区 VXR4 载荷已发出且不留存 state，立即回收旧堆二进制引用。
     if state.stream != nil, do: :erlang.garbage_collect(self())
     finish(state)
+  end
+
+  # 乘员位姿与公共时间线由同一 Scene 有序投递。输入槽等待时，不能拿未来拍覆盖旧拍。
+  def handle_info({:vehicle_pose, tick, pos, vel, grounded}, state) do
+    if state.transfer == nil and state.failure == nil and tick > state.simulation_tick do
+      pose = {pos, vel, grounded, 0, 0, 0, {0.0, 0.0, 0.0}}
+      {:noreply, put_in(state.vehicle_poses[tick], pose)}
+    else
+      {:noreply, state}
+    end
   end
 
   def handle_info({:timeline, _, _, _, _, _}, %{transfer: :sealed} = state), do: {:noreply, state}
@@ -3083,50 +3095,59 @@ defmodule SceneServer.Movement.Player do
           })
 
           step_time_us = Clock.step_time_us(state, tick)
+          {vehicle_pose, vehicle_poses} = Map.pop(state.vehicle_poses, tick)
 
           # 1b/K1：仅在角色首次跨入新碰撞版本（revision != prev_revision）时执行共享核纯几何有界恢复
           # （一并检查当前步 t0 时刻的运动学结构，仅静态无解才锁 Embedded）；
           # 普通无几何变更帧（!prev_embedded 且 revision == prev_revision）零额外 overlap 查询，逐位保持原固定步。
           {recovery_status, pre_step_pod, recovery_checked?, recovered?} =
-            if revision != prev_revision do
-              {status, recovered_pod} =
-                state.updates.native.recover_geometry(
-                  world,
-                  profile,
-                  pod(state.state),
-                  travel,
-                  step_time_us
-                )
+            cond do
+              vehicle_pose != nil ->
+                # 甲板附着与离船首拍已由载具积分，保留输入序号和碰撞版本，不再叠加一次地面运动。
+                {:vehicle, vehicle_pose, false, false}
 
-              if status == :recovered do
-                {new_pos, _v, new_grounded, _, _, _, _} = recovered_pod
+              revision != prev_revision ->
+                {status, recovered_pod} =
+                  state.updates.native.recover_geometry(
+                    world,
+                    profile,
+                    pod(state.state),
+                    travel,
+                    step_time_us
+                  )
 
-                character_event(state, state, :movement_geometry_recovered, %{
-                  simulation_tick: tick,
-                  collision_revision: revision,
-                  from: Tuple.to_list(state.state.position),
-                  to: Tuple.to_list(new_pos),
-                  grounded: new_grounded
-                })
-              end
+                if status == :recovered do
+                  {new_pos, _v, new_grounded, _, _, _, _} = recovered_pod
 
-              {status, recovered_pod, true, status == :recovered}
-            else
-              if prev_embedded do
+                  character_event(state, state, :movement_geometry_recovered, %{
+                    simulation_tick: tick,
+                    collision_revision: revision,
+                    from: Tuple.to_list(state.state.position),
+                    to: Tuple.to_list(new_pos),
+                    grounded: new_grounded
+                  })
+                end
+
+                {status, recovered_pod, true, status == :recovered}
+
+              prev_embedded ->
                 {:embedded, {state.state.position, {0.0, 0.0, 0.0}, 0, 0, 0, 0, {0.0, 0.0, 0.0}},
                  false, false}
-              else
+
+              true ->
                 {:clear, pod(state.state), false, false}
-              end
             end
 
           {us, result, contacts, energy, constrained, next_embedded} =
-            if recovery_status == :embedded do
-              # 显式 Embedded：冻结普通步进并清零速度，消灭假重力与撞击累积；保留输入 ACK、yaw 更新与碰撞推进。
-              frozen = {state.state.position, {0.0, 0.0, 0.0}, 0, 0, 0, 0, {0.0, 0.0, 0.0}}
+            if recovery_status in [:embedded, :vehicle] do
+              # 嵌入时冻结并清零速度，附着时直接使用甲板步后值，二者均无地面接触功。
+              frozen =
+                vehicle_pose ||
+                  {state.state.position, {0.0, 0.0, 0.0}, 0, 0, 0, 0, {0.0, 0.0, 0.0}}
 
               {0, frozen, [],
-               {{0.0, 0.0, 0.0}, 0.0, 0.0, 0.0, 0, 0, 0, 0.0, 0.0, 0, [], 0, {0, 0}}, frozen, true}
+               {{0.0, 0.0, 0.0}, 0.0, 0.0, 0.0, 0, 0, 0, 0.0, 0.0, 0, [], 0, {0, 0}}, frozen,
+               recovery_status == :embedded}
             else
               {step_us, [{_, step_result, step_contacts, step_energy}]} =
                 :timer.tc(fn ->
@@ -3161,6 +3182,7 @@ defmodule SceneServer.Movement.Player do
             state
             | state: next,
               embedded: next_embedded,
+              vehicle_poses: vehicle_poses,
               recovery_checks: state.recovery_checks + if(recovery_checked?, do: 1, else: 0),
               recoveries: state.recoveries + if(recovered?, do: 1, else: 0),
               slots: slots,

@@ -11,6 +11,12 @@ defmodule GateServer.VoximPrefabPublishDispatchTest do
   @vxpd "VXPD" <> <<3::32-little, 0::32, 0::32, 0::32, 1::32-little, 0::96, 11::16-little>>
   @header <<0x71, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 38>>
 
+  # 确认发布会触发真实 first_edit 遥测，不能依赖法术书用例恰好先启动 Repo。
+  setup_all do
+    MmoTest.Database.start!()
+    :ok
+  end
+
   setup do
     root =
       Path.join(System.tmp_dir!(), "d3_publish_dispatch_#{System.unique_integer([:positive])}")

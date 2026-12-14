@@ -112,6 +112,7 @@ defmodule MmoContracts.Session.Wire do
   defp write(:u64, value) when is_integer(value) and value >= 0 and value <= @u64_max,
     do: <<value::unsigned-big-64>>
 
+  defp write(:i16, value) when value in -32768..32767, do: <<value::signed-big-16>>
   defp write(:i32, value), do: <<value::signed-big-32>>
   defp write(:i64, value), do: <<value::signed-big-64>>
   defp write(:f64, value), do: <<value::float-big-64>>
@@ -170,6 +171,7 @@ defmodule MmoContracts.Session.Wire do
   defp read(:u16, <<value::unsigned-big-16, rest::binary>>), do: {value, rest}
   defp read(:u32, <<value::unsigned-big-32, rest::binary>>), do: {value, rest}
   defp read(:u64, <<value::unsigned-big-64, rest::binary>>), do: {value, rest}
+  defp read(:i16, <<value::signed-big-16, rest::binary>>), do: {value, rest}
   defp read(:i32, <<value::signed-big-32, rest::binary>>), do: {value, rest}
   defp read(:i64, <<value::signed-big-64, rest::binary>>), do: {value, rest}
 

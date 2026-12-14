@@ -137,8 +137,14 @@ defmodule VoxelRegion.Vehicle.Simulator do
 
     update_in(sim.state.passengers, fn passengers ->
       Enum.map(passengers, fn
-        %{id: ^actor} = p -> %{p | mode: mode}
-        p -> p
+        %{id: ^actor, role: :rider} = p when mode == :piloting ->
+          attach(sim, %{p | mode: mode, local_pos: sim.spec.helm_pos, local_vel: {0.0, 0.0}})
+
+        %{id: ^actor} = p ->
+          %{p | mode: mode}
+
+        p ->
+          p
       end)
     end)
   end
@@ -600,13 +606,27 @@ defmodule VoxelRegion.Vehicle.Simulator do
 
   defp settle_support(_, st, _), do: st
 
-  defp corners(spec, st, env, %WorldBridge{} = bridge) do
-    {cx, cy, cz} = spec.center_of_mass
-    {dx, dy, dz} = env.com_shift_m
-    rotate = &local_vec_to_world(&1, st.yaw_rad, st.pitch_rad, st.roll_rad)
+  @doc "按当前三轴角速度计算登离船瞬间的世界位置与刚体点速度。"
+  def deck_point(%{state: st}, local_pos) do
+    {motion, _, _} = rigid_frame(st)
 
+    RigidMotion.point(
+      motion,
+      local_vec_to_world(local_pos, st.yaw_rad, st.pitch_rad, st.roll_rad)
+    )
+  end
+
+  @doc "新乘员在第一拍前就拥有正确的世界位姿。"
+  def attach(sim, passenger) do
+    point = deck_point(sim, passenger.local_pos)
+    %{passenger | world_pos: point.position_m, world_vel: point.velocity_m_s}
+  end
+
+  defp rigid_frame(st) do
     # 依次绕世界负 Y、偏航后的 Z、俯仰后的 X 转动。轴同时供角速度合成与广义力矩投影。
-    {rx, ry, rz} = roll_axis = rotate.({1, 0, 0})
+    {rx, ry, rz} =
+      roll_axis = local_vec_to_world({1, 0, 0}, st.yaw_rad, st.pitch_rad, st.roll_rad)
+
     {px, _, pz} = pitch_axis = local_vec_to_world({0, 0, 1}, st.yaw_rad, 0, 0)
 
     omega =
@@ -614,6 +634,15 @@ defmodule VoxelRegion.Vehicle.Simulator do
        rz * st.roll_rate + pz * st.pitch_rate}
 
     motion = %RigidMotion{position_m: st.pos, velocity_m_s: st.vel, omega_rad_s: omega}
+    {motion, pitch_axis, roll_axis}
+  end
+
+  defp corners(spec, st, env, %WorldBridge{} = bridge) do
+    {cx, cy, cz} = spec.center_of_mass
+    {dx, dy, dz} = env.com_shift_m
+    rotate = &local_vec_to_world(&1, st.yaw_rad, st.pitch_rad, st.roll_rad)
+
+    {motion, pitch_axis, roll_axis} = rigid_frame(st)
     com = RigidMotion.point(motion, rotate.({cx + dx, cy + dy, cz + dz})).position_m
 
     for %{id: id, pos: pos} <- spec.repulsor_units do
@@ -686,9 +715,10 @@ defmodule VoxelRegion.Vehicle.Simulator do
 
     Enum.map(passengers, fn %Passenger{} = pax ->
       case pax.role do
-        role when role == :captain or (role == :stoker and pax.mode == :piloting) ->
-          # 接管的副手沿用握舵附着，不继承船长的步行或跳船输入。
-          pilot_controls = if role == :captain, do: controls, else: %ControlInput{}
+        role when role in [:captain, :rider] or (role == :stoker and pax.mode == :piloting) ->
+          # 真人只按自己的姿态附着，步行时保留表观重力和摩擦，没有副手巡逻输入。
+          pilot_controls =
+            if role == :captain, do: controls, else: %ControlInput{captain_mode: pax.mode}
 
           step_captain(
             pax,

@@ -116,3 +116,42 @@ flowchart LR
 **标定与实跑。** 真实宏格满增益按 0.24 J/kg 请求，半径 10 m 的一米厚水层可托起内置浮舟。沿用主线配对阻尼，按 [Box2D 阻尼说明](https://box2d.org/documentation/md_simulation.html) 对固定步长下强阻尼的约束，将阻尼映射为每秒至多 0.12，且总加权阻尼系数不超过整船质量的每秒 6 倍（60 Hz 平动项单步至多 10%）。这些数值只标定本次载具。质量权重由主线单位强度势取得，同半径直接复用上拍末势与实际强度的比值。旧固定阻尼在四层石地第 30 拍将横向速度放大至 21.96 m/s，修正后为 0.15 m/s。解除担保按快照总质量与球包围盒最大质量的较小值预限强度，实际按各角解除额向上取整。大快照可能保守限幅。
 
 M-V2 **服务端接入切片已完成**。WSL 指定六组 58 项通过，含新增 7 项、原载具 23 项，零编译警告。接管后履带车实际登阶，浮舟第 600 拍距石层 4.38 m、距水层 2.79 m，吸引过程逐拍毫焦差为零。当前碰撞取所在列顶，完整惯量随 Spec 提供，姿态仍沿用既有载具积分器。上方路线中的在线装配支付、动态页更新、混合执行器和 World 能源写回仍待接入。M-V3 的会话身份、跨 Scene 权威及 QUIC 复制、M-V4 的生产根与双客户端验收均未开展。
+
+### M-V3 服务端会话、车辆与复制 · 2026-12-13
+
+**实施前决策与验收范围（基线 2137cbfb）**。依据 [QUIC RFC 9000 §2.2](https://www.rfc-editor.org/rfc/rfc9000#section-2.2) 的流内有序字节语义，复用现有控制流长度帧，Enter、State、Leave 从同一 Scene 顺序发送。动作结果经 Gate 独立返回，客户端用 identity 与 request_id 关联，不能假设它先于复制。依据 [OTP GenServer](https://hexdocs.pm/elixir/GenServer.html) 与现有 Trade 的串行裁决，复用 WorldServer 已路由的 scene_ref 和完整 epoch，不增设车辆进程或第二个时钟。Scene 持有车辆与乘员索引，按公共 60 Hz 步进，动作即时复制，静默期每三拍复制。按现有三维 AOI 进入 30 m、退出 34 m，乘员始终看见本船。离场、停机、移交摘除统一撤销席位，物理账归原 Vehicle。离船速度复用 RigidMotion.point 的三轴刚体点速度。
+
+|可靠控制流 kind|方向|Hello 66 新增契约|
+|---|---|---|
+|38 VehicleAction|上行|identity、请求号、船号、动作、目标、四个 f64 与存在位。操作者只取 Scene 成员 cid|
+|39 VehicleActionResult|下行|identity、请求号、船号、动作、成功位与原因|
+|40 VehicleEnter|下行|船号、蓝图、名称、类型、拍号、位姿速度、舵手、接地、最多 2048 格|
+|41 VehicleState|下行|动态位姿、开关、转速、电流、势与冻结额、地层、最多 32 名乘员|
+|42 VehicleLeave|下行|船号与 0 删除、1 转移、2 离开视野|
+
+测试先用独立大端定值与非法帧冻结协议，再以受监督 Scene、Player 和现行碰撞核经 join、Ready、动作与 leave 验证两个真实角色的复制、抢席拒绝、断线接管、负势保持与跨 Scene 快照。时钟、身体存储与基底快照使用隔离夹具。Gate 以 QUIC 回调和串行 worker 验证身份与回执，替换套接字发送，核对 vehicle.action_result 的请求号、动作、船号与原因。通过 Scene.observe_vehicles/1 读回权威状态。共享 Wire 改动回归全套 contracts 与 Gate 会话分发，乘员改动回归三组载具测试。WSL 命令、完整输出及 UE 字节表见 .demo/observe/mv3-server-quic/report.md。M-V4 仍需版本匹配的真实双客户端与生产根验收。
+
+**M-V3 服务端切片已完成。** 实现在 [Session 值](../../../apps/mmo_contracts/lib/mmo_contracts/session/types.ex)、[Codec](../../../apps/mmo_contracts/lib/mmo_contracts/session/codec.ex)、[Vehicles](../../../apps/scene_server/lib/scene_server/vehicles.ex) 和 [Scene](../../../apps/scene_server/lib/scene_server/movement/scene.ex)。观察日志实际事件名为 `quic_vehicle.action_result`。车辆从编号 1 起分配，角色 ID 不上行动作帧，船内使用 `cid:<十进制>`。真人登船先检查 12 m 三维距离。青岚艇第二人落在中央通道左缘，沿用真实交互半径。Player 对同拍甲板位姿照常推进输入序号和碰撞版本，离船首拍接收刚体点速度。逐人的转区摘除释放租约，整船导出则同时移出乘员、席位和能量账。导入保留编号，拒绝船号或乘员冲突。
+
+```mermaid
+sequenceDiagram
+  participant U as 已鉴权连接
+  participant G as Gate 串行 worker
+  participant S as Movement.Scene
+  participant V as Vehicles / Vehicle
+  participant P as Player
+  U->>G: 38，匹配 identity 且未移交
+  G->>S: vehicle_action，已路由 scene_ref
+  S->>V: 以成员 cid 与权威位置裁决
+  V-->>S: 新运行态或拒绝审计
+  S-->>U: 40 / 41 / 42 按观察者复制
+  S-->>G: 船号或拒绝原因
+  G-->>U: 39，按 request_id 对应
+  S->>V: 公共时间线每拍推进
+  S->>P: 同拍乘员位姿先于 timeline
+  P-->>S: 权威观察与 Ready 状态
+```
+
+WSL 最终三次命令均退出 0，无警告。contracts 314 项（含原 G0/M1）、载具 30 项、Scene 载具 6 项、Gate 43 项、Scene 对话夹具与 AOI / Player / 几何恢复回归 31 项，共 424 项。Gate 使用真实编解码、worker 和 Scene，替换网络发送，核对请求 7、船 1、角色 10 的结构化回执。数据库用 WSL 临时 PostgreSQL，测试结束已关闭。早期失败和完整最终日志保留在上述观察目录。
+
+**验收边界。** M-V3 是服务端接口与集成测试。场景未传入 world_bridge 时按出生点高度使用现有地表模型，未做在线地形更新或 World 能量写回。整船 API 尚需上层协调目标成员到达、导入冲突回撤和自动跨区，不提供跨进程分布式事务。真实 QUIC 登录、UE 5.8 编解码及双方画面、甲板自由行走输入、线上容量与权限策略、生产根双端接管仍需后续联合验证。未修改客户端，旧 Hello 65 客户端会被拒绝。

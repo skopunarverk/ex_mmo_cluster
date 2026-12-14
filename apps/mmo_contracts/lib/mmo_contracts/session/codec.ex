@@ -28,7 +28,8 @@ defmodule MmoContracts.Session.Codec do
   # Hello 64：水陆通用单次蹬墙跳 + 摸沿翻越——Session.State 扩展 wall_kick_used / mantle_phase / mantle_ticks_left / mantle_target
   #           （51 B → 78 B）；Movement.InputFrame.action_flags 开放 bit 2 = ACTION_JUMP_HOLD (4)（@valid_action_mask = 7）。
   # Hello 65：超电磁炮双路线——Voxel.Codec 结构 `coupling_mask` 开放位 6（`:conduct` = 64），允许 `caster == 0` 承载世界电路发射的物理轨道炮弹丸。
-  @protocol_version 65
+  # Hello 66：控制流追加载具动作、回执和视野复制（38..42），旧帧布局不变。
+  @protocol_version 66
   @max_weather_frame_span_us 86_400_000_000
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
@@ -109,6 +110,9 @@ defmodule MmoContracts.Session.Codec do
                      season_aridity: :f64
                    ]}
   @world_clock_day_us 86_400_000_000
+
+  @vehicle_cell {:struct, Session.VehicleCell,
+                 [x: :i16, y: :i16, z: :i16, material: :u16, role: :u8]}
 
   @m1_messages %{
     1 =>
@@ -501,7 +505,73 @@ defmodule MmoContracts.Session.Codec do
          anchor_z: :i32,
          next_move_at_us: :i64,
          flags: :u8
-       ]}
+       ]},
+    38 =>
+      {Session.VehicleAction,
+       [
+         identity: :identity,
+         request_id: :u64,
+         vehicle_id: :u64,
+         action_kind: :u8,
+         target_id: :utf8,
+         surge: :f64,
+         yaw: :f64,
+         heave: :f64,
+         value: :f64,
+         flags: :u8
+       ]},
+    39 =>
+      {Session.VehicleActionResult,
+       [
+         identity: :identity,
+         request_id: :u64,
+         vehicle_id: :u64,
+         action_kind: :u8,
+         ok: :u8,
+         reason: :utf8
+       ]},
+    40 =>
+      {Session.VehicleEnter,
+       [
+         identity: :identity,
+         vehicle_id: :u64,
+         spec_id: :utf8,
+         name: :utf8,
+         vehicle_kind: :u8,
+         server_tick: :u64,
+         pos: :vec3,
+         vel: :vec3,
+         yaw_rad: :f64,
+         pitch_rad: :f64,
+         roll_rad: :f64,
+         helm_holder_cid: :u64,
+         grounded: :u8,
+         cells: {:array, :u16, @vehicle_cell}
+       ]},
+    41 =>
+      {Session.VehicleState,
+       [
+         identity: :identity,
+         vehicle_id: :u64,
+         server_tick: :u64,
+         pos: :vec3,
+         vel: :vec3,
+         yaw_rad: :f64,
+         pitch_rad: :f64,
+         roll_rad: :f64,
+         helm_holder_cid: :u64,
+         grounded: :u8,
+         flags: :u8,
+         port_rpm: :f64,
+         starboard_rpm: :f64,
+         lift_current_a: :f64,
+         repulsor_q: :f64,
+         repulsor_potential_j: :f64,
+         attraction_reserve_j: :f64,
+         substrate_kind: :u8,
+         rider_cids: {:array, :u8, :u64}
+       ]},
+    42 => {Session.VehicleLeave, [identity: :identity, vehicle_id: :u64, reason: :u8]}
   }
 
   @moduledoc "现行认证、入场、心跳的纯字节契约；大端，入场位置仍为旧 UE/cm，不是 canonical 米。"
@@ -901,6 +971,45 @@ defmodule MmoContracts.Session.Codec do
         flags in 0..1 and
         rem(ax, 16) == 0 and rem(ay, 16) == 0 and rem(az, 16) == 0
 
+    :ok
+  end
+
+  # 所有浮点（含向量）和字符串已由 Wire 排除非有限数与非法 UTF-8。
+  defp accept_m1(%Session.VehicleAction{} = a) do
+    true = a.action_kind in 0..7 and a.flags in 0..31 and byte_size(a.target_id) <= 128
+    true = if a.action_kind == 0, do: a.vehicle_id == 0, else: a.vehicle_id > 0
+    :ok
+  end
+
+  defp accept_m1(%Session.VehicleActionResult{} = r) do
+    true = r.action_kind in 0..7 and r.ok in 0..1 and byte_size(r.reason) in 1..128
+    true = if r.ok == 1, do: r.reason == "ok" and r.vehicle_id > 0, else: r.reason != "ok"
+    :ok
+  end
+
+  defp accept_m1(%Session.VehicleEnter{} = e) do
+    true = e.vehicle_id > 0 and e.vehicle_kind in 0..3 and e.grounded in 0..1
+
+    true =
+      byte_size(e.spec_id) in 1..128 and byte_size(e.name) in 1..128 and length(e.cells) <= 2048
+
+    :ok
+  end
+
+  defp accept_m1(%Session.VehicleState{} = s) do
+    true =
+      s.vehicle_id > 0 and s.grounded in 0..1 and s.flags in 0..31 and s.substrate_kind in 0..2
+
+    true =
+      length(s.rider_cids) <= Session.VehicleState.max_riders() and 0 not in s.rider_cids and
+        Enum.uniq(s.rider_cids) == s.rider_cids
+
+    true = s.helm_holder_cid == 0 or s.helm_holder_cid in s.rider_cids
+    :ok
+  end
+
+  defp accept_m1(%Session.VehicleLeave{vehicle_id: id, reason: reason}) do
+    true = id > 0 and reason in 0..2
     :ok
   end
 
