@@ -128,9 +128,17 @@ defmodule VoxelRegion.World.Thermal do
   def seed_keys(state) do
     work = state.thermal_work
     contacts = for {_, b} <- state.bodies, {_, _, cell, _} <- b.contacts, do: cell
+    # 静止但仍待反应的材料也会重查附近供料通路。只加入既定重判集合，沿用一步 26 邻页闭包。
+    reactions =
+      for key <- ThermalWork.transform_keys([], work.pending, work.due, state.damage),
+          {:ok, row} <- [Map.fetch(state.damage, key)],
+          row.granularity in [0, 1],
+          material = state.properties.materials[row.material],
+          VoxelRegion.Transform.reductant?(material) and VoxelRegion.Transform.due?(row, material),
+          do: Damage.macro(row)
 
     # 读闭包扩 26 邻页。以实际感光点作种子，覆盖 8 m 局部光线和上方 64 格。
-    [MapSet.to_list(work.hot), Map.keys(state.thermal.sources), current_cells(state), contacts, sensor_cells(state)]
+    [MapSet.to_list(work.hot), Map.keys(state.thermal.sources), current_cells(state), contacts, sensor_cells(state), reactions]
     |> Enum.concat()
     |> Enum.map(&{0, region_of(&1)})
     |> Enum.uniq()
@@ -1042,6 +1050,7 @@ defmodule VoxelRegion.World.Thermal do
         touching =
           for cell <- Semblance.span(body), not bounded or thermal_holder(state, cell) == holder,
               {j, n, volume} <- Map.get(by_cell, cell, []),
+              thermal_contact?(body.contact, n.target),
               {lo, hi} = box <- [VoxelRegion.ThermalGeometry.bounds(n.target, volume || 1.0)],
               {area, axis} <- List.wrap(Semblance.contact(body, box)),
               do: {j, area, Semblance.conductance(body, axis, conductivity, n.material["thermal_conductivity"],
@@ -1059,6 +1068,10 @@ defmodule VoxelRegion.World.Thermal do
 
     {Enum.reverse(extra), Enum.reverse(edges), {pairs, sky}}
   end
+
+  # 固定挂点只向宿主形成导热边。热量从宿主经真实体素邻面传给炉体。
+  defp thermal_contact?(%{mounted: true, target: host}, target), do: same_target?(host, target)
+  defp thermal_contact?(_, _), do: true
 
   # 一次内核调用之后：各结构节点本次的净热 C_th·(T_后 − T_前) 累加到本拍（J，f64；换算 mJ 在 `Structure.step/4`），
   # 内核限流计数按调用汇总（子步数相加、节点数取最大、最小缩放比取最小）。
@@ -1443,7 +1456,8 @@ defmodule VoxelRegion.World.Thermal do
   defp thermal_bounded?(state),
     do: not Protection.empty?(state.protection) or VoxelRegion.Climate.zoned?(state.thermal.config)
 
-  defp thermal_holder(state, cell),
+  @doc "热交换与局部输运共享的实际地块持有者和气候分区。"
+  def thermal_holder(state, cell),
     do: {Protection.holder(state.protection, cell), VoxelRegion.Climate.region(state.thermal.config, cell)}
 
   defp node_holder(state, key) do

@@ -6,17 +6,17 @@ defmodule VoxelRegion.Transform do
   - `transform_material_id`：产物材料；同体积 1:1 替换源材料，占用、归属与完整度比例保留。
   - `transform_kelvin`：节点温度达到即转化。
   - `transform_heat_per_macro_j`：每 m³ 源材料吸收的反应热（J），从该节点显热中扣除。
-  - `transform_reductant_material_id`：必须面接触的还原剂；须是可燃材料，其剩余量即剩余化学燃料比例。
+  - `transform_reductant_material_id`：可燃的还原剂材料，贴面供给优先，分置时由已燃来源经短通路供给。
   - `transform_reductant_units_per_unit`：每单位源材料消耗的还原剂数量（体积量子之比）。
 
   前三项必填；还原剂两项成组，可一起省略（R8-08 Sand→Glass：只靠温度的熔制）。
-  需要还原剂而无接触或余量不足时不转化，节点只是保持高温。只计算值，不读取 World、不分配事务序号。
+  需要还原剂而供料不足时不转化。只计算值，不读取 World、不分配事务序号。
   """
-  alias VoxelRegion.Combustion
+  alias VoxelRegion.{Combustion, Transfer}
 
   def enabled?(material), do: Map.has_key?(material, "transform_material_id")
 
-  @doc "转化是否需要面接触的还原剂。"
+  @doc "转化是否需要还原剂。"
   def reductant?(material), do: Map.has_key?(material, "transform_reductant_material_id")
 
   @doc "未归零、带温度且达到阈值的宏格或精确微格节点。"
@@ -34,16 +34,16 @@ defmodule VoxelRegion.Transform do
   余量合计不足返回 :insufficient，不做部分转化。
   """
   def draw(rows, need) do
-    if Enum.reduce(rows, 0.0, &(&1.remaining_fuel_j + &2)) < need do
-      :insufficient
-    else
-      {taken, _} =
-        Enum.flat_map_reduce(rows, need, fn row, left ->
-          used = min(left, row.remaining_fuel_j)
-          {if(used > 0, do: [Combustion.consume(row, used)], else: []), left - used}
-        end)
+    with {:ok, taken, _} <- draw_priced(Enum.map(rows, &{&1, 1.0}), need), do: {:ok, taken}
+  end
 
-      {:ok, taken}
+  @doc "对每个唯一供料行应用其交付成本，返回更新行与含损耗的总扣量。贴面成本为 1。"
+  def draw_priced(priced, need) do
+    offers = for {row, rate} <- priced, do: {row, row.remaining_fuel_j, rate}
+
+    with {:ok, debits} <- Transfer.plan(offers, need) do
+      taken = for {row, amount} <- debits, do: Combustion.consume(row, amount)
+      {:ok, taken, Enum.sum_by(debits, &elem(&1, 1))}
     end
   end
 

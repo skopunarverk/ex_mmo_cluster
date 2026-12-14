@@ -2,7 +2,7 @@ defmodule VoxelRegion.Prefab.DiskCodec do
   @moduledoc """
   全局系统功能：`.vxpd` 预制体定义的透明落盘压缩编解码（`"VXPZ"` v1，切片 S1）。
 
-  不改变线上 `VXPD` v1–v4 冻结字节与 `SHA-256` 内容寻址身份：
+  保持线上 `VXPD` v1–v8 字节与 `SHA-256` 内容寻址身份。v5–v8 机构原样落盘。v1–v4 压缩规则如下。
   - **落盘**：将微格与宏格阵列按局部包围盒相对坐标平面化 + 局部材质调色板重排后经 OTP 29 原生 `:zstd`（level 12）压缩，
     以 `<<"VXPZ", 1::8, ...>>` 写盘（672 份真实青岚预制体实测 40.68 MB → 0.33 MB，缩小 123.9×）；
   - **读盘**：遇 `"VXPD"` 旧未压缩文件原样透传，遇 `"VXPZ"` 透明还原为**逐字节一致**的原 `VXPD` v1–v4；
@@ -13,7 +13,7 @@ defmodule VoxelRegion.Prefab.DiskCodec do
   @disk_version 1
   @zstd_opts %{compressionLevel: 12}
 
-  @doc "将合法 `VXPD` v1–v4 原始字节编码为紧凑落盘格式 `VXPZ`。"
+  @doc "将合法 `VXPD` v1–v4 压缩为 `VXPZ`，v5–v8 直接写入完整原字节。"
   @spec encode(binary()) :: {:ok, binary()} | {:error, :invalid_prefab_disk_format}
   def encode(<<"VXPD", version::32-little, rest::binary>>) when version in 1..4 do
     with {:ok, parts} <- split_vxpd(version, rest) do
@@ -36,7 +36,9 @@ defmodule VoxelRegion.Prefab.DiskCodec do
   end
 
   # 小型机构定义直接保留完整尾段，读取沿用原始字节分支。
-  def encode(<<"VXPD",5::32-little,_::binary>> = bytes),do: {:ok,bytes}
+  def encode(<<"VXPD", version::32-little, _::binary>> = bytes) when version in 5..8,
+    do: {:ok, bytes}
+
   def encode(_), do: {:error, :invalid_prefab_disk_format}
 
   @doc "同 `encode/1`，非法输入显式抛出 `ArgumentError`。"
@@ -48,7 +50,7 @@ defmodule VoxelRegion.Prefab.DiskCodec do
     end
   end
 
-  @doc "透明读取落盘预制体：支持旧未压缩 `VXPD` 与紧凑 `VXPZ`，还原逐字节一致的 `VXPD` v1–v4。"
+  @doc "透明读取原始 `VXPD` 或紧凑 `VXPZ`，还原逐字节一致的 `VXPD`。"
   @spec decode(binary()) :: {:ok, binary()} | {:error, :invalid_prefab_disk_format}
   def decode(<<"VXPD", _::binary>> = legacy), do: {:ok, legacy}
 
@@ -204,7 +206,8 @@ defmodule VoxelRegion.Prefab.DiskCodec do
   defp pack_cells(cells_bin) do
     rows =
       for <<x::signed-little-32, y::signed-little-32, z::signed-little-32,
-            m::16-little <- cells_bin>>, do: {x, y, z, m}
+            m::16-little <- cells_bin>>,
+          do: {x, y, z, m}
 
     n = length(rows)
 

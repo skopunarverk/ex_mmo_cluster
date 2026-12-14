@@ -8,11 +8,9 @@ defmodule VoxelRegion.World.HeatCommit do
   require Logger
   alias VoxelRegion.Damage
   alias VoxelRegion.Prefab
-  alias VoxelRegion.{Combustion, Protection, ThermalWork, Transform}
+  alias VoxelRegion.{ThermalWork, Transform}
   import VoxelRegion.World.Canonical
-  alias VoxelRegion.World.{Observation, Log, Edits, Prefabs, Liquids, Structures}
-
-  @micro VoxelRegion.Spatial.micro_resolution()
+  alias VoxelRegion.World.{Observation, Log, Edits, Prefabs, Liquids, ReactionSupply, Structures}
 
   # 一次热提交的记录写成一笔事务，再处理其几何后果（材料转化）。
   # `commit.extra` 携带本次结构增量和供能者余额。后者与目标实收写进同一笔日志。
@@ -121,7 +119,7 @@ defmodule VoxelRegion.World.HeatCommit do
         do: " #{key}=#{Map.fetch!(thermal, key)}"
   end
 
-  # R8 单向转化：热提交落盘后，达到转化温度（规则要求还原剂时还须面接触足量还原剂）的节点在一笔几何事务里换成产物。
+  # R8 单向转化：先按同一份几何给达温节点分配反应物，再在一笔几何事务内扣量并换成产物。
   # 占用、归属与完整度比例保留；相对环境的显热减去反应热后按产物热容折算；还原剂按化学燃料比例扣减。
   # 只重判热结算交来的改写行键、此后事务改写的行与上次达阈值而未转化的行（R8-05，`ThermalWork.transform_keys/4`）。
   def transform_heated_materials(state, settled) do
@@ -133,122 +131,53 @@ defmodule VoxelRegion.World.HeatCommit do
       do: {key, t})
     state = put_in(state.thermal_work.due, MapSet.new(due, &elem(&1, 0)))
 
-    {next, products, carried} =
-      Enum.reduce(due, {state, %{}, %{}}, fn {_, ore}, {s, products, carried} ->
-        material = materials[ore.material]
-        volume = Damage.volume(ore.granularity) * finite_volume(s, ore)
+    {ready, carried, next} = ReactionSupply.plan(state, due)
+    {products, next} =
+      Enum.reduce(ready, {%{}, next}, fn %{row: row, volume: volume, initialized: initialized, paid: used}, {products, s} ->
+        material = materials[row.material]
+        thermal =
+          s.thermal
+          |> Map.update(:fuel_initialized_j, initialized, &(&1 + initialized))
+          |> Map.update(:transform_reductant_fuel_j, used, &(&1 + used))
+          |> Map.update(:transform_j, volume * material["transform_heat_per_macro_j"],
+            &(&1 + volume * material["transform_heat_per_macro_j"]))
+          |> Map.update(:transform_units, round(volume * liquid_capacity(s)),
+            &(&1 + round(volume * liquid_capacity(s))))
 
-        # 无还原剂的规则（Sand→Glass）只看温度：不找接触、不扣燃料。
-        {rows, s, used} =
-          if Transform.reductant?(material) do
-            reductant_id = material["transform_reductant_material_id"]
-            {rows, s} = touching_reductants(s, ore, reductant_id)
-            {rows, s, Transform.reductant_j(material, volume, materials[reductant_id])}
-          else
-            {[], s, 0.0}
-          end
+        product_id = material["transform_material_id"]
+        {cell, slot} = Prefab.macro_slot(row.micro)
 
-        case Transform.draw(Enum.map(rows, &elem(&1, 1)), used) do
-          :insufficient ->
-            {s, products, carried}
+        s =
+          if row.granularity == 0,
+            do: Edits.put_overlay(s, 0, cell, {product_id, MmoContracts.Voxel.Skins.uniform(product_id)}),
+            else: put_refined(s, cell,
+              Map.update!(RefinedSlots.to_map(Map.fetch!(s.refined, cell)), slot, fn {_, owner} -> {product_id, owner} end))
 
-          {:ok, taken} ->
-            # 从未点燃的还原剂首次建立燃料余量，与点火同一初始化账。
-            drawn = MapSet.new(taken, &Damage.key/1)
-            initialized =
-              for {true, row} <- rows, MapSet.member?(drawn, Damage.key(row)), reduce: 0.0,
-                do: (sum -> sum + row.remaining_fuel_j)
-
-            thermal =
-              s.thermal
-              |> Map.update(:fuel_initialized_j, initialized, &(&1 + initialized))
-              |> Map.update(:transform_reductant_fuel_j, used, &(&1 + used))
-              |> Map.update(:transform_j, volume * material["transform_heat_per_macro_j"],
-                &(&1 + volume * material["transform_heat_per_macro_j"]))
-              |> Map.update(:transform_units, round(volume * liquid_capacity(s)),
-                &(&1 + round(volume * liquid_capacity(s))))
-
-            product_id = material["transform_material_id"]
-            {cell, slot} = Prefab.macro_slot(ore.micro)
-
-            s =
-              if ore.granularity == 0,
-                do: Edits.put_overlay(s, 0, cell, {product_id, MmoContracts.Voxel.Skins.uniform(product_id)}),
-                else: put_refined(s, cell,
-                  Map.update!(RefinedSlots.to_map(Map.fetch!(s.refined, cell)), slot, fn {_, owner} -> {product_id, owner} end))
-
-            temperature = Transform.product_temperature(ore.temperature_kelvin, material, materials[product_id],
-              ambient_at(s, cell))
-            damage = Map.merge(s.damage, Map.new(taken, &{Damage.key(&1), &1}))
-
-            {%{s | damage: damage, thermal: thermal},
-             Map.put(products, ore.micro, %{temperature_kelvin: temperature, integrity: ore.hp / ore.max_hp}),
-             Map.merge(carried, Map.new(taken, &{Damage.key(&1), %{&1 | seq: state.seq + 1, request_id: 0}}))}
-        end
+        temperature = Transform.product_temperature(row.temperature_kelvin, material, materials[product_id],
+          ambient_at(s, cell))
+        product = %{temperature_kelvin: temperature, integrity: row.hp / row.max_hp}
+        {Map.put(products, row.micro, product), %{s | thermal: thermal}}
       end)
 
     if map_size(products) == 0 do
       next
     else
       cells = products |> Map.keys() |> Enum.map(&elem(Prefab.macro_slot(&1), 0)) |> Enum.uniq()
-      preserved = MapSet.new(for {_, ore} <- due, Map.has_key?(products, ore.micro), do: Damage.key(ore))
-      settlement = %{transform_products: products, property_states: Map.values(carried),
+      preserved = MapSet.new(ready, &Damage.key(&1.row))
+      payments = for {_, row} <- Enum.sort(carried), do: %{row | seq: state.seq + 1, request_id: 0}
+      settlement = %{transform_products: products, property_states: payments,
         prefab_phase_preserved: preserved}
 
       case Prefabs.prefab_reply(state, next, :system, cells, settlement) do
         {:reply, {:ok, _}, committed} ->
-          Logger.info("voxel_transform seq=#{committed.seq} nodes=#{map_size(products)} transform_j=#{committed.thermal.transform_j}")
+          Logger.info("voxel_transform seq=#{committed.seq} nodes=#{map_size(products)} transform_j=#{committed.thermal.transform_j}" <>
+            " paid_j=#{Enum.sum_by(ready, & &1.paid)} passage_loss_j=#{Enum.sum_by(ready, & &1.loss)}")
           committed
 
         {:reply, {:error, reason}, _} ->
           Logger.error("voxel_transform failed=#{inspect(reason)}")
           state
       end
-    end
-  end
-
-  # 面接触的还原剂节点（宏格或精确微格），按键排序；{是否首次初始化燃料, 带 remaining_fuel_j 的行}。
-  # 接触按 1/8 m 实占用（R8-07）：有限宏格按数量向上取整到微格层（与射线、碰撞同一截断）。下方邻格取紧贴本格
-  # 底面的那一层微格（不满 7/8 的散体煤与上方矿之间有空隙）；上方邻格要求本格顶层有料。
-  def touching_reductants(state, ore, reductant) do
-    {_, neighbors} =
-      Enum.find(VoxelRegion.ThermalGeometry.faces(Damage.macro(ore), state.refined), &(elem(&1, 0) == ore.micro))
-
-    y = elem(ore.micro, 1)
-    rows = if ore.granularity == 0, do: filled_rows(state, Damage.macro(ore)), else: @micro
-    # 侧面只在本格有料的层接触，上面只在本格满到顶层时接触（微格矿的面采样本身就是紧邻）。
-    neighbors = Enum.filter(neighbors, fn {point, axis, _} ->
-      if axis == 1, do: elem(point, 1) < y or rows == @micro, else: elem(point, 1) - y < rows
-    end)
-
-    {targets, state} =
-      Enum.reduce(neighbors, {%{}, state}, fn {point, axis, _}, {found, s} ->
-        point = if axis == 1 and elem(point, 1) < elem(ore.micro, 1),
-          do: put_elem(point, 1, elem(ore.micro, 1) - 1), else: point
-        {target, s} = target_at(point, s)
-        target = if target && target.granularity == 2, do: %{target | granularity: 1}, else: target
-        if target && target.material == reductant &&
-             Protection.same_holder?(s.protection, Damage.macro(ore), Damage.macro(target)),
-          do: {Map.put(found, Damage.key(target), target), s},
-          else: {found, s}
-      end)
-
-    rows =
-      for {key, target} <- Enum.sort(targets),
-          row = Map.get_lazy(state.damage, key, fn -> property_state(state, target) end),
-          row.hp > 0 and not Combustion.exhausted?(row) do
-        capacity = Combustion.capacity_j(state.properties.materials[reductant], combustion_volume(state, target))
-        {not Map.has_key?(row, :remaining_fuel_j), Map.put_new(row, :remaining_fuel_j, capacity)}
-      end
-
-    {rows, state}
-  end
-
-  # 有限宏格按数量向上取整的实占用微格层数；无数量记录为满格。
-  def filled_rows(state, cell) do
-    case Map.fetch(state.liquid_units, cell) do
-      {:ok, q} -> div(q * @micro + liquid_capacity(state) - 1, liquid_capacity(state))
-      :error -> @micro
     end
   end
 

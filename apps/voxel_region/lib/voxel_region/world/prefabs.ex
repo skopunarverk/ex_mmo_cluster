@@ -605,7 +605,8 @@ defmodule VoxelRegion.World.Prefabs do
       ) do
     # settlement 只给无玩家的作者／GM 放置随带事务元数据（如 GM 审计回执）；玩家放置的结算在 prefab_payment。
     with :ok <- prefab_alignment(definition, anchor),
-         {:ok, state, definition} <- Mechanisms.stage(state, definition, anchor, orientation, actor) do
+         {:ok, state, definition, settlement} <-
+           Mechanisms.stage(state, definition, anchor, orientation, actor, settlement) do
       place_aligned_tree(
         before,
         state,
@@ -770,6 +771,7 @@ defmodule VoxelRegion.World.Prefabs do
 
   def prefab_reply(before, state, principal, cells, settlement \\ %{}) do
     started = System.monotonic_time(:microsecond)
+    {heat_mount, settlement} = Map.pop(settlement, :heat_mount)
 
     # 按区域索引只比较改动区域（每笔 O(涉及区域)），结果按槽排序；不全表做差、不取 map 遍历次序。
     removed = dropped_attachments(before, state)
@@ -815,8 +817,6 @@ defmodule VoxelRegion.World.Prefabs do
           end)
       end)
 
-    state = Liquids.wake_liquid(state, cells)
-
     {state, attachment_keys, settlement} =
       AttachmentOps.prune_attachments(before, state, cells, settlement)
 
@@ -827,7 +827,8 @@ defmodule VoxelRegion.World.Prefabs do
       {phase_preserved, settlement} = Map.pop(settlement, :prefab_phase_preserved, MapSet.new())
       {products, settlement} = Map.pop(settlement, :transform_products, %{})
       {carried_rows, settlement} = Map.pop(settlement, :property_states, [])
-      # 同材质替换也可能把半格相态补满；碰撞必须消费最终有限数量。
+      # 同材质替换也可能把半格相态补满；碰撞与液体唤醒均只消费真实发生材质/细化/有限液体变化的格，
+      # 避免地块安装把上百万未变化空/岩格灌入 liquid_active 拖死世界步进。
       material_changes =
         Enum.uniq(
           material_changes ++
@@ -835,6 +836,8 @@ defmodule VoxelRegion.World.Prefabs do
               Map.get(before.liquid_units, cell) != Map.get(state.liquid_units, cell)
             end)
         )
+
+      state = Liquids.wake_liquid(state, material_changes)
 
       {:ok, coarse, state, _} =
         Edits.reduce_batch(state, AttachmentOps.attachment_dirty(state, cells), 1, [], 0)
@@ -901,7 +904,8 @@ defmodule VoxelRegion.World.Prefabs do
         |> Production.ownership_metadata(before, state, cells)
         |> VoxelRegion.World.Interactions.settle(state)
 
-      with {:ok, chunks} <-
+      with {:ok, state, txn} <- Mechanisms.install_heat(state, txn, heat_mount),
+           {:ok, chunks} <-
              Observation.canonical_changes(before, state, Enum.map(material_changes, &{0, &1})),
            collision_done = System.monotonic_time(:microsecond),
            :ok <- Log.append_log(before, state, txn, principal) do
@@ -917,6 +921,7 @@ defmodule VoxelRegion.World.Prefabs do
             "fanout_us=#{System.monotonic_time(:microsecond) - log_done}"
         )
 
+        Mechanisms.heat_committed(before, state, heat_mount)
         state = Mechanisms.committed(before, state)
         {:reply, {:ok, state.seq}, Liquids.schedule_liquid(state)}
       else

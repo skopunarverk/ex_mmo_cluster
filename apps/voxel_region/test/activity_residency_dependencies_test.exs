@@ -9,7 +9,7 @@ defmodule VoxelRegion.ActivityResidencyDependenciesTest do
       thermal_work: %{hot: MapSet.new(), hot_rows: %{}, touched: MapSet.new(), pending: MapSet.new(),
         due: MapSet.new(), electric: MapSet.new(), burning: %{}, cells: MapSet.new(), geometry: %{},
         sights: %{}, exact: false, domain: %{pending: false, table: %{}, finite: MapSet.new(), seen: nil}},
-      thermal_run: nil, bodies: %{}, damage: %{}, attachments: %{},
+      thermal_run: nil, bodies: %{}, damage: %{}, attachments: %{}, server_clock: {MmoContracts.ServerTime, nil},
       properties: %{materials: %{}}, source: __MODULE__, liquid_units: %{}, seq: 0, thermal_quiet_seq: 0}
   end
 
@@ -29,6 +29,19 @@ defmodule VoxelRegion.ActivityResidencyDependenciesTest do
     assert {:ok, {keys, [], []}} = Thermal.residency_dependencies(state)
     assert {0, {64, -64, 64}} in keys
     refute {0, {64, -64, 64}} in Thermal.seed_keys(state)
+  end
+
+  test "静止的达温受料仍给通路查询准备所在页，冷却后不再额外装页" do
+    state = thermal_state()
+    row = %{micro: {5120, -5120, 1024}, granularity: 0, owner: {0, 0}, incarnation: 0,
+      material: 11, hp: 1.0, temperature_kelvin: 400.0}
+    key = VoxelRegion.Damage.key(row)
+    rule = %{"transform_material_id" => 12, "transform_reductant_material_id" => 13,
+      "transform_kelvin" => 400.0}
+    state = %{state | damage: %{key => row}, properties: %{materials: %{11 => rule}},
+      thermal_work: %{state.thermal_work | due: MapSet.new([key])}}
+    assert {0, {10, -10, 2}} in Thermal.seed_keys(state)
+    assert Thermal.seed_keys(put_in(state.damage[key].temperature_kelvin, 399.0)) == []
   end
 
   test "进行中的热步保持计算域，未结算行与未来转化保留原身份" do

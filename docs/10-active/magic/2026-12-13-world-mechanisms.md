@@ -57,6 +57,85 @@ N+M 为 1–128，P 为 1–8，U 为 0–6。两个 ID 命名空间分别唯一
 
 格必须属于指定部件。同格每类至多一个。机械 q_milli ∈ [−32768000,32767999]、b_centi ≤10000、radius_cm ≥1、glow_w=0。发光 q、b、R 全零，glow_w 正。储能及光瓦数还需符合 12 位十进尾数和实际目录限额。字节金样见 prefab_v5_test.exs。
 
+## VXPD v6 活动件发光面
+
+2026-12-13 增量，基线 `0cb03a58`。让编辑器选中的发光面跟随所属动件保存、发布和重读。沿用 [OTP 位语法](https://www.erlang.org/doc/system/bit_syntax.html)按版本精确匹配定宽字段，沿用上述 v5 顺序、小端、数量和原字节落盘规则。至少一条挂点选面时才用 v6，每条挂点 T+31 的 auto 后紧接 T+32 的一个 u8。0 表示格心，1–6 依次为 −X、+X、−Y、+Y、−Z、+Z，均为定义局部轴。v6 全零、截断、尾随字节或越界值均拒绝。格心机构继续输出 v5，v1–v4 读写路径保持原样。
+
+仅动件 Glow 可用非零面，固定件未同步独立光功率。每格每类仍只允许一个挂点。Prefab 在解码时按完整初始格表裁决面是否外露。沿用 Assembly 的跨尺度面邻判定，从微格沿面法向走一格，用 Prefab.macro_slot 归入宏格。反向检查宏格面时将法向取反，任一微格贴面即拒绝，跨件同样处理。格边或格角相触不挡面。UE 根据定义中的面号与既有姿态绘制光点，服务端受力位置、能耗、运行时快照和放拆流程保持原状。
+
+验证使用下文 WSL 工具链，在 `apps/voxel_region` 运行 `mix test --no-start test/prefab_v5_test.exs test/prefab_v6_test.exs test/world_mechanisms_test.exs test/storage_s1_compact_codec_test.exs:171 test/mechanism_auto_trim_test.exs:71 --seed 0 --trace`。纯协议用手写字节和混合尺度小样核对版本、方向、错误与旧金样。真实 World 用每次新建的临时目录、既有测试地形和角色，验证发布、拒绝、按 ID 取回和从发布目录读回。用独立小端打包核对原路灯 722 B，灯格 (2,14,2) 选 +Y 后 728 B，SHA-256 `cdf344fd89f809aae0c83d007324eb10cd3eafb2aeb84d4f6f1d5275232fdaa3`。此组不启动网络、数据库或 UE。
+
+初始红测见 `.demo/observe/vxpd-red-86xbFf/mix.log`，旧实现错误接纳被挡的 +X 面并返回 v5 身份。最终 `.demo/observe/vxpd-final-twim3l/mix.log` 中选定 15 项全部通过，另有 8 项未选择。按行选择的两项分别覆盖 v1–v4 落盘与 v5 旧工作台分区。World 发布的 +Y 路灯摘要与上文一致，原路灯及吊灯 v5 摘要保持不变。
+
+## VXPD v7 玩家术式面灯
+
+2026-12-13 增量，基线 `0cb03a58` 加工作树 v6。玩家编写的发光术式随活动件面挂点保存、发布、放置，在机构现有的 500 ms 热拍上按实际支出发光。旧定义、物理耦合、总线及快照格式保持原状。
+
+* 沿用 [OTP 位语法](https://www.erlang.org/doc/system/bit_syntax.html)的显式长度、端序与剩余二进制匹配。v7 每个挂点在 v6 的 face 后追加 u16 小端 IR 长度，零表示原生挂点，到此结束。非零时跟 32 B 原始目录摘要与 1–512 B 大端 IR v2，长度只含 IR。至少一条非零。完整字节参与 SHA-256 和原样落盘。仅接纳目录 `7903d8e8dd88e03cb874ea419f4c0aadcec02090ae97f8cafa0de161932dc4b8`，冻结旧定义的解释。发布、放置时再与 World 实际加载的目录核对。
+* 依据 [Program](../../../apps/voxel_region/lib/voxel_region/magic/program.ex) 的规范解码和签名、[Cost](../../../apps/voxel_region/lib/voxel_region/magic/cost.ex) 的有界报价、[Structure](../../../apps/voxel_region/lib/voxel_region/magic/structure.ex) 的先出光后求值及响应契约。原目录处理玩家字节，实验目录仍只编译原生挂点。按既有机构环境独立重报价、校验施法能力并按原组建构。源程序须为单组无引用〈握〉或〈附〉、无质量球形〈形〉、单〈辉〉、单〈蓄〉、无运动。允许一条从出生起的〈时〉触发〈调 glow.power〉，无其他读数、响应或备用。初始 W、J 须与原字段相符，初始及目标功率均不得超过吞吐。只接纳动件外露面。快照按件汇总光功率，有规则的灯须为本件唯一灯。
+* 直接消费驱动的触发并执行 `Structure.respond`。调节耗散在驱动内转入待泄漏，按本拍 `light_mj` 报实际光功率，下一拍才以新功率出光。断电、拆除、重建及机械场结算沿用原路径。观测使用 `World.prefab_definition`、`World.mechanism_snapshot` 的定义 ID、光功率与储能，及 `MechanismPower.summary` 的两套余额残差。
+* 证伪使用 WSL 离线 Mix，在 `apps/voxel_region` 运行 `mix test --no-start test/prefab_v7_test.exs test/world_mechanisms_test.exs test/prefab_v5_test.exs test/prefab_v6_test.exs --seed 0 --trace`。纯字节小样覆盖无效长度、伪摘要、签名、组合、额度、字段冲突与多灯。每次使用独立临时目录、正式物性与魔法目录、测试角色与手动时钟，经真实 World 发布、取回、放置并逐帧观测。独立小端打包的 +Y 原路灯灯格保留 auto，换为目录 lamp 100 W、50,000 J、半径 150 mm，预期 802 B，SHA-256 `5a4d20431530ce27d80357e389d22af238ca70fc11d7d8d67f5c0605c21b5d17`。追加出生 100 cs 调到 250 W 则为 816 B，SHA-256 `f2b1bf7e50190937dfa0a742f08d82af327cf2552789a6f59aab71d1aa14ff0d`。原始日志放在 `.demo/observe/` 的本次独立目录。此组不启动网络、数据库或 UE。
+
+### v7 验证记录
+
+WSL 工具链见下文。World 使用 `Catalog.published_path()`、正式物性 `d895178a…` 及热环境夹具 `test/fixtures/combustion/environment-radiation.json`。从未配置魔法的 World 发布 v7 得到 `:magic_unavailable`。当前 World 目录与有效源摘要不一致时，`MechanismPower.bind_sources/2` 返回 `:stale_magic_catalog`。伪造的目录、长度、面号、额定参数、签名与不支持的组合在定义边界返回 `:invalid_definition`。
+
+两组 +Y 灯的发布身份均与独立打包值一致。定时灯的 IR 为 `020101000700010002000096000000000000010010006401001b21f40001000100230064ff0100400000fa00`。通过角色材料与放置意图，灯头初始读到 50,000 J，逐 10 帧观察得到 100、100、250、250 W，隔离归零，恢复后从出生重新计时得到 100、100、250 W。另一件 275 mm、123 W、3,000 J 的〈附〉灯于 51 cs 到期，三拍依次支付 123、123、250 W，共 248,000 mJ。逐拍及散解后的驱动账、总线账残差均为零。
+
+每次在 `apps/voxel_region` 用独立目录记录 `mix.log`。最初未带热环境，World 初始化拒绝，见 `.demo/observe/vxpd7-red-Wwdshp/`。补全测试环境后，旧编码器丢掉术式、错误接纳伪造摘要，见 `.demo/observe/vxpd7-red-dAcfqO/`。首轮实现 11/12，见 `.demo/observe/vxpd7-first-iAtdX9/`。其中错误的超容样例已改为 50 mm 球分别认可 3,000 J、拒绝 50,000 J 的对照。最终命令如下，选定 23 项通过，另有 12 项未选。日志见 `.demo/observe/vxpd7-check-0Wlze2/mix.log`。额外三项按行覆盖共用的旧版落盘、双驱动独立供电、生产与实验编号隔离。此处仅报告离线服务端验证。
+
+```bash
+mix test --no-start test/prefab_v7_test.exs test/world_mechanisms_test.exs test/prefab_v5_test.exs test/prefab_v6_test.exs test/storage_s1_compact_codec_test.exs:171 test/coupled_mechanism_test.exs:84 test/magic_coupling_program_test.exs:16 --seed 0 --trace
+```
+
+## VXPD v8 固定部件的热术
+
+2026-12-13 增量，基线 `0cb03a58` 加工作树 v6、v7。玩家在固定部件外露面挂一份本版生产目录的热术，付费安装在炉体旁。只支持全固定、单热挂点的独立根。承载格、炉体、与其相邻的普通材料沿用世界体素的温度、相变和导热。旧活动机构继续由原有的 50 ms 机构时钟推进。
+
+* 依据 Modelica 标准库的[集中热容](https://doc.modelica.org/Modelica%204.0.0/Resources/helpWSM/Modelica/Modelica.Thermal.HeatTransfer.Components.HeatCapacitor.html)和[热导](https://doc.modelica.org/Modelica%204.0.0/Resources/helpWSM/Modelica/Modelica.Thermal.HeatTransfer.Components.ThermalConductor.html)分工。单个球形热端口在一次求解中有统一温度和有限热容，接触热导由有效面积与两侧半程热阻决定。复用 [Semblance](../../../apps/voxel_region/lib/voxel_region/magic/semblance.ex)、[World.Thermal](../../../apps/voxel_region/lib/voxel_region/world/thermal.ex) 的节点、限流和辐射，把挂点收窄到真实承载格。相邻格经材料内核交换，保留现有保护分区边界。
+* 沿用 [OTP 位语法](https://www.erlang.org/doc/system/bit_syntax.html)和 v7 字段长度、目录摘要、IR v2、完整匹配与落盘规则。v8 区分全固定热板，接受一组无动作、无规则的〈握〉或〈附〉、有质量球形〈形〉、〈热〉和〈蓄〉。发布检查目录及设计报价，放置按角色能力、实际环境、材料和权限结算。〈蓄〉支付维持，初始显热由建构报价另计。角色已有施法者账支付全部费用，取消、拆下、再次安装均不凭空回充。
+* 结构与根实例共享出生事务和索引 0。固定格继续归预制件，热端口由 [World.Structures](../../../apps/voxel_region/lib/voxel_region/world/structures.ex) 持有，随热提交推进并持久化。放拆观察沿用结构出生、结束和施法者余额消息，日志 `voxel_prefab_thermal` 记事务号、角色、实付、余额和建构能量。热结构正常耗尽后仅留下材料。宿主消失时结清余量，防止同坐标换件后继承旧热源。
+* 验证在 WSL 的 `apps/voxel_region` 前台运行 `mix test --no-start test/prefab_v8_test.exs test/world_thermal_mount_test.exs --seed 0 --trace`，工具链见下文。协议按冻结字节与错误输入验证。World 每次使用新目录、文件日志、测试地形、角色及时钟，加载正式物性、魔法和热环境夹具。经正式开户、有限材料、发布和放拆入口，按 `World.simulation_snapshot` 观察同材质有无热术、宿主与相邻格、结构毫焦闭合、拆卸与恢复。保存选定输入和原始日志到 `.demo/observe/`。本组不启动网络、UE 或数据库。
+
+### v8 字节与现场结算
+
+* 版本号 u32 改为 8。尾段延用 v7 的所有偏移。部件 1–8 个，全为固定。恰有一个挂点，类型 T+14 为 2，T+15 是〈蓄〉的整焦耳数，T+19 至 T+31 全零，T+32 为外露面 1–6，T+33 的 u16 IR 长度非零。跟随 32 B 目录摘要和原始 IR。单石样本材料 11、微格 (0,0,0)、部件 `part1`、挂点 `mount1`、15,000 J。灼点 IR 为 `0201010008ff000100020000fa00000000029401000f3a980101001b15dc0000`。
+* 期间并发合入 `2398fd93` 更新了生产目录。v7 与 v8 分别按蓝图中冻结的 `7903d8e8dd88e03cb874ea419f4c0aadcec02090ae97f8cafa0de161932dc4b8` 或 `000dd48c1c0bd6001d4fe0d93803020783c2e3422b9f8045d988716d200b44d2` 解析，一份定义只用一个摘要。World 发布及安装须精确匹配本世界激活的目录。当前正式目录为后者，单石 159 B 的 +Y 和 −Z 标识分别为 `b8a3f7f6e8e7c66b0fc4f4f863a6ed6e658bb69cad7affc1497270c2b29f11ca` 和 `989f00c740d4b47cd24c1210f63704b051241f69347d4c9bbcca744252189c10`。
+* 角色通过现有登录流程开户。放置走预制件意图，按建造者眼部至贴面球心的距离、实际气温和热环境重报价，检查分辨能力、余额、热节点配额、脚下未细分的可写热格及球形热端口覆盖区权限。实际付费、建构废热、材料和结构经同一笔日志提交，成功后发余额更新。程序的 15 kJ 是运转储备，另付初始热份额和建构损耗。测试中没有外部供能。拆除使余能按无落点散解计入环境，已传入邻体的热仍继续演化。
+* 调试读数用 `World.simulation_snapshot(world, [cid], box)`，其中 `structures[{birth, 0}]` 为热端口，`property_states` 按 owner、micro 及粒度 1 读承载微格，粒度 0 读宏格，`thermal_accounting` 为整个世界的累计热账。单角色余额可读 `World.caster_state(world, cid)`。普通编辑、热毁或替换在 `Tools.damage_geometry` 按受影响格核对宿主身份，随原事务删除失效挂点。失去供能自然耗尽则只清结构，保留原格。
+
+### v8 离线验证
+
+均在 WSL `apps/voxel_region` 执行，日志目录为仓库根的 `.demo/observe/`。仅协议与 World 集成。目录切换之前 `vxpd8-codec-FDMTIU/mix.log` 记录旧版不认识 v8，`plate-red-OX33hc/mix.log` 两例均在发布时返回 `:no_dynamic_part`。切换后 `vxpd8-codec-B9hv03/mix.log`、`plate-first-sXJVMZ/mix.log` 暴露原目录与当前摘要不符。验证改用按蓝图摘要选冻结目录，旧 v7 路灯用原目录重放。
+
+```bash
+mix test --no-start test/prefab_v8_test.exs test/prefab_v7_test.exs test/prefab_v6_test.exs test/prefab_v5_test.exs test/magic_coupling_program_test.exs test/storage_s1_compact_codec_test.exs:171 --seed 0 --trace
+```
+
+上组 `vxpd8-codec-mMakGC/mix.log` 选定 26 项通过，4 项未选。含两版目录对 0 W 调光语义的差异与落盘兼容性。
+
+World 早期 `plate-current-v9lAMX/mix.log` 在异步装页结束前读到了上次提交。改为等权威 `canonical_delta` 后，`plate-sync-lHV9Ka/mix.log` 记录同轴隔空石格首拍已有 293.153598 K，说明固定要求对照为环境温度不成立。`plate-recovery-l0lnsh/mix.log` 单独复核错轴对照，`plate-checks-iNu2iI/mix.log` 同时放回原位明处对照。最终比较真实温差。
+
+场景使用正式物性 `d895178a…`、当前魔法目录 `000dd48c…` 和 `test/fixtures/combustion/environment-radiation.json`。四个样本都是 11 号石材，每格边长 0.125 m，脚下废热落在独立石块。第 1 热拍后关停 World 并从原日志恢复，余额、热存量与端口读回一致。到第 6 拍共 3 秒模拟时间，各温度为下表中的单次读数。
+
+| 微格位置 | 样本 | 温度 K |
+| --- | --- | ---: |
+| (12,8,20) | +Y 灼点承载格 | 945.010751 |
+| (13,8,20) | 相邻普通石格 | 425.981961 |
+| (28,8,20) | 同轴隔空普通石格 | 293.689925 |
+| (28,8,22) | 错轴普通石格 | 293.150779 |
+
+放置实付 421,664,404 mJ，其中结构初始 413,244,000 mJ，建构废热 8,420,404 mJ。第 6 拍 `structure_heat_in_mj` 为 −174,582,481 mJ，结构存量 237,098,377 mJ，余项按辐射、泄漏和释放实账核对，整数残差为 0。负净热包含结构与环境的交换，不能把全额视为炉材所得。拆除后同位置放普通石，下一拍结构净热累计不变。另一个转向的独立样本第 62 热拍耗尽，下一拍原宿主仍在且没有自行重新建构。
+
+放置和拆除触达预制件事务、施法结算与装页闭包。用既有动态灯及原生施法样本复核出生扣费和热端口限流，再单独核对实际放拆事件以及同材质宏格原位替换。
+
+```bash
+mix test --no-start test/world_thermal_mount_test.exs test/world_mechanisms_test.exs test/prefab_v8_test.exs test/magic_structure_world_test.exs:528:768 test/closure_entries_test.exs --seed 0 --trace
+mix test --no-start test/world_thermal_mount_test.exs --seed 0 --trace
+```
+
+首条 `plate-regression-fusNa0/mix.log` 选定 23 项通过，42 项未选。补上事务事件与宏格替换用例后第二条 `plate-event-6goiST/mix.log` 5 项全通过。核对角色、事务及结构的出生 live 1 与移除 live 3，宏格原位替换同笔发旧结构结束与新结构出生，重新付款。未开户、材料不足、占用冲突、覆盖他人保护区、无角色运维安装均拒绝。重复成功意图只取回原结果。
+
 ## 网络逐字节
 
 Hello **65** 保持原值。可靠 voxel 流 purpose 2，每帧外有大端 u32 长度（不含自身）。下列偏移从长度之后开始，全部大端，浮点为 IEEE 754 binary64。旧 PropertyBatch、G0、R7 不追加任何字段。旧客户端无需订阅。发布与放拆复用 0x71、0x7A、0x7B、0x7C。
@@ -89,7 +168,7 @@ Hello **65** 保持原值。可靠 voxel 流 purpose 2，每帧外有大端 u32 
 | R+57、65、66、74 | f64 clearance_m（无局部支撑为 −1），u8 seated 0/1，f64 light_w，u8 active_units |
 | R+75、83 | f64 energy_j（该动件存活驱动 e_op 之和），f64 extra_load_kg |
 
-世界 Y 向上。客户端以 definition_id 取原定义，初始格心 p=(xyz+0.5)×格边长，按材料密度 × 体积加权得本件初始质心 C。格心与光点渲染位置都是 `pose.xyz + rotate(pose.wabc, orientation × (p−C))`。锚点已含于 pose.xyz。固定发射器的储能和数量归固定件，不计入动件数值。订阅在放拆和每次 50 ms 帧后得到整表，客户端可按相邻帧插值。金样见 mechanism_wire_test.exs。
+世界 Y 向上。客户端以 definition_id 取原定义，初始格心 p=(xyz+0.5)×格边长，按材料密度 × 体积加权得本件初始质心 C。格心与格心挂点的光点渲染位置都是 `pose.xyz + rotate(pose.wabc, orientation × (p−C))`。锚点已含于 pose.xyz。固定发射器的储能和数量归固定件，不计入动件数值。订阅在放拆和每次 50 ms 帧后得到整表，客户端可按相邻帧插值。金样见 mechanism_wire_test.exs。
 
 ## 两个可复现设计
 

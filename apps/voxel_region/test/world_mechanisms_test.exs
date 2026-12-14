@@ -1,10 +1,12 @@
 defmodule VoxelRegion.WorldMechanismsTest do
   use ExUnit.Case, async: false
   alias VoxelRegion.{World, Prefab, TestSupport}
+  alias VoxelRegion.Magic.Catalog
   alias VoxelRegion.TestSupport.{Actor, Source, WorldClock}
   alias MmoContracts.Voxel.{MechanismSnapshot, Codec, Payload}
+  @v7_catalog "7903d8e8dd88e03cb874ea419f4c0aadcec02090ae97f8cafa0de161932dc4b8"
 
-  setup do
+  setup context do
     root =
       Path.join(
         System.tmp_dir!(),
@@ -30,6 +32,12 @@ defmodule VoxelRegion.WorldMechanismsTest do
            name: nil,
            clock: {WorldClock, clock},
            property_catalog_path: props,
+           magic_catalog_path:
+             if(context[:magic],
+               do: Path.join(Path.dirname(Catalog.published_path()), @v7_catalog <> ".json")
+             ),
+           thermal_environment_path:
+             if(context[:magic], do: "test/fixtures/combustion/environment-radiation.json"),
            production_materials: [11, 19]
          ]}
       )
@@ -46,10 +54,10 @@ defmodule VoxelRegion.WorldMechanismsTest do
     }
 
     a = Map.put(actor, :player, start_supervised!({Actor, actor}))
-    %{w: w, a: a, clock: clock}
+    %{w: w, a: a, clock: clock, root: root}
   end
 
-  defp bytes(name) do
+  defp bytes(name, light_face \\ 0, source \\ nil) do
     json = Jason.decode!(File.read!("bench/workshop_#{name}.json"))
     cells = for p <- json["parts"], [x, y, z, m] <- p["cells"], do: {{x, y, z}, m}
 
@@ -69,13 +77,18 @@ defmodule VoxelRegion.WorldMechanismsTest do
             nil -> {:glow, m["glow_w"], j}
           end
 
-        %{
+        mount = %{
           id: m["id"],
           part: m["part"],
           cell: {:micro, List.to_tuple(m["cell"])},
           program: program,
+          face: if(m["id"] == "light", do: light_face, else: 0),
           auto_trimmed: true
         }
+
+        if m["id"] == "light" and source != nil,
+          do: Map.merge(mount, %{program: {:glow, 100, 50_000}, source: source}),
+          else: mount
       end
 
     Prefab.encode(%{children: [], cells: cells, mechanism: %{parts: parts, mounts: mounts}})
@@ -104,6 +117,94 @@ defmodule VoxelRegion.WorldMechanismsTest do
       WorldClock.advance(c.clock, 50)
       World.mechanism_snapshot(c.w)
     end)
+  end
+
+  @lamp %{
+    digest: Base.decode16!(@v7_catalog, case: :lower),
+    bytes:
+      Base.decode16!("020101000700010002000096000000000000010010006401001b21f40000", case: :lower)
+  }
+  @timer %{
+    @lamp
+    | bytes:
+        Base.decode16!(
+          "020101000700010002000096000000000000010010006401001b21f40001000100230064ff0100400000fa00",
+          case: :lower
+        )
+  }
+
+  test "未配置生产魔法目录时拒绝发布玩家术式，原生机构不受影响", c do
+    assert {:error, :magic_unavailable} =
+             World.publish_prefab(c.w, c.a, bytes("streetlamp", 4, @lamp))
+
+    assert World.published_prefabs(c.w) == []
+  end
+
+  @tag :magic
+  test "v7 原灯和定时灯按源程序发布、读回、放置与逐热拍出光", c do
+    assert World.magic_digest(c.w) == @lamp.digest
+
+    assert {:error, :invalid_definition} =
+             World.publish_prefab(c.w, c.a, bytes("streetlamp", 4, %{@lamp | digest: <<0::256>>}))
+
+    assert World.published_prefabs(c.w) == []
+
+    original = bytes("streetlamp", 4, @lamp)
+    assert byte_size(original) == 802
+    assert {:ok, original_id} = World.publish_prefab(c.w, c.a, original)
+
+    assert Base.encode16(original_id, case: :lower) ==
+             "5a4d20431530ce27d80357e389d22af238ca70fc11d7d8d67f5c0605c21b5d17"
+
+    timed = bytes("streetlamp", 4, @timer)
+    assert byte_size(timed) == 816
+    assert {:ok, id} = World.publish_prefab(c.w, c.a, timed)
+
+    assert Base.encode16(id, case: :lower) ==
+             "f2b1bf7e50190937dfa0a742f08d82af327cf2552789a6f59aab71d1aa14ff0d"
+
+    assert {:ok, ^timed} = World.prefab_definition(c.w, id)
+
+    assert Map.new(Prefab.load_published(Path.join(c.root, "prefabs")), &{&1.id, &1.bytes}) ==
+             %{original_id => original, id => timed}
+
+    assert {:ok, _} = World.apply_edit(c.w, :operator, {1, 0, 2}, 11)
+    assert {:ok, _} = World.material_supply(c.w, 1001, "lamp", %{11 => 4096 * 25, 19 => 4096 * 5})
+    request = %{definition_id: id, anchor: {8, 8, 16}, orientation: 0, client_intent_seq: 1}
+    assert {:ok, birth} = World.prefab_intent(c.w, c.a, :voxel_prefab_place_v1, request)
+    key = {birth, 0}
+
+    assert [%{instance_id: ^key, definition_id: ^id, parts: [%{energy_j: energy}]}] =
+             World.mechanism_snapshot(c.w)
+
+    assert energy == 50_000
+
+    for power <- [100.0, 100.0, 250.0, 250.0] do
+      assert [%{instance_id: ^key, parts: [%{light_w: ^power, seated: false}]}] = steps(c, 10)
+    end
+
+    assert {:ok, _} = act(c, key, 2, %{action: :set_power, mode: :isolate})
+    assert [%{parts: [%{light_w: +0.0}]}] = steps(c, 10)
+    assert {:ok, _} = act(c, key, 3, %{action: :set_power, mode: :restore})
+
+    for power <- [100.0, 100.0, 250.0] do
+      assert [%{instance_id: ^key, parts: [%{light_w: ^power}]}] = steps(c, 10)
+    end
+  end
+
+  test "路灯灯头中心只接纳外露面，v6 发布目录与按 ID 读取保留原始字节", c do
+    assert {:error, :invalid_definition} = World.publish_prefab(c.w, c.a, bytes("streetlamp", 2))
+    assert World.published_prefabs(c.w) == []
+
+    gold = bytes("streetlamp", 4)
+    assert byte_size(gold) == 728
+    assert {:ok, id} = World.publish_prefab(c.w, c.a, gold)
+
+    assert Base.encode16(id, case: :lower) ==
+             "cdf344fd89f809aae0c83d007324eb10cd3eafb2aeb84d4f6f1d5275232fdaa3"
+
+    assert {:ok, ^gold} = World.prefab_definition(c.w, id)
+    assert [%{id: ^id, bytes: ^gold}] = Prefab.load_published(Path.join(c.root, "prefabs"))
   end
 
   # 独立按小端字段生成的 Phase B 摘要。

@@ -215,8 +215,14 @@ defmodule MmoContracts.Voxel.Codec do
       (Map.get(request, :granularity, 0) != 5 or
          (action in [0, 1] and match?({id, 0} when id > 0, request.owner) and
             (action == 0 or request.incarnation > 0))) and
-      norm > 0.99 and norm < 1.01
+      norm > 0.99 and norm < 1.01 and valid_preview_request?(request)
   end
+
+  # 只有普通格和预制件的只读射线查询可以要求供料预览。旧工具请求不带此键。
+  defp valid_preview_request?(%{reaction_preview: true, request_id: id, action: 0,
+                               granularity: g, beacon_id: ""})
+       when is_integer(id) and id > 0 and g in [0, 2], do: true
+  defp valid_preview_request?(request), do: not Map.has_key?(request, :reaction_preview)
 
   @doc "生产意图（0 余额、1 放置、2 盛取、3 倾倒、4 按目录配方合成 material 一次、5 吃一株可食材料 material（Hello 29）、6 徒手分选一份混合矿 material（tool = ore.sort，coord 忽略）、7 取消当前分选（Hello 44））的合法性，线解码与进程内调用方（`NpcServer.WorldRequest`，经 `intent?/1`）共用。"
   # Voxim 交互设计“2026-11-09 修订”第 3 步：合成 4 与吃 5 不携带工具（tool 0 合法，旧客户端的非零工具也照收；两者从不读工具），字节格式不变。
@@ -492,8 +498,9 @@ defmodule MmoContracts.Voxel.Codec do
   def decode(
         <<0x7D, rid::64, seq::32, scene::64, action::8, dx::float-64, dy::float-64, dz::float-64,
           x::signed-64, y::signed-64, z::signed-64, incarnation::64, birth::64, occurrence::32,
-          material::16, tool::16, granularity::8, id_size::8, beacon_id::binary-size(id_size)>>
-      ) do
+          material::16, tool::16, granularity::8, id_size::8, beacon_id::binary-size(id_size),
+          suffix::binary>>
+      ) when suffix in [<<>>, <<1>>] do
     request = %{
       request_id: rid,
       client_intent_seq: seq,
@@ -508,6 +515,8 @@ defmodule MmoContracts.Voxel.Codec do
       granularity: granularity,
       beacon_id: beacon_id
     }
+
+    request = if suffix == <<1>>, do: Map.put(request, :reaction_preview, true), else: request
 
     if String.valid?(beacon_id) and tool_intent?(request),
       do: {:ok, {:voxel_tool_intent, request}},
@@ -739,12 +748,14 @@ defmodule MmoContracts.Voxel.Codec do
           {<<>>, 0}
       end
 
-    {:ok,
-     <<0x7E, t.request_id::64, t.seq::64, x::signed-64, y::signed-64, z::signed-64,
-       t.granularity::8, t.incarnation::64, birth::64, occurrence::32, t.material::16,
-       t.hp::float-64, t.max_hp::float-64, t.defense::float-64, t.digest::binary-size(32),
-       t.flags + present + closed + supply + anima_flag::8, temperature::binary,
-       combustion::binary, electric::binary, source::binary, anima::binary>>}
+    with {:ok, preview_flag, preview} <- encode_reaction_preview(t) do
+      {:ok,
+       <<0x7E, t.request_id::64, t.seq::64, x::signed-64, y::signed-64, z::signed-64,
+         t.granularity::8, t.incarnation::64, birth::64, occurrence::32, t.material::16,
+         t.hp::float-64, t.max_hp::float-64, t.defense::float-64, t.digest::binary-size(32),
+         t.flags + present + closed + supply + anima_flag + preview_flag::8, temperature::binary,
+         combustion::binary, electric::binary, source::binary, anima::binary, preview::binary>>}
+    end
   end
 
   def encode({:voxel_log_entry_payload, payload}) when is_binary(payload) do
@@ -787,6 +798,35 @@ defmodule MmoContracts.Voxel.Codec do
 
   def encode({:voxel_mechanism_intent, r}), do: Voxel.MechanismSnapshot.encode_intent(r)
   def encode(_), do: {:error, :unknown_message}
+
+  # flags 位 5 指示 17 字节的只读预览。定长尾部与既有温度、燃烧字段的长度判定相互独立。
+  defp encode_reaction_preview(row) when not is_map_key(row, :reaction_preview), do: {:ok, 0, <<>>}
+
+  defp encode_reaction_preview(%{
+         request_id: id,
+         flags: 0,
+         granularity: g,
+         reaction_preview: %{status: status, temperature_kelvin: kelvin, extra_bp: extra, steps: steps}
+       })
+       when is_integer(id) and id > 0 and g in [0, 2] and status in 0..9 and
+              is_number(kelvin) and kelvin >= 0 and is_integer(extra) and is_list(steps) do
+    n = length(steps)
+    valid =
+      case status do
+        2 -> n in 2..5 and extra in 500..2000
+        s when s in 3..5 -> (n == 0 or n in 2..5) and extra == 0
+        _ -> n == 0 and extra == 0
+      end
+
+    if valid and Enum.all?(steps, &(&1 in 1..6)) do
+      {:ok, 32, <<status, kelvin::float-64, extra::16, n, :erlang.list_to_binary(steps)::binary,
+                  0::size(8 * (5 - n))>>}
+    else
+      {:error, :invalid_message}
+    end
+  end
+
+  defp encode_reaction_preview(_), do: {:error, :invalid_message}
 
   defp encode_voxel_edit_intent_payload(intent) do
     with {:ok, request_id} <- u64!(intent[:request_id], :request_id),

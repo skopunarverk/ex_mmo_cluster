@@ -174,7 +174,7 @@ defmodule VoxelRegion.TransformWorldTest do
   # 慢层：ab7fced0 取消 World 二进制 GC 下限后实测约 62 s（WSL +S 2:2），超默认 60 s；超时留约 2 倍余量。
   @tag :slow
   @tag timeout: 150_000
-  test "低于 X 或无接触还原剂时不转化", c do
+  test "低于 X 或无还原剂供给时不转化", c do
     # 热源总能量 1 MJ：绝热上限 Ta + 1e6/21360 = 339.97 K < X。
     w = start(c)
     {:ok, _} = World.apply_edits(w, [{@ore_cell, @ore}, {@coal_cell, @coal}])

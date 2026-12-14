@@ -1,7 +1,8 @@
 defmodule VoxelRegion.Magic.CouplingProgram do
   @moduledoc """
   玩家装配挂点的单组 IR v2。机械响应使用当前正式发布目录。
-  使用正式的表面锚、无惯性质量球形拟态和运转储能。
+  机械和原生发光驱动使用表面锚、无质量球形拟态和储能。
+  玩家术式使用冻结的生产目录，允许手锚和表面锚。热板需要有质量的球形拟态。
 
   质段两种机械响应各自携带作用半径，组合时共用一个半径。响应的单元数、
   精度与姿态分别沿用目录接触层和速率耦合的基准值。报价只覆盖结构建构与注能，
@@ -10,8 +11,14 @@ defmodule VoxelRegion.Magic.CouplingProgram do
 
   alias VoxelRegion.Magic.{Catalog, Cost, Program, Structure}
 
-  # 未包含机械响应的历史发布目录，仅用于旧版兼容性测试。
+  # 旧版兼容性测试使用的历史目录，不参与挂点编译。
   @base_digest "596cab4c4a7e174bb35c71e3f8e2dc612ca0283e11ef1ac1b81353c95aeaeb06"
+  # VXPD v7、v8 原始术式按冻结的生产目录读回。更新当前目录时旧蓝图仍可解码。
+  @authored_digests [
+    Base.decode16!("7903d8e8dd88e03cb874ea419f4c0aadcec02090ae97f8cafa0de161932dc4b8", case: :lower),
+    Base.decode16!("000dd48c1c0bd6001d4fe0d93803020783c2e3422b9f8045d988716d200b44d2", case: :lower),
+    Base.decode16!("8d1d4310478f8aa8af0d92412a90285a903ba7438e4fc8be545ca9016cd9a5be", case: :lower)
+  ]
   @mass 66
   @damping 67
   @bias 32_768
@@ -27,12 +34,22 @@ defmodule VoxelRegion.Magic.CouplingProgram do
   @spec base_path() :: Path.t()
   def base_path, do: Path.join(Path.dirname(Catalog.published_path()), "#{@base_digest}.json")
 
+  @doc "按 v7、v8 定义中冻结的生产目录摘要读回原始语义。"
+  def authored_catalog(digest) when digest in @authored_digests do
+    file = Base.encode16(digest, case: :lower) <> ".json"
+    catalog = Catalog.load(Path.join(Path.dirname(Catalog.published_path()), file))
+    if catalog.digest != digest, do: raise(ArgumentError, "挂点术式目录的字节与摘要不符")
+    {:ok, catalog}
+  end
+
+  def authored_catalog(_), do: {:error, :unsupported_catalog}
+
   @doc "加载与 World 共用的正式发布目录。"
   @spec catalog() :: Catalog.t()
   def catalog, do: Catalog.load(Catalog.published_path())
 
   @doc """
-  将 SI 参数编成可建构的试验 IR。必填 `radius_m`，范围 0.01..655.35 m，分度 0.01 m。
+  将 SI 参数编成可建构的挂点 IR。必填 `radius_m`，范围 0.01..655.35 m，分度 0.01 m。
   `q_j_kg` 默认 0，范围 −32768..32767.999 J/kg，分度 0.001。
   `b_per_s` 默认 0，范围 0..100 /s，分度 0.01。
   `size_mm` 是拟态球半径（默认 250 mm），`energy_j` 是运转储能（默认 100000 J）。
@@ -72,12 +89,33 @@ defmodule VoxelRegion.Magic.CouplingProgram do
     with {:ok, power} <- encode_power(power_w),
          {:ok, energy} <- dec(energy_j, 0),
          bytes = encode(250, <<1, 16::16, power::binary>>, energy),
-         {:ok, group, nil, quote} <- checked(catalog, bytes, :glow) do
+         {:ok, %{groups: [group]}, nil, quote} <- checked(catalog, bytes, :glow) do
       drive = Structure.new(id, group, quote, 0)
 
       if power_w <= drive.phi_cap_w,
         do: {:ok, %{unit: nil, drive: drive, quote: quote}},
         else: {:error, :throughput}
+    end
+  end
+
+  @doc "按原 IR 验签与报价。保留源组供每次安装建构，功率及储能字段只作一致性检查。"
+  def authored_glow(%Catalog{digest: digest} = catalog, bytes, w, j) when digest in @authored_digests do
+    with {:ok, %{groups: [group]}, target_w, quote} <- checked(catalog, bytes, {:authored, w, j}) do
+      # 初始功率受报价的容量检查约束。响应的目标也须在吞吐内，避免运行时裁剪。
+      if target_w <= quote.phi_cap_w,
+        do: {:ok, %{digest: catalog.digest, bytes: bytes, group: group, quote: quote}},
+        else: {:error, :throughput}
+    end
+  end
+
+  @doc "按原程序核对热板装载与建构报价。准入使用完整程序，挂点不接受冷源或零显热。"
+  def authored_thermal(%Catalog{digest: digest} = catalog, bytes, j) when digest in @authored_digests do
+    with {:ok, %{groups: [group]} = program, nil, quote} <- checked(catalog, bytes, {:thermal, j}) do
+      if quote.e_th0_mj > 0 do
+        {:ok, %{digest: catalog.digest, bytes: bytes, program: program, group: group, quote: quote}}
+      else
+        {:error, :unsupported_program}
+      end
     end
   end
 
@@ -125,14 +163,14 @@ defmodule VoxelRegion.Magic.CouplingProgram do
 
   @doc """
   从收到的 IR 重新解码、校验组合和报价，构造出生拍为 0 的结构值。
-  使用距施法点 3 m、293.15 K 的试验环境，按目录施法者满额能力判定上限。
+  使用距施法点 3 m、293.15 K 的报价环境，按目录施法者满额能力判定上限。
   返回的 `quote.total_mj` 须由装配入口按实际余额结算。
   """
   @spec build(Catalog.t(), binary(), Structure.id()) ::
           {:ok, %{unit: map(), drive: Structure.t(), quote: map()}} | {:error, term()}
   def build(%Catalog{} = catalog, bytes, {seq, n} = id)
       when is_binary(bytes) and is_integer(seq) and seq >= 0 and is_integer(n) and n >= 0 do
-    with {:ok, group, unit, quote} <- checked(catalog, bytes) do
+    with {:ok, %{groups: [group]}, unit, quote} <- checked(catalog, bytes) do
       {:ok, %{unit: unit, drive: Structure.new(id, group, quote, 0), quote: quote}}
     end
   end
@@ -151,7 +189,7 @@ defmodule VoxelRegion.Magic.CouplingProgram do
              round(catalog.caster.capacity_j * 1000),
              catalog.caster.resolution_omega
            ) do
-      {:ok, group, unit, quote}
+      {:ok, program, unit, quote}
     else
       {:error, _} = error -> error
       {:ok, _} -> {:error, :unsupported_program}
@@ -160,8 +198,51 @@ defmodule VoxelRegion.Magic.CouplingProgram do
     end
   end
 
-  # 正式 IR 可包含其他形态、触发或运动指令。此试验只接纳能完整执行的组合。
+  # 正式 IR 可包含其他形态、触发或运动指令。每类挂点只接纳能完整执行的组合。
   defp unit(:glow, %Program.Group{quality: [%{id: "cpl.glow"}]}), do: {:ok, nil}
+
+  defp unit({:authored, w, j}, %Program.Group{
+         form_anchor: %{id: anchor},
+         ref_anchors: [],
+         shape: [%{id: "form.semblance", params: %{"shape" => "sphere", "mass_g" => nil}}],
+         quality: [%{id: "cpl.glow", params: %{"power_w" => w}}],
+         energy: [%{id: "energy.load", params: %{"energy_mj" => energy}}],
+         motion: [],
+         rules: rules
+       })
+       when anchor in ["anchor.hand", "anchor.surface"] and energy == j * 1000 do
+    case rules do
+      [] ->
+        {:ok, 0}
+
+      [
+        %Program.Rule{
+          backup: :none,
+          readings: [%{id: "cond.timer", params: %{"from" => nil}}],
+          responses: [
+            %{id: "resp.adjust", params: %{"knob_id" => "glow.power", "value_raw" => target}}
+          ]
+        }
+      ] ->
+        {:ok, target}
+
+      _ ->
+        {:error, :unsupported_program}
+    end
+  end
+
+  defp unit({:thermal, j}, %Program.Group{
+         form_anchor: %{id: anchor},
+         ref_anchors: [],
+         shape: [%{id: "form.semblance", params: %{"shape" => "sphere", "mass_g" => mass}}],
+         quality: [%{id: "cpl.thermal"}],
+         energy: [%{id: "energy.load", params: %{"energy_mj" => energy}}],
+         motion: [],
+         rules: []
+       })
+       when anchor in ["anchor.hand", "anchor.surface"] and is_integer(mass) and mass > 0 and
+              energy == j * 1000,
+       do: {:ok, nil}
 
   defp unit(:mechanical, %Program.Group{
          form_anchor: %{id: "anchor.surface"},

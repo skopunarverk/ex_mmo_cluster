@@ -122,14 +122,25 @@ defmodule MmoContracts.VoxelMaterialCatalog do
   @doc "地面花草（32..39）：非实体格，可被建造 / 液体替换，失去下方支撑即消失，粗 LOD 上当空气。"
   def flora?(id), do: id in 32..39
 
+  @doc "树冠树叶材质（不含地被花草与树干），供城市整地/筑墙清场时联动移除悬空残叶。"
+  def leaves?(id), do: id in 28..31 or id in [58, 60, 62, 64]
+
+  @doc "全局系统功能：与客户端 MaterialIsFoliage 相同的目录语义（树叶 + 地面花草 + 竹竿）。"
+  def foliage?(id), do: id in 28..39 or id in [58, 60, 61, 62, 64]
+
   @doc "全局系统功能：与客户端 MaterialIsTrunk 相同的目录语义。"
   def trunk?(id), do: id == 19 or id in 25..27 or id in [57, 59, 61, 63]
 
-  @doc "ReduceCellV2 水平薄层资格：非空、非液体、非透明、非叶/花草、非树干、非植物装饰；不等同移动阻挡。"
+  @doc """
+  全局系统功能：自然植被层材质（树干 + 树叶 + 地被花草 + 植物装饰，与客户端 `MaterialIsNaturalVegetation` 逐 ID 一致）。
+
+  用于在地形分析与城市规划分层编译中，将「裸地地形层（Layer A）」与「地表植被层」正交分离。
+  """
+  def natural_vegetation?(id), do: trunk?(id) or foliage?(id) or id in 65..73
+
+  @doc "ReduceCellV2 水平薄层资格：非空、非液体、非透明、非自然植被层；不等同移动阻挡。"
   def lod_dry_sheet?(id) do
-    id != 0 and id not in [20, 21, 22, 44, 50, 74, 87] and
-      id not in 28..39 and id not in [58, 60, 61, 62, 64] and
-      not trunk?(id) and id not in 65..73
+    id != 0 and id not in [20, 21, 22, 44, 50, 74, 87] and not natural_vegetation?(id)
   end
 
   @doc "Movement blocking projected from the catalog metadata; unknown IDs are not terrain."

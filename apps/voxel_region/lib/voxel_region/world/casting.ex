@@ -1047,6 +1047,51 @@ defmodule VoxelRegion.World.Casting do
     end
   end
 
+  @doc "按建造者当前能力、位置和余额接纳固定热术。由放置事务统一提交扣费、结构和脚下废热。"
+  def install_thermal(state, id, %{controller: :player} = actor,
+        %Program{groups: [group]} = program, launch) do
+    distance = VoxelRegion.MechanismVector.norm(VoxelRegion.MechanismVector.sub(actor.eye, launch.rest))
+    quote = Cost.quote_structure(program, state.magic, site(state, actor, distance))
+    balance = balance_mj(state, actor.cid)
+    body = Structures.body(group, state.magic, actor, launch,
+      MmoContracts.ServerTime.server_us(state.server_clock), Map.get(actor, :combat_scope))
+
+    with :ok <- numeric_checks(quote),
+         true <- quote.e_th0_mj > 0 or {:error, :invalid_thermal_host},
+         nil <- Cost.staged_failure(quote, balance, resolution_eff(state, actor)),
+         :ok <- MagicAdmission.admit(state, actor, program),
+         {:ok, foot, state} <- foot_target(state, actor),
+         :ok <- authorize_formation(state, actor, foot, %{cells: VoxelRegion.Magic.Semblance.span(body)}) do
+      s = Structure.new(id, group, quote, Structures.commit_tick(state))
+      entry = Structures.entry(s, body, quote)
+      {thermal, _, _} = create_structure(state.thermal, foot, s, entry, quote)
+      energy = Map.put(state.caster_energy, actor.cid, balance - quote.total_mj)
+      {:ok, %{state | thermal: thermal, caster_energy: energy}, Structures.record(body, entry.wire, 1)}
+    else
+      {:error, reason, _} -> {:error, reason}
+      {_, _, cause} -> {:error, cause}
+      {:error, _} = error -> error
+    end
+  end
+
+  def install_thermal(_, _, _, _, _), do: {:error, :caster_required}
+
+  defp create_structure(thermal, foot, s, entry, quote) do
+    created_mj = Structures.stored_mj(%{s.id => entry})
+    # 电磁加速的电弧损耗属于建构物理支出中的耗散热，记入施法者脚下废热以保持总账精确闭合。
+    waste_mj = quote.total_mj - quote.physical_mj + Map.get(quote, :em_arc_loss_mj, 0)
+    cold_reject_mj = Map.get(quote, :cold_reject_mj, 0)
+
+    thermal =
+      %{thermal | active: true}
+      |> Map.update(:structures, %{s.id => entry}, &Map.put(&1, s.id, entry))
+      |> Map.update(:structure_created_mj, created_mj, &(&1 + created_mj))
+      |> cast_waste(foot, waste_mj / 1000)
+      |> cast_cold_reject(foot, cold_reject_mj / 1000)
+
+    {thermal, created_mj, waste_mj}
+  end
+
   # 每个主体扣单次报价，结构 id = {本事务 seq, 0}。出生拍号取最近完成的热提交拍号。
   defp settle_structure(state, pending, checked, quote, funding) do
     %{actor: actor, request: request, program: %Program{groups: [group]} = program} = pending
@@ -1084,19 +1129,7 @@ defmodule VoxelRegion.World.Casting do
           |> Structures.bind_hinge(body, launch)
 
         entry = Structures.entry(s, body, quote) |> Supply.bind(actor, group)
-        created_mj = Structures.stored_mj(%{s.id => entry})
-
-        # 电磁加速的电弧损耗属于建构物理支出中的耗散热，记入施法者脚下废热以保持总账精确闭合。
-        waste_mj = quote.total_mj - quote.physical_mj + Map.get(quote, :em_arc_loss_mj, 0)
-
-        cold_reject_mj = Map.get(quote, :cold_reject_mj, 0)
-
-        thermal =
-          %{state.thermal | active: true}
-          |> Map.update(:structures, %{s.id => entry}, &Map.put(&1, s.id, entry))
-          |> Map.update(:structure_created_mj, created_mj, &(&1 + created_mj))
-          |> cast_waste(checked.foot, waste_mj / 1000)
-          |> cast_cold_reject(checked.foot, cold_reject_mj / 1000)
+        {thermal, created_mj, waste_mj} = create_structure(state.thermal, checked.foot, s, entry, quote)
 
         Logger.info(
           "voxel_structure_built seq=#{seq} sid=#{inspect(s.id)} cid=#{actor.cid} program_sha=#{sha(program.bytes)} " <>

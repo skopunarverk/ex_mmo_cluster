@@ -765,7 +765,7 @@ defmodule VoxelRegion.World.Tools do
     state =
       if before.attachments == state.attachments, do: state, else: Thermal.rebuild_work(state)
 
-    {state, metadata}
+    VoxelRegion.World.Structures.detach_mounts(state, cells, metadata)
   end
 
   def discarded_fuel(removed, preserved),

@@ -436,13 +436,23 @@ defmodule VoxelRegion.World.Canonical do
 
   @doc "微格坐标处的实占用目标（refined 微格或整宏格）；空气与有限数量之上的空位为 nil。"
   def target_at(micro, state) do
+    {:ok, target, state} = fetch_target_at(micro, state)
+    {target, state}
+  end
+
+  @doc """
+  在调用方已确认驻留的页上读取实占用。空位返回 `{:ok, nil, state}`，
+  基底读失败返回 `{:error, reason, state}`，保留读取缓存。
+  """
+  def fetch_target_at(micro, state) do
     {cell, slot} = Prefab.macro_slot(micro)
 
     case Map.fetch(state.refined, cell) do
       {:ok, slots} ->
         case RefinedSlots.fetch(slots, slot) do
           {:ok, {material, {birth, _} = owner}} ->
-            {%{
+            {:ok,
+             %{
                micro: micro,
                granularity: 2,
                incarnation: birth,
@@ -451,24 +461,24 @@ defmodule VoxelRegion.World.Canonical do
              }, state}
 
           :error ->
-            {nil, state}
+            {:ok, nil, state}
         end
 
       :error ->
-        {:ok, {material, _}, state} = cell_value(state, 0, cell)
+        with {:ok, {material, _}, state} <- cell_value(state, 0, cell) do
+          target =
+            if material != 0 and not (finite_material?(state,material) and Map.has_key?(state.liquid_units,cell) and
+              rem(div(slot,@micro),@micro) >= div(state.liquid_units[cell]*@micro+liquid_capacity(state)-1,liquid_capacity(state))),
+              do: %{
+                micro: cell |> Tuple.to_list() |> Enum.map(&(&1 * @micro)) |> List.to_tuple(),
+                granularity: 0,
+                incarnation: EpochChunk.get(state.epochs, cell, 0),
+                owner: Map.get(state.macro_owners,cell,{0,0}),
+                material: material
+              }
 
-        target =
-          if material != 0 and not (finite_material?(state,material) and Map.has_key?(state.liquid_units,cell) and
-            rem(div(slot,@micro),@micro) >= div(state.liquid_units[cell]*@micro+liquid_capacity(state)-1,liquid_capacity(state))),
-            do: %{
-              micro: cell |> Tuple.to_list() |> Enum.map(&(&1 * @micro)) |> List.to_tuple(),
-              granularity: 0,
-              incarnation: EpochChunk.get(state.epochs, cell, 0),
-              owner: Map.get(state.macro_owners,cell,{0,0}),
-              material: material
-            }
-
-        {target, state}
+          {:ok, target, state}
+        end
     end
   end
 

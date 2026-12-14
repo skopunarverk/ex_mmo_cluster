@@ -32,11 +32,13 @@ defmodule VoxelRegion.World.Closure do
       {:gm, 5},
       {:parcel_export, 2},
       {:parcel_install, 5},
+      {:parcel_install, 6},
       {:beacon_install, 3},
       {:beacon_check_source, 3},
       {:beacon_check_destination, 4},
       {:clear_airway, 5},
       {:liquid_fill, 7},
+      {:apply_liquid_cells, 3},
       {:production_intent, 3},
       {:attachment_intent, 3},
       {:tool_intent, 3},
@@ -196,6 +198,9 @@ defmodule VoxelRegion.World.Closure do
   defp seeds(_state, {:liquid_fill, _cid, _key, _material, seed, _level, _max}),
     do: {Edits.edit_keys([seed]), []}
 
+  defp seeds(_state, {:apply_liquid_cells, cell_modes, _material}),
+    do: {Edits.edit_keys(Enum.map(cell_modes, &elem(&1, 0))), []}
+
   defp seeds(state, :liquid_commit) do
     {:ok, needs} = VoxelRegion.World.Liquids.residency_dependencies(state)
     needs
@@ -247,14 +252,14 @@ defmodule VoxelRegion.World.Closure do
   defp seeds(state, {:place_prefab, _id, anchor, orientation, geometry}),
     do: definition(state, geometry, anchor, orientation)
 
-  defp seeds(state, {:prefab_intent, _actor, :voxel_prefab_place_v1, r, geometry}),
-    do: definition(state, geometry, r.anchor, r.orientation)
+  defp seeds(state, {:prefab_intent, actor, :voxel_prefab_place_v1, r, geometry}),
+    do: with_footing(definition(state, geometry, r.anchor, r.orientation), geometry, actor)
 
   defp seeds(state, {:prefab_intent, _actor, :voxel_prefab_remove_v1, r, _geometry}),
     do: tree(state, r.instance_id)
 
-  defp seeds(state, {:prefab_intent, _actor, :voxel_prefab_replace_v1, r, geometry}),
-    do: replacement(state, r.instance_id, geometry)
+  defp seeds(state, {:prefab_intent, actor, :voxel_prefab_replace_v1, r, geometry}),
+    do: with_footing(replacement(state, r.instance_id, geometry), geometry, actor)
 
   defp seeds(
          state,
@@ -315,6 +320,9 @@ defmodule VoxelRegion.World.Closure do
   defp seeds(_state, {:parcel_export, box}), do: box_macros(box)
 
   defp seeds(_state, {:parcel_install, _key, %{box: {lo, hi}}, delta, _definitions}),
+    do: box_macros({shift(lo, delta), shift(hi, delta)})
+
+  defp seeds(_state, {:parcel_install, _key, %{box: {lo, hi}}, delta, _definitions, _opts}),
     do: box_macros({shift(lo, delta), shift(hi, delta)})
 
   defp seeds(state, {:beacon_install, _key, %{core: core}}), do: micro(state, [core])
@@ -417,6 +425,13 @@ defmodule VoxelRegion.World.Closure do
   end
 
   defp shift({x, y, z}, {dx, dy, dz}), do: {x + dx, y + dy, z + dz}
+
+  # 固定热术的建构废热与普通施法一样落在角色脚下。
+  defp with_footing({keys, ids}, %{definition: %{mechanism: %{mounts: [%{program: {:thermal, _}}]}}},
+         %{feet: feet}),
+    do: {Edits.edit_keys([meters(feet)]) ++ keys, ids}
+
+  defp with_footing(seeds, _geometry, _actor), do: seeds
 
   defp definition(_state, geometry, anchor, orientation) do
     case Prefabs.definition_cells(geometry, anchor, orientation) do

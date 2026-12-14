@@ -1,6 +1,7 @@
 defmodule VoxelRegion.Prefab do
-  @moduledoc "全局系统功能：VXPD v1–v5 发布 DAG；micro、宏格和初始附件共用 preorder occurrence，实际状态归 World。"
+  @moduledoc "全局系统功能：VXPD v1–v8 发布 DAG；micro、宏格和初始附件共用 preorder occurrence，实际状态归 World。"
   alias MmoContracts.VoxelMaterialCatalog
+  alias VoxelRegion.Prefab.MechanismCodec
   @runtime_limits [macro_cells: {1_048_576,:macro_cell_limit},micro_cells: {32768,:micro_cell_limit},
     nodes: {128,:node_limit},depth: {8,:depth_limit},attachment_slots: {8192,:attachment_slot_limit}]
   @runtime_bytes 24 + 14*(elem(@runtime_limits[:macro_cells],0)+elem(@runtime_limits[:micro_cells],0)) +
@@ -46,7 +47,7 @@ defmodule VoxelRegion.Prefab do
     end)
   end
 
-  @doc "草稿排序后按内容寻址；无绑定输出原VXPD v3，显式呈现绑定输出v4，不重排已发布字节。"
+  @doc "草稿排序后按内容寻址。普通定义无绑定 v3、有绑定 v4，机构定义格心 v5、选面 v6、术式面灯 v7、固定热板 v8。"
   def encode(definition) do
     cells=Enum.sort(definition.cells)
     macros=Enum.sort(Map.get(definition,:macro_cells,[]))
@@ -54,10 +55,10 @@ defmodule VoxelRegion.Prefab do
     attachments=Enum.sort_by(Map.get(definition,:attachments,[]),& &1.slot)
     bindings=Enum.sort(Map.get(definition,:presentation_bindings,%{}))
     mechanism=Map.get(definition,:mechanism)
-    version=cond do
-      mechanism != nil -> 5
-      bindings==[] -> 3
-      true -> 4
+    {version,tail}=cond do
+      mechanism != nil -> MechanismCodec.encode(mechanism,cells,macros)
+      bindings==[] -> {3,[]}
+      true -> {4,[]}
     end
     IO.iodata_to_binary([<<"VXPD",version::32-little,length(cells)::32-little>>,encode_cells(cells),
       <<length(children)::32-little>>,
@@ -68,21 +69,21 @@ defmodule VoxelRegion.Prefab do
         do: <<slot::32-little,kind,axis,x::signed-little-32,y::signed-little-32,z::signed-little-32,size,m::16-little>>),
       <<length(macros)::32-little>>,encode_cells(macros),
       if(version>=4,do: [<<length(bindings)::32-little>>,for({m,p}<-bindings,do: <<m::16-little,p::16-little>>)],else: []),
-      if(version==5,do: VoxelRegion.Prefab.MechanismCodec.encode(mechanism,cells,macros),else: [])])
+      tail])
   end
 
   defp encode_cells(cells),do: for({{x,y,z},m} <- cells,do: <<x::signed-little-32,y::signed-little-32,z::signed-little-32,m::16-little>>)
 
   def decode(bytes),do: decode_definition(bytes,false)
-  defp decode_definition(<<"VXPD",5::32-little,n::32-little,cells::binary-size(n*14),0::32,0::32,
+  defp decode_definition(<<"VXPD",mechanism_version::32-little,n::32-little,cells::binary-size(n*14),0::32,0::32,
       m::32-little,macros::binary-size(m*14),b::32-little,bindings::binary-size(b*4),tail::binary>>,bounded)
-      when n+m in 1..128 and b<=m do
+      when mechanism_version in 5..8 and n+m in 1..128 and b<=m do
     version=if b==0,do: 3,else: 4
     suffix=if b==0,do: <<>>,else: <<b::32-little,bindings::binary>>
     base=<<"VXPD",version::32-little,n::32-little,cells::binary,0::64,m::32-little,macros::binary,suffix::binary>>
     with {:ok,d} <- decode_definition(base,bounded),
          %{macro_micro: []} <- overlaps(d.cells,d.macro_cells),
-         {:ok,meta} <- VoxelRegion.Prefab.MechanismCodec.decode(tail,d.cells,d.macro_cells) do
+         {:ok,meta} <- MechanismCodec.decode(mechanism_version,tail,d.cells,d.macro_cells) do
       {:ok,Map.put(d,:mechanism,meta)}
     else
       _ -> {:error,:invalid_definition}

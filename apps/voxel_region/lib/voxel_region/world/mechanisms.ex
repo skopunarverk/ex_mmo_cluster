@@ -18,7 +18,7 @@ defmodule VoxelRegion.World.Mechanisms do
   }
 
   alias VoxelRegion.Magic.{CouplingProgram, Structure}
-  alias VoxelRegion.World.{BodyAdmission, Canonical, Clock, Prefabs, Tools}
+  alias VoxelRegion.World.{BodyAdmission, Canonical, Casting, Clock, Prefabs, Structures, Tools}
   alias MmoContracts.Voxel.MechanismSnapshot
   import VoxelRegion.MechanismVector
   @ms 50
@@ -27,10 +27,15 @@ defmodule VoxelRegion.World.Mechanisms do
   @micro VoxelRegion.Spatial.micro_resolution()
 
   @doc "发布时按本世界物性检查分件质量、建场及自动解的稳定性。"
+  def validate(state, %{definition: %{mechanism: %{mounts: [%{program: {:thermal, _}}] = mounts}}}) do
+    with {:ok, _} <- MechanismPower.bind_sources(mounts, state.magic), do: :ok
+  end
+
   def validate(state, %{definition: %{mechanism: %{parts: specs, mounts: mounts}}} = geometry) do
     catalog = CouplingProgram.catalog()
 
-    with {:ok, parts} <- PrefabMechanism.build(geometry, state.properties, specs),
+    with {:ok, mounts} <- MechanismPower.bind_sources(mounts, state.magic),
+         {:ok, parts} <- PrefabMechanism.build(geometry, state.properties, specs),
          {:ok, _} <- check_design(parts, mounts, catalog),
          do: :ok
   end
@@ -50,25 +55,44 @@ defmodule VoxelRegion.World.Mechanisms do
       CoupledMechanism.start(parts, mounts, [], catalog, trunc(catalog.caster.capacity_j * 1000))
 
   @doc "准备支撑柱涉及的完整 L0 页，不改变权限、付款和变更足迹。"
+  def preparation(%{definition: %{mechanism: %{mounts: [%{program: {:thermal, _}}]}}}, cells),
+    do: cells
+
   def preparation(%{definition: %{mechanism: %{}}}, cells) do
     Enum.uniq(cells ++ Enum.map(cells, fn {x, y, z} -> {x, y - @depth, z} end))
   end
 
   def preparation(_, cells), do: cells
 
-  @doc "先检查活动格净空和角色，再只将固定几何交给普通体素提交。"
+  @doc "活动格单独检查净空。全固定热板随格提交，热术待实际宿主身份和扣料就绪后结算。"
+  def stage(
+        state,
+        %{definition: %{mechanism: %{mounts: [%{program: {:thermal, _}}] = mounts}}} = geometry,
+        anchor,
+        o,
+        actor,
+        settlement
+      ) do
+    with {:ok, [mount]} <- MechanismPower.bind_sources(mounts, state.magic),
+         true <- is_map(actor) or {:error, :caster_required} do
+      {:ok, state, geometry, Map.put(settlement, :heat_mount, {mount, anchor, o, actor})}
+    end
+  end
+
   def stage(
         state,
         %{definition: %{mechanism: %{parts: specs, mounts: mounts}}} = geometry,
         anchor,
         o,
-        actor
+        actor,
+        settlement
       ) do
     [node] = geometry.nodes
     id = {state.seq + 1, 0}
     catalog = CouplingProgram.catalog()
 
     with true <- Enum.any?(specs, &(&1.role == :fixed)),
+         {:ok, mounts} <- MechanismPower.bind_sources(mounts, state.magic),
          {:ok, parts} <- PrefabMechanism.build(geometry, state.properties, specs),
          rotated = rotate(parts, o),
          {:ok, sim} <- start(rotated, mounts, catalog),
@@ -133,14 +157,67 @@ defmodule VoxelRegion.World.Mechanisms do
         error: nil
       }
 
-      {:ok, put_in(state.mechanisms[id], live), %{geometry | nodes: [static]}}
+      {:ok, put_in(state.mechanisms[id], live), %{geometry | nodes: [static]}, settlement}
     else
       false -> {:error, :missing_fixed_owner}
       error -> error
     end
   end
 
-  def stage(state, g, _, _, _), do: {:ok, state, g}
+  def stage(state, g, _, _, _, settlement), do: {:ok, state, g, settlement}
+
+  @doc "由已放置的格心与外法线求贴面球心，结算及出生记录并入本次预制件事务。"
+  def install_heat(state, txn, nil), do: {:ok, state, txn}
+
+  def install_heat(state, txn, {mount, anchor, o, actor}) do
+    {kind, cell} = mount.cell
+    side = if kind == :micro, do: 1 / @micro, else: 1.0
+    local = scale(add(cell, {0.5, 0.5, 0.5}), side)
+    center = Prefab.point(local, scale(anchor, 1 / @micro), o)
+    step = if rem(mount.face, 2) == 0, do: 1, else: -1
+    normal = Prefab.point(put_elem({0, 0, 0}, div(mount.face - 1, 2), step), zero(), o)
+    point = add(center, scale(normal, side / 2))
+    micro = center |> scale(@micro) |> Tuple.to_list() |> Enum.map(&floor/1) |> List.to_tuple()
+    id = {state.seq, 0}
+
+    with {%{owner: ^id} = target, state} <- Canonical.target_at(micro, state),
+         true <- Canonical.heat_node?(state, target),
+         launch = Structures.mounted_launch(mount.source.group, target, point, normal),
+         {:ok, state, record} <-
+           Casting.install_thermal(state, id, actor, mount.source.program, launch) do
+      txn =
+        txn
+        |> Map.put(:thermal, state.thermal)
+        |> Map.put(:caster_energy, %{actor.cid => state.caster_energy[actor.cid]})
+        |> Map.update(:structures, %{id => record}, &Map.put(&1, id, record))
+
+      {:ok, state, txn}
+    else
+      {:error, reason} -> {:error, reason}
+      _ -> {:error, :invalid_thermal_host}
+    end
+  end
+
+  @doc "放置提交成功后才向施法者同步实扣余额。"
+  def heat_committed(_before, _state, nil), do: :ok
+
+  def heat_committed(before, state, {_, _, _, actor}) do
+    cid = actor.cid
+    balance = Casting.balance_mj(state, cid)
+    spent = Casting.balance_mj(before, cid) - balance
+    created = Structures.stored_mj(Map.take(Structures.all(state), [{state.seq, 0}]))
+
+    Logger.info(
+      "voxel_prefab_thermal seq=#{state.seq} cid=#{cid} spent_mj=#{spent} balance_mj=#{balance} created_mj=#{created}"
+    )
+
+    status = Casting.caster_status(state, cid)
+
+    Casting.publish_caster_state({actor.gate, actor.identity}, 0, %{
+      status
+      | spent_j: spent / 1000
+    })
+  end
 
   defp rotate(parts, 0), do: parts
 

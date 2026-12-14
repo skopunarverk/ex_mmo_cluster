@@ -2942,9 +2942,14 @@ defmodule VoxelRegion.World do
 
         cond do
           request.action == 0 ->
-            {:reply,
-             {:ok, Observation.public_property(%{target | request_id: request.request_id})},
-             state}
+            reply = Observation.public_property(%{target | request_id: request.request_id})
+
+            {reply, state} =
+              if Map.get(request, :reaction_preview, false),
+                do: VoxelRegion.World.ReactionSupply.preview(state, reply),
+                else: {reply, state}
+
+            {:reply, {:ok, reply}, state}
 
           Phase.liquid?(target.material) and tool["action"] not in ["phase.cool", "phase.heat"] ->
             {:reply, {:error, :use_liquid_tool}, before}

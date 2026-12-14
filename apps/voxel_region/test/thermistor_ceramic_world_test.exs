@@ -238,7 +238,7 @@ defmodule VoxelRegion.ThermistorCeramicWorldTest do
     assert observe(w).liquid_units == %{}
   end
 
-  test "没挨着煤的大理石堆越过 1373.15 K 仍是大理石（还原剂必须面接触）", c do
+  test "没有还原剂供给的大理石堆越过 1373.15 K 仍是大理石", c do
     c = start(c)
     assert {:ok, _} = pour(c, {2, 0, 2})
     settle(c.w)

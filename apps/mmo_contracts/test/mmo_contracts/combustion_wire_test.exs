@@ -27,6 +27,62 @@ defmodule MmoContracts.CombustionWireTest do
     IO.iodata_to_binary(packet)
   end
 
+  test "供料预览只接受有请求号的普通格与预制件射线查询，旧查询不带预览" do
+    query = fn id, action, granularity, beacon ->
+      <<0x7D, id::64, 2::32, 3::64, action, 0.0::float-64, 1.0::float-64, 0.0::float-64,
+        -8::signed-64, 16::64, 24::64, 23::64, 19::64, 7::32, 11::16, 1::16, granularity,
+        byte_size(beacon), beacon::binary>>
+    end
+
+    for g <- [0, 2] do
+      old = query.(1, 0, g, "")
+      assert byte_size(old) == 96
+      assert {:ok, {:voxel_tool_intent, plain}} = Voxel.Codec.decode(old)
+      refute Map.has_key?(plain, :reaction_preview)
+      assert {:ok, {:voxel_tool_intent, preview}} = Voxel.Codec.decode(old <> <<1>>)
+      assert preview == Map.put(plain, :reaction_preview, true)
+    end
+
+    for invalid <- [
+          query.(0, 0, 0, "") <> <<1>>,
+          query.(1, 1, 0, "") <> <<1>>,
+          query.(1, 0, 1, "") <> <<1>>,
+          query.(1, 0, 3, "") <> <<1>>,
+          query.(1, 0, 0, "a") <> <<1>>,
+          query.(1, 0, 0, "") <> <<0>>,
+          query.(1, 0, 0, "") <> <<1, 1>>
+        ] do
+      assert {:error, :invalid_message} = Voxel.Codec.decode(invalid)
+    end
+  end
+
+  test "预览仅追加到单播属性末尾，方向固定五字节，不能混入复制或不合法的路径" do
+    row = %{state() | request_id: 1}
+    <<base::binary-size(120), 0, 307.0::float-64>> = bytes(row)
+    preview = %{status: 2, temperature_kelvin: 400.0, extra_bp: 500, steps: [1, 3]}
+
+    assert bytes(Map.put(row, :reaction_preview, preview)) ==
+             <<base::binary, 32, 307.0::float-64, 2, 400.0::float-64, 500::16, 2, 1, 3, 0, 0, 0>>
+
+    cold = %{preview | status: 3, extra_bp: 0, steps: [6, 5, 2, 1, 4]}
+    leaf = %{row | granularity: 2} |> Map.delete(:temperature_kelvin)
+
+    assert <<_::binary-size(120), 32, 3, 400.0::float-64, 0::16, 5, 6, 5, 2, 1, 4>> =
+             bytes(Map.put(leaf, :reaction_preview, cold))
+
+    for invalid <- [
+          Map.put(state(), :reaction_preview, preview),
+          Map.put(%{row | granularity: 1}, :reaction_preview, preview),
+          Map.put(%{row | flags: 1}, :reaction_preview, preview),
+          Map.put(row, :reaction_preview, %{preview | status: 0}),
+          Map.put(row, :reaction_preview, %{preview | extra_bp: 2001}),
+          Map.put(row, :reaction_preview, %{preview | steps: []}),
+          Map.put(row, :reaction_preview, %{preview | steps: [1, 7]})
+        ] do
+      assert {:error, :invalid_message} = Voxel.Codec.encode({:voxel_property_state, invalid})
+    end
+  end
+
   test "B7 Hello16 接纳，旧 Hello 在线边界拒绝" do
     assert Session.Codec.protocol_version() == 65
     hello = %Session.Hello{protocol_version: 65, kernel_id: <<1::256>>, profile_id: <<2::256>>}

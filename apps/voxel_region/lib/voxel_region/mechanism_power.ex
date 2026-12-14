@@ -8,6 +8,31 @@ defmodule VoxelRegion.MechanismPower do
   import VoxelRegion.MechanismVector
   @ms Structure.tick_ms()
 
+  @doc "发布、放置时把已解码的术式绑定到同摘要的 World 生产目录。"
+  def bind_sources(specs, magic) do
+    bound =
+      Enum.map(specs, fn
+        %{source: source} = spec ->
+          case magic do
+            nil ->
+              throw(:magic_unavailable)
+
+            %{digest: digest} when digest == source.digest ->
+              %{spec | source: Map.put(source, :catalog, magic)}
+
+            _ ->
+              throw(:stale_magic_catalog)
+          end
+
+        spec ->
+          spec
+      end)
+
+    {:ok, bound}
+  catch
+    reason -> {:error, reason}
+  end
+
   @doc "按请求顺序编译实体挂点。每格允许一个机械驱动和一个独立发光驱动。"
   def prepare(parts, specs, catalog, bank) do
     cond do
@@ -40,12 +65,13 @@ defmodule VoxelRegion.MechanismPower do
           with %{body: body} <- parts[spec.part],
                %{size_m: s, position_m: p} when s > 0 <-
                  Enum.find(body.cells, &(&1.key == spec.cell)),
-               {:ok, spell} <- program(catalog, spec.program, {1, i}) do
+               {:ok, spell} <- program(catalog, spec, {1, i}) do
             mount = %{
               id: spec.id,
               cell: spec.cell,
               part: spec.part,
               offset: sub(p, body.center_m),
+              catalog: if(spec[:source], do: spec.source.catalog, else: catalog),
               spell: spell,
               drive: nil,
               reserve_j: 0.0,
@@ -69,11 +95,17 @@ defmodule VoxelRegion.MechanismPower do
     end
   end
 
-  defp program(c, {:coupling, opts}, id) do
+  defp program(_, %{source: %{catalog: _, group: group, quote: quote}}, id) do
+    {:ok, %{unit: nil, drive: Structure.new(id, group, quote, 0), quote: quote}}
+  end
+
+  defp program(_, %{source: _}, _), do: {:error, :unbound_magic_catalog}
+
+  defp program(c, %{program: {:coupling, opts}}, id) do
     CouplingProgram.mechanical(c, opts, id)
   end
 
-  defp program(c, {:glow, w, j}, id), do: CouplingProgram.glow(c, w, j, id)
+  defp program(c, %{program: {:glow, w, j}}, id), do: CouplingProgram.glow(c, w, j, id)
 
   @doc "机械场的世界采样。包括同体势能，内力由 MassCoupling 抵消。"
   def sample(m, motion, elements) do
@@ -201,11 +233,12 @@ defmodule VoxelRegion.MechanismPower do
 
           {drive, out} =
             if m.id in isolate do
-              Structure.dissipate(m.drive, s.catalog)
+              Structure.dissipate(m.drive, m.catalog)
             else
-              FieldEnergy.step(m.drive, s.catalog, if(m.id in broken, do: 0, else: watts), 293.15)
+              FieldEnergy.step(m.drive, m.catalog, if(m.id in broken, do: 0, else: watts), 293.15)
             end
 
+          drive = respond(drive, out.triggered, m.catalog)
           l = out.ledger
           feed = l.in.feed_mj
           light = l.out.light_mj
@@ -230,6 +263,15 @@ defmodule VoxelRegion.MechanismPower do
       end)
 
     %{s | mounts: mounts, power: power}
+  end
+
+  # 目前唯一开放的响应把调整耗散从 E_op 转入待泄漏，驱动内的总储能不变。
+  # 本拍光功已结算，调节后的功率从下一热拍开始支付。
+  defp respond(drive, [], _), do: drive
+
+  defp respond(drive, [%{responses: [%{id: "resp.adjust"} = glyph]}], catalog) do
+    {adjusted, _} = Structure.respond(drive, glyph, catalog)
+    adjusted
   end
 
   @doc "分别核对总线及驱动整毫焦收支，防止不同账本误差相抵。"

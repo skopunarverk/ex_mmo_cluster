@@ -500,6 +500,36 @@ defmodule VoxelRegion.World.Structures do
     %{target: target, key: VoxelRegion.ThermalGeometry.key(node), cell: Damage.macro(target)}
   end
 
+  @doc "固定面术式直接落地，球心沿世界法线偏移半径。接触身份随结构存档。"
+  def mounted_launch(group, target, point, normal) do
+    {radius, _, _} = half(shape_params(group))
+    p = VoxelRegion.MechanismVector.add(point, VoxelRegion.MechanismVector.scale(normal, radius))
+    launch = launch({:free, p}, p, {0.0, 0.0, 0.0}, false)
+    %{launch | contact: Map.put(contact(target), :mounted, true)}
+  end
+
+  @doc "仅检查本次换格覆盖的挂点。宿主消失就随同一笔事务散解，余能进环境，停止复制。"
+  def detach_mounts(state, cells, metadata) do
+    lost =
+      for {id, %{body: %{contact: %{mounted: true, target: host, cell: cell}}} = entry} <- all(state),
+          MapSet.member?(cells, cell),
+          {current, _} = target_at(host.micro, state),
+          is_nil(current) or not same_target?(current, host),
+          do: {id, entry}
+
+    Enum.reduce(lost, {state, metadata}, fn {id, entry}, {s, meta} ->
+      {ended, out} = Structure.dissipate(entry.structure, s.magic)
+      {s, deposit} = execute(s, %{deposit: nil}, out.requests)
+      s = account(s, [out.ledger], deposit)
+      thermal = Map.update!(s.thermal, :structures, &Map.delete(&1, id))
+      thermal = if thermal.structures == %{}, do: Map.delete(thermal, :structure_releases), else: thermal
+      {:terminated, type} = ended.status
+      record = record(entry.body, entry.wire, Codec.structure_end_live(type))
+      meta = Map.update(meta, :structures, %{id => record}, &Map.put(&1, id, record))
+      {%{s | thermal: thermal}, Map.put(meta, :thermal, thermal)}
+    end)
+  end
+
   @doc "手边点到眼睛的距离（m），与 `World.Casting` 的形成位置同一常数。"
   def hand_reach, do: 0.5
 
@@ -1506,6 +1536,11 @@ defmodule VoxelRegion.World.Structures do
 
   # 休眠判定用的接触节点温度：物理体候选宏格里与其包围盒接触、且是未细分热节点的实占用格（与热内核接触边同一候选集；
   # 细分格不计，近似）。温度取属性记录（提交末已写回原生热域）。
+  defp contact_temperatures(state, %{contact: %{mounted: true, target: target}}) do
+    node = if target.granularity == 2, do: %{target | granularity: 1}, else: target
+    [temperature(state, node)]
+  end
+
   defp contact_temperatures(state, body) do
     for {x, y, z} <- Semblance.span(body),
         Semblance.contact(body, {{x * 1.0, y * 1.0, z * 1.0}, {x + 1.0, y + 1.0, z + 1.0}}) != nil,
