@@ -8,16 +8,218 @@ defmodule DataService.Orgs do
   """
 
   import Ecto.Query, only: [from: 2]
+  require Logger
 
   alias DataService.Repo
-  alias DataService.Schema.{Character, Org, OrgStanding}
+  alias DataService.Schema.{Character, Org, OrgMembership, OrgRole, OrgStanding}
+  alias MmoContracts.OrgPermissions
 
   @doc "按名字取或建国家。"
   def ensure_nation(name), do: ensure(%{kind: "nation", name: name})
 
-  @doc "按名字取或建公会；`nation_id` 为 nil 表示不属于任何国家。"
-  def ensure_guild(name, nation_id),
-    do: ensure(%{kind: "guild", name: name, nation_id: nation_id})
+  @doc "按名字取或建公会；`nation_id` 为 nil 表示不属于任何国家。自动幂等初始化 4 个预设职位。"
+  def ensure_guild(name, nation_id) do
+    with {:ok, org} <- ensure(%{kind: "guild", name: name, nation_id: nation_id}),
+         :ok <- ensure_default_roles(org.id) do
+      {:ok, org}
+    end
+  end
+
+  @doc "为指定公会幂等补齐 4 个预设职位（`leader` / `officer` / `builder` / `member`）。"
+  @spec ensure_default_roles(pos_integer()) :: :ok | {:error, term()}
+  def ensure_default_roles(org_id) when is_integer(org_id) and org_id > 0 do
+    existing =
+      Repo.all(
+        from(r in OrgRole,
+          where: r.org_id == ^org_id and not is_nil(r.system_key),
+          select: r.system_key
+        )
+      )
+      |> MapSet.new()
+
+    Repo.transaction(fn ->
+      for preset <- OrgPermissions.preset_roles(), not MapSet.member?(existing, preset.system_key) do
+        %OrgRole{}
+        |> OrgRole.changeset(%{
+          org_id: org_id,
+          name: preset.name,
+          system_key: preset.system_key,
+          priority: preset.priority,
+          is_default: preset.is_default,
+          permissions: preset.permissions
+        })
+        |> Repo.insert!(on_conflict: :nothing)
+      end
+
+      :ok
+    end)
+    |> case do
+      {:ok, :ok} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc "按优先级升序列出公会全部职位（包含规范化后的原子权限列表）。"
+  @spec list_roles(pos_integer()) :: [map()]
+  def list_roles(org_id) when is_integer(org_id) and org_id > 0 do
+    Repo.all(from(r in OrgRole, where: r.org_id == ^org_id, order_by: [asc: r.priority, asc: r.id]))
+    |> Enum.map(&role_summary/1)
+  end
+
+  @doc "在公会内新建自定义职位；`permissions` 按 `MmoContracts.OrgPermissions` 校验。"
+  @spec create_role(pos_integer(), String.t(), [OrgPermissions.permission() | String.t()], keyword()) ::
+          {:ok, map()} | {:error, term()}
+  def create_role(org_id, name, permissions, opts \\ [])
+      when is_integer(org_id) and org_id > 0 and is_binary(name) and is_list(permissions) do
+    with %Org{kind: "guild"} <- Repo.get(Org, org_id) || {:error, :guild_not_found},
+         {:ok, normalized} <- OrgPermissions.normalize(permissions) do
+      attrs = %{
+        org_id: org_id,
+        name: name,
+        priority: Keyword.get(opts, :priority, 50),
+        is_default: Keyword.get(opts, :is_default, false),
+        permissions: normalized
+      }
+
+      case %OrgRole{} |> OrgRole.changeset(attrs) |> Repo.insert() do
+        {:ok, role} -> {:ok, role_summary(role)}
+        {:error, changeset} -> {:error, changeset}
+      end
+    end
+  end
+
+  @doc "更新指定职位的原子权限集合；`leader` 系统职位不允许剥夺权限。"
+  @spec update_role_permissions(pos_integer(), [OrgPermissions.permission() | String.t()]) ::
+          {:ok, map()} | {:error, term()}
+  def update_role_permissions(role_id, permissions)
+      when is_integer(role_id) and role_id > 0 and is_list(permissions) do
+    with %OrgRole{} = role <- Repo.get(OrgRole, role_id) || {:error, :role_not_found},
+         :ok <- if(role.system_key == "leader", do: {:error, :leader_role_immutable}, else: :ok),
+         {:ok, normalized} <- OrgPermissions.normalize(permissions),
+         {:ok, updated} <-
+           role |> OrgRole.changeset(%{permissions: normalized}) |> Repo.update() do
+      summary = role_summary(updated)
+
+      Logger.info(
+        "org_role_permissions_updated org_id=#{updated.org_id} role_id=#{updated.id} name=#{updated.name} perms=#{inspect(summary.permissions)}"
+      )
+
+      {:ok, summary}
+    end
+  end
+
+  @doc "授予公会成员新职位（支持按 `role_id`、职位 `system_key` 或职位 `name` 指定）。"
+  @spec assign_role(pos_integer(), pos_integer(), pos_integer() | String.t()) ::
+          {:ok, map()} | {:error, term()}
+  def assign_role(org_id, cid, role_ref)
+      when is_integer(org_id) and org_id > 0 and is_integer(cid) and cid > 0 do
+    with %Character{guild_id: ^org_id} <- Repo.get(Character, cid) || {:error, :not_guild_member},
+         :ok <- ensure_default_roles(org_id),
+         {:ok, %OrgRole{} = role} <- resolve_role(org_id, role_ref),
+         {:ok, _membership} <- upsert_membership(cid, org_id, role.id) do
+      summary = role_summary(role)
+
+      Logger.info(
+        "org_membership_changed cid=#{cid} org_id=#{org_id} kind=guild action=role_change role=#{role.name} perms=#{inspect(summary.permissions)}"
+      )
+
+      {:ok, %{cid: cid, org_id: org_id, role: summary, permissions: summary.permissions}}
+    end
+  end
+
+  @doc "查询角色在指定公会当前持有的原子权限列表；非该公会成员返回 `[]`。"
+  @spec member_permissions(pos_integer(), pos_integer() | nil) :: [OrgPermissions.permission()]
+  def member_permissions(cid, org_id)
+      when is_integer(cid) and cid > 0 and is_integer(org_id) and org_id > 0 do
+    case Repo.one(
+           from(m in OrgMembership,
+             join: r in OrgRole,
+             on: r.id == m.role_id,
+             where: m.character_id == ^cid and m.org_id == ^org_id,
+             select: r.permissions
+           )
+         ) do
+      nil -> []
+      perms -> decode_permissions(perms)
+    end
+  end
+
+  def member_permissions(_cid, _org_id), do: []
+
+  @doc "查询持有指定职位的全部成员角色 ID（供在线权限热同步定位受影响会话）。"
+  @spec role_member_cids(pos_integer()) :: [pos_integer()]
+  def role_member_cids(role_id) when is_integer(role_id) and role_id > 0 do
+    Repo.all(from(m in OrgMembership, where: m.role_id == ^role_id, select: m.character_id))
+  end
+
+  @doc "查询组织全部在线/离线成员角色 ID（按 `characters.guild_id` 或 `nation_id`）。"
+  @spec member_cids(pos_integer()) :: [pos_integer()]
+  def member_cids(org_id) when is_integer(org_id) and org_id > 0 do
+    Repo.all(
+      from(c in Character,
+        where: c.guild_id == ^org_id or c.nation_id == ^org_id,
+        select: c.id
+      )
+    )
+  end
+
+  @doc "CLI / RPC 只读诊断入口：返回角色政治主链、公会职位与原子权限。"
+  @spec inspect_member(pos_integer()) :: map() | nil
+  def inspect_member(cid) when is_integer(cid) and cid > 0 do
+    case Repo.get(Character, cid) do
+      nil ->
+        nil
+
+      %Character{} = character ->
+        prof = profile(character)
+
+        role =
+          if is_integer(character.guild_id) do
+            Repo.one(
+              from(m in OrgMembership,
+                join: r in OrgRole,
+                on: r.id == m.role_id,
+                where: m.character_id == ^cid and m.org_id == ^character.guild_id,
+                select: r
+              )
+            )
+            |> case do
+              nil -> nil
+              %OrgRole{} = r -> role_summary(r)
+            end
+          else
+            nil
+          end
+
+        %{
+          cid: cid,
+          name: character.name,
+          guild: prof.guild,
+          nation: prof.nation,
+          role: role,
+          permissions: prof.guild_permissions
+        }
+    end
+  end
+
+  @doc "按唯一名字只读查询组织；不存在返回 `nil`。"
+  @spec get_by_name(String.t()) :: Org.t() | nil
+  def get_by_name(name) when is_binary(name), do: Repo.get_by(Org, name: name)
+
+  @doc "按唯一名字查找组织 ID；供创世配置、市场枢纽与浮空岛领地解耦硬编码 `org_id`。"
+  @spec find_id_by_name(String.t()) :: {:ok, pos_integer()} | :error
+  def find_id_by_name(name) when is_binary(name) do
+    case Repo.one(from(o in Org, where: o.name == ^name, select: o.id)) do
+      id when is_integer(id) and id > 0 -> {:ok, id}
+      _ -> :error
+    end
+  end
+
+  @doc "列出当前全部已注册组织（按 id 升序，供创世审计与 CLI 诊断使用）。"
+  @spec list_all() :: [Org.t()]
+  def list_all do
+    Repo.all(from(o in Org, order_by: [asc: o.id]))
+  end
 
   defp ensure(attrs) do
     case Repo.get_by(Org, name: attrs.name) do
@@ -43,30 +245,75 @@ defmodule DataService.Orgs do
   end
 
   @doc """
-  把角色放进组织。加入公会时国家随公会（无国家的公会则清空国家）；直接入籍国家时，
-  若原公会不属于该国则离开公会。主链每层最多一个（Factions §2.1）。
+  把角色放进组织。加入公会时国家随公会（无国家的公会则清空国家），并在同一事务内写入 `org_memberships`
+  （默认分配公会默认职位 `member`，可通过 `role: role_id | system_key | name` 指定）；直接入籍国家时，
+  若原公会不属于该国则离开公会并清除旧职位记录。主链每层最多一个（Factions §2.1）。
   """
-  def join(cid, org_id) do
+  def join(cid, org_id, opts \\ []) do
     org = Repo.get!(Org, org_id)
     character = Repo.get!(Character, cid)
 
-    chain =
+    Repo.transaction(fn ->
       case org.kind do
         "guild" ->
-          %{guild_id: org.id, nation_id: org.nation_id}
+          :ok = ensure_default_roles(org.id)
+          role_ref = Keyword.get(opts, :role, :default)
+
+          {:ok, role} =
+            case resolve_role(org.id, role_ref) do
+              {:ok, r} -> {:ok, r}
+              {:error, reason} -> Repo.rollback(reason)
+            end
+
+          {:ok, updated} =
+            character
+            |> Ecto.Changeset.change(%{guild_id: org.id, nation_id: org.nation_id})
+            |> Repo.update()
+
+          {:ok, _} = upsert_membership(cid, org.id, role.id)
+
+          Logger.info(
+            "org_membership_changed cid=#{cid} org_id=#{org.id} kind=guild action=join role=#{role.name} perms=#{inspect(decode_permissions(role.permissions))}"
+          )
+
+          updated
 
         "nation" ->
           guild = character.guild_id && Repo.get!(Org, character.guild_id)
           keep = guild != nil and guild.nation_id == org.id
-          %{guild_id: if(keep, do: guild.id), nation_id: org.id}
-      end
 
-    character |> Ecto.Changeset.change(chain) |> Repo.update()
+          unless keep do
+            Repo.delete_all(from(m in OrgMembership, where: m.character_id == ^cid))
+          end
+
+          {:ok, updated} =
+            character
+            |> Ecto.Changeset.change(%{guild_id: if(keep, do: guild.id), nation_id: org.id})
+            |> Repo.update()
+
+          Logger.info(
+            "org_membership_changed cid=#{cid} org_id=#{org.id} kind=nation action=join kept_guild=#{keep}"
+          )
+
+          updated
+      end
+    end)
   end
 
-  @doc "离开公会；国籍保留。"
+  @doc "离开公会（同步清除 `org_memberships`）；国籍保留。"
   def leave_guild(cid) do
-    Repo.get!(Character, cid) |> Ecto.Changeset.change(guild_id: nil) |> Repo.update()
+    Repo.transaction(fn ->
+      character = Repo.get!(Character, cid)
+      prev_guild = character.guild_id
+      Repo.delete_all(from(m in OrgMembership, where: m.character_id == ^cid))
+      {:ok, updated} = character |> Ecto.Changeset.change(guild_id: nil) |> Repo.update()
+
+      Logger.info(
+        "org_membership_changed cid=#{cid} org_id=#{inspect(prev_guild)} kind=guild action=leave"
+      )
+
+      updated
+    end)
   end
 
   @doc "设置组织交易税率（0..2000 bps）；成员成交净收入按该比例划入 `{:org, org_id}` 金库。"
@@ -208,16 +455,18 @@ defmodule DataService.Orgs do
     end
   end
 
-  @doc "`MmoContracts.Relation` 档案：名字、主链与主链上组织对外的立场。"
+  @doc "`MmoContracts.Relation` 档案：名字、主链、主链上组织对外的立场与当前公会职位原子权限。"
   def profile(%Character{} = character) do
     ids = Enum.reject([character.guild_id, character.nation_id], &is_nil/1)
     orgs = Repo.all(from(o in Org, where: o.id in ^ids)) |> Map.new(&{&1.id, &1})
     standings = Repo.all(from(s in OrgStanding, where: s.from_org_id in ^ids))
+    guild_permissions = member_permissions(character.id, character.guild_id)
 
     %{
       name: character.name,
       guild: org_ref(orgs[character.guild_id]),
       nation: org_ref(orgs[character.nation_id]),
+      guild_permissions: guild_permissions,
       standings:
         for s <- standings do
           %{
@@ -231,6 +480,85 @@ defmodule DataService.Orgs do
     }
   end
 
+  @doc "按角色 ID 重新加载最新阵营与权限档案（供在线权限热同步调用）；角色不存在返回 nil。"
+  @spec profile_by_cid(pos_integer()) :: map() | nil
+  def profile_by_cid(cid) when is_integer(cid) and cid > 0 do
+    case Repo.get(Character, cid) do
+      nil -> nil
+      %Character{} = character -> profile(character)
+    end
+  end
+
   defp org_ref(nil), do: nil
   defp org_ref(%Org{id: id, name: name}), do: %{id: id, name: name}
+
+  defp resolve_role(org_id, :default) do
+    case Repo.one(
+           from(r in OrgRole,
+             where: r.org_id == ^org_id and r.is_default == true,
+             order_by: [asc: r.priority, asc: r.id],
+             limit: 1
+           )
+         ) ||
+           Repo.one(
+             from(r in OrgRole,
+               where: r.org_id == ^org_id and r.system_key == "member",
+               limit: 1
+             )
+           ) do
+      %OrgRole{} = role -> {:ok, role}
+      nil -> {:error, :default_role_not_found}
+    end
+  end
+
+  defp resolve_role(org_id, role_id) when is_integer(role_id) do
+    case Repo.get_by(OrgRole, id: role_id, org_id: org_id) do
+      %OrgRole{} = role -> {:ok, role}
+      nil -> {:error, :role_not_found}
+    end
+  end
+
+  defp resolve_role(org_id, ref) when is_binary(ref) do
+    case Repo.one(
+           from(r in OrgRole,
+             where: r.org_id == ^org_id and (r.system_key == ^ref or r.name == ^ref),
+             limit: 1
+           )
+         ) do
+      %OrgRole{} = role -> {:ok, role}
+      nil -> {:error, :role_not_found}
+    end
+  end
+
+  defp resolve_role(_org_id, _ref), do: {:error, :role_not_found}
+
+  defp upsert_membership(cid, org_id, role_id) do
+    %OrgMembership{}
+    |> OrgMembership.changeset(%{character_id: cid, org_id: org_id, role_id: role_id})
+    |> Repo.insert(
+      on_conflict: {:replace, [:org_id, :role_id, :updated_at]},
+      conflict_target: [:character_id]
+    )
+  end
+
+  defp role_summary(%OrgRole{} = r) do
+    %{
+      id: r.id,
+      org_id: r.org_id,
+      name: r.name,
+      system_key: r.system_key,
+      priority: r.priority,
+      is_default: r.is_default,
+      permissions: decode_permissions(r.permissions)
+    }
+  end
+
+  defp decode_permissions(perms) when is_list(perms) do
+    case OrgPermissions.normalize(perms) do
+      {:ok, atoms} -> atoms
+      _ -> []
+    end
+  end
+
+  defp decode_permissions(_), do: []
 end

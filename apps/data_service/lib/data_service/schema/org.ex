@@ -49,3 +49,86 @@ defmodule DataService.Schema.OrgStanding do
     |> validate_inclusion(:relation, ["friendly", "neutral", "hostile"])
   end
 end
+
+defmodule DataService.Schema.OrgRole do
+  @moduledoc "全局系统功能：公会职位与原子权限集合（Sov-1，权限名称 SSOT 见 `MmoContracts.OrgPermissions`）。"
+  use Ecto.Schema
+  use MmoContracts.StateClassed, class: :durable_authoritative
+  import Ecto.Changeset
+
+  alias MmoContracts.OrgPermissions
+
+  schema "org_roles" do
+    field(:org_id, :id)
+    field(:name, :string)
+    field(:system_key, :string)
+    field(:priority, :integer, default: 100)
+    field(:is_default, :boolean, default: false)
+    field(:permissions, {:array, :string}, default: [])
+
+    timestamps()
+  end
+
+  def changeset(role, attrs) do
+    {attrs, perm_error} = normalize_permission_attrs(attrs)
+
+    role
+    |> cast(attrs, [:org_id, :name, :system_key, :priority, :is_default, :permissions])
+    |> maybe_put_perm_error(perm_error)
+    |> validate_required([:org_id, :name, :priority])
+    |> validate_length(:name, min: 1, max: 64)
+    |> validate_number(:priority, greater_than_or_equal_to: 0, less_than_or_equal_to: 10_000)
+    |> unique_constraint([:org_id, :name])
+    |> unique_constraint([:org_id, :system_key], name: :org_roles_org_id_system_key_index)
+  end
+
+  defp normalize_permission_attrs(attrs) when is_map(attrs) do
+    cond do
+      Map.has_key?(attrs, :permissions) ->
+        normalize_key(attrs, :permissions)
+
+      Map.has_key?(attrs, "permissions") ->
+        normalize_key(attrs, "permissions")
+
+      true ->
+        {attrs, nil}
+    end
+  end
+
+  defp normalize_permission_attrs(attrs), do: {attrs, nil}
+
+  defp normalize_key(attrs, key) do
+    case OrgPermissions.normalize(Map.get(attrs, key)) do
+      {:ok, normalized} ->
+        {Map.put(attrs, key, OrgPermissions.to_strings(normalized)), nil}
+
+      {:error, {:invalid_permissions, invalid}} ->
+        {Map.delete(attrs, key), "包含未知原子权限: #{inspect(invalid)}"}
+    end
+  end
+
+  defp maybe_put_perm_error(changeset, nil), do: changeset
+  defp maybe_put_perm_error(changeset, msg), do: add_error(changeset, :permissions, msg)
+end
+
+defmodule DataService.Schema.OrgMembership do
+  @moduledoc "全局系统功能：角色在公会中的职位归属（单角色单公会，`character_id` 为主键）。"
+  use Ecto.Schema
+  use MmoContracts.StateClassed, class: :durable_authoritative
+  import Ecto.Changeset
+
+  @primary_key false
+  schema "org_memberships" do
+    field(:character_id, :id, primary_key: true)
+    field(:org_id, :id)
+    field(:role_id, :id)
+
+    timestamps()
+  end
+
+  def changeset(membership, attrs) do
+    membership
+    |> cast(attrs, [:character_id, :org_id, :role_id])
+    |> validate_required([:character_id, :org_id, :role_id])
+  end
+end

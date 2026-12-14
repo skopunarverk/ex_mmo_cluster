@@ -223,6 +223,11 @@ defmodule SceneServer.Movement.Player do
   @doc "只读身体命中快照，生命代次与连接 epoch 分开。"
   def hit_context(player, body_for \\ nil), do: target_call(player, {:hit_context, body_for})
 
+  @doc "在线热刷新角色阵营档案与公会职位权限（Sov-1；不中断移动与会话，下一次世界写意图立即生效）。"
+  @spec refresh_org_profile(GenServer.server(), map()) :: :ok | {:error, term()}
+  def refresh_org_profile(player, profile) when is_map(profile),
+    do: target_call(player, {:refresh_org_profile, profile})
+
   @doc """
   离散作用的唯一投递入口（Voxim `Docs/Combat-Action-Design.md` §1.1）：工具冲击与投射物热。
   目标 owner 统一去重、复核生命／身份／owner 状态与作用许可，回执与身体同笔存档。
@@ -627,6 +632,10 @@ defmodule SceneServer.Movement.Player do
   end
 
   def handle_call({:hit_context, _}, _, state), do: {:reply, {:error, :invalid_state}, state}
+
+  def handle_call({:refresh_org_profile, profile}, _, state) when is_map(profile) do
+    {:reply, :ok, %{state | profile: profile}}
+  end
 
   def handle_call({:receive_effect, effect}, from, state) do
     receipts = state.effect_receipts
@@ -2436,7 +2445,10 @@ defmodule SceneServer.Movement.Player do
       body_repair_ready: Body.Repair.available?(state.body),
       # 施法者身份（魔法 v2 切片 7，决策稿 Q7-2）：入场时由入口声明的角色 kind（`Scene.join` 一处映射，客户端不能自报），
       # World 的分区准入按它区分玩家与 NPC 配额（`VoxelRegion.World.MagicAdmission`）。
-      controller: controller(state)
+      controller: controller(state),
+      # 角色阵营与公会职位原子权限（Sov-1）：由 `state.profile` 权威派生，随在线权限热同步即时更新。
+      guild_id: get_in(state.profile || %{}, [:guild, :id]),
+      guild_permissions: Map.get(state.profile || %{}, :guild_permissions, [])
     })
   end
 

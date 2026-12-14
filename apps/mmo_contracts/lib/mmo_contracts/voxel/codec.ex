@@ -1553,18 +1553,29 @@ defmodule MmoContracts.Voxel.Codec do
   全局系统功能（协议 19）：受保护区域增量 `%{{seq, n} => 区域 | nil}` 的线字节，放在 PropertyBatch 末尾。
   每条 37 B、大端、按 id 升序且唯一：
 
-      id_seq:u64, id_n:u32, holder:u8 (0 删除 / 1 保留 / 2 角色), cid:u64,
-      min_x:i32, min_z:i32, max_x:i32, max_z:i32
+      id_seq:u64, id_n:u32, holder:u8 (低7位: 0 删除 / 1 保留 / 2 角色 / 3 公会 / 4 公共行会; 最高位 0x80: 冻结宽限期),
+      cid:u64, min_x:i32, min_z:i32, max_x:i32, max_z:i32
 
-  删除记录 cid 与矩形全为 0；保留区域 cid 为 0；矩形是闭区间宏格，y 不限。
+  删除记录 holder 为 0 且 cid 与矩形全为 0；保留区域 cid 为 0；角色/公会/行会区域 cid > 0；矩形是闭区间宏格，y 不限。
   """
   def encode_protection(delta) do
     for {{seq, n}, region} <- Enum.sort(delta), into: <<>> do
       {holder, cid, {x0, z0}, {x1, z1}} =
         case region do
-          nil -> {0, 0, {0, 0}, {0, 0}}
-          %{holder: :reserved} -> {1, 0, region.min, region.max}
-          %{holder: {:character, cid}} -> {2, cid, region.min, region.max}
+          nil ->
+            {0, 0, {0, 0}, {0, 0}}
+
+          %{holder: :reserved} ->
+            {protection_holder_byte(1, region), 0, region.min, region.max}
+
+          %{holder: {:character, cid}} ->
+            {protection_holder_byte(2, region), cid, region.min, region.max}
+
+          %{holder: {:guild, org_id}} ->
+            {protection_holder_byte(3, region), org_id, region.min, region.max}
+
+          %{holder: {:order, org_id}} ->
+            {protection_holder_byte(4, region), org_id, region.min, region.max}
         end
 
       <<seq::64, n::32, holder::8, cid::64, x0::signed-32, z0::signed-32, x1::signed-32,
@@ -1572,28 +1583,40 @@ defmodule MmoContracts.Voxel.Codec do
     end
   end
 
-  @doc "`encode_protection/1` 的逆；区域只含 holder/min/max。"
+  defp protection_holder_byte(kind, %{lifecycle: :frozen_grace}), do: Bitwise.bor(kind, 0x80)
+  defp protection_holder_byte(kind, _region), do: kind
+
+  @doc "`encode_protection/1` 的逆；活跃区域只含 holder/min/max，冻结宽限区另带 `lifecycle: :frozen_grace`。"
   def decode_protection(bytes), do: decode_protection(bytes, nil, %{})
 
   defp decode_protection(<<>>, _, acc), do: {:ok, acc}
 
   defp decode_protection(
-         <<seq::64, n::32, holder::8, cid::64, x0::signed-32, z0::signed-32, x1::signed-32,
+         <<seq::64, n::32, holder_byte::8, cid::64, x0::signed-32, z0::signed-32, x1::signed-32,
            z1::signed-32, rest::binary>>,
          previous,
          acc
        )
        when previous == nil or {seq, n} > previous do
+    holder_kind = Bitwise.band(holder_byte, 0x7F)
+    frozen? = Bitwise.band(holder_byte, 0x80) != 0
+
     region =
-      case {holder, cid} do
-        {0, 0} when {x0, z0, x1, z1} == {0, 0, 0, 0} ->
+      case {holder_kind, frozen?, cid} do
+        {0, false, 0} when {x0, z0, x1, z1} == {0, 0, 0, 0} ->
           nil
 
-        {1, 0} when x0 <= x1 and z0 <= z1 ->
-          %{holder: :reserved, min: {x0, z0}, max: {x1, z1}}
+        {1, _, 0} when x0 <= x1 and z0 <= z1 ->
+          maybe_frozen(%{holder: :reserved, min: {x0, z0}, max: {x1, z1}}, frozen?)
 
-        {2, cid} when cid > 0 and x0 <= x1 and z0 <= z1 ->
-          %{holder: {:character, cid}, min: {x0, z0}, max: {x1, z1}}
+        {2, _, cid} when cid > 0 and x0 <= x1 and z0 <= z1 ->
+          maybe_frozen(%{holder: {:character, cid}, min: {x0, z0}, max: {x1, z1}}, frozen?)
+
+        {3, _, org_id} when org_id > 0 and x0 <= x1 and z0 <= z1 ->
+          maybe_frozen(%{holder: {:guild, org_id}, min: {x0, z0}, max: {x1, z1}}, frozen?)
+
+        {4, _, org_id} when org_id > 0 and x0 <= x1 and z0 <= z1 ->
+          maybe_frozen(%{holder: {:order, org_id}, min: {x0, z0}, max: {x1, z1}}, frozen?)
 
         _ ->
           :invalid
@@ -1605,6 +1628,9 @@ defmodule MmoContracts.Voxel.Codec do
   end
 
   defp decode_protection(_, _, _), do: {:error, :invalid_protection}
+
+  defp maybe_frozen(region, true), do: Map.put(region, :lifecycle, :frozen_grace)
+  defp maybe_frozen(region, false), do: region
 
   # ── 结构记录 v2 与状态增量（Hello 46，魔法 v2 切片 4a；决策稿 `2026-11-26-p1-closure-slices4-8.md` §3）──
   #

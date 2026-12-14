@@ -1,0 +1,366 @@
+---
+status: active
+subsystem: cross-cutting
+created: 2026-12-14
+owner: ex_mmo_cluster + Voxim
+doc_type: architecture-decision
+---
+
+# 国家主权、公会结构与冒险者公会架构设计（决策稿）
+
+> **分类**：全局系统架构设计（跨 `mmo_contracts`、`data_service`、`world_server`、`scene_server`、`voxel_region`、`gate_server` 与 `Voxim` 客户端）。
+>
+> **状态**：**Sov-1 已实现并完成双仓自动化实跑验收（2026-12-14）**；Sov-2–Sov-6 待按片推进。
+>
+> **前置事实与相关文档**：
+> - 阵营与关系蓝图：[`../../../Voxim/Docs/Factions.md`](../../../../Voxim/Docs/Factions.md)（P1 已上线：[`orgs`](../../../apps/data_service/priv/repo/migrations/20261007000001_create_orgs.exs) / [`MmoContracts.Relation`](../../../apps/mmo_contracts/lib/mmo_contracts/relation.ex)）
+> - 服务端统一授权：[`2026-10-30-server-authorization-design.md`](./2026-10-30-server-authorization-design.md)（[`VoxelRegion.Access`](../../../apps/voxel_region/lib/voxel_region/access.ex) / [`VoxelRegion.Protection`](../../../apps/voxel_region/lib/voxel_region/protection.ex) / [`VoxelRegion.World.Claims`](../../../apps/voxel_region/lib/voxel_region/world/claims.ex)）
+> - 经济、声望与合约：[`../economy/2026-12-02-economy-e4-reputation-and-contracts-design.md`](../economy/2026-12-02-economy-e4-reputation-and-contracts-design.md)（[`DataService.Reputation`](../../../apps/data_service/lib/data_service/reputation.ex) / [`DataService.Contracts`](../../../apps/data_service/lib/data_service/contracts.ex)）
+> - 浮空岛混合领地：[`../floating-island/2026-12-07-galaxia-floating-island-design.md`](../floating-island/2026-12-07-galaxia-floating-island-design.md)（`{:guild, org_id}` 与 `claim_policy`）
+> - 城市规划与地块打包：[`2026-12-10-city-planner-architecture-design.md`](./2026-12-10-city-planner-architecture-design.md)（[`WorldServer.CityProject`](../../../apps/world_server/lib/world_server/city_project.ex) / `VoxelRegion.World.Parcel`）
+> - 系统正交总纲：[`../../30-reference/overview/2026-06-27-架构设计指导思想-系统正交.md`](../../30-reference/overview/2026-06-27-架构设计指导思想-系统正交.md)
+
+---
+
+## 1. 目标、非目标与已拍板决策
+
+### 1.1 目标
+
+建立一套**四层正交、可独立演进**的社会组织与空间主权架构，在现有体素保护区（`VoxelRegion.Protection`）、统一授权（`VoxelRegion.Access`）、组织与关系（`DataService.Orgs` / `MmoContracts.Relation`）以及复式经济/声望/合约（`DataService.{Economy,Reputation,Contracts}`）之上，回答四个正交问题：
+
+1. **你是谁的人？**（政治归属主链：`个人 → 玩家公会 → 国家/联盟`）
+2. **你持有什么行业/公共资格？**（非排他公共行会轴：`冒险者公会` 及未来扩展的工匠/法师/商盟等）
+3. **这片大地归谁管、按什么法律与建地政策运行？**（宏观主权层：固定 32 m 行政分区 + 实体体素主权核心）
+4. **这栋房子/这片院子归谁造、主权变更时怎么保住玩家心血？**（微观产权层：`VoxelRegion.Protection` 生命周期与安全打包撤离）
+
+### 1.2 用户已拍板的核心决策（2026-12-14）
+
+| 编号 | 决策主题 | 已拍板结论 |
+| --- | --- | --- |
+| **D1** | 冒险者公会定位 | **跨国中立的公共机构（非排他）**：可与玩家公会、国籍并存，靠声望与委托升级职阶，不污染敌我关系主链；同一套模型未来可扩展至工匠协会、法师学会、商盟等行业行会。 |
+| **D2** | 公会 / 联盟 / 国家隶属 | **三层解耦单主链**：玩家公会可保持自由中立、可效忠 NPC 系统国家，也可由多个公会结成**联盟（Alliance）**在零安立国成为玩家国家；角色每层最多隶属一个（`个人 → 玩家公会 → 国家/联盟`）。 |
+| **D3** | 玩家主权建立与维持 | **实体体素主权核心（界碑/主权塔）+ 持续物资/能量维护**（借鉴 EVE Equinox）：须在领地内真实建造并持续供能/补料，断供或失守经宽限/攻防窗口后失权。 |
+| **D4** | 主权易手/停维护时的建筑处置 | **保护心血优先**：主权易手或停维护后，原地块进入**冻结宽限期**（只读、不可强拆）；原主可在宽限期内导出蓝图/地块打包撤离或与新主权方续租，期满后按规则安全封存并释放土地。 |
+
+### 1.3 非目标（本阶段刻意不做）
+
+- **不取代微观产权层**：主权层不管单格体素挖放、不重写物理绝热边界，那些继续由 `VoxelRegion.Protection` 与 `VoxelRegion.Access` 独占。
+- **不做复杂议会选举/立法脚本引擎**：政体权力通过有限、确定的原子权限位与结构化策略字段（安全等级、税率、建地政策）表达，不发明策略 DSL（遵守 `AGENTS.md §2.2 #7`）。
+- **不把多世界联邦海关揉进主权层**：T0/T1/T2 跨世界信任边界归 [`2026-12-08-qinglan-federated-worlds-concept-design.md`](./2026-12-08-qinglan-federated-worlds-concept-design.md)，本设计每个 `VoxelRegion.World` 域各自维护本地主权分区与产权。
+- **不与当前已落地的 `MmoContracts.Relation` 敌我五关规则打架**：冒险者公会不介入敌我解析；玩家公会/联盟/国家沿用并自然扩展既有五关解析。
+
+---
+
+## 2. 证据优先决策（业界实践对照）
+
+| 架构问题 | 采用方案 | 业界依据与来源 | 与本项目约束的对应与取舍 |
+| --- | --- | --- | --- |
+| 政治归属 vs 公共行会分离 | **政治主链严格排他（1 对 1）** + **行业/冒险者行会非排他（多对多）** | **FF14**（Grand Company 国家军队 vs Free Company 玩家部队分离）；**ESO**（NPC Guilds 如 Fighters/Mages/Undaunted 全部可兼任，靠专属玩法升阶，独立于玩家公会）；**EVE Online**（严格一人一 Corp → 一 Alliance） | 解决“加了政治公会还能不能当冒险者”和“独狼玩家归属感”矛盾；保证敌我关系、公会税（`orgs.tax_bps`）和宣战资格永远无歧义。 |
+| 玩家公会治理 | **原子权限集合 + 自定义职位（Title）** | **EVE Online** Corporation Roles & Titles；**NIST RBAC**（ANSI INCITS 359-2004） | 替换当前“同公会全员皆可改公会地块”的粗粒度判定，且可直接映射到 `VoxelRegion.Access` 的授权上下文，避免每次加新操作全仓扫权限。 |
+| 零安主权建立与维持 | **实体主权核心（Sovereignty Hub）+ 物资/能量持续补给 + 固定攻防时段** | **EVE Online Equinox**（以统一 Sov Hub 替代纯后台扣钱 TCU/IHub，由本地资源/燃料供能维持运转，补给线成为真实冲突点）；**Albion Online**（定时窗口攻防，避免凌晨偷城） | 完美契合 Voxim「真实体素建造 + 热/电/材料涌现 + 物理物流」的核心体验：保卫国家不是给数据库充值，而是建造要塞、保障燃料/能量供应链。 |
+| 系统国家 vs 玩家国家共存 | **NPC 国家核心区永固 + 边境战区可轮换 + 零安联盟立国** | **Albion Online**（Royal Continent Faction Warfare vs Outlands 领地）；**EVE Online**（Empire High/Low-Sec vs Null-Sec Sov） | 给休闲/创造玩家提供永不崩塌的安全家园（青岚高安/城区），同时给大型玩家社群留出零安建国与地缘博弈舞台。 |
+| 主权易手时保护玩家建筑 | **冻结宽限期 + 蓝图/地块打包撤离 + 续租谈判** | **EVE Online** Asset Safety（建筑被毁后个人资产安全转移并付取回费，防止一次失守直接劝退）；本仓已有 `VoxelRegion.World.Parcel`（`parcel_export` / `VXPL`）与 `Prefab` 机制 | 体素建筑凝结大量手工心血；用冻结宽限期 + 现有 Parcel/Prefab 打包能力，既让主权胜者拿到土地控制权，又守住“不让玩家心血一夜清零”的留存底线。 |
+
+---
+
+## 3. 四层正交总体架构与开工前自查
+
+### 3.1 四层关系总图
+
+```mermaid
+flowchart TB
+  subgraph L1["层 1：政治归属主链（DataService.Orgs，排他）"]
+    C["Character<br/>guild_id / nation_id"]
+    G["Guild（玩家公会）<br/>自定义职位 · 原子权限 · 金库 · 税率"]
+    S["Sovereign（国家/联盟）<br/>system_nation | alliance<br/>外交锁定立场 · 战区/零安主权"]
+    C --> G --> S
+  end
+
+  subgraph L2["层 2：公共/行业行会（DataService.Orders，非排他）"]
+    O["Order（冒险者公会 / 未来工匠·法师·商盟）<br/>跨国中立 · 复现声望账本 · 职阶 · 委托板"]
+    C -. "多对多注册（不进敌我链）" .-> O
+  end
+
+  subgraph L3["层 3：宏观主权层（WorldServer.Sovereignty + ZoneGrid）"]
+    Z["32m 行政分区 Zone<br/>sovereign_id · security_tier · land_policy · tax_bps"]
+    H["实体主权核心 SovHub（零安）<br/>World 体素结构 · 燃料/能量供能 · 状态机"]
+    S -- "拥有主权" --> Z
+    H -- "维持片区主权活性" --> Z
+  end
+
+  subgraph L4["层 4：微观产权层（VoxelRegion.Protection + Access）"]
+    P["1m 宏格保护区 Plot<br/>holder: :reserved | {:character, cid} | {:guild, id} | {:order, id}<br/>lifecycle: active | frozen_grace"]
+    Z -- "单向约束：建地政策 & 状态转换触发" --> P
+    G -. "持有公会地块" .-> P
+    O -. "持有特许中立分会飞地" .-> P
+  end
+```
+
+### 3.2 跨层唯一事实源（SSOT）分工
+
+| 事实 | 唯一 Owner | 持久化位置 | 派生物 / 只读消费方 |
+| --- | --- | --- | --- |
+| 组织结构、成员、职位、外交立场 | `DataService.Orgs` | PostgreSQL（`orgs`, `org_roles`, `org_memberships`, `org_standings`） | `SceneServer` 实体档案、`MmoContracts.Relation`、`VoxelRegion.Access` 主体权限、客户端名牌 |
+| 行业行会注册与职阶 | `DataService.Orders` + `DataService.Reputation` | PostgreSQL（`order_memberships` + 既有 `character_reputations` / `reputation_entries`） | 委托准入、客户端冒险者徽章/职阶卡、NPC 分会服务 |
+| 行政分区归属、安全等级、建地政策、主权核心生命周期 | `WorldServer.Sovereignty`（权威编排）+ `DataService.Sovereignty`（持久化） | PostgreSQL（`sovereignty_zones`, `sovereignty_hubs`）+ 内存只读 32 m 查表快照 | `VoxelRegion.World.Claims`（建地政策）、`SceneServer`（合法性/安全区提示）、客户端地图主权图层 |
+| 地块矩形、持有者、生命周期（`active`/`frozen_grace`）与物理边界 | `VoxelRegion.World`（`Protection` + `Claims`） | `VoxelRegion` 事务日志与检查点 | `VoxelRegion.Access`（写集校验）、客户端 `FVoxelProtectionMirror` |
+| 货币税收、地租、悬赏托管、组织金库 | `DataService.Economy`（复用 `{:org, org_id}` 账户） | PostgreSQL 复式账本（严格 `Σbalance == 0`） | 市集/合约/地租/公会提款回执 |
+
+### 3.3 《系统正交》开工前自查清单
+
+1. **本系统对外承诺哪些时间性不变量？谁持续维护？**
+   - **不变量 T1（在线会话权限与立场活性）**：玩家在线期间被升职/降职/踢出公会、或公会加入联盟/宣战时，不能等下次重新登录才生效（解决目前 P1 `DataService.Orgs.profile/1` 只在登录时拉取一次的已知短板）。
+     - **维护者**：`WorldServer.OrgEvents`（或复用 `WorldServer.Session` 路由）在 `DataService.Orgs` 写入成功后，按在线成员列表广播结构化事件，实时刷新 `SceneServer` 玩家实体档案、`VoxelRegion.Access` 主体缓存与 AOI `EntityRelation`。
+   - **不变量 T2（零安主权核心供能活性与状态推进）**：主权核心一旦锚定，其燃料消耗、锚定倒计时、断供宽限期、攻防窗口必须由服务端按确定时钟持续推进，不能靠玩家“去点一下才结算”。
+     - **维护者**：`WorldServer.Sovereignty` 持独立周期调度器（基于 `WorldTime` 与持久化截止时间戳 `next_transition_at`），重启后立即扫出到期状态机并幂等推进，杜绝“一次性建立、没人管”。
+   - **不变量 T3（冻结地块宽限期到期推进）**：地块进入 `frozen_grace` 后记录确定 `grace_expires_at`，到期由 `WorldServer.Sovereignty` 触发 `VoxelRegion.World` 幂等完成安全封存与释放，不依赖原主或新主在线。
+   - **不变量 T4（主权核心体素实体与主权记录一致性）**：若主权核心体素在 `VoxelRegion.World` 被物理摧毁或拆除，主权状态必须同步感知。
+     - **维护者**：`VoxelRegion.World` 在核心结构损坏/毁灭提交时，发显式领域事件给 `WorldServer.Sovereignty`；`WorldServer.Sovereignty` 启动校验时也与 `World` 核对核心存活状态（自愈）。
+2. **依赖别的系统的哪些行为？是否均为显式契约？**
+   - 依赖 `VoxelRegion.Access` 执行保护区写拦截（显式契约：`principal` 携带 `guild_id` 与权限集，不再由 `Access` 反向查库）。
+   - 依赖 `DataService.Reputation` 提供冒险者公会声望分（显式契约：唯一声望账本，禁止在 `Orders` 中复制声望计数）。
+   - 依赖 `DataService.Economy` 处理所有地租、悬赏托管与组织税收（显式契约：幂等键 + 复式零和事务）。
+   - 依赖 `VoxelRegion.World.Parcel` 完成冻结地块的安全导出与清理（显式契约：仅 `:operator` / `:system` 编排调用，返回确定 `VXPL` 资产包）。
+3. **有没有引入隐藏耦合？**
+   - **冒险者公会 vs 政治主链**：改冒险者公会职阶或发委托，完全不触碰 `MmoContracts.Relation` 与 `orgs.tax_bps`。
+   - **宏观主权 vs 微观物理**：改一个 32 m 分区的归属国或税率，**零触碰** `VoxelRegion.Protection` 的热/电/液绝热缓存（只有地块本身创建/删除/状态切换时才触发 `Protection` 事务）。
+   - **主世界 vs 浮空岛**：每个 `world_id` 拥有独立 `ZoneGrid`，互不干扰。
+
+---
+
+## 4. 组织与公会体系设计
+
+### 4.1 统一组织模型与三层政治主链
+
+在现有 [`orgs`](../../../apps/data_service/priv/repo/migrations/20261007000001_create_orgs.exs) 表（已有 `kind`, `name`, `nation_id`, `tax_bps`）上平滑扩展，所有组织继续共享统一 ID 空间（天然兼容 `{:org, org_id}` 复式账本金库与 `DataService.Reputation` 声望目标）：
+
+| `orgs.kind` | 定位 | 能否拥有主权分区 | 上级归属 | 成员关系 |
+| --- | --- | --- | --- | --- |
+| `system_nation`（兼容原 `nation`） | NPC 系统国家（青岚国、北原国等，对应 `TheWorldBook` 政体） | 是（核心区永固 + 战区可争夺） | 无（顶层） | 国民（可直属，或经效忠该国的玩家公会隶属） |
+| `alliance` | 玩家联盟 / 玩家国家 | 是（零安主权，由下属公会共同维护） | 无（顶层）；记录 `executor_guild_id`（执政公会） | 由若干 `guild` 组成 |
+| `guild` | 玩家公会 | 否（直接领地权通过所属联盟取得；自身可持有公会保护区地块） | `sovereign_id` 可为 `nil`（自由中立）、某 `system_nation`、或某 `alliance` | 玩家/NPC 角色（每人最多 1 个） |
+| `order` | 公共/行业行会（首推 **冒险者公会**，后续可扩展工匠/法师/商盟） | 否（仅在各主权国城区持有特许中立分会飞地） | 无（跨国中立） | 角色多对多注册（**非排他**，见 §4.3） |
+
+**政治主链规则（严格继承并补全 [`Factions.md §2.1`](../../../../Voxim/Docs/Factions.md#L23-L29)）**：
+
+1. 每个角色在政治轴上最多一条单链：`Character → Guild（0..1） → Sovereign（0..1，即 system_nation 或 alliance）`。
+2. **公会的三种政治姿态**：
+   - **自由中立公会**（`sovereign_id = nil`）：不参与国战，成员可自由出入各国城区，可在允许区域建公会基地。
+   - **效忠系统国家的公会**（`sovereign_id = system_nation_id`）：成员自动同属该国国籍，享受该国市集/审批便利，并可响应国战。
+   - **加入联盟的公会**（`sovereign_id = alliance_id`）：成员政治顶层为该联盟；当联盟在零安建立主权核心后，该联盟即成为**玩家国家**，对外以统一顶层政体参与外交与零安治理。
+3. **关系解析（[`MmoContracts.Relation`](../../../apps/mmo_contracts/lib/mmo_contracts/relation.ex)）兼容性**：
+   - 现有 `resolve/4` 的 `[:guild, :nation]` 两层抽象完全适用，只需将概念上的 `:nation` 泛化为顶层 `:sovereign`（涵盖 `system_nation` 与 `alliance`），五关优先级（硬规则 → 锁定立场 → 普通立场 → 反向敌对 → 中立）一行不改即可成立。
+   - 同联盟下不同公会的成员，因为共享同一顶层 `sovereign_id`，自动命中“同属 XX 联盟（自己人）”规则。
+
+### 4.2 玩家公会职位与原子权限（RBAC）
+
+新增 `org_roles`（自定义职位表）与 `org_memberships`（成员职位表，仍由 `characters.guild_id` 唯一约束保证一人一公会），采用 **原子权限集合（bitmask / 枚举集）**：
+
+| 原子权限 | 说明 | 消费方 |
+| --- | --- | --- |
+| `invite_member` | 发出入会邀请、审批入会申请 | `DataService.Orgs` |
+| `kick_member` | 移除低级成员 | `DataService.Orgs` |
+| `manage_roles` | 创建/编辑职位、授予成员职位（不能高于自身） | `DataService.Orgs` |
+| `set_diplomacy` | 声明公会对外普通立场（友好/中立/敌对） | `DataService.Orgs` |
+| `declare_war` | 发起宣战、投降、申请加入/退出联盟 | `WorldServer.Diplomacy` |
+| `manage_treasury` | 从 `{:org, guild_id}` 金库提取或调拨资金 | `DataService.Orgs.withdraw_org_funds` |
+| `set_tax` | 调整公会交易税率（`tax_bps`，0–2000） | `DataService.Orgs.set_tax_bps` |
+| `build_on_guild_plot` | 在 `{:guild, guild_id}` 保护区内挖放/放置/施法/拆改 | `VoxelRegion.Access` |
+| `claim_guild_plot` | 以公会名义圈定/释放/续租公会地块 | `VoxelRegion.World.Claims` |
+| `manage_sov_hub` | 锚定、升级、装填维护燃料或转移联盟主权核心（执政公会授权职位） | `WorldServer.Sovereignty` |
+
+**默认预设职位**（建会时自动生成，会长可自定义新职位）：
+- `leader`（会长）：全权限 + 转让会长 / 解散公会（不可剥夺）。
+- `officer`（管理）：除转让/解散与任命同级管理外的大部分治理权。
+- `builder`（工匠/建设者）：`build_on_guild_plot`。
+- `member`（普通成员）：默认仅共享社交/队标/公会频道，可按公会风格决定是否勾选 `build_on_guild_plot`。
+
+### 4.3 冒险者公会（及非排他公共行会 `order`）
+
+冒险者公会是**跨国中立的公共机构**，彻底解耦于玩家的政治立场与帮派纷争：
+
+#### 1. 核心数据与单一真值复用
+
+- **行会定义**：直接作为 `orgs` 表中 `kind = "order"` 的一行（例如 `Adventurer's Guild / 冒险者公会`），因此**自动拥有**：
+  - 复式账本账户 `{:org, order_id}`（收委托托管手续费、发官方悬赏池）；
+  - 个人声望目标 `org_id`（直接复用 [`DataService.Reputation`](../../../apps/data_service/lib/data_service/reputation.ex)，零重复记账）；
+  - 保护区持有者身份 `{:order, order_id}`（用于各国城区内的中立分会馆）。
+- **新增极薄表 `order_memberships`**：
+  - 字段：`character_id`, `order_org_id`, `rank`（整型职阶，如 1..6 对应 `见习 / 铁 / 铜 / 银 / 金 / 秘银`）, `status`（`active | suspended`）, `joined_at`, `promoted_at`。
+  - 主键：`(character_id, order_org_id)`——天然支持角色**同时加入多个行业行会**（冒险者公会 + 未来工匠行会/法师学会），且与 `characters.guild_id` / `nation_id` 完全正交。
+
+#### 2. 职阶晋升与玩法闭环
+
+```mermaid
+flowchart LR
+  Join["在任意主城分会注册<br/>成为见习冒险者（零门槛）"] --> Board["委托板（复用 DataService.Contracts）<br/>NPC 官方委托 + 玩家/公会悬赏"]
+  Board --> Party["单人或组队执行<br/>（复用 WorldServer.Party 共享进度）"]
+  Party --> Settle["回分会验收结算<br/>复式账本发赏金 + Reputation 记声望流水"]
+  Settle --> Promote["声望达标 + 晋升考核<br/>升级职阶（铁→铜→银→金→秘银）"]
+  Promote --> Unlock["解锁高阶委托 · 跨国中立驿站/信标折扣<br/>荒野临时营地特许 · 高危秘境准入"]
+```
+
+- **委托板（无缝扩展现有 `DataService.Contracts`）**：
+  - 现有 `Contracts` 已实现物品打包合约与复式账本 Escrow 托管；在其基础上增加委托类别（初期支持 **材料征集/运送**、**区域清剿/采集实证**、**城市/基建施工外包（对接 `CityProject` 施工单元回执）**）。
+  - 冒险者公会既发布系统/NPC 国家委托，也接受玩家个人或玩家公会出钱挂单（公会在结算时抽成少量服务费，形成自然货币 Sink）。
+- **跨国中立与戒律**：
+  - 冒险者公会在各国主城（青岚、北原等）均通过主权国特许获得分会飞地（`holder = {:order, adventurer_guild_id}`）。
+  - 分会飞地叠加**中立停火区**属性：无论青岚国与北原国是否处于国战状态，交战双方成员在冒险者公会分会内均不得互相伤害、照常交接委托。
+  - 若玩家在分会内或针对冒险者公会护送/NPC 犯罪，直接扣减其对冒险者公会的个人声望；跌破敌对阈值后 `status` 变为 `suspended`（吊销徽章、暂停接单与驿站服务），须通过赎罪委托修复声望。
+
+---
+
+## 5. 国家主权与行政分区设计
+
+### 5.1 宏观主权层（ZoneGrid）与微观产权层（Protection）分离
+
+沿用 [`Factions.md §5.1`](../../../../Voxim/Docs/Factions.md#L87-L95) 的空间分层，每个 `VoxelRegion.World` 域各自维护独立的 2D 行政分区表：
+
+- **网格粒度**：固定 **32 m × 32 m**（对齐 2×2 chunk），查询 `floor(x / 32), floor(z / 32)` 常数时间 O(1)；16 km × 16 km 世界仅 512 × 512 格（2 字节 zone_id ≈ 512 KB 内存，常驻 ETS / 不可变二进制数组，零锁读）。
+- **分区实体（`sovereignty_zones`）**：多块 32 m 格子共享同一 `zone_id`，改属性只改一行：
+
+| 字段 | 类型 | 语义 |
+| --- | --- | --- |
+| `zone_id` | `uint16` | 分区唯一编号（按 `world_id` 隔离） |
+| `world_id` | `string` | 所属体素域（如 `"qinglan"` / `"galaxia"`） |
+| `name` | `string` | 地名（客户端进入边境横幅显示，如“青岚主城 · 西市”“苍原零安 04 区”） |
+| `sovereign_id` | `org_id \| nil` | 当前主权政体（`system_nation` 或 `alliance`；`nil` 表示无主零安） |
+| `security_tier` | `city \| high_sec \| low_sec \| warzone \| null_sec` | 法律与安全等级（与 `Factions.md §5.2` 逐项一致） |
+| `land_policy` | `map` | 本分区对 `VoxelRegion.Protection` 的单向准入规则（见 §5.3） |
+| `tax_bps` | `0..2000` | 主权地租/交易附加税率（流入 `{:org, sovereign_id}` 金库） |
+| `hub_id` | `uuid \| nil` | 零安片区绑定的实体主权核心 ID（NPC 固定核心区为 `nil`） |
+
+### 5.2 两类主权的建立与维护
+
+#### A. NPC 系统国家主权（青岚国、北原国等）
+
+- **城区（`city`）与高/低安郊野（`high_sec` / `low_sec`）**：由世界资产初始化，主权永固，玩家无法通过武力消灭系统国家，保障休闲玩家、市集与新手体验的长期稳定。
+- **边境战区（`warzone`）**：划定在国界低安带；定时开放战区据点争夺，由参战国民兵/玩家公会协助占领。易手后切换战区归属国，向占领国国民与参战公会发放税收折扣、声望与稀有采集加成。
+
+#### B. 玩家联盟零安主权（实体体素主权核心 · 借鉴 EVE Equinox）
+
+零安（`null_sec`）被预划分为若干战略片区（Sector，例如每个片区覆盖数个 32 m 格并拥有明确的地理核心位或允许片区内自选锚点）。**主权必须附着在真实世界的一座体素主权核心（Sovereignty Hub / 界碑）上**：
+
+```mermaid
+stateDiagram-v2
+  [*] --> Unclaimed: 无主零安片区
+  Unclaimed --> Anchoring: 联盟(具 manage_sov_hub 权限)建造主权核心，进入公示倒计时(如 24h)
+  Anchoring --> Unclaimed: 锚定期被摧毁或主动取消
+  Anchoring --> Active: 倒计时完成且首笔燃料/能量就绪，zone.sovereign_id 切换为该联盟
+  Active --> LowFuel: 燃料/能量耗尽，进入欠供预警(如 72h)
+  LowFuel --> Active: 补足维护物资/能量
+  LowFuel --> Expired: 宽限期满仍断供
+  Active --> Contested: 敌对联盟在攻防时段攻击核心，或正式宣战触发争夺窗口
+  Contested --> Active: 守方守住窗口并修复核心
+  Contested --> Transferring: 核心被攻破/夺取
+  Transferring --> Active: 新联盟完成接管锚定(区内旧地块转冻结宽限)
+  Expired --> Unclaimed: 核心离线/拆除(区内旧地块转冻结宽限)
+```
+
+**关键机制约束**：
+1. **实体燃料/能量维护（防鬼城寡头圈地）**：
+   - 主权核心运行需要周期消耗真实材料或热电/灵能供应（例如燃料棒/高能材料/基础建材，直接消耗本仓既有材料体系），并可按联盟控制的片区总数施加**边际递增系数**（例如占第 1 个片区消耗 $1\times$，第 5 个片区每座消耗 $2\times$），从物理与后勤上自然限制超级寡头无成本圈光全图。
+2. **固定攻防时段（Vulnerability Window）**：
+   - 联盟可为自家主权核心设定每日/每周固定易伤时段（如晚上 20:00–22:00 ± 1h，修改时段须提前 48h 生效），防止凌晨三点偷家毁掉玩家作息。
+3. **跨物理域正交**：
+   - 浮空岛（如 Galaxia）本身就是一个独立 `VoxelRegion.World`，其主权直接按该域的 `ZoneGrid` 独立管理，不与下方主世界冲突。
+
+### 5.3 主权对微观产权的单向契约（建地政策 + 心血保护）
+
+#### 1. 统一的建地政策 `LandPolicy`
+
+取代目前仅支持浮空岛的零散 `claim_policy`（[`claims.ex`](../../../apps/voxel_region/lib/voxel_region/world/claims.ex#L104-L127)），由 `WorldServer.Sovereignty` 按目标矩形覆盖的所有 32 m 分区联合下发：
+
+| 分区类型 | 默认 `LandPolicy` |
+| --- | --- |
+| `city`（城区） | `free_claim: false`，`approval_mode: :government_or_city_plan`，需经城区地契租赁/购买或 `CityProject` 审批落块，并遵守城区声望下限 |
+| `high_sec` / `low_sec`（系统郊野） | `free_claim: true`，限个人/公会总面积与块数上限、禁认领主城核心半径，支持基础周期维护费（防永久废墟占位） |
+| `warzone`（战区） | `free_claim: false`（仅允许临时战备/据点设施，防在交火点圈无敌地皮） |
+| `null_sec`（无主零安） | 允许个人/公会临时圈地，无国家卫兵保护 |
+| `null_sec`（联盟主权区） | 由主权联盟在允许范围内配置：`allowed_claimants`（`:alliance_only | :friendly_and_above | :public_with_rent`）、`rent_per_m2_weekly`、是否允许个人认领 |
+
+> 跨分区校验规则：一次认领矩形若跨越多块 `Zone`，必须同时满足所有被覆盖分区的 `LandPolicy`（最严交集），且禁止单块保护区跨越不同 `sovereign_id` 或 `security_tier`。
+
+#### 2. 心血保护生命周期（用户拍板 D4）
+
+为 `VoxelRegion.Protection` 的每条区域记录增加最小生命周期状态字段 `lifecycle`：
+
+```mermaid
+stateDiagram-v2
+  [*] --> Active: 合法认领 / 审批 / 租赁生效
+  Active --> FrozenGrace: 主权易手、核心失效、地块欠租超期或持有公会解散
+  FrozenGrace --> Active: 宽限期内与新主权方达成续租或补缴欠费
+  FrozenGrace --> PackedAndReleased: 原主主动触发地块打包撤离(Parcel 导出 VXPL 入安全库)
+  FrozenGrace --> AutoVaultedAndReleased: 宽限期满(如 7 天)自动安全封存打包并释放土地
+  PackedAndReleased --> [*]
+  AutoVaultedAndReleased --> [*]
+```
+
+**冻结宽限期（`FrozenGrace`）的严格契约**：
+- **不可破坏、不可新增**：原主与新主权方均不能在冻结地块内挖放/改建，物理边界依然保持绝热隔离（防止趁冻结放火烧房）。
+- **原主权益**：可在宽限期内随时取走个人可搬运物资，或一键触发 **「地块安全打包」**——服务端直接复用现有 [`VoxelRegion.World.Parcel`](../../../apps/voxel_region/lib/voxel_region/world/parcel.ex) 的 `parcel_export` 管线，将地块内属于原主的体素/Prefab 打包为签名 `VXPL` 地块包存入个人/公会安全寄存库（可在新地块或沙盒中经合法扣料/校验复原），随后将原地块恢复天然基线并释放保护区。
+- **新主权方权益**：宽限期内可向原主发送**续租报价**（含新税率/地租），双方互利时零损耗和平交接；若原主超期未处理，期满自动安全封存并释放土地，新主权方获得干净可用土地。
+
+---
+
+## 6. 现有代码接缝与必补缺口
+
+本设计直接建立在本仓既有模块之上，只需补齐以下 5 处清晰接缝（零推倒重来）：
+
+| 接缝模块 | 现状 | 本设计所需演进 |
+| --- | --- | --- |
+| [`MmoContracts.Voxel.Codec`](../../../apps/mmo_contracts/lib/mmo_contracts/voxel/codec.ex#L1556-L1600) & 客户端 [`VoxelProtection.h`](../../../../Voxim/Source/Voxim/Voxel/Net/VoxelProtection.h) | **真实缺口**：线协议 `encode_protection/1` 仅支持 `holder = 0/1/2`（删除 / `:reserved` / `{:character, cid}`），尚不支持服务端已实现的 `{:guild, org_id}` | 扩展线协议 `holder` 枚举：`3 = {:guild, org_id}`、`4 = {:order, org_id}`；并在保护区记录中补 1 字节 `flags`（表达 `active` / `frozen_grace`），同步更新客户端 HUD 与大地图着色。 |
+| [`VoxelRegion.Access`](../../../apps/voxel_region/lib/voxel_region/access.ex#L255-L277) | 角色主体 `{:character, cid, guild_id}` 让**所有**同公会成员都能改 `{:guild, guild_id}` 地块 | 主体扩展为携带公会建造权限位（仅当成员当前职位含 `build_on_guild_plot` 时授予 `{:guild, guild_id}` 写权），不让 `Access` 直接查数据库。 |
+| [`DataService.Orgs`](../../../apps/data_service/lib/data_service/orgs.ex) | `orgs.kind` 仅 `'nation' \| 'guild'`；无职位表；`profile/1` 只在登录时读一次 | 扩 `kind` 支持 `'alliance'` 与 `'order'`；补 `org_roles` / `org_memberships` / `order_memberships`；接入运行时组织变更事件推送（刷新在线会话 `Access` 主体与 AOI `EntityRelation`）。 |
+| [`VoxelRegion.World.Claims`](../../../apps/voxel_region/lib/voxel_region/world/claims.ex) | 仅支持 `claim_policy`（主城禁建半径 + 单一 `required_guild_id`），无公会认领分支 | 改为消费 `ZoneGrid` 提供的 `LandPolicy`；支持带 `claim_guild_plot` 权限的成员以 `{:guild, guild_id}` 名义认领地块；支持冻结态 `FrozenGrace` 转换。 |
+| [`DataService.Contracts`](../../../apps/data_service/lib/data_service/contracts.ex) & [`WorldServer.CityProject`](../../../apps/world_server/lib/world_server/city_project.ex) | `Contracts` 仅打包交易合约；`CityProject` 仅运维/作者批准 | `Contracts` 接入冒险者公会委托板与声望发放；`CityProject` 后续接入城区主权审批与冒险者/工匠外包工单。 |
+
+---
+
+## 7. 可观测面（CLI / 结构化日志 / 统计）
+
+按 `AGENTS.md §3.1–3.2`，实现前先冻结以下必出日志与 CLI 观测面：
+
+1. **结构化日志事件**：
+   - `org_membership_changed cid=… org_id=… kind=… action=join|leave|role_change perms=…`
+   - `order_rank_changed cid=… order_id=… prev_rank=… new_rank=… reputation=…`
+   - `sovereignty_zone_changed world_id=… zone_id=… prev_sovereign=… new_sovereign=… security_tier=… reason=…`
+   - `sovereignty_hub_transition world_id=… hub_id=… from=… to=… fuel_remaining=… next_transition_at=…`
+   - `protection_lifecycle_changed world_id=… region_id=… from=active to=frozen_grace grace_expires_at=… reason=…`
+   - `protection_evacuated world_id=… region_id=… owner=… parcel_id=… vxpl_bytes=…`
+2. **CLI / RPC 只读诊断入口**：
+   - `WorldServer.Sovereignty.inspect_zone(world_id, {x, z})`：返回 `zone_id`, `sovereign_id`, `security_tier`, `land_policy`, `hub_state`。
+   - `WorldServer.Sovereignty.list_hubs(world_id)`：列出全部主权核心、燃料余量、易伤窗口与下次状态跃迁时间。
+   - `DataService.Orgs.inspect_member(cid)`：输出完整政治主链、公会职位原子权限、以及全部已注册行业行会（含冒险者公会职阶与声望）。
+   - 客户端无头观测事件 `sovereignty.zone_enter`（进入新行政分区时输出区名、主权方、安全等级）与 `protection.hud`（区分本人 / 公会 / 冒险者分会 / 保留 / 冻结宽限）。
+
+---
+
+## 8. 分阶段垂直切片路线与最小充分测试矩阵
+
+每个切片均须提供“服务端权威 + 客户端可视化/交互 + CLI 观测 + 最小充分自动化测试”闭环，按需逐片推进，不一次性堆大工程：
+
+| 切片 | 范围与交付 | 前置依赖 | 最小充分测试（改前红 → 改后绿） |
+| --- | --- | --- | --- |
+| **Sov-1：线协议补缺 + 公会职位与细粒度权限** | 补齐 `Codec.encode_protection` / 客户端对 `{:guild, id}`、`{:order, id}` 与 `flags` 的编解码与 HUD/地图展示；新增 `org_roles` / `org_memberships` 原子权限；`Access` 按 `build_on_guild_plot` 细粒度裁决；运行时组织/权限变更推送在线会话。 | 无 | ① 线协议双向往返与黄金样本测试（`mmo_contracts` + UE `Voxim.R8.Protection.Wire` 修复）；② 同公会无建造权限成员修改公会地块被拒 `:protected_region`，授 `build_on_guild_plot` 后在线立即生效（无需重登）。 |
+| **Sov-2：联盟实体 + 冒险者公会（公共行会 MVP）** | `orgs.kind` 扩展 `alliance` 与 `order`；新增 `order_memberships`；在青岚注册「冒险者公会」与首座中立分会飞地；打通 `Reputation` 职阶晋升与冒险者委托板（复用 `Contracts` + `Party` 协同）+ 客户端面板与名牌徽章。 | Sov-1 | ① 同时加入青岚玩家公会与冒险者公会，验证 `MmoContracts.Relation` 敌我判定零干扰；② 完成委托后声望与复式账本零和审计通过并触发职阶晋升；③ 交战两国玩家在冒险者分会飞地内攻击被拒、照常交接委托。 |
+| **Sov-3：32 m 行政分区与建地政策（NPC 国家主权）** | `WorldServer.Sovereignty` + `ZoneGrid`（按 `world_id` 隔离）；青岚/北原配置城区/高安/低安/零安分区与 `LandPolicy`；`World.Claims` 改吃 `LandPolicy`（吸收旧 `claim_policy`）并开放公会圈地；客户端过境横幅与大地图主权边界图层。 | Sov-1 | ① 城区自由圈地被拒 `:claim_policy_denied`，郊野按限额通过，跨分区认领被拒；② 重启后 `ZoneGrid` 无损恢复；③ Galaxia 浮空岛与主世界同 XZ 坐标分区互不干扰。 |
+| **Sov-4：零安实体主权核心（SovHub）与燃料维护** | 零安片区主权核心结构落盘、锚定公示期、周期物资/能量消耗与边际递增成本、固定攻防易伤窗口、核心被毁/断供触发状态机跃迁；冷重启到期自推进。 | Sov-3 | ① 纯状态机确定性时间推演测试（锚定/断供/修复/易伤窗口/夺取）；② 真实 World 中摧毁核心实体触发 `sovereignty_hub_transition`；③ 停服跨过到期时间戳后冷重启自动推进，零幽灵主权。 |
+| **Sov-5：心血保护（冻结宽限期 + 地块安全打包撤离）** | `Protection` 接入 `active \| frozen_grace`；主权易手/欠租触发冻结（绝热只读、不可强拆）；原主触发 `Parcel` 打包入安全库并清地释放；续租谈判恢复 `active`；宽限期满自动封存释放。 | Sov-3, Sov-4 | ① 主权易手后敌方尝试拆除冻结区建筑被拒 `:protected_region_frozen`；② 原主一键打包导出 `VXPL`、校验建筑完整度并在新地块还原，原地恢复天然基线；③ 宽限期满无人在线时自动封存释放。 |
+| **Sov-6：城区审批流与战区/公会宣战闭环** | 城区地块审批对接 `CityProject` 与国家声望门禁；对接 `Factions.md §5.4` 犯罪/卫兵与 `§7.2` 公会宣战（战争总部 + 续费）。 | Sov-2, Sov-3 | 承接 `Factions.md` P2–P4 验收场景（双客户端城区审批、边境战区据点轮换、宣战预告与结束冷却）。 |
+
+---
+
+## 9. 进度日志
+
+- **2026-12-14**：完成现状调研（核对 `VoxelRegion.{Protection,Access,World.Claims}`、`DataService.{Orgs,Reputation,Contracts}`、`MmoContracts.{Relation,Voxel.Codec}`、`Voxim` 客户端保护区镜像与 `Factions.md`），与用户确认四项核心产品决策（D1–D4），落盘本架构设计决策稿。
+- **2026-12-14（Sov-1 已实现、已实跑）**：完成 **Sov-1（线协议补缺 + 公会职位原子权限 + 在线权限热同步）** 双仓闭环：
+  - **契约与线协议（`mmo_contracts`）**：新增 `MmoContracts.OrgPermissions`（10 项规范原子权限与 `leader / officer / builder / member` 4 个预设职位 SSOT）；扩展 `MmoContracts.Voxel.Codec.encode_protection/1` 与 `decode_protection/1`（保持 37 B 帧长与旧 `0/1/2` 字节逐位兼容，新增 `3 = {:guild, org_id}`、`4 = {:order, org_id}` 与最高位 `0x80 = :frozen_grace`）。
+  - **持久层与公会 RBAC（`data_service`）**：新增迁移 `20261214000002_create_org_roles_and_memberships.exs`（`org_roles` / `org_memberships`）与 `DataService.Schema.{OrgRole,OrgMembership}`；`DataService.Orgs` 实现预设职位幂等初始化、自定义职位、改权、授职、成员权限查询、`inspect_member/1` CLI 诊断与 `profile/1` 权限投影，并记录 `org_membership_changed` / `org_role_permissions_updated` 结构化日志。
+  - **权威授权与在线同步（`voxel_region` / `scene_server` / `world_server`）**：`VoxelRegion.Protection` 与 `World.author_regions/2` 接入 `{:order, org_id}` 与 `:frozen_grace`；`VoxelRegion.Access` 升级为 4-tuple `{:character, cid, guild_id, perms}` 按 `:build_on_guild_plot` 细粒度裁决并在冻结区显式拒绝 `:protected_region_frozen`；`SceneServer.Movement.Player` 补齐 `actor_context` 的 `guild_id` / `guild_permissions` 透传与 `refresh_org_profile/2`；新增 `WorldServer.Orgs` 编排写库并经 `WorldServer.Session.lookup_owners/2` 实时推送在线成员档案（无需重登）。
+  - **客户端（`Voxim` UE 5.8）**：`VoxelProtection.{h,cpp}` 同步编解码 `3/4/0x80`；`VoxelProtectionInteraction.cpp` 补齐 `公会` / `行会` / `（冻结宽限）` HUD 展示与冻结区禁普通释放；`VoximWorldMapWidget.cpp` 区分着色公会/行会/冻结保护区；`VoxelProtectionTests.cpp` 补齐与服务端逐字节一致的扩展手写样本与反例。
+  - **验证证据（先红后绿）**：
+    - 改前红：`mmo_contracts` 4/8 失败、`voxel_region` `access_test` 1 失败、`data_service` `orgs_test` 2 失败；
+    - 改后绿（WSL Linux OTP 29.1.2 / Elixir 1.20.5 + 隔离 `postgres:16-alpine`）：`mmo_contracts`（`org_permissions_test` + `protection_wire_test` + `relation_test`）**14/14**、`data_service`（`orgs_test`）**5/5**、`voxel_region`（`access_test` + `floating_island_f4_f6_test`）**13/13**、`scene_server`（`intent_test`）通过、`world_server`（`orgs_sync_test`）**1/1**；
+    - 客户端（Windows UE 5.8 Win64 Dev）：`VoximEditor` 增量编译成功，`python Docs/R5/tools/run_tests.py filter=Voxim.R8.Protection.` **2/2 通过**（`Voxim.R8.Protection.Wire` + `Voxim.R8.Protection.Mirror`，日志 `D:\hemifuture\Voxim\Saved\Logs\Automation_20261214_043832_b0.log`）。
+  - **残余项**：尚未在双客户端真实运行服上做可视化地图/HUD 实拍验收；待进入 **Sov-2（联盟实体 + 冒险者公会 MVP）**。

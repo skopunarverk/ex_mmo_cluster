@@ -111,9 +111,12 @@ defmodule MmoContracts.ProtectionWireTest do
     for bad <- [
           second <> first,
           second <> second,
-          head <> <<3, 42::64>> <> rect,
+          head <> <<5, 42::64>> <> rect,
+          head <> <<0x80, 0::64, 0::128>>,
           rhead <> <<1, 9::64>> <> binary_part(third, 21, 16),
           head <> <<2, 0::64>> <> rect,
+          head <> <<3, 0::64>> <> rect,
+          head <> <<4, 0::64>> <> rect,
           head <> <<2, 42::64, 15::signed-32, 16::signed-32, -3::signed-32, 31::signed-32>>,
           binary_part(first, 0, 21) <> <<1::32, 0::96>>,
           binary_part(@sample, 0, 110)
@@ -123,5 +126,56 @@ defmodule MmoContracts.ProtectionWireTest do
       assert {:error, :invalid_m1_message} =
                Voxel.Codec.decode_m1(elem(Voxel.Codec.encode_m1(batch(0, bad)), 1))
     end
+  end
+
+  test "Sov-1 扩展：支持公会 {:guild, id} (3)、公共行会 {:order, id} (4) 与冻结宽限标志位 0x80" do
+    # 手写字节（与客户端 Voxim.R8.Protection.Wire 对齐）：
+    # {8,1} 公会 77 活跃 (0x03) (0,0)..(31,31)；
+    # {8,2} 行会 9 活跃 (0x04) (-16,-16)..(-1,-1)；
+    # {8,3} 公会 77 冻结宽限 (0x83) (64,64)..(95,95)。
+    ext_sample =
+      Base.decode16!(
+        "0000000000000008" <>
+          "00000001" <>
+          "03" <>
+          "000000000000004D" <>
+          "00000000" <>
+          "00000000" <>
+          "0000001F" <>
+          "0000001F" <>
+          "0000000000000008" <>
+          "00000002" <>
+          "04" <>
+          "0000000000000009" <>
+          "FFFFFFF0" <>
+          "FFFFFFF0" <>
+          "FFFFFFFF" <>
+          "FFFFFFFF" <>
+          "0000000000000008" <>
+          "00000003" <>
+          "83" <>
+          "000000000000004D" <>
+          "00000040" <>
+          "00000040" <>
+          "0000005F" <>
+          "0000005F"
+      )
+
+    ext_delta = %{
+      {8, 1} => %{holder: {:guild, 77}, min: {0, 0}, max: {31, 31}},
+      {8, 2} => %{holder: {:order, 9}, min: {-16, -16}, max: {-1, -1}},
+      {8, 3} => %{
+        holder: {:guild, 77},
+        min: {64, 64},
+        max: {95, 95},
+        lifecycle: :frozen_grace
+      }
+    }
+
+    assert byte_size(ext_sample) == 3 * 37
+    assert Voxel.Codec.encode_protection(ext_delta) == ext_sample
+    assert Voxel.Codec.decode_protection(ext_sample) == {:ok, ext_delta}
+    assert {:ok, frame} = Voxel.Codec.encode_m1(batch(1, ext_sample))
+    assert {:ok, %{protection: ^ext_sample}} = Voxel.Codec.decode_m1(frame)
   end
 end

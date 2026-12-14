@@ -380,7 +380,8 @@ defmodule VoxelRegion.World do
 
   @doc """
   全局系统作者入口：一笔事务写入受保护区域 `[%{holder, min: {x, z}, max: {x, z}}]`（闭区间宏格，y 不限），
-  holder 为 `:reserved`、`{:character, cid}` 或 `{:guild, org_id}`；与既有区域或彼此重叠时整体拒绝。不经 Gate 暴露。
+  holder 为 `:reserved`、`{:character, cid}`、`{:guild, org_id}` 或 `{:order, org_id}`，可选 `lifecycle: :active | :frozen_grace`；
+  与既有区域或彼此重叠时整体拒绝。不经 Gate 暴露。
   """
   def author_regions(server, regions) do
     if valid_author_regions?(regions),
@@ -390,11 +391,15 @@ defmodule VoxelRegion.World do
 
   defp valid_author_regions?(regions) when is_list(regions) and regions != [] do
     Enum.all?(regions, fn
-      %{holder: holder, min: {min_x, min_z}, max: {max_x, max_z}}
+      %{holder: holder, min: {min_x, min_z}, max: {max_x, max_z}} = r
       when is_integer(min_x) and is_integer(min_z) and is_integer(max_x) and is_integer(max_z) ->
+        lifecycle = Map.get(r, :lifecycle, :active)
+
         (holder == :reserved or
            match?({:character, cid} when is_integer(cid) and cid > 0, holder) or
-           match?({:guild, org_id} when is_integer(org_id) and org_id > 0, holder)) and
+           match?({:guild, org_id} when is_integer(org_id) and org_id > 0, holder) or
+           match?({:order, org_id} when is_integer(org_id) and org_id > 0, holder)) and
+          lifecycle in [:active, :frozen_grace] and
           min_x <= max_x and min_z <= max_z
 
       _ ->
@@ -2044,13 +2049,20 @@ defmodule VoxelRegion.World do
       regions
       |> Enum.with_index(1)
       |> Enum.map_reduce(state.protection, fn {r, n}, p ->
-        region = %{
-          holder: r.holder,
-          min: r.min,
-          max: r.max,
-          created_seq: state.seq + 1,
-          created_by: nil
-        }
+        region =
+          %{
+            holder: r.holder,
+            min: r.min,
+            max: r.max,
+            created_seq: state.seq + 1,
+            created_by: nil
+          }
+          |> then(fn base ->
+            case Map.get(r, :lifecycle) do
+              :frozen_grace -> Map.put(base, :lifecycle, :frozen_grace)
+              _ -> base
+            end
+          end)
 
         {{{state.seq + 1, n},
           if(Protection.overlaps?(p, r.min, r.max), do: :overlap, else: region)},

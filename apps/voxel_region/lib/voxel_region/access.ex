@@ -10,7 +10,7 @@ defmodule VoxelRegion.Access do
 
   | 主体 | 由谁构造 | 含义 |
   |---|---|---|
-  | `{:character, cid}` / `{:character, cid, guild_id}` | 角色 owner（玩家与 NPC 走同一条角色路径） | 以角色身份行事，受保护区约束；携带非空 `guild_id` 时同时具备对应 `{:guild, guild_id}` 组织区域写权 |
+  | `{:character, cid}` / `{:character, cid, guild_id}` / `{:character, cid, guild_id, guild_perms}` | 角色 owner（玩家与 NPC 走同一条角色路径） | 以角色身份行事，受保护区约束；携带 `guild_perms` 时仅在包含 `:build_on_guild_plot` 时具备对应 `{:guild, guild_id}` 写权；历史 3-tuple 仅向后兼容旧夹具 |
   | `{:genesis, cid}` | NPC Body，仅当注册表授予创世 | 创世 NPC 的原始地形编辑，仍受保护区约束 |
   | `:operator` | World 的运维 / 作者公共 API（release rpc、维护脚本） | 不受保护区约束 |
   | `:system` | World 内部与区域流（装页、窗口、物理推进） | 不经授权；跨区域靠物理隔离 |
@@ -24,11 +24,13 @@ defmodule VoxelRegion.Access do
   `access_test.exs` 会对照 `World.Closure.registered_entries/0` 报出漏登记的消息。
   """
   require Logger
+  alias MmoContracts.OrgPermissions
   alias VoxelRegion.Protection
 
   @type principal ::
           {:character, integer()}
           | {:character, integer(), integer() | nil}
+          | {:character, integer(), integer() | nil, [OrgPermissions.permission()]}
           | {:genesis, integer()}
           | :operator
           | :system
@@ -249,22 +251,45 @@ defmodule VoxelRegion.Access do
   end
 
   @doc """
-  从角色上下文 map 构造受保护区主体：携带正整数 `guild_id` 时返回 `{:character, cid, guild_id}`，
-  否则退回 `{:character, cid}`，供 World 与各玩法适配层统一复用（DRY）。
+  从角色上下文 map 构造受保护区主体：
+  - 携带正整数 `guild_id` 且提供 `:guild_permissions`（含空列表）时返回 `{:character, cid, guild_id, perms}`，
+    按细粒度职位权限 `:build_on_guild_plot` 裁决 `{:guild, guild_id}` 写权；
+  - 仅携带正整数 `guild_id`（旧夹具未提供 `:guild_permissions`）时返回 `{:character, cid, guild_id}`；
+  - 否则退回 `{:character, cid}`。
   """
-  @spec character_principal(%{required(:cid) => integer(), optional(:guild_id) => integer() | nil}) ::
-          principal()
+  @spec character_principal(%{
+          required(:cid) => integer(),
+          optional(:guild_id) => integer() | nil,
+          optional(:guild_permissions) => [OrgPermissions.permission()] | MapSet.t() | nil
+        }) :: principal()
+  def character_principal(%{cid: cid, guild_id: gid, guild_permissions: perms})
+      when is_integer(gid) and gid > 0 and (is_list(perms) or is_struct(perms, MapSet)),
+      do: {:character, cid, gid, perms}
+
   def character_principal(%{cid: cid, guild_id: gid}) when is_integer(gid) and gid > 0,
     do: {:character, cid, gid}
 
   def character_principal(%{cid: cid}), do: {:character, cid}
 
   @doc """
-  主体能否改这些宏格（保护区）。运维与系统不受保护区约束；角色与创世 NPC 只能改野外和自己持有的区域。
+  主体能否改这些宏格（保护区）。运维与系统不受保护区约束；角色与创世 NPC 只能改野外和自己持有且未冻结的区域。
   只查询、不记日志：玩法挑选落点时用（例如死亡掉落找一格能放的）。要拒绝请求时用 `authorize_cells/4`。
   """
   @spec writable?(principal(), map(), [{integer(), integer(), integer()}]) :: boolean()
   def writable?(principal, _protection, _cells) when principal in [:operator, :system], do: true
+
+  def writable?({:character, cid, guild_id, perms}, protection, cells)
+      when is_integer(guild_id) and guild_id > 0 do
+    holders =
+      if OrgPermissions.has?(perms, :build_on_guild_plot),
+        do: [{:character, cid}, {:guild, guild_id}],
+        else: [{:character, cid}]
+
+    Protection.permitted?(protection, holders, cells)
+  end
+
+  def writable?({:character, cid, _guild_id, _perms}, protection, cells),
+    do: Protection.permitted?(protection, {:character, cid}, cells)
 
   def writable?({:character, cid, guild_id}, protection, cells) when is_integer(guild_id),
     do: Protection.permitted?(protection, [{:character, cid}, {:guild, guild_id}], cells)
@@ -275,18 +300,25 @@ defmodule VoxelRegion.Access do
   def writable?({kind, cid}, protection, cells) when kind in [:character, :genesis],
     do: Protection.permitted?(protection, {:character, cid}, cells)
 
-  @doc "同 `writable?/3`，不可写时记拒绝日志并返回 `{:error, :protected_region}`。"
+  @doc "同 `writable?/3`，不可写时记拒绝日志并返回 `{:error, :protected_region | :protected_region_frozen}`。"
   @spec authorize_cells(
           principal(),
           map(),
           [{integer(), integer(), integer()}],
           action() | :commit
         ) ::
-          :ok | {:error, :protected_region}
+          :ok | {:error, :protected_region | :protected_region_frozen}
   def authorize_cells(principal, protection, cells, action) do
-    if writable?(principal, protection, cells),
-      do: :ok,
-      else: deny(principal, action, :protected_region)
+    if writable?(principal, protection, cells) do
+      :ok
+    else
+      reason =
+        if Protection.any_frozen?(protection, cells),
+          do: :protected_region_frozen,
+          else: :protected_region
+
+      deny(principal, action, reason)
+    end
   end
 
   @doc """
@@ -294,7 +326,7 @@ defmodule VoxelRegion.Access do
   运维与系统不受保护区约束；没有保护区时直接通过。写集 `cells` 是零元函数，只在需要判定时才计算。
   """
   @spec authorize_writes(principal(), map(), (-> Enumerable.t())) ::
-          :ok | {:error, :protected_region}
+          :ok | {:error, :protected_region | :protected_region_frozen}
   def authorize_writes(principal, protection, cells) do
     cond do
       principal in [:operator, :system] -> :ok
@@ -303,6 +335,7 @@ defmodule VoxelRegion.Access do
     end
   end
 
+  defp kind({:character, _cid, _guild_id, _perms}), do: :character
   defp kind({:character, _cid, _guild_id}), do: :character
   defp kind({kind, _cid}), do: kind
   defp kind(kind) when is_atom(kind), do: kind

@@ -5,8 +5,10 @@ defmodule VoxelRegion.Protection do
 
   - 区域 = x/z 闭区间宏格矩形，y 不限；`%{holder, min: {x, z}, max: {x, z}, created_seq, created_by}`，
     id `{创建事务 seq, 序号}`。区域两两不重叠；不在任何区域内的格是野外（holder nil），任何人可改。
-  - 持有者 holder：`{:character, cid}` | `{:guild, org_id}` | `:reserved`；类型保持开放（以后的政体/联盟区域加新 holder 形式），
+  - 持有者 holder：`{:character, cid}` | `{:guild, org_id}` | `{:order, org_id}` | `:reserved`；类型保持开放（以后的政体/联盟区域加新 holder 形式），
     本模块只比较相等，不含任何玩家规则。认领工具（上限、面积、占用）与作者保留入口是调用方的两个适配。
+  - 生命周期 lifecycle：缺省或 `:active` 为正常可写；`:frozen_grace` 为主权易手/欠租后的冻结宽限期，
+    物理边界仍保持绝热隔离，但对所有角色主体禁止写入（仅 `:operator` / `:system` 可安全打包清理）。
   - 查询索引：256 m × 256 m 地面桶 → 与之相交的区域 id 列表；一次查询 = 一次 map 读取 + 桶内少量矩形包含判断。
     没有区域时所有查询直接返回（物理与无此功能时逐位相同）。
   只做值计算，不读取 World、不分配序号。
@@ -43,15 +45,33 @@ defmodule VoxelRegion.Protection do
   @doc "两格持有者相同（含同为野外）才互相连通；物理边界过滤的唯一判据。"
   def same_holder?(p, a, b), do: empty?(p) or holder(p, a) == holder(p, b)
 
+  @doc "宏格所在区域是否处于冻结宽限期（`:frozen_grace`）；野外或活跃区返回 false。"
+  def frozen?(p, cell) do
+    case region_at(p, cell) do
+      {_, %{lifecycle: :frozen_grace}} -> true
+      _ -> false
+    end
+  end
+
+  @doc "受影响格中是否存在处于冻结宽限期的区域。"
+  def any_frozen?(p, cells), do: not empty?(p) and Enum.any?(cells, &frozen?(p, &1))
+
   @doc """
-  每个受影响格都是野外或属于允许的持有者（单个 holder 或 holder 列表，如角色自身与所属公会）时允许；
+  每个受影响格都是野外，或属于允许的持有者（单个 holder 或 holder 列表，如角色自身与所属公会）且不处于冻结宽限期时允许；
   只读查询不经此判定。
   """
-  def permitted?(p, holders, cells) when is_list(holders),
-    do: empty?(p) or Enum.all?(cells, &(holder(p, &1) in [nil | holders]))
+  def permitted?(p, holders, cells) when is_list(holders) do
+    empty?(p) or
+      Enum.all?(cells, fn cell ->
+        case region_at(p, cell) do
+          nil -> true
+          {_, %{lifecycle: :frozen_grace}} -> false
+          {_, %{holder: h}} -> h in holders
+        end
+      end)
+  end
 
-  def permitted?(p, holder, cells),
-    do: empty?(p) or Enum.all?(cells, &(holder(p, &1) in [nil, holder]))
+  def permitted?(p, holder, cells), do: permitted?(p, [holder], cells)
 
   @doc "矩形 {min, max}（闭区间）是否与任一既有区域相交。"
   def overlaps?(p, {x0, z0} = min, {x1, z1} = max) do

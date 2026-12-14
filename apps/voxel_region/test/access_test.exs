@@ -185,6 +185,66 @@ defmodule VoxelRegion.AccessTest do
     refute VoxelRegion.Protection.same_holder?(p, {21, 1008, 1}, {55, 1008, 5})
   end
 
+  test "Sov-1 公会细粒度职位权限、行会飞地 {:order, id} 与冻结宽限区 :frozen_grace" do
+    p =
+      VoxelRegion.Protection.apply(
+        VoxelRegion.Protection.new(),
+        %{
+          {1, 1} => %{
+            holder: {:guild, 77},
+            min: {20, 0},
+            max: {39, 19},
+            created_seq: 1,
+            created_by: nil
+          },
+          {2, 1} => %{
+            holder: {:order, 9},
+            min: {60, 0},
+            max: {79, 19},
+            created_seq: 2,
+            created_by: nil
+          },
+          {3, 1} => %{
+            holder: {:character, 101},
+            min: {100, 0},
+            max: {119, 19},
+            lifecycle: :frozen_grace,
+            created_seq: 3,
+            created_by: 101
+          }
+        }
+      )
+
+    plain_member = Access.character_principal(%{cid: 101, guild_id: 77, guild_permissions: []})
+
+    builder =
+      Access.character_principal(%{
+        cid: 102,
+        guild_id: 77,
+        guild_permissions: [:build_on_guild_plot]
+      })
+
+    # 无 build_on_guild_plot 权限的同公会成员不能改公会地块；授予权限后可改
+    refute Access.writable?(plain_member, p, [{25, 0, 5}])
+    assert Access.writable?(builder, p, [{25, 0, 5}])
+
+    # 公共行会（冒险者公会）飞地对角色主体只读，运维可改
+    refute Access.writable?(builder, p, [{65, 0, 5}])
+    assert Access.writable?(:operator, p, [{65, 0, 5}])
+
+    # 冻结宽限区连原主都不可写，返回明确 :protected_region_frozen，运维仍可操作（用于安全打包清理）
+    refute Access.writable?(plain_member, p, [{105, 0, 5}])
+    assert Access.writable?(:operator, p, [{105, 0, 5}])
+
+    capture_log(fn ->
+      assert {:error, :protected_region} =
+               Access.authorize_cells(plain_member, p, [{25, 0, 5}], :character_intent)
+
+      assert {:error, :protected_region_frozen} =
+               Access.authorize_cells(plain_member, p, [{105, 0, 5}], :character_intent)
+    end)
+  end
+
   # 两个执行点之外不再判保护区：规则只在 Access，提交只经 World.Log 一个入口。
   test "保护区判定只在 Access，日志追加只在 World.Log" do
     lib = Path.join(__DIR__, "../lib")
