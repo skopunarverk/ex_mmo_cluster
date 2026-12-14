@@ -10,7 +10,7 @@ doc_type: architecture-decision
 
 > **分类**：全局系统架构设计（跨 `mmo_contracts`、`data_service`、`world_server`、`scene_server`、`voxel_region`、`gate_server` 与 `Voxim` 客户端）。
 >
-> **状态**：**Sov-1（双仓已提交：`ex_mmo_cluster b8c4693b` / `Voxim 0c9c9ea6`）与 Sov-2（服务端已实现并实跑全绿）均已落地（2026-12-14）**；Sov-3–Sov-6 待按片推进。
+> **状态**：**Sov-1（`b8c4693b` / `0c9c9ea6`）、Sov-2（`871d3d5c`）与 Sov-3（32 m 行政分区、建地政策与公会圈地）均已实现并实跑全绿（2026-12-14）**；Sov-4–Sov-6 待按片推进。
 >
 > **前置事实与相关文档**：
 > - 阵营与关系蓝图：[`../../../Voxim/Docs/Factions.md`](../../../../Voxim/Docs/Factions.md)（P1 已上线：[`orgs`](../../../apps/data_service/priv/repo/migrations/20261007000001_create_orgs.exs) / [`MmoContracts.Relation`](../../../apps/mmo_contracts/lib/mmo_contracts/relation.ex)）
@@ -372,3 +372,11 @@ stateDiagram-v2
     - 改前红：`mmo_contracts/order_ranks_test` 0/2、`data_service/orders_and_alliances_test` 0/2；
     - 改后绿（WSL Linux OTP 29.1.2 / Elixir 1.20.5 + 隔离 `postgres:16-alpine`）：`mmo_contracts` **21/21**、`data_service` **7/7**、`voxel_region` **13/13**、`world_server` **3/3**（合计 **44/44 全绿**，零警告，复式账本 `audit_zero_sum` 严格 `total_balance == 0`）。
   - **残余项**：客户端冒险者公会委托板 UI 面板与名牌徽章展示、以及战斗链路直接接入 `Protection.enclave_truce?/3` 留作 Sov-2 交互展示/Sov-6 战斗合法性闭环衔接。
+- **2026-12-14（Sov-3 已实现、已实跑）**：完成 **Sov-3（32 m 行政分区 `ZoneGrid` + 统一建地政策 `LandPolicy` + 公会圈地与跨 `world_id` 隔离）**：
+  - **纯契约（`mmo_contracts`）**：新增 `MmoContracts.Sovereignty`（32 m 网格 `cell_of/2` / `cells_in_rect/2`、5 级安全区默认建地政策、禁建圆盘、跨主权/跨安全等级拒绝与公会 `:claim_guild_plot` 裁决 `evaluate_claim/4`）；在 `MmoContracts.StateRegistry` 登记 `DataService.Sovereignty`。
+  - **持久化与 O(1) 索引（`data_service` / `world_server`）**：新增迁移 `20261214000004_create_sovereignty_zones.exs`（`sovereignty_zones` / `sovereignty_zone_cells`，按 `world_id` 严格隔离）、`DataService.Sovereignty` 与 `WorldServer.Sovereignty`（ETS 读并发缓存，支持冷重启全量恢复、主世界/浮空岛同 XZ 隔离与 `transfer_zone` 原子切主权日志 `sovereignty_zone_changed`）。
+  - **建地政策与公会圈地接入（`voxel_region` / `scene_server`）**：`VoxelRegion.World.Claims` 扩展 `claim_policy` 支持注入式 `fun/4` 回调（零反向依赖 `WorldServer`，兼容浮空岛静态 map），新增 `World.claim_guild_region/5` 并同步登记至 `Access`（`:character_intent`）与 `Closure`；`SceneServer.Movement.Player.actor_context/2` 补齐 `nation_id` 透传。
+  - **验证证据（先红后绿）**：
+    - 改前红：`mmo_contracts/sovereignty_test` 0/3；
+    - 改后绿（WSL Linux OTP 29.1.2 / Elixir 1.20.5 + 隔离 `postgres:16-alpine`）：`mmo_contracts` **24/24**、`voxel_region`（`access_test` + `floating_island_f4_f6_test`）**13/13**、`world_server`（`sovereignty_test` + `orgs_sync_test` + `orders_and_enclave_test`）**5/5**（含真实 `VoxelRegion.World` 公会圈地与冷重启恢复，零警告）。
+  - **残余项**：客户端过境横幅与大地图主权边界图层待随线协议同步阶段补齐；下一片进入 **Sov-4（零安实体主权核心 SovHub + 燃料维护与定时状态机）**。

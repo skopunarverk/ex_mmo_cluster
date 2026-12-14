@@ -90,6 +90,7 @@ defmodule VoxelRegion.World.Closure do
       {:liquid_activity, 0},
       {:source, 0},
       {:author_regions, 2},
+      {:claim_guild_region, 5},
       {:magic_range, 0},
       {:magic_digest, 0},
       {:validate_spell_program, 3},

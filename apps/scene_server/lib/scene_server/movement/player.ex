@@ -2446,8 +2446,9 @@ defmodule SceneServer.Movement.Player do
       # 施法者身份（魔法 v2 切片 7，决策稿 Q7-2）：入场时由入口声明的角色 kind（`Scene.join` 一处映射，客户端不能自报），
       # World 的分区准入按它区分玩家与 NPC 配额（`VoxelRegion.World.MagicAdmission`）。
       controller: controller(state),
-      # 角色阵营与公会职位原子权限（Sov-1）：由 `state.profile` 权威派生，随在线权限热同步即时更新。
+      # 角色阵营与公会职位原子权限（Sov-1 / Sov-3）：由 `state.profile` 权威派生，随在线权限热同步即时更新。
       guild_id: get_in(state.profile || %{}, [:guild, :id]),
+      nation_id: get_in(state.profile || %{}, [:nation, :id]),
       guild_permissions: Map.get(state.profile || %{}, :guild_permissions, [])
     })
   end

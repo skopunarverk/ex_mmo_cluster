@@ -85,6 +85,13 @@ defmodule MmoContracts.StateRegistry do
       app: :data_service,
       spec: "国家主权与公会结构 Sov-2",
       note: "非排他公共/行业行会（冒险者公会等）成员职阶与徽章状态（order_memberships）PostgreSQL 真值"
+    },
+    %{
+      holder: DataService.Sovereignty,
+      state_class: :durable_authoritative,
+      app: :data_service,
+      spec: "国家主权与公会结构 Sov-3",
+      note: "按 world_id 隔离的 32 m 行政分区表（sovereignty_zones / sovereignty_zone_cells）PostgreSQL 真值"
     }
   ]
 

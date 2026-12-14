@@ -4,6 +4,9 @@ defmodule VoxelRegion.World.Claims do
 
   由 `VoxelRegion.World` 拆出的状态函数：输入与返回都是 World 状态，真值归属与调用时机仍由 World 决定。
   """
+  alias MmoContracts.OrgPermissions
+  alias MmoContracts.Sovereignty, as: SovereigntyContract
+  alias VoxelRegion.Access
   alias VoxelRegion.Attachments
   require Logger
   alias VoxelRegion.Damage
@@ -72,7 +75,8 @@ defmodule VoxelRegion.World.Claims do
           length(Protection.held(p, holder)) >= tool["region_max_count"] ->
             {:reply, {:error, :region_limit}, state}
 
-          (policy_error = check_claim_policy(Map.get(state, :claim_policy), actor, min, max)) !=
+          (policy_error =
+             check_claim_policy(Map.get(state, :claim_policy), actor, min, max, :character)) !=
               :ok ->
             {:reply, policy_error, state}
 
@@ -93,7 +97,8 @@ defmodule VoxelRegion.World.Claims do
       Protection.holder(p, cell) != nil ->
         {:reply, {:error, :region_overlap}, state}
 
-      (policy_error = check_claim_policy_point(Map.get(state, :claim_policy), actor, cell)) != :ok ->
+      (policy_error =
+         check_claim_policy_point(Map.get(state, :claim_policy), actor, cell, :character)) != :ok ->
         {:reply, policy_error, state}
 
       true ->
@@ -101,10 +106,79 @@ defmodule VoxelRegion.World.Claims do
     end
   end
 
-  # 世界级认领准入（F4 浮空岛主城核心禁认领区 + 可选限本公会成员认领；主世界 claim_policy 为 nil 零开销通过）。
-  defp check_claim_policy(nil, _actor, _min, _max), do: :ok
+  @default_guild_max_area_m2 1_000_000
+  @default_guild_max_count 10
 
-  defp check_claim_policy(policy, actor, {x0, z0}, {x1, z1}) when is_map(policy) do
+  @doc """
+  公会圈地提交（Sov-3）：持 `:claim_guild_plot` 权限的公会成员在建地政策允许区域内落盘 `{:guild, guild_id}` 保护区。
+  校验顺序：权限 → 矩形/面积/数量上限 → 主权建地政策（`claim_policy`）→ 防重叠 → 防圈占他人建筑。
+  """
+  def claim_guild_region(before, state, actor, {x0, z0} = min_xz, {x1, z1} = max_xz, opts \\ [])
+      when is_map(actor) and is_integer(x0) and is_integer(z0) and is_integer(x1) and
+             is_integer(z1) do
+    guild_id = Map.get(actor, :guild_id)
+    perms = Map.get(actor, :guild_permissions, [])
+    max_area = Keyword.get(opts, :max_area_m2, @default_guild_max_area_m2)
+    max_count = Keyword.get(opts, :max_count, @default_guild_max_count)
+    p = state.protection
+
+    cond do
+      x0 > x1 or z0 > z1 ->
+        {:reply, {:error, :invalid_region}, state}
+
+      not (is_integer(guild_id) and guild_id > 0) or
+          not OrgPermissions.has?(perms, :claim_guild_plot) ->
+        {:reply, {:error, :guild_claim_permission_required}, state}
+
+      true ->
+        holder = {:guild, guild_id}
+
+        region = %{
+          holder: holder,
+          min: min_xz,
+          max: max_xz,
+          created_seq: state.seq + 1,
+          created_by: Map.get(actor, :cid)
+        }
+
+        cond do
+          Protection.area(region) > max_area ->
+            {:reply, {:error, :region_too_large}, state}
+
+          length(Protection.held(p, holder)) >= max_count ->
+            {:reply, {:error, :region_limit}, state}
+
+          (policy_error =
+             check_claim_policy(Map.get(state, :claim_policy), actor, min_xz, max_xz, :guild)) !=
+              :ok ->
+            {:reply, policy_error, state}
+
+          Protection.overlaps?(p, min_xz, max_xz) ->
+            {:reply, {:error, :region_overlap}, state}
+
+          region_occupied?(state, region, Map.get(actor, :cid)) ->
+            {:reply, {:error, :region_occupied}, state}
+
+          true ->
+            commit_protection(
+              before,
+              state,
+              Access.character_principal(actor),
+              %{{state.seq + 1, 1} => region}
+            )
+        end
+    end
+  end
+
+  # 世界级认领准入：支持 Sov-3 注入的 `ZoneGrid` 建地政策回调（`fun/4`）以及 F4 浮空岛静态 map 策略。
+  defp check_claim_policy(nil, _actor, _min, _max, _holder_kind), do: :ok
+
+  defp check_claim_policy(policy_fn, actor, min_xz, max_xz, holder_kind)
+       when is_function(policy_fn, 4) do
+    policy_fn.(actor, min_xz, max_xz, holder_kind)
+  end
+
+  defp check_claim_policy(policy, actor, {x0, z0}, {x1, z1}, _holder_kind) when is_map(policy) do
     req_guild = Map.get(policy, :required_guild_id)
     forbid_r = Map.get(policy, :forbidden_radius_m, 0)
 
@@ -112,7 +186,8 @@ defmodule VoxelRegion.World.Claims do
       is_integer(req_guild) and req_guild > 0 and Map.get(actor, :guild_id) != req_guild ->
         {:error, :guild_membership_required}
 
-      is_integer(forbid_r) and forbid_r > 0 and rect_intersects_disk?({x0, z0}, {x1, z1}, forbid_r) ->
+      is_integer(forbid_r) and forbid_r > 0 and
+          SovereigntyContract.rect_intersects_disk?({x0, z0}, {x1, z1}, forbid_r) ->
         {:error, :claim_forbidden_zone}
 
       true ->
@@ -120,27 +195,10 @@ defmodule VoxelRegion.World.Claims do
     end
   end
 
-  defp check_claim_policy_point(nil, _actor, _cell), do: :ok
+  defp check_claim_policy_point(nil, _actor, _cell, _holder_kind), do: :ok
 
-  defp check_claim_policy_point(policy, actor, {x, _y, z}),
-    do: check_claim_policy(policy, actor, {x, z}, {x, z})
-
-  # 闭区间矩形 [x0..x1] × [z0..z1] 与圆心在原点、半径 r 的禁认领圆盘精确相交判定。
-  defp rect_intersects_disk?({x0, z0}, {x1, z1}, r) do
-    nx = cond do
-      x1 < 0 -> x1
-      x0 > 0 -> x0
-      true -> 0
-    end
-
-    nz = cond do
-      z1 < 0 -> z1
-      z0 > 0 -> z0
-      true -> 0
-    end
-
-    nx * nx + nz * nz <= r * r
-  end
+  defp check_claim_policy_point(policy, actor, {x, _y, z}, holder_kind),
+    do: check_claim_policy(policy, actor, {x, z}, {x, z}, holder_kind)
 
   # 矩形内有别的角色花材料放下的格或他人建造的 Prefab 实例时不能认领；作者格与天然地形不算占用。
   def region_occupied?(state, region, cid) do

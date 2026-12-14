@@ -389,6 +389,17 @@ defmodule VoxelRegion.World do
       else: {:error, :invalid_region}
   end
 
+  @doc """
+  全局系统角色意图（Sov-3）：持 `:claim_guild_plot` 权限的公会成员在允许分区内以公会名义圈定 `{:guild, guild_id}` 保护区。
+  """
+  def claim_guild_region(server, actor, min_xz, max_xz, opts \\ []) do
+    VoxelRegion.World.PageLoad.call(
+      server,
+      {:claim_guild_region, actor, min_xz, max_xz, opts},
+      300_000
+    )
+  end
+
   defp valid_author_regions?(regions) when is_list(regions) and regions != [] do
     Enum.all?(regions, fn
       %{holder: holder, min: {min_x, min_z}, max: {max_x, max_z}} = r
@@ -1449,6 +1460,7 @@ defmodule VoxelRegion.World do
     :parcel_install,
     :beacon_install,
     :author_regions,
+    :claim_guild_region,
     :liquid_experiment,
     :thermal_experiment,
     :publish_properties,
@@ -2072,6 +2084,10 @@ defmodule VoxelRegion.World do
     if Enum.any?(delta, &(elem(&1, 1) == :overlap)),
       do: {:reply, {:error, :region_overlap}, state},
       else: Claims.commit_protection(state, state, :operator, Map.new(delta))
+  end
+
+  defp call({:claim_guild_region, actor, min_xz, max_xz, opts}, _, state) do
+    Claims.claim_guild_region(state, state, actor, min_xz, max_xz, opts)
   end
 
   defp call(:magic_range, _, state),
