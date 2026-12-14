@@ -416,6 +416,70 @@ GeoAnchor {
   3. 复审将 `Voxim-city-planner` 合回主仓 `../Voxim`、退役历史一次性 `VCTY` 脚本并在用户批准后推送。
 - 详细接力索引与试用操作说明同步维护于 [`_session-handoff.md`](./_session-handoff.md)。
 
+---
+
+### 2026-12-11 · 城市规划台 QoL 品质提升（UI 响应指示度 + 地形周边过渡算法 + 丝滑相机 + Prefab 作品库直摆，已实现、已实跑单测）
+
+- **证据优先调研结论（`AGENTS.md §2.2 #8`）**：
+  - **抬升/整平地块时周边地形是否需要自动过渡？需要，且须按城市语义分三态正交策略**（调研对照 *Cities: Skylines I/II* 地形整平与路网放坡、*Timberborn* 体素阶梯挡土台、*Anno 1800* 建筑自动石质基座与土木工程 Cut-and-Fill 休止角放坡算法）：
+    1. `retaining_wall`（垂直挡土墙）：高密度城区/内堡/广场默认，严格零外溢、不侵占相邻地块（保持既有手算契约）；
+    2. `natural_slope`（自然休止角放坡）：城郊/园林/自然台地默认，按全仓 `20.5°`（`tan(20.5°) ≈ 0.374`，水平外扩封顶 `24 m`）对多边形外侧自动执行填方护坡与挖方削坡，确保角色无需楼梯可直接步行上下，彻底消除 90° 裸切悬崖；
+    3. `buttress`（扶壁护坡）：山城高差台地（高差 `≥ 2 m`），沿边界按 `4 m` 韵律外伸一至二阶石质扶壁（高差 `≥ 5 m` 自动生成二阶低墩）。
+  - **相机人体工学依据**（对照 *Cities: Skylines II* 社区停顿感复盘、*Anno 1800* 与 *Blender* 视口标准）：采用帧率无关指数阻尼平滑（`k = 15`）、中键抓地平移（Pan-to-Grab）+ 右键轨道旋转、向光标平滑缩放（Zoom-to-Cursor）、焦点高度自动跟贴地形且机位强制高于地表 `≥ 4 m` 防穿模、`Birdseye ↔ OrthoTop` 保留当前焦点、`F` 聚焦选中与 `Home` 重置上北全景。
+- **双仓核心改动**：
+  - **`ex_mmo_cluster`**：[`apps/voxel_region/lib/voxel_region/city_plan/compiler.ex`](../../../apps/voxel_region/lib/voxel_region/city_plan/compiler.ex) 补齐 `apply_terrace_pad/2` 的 `natural_slope`（填/挖双侧 `≤ 20.5°` 放坡）与 `buttress`（周期二阶石扶壁）确定性编译；[`city_plan_compiler_test.exs`](../../../apps/voxel_region/test/city_plan_compiler_test.exs) 新增手算单测（先红后绿）。
+  - **`Voxim-city-planner`（分支 `feat/city-planner-p1`）**：
+    - `VoximCityPlanData.{h,cpp}`：新增 `EstimateTerraceTransitionRadiusM`、`DoesSegmentCrossChannel`、`CountWallRoadCrossings`、`CheckFootprintPlacement`（平地 / 需自动石基座 / 重叠冲突三态实时评估）、`EditUpdateTerrace`、`EditAddChannelSegment`、`EditAddDistrictRect`、`EditAddPrefabPlacement`（一步直摆真实 VXPD）、`EditResizeMassing`、`EditDuplicateMassing`，以及 `HitTestPlanXZ` / `EditDeleteEntity` 对 `channel` 与 `district` 的完整支持；
+    - `VoximCityPlanSandboxActor.{h,cpp}`：落地指数阻尼相机、中键抓地平移、滚轮向光标缩放、地形贴地防穿模、`F`/`Home`/`F1`/`M`/`L`/`Ctrl+D` 快捷操作，修复靠近道路时按 `R` 旋转被自动临街静默覆盖的问题（改为叠加 90° 偏置），新增 `GhostWarning` / `HoverOutline` / `BoundMassingOutline` 三维可视化（自然放坡外扩坡脚圈、斜坡自动石基座预览、已绑 VXPD 翠玉轮廓与未绑白模区分），并接入 `UVoxelInteractionComponent` 已加载作品库 + 本图已有 VXPD 供一键直摆；
+    - `VoximCityPlanWidget.{h,cpp}`：全部按钮升级为带实时悬停亮边/背景提亮/按压反馈与中文 Tooltip 的响应式控件，新增视口顶部非阻塞实时光标遥测条（坐标/坡度/吸附/预演结果）、底部按工具切换的动态上下文子选项条（含台地/河渠、三种边坡模式、匹配地形均高、路宽/等级、7 类坊区、体量预设与 VXPD 作品库选择器）、右侧检视器快捷编辑按钮、语义着色状态横幅、未保存 `*` 与撤销深度读数、顶栏 `[× 退出]` 与 `F1` 快捷键速查卡；
+    - `VoximCityPlanTests.cpp`：新增 `Voxim.CityPlan.EarthworkAndPrefabQoL` 无头单测。
+- **实跑验证证据**：
+  - **WSL Linux 服务端**：`MIX_ENV=test mix compile --warnings-as-errors` 零警告、`mix format --check-formatted` 通过，`city_plan_{compiler,bulk_fill,export_a_world}_test` **7/7 全部通过**；
+  - **Windows UE 5.8 客户端（`Voxim-city-planner`）**：`VoximEditor Win64 Development` 编译成功（城市规划模块零警告）；`python Docs/R5/tools/run_tests.py filter=Voxim.CityPlan.` **7/7 全部通过**（`completed=7 failed=0 missing=0 unexpected=0 rc=0`，日志 `Saved/Logs/Automation_20261210_222503_b0.log`）。
+  - **边界说明**：本轮验证为算法单测 + 服务端集成测试 + UE 编译与无头自动化单测，尚未执行 Real-RHI 实机视口人工录屏/截图验收（留待用户直接打开 `Voxim-city-planner` 实操体验）。
+
+---
+
+### 2026-12-11 · 架构升级：双端物理分层清场 + 编辑器地块副本 SSOT（WYSIWYG 沙盒与真实涌现）
+
+- **问题根因与用户拍板方向**：
+  1. 早期规划台直接在未修改的活世界森林上叠画客户端近似蓝图，既导致编辑期「树干/树冠与路墙交错」，又被迫在客户端复制近似高程/城墙逻辑，违背单点编译器 SSOT；
+  2. 用户拍板：**将待建设地块从活世界复制一份为编辑器工作副本（Sandbox Working Copy SSOT），支持随时「刷新外部变化」同步活世界最新 `seq`，编辑器视口直接渲染真实副本（含真实电路/照明/热/液涌现），彻底实现所见即所得（WYSIWYG）**。
+- **架构与正交边界（零篡改活世界、零双编译器漂移）**：
+
+```mermaid
+flowchart LR
+  Live["活世界权威 VoxelRegion.World<br/>(只读外部真值)"]
+  Base["BaseSiteSnapshot<br/>parcel_export(box) @ source_seq"]
+  Plan["声明式 CityPlan v1"]
+  Sandbox["VoxelRegion.CityPlan.Sandbox<br/>隔离真实 World (WorldRegistry world_id)<br/>保留完整电路/照明/热/液涌现 + 增量 Diff 提交"]
+  Client["Voxim AVoxelWorldActor<br/>挂载 CityPlanSandboxWorld (?world_id=...)<br/>按 dirty_regions 局部重载"]
+
+  Live -->|"open / refresh"| Base
+  Base --> Sandbox
+  Plan -->|"apply_plan (仅提交差异格与差异 Prefab)"| Sandbox
+  Sandbox -->|"既有 /ingame/voxel/regions?world_id=..."| Client
+  Sandbox -->|"publish (VXPL -> parcel_install/4)"| Live
+```
+
+- **核心设计要点**：
+  1. **物理分层（已完成）**：`MmoContracts.VoxelMaterialCatalog.natural_vegetation?/1` 与客户端 `MaterialIsNaturalVegetation` 作为 SSOT 跳过野生树干/树叶/花草；编译器实现裸地/植被分离、断干树冠半径 `3 m` 联动清叶、3 m 砌石/条石垛口城墙（中轴断面统一顶高、实心扎根基脚、跨渠水门拱洞）。
+  2. **服务端 `VoxelRegion.CityPlan.Sandbox`（本轮落地）**：
+     - 独立 GenServer + `DynamicSupervisor`（带空闲超时自动回收与 `terminate/2` 资源清理，满足自维护活性），下挂一个在 `VoxelRegion.WorldRegistry` 注册的真实隔离 `VoxelRegion.World`（复用主世界只读 `baseline` 与目录，隔离临时文件日志，绝不写活世界数据库，**完整运行真实电路/照明/热/液涌现**）；
+     - 持有 `BaseSiteSnapshot (source_seq)` + `last_edits_map` + `last_prefabs_by_id`；每次 `apply_plan/2` 只向沙盒 `World` 提交最小增量 Diff（删规划自动从 `BaseSiteSnapshot` 无损复原树木地形），并返回 `dirty_regions` 与编译诊断；
+     - `refresh_from_live/1` 重新从活世界 `parcel_export` 拉取最新 `source_seq` 基线并无损重演当前 `CityPlan`，若外部新增改动与 `required` 规划冲突则显式返回定位错误。
+  3. **HTTP 契约（`AuthServerWeb.CityPlanSandboxController`）**：
+     - `POST /ingame/city_plan/sandbox/open`
+     - `POST /ingame/city_plan/sandbox/:id/apply`
+     - `POST /ingame/city_plan/sandbox/:id/refresh`
+     - `POST /ingame/city_plan/sandbox/:id/publish`
+     - `DELETE /ingame/city_plan/sandbox/:id`
+     - 体素与 Prefab 拉取 100% 复用既有 `POST /ingame/voxel/regions?world_id=<sandbox_world_id>` 与 `/ingame/voxel/prefabs?world_id=<sandbox_world_id>`，零新增二进制协议。
+  4. **客户端 `Voxim-city-planner` WYSIWYG 接入**：
+     - `AVoxelWorldActor` 新增 `AttachCityPlanSandboxWorld` / `ReloadCityPlanSandboxRegions` / `DetachCityPlanSandboxWorld`（与浮空岛同源多域呈现，挂载期隐藏主世界呈现层、退出即恢复，零 Z-fighting、零污染主世界）；
+     - `FVoxelLodWorld::ReloadRegions` 支持按服务端返回的 `dirty_regions` 精确驱逐并重拉脏 region（无磁盘缓存，即时更新真实体素与建筑）；
+     - `AVoximCityPlanSandboxActor` + `UVoximCityPlanWidget` 新增沙盒自动同步、`刷新外部地块` 按钮与基线 `seq` 状态显示。
+
 
 
 

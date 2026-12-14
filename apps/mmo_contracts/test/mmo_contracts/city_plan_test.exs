@@ -371,6 +371,23 @@ defmodule MmoContracts.CityPlanTest do
         ])
 
       assert {:error, {:unknown_phase, "p99_unknown"}} = CityPlan.new(bad_phase)
+
+      # 非法水位（water_y < bed_y）必须返回标准 {:error, :invalid_water_below_bed} 二元元组
+      bad_water =
+        put_in(sample_plan_map(), ["earthworks"], [
+          %{
+            "id" => "ew_bad_canal",
+            "kind" => "channel_basin",
+            "phase_id" => "p1_earthworks",
+            "points_xz" => [[0.0, 0.0], [10.0, 0.0]],
+            "width_m" => 4.0,
+            "bed_y" => 10,
+            "water_y" => 8,
+            "bank_material" => 11
+          }
+        ])
+
+      assert {:error, :invalid_water_below_bed} = CityPlan.new(bad_water)
     end
   end
 

@@ -26,7 +26,9 @@ defmodule VoxelRegion.Application do
 
     registry_children = [
       {Registry, keys: :unique, name: VoxelRegion.WorldRegistry.Registry},
-      {DynamicSupervisor, strategy: :one_for_one, name: VoxelRegion.WorldSupervisor}
+      {DynamicSupervisor, strategy: :one_for_one, name: VoxelRegion.WorldSupervisor},
+      {Registry, keys: :unique, name: VoxelRegion.CityPlan.Sandbox.Registry},
+      {DynamicSupervisor, strategy: :one_for_one, name: VoxelRegion.CityPlan.SandboxSupervisor}
     ]
 
     children =

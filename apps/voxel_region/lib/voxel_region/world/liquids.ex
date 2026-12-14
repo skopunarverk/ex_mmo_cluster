@@ -80,12 +80,128 @@ defmodule VoxelRegion.World.Liquids do
       wait_reason: reason, active_cells: MapSet.size(state.liquid_active)}
   end
 
+  @doc """
+  按实际可能产生流动的边界精准唤醒 `liquid_active`（与全量邻域唤醒在物理结果上严格等价）：
+  - 未驻留冷页或读取缺失时保守保留，交由后续装页裁决，不把冷页当空气或实心；
+  - 已驻留页中，仅保留自身为流动材料（液体 21/22 或带数量记录的散体）且下邻或水平四邻存在可流入/不等量邻格的格；
+  - 纯干土方/石块/空气编辑及封闭齐平满水渠内部格直接剪枝，避免把十万级无关干格塞进活动集与日志。
+  """
+  def wake_liquid(state, []), do: state
+
   def wake_liquid(state, cells) do
     if liquid_enabled?(state) do
-      active = cells |> Liquid.neighborhood() |> Enum.filter(&liquid_inside?(&1, state.liquid_bounds)) |> MapSet.new()
-      %{state | liquid_active: MapSet.union(state.liquid_active, active)}
+      bounds = state.liquid_bounds
+      capacity = liquid_capacity(state)
+
+      candidates =
+        cells
+        |> Liquid.neighborhood()
+        |> Enum.filter(&liquid_inside?(&1, bounds))
+
+      {active, state} =
+        Enum.reduce(candidates, {state.liquid_active, state}, fn cell, {acc, s} ->
+          if MapSet.member?(acc, cell) or Map.has_key?(s.refined, cell) do
+            {acc, s}
+          else
+            case cell_wake_candidate?(s, cell, bounds, capacity) do
+              {true, s} -> {MapSet.put(acc, cell), s}
+              {false, s} -> {acc, s}
+            end
+          end
+        end)
+
+      %{state | liquid_active: active}
     else
       state
+    end
+  end
+
+  defp cell_wake_candidate?(state, cell, bounds, capacity) do
+    if not VoxelRegion.World.Pages.resident?(state, {0, region_of(cell)}) do
+      {true, state}
+    else
+      case cell_value(state, 0, cell) do
+        {:ok, {material, _}, s} ->
+          flowing? =
+            Phase.liquid?(material) or
+              (loose_material?(s, material) and Map.has_key?(s.liquid_units, cell))
+
+          if flowing? do
+            can_flow_from?(s, cell, material, Map.get(s.liquid_units, cell, capacity), bounds, capacity)
+          else
+            {false, s}
+          end
+
+        {:error, _, s} ->
+          {true, s}
+      end
+    end
+  end
+
+  defp can_flow_from?(state, {x, y, z}, material, quantity, bounds, capacity) do
+    down = {x, y - 1, z}
+
+    case check_down_target(state, down, material, bounds, capacity) do
+      {true, s} ->
+        {true, s}
+
+      {false, s} ->
+        sides = [{x - 1, y, z}, {x + 1, y, z}, {x, y, z - 1}, {x, y, z + 1}]
+
+        Enum.reduce_while(sides, {false, s}, fn nb, {_, acc_s} ->
+          if not liquid_inside?(nb, bounds) do
+            {:cont, {false, acc_s}}
+          else
+            case neighbor_flow_target(acc_s, nb, material, capacity) do
+              {:missing, next_s} -> {:halt, {true, next_s}}
+              {:blocked, next_s} -> {:cont, {false, next_s}}
+              {:open, nb_q, next_s} when nb_q != quantity -> {:halt, {true, next_s}}
+              {:open, _nb_q, next_s} -> {:cont, {false, next_s}}
+            end
+          end
+        end)
+    end
+  end
+
+  defp check_down_target(state, down, material, bounds, capacity) do
+    if not liquid_inside?(down, bounds) do
+      {false, state}
+    else
+      case neighbor_flow_target(state, down, material, capacity) do
+        {:missing, s} -> {true, s}
+        {:blocked, s} -> {false, s}
+        {:open, q_down, s} -> {q_down < capacity, s}
+      end
+    end
+  end
+
+  defp neighbor_flow_target(state, nb, material, capacity) do
+    cond do
+      not VoxelRegion.World.Pages.resident?(state, {0, region_of(nb)}) ->
+        {:missing, state}
+
+      Map.has_key?(state.refined, nb) ->
+        {:blocked, state}
+
+      true ->
+        case cell_value(state, 0, nb) do
+          {:ok, {nb_mat, _}, s} ->
+            same = nb_mat == material and (Phase.liquid?(nb_mat) or Map.has_key?(s.liquid_units, nb))
+
+            cond do
+              same ->
+                {:open, Map.get(s.liquid_units, nb, capacity), s}
+
+              nb_mat == 0 or MmoContracts.VoxelMaterialCatalog.flora?(nb_mat) ->
+                {:open, 0, s}
+
+              true ->
+                {:blocked, s}
+            end
+
+          {:error, _, s} ->
+            {:missing, s}
+        end
     end
   end
   def liquid_inside?({x,y,z}, {{lx,ly,lz},{hx,hy,hz}}), do: x>=lx and x<hx and y>=ly and y<hy and z>=lz and z<hz

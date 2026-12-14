@@ -98,6 +98,14 @@ defmodule AuthServerWeb.Router do
     post "/auto_login", IngameController, :auto_login
     post "/voxel/regions", IngameController, :voxel_regions
     post "/voxel/prefabs", IngameController, :voxel_prefabs
+    post "/city_plan/sandbox/open", CityPlanSandboxController, :open
+    get "/city_plan/sandbox/:id", CityPlanSandboxController, :show
+    get "/city_plan/sandbox/:id/changes", CityPlanSandboxController, :changes
+    post "/city_plan/sandbox/:id/apply", CityPlanSandboxController, :apply_plan
+    post "/city_plan/sandbox/:id/validate", CityPlanSandboxController, :validate_plan
+    post "/city_plan/sandbox/:id/refresh", CityPlanSandboxController, :refresh
+    post "/city_plan/sandbox/:id/publish", CityPlanSandboxController, :publish
+    delete "/city_plan/sandbox/:id", CityPlanSandboxController, :delete
   end
 
   # Other scopes may use custom stacks.

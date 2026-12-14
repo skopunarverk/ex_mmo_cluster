@@ -281,12 +281,34 @@ defmodule VoxelRegion.LiquidWorldTest do
   @tag cadence: 0.01
   @tag :simulation
   test "an actual scheduled liquid tick retires and is not periodically requeued",c do
+    # 先验证纯干编辑不会触发无意义定时唤醒；再用真实 1 格悬空水在围壁竖井中落底稳态并自动休眠。
+    walls =
+      for {dx, dz} <- [{-1, 0}, {1, 0}, {0, -1}, {0, 1}], y <- 0..1 do
+        {{63 + dx, y, 2 + dz}, 19}
+      end
+    assert {:ok, _} = World.apply_edits(c.w, walls)
+    assert World.liquid_activity(c.w) == %{active_cells: 0, scheduled: false}
+
     :erlang.trace(c.w,true,[:receive])
-    assert {:ok,_}=World.apply_edits(c.w,[{{63,0,2},19}])
+    drop = Path.join(c.root, "retire-drop.json")
+    File.write!(drop, Jason.encode!(%{classification: "Test-only", deposits: [%{macro: [63, 1, 2], material: 21}]}))
+    assert {:ok, _} = World.liquid_experiment(c.w, drop)
     pid=c.w
     # 定时液体步由唯一到期进度 owner 投递 `{:liquid_tick, due}`（CW2）；`:liquid_commit` 只是显式强制步。
     assert_receive {:trace,^pid,:receive,{:liquid_tick,_due}},1000
+    assert :ok =
+             Enum.reduce_while(1..50, :pending, fn _, _ ->
+               if World.liquid_activity(c.w) == %{active_cells: 0, scheduled: false} do
+                 {:halt, :ok}
+               else
+                 Process.sleep(15)
+                 {:cont, :pending}
+               end
+             end)
     assert World.liquid_activity(c.w)==%{active_cells: 0,scheduled: false}
+    # 排空刚退休前的历史 trace 消息后再验证不会再被周期重排
+    drain = fn f -> receive do {:trace, ^pid, :receive, {:liquid_tick, _}} -> f.(f) after 0 -> :ok end end
+    drain.(drain)
     refute_receive {:trace,^pid,:receive,{:liquid_tick,_}},100
     :erlang.trace(c.w,false,[:receive])
   end

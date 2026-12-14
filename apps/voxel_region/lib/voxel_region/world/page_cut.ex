@@ -68,7 +68,11 @@ defmodule VoxelRegion.World.PageCut do
        do: Map.take(budget, [:batch_bytes, :inflight_bytes])
   defp write_budget(other), do: raise(ArgumentError, "invalid page_write_budget: #{inspect(other)}")
 
-  @doc "启动写回进程（与 World 链接）。"
+  @doc "启动写回进程（与 World 链接）；临时内存沙盒（`OverlayLog.Ephemeral`）不启动写回进程。"
+  def start_writer(%{log: {VoxelRegion.OverlayLog.Ephemeral, _}} = state) do
+    %{state | page_dirty: MapSet.new(), page_store: %{state.page_store | published: state.seq, wanted: false, level: :ok, dirty_since: nil}}
+  end
+
   def start_writer(state) do
     {:ok, pid} = PageWriter.start_link(self(), state.log)
     put_in(state.page_store.writer, pid)
@@ -79,6 +83,24 @@ defmodule VoxelRegion.World.PageCut do
   def stop_writer(_state), do: :ok
 
   @doc "有新提交时排一次切点（已排、进行中都不重复排；超软上限时短延迟）并重算积压级别。"
+  def schedule(%{log: {VoxelRegion.OverlayLog.Ephemeral, _}} = state) do
+    # 临时内存沙盒不落盘切点，同时有界修剪内存中的历史 entries 防止长会话累积膨胀。
+    entries =
+      if map_size(state.entries) > 64 do
+        cutoff = state.seq - 64
+        Map.filter(state.entries, fn {seq, _} -> seq > cutoff end)
+      else
+        state.entries
+      end
+
+    %{
+      state
+      | entries: entries,
+        page_dirty: MapSet.new(),
+        page_store: %{state.page_store | published: state.seq, wanted: false, level: :ok, dirty_since: nil}
+    }
+  end
+
   def schedule(state) do
     state = put_in(state.page_store.dirty_since, state.page_store.dirty_since || System.monotonic_time(:millisecond))
     state = assess(state)
@@ -171,6 +193,10 @@ defmodule VoxelRegion.World.PageCut do
   end
 
   @doc "切点定时器到期或 `compact` 请求：想要一次切点。"
+  def want(%{log: {VoxelRegion.OverlayLog.Ephemeral, _}} = state) do
+    %{state | page_dirty: MapSet.new(), page_store: %{state.page_store | published: state.seq, wanted: false, timer: nil, level: :ok, dirty_since: nil}}
+  end
+
   def want(state) do
     store = state.page_store
     if store.timer, do: :erlang.cancel_timer(store.timer)
@@ -178,6 +204,11 @@ defmodule VoxelRegion.World.PageCut do
   end
 
   @doc "`compact/1`：调用时的 seq 已发布就立即回复，否则等覆盖它的切点发布。"
+  def compact(%{log: {VoxelRegion.OverlayLog.Ephemeral, _}} = state, from) do
+    GenServer.reply(from, :ok)
+    %{state | page_dirty: MapSet.new(), page_store: %{state.page_store | published: state.seq, wanted: false, timer: nil, level: :ok, dirty_since: nil}}
+  end
+
   def compact(state, from) do
     # 显式压实先把全部稀疏格并入基底（维护操作），并在合法提交边界上归一化已吸附的灵炁记录与过期报价窗。
     # 换基底只改表示、不改真值；变脏的基底页随下一个有新提交的切点写出。
@@ -199,6 +230,10 @@ defmodule VoxelRegion.World.PageCut do
   end
 
   @doc "合法提交边界（热提交结束等）上若有待开的切点就开。"
+  def maybe_open(%{log: {VoxelRegion.OverlayLog.Ephemeral, _}} = state) do
+    %{state | page_dirty: MapSet.new(), page_store: %{state.page_store | published: state.seq, wanted: false, timer: nil, level: :ok, dirty_since: nil}}
+  end
+
   def maybe_open(%{page_store: %{wanted: false}} = state), do: state
   def maybe_open(%{page_store: %{cut: cut}} = state) when cut != nil, do: state
 

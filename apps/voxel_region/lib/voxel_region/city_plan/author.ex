@@ -35,12 +35,16 @@ defmodule VoxelRegion.CityPlan.Author do
          {:ok, catalog} <- load_referenced_geometries(author_world, plan),
          {:ok, compiled} <- Compiler.compile(plan, site, catalog),
          :ok <- apply_compiled_edits(author_world, compiled.edits),
+         :ok <- apply_compiled_liquids(author_world, Map.get(compiled, :liquid_cells, [])),
          :ok <- apply_compiled_prefabs(author_world, compiled.prefabs) do
       {:ok, %{compiled: compiled, after_seq: World.seq(author_world)}}
     end
   end
 
-  defp load_referenced_geometries(world, %CityPlan{placements: placements}) do
+  @doc "收集规划中引用的全部 Prefab 几何定义（Author 与 Sandbox 共用，避免重复实现）。"
+  @spec load_referenced_geometries(GenServer.server(), CityPlan.t()) ::
+          {:ok, map()} | {:error, term()}
+  def load_referenced_geometries(world, %CityPlan{placements: placements}) do
     placements
     |> Enum.map(& &1.prefab_id)
     |> Enum.uniq()
@@ -112,8 +116,10 @@ defmodule VoxelRegion.CityPlan.Author do
         ) :: {:ok, map()} | {:error, term()}
   def install_vxpl(target_world, key, vxpl_bytes, delta \\ {0, 0, 0}, opts \\ [])
       when is_binary(key) and is_binary(vxpl_bytes) do
+    install_opts = Keyword.take(opts, [:expected_base_fingerprint, :return_post_state, :source_tag])
+
     with {:ok, parcel} <- ParcelCodec.decode(vxpl_bytes),
-         {:ok, receipt} <- World.parcel_install(target_world, key, parcel, delta),
+         {:ok, receipt} <- World.parcel_install(target_world, key, parcel, delta, install_opts),
          :ok <- maybe_author_regions(target_world, Keyword.get(opts, :author_regions, [])),
          :ok <- maybe_install_beacons(target_world, Keyword.get(opts, :beacons, [])) do
       {:ok, receipt}
@@ -126,6 +132,17 @@ defmodule VoxelRegion.CityPlan.Author do
 
   defp apply_compiled_edits(world, edits) do
     case World.apply_edits(world, edits) do
+      {:ok, _seq} -> :ok
+      {:error, _} = err -> err
+    end
+  end
+
+  defp apply_compiled_liquids(_world, []), do: :ok
+
+  defp apply_compiled_liquids(world, liquid_cells) do
+    cell_modes = Enum.map(liquid_cells, &{&1, :fill})
+
+    case World.apply_liquid_cells(world, cell_modes, 21) do
       {:ok, _seq} -> :ok
       {:error, _} = err -> err
     end

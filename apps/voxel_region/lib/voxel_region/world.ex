@@ -450,6 +450,27 @@ defmodule VoxelRegion.World do
     do: VoxelRegion.World.PageLoad.call(server, {:cancel_trade_receipt, settlement_id}, 300_000)
 
   @doc """
+  全局系统作者入口：按显式宏格列表以 `:operator` 身份批量设置有限液体（满容量或排干归零），
+  复用唯一 `Liquids.commit_liquid/4` 链路（数量、相态焓、日志、边界剪枝唤醒）；不经 Gate 暴露。
+  """
+  def apply_liquid_cells(server \\ @name, cell_modes, material \\ 21)
+
+  def apply_liquid_cells(server, [], material) when is_integer(material) do
+    VoxelRegion.World.PageLoad.call(server, {:apply_liquid_cells, [], material}, 300_000)
+  end
+
+  def apply_liquid_cells(server, cell_modes, material)
+      when is_list(cell_modes) and is_integer(material) do
+    prepare(server, Edits.edit_keys(Enum.map(cell_modes, &elem(&1, 0))), fn ->
+      VoxelRegion.World.PageLoad.call(
+        server,
+        {:apply_liquid_cells, cell_modes, material},
+        300_000
+      )
+    end)
+  end
+
+  @doc """
   只测试作者注水入口（与 `material_supply/4` 同类，不经 Gate、不进分发）：从 seed 宏格六邻洪泛液体可进入的开放格
   （空气、同种液体、地面花草；y ≤ level_y、液体计算域内、不跨受保护区域持有者，且角色可在其中建造），全部灌满到单格容量。
   按实际注入量从角色库存扣 material（库存相态焓随量搬入），不足整笔拒绝 `:insufficient_material`；洪泛超过
@@ -533,10 +554,18 @@ defmodule VoxelRegion.World do
 
   @doc """
   全局系统维护：把地块整体平移整米 delta 后装入本世界，一笔正常提交；同 key 只装一次，返回 `{:ok, 回执}`。
+  可选 `opts[:expected_base_fingerprint]` 在同一提交点原子校验目标盒当前内容指纹（CAS，忽略盒外活动）。
   维护窗口内经 release rpc 调用，不接 Gate。
   """
-  def parcel_install(server \\ @name, key, parcel, delta) do
+  def parcel_install(server \\ @name, key, parcel, delta, opts \\ []) do
     case VoxelRegion.World.PageLoad.call(server, {:parcel_prepare, key}) do
+      {:done, {:ok, receipt}} ->
+        if Keyword.get(opts, :return_post_state, false) do
+          {:ok, Map.put(receipt, :replayed, true)}
+        else
+          {:ok, receipt}
+        end
+
       {:done, result} ->
         result
 
@@ -550,7 +579,7 @@ defmodule VoxelRegion.World do
              do:
                VoxelRegion.World.PageLoad.call(
                  server,
-                 {:parcel_install, key, parcel, delta, definitions},
+                 {:parcel_install, key, parcel, delta, definitions, opts},
                  :infinity
                )
     end
@@ -1410,6 +1439,7 @@ defmodule VoxelRegion.World do
     :settle_trade,
     :cancel_trade_receipt,
     :liquid_fill,
+    :apply_liquid_cells,
     :gm,
     :parcel_install,
     :beacon_install,
@@ -2207,7 +2237,10 @@ defmodule VoxelRegion.World do
     do: {:reply, VoxelRegion.World.Parcel.preparation(state, key), state}
 
   defp call({:parcel_install, key, parcel, delta, definitions}, _, state),
-    do: VoxelRegion.World.Parcel.install(state, key, parcel, delta, definitions)
+    do: VoxelRegion.World.Parcel.install(state, key, parcel, delta, definitions, [])
+
+  defp call({:parcel_install, key, parcel, delta, definitions, opts}, _, state),
+    do: VoxelRegion.World.Parcel.install(state, key, parcel, delta, definitions, opts)
 
   defp call({:beacon_install, key, record}, _, state),
     do: VoxelRegion.World.Beacons.install(state, key, record)
@@ -2784,6 +2817,67 @@ defmodule VoxelRegion.World do
 
       {:error, reason} ->
         {:reply, {:error, reason}, state}
+    end
+  end
+
+  defp call({:apply_liquid_cells, [], _material}, _from, state) do
+    {:reply, {:ok, state.seq}, state}
+  end
+
+  defp call({:apply_liquid_cells, cell_modes, material}, _from, state) do
+    cond do
+      not Liquids.liquid_enabled?(state) ->
+        {:reply, {:error, :liquid_disabled}, state}
+
+      not Phase.liquid?(material) ->
+        {:reply, {:error, :invalid_liquid_material}, state}
+
+      true ->
+        capacity = Canonical.liquid_capacity(state)
+        bounds = state.liquid_bounds
+
+        oob_fills =
+          for {cell, mode} <- cell_modes,
+              mode == :fill or (is_integer(mode) and mode > 0),
+              not Liquids.liquid_inside?(cell, bounds),
+              do: cell
+
+        refined_fills =
+          for {cell, mode} <- cell_modes,
+              mode == :fill or (is_integer(mode) and mode > 0),
+              Liquids.liquid_inside?(cell, bounds),
+              Map.has_key?(state.refined, cell),
+              do: cell
+
+        cond do
+          oob_fills != [] ->
+            {:reply, {:error, {:liquid_out_of_bounds, Enum.sort(oob_fills)}}, state}
+
+          refined_fills != [] ->
+            {:reply, {:error, {:liquid_refined_conflict, Enum.sort(refined_fills)}}, state}
+
+          true ->
+            changes =
+              for {cell, mode} <- cell_modes,
+                  Liquids.liquid_inside?(cell, bounds),
+                  not Map.has_key?(state.refined, cell),
+                  into: %{} do
+                case mode do
+                  :fill -> {cell, capacity}
+                  :drain -> {cell, 0}
+                  q when is_integer(q) and q >= 0 -> {cell, min(q, capacity)}
+                end
+              end
+
+            if map_size(changes) == 0 do
+              {:reply, {:ok, state.seq}, state}
+            else
+              case Liquids.commit_liquid(state, :operator, changes, %{liquid_material: material}) do
+                {:ok, next_state} -> {:reply, {:ok, next_state.seq}, next_state}
+                {:error, reason} -> {:reply, {:error, reason}, state}
+              end
+            end
+        end
     end
   end
 

@@ -65,7 +65,7 @@ defmodule VoxelRegion.CityPlanExportAWorldTest do
           property_catalog_path: Path.join(root, "catalog.json"),
           thermal_environment_path: Path.join(root, "environment.json"),
           prefab_catalog_path: Path.join(root, "prefabs"),
-          production_materials: [10, 11, 14, 19],
+          production_materials: [10, 11, 14, 19, 46, 47],
           gm_tools: true
         ]
 
@@ -256,7 +256,7 @@ defmodule VoxelRegion.CityPlanExportAWorldTest do
     # 核对实体：台地、木屋、城墙、门洞净空、斜桥
     assert material(target.w, {4, 6, 4}) == 14
     assert material(target.w, {6, 7, 6}) == 19
-    assert material(target.w, {14, 7, 6}) == 11
+    assert material(target.w, {14, 7, 6}) == 46
     assert material(target.w, {14, 7, 16}) == 0
     assert material(target.w, {16, 8, 16}) == 14
     assert material(target.w, {28, 11, 16}) == 14

@@ -100,6 +100,7 @@ defmodule VoxelRegion.Access do
     thermal_experiment: :world_authoring,
     liquid_experiment: :world_authoring,
     liquid_fill: :world_authoring,
+    apply_liquid_cells: :world_authoring,
     material_supply: :world_authoring,
     parcel_prepare: :world_authoring,
     parcel_install: :world_authoring,

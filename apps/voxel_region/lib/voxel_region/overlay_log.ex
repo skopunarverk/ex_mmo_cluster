@@ -391,4 +391,57 @@ defmodule VoxelRegion.OverlayLog do
       do: frames(rest, [VoxelRegion.OverlayLog.term(term) | acc])
   end
 
+  defmodule Ephemeral do
+    @moduledoc """
+    临时内存世界（如城市规划所见即所得实景沙盒）专用的零落盘日志后端。
+
+    遵守 `VoxelRegion.OverlayLog` 同一行为契约，但不执行 ETF 序列化或磁盘读写，
+    配合 `World.PageCut` 跳过无意义的冷页写回，避免大批量土方/水体试排被临时刷盘阻塞。
+    禁止用于需要跨重启持久化的正式活世界。
+    """
+    @behaviour VoxelRegion.OverlayLog
+
+    @impl true
+    def open(_world_dir, _cv), do: :ephemeral
+
+    @impl true
+    def append(_handle, _txn), do: :ok
+
+    @impl true
+    def replay(_handle), do: []
+
+    @impl true
+    def checkpoint(_handle, _txn), do: :ok
+
+    @impl true
+    def prefix(_handle), do: nil
+
+    @impl true
+    def clear_unpublished(_handle, _prefix), do: :ok
+
+    @impl true
+    def write_pages(_handle, _cut_seq, _rows), do: :ok
+
+    @impl true
+    def publish(_handle, _cut_seq, _rows, _globals), do: :ok
+
+    @impl true
+    def load(_handle), do: %{prefix: nil}
+
+    @impl true
+    def collect(_handle, _prefix, _limit), do: 0
+
+    @impl true
+    def load_head(_handle, _activity_segment), do: %{prefix: nil}
+
+    @impl true
+    def read_pages(_handle, _keys, _fragment_segments), do: %{prefix: nil, rows: []}
+
+    @impl true
+    def locate(_handle, _ids), do: %{}
+
+    @impl true
+    def page_keys(_handle), do: []
+  end
+
 end

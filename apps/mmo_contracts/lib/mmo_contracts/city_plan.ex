@@ -346,6 +346,9 @@ defmodule MmoContracts.CityPlan do
                  :ok <- validate_pos_number(fetch(item, :width_m), :invalid_width_m),
                  :ok <- validate_int(fetch(item, :bed_y), :invalid_bed_y),
                  :ok <- validate_int(fetch(item, :water_y), :invalid_water_y),
+                 true <-
+                   fetch(item, :water_y) >= fetch(item, :bed_y) ||
+                     {:error, :invalid_water_below_bed},
                  :ok <- validate_pos_int(fetch(item, :bank_material), :invalid_material) do
               {:ok,
                %{

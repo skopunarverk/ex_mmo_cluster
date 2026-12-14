@@ -26,7 +26,7 @@
 
 - **启动客户端**：直接打开 `D:\hemifuture\Voxim-city-planner\Voxim.uproject`（或按 `C:\Users\DYZ\.gemini\antigravity-cli\brain\c25eca91-9e24-4225-953b-599c489889ae\scratch\run_p2_stage2_step2_verify.py` 参数连接隔离服 `p2_isolated_srv.py` 进入 `/Game/Playtest/Maps/L_Qinglan`）。
 - **控制台打开规划台**：按 `~` 输入 `Voxel.CityPlan.Load <cityplan.json 路径>`（样板见 `qingxi_town.cityplan.json`），自动加载蓝图叠层并打开规划台 HUD 与静止 `10:30` 预览光。
-- **核心操作键位**：`WASD/Q/E` 漫游、右键拖拽轨道旋转、滚轮缩放、`Tab` 切三态视角（鸟瞰/正交顶视/1.7 m 步行）、左栏 7 类工具（含 `B` 推土机）、`R` 旋 90°、`PgUp/PgDn` 调高程、底栏 `G/O/N/H` 吸附/热图、`T`/`,`/`.` 调静止时刻、`Ctrl+Z/Y/S` 撤销/重做/存盘、右侧检视器点「在 Prefab 编辑器细修（带参考笼 · Enter）」上下钻回填、顶栏 `[校验编译]` 调 WSL 编译器；退出用 `Voxel.CityPlan.Clear` 或点右上关闭。
+- **核心操作键位（含最新 QoL 升级）**：`WASD`/中键抓地平移（`Shift` 2× 加速 / `Alt` 精细慢移）、右键拖动轨道旋转、滚轮向光标缩放、`Tab` 切三态视角（鸟瞰↔正交保留焦点）、`F` 平滑聚焦选中、`Home` 重置上北全景、`F1` 开关快捷键速查卡；左栏 7 类工具（含 `2` 台地/河渠 + 三种周边过渡 `自然放坡/挡土墙/扶壁`、`5` 坊区框选、`6` 体量预设与真实 VXPD 作品库直摆、`B` 推土机）、`M` 移动选中建筑、`Ctrl+D` 复制、`R` 旋 90°、`PgUp/PgDn` 调高程、底栏 `G/O/N/L/H` 吸附/临街对齐/坡度热图、`T`/`,`/`.` 调静止时刻、`Ctrl+Z/Y/S` 撤销/重做/存盘、右侧检视器快捷编辑或点「在 Prefab 编辑器细修（带参考笼 · Enter）」上下钻回填、顶栏 `[校验编译]` 调 WSL 编译器；退出用 `Voxel.CityPlan.Clear` 或点右上 `[× 退出]`。
 
 ## 3. 下一步计划（换新会话按用户试用反馈择优推进）
 

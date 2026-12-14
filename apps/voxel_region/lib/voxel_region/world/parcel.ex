@@ -68,13 +68,85 @@ defmodule VoxelRegion.World.Parcel do
     end
   end
 
-  @doc "World 调用：同 key 防重后安装；返回 GenServer reply 三元组。"
-  def install(state, key, parcel, {_, _, _} = delta, definitions) when is_binary(key) and byte_size(key) > 0 do
+  # 瞬态热拍与流水字段：`parcel_install` 会按目标环境重设温度并重签 seq，不应使连续 500ms 热力稳态抖动阻断地块 CAS
+  @transient_property_keys [:seq, :request_id, :temperature_kelvin, :phase_energy_j]
+  @baseline_property_keys MapSet.new([
+                            :digest,
+                            :owner,
+                            :incarnation,
+                            :micro,
+                            :granularity,
+                            :material,
+                            :hp,
+                            :max_hp,
+                            :defense,
+                            :flags
+                          ])
+
+  @doc """
+  剥离瞬态热拍漂移与流水号后的规范属性行列表（供指纹 CAS 与沙盒刷新差分共用 SSOT）。
+  纯热力内核自动落盘的无损默认行（`flags == 0`、`hp == max_hp` 且不含电路/燃烧等扩展键）视为与无行等价，
+  避免含水地块因 500ms 浮点热拍持续写入稳态行导致 CAS 死循环。
+  """
+  def canonical_property_rows(rows) when is_list(rows) do
+    rows
+    |> Enum.map(&Map.drop(&1, @transient_property_keys))
+    |> Enum.reject(&pure_default_thermal_row?/1)
+    |> Enum.sort()
+  end
+
+  def canonical_property_rows(_), do: []
+
+  defp pure_default_thermal_row?(row) when is_map(row) do
+    Map.get(row, :flags, 0) == 0 and
+      Map.get(row, :hp) == Map.get(row, :max_hp) and
+      Enum.all?(Map.keys(row), &MapSet.member?(@baseline_property_keys, &1))
+  end
+
+  defp pure_default_thermal_row?(_), do: false
+
+  @doc """
+  计算有界地块盒完整可发布内容的强摘要（SHA-256，32 字节），覆盖 `cells`（含 `skins`）、
+  `refined`、`macro_owners`、`liquid_units`、`instances`、`attachments`、`attachment_owners`
+  与规范化 `property_rows`（保留血量/标记/电路等持久属性，剥离瞬态热拍浮点抖动与流水号）。
+  沙盒刷新判重与活世界安装 CAS 共用此单一定义，盒外世界活动不影响指纹。
+  """
+  def fingerprint(parcel) when is_map(parcel) do
+    :crypto.hash(
+      :sha256,
+      :erlang.term_to_binary(
+        {
+          Map.get(parcel, :box),
+          Map.get(parcel, :cells, %{}),
+          Map.get(parcel, :refined, %{}),
+          Map.get(parcel, :macro_owners, %{}),
+          Map.get(parcel, :liquid_units, %{}),
+          Map.get(parcel, :instances, %{}),
+          Map.get(parcel, :attachments, %{}),
+          Map.get(parcel, :attachment_owners, %{}),
+          canonical_property_rows(Map.get(parcel, :property_rows, []))
+        },
+        [:deterministic]
+      )
+    )
+  end
+
+  @doc "World 调用：同 key 防重后安装；可选 `opts[:expected_base_fingerprint]` 原子校验目标盒基线（CAS），`opts[:return_post_state]` 原子返回安装后快照与实例映射。"
+  def install(state, key, parcel, {_, _, _} = delta, definitions, opts \\ [])
+      when is_binary(key) and byte_size(key) > 0 do
     rkey = {0, {:parcel, key}}
 
     case Map.fetch(state.material_supplies, rkey) do
-      {:ok, receipt} -> {:reply, {:ok, receipt}, state}
-      :error -> install_new(state, rkey, parcel, delta, definitions)
+      {:ok, receipt} ->
+        reply =
+          if Keyword.get(opts, :return_post_state, false),
+            do: Map.put(receipt, :replayed, true),
+            else: receipt
+
+        {:reply, {:ok, reply}, state}
+
+      :error ->
+        install_new(state, rkey, parcel, delta, definitions, opts)
     end
   end
 
@@ -87,7 +159,7 @@ defmodule VoxelRegion.World.Parcel do
   end
   def preparation(_state, _key), do: {:done, {:error, :invalid_parcel_key}}
 
-  defp install_new(state, rkey, parcel, delta, definitions) do
+  defp install_new(state, rkey, parcel, delta, definitions, opts) do
     {lo, hi} = parcel.box
     target = {shift(lo, delta), shift(hi, delta)}
     {{x0, _, z0} = tlo, {x1, y1, z1}} = target
@@ -99,22 +171,29 @@ defmodule VoxelRegion.World.Parcel do
          true <- (Edits.valid_edit_coord?(tlo) and Edits.valid_edit_coord?({x1 - 1, y1 - 1, z1 - 1})) || {:error, :invalid_coordinate},
          false <- Protection.overlaps?(state.protection, {x0, z0}, {x1 - 1, z1 - 1}) && {:error, :protected},
          state = Edits.ensure_sources(state, cells) |> warm(target),
+         {:ok, state} <- verify_expected_base(state, target, Keyword.get(opts, :expected_base_fingerprint)),
          {:ok, removed} <- target_trees(state, target),
          {:ok, state} <- publish_definitions(state, Map.drop(parcel.definitions, Map.keys(state.prefabs)), definitions) do
       before = state
       seq = before.seq + 1
       next = Prefabs.clear_subtree(state, removed, Prefabs.subtree_cells(state, removed))
 
-      next = Enum.reduce(cells, next, fn cell, s ->
-        s = %{s |> put_macro_owner(cell, nil) |> put_liquid(%{cell => 0}) | placed_by: chunk_delete(s.placed_by, cell)}
-        value = Map.fetch!(parcel.cells, shift(cell, neg(delta)))
-        # 与当前有效值（含生成底图）相同的格不另写 overlay：整园迁入时高处两边同为空气、深处同为岩石，
-        # 每格一条会让目标世界白添约千万条 overlay。
-        case cell_value(s, 0, cell) do
-          {:ok, ^value, s} -> s
-          {:ok, _, s} -> Edits.put_overlay(s, 0, cell, value)
-        end
-      end)
+      {next, changed_macro} =
+        Enum.reduce(cells, {next, []}, fn cell, {s, acc} ->
+          had_owner = Map.has_key?(s.macro_owners, cell)
+          had_liquid = Map.has_key?(s.liquid_units, cell)
+          s = %{s |> put_macro_owner(cell, nil) |> put_liquid(%{cell => 0}) | placed_by: chunk_delete(s.placed_by, cell)}
+          value = Map.fetch!(parcel.cells, shift(cell, neg(delta)))
+          # 与当前有效值（含生成底图）相同的格不另写 overlay：整园迁入时高处两边同为空气、深处同为岩石，
+          # 每格一条会让目标世界白添约千万条 overlay。
+          case cell_value(s, 0, cell) do
+            {:ok, ^value, s} ->
+              {s, if(had_owner or had_liquid, do: [cell | acc], else: acc)}
+
+            {:ok, _, s} ->
+              {Edits.put_overlay(s, 0, cell, value), [cell | acc]}
+          end
+        end)
 
       ids = parcel.instances |> Map.keys() |> Enum.sort() |> Enum.with_index() |> Map.new(fn {id, n} -> {id, {seq, n}} end)
       base = max(next.attachment_serial, before.seq)
@@ -161,18 +240,85 @@ defmodule VoxelRegion.World.Parcel do
         attachments: map_size(aids), liquid_cells: map_size(parcel.liquid_units),
         units: units_delta(units(before, cells, target), units(next, cells, target))}
 
+      receipt =
+        case Keyword.get(opts, :source_tag) do
+          nil -> receipt
+          tag -> Map.put(receipt, :source_tag, tag)
+        end
+
       next = %{next | damage: Map.merge(next.damage, Map.new(rows, &{Damage.key(&1), &1})),
         material_supplies: Map.put(next.material_supplies, rkey, receipt)}
 
-      case Prefabs.prefab_reply(before, next, :operator, cells,
+      # 只将真实涉及变化的格传入 prefab_reply，避免对数百万未改动底图格重复遍历后像与碰撞。
+      dirty_cells =
+        Enum.uniq(
+          changed_macro ++
+            Prefabs.subtree_cells(state, removed) ++
+            Enum.map(Map.keys(parcel.refined), &shift(&1, delta)) ++
+            Enum.map(Map.keys(parcel.macro_owners), &shift(&1, delta)) ++
+            Enum.map(Map.keys(parcel.liquid_units), &shift(&1, delta)) ++
+            Attachments.macros(
+              Enum.map(Map.keys(parcel.attachments), fn {k, a, p} -> {k, a, shift(p, micro)} end)
+            )
+        )
+
+      case Prefabs.prefab_reply(before, next, :operator, dirty_cells,
              %{material_supplies: %{rkey => receipt}, parcel_phase_values: values, property_states: rows}) do
-        {:reply, {:ok, ^seq}, next} -> {:reply, {:ok, receipt}, next}
-        {:reply, {:error, reason}, _} -> {:reply, {:error, reason}, before}
+        {:reply, {:ok, ^seq}, next} ->
+          if Keyword.get(opts, :return_post_state, false) do
+            # 与本次安装在同一个 World 串行回合内原子导出目标盒结果与实例映射，消除安装后另起读回的并发窗口
+            case export(next, target) do
+              {{:ok, post_parcel, _defs}, next2} ->
+                enriched =
+                  Map.merge(receipt, %{
+                    replayed: false,
+                    post_parcel: post_parcel,
+                    instance_id_map: ids
+                  })
+
+                {:reply, {:ok, enriched}, next2}
+
+              {{:error, reason}, _} ->
+                {:reply, {:error, {:post_install_export_failed_after_commit, receipt, reason}}, next}
+            end
+          else
+            {:reply, {:ok, receipt}, next}
+          end
+
+        {:reply, {:error, reason}, _} ->
+          {:reply, {:error, reason}, before}
       end
     else
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
+
+  # 目标盒原子 CAS 校验：只比较目标盒内完整可发布内容指纹，盒外世界变化不触发误冲突。
+  defp verify_expected_base(state, _target, nil), do: {:ok, state}
+
+  defp verify_expected_base(state, target, expected_fp) when is_binary(expected_fp) do
+    case export(state, target) do
+      {{:ok, current_parcel, _defs}, next_state} ->
+        actual_fp = fingerprint(current_parcel)
+
+        if actual_fp == expected_fp do
+          {:ok, next_state}
+        else
+          {:error,
+           {:stale_live_parcel,
+            %{
+              expected: Base.encode16(expected_fp, case: :lower),
+              actual: Base.encode16(actual_fp, case: :lower),
+              current_seq: next_state.seq
+            }}}
+        end
+
+      {{:error, reason}, _next_state} ->
+        {:error, {:stale_live_parcel_check_failed, reason}}
+    end
+  end
+
+  defp verify_expected_base(_state, _target, _invalid), do: {:error, :invalid_expected_base_fingerprint}
 
   # 盒内实例（细化槽与宏格归属的部件及其祖先）整棵树必须在盒内；返回这些树的全部实例身份。
   defp trees(state, refined, macro_owners, inside?, error) do
