@@ -1,4 +1,4 @@
-# 只测试。文件交换限定在本次 UE 工作台目录，完全隔离正式魔法目录和两个在线世界。
+# 只测试。只读正式魔法目录。文件交换限定在本次 UE 工作台目录，与两个在线世界隔离。
 Code.require_file("workshop_exchange.exs", __DIR__)
 Code.require_file("workshop_flight.exs", __DIR__)
 
@@ -29,7 +29,7 @@ IO.puts(
     event: "workshop_start",
     run_id: run_id,
     properties: digest,
-    experimental_magic: Base.encode16(catalog.digest, case: :lower)
+    published_magic: Base.encode16(catalog.digest, case: :lower)
   })
 )
 

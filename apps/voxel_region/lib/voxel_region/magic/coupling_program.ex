@@ -1,19 +1,19 @@
 defmodule VoxelRegion.Magic.CouplingProgram do
   @moduledoc """
-  玩家装配离线试验的单组 IR v2。试验目录只在内存中派生，既有的目录文件、
-  预设与保留编号不变。使用正式的表面锚、无惯性质量球形拟态和运转储能。
+  玩家装配挂点的单组 IR v2。机械响应使用当前正式发布目录。
+  使用正式的表面锚、无惯性质量球形拟态和运转储能。
 
-  质段两种机械响应各自携带作用半径，组合时共用一个半径。试验的单元数、
+  质段两种机械响应各自携带作用半径，组合时共用一个半径。响应的单元数、
   精度与姿态分别沿用目录接触层和速率耦合的基准值。报价只覆盖结构建构与注能，
   调用方负责支付报价和按实际质量分布另算建场功、留存、吞吐与承载。
   """
 
   alias VoxelRegion.Magic.{Catalog, Cost, Program, Structure}
 
-  # 离线 IR 的 65、66 属于这个不可变基线的扩展空间，不能随线上新目录滚动解释。
+  # 未包含机械响应的历史发布目录，仅用于旧版兼容性测试。
   @base_digest "596cab4c4a7e174bb35c71e3f8e2dc612ca0283e11ef1ac1b81353c95aeaeb06"
-  @mass 65
-  @damping 66
+  @mass 66
+  @damping 67
   @bias 32_768
   @site %{
     ambient_k: 293.15,
@@ -23,55 +23,13 @@ defmodule VoxelRegion.Magic.CouplingProgram do
   }
   @options [radius_m: nil, q_j_kg: 0, b_per_s: 0, size_mm: 250, energy_j: 100_000]
 
-  @doc "试验 IR 对应的已发布基线文件，独立于当前生产目录选择。"
+  @doc "未包含机械响应的历史发布目录。"
   @spec base_path() :: Path.t()
   def base_path, do: Path.join(Path.dirname(Catalog.published_path()), "#{@base_digest}.json")
 
-  @doc "核对发布字节摘要，追加试验符号，交给正式目录入口校验并解码。"
+  @doc "加载与 World 共用的正式发布目录。"
   @spec catalog() :: Catalog.t()
-  def catalog do
-    bytes = File.read!(base_path())
-
-    unless Base.encode16(:crypto.hash(:sha256, bytes), case: :lower) == @base_digest,
-      do: raise(ArgumentError, "发布魔法目录的字节与摘要不符")
-
-    %{"version" => 6, "symbols" => symbols} = json = Jason.decode!(bytes)
-    radius = slot("radius_cm_raw", 1, 65_535)
-
-    mass =
-      response(symbols, "cpl.contact", @mass, "cpl.mass_coupling", [
-        radius,
-        slot("q_floor_raw", 0, 65_535),
-        slot("q_milli_raw", 0, 999)
-      ])
-
-    damping =
-      response(symbols, "cpl.rate", @damping, "cpl.radial_damping", [
-        radius,
-        slot("b_centi_raw", 1, 10_000)
-      ])
-
-    Catalog.decode(Jason.encode!(%{json | "symbols" => symbols ++ [mass, damping]}))
-  end
-
-  defp slot(name, min, max) do
-    %{"name" => name, "class" => "lin16", "unit" => "raw", "min" => min, "max" => max}
-  end
-
-  defp response(symbols, template, index, id, params) do
-    symbols
-    |> Enum.find(&(&1["id"] == template))
-    |> Map.take(~w(phase units precision pose))
-    |> Map.merge(%{
-      "index" => index,
-      "id" => id,
-      "section" => "quality",
-      "property_class" => "mechanical",
-      "max_per_group" => 1,
-      "requires_all" => ["anchor:form#surface"],
-      "params" => params
-    })
-  end
+  def catalog, do: Catalog.load(Catalog.published_path())
 
   @doc """
   将 SI 参数编成可建构的试验 IR。必填 `radius_m`，范围 0.01..655.35 m，分度 0.01 m。

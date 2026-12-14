@@ -453,10 +453,10 @@ defmodule VoxelRegion.World.Casting do
 
   # 字节层与签名层的唯一判定；拒绝原因带上下文只在这里写一次（决策稿 §8），线上只回 :invalid_program（W8）。
   defp decode_program(state, actor, request) do
-    case Program.diagnose_ir(request.program, state.magic) do
-      {:ok, program} ->
-        {:ok, program}
-
+    with {:ok, program} <- Program.diagnose_ir(request.program, state.magic),
+         :ok <- standalone_program(program) do
+      {:ok, program}
+    else
       {:error, reason} ->
         Logger.warning(
           "voxel_magic_program_rejected cid=#{actor.cid} request_id=#{request.request_id} action=#{request.action} " <>
@@ -465,6 +465,15 @@ defmodule VoxelRegion.World.Casting do
 
         {:error, :invalid_program}
     end
+  end
+
+  # 普通表面锚没有部件、载荷和供能总线，不能对机构专用响应报价或扣费。
+  defp standalone_program(%Program{groups: groups}) do
+    mechanical? = fn glyph -> glyph.id in ["cpl.mass_coupling", "cpl.radial_damping"] end
+
+    if Enum.any?(groups, &Enum.any?(&1.quality, mechanical?)),
+      do: {:error, :mechanism_required},
+      else: :ok
   end
 
   defp quote_spell(state, actor, request, program) do

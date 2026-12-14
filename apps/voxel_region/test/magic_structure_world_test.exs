@@ -452,6 +452,20 @@ defmodule VoxelRegion.MagicStructureWorldTest do
            inspect(Map.take(thermal, keys))
   end
 
+  test "机构专用机械响应不能对地面独立报价或施放，拒绝后余额不变", c do
+    fund(c, 1_000_000, 1_000_000)
+    before = energy(c)
+    catalog = Catalog.load(@catalog)
+
+    for params <- [[q_j_kg: 4], [b_per_s: 9]], action <- [0, 1] do
+      assert {:ok, bytes} =
+               VoxelRegion.Magic.CouplingProgram.compile(catalog, [radius_m: 2] ++ params)
+
+      assert {:error, :invalid_program} = spell(c, @ground_micro, bytes, action: action)
+      assert energy(c) == before
+    end
+  end
+
   test "连施锚复用无质量光弹：两次独立提交，余次不重开读条，重复定时消息无效", c do
     c = restart(c, timer_observer: self())
     fund(c, 1_000_000, 1_000_000)

@@ -91,25 +91,25 @@ defmodule VoxelRegion.MagicV3PortsTest do
     )
   end
 
-  test "目录 v6 加载、digest 校验、0..65 连续无空洞，且 v5 目录保持向后兼容", c do
+  test "目录 v6 加载、digest 校验、0..67 连续无空洞，且 v5 目录保持向后兼容", c do
     assert c.v5.version == 5
     assert Base.encode16(c.v5.digest, case: :lower) == @v5_digest
     assert c.v5.retired == %{}
 
     assert c.v6.version == 6
     assert Base.encode16(c.v6.digest, case: :lower) == @v6_digest
-    assert map_size(c.v6.symbols) == 35
+    assert map_size(c.v6.symbols) == 37
     assert map_size(c.v6.reserved) == 13
     assert map_size(c.v6.retired) == 18
     assert length(@retired_indices) == 18
     assert c.v6.limits.counts.n_rule == 4
 
-    # 已发布、预留与封存共同覆盖 0..65，无空洞。
+    # 已发布、预留与封存共同覆盖 0..67，无空洞。
     all_indices =
       (Map.keys(c.v6.symbols) ++ Map.keys(c.v6.reserved) ++ Map.keys(c.v6.retired))
       |> Enum.sort()
 
-    assert all_indices == Enum.to_list(0..65)
+    assert all_indices == Enum.to_list(0..67)
 
     # signals 与 knobs 均同时支持 code 与 id 查找。
     assert c.v6.signals[0].id == "load.ratio"

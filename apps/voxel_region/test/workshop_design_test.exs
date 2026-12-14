@@ -1,7 +1,7 @@
 Code.require_file("../bench/workshop_design.exs", __DIR__)
 
 defmodule VoxelRegion.WorkshopDesignTest do
-  @moduledoc "只测试。真实预制件、物性和隔离术式目录下的工作台输入。"
+  @moduledoc "只测试。真实预制件、物性和正式术式目录下的工作台输入。"
   use ExUnit.Case, async: true
   @moduletag :t0
 
@@ -20,7 +20,7 @@ defmodule VoxelRegion.WorkshopDesignTest do
 
   defp compile(request, ctx), do: WorkshopDesign.compile(request, ctx.properties, ctx.catalog)
 
-  test "玩家提交多层宏格与有序挂点，按密度算质量，术式交给隔离目录建构", ctx do
+  test "玩家提交多层宏格与有序挂点，按密度算质量，术式交给正式目录建构", ctx do
     request = Jason.decode!(~S|{
       "revision": 7,
       "cells": [[14,0,15,19],[15,0,15,11],[14,1,15,25],[14,1,14,27]],

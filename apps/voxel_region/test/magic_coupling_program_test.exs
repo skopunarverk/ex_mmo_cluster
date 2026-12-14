@@ -1,36 +1,52 @@
 defmodule VoxelRegion.MagicCouplingProgramTest do
   @moduledoc """
-  T0 隔离装配。用发布目录对比派生目录，手写一组 IR 字节核对正负号和 SI 单位。
-  真实解码、报价与建构，不启动 World，不接入线上目录或扣玩家余额。
+  T0 隔离装配。用当前发布目录对比历史目录，手写一组 IR 字节核对正负号和 SI 单位。
+  真实解码、报价与建构，不启动 World，不扣玩家余额。
   """
   use ExUnit.Case, async: true
 
   @moduletag :t0
-  alias VoxelRegion.Magic.{Catalog, CouplingProgram, Program, Structure}
+  alias VoxelRegion.Magic.{Catalog, Cost, CouplingProgram, Program, Structure}
 
   setup_all do
     %{published: Catalog.load(Catalog.published_path()), catalog: CouplingProgram.catalog()}
   end
 
-  test "隔离目录只增两项，旧预设与保留位不动，生产解码器拒绝两种新指令", %{published: published, catalog: c} do
+  test "发布目录只增两项，保留全部原定义与预设", %{published: published, catalog: c} do
+    previous = "000dd48c1c0bd6001d4fe0d93803020783c2e3422b9f8045d988716d200b44d2"
+    base = Catalog.load(Application.app_dir(:voxel_region, "priv/magic/#{previous}.json"))
+
+    assert c == published
+    assert Map.drop(c.symbols, [66, 67]) == base.symbols
+    assert %{c | symbols: base.symbols, digest: base.digest} == base
+    assert c.reserved[26] == "cpl.mass"
+    assert c.symbols[65].id == "anchor.volley"
+    assert c.symbols[66].id == "cpl.mass_coupling"
+    assert c.symbols[67].id == "cpl.radial_damping"
+    assert length(c.presets) == 35
+    for preset <- c.presets, do: assert({:ok, _} = Program.decode_ir(preset.program, c))
+  end
+
+  test "正式目录可直接解码和报价，旧目录拒绝两种机械响应", %{published: c} do
     base = Catalog.load(CouplingProgram.base_path())
 
     assert Base.encode16(base.digest, case: :lower) ==
              "596cab4c4a7e174bb35c71e3f8e2dc612ca0283e11ef1ac1b81353c95aeaeb06"
 
-    assert c.version == 6
-    refute c.digest == published.digest
-    assert Map.drop(c.symbols, [65, 66]) == base.symbols
-    assert %{c | symbols: base.symbols, digest: base.digest} == base
-    assert c.reserved[26] == "cpl.mass"
+    site = %{
+      ambient_k: 293.15,
+      formation_distance_m: 3.0,
+      emissivity: 0.9,
+      exchange_w_per_m2_k: 10.0
+    }
 
-    for {params, index} <- [{[q_j_kg: 4], 65}, {[b_per_s: 9], 66}] do
+    for {params, index} <- [{[q_j_kg: 4], 66}, {[b_per_s: 9], 67}] do
       assert {:ok, bytes} = CouplingProgram.compile(c, [radius_m: 2] ++ params)
-      assert {:ok, %{groups: [%{quality: [%{index: ^index}]}]}} = Program.decode_ir(bytes, c)
+      assert {:ok, %{groups: [%{quality: [%{index: ^index}]}]} = ir} = Program.decode_ir(bytes, c)
+      assert %{rejects: [], total_mj: cost} = Cost.quote_structure(ir, c, site)
+      assert cost > 0
       assert {:error, {:unknown_index, _, ^index}} = Program.diagnose_ir(bytes, base)
-      assert {:error, _} = Program.decode_ir(bytes, published)
-      assert {:error, _} = CouplingProgram.build(published, bytes, {1, 0})
-      assert {:error, _} = CouplingProgram.compile(published, [radius_m: 2] ++ params)
+      assert {:error, :invalid_program} = Program.decode_ir(bytes, base)
     end
   end
 
@@ -38,8 +54,8 @@ defmodule VoxelRegion.MagicCouplingProgramTest do
     # 表面锚，无惯性质量的 250 mm 球，作用半径 200.25 m。
     # q 的偏置整数部为 −1 + 32768，千分部为 999。储能 1000 × 10² J。
     golden =
-      <<2, 1, 1, 8::16, 255, 0, 1, 2::16, 0, 250::16, 0::48, 2, 65::16, 20_025::16, 32_767::16,
-        999::16, 66::16, 20_025::16, 925::16, 1, 27::16, 2::4, 1000::12, 0, 0>>
+      <<2, 1, 1, 8::16, 255, 0, 1, 2::16, 0, 250::16, 0::48, 2, 66::16, 20_025::16, 32_767::16,
+        999::16, 67::16, 20_025::16, 925::16, 1, 27::16, 2::4, 1000::12, 0, 0>>
 
     assert {:ok, ^golden} =
              CouplingProgram.compile(c, q_j_kg: -0.001, b_per_s: 9.25, radius_m: 200.25)
@@ -104,10 +120,10 @@ defmodule VoxelRegion.MagicCouplingProgramTest do
              CouplingProgram.compile(c, radius_m: 2, q_j_kg: 1, size_mm: 500, energy_j: 5_000_000)
   end
 
-  test "外来字节仍受试验边界与报价约束", %{catalog: c} do
+  test "外来字节仍受挂点边界与报价约束", %{catalog: c} do
     assert {:ok, bytes} = CouplingProgram.compile(c, q_j_kg: 4, b_per_s: 2, radius_m: 2)
-    <<prefix::binary-size(28), 66::16, 200::16, tail::binary>> = bytes
-    wrong_radius = <<prefix::binary, 66::16, 300::16, tail::binary>>
+    <<prefix::binary-size(28), 67::16, 200::16, tail::binary>> = bytes
+    wrong_radius = <<prefix::binary, 67::16, 300::16, tail::binary>>
     assert {:ok, _} = Program.decode_ir(wrong_radius, c)
     assert {:error, :radius_mismatch} = CouplingProgram.build(c, wrong_radius, {0, 0})
 

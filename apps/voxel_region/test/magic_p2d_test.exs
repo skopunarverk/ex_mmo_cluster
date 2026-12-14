@@ -84,10 +84,10 @@ defmodule VoxelRegion.MagicP2DTest do
 
   test "连续发布，保留原符号和旧预设原始字节，追加光感、折叠与连施构型", %{c: c} do
     old = Catalog.load(Application.app_dir(:voxel_region, "priv/magic/#{@old}.json"))
-    assert {map_size(c.symbols), map_size(c.reserved), map_size(c.retired)} == {35, 13, 18}
+    assert {map_size(c.symbols), map_size(c.reserved), map_size(c.retired)} == {37, 13, 18}
 
     assert Enum.sort(Map.keys(c.symbols) ++ Map.keys(c.reserved) ++ Map.keys(c.retired)) ==
-             Enum.to_list(0..65)
+             Enum.to_list(0..67)
 
     assert Map.take(c.symbols, Map.keys(old.symbols)) == old.symbols
     assert Enum.take(c.presets, 29) == old.presets
