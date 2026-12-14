@@ -144,6 +144,44 @@ defmodule VoxelRegion.MechanismPower do
     end
   end
 
+  @doc "质量改变时只结算在用场的差额。正差由储能预付，负差就地释放；任一驱动失败整笔回滚。"
+  def resize(s, elements) do
+    mass = Enum.sum_by(elements, & &1.mass_kg)
+
+    {mounts, power} =
+      Enum.map_reduce(s.mounts, s.power, fn m, p ->
+        if m.drive && m.spell.unit do
+          q = m.spell.unit.q_j_kg
+          if abs(q) * mass * 1000 > m.drive.e_cap_mj, do: throw(:field_capacity)
+          reserve = max(0.0, -q * mass)
+          net = sample(m, s.motions[m.part], elements).potential_j + reserve
+          diff = net - m.field_j
+          cost = max(0, ceil(diff * 1000))
+
+          if cost > min(m.drive.e_op_mj - m.drive.e_min_mj, m.drive.phi_cap_w * @ms),
+            do: throw(:insufficient_energy)
+
+          {drive, _} = Structure.apply_mech_work(m.drive, cost, s.catalog)
+
+          next = %{
+            m
+            | drive: drive,
+              reserve_j: reserve,
+              rounding_j: if(diff > 0, do: cost / 1000 - diff, else: 0.0)
+          }
+
+          {next,
+           %{p | startup_mj: p.startup_mj + cost, released_j: p.released_j + max(0.0, -diff)}}
+        else
+          {m, p}
+        end
+      end)
+
+    {:ok, %{s | mounts: mounts, power: power}}
+  catch
+    reason -> {:error, reason}
+  end
+
   @doc "按缺额补回初始装载，断路只禁输入，主动隔离立即撤场。"
   def step(s, budget, broken, isolate) do
     {mounts, {power, _}} =

@@ -21,10 +21,12 @@ defmodule VoxelRegion.WorkshopMechanism do
       when is_integer(rev) and rev > 0 and scale in ["micro", "macro"] and is_list(ps) and
              is_list(ms) do
     check(
-      Map.keys(r) -- ~w(mode revision scale parts mounts ticks events feed_w) == [],
+      Map.keys(r) -- ~w(mode revision scale parts mounts ticks events feed_w drag_per_s) == [],
       :invalid_request
     )
 
+    drag = Map.get(r, "drag_per_s", 0)
+    check(is_number(drag) and drag >= 0 and drag <= 10, :invalid_controls)
     ticks = Map.get(r, "ticks", 24)
     feed = Map.get(r, "feed_w", trunc(catalog.caster.max_power_w))
     events = Map.get(r, "events", [])
@@ -61,6 +63,7 @@ defmodule VoxelRegion.WorkshopMechanism do
          scale: scale,
          ticks: ticks,
          feed: feed,
+         drag: drag,
          events: controls
        }}
     end
@@ -191,7 +194,10 @@ defmodule VoxelRegion.WorkshopMechanism do
              {:ok, s} <- CoupledMechanism.tick(s, Map.to_list(opts)) do
           {s, frames} =
             Enum.reduce(1..@steps, {s, frames}, fn i, {s, acc} ->
-              s = CoupledMechanism.advance(s, @dt)
+              s =
+                if d.drag == 0,
+                  do: CoupledMechanism.advance(s, @dt),
+                  else: CoupledMechanism.advance(s, @dt, d.drag)
               t = (tick - 1) * @ms + div(i * @ms, @steps)
               {s, if(rem(i, div(@steps, 20)) == 0, do: [frame(s, t) | acc], else: acc)}
             end)

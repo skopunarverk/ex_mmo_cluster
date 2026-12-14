@@ -9,7 +9,7 @@ defmodule VoxelRegion.MechanismContact do
   @axes [{1, 0, 0}, @up, {0, 0, 1}]
 
   @doc "取各实体格沿竖直方向到下方支撑的最小间距。横向错开的盒不计入。"
-  def clearance(body, motion, fixed) do
+  def clearance(body, motion, fixed, floor \\ 0.0) do
     axes = axes(motion)
     tests = tests(axes)
 
@@ -19,7 +19,7 @@ defmodule VoxelRegion.MechanismContact do
 
       cell, acc ->
         p = RigidMotion.point(motion, sub(cell.position_m, body.center_m)).position_m
-        ground = elem(p, 1) - cell.size_m * span(axes, @up)
+        ground = if floor, do: elem(p, 1) - cell.size_m * span(axes, @up) - floor, else: :infinity
 
         Enum.reduce(fixed, min(acc, {ground, :ground}), fn {id, box}, best ->
           d = sub(p, box.position_m)
@@ -76,7 +76,7 @@ defmodule VoxelRegion.MechanismContact do
   end
 
   # 任意方向的侵入检测同时覆盖侧壁和顶面，接触时取最大分离轴。
-  defp hit(body, m, fixed) do
+  defp hit(body, m, fixed, floor) do
     axes = axes(m)
     tests = tests(axes)
 
@@ -88,7 +88,7 @@ defmodule VoxelRegion.MechanismContact do
         p = RigidMotion.point(m, sub(cell.position_m, body.center_m)).position_m
         size = cell.size_m
 
-        if elem(p, 1) < size * span(axes, @up) do
+        if floor && elem(p, 1) < floor + size * span(axes, @up) do
           {:ground, @up}
         else
           Enum.find_value(fixed, fn {id, box} ->
@@ -121,13 +121,13 @@ defmodule VoxelRegion.MechanismContact do
   end
 
   @doc "推进单件并返回新姿态、承座、损耗与作用在固定件上的接触冲量。"
-  def advance(body, m, seat, load, dt, fixed) do
+  def advance(body, m, seat, load, dt, fixed, floor \\ 0.0) do
     if seat && (dot(load.force_n, seat.normal) < 0 or load.force_n == zero()) do
       {m, seat, 0.0, {seat.id, scale(load.force_n, dt), scale(load.torque_nm, dt)}}
     else
       next = RigidMotion.step(m, body, load, dt)
 
-      case hit(body, next, fixed) do
+      case hit(body, next, fixed, floor) do
         nil ->
           {next, nil, 0.0, nil}
 
@@ -137,7 +137,7 @@ defmodule VoxelRegion.MechanismContact do
               mid = (lo + hi) / 2
               test = RigidMotion.step(m, body, load, mid)
 
-              case hit(body, test, fixed) do
+              case hit(body, test, fixed, floor) do
                 nil -> {mid, hi, test, prior}
                 h -> {lo, mid, last, h}
               end

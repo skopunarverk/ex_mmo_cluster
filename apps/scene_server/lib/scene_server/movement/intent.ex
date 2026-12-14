@@ -24,6 +24,7 @@ defmodule SceneServer.Movement.Intent do
           :voxel_tool_intent
           | :voxel_production_intent
           | :voxel_attachment_intent
+          | :voxel_mechanism_intent
           | :voxel_prefab_place_v1
           | :voxel_prefab_remove_v1
           | :voxel_prefab_replace_v1
@@ -76,7 +77,7 @@ defmodule SceneServer.Movement.Intent do
           |> Map.merge(ingress)
           |> maybe_attach_body_capsules(kind, request)
 
-        {world_call(session.world_ref, actor, kind, request), kind != :voxel_prefab_publish_v1}
+        {world_call(session.world_ref, actor, kind, request), kind not in [:voxel_prefab_publish_v1, :voxel_mechanism_intent]}
 
       error ->
         {error, false}
@@ -140,6 +141,9 @@ defmodule SceneServer.Movement.Intent do
   catch
     :exit, _ -> {:error, :scene_unavailable}
   end
+
+  defp world_call(world, actor, :voxel_mechanism_intent, request),
+    do: World.mechanism_intent(world, actor, request)
 
   defp world_call(world, actor, :voxel_production_intent, request),
     do: World.production_intent(world, actor, request)

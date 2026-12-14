@@ -140,6 +140,7 @@ defmodule VoxelRegion.World.Residency do
       ready = Enum.map(inputs, &PageLoad.input_dependencies(state, &1))
       sources = [observation: observations, preparing: preparing, ready: ready,
         thermal: thermal, liquid: liquid, projectiles: projectiles, casting: casting,
+        mechanisms: VoxelRegion.World.Mechanisms.dependencies(state),
         beacons: Beacons.residency_dependencies(state)]
 
       Enum.reduce_while(sources, {:ok, MapSet.new(), %{}}, fn

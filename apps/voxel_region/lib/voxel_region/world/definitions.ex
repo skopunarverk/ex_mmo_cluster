@@ -214,7 +214,7 @@ defmodule VoxelRegion.World.Definitions do
     end
   end)
 
-  defp compact(geometry), do: Map.put(geometry, :definition, Map.take(geometry.definition, [:presentation_bindings]))
+  defp compact(geometry), do: Map.put(geometry, :definition, Map.take(geometry.definition, [:presentation_bindings, :mechanism]))
 
   defp operation_bytes({kind, bytes}) when kind in [:compile, :preview] and is_binary(bytes), do: byte_size(bytes)
   defp operation_bytes({:import, incoming}) when is_map(incoming), do: Enum.sum(for {_, bytes} <- incoming, do: byte_size(bytes))

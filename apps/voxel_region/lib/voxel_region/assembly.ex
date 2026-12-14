@@ -120,9 +120,10 @@ defmodule VoxelRegion.Assembly do
     end
   end
 
-  defp connected([]), do: {:error, :empty_assembly}
+  @doc "在接纳格分区时先验面连通，无需物性目录。"
+  def connected([]), do: {:error, :empty_assembly}
 
-  defp connected([first | _] = cells) do
+  def connected([first | _] = cells) do
     keys = MapSet.new(cells, & &1.key)
 
     # 同尺度按六邻格直接走。跨尺度只从微格一侧找面邻并双向登记，整宏格无需拆成微格。

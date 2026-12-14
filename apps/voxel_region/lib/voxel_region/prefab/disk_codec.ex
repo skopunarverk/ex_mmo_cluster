@@ -35,6 +35,8 @@ defmodule VoxelRegion.Prefab.DiskCodec do
     end
   end
 
+  # 小型机构定义直接保留完整尾段，读取沿用原始字节分支。
+  def encode(<<"VXPD",5::32-little,_::binary>> = bytes),do: {:ok,bytes}
   def encode(_), do: {:error, :invalid_prefab_disk_format}
 
   @doc "同 `encode/1`，非法输入显式抛出 `ArgumentError`。"

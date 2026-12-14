@@ -23,6 +23,8 @@ defmodule VoxelRegion.CoupledMechanism do
         motions: motions,
         dynamic: dynamic,
         fixed: fixed,
+        floor: 0.0,
+        extra_loads: %{},
         ground: ground,
         catalog: catalog,
         mounts: ms,
@@ -106,12 +108,62 @@ defmodule VoxelRegion.CoupledMechanism do
     end
   end
 
+  @doc "在质心装卸同速点载荷。外部承担重力势与动能，场势及解除留存另由驱动结算。"
+  def set_load(s, id, kg) when is_number(kg) and kg >= 0 do
+    if id in s.dynamic do
+      old = Map.get(s.extra_loads, id, 0)
+      delta = kg - old
+      body = s.parts[id].body
+      motion = s.motions[id]
+      cells = Enum.reject(body.cells, &(&1.key == :extra_load))
+
+      point = %{
+        key: :extra_load,
+        position_m: body.center_m,
+        size_m: 0.0,
+        mass_kg: kg,
+        material_id: nil
+      }
+
+      updated = %{
+        body
+        | mass_kg: body.mass_kg + delta,
+          cells: if(kg > 0, do: [point | cells], else: cells)
+      }
+
+      j = scale(motion.velocity_m_s, -delta)
+
+      work =
+        delta *
+          (Semblance.gravity() * elem(motion.position_m, 1) +
+             dot(motion.velocity_m_s, motion.velocity_m_s) / 2)
+
+      changed = put_in(s.parts[id].body, updated)
+
+      changed = %{
+        changed
+        | extra_loads: Map.put(s.extra_loads, id, kg),
+          impulse_work_j: s.impulse_work_j + work
+      }
+
+      with {:ok, next} <- MechanismPower.resize(changed, elements(changed)) do
+        next = react(next, :external, j, cross(motion.position_m, j))
+        {:ok, evaluate(next, next.motions) |> audit()}
+      end
+    else
+      {:error, :not_dynamic}
+    end
+  end
+
   @doc "推进一个机械子步，所有活动件先共同预测半步，再在同一快照采样。"
   def advance(s, dt) when is_number(dt) and dt > 0 do
     next = integrate(s, dt)
 
     # 冲击前后的阻尼功率不连续，细分含冲击的时间片，避免把一侧的采样算满整步。
-    if next.impact_j > s.impact_j and dt > 1.0e-6 do
+    # 无场耗散时接触模块已精确切分撞击时间。已落座的静接触不能递归放大为整棵子步树。
+    if next.impact_j > s.impact_j and dt > 1.0e-6 and
+         (s.heat_w > 0 or next.heat_w > 0) and
+         Enum.any?(s.dynamic, &(s.seats[&1] == nil and next.seats[&1] != nil)) do
       s |> advance(dt / 2) |> advance(dt / 2)
     else
       next
@@ -164,12 +216,45 @@ defmodule VoxelRegion.CoupledMechanism do
         s.seats[id],
         mid.loads[id],
         dt,
-        s.fixed
+        s.fixed,
+        s.floor
       )
 
   defp react(s, id, j, l) do
     reactions = Map.update(s.impulses, id, {j, l}, fn {a, b} -> {add(a, j), add(b, l)} end)
     %{s | impulses: reactions}
+  end
+
+  @doc "只读试算任意姿态的瞬时载荷，供配平与稳定性分析使用。"
+  def evaluate(s, motions) do
+    moved = %{s | motions: motions}
+    sample(moved, elements(moved))
+  end
+
+  @doc "以等比例线性与角动量阻力推进小步，耗散转热，环境承接反冲。"
+  def advance(s, dt, rate) when rate >= 0 do
+    next = advance(s, dt)
+    k = :math.exp(-rate * dt)
+
+    dragged =
+      Enum.reduce(next.dynamic, next, fn id, acc ->
+        body = acc.parts[id].body
+        m = acc.motions[id]
+        j = scale(m.velocity_m_s, body.mass_kg * (1 - k))
+        spin = scale(RigidMotion.angular_momentum(m, body), 1 - k)
+        heat = (1 - k * k) * RigidMotion.energy_j(m, body)
+
+        slower = %{
+          m
+          | velocity_m_s: scale(m.velocity_m_s, k),
+            omega_rad_s: scale(m.omega_rad_s, k)
+        }
+
+        %{acc | motions: Map.put(acc.motions, id, slower), heat_j: acc.heat_j + heat}
+        |> react(:ambient, j, add(spin, cross(m.position_m, j)))
+      end)
+
+    evaluate(dragged, dragged.motions) |> audit()
   end
 
   defp elements(s) do

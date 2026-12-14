@@ -31,6 +31,7 @@ defmodule VoxelRegion.World do
   alias VoxelRegion.{OverlayLog, Damage}
   alias VoxelRegion.{CollisionSource, FileStore, Prefab}
   alias VoxelRegion.{Access, Phase, Protection}
+  alias VoxelRegion.World.Mechanisms
   alias MmoContracts.Voxel.{Codec, Payload}
   alias VoxelRegion.World.{Admission, Cache, Clock, DecodedCache, Residency, Thermal}
 
@@ -749,11 +750,19 @@ defmodule VoxelRegion.World do
   @doc "B6 玩家燃烧意图，复用 DamageInput 的目标、会话、射程与速率校验。"
   def combustion_intent(server, actor, request), do: tool_intent(server, actor, request)
 
+  @doc "权威机构交互与会话订阅。"
+  def mechanism_intent(server, actor, request),
+    do: VoxelRegion.World.PageLoad.call(server, {:mechanism_intent, actor, request})
+
+  @doc "读取全体活动机构的当前连续位姿和能量。"
+  def mechanism_snapshot(server), do: VoxelRegion.World.PageLoad.call(server, :mechanism_snapshot)
+
   def place_prefab(server \\ @name, definition_id, anchor, orientation) do
     with {:ok, geometry} <- prefab_geometry(server, definition_id),
-         {:ok, cells, _} <-
+         {:ok, _, macros} <-
            VoxelRegion.World.Prefabs.definition_cells(geometry, anchor, orientation) do
-      prepare(server, prefab_keys(cells), fn ->
+      keys = Payloads.region_keys(Enum.map(Mechanisms.preparation(geometry, macros), &{0, &1}))
+      prepare(server, keys, fn ->
         VoxelRegion.World.PageLoad.call(
           server,
           {:place_prefab, definition_id, anchor, orientation, geometry},
@@ -801,7 +810,9 @@ defmodule VoxelRegion.World do
       end
 
       case cells do
-        {:ok, cells} -> prepare(server, Payloads.region_keys(Enum.map(cells, &{0, &1})), commit)
+        {:ok, cells} ->
+          cells = Mechanisms.preparation(geometry, cells)
+          prepare(server, Payloads.region_keys(Enum.map(cells, &{0, &1})), commit)
         # 预查格只决定要准备哪些页，不是裁决：实例已不存在时（如已成功拆除的同一请求重发）
         # 仍交 World 按 build_sessions 幂等重放或给出它自己的权威错误，不在 wrapper 先行拒绝。
         {:error, _} -> commit.()
@@ -918,6 +929,7 @@ defmodule VoxelRegion.World do
              {:replacement_cells, instance_id, geometry},
              300_000
            ) do
+      cells = Mechanisms.preparation(geometry, cells)
       prepare(server, Payloads.region_keys(Enum.map(cells, &{0, &1})), fn ->
         VoxelRegion.World.PageLoad.call(server, {:replace_prefab, instance_id, geometry}, 300_000)
       end)
@@ -1248,6 +1260,11 @@ defmodule VoxelRegion.World do
           prefab_dir: Path.join(world_dir, "prefabs"),
           published: published,
           prefabs: prefabs,
+          mechanisms: %{},
+          mechanism_subs: %{},
+          mechanism_sessions: %{},
+          mechanism_frame: 0,
+          mechanism_due: nil,
           prefab_requests: %{},
           prefab_source_bytes: 0,
           overlay_regions: %{},
@@ -2277,6 +2294,11 @@ defmodule VoxelRegion.World do
     {:reply, :ok, %{state | prefabs: Map.merge(state.prefabs, catalog)}}
   end
 
+  defp call(:mechanism_snapshot, _, state), do: {:reply, Mechanisms.snapshot(state), state}
+
+  defp call({:mechanism_intent, actor, request}, _, state),
+    do: Mechanisms.intent(state, actor, request)
+
   defp call(:prefab_catalog, _, state),
     do: {:reply, VoxelRegion.Prefab.Catalog.public(state.prefabs), state}
 
@@ -2305,6 +2327,7 @@ defmodule VoxelRegion.World do
 
   defp call({:publish_prefab, actor, {id, bytes, geometry}, name}, _, state) do
     with {:ok, actor} <- Tools.current_actor(actor),
+         :ok <- Mechanisms.validate(state, geometry),
          {:ok, cache} <- Cache.put(state.cache, {:prefab, id}, bytes, id),
          {:ok, published} <- Prefabs.persist_prefab(state, actor.cid, name, id, bytes) do
       descriptor =
@@ -2946,6 +2969,8 @@ defmodule VoxelRegion.World do
        else: info(message, state)
   end
 
+  defp info({:mechanism_tick, due}, state), do: {:noreply, Mechanisms.tick(state, due)}
+
   defp info({:prefab_ready, token, result}, state),
     do: {:noreply, VoxelRegion.World.Definitions.finish(state, token, result)}
 
@@ -3516,6 +3541,8 @@ defmodule VoxelRegion.World do
         tool_sessions: Map.delete(state.tool_sessions, pid),
         spell_sessions: Map.delete(state.spell_sessions, pid),
         claim_corners: Map.delete(state.claim_corners, pid),
+        mechanism_subs: Map.delete(state.mechanism_subs, pid),
+        mechanism_sessions: Map.delete(state.mechanism_sessions, pid),
         build_sessions: Map.delete(state.build_sessions, pid)
     }
 
