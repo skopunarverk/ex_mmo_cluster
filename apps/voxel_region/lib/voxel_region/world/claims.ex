@@ -122,7 +122,7 @@ defmodule VoxelRegion.World.Claims do
     with :ok <- validate_unit_list(units),
          {:ok, holder} <- resolve_unit_holder(actor, holder_kind),
          :ok <- check_unit_quota(state.protection, holder, holder_kind, length(units), opts),
-         {:ok, delta} <- build_unit_regions_delta(state, actor, holder, holder_kind, units) do
+         {:ok, delta} <- build_unit_regions_delta(state, actor, holder, holder_kind, units, opts[:authorizer]) do
       commit_protection(before, state, Access.character_principal(actor), delta)
     else
       {:error, reason} -> {:reply, {:error, reason}, state}
@@ -275,7 +275,7 @@ defmodule VoxelRegion.World.Claims do
     end
   end
 
-  defp build_unit_regions_delta(state, actor, holder, holder_kind, units) do
+  defp build_unit_regions_delta(state, actor, holder, holder_kind, units, authorizer) do
     seq = state.seq + 1
     cid = Map.get(actor, :cid)
     policy = Map.get(state, :claim_policy)
@@ -298,6 +298,9 @@ defmodule VoxelRegion.World.Claims do
         (err = check_claim_policy(policy, actor, min_xz, max_xz, holder_kind)) != :ok ->
           {:halt, err}
 
+        (err = check_claim_policy(authorizer, actor, min_xz, max_xz, holder_kind)) != :ok ->
+          {:halt, err}
+
         Protection.overlaps?(state.protection, min_xz, max_xz) ->
           {:halt, {:error, :region_overlap}}
 
@@ -312,13 +315,13 @@ defmodule VoxelRegion.World.Claims do
 
   defp resolve_release_unit_delta(protection, holder, units) do
     Enum.reduce_while(units, {:ok, %{}}, fn {ux, uz}, {:ok, acc} ->
-      {{x0, z0}, _} = SovereigntyContract.unit_bounds({ux, uz})
+      {{x0, z0} = min, max} = SovereigntyContract.unit_bounds({ux, uz})
 
       case Protection.region_at(protection, {x0, 0, z0}) do
         {_id, %{holder: ^holder, lifecycle: :frozen_grace}} ->
           {:halt, {:error, :protected_region_frozen}}
 
-        {id, %{holder: ^holder}} ->
+        {id, %{holder: ^holder, min: ^min, max: ^max}} ->
           {:cont, {:ok, Map.put(acc, id, nil)}}
 
         _ ->
@@ -333,6 +336,10 @@ defmodule VoxelRegion.World.Claims do
   defp check_claim_policy(policy_fn, actor, min_xz, max_xz, holder_kind)
        when is_function(policy_fn, 4) do
     policy_fn.(actor, min_xz, max_xz, holder_kind)
+  catch
+    :exit, reason ->
+      Logger.error("claim_policy_unavailable reason=#{inspect(reason)}")
+      {:error, :claim_policy_unavailable}
   end
 
   defp check_claim_policy(policy, actor, {x0, z0}, {x1, z1}, _holder_kind) when is_map(policy) do

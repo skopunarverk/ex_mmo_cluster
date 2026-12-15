@@ -185,15 +185,20 @@ defmodule DataService.PlotVaults do
     {:ok, get_vault(id)}
   end
 
+  # 与 decode_vault_row 共用固定列序，条件更新直接返回已提交的行。
+  @vault_columns """
+  id, world_id, zone_id, region_key, holder_kind, holder_id,
+  min_x, min_z, max_x, max_z, min_y, max_y,
+  reason, fingerprint, vxpl_bytes, byte_size, status, restored_at
+  """
+
   @doc "按 ID 读取 `VXPL` 地块安全寄存包。"
   @spec get_vault(pos_integer()) :: map() | nil
   def get_vault(id) when is_integer(id) and id > 0 do
     case Ecto.Adapters.SQL.query!(
            Repo,
            """
-           SELECT id, world_id, zone_id, region_key, holder_kind, holder_id,
-                  min_x, min_z, max_x, max_z, min_y, max_y,
-                  reason, fingerprint, vxpl_bytes, byte_size, status, restored_at
+           SELECT #{@vault_columns}
            FROM plot_vaults
            WHERE id = $1
            """,
@@ -204,7 +209,34 @@ defmodule DataService.PlotVaults do
     end
   end
 
-  @doc "列出指定持有者（`{:character, cid}` 或 `{:guild, gid}`）安全寄存库中的全部地块包。"
+  @doc "仅消费尚在库的建筑包，重复取出不改写首次取出时间。"
+  @spec mark_vault_restored(pos_integer(), DateTime.t()) :: {:ok, map()} | {:error, term()}
+  def mark_vault_restored(id, now_utc \\ DateTime.utc_now()) do
+    case Repo.query(
+           """
+           UPDATE plot_vaults
+           SET status = 'restored', restored_at = $2, updated_at = $2
+           WHERE id = $1 AND status = 'stored'
+           RETURNING #{@vault_columns}
+           """,
+           [id, now_utc]
+         ) do
+      {:ok, %{rows: [row]}} ->
+        {:ok, decode_vault_row(row)}
+
+      {:ok, %{rows: []}} ->
+        case Repo.query("SELECT 1 FROM plot_vaults WHERE id = $1", [id]) do
+          {:ok, %{rows: []}} -> {:error, :vault_not_found}
+          {:ok, _} -> {:error, :vault_already_restored}
+          {:error, reason} -> {:error, reason}
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  @doc "列出指定持有者尚未取出的地块包。"
   @spec list_vaults({:character, pos_integer()} | {:guild, pos_integer()}) :: [map()]
   def list_vaults(holder) do
     {holder_kind, holder_id} = encode_holder(holder)
@@ -212,11 +244,9 @@ defmodule DataService.PlotVaults do
     Ecto.Adapters.SQL.query!(
       Repo,
       """
-      SELECT id, world_id, zone_id, region_key, holder_kind, holder_id,
-             min_x, min_z, max_x, max_z, min_y, max_y,
-             reason, fingerprint, vxpl_bytes, byte_size, status, restored_at
+      SELECT #{@vault_columns}
       FROM plot_vaults
-      WHERE holder_kind = $1 AND holder_id = $2
+      WHERE holder_kind = $1 AND holder_id = $2 AND status = 'stored'
       ORDER BY id ASC
       """,
       [holder_kind, holder_id]

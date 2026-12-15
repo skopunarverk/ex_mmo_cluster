@@ -9,11 +9,11 @@ defmodule VoxelRegion.World.Parcel do
   - **安装** `install/4`：一笔正常 World 提交（`Prefabs.prefab_reply`：后像、粗层、结构、碰撞、日志、广播），
     把目标盒 `[lo+Δ, hi+Δ)` 整体换成地块内容，盒外不变；与当前有效值相同的格不写 overlay。Δ 为整米；实例与附件取目标世界的新身份，锚点平移 8Δ 微格，
     放置者归作者（nil）。有限数量、HP 与部件状态随地块带入；温度与相态焓按目标环境温度重设（作者初态，
-    计入 phase_authored 账）。目标盒触及受保护区域、或目标原有实例／附件伸出盒外时整笔拒绝。
+    计入 phase_authored 账）。维护安装拒绝触及保护区；仓库重摆只接受持有人完整覆盖的活跃区。目标原有实例／附件伸出盒外时整笔拒绝。
     同 key 只装一次：回执记在 `material_supplies[{0, {:parcel, key}}]`，随事务进日志与检查点，重试返回原回执。
     缺失的定义只写进世界 prefabs 目录的 `.vxpd`（重启可加载），不进玩家发布列表。
 
-  只经 release rpc 在维护窗口调用，不接 Gate；目标世界不应有玩家在线。
+  维护安装只经 release rpc 调用；在线重摆由 PlotProtection 提供持有人，客户端不得指定安装选项。
   """
   import VoxelRegion.World.Canonical
   alias VoxelRegion.{Attachments, Damage, Phase, Protection}
@@ -159,6 +159,10 @@ defmodule VoxelRegion.World.Parcel do
   end
   def preparation(_state, _key), do: {:done, {:error, :invalid_parcel_key}}
 
+  defp install_new(%{properties: nil} = state, _, _, _, _, _) do
+    {:reply, {:error, :property_catalog_unavailable}, state}
+  end
+
   defp install_new(state, rkey, parcel, delta, definitions, opts) do
     {lo, hi} = parcel.box
     target = {shift(lo, delta), shift(hi, delta)}
@@ -169,7 +173,7 @@ defmodule VoxelRegion.World.Parcel do
     with true <- parcel.units_per_micro == state.material_units_per_micro || {:error, :units_mismatch},
          true <- unknown == [] || {:error, {:unknown_materials, unknown}},
          true <- (Edits.valid_edit_coord?(tlo) and Edits.valid_edit_coord?({x1 - 1, y1 - 1, z1 - 1})) || {:error, :invalid_coordinate},
-         false <- Protection.overlaps?(state.protection, {x0, z0}, {x1 - 1, z1 - 1}) && {:error, :protected},
+         :ok <- authorize_target(state.protection, {x0, z0}, {x1 - 1, z1 - 1}, opts[:vault_holder]),
          state = Edits.ensure_sources(state, cells) |> warm(target),
          {:ok, state} <- verify_expected_base(state, target, Keyword.get(opts, :expected_base_fingerprint)),
          {:ok, removed} <- target_trees(state, target),
@@ -291,6 +295,26 @@ defmodule VoxelRegion.World.Parcel do
     else
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
+  end
+
+  defp authorize_target(protection, min, max, nil) do
+    if Protection.overlaps?(protection, min, max), do: {:error, :protected}, else: :ok
+  end
+
+  # 在同一个提交回合内检查整个闭区间，不能只检查四角或允许中间有无主空隙。
+  defp authorize_target(protection, {x0, z0}, {x1, z1}, {kind, _} = holder)
+       when kind in [:character, :guild] do
+    covered =
+      Enum.all?(x0..x1, fn x ->
+        Enum.all?(z0..z1, fn z ->
+          case Protection.region_at(protection, {x, 0, z}) do
+            {_, %{holder: ^holder} = region} -> Map.get(region, :lifecycle, :active) == :active
+            _ -> false
+          end
+        end)
+      end)
+
+    if covered, do: :ok, else: {:error, :unit_not_owned}
   end
 
   # 目标盒原子 CAS 校验：只比较目标盒内完整可发布内容指纹，盒外世界变化不触发误冲突。

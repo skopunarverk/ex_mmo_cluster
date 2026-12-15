@@ -220,8 +220,17 @@ defmodule MmoContracts.Sovereignty do
              | :guild_membership_required
              | :sovereign_membership_required
              | :guild_claim_permission_required}
-  def evaluate_claim(zones_for_rect, actor, {min_xz, max_xz}, holder_kind \\ :character)
+  def evaluate_claim(zones_for_rect, actor, rect, holder_kind \\ :character)
       when is_list(zones_for_rect) and is_map(actor) and holder_kind in [:character, :guild] do
+    evaluate_land(zones_for_rect, actor, rect, holder_kind, :claim)
+  end
+
+  @doc "重摆沿用全部分区限制，已有公会地块的建造权限由寄存库持有人校验。"
+  def evaluate_restore(zones, actor, rect, holder_kind) do
+    evaluate_land(zones, actor, rect, holder_kind, :restore)
+  end
+
+  defp evaluate_land(zones_for_rect, actor, {min_xz, max_xz}, holder_kind, operation) do
     zones = if zones_for_rect == [], do: [unclaimed_zone()], else: zones_for_rect
 
     sovereigns = zones |> Enum.map(&Map.get(&1, :sovereign_id)) |> Enum.uniq()
@@ -233,7 +242,7 @@ defmodule MmoContracts.Sovereignty do
 
       true ->
         Enum.reduce_while(zones, :ok, fn zone, :ok ->
-          case check_single_zone(zone, actor, min_xz, max_xz, holder_kind) do
+          case check_single_zone(zone, actor, min_xz, max_xz, holder_kind, operation) do
             :ok -> {:cont, :ok}
             {:error, _} = err -> {:halt, err}
           end
@@ -264,7 +273,7 @@ defmodule MmoContracts.Sovereignty do
 
   def rect_intersects_disk?(_min, _max, _r), do: false
 
-  defp check_single_zone(zone, actor, min_xz, max_xz, holder_kind) do
+  defp check_single_zone(zone, actor, min_xz, max_xz, holder_kind, operation) do
     tier = Map.get(zone, :security_tier, :null_sec)
     sovereign_id = Map.get(zone, :sovereign_id)
     policy = merge_land_policy(tier, sovereign_id, Map.get(zone, :land_policy, %{}))
@@ -291,7 +300,7 @@ defmodule MmoContracts.Sovereignty do
       holder_kind == :guild and policy.allow_guild_claim != true ->
         {:error, :claim_policy_denied}
 
-      holder_kind == :guild and
+      operation == :claim and holder_kind == :guild and
           (not is_integer(actor_guild) or actor_guild <= 0 or
              not OrgPermissions.has?(actor_perms, :claim_guild_plot)) ->
         {:error, :guild_claim_permission_required}

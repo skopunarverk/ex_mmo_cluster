@@ -426,3 +426,10 @@ stateDiagram-v2
 - 据本仓 Ecto.Repo「Nested transactions」和 DataService.Economy.post/4 的重放契约，同一 Repo 事务中扣联盟国库入 sink 并落盘燃料，重放不叠加。用 PostgreSQL 独立联盟投放种子金，验证不足、重放、零和及 CLI 读回。
 - Hello 68 保持布局，分区上限 1024，按查询中心切比雪夫距离裁剪。WSL 各 app 运行 mix test --no-start，检查 Harm、主权编解码和 Wire、Hub、Supervisor/CLI、Scene 战斗测试输出。
 - WSL 实跑通过 55 项（契约 11、World 7、Scene 集成 2、工具与冲量 22、World 消息权限与闭包登记 13）。仅既有 tool_hit_test.exs 的 0.0 模式警告，未做 UE、跨节点或性能验收。
+
+### 主权闭环 P1 服务端决策与验证范围（2026-12-14）
+
+- Hello 68 仅扩展动作及回执上界到 8。6 用原点 XYZ 重摆（Y 可留空），7/8 用单位格坐标认领和释放。Gate 传会话世界，Wire 从组织库派生角色；圈地在 World 提交回合内执行分区政策并保留世界原有限制。重摆先查分区政策，再由 World 在安装提交回合内检查保护区。重摆须覆盖同一持有人的活跃地块，公会建造权可重摆，不能据此新圈地。
+- 依照 [PostgreSQL Read Committed](https://www.postgresql.org/docs/current/transaction-iso.html#XACT-READ-COMMITTED) 并发更新会重检条件的语义，安装成功后用条件 UPDATE 消费 stored 行。数据库与体素日志无共同事务，按本仓 World.Parcel.install 现有持久回执，以世界和包 ID 固定安装键，重试换坐标也不能再次写入。原包与平移量交由 Parcel 统一移动实例和附着物。
+- WSL 各 app 运行 mix test --no-start。纯 codec 验证 6..8 与非法 9，Gate 替身只查转发、回执和视图。WorldServer 使用独立 PostgreSQL、空基底和临时日志，通过真实 Wire 与 World 验证城区拒绝、高安 L 形退格、撤离后越权拒绝与完整重摆，观察保护区、体素、仓库快照和重复取出错误；不覆盖 UE 或跨节点联调。
+- WSL 实跑指定套件共 37 项通过（协议 5、Gate 8、World 10、VoxelRegion 14）。因安装入口新增持有人分支，另跑 parcel_world_test.exs:146 验证维护安装同键防重与跨盒拒绝，1 项通过。证据在 .demo/observe/sov-p1-7896/。未注入体素日志提交与数据库更新之间的故障。
