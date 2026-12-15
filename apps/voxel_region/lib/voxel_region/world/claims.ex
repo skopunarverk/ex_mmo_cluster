@@ -108,15 +108,72 @@ defmodule VoxelRegion.World.Claims do
   end
 
   @default_guild_max_area_m2 1_000_000
-  @default_guild_max_count 10
+  @default_guild_max_count 64
+  @default_character_max_units 16
 
   @doc """
-  公会圈地提交（Sov-3）：持 `:claim_guild_plot` 权限的公会成员在建地政策允许区域内落盘 `{:guild, guild_id}` 保护区。
-  校验顺序：权限 → 矩形/面积/数量上限 → 主权建地政策（`claim_policy`）→ 防重叠 → 防圈占他人建筑。
+  全服统一 32 m 归属单位拼接认领：个人（`:character`）或公会（`:guild`）一次认领一个或多个 32 m × 32 m 标准归属单位
+  （如 `[{0, 0}, {1, 0}, {0, 1}]` 拼成 L 形、T 形等任意非方形领地），每单位独立落盘且同持有者相邻格自动无缝互通。
+  """
+  def claim_units(before, state, actor, holder_kind, unit_coords, opts \\ [])
+      when is_map(actor) and holder_kind in [:character, :guild] and is_list(unit_coords) do
+    units = Enum.uniq(unit_coords)
+
+    with :ok <- validate_unit_list(units),
+         {:ok, holder} <- resolve_unit_holder(actor, holder_kind),
+         :ok <- check_unit_quota(state.protection, holder, holder_kind, length(units), opts),
+         {:ok, delta} <- build_unit_regions_delta(state, actor, holder, holder_kind, units) do
+      commit_protection(before, state, Access.character_principal(actor), delta)
+    else
+      {:error, reason} -> {:reply, {:error, reason}, state}
+    end
+  end
+
+  @doc """
+  全服统一 32 m 归属单位按格释放：允许个人或持 `:claim_guild_plot` 权限的公会成员按单个/多个 32 m 单位退地重塑领地形状；
+  处于 `:frozen_grace` 冻结宽限期的单位禁止普通释放（显式拒绝 `:protected_region_frozen`）。
+  """
+  def release_units(before, state, actor, holder_kind, unit_coords)
+      when is_map(actor) and holder_kind in [:character, :guild] and is_list(unit_coords) do
+    units = Enum.uniq(unit_coords)
+
+    with :ok <- validate_unit_list(units),
+         {:ok, holder} <- resolve_unit_holder(actor, holder_kind),
+         {:ok, delta} <- resolve_release_unit_delta(state.protection, holder, units) do
+      commit_protection(before, state, Access.character_principal(actor), delta)
+    else
+      {:error, reason} -> {:reply, {:error, reason}, state}
+    end
+  end
+
+  @doc """
+  公会圈地提交（Sov-3，已统一对齐 32 m 归属单位）：
+  - 默认要求矩形严格对齐 32 m 网格（否则拒绝 `:unaligned_ownership_unit`），并自动拆分为标准 32 m 归属单位原子落盘，
+    便于后续按单格扩建/退租拼成非方形领地；
+  - 可通过 `align_to_units: false` 兼容旧调用方测试夹具。
   """
   def claim_guild_region(before, state, actor, {x0, z0} = min_xz, {x1, z1} = max_xz, opts \\ [])
       when is_map(actor) and is_integer(x0) and is_integer(z0) and is_integer(x1) and
              is_integer(z1) do
+    align? = Keyword.get(opts, :align_to_units, true)
+
+    cond do
+      x0 > x1 or z0 > z1 ->
+        {:reply, {:error, :invalid_region}, state}
+
+      align? and not SovereigntyContract.unit_aligned_rect?(min_xz, max_xz) ->
+        {:reply, {:error, :unaligned_ownership_unit}, state}
+
+      align? ->
+        units = SovereigntyContract.cells_in_rect(min_xz, max_xz)
+        claim_units(before, state, actor, :guild, units, opts)
+
+      true ->
+        claim_guild_region_raw(before, state, actor, min_xz, max_xz, opts)
+    end
+  end
+
+  defp claim_guild_region_raw(before, state, actor, min_xz, max_xz, opts) do
     guild_id = Map.get(actor, :guild_id)
     perms = Map.get(actor, :guild_permissions, [])
     max_area = Keyword.get(opts, :max_area_m2, @default_guild_max_area_m2)
@@ -124,9 +181,6 @@ defmodule VoxelRegion.World.Claims do
     p = state.protection
 
     cond do
-      x0 > x1 or z0 > z1 ->
-        {:reply, {:error, :invalid_region}, state}
-
       not (is_integer(guild_id) and guild_id > 0) or
           not OrgPermissions.has?(perms, :claim_guild_plot) ->
         {:reply, {:error, :guild_claim_permission_required}, state}
@@ -169,6 +223,108 @@ defmodule VoxelRegion.World.Claims do
             )
         end
     end
+  end
+
+  defp validate_unit_list([]), do: {:error, :invalid_region}
+
+  defp validate_unit_list(units) do
+    if Enum.all?(units, fn
+         {ux, uz} when is_integer(ux) and is_integer(uz) -> true
+         _ -> false
+       end) do
+      :ok
+    else
+      {:error, :invalid_region}
+    end
+  end
+
+  defp resolve_unit_holder(actor, :character) do
+    case Map.get(actor, :cid) do
+      cid when is_integer(cid) and cid > 0 -> {:ok, {:character, cid}}
+      _ -> {:error, :invalid_actor}
+    end
+  end
+
+  defp resolve_unit_holder(actor, :guild) do
+    guild_id = Map.get(actor, :guild_id)
+    perms = Map.get(actor, :guild_permissions, [])
+
+    if is_integer(guild_id) and guild_id > 0 and OrgPermissions.has?(perms, :claim_guild_plot) do
+      {:ok, {:guild, guild_id}}
+    else
+      {:error, :guild_claim_permission_required}
+    end
+  end
+
+  defp check_unit_quota(protection, holder, holder_kind, add_count, opts) do
+    existing = Protection.held(protection, holder)
+    existing_count = length(existing)
+    existing_area = Enum.reduce(existing, 0, fn id, acc -> acc + Protection.area(protection.regions[id]) end)
+    add_area = add_count * SovereigntyContract.unit_area_m2()
+
+    default_max_count =
+      if holder_kind == :guild, do: @default_guild_max_count, else: @default_character_max_units
+
+    max_count = Keyword.get(opts, :max_count, default_max_count)
+    max_area = Keyword.get(opts, :max_area_m2, @default_guild_max_area_m2)
+
+    cond do
+      existing_count + add_count > max_count -> {:error, :region_limit}
+      existing_area + add_area > max_area -> {:error, :region_too_large}
+      true -> :ok
+    end
+  end
+
+  defp build_unit_regions_delta(state, actor, holder, holder_kind, units) do
+    seq = state.seq + 1
+    cid = Map.get(actor, :cid)
+    policy = Map.get(state, :claim_policy)
+
+    units
+    |> Enum.with_index(1)
+    |> Enum.reduce_while({:ok, %{}}, fn {{ux, uz}, ord}, {:ok, acc} ->
+      {min_xz, max_xz} = SovereigntyContract.unit_bounds({ux, uz})
+
+      region = %{
+        holder: holder,
+        min: min_xz,
+        max: max_xz,
+        unit: {ux, uz},
+        created_seq: seq,
+        created_by: cid
+      }
+
+      cond do
+        (err = check_claim_policy(policy, actor, min_xz, max_xz, holder_kind)) != :ok ->
+          {:halt, err}
+
+        Protection.overlaps?(state.protection, min_xz, max_xz) ->
+          {:halt, {:error, :region_overlap}}
+
+        region_occupied?(state, region, cid) ->
+          {:halt, {:error, :region_occupied}}
+
+        true ->
+          {:cont, {:ok, Map.put(acc, {seq, ord}, region)}}
+      end
+    end)
+  end
+
+  defp resolve_release_unit_delta(protection, holder, units) do
+    Enum.reduce_while(units, {:ok, %{}}, fn {ux, uz}, {:ok, acc} ->
+      {{x0, z0}, _} = SovereigntyContract.unit_bounds({ux, uz})
+
+      case Protection.region_at(protection, {x0, 0, z0}) do
+        {_id, %{holder: ^holder, lifecycle: :frozen_grace}} ->
+          {:halt, {:error, :protected_region_frozen}}
+
+        {id, %{holder: ^holder}} ->
+          {:cont, {:ok, Map.put(acc, id, nil)}}
+
+        _ ->
+          {:halt, {:error, :unit_not_owned}}
+      end
+    end)
   end
 
   # 世界级认领准入：支持 Sov-3 注入的 `ZoneGrid` 建地政策回调（`fun/4`）以及 F4 浮空岛静态 map 策略。

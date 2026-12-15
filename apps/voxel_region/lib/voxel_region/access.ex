@@ -70,6 +70,8 @@ defmodule VoxelRegion.Access do
     mechanism_tick: :simulation,
     city_unit_intent: :character_intent,
     claim_guild_region: :character_intent,
+    claim_units: :character_intent,
+    release_units: :character_intent,
     publish_prefab: :character_intent,
     prepare_beacon: :character_intent,
     commit_beacon: :character_intent,

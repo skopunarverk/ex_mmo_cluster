@@ -19,9 +19,68 @@ defmodule MmoContracts.Sovereignty do
   @type security_tier :: :city | :high_sec | :low_sec | :warzone | :null_sec
   @type holder_kind :: :character | :guild
 
-  @doc "行政分区固定网格边长（米，对齐 2×2 chunk）。"
+  @doc "全服统一归属空间单位边长（32 m，对齐 2×2 chunk；行政主权与个人/公会地块共用唯一真值）。"
   @spec cell_size_m() :: 32
   def cell_size_m, do: @cell_size_m
+
+  @doc "与 `cell_size_m/0` 同义：返回全服统一地块归属单位边长（32 m）。"
+  @spec unit_size_m() :: 32
+  def unit_size_m, do: @cell_size_m
+
+  @doc "单个标准归属单位面积（32 × 32 = 1024 m²）。"
+  @spec unit_area_m2() :: 1024
+  def unit_area_m2, do: @cell_size_m * @cell_size_m
+
+  @doc "单个 32 m 归属单位 `{ux, uz}` 对应的闭区间宏格矩形 `{min_xz, max_xz}`。"
+  @spec unit_bounds({integer(), integer()}) :: {{integer(), integer()}, {integer(), integer()}}
+  def unit_bounds({ux, uz}) when is_integer(ux) and is_integer(uz) do
+    {{ux * @cell_size_m, uz * @cell_size_m},
+     {ux * @cell_size_m + @cell_size_m - 1, uz * @cell_size_m + @cell_size_m - 1}}
+  end
+
+  @doc "校验闭区间宏格矩形 `{min_xz, max_xz}` 是否严格对齐全服 32 m 归属单位网格。"
+  @spec unit_aligned_rect?({integer(), integer()}, {integer(), integer()}) :: boolean()
+  def unit_aligned_rect?({x0, z0}, {x1, z1})
+      when is_integer(x0) and is_integer(z0) and is_integer(x1) and is_integer(z1) and
+             x0 <= x1 and z0 <= z1 do
+    Integer.mod(x0, @cell_size_m) == 0 and
+      Integer.mod(z0, @cell_size_m) == 0 and
+      Integer.mod(x1 + 1, @cell_size_m) == 0 and
+      Integer.mod(z1 + 1, @cell_size_m) == 0
+  end
+
+  def unit_aligned_rect?(_, _), do: false
+
+  @doc "将任意闭区间宏格矩形对齐扩整到覆盖其全部 32 m 归属单位的规范边界。"
+  @spec snap_rect_to_units({integer(), integer()}, {integer(), integer()}) ::
+          {{integer(), integer()}, {integer(), integer()}}
+  def snap_rect_to_units({x0, z0}, {x1, z1})
+      when is_integer(x0) and is_integer(z0) and is_integer(x1) and is_integer(z1) and
+             x0 <= x1 and z0 <= z1 do
+    {ux0, uz0} = cell_of(x0, z0)
+    {ux1, uz1} = cell_of(x1, z1)
+
+    {{ux0 * @cell_size_m, uz0 * @cell_size_m},
+     {ux1 * @cell_size_m + @cell_size_m - 1, uz1 * @cell_size_m + @cell_size_m - 1}}
+  end
+
+  @doc """
+  计算一组 32 m 归属单位拼接后的纯外轮廓边集合（单位格顶点坐标对，自动消除内部共享接缝）。
+  用于验证 L 形、T 形、带飞地空洞等非方形拼接领地的外边界完整性。
+  """
+  @spec exterior_edges([{integer(), integer()}]) :: [{{integer(), integer()}, {integer(), integer()}}]
+  def exterior_edges(units) when is_list(units) do
+    set = MapSet.new(units)
+
+    Enum.flat_map(set, fn {ux, uz} ->
+      edges = []
+      edges = if MapSet.member?(set, {ux, uz - 1}), do: edges, else: [{{ux, uz}, {ux + 1, uz}} | edges]
+      edges = if MapSet.member?(set, {ux, uz + 1}), do: edges, else: [{{ux, uz + 1}, {ux + 1, uz + 1}} | edges]
+      edges = if MapSet.member?(set, {ux - 1, uz}), do: edges, else: [{{ux, uz}, {ux, uz + 1}} | edges]
+      if MapSet.member?(set, {ux + 1, uz}), do: edges, else: [{{ux + 1, uz}, {ux + 1, uz + 1}} | edges]
+    end)
+    |> Enum.sort()
+  end
 
   @doc "规范安全等级列表。"
   @spec security_tiers() :: [security_tier()]

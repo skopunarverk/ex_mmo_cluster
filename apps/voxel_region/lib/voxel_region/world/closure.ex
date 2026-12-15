@@ -92,6 +92,8 @@ defmodule VoxelRegion.World.Closure do
       {:source, 0},
       {:author_regions, 2},
       {:claim_guild_region, 5},
+      {:claim_units, 5},
+      {:release_units, 4},
       {:freeze_protection_regions, 3},
       {:unfreeze_protection_region, 2},
       {:inspect_frozen_box, 3},

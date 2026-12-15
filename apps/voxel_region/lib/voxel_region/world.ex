@@ -401,6 +401,26 @@ defmodule VoxelRegion.World do
   end
 
   @doc """
+  全局系统角色意图：全服统一 32 m × 32 m 归属单位拼接认领（支持个人 `:character` 与公会 `:guild` 一次认领任意非方形单位格集合）。
+  """
+  def claim_units(server, actor, holder_kind, unit_coords, opts \\ []) do
+    VoxelRegion.World.PageLoad.call(
+      server,
+      {:claim_units, actor, holder_kind, unit_coords, opts},
+      300_000
+    )
+  end
+
+  @doc "全局系统角色意图：按 32 m 标准归属单位释放已持有的单格或多格领地（冻结宽限期禁止普通释放）。"
+  def release_units(server, actor, holder_kind, unit_coords) do
+    VoxelRegion.World.PageLoad.call(
+      server,
+      {:release_units, actor, holder_kind, unit_coords},
+      300_000
+    )
+  end
+
+  @doc """
   全局系统维护（Sov-5）：将命中指定矩形集合或区域 ID 的活跃玩家/公会保护区切入 `:frozen_grace` 冻结宽限期；
   系统保留区（`:reserved`）与中立公共行会飞地（`{:order, _}`）永不冻结。
   """
@@ -1492,6 +1512,8 @@ defmodule VoxelRegion.World do
     :beacon_install,
     :author_regions,
     :claim_guild_region,
+    :claim_units,
+    :release_units,
     :freeze_protection_regions,
     :unfreeze_protection_region,
     :release_frozen_region,
@@ -2122,6 +2144,14 @@ defmodule VoxelRegion.World do
 
   defp call({:claim_guild_region, actor, min_xz, max_xz, opts}, _, state) do
     Claims.claim_guild_region(state, state, actor, min_xz, max_xz, opts)
+  end
+
+  defp call({:claim_units, actor, holder_kind, unit_coords, opts}, _, state) do
+    Claims.claim_units(state, state, actor, holder_kind, unit_coords, opts)
+  end
+
+  defp call({:release_units, actor, holder_kind, unit_coords}, _, state) do
+    Claims.release_units(state, state, actor, holder_kind, unit_coords)
   end
 
   defp call({:freeze_protection_regions, targets, opts}, _, state) do

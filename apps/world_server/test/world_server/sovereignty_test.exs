@@ -201,25 +201,25 @@ defmodule WorldServer.SovereigntyTest do
       guild_permissions: []
     }
 
-    # 1. 城区禁止自由公会圈地
+    # 1. 城区禁止自由公会圈地（32 m 单位对齐）
     assert {:error, :claim_policy_denied} =
-             World.claim_guild_region(world, officer, {4, 4}, {20, 20})
+             World.claim_guild_region(world, officer, {0, 0}, {31, 31})
 
-    # 2. 跨城区与郊野边界拒绝
+    # 2. 跨城区与郊野边界拒绝（2×1 个 32 m 单位跨越 zone 1 与 zone 2）
     assert {:error, :claim_crosses_sovereignty_boundary} =
-             World.claim_guild_region(world, officer, {50, 4}, {80, 20})
+             World.claim_guild_region(world, officer, {32, 0}, {95, 31}, align_to_units: false)
 
     # 3. 郊野无 claim_guild_plot 权限的普通成员被拒
     assert {:error, :guild_claim_permission_required} =
-             World.claim_guild_region(world, member, {70, 4}, {90, 20})
+             World.claim_guild_region(world, member, {64, 0}, {95, 31})
 
-    # 4. 郊野持 claim_guild_plot 权限的管理成功落盘 {:guild, anvil.id} 保护区
-    assert {:ok, seq} = World.claim_guild_region(world, officer, {70, 4}, {90, 20})
+    # 4. 郊野持 claim_guild_plot 权限的管理成功按 32 m 单位落盘 {:guild, anvil.id} 保护区
+    assert {:ok, seq} = World.claim_guild_region(world, officer, {64, 0}, {95, 31})
     assert seq >= 1
 
     # 5. 重叠再次圈地被拒
     assert {:error, :region_overlap} =
-             World.claim_guild_region(world, officer, {80, 10}, {100, 30})
+             World.claim_guild_region(world, officer, {64, 0}, {127, 31})
 
     # 6. 验证保护区归属确为 {:guild, anvil.id}
     state = :sys.get_state(world)

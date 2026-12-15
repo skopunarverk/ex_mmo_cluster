@@ -119,4 +119,25 @@ defmodule MmoContracts.SovereigntyTest do
                :guild
              )
   end
+
+  test "全服统一 32 m 归属单位对齐与非方形拼接外轮廓消缝" do
+    assert Sovereignty.unit_size_m() == 32
+    assert Sovereignty.unit_area_m2() == 1024
+    assert Sovereignty.unit_bounds({0, 0}) == {{0, 0}, {31, 31}}
+    assert Sovereignty.unit_bounds({-1, -2}) == {{-32, -64}, {-1, -33}}
+
+    assert Sovereignty.unit_aligned_rect?({0, 0}, {31, 31})
+    assert Sovereignty.unit_aligned_rect?({-32, 64}, {31, 127})
+    refute Sovereignty.unit_aligned_rect?({1, 0}, {31, 31})
+    refute Sovereignty.unit_aligned_rect?({0, 0}, {30, 31})
+    assert Sovereignty.snap_rect_to_units({-1, 5}, {33, 40}) == {{-32, 0}, {63, 63}}
+
+    # L 形 3 单位拼接：12 条原边减去 2 条内部共享边（4 个半边）= 精确 8 条外轮廓边
+    l_shape = [{0, 0}, {1, 0}, {0, 1}]
+    assert length(Sovereignty.exterior_edges(l_shape)) == 8
+
+    # 2×2 方形 4 单位拼接：16 条原边减去 4 条内部共享边（8 个半边）= 精确 8 条外轮廓边
+    square_2x2 = [{0, 0}, {1, 0}, {0, 1}, {1, 1}]
+    assert length(Sovereignty.exterior_edges(square_2x2)) == 8
+  end
 end
