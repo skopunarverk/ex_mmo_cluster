@@ -108,7 +108,7 @@ defmodule WorldServer.PlotProtection do
 
   @impl true
   def handle_info(:auto_tick, state) do
-    _ = run_expiry_scan(state, DateTime.utc_now())
+    if Process.whereis(DataService.Repo), do: _ = run_expiry_scan(state, DateTime.utc_now())
     schedule_tick(state.tick_interval_ms)
     {:noreply, state}
   end

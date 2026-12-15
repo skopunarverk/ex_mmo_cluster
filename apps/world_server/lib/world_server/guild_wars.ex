@@ -77,14 +77,17 @@ defmodule WorldServer.GuildWars do
       sync_opts: Keyword.get(opts, :sync_opts, [])
     }
 
-    run_tick(state, Keyword.get(opts, :initial_tick_now_utc) || DateTime.utc_now())
+    if Process.whereis(DataService.Repo) do
+      run_tick(state, Keyword.get(opts, :initial_tick_now_utc) || DateTime.utc_now())
+    end
+
     schedule_tick(auto_tick_ms)
     {:ok, state}
   end
 
   @impl true
   def handle_info(:auto_tick, state) do
-    run_tick(state, DateTime.utc_now())
+    if Process.whereis(DataService.Repo), do: run_tick(state, DateTime.utc_now())
     schedule_tick(state.auto_tick_ms)
     {:noreply, state}
   end

@@ -87,16 +87,17 @@ defmodule WorldServer.SovereigntyHub do
       on_sovereignty_lost_fn: Keyword.get(opts, :on_sovereignty_lost_fn)
     }
 
-    # 冷启动立即自推进一次，确保停服期间跨过截止时间的核心立刻落盘，零幽灵主权
+    # 冷启动立即自推进一次，确保停服期间跨过截止时间的核心立刻落盘，零幽灵主权；
+    # 无数据库单测环境下（Repo 未启动）延后至周期 tick 再执行，避免阻断 Application 启动。
     initial_now = Keyword.get(opts, :initial_tick_now_utc) || DateTime.utc_now()
-    run_tick(state, initial_now)
+    if Process.whereis(DataService.Repo), do: run_tick(state, initial_now)
     schedule_tick(state.auto_tick_ms)
     {:ok, state}
   end
 
   @impl true
   def handle_info(:auto_tick, state) do
-    run_tick(state, DateTime.utc_now())
+    if Process.whereis(DataService.Repo), do: run_tick(state, DateTime.utc_now())
     schedule_tick(state.auto_tick_ms)
     {:noreply, state}
   end
