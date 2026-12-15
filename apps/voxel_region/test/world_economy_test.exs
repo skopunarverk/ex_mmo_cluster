@@ -76,7 +76,7 @@ defmodule VoxelRegion.WorldEconomyTest do
                %{from: 1001, to: 1002, asset: {:material, 99, 1}}
              ])
 
-    assert {:error, :item_not_implemented} =
+    assert {:error, :invalid_asset} =
              World.settle_trade(w, "settle-item", [
                %{from: 1001, to: 1002, asset: {:item, 1, [], 1}}
              ])

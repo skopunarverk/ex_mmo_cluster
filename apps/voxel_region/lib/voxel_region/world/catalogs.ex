@@ -126,9 +126,17 @@ defmodule VoxelRegion.World.Catalogs do
   @combustion_fields ~w(ignition_kelvin fuel_energy_per_macro_j burn_power_per_macro_w)
   @phase_fields ~w(phase_peer_material_id phase_transition_kelvin latent_heat_per_macro_j)
 
+  @doc "恢复或换版时，持有的堆叠键必须仍能按新设计解释。"
+  def items_compatible?(balances, catalog) do
+    Enum.all?(balances, fn {{_cid, {id, slots}}, _count} ->
+      catalog != nil and match?({:ok, _, _}, MmoContracts.Items.stack(catalog.items, id, slots))
+    end)
+  end
+
   @doc "判定新属性目录能否在保留存量实例与相变库存的前提下直接发布。"
   def publish_compatible?(state, catalog) do
     Damage.material_units(catalog) == state.material_units_per_micro and
+      items_compatible?(state.item_balances, catalog) and
       (map_size(state.attachments) == 0 or
          Map.get(state.properties, :attachments) == Map.get(catalog, :attachments)) and
       Enum.all?(state.phase_inventory, fn {{cid, material}, _} ->

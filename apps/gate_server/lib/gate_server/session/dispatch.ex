@@ -153,6 +153,204 @@ defmodule GateServer.Session.Dispatch do
     {:ok, state}
   end
 
+  # Hello 67：查询角色权威物品库存。
+  def handle({:item_query, request}, %{status: :in_scene, cid: cid} = state) do
+    {gate, _} = state.sink.ref
+    push_item_inventory(state, gate, state.identity, cid, request.request_id)
+    {:ok, state}
+  end
+
+  # Hello 67：制作/锻造物品，权威眼位来自角色 owner，冷锻台显式返回可诊断原因；成功后刷新物品与材料余额。
+  def handle({:item_craft_action, request}, %{status: :in_scene, cid: cid} = state) do
+    {gate, _} = state.sink.ref
+    world_mod = Map.get(state, :world_mod, VoxelRegion.World)
+
+    outcome =
+      with {:ok, slots} <- MmoContracts.Items.decode_slots(request.slots_text),
+           {:ok, actor} <- resolve_actor_context(state) do
+        station_coord =
+          if request.has_station == 1,
+            do: {request.station_x, request.station_y, request.station_z},
+            else: nil
+
+        world_mod.craft_item(state.world_ref, actor, %{
+          item_id: request.item_id,
+          slots: slots,
+          station_coord: station_coord
+        })
+      end
+
+    reply =
+      case outcome do
+        {:ok, res} ->
+          %MmoContracts.Session.ItemActionResult{
+            identity: state.identity,
+            request_id: request.request_id,
+            ok: 1,
+            reason: "ok",
+            item_id: res.item_id,
+            name: res.name,
+            count: res.count,
+            world_seq: res.seq
+          }
+
+        {:error, reason} ->
+          %MmoContracts.Session.ItemActionResult{
+            identity: state.identity,
+            request_id: request.request_id,
+            ok: 0,
+            reason: format_gameplay_reason(reason),
+            item_id: request.item_id,
+            name: "",
+            count: 0,
+            world_seq: 0
+          }
+      end
+
+    Sink.reliable(gate, state.identity, :control, reply)
+
+    if reply.ok == 1 do
+      push_item_inventory(state, gate, state.identity, cid, request.request_id)
+
+      for balance <- world_mod.material_balances(state.world_ref, cid) do
+        send_encoded(
+          state,
+          {:voxel_material_balance, Map.put(balance, :request_id, request.request_id)}
+        )
+      end
+    end
+
+    emit(state, "gameplay.item_craft", %{
+      cid: cid,
+      request_id: request.request_id,
+      item_id: request.item_id,
+      ok: reply.ok,
+      reason: reply.reason
+    })
+
+    {:ok, state}
+  end
+
+  # Hello 67：探矿锤权威扫描（按角色持有物品的目录半径，返回最近天然矿脉坐标与方位）。
+  def handle({:prospect_action, request}, %{status: :in_scene, cid: cid} = state) do
+    {gate, _} = state.sink.ref
+    world_mod = Map.get(state, :world_mod, VoxelRegion.World)
+
+    outcome =
+      with {:ok, actor} <- resolve_actor_context(state) do
+        world_mod.prospect(state.world_ref, actor)
+      end
+
+    reply =
+      case outcome do
+        {:ok,
+         %{found: true, material: mat, coord: {ox, oy, oz}, distance_m: dist, direction: dir}} ->
+          %MmoContracts.Session.ProspectResult{
+            identity: state.identity,
+            request_id: request.request_id,
+            ok: 1,
+            reason: "ok",
+            found: 1,
+            material_id: mat,
+            ore_x: ox,
+            ore_y: oy,
+            ore_z: oz,
+            distance_m: dist,
+            direction: dir
+          }
+
+        {:ok, %{found: false}} ->
+          %MmoContracts.Session.ProspectResult{
+            identity: state.identity,
+            request_id: request.request_id,
+            ok: 1,
+            reason: "ok",
+            found: 0,
+            material_id: 0,
+            ore_x: 0,
+            ore_y: 0,
+            ore_z: 0,
+            distance_m: 0.0,
+            direction: ""
+          }
+
+        {:error, reason} ->
+          %MmoContracts.Session.ProspectResult{
+            identity: state.identity,
+            request_id: request.request_id,
+            ok: 0,
+            reason: format_gameplay_reason(reason),
+            found: 0,
+            material_id: 0,
+            ore_x: 0,
+            ore_y: 0,
+            ore_z: 0,
+            distance_m: 0.0,
+            direction: ""
+          }
+      end
+
+    Sink.reliable(gate, state.identity, :control, reply)
+
+    emit(state, "gameplay.prospect", %{
+      cid: cid,
+      request_id: request.request_id,
+      ok: reply.ok,
+      found: reply.found,
+      material_id: reply.material_id,
+      reason: reply.reason
+    })
+
+    {:ok, state}
+  end
+
+  # 蓝图操作只在 Gate 解码一次，响应回显已验证的原始文本。
+  def handle({:creative_license_action, request}, %{status: :in_scene, cid: cid} = state) do
+    {gate, _} = state.sink.ref
+
+    reply =
+      case creative_action(state, request) do
+        {:ok, mode, price, licensed} ->
+          %MmoContracts.Session.CreativeLicenseResult{
+            identity: state.identity,
+            request_id: request.request_id,
+            action: request.action,
+            ok: 1,
+            reason: "ok",
+            target_id: request.target_id,
+            mode: mode,
+            price: price,
+            licensed: if(licensed, do: 1, else: 0),
+            new_spell_id: 0
+          }
+
+        {:error, reason} ->
+          creative_error(state.identity, request, reason)
+      end
+
+    Sink.reliable(gate, state.identity, :control, reply)
+
+    if request.action == 2 and reply.ok == 1 do
+      %{balance: balance, revision: revision} = read_wallet(state, cid)
+
+      Sink.reliable(gate, state.identity, :control, %MmoContracts.Session.WalletState{
+        identity: state.identity,
+        balance: balance,
+        revision: revision
+      })
+    end
+
+    emit(state, "gameplay.creative_license", %{
+      cid: cid,
+      request_id: request.request_id,
+      action: request.action,
+      ok: reply.ok,
+      reason: reply.reason
+    })
+
+    {:ok, state}
+  end
+
   # 经济 E2：面对面交易复用串行动作 worker；Scene 维护会话状态与距离防骗，双方确认后由
   # WorldServer.Economy 执行跨 World 幂等结算，并向双端同步推送最新钱包与材料余额。
   def handle({:trade_action, request}, %{status: :in_scene} = state) do
@@ -1093,10 +1291,140 @@ defmodule GateServer.Session.Dispatch do
             {:voxel_material_balance, Map.put(balance_row, :request_id, request_id)}
           )
         end
+
+        push_item_inventory(state, peer_gate, peer_identity, peer_cid, request_id)
       end
     end
 
     :ok
+  end
+
+  defp push_item_inventory(state, gate, identity, cid, request_id) do
+    world_mod = Map.get(state, :world_mod, VoxelRegion.World)
+
+    case world_mod.item_balances(state.world_ref, cid) do
+      {:error, reason} ->
+        emit(state, "gameplay.item_inventory_failed", %{cid: cid, request_id: request_id, reason: reason})
+        Sink.reliable(gate, identity, :control, %MmoContracts.Session.ItemActionResult{
+          identity: identity,
+          request_id: request_id,
+          ok: 0,
+          reason: format_gameplay_reason(reason),
+          item_id: 0,
+          name: "",
+          count: 0,
+          world_seq: 0
+        })
+
+      rows ->
+        emit(state, "gameplay.item_inventory", %{cid: cid, request_id: request_id})
+        send_item_inventory(rows, gate, identity, request_id)
+    end
+  end
+
+  defp send_item_inventory(rows, gate, identity, request_id) do
+    entries =
+      Enum.map(rows, fn row ->
+        %MmoContracts.Session.ItemStackEntry{
+          item_id: row.item_id,
+          slots_text: MmoContracts.Items.encode_slots(row.slots),
+          count: row.count,
+          name: row.name,
+          power: row.stats.power
+        }
+      end)
+
+    Sink.reliable(gate, identity, :control, %MmoContracts.Session.ItemInventoryState{
+      identity: identity,
+      request_id: request_id,
+      items: entries
+    })
+  end
+
+  defp resolve_actor_context(%{actor_context_reader: reader} = state)
+       when is_function(reader, 1),
+       do: reader.(state)
+
+  defp resolve_actor_context(%{player: player, identity: identity})
+       when is_pid(player) do
+    try do
+      SceneServer.Movement.Player.tool_context(player, identity)
+    catch
+      :exit, _ -> {:error, :player_unavailable}
+    end
+  end
+
+  defp resolve_actor_context(_), do: {:error, :player_unavailable}
+
+  defp format_gameplay_reason({:station_too_cold, cur_k, min_k}) do
+    cur_c = round(cur_k - 273.15)
+    min_c = round(min_k - 273.15)
+    "station_too_cold:#{cur_c}C/#{min_c}C"
+  end
+
+  defp format_gameplay_reason(reason) when is_atom(reason), do: Atom.to_string(reason)
+
+  defp format_gameplay_reason(reason) do
+    Logger.error("gameplay_action_failed reason=#{inspect(reason)}")
+    "internal_error"
+  end
+
+  defp creative_action(_, %{action: 4}), do: {:error, :spell_trade_requires_listing}
+
+  defp creative_action(state, %{target_id: hex} = request) do
+    with true <- byte_size(hex) == 64,
+         {:ok, id} <- Base.decode16(hex, case: :lower) do
+      prefab_action(state, request, id)
+    else
+      _ -> {:error, :invalid_prefab_id}
+    end
+  end
+
+  defp prefab_action(state, %{action: 1} = request, id) do
+    mode = if request.mode == 1, do: :licensed_royalty, else: :public_free
+
+    with {:ok, actor} <- resolve_actor_context(state),
+         {:ok, _} <-
+           VoxelRegion.World.set_prefab_license(state.world_ref, actor, id, mode, request.price) do
+      {:ok, request.mode, if(request.mode == 1, do: request.price, else: 0), true}
+    end
+  end
+
+  defp prefab_action(state, %{action: 2} = request, id) do
+    identity = state.identity
+    key = "#{identity.session_epoch}:#{identity.scene_epoch}:#{request.request_id}"
+
+    with {:ok, result} <-
+           WorldServer.CreativeTrade.buy_prefab_license(state.cid, id,
+             world_ref: state.world_ref,
+             scene_id: identity.scene_id,
+             purchase_id: key,
+             expected_price: request.price
+           ) do
+      {:ok, 1, result.price, true}
+    end
+  end
+
+  defp prefab_action(state, %{action: 3}, id) do
+    with %{mode: mode, price: price, licensed: licensed} <-
+           VoxelRegion.World.prefab_license_status(state.world_ref, id, state.cid) do
+      {:ok, if(mode == :licensed_royalty, do: 1, else: 0), price, licensed}
+    end
+  end
+
+  defp creative_error(identity, request, reason) do
+    %MmoContracts.Session.CreativeLicenseResult{
+      identity: identity,
+      request_id: request.request_id,
+      action: request.action,
+      ok: 0,
+      reason: format_gameplay_reason(reason),
+      target_id: request.target_id,
+      mode: request.mode,
+      price: request.price,
+      licensed: 0,
+      new_spell_id: 0
+    }
   end
 
   defp player_position_opt(%{scene: scene_mod, scene_ref: scene_ref, identity: identity})

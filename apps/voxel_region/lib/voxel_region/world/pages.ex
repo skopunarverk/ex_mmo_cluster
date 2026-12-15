@@ -781,7 +781,7 @@ defmodule VoxelRegion.World.Pages do
 
   # 全局账：每个切点一行（m2a §3）；thermal 去掉逐格的 sources（进页）。灵炁场账在这里，逐格记录进页（段 anima）。
   # 旧库的全局行没有 anima_ledger / trade_receipts：装入时保留构造时的空账。
-  @globals [:seq, :material_balances, :caster_energy, :anima_ledger, :material_supplies, :trade_receipts, :craft_ledger, :food_ledger, :food_receipts,
+  @globals [:seq, :material_balances, :item_balances, :prefab_licenses, :caster_energy, :anima_ledger, :material_supplies, :trade_receipts, :craft_ledger, :food_ledger, :food_receipts,
     :beacons, :beacon_attunements, :phase_inventory, :attachment_serial, :material_units_per_micro, :interaction_history, :interaction_floor]
 
   @doc "单元与值 → 存储行（`VXP3` Zstd 紧凑编码；空值也写，表示该单元已清空，不以缺行表示）。已删除身份的定位单元返回 nil（不写）。"

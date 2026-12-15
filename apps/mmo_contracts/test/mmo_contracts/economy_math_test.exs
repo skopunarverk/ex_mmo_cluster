@@ -21,6 +21,10 @@ defmodule MmoContracts.EconomyMathTest do
     assert {:ok, %{fee: 24, net: 975}} = Economy.fee_and_net(999, 250)
     assert {:ok, %{fee: 500, net: 0}} = Economy.fee_and_net(500, 10_000)
 
+    assert {:ok, %{fee: 922_337_203_685_477_580, net: 17_524_406_870_024_074_035}} =
+             Economy.fee_and_net(18_446_744_073_709_551_615, 500)
+
+    assert {:error, :invalid_amount} = Economy.fee_and_net(18_446_744_073_709_551_616, 500)
     assert {:error, :invalid_amount} = Economy.fee_and_net(-1, 100)
     assert {:error, :invalid_amount} = Economy.fee_and_net(100.5, 100)
     assert {:error, :invalid_bps} = Economy.fee_and_net(100, -1)
@@ -75,9 +79,12 @@ defmodule MmoContracts.EconomyMathTest do
     end
   end
 
-  test "资产与划转校验：接纳正整数材料；预留物品显式拒 item_not_implemented；拒浮点与非法条目" do
+  test "资产与划转校验：接纳正整数材料与合法物品堆叠；拒非法槽、浮点与非法条目" do
     assert :ok = Economy.validate_asset({:material, 11, 512})
-    assert {:error, :item_not_implemented} = Economy.validate_asset({:item, 1, [], 1})
+    assert :ok = Economy.validate_asset({:item, 4, [{"blade", 24}], 1})
+    assert :ok = Economy.validate_asset({:item, 5, [], 2})
+    assert {:error, :invalid_asset} = Economy.validate_asset({:item, 1, [{"head", 0}], 1})
+    assert {:error, :invalid_asset} = Economy.validate_asset({:item, 65536, [], 1})
 
     for bad <- [
           {:material, 0, 1},
@@ -93,11 +100,12 @@ defmodule MmoContracts.EconomyMathTest do
     assert :ok =
              Economy.validate_transfers([
                %{from: 1001, to: 1002, asset: {:material, 11, 64}},
-               %{from: 1002, to: 1001, asset: {:material, 19, 8}}
+               %{from: 1002, to: 1001, asset: {:material, 19, 8}},
+               %{from: 1001, to: 1002, asset: {:item, 4, [{"blade", 24}], 1}}
              ])
 
-    assert {:error, :item_not_implemented} =
-             Economy.validate_transfers([%{from: 1001, to: 1002, asset: {:item, 2, [], 1}}])
+    assert {:error, :invalid_asset} =
+             Economy.validate_transfers([%{from: 1001, to: 1002, asset: {:item, 2, [], 0}}])
 
     assert {:error, :invalid_transfer} =
              Economy.validate_transfers([%{from: 1001, to: 1001, asset: {:material, 11, 1}}])

@@ -356,7 +356,7 @@ defmodule VoxelRegion.World.Log do
     state
     |> Map.take([:log, :seq, :cv, :source, :source_state, :region_bases, :overlay, :overlay_regions,
       :snapshots, :refined, :refined_owners, :refined_regions, :instances, :structure, :macro_owners, :macro_owner_regions, :macro_region_owners, :macro_owner_cells, :attachments, :attachment_regions, :attachment_region_aids, :liquid_units, :liquid_regions, :structure_pages, :canopy,
-      :properties, :damage, :epochs, :material_balances, :caster_energy, :anima, :anima_ledger, :material_supplies, :trade_receipts, :craft_ledger,
+      :properties, :damage, :epochs, :material_balances, :item_balances, :prefab_licenses, :caster_energy, :anima, :anima_ledger, :material_supplies, :trade_receipts, :craft_ledger,
       :food_ledger, :food_receipts, :placed_by, :protection, :beacons, :beacon_attunements, :phase_inventory, :thermal,
       :attachment_serial, :attachment_owners, :material_units_per_micro, :liquid_active,
       :cache, :decoded])
@@ -392,6 +392,8 @@ defmodule VoxelRegion.World.Log do
         property_states: Map.values(state.damage),
         epochs: VoxelRegion.EpochChunk.flat(state.epochs),
         material_balances: state.material_balances,
+        item_balances: state.item_balances,
+        prefab_licenses: state.prefab_licenses,
         caster_energy: state.caster_energy,
         anima: state.anima,
         anima_ledger: state.anima_ledger,
@@ -505,6 +507,10 @@ defmodule VoxelRegion.World.Log do
         instances: instances_after(state, txn),
         material_balances:
           Map.merge(state.material_balances, Map.get(txn, :material_balances, %{})),
+        item_balances:
+          VoxelRegion.World.Items.merge_item_balances(state.item_balances, Map.get(txn, :item_balances, %{})),
+        prefab_licenses:
+          VoxelRegion.World.Items.merge_prefab_licenses(state.prefab_licenses, Map.get(txn, :prefab_licenses, %{})),
         caster_energy: Map.merge(state.caster_energy, Map.get(txn, :caster_energy, %{})),
         # 灵炁场：按格增量（nil = 删除，与在线提交同一 `AnimaField.apply_delta/2`）；场账整值替换。
         anima: VoxelRegion.AnimaField.apply_delta(state.anima, Map.get(txn, :anima, %{})),

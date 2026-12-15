@@ -29,7 +29,9 @@ defmodule MmoContracts.Session.Codec do
   #           （51 B → 78 B）；Movement.InputFrame.action_flags 开放 bit 2 = ACTION_JUMP_HOLD (4)（@valid_action_mask = 7）。
   # Hello 65：超电磁炮双路线——Voxel.Codec 结构 `coupling_mask` 开放位 6（`:conduct` = 64），允许 `caster == 0` 承载世界电路发射的物理轨道炮弹丸。
   # Hello 66：控制流追加载具动作、回执和视野复制（38..42），旧帧布局不变。
-  @protocol_version 66
+  # Hello 67：玩法闭环线协议——控制流追加物品库存与制作（43..46）、权威探矿（47..48）、
+  #           蓝图商业授权与法术抄本交易（49..50），既有帧 1..42 字节布局不变。
+  @protocol_version 67
   @max_weather_frame_span_us 86_400_000_000
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
@@ -113,6 +115,8 @@ defmodule MmoContracts.Session.Codec do
 
   @vehicle_cell {:struct, Session.VehicleCell,
                  [x: :i16, y: :i16, z: :i16, material: :u16, role: :u8]}
+  @item_stack_entry {:struct, Session.ItemStackEntry,
+                     [item_id: :u16, slots_text: :utf8, count: :u32, name: :utf8, power: :f64]}
 
   @m1_messages %{
     1 =>
@@ -571,7 +575,90 @@ defmodule MmoContracts.Session.Codec do
          substrate_kind: :u8,
          rider_cids: {:array, :u8, :u64}
        ]},
-    42 => {Session.VehicleLeave, [identity: :identity, vehicle_id: :u64, reason: :u8]}
+    42 => {Session.VehicleLeave, [identity: :identity, vehicle_id: :u64, reason: :u8]},
+    # Hello 67：物品库存、锻台制作、权威探矿、蓝图授权与法术抄本交易（43..50）。
+    43 => {Session.ItemQuery, [identity: :identity, request_id: :u64]},
+    44 =>
+      {Session.ItemInventoryState,
+       [
+         identity: :identity,
+         request_id: :u64,
+         items: {:array, :u16, @item_stack_entry}
+       ]},
+    45 =>
+      {Session.ItemCraftAction,
+       [
+         identity: :identity,
+         request_id: :u64,
+         item_id: :u16,
+         slots_text: :utf8,
+         has_station: :u8,
+         station_x: :i32,
+         station_y: :i32,
+         station_z: :i32
+       ]},
+    46 =>
+      {Session.ItemActionResult,
+       [
+         identity: :identity,
+         request_id: :u64,
+         ok: :u8,
+         reason: :utf8,
+         item_id: :u16,
+         name: :utf8,
+         count: :u32,
+         world_seq: :u64
+       ]},
+    47 =>
+      {Session.ProspectAction,
+       [
+         identity: :identity,
+         request_id: :u64,
+         origin_x: :i32,
+         origin_y: :i32,
+         origin_z: :i32
+       ]},
+    48 =>
+      {Session.ProspectResult,
+       [
+         identity: :identity,
+         request_id: :u64,
+         ok: :u8,
+         reason: :utf8,
+         found: :u8,
+         material_id: :u16,
+         ore_x: :i32,
+         ore_y: :i32,
+         ore_z: :i32,
+         distance_m: :f64,
+         direction: :utf8
+       ]},
+    49 =>
+      {Session.CreativeLicenseAction,
+       [
+         identity: :identity,
+         request_id: :u64,
+         action: :u8,
+         target_id: :utf8,
+         target_cid: :u64,
+         mode: :u8,
+         price: :u64,
+         spell_name: :utf8
+       ]},
+    50 =>
+      {Session.CreativeLicenseResult,
+       [
+         identity: :identity,
+         request_id: :u64,
+         action: :u8,
+         ok: :u8,
+         reason: :utf8,
+         target_id: :utf8,
+         mode: :u8,
+         price: :u64,
+         licensed: :u8,
+         new_spell_id: :u64
+       ]}
   }
 
   @moduledoc "现行认证、入场、心跳的纯字节契约；大端，入场位置仍为旧 UE/cm，不是 canonical 米。"
@@ -1010,6 +1097,72 @@ defmodule MmoContracts.Session.Codec do
 
   defp accept_m1(%Session.VehicleLeave{vehicle_id: id, reason: reason}) do
     true = id > 0 and reason in 0..2
+    :ok
+  end
+
+  defp accept_m1(%Session.ItemInventoryState{items: items}) do
+    true = length(items) <= 256
+
+    Enum.each(items, fn %Session.ItemStackEntry{} = e ->
+      true =
+        e.item_id > 0 and e.count > 0 and byte_size(e.slots_text) <= 128 and
+          byte_size(e.name) in 1..64 and e.power >= 0.0
+    end)
+
+    :ok
+  end
+
+  defp accept_m1(%Session.ItemCraftAction{} = a) do
+    true = a.item_id > 0 and a.has_station in 0..1 and byte_size(a.slots_text) <= 128
+    :ok
+  end
+
+  defp accept_m1(%Session.ItemActionResult{} = r) do
+    true =
+      r.ok in 0..1 and byte_size(r.reason) in 1..128 and byte_size(r.name) <= 64 and
+        if(r.ok == 1,
+          do: r.reason == "ok" and r.item_id > 0 and r.count > 0,
+          else: r.reason != "ok" and r.count == 0 and r.world_seq == 0
+        )
+
+    :ok
+  end
+
+  defp accept_m1(%Session.ProspectResult{} = r) do
+    true =
+      r.ok in 0..1 and r.found in 0..1 and byte_size(r.reason) in 1..128 and
+        byte_size(r.direction) <= 64 and r.distance_m >= 0.0 and
+        if(r.ok == 1, do: r.reason == "ok", else: r.reason != "ok" and r.found == 0)
+
+    true =
+      if r.found == 1 do
+        r.material_id > 0
+      else
+        r.material_id == 0 and r.ore_x == 0 and r.ore_y == 0 and r.ore_z == 0 and
+          r.distance_m == 0.0 and r.direction == ""
+      end
+
+    :ok
+  end
+
+  defp accept_m1(%Session.CreativeLicenseAction{} = a) do
+    true =
+      a.action in 1..4 and a.mode in 0..1 and byte_size(a.target_id) in 1..128 and
+        byte_size(a.spell_name) <= 64
+
+    :ok
+  end
+
+  defp accept_m1(%Session.CreativeLicenseResult{} = r) do
+    true =
+      r.action in 1..4 and r.ok in 0..1 and r.mode in 0..1 and r.licensed in 0..1 and
+        byte_size(r.reason) in 1..128 and byte_size(r.target_id) <= 128 and
+        (r.action == 4 or r.new_spell_id == 0) and
+        if(r.ok == 1,
+          do: r.reason == "ok",
+          else: r.reason != "ok" and r.licensed == 0 and r.new_spell_id == 0
+        )
+
     :ok
   end
 

@@ -1,13 +1,13 @@
 defmodule AuthServerWeb.IngameController do
   @moduledoc """
-  Voxim 客户端的 HTTP 入口：登录签发令牌、批量 region 载荷与已发布 prefab 列表。
+  Voxim 客户端的 HTTP 入口：登录签发令牌、批量 region 载荷、世界属性目录与已发布 prefab 列表。
 
   ## Route map
 
   - `POST /ingame/auto_login` -> `auto_login/2`（`dev_auto_login` 开启时）
   - `POST /ingame/voxel/regions` -> `voxel_regions/2`（Voxim R6，二进制批量 region 载荷）
   - `POST /ingame/voxel/prefabs` -> `voxel_prefabs/2`（Voxim D3-2，运行时发布的 prefab 列表）
-  - `POST /playtest/{login,regions,prefabs}` -> 邀请码身份的同一组入口
+  - `POST /playtest/{login,regions,prefabs,properties}` -> 邀请码身份的同一组入口
   """
 
   use AuthServerWeb, :controller
@@ -105,6 +105,43 @@ defmodule AuthServerWeb.IngameController do
       |> put_status(:forbidden)
       |> json(%{error: "dev_auto_login_disabled"})
     end
+  end
+
+  @doc "账号鉴权后的世界属性目录。"
+  def game_properties(%{assigns: %{account_context: _}} = conn, _), do: do_voxel_properties(conn)
+
+  @doc "邀请测试玩家的世界属性目录。"
+  def playtest_properties(%{assigns: %{playtest_username: _}} = conn, _), do: do_voxel_properties(conn)
+
+  @doc "仅开发自动登录开启时提供世界属性目录。"
+  def voxel_properties(conn, _) do
+    if Application.get_env(:auth_server, :dev_auto_login, false),
+      do: do_voxel_properties(conn),
+      else: conn |> put_status(:forbidden) |> json(%{error: "dev_auto_login_disabled"})
+  end
+
+  defp do_voxel_properties(conn) do
+    with {:ok, world_ref} <- resolve_world_ref(conn),
+         {:ok, bytes} <- VoxelRegion.World.property_catalog_bytes(world_ref) do
+      digest = Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
+      conn
+      |> put_resp_content_type("application/octet-stream", nil)
+      |> put_resp_header("x-property-catalog-sha256", digest)
+      |> send_resp(200, bytes)
+    else
+      {:error, :unknown_world} ->
+        conn |> put_status(:not_found) |> json(%{error: "unknown_world"})
+
+      {:error, reason} ->
+        properties_unavailable(conn, reason)
+    end
+  catch
+    :exit, reason -> properties_unavailable(conn, reason)
+  end
+
+  defp properties_unavailable(conn, reason) do
+    Logger.warning(%{event: :voxel_properties_unavailable, world_id: conn.query_params["world_id"], reason: reason})
+    conn |> put_status(:service_unavailable) |> json(%{error: "voxel_properties_unavailable"})
   end
 
   defp do_voxel_prefabs(conn) do

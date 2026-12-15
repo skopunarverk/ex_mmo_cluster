@@ -42,12 +42,13 @@ defmodule MmoContracts.Economy do
           {:ok, %{fee: non_neg_integer(), net: non_neg_integer()}}
           | {:error, :invalid_amount | :invalid_bps}
   def fee_and_net(gross, bps)
-      when is_integer(gross) and gross >= 0 and is_integer(bps) and bps >= 0 and bps <= 10_000 do
-    fee = div(gross * bps, 10_000)
+      when gross in 0..18_446_744_073_709_551_615 and is_integer(bps) and bps >= 0 and
+             bps <= 10_000 do
+    fee = div(gross, 10_000) * bps + div(rem(gross, 10_000) * bps, 10_000)
     {:ok, %{fee: fee, net: gross - fee}}
   end
 
-  def fee_and_net(gross, _bps) when not is_integer(gross) or gross < 0,
+  def fee_and_net(gross, _bps) when gross not in 0..18_446_744_073_709_551_615,
     do: {:error, :invalid_amount}
 
   def fee_and_net(_gross, _bps), do: {:error, :invalid_bps}
@@ -125,29 +126,34 @@ defmodule MmoContracts.Economy do
   @doc """
   校验单条资产规格。
 
-  当前正式支持 `{:material, material_id, units}`（均为正整数）；
-  预留 `{:item, item_id, slots, count}` 在本边界显式返回 `{:error, :item_not_implemented}`。
+  支持 `{:material, material_id, units}`（均为正整数）与 `{:item, item_id, slots, count}`
+  （遵循 `MmoContracts.Items` 堆叠键契约，供 P2/P3 面对面交易、市集与合约共用）。
   """
-  @spec validate_asset(term()) :: :ok | {:error, :item_not_implemented | :invalid_asset}
+  @spec validate_asset(term()) :: :ok | {:error, :invalid_asset}
   def validate_asset({:material, material_id, units})
       when is_integer(material_id) and material_id > 0 and is_integer(units) and units > 0,
       do: :ok
 
+  # 跨世界编排只识别堆叠键形状，物品设计和选材由接收交易的 World 按自身目录裁决。
   def validate_asset({:item, item_id, slots, count})
-      when is_integer(item_id) and item_id > 0 and is_list(slots) and is_integer(count) and
-             count > 0,
-      do: {:error, :item_not_implemented}
+      when item_id in 1..65535 and is_list(slots) and is_integer(count) and count > 0 do
+    if Enum.all?(slots, fn
+         {key, mat} when is_binary(key) and key != "" and mat in 1..65535 -> true
+         _ -> false
+       end),
+      do: :ok,
+      else: {:error, :invalid_asset}
+  end
 
   def validate_asset(_), do: {:error, :invalid_asset}
 
   @doc "校验跨 World 材料划转列表：每条含合法资产与不同的收付主体，且不得两端同为 `:system`。"
   @spec validate_transfers(term()) ::
-          :ok | {:error, :invalid_transfer | :item_not_implemented | :invalid_asset}
+          :ok | {:error, :invalid_transfer | :invalid_asset}
   def validate_transfers(transfers) when is_list(transfers) do
     Enum.reduce_while(transfers, :ok, fn
       %{from: from, to: to, asset: asset}, :ok ->
         with true <- valid_party?(from) and valid_party?(to) and from != to,
-             true <- not (from == :system and to == :system),
              :ok <- validate_asset(asset) do
           {:cont, :ok}
         else

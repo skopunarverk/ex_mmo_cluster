@@ -220,24 +220,17 @@ defmodule VoxelRegion.PrefabRuntimePublishTest do
     assert :ok=Prefab.check_name("小 屋，二层")
   end
 
-  test "runtime republishing an existing author definition persists its original bytes",c do
+  test "热发布的作者定义也不可由玩家认领",c do
     author_dir=Path.join(c.root,"dynamic_author")
     File.mkdir_p!(author_dir)
     bytes=<<"VXPD",1::32-little,1::32-little,1::signed-little-32,0::64,19::16-little,0::32-little>>
     File.write!(Path.join(author_dir,"leaf.vxpd"),bytes)
     assert :ok=World.publish_prefabs(c.world,author_dir)
-    assert {:ok,id}=World.publish_prefab(c.world,c.actor,bytes)
-    assert id==:crypto.hash(:sha256,bytes)
-    target=Path.join([c.root,"prefabs",Base.encode16(id,case: :lower)<>".vxpd"])
-    assert File.exists?(target)
-    assert <<"VXPZ", 1::8, _::binary>> = File.read!(target)
-    assert VoxelRegion.Prefab.DiskCodec.read_file!(target)==bytes
-    stop_supervised(World)
-    world=start_supervised!({World,Keyword.put(c.opts,:prefab_catalog_path,nil)})
-    assert {:ok,^bytes}=World.prefab_definition(world,id)
-    assert {:ok,definition}=Prefab.decode(bytes)
-    assert definition.cells==[{{1,0,0},19}]
-    assert World.seq(world)==0
+    id = :crypto.hash(:sha256,bytes)
+    assert {:error, :system_prefab_immutable} = World.publish_prefab(c.world,c.actor,bytes)
+    assert [] = World.published_prefabs(c.world)
+    assert {:ok,^bytes}=World.prefab_definition(c.world,id)
+    assert World.seq(c.world)==0
   end
 
   @tag :benchmark

@@ -50,6 +50,7 @@ defmodule AuthServerWeb.Router do
     pipe_through :game_account
     post "/regions", IngameController, :game_regions
     post "/prefabs", IngameController, :game_prefabs
+    post "/properties", IngameController, :game_properties
   end
 
   scope "/auth", AuthServerWeb do
@@ -90,6 +91,7 @@ defmodule AuthServerWeb.Router do
     post "/login", IngameController, :playtest_login
     post "/regions", IngameController, :playtest_regions
     post "/prefabs", IngameController, :playtest_prefabs
+    post "/properties", IngameController, :playtest_properties
   end
 
   scope "/ingame", AuthServerWeb do
@@ -98,6 +100,7 @@ defmodule AuthServerWeb.Router do
     post "/auto_login", IngameController, :auto_login
     post "/voxel/regions", IngameController, :voxel_regions
     post "/voxel/prefabs", IngameController, :voxel_prefabs
+    post "/voxel/properties", IngameController, :voxel_properties
     post "/city_plan/sandbox/open", CityPlanSandboxController, :open
     get "/city_plan/sandbox/:id", CityPlanSandboxController, :show
     get "/city_plan/sandbox/:id/changes", CityPlanSandboxController, :changes

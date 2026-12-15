@@ -45,6 +45,7 @@ defmodule VoxelRegion.World do
     Economy,
     Edits,
     HeatCommit,
+    Items,
     Liquids,
     Log,
     Observation,
@@ -516,6 +517,44 @@ defmodule VoxelRegion.World do
   def cancel_trade_receipt(server \\ @name, settlement_id),
     do: VoxelRegion.World.PageLoad.call(server, {:cancel_trade_receipt, settlement_id}, 300_000)
 
+  @doc "返回当前已接纳属性目录的发布原文。"
+  def property_catalog_bytes(server \\ @name),
+    do: VoxelRegion.World.PageLoad.call(server, :property_catalog_bytes)
+
+  @doc "全局系统功能（玩法闭环 P2）：查询角色当前持有的全部物品堆叠（含派生名与物性统计）。"
+  def item_balances(server \\ @name, cid),
+    do: VoxelRegion.World.PageLoad.call(server, {:item_balances, cid})
+
+  @doc "全局系统功能（玩法闭环 P2）：制作物品（校验槽选材、热锻台确认温度与材料余额，原子扣料加件）。"
+  def craft_item(server \\ @name, actor, request),
+    do: VoxelRegion.World.PageLoad.call(server, {:craft_item, actor, request}, 300_000)
+
+  @doc "全局系统功能（玩法闭环 P4）：持探矿锤扫描周边矿脉方向、距离与矿种（只读权威采样）。"
+  def prospect(server, actor, _client_origin \\ nil) do
+    with {:ok, current} <- Tools.current_actor(actor) do
+      VoxelRegion.World.PageLoad.call(
+        server,
+        {:prospect, current.cid, current.feet}
+      )
+    end
+  end
+
+  @doc "全局系统功能（玩法闭环 P3）：由蓝图原发布者设置免费公开或维尔收费授权策略。"
+  def set_prefab_license(server \\ @name, actor, prefab_id, mode, price),
+    do:
+      VoxelRegion.World.PageLoad.call(
+        server,
+        {:set_prefab_license, actor, prefab_id, mode, price}
+      )
+
+  @doc "全局系统功能（玩法闭环 P3）：由经济编排层在资金预留后为买方幂等授予蓝图使用权。"
+  def grant_prefab_license(server \\ @name, definition_id, purchase),
+    do: VoxelRegion.World.PageLoad.call(server, {:grant_prefab_license, definition_id, purchase})
+
+  @doc "全局系统功能（玩法闭环 P3）：只读查询某蓝图的授权模式、价格及角色是否已获授权。"
+  def prefab_license_status(server \\ @name, prefab_id, cid),
+    do: VoxelRegion.World.PageLoad.call(server, {:prefab_license_status, prefab_id, cid})
+
   @doc """
   全局系统作者入口：按显式宏格列表以 `:operator` 身份批量设置有限液体（满容量或排干归零），
   复用唯一 `Liquids.commit_liquid/4` 链路（数量、相态焓、日志、边界剪枝唤醒）；不经 Gate 暴露。
@@ -911,10 +950,15 @@ defmodule VoxelRegion.World do
         {:ok, cells} ->
           cells = Mechanisms.preparation(geometry, cells)
           prepare(server, Payloads.region_keys(Enum.map(cells, &{0, &1})), commit)
+
         # 预查格只决定要准备哪些页，不是裁决：实例已不存在时（如已成功拆除的同一请求重发）
         # 仍交 World 按 build_sessions 幂等重放或给出它自己的权威错误，不在 wrapper 先行拒绝。
-        {:error, _} -> commit.()
+        {:error, _} ->
+          commit.()
       end
+    else
+      {:error, :definition_not_found} -> {:error, :unknown_prefab}
+      error -> error
     end
   end
 
@@ -961,12 +1005,14 @@ defmodule VoxelRegion.World do
   def remove_prefab(server \\ @name, instance_id),
     do: VoxelRegion.World.PageLoad.call(server, {:remove_prefab, instance_id}, 300_000)
 
+  @doc "加载系统定义，按新清单更新可选根，保留旧定义供已放置实例引用。"
   def publish_prefabs(server \\ @name, path) do
-    {:ok, catalog} = VoxelRegion.Prefab.Catalog.open(path, nil)
-    VoxelRegion.World.PageLoad.call(server, {:publish_prefabs, catalog}, 300_000)
+    with {:ok, catalog, ids, roots} <- VoxelRegion.Prefab.Catalog.open_with_roots(path, nil) do
+      VoxelRegion.World.PageLoad.call(server, {:publish_prefabs, {catalog, ids, roots}}, 300_000)
+    end
   end
 
-  # 全局系统功能：运行时内容发布与工作台只读目录；不产生体素事务。name 为玩家输入的名称，NPC 发布为空名。
+  @doc "按内容发布玩家蓝图，NPC 名称可空。系统定义不能由玩家认领。"
   def publish_prefab(server, actor, bytes, name \\ "") do
     with :ok <- Prefab.check_name(name),
          {:ok, id, geometry} <- compile_prefab(server, bytes),
@@ -997,7 +1043,7 @@ defmodule VoxelRegion.World do
   def preview_prefab(server, bytes),
     do: VoxelRegion.World.PageLoad.call(server, {:prefab_request, {:preview, bytes}}, 300_000)
 
-  @doc "全局系统功能（D3-2）：运行时发布的 {首个发布者 cid, 首次名称, 定义字节}，按发布序；不含作者目录。"
+  @doc "全局系统功能（D3-2）：按清单顺序列出系统根（cid 0），再按首次发布序列出玩家定义。"
   def published_prefabs(server \\ @name) do
     published_prefab_metadata(server)
     |> Enum.reduce_while([], fn row, rows ->
@@ -1184,13 +1230,13 @@ defmodule VoxelRegion.World do
         runtime_catalog = Path.join(world_dir, "prefabs")
 
         # 启动准备进程只捕获两个路径；完整解析／展开在其堆内结束，World仅接纳轻描述。
-        {:ok, prefabs, published} =
+        {:ok, prefabs, system_ids, system_roots, published} =
           Task.async(fn ->
-            with {:ok, catalog} <-
-                   VoxelRegion.Prefab.Catalog.open(author_catalog, runtime_catalog),
-                 do:
-                   {:ok, catalog,
-                    VoxelRegion.Prefab.Catalog.publications(runtime_catalog, catalog)}
+            with {:ok, catalog, ids, roots} <-
+                   VoxelRegion.Prefab.Catalog.open_with_roots(author_catalog, runtime_catalog) do
+              published = VoxelRegion.Prefab.Catalog.publications(runtime_catalog, catalog, ids)
+              {:ok, catalog, ids, roots, published}
+            end
           end)
           |> Task.await(:infinity)
 
@@ -1315,6 +1361,10 @@ defmodule VoxelRegion.World do
           published_contact_solids: %{},
           magic: Catalogs.load_magic(opts),
           material_supplies: %{},
+          # 物品堆叠余额（{cid, {item_id, normalized_slots}} => count）；随日志/页表 globals 持久化（玩法闭环 P2）。
+          item_balances: %{},
+          # 蓝图商业授权表（prefab_id => %{owner, mode, price, holders}）；随日志/页表 globals 持久化（玩法闭环 P3）。
+          prefab_licenses: %{},
           # 跨 World 交易结算的幂等收据（settlement_id => {:committed, seq} | :cancelled）；随日志/页表 globals 持久化。
           trade_receipts: %{},
           # 只测试 GM 工具开关（World.Gm）：部署显式开启才为 true；不持久化。
@@ -1357,6 +1407,8 @@ defmodule VoxelRegion.World do
           instances: %{},
           prefab_dir: Path.join(world_dir, "prefabs"),
           published: published,
+          system_prefab_ids: system_ids,
+          system_prefab_roots: system_roots,
           prefabs: prefabs,
           mechanisms: %{},
           mechanism_subs: %{},
@@ -1429,6 +1481,10 @@ defmodule VoxelRegion.World do
         # 已有余额必须显式迁移，不能把旧整数静默解释成新量子。
         true = state.material_units_per_micro == Damage.material_units(state.properties)
         Catalogs.validate_damage_catalog(state)
+
+        unless Catalogs.items_compatible?(state.item_balances, state.properties),
+          do: raise(ArgumentError, "存档物品与属性目录不兼容")
+
         state = HeatCommit.migrate_component_damage(state)
 
         # 未迁移 / 全新世界（尚无已发布前缀，内存即全部真值）：全量派生 structure 与树冠片段，全部非空单元都要写，首个切点即迁移（m2a §7）。
@@ -1503,6 +1559,9 @@ defmodule VoxelRegion.World do
     :replace_prefab,
     :spell_intent,
     :material_supply,
+    :craft_item,
+    :set_prefab_license,
+    :grant_prefab_license,
     :settle_trade,
     :cancel_trade_receipt,
     :liquid_fill,
@@ -1859,7 +1918,8 @@ defmodule VoxelRegion.World do
       state.properties.digest != expected_digest ->
         {:reply, {:error, :property_version_mismatch}, state}
 
-      not VoxelRegion.ParameterEvolution.compatible?(state.properties, catalog) ->
+      not VoxelRegion.ParameterEvolution.compatible?(state.properties, catalog) or
+          not Catalogs.items_compatible?(state.item_balances, catalog) ->
         {:reply, {:error, :property_version_in_use}, state}
 
       true ->
@@ -2325,6 +2385,31 @@ defmodule VoxelRegion.World do
   defp call({:cancel_trade_receipt, settlement_id}, _, state),
     do: Economy.cancel_trade_receipt(state, settlement_id)
 
+  defp call({:item_balances, cid}, _, state),
+    do: {:reply, Items.list_for_character(state, cid), state}
+
+  defp call({:craft_item, actor, request}, _, state) do
+    case Tools.current_actor(actor) do
+      {:ok, actor} -> Items.craft_item(state, actor, request)
+      error -> {:reply, error, state}
+    end
+  end
+
+  defp call({:prospect, cid, area}, _, state), do: Items.prospect(state, cid, area)
+
+  defp call({:set_prefab_license, actor, prefab_id, mode, price}, _, state) do
+    case Tools.current_actor(actor) do
+      {:ok, actor} -> Items.set_prefab_license(state, actor.cid, prefab_id, mode, price)
+      error -> {:reply, error, state}
+    end
+  end
+
+  defp call({:grant_prefab_license, definition_id, purchase}, _, state),
+    do: Items.grant_prefab_license(state, definition_id, purchase)
+
+  defp call({:prefab_license_status, prefab_id, cid}, _, state),
+    do: {:reply, Items.prefab_license_status(state, prefab_id, cid), state}
+
   defp call({:gm_prepare, key, args}, _from, state),
     do: {:reply, VoxelRegion.World.Gm.prepare_move(state, key, args), state}
 
@@ -2433,8 +2518,15 @@ defmodule VoxelRegion.World do
     result
   end
 
-  defp call({:publish_prefabs, catalog}, _from, state) do
-    {:reply, :ok, %{state | prefabs: Map.merge(state.prefabs, catalog)}}
+  defp call({:publish_prefabs, {catalog, ids, roots}}, _from, state) do
+    if Enum.any?(state.published, &MapSet.member?(ids, &1.id)) do
+      {:reply, {:error, :prefab_source_conflict}, state}
+    else
+      {:reply, :ok,
+       %{state | prefabs: Map.merge(state.prefabs, catalog),
+         system_prefab_ids: MapSet.union(state.system_prefab_ids, ids),
+         system_prefab_roots: roots}}
+    end
   end
 
   defp call(:mechanism_snapshot, _, state), do: {:reply, Mechanisms.snapshot(state), state}
@@ -2464,12 +2556,18 @@ defmodule VoxelRegion.World do
     do: {:reply, VoxelRegion.World.Definitions.known(state, token, pid, ids), state}
 
   defp call(:published_prefab_metadata, _, state),
-    do: {:reply, state.published, state}
+    do: {:reply, state.system_prefab_roots ++ state.published, state}
+
+  defp call(:property_catalog_bytes, _, %{properties: nil} = state),
+    do: {:reply, {:error, :property_catalog_unavailable}, state}
+
+  defp call(:property_catalog_bytes, _, state), do: {:reply, {:ok, state.properties.raw_bytes}, state}
 
   defp call(:material_catalog, _, state), do: {:reply, state.properties, state}
 
   defp call({:publish_prefab, actor, {id, bytes, geometry}, name}, _, state) do
     with {:ok, actor} <- Tools.current_actor(actor),
+         true <- not MapSet.member?(state.system_prefab_ids, id) or {:error, :system_prefab_immutable},
          :ok <- Mechanisms.validate(state, geometry),
          {:ok, cache} <- Cache.put(state.cache, {:prefab, id}, bytes, id),
          {:ok, published} <- Prefabs.persist_prefab(state, actor.cid, name, id, bytes) do
@@ -2528,13 +2626,20 @@ defmodule VoxelRegion.World do
 
         true ->
           {:reply, reply, next} =
-            case Access.authorize_cells(
-                   Access.character_principal(actor),
-                   state.protection,
-                   Prefabs.prefab_intent_cells(state, kind, request, geometry),
-                   :character_intent
-                 ) do
-              :ok -> Prefabs.player_prefab(state, actor, kind, request, geometry)
+            with :ok <-
+                   if(kind in [:voxel_prefab_place_v1, :voxel_prefab_replace_v1],
+                     do: Items.authorize_prefab_use(state, actor.cid, request.definition_id),
+                     else: :ok
+                   ),
+                 :ok <-
+                   Access.authorize_cells(
+                     Access.character_principal(actor),
+                     state.protection,
+                     Prefabs.prefab_intent_cells(state, kind, request, geometry),
+                     :character_intent
+                   ) do
+              Prefabs.player_prefab(state, actor, kind, request, geometry)
+            else
               error -> {:reply, error, state}
             end
 
@@ -3970,7 +4075,7 @@ defmodule VoxelRegion.World do
   defp physical_input?(message) when is_tuple(message) do
     tag = elem(message, 0)
 
-    tag in ((@commit_calls -- [:material_supply]) ++
+    tag in ((@commit_calls -- [:material_supply, :set_prefab_license, :grant_prefab_license]) ++
               [
                 :prepare,
                 :adopt_liquid,

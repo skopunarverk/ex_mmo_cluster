@@ -420,7 +420,22 @@ defmodule VoxelRegion.World.Production do
   # 一次一份 = 一微格（每微格单位），不足一份的零头保留。Player 是读条 owner（同信标）：开始时 `sort_windup/3` 只校验并给读条秒数，
   # 读条结束时 `sort/3` 重新校验，整笔扣一份矿、按成分入库，与合成同记 craft_ledger。
   def sort_windup(state, actor, request) do
-    with {:ok, tool, _ore} <- sortable(state, actor, request), do: {:ok, tool["windup_base_s"]}
+    with {:ok, tool, _ore} <- sortable(state, actor, request) do
+      base = tool["windup_base_s"]
+      # 溜槽核心邻水加速（Docs/Items.md §5.1）：对着邻近有水（材料 21）的溜槽分选时读条减半，无水维持徒手时长。
+      duration =
+        case Map.get(request, :sluice_coord) do
+          {_, _, _} = coord ->
+            if VoxelRegion.World.Items.sluice_has_adjacent_water?(state, coord),
+              do: base * 0.5,
+              else: base
+
+          _ ->
+            base
+        end
+
+      {:ok, duration}
+    end
   end
 
   def sort(before, actor, request) do
@@ -455,8 +470,8 @@ defmodule VoxelRegion.World.Production do
     end
   end
 
-  # 库存内多材料转换（合成、分选）：各材料余额按 delta 结算，craft_ledger 记各材料累计净变化，一笔日志提交。
-  defp convert(before, actor, delta, event, detail) do
+  @doc "合成、分选与物品制作共用一次材料转换，物品产出与材料净变化同笔提交。"
+  def convert(before, actor, delta, event, detail, output \\ nil) do
     {state, balances} =
       Enum.reduce(delta, {before, %{}}, fn {material, units}, {s, balances} ->
         {s, paid} = settle_material(s, actor.cid, material, units)
@@ -468,15 +483,23 @@ defmodule VoxelRegion.World.Production do
         Map.update(l, material, units, &(&1 + units))
       end)
 
+    {state, item_delta} =
+      case output do
+        nil -> {state, %{}}
+        {stack, count} -> VoxelRegion.World.Items.settle_item(state, actor.cid, stack, count)
+      end
+
     next = %{state | seq: before.seq + 1, craft_ledger: ledger}
 
-    txn = %{
-      seq: next.seq,
-      entries: [],
-      coarse: [],
-      material_balances: balances,
-      craft_ledger: ledger
-    }
+    txn =
+      %{
+        seq: next.seq,
+        entries: [],
+        coarse: [],
+        material_balances: balances,
+        craft_ledger: ledger
+      }
+      |> Map.merge(item_delta)
 
     case Log.append_log(before, next, txn, {:character, actor.cid}) do
       :ok ->

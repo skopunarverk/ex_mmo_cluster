@@ -70,7 +70,9 @@ defmodule VoxelRegion.World.Closure do
       {:commit_beacon, 4},
       {:burst_shockwave_candidates, 8},
       {:liquid_commit, 0},
-      {:thermal_commit, 0}
+      {:thermal_commit, 0},
+      {:prospect, 3},
+      {:craft_item, 3}
     ]
 
     none = [
@@ -115,6 +117,7 @@ defmodule VoxelRegion.World.Closure do
       {:mechanism_snapshot, 0},
       {:mechanism_tick, 2},
       {:published_prefab_metadata, 0},
+      {:property_catalog_bytes, 0},
       {:material_catalog, 0},
       {:parcel_prepare, 2},
       {:prefab_request, 2},
@@ -155,7 +158,11 @@ defmodule VoxelRegion.World.Closure do
       {:simulation_windows, 4},
       {:settle_trade, 4},
       {:cancel_trade_receipt, 2},
-      {:city_unit_receipts, 3}
+      {:city_unit_receipts, 3},
+      {:item_balances, 2},
+      {:set_prefab_license, 5},
+      {:grant_prefab_license, 3},
+      {:prefab_license_status, 3}
     ]
 
     %{page: page, none: none}
@@ -279,6 +286,23 @@ defmodule VoxelRegion.World.Closure do
     do: {Edits.edit_keys(Enum.map(edits, &elem(&1, 0))), []}
 
   defp seeds(_state, {:city_unit_intent, _actor, _key, _unit, _geometry}), do: :none
+
+  defp seeds(state, {:prospect, cid, feet}) do
+    case VoxelRegion.World.Items.prospect_area(state, cid, feet) do
+      {:ok, {x, y, z}, r} ->
+        lo = region_of({x - r, y - r, z - r})
+        {hx, hy, hz} = region_of({x + r, y + r, z + r})
+        {[], Enum.map(CollisionSource.regions({lo, {hx + 1, hy + 1, hz + 1}}), &{0, &1}), []}
+
+      {:error, _} ->
+        :none
+    end
+  end
+
+  defp seeds(_state, {:craft_item, _actor, %{station_coord: {_, _, _} = coord}}),
+    do: {[{0, region_of(coord)}], []}
+
+  defp seeds(_state, {:craft_item, _actor, _request}), do: :none
 
   defp seeds(state, {:remove_prefab, id}), do: tree(state, id)
   defp seeds(state, {:replace_prefab, id, definition}), do: replacement(state, id, definition)

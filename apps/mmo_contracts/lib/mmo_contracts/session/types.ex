@@ -701,3 +701,98 @@ defmodule MmoContracts.Session.VehicleLeave do
   @enforce_keys [:identity, :vehicle_id, :reason]
   defstruct @enforce_keys
 end
+
+defmodule MmoContracts.Session.ItemStackEntry do
+  @moduledoc "Hello 67 物品堆叠条目（含服务端权威派生显示名与威力）。"
+  @enforce_keys [:item_id, :slots_text, :count, :name, :power]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.ItemQuery do
+  @moduledoc "Hello 67 查询当前角色权威物品库存。"
+  @enforce_keys [:identity, :request_id]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.ItemInventoryState do
+  @moduledoc "Hello 67 角色权威物品库存快照。"
+  @enforce_keys [:identity, :request_id, :items]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.ItemCraftAction do
+  @moduledoc "Hello 67 制作/锻造物品意图（has_station=1 时校验站台坐标与温度）。"
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :item_id,
+    :slots_text,
+    :has_station,
+    :station_x,
+    :station_y,
+    :station_z
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.ItemActionResult do
+  @moduledoc "Hello 67 物品制作回执（冷锻台返回明确失败原因）。"
+  @enforce_keys [:identity, :request_id, :ok, :reason, :item_id, :name, :count, :world_seq]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.ProspectAction do
+  @moduledoc "Hello 67 探矿锤敲击探矿意图（需持有探矿锤）。"
+  @enforce_keys [:identity, :request_id, :origin_x, :origin_y, :origin_z]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.ProspectResult do
+  @moduledoc "Hello 67 权威探矿回执（含最近天然矿脉材质、坐标、距离与方位）。"
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :ok,
+    :reason,
+    :found,
+    :material_id,
+    :ore_x,
+    :ore_y,
+    :ore_z,
+    :distance_m,
+    :direction
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.CreativeLicenseAction do
+  @moduledoc "Hello 67 蓝图商业授权与法术抄本交易意图（action: 1设价/2买授权/3查授权/4买法术抄本）。"
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :action,
+    :target_id,
+    :target_cid,
+    :mode,
+    :price,
+    :spell_name
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.CreativeLicenseResult do
+  @moduledoc "Hello 67 蓝图授权与法术抄本交易回执。"
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :action,
+    :ok,
+    :reason,
+    :target_id,
+    :mode,
+    :price,
+    :licensed,
+    :new_spell_id
+  ]
+  defstruct @enforce_keys
+end

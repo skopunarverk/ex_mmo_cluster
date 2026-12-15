@@ -839,6 +839,12 @@ defmodule GateServer.Session.QuicConnection do
     end
   end
 
+  defp gameplay_rejection(%{identity: id}, %{identity: other}) when id != other,
+    do: "invalid_session"
+
+  defp gameplay_rejection(%{pending_transfer: nil}, _), do: nil
+  defp gameplay_rejection(_, _), do: "transfer_in_progress"
+
   defp control(%{hello_seen: false} = state, %Session.Hello{} = hello) do
     if hello == state.hello do
       send_message(%{state | hello_seen: true}, 1, hello)
@@ -1019,6 +1025,81 @@ defmodule GateServer.Session.QuicConnection do
       enqueue_edit(state, {:vehicle_action, request})
     end
   end
+
+  # Hello 67：物品查询、物品制作/锻造、探矿锤探矿、蓝图授权与法术抄本交易共用串行动作 worker。
+  defp control(%{identity: identity} = state, %Session.ItemQuery{} = request)
+       when identity != nil do
+    case gameplay_rejection(state, request) do
+      "invalid_session" ->
+        %{state | stale_identity: state.stale_identity + 1}
+
+      "transfer_in_progress" ->
+        state
+
+      nil ->
+        enqueue_edit(state, {:item_query, request})
+    end
+  end
+
+  defp control(%{identity: identity} = state, %Session.ItemCraftAction{} = request)
+       when identity != nil do
+    if reason = gameplay_rejection(state, request) do
+      send_message(state, 1, %Session.ItemActionResult{
+        identity: identity,
+        request_id: request.request_id,
+        ok: 0,
+        reason: reason,
+        item_id: request.item_id,
+        name: "",
+        count: 0,
+        world_seq: 0
+      })
+    else
+      enqueue_edit(state, {:item_craft_action, request})
+    end
+  end
+
+  defp control(%{identity: identity} = state, %Session.ProspectAction{} = request)
+       when identity != nil do
+    if reason = gameplay_rejection(state, request) do
+      send_message(state, 1, %Session.ProspectResult{
+        identity: identity,
+        request_id: request.request_id,
+        ok: 0,
+        reason: reason,
+        found: 0,
+        material_id: 0,
+        ore_x: 0,
+        ore_y: 0,
+        ore_z: 0,
+        distance_m: 0.0,
+        direction: ""
+      })
+    else
+      enqueue_edit(state, {:prospect_action, request})
+    end
+  end
+
+  defp control(%{identity: identity} = state, %Session.CreativeLicenseAction{} = request)
+       when identity != nil do
+    if reason = gameplay_rejection(state, request) do
+      send_message(state, 1, %Session.CreativeLicenseResult{
+        identity: identity,
+        request_id: request.request_id,
+        action: request.action,
+        ok: 0,
+        reason: reason,
+        target_id: request.target_id,
+        mode: request.mode,
+        price: request.price,
+        licensed: 0,
+        new_spell_id: 0
+      })
+    else
+      enqueue_edit(state, {:creative_license_action, request})
+    end
+  end
+
 
   defp control(%{identity: identity} = state, %Session.TradeAction{} = request)
        when identity != nil do

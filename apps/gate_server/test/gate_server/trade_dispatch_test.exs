@@ -22,6 +22,8 @@ defmodule GateServer.TradeDispatchTest do
   end
 
   defmodule FakeWorld do
+    def item_balances(_world_ref, _cid), do: []
+
     def material_balances(_world_ref, cid) do
       [
         %{

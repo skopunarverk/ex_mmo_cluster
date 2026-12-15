@@ -160,6 +160,7 @@ defmodule VoxelRegion.Access do
     # 跨 World 经济结算（主体 :system，由编排层/恢复器调用；不开放给玩家意图直接触发）
     settle_trade: :simulation,
     cancel_trade_receipt: :simulation,
+    grant_prefab_license: :simulation,
 
     # 只读查询与订阅
     content_version: :read,
@@ -177,8 +178,11 @@ defmodule VoxelRegion.Access do
     tool_range: :read,
     tool_definition: :read,
     material_balances: :read,
+    item_balances: :read,
+    prefab_license_status: :read,
     production_options: :read,
     protected_cells: :read,
+    property_catalog_bytes: :read,
     material_catalog: :read,
     beacon_directory: :read,
     beacon_check_source: :read,

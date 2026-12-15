@@ -1,5 +1,5 @@
 defmodule AuthServerWeb.VoxelPrefabsControllerTest do
-  @moduledoc "只测试：D3-2 prefab 列表经真实 World 启动加载 .pub/.vxpd 后由 HTTP 入口原样返回冻结字节。"
+  @moduledoc "只测试：属性目录下发验证真实账号、开发与邀请入口，邮件由 TestMailer 接收。D3-2 prefab 列表经真实 World 启动加载 .pub/.vxpd 后由 HTTP 入口原样返回冻结字节。"
   use AuthServerWeb.ConnCase, async: false
   import ExUnit.CaptureLog
 
@@ -28,7 +28,7 @@ defmodule AuthServerWeb.VoxelPrefabsControllerTest do
     :ok
   end
 
-  setup do
+  setup context do
     {:ok, _auth_started} = Application.ensure_all_started(:auth_server)
 
     previous_auto_login = Application.get_env(:auth_server, :dev_auto_login, false)
@@ -50,7 +50,19 @@ defmodule AuthServerWeb.VoxelPrefabsControllerTest do
     end
 
     Application.put_env(:auth_server, :dev_auto_login, true)
-    start_supervised!({VoxelRegion.World, root: root, name: :voxim_http_prefabs_test})
+
+    path =
+      if context[:properties],
+        do:
+          Path.expand(
+            "../../../../../../Voxim/Content/Voxel/Properties/Playable/Published/d895178a66784aba51c15da909ad6d6c0a546d1488f5923f6fb054318ad08199.json",
+            __DIR__
+          )
+
+    start_supervised!(
+      {VoxelRegion.World, root: root, name: :voxim_http_prefabs_test, property_catalog_path: path}
+    )
+
     Application.put_env(:auth_server, :voxel_scene_id, 7)
 
     Application.put_env(:world_server, :movement_routes, %{
@@ -78,7 +90,7 @@ defmodule AuthServerWeb.VoxelPrefabsControllerTest do
       File.rm_rf!(root)
     end)
 
-    {:ok, prefabs: prefabs}
+    {:ok, prefabs: prefabs, catalog_path: path}
   end
 
   defp post_prefabs(conn, route),
@@ -125,10 +137,62 @@ defmodule AuthServerWeb.VoxelPrefabsControllerTest do
     assert log =~ "enoent"
   end
 
-  test "POST /playtest/prefabs needs the invite bearer" do
+  test "属性目录未发布、开发入口关闭和未知世界分别返回明确错误", %{conn: conn} do
+    assert json_response(post_prefabs(conn, "/ingame/voxel/properties"), 503) == %{
+             "error" => "voxel_properties_unavailable"
+           }
+
+    assert json_response(post_prefabs(conn, "/ingame/voxel/properties?world_id=missing"), 404) ==
+             %{"error" => "unknown_world"}
+
+    Application.put_env(:auth_server, :dev_auto_login, false)
+    assert post_prefabs(conn, "/ingame/voxel/properties").status == 404
+  end
+
+  @tag properties: true
+  test "正式账号登录后可取同一世界属性目录", %{catalog_path: catalog} do
+    for {key, value} <- [mail_adapter: AuthServer.TestMailer, test_mail_recipient: self()] do
+      old = Application.fetch_env(:auth_server, key)
+      Application.put_env(:auth_server, key, value)
+
+      on_exit(fn ->
+        case old do
+          {:ok, v} -> Application.put_env(:auth_server, key, v)
+          :error -> Application.delete_env(:auth_server, key)
+        end
+      end)
+    end
+
+    email = "properties-#{System.unique_integer([:positive])}@example.test"
+    {:ok, [invite]} = AuthServer.Admin.generate_invites(1, "properties", nil)
+    :ok = AuthServer.Identity.send_registration_email(email, invite.code, email)
+    assert_receive {:account_mail, ^email, :registration, code}
+    {:ok, _} = AuthServer.Identity.register(email, "test-password", code, invite.code)
+    {:ok, session} = AuthServer.Identity.login(email, "test-password", false)
+
+    response =
+      build_conn()
+      |> put_req_header("authorization", "Bearer " <> session.access_token)
+      |> post_prefabs("/game/properties")
+
+    assert_catalog(response, catalog)
+  end
+
+  defp assert_catalog(response, path) do
+    bytes = File.read!(path)
+    digest = Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
+    assert response.status == 200
+    assert response.resp_body == bytes
+    assert [^digest] = get_resp_header(response, "x-property-catalog-sha256")
+    assert ["application/octet-stream"] = get_resp_header(response, "content-type")
+  end
+
+  @tag properties: true
+  test "开发和邀请入口下发相同目录原文与摘要，邀请入口需要凭证", %{catalog_path: catalog} do
     path = Path.join(System.tmp_dir!(), "invites-#{System.unique_integer([:positive])}.json")
     digest = :crypto.hash(:sha256, "test-invite") |> Base.encode16(case: :lower)
     File.write!(path, Jason.encode!(%{digest => "invited_player"}))
+    dev = post_prefabs(build_conn(), "/ingame/voxel/properties")
     Application.put_env(:auth_server, :playtest_access_file, path)
     on_exit(fn -> File.rm(path) end)
 
@@ -138,6 +202,18 @@ defmodule AuthServerWeb.VoxelPrefabsControllerTest do
       build_conn()
       |> put_req_header("authorization", "Bearer test-invite")
       |> post_prefabs("/playtest/prefabs")
+
+    assert post_prefabs(build_conn(), "/playtest/properties").status == 401
+    assert post_prefabs(build_conn(), "/game/properties").status == 401
+
+    for response <- [
+          dev,
+          build_conn()
+          |> put_req_header("authorization", "Bearer test-invite")
+          |> post_prefabs("/playtest/properties")
+        ] do
+      assert_catalog(response, catalog)
+    end
 
     assert invited.status == 200
     assert <<2::32-little, _::binary>> = invited.resp_body

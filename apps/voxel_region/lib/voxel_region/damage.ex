@@ -3,6 +3,7 @@ defmodule VoxelRegion.Damage do
 
   @micro VoxelRegion.Spatial.micro_resolution()
 
+  @doc "加载并编译属性目录，保留发布原文及其摘要。"
   def load(path) do
     bytes = File.read!(path)
     data = Jason.decode!(bytes)
@@ -359,6 +360,14 @@ defmodule VoxelRegion.Damage do
 
     %{
       liquid: liquid,
+      raw_bytes: bytes,
+      items:
+        MmoContracts.Items.compile_catalog(
+          Map.get(data, "items", []),
+          materials,
+          tags,
+          MapSet.new(Map.get(data, "holdables", []), & &1["id"])
+        ),
       digest: :crypto.hash(:sha256, bytes),
       materials: materials,
       tools: tools,

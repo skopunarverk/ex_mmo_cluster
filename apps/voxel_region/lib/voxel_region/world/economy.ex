@@ -13,7 +13,7 @@ defmodule VoxelRegion.World.Economy do
 
   alias MmoContracts.Economy, as: Contract
   alias VoxelRegion.Phase
-  alias VoxelRegion.World.{Canonical, Log, Observation, Phases, Production}
+  alias VoxelRegion.World.{Canonical, Items, Log, Observation, Phases, Production}
 
   @doc "合并交易收据增量（值为 nil 表示清理已终结的过期墓碑）。"
   def merge_trade_receipts(receipts, delta) do
@@ -35,7 +35,7 @@ defmodule VoxelRegion.World.Economy do
 
       nil ->
         with :ok <- Contract.validate_transfers(transfers),
-             :ok <- validate_materials(before, transfers),
+             :ok <- validate_assets(before, transfers),
              :ok <- validate_balances(before, transfers) do
           apply_transfers(before, settlement_id, transfers, audit_meta)
         else
@@ -63,7 +63,13 @@ defmodule VoxelRegion.World.Economy do
       nil ->
         seq = before.seq + 1
         receipt_delta = %{settlement_id => :cancelled}
-        next = %{before | seq: seq, trade_receipts: Map.put(before.trade_receipts, settlement_id, :cancelled)}
+
+        next = %{
+          before
+          | seq: seq,
+            trade_receipts: Map.put(before.trade_receipts, settlement_id, :cancelled)
+        }
+
         txn = %{seq: seq, entries: [], coarse: [], trade_receipts: receipt_delta}
 
         case Log.append_log(before, next, txn, :system) do
@@ -83,44 +89,91 @@ defmodule VoxelRegion.World.Economy do
   def cancel_trade_receipt(before, _settlement_id),
     do: {:reply, {:error, :invalid_settlement}, before}
 
-  defp validate_materials(state, transfers) do
-    Enum.reduce_while(transfers, :ok, fn %{asset: {:material, material, _units}}, :ok ->
-      cond do
-        material not in state.production_materials ->
-          {:halt, {:error, :unknown_resource}}
+  defp validate_assets(state, transfers) do
+    Enum.reduce_while(transfers, :ok, fn
+      %{asset: {:material, material, _units}}, :ok ->
+        cond do
+          material not in state.production_materials ->
+            {:halt, {:error, :unknown_resource}}
 
-        Canonical.phase_material?(state, material) and state.thermal == nil ->
-          {:halt, {:error, :unknown_resource}}
+          Canonical.phase_material?(state, material) and state.thermal == nil ->
+            {:halt, {:error, :unknown_resource}}
 
-        true ->
-          {:cont, :ok}
-      end
+          true ->
+            {:cont, :ok}
+        end
+
+      %{asset: {:item, id, slots, _}}, :ok ->
+        case state.properties do
+          nil ->
+            {:halt, {:error, :property_catalog_unavailable}}
+
+          %{items: catalog} ->
+            case MmoContracts.Items.stack(catalog, id, slots) do
+              {:ok, _, _} -> {:cont, :ok}
+              {:error, _} -> {:halt, {:error, :invalid_asset}}
+            end
+        end
     end)
   end
 
-  # 按 {from, material} 聚合全部转出量，确保任意角色转出前均持有足够库存，避免同笔多条超卖。
+  # 按 {from, material} 与 {from, {item_id, norm_slots}} 分别聚合全部转出量，确保任意角色转出前均持有足够库存，避免同笔多条超卖。
   defp validate_balances(state, transfers) do
-    outgoing =
-      Enum.reduce(transfers, %{}, fn
-        %{from: cid, asset: {:material, material, units}}, acc when is_integer(cid) ->
-          Map.update(acc, {cid, material}, units, &(&1 + units))
+    {outgoing_mats, outgoing_items} =
+      Enum.reduce(transfers, {%{}, %{}}, fn
+        %{from: cid, asset: {:material, material, units}}, {m_acc, i_acc} when is_integer(cid) ->
+          {Map.update(m_acc, {cid, material}, units, &(&1 + units)), i_acc}
+
+        %{from: cid, asset: {:item, item_id, slots, count}}, {m_acc, i_acc}
+        when is_integer(cid) ->
+          {m_acc, Map.update(i_acc, {cid, {item_id, slots}}, count, &(&1 + count))}
 
         _, acc ->
           acc
       end)
 
-    Enum.reduce_while(outgoing, :ok, fn {{cid, material}, required}, :ok ->
-      have = Map.get(state.material_balances, {cid, material}, 0)
-      if have >= required, do: {:cont, :ok}, else: {:halt, {:error, :insufficient_material}}
-    end)
+    with :ok <-
+           Enum.reduce_while(outgoing_mats, :ok, fn {{cid, material}, required}, :ok ->
+             have = Map.get(state.material_balances, {cid, material}, 0)
+
+             if have >= required,
+               do: {:cont, :ok},
+               else: {:halt, {:error, :insufficient_material}}
+           end) do
+      Enum.reduce_while(outgoing_items, :ok, fn {{cid, stack}, required}, :ok ->
+        have = Map.get(state.item_balances, {cid, stack}, 0)
+        if have >= required, do: {:cont, :ok}, else: {:halt, {:error, :insufficient_item}}
+      end)
+    end
   end
 
   defp apply_transfers(before, settlement_id, transfers, audit_meta) do
-    {state, balances_delta, phase_delta} =
-      Enum.reduce(transfers, {before, %{}, %{}}, fn %{from: from, to: to, asset: {:material, mat, units}},
-                                                    {s, b_delta, p_delta} ->
-        {s, b_delta, p_delta, moved_phase} = deduct_from(s, from, mat, units, b_delta, p_delta)
-        credit_to(s, to, mat, units, moved_phase, b_delta, p_delta)
+    {state, balances_delta, items_delta, phase_delta} =
+      Enum.reduce(transfers, {before, %{}, %{}, %{}}, fn
+        %{from: from, to: to, asset: {:material, mat, units}}, {s, b_delta, i_delta, p_delta} ->
+          {s, b_delta, p_delta, moved_phase} = deduct_from(s, from, mat, units, b_delta, p_delta)
+          {s, b_delta, p_delta} = credit_to(s, to, mat, units, moved_phase, b_delta, p_delta)
+          {s, b_delta, i_delta, p_delta}
+
+        %{from: from, to: to, asset: {:item, item_id, slots, count}},
+        {s, b_delta, i_delta, p_delta} ->
+          {s, i_delta} =
+            if from == :system do
+              {s, i_delta}
+            else
+              {s2, paid} = Items.settle_item(s, from, {item_id, slots}, -count)
+              {s2, Map.merge(i_delta, paid.item_balances)}
+            end
+
+          {s, i_delta} =
+            if to == :system do
+              {s, i_delta}
+            else
+              {s2, paid} = Items.settle_item(s, to, {item_id, slots}, count)
+              {s2, Map.merge(i_delta, paid.item_balances)}
+            end
+
+          {s, b_delta, i_delta, p_delta}
       end)
 
     seq = before.seq + 1
@@ -141,6 +194,9 @@ defmodule VoxelRegion.World.Economy do
         material_balances: balances_delta,
         trade_receipts: receipt_delta
       }
+      |> then(fn t ->
+        if map_size(items_delta) > 0, do: Map.put(t, :item_balances, items_delta), else: t
+      end)
       |> then(fn t ->
         if map_size(phase_delta) > 0, do: Map.put(t, :phase_inventory, phase_delta), else: t
       end)
@@ -174,7 +230,8 @@ defmodule VoxelRegion.World.Economy do
       {portion, remaining} = Phase.transfer({0, 0}, carried, balance, units, :pour)
 
       {%{next | phase_inventory: Map.put(next.phase_inventory, {cid, mat}, remaining)},
-       Map.merge(b_delta, paid.material_balances), Map.put(p_delta, {cid, mat}, remaining), portion}
+       Map.merge(b_delta, paid.material_balances), Map.put(p_delta, {cid, mat}, remaining),
+       portion}
     else
       {next, Map.merge(b_delta, paid.material_balances), p_delta, nil}
     end
