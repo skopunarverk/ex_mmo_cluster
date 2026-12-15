@@ -1,9 +1,9 @@
 defmodule WorldServer.CreativeTrade do
-  @moduledoc "创作交易只接纳当前场景的明确报价，由经济编排器预留资金、交付和终结。"
+  @moduledoc "蓝图授权由经济编排器跨 World 结算，法术抄本由法术书在同一数据库事务内交割。"
 
   alias WorldServer.Economy
 
-  @sales_tax_bps 250
+  alias DataService.CharacterSpells
 
   @doc "同一场景和买方的购买号只能绑定一份报价。已预留或已提交的重放沿用原单。"
   def buy_prefab_license(buyer, definition_id, opts) do
@@ -32,7 +32,7 @@ defmodule WorldServer.CreativeTrade do
           definition_id: definition_id,
           payer_cid: buyer,
           gross_currency: price,
-          tax_bps: @sales_tax_bps
+          tax_bps: CharacterSpells.sales_tax_bps()
         }
 
         with {:ok, receipt} <- Economy.settle_prefab_license(request) do
@@ -53,7 +53,18 @@ defmodule WorldServer.CreativeTrade do
     end
   end
 
-  @doc "没有卖方上架确权前拒绝法术交易，不访问私有法术书。"
-  def trade_spell_recipe(_seller, _buyer, _spell_id, _price, _opts \\ []),
-    do: {:error, :spell_trade_requires_listing}
+  @doc "作者设置抄本报价。"
+  def set_spell_listing(cid, id, listed, price),
+    do: CharacterSpells.set_listing(cid, id, listed, price)
+
+  @doc "读取卖方报价。"
+  def spell_listing(seller, id), do: CharacterSpells.get_listing(seller, id)
+
+  @doc "按报价交割法术抄本。"
+  def buy_spell_recipe(buyer, seller, id, price, opts),
+    do: CharacterSpells.buy_listed_spell(buyer, seller, id, price, opts[:purchase_id], opts)
+
+  @doc "沿用卖方在前的调用顺序。"
+  def trade_spell_recipe(seller, buyer, id, price, opts \\ []),
+    do: buy_spell_recipe(buyer, seller, id, price, opts)
 end

@@ -213,21 +213,9 @@ defmodule VoxelRegion.World.Items do
   - 若需锻台，校验角色到锻台格距离 ≤ 3.0 m、格材质属于认可锻台核心、且确认温度 `Circuit.temperature/3 >= min_kelvin`；
   - 校验全部材料余额充足后，单笔事务原子扣料并加件入库持久化。
   """
-  def craft_item(%{properties: nil} = state, _, _),
-    do: {:reply, {:error, :property_catalog_unavailable}, state}
-
   def craft_item(before, actor, request) do
-    item_id = Map.get(request, :item_id)
-    raw_slots = Map.get(request, :slots)
-    count = Map.get(request, :count, 1)
-    station_coord = Map.get(request, :station_coord)
-
-    with true <- is_integer(count) and count > 0 and count <= 64,
-         {:ok, %{design: design, slots: slots, inputs: unit_inputs}} <-
-           Contract.craft_requirements(before.properties.items, item_id, raw_slots),
-         {:ok, state} <- check_station(before, actor, design.station, station_coord),
-         delta = Map.new(unit_inputs, fn {mat, units} -> {mat, -units * count} end),
-         :ok <- check_material_inputs(state, actor.cid, delta),
+    with {:ok, state, design, slots, count, delta} <- craft_plan(before, actor, request),
+         item_id = design.item_id,
          stack = {item_id, slots},
          {:ok, next} <-
            Production.convert(
@@ -248,8 +236,33 @@ defmodule VoxelRegion.World.Items do
 
       {:reply, {:ok, result}, next}
     else
-      false -> {:reply, {:error, :invalid_count}, before}
       {:error, reason} -> {:reply, {:error, reason}, before}
+    end
+  end
+
+  @doc "只校验制作条件并返回读条秒数，不预扣材料。"
+  def craft_windup(state, actor, request) do
+    with {:ok, _, design, _, _, _} <- craft_plan(state, actor, request), do: {:ok, design.craft_s}
+  end
+
+  defp craft_plan(%{properties: nil}, _, _), do: {:error, :property_catalog_unavailable}
+
+  defp craft_plan(before, actor, request) do
+    item_id = Map.get(request, :item_id)
+    raw_slots = Map.get(request, :slots)
+    count = Map.get(request, :count, 1)
+    station_coord = Map.get(request, :station_coord)
+
+    with true <- is_integer(count) and count > 0 and count <= 64,
+         {:ok, %{design: design, slots: slots, inputs: unit_inputs}} <-
+           Contract.craft_requirements(before.properties.items, item_id, raw_slots),
+         {:ok, state} <- check_station(before, actor, design.station, station_coord),
+         delta = Map.new(unit_inputs, fn {mat, units} -> {mat, -units * count} end),
+         :ok <- check_material_inputs(state, actor.cid, delta) do
+      {:ok, state, design, slots, count, delta}
+    else
+      false -> {:error, :invalid_count}
+      error -> error
     end
   end
 

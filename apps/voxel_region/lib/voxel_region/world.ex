@@ -3255,6 +3255,10 @@ defmodule VoxelRegion.World do
     :check_cast,
     :prepare_beacon,
     :commit_beacon,
+    :prepare_craft,
+    :commit_craft,
+    :prepare_sort,
+    :commit_sort,
     :body_contact,
     :body_death,
     :burst_shockwave_candidates
@@ -3371,6 +3375,11 @@ defmodule VoxelRegion.World do
   defp info({:prepare_beacon, key, actor, _request}, state)
        when state.page_store.level == :hard do
     send(actor.player, {:beacon_prepared, key, {:error, :persist_backlog}})
+    {:noreply, state}
+  end
+
+  defp info({:prepare_craft, key, actor, _request}, state) when state.page_store.level == :hard do
+    send(actor.player, {:craft_prepared, key, {:error, :persist_backlog}})
     {:noreply, state}
   end
 
@@ -3737,6 +3746,17 @@ defmodule VoxelRegion.World do
   end
 
   # 徒手分选（Items 增量 1）：同信标，Player 是读条 owner；开始只校验并回读条秒数，结束重新校验、整笔提交并回事务 seq。
+  defp info({:prepare_craft, key, actor, request}, state) do
+    send(actor.player, {:craft_prepared, key, Items.craft_windup(state, actor, request)})
+    {:noreply, state}
+  end
+
+  defp info({:commit_craft, key, actor, request}, state) do
+    {:reply, result, next} = Items.craft_item(state, actor, request)
+    send(actor.player, {:craft_committed, key, result})
+    {:noreply, next}
+  end
+
   defp info({:prepare_sort, key, actor, request}, state) do
     send(
       actor.player,
@@ -4071,6 +4091,16 @@ defmodule VoxelRegion.World do
     state
   end
 
+  defp page_failed({:prepare_craft, key, actor, _request}, error, state) do
+    send(actor.player, {:craft_prepared, key, {:error, error}})
+    state
+  end
+
+  defp page_failed({:commit_craft, key, actor, _request}, error, state) do
+    send(actor.player, {:craft_committed, key, {:error, error}})
+    state
+  end
+
   defp page_failed({:prepare_sort, key, actor, _request}, error, state) do
     send(actor.player, {:sort_prepared, key, {:error, error}})
     state
@@ -4125,6 +4155,8 @@ defmodule VoxelRegion.World do
                 :check_cast,
                 :prepare_beacon,
                 :commit_beacon,
+                :prepare_craft,
+                :commit_craft,
                 :prepare_sort,
                 :commit_sort
               ]) or is_reference(tag)

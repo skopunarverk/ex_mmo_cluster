@@ -1,7 +1,7 @@
 # 玩法闭环统筹决策与分阶段实施计划（2026-12-14）
 
 > **分类**：跨仓库全局系统统筹决策稿（`ex_mmo_cluster` + 同级 `../Voxim`）。
-> **状态**：前次单客户端冒烟仅覆盖物品查询、石镐和无锤拒绝等局部流程。下文原有进度是历史记录，不能据此认定全链验收。当前握手为 Hello 68，保留 43–50 帧布局，法术抄本交易待正式上架确权。
+> **状态**：前次单客户端冒烟仅覆盖物品查询、石镐和无锤拒绝等局部流程。下文原有进度是历史记录，不能据此认定全链验收。当前握手为 Hello 68，保留 43–50 帧布局，法术抄本上架与购买已接入服务端，P1 双端验收待完成。
 > **遵循基准**：
 > - [`AGENTS.md`](../../../AGENTS.md)（系统正交、唯一事实源、信任边界一次校验、自然数据流、最小充分测试、中文注释）
 > - [`../Voxim/Docs/Testing.md`](../../../../Voxim/Docs/Testing.md)（测试设计与验收唯一正文）
@@ -282,3 +282,25 @@ WSL Linux，OTP 29.1.2，Elixir 1.20.5，MIX_ENV=test，MMO_DB_PORT=55432，未�
    - **明确范围边界**：`voxim-8e` 修订第 4a 步全服强制“未持武禁止基础攻击”属交互线独立任务（与既有未持武 PvE/战斗测试套件直接耦合，按 `Voxim/Docs/Items.md §6` 留待对应阶段切换）。
 
 
+
+### 2026-12-15 P1 服务端决策与验收范围
+
+- Hello 68/69 保持帧 49/50，新增上架与查询动作，购买只接受卖方当前报价。依照 [PG14 显式锁](https://www.postgresql.org/docs/14/explicit-locking.html) 事务咨询锁串行同购买号，再按角色升序锁两本书，最后沿用账本锁序。收据冻结成交名以支持副本改名或删除后的重放。程序或摘要变化由书写入事务撤销上架。
+- Player 复用动作槽与 [Process.send_after](https://hexdocs.pm/elixir/Process.html#send_after/4)，控制流制作与体素意图序号独立。World 在开始和提交分别读权威材料与站点，读条只消费开始时长。0x7F 后缀 01 显式指定溜槽，闭包覆盖核心与六邻。
+- 在 WSL 各 app 跑 mix test，协议手算金样，独占 PG14 测收据、余额和副本，World 文件夹具测站点失效与跨页，Player 和 Gate 分别验证移动中断与异步回执。清岚目录用 `deploy/gameplay/qinglan/verify_pack.exs` 读取发布字节（`properties.json` SHA-256 `775485c5200ffbd8a55b8ec999436ace1533fd7e1b691e08419055dedc3dcd63`，整包摘要 `513e41c09d2bcb9e2cc373adbcb82db5abb8f6f9ae9e4b85b6b02c780b38db28`）。服务端构建日志在 `.demo/observe/p1-7f9521/`，客户端构建与回归日志在 `Voxim/Saved/Automation/p1-client-report.md` 与 `Voxim/Saved/Automation/p1-fix.txt`。
+
+### 2026-12-15 P1 深度审查整改与真实双端联机实跑验收
+
+1. **深度审查发现并修复的 3 项问题（含回归验证）**：
+   - **B1 阻断（`apps/gate_server/lib/gate_server/session/dispatch.ex`）**：`spell_action` 原 `purchase_id` 缺少 `session_epoch` 与 `scene_epoch`，客户端重连后序号归 `1` 会触发永久 `:purchase_id_conflict`。已修正为 `"spell:#{identity.scene_id}:#{state.cid}:#{identity.session_epoch}:#{identity.scene_epoch}:#{r.request_id}"`，并在 `gameplay_loop_dispatch_test.exs` 补齐同 `request_id` 跨 epoch 购买回归。
+   - **H1（`apps/data_service/lib/data_service/character_spells.ex`）**：`buy_listed_spell` 统一透传 `opts[:repo]`，避免自定义 Repo 时硬编码全局 `Repo`。
+   - **H2（`Voxim/Source/Voxim/VoxelRender/VoxelNearbyInteraction.cpp`）**：`Scene.bHasMixedOre` 与 `UseSluice` 对齐 `MaterialUnitsPerMicro`（4096）阈值，消除残余不足 1 微格时误显可分选提示。
+   - 复验结果：WSL `data_service`、`gate_server` 零警告编译，`data_service` 5/5、`world_server` 2/2、`gate_server` 7/7 通过（含 P1 初始全套 85/85）；Windows UE 5.8 增量编译 `VoximEditor` 成功，`Voxim.GameplayLoop+Voxim.M1.Codec+Voxim.Economy+Voxim.Interaction.Holdable` **53/53 项通过**（`rc=0`，`Saved/Automation/p1-fix.txt`）。
+2. **真实双端联机实跑与视觉验收（隔离 WSL PG 28323 + HTTP 28310 + QUIC 28313 + 双 UE 5.8 客户端）**：
+   - 产物归档于 `.demo/observe/2026-12-15-p1-live/`（`p1_summary.json`、`server.log`、`alice.log`、`bob.log` 与 2 张 1280×720 DWM 截图）。
+   - **P1-C 清岚正式资产包实测**：隔离服务端直接从 `deploy/gameplay/qinglan/` 启动，`POST /ingame/voxel/properties` 返回 SHA-256 `775485c5200ffbd8...` 逐字节一致，`POST /ingame/voxel/prefabs` 返回 2 件系统蓝图（648 B）。
+   - **P1-A 法术抄本真实 QUIC 上架 → 询价 → 原子购买**：Alice 上架 `青岚火球` 400 维尔（`action=5 ok=1`）→ Bob 询价（`action=6 ok=1, price=400`）→ Bob 原子购买（`action=4 ok=1`）；PG 账本实测 `a_bal=390, b_bal=100, sink_bal=10, audit_ok=true`（2.5% 税零和守恒），Bob 法术书实得 `青岚火球抄本`；修改 Alice 原法术后 `listed_after_edit=false`（防掉包自动下架生效）。
+   - **P1-B 制作读条与有水溜槽加速分选实测**：石镐 `craft_s=2.0s` 实测 `2.14s` 完成并入库（`item_id=1`）；有水洗矿溜槽（`(20,513,34)` + 邻格水 `(21,513,34)`）通过 `0x7F action=6` `0x01` 后缀实测 **`1.62s`** 完成（非徒手 `3.0s`），贫铜矿精确扣减 1 微格（`4096`），产出铜精矿 `205` + 砾石 `3891`。
+   - 2 张 1280×720 实机截图均已读图确认非黑且界面准确：
+     - `.demo/observe/2026-12-15-p1-live/01_craft_windup_live.png`：`UVoximCraftPanel` 读条中呈禁用态 `制作中…`，底栏与左上 HUD 同步显示 `正在制作：石头镐（约 2.0s，移动将打断）…`；
+     - `.demo/observe/2026-12-15-p1-live/02_sluice_sort_wet_live.png`：清岚实景中显示 `[F] 洗矿溜槽 · 分选 · 有水，加速 ↑ 2.6 m`、`p1_bob_char · 交易 · 发起面对面交易` 及左上分选回执 `敲开 1 份贫铜矿：得到铜精矿 <1 份、砾石 <1 份`。

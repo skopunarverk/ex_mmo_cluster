@@ -14,6 +14,10 @@ defmodule VoxelRegion.AccessTest do
   alias VoxelRegion.Access
   alias VoxelRegion.World.Closure
 
+  test "制作两阶段均受角色授权约束" do
+    assert %{prepare_craft: :character_intent, commit_craft: :character_intent} = Access.messages()
+  end
+
   test "World 每种消息都登记了动作类，且没有多余登记" do
     closure =
       Closure.registered_entries() |> Map.values() |> List.flatten() |> MapSet.new(&elem(&1, 0))

@@ -462,13 +462,27 @@ defmodule VoxelRegion.World.Production do
       not Map.has_key?(ore, "composition") or request.material not in state.production_materials ->
         {:error, :not_sortable}
 
-      balance_state(state, actor.cid, request.material).balance < state.material_units_per_micro ->
-        {:error, :insufficient_material}
-
       true ->
-        {:ok, tool, ore}
+        with :ok <- check_sluice(state, actor, request, tool),
+             true <-
+               balance_state(state, actor.cid, request.material).balance >=
+                 state.material_units_per_micro || {:error, :insufficient_material} do
+          {:ok, tool, ore}
+        end
     end
   end
+
+  defp check_sluice(state, actor, %{sluice_coord: coord}, tool) do
+    with :ok <- build_reach(actor.eye, coord, 3.0),
+         {:ok, {material, _}, _} <- cell_value(state, 0, coord),
+         true <- material in tool["sluice_core_materials"] do
+      :ok
+    else
+      _ -> {:error, :invalid_station}
+    end
+  end
+
+  defp check_sluice(_, _, _, _), do: :ok
 
   @doc "合成、分选与物品制作共用一次材料转换，物品产出与材料净变化同笔提交。"
   def convert(before, actor, delta, event, detail, output \\ nil) do

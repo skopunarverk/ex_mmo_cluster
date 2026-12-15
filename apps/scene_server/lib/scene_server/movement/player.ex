@@ -132,6 +132,10 @@ defmodule SceneServer.Movement.Player do
   def ore_sort(player, identity, request, {waiter, _} = reply_to) when is_pid(waiter),
     do: GenServer.cast(player, {:sort, identity, request, reply_to})
 
+  @doc "制作复用读条动作槽，控制流请求号不推进体素意图序号。"
+  def craft_item(player, identity, request, {waiter, _} = reply_to) when is_pid(waiter),
+    do: GenServer.cast(player, {:craft, identity, request, reply_to})
+
   @doc "取消当前分选（0x7F action 7）：等 World 开始校验或读条中即打断，回 `:ok`；没有分选或已在提交回 `{:error, :already_released}`。"
   def cancel_sort(player, identity), do: GenServer.call(player, {:cancel_sort, identity})
 
@@ -162,10 +166,10 @@ defmodule SceneServer.Movement.Player do
     }
 
   # 读条动作种类 → World 的开始 / 结束消息（传送不经 World，不在表里）。
-  @channel_prepare %{beacon: :prepare_beacon, sort: :prepare_sort}
-  @channel_commit %{beacon: :commit_beacon, sort: :commit_sort}
+  @channel_prepare %{beacon: :prepare_beacon, sort: :prepare_sort, craft: :prepare_craft}
+  @channel_commit %{beacon: :commit_beacon, sort: :commit_sort, craft: :commit_craft}
   # 读条中走开即打断时回的原因。
-  @channel_moved %{beacon: :beacon_moved, sort: :cast_cancelled, teleport: :teleport_moved}
+  @channel_moved %{beacon: :beacon_moved, sort: :cast_cancelled, craft: :cast_cancelled, teleport: :teleport_moved}
 
   @doc """
   施放（0x82 action 1）的角色 owner 入口：异步排进与 `spell/4` 同一处理，调用方不等前摇。前摇与授权由本进程推进，
@@ -849,23 +853,28 @@ defmodule SceneServer.Movement.Player do
     end
   end
 
-  # 信标与分选的读条：同一动作槽、同一防重放序号；开始交 World 校验，结果回 `{:beacon_prepared | :sort_prepared, key, result}`。
+  # 信标、制作与分选共用动作槽，开始和结束均交 World 校验。
   def handle_cast(
         {kind, identity, request, from},
         %{identity: identity, ready: true, transfer: nil, failure: nil} = state
       )
-      when kind in [:beacon, :sort] and state.authority_ref != nil do
+      when kind in [:beacon, :craft, :sort] and state.authority_ref != nil do
     cond do
       state.body.status == :dead ->
         GenServer.reply(from, {:error, :dead})
         {:noreply, state}
 
-      state.action != nil or request.client_intent_seq <= state.action_seq ->
+      state.action != nil or (kind != :craft and request.client_intent_seq <= state.action_seq) ->
         GenServer.reply(from, {:error, :cast_too_soon})
         {:noreply, state}
 
       true ->
-        key = MmoContracts.Action.key(identity, request.client_intent_seq)
+        {key, seq} =
+          if kind == :craft do
+            {make_ref(), state.action_seq}
+          else
+            {MmoContracts.Action.key(identity, request.client_intent_seq), request.client_intent_seq}
+          end
 
         if kind == :beacon and
              SceneServer.Movement.FloatingIslandBridge.cross_world_beacon?(
@@ -892,7 +901,7 @@ defmodule SceneServer.Movement.Player do
           origin: nil
         }
 
-        next = %{state | action: action, action_seq: request.client_intent_seq}
+        next = %{state | action: action, action_seq: seq}
         {:noreply, publish_movement_scale(next, next.body)}
     end
   end
@@ -955,7 +964,7 @@ defmodule SceneServer.Movement.Player do
     end
   end
 
-  def handle_cast({kind, _, _, from}, state) when kind in [:beacon, :sort, :teleport] do
+  def handle_cast({kind, _, _, from}, state) when kind in [:beacon, :craft, :sort, :teleport] do
     GenServer.reply(from, {:error, :invalid_state})
     {:noreply, state}
   end
@@ -1258,7 +1267,7 @@ defmodule SceneServer.Movement.Player do
         {:release_cast, key},
         %{action: %{key: key, kind: kind, phase: :windup} = action} = state
       )
-      when kind in [:beacon, :sort] do
+      when kind in [:beacon, :craft, :sort] do
     if state.body.status == :dead or state.failure != nil or state.transfer != nil do
       {:noreply, cancel_cast(state, :cast_cancelled)}
     else
@@ -1307,23 +1316,30 @@ defmodule SceneServer.Movement.Player do
 
   def handle_info({:beacon_committed, _, _}, state), do: {:noreply, state}
 
-  # 徒手分选：World 校验开始 → 读条（起点同信标记下，移动即打断）→ World 重新校验并整笔提交，回执原样转给等待方。
+  # 分选与制作：World 校验开始 → 读条（起点同信标记下，移动即打断）→ World 重新校验并整笔提交，回执原样转给等待方。
   def handle_info(
-        {:sort_prepared, key, result},
-        %{action: %{key: key, kind: :sort, phase: :preparing} = action} = state
-      ) do
+        {tag, key, result},
+        %{action: %{key: key, kind: kind, phase: :preparing} = action} = state
+      )
+      when {tag, kind} in [{:sort_prepared, :sort}, {:craft_prepared, :craft}] do
     case result do
       {:ok, windup_s} ->
-        timer = Process.send_after(self(), {:release_cast, key}, ceil(windup_s * 1000))
+        {event, facts} =
+          if kind == :craft do
+            {:craft_channel, Map.take(action.request, [:request_id, :item_id])}
+          else
+            {:sort_channel, Map.take(action.request, [:client_intent_seq, :material])}
+          end
 
-        character_event(state, state, :sort_channel, %{
-          client_intent_seq: action.request.client_intent_seq,
-          material: action.request.material,
-          windup_s: windup_s
-        })
+        character_event(state, state, event, Map.put(facts, :windup_s, windup_s))
+        action = %{action | phase: :windup, origin: state.state.position}
 
-        {:noreply,
-         %{state | action: %{action | phase: :windup, timer: timer, origin: state.state.position}}}
+        if windup_s <= 0 do
+          handle_info({:release_cast, key}, %{state | action: action})
+        else
+          timer = Process.send_after(self(), {:release_cast, key}, ceil(windup_s * 1000))
+          {:noreply, %{state | action: %{action | timer: timer}}}
+        end
 
       {:error, reason} ->
         GenServer.reply(action.from, {:error, reason})
@@ -1331,17 +1347,20 @@ defmodule SceneServer.Movement.Player do
     end
   end
 
-  def handle_info({:sort_prepared, _, _}, state), do: {:noreply, state}
+  def handle_info({tag, _, _}, state) when tag in [:sort_prepared, :craft_prepared],
+    do: {:noreply, state}
 
   def handle_info(
-        {:sort_committed, key, result},
-        %{action: %{key: key, kind: :sort, phase: :committing} = action} = state
-      ) do
+        {tag, key, result},
+        %{action: %{key: key, kind: kind, phase: :committing} = action} = state
+      )
+      when {tag, kind} in [{:sort_committed, :sort}, {:craft_committed, :craft}] do
     GenServer.reply(action.from, result)
     {:noreply, clear_cast(state)}
   end
 
-  def handle_info({:sort_committed, _, _}, state), do: {:noreply, state}
+  def handle_info({tag, _, _}, state) when tag in [:sort_committed, :craft_committed],
+    do: {:noreply, state}
 
   def handle_info({:cast_failed, key}, %{action: %{key: key}} = state),
     do: {:noreply, clear_cast(state)}
@@ -2709,12 +2728,13 @@ defmodule SceneServer.Movement.Player do
 
   defp cancel_cast(state, reason) do
     character_event(state, state, :cast_cancelled, %{
-      client_intent_seq: state.action.request.client_intent_seq,
+      client_intent_seq: state.action.request[:client_intent_seq],
+      request_id: state.action.request[:request_id],
       reason: reason
     })
 
     case state.action do
-      %{kind: kind, from: from} when kind in [:beacon, :sort, :teleport] ->
+      %{kind: kind, from: from} when kind in [:beacon, :craft, :sort, :teleport] ->
         GenServer.reply(from, {:error, reason})
         clear_cast(state)
 
@@ -3608,6 +3628,13 @@ defmodule SceneServer.Movement.Player do
           cut_tick: state.simulation_tick,
           processed_input_seq: state.slots.processed_input_seq
         })
+
+        state =
+          case state.action do
+            %{kind: :craft, phase: phase} when phase in [:preparing, :windup] ->
+              cancel_cast(state, :cast_cancelled)
+            _ -> state
+          end
 
         %{state | transfer: :requested, boundary_miss_logged: false} |> publish()
 

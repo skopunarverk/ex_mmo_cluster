@@ -1210,15 +1210,15 @@ defmodule MmoContracts.Session.Codec do
 
   defp accept_m1(%Session.CreativeLicenseAction{} = a) do
     true =
-      a.action in 1..4 and a.mode in 0..1 and byte_size(a.target_id) in 1..128 and
-        byte_size(a.spell_name) <= 64
+      a.action in 1..6 and a.mode in 0..1 and byte_size(a.target_id) in 1..128 and
+        byte_size(a.spell_name) <= 64 and (a.action != 5 or a.mode != 0 or a.price == 0)
 
     :ok
   end
 
   defp accept_m1(%Session.CreativeLicenseResult{} = r) do
     true =
-      r.action in 1..4 and r.ok in 0..1 and r.mode in 0..1 and r.licensed in 0..1 and
+      r.action in 1..6 and r.ok in 0..1 and r.mode in 0..1 and r.licensed in 0..1 and
         byte_size(r.reason) in 1..128 and byte_size(r.target_id) <= 128 and
         (r.action == 4 or r.new_spell_id == 0) and
         if(r.ok == 1,

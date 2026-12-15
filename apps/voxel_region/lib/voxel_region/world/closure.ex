@@ -72,6 +72,10 @@ defmodule VoxelRegion.World.Closure do
       {:liquid_commit, 0},
       {:thermal_commit, 0},
       {:prospect, 3},
+      {:prepare_sort, 4},
+      {:commit_sort, 4},
+      {:prepare_craft, 4},
+      {:commit_craft, 4},
       {:craft_item, 3}
     ]
 
@@ -153,8 +157,6 @@ defmodule VoxelRegion.World.Closure do
       {:cancel_cast, 4},
       {:thermal_step, 2},
       {:DOWN, 5},
-      {:prepare_sort, 4},
-      {:commit_sort, 4},
       {:simulation_windows, 4},
       {:settle_trade, 4},
       {:cancel_trade_receipt, 2},
@@ -303,6 +305,12 @@ defmodule VoxelRegion.World.Closure do
     end
   end
 
+  defp seeds(state, {:prepare_craft, _, actor, req}), do: seeds(state, {:craft_item, actor, req})
+  defp seeds(state, {:commit_craft, _, actor, req}), do: seeds(state, {:craft_item, actor, req})
+
+  defp seeds(_, {:prepare_sort, _, _, req}), do: sort_seeds(req)
+  defp seeds(_, {:commit_sort, _, _, req}), do: sort_seeds(req)
+
   defp seeds(_state, {:craft_item, _actor, %{station_coord: {_, _, _} = coord}}),
     do: {[{0, region_of(coord)}], []}
 
@@ -412,6 +420,11 @@ defmodule VoxelRegion.World.Closure do
     do: {Pages.with_ancestors(VoxelRegion.World.Projectiles.result_keys(state, results)), []}
 
   defp seeds(_state, _message), do: :none
+
+  defp sort_seeds(%{sluice_coord: coord}),
+    do: exact(cells([coord | VoxelRegion.Thermal.neighbors(coord)]))
+
+  defp sort_seeds(_), do: :none
 
   defp exact({keys, ids}), do: {[], keys, ids}
 

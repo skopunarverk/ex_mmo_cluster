@@ -75,6 +75,8 @@ defmodule VoxelRegion.Access do
     publish_prefab: :character_intent,
     prepare_beacon: :character_intent,
     commit_beacon: :character_intent,
+    prepare_craft: :character_intent,
+    commit_craft: :character_intent,
     prepare_sort: :character_intent,
     commit_sort: :character_intent,
     craft_item: :character_intent,

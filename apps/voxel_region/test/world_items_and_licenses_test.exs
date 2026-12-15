@@ -50,6 +50,12 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
       @playable_catalog
       |> File.read!()
       |> Jason.decode!()
+      |> Map.update!("tools", fn rows ->
+        Enum.map(rows, fn
+          %{"action" => "ore.sort"} = row -> Map.put(row, "sluice_core_materials", [49])
+          row -> row
+        end)
+      end)
       |> Map.put("items", MmoContracts.Items.default_raw_items())
       |> Map.put_new("liquid", %{
         "step_seconds" => 0.5,
@@ -75,7 +81,7 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
       property_catalog_path: catalog,
       thermal_environment_path: env,
       prefab_catalog_path: Path.join(root, "author"),
-      production_materials: [11, 12, 15, 16, 19, 21, 24, 40, 41],
+      production_materials: [11, 12, 15, 16, 19, 21, 24, 40, 41, 49, 89],
       liquid_bounds: {{0, 0, 0}, {16, 16, 16}}
     ]
   end
@@ -117,6 +123,44 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
       clock_node: node(),
       refresh: fn _player, _id -> {:ok, base} end
     })
+  end
+
+  test "制作预检无扣料，提交重新检查库存", %{root: root, catalog: path, env: env} do
+    w = start_supervised!({World, world_opts(root, path, env)})
+    a = actor(1001)
+    r = %{item_id: 1, slots: [{"head", 11}]}
+
+    {:ok, %{inputs: inputs}} =
+      MmoContracts.Items.craft_requirements(VoxelRegion.Damage.load(path).items, 1, r.slots)
+
+    {:ok, _} = World.material_supply(w, 1001, "one", inputs)
+    send(w, {:prepare_craft, 1, a, r})
+    assert_receive {:craft_prepared, 1, {:ok, 2.0}}, 1500
+    assert World.item_balances(w, 1001) == []
+    send(w, {:commit_craft, 1, a, r})
+    assert_receive {:craft_committed, 1, {:ok, %{count: 1}}}, 1500
+    send(w, {:commit_craft, 2, a, r})
+    assert_receive {:craft_committed, 2, {:error, :insufficient_material}}, 1500
+  end
+
+  test "溜槽要求近距离有效核心，邻水加速，拆除后拒绝提交", %{root: root, catalog: path, env: env} do
+    w = start_supervised!({World, world_opts(root, path, env)})
+    :ok = TestSupport.activate_simulation(w, {{-2, -2, -2}, {12, 12, 12}})
+    a = actor(1001)
+    r = %{sluice_coord: {2, 2, 2}, tool_id: 24, material: 89}
+    {:ok, _} = World.material_supply(w, 1001, "ore", %{89 => @micro})
+    {:ok, _} = World.apply_edit(w, :operator, r.sluice_coord, 49)
+    send(w, {:prepare_sort, 1, a, r})
+    assert_receive {:sort_prepared, 1, {:ok, base}}, 1500
+    assert base == 3.0
+    {:ok, _} = World.apply_liquid_cells(w, [{{3, 2, 2}, :fill}], 21)
+    send(w, {:prepare_sort, 2, a, r})
+    assert_receive {:sort_prepared, 2, {:ok, 1.5}}, 1500
+    send(w, {:prepare_sort, 3, actor(1001, {10.0, 2.5, 2.5}), r})
+    assert_receive {:sort_prepared, 3, {:error, :invalid_station}}, 1500
+    {:ok, _} = World.apply_edit(w, :operator, r.sluice_coord, 11)
+    send(w, {:commit_sort, 2, a, r})
+    assert_receive {:sort_committed, 2, {:error, :invalid_station}}, 1500
   end
 
   test "恢复时剔除旧存档中缺库存、缺设计或不可装备的引用", %{catalog: path} do
@@ -270,6 +314,16 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
                slots: [{"head", 24}],
                station_coord: {4, 2, 2}
              })
+
+    # 锻台在制作期间拆除，提交必须重新裁决且不扣料。
+    forge = %{item_id: 4, slots: [{"blade", 24}], station_coord: {4, 2, 2}}
+    send(w, {:prepare_craft, :forge, a1, forge})
+    assert_receive {:craft_prepared, :forge, {:ok, 4.5}}, 1500
+    assert {:ok, _} = World.apply_edit(w, :operator, forge.station_coord, 11)
+    before = World.material_balances(w, 1001)
+    send(w, {:commit_craft, :forge, a1, forge})
+    assert_receive {:craft_committed, :forge, {:error, :invalid_station}}, 1500
+    assert World.material_balances(w, 1001) == before
 
     assert {:ok, _} = World.apply_edit(w, :operator, {3, 2, 4}, 11)
     assert {:ok, _} = World.equip_item(w, 1001, 1, [{"head", 11}])

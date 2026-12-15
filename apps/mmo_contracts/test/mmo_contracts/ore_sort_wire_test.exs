@@ -9,6 +9,23 @@ defmodule MmoContracts.OreSortWireTest do
   use ExUnit.Case, async: true
   alias MmoContracts.{Session, Voxel}
 
+  test "原点溜槽显式后缀与徒手分选可区分" do
+    base =
+      Base.decode16!(
+        "7F00000000000000170000000A00000000000000010600000000000000000000000000180059"
+      )
+
+    for tail <- [<<>>, <<1>>] do
+      bytes = base <> tail
+      assert {:ok, {:voxel_production_intent, r} = msg} = Voxel.Codec.decode(bytes)
+      assert r[:sluice_coord] == if(tail == <<>>, do: nil, else: {0, 0, 0})
+      assert {:ok, ^bytes} = Voxel.Codec.encode(msg)
+    end
+
+    for tail <- [<<0>>, <<2>>, <<1, 1>>],
+        do: assert({:error, _} = Voxel.Codec.decode(base <> tail))
+  end
+
   test "分选一份 0x7F action 6 冻结样本：贫铜矿 89、工具 24" do
     wire =
       Base.decode16!(
