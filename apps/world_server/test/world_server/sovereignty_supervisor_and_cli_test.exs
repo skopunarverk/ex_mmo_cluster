@@ -8,7 +8,7 @@ defmodule WorldServer.SovereigntySupervisorAndCliTest do
   """
   use ExUnit.Case, async: false
 
-  alias DataService.{Orgs, Repo}
+  alias DataService.{Economy, Orgs, Repo}
   alias DataService.Schema.Character
   alias MmoContracts.Voxel.{Codec, Payload}
   alias VoxelRegion.World
@@ -124,7 +124,7 @@ defmodule WorldServer.SovereigntySupervisorAndCliTest do
       guild_permissions: [:manage_sov_hub]
     }
 
-    {:ok, _hub} =
+    {:ok, hub} =
       SovereigntyHub.anchor_hub(
         ctx.hub_name,
         actor,
@@ -132,11 +132,17 @@ defmodule WorldServer.SovereigntySupervisorAndCliTest do
           world_id: "qinglan",
           zone_id: 50,
           anchor: {10, 4, 10},
-          initial_fuel: 100,
+          initial_fuel: 99,
           vulnerability_window: %{start_hour_utc: 20, duration_hours: 2}
         },
         now_utc: t0
       )
+
+    treasury = {:org, ctx.alliance.id}
+    assert {:ok, _} = Economy.grant("cli-seed-#{hub.id}", treasury, 1)
+    assert {:ok, _} = SovereigntyHub.refuel_hub(ctx.hub_name, actor, hub.id, 1, now_utc: t0)
+    assert Economy.balance(treasury) == 0
+    assert %{ok: true, total_balance: 0} = Economy.audit_zero_sum()
 
     # 推进 24 h 生效
     t_active = DateTime.add(t0, 24 * 3600, :second)

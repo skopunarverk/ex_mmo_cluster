@@ -71,6 +71,22 @@ defmodule WorldServer.Sovereignty do
     GenServer.call(server, {:inspect_zone, world_id, {x, z}})
   end
 
+  @doc "按受击者行政区、双方飞地位置与交战记录构造 Factions §5.4 战斗上下文。"
+  def combat_context(server, world, world_id, actor, target) do
+    source = cell(actor.position)
+    {tx, _, tz} = dest = cell(target.position)
+
+    %{
+      zone: inspect_zone(server, world_id, {tx, tz}),
+      attacker: %{kind: Map.get(actor, :controller, :player), nation_id: actor[:nation_id]},
+      victim: %{kind: Map.get(target, :kind, :player), nation_id: target[:nation_id]},
+      in_order_enclave?: VoxelRegion.World.enclave_truce?(world, source, dest),
+      active_guild_war?: WorldServer.GuildWars.active_war?(actor[:guild_id], target[:guild_id])
+    }
+  end
+
+  defp cell({x, y, z}), do: {floor(x), floor(y), floor(z)}
+
   @doc "查询指定世界宏格矩形 `{min_xz, max_xz}` 覆盖的去重行政分区列表。"
   @spec zones_for_rect(
           GenServer.server(),

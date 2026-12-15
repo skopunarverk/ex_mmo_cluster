@@ -32,7 +32,7 @@ defmodule WorldServer.Sovereignty.Wire do
     :evacuate_plot => :evacuate_plot
   }
 
-  @max_zone_cells_in_view 256
+  @max_zone_cells_in_view MmoContracts.Session.Codec.max_sovereignty_zones()
   @max_hubs_in_view 32
   @max_wars_in_view 32
   @max_plots_in_view 32
@@ -127,7 +127,6 @@ defmodule WorldServer.Sovereignty.Wire do
     zone_entries =
       cells_map
       |> filter_cells(center_zx, center_zz, radius_units)
-      |> Enum.take(@max_zone_cells_in_view)
       |> Enum.map(fn {{zx, zz}, zone_id} ->
         z =
           Map.get(zones_map, zone_id, %{
@@ -398,14 +397,15 @@ defmodule WorldServer.Sovereignty.Wire do
     |> Map.new()
   end
 
-  defp filter_cells(cells_map, _cx, _cz, radius) when radius <= 0 do
-    cells_map |> Enum.sort_by(fn {{zx, zz}, _} -> {zx, zz} end)
-  end
-
-  defp filter_cells(cells_map, cx, cz, radius) do
-    cells_map
-    |> Enum.filter(fn {{zx, zz}, _} -> abs(zx - cx) <= radius and abs(zz - cz) <= radius end)
-    |> Enum.sort_by(fn {{zx, zz}, _} -> {zx, zz} end)
+  defp filter_cells(cells, cx, cz, radius) do
+    for {{x, z}, _} = cell <- cells,
+        distance = max(abs(x - cx), abs(z - cz)),
+        radius <= 0 or distance <= radius do
+      {distance, cell}
+    end
+    |> Enum.sort()
+    |> Enum.take(@max_zone_cells_in_view)
+    |> Enum.map(&elem(&1, 1))
   end
 
   defp filter_actor_frozen(records, actor) do

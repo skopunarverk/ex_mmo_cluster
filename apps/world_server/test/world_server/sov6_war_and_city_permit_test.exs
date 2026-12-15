@@ -82,7 +82,7 @@ defmodule WorldServer.Sov6WarAndCityPermitTest do
 
     on_exit(fn -> File.rm_rf!(tmp_root) end)
 
-    {:ok, sov_pid} = Sovereignty.start_link(name: nil)
+    sov_pid = start_supervised!(Sovereignty)
 
     {:ok, _} =
       Sovereignty.define_zone(sov_pid, %{
@@ -199,16 +199,31 @@ defmodule WorldServer.Sov6WarAndCityPermitTest do
 
     # 4. 在边境落一座冒险者公会中立分会飞地：即使双方处于正式宣战期，飞地内依然强制停火！
     {:ok, _} = Orders.bootstrap_enclave(ctx.world_pid, ctx.adv_order.id, {{72, 4}, {76, 8}})
-    p_state = :sys.get_state(ctx.world_pid).protection
+    attacker = %{
+      cid: 301, controller: :player, position: {71.5, 1, 6},
+      nation_id: ctx.qinglan.id, guild_id: ctx.guild_a.id
+    }
+    victim = %{
+      id: 302, position: {77.0, 1, 6}, scope: {{0, 0, 0}, {96, 10, 32}},
+      nation_id: ctx.beiyuan.id, guild_id: ctx.guild_b.id
+    }
+    resolve = fn a, b -> Sovereignty.combat_context(ctx.sov_pid, ctx.world_pid, "qinglan", a, b) end
+
+    assert {:legal, :formal_war, _} = CombatLegality.evaluate(resolve.(attacker, victim))
+    permit = fn a, b -> SceneServer.Movement.CombatAccess.permitted?(ctx.world_pid, a, b, nil) end
+    assert permit.(attacker, victim)
+    refute permit.(attacker, %{victim | position: {74.5, 1, 6}})
+    city = %{victim | position: {31.9, 1, 6}}
+    refute permit.(attacker, city)
+    # Factions §5.4 以受害者所在行政区为准；只有中立飞地检查任一端。
+    assert permit.(%{attacker | position: city.position}, victim)
+    assert permit.(%{attacker | controller: :npc}, city)
 
     assert {:blocked, :order_enclave_truce} =
-             CombatLegality.evaluate(%{
-               zone: Sovereignty.inspect_zone(ctx.sov_pid, "qinglan", {74, 6}),
-               in_order_enclave?: Protection.enclave_truce?(p_state, {74, 1, 6}, {75, 1, 6}),
-               attacker: %{kind: :player, nation_id: ctx.qinglan.id, guild_id: ctx.guild_a.id},
-               victim: %{kind: :player, nation_id: ctx.beiyuan.id, guild_id: ctx.guild_b.id},
-               active_guild_war?: WorldServer.GuildWars.active_war?(ctx.guild_a.id, ctx.guild_b.id)
-             })
+             CombatLegality.evaluate(resolve.(attacker, %{victim | position: {74.5, 1, 6}}))
+
+    assert {:blocked, :order_enclave_truce} =
+             CombatLegality.evaluate(resolve.(%{attacker | position: {74.5, 1, 6}}, victim))
 
     # 5. 战争总部被毁：立即停战、解锁敌对立场，且 7 天内不能重宣
     t_end = DateTime.add(t_active, 3600, :second)

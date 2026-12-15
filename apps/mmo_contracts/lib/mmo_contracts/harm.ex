@@ -4,7 +4,7 @@ defmodule MmoContracts.Harm do
 
   工具与投射物在候选筛选、扫掠和目标 owner 提交时都调这里；魔法干预（驱散脉冲作用于他人结构与他人前摇，
   设计 TheWorldBook `docs/2026-11-19-glyph-composition-game-design.md` §14.0 Q7）由 World 在热提交点调这里。
-  物理作用本身不在此计算。当前语义是显式战斗范围；分区合法性（`Docs/Factions.md` §5.4）接入时只改这里。
+  物理作用本身不在此计算。显式战斗范围优先；有主权上下文时再按 `Docs/Factions.md` §5.4 裁决。
 
   ## 为什么在 mmo_contracts
 
@@ -31,4 +31,29 @@ defmodule MmoContracts.Harm do
       Enum.all?([source, target], fn p ->
         Enum.all?(0..2, &(elem(p, &1) >= elem(low, &1) and elem(p, &1) < elem(high, &1)))
       end)
+
+  @doc "先判显式范围，再判主权合法性；无上下文时沿用三参数语义。"
+  def permitted?(scope, source, target, ctx),
+    do: match?({:ok, %{damage_allowed?: true}}, evaluate_harm(scope, source, target, ctx))
+
+  @doc "返回可结算的裁决及其后果，或首个禁伤原因。犯罪可造成伤害，保留处罚信息。"
+  def evaluate_harm(scope, source, target, ctx) do
+    cond do
+      not permitted?(scope, source, target) ->
+        {:error, :outside_scope}
+
+      is_nil(ctx) or ctx == %{} ->
+        allowed(:in_scope, %{})
+
+      true ->
+        case MmoContracts.CombatLegality.evaluate(ctx) do
+          {:blocked, reason} -> {:error, reason}
+          {:legal, reason, effects} -> allowed(reason, effects)
+          {:crime, effects} -> allowed(:crime, effects)
+        end
+    end
+  end
+
+  defp allowed(reason, effects),
+    do: {:ok, %{damage_allowed?: true, reason: reason, effects: effects}}
 end

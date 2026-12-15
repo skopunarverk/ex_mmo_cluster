@@ -7,7 +7,7 @@ defmodule WorldServer.SovereigntyHubTest do
   """
   use ExUnit.Case, async: false
 
-  alias DataService.{Orgs, Repo}
+  alias DataService.{Economy, Orgs, Repo, SovereigntyHubs}
   alias DataService.Schema.{Character, Org, OrgMembership, OrgRole, OrgStanding}
   alias WorldServer.{Sovereignty, SovereigntyHub}
 
@@ -131,6 +131,28 @@ defmodule WorldServer.SovereigntyHubTest do
     :ok = SovereigntyHub.tick(hub_srv, ~U[2026-12-15 00:00:00Z])
     assert %{sovereign_id: a_id} = Sovereignty.inspect_zone(sov, "qinglan", {325, 5})
     assert a_id == alliance.id
+
+    treasury = {:org, alliance.id}
+    before = SovereigntyHubs.get_hub(hub10.id).fuel_units
+    opts = [fuel_unit_price: 3, idempotency_key: "refuel-#{hub10.id}"]
+    assert {:error, :insufficient_funds} =
+             SovereigntyHub.refuel_hub(hub_srv, leader, hub10.id, 2, opts)
+
+    assert SovereigntyHubs.get_hub(hub10.id).fuel_units == before
+    assert {:ok, _} = Economy.grant("seed-#{hub10.id}", treasury, 6)
+    sink = Economy.balance({:system, :sink})
+
+    assert {:error, :invalid_fuel_unit_price} =
+             SovereigntyHub.refuel_hub(hub_srv, leader, hub10.id, 2, fuel_unit_price: -1)
+
+    for _ <- 1..2 do
+      assert {:ok, saved} = SovereigntyHub.refuel_hub(hub_srv, leader, hub10.id, 2, opts)
+      assert saved.fuel_units == before + 2
+    end
+
+    assert Economy.balance(treasury) == 0
+    assert Economy.balance({:system, :sink}) == sink + 6
+    assert %{ok: true, total_balance: 0} = Economy.audit_zero_sum()
 
     # 4. 模拟停服冷重启并跨过 10 天（燃料耗尽 + 72h 断供宽限期满）→ 启动自推进自动吊销主权，零幽灵主权
     GenServer.stop(hub_srv)

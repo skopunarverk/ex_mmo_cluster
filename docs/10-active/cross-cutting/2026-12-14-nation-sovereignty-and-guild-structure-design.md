@@ -419,3 +419,10 @@ stateDiagram-v2
     - 服务端 WSL Linux：`mmo_contracts` **17/17**、`gate_server` **4/4**、`world_server` **8/8**（共计 **29/29 通过，零失败**）。
     - 客户端 Windows UE 5.8：`VoximEditor Win64 Development` 增量编译通过，`run_tests.py filter=Voxim.R8.Sovereignty.+Voxim.R8.Protection.` **7/7 通过**（日志 `Automation_20261214_183209_b0.log`）；真实 GPU Slate 渲染并逐项目视验收三张 1600×900 验收图：[`sov_command_hub_tab_acceptance.png`](../../../../Voxim/Captures/Sovereignty/sov_command_hub_tab_acceptance.png)、[`sov_command_war_tab_acceptance.png`](../../../../Voxim/Captures/Sovereignty/sov_command_war_tab_acceptance.png)、[`sov_command_vault_tab_acceptance.png`](../../../../Voxim/Captures/Sovereignty/sov_command_vault_tab_acceptance.png)。
   - **提交边界说明**：独立自包含切片（`WorldServer.Sovereignty.Wire` + 监督树守卫 + 进度文档，`VoximSovereigntyPanel.{h,cpp}`）已干净提交；与并行会话共享未提交 Hello 67/68 改动的文件（`codec.ex` / `dispatch.ex` / `MmoSessionCodec.{h,cpp}` 等）保留在工作树中已全绿通过，待与 Hello 68 统一收口合入，避免夹带并行会话未审代码。
+
+### 主权闭环 P0 服务端验证（2026-12-14）
+
+- 既有 CombatLegality 十关与 Protection.enclave_truce? 决定禁伤，ToolAction 筛选候选，Player 以提交位置裁决。按 [Factions §5.4](../../../../Voxim/Docs/Factions.md) 取受击者分区，停火看双方任一端，犯罪允许结算并返回后果。用真实 World、分区、宣战记录验证默认解析器，用受控 Player 回调验证伤害回执、拒绝原因及生命不变，不覆盖 UE 联调或犯罪后续处罚。
+- 据本仓 Ecto.Repo「Nested transactions」和 DataService.Economy.post/4 的重放契约，同一 Repo 事务中扣联盟国库入 sink 并落盘燃料，重放不叠加。用 PostgreSQL 独立联盟投放种子金，验证不足、重放、零和及 CLI 读回。
+- Hello 68 保持布局，分区上限 1024，按查询中心切比雪夫距离裁剪。WSL 各 app 运行 mix test --no-start，检查 Harm、主权编解码和 Wire、Hub、Supervisor/CLI、Scene 战斗测试输出。
+- WSL 实跑通过 55 项（契约 11、World 7、Scene 集成 2、工具与冲量 22、World 消息权限与闭包登记 13）。仅既有 tool_hit_test.exs 的 0.0 模式警告，未做 UE、跨节点或性能验收。

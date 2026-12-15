@@ -11,7 +11,7 @@ defmodule WorldServer.SovereigntyHub do
   use GenServer
   require Logger
 
-  alias DataService.Repo
+  alias DataService.{Economy, Repo}
   alias DataService.Schema.Org
   alias DataService.SovereigntyHubs, as: HubStore
   alias MmoContracts.OrgPermissions
@@ -46,7 +46,7 @@ defmodule WorldServer.SovereigntyHub do
   def anchor_hub(server \\ __MODULE__, actor, params, opts \\ []),
     do: GenServer.call(server, {:anchor_hub, actor, params, opts})
 
-  @doc "向主权核心补充维护燃料（断供预警态自动恢复 `:active`）。"
+  @doc "按正整数单价（默认 1）从联盟国库或指定账户付费补给；同一幂等键只补一次。"
   @spec refuel_hub(GenServer.server(), map(), pos_integer(), pos_integer(), keyword()) ::
           {:ok, map()} | {:error, term()}
   def refuel_hub(server \\ __MODULE__, actor, hub_id, amount, opts \\ []),
@@ -144,7 +144,7 @@ defmodule WorldServer.SovereigntyHub do
          :ok <-
            if(hub.alliance_id == actor.nation_id, do: :ok, else: {:error, :not_hub_alliance}),
          {:ok, updated} <- Contract.refuel(hub, amount, now_utc),
-         {:ok, saved} <- HubStore.update_hub(updated) do
+         {:ok, saved} <- pay_and_refuel(hub, updated, amount, opts) do
       if hub.state != saved.state, do: log_transition(saved, hub.state, saved.state)
       {:reply, {:ok, saved}, state}
     else
@@ -210,6 +210,39 @@ defmodule WorldServer.SovereigntyHub do
         apply_events(state, saved, events)
       end
     end)
+  end
+
+  defp pay_and_refuel(hub, updated, amount, opts) do
+    price = Keyword.get(opts, :fuel_unit_price, 1)
+    payer = Keyword.get(opts, :payer_account, {:org, hub.alliance_id})
+
+    cond do
+      not is_integer(price) or price <= 0 ->
+        {:error, :invalid_fuel_unit_price}
+
+      amount * price > 9_223_372_036_854_775_807 or updated.fuel_units > 2_147_483_647 ->
+        {:error, :invalid_fuel_amount}
+
+      true ->
+        cost = amount * price
+        key =
+          Keyword.get_lazy(opts, :idempotency_key, fn ->
+            "sov_hub:refuel:#{hub.id}:#{Ecto.UUID.generate()}"
+          end)
+
+        entries = [{payer, -cost}, {{:system, :sink}, cost}]
+        meta = %{hub_id: hub.id, amount: amount, unit_price: price}
+
+        # Hub 由本进程串行推进；账本与燃料写入共用一个数据库事务，重放只读当前值。
+        Repo.transact(fn ->
+          case Economy.post(key, "sov_hub_refuel", entries, meta) do
+            {:ok, %{replayed: false}} -> HubStore.update_hub(updated)
+            {:ok, %{replayed: true, kind: "sov_hub_refuel"}} -> {:ok, hub}
+            {:ok, _} -> {:error, :idempotency_conflict}
+            {:error, _} = error -> error
+          end
+        end)
+    end
   end
 
   defp apply_events(state, hub, events) do

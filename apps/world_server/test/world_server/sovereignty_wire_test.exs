@@ -119,6 +119,18 @@ defmodule WorldServer.SovereigntyWireTest do
     }
   end
 
+  test "视图从查询中心向外裁剪，保留最近的 1024 格", ctx do
+    {:ok, _} = Sovereignty.define_zone(ctx.sov_name, %{
+      world_id: "qinglan", zone_id: 70, name: "边境", sovereign_id: nil, security_tier: :null_sec
+    })
+
+    {:ok, _} = Sovereignty.assign_zone_rect(ctx.sov_name, "qinglan", 70, {{0, 0}, {1055, 1055}})
+    {:ok, view} = Wire.query_snapshot(701, "qinglan", hub_server: ctx.hub_name, zone_x: 32, zone_z: 32)
+    assert length(view.zones) == 1024
+    assert %{zx: 32, zz: 32} = hd(view.zones)
+    assert Enum.all?(view.zones, &(&1.zx >= 1 and &1.zz >= 1))
+  end
+
   test "query_snapshot 聚合 32m 分区/核心/宣战/冻结与寄存库，execute_action 校验权限并完整闭环", ctx do
     t0 = ~U[2026-12-14 00:00:00Z]
 
@@ -172,11 +184,16 @@ defmodule WorldServer.SovereigntyWireTest do
     assert {:error, :sov_hub_permission_required} =
              Wire.execute_action(702, :refuel_hub, %{target_id: hub.id, amount: 500}, wire_opts)
 
+    treasury = {:org, ctx.alliance_a.id}
+    assert {:ok, _} = Economy.grant("sov_wire:seed:alliance", treasury, 500)
+
     # 2. 执政官补给燃料成功
     assert {:ok, %{action: :refuel_hub, target_id: hub_id}} =
              Wire.execute_action(701, 1, %{target_id: hub.id, amount: 500}, wire_opts)
 
     assert hub_id == hub.id
+    assert Economy.balance(treasury) == 0
+    assert Economy.balance({:system, :sink}) == 500
 
     # 3. 执政官向敌对公会宣战 + 续费成功，账本严格零和
     assert {:ok, %{action: :declare_war, target_id: war_id}} =
