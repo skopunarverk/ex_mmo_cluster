@@ -156,7 +156,51 @@ defmodule GateServer.Session.Dispatch do
   # Hello 67：查询角色权威物品库存。
   def handle({:item_query, request}, %{status: :in_scene, cid: cid} = state) do
     {gate, _} = state.sink.ref
-    push_item_inventory(state, gate, state.identity, cid, request.request_id)
+    push_item_snapshot(state, gate, state.identity, cid, request.request_id)
+    {:ok, state}
+  end
+
+  def handle({:item_equip_action, request}, %{status: :in_scene, cid: cid} = state) do
+    {gate, _} = state.sink.ref
+    world = Map.get(state, :world_mod, VoxelRegion.World)
+
+    outcome =
+      case request.action do
+        1 ->
+          with {:ok, slots} <- MmoContracts.Items.decode_slots(request.slots_text) do
+            world.equip_item(state.world_ref, cid, request.item_id, slots)
+          end
+
+        2 ->
+          world.unequip_item(state.world_ref, cid)
+
+        3 ->
+          {:ok, world.equipped_item(state.world_ref, cid)}
+      end
+
+    {item, reason} =
+      case outcome do
+        {:ok, item} ->
+          {item, "ok"}
+
+        {:error, reason} ->
+          {world.equipped_item(state.world_ref, cid), format_gameplay_reason(reason)}
+      end
+
+    reply = send_equipment(gate, state.identity, request.request_id, item, reason)
+
+    emit(state, "gameplay.item_equip", %{
+      cid: cid,
+      request_id: request.request_id,
+      action: request.action,
+      requested_item_id: request.item_id,
+      item_id: reply.item_id,
+      slots_text: reply.slots_text,
+      power: reply.power,
+      ok: reply.ok,
+      reason: reply.reason
+    })
+
     {:ok, state}
   end
 
@@ -210,7 +254,8 @@ defmodule GateServer.Session.Dispatch do
     Sink.reliable(gate, state.identity, :control, reply)
 
     if reply.ok == 1 do
-      push_item_inventory(state, gate, state.identity, cid, request.request_id)
+      rows = world_mod.item_balances(state.world_ref, cid)
+      push_item_inventory(state, gate, state.identity, cid, request.request_id, rows)
 
       for balance <- world_mod.material_balances(state.world_ref, cid) do
         send_encoded(
@@ -1270,6 +1315,7 @@ defmodule GateServer.Session.Dispatch do
   end
 
   defp push_post_trade_balances(state, plan, request_id) do
+    kinds = MapSet.new(plan.transfers, &elem(&1.asset, 0))
     world_mod = Map.get(state, :world_mod, VoxelRegion.World)
 
     for %{identity: peer_identity, cid: peer_cid, gate: peer_gate} <- Map.get(plan, :peers, []),
@@ -1282,7 +1328,7 @@ defmodule GateServer.Session.Dispatch do
         revision: revision
       })
 
-      if plan.transfers != [] and Map.get(state, :world_ref) != nil do
+      if :material in kinds do
         peer_sink = Sink.quic(peer_gate, peer_identity)
 
         for balance_row <- world_mod.material_balances(state.world_ref, peer_cid) do
@@ -1291,18 +1337,48 @@ defmodule GateServer.Session.Dispatch do
             {:voxel_material_balance, Map.put(balance_row, :request_id, request_id)}
           )
         end
+      end
 
-        push_item_inventory(state, peer_gate, peer_identity, peer_cid, request_id)
+      if :item in kinds do
+        push_item_snapshot(state, peer_gate, peer_identity, peer_cid, request_id)
       end
     end
 
     :ok
   end
 
-  defp push_item_inventory(state, gate, identity, cid, request_id) do
-    world_mod = Map.get(state, :world_mod, VoxelRegion.World)
+  defp push_item_snapshot(state, gate, identity, cid, request_id) do
+    world = Map.get(state, :world_mod, VoxelRegion.World)
 
-    case world_mod.item_balances(state.world_ref, cid) do
+    case world.item_snapshot(state.world_ref, cid) do
+      {:error, _} = error ->
+        push_item_inventory(state, gate, identity, cid, request_id, error)
+
+      {rows, equipment} ->
+        push_item_inventory(state, gate, identity, cid, request_id, rows)
+        send_equipment(gate, identity, request_id, equipment, "ok")
+    end
+  end
+
+  defp send_equipment(gate, identity, request_id, item, reason) do
+    reply = %MmoContracts.Session.ItemEquipState{
+      identity: identity,
+      request_id: request_id,
+      ok: if(reason == "ok", do: 1, else: 0),
+      reason: reason,
+      item_id: if(item, do: item.item_id, else: 0),
+      slots_text: if(item, do: MmoContracts.Items.encode_slots(item.slots), else: ""),
+      name: if(item, do: item.name, else: ""),
+      holdable_id: (item && item.holdable_id) || "",
+      power: if(item, do: item.power, else: 0.0)
+    }
+
+    Sink.reliable(gate, identity, :control, reply)
+    reply
+  end
+
+  defp push_item_inventory(state, gate, identity, cid, request_id, result) do
+    case result do
       {:error, reason} ->
         emit(state, "gameplay.item_inventory_failed", %{cid: cid, request_id: request_id, reason: reason})
         Sink.reliable(gate, identity, :control, %MmoContracts.Session.ItemActionResult{

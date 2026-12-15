@@ -196,6 +196,8 @@ defmodule SceneServer.Trade do
 
       trade = %{
         id: tid,
+        # 本地编号只服务会话，持久结算键须跨 Scene 重建唯一。
+        uid: Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false),
         scene_id: state.scene_id,
         status: :invited,
         revision: 1,
@@ -365,18 +367,20 @@ defmodule SceneServer.Trade do
         true -> {nil, nil, 0}
       end
 
-    a_transfers =
-      Enum.map(trade.a.assets, fn %Session.TradeAsset{kind: 1, id: id, amount: amt} ->
-        %{from: a_cid, to: b_cid, asset: {:material, id, amt}}
-      end)
+    transfers =
+      for {from, to} <- [{trade.a, b_cid}, {trade.b, a_cid}],
+          {asset, slots} <- from.assets do
+        value =
+          case asset.kind do
+            1 -> {:material, asset.id, asset.amount}
+            2 -> {:item, asset.id, slots, asset.amount}
+          end
 
-    b_transfers =
-      Enum.map(trade.b.assets, fn %Session.TradeAsset{kind: 1, id: id, amount: amt} ->
-        %{from: b_cid, to: a_cid, asset: {:material, id, amt}}
-      end)
+        %{from: from.cid, to: to, asset: value}
+      end
 
     %{
-      settlement_id: "p2p:#{trade.scene_id}:#{trade.id}:#{trade.revision}",
+      settlement_id: "p2p:#{trade.scene_id}:#{trade.uid}:#{trade.revision}",
       kind: "p2p_trade",
       scene_id: trade.scene_id,
       trade_id: trade.id,
@@ -385,7 +389,7 @@ defmodule SceneServer.Trade do
       payee_cid: payee_cid,
       gross_currency: gross_currency,
       tax_bps: trade.tax_bps,
-      transfers: a_transfers ++ b_transfers,
+      transfers: transfers,
       peers: [
         %{identity: trade.a.identity, cid: a_cid},
         %{identity: trade.b.identity, cid: b_cid}
@@ -496,34 +500,41 @@ defmodule SceneServer.Trade do
     end
   end
 
+  defp validate_offer(_, assets) when is_list(assets) and length(assets) > @limits.max_assets,
+    do: {:error, :too_many_assets}
+
   defp validate_offer(currency, assets)
        when is_integer(currency) and currency >= 0 and is_list(assets) do
-    cond do
-      length(assets) > @limits.max_assets ->
-        {:error, :too_many_assets}
-
-      not Enum.all?(assets, fn
-        %Session.TradeAsset{kind: 1, id: id, amount: amt}
-        when is_integer(id) and id > 0 and is_integer(amt) and amt > 0 ->
-          true
-
-        _ ->
-          false
-      end) ->
-        {:error, :invalid_asset}
-
-      true ->
-        keys = Enum.map(assets, &{&1.kind, &1.id})
-
-        if length(Enum.uniq(keys)) != length(keys) do
-          {:error, :duplicate_asset}
-        else
-          {:ok, currency, Enum.sort_by(assets, &{&1.kind, &1.id})}
-        end
+    # 接纳时只解析一次槽位。报价广播使用规范文本，交割直接消费同一行的槽值。
+    Enum.reduce_while(assets, %{}, fn asset, acc ->
+      with true <- Session.TradeAsset.valid?(asset),
+           {:ok, slots, text} <- normalized_slots(asset),
+           key = {asset.kind, asset.id, text},
+           amount = asset.amount + previous_amount(acc[key]),
+           true <- Session.TradeAsset.valid_amount?(asset.kind, amount) do
+        merged = %{asset | slots_text: text, amount: amount}
+        {:cont, Map.put(acc, key, {merged, slots})}
+      else
+        _ -> {:halt, {:error, :invalid_trade_asset}}
+      end
+    end)
+    |> case do
+      {:error, _} = error -> error
+      rows -> {:ok, currency, rows |> Enum.sort() |> Enum.map(&elem(&1, 1))}
     end
   end
 
   defp validate_offer(_, _), do: {:error, :invalid_offer}
+
+  defp normalized_slots(%{kind: 1}), do: {:ok, [], ""}
+
+  defp normalized_slots(%{kind: 2, slots_text: text}) do
+    with {:ok, slots} <- MmoContracts.Items.decode_slots(text),
+      do: {:ok, slots, MmoContracts.Items.encode_slots(slots)}
+  end
+
+  defp previous_amount(nil), do: 0
+  defp previous_amount({asset, _slots}), do: asset.amount
 
   defp trade_deadline(%{status: :invited, created_ms: t}), do: t + @limits.invite_timeout_ms
 
@@ -583,9 +594,9 @@ defmodule SceneServer.Trade do
       peer_id: peer_side.cid,
       peer_name: peer_side.name,
       self_currency: self_side.currency,
-      self_assets: self_side.assets,
+      self_assets: Enum.map(self_side.assets, &elem(&1, 0)),
       peer_currency: peer_side.currency,
-      peer_assets: peer_side.assets,
+      peer_assets: Enum.map(peer_side.assets, &elem(&1, 0)),
       self_locked: if(self_side.locked, do: 1, else: 0),
       peer_locked: if(peer_side.locked, do: 1, else: 0),
       self_confirmed: if(self_side.confirmed, do: 1, else: 0),

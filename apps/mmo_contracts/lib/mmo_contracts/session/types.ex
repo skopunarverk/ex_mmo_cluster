@@ -252,9 +252,24 @@ defmodule MmoContracts.Session.WalletState do
 end
 
 defmodule MmoContracts.Session.TradeAsset do
-  @moduledoc "全局经济 Hello47：面对面交易单条资产报价；kind=1 为材料（id=material_id，amount=units），预留物品堆叠。"
+  @moduledoc "交易报价，材料沿用固定 13 字节，成品物件附加槽材料串。"
   @enforce_keys [:kind, :id, :amount]
-  defstruct @enforce_keys
+  defstruct [:kind, :id, :amount, slots_text: ""]
+
+  @doc "报价合并与线协议共用的数量域。"
+  def valid_amount?(1, n), do: n in 1..0xFFFFFFFFFFFFFFFF
+  def valid_amount?(2, n), do: n in 1..0xFFFFFFFF
+
+  @doc "单条资产的数值与槽字段域。"
+  def valid?(%__MODULE__{kind: 1, id: id, amount: n, slots_text: text}),
+    do: id in 1..0xFFFFFFFF and valid_amount?(1, n) and text in ["", nil]
+
+  def valid?(%__MODULE__{kind: 2, id: id, amount: n, slots_text: text}),
+    do:
+      id in 1..65535 and valid_amount?(2, n) and is_binary(text) and byte_size(text) <= 128 and
+        String.valid?(text)
+
+  def valid?(_), do: false
 end
 
 defmodule MmoContracts.Session.TradeAction do
@@ -705,6 +720,28 @@ end
 defmodule MmoContracts.Session.ItemStackEntry do
   @moduledoc "Hello 67 物品堆叠条目（含服务端权威派生显示名与威力）。"
   @enforce_keys [:item_id, :slots_text, :count, :name, :power]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.ItemEquipAction do
+  @moduledoc "装备、卸下或查询当前角色的装备。"
+  @enforce_keys [:identity, :request_id, :action, :item_id, :slots_text]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.ItemEquipState do
+  @moduledoc "装备操作结果与当前生效装备，空槽的物件编号为零。"
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :ok,
+    :reason,
+    :item_id,
+    :slots_text,
+    :name,
+    :holdable_id,
+    :power
+  ]
   defstruct @enforce_keys
 end
 

@@ -160,6 +160,10 @@ defmodule VoxelRegion.World.Closure do
       {:cancel_trade_receipt, 2},
       {:city_unit_receipts, 3},
       {:item_balances, 2},
+      {:item_snapshot, 2},
+      {:equip_item, 4},
+      {:unequip_item, 2},
+      {:equipped_item, 2},
       {:set_prefab_license, 5},
       {:grant_prefab_license, 3},
       {:prefab_license_status, 3}

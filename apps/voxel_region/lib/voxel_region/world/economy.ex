@@ -176,12 +176,20 @@ defmodule VoxelRegion.World.Economy do
           {s, b_delta, i_delta, p_delta}
       end)
 
+    # 同一堆叠可能在本笔交易中先转出又转入，只按最后一次余额变化清槽。
+    unequipped =
+      for {{cid, stack}, 0} <- items_delta,
+          Map.get(state.equipped_items, cid) == stack,
+          into: %{},
+          do: {cid, nil}
+
     seq = before.seq + 1
     receipt_delta = %{settlement_id => {:committed, seq}}
 
     next = %{
       state
       | seq: seq,
+        equipped_items: Items.merge_equipped_items(state.equipped_items, unequipped),
         trade_receipts: Map.put(state.trade_receipts, settlement_id, {:committed, seq}),
         phase_inventory: Map.merge(state.phase_inventory, phase_delta)
     }
@@ -196,6 +204,9 @@ defmodule VoxelRegion.World.Economy do
       }
       |> then(fn t ->
         if map_size(items_delta) > 0, do: Map.put(t, :item_balances, items_delta), else: t
+      end)
+      |> then(fn t ->
+        if map_size(unequipped) > 0, do: Map.put(t, :equipped_items, unequipped), else: t
       end)
       |> then(fn t ->
         if map_size(phase_delta) > 0, do: Map.put(t, :phase_inventory, phase_delta), else: t

@@ -243,5 +243,42 @@ WSL Linux，OTP 29.1.2，Elixir 1.20.5，MIX_ENV=test，MMO_DB_PORT=55432，未�
    - 新版实机截图已读图核验：
      - `.demo/observe/2026-12-15-batch2-live/01_craft_panel_polished.png`：已持有物件显示 `石头镐×1 · 铜探矿锤×1`，槽标题显示 `器头 · 持有 / 需求`，`制作 ×1` 与 `请选材：器头` 固定在右侧底栏一屏可见；
      - `.demo/observe/2026-12-15-batch2-live/02_hud_copper_forge_polished.png`：附近热锻台显示 `[F] 铜锻台 · 制作与锻造 · 已有配方达温`。
-2. **后续规模化 P1 留项**：`pages.ex` 中 `item_balances` 与 `prefab_licenses` 目前仍在 `@globals` 域（尚未迁至按角色/作品分页存储）；`craft_item` 的 `craft_s` 服务端读条动作键与法术抄本正式卖方上架协议按单列阶段推进。
+2. **后续规模化 P2 留项**：`pages.ex` 中 `item_balances`、`prefab_licenses`、`equipped_items` 目前仍在 `@globals` 域（尚未迁至按角色/作品分页存储）；`craft_item` 的 `craft_s` 服务端读条动作键、法术抄本正式卖方上架协议（`action=4`）与清岚生产资产发布按 P1 推进。
+
+## P0 制作物件 → 装备生效 → 面对面成品交易闭环（2026-12-15）
+
+### 设计与协议增量（兼容 Hello 68，不触碰 51–60 与 E4 契约）
+
+- **`TradeAsset` tagged union**：保留 `kind=1`（材料，`13 B` 逐字节不变，E4 契约 31/32 严格只认 `kind=1`）；新增 `kind=2`（制作物件，附加 `slots_text: utf8`），用于 P2P 面对面交易（20/21 帧）。
+- **新增正交控制帧 `61` `ItemEquipAction` 与 `62` `ItemEquipState`**：支持 `equip(1) / unequip(2) / query(3)`，跨端手算金样逐字节一致（61=`ff0001013d...626c6164653d3234`，62=`ff0001013e...4046800000000000`）。
+- **权威状态与系统正交**：
+  - `VoxelRegion.World` 唯一持有 `equipped_items`；`OverlayLog.rows/1` 持久化装备与清槽记录；`World.Economy.apply_transfers` 在成品转空至 0 时同事务原子写入 `equipped_items: %{cid => nil}`，杜绝后续获赠/重制时幽灵复装。
+  - `World.Tools` 采掘功率（含相变态 `phase_solid`）与 `World` 战斗 g5/g6 准入同次读取并冻结装备倍率，删除独立远程查询与竞态窗口。
+  - `SceneServer.Trade` 为每笔交易生成唯一 `uid` 结算键，支持纯物件、纯币与混合报价原子结算，结算后经单次 `World.item_snapshot/2` 合并刷新双端库存与装备状态。
+  - 客户端 `UVoxelInteractionComponent::ActiveHoldableId()` 统一驱动世界持物网格、发射点、动作姿态与工具取消；`UVoximCraftPanel` 仅对 `tool/weapon` 展示装备/卸下（`utility` 探矿锤仅显示探矿）；`UVoximTradePanel` 支持随身行囊「物件」与「材料」点击/拖拽上架及 `Voxel.Trade.Offer <currency> item:<id>:<count>[:slots]`。
+
+### 龙猫模式深度审查（`gpt-6.3-astra --effort xhigh`）与整改验收
+
+1. **服务端严格编译与测试（WSL Linux，OTP 29.1.2，Elixir 1.20.5，独立 PG 14）**：
+   - `mmo_contracts` / `voxel_region` / `scene_server` / `gate_server` 全部 `mix compile --warnings-as-errors` 零警告；
+   - 指定回归 **93/93 项通过**（`mmo_contracts` 16、`voxel_region` 53 [含真实 PG 切点+尾日志重启恢复装备与清槽、相变镐、同笔清槽反幽灵复装、积压分类]、`scene_server` 17 [含非零 `impulse_ns` 放大与重建结算键防撞]、`gate_server` 7）。
+2. **客户端构建与自动化测试（Windows UE 5.8，Rust 1.98.0）**：
+   - `python Docs/R5/tools/build.py` 成功；
+   - `python Docs/R5/tools/run_tests.py filter=Voxim.GameplayLoop+Voxim.M1.Codec+Voxim.Economy+Voxim.Interaction.Holdable parallel=0 tag=p0-fix out=Saved/Automation/p0-fix.txt` **53/53 项通过**（`rc=0`，零漏项）。
+3. **真实双端联机实跑与视觉验收（2026-12-15，隔离 WSL PG 28322 + HTTP 28300 + QUIC 28303 + 双 UE 5.8 客户端）**：
+   - 产物归档于 `.demo/observe/2026-12-15-p0-live/`（`summary.json`、`server.log`、`alice.log`、`bob.log` 及 3 张 1280×720 DWM 截图）；
+   - Alice 实机连服完成石镐、铜探矿锤、铜刃长剑制作与装备 → 与 Bob 面对面交易（Trade 1：铜刃长剑 ×1 ↔ 250 维尔，QUIC 实时原子结算，`a_bal=250, b_bal=250`，Alice 立即收到被动 `item_id: 0` 清槽）→ Bob 实机装备铜刃长剑后再通过 Trade 2 赠回 Alice（原子结算后 `a_eq_after_gift=nil`、`b_eq_after_gift=nil`，实证反幽灵复装；真实 PG `OverlayLog.Db.load/1` 实证 `pg_equip_txns=5`、`pg_clear_txns=2`）；
+   - 3 张 1280×720 实机截图均已读图确认非黑且信息准确：
+     - `.demo/observe/2026-12-15-p0-live/01_craft_panel_owned_items.png`：已持有物件展示 `石头镐×1 [装备]`、`铜探矿锤×1 [探矿]`、`铜刃长剑×1`；
+     - `.demo/observe/2026-12-15-p0-live/02_craft_panel_sword_equipped.png`：已装备状态 `已装备 铜刃长剑×1 · 威力 64.72` 与左上 HUD 提示 `已装备：铜刃长剑`；
+     - `.demo/observe/2026-12-15-p0-live/03_trade_panel_sword_for_vael.png`：面对面交易桌实景（Alice 提供 `[物件] 铜刃长剑 ×1`，Bob `已锁定` `250 维尔`，右侧行囊物件与材料余量同步，底部摘要 `确认后：给出 铜刃长剑 ×1 · 获得 250 维尔`）。
+4. **补齐覆盖实跑记录（2026-12-15，原未覆盖项全部落地验证）**：
+   - **制作提示本地化与 Slate 拖拽缺陷修复（客户端 `Voxim`）**：统一 `CraftItemName` 材料长名优先本地化，修复 `制作成功：Copper刃长剑 ×1` → `制作成功：铜刃长剑 ×1`；编写真实 WBP `UVoximTradePanel` 点击拆量 + `UVoximTradeDragDropOp` 双向拖拽测试时同步发现并修复了拖拽预览抢占原格父控件的真缺陷（改用独立同资产预览控件）。UE 5.8 重编成功，回归 **53/53 项通过**（`Saved/Automation/p0-cov.txt`）。
+   - **真实桌面鼠标拖拽与点击双端实连 QUIC 验收**：产物归档于 `.demo/observe/2026-12-15-p0-mouse-live/`（`mouse_summary.json`、`alice.log`、`bob.log` 及 3 张 1280×720 DWM 截图）。Alice 端**零** `Voxel.Trade.Offer/Lock/Confirm` CLI 命令，全程经真实 Win32 鼠标输入完成：**从右侧行囊拖入 `铜刃长剑` 至「我方提供」(`self_assets=1`) → 拖回行囊撤下(`self_assets=0`) → 左键点击行囊唤起分拆条 → 点击「放入我方提供」(`self_assets=1`) → 点击「锁定报价」(`state=3`) → 点击「确认成交」(`state=4`)**，经真实 QUIC 原子交割（`a_bal=250, b_bal=250, a_eq=nil`，铜刃长剑移交 Bob）。3 张实机截图均已读图核验：
+     - `.demo/observe/2026-12-15-p0-mouse-live/01_craft_toast_localized.png`：左上 HUD 与面板底栏均显示 `制作成功：铜刃长剑 ×1`；
+     - `.demo/observe/2026-12-15-p0-mouse-live/02_mouse_drag_in_sword.png`：鼠标真拖入 `[物件] 铜刃长剑 ×1` 至我方提供且右侧原格完好保留；
+     - `.demo/observe/2026-12-15-p0-mouse-live/03_mouse_click_picker.png`：拖回后点选行囊 `铜刃长剑` 唤起底部数量分拆条与「放入我方提供」按钮。
+   - **服务端高并发压测与强杀冷重启恢复（WSL 实服 + 真实 PG 14）**：产物归档于 `.demo/observe/2026-12-15-p0-stress/stress_summary.json`。40 角色 / 20 并发交易对 × 5 轮（**100 笔真实原子成品交易**，税率 1%）+ **10 笔并发幂等重放** + **794 次并发装备/卸下/快照混沌抢占**在 **1,287 ms** 内完成（**77.7 笔/秒**，p50 `154.41 ms`，p95 `282.79 ms`，max `309.04 ms`）；严格校验 **100/100 成交、10/10 幂等无重扣、维尔零误差守恒**（`400,000 = 399,800 + 200 sink`，`DataService.Economy.audit_zero_sum().ok == true`，`orphan_escrows = 0`，`pending_reservations = 0`）、**成品守恒**（20 剑 + 20 镐）、**零幽灵装备**，且 `Process.exit(world_pid, :kill)` 强杀 `VoxelRegion.World` 后经 Supervisor 从真实 PG 14 `OverlayLog`（336 条事务）冷重启恢复 40 角色库存与装备 **0 偏差**。
+   - **明确范围边界**：`voxim-8e` 修订第 4a 步全服强制“未持武禁止基础攻击”属交互线独立任务（与既有未持武 PvE/战斗测试套件直接耦合，按 `Voxim/Docs/Items.md §6` 留待对应阶段切换）。
+
 

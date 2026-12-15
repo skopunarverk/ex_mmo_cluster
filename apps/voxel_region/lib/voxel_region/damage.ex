@@ -348,12 +348,25 @@ defmodule VoxelRegion.Damage do
           (liquid != nil and id != 0 and not VoxelRegion.Phase.liquid?(id) and not VoxelRegion.Phase.enabled?(m) and
              not MmoContracts.VoxelMaterialCatalog.flora?(id) and is_integer(t) and t >= 0 and t <= capacity)
       end)
-    # 持物普攻法术的作者前摇（Voxim 交互设计"2026-11-20 修订"法杖；魔法 v2 切片 3 迁至 IR v2）：holdables 其余字段是
+    # 持物普攻法术的作者前摇（Voxim 交互设计"2026-11-20 修订"法杖；魔法 v2 切片 3 迁至 IR v2）：holdables 的战斗与技能工具用于装备匹配，其余字段是
     # 客户端动作表，服务端只取带 basic_windup_s（s，正数）的 basic_spell（小写十六进制 IR v2 字节，与目录 v5 预设及
     # NPC 法术同一表示）成对的表，在加载边界一次解码为规范字节；程序对魔法目录的合法性在施放时由 `World.Casting` 判定。
     # 不保留 v1 JSON 对象兼容分支（设计 §14.0 Q2）。没有 basic_windup_s 的普攻法术照常按成本模型前摇。
+    holdables = Map.get(data, "holdables", [])
+
+    holdable_tools =
+      Enum.reduce(holdables, %{}, fn row, acc ->
+        id = row["id"]
+
+        unless is_binary(id) and byte_size(id) in 1..64 and not Map.has_key?(acc, id),
+          do: raise(ArgumentError, "持物标识非法或重复 #{inspect(id)}")
+
+        ids = List.wrap(row["combat_tool_id"]) ++ List.wrap(row["skill_tool_ids"])
+        Map.put(acc, id, MapSet.new(ids))
+      end)
+
     basic_windups =
-      for %{"basic_spell" => hex, "basic_windup_s" => windup_s} <- Map.get(data, "holdables", []) do
+      for %{"basic_spell" => hex, "basic_windup_s" => windup_s} <- holdables do
         true = is_binary(hex) and is_number(windup_s) and windup_s > 0
         {Base.decode16!(hex, case: :lower), windup_s * 1.0}
       end
@@ -366,13 +379,14 @@ defmodule VoxelRegion.Damage do
           Map.get(data, "items", []),
           materials,
           tags,
-          MapSet.new(Map.get(data, "holdables", []), & &1["id"])
+          MapSet.new(Map.keys(holdable_tools))
         ),
       digest: :crypto.hash(:sha256, bytes),
       materials: materials,
       tools: tools,
       retired: retired,
       attachments: specification,
+      holdable_tools: holdable_tools,
       basic_windups: basic_windups
     }
   end

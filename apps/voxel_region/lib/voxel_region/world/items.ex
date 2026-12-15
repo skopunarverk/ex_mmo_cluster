@@ -24,6 +24,118 @@ defmodule VoxelRegion.World.Items do
     end)
   end
 
+  @doc "按角色合并装备引用，卸下以 nil 删除；在线提交和日志重放共用。"
+  def merge_equipped_items(items, delta) do
+    Enum.reduce(delta, items, fn
+      {cid, nil}, acc -> Map.delete(acc, cid)
+      {cid, stack}, acc -> Map.put(acc, cid, stack)
+    end)
+  end
+
+  @doc "旧存档可能只记录了余额归零，恢复完毕后一次移除悬空或已不可装备的引用。"
+  def restore_equipment(state) do
+    kept = Map.filter(state.equipped_items, fn {cid, _} -> equipped_stack(state, cid) != nil end)
+    %{state | equipped_items: kept}
+  end
+
+  @doc "只展示仍持有且目录允许的装备。"
+  def equipped_item(state, cid) do
+    case equipped_stack(state, cid) do
+      {design, slots} -> equipped(state.properties.items, design, slots)
+      nil -> nil
+    end
+  end
+
+  defp equipped_stack(state, cid) do
+    with {id, slots} = stack <- Map.get(state.equipped_items, cid),
+         true <- Map.get(state.item_balances, {cid, stack}, 0) > 0,
+         %{items: catalog} <- state.properties,
+         {:ok, design} <- Contract.design(catalog, id),
+         true <- equippable?(design) do
+      {design, slots}
+    else
+      _ -> nil
+    end
+  end
+
+  defp equipped(catalog, design, slots) do
+    %{
+      item_id: design.item_id,
+      slots: slots,
+      name: Contract.display_name(catalog, design, slots),
+      holdable_id: design.holdable_id,
+      category: design.category,
+      base_power: design.base_power,
+      power: Contract.derive_stats(catalog, design, slots).power
+    }
+  end
+
+  @doc "接纳装备时校验目录、槽位与库存，只持久化堆叠键。"
+  def equip_item(%{properties: nil} = state, _, _, _),
+    do: {:reply, {:error, :property_catalog_unavailable}, state}
+
+  def equip_item(state, cid, id, raw_slots) do
+    catalog = state.properties.items
+
+    with {:ok, design, slots} <- Contract.stack(catalog, id, raw_slots),
+         stack = {id, slots},
+         true <-
+           Map.get(state.item_balances, {cid, stack}, 0) > 0 || {:error, :insufficient_item},
+         true <- equippable?(design) || {:error, :item_not_equippable} do
+      item = equipped(catalog, design, slots)
+
+      if Map.get(state.equipped_items, cid) == stack,
+        do: {:reply, {:ok, item}, state},
+        else: persist_equipment(state, cid, stack, item)
+    else
+      {:error, _} = error -> {:reply, error, state}
+    end
+  end
+
+  defp equippable?(design), do: design.category in [:tool, :weapon]
+
+  @doc "卸下引用，未设置时不追加空事务。"
+  def unequip_item(state, cid) do
+    if Map.has_key?(state.equipped_items, cid),
+      do: persist_equipment(state, cid, nil, nil),
+      else: {:reply, {:ok, nil}, state}
+  end
+
+  defp persist_equipment(state, cid, stack, result) do
+    delta = %{cid => stack}
+    seq = state.seq + 1
+
+    next = %{
+      state
+      | seq: seq,
+        equipped_items: merge_equipped_items(state.equipped_items, delta)
+    }
+
+    txn = %{seq: seq, entries: [], coarse: [], equipped_items: delta}
+    commit(state, next, txn, {:character, cid}, result)
+  end
+
+  @doc "装备镐优先，未装备镐时沿用背包最强镐。"
+  def effective_mining_power(state, cid) do
+    case equipped_stack(state, cid) do
+      {%{category: :tool} = design, slots} ->
+        Contract.derive_stats(state.properties.items, design, slots).power
+
+      _ -> best_mining_power(state, cid)
+    end
+  end
+
+  @doc "同一持物的普攻和技能按装备派生威力与基准威力之比缩放。"
+  def combat_impact_scale(state, cid, tool_id) do
+    with {%{category: :weapon, holdable_id: id, base_power: base} = design, slots}
+         when not is_nil(id) and base > 0 <- equipped_stack(state, cid),
+         true <- MapSet.member?(state.properties.holdable_tools[id], tool_id) do
+      Contract.derive_stats(state.properties.items, design, slots).power / base
+    else
+      _ -> 1.0
+    end
+  end
+
   @doc "合并蓝图授权增量（供事务提交与日志重放共用）。"
   def merge_prefab_licenses(licenses, delta) do
     Enum.reduce(delta, licenses, fn
@@ -312,12 +424,16 @@ defmodule VoxelRegion.World.Items do
       trade_receipts: receipts
     }
 
+    commit(before, next, txn, principal, seq)
+  end
+
+  defp commit(before, next, txn, principal, result) do
     case Log.append_log(before, next, txn, principal) do
       :ok ->
         next = Log.remember_entry(next, txn)
         Observation.fanout(next, txn)
         Observation.fanout_canonical(next, txn, [], [], before)
-        {:reply, {:ok, seq}, next}
+        {:reply, {:ok, result}, next}
 
       {:error, reason} ->
         {:reply, {:error, reason}, before}

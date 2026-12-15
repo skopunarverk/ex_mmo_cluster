@@ -1,3 +1,17 @@
+defmodule VoxelRegion.OverlayLogEquipmentTest do
+  @moduledoc "只测试正式日志行编解码，不启动数据库。"
+  use ExUnit.Case, async: true
+  alias VoxelRegion.OverlayLog
+
+  test "公共元数据不掩盖装备增量与卸下墓碑" do
+    for value <- [{1, [{"head", 11}]}, nil] do
+      txn = %{seq: 7, entries: [], coarse: [], material_units_per_micro: 4096,
+              attachment_serial: 0, equipped_items: %{10 => value}}
+      assert [^txn] = txn |> OverlayLog.rows() |> OverlayLog.transactions()
+    end
+  end
+end
+
 defmodule VoxelRegion.OverlayLogPrefixTest do
   @moduledoc "只测试：真实Db/File检查点替换前缀，保留计算期间已追加的完整事务后缀。"
   use ExUnit.Case, async: false

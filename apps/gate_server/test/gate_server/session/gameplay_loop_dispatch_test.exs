@@ -66,7 +66,7 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
     reply
   end
 
-  setup do
+  setup context do
     root =
       Path.join(
         System.tmp_dir!(),
@@ -77,10 +77,13 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
     catalog = Path.join(root, "catalog.json")
     data = @playable_catalog |> File.read!() |> Jason.decode!()
 
-    File.write!(
-      catalog,
-      Jason.encode!(Map.put(data, "items", MmoContracts.Items.default_raw_items()))
-    )
+    # 交易只隔离热锻台前置，仍由正式制作扣料入库；热锻由 World 集成用例验证。
+    items =
+      for row <- MmoContracts.Items.default_raw_items() do
+        if context[:trade] && row["item_id"] == 4, do: Map.put(row, "station", nil), else: row
+      end
+
+    File.write!(catalog, Jason.encode!(Map.put(data, "items", items)))
 
     env = Path.join(root, "environment.json")
     File.cp!(@thermal_env, env)
@@ -102,8 +105,9 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
          ]}
       )
 
+    cid = if context[:trade], do: 71001, else: 1001
     {:ok, _} =
-      World.material_supply(w, 1001, "seed-gate", %{
+      World.material_supply(w, cid, "seed-gate", %{
         11 => 100 * @micro,
         19 => 100 * @micro,
         24 => 100 * @micro
@@ -131,7 +135,7 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
 
     state = %{
       status: :in_scene,
-      cid: 1001,
+      cid: cid,
       identity: id,
       sink: Sink.quic(self(), id),
       world_ref: w,
@@ -151,6 +155,7 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
       Dispatch.handle({:item_query, %Session.ItemQuery{identity: id, request_id: 1}}, state)
 
     assert_receive {:mmo_reliable, ^id, 1, %Session.ItemInventoryState{request_id: 1, items: []}}
+    assert_receive {:mmo_reliable, ^id, 1, %Session.ItemEquipState{request_id: 1, item_id: 0}}
 
     # 2. 无站台制作石镐 -> 回执 ok=1 并自动推最新物品库存
     {:ok, _} =
@@ -186,6 +191,11 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
                         %Session.ItemStackEntry{item_id: 1, slots_text: "head=11", count: 1}
                       ]
                     }}
+
+    assert %{ok: 1, item_id: 1, name: "Stone镐"} = equip(state, 1, 1, "head=11")
+    assert %{ok: 0, item_id: 1, reason: "invalid_item_slots"} = equip(state, 1, 4, "bad")
+    assert %{ok: 1, item_id: 1} = equip(state, 3, 0, "")
+    assert %{ok: 1, item_id: 0} = equip(state, 2, 0, "")
 
     # 3. 放置冷铜块锻台 (4, 2, 2)，锻造铜刃长剑被显式拒绝且带温度诊断文案
     {:ok, _} = World.apply_edit(w, :operator, {4, 2, 2}, 24)
@@ -232,6 +242,169 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
                       reason: "prospecting_tool_required",
                       found: 0
                     }}
+  end
+
+  defp equip(state, action, item, text) do
+    id = state.identity
+
+    request = %Session.ItemEquipAction{
+      identity: id,
+      request_id: 99,
+      action: action,
+      item_id: item,
+      slots_text: text
+    }
+
+    assert {:ok, _} = Dispatch.handle({:item_equip_action, request}, state)
+    assert_receive {:mmo_reliable, ^id, 1, %Session.ItemEquipState{request_id: 99} = reply}
+    assert {:ok, bytes} = Session.Codec.encode(reply)
+    assert {:ok, ^reply} = Session.Codec.decode(bytes)
+    reply
+  end
+
+  defmodule TradeScene do
+    # 只替代成员表和进程外壳，协商、冻结和结算回填均通过正式 Trade。
+    alias SceneServer.Trade
+
+    def trade_action(ref, identity, request) do
+      Agent.get_and_update(ref, fn {state, roster, gate} ->
+        {next, outcome, updates} =
+          Trade.handle(state, identity, request, roster, System.monotonic_time(:millisecond))
+
+        if request.action == 3 do
+          {^identity, update} = List.keyfind(updates, identity, 0)
+          send(gate, {:offer, identity, update})
+        end
+
+        result =
+          case outcome do
+            {:settle, plan} ->
+              {:settle, %{plan | peers: Enum.map(plan.peers, &Map.put(&1, :gate, gate))}}
+
+            other ->
+              other
+          end
+
+        {result, {next, roster, gate}}
+      end)
+    end
+
+    def finish_trade_settlement(ref, tid, rev, result) do
+      Agent.update(ref, fn {state, roster, gate} ->
+        {next, _} = Trade.finish_settlement(state, tid, rev, result)
+        {next, roster, gate}
+      end)
+    end
+  end
+
+  @tag :trade
+  test "真实 Trade、Economy、PG 与 World 完成铜剑换维尔及赠回，双方收到权威库存和装备", %{state: a} do
+    id = %{a.identity | session_epoch: 2}
+    b = %{a | identity: id, cid: 71002, sink: Sink.quic(self(), id)}
+
+    roster =
+      Map.new([a, b], fn peer ->
+        {peer.identity,
+         %{
+           id: peer.cid,
+           name: "玩家",
+           kind: 0,
+           available: true,
+           position: {peer.cid - 71001.0, 0.0, 0.0}
+         }}
+      end)
+
+    owner = self()
+
+    scene =
+      start_supervised!(
+        {Agent, fn -> {SceneServer.Trade.new(scene_id: 71001), roster, owner} end}
+      )
+
+    [a, b] = Enum.map([a, b], &Map.merge(&1, %{scene: TradeScene, scene_ref: scene}))
+    {:ok, _} = DataService.Economy.grant("p0:sword:buyer", {:character, b.cid}, 300)
+    assert DataService.Economy.wallet_state(a.cid).balance == 0
+    {:ok, actor} = a.actor_context_reader.(a)
+
+    assert {:ok, _} =
+             World.craft_item(a.world_ref, actor, %{item_id: 4, slots: [{"blade", 24}]})
+
+    for {seller, buyer, price} <- [{a, b, 200}, {b, a, 0}] do
+      assert %{ok: 1, holdable_id: "sword"} = equip(seller, 1, 4, "blade=24")
+      %{trade_id: tid} = trade(seller, 1, %{target_id: buyer.cid})
+      trade(buyer, 2, %{trade_id: tid})
+      sword = %Session.TradeAsset{kind: 2, id: 4, slots_text: "blade=24", amount: 1}
+      trade(seller, 3, %{trade_id: tid, assets: [sword]})
+      trade(buyer, 3, %{trade_id: tid, currency: price})
+      seller_id = seller.identity
+      buyer_id = buyer.identity
+
+      assert_receive {:offer, ^seller_id,
+                      %Session.TradeUpdate{trade_id: ^tid, self_assets: [^sword]}}
+
+      assert_receive {:offer, ^buyer_id,
+                      %Session.TradeUpdate{
+                        trade_id: ^tid,
+                        peer_assets: [^sword],
+                        revision: revision
+                      }}
+
+      attrs = %{trade_id: tid, revision: revision}
+      trade(seller, 4, attrs)
+      trade(buyer, 4, attrs)
+      trade(seller, 5, attrs)
+      assert %{status: 2, world_seq: seq} = trade(buyer, 5, attrs)
+      assert seq > 0
+      refute_received {:mmo_voxel_bytes, _, <<0x81, _::binary>>}
+
+      for {peer, expected} <- [{seller, []}, {buyer, [{4, "blade=24", 1}]}] do
+        identity = peer.identity
+
+        assert_receive {:mmo_reliable, ^identity, 1,
+                        %Session.ItemInventoryState{request_id: 75, items: rows}}
+
+        assert Enum.map(rows, &{&1.item_id, &1.slots_text, &1.count}) == expected
+        assert_receive {:mmo_reliable, ^identity, 1,
+                        %Session.ItemEquipState{request_id: 75, item_id: 0, ok: 1}}
+      end
+
+      assert DataService.Economy.wallet_state(a.cid).balance == 200
+      assert DataService.Economy.wallet_state(b.cid).balance == 100
+    end
+
+    assert {:ok, %{count: 2}} =
+             World.craft_item(a.world_ref, actor, %{item_id: 4, slots: [{"blade", 24}]})
+    assert %{ok: 1, item_id: 0} = equip(a, 3, 0, "")
+    assert %{ok: 1, item_id: 4} = equip(a, 1, 4, "blade=24")
+  end
+
+  defp trade(peer, action, attrs) do
+    id = peer.identity
+
+    request =
+      struct!(
+        Session.TradeAction,
+        Map.merge(
+          %{
+            identity: id,
+            request_id: 70 + action,
+            trade_id: 0,
+            action: action,
+            target_id: 0,
+            revision: 0,
+            currency: 0,
+            assets: []
+          },
+          attrs
+        )
+      )
+
+    assert {:ok, bytes} = Session.Codec.encode(request)
+    assert {:ok, decoded} = Session.Codec.decode(bytes)
+    assert {:ok, _} = Dispatch.handle({:trade_action, decoded}, peer)
+    assert_receive {:mmo_reliable, ^id, 1, %Session.TradeResult{} = reply}
+    assert reply.status in [0, 2], inspect(reply)
+    reply
   end
 
   test "真实摘要经 49/50 设价、查询、拒绝旧报价、幂等购买和刷新钱包", %{world: w, state: state, id: id} do

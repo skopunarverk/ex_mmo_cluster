@@ -1041,6 +1041,27 @@ defmodule GateServer.Session.QuicConnection do
     end
   end
 
+  defp control(%{identity: identity} = state, %Session.ItemEquipAction{} = request)
+       when identity != nil do
+    case gameplay_rejection(state, request) do
+      nil ->
+        enqueue_edit(state, {:item_equip_action, request})
+
+      reason ->
+        send_message(state, 1, %Session.ItemEquipState{
+          identity: identity,
+          request_id: request.request_id,
+          ok: 0,
+          reason: reason,
+          item_id: 0,
+          slots_text: "",
+          name: "",
+          holdable_id: "",
+          power: 0.0
+        })
+    end
+  end
+
   defp control(%{identity: identity} = state, %Session.ItemCraftAction{} = request)
        when identity != nil do
     if reason = gameplay_rejection(state, request) do

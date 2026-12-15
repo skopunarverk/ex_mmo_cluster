@@ -52,7 +52,9 @@ defmodule SceneServer.Movement.ToolAction do
               )
 
       case World.tool_intent(world, Map.put(actor, :area_targets, targets), request) do
-        {:area, seq, targets} ->
+        {:area, seq, targets, scale} ->
+          impact = scaled_impact(impact, scale)
+
           {receipts, errors} =
             Enum.reduce(targets, {[], []}, fn {target, part}, {receipts, errors} ->
               result =
@@ -111,7 +113,7 @@ defmodule SceneServer.Movement.ToolAction do
          true <- target.id == target_id,
          true <- Harm.permitted?(target.scope, actor.position, target.position),
          true <- request.action == 0 or target.life_generation == request.incarnation,
-         :ok <- World.body_tool(world, actor, request, distance) do
+         {:ok, scale} <- World.body_tool(world, actor, request, distance) do
       if request.action == 0 do
         {:body,
          %{
@@ -131,7 +133,7 @@ defmodule SceneServer.Movement.ToolAction do
           target: target,
           part: part,
           request_id: request.request_id,
-          impact: impact
+          impact: scaled_impact(impact, scale)
         }
 
         case Player.receive_effect(target.player, hit) do
@@ -146,6 +148,11 @@ defmodule SceneServer.Movement.ToolAction do
       {:error, _} = error -> error
     end
   end
+
+  defp scaled_impact(impact, 1.0), do: impact
+
+  defp scaled_impact(impact, scale),
+    do: %{impact | energy_j: impact.energy_j * scale, impulse_ns: impact.impulse_ns * scale}
 
   # 动量切片 1c（D4）：运行时只接纳新物理口径 {energy_j, impulse_ns, contact_kind}；
   # 旧目录手写表格式显式拒绝，不保留第二套机械伤路径。

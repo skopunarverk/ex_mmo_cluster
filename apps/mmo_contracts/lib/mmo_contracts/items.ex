@@ -404,7 +404,7 @@ defmodule MmoContracts.Items do
       case String.split(part, "=", parts: 2) do
         [slot, mat_str] when byte_size(slot) > 0 and byte_size(mat_str) > 0 ->
           case Integer.parse(mat_str) do
-            {mat_id, ""} when mat_id > 0 -> {:cont, {:ok, [{slot, mat_id} | acc]}}
+            {mat_id, ""} when mat_id in 1..65535 -> {:cont, {:ok, [{slot, mat_id} | acc]}}
             _ -> {:halt, {:error, :invalid_item_slots}}
           end
 

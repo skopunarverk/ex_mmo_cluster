@@ -52,8 +52,8 @@ defmodule MmoContracts.Session.Codec do
     preset_id: :utf8
   ]
 
-  @trade_asset {:struct, Session.TradeAsset, [kind: :u8, id: :u32, amount: :u64]}
-  @max_trade_assets 16
+  @material_asset {:struct, Session.TradeAsset, [kind: :u8, id: :u32, amount: :u64]}
+  @trade_count {:bounded_count, :u16, 16}
   @market_order_entry {:struct, Session.MarketOrderEntry,
                        [
                          order_id: :u64,
@@ -84,8 +84,8 @@ defmodule MmoContracts.Session.Codec do
                      assignee_cid: :u64,
                      offer_currency: :u64,
                      ask_currency: :u64,
-                     offer_assets: {:array, :u16, @trade_asset},
-                     ask_assets: {:array, :u16, @trade_asset},
+                     offer_assets: {:array, @trade_count, @material_asset},
+                     ask_assets: {:array, @trade_count, @material_asset},
                      expires_at_ms: :u64
                    ]}
   @max_contract_entries 32
@@ -302,7 +302,7 @@ defmodule MmoContracts.Session.Codec do
          target_id: :u64,
          revision: :u64,
          currency: :u64,
-         assets: {:array, :u16, @trade_asset}
+         assets: {:array, @trade_count, :trade_asset}
        ]},
     21 =>
       {Session.TradeUpdate,
@@ -314,9 +314,9 @@ defmodule MmoContracts.Session.Codec do
          peer_id: :u64,
          peer_name: :utf8,
          self_currency: :u64,
-         self_assets: {:array, :u16, @trade_asset},
+         self_assets: {:array, @trade_count, :trade_asset},
          peer_currency: :u64,
-         peer_assets: {:array, :u16, @trade_asset},
+         peer_assets: {:array, @trade_count, :trade_asset},
          self_locked: :bool,
          peer_locked: :bool,
          self_confirmed: :bool,
@@ -452,8 +452,8 @@ defmodule MmoContracts.Session.Codec do
          assignee_cid: :u64,
          offer_currency: :u64,
          ask_currency: :u64,
-         offer_assets: {:array, :u16, @trade_asset},
-         ask_assets: {:array, :u16, @trade_asset},
+         offer_assets: {:array, @trade_count, @material_asset},
+         ask_assets: {:array, @trade_count, @material_asset},
          ttl_hours: :u32
        ]},
     33 =>
@@ -658,6 +658,22 @@ defmodule MmoContracts.Session.Codec do
          price: :u64,
          licensed: :u8,
          new_spell_id: :u64
+       ]},
+    61 =>
+      {Session.ItemEquipAction,
+       [identity: :identity, request_id: :u64, action: :u8, item_id: :u16, slots_text: :utf8]},
+    62 =>
+      {Session.ItemEquipState,
+       [
+         identity: :identity,
+         request_id: :u64,
+         ok: :u8,
+         reason: :utf8,
+         item_id: :u16,
+         slots_text: :utf8,
+         name: :utf8,
+         holdable_id: :utf8,
+         power: :f64
        ]}
   }
 
@@ -714,6 +730,28 @@ defmodule MmoContracts.Session.Codec do
 
   @doc "协议值编码为现行帧 iodata。"
   @spec encode(struct() | tuple()) :: {:ok, iodata()} | {:error, term()}
+  def encode(%{__struct__: module} = message)
+      when module in [
+             Session.ItemEquipAction,
+             Session.ItemEquipState,
+             Session.TradeAction,
+             Session.TradeUpdate
+           ] do
+    if module in [Session.ItemEquipAction, Session.ItemEquipState] do
+      true = String.valid?(message.slots_text)
+
+      if module == Session.ItemEquipState do
+        true = Enum.all?([message.reason, message.name, message.holdable_id], &String.valid?/1)
+      end
+
+      accept_m1(message)
+    end
+
+    MmoContracts.Session.Wire.encode(1, @m1_messages, message)
+  rescue
+    _ in [MatchError, FunctionClauseError, ArgumentError] -> {:error, :invalid_m1_message}
+  end
+
   def encode(%{__struct__: _} = message),
     do: MmoContracts.Session.Wire.encode(1, @m1_messages, message)
 
@@ -1005,8 +1043,8 @@ defmodule MmoContracts.Session.Codec do
       byte_size(hub_id) > 0 and byte_size(hub_id) <= 64 and
         action in 1..3 and ttl_hours <= 168
 
-    valid_trade_assets!(offer_assets)
-    valid_trade_assets!(ask_assets)
+    valid_contract_assets!(offer_assets)
+    valid_contract_assets!(ask_assets)
     :ok
   end
 
@@ -1100,6 +1138,31 @@ defmodule MmoContracts.Session.Codec do
     :ok
   end
 
+  defp accept_m1(%Session.ItemEquipAction{} = a) do
+    true = byte_size(a.slots_text) <= 128
+
+    true =
+      (a.action == 1 and a.item_id in 1..65535) or
+        (a.action in [2, 3] and a.item_id == 0 and a.slots_text == "")
+
+    :ok
+  end
+
+  defp accept_m1(%Session.ItemEquipState{} = r) do
+    true = r.ok in 0..1 and r.ok == 1 == (r.reason == "ok") and byte_size(r.reason) in 1..128
+    true = is_float(r.power) and r.power >= 0.0
+
+    true =
+      if r.item_id == 0 do
+        r.slots_text == "" and r.name == "" and r.holdable_id == "" and r.power == 0.0
+      else
+        r.item_id in 1..65535 and byte_size(r.slots_text) <= 128 and
+          byte_size(r.name) in 1..64 and byte_size(r.holdable_id) <= 64
+      end
+
+    :ok
+  end
+
   defp accept_m1(%Session.ItemInventoryState{items: items}) do
     true = length(items) <= 256
 
@@ -1177,8 +1240,8 @@ defmodule MmoContracts.Session.Codec do
          ask_assets: ask_assets
        }) do
     true = id > 0 and status in 1..4 and issuer > 0 and byte_size(name) <= 64
-    valid_trade_assets!(offer_assets)
-    valid_trade_assets!(ask_assets)
+    valid_contract_assets!(offer_assets)
+    valid_contract_assets!(ask_assets)
     :ok
   end
 
@@ -1303,9 +1366,13 @@ defmodule MmoContracts.Session.Codec do
       end)
   end
 
-  defp valid_trade_assets!(assets) do
-    true = length(assets) <= @max_trade_assets
+  defp asset_key(asset), do: {asset.kind, asset.id, asset.slots_text}
 
+  defp valid_trade_assets!(assets) do
+    MmoContracts.Session.Wire.ordered!(Enum.map(assets, &asset_key/1))
+  end
+
+  defp valid_contract_assets!(assets) do
     true =
       Enum.all?(assets, fn %Session.TradeAsset{kind: kind, id: id, amount: amount} ->
         kind == 1 and id > 0 and amount > 0

@@ -525,6 +525,22 @@ defmodule VoxelRegion.World do
   def item_balances(server \\ @name, cid),
     do: VoxelRegion.World.PageLoad.call(server, {:item_balances, cid})
 
+  @doc "同一世界序号下读取库存与装备，供查询及交易后双帧刷新。"
+  def item_snapshot(server, cid),
+    do: VoxelRegion.World.PageLoad.call(server, {:item_snapshot, cid})
+
+  @doc "装备已持有的物件堆叠，不扣库存。"
+  def equip_item(server, cid, item_id, slots),
+    do: VoxelRegion.World.PageLoad.call(server, {:equip_item, cid, item_id, slots})
+
+  @doc "卸下当前物件，空槽幂等。"
+  def unequip_item(server, cid),
+    do: VoxelRegion.World.PageLoad.call(server, {:unequip_item, cid})
+
+  @doc "读取当前生效装备，失去最后一件后返回 nil。"
+  def equipped_item(server, cid),
+    do: VoxelRegion.World.PageLoad.call(server, {:equipped_item, cid})
+
   @doc "全局系统功能（玩法闭环 P2）：制作物品（校验槽选材、热锻台确认温度与材料余额，原子扣料加件）。"
   def craft_item(server \\ @name, actor, request),
     do: VoxelRegion.World.PageLoad.call(server, {:craft_item, actor, request}, 300_000)
@@ -799,7 +815,7 @@ defmodule VoxelRegion.World do
   def structure_contact_load(server, cid, ref, loads) when is_map(loads),
     do: send(server, {:structure_contact_load, cid, ref, loads})
 
-  @doc "人物工具作用的世界授权：当前 canonical 遮挡和既有工具频率；身体提交由目标 owner 完成。"
+  @doc "人物工具作用的世界授权：复核遮挡与频率，同次返回装备倍率，探测返回中性倍率。"
   def body_tool(server, actor, request, distance) do
     prepare(server, Tools.tool_regions(actor, distance), fn ->
       VoxelRegion.World.PageLoad.call(server, {:body_tool, actor, request, distance}, 300_000)
@@ -1363,6 +1379,7 @@ defmodule VoxelRegion.World do
           material_supplies: %{},
           # 物品堆叠余额（{cid, {item_id, normalized_slots}} => count）；随日志/页表 globals 持久化（玩法闭环 P2）。
           item_balances: %{},
+          equipped_items: %{},
           # 蓝图商业授权表（prefab_id => %{owner, mode, price, holders}）；随日志/页表 globals 持久化（玩法闭环 P3）。
           prefab_licenses: %{},
           # 跨 World 交易结算的幂等收据（settlement_id => {:committed, seq} | :cancelled）；随日志/页表 globals 持久化。
@@ -1455,7 +1472,7 @@ defmodule VoxelRegion.World do
           log: {log, log.open(world_dir, cv)}
         }
 
-        {:ok, restore_pages(state)}
+        {:ok, state |> restore_pages() |> Items.restore_equipment()}
 
       {:error, :no_world} ->
         {:stop, {:no_world, Keyword.fetch!(opts, :root)}}
@@ -1559,10 +1576,12 @@ defmodule VoxelRegion.World do
     :replace_prefab,
     :spell_intent,
     :material_supply,
+    :settle_trade,
     :craft_item,
+    :equip_item,
+    :unequip_item,
     :set_prefab_license,
     :grant_prefab_license,
-    :settle_trade,
     :cancel_trade_receipt,
     :liquid_fill,
     :apply_liquid_cells,
@@ -2328,11 +2347,12 @@ defmodule VoxelRegion.World do
                )
            ) do
       if session == nil do
-        {:reply, :ok, state}
+        {:reply, {:ok, 1.0}, state}
       else
         unless Map.has_key?(state.tool_sessions, actor.player), do: Process.monitor(actor.player)
+        scale = Items.combat_impact_scale(state, actor.cid, request.tool_id)
 
-        {:reply, :ok,
+        {:reply, {:ok, scale},
          VoxelRegion.World.Tools.put_tool_session(state, actor.player, request.tool_id, session)}
       end
     else
@@ -2384,6 +2404,19 @@ defmodule VoxelRegion.World do
 
   defp call({:cancel_trade_receipt, settlement_id}, _, state),
     do: Economy.cancel_trade_receipt(state, settlement_id)
+
+  defp call({:equip_item, cid, id, slots}, _, state), do: Items.equip_item(state, cid, id, slots)
+  defp call({:unequip_item, cid}, _, state), do: Items.unequip_item(state, cid)
+  defp call({:equipped_item, cid}, _, state), do: {:reply, Items.equipped_item(state, cid), state}
+
+  defp call({:item_snapshot, cid}, _, state) do
+    snapshot =
+      with rows when is_list(rows) <- Items.list_for_character(state, cid) do
+        {rows, Items.equipped_item(state, cid)}
+      end
+
+    {:reply, snapshot, state}
+  end
 
   defp call({:item_balances, cid}, _, state),
     do: {:reply, Items.list_for_character(state, cid), state}
@@ -4075,7 +4108,8 @@ defmodule VoxelRegion.World do
   defp physical_input?(message) when is_tuple(message) do
     tag = elem(message, 0)
 
-    tag in ((@commit_calls -- [:material_supply, :set_prefab_license, :grant_prefab_license]) ++
+    tag in ((@commit_calls --
+               [:material_supply, :equip_item, :unequip_item, :set_prefab_license, :grant_prefab_license]) ++
               [
                 :prepare,
                 :adopt_liquid,

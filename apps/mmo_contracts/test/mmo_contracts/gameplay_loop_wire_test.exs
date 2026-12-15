@@ -12,6 +12,172 @@ defmodule MmoContracts.GameplayLoopWireTest do
 
   @id %Session.Identity{session_epoch: 1, scene_id: 2, scene_epoch: 3}
 
+  # 手算大端金样，身份 1/2/3、请求 42；装备正文 45 B，状态正文 78 B。
+  @prefix "000000000000000100000000000000020000000000000003000000000000002A"
+  @equip %Session.ItemEquipAction{
+    identity: @id,
+    request_id: 42,
+    action: 1,
+    item_id: 4,
+    slots_text: "blade=24"
+  }
+  @equipped %Session.ItemEquipState{
+    identity: @id,
+    request_id: 42,
+    ok: 1,
+    reason: "ok",
+    item_id: 4,
+    slots_text: "blade=24",
+    name: "铜刃长剑",
+    holdable_id: "sword",
+    power: 45.0
+  }
+
+  test "装备与物件交易手算字节保持一致" do
+    for {message, hex} <- [
+          {@equip, "FF0001013D0000002D" <> @prefix <> "0100040008626C6164653D3234"},
+          {@equipped,
+           "FF0001013E0000004E" <>
+             @prefix <>
+             "0100026F6B00040008626C6164653D3234000CE9939CE58883E995BFE58991000573776F72644046800000000000"}
+        ] do
+      bytes = Base.decode16!(hex)
+      assert {:ok, ^bytes} = Codec.encode(message)
+      assert {:ok, ^message} = Codec.decode(bytes)
+    end
+
+    item = %Session.TradeAsset{kind: 2, id: 4, amount: 2, slots_text: "blade=24"}
+    bytes = trade_packet(Base.decode16!("020000000400000000000000020008626C6164653D3234"))
+    assert {:ok, %Session.TradeAction{assets: [^item]} = action} = Codec.decode(bytes)
+    assert {:ok, ^bytes} = Codec.encode(action)
+    assert {:ok, repeated} = Codec.encode(%{action | assets: [item, item]})
+    assert {:error, _} = Codec.decode(repeated)
+
+    material = %Session.TradeAsset{kind: 1, id: 16, amount: 4096, slots_text: nil}
+    assert {:ok, mixed} = Codec.encode(%{action | assets: [material, item]})
+    assert {:ok, %{assets: [%{slots_text: ""}, ^item]}} = Codec.decode(mixed)
+
+    assert Base.encode16(mixed) ==
+             "FF0001011400000067" <>
+               @prefix <>
+               "0000000000000063030000000000000007000000000000000500000000000005DC0002" <>
+               "01000000100000000000001000020000000400000000000000020008626C6164653D3234"
+
+    other = %{item | slots_text: "blade=11"}
+    assert {:ok, ordered} = Codec.encode(%{action | assets: [other, item]})
+    assert {:ok, %{assets: [^other, ^item]}} = Codec.decode(ordered)
+    assert {:ok, reversed} = Codec.encode(%{action | assets: [item, other]})
+    assert {:error, _} = Codec.decode(reversed)
+
+    for asset <- [
+          %{item | id: 0},
+          %{item | id: 65536},
+          %{item | amount: 0},
+          %{item | amount: 4_294_967_296},
+          %{item | kind: 3},
+          %{item | kind: 1},
+          %{item | slots_text: <<255>>},
+          %{item | slots_text: String.duplicate("x", 129)}
+        ] do
+      assert {:error, _} = Codec.encode(%{action | assets: [asset]})
+    end
+
+    for raw <- [
+          <<2, 0::32, 1::64, 0::16>>,
+          <<2, 65536::32, 1::64, 0::16>>,
+          <<2, 1::32, 0::64, 0::16>>,
+          <<2, 1::32, 4_294_967_296::64, 0::16>>,
+          <<2, 1::32, 1::64, 1::16, 255>>,
+          <<2, 1::32, 1::64, 129::16, 0::1032>>,
+          <<3, 1::32, 1::64>>
+        ] do
+      assert {:error, _} = Codec.decode(trade_packet(raw))
+    end
+  end
+
+  defp trade_packet(asset) do
+    <<255, 1::16, 1, 20, 67 + byte_size(asset)::32, 1::64, 2::64, 3::64, 42::64, 99::64, 3,
+      7::64, 5::64, 1500::64, 1::16, asset::binary>>
+  end
+
+  test "装备动作、空槽、原因、字节上限与浮点域" do
+    long = String.duplicate("x", 129)
+    empty = %{@equipped | item_id: 0, name: "", holdable_id: "", slots_text: "", power: 0.0}
+    max = String.duplicate("s", 128)
+    name = String.duplicate("n", 64)
+
+    for msg <- [
+          %{@equip | item_id: 65535, slots_text: max},
+          %{@equipped | ok: 0, reason: max, name: name, holdable_id: name, slots_text: max}
+        ] do
+      assert {:ok, bytes} = Codec.encode(msg)
+      assert {:ok, ^msg} = Codec.decode(bytes)
+    end
+
+    for action <- [2, 3] do
+      msg = %{@equip | action: action, item_id: 0, slots_text: ""}
+      assert {:ok, bytes} = Codec.encode(msg)
+      assert {:ok, ^msg} = Codec.decode(bytes)
+    end
+
+    for msg <- [
+          %{@equip | action: 0},
+          %{@equip | action: 4},
+          %{@equip | item_id: 0},
+          %{@equip | action: 2, slots_text: ""},
+          %{@equip | action: 3, item_id: 0},
+          %{@equip | slots_text: long},
+          %{@equip | slots_text: <<255>>},
+          %{@equipped | ok: 2},
+          %{@equipped | ok: 0},
+          %{@equipped | reason: "bad"},
+          %{@equipped | ok: 0, reason: ""},
+          %{@equipped | ok: 0, reason: long},
+          %{@equipped | name: ""},
+          %{@equipped | name: String.duplicate("x", 65)},
+          %{@equipped | holdable_id: String.duplicate("x", 65)},
+          %{@equipped | slots_text: long},
+          %{@equipped | power: -1.0},
+          %{empty | name: "x"},
+          %{empty | holdable_id: "x"},
+          %{empty | power: 1.0},
+          %{empty | slots_text: "x"}
+        ] do
+      assert {:error, _} = Codec.encode(msg)
+      # 绕过出站校验构造非法入站，解码方独立拒绝。
+      {kind, fields} =
+        case msg do
+          %Session.ItemEquipAction{} ->
+            {61, [action: :u8, item_id: :u16, slots_text: :utf8]}
+
+          %Session.ItemEquipState{} ->
+            {62,
+             [
+               ok: :u8,
+               reason: :utf8,
+               item_id: :u16,
+               slots_text: :utf8,
+               name: :utf8,
+               holdable_id: :utf8,
+               power: :f64
+             ]}
+        end
+
+      body = Base.decode16!(@prefix) <> Session.Wire.encode_fields(fields, msg)
+
+      assert {:error, _} =
+               Codec.decode(<<255, 1::16, 1, kind, byte_size(body)::32, body::binary>>)
+    end
+
+    {:ok, packet} = Codec.encode(empty)
+    assert {:ok, ^empty} = Codec.decode(packet)
+    <<head::binary-size(54), _::64>> = packet
+
+    for bits <- [0x7FF0000000000000, 0x7FF8000000000001, 0xBFF0000000000000] do
+      assert {:error, _} = Codec.decode(<<head::binary, bits::64>>)
+    end
+  end
+
   @item_query %Session.ItemQuery{identity: @id, request_id: 11}
   @item_entry %Session.ItemStackEntry{
     item_id: 4,
@@ -202,6 +368,13 @@ defmodule MmoContracts.GameplayLoopWireTest do
     for msg <- bad_messages do
       {:ok, bytes} = Codec.encode(msg)
       assert {:error, :invalid_m1_message} = Codec.decode(bytes)
+    end
+  end
+
+  test "协商槽材料只接纳正 u16" do
+    assert {:ok, [{"blade", 65535}]} = Items.decode_slots("blade=65535")
+    for text <- ["blade=65536", "blade=" <> String.duplicate("9", 100)] do
+      assert {:error, :invalid_item_slots} = Items.decode_slots(text)
     end
   end
 

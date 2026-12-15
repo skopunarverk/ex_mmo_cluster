@@ -105,6 +105,13 @@ defmodule MmoContracts.Session.Wire do
 
   defp read_fields(fields, bytes, module), do: decode_fields(fields, bytes, module)
 
+  defp write(:trade_asset, asset) do
+    true = Session.TradeAsset.valid?(asset)
+    prefix = <<asset.kind, asset.id::32, asset.amount::64>>
+    if asset.kind == 2, do: [prefix, write(:utf8, asset.slots_text)], else: prefix
+  end
+
+  defp write({:bounded_count, type, _limit}, value), do: write(type, value)
   defp write(:u8, value), do: <<value::unsigned-big-8>>
   defp write(:u16, value), do: <<value::unsigned-big-16>>
   defp write(:u32, value), do: <<value::unsigned-big-32>>
@@ -167,6 +174,20 @@ defmodule MmoContracts.Session.Wire do
   defp write({:array, count_type, type}, values),
     do: [write(count_type, length(values)), Enum.map(values, &write(type, &1))]
 
+  defp read(:trade_asset, <<kind, id::32, amount::64, rest::binary>>) do
+    {slots, rest} = if kind == 2, do: read_string(rest), else: {"", rest}
+
+    asset = %Session.TradeAsset{kind: kind, id: id, amount: amount, slots_text: slots}
+    true = Session.TradeAsset.valid?(asset)
+    {asset, rest}
+  end
+
+  defp read({:bounded_count, type, limit}, bytes) do
+    {count, rest} = read(type, bytes)
+    true = count <= limit
+    {count, rest}
+  end
+
   defp read(:u8, <<value::unsigned-big-8, rest::binary>>), do: {value, rest}
   defp read(:u16, <<value::unsigned-big-16, rest::binary>>), do: {value, rest}
   defp read(:u32, <<value::unsigned-big-32, rest::binary>>), do: {value, rest}
@@ -196,7 +217,8 @@ defmodule MmoContracts.Session.Wire do
 
   defp read(:hash, <<value::binary-size(32), rest::binary>>), do: {value, rest}
 
-  defp read(:utf8, <<size::16, value::binary-size(size), rest::binary>>) do
+  defp read(:utf8, bytes) do
+    {value, rest} = read_string(bytes)
     true = String.valid?(value)
     {value, rest}
   end
@@ -254,6 +276,8 @@ defmodule MmoContracts.Session.Wire do
     {count, bytes} = read(count_type, bytes)
     read_array(count, type, bytes, [])
   end
+
+  defp read_string(<<size::16, value::binary-size(size), rest::binary>>), do: {value, rest}
 
   defp read_array(0, _type, bytes, acc), do: {Enum.reverse(acc), bytes}
 

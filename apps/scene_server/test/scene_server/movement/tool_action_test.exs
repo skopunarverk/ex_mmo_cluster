@@ -15,6 +15,14 @@ defmodule SceneServer.Movement.ToolActionTest do
     use GenServer
     def start_link(state), do: GenServer.start_link(__MODULE__, state)
     def init(state), do: {:ok, state}
+    # 只测试：真实 Player 接纳非零冲量后，夹具回传排队内容；不模拟后续移动拍。
+    def handle_call({:receive_effect, %{impact: %{impulse_ns: n}}} = message, from, state)
+        when n > 0 do
+      {:noreply, next} = Player.handle_call(message, from, state)
+      pending = List.last(next.pending_impulses)
+      {:reply, {:ok, pending.effect.impact}, next}
+    end
+
     def handle_call(message, from, state), do: Player.handle_call(message, from, state)
     def handle_info(_, state), do: {:noreply, state}
   end
@@ -76,6 +84,7 @@ defmodule SceneServer.Movement.ToolActionTest do
       tick: 40,
       # Scene 启动 Player 时恒给 scene，Player.init 恒设 embedded（1a/1b，20d45431 起 actor_context 读二者）；夹具补上同一字段。
       scene: self(),
+      profile: MmoContracts.Relation.blank(),
       embedded: false,
       scene_id: 1,
       scene_epoch: 2,
@@ -258,7 +267,7 @@ defmodule SceneServer.Movement.ToolActionTest do
   # 只测试：真实 World 与 Player 回调，Scene 成员由 Members 夹具给出。手算：攻击者站 {0,0,0}、眼点 (0,0.6,0)、yaw 0（前向 +X）；
   # offset 2、radius 1 → 判定球心 (2,0.6,0)。A(20) 站 {2,0,0} 距中心 0；B(21) 站 {2,0,0.8} 距中心 0.8 ≤ 1+0.3。
   defp area_world(c) do
-    root = Path.join(System.tmp_dir!(), "area_action_#{System.unique_integer([:positive])}")
+    root = Path.join(System.tmp_dir!(), "area_action_#{System.pid()}_#{System.unique_integer([:positive])}")
     File.mkdir_p!(root)
     on_exit(fn -> File.rm_rf!(root) end)
     catalog = Path.join(root, "properties.json")
@@ -272,6 +281,15 @@ defmodule SceneServer.Movement.ToolActionTest do
             tags: [],
             responses: [%{action: "damage", multiplier: 1.0}]
           }
+
+    # 只测试：按单元材料制作高物性铜剑，锻台温度另由 World 集成测试覆盖。
+    copper =
+      %{hd(materials) | material_id: 24, tags: ["material.metal"]}
+      |> Map.merge(%{display_name: "铜", density_kg_m3: 8960})
+
+    sword =
+      Enum.find(MmoContracts.Items.default_raw_items(), &(&1["item_id"] == 4))
+      |> Map.put("station", nil)
 
     area = %{
       tool_id: 23,
@@ -291,13 +309,19 @@ defmodule SceneServer.Movement.ToolActionTest do
     single =
       Map.merge(area, %{tool_id: 22, id: "melee", target_mode: "object", interval_seconds: 0.5})
 
+    heavy = put_in(area, [:body_impact, :impulse_ns], 90.0)
+    skill = %{heavy | tool_id: 25, id: "skill"}
+    ray = %{heavy | tool_id: 26, id: "ray", target_mode: "precise"}
+
     File.write!(
       catalog,
       Jason.encode!(%{
         schema_version: 1,
-        tags: [%{id: "damage"}],
-        materials: materials,
-        tools: [single, area],
+        tags: [%{id: "damage"}, %{id: "material.metal"}],
+        materials: materials ++ [copper],
+        items: [sword],
+        holdables: [%{id: "sword", combat_tool_id: 22, skill_tool_ids: [23, 24, 25, 26]}],
+        tools: [single, area, skill, ray, %{area | tool_id: 24, id: "precise", target_mode: "precise"}],
         definitions: []
       })
     )
@@ -310,6 +334,7 @@ defmodule SceneServer.Movement.ToolActionTest do
          log: VoxelRegion.TestSupport.Log,
          observer: self(),
          root: root,
+         production_materials: [19, 24],
          property_catalog_path: catalog}
       )
 
@@ -362,6 +387,61 @@ defmodule SceneServer.Movement.ToolActionTest do
 
   defp damage(w),
     do: VoxelRegion.TestSupport.observe(w.world, [10], {{-1, -1, -1}, {6, 5, 5}}).damage
+
+  test "铜刃长剑只放大匹配工具的真实近战伤害", c do
+    alias VoxelRegion.World
+    w = area_world(c)
+    attacker = owner(w, 10, {0.0, 0.0, 0.0})
+    a = owner(w, 20, {2.0, 0.0, 0.0})
+    assert :ok = GenServer.call(w.scene, {:players, [attacker, a]})
+
+    assert {:ok, _} =
+             World.material_supply(w.world, 10, "sword", %{19 => 4 * 4096, 24 => 12 * 4096})
+
+    actor = %{
+      cid: 10,
+      identity: c.identity,
+      player: attacker,
+      gate: self(),
+      eye: {0.0, 0.6, 0.0},
+      tick_us: 16_667
+    }
+
+    actor = Map.put(actor, :refresh, fn _, _ -> {:ok, actor} end)
+    assert {:ok, _} = World.craft_item(w.world, actor, %{item_id: 4, slots: [{"blade", 24}]})
+    # 45 × (8960 / 2650)^0.25 四舍五入为 61.02。
+    assert {:ok, %{power: 61.02}} = World.equip_item(w.world, 10, 4, [{"blade", 24}])
+
+    assert {:area, _, [%{target_id: 20, body: %{life: hp}}]} =
+             swing(w, attacker, c, 70, 1_000_000, %{tool_id: 22})
+
+    assert hp == 72
+
+    # 精确射线同样瞄准躯干，消除头部伤害系数差异。
+    b = owner(w, 21, {2.0, 0.6, 0.0})
+    assert :ok = GenServer.call(w.scene, {:players, [attacker, b]})
+
+    assert {:body, %{target_id: 21, body: %{life: ^hp}}} =
+             swing(w, attacker, c, 71, 2_000_000, %{
+               granularity: 5,
+               tool_id: 24,
+               owner: {21, 0},
+               incarnation: 99
+             })
+
+    assert {:area, _, [skill]} = swing(w, attacker, c, 72, 3_000_000, %{tool_id: 25})
+    assert {:body, ray} =
+             swing(w, attacker, c, 73, 4_000_000, %{
+               granularity: 5, tool_id: 26, owner: {21, 0}, incarnation: 99
+             })
+
+    for hit <- [skill, ray] do
+      assert_in_delta hit.energy_j, 1614.43 * 61.02 / 45, 1.0e-9
+      assert_in_delta hit.impulse_ns, 122.04, 1.0e-9
+      assert_receive {:wire, %MmoContracts.Movement.Impulse{impulse_ns: {x, y, z}}}
+      assert_in_delta :math.sqrt(x * x + y * y + z * z), 122.04, 1.0e-9
+    end
+  end
 
   test "单体段经 g6 按提示/最近者只作用一个，范围段作用区内全部，重投不重复，墙不受损", c do
     w = area_world(c)

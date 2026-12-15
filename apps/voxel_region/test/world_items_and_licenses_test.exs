@@ -1,5 +1,9 @@
 defmodule VoxelRegion.WorldItemsAndLicensesTest do
   @moduledoc """
+  装备只引用已制作的堆叠，转空即失效。按既有 Items/Log 单事务与 Pages.globals
+  约定复用文件与 PG 日志，验证切页后恢复及卸下增量重放。按 Testing.md 每次创建独立目录，
+  在 WSL 的 voxel_region 执行 mix test --no-start test/world_items_and_licenses_test.exs。
+
   只测试（真实模块集成，真实 `VoxelRegion.World` + 文件日志 + 冷重启）：
   验证玩法闭环 P2 / P3 / P4 服务端核心契约：
   - 无站台物品制作（石镐）与材料守恒；
@@ -115,6 +119,78 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
     })
   end
 
+  test "恢复时剔除旧存档中缺库存、缺设计或不可装备的引用", %{catalog: path} do
+    # 只测试旧持久化输入的纯迁移，不写入运行中的世界。
+    pick = {1, [{"head", 11}]}
+    hammer = {3, [{"head", 24}]}
+    removed = {65535, []}
+
+    state = %{
+      properties: VoxelRegion.Damage.load(path),
+      equipped_items: %{1 => pick, 2 => pick, 3 => hammer, 4 => removed},
+      item_balances: %{{1, pick} => 1, {3, hammer} => 1, {4, removed} => 1}
+    }
+
+    assert World.Items.restore_equipment(state).equipped_items == %{1 => pick}
+  end
+
+  # 正式 PG 的持久化投影与文件后端不同，固定同一页切点，分别从追加日志恢复装备和卸下。
+  test "PG 切点后的装备与卸下经两次冷启动恢复", %{root: root, catalog: catalog} do
+    MmoTest.Database.start!()
+    opts = Keyword.put(world_opts(root, catalog, nil), :log, OverlayLog.Db)
+    w = start_supervised!({World, opts})
+    cid = 71003
+    slots = [{"head", 11}]
+    assert {:ok, _} = World.material_supply(w, cid, "pg-pick", %{11 => 16 * @micro, 19 => 8 * @micro})
+    assert {:ok, _} = World.craft_item(w, actor(cid), %{item_id: 1, slots: slots})
+    assert :ok = World.compact(w)
+    cut = World.seq(w)
+    assert {:ok, pick} = World.equip_item(w, cid, 1, slots)
+    assert World.stats(w).published_seq == cut
+    :ok = stop_supervised!(World)
+
+    w = start_supervised!({World, opts})
+    assert World.equipped_item(w, cid) == pick
+    assert {:ok, nil} = World.unequip_item(w, cid)
+    assert World.stats(w).published_seq == cut
+    :ok = stop_supervised!(World)
+
+    w = start_supervised!({World, opts})
+    assert World.seq(w) == cut + 2
+    assert World.equipped_item(w, cid) == nil
+  end
+
+  test "同笔双向交换同堆叠按最终库存保留装备，转空后再入库不自动装备", %{root: root, catalog: catalog} do
+    w = start_supervised!({World, world_opts(root, catalog, nil)})
+    slots = [{"head", 11}]
+    for cid <- [10, 20] do
+      assert {:ok, _} = World.material_supply(w, cid, "pick-#{cid}", %{11 => 16 * @micro, 19 => 8 * @micro})
+      assert {:ok, _} = World.craft_item(w, actor(cid), %{item_id: 1, slots: slots})
+    end
+    assert {:ok, pick} = World.equip_item(w, 10, 1, slots)
+    seq = World.seq(w)
+    assert {:ok, ^pick} = World.equip_item(w, 10, 1, slots)
+    assert World.seq(w) == seq
+    give = %{from: 10, to: 20, asset: {:item, 1, slots, 1}}
+    back = %{give | from: 20, to: 10}
+    assert {:ok, _} = World.settle_trade(w, "swap", [give, back], %{})
+    assert World.equipped_item(w, 10) == pick
+    assert {:ok, _} = World.settle_trade(w, "give", [give], %{})
+    assert {:ok, _} = World.settle_trade(w, "back", [back], %{})
+    assert World.equipped_item(w, 10) == nil
+    :ok = stop_supervised!(World)
+    w = start_supervised!({World, world_opts(root, catalog, nil)})
+    assert World.equipped_item(w, 10) == nil
+  end
+
+  test "持物目录拒绝重复、空标识与字节超限", %{catalog: path} do
+    data = path |> File.read!() |> Jason.decode!()
+    for id <- ["sword", "", String.duplicate("铜", 22)] do
+      File.write!(path, Jason.encode!(Map.update!(data, "holdables", &[%{"id" => id} | &1])))
+      assert_raise ArgumentError, fn -> VoxelRegion.Damage.load(path) end
+    end
+  end
+
   test "石镐制作、冷热锻台锻造、探矿、物品原子交易与冷重启恢复", %{root: root, catalog: catalog, env: env} do
     w = start_supervised!({World, world_opts(root, catalog, env)})
     :ok = TestSupport.activate_simulation(w, {{-2, -2, -2}, {12, 12, 12}})
@@ -188,6 +264,28 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
 
     assert hammer.name == "Copper探矿锤"
 
+    assert {:ok, _} =
+             World.craft_item(w, a1, %{
+               item_id: 2,
+               slots: [{"head", 24}],
+               station_coord: {4, 2, 2}
+             })
+
+    assert {:ok, _} = World.apply_edit(w, :operator, {3, 2, 4}, 11)
+    assert {:ok, _} = World.equip_item(w, 1001, 1, [{"head", 11}])
+    stone = pick_damage(w, a1, 1)
+    assert {:ok, _} = World.equip_item(w, 1001, 2, [{"head", 24}])
+    copper = pick_damage(w, a1, 2)
+    # 石镐 36，铜镐 55 × (8960/2650)^0.25 × √(1800/1600) ≈ 79.11，防御均为 8。
+    assert_in_delta stone, 28.0, 1.0e-6
+    assert_in_delta copper, 71.11, 1.0e-6
+    ice = Path.join(root, "ice.json")
+    File.write!(ice, Jason.encode!(%{classification: "Test-only", deposits: [%{macro: [3, 2, 3], material: 20}]}))
+    assert {:ok, _} = World.liquid_experiment(w, ice)
+    assert {:ok, _} = World.equip_item(w, 1001, 1, [{"head", 11}])
+    assert_in_delta pick_damage(w, a1, 3), 28.0, 0.001
+    assert {:error, :item_not_equippable} = World.equip_item(w, 1001, 3, [{"head", 24}])
+
     # 4. 跨页放置两个矿格，验证负坐标、奇数距离和伪造远端中心。
     assert {:ok, _} = World.apply_edit(w, :operator, {8, 2, 2}, 16)
     assert {:ok, _} = World.apply_edit(w, :operator, {-1, 1, 2}, 16)
@@ -200,11 +298,18 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
     assert Enum.sort(keys) == for(x <- -1..0, y <- -1..0, z <- -1..0, do: {0, {x, y, z}})
 
     # 5. 物品原子划转：1001 将铜刃长剑交易给 1002，验证守恒、幂等与超卖拒绝
+    assert {:ok, _} = World.craft_item(w, a1, %{item_id: 5, slots: []})
+    assert {:error, :item_not_equippable} = World.equip_item(w, 1001, 5, [])
+    assert {:error, :insufficient_item} = World.equip_item(w, 1002, 4, [{"blade", 24}])
+    assert {:ok, %{item_id: 4}} = World.equip_item(w, 1001, 4, [{"blade", 24}])
     transfers = [%{from: 1001, to: 1002, asset: {:item, 4, [{"blade", 24}], 1}}]
     assert {:ok, seq} = World.settle_trade(w, "item-trade-1", transfers, %{kind: "p2p_item"})
     assert {:ok, ^seq} = World.settle_trade(w, "item-trade-1", transfers, %{kind: "p2p_item"})
     assert [%{item_id: 4, count: 1, name: "Copper刃长剑"}] = World.item_balances(w, 1002)
     refute Enum.any?(World.item_balances(w, 1001), &(&1.item_id == 4))
+    assert World.equipped_item(w, 1001) == nil
+    assert {:ok, equipped} = World.equip_item(w, 1002, 4, [{"blade", 24}])
+
 
     assert {:error, :insufficient_item} =
              World.settle_trade(w, "item-trade-over", transfers, %{kind: "p2p_item"})
@@ -216,6 +321,8 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
     assert :ok = World.compact(w)
     :ok = stop_supervised!(World)
     w2 = start_supervised!({World, world_opts(root, catalog, env)})
+    assert World.equipped_item(w2, 1002) == equipped
+
     assert [%{item_id: 4, count: 1, name: "Copper刃长剑"}] = World.item_balances(w2, 1002)
     assert Enum.any?(World.item_balances(w2, 1001), &(&1.item_id == 3 and &1.count == 1))
     cold = %{a1 | refresh: fn _, _ -> {:ok, %{cid: 1001, feet: {-125.5, 130.5, 130.5}}} end}
@@ -224,6 +331,41 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
 
     assert {:ok, %{coord: {-130, 130, 130}, distance_m: 4.0}} =
              World.prospect(w2, cold, {500, 500, 500})
+    assert {:ok, nil} = World.unequip_item(w2, 1002)
+    assert {:ok, nil} = World.unequip_item(w2, 1002)
+    :ok = stop_supervised!(World)
+    w3 = start_supervised!({World, world_opts(root, catalog, env)})
+    assert World.equipped_item(w3, 1002) == nil
+
+  end
+
+  defp pick_damage(w, actor, seq) do
+    actor = %{actor | received_us: seq * 1_000_000}
+
+    query = %{
+      request_id: seq,
+      client_intent_seq: seq,
+      logical_scene_id: 1,
+      action: 0,
+      direction: {0.0, 0.0, 1.0},
+      micro: {0, 0, 0},
+      incarnation: 0,
+      owner: {0, 0},
+      material: 0,
+      tool_id: 1
+    }
+
+    assert {:ok, target} = World.tool_intent(w, actor, query)
+
+    attack =
+      Map.merge(
+        %{query | action: 1},
+        Map.take(target, [:micro, :incarnation, :owner, :material])
+      )
+
+    assert {:ok, _} = World.tool_intent(w, actor, attack)
+    assert {:ok, remaining} = World.tool_intent(w, actor, query)
+    target.hp - remaining.hp
   end
 
   test "未启用热域时锻台没有可用温度", %{root: root, catalog: catalog} do
