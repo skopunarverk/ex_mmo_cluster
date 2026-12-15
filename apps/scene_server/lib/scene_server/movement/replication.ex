@@ -24,6 +24,9 @@ defmodule SceneServer.Movement.Replication do
   @doc "每个公共 tick 合并已到的新事实；没有变化就不构帧，不等待所有玩家到达相同 tick。"
   def publish(pid, tick), do: GenServer.cast(pid, {:publish, tick})
 
+  @doc "替换本场只作目标的实体，不分配观察者。"
+  def put_targets(pid, targets), do: GenServer.cast(pid, {:targets, targets})
+
   @doc "在最近公共 tick 立即补发已收到的结果，供目标激活后的首帧使用。"
   def flush(pid), do: GenServer.cast(pid, :flush)
 
@@ -86,6 +89,7 @@ defmodule SceneServer.Movement.Replication do
     {:ok,
      %{
        members: %{},
+       targets: [],
        workers: List.to_tuple(workers),
        neighbours: %{},
        bridges: %{},
@@ -268,6 +272,11 @@ defmodule SceneServer.Movement.Replication do
     end
   end
 
+  def handle_cast({:targets, targets}, %{targets: targets} = state), do: {:noreply, state}
+
+  def handle_cast({:targets, targets}, state),
+    do: {:noreply, local_changed(%{state | targets: targets})}
+
   def handle_cast({:publish, tick}, state) do
     {:noreply, publish_frame(%{state | tick: tick})}
   end
@@ -288,6 +297,7 @@ defmodule SceneServer.Movement.Replication do
   defp publish_frame(state) do
     tick = state.tick
     entities = for {_, %{value: value}} <- state.members, value != nil and value.active, do: value
+    entities = entities ++ state.targets
     bridges = for {_, %{value: value}} <- state.bridges, value != nil, do: value
 
     # 本地产生的切点桥继续导出到目标确认首帧，填补 detach/activate 间隙；邻区事实不再转发。
