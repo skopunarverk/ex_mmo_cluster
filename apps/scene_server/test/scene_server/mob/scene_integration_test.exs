@@ -238,43 +238,67 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
       end
 
     {pack, specs} =
-      if tags[:spider] do
-        file = Path.join(tags.tmp_dir, "spider.json")
+      cond do
+        tags[:spider] ->
+          file = Path.join(tags.tmp_dir, "spider.json")
 
-        row = %{
-          scene_id: 2,
-          id: "cave",
-          species_id: "cave_spider",
-          anchor: [5.0, 3.0, 2.0],
-          radius_m: 0,
-          max_alive: 1,
-          respawn_delay_ms: 45_000,
-          pack_id: "spiders"
-        }
+          row = %{
+            scene_id: 2,
+            id: "cave",
+            species_id: "cave_spider",
+            anchor: [5.0, 3.0, 2.0],
+            radius_m: 0,
+            max_alive: 1,
+            respawn_delay_ms: 45_000,
+            pack_id: "spiders"
+          }
 
-        File.write!(
-          file,
-          Jason.encode!(%{
-            schema: "voxim-mob-territories-v1",
-            species: %{
-              cave_spider: %{
-                extends: "wolf",
-                name: "洞穴毒蛛",
-                radius_m: 0.32,
-                height_m: 0.70,
-                vision_range_m: 0,
-                hearing_range_m: 0
-              }
-            },
-            territories: [row],
-            loot_tables: %{cave_spider: @loot_table}
-          })
-        )
+          File.write!(
+            file,
+            Jason.encode!(%{
+              schema: "voxim-mob-territories-v1",
+              species: %{
+                cave_spider: %{
+                  extends: "wolf",
+                  name: "洞穴毒蛛",
+                  radius_m: 0.32,
+                  height_m: 0.70,
+                  vision_range_m: 0,
+                  hearing_range_m: 0
+                }
+              },
+              territories: [row],
+              loot_tables: %{cave_spider: @loot_table}
+            })
+          )
 
-        pack = Territories.load_file!(file)
-        {pack, Territories.for_scene(pack, 2)}
-      else
-        {%{}, specs}
+          pack = Territories.load_file!(file)
+          {pack, Territories.for_scene(pack, 2)}
+
+        species = tags[:fantasy] ->
+          pack =
+            Territories.load_file!(
+              Path.expand("../../../../../deploy/mobs/qinglan/territories.json", __DIR__)
+            )
+
+          row = Enum.find(Territories.for_scene(pack, 1), &(&1.species_id == species))
+
+          # 将目标领地移到夹具平地，固定采样点。生产概率由领地测试核对。
+          pack =
+            if species == "ember_drake" do
+              put_in(
+                pack,
+                [:loot_tables, species, Access.key(:materials), Access.at(1), :chance],
+                1.0
+              )
+            else
+              pack
+            end
+
+          {pack, [%{row | anchor: {5.0, 3.0, 2.0}, radius_m: 0.0}]}
+
+        true ->
+          {%{}, specs}
       end
 
     if tags[:loot] do
@@ -782,6 +806,87 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
       assert reason =~ if(unquote(mode) == :failure, do: "offline", else: "timeout")
       assert Process.alive?(pid)
     end
+  end
+
+  @tag taxonomy: true, fantasy: "azure_slime"
+  test "史莱姆领地贴地刷出，观察可查六级分类与词条", c do
+    assert {:ok,
+            %{
+              species_id: "azure_slime",
+              home_pos: {5.0, 1.0, 2.0},
+              taxonomy: %{
+                kingdom: "ooze",
+                phylum: "gelatinosa",
+                class: "myxomycetida",
+                order: "mana_feeder",
+                family: "slimidae",
+                genus: "gelas"
+              },
+              traits: ["mana_core", "elastic_body"]
+            }} = Scene.observe_mob(c.scene, 1)
+  end
+
+  @tag taxonomy: true, fantasy: "ember_drake", loot: :success, party: :team
+  test "幼龙贴地刷出，工具击杀后队伍分配萤石，尸体发布五秒", c do
+    assert {:ok,
+            %{
+              species_id: "ember_drake",
+              home_pos: {5.0, 1.0, 2.0},
+              taxonomy: %{
+                kingdom: "draconia",
+                phylum: "chordata_winged",
+                class: "draconida",
+                order: "apex_drake",
+                family: "draconidae",
+                genus: "draco"
+              },
+              traits: ["dragon_scales", "fire_born"]
+            }} = Scene.observe_mob(c.scene, 1)
+
+    join_member(c, 21, "player", 6.0)
+    id = c.id
+    assert {:body, %{body: %{life: 0}}} = hit(c, 1, 5, 5000)
+    await(fn -> Scene.observe_loot_rolls(c.scene).active_rolls != [] end)
+
+    assert %{active_rolls: [%{roll_id: roll, eligible_cids: [20, 21]}]} =
+             Scene.observe_loot_rolls(c.scene)
+
+    assert {:ok, :voted} = Scene.cast_loot_roll(c.scene, 20, roll, :need)
+    assert {:ok, :settled} = Scene.cast_loot_roll(c.scene, 21, roll, :greed)
+    assert_receive {:supply, 20, ^roll, %{23 => 16384}}
+    assert %{corpse_publish_ms: 5000} = advance(c, 294)
+    refute_received {:mmo_reliable, _, _, %Session.EntityLeave{entity_id: ^id}}
+    advance(c, 7)
+    assert_receive {:mmo_reliable, _, _, %Session.EntityLeave{entity_id: ^id}}
+  end
+
+  @tag thermal_review: true, fantasy: "ember_drake", loot: :success, attack: true
+  test "幼龙脱战 60 秒痊愈后休眠，下一战热死亡只奖励新贡献者", c do
+    # 观察者维持活跃积分，掩体阻止视觉重新引战。
+    :ets.insert(c.cover, {:mode, :covered})
+    {p8, who8} = join_member(c, 8, "player", 6.0)
+    assert {:body, %{body: %{life: life}}} = hit(%{c | p: p8, who: who8}, 1, 5, 100)
+    assert life < 100
+    :ok = Scene.leave(c.scene, who8)
+    advance(c, 3600)
+    {:ok, healed} = Scene.observe_mob(c.scene, 1)
+    :ok = Scene.leave(c.scene, c.who)
+    advance(c, 6)
+    {:ok, asleep} = Scene.observe_mob(c.scene, 1)
+
+    {p9, who9} = join_member(c, 9, "player", 6.0)
+    assert {:body, _} = hit(%{c | p: p9, who: who9}, 1, 5, 10)
+
+    :ok =
+      Scene.put_mob_heat_sources(c.scene, [%{pos: asleep.pos, temp_k: 10000.0, radius_m: 16.0}])
+
+    advance(c, 600)
+    assert {:ok, %{state: :dead}} = Scene.observe_mob(c.scene, 1)
+    assert_receive {:grant, _, {:character, cid}, _, %{species_id: "ember_drake"}}, 1000
+    assert cid == 9
+    refute_received {:grant, _, {:character, 8}, _, _}
+    assert %{life: 100, state: :idle, burn_dose: +0.0, frost_dose: +0.0} = healed
+    assert %{state: :dormant, lod: :dormant} = asleep
   end
 
   @tag :hills

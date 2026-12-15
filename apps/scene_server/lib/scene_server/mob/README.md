@@ -94,11 +94,29 @@ Slice 2A 的 [实跑记录](../../../../../docs/10-active/mob/2026-12-14-mob-sys
 }
 ```
 
-- 键匹配 `^[a-z][a-z0-9_]{0,31}$`。内置 `deer/boar/wolf/arcanist` 可直接改参数。自定义 ID 保留字符串，未指定 `extends` 时须填齐 [Species](species.ex) 除 id 外的全部必填字段，允许为空的字段也须显式写 null。原型只取基线中的内置物种，上例蜘蛛仍是 45 kg。装备、掉落和客户端资产不随原型继承。
+- 键匹配 `^[a-z][a-z0-9_]{0,31}$`。内置 `deer/boar/wolf/arcanist` 可直接改参数。自定义 ID 保留字符串，未指定 `extends` 或 `taxonomy` 时须填齐 [Species](species.ex) 除 id 外的全部必填字段，允许为空的字段也须显式写 null。原型只取基线中的内置物种，上例蜘蛛仍是 45 kg。装备、掉落和客户端资产不随原型继承。
 - `name` 必须是有效 UTF-8，去掉首尾空白后非空，原始长度最多 255 字节。继承和覆盖后的垂直胶囊必须满足 `height_m >= 2 × radius_m`，高度包含上下端盖。听距或视距为零时对应感官无贡献，受击仍建立仇恨。
 - 工具按目录射程查询。Field 从当前场的最大半高推导脚点搜索盒，再按球与胶囊是否相交筛选，包含相切。最终命中仍由 g5 射线或 g6 判定区裁决。
 - `attacks` 整表替换，空对象表示不攻击。动作仅可选 `melee_attack/charge/pounce/ranged_cast/interrupt_cast`，每招字段齐全。任一未知键、非法数值或未知物种引用均拒绝整包。可先调用 `SceneServer.Mob.Territories.load_file!(path)` 检查。
 - 启动和在线登记按物种、掉落、领地的顺序处理。脚本仅操作包内领地涉及的场。未提供 species 时保留在线目录，提供时安装含四个内置物种的完整目录。删除仍被领地或存量个体引用的物种返回 `{:error, {:species_in_use, id}}`，须先移除领地并等个体退休。更新不重建身体，后续读取采用新参数，撤掉前摇中的招式会取消该次攻击。
+
+### 分类与特质
+
+青岚包的 `species.azure_slime` 和 `species.ember_drake` 是完整示例。加载时选择一种来源。
+
+- `taxonomy` 按界、门、纲、目、科、属依次合成，种就是物种 ID。可写部分层级，缺少的必填字段由条目补齐。指定分类时不沿用同名内置原型。
+- `extends` 继承内置参数及分类。与 `taxonomy` 同时出现会拒收。两者都省略时，内置 ID 从只读基线开始，新 ID 从空字段开始。
+- `traits` 按声明顺序应用。数值乘法和下限只作用于已有的非空值，免疫畏火的 nil 保持不变。条目显式字段最后生效，包含整表替换的招式。未知层级、分类值、特质或重复特质均拒收整包。
+- [Taxonomy](taxonomy.ex) 的 `catalog/0` 提供各级可选项及特质规则。内置种在编译期展开，配置种在加载时展开。场步直接使用 Species。捕食查询只依据目，食肉目或霸主龙目对食草目为真，不触发自动攻击。
+
+在仓库根目录的 IEx 中可查看部署目录。运行中用 `SceneServer.Movement.Scene.observe_mob(scene, id)` 查询实例的 `species_id`、`taxonomy` 和 `traits`。
+
+```elixir
+alias SceneServer.Mob.{Species, Taxonomy, Territories}
+catalog = Territories.load_file!("deploy/mobs/qinglan/territories.json") |> Territories.species_catalog()
+drake = Species.fetch!(catalog, "ember_drake")
+Taxonomy.ecologically_predatory?(drake, catalog.deer)
+```
 
 ### 领地与掉落
 
@@ -106,7 +124,7 @@ Slice 2A 的 [实跑记录](../../../../../docs/10-active/mob/2026-12-14-mob-sys
 
 生产单场和拓扑显式启用 `mob_loot_enabled`。独立 Scene 和纯 Field 默认关闭，直接使用 Field 或 Runtime 时以 `loot_enabled: true` 开启。仅服务端确认的玩家控制者参与归属。工具命中、投射物直击和爆发按实际接纳的等效外伤与正热量，以毫焦为单位按角色累计。NPC 命中仍可造成伤害并建立仇恨。归巢成功或脱战后原地痊愈时清空贡献，与坐标无关。最高贡献者确定分配队伍，同分优先最后造成伤害者，其余取最小角色号。环境独立致死不发奖。
 
-材料项的 `rarity` 省略时为 `"common"`，另可选 `"rare"`。青岚秘术师保留常规 91，材料 23 以 40% 概率掉落 12,288 单位。击杀归属者必入名单；其余队员使用最近一拍本场在线玩家脚点，距击杀点 XYZ 不超过 40 m 或本场有正贡献即可。NPC 不参与。Scene 在离场、移交迁出和 Player DOWN 时撤销后续在场资格，已冻结的击杀和投票名单不变。Runtime 按任务引用保留冻结的击杀事实，直接监视单个 Party 查询任务。查询结果、任务退出和 100 ms 超时中只有最先到达者触发分配，超时会终止查询。失败记录 `mob_loot_party_unavailable` 并只结算归属者。铜币总额均分，余数从击杀键确定的起点按角色号循环分配。常规材料按角色独立抽取，个人双账本键为 `<生命键>:p:<cid>`。单人稀有物并入同笔材料。
+材料项的 `rarity` 省略时为 `"common"`，另可选 `"rare"`。青岚秘术师保留常规 91，材料 23 以 40% 概率掉落 12,288 单位。绯翼幼龙的稀有萤石（23）以 55% 概率掉落 16,384 单位。击杀归属者必入名单；其余队员使用最近一拍本场在线玩家脚点，距击杀点 XYZ 不超过 40 m 或本场有正贡献即可。NPC 不参与。Scene 在离场、移交迁出和 Player DOWN 时撤销后续在场资格，已冻结的击杀和投票名单不变。Runtime 按任务引用保留冻结的击杀事实，直接监视单个 Party 查询任务。查询结果、任务退出和 100 ms 超时中只有最先到达者触发分配，超时会终止查询。失败记录 `mob_loot_party_unavailable` 并只结算归属者。铜币总额均分，余数从击杀键确定的起点按角色号循环分配。常规材料按角色独立抽取，个人双账本键为 `<生命键>:p:<cid>`。单人稀有物并入同笔材料。
 
 多人稀有物按命中顺序从 0 编号，`<生命键>:r:<序号>` 兼作会话号和材料入账键。Runtime 在 10 Hz 场步推进纯值 LootRoll。从击杀时的场时间起算，默认 60 秒，测试可在 Scene 注入正整数 `roll_timeout_ms`。全票立即结算，到期未投自动贪婪，需求优先，只有最高非放弃档掷 1–99 点，全放弃无奖励。活动上限 256，溢出显式失败。结算保留最近 32 条，进程退出后会话与记录不恢复。
 
@@ -131,7 +149,7 @@ bin/voxim_server rpc 'Code.eval_string(File.read!("/srv/voxim/mobs/register.exs"
 bin/voxim_server rpc '{:ok, route} = WorldServer.Movement.route(1); IO.inspect(SceneServer.Movement.Scene.observe_mobs(route.scene_ref))'
 ```
 
-青岚包在 Scene 1 登记五个领地，合计上限 23 只。每个候选点只读自身宏格列，在锚点上下 16 层按最近可站立脚高落地。液体、细化和未知格不作落脚依据。脚点经玩家地块与青岚主权城区检查后才生成。无地面或受保护可换点，读取失败中止本轮。查看 `mob_spawn` 的 species、pos、territory_id 以及 `mob_spawn_skipped` 的 reason。入场玩家靠近活跃野怪时收到 kind 2、中文物种名与胶囊中心。
+青岚包在 Scene 1 登记七个领地，六种生物合计上限 30 只。每个候选点只读自身宏格列，在锚点上下 16 层按最近可站立脚高落地。液体、细化和未知格不作落脚依据。脚点经玩家地块与青岚主权城区检查后才生成。无地面或受保护可换点，读取失败中止本轮。查看 `mob_spawn` 的 species、pos、territory_id 以及 `mob_spawn_skipped` 的 reason。入场玩家靠近活跃野怪时收到 kind 2、中文物种名与胶囊中心。
 
 单场和本地、远端拓扑均传入 `sovereignty_enabled: true`。保护读取在同一任务内解析一次权威 World，并检查地块与主权，合计等待上限 500 ms。主权进程缺失或查询异常时拒绝生成。独立测试没有主权服务时显式传 `sovereignty_enabled: false`，地块检查依然有效。仅纯场夹具可使用 `Spawner.step/5` 直接采用预设脚高。
 

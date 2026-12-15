@@ -567,3 +567,31 @@ WSL Linux，Elixir 1.20.5、OTP 29。基线提交与本轮工作树文件散列�
 ### 17.3 物种 JSON 配置化 `xhigh` 终审放行（2026-12-15）
 
 - **服务端 `xhigh` 终审**：**A− 放行（零 P0 / 零 P1）**。16 份文件 SHA-256 与 11 个模块源码内存编译 MD5 全吻合；红测 0/8 转绿 8/8、Scene **188 项** + World **16 项**零编译警告通过、14 文件格式通过。独立复验 750 个新 ID 零 atom 增长、零感官受击存活无除零、9.49 m 向上射线命中 6 m 高目标与 28 m 高目标 g6 命中、合法胶囊与 255 字节 `EntityEnter` 往返、65536 字节与扁胶囊拒收。至此，**服务端与客户端均已实现 100% 声明式 JSON 配置化新增物种（零代码改动）**。
+
+## 18. 七级分类与正交特质（2026-12-15）
+
+- 目标为青岚新增两种幻想生物。前六级和特质由 Taxonomy 持有，种由 Species 的 id 标识。参考 [Type Object](https://gameprogrammingpatterns.com/type-object.html) 共享只读类型数据，限定为加载期展开，不增加实例状态、进程、缓存、逐帧查表或协议。现有 Runtime 负责目录替换与生存期，观察读取同一目录。
+- 按 [Map.merge/2](https://hexdocs.pm/elixir/Map.html#merge/2) 右值优先与 [Enum.reduce_while/3](https://hexdocs.pm/elixir/Enum.html#reduce_while/3) 顺序短路。原型和分类互斥，分类按固定级序、特质按列表顺序，最后显式字段覆盖。未知、重复或不完整输入由加载边界拒绝，调用方不恢复。捕食只查目，不改变战斗。
+- 验证矩阵为纯值合成、非法输入与原子计数、旧四种确定性外部项摘要、生产包城区与材料、真实 Scene 贴地和 ToolAction 击杀至尸体退场及队伍分配。每例重建场，沿用平地、工具、队籍与账本替身，映射领地到夹具并固定稀有掉落。共享目录跨场景、拓扑与投射物，复跑 §17.2 两组接缝防止装载或命中变化。WSL 日志写入 /tmp/mob-taxonomy/，不推断线上地形或客户端表现。
+
+### 18.1 实现与验收
+
+- 内置四种在编译时展开并保留种级差异，去掉新增元数据后，OTP 29 的确定性外部项 SHA-256 与改前一致（base.log）。青岚包原五处领地及四张掉落表与基线一致，新增苍蓝史莱姆、绯翼幼龙和对应领地。未指定的传热参数、招式时序等采用词典初值，后续平衡调整不改变合成顺序。
+- WSL 使用 Elixir 1.20.5 / OTP 29。首轮完成后 WSL 临时目录被清空。下列复验证据位于 `/tmp/mob-taxonomy/`，持久副本在 `/home/dyz/mob-taxonomy-6d9f8c27695f/`，version 记录基线，files.sha256 记录实测文件。apps/scene_server 中执行 `mix test --no-start --only taxonomy test/scene_server/mob/{taxonomy,territories,species_catalog,scene_integration}_test.exs`，改前 0/9，首轮实现 9/9。收紧非法输入断言、简化场景夹具后，以最终测试在隔离目录重放基线（red-replay.sh，离线重编 NIF 时追加 Cargo 路径），仍为 0/9（red.log），正式工作树 9/9（green.log）。
+- 根目录 `bash /tmp/mob-taxonomy/regress.sh` 在两应用执行 `MIX_ENV=test mix compile --warnings-as-errors`，均通过。七个改动的 Elixir 文件通过 `mix format --check-formatted`。apps/scene_server 下 `mix test --no-start --warnings-as-errors --include slow test/scene_server/mob/ test/scene_server/movement/{tool_action,tool_action_impulse_receipt,voxim_scene,voxim_aoi}_test.exs` 通过 195 项（scene.log）。apps/world_server 下 `mix test --no-start --warnings-as-errors test/world_server/topology_test.exs test/world_server/movement/{projectile_mob,projectile_scene_down,projectile_wiring}_test.exs` 通过 16 项（world.log）。
+- 根目录 `MIX_ENV=test mix run --no-start --no-compile /tmp/mob-taxonomy/verify.exs` 核对图鉴示例、逐项替换分类及六种生物叠加八特质的两种顺序（verify.log）。生产包核对完整圆盘避开主城区、材料白名单和 55% 稀有概率。真实 Scene 夹具将领地投到测试平地、稀有概率固定为 1，验证击杀、五秒发布窗和 16,384 单位投票分配。未验证生产地形实际落点、经济持久化、UE 表现或全应用测试。
+
+#### 静息热平衡审校
+
+参考 [EnergyPlus 双节点模型](https://bigladdersoftware.com/epx/docs/26-2/engineering-reference/occupant-thermal-comfort.html) 的核心与表皮分别收支平衡原则，使用现有 Mob.Body 积分和 SceneServer.Body.params/0 的组织阈值。只校准词典，保留现有 Body、Field 的剂量、休眠与贡献清除规则。先测六纲及青岚六种在 293.15 K 下的空场休眠与持续换热，另用真实 Scene 复现幼龙脱战后两名玩家的掉落归属。沿用平地、遮挡和账本替身。证据写入 WSL /home/dyz/mob-taxonomy-review/。
+
+- `Mob.Body.new/2` 初始皮温为目标核温减 3 K。正常皮温区间为 [272.60, 317.15) K，满生命还要求核温相对目标的偏差在 [−2, 3] K 内。原真龙纲起始皮温 322 K，首拍烧伤，导致 Field 持续活跃，且脱战后不满足完全痊愈条件。晶石构装纲在静风下持续换热 48 小时后核温低于目标 3.75 K，生命降到 75。
+- 真龙纲目标核温从 325 调至 315 K，晶石构装纲从 300 调至 295 K。保留六纲原代谢、导热、绝热及其余四纲目标，保留幼龙高热容、免疫畏火和火生特质。静风 48 小时后幼龙皮温约 312.94 K，核温偏差 +2.16 K，晶石构装皮温约 294.27 K，核温偏差 −0.48 K。史莱姆初始皮温 292 K，苍蓝史莱姆末态约 295.93 K。
+- 令 `l=/home/dyz/mob-taxonomy-review`。在 apps/scene_server 运行 `mix test --no-start --warnings-as-errors --only thermal_review test/scene_server/mob/{taxonomy,scene_integration}_test.exs`，改前 0/3（red-clean.log），改后 3/3（green.log，含额外两份测试文件的标签筛选）。Field 从活跃开始，观察者离开后空场推进 200 步，六纲与六种均休眠。Scene 中 8 号打出 100 J 后离场，掩体后留一名观察者维持 60 秒积分，痊愈后观察者离开，幼龙休眠。9 号再打出 10 J 后用场内热源致死，掉落从错误归属 8 号变为仅归属 9 号。
+- 在根目录运行 `MIX_ENV=test mix run --no-start --no-compile "$l/rest.exs"`，两档风速 0 和 1 m/s，关闭自然修复，步长 10 秒，记录初始和最终皮温、核温偏差、生命、烧伤与冻伤（before.log、after.log）。另用 `MIX_ENV=test mix run --no-start --no-compile "$l/rest-10hz.exs"` 复算静风下每样本 1,728,000 步（rest-10hz.log），均满生命、零剂量、未暴露。持续积分由 Body 验证，休眠期间场不再积分。未覆盖任意作者自定义覆盖、极端气候、生产持久化或客户端。
+- 根目录执行 `bash "$l/regress.sh"`，复用上文完整目标范围，Scene 198 项、World 16 项均通过，七文件格式检查和两应用测试环境零警告编译通过。结果见 status.log、scene.log、world.log、format.log 及两个编译日志，实测源码与青岚包指纹见 files.sha256。
+
+### 18.2 幻想生物七级分类与苍蓝史莱姆 / 绯翼幼龙双端 `xhigh` 终审放行（2026-12-15）
+
+- **服务端 `xhigh` 终审**：**A− 放行（零 P0 / 零 P1）**。8 份文件散列、10 个模块 BEAM MD5、7 文件格式及 Scene **198 项** + World **16 项**零编译警告记录全吻合；独立逐步复算 6 纲与青岚 6 物种 293.15 K 静风 48 小时合计 **20,736,000 步**均满血零烧冻伤、正常休眠；幼龙旧伤错奖与晶石构装失温均已关闭。
+- **客户端 `xhigh` 终审**：**放行（零 P0 / 零 P1）**。**零业务 C++ 改动**，仅通过 `ContentSource/Mobs/mob_assets.json` 与导入脚本接入 `苍蓝史莱姆`（`0.42/0.84 m`，含半透明果冻主材质 `M_VoximMob_Gel` 透出内部发光魔核与气泡）与 `绯翼幼龙`（`0.72/1.85 m`），新增 45 份 `Global system` 资产与 27 份 MI（222 项参数核实）；Automation **34/34 通过**，青岚 Windows CookList 自动收录 **36/36** 运行时资产、`M_VoximMob_Gel`、双骨架与全部新 MI（Paragon 严控 `168/1961`）；UE 5.8 D3D12 六物种全家福（`ue5_fantasy_6mobs_showcase.png`）与双消散图（`ue5_fantasy_dissolve_preview.png`）已目检验收。

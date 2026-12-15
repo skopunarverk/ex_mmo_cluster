@@ -1142,6 +1142,8 @@ defmodule SceneServer.Mob.Field do
 
         {:ok,
          Map.merge(view, %{
+           taxonomy: s.taxonomy,
+           traits: s.traits,
            has_attack_token?: match?(%{phase: :windup}, m.attack),
            attack_phase: m.attack.phase,
            action_seq: m.attack.seq,

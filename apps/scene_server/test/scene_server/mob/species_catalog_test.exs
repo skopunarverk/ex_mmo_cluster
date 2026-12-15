@@ -22,6 +22,24 @@ defmodule SceneServer.Mob.SpeciesCatalogTest do
     "attacks" => %{"melee_attack" => @bite}
   }
 
+  @tag :taxonomy
+  test "原型继承分类，词条先于显式字段" do
+    assert {:ok, catalog} =
+             Species.parse_catalog(%{
+               "ice_wolf" => %{
+                 "extends" => "wolf",
+                 "traits" => ~w(frost_pelt mana_core),
+                 "metabolic_w" => 99
+               }
+             })
+
+    s = catalog["ice_wolf"]
+    assert s.taxonomy == catalog.wolf.taxonomy
+    assert s.insulation_m2_k_per_w == 0.24 * 1.4 * 1.25
+    assert s.metabolic_w == 99.0
+    assert s.heat_fear_k == 420.0
+  end
+
   @tag :review
   test "半高不能小于半径，原型覆盖后同样生效" do
     assert {:ok, _} = Species.parse_catalog(%{"wolf" => %{"radius_m" => 0.5}})
@@ -81,7 +99,7 @@ defmodule SceneServer.Mob.SpeciesCatalogTest do
     assert Species.fetch!(:wolf).mass_kg == 45
 
     assert {:error, {"fawn", _}} =
-             Species.parse_catalog(%{"fawn" => Map.delete(full, "heat_fear_k")})
+             Species.parse_catalog(%{"fawn" => Map.drop(full, ["heat_fear_k", "taxonomy"])})
   end
 
   test "非法字段、未知原型及动作逐项拒收整包" do

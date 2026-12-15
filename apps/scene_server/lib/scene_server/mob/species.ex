@@ -7,6 +7,8 @@ defmodule SceneServer.Mob.Species do
   客户端依据 `species_id` 查本地骨骼网格与动画蓝图（D1=1b），服务端只按本目录推进权威规则。
   """
 
+  alias SceneServer.Mob.Taxonomy
+
   @type species_id :: :deer | :boar | :wolf | :arcanist | String.t()
   @type intelligence :: :low | :medium | :high
   @type temperament :: :timid | :territorial | :aggressive
@@ -50,10 +52,12 @@ defmodule SceneServer.Mob.Species do
   @fields @enforce_keys -- [:id]
   @attack_fields ~w(windup_ms recovery_ms cooldown_ms energy_j impulse_ns contact_kind range_m aim_max_deg)a
   @actions ~w(melee_attack charge pounce ranged_cast interrupt_cast)a
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [taxonomy: %{}, traits: []]
 
   @type t :: %__MODULE__{
           id: species_id(),
+          taxonomy: %{optional(atom()) => String.t()},
+          traits: [String.t()],
           name: String.t(),
           hit_zones: :whole | :humanoid,
           intelligence: intelligence(),
@@ -88,11 +92,58 @@ defmodule SceneServer.Mob.Species do
           stagger_trauma_delta: float() | nil
         }
 
-  @wolf_reach 2.3
-  @boar_reach 2.2
-  @caster_reach 2.0
-  @rush 10.5
-  @cast 18.0
+  # 编译时展开内置物种，只保留相对于分类词典的种级差异。
+  @definitions [
+    {~w(animalia chordata_quadruped mammalia herbivora cervidae cervus),
+     %{
+       id: :deer,
+       name: "荒原鹿",
+       heat_fear_k: 350.0,
+       stagger_trauma_delta: nil,
+       flee_life_threshold: 100,
+       cowardice: 0.95
+     }},
+    {~w(animalia chordata_quadruped mammalia omnivora suidae sus),
+     %{
+       id: :boar,
+       name: "荆棘野猪",
+       step_height_m: 0.8,
+       heat_fear_k: 430.0,
+       stagger_trauma_delta: 0.30,
+       cowardice: 0.15,
+       target_core_k: 311.8,
+       skin_heat_cap_j_k: 18_000.0,
+       core_heat_cap_j_k: 310_000.0,
+       core_skin_conductance_w_k: 28.0,
+       insulation_m2_k_per_w: 0.20,
+       surface_area_m2: 1.8,
+       metabolic_w: 150.0
+     }},
+    {~w(animalia chordata_quadruped mammalia carnivora canidae canis),
+     %{
+       id: :wolf,
+       name: "荒野灰狼",
+       step_height_m: 1.2,
+       flee_life_threshold: 28,
+       cowardice: 0.55,
+       skin_heat_cap_j_k: 10_000.0,
+       core_heat_cap_j_k: 135_000.0,
+       core_skin_conductance_w_k: 24.0,
+       insulation_m2_k_per_w: 0.24,
+       surface_area_m2: 1.25,
+       metabolic_w: 95.0
+     }},
+    {~w(animalia chordata_biped arcane_mortal arcanist_order ruin_coven gideon_mage),
+     %{id: :arcanist, name: "遗迹秘术师", heat_fear_k: 410.0, stagger_trauma_delta: 0.15}}
+  ]
+
+  @builtins Map.new(@definitions, fn {names, overrides} ->
+              taxonomy = Map.new(Enum.zip(Taxonomy.ranks(), names))
+              {:ok, attrs} = Taxonomy.compose(taxonomy, [])
+              values = Map.merge(attrs, overrides)
+              [] = @enforce_keys -- Map.keys(values)
+              {values.id, Map.put(values, :__struct__, __MODULE__)}
+            end)
 
   @doc "返回内置物种 ID 列表。"
   @spec ids() :: [species_id()]
@@ -100,223 +151,7 @@ defmodule SceneServer.Mob.Species do
 
   @doc "返回内置物种定义（BEAM 常量字面量，零运行时构造开销）。"
   @spec all() :: %{species_id() => t()}
-  def all do
-    %{
-      deer: %__MODULE__{
-        id: :deer,
-        hit_zones: :whole,
-        name: "荒原鹿",
-        intelligence: :low,
-        temperament: :timid,
-        radius_m: 0.45,
-        height_m: 1.5,
-        step_height_m: 1.0,
-        mass_kg: 65.0,
-        move_speed_mps: 6.5,
-        target_core_k: 311.5,
-        skin_heat_cap_j_k: 12_000.0,
-        core_heat_cap_j_k: 180_000.0,
-        core_skin_conductance_w_k: 26.0,
-        insulation_m2_k_per_w: 0.18,
-        surface_area_m2: 1.6,
-        metabolic_w: 115.0,
-        toughness_j: 420.0,
-        vision_range_m: 20.0,
-        vision_half_angle_deg: 75.0,
-        hearing_range_m: 26.0,
-        melee_range_m: 1.8,
-        preferred_range_m: 18.0,
-        max_attack_range_m: 1.8,
-        leash_radius_m: 36.0,
-        leash_grace_ms: 4_000,
-        unreachable_timeout_ms: 3_000,
-        assist_radius_m: 0.0,
-        heat_fear_k: 350.0,
-        flee_life_threshold: 100,
-        cowardice: 0.95,
-        stagger_trauma_delta: nil,
-        attacks: %{}
-      },
-      boar: %__MODULE__{
-        id: :boar,
-        hit_zones: :whole,
-        name: "荆棘野猪",
-        intelligence: :low,
-        temperament: :territorial,
-        radius_m: 0.55,
-        height_m: 1.1,
-        step_height_m: 0.8,
-        mass_kg: 110.0,
-        move_speed_mps: 5.4,
-        target_core_k: 311.8,
-        skin_heat_cap_j_k: 18_000.0,
-        core_heat_cap_j_k: 310_000.0,
-        core_skin_conductance_w_k: 28.0,
-        insulation_m2_k_per_w: 0.20,
-        surface_area_m2: 1.8,
-        metabolic_w: 150.0,
-        toughness_j: 900.0,
-        vision_range_m: 15.0,
-        vision_half_angle_deg: 55.0,
-        hearing_range_m: 14.0,
-        melee_range_m: @boar_reach,
-        preferred_range_m: 1.8,
-        max_attack_range_m: @rush,
-        leash_radius_m: 26.0,
-        leash_grace_ms: 5_000,
-        unreachable_timeout_ms: 4_500,
-        assist_radius_m: 8.0,
-        heat_fear_k: 430.0,
-        flee_life_threshold: 15,
-        cowardice: 0.15,
-        stagger_trauma_delta: 0.30,
-        attacks: %{
-          charge: %{
-            windup_ms: 600,
-            recovery_ms: 900,
-            cooldown_ms: 4000,
-            energy_j: 1100.0,
-            impulse_ns: 160.0,
-            contact_kind: :blunt,
-            range_m: @rush,
-            aim_max_deg: 20
-          },
-          melee_attack: %{
-            windup_ms: 400,
-            recovery_ms: 500,
-            cooldown_ms: 1200,
-            energy_j: 500.0,
-            impulse_ns: 25.0,
-            contact_kind: :blunt,
-            range_m: @boar_reach,
-            aim_max_deg: 60
-          }
-        }
-      },
-      wolf: %__MODULE__{
-        id: :wolf,
-        hit_zones: :whole,
-        name: "荒野灰狼",
-        intelligence: :medium,
-        temperament: :aggressive,
-        radius_m: 0.42,
-        height_m: 1.0,
-        step_height_m: 1.2,
-        mass_kg: 45.0,
-        move_speed_mps: 6.2,
-        target_core_k: 311.5,
-        skin_heat_cap_j_k: 10_000.0,
-        core_heat_cap_j_k: 135_000.0,
-        core_skin_conductance_w_k: 24.0,
-        insulation_m2_k_per_w: 0.24,
-        surface_area_m2: 1.25,
-        metabolic_w: 95.0,
-        toughness_j: 600.0,
-        vision_range_m: 22.0,
-        vision_half_angle_deg: 60.0,
-        hearing_range_m: 22.0,
-        melee_range_m: @wolf_reach,
-        preferred_range_m: 2.0,
-        max_attack_range_m: @rush,
-        leash_radius_m: 34.0,
-        leash_grace_ms: 6_000,
-        unreachable_timeout_ms: 5_500,
-        assist_radius_m: 16.0,
-        heat_fear_k: 380.0,
-        flee_life_threshold: 28,
-        cowardice: 0.55,
-        stagger_trauma_delta: 0.20,
-        attacks: %{
-          melee_attack: %{
-            windup_ms: 300,
-            recovery_ms: 400,
-            cooldown_ms: 1000,
-            energy_j: 350.0,
-            impulse_ns: 0.0,
-            contact_kind: :sharp,
-            range_m: @wolf_reach,
-            aim_max_deg: 55
-          },
-          pounce: %{
-            windup_ms: 500,
-            recovery_ms: 700,
-            cooldown_ms: 3200,
-            energy_j: 550.0,
-            impulse_ns: 48.0,
-            contact_kind: :sharp,
-            range_m: @rush,
-            aim_max_deg: 25
-          }
-        }
-      },
-      arcanist: %__MODULE__{
-        id: :arcanist,
-        hit_zones: :humanoid,
-        name: "遗迹秘术师",
-        intelligence: :high,
-        temperament: :aggressive,
-        radius_m: 0.4,
-        height_m: 1.8,
-        step_height_m: 1.0,
-        mass_kg: 72.0,
-        move_speed_mps: 4.8,
-        target_core_k: 310.0,
-        skin_heat_cap_j_k: 14_000.0,
-        core_heat_cap_j_k: 210_000.0,
-        core_skin_conductance_w_k: 30.0,
-        insulation_m2_k_per_w: 0.155,
-        surface_area_m2: 1.85,
-        metabolic_w: 110.0,
-        toughness_j: 680.0,
-        vision_range_m: 28.0,
-        vision_half_angle_deg: 65.0,
-        hearing_range_m: 20.0,
-        melee_range_m: @caster_reach,
-        preferred_range_m: 12.0,
-        max_attack_range_m: @cast,
-        leash_radius_m: 40.0,
-        leash_grace_ms: 8_000,
-        unreachable_timeout_ms: 7_500,
-        assist_radius_m: 18.0,
-        heat_fear_k: 410.0,
-        flee_life_threshold: 20,
-        cowardice: 0.35,
-        stagger_trauma_delta: 0.15,
-        attacks: %{
-          interrupt_cast: %{
-            windup_ms: 200,
-            recovery_ms: 400,
-            cooldown_ms: 3000,
-            energy_j: 400.0,
-            impulse_ns: 20.0,
-            contact_kind: :blunt,
-            range_m: @cast,
-            aim_max_deg: 20
-          },
-          ranged_cast: %{
-            windup_ms: 700,
-            recovery_ms: 500,
-            cooldown_ms: 2000,
-            energy_j: 600.0,
-            impulse_ns: 0.0,
-            contact_kind: :blunt,
-            range_m: @cast,
-            aim_max_deg: 15
-          },
-          melee_attack: %{
-            windup_ms: 300,
-            recovery_ms: 400,
-            cooldown_ms: 1000,
-            energy_j: 380.0,
-            impulse_ns: 0.0,
-            contact_kind: :blunt,
-            range_m: @caster_reach,
-            aim_max_deg: 55
-          }
-        }
-      }
-    }
-  end
+  def all, do: @builtins
 
   @doc "按物种 ID 获取权威配置。"
   @spec fetch(species_id()) :: {:ok, t()} | {:error, :unknown_species}
@@ -377,12 +212,26 @@ defmodule SceneServer.Mob.Species do
       true ->
         id = normalize(key)
 
-        with {:ok, initial} <- prototype(Map.fetch(attrs, "extends"), id, base),
-             {:ok, values} <- fields(Map.delete(attrs, "extends"), @fields, initial) do
+        {source, overrides} = Map.split(attrs, ~w(extends taxonomy traits))
+
+        with {:ok, initial} <- baseline(source, id, base),
+             {:ok, values} <- fields(overrides, @fields, initial) do
           if values.height_m / 2 >= values.radius_m,
             do: {:ok, struct!(__MODULE__, Map.put(values, :id, id))},
             else: {:error, :invalid_capsule}
         end
+    end
+  end
+
+  defp baseline(%{"extends" => _, "taxonomy" => _}, _, _),
+    do: {:error, :conflicting_species_sources}
+
+  defp baseline(%{"taxonomy" => ranks} = source, _, _),
+    do: Taxonomy.compose(ranks, Map.get(source, "traits", []))
+
+  defp baseline(source, id, base) do
+    with {:ok, attrs} <- prototype(Map.fetch(source, "extends"), id, base) do
+      Taxonomy.apply_traits(attrs, Map.get(source, "traits", []))
     end
   end
 

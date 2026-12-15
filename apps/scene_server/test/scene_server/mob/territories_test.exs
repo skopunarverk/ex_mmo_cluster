@@ -10,13 +10,16 @@ defmodule SceneServer.Mob.TerritoriesTest do
              SceneServer.Mob.Runtime.start(%{scene_id: 1, initial_territories: [%{}]})
   end
 
-  test "青岚五个领地覆盖四物种，整个圆盘避开创世城区" do
+  @tag :taxonomy
+  test "青岚七个领地覆盖六物种，整个圆盘避开创世城区" do
     pack = Territories.load_file!(@file_path)
     specs = Territories.for_scene(pack, 1)
-    assert Territories.species_catalog(pack) == Species.all()
+    catalog = Territories.species_catalog(pack)
+    assert map_size(catalog) == 6
+    assert Map.take(catalog, Species.ids()) == Species.all()
     assert Territories.for_scene(pack, 2) == []
-    assert length(specs) == 5
-    assert MapSet.new(specs, & &1.species_id) == MapSet.new([:wolf, :boar, :deer, :arcanist])
+    assert length(specs) == 7
+    assert MapSet.new(specs, & &1.species_id) == MapSet.new(Map.keys(catalog))
 
     genesis =
       Path.join(@deploy, "genesis/qinglan/genesis.json") |> File.read!() |> Jason.decode!()
@@ -31,9 +34,33 @@ defmodule SceneServer.Mob.TerritoriesTest do
     end
   end
 
-  test "青岚四物种材料都属于生产白名单" do
+  @tag :taxonomy
+  test "青岚六物种材料都属于生产白名单" do
     tables = Territories.load_file!(@file_path) |> Territories.loot_tables()
-    assert Enum.sort(Map.keys(tables)) == [:arcanist, :boar, :deer, :wolf]
+
+    assert Enum.sort(Map.keys(tables)) == [
+             :arcanist,
+             :boar,
+             :deer,
+             :wolf,
+             "azure_slime",
+             "ember_drake"
+           ]
+
+    assert %{
+             currency: %{min: 2, max: 5},
+             materials: [
+               %{material_id: 91, rarity: :common, min_units: 1, max_units: 2, chance: 0.65}
+             ]
+           } = tables["azure_slime"]
+
+    assert %{
+             currency: %{min: 14, max: 26},
+             materials: [
+               %{material_id: 91, rarity: :common, min_units: 2, max_units: 4, chance: 1.0},
+               %{material_id: 23, rarity: :rare, min_units: 16384, max_units: 16384, chance: 0.55}
+             ]
+           } = tables["ember_drake"]
 
     assert [
              %{material_id: 91, rarity: :common},
