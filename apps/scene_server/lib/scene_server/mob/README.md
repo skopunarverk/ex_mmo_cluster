@@ -26,7 +26,9 @@ mix test --no-start --include bench test/scene_server/mob/field_bench_test.exs
 ## Slice 2A · 主动战斗
 
 - [招式参数表与依据](../../../../../docs/10-active/mob/2026-12-14-mob-system-design.md#8-slice-2a-主动战斗与锚点)中的七组数值均为原创待标定，运行时只读 `Species.attacks`。鹿不攻击。猪与狼各有近战和一次远距攻击，秘术师有近战、远程和打断。Scene 缓存只有待处理请求数，不能证明动作槽处于前摇，真实场暂不选择打断，纯场可传 `casting?: true`。
-- `Attack` 用 Scene 毫秒维护 `idle → windup → recovery → idle`。锁定目标、招式、水平朝向与序号，共享两张令牌。出手当步释放令牌、写单招冷却并开始后摇。死亡、单击外伤超过硬直阈值、失联、换敌、回巢、逃跑或视线读取不可用会撤销前摇。后摇结束前仍由场调度，不因失联休眠。观察 `view.attack_phase`、`view.action_seq`、`view.attack` 内锁定信息与截止时间、`view.cooldowns` 绝对截止毫秒、`has_attack_token?` 和 `last_combat_contact_ms`。
+- 自定义近战按招式射程进入候选，突进需超出物种近战距离。远程物种按偏好距离站位，施法目标优先打断。史莱姆属使用 gel_bump、spring_pounce，幼龙属使用 claw_swipe、wing_pounce、fire_breath。吐息命中在一次 Player 受击中提交 45,000 J 组织热和 720 J 机械能，日志 `mob_attack_hit.heat_j` 与 `Player.hit_context/2` 的 tissue_k、body.life 可核对。
+- [动作协议与黄金样本](../../../../../docs/10-active/mob/2026-12-14-mob-system-design.md#19-可配置技能与观察者动作同步2026-12-15)使用 Movement Kind 6。与 EntityEnter、EntityLeave 共用可靠 `:control` 流（purpose 1），按同一观察者的发送顺序投递。只有当前 AOI 可见同一实体代次的本地观察者接收动作。Gate 按 Movement 编码动作，体素流（purpose 2）不承载动作。action_id 是动画键。phase 1、2、3 的 duration_ms 分别为前摇、后摇、零。前摇和终态序号为 2n−1 和 2n，n 为 action_seq。
+- `Attack` 用 Scene 毫秒维护 `idle → windup → recovery → idle`。锁定目标、整份招式规格、水平朝向与序号，共享两张令牌。同名热更从下一次前摇生效，删除技能立即取消其前摇并清除其冷却。近战侧槽和远程偏好距离受对应原型最大射程限制，后撤边界为接近留出一步空间。出手当步释放令牌、写单招冷却并开始后摇。死亡、单击外伤超过硬直阈值、失联、换敌、回巢、逃跑或视线读取不可用会撤销前摇。后摇结束前仍由场调度，不因失联休眠。观察 `view.attack_phase`、`view.action_seq`、`view.attack` 内锁定信息与截止时间、`view.cooldowns` 绝对截止毫秒、`has_attack_token?` 和 `last_combat_contact_ms`。
 - 导航、感知与招式距离均用 XYZ 脚点。Scene 与 Delivery 各自从本次玩家快照减去玩家半高。怪物由 Field.center/2 加物种半高，供 AOI EntityEnter、Snapshot、工具上下文及 Harm 来源使用。例：狼脚点 Y=1 m，发布中心 Y=1.5 m。
 - 出手按同拍完整身份取得玩家 PID。Runtime 监视短命 Delivery 进程，后者读取最新 hit_context，先判生命、距离与锁定角，再查遮挡，返回后重新按最新玩家生命和脚点复核距离与朝向，最后向 Player 的 receive_effect 入口投递一次。冲量等待 apply_tick 时场仍可推进。按 `runtime_epoch + mob_id + action_seq` 查 JSON 事件 `mob_attack_cancelled`、`mob_attack_release`、`mob_attack_hit`、`mob_attack_missed`、`mob_attack_rejected`。成功回执仅在存活、仍处于战斗且同目标时按 release_ms 取较新接触时间。过期命中标记 stale_contact。关闭战斗应看到 `combat_not_permitted`。
 - 前摇占证优先，新的合格攻击从目标最后获证者的下一位开始。未发证不移动游标，最后一只交战者离开即清理。无攻击资格的移动者轮用剩余侧槽。Runtime 的 Task.Supervisor 管理在途投递，按 `{mob_id, action_seq}` 关联监视通知和回执，退出时关闭投递任务。
@@ -78,7 +80,8 @@ Slice 2A 的 [实跑记录](../../../../../docs/10-active/mob/2026-12-14-mob-sys
       "extends": "wolf", "name": "洞穴毒蛛", "radius_m": 0.32,
       "height_m": 0.70, "move_speed_mps": 4,
       "attacks": {
-        "melee_attack": {
+        "venom_bite": {
+          "pattern": "melee", "anim_key": "attack",
           "windup_ms": 120, "recovery_ms": 200, "cooldown_ms": 700,
           "energy_j": 280, "impulse_ns": 0, "contact_kind": "sharp",
           "range_m": 1.7, "aim_max_deg": 60
@@ -97,7 +100,7 @@ Slice 2A 的 [实跑记录](../../../../../docs/10-active/mob/2026-12-14-mob-sys
 - 键匹配 `^[a-z][a-z0-9_]{0,31}$`。内置 `deer/boar/wolf/arcanist` 可直接改参数。自定义 ID 保留字符串，未指定 `extends` 或 `taxonomy` 时须填齐 [Species](species.ex) 除 id 外的全部必填字段，允许为空的字段也须显式写 null。原型只取基线中的内置物种，上例蜘蛛仍是 45 kg。装备、掉落和客户端资产不随原型继承。
 - `name` 必须是有效 UTF-8，去掉首尾空白后非空，原始长度最多 255 字节。继承和覆盖后的垂直胶囊必须满足 `height_m >= 2 × radius_m`，高度包含上下端盖。听距或视距为零时对应感官无贡献，受击仍建立仇恨。
 - 工具按目录射程查询。Field 从当前场的最大半高推导脚点搜索盒，再按球与胶囊是否相交筛选，包含相切。最终命中仍由 g5 射线或 g6 判定区裁决。
-- `attacks` 整表替换，空对象表示不攻击。动作仅可选 `melee_attack/charge/pounce/ranged_cast/interrupt_cast`，每招字段齐全。任一未知键、非法数值或未知物种引用均拒绝整包。可先调用 `SceneServer.Mob.Territories.load_file!(path)` 检查。
+- `attacks` 整表替换，空对象表示不攻击。技能 ID 匹配 `^[a-z][a-z0-9_]{0,31}$`。自定义 ID 保留字符串，必须提供 `pattern`（`melee`、`gap_closer`、`ranged`、`interrupt`）。旧五个内置名保留原子及缺省原型，见 `Taxonomy.patterns/0`。`anim_key` 缺省取技能名，限 1..64 字节 UTF-8，不允许 NUL。`heat_j` 默认为零。机械能、冲量、热量下限为零，上限分别为 10⁷ J、10⁶ N·s、10⁸ J。射程大于零且不超过 200 m。前摇、后摇和冷却均限 0..60_000 ms。任一未知键、非法数值或未知物种引用均拒绝整包。可先调用 `SceneServer.Mob.Territories.load_file!(path)` 检查。
 - 启动和在线登记按物种、掉落、领地的顺序处理。脚本仅操作包内领地涉及的场。未提供 species 时保留在线目录，提供时安装含四个内置物种的完整目录。删除仍被领地或存量个体引用的物种返回 `{:error, {:species_in_use, id}}`，须先移除领地并等个体退休。更新不重建身体，后续读取采用新参数，撤掉前摇中的招式会取消该次攻击。
 
 ### 分类与特质

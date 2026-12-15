@@ -44,6 +44,19 @@ defmodule MmoContracts.Movement.Codec do
          impulse_ns: :vec3,
          source_kind: :u8
        ]},
+    6 =>
+      {Movement.ActionCue,
+       [
+         identity: :identity,
+         server_tick: :u64,
+         entity_id: :u64,
+         entity_epoch: :u64,
+         life_generation: :u64,
+         cue_seq: :u64,
+         action_id: :utf8,
+         phase: :u8,
+         duration_ms: :u16
+       ]},
     3 =>
       {Movement.Snapshot,
        [
@@ -112,6 +125,16 @@ defmodule MmoContracts.Movement.Codec do
        }) do
     mag2 = jx * jx + jy * jy + jz * jz
     true = tick > 0 and seq > 0 and kind in 0..3 and mag2 > 0.0
+    :ok
+  end
+
+  defp accept_m1(%Movement.ActionCue{} = cue) do
+    true =
+      cue.life_generation > 0 and cue.cue_seq > 0 and cue.phase in 1..3 and
+        cue.duration_ms <= 60_000
+
+    # Wire 的 :utf8 已验证二进制编码。
+    true = Movement.ActionCue.valid_key_bytes?(cue.action_id)
     :ok
   end
 

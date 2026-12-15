@@ -71,11 +71,11 @@ defmodule SceneServer.Mob.Field do
       {:error, {:species_in_use, referenced}}
     else
       {mobs, events} =
-        for {id, %{attack: %{phase: :windup, name: action}} = m} <- f.mobs,
-            not is_map_key(catalog[m.species_id].attacks, action),
+        for {id, m} <- f.mobs,
+            m.attack.phase == :windup or map_size(m.attack.cooldowns) > 0,
             reduce: {f.mobs, []} do
           {mobs, events} ->
-            {m, events} = Attack.cancel(m, :species_updated, events)
+            {m, events} = Attack.update_skills(m, catalog[m.species_id].attacks, events)
             {Map.put(mobs, id, m), events}
         end
 
@@ -519,7 +519,7 @@ defmodule SceneServer.Mob.Field do
         {state, reason, clock} =
           Tactics.classify(frame, broken, now, dt)
 
-        {m, events} = Attack.advance(m, frame.species, state, now, events)
+        {m, events} = Attack.advance(m, state, now, events)
         {Map.merge(frame, %{mob: m, state: state, reason: reason, unreachable: clock}), events}
       end)
 
@@ -636,6 +636,7 @@ defmodule SceneServer.Mob.Field do
           frame = %{
             mob: updated,
             species: s,
+            step_m: s.move_speed_mps * Body.movement_factor(body, s) * dt,
             target: target,
             danger: danger,
             zones: zones,
@@ -752,11 +753,16 @@ defmodule SceneServer.Mob.Field do
 
     m = frame.mob
 
-    m =
+    {m, events} =
       case frame.species.attacks[action] do
-        nil -> m
-        spec when m.attack.phase == :idle -> Attack.start(m, action, spec, frame.target, env.now)
-        _ -> m
+        nil ->
+          {m, events}
+
+        spec when m.attack.phase == :idle ->
+          Attack.start(m, action, spec, frame.target, env.now, events)
+
+        _ ->
+          {m, events}
       end
 
     {pos, yaw} =
@@ -767,9 +773,7 @@ defmodule SceneServer.Mob.Field do
         goal != nil ->
           boost = if action in [:return_home, :flee_threat, :flee_heat], do: 1.25, else: 1.0
 
-          limit =
-            frame.species.move_speed_mps * Body.movement_factor(m.body, frame.species) * dt *
-              boost
+          limit = frame.step_m * boost
 
           d =
             if frame.target && goal == frame.target.pos,
@@ -834,7 +838,7 @@ defmodule SceneServer.Mob.Field do
   defp remaining_routes(%{routes: routes}, _, _) when map_size(routes) == 0, do: routes
 
   defp remaining_routes(m, goal, s) do
-    ranged = is_map_key(s.attacks, :ranged_cast)
+    ranged = Tactics.ranged?(s)
 
     Map.reject(m.routes, fn
       {:target, _} when not ranged -> false
@@ -910,7 +914,7 @@ defmodule SceneServer.Mob.Field do
   defp obstructed(frame, :flank_slot, env, dt, events, _) do
     m = frame.mob
     t = frame.target
-    reach = frame.species.melee_range_m
+    reach = Tactics.melee_reach(frame.species)
 
     if t.distance_m <= reach do
       {frame, :hold_position, nil, %{}, events}

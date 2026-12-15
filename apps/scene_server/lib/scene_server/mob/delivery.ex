@@ -19,16 +19,32 @@ defmodule SceneServer.Mob.Delivery do
         actor: actor,
         target: target,
         part: :torso,
-        request_id: elem(key, 4),
-        impact: Map.take(spec, [:energy_j, :impulse_ns, :contact_kind])
+        request_id: elem(key, 4)
       }
 
-      submit(player, effect, @timeout_ms)
+      submit(player, payload(effect, spec, yaw), @timeout_ms)
     else
       true -> {:miss, :occluded}
       {:unavailable, reason} -> {:rejected, reason}
       other -> other
     end
+  end
+
+  # 热与机械伤害走同一个效果键，Player 的热作用入口使用向量冲量。
+  defp payload(effect, %{heat_j: heat} = spec, yaw) when heat > 0 do
+    mechanical = %{energy_j: spec.energy_j, contact_kind: spec.contact_kind, part: effect.part}
+    hit = Map.merge(effect, %{q_j: heat, mechanical: mechanical})
+
+    if spec.impulse_ns > 0 do
+      impulse = {spec.impulse_ns * :math.cos(yaw), 0.0, spec.impulse_ns * :math.sin(yaw)}
+      Map.merge(hit, %{impulse_ns: impulse, source_kind: 1})
+    else
+      hit
+    end
+  end
+
+  defp payload(effect, spec, _) do
+    Map.put(effect, :impact, Map.take(spec, [:energy_j, :impulse_ns, :contact_kind]))
   end
 
   @doc "通过 Player 的 receive_effect 接纳入口提交，明确区分拒绝、移交与未知结果。"

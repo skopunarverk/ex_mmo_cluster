@@ -156,7 +156,7 @@ stateDiagram-v2
   recovery --> idle: 后摇到期
 ```
 
-参数均为原创待实玩标定，部署值以 Species 为准。距离为脚点间 XYZ，角度为水平半角，冲锋及扑击保留 3.5 m 起点。鹿无攻击。单次外伤增量严格超过阈值才打断。
+参数均为原创待实玩标定，部署值以 Species 为准。距离为脚点间 XYZ，角度为水平半角，突进原型（含冲锋及扑击）要求距离严格大于物种 melee_range_m 且不超过该招 range_m。鹿无攻击。单次外伤增量严格超过阈值才打断。
 
 | 物种与招式 | 前摇/后摇/冷却 ms | J | N·s | 接触 | m | 度 | 硬直阈值 |
 |---|---|---:|---:|---|---:|---:|---:|
@@ -595,3 +595,42 @@ WSL Linux，Elixir 1.20.5、OTP 29。基线提交与本轮工作树文件散列�
 
 - **服务端 `xhigh` 终审**：**A− 放行（零 P0 / 零 P1）**。8 份文件散列、10 个模块 BEAM MD5、7 文件格式及 Scene **198 项** + World **16 项**零编译警告记录全吻合；独立逐步复算 6 纲与青岚 6 物种 293.15 K 静风 48 小时合计 **20,736,000 步**均满血零烧冻伤、正常休眠；幼龙旧伤错奖与晶石构装失温均已关闭。
 - **客户端 `xhigh` 终审**：**放行（零 P0 / 零 P1）**。**零业务 C++ 改动**，仅通过 `ContentSource/Mobs/mob_assets.json` 与导入脚本接入 `苍蓝史莱姆`（`0.42/0.84 m`，含半透明果冻主材质 `M_VoximMob_Gel` 透出内部发光魔核与气泡）与 `绯翼幼龙`（`0.72/1.85 m`），新增 45 份 `Global system` 资产与 27 份 MI（222 项参数核实）；Automation **34/34 通过**，青岚 Windows CookList 自动收录 **36/36** 运行时资产、`M_VoximMob_Gel`、双骨架与全部新 MI（Paragon 严控 `168/1961`）；UE 5.8 D3D12 六物种全家福（`ue5_fantasy_6mobs_showcase.png`）与双消散图（`ue5_fantasy_dissolve_preview.png`）已目检验收。
+
+## 19. 可配置技能与观察者动作同步（2026-12-15）
+
+- Species 接纳整表，技能 ID 只在五个内置名上使用既有原子。按 [Elixir String.to_atom](https://hexdocs.pm/elixir/String.html#to_atom/1) 的原子不可回收约束，自定义键始终保留二进制。技能原型管选招，动画键只管表现，热量通过 Player 的 q_j 与 mechanical 同次裁决。
+- Attack 拥有技能时序，每次攻击的前摇序号为 2n−1，释放或取消为 2n。Runtime 发布表现事件，ReplicationWorker 在其有序队列中按本地 AOI 的实体 ID 和 epoch 过滤。依据 [OTP 信号顺序](https://www.erlang.org/doc/system/ref_man_processes.html#signals) 与 [RFC 9000 §2](https://www.rfc-editor.org/rfc/rfc9000.html#section-2)，三阶段与 EntityEnter、EntityLeave 同走可靠 control 流（purpose 1），离场或断开后不补播。客户端按身份与生命代次隔离，动作不裁决伤害。
+- Domain 2 Kind 6，大端，identity=(1,2,3)，server_tick=42，entity_id=99，entity_epoch=7，life_generation=1，cue_seq=1，action_id=attack_breath，phase=1，duration_ms=900。完整 M1 帧（不含流封装）如下。
+
+```text
+FF0001020600000052000000000000000100000000000000020000000000000003000000000000002A0000000000000063000000000000000700000000000000010000000000000001000D61747461636B5F627265617468010384
+```
+
+验证计划：WSL 纯协议固定帧及越界拒收、目录与战术纯测试、真实 Scene/Player 手动时钟和可靠出站收件箱验证近远观察者、热伤与取消。沿用平地和视线替身。因涉及伤害与复制接缝，复跑野怪、移动工具和 World 投射物回归。日志放在 /home/dyz/mob-skills-cue/，不含 UE 播放及真实 QUIC 连接验收。
+
+### 19.1 服务端验证
+
+- 前摇按 windup_ms 发 phase 1，释放按 recovery_ms 发 phase 2，取消发 phase 3 和零时长。撤销回执沿用原战斗事件，由 Attack 用提交前的槽位派生提示，因此热更删除技能也能沿用原键。热技能如有冲量，按锁定水平朝向提交向量。绯翼幼龙的吐息冲量为零。
+- 目录测试覆盖 0、2、3、4 招和额外 500 个自定义名（原子数不变）。原四物种摘要只排除新字段，比对原摘要值。继承狼的 25 m 远程招式在 24 m 锁敌时曾误选追逐，现按最长招式扩大遮挡查询上限。施法打断用纯场输入验证，当前 Scene 玩家投影尚无 casting?。
+- WSL 从仓库根运行 `bash /home/dyz/mob-skills-cue/regress.sh rerun-01`，后续使用新目录名。另在 apps/mmo_contracts 运行 `env -u M1_CAPTURE_TARGET mix test --no-start --warnings-as-errors test/mmo_contracts/voxim_m1_contract_test.exs`。证据位于 /home/dyz/mob-skills-cue/，红测见 red-wire.log、red-scene.log、red-range.log，末轮见 final/ 下日志、head 和 files.sha256。
+- 协议 6 项、M1 20 项、Scene 214 项（含额外复制回归）、World 16 项通过。真实 Scene 中，玩家 20 收到幼龙 900 ms 前摇及 650 ms 释放提示，组织温度上升且生命下降，86 m 处的玩家 22 未收提示。狼受 200 J 硬直、5000 J 死亡均发取消。Gate 测试环境零警告编译通过。协议与 Scene 文件格式通过，Gate 整文件格式仅报并行工作第 412 行缺空格，按授权保留该行。
+
+#### 技能表审查与修复
+
+本轮先从协议、目录与纯场复现 NUL、极大数值、同名热更、技能移除和短射程停步，再从真实 Scene 的玩家 BodyState 判定烧伤。使用独占平地快照、World 读取替身、Scene 手动时钟及 Player 自有身体时钟。当前 ActionCue **仅向本区本地 AOI 观察者分发**，不跨邻区转送。
+
+- 数值遵循 [OTP 浮点表示](https://www.erlang.org/doc/system/data_types.html#floating-point-numbers)。有限输入的平方或累加仍可能溢出。目录接纳时按本轮限额约束机械能、冲量、热量为 0..10⁷ J、0..10⁶ N·s、0..10⁸ J，射程为 (0, 200] m，前摇、后摇、冷却为 0..60,000 ms。目录和 Movement 解码各在本边界验证 UTF-8，共用 ActionCue 的长度及 NUL 限制。不改变既有帧布局。
+- 进入前摇时保留不可变规格，释放不再查表。同名热更从下一次出招生效，删招仍触发取消。换表时按现有技能键[过滤](https://hexdocs.pm/elixir/Map.html#filter/2)冷却。验证旧攻击按 350 J、无热、400 ms 后摇和 1,000 ms 冷却完成，下一次使用新动画。另用 128 次换表逐次出手，冷却键始终只含当前招式，最终空表无残留。
+- 参照 [NavigationAgent3D 到达距离与过冲](https://docs.godotengine.org/en/stable/classes/class_navigationagent3d.html#class-navigationagent3d-property-target-desired-distance)，侧槽及受阻停步点按近战射程限制，远程偏好距离按最远远程招式限制，后撤阈值与评分使用同一步长。狼 1.5 m、秘术师 3、5、8 m 均从 10 m 锁敌，在 100 步内进入有效射程释放。5 m 反例单独复现了刚进射程又退出的问题。
+- 真实 Scene 通过平地快照 property_context 开启 293.15 K 气候，Player 自有 1 Hz 时钟完成积分。绯翼幼龙吐息前无烧伤，命中后生命下降、组织升温，受击上下文与可靠 BodyState 都出现 trauma.thermal.burn。该夹具不包含真实 World 接触换热、UE 播放或 QUIC 传输。
+- WSL 在仓库根令 `L=/home/dyz/mob-skills-cue/review`，运行 `bash "$L/regress.sh" rerun-01`，另在 apps/scene_server 运行 `MIX_ENV=test mix run --no-start --no-compile "$L/rotate.exs"`。红测记录见 red-wire.log、red-scene.log、boundary.log，气候用例改前为未启用积分的场景。末轮 final/ 协议 26、Scene 222（含本次 8 项）、World 16 均在 warnings-as-errors 下通过，轮换记录见 rotation.log。Gate 编译和本轮改动文件格式通过，Gate 整文件仍仅第 412 行格式不符。工作树清单见 final/files.sha256。
+- 另在仓库根执行 `bash "$L/all.sh" full-02` 可复跑三个应用全部测试目录，含 slow，单应用四路 ExUnit，限时 480 秒。原始结果见 full/，mmo_contracts 370 通过，Scene 580/608，World 98/121，另跳过 1 项未提供 SEKAI_HIERARCHY 的跨仓样本。独占 PostgreSQL 已停止。复跑 `bash "$L/instrumentation.sh" instrument-02`、`bash "$L/timeline.sh" timeline-02`、`bash "$L/peers.sh" peers-02` 补齐 IS/E1 夹具和本机主机名对应的回环地址。instrumentation/test.log 4 项、peers.log 2 项通过，timeline.log 8 项断言通过但 canonical_deltas_after/2 警告导致命令非零退出。
+- 全目录仍未通过。Scene 的 15 项 CastAction 夹具缺 profile，1 项 Intent 预制件错误码不符。World 的 16 项测试仍引用不可用的 WorldServer.Genesis 系列模块，4 项经济测试收到 service_unavailable，1 项 p0_body_world_test.exs 仍按五元组匹配实际六元组 sample。另有测试文件筛选、浮点零匹配及旧接口编译警告。上述文件不在本次改动范围内。
+
+#### 动作与实体生命周期同流（2026-12-15）
+
+依据 [RFC 9000 §2.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-2.2)，QUIC 只保证同一流内字节有序。ActionCue 与 EntityEnter、EntityLeave 由同一观察者 worker 串行投递到可靠 control 流。验收复用真实 Replication、AOI、Outbound 和 Scene，按收件先后核对同一 tick 内的重入，并在 Gate 的体素流忙时截取控制流发送字节，比对 §19 黄金帧。无需创建 QUIC 连接。
+
+- Gate 在通用 Session 编码分支之前识别 purpose 1 的 Movement.ActionCue，按原 Domain 2、Kind 6 编码。purpose 2 不再承载动作，SpeedScale、Impulse 与体素消息的路由不变。控制流无需等体素流的大帧发完，连接级流控与总排队配额仍共享。
+- 反例记录位于 WSL `/home/dyz/mob-skills-cue/review-control/`。改前 red-scene.log 显示进入、动作、离开、重入的 purpose 依次为 1、2、1、1，red-gate-send.log 显示控制流误入 Session 编码器。改后同一模拟拍 42 的四条消息按此顺序全部进入 purpose 1，重入时可见代次由 1 升至 2，离场后到重入前的动作不下发。Gate 回调在 purpose 2 忙、控制流已打开时，提交 4 字节大端长度和 91 字节黄金帧，体素队列为空。使用传输发送替身，未测真实网络时延。
+- 在仓库根运行 `bash /home/dyz/mob-skills-cue/review-control/regress.sh rerun-01`，原始记录见同目录 final/。全量协议 370、Scene 专项 223、World 专项 16、Gate 队列与编码 6 项在 warnings-as-errors 下全部通过，Gate 编译通过。Worker 与本轮测试文件格式通过，Gate 整文件格式仍仅报未修改的第 412 行。gate.diff 记录本次唯一分支移动。

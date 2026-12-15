@@ -5,6 +5,7 @@ defmodule SceneServer.Mob.Runtime do
   import SceneServer.Mob.Field, only: [center: 2]
 
   alias SceneServer.Mob.{
+    Attack,
     Body,
     Delivery,
     Field,
@@ -259,7 +260,7 @@ defmodule SceneServer.Mob.Runtime do
     sensed =
       for p <- players,
           Map.get(p, :alive, true),
-          do: Map.merge(p, %{casting?: false, hostile?: true, noise_level: 0.0})
+          do: p |> Map.put_new(:casting?, false) |> Map.merge(%{hostile?: true, noise_level: 0.0})
 
     # 受击回调也消费最近一拍的在线名单。倒地不影响分配，但不进入 AI 感知。
     loot_players =
@@ -314,7 +315,7 @@ defmodule SceneServer.Mob.Runtime do
     }
 
     next = expire_rolls(%{next | loot_players: loot_players})
-    next = dispatch_events(next, spawns ++ events, players)
+    next = dispatch_events(next, spawns ++ events, players, s.field.mobs)
     publish(next)
     send(s.owner, {:mob_tick_done, self()})
     {:noreply, next}
@@ -420,8 +421,7 @@ defmodule SceneServer.Mob.Runtime do
   def handle_call({:put_species, catalog}, _, s) do
     case Field.put_species(s.field, catalog) do
       {:ok, field, events} ->
-        log_events(s, events)
-        {:reply, :ok, %{s | field: field}}
+        {:reply, :ok, dispatch_events(%{s | field: field}, events, [], s.field.mobs)}
 
       error ->
         {:reply, error, s}
@@ -493,8 +493,7 @@ defmodule SceneServer.Mob.Runtime do
   def handle_call({:taunt, id, key, pos, lock}, _, s) do
     case Field.taunt(s.field, id, key, pos, lock, s.now) do
       {:ok, field, events} ->
-        log_events(s, events)
-        {:reply, :ok, %{s | field: field}}
+        {:reply, :ok, dispatch_events(%{s | field: field}, events, [], s.field.mobs)}
 
       error ->
         {:reply, error, s}
@@ -544,7 +543,7 @@ defmodule SceneServer.Mob.Runtime do
           {:reply, {:error, :request_expired}, s}
         else
           {:reply, {:ok, receipt(s, id, r)}, %{s | field: field},
-           {:continue, {:mob_hit, id, actor.cid, r}}}
+           {:continue, {:mob_hit, id, actor.cid, r, s.field.mobs}}}
         end
 
       error ->
@@ -553,7 +552,7 @@ defmodule SceneServer.Mob.Runtime do
   end
 
   @impl true
-  def handle_continue({:mob_hit, id, source_id, r}, s) do
+  def handle_continue({:mob_hit, id, source_id, r, previous}, s) do
     log(s, :mob_hit, id, %{
       source_id: source_id,
       part: r[:part],
@@ -563,7 +562,7 @@ defmodule SceneServer.Mob.Runtime do
       effect_id: inspect(r.effect_id)
     })
 
-    s = dispatch_events(s, r.events, [])
+    s = dispatch_events(s, r.events, [], previous)
     if r.status_after == :dead, do: publish(s)
     {:noreply, s}
   end
@@ -830,8 +829,17 @@ defmodule SceneServer.Mob.Runtime do
   end
 
   # 只有本步释放时需要按完整身份取 PID。闭包不携带场或玩家表。
-  defp dispatch_events(s, events, players) do
+  defp dispatch_events(s, events, players, previous) do
     Enum.reduce(events, s, fn
+      {:mob_attack_cancelled, id, seq, _} = event, acc ->
+        log_event(acc, event)
+        broadcast_cue(acc, Attack.cancel_cue(previous[id], seq))
+        acc
+
+      {:mob_action_cue, _, _, _, _, _, _} = cue, acc ->
+        broadcast_cue(acc, cue)
+        acc
+
       {:mob_loot_eligible, id, species, territory, life, cid, pos, contributors}, acc ->
         grant_loot(acc, id, species, territory, life, cid, pos, contributors)
 
@@ -1170,14 +1178,20 @@ defmodule SceneServer.Mob.Runtime do
     end
   end
 
-  defp settled(s, p, facts, {:hit, %{body: body, target_id: target}}) do
+  defp settled(s, p, facts, {:hit, receipt}) do
+    hit =
+      case receipt do
+        %{body: body, target_id: target} -> %{target_id: target, life: body.life}
+        %{q_j: heat, target: target} -> %{target_id: target.id, heat_j: heat}
+      end
+
     {field, current?} = Field.confirm_hit(s.field, p.mob_id, p.target_key, p.release_ms)
 
     log(
       s,
       :mob_attack_hit,
       p.mob_id,
-      Map.merge(facts, %{target_id: target, life: body.life, stale_contact: not current?})
+      Map.merge(facts, Map.put(hit, :stale_contact, not current?))
     )
 
     %{s | field: field}
@@ -1204,7 +1218,19 @@ defmodule SceneServer.Mob.Runtime do
     s
   end
 
-  defp log_events(s, events), do: Enum.each(events, &log_event(s, &1))
+  defp broadcast_cue(s, {:mob_action_cue, id, life, seq, key, phase, duration}) do
+    Replication.broadcast_action_cue(s.replication, %MmoContracts.Movement.ActionCue{
+      identity: nil,
+      server_tick: s.tick,
+      entity_id: entity_id(s, id),
+      entity_epoch: s.runtime_epoch,
+      life_generation: life,
+      cue_seq: seq,
+      action_id: key,
+      phase: phase,
+      duration_ms: duration
+    })
+  end
 
   defp territory_label(id) when is_binary(id), do: id
   defp territory_label(id), do: inspect(id)

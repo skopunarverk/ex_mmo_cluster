@@ -10,6 +10,17 @@ defmodule SceneServer.Mob.Taxonomy do
   @rush 10.5
   @cast 18.0
 
+  @patterns %{
+    melee_attack: :melee,
+    charge: :gap_closer,
+    pounce: :gap_closer,
+    ranged_cast: :ranged,
+    interrupt_cast: :interrupt
+  }
+
+  @doc "内置动作键及其省略原型时的默认值。"
+  def patterns, do: @patterns
+
   @catalog %{
     kingdom: %{
       "animalia" => %{heat_fear_k: 380.0, stagger_trauma_delta: 0.20},
@@ -147,6 +158,9 @@ defmodule SceneServer.Mob.Taxonomy do
         unreachable_timeout_ms: 4_500,
         attacks: %{
           charge: %{
+            pattern: @patterns.charge,
+            anim_key: "charge",
+            heat_j: 0.0,
             windup_ms: 600,
             recovery_ms: 900,
             cooldown_ms: 4000,
@@ -157,6 +171,9 @@ defmodule SceneServer.Mob.Taxonomy do
             aim_max_deg: 20
           },
           melee_attack: %{
+            pattern: @patterns.melee_attack,
+            anim_key: "attack",
+            heat_j: 0.0,
             windup_ms: 400,
             recovery_ms: 500,
             cooldown_ms: 1200,
@@ -185,6 +202,9 @@ defmodule SceneServer.Mob.Taxonomy do
         unreachable_timeout_ms: 5_500,
         attacks: %{
           melee_attack: %{
+            pattern: @patterns.melee_attack,
+            anim_key: "attack",
+            heat_j: 0.0,
             windup_ms: 300,
             recovery_ms: 400,
             cooldown_ms: 1000,
@@ -195,6 +215,9 @@ defmodule SceneServer.Mob.Taxonomy do
             aim_max_deg: 55
           },
           pounce: %{
+            pattern: @patterns.pounce,
+            anim_key: "attack",
+            heat_j: 0.0,
             windup_ms: 500,
             recovery_ms: 700,
             cooldown_ms: 3200,
@@ -223,6 +246,9 @@ defmodule SceneServer.Mob.Taxonomy do
         unreachable_timeout_ms: 7_500,
         attacks: %{
           interrupt_cast: %{
+            pattern: @patterns.interrupt_cast,
+            anim_key: "cast",
+            heat_j: 0.0,
             windup_ms: 200,
             recovery_ms: 400,
             cooldown_ms: 3000,
@@ -233,6 +259,9 @@ defmodule SceneServer.Mob.Taxonomy do
             aim_max_deg: 20
           },
           ranged_cast: %{
+            pattern: @patterns.ranged_cast,
+            anim_key: "cast",
+            heat_j: 0.0,
             windup_ms: 700,
             recovery_ms: 500,
             cooldown_ms: 2000,
@@ -243,6 +272,9 @@ defmodule SceneServer.Mob.Taxonomy do
             aim_max_deg: 15
           },
           melee_attack: %{
+            pattern: @patterns.melee_attack,
+            anim_key: "attack",
+            heat_j: 0.0,
             windup_ms: 300,
             recovery_ms: 400,
             cooldown_ms: 1000,
@@ -271,7 +303,10 @@ defmodule SceneServer.Mob.Taxonomy do
         unreachable_timeout_ms: 4000,
         stagger_trauma_delta: 0.35,
         attacks: %{
-          melee_attack: %{
+          "gel_bump" => %{
+            pattern: :melee,
+            anim_key: "attack",
+            heat_j: 0.0,
             windup_ms: 450,
             recovery_ms: 600,
             cooldown_ms: 1400,
@@ -281,7 +316,10 @@ defmodule SceneServer.Mob.Taxonomy do
             range_m: 1.8,
             aim_max_deg: 60
           },
-          pounce: %{
+          "spring_pounce" => %{
+            pattern: :gap_closer,
+            anim_key: "attack",
+            heat_j: 0.0,
             windup_ms: 700,
             recovery_ms: 900,
             cooldown_ms: 4200,
@@ -310,7 +348,10 @@ defmodule SceneServer.Mob.Taxonomy do
         unreachable_timeout_ms: 7500,
         stagger_trauma_delta: 0.25,
         attacks: %{
-          melee_attack: %{
+          "claw_swipe" => %{
+            pattern: :melee,
+            anim_key: "attack_breath",
+            heat_j: 0.0,
             windup_ms: 400,
             recovery_ms: 550,
             cooldown_ms: 1200,
@@ -320,7 +361,10 @@ defmodule SceneServer.Mob.Taxonomy do
             range_m: 2.8,
             aim_max_deg: 60
           },
-          pounce: %{
+          "wing_pounce" => %{
+            pattern: :gap_closer,
+            anim_key: "attack_breath",
+            heat_j: 0.0,
             windup_ms: 650,
             recovery_ms: 900,
             cooldown_ms: 4500,
@@ -330,7 +374,10 @@ defmodule SceneServer.Mob.Taxonomy do
             range_m: @rush,
             aim_max_deg: 25
           },
-          ranged_cast: %{
+          "fire_breath" => %{
+            pattern: :ranged,
+            anim_key: "attack_breath",
+            heat_j: 45_000.0,
             windup_ms: 900,
             recovery_ms: 650,
             cooldown_ms: 3200,
@@ -359,6 +406,9 @@ defmodule SceneServer.Mob.Taxonomy do
         unreachable_timeout_ms: 4500,
         attacks: %{
           melee_attack: %{
+            pattern: @patterns.melee_attack,
+            anim_key: "attack",
+            heat_j: 0.0,
             windup_ms: 120,
             recovery_ms: 200,
             cooldown_ms: 700,
@@ -369,6 +419,9 @@ defmodule SceneServer.Mob.Taxonomy do
             aim_max_deg: 60
           },
           pounce: %{
+            pattern: @patterns.pounce,
+            anim_key: "attack",
+            heat_j: 0.0,
             windup_ms: 400,
             recovery_ms: 600,
             cooldown_ms: 3200,

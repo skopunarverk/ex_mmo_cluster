@@ -50,8 +50,11 @@ defmodule SceneServer.Mob.Species do
   ]
 
   @fields @enforce_keys -- [:id]
-  @attack_fields ~w(windup_ms recovery_ms cooldown_ms energy_j impulse_ns contact_kind range_m aim_max_deg)a
-  @actions ~w(melee_attack charge pounce ranged_cast interrupt_cast)a
+  @attack_fields ~w(pattern anim_key heat_j windup_ms recovery_ms cooldown_ms energy_j impulse_ns contact_kind range_m aim_max_deg)a
+  @actions Map.new(Taxonomy.patterns(), fn {key, pattern} ->
+             {Atom.to_string(key), {key, %{pattern: pattern}}}
+           end)
+  @identifier ~r/\A[a-z][a-z0-9_]{0,31}\z/
   defstruct @enforce_keys ++ [taxonomy: %{}, traits: []]
 
   @type t :: %__MODULE__{
@@ -88,7 +91,7 @@ defmodule SceneServer.Mob.Species do
           heat_fear_k: float() | nil,
           flee_life_threshold: non_neg_integer(),
           cowardice: float(),
-          attacks: %{atom() => map()},
+          attacks: %{(atom() | String.t()) => map()},
           stagger_trauma_delta: float() | nil
         }
 
@@ -203,7 +206,7 @@ defmodule SceneServer.Mob.Species do
 
   defp parse_species(key, attrs, base) do
     cond do
-      not is_binary(key) or not Regex.match?(~r/\A[a-z][a-z0-9_]{0,31}\z/, key) ->
+      not is_binary(key) or not Regex.match?(@identifier, key) ->
         {:error, :invalid_species_id}
 
       not is_map(attrs) ->
@@ -216,9 +219,17 @@ defmodule SceneServer.Mob.Species do
 
         with {:ok, initial} <- baseline(source, id, base),
              {:ok, values} <- fields(overrides, @fields, initial) do
-          if values.height_m / 2 >= values.radius_m,
-            do: {:ok, struct!(__MODULE__, Map.put(values, :id, id))},
-            else: {:error, :invalid_capsule}
+          if values.height_m / 2 >= values.radius_m do
+            # 遮挡查询必须覆盖已锁定目标的最远技能，原型的查询范围只能作为下限。
+            reach =
+              Enum.reduce(values.attacks, values.max_attack_range_m, fn {_, spec}, r ->
+                max(r, spec.range_m)
+              end)
+
+            {:ok, struct!(__MODULE__, Map.merge(values, %{id: id, max_attack_range_m: reach}))}
+          else
+            {:error, :invalid_capsule}
+          end
         end
     end
   end
@@ -278,8 +289,32 @@ defmodule SceneServer.Mob.Species do
     end)
   end
 
-  defp value(:attacks, raw) when is_map(raw),
-    do: parse_map(raw, @actions, %{}, fn _, attrs -> fields(attrs, @attack_fields, %{}) end)
+  defp value(:attacks, raw) when is_map(raw) do
+    Enum.reduce_while(raw, {:ok, %{}}, fn {name, attrs}, {:ok, acc} ->
+      if is_binary(name) and Regex.match?(@identifier, name) do
+        {id, defaults} = Map.get(@actions, name, {name, %{}})
+        initial = Map.merge(defaults, %{anim_key: name, heat_j: 0.0})
+
+        case fields(attrs, @attack_fields, initial) do
+          {:ok, spec} -> {:cont, {:ok, Map.put(acc, id, spec)}}
+          {:error, reason} -> {:halt, {:error, {name, reason}}}
+        end
+      else
+        {:halt, {:error, {:invalid_skill_id, name}}}
+      end
+    end)
+  end
+
+  defp value(:pattern, v), do: choice(v, [:melee, :gap_closer, :ranged, :interrupt])
+
+  defp value(:anim_key, v) do
+    if is_binary(v) and MmoContracts.Movement.ActionCue.valid_key_bytes?(v) and String.valid?(v),
+      do: {:ok, v},
+      else: {:error, :invalid_anim_key}
+  end
+
+  defp value(key, v) when key in [:windup_ms, :recovery_ms, :cooldown_ms] and v > 60_000,
+    do: {:error, :out_of_range}
 
   defp value(:name, v) when is_binary(v) do
     cond do
@@ -311,6 +346,18 @@ defmodule SceneServer.Mob.Species do
         k when k in [:vision_half_angle_deg, :aim_max_deg] ->
           v > 0 and v <= 180
 
+        :range_m ->
+          v > 0 and v <= 200
+
+        :energy_j ->
+          v <= 1.0e7
+
+        :impulse_ns ->
+          v <= 1.0e6
+
+        :heat_j ->
+          v <= 1.0e8
+
         :cowardice ->
           v <= 1
 
@@ -321,9 +368,7 @@ defmodule SceneServer.Mob.Species do
                :hearing_range_m,
                :preferred_range_m,
                :max_attack_range_m,
-               :assist_radius_m,
-               :energy_j,
-               :impulse_ns
+               :assist_radius_m
              ] ->
           true
 

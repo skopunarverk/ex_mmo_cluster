@@ -162,6 +162,30 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
         base
       end
 
+    # 由正式快照入口开启玩家的 1 Hz 身体积分。场地替身不额外注入接触热。
+    base =
+      if tags[:climate] do
+        ref = make_ref()
+        :ok = Source.canonical_snapshot_and_subscribe(base.source, nil, self(), ref, [])
+        assert_receive {:canonical_snapshot, ^ref, snapshot}
+
+        context = %{
+          hp_enabled: false,
+          thermal_enabled: true,
+          ambient_kelvin: 293.15,
+          digest: <<0::256>>
+        }
+
+        source =
+          start_supervised!({Source, Map.put(snapshot, :property_context, context)},
+            id: :thermal_world
+          )
+
+        %{base | source: source}
+      else
+        base
+      end
+
     clock = :atomics.new(1, [])
 
     combat_x = if tags[:far_member], do: 95, else: 20
@@ -295,7 +319,7 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
               pack
             end
 
-          {pack, [%{row | anchor: {5.0, 3.0, 2.0}, radius_m: 0.0}]}
+          {pack, [%{row | anchor: {tags[:anchor_x] || 5.0, 3.0, 2.0}, radius_m: 0.0}]}
 
         true ->
           {%{}, specs}
@@ -1126,7 +1150,7 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
     assert Scene.observe_mobs(c.scene).total_mobs == 2
   end
 
-  defp begin_attack(c) do
+  defp taunt_player(c) do
     actor = Player.observe(c.p)
     {:ok, ctx} = Player.hit_context(c.p)
     {x, y, z} = ctx.position
@@ -1141,6 +1165,11 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
                3000
              )
 
+    feet
+  end
+
+  defp begin_attack(c) do
+    feet = taunt_player(c)
     advance(c, 2)
     assert_receive {:sight, pid, _, foot}
     assert foot == feet
@@ -1758,6 +1787,7 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
   test "启用主权后即使两个注册进程均缺失也拒绝刷怪，跳过日志保留原始编号", c do
     refute Process.whereis(WorldServer.Sovereignty)
     refute Process.whereis(WorldServer.Supervisor)
+
     clock = :atomics.new(1, [])
 
     scene =
@@ -1994,5 +2024,113 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
     assert {:ok, %{life: 100}} = Scene.observe_mob(c.scene, 1)
     assert {:ok, %{body: %{life: 90}}} = Runtime.receive_effect(pid, 1, hit)
     assert {:ok, %{life: 90}} = Scene.observe_mob(c.scene, 1)
+  end
+
+  @tag skill: true, attack: true, fantasy: "ember_drake", anchor_x: 15.0, far_member: true
+  test "幼龙吐息只可靠通知可见观察者，命中升温且受伤", c do
+    who = c.who
+    id = c.id
+    {_, far} = join_member(c, 22, "player", 86.0)
+
+    assert_receive {:mmo_reliable, ^who, 1,
+                    %Session.EntityEnter{entity_id: ^id, entity_epoch: epoch}},
+                   1000
+
+    {:ok, before_hit} = Player.hit_context(c.p, 20)
+    taunt_player(c)
+
+    advance(c, 6)
+    assert {:ok, %{action: "fire_breath"}} = Scene.observe_mob(c.scene, 1)
+
+    assert_receive {:mmo_reliable, ^who, 1,
+                    %Movement.ActionCue{
+                      identity: ^who,
+                      entity_id: ^id,
+                      entity_epoch: ^epoch,
+                      action_id: "attack_breath",
+                      phase: 1,
+                      cue_seq: 1,
+                      duration_ms: 900
+                    } = cue},
+                   1000
+
+    assert cue.life_generation == c.life
+    advance(c, 54)
+
+    assert_receive {:mmo_reliable, ^who, 1,
+                    %Movement.ActionCue{entity_id: ^id, phase: 2, cue_seq: 2, duration_ms: 650} =
+                      release},
+                   1000
+
+    assert release.server_tick == cue.server_tick + 54
+    await(fn -> life(c) < before_hit.body.life end)
+    assert {:ok, after_hit} = Player.hit_context(c.p, 20)
+    assert after_hit.tissue_k > before_hit.tissue_k
+
+    await(fn ->
+      {:ok, mob} = Scene.observe_mob(c.scene, 1)
+      is_integer(mob.last_combat_contact_ms)
+    end)
+
+    Replication.observe(Scene.observe(c.scene).replication_pid)
+    refute_received {:mmo_reliable, ^far, _, %Movement.ActionCue{}}
+  end
+
+  for energy <- [200, 5000] do
+    @tag skill: true, attack: true, pos: {4.25, 1.0, 2.0}
+    test "前摇受击 #{energy} J 硬直或死亡可靠取消", c do
+      id = c.id
+      who = c.who
+      advance(c, 8)
+      assert_receive {:mmo_reliable, ^who, 1, %Session.EntityEnter{entity_id: ^id}}, 1000
+      taunt_player(c)
+
+      advance(c, 6)
+
+      assert_receive {:mmo_reliable, ^who, 1,
+                      %Movement.ActionCue{
+                        entity_id: ^id,
+                        phase: 1,
+                        cue_seq: 1,
+                        action_id: "attack"
+                      }},
+                     1000
+
+      assert {:body, %{body: %{life: life}}} = hit(c, 1, 5, unquote(energy))
+      assert life == 0 == (unquote(energy) == 5000)
+
+      assert_receive {:mmo_reliable, ^who, 1,
+                      %Movement.ActionCue{entity_id: ^id, phase: 3, cue_seq: 2, duration_ms: 0}},
+                     1000
+    end
+  end
+
+  @tag skill_review: true, climate: true, attack: true, fantasy: "ember_drake", anchor_x: 15.0
+  test "开启气候后，吐息经过玩家身体积分产生可见烧伤", c do
+    who = c.who
+    {:ok, before_hit} = Player.hit_context(c.p, 20)
+    refute List.keymember?(before_hit.body.injuries, "trauma.thermal.burn", 0)
+    taunt_player(c)
+    advance(c, 6)
+    assert {:ok, %{action: "fire_breath"}} = Scene.observe_mob(c.scene, 1)
+    advance(c, 54)
+    await(fn -> life(c) < before_hit.body.life end)
+
+    await(
+      fn ->
+        {:ok, ctx} = Player.hit_context(c.p, 20)
+        List.keymember?(ctx.body.injuries, "trauma.thermal.burn", 0)
+      end,
+      1500
+    )
+
+    {:ok, after_hit} = Player.hit_context(c.p, 20)
+    assert after_hit.tissue_k > before_hit.tissue_k
+
+    assert_receive {:mmo_reliable, ^who, 1, %Session.BodyState{injuries: injuries}}
+                   when injuries != [],
+                   1000
+
+    assert Enum.any?(injuries, &(&1.tag == "trauma.thermal.burn" and &1.severity > 0))
   end
 end

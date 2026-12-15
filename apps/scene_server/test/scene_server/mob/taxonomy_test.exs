@@ -94,7 +94,13 @@ defmodule SceneServer.Mob.TaxonomyTest do
       Map.new(Species.all(), fn {id, s} ->
         assert map_size(s.taxonomy) == 6
         assert s.traits == []
-        {id, Map.drop(s, [:taxonomy, :traits])}
+        # 只剥离 §19 新字段，旧键及全部旧数值仍由原摘要校验。
+        attacks =
+          Map.new(s.attacks, fn {name, spec} ->
+            {name, Map.drop(spec, [:anim_key, :pattern, :heat_j])}
+          end)
+
+        {id, Map.drop(%{s | attacks: attacks}, [:taxonomy, :traits])}
       end)
 
     # §17.3 改动前 Species.all() 的 OTP 29 确定性外部项。
@@ -126,8 +132,18 @@ defmodule SceneServer.Mob.TaxonomyTest do
            } = s
 
     assert %{
-             melee_attack: %{energy_j: 260.0, contact_kind: :blunt},
-             pounce: %{energy_j: 420.0, impulse_ns: 30.0}
+             "gel_bump" => %{
+               pattern: :melee,
+               anim_key: "attack",
+               energy_j: 260.0,
+               contact_kind: :blunt
+             },
+             "spring_pounce" => %{
+               pattern: :gap_closer,
+               anim_key: "attack",
+               energy_j: 420.0,
+               impulse_ns: 30.0
+             }
            } = s.attacks
 
     assert %Species{
@@ -145,9 +161,25 @@ defmodule SceneServer.Mob.TaxonomyTest do
            } = d
 
     assert %{
-             melee_attack: %{energy_j: 620.0, contact_kind: :sharp},
-             pounce: %{energy_j: 850.0, impulse_ns: 120.0},
-             ranged_cast: %{energy_j: 720.0, range_m: 18.0}
+             "claw_swipe" => %{
+               pattern: :melee,
+               anim_key: "attack_breath",
+               energy_j: 620.0,
+               contact_kind: :sharp
+             },
+             "wing_pounce" => %{
+               pattern: :gap_closer,
+               anim_key: "attack_breath",
+               energy_j: 850.0,
+               impulse_ns: 120.0
+             },
+             "fire_breath" => %{
+               pattern: :ranged,
+               anim_key: "attack_breath",
+               heat_j: 45000.0,
+               energy_j: 720.0,
+               range_m: 18.0
+             }
            } = d.attacks
 
     assert Taxonomy.ecologically_predatory?(catalog.wolf, catalog.deer)

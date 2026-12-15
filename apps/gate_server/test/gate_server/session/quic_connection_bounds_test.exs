@@ -332,4 +332,26 @@ defmodule GateServer.Session.QuicConnectionBoundsTest do
       end)
     end
   end
+
+  @tag :action_cue
+  test "控制流中的动作按 Movement 编码为 91 字节黄金帧，不进入体素队列" do
+    # 与协议测试及设计稿 §19 共用固定输入，体素流仍忙时，截取控制流交给传输层的字节。
+    golden =
+      Base.decode16!(
+        "FF0001020600000052000000000000000100000000000000020000000000000003000000000000002A0000000000000063000000000000000700000000000000010000000000000001000D61747461636B5F627265617468010384"
+      )
+
+    assert {:ok, %MmoContracts.Movement.ActionCue{identity: who} = cue} =
+             MmoContracts.Movement.Codec.decode(golden)
+
+    send_fn = fn stream, data, _ ->
+      send(self(), {:sent, stream, IO.iodata_to_binary(data)})
+      {:ok, IO.iodata_length(data)}
+    end
+
+    state = %{base_state(quicer_send: send_fn) | identity: who, busy: MapSet.new([2])}
+    assert {:noreply, sent} = QuicConnection.handle_info({:mmo_reliable, who, 1, cue}, state)
+    assert_received {:sent, :ctrl, <<91::32, ^golden::binary>>}
+    assert :queue.is_empty(sent.reliable[2])
+  end
 end

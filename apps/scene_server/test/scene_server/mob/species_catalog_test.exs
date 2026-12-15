@@ -195,4 +195,82 @@ defmodule SceneServer.Mob.SpeciesCatalogTest do
   end
 
   def protection_holder(_, _), do: {:ok, nil}
+  @tag :skill
+  test "自定义招式整表替换，内置键保留默认原型" do
+    parse = fn attacks -> Species.parse_catalog(%{"wolf" => %{"attacks" => attacks}}) end
+
+    for n <- [0, 2, 3, 4] do
+      keys = Enum.take(~w(tail_sweep claw_swipe wing_pounce fire_breath), n)
+      assert {:ok, cat} = parse.(Map.new(keys, &{&1, Map.put(@bite, "pattern", "melee")}))
+      assert map_size(cat.wolf.attacks) == n
+
+      for k <- keys,
+          do: assert(%{anim_key: ^k, heat_j: +0.0, pattern: :melee} = cat.wolf.attacks[k])
+    end
+
+    for {key, pattern} <- [
+          melee_attack: :melee,
+          charge: :gap_closer,
+          pounce: :gap_closer,
+          ranged_cast: :ranged,
+          interrupt_cast: :interrupt
+        ] do
+      name = Atom.to_string(key)
+      assert {:ok, cat} = parse.(%{name => @bite})
+      assert %{anim_key: ^name, pattern: ^pattern} = cat.wolf.attacks[key]
+    end
+
+    spec = Map.merge(@bite, %{"pattern" => "ranged", "anim_key" => "龙息", "heat_j" => 45000})
+    assert {:ok, cat} = parse.(%{"fire_breath" => spec})
+    assert %{pattern: :ranged, anim_key: "龙息", heat_j: 45000.0} = cat.wolf.attacks["fire_breath"]
+
+    for name <- ["X", "1a", "a-b", "a\n", String.duplicate("a", 33)],
+        do: assert({:error, _} = parse.(%{name => spec}))
+
+    for {key, bad} <- [
+          {"pattern", "unknown"},
+          {"anim_key", ""},
+          {"anim_key", 7},
+          {"anim_key", <<255>>},
+          {"anim_key", String.duplicate("火", 22)},
+          {"heat_j", -1},
+          {"heat_j", Integer.pow(10, 400)},
+          {"windup_ms", 60001},
+          {"recovery_ms", 60001}
+        ] do
+      assert {:error, _} = parse.(%{"fire_breath" => Map.put(spec, key, bad)})
+    end
+
+    many = Map.new(1..500, &{"custom_skill_#{&1}", spec})
+    count = :erlang.system_info(:atom_count)
+    assert {:ok, _} = parse.(many)
+    assert :erlang.system_info(:atom_count) == count
+  end
+
+  @tag :skill_review
+  test "技能数值上限可用，越界及内嵌 NUL 拒收" do
+    limits = %{
+      "energy_j" => 1.0e7,
+      "impulse_ns" => 1.0e6,
+      "heat_j" => 1.0e8,
+      "range_m" => 200.0,
+      "windup_ms" => 60_000,
+      "recovery_ms" => 60_000,
+      "cooldown_ms" => 60_000
+    }
+
+    parse = fn spec -> Species.parse_catalog(%{"wolf" => %{"attacks" => %{"pounce" => spec}}}) end
+    assert {:ok, _} = parse.(Map.merge(@bite, limits))
+
+    invalid = [
+      {"anim_key", <<"cast", 0, "x">>},
+      {"impulse_ns", 1.0e155},
+      {"heat_j", 1.0e308} | Enum.map(limits, fn {k, v} -> {k, v + 1} end)
+    ]
+
+    assert [] ==
+             Enum.filter(invalid, fn {key, v} ->
+               match?({:ok, _}, parse.(Map.put(@bite, key, v)))
+             end)
+  end
 end

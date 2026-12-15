@@ -124,7 +124,7 @@ defmodule SceneServer.Mob.Tactics do
     for {name, spec} <- f.species.attacks,
         not is_map_key(cooldowns, name) or cooldowns[name] <= now,
         f.target.distance_m <= spec.range_m,
-        legal?(name, f.target),
+        legal?(spec.pattern, f.species, f.target),
         do: name
   end
 
@@ -136,28 +136,29 @@ defmodule SceneServer.Mob.Tactics do
   end
 
   defp assign({f, candidates}, {map, slots, left, last}) do
-    ranged = is_map_key(f.species.attacks, :ranged_cast)
+    ranged = max_reach(f.species, :ranged)
 
     {index, pos, free} =
-      if ranged or slots == [] do
+      if ranged > 0 or slots == [] do
         {nil, nil, slots}
       else
-        i = Enum.min_by(slots, &distance(f.mob.pos, slot(f.target.pos, &1)))
-        {i, slot(f.target.pos, i), List.delete(slots, i)}
+        radius = min(2.0, melee_reach(f.species))
+        i = Enum.min_by(slots, &distance(f.mob.pos, slot(f.target.pos, &1, radius)))
+        {i, slot(f.target.pos, i, radius), List.delete(slots, i)}
       end
 
-    attacks = if left > 0 and (ranged or index != nil), do: candidates, else: []
+    attacks = if left > 0 and (ranged > 0 or index != nil), do: candidates, else: []
 
     # 只有实际胜出的攻击才占证，后撤等移动选择把本步机会留给下一位。
-    {action, _, _} = decision = choose(f, pos, attacks)
+    {action, _, _} = decision = choose(f, pos, attacks, ranged)
     info = %{slot_index: index, decision: decision}
     map = Map.put(map, f.mob.id, info)
     if action in attacks, do: {map, free, left - 1, f.mob.id}, else: {map, free, left, last}
   end
 
-  defp slot({x, y, z}, i) do
+  defp slot({x, y, z}, i, radius) do
     a = 2 * :math.pi() * i / @slots
-    {x + 2 * :math.cos(a), y, z + 2 * :math.sin(a)}
+    {x + radius * :math.cos(a), y, z + radius * :math.sin(a)}
   end
 
   @doc "返回动作、移动目的地和候选评分。攻击本身不发起追逐。"
@@ -167,24 +168,33 @@ defmodule SceneServer.Mob.Tactics do
 
   def decide(f, nil), do: movement(f)
 
-  defp choose(%{mob: %{attack: %{phase: :recovery}}}, _, _), do: {:hold_position, nil, %{}}
+  defp choose(%{mob: %{attack: %{phase: :recovery}}}, _, _, _), do: {:hold_position, nil, %{}}
 
-  defp choose(f, slot_pos, attacks) do
+  defp choose(f, slot_pos, attacks, ranged) do
     s = f.species
     t = f.target
+    preferred = min(ranged, s.preferred_range_m)
+    # 为一次移动保留空间，避免短射程技能在接近与后撤之间往返。
+    too_close = t.distance_m < min(5, preferred - f.step_m)
 
     {move, goal, weight} =
       cond do
         t.nav_status != :ok ->
           {:hold_position, nil, 0.15}
 
-        is_map_key(s.attacks, :ranged_cast) and t.distance_m < 5 ->
+        too_close and
+            (t.distance_m >= s.melee_range_m or
+               not Enum.any?(attacks, &(s.attacks[&1].pattern == :melee))) ->
           {:kite_back, Geometry.away(f.mob.pos, t.pos), 0.92 - 0.06 * t.distance_m}
 
         slot_pos != nil and distance(f.mob.pos, slot_pos) > 0.1 ->
           {:flank_slot, slot_pos, 0.55}
 
-        is_map_key(s.attacks, :ranged_cast) and t.distance_m > s.preferred_range_m ->
+        # 侧槽容差只用于停止绕行，仍在射程外时沿已核准的目标路径靠近。
+        slot_pos != nil and t.distance_m > melee_reach(s) ->
+          {:approach, t.pos, 0.55}
+
+        ranged > 0 and t.distance_m > preferred ->
           {:approach, t.pos, 0.55}
 
         true ->
@@ -197,7 +207,7 @@ defmodule SceneServer.Mob.Tactics do
 
     {{_, action}, scores} =
       Enum.reduce(attacks, {{weight, move}, %{move => weight}}, fn a, {best, scores} ->
-        value = weighted(a, score(a, s, t), last)
+        value = weighted(a, score(s.attacks[a].pattern, too_close), last)
         {max(best, {value, a}), Map.put(scores, a, value)}
       end)
 
@@ -239,23 +249,40 @@ defmodule SceneServer.Mob.Tactics do
     {action, goal, %{}}
   end
 
-  defp ranged?(s, t),
-    do:
-      is_map_key(s.attacks, :ranged_cast) and not t.occluded? and
-        t.distance_m <= s.max_attack_range_m
+  @doc "有远程招式的物种使用距离站位，不占近战侧槽。"
+  def ranged?(s), do: max_reach(s, :ranged) > 0
 
-  defp legal?(_, %{occluded?: true}), do: false
-  defp legal?(:interrupt_cast, t), do: t.casting?
-  defp legal?(:ranged_cast, _), do: true
-  defp legal?(:melee_attack, t), do: t.nav_status == :ok
-  defp legal?(a, t) when a in [:charge, :pounce], do: t.nav_status == :ok and t.distance_m >= 3.5
+  @doc "近战槽位及侧槽受阻后的停步点共同受实际近战招式射程限制。"
+  def melee_reach(s) do
+    case max_reach(s, :melee) do
+      0 -> s.melee_range_m
+      reach -> min(s.melee_range_m, reach)
+    end
+  end
 
-  defp score(:interrupt_cast, _, _), do: 0.96
-  defp score(:ranged_cast, _, t), do: if(t.distance_m >= 5, do: 0.82, else: 0.35)
+  defp max_reach(s, pattern) do
+    Enum.reduce(s.attacks, 0, fn
+      {_, %{pattern: ^pattern, range_m: reach}}, limit -> max(limit, reach)
+      _, limit -> limit
+    end)
+  end
 
-  defp score(:melee_attack, s, _),
-    do: if(is_map_key(s.attacks, :ranged_cast), do: 0.55, else: 0.85)
+  defp ranged?(s, t) do
+    not t.occluded? and
+      Enum.any?(s.attacks, fn {_, spec} ->
+        t.distance_m <= spec.range_m and
+          (spec.pattern == :ranged or (spec.pattern == :interrupt and t.casting?))
+      end)
+  end
 
-  defp score(:charge, _, _), do: 0.84
-  defp score(:pounce, _, t), do: if(t.casting?, do: 0.90, else: 0.78)
+  defp legal?(_, _, %{occluded?: true}), do: false
+  defp legal?(:interrupt, _, t), do: t.casting?
+  defp legal?(:ranged, _, _), do: true
+  defp legal?(:melee, _, t), do: t.nav_status == :ok
+  defp legal?(:gap_closer, s, t), do: t.nav_status == :ok and t.distance_m > s.melee_range_m
+
+  defp score(:interrupt, _), do: 1.15
+  defp score(:ranged, too_close), do: if(too_close, do: 0.35, else: 0.82)
+  defp score(:melee, _), do: 0.79
+  defp score(:gap_closer, _), do: 0.96
 end
