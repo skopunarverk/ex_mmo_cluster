@@ -13,6 +13,7 @@ defmodule VoxelRegion.World.Prefabs do
   alias VoxelRegion.World.Mechanisms
   alias VoxelRegion.Phase
   import VoxelRegion.World.Canonical
+  import MmoContracts.Economy, only: [is_character_id: 1]
 
   alias VoxelRegion.World.{
     Payloads,
@@ -948,6 +949,10 @@ defmodule VoxelRegion.World.Prefabs do
 
   # 世界串行接纳；先 .vxpd 后 .pub（<<序号::32, cid::64, 名称::binary>>）：两步之间崩溃只让定义暂不列出，重发即补记；
   # 重发保留首个发布者、名称与序号。
+  @doc "校验发布者可无损写入 64 位字段，再落盘定义与发布记录。"
+  def persist_prefab(_, cid, _, _, _) when not is_character_id(cid),
+    do: {:error, :invalid_character_id}
+
   def persist_prefab(state, cid, name, id, bytes) do
     stem = Path.join(state.prefab_dir, Base.encode16(id, case: :lower))
     listed = Enum.any?(state.published, &(&1.id == id))

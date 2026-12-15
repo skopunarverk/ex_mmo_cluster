@@ -28,6 +28,7 @@ defmodule VoxelRegion.World do
   alias VoxelRegion.{Attachments, ThermalWork}
   require Logger
   import Bitwise
+  import MmoContracts.Economy, only: [is_character_id: 1]
   alias VoxelRegion.{OverlayLog, Damage}
   alias VoxelRegion.{CollisionSource, FileStore, Prefab}
   alias VoxelRegion.{Access, Phase, Protection}
@@ -1472,7 +1473,7 @@ defmodule VoxelRegion.World do
           log: {log, log.open(world_dir, cv)}
         }
 
-        {:ok, state |> restore_pages() |> Items.restore_equipment()}
+        {:ok, restore_pages(state)}
 
       {:error, :no_world} ->
         {:stop, {:no_world, Keyword.fetch!(opts, :root)}}
@@ -1502,7 +1503,7 @@ defmodule VoxelRegion.World do
         unless Catalogs.items_compatible?(state.item_balances, state.properties),
           do: raise(ArgumentError, "存档物品与属性目录不兼容")
 
-        state = HeatCommit.migrate_component_damage(state)
+        state = state |> HeatCommit.migrate_component_damage() |> migrate_world_state()
 
         # 未迁移 / 全新世界（尚无已发布前缀，内存即全部真值）：全量派生 structure 与树冠片段，全部非空单元都要写，首个切点即迁移（m2a §7）。
         # 索引在规范化（旧 g=1 行并成整件行等）之后从全量状态重建，规范化的结果随首个切点写出。
@@ -2375,6 +2376,9 @@ defmodule VoxelRegion.World do
       {:reply, Enum.reject(cells, &Access.writable?({:character, cid}, state.protection, [&1])),
        state}
 
+  defp call({:material_supply, cid, _, _}, _, state) when not is_character_id(cid),
+    do: {:reply, {:error, :invalid_character_id}, state}
+
   defp call({:material_supply, cid, supply_id, quantities}, _, state) do
     key = {cid, supply_id}
 
@@ -2384,7 +2388,7 @@ defmodule VoxelRegion.World do
 
       :error ->
         valid =
-          is_integer(cid) and cid > 0 and is_binary(supply_id) and byte_size(supply_id) > 0 and
+          is_binary(supply_id) and byte_size(supply_id) > 0 and
             is_map(quantities) and map_size(quantities) > 0 and
             Enum.all?(quantities, fn {material, units} ->
               material in state.production_materials and is_integer(units) and units > 0 and
@@ -4541,7 +4545,29 @@ defmodule VoxelRegion.World do
     end
   end
 
-  # 恢复（m2a §6.2 / §7，M2b §2.5）：有已发布前缀时只读全局行、日志后缀与活动索引，后缀涉及的页（与身份的整树）和活动页经装页入口装入，
+  # 仅在线目录已接纳后执行。旧行无后缀时须用真实提交越过已发布前缀，否则硬限会挡住首笔写入。
+  defp migrate_world_state(state) do
+    legacy = state.pages.legacy_world_state
+    %{equipped_items: kept, removed: removed} = Items.restore_equipment(state)
+
+    state =
+      if removed != %{} or (legacy and state.seq == state.page_store.published) do
+        next = %{state | seq: state.seq + 1, equipped_items: kept}
+        txn = %{seq: next.seq, entries: [], coarse: [], equipped_items: removed}
+        :ok = Log.append_log(state, next, txn, :system)
+        Log.remember_entry(next, txn)
+      else
+        state
+      end
+
+    if legacy do
+      %{state | pages: %{state.pages | legacy_world_state: false}, page_store: %{state.page_store | wanted: true}}
+    else
+      state
+    end
+  end
+
+  # 恢复（m2a §6.2 / §7，M2b §2.5）：有已发布前缀时只读全局行、实体行、日志后缀与活动索引，后缀涉及的页（与身份的整树）和活动页经装页入口装入，
   # 再重放后缀；前缀为 0（全新世界，库里没有可见页段）时内存即全部真值。没有前缀（未迁移或全新世界）时清掉未发布残留、
   # 按旧路径全量回放，首个切点写出全部页。
   defp restore_pages(%{log: {backend, handle}} = state) do
@@ -4555,13 +4581,17 @@ defmodule VoxelRegion.World do
       %{prefix: 0} = head ->
         state
         |> Pages.install_globals(head.globals)
+        |> Pages.install_world_state(head.world_state)
         |> Log.replay_txns(head.txns)
         |> VoxelRegion.World.Canopy.refresh_all()
         |> put_in([:page_store, :published], 0)
 
       head ->
         started = System.monotonic_time(:microsecond)
-        state = %{Pages.install_globals(state, head.globals) | resident: MapSet.new()}
+        state =
+          %{state | resident: MapSet.new()}
+          |> Pages.install_globals(head.globals)
+          |> Pages.install_world_state(head.world_state)
 
         active =
           for %{region: region, payload: payload} <- head.activity,

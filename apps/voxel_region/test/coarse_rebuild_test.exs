@@ -15,9 +15,13 @@ defmodule VoxelRegion.CoarseRebuildTest do
     def ensure(s, level, region), do: TestSupport.Source.ensure(s, level, region)
   end
 
-  test "新粗 baseline 缺失时失败，原持久前缀不被部分重建覆盖" do
+  setup do
     MmoTest.Database.start!()
     :ok = DataService.Voxel.OverlayLogStore.reset_world(123)
+    on_exit(fn -> DataService.Voxel.OverlayLogStore.reset_world(123) end)
+  end
+
+  test "新粗 baseline 缺失时失败，原持久前缀不被部分重建覆盖" do
     root = Path.join(System.tmp_dir!(), "coarse_missing_#{System.pid()}")
     File.mkdir_p!(root)
     on_exit(fn -> File.rm_rf!(root) end)
@@ -34,8 +38,6 @@ defmodule VoxelRegion.CoarseRebuildTest do
 
   @tag timeout: 300_000
   test "离线重建覆盖压实 L0、负坐标稀疏格、refined/附件，冷恢复不复活旧粗条目" do
-    MmoTest.Database.start!()
-    :ok = DataService.Voxel.OverlayLogStore.reset_world(123)
     root = Path.join(System.tmp_dir!(), "coarse_rebuild_#{System.pid()}")
     File.mkdir_p!(Path.join(root, "prefabs"))
     on_exit(fn -> File.rm_rf!(root) end)
@@ -109,6 +111,9 @@ defmodule VoxelRegion.CoarseRebuildTest do
     for restart <- 1..2 do
       world = start_supervised!({World, opts})
       assert World.seq(world) == seq + 1
+      # 冷启动仅装活动页与后缀所需页。先按正常窗口持住样本两页，再对比同一驻留范围的字段。
+      :ok = World.set_simulation_windows(world, [{{-1, -1, -1}, {0, 0, 0}}, {{0, 0, 0}, {1, 1, 1}}])
+      World.material_snapshot(world, [], [{-4, -4, -4}, {10, 1, 1}])
       after_state = :sys.get_state(world)
       for field <- [:refined, :attachments, :attachment_owners, :attachment_serial, :instances,
         :macro_owners, :material_balances, :material_supplies, :placed_by, :damage, :epochs,

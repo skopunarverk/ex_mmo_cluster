@@ -26,7 +26,7 @@ defmodule DataService.Voxel.OverlayLogStore do
   # 一次 INSERT 多行：检查点可有上千行，逐行 round trip 实测占了稠密事务的大头。Postgres 参数上限 65535，9 列 → 每批 500 行。
   @columns 9
   @batch 500
-  @world_tables ~w(voxel_overlay_log voxel_page_segment voxel_world_globals voxel_safe_prefix voxel_identity_locator)
+  @world_tables ~w(voxel_overlay_log voxel_page_segment voxel_world_globals voxel_safe_prefix voxel_identity_locator voxel_world_state)
 
   @spec append(non_neg_integer(), [row()], keyword()) :: :ok
   def append(content_version, rows, opts \\ []) do

@@ -5,7 +5,10 @@ defmodule VoxelRegion.OverlayLog do
   正式后端 `VoxelRegion.OverlayLog.Db`（DataService `voxel_overlay_log` 表，决策稿 §9 第 1 项）；
   `VoxelRegion.OverlayLog.File`（`<world_dir>/overlay.log` ETF 帧）只给不起数据库的测试用。
 
-  表里一行 = 一个条目：kind 0 `cell`（0x77 kind0 线格式）、1 `region`（完整 VXR4）、2 `coarse`（粗格线格式），
+  单个内容版本只允许一个 World 和写回者，离线维护须独占。空间段和非空间实体按同一安全前缀发布。
+  File 按独立目录隔离世界，回收一次清完页版本且保留日志帧，仅供串行恢复测试，不提供跨文件事务快照。
+
+  日志表里一行 = 一个条目：kind 0 `cell`（0x77 kind0 线格式）、1 `region`（完整 VXR4）、2 `coarse`（粗格线格式），
   kind 3 为属性/余额元数据，kind 4 为结构格 afterimage（0x77 kind2）。纯液体数量提交不写区域行，
   改记 kind 0 变化格与元数据里的 `liquid_units` 增量（`World.Edits` 日志表示，`World.Log.replay_liquid/2` 回放）。
   `ordinal` 保持事务内顺序；旧的单格入口 `apply_edit` 产出的裸条目 `%{seq, coord, material, coarse}` 入表时归一成事务。
@@ -20,22 +23,22 @@ defmodule VoxelRegion.OverlayLog do
   @callback replay(handle :: term()) :: [map()]
   @callback checkpoint(handle :: term(), transaction :: map()) :: :ok
 
-  # M2a 页表（`m2a-page-store.md` §6）：段行与全局行由 `World.Pages` 编码；后端只存取。
+  # M2a 页表（`m2a-page-store.md` §6）：段、实体与全局行由 `World.Pages` 编码；后端只存取。
   @doc "已发布的安全前缀（nil = 未初始化 / 未迁移）。"
   @callback prefix(handle :: term()) :: non_neg_integer() | nil
-  @doc "删除高于前缀（nil = 全部）的段与全局行。"
+  @doc "删除高于前缀（nil = 全部）的段、实体与全局行。"
   @callback clear_unpublished(handle :: term(), prefix :: non_neg_integer() | nil) :: :ok
-  @doc "新增切点的一批段（发布前不可见）。"
+  @doc "新增切点的一批段和实体（发布前不可见）。"
   @callback write_pages(handle :: term(), cut_seq :: non_neg_integer(), rows :: [map()]) :: :ok
-  @doc "同一原子单位里写最后一批段、全局行并推进前缀；前缀已不低于切点时 `{:error, {:prefix, p}}`。"
+  @doc "同一原子单位里写最后一批段、实体、全局行并推进前缀；前缀已不低于切点时 `{:error, {:prefix, p}}`。"
   @callback publish(handle :: term(), cut_seq :: non_neg_integer(), rows :: [map()], globals :: binary()) :: :ok | {:error, term()}
-  @doc "恢复读取：`%{prefix: nil}` 或 `%{prefix, segments, globals, txns}`（txns = 前缀之后的日志事务）。"
+  @doc "恢复读取：`%{prefix: nil}` 或 `%{prefix, segments, world_state, globals, txns}`（txns = 前缀之后的日志事务）。"
   @callback load(handle :: term()) :: map()
   @doc "按前缀渐进删除一批，返回删掉的行数（0 = 已清完）。"
   @callback collect(handle :: term(), prefix :: non_neg_integer(), limit :: pos_integer()) :: non_neg_integer()
 
   # M2b 按需装页（`m2b-on-demand-pages.md`）：启动只读头部，页由装页任务按键读。
-  @doc "启动读取：`%{prefix: nil}` 或 `%{prefix, globals, txns, activity: [%{region, payload}]}`（活动索引段的可见版本）。"
+  @doc "启动读取：`%{prefix: nil}` 或 `%{prefix, globals, world_state, txns, activity: [%{region, payload}]}`（活动索引段的可见版本）。"
   @callback load_head(handle :: term(), activity_segment :: integer()) :: map()
   @doc "当前前缀下这些页（`{level, region}`）的可见段行与粗层片段行：`%{prefix, rows}`。"
   @callback read_pages(handle :: term(), keys :: [{integer(), tuple()}], fragment_segments :: [integer()]) :: map()
@@ -215,7 +218,7 @@ defmodule VoxelRegion.OverlayLog do
       Elixir.File.rename!(path <> ".tmp", path <> ".checkpoint")
     end
 
-    # 页表：`<world_dir>/pages.etf` = `%{prefix, segments: %{行键 => %{cut => payload}}, globals: %{cut => payload}}`，
+    # 页表：`<world_dir>/pages.etf` = `%{prefix, segments: %{行键 => %{cut => payload}}, world_state: %{实体键 => %{cut => payload}}, globals: %{cut => payload}}`，
     # 只由写回进程读写，整文件写临时文件再改名。日志帧不在这里删（World 并发追加），恢复只读前缀之后的帧。
     @impl true
     def prefix(path), do: read_pages(path).prefix
@@ -225,10 +228,13 @@ defmodule VoxelRegion.OverlayLog do
       floor = prefix || -1
       pages = read_pages(path)
 
-      if pages.segments == %{} and pages.globals == %{},
-        do: :ok,
-        else: write_pages_file(path, %{pages | segments: Map.new(pages.segments, fn {k, v} -> {k, Map.filter(v, fn {c, _} -> c <= floor end)} end),
-          globals: Map.filter(pages.globals, fn {c, _} -> c <= floor end)})
+      if pages.segments == %{} and pages.world_state == %{} and pages.globals == %{} do
+        :ok
+      else
+        keep = fn versions -> Map.filter(versions, fn {c, _} -> c <= floor end) end
+        write_pages_file(path, %{pages | segments: filter_versions(pages.segments, keep),
+          world_state: filter_versions(pages.world_state, keep), globals: keep.(pages.globals)})
+      end
     end
 
     @impl true
@@ -256,10 +262,10 @@ defmodule VoxelRegion.OverlayLog do
 
         %{prefix: p} = pages ->
           visible =
-            for {key, versions} <- pages.segments, {cut, payload} = versions |> Enum.filter(&(elem(&1, 0) <= p)) |> Enum.max_by(&elem(&1, 0), fn -> {nil, nil} end),
+            for {key, versions} <- pages.segments, {cut, payload} = visible(versions, p),
                 cut != nil, do: Map.put(key, :payload, payload)
 
-          %{prefix: p, segments: visible, globals: Map.fetch!(pages.globals, p),
+          %{prefix: p, segments: visible, globals: Map.fetch!(pages.globals, p), world_state: visible_entities(pages),
             txns: for(txn <- read_frames(path), txn.seq > p, do: txn)}
       end
     end
@@ -268,13 +274,14 @@ defmodule VoxelRegion.OverlayLog do
     def collect(path, prefix, _limit) do
       pages = read_pages(path)
 
-      segments =
-        Map.new(pages.segments, fn {key, versions} ->
-          keep = versions |> Map.keys() |> Enum.filter(&(&1 <= prefix)) |> Enum.max(fn -> nil end)
-          {key, Map.filter(versions, fn {c, _} -> c == keep or c > prefix end)}
-        end)
+      retain = fn versions ->
+        {keep, _} = visible(versions, prefix)
+        Map.filter(versions, fn {c, _} -> c == keep or c > prefix end)
+      end
 
-      next = %{pages | segments: segments, globals: Map.filter(pages.globals, fn {c, _} -> c >= prefix end)}
+      next = %{pages | segments: filter_versions(pages.segments, retain),
+        world_state: filter_versions(pages.world_state, retain),
+        globals: Map.filter(pages.globals, fn {c, _} -> c >= prefix end)}
       removed = count(pages) - count(next)
       if removed > 0, do: write_pages_file(path, next)
       removed
@@ -291,7 +298,7 @@ defmodule VoxelRegion.OverlayLog do
             for {%{level: 0, segment: ^activity_segment} = key, versions} <- pages.segments,
                 {cut, payload} = visible(versions, p), cut != nil, do: %{region: key.region, payload: payload}
 
-          %{prefix: p, globals: Map.fetch!(pages.globals, p), activity: activity,
+          %{prefix: p, globals: Map.fetch!(pages.globals, p), world_state: visible_entities(pages), activity: activity,
             txns: for(txn <- read_frames(path), txn.seq > p, do: txn)}
       end
     end
@@ -342,26 +349,42 @@ defmodule VoxelRegion.OverlayLog do
 
     defp visible(versions, p), do: versions |> Enum.filter(&(elem(&1, 0) <= p)) |> Enum.max_by(&elem(&1, 0), fn -> {nil, nil} end)
 
-    defp count(pages), do: Enum.sum(Enum.map(pages.segments, fn {_, v} -> map_size(v) end)) + map_size(pages.globals)
+    defp visible_entities(pages) do
+      for {{domain, key}, versions} <- pages.world_state,
+          {cut, payload} = visible(versions, pages.prefix), cut != nil,
+          do: %{domain: domain, entity_key: key, payload: payload}
+    end
+
+    defp filter_versions(rows, keep) do
+      for {key, versions} <- rows, kept = keep.(versions), map_size(kept) > 0, into: %{}, do: {key, kept}
+    end
+
+    defp count(pages) do
+      for rows <- [pages.segments, pages.world_state], {_, versions} <- rows, reduce: map_size(pages.globals) do
+        total -> total + map_size(versions)
+      end
+    end
 
     defp put_rows(pages, cut_seq, rows) do
       {locators, rows} = Enum.split_with(rows, &Map.has_key?(&1, :locator))
-
-      segments =
-        Enum.reduce(rows, pages.segments, fn row, acc ->
-          Map.update(acc, Map.delete(row, :payload), %{cut_seq => row.payload}, &Map.put(&1, cut_seq, row.payload))
-        end)
+      {entities, rows} = Enum.split_with(rows, &Map.has_key?(&1, :world_state))
+      put = fn key, payload, acc ->
+        Map.update(acc, key, %{cut_seq => payload}, &Map.put(&1, cut_seq, payload))
+      end
+      segments = Enum.reduce(rows, pages.segments, &put.(Map.delete(&1, :payload), &1.payload, &2))
+      world_state = Enum.reduce(entities, pages.world_state, &put.(&1.world_state, &1.payload, &2))
 
       # 定位行只插入（与 PG 的 ON CONFLICT DO NOTHING 同义）。
       found = Map.get(pages, :locators, %{})
       located = Enum.reduce(locators, found, fn row, acc -> Map.put_new(acc, row.locator, Map.take(row, [:root, :home])) end)
-      %{pages | segments: segments} |> Map.put(:locators, located)
+      %{pages | segments: segments, world_state: world_state} |> Map.put(:locators, located)
     end
 
+    # 旧测试文件缺实体表，仅在此补齐。旧夹具全部重建为格式 4 后即可移除。
     defp read_pages(path) do
       case Elixir.File.read(pages_path(path)) do
-        {:ok, bytes} -> :erlang.binary_to_term(bytes)
-        {:error, :enoent} -> %{prefix: nil, segments: %{}, globals: %{}}
+        {:ok, bytes} -> Map.put_new(:erlang.binary_to_term(bytes), :world_state, %{})
+        {:error, :enoent} -> %{prefix: nil, segments: %{}, world_state: %{}, globals: %{}}
       end
     end
 

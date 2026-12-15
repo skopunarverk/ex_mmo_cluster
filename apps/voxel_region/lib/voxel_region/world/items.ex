@@ -9,6 +9,7 @@ defmodule VoxelRegion.World.Items do
   - 探矿取角色持有物品中的最大目录半径，按权威体素真值在有界半径内扫描最近矿脉。
   """
 
+  import MmoContracts.Economy, only: [is_character_id: 1]
   alias MmoContracts.Items, as: Contract
   alias VoxelRegion.{Circuit, Thermal}
   alias VoxelRegion.World.{Canonical, Log, Observation, Production}
@@ -16,26 +17,35 @@ defmodule VoxelRegion.World.Items do
   # 只扫描天然矿脉/原矿材料，排除成品冶炼金属块（如 24 铜块锻台）以免探矿锤误报自家工坊设施
   @ore_materials MapSet.new([15, 16, 17, 18, 23, 89, 90])
 
+  @doc "旧全局行和日志增量在装入时拒绝无法编码的角色键。"
+  def stored_character_id!(cid) when is_character_id(cid), do: cid
+  def stored_character_id!(cid), do: raise(ArgumentError, "角色实体键超出范围 domain=1 cid=#{inspect(cid)}")
+
   @doc "合并物品堆叠增量（数量为 0 自动删键，供事务提交与日志重放共用）。"
   def merge_item_balances(balances, delta) do
     Enum.reduce(delta, balances, fn
-      {key, count}, acc when is_integer(count) and count > 0 -> Map.put(acc, key, count)
-      {key, 0}, acc -> Map.delete(acc, key)
+      {{cid, _} = key, count}, acc when is_integer(count) and count > 0 ->
+        stored_character_id!(cid)
+        Map.put(acc, key, count)
+
+      {{cid, _} = key, 0}, acc ->
+        stored_character_id!(cid)
+        Map.delete(acc, key)
     end)
   end
 
   @doc "按角色合并装备引用，卸下以 nil 删除；在线提交和日志重放共用。"
   def merge_equipped_items(items, delta) do
     Enum.reduce(delta, items, fn
-      {cid, nil}, acc -> Map.delete(acc, cid)
-      {cid, stack}, acc -> Map.put(acc, cid, stack)
+      {cid, nil}, acc -> Map.delete(acc, stored_character_id!(cid))
+      {cid, stack}, acc -> Map.put(acc, stored_character_id!(cid), stack)
     end)
   end
 
-  @doc "旧存档可能只记录了余额归零，恢复完毕后一次移除悬空或已不可装备的引用。"
+  @doc "在线目录接纳后计算有效装备和待持久化的卸下增量，由 World 合并到启动维护事务。"
   def restore_equipment(state) do
-    kept = Map.filter(state.equipped_items, fn {cid, _} -> equipped_stack(state, cid) != nil end)
-    %{state | equipped_items: kept}
+    removed = for {cid, _} <- state.equipped_items, is_nil(equipped_stack(state, cid)), into: %{}, do: {cid, nil}
+    %{equipped_items: merge_equipped_items(state.equipped_items, removed), removed: removed}
   end
 
   @doc "只展示仍持有且目录允许的装备。"
@@ -71,6 +81,9 @@ defmodule VoxelRegion.World.Items do
   end
 
   @doc "接纳装备时校验目录、槽位与库存，只持久化堆叠键。"
+  def equip_item(state, cid, _, _) when not is_character_id(cid),
+    do: {:reply, {:error, :invalid_character_id}, state}
+
   def equip_item(%{properties: nil} = state, _, _, _),
     do: {:reply, {:error, :property_catalog_unavailable}, state}
 
@@ -95,6 +108,9 @@ defmodule VoxelRegion.World.Items do
   defp equippable?(design), do: design.category in [:tool, :weapon]
 
   @doc "卸下引用，未设置时不追加空事务。"
+  def unequip_item(state, cid) when not is_character_id(cid),
+    do: {:reply, {:error, :invalid_character_id}, state}
+
   def unequip_item(state, cid) do
     if Map.has_key?(state.equipped_items, cid),
       do: persist_equipment(state, cid, nil, nil),
@@ -136,13 +152,24 @@ defmodule VoxelRegion.World.Items do
     end
   end
 
-  @doc "合并蓝图授权增量（供事务提交与日志重放共用）。"
+  @doc "接纳持久化授权记录，存档价格必须已经按设价规则规范化。"
+  def valid_license_record?(%{owner: owner, mode: mode, price: price, holders: %MapSet{} = holders}) do
+    is_character_id(owner) and license_price(mode, price) === {:ok, price} and
+      Enum.all?(holders, &is_character_id(&1))
+  end
+
+  def valid_license_record?(_), do: false
+
+  @doc "旧全局行、实体行与后缀重放在此接纳授权，nil 表示删除。"
   def merge_prefab_licenses(licenses, delta) do
     Enum.reduce(delta, licenses, fn
       {prefab_id, nil}, acc ->
         Map.delete(acc, prefab_id)
 
       {prefab_id, entry}, acc ->
+        unless valid_license_record?(entry),
+          do: raise(ArgumentError, "授权载荷非法 domain=2 entity_key=#{Base.encode16(prefab_id)}")
+
         Map.put(acc, prefab_id, entry)
     end)
   end
@@ -245,6 +272,7 @@ defmodule VoxelRegion.World.Items do
     with {:ok, _, design, _, _, _} <- craft_plan(state, actor, request), do: {:ok, design.craft_s}
   end
 
+  defp craft_plan(_, %{cid: cid}, _) when not is_character_id(cid), do: {:error, :invalid_character_id}
   defp craft_plan(%{properties: nil}, _, _), do: {:error, :property_catalog_unavailable}
 
   defp craft_plan(before, actor, request) do
@@ -321,8 +349,8 @@ defmodule VoxelRegion.World.Items do
 
   @doc "只有原发布者可以设价，作者身份不重复写入持有人集合。"
   def set_prefab_license(before, cid, id, mode, price) do
-    with true <-
-           not MapSet.member?(before.system_prefab_ids, id) or {:error, :system_prefab_immutable},
+    with true <- is_character_id(cid) or {:error, :invalid_character_id},
+         true <- not MapSet.member?(before.system_prefab_ids, id) or {:error, :system_prefab_immutable},
          {:ok, entry} <- license(before, id),
          true <- entry.owner == cid or {:error, :not_prefab_owner},
          {:ok, amount} <- license_price(mode, price) do
@@ -346,13 +374,17 @@ defmodule VoxelRegion.World.Items do
   defp license_price(_, _), do: {:error, :invalid_license_price}
 
   @doc "预留后核对作者和报价，在同一日志中写入授权和交易收据。"
+  def grant_prefab_license(before, _, %{buyer_cid: cid, owner_cid: owner})
+      when not is_character_id(cid) or not is_character_id(owner),
+      do: {:reply, {:error, :invalid_character_id}, before}
+
   def grant_prefab_license(before, id, %{
         purchase_id: sid,
         buyer_cid: cid,
         owner_cid: owner,
         expected_price: price
       })
-      when is_binary(sid) and byte_size(sid) > 0 and is_integer(cid) and cid > 0 do
+      when is_binary(sid) and byte_size(sid) > 0 do
     case Map.get(before.trade_receipts, sid) do
       {:committed, seq} ->
         {:reply, {:ok, seq}, before}

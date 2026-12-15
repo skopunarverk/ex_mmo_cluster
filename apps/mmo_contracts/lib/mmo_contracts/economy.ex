@@ -25,6 +25,9 @@ defmodule MmoContracts.Economy do
           asset: asset()
         }
 
+  @doc "角色交易方与持久化实体键共用的无符号 64 位正整数范围。"
+  defguard is_character_id(cid) when cid in 1..0xFFFF_FFFF_FFFF_FFFF
+
   @doc "货币展示配置（默认 维尔 / Vael，底层字段名固定为中性 currency）。"
   @spec currency_display() :: %{zh: String.t(), en: String.t(), key: String.t()}
   def currency_display do
@@ -135,17 +138,21 @@ defmodule MmoContracts.Economy do
       do: :ok
 
   # 跨世界编排只识别堆叠键形状，物品设计和选材由接收交易的 World 按自身目录裁决。
-  def validate_asset({:item, item_id, slots, count})
-      when item_id in 1..65535 and is_list(slots) and is_integer(count) and count > 0 do
-    if Enum.all?(slots, fn
-         {key, mat} when is_binary(key) and key != "" and mat in 1..65535 -> true
-         _ -> false
-       end),
-      do: :ok,
-      else: {:error, :invalid_asset}
+  def validate_asset({:item, item_id, slots, count}) when is_integer(count) and count > 0 do
+    if valid_stack?({item_id, slots}), do: :ok, else: {:error, :invalid_asset}
   end
 
   def validate_asset(_), do: {:error, :invalid_asset}
+
+  @doc "校验交易和持久化共用的物品堆叠键形状，设计与选材由 World 按目录裁决。"
+  def valid_stack?({item_id, slots}) when item_id in 1..65535 and is_list(slots) do
+    Enum.all?(slots, fn
+      {key, mat} when is_binary(key) and key != "" and mat in 1..65535 -> true
+      _ -> false
+    end)
+  end
+
+  def valid_stack?(_), do: false
 
   @doc "校验跨 World 材料划转列表：每条含合法资产与不同的收付主体，且不得两端同为 `:system`。"
   @spec validate_transfers(term()) ::
@@ -169,6 +176,5 @@ defmodule MmoContracts.Economy do
   def validate_transfers(_), do: {:error, :invalid_transfer}
 
   defp valid_party?(:system), do: true
-  defp valid_party?(cid) when is_integer(cid) and cid > 0, do: true
-  defp valid_party?(_), do: false
+  defp valid_party?(cid), do: is_character_id(cid)
 end

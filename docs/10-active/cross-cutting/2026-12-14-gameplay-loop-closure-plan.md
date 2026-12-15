@@ -304,3 +304,25 @@ WSL Linux，OTP 29.1.2，Elixir 1.20.5，MIX_ENV=test，MMO_DB_PORT=55432，未�
    - 2 张 1280×720 实机截图均已读图确认非黑且界面准确：
      - `.demo/observe/2026-12-15-p1-live/01_craft_windup_live.png`：`UVoximCraftPanel` 读条中呈禁用态 `制作中…`，底栏与左上 HUD 同步显示 `正在制作：石头镐（约 2.0s，移动将打断）…`；
      - `.demo/observe/2026-12-15-p1-live/02_sluice_sort_wet_live.png`：清岚实景中显示 `[F] 洗矿溜槽 · 分选 · 有水，加速 ↑ 2.6 m`、`p1_bob_char · 交易 · 发起面对面交易` 及左上分选回执 `敲开 1 份贫铜矿：得到铜精矿 <1 份、砾石 <1 份`。
+
+## P2 角色物件库存、装备与蓝图授权从 `@globals` 迁移至实体分页表（2026-12-15）
+
+### 问题与取舍（证据优先 / 系统正交）
+
+- **现状瓶颈**：`item_balances`、`equipped_items`、`prefab_licenses` 此前挂在 `VoxelRegion.World.Pages.@globals`，每次 30 s 切点（`PageCut`）都会将全服所有角色物品与蓝图授权整体重编码进单行 `voxel_world_globals`（与 `m2a-page-store.md §5.2` 标明的残余上界一致），随角色与作品增长产生写放大，并可能撞击 `page_write_budget`。
+- **正交设计决策**：
+  1. **不混入空间表 `voxel_page_segment`**：`voxel_page_segment` 严格归空间体素页所有（参与 `read_pages`、`Residency.retire` 与 S6 冷页归档删除）；将非空间角色/作品状态混入会导致冷页归档误删离线角色库存。
+  2. **新增独立 MVCC 实体分页表 `voxel_world_state`**（迁移 `20261215000004_create_voxel_world_state.exs`，主键 `(content_version, domain, entity_key, cut_seq)`，`payload` 设为 `STORAGE EXTERNAL`，沿用 `PageCodec.encode_term/1` `VXP3` Zstd 编码）：
+     - `domain = 1`（`:character_items`，`entity_key = <<cid::64-big>>`）：同角色高内聚封装 `%{balances: %{{item_id, slots} => pos_integer()}, equipped: {item_id, slots} | nil}`；
+     - `domain = 2`（`:prefab_license`，`entity_key = prefab_id` 32 B）：单作品授权记录或删除墓碑 `nil`。
+  3. **复用唯一写回与发布事务**：`Pages` 新增 `{:world_state, :character_items, cid}` 与 `{:world_state, :prefab_license, prefab_id}` 脏单元（不钉住任何空间页、不生成活动段）；`PageCut` 信用窗口按脏单元增量写出，`PageStore.publish/5` 同事务推进 `voxel_safe_prefix`，`clear_unpublished/3` 与 `collect/4` 沿用同一 MVCC 规则清理未发布残留与被取代旧版本，`OverlayLog.File` 保持等价语义。
+  4. **零停机前向兼容迁移**：恢复（`PageStore.load_head/3` / `load/2`）在同一只读 `REPEATABLE READ` 快照下读取可见 `voxel_world_state` 行并装入；若旧库 `voxel_world_globals` 仍携带旧三键，启动一次导入并自动标脏全部旧实体单元，下一次切点完整迁入 `voxel_world_state` 且新全局行彻底剥离三键。
+  5. **抽取复杂度 O(单角色堆叠数)**：`state.pages.char_item_stacks` 维护派生按角色堆叠键索引，`Pages.extract/2` 不扫描全服 `item_balances`。
+  6. **防误回滚与统一 64 位角色边界**：页全局格式升级至 `@page_format 4`（前向兼容读 `2/3/4`，写 `4`），阻断旧二进制回滚后静默读空库存；所有角色实体写入与恢复边界统一复用 `MmoContracts.Economy.is_character_id/1`（`1..0xFFFF_FFFF_FFFF_FFFF`），杜绝 64 位截断撞键；旧库无后缀热迁移与悬空装备清理由 `World.init/1` 统一在目录校验后合并为一笔可重放维护提交（遵循 `m2a-page-store.md §4.3`），离线 `World.rebuild_coarse/1` 保持只读不误卸装备。
+- **验证与龙猫模式深度审查闭环（2026-12-15，WSL Linux + OTP 29 + Elixir 1.20.5 + 独占 PG 14.25）**：
+  - 经两轮 `gpt-6.3-astra --effort xhigh` 只读深度审查，定位并全部闭合 **B1**（无后缀旧库在脏单元硬限下首写死锁）、**H1**（悬空装备未落日志重制后复活）、**H2**（离线粗层重建缺目录误卸合法装备）、**H3**（超宽 CID 在交易/供料/制作/蓝图发布/旧档恢复处 64 位截断撞键）、**H4**（实体行 0 余额与坏授权 map 信任边界校验）与 **M2**（`@page_format 4` 防回滚）及 6 处精简删减。
+  - **实跑结果**（完整日志见 `.demo/observe/p2-world-state/report.md`）：
+    - `mmo_contracts` / `data_service` / `voxel_region` 全部 `mix compile --warnings-as-errors` 零警告；
+    - 深度审查复验全套 **82/82** 通过（`mmo_contracts` 交易/线协议 8/8、`world_state_paging_test.exs` 24/24 [含 PG 14 + File 双后端剥离、零写放大、墓碑防复活、跨 `content_version` 隔离、旧 `globals` 无损热迁移、B1 硬限自动迁移、H1 不复活、H2 离线重建保装备、切点冻结并发、S6 冷页归档隔离、20 角色 + 10 蓝图 + 后缀冷重启]、分页矩阵/装备/积压/粗层/S6/预算 35/35 [原失败种子 466749 复验 35/35]、访问与闭包 15/15）；
+    - H3 终轮边界闭合复验 **74/74** 通过（真实 PG 14 三文件集成 59/59 + 访问与闭包 15/15，默认排除 1 项 benchmark；独占 PG 14 实例已停服删目录）；
+    - 注：并行会话在 `world/liquids.ex` 的未提交改动与 `storage_s1_compact_codec_test.exs:272` 的系统/玩家蓝图共用目录冲突均属 P2 范围外既有现场，已原样保留未改动。

@@ -12,12 +12,13 @@ defmodule VoxelRegion.World.Pages do
   - `{:fragment, 段, {level, L0 页}}`（M2b，拆分稿 §5 e 的 `(level, L0 页)` 行键）：`:structure`（L1–L5 structure 中格落在该 L0 页的项）、
     `:canopy`（该 L0 页的树冠片段，`Canopy.fragments/2`）；
   - `{:locator, {kind, a, b}}`（M2b）：身份定位行（实例 kind 1、有主附件 kind 2 → 根与根 home），只插入。
+  - `{:world_state, 域, 实体键}`：每角色的库存与装备、每作品的授权各自成行，不参与空间页驻留。
   全局账每个切点整行写，不进脏集。
 
   **判脏**分三类，在线提交与启动回放同一规则：
   1. 唯一写入口登记：`Edits.put_overlay`、`Canonical.put_refined / put_attachments / drop_attachments / put_liquid / put_macro_owner / put_structure`、
      `Log.rebase_region`、`Canopy.refresh` 各自调用 `mark/2`（失败意图的 state 被丢弃，登记随之丢弃）；
-  2. 事务自带的键（`remember/2`）：epochs、placed_by、property_states、anima——日志回放本来就要求事务完整描述它们；
+  2. 事务自带的键（`remember/2`）：epochs、placed_by、property_states、anima、物品、装备与授权——日志回放本来就要求事务完整描述它们；
   3. 整表值与上次记住的值按引用比较（`remember/2`）：instances、attachment_owners、liquid_active、thermal.sources。
      `append_log` 只在日志副本里写实例 / 归属增量，在线事务不带，所以不按事务字段判（评审 R1）。
   覆盖页集合由写入口登记的“碰过的身份”（`touch/2`）在 `remember/2` 里按根重算，变了才判脏；活动单元在开切点时按本批涉及的页补入（`with_activity/1`）。
@@ -28,8 +29,9 @@ defmodule VoxelRegion.World.Pages do
   再按“驻留闭合”（实例树完整）给出后续要装的页与要定位的身份。
   """
   alias VoxelRegion.{Attachments, CollisionSource, Combustion, Damage, LogProjection, Prefab, ThermalWork}
-  alias VoxelRegion.World.{Canonical, Edits, Payloads}
+  alias VoxelRegion.World.{Canonical, Edits, Items, PageCodec, Payloads}
   import VoxelRegion.World.Canonical, only: [region_of: 1]
+  import MmoContracts.Economy, only: [is_character_id: 1, valid_stack?: 1]
   import Bitwise
 
   @remembered [:instances, :attachment_owners, :liquid_active, :sources]
@@ -37,7 +39,7 @@ defmodule VoxelRegion.World.Pages do
 
   @doc "空索引：World 构造时放入；回放经 `remember/2` 增量建满。"
   def new, do: %{damage_home: %{}, unit_damage: %{}, instance_home: %{}, home_instances: %{}, aid_home: %{}, home_aids: %{},
-    children: %{}, covers: %{}, remembered: Map.new(@remembered, &{&1, nil})}
+    children: %{}, covers: %{}, char_item_stacks: %{}, legacy_world_state: false, remembered: Map.new(@remembered, &{&1, nil})}
 
   @doc "热步写回后补齐逐格属性的查询索引；不提前判脏，提交仍由 remember/2 登记。整件属性直接按身份查找。"
   def index_live_damage(state, keys) do
@@ -261,6 +263,7 @@ defmodule VoxelRegion.World.Pages do
   @doc "脏/冻结单元对页的投影；共享粗层片段同时阻止两个表示owner退休。"
   def units_pages(state, units) do
     Enum.flat_map(units, fn
+      {:world_state, _, _} -> []
       {:chunk, _, chunk} -> [{0, chunk_region(chunk)}]
       {:page, _, key} -> [key]
       {:fragment, _, {level, page}} -> [{0, page}, {level, coarse_region(level, page)}]
@@ -419,6 +422,19 @@ defmodule VoxelRegion.World.Pages do
   def remember(state, txn) do
     index = state.pages
     dirty = Map.get(state, :page_dirty, MapSet.new())
+    {stacks, dirty} =
+      Enum.reduce(Map.get(txn, :item_balances, %{}), {index.char_item_stacks, dirty}, fn
+        {{cid, stack}, count}, {stacks, dirty} ->
+          {index_stack(stacks, cid, stack, count), MapSet.put(dirty, {:world_state, :character_items, cid})}
+      end)
+
+    index = %{index | char_item_stacks: stacks}
+    dirty = Enum.reduce(Map.get(txn, :equipped_items, %{}), dirty, fn {cid, _}, acc ->
+      MapSet.put(acc, {:world_state, :character_items, cid})
+    end)
+    dirty = Enum.reduce(Map.get(txn, :prefab_licenses, %{}), dirty, fn {id, _}, acc ->
+      MapSet.put(acc, {:world_state, :prefab_license, id})
+    end)
     dirty = Enum.reduce(Map.keys(Map.get(txn, :epochs, %{})), dirty, &MapSet.put(&2, cell_unit(:epochs, &1)))
     dirty = Enum.reduce(Map.keys(Map.get(txn, :placed_by, %{})), dirty, &MapSet.put(&2, cell_unit(:placed_by, &1)))
     dirty = Enum.reduce(Map.keys(Map.get(txn, :anima, %{})), dirty, &MapSet.put(&2, cell_unit(:anima, &1)))
@@ -441,6 +457,17 @@ defmodule VoxelRegion.World.Pages do
     {index, dirty} = covers(state, index, dirty, touched, old_instances, old_owners)
 
     Map.merge(state, %{pages: index, page_dirty: dirty, owners_touched: MapSet.new()})
+  end
+
+  defp index_stack(index, cid, stack, 0), do: drop_member(index, cid, stack)
+  defp index_stack(index, cid, stack, count) when count > 0,
+    do: Map.update(index, cid, MapSet.new([stack]), &MapSet.put(&1, stack))
+
+  defp rebuild_stacks(state) do
+    stacks = Enum.reduce(state.item_balances, %{}, fn {{cid, stack}, count}, acc ->
+      index_stack(acc, Items.stored_character_id!(cid), stack, count)
+    end)
+    %{state | pages: %{state.pages | char_item_stacks: stacks}}
   end
 
   defp instances(%{remembered: %{instances: same}} = index, dirty, same), do: {index, dirty, []}
@@ -654,6 +681,15 @@ defmodule VoxelRegion.World.Pages do
   # ---- 抽取（写回与测试共用）：只读给定 state（切点冻结的引用），单元的值 O(单元内容)。
 
   @doc "单元当前的值（空单元为空 map / 空集合；已删除的身份的定位行为 nil，不写）。"
+  def extract(state, {:world_state, :character_items, cid}) do
+    balances = Map.new(Map.get(state.pages.char_item_stacks, cid, []), fn stack ->
+      {stack, Map.fetch!(state.item_balances, {cid, stack})}
+    end)
+    %{balances: balances, equipped: Map.get(state.equipped_items, cid)}
+  end
+
+  def extract(state, {:world_state, :prefab_license, id}), do: Map.get(state.prefab_licenses, id)
+
   def extract(state, {:chunk, segment, chunk}) do
     region = chunk_region(chunk)
     in_chunk = fn cell -> CollisionSource.chunk_coord(cell) == chunk end
@@ -721,6 +757,7 @@ defmodule VoxelRegion.World.Pages do
     l0 = fn segment, cells -> Enum.map(cells, &cell_unit(segment, &1)) end
 
     [
+      entity_units(state),
       for({0, cell} <- Map.keys(state.overlay), do: cell_unit(:overlay, cell)),
       for({level, cell} <- Map.keys(state.overlay), level > 0, do: overlay_unit(level, cell)),
       l0.(:refined, Map.keys(state.refined)),
@@ -745,6 +782,12 @@ defmodule VoxelRegion.World.Pages do
     |> Enum.concat()
     |> with_activity()
     |> MapSet.new()
+  end
+
+  defp entity_units(state) do
+    Enum.map(Map.keys(state.pages.char_item_stacks), &{:world_state, :character_items, &1}) ++
+      Enum.map(Map.keys(state.equipped_items), &{:world_state, :character_items, Items.stored_character_id!(&1)}) ++
+      Enum.map(Map.keys(state.prefab_licenses), &{:world_state, :prefab_license, &1})
   end
 
   @doc "攒下的脏单元。"
@@ -774,17 +817,24 @@ defmodule VoxelRegion.World.Pages do
   @doc "粗层片段段的存储编码（装页时按 `(level, L0 页)` 选行）。"
   def fragment_codes, do: Enum.map(@fragment_segments, &Map.fetch!(@segment_codes, &1))
 
-  # 页存储格式：2 = M2b 旧兼容行（可读）；3 = S1 紧凑 VXP3 Zstd 二进制行（默认写，同时前向兼容读 2）。
+  # 2 = M2b 旧行，3 = VXP3 压缩，4 = 继续使用 VXP3，实体独立存放。旧读者须拒绝 4，避免静默读空。
   # M2a（format 1）缺覆盖页 / 活动 / 片段 / 定位段，读到即显式失败。
-  @page_format 3
-  @supported_page_formats [2, 3]
+  @page_format 4
+  @supported_page_formats [2, 3, 4]
 
   # 全局账：每个切点一行（m2a §3）；thermal 去掉逐格的 sources（进页）。灵炁场账在这里，逐格记录进页（段 anima）。
   # 旧库的全局行没有 anima_ledger / trade_receipts：装入时保留构造时的空账。
-  @globals [:seq, :material_balances, :item_balances, :equipped_items, :prefab_licenses, :caster_energy, :anima_ledger, :material_supplies, :trade_receipts, :craft_ledger, :food_ledger, :food_receipts,
+  @entity_fields [:item_balances, :equipped_items, :prefab_licenses]
+  @globals [:seq, :material_balances, :caster_energy, :anima_ledger, :material_supplies, :trade_receipts, :craft_ledger, :food_ledger, :food_receipts,
     :beacons, :beacon_attunements, :phase_inventory, :attachment_serial, :material_units_per_micro, :interaction_history, :interaction_floor]
 
   @doc "单元与值 → 存储行（`VXP3` Zstd 紧凑编码；空值也写，表示该单元已清空，不以缺行表示）。已删除身份的定位单元返回 nil（不写）。"
+  def row({:world_state, :character_items, cid}, value),
+    do: %{world_state: {1, <<Items.stored_character_id!(cid)::64-big>>}, payload: PageCodec.encode_term(value)}
+
+  def row({:world_state, :prefab_license, id}, value) when is_binary(id) and byte_size(id) == 32,
+    do: %{world_state: {2, id}, payload: PageCodec.encode_term(value)}
+
   def row({:chunk, :refined, chunk}, value) do
     %{level: 0, region: chunk_region(chunk), segment: Map.fetch!(@segment_codes, :refined), chunk: chunk,
       payload: VoxelRegion.World.PageCodec.encode_refined(chunk, value)}
@@ -829,7 +879,7 @@ defmodule VoxelRegion.World.Pages do
   def frozen(state),
     do: Map.take(state, [:overlay, :overlay_regions, :refined_regions, :liquid_regions, :macro_owner_regions, :attachment_regions,
       :liquid_active, :thermal, :anima, :epochs, :placed_by, :damage, :pages, :region_bases, :instances, :attachment_owners, :protection,
-      :structure, :structure_pages, :canopy, :properties | @globals])
+      :structure, :structure_pages, :canopy, :properties | @entity_fields ++ @globals])
 
   @doc "冻结状态的全局账行。"
   def globals(state) do
@@ -845,7 +895,7 @@ defmodule VoxelRegion.World.Pages do
   @doc "通用存储行载荷解码（支持 `VXP3` 通用项与旧 format 2 ETF）。"
   def decode(bytes), do: VoxelRegion.World.PageCodec.decode_term(bytes)
 
-  @doc "全局行装入（启动读头部之后）：接受 format 2/3（前向兼容升级），M2a（format 1）或未知版本显式失败。"
+  @doc "全局行装入（启动读头部之后）：接受 format 2/3/4（前向兼容升级），M2a（format 1）或未知版本显式失败。"
   def install_globals(state, globals) do
     g = decode(globals)
     format = Map.get(g, :page_format)
@@ -854,10 +904,53 @@ defmodule VoxelRegion.World.Pages do
       raise "voxel page store format #{inspect(Map.get(g, :page_format, 1))} not in #{inspect(@supported_page_formats)}: restore from the log dump and re-migrate"
     end
 
-    %{Map.merge(state, Map.take(g, @globals)) |
+    state = %{Map.merge(state, Map.take(g, @globals)) |
       protection: VoxelRegion.Protection.apply(state.protection, g.protection),
       thermal: g.thermal && Map.put(g.thermal, :sources, %{})}
+
+    # 旧切点尚无独立实体行。首次发布新格式前即使只改体素，也必须写齐迁入的全部实体。
+    case Map.take(g, @entity_fields) do
+      old when map_size(old) == 0 -> state
+      old ->
+        licenses = Items.merge_prefab_licenses(state.prefab_licenses, Map.get(old, :prefab_licenses, %{}))
+        state = state |> Map.merge(old) |> rebuild_stacks()
+        state = %{state | prefab_licenses: licenses, pages: %{state.pages | legacy_world_state: true}}
+        Enum.reduce(entity_units(state), state, &mark(&2, &1))
+    end
   end
+
+  @doc "按已发布前缀装入非空间实体；每行完整替换旧全局行中对应实体，墓碑同样生效。"
+  def install_world_state(state, rows), do: Enum.reduce(rows, state, &install_entity/2)
+
+  defp install_entity(%{domain: 1, entity_key: <<cid::64-big>>, payload: payload}, state)
+       when is_character_id(cid) do
+    with %{balances: balances, equipped: equipped} when is_map(balances) <- decode(payload),
+         true <- is_nil(equipped) or valid_stack?(equipped) do
+      old = Map.get(state.pages.char_item_stacks, cid, [])
+      items = Enum.reduce(old, state.item_balances, &Map.delete(&2, {cid, &1}))
+      stacks = Map.delete(state.pages.char_item_stacks, cid)
+
+      {items, stacks} =
+        Enum.reduce(balances, {items, stacks}, fn {stack, count}, {items, stacks} ->
+          unless is_integer(count) and count > 0 and valid_stack?(stack),
+            do: raise(ArgumentError, "物品堆叠非法 domain=1 cid=#{cid}")
+
+          {Map.put(items, {cid, stack}, count), index_stack(stacks, cid, stack, count)}
+        end)
+
+      %{state | item_balances: items, pages: %{state.pages | char_item_stacks: stacks},
+        equipped_items: Items.merge_equipped_items(state.equipped_items, %{cid => equipped})}
+    else
+      _ -> raise ArgumentError, "物品载荷非法 domain=1 cid=#{cid}"
+    end
+  end
+
+  defp install_entity(%{domain: 2, entity_key: <<id::binary-size(32)>>, payload: payload}, state) do
+    %{state | prefab_licenses: Items.merge_prefab_licenses(state.prefab_licenses, %{id => decode(payload)})}
+  end
+
+  defp install_entity(row, _state),
+    do: raise(ArgumentError, "非法世界实体行 #{inspect(Map.take(row, [:domain, :entity_key]))}")
 
   # ---- 装页接纳（M2b）
 
@@ -1128,6 +1221,6 @@ defmodule VoxelRegion.World.Pages do
   @doc "从全量状态重建页索引与覆盖页集合并清空脏集（迁移与全新世界启动；O(世界)，只在启动）。"
   def rebuild(state) do
     state = remember(Map.merge(state, %{pages: new(), owners_touched: MapSet.new()}), %{property_states: Map.values(state.damage)})
-    %{state | page_dirty: MapSet.new()}
+    rebuild_stacks(%{state | page_dirty: MapSet.new()})
   end
 end
