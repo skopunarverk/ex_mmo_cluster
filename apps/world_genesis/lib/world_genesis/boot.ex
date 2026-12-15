@@ -1,25 +1,38 @@
-defmodule WorldServer.Genesis.Boot do
+defmodule WorldGenesis.Boot do
   @moduledoc """
   全局系统功能（World Genesis）：发布启动期同步创世门禁进程。
 
-  当配置了 `:world_server, :genesis_path`（环境变量 `VOXIM_GENESIS_PATH`）时，在
-  `WorldServer.Supervisor` 中位于 `WorldServer.Party` 之后、`WorldServer.Market.Maintainer` 与
-  `WorldServer.FloatingIsland.Boot` 之前同步执行 `WorldServer.Genesis.bootstrap!/1`：
-  - Preflight 校验失败或引导异常时立即阻断启动（fail-fast），绝不在残缺状态下开放 `GateServer` QUIC 流量；
-  - 引导完成后保留最近一次结构化报告，供运维 CLI 随时只读检查。
+  当配置了 `:world_genesis, :genesis_path`（兼容旧键 `:world_server, :genesis_path`）时，
+  在 `init/1` 中同步执行 `WorldGenesis.apply!/1` 并在进程状态中保留最近一次结构化报告，
+  供运维 CLI 只读查询。
   """
 
   use GenServer
 
-  @doc "按 `:world_server, :genesis_path` 生成可选监督子进程规格；未配置返回空列表。"
+  @doc "按运行配置生成可选监督子进程规格；未配置返回空列表。"
   @spec child_specs() :: [Supervisor.child_spec()]
   def child_specs do
-    case Application.get_env(:world_server, :genesis_path) do
+    case configured_path() do
       path when is_binary(path) and path != "" ->
         [{__MODULE__, [name: __MODULE__, path: path]}]
 
       _ ->
         []
+    end
+  end
+
+  @doc "读取已配置的创世包文件路径（优先 `:world_genesis, :genesis_path`）。"
+  @spec configured_path() :: String.t() | nil
+  def configured_path do
+    case Application.get_env(:world_genesis, :genesis_path) ||
+           Application.get_env(:world_server, :genesis_path) ||
+           System.get_env("VOXIM_GENESIS_PATH") do
+      raw when is_binary(raw) ->
+        trimmed = String.trim(raw)
+        if trimmed == "", do: nil, else: trimmed
+
+      _ ->
+        nil
     end
   end
 
@@ -40,7 +53,7 @@ defmodule WorldServer.Genesis.Boot do
   @impl true
   def init(opts) do
     path = Keyword.fetch!(opts, :path)
-    report = WorldServer.Genesis.bootstrap!(path)
+    report = WorldGenesis.apply!(path)
     {:ok, %{path: path, report: report}}
   end
 

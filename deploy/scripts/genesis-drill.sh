@@ -45,12 +45,16 @@ fi
 export MMO_DB_HOST="${MMO_DB_HOST:-127.0.0.1}"
 export MMO_DB_PORT="${DB_PORT}"
 
-echo "[genesis-drill] 在空库执行 Preflight 校验 + 公测创世闭环 + 城建持久化 + 零和账本守恒演练..."
+echo "[genesis-drill] 在空库执行 WorldGenesis 预检 + 公测冷启动全链路 + Release CLI 演练..."
+(
+  cd "${ROOT_DIR}/apps/world_genesis"
+  mix test --no-start
+)
+
+echo "[genesis-drill] 验证城建项目 PG 持久化回归..."
 (
   cd "${ROOT_DIR}/apps/world_server"
   mix test --no-start \
-    test/world_server/genesis_preflight_test.exs \
-    test/world_server/genesis_launch_test.exs \
     test/world_server/city_project_persistence_test.exs
 )
 

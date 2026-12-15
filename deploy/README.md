@@ -99,9 +99,11 @@ L1–L5 baseline before anything listens) → Scenes (topology) → Auth + Gate.
 ## Operations
 
 - Remote shell: `docker compose exec app bin/voxim_server remote`; one-off calls: `bin/voxim_server rpc '<expr>'`.
-- World Genesis 就绪度与零和账本审计（空库首次启动会在 `GateServer` 监听前自动完成 Preflight 校验与幂等收敛）：
+- World Genesis 独立创世应用（`apps/world_genesis`）与上线运维 CLI（空库首次启动会在 `WorldServer` / `GateServer` 启动前自动完成 Preflight 校验与幂等收敛）：
   - 拷贝 `deploy/genesis/qinglan/genesis.json` 到 `${VOXIM_DATA_DIR}/genesis/genesis.json` 并在 `.env` 设置 `VOXIM_GENESIS_PATH=/srv/voxim/genesis/genesis.json`；
-  - 运行期核验：`docker compose exec app bin/voxim_server rpc 'IO.inspect(WorldServer.Genesis.audit(), pretty: true)'`；
+  - 上线前纯离线预检（零写入）：`docker compose exec app bin/voxim_server eval 'IO.inspect(WorldGenesis.Release.preflight!(), pretty: true)'`；
+  - 线上手工 / 热补跑幂等收敛：`docker compose exec app bin/voxim_server rpc 'IO.inspect(WorldGenesis.Release.apply!(), pretty: true)'`；
+  - 线上只读就绪度与零和账本审计：`docker compose exec app bin/voxim_server rpc 'IO.inspect(WorldGenesis.Release.audit(), pretty: true)'`；
   - 公测发版前空库冷启动演练：`./deploy/scripts/genesis-drill.sh`。
 - Catalog publication for a release (advances the playable property catalog in one World transaction):
   `bin/voxim_server rpc 'VoxelRegion.World.publish_parameters(VoxelRegion.World, "/srv/voxim/catalogs/<next>.json", Base.decode16!("<current digest>", case: :lower))'`,

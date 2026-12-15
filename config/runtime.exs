@@ -269,10 +269,10 @@ if materials = System.get_env("VOXIM_PRODUCTION_MATERIALS") do
          |> Enum.map(&String.to_integer(String.trim(&1)))
 end
 
-# World Genesis：声明式开服创世包路径（配置后在 WorldServer 启动时做 Preflight 交叉校验并幂等收敛初始社会/经济/世界数据）。
+# World Genesis：声明式开服创世包路径（配置后由独立应用 `world_genesis` 在 `world_server` / `gate_server` 启动前完成 Preflight 预检并幂等收敛初始社会/经济/世界数据）。
 if genesis_path = System.get_env("VOXIM_GENESIS_PATH") do
   if String.trim(genesis_path) != "" do
-    config :world_server, :genesis_path, String.trim(genesis_path)
+    config :world_genesis, :genesis_path, String.trim(genesis_path)
   end
 end
 

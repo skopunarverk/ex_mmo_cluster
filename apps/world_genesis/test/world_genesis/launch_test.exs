@@ -1,16 +1,17 @@
 Code.require_file("../../../voxel_region/test/support/world_fixtures.exs", __DIR__)
 
-defmodule WorldServer.GenesisLaunchTest do
+defmodule WorldGenesis.LaunchTest do
   @moduledoc """
   只测试（Layer 2.2 真实模块集成，全新空库公测冷启动全链路）：
   真实 PostgreSQL + 真实 `VoxelRegion.World` + 真实 `WorldServer.Sovereignty` +
-  真实 `WorldServer.Party` + `WorldServer.Genesis` + `WorldServer.Market` + `WorldServer.Contracts`：
-  1. 空库直接导入内置 `deploy/genesis/qinglan/genesis.json`，验证国家/公会/公共行会(`order`)、
-     32m 国家主权分区(PG + ETS 及重启恢复)、常驻居民(`npc_specs` + 创世物资/资金 + `parties`)、
+  真实 `WorldServer.Party` + `WorldGenesis` + `WorldGenesis.Release` + `WorldServer.Market` + `WorldServer.Contracts`：
+  1. 空库先于 `world_server` 启动顺序执行 `WorldGenesis.Release.apply!/2`（不启动 `Sovereignty`/`Party` 进程），
+     验证直写 PG 后再拉起 `WorldServer.Sovereignty` 与 `WorldServer.Party` 能无损加载全部主权分区与创世队伍；
+  2. 全量验证国家/公会/公共行会(`order`)、常驻居民(`npc_specs` + 创世物资/资金 + `parties` + 服务绑定)、
      双枢纽分级做市盘口、官方公开委托合约、安全区/行会飞地保护区、准入策略与零和审计一次性就绪；
-  2. 新玩家（0 维尔起步）实操 Day-0 完整闭环（卖矿→买玻璃→领交付箱→接官方执事合约→涨声望→自动补挂）；
-  3. 模拟服务器重启再次执行 `WorldServer.Genesis.bootstrap!/2`，验证严格幂等与玩家历史零覆写；
-  4. 专项验证真实 `.vxparcel` 地块导出→创世安装与传送信标安装及重跑幂等。
+  3. 新玩家（0 维尔起步）实操 Day-0 完整闭环（卖矿→买玻璃→领交付箱→接官方执事合约→涨声望→自动补挂）；
+  4. 模拟服务器重启再次执行 `WorldGenesis.Release.apply!/2`，验证严格幂等与玩家历史零覆写；
+  5. 专项验证真实 `.vxparcel` 地块导出→创世安装与传送信标安装及重跑幂等。
   """
   use ExUnit.Case, async: false
 
@@ -27,9 +28,10 @@ defmodule WorldServer.GenesisLaunchTest do
 
   alias DataService.Schema.Character
   alias VoxelRegion.{OverlayLog, ParcelCodec, World}
+  alias WorldGenesis.Release
   alias WorldServer.Contracts, as: HubContracts
-  alias WorldServer.{Genesis, Party, Sovereignty}
   alias WorldServer.Market, as: HubMarket
+  alias WorldServer.{Party, Sovereignty}
 
   @qinglan_genesis_path Path.expand("../../../../deploy/genesis/qinglan/genesis.json", __DIR__)
   @launch_production_materials [
@@ -123,7 +125,7 @@ defmodule WorldServer.GenesisLaunchTest do
     root =
       Path.join(
         System.tmp_dir!(),
-        "world_server_genesis_launch_#{System.pid()}_#{System.unique_integer([:positive])}"
+        "world_genesis_launch_#{System.pid()}_#{System.unique_integer([:positive])}"
       )
 
     File.mkdir_p!(Path.join(root, "prefabs"))
@@ -172,14 +174,11 @@ defmodule WorldServer.GenesisLaunchTest do
         production_materials: @launch_production_materials
       )
 
-    {:ok, sov} = Sovereignty.start_link(name: nil)
-    {:ok, party} = Party.start_link(name: nil, persist: true)
-
     on_exit(fn ->
-      for pid <- [party, sov, world], Process.alive?(pid), do: GenServer.stop(pid)
+      if Process.alive?(world), do: GenServer.stop(world)
     end)
 
-    %{world: world, sov: sov, party: party, root: root, catalog: catalog_path}
+    %{world: world, root: root, catalog: catalog_path}
   end
 
   defp insert_player!(id, name) do
@@ -195,18 +194,16 @@ defmodule WorldServer.GenesisLaunchTest do
     |> Repo.insert!()
   end
 
-  test "全新空库一键创世 → 行会/主权区/居民/经济/合约/声望全链路闭环 → 模拟重启严格幂等", %{
-    world: world,
-    sov: sov,
-    party: party
+  test "全新空库先创世后拉起 WorldServer 服务 → 闭环交易/合约/声望 → 模拟重启热补跑严格幂等", %{
+    world: world
   } do
-    # 1. 空库执行公测创世引导
+    # 1. 模拟真实 Release 启动序：`world_genesis` 先于 `world_server` 执行（此时 Sovereignty / Party 尚未启动）
     report =
-      Genesis.bootstrap!(@qinglan_genesis_path,
+      Release.apply!(@qinglan_genesis_path,
         production_materials: @launch_production_materials,
         world: world,
-        sovereignty_server: sov,
-        party_server: party
+        sovereignty_server: :unstarted_sov,
+        party_server: :unstarted_party
       )
 
     assert report.world_pack == "qinglan_launch_v1"
@@ -223,6 +220,7 @@ defmodule WorldServer.GenesisLaunchTest do
     assert report.residents.funded == 2
     assert report.residents.supplied == 2
     assert report.parties.ensured == 1
+    assert report.parties.persisted_direct == true
     assert report.hubs_configured == 2
     assert report.market_seed.orders == 76
     assert report.market_seed.contracts.created == 5
@@ -232,6 +230,14 @@ defmodule WorldServer.GenesisLaunchTest do
     assert %{ok: true, total_balance: 0, tx_imbalanced_count: 0, orphan_escrows: 0} =
              report.economy_audit
 
+    # 1b. 随后拉起 WorldServer.Sovereignty 与 WorldServer.Party，验证它们启动即见完备世界
+    {:ok, sov} = Sovereignty.start_link(name: nil)
+    {:ok, party} = Party.start_link(name: nil, persist: true)
+
+    on_exit(fn ->
+      for pid <- [party, sov], Process.alive?(pid), do: GenServer.stop(pid)
+    end)
+
     # 验证公共行会（order）与执事/居民注册正交
     adv_org = Orgs.get_by_name("冒险者公会")
     assert adv_org.kind == "order"
@@ -239,7 +245,7 @@ defmodule WorldServer.GenesisLaunchTest do
     clerk_cid = report.stewards.cids["adventurer_clerk"]
     assert %{status: "active", rank: 1} = Orders.membership(clerk_cid, adv_org.id)
 
-    # 验证常驻居民（npc_specs + 钱包 + 创世物资 + 创世队伍）
+    # 验证常驻居民（npc_specs + 钱包 + 创世物资 + 创世队伍 + 服务绑定）
     specs = NpcSpecs.list()
     assert length(specs) == 5
     bindings = WorldServer.ServiceDirectory.npc_bindings()
@@ -278,7 +284,7 @@ defmodule WorldServer.GenesisLaunchTest do
     assert team.leader_cid == artisan_cid
     assert length(team.members) == 2
 
-    # 验证 32m 国家主权分区实时命中 ETS，且重启 Sovereignty 后从 PG 完整恢复
+    # 验证 32m 国家主权分区已从 PG 完整加载进 ETS
     assert %{zone_id: 1, security_tier: :city, name: "青岚主城区"} =
              Sovereignty.inspect_zone(sov, "qinglan", {16, 32})
 
@@ -291,20 +297,14 @@ defmodule WorldServer.GenesisLaunchTest do
     assert %{zone_id: 1, security_tier: :city, name: "云海浮空主城"} =
              Sovereignty.inspect_zone(sov, "galaxia", {0, 0})
 
-    {:ok, sov_restarted} = Sovereignty.start_link(name: nil)
-    on_exit(fn -> if Process.alive?(sov_restarted), do: GenServer.stop(sov_restarted) end)
-
-    assert %{zone_id: 1, security_tier: :city, name: "青岚主城区"} =
-             Sovereignty.inspect_zone(sov_restarted, "qinglan", {16, 32})
-
     # 验证枢纽 org_id 已按自然名绑定真实组织（不再悬空）
     {:ok, qinglan_hub} = HubMarket.fetch_hub("qinglan_market")
     {:ok, chamber_id} = Orgs.find_id_by_name("青岚商会")
     assert qinglan_hub.org_id == chamber_id
     assert Economy.balance({:org, chamber_id}) == 20_000
 
-    # CLI 只读诊断面全面就绪
-    audit = Genesis.audit(production_materials: @launch_production_materials)
+    # Release CLI 只读诊断面全面就绪
+    audit = Release.audit(production_materials: @launch_production_materials)
     assert audit.ok == true
     assert audit.orgs_count == 5
     assert audit.orders_count == 1
@@ -421,14 +421,14 @@ defmodule WorldServer.GenesisLaunchTest do
     assert %{ok: true, total_balance: 0, tx_imbalanced_count: 0, orphan_escrows: 0} =
              Economy.audit_zero_sum()
 
-    # 3. 模拟服务器重启：再次执行完整 Genesis.bootstrap!，验证严格幂等与玩家历史零覆写
+    # 3. 模拟线上热补跑（此时 Sovereignty / Party 均在运行）：再次执行 Release.apply!，验证严格幂等与零覆写
     player_bal_before_restart = Economy.balance({:character, player_cid})
     player_rep_before_restart = Reputation.score(player_cid, chamber_id)
     chamber_bal_before_restart = Economy.balance({:org, chamber_id})
     artisan_bal_before_restart = Economy.balance({:character, artisan_cid})
 
     report2 =
-      Genesis.bootstrap!(@qinglan_genesis_path,
+      Release.apply!(@qinglan_genesis_path,
         production_materials: @launch_production_materials,
         world: world,
         sovereignty_server: sov,
@@ -504,7 +504,7 @@ defmodule WorldServer.GenesisLaunchTest do
     }
 
     WorldServer.ServiceDirectory.put_npc_bindings([%{scene_id: 1, npc_cid: 99}])
-    report1 = Genesis.bootstrap!(manifest_map, base_dir: root, world: target_world)
+    report1 = WorldGenesis.apply!(manifest_map, base_dir: root, world: target_world)
 
     assert WorldServer.ServiceDirectory.npc_bindings() == []
 
@@ -523,7 +523,7 @@ defmodule WorldServer.GenesisLaunchTest do
     assert Enum.any?(dir, &(&1.id == "qinglan_square" and &1.name == "青岚广场信标"))
 
     # 重跑创世：地块与信标按 key 幂等返回原回执，零重复写入
-    report2 = Genesis.bootstrap!(manifest_map, base_dir: root, world: target_world)
+    report2 = WorldGenesis.apply!(manifest_map, base_dir: root, world: target_world)
 
     assert report2.world_features == %{
              applied: true,

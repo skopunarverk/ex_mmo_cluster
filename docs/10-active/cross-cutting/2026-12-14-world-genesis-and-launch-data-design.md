@@ -114,3 +114,7 @@ flowchart TD
     - 落地公测前一键空库冷启动演练脚本 [`deploy/scripts/genesis-drill.sh`](../../../deploy/scripts/genesis-drill.sh)（兼容纯 Linux 与 WSL `docker.exe`）并同步 [`deploy/README.md`](../../../deploy/README.md)；
     - 实跑 `./deploy/scripts/genesis-drill.sh`（自动拉起隔离 PG 16 → 空库迁移 → Preflight 校验 → `deploy/genesis/qinglan/genesis.json` 全量创世 → 0 维尔玩家交易/合约/声望/补单/主权分区查询与重启恢复/常驻居民与队伍/保护区与飞地/重启幂等 → 真实 `.vxparcel` 导出→创世安装+传送信标+重跑幂等 → `CityProject` 持久化重启恢复 → `audit_zero_sum` `0/0/0`）→ **8/8 全部通过（exit 0）**。
   - **剩余项（后续按需）**：1) 美术/策划侧用 `World.parcel_export/2` 导出正式主城/集市静态建筑 `.vxparcel` 与正式信标坐标，登记进 `genesis.json` 的 `world_features.{parcels,beacons}` 即可开服自动落成；2) `VoxelRegion.World` 动态机关 `mechanisms` 持久化（若创世地块含需重启保活的动态机关时再开专项切片）。
+- **2026-12-14（正交模块化重构：`apps/world_genesis` 独立 Umbrella App）**：
+  - 将原先内嵌在 `apps/world_server` 的创世代码彻底拆离为独立 Umbrella App [`apps/world_genesis`](../../../apps/world_genesis/README.md)，按正交变化轴拆分为 `Domains.{Auth, Society, Economy, Residents, WorldFeatures}`，并提供统一运维入口 `WorldGenesis.Release.{preflight!/2, apply!/2, audit/1}`；
+  - 业务域 app 对创世包零感知（单向依赖，`world_server` 声明 `runtime: false`），在 `voxim_server` Release 启动序中将 `world_genesis` 置于 `data_service/voxel_region/scene_server/auth_server` 之后、`world_server/gate_server/npc_server` 之前，确保 `WorldServer.Sovereignty`、`WorldServer.Party`、`WorldServer.Market.Maintainer` 与 `WorldServer.FloatingIsland.Boot` 启动时即可见完备世界状态，同时支持上线后通过 `Release.apply!/2` 热补跑同步更新运行中进程；
+  - `deploy/scripts/genesis-drill.sh` 与 `deploy/README.md` 已同步切换至 `apps/world_genesis` 与 `WorldGenesis.Release`。

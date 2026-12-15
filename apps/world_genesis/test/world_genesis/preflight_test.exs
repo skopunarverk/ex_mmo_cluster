@@ -1,15 +1,17 @@
-defmodule WorldServer.GenesisPreflightTest do
+defmodule WorldGenesis.PreflightTest do
   @moduledoc """
   只测试（Layer 2.1 纯算法与反例测试，无 DB）：
-  验证 `WorldServer.Genesis.Manifest` 解析与 `WorldServer.Genesis.Preflight` 跨系统交叉校验：
-  1. 仓库内置公测创世包 `deploy/genesis/qinglan/genesis.json` 能通过完整 Preflight（含与 `.env.example` 相同的 30 项白名单）；
-  2. 精准拦截未知组织、未知材质、缺失白名单材质、同枢纽买卖价倒挂、跨枢纽 NPC 套利、超界枢纽、未知执事与重复键。
+  验证 `WorldGenesis.Manifest` 解析、`WorldGenesis.Preflight` 跨正交域交叉校验与
+  `WorldGenesis.Release.preflight!/2` 离线运维 CLI 门禁：
+  1. 仓库内置公测创世包 `deploy/genesis/qinglan/genesis.json` 通过完整 Preflight（含 30 项白名单）；
+  2. 精准拦截未知组织、未知材质、缺失白名单材质、同枢纽买卖价倒挂、跨枢纽 NPC 套利、超界枢纽、未知执事、
+     服务入口非法配置与重复键。
   """
   use ExUnit.Case, async: true
 
   @moduletag :t0
 
-  alias WorldServer.Genesis.{Manifest, Preflight}
+  alias WorldGenesis.{Manifest, Preflight, Release}
 
   @qinglan_genesis_path Path.expand("../../../../deploy/genesis/qinglan/genesis.json", __DIR__)
   @launch_production_materials [
@@ -44,6 +46,28 @@ defmodule WorldServer.GenesisPreflightTest do
     90,
     91
   ]
+
+  test "Release CLI 离线预检：返回结构化摘要且对缺失文件显式抛错" do
+    summary =
+      Release.preflight!(@qinglan_genesis_path,
+        production_materials: @launch_production_materials
+      )
+
+    assert summary.world_pack == "qinglan_launch_v1"
+    assert summary.orgs == 5
+    assert summary.sovereignty_zones == 4
+    assert summary.sovereignty_cells == 448
+    assert summary.hubs == 2
+    assert summary.seed_orders == 76
+    assert summary.seed_contracts == 5
+
+    assert {:error, {:genesis_file_not_found, _}} =
+             Release.preflight("/nonexistent/world_genesis.json")
+
+    assert_raise RuntimeError, ~r/world_genesis_preflight_failed/, fn ->
+      Release.preflight!("/nonexistent/world_genesis.json")
+    end
+  end
 
   test "多场景服务锚点必须声明所属场景并与市场一致" do
     {:ok, m} = Manifest.load_file(@qinglan_genesis_path)

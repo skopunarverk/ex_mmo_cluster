@@ -19,8 +19,8 @@ defmodule Cluster.MixProject do
   end
 
   # Voxim 服务端唯一发布：单节点运行 World / Scene / Auth / Gate / NPC，多 Scene 拓扑由 `VOXIM_TOPOLOGY` 在本节点旁起
-  # peer 节点。启动顺序由各 app 的运行时依赖决定（data_service → voxel_region → scene_server → world_server →
-  # auth_server / gate_server）；`rel/overlays/bin/server` 先迁移数据库再启动。
+  # peer 节点。启动顺序由各 app 的运行时依赖决定（data_service → voxel_region → scene_server → auth_server →
+  # world_genesis → world_server → gate_server → npc_server）；`rel/overlays/bin/server` 先迁移数据库再启动。
   defp releases do
     [
       voxim_server: [
@@ -30,8 +30,9 @@ defmodule Cluster.MixProject do
           data_service: :permanent,
           voxel_region: :permanent,
           scene_server: :permanent,
-          world_server: :permanent,
           auth_server: :permanent,
+          world_genesis: :permanent,
+          world_server: :permanent,
           gate_server: :permanent,
           npc_server: :permanent
         ]
