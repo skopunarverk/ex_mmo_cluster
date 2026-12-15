@@ -293,7 +293,7 @@ defmodule VoxelRegion.World.Gm do
     dead = MapSet.new(Payloads.dead_instances(state))
     owned = for {id, {owner, _}} <- state.attachment_owners, MapSet.member?(dead, owner), into: MapSet.new(), do: id
     slots = if MapSet.size(owned) == 0, do: [], else: for({slot, {id, _}} <- state.attachments, MapSet.member?(owned, id), do: slot)
-    %{drop_attachments(state, slots) | instances: Map.drop(state.instances, MapSet.to_list(dead)),
+    %{Payloads.drop_instances(drop_attachments(state, slots), dead) |
       attachment_owners: Map.drop(state.attachment_owners, MapSet.to_list(owned))}
   end
 

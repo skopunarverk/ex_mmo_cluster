@@ -550,8 +550,12 @@ defmodule SceneServer.Movement.Player do
         %{identity: identity, ready: true, transfer: nil, failure: nil} = state
       ),
       do:
-        {:reply, {:ok, Map.put(actor_context(state), :refresh, &__MODULE__.tool_context/2)},
-         state}
+        {:reply,
+         {:ok,
+          Map.merge(actor_context(state), %{
+            refresh: &__MODULE__.tool_context/2,
+            window_box: mechanism_box(state)
+          })}, state}
 
   def handle_call({:tool_context, _}, _, state), do: {:reply, {:error, :invalid_state}, state}
 
@@ -818,6 +822,7 @@ defmodule SceneServer.Movement.Player do
             # 移交后的新 owner 在激活时接替在场（旧 owner seal 时已推 :absent；World 按 pid 登记，先后无关）。
             |> push_presence(:present)
 
+          notify_mechanism_window(state, mechanism_box(state))
           fence(state)
           {:reply, :ok, state}
         else
@@ -1436,6 +1441,8 @@ defmodule SceneServer.Movement.Player do
           spawned = from_pod(native_state, 0)
 
           if query_allowed?(state, spawned) do
+            state = mechanism_window(state, snapshot)
+
             state = %{
               state
               | state: spawned,
@@ -3643,6 +3650,7 @@ defmodule SceneServer.Movement.Player do
           reliable(state, :voxel, PlayerWire.relocate(state.identity, apply_tick, spawned))
 
         {:window, snapshot, revision} ->
+          mechanism_window(state, snapshot)
           domain = window_domain(snapshot)
 
           reliable(
@@ -4045,6 +4053,28 @@ defmodule SceneServer.Movement.Player do
 
   defp domain_at(state, tick),
     do: state.window_domains |> Enum.find(fn {t, _} -> t <= tick end) |> elem(1)
+
+  defp mechanism_window(state, snapshot) do
+    box = {snapshot.l0_min, snapshot.l0_max_exclusive}
+
+    notify_mechanism_window(state, box)
+    if state.stream == nil, do: put_in(state.config[:l0_box], box), else: state
+  end
+
+  defp mechanism_box(state) do
+    Map.get(domain_at(state, state.tick), :l0_box) || state.config[:l0]
+  end
+
+  defp notify_mechanism_window(state, box) do
+    if state.kind == 0 and state.authority_ref != nil and box != nil do
+      VoxelRegion.World.update_mechanism_window(
+        state.authority_ref,
+        state.gate,
+        state.identity,
+        box
+      )
+    end
+  end
 
   defp window_domain(snapshot), do: PlayerWire.window_domain(snapshot)
 

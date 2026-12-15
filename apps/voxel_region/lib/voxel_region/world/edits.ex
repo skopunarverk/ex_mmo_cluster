@@ -141,9 +141,7 @@ defmodule VoxelRegion.World.Edits do
         do: state,
         else:
           Prefabs.clear_subtree(state, removed_owners, removed_cells)
-          |> then(fn s ->
-            %{s | instances: Payloads.prune_instances(s)}
-          end)
+          |> then(&Payloads.drop_instances(&1, Payloads.dead_instances(&1)))
 
     # 精确移除单个微格槽（例如工坊轨道炮电枢出膛），保留同宏格内导轨与其余微格槽不受牵连。
     {micro_removed_cells, state} =
@@ -275,7 +273,7 @@ defmodule VoxelRegion.World.Edits do
         end
 
       {geometry_changed, state} ->
-        state = %{state | instances: Payloads.prune_instances(state)}
+        state = Payloads.drop_instances(state, Payloads.dead_instances(state))
         # 换了材料却没有随笔数量的格（挖掉、热毁、作者覆盖）不再是那份有限量：删除其数量记录（R8-07）。
         stale = for {0, cell} <- geometry_changed, not Map.has_key?(liquid_changes, cell),
           Map.has_key?(state.liquid_units, cell), do: cell
@@ -428,6 +426,7 @@ defmodule VoxelRegion.World.Edits do
                 "voxel_region transaction seq=#{state.seq} canonical=#{length(changed)} reduced=#{visits} changed=#{length(all)} regions=#{region_count} structure_cells=#{length(structure_cells)} bytes=#{IO.iodata_length(if legacy, do: Codec.encode_entry(txn), else: Codec.encode_transaction(txn))} elapsed_us=#{System.monotonic_time(:microsecond) - started}"
               )
 
+              state = VoxelRegion.World.Mechanisms.committed(before, state)
               {:ok, Liquids.schedule_liquid(state)}
             end
         end

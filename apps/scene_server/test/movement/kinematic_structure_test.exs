@@ -442,10 +442,18 @@ defmodule SceneServer.Movement.KinematicStructureTest do
     # anchor 入场发出的 SessionStart 必须精确携带 timeline_origin_us，并能通过 Hello 55 编解码往返。
     {:noreply, anchored} = Player.handle_info({:anchor, 10, updates, 1, snapshot}, initial)
 
+    assert_receive {:mechanism_window, _, _, {{0, 0, 0}, {1, 1, 1}}}
     assert_receive {:reliable, _, :control, %Session.SessionStart{} = start}
     assert start.timeline_origin_us == expected_origin
     assert {:ok, start_bytes} = Session.Codec.encode(start)
     assert {:ok, ^start} = Session.Codec.decode(start_bytes)
+
+    # 非流式接管时新 Scene 只给出 l0，没有历史流域。
+    box = {{-2, 1, 0}, {1, 3, 2}}
+    imported = %{anchored | config: Map.put(config, :l0, box), ready: true}
+
+    assert {:reply, {:ok, %{window_box: ^box}}, _} =
+             Player.handle_call({:tool_context, imported.identity}, nil, imported)
 
     # 封存移交切点 cut 必须携带 timeline_origin_us，并能组装为 Hello 55 Session.Transfer 完整往返。
     ready_state = %{

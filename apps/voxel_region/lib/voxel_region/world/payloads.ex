@@ -296,6 +296,12 @@ defmodule VoxelRegion.World.Payloads do
   @doc "裁掉 `dead_instances/1`。"
   def prune_instances(state), do: Map.drop(state.instances, dead_instances(state))
 
+  @doc "几何提交裁掉实例时同步退休对应机构。回放只按日志增量恢复，不重复结算。"
+  def drop_instances(state, dead) do
+    state = VoxelRegion.World.MechanismEnergy.retire(state, dead)
+    %{state | instances: Map.drop(state.instances, Enum.to_list(dead))}
+  end
+
   def region_keys(cells), do: LogProjection.region_keys(cells)
 
   @doc "游标早于已发布前缀（保留历史只含前缀之后的事务，m2a §6.3）。"

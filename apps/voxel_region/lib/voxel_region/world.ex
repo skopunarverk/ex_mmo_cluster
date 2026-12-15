@@ -894,6 +894,22 @@ defmodule VoxelRegion.World do
   @doc "读取全体活动机构的当前连续位姿和能量。"
   def mechanism_snapshot(server), do: VoxelRegion.World.PageLoad.call(server, :mechanism_snapshot)
 
+  @doc "由角色权威通知机构订阅窗口切换。"
+  def update_mechanism_window(server, gate, identity, box),
+    do: send(server, {:mechanism_window, gate, identity, box})
+
+  @doc "只读机构能源收支，含已退役装置。"
+  def mechanism_accounting(server),
+    do: VoxelRegion.World.PageLoad.call(server, :mechanism_accounting)
+
+  @doc "从角色上下文或服务端指定的付款人绑定有限功率供能。"
+  def mechanism_supply_link(server, actor, id, watts),
+    do: VoxelRegion.World.PageLoad.call(server, {:mechanism_supply, actor, id, {:link, watts}})
+
+  @doc "删除指定付款人的持久供能绑定。"
+  def mechanism_supply_unlink(server, cid, id),
+    do: VoxelRegion.World.PageLoad.call(server, {:mechanism_supply, cid, id, :unlink})
+
   def place_prefab(server \\ @name, definition_id, anchor, orientation) do
     with {:ok, geometry} <- prefab_geometry(server, definition_id),
          {:ok, _, macros} <-
@@ -1411,6 +1427,7 @@ defmodule VoxelRegion.World do
           system_prefab_roots: system_roots,
           prefabs: prefabs,
           mechanisms: %{},
+          mechanism_ledger: %{},
           mechanism_subs: %{},
           mechanism_sessions: %{},
           mechanism_frame: 0,
@@ -1471,7 +1488,7 @@ defmodule VoxelRegion.World do
         true = state.magic == nil or state.thermal != nil
 
         # 持久化的结构记录一次校验换回运行值（魔法 v2 切片 4c，Q4-7）；须先于本回合任何写日志的事务。
-        state = VoxelRegion.World.Structures.restore(state)
+        state = state |> VoxelRegion.World.Structures.restore() |> Mechanisms.restore()
 
         state =
           if state.seq == 0,
@@ -1548,6 +1565,8 @@ defmodule VoxelRegion.World do
   # `{:error, reason}` 回执（客户端为 `ResultFrame.error`）。工具 / 施法的 action 0 只查询、不提交，照常服务。
   # 进行中的动作（已接纳的施法、信标读条、热 / 液体步进）走到自己的提交边界；回落由写回确认恢复（`PageCut.assess/1`）。
   @commit_calls [
+    :mechanism_intent,
+    :mechanism_supply,
     :apply_edit,
     :apply_edits,
     :tool_intent,
@@ -1586,9 +1605,14 @@ defmodule VoxelRegion.World do
     :prepared_intent
   ]
 
+  defguardp mechanism_read?(message)
+            when is_tuple(message) and elem(message, 0) == :mechanism_intent and
+                   :erlang.map_get(:action, elem(message, 2)) in [:subscribe, :unsubscribe]
+
   defguardp backlog_rejects?(message, state)
             when state.page_store.level == :hard and is_tuple(message) and
                    elem(message, 0) in @commit_calls and
+                   not mechanism_read?(message) and
                    not (elem(message, 0) in [:tool_intent, :spell_intent] and
                           :erlang.map_get(:action, elem(message, 2)) == 0)
 
@@ -2529,6 +2553,12 @@ defmodule VoxelRegion.World do
     end
   end
 
+  defp call(:mechanism_accounting, _, state),
+    do: {:reply, VoxelRegion.World.MechanismEnergy.accounting(state), state}
+
+  defp call({:mechanism_supply, actor, id, op}, _, state),
+    do: Mechanisms.supply(state, actor, id, op)
+
   defp call(:mechanism_snapshot, _, state), do: {:reply, Mechanisms.snapshot(state), state}
 
   defp call({:mechanism_intent, actor, request}, _, state),
@@ -3095,7 +3125,10 @@ defmodule VoxelRegion.World do
   end
 
   defp call(:compact, from, state) do
-    {:noreply, VoxelRegion.World.PageCut.compact(state, from)}
+    case Mechanisms.freeze(state) do
+      {:ok, next} -> {:noreply, VoxelRegion.World.PageCut.compact(next, from)}
+      {:error, _} = error -> {:reply, error, state}
+    end
   end
 
   defp tool_actor(actor, %{granularity: 6}) do
@@ -3283,7 +3316,25 @@ defmodule VoxelRegion.World do
        else: info(message, state)
   end
 
-  defp info({:mechanism_tick, due}, state), do: {:noreply, Mechanisms.tick(state, due)}
+  defp info({:mechanism_window, gate, identity, box}, state),
+    do: {:noreply, Mechanisms.update_window(state, gate, identity, box)}
+
+  # 机构是定时模拟。装页失败必须保留可显式重试的模拟请求，不能走普通消息重放。
+  defp info({:mechanism_tick, due} = message, %{mechanism_due: due} = state) do
+    waiting = %{state | mechanism_due: nil}
+
+    if state.page_store.level in [:mid, :hard] do
+      {:noreply, VoxelRegion.World.PageCut.pause(waiting)}
+    else
+      case VoxelRegion.World.PageLoad.request(state, VoxelRegion.World.Closure.needs(state, message)) do
+        {:ready, state} -> {:noreply, Mechanisms.tick(state, due)}
+        {:loading, next} -> {:noreply, %{next | mechanism_due: nil}}
+        {:failed, _, _} -> {:noreply, halt_simulation_io(waiting)}
+      end
+    end
+  end
+
+  defp info({:mechanism_tick, _}, state), do: {:noreply, state}
 
   defp info({:prefab_ready, token, result}, state),
     do: {:noreply, VoxelRegion.World.Definitions.finish(state, token, result)}
@@ -3965,7 +4016,7 @@ defmodule VoxelRegion.World do
     if reason == :normal do
       state = put_in(state.page_load.paused, nil)
       if state.thermal_run, do: send(self(), {:thermal_step, state.thermal_run.ref})
-      state |> Thermal.wake() |> Liquids.schedule_liquid() |> VoxelRegion.World.Projectiles.wake()
+      state |> Thermal.wake() |> Liquids.schedule_liquid() |> VoxelRegion.World.Projectiles.wake() |> Mechanisms.wake()
     else
       state |> halt_simulation_io() |> reject_waiting_simulation_inputs(reason)
     end
@@ -4071,6 +4122,8 @@ defmodule VoxelRegion.World do
 
   defp physical_input?({tag, _, %{action: 0}}) when tag in [:tool_intent, :spell_intent],
     do: false
+
+  defp physical_input?(message) when mechanism_read?(message), do: false
 
   defp physical_input?(message) when is_tuple(message) do
     tag = elem(message, 0)

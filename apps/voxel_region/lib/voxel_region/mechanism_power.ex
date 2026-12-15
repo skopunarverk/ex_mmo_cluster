@@ -36,7 +36,8 @@ defmodule VoxelRegion.MechanismPower do
   @doc "按请求顺序编译实体挂点。每格允许一个机械驱动和一个独立发光驱动。"
   def prepare(parts, specs, catalog, bank) do
     cond do
-      not is_integer(bank) or bank < 0 or bank > catalog.caster.capacity_j * 1000 ->
+      bank != :quoted and
+          (not is_integer(bank) or bank < 0 or bank > catalog.caster.capacity_j * 1000) ->
         {:error, :invalid_bank}
 
       length(specs) > catalog.quotas.structures_per_caster ->
@@ -49,6 +50,7 @@ defmodule VoxelRegion.MechanismPower do
       true ->
         base = %{
           initial_mj: bank,
+          supplied_mj: 0,
           bank_mj: bank,
           construction_mj: 0,
           loaded_mj: 0,
@@ -89,8 +91,12 @@ defmodule VoxelRegion.MechanismPower do
           end
         end)
         |> case do
-          {:ok, ms} -> {:ok, Enum.reverse(ms), base}
-          error -> error
+          {:ok, ms} ->
+            cost = if bank == :quoted, do: Enum.sum_by(ms, & &1.spell.quote.total_mj), else: bank
+            {:ok, Enum.reverse(ms), %{base | initial_mj: cost, bank_mj: cost}}
+
+          error ->
+            error
         end
     end
   end
@@ -106,6 +112,109 @@ defmodule VoxelRegion.MechanismPower do
   end
 
   defp program(c, %{program: {:glow, w, j}}, id), do: CouplingProgram.glow(c, w, j, id)
+
+  @doc "从定义重编挂点，只接纳顺序、驱动身份和能量账与定义相符的记录。"
+  def restore(parts, specs, catalog, records, power) do
+    {:ok, mounts, template} = prepare(parts, specs, catalog, :quoted)
+    true = Map.keys(template) |> Enum.sort() == Enum.sort(Map.keys(power))
+
+    true =
+      Enum.all?(power, fn {k, n} ->
+        if(k == :released_j, do: is_float(n), else: is_integer(n)) and n >= 0
+      end)
+
+    true =
+      power.initial_mj == template.initial_mj and power.construction_mj >= power.initial_mj and
+        power.loaded_mj <= power.construction_mj
+
+    true = length(mounts) == length(records)
+
+    mounts =
+      Enum.zip_with(mounts, records, fn m, r ->
+        if m.id != r.id, do: raise(ArgumentError, "mount_mismatch expected=#{inspect(m.id)}")
+
+        true =
+          Enum.all?(
+            [r.reserve_j, r.rounding_j, r.field_j],
+            &(is_float(&1) and &1 >= 0)
+          )
+
+        drive =
+          if r.drive != nil do
+            {:ok, d} = Structure.from_record(r.drive, m.catalog)
+
+            unless d.kinetic_mj == 0 and d.e_th_mj == 0 and d.e_op_mj <= d.e_cap_mj and
+                     spell_identity(d) === spell_identity(m.spell.drive) and
+                     same_spell?(m.spell.drive, d),
+                   do: raise(ArgumentError, "invalid_drive mount=#{inspect(m.id)}")
+
+            d
+          else
+            true = r.field_j == 0 and r.reserve_j == 0 and r.rounding_j == 0
+            nil
+          end
+
+        # 光功记录上一拍的实际支出，定时调光会在该拍结束后才改变驱动设定。
+        ceiling =
+          if drive && drive.glow_capable,
+            do: min(drive.phi_cap_w, max(m.spell.drive.glow_w, drive.glow_w)),
+            else: 0.0
+
+        unless is_float(r.light_w) and r.light_w >= 0.0 and r.light_w <= ceiling,
+          do: raise(ArgumentError, "invalid_light mount=#{inspect(m.id)} ceiling_w=#{ceiling}")
+
+        %{
+          m
+          | drive: drive,
+            reserve_j: r.reserve_j,
+            rounding_j: r.rounding_j,
+            field_j: r.field_j,
+            light_w: r.light_w
+        }
+      end)
+
+    %{bank_residual_mj: 0, drive_residual_mj: 0} = summary(%{mounts: mounts, power: power})
+    {mounts, power}
+  end
+
+  # Structure.from_record 已验运行态。机构术式只允许定时调光，进度不改变规则身份。
+  defp spell_identity(drive) do
+    Map.drop(drive, [
+      :last_tick,
+      :e_op_mj,
+      :pending_leak_mj,
+      :debt_micro,
+      :debt_int_micro,
+      :knob_cooldowns,
+      :rules,
+      :glow_w
+    ])
+  end
+
+  defp same_spell?(%{rules: []} = original, d), do: d.rules == [] and d.glow_w == original.glow_w
+
+  defp same_spell?(%{rules: [rule]} = original, %{rules: [actual]} = d) do
+    [timer] = rule.readings
+    [%{params: %{"value_raw" => target}}] = rule.responses
+
+    case actual.readings do
+      [%{done: done}] ->
+        actual == %{rule | fired_tick: actual.fired_tick, readings: [%{timer | done: done}]} and
+          (d.glow_w == original.glow_w or
+             (done and d.glow_w == min(target, trunc(original.phi_cap_w))))
+
+      _ ->
+        false
+    end
+  end
+
+  defp same_spell?(_, _), do: false
+
+  @doc "只入账本拍外部实收的毫焦。"
+  def deposit(s, n) when is_integer(n) and n >= 0 do
+    p = s.power
+    %{s | power: %{p | bank_mj: p.bank_mj + n, supplied_mj: p.supplied_mj + n}}
+  end
 
   @doc "机械场的世界采样。包括同体势能，内力由 MassCoupling 抵消。"
   def sample(m, motion, elements) do
@@ -245,7 +354,13 @@ defmodule VoxelRegion.MechanismPower do
           loss = Enum.sum(Map.values(l.out)) - light
           active = drive.status == :running
           released = if active, do: 0.0, else: m.field_j
-          next = %{m | drive: if(active, do: drive), ledger: l, light_w: light / @ms}
+
+          next = %{
+            m
+            | drive: if(active, do: drive),
+              ledger: l,
+              light_w: if(active, do: light / @ms, else: 0.0)
+          }
 
           next =
             if active, do: next, else: %{next | field_j: 0.0, reserve_j: 0.0, rounding_j: 0.0}
@@ -283,7 +398,7 @@ defmodule VoxelRegion.MechanismPower do
         if m.drive, do: m.drive.e_op_mj + m.drive.pending_leak_mj, else: 0
       end)
 
-    bank = p.initial_mj - p.bank_mj - p.construction_mj - p.feed_mj
+    bank = p.initial_mj + p.supplied_mj - p.bank_mj - p.construction_mj - p.feed_mj
     units = p.loaded_mj + p.feed_mj - p.startup_mj - stored - p.loss_mj - p.light_mj
     Map.merge(p, %{stored_mj: stored, bank_residual_mj: bank, drive_residual_mj: units})
   end
