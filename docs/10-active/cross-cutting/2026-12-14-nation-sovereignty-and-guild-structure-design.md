@@ -433,3 +433,111 @@ stateDiagram-v2
 - 依照 [PostgreSQL Read Committed](https://www.postgresql.org/docs/current/transaction-iso.html#XACT-READ-COMMITTED) 并发更新会重检条件的语义，安装成功后用条件 UPDATE 消费 stored 行。数据库与体素日志无共同事务，按本仓 World.Parcel.install 现有持久回执，以世界和包 ID 固定安装键，重试换坐标也不能再次写入。原包与平移量交由 Parcel 统一移动实例和附着物。
 - WSL 各 app 运行 mix test --no-start。纯 codec 验证 6..8 与非法 9，Gate 替身只查转发、回执和视图。WorldServer 使用独立 PostgreSQL、空基底和临时日志，通过真实 Wire 与 World 验证城区拒绝、高安 L 形退格、撤离后越权拒绝与完整重摆，观察保护区、体素、仓库快照和重复取出错误；不覆盖 UE 或跨节点联调。
 - WSL 实跑指定套件共 37 项通过（协议 5、Gate 8、World 10、VoxelRegion 14）。因安装入口新增持有人分支，另跑 parcel_world_test.exs:146 验证维护安装同键防重与跨盒拒绝，1 项通过。证据在 .demo/observe/sov-p1-7896/。未注入体素日志提交与数据库更新之间的故障。
+
+
+## 11. 2026-12-15 修订定稿：EVE 式「公会 + 联盟」体系、Sekai 自然地貌切分与按面积核算维护账单
+
+### 11.1 玩家面术语与政治层级（去古风、参照 EVE Online）
+- **NPC 势力（NPC Faction）**：仅管辖高安 / 低安官方区与主城市场，收固定市税与城建许可费，不参与 0 安主权争霸。
+- **公会（Guild）**：玩家日常社交、经营、仓库、宅地与公会战的基本单位。
+- **联盟（Alliance）**：**0 安主权的唯一持有者**，由 **1 个或多个公会**组成（单公会交注册费即可自立联盟占 0 安小谷，大团体可多公会结盟共持大疆域、共摊账单与共同外交宣战）。
+- **冒险者行会（Order）**：非排他公共行会，不占主权，任何公会/联盟成员均可加入。
+
+### 11.2 Sekai 32 m 嵌套层级自然切分（已完成并经龙猫 xhigh 复审）
+- Sekai `export_vxatlas` 使用 **Sethian (1996) Fast Marching Method（Eikonal `|∇T| = F`）** + 分陆块山脊分水岭（TPI）/ 坡度 / 溪涧 / 群系阻力场，按 32 m 单元产出 `sovereignty_hierarchy.json`（`schema_version: 1`，严格 `L0 32m → L1 territory → L2 district → L3 province` 嵌套、100% 4-连通、零重叠、实测干地锚点）。
+- `ex_mmo_cluster` `WorldServer.Genesis` 通过 `genesis.json` 的 `sovereignty_hierarchies` 单行 `"level": "territory" | "district" | "province"` 选择生效粒度；手工显式 `sovereignty_zones` 优先覆盖自动区，单区属性与几何同事务原子提交（`seed_zone_with_cells`），冷启保留运行期主权 `sovereign_id`。
+
+### 11.3 按 32 m 单元数核算 0 安主权维护账单（P2）
+- 为平衡自然切分带来的地块面积差异，零安主权核心（Sovereignty Hub）基础每小时燃料维护成本按该分区 32 m 单元数线性核算（固定基座 + 线性面积费），再乘以联盟总活跃核心数的边际递增系数：
+  - `base_hourly_fuel_for_units(unit_count) = 24 + div(unit_count + 7, 8)`（整数公式，零浮点漂移；例：126 格小型前哨 = `40/h` = `960/日`，432 格核心大领 = `78/h` = `1872/日`）；
+  - 规模标签三档：`unit_count < 200` → **小型前哨**（`:outpost`），`200..360` → **标准领地**（`:domain`），`> 360` → **核心大领**（`:heartland`）。
+- 联盟对领地内成员/交易征收 `tax_bps` 领地税反哺联盟金库，支撑维护账单与战争开销。
+
+### 11.4 P2 物理主权核心落体与摧毁联动边界
+- **物理落体**：联盟成员通过 Hello 68 `SovereigntyAction`（`action = 9`）或 `WorldServer.SovereigntyHub.anchor_hub/4` 在 0 安分区锚定主权核心时，服务端按分区 32 m 单元数核算基础维护费，并在 `VoxelRegion.World` 将实体核心体素块写入锚点坐标（同分区同时只允许存在一座未失效核心，体素写入失败则回滚不落库）。
+- **易伤护盾与摧毁联动**：
+  - 处于 `:active`（未争夺）保护态的主权核心坐标拒绝任意体素挖除/替换（返回 `{:error, :hub_invulnerable}`）；
+  - 处于 `:anchoring`、`:low_fuel`、`:contested` 时允许物理破坏核心方块；核心方块一旦被挖除或替换（从 `VoxelRegion.World.Edits` 统一提交漏斗发出正交回调，绝不让 `VoxelRegion` 反向依赖 `WorldServer`），自动触发 `WorldServer.SovereigntyHub.report_core_destroyed` → 吊销 32 m 分区主权 → 联动 `PlotProtection` 将受保护地块转入 72h 宽限期；
+  - 同路径联动 `WorldServer.GuildWars`：若进行中（`:announced` / `:active`）正式宣战的 `war_hq_anchor` 核心方块被物理摧毁，自动触发 `report_war_hq_destroyed` 立即结束战争并转入 14 天停战冷却（`:cooldown`）。
+
+### 11.5 P2 服务端初版记录（时序与恢复以 §11.6 为准）
+
+- 依据 [Ecto.Repo.transact](https://hexdocs.pm/ecto/Ecto.Repo.html#c:transact/2)，复用 PostgreSQL 部分唯一索引，插入、扣费共用事务，最后写 World，返回错误则回滚数据库。World 日志不参与 PG 事务，写成功后进程崩溃或 PG 提交失败仍有跨存储窗口。
+- 依据 [ETS set](https://www.erlang.org/doc/apps/stdlib/ets.html) 在行政格变动时维护计数，按世界与分区常数时间查账。体素入口按实际 L0 变化保护，提交后按世界与完整 XYZ 分派。依据 [GenServer 消息语义](https://hexdocs.pm/elixir/GenServer.html#cast/2)，冻结需回入 World，不能在 World 内同步等待冻结完成。战争沿用 ended + cooldown_until 落盘，物理摧毁冷却 14 天。
+- 纯测试核对面积边界、易伤状态、动作与回执 9/10。WSL PG 55432 隔离组织、地块和空白来源 World，经 Wire、玩家编辑与 CLI/账本观察锚定、拒绝、掉权冻结和停战，Gate 验证控制帧。命令及日志见 .demo/observe/sov-p2-server/report.md，不含 UE 或 QUIC 联机验收。
+
+```mermaid
+sequenceDiagram
+    participant G as Gate / Wire
+    participant H as SovereigntyHub / GuildWars
+    participant W as VoxelRegion.World
+    participant P as PlotProtection
+    G->>H: 锚定或宣战
+    H->>W: 插入和扣费事务内以 operator 写实体石材
+    W-->>H: 失败则回滚
+    H-->>G: 成功回执与刷新视图
+    W->>W: 玩家编辑按世界和 XYZ 查易伤锁
+    W-)H: 日志成功后投递命中的实体 ID
+    H->>H: 失效并吊销主权或停战解锁敌对
+    opt 主权核心被毁
+        H->>P: core_destroyed
+        P->>W: 冻结宽限 72 小时
+    end
+```
+
+正式组合根由 `config/runtime.exs` 注入两个回调，测试可用 `Sovereignty.Supervisor.voxel_guard_fn/1` 与 `voxel_commit_observer_fn/1` 绑定隔离服务名。World 在返回编辑结果前完成通知投递，业务进程异步结算，不承诺编辑返回瞬间已完成跨进程冻结。投递与结算间进程崩溃暂无持久事件重放。核心使用目录中阻挡移动的 stone（11）。动作 9 参数见 `MmoContracts.Session.SovereigntyAction`，回推视图优先保留新核心。通过 `WorldServer.Sovereignty.CLI.inspect_zone("qinglan", {8, 8})` 读取格数、规模与核心维护费。战争冷却在视图投影为状态码 3，其他原因的停战和地块冻结沿用原有时长。
+
+### 11.6 Wave 2A 评审修订
+
+- 用 [Integer.gcd](https://hexdocs.pm/elixir/Integer.html#gcd/2) 约分得到整秒且整单位的计费步长，燃尽时间向上取首个整秒。零库存守方恢复原断供截止时间。
+- 按 [ETS 原子单条更新](https://www.erlang.org/doc/apps/stdlib/ets.html) 区分预留和已生效锚点，World 同回合校验占用和操作者地块写权，实际提交序号是落体与摧毁的顺序依据。运维同样受盾，宏格变更统一守卫、成功后通知，物理失败不得留下零血行。
+- 按 [PostgreSQL 事务](https://www.postgresql.org/docs/current/tutorial-transactions.html) 和 [Ecto 同进程事务](https://hexdocs.pm/ecto/Ecto.Repo.html#c:transact/2)，由行政区权威串行提交失效、撤权和待冻结标志，提交后更新 ETS。冻结跨 World 与数据库，按原始截止时间重入补建。冷启与周期按锚点核对当前物理材质，补偿通知丢失。该方案不覆盖两个存储之间的分布式原子提交。
+- 回归矩阵覆盖固定费率日账、争夺断供、物理伤害和非逐格提交、落体阻塞交错、跨类型与地块拒绝、通知丢失重启、冻结补建、宣战世界与远端刷新。使用独占测试 PG 和隔离文件 World，命令及原始日志见 .demo/observe/sov-p2-server/report.md。
+
+- 迁移 20261215000001 为两类核心添加 placed_seq，旧行以 0 为序号下界并参与启动对账。主权行额外保存 freeze_pending，失效时间直接复用 fuel_updated_at。失效、撤权与待办同事务，冻结按原截止时间重建。战争结束与两条强制立场解锁同事务。
+- 正式落体调用 World.place_core/4，使用真实角色及公会地块权限，拒绝非空气和细化格。逐格写入及 GM、地块、Prefab、Parcel、热转化的区域后像共同调用 Edits.commit_geometry/4，通用 operator 同受保护。观察入口为四参数，第四个参数是该事务的 World 序号。创世导入早于主权服务启动时，护盾读 PG 已有主权，启动后读由同一真值恢复的 ETS。
+- Hello 68 宣战和锚定按会话权威域校验。服务端刷新时按格坐标或宏格换算查询中心，优先展示新核心、当前区核心，按全服有效核心数计费。客户端与服务端的字段约定保持不变。
+
+```mermaid
+sequenceDiagram
+    participant H as 主权核心或战争总部
+    participant W as World
+    participant D as PostgreSQL
+    H->>H: 预留世界和坐标，不发布实体 ID
+    H->>W: 按角色权限校验空格并写入
+    W-->>H: 返回 placed_seq
+    H->>D: 同账单保存生效序号
+    H->>H: 发布带序号的活跃索引
+    W-)H: 提交坐标、材料与 event_seq
+    H->>H: 仅结算晚于落体的替换事件
+    H->>W: 冷启及周期核对活跃锚点
+    H->>D: 提交摧毁及关联状态
+```
+
+### 11.7 变费率与冷启边界（取代 §11.6 的固定步长结算）
+
+- 依据本机 Elixir 1.20.5 的 lib/elixir/lib/kernel.ex 中 div/2、rem/2 及 calendar/datetime.ex 中 DateTime.diff/3 的整数语义，使用 3600 分之一单位结转，不把未结秒按后续费率重估。同联盟按下一次激活、燃尽、争夺结束或宽限期截止切段，同一切点的所有变化使用切点前的计费数量，下一段统一重计。按整秒计费。
+- 物理读回区分存活、缺失和暂不可查。上次已确认的活跃核心在等待核验时仍计入联盟规模，本体暂不处理到期。未配置 World 的独立状态机沿用纯时间推进。
+- 沿用 §11.6 的 World 序号与 PG 事务，以失守时的 World 提交序号限定冻结地块的创建上界。没有该序号的历史待办仅补建已冻结、原因与原始截止一致的记录。
+- 纯测试覆盖半小时切换 97/h 到 78/h，隔离 PG 与真实 World 验证 24/25 小时合并和分步、跨重启余数、World 暂不可查及重新占领后的冻结补建。命令和结果在 .demo/observe/sov-p2-server/report.md。
+
+### P3 Wave 3A 组织治理（Hello 68，63–66）
+
+Gate 从会话取 cid，WorldServer.Org.Wire 按数据库当前身份裁决，提交后由 WorldServer.Orgs 刷新受影响 Player 档案。记录 cid、动作、目标、拒绝原因与同步失败。查询取一致快照，写入使用 PostgreSQL [Serializable](https://www.postgresql.org/docs/current/transaction-iso.html) 防并发转职、入会与最后会长退出的写偏差，冲突显式失败。外交用 [条件 UPSERT](https://www.postgresql.org/docs/current/sql-insert.html) 与战争写入互斥，保留锁定行。新视图保留 allied，旧敌我显示沿用 friendly。无来源字段的立场列表按公会优先、上级锁定优先，每目标只展示一条。主权地图由客户端按需查询。
+
+先跑纯契约位序、数组/文本/动作拒绝和冻结样本，再用 MmoTest.Database 独占临时库经真实入口验证 11 动作、战争锁、层级与会长保护、刷新通知和 Dispatch 编解码。只替代在线 owner 定位，不启动 UE/QUIC。命令、版本、结果见 .demo/observe/sov-p3-server/report.md。
+
+#### P3 在线刷新复核
+
+- 真实 Session.claim 和移交提交前后，组织消息只投递当前 Scene Player。连接仍归 Party 等使用。按 [GenServer.call](https://hexdocs.pm/elixir/GenServer.html#call/3) 区分调用退出、超时和正常空结果，在组织同步日志报告失败，提交后不重放。测试用真实 Session、Player 和治理入口，仅替代 Scene 路由、连接与身体存储。
+- AOI 依据 [UE 属性复制](https://dev.epicgames.com/documentation/en-us/unreal-engine/replicate-actor-properties-in-unreal-engine) 的按变化发送原则，按观察者比较上次名牌。Voxim 源码 Movement/MmoRemoteStore.cpp 的 ApplyEnter 要求严格递增的 interest_generation，故同一实体实例更新名牌时推进关系代次，可靠 Enter 在对应 Snapshot 前发送，不发送假 Leave。测试同一对静止实体入退会、外交和无变化帧。
+- 依据 [PostgreSQL 行锁](https://www.postgresql.org/docs/current/explicit-locking.html#LOCKING-ROWS)，在公会归属事务内按编号锁定涉及的上级，空盟清理执政引用，首会加入自动执政。退出公会只保留系统国家国籍。在线招募暂限 64 人，等成员分页可用再放开。独占 PG 55432 测试末会、再入盟、退踢后重读以及第 64/65 人。日志见 .demo/observe/sov-p3-server/xhigh/。
+
+补充回归覆盖 63 字节双名经 58 往返，以及非发起者收到会话身份绑定的 64。沿用 MmoContracts.Session.Outbound 的可靠通道与 Gate 编辑队列，受影响的连接按自身 cid 异步重读，后台刷新 request_id 为 0。按 [Unicode 标准 UTF-8 码点边界](https://www.unicode.org/versions/latest/core-spec/chapter-3/) 在摘要超过 128 字节时保留可容纳的完整码点和省略号。动作 11 按原业务层返回 invalid_bps。
+
+### 11.8 五级自然地貌行政区划级联与 UE 5.8 大地图缩放 LOD（2026-12-15）
+
+- **Sekai 五级严格嵌套切分**（`sekai/src/generators/human/sovereignty_partition.rs`、`export_vxatlas.rs`）：以 C 档主权核心争夺层 `territory ≈ 0.22 km²`（~215 格 / ~450 m 见方）为锚点，自底向上构建五级非中国化地理行政区划 `outpost`（聚落 `20001..55999`）→ `territory`（领地 `1001..19999`）→ `district`（管区 `56001..61999`）→ `sector`（辖区 `62001..64499`）→ `region`（大区 `64501..65535`），全部严格落在 `u16` (`1..=65535`) 内，与线协议 Control 58 及 PostgreSQL `zone_id` 原生对齐；顶层输出 `level_order`，分区统一使用 `parent_zone_id / child_zone_ids`。
+- **形态学内陆填孔与离岸微礁清理**：`max_interior_hole_units = 4` 自动填平被陆地完全包围的 1–4 格道路/细溪针孔（保留大湖、干流与海洋）；`min_island_units = 4` 过滤 1–3 格离岸微礁杂点（保留真实离岸岛屿）；默认 `road_threshold = 1.0` 不因道路在领地内挖洞。真实 `4096×4096 m` 海岸样本 `s42_sc180_5lv`（`414/53/14/6/3`，`11,223` 格）与 `s42_sc550_5lv`（`314/41/12/5/3`，`8,523` 格）均实现零封闭针孔、零微礁杂点，Sekai 测试 28/28 通过（0 警告）。
+- **服务端五级消费（`WorldGenesis`）**：`WorldGenesis.Domains.Society` 支持 `~w(outpost territory district sector region)` 五级单行切换并拒绝非法层级名；WSL `WorldGenesis` 测试 9/9 通过，跨仓真文件实检 `s42_sc180_5lv` 五级均 `preflight=ok`（每层精确 `11,223` 格）。
+- **UE 5.8 世界地图缩放 LOD 与开图自动加载**：新增纯展示静态图集 `FVoximGeoHierarchyAtlas`、扫描线合并与视口裁剪的 `UVoximMapTerritoryLayer`、`UVoximWorldMapWidget` 自动按 `PixelsPerUnit` 在五级间切换并叠出次级界线与右侧五级面包屑，经 `AVoxelWorldActor::GeoHierarchyAtlas()` 按 `-VoximGeoHierarchy=` → `FVoximMapLayerConfig::GeoHierarchyPath` / `SovereigntyHierarchyPath` → 同版本世界包共置路径自动加载缓存。标准 `UnrealEditor-Voxim.dll` 构建 0 警告，`Voxim.R8.Sovereignty.*` 14/14、`Voxim.Map.*` 9/9 及真实 Sekai D3D12 三倍率实拍 1/1 全部通过。

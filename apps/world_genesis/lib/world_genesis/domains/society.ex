@@ -392,6 +392,8 @@ defmodule WorldGenesis.Domains.Society do
       length(String.codepoints(String.trim(value))) <= 255
   end
 
+  @hierarchy_levels ~w(outpost territory district sector region)
+
   defp parse_hierarchy(raw) when is_map(raw) do
     world_id = fetch(raw, "world_id", :world_id, nil)
     file = fetch(raw, "file", :file, nil)
@@ -400,7 +402,7 @@ defmodule WorldGenesis.Domains.Society do
     cond do
       not zone_text?(world_id) -> {:error, {:invalid_sovereignty_hierarchy, :world_id}}
       not non_empty_string?(file) -> {:error, {:invalid_sovereignty_hierarchy, :file}}
-      level not in ~w(territory district province) -> {:error, {:invalid_sovereignty_hierarchy, :level, level}}
+      level not in @hierarchy_levels -> {:error, {:invalid_sovereignty_hierarchy, :level, level}}
       true -> {:ok, %{world_id: String.trim(world_id), file: String.trim(file), level: level}}
     end
   end
