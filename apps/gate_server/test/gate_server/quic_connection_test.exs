@@ -1060,6 +1060,26 @@ defmodule M4aGateTransferTest do
   end
 
   # 角色 owner 替身：只给出接纳用的角色上下文（死亡门、施法互斥等不属于本传输用例）。
+  defmodule EquipmentWorld do
+    def equipment_state(:shared_world, 101, _gate), do: MmoContracts.Equipment.empty_sheet()
+  end
+
+  defmodule PassiveTarget do
+    use GenServer
+    def start_link(owner), do: GenServer.start_link(__MODULE__, owner)
+    def init(owner), do: {:ok, owner}
+
+    def handle_call({:set_equipment_mods, identity, mods}, _, owner) do
+      send(owner, {:mods_installed, identity, mods})
+      {:reply, :ok, owner}
+    end
+
+    def handle_cast(msg, owner) do
+      send(owner, {:"$gen_cast", msg})
+      {:noreply, owner}
+    end
+  end
+
   defmodule ContextPlayer do
     use GenServer
     def start_link(cid), do: GenServer.start_link(__MODULE__, cid)
@@ -1372,8 +1392,8 @@ defmodule M4aGateTransferTest do
 
     pending = %{
       identity: fresh,
-      route: %{scene_ref: :target_scene},
-      player: self(),
+      route: %{scene_ref: :target_scene, world_ref: :shared_world},
+      player: start_supervised!({PassiveTarget, self()}, id: make_ref()),
       cid: 101,
       transaction_seq: 20,
       collision_revision: 3,
@@ -1387,6 +1407,7 @@ defmodule M4aGateTransferTest do
       state
       | identity: old,
         route: %{scene_ref: :source_scene},
+        world_mod: EquipmentWorld,
         player: :sealed_source,
         pending_transfer: pending
     }
@@ -1605,7 +1626,9 @@ defmodule M4aGateTransferTest do
     state = ready(state, fresh)
     old = initial.identity
     assert_receive {:commit_transfer, ^old, ^fresh, 101}
-    assert state.identity == fresh and state.player == self()
+    assert_receive {:mods_installed, ^fresh, %{move_speed_factor: 1.0}}
+    assert_receive {:mmo_reliable, ^fresh, 1, %Session.EquipmentState{slots: []}}
+    assert state.identity == fresh and state.player == initial.pending_transfer.player
     assert state.pending_transfer == nil
     assert state.transfer_committed == 1
     assert state.datagram_busy

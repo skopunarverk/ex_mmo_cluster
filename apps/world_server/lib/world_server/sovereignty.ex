@@ -124,6 +124,14 @@ defmodule WorldServer.Sovereignty do
     Store.zone_boxes(world_id, zone_id)
   end
 
+  @doc "创世写入分区与完整网格并更新在线投影。"
+  def seed_zone_with_cells(server, attrs, cells),
+    do: GenServer.call(server, {:seed_zone, attrs, cells}, 300_000)
+
+  @doc "替换一个分区的覆盖并更新在线投影。"
+  def replace_zone_cells(server, world_id, zone_id, cells),
+    do: GenServer.call(server, {:replace_cells, world_id, zone_id, cells}, 300_000)
+
   @impl true
   def init(opts) do
     zones_table = :ets.new(:sovereignty_zones_cache, [:set, :protected, read_concurrency: true])
@@ -146,6 +154,24 @@ defmodule WorldServer.Sovereignty do
   end
 
   @impl true
+  def handle_call({:seed_zone, attrs, cells}, _, state) do
+    case Store.seed_zone_with_cells(attrs, cells) do
+      {:ok, zone} = result ->
+        :ets.insert(state.zones_table, {{zone.world_id, zone.zone_id}, zone})
+        refresh_cells(state, zone.world_id, zone.zone_id, cells)
+        {:reply, result, state}
+
+      {:error, _} = error ->
+        {:reply, error, state}
+    end
+  end
+
+  def handle_call({:replace_cells, world_id, zone_id, cells}, _, state) do
+    result = Store.replace_zone_cells(world_id, zone_id, cells)
+    if match?({:ok, _}, result), do: refresh_cells(state, world_id, zone_id, cells)
+    {:reply, result, state}
+  end
+
   def handle_call({:define_zone, attrs}, _from, state) do
     case Store.upsert_zone(attrs) do
       {:ok, zone} ->
@@ -203,6 +229,12 @@ defmodule WorldServer.Sovereignty do
       |> Enum.uniq_by(fn z -> {z.zone_id, z.sovereign_id, z.security_tier} end)
 
     {:reply, zones, state}
+  end
+
+  defp refresh_cells(state, world_id, zone_id, cells) do
+    :ets.match_delete(state.cells_table, {{world_id, :_, :_}, zone_id})
+    for {x, z} <- cells, do: :ets.insert(state.cells_table, {{world_id, x, z}, zone_id})
+    :ok
   end
 
   defp ensure_world_loaded(state, world_id) do

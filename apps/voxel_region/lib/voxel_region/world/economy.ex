@@ -186,11 +186,13 @@ defmodule VoxelRegion.World.Economy do
         phase_inventory: Map.merge(state.phase_inventory, phase_delta)
     }
 
+    {next, revoked} = Items.invalidate(next, items_delta)
     txn =
       %{
         seq: seq,
         entries: [],
         coarse: [],
+        equipped_loadouts: revoked,
         material_balances: balances_delta,
         trade_receipts: receipt_delta
       }
@@ -206,6 +208,8 @@ defmodule VoxelRegion.World.Economy do
         next = Log.remember_entry(next, txn)
         Observation.fanout(next, txn)
         Observation.fanout_canonical(next, txn, [], [], before)
+
+        Items.notify(next, MapSet.new(items_delta, fn {{cid, _}, _} -> cid end))
 
         Logger.info(
           "voxel_trade_settled seq=#{seq} settlement_id=#{settlement_id} transfers=#{length(transfers)} meta=#{inspect(audit_meta)}"

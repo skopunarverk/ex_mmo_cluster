@@ -521,6 +521,26 @@ defmodule VoxelRegion.World do
   def property_catalog_bytes(server \\ @name),
     do: VoxelRegion.World.PageLoad.call(server, :property_catalog_bytes)
 
+  @doc "读取权威装备面板；在线 Gate 可随查询订阅库存失效。"
+  def equipment_state(server, cid, gate \\ nil),
+    do: VoxelRegion.World.PageLoad.call(server, {:equipment_state, cid, gate})
+
+  @doc "装备已持有的规范堆叠，不扣库。"
+  def equip_item(server, cid, slot, item_id, slots),
+    do: VoxelRegion.World.PageLoad.call(server, {:equipment_change, cid, {:equip, slot, item_id, slots}})
+
+  @doc "卸下指定槽位。"
+  def unequip_item(server, cid, slot),
+    do: VoxelRegion.World.PageLoad.call(server, {:equipment_change, cid, {:unequip, slot}})
+
+  @doc "清空角色装备。"
+  def unequip_all(server, cid),
+    do: VoxelRegion.World.PageLoad.call(server, {:equipment_change, cid, :clear})
+
+  @doc "查询攻守双方所在格是否受秩序飞地停战保护。"
+  def enclave_truce?(server, from, to),
+    do: VoxelRegion.World.PageLoad.call(server, {:enclave_truce?, from, to})
+
   @doc "全局系统功能（玩法闭环 P2）：查询角色当前持有的全部物品堆叠（含派生名与物性统计）。"
   def item_balances(server \\ @name, cid),
     do: VoxelRegion.World.PageLoad.call(server, {:item_balances, cid})
@@ -1363,6 +1383,8 @@ defmodule VoxelRegion.World do
           material_supplies: %{},
           # 物品堆叠余额（{cid, {item_id, normalized_slots}} => count）；随日志/页表 globals 持久化（玩法闭环 P2）。
           item_balances: %{},
+          equipped_loadouts: %{},
+          equipment_gates: %{},
           # 蓝图商业授权表（prefab_id => %{owner, mode, price, holders}）；随日志/页表 globals 持久化（玩法闭环 P3）。
           prefab_licenses: %{},
           # 跨 World 交易结算的幂等收据（settlement_id => {:committed, seq} | :cancelled）；随日志/页表 globals 持久化。
@@ -1485,6 +1507,7 @@ defmodule VoxelRegion.World do
         unless Catalogs.items_compatible?(state.item_balances, state.properties),
           do: raise(ArgumentError, "存档物品与属性目录不兼容")
 
+        state = Items.restore_equipment(state)
         state = HeatCommit.migrate_component_damage(state)
 
         # 未迁移 / 全新世界（尚无已发布前缀，内存即全部真值）：全量派生 structure 与树冠片段，全部非空单元都要写，首个切点即迁移（m2a §7）。
@@ -1562,6 +1585,7 @@ defmodule VoxelRegion.World do
     :craft_item,
     :set_prefab_license,
     :grant_prefab_license,
+    :equipment_change,
     :settle_trade,
     :cancel_trade_receipt,
     :liquid_fill,
@@ -2312,7 +2336,8 @@ defmodule VoxelRegion.World do
     previous = VoxelRegion.World.Tools.tool_session(state, actor.player, request.tool_id)
     interval = ceil(tool["interval_seconds"] * 1_000_000)
     # 同一工具和地形攻击共用 GCRA，不能交替打人／挖地规避频率。
-    with true <- distance <= tool["range_macro"],
+    with {:ok,scale} <- if(request.action == 0, do: {:ok,1.0}, else: Items.combat_impact_scale(state,actor,request.tool_id)),
+         true <- distance <= tool["range_macro"],
          {false, _} <-
            VoxelRegion.World.Tools.body_occluded?(state, actor.eye, request.direction, distance),
          {:ok, session} <-
@@ -2328,11 +2353,11 @@ defmodule VoxelRegion.World do
                )
            ) do
       if session == nil do
-        {:reply, :ok, state}
+        {:reply, {:ok,scale}, state}
       else
         unless Map.has_key?(state.tool_sessions, actor.player), do: Process.monitor(actor.player)
 
-        {:reply, :ok,
+        {:reply, {:ok,scale},
          VoxelRegion.World.Tools.put_tool_session(state, actor.player, request.tool_id, session)}
       end
     else
@@ -2384,6 +2409,12 @@ defmodule VoxelRegion.World do
 
   defp call({:cancel_trade_receipt, settlement_id}, _, state),
     do: Economy.cancel_trade_receipt(state, settlement_id)
+
+  defp call({:enclave_truce?, from, to}, _, state),
+    do: {:reply, Protection.enclave_truce?(state.protection, from, to), state}
+
+  defp call({:equipment_state, cid, gate}, _, state), do: Items.equipment_state(state, cid, gate)
+  defp call({:equipment_change, cid, op}, _, state), do: Items.change(state, cid, op)
 
   defp call({:item_balances, cid}, _, state),
     do: {:reply, Items.list_for_character(state, cid), state}
@@ -3787,6 +3818,7 @@ defmodule VoxelRegion.World do
   end
 
   defp info({:DOWN, _ref, :process, pid, _reason}, state) do
+    state = %{state | equipment_gates: Map.reject(state.equipment_gates, fn {_, {gate, _}} -> gate == pid end)}
     state =
       state
       |> Residency.referenced(VoxelRegion.World.PageLoad.preparation_needs(state, pid))

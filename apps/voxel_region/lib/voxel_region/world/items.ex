@@ -9,6 +9,7 @@ defmodule VoxelRegion.World.Items do
   - 探矿取角色持有物品中的最大目录半径，按权威体素真值在有界半径内扫描最近矿脉。
   """
 
+  alias MmoContracts.Equipment
   alias MmoContracts.Items, as: Contract
   alias VoxelRegion.{Circuit, Thermal}
   alias VoxelRegion.World.{Canonical, Log, Observation, Production}
@@ -23,6 +24,137 @@ defmodule VoxelRegion.World.Items do
       {key, 0}, acc -> Map.delete(acc, key)
     end)
   end
+
+  @doc "日志回放与提交共用，空装备删除角色键。"
+  def merge_loadouts(loadouts, delta) do
+    Enum.reduce(delta, loadouts, fn
+      {cid, slots}, acc when map_size(slots) == 0 -> Map.delete(acc, cid)
+      {cid, slots}, acc -> Map.put(acc, cid, slots)
+    end)
+  end
+
+  defp current(state, cid), do: Map.get(state.equipped_loadouts, cid, %{})
+
+  defp valid_slots(state, cid) do
+    Map.filter(current(state, cid), fn {slot, {id, slots}} ->
+      match?({:ok, _}, update_slots(state, cid, %{}, {:equip, slot, id, slots}))
+    end)
+  end
+
+  @doc "读取有效装备，订阅与 Gate 进程同寿命。"
+  def equipment_state(%{properties: nil} = s, _, _),
+    do: {:reply, {:error, :property_catalog_unavailable}, s}
+
+  def equipment_state(s, cid, gate) do
+    s =
+      case {gate, s.equipment_gates[cid]} do
+        {nil, _} ->
+          s
+
+        {^gate, {^gate, _}} ->
+          s
+
+        {pid, old} when is_pid(pid) ->
+          if old, do: Process.demonitor(elem(old, 1), [:flush])
+          put_in(s.equipment_gates[cid], {pid, Process.monitor(pid)})
+      end
+
+    slots = current(s, cid)
+    {:reply, sheet(s, cid, slots), s}
+  end
+
+  defp sheet(state, cid, slots) do
+    derived = Equipment.derive_sheet(state.properties.items, slots)
+    %{derived | mining_power: mining_power(state, cid, slots) || 0.0}
+  end
+
+  @doc "冷启时撤销无效引用，先提交清理事务再允许后续写入。"
+  def restore_equipment(state) do
+    {next, delta} = prune(state, Map.keys(state.equipped_loadouts))
+
+    if map_size(delta) == 0 do
+      state
+    else
+      next = %{next | seq: state.seq + 1}
+      txn = %{seq: next.seq, entries: [], coarse: [], equipped_loadouts: delta}
+      :ok = Log.append_log(state, next, txn, :system)
+      Log.remember_entry(next, txn)
+    end
+  end
+
+  @doc "只在最终库存提交时裁掉已失效引用。"
+  def invalidate(state, changes) do
+    prune(state, for({{cid, _}, 0} <- changes, do: cid))
+  end
+
+  @doc "目录换版和库存结算共用的失效清理，返回待写日志的角色增量。"
+  def prune(state, cids) do
+    delta =
+      for cid <- cids,
+          Map.has_key?(state.equipped_loadouts, cid),
+          slots = valid_slots(state, cid),
+          slots != state.equipped_loadouts[cid],
+          into: %{},
+          do: {cid, slots}
+
+    {%{state | equipped_loadouts: merge_loadouts(state.equipped_loadouts, delta)}, delta}
+  end
+
+  @doc "仅向在线角色通知已提交的变化，Gate 通过原有串行队列读取最新权威值。"
+  def notify(state, cids) do
+    for cid <- cids,
+        {gate, _} <- [state.equipment_gates[cid]],
+        do: send(gate, {:equipment_invalidated, cid})
+
+    :ok
+  end
+
+  @doc "提交装备事务，拒绝时保留旧真值。"
+  def change(%{properties: nil} = s, _, _),
+    do: {:reply, {:error, :property_catalog_unavailable}, s}
+
+  def change(s, cid, op) do
+    with {:ok, slots} <- update_slots(s, cid, current(s, cid), op),
+         snapshot = sheet(s, cid, slots),
+         :ok <- MmoContracts.Session.Codec.validate_equipment(snapshot) do
+      delta = %{cid => slots}
+      next = %{s | seq: s.seq + 1, equipped_loadouts: merge_loadouts(s.equipped_loadouts, delta)}
+      txn = %{seq: next.seq, entries: [], coarse: [], equipped_loadouts: delta}
+
+      case Log.append_log(s, next, txn, {:character, cid}) do
+        :ok ->
+          next = Log.remember_entry(next, txn)
+          Observation.fanout(next, txn)
+          Observation.fanout_canonical(next, txn, [], [], s)
+          notify(next, [cid])
+          {:reply, {:ok, snapshot}, next}
+
+        {:error, _} = e ->
+          {:reply, e, s}
+      end
+    else
+      {:error, _} = e -> {:reply, e, s}
+    end
+  end
+
+  defp update_slots(s, cid, loadout, {:equip, slot, id, raw}) do
+    with {:ok, d, slots} <- Contract.stack(s.properties.items, id, raw),
+         true <- (slot != nil and d.equip_slot == slot) || {:error, :wrong_slot},
+         true <- Map.has_key?(s.item_balances, {cid, {id, slots}}) || {:error, :insufficient_item},
+         true <-
+           Contract.mass_known?(s.properties.items, d, slots) ||
+             {:error, :missing_material_density} do
+      {:ok, Map.put(loadout, slot, {id, slots})}
+    end
+  end
+
+  defp update_slots(_, _, loadout, {:unequip, slot}) do
+    if slot in Equipment.slots(),
+      do: {:ok, Map.delete(loadout, slot)},
+      else: {:error, :wrong_slot}
+  end
+
+  defp update_slots(_, _, _, :clear), do: {:ok, %{}}
 
   @doc "合并蓝图授权增量（供事务提交与日志重放共用）。"
   def merge_prefab_licenses(licenses, delta) do
@@ -65,10 +197,44 @@ defmodule VoxelRegion.World.Items do
     end)
   end
 
-  @doc "查询角色可调用的最高采矿镐威力（持有石镐/铜镐时自动提升；未持有时返回 nil 由默认工具决定）。"
+  @doc "主手镐优先，否则使用背包最高镐威力。无镐返回 nil 由默认工具决定。"
   def best_mining_power(%{properties: nil}, _cid), do: {:error, :property_catalog_unavailable}
 
-  def best_mining_power(state, cid) do
+  def best_mining_power(state, cid), do: mining_power(state, cid, current(state, cid))
+
+  defp mining_power(state, cid, loadout) do
+    cat = state.properties.items
+
+    with {id, slots} <- loadout[:main_hand],
+         %{category: :tool} = d <- cat.by_id[id] do
+      Contract.derive_stats(cat, d, slots).power
+    else
+      _ -> best_in_bag(state, cid)
+    end
+  end
+
+  @doc "玩家使用绑定武器的普攻或技能必须持有并装备匹配主手；NPC 和无绑定工具沿用基础冲击。"
+  def combat_impact_scale(_, %{controller: :npc}, _), do: {:ok, 1.0}
+
+  def combat_impact_scale(state, actor, tool_id) do
+    cat = state.properties.items
+
+    if MapSet.member?(state.properties.weapon_tools, tool_id) do
+      with {id, slots} = stack <- current(state, actor.cid)[:main_hand],
+           true <- Map.has_key?(state.item_balances, {actor.cid, stack}),
+           %{category: :weapon, holdable_id: hold, base_power: base} = d
+           when base > 0 and not is_nil(hold) <- cat.by_id[id],
+           true <- MapSet.member?(state.properties.holdable_tools[hold], tool_id) do
+        {:ok, Contract.derive_stats(cat, d, slots).power / base}
+      else
+        _ -> {:error, :weapon_required}
+      end
+    else
+      {:ok, 1.0}
+    end
+  end
+
+  defp best_in_bag(state, cid) do
     state.item_balances
     |> Enum.reduce(nil, fn
       {{^cid, {item_id, slots}}, _}, best ->

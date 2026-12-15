@@ -159,7 +159,10 @@ defmodule VoxelRegion.World.Closure do
       {:settle_trade, 4},
       {:cancel_trade_receipt, 2},
       {:city_unit_receipts, 3},
+      {:enclave_truce?, 3},
       {:item_balances, 2},
+      {:equipment_state, 3},
+      {:equipment_change, 3},
       {:set_prefab_license, 5},
       {:grant_prefab_license, 3},
       {:prefab_license_status, 3}

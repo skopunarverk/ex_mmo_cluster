@@ -348,33 +348,66 @@ defmodule VoxelRegion.Damage do
           (liquid != nil and id != 0 and not VoxelRegion.Phase.liquid?(id) and not VoxelRegion.Phase.enabled?(m) and
              not MmoContracts.VoxelMaterialCatalog.flora?(id) and is_integer(t) and t >= 0 and t <= capacity)
       end)
-    # 持物普攻法术的作者前摇（Voxim 交互设计"2026-11-20 修订"法杖；魔法 v2 切片 3 迁至 IR v2）：holdables 其余字段是
+    # 持物普攻法术的作者前摇（Voxim 交互设计"2026-11-20 修订"法杖；魔法 v2 切片 3 迁至 IR v2）：holdables 的战斗与技能工具用于装备匹配，其余字段是
     # 客户端动作表，服务端只取带 basic_windup_s（s，正数）的 basic_spell（小写十六进制 IR v2 字节，与目录 v5 预设及
     # NPC 法术同一表示）成对的表，在加载边界一次解码为规范字节；程序对魔法目录的合法性在施放时由 `World.Casting` 判定。
     # 不保留 v1 JSON 对象兼容分支（设计 §14.0 Q2）。没有 basic_windup_s 的普攻法术照常按成本模型前摇。
+    holdables = Map.get(data, "holdables", [])
+
+    holdable_tools =
+      Enum.reduce(holdables, %{}, fn row, acc ->
+        id = row["id"]
+
+        unless is_binary(id) and byte_size(id) in 1..64 and not Map.has_key?(acc, id),
+          do: raise(ArgumentError, "持物标识非法或重复 #{inspect(id)}")
+
+        ids = List.wrap(row["combat_tool_id"]) ++ List.wrap(row["skill_tool_ids"])
+        Map.put(acc, id, MapSet.new(ids))
+      end)
+
     basic_windups =
-      for %{"basic_spell" => hex, "basic_windup_s" => windup_s} <- Map.get(data, "holdables", []) do
+      for %{"basic_spell" => hex, "basic_windup_s" => windup_s} <- holdables do
         true = is_binary(hex) and is_number(windup_s) and windup_s > 0
         {Base.decode16!(hex, case: :lower), windup_s * 1.0}
       end
 
+    items = MmoContracts.Items.compile_catalog(
+      Map.get_lazy(data, "items", fn -> default_designs(materials,holdable_tools) end),
+      materials, tags, MapSet.new(Map.keys(holdable_tools))
+    )
+    weapon_tools = for %{category: :weapon,holdable_id: id} <- items.list, id != nil,
+      tool <- holdable_tools[id], into: MapSet.new(), do: tool
+
     %{
       liquid: liquid,
       raw_bytes: bytes,
-      items:
-        MmoContracts.Items.compile_catalog(
-          Map.get(data, "items", []),
-          materials,
-          tags,
-          MapSet.new(Map.get(data, "holdables", []), & &1["id"])
-        ),
+      items: items,
+      weapon_tools: weapon_tools,
       digest: :crypto.hash(:sha256, bytes),
       materials: materials,
       tools: tools,
       retired: retired,
       attachments: specification,
+      holdable_tools: holdable_tools,
       basic_windups: basic_windups
     }
+  end
+
+  # 历史发布可能早于持物表或部分材料。仅默认配方按依赖可用性启用，显式 items 始终严格编译。
+  defp default_designs(materials, holdables) do
+    tags = for {id,m} <- materials, id != 0, tag <- m["tags"], into: MapSet.new(),do: tag
+    {available, unavailable}=Enum.split_with(MmoContracts.Items.default_catalog(), fn row ->
+      (is_nil(row["holdable_id"]) or Map.has_key?(holdables,row["holdable_id"])) and
+        Enum.all?(row["slots"], &MapSet.member?(tags,&1["allowed_tag"])) and
+        Enum.all?(row["fixed"], &Map.has_key?(materials,&1["material_id"])) and
+        Enum.all?(get_in(row,["station","core_materials"]) || [], &Map.has_key?(materials,&1))
+    end)
+
+    if unavailable != [] do
+      require Logger
+      Logger.info("item_default_dependencies_missing item_ids=#{inspect(Enum.map(unavailable,& &1["item_id"]))}")
+    end
+    available
   end
 
   @doc "既有库存的整数精度；旧 B1–B3 内容保持一单位一微格。"

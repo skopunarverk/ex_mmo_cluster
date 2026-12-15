@@ -252,9 +252,24 @@ defmodule MmoContracts.Session.WalletState do
 end
 
 defmodule MmoContracts.Session.TradeAsset do
-  @moduledoc "全局经济 Hello47：面对面交易单条资产报价；kind=1 为材料（id=material_id，amount=units），预留物品堆叠。"
+  @moduledoc "交易报价，材料沿用固定 13 字节，成品物件附加槽材料串。"
   @enforce_keys [:kind, :id, :amount]
-  defstruct @enforce_keys
+  defstruct [:kind, :id, :amount, slots_text: ""]
+
+  @doc "报价合并与线协议共用的数量域。"
+  def valid_amount?(1, n), do: n in 1..0xFFFFFFFFFFFFFFFF
+  def valid_amount?(2, n), do: n in 1..0xFFFFFFFF
+
+  @doc "单条资产的数值与槽字段域。"
+  def valid?(%__MODULE__{kind: 1, id: id, amount: n, slots_text: text}),
+    do: id in 1..0xFFFFFFFF and valid_amount?(1, n) and text in ["", nil]
+
+  def valid?(%__MODULE__{kind: 2, id: id, amount: n, slots_text: text}),
+    do:
+      id in 1..65535 and valid_amount?(2, n) and is_binary(text) and byte_size(text) <= 128 and
+        String.valid?(text)
+
+  def valid?(_), do: false
 end
 
 defmodule MmoContracts.Session.TradeAction do
@@ -793,6 +808,63 @@ defmodule MmoContracts.Session.CreativeLicenseResult do
     :price,
     :licensed,
     :new_spell_id
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.EquipmentQuery do
+  @moduledoc "Hello 68 角色装备查询。"
+  @enforce_keys [:identity, :request_id]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.EquipmentAction do
+  @moduledoc "Hello 68 角色装备意图。"
+  @enforce_keys [:identity, :request_id, :action, :slot, :item_id, :slots_text]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.EquipmentSlotEntry do
+  @moduledoc "Hello 68 角色装备槽位条目。"
+  @enforce_keys [
+    :slot,
+    :item_id,
+    :slots_text,
+    :name,
+    :holdable_id,
+    :category,
+    :mass_kg,
+    :power,
+    :armor,
+    :insulation_clo,
+    :thermal_shield
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.EquipmentState do
+  @moduledoc "Hello 68 角色装备权威快照。"
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :ok,
+    :reason,
+    :slots,
+    :attack_power,
+    :mining_power,
+    :total_armor,
+    :damage_reduction_pct,
+    :head_armor,
+    :torso_armor,
+    :legs_armor,
+    :total_clo,
+    :warmth_score,
+    :comfort_min_c,
+    :heat_resist_pct,
+    :total_mass_kg,
+    :move_speed_factor,
+    :coherence_bonus,
+    :energy_cap_bonus_j
   ]
   defstruct @enforce_keys
 end

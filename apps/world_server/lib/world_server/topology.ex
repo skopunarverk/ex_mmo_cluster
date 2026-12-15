@@ -27,9 +27,19 @@ defmodule WorldServer.Topology do
 
   def start_link(path), do: GenServer.start_link(__MODULE__, path, name: __MODULE__)
 
+  @doc "读取创世校验所需的显式拓扑场景编号，不启动节点。"
+  def configured_scene_ids do
+    case Application.get_env(:world_server, :topology) do
+      nil -> []
+      path -> Enum.map(read_topology(path)["scenes"], &Map.fetch!(&1, "scene_id"))
+    end
+  end
+
+  defp read_topology(path), do: path |> File.read!() |> Jason.decode!()
+
   @impl true
   def init(path) do
-    topology = path |> File.read!() |> Jason.decode!()
+    topology = read_topology(path)
     world = Process.whereis(VoxelRegion.World) || raise "VoxelRegion.World is not running"
     {local, peers} = Enum.split_with(topology["scenes"], &(&1["node"] == "local"))
 

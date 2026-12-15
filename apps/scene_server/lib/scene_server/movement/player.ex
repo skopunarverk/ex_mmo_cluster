@@ -45,6 +45,7 @@ defmodule SceneServer.Movement.Player do
   ]
   # 随角色走、原样带到新 Player 的状态。加一个跨 Scene 保留的字段只改这里。
   @carried_fields [
+    :equipment_mods,
     :body,
     :body_heat,
     :food_cursors,
@@ -103,6 +104,13 @@ defmodule SceneServer.Movement.Player do
 
   @doc "单个 owner 的即时事实；常态全场观测使用 Scene 的低频缓存。"
   def observe(player), do: GenServer.call(player, :observe)
+
+  @doc "替换装备派生修饰并立即发布下个移动步的速度。"
+  def set_equipment_mods(player, mods), do: target_call(player, {:set_equipment_mods, mods})
+
+  @doc "Gate 按会话身份更新在场或待激活的角色，迟到请求不能覆盖已封存身体。"
+  def set_equipment_mods(player, identity, mods),
+    do: target_call(player, {:set_equipment_mods, identity, mods})
   @doc "角色owner排序施法请求；默认等待300秒，超时显式取消本请求，已接纳结果仍未知且不回滚。"
   def spell(player, identity, request, ingress, timeout \\ 300_000) do
     ref = make_ref()
@@ -310,6 +318,7 @@ defmodule SceneServer.Movement.Player do
         # 身体由 Player 独占；存档不恢复会话位置。
         # body_heat = 自上次 1 Hz 推进以来 World 回传的接触热累计；body_exchange_j = 本端收到的接触热总和（与 World 账同值）。
         body: Body.new(),
+        equipment_mods: MmoContracts.Equipment.mods(MmoContracts.Equipment.empty_sheet()),
         body_store: Keyword.get(opts, :body_store, {DataService.BodyStore, []}),
         body_owned: false,
         body_fence: nil,
@@ -632,6 +641,21 @@ defmodule SceneServer.Movement.Player do
   end
 
   def handle_call({:hit_context, _}, _, state), do: {:reply, {:error, :invalid_state}, state}
+
+  def handle_call({:set_equipment_mods, identity, mods}, from, %{identity: identity} = state),
+    do: handle_call({:set_equipment_mods, mods}, from, state)
+
+  def handle_call({:set_equipment_mods, _, _}, _, state), do: {:reply, {:error, :stale_owner}, state}
+
+  def handle_call({:set_equipment_mods, _}, _, %{transfer: phase} = state)
+      when phase in [:sealed, :stopping], do: {:reply, {:error, :stale_owner}, state}
+
+  def handle_call({:set_equipment_mods, mods}, _, state) do
+    next = %{state | equipment_mods: mods}
+    next = if state.transfer == nil and state[:climate] != nil and mods != state.equipment_mods,
+      do: register_body_contact(next), else: next
+    {:reply, :ok, publish_movement_scale(next, next.body)}
+  end
 
   def handle_call({:refresh_org_profile, profile}, _, state) when is_map(profile) do
     {:reply, :ok, %{state | profile: profile}}
@@ -1785,7 +1809,7 @@ defmodule SceneServer.Movement.Player do
     body =
       Body.mechanical_impact(state.body, %{
         part: hit.part,
-        energy_j: energy_j,
+        energy_j: energy_j * state.equipment_mods.part_damage_scales[hit.part],
         contact_kind: kind
       })
 
@@ -1826,7 +1850,7 @@ defmodule SceneServer.Movement.Player do
           body =
             Body.mechanical_impact(next.body, %{
               part: part,
-              energy_j: e_j / 1,
+              energy_j: e_j * state.equipment_mods.part_damage_scales[part],
               contact_kind: Map.get(mech, :contact_kind, :blunt)
             })
 
@@ -2288,6 +2312,7 @@ defmodule SceneServer.Movement.Player do
         state.body,
         @body_step_s,
         %{
+          clothing_m2_k_per_w: state.equipment_mods.clothing_m2_k_per_w,
           q_j: heat.q_j,
           tissue_j: heat.tissue_j,
           air_k: air_k,
@@ -2315,7 +2340,7 @@ defmodule SceneServer.Movement.Player do
         body.status != before
       )
 
-    coherence = Body.coherence_factor(body)
+    coherence = coherence(state)
     state = publish_movement_scale(state, body)
     {movement_apply_tick, movement_factor, _} = hd(state.movement_scales)
     report = Body.report(body, repair_factor)
@@ -2441,7 +2466,7 @@ defmodule SceneServer.Movement.Player do
       # 已确认姿态的 yaw（canonical Y-up 量化角）；战斗招式据此复核出招朝向（World.AreaTool）。
       yaw: state.state.yaw,
       tick_us: Clock.deadline(state, 1) - Clock.deadline(state, 0),
-      coherence_factor: Body.coherence_factor(state.body),
+      coherence_factor: coherence(state),
       body_repair_ready: Body.Repair.available?(state.body),
       # 施法者身份（魔法 v2 切片 7，决策稿 Q7-2）：入场时由入口声明的角色 kind（`Scene.join` 一处映射，客户端不能自报），
       # World 的分区准入按它区分玩家与 NPC 配额（`VoxelRegion.World.MagicAdmission`）。
@@ -2837,8 +2862,11 @@ defmodule SceneServer.Movement.Player do
 
   defp expire_brace_recovery(state), do: state
 
+  defp coherence(state),
+    do: min(1.0, Body.coherence_factor(state.body) + state.equipment_mods.coherence_bonus)
+
   defp publish_movement_scale(state, body) do
-    factor = Body.movement_factor(body)
+    factor = Body.movement_factor(body) * state.equipment_mods.move_speed_factor
     {_, previous, previous_limit} = hd(state.movement_scales)
     tick = state.tick + 1
     limit = if state.action != nil or brace_recovering?(state, tick), do: 0.35, else: 1.0
@@ -3035,11 +3063,12 @@ defmodule SceneServer.Movement.Player do
       contact =
         if ref, do: Map.put(contact, :condensation, {ref, state.local_fog > 0.0}), else: contact
 
+      contact = Map.put(contact, :contact_heat_factor, state.equipment_mods.contact_heat_factor)
       send(authority, {:body_contact, state.id, self(), contact})
 
       send(
         authority,
-        {:body_coherence, state.id, self(), Body.coherence_factor(state.body), state.gate,
+        {:body_coherence, state.id, self(), coherence(state), state.gate,
          state.identity}
       )
 
@@ -3391,7 +3420,7 @@ defmodule SceneServer.Movement.Player do
                 else
                   case Body.mechanical_wound(%{
                          part: part,
-                         dissipated_j: dissipated_j,
+                         dissipated_j: dissipated_j * state.equipment_mods.part_damage_scales[part],
                          mass_kg: mass_kg,
                          contact_kind: :blunt,
                          braced: braced,
@@ -3795,6 +3824,7 @@ defmodule SceneServer.Movement.Player do
       movement_scale(state, state.simulation_tick)
 
     %{
+      equipment_mods: state.equipment_mods,
       identity: state.identity,
       entity_id: state.id,
       entity_epoch: state.epoch,

@@ -12,6 +12,62 @@ defmodule MmoContracts.GameplayLoopWireTest do
 
   @id %Session.Identity{session_epoch: 1, scene_id: 2, scene_epoch: 3}
 
+  @prefix "000000000000000100000000000000020000000000000003000000000000002A"
+  test "成品和材料混合交易手算大端字节、顺序与非法域" do
+    item = %Session.TradeAsset{kind: 2, id: 4, amount: 2, slots_text: "blade=24"}
+    bytes = trade_packet(Base.decode16!("020000000400000000000000020008626C6164653D3234"))
+    assert {:ok, %Session.TradeAction{assets: [^item]} = action} = Codec.decode(bytes)
+    assert {:ok, ^bytes} = Codec.encode(action)
+    assert {:ok, repeated} = Codec.encode(%{action | assets: [item, item]})
+    assert {:error, _} = Codec.decode(repeated)
+
+    material = %Session.TradeAsset{kind: 1, id: 16, amount: 4096, slots_text: nil}
+    assert {:ok, mixed} = Codec.encode(%{action | assets: [material, item]})
+    assert {:ok, %{assets: [%{slots_text: ""}, ^item]}} = Codec.decode(mixed)
+
+    assert Base.encode16(mixed) ==
+             "FF0001011400000067" <>
+               @prefix <>
+               "0000000000000063030000000000000007000000000000000500000000000005DC0002" <>
+               "01000000100000000000001000020000000400000000000000020008626C6164653D3234"
+
+    other = %{item | slots_text: "blade=11"}
+    assert {:ok, ordered} = Codec.encode(%{action | assets: [other, item]})
+    assert {:ok, %{assets: [^other, ^item]}} = Codec.decode(ordered)
+    assert {:ok, reversed} = Codec.encode(%{action | assets: [item, other]})
+    assert {:error, _} = Codec.decode(reversed)
+
+    for asset <- [
+          %{item | id: 0},
+          %{item | id: 65536},
+          %{item | amount: 0},
+          %{item | amount: 4_294_967_296},
+          %{item | kind: 3},
+          %{item | kind: 1},
+          %{item | slots_text: <<255>>},
+          %{item | slots_text: String.duplicate("x", 129)}
+        ] do
+      assert {:error, _} = Codec.encode(%{action | assets: [asset]})
+    end
+
+    for raw <- [
+          <<2, 0::32, 1::64, 0::16>>,
+          <<2, 65536::32, 1::64, 0::16>>,
+          <<2, 1::32, 0::64, 0::16>>,
+          <<2, 1::32, 4_294_967_296::64, 0::16>>,
+          <<2, 1::32, 1::64, 1::16, 255>>,
+          <<2, 1::32, 1::64, 129::16, 0::1032>>,
+          <<3, 1::32, 1::64>>
+        ] do
+      assert {:error, _} = Codec.decode(trade_packet(raw))
+    end
+  end
+
+  defp trade_packet(asset) do
+    <<255, 1::16, 1, 20, 67 + byte_size(asset)::32, 1::64, 2::64, 3::64, 42::64, 99::64, 3, 7::64,
+      5::64, 1500::64, 1::16, asset::binary>>
+  end
+
   @item_query %Session.ItemQuery{identity: @id, request_id: 11}
   @item_entry %Session.ItemStackEntry{
     item_id: 4,
@@ -89,17 +145,17 @@ defmodule MmoContracts.GameplayLoopWireTest do
   }
 
   test "Hello 67 协商通过并拒绝旧版 Hello 66" do
-    assert Codec.protocol_version() == 67
+    assert Codec.protocol_version() == 68
 
     hello = %Session.Hello{
-      protocol_version: 67,
+      protocol_version: 68,
       kernel_id: <<1::256>>,
       profile_id: <<2::256>>
     }
 
     assert {:ok, packet} = Codec.encode(hello)
     bytes = IO.iodata_to_binary(packet)
-    <<prefix::binary-size(9), 67::16, tail::binary>> = bytes
+    <<prefix::binary-size(9), 68::16, tail::binary>> = bytes
     assert {:ok, ^hello} = Codec.decode(bytes)
     assert {:error, :invalid_m1_message} = Codec.decode(prefix <> <<66::16>> <> tail)
   end

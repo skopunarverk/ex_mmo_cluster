@@ -32,7 +32,7 @@ defmodule WorldServer.Sovereignty.Wire do
     :evacuate_plot => :evacuate_plot
   }
 
-  @max_zone_cells_in_view MmoContracts.Session.Codec.max_sovereignty_zones()
+  @max_zone_cells_in_view 1_024
   @max_hubs_in_view 32
   @max_wars_in_view 32
   @max_plots_in_view 32

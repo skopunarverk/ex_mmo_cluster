@@ -280,6 +280,14 @@ defmodule GateServer.Session.QuicConnection do
   end
 
   # 会话 owner（World 会话表、Scene）按线上数值要求断开本连接。
+  def handle_info(
+        {:equipment_invalidated, cid},
+        %{cid: cid, closing: false, pending_transfer: nil} = state
+      ),
+      do: {:noreply, enqueue_edit(state, {:equipment_invalidated, %{request_id: 0}})}
+
+  def handle_info({:equipment_invalidated, _}, state), do: {:noreply, state}
+
   def handle_info({:mmo_close, identity, code}, %{identity: identity} = state),
     do: {:noreply, close(state, Session.Codec.end_reason_name(code), "requested_by_owner")}
 
@@ -839,6 +847,21 @@ defmodule GateServer.Session.QuicConnection do
     end
   end
 
+  # Gate 串行接纳 Ready；移交时在目标激活之前安装该身份的当前修饰。
+  defp install_equipment(state, target) do
+    ctx = %{
+      status: :in_scene,
+      world_mod: state.world_mod,
+      world_ref: target.route.world_ref,
+      player: target.player,
+      cid: target.cid,
+      identity: target.identity,
+      sink: GateServer.Session.Sink.quic(self(), state.edit_ref)
+    }
+
+    GateServer.Session.Dispatch.handle({:equipment_ready, %{request_id: 0}}, ctx)
+  end
+
   defp gameplay_rejection(%{identity: id}, %{identity: other}) when id != other,
     do: "invalid_session"
 
@@ -909,31 +932,32 @@ defmodule GateServer.Session.QuicConnection do
     if ready.identity == pending.identity and
          ready.baseline_transaction_seq == pending.transaction_seq and
          ready.collision_revision == pending.collision_revision do
-      case WorldServer.Session.commit_transfer(
-             state.listener,
-             state.identity,
-             pending.identity,
-             pending.cid
-           ) do
-        :ok ->
-          if Map.get(pending, :ready_timer), do: Process.cancel_timer(pending.ready_timer)
-          now = System.monotonic_time(:microsecond)
-          transfer_log(:transfer_commit, state.identity, pending, now)
+      with {:ok, _} <- install_equipment(state, pending),
+           :ok <-
+             WorldServer.Session.commit_transfer(
+               state.listener,
+               state.identity,
+               pending.identity,
+               pending.cid
+             ) do
+        if Map.get(pending, :ready_timer), do: Process.cancel_timer(pending.ready_timer)
+        now = System.monotonic_time(:microsecond)
+        transfer_log(:transfer_commit, state.identity, pending, now)
 
-          %{
-            state
-            | identity: pending.identity,
-              route: pending.route,
-              player: pending.player,
-              previous_scene_id: state.identity.scene_id,
-              pending_transfer: nil,
-              transfer_committed: state.transfer_committed + 1,
-              transfer_last_us: now - pending.started_us,
-              pending_datagrams: :gb_trees.empty(),
-              snapshot_keys: %{},
-              snapshot_order: 0
-          }
-
+        %{
+          state
+          | identity: pending.identity,
+            route: pending.route,
+            player: pending.player,
+            previous_scene_id: state.identity.scene_id,
+            pending_transfer: nil,
+            transfer_committed: state.transfer_committed + 1,
+            transfer_last_us: now - pending.started_us,
+            pending_datagrams: :gb_trees.empty(),
+            snapshot_keys: %{},
+            snapshot_order: 0
+        }
+      else
         {:error, reason} ->
           Logger.warning(
             "mmo_transfer_commit_failed old_scene=#{state.identity.scene_id} target_scene=#{pending.identity.scene_id} reason=#{inspect(reason)}"
@@ -951,14 +975,20 @@ defmodule GateServer.Session.QuicConnection do
 
   defp control(%{identity: identity} = state, %Session.Ready{identity: identity} = ready)
        when identity != nil do
-    SceneServer.Movement.Player.ready(
-      state.player,
-      identity,
-      ready.baseline_transaction_seq,
-      ready.collision_revision
-    )
+    case install_equipment(state, state) do
+      {:ok, _} ->
+        SceneServer.Movement.Player.ready(
+          state.player,
+          identity,
+          ready.baseline_transaction_seq,
+          ready.collision_revision
+        )
 
-    state
+        state
+
+      {:error, _} ->
+        close(state, :scene_unavailable, "equipment_ready_failed")
+    end
   end
 
   defp control(%{identity: identity} = state, %Session.TimeProbe{} = probe)
@@ -1027,6 +1057,21 @@ defmodule GateServer.Session.QuicConnection do
   end
 
   # Hello 67：物品查询、物品制作/锻造、探矿锤探矿、蓝图授权与法术抄本交易共用串行动作 worker。
+  defp control(%{identity: identity} = state, %type{} = request)
+       when identity != nil and type in [Session.EquipmentQuery, Session.EquipmentAction] do
+    case gameplay_rejection(state, request) do
+      "invalid_session" ->
+        %{state | stale_identity: state.stale_identity + 1}
+
+      "transfer_in_progress" ->
+        state
+
+      nil ->
+        kind = if type == Session.EquipmentQuery, do: :equipment_query, else: :equipment_action
+        enqueue_edit(state, {kind, request})
+    end
+  end
+
   defp control(%{identity: identity} = state, %Session.ItemQuery{} = request)
        when identity != nil do
     case gameplay_rejection(state, request) do
@@ -1099,7 +1144,6 @@ defmodule GateServer.Session.QuicConnection do
       enqueue_edit(state, {:creative_license_action, request})
     end
   end
-
 
   defp control(%{identity: identity} = state, %Session.TradeAction{} = request)
        when identity != nil do

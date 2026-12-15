@@ -31,7 +31,8 @@ defmodule MmoContracts.Session.Codec do
   # Hello 66：控制流追加载具动作、回执和视野复制（38..42），旧帧布局不变。
   # Hello 67：玩法闭环线协议——控制流追加物品库存与制作（43..46）、权威探矿（47..48）、
   #           蓝图商业授权与法术抄本交易（49..50），既有帧 1..42 字节布局不变。
-  @protocol_version 67
+  # Hello 68：装备控制流 51..53。
+  @protocol_version 68
   @max_weather_frame_span_us 86_400_000_000
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
@@ -52,8 +53,8 @@ defmodule MmoContracts.Session.Codec do
     preset_id: :utf8
   ]
 
-  @trade_asset {:struct, Session.TradeAsset, [kind: :u8, id: :u32, amount: :u64]}
-  @max_trade_assets 16
+  @material_asset {:struct, Session.TradeAsset, [kind: :u8, id: :u32, amount: :u64]}
+  @trade_count {:bounded_count, :u16, 16}
   @market_order_entry {:struct, Session.MarketOrderEntry,
                        [
                          order_id: :u64,
@@ -84,8 +85,8 @@ defmodule MmoContracts.Session.Codec do
                      assignee_cid: :u64,
                      offer_currency: :u64,
                      ask_currency: :u64,
-                     offer_assets: {:array, :u16, @trade_asset},
-                     ask_assets: {:array, :u16, @trade_asset},
+                     offer_assets: {:array, @trade_count, @material_asset},
+                     ask_assets: {:array, @trade_count, @material_asset},
                      expires_at_ms: :u64
                    ]}
   @max_contract_entries 32
@@ -115,6 +116,21 @@ defmodule MmoContracts.Session.Codec do
 
   @vehicle_cell {:struct, Session.VehicleCell,
                  [x: :i16, y: :i16, z: :i16, material: :u16, role: :u8]}
+  @equipment_slots {:array, :u16,
+                    {:struct, Session.EquipmentSlotEntry,
+                     [
+                       slot: :u8,
+                       item_id: :u16,
+                       slots_text: :utf8,
+                       name: :utf8,
+                       holdable_id: :utf8,
+                       category: :u8,
+                       mass_kg: :f64,
+                       power: :f64,
+                       armor: :f64,
+                       insulation_clo: :f64,
+                       thermal_shield: :f64
+                     ]}}
   @item_stack_entry {:struct, Session.ItemStackEntry,
                      [item_id: :u16, slots_text: :utf8, count: :u32, name: :utf8, power: :f64]}
 
@@ -302,7 +318,7 @@ defmodule MmoContracts.Session.Codec do
          target_id: :u64,
          revision: :u64,
          currency: :u64,
-         assets: {:array, :u16, @trade_asset}
+         assets: {:array, @trade_count, :trade_asset}
        ]},
     21 =>
       {Session.TradeUpdate,
@@ -314,9 +330,9 @@ defmodule MmoContracts.Session.Codec do
          peer_id: :u64,
          peer_name: :utf8,
          self_currency: :u64,
-         self_assets: {:array, :u16, @trade_asset},
+         self_assets: {:array, @trade_count, :trade_asset},
          peer_currency: :u64,
-         peer_assets: {:array, :u16, @trade_asset},
+         peer_assets: {:array, @trade_count, :trade_asset},
          self_locked: :bool,
          peer_locked: :bool,
          self_confirmed: :bool,
@@ -452,8 +468,8 @@ defmodule MmoContracts.Session.Codec do
          assignee_cid: :u64,
          offer_currency: :u64,
          ask_currency: :u64,
-         offer_assets: {:array, :u16, @trade_asset},
-         ask_assets: {:array, :u16, @trade_asset},
+         offer_assets: {:array, @trade_count, @material_asset},
+         ask_assets: {:array, @trade_count, @material_asset},
          ttl_hours: :u32
        ]},
     33 =>
@@ -658,6 +674,41 @@ defmodule MmoContracts.Session.Codec do
          price: :u64,
          licensed: :u8,
          new_spell_id: :u64
+       ]},
+    51 => {Session.EquipmentQuery, [identity: :identity, request_id: :u64]},
+    52 =>
+      {Session.EquipmentAction,
+       [
+         identity: :identity,
+         request_id: :u64,
+         action: :u8,
+         slot: :u8,
+         item_id: :u16,
+         slots_text: :utf8
+       ]},
+    53 =>
+      {Session.EquipmentState,
+       [
+         identity: :identity,
+         request_id: :u64,
+         ok: :u8,
+         reason: :utf8,
+         slots: @equipment_slots,
+         attack_power: :f64,
+         mining_power: :f64,
+         total_armor: :f64,
+         damage_reduction_pct: :f64,
+         head_armor: :f64,
+         torso_armor: :f64,
+         legs_armor: :f64,
+         total_clo: :f64,
+         warmth_score: :u16,
+         comfort_min_c: :f64,
+         heat_resist_pct: :f64,
+         total_mass_kg: :f64,
+         move_speed_factor: :f64,
+         coherence_bonus: :f64,
+         energy_cap_bonus_j: :u64
        ]}
   }
 
@@ -714,6 +765,19 @@ defmodule MmoContracts.Session.Codec do
 
   @doc "协议值编码为现行帧 iodata。"
   @spec encode(struct() | tuple()) :: {:ok, iodata()} | {:error, term()}
+  def encode(%mod{} = message)
+      when mod in [
+             Session.TradeAction,
+             Session.TradeUpdate,
+             Session.EquipmentAction,
+             Session.EquipmentState
+           ] do
+    if mod in [Session.EquipmentAction, Session.EquipmentState], do: accept_m1(message)
+    MmoContracts.Session.Wire.encode(1, @m1_messages, message)
+  rescue
+    _ in [MatchError, FunctionClauseError, ArgumentError] -> {:error, :invalid_m1_message}
+  end
+
   def encode(%{__struct__: _} = message),
     do: MmoContracts.Session.Wire.encode(1, @m1_messages, message)
 
@@ -1005,8 +1069,8 @@ defmodule MmoContracts.Session.Codec do
       byte_size(hub_id) > 0 and byte_size(hub_id) <= 64 and
         action in 1..3 and ttl_hours <= 168
 
-    valid_trade_assets!(offer_assets)
-    valid_trade_assets!(ask_assets)
+    valid_contract_assets!(offer_assets)
+    valid_contract_assets!(ask_assets)
     :ok
   end
 
@@ -1100,6 +1164,28 @@ defmodule MmoContracts.Session.Codec do
     :ok
   end
 
+  defp accept_m1(%Session.EquipmentAction{} = a) do
+    true = String.valid?(a.slots_text)
+
+    true =
+      case a.action do
+        1 -> a.slot in 1..8 and a.item_id in 1..65535 and byte_size(a.slots_text) <= 128
+        2 -> a.slot in 1..8 and a.item_id == 0 and a.slots_text == ""
+        3 -> a.slot == 0 and a.item_id == 0 and a.slots_text == ""
+        _ -> false
+      end
+
+    :ok
+  end
+
+  defp accept_m1(%Session.EquipmentState{} = s) do
+    true =
+      s.ok in 0..1 and String.valid?(s.reason) and byte_size(s.reason) in 1..128 and
+        s.ok == 1 == (s.reason == "ok")
+
+    :ok = equipment_domain!(s)
+  end
+
   defp accept_m1(%Session.ItemInventoryState{items: items}) do
     true = length(items) <= 256
 
@@ -1177,8 +1263,8 @@ defmodule MmoContracts.Session.Codec do
          ask_assets: ask_assets
        }) do
     true = id > 0 and status in 1..4 and issuer > 0 and byte_size(name) <= 64
-    valid_trade_assets!(offer_assets)
-    valid_trade_assets!(ask_assets)
+    valid_contract_assets!(offer_assets)
+    valid_contract_assets!(ask_assets)
     :ok
   end
 
@@ -1303,9 +1389,69 @@ defmodule MmoContracts.Session.Codec do
       end)
   end
 
-  defp valid_trade_assets!(assets) do
-    true = length(assets) <= @max_trade_assets
+  @doc "装备提交与 53 共用可表示域，提交前只检查载荷，不创建网络帧。"
+  def validate_equipment(sheet) do
+    equipment_domain!(sheet)
+  rescue
+    _ in [MatchError, ArgumentError, FunctionClauseError] -> {:error, :invalid_equipment_stats}
+  end
 
+  defp equipment_domain!(s) do
+    true = s.warmth_score in 0..65535 and s.energy_cap_bonus_j in 0..0xFFFFFFFFFFFFFFFF
+    true = is_float(s.comfort_min_c)
+
+    true =
+      Enum.all?(
+        [
+          s.attack_power,
+          s.mining_power,
+          s.total_armor,
+          s.head_armor,
+          s.torso_armor,
+          s.legs_armor,
+          s.total_clo,
+          s.total_mass_kg,
+          s.coherence_bonus,
+          s.move_speed_factor,
+          s.damage_reduction_pct,
+          s.heat_resist_pct
+        ],
+        &nonnegative?/1
+      )
+
+    true = s.move_speed_factor <= 1 and s.damage_reduction_pct <= 100 and s.heat_resist_pct <= 100
+    true = length(s.slots) <= 8
+
+    Enum.reduce(s.slots, 0, fn e, prev ->
+      true = e.slot in 1..8 and e.slot > prev and e.item_id in 1..65535 and e.category in 1..6
+
+      true =
+        byte_size(e.slots_text) <= 128 and byte_size(e.name) in 1..64 and
+          byte_size(e.holdable_id) <= 64
+
+      true = Enum.all?([e.name, e.slots_text, e.holdable_id], &String.valid?/1)
+
+      true =
+        Enum.all?(
+          [e.mass_kg, e.power, e.armor, e.insulation_clo, e.thermal_shield],
+          &nonnegative?/1
+        ) and e.thermal_shield <= 0.95
+
+      e.slot
+    end)
+
+    :ok
+  end
+
+  defp nonnegative?(v), do: is_float(v) and v >= 0
+
+  defp asset_key(asset), do: {asset.kind, asset.id, asset.slots_text}
+
+  defp valid_trade_assets!(assets) do
+    MmoContracts.Session.Wire.ordered!(Enum.map(assets, &asset_key/1))
+  end
+
+  defp valid_contract_assets!(assets) do
     true =
       Enum.all?(assets, fn %Session.TradeAsset{kind: kind, id: id, amount: amount} ->
         kind == 1 and id > 0 and amount > 0

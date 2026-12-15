@@ -1,3 +1,5 @@
+Code.require_file("item_case.exs", __DIR__)
+
 defmodule GateServer.Session.GameplayLoopDispatchTest do
   @moduledoc """
   只测试（GateServer 权威派发集成，真实 `VoxelRegion.World`）：
@@ -5,37 +7,11 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
   `creative_license_action`）经 `GateServer.Session.Dispatch` 正确调用 World 权威接口，
   并按协议顺序推送回执、最新物品库存与钱包更新。
   """
-  use ExUnit.Case, async: false
+  use GateServer.Session.ItemCase, async: false
 
   alias GateServer.Session.{Dispatch, Sink}
   alias MmoContracts.Session
-  alias VoxelRegion.{OverlayLog, World}
-
-  @micro 4_096
-  @playable_catalog Path.expand(
-                      "../../../../../../Voxim/Content/Voxel/Properties/Playable/Published/d895178a66784aba51c15da909ad6d6c0a546d1488f5923f6fb054318ad08199.json",
-                      __DIR__
-                    )
-  @thermal_env Path.expand(
-                 "../../../../voxel_region/test/fixtures/combustion/environment-radiation.json",
-                 __DIR__
-               )
-
-  defmodule FakeSource do
-    alias MmoContracts.Voxel.{Codec, Payload}
-    def open(opts), do: {:ok, %{root: Keyword.fetch!(opts, :root)}}
-    def content_version(_), do: 123
-    def world_dir(s), do: s.root
-    def generated(_), do: 0
-    def ensure(_, _, _), do: :ok
-
-    def read(_, level, region) do
-      p = %Payload{level: level, region: region, cells: :binary.copy(<<0, 0>>, 66 * 66 * 66)}
-      bytes = Payload.encode(p, %{}, 0, 123)
-      {:ok, h} = Codec.decode_payload_header(bytes)
-      {:ok, bytes, h}
-    end
-  end
+  alias VoxelRegion.World
 
   setup_all do
     MmoTest.Database.start!()
@@ -64,81 +40,6 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
     assert {:ok, packet} = Session.Codec.encode(reply)
     assert {:ok, ^reply} = Session.Codec.decode(packet)
     reply
-  end
-
-  setup do
-    root =
-      Path.join(
-        System.tmp_dir!(),
-        "gate_gameplay_#{System.pid()}_#{System.unique_integer([:positive])}"
-      )
-
-    File.mkdir_p!(Path.join(root, "prefabs"))
-    catalog = Path.join(root, "catalog.json")
-    data = @playable_catalog |> File.read!() |> Jason.decode!()
-
-    File.write!(
-      catalog,
-      Jason.encode!(Map.put(data, "items", MmoContracts.Items.default_raw_items()))
-    )
-
-    env = Path.join(root, "environment.json")
-    File.cp!(@thermal_env, env)
-    on_exit(fn -> File.rm_rf!(root) end)
-
-    w =
-      start_supervised!(
-        {World,
-         [
-           source: FakeSource,
-           root: root,
-           observer: self(),
-           name: nil,
-           log: OverlayLog.File,
-           property_catalog_path: catalog,
-           thermal_environment_path: env,
-           prefab_catalog_path: Path.join(root, "prefabs"),
-           production_materials: [11, 15, 16, 19, 24]
-         ]}
-      )
-
-    {:ok, _} =
-      World.material_supply(w, 1001, "seed-gate", %{
-        11 => 100 * @micro,
-        19 => 100 * @micro,
-        24 => 100 * @micro
-      })
-
-    id = %Session.Identity{session_epoch: 1, scene_id: 1, scene_epoch: 1}
-
-    actor_ctx = fn st ->
-      {:ok,
-       %{
-         cid: st.cid,
-         player: self(),
-         gate: self(),
-         eye: {3.5, 2.5, 2.5},
-         feet: {3.5, 1.0, 2.5},
-         tick_us: 16_667,
-         identity: st.identity,
-         received_us: 100_000,
-         clock_node: node(),
-         refresh: fn _, _ ->
-           {:ok, %{cid: st.cid, eye: {3.5, 2.5, 2.5}, feet: {3.5, 1.0, 2.5}}}
-         end
-       }}
-    end
-
-    state = %{
-      status: :in_scene,
-      cid: 1001,
-      identity: id,
-      sink: Sink.quic(self(), id),
-      world_ref: w,
-      actor_context_reader: actor_ctx
-    }
-
-    %{world: w, state: state, id: id}
   end
 
   test "ItemQuery、ItemCraftAction（成功+冷锻台拒绝）、ProspectAction 与 CreativeLicenseAction 闭环", %{
@@ -265,5 +166,152 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
 
     assert %{ok: 0, reason: "spell_trade_requires_listing", new_spell_id: 0} =
              license(state, 4, "17", 1, 14)
+  end
+
+  defmodule TradeScene do
+    # 只替代成员表和进程外壳，协商、冻结和结算回填均通过正式 Trade。
+    alias SceneServer.Trade
+
+    def trade_action(ref, identity, request) do
+      Agent.get_and_update(ref, fn {state, roster, gate} ->
+        {next, outcome, updates} =
+          Trade.handle(state, identity, request, roster, System.monotonic_time(:millisecond))
+
+        if request.action == 3 do
+          {^identity, update} = List.keyfind(updates, identity, 0)
+          send(gate, {:offer, identity, update})
+        end
+
+        result =
+          case outcome do
+            {:settle, plan} ->
+              {:settle, %{plan | peers: Enum.map(plan.peers, &Map.put(&1, :gate, gate))}}
+
+            other ->
+              other
+          end
+
+        {result, {next, roster, gate}}
+      end)
+    end
+
+    def finish_trade_settlement(ref, tid, rev, result) do
+      Agent.update(ref, fn {state, roster, gate} ->
+        {next, _} = Trade.finish_settlement(state, tid, rev, result)
+        {next, roster, gate}
+      end)
+    end
+  end
+
+  @tag :trade
+  test "真实 Trade、Economy、PG 与 World 完成铜剑换维尔及赠回，双方收到权威库存和装备", %{state: a} do
+    id = %{a.identity | session_epoch: 2}
+    b = %{a | identity: id, cid: 71002, sink: Sink.quic(self(), id)}
+
+    roster =
+      Map.new([a, b], fn peer ->
+        {peer.identity,
+         %{
+           id: peer.cid,
+           name: "玩家",
+           kind: 0,
+           available: true,
+           position: {peer.cid - 71001.0, 0.0, 0.0}
+         }}
+      end)
+
+    owner = self()
+
+    scene =
+      start_supervised!(
+        {Agent, fn -> {SceneServer.Trade.new(scene_id: 71001), roster, owner} end}
+      )
+
+    [a, b] = Enum.map([a, b], &Map.merge(&1, %{scene: TradeScene, scene_ref: scene}))
+    {:ok, _} = DataService.Economy.grant("p0:sword:buyer", {:character, b.cid}, 300)
+    assert DataService.Economy.wallet_state(a.cid).balance == 0
+    {:ok, actor} = a.actor_context_reader.(a)
+
+    assert {:ok, _} =
+             World.craft_item(a.world_ref, actor, %{item_id: 4, slots: [{"blade", 24}]})
+
+    for {seller, buyer, price} <- [{a, b, 200}, {b, a, 0}] do
+      assert {:ok, _} =
+               World.equip_item(seller.world_ref, seller.cid, :main_hand, 4, [{"blade", 24}])
+
+      %{trade_id: tid} = trade(seller, 1, %{target_id: buyer.cid})
+      trade(buyer, 2, %{trade_id: tid})
+      sword = %Session.TradeAsset{kind: 2, id: 4, slots_text: "blade=24", amount: 1}
+      trade(seller, 3, %{trade_id: tid, assets: [sword]})
+      trade(buyer, 3, %{trade_id: tid, currency: price})
+      seller_id = seller.identity
+      buyer_id = buyer.identity
+
+      assert_receive {:offer, ^seller_id,
+                      %Session.TradeUpdate{trade_id: ^tid, self_assets: [^sword]}}
+
+      assert_receive {:offer, ^buyer_id,
+                      %Session.TradeUpdate{
+                        trade_id: ^tid,
+                        peer_assets: [^sword],
+                        revision: revision
+                      }}
+
+      attrs = %{trade_id: tid, revision: revision}
+      trade(seller, 4, attrs)
+      trade(buyer, 4, attrs)
+      trade(seller, 5, attrs)
+      assert %{status: 2, world_seq: seq} = trade(buyer, 5, attrs)
+      assert seq > 0
+      refute_received {:mmo_voxel_bytes, _, <<0x81, _::binary>>}
+
+      for {peer, expected} <- [{seller, []}, {buyer, [{4, "blade=24", 1}]}] do
+        identity = peer.identity
+
+        assert_receive {:mmo_reliable, ^identity, 1,
+                        %Session.ItemInventoryState{request_id: 75, items: rows}}
+
+        assert Enum.map(rows, &{&1.item_id, &1.slots_text, &1.count}) == expected
+        assert World.equipment_state(peer.world_ref, peer.cid).slots == []
+      end
+
+      assert DataService.Economy.wallet_state(a.cid).balance == 200
+      assert DataService.Economy.wallet_state(b.cid).balance == 100
+    end
+
+    assert {:ok, %{count: 2}} =
+             World.craft_item(a.world_ref, actor, %{item_id: 4, slots: [{"blade", 24}]})
+
+    assert World.equipment_state(a.world_ref, a.cid).slots == []
+    assert {:ok, _} = World.equip_item(a.world_ref, a.cid, :main_hand, 4, [{"blade", 24}])
+  end
+
+  defp trade(peer, action, attrs) do
+    id = peer.identity
+
+    request =
+      struct!(
+        Session.TradeAction,
+        Map.merge(
+          %{
+            identity: id,
+            request_id: 70 + action,
+            trade_id: 0,
+            action: action,
+            target_id: 0,
+            revision: 0,
+            currency: 0,
+            assets: []
+          },
+          attrs
+        )
+      )
+
+    assert {:ok, bytes} = Session.Codec.encode(request)
+    assert {:ok, decoded} = Session.Codec.decode(bytes)
+    assert {:ok, _} = Dispatch.handle({:trade_action, decoded}, peer)
+    assert_receive {:mmo_reliable, ^id, 1, %Session.TradeResult{} = reply}
+    assert reply.status in [0, 2], inspect(reply)
+    reply
   end
 end

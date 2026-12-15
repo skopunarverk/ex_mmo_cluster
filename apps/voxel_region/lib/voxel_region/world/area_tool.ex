@@ -5,7 +5,7 @@ defmodule VoxelRegion.World.AreaTool do
   """
   require Logger
   alias MmoContracts.Session.Codec
-  alias VoxelRegion.World.Tools
+  alias VoxelRegion.World.{Items, Tools}
 
   # 水平分量短于此值的方向视为竖直，没有出招朝向。
   @vertical 1.0e-6
@@ -33,7 +33,7 @@ defmodule VoxelRegion.World.AreaTool do
   @doc """
   执行一段招式。先复核出招朝向（不消耗频率），再接纳本工具频率一次，最后在提交前快照里裁决遮挡。
   候选带 Scene 侧 Harm 许可标记 `permitted`；区内可见者中只在可作用者里选（单体段按 §6.3，范围段全部）。
-  返回 `{:area, seq, [{target, :torso}]}`：区内无可见者即打空（频率已消耗，世界不变）；
+  同次冻结整段装备倍率，返回 `{:area, seq, [{target, :torso}], scale}`：区内无可见者即打空（频率已消耗，世界不变）；
   区内有可见者但全都不可作用返回 `{:error, :combat_not_permitted}`（频率同样已消耗）；
   朝向超出 `aim_max_deg` 或近乎竖直返回 `{:error, :facing}`；其余为既有工具／频率错误。
   """
@@ -48,8 +48,8 @@ defmodule VoxelRegion.World.AreaTool do
         {:reply, {:error, :facing}, before}
 
       true ->
-        case Tools.admit_tool(state, actor, request, tool) do
-          {:ok, state} ->
+        with {:ok,scale} <- Items.combat_impact_scale(state,actor,request.tool_id),
+             {:ok,state} <- Tools.admit_tool(state, actor, request, tool) do
             {judged_bodies, state} = visible_bodies(state, actor.eye, request.direction, tool, Map.get(actor, :area_targets, []))
             visible = for {target, outcome} <- judged_bodies, outcome == :clear, do: target
             permitted = Enum.filter(visible, & &1.permitted)
@@ -58,10 +58,13 @@ defmodule VoxelRegion.World.AreaTool do
               do: select(permitted, center(actor.eye, request.direction, tool), {elem(request.owner, 0), request.incarnation}),
               else: permitted
             Logger.info("voxel_area_tool request_id=#{request.request_id} client_seq=#{request.client_intent_seq} mode=#{tool["target_mode"]} visible=#{length(visible)} permitted=#{length(permitted)} bodies=#{length(bodies)} seq=#{state.seq} elapsed_us=#{System.monotonic_time(:microsecond) - started} #{judged(actor, request)} c=#{candidates(judged_bodies)} chosen=#{chosen(bodies)} reason=#{reason(judged_bodies, visible, permitted, bodies)}")
-            if visible != [] and permitted == [],
-              do: {:reply, {:error, :combat_not_permitted}, state},
-              else: {:reply, {:area, state.seq, Enum.map(bodies, &{&1, :torso})}, state}
+            if visible != [] and permitted == [] do
+              {:reply, {:error, :combat_not_permitted}, state}
+            else
+              {:reply, {:area, state.seq, Enum.map(bodies, &{&1, :torso}), scale}, state}
+            end
 
+        else
           {:error, reason} ->
             {:reply, {:error, reason}, before}
         end

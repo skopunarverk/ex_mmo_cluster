@@ -103,6 +103,29 @@ defmodule SceneServer.TradeTest do
     {state, {:ok, %{revision: rev1, state: :negotiating}}, _} =
       Trade.handle(state, b, req(b, 2, %{trade_id: tid}), roster, 1100)
 
+    sword = %Session.TradeAsset{kind: 2, id: 4, amount: 1, slots_text: "blade=24"}
+
+    offer = fn assets ->
+      Trade.handle(state, a, req(a, 3, %{trade_id: tid, assets: assets}), roster, 1150)
+    end
+
+    for assets <- [
+          [%{sword | slots_text: "blade"}],
+          [sword, %{sword | amount: 0xFFFFFFFF}],
+          [mat(1, 1), mat(1, 0xFFFFFFFFFFFFFFFF)]
+        ] do
+      assert {^state, {:error, :invalid_trade_asset}, []} = offer.(assets)
+    end
+
+    assert {_, {:ok, _}, [{^a, update}, _]} =
+             offer.([
+               %{sword | slots_text: "blade=024"},
+               sword,
+               %{sword | slots_text: "blade=40"}
+             ])
+
+    assert update.self_assets == [%{sword | amount: 2}, %{sword | slots_text: "blade=40"}]
+
     # 空报价双方不能锁定
     assert {_state, {:error, :empty_trade}, []} =
              Trade.handle(state, a, req(a, 4, %{trade_id: tid, revision: rev1}), roster, 1200)
@@ -161,7 +184,7 @@ defmodule SceneServer.TradeTest do
     {state, {:settle, plan}, _} =
       Trade.handle(state, b, req(b, 5, %{trade_id: tid, revision: rev5}), roster, 2200)
 
-    assert plan.settlement_id == "p2p:1:#{tid}:#{rev5}"
+    assert plan.settlement_id =~ ~r/^p2p:1:[A-Za-z0-9_-]+:#{rev5}$/
     assert plan.kind == "p2p_trade"
     assert plan.scene_id == 1
     assert plan.payer_cid == 20
@@ -182,29 +205,9 @@ defmodule SceneServer.TradeTest do
     a = identity(1)
     b = identity(2)
     roster = %{a => actor(10, {0.0, 0.0, 0.0}), b => actor(20, {1.0, 0.0, 0.0})}
-    state = Trade.new(scene_id: 1)
-
-    # 1) 单向纯材料给予：gross_currency == 0，双方锁定确认即可冻结结算计划
-    {state, {:ok, %{trade_id: tid}}, _} =
-      Trade.handle(state, a, req(a, 1, %{target_id: 20}), roster, 0)
-
-    {state, {:ok, _}, _} = Trade.handle(state, b, req(b, 2, %{trade_id: tid}), roster, 100)
-
-    {state, {:ok, %{revision: rev}}, _} =
-      Trade.handle(state, a, req(a, 3, %{trade_id: tid, assets: [mat(11, 2048)]}), roster, 200)
-
-    {state, {:ok, _}, _} =
-      Trade.handle(state, a, req(a, 4, %{trade_id: tid, revision: rev}), roster, 300)
-
-    {state, {:ok, _}, _} =
-      Trade.handle(state, b, req(b, 4, %{trade_id: tid, revision: rev}), roster, 400)
-
-    {state, {:ok, _}, _} =
-      Trade.handle(state, a, req(a, 5, %{trade_id: tid, revision: rev}), roster, 500)
-
-    {state, {:settle, plan}, _} =
-      Trade.handle(state, b, req(b, 5, %{trade_id: tid, revision: rev}), roster, 600)
-
+    {state, tid, rev, plan} = first_gift(a, b, roster)
+    {_, ^tid, ^rev, rebuilt} = first_gift(a, b, roster)
+    refute plan.settlement_id == rebuilt.settlement_id
     assert plan.gross_currency == 0
     assert plan.transfers == [%{from: 10, to: 20, asset: {:material, 11, 2048}}]
     {state, _} = Trade.finish_settlement(state, tid, rev, {:ok, %{world_seq: 12}})
@@ -240,5 +243,36 @@ defmodule SceneServer.TradeTest do
     {state, leave_updates} = Trade.leave(state, a)
     assert [{^b, %{state: 5, reason: "peer_left"}}] = leave_updates
     assert Trade.observe(state).active_trades == 0
+  end
+
+  defp first_gift(a, b, roster) do
+    state = Trade.new(scene_id: 1)
+
+    # 1) 单向纯材料给予：gross_currency == 0，双方锁定确认即可冻结结算计划
+    {state, {:ok, %{trade_id: tid}}, _} =
+      Trade.handle(state, a, req(a, 1, %{target_id: 20}), roster, 0)
+
+    {state, {:ok, _}, _} = Trade.handle(state, b, req(b, 2, %{trade_id: tid}), roster, 100)
+
+    {state, {:ok, %{revision: rev}}, _} =
+      Trade.handle(state, a, req(a, 3, %{trade_id: tid, assets: [mat(11, 2048)]}), roster, 200)
+
+    {state, {:ok, _}, _} =
+      Trade.handle(state, a, req(a, 4, %{trade_id: tid, revision: rev}), roster, 300)
+
+    {state, {:ok, _}, _} =
+      Trade.handle(state, b, req(b, 4, %{trade_id: tid, revision: rev}), roster, 400)
+
+    {state, {:ok, _}, _} =
+      Trade.handle(state, a, req(a, 5, %{trade_id: tid, revision: rev}), roster, 500)
+
+    {settling, {:settle, plan}, _} =
+      Trade.handle(state, b, req(b, 5, %{trade_id: tid, revision: rev}), roster, 600)
+
+    {_, {:settle, replay}, _} =
+      Trade.handle(state, b, req(b, 5, %{trade_id: tid, revision: rev}), roster, 600)
+
+    assert replay.settlement_id == plan.settlement_id
+    {settling, tid, rev, plan}
   end
 end

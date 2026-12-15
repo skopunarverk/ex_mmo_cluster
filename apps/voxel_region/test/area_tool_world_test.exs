@@ -20,7 +20,7 @@ defmodule VoxelRegion.AreaToolWorldTest do
       body_impact: %{energy_j: 1614.43, impulse_ns: 150.0, contact_kind: "blunt"}}
     single = Map.merge(area, %{tool_id: 22, id: "melee", target_mode: "object", interval_seconds: 0.5})
     pick = %{tool_id: 1, id: "pick", action: "damage", power: 30.0, range_macro: 6.0, interval_seconds: 0.5}
-    File.write!(catalog, Jason.encode!(%{schema_version: 1, tags: [%{id: "damage"}],
+    File.write!(catalog, Jason.encode!(%{schema_version: 1, items: [], tags: [%{id: "damage"}],
       materials: materials, tools: [pick, single, area], definitions: []}))
     prefabs = Path.join(root, "prefabs")
     File.mkdir_p!(prefabs)
@@ -47,7 +47,7 @@ defmodule VoxelRegion.AreaToolWorldTest do
   # g5 人物射线的遮挡复核（action 0 探测不占频率）：沿 +X 走 distance 米。
   defp probe(c, distance), do: World.body_tool(c.world, c.actor,
     %{c.request | granularity: 5, tool_id: 1, action: 0}, distance)
-  defp ids({:area, _, hits}), do: Enum.map(hits, fn {target, :torso} -> target.id end)
+  defp ids({:area, _, hits, 1.0}), do: Enum.map(hits, fn {target, :torso} -> target.id end)
   defp observe(c), do: VoxelRegion.TestSupport.observe(c.world, [1001], {{-1, -1, -1}, {6, 5, 5}})
 
   # 每次接纳一段都换新的入口时刻与序号，避免把频率当成被测对象。
@@ -73,14 +73,14 @@ defmodule VoxelRegion.AreaToolWorldTest do
     assert {:ok, _} = World.apply_edit(c.world, {3, 1, 0}, 19)
     assert {:ok, _} = World.author_regions(c.world, [%{holder: :reserved, min: {3, 0}, max: {3, 0}}])
     before = observe(c)
-    assert {:area, seq, []} = World.tool_intent(c.world, c.actor, c.request)
+    assert {:area, seq, [], 1.0} = World.tool_intent(c.world, c.actor, c.request)
     assert seq == before.seq
     assert observe(c).damage == before.damage and observe(c).seq == before.seq
     assert {:error, :replayed_attack} = World.tool_intent(c.world, c.actor, c.request)
     assert {:error, :tool_cooldown} = World.tool_intent(c.world, c.actor,
       %{c.request | client_intent_seq: 2, request_id: 2})
     # 单体段同样只打空，不按精确射线落到地形。
-    assert {:area, ^seq, []} = swing(c, [], 5_000_000, %{tool_id: 22})
+    assert {:area, ^seq, [], 1.0} = swing(c, [], 5_000_000, %{tool_id: 22})
     assert observe(c).damage == before.damage
   end
 
@@ -134,7 +134,7 @@ defmodule VoxelRegion.AreaToolWorldTest do
     # 只测试：液体不能经普通编辑放置，经 GM 填满格水（同 parcel_world_test）。
     assert {:ok, _} = World.gm(c.world, "water", :fill, %{box: {{0, 1, 0}, {2, 1, 0}}, material: 21})
     assert [1, 2] = ids(swing(c, [a, behind], 1_000_000, %{}))
-    assert :ok = probe(c, 2.8)
+    assert {:ok, 1.0} = probe(c, 2.8)
   end
 
   test "附件面遮挡：岩浆（液体、透明）后的人照常命中；岩浆迎面装上面附件后 g6 与 g5 都被挡", c do
@@ -144,7 +144,7 @@ defmodule VoxelRegion.AreaToolWorldTest do
     behind = body(1, {3.3, 1.5, 0.5})
     assert {:ok, _} = World.gm(c.world, "lava", :fill, %{box: {{2, 1, 0}, {2, 1, 0}}, material: 22})
     assert [1] = ids(swing(c, [behind], 1_000_000, %{}))
-    assert :ok = probe(c, 2.8)
+    assert {:ok, 1.0} = probe(c, 2.8)
     # 只测试：经正常附件意图（扣料、支撑裁决）安装，材料经既有供给入口一次写入。
     assert {:ok, _} = World.material_supply(c.world, 1001, "area-face", %{19 => 64})
     assert {:ok, _} = World.attachment_intent(c.world, c.actor, %{request_id: 900, client_intent_seq: 900,
@@ -152,7 +152,7 @@ defmodule VoxelRegion.AreaToolWorldTest do
     assert [] = ids(swing(c, [behind], 2_000_000, %{}))
     assert {:error, :occluded} = probe(c, 2.8)
     # 眼点 x=0.5，面在 x=2：走 1.4 m 止于 x=1.9，不越过面槽。
-    assert :ok = probe(c, 1.4)
+    assert {:ok, 1.0} = probe(c, 1.4)
   end
 
   test "Harm 标记：区内只有不可作用者拒绝 combat_not_permitted；有可作用者时只在其中选；区内无人仍打空", c do
@@ -163,7 +163,7 @@ defmodule VoxelRegion.AreaToolWorldTest do
     assert [2] = ids(swing(c, [near, far], 2_000_000, %{tool_id: 22}))
     assert [2] = ids(swing(c, [near, far], 3_000_000, %{tool_id: 22, owner: {1, 0}, incarnation: 1}))
     assert [2] = ids(swing(c, [near, far], 4_000_000, %{}))
-    assert {:area, _, []} = swing(c, [out], 5_000_000, %{})
+    assert {:area, _, [], 1.0} = swing(c, [out], 5_000_000, %{})
   end
 
   test "范围段：区内未锁定对象各作用一次，区外排除，锁定不缩成单体", c do
@@ -177,7 +177,7 @@ defmodule VoxelRegion.AreaToolWorldTest do
   test "重生：旧生命提示剔除同 id 新生命候选，不作替补", c do
     reborn = body(2, {2.5, 1.5, 0.5}, 2)
     hint = %{tool_id: 22, owner: {2, 0}, incarnation: 1}
-    assert {:area, _, []} = swing(c, [reborn], 1_000_000, hint)
+    assert {:area, _, [], 1.0} = swing(c, [reborn], 1_000_000, hint)
     assert [1] = ids(swing(c, [reborn, body(1, {2.5, 1.5, 1.5})], 2_000_000, hint))
   end
 
@@ -186,14 +186,14 @@ defmodule VoxelRegion.AreaToolWorldTest do
     # yaw 0 前向 +X；俯仰只被丢弃（见下一用例），{1,1,0} 的水平朝向仍是 +X。
     for {direction, at} <- [{{1.0, 0.0, 0.0}, 1_000_000}, {{:math.cos(30 * deg), 0.0, :math.sin(30 * deg)}, 2_000_000},
          {{:math.cos(30 * deg), 0.0, -:math.sin(30 * deg)}, 3_000_000}, {{1.0, 1.0, 0.0}, 4_000_000}],
-      do: assert({:area, _, []} = swing(c, [], at, %{direction: direction}))
+      do: assert({:area, _, [], 1.0} = swing(c, [], at, %{direction: direction}))
     for direction <- [{0.0, 0.0, 1.0}, {:math.cos(60 * deg), 0.0, :math.sin(60 * deg)}, {-1.0, 0.0, 0.0}],
       do: assert({:error, :facing} = swing(c, [], 5_000_000, %{direction: direction}))
-    assert {:area, _, []} = swing(c, [], 5_000_000, %{})
+    assert {:area, _, [], 1.0} = swing(c, [], 5_000_000, %{})
     # yaw 16384 = 四分之一圈，前向 (cos 90°, 0, sin 90°) = +Z。
     turned = %{c | actor: %{c.actor | yaw: 16384}}
     assert {:error, :facing} = swing(turned, [], 6_000_000, %{})
-    assert {:area, _, []} = swing(turned, [], 6_000_000, %{direction: {0.0, 0.0, 1.0}})
+    assert {:area, _, [], 1.0} = swing(turned, [], 6_000_000, %{direction: {0.0, 0.0, 1.0}})
   end
 
   test "俯仰：判定球只沿水平朝向前移，伪造俯仰不能把球抬到眼点上方；竖直方向没有朝向即拒绝", c do
@@ -214,12 +214,12 @@ defmodule VoxelRegion.AreaToolWorldTest do
     deg = :math.pi() / 180
     # yaw 49152 前向 -Z；(sin30°,0,-cos30°) 的方位 -60° ≡ 54613，角差 5461（30°）放行；+X 角差 90° 拒绝。
     south = %{c | actor: %{c.actor | yaw: 49152}}
-    assert {:area, _, []} = swing(south, [], 1_000_000, %{direction: {0.0, 0.0, -1.0}})
-    assert {:area, _, []} = swing(south, [], 2_000_000, %{direction: {:math.sin(30 * deg), 0.0, -:math.cos(30 * deg)}})
+    assert {:area, _, [], 1.0} = swing(south, [], 1_000_000, %{direction: {0.0, 0.0, -1.0}})
+    assert {:area, _, [], 1.0} = swing(south, [], 2_000_000, %{direction: {:math.sin(30 * deg), 0.0, -:math.cos(30 * deg)}})
     assert {:error, :facing} = swing(south, [], 3_000_000, %{})
     # yaw 65000 与 +X（0）跨零相差 536（2.9°）放行；与 -Z（49152）相差 15848（87°）拒绝。
     wrapped = %{c | actor: %{c.actor | yaw: 65000}}
-    assert {:area, _, []} = swing(wrapped, [], 3_000_000, %{})
+    assert {:area, _, [], 1.0} = swing(wrapped, [], 3_000_000, %{})
     assert {:error, :facing} = swing(wrapped, [], 4_000_000, %{direction: {0.0, 0.0, -1.0}})
   end
 
@@ -264,12 +264,12 @@ defmodule VoxelRegion.AreaToolWorldTest do
   test "频率按角色按工具独立：A 不挡 B，各自按自己的间隔", c do
     at = fn tool, us, seq -> swing(c, [], us, %{tool_id: tool, client_intent_seq: seq, request_id: seq}) end
     # A=22 间隔 0.5 s，B=23 间隔 0.8 s；tick 容差 16.667 ms。
-    assert {:area, _, []} = at.(22, 1_000_000, 1)
-    assert {:area, _, []} = at.(23, 1_000_000, 2)
+    assert {:area, _, [], 1.0} = at.(22, 1_000_000, 1)
+    assert {:area, _, [], 1.0} = at.(23, 1_000_000, 2)
     assert {:error, :tool_cooldown} = at.(22, 1_250_000, 3)
-    assert {:area, _, []} = at.(22, 1_500_000, 4)
+    assert {:area, _, [], 1.0} = at.(22, 1_500_000, 4)
     assert {:error, :tool_cooldown} = at.(23, 1_500_000, 5)
-    assert {:area, _, []} = at.(23, 1_800_000, 6)
+    assert {:area, _, [], 1.0} = at.(23, 1_800_000, 6)
     # 每个角色只监视一次；角色进程退出后该角色的全部工具频率一并清除。
     {:monitors, monitors} = Process.info(c.world, :monitors)
     assert Enum.count(monitors, &(&1 == {:process, c.actor.player})) == 1

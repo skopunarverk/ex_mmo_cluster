@@ -62,6 +62,38 @@ defmodule DataService.Sovereignty do
     end
   end
 
+  @doc "创世时在同一事务中写入分区元数据并替换其格集合。"
+  def seed_zone_with_cells(attrs, cells) do
+    Repo.transaction(fn ->
+      case upsert_zone(attrs) do
+        {:ok, zone} ->
+          case replace_zone_cells(zone.world_id, zone.zone_id, cells) do
+            {:ok, _} -> zone
+            {:error, reason} -> Repo.rollback({:cells, reason})
+          end
+
+        {:error, reason} ->
+          Repo.rollback({:zone, reason})
+      end
+    end)
+  end
+
+  @doc "替换指定分区全部格，空集合用于移除已合并分区的覆盖。"
+  def replace_zone_cells(world_id, zone_id, cells) do
+    Repo.transaction(fn ->
+      if is_nil(fetch_zone(world_id, zone_id)), do: Repo.rollback(:zone_not_found)
+
+      Ecto.Adapters.SQL.query!(
+        Repo,
+        "DELETE FROM sovereignty_zone_cells WHERE world_id = $1 AND zone_id = $2",
+        [world_id, zone_id]
+      )
+
+      {:ok, count} = assign_cells(world_id, zone_id, cells)
+      count
+    end)
+  end
+
   @doc "批量将 32 m 网格坐标列表划归指定世界的 `zone_id`（同事务幂等覆盖）。"
   @spec assign_cells(String.t(), pos_integer(), [{integer(), integer()}]) ::
           {:ok, non_neg_integer()} | {:error, term()}

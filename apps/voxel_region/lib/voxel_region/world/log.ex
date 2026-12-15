@@ -356,7 +356,7 @@ defmodule VoxelRegion.World.Log do
     state
     |> Map.take([:log, :seq, :cv, :source, :source_state, :region_bases, :overlay, :overlay_regions,
       :snapshots, :refined, :refined_owners, :refined_regions, :instances, :structure, :macro_owners, :macro_owner_regions, :macro_region_owners, :macro_owner_cells, :attachments, :attachment_regions, :attachment_region_aids, :liquid_units, :liquid_regions, :structure_pages, :canopy,
-      :properties, :damage, :epochs, :material_balances, :item_balances, :prefab_licenses, :caster_energy, :anima, :anima_ledger, :material_supplies, :trade_receipts, :craft_ledger,
+      :properties, :damage, :epochs, :material_balances, :item_balances, :equipped_loadouts, :prefab_licenses, :caster_energy, :anima, :anima_ledger, :material_supplies, :trade_receipts, :craft_ledger,
       :food_ledger, :food_receipts, :placed_by, :protection, :beacons, :beacon_attunements, :phase_inventory, :thermal,
       :attachment_serial, :attachment_owners, :material_units_per_micro, :liquid_active,
       :cache, :decoded])
@@ -393,6 +393,7 @@ defmodule VoxelRegion.World.Log do
         epochs: VoxelRegion.EpochChunk.flat(state.epochs),
         material_balances: state.material_balances,
         item_balances: state.item_balances,
+        equipped_loadouts: state.equipped_loadouts,
         prefab_licenses: state.prefab_licenses,
         caster_energy: state.caster_energy,
         anima: state.anima,
@@ -507,6 +508,7 @@ defmodule VoxelRegion.World.Log do
         instances: instances_after(state, txn),
         material_balances:
           Map.merge(state.material_balances, Map.get(txn, :material_balances, %{})),
+        equipped_loadouts: VoxelRegion.World.Items.merge_loadouts(state.equipped_loadouts, Map.get(txn, :equipped_loadouts, %{})),
         item_balances:
           VoxelRegion.World.Items.merge_item_balances(state.item_balances, Map.get(txn, :item_balances, %{})),
         prefab_licenses:

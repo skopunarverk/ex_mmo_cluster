@@ -153,6 +153,64 @@ defmodule GateServer.Session.Dispatch do
     {:ok, state}
   end
 
+  def handle({kind, request}, %{status: :in_scene, cid: cid} = state)
+      when kind in [:equipment_ready, :equipment_query, :equipment_action, :equipment_invalidated] do
+    {gate, _} = state.sink.ref
+    world = Map.get(state, :world_mod, VoxelRegion.World)
+    ref = state.world_ref
+
+    result =
+      case kind do
+        :equipment_ready -> world.equipment_state(ref, cid, gate)
+        k when k in [:equipment_query, :equipment_invalidated] -> world.equipment_state(ref, cid)
+        :equipment_action -> equipment_action(world, ref, cid, request)
+      end
+
+    {sheet, reason} =
+      case result do
+        {:ok, sheet} -> {sheet, :ok}
+        {:error, error} when kind == :equipment_action -> {world.equipment_state(ref, cid), error}
+        {:error, error} -> {nil, error}
+        sheet -> {sheet, :ok}
+      end
+
+    install =
+      if is_map(sheet),
+        do:
+          SceneServer.Movement.Player.set_equipment_mods(
+            state.player,
+            state.identity,
+            MmoContracts.Equipment.mods(sheet)
+          ),
+        else: {:error, reason}
+
+    case install do
+      :ok ->
+        if kind == :equipment_invalidated,
+          do: push_item_inventory(state, gate, state.identity, cid, request.request_id)
+
+        send_sheet(gate, state.identity, request.request_id, sheet, reason)
+        {:ok, state}
+
+      {:error, error} ->
+        Logger.warning("equipment_install_failed cid=#{cid} reason=#{inspect(error)}")
+
+        if kind == :equipment_ready do
+          {:error, error}
+        else
+          send_sheet(
+            gate,
+            state.identity,
+            request.request_id,
+            MmoContracts.Equipment.empty_sheet(),
+            error
+          )
+
+          {:ok, state}
+        end
+    end
+  end
+
   # Hello 67：查询角色权威物品库存。
   def handle({:item_query, request}, %{status: :in_scene, cid: cid} = state) do
     {gate, _} = state.sink.ref
@@ -1270,6 +1328,7 @@ defmodule GateServer.Session.Dispatch do
   end
 
   defp push_post_trade_balances(state, plan, request_id) do
+    kinds = MapSet.new(plan.transfers, &elem(&1.asset, 0))
     world_mod = Map.get(state, :world_mod, VoxelRegion.World)
 
     for %{identity: peer_identity, cid: peer_cid, gate: peer_gate} <- Map.get(plan, :peers, []),
@@ -1282,7 +1341,7 @@ defmodule GateServer.Session.Dispatch do
         revision: revision
       })
 
-      if plan.transfers != [] and Map.get(state, :world_ref) != nil do
+      if :material in kinds do
         peer_sink = Sink.quic(peer_gate, peer_identity)
 
         for balance_row <- world_mod.material_balances(state.world_ref, peer_cid) do
@@ -1291,7 +1350,9 @@ defmodule GateServer.Session.Dispatch do
             {:voxel_material_balance, Map.put(balance_row, :request_id, request_id)}
           )
         end
+      end
 
+      if :item in kinds do
         push_item_inventory(state, peer_gate, peer_identity, peer_cid, request_id)
       end
     end
@@ -1304,7 +1365,12 @@ defmodule GateServer.Session.Dispatch do
 
     case world_mod.item_balances(state.world_ref, cid) do
       {:error, reason} ->
-        emit(state, "gameplay.item_inventory_failed", %{cid: cid, request_id: request_id, reason: reason})
+        emit(state, "gameplay.item_inventory_failed", %{
+          cid: cid,
+          request_id: request_id,
+          reason: reason
+        })
+
         Sink.reliable(gate, identity, :control, %MmoContracts.Session.ItemActionResult{
           identity: identity,
           request_id: request_id,
@@ -1355,6 +1421,33 @@ defmodule GateServer.Session.Dispatch do
   end
 
   defp resolve_actor_context(_), do: {:error, :player_unavailable}
+
+  defp send_sheet(gate, identity, request_id, sheet, reason) do
+    entries = Enum.map(sheet.slots, &struct(MmoContracts.Session.EquipmentSlotEntry, &1))
+    packet = struct(MmoContracts.Session.EquipmentState, sheet)
+
+    reply = %{
+      packet
+      | identity: identity,
+        request_id: request_id,
+        ok: if(reason == :ok, do: 1, else: 0),
+        reason: format_gameplay_reason(reason),
+        slots: entries
+    }
+
+    Sink.reliable(gate, identity, :control, reply)
+  end
+
+  defp equipment_action(world, ref, cid, %{action: 1} = req) do
+    with {:ok, slots} <- MmoContracts.Items.decode_slots(req.slots_text) do
+      world.equip_item(ref, cid, MmoContracts.Equipment.slot(req.slot), req.item_id, slots)
+    end
+  end
+
+  defp equipment_action(world, ref, cid, %{action: 2, slot: slot}),
+    do: world.unequip_item(ref, cid, MmoContracts.Equipment.slot(slot))
+
+  defp equipment_action(world, ref, cid, %{action: 3}), do: world.unequip_all(ref, cid)
 
   defp format_gameplay_reason({:station_too_cold, cur_k, min_k}) do
     cur_c = round(cur_k - 273.15)
