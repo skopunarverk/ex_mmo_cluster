@@ -87,7 +87,7 @@ defmodule VoxelRegion.DamageWorldTest do
       end
 
     data = %{
-      schema_version: 1,
+      schema_version: 1, items: [],
       tags: [%{id: "damage"}],
       materials: materials,
       tools: [

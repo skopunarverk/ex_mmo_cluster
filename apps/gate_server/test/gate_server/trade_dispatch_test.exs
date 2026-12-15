@@ -23,7 +23,6 @@ defmodule GateServer.TradeDispatchTest do
 
   defmodule FakeWorld do
     def item_balances(_world_ref, _cid), do: []
-    def equipped_item(_world_ref, _cid), do: nil
 
     def material_balances(_world_ref, cid) do
       [
@@ -122,7 +121,7 @@ defmodule GateServer.TradeDispatchTest do
     assert_receive {:mmo_voxel_bytes, _, <<0x81, _::binary>>}
     assert_receive {:mmo_voxel_bytes, _, <<0x81, _::binary>>}
     refute_received {:mmo_reliable, _, 1, %Session.ItemInventoryState{}}
-    refute_received {:mmo_reliable, _, 1, %Session.ItemEquipState{}}
+    refute_received {:mmo_reliable, _, 1, %Session.EquipmentState{}}
   end
 
   test "QuicConnection 校验 TradeAction 身份与移交态，合法帧经异步 worker 转发" do
@@ -172,25 +171,6 @@ defmodule GateServer.TradeDispatchTest do
 
     assert_receive {:mmo_reliable, _, 1,
                     %Session.TradeResult{request_id: 77, trade_id: 12, status: 0, reason: "ok"}}
-
-    query = %Session.ItemEquipAction{
-      identity: id_a(),
-      request_id: 79,
-      action: 3,
-      item_id: 0,
-      slots_text: ""
-    }
-
-    {:ok, equip_bytes} = Session.Codec.encode(query)
-
-    assert {:noreply, _} =
-             QuicConnection.handle_info(
-               {:quic, <<byte_size(equip_bytes)::32, equip_bytes::binary>>, :control, %{}},
-               next
-             )
-
-    assert_receive {:mmo_reliable, _, 1,
-                    %Session.ItemEquipState{request_id: 79, item_id: 0, ok: 1}}
 
     # 过期身份不派发且立即返回 rejected
     stale = action_msg(%{id_a() | session_epoch: 999}, %{request_id: 78})

@@ -480,3 +480,9 @@ Global system：`Scene` 在 `init/1` 紧邻采样移动时钟锚点（`monotonic
 ### Hello 66 载具
 
 [阶段决策、协议与验收范围](../../../../../docs/10-active/vehicles/2026-12-13-universal-vehicle-control-and-mainline-design.md)。Gate 将已绑定身份的动作送入 `Scene.vehicle_action/3`。Scene 从 Ready 成员取角色和位置，将纯状态交给 `SceneServer.Vehicles`，只在有船时推进公共 60 Hz 步。乘员位姿与同拍 timeline 按序交给 Player，输入等待时按 simulation_tick 消费。可见关系使用 `AOI.visible?/3`，Ready、动作、离场和三拍节奏驱动可靠复制。单个角色离场和转区摘除都撤销席位，整船移交显式使用 `Scene.export_vehicle/2`、`Scene.import_vehicle/2`。在连接到场景的 IEx 里用 `SceneServer.Movement.Scene.observe_vehicles(scene_ref)` 读取 entries、rider_index 与车辆控制审计。
+
+### Hello 68 的角色与场内野怪
+
+`Scene` 和 `Mob.Runtime` 互相监视。Scene 每六拍提交已确认的存活玩家脚点，仅保留一帧在途和最新待处理帧，野怪由 Runtime 推进并发布到 Replication。角色所在窗口的完整 XYZ 边界由 Player 传给 World，供机制裁剪。
+`Scene.combat_targets/3`、`/4` 交给工具调用方玩家 PID 与范围内野怪的命中上下文。投射物通过 `Scene.projectile_targets/1` 采样，经 `Scene.receive_mob_effect/3` 交由野怪 owner 裁决。角色工具由 World 校验主手，Player 接纳装备与限时效果后按同一组物性出具身体报告。
+场内调试可用 `Scene.observe_mobs/1`、`Scene.observe_mob/2` 和 `World.mechanism_accounting/1`。自动化入口见 `test/scene_server/mob` 和 `test/scene_server/movement/equipment_physics_test.exs`。

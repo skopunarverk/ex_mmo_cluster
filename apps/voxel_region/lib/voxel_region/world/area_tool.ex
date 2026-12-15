@@ -48,23 +48,22 @@ defmodule VoxelRegion.World.AreaTool do
         {:reply, {:error, :facing}, before}
 
       true ->
-        case Tools.admit_tool(state, actor, request, tool) do
-          {:ok, state} ->
-            {judged_bodies, state} = visible_bodies(state, actor.eye, request.direction, tool, Map.get(actor, :area_targets, []))
-            visible = for {target, outcome} <- judged_bodies, outcome == :clear, do: target
-            permitted = Enum.filter(visible, & &1.permitted)
-            # owner {0,0} / incarnation 0 即无提示；人物 id 恒 > 0，不会与之相等。
-            bodies = if tool["target_mode"] == "object",
-              do: select(permitted, center(actor.eye, request.direction, tool), {elem(request.owner, 0), request.incarnation}),
-              else: permitted
-            Logger.info("voxel_area_tool request_id=#{request.request_id} client_seq=#{request.client_intent_seq} mode=#{tool["target_mode"]} visible=#{length(visible)} permitted=#{length(permitted)} bodies=#{length(bodies)} seq=#{state.seq} elapsed_us=#{System.monotonic_time(:microsecond) - started} #{judged(actor, request)} c=#{candidates(judged_bodies)} chosen=#{chosen(bodies)} reason=#{reason(judged_bodies, visible, permitted, bodies)}")
-            if visible != [] and permitted == [] do
-              {:reply, {:error, :combat_not_permitted}, state}
-            else
-              scale = Items.combat_impact_scale(state, actor.cid, request.tool_id)
-              {:reply, {:area, state.seq, Enum.map(bodies, &{&1, :torso}), scale}, state}
-            end
-
+        with {:ok, scale} <- Items.combat_impact_scale(state, actor, request.tool_id),
+             {:ok, state} <- Tools.admit_tool(state, actor, request, tool) do
+          {judged_bodies, state} = visible_bodies(state, actor.eye, request.direction, tool, Map.get(actor, :area_targets, []))
+          visible = for {target, outcome} <- judged_bodies, outcome == :clear, do: target
+          permitted = Enum.filter(visible, & &1.permitted)
+          # owner {0,0} / incarnation 0 即无提示；人物 id 恒 > 0，不会与之相等。
+          bodies = if tool["target_mode"] == "object",
+            do: select(permitted, center(actor.eye, request.direction, tool), {elem(request.owner, 0), request.incarnation}),
+            else: permitted
+          Logger.info("voxel_area_tool request_id=#{request.request_id} client_seq=#{request.client_intent_seq} mode=#{tool["target_mode"]} visible=#{length(visible)} permitted=#{length(permitted)} bodies=#{length(bodies)} seq=#{state.seq} elapsed_us=#{System.monotonic_time(:microsecond) - started} #{judged(actor, request)} c=#{candidates(judged_bodies)} chosen=#{chosen(bodies)} reason=#{reason(judged_bodies, visible, permitted, bodies)}")
+          if visible != [] and permitted == [] do
+            {:reply, {:error, :combat_not_permitted}, state}
+          else
+            {:reply, {:area, state.seq, Enum.map(bodies, &{&1, :torso}), scale}, state}
+          end
+        else
           {:error, reason} ->
             {:reply, {:error, reason}, before}
         end

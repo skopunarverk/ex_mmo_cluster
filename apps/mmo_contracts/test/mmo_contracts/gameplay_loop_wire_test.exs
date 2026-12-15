@@ -1,8 +1,8 @@
 defmodule MmoContracts.GameplayLoopWireTest do
   @moduledoc """
-  只测试（Hello 67 线契约单测）：
+  只测试（Hello 68 线契约单测）：
   验证控制流新增 8 帧（kind 43..50：物品查询/库存/制作/回执、探矿/回执、蓝图授权与法术抄本交易/回执）
-  的逐字节往返、截断拒绝、非法枚举/长度拒绝，以及旧版 Hello 66 在解码边界显式拒绝。
+  的逐字节往返、截断拒绝、非法枚举/长度拒绝，以及旧版 Hello 67 在解码边界显式拒绝。
   """
   use ExUnit.Case, async: true
   @moduletag :t0
@@ -12,40 +12,20 @@ defmodule MmoContracts.GameplayLoopWireTest do
 
   @id %Session.Identity{session_epoch: 1, scene_id: 2, scene_epoch: 3}
 
-  # 手算大端金样，身份 1/2/3、请求 42；装备正文 45 B，状态正文 78 B。
   @prefix "000000000000000100000000000000020000000000000003000000000000002A"
-  @equip %Session.ItemEquipAction{
-    identity: @id,
-    request_id: 42,
-    action: 1,
-    item_id: 4,
-    slots_text: "blade=24"
-  }
-  @equipped %Session.ItemEquipState{
-    identity: @id,
-    request_id: 42,
-    ok: 1,
-    reason: "ok",
-    item_id: 4,
-    slots_text: "blade=24",
-    name: "铜刃长剑",
-    holdable_id: "sword",
-    power: 45.0
-  }
 
-  test "装备与物件交易手算字节保持一致" do
-    for {message, hex} <- [
-          {@equip, "FF0001013D0000002D" <> @prefix <> "0100040008626C6164653D3234"},
-          {@equipped,
-           "FF0001013E0000004E" <>
-             @prefix <>
-             "0100026F6B00040008626C6164653D3234000CE9939CE58883E995BFE58991000573776F72644046800000000000"}
+  test "拒绝 Hello 67 的单槽装备动作和状态金样" do
+    for hex <- [
+          "FF0001013D0000002D" <> @prefix <> "0100040008626C6164653D3234",
+          "FF0001013E0000004E" <>
+            @prefix <>
+            "0100026F6B00040008626C6164653D3234000CE9939CE58883E995BFE58991000573776F72644046800000000000"
         ] do
-      bytes = Base.decode16!(hex)
-      assert {:ok, ^bytes} = Codec.encode(message)
-      assert {:ok, ^message} = Codec.decode(bytes)
+      assert {:error, _} = Codec.decode(Base.decode16!(hex))
     end
+  end
 
+  test "成品和材料混合交易手算大端字节、顺序与非法域" do
     item = %Session.TradeAsset{kind: 2, id: 4, amount: 2, slots_text: "blade=24"}
     bytes = trade_packet(Base.decode16!("020000000400000000000000020008626C6164653D3234"))
     assert {:ok, %Session.TradeAction{assets: [^item]} = action} = Codec.decode(bytes)
@@ -96,86 +76,8 @@ defmodule MmoContracts.GameplayLoopWireTest do
   end
 
   defp trade_packet(asset) do
-    <<255, 1::16, 1, 20, 67 + byte_size(asset)::32, 1::64, 2::64, 3::64, 42::64, 99::64, 3,
-      7::64, 5::64, 1500::64, 1::16, asset::binary>>
-  end
-
-  test "装备动作、空槽、原因、字节上限与浮点域" do
-    long = String.duplicate("x", 129)
-    empty = %{@equipped | item_id: 0, name: "", holdable_id: "", slots_text: "", power: 0.0}
-    max = String.duplicate("s", 128)
-    name = String.duplicate("n", 64)
-
-    for msg <- [
-          %{@equip | item_id: 65535, slots_text: max},
-          %{@equipped | ok: 0, reason: max, name: name, holdable_id: name, slots_text: max}
-        ] do
-      assert {:ok, bytes} = Codec.encode(msg)
-      assert {:ok, ^msg} = Codec.decode(bytes)
-    end
-
-    for action <- [2, 3] do
-      msg = %{@equip | action: action, item_id: 0, slots_text: ""}
-      assert {:ok, bytes} = Codec.encode(msg)
-      assert {:ok, ^msg} = Codec.decode(bytes)
-    end
-
-    for msg <- [
-          %{@equip | action: 0},
-          %{@equip | action: 4},
-          %{@equip | item_id: 0},
-          %{@equip | action: 2, slots_text: ""},
-          %{@equip | action: 3, item_id: 0},
-          %{@equip | slots_text: long},
-          %{@equip | slots_text: <<255>>},
-          %{@equipped | ok: 2},
-          %{@equipped | ok: 0},
-          %{@equipped | reason: "bad"},
-          %{@equipped | ok: 0, reason: ""},
-          %{@equipped | ok: 0, reason: long},
-          %{@equipped | name: ""},
-          %{@equipped | name: String.duplicate("x", 65)},
-          %{@equipped | holdable_id: String.duplicate("x", 65)},
-          %{@equipped | slots_text: long},
-          %{@equipped | power: -1.0},
-          %{empty | name: "x"},
-          %{empty | holdable_id: "x"},
-          %{empty | power: 1.0},
-          %{empty | slots_text: "x"}
-        ] do
-      assert {:error, _} = Codec.encode(msg)
-      # 绕过出站校验构造非法入站，解码方独立拒绝。
-      {kind, fields} =
-        case msg do
-          %Session.ItemEquipAction{} ->
-            {61, [action: :u8, item_id: :u16, slots_text: :utf8]}
-
-          %Session.ItemEquipState{} ->
-            {62,
-             [
-               ok: :u8,
-               reason: :utf8,
-               item_id: :u16,
-               slots_text: :utf8,
-               name: :utf8,
-               holdable_id: :utf8,
-               power: :f64
-             ]}
-        end
-
-      body = Base.decode16!(@prefix) <> Session.Wire.encode_fields(fields, msg)
-
-      assert {:error, _} =
-               Codec.decode(<<255, 1::16, 1, kind, byte_size(body)::32, body::binary>>)
-    end
-
-    {:ok, packet} = Codec.encode(empty)
-    assert {:ok, ^empty} = Codec.decode(packet)
-    <<head::binary-size(54), _::64>> = packet
-
-    for bits <- [0x7FF0000000000000, 0x7FF8000000000001, 0xBFF0000000000000] do
-      assert {:error, _} = Codec.decode(<<head::binary, bits::64>>)
-    end
+    <<255, 1::16, 1, 20, 67 + byte_size(asset)::32, 1::64, 2::64, 3::64, 42::64, 99::64, 3, 7::64,
+      5::64, 1500::64, 1::16, asset::binary>>
   end
 
   @item_query %Session.ItemQuery{identity: @id, request_id: 11}
@@ -287,20 +189,20 @@ defmodule MmoContracts.GameplayLoopWireTest do
     end
   end
 
-  test "Hello 67 协商通过并拒绝旧版 Hello 66" do
-    assert Codec.protocol_version() == 67
+  test "Hello 68 协商通过并拒绝旧版 Hello 67" do
+    assert Codec.protocol_version() == 68
 
     hello = %Session.Hello{
-      protocol_version: 67,
+      protocol_version: 68,
       kernel_id: <<1::256>>,
       profile_id: <<2::256>>
     }
 
     assert {:ok, packet} = Codec.encode(hello)
     bytes = IO.iodata_to_binary(packet)
-    <<prefix::binary-size(9), 67::16, tail::binary>> = bytes
+    <<prefix::binary-size(9), 68::16, tail::binary>> = bytes
     assert {:ok, ^hello} = Codec.decode(bytes)
-    assert {:error, :invalid_m1_message} = Codec.decode(prefix <> <<66::16>> <> tail)
+    assert {:error, :invalid_m1_message} = Codec.decode(prefix <> <<67::16>> <> tail)
   end
 
   test "Hello 67 新增 8 帧（kind 43..50）往返、大端信封与截断拒绝" do

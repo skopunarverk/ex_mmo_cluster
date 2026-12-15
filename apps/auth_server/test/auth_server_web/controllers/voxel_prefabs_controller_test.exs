@@ -179,16 +179,24 @@ defmodule AuthServerWeb.VoxelPrefabsControllerTest do
   end
 
   defp assert_catalog(response, path) do
-    bytes = File.read!(path)
+    raw = File.read!(path)
+    bytes = response.resp_body
+    original = Jason.decode!(raw)
+    refute Map.has_key?(original, "items")
+
+    assert Jason.decode!(bytes) ==
+             Map.put(original, "items", MmoContracts.Items.default_catalog())
+
+    assert VoxelRegion.Damage.load(path).digest == :crypto.hash(:sha256, bytes)
+    assert Path.basename(path, ".json") == Base.encode16(:crypto.hash(:sha256, raw), case: :lower)
     digest = Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
     assert response.status == 200
-    assert response.resp_body == bytes
     assert [^digest] = get_resp_header(response, "x-property-catalog-sha256")
     assert ["application/octet-stream"] = get_resp_header(response, "content-type")
   end
 
   @tag properties: true
-  test "开发和邀请入口下发相同目录原文与摘要，邀请入口需要凭证", %{catalog_path: catalog} do
+  test "开发和邀请入口下发相同有效目录与摘要，邀请入口需要凭证", %{catalog_path: catalog} do
     path = Path.join(System.tmp_dir!(), "invites-#{System.unique_integer([:positive])}.json")
     digest = :crypto.hash(:sha256, "test-invite") |> Base.encode16(case: :lower)
     File.write!(path, Jason.encode!(%{digest => "invited_player"}))

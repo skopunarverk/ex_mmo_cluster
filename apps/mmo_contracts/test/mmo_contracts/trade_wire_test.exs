@@ -104,19 +104,19 @@ defmodule MmoContracts.TradeWireTest do
   >>
 
   test "Hello 67 协商面对面交易与市场能力并拒绝旧版 Hello 57 / 56 / 55 / 54 / 53 / 49 / 48 / 46" do
-    assert Session.Codec.protocol_version() == 67
+    assert Session.Codec.protocol_version() == 68
 
     {:ok, packet} =
       Session.Codec.encode(%Session.Hello{
-        protocol_version: 67,
+        protocol_version: 68,
         kernel_id: <<1::256>>,
         profile_id: <<2::256>>
       })
 
-    <<prefix::binary-size(9), 67::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 68::16, tail::binary>> = IO.iodata_to_binary(packet)
 
-    assert {:ok, %Session.Hello{protocol_version: 67}} =
-             Session.Codec.decode(prefix <> <<67::16>> <> tail)
+    assert {:ok, %Session.Hello{protocol_version: 68}} =
+             Session.Codec.decode(prefix <> <<68::16>> <> tail)
 
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<57::16>> <> tail)
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<56::16>> <> tail)
@@ -221,7 +221,7 @@ defmodule MmoContracts.TradeWireTest do
       4096::64
     >>
 
-    # 物件资产截断（kind=2 缺少槽长度） 或 amount=0
+    # 成品资产缺失槽长度或 amount=0
     bad_asset_kind =
       <<255, 1::16, 1, 20, 80::32, 1::64, 2::64, 3::64, 42::64, 99::64, 3::8, 7::64, 5::64, 0::64,
         1::16, 2::8, 16::32, 4096::64>>

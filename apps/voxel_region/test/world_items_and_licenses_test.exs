@@ -1,6 +1,8 @@
+Code.require_file("item_case.exs", __DIR__)
+
 defmodule VoxelRegion.WorldItemsAndLicensesTest do
   @moduledoc """
-  装备只引用已制作的堆叠，转空即失效。按既有 Items/Log 单事务与 Pages.globals
+  装备只引用已制作的堆叠，转空即失效。按既有 Items/Log 单事务与 Pages 实体行
   约定复用文件与 PG 日志，验证切页后恢复及卸下增量重放。按 Testing.md 每次创建独立目录，
   在 WSL 的 voxel_region 执行 mix test --no-start test/world_items_and_licenses_test.exs。
 
@@ -12,118 +14,8 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
   - `World.settle_trade/4` 原子划转已制作物品 `{:item, ...}` 及幂等重放；
   - 蓝图商业授权策略（作者设价、未授权拒用、授权后放行）与冷重启完整恢复。
   """
-  use ExUnit.Case, async: false
-
-  alias VoxelRegion.{OverlayLog, TestSupport, World}
-
-  @micro 4_096
-  @capacity 512 * 4_096
-
-  @playable_catalog Path.expand(
-                      "../../../../Voxim/Content/Voxel/Properties/Playable/Published/d895178a66784aba51c15da909ad6d6c0a546d1488f5923f6fb054318ad08199.json",
-                      __DIR__
-                    )
-  @thermal_env Path.expand("fixtures/combustion/environment-radiation.json", __DIR__)
-
-  defmodule Source do
-    @moduledoc "只测试：指定远端基底读失败，其余区域使用共用的空世界。"
-    defdelegate open(opts), to: TestSupport.Source
-    defdelegate content_version(state), to: TestSupport.Source
-    defdelegate world_dir(state), to: TestSupport.Source
-    defdelegate generated(state), to: TestSupport.Source
-    defdelegate ensure(state, level, region), to: TestSupport.Source
-    def read(_, 0, {4, 4, 4}), do: {:error, :source_unavailable}
-    def read(state, level, region), do: TestSupport.Source.read(state, level, region)
-  end
-
-  setup do
-    root =
-      Path.join(
-        System.tmp_dir!(),
-        "world_items_#{System.pid()}_#{System.unique_integer([:positive])}"
-      )
-
-    File.mkdir_p!(Path.join(root, "author"))
-    catalog = Path.join(root, "catalog.json")
-
-    data =
-      @playable_catalog
-      |> File.read!()
-      |> Jason.decode!()
-      |> Map.update!("tools", fn rows ->
-        Enum.map(rows, fn
-          %{"action" => "ore.sort"} = row -> Map.put(row, "sluice_core_materials", [49])
-          row -> row
-        end)
-      end)
-      |> Map.put("items", MmoContracts.Items.default_raw_items())
-      |> Map.put_new("liquid", %{
-        "step_seconds" => 0.5,
-        "gravity_units_per_step" => @capacity,
-        "side_units_per_step" => div(@capacity, 16),
-        "side_threshold_units" => 0
-      })
-
-    File.write!(catalog, Jason.encode!(data))
-    env = Path.join(root, "environment.json")
-    File.cp!(@thermal_env, env)
-    on_exit(fn -> File.rm_rf!(root) end)
-    %{root: root, catalog: catalog, env: env}
-  end
-
-  defp world_opts(root, catalog, env) do
-    [
-      source: Source,
-      root: root,
-      observer: self(),
-      name: nil,
-      log: OverlayLog.File,
-      property_catalog_path: catalog,
-      thermal_environment_path: env,
-      prefab_catalog_path: Path.join(root, "author"),
-      production_materials: [11, 12, 15, 16, 19, 21, 24, 40, 41, 49, 89],
-      liquid_bounds: {{0, 0, 0}, {16, 16, 16}}
-    ]
-  end
-
-  defp heat_fixture(root, cell, power_w, energy_j) do
-    path = Path.join(root, "heat_#{System.unique_integer([:positive])}.json")
-
-    File.write!(
-      path,
-      Jason.encode!(%{
-        classification: "Test-only",
-        source_macro: Tuple.to_list(cell),
-        ambient_kelvin: 293.15,
-        environment_w_per_m2_k: 0.01,
-        tolerance_kelvin: 0.001,
-        emissivity: 0.0,
-        view_range_cells: 8,
-        power_w: power_w,
-        energy_j: energy_j
-      })
-    )
-
-    path
-  end
-
-  defp actor(cid, eye \\ {2.5, 2.5, 2.5}) do
-    base = %{
-      cid: cid,
-      player: self(),
-      gate: self(),
-      eye: eye,
-      feet: {2.5, 1.0, 2.5},
-      tick_us: 16_667
-    }
-
-    Map.merge(base, %{
-      identity: {cid, 1},
-      received_us: 100_000,
-      clock_node: node(),
-      refresh: fn _player, _id -> {:ok, base} end
-    })
-  end
+  use VoxelRegion.ItemCase, async: false
+  alias VoxelRegion.OverlayLog
 
   test "制作预检无扣料，提交重新检查库存", %{root: root, catalog: path, env: env} do
     w = start_supervised!({World, world_opts(root, path, env)})
@@ -166,16 +58,17 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
   test "恢复时剔除旧存档中缺库存、缺设计或不可装备的引用", %{catalog: path} do
     # 只测试旧持久化输入的纯迁移，不写入运行中的世界。
     pick = {1, [{"head", 11}]}
-    hammer = {3, [{"head", 24}]}
+    scroll = {5, []}
     removed = {65535, []}
 
     state = %{
       properties: VoxelRegion.Damage.load(path),
-      equipped_items: %{1 => pick, 2 => pick, 3 => hammer, 4 => removed},
-      item_balances: %{{1, pick} => 1, {3, hammer} => 1, {4, removed} => 1}
+      equipped_loadouts: %{1 => %{main_hand: pick}, 2 => %{main_hand: pick}, 3 => %{main_hand: scroll}, 4 => %{main_hand: removed}},
+      item_balances: %{{1, pick} => 1, {3, scroll} => 1, {4, removed} => 1}
     }
 
-    assert World.Items.restore_equipment(state).equipped_items == %{1 => pick}
+    {pruned, _} = World.Items.prune(state, Map.keys(state.equipped_loadouts))
+    assert pruned.equipped_loadouts == %{1 => %{main_hand: pick}}
   end
 
   # 正式 PG 的持久化投影与文件后端不同，固定同一页切点，分别从追加日志恢复装备和卸下。
@@ -189,19 +82,19 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
     assert {:ok, _} = World.craft_item(w, actor(cid), %{item_id: 1, slots: slots})
     assert :ok = World.compact(w)
     cut = World.seq(w)
-    assert {:ok, pick} = World.equip_item(w, cid, 1, slots)
+    assert {:ok, pick} = World.equip_item(w, cid, :main_hand, 1, slots)
     assert World.stats(w).published_seq == cut
     :ok = stop_supervised!(World)
 
     w = start_supervised!({World, opts})
-    assert World.equipped_item(w, cid) == pick
-    assert {:ok, nil} = World.unequip_item(w, cid)
+    assert World.equipment_state(w, cid) == pick
+    assert {:ok, %{slots: []}} = World.unequip_item(w, cid, :main_hand)
     assert World.stats(w).published_seq == cut
     :ok = stop_supervised!(World)
 
     w = start_supervised!({World, opts})
     assert World.seq(w) == cut + 2
-    assert World.equipped_item(w, cid) == nil
+    assert World.equipment_state(w, cid).slots == []
   end
 
   test "同笔双向交换同堆叠按最终库存保留装备，转空后再入库不自动装备", %{root: root, catalog: catalog} do
@@ -211,20 +104,20 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
       assert {:ok, _} = World.material_supply(w, cid, "pick-#{cid}", %{11 => 16 * @micro, 19 => 8 * @micro})
       assert {:ok, _} = World.craft_item(w, actor(cid), %{item_id: 1, slots: slots})
     end
-    assert {:ok, pick} = World.equip_item(w, 10, 1, slots)
+    assert {:ok, pick} = World.equip_item(w, 10, :main_hand, 1, slots)
     seq = World.seq(w)
-    assert {:ok, ^pick} = World.equip_item(w, 10, 1, slots)
+    assert {:ok, ^pick} = World.equip_item(w, 10, :main_hand, 1, slots)
     assert World.seq(w) == seq
     give = %{from: 10, to: 20, asset: {:item, 1, slots, 1}}
     back = %{give | from: 20, to: 10}
     assert {:ok, _} = World.settle_trade(w, "swap", [give, back], %{})
-    assert World.equipped_item(w, 10) == pick
+    assert World.equipment_state(w, 10) == pick
     assert {:ok, _} = World.settle_trade(w, "give", [give], %{})
     assert {:ok, _} = World.settle_trade(w, "back", [back], %{})
-    assert World.equipped_item(w, 10) == nil
+    assert World.equipment_state(w, 10).slots == []
     :ok = stop_supervised!(World)
     w = start_supervised!({World, world_opts(root, catalog, nil)})
-    assert World.equipped_item(w, 10) == nil
+    assert World.equipment_state(w, 10).slots == []
   end
 
   test "持物目录拒绝重复、空标识与字节超限", %{catalog: path} do
@@ -326,9 +219,9 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
     assert World.material_balances(w, 1001) == before
 
     assert {:ok, _} = World.apply_edit(w, :operator, {3, 2, 4}, 11)
-    assert {:ok, _} = World.equip_item(w, 1001, 1, [{"head", 11}])
+    assert {:ok, _} = World.equip_item(w, 1001, :main_hand, 1, [{"head", 11}])
     stone = pick_damage(w, a1, 1)
-    assert {:ok, _} = World.equip_item(w, 1001, 2, [{"head", 24}])
+    assert {:ok, _} = World.equip_item(w, 1001, :main_hand, 2, [{"head", 24}])
     copper = pick_damage(w, a1, 2)
     # 石镐 36，铜镐 55 × (8960/2650)^0.25 × √(1800/1600) ≈ 79.11，防御均为 8。
     assert_in_delta stone, 28.0, 1.0e-6
@@ -336,9 +229,9 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
     ice = Path.join(root, "ice.json")
     File.write!(ice, Jason.encode!(%{classification: "Test-only", deposits: [%{macro: [3, 2, 3], material: 20}]}))
     assert {:ok, _} = World.liquid_experiment(w, ice)
-    assert {:ok, _} = World.equip_item(w, 1001, 1, [{"head", 11}])
+    assert {:ok, _} = World.equip_item(w, 1001, :main_hand, 1, [{"head", 11}])
     assert_in_delta pick_damage(w, a1, 3), 28.0, 0.001
-    assert {:error, :item_not_equippable} = World.equip_item(w, 1001, 3, [{"head", 24}])
+    assert {:ok, %{slots: [%{item_id: 3}]}} = World.equip_item(w, 1001, :main_hand, 3, [{"head", 24}])
 
     # 4. 跨页放置两个矿格，验证负坐标、奇数距离和伪造远端中心。
     assert {:ok, _} = World.apply_edit(w, :operator, {8, 2, 2}, 16)
@@ -353,16 +246,16 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
 
     # 5. 物品原子划转：1001 将铜刃长剑交易给 1002，验证守恒、幂等与超卖拒绝
     assert {:ok, _} = World.craft_item(w, a1, %{item_id: 5, slots: []})
-    assert {:error, :item_not_equippable} = World.equip_item(w, 1001, 5, [])
-    assert {:error, :insufficient_item} = World.equip_item(w, 1002, 4, [{"blade", 24}])
-    assert {:ok, %{item_id: 4}} = World.equip_item(w, 1001, 4, [{"blade", 24}])
+    assert {:error, :wrong_slot} = World.equip_item(w, 1001, :main_hand, 5, [])
+    assert {:error, :insufficient_item} = World.equip_item(w, 1002, :main_hand, 4, [{"blade", 24}])
+    assert {:ok, %{slots: [%{item_id: 4}]}} = World.equip_item(w, 1001, :main_hand, 4, [{"blade", 24}])
     transfers = [%{from: 1001, to: 1002, asset: {:item, 4, [{"blade", 24}], 1}}]
     assert {:ok, seq} = World.settle_trade(w, "item-trade-1", transfers, %{kind: "p2p_item"})
     assert {:ok, ^seq} = World.settle_trade(w, "item-trade-1", transfers, %{kind: "p2p_item"})
     assert [%{item_id: 4, count: 1, name: "Copper刃长剑"}] = World.item_balances(w, 1002)
     refute Enum.any?(World.item_balances(w, 1001), &(&1.item_id == 4))
-    assert World.equipped_item(w, 1001) == nil
-    assert {:ok, equipped} = World.equip_item(w, 1002, 4, [{"blade", 24}])
+    assert World.equipment_state(w, 1001).slots == []
+    assert {:ok, equipped} = World.equip_item(w, 1002, :main_hand, 4, [{"blade", 24}])
 
 
     assert {:error, :insufficient_item} =
@@ -375,7 +268,7 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
     assert :ok = World.compact(w)
     :ok = stop_supervised!(World)
     w2 = start_supervised!({World, world_opts(root, catalog, env)})
-    assert World.equipped_item(w2, 1002) == equipped
+    assert World.equipment_state(w2, 1002) == equipped
 
     assert [%{item_id: 4, count: 1, name: "Copper刃长剑"}] = World.item_balances(w2, 1002)
     assert Enum.any?(World.item_balances(w2, 1001), &(&1.item_id == 3 and &1.count == 1))
@@ -385,11 +278,11 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
 
     assert {:ok, %{coord: {-130, 130, 130}, distance_m: 4.0}} =
              World.prospect(w2, cold, {500, 500, 500})
-    assert {:ok, nil} = World.unequip_item(w2, 1002)
-    assert {:ok, nil} = World.unequip_item(w2, 1002)
+    assert {:ok, %{slots: []}} = World.unequip_item(w2, 1002, :main_hand)
+    assert {:ok, %{slots: []}} = World.unequip_item(w2, 1002, :main_hand)
     :ok = stop_supervised!(World)
     w3 = start_supervised!({World, world_opts(root, catalog, env)})
-    assert World.equipped_item(w3, 1002) == nil
+    assert World.equipment_state(w3, 1002).slots == []
 
   end
 
@@ -631,6 +524,7 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
     File.write!(Path.join(dir, "manifest.json"), Jason.encode!([%{file: "set.vxpd", name: "组合"}]))
     w = start_supervised!({World, opts})
     assert [{0, "组合", ^parent}, {1001, "收费件", ^child}] = World.published_prefabs(w)
+
     assert {:error, :prefab_license_required} =
              World.prefab_intent(w, actor(1002), :voxel_prefab_place_v1, %{
                definition_id: :crypto.hash(:sha256, parent),

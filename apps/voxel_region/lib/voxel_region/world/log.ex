@@ -137,6 +137,7 @@ defmodule VoxelRegion.World.Log do
   @doc "按 seq 重放事务（全量日志或页表前缀之后的后缀）；经 `remember_entry` 重建保留历史与脏单元。"
   def replay_txns(state, txns) do
     Enum.reduce(txns, state, fn txn, s ->
+      txn = VoxelRegion.World.Items.upgrade_equipment(txn)
       s = replay_entry(s, txn) |> replay_liquid(txn) |> replay_damage(txn)
       remember_entry(%{s | seq: max(s.seq, txn.seq)}, txn)
     end)
@@ -368,7 +369,7 @@ defmodule VoxelRegion.World.Log do
     state
     |> Map.take([:log, :seq, :cv, :source, :source_state, :region_bases, :overlay, :overlay_regions,
       :mechanisms, :mechanism_ledger, :snapshots, :refined, :refined_owners, :refined_regions, :instances, :structure, :macro_owners, :macro_owner_regions, :macro_region_owners, :macro_owner_cells, :attachments, :attachment_regions, :attachment_region_aids, :liquid_units, :liquid_regions, :structure_pages, :canopy,
-      :properties, :damage, :epochs, :material_balances, :item_balances, :equipped_items, :prefab_licenses, :caster_energy, :anima, :anima_ledger, :material_supplies, :trade_receipts, :craft_ledger,
+      :properties, :damage, :epochs, :material_balances, :item_balances, :equipped_loadouts, :prefab_licenses, :caster_energy, :anima, :anima_ledger, :material_supplies, :trade_receipts, :craft_ledger,
       :food_ledger, :food_receipts, :placed_by, :protection, :beacons, :beacon_attunements, :phase_inventory, :thermal,
       :attachment_serial, :attachment_owners, :material_units_per_micro, :liquid_active,
       :cache, :decoded])
@@ -405,7 +406,7 @@ defmodule VoxelRegion.World.Log do
         epochs: VoxelRegion.EpochChunk.flat(state.epochs),
         material_balances: state.material_balances,
         item_balances: state.item_balances,
-        equipped_items: state.equipped_items,
+        equipped_loadouts: state.equipped_loadouts,
         prefab_licenses: state.prefab_licenses,
         mechanisms: VoxelRegion.World.Mechanisms.persisted(state.mechanisms),
         mechanism_ledger: state.mechanism_ledger,
@@ -524,10 +525,9 @@ defmodule VoxelRegion.World.Log do
         mechanism_ledger: Map.get(txn, :mechanism_ledger, state.mechanism_ledger),
         material_balances:
           Map.merge(state.material_balances, Map.get(txn, :material_balances, %{})),
+        equipped_loadouts: VoxelRegion.World.Items.merge_loadouts(state.equipped_loadouts, Map.get(txn, :equipped_loadouts, %{})),
         item_balances:
           VoxelRegion.World.Items.merge_item_balances(state.item_balances, Map.get(txn, :item_balances, %{})),
-        equipped_items:
-          VoxelRegion.World.Items.merge_equipped_items(state.equipped_items, Map.get(txn, :equipped_items, %{})),
         prefab_licenses:
           VoxelRegion.World.Items.merge_prefab_licenses(state.prefab_licenses, Map.get(txn, :prefab_licenses, %{})),
         caster_energy: Map.merge(state.caster_energy, Map.get(txn, :caster_energy, %{})),

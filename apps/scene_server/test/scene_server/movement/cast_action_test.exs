@@ -28,6 +28,7 @@ defmodule SceneServer.Movement.CastActionTest do
     state = %{
       identity: id,
       id: 10,
+      profile: MmoContracts.Relation.blank(),
       epoch: 1,
       ready: true,
       transfer: nil,
@@ -40,6 +41,9 @@ defmodule SceneServer.Movement.CastActionTest do
       authority_ref: self(),
       sink: Sink,
       body: Body.new(),
+      active_buffs: %{},
+      consumable_cooldowns: %{},
+      equipment_mods: MmoContracts.Equipment.mods(MmoContracts.Equipment.empty_sheet()),
       tick: 40,
       movement_scales: [{0, 1.0, 1.0}],
       action: nil,
@@ -63,6 +67,17 @@ defmodule SceneServer.Movement.CastActionTest do
 
     request = %{action: 1, client_intent_seq: 11, request_id: 15, direction: {1.0, 0.0, 0.0}}
     %{state: state, request: request, id: id, from: {self(), make_ref()}}
+  end
+
+  test "装备加成进入人物与施法共享相干度且封顶 1", c do
+    state = put_in(c.state, [:body, Access.key(:daze_s)], 20.0)
+
+    for bonus <- [0.15, 1.0] do
+      mods = %{state.equipment_mods | coherence_bonus: bonus}
+      {:reply, :ok, next} = Player.handle_call({:set_equipment_mods, mods}, nil, state)
+      {:reply, {:ok, actor}, _} = Player.handle_call({:tool_context, c.id}, c.from, next)
+      assert actor.coherence_factor == min(1.0, Body.coherence_factor(state.body) + bonus)
+    end
   end
 
   test "持续供能可在新施法准备时读姿态，死亡与会话失效拒绝", c do

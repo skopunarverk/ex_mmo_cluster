@@ -9,9 +9,9 @@ defmodule VoxelRegion.World.CoarseRebuild do
   alias VoxelRegion.{Attachments, Thermal}
   alias VoxelRegion.World.{AttachmentOps, Canonical, Edits, Log, PageCut, Pages, Payloads}
 
-  @metadata [:seq, :cv, :refined, :instances, :macro_owners, :macro_owner_regions, :macro_region_owners, :macro_owner_cells, :attachments, :attachment_regions, :attachment_region_aids,
+  @metadata [:seq, :mechanisms, :mechanism_ledger, :cv, :refined, :instances, :macro_owners, :macro_owner_regions, :macro_region_owners, :macro_owner_cells, :attachments, :attachment_regions, :attachment_region_aids,
     :attachment_serial, :attachment_owners, :liquid_units, :liquid_regions, :liquid_active,
-    :damage, :epochs, :material_balances, :item_balances, :equipped_items, :prefab_licenses, :caster_energy, :anima, :anima_ledger, :material_supplies, :trade_receipts,
+    :damage, :epochs, :material_balances, :item_balances, :equipped_loadouts, :prefab_licenses, :caster_energy, :anima, :anima_ledger, :material_supplies, :trade_receipts,
     :craft_ledger, :food_ledger, :food_receipts, :placed_by, :protection,
     :phase_inventory, :thermal, :material_units_per_micro,
     :interaction_history, :interaction_floor]

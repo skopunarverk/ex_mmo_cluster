@@ -48,6 +48,18 @@ defmodule WorldServer.SovereigntyTest do
     :ok
   end
 
+  test "创世重放同步新增和移除的格，清空后在线和冷读一致" do
+    srv = start_supervised!({WorldSovereignty, name: nil})
+    attrs = %{world_id: "seed", zone_id: 1, name: "城", security_tier: :city}
+    assert {:ok, 1} = WorldSovereignty.seed_zone_with_cells(srv, attrs, [{0, 0}])
+    assert {:ok, 1} = WorldSovereignty.seed_zone_with_cells(srv, attrs, [{1, 0}])
+    assert %{security_tier: :null_sec} = WorldSovereignty.inspect_zone(srv, "seed", {0, 0})
+    assert %{security_tier: :city} = WorldSovereignty.inspect_zone(srv, "seed", {32, 0})
+    assert {:ok, 0} = WorldSovereignty.replace_zone_cells(srv, "seed", 1, [])
+    assert %{security_tier: :null_sec} = WorldSovereignty.inspect_zone(srv, "seed", {32, 0})
+    assert SovereigntyStore.load_world("seed").cells == %{}
+  end
+
   test "32 m 行政分区持久化、冷重启恢复、多世界同 XZ 坐标完全隔离与主权切换" do
     {:ok, qinglan} = Orgs.ensure_nation("青岚国")
     {:ok, beiyuan} = Orgs.ensure_nation("北原国")

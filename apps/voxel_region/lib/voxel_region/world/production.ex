@@ -520,6 +520,7 @@ defmodule VoxelRegion.World.Production do
         next = Log.remember_entry(next, txn)
         Observation.fanout(next, txn)
         Observation.fanout_canonical(next, txn, [], [], before)
+        if output != nil, do: VoxelRegion.World.Items.notify(next, [actor.cid])
         Logger.info("#{event} seq=#{next.seq} cid=#{actor.cid} #{detail} delta=#{inspect(delta)}")
         {:ok, next}
 

@@ -723,28 +723,6 @@ defmodule MmoContracts.Session.ItemStackEntry do
   defstruct @enforce_keys
 end
 
-defmodule MmoContracts.Session.ItemEquipAction do
-  @moduledoc "装备、卸下或查询当前角色的装备。"
-  @enforce_keys [:identity, :request_id, :action, :item_id, :slots_text]
-  defstruct @enforce_keys
-end
-
-defmodule MmoContracts.Session.ItemEquipState do
-  @moduledoc "装备操作结果与当前生效装备，空槽的物件编号为零。"
-  @enforce_keys [
-    :identity,
-    :request_id,
-    :ok,
-    :reason,
-    :item_id,
-    :slots_text,
-    :name,
-    :holdable_id,
-    :power
-  ]
-  defstruct @enforce_keys
-end
-
 defmodule MmoContracts.Session.ItemQuery do
   @moduledoc "Hello 67 查询当前角色权威物品库存。"
   @enforce_keys [:identity, :request_id]
@@ -830,6 +808,102 @@ defmodule MmoContracts.Session.CreativeLicenseResult do
     :price,
     :licensed,
     :new_spell_id
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.EquipmentQuery do
+  @moduledoc "Hello 68 角色装备查询。"
+  @enforce_keys [:identity, :request_id]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.EquipmentAction do
+  @moduledoc "Hello 68 角色装备意图。"
+  @enforce_keys [:identity, :request_id, :action, :slot, :item_id, :slots_text]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.EquipmentSlotEntry do
+  @moduledoc "Hello 68 角色装备槽位条目。"
+  @enforce_keys [
+    :slot,
+    :item_id,
+    :slots_text,
+    :name,
+    :holdable_id,
+    :category,
+    :mass_kg,
+    :power,
+    :armor,
+    :insulation_clo,
+    :thermal_shield
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.EquipmentState do
+  @moduledoc "Hello 68 角色装备权威快照。"
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :ok,
+    :reason,
+    :slots,
+    :attack_power,
+    :mining_power,
+    :total_armor,
+    :damage_reduction_pct,
+    :head_armor,
+    :torso_armor,
+    :legs_armor,
+    :total_clo,
+    :warmth_score,
+    :comfort_min_c,
+    :heat_resist_pct,
+    :total_mass_kg,
+    :move_speed_factor,
+    :coherence_bonus,
+    :energy_cap_bonus_j
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.ItemUseAction do
+  @moduledoc "Hello 68 使用一件成品的意图。"
+  @enforce_keys [:identity, :request_id, :item_id, :slots_text]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.ActiveEffectEntry do
+  @moduledoc "限时效果的剩余游戏秒与属性。"
+  @enforce_keys [
+    :effect_id,
+    :effect_name,
+    :remaining_s,
+    :duration_s,
+    :heal_rate_mult,
+    :warmth_clo_bonus,
+    :heat_resist_bonus_pct,
+    :armor_bonus,
+    :coherence_bonus
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.ActiveEffectsState do
+  @moduledoc "角色限时效果与合计，主动推送请求号为零。"
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :ok,
+    :reason,
+    :effects,
+    :total_heal_rate_mult,
+    :total_warmth_clo_bonus,
+    :total_heat_resist_bonus_pct,
+    :total_armor_bonus,
+    :total_coherence_bonus
   ]
   defstruct @enforce_keys
 end
