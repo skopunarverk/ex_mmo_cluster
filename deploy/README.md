@@ -18,7 +18,9 @@ authoritative overlay log, accounts/characters and NPC memories.
 | `hindsight/build-image.sh <version>` | 构建 `voxim-hindsight:<version>`（见“Hindsight”） |
 | `hindsight/Dockerfile` | 生产 Hindsight 镜像：0.10.3 slim（digest 钉死）+ 钉版本的 ONNX / flashrank 依赖 + 烘入的两个模型 + M-3c 配置 |
 | `hindsight/ort-bound/sitecustomize.py` | ORT 线程补丁（移植上游 b18f425，有退出条件） |
-| `npc/qinglan/residents_mind_core.json`、`npc/qinglan/register_mind_core.exs` | 青岚首批 3 位 MindCore NPC 登记包（现行目标，见“青岚 NPC 登记包”） |
+| `genesis/qinglan/genesis.json` | World Genesis 声明式开服创世包（组织/公共行会/32m 主权分区/多枢纽分级盘口/执事委托合约/常驻居民/保护区/准入策略） |
+| `scripts/genesis-drill.sh` | 公测前空库冷启动演练脚本（自动起隔离 PG 跑 Preflight、开服闭环、重启幂等与零和账本检验） |
+| `npc/qinglan/residents_mind_core.json`、`npc/qinglan/register_mind_core.exs` | 青岚首批 MindCore NPC 登记包（见“青岚 NPC 登记包”） |
 | `npc/qinglan/residents.json`、`npc/qinglan/register.exs` | 青岚首批 3 位 NPC 登记包（2026-11-20 遗留 `brain: "npc"` 格式） |
 
 ## Domains
@@ -59,7 +61,8 @@ world/<content_version>/    # generated baseline cache (L0 on demand, L1–L5 ba
 floating-islands/galaxia/   # optional: compacted Galaxia floating island bundle (~68 MB, owned by 1000:1000)
 scenes/scene-*.json         # Scene configs (L0 window, travel bounds, spawn, profile)
 scenes/topology.json        # which Scenes run where (see below)
-catalogs/                   # properties.json, environment.json, magic-catalog.json, prefabs/
+catalogs/                   # properties.json, environment.json, magic-catalog.json, weather-climate.json, prefabs/
+genesis/                    # World Genesis 声明式创世包（genesis.json 及可选 parcels/*.vxparcel）
 tls/server.pem, server.key  # QUIC certificate (the client pins its CA)
 invites.json                # invite-code digests for /playtest/*
 ```
@@ -96,6 +99,10 @@ L1–L5 baseline before anything listens) → Scenes (topology) → Auth + Gate.
 ## Operations
 
 - Remote shell: `docker compose exec app bin/voxim_server remote`; one-off calls: `bin/voxim_server rpc '<expr>'`.
+- World Genesis 就绪度与零和账本审计（空库首次启动会在 `GateServer` 监听前自动完成 Preflight 校验与幂等收敛）：
+  - 拷贝 `deploy/genesis/qinglan/genesis.json` 到 `${VOXIM_DATA_DIR}/genesis/genesis.json` 并在 `.env` 设置 `VOXIM_GENESIS_PATH=/srv/voxim/genesis/genesis.json`；
+  - 运行期核验：`docker compose exec app bin/voxim_server rpc 'IO.inspect(WorldServer.Genesis.audit(), pretty: true)'`；
+  - 公测发版前空库冷启动演练：`./deploy/scripts/genesis-drill.sh`。
 - Catalog publication for a release (advances the playable property catalog in one World transaction):
   `bin/voxim_server rpc 'VoxelRegion.World.publish_parameters(VoxelRegion.World, "/srv/voxim/catalogs/<next>.json", Base.decode16!("<current digest>", case: :lower))'`,
   then point `VOXIM_PROPERTY_CATALOG_PATH` at the new file.

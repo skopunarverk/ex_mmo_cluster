@@ -50,7 +50,7 @@ defmodule WorldServer.FloatingIsland.Boot do
       [
         source: VoxelRegion.FloatingIslandStore,
         root: root,
-        claim_policy: %{forbidden_radius_m: 440, required_guild_id: 1},
+        claim_policy: %{forbidden_radius_m: 440, required_guild_id: resolve_required_guild_id()},
         residency_idle_s: residency_idle_s,
         log: VoxelRegion.OverlayLog.File
       ]
@@ -141,4 +141,27 @@ defmodule WorldServer.FloatingIsland.Boot do
   defp maybe_put(opts, _key, nil), do: opts
   defp maybe_put(opts, _key, ""), do: opts
   defp maybe_put(opts, key, val), do: Keyword.put(opts, key, val)
+
+  # 按自然名优先解析浮空岛特许公会 ID（与 World Genesis 创世包对齐），避免硬编码 guild_id=1 产生悬空引用。
+  defp resolve_required_guild_id do
+    case System.get_env("VOXIM_FLOATING_ISLAND_REQUIRED_GUILD_NAME") do
+      name when is_binary(name) and name != "" ->
+        trimmed = String.trim(name)
+
+        if Process.whereis(DataService.Repo) do
+          case DataService.Orgs.find_id_by_name(trimmed) do
+            {:ok, id} ->
+              id
+
+            :error ->
+              raise "floating_island_required_guild_not_found: #{inspect(trimmed)}"
+          end
+        else
+          parse_int(System.get_env("VOXIM_FLOATING_ISLAND_REQUIRED_GUILD_ID"), 1)
+        end
+
+      _ ->
+        parse_int(System.get_env("VOXIM_FLOATING_ISLAND_REQUIRED_GUILD_ID"), 1)
+    end
+  end
 end

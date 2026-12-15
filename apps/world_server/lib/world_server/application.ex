@@ -17,10 +17,13 @@ defmodule WorldServer.Application do
         {WorldServer.Session, name: WorldServer.Session},
         {WorldServer.Party, name: WorldServer.Party},
         {WorldServer.CityProject, name: WorldServer.CityProject},
-        {WorldServer.Economy.Reconciler, name: WorldServer.Economy.Reconciler},
-        {WorldServer.Market.Maintainer, name: WorldServer.Market.Maintainer}
-        | children
-      ] ++ WorldServer.FloatingIsland.Boot.child_specs()
+        WorldServer.Sovereignty.Supervisor,
+        {WorldServer.Economy.Reconciler, name: WorldServer.Economy.Reconciler}
+      ] ++
+        WorldServer.Genesis.Boot.child_specs() ++
+        [{WorldServer.Market.Maintainer, name: WorldServer.Market.Maintainer}] ++
+        children ++
+        WorldServer.FloatingIsland.Boot.child_specs()
 
     Supervisor.start_link(children, strategy: :one_for_one, name: WorldServer.Supervisor)
   end

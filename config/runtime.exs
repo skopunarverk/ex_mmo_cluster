@@ -269,6 +269,13 @@ if materials = System.get_env("VOXIM_PRODUCTION_MATERIALS") do
          |> Enum.map(&String.to_integer(String.trim(&1)))
 end
 
+# World Genesis：声明式开服创世包路径（配置后在 WorldServer 启动时做 Preflight 交叉校验并幂等收敛初始社会/经济/世界数据）。
+if genesis_path = System.get_env("VOXIM_GENESIS_PATH") do
+  if String.trim(genesis_path) != "" do
+    config :world_server, :genesis_path, String.trim(genesis_path)
+  end
+end
+
 # 冷 miss 生成在每个请求进程里的并发上限（默认按 CPU 核数自适应上限 4，避免低核主机上单请求打满 DirtyCpu）；
 # 各级编码载荷与 prefab 共用的 LRU 字节上限；baseline 源解码缓存（`state.decoded`）的独立 LRU 字节上限（默认 64 MiB）。
 default_gen_concurrency = max(1, min(System.schedulers_online(), 4))

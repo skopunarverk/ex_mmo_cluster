@@ -486,6 +486,146 @@ defmodule DataService.Contracts do
     end)
   end
 
+  @doc """
+  按配置周期幂等维持指定枢纽的官方执事 NPC 委托合约（World Genesis 冷启动与自维护）：
+
+  - 每条模板以 `(hub_id, seed_key)` 唯一标识；若当前已有 `status = 'open'` 的同键合约，仅续期
+    `expires_at` 而不产生任何新账本流水；
+  - 若原合约已被玩家完成或已到期关闭，则按当前执事账户可用余额仅从 `{:system, :faucet}` 补齐差额
+    `max(0, offer_currency - balance)` 后锁入新合约托管账户 `{:escrow, "contract:<id>"}`（零挂单中介费），
+    严格维持全局零和守恒；到期退回执事账户的资金会在下一轮自动复用，避免无效增发。
+  - 返回 `%{created: non_neg_integer(), refreshed: non_neg_integer()}`。
+  """
+  @spec ensure_seed_contracts(String.t(), [map()], keyword()) :: %{
+          created: non_neg_integer(),
+          refreshed: non_neg_integer()
+        }
+  def ensure_seed_contracts(hub_id, seeds, opts \\ [])
+      when is_binary(hub_id) and is_list(seeds) do
+    now = Keyword.get(opts, :now, DateTime.utc_now())
+
+    Enum.reduce(seeds, %{created: 0, refreshed: 0}, fn seed, acc ->
+      seed_key = Map.fetch!(seed, :seed_key)
+      issuer_cid = Map.fetch!(seed, :issuer_cid)
+      offer_currency = Map.get(seed, :offer_currency, 0)
+      ask_currency = Map.get(seed, :ask_currency, 0)
+      ask_assets = Map.get(seed, :ask_assets, [])
+      ttl_hours = Map.get(seed, :ttl_hours, @default_ttl_hours)
+
+      {:ok, spec} =
+        validate_create_attrs(%{
+          hub_id: hub_id,
+          issuer_cid: issuer_cid,
+          assignee_cid: nil,
+          offer_currency: offer_currency,
+          ask_currency: ask_currency,
+          offer_assets: [],
+          ask_assets: ask_assets,
+          ttl_hours: ttl_hours
+        })
+
+      expires_at = DateTime.add(now, spec.ttl_hours * 3600, :second)
+
+      {:ok, outcome} =
+        Repo.transaction(fn ->
+          case Ecto.Adapters.SQL.query!(
+                 Repo,
+                 """
+                 SELECT id
+                 FROM economy_contracts
+                 WHERE hub_id = $1 AND seed_key = $2 AND status = 'open'
+                 FOR UPDATE
+                 """,
+                 [hub_id, seed_key]
+               ).rows do
+            [[existing_id]] ->
+              Ecto.Adapters.SQL.query!(
+                Repo,
+                "UPDATE economy_contracts SET expires_at = $2, updated_at = $3 WHERE id = $1",
+                [existing_id, expires_at, now]
+              )
+
+              :refreshed
+
+            [] ->
+              [[contract_id]] =
+                Ecto.Adapters.SQL.query!(
+                  Repo,
+                  """
+                  INSERT INTO economy_contracts
+                    (hub_id, issuer_cid, assignee_cid, status, offer_currency, ask_currency,
+                     offer_assets, ask_assets, broker_fee, seed_key, expires_at, inserted_at, updated_at)
+                  VALUES ($1, $2, NULL, 'open', $3, $4, $5, $6, 0, $7, $8, $9, $9)
+                  RETURNING id
+                  """,
+                  [
+                    hub_id,
+                    spec.issuer_cid,
+                    spec.offer_currency,
+                    spec.ask_currency,
+                    encode_assets_json([]),
+                    encode_assets_json(spec.ask_assets),
+                    seed_key,
+                    expires_at,
+                    now
+                  ]
+                ).rows
+
+              if spec.offer_currency > 0 do
+                escrow_id = "contract:#{contract_id}"
+
+                Ecto.Adapters.SQL.query!(
+                  Repo,
+                  "UPDATE economy_contracts SET escrow_id = $2, updated_at = $3 WHERE id = $1",
+                  [contract_id, escrow_id, now]
+                )
+
+                # 先锁/读执事当前余额，仅按差额从 faucet 补足，到期退回的资金自然循环复用。
+                current_balance = read_balance_in_tx(spec.issuer_cid)
+                shortfall = max(0, spec.offer_currency - current_balance)
+
+                if shortfall > 0 do
+                  {:ok, topup_entries} =
+                    Contract.validate_entries([
+                      {{:system, :faucet}, -shortfall},
+                      {{:character, spec.issuer_cid}, shortfall}
+                    ])
+
+                  {:ok, _} =
+                    Economy.post_in_tx(
+                      "contract:seed_topup:#{contract_id}",
+                      "contract_seed_topup",
+                      topup_entries,
+                      %{hub_id: hub_id, seed_key: seed_key, contract_id: contract_id}
+                    )
+                end
+
+                {:ok, lock_entries} =
+                  Contract.validate_entries([
+                    {{:character, spec.issuer_cid}, -spec.offer_currency},
+                    {{:escrow, escrow_id}, spec.offer_currency}
+                  ])
+
+                {:ok, _} =
+                  Economy.post_in_tx(
+                    "contract:seed_create:#{contract_id}",
+                    "contract_seed_create",
+                    lock_entries,
+                    %{hub_id: hub_id, seed_key: seed_key, contract_id: contract_id}
+                  )
+              end
+
+              :created
+          end
+        end)
+
+      case outcome do
+        :created -> %{acc | created: acc.created + 1}
+        :refreshed -> %{acc | refreshed: acc.refreshed + 1}
+      end
+    end)
+  end
+
   # ---- 内部事务辅助
 
   defp settle_open_contract_in_tx(

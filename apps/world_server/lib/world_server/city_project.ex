@@ -17,11 +17,12 @@ defmodule WorldServer.CityProject do
   use GenServer
   require Logger
 
+  alias DataService.CityProjects
   alias MmoContracts.CityPlan
   alias VoxelRegion.CityPlan.{Compiler, Units}
   alias VoxelRegion.World
 
-  defstruct projects: %{}
+  defstruct projects: %{}, persist: false
 
   @type project_summary :: %{
           project_id: String.t(),
@@ -143,12 +144,32 @@ defmodule WorldServer.CityProject do
   # ---- GenServer 回调 ----
 
   @impl true
-  def init(_opts) do
-    {:ok, %__MODULE__{}}
+  def init(opts) do
+    persist = Keyword.get(opts, :persist, repo_running?())
+
+    projects =
+      if persist do
+        try do
+          CityProjects.list_all()
+          |> Map.new(&{&1.project_id, &1})
+        rescue
+          err ->
+            Logger.warning("city_project_load_skipped reason=#{Exception.message(err)}")
+            %{}
+        end
+      else
+        %{}
+      end
+
+    {:ok, %__MODULE__{projects: projects, persist: persist}}
   end
 
   @impl true
   def handle_call({:put_project, project}, _from, state) do
+    if state.persist do
+      :ok = CityProjects.put(project)
+    end
+
     summary = %{
       project_id: project.project_id,
       plan_rev: project.plan_rev,
@@ -172,6 +193,10 @@ defmodule WorldServer.CityProject do
       {:ok, project} -> {:reply, {:ok, project}, state}
       :error -> {:reply, {:error, :project_not_found}, state}
     end
+  end
+
+  defp repo_running? do
+    Process.whereis(DataService.Repo) != nil
   end
 
   # ---- 内部纯派生与校验 ----

@@ -12,7 +12,7 @@ defmodule WorldServer.Market do
 
   require Logger
 
-  alias DataService.{Economy, Market}
+  alias DataService.{Contracts, Economy, Market}
   alias WorldServer.Economy.HubPolicy
 
   @default_unit_pack 4096
@@ -140,14 +140,43 @@ defmodule WorldServer.Market do
     end
   end
 
-  @doc "同步全部枢纽的 NPC 种子挂单。"
+  @doc "返回全部已配置的官方执事种子委托合约表（按 `hub_id` 分组）。"
+  @spec seed_contracts() :: %{String.t() => [map()]}
+  def seed_contracts do
+    Application.get_env(:world_server, :market_seed_contracts, %{})
+  end
+
+  @doc "同步全部枢纽的 NPC 种子挂单与官方执事种子委托合约（返回 `:ok` 保持调用契约兼容）。"
   @spec seed_all_hubs(keyword()) :: :ok
   def seed_all_hubs(opts \\ []) do
-    Enum.each(hubs(), fn {hub_id, hub} ->
-      Market.ensure_seed_orders(hub_id, Map.get(hub, :seed_orders, []), opts)
-    end)
-
+    _report = seed_all_hubs_with_report(opts)
     :ok
+  end
+
+  @doc "同步全部枢纽的 NPC 种子挂单与官方执事委托合约，并返回结构化统计摘要。"
+  @spec seed_all_hubs_with_report(keyword()) :: %{
+          orders: non_neg_integer(),
+          contracts: %{created: non_neg_integer(), refreshed: non_neg_integer()}
+        }
+  def seed_all_hubs_with_report(opts \\ []) do
+    order_count =
+      Enum.reduce(hubs(), 0, fn {hub_id, hub}, acc ->
+        seeds = Map.get(hub, :seed_orders, [])
+        :ok = Market.ensure_seed_orders(hub_id, seeds, opts)
+        acc + length(seeds)
+      end)
+
+    contract_stats =
+      Enum.reduce(seed_contracts(), %{created: 0, refreshed: 0}, fn {hub_id, seeds}, acc ->
+        res = Contracts.ensure_seed_contracts(hub_id, seeds, opts)
+
+        %{
+          created: acc.created + res.created,
+          refreshed: acc.refreshed + res.refreshed
+        }
+      end)
+
+    %{orders: order_count, contracts: contract_stats}
   end
 
   @doc """
