@@ -1,0 +1,285 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "city-plan-v1",
+  "description": "MmoContracts.CityPlan 与 GeoAnchor。唯一性、跨对象引用、拓扑和坐标间关系由 city-plan validate 验证。",
+  "type": "object",
+  "properties": {
+    "schema_version": {"const":1},
+    "plan_id": {"type":"string","minLength":1},
+    "display_name": {"type":"string","minLength":1},
+    "geo_anchor": {"$ref":"#/$defs/anchor"},
+    "bounds_macro_xyz": {
+      "type": "array",
+      "items": {"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},
+      "minItems": 2,
+      "maxItems": 2,
+      "description": "两端按 XYZ 逐轴严格递增。"
+    },
+    "phases": {"type":"array","items":{"$ref":"#/$defs/phase"},"minItems":1},
+    "earthworks": {"type":"array","items":{"$ref":"#/$defs/earthwork"}},
+    "networks": {
+      "type": "object",
+      "properties": {
+        "nodes": {"type":"array","items":{"$ref":"#/$defs/node"}},
+        "road_edges": {"type":"array","items":{"$ref":"#/$defs/road"}},
+        "linear_chains": {"type":"array","items":{"$ref":"#/$defs/chain"}}
+      },
+      "required": []
+    },
+    "districts": {"type":"array","items":{"$ref":"#/$defs/district"}},
+    "lots": {"type":"array","items":{"$ref":"#/$defs/lot"}},
+    "massings": {"type":"array","items":{"$ref":"#/$defs/massing"}},
+    "placements": {"type":"array","items":{"$ref":"#/$defs/placement"}}
+  },
+  "required": ["schema_version","plan_id","display_name","geo_anchor","bounds_macro_xyz","phases"],
+  "$defs": {
+    "anchor": {
+      "type": "object",
+      "properties": {
+        "sekai_world_fingerprint_hex": {"anyOf":[{"type":"string","pattern":"^[0-9a-f]{64}$"},{"type":"null"}]},
+        "sekai_settlement_id": {"anyOf":[{"type":"integer","minimum":0},{"type":"null"}]},
+        "sekai_generator_version": {"anyOf":[{"type":"integer","minimum":1},{"type":"null"}]},
+        "source_window_m": {"type":"array","items":{"type":"number","exclusiveMinimum":0},"minItems":2,"maxItems":2},
+        "target_world_key": {"type":"string","minLength":1},
+        "target_frame": {"enum":["world","island_local"]},
+        "voxim_content_version_hex": {"type":"string","pattern":"^[0-9a-f]{16}$"},
+        "origin_macro": {"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},
+        "basis_2x2": {
+          "enum": [
+            [[-1,0],[0,-1]],
+            [[0,-1],[-1,0]],
+            [[-1,0],[0,1]],
+            [[0,-1],[1,0]],
+            [[1,0],[0,-1]],
+            [[0,1],[-1,0]],
+            [[1,0],[0,1]],
+            [[0,1],[1,0]]
+          ]
+        },
+        "elevation_datum": {"enum":["world_surface","fixed_y"]},
+        "elevation_offset_m": {"type":"integer"}
+      },
+      "required": [
+        "source_window_m",
+        "target_world_key",
+        "target_frame",
+        "voxim_content_version_hex",
+        "origin_macro",
+        "basis_2x2",
+        "elevation_datum",
+        "elevation_offset_m"
+      ]
+    },
+    "phase": {
+      "type": "object",
+      "properties": {
+        "id": {"type":"string","minLength":1},
+        "label": {"type":"string","minLength":1},
+        "order": {"type":"integer","minimum":1}
+      },
+      "required": ["id","label","order"]
+    },
+    "earthwork": {
+      "type": "object",
+      "properties": {
+        "id": {"type":"string","minLength":1},
+        "phase_id": {"type":"string","minLength":1},
+        "kind": {"enum":["terrace_pad","channel_basin"]},
+        "polygon_xz": {
+          "type": "array",
+          "items": {"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
+          "minItems": 3
+        },
+        "target_y": {"type":"integer"},
+        "surface_material": {"type":"integer","minimum":1},
+        "fill_material": {"type":"integer","minimum":1},
+        "edge_mode": {"enum":["retaining_wall","natural_slope","buttress"]},
+        "points_xz": {
+          "type": "array",
+          "items": {"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
+          "minItems": 2
+        },
+        "width_m": {"type":"number","exclusiveMinimum":0},
+        "bed_y": {"type":"integer"},
+        "water_y": {"type":"integer","description":"不得低于 bed_y。"},
+        "bank_material": {"type":"integer","minimum":1}
+      },
+      "required": ["id","phase_id","kind"],
+      "if": {"properties":{"kind":{"const":"terrace_pad"}}},
+      "then": {"required":["polygon_xz","target_y","surface_material","fill_material","edge_mode"]},
+      "else": {"required":["points_xz","width_m","bed_y","water_y","bank_material"]}
+    },
+    "node": {
+      "type": "object",
+      "properties": {
+        "id": {"type":"string","minLength":1},
+        "pos_xz": {"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
+        "y_override": {"anyOf":[{"type":"integer"},{"type":"null"}]},
+        "kind": {"enum":["junction","gate","bridgehead","plaza_entry"]},
+        "label_zh": {"anyOf":[{"type":"string","minLength":1},{"type":"null"}]}
+      },
+      "required": ["id","pos_xz","kind"]
+    },
+    "road": {
+      "type": "object",
+      "properties": {
+        "id": {"type":"string","minLength":1},
+        "phase_id": {"type":"string","minLength":1},
+        "from_node_id": {"type":"string","minLength":1},
+        "to_node_id": {"type":"string","minLength":1},
+        "kind": {
+          "enum": ["major_arterial","citadel_approach","secondary_inner","secondary_suburb","bridge"]
+        },
+        "control_points": {
+          "type": "array",
+          "items": {"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
+          "minItems": 2
+        },
+        "width_m": {"type":"number","exclusiveMinimum":0},
+        "paving_material": {"type":"integer","minimum":1},
+        "stair_slope_deg": {"type":"number","exclusiveMinimum":0},
+        "bridge_prefab_id": {"anyOf":[{"type":"string","pattern":"^[0-9a-f]{64}$"},{"type":"null"}]},
+        "entry_label": {"anyOf":[{"type":"string","minLength":1},{"type":"null"}]}
+      },
+      "required": [
+        "id",
+        "phase_id",
+        "from_node_id",
+        "to_node_id",
+        "kind",
+        "control_points",
+        "width_m",
+        "paving_material",
+        "stair_slope_deg"
+      ]
+    },
+    "chain": {
+      "type": "object",
+      "properties": {
+        "id": {"type":"string","minLength":1},
+        "phase_id": {"type":"string","minLength":1},
+        "kind": {"enum":["wall","quay","pier","props_line"]},
+        "closed": {"type":"boolean"},
+        "points": {
+          "type": "array",
+          "items": {"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
+          "minItems": 2
+        },
+        "waterfront_flags": {"type":"array","items":{"type":"boolean"}},
+        "segment_prefab_id": {"anyOf":[{"type":"string","pattern":"^[0-9a-f]{64}$"},{"type":"null"}]},
+        "corner_prefab_id": {"anyOf":[{"type":"string","pattern":"^[0-9a-f]{64}$"},{"type":"null"}]},
+        "tower_prefab_id": {"anyOf":[{"type":"string","pattern":"^[0-9a-f]{64}$"},{"type":"null"}]},
+        "spacing_m": {"type":"number","exclusiveMinimum":0},
+        "gate_openings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "node_id": {"type":"string","minLength":1},
+              "segment_index": {"type":"integer","minimum":0},
+              "width_m": {"type":"number","exclusiveMinimum":0},
+              "gate_prefab_id": {"anyOf":[{"type":"string","pattern":"^[0-9a-f]{64}$"},{"type":"null"}]}
+            },
+            "required": ["node_id","segment_index","width_m"]
+          }
+        }
+      },
+      "required": ["id","phase_id","kind","closed","points","spacing_m"]
+    },
+    "district": {
+      "type": "object",
+      "properties": {
+        "id": {"type":"string","minLength":1},
+        "name_zh": {"type":"string","minLength":1},
+        "zone": {
+          "enum": [
+            "merchant",
+            "craftsmen",
+            "patriciate",
+            "administration",
+            "military",
+            "slum",
+            "dockside",
+            "suburb",
+            "farmstead",
+            "nomad_tent",
+            "plaza",
+            "citadel",
+            "temple",
+            "park"
+          ]
+        },
+        "polygons_xz": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
+            "minItems": 3
+          },
+          "minItems": 1
+        },
+        "anchor_xz": {"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
+        "is_inner": {"type":"boolean"}
+      },
+      "required": ["id","name_zh","zone","polygons_xz","anchor_xz","is_inner"]
+    },
+    "lot": {
+      "type": "object",
+      "properties": {
+        "id": {"type":"string","minLength":1},
+        "phase_id": {"type":"string","minLength":1},
+        "district_id": {"anyOf":[{"type":"string","minLength":1},{"type":"null"}]},
+        "footprint_xz": {
+          "type": "array",
+          "items": {"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
+          "minItems": 3
+        },
+        "front_dir": {"type":"integer","minimum":0,"maximum":3},
+        "max_height_m": {"type":"integer","minimum":1}
+      },
+      "required": ["id","phase_id","footprint_xz","front_dir","max_height_m"]
+    },
+    "massing": {
+      "type": "object",
+      "properties": {
+        "id": {"type":"string","minLength":1},
+        "phase_id": {"type":"string","minLength":1},
+        "lot_id": {"anyOf":[{"type":"string","minLength":1},{"type":"null"}]},
+        "bounds_macro_xyz": {
+          "type": "array",
+          "items": {"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},
+          "minItems": 2,
+          "maxItems": 2,
+          "description": "两端按 XYZ 逐轴严格递增。"
+        },
+        "orientation_4": {"type":"integer","minimum":0,"maximum":3},
+        "label_zh": {"type":"string","minLength":1}
+      },
+      "required": ["id","phase_id","bounds_macro_xyz","orientation_4","label_zh"]
+    },
+    "placement": {
+      "type": "object",
+      "properties": {
+        "id": {"type":"string","minLength":1},
+        "phase_id": {"type":"string","minLength":1},
+        "lot_id": {"anyOf":[{"type":"string","minLength":1},{"type":"null"}]},
+        "prefab_id": {"type":"string","pattern":"^[0-9a-f]{64}$"},
+        "anchor_micro": {"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},
+        "orientation_24": {"type":"integer","minimum":0,"maximum":23},
+        "required": {"type":"boolean","default":true},
+        "plinth_policy": {
+          "type": "object",
+          "properties": {
+            "kind": {"enum":["none","cut_to_anchor","auto_plinth"]},
+            "material": {"type":"integer","minimum":1},
+            "max_depth_m": {"type":"integer","minimum":1}
+          },
+          "required": ["kind"],
+          "if": {"properties":{"kind":{"const":"auto_plinth"}}},
+          "then": {"required":["material","max_depth_m"]}
+        }
+      },
+      "required": ["id","phase_id","prefab_id","anchor_micro","orientation_24","plinth_policy"]
+    }
+  }
+}

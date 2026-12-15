@@ -1,0 +1,401 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "prefab-ops-v1",
+  "description": "Voxim POST /prefab/ops。open 只能位于开头，close 必须单独提交，publish 仅普通批次末项，任意长度批次的末项位置由 MCP 发包前检查。merge 为 true 时只允许纯内存草稿原子批。目标解析、挂载单格、材质及几何约束由草稿执行器裁决。",
+  "type": "object",
+  "properties": {
+    "ops": {
+      "type": "array",
+      "contains": {"properties":{"op":{"const":"publish"}},"required":["op"]},
+      "minContains": 0,
+      "maxContains": 1,
+      "if": {"prefixItems":[{"properties":{"op":{"enum":["close","publish"]}},"required":["op"]}]},
+      "then": {"maxItems":1},
+      "items": {
+        "allOf": [
+          {"$ref":"#/$defs/operation"},
+          {"not":{"type":"object","properties":{"op":{"enum":["open","close"]}},"required":["op"]}}
+        ]
+      },
+      "prefixItems": [{"$ref":"#/$defs/operation"}]
+    },
+    "merge": {"type":"boolean"}
+  },
+  "required": ["ops"],
+  "if": {"type":"object","properties":{"merge":{"const":true}},"required":["merge"]},
+  "then": {
+    "properties": {
+      "ops": {
+        "items": {
+          "not": {
+            "type": "object",
+            "properties": {"op":{"$ref":"#/$defs/nonMergeOp"}},
+            "required": ["op"]
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "nonMergeOp": {"enum":["undo","redo","load_draft","save_draft","publish"]},
+    "axis": {"enum":[[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]]},
+    "target": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {"nodes":{"type":"array","items":{"type":"integer","minimum":0,"maximum":4294967295}}},
+          "required": ["nodes"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "box": {
+              "type": "object",
+              "properties": {
+                "min": {
+                  "type": "array",
+                  "items": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                  "minItems": 3,
+                  "maxItems": 3
+                },
+                "max": {
+                  "type": "array",
+                  "items": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                  "minItems": 3,
+                  "maxItems": 3
+                }
+              },
+              "required": ["min","max"]
+            }
+          },
+          "required": ["box"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "elements": {
+              "type": "array",
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {"enum":["macro","micro"]},
+                      "at": {
+                        "type": "array",
+                        "items": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+                        "minItems": 3,
+                        "maxItems": 3
+                      }
+                    },
+                    "required": ["kind","at"]
+                  },
+                  {
+                    "type": "object",
+                    "properties": {"kind":{"enum":["attachment","child"]},"slot":{"type":"integer"}},
+                    "required": ["kind","slot"]
+                  }
+                ]
+              }
+            }
+          },
+          "required": ["elements"]
+        }
+      ]
+    },
+    "operation": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {"op":{"enum":["open","close","undo","redo","mechanism_auto_trim"]}},
+          "required": ["op"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {"const":"box"},
+            "min": {
+              "type": "array",
+              "items": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "max": {
+              "type": "array",
+              "items": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "parent": {"type":"integer","minimum":0,"maximum":4294967295},
+            "object": {"type":"integer","minimum":0,"maximum":4294967295},
+            "label": {"type":"string"},
+            "material": {"type":"integer","minimum":1,"maximum":65535},
+            "tool": {"enum":["block","micro"]},
+            "hollow": {"type":"boolean"}
+          },
+          "required": ["op","min","max","material"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {"const":"shape"},
+            "kind": {"enum":["box","line","cylinder","sphere","arc","pyramid"]},
+            "a": {
+              "type": "array",
+              "items": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "b": {
+              "type": "array",
+              "items": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "rise": {"type":"integer"},
+            "flat": {"type":"boolean"},
+            "parent": {"type":"integer","minimum":0,"maximum":4294967295},
+            "object": {"type":"integer","minimum":0,"maximum":4294967295},
+            "label": {"type":"string"},
+            "material": {"type":"integer","minimum":1,"maximum":65535},
+            "tool": {"enum":["block","micro"]},
+            "hollow": {"type":"boolean"}
+          },
+          "required": ["op","kind","a","b","material"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {"const":"attach"},
+            "kind": {"enum":["face","line"]},
+            "cell": {
+              "type": "array",
+              "items": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "micro": {
+              "type": "array",
+              "items": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "normal": {"$ref":"#/$defs/axis"},
+            "toward": {"$ref":"#/$defs/axis"},
+            "material": {"type":"integer","minimum":1,"maximum":65535},
+            "parent": {"type":"integer","minimum":0,"maximum":4294967295},
+            "object": {"type":"integer","minimum":0,"maximum":4294967295},
+            "label": {"type":"string"}
+          },
+          "required": ["op","kind","normal","material"],
+          "oneOf": [{"required":["cell"]},{"required":["micro"]}],
+          "if": {"properties":{"kind":{"const":"line"}}},
+          "then": {"required":["toward"]},
+          "description": "线方向必须垂直于法向。"
+        },
+        {
+          "type": "object",
+          "properties": {"op":{"enum":["delete","explode"]},"target":{"$ref":"#/$defs/target"}},
+          "required": ["op","target"]
+        },
+        {
+          "type": "object",
+          "properties": {"op":{"const":"select"},"target":{"$ref":"#/$defs/target"}},
+          "required": ["op"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {"const":"paint"},
+            "target": {"$ref":"#/$defs/target"},
+            "material": {"type":"integer","minimum":1,"maximum":65535}
+          },
+          "required": ["op","target","material"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {"const":"move"},
+            "target": {"$ref":"#/$defs/target"},
+            "delta": {
+              "type": "array",
+              "items": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "copy": {"type":"boolean"}
+          },
+          "required": ["op","target","delta"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {"const":"rotate"},
+            "target": {"$ref":"#/$defs/target"},
+            "quarter": {"type":"integer","minimum":1,"maximum":3}
+          },
+          "required": ["op","target"]
+        },
+        {
+          "type": "object",
+          "properties": {"op":{"const":"mirror"},"target":{"$ref":"#/$defs/target"},"axis":{"enum":[0,2]}},
+          "required": ["op","target","axis"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {"const":"insert"},
+            "id": {"type":"string","pattern":"^[a-fA-F0-9]{64}$"},
+            "anchor_micro": {
+              "type": "array",
+              "items": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "orientation": {"type":"integer","minimum":0,"maximum":23},
+            "parent": {"type":"integer","minimum":0,"maximum":4294967295},
+            "object": {"type":"integer","minimum":0,"maximum":4294967295},
+            "label": {"type":"string"}
+          },
+          "required": ["op","id","anchor_micro"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {"enum":["group","ungroup"]},
+            "nodes": {"type":"array","items":{"type":"integer","minimum":0,"maximum":4294967295},"minItems":1},
+            "label": {"type":"string"}
+          },
+          "required": ["op","nodes"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {"const":"rename"},
+            "node": {"type":"integer","minimum":0,"maximum":4294967295},
+            "name": {"type":"string"}
+          },
+          "required": ["op","node","name"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {"enum":["hide","lock"]},
+            "nodes": {"type":"array","items":{"type":"integer","minimum":0,"maximum":4294967295},"minItems":1},
+            "value": {"type":"boolean"}
+          },
+          "required": ["op","nodes"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {"const":"reorder"},
+            "nodes": {"type":"array","items":{"type":"integer","minimum":0,"maximum":4294967295},"minItems":1},
+            "target": {"type":"integer","minimum":0,"maximum":4294967295},
+            "where": {"enum":["before","into","after"]}
+          },
+          "required": ["op","nodes","target","where"]
+        },
+        {
+          "type": "object",
+          "properties": {"op":{"const":"publish"},"name":{"type":"string"}},
+          "required": ["op"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {"const":"mechanism_preset"},
+            "preset": {
+              "enum": [
+                "heatplate",
+                "ornate_chandelier",
+                "ornate_streetlamp",
+                "chandelier",
+                "single_pillar",
+                "streetlamp"
+              ]
+            }
+          },
+          "required": ["op","preset"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {"const":"mechanism_role"},
+            "target": {"$ref":"#/$defs/target"},
+            "role": {"enum":["fixed","dynamic"]}
+          },
+          "required": ["op","target","role"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {"const":"mechanism_mount"},
+            "target": {"$ref":"#/$defs/target"},
+            "intent": {"enum":["suspend","levitate","damp","glow","clear","clear_glow","clear_thermal"]},
+            "face": {"type":"integer","minimum":0,"maximum":6}
+          },
+          "required": ["op","target","intent"],
+          "if": {"properties":{"intent":{"not":{"const":"glow"}}}},
+          "then": {"properties":{"face":{"const":0}}}
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {"const":"mechanism_set_param"},
+            "mount_id": {"type":"string","minLength":1},
+            "q_milli": {"type":"integer","minimum":-32768000,"maximum":32767999},
+            "b_centi": {"type":"integer","minimum":0,"maximum":10000},
+            "radius_cm": {"type":"integer","minimum":0,"maximum":65535},
+            "energy_j": {"type":"integer","minimum":1,"maximum":4294967295},
+            "glow_w": {"type":"integer","minimum":0,"maximum":4294967295}
+          },
+          "required": ["op","mount_id","q_milli","b_centi","radius_cm"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {"const":"mechanism_install_spell"},
+            "target": {"$ref":"#/$defs/target"},
+            "face": {"type":"integer","minimum":1,"maximum":6},
+            "kind": {"enum":["thermal","glow"]},
+            "bytes_hex": {"type":"string","minLength":1,"pattern":"^([0-9a-fA-F]{2})+$"},
+            "catalog_digest": {"type":"string","pattern":"^[a-fA-F0-9]{64}$"}
+          },
+          "required": ["op","target","face","kind","bytes_hex"],
+          "if": {"properties":{"kind":{"const":"thermal"}}},
+          "then": {"required":["catalog_digest"]}
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {"const":"save_draft"},
+            "path": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "^(?!.*\\.\\.)(?![/\\\\]{2})(?!...*:)[^\\u0000]*\\.[vV][xX][dD][rR][aA][fF][tT]$"
+                },
+                {"const":""}
+              ]
+            }
+          },
+          "required": ["op"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {"const":"load_draft"},
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^(?!.*\\.\\.)(?![/\\\\]{2})(?!...*:)[^\\u0000]*\\.[vV][xX][dD][rR][aA][fF][tT]$"
+            }
+          },
+          "required": ["op","path"]
+        }
+      ]
+    }
+  }
+}

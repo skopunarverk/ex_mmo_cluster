@@ -1,0 +1,346 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "genesis-v1",
+  "description": "WorldGenesis.Manifest 与 Domains 输入。使用 genesis preflight 校验引用、重叠、文件和经济约束。",
+  "type": "object",
+  "properties": {
+    "schema_version": {"const":1,"default":1},
+    "world_pack": {"$ref":"#/$defs/text"},
+    "auth": {"anyOf":[{"$ref":"#/$defs/auth"},{"type":"null"}]},
+    "orgs": {"type":"array","items":{"$ref":"#/$defs/org"}},
+    "standings": {"type":"array","items":{"$ref":"#/$defs/standing"}},
+    "sovereignty_hierarchies": {"type":"array","items":{"$ref":"#/$defs/hierarchy"}},
+    "sovereignty_zones": {"type":"array","items":{"$ref":"#/$defs/zone"}},
+    "stewards": {"type":"array","items":{"$ref":"#/$defs/steward"}},
+    "residents": {"type":"array","items":{"$ref":"#/$defs/resident"}},
+    "parties": {"type":"array","items":{"$ref":"#/$defs/party"}},
+    "hubs": {"type":"array","items":{"$ref":"#/$defs/hub"}},
+    "world_features": {"anyOf":[{"$ref":"#/$defs/features"},{"type":"null"}]}
+  },
+  "required": ["world_pack"],
+  "$defs": {
+    "text": {"type":"string","pattern":"\\S"},
+    "zoneText": {
+      "$ref": "#/$defs/text",
+      "description": "世界标识与主权区名称不允许 NUL，去掉两端空白后最多 255 个 Unicode 码点。",
+      "pattern": "^\\s*[^\\u0000]{1,255}\\s*$",
+      "not": {"pattern":"\\u0000"}
+    },
+    "serviceText": {
+      "$ref": "#/$defs/text",
+      "description": "服务 target_id 与 label 去掉两端空白后各限 64 个 UTF-8 字节。实际字节数由 genesis preflight 校验。"
+    },
+    "auth": {
+      "type": "object",
+      "properties": {
+        "invite_required": {"anyOf":[{"type":"boolean"},{"type":"null"}]},
+        "admin_emails": {"type":"array","items":{"$ref":"#/$defs/text"}},
+        "initial_invites": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "batch": {"$ref":"#/$defs/text"},
+                "codes": {
+                  "anyOf": [{"type":"array","items":{"$ref":"#/$defs/text"},"minItems":1},{"type":"null"}]
+                },
+                "count": {"type":"integer","minimum":1,"maximum":100},
+                "max_uses": {"type":"integer","minimum":1},
+                "ttl_days": {"anyOf":[{"type":"integer","minimum":1},{"type":"null"}]}
+              },
+              "required": ["batch"],
+              "anyOf": [{"required":["codes"],"properties":{"codes":{"type":"array"}}},{"required":["count"]}]
+            },
+            {"type":"null"}
+          ]
+        }
+      },
+      "required": []
+    },
+    "org": {
+      "type": "object",
+      "properties": {
+        "kind": {"enum":["nation","guild","order"]},
+        "name": {"$ref":"#/$defs/text"},
+        "nation_name": {"anyOf":[{"$ref":"#/$defs/text"},{"type":"null"}]},
+        "tax_bps": {"type":"integer","minimum":0,"maximum":2000},
+        "initial_treasury": {"type":"integer","minimum":0}
+      },
+      "required": ["kind","name"]
+    },
+    "standing": {
+      "type": "object",
+      "properties": {
+        "from": {"$ref":"#/$defs/text"},
+        "to": {"$ref":"#/$defs/text"},
+        "relation": {"enum":["friendly","neutral","hostile"]},
+        "locked": {"type":"boolean"},
+        "source": {"$ref":"#/$defs/text"}
+      },
+      "required": ["from","to","relation"]
+    },
+    "hierarchy": {
+      "type": "object",
+      "properties": {
+        "world_id": {"$ref":"#/$defs/zoneText"},
+        "file": {"$ref":"#/$defs/text"},
+        "level": {"enum":["territory","district","province"]}
+      },
+      "required": ["world_id","file"]
+    },
+    "zone": {
+      "type": "object",
+      "properties": {
+        "world_id": {"$ref":"#/$defs/zoneText"},
+        "zone_id": {"type":"integer","minimum":1,"maximum":65535},
+        "name": {"$ref":"#/$defs/zoneText"},
+        "sovereign_name": {"anyOf":[{"$ref":"#/$defs/text"},{"type":"null"}]},
+        "security_tier": {"enum":["city","high_sec","low_sec","warzone","null_sec"]},
+        "tax_bps": {"type":"integer","minimum":0,"maximum":2000},
+        "land_policy": {"type":"object"},
+        "rects": {
+          "description": "每项为闭区间 [min_x, min_z, max_x, max_z]，单位米。两端分别按 floor_div(米, 32) 映射到有符号 32 位的 32 m 网格坐标，负数向下取整。",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {"type":"integer","minimum":-68719476736,"maximum":68719476735},
+            "minItems": 4,
+            "maxItems": 4
+          }
+        },
+        "units": {
+          "description": "直接给出 32 m 网格坐标 [x, z]。",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+            "minItems": 2,
+            "maxItems": 2
+          }
+        }
+      },
+      "required": ["world_id","zone_id","name"]
+    },
+    "steward": {
+      "type": "object",
+      "properties": {
+        "key": {"$ref":"#/$defs/text"},
+        "name": {"$ref":"#/$defs/text"},
+        "org_name": {"anyOf":[{"$ref":"#/$defs/text"},{"type":"null"}]}
+      },
+      "required": ["key","name"]
+    },
+    "resident": {
+      "type": "object",
+      "properties": {
+        "name": {"$ref":"#/$defs/text"},
+        "scene_id": {"type":"integer","minimum":1},
+        "spawn": {"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+        "brain": {"$ref":"#/$defs/text"},
+        "params": {"type":"object"},
+        "org_name": {"anyOf":[{"$ref":"#/$defs/text"},{"type":"null"}]},
+        "order_names": {"type":"array","items":{"$ref":"#/$defs/text"}},
+        "initial_currency": {"type":"integer","minimum":0},
+        "genesis_supply": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "supply_id": {"$ref":"#/$defs/text"},
+                "units_per_material": {"anyOf":[{"type":"integer","minimum":1},{"type":"null"}]},
+                "materials": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "propertyNames": {"pattern":"^[1-9][0-9]*$"},
+                      "additionalProperties": {"type":"integer","minimum":1}
+                    },
+                    {"type":"null"}
+                  ]
+                }
+              },
+              "required": ["supply_id"],
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {"units_per_material":{"type":"integer","minimum":1}},
+                  "required": ["units_per_material"]
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "materials": {
+                      "type": "object",
+                      "propertyNames": {"pattern":"^[1-9][0-9]*$"},
+                      "additionalProperties": {"type":"integer","minimum":1}
+                    }
+                  },
+                  "required": ["materials"]
+                }
+              ]
+            },
+            {"type":"null"}
+          ]
+        },
+        "services": {
+          "description": "默认空数组。非空时须加载 MmoContracts.Services，否则返回 services_contract_unavailable。service_kind 由 parse_service_kind/1 解析，reach_m 缺省用 default_reach_m/0，范围由 valid_reach?/1 校验。以当前运行环境的 genesis preflight 为准。",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "service_kind": {},
+              "target_id": {"$ref":"#/$defs/serviceText"},
+              "label": {"$ref":"#/$defs/serviceText"},
+              "reach_m": {"type":"number"}
+            },
+            "required": ["service_kind","target_id","label"]
+          }
+        }
+      },
+      "required": ["name","scene_id","spawn"]
+    },
+    "party": {
+      "type": "object",
+      "properties": {
+        "slug": {"$ref":"#/$defs/text"},
+        "name": {"$ref":"#/$defs/text"},
+        "leader_name": {"$ref":"#/$defs/text"},
+        "member_names": {"type":"array","items":{"$ref":"#/$defs/text"}}
+      },
+      "required": ["slug","name","leader_name"]
+    },
+    "hub": {
+      "type": "object",
+      "properties": {
+        "hub_id": {"$ref":"#/$defs/text"},
+        "name": {"$ref":"#/$defs/text"},
+        "scene_id": {"type":"integer","minimum":1},
+        "org_name": {"anyOf":[{"$ref":"#/$defs/text"},{"type":"null"}]},
+        "org_id": {"anyOf":[{"type":"integer","minimum":1},{"type":"null"}]},
+        "position": {"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+        "radius_m": {"type":"number","exclusiveMinimum":0},
+        "broker_fee_bps": {"type":"integer","minimum":0,"maximum":10000},
+        "sales_tax_bps": {"type":"integer","minimum":0,"maximum":10000},
+        "org_fee_share_bps": {"type":"integer","minimum":0,"maximum":10000},
+        "unit_packs": {
+          "type": "object",
+          "propertyNames": {"pattern":"^[1-9][0-9]*$"},
+          "additionalProperties": {"type":"integer","minimum":1}
+        },
+        "seed_orders": {"type":"array","items":{"$ref":"#/$defs/order"}},
+        "seed_contracts": {"type":"array","items":{"$ref":"#/$defs/contract"}}
+      },
+      "required": ["hub_id","name","scene_id","position"]
+    },
+    "order": {
+      "type": "object",
+      "properties": {
+        "seed_key": {"$ref":"#/$defs/text"},
+        "side": {"enum":["buy","sell"]},
+        "asset_kind": {"const":1},
+        "asset_id": {"type":"integer","minimum":1},
+        "unit_pack": {"type":"integer","minimum":1},
+        "unit_price": {"type":"integer","minimum":1},
+        "target_qty": {"type":"integer","minimum":1},
+        "tier": {}
+      },
+      "required": ["seed_key","side","asset_id","unit_price","target_qty"]
+    },
+    "contract": {
+      "type": "object",
+      "properties": {
+        "seed_key": {"$ref":"#/$defs/text"},
+        "steward_key": {"$ref":"#/$defs/text"},
+        "title": {"type":"string"},
+        "offer_currency": {"type":"integer","minimum":0},
+        "ask_currency": {"type":"integer","minimum":0},
+        "ttl_hours": {"type":"integer","minimum":1,"maximum":168},
+        "ask_assets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {"const":1},
+              "id": {"type":"integer","minimum":1},
+              "amount": {"type":"integer","minimum":1}
+            },
+            "required": ["id","amount"]
+          }
+        }
+      },
+      "required": ["seed_key","steward_key"]
+    },
+    "features": {
+      "type": "object",
+      "properties": {
+        "parcels": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "key": {"$ref":"#/$defs/text"},
+              "path": {"$ref":"#/$defs/text"},
+              "delta_m": {"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3}
+            },
+            "required": ["key","path"]
+          }
+        },
+        "protection_regions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "holder": {"enum":["reserved","guild","order"]},
+              "org_name": {"anyOf":[{"$ref":"#/$defs/text"},{"type":"null"}]},
+              "min_xz": {"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2},
+              "max_xz": {"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}
+            },
+            "required": ["min_xz","max_xz"],
+            "if": {
+              "type": "object",
+              "properties": {"holder":{"enum":["guild","order"]}},
+              "required": ["holder"]
+            },
+            "then": {
+              "type": "object",
+              "properties": {"org_name":{"$ref":"#/$defs/text"}},
+              "required": ["org_name"]
+            }
+          }
+        },
+        "beacons": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "key": {"$ref":"#/$defs/text"},
+              "id": {"$ref":"#/$defs/text"},
+              "name": {"$ref":"#/$defs/text"},
+              "core": {"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},
+              "landing": {"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}
+            },
+            "required": ["key","name","core","landing"]
+          }
+        },
+        "service_anchors": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "key": {"$ref":"#/$defs/text"},
+              "id": {"$ref":"#/$defs/text"},
+              "scene_id": {"anyOf":[{"type":"integer","minimum":1},{"type":"null"}]},
+              "service_kind": {"enum":["market","adventurer_guild"]},
+              "target_id": {"$ref":"#/$defs/serviceText"},
+              "label": {"$ref":"#/$defs/serviceText"},
+              "reach_m": {"type":"number","exclusiveMinimum":0,"maximum":32},
+              "core": {"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3}
+            },
+            "required": ["key","service_kind","target_id","label","core"]
+          }
+        }
+      },
+      "required": []
+    }
+  }
+}

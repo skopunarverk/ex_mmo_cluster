@@ -11,7 +11,7 @@ defmodule VoxelRegion.CityPlan.Cli do
     按显式分区规则一次性为未绑定白模填充普通 `placements[]`（不覆盖既有手工选型）；
   - `compile <plan.json> [--flat-y <int>] [--flat-mat <int>] [--site-vxpl <path>] [--prefab-dir <dir>] [--out <summary.json>]` —
     在给定基面执行确定性编译并输出诊断/土方/耗时基线 JSON；
-  - `export-vxpl <plan.json> --out <city.vxpl> [--site-vxpl <path> | --flat-y <int>] [--prefab-dir <dir>]` —
+  - `export-vxpl <plan.json> --out <city.vxpl> [--site-vxpl <path> | --flat-y <int> --flat-mat <int>] [--prefab-dir <dir>]` —
     在隔离作者 World 落地编译产物并导出标准 `"VXPL"` 包，返回耗时与包体积基线；
   - `export-override <orig.json> <edited.json> --out <override.json>` —
     对比前后两版总规，经 `GeoAnchor` 反变换导出未量化 `CityLocalOverride` v1 回写补丁。
@@ -20,12 +20,15 @@ defmodule VoxelRegion.CityPlan.Cli do
   alias MmoContracts.CityPlan
   alias MmoContracts.CityPlan.LocalOverride
   alias VoxelRegion.CityPlan.{Author, BulkFill, Compiler}
-  alias VoxelRegion.{ParcelCodec, Prefab, World}
+  alias VoxelRegion.{ParcelCodec, Prefab}
+
+  @site_opts %{flat_y: 0, flat_mat: 11, site_vxpl: nil, prefab_dir: nil, out: nil}
 
   @doc "执行命令行参数，返回 `{:ok, summary_map}` 或 `{:error, reason}`。"
   @spec run([String.t()]) :: {:ok, map()} | {:error, term()}
-  def run(["validate", path]) do
-    with {:ok, json} <- File.read(path),
+  def run(["validate", path | rest]) do
+    with {:ok, _} <- parse_opts(rest, %{}),
+         {:ok, json} <- File.read(path),
          {:ok, plan} <- CityPlan.from_json(json) do
       {:ok,
        %{
@@ -47,9 +50,9 @@ defmodule VoxelRegion.CityPlan.Cli do
   end
 
   def run(["bulk-fill", path | rest]) do
-    opts = parse_opts(rest, %{prefab_dir: nil, rules: nil, out: nil, required: false})
-
-    with true <- is_binary(opts.prefab_dir) or {:error, :missing_prefab_dir},
+    with {:ok, opts} <-
+           parse_opts(rest, %{prefab_dir: nil, rules: nil, out: nil, required: false}),
+         true <- is_binary(opts.prefab_dir) or {:error, :missing_prefab_dir},
          true <- is_binary(opts.rules) or {:error, :missing_rules},
          {:ok, json} <- File.read(path),
          {:ok, plan} <- CityPlan.from_json(json),
@@ -68,12 +71,13 @@ defmodule VoxelRegion.CityPlan.Cli do
   end
 
   def run(["compile", path | rest]) do
-    opts = parse_opts(rest, %{flat_y: 0, flat_mat: 11, site_vxpl: nil, prefab_dir: nil, out: nil})
     t0 = System.monotonic_time(:millisecond)
 
-    with {:ok, json} <- File.read(path),
+    with {:ok, opts} <- parse_opts(rest, @site_opts),
+         {:ok, json} <- File.read(path),
          {:ok, plan} <- CityPlan.from_json(json),
-         {:ok, site} <- load_site(plan.bounds_macro_xyz, opts),
+         {:ok, parcel} <- load_site(plan.bounds_macro_xyz, opts),
+         site = Compiler.site_from_parcel(parcel),
          catalog = load_catalog(opts.prefab_dir),
          t_compile0 = System.monotonic_time(:millisecond),
          {:ok, compiled} <- Compiler.compile(plan, site, catalog) do
@@ -100,19 +104,18 @@ defmodule VoxelRegion.CityPlan.Cli do
   end
 
   def run(["export-vxpl", path | rest]) do
-    opts = parse_opts(rest, %{out: nil, world: World})
-
-    with true <- is_binary(opts.out) or {:error, :missing_out},
+    with {:ok, opts} <- parse_opts(rest, @site_opts),
+         true <- is_binary(opts.out) or {:error, :missing_out},
          {:ok, json} <- File.read(path),
-         {:ok, plan} <- CityPlan.from_json(json) do
-      Author.export_plan_to_vxpl_file(opts.world, plan, opts.out)
+         {:ok, plan} <- CityPlan.from_json(json),
+         {:ok, parcel} <- load_site(plan.bounds_macro_xyz, opts) do
+      Author.export_offline(plan, parcel, opts)
     end
   end
 
   def run(["export-override", orig_path, edited_path | rest]) do
-    opts = parse_opts(rest, %{out: nil})
-
-    with {:ok, orig_json} <- File.read(orig_path),
+    with {:ok, opts} <- parse_opts(rest, %{out: nil}),
+         {:ok, orig_json} <- File.read(orig_path),
          {:ok, orig_plan} <- CityPlan.from_json(orig_json),
          {:ok, edited_json} <- File.read(edited_path),
          {:ok, edited_plan} <- CityPlan.from_json(edited_json),
@@ -182,12 +185,8 @@ defmodule VoxelRegion.CityPlan.Cli do
     }
   end
 
-  defp load_site(_bounds, %{site_vxpl: path}) when is_binary(path) do
-    with {:ok, bytes} <- File.read(path),
-         {:ok, parcel} <- ParcelCodec.decode(bytes) do
-      {:ok, Compiler.site_from_parcel(parcel)}
-    end
-  end
+  defp load_site(_bounds, %{site_vxpl: path}) when is_binary(path),
+    do: ParcelCodec.read_file(path)
 
   defp load_site({{x0, y0, z0}, {x1, y1, z1}} = box, %{flat_y: fy, flat_mat: mat}) do
     cells =
@@ -195,34 +194,62 @@ defmodule VoxelRegion.CityPlan.Cli do
         {{x, y, z}, if(y <= fy, do: {mat, <<>>}, else: {0, <<>>})}
       end
 
-    {:ok, Compiler.site_from_parcel(%{seq: 0, box: box, cells: cells})}
+    {:ok, %{seq: 0, box: box, cells: cells}}
   end
 
   defp load_catalog(nil), do: %{}
   defp load_catalog(dir), do: Prefab.load(dir)
 
-  defp parse_opts([], acc), do: acc
+  # 各命令的默认值同时声明允许的选项。先检查显式传入的键，再补默认值。
+  defp parse_opts(args, defaults) do
+    allowed =
+      Map.new(defaults, fn {key, _} ->
+        {"--" <> String.replace(Atom.to_string(key), "_", "-"), key}
+      end)
 
-  defp parse_opts(["--flat-y", v | rest], acc),
-    do: parse_opts(rest, %{acc | flat_y: String.to_integer(v)})
+    with {:ok, given} <- collect_opts(args, allowed, %{}) do
+      if Map.has_key?(given, :site_vxpl) and
+           (Map.has_key?(given, :flat_y) or Map.has_key?(given, :flat_mat)) do
+        {:error, :conflicting_site_options}
+      else
+        {:ok, Map.merge(defaults, given)}
+      end
+    end
+  end
 
-  defp parse_opts(["--flat-mat", v | rest], acc),
-    do: parse_opts(rest, %{acc | flat_mat: String.to_integer(v)})
+  defp collect_opts([], _, given), do: {:ok, given}
 
-  defp parse_opts(["--site-vxpl", p | rest], acc),
-    do: parse_opts(rest, %{acc | site_vxpl: p})
+  defp collect_opts([flag | args], allowed, given) do
+    key = allowed[flag]
 
-  defp parse_opts(["--prefab-dir", p | rest], acc),
-    do: parse_opts(rest, %{acc | prefab_dir: p})
+    cond do
+      is_nil(key) ->
+        {:error, {:unknown_option, flag}}
 
-  defp parse_opts(["--out", p | rest], acc),
-    do: parse_opts(rest, %{acc | out: p})
+      Map.has_key?(given, key) ->
+        {:error, {:duplicate_option, flag}}
 
-  defp parse_opts(["--rules", p | rest], acc),
-    do: parse_opts(rest, %{acc | rules: p})
+      key == :required ->
+        collect_opts(args, allowed, Map.put(given, key, true))
 
-  defp parse_opts(["--required" | rest], acc),
-    do: parse_opts(rest, %{acc | required: true})
+      args == [] or hd(args) == "" or String.starts_with?(hd(args), "--") ->
+        {:error, {:missing_option_value, flag}}
 
-  defp parse_opts([_ | rest], acc), do: parse_opts(rest, acc)
+      true ->
+        [value | rest] = args
+
+        with {:ok, parsed} <- option_value(key, value, flag) do
+          collect_opts(rest, allowed, Map.put(given, key, parsed))
+        end
+    end
+  end
+
+  defp option_value(key, value, flag) when key in [:flat_y, :flat_mat] do
+    case Integer.parse(value) do
+      {n, ""} -> {:ok, n}
+      _ -> {:error, {:invalid_option_value, flag, value}}
+    end
+  end
+
+  defp option_value(_, value, _), do: {:ok, value}
 end

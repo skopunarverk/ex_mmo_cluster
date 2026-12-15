@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "voxim-author": {
+      "command": "python",
+      "args": ["D:/hemifuture/ex_mmo_cluster/tools/voxim_author_mcp/server.py"],
+      "env": {
+        "VOXIM_PREFAB_API_URL": "http://127.0.0.1:18090",
+        "VOXIM_SERVER_HTTP_URL": "http://127.0.0.1:4000",
+        "VOXIM_REPO_ROOT": "D:/hemifuture/ex_mmo_cluster"
+      }
+    }
+  }
+}

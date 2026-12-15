@@ -14,8 +14,115 @@ defmodule VoxelRegion.CityPlan.Author do
   """
 
   alias MmoContracts.CityPlan
+  alias VoxelRegion.AuthorCli.CatalogPaths
   alias VoxelRegion.CityPlan.Compiler
   alias VoxelRegion.{ParcelCodec, World}
+
+  defmodule EmptyStore do
+    @moduledoc """
+    离线作者 World 专用的全空气基底。与 GeneratedStore 的均匀区域共用同一编码器。
+    平地或完整 VXPL 通过 World 公共写入口铺到此基底上，场址缺失时拒绝导出。
+    """
+    alias MmoContracts.Voxel.Codec
+
+    @doc "读取隔离根和总规声明的内容版本。"
+    def open(opts), do: {:ok, {Keyword.fetch!(opts, :root), Keyword.fetch!(opts, :cv)}}
+    @doc "本次导出的目标内容版本。"
+    def content_version({_, cv}), do: cv
+    @doc "仅供本次导出的临时目录。"
+    def world_dir({root, _}), do: root
+    @doc "均匀基底无需预烘。"
+    def ensure(_, _, _), do: :ok
+    @doc "没有非均匀区域生成。"
+    def generated(_), do: 0
+    @doc "按完整区域坐标和层级生成空气基底。"
+    def read({_, cv}, level, region) do
+      bytes =
+        Codec.encode_payload(level, region, 0, cv, VoxelRegion.Native.uniform_body(level, 0))
+
+      with {:ok, header} <- Codec.decode_payload_header(bytes), do: {:ok, bytes, header}
+    end
+  end
+
+  @doc "在独立临时 World 中安装指定基面并导出，已运行的作者 World 直接用 export_plan_to_vxpl_file/3。"
+  def export_offline(%CityPlan{} = plan, parcel, opts) do
+    root =
+      Path.join(
+        System.tmp_dir!(),
+        "voxim-author-" <> Base.url_encode64(:crypto.strong_rand_bytes(12))
+      )
+
+    world_opts = [
+      root: root,
+      liquid_bounds: parcel.box,
+      source: EmptyStore,
+      cv: String.to_integer(plan.geo_anchor.voxim_content_version_hex, 16),
+      log: VoxelRegion.OverlayLog.Ephemeral,
+      property_catalog_path: CatalogPaths.properties(),
+      thermal_environment_path: CatalogPaths.thermal(),
+      prefab_catalog_path: opts.prefab_dir,
+      voxel_edit_guard_fn: nil,
+      on_voxels_committed_fn: nil,
+      gm_tools: true
+    ]
+
+    caller = self()
+    {owner, ref} = spawn_monitor(fn -> own_world(caller, world_opts) end)
+
+    receive do
+      {^owner, world} ->
+        try do
+          with :ok <- seed_site(world, parcel, opts.site_vxpl) do
+            export_file(world, plan, opts.out, parcel.box)
+          end
+        after
+          send(owner, :release)
+
+          receive do
+            {:DOWN, ^ref, :process, ^owner, :normal} -> :ok
+            {:DOWN, ^ref, :process, ^owner, reason} -> exit(reason)
+          end
+        end
+
+      {:DOWN, ^ref, :process, ^owner, reason} ->
+        {:error, {:author_world_start_failed, reason}}
+    end
+  end
+
+  # 资源由独立进程持有，调用者被取消时也按先停 World、再删目录的顺序回收。
+  defp own_world(caller, opts) do
+    ref = Process.monitor(caller)
+    root = Keyword.fetch!(opts, :root)
+    File.mkdir!(root)
+
+    try do
+      case GenServer.start(World, opts) do
+        {:ok, world} ->
+          send(caller, {self(), world})
+
+          receive do
+            :release -> :ok
+            {:DOWN, ^ref, :process, ^caller, _} -> :ok
+          end
+
+          if Process.alive?(world), do: GenServer.stop(world)
+
+        {:error, reason} ->
+          exit(reason)
+      end
+    after
+      File.rm_rf!(root)
+    end
+  end
+
+  defp seed_site(world, %{cells: cells}, nil) do
+    edits = for {coord, {mat, _}} <- cells, mat != 0, do: {coord, mat}
+    apply_compiled_edits(world, edits)
+  end
+
+  defp seed_site(world, parcel, path) when is_binary(path) do
+    with {:ok, _} <- World.parcel_install(world, "author-site", parcel, {0, 0, 0}), do: :ok
+  end
 
   @doc "将活世界有界场址完整复制到隔离作者 World，作为后续编译与执行的唯一共同基面。"
   @spec copy_live_site(GenServer.server(), GenServer.server(), CityPlan.box3i(), String.t()) ::
@@ -30,7 +137,11 @@ defmodule VoxelRegion.CityPlan.Author do
   @spec apply_to_author_world(GenServer.server(), CityPlan.t()) ::
           {:ok, %{compiled: Compiler.compiled(), after_seq: non_neg_integer()}} | {:error, term()}
   def apply_to_author_world(author_world, %CityPlan{} = plan) do
-    with {:ok, frozen_parcel} <- World.parcel_export(author_world, plan.bounds_macro_xyz),
+    apply_at_site(author_world, plan, plan.bounds_macro_xyz)
+  end
+
+  defp apply_at_site(author_world, plan, site_box) do
+    with {:ok, frozen_parcel} <- World.parcel_export(author_world, site_box),
          site = Compiler.site_from_parcel(frozen_parcel),
          {:ok, catalog} <- load_referenced_geometries(author_world, plan),
          {:ok, compiled} <- Compiler.compile(plan, site, catalog),
@@ -72,10 +183,14 @@ defmodule VoxelRegion.CityPlan.Author do
           {:ok, map()} | {:error, term()}
   def export_plan_to_vxpl_file(author_world, %CityPlan{} = plan, out_path)
       when is_binary(out_path) do
+    export_file(author_world, plan, out_path, plan.bounds_macro_xyz)
+  end
+
+  defp export_file(author_world, plan, out_path, site_box) do
     t0 = System.monotonic_time(:millisecond)
 
     with {:ok, %{compiled: compiled, after_seq: after_seq}} <-
-           apply_to_author_world(author_world, plan),
+           apply_at_site(author_world, plan, site_box),
          t_exp0 = System.monotonic_time(:millisecond),
          {:ok, vxpl_bytes} <- export_vxpl(author_world, plan.bounds_macro_xyz) do
       now = System.monotonic_time(:millisecond)
@@ -116,7 +231,8 @@ defmodule VoxelRegion.CityPlan.Author do
         ) :: {:ok, map()} | {:error, term()}
   def install_vxpl(target_world, key, vxpl_bytes, delta \\ {0, 0, 0}, opts \\ [])
       when is_binary(key) and is_binary(vxpl_bytes) do
-    install_opts = Keyword.take(opts, [:expected_base_fingerprint, :return_post_state, :source_tag])
+    install_opts =
+      Keyword.take(opts, [:expected_base_fingerprint, :return_post_state, :source_tag])
 
     with {:ok, parcel} <- ParcelCodec.decode(vxpl_bytes),
          {:ok, receipt} <- World.parcel_install(target_world, key, parcel, delta, install_opts),

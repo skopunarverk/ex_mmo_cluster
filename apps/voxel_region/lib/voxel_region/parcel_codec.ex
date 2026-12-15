@@ -394,7 +394,8 @@ defmodule VoxelRegion.ParcelCodec do
   defp decode_raw(_), do: {:error, :truncated_parcel_sections}
 
   defp decode_meta(bin) do
-    case :erlang.binary_to_term(bin, [:safe]) do
+    # 离线新 VM 尚未加载 World 的元数据键，复用冷启动回放的写入方加载与安全 ETF 解码。
+    case VoxelRegion.OverlayLog.term(bin) do
       map when is_map(map) -> {:ok, map}
       _ -> {:error, :invalid_parcel_metadata}
     end
