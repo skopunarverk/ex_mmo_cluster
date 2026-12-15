@@ -1,10 +1,10 @@
 defmodule SceneServer.Mob.FieldTest do
   use ExUnit.Case, async: true
-  alias SceneServer.Mob.Field
+  alias SceneServer.Mob.{Field, Species}
   @a {1, 1, 1}
   @b {2, 1, 1}
   @origin {0, 0, 0}
-  @attacks [:melee_attack, :charge, :pounce, :interrupt_cast, :ranged_cast]
+  @attacks Enum.uniq(for {_, s} <- Species.all(), key <- Map.keys(s.attacks), do: key)
 
   defp env,
     do: %{

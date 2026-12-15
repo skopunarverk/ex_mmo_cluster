@@ -157,6 +157,19 @@ defmodule SceneServer.Mob.Taxonomy do
         leash_grace_ms: 5_000,
         unreachable_timeout_ms: 4_500,
         attacks: %{
+          "thorn_stomp" => %{
+            pattern: :melee,
+            anim_key: "thorn_stomp",
+            heat_j: 0.0,
+            windup_ms: 550,
+            recovery_ms: 650,
+            cooldown_ms: 3500,
+            energy_j: 780.0,
+            impulse_ns: 95.0,
+            contact_kind: :blunt,
+            range_m: 2.8,
+            aim_max_deg: 180
+          },
           charge: %{
             pattern: @patterns.charge,
             anim_key: "charge",
@@ -296,8 +309,8 @@ defmodule SceneServer.Mob.Taxonomy do
         vision_half_angle_deg: 90.0,
         hearing_range_m: 12.0,
         melee_range_m: 1.8,
-        preferred_range_m: 1.6,
-        max_attack_range_m: 7.5,
+        preferred_range_m: 5.5,
+        max_attack_range_m: 8.5,
         leash_radius_m: 24.0,
         leash_grace_ms: 4500,
         unreachable_timeout_ms: 4000,
@@ -305,7 +318,7 @@ defmodule SceneServer.Mob.Taxonomy do
         attacks: %{
           "gel_bump" => %{
             pattern: :melee,
-            anim_key: "attack",
+            anim_key: "gel_bump",
             heat_j: 0.0,
             windup_ms: 450,
             recovery_ms: 600,
@@ -318,7 +331,7 @@ defmodule SceneServer.Mob.Taxonomy do
           },
           "spring_pounce" => %{
             pattern: :gap_closer,
-            anim_key: "attack",
+            anim_key: "spring_pounce",
             heat_j: 0.0,
             windup_ms: 700,
             recovery_ms: 900,
@@ -328,6 +341,19 @@ defmodule SceneServer.Mob.Taxonomy do
             contact_kind: :blunt,
             range_m: 7.5,
             aim_max_deg: 25
+          },
+          "aqua_spit" => %{
+            pattern: :ranged,
+            anim_key: "aqua_spit",
+            heat_j: 0.0,
+            windup_ms: 550,
+            recovery_ms: 500,
+            cooldown_ms: 2600,
+            energy_j: 320.0,
+            impulse_ns: 20.0,
+            contact_kind: :blunt,
+            range_m: 8.5,
+            aim_max_deg: 28
           }
         }
       },
@@ -350,7 +376,7 @@ defmodule SceneServer.Mob.Taxonomy do
         attacks: %{
           "claw_swipe" => %{
             pattern: :melee,
-            anim_key: "attack_breath",
+            anim_key: "claw_swipe",
             heat_j: 0.0,
             windup_ms: 400,
             recovery_ms: 550,
@@ -363,7 +389,7 @@ defmodule SceneServer.Mob.Taxonomy do
           },
           "wing_pounce" => %{
             pattern: :gap_closer,
-            anim_key: "attack_breath",
+            anim_key: "wing_pounce",
             heat_j: 0.0,
             windup_ms: 650,
             recovery_ms: 900,

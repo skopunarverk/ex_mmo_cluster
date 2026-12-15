@@ -94,9 +94,12 @@ defmodule SceneServer.Mob.TaxonomyTest do
       Map.new(Species.all(), fn {id, s} ->
         assert map_size(s.taxonomy) == 6
         assert s.traits == []
-        # 只剥离 §19 新字段，旧键及全部旧数值仍由原摘要校验。
+
+        # 只剥离 §19/§20 新增技能键与扩展字段，旧键及全部旧数值仍由原摘要校验。
         attacks =
-          Map.new(s.attacks, fn {name, spec} ->
+          s.attacks
+          |> Map.delete("thorn_stomp")
+          |> Map.new(fn {name, spec} ->
             {name, Map.drop(spec, [:anim_key, :pattern, :heat_j])}
           end)
 
@@ -134,17 +137,35 @@ defmodule SceneServer.Mob.TaxonomyTest do
     assert %{
              "gel_bump" => %{
                pattern: :melee,
-               anim_key: "attack",
+               anim_key: "gel_bump",
                energy_j: 260.0,
                contact_kind: :blunt
              },
              "spring_pounce" => %{
                pattern: :gap_closer,
-               anim_key: "attack",
+               anim_key: "spring_pounce",
                energy_j: 420.0,
                impulse_ns: 30.0
+             },
+             "aqua_spit" => %{
+               pattern: :ranged,
+               anim_key: "aqua_spit",
+               energy_j: 320.0,
+               range_m: 8.5
              }
            } = s.attacks
+
+    assert %{
+             "thorn_stomp" => %{
+               pattern: :melee,
+               anim_key: "thorn_stomp",
+               energy_j: 780.0,
+               impulse_ns: 95.0,
+               aim_max_deg: 180
+             },
+             charge: %{pattern: :gap_closer, anim_key: "charge"},
+             melee_attack: %{pattern: :melee, anim_key: "attack"}
+           } = catalog.boar.attacks
 
     assert %Species{
              name: "绯翼幼龙",
@@ -163,13 +184,13 @@ defmodule SceneServer.Mob.TaxonomyTest do
     assert %{
              "claw_swipe" => %{
                pattern: :melee,
-               anim_key: "attack_breath",
+               anim_key: "claw_swipe",
                energy_j: 620.0,
                contact_kind: :sharp
              },
              "wing_pounce" => %{
                pattern: :gap_closer,
-               anim_key: "attack_breath",
+               anim_key: "wing_pounce",
                energy_j: 850.0,
                impulse_ns: 120.0
              },
