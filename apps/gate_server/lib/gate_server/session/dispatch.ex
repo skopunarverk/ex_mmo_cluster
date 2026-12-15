@@ -12,6 +12,7 @@ defmodule GateServer.Session.Dispatch do
 
   require Logger
 
+  alias SceneServer.Movement.Player
   alias GateServer.Session.Sink
   alias GateServer.Voxel.ResultFrame
 
@@ -153,6 +154,41 @@ defmodule GateServer.Session.Dispatch do
     {:ok, state}
   end
 
+  def handle({:item_use_action, request}, %{status: :in_scene, cid: cid} = state) do
+    {gate, _} = state.sink.ref
+    world = Map.get(state, :world_mod, VoxelRegion.World)
+    ref = state.world_ref
+    identity = state.identity
+
+    result =
+      with {:ok, slots} <- MmoContracts.Items.decode_slots(request.slots_text),
+           {:ok, spec} <- world.inspect_consumable(ref, request.item_id, slots),
+           {:ok, token} <-
+             Player.reserve_consumable(state.player, identity, request.request_id, spec) do
+        use_reserved(state, world, request, slots, spec, token)
+      end
+
+    case result do
+      :ok ->
+        push_item_inventory(state, gate, identity, cid, request.request_id)
+        {:ok, state}
+
+      {:error, reason} ->
+        Logger.info(
+          "item_use_rejected cid=#{cid} item_id=#{request.item_id} request_id=#{request.request_id} reason=#{inspect(reason)}"
+        )
+
+        with :ok <-
+               Player.publish_active_effects(
+                 state.player,
+                 identity,
+                 request.request_id,
+                 format_gameplay_reason(reason)
+               ),
+             do: {:ok, state}
+    end
+  end
+
   def handle({kind, request}, %{status: :in_scene, cid: cid} = state)
       when kind in [:equipment_ready, :equipment_query, :equipment_action, :equipment_invalidated] do
     {gate, _} = state.sink.ref
@@ -190,7 +226,13 @@ defmodule GateServer.Session.Dispatch do
           do: push_item_inventory(state, gate, state.identity, cid, request.request_id)
 
         send_sheet(gate, state.identity, request.request_id, sheet, reason)
-        {:ok, state}
+
+        if kind == :equipment_ready do
+          with :ok <- Player.publish_active_effects(state.player, state.identity, 0, "ok"),
+               do: {:ok, state}
+        else
+          {:ok, state}
+        end
 
       {:error, error} ->
         Logger.warning("equipment_install_failed cid=#{cid} reason=#{inspect(error)}")
@@ -1421,6 +1463,25 @@ defmodule GateServer.Session.Dispatch do
   end
 
   defp resolve_actor_context(_), do: {:error, :player_unavailable}
+
+  # 扣件成功后的身体交付由持久化收据保障，超时与调用者退出均不长期占用资格。
+  defp use_reserved(s, world, request, slots, spec, token) do
+    with {:ok, receipt} <-
+           world.consume_item(
+             s.world_ref,
+             s.cid,
+             request.item_id,
+             slots,
+             {:reserved, spec, token}
+           ) do
+      Player.commit_consumable(s.player, token, receipt)
+    end
+  catch
+    :exit, {:timeout, _} -> {:error, :consume_timeout}
+    :exit, {:noproc, _} -> {:error, :world_unavailable}
+  after
+    Player.release_consumable_reservation(s.player, token)
+  end
 
   defp send_sheet(gate, identity, request_id, sheet, reason) do
     entries = Enum.map(sheet.slots, &struct(MmoContracts.Session.EquipmentSlotEntry, &1))

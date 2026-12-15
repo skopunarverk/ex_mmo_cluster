@@ -116,6 +116,19 @@ defmodule MmoContracts.Session.Codec do
 
   @vehicle_cell {:struct, Session.VehicleCell,
                  [x: :i16, y: :i16, z: :i16, material: :u16, role: :u8]}
+  @effects {:array, {:bounded_count, :u16, MmoContracts.Consumables.limit()},
+            {:struct, Session.ActiveEffectEntry,
+             [
+               effect_id: :utf8,
+               effect_name: :utf8,
+               remaining_s: :f64,
+               duration_s: :f64,
+               heal_rate_mult: :f64,
+               warmth_clo_bonus: :f64,
+               heat_resist_bonus_pct: :f64,
+               armor_bonus: :f64,
+               coherence_bonus: :f64
+             ]}}
   @equipment_slots {:array, :u16,
                     {:struct, Session.EquipmentSlotEntry,
                      [
@@ -709,6 +722,23 @@ defmodule MmoContracts.Session.Codec do
          move_speed_factor: :f64,
          coherence_bonus: :f64,
          energy_cap_bonus_j: :u64
+       ]},
+    54 =>
+      {Session.ItemUseAction,
+       [identity: :identity, request_id: :u64, item_id: :u16, slots_text: :utf8]},
+    55 =>
+      {Session.ActiveEffectsState,
+       [
+         identity: :identity,
+         request_id: :u64,
+         ok: :u8,
+         reason: :utf8,
+         effects: @effects,
+         total_heal_rate_mult: :f64,
+         total_warmth_clo_bonus: :f64,
+         total_heat_resist_bonus_pct: :f64,
+         total_armor_bonus: :f64,
+         total_coherence_bonus: :f64
        ]}
   }
 
@@ -770,9 +800,18 @@ defmodule MmoContracts.Session.Codec do
              Session.TradeAction,
              Session.TradeUpdate,
              Session.EquipmentAction,
-             Session.EquipmentState
+             Session.EquipmentState,
+             Session.ItemUseAction,
+             Session.ActiveEffectsState
            ] do
-    if mod in [Session.EquipmentAction, Session.EquipmentState], do: accept_m1(message)
+    if mod in [
+         Session.EquipmentAction,
+         Session.EquipmentState,
+         Session.ItemUseAction,
+         Session.ActiveEffectsState
+       ],
+       do: accept_m1(message)
+
     MmoContracts.Session.Wire.encode(1, @m1_messages, message)
   rescue
     _ in [MatchError, FunctionClauseError, ArgumentError] -> {:error, :invalid_m1_message}
@@ -1164,8 +1203,56 @@ defmodule MmoContracts.Session.Codec do
     :ok
   end
 
+  defp accept_m1(%Session.ItemUseAction{} = a) do
+    true = a.request_id in 0..0xFFFFFFFFFFFFFFFF
+
+    true =
+      a.item_id in 1..65535 and byte_size(a.slots_text) <= 128 and
+        MmoContracts.Consumables.valid_text?(a.slots_text)
+
+    :ok
+  end
+
+  defp accept_m1(%Session.ActiveEffectsState{} = s) do
+    true = s.request_id in 0..0xFFFFFFFFFFFFFFFF
+
+    true =
+      s.ok in 0..1 and byte_size(s.reason) in 1..128 and
+        MmoContracts.Consumables.valid_text?(s.reason) and
+        s.ok == 1 == (s.reason == "ok")
+
+    true = length(s.effects) <= MmoContracts.Consumables.limit()
+    MmoContracts.Session.Wire.ordered!(Enum.map(s.effects, & &1.effect_id))
+
+    Enum.each(s.effects, fn e ->
+      true =
+        MmoContracts.Consumables.valid_id?(e.effect_id) and
+          MmoContracts.Consumables.valid_name?(e.effect_name)
+
+      true =
+        nonnegative?(e.remaining_s) and nonnegative?(e.duration_s) and
+          e.remaining_s <= e.duration_s + 1.0e-6
+
+      effect_values!(
+        e.heal_rate_mult,
+        e.warmth_clo_bonus,
+        e.heat_resist_bonus_pct,
+        e.armor_bonus,
+        e.coherence_bonus
+      )
+    end)
+
+    effect_values!(
+      s.total_heal_rate_mult,
+      s.total_warmth_clo_bonus,
+      s.total_heat_resist_bonus_pct,
+      s.total_armor_bonus,
+      s.total_coherence_bonus
+    )
+  end
+
   defp accept_m1(%Session.EquipmentAction{} = a) do
-    true = String.valid?(a.slots_text)
+    true = MmoContracts.Consumables.valid_text?(a.slots_text)
 
     true =
       case a.action do
@@ -1180,7 +1267,8 @@ defmodule MmoContracts.Session.Codec do
 
   defp accept_m1(%Session.EquipmentState{} = s) do
     true =
-      s.ok in 0..1 and String.valid?(s.reason) and byte_size(s.reason) in 1..128 and
+      s.ok in 0..1 and MmoContracts.Consumables.valid_text?(s.reason) and
+        byte_size(s.reason) in 1..128 and
         s.ok == 1 == (s.reason == "ok")
 
     :ok = equipment_domain!(s)
@@ -1423,13 +1511,14 @@ defmodule MmoContracts.Session.Codec do
     true = length(s.slots) <= 8
 
     Enum.reduce(s.slots, 0, fn e, prev ->
-      true = e.slot in 1..8 and e.slot > prev and e.item_id in 1..65535 and e.category in 1..6
+      true = e.slot in 1..8 and e.slot > prev and e.item_id in 1..65535 and e.category in 1..7
 
       true =
         byte_size(e.slots_text) <= 128 and byte_size(e.name) in 1..64 and
           byte_size(e.holdable_id) <= 64
 
-      true = Enum.all?([e.name, e.slots_text, e.holdable_id], &String.valid?/1)
+      true =
+        Enum.all?([e.name, e.slots_text, e.holdable_id], &MmoContracts.Consumables.valid_text?/1)
 
       true =
         Enum.all?(
@@ -1440,6 +1529,12 @@ defmodule MmoContracts.Session.Codec do
       e.slot
     end)
 
+    :ok
+  end
+
+  defp effect_values!(heal, clo, heat, armor, coherence) do
+    true = Enum.all?([heal, clo, heat, armor, coherence], &nonnegative?/1)
+    true = heal >= 1 and heal <= 4 and clo <= 6 and heat <= 85 and armor <= 120 and coherence <= 4
     :ok
   end
 

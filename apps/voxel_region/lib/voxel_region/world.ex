@@ -521,6 +521,14 @@ defmodule VoxelRegion.World do
   def property_catalog_bytes(server \\ @name),
     do: VoxelRegion.World.PageLoad.call(server, :property_catalog_bytes)
 
+  @doc "只读解析成品消耗规格，供角色持有方预检。"
+  def inspect_consumable(server, item_id, slots),
+    do: VoxelRegion.World.PageLoad.call(server, {:inspect_consumable, item_id, slots})
+
+  @doc "原子消费一件物品并生成身体收据；提供预检规格时拒绝已换版的设计。"
+  def consume_item(server, cid, item_id, slots, expected \\ nil),
+    do: VoxelRegion.World.PageLoad.call(server, {:consume_item, cid, item_id, slots, expected})
+
   @doc "读取权威装备面板；在线 Gate 可随查询订阅库存失效。"
   def equipment_state(server, cid, gate \\ nil),
     do: VoxelRegion.World.PageLoad.call(server, {:equipment_state, cid, gate})
@@ -1502,7 +1510,7 @@ defmodule VoxelRegion.World do
 
         # 已有余额必须显式迁移，不能把旧整数静默解释成新量子。
         true = state.material_units_per_micro == Damage.material_units(state.properties)
-        Catalogs.validate_damage_catalog(state)
+        state = Catalogs.restore_damage_catalog(state)
 
         unless Catalogs.items_compatible?(state.item_balances, state.properties),
           do: raise(ArgumentError, "存档物品与属性目录不兼容")
@@ -1585,6 +1593,7 @@ defmodule VoxelRegion.World do
     :craft_item,
     :set_prefab_license,
     :grant_prefab_license,
+    :consume_item,
     :equipment_change,
     :settle_trade,
     :cancel_trade_receipt,
@@ -2412,6 +2421,12 @@ defmodule VoxelRegion.World do
 
   defp call({:enclave_truce?, from, to}, _, state),
     do: {:reply, Protection.enclave_truce?(state.protection, from, to), state}
+
+  defp call({:inspect_consumable, id, slots}, _, s),
+    do: {:reply, Items.inspect_consumable(s, id, slots), s}
+
+  defp call({:consume_item, cid, id, slots, expected}, _, s),
+    do: Items.consume_item(s, cid, id, slots, expected)
 
   defp call({:equipment_state, cid, gate}, _, state), do: Items.equipment_state(state, cid, gate)
   defp call({:equipment_change, cid, op}, _, state), do: Items.change(state, cid, op)

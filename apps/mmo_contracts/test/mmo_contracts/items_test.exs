@@ -5,7 +5,7 @@ defmodule MmoContracts.ItemsTest do
 
   test "物品目录与槽材料校验、派生威力与显示名" do
     catalog = compile(Items.default_raw_items())
-    assert length(catalog.list) == 13
+    assert length(catalog.list) == 17
     assert {:error, :invalid_item_slots} = Items.stack(catalog, 1, %{"head" => 12})
     assert {:ok, %{prospect_radius_m: 12}} = Items.design(catalog, 3)
     assert {:ok, sword, [{"blade", 24}]} = Items.stack(catalog, 4, [{"blade", 24}])
@@ -34,6 +34,9 @@ defmodule MmoContracts.ItemsTest do
   end
 
   @materials %{
+    21 => %{"tags" => []},
+    36 => %{"tags" => []},
+    37 => %{"tags" => []},
     11 => %{"tags" => ["material.rock"], "display_name" => "石"},
     12 => %{"tags" => ["material.rock"], "display_name" => "花岗岩"},
     19 => %{"tags" => ["material.wood"], "display_name" => "木"},

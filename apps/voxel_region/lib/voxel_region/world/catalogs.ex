@@ -173,11 +173,25 @@ defmodule VoxelRegion.World.Catalogs do
          old["electrical_conductivity"] == new["electrical_conductivity"])
   end
 
-  def validate_damage_catalog(state) do
-    if map_size(state.damage) > 0 do
-      true =
-        state.properties != nil and
-          Enum.all?(state.damage, fn {_, t} -> t.digest == state.properties.digest end)
-    end
+  @doc "从冻结原文升级为追加默认物品的有效目录时，只重绑定精确匹配该原文的存量属性行。"
+  def restore_rows(%{source_digest: old, digest: current}, rows) when old != current do
+    Map.new(rows, fn
+      {key, %{digest: ^old} = row} -> {key, %{row | digest: current}}
+      pair -> pair
+    end)
+  end
+
+  def restore_rows(_, rows), do: rows
+
+  @doc "完整日志恢复时仍拒绝其他目录的属性行。"
+  def restore_damage_catalog(state) do
+    rows = restore_rows(state.properties, state.damage)
+
+    true =
+      Enum.all?(rows, fn {_, t} ->
+        state.properties != nil and t.digest == state.properties.digest
+      end)
+
+    %{state | damage: rows}
   end
 end

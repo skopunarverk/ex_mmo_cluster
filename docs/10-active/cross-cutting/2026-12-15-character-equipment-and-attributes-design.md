@@ -93,3 +93,69 @@ mix compile --warnings-as-errors
 ### 联合审查验收结果
 
 2026-12-15 在 309154aa 隔离工作树执行，WSL 用 rsync 校验所有变更的 apps 文件与工作树字节相同。根编译 final-build.log 及复核 final-recheck.log 均退出 0，无编译警告。契约全量 351、World 155、Scene 67、Gate 12、移交回调 11，共 596 项通过，零失败。移交文件中另有 90 项不在所选标签范围，未计入通过数。测试预期的断连、失效和权限拒绝会输出运行时日志，移交替身未启动遥测 Repo。临时数据库已停止。本轮未启动真实 UE、QUIC 或多节点。未改 G0、发布 JSON 或冻结清单，未推送。
+
+## 第二阶段：消耗品与定时正面效果
+
+基线 c047bdaa。目标为物品 14–17 的服务端制作、扣件、生效、持续、到期与恢复。客户端呈现、离线推进、负面效果和新增定时进程不在范围内。
+
+|依据|适用范围与决定|
+|---|---|
+|[Epic Gameplay Effects](https://dev.epicgames.com/documentation/en-us/unreal-engine/gameplay-effects-for-the-gameplay-ability-system-in-unreal-engine) 的瞬时与持续效果、不可变设计和叠加策略|目录加载一次，运行期冻结规格。duration_s=0 仅瞬时。按 effect_id 互斥，最新覆盖并刷新，最多 16 个活跃组，满时拒绝新增。促愈取最大倍率。|
+|World.Production.consume 与 Body README H1 的进食收据、H2 复活和离线规则|World 独占库存，扣一件和待消费收据同笔落盘。Gate 同一连接串行预检，World 校验规格未换版，Player 用世界版本和事务号在 effect_receipts 去重，canonical 与直接交付共用一次效果应用。身体与回执同笔写 v4，旧版 1–3 仍可读，移交携带。|
+|Body.Repair、Thermo、World.Thermal 与现行装备契约|不新建生命或热量账。蛋白按 Atwater 口径入账，促愈乘在修复因子上，保暖最多 +6 clo，正向接触隔热最多 +50 个百分点且合计最多 85%，护甲最多 120 三等分，增益相干度最多 4 且角色最终封顶 1。|
+
+正交自查覆盖四项。库存和挂起收据由 World 同时维护。Player 唯一维护在线秒数与冷却，离线冻结，死亡清空，移交准备态不推进。Gate 只传递身份、意图和查询结果，目录切换显式拒绝旧预检。独立检查库存、回执、身体层储热和冷却，避免把下行成功误判为身体生效。
+
+最小测试矩阵包括纯契约刷新、边界、54/55 往返与手写字节；独立 World 有限供料制作、消耗、拒绝和日志重启；Player 真实修复、接触与冲击、过期和 v4 存档；Gate 真实 World 与 Scene、测试 Sink 校验 Ready、44/55 及冷却不扣件。WSL 证据在 ~/eq68/buff-*.log，未涉及真实客户端与网络传输。
+
+### 运行时与协议
+
+1. 目录只追加 14 草药促愈膏、15 暖身热汤、16 耐火涂膏、17 宁神清露。配方按发布物 d895178a 的石材 11、水 21、蒲公英 36、矢车菊 37 计量。持久化保存无耐久的规范堆叠键，消耗品不可装备。缺省目录仍按材料可用性启用，显式 items 请由作者加入设计行。生产环境的 VOXIM_PRODUCTION_MATERIALS 须包含实际配方供料。
+2. Gate 收到 54 后先按正式目录解析，再查当前身份、就绪、存活、移交、同组冷却及容量。World 在扣件时核对预检规格，目录发生不兼容变更返回 consumable_changed。成功回 44 和 55，冷却返回 55 的 cooldown，余额不变。重登和移交 Ready 推送 55，含空快照。Player.observe/1 可查询 active_buffs 和 consumable_cooldowns，日志 mmo_edit_completed 与 item_use_rejected 可查请求号。
+3. 不对库存日志与身体数据库做跨库原子性假设。既有 food_receipts 传送带 consumable 标签的冻结规格。Gate 快速交付先到时把未覆盖的序号写入 effect_receipts。canonical 到达后先检查分世界游标，再按临时收据判断是否需要应用，将游标、角色与临时键删除一并保存，沿用既有 ACK 退休。相反顺序下，游标已覆盖该序号，快速回执只读当前效果。若扣件后连接中断，重登时用未退休收据补交。
+4. 持续时间与冷却按现有 1 Hz 身体游戏步前进，当前步先使用有效加成，步末递减并移除到期组。纯瞬时品不占用持续效果槽，冷却独立。复活清空两张表并发布空状态。Body.Snapshot v4 同时保存这两张表，v1–v3 仍按原布局解码，初始化空表。身体离线期间不追赶墙钟。
+5. Hello 68 保持大端 9 字节信封，复用 Session.Wire 的 UTF-8、u16 有界列表与有限 f64 解码。54 空槽草药促愈膏请求正文 36 B，完整 45 B。55 单条 herbal_heal、名称草药促愈膏、剩余 179 s、总时长 180 s、倍率 2、其余增益 0、成功 ok，正文 165 B，完整 174 B。空效果成功快照正文 79 B，完整 88 B。线域单件效果允许表达比设计更宽的读数，实际汇总按纯契约上限。1–53 保持原布局，53 类别放宽至 7，G0 不变。
+
+### 第二阶段复跑
+
+在 WSL ~/eq68 使用 OTP 29、Elixir 1.20.5 和独占 PostgreSQL 14。buff-contract-red.log、buff-red.log 保留新增用例实现前的失败。共享协议跑契约全量，库存真值改动覆盖日志、经济和积压，身体改动覆盖全部 Body、移动受击、恢复和移交，Gate 走真实帧与串行 worker，测试传输使用 Sink。
+```bash
+export MIX_ENV=test
+mix compile --warnings-as-errors
+(cd apps/mmo_contracts; mix test --no-start) >buff-final-contract.log 2>&1
+(cd apps/voxel_region; mix test --no-start test/{world_consumables,world_equipment,world_items_and_licenses,area_tool_world,damage_world,body_contact_world,body_contact,access,closure_entries,catalog_holdables,inventory_catalog,catalog_body_axes,overlay_log_prefix,persist_backlog,world_economy}_test.exs) >buff-final-world.log 2>&1
+(cd apps/scene_server; mix test --no-start test/scene_server/trade_test.exs test/scene_server/body test/scene_server/movement/{consumable_physics,equipment_physics,frost_movement,fall_contact,tool_action,tool_action_impulse_receipt,p0_body_lifecycle,cast_action}_test.exs) >buff-final-scene.log 2>&1
+(cd apps/gate_server; mix test --no-start test/gate_server/session/{consumable_dispatch,equipment_dispatch,gameplay_loop_dispatch,quic_connection_bounds}_test.exs test/gate_server/trade_dispatch_test.exs) >buff-final-gate.log 2>&1
+(cd apps/gate_server; mix test --no-start --only m4a_transfer test/gate_server/quic_connection_test.exs) >buff-final-transfer.log 2>&1
+```
+
+验收记录（2026-12-15）。以 c047bdaa 为基线，复核本轮 26 份变更源码与测试文件在工作树和 Linux 副本逐字节一致。buff-compile.log、buff-recheck.log 均编译成功且无编译警告。契约全量 354、World 156、Scene 157、Gate 13、移交回调 11，共 691 项通过，0 失败。移交文件另 90 项不在所选标签中，未计入。真实数据库测试覆盖扣件后补交、快速回执先到、重登冻结和去重。临时 PostgreSQL 14 已停止。未跑真实 UE、QUIC 或多节点，不声明客户端联调完成。工作树待审，未提交或推送。
+
+### 第二阶段联合复审
+
+复核依据为 [Erlang 进程间信号顺序](https://www.erlang.org/doc/system/ref_man_processes.html)、现有 Player 的移交封口与食物 ACK、Repair.eat 的 Atwater 账及三个属性 HTTP 入口共用的 World.property_catalog_bytes。单一 Player 串行预留当前身份、生命代次、效果组与可用容量，Gate 同一使用者仅允许一笔在途，扣件失败、超时或派发进程退出释放预留。55 均由 Player 在当前邮箱顺序内发出。验证并发双发、满组补交、延迟 44、移交拒绝、营养下界、Unicode 非字符、有效目录摘要及多步热账。既有日志与冻结目录不得原地改写。
+
+#### 复审落地
+
+- 每个 Player 同时只接受一笔有监视器的消费预留，令牌包含角色、会话身份、生命代次、请求号与效果组。World 复核规格并将生命代次写入待交付收据，运行时引用不落盘。扣件失败或超时由 Gate 释放，调用进程退出由监视器释放。预留最长 6 秒，覆盖 World 既有 5 秒调用预算，移交封口等待收尾再进入原有摘离流程。旧生命的迟到收据仅退休，不跨复活给予效果。
+- 达到 16 组时不再抛异常，返回 too_many_effects；历史补交在首个不能接纳的序号处停下。World 保留未确认后缀，Player 的临时有序后缀随移交延续，空出位置即继续，游标仍只按实际接纳的序号确认。
+- 55 的唯一发送者是当前 Player。Gate 不缓存或重发快照，成功帧先于可能延迟的库存读取。拒绝也由 Player 读取现状发布。移交期间旧身份和已准备的目标身份都显式收到 transfer_in_progress，失去 owner 则记录可诊断错误，不伪造空效果。
+- 蛋白能量下界和身体能量入账共用 MmoContracts.Consumables.protein_atwater_j_per_g/0。效果名、原因和槽串拒绝 U+FFFE、U+FFFF。身体快照安全解码前显式加载消耗品模块，伤口 ETA 按现时效果报告。五步对照每步独立核对七层和组织块储热差。
+- Damage.load 对无 items 的历史目录只追加实际启用的默认行。三条 HTTP 路由与 World 共用有效字节及其 SHA-256。显式 items 逐字节保留；source_digest 只标识原文，旧存档与冷页只有精确匹配该原文的属性行才允许重绑定有效摘要，其他世界或目录不借此通过。没有修改冻结 JSON 或 G0 样本。
+
+#### 复审验证入口
+
+WSL ~/eq68。rev2-*.log 留存修复前的重叠使用、满组重登崩溃、Atwater 与字符串拒绝、HTTP 缺行反例。rev5.sh 使用独占 PostgreSQL 14，脚本结束关闭数据库。命令如下。
+
+```bash
+export MIX_ENV=test
+mix compile --warnings-as-errors
+(cd apps/mmo_contracts; mix test --no-start) >rev5-contract.log 2>&1
+(cd apps/voxel_region; mix test --no-start test/{parameter_publication,world_consumables,world_equipment,world_items_and_licenses,area_tool_world,damage_world,body_contact_world,body_contact,access,closure_entries,catalog_holdables,inventory_catalog,catalog_body_axes,overlay_log_prefix,persist_backlog,world_economy}_test.exs) >rev5-world.log 2>&1
+(cd apps/scene_server; mix test --no-start test/scene_server/trade_test.exs test/scene_server/body test/scene_server/movement/{consumable_physics,equipment_physics,frost_movement,fall_contact,tool_action,tool_action_impulse_receipt,p0_body_lifecycle,cast_action}_test.exs) >rev5-scene.log 2>&1
+(cd apps/gate_server; mix test --no-start test/gate_server/session/{consumable_dispatch,equipment_dispatch,gameplay_loop_dispatch,quic_connection_bounds}_test.exs test/gate_server/trade_dispatch_test.exs) >rev5-gate.log 2>&1
+(cd apps/gate_server; mix test --no-start --only m4a_transfer test/gate_server/quic_connection_test.exs) >rev5-transfer.log 2>&1
+(cd apps/auth_server; mix test --no-start test/auth_server_web/controllers/voxel_prefabs_controller_test.exs) >rev5-http.log 2>&1
+```
+
+复审实跑通过。rev5-build.log、rev5-recheck.log 对应的根编译退出 0 且无编译警告，35 份 apps 文件与工作树校验一致。契约全量 354、World 161、Scene 159、Gate 14、移交回调 11、HTTP 5，合计 704 项通过且无失败。移交文件中 90 个无关测试未选中，不计入结果。临时 PostgreSQL 已关闭，git diff --check 通过。未运行真实 UE、QUIC 或跨节点联调，当前变更未提交、未推送。

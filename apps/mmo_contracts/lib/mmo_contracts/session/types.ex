@@ -868,3 +868,42 @@ defmodule MmoContracts.Session.EquipmentState do
   ]
   defstruct @enforce_keys
 end
+
+defmodule MmoContracts.Session.ItemUseAction do
+  @moduledoc "Hello 68 使用一件成品的意图。"
+  @enforce_keys [:identity, :request_id, :item_id, :slots_text]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.ActiveEffectEntry do
+  @moduledoc "限时效果的剩余游戏秒与属性。"
+  @enforce_keys [
+    :effect_id,
+    :effect_name,
+    :remaining_s,
+    :duration_s,
+    :heal_rate_mult,
+    :warmth_clo_bonus,
+    :heat_resist_bonus_pct,
+    :armor_bonus,
+    :coherence_bonus
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.ActiveEffectsState do
+  @moduledoc "角色限时效果与合计，主动推送请求号为零。"
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :ok,
+    :reason,
+    :effects,
+    :total_heal_rate_mult,
+    :total_warmth_clo_bonus,
+    :total_heat_resist_bonus_pct,
+    :total_armor_bonus,
+    :total_coherence_bonus
+  ]
+  defstruct @enforce_keys
+end

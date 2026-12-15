@@ -929,7 +929,24 @@ defmodule VoxelRegion.World.Pages do
 
   # 装入单元（只装 `wanted` 里的页的单元，已驻留的粗层片段跳过）：经同一写入口、不判脏，补页索引与 `remembered`。
   defp install(state, wanted, all_units) do
-    units = for {unit, _} = pair <- all_units, adopt_unit?(state, wanted, unit), do: pair
+    units =
+      for {unit, value} <- all_units, adopt_unit?(state, wanted, unit) do
+        case unit do
+          {:chunk, :damage, _} ->
+            {unit, VoxelRegion.World.Catalogs.restore_rows(state.properties, value)}
+
+          {:page, :identity, _} ->
+            {unit,
+             %{
+               value
+               | damage: VoxelRegion.World.Catalogs.restore_rows(state.properties, value.damage)
+             }}
+
+          _ ->
+            {unit, value}
+        end
+      end
+
     dirty = Map.get(state, :page_dirty, MapSet.new())
     touched = Map.get(state, :owners_touched, MapSet.new())
     written = Map.get(state, :written, MapSet.new())

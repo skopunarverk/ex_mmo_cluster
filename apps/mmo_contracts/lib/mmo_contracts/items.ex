@@ -28,7 +28,8 @@ defmodule MmoContracts.Items do
           item_id: pos_integer(),
           code: String.t(),
           name_template: String.t(),
-          category: :tool | :weapon | :utility | :creative | :armor | :accessory,
+          category: :tool | :weapon | :utility | :creative | :armor | :accessory | :consumable,
+          consumable: map() | nil,
           equip_slot: atom(),
           armor_factor: float(),
           insulation_clo: float(),
@@ -250,10 +251,89 @@ defmodule MmoContracts.Items do
       "thermal_shield" => 0.0,
       "coherence_bonus" => 0.15,
       "energy_cap_bonus_j" => 5000
+    },
+    %{
+      "item_id" => 14,
+      "code" => "herbal_salve",
+      "display_name" => "草药促愈膏",
+      "category" => "consumable",
+      "slots" => [],
+      "fixed" => [%{"material_id" => 36, "units" => 1024}, %{"material_id" => 21, "units" => 256}],
+      "craft_s" => 1.0,
+      "base_power" => 0.0,
+      "prospect_radius_m" => 0,
+      "consumable" => %{
+        "effect_id" => "herbal_heal",
+        "effect_name" => "草药促愈膏",
+        "duration_s" => 180.0,
+        "cooldown_s" => 30.0,
+        "heal_rate_mult" => 2.0
+      }
+    },
+    %{
+      "item_id" => 15,
+      "code" => "warm_broth",
+      "display_name" => "暖身热汤",
+      "category" => "consumable",
+      "slots" => [],
+      "fixed" => [
+        %{"material_id" => 36, "units" => 4096},
+        %{"material_id" => 21, "units" => 1024}
+      ],
+      "craft_s" => 1.0,
+      "base_power" => 0.0,
+      "prospect_radius_m" => 0,
+      "consumable" => %{
+        "effect_id" => "warm_broth",
+        "effect_name" => "暖身热汤",
+        "duration_s" => 300.0,
+        "cooldown_s" => 15.0,
+        "protein_g" => 18.0,
+        "energy_j" => 1_200_000.0,
+        "warmth_clo_bonus" => 1.2
+      }
+    },
+    %{
+      "item_id" => 16,
+      "code" => "fireproof_balm",
+      "display_name" => "耐火涂膏",
+      "category" => "consumable",
+      "slots" => [],
+      "fixed" => [%{"material_id" => 11, "units" => 256}, %{"material_id" => 21, "units" => 128}],
+      "craft_s" => 1.0,
+      "base_power" => 0.0,
+      "prospect_radius_m" => 0,
+      "consumable" => %{
+        "effect_id" => "fireproof_balm",
+        "effect_name" => "耐火涂膏",
+        "duration_s" => 180.0,
+        "cooldown_s" => 30.0,
+        "heat_resist_bonus_pct" => 25.0,
+        "armor_bonus" => 15.0
+      }
+    },
+    %{
+      "item_id" => 17,
+      "code" => "clarity_tonic",
+      "display_name" => "宁神清露",
+      "category" => "consumable",
+      "slots" => [],
+      "fixed" => [%{"material_id" => 37, "units" => 512}, %{"material_id" => 21, "units" => 256}],
+      "craft_s" => 1.0,
+      "base_power" => 0.0,
+      "prospect_radius_m" => 0,
+      "consumable" => %{
+        "effect_id" => "clarity_tonic",
+        "effect_name" => "宁神清露",
+        "duration_s" => 240.0,
+        "cooldown_s" => 20.0,
+        "coherence_bonus" => 0.8,
+        "clear_daze" => true
+      }
     }
   ]
 
-  @doc "初始十三件物品的 JSON 行，仅供作者生成发布数据和测试使用。"
+  @doc "初始十七件物品的 JSON 行，仅供作者生成发布数据和测试使用。"
   def default_raw_items, do: default_catalog()
 
   @doc "发布目录缺少 items 键时采用的默认设计行。"
@@ -326,7 +406,7 @@ defmodule MmoContracts.Items do
     %{list: list, by_id: by_id, materials: summary, station_core_materials: cores}
   end
 
-  @kinds [:tool, :weapon, :utility, :creative, :armor, :accessory]
+  @kinds [:tool, :weapon, :utility, :creative, :armor, :accessory, :consumable]
   @categories Map.new(@kinds, &{Atom.to_string(&1), &1})
   @doc "物品类别冻结线编号。"
   def category_id(kind), do: Enum.find_index(@kinds, &(&1 == kind)) + 1
@@ -349,7 +429,7 @@ defmodule MmoContracts.Items do
     check!(id in 1..65535, :item_id)
     check!(text?(row["code"]), {id, :code})
     check!(text?(row["display_name"]), {id, :display_name})
-    default = if id in 1..4, do: "main_hand"
+    default = if id in 1..4 and row["category"] != "consumable", do: "main_hand"
     slot = Map.get(row, "equip_slot", default)
     equip = Enum.find(MmoContracts.Equipment.slots(), &(Atom.to_string(&1) == slot))
     check!(is_nil(slot) or not is_nil(equip), {id, :equip_slot})
@@ -357,6 +437,16 @@ defmodule MmoContracts.Items do
     check!(bonus in 0..0xFFFFFFFFFFFFFFFF, {id, :energy_cap_bonus_j})
     category = Map.get(@categories, row["category"])
     check!(category != nil, {id, :category})
+
+    spec =
+      if category == :consumable do
+        check!(is_nil(equip), {id, :equip_slot})
+        MmoContracts.Consumables.compile!(row["consumable"])
+      else
+        check!(is_nil(row["consumable"]), {id, :consumable})
+        nil
+      end
+
     hold = row["holdable_id"]
 
     check!(
@@ -391,6 +481,7 @@ defmodule MmoContracts.Items do
       code: row["code"],
       name_template: row["display_name"],
       category: category,
+      consumable: spec,
       equip_slot: equip,
       armor_factor: stat!(row, "armor_factor"),
       insulation_clo: stat!(row, "insulation_clo"),

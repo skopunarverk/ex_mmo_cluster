@@ -63,6 +63,8 @@ defmodule SceneServer.Movement.ToolActionTest do
         combat_scope: {{-5.0, -5.0, -5.0}, {5.0, 5.0, 5.0}}
       },
       body: Body.new(),
+      active_buffs: %{},
+      consumable_cooldowns: %{},
       equipment_mods: MmoContracts.Equipment.mods(MmoContracts.Equipment.empty_sheet()),
       body_store: {MmoTest.BodyStore, store: body_store},
       body_owned: true,

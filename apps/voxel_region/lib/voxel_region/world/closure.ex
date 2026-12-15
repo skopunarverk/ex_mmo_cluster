@@ -161,6 +161,8 @@ defmodule VoxelRegion.World.Closure do
       {:city_unit_receipts, 3},
       {:enclave_truce?, 3},
       {:item_balances, 2},
+      {:inspect_consumable, 3},
+      {:consume_item, 5},
       {:equipment_state, 3},
       {:equipment_change, 3},
       {:set_prefab_license, 5},

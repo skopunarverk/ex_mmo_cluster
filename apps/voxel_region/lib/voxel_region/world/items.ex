@@ -252,6 +252,81 @@ defmodule VoxelRegion.World.Items do
     end)
   end
 
+  @doc "只在物品目录接纳合法的消耗品堆叠。"
+  def inspect_consumable(%{properties: nil}, _, _), do: {:error, :property_catalog_unavailable}
+
+  def inspect_consumable(s, id, slots) do
+    with {:ok, d, _} <- Contract.stack(s.properties.items, id, slots) do
+      if d.category == :consumable, do: {:ok, d.consumable}, else: {:error, :not_consumable}
+    end
+  end
+
+  @doc "扣件与待交付效果走同一笔日志。断线后由既有身体消费游标补交并退休收据。"
+  def consume_item(s, cid, id, slots, expected \\ nil) do
+    stack = {id, slots}
+
+    {expected, token} =
+      case expected do
+        {:reserved, spec, %{cid: ^cid, effect_id: group} = token} when group == spec.effect_id ->
+          {spec, token}
+
+        other ->
+          {other, nil}
+      end
+
+    with {:ok, spec} <- inspect_consumable(s, id, slots),
+         true <- (expected == nil or expected == spec) || {:error, :consumable_changed},
+         count = Map.get(s.item_balances, {cid, stack}, 0),
+         true <- count > 0 || {:error, :insufficient_item} do
+      {paid, delta} = settle_item(s, cid, stack, -1)
+      seq = s.seq + 1
+      # 补交只认原生命，进程引用与监视器不落盘。
+      pending =
+        if token,
+          do: %{consumable: spec, life_generation: token.life_generation},
+          else: %{consumable: spec}
+
+      receipts = %{cid => %{seq => pending}}
+
+      next = %{
+        paid
+        | seq: seq,
+          food_receipts: Production.merge_food_receipts(s.food_receipts, receipts)
+      }
+
+      txn = %{
+        seq: seq,
+        entries: [],
+        coarse: [],
+        item_balances: delta.item_balances,
+        food_receipts: receipts
+      }
+
+      case Log.append_log(s, next, txn, {:character, cid}) do
+        :ok ->
+          next = Log.remember_entry(next, txn)
+          Observation.fanout(next, txn)
+          Observation.fanout_canonical(next, txn, [], [], s)
+
+          {:reply,
+           {:ok,
+            %{
+              seq: seq,
+              item_id: id,
+              slots: slots,
+              consumable: spec,
+              remaining_count: count - 1,
+              reservation: token
+            }}, next}
+
+        {:error, _} = error ->
+          {:reply, error, s}
+      end
+    else
+      {:error, _} = error -> {:reply, error, s}
+    end
+  end
+
   @doc "按 delta 增减角色物品堆叠数量，返回更新后的 state 与 `{item_balances: delta}`。"
   def settle_item(state, cid, stack, delta) do
     key = {cid, stack}

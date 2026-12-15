@@ -41,6 +41,8 @@ defmodule SceneServer.Movement.CastActionTest do
       authority_ref: self(),
       sink: Sink,
       body: Body.new(),
+      active_buffs: %{},
+      consumable_cooldowns: %{},
       equipment_mods: MmoContracts.Equipment.mods(MmoContracts.Equipment.empty_sheet()),
       tick: 40,
       movement_scales: [{0, 1.0, 1.0}],

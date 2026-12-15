@@ -1069,6 +1069,11 @@ defmodule M4aGateTransferTest do
     def start_link(owner), do: GenServer.start_link(__MODULE__, owner)
     def init(owner), do: {:ok, owner}
 
+    def handle_call({:publish_effects, identity, 0, "ok"}, _, owner) do
+      send(owner, {:mmo_reliable, identity, 1, MmoContracts.Consumables.state(identity, %{})})
+      {:reply, :ok, owner}
+    end
+
     def handle_call({:set_equipment_mods, identity, mods}, _, owner) do
       send(owner, {:mods_installed, identity, mods})
       {:reply, :ok, owner}
@@ -1626,6 +1631,10 @@ defmodule M4aGateTransferTest do
     state = ready(state, fresh)
     old = initial.identity
     assert_receive {:commit_transfer, ^old, ^fresh, 101}
+
+    assert_receive {:mmo_reliable, ^fresh, 1,
+                    %Session.ActiveEffectsState{request_id: 0, effects: []}}
+
     assert_receive {:mods_installed, ^fresh, %{move_speed_factor: 1.0}}
     assert_receive {:mmo_reliable, ^fresh, 1, %Session.EquipmentState{slots: []}}
     assert state.identity == fresh and state.player == initial.pending_transfer.player

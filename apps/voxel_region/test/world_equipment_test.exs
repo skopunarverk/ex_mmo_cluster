@@ -7,9 +7,12 @@ defmodule VoxelRegion.WorldEquipmentTest do
     # 发布目录缺少 items 键时走正式默认目录。
     data = catalog |> File.read!() |> Jason.decode!()
     File.write!(catalog, Jason.encode!(Map.put(data, "items", [])))
-    assert VoxelRegion.Damage.load(catalog).items.list == []
+    explicit = VoxelRegion.Damage.load(catalog)
+    assert explicit.items.list == []
+    assert explicit.raw_bytes == File.read!(catalog)
+    assert explicit.digest == :crypto.hash(:sha256, explicit.raw_bytes)
     File.write!(catalog, Jason.encode!(Map.delete(data, "items")))
-    assert length(VoxelRegion.Damage.load(catalog).items.list) == 13
+    assert length(VoxelRegion.Damage.load(catalog).items.list) == 17
     opts = world_opts(root, catalog, env)
     w = start_supervised!({World, opts})
     :ok = TestSupport.activate_simulation(w, {{-2, -2, -2}, {12, 12, 12}})

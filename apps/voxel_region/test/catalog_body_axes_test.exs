@@ -67,14 +67,14 @@ defmodule VoxelRegion.CatalogBodyAxesTest do
   test "the Qinglan world catalog upgrades to the current playable catalog" do
     old = Damage.load(Path.join(@playable, @qinglan <> ".json"))
     new = Damage.load(Path.join(@playable, @current <> ".json"))
-    assert Base.encode16(new.digest, case: :lower) == @current
+    assert Base.encode16(new.source_digest, case: :lower) == @current
     assert ParameterEvolution.compatible?(old, new)
   end
 
   test "pre-momentum catalog upgrades cleanly to physical body_impact catalog" do
     old = Damage.load(Path.join(@playable, @before_momentum <> ".json"))
     new = Damage.load(Path.join(@playable, @momentum_s1 <> ".json"))
-    assert Base.encode16(new.digest, case: :lower) == @momentum_s1
+    assert Base.encode16(new.source_digest, case: :lower) == @momentum_s1
     assert ParameterEvolution.compatible?(old, new)
 
     for {tool_id, expected_impulse} <- [{1, 0.0}, {22, 150.0}, {23, 300.0}] do

@@ -69,7 +69,7 @@ defmodule VoxelRegion.ItemCase do
       property_catalog_path: catalog,
       thermal_environment_path: env,
       prefab_catalog_path: Path.join(root, "author"),
-      production_materials: [11, 12, 15, 16, 19, 21, 24, 40, 41],
+      production_materials: [11, 12, 15, 16, 19, 21, 24, 36, 37, 40, 41],
       liquid_bounds: {{0, 0, 0}, {16, 16, 16}}
     ]
   end

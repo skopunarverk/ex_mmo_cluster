@@ -371,6 +371,15 @@ defmodule GateServer.Session.QuicConnection do
     {:noreply, send_message(state, purpose, message)}
   end
 
+  # 目标已发 Transfer、尚未 Ready 的窗口仅允许该身份的 54 拒绝回执通过。
+  def handle_info(
+        {:mmo_reliable, id, 1,
+         %Session.ActiveEffectsState{identity: id, ok: 0, reason: "transfer_in_progress"} =
+           message},
+        %{pending_transfer: %{identity: id}, closing: false} = state
+      ),
+      do: {:noreply, send_message(state, 1, message)}
+
   # 编辑回执属于接纳它的连接；正常 Scene 移交不改变此引用，重连则创建新引用。
   # World 是施法成功状态和身体状态的唯一发送者；在此按邮箱顺序编码，0x83 与成功 0x68 不再绕行 Dispatch。
   def handle_info(
@@ -835,7 +844,17 @@ defmodule GateServer.Session.QuicConnection do
     receive do
       {{kind, request} = message, ctx, queued_at} ->
         started = System.monotonic_time(:microsecond)
-        {:ok, _} = GateServer.Session.Dispatch.handle(message, ctx)
+
+        case GateServer.Session.Dispatch.handle(message, ctx) do
+          {:ok, _} ->
+            :ok
+
+          {:error, reason} ->
+            Logger.warning(
+              "mmo_edit_dispatch_failed kind=#{kind} request_id=#{request.request_id} reason=#{inspect(reason)}"
+            )
+        end
+
         elapsed = System.monotonic_time(:microsecond) - started
 
         Logger.info(
@@ -860,6 +879,18 @@ defmodule GateServer.Session.QuicConnection do
     }
 
     GateServer.Session.Dispatch.handle({:equipment_ready, %{request_id: 0}}, ctx)
+  end
+
+  defp reject_transferring_use(state, player, request) do
+    case SceneServer.Movement.Player.publish_active_effects(
+           player,
+           request.identity,
+           request.request_id,
+           "transfer_in_progress"
+         ) do
+      :ok -> state
+      {:error, reason} -> close(state, :scene_unavailable, "effects_unavailable_#{reason}")
+    end
   end
 
   defp gameplay_rejection(%{identity: id}, %{identity: other}) when id != other,
@@ -1057,17 +1088,33 @@ defmodule GateServer.Session.QuicConnection do
   end
 
   # Hello 67：物品查询、物品制作/锻造、探矿锤探矿、蓝图授权与法术抄本交易共用串行动作 worker。
+  defp control(
+         %{pending_transfer: %{identity: id, player: target}} = state,
+         %Session.ItemUseAction{identity: id} = request
+       ),
+       do: reject_transferring_use(state, target, request)
+
   defp control(%{identity: identity} = state, %type{} = request)
-       when identity != nil and type in [Session.EquipmentQuery, Session.EquipmentAction] do
+       when identity != nil and
+              type in [Session.EquipmentQuery, Session.EquipmentAction, Session.ItemUseAction] do
     case gameplay_rejection(state, request) do
       "invalid_session" ->
         %{state | stale_identity: state.stale_identity + 1}
+
+      "transfer_in_progress" when type == Session.ItemUseAction ->
+        reject_transferring_use(state, state.player, request)
 
       "transfer_in_progress" ->
         state
 
       nil ->
-        kind = if type == Session.EquipmentQuery, do: :equipment_query, else: :equipment_action
+        kind =
+          case type do
+            Session.EquipmentQuery -> :equipment_query
+            Session.EquipmentAction -> :equipment_action
+            Session.ItemUseAction -> :item_use_action
+          end
+
         enqueue_edit(state, {kind, request})
     end
   end

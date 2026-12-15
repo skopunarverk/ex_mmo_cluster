@@ -22,7 +22,7 @@ defmodule MmoContracts.EquipmentTest do
         MapSet.new(["sword"])
       )
 
-    assert length(cat.list) == 13
+    assert length(cat.list) == 17
 
     for design <- cat.list, spec <- design.slots, id <- spec.allowed_materials do
       assert MmoContracts.VoxelMaterialCatalog.valid_id?(id)

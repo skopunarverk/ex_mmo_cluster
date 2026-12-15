@@ -130,6 +130,73 @@ defmodule SceneServer.Movement.P0BodyLifecycleTest do
     end
   end
 
+  test "扣件后断线补交与快速回执重放都只吸收一次，存档冻结未到期增益", ctx do
+    spec =
+      MmoContracts.Items.default_catalog()
+      |> Enum.at(14)
+      |> Map.fetch!("consumable")
+      |> MmoContracts.Consumables.compile!()
+
+    snapshot = Map.put(ctx.snapshot, :food_receipts, %{ctx.cid => %{9 => %{consumable: spec}}})
+    {first, id} = open(ctx, 1, snapshot)
+    saved = Player.body_snapshot(first)
+    assert saved.active_buffs["warm_broth"].remaining_s == 300.0
+    assert saved.body.fat_reserve_j == Body.new().fat_reserve_j + 1_200_000
+    assert {:ok, _} = Player.apply_consumable(first, id, 9, spec)
+    assert Player.body_snapshot(first) == saved
+    assert :ok = Player.stop(first)
+    {second, id} = open(ctx, 2, snapshot)
+    assert Player.body_snapshot(second) == saved
+    assert {:error, :cooldown} = Player.can_use_consumable(second, id, "warm_broth")
+    instant = %{spec | duration_s: 0.0, effect_id: "instant", cooldown_s: 0.0}
+    assert {:ok, _} = Player.apply_consumable(second, id, 10, instant)
+    after_use = Player.body_snapshot(second)
+    assert after_use.body.fat_reserve_j == saved.body.fat_reserve_j + 1_200_000
+    assert :ok = Player.stop(second)
+    delta = Map.put(ctx.snapshot, :food_receipts, %{ctx.cid => %{10 => %{consumable: instant}}})
+    {third, _} = open(ctx, 3, delta)
+    assert Player.body_snapshot(third).body == after_use.body
+    assert Player.body_snapshot(third).food_cursors == %{731 => 10}
+    assert Player.body_snapshot(third).effect_receipts == %{}
+    assert :ok = Player.stop(third)
+  end
+
+  test "满 16 组补交显式拒绝、保留游标，重登不崩溃", ctx do
+    spec =
+      MmoContracts.Items.default_catalog()
+      |> Enum.at(13)
+      |> Map.fetch!("consumable")
+      |> MmoContracts.Consumables.compile!()
+
+    rows =
+      Map.new(1..17, fn seq ->
+        {seq,
+         %{
+           consumable: %{
+             spec
+             | effect_id: "e#{seq}",
+               duration_s: if(seq == 1, do: 1.0, else: 60.0)
+           }
+         }}
+      end)
+
+    snapshot = Map.put(ctx.snapshot, :food_receipts, %{ctx.cid => rows})
+    {player, id} = open(ctx, 1, snapshot)
+    assert Player.body_snapshot(player).food_cursors == %{731 => 16}
+
+    assert_receive {:mmo_reliable, ^id, 1,
+                    %Session.ActiveEffectsState{ok: 0, reason: "too_many_effects"}}
+
+    send(player, :body_tick)
+    saved = Player.body_snapshot(player)
+    assert saved.food_cursors == %{731 => 17}
+    assert saved.active_buffs["e17"] != nil
+    :ok = Player.stop(player)
+    {again, _} = open(ctx, 2, snapshot)
+    assert Player.body_snapshot(again) == saved
+    :ok = Player.stop(again)
+  end
+
   test "伤后重登保留身体和已扣食物，重复快照不重吃，停机时间不推进身体", ctx do
     {player, old} = open(ctx, 1)
     receipt = wound(player, old)

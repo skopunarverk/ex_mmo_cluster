@@ -180,6 +180,8 @@ defmodule VoxelRegion.Access do
     material_balances: :read,
     enclave_truce?: :read,
     item_balances: :read,
+    inspect_consumable: :read,
+    consume_item: :character_intent,
     equipment_state: :read,
     equipment_change: :character_intent,
     prefab_license_status: :read,

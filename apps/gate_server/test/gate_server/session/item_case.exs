@@ -44,7 +44,20 @@ defmodule GateServer.Session.ItemCase do
     # 交易只隔离热锻台前置，仍由正式制作扣料入库；热锻由 World 集成用例验证。
     items =
       for row <- MmoContracts.Items.default_raw_items() do
-        if context[:trade] && row["item_id"] == 4, do: Map.put(row, "station", nil), else: row
+        cond do
+          context[:trade] && row["item_id"] == 4 ->
+            Map.put(row, "station", nil)
+
+          context[:short_broth] && row["item_id"] == 15 ->
+            update_in(
+              row,
+              ["consumable"],
+              &Map.merge(&1, %{"duration_s" => 1.0, "cooldown_s" => 1.0})
+            )
+
+          true ->
+            row
+        end
       end
 
     File.write!(catalog, Jason.encode!(Map.put(data, "items", items)))
@@ -65,7 +78,7 @@ defmodule GateServer.Session.ItemCase do
            property_catalog_path: catalog,
            thermal_environment_path: env,
            prefab_catalog_path: Path.join(root, "prefabs"),
-           production_materials: [11, 15, 16, 19, 24]
+           production_materials: [11, 15, 16, 19, 21, 24, 36, 37]
          ]}
       )
 
