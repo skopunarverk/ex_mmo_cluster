@@ -90,7 +90,7 @@
   - 字段顺序：`npc_mine call= cell= eye= face= aim= distance= tried= result= cause=`。上一稿 V-1 的正则（`npc_gather_test.exs:308-310`）要按新字段改，断言内容不变（`face=center`、命中坑沿 y 63）。
 - **探测次数与日志量**：每格最多多 3 次探测（格心 1 次 + 朝向眼点的面最多 3 面），只发生在格心没打到的格上；日志行数不变。被挡的格（如 V-1 的 64 次）探测次数最多变成原来的 4 倍，V-1 用例的耗时会相应增加（它有 `@tag timeout: 300_000`）。实跑里只有被挡的格才多探测，不预先优化。
 
-### 依据（AGENTS §2.2 第 8 条）
+### 依据（AGENTS.md §2.2「证据优先决策」）
 
 - **Baritone**（成熟的开源 Minecraft 自动化，权威源码）`src/api/java/baritone/api/utils/RotationUtils.java`（master 分支，2026-11-30 只读核实）：
   - `reachable(ctx, pos, blockReachDistance, wouldSneak)`：先 `reachableCenter`（瞄 `VecUtils.calculateBlockCenter`），不行再按 `BLOCK_SIDE_MULTIPLIERS` 的数组顺序逐个 `reachableOffset`，都不行返回 `Optional.empty()`。
@@ -132,7 +132,7 @@ flowchart TD
 3. 去掉朝向筛选（六面都试）→ W-3 红（`tried` 里出现 −y 等）。
 4. `foreign` 也回退 → `npc_gather_test.exs:154`（作者 prefab 宏格永久跳过）应变红；如果它没红，说明这一条没被覆盖，实施会话报统筹再定，不另造夹具。
 
-最小充分（AGENTS §3 第 14 条）：改动只在 `mine/3` 一处，W-2、W-3 直接证伪它；W-1 证实前提；W-4、W-5 只覆盖经 `mine/3` / `aim/2` 的现有用例。build / builder / Body 补方向这条路径不经改动点，不扩测。
+最小充分（AGENTS.md §3.1「测试设计与验收」）：改动只在 `mine/3` 一处，W-2、W-3 直接证伪它；W-1 证实前提；W-4、W-5 只覆盖经 `mine/3` / `aim/2` 的现有用例。build / builder / Body 补方向这条路径不经改动点，不扩测。
 
 ## 六、实施次序
 

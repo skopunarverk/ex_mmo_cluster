@@ -280,7 +280,7 @@ flowchart LR
   遗留：T-A5 仍未做；X-1 定 k / C；选择快照无饥饿信号；`inventory_ms` 与 5 秒时限待实跑数据再定；当前目录只有 3 种可食植物，进食截断要等
   目录加可食材料才有实测意义。
 - 2026-11-19：**批 1 收回外围兜底**（实施子会话；未提交）。按用户 2026-11-19 方向（原话：“记得专注happy path，其他外围兜底保护措施可以随着实验根据设计慢慢加”，
-  与 AGENTS §2.2.7 一致）收回上一条评审修正里的兜底，留待实验暴露失败再按设计加：① `Offers` 读库存不再捕获超时 / 退出 / World 不在、
+  与 AGENTS.md §2.2「极简哲学·禁止过度防御与过度兜底」 一致）收回上一条评审修正里的兜底，留待实验暴露失败再按设计加：① `Offers` 读库存不再捕获超时 / 退出 / World 不在、
   不再转成 `{:inventory_unavailable, 原因}`，去掉 `@inventory_timeout_ms`；`World.production_options/3` 的 `timeout` 参数只为这层兜底而加、
   没有别的调用方，一并去掉，改为 `production_options/2`，用 `PageLoad.call/3` 的缺省时限（同 `material_catalog/1` 等只读入口）。
   路由沿用批 0：说话一路失败照旧 `{:dialogue_unavailable, 原因}`；库存一路不另设失败形状，路由或 World 调用失败照常退出，由发问 worker

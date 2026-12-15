@@ -29,7 +29,7 @@
 | **T3：垂直海拔递减模型** | **U.S. Standard Atmosphere (1976) / Sekai SSOT 标准递减率 `\Gamma = 0.0065\text{ °C/m}` + Liston & Elder (2006) MicroMet 公共参考面去趋势 + 可选高程降水/风速修正** | 先将各水平气候格气温折算至公共参考海拔 `h_ref` 做水平插值，再按游戏局部高程差 `\Delta z_{\text{local}} = (y - y_{\text{ref}}) s_v` 施加递减，**严格消除与 Sekai 宏观地形冷却的重复计数**；局部气温直接驱动 `snow_share` 与 `evaluate_season_appearance`（自动涌现山地雨→雨夹雪→雪线与高山霜冻/早冬分带）。 |
 | **T4：Sekai 多格导出格式** | **保留 `schema_version = 2` 单站点导出零破坏；新增纯函数导出 `schema_version = 3` 附带规则网格 `spatial_grid`（游戏切平面 `N_x \times N_z` 节点）** | 备选：导出不规则 Voronoi 多边形子图，服务端建空间索引。<br>**取舍**：在 Sekai 导出侧直接用现有 `gnomonic_inverse` + 球面高斯核将 Voronoi 气候重采样到规则 `N_x \times N_z` 游戏切平面网格，运行时查表退化为 **$O(1)$ 四角双线性插值**，天然 $C^0$ 连续、严格保凸不超界；风场按正交矢量 `(u_x, u_z)` 插值防 0°/360° 跳变。 |
 | **T5：空间逐日气候算子（Rymes–Myers 线性基）** | **离线/启动预计算 12 组 Rymes–Myers 单位基向量 `B_{0..11}[365]`，运行时对双线性插值出的 12 月均值做 12 次乘加** | Rymes–Myers (2001) 是纯线性算子，`\text{RM}(\sum w_k M^{(k)}) \equiv \sum w_k \text{RM}(M^{(k)})` 精确至 `< 10^{-11}`。`weather_climate.json` 仅存每格 12 月值（9×9 网格仅 ~40 KB），无需为每个格存 365 日数组，启动耗时 `< 2 ms`，且与单站点逐位等价。 |
-| **T6：与 `VoxelRegion.Climate` 热模拟的边界** | **本期不联动体素热模拟，保持严格正交；写明 P3 离散绝热分带接缝** | `VoxelRegion.Climate` 契约 3 硬要求相邻静止格不得存在连续温差（否则两个无限大气热库间永久导热、热模拟永不落定），且变更需触发 World $O(N)$ `ambient_reference/5` 重标。本期无体素热模拟玩法调用方，按 `AGENTS.md §2.2 #1/#7` 不提前耦合；身体热环境亦维持与体素热账同源。 |
+| **T6：与 `VoxelRegion.Climate` 热模拟的边界** | **本期不联动体素热模拟，保持严格正交；写明 P3 离散绝热分带接缝** | `VoxelRegion.Climate` 契约 3 硬要求相邻静止格不得存在连续温差（否则两个无限大气热库间永久导热、热模拟永不落定），且变更需触发 World $O(N)$ `ambient_reference/5` 重标。本期无体素热模拟玩法调用方，按 `AGENTS.md §2.2「极简哲学」` 不提前耦合；身体热环境亦维持与体素热账同源。 |
 
 ---
 
@@ -213,7 +213,7 @@ sequenceDiagram
 - **单进程 / 零热点**：`VoxelRegion.Weather` 仍只管全局宏观时间轴（每 15 s 广播一次 ~400 B）；空间求值分散在各 `Player` 进程（各自每移动阈值最多 1 Hz）与 NPC 无锁直读 Master ETS（`VoxelRegion.Weather.sample_at/3`）。
 - **防跳变链式过渡**：玩家移动触发推帧时，`from` 取 `Weather.interpolate(last_sent_frame, now_us)`，`to` 取新位置在 `now_us + 2s` 的权威求值；瞬移（`Voxel.Relocate`，位移 `>= 256 m`）立即在 1 s 内收敛至目标地气候（恰在 `TravelLoading` 加载盖卡内完成）。
 - **跨 Scene 移交（M4a）**：目标 Scene 已在本地 ETS 持有同一 `spatial_config`，`Player.activate/2` 立即以激活位置求值下发 `WorldClock` + `WeatherFrame`。
-- **可观测面（`AGENTS.md §3.2`）**：
+- **可观测面（`AGENTS.md §3「先定义可观测面」`）**：
   - `VoxelRegion.Weather.status/1` 新增 `spatial: %{enabled, world_reference_y_m, vertical_scale, lapse_rate_c_per_m, grid_dims, bounds_m}`；
   - `Player` 在空间天气帧触发时记录结构化 debug 日志（位置、高程差、局部气温/雪占比/四季权重），并在 `Scene.observe` / 探针可直接读取；
   - `NpcServer.Runtime` 观察里的 `weather` 自动随 NPC 实时 3D 位置 `(x, y, z)` 反映海拔与气候带差异。
@@ -232,7 +232,7 @@ sequenceDiagram
 
 - **本期边界：严格解耦，不联动 `VoxelRegion.Climate`**。
   - 原因 1（契约 3 绝热分区）：本期的垂直海拔与水平气候场为**连续场**，直接输入 `VoxelRegion.Climate.air_k/2` 会使相邻 1 m 高差的未记录体素格构成两个不同温度的无限大气热库，导致热传导永不落定。
-  - 原因 2（成本与需求纪律）：体素热模拟变更环境温度需要 `World` 执行 $O(N)$ `ParameterEvolution.ambient_reference/5` 重标与 `rebuild_thermal_work/1`，当前无玩法消费者（`AGENTS.md §2.2 #1/#7`）。
+  - 原因 2（成本与需求纪律）：体素热模拟变更环境温度需要 `World` 执行 $O(N)$ `ParameterEvolution.ambient_reference/5` 重标与 `rebuild_thermal_work/1`，当前无玩法消费者（`AGENTS.md §2.2「极简哲学」`）。
   - 身体热环境（`SceneServer.Body.Thermo`）保持与 `VoxelRegion.Climate` 同源，避免角色体温与脚下体素出现两套气温真值。
 - **P3 预留接缝**：未来需要玩法级“暴风雪冻土/降温”时，由 `VoxelRegion.Weather` 作为唯一天气源，按**滞回温度纪元（如 `|\Delta T| \ge 3\text{ K}`）+ 离散海拔/水平分区（如 250 m 高程带 + 气候带 ID 映射到 `Climate.region/2`）**通知 `VoxelRegion.World` 重标，完全满足 `climate.ex` 全部 5 条契约。
 

@@ -34,7 +34,7 @@
   “The name of the tag is the ID used to register the TreeNode in the factory.”；[端口教程](https://www.behaviortree.dev/docs/tutorial-basics/tutorial_02_basic_ports)：
   端口在 `providedPorts` 声明，值是静态字符串或黑板条目。源码 [`src/xml_parsing.cpp`](https://github.com/BehaviorTree/BehaviorTree.CPP/blob/master/src/xml_parsing.cpp)（master）
   在加载时 `VerifyXML` 先校验，未登记的节点抛 “Node not recognized: …”。**对应**：条件与动态参数按名登记成封闭词汇，树是数据，加载边界校验。
-  **取舍**：BT.CPP 加载与实例化各查一次；本项目按 AGENTS §2.2.6 只在译码边界查一次（译码即构造），之后 `Brain.Tree` 直接执行可信结构。
+  **取舍**：BT.CPP 加载与实例化各查一次；本项目按 AGENTS.md §2.2「极简哲学·信任边界校验一次」 只在译码边界查一次（译码即构造），之后 `Brain.Tree` 直接执行可信结构。
 - **Unreal Engine 行为树**（官方 UE 5.9：[Overview](https://dev.epicgames.com/documentation/en-us/unreal-engine/behavior-tree-in-unreal-engine---overview)、
   [Tasks 节点参考](https://dev.epicgames.com/documentation/en-us/unreal-engine/unreal-engine-behavior-tree-node-reference-tasks)）：树是资产，
   “a separate asset called a Blackboard is used to store information”，Task 是动作、Decorator 是条件；“Run Behavior Dynamic … enables pushing subtrees on the execution stack”，

@@ -1,120 +1,102 @@
 # AGENTS.md — ex_mmo_cluster（Elixir/OTP MMORPG 集群）
 
-> 本文件是本仓库**跨工具的工程准则单一来源**——**只保留约束性铁律与索引**。任何 AI 代理在本仓库工作前必读。
-> 工程背景、技术栈、命令、结构、编码约定等较长参考内容已迁出，按需查阅：
-> - 工程背景 / 技术栈 / 仓库结构 / 常用命令 / 编码约定 → [`docs/30-reference/engineering/project-engineering-guide.md`](docs/30-reference/engineering/project-engineering-guide.md)
-> - Phoenix 1.8 / `phx.new` 专项规则 → [`docs/30-reference/engineering/phoenix-phx-new-guidelines.md`](docs/30-reference/engineering/phoenix-phx-new-guidelines.md)
-> - 项目“此刻为真”的设计与实现状态 → [`docs/00-current-truth/README.md`](docs/00-current-truth/README.md)
-> - 历史归档 / 证据源 → [`docs/20-archive/`（历史归档）· `docs/30-reference/`（长稳参考）](docs/20-archive/)
+> 本文件是本仓库**跨工具工程准则单一来源**，只保留约束性铁律与最小高价值索引。所有 AI 代理在本仓库工作前必读。
 
-## 1. 项目与当前焦点
+## 1. 平台与适用范围
 
-**服务端平台硬约束：仅支持 Linux。** 服务端开发、构建、测试、性能采样与生产运行均在 Linux 执行；本机使用 WSL Linux。Windows 仅运行 UE 客户端及调用 Linux 的控制工具，不在 Windows 原生构建或运行服务端，不维护 Windows 服务端兼容分支，不移植 Windows QUIC。日常开发／测试使用 Linux 原生进程；Linux Docker 镜像仅用于分发／生产。常规 Linux 环境准备、依赖更新和匹配版本构建自主完成，不因缺少已启动服务而停止已授权的联调或采样。
+**服务端仅支持 Linux。** 开发、构建、测试、性能采样与生产运行均使用 Linux 原生进程，本机使用 WSL Linux。Linux Docker 镜像仅用于分发与生产。
+Windows 仅运行 UE 客户端及调用 Linux 的控制工具，不原生构建或运行服务端，不维护 Windows 服务端兼容分支，不移植 Windows QUIC。
+常规 Linux 环境准备、依赖更新与匹配版本构建自主完成，不因服务尚未启动而中断已授权的联调或采样。
 
-`ex_mmo_cluster` 是探索 MMORPG 风格分布式服务架构的 Elixir umbrella 项目（`gate_server`、`scene_server`、`world_server`、`voxel_region`、`npc_server`、`auth_server`、`data_service`、`mmo_contracts`），核心方向是**服务端权威**的移动、AOI、体素、局部场与物理现象运行时。当前推进重点是体素世界生产化（baseline = 算法基底 + delta + 轻量 H，见 [`docs/10-active/cross-cutting/voxel-server-authority-phase-overview.md`](docs/10-active/cross-cutting/voxel-server-authority-phase-overview.md)）与局部场运行时（Phase 7+）。服务端以单个 `voxim_server` release 部署（`deploy/`），多 Scene 由拓扑文件在本机起 peer 节点。
-
-**客户端口径（统一到 `docs/00-current-truth/`，覆盖任何旧文档的相反表述）**：
-
-- 同级 `../Voxim`（UE5.8）是**唯一客户端**；路线以其 `starter.md`、`Docs/M1/plan.md` 和 brief 为准。
-- `clients/Voxia`、`clients/web_client`、`clients/bevy_client` 已弃用（2026-09-30）：服务端服务它们的旧链路（chunk/field/TCP/WS/旧 opcode）已删除，这些目录只剩历史代码，不读取、不开发、不验证。
-- 现行 Session/Voxel wire SSOT 是纯 `apps/mmo_contracts/lib/mmo_contracts/{session,voxel}/codec.ex` 与 `voxel/payload.ex`；旧 Gate codec 只保留有活调用方的旧领域。G0 的 31 个冻结字节不能随抽取重捕获。
+**唯一现役客户端是同级 `../Voxim`（UE5.8）。** `clients/Voxia`、`clients/web_client`、`clients/bevy_client` 已归档，默认不读取、不开发、不验证。仅在用户显式点名时按 §4 的归档策略临时纳入。
 
 ## 2. 架构铁律
 
-1. **服务端权威优先**：移动、AOI、战斗、体素、object state、field truth 等核心运行时状态以服务端 authority 为准。客户端可以预测、预览和呈现，但不能成为 confirmed truth 来源。
-2. **confirmed voxel truth 只吃服务端**：Voxim 在线确认态只接受服务端 region payload、日志/事务与意图结果。本地编辑只允许作为 preview、pending UI 或离线模式能力。体素编辑全程服务端权威、不做客户端乐观预测（点击只发 intent，等服务端广播 delta/快照才渲染）；乐观预测仅用于移动和技能特效。
-3. **体素基线的权威接纳边界**：Voxim 当前 R6 消费服务端 region payload、日志/事务与意图结果，经既有 canonical 管线形成确认态；M1 已由完整权威 R6 L0 payload 的 CanonicalBootstrap 接入同一管线，全部规定 L0 驻留、初始 collider 建好且同 T/N/R 的 TimelineFence 已消费才发 Ready（详见 [`../Voxim/Docs/M1/plan.md §2`](../Voxim/Docs/M1/plan.md)）。实际不完整或身份/版本不符的权威来源仍必须显式拒绝，不得把缺失当空气或用本地包、snapshot/resync 静默兜底；该 bootstrap/Ready runtime 已接入正式 QUIC 链路并完成 M1 验收，G1 只表示早期字节 owner 抽取。
-4. **边界清晰**：Gate 负责协议 decode / 鉴权 / 转发；`VoxelRegion.World` 拥有 Voxim canonical 体素、材料事务与热/相变/电路提交；`WorldServer` 负责路由与跨 Scene 编排，`SceneServer.Movement` 拥有移动、碰撞历史与 AOI；DataService 负责持久化；客户端只消费权威结果。实现入口见 [Voxim runtime](docs/00-current-truth/design/server/voxim-runtime.md)。
-5. **材料内核不直接改世界**：热/相变/电路等内核结果由 `VoxelRegion.World` 统一提交，不绕过对应 owner。
-6. **跨 app 不绕边界**：跨 app 通信走稳定公共 API 与 `WorldServer.Movement` 路由；不要硬编码节点名、PID 或直接穿透别的 app 内部 worker。
-7. **按阶段冻结协议**：G1 必须保持 G0 Session/Voxel 全部字节与含义；新 Movement 按 Voxim M1 合同另行冻结，**无旧移动兼容义务**。现行 codec SSOT 在纯 mmo_contracts，以其 golden 与 Voxim decoder 验证。旧 Gate/NPC/战斗有活调用方时保留；归档 Web / Bevy parity 不作门禁。
-8. **显式失败，不静默降级**：连接、鉴权、movement reconcile、voxel intent、field source、kernel effect、消息编解码、NIF 调用、持久化写入失败时，要返回可诊断错误并打结构化日志；禁止吞错后伪装成功。
-9. **迁移期兼容要可见**：PostgreSQL 主路径与 Mnesia 遗留路径并存时，代码和文档必须标明当前来源、兼容原因、退出条件。
-10. **唯一生产组合根**：每个客户端/可执行系统必须只有一个包含全部已批准成果的正式组合根，作为联合调试、效果测试和里程碑验收的唯一运行事实。参数、专用地图和 probe 可以隔离验证子系统，但必须显式标为 `probe/compatibility`，不得成为第二条“正式路径”，也不得用单模块通过冒充全系统完成。新成果只有接入唯一生产根、由根级 readiness/CLI 联合验证后，才可写成已进入正式客户端流程；迁移期子模块可以被根组合，但 GameMode/入口不得并列生成多个生产 world root。
-11. **体素空间契约只认完整 XYZ**：近场窗口、远景壳、page/cell identity、coverage、LOD、cache、prefetch、handoff 和预算必须按完整三维坐标定义。默认近场 `3×3×3 tiles = 27 tiles = 9261 chunks`；单轴跨越一整个 tile 时 `entered/exited = 9 tiles = 3087 chunks`、`retained = 18 tiles = 6174 chunks`。XZ tile column、有限 Y 带和把 Y 固定为零的设计仅允许作为 `docs/20-archive/` 历史证据，不得作为当前设计、兼容运行时或新功能基础。
+1. **服务端权威优先**。移动、AOI、战斗、体素、经济与对象状态等核心运行时真值归服务端。客户端仅可预览与呈现，乐观预测限于移动和技能特效，不得成为确认态来源。
+2. **体素确认态只接受服务端权威结果**。在线编辑只发 intent，收到服务端确认的变更后才渲染，禁止客户端乐观写入。本地编辑仅限 preview、pending UI 或离线模式。
+3. **体素基线的权威接纳边界**。来源不完整或身份、版本不符时必须显式拒绝。禁止把缺失当空气，禁止用本地包或 snapshot/resync 静默兜底。bootstrap/Ready 边界见 [Voxim 运行时](docs/00-current-truth/design/server/voxim-runtime.md)。
+4. **边界清晰**。各应用按以下职责协作，客户端只消费权威结果。详细边界见 [Voxim 运行时](docs/00-current-truth/design/server/voxim-runtime.md)。
+   - `auth_server` 负责账号与身份裁决，`gate_server` 负责协议解码、鉴权接入与转发，`mmo_contracts` 拥有线协议与跨 app 纯契约。
+   - `world_server` 负责会话与跨 Scene 路由编排，`SceneServer.Movement` 拥有移动、碰撞历史与 AOI，`npc_server` 拥有 NPC 身体与决策。
+   - `world_genesis` 负责世界创世，`VoxelRegion.World` 拥有 canonical 体素与材料事务提交权，`data_service` 负责持久化。
+5. **材料内核不直接改世界**。热、相变、电路、魔法等材料内核的结果必须由 `VoxelRegion.World` 统一提交，不得绕过 owner。
+6. **跨 app 不绕边界**。读写与通信只经稳定公共 API、纯契约（`mmo_contracts`）或既定路由（如 `WorldServer.Movement`）。禁止硬编码节点名或 PID，禁止直接访问或 import 其他 app 的内部 worker、Ecto Schema 或 Repo。
+7. **线协议 SSOT 与冻结样本保护**。Session / Movement / Voxel 线协议唯一真相源在 `apps/mmo_contracts/lib/mmo_contracts/`，按阶段冻结，以双端 golden 与 decoder 验证。G0 的 31 份冻结二进制 fixture 及两份 manifest 不得重捕获或改写。无旧移动兼容义务。
+8. **显式失败，不静默降级**。关键边界操作失败时必须返回可诊断错误并记录结构化日志，禁止吞错后伪装成功。
+9. **迁移一步到位，过渡可见**。架构、存储与协议迁移尽量在同一切片内完成“建新 → 切换 → 删旧”，不留长期双源。确需过渡并存时，代码与文档必须标明权威来源、兼容原因与退出条件。
+10. **唯一生产组合根**。每个可执行系统只允许一个正式组合根，接入全部已批准成果并通过根级 readiness / CLI 联合验证，用于联调与里程碑验收。隔离验证入口必须标为 `probe/compatibility`，不得成为第二正式路径或以单模块通过冒充全系统验收。
+11. **体素空间契约只认完整 XYZ**。近场窗口、远景壳、page/cell identity、coverage、LOD、cache、prefetch、handoff 与预算均按完整三维坐标定义。尺寸与预算由 Voxim 空间常量及配置决定。禁止以 XZ column、有限 Y 带或固定 `Y=0` 作为现行设计、兼容运行时或新功能基础。
 
-### 2.1 架构设计指导思想（系统正交，最高纲领）
+### 2.1 系统正交与自维护不变量
 
-详见 [`docs/30-reference/overview/2026-06-27-架构设计指导思想-系统正交.md`](docs/30-reference/overview/2026-06-27-架构设计指导思想-系统正交.md)。动手/设计前先读并过其「开工前自查清单」。三条核心：
+设计或动手前先读[架构设计指导思想（系统正交）](docs/30-reference/overview/2026-06-27-架构设计指导思想-系统正交.md)，并逐项完成「开工前自查清单」。
 
-1. **系统正交**：每个系统只负责一件清晰的事；系统间只走**稳定契约**，不共享可变的隐式假设。改 A 莫名弄坏概念上无关的 B，就是隐藏耦合，是设计缺陷。
-2. **自维护不变量**：一个系统对外承诺的**所有**不变量（**含活性/续租/超时/重连等时间性不变量**）必须由它**自己持续维护**；绝不让别的系统的正确性悄悄依赖一个**没人维护**的假设。警惕「一次性建立、之后没人管」的资源（订阅/lease/连接/缓存/content_version）静默失效。
-3. **显式契约 > 隐式假设**：跨系统依赖要么**承诺方强制维护契约**，要么**依赖方对破坏鲁棒（自愈）**。
+- 系统间只走稳定契约，不共享隐式假设。
+- 每个系统必须**持续自维护**对外承诺的所有不变量，包括订阅、lease、连接、缓存、超时与重连等时间性不变量。
+- 跨系统依赖由承诺方强制维护。仅在显式契约或已验证失败模型要求时，才由依赖方实现受控恢复。
 
-> 血泪案例：挖放体素「被接受却不显示」，根因是订阅缺活性维护、lease 静默过期（站着不动也会坏，移动是红鲱鱼）。诊断 bug 先排除红鲱鱼（问「这故障跟我以为的原因真有因果吗」）。
+### 2.2 工程约束
 
-### 2.2 通用设计纪律（所有代码与文档适用）
+以下约束适用于所有代码与文档，与架构铁律共同生效。前五条是本仓库的取舍依据，彼此冲突时按 **1 → 5 顺序**权衡。
 
-> 下列纪律与本节架构铁律共同生效。所谓“极简”，是把必要复杂度集中在唯一 owner、信任边界和不变量构造入口，删除内部链路上的重复防御与偶然复杂度。
+#### 1. 极简哲学
 
-1. **极简哲学**：只引入完成当前已批准目标所需的最少概念、状态、分支、配置和层级；同等正确的方案优先删除、复用与直接组合。任何新增抽象必须有当前调用方、明确职责和可验证收益。
-2. **DRY（语义去重）**：同一业务规则、契约、常量、状态所有权或算法只定义一次；其他位置必须调用、导入、生成或链接到权威定义，禁止复制后各自演化。不要把表面相似误判为同一语义：生命周期或变化原因不同的代码不得为消除文本重复而强行共用抽象。
-3. **唯一事实源（SSOT）**：每项对外有意义的事实必须明确唯一 owner 与 canonical source；文档摘要、CLI、缓存、视图和兼容表示只能是可追溯的派生物，并具备生成、同步或失效机制。发生冲突时以权威源为准并修复派生物，禁止从多个来源猜测、拼接或按“哪个可用就用哪个”决定真值。
-4. **高内聚、低耦合**：数据、行为、入口校验和不变量构造应由同一职责模块完整拥有；模块只暴露类型化合法状态、显式失败结果与完成协作所需的最小稳定契约。禁止共享可变内部状态、穿透内部 worker、依赖全局执行顺序，或让调用方拼装本应由模块维护的正确性。
-5. **功能模块正交**：不同功能应成为可独立理解、测试、替换和演化的变化轴，只在明确的组合根或编排边界协作。修改 A 若迫使概念上无关的 B 同步修改，先视为隐藏耦合并修正边界，不用额外开关、条件分支或同步补丁掩盖。
-6. **信任边界校验一次**：外部输入、持久化加载、网络 / 进程边界、权限与安全、并发提交，以及不变量构造入口，必须由负责接纳数据的权威模块完成一次必要校验，并把结果构造成类型化合法状态或显式失败。合法状态进入内部可信链路后，后续模块必须直接消费该契约，禁止重复同一校验、二次解析原始数据、全量扫描状态、增设兜底分支或层层 `fail-closed`。只有数据再次跨越新的信任边界时才重新验证；下游可以处理契约显式返回的失败状态，并只校验自己新构造的不变量，但不得重新推断或复核上游已保证的不变量。
-7. **不过度设计、不过度兜底**：没有当前需求或失败证据，不预建扩展点、通用框架、兼容层、第二实现、自动重试、自愈或降级路径。兜底只在产品契约或已验证失败模型明确要求时存在，并由对应 owner 在明确边界内实现，同时写清触发条件、语义边界、可观测性、测试和退出条件；否则显式失败。禁止下游以“以防万一”为由追加重复门禁、状态扫描或备用真值路径。
-8. **证据优先决策，禁止凭空发明**：凡影响架构、算法、协议、数据模型、模块边界、正确性、安全、并发、性能或运行行为的实质性技术决策，实施前必须查证学术界或工业界已有最佳实践。依据优先级为标准 / 官方规范 / 官方文档 / 权威源码、同行评审论文 / 经典专业著作、成熟工业系统的工程文档 / 技术报告 / 事故复盘；二手文章只能作为检索线索，禁止仅凭模型记忆、个人偏好或“看起来合理”决策。采用依据时必须说明来源、适用条件、与本项目约束的对应关系及取舍，并记入最近的既有决策稿、阶段日志、README 或 engineering note，不为小改动另造文档。确无可适用实践而必须创造时，须标记为“原创决策”，并在实施前向用户报告检索范围、现有方案不适用的原因、创造理由、风险、不变量与验证方式。
-9. **自然数据流**：批次、组、队列、mailbox 与生产者/消费者只承担运输与调度，决定“什么时候、按什么顺序到达”；它们不得成为第二真值，不得附带自己的正确性协议，也不得让分组边界改变单元语义。输入的合法性由唯一 owner 在构造边界一次性冻结为不可变、类型化的合法状态与确定顺序，内部消费者此后只按同一种自然单元线性推进，不为“最后一个”“跨帧的那个”“量特别大的那个”另设特殊事务、合并放大或第二条流水。派生结论（覆盖、延迟集合、凭证、进度）必须从该唯一序列与既有 fence 推导，不复制成可写状态。验收阈值、测试门禁与观测指标只属于测试与验收侧，禁止反向编译进生产路径变成重复扫描、层层检查、兜底或备用路径；生产代码要么让自然流按契约推进，要么在真实信任边界显式返回可诊断失败。若自然流上某个不可分割单元的成本本身超标，修复点在产生该单元的上游划分，不在消费侧加补丁。
+能不加就不加。新增抽象、依赖、配置或间接层前先回答“删掉它会怎样”，须有当前调用方、明确职责与可验证收益。
+同等正确时优先删代码，重构以净减行为佳。同类能力只保留既定的唯一实现，不为假想需求预留扩展点、通用框架、兼容层或第二实现。报错要么修复，要么显式失败（铁律 8、9）。
+
+- **禁止过度防御与过度兜底**。信任内部不变量、数据库约束与上游权威契约。不为“以防万一”重复校验、全量扫描、层层兜底、吞错降级、自动重试、自愈或添加冗余分支。兜底仅在产品契约或已验证失败模型明确要求时由 owner 实现，写明触发条件、语义边界、可观测性、测试与退出条件。
+- **信任边界校验一次，正式路径零杂音**。外部输入、持久化加载、网络或进程通信、授权、并发提交与不变量构造只在权威边界校验一次，构造成类型化合法状态或显式失败。内部直接消费，不复核上游保证，仅跨越新信任边界时重新验证。交付门禁、演练校验与诊断探针不得混入生产路径。
+- **最小充分测试**。选择能证明行为的最小层级，只覆盖真实风险、公开契约与已出现的回归。同一事实只在权威层测一次，强制规则见 §3.1。
+
+#### 2. DRY
+
+同一份**知识**（业务规则、契约、配置、常量、校验、算法）只定义一次，其他位置调用、导入、生成或引用，禁止复制后各自演化。变化原因或生命周期不同的相似文本不得强行合并。
+
+#### 3. 唯一事实源（SSOT）
+
+每类事实只有一个权威 owner（铁律 4、7）。投影、缓存、快照、视图、文档摘要与 CLI 只能从权威源或事件派生，同步与失效须可追溯。派生副本不得成为写入口，也不得在源不可用时充当回退或猜测真值。跨 app 通信见铁律 6，迁移见铁律 9。
+
+#### 4. 高内聚低耦合
+
+一起变化的数据、行为、入口校验与不变量构造归同一职责模块。对外接口要窄，只暴露类型化合法状态与显式失败契约，不暴露内部数据结构或可变状态。依赖单向无环，不依赖全局执行顺序。若改动迫使概念上无关的模块同步修改内部实现，先修正边界。
+
+#### 5. 功能模块正交
+
+模块职责单一，授权、事务、投影与呈现相互独立，只在组合根或编排边界协作。独立职责优先新增模块，避免在既有模块加分支。同职责扩展服从极简哲学。以能否单独测试、替换、删除为判据。
+
+#### 6. 设计约束
+
+全项目统一设计语言与组件规范。`auth_server` Web/LiveView 与 Voxim UI 分别复用各自平台的既定组件库（如 Phoenix `CoreComponents`、Voxim MONOLITH/UMG）。私有扩展须遵守同一规范，禁止同端另起平行组件体系。组件与代码实现遵守第 1、2 项，清除重复及无依据的兜底、检测和门禁代码。
+
+#### 补充约束
+
+- **证据优先决策，禁止凭空发明**。涉及架构、算法、协议、数据模型、模块边界、正确性、安全、并发、性能或运行行为的实质性决策，实施前必须查证学术界或工业界已有最佳实践。依次优先采用标准、官方规范与文档、权威源码，其次是同行评审论文与经典著作，再次是成熟工业系统的工程报告与复盘。二手文章仅作线索，禁止凭印象决策。
+  将来源、适用条件、与本项目约束的对应关系及取舍记入既有决策稿、README 或阶段日志。确无适用实践时标为“原创决策”，实施前向用户报告检索范围、现有方案不适用的原因、原创理由、风险、不变量与验证方式。
+- **自然数据流**。批次、分组、队列、mailbox 与生产者/消费者只负责运输与调度，禁止另设正确性协议、成为第二真值或改变单元语义。唯一 owner 在构造边界一次性冻结不可变的类型化合法输入与确定顺序，内部按同一自然单元线性推进，不为末项、跨帧或大批量另设流程。
+  覆盖、凭证与进度等结论由该序列与既有 fence 推导，不复制为可写状态。验收阈值与观测门禁只属于测试与验收侧，不得编入生产路径。单个单元成本超标时修正上游划分。
 
 ## 3. 工程方法约束
 
-1. **CLI + 结构化日志优先**：客户端 / 服务端联调与验收优先使用 CLI 可观测接口和结构化日志，不把截图或视觉检查作为唯一判断依据。
-2. **先定义可观测面再实现**：新增或修改交互式运行时逻辑前，先明确调试时需要从 CLI / 日志直接读到哪些状态、输入、输出、错误原因，再实现功能本身。
-3. **非 GUI 调试面必须等价**：当前主线 Voxim 必须提供等价的 CLI / 日志调试面；若用户显式临时纳入归档浏览器客户端，它也必须提供 `window` 命令入口、结构化 observe 日志和可导出的运行时快照。
-4. **观察产物可复现、易清理**：默认写入 `.demo/observe/` 或显式配置的 observe 目录，便于自动化调试与回归。
-5. **功能必须可验证、可测试、可操作**：不能只实现底层核心而让用户无法触发、无法观察、无法判断是否正确。
-6. **用户交互必须三入口覆盖**：涉及用户交互的功能必须提供真实用户操作入口、自动化测试入口、CLI / 日志验证入口，并在最终验收中覆盖这些入口。
-7. **禁止补丁式修复**：遇到 bug 先定位根因和边界归属，再修复；不要用局部 hack、吞错、硬编码等待、临时绕路掩盖架构问题。
-8. **阶段性改动先有决策稿**：新增 phase、重排运行时边界、协议扩展、事务 / supervisor / field runtime 变化，应先在 `docs/10-active/<子系统>/` 写目标、范围、决策项、测试矩阵和进度日志（收口后移入 `docs/20-archive/`；文档分层见 `docs/README.md`）。
-9. **不确定就查本仓真相源**：对 Phoenix / LiveView / Ecto / Rustler / 协议语义 / voxel 事务不确定时，先查本仓 README、阶段文档、协议文档、目录 README 和现有测试，再动手。
-10. **复杂任务职责隔离**：复杂改动尽量把设计、实现、验证分开做；最终说明中要区分实现内容、验证证据和残余风险。
-11. **代码旁文档同步维护**：
-   - Elixir 公共模块补 `@moduledoc`，公共函数补 `@doc`。
-   - Rust 公共模块补 `//!`，公共类型 / 函数补 `///`。
-   - 稳定子系统目录（如 `movement/`、`combat/`、`npc/`、`worker/`、`sup/`、客户端子目录）应有 `README.md` 说明职责、结构和关系。
-   - 涉及监督树、运行时分层、协议层与实现层关系变化的修改，必须同步更新最近的目录 README 或阶段进度文档。
-12. **写文档时活用 mermaid 图**对概念、流程、所有权、阶段边界进行解释。
-13. **代码中的所有注释统一用中文。**
-14. **最小充分测试**：测试范围由本次变更的契约、失败模型和直接影响边界推导，不由“跑得越多越安全”推导。先写能证伪本次改动的最小测试（改前红、改后绿），再补该改动自身引入的边界与回归；禁止为求保险盲目扩大 suite、抬高环境档次、加大数据量或重复验证上游契约已经保证、其它用例已经覆盖的事实。只有当改动触达共享契约、跨模块边界，或已有失败证据显示风险确实扩散时才扩大范围，并在验收说明中写清扩大的理由与它能抓住的具体破坏。
-15. **短平快会话**: 在工作的时候对工作任务进行细粒度合理切分，分配给单独代理会话做，总会话负责统筹和安排，让所有会话的上下文长度维持在尽量短的区间。
-16. **人类友好**: 写代码的时候一定要考虑到：人能理解、人能读懂、人能共同开发、人能维护。要参考学习人类大型写作项目的代码编写规范，在代码注释、易读性等方面进行优化。
+1. **先查真相源再动手**。先读影响范围内的目录 `README.md`、`docs/00-current-truth/`、相关决策稿与现有测试。
+2. **阶段性改动先有决策稿**。新增 phase、重排运行时边界、扩展协议或变更事务、监督树前，在 `docs/10-active/<子系统>/` 写明目标、范围、决策项、测试矩阵与进度。流转与归档见 [docs/README.md](docs/README.md)。
+3. **先定义可观测面**。新增或修改交互运行时前，先明确可查询的状态、输入、输出与错误原因。联调与验收优先用 CLI 和结构化日志，截图不得作为唯一依据。Voxim 须保持等价的非 GUI 调试面。观察产物默认落在 `.demo/observe/` 或显式配置目录，须可复现、易清理。
+4. **用户交互三入口覆盖**。交互功能必须可触发、可观察、可判定。实现与验收均须覆盖真实用户操作、自动化测试与 CLI / 日志验证。
+5. **根因修复，禁止补丁掩盖**。先定位根因与 owner 再修复，禁止用局部 hack、吞错、硬编码等待或临时绕路掩盖架构问题。
+6. **文档与代码同步维护**。代码注释统一用**中文**。Elixir 公共模块与函数补 `@moduledoc` 与 `@doc`，Rust 公共模块补 `//!`，公共类型与函数补 `///`。稳定子系统维护 `README.md`。监督树、分层、协议或权威边界变化时同步更新目录 README、阶段文档或 `docs/00-current-truth/`。善用 Mermaid 解释流程、所有权与阶段边界。
+7. **复杂任务职责隔离与短平快会话**。主会话统筹，细分任务交给独立代理执行，保持上下文简洁。设计、实现与验证尽量分离，交付报告区分实现内容、验证证据与残余风险。
+8. **人类友好**。命名、结构、注释与文档须便于团队共同理解、开发与长期维护。
 
 ### 3.1 测试设计与验收（强制）
 
-后续新增功能、行为修改、缺陷修复及测试维护，必须先读取并严格遵守
-[`../Voxim/Docs/Testing.md`](../Voxim/Docs/Testing.md)。该文档是客户端与配套服务端共用的测试设计规则唯一正文，
-适用于设计、实现、审查和验收；阶段记录、技能和临时计划不得以旧流程绕过规则。
-与本节最小充分测试共同执行；正文只在该文件维护，不复制成另一套服务端标准。
+- 新增功能、行为修改、缺陷修复与测试维护，必须先读取并严格遵守两仓共用测试规范唯一正文 [`../Voxim/Docs/Testing.md`](../Voxim/Docs/Testing.md)，不得以旧流程绕过。
+- **先写最小反例（改前红、改后绿）**。同一事实只在权威层测试一次。仅当触达共享契约、跨模块边界或已有失败扩散证据时扩大范围，验收说明须写清扩大理由与能发现的具体破坏。
+- 验收汇报须列出**可复现命令、产物位置、未验证项与残余风险**。服务端命令均在 Linux / WSL 执行，详见[工程参考](docs/30-reference/engineering/project-engineering-guide.md)。
 
-## 4. 推荐工作流
+## 4. 最小索引
 
-1. **定位影响范围**：先判断改动属于哪个 app、客户端、协议层、NIF、数据层、voxel、field runtime 或文档主线。
-2. **读最近文档**：优先读所在目录 `README.md`、`docs/00-current-truth/`、相关阶段文档和测试入口。体素 / 局部场相关改动先读 [`docs/10-active/cross-cutting/voxel-server-authority-phase-overview.md`](docs/10-active/cross-cutting/voxel-server-authority-phase-overview.md) 与 [`docs/10-active/field-emergence/2026-05-16-phase7-local-field-runtime-roadmap.md`](docs/10-active/field-emergence/2026-05-16-phase7-local-field-runtime-roadmap.md)。
-3. **设计可观测性**：定义 CLI / observe 产物字段，尤其是连接状态、输入意图、movement 坐标、voxel target、field source、region id、消息收发、错误原因。
-4. **实现与文档同步**：代码、测试、README / 阶段文档一起改；协议、监督树、事务、field runtime 或 authority 边界变化必须落文档。
-5. **验证闭环**：优先跑最小相关测试，再跑必要的 client / smoke；验收说明必须列出命令和可复现产物位置。
-
-## 5. 验证入口
-
-- 根级常规验证：`mix compile`、`mix test`。根 `mix.exs` 当前没有 `precommit` alias，不要假设 `mix precommit` 在 umbrella 根可用。
-- Phoenix app 验证：`cd apps/auth_server && mix precommit`。
-- 单 app 测试：`cd apps/<app> && mix test --no-start`，按影响范围选择。
-- 完整命令清单见 [`docs/30-reference/engineering/project-engineering-guide.md`](docs/30-reference/engineering/project-engineering-guide.md) 与 [`docs/00-current-truth/impl/README.md`](docs/00-current-truth/impl/README.md)。
-- 归档客户端：Web / Bevy 不进入默认验证；只有用户显式点名时才按各自 README 运行历史测试或工具。
-
-## 6. 关键路径（索引）
-
-- 项目“此刻为真”入口：[`docs/00-current-truth/README.md`](docs/00-current-truth/README.md)（含模块表、实现速查、已知缺口）
-- 工程背景 / 技术栈 / 命令：[`docs/30-reference/engineering/project-engineering-guide.md`](docs/30-reference/engineering/project-engineering-guide.md)
-- Phoenix phx.new 规则：[`docs/30-reference/engineering/phoenix-phx-new-guidelines.md`](docs/30-reference/engineering/phoenix-phx-new-guidelines.md)
-- 系统正交设计纲领：[`docs/30-reference/overview/2026-06-27-架构设计指导思想-系统正交.md`](docs/30-reference/overview/2026-06-27-架构设计指导思想-系统正交.md)
-- 线协议：[`docs/30-reference/protocol/2026-04-10-线协议规范.md`](docs/30-reference/protocol/2026-04-10-线协议规范.md)（现行 Session/Voxel 真值在纯 mmo_contracts，旧 Gate 只持有遗留领域）
-- 体素权威主索引：[`docs/10-active/cross-cutting/voxel-server-authority-phase-overview.md`](docs/10-active/cross-cutting/voxel-server-authority-phase-overview.md)
-- 体素 baseline 边界决策：[`docs/30-reference/protocol/2026-06-29-voxel-baseline-streaming-boundary.md`](docs/30-reference/protocol/2026-06-29-voxel-baseline-streaming-boundary.md)
-- 旧体素同步 / 窗口 / 渲染设计（仅历史证据）：[`docs/20-archive/voxel-authority/2026-06-29-voxel-sync-window-and-render-design.md`](docs/20-archive/voxel-authority/2026-06-29-voxel-sync-window-and-render-design.md)
-- Phase 7 局部场路线图：[`docs/10-active/field-emergence/2026-05-16-phase7-local-field-runtime-roadmap.md`](docs/10-active/field-emergence/2026-05-16-phase7-local-field-runtime-roadmap.md)
-- 当前会话 / 后续接力：[`docs/10-active/cross-cutting/_session-handoff.md`](docs/10-active/cross-cutting/_session-handoff.md)
-- 当前客户端：[`../Voxim/starter.md`](../Voxim/starter.md)
-- M1 抽取历史与验收入口：[`2026-09-08-voxim-m1.md`](docs/10-active/movement-sync/2026-09-08-voxim-m1.md)（页首索引后续验收；早期 G1 待实施条目仅是历史）
-- 归档客户端策略：[`docs/10-active/cross-cutting/2026-07-14-web-bevy-client-archive-policy.md`](docs/10-active/cross-cutting/2026-07-14-web-bevy-client-archive-policy.md)
+1. [当前事实总入口](docs/00-current-truth/README.md)（模块表与已知缺口）
+2. [现行服务端运行时边界](docs/00-current-truth/design/server/voxim-runtime.md)
+3. [工程背景、技术栈、命令与验证入口](docs/30-reference/engineering/project-engineering-guide.md)及[实现速查](docs/00-current-truth/impl/README.md)
+4. [五层文档地图与归档规则](docs/README.md)
+5. [Phoenix 1.8 / `phx.new` 专项规则](docs/30-reference/engineering/phoenix-phx-new-guidelines.md)
+6. [唯一现役客户端 Voxim](../Voxim/starter.md)及[归档客户端策略](docs/10-active/cross-cutting/2026-07-14-web-bevy-client-archive-policy.md)

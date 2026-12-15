@@ -1,11 +1,11 @@
 # Phoenix 1.8 / phx.new 开发参考
 
-> 本文件是 Phoenix 1.8 web 应用（`apps/auth_server`、`apps/visualize_server`）的专项指南，由 `phx.new` 规则整理，从 `AGENTS.md` 迁出。
-> 如与仓库级约束（[`AGENTS.md`](../../../AGENTS.md) §3 架构铁律 / §4 工程方法约束）冲突，以仓库级约束为准。
+> 本文件是 Phoenix 1.8 web 应用（`apps/auth_server`）的专项指南，由 `phx.new` 规则整理，从 `AGENTS.md` 迁出。
+> 如与仓库级约束（[`AGENTS.md`](../../../AGENTS.md) §2 架构铁律 / §3 工程方法约束）冲突，以仓库级约束为准。
 
 ## Project guidelines
 
-- Use the app-level `mix precommit` alias in Phoenix apps (`apps/auth_server`, `apps/visualize_server`) when you are done with those changes and fix any pending issues
+- Run `mix precommit` in `apps/auth_server` after changing the Phoenix app and fix any pending issues.
 - Use the already included and available `:req` (`Req`) library for HTTP requests, **avoid** `:httpoison`, `:tesla`, and `:httpc`. Req is included by default and is the preferred HTTP client for Phoenix apps
 
 ### Phoenix v1.8 guidelines

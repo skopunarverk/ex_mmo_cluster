@@ -27,7 +27,7 @@
 
 ## 三、决策项
 
-### D-1 步级日志（可观测面先定，AGENTS §3 第 2 条）
+### D-1 步级日志（可观测面先定，AGENTS.md §3「先定义可观测面」）
 
 照 `npc_server` 现有写法：`Logger.info` 打一行 `npc_<事件> 键=值 …`（如 `npc/skills/expand.ex:591-594` 的 `npc_expand entity= result= site= skipped= gathers=`、`npc/life.ex:2119` 的 `npc_task cid= event= task=`）。不新建日志设施。
 
@@ -89,7 +89,7 @@
 
 harness（`.demo/observe/npc-three-loop-m3i-20261130/harness/`，只读）：结局码经桥原样转给 harness，进结局事实与推送心智的文字由 harness 自己的 `mind.py` `REASON_WORDS`（`:129-142`）渲染，其中已有 `out_of_reach`（build 措辞 “after I got to a place to stand, it was still out of reach”）、`exhausted`（与产品同句）。所以新码不会让 harness 报错，gather 的 `out_of_reach` 会读到那句 build 措辞。要不要和产品新句对齐、工具表摘要会因 definition 改动而变，都写进 §八，下一轮副本再接。
 
-### 依据（AGENTS §2.2 第 8 条）
+### 依据（AGENTS.md §2.2「证据优先决策」）
 
 - 这是 AGENTS §2 第 8 条“显式失败，不静默降级”的直接应用：把一种被说成“没料了”的失败给出可诊断的码与日志。
 - 取法沿用本仓已有先例：`Skills.Build` 用同一对码区分“站位都走不到”与“走到了仍够不着”（`build.ex:17`）。没有另查外部的失败码分类。
@@ -128,7 +128,7 @@ flowchart TD
 
 替身测试 `npc_gather_test.exs:61` 的 context 只有 `position`：按真实 context 补上 `entity_id`，不在日志里为缺字段加兜底。
 
-最小充分（§3 第 14 条）：只测判码、措辞、definition、唯一按码分支的消费方（expand）与日志。Settler、Life、Selector 不按这个码分支（D-5），不扩测。
+最小充分（AGENTS.md §3.1「测试设计与验收」）：只测判码、措辞、definition、唯一按码分支的消费方（expand）与日志。Settler、Life、Selector 不按这个码分支（D-5），不扩测。
 
 ## 六、实施次序
 

@@ -30,7 +30,7 @@ Prefab 宏格与 Designer 内核（[`../cross-cutting/2026-09-21-prefab-macro-ce
   World 邮箱 → 结果按事务提交 → 等价性摘要 + 基准。结构求解完全沿用这一模式。
 - `World.Production` 已有局部 `:unsupported` 判定；散体材料已有休止阈值流动，可承接碎屑。
 
-## 3. 业界依据与取舍（AGENTS.md §2.2.8）
+## 3. 业界依据与取舍（AGENTS.md §2.2「证据优先决策」）
 
 | 依据 | 内容 | 本项目取舍 |
 |---|---|---|

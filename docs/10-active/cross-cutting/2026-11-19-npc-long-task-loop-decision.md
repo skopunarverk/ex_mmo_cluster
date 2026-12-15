@@ -260,7 +260,7 @@ flowchart LR
     `Life` 的日计划记账改为 `outcome == :completed` 才记（与原来 `completed` 为真同义：失败、打断都不记）。Life 不新增任何状态（见偏差②）。
     经历句子、tags、计划记账、反思、Jev 请求体都没变。moduledoc（`Selector`、`Life`）与 `apps/npc_server/lib/npc_server/README.md` 同步。
   - 与稿件偏差：① 稿件写 `experience/2`，代码里是 `experience/1`（只有 `state` 一个参数），按代码（§2.1 图与 K-2 已改成现状）；② K-2 的 `Tasks.record_step/4` 属 T-1（`Life.Tasks` 尚不存在），T-0 不建。
-    初版曾在 Life 加 `observe/1` 的 `last_activity` 与 `activity_pending.step`，按评审删除：它们复制了 Selector 历史已拥有的事实（K-9“最近活动归 Selector”），T-0 没有产品读者（AGENTS §2.2.1、§2.2.9）。
+    初版曾在 Life 加 `observe/1` 的 `last_activity` 与 `activity_pending.step`，按评审删除：它们复制了 Selector 历史已拥有的事实（K-9“最近活动归 Selector”），T-0 没有产品读者（AGENTS.md §2.2「极简哲学」与「自然数据流」）。
     `prepare_activity` 只把 `outcome` 交给日计划记账；Life 侧可观测面留到 T-1 以持久行 `tasks.log` 断言（`Tasks.record_step/4` 届时在同一次保存里直接读 `experience` / `outcome`）；
     ③ `completed` 不保留为派生字段，直接删（DRY：唯一读它的 Life 改读 `outcome`）。
   - 测试：`Selector.experience/1` 单测覆盖三种 `outcome`（失败 `{:failed, "travel", "no_path"}` / `{:failed, "eat", "insufficient_material"}`、完成 `:completed`、新增的打断 `{:interrupted, "to talk with Brann"}`）；

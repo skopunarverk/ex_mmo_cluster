@@ -122,7 +122,7 @@ flowchart LR
   - 槽 0：`knob`（`enum8`，查 `knobs[].code`；签名层校验 `"rule" ∈ knob.callable_by` 与 `knob.provider_tags`）
   - 槽 1：`value_raw`（`lin16`，由 `knobs[]` 定义类型/枚举/区间，静态常量，严守 T8 无乘数/无信号引用）
 
-> **边界检查**：`Program.decode_ir` 在入口一次完成 `signal` / `knob` 合法码与参数范围校验；`Signature.check` 校验 `provider_tags` 与 `op` / `callable_by`；下游 `Cost` 和 `Structure` 只消费类型化合法状态，不做重复扫描（AGENTS §2.2-6）。
+> **边界检查**：`Program.decode_ir` 在入口一次完成 `signal` / `knob` 合法码与参数范围校验；`Signature.check` 校验 `provider_tags` 与 `op` / `callable_by`；下游 `Cost` 和 `Structure` 只消费类型化合法状态，不做重复扫描（AGENTS.md §2.2「极简哲学·信任边界校验一次」）。
 
 ---
 
@@ -160,7 +160,7 @@ flowchart LR
 
 ---
 
-## 6. 依据与待签字原创数值（AGENTS §2.2-8）
+## 6. 依据与待签字原创数值（AGENTS.md §2.2「证据优先决策」）
 
 ### 6.1 已有理论 / 工业实践依据
 
@@ -173,7 +173,7 @@ flowchart LR
 
 ### 6.2 原创游戏数值提案（`V3-Q2`，**V3-S1 开工前须用户确认**）
 
-下列数值在世界书正典中标为 `Unknown`，属游戏侧原创参数，按 §2.2-8 提前列出待你签字（**V3-S0 可先用 schema 占位跑纯值测试，V3-S1 运行时落地前以你签字值为准**）：
+下列数值在世界书正典中标为 `Unknown`，属游戏侧原创参数，按 AGENTS.md §2.2「证据优先决策」 提前列出待你签字（**V3-S0 可先用 schema 占位跑纯值测试，V3-S1 运行时落地前以你签字值为准**）：
 
 | 参数 | 提案值 | 理由与护栏 |
 |---|---|---|

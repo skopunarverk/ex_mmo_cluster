@@ -51,7 +51,7 @@ defmodule VoxelRegion.MagicLoadTest do
   - 日志字节：World 进程每拍发出的 `voxel_*` 结构化日志行字节数。
   - 积压：`voxel_persist_backlog` 级别变化、`voxel_page_cut`。
 
-  ## 判定（阈值只在测试侧，AGENTS §2.2-9）
+  ## 判定（阈值只在测试侧，AGENTS.md §2.2「自然数据流」）
 
   2026-12-13 用户拍板：普通 BEAM 调度存在非硬实时尾噪，单步门槛改为每档窗口内全部单步的 p99.9 ≤ 100 µs。
   默认仅跟踪 World 每拍一次的 step_times/2，按日志拍号和结构数核对完整性。用离散最近秩统计单步墙钟，

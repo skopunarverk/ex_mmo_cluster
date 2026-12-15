@@ -7,7 +7,7 @@ defmodule VoxelRegion.World.MagicAdmission do
   落地稿 `2026-11-19-glyph-v2-server-landing.md` D8；设计 TheWorldBook `docs/2026-11-19-glyph-composition-game-design.md`
   §5.6（公平上限与结算预算）、§5.7（施法者离线）、§12.1 D12（单 World 阶段：每分区即每 World）。
 
-  ## 用量从真值推导，不另存计数（AGENTS §2.2-3）
+  ## 用量从真值推导，不另存计数（AGENTS.md §2.2「唯一事实源」）
 
   每次判定都从 `thermal.structures`（运行中结构，含冻结期与冻结交付中的，设计 §5.6、§5.8）现算用量，World 里没有第二份
   计数。结构权重（目录 `quotas`）：
@@ -51,7 +51,7 @@ defmodule VoxelRegion.World.MagicAdmission do
     NPC Body 传 "npc"，`Scene.join` 一处映射）给出，客户端不能自报。结构建成时存进物理体，NPC 合计按它数。
   - 在场集合 `state.magic_presence`（cid => %{pid, monitor}）只由 Scene 推送（`World.caster_presence/3`：Player 会话就绪
     `:present`、会话解除 `:absent`），World 不向 Scene 拉取（设计 §5.6）。只有玩家 Player 推送，NPC 不计入在场。
-  - 自维护（AGENTS §2.1-2）：World 监视推送在场的 Player 进程，进程退出即移出；`:absent` 与进程退出只移除同一 pid
+  - 自维护（AGENTS.md §2.1「自维护不变量」）：World 监视推送在场的 Player 进程，进程退出即移出；`:absent` 与进程退出只移除同一 pid
     登记的条目，所以跨 Scene 移交时新旧 Player 的推送先后不影响结果。在场集合是派生状态，不持久化：World 重启后由
     仍在会话中的 Player 在下次会话就绪时重新推送；在此之前拥挤准入按不在场处理（偏保守的显式失败，不放宽）。
 

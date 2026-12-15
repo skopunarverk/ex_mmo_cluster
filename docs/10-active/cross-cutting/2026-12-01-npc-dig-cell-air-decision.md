@@ -24,7 +24,7 @@
 
 未选的三项与排除理由：
 - **①b（返回新失败码如 `already_air`）**：原因虽真，但会让整条 `do_listed` 路线在这一步失败中断（如 f32 无法继续走到地块），且需在产品与 harness 新增原创措辞，而路线稿 U-32（三循环稿第 455 行、路线稿第 122 行）已定 `dig_cell` 的完成条件是“敲到成空气为止”，已是空气即目标已达成。
-- **②（在 `Gather.mine/3` 开头判空）**：`gather` / `expand` 候选已由当场 `look` 保证非空，在它们的路径上再查一次违背 AGENTS §2.2 第 6 条“信任边界校验一次、禁止内部重复同一校验”，且每格多一次 `look`（M-3j `npc_mine` 200 行即多 200 次往返）。
+- **②（在 `Gather.mine/3` 开头判空）**：`gather` / `expand` 候选已由当场 `look` 保证非空，在它们的路径上再查一次违背 AGENTS.md §2.2「极简哲学·信任边界校验一次」“信任边界校验一次、禁止内部重复同一校验”，且每格多一次 `look`（M-3j `npc_mine` 200 行即多 200 次往返）。
 - **③（不改产品、只改说明把“已是空气”并入 `blocked`）**：码仍含混，模型分不出“被挡”与“已空”，违背 AGENTS §2 第 8 条“可诊断”。
 
 ## 二、目标与范围
@@ -43,8 +43,8 @@
 
 ### D-1 前置 `look` 的位置、判空口径与参数校验次序
 
-- **先验参数，再 `look`（信任边界校验一次，AGENTS §2.2 第 6 条）**：保持 `World.tool_definition(context.world, tool)`（`dig_cell.ex:48`）在前。工具不在目录里时，即使目标格已是空气也仍回 `{:error, :invalid_skill_arguments, @metrics}`，不发 `look`、不伪装成功。
-- **前置 `look` 与状态流（自然数据流，AGENTS §2.2 第 9 条）**：通过工具校验并构造 `state`（`step: 0`）后，经 `Skill.call(state, %{verb: :look, min: cell, max: cell})` 读这一格（`cell = {x, y, z}`）。
+- **先验参数，再 `look`（信任边界校验一次，AGENTS.md §2.2「极简哲学·信任边界校验一次」）**：保持 `World.tool_definition(context.world, tool)`（`dig_cell.ex:48`）在前。工具不在目录里时，即使目标格已是空气也仍回 `{:error, :invalid_skill_arguments, @metrics}`，不发 `look`、不伪装成功。
+- **前置 `look` 与状态流（自然数据流，AGENTS.md §2.2「自然数据流」）**：通过工具校验并构造 `state`（`step: 0`）后，经 `Skill.call(state, %{verb: :look, min: cell, max: cell})` 读这一格（`cell = {x, y, z}`）。
   - 命中空气（`{:ok, %{probe_occupancy: [%{material: 0, refined: false}]}, _state}`）→ 直接走 D-2 短路完成，不计算 `eye`、不调 `Gather.mine/3`。
   - 非空气或细化格（`{:ok, _data, state}`，未匹配上述空气模式）→ **把 `Skill.call/2` 返回的新 `state`（`step` 已递增为 1）传给 `Gather.mine(cell, eye, state)`**，保证后续 `probe_toward` / `use_tool` / `settled` 的内部步号从 2 顺延，不与第 1 步 `look` 冲突。
   - `look` 失败（`{:error, reason, _state}`）→ 原样返回 `{:error, reason, @metrics}`（D-2），不进入 `Gather.mine/3`。
@@ -72,7 +72,7 @@
   1. **在 `look` 感知范围（≤ 32 m）内、但超出工具射程（6 m）的空气格**：先 `look` 确认已是空气，直接返回 `done`（`already_air: true`），不再用射线验工具射程——“已是空气即无需动手”，语义自洽；若是实心格在工具射程外，`look` 后进 `mine/3` 仍回 `blocked`，行为不变。
   2. **保护区内的空气格**：先 `look` 确认已是空气，直接返回 `done`（`already_air: true`），零写入、不触发 `use_tool` 的保护区门（改前射线穿过空格也不会对空格触发 `protected_region`，只会穿透回 `blocked`）。
 
-### D-3 日志与可观测面（AGENTS §3 第 1、2 条）
+### D-3 日志与可观测面（AGENTS.md §3「先定义可观测面」）
 
 核实全链路现有可观测通道：
 - **Body Outcome 与桥**：`Body.observe(body).outcomes` 直接可见 `data.already_air: true`；桥 `bridge.exs:847`（`"data" => j(outcome.data)`）原样透传给调用方。
@@ -84,7 +84,7 @@
 
 | 方案 | 做法 | 优点 | 缺点 | 结论 |
 |---|---|---|---|---|
-| **L-A** | 只靠 Outcome `data.already_air: true`，`dig_cell.ex` 不增日志 | 极简，无新事件名 | 节点日志与现行 `log.jsonl` 均看不到 `already_air` 与 `cell`，只能反推，弱于 AGENTS §3 第 1–2 条 | 备选（交统筹确认） |
+| **L-A** | 只靠 Outcome `data.already_air: true`，`dig_cell.ex` 不增日志 | 极简，无新事件名 | 节点日志与现行 `log.jsonl` 均看不到 `already_air` 与 `cell`，只能反推，弱于 AGENTS.md §3「先定义可观测面」 | 备选（交统筹确认） |
 | **L-B（推荐）** | Outcome `data.already_air: true` + 空气短路时打 1 行 `Logger.info`: `npc_dig_cell call=<call> cell=<x>,<y>,<z> result=already_air` | ① CLI（Outcome）与服务端结构化日志双面直接可读；② `call=` 与 `gather.ex:272` 同格式（去空格 `inspect`），可直接与 `bridge.command_id` 关联；③ 与 `npc_mine` 严格正交，不破坏 R-61 解析器；④ 仅在低频空气短路分支触发（三轮仅 3 次），无噪音；⑤ `look` 失败与实心格分支不重复打（分别已有 `npc_skill_outcome status=rejected` + Outcome `reason` 和 `npc_mine`） | 新增 1 个事件名 `npc_dig_cell`；下一轮 harness 切片白名单需加 1 项才进 `node-npc.log`（不加也不破坏现有脚本） | **推荐采用** |
 | **L-C** | 在 `dig_cell` 伪造一行 `npc_mine ... result=already_air` | 复用现有切片 | 破坏 `npc_mine` 契约（缺少 `eye`/`face`/`aim`/`distance`/`tried`）与 R-61 统计口径 | **禁止** |
 
@@ -101,7 +101,7 @@
 - **下一轮 harness 英文说明跟进（不在本稿实施，见 §八 第 4 条）**：基于 `.demo/observe/npc-three-loop-m3j-20261130/harness/en_atoms_m3j.json:4` 原文，仅在 `"the dug material goes into my balances."` 之后补一句直译，无评价词、不触碰 `REMOVED_WORDING`：
   - `"If the cell is already air, it does not use the tool and ends as done (data includes already_air: true)."`
 
-### D-5 依据与原创决策声明（AGENTS §2.2 第 8 条）
+### D-5 依据与原创决策声明（AGENTS.md §2.2「证据优先决策」）
 
 - **外部依据**（`dig-air-cell.md` §4 只读核实源码）：
   - **mineflayer**（PrismarineJS，`lib/plugins/digging.js`）：`dig()` 只拒 `null` 与挖掘时长为 `Infinity`，不单独拒空气，完成条件以该格 `blockUpdate` 变为 type 0（空气）判定。
@@ -152,7 +152,7 @@ flowchart TD
 4. 把前置 `look` 挪到 `World.tool_definition/2` 之前 → T-4 红（非法 `tool_id: 999` 对空气格变 `done`）。
 5. 若采 L-B，去掉 `npc_dig_cell` 日志行 → T-1 红。
 
-最小充分说明（AGENTS §3 第 14 条）：产品改动仅落在 `dig_cell.ex` 一处，不触碰 `gather.ex` / `expand.ex` / `route.ex` / `mind.ex` / `World`，因此 T-1–T-4 直接证伪本次新增分支与边界，T-5 仅回归直接调用或校验 `dig_cell` 的四个测试文件，不盲目扩跑无关 app 或整套 suite。
+最小充分说明（AGENTS.md §3.1「测试设计与验收」）：产品改动仅落在 `dig_cell.ex` 一处，不触碰 `gather.ex` / `expand.ex` / `route.ex` / `mind.ex` / `World`，因此 T-1–T-4 直接证伪本次新增分支与边界，T-5 仅回归直接调用或校验 `dig_cell` 的四个测试文件，不盲目扩跑无关 app 或整套 suite。
 
 ## 六、实施次序
 
@@ -170,7 +170,7 @@ flowchart TD
 1. **每次 `dig_cell` 多 1 次单格 `look` 往返**：`dig_cell` 仅在路线挖掘或模型单格调用时执行，体量极小（M-3h..M-3j 合计 18 次运行共 57 次，平均每次运行 ~3 次），单格 `World.material_snapshot/4` 开销可忽略。
 2. **超过 `Perception.reach()`（32 m）的目标格错误码变化**：改前走 `mine/3` 射线返回 `blocked`；改后因现行 `Perception.prepare/2` 对超距 `look` 返回 `nil` → Body 回 `invalid_command`（D-2）。`find_route` 产出的 `dig_cell` 都在站位相邻格（≤ 2 m），正常路线不会触发；模型手填 > 32 m 坐标时会看到 `invalid_command`。若日后需要更直观的超距原因，应在 `Perception.prepare/2` 统一为 `look` 拆出 `:too_far`（另议，不在此顺手改 `Perception`）。
 3. **工具射程（6 m）外但感知范围（32 m）内的空气格、以及保护区内的空气格**：均直接返回 `done`（`already_air: true`），不验工具射程、不触保护区写门（D-2）。因未对世界做任何修改，语义安全且与“已是空气即无需动手”一致，但在文档中写明，免得调用方误以为 `already_air: true` 隐含“在工具射程内”或“有写入权限”。
-4. **`look` 与 `mine/3` 之间的并发窗口**：若 `look` 时非空，但在进入 `mine/3` 的极短窗口内被另一角色挖成空气，仍会由 `mine/3` 返回 `blocked`；若 `look` 时为空返回 `done`，之后被另一角色填上，由后续移动 / 动作按权威裁决。按 AGENTS §2.2 第 7 条，不为罕见并发窗口增加重试循环。
+4. **`look` 与 `mine/3` 之间的并发窗口**：若 `look` 时非空，但在进入 `mine/3` 的极短窗口内被另一角色挖成空气，仍会由 `mine/3` 返回 `blocked`；若 `look` 时为空返回 `done`，之后被另一角色填上，由后续移动 / 动作按权威裁决。按 AGENTS.md §2.2「极简哲学·禁止过度防御与过度兜底」，不为罕见并发窗口增加重试循环。
 5. **新日志事件与旧切片脚本**：若采 L-B 新增 `npc_dig_cell`，现行 M-3j 冻结切片白名单（4 种事件）不含它，不会报错或破坏既有解析，但要到下一轮 harness 更新白名单后才会落进 `node-npc.log`（§八 第 4 条）。
 6. **与以往用户决定冲突的事实：无。** 核实并确认 `dig-air-cell.md` 末节的核查结论：已查过 `docs/10-active/cross-cutting/*npc*` 中提到 `dig_cell` 的 9 份稿（三循环框架稿、路线与传送稿、四层框架稿、M-3e 稿与附录、输出约束段稿、gather 面心瞄准稿、gather `out_of_reach` 稿、M-3j 稿）。逐项核对相关用户决定：
    - **U-32**（三循环稿第 455 行、路线稿第 122 行，“敲到成空气为止、不按估计封顶”）：与 ①a“已是空气即目标已达成”一致；

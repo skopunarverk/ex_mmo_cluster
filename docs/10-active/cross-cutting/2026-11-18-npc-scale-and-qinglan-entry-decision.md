@@ -42,7 +42,7 @@
   ——同类架构的成本随人数与模拟时长线性增长，是实打实的门槛。本稿据此把“每 NPC 每小时 token”列为进青岚前必须量出的数。
 - Google SRE Book，*Handling Overload*（sre.google，2026-11-18 核对）：服务按客户定额（“define per-customer quotas”），
   过载时“accept only the requests that it can process and reject the rest gracefully”，并按重要性先拒低优先级请求。
-  本仓已有的对应物是 Finch 两条车道（交互优先、后台排后）。本稿**暂不**在产品里加额度：没有失败证据前不预建兜底（AGENTS §2.2.7）；
+  本仓已有的对应物是 Finch 两条车道（交互优先、后台排后）。本稿**暂不**在产品里加额度：没有失败证据前不预建兜底（AGENTS.md §2.2「极简哲学·禁止过度防御与过度兜底」）；
   先量（§5 M-4），若量出的成本或速率超过 §6 D-3 定的预算，再按这条依据加“每 NPC / 全局”的额度，届时另写稿。
 - 生产限额模拟沿用青岚手册 §2.6 的做法：本机 `docker run --memory 4600m --memory-swap 4600m --cpus 1.8`、`ERL_FLAGS=+S 2:2`。
 

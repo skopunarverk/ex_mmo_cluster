@@ -48,8 +48,8 @@
 | 编号 | 决策 | 依据与取舍 |
 |---|---|---|
 | **D1** | 一期原样迁移 P1 7 型模型（含 `CalendarClockMultiplier` 与 `EvaluateSeasonAppearance`），二期再重构多气候带 NHMM | 迁移与换模型正交（`AGENTS.md §2.2 #5`）；保留 `GoldenP0`/`GoldenMonths` 作为逐字节 oracle；先旧夹具验移植、后切新 Atlas V2 导出不混淆 |
-| **D2** | `WeatherFrame` 线协议彻底删除 `regime` 与 `segment_index`，只传物理与四季呈现语义通道 | 客户端 UDS/UDW 不消费天气型；调试看段号与天气型走服务端 `VoxelRegion.Weather.status/1` 与结构化日志（`AGENTS.md §3.1`） |
-| **D3** | 订阅采用 OTP `:pg` 进程组 + `Weather` 启动／重启主动广播；帧序依赖有序 QUIC `:control` 流“最后到达即生效”，删去全局单调 `revision` | QUIC 单流保证 FIFO（RFC 9000 §2.2），切 Scene 另有 `identity` 隔离；避免 NTP 回拨／重启丢 `prev` 导致的假单调与第二套正确性协议（`AGENTS.md §2.2 #9`）；`:pg` 由 owner 自维护活性（`AGENTS.md §2.1 #2`） |
+| **D2** | `WeatherFrame` 线协议彻底删除 `regime` 与 `segment_index`，只传物理与四季呈现语义通道 | 客户端 UDS/UDW 不消费天气型；调试看段号与天气型走服务端 `VoxelRegion.Weather.status/1` 与结构化日志（`AGENTS.md §3「先定义可观测面」`） |
+| **D3** | 订阅采用 OTP `:pg` 进程组 + `Weather` 启动／重启主动广播；帧序依赖有序 QUIC `:control` 流“最后到达即生效”，删去全局单调 `revision` | QUIC 单流保证 FIFO（RFC 9000 §2.2），切 Scene 另有 `identity` 隔离；避免 NTP 回拨／重启丢 `prev` 导致的假单调与第二套正确性协议（`AGENTS.md §2.2「自然数据流」`）；`:pg` 由 owner 自维护活性（`AGENTS.md §2.1「自维护不变量」`） |
 | **D4** | 离线降水标定迁入 `mix voxim.weather.export`，直接复用 `MmoContracts.Weather`（一期沿用 200 年模拟同口径，二期可换半马尔可夫解析式） | 删除客户端 C++ 生成器后 UE `Simulate` 不复存在；用 `mix` 复用唯一权威模块严格遵守 DRY/SSOT，并写入 `generator_fingerprint` |
 | **D5** | P2 空间天气采用“宏观帧 + 权威天气对象 + 双端纯函数 `modulate()`”；一期不预写 P2 代码、不预留空字节，仅固定三处低成本边界 | ① 帧语义标注为参考海拔 `z_ref` 的宏观背景值；② 服务端拆出 `sample_climatology(climate, x_m, z_m, doy)` 与 `sample_at(server, pos, t_us)`（一期忽略坐标）；③ GM 覆写建模为覆写层（`scope: :world`） |
 
@@ -223,7 +223,7 @@ time_of_day  = (day_mod_us / 3_600_000_000.0) * 100.0    // [0.0, 2400.0)
 - **GM 覆写层（不冻结未覆写字段）与 Test-only 开关**：
   - `set_override(server, overrides, scope: :world, transition_s: 10)` 与 `clear_override(server, scope: :world, transition_s: 10)` 在入口按白名单校验字段名、类型与合法域；局部覆写仅覆写指定字段，其余字段（如气温、月份、季相、风速）在每拍继续沿自然轨道演化；`clear_override` 过渡终点求值绝不把未来裁剪后的段表写回 `state.track`。
   - `config/runtime.exs` 解析 `VOXIM_TEST_WORLD_CLOCK_OFFSET_S`、`VOXIM_TEST_DAY_CLOCK_MULTIPLIER`、`VOXIM_TEST_WEATHER_CLOCK_MULTIPLIER`、`VOXIM_TEST_CALENDAR_CLOCK_MULTIPLIER`（含 `:i64`/`:u32` 边界校验，非默认即打 warning 日志，生产禁设）。
-- **可观测面（`AGENTS.md §3.2`）**：
+- **可观测面（`AGENTS.md §3「先定义可观测面」`）**：
   - `VoxelRegion.Weather.status/1` 返回 `source`、`clock`、`current_segment`（含内部 `index`、`regime`、`variant`）、`current_sample`、`frame`、`subscriber_count`、`climate_blake3`、`generator_fingerprint`、`override`。
   - 结构化日志覆盖：启动气候身份与指纹、段切换（记 `index`、`regime`、`month`）、GM 覆写设置/清除、Weather 重启广播、Test-only 开关告警。
   - `NpcServer.Runtime` 观察增加 `weather`（经 ETS 无锁 `sample_at` 读取，含 `month`、`air_temperature_c`、`precipitation_mm_per_h`、`snow_share`、`wind_speed_mps`、`wind_direction_deg`、`cloud_coverage`、`fog`、`thunder_lightning`、`relative_humidity`），并与 `WorldClock` 共享 `WorldTime.configured()` 与 `ServerTime.server_us/0`。

@@ -1,6 +1,6 @@
 # NPC 底座修复、唯一能力表（SSOT + 白名单）与原生 Elixir 四层心智产品化（2026-12-01）
 
-> **分类**：NPC 产品化与能力收敛实施决策稿（`AGENTS.md` §3.8）。
+> **分类**：NPC 产品化与能力收敛实施决策稿（`AGENTS.md` §3「阶段性改动先有决策稿」）。
 > **状态**：**用户已批准（2026-12-01：“认可，按你的计划开始”），实施中。**
 > **上位文档**：
 > - 四层总框架稿 [`2026-11-25-npc-four-layer-framework-decision.md`](2026-11-25-npc-four-layer-framework-decision.md)
@@ -70,7 +70,7 @@ flowchart LR
   - `%Voxel.Relocate{}` → 立即终止在途 `move_to`（返回 `rejected :relocated` 或清空当前寻路路径），不让死亡复活后的 NPC 继续朝旧坐标瞎走；
   - `%Movement.SpeedScale{}` → 缓存 `state.speed_scale` 供 `govern/3` 遵循冻伤/施法限速；
   - `%Session.BodyState{}` → 检测关键状态跃迁（`status` 变为 `:dying`/`:dead`/复活、出现或解除 `nutrition.hunger` 或热/冷/机械伤病、生命显著下降）时触发 `think(state, {:body_changed, summary})`；
-  - `Body.observe/1` 公开只读 `body_state` 与 `caster` 字段，打通 CLI/日志可观测面（AGENTS §3.2）。
+  - `Body.observe/1` 公开只读 `body_state` 与 `caster` 字段，打通 CLI/日志可观测面（AGENTS.md §3「先定义可观测面」）。
 
 ### P-2：液体探测射线修复与 `Perception` / `WorldRequest` 补齐
 - **修 `probe_toward` 穿透液体 Bug**：

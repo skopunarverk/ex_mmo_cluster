@@ -1161,7 +1161,7 @@ defmodule VoxelRegion.World.Structures do
   defp to_record(%{structure: s} = entry), do: %{entry | structure: Structure.to_record(s)}
 
   @doc """
-  World 恢复后一次校验持久化的结构记录并换成运行值（持久化加载是信任边界，AGENTS §2.2-6）。记录损坏、物理体或动态字段
+  World 恢复后一次校验持久化的结构记录并换成运行值（持久化加载是信任边界，AGENTS.md §2.2「极简哲学·信任边界校验一次」）。记录损坏、物理体或动态字段
   不合法、或 `last_tick ≠ commit_tick` 时抛出带原因的错误：恢复出一个与提交拍号不一致的结构就不能“从下一拍继续”。
   已冻结人物命中交付的结构（条目带 `delivery`）不再步进，拍号停在冻结时，不按这条核对。
 

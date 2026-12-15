@@ -74,7 +74,7 @@ flowchart LR
 | Saltzer & Schroeder 1975 设计原则 | complete mediation（每次访问都检查）、fail-safe defaults、economy of mechanism | 通用 | 这正是要把空间检查放到"每笔事务的实际写集"上的理由：检查对象是事务真正写了什么，而不是每个操作自己声称会写什么。 |
 | WorldGuard（Minecraft 区域保护，成熟的游戏实践） | `build` 标志覆盖挖、放等全部改动；"members and owners can build and non-members can't by default"；flags "are not player-specific"，活塞、TNT 引起的方块变化同样按位置判定 | 体素世界的区域保护 | **采用其思路**：保护按"哪个格被改了"判定，与哪种工具、哪条消息无关。它是在方块变化事件这一层统一拦截，而不是在每种工具里各写一遍。 |
 | Google Zanzibar / ReBAC | 关系图（谁是谁的成员）、全球一致性 | 海量对象与共享关系 | **暂不采用**：当前持有者只有角色和 `:reserved` 两种，还没有组织或成员关系。将来出现"公会成员可建"时，再把 holder 扩展为关系查询，只改 `Access` 一处。 |
-| AWS Cedar、OPA（策略语言 / 外置引擎） | 可分析的声明式策略、与代码分离 | 多团队、策略需独立发布 | **不采用**：规则少，而且需要与 World 状态同步求值；外置引擎会多一跳和一套新语言，违反 AGENTS §2.2.7（不过度设计）。 |
+| AWS Cedar、OPA（策略语言 / 外置引擎） | 可分析的声明式策略、与代码分离 | 多团队、策略需独立发布 | **不采用**：规则少，而且需要与 World 状态同步求值；外置引擎会多一跳和一套新语言，违反 AGENTS.md §2.2「极简哲学」（不过度设计）。 |
 | Elixir 生态 Bodyguard（`Policy.authorize(action, user, params)`） | 每个上下文一个 policy 模块，返回 `:ok | {:error, reason}` | Phoenix 上下文 | **借鉴其接口形状**：`Access.authorize(principal, action, resource)`，不引入依赖。 |
 
 来源：
@@ -170,7 +170,7 @@ sequenceDiagram
 - 不做运行时可改的规则引擎、策略 DSL 或外部授权服务。
 - 不做角色分配数据库或组织 / 公会关系。等到出现真实需求，再在 `Access` 里加 holder 求值。
 - 不对 BEAM 内部调用做签名或令牌校验。
-- 不在内部链路重复校验：两个执行点之外不再出现 `Protection.permitted?` 调用（AGENTS §2.2.6）。
+- 不在内部链路重复校验：两个执行点之外不再出现 `Protection.permitted?` 调用（AGENTS.md §2.2「极简哲学·信任边界校验一次」）。
 
 ## 6. 迁移计划
 

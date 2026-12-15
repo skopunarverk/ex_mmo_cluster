@@ -181,7 +181,7 @@ sequenceDiagram
 
 ## 7. 可观测性与 CLI 调试面（先定义再实现）
 
-遵循 `AGENTS.md §3.1–§3.6`：
+遵循 `AGENTS.md §3「先定义可观测面」与「用户交互三入口覆盖」`：
 1. **结构化日志事件**：
    - `economy_ledger_commit`：`tx_id`, `idempotency_key`, `kind`, `accounts`, `deltas`, `total_check=0`
    - `economy_settlement`：`settlement_id`, `kind`, `stage(reserved|world_ok|world_err|committed|aborted|reconciled)`, `world_seq`, `reason`

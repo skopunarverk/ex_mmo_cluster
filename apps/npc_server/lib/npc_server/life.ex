@@ -208,7 +208,7 @@ defmodule NpcServer.Life do
   # 记忆任务槽（写 Hindsight、刷认识、读认识）失败后的重试退避：起点 30 秒、每次翻倍、上限 5 分钟，
   # 再乘一个按 cid 稳定的 0.75–1.25 抖动。原来 `job_error` 一置上就再也不会自动起槽——一次 Hindsight 抖动
   # 会让这个 NPC 在本进程生命周期里永久停止写记忆，而且没有告警（见召回隔离决策稿 S11 的亚稳态与
-  # AGENTS.md §2.1 第 2 条：活性必须由 owner 自己维护）。退避状态只在内存，Life 重启即从头算。
+  # AGENTS.md §2.1「自维护不变量」：活性必须由 owner 自己维护）。退避状态只在内存，Life 重启即从头算。
   @job_retry_ms 30_000
   @job_retry_max_ms 300_000
   # 待写片段的硬上限（见 `cap_fragments/1`）：写盘后报告实际淘汰的最旧片段。

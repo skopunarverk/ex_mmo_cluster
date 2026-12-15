@@ -40,7 +40,7 @@
 - owner 模块：`mind`；`accept`、`outer`、`render`、`decide`、`slot`、`inner` 与测试、诊断脚本只改调用。
 - 可观测面：无（文字不变）。
 - 依据：AGENTS §2.2 第 2 条（同一写法只定义一次）。
-- 原创决策：否。测试：纯重构，现有用例不改期望全过；harness 里不再有 `def _moment`（AGENTS §3 第 14 条，不加新用例）。
+- 原创决策：否。测试：纯重构，现有用例不改期望全过；harness 里不再有 `def _moment`（AGENTS.md §3.1「测试设计与验收」，不加新用例）。
 
 ### D-1 交 Jev 的那一问里，被判事实之后接一句“计划里等到点的条目里最早的那条、还有多久”
 
@@ -88,12 +88,12 @@
   - walled-2 outer9：t36（“Walk to the plaza (20.5, 42.5) early and stay there until about 20:00”）同样只列三档（seq 636、652）；r1 推理（seq 645）“"stay until about 20:00" needs ~7400 seconds. But values listed only up to 600. Maybe I can't pick arbitrary — the tool says values must be from listed ones?”，回答 “I'll take the 10-minute stay…”，什么都没写；Jev 再答 none_fits（seq 653，0.77），帧作废（seq 655）。outer11 r2（seq 711）只能把值写进日程的说明：“Values to use: x = 20.5, z = 42.5, seconds = 7100 (so it runs to about 20:00).”——没有程序读这一句。
   - 断点不只是“列不出想要的值”：两次回答说的 600 本来就在列表里；断在表思考对时长的打算在心智里不留痕迹，重问时 Jev 看到的心智与候选都和上一次相同，于是答得一样。所以打算的时长要进条目、在候选文字与推送心智里看得出来（D-4 第 3 条、D-5 第 2 条）。
 - 定了什么（用户 2026-11-28 定：表思考产出待办时必须带着时长，即待办结构加一个字段，§一 ②′）：
-  1. **`add_todo` 多一个必填字段 `how_long`**：这一条打算花多久，单位游戏秒；schema 用 `formats.WAIT_SECONDS`（复制，整数 1–86,400，加一句 description），照 `m3_mind_ops` 里 `parent`、`after` 的写法进 `required`，**不可为空**。超界、非整数、缺这一项由工具参数的本地 schema 校验拒（现有路径，整条待办不进、原因交回同一会话），接纳边界不再查（AGENTS §2.2 第 6 条）。
+  1. **`add_todo` 多一个必填字段 `how_long`**：这一条打算花多久，单位游戏秒；schema 用 `formats.WAIT_SECONDS`（复制，整数 1–86,400，加一句 description），照 `m3_mind_ops` 里 `parent`、`after` 的写法进 `required`，**不可为空**。超界、非整数、缺这一项由工具参数的本地 schema 校验拒（现有路径，整条待办不进、原因交回同一会话），接纳边界不再查（AGENTS.md §2.2「极简哲学·信任边界校验一次」）。
   2. **只加在待办上**：日程条目自带时段，时长由“到时段结束”给（M-3f D-6）；一次性指令直接写值。用 `add_todo` 写的步骤（带 `parent`）也是待办，各带各的。
   3. **写下就不变**：存在待办记录里，与 `what` / `why` / `how` 一样只在接纳时写一次（总框架稿：条目只有 add / close 两种写）；读取 `store.how_long_of(snap, node)`（待办 → 值；日程、一次性指令 → None）。要改时长照 `close_todo` 现有说明 “To change an item, close it and add a new one.”——补槽时也一样：关掉重写一条带新时长的待办，旧帧作废，新条目开帧时第一次列举就有它。
   4. **作用域只是条目自己**：只在帧所属的那个条目（`frame_binding[帧].node`）的 duration 槽里读，不传给子步骤、不取祖先的——与 M-3f D-6 取祖先时段不同：时段约束子孙（F-7），“打算花多久”是这一条自己的事。
   5. **是打算，不是估算**：名字不带 `estimated_`；不作执行时限，帧做得比它长或短都不判失败（`npc-estimates-are-reference`）；只作这一条时长槽的一个候选。
-  6. 不查待办的方式有没有时长参数：没有就没人读，无害，记读数（§2.2 第 7 条）。
+  6. 不查待办的方式有没有时长参数：没有就没人读，无害，记读数（AGENTS.md §2.2「极简哲学」）。
 - 取代的做法：原稿另起心智原子 `note_how_long` 往开着的条目上写、可覆盖（条目上的可写栏）。用户的定法少一个原子、少一种写操作，“条目接纳后不变”不破，值从第一次列举起就在、不必先 none_fits 再补槽。原稿比较过的另一种（像 `note_region` 的命名、全局表）仍不取：别的条目的 duration 槽会列出与它们无关的值，名字没有读者。
 - owner 模块：`formats`（`add_todo` schema、`OUTPUT_TEXT["add_todo"]` 一句与例子）；`store`（待办记录带 `how_long`、`how_long_of`）；`accept`（照现有 `add_todo` 路径交给存储，不另查）。
 - 可观测面：`session_end.accepted`（`add_todo` 实参含 `how_long`）；心智快照里的待办记录。
@@ -145,7 +145,7 @@
 - 定了什么：`_handed`（已交出、执行槽还没提交 `run` 的帧）只按每轮开头读的快照收（`decide.py:272-273` 不变，凭执行槽提交的 `frame_progress run` 判断），**不再按收到的 `StepDone` / `FrameEnded` 清**（删 261-262 两行）。够用的理由：`_handed` 非空时决策循环发不出 `FrameStart(preempts=…)`，已交出的帧不可能不经它看到“在跑”就重新挂起。`_ending`（`decide.py:264`，按收到的 `FrameEnded` 清）形状相同：实施时先确定复演，复演得出照同一原则改，复演不出写清理由。（第 9f 步：复演得出——挂起帧时段过了、决策循环落后，作废后才取到它被挂起时的 `FrameEnded(suspended)`，改前凭它收掉 `_ending`，结局还没落地就算卡住，落地后同一终态又请一次；改为每轮按快照收，认执行槽写下的结局事实 `_outcome_written`。）
 - owner 模块：`decide`（只改这一处与模块说明半句）；消息、存储、执行槽、契约都不改。
 - 可观测面：`frame` 日志里同一帧 `FrameStart` 的次数（应为每次进槽恰一次）；J-0。
-- 依据：AGENTS §2.2 第 9 条（自然数据流：派生结论从唯一序列与既有 fence 推导，收件箱不作第二真值）、§2.1 第 2 条（自维护不变量）。
+- 依据：AGENTS.md §2.2「自然数据流」（自然数据流：派生结论从唯一序列与既有 fence 推导，收件箱不作第二真值）、AGENTS.md §2.1「自维护不变量」（自维护不变量）。
 - 原创决策：否（按既有纲领删掉第二真值）。
 - 测试：先红的确定用例放 `test_decide`（控制两条消息的投递次序，断言迟到的 `FrameEnded(f, suspended)` 之后决策循环不再发第二条恢复），改前确定地红；`test_decide.test_a_suspended_frame_resumes_without_a_question` 的夹具没经抢占就挂起帧（产品走不出的次序），补一轮 `StepDone(f, 1)`。另：`test_run` 的 V-11（M-3f）偶发是测试的时机假设（睡眠帧在槽里只待几毫秒、期间不一定有带“已开始的调用”的渲染），改成次序确定，不放宽。
 
@@ -170,7 +170,7 @@ flowchart TD
   end
 ```
 
-## 五、原创决策汇总（AGENTS §2.2 第 8 条；实施前报用户）
+## 五、原创决策汇总（AGENTS.md §2.2「证据优先决策」；实施前报用户）
 
 | 编号 | 决策 | 检索范围 | 现有做法为什么不直接适用 | 风险 | 不变量 | 验证 |
 |---|---|---|---|---|---|---|
@@ -251,7 +251,7 @@ D-0、D-1、D-2、D-5 不是原创决策（往现成判断点、视图与约束�
 
 场景、次数与上限同 M-3f（`configs/trapped.json`：表思考会话 30、DeepSeek 240、Jev 600、墙钟 5,400 s、里思考会话 10，每次会话 6 轮；pit / walled 各 3 次，前 2 次小规模）。判定沿用 M-3f 的 J-0–J-16；J-12 的工具表摘要按第 9 步冻结时量的新值；J-15 加问法末行，在实跑计划里写定。
 
-“空档里的事实判停”= 那一轮 `queue` 行里没有可做或挂起的条目、执行槽空、最早的 `waits_for_time` 离此刻 ≥ 180 游戏分钟（门槛只属于读数，不进代码，AGENTS §2.2 第 9 条）。M-3f 基线是分稿只读复算或 `per-link.md`。
+“空档里的事实判停”= 那一轮 `queue` 行里没有可做或挂起的条目、执行槽空、最早的 `waits_for_time` 离此刻 ≥ 180 游戏分钟（门槛只属于读数，不进代码，AGENTS.md §2.2「自然数据流」）。M-3f 基线是分稿只读复算或 `per-link.md`。
 
 | 读数 | M-3f 基线（6 次） | 看什么 |
 |---|---|---|

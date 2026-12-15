@@ -1,6 +1,7 @@
 # Web / Bevy 客户端逻辑归档决策
 
-> 状态：已批准，已实施（实施改动保留在当前工作树，尚未提交）
+> 状态：已批准，已实施。Web / Bevy 归档规则仍有效。
+> 下文的 Voxia 现役身份、GateServer.Codec 协议归属及对应验收流程仅记录决策当时的背景。现仅 [Voxim](../../00-current-truth/design/server/voxim-runtime.md) 在役，Voxia 已归档，Session / Movement / Voxel 线协议归 `mmo_contracts`。
 > 决策日期：2026-07-14  
 > 适用范围：`clients/web_client`、`clients/bevy_client` 及其默认开发、验证、CI、发布入口
 
@@ -58,6 +59,8 @@ flowchart LR
 以下任一行为都不能隐式解冻归档客户端：读取旧代码、修复服务端兼容性、保留 decoder、运行历史回归或维护构建可复现性。
 
 只有用户明确要求重新考虑、开发、验证或发布某个归档客户端时，才能在该任务内临时纳入；若要恢复为长期现役客户端，必须新增或更新客户端策略决策，并同步根准则、current-truth、CI 和默认验证入口。
+
+若用户显式临时启用归档浏览器客户端，须同步保留等价的非 GUI 调试面，包括 `window` 命令入口、结构化 observe 日志与可导出的运行时快照。
 
 ## 7. 验收标准
 

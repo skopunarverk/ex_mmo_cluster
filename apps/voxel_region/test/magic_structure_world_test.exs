@@ -2097,7 +2097,7 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     assert_in_delta debt(persisted(c, lamp)), release_dose(before, energy, d), 1.0e-6
     refute Map.has_key?(last_thermal(c).thermal, :structure_releases)
 
-    # 故障注入（只测试，持久化加载边界 AGENTS §2.2-6）：把撞墙后那份 thermal 的释放能量改成负数，作为最新一笔事务追加，
+    # 故障注入（只测试，持久化加载边界 AGENTS.md §2.2「极简哲学·信任边界校验一次」）：把撞墙后那份 thermal 的释放能量改成负数，作为最新一笔事务追加，
     # World 启动时 `Structures.restore/1` 显式拒绝，不带着非法队列继续。
     :ok = stop_supervised(:world)
     [event] = stored.thermal.structure_releases

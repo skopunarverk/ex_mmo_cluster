@@ -45,7 +45,7 @@ doc_type: architecture-decision
 ### 1.3 非目标（本阶段刻意不做）
 
 - **不取代微观产权层**：主权层不管单格体素挖放、不重写物理绝热边界，那些继续由 `VoxelRegion.Protection` 与 `VoxelRegion.Access` 独占。
-- **不做复杂议会选举/立法脚本引擎**：政体权力通过有限、确定的原子权限位与结构化策略字段（安全等级、税率、建地政策）表达，不发明策略 DSL（遵守 `AGENTS.md §2.2 #7`）。
+- **不做复杂议会选举/立法脚本引擎**：政体权力通过有限、确定的原子权限位与结构化策略字段（安全等级、税率、建地政策）表达，不发明策略 DSL（遵守 `AGENTS.md §2.2「极简哲学」`）。
 - **不把多世界联邦海关揉进主权层**：T0/T1/T2 跨世界信任边界归 [`2026-12-08-qinglan-federated-worlds-concept-design.md`](./2026-12-08-qinglan-federated-worlds-concept-design.md)，本设计每个 `VoxelRegion.World` 域各自维护本地主权分区与产权。
 - **不与当前已落地的 `MmoContracts.Relation` 敌我五关规则打架**：冒险者公会不介入敌我解析；玩家公会/联盟/国家沿用并自然扩展既有五关解析。
 
@@ -319,7 +319,7 @@ stateDiagram-v2
 
 ## 7. 可观测面（CLI / 结构化日志 / 统计）
 
-按 `AGENTS.md §3.1–3.2`，实现前先冻结以下必出日志与 CLI 观测面：
+按 `AGENTS.md §3「先定义可观测面」`，实现前先冻结以下必出日志与 CLI 观测面：
 
 1. **结构化日志事件**：
    - `org_membership_changed cid=… org_id=… kind=… action=join|leave|role_change perms=…`

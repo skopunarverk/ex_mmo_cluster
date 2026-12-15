@@ -48,7 +48,7 @@
   5. 不写到中心的直线距离与界内的尺寸；不写方位词，只用模型在 “columns (…)–(…)” 里看得到的坐标。外框 `decide.NO_CANDIDATES_FACT`、事实种类、写者、`reason_kind` / `reason_detail` 不变；`find_places` 与点位槽共用 `site_places`（U-25），一起变。
 - owner 模块：`candidates`（`survey_overshoot`、四个常量、`_beyond_one_survey`、`_sources`、`site_places`、模块说明“料源”一段）。
 - 可观测面：`fact.text`、`listing.none_because`；`sites` 日志已记 `window`、`position`、`window_max_offset_m`，可离线复算。不加字段。
-- 依据：事实文字的措辞修正，不是 AGENTS §2.2 第 8 条所指的实质性技术决策；取法依 §2.2 第 3 条（“盖不住”的唯一判据在产品 `Perception.prepare/3`，事实只报它比的那个量，与桥 `window_max_offset_m` 同一口径）与用户口径 `npc-prompt-plain`。
+- 依据：事实文字的措辞修正，不是 AGENTS.md §2.2「证据优先决策」所指的实质性技术决策；取法依 §2.2 第 3 条（“盖不住”的唯一判据在产品 `Perception.prepare/3`，事实只报它比的那个量，与桥 `window_max_offset_m` 同一口径）与用户口径 `npc-prompt-plain`。
 - 原创决策：否。
 
 ### D-2 心智原子 `note_source`：表思考给一处料源记下名字
@@ -81,7 +81,7 @@
      - 查不了（R 超出一次勘察、survey 失败或被拒）：`"not checked just now: "` + 现有原因句（D-1 的 `SURVEY_BEYOND` / `SURVEY_FAILED` / `SURVEY_REFUSED` 填好的那句）。此时 survey 盒子 0 个，记下的照列；`none_because` 只在一个都没列出时写——walled-2 seq 1239 那种情形由此变成可选。
      - 选不选、空不空由 Jev 看着事实判（`npc-estimates-are-reference`：事实交判断者，不作门槛、不自动丢）；选到已空的 → gather 失败 → 现有结局事实，不加新路径。
   4. **同值留它**：与某个 survey 盒子逐值相同时 `_dedupe` 留先出现的 noted 一项（同 M-3g D-4 第 3 条）。
-  5. **不另设界外规则**：第 2 步查定 gather 原子的 `box` 只规定形状、`material` 只是整数，G0 方式的参数同样没有数值界限，没有可比的界；不拿 look 的 512 格上限另作门槛（AGENTS §2.2 第 7 条），不实现“界外不列”。日后参数 schema 有了界限再照 M-3g D-4 第 4 条加（统筹定 2026-11-29）。
+  5. **不另设界外规则**：第 2 步查定 gather 原子的 `box` 只规定形状、`material` 只是整数，G0 方式的参数同样没有数值界限，没有可比的界；不拿 look 的 512 格上限另作门槛（AGENTS.md §2.2「极简哲学·禁止过度防御与过度兜底」），不实现“界外不列”。日后参数 schema 有了界限再照 M-3g D-4 第 4 条加（统筹定 2026-11-29）。
   6. **没记过时**：命名料源为空时 `_sources` 的候选、`skipped`、`none_because` 与改前逐字相同；`listing.order_by` 字符串变（风险 2）。
   7. **仍只由 Jev 选**：选项仍是列出的键 + none_fits；`frame_binding` 只有决策循环写，`note_source` 不碰帧与槽。
 - owner 模块：`candidates`（`_sources`、常量、`ORDER_BY`、模块说明“料源”）。
@@ -129,7 +129,7 @@ flowchart TD
   end
 ```
 
-## 五、原创决策汇总（AGENTS §2.2 第 8 条；实施前报用户）
+## 五、原创决策汇总（AGENTS.md §2.2「证据优先决策」；实施前报用户）
 
 | 编号 | 决策 | 检索范围 | 现有做法为什么不直接适用 | 风险 | 不变量 | 验证 |
 |---|---|---|---|---|---|---|

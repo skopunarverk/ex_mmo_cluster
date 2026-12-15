@@ -16,9 +16,9 @@ R6 / R7 / R10 共 25 次 `recall_timeout`（选择的心智快照召回 10 秒�
 | 甲 | 13（R6 ×4、R7 ×1、R10 ×8） | **我方客户端**：httpc 缺省 profile 内，召回排在同一 host:port 上正被同步 retain 占着的 keep-alive 连接后面，不另开连接；retain 一结束（5–7 ms 后）召回才到 Hindsight，剩余预算不够 | 已证实：逐次对齐（每次预算内都有同步 retain，与 bank 无关）+ OTP 源码 + **E1 实验**（同一 profile 排队、调用方 10,001 ms 超时、请求从未发出；独立 profile 7.7 ms 返回） |
 | 乙 | 12（R10 01:58:42–02:02:58） | **Hindsight 侧**：同一库、同样候选数，FlashRank 重排每候选从 11.5–17 ms 涨到 55–115 ms（6–8 倍）；Hindsight 内部无别的活 | 现象已证实；**谁占了 CPU 没有证据** |
 
-甲类是结构问题：召回（选择在等它，交互式）和写入 / 后台请求（没有人在等，批量式）走同一条连接队列。这正是 AGENTS.md §2.1 第 1 条说的隐藏耦合：改“记忆任务槽什么时候写库”，会弄坏概念上无关的“选择能不能拿到视图”。
+甲类是结构问题：召回（选择在等它，交互式）和写入 / 后台请求（没有人在等，批量式）走同一条连接队列。这正是 AGENTS.md §2.1「系统正交」说的隐藏耦合：改“记忆任务槽什么时候写库”，会弄坏概念上无关的“选择能不能拿到视图”。
 
-## 2. 已有做法（AGENTS.md §2.2 第 8 条；本子会话 2026-11-16 逐条读原文）
+## 2. 已有做法（AGENTS.md §2.2「证据优先决策」；本子会话 2026-11-16 逐条读原文）
 
 调查报告 §7 后半是凭记忆列的，下表每条都由本子会话重新读过原文。读不到的列在表后，**不作为依据**。
 
@@ -28,7 +28,7 @@ R6 / R7 / R10 共 25 次 `recall_timeout`（选择的心智快照召回 10 秒�
 | S2 | Erlang/OTP inets 文档 <https://www.erlang.org/doc/apps/inets/inets.html> | `start/3`：“Dynamically starts an Inets service after the Inets application has been started.”；`How :: inets \| stand_alone`。stand_alone：“not started as part of the Inets application … lose all OTP application benefits”；“linked to the process that started it”；**“The stand_alone option is considered deprecated.”**；`stop/2`：“Stops a started service … or takes down a stand_alone-service gracefully.” | 起停 profile | 不用已弃用的 stand_alone。profile 挂在 inets 应用下，由 npc_server 负责起和停（D-1） |
 | S3 | OTP 源码 `lib/inets/src/http_client/httpc.erl`（GitHub master，<https://github.com/erlang/otp>） | 同步等待 `handle_answer/5`：`after Timeout -> cancel_request(RequestId), …, {error, timeout}`；`start_service(Config) -> httpc_profile_sup:start_child(Config)`；`stop_service(Profile) -> httpc_profile_sup:stop_child(Profile)`；`profile_name(default) -> httpc_manager`，其它 profile `P` 注册为 `httpc_<P>` | 本节点 OTP 29.1.2 / inets 9.8.1（E1 记录）。本次读的是 master，调查报告读过 OTP-29.1.2 tag 的 `handle_answer`，两者一致 | 调用方计时到点会走 `cancel_request`。被 `Task` kill 时不走这一步（D-3a） |
 | S4 | OTP 源码 `httpc_manager.erl`（master） | `select_session`：候选只取 `available = true` 的会话，再过滤 `Length =< Max`（keep_alive 时 Max = `max_keep_alive_length`），取队最短的那条；**有这样的候选就复用，不看 `max_sessions`**。只有 `{no_session, N}` 且 `N < max_sessions` 才开新的持久连接，否则开一条 `connection: close` 的连接。会话 id 是 `{HostPort, HandlerPid}`，并按 scheme 过滤。manager **不 monitor 调用方**（只 monitor handler）。`set_options` 的结果**只存在 manager 进程状态里**（`State#state{options = NewOptions}`），`init` 用记录缺省值 | 同上 | ① 只调大 `max_sessions` 没有用（E1-A 就是 `max_sessions=2`，照样排队）；② 不同 host:port 的请求不会互相挡（§3.3 据此判写日记接口）；③ 调用方被 kill 后，排队中或已发出的请求照常走完，与报告 §2 的三种结局一致；④ **profile 的参数在 manager 重启后回到缺省**（见 S5），影响 D-1 的参数选择 |
-| S5 | OTP 源码 `httpc_profile_sup.erl`（master） | `one_for_one`，`MaxR = 10`，`MaxT = 3600`；profile manager 的子规格 `Restart = permanent`、`Shutdown = 4000`，`StartFunc = {httpc_manager, start_link, [Profile, Dir, inets]}`；`start_child` 只读 `profile` 与 `data_dir`；`stop_child` 先 terminate 再 delete | 同上 | inets 起的 profile 崩了会被 inets 自动重启，但重启后用的是缺省参数。所以**只要用缺省参数，重启前后就一致**，这个不变量由 inets 自己维护（AGENTS §2.1 第 2 条） |
+| S5 | OTP 源码 `httpc_profile_sup.erl`（master） | `one_for_one`，`MaxR = 10`，`MaxT = 3600`；profile manager 的子规格 `Restart = permanent`、`Shutdown = 4000`，`StartFunc = {httpc_manager, start_link, [Profile, Dir, inets]}`；`start_child` 只读 `profile` 与 `data_dir`；`stop_child` 先 terminate 再 delete | 同上 | inets 起的 profile 崩了会被 inets 自动重启，但重启后用的是缺省参数。所以**只要用缺省参数，重启前后就一致**，这个不变量由 inets 自己维护（AGENTS.md §2.1「自维护不变量」） |
 | S6 | 本线实验 E1（`s1r10/recall/e1-results.md`，原始输出 `e1/out-ab/`） | 缺省 profile：快请求进了正忙的 keep-alive 会话队列（`queue_length` 空闲 0 → 在途 1 → 在途 + 排队 2），调用方 10,001 ms `{error,timeout}`，服务端始终没收到它。独立 profile `e1_recall`（**参数全缺省**）：走另一条连接，7.7 ms 拿到 200 | OTP 29.1.2 / inets 9.8.1，与节点同一套 | D-1 的直接证据，而且证明不调参数就够了 |
 | S7 | Dean & Barroso, “The Tail at Scale”, CACM 56(2), 2013, p. 76（PDF：<https://www.barroso.org/publications/TheTailAtScale.pdf>） | “Differentiating service classes and higher-level queuing. Differentiated service classes can be used to prefer scheduling requests for which a user is waiting over non-interactive requests. Keep low-level queues short so higher-level policies take effect more quickly…”（例子是集群文件系统让 OS 磁盘队列保持很浅，自己维护优先级队列）。“Reducing head-of-line blocking … break long-running requests into a sequence of smaller requests…”。“Managing background activities … A combination of throttling, breaking down heavyweight operations into smaller operations, and triggering such operations at times of lower overall load…”。p. 75 “Why Variability Exists?”：Shared resources（“contending for shared resources (such as CPU cores…)”），Queueing（“Multiple layers of queueing … amplify this variability”） | 交互请求与批量请求共用后端 / 队列 | 召回是“有人在等”的一类，retain、refresh 轮询、status 是“没人在等”的一类。D-1 把两类分到不同的连接队列（不同 profile），召回就不会再排到长请求后面。“拆小长请求”（retain 分批）与“后台活动节流”是服务端的事，我方暂不需要（D-2）。乙类的 CPU 争用正是 “Shared resources”，要等证据（D-4） |
 | S8 | Google SRE Book 第 22 章 “Addressing Cascading Failures” <https://sre.google/sre-book/addressing-cascading-failures/> | Deadline：“It’s usually wise to set a deadline.”；“servers spend resources handling requests that will exceed their deadlines … you don’t get credit for late assignments with RPCs”；Deadline propagation：“The tree of RPCs emanating from an initial request will all have the same absolute deadline.”；Cancellation propagation：“reduces unneeded or doomed work”。Retries：“Limit retries per request”；“Always use randomized exponential backoff when scheduling retries.”；“Consider having a server-wide retry budget”（例：每进程每分钟 60 次）；“Retries can destabilize a system”；“avoid amplifying retries by issuing retries at multiple levels”。Queue：“it is usually better to have small queue lengths relative to the thread pool size” | 多层 RPC、后端可能过载 | D-3a 对应 cancellation propagation：放弃的请求要真的被取消，连接关掉，Hindsight 才会在阶段边界停下来。“同一绝对截止时间”在我方每路超时从调用起算时（S1 注）已近似成立，所以不另立整次 deadline（D-3b）。退避加抖动是一般性的推荐，但本线证据显示重试**没有**维持慢段（D-3c），先不加（2026-11-20 已改，见进度同日条目） |
@@ -110,9 +110,9 @@ Jev 的 `TYPESAFE_API_URL` 来自一个含密钥的 `.env`（`env-s1r10.sh` L26�
 | 选项 | 做法 | 评价 |
 |---|---|---|
 | **A 一个召回 profile（建议）** | 只有召回（`recall/3`，含 CLI `context/2`）走专用 profile；其余 Hindsight 请求（retain、ensure、refresh 与轮询、models、status、存档）仍走缺省 profile | 按服务等级分两类（S7）：有人在等的、没人在等的。E1-B 直接证明有效。改动只有适配器一处，加上起停 |
-| B 召回与后台各一个 profile | Hindsight 的请求全部离开缺省 profile | 后台请求也不再依赖缺省 profile（缺省 profile 节点内全局共享，任何 app 都能 `set_options` 改它）。但没有任何证据显示后台请求被别的调用方挡过，多一个 profile 收益是零（§2.2 第 7 条），不建议 |
+| B 召回与后台各一个 profile | Hindsight 的请求全部离开缺省 profile | 后台请求也不再依赖缺省 profile（缺省 profile 节点内全局共享，任何 app 都能 `set_options` 改它）。但没有任何证据显示后台请求被别的调用方挡过，多一个 profile 收益是零（AGENTS.md §2.2「极简哲学」），不建议 |
 | C 每类请求各一个 profile | 选择、反思、规划、retain、存档、刷新各一个 | 没有证据支撑的细分，过度设计 |
-| D 改缺省 profile 的参数 | 例如对缺省 profile `httpc:set_options([{max_keep_alive_length, 0}])` | 缺省 profile 是节点全局的，会改到 Jev、写作以及同节点其它 app 的行为，是跨系统的隐式耦合（§2.1 第 1 条）。而且参数在 manager 重启后会丢（S4、S5）。否决 |
+| D 改缺省 profile 的参数 | 例如对缺省 profile `httpc:set_options([{max_keep_alive_length, 0}])` | 缺省 profile 是节点全局的，会改到 Jev、写作以及同节点其它 app 的行为，是跨系统的隐式耦合（AGENTS.md §2.1「系统正交」）。而且参数在 manager 重启后会丢（S4、S5）。否决 |
 | E stand_alone，每个 Life 一个 manager | `inets:start(httpc, …, stand_alone)` | 官方已弃用（S2），调用方还得拿着 pid。否决 |
 | F 换 HTTP 客户端（Finch / Mint 连接池） | 新依赖 | E1 已证明 httpc profile 就够了，没有换的理由。否决 |
 
@@ -134,7 +134,7 @@ flowchart LR
 - **哪些请求进召回 profile**：只有 `POST /memories/recall`。分法按“调用方此刻在不在等”，不按 bank：甲类里挡住召回的既有经历库 retain，也有反思库 retain（报告 §5.1）。
 - **名字与 owner**：profile 名 `:npc_hindsight_recall`（注册名会是 `httpc_npc_hindsight_recall`，S3）只在 `NpcServer.Life.Hindsight` 里定义一次。这个模块对外给“起 / 停召回 profile”两个函数，`recall/3` 内部用它，调用方不知道有 profile（§2.2 第 3、4 条）。
 - **在哪里起**：`NpcServer.Application.start/2` 在 `Supervisor.start_link` 之前调起 profile 的函数，profile 挂在 inets 的 `httpc_profile_sup` 下（S3、S5）。这样任何 Life 起来之前 profile 已经在了。返回 `{:error, {:already_started, _}}` 视同成功（同一节点内 npc_server 重启时）。其它错误让应用启动失败，不静默（铁律第 8 条）。
-- **参数：全部用缺省**（`max_sessions 2`、`max_keep_alive_length 5`、`keep_alive_timeout 120 s`、`pipeline_timeout 0`）。理由有两条：E1-B 用的就是缺省参数，已证明能消除甲类；`set_options` 只存在 manager 进程状态里，manager 被 inets 重启后回到缺省（S4、S5），用缺省参数则重启前后一样，“召回 profile 长什么样”这个不变量由 inets 的监督自动维护，不需要再写一个进程去盯着补设（§2.1 第 2 条，同时避免 §2.2 第 7 条说的预建自愈）。
+- **参数：全部用缺省**（`max_sessions 2`、`max_keep_alive_length 5`、`keep_alive_timeout 120 s`、`pipeline_timeout 0`）。理由有两条：E1-B 用的就是缺省参数，已证明能消除甲类；`set_options` 只存在 manager 进程状态里，manager 被 inets 重启后回到缺省（S4、S5），用缺省参数则重启前后一样，“召回 profile 长什么样”这个不变量由 inets 的监督自动维护，不需要再写一个进程去盯着补设（AGENTS.md §2.1「自维护不变量」，同时避免 AGENTS.md §2.2「极简哲学·禁止过度防御与过度兜底」说的预建自愈）。
 - **关闭**：`NpcServer.Application.stop/1`（监督树已经停完、没有 Life 在用之后）调 `inets:stop(httpc, :npc_hindsight_recall)`。
 - **重启**：manager 崩溃时，在途或新发的召回显式失败（httpc 调用退出或超时；选择那边表现为发问 worker 退出，Runtime 记 `select_worker_failed`；反思 / 规划记召回失败），inets 随即用同样的缺省参数重启它。不另加重试。
 - **代价**：多几条到 Hindsight 的持久 TCP 连接（回环，不占 UDP，最多约 2 条持久连接，超出时 httpc 用即用即关的连接）。测试用 `--no-start` 时，要在测试 setup 里调同一个“起召回 profile”函数。
@@ -184,7 +184,7 @@ flowchart LR
   ① 异步 retain 跑的是同一份流水线，worker 缺省就在 API 同一进程里，与在线召回没有优先级（S12、报告 §3 第 9 条），Hindsight 的 CPU 一点没少；
   ② 报告 §5.3 已经排除了“同步 retain 在服务端拖慢召回”：在别的连接上的召回能与 retain 同时跑（02:07:53 那一对、01:39:33 那路 SH），retain 期间重排正常（R6 0.4–0.8 s、R10 1–3 s）；
   ③ 甲类的全部 13 次在 D-1 之后都没有机制再发生。
-  改异步没有当前证据支撑，还要动 facts 检查与存档结局两处契约（§2.2 第 7 条）。
+  改异步没有当前证据支撑，还要动 facts 检查与存档结局两处契约（AGENTS.md §2.2「极简哲学」）。
 - **代价**：retain 仍占住记忆任务槽 11–49 s（现状，按设计：槽是串行的）。反思存档与任务槽的 retain 同时在途时，可能在缺省 profile 上互相排队，最长约一次 retain 的时长，远低于 300 s 超时，也没有失败证据。
 
 ### D-3 截止时间与重试节奏
@@ -227,7 +227,7 @@ flowchart LR
   ② 单 NPC 不存在 S9 说的“大家同时退避又同时打回来”；
   ③ D-1 之后甲类没了，重试次数本身会大降；
   ④ D-3a 让放弃的请求真正被取消，报告 §5.2 第 2 点的白算会减少。
-  退避要在树上或 Selector 里记“连续失败次数”这个新状态，是没有当前证据的新机制（§2.2 第 7 条）。
+  退避要在树上或 Selector 里记“连续失败次数”这个新状态，是没有当前证据的新机制（AGENTS.md §2.2「极简哲学」）。
 - 代价：慢段里每 20 s 一次的请求密度不变（约为正常节奏的 1.7 倍）；20 s 短于 uvicorn 的 30 s keep-alive，重试时两路可能在召回 profile 上串行（D-1 的剩余项）。
 - 将来要加时（多 NPC 之前），按 S8 / S9 用 capped exponential backoff + jitter，只在一处（树的重问）做。到时候给出的数字（例如起点 10 s、倍率 2、上限 80 s、full jitter）都是**原创决策**，现在不定。
 
@@ -281,7 +281,7 @@ flowchart LR
 | T-3 | 召回 profile 起停 | 起两次（第二次 `already_started` 视同成功），`:httpc.get_options(:all, :npc_hindsight_recall)` 能读到；停了之后读不到 | 起停函数与幂等 |
 
 测试数据：请求体全部由适配器自己从产品路径生成（`ensure_bank/2`、`retain/2` 的经历条目形状、`recall/3` 的描述），不手写请求。替身的应答用现有 `npc_hindsight_test` 回放的真实 Hindsight 响应字节。替身的延迟只模拟“服务端慢”，延迟时长取自实测量级（retain 11–49 s，按比例缩短到秒级，不改变“比召回超时长”这一关系）。
-范围（AGENTS §3 第 14 条）：只动适配器与 `recollect/3`，所以只加 T-1–T-3，再跑 `npc_hindsight_test` 与 Life 的现有用例。全程只用回环 TCP，不用 UDP。
+范围（AGENTS.md §3.1「测试设计与验收」）：只动适配器与 `recollect/3`，所以只加 T-1–T-3，再跑 `npc_hindsight_test` 与 Life 的现有用例。全程只用回环 TCP，不用 UDP。
 
 ### 7.2 闭环实跑读数（与日计划层补验收同一次；读数与期望写进那次的 `plan.md`）
 

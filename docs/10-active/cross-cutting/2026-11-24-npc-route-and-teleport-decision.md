@@ -47,7 +47,7 @@
 
 更正三循环稿 §10 与 plan §13 的初查：“产品里没有硬度 / 敲不动的现成概念”不对（见上）；传送不借 `gm_teleport`，复用 `relocate/2`。
 
-## 3. 外部依据（AGENTS 2.2.8；2026-11-24 取原文）
+## 3. 外部依据（AGENTS.md §2.2「证据优先决策」；2026-11-24 取原文）
 
 1. **mineflayer-pathfinder**（`PrismarineJS/mineflayer-pathfinder` README）：特性 “Can break/place blocks as part of its deplacement.”“Each movement can have a different cost.”；`Movements` 的 `canDig` “Boolean to allow breaking blocks.”、`digCost` “Additional cost for breaking blocks.”、`placeCost` “Additional cost for placing blocks.”、`blocksCantBreak` “Set of block id's pathfinder cannot break. Includes chests and all unbreakable blocks.”、`dontCreateFlow` “Do not break blocks that touch liquid blocks.”（缺省 true）；结果 `noPath` “no path was found.”、`timeout` “timed out.”。
    **借鉴**：敲、放是寻路里带代价的移动；不能敲的格不走；挨着液体的格不敲。
@@ -111,7 +111,7 @@ flowchart TB
 | 列不出 | 写原因与计数（同 `site/4` 的写法）：超出范围（`region_too_large` / `too_far`，命令即拒）、没有这类路线（`no_path`；规划盒有界、搜索穷尽，不设节点上限，所以不会出现 `search_limit`，§10）、没有能放的材料（`no_material`）、与更简单的一类相同（`same_as_walk` / `same_as_dig`）；被挡格按原因计数（保护区 n、敲不动 n、别人放的 n、挨水 n） |
 | 用途 | 路线槽的列举器；表思考的只读查询（与路线槽同一个函数、逐字同一份回答，同 B-12 `find_places`）。不写世界、不进心智 |
 
-`Path` 的扩展方式：调用方传一个“改格代价”函数（`cell, :dig | :place → 秒 | :forbidden`），`Path` 只负责在搜索里把“敲 / 放之后能站、能迈”按自己的规则判，仍不认识 World、不调 World。代价函数由 npc_server 用 World 的公开只读口（目录、保护区、余额）构造；保护区若 World 尚无公开只读口，由 World 加一个，不穿透内部 state（AGENTS 2.6，实施时核）。
+`Path` 的扩展方式：调用方传一个“改格代价”函数（`cell, :dig | :place → 秒 | :forbidden`），`Path` 只负责在搜索里把“敲 / 放之后能站、能迈”按自己的规则判，仍不认识 World、不调 World。代价函数由 npc_server 用 World 的公开只读口（目录、保护区、余额）构造；保护区若 World 尚无公开只读口，由 World 加一个，不穿透内部 state（AGENTS.md §2 铁律 6「跨 app 不绕边界」，实施时核）。
 
 ### 5.3 方式树节点 `do_listed` 与语义类型 `route`
 
@@ -143,7 +143,7 @@ flowchart TB
 - **原子说明（英文，只写事实）**：大意 “Teleport back to my spawn point, where I first arrived. I must stand still for 10 s; moving cancels it. Afterwards it cannot be used again for 1 hour.” 不写“最后才用”之类判断词（`REMOVED_WORDING` 扫描）。
 - **结局事实**：成功写从哪到哪（坐标）；失败写权威原因。
 
-### 5.6 可观测面（AGENTS 3.2，先定义）
+### 5.6 可观测面（AGENTS.md §3「先定义可观测面」，先定义）
 
 | 位置 | 读得到什么 |
 |---|---|
@@ -196,7 +196,7 @@ flowchart TB
 - 2026-11-24：用户定 U-30（脱困分两层）。统筹核对本地事实（§2，更正初查两处）、取外部原文（§3），向用户提案 D1–D5；用户「全部按推荐来」，定 U-31 与“往框架里填内容、不为特定问题造专门方案”的原则。本稿起草，未改代码、未实跑、未调模型。
 - 2026-11-24：用户确认冷却按游戏钟（「冷却按游戏钟」），§9 第 1 步完成：`SceneServer.Movement.Path.find_with_edits/7`（带权 A*，每个节点带着这一路的改格，后续走法在“原地形 + 改格”上判，所以给出的路线按顺序执行时每步都成立；不保证有改格时全局最省）。World 放普通材料不要求下方有支撑（`world/production.ex` `plant_support/2`“其余材料不看下方”），所以“搭一格过空”是合法走法。冻结样例 `movement_path_cases.json` 加 `edit_cases` 8 条（手算：敲一格成台阶、放一级出坑、只敲不放出不了一维的坑、敲得快就穿墙 / 敲得慢就绕路、禁敲的格绕开且先敲头顶、液体不敲不放、搭一格过空），并把原有 20 条没有 `goal_y` 的样例在“不许改格”下逐条对照 `find/7`。改前红（`path.ex` 换回 HEAD：61 个里新增 30 个失败，原有 31 个过），改后 61 / 61；命令 `wsl.exe -e bash .demo/observe/mixtest-scene.sh test/scene_server/movement/path_test.exs`（worktree 自己的 `_build/test`，OTP 29.1.2 + Elixir 1.20.5）；`mix format --check-formatted` 通过。
 - 2026-11-24：§9 第 2 步完成（新统筹会话；用户授权「继续开新会话做第二步吧」）。提交 `8f28855f`（World 只读口）、`a0d204d3`（Player 传送接口），npc_server 部分与本条同一笔。
-  - **开工核对的三件事**：(a) World 没有保护区的公开只读口——`Access.writable?/3` 要 World 内部的 `state.protection`。按 AGENTS 2.6 在 World 加
+  - **开工核对的三件事**：(a) World 没有保护区的公开只读口——`Access.writable?/3` 要 World 内部的 `state.protection`。按 AGENTS.md §2 铁律 6「跨 app 不绕边界」 在 World 加
     `World.protected_cells(server, cid, cells)`（与写意图同一判定、主体 `{:character, cid}`，保护区常驻内存不装页），`Access` 登记 `:read`、`Closure` 登记无页。
     (b) Player 拿游戏钟：`MmoContracts.WorldTime` 是纯函数；冷却 = 两个墙钟时刻的游戏时间差（墙钟差 × 倍率 24，与 Test-only 偏移无关）满 1 游戏小时，
     从放行时刻起算；起点 `teleported_at_us` 由 Player 持有，随 Scene 移交带走（`@carried_fields`），会话重建清零。(c) 代价单位：走一步 = `1 / speed` 秒

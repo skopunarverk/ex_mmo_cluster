@@ -33,7 +33,7 @@ Task 6 校核补充两条硬事实，是本稿与 Task 5 §A.5 / §D 的差异�
 
 ## 3. 自然数据流
 
-本节是 AGENTS §2.2-9「自然数据流」在本子系统的落地。
+本节是 AGENTS.md §2.2「自然数据流」在本子系统的落地。
 
 ```mermaid
 flowchart LR
@@ -54,7 +54,7 @@ flowchart LR
 | `FarPatch` | 该 patch 的全部候选组件 + 该 patch 的退场组件（一次 show-before-hide 原子交权） | 冻结时算出，与现有切片计数同源 |
 | `BoundaryBatch` | 该 BatchId 的 1 个候选组件 + 同 BatchId 的 live 退场组件 | ≤ 2 toggle |
 
-顺序 = child 原序；尾 child 内先自身 `FarPatch` 单元、再 boundary 批次单元，批次序复用 Merge 中已有的排序规则，**不新增排序规则**。冻结即构造边界：单元写集是合并写集的一份不相交划分，冻结时做一次「不相交并集 == 合并写集」等式校验并具名失败（AGENTS §2.2-6），此后消费侧不再复核。
+顺序 = child 原序；尾 child 内先自身 `FarPatch` 单元、再 boundary 批次单元，批次序复用 Merge 中已有的排序规则，**不新增排序规则**。冻结即构造边界：单元写集是合并写集的一份不相交划分，冻结时做一次「不相交并集 == 合并写集」等式校验并具名失败（AGENTS.md §2.2「极简哲学·信任边界校验一次」），此后消费侧不再复核。
 
 ### 3.2 单游标 + 先判后加预算
 
@@ -193,7 +193,7 @@ InitialScope = (Default && !bSameTargetAlreadyFull && !bLiveFullShellRetained)
 - 2026-08-26（残余，未做）：相邻步实际只有 ~10 个 far patch 需要重建
   （`voxia_layer_interface_build_timing … patches=10`），但 `voxia_far_patch_build_stage_timing`
   仍是 `total_ms=1612 … patch_count=6859`。far target manifest 因此是一个成本与增量不成比例的
-  不可分割单元，按 AGENTS §2.2-9「修复点在上游划分」应单独立项取证，不在本稿范围内。
+  不可分割单元，按 AGENTS.md §2.2「自然数据流」中「修复点在上游划分」应单独立项取证，不在本稿范围内。
 - 2026-08-26（第四轮实施 + 实跑）：按上一条实施后**第一次复跑毫无变化**，日志证明修复被
   自身抵消：判据窗口只覆盖到 `voxia_patch_target_published`，而 far 几何全在关窗之后产生；
   关窗当帧许可掉档，`ShouldRestartUnpacedFarBuild` 在 3 ms 后把一个已跑到 `patch_mesh`

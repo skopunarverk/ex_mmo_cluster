@@ -70,7 +70,7 @@ flowchart LR
 
 ## 6 少资产候选方向（均未批准）
 
-按 AGENTS §2.2.8，下列只是附依据的候选，**不是已批准设计**；任一进入实施都要在 Voxim `Docs/` 另立阶段稿，写可观测面、测试矩阵和验收入口。
+按 AGENTS.md §2.2「证据优先决策」，下列只是附依据的候选，**不是已批准设计**；任一进入实施都要在 Voxim `Docs/` 另立阶段稿，写可观测面、测试矩阵和验收入口。
 
 ### A 走跑转向：Motion Matching + Game Animation Sample
 
@@ -82,7 +82,7 @@ flowchart LR
 
 - 依据：[Control Rig](https://dev.epicgames.com/documentation/en-us/unreal-engine/control-rig-in-unreal-engine) 官方定位含程序化动画与 Full-Body IK；[IK Rig](https://dev.epicgames.com/documentation/unreal-engine/unreal-engine-ik-rig?lang=en-US) 可在动画蓝图里程序化调整。具体 FBIK 求解细节本次只见二手资料，**待读官方 FBIK 页**。
 - 和我们的对应：一个基础姿势配 IK 目标（伸手、指向、注视、放置），覆盖采集 / 建造 / 拆除等，不必一个动作一套资产。这也正是 HAST-SEC "类别 → 片段 → 约束修正"的 UE 对应。
-- 前置：客户端需要知道"谁在对哪个目标做哪类动作"。§3 的显示快照没有这些字段，属于**协议扩展**（铁律 7、§3.8），须先立协议决策稿；表现层只消费已确认的事件，不影响服务端权威。
+- 前置：客户端需要知道"谁在对哪个目标做哪类动作"。§3 的显示快照没有这些字段，属于**协议扩展**（铁律 7、AGENTS.md §3「阶段性改动先有决策稿」），须先立协议决策稿；表现层只消费已确认的事件，不影响服务端权威。
 
 ### C 资产生产：离线文字生成动作再烘焙
 

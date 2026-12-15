@@ -67,12 +67,12 @@ World 进程堆 1269 MB（`erts_debug:flat_size` 按字段；另 536 MB refc 二
 `definition` 的 `cells`、`macro_cells` 保留 VXPD 线格式二进制（14 B/格），在仅有的两处读取时解码：
 `Prefab.runtime_definition` 展开被引用的子定义（玩家／设计器发布新定义）、`Parcel` 导出（`Prefab.encode`）。
 `World.Canopy` 只读 `presentation_bindings`，不受影响。
-解码复用现有 `decode_cells`，数据在发布边界已校验，内部解码不重复校验（§2.2-6）。预期 −236 MB 堆。
+解码复用现有 `decode_cells`，数据在发布边界已校验，内部解码不重复校验（AGENTS.md §2.2「极简哲学·信任边界校验一次」）。预期 −236 MB 堆。
 
 ### D3 安装世代改为盒戳（协议 42，客户端同步）
 
 - 立论：`Parcel.install` 的语义是整盒替换（`target_trees` 清空目标盒内实例，盒内全部格由 parcel 定义），
-  所以“替换即换世代”对盒内每一格成立，用一条 `{box, seq}` 表达，不是为大批量另开流水（§2.2-9）。
+  所以“替换即换世代”对盒内每一格成立，用一条 `{box, seq}` 表达，不是为大批量另开流水（AGENTS.md §2.2「自然数据流」）。
   **凡整盒替换都走盒戳，不设格数阈值**；普通编辑、拼装件放置仍写稀疏 `epochs`。
 - World：新增 `epoch_boxes`（随日志元数据与检查点持久化，回放按 seq 追加）；`Canonical` 提供唯一取值函数 `epoch_at/2`，
   替换现有 `Map.get(state.epochs, cell, 0)`（`canonical.ex`、`parcel.ex` carried_row、`observation.ex` 世代比较）。

@@ -206,7 +206,7 @@ defmodule VoxelRegion.Weather do
     })
   end
 
-  @doc "只读可观测快照（`AGENTS.md §3.2`）：返回内部段号、天气型、订阅者数、气候指纹与覆写状态。"
+  @doc "只读可观测快照（`AGENTS.md §3「先定义可观测面」`）：返回内部段号、天气型、订阅者数、气候指纹与覆写状态。"
   @spec status(GenServer.server()) :: map()
   def status(server \\ __MODULE__), do: GenServer.call(server, :status)
 

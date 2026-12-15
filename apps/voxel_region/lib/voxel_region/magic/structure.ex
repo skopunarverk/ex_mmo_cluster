@@ -389,7 +389,7 @@ defmodule VoxelRegion.Magic.Structure do
     do: %{index: index, id: id, params: params}
 
   @doc """
-  持久化记录 → 运行中结构：持久化加载是信任边界（AGENTS §2.2-6），这里一次校验全部字段，返回 `{:ok, 结构}` 或
+  持久化记录 → 运行中结构：持久化加载是信任边界（AGENTS.md §2.2「极简哲学·信任边界校验一次」），这里一次校验全部字段，返回 `{:ok, 结构}` 或
   `{:error, {:invalid_structure_record, 字段}}`。校验：键集合与 `to_record/1` 完全相同；拍号 `0 ≤ born ≤ last`；
   计价与容量量为正（Φ_cap、修复基值非负）；储能池为整数且运转储能、动能、待沉积泄漏非负（热份额可为负）；
   欠账非负且 `debt_int ≤ debt`；读数是三种已知形态之一；响应符号的下标与 id 在目录 `catalog` 中一致。

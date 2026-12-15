@@ -679,7 +679,7 @@ defmodule NpcServer.NpcLifeDayPlanTest do
     end
 
     # 评审反例：兜底子句只为“不是计划的那一天”（含还没采用过计划）存在；完成的活动不是 `{种类, 对象}` 是调用错误，
-    # 不得被它静默吞掉（AGENTS §2.2-8）。旧形状（批 0b 之前的候选名字符串）同一天、别的日号都要崩。
+    # 不得被它静默吞掉（AGENTS.md §2 铁律 8「显式失败，不静默降级」）。旧形状（批 0b 之前的候选名字符串）同一天、别的日号都要崩。
     test "完成的活动不是 {种类, 对象}：FunctionClauseError，不静默原样返回" do
       plan = adopt!(DayPlan.new(), "R3-r1", 4, 731, :day, 0)
 

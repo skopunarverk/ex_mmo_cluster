@@ -8,7 +8,7 @@
 
 ## 项目概览
 
-基于 Elixir/OTP 的 MMORPG 服务端，Mix umbrella 结构，`apps/` 下 8 个应用。唯一客户端是同级仓库 `../Voxim`（UE5.8）。
+基于 Elixir/OTP 的 MMORPG 服务端，Mix umbrella 结构，`apps/` 下 9 个应用。唯一客户端是同级仓库 `../Voxim`（UE5.8）。
 服务端以单个 `voxim_server` release 部署（`deploy/`）；多个 Scene 由拓扑文件在本机用 `:peer` 另起 BEAM 节点承载，
 体素世界的唯一写者 `VoxelRegion.World` 留在主节点。客户端经 QUIC 连接，可靠消息走 QUIC 流，移动输入与快照走 DATAGRAM。
 
@@ -32,6 +32,7 @@ ex_mmo_cluster/
     ├── gate_server/        # QUIC 连接：解码、鉴权、转发；不持有玩法规则
     ├── scene_server/       # Scene：移动、碰撞历史、AOI、角色身体；移动 NIF
     ├── world_server/       # 会话认领与跨 Scene 移交、Scene 路由、多 Scene 拓扑
+    ├── world_genesis/      # 声明式世界创世与上线运维（清单预检、幂等应用、审计）
     ├── voxel_region/       # 体素世界唯一真值 VoxelRegion.World、授权、物理与分页；热与世界生成 NIF
     ├── npc_server/         # NPC 身体与大脑（走与玩家相同的角色路径）
     ├── auth_server/        # 账号、令牌、邀请（Phoenix）
@@ -57,6 +58,8 @@ Voxim 客户端
 持久化：      data_service（PostgreSQL 账号角色、体素日志与页表）
 ```
 
+[`world_genesis`](../../../apps/world_genesis/README.md) 独立于上述请求链路。Release 在 `auth_server` 之后、`world_server` 之前启动它，配置 `VOXIM_GENESIS_PATH` 时执行创世，失败则阻断开服。
+
 跨 app 只调用公共 API 与 `WorldServer.Movement` 路由，不硬编码节点名或 PID（AGENTS 铁律）。
 
 ## 常用命令
@@ -66,6 +69,7 @@ Voxim 客户端
 ```bash
 mix deps.get                          # 安装依赖
 mix compile                           # 编译全部应用
+mix test                              # 在 umbrella 根目录运行各应用的默认测试
 mix format                            # 代码格式化
 
 # 单 app 测试（通常不需要完整集群）
@@ -80,6 +84,7 @@ mix format                            # 代码格式化
 mix ecto.migrate -r DataService.Repo
 ```
 
+- 根 `mix.exs` 当前没有 `precommit` alias，`mix precommit` 仅适用于 `apps/auth_server`。
 - 测试分级（各 app `test/test_helper.exs`）：默认 `mix test --no-start` 跑快层与集成层，排除 `:slow`；`--only t0` 只跑秒级纯逻辑（`@moduletag :t0`），
   改动后先跑它；`:slow` 是单项实测 ≥ 45 s 的用例（各带 `@tag timeout:`），夜间与阶段验收用 `--include slow` 跑全量，或 `--only slow` 只跑慢层。
   `:oracle`、`:benchmark`／`:bench`、`:sim`、`:realtime`、`:live_llm`、`:live_jev`、`:npc_scale`、`:npc_soak` 需外部环境或属测量，按各测试说明显式运行。
@@ -112,6 +117,7 @@ wsl.exe --cd /mnt/d/hemifuture/ex_mmo_cluster
 - 模块：`PascalCase`，遵循 `{AppName}.{Feature}.{Type}`，如 `SceneServer.Movement.Player`
 - 文件：`snake_case.ex`
 - 结构化日志事件名：`snake_case`，带领域前缀，如 `mmo_session_closed`、`voxel_page_retire_blocked`、`world_access_denied`
+- CLI / 结构化日志按事件选取可观测字段，建议覆盖连接状态、输入意图、移动坐标（movement）、体素目标（voxel target）、区域标识（region id）、消息收发方向与类型、错误原因。
 
 ### 代码风格
 

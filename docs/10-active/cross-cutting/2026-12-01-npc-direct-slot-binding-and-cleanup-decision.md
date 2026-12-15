@@ -98,8 +98,8 @@ flowchart TB
 
 1. **模板与实例严格正交**：L1 经验模板（`EXPERIENCES`）永不存具体实参（守 U-13、`CONTRACT_SHA` 不变）；L2 计划节点（`TREE`）是任务实例，允许携带部分实例化绑定 `bindings`，但不允许冻结世界动态句柄 `site`/`route`/`person`（守 U-25）。
 2. **单写者不破**：`ACCEPT` 永不写 `FRAME_BINDING`，`DECIDE` 永不写 `TREE` 或 `SLOT_ANSWERS`；`fill_slot` 经极薄单写者栏 `SLOT_ANSWERS` 跨越信任边界，由 `DECIDE._slot` 在自然调度流中消费并提交到 `FRAME_BINDING.bound`。
-3. **校验一次、零重复防御（AGENTS §2.2 第 6 条）**：`bindings` 与 `fill_slot.values` 共用 `accept` 里的**同一套槽值校验器**；合法数据在接纳边界一次性规范化（含命名料源/区域核验、多角色成组核验、schema 核验），进入存储后 `DECIDE` 直接消费，不再二次猜形状或兜底。
-4. **自然数据流（AGENTS §2.2 第 9 条）**：`fill_slot` 的消费放在 `Decide._slot` 入口（而非 `MindChanged` 回调 `_release` 里硬塞 `FrameStart`），天然遵守事实优先、`StepDone` 抢占边界、`way_version` 变更作废与 `out_of_reach` 过窗作废，零第二条执行通道。
+3. **校验一次、零重复防御（AGENTS.md §2.2「极简哲学·信任边界校验一次」）**：`bindings` 与 `fill_slot.values` 共用 `accept` 里的**同一套槽值校验器**；合法数据在接纳边界一次性规范化（含命名料源/区域核验、多角色成组核验、schema 核验），进入存储后 `DECIDE` 直接消费，不再二次猜形状或兜底。
+4. **自然数据流（AGENTS.md §2.2「自然数据流」）**：`fill_slot` 的消费放在 `Decide._slot` 入口（而非 `MindChanged` 回调 `_release` 里硬塞 `FrameStart`），天然遵守事实优先、`StepDone` 抢占边界、`way_version` 变更作废与 `out_of_reach` 过窗作废，零第二条执行通道。
 
 ---
 
@@ -287,7 +287,7 @@ DeepSeek 严格模式要求所有 `object` 必须声明 `properties`、全字段
 
 ### D-3 彻底拆除 4 块历史补丁（架构减负，反劣化）
 
-所有 4 块补丁均是“表思考绝不直接填槽”禁令催生的绕路机制；D-1 与 D-2 就位后，它们的存在理由完全消失，必须**同步彻底拆除**（AGENTS §2.2 第 1、2、7 条）：
+所有 4 块补丁均是“表思考绝不直接填槽”禁令催生的绕路机制；D-1 与 D-2 就位后，它们的存在理由完全消失，必须**同步彻底拆除**（AGENTS.md §2.2「极简哲学」与「DRY」）：
 
 | # | 拆除对象 | 原出处 | 劣化 / 实跑无效证据 | 拆除内容 | 替代不变量 |
 |---|---|---|---|---|---|
@@ -357,7 +357,7 @@ DeepSeek 严格模式要求所有 `object` 必须声明 `properties`、全字段
 
 ---
 
-## 四、D-6 外部学术与工业权威依据与原创决策清单（AGENTS §2.2 第 8 条）
+## 四、D-6 外部学术与工业权威依据与原创决策清单（AGENTS.md §2.2「证据优先决策」）
 
 ### 4.1 外部权威依据（均核自本仓已验证原文摘录）
 
@@ -480,7 +480,7 @@ DeepSeek 严格模式要求所有 `object` 必须声明 `properties`、全字段
    - **附属子题**：若采纳方案 A，`close_todo` 是否同步更名为 `close_plan_item`（命名彻底对称），还是沿用 `close_todo` 少改 120 处日志/测试引用？推荐**同步更名为 `close_plan_item`**（架构整洁优先）。
 2. **D-1 F-O-7 定案确认**：带 `bindings` 的方式节点被打断（`interrupted`）后仍回 `ready`（只让 `command` 进 `failed`），因为动态句柄 `site`/`route`/`person` 严禁手填且 `done`/`failed` 已是终态。确认无异议即定案。
 3. **D-5 拟推翻 / 修订的 6 项历史决定确认**：确认同意推翻/修订原“表思考绝不直接填槽”、M-3g `how_long`、M-3h `tried_regions.at` 与 `note_region` 单列点句、M-3i `SLOT_ASKED_AGAIN`、M-3e Q7（8 禁用原子）以及（若选方案 A）F-H-10 暂缓项。
-4. **§4.2 原创决策 O-1–O-3 报备**（AGENTS §2.2 第 8 条）：白名单/黑名单切分、`SLOT_ANSWERS` 栏与 `_slot` 入口消费、合成区域槽自动消解与 B-7 透明绕行。
+4. **§4.2 原创决策 O-1–O-3 报备**（AGENTS.md §2.2「证据优先决策」）：白名单/黑名单切分、`SLOT_ANSWERS` 栏与 `_slot` 入口消费、合成区域槽自动消解与 B-7 透明绕行。
 
 ---
 

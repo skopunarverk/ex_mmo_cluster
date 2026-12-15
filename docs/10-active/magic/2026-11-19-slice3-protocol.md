@@ -1,6 +1,6 @@
 # 符号组合魔法 v2 切片 3：协议“下一个 Hello”决策稿
 
-> 状态：**用户已于 2026-11-20 批准 §12 的 P1–P14（全部按推荐）；未实施。** 编码开工前须等客户端答复 C1/C2/C3/C5。依据 AGENTS.md §3-8：协议扩展先写决策稿，再实施。
+> 状态：**用户已于 2026-11-20 批准 §12 的 P1–P14（全部按推荐）；未实施。** 编码开工前须等客户端答复 C1/C2/C3/C5。依据 AGENTS.md §3「阶段性改动先有决策稿」：协议扩展先写决策稿，再实施。
 > 上游：[`2026-11-19-glyph-v2-server-landing.md`](2026-11-19-glyph-v2-server-landing.md)（下称“落地稿”，§3.2 切片表、§4 D1–D9）、
 > [`2026-11-19-catalog-v5-schema.md`](2026-11-19-catalog-v5-schema.md)（下称“schema 稿”）、[`cast-phases-2026-10-05.md`](cast-phases-2026-10-05.md)（现行施法分段合同）。
 > 设计来源：TheWorldBook `docs/2026-11-19-glyph-composition-game-design.md` v2.10（下称“设计”），§4.2（含 E4）、§11、§12、§14.0。
@@ -51,7 +51,7 @@ flowchart TB
 
 - 原切片 3 合入后：Hello 升版拒绝 Voxim 现行客户端；新客户端发 IR v2，`casting.ex:76` 仍走 JSON，全部 `:invalid_program`。驱散依赖的拟态 id 已从帧里删除（设计 §11.4.6）。
 - 原切片 4 合入后：结构对象能建成，但 `Structure.step` 要到原切片 5 才接热提交，结构没有维持费、不衰竭；飞行终点由射程推导（原切片 6）、驱散剂量（原切片 7）也还没有。
-- 能否让 v1 与 v2 在同一 Hello 下共存？不行：0x82 只有一种布局；按程序首字节分派两种格式是兼容层，违反 Q2“单一实现、无别名”（设计 §14.0 Q2、§2.4）与 §2.2-7。
+- 能否让 v1 与 v2 在同一 Hello 下共存？不行：0x82 只有一种布局；按程序首字节分派两种格式是兼容层，违反 Q2“单一实现、无别名”（设计 §14.0 Q2、§2.4）与 AGENTS.md §2.2「极简哲学」。
 - 结论：**能独立合入 master 的最小单元是 P1 闭环**（设计 §12.2 切片 1 的范围）。分支内部可以再切细，每片独立验收，但都不进入生产根。
 
 ### 2.2 建议的切分（分支 `magic-v2-p1`，从 `magic-v2-slice0` 起）
@@ -69,7 +69,7 @@ flowchart TB
 - 分支每片的验收只证明它声明的范围；在合入 master 前，任何一片都不写成“已进入正式客户端流程”（铁律 10）。
 - Hello 编号不预占（设计 §11.5）：分支取 H+1（现为 45）供联调；若 master 期间被其他功能占用，分支变基后顺延。
 
-**依据**：分支内分片、闭环后一次合入是“长期特性分支”模式；它的已知风险是合并冲突随时间增长（Martin Fowler，*Patterns for Managing Source Code Branches*，martinfowler.com/articles/branching-patterns.html）。本项目不能用“按抽象分支”或功能开关规避，因为线协议只有一个版本（`session/codec.ex:11`），且 `deploy/README.md:96-97` 规定协议变化必须客户端与服务端同版本发布。对策：每片结束后变基到 master，冲突面见 §11。**本节引用未在本稿起草时联网复核，实施前补核**（§2.2-8）。
+**依据**：分支内分片、闭环后一次合入是“长期特性分支”模式；它的已知风险是合并冲突随时间增长（Martin Fowler，*Patterns for Managing Source Code Branches*，martinfowler.com/articles/branching-patterns.html）。本项目不能用“按抽象分支”或功能开关规避，因为线协议只有一个版本（`session/codec.ex:11`），且 `deploy/README.md:96-97` 规定协议变化必须客户端与服务端同版本发布。对策：每片结束后变基到 master，冲突面见 §11。**本节引用未在本稿起草时联网复核，实施前补核**（AGENTS.md §2.2「证据优先决策」）。
 
 ## 3. 字节布局（回答问题 2）
 
@@ -94,7 +94,7 @@ flowchart TB
 | 125 | 2 | `program_len` | u16 | **原拟态 id（125..136，12 B）删除** |
 | 127 | n | `program` | IR v2 字节 | 1 ≤ n ≤ min(目录 `program_max_bytes`, 512)，由 World 的 `Program` 判（设计 §11.4.3 第 8 条） |
 
-- mmo_contracts 只判帧形：长度精确、`action`、`granularity`、方向范数（`codec.ex:178-181`），**不判** n 的上下限与程序内容。程序长度与内容归 World 的唯一信任边界（§2.2-6；落地稿 §3.1“IR 解码不放进 mmo_contracts”）。
+- mmo_contracts 只判帧形：长度精确、`action`、`granularity`、方向范数（`codec.ex:178-181`），**不判** n 的上下限与程序内容。程序长度与内容归 World 的唯一信任边界（AGENTS.md §2.2「极简哲学·信任边界校验一次」；落地稿 §3.1“IR 解码不放进 mmo_contracts”）。
 - 解码结果的 map 去掉 `:semblance` 键；`MmoContracts.Voxel.Codec.intent?/1` 共用同一谓词，NPC 构造请求时不再填该键。
 
 ### 3.2 0x83 施法者状态 v2（下行，161 B）
@@ -209,7 +209,7 @@ program_len:u16, program bytes (IR v2)
 | 删除/结束 | `live` 0 普通删除 / 2 碰撞结束 | 追加 3–13 事件类型（设计 §11.3） | 事件 13“建构中断”没有结构 id（结构从未建成），建议只在施放记录 `fail_step` 表达（W4） |
 | 状态增量 | 无 | 20 B：id 12 + 装载 + 相干 + 标志 + 段掩码 + 温度 u16 + 发光 u16；跨阈值才发、每结构 ≤ 2 Hz | 需要 PropertyBatch 新增字段（`m1_messages` 字段表，`codec.ex:44-61`），属 Hello 范围 |
 
-**观察**：热提交拍长 500 ms（`structure.ex:71-74`，D4）正好是 2 Hz。状态增量随热提交事务的 PropertyBatch 一起发出即可满足“每结构 ≤ 2 Hz”，不需要独立定时器或节流状态（§2.2-9 自然数据流）。
+**观察**：热提交拍长 500 ms（`structure.ex:71-74`，D4）正好是 2 Hz。状态增量随热提交事务的 PropertyBatch 一起发出即可满足“每结构 ≤ 2 Hz”，不需要独立定时器或节流状态（AGENTS.md §2.2「自然数据流」）。
 
 ## 5. 目录下发与 digest（回答问题 4）
 
@@ -266,7 +266,7 @@ UE 作者资产 `DA_MagicCatalogV1` Publish → `Voxim/Content/Voxel/Magic/Publi
 | 配额（Q20、D8） | 每 NPC 4 个结构、全部 NPC 合计 ≤ B × 25%、不享有在场保底：切片 7。NPC 卸载、死亡、生命代次切换断供能链（Q20(a)）只影响〈链〉，〈链〉是 P2，P1 不实现 |
 | owner | 数据形状、请求形状、文案：本切片（3），改 `npc_server` 的 `registry.ex`、`world_request.ex`、`actions.ex` 与测试；会话就绪时的报价校验涉及 `body.ex`，与 NPC 在途会话冲突（§11），建议交 NPC 统筹会话实施，本稿只给契约 |
 
-## 8. 可观测面（回答问题 7，AGENTS §3-2）
+## 8. 可观测面（回答问题 7，AGENTS.md §3「先定义可观测面」）
 
 所有事件都是一行 `Logger`，`snake_case` 键值；不记录程序全文，只记 `program_sha`（sha256 前 16 位十六进制，模板身份见设计 §11.4.3 推论）与字节数。
 
@@ -285,7 +285,7 @@ UE 作者资产 `DA_MagicCatalogV1` Publish → `Voxim/Content/Voxel/Magic/Publi
 
 ## 9. 测试矩阵（回答问题 8）
 
-最小充分（AGENTS §3-14、Voxim `Docs/Testing.md` §1–2）：协议用冻结样本；World 走正常公共入口；不复制产品算法当期望。
+最小充分（AGENTS.md §3.1「测试设计与验收」、Voxim `Docs/Testing.md` §1–2）：协议用冻结样本；World 走正常公共入口；不复制产品算法当期望。
 
 | # | 层 | 文件 | 用例 | 能证伪什么 |
 |---|---|---|---|---|

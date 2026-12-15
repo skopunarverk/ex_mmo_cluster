@@ -16,7 +16,7 @@
 | **决策循环** | 每次从**决策队列**取头部项，问 Jev 一个封闭问题，按答案改执行槽或投思考请求。只用 Jev。 （2026-11-25 被 [总框架稿](2026-11-25-npc-four-layer-framework-decision.md) F-5 改写：决策循环是 L2 的 owner，按节点字段机械开帧与抢占；Jev 只用在三个判断点（事实判停、参数槽选值、评档）。） |
 | **表思考** | 有意识的思考：LLM 会话，能写全部心智原子（日程、待办、经验、日记），能只读查询、召回、`say`。 |
 | **里思考** | 潜意识的整理：LLM 会话，只写经验与文本记忆（认识），不写日程 / 待办，不查询、不 `say`。通用心智稿的“睡眠整合”成为它的一种来源。（2026-11-25 “只写经验”被 [M-3e 稿](2026-11-25-npc-m3e-timeliness-and-way-sources-decision.md) D-9 取代：里思考不写经验，改为评价、丢弃经验与改写认识。） |
-| **决策队列** | 从真值数据**每次现算**的有序视图（不另存，AGENTS 2.2.9）：未判断的事实在前，按时间；其后是此刻可做的待办节点，按档位、再按时刻。 |
+| **决策队列** | 从真值数据**每次现算**的有序视图（不另存，AGENTS.md §2.2「自然数据流」）：未判断的事实在前，按时间；其后是此刻可做的待办节点，按档位、再按时刻。 |
 | **待办树** | 日程与待办的条目可以有子节点：**子目标**（表思考拆的）与**参数槽**（代码按方式签名机械生成的）。“我想做什么”的树；与“怎么做”的经验树不是一回事。 |
 | **参数槽** | 一次调用里一个语义参数（如“地点”“材料”“对象”）的待定值。Jev 从代码列出的候选里挑一个。 |
 | **调用帧** | 一次正在进行的方式调用：所属条目、方式名与版本、已定的实参、执行到第几步。帧走到终态即丢；实参只作为经历留下（U-13 的“实际使用只是记忆”）。 |
@@ -161,7 +161,7 @@ flowchart TB
 
 ### 3.4 决策队列与 Jev 的三种问题
 
-**队列怎么来**（每次现算，不另存；AGENTS 2.2.9“队列只承担运输与调度，不得成为第二真值”）：
+**队列怎么来**（每次现算，不另存；AGENTS.md §2.2「自然数据流」“队列只承担运输与调度，不得成为第二真值”）：
 
 1. 决策游标之后的事实，按时间。**事实总在计划节点前面**（§7 H-3）：事实没有角色写的档位，若由代码给事实定档就是代码在判断（U-10），所以用一条与内容无关的固定规则。
 2. 此刻**可做**的待办节点：日程在自己的时段里、“不早于”已到、未关、所属帧不在执行中。这是客观条件过滤，与“待办表空”是同一个谓词（通用心智稿 §4.6 末条），实现上共用一个函数。
@@ -315,7 +315,7 @@ v1 打的是“经历有多要紧”，这里打的是“自己写的计划有�
 | 新的根节点或子目标被接纳 | 接纳边界 → 重要性评估 | 节点 | 写 `tier`；写完之前该节点不进队列 |
 | 情绪评价、反射 | 系统 → 心智的固定栏 | 不是循环间的消息 | 下一次推送读到 |
 
-实现上（产品化时定）：每个部件是一个进程，消息走 mailbox；mailbox 只是运输（AGENTS 2.2.9），排序与“该做什么”都从心智现算，进程重启后从心智与游标恢复，不依赖 mailbox 里残留的消息。
+实现上（产品化时定）：每个部件是一个进程，消息走 mailbox；mailbox 只是运输（AGENTS.md §2.2「自然数据流」），排序与“该做什么”都从心智现算，进程重启后从心智与游标恢复，不依赖 mailbox 里残留的消息。
 
 ## 4. 与通用心智稿的关系
 
@@ -362,13 +362,13 @@ v1 打的是“经历有多要紧”，这里打的是“自己写的计划有�
 2. **Jason 手册**（Bordini & Hübner，Release 0.9.5，2007-02）。§2.3（第 3 页）：三个选择函数 SE / SO / SI 在抽象语义里 “undefined, hence the choices made by them are supposed to be non-deterministic”；脚注 2 提到可用 “decision-theoretic task scheduling to guide the choices made by the intention selection function”。
    §5.1（第 16–17 页）缺省实现：`selectEvent(Queue<Event> events) { … return events.poll(); }`、`selectOption(…) { … return((Option)optList.remove(0)); }`、`selectIntention(Queue<Intention> intentions) { // … make sure no intention will "starve"!!! return intentions.poll(); }`——都取队首；第 18 页：用户可写 `MyAgClass extends Agent` 重定义 `selectEvent` 等并在 `.mas2j` 里指定。手册未出现 FIFO / round-robin 字样，intention 执行一步后是否放回队尾未写。
    挂起（第 17–18 页）：“waiting for an action feedback makes an intention to become suspended. Only after the feedback from the environment is received, that intention can be selected again for execution”。§4.1（第 14 页）：`requeue` 把事件 “inserted back at the end of the list of events”。
-   **借鉴**：“判断者每次只处理队首一项、队列次序由可替换的选择函数决定”正是 BDI 解释器的形状（U-23）；按优先级定制 SI 有出处（脚注 2），但手册未给做法。缺省代码的注释 “make sure no intention will starve” 对应本稿风险 5 与 T-8 的饿死问题。**不同**：Jason 的队列由解释器维护、可写状态；本稿的决策队列每次从心智现算（AGENTS 2.2.9）。
+   **借鉴**：“判断者每次只处理队首一项、队列次序由可替换的选择函数决定”正是 BDI 解释器的形状（U-23）；按优先级定制 SI 有出处（脚注 2），但手册未给做法。缺省代码的注释 “make sure no intention will starve” 对应本稿风险 5 与 T-8 的饿死问题。**不同**：Jason 的队列由解释器维护、可写状态；本稿的决策队列每次从心智现算（AGENTS.md §2.2「自然数据流」）。
 3. **SHOP2 / HTN**（Nau et al. 2003，JAIR 20:379–404，arXiv:1106.4869）。§2（第 380 页）：“a set of methods, each of which is a prescription for how to decompose a task into subtasks … Planning proceeds by using the methods to decompose tasks recursively into smaller and smaller subtasks, until the planner reaches primitive tasks”。§6.2（第 395 页）：有序任务分解 “plans for tasks in the same order that the tasks will later be performed”。§3.2（第 386 页）：“if the current method m has any subtasks, SHOP2 should generate one of those subtasks before generating any other subtasks in the task network.”
    **借鉴**：待办树的子目标 / 参数槽按序、子树先展开（深度优先，U-16）。**不同**：SHOP2 是离线规划器、方法由领域作者写；本稿的分解由表思考（子目标）与签名（参数槽）产生，边分解边执行，可被打断。
 4. **Letta sleep-time**（博客 `letta.com/blog/sleep-time-compute` “MemGPT 2.0: Sleep-time agents in Letta”）：“Letta actually creates two agents under the hood: a primary agent and a sleep-time agent.”；“Offloading memory to a sleep-time agent allows memory management to happen asynchronously.”；“the sleep-time agent modifies the memory in an "anytime" fashion - so the primary agent can read from this memory whenever, without having to wait for the sleep-time agent to finish its reasoning.” 论文 arXiv:2504.13171 §1（PDF 第 2 页）只定义 sleep-time compute 为 “inference is done between interactions with the model while it would otherwise be idle”，**没有**双代理的表述，其中 “parallel” 指并行采样。
    **借鉴**：表 / 里两个会话、里思考在后台异步改记忆、表思考随时读而不等它（U-17、U-18）。**局限**：两处原文都没有直接写两个代理 “run in parallel”，用词是 asynchronously / in the background / anytime；并发写同一份记忆时怎样避免冲突，博客未说，本稿用经验版本号自定（T-6）。
 
-## 6. 原创决策（AGENTS 2.2.8；实施前向用户报告）
+## 6. 原创决策（AGENTS.md §2.2「证据优先决策」；实施前向用户报告）
 
 检索范围：通用心智稿 §5.2 的十二项原文 + 本稿 §5.2 的四项（已核）。下列各项在这些来源里没有找到可照搬的整套做法；有部分对应的写在“为什么不照搬”一栏。
 
@@ -392,7 +392,7 @@ v1 打的是“经历有多要紧”，这里打的是“自己写的计划有�
 | H-3 | 事实与计划节点的先后 | 事实总在前，事实之间按时间 | U-10：代码不给事实定档 |
 | H-4 | `not_now` 的“不早于”档 （2026-11-25 被 [总框架稿](2026-11-25-npc-four-layer-framework-decision.md) F-5 取代：计划节点的 `not_now` 与四档取消。） | 30 分钟后 / 2 小时后 / 明天同一时刻 / 明天早上 6 点（游戏钟） | 必须大于零（§3.4）；取值是原创，M-3 后调 |
 | H-5 | 里思考的第二种来源 | 按游戏时间，每 4 个游戏小时一次 | 与内容无关、次数有上限 |
-| H-6 | 两个思考队列的上限与满时处理 | 表思考 4、里思考 2；满时并入同类请求并记日志 | AGENTS 2.2.9 |
+| H-6 | 两个思考队列的上限与满时处理 | 表思考 4、里思考 2；满时并入同类请求并记日志 | AGENTS.md §2.2「自然数据流」 |
 | H-7 | 档位缺失（重要性评估失败） | 节点按最低档入队并记日志 | 显式失败、不阻塞；另一选项是“评完才可做”，代价是 Jev 不可用时整张表停住 |
 | H-8 | Hindsight 自动巩固的时机 | 每次里思考会话开始前触发一次巩固 + 认识刷新，白天其余时间关 | 原计划“只在入睡”随 U-18 失效 |
 | H-9 | 认识的唯一写者（通用心智稿遗留） | 里思考的 `write_understanding`；Hindsight 的认识刷新改为它的输入 | AGENTS 2.2.3 |
