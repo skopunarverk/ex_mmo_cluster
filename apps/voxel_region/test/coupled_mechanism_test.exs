@@ -118,6 +118,12 @@ defmodule VoxelRegion.CoupledMechanismTest do
     body = s.parts[1].body
     angle = :math.pi() / 8
     m = %{s.motions[1] | rotation: {:math.cos(angle), 0, 0, :math.sin(angle)}}
+    # 未旋转时仅贴 X 面，旋转后穿入；左下角小盒仍在旋转格之外。
+    box = {{-1, 0, 0}, {0, 1, 1}}
+    refute MechanismContact.overlaps_box?(body, s.motions[1], box)
+    assert MechanismContact.overlaps_box?(body, m, box)
+    refute MechanismContact.overlaps_box?(body, m, {{-1, 0, 0}, {0, 0.5, 1}})
+
     {gap, 2} = MechanismContact.clearance(body, m, s.fixed)
     assert_in_delta gap, 0.5625 - 0.25 - :math.sqrt(2) / 16, 1.0e-12
 

@@ -66,12 +66,29 @@ defmodule VoxelRegion.MechanismContact do
   defp broad?({x, _, z}, a, b, axes),
     do: abs(x) < a * span(axes, {1, 0, 0}) + b / 2 and abs(z) < a * span(axes, {0, 0, 1}) + b / 2
 
-  defp tests(axes) do
+  @doc "在刚体所在坐标系内检查旋转实体格与轴对齐盒的体积交叠。仅贴面不算穿入。"
+  def overlaps_box?(body, motion, {lo, hi}) do
+    center = scale(add(lo, hi), 0.5)
+    {x, y, z} = sub(hi, lo)
+    projections = tests(axes(motion), [{x, 0, 0}, {0, y, 0}, {0, 0, z}])
+
+    Enum.any?(body.cells, fn cell ->
+      if cell.size_m > 0 do
+        p = RigidMotion.point(motion, sub(cell.position_m, body.center_m)).position_m
+        normal(sub(p, center), cell.size_m, 1.0, projections) != nil
+      else
+        false
+      end
+    end)
+  end
+
+  # 候选分离轴取决于方向，投影长度另计固定盒各边尺寸。
+  defp tests(axes, fixed_axes \\ @axes) do
     edges = for a <- axes, b <- @axes, do: cross(a, b)
 
     for v <- @axes ++ axes ++ edges, norm(v) > 1.0e-13 do
       n = if elem(v, 1) < 0, do: scale(v, -1), else: v
-      {n, span(axes, n), span(@axes, n)}
+      {n, span(axes, n), span(fixed_axes, n)}
     end
   end
 

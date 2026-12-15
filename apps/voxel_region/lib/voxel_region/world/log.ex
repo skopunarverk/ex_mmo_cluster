@@ -21,6 +21,18 @@ defmodule VoxelRegion.World.Log do
   """
   def append_log(before, state, txn, principal) do
     metadata = journal(state, txn)
+    metadata =
+      if before.mechanisms == state.mechanisms do
+        metadata
+      else
+        changes =
+          Map.new(delta(before.mechanisms, state.mechanisms), fn {id, m} ->
+            {id, m && VoxelRegion.World.Mechanisms.to_record(m)}
+          end)
+
+        Map.merge(metadata, %{mechanisms_delta: changes, mechanism_ledger: state.mechanism_ledger})
+      end
+
     metadata = if state.instances == before.instances, do: metadata, else: Map.put(metadata, :instances_delta, delta(before.instances, state.instances))
     metadata = if state.attachment_owners == before.attachment_owners, do: metadata,
       else: Map.put(metadata, :attachment_owners_delta, delta(before.attachment_owners, state.attachment_owners))
@@ -355,7 +367,7 @@ defmodule VoxelRegion.World.Log do
   def checkpoint_input(state) do
     state
     |> Map.take([:log, :seq, :cv, :source, :source_state, :region_bases, :overlay, :overlay_regions,
-      :snapshots, :refined, :refined_owners, :refined_regions, :instances, :structure, :macro_owners, :macro_owner_regions, :macro_region_owners, :macro_owner_cells, :attachments, :attachment_regions, :attachment_region_aids, :liquid_units, :liquid_regions, :structure_pages, :canopy,
+      :mechanisms, :mechanism_ledger, :snapshots, :refined, :refined_owners, :refined_regions, :instances, :structure, :macro_owners, :macro_owner_regions, :macro_region_owners, :macro_owner_cells, :attachments, :attachment_regions, :attachment_region_aids, :liquid_units, :liquid_regions, :structure_pages, :canopy,
       :properties, :damage, :epochs, :material_balances, :item_balances, :equipped_items, :prefab_licenses, :caster_energy, :anima, :anima_ledger, :material_supplies, :trade_receipts, :craft_ledger,
       :food_ledger, :food_receipts, :placed_by, :protection, :beacons, :beacon_attunements, :phase_inventory, :thermal,
       :attachment_serial, :attachment_owners, :material_units_per_micro, :liquid_active,
@@ -395,6 +407,8 @@ defmodule VoxelRegion.World.Log do
         item_balances: state.item_balances,
         equipped_items: state.equipped_items,
         prefab_licenses: state.prefab_licenses,
+        mechanisms: VoxelRegion.World.Mechanisms.persisted(state.mechanisms),
+        mechanism_ledger: state.mechanism_ledger,
         caster_energy: state.caster_energy,
         anima: state.anima,
         anima_ledger: state.anima_ledger,
@@ -506,6 +520,8 @@ defmodule VoxelRegion.World.Log do
         beacons: Map.merge(state.beacons, Map.get(txn, :beacons, %{})),
         beacon_attunements: Map.merge(state.beacon_attunements, Map.get(txn, :beacon_attunements, %{})),
         instances: instances_after(state, txn),
+        mechanisms: merge_delta(Map.get(txn, :mechanisms, state.mechanisms), Map.get(txn, :mechanisms_delta, %{})),
+        mechanism_ledger: Map.get(txn, :mechanism_ledger, state.mechanism_ledger),
         material_balances:
           Map.merge(state.material_balances, Map.get(txn, :material_balances, %{})),
         item_balances:

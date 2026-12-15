@@ -687,16 +687,27 @@ defmodule VoxelRegion.World.Canonical do
     if Map.has_key?(state.refined, cell) do
       {1.0, state}
     else
-      {:ok, {material, _}, state} = cell_value(state, 0, cell)
-      {Damage.anima_capacity(state.properties, material), state}
+      with {:ok, {material, _}, state} <- cell_value(state, 0, cell) do
+        {Damage.anima_capacity(state.properties, material), state}
+      end
     end
   end
 
   @doc "批量求宏格有效聚灵系数 `%{cell => mu}`（去重遍历，保留基线解码缓存）。"
   def anima_mu_map(state, cells) do
-    Enum.reduce(Enum.uniq(cells), {%{}, state}, fn cell, {acc, s} ->
-      {mu, s} = anima_mu(s, cell)
-      {Map.put(acc, cell, mu), s}
+    case fetch_anima_mu_map(state, cells) do
+      {:ok, map, state} -> {map, state}
+      {:error, reason} -> raise ArgumentError, "anima_mu_unavailable reason=#{inspect(reason)}"
+    end
+  end
+
+  @doc "跨页取能时返回缺失格与源错误，由事务调用者决定是否提交。"
+  def fetch_anima_mu_map(state, cells) do
+    Enum.reduce_while(Enum.uniq(cells), {:ok, %{}, state}, fn cell, {:ok, acc, s} ->
+      case anima_mu(s, cell) do
+        {mu, s} -> {:cont, {:ok, Map.put(acc, cell, mu), s}}
+        {:error, reason, _} -> {:halt, {:error, {:anima_cell, cell, reason}}}
+      end
     end)
   end
 

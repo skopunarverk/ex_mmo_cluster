@@ -138,7 +138,7 @@ defmodule VoxelRegion.World.PageCut do
 
     if store.paused and not at_least?(level, :mid) do
       Logger.info("voxel_persist_backlog_resume seq=#{state.seq} published=#{store.published}")
-      put_in(state.page_store.paused, false) |> Thermal.wake() |> Liquids.schedule_liquid() |> Projectiles.wake()
+      put_in(state.page_store.paused, false) |> Thermal.wake() |> Liquids.schedule_liquid() |> Projectiles.wake() |> VoxelRegion.World.Mechanisms.wake()
     else
       state
     end
