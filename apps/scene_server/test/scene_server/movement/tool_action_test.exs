@@ -33,6 +33,9 @@ defmodule SceneServer.Movement.ToolActionTest do
     def init(players), do: {:ok, players}
     def handle_call({:players, players}, _, _), do: {:reply, :ok, players}
 
+    def handle_call(:combat_targets, from, players),
+      do: handle_call(:tool_candidates, from, players)
+
     def handle_call(:tool_candidates, _, :closed),
       do: {:reply, {:error, :combat_not_permitted}, :closed}
 
@@ -55,7 +58,6 @@ defmodule SceneServer.Movement.ToolActionTest do
       state: %{position: {2.0, 0.0, 0.0}, velocity: {0.0, 0.0, 0.0}, yaw: 0},
       # 真实 Player 状态恒有该字段；工具上下文把它作为确认位置的 tick 交给观察日志。
       simulation_tick: 0,
-      scene: self(),
       gate: self(),
       sink: Sink,
       config: %{

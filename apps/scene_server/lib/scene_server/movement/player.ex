@@ -672,6 +672,11 @@ defmodule SceneServer.Movement.Player do
           ) ->
         {:reply, {:error, :combat_not_permitted}, state}
 
+      # 权限查询也可能等待。只限制首次接纳，已排队冲量和已有回执沿用原语义。
+      is_map_key(effect, :accept_deadline_ms) and
+          SceneServer.Mob.Delivery.now_ms(elem(from, 0)) >= effect.accept_deadline_ms ->
+        {:reply, {:error, :request_expired}, state}
+
       true ->
         case impulse_for_effect(state, effect) do
           {:impulse, impulse_ns, source_kind} ->
@@ -1814,7 +1819,11 @@ defmodule SceneServer.Movement.Player do
       source_id: hit.actor.cid,
       source_life: hit.actor.life_generation,
       source_session: hit.actor.identity.session_epoch,
-      action_seq: elem(hit.key, 1),
+      action_seq:
+        case hit.key do
+          {:mob_attack, _, _, _, seq} -> seq
+          key -> elem(key, 1)
+        end,
       target_id: state.id,
       target_life: state.life_generation,
       part: hit.part,
@@ -2446,6 +2455,7 @@ defmodule SceneServer.Movement.Player do
   defp actor_context(state, pose) do
     Map.merge(pose, %{
       player: self(),
+      entity_epoch: state.epoch,
       gate: state.gate,
       # 服务端权威预测眼点序列（首项为当前 simulation_tick 眼点，后续为沿已收缓冲移动输入在权威碰撞体上步进出的预测眼点），
       # 用于消除客户端预测超前 lead_ticks (133 ms) 导致的移动/急停平行射线偏移；静止时仅含 [eye]。

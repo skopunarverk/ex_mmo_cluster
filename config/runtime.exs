@@ -157,12 +157,30 @@ end
 # `VOXIM_M1_CONFIG` 是主 Scene（scene 1）的配置：单 Scene 部署由 scene_server 按它直接启动；
 # 设了 `VOXIM_TOPOLOGY` 时改由 `WorldServer.Topology` 按拓扑文件启动全部 Scene。
 if config_path = System.get_env("VOXIM_M1_CONFIG") do
+  territories =
+    case System.get_env("VOXIM_MOB_TERRITORIES_PATH", "") |> String.trim() do
+      "" -> %{}
+      path -> SceneServer.Mob.Territories.load_file!(path)
+    end
+
+  species_catalog = SceneServer.Mob.Territories.species_catalog(territories)
+  loot_tables = SceneServer.Mob.Territories.loot_tables(territories)
+
   if topology = System.get_env("VOXIM_TOPOLOGY") do
     config :world_server, :topology, topology
+    config :world_server, :mob_territories, SceneServer.Mob.Territories.scenes(territories)
+    config :world_server, :mob_species_catalog, species_catalog
+    config :world_server, :mob_loot_tables, loot_tables
+    config :world_server, :mob_loot_enabled, true
   else
     config :scene_server, SceneServer.Movement.Scene,
       name: SceneServer.Movement.Scene,
       scene_id: 1,
+      mob_territories: SceneServer.Mob.Territories.for_scene(territories, 1),
+      mob_species_catalog: species_catalog,
+      mob_loot_tables: loot_tables,
+      mob_loot_enabled: true,
+      sovereignty_enabled: true,
       scene_epoch: 1,
       world_ref: {VoxelRegion.World, node()},
       party_source: WorldServer.Party.source(),

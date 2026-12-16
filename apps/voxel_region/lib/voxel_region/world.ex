@@ -496,6 +496,9 @@ defmodule VoxelRegion.World do
   def protected_cells(server, cid, cells),
     do: VoxelRegion.World.PageLoad.call(server, {:protected_cells, cid, cells})
 
+  @doc "读取指定宏格的权威保护区持有者，野外返回 nil。"
+  def protection_holder(server, cell), do: VoxelRegion.World.PageLoad.call(server, {:protection_holder, cell})
+
   @doc "全局系统功能：服务端授权供给材料，同角色/来源只记账一次；不经 Gate 暴露。"
   def material_supply(server, cid, supply_id, quantities),
     do:
@@ -2376,6 +2379,8 @@ defmodule VoxelRegion.World do
       {:reply, Enum.reject(cells, &Access.writable?({:character, cid}, state.protection, [&1])),
        state}
 
+  defp call({:protection_holder, cell}, _, state), do: {:reply, {:ok, Protection.holder(state.protection, cell)}, state}
+
   defp call({:material_supply, cid, _, _}, _, state) when not is_character_id(cid),
     do: {:reply, {:error, :invalid_character_id}, state}
 
@@ -3609,7 +3614,12 @@ defmodule VoxelRegion.World do
       for d <- plan.deliveries do
         hit = %{
           key: {:burst_shockwave, state.cv, id, d.target.id},
-          actor: %{cid: caster_cid, position: burst.center, identity: nil},
+          actor: %{
+            cid: caster_cid,
+            controller: burst.controller,
+            position: burst.center,
+            identity: nil
+          },
           target: d.target,
           impulse_ns: d.impulse_ns,
           source_kind: 0,

@@ -3,6 +3,7 @@ defmodule SceneServer.Movement.Scene do
   use GenServer
   require Logger
   alias MmoContracts.{Session, Voxel}
+  alias SceneServer.Mob.Runtime, as: Mobs
   alias SceneServer.{Dialogue, Trade, Vehicles}
   alias SceneServer.Movement.{AOI, Player, CollisionUpdates, Replication, Clock}
 
@@ -57,11 +58,107 @@ defmodule SceneServer.Movement.Scene do
   def design_context(scene), do: GenServer.call(scene, :design_context)
   @doc "公共水位与20Hz玩家事实缓存；不调用玩家或扫描AOI关系。"
   def metrics(scene), do: observe(scene)
-  @doc "当前战斗场成员路由；只在工具请求时使用，身体事实仍由 Player 提供。"
+  @doc "工具调用方仅接收角色 PID，投射物用 projectile_targets/1。"
   def tool_candidates(scene), do: GenServer.call(scene, :tool_candidates)
 
+  @player_sample_ms 100
+  @doc "一次读取本场成员与非休眠野怪。局部缺样不能声明整区可见。"
+  def projectile_targets(scene) do
+    with {:members, members, runtime} <- GenServer.call(scene, :burst_candidates),
+         {:ok, mobs} <- Mobs.projectile_contexts(runtime) do
+      sample_players(members, [], mobs)
+    else
+      {:error, reason} -> {:unavailable, reason}
+    end
+  end
+
+  defp sample_players([], players, mobs), do: {:ok, Enum.reverse(players, mobs)}
+
+  defp sample_players([{pid, epoch} | rest], players, mobs) do
+    case projectile_player(pid) do
+      {:ok, c} -> sample_players(rest, [Map.put(c, :entity_epoch, epoch) | players], mobs)
+      :skip -> sample_players(rest, players, mobs)
+      {:unavailable, _} = gap -> gap
+    end
+  end
+
+  # Player.hit_context 的通用包装会把超时与未 Ready 合并，扫掠必须保留区别。
+  defp projectile_player(pid) do
+    case GenServer.call(pid, {:hit_context, nil}, @player_sample_ms) do
+      {:ok, _} = ok -> ok
+      {:error, :invalid_state} -> :skip
+    end
+  catch
+    :exit, {reason, _} when reason in [:noproc, :normal, :shutdown] -> :skip
+    :exit, {{:shutdown, _}, _} -> :skip
+    :exit, reason -> {:unavailable, {:player_unavailable, reason}}
+  end
+
+  # 一次 World 读取可占用 500 ms。冻结交付独立于候选采样的单步预算。
+  @mob_delivery_ms 500
+  @doc "按冻结身份提交给当前场的野怪 owner。"
+  def receive_mob_effect(scene, id, hit) do
+    case GenServer.call(scene, :mobs) do
+      nil -> {:error, :unavailable}
+      runtime -> Mobs.receive_effect(runtime, id, hit, @mob_delivery_ms)
+    end
+  end
+
+  @doc "替换局部热源列表。"
+  def put_mob_heat_sources(scene, sources),
+    do: Mobs.put_heat_sources(GenServer.call(scene, :mobs), sources)
+
+  @doc "设置或更新刷新领地。"
+  def put_mob_territory(scene, spec), do: Mobs.put_territory(GenServer.call(scene, :mobs), spec)
+  @doc "在线安装已接纳的物种目录。"
+  def put_mob_species(scene, catalog), do: Mobs.put_species(GenServer.call(scene, :mobs), catalog)
+  @doc "替换场内物种掉落覆盖表。"
+  def put_mob_loot_tables(scene, tables),
+    do: Mobs.put_loot_tables(GenServer.call(scene, :mobs), tables)
+
+  @doc "以已鉴权角色身份提交稀有掉落选择。"
+  def cast_loot_roll(scene, cid, roll_id, choice),
+    do: Mobs.cast_loot_roll(GenServer.call(scene, :mobs), cid, roll_id, choice)
+
+  @doc "查询待投票的稀有物和最近结算。"
+  def observe_loot_rolls(scene), do: Mobs.observe_loot_rolls(GenServer.call(scene, :mobs))
+
+  @doc "停止指定领地刷新。"
+  def remove_mob_territory(scene, id), do: Mobs.remove_territory(GenServer.call(scene, :mobs), id)
+
+  @doc "按实体编号返回角色 PID 和野怪句柄。"
+  def combat_targets(scene) do
+    with {:targets, players, runtime} <- GenServer.call(scene, :combat_targets),
+         {:ok, handles} <- Mobs.candidates(runtime) do
+      {:ok, players ++ Enum.map(Enum.sort(handles), &elem(&1, 1))}
+    end
+  end
+
+  @doc "工具取同拍的范围内野怪上下文，角色仍由各 Player 提供。"
+  def combat_targets(scene, center, radius, body_for \\ nil) do
+    with {:targets, players, runtime} <- GenServer.call(scene, :combat_targets),
+         {:ok, contexts} <- Mobs.hit_contexts_in_range(runtime, center, radius, body_for) do
+      {:ok, players ++ contexts}
+    end
+  end
+
+  @doc "在本场生成一只野怪，坐标为脚点。"
+  def spawn_mob(scene, species_id, pos, opts \\ []),
+    do: Mobs.spawn(GenServer.call(scene, :mobs), species_id, pos, opts)
+
+  @doc "查看本场野怪调度概况。"
+  def observe_mobs(scene), do: Mobs.observe(GenServer.call(scene, :mobs))
+  @doc "查看指定野怪的权威状态。"
+  def observe_mob(scene, id), do: Mobs.observe_mob(GenServer.call(scene, :mobs), id)
+  @doc "按目标生命身份锁定嘲讽。"
+  def taunt_mob(scene, id, key, pos, lock_ms),
+    do: Mobs.taunt(GenServer.call(scene, :mobs), id, key, pos, lock_ms)
+
   @doc "动量切片 3（E3）：爆发冲击波成员路由（包含施法者自作用，不因 combat_scope 关闭而跳过；跨玩家仍由 Harm 门禁）。"
-  def burst_candidates(scene), do: GenServer.call(scene, :burst_candidates)
+  def burst_candidates(scene) do
+    with {:members, members, _} <- GenServer.call(scene, :burst_candidates),
+         do: {:ok, Enum.map(members, &elem(&1, 0))}
+  end
 
   @doc "查询此 Scene 当前持有的角色 owner；角色可正在移交，接纳权限由 Player 判断。"
   def character_owner(scene, cid), do: GenServer.call(scene, {:character_owner, cid})
@@ -215,14 +312,48 @@ defmodule SceneServer.Movement.Scene do
 
     weather_ref = Keyword.get(opts, :weather_ref)
 
+    weather_ets_table =
+      Keyword.get(opts, :weather_ets_table, VoxelRegion.Weather.default_ets_table())
+
+    mob_opts =
+      %{
+        scene_id: Keyword.fetch!(opts, :scene_id),
+        scene_epoch: Keyword.fetch!(opts, :scene_epoch),
+        replication: replication,
+        combat_scope: config.combat_scope,
+        world_ref: Keyword.fetch!(opts, :world_ref),
+        world_api: Keyword.get(opts, :world_api, VoxelRegion.World),
+        initial_weather_source: mob_weather(%{weather_ref: weather_ref, weather: nil}),
+        weather_ets_table:
+          if(weather_ref != nil or Keyword.has_key?(opts, :weather_ets_table),
+            do: weather_ets_table
+          ),
+        field_opts: Keyword.take(opts, [:corpse_retain_ms]),
+        species_catalog: Keyword.get(opts, :mob_species_catalog, SceneServer.Mob.Species.all()),
+        initial_territories: Keyword.get(opts, :mob_territories, []),
+        loot_enabled: Keyword.get(opts, :mob_loot_enabled, false),
+        loot_tables: Keyword.get(opts, :mob_loot_tables, %{}),
+        sovereignty_enabled: Keyword.get(opts, :sovereignty_enabled, true),
+        mob_env: Keyword.get(opts, :mob_env, %{})
+      }
+
+    publish_opts =
+      Map.new(
+        Keyword.take(opts, [
+          :corpse_publish_ms,
+          :economy_grant_fn,
+          :party_source,
+          :roll_timeout_ms
+        ])
+      )
+
+    {:ok, mobs} = Mobs.start(Map.merge(mob_opts, publish_opts))
+
     weather_pg_scope =
       Keyword.get(opts, :weather_pg_scope, VoxelRegion.Weather.default_pg_scope())
 
     weather_pg_group =
       Keyword.get(opts, :weather_pg_group, VoxelRegion.Weather.default_pg_group())
-
-    weather_ets_table =
-      Keyword.get(opts, :weather_ets_table, VoxelRegion.Weather.default_ets_table())
 
     # 全服权威天气订阅（Hello 56，决策稿 D3）：非阻塞加入本节点 :pg 组并监视 scope 进程；
     # 主节点 Weather 的 :pg.monitor 发现成员后立即以单一有序流直推首帧，scope 重启后自动重加并收新帧。
@@ -243,6 +374,10 @@ defmodule SceneServer.Movement.Scene do
     state = %{
       players: players,
       replication: replication,
+      mob_runtime: mobs,
+      mob_monitor: Process.monitor(mobs),
+      mob_busy: false,
+      mob_pending: nil,
       scene_id: Keyword.fetch!(opts, :scene_id),
       scene_epoch: Keyword.fetch!(opts, :scene_epoch),
       world_ref: Keyword.fetch!(opts, :world_ref),
@@ -305,6 +440,7 @@ defmodule SceneServer.Movement.Scene do
   @impl true
   def terminate(_, state) do
     if Process.alive?(state.players), do: Supervisor.stop(state.players)
+    if state.mob_runtime, do: Process.exit(state.mob_runtime, :shutdown)
     if Process.alive?(state.replication), do: GenServer.stop(state.replication)
     :ok
   end
@@ -335,21 +471,28 @@ defmodule SceneServer.Movement.Scene do
 
   def handle_call(:neighbour_endpoint, _, state), do: {:reply, {:error, :scene_not_ready}, state}
 
-  def handle_call(:tool_candidates, _, state) do
-    if not MmoContracts.Harm.open?(state.config.combat_scope),
-      do: {:reply, {:error, :combat_not_permitted}, state},
-      # 候选次序决定受击回执与“首个拒绝原因”；人物表无加入次序，按人物 id 定义，不用 map 遍历次序。
-      else:
-        {:reply,
-         {:ok,
-          state.characters |> Map.values() |> Enum.sort_by(& &1.id) |> Enum.map(& &1.player)},
-         state}
+  def handle_call(:mobs, _, state), do: {:reply, state.mob_runtime, state}
+
+  def handle_call(request, _, state) when request in [:tool_candidates, :combat_targets] do
+    if MmoContracts.Harm.open?(state.config.combat_scope) do
+      players = state.characters |> Map.values() |> Enum.sort_by(& &1.id) |> Enum.map(& &1.player)
+
+      if request == :combat_targets and is_pid(state.mob_runtime),
+        do: {:reply, {:targets, players, state.mob_runtime}, state},
+        else: {:reply, {:ok, players}, state}
+    else
+      {:reply, {:error, :combat_not_permitted}, state}
+    end
   end
 
   def handle_call(:burst_candidates, _, state) do
-    {:reply,
-     {:ok, state.characters |> Map.values() |> Enum.sort_by(& &1.id) |> Enum.map(& &1.player)},
-     state}
+    members =
+      state.characters
+      |> Map.values()
+      |> Enum.sort_by(& &1.id)
+      |> Enum.map(&{&1.player, &1.epoch})
+
+    {:reply, {:members, members, state.mob_runtime}, state}
   end
 
   def handle_call({:character_owner, cid}, _, state) do
@@ -826,6 +969,7 @@ defmodule SceneServer.Movement.Scene do
             trade: trade
         }
 
+        state = revoke_mob_player(state, c)
         state = remove_vehicle_member(state, old, c.id)
         push_trade_updates(state, trade_updates)
 
@@ -1414,6 +1558,33 @@ defmodule SceneServer.Movement.Scene do
     end
   end
 
+  def handle_info({:mob_tick_done, pid}, %{mob_runtime: pid} = state) do
+    case state.mob_pending do
+      nil ->
+        {:noreply, %{state | mob_busy: false}}
+
+      pending ->
+        GenServer.cast(pid, pending)
+        {:noreply, %{state | mob_pending: nil}}
+    end
+  end
+
+  def handle_info({:DOWN, ref, :process, _, reason}, %{mob_monitor: ref} = state) do
+    Replication.put_targets(state.replication, [])
+    Replication.publish(state.replication, state.tick)
+
+    Logger.error(fn ->
+      Jason.encode!(%{
+        event: :mob_runtime_down,
+        scene_id: state.scene_id,
+        scene_epoch: state.scene_epoch,
+        reason: inspect(reason)
+      })
+    end)
+
+    {:noreply, %{state | mob_runtime: nil, mob_monitor: nil, mob_busy: false, mob_pending: nil}}
+  end
+
   def handle_info({:DOWN, ref, :process, _, reason}, state) do
     cond do
       ref == state.world_monitor ->
@@ -1512,10 +1683,57 @@ defmodule SceneServer.Movement.Scene do
         _, s -> s
       end)
 
+    # 只读 Player 已发布的缓存。野怪脚点与角色胶囊中心相差半高。
+    state =
+      if rem(state.tick, 6) == 0 and is_pid(state.mob_runtime) do
+        alive = SceneServer.Body.status_code(:alive)
+
+        players =
+          for {_, %{observation: %{active: true, kind: 0} = o}} <-
+                state.characters do
+            {x, y, z} = o.state.position
+
+            %{
+              key: {o.entity_id, o.entity_epoch, o.life_generation},
+              controller: "player",
+              alive: o.body_status == alive,
+              player_pid: o.player_pid,
+              pos: {x, y - state.config.profile.half_height, z}
+            }
+          end
+
+        # 一个在途步和一个最新待处理步。慢查询不向 Runtime 邮箱累积快照。
+        step =
+          {:scene_tick, state.tick, div(state.tick * 1000, 60), updates.revision, players,
+           mob_weather(state)}
+
+        if state.mob_busy do
+          %{state | mob_pending: step}
+        else
+          GenServer.cast(state.mob_runtime, step)
+          %{state | mob_busy: true}
+        end
+      else
+        state
+      end
+
     # Player仍按20Hz产结果；每个公共tick检查已到事实，避免异步结果错过机会后再等50ms。
     Replication.publish(state.replication, state.tick)
     state
   end
+
+  # peer 没有本节点 Weather 发布者，沿用 Player 以接收时刻为零点的宏观帧时钟。
+  defp mob_weather(%{weather_ref: {_, host}} = state) when host != node() do
+    case state.weather do
+      nil ->
+        :pending
+
+      {_, frame, config_id, received} ->
+        {:peer, frame, config_id, frame.t0_us + max(0, Clock.monotonic(state) - received)}
+    end
+  end
+
+  defp mob_weather(_), do: :local
 
   defp anchor_join(state, ref, snapshot) do
     {identity, requests} = Map.pop(state.requests, ref)
@@ -1682,10 +1900,27 @@ defmodule SceneServer.Movement.Scene do
         trade: trade
     }
 
+    next = revoke_mob_player(next, c)
     next = remove_vehicle_member(next, identity, c.id)
     push_trade_updates(next, trade_updates)
     schedule_trade(next)
   end
+
+  # 已发送的采样按 Scene 消息顺序先于撤销。待发快照也要剔除旧 PID，避免重新接纳。
+  defp revoke_mob_player(%{mob_runtime: runtime} = state, %{kind: 0} = c) when is_pid(runtime) do
+    Mobs.player_left(runtime, c.id)
+
+    case state.mob_pending do
+      nil ->
+        state
+
+      {:scene_tick, tick, now, revision, players, weather} ->
+        remaining = Enum.reject(players, &(&1.player_pid == c.player))
+        %{state | mob_pending: {:scene_tick, tick, now, revision, remaining, weather}}
+    end
+  end
+
+  defp revoke_mob_player(state, _), do: state
 
   defp vehicle_ready?(%{kind: 0, observation: %{dialogue_available: true}}), do: true
   defp vehicle_ready?(_), do: false

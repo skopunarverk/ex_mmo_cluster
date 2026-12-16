@@ -1,9 +1,10 @@
 defmodule SceneServer.Movement.ToolAction do
   @moduledoc """
   Global system：角色工具编排，只由 `SceneServer.Movement.Intent` 调用（玩家 Gate 编辑 worker 与 NPC Body 共用）。
-  Player 授权身份，World 判遮挡和频率，目标 Player 唯一提交 Body。
+  Player 授权身份，World 判遮挡和频率，对应目标的 owner 唯一提交 Body。
   """
   alias MmoContracts.Harm
+  alias SceneServer.Mob.Runtime
   alias SceneServer.Movement.{Player, Scene, ToolHit}
   alias VoxelRegion.World
   require Logger
@@ -37,12 +38,14 @@ defmodule SceneServer.Movement.ToolAction do
   defp area_tool(world, actor, request) do
     with {:ok, tool} <- World.tool_definition(world, request.tool_id),
          {:ok, impact} <- parse_body_impact(tool["body_impact"]),
-         {:ok, players} <- Scene.tool_candidates(actor.scene) do
+         # World 目录已保证判定区偏移加半径不超过射程，朝向仍由 World 裁决。
+         {:ok, players} <-
+           Scene.combat_targets(actor.scene, actor.eye, tool["range_macro"]) do
       # Harm 许可随候选交 World（同投射物采样的判断）：禁伤人物不参与单体选择，但“区内有人”仍可区分于打空。
       targets =
         for player <- players,
             player != actor.player,
-            {:ok, target} <- [Player.hit_context(player)],
+            {:ok, target} <- [target_hit_context(player, nil)],
             target.status != :dead,
             do:
               Map.put(
@@ -58,7 +61,7 @@ defmodule SceneServer.Movement.ToolAction do
           {receipts, errors} =
             Enum.reduce(targets, {[], []}, fn {target, part}, {receipts, errors} ->
               result =
-                Player.receive_effect(target.player, %{
+                target_receive_effect(target.player, %{
                   key: actor.action_key,
                   actor: actor,
                   target: target,
@@ -101,14 +104,16 @@ defmodule SceneServer.Movement.ToolAction do
          # 只有精确工具经人物射线攻击；战斗招式一律走 g=6 判定区。探测（action 0）任何工具照旧。
          true <- request.action == 0 or Map.get(tool, "target_mode", "precise") == "precise",
          {:ok, impact} <- parse_body_impact(tool["body_impact"]),
-         {:ok, players} <- Scene.tool_candidates(actor.scene),
+         body_for = if(request.action == 0, do: target_id),
+         {:ok, players} <-
+           Scene.combat_targets(actor.scene, actor.eye, tool["range_macro"], body_for),
          {:ok, target, distance, part} <-
            nearest(
              players,
              actor,
              request.direction,
              tool["range_macro"],
-             if(request.action == 0, do: target_id, else: nil)
+             body_for
            ),
          true <- target.id == target_id,
          true <- Harm.permitted?(target.scope, actor.position, target.position),
@@ -136,7 +141,7 @@ defmodule SceneServer.Movement.ToolAction do
           impact: scaled_impact(impact, scale)
         }
 
-        case Player.receive_effect(target.player, hit) do
+        case target_receive_effect(target.player, hit) do
           {:ok, receipt} -> {:body, receipt}
           error -> error
         end
@@ -169,12 +174,19 @@ defmodule SceneServer.Movement.ToolAction do
 
   defp parse_body_impact(_), do: :unsupported
 
+  defp target_hit_context(%{player: {:mob, _, _}} = context, _),
+    do: {:ok, Map.put(context, :kind, :beast)}
+
+  defp target_hit_context(player, body_for), do: Player.hit_context(player, body_for)
+  defp target_receive_effect({:mob, pid, id}, hit), do: Runtime.receive_effect(pid, id, hit)
+  defp target_receive_effect(player, hit), do: Player.receive_effect(player, hit)
+
   defp nearest(players, actor, direction, range, body_for) do
     # 仅请求时查看本场成员；没有每帧扫描，也没有从可视缓存推断命中。
     hits =
       for player <- players,
           player != actor.player,
-          {:ok, target} <- [Player.hit_context(player, body_for)],
+          {:ok, target} <- [target_hit_context(player, body_for)],
           target.status != :dead,
           {:ok, distance, part} <- [
             ToolHit.ray(actor.eye, direction, target.position, target.profile, range)
