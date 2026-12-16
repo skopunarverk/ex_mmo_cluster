@@ -352,7 +352,7 @@ defmodule MmoContracts.Weather.Calibration do
     region = Map.get(export, "region")
 
     cond do
-      schema not in [1, 2, 3] ->
+      schema not in [1, 2, 3, 4] ->
         {:error, {:unsupported_sekai_schema_version, schema}}
 
       not is_list(months) or length(months) != 12 ->
@@ -550,12 +550,15 @@ defmodule MmoContracts.Weather.Calibration do
     nz = Map.get(grid, "nz")
     nodes = Map.get(grid, "nodes")
 
-    with true <- (is_integer(nx) and nx >= 2 and is_integer(nz) and nz >= 2) || {:error, :invalid_grid_dims},
+    with true <-
+           (is_integer(nx) and nx >= 2 and is_integer(nz) and nz >= 2) ||
+             {:error, :invalid_grid_dims},
          {:ok, min_x} <- req_num(grid, "min_x_m"),
          {:ok, max_x} <- req_num(grid, "max_x_m"),
          {:ok, min_z} <- req_num(grid, "min_z_m"),
          {:ok, max_z} <- req_num(grid, "max_z_m"),
-         true <- (is_list(nodes) and length(nodes) == nx * nz) || {:error, :invalid_grid_nodes_count},
+         true <-
+           (is_list(nodes) and length(nodes) == nx * nz) || {:error, :invalid_grid_nodes_count},
          {:ok, mapped_nodes, warnings} <-
            map_sekai_grid_nodes(nodes, ref_elev, rho, rh_avail, lapse_rate) do
       {:ok,

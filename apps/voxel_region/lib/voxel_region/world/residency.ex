@@ -17,7 +17,7 @@ defmodule VoxelRegion.World.Residency do
   """
   require Logger
   alias VoxelRegion.CollisionSource
-  alias VoxelRegion.World.{Beacons, Casting, Clock, Liquids, PageLoad, Pages, Projectiles, SimulationWindows, Thermal}
+  alias VoxelRegion.World.{Beacons, ServiceAnchors, Casting, Clock, Liquids, PageLoad, Pages, Projectiles, SimulationWindows, Thermal}
 
   # 需长于单个操作内两段读之间的最长空档（信标读条 6.86 s 加提交到目的地窗口登记）。
   @idle_retain_s 30
@@ -141,6 +141,7 @@ defmodule VoxelRegion.World.Residency do
       sources = [observation: observations, preparing: preparing, ready: ready,
         thermal: thermal, liquid: liquid, projectiles: projectiles, casting: casting,
         mechanisms: VoxelRegion.World.Mechanisms.dependencies(state),
+        service_anchors: ServiceAnchors.residency_dependencies(state),
         beacons: Beacons.residency_dependencies(state)]
 
       Enum.reduce_while(sources, {:ok, MapSet.new(), %{}}, fn
@@ -211,6 +212,20 @@ defmodule VoxelRegion.World.Residency do
 
   @doc "显式维护入口（`World.maintain_residency/1`）：立即执行一次驻留闭包评估与退页，不因在途装页推迟、不等工作集窗口或采样周期。"
   def maintain_immediate(state), do: maintain_now(put_in(state.residency.wanted, false), 0, nil)
+
+  # 临时内存沙盒（`OverlayLog.Ephemeral`）无持久化页存储，内存页即为唯一真值；
+  # 严禁退休任何页，否则重读 `Ephemeral.read_pages/3` 返回空导致已提交体素在 τ 窗口后静默丢失。
+  defp maintain_now(%{log: {VoxelRegion.OverlayLog.Ephemeral, _}} = state, _idle_ms, _now) do
+    %{
+      state
+      | residency: %{
+          state.residency
+          | referenced: [],
+            idle: %{},
+            last: %{status: :blocked, reason: :ephemeral_log}
+        }
+    }
+  end
 
   # `now` 为 nil 时不计采样时刻（下一次边界照常求值），只在确有无需求页时读时钟。
   defp maintain_now(state, idle_ms, now) do

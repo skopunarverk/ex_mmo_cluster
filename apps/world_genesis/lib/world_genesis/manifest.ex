@@ -17,6 +17,7 @@ defmodule WorldGenesis.Manifest do
           schema_version: pos_integer(),
           world_pack: String.t(),
           base_dir: String.t() | nil,
+          sekai_source: map() | nil,
           auth: map() | nil,
           orgs: [map()],
           standings: [map()],
@@ -57,6 +58,7 @@ defmodule WorldGenesis.Manifest do
 
     with :ok <- check_schema_version(schema_version),
          :ok <- check_non_empty_string(world_pack, :world_pack),
+         {:ok, sekai_source} <- parse_sekai_source(fetch(raw, "sekai_source", :sekai_source, nil)),
          {:ok, auth} <- Auth.parse(fetch(raw, "auth", :auth, nil)),
          {:ok, orgs} <- Society.parse_orgs(fetch(raw, "orgs", :orgs, [])),
          {:ok, standings} <- Society.parse_standings(fetch(raw, "standings", :standings, [])),
@@ -77,6 +79,7 @@ defmodule WorldGenesis.Manifest do
          schema_version: schema_version,
          world_pack: String.trim(world_pack),
          base_dir: base_dir,
+         sekai_source: sekai_source,
          auth: auth,
          orgs: orgs,
          standings: standings,
@@ -104,4 +107,29 @@ defmodule WorldGenesis.Manifest do
   defp check_non_empty_string(v, field) do
     if non_empty_string?(v), do: :ok, else: {:error, {:missing_or_invalid_field, field}}
   end
+
+  defp parse_sekai_source(nil), do: {:ok, nil}
+
+  defp parse_sekai_source(raw) when is_map(raw) do
+    atlas_id = fetch(raw, "atlas_id", :atlas_id, nil)
+    fp = fetch(raw, "source_fingerprint_hex", :source_fingerprint_hex, nil)
+
+    if non_empty_string?(atlas_id) and non_empty_string?(fp) do
+      {:ok,
+       %{
+         atlas_id: String.trim(atlas_id),
+         source_fingerprint_hex: String.trim(fp) |> String.downcase(),
+         anchor_lat_deg: fetch(raw, "anchor_lat_deg", :anchor_lat_deg, nil),
+         anchor_lon_deg: fetch(raw, "anchor_lon_deg", :anchor_lon_deg, nil),
+         heading_deg: fetch(raw, "heading_deg", :heading_deg, nil),
+         horizontal_scale: fetch(raw, "horizontal_scale", :horizontal_scale, nil),
+         vertical_scale: fetch(raw, "vertical_scale", :vertical_scale, nil),
+         sea_level_m: fetch(raw, "sea_level_m", :sea_level_m, nil)
+       }}
+    else
+      {:error, {:invalid_field, :sekai_source}}
+    end
+  end
+
+  defp parse_sekai_source(_), do: {:error, {:invalid_field, :sekai_source}}
 end

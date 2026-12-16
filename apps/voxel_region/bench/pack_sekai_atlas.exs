@@ -18,7 +18,9 @@ elapsed = System.monotonic_time(:millisecond) - started
 
 shards = Path.wildcard(Path.join([out_dir, "shards", "*.vxatlas"]))
 shard_bytes = Enum.reduce(shards, 0, fn p, acc -> acc + File.stat!(p).size end)
+vectors = Path.wildcard(Path.join([out_dir, "vectors", "*.vxv"]))
+placements = Path.wildcard(Path.join([out_dir, "placements", "*.vxp"]))
 
 IO.puts(
-  "sekai_atlas packed id=#{atlas.atlas_id} tiles=#{(atlas.tile_max_x - atlas.tile_min_x + 1) * (atlas.tile_max_z - atlas.tile_min_z + 1)} shards=#{length(shards)} bytes=#{shard_bytes} (#{Float.round(shard_bytes / (1024 * 1024), 2)} MiB) elapsed_ms=#{elapsed} fp=#{String.slice(atlas.fingerprint, 0, 16)}"
+  "sekai_atlas packed id=#{atlas.atlas_id} v#{atlas.tile_version} (#{atlas.bytes_per_sample}B/pt) frame=#{atlas.coordinate_frame} heading=#{atlas.heading_deg}deg tiles=#{(atlas.tile_max_x - atlas.tile_min_x + 1) * (atlas.tile_max_z - atlas.tile_min_z + 1)} shards=#{length(shards)} vectors=#{length(vectors)} placements=#{length(placements)} bytes=#{shard_bytes} (#{Float.round(shard_bytes / (1024 * 1024), 2)} MiB) elapsed_ms=#{elapsed} fp=#{String.slice(atlas.fingerprint, 0, 16)}"
 )

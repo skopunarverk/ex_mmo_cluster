@@ -22,6 +22,7 @@ defmodule WorldGenesis.Preflight do
   可选项：
   - `:production_materials` — `MapSet` 或整数列表；若提供则严格校验所有可交易材质均在白名单中；
   - `:known_materials` — 覆盖默认 `MmoContracts.VoxelMaterialCatalog` 材质集合（测试用）；
+  - `:sekai_atlas_dir` — 绑定图集后须检查源声明及每份主权文件；未绑定时仅静态检查清单。
   - `:scene_bounds` — `%{scene_id => {{min_x, min_y, min_z}, {max_x, max_y, max_z}}}`。
   """
   @spec validate(Manifest.t(), keyword()) :: :ok | {:error, [issue()]}
@@ -68,9 +69,65 @@ defmodule WorldGenesis.Preflight do
     issues =
       WorldFeatures.validate(manifest.world_features, org_map, manifest.base_dir, issues)
 
+    issues = validate_sekai_provenance(manifest, opts, issues)
+
     case Enum.reverse(issues) do
       [] -> :ok
       list -> {:error, list}
+    end
+  end
+
+  defp validate_sekai_provenance(manifest, opts, issues) do
+    atlas_dir =
+      Keyword.get(opts, :sekai_atlas_dir) ||
+        Application.get_env(:voxel_region, :sekai_atlas_dir)
+
+    cond do
+      # 未绑定图集时仅按 Manifest 执行离线结构检查。显式指定空目录须失败。
+      is_nil(atlas_dir) ->
+        issues
+
+      is_nil(manifest.sekai_source) ->
+        [
+          %{code: :missing_sekai_source, path: "sekai_source", message: "绑定图集时创世清单必须声明 Sekai 源信息"}
+          | issues
+        ]
+
+      true ->
+        paths =
+          Enum.map(manifest.sovereignty_hierarchies, fn %{file: file} ->
+            if manifest.base_dir, do: Path.expand(file, manifest.base_dir), else: file
+          end)
+
+        case VoxelRegion.SekaiProvenance.verify_bundle(atlas_dir,
+               genesis_source: manifest.sekai_source,
+               sovereignty_paths: paths
+             ) do
+          :ok ->
+            issues
+
+          {:error, errs} when is_list(errs) ->
+            Enum.reduce(errs, issues, fn err, acc ->
+              [
+                %{
+                  code: err.code,
+                  path: "sekai_source.#{err.artifact}",
+                  message: err.message
+                }
+                | acc
+              ]
+            end)
+
+          {:error, reason} ->
+            [
+              %{
+                code: :sekai_atlas_unreadable,
+                path: "sekai_source",
+                message: "无法读取 Sekai 地形图集 #{atlas_dir}：#{inspect(reason)}"
+              }
+              | issues
+            ]
+        end
     end
   end
 

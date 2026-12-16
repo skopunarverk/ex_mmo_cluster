@@ -10,10 +10,15 @@ defmodule WorldGenesis.MixProject do
       deps_path: "../../deps",
       lockfile: "../../mix.lock",
       elixir: "~> 1.15",
+      elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       deps: deps()
     ]
   end
+
+  # 世界装配依赖离线气候标定工具，不进入生产发布包。
+  defp elixirc_paths(:prod), do: ["lib"]
+  defp elixirc_paths(_), do: ["lib", "tools_lib"]
 
   def application do
     [

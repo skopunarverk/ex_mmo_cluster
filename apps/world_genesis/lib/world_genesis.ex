@@ -186,7 +186,7 @@ defmodule WorldGenesis do
     resolved_prod = prod_set || resolve_production_materials(opts)
 
     opts
-    |> Keyword.take([:known_materials, :scene_bounds])
+    |> Keyword.take([:known_materials, :scene_bounds, :sekai_atlas_dir])
     |> maybe_put(:production_materials, resolved_prod)
   end
 
