@@ -1,3 +1,5 @@
+Code.require_file("item_case.exs", __DIR__)
+
 defmodule GateServer.Session.GameplayLoopDispatchTest do
   @moduledoc """
   只测试（GateServer 权威派发集成，真实 `VoxelRegion.World`）：
@@ -5,37 +7,11 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
   `creative_license_action`）经 `GateServer.Session.Dispatch` 正确调用 World 权威接口，
   并按协议顺序推送回执、最新物品库存与钱包更新。
   """
-  use ExUnit.Case, async: false
+  use GateServer.Session.ItemCase, async: false
 
   alias GateServer.Session.{Dispatch, Sink}
   alias MmoContracts.Session
-  alias VoxelRegion.{OverlayLog, World}
-
-  @micro 4_096
-  @playable_catalog Path.expand(
-                      "../../../../../../Voxim/Content/Voxel/Properties/Playable/Published/d895178a66784aba51c15da909ad6d6c0a546d1488f5923f6fb054318ad08199.json",
-                      __DIR__
-                    )
-  @thermal_env Path.expand(
-                 "../../../../voxel_region/test/fixtures/combustion/environment-radiation.json",
-                 __DIR__
-               )
-
-  defmodule FakeSource do
-    alias MmoContracts.Voxel.{Codec, Payload}
-    def open(opts), do: {:ok, %{root: Keyword.fetch!(opts, :root)}}
-    def content_version(_), do: 123
-    def world_dir(s), do: s.root
-    def generated(_), do: 0
-    def ensure(_, _, _), do: :ok
-
-    def read(_, level, region) do
-      p = %Payload{level: level, region: region, cells: :binary.copy(<<0, 0>>, 66 * 66 * 66)}
-      bytes = Payload.encode(p, %{}, 0, 123)
-      {:ok, h} = Codec.decode_payload_header(bytes)
-      {:ok, bytes, h}
-    end
-  end
+  alias VoxelRegion.World
 
   setup_all do
     MmoTest.Database.start!()
@@ -64,85 +40,6 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
     assert {:ok, packet} = Session.Codec.encode(reply)
     assert {:ok, ^reply} = Session.Codec.decode(packet)
     reply
-  end
-
-  setup context do
-    root =
-      Path.join(
-        System.tmp_dir!(),
-        "gate_gameplay_#{System.pid()}_#{System.unique_integer([:positive])}"
-      )
-
-    File.mkdir_p!(Path.join(root, "prefabs"))
-    catalog = Path.join(root, "catalog.json")
-    data = @playable_catalog |> File.read!() |> Jason.decode!()
-
-    # 交易只隔离热锻台前置，仍由正式制作扣料入库；热锻由 World 集成用例验证。
-    items =
-      for row <- MmoContracts.Items.default_raw_items() do
-        if context[:trade] && row["item_id"] == 4, do: Map.put(row, "station", nil), else: row
-      end
-
-    File.write!(catalog, Jason.encode!(Map.put(data, "items", items)))
-
-    env = Path.join(root, "environment.json")
-    File.cp!(@thermal_env, env)
-    on_exit(fn -> File.rm_rf!(root) end)
-
-    w =
-      start_supervised!(
-        {World,
-         [
-           source: FakeSource,
-           root: root,
-           observer: self(),
-           name: nil,
-           log: OverlayLog.File,
-           property_catalog_path: catalog,
-           thermal_environment_path: env,
-           prefab_catalog_path: Path.join(root, "prefabs"),
-           production_materials: [11, 15, 16, 19, 24]
-         ]}
-      )
-
-    cid = if context[:trade], do: 71001, else: 1001
-    {:ok, _} =
-      World.material_supply(w, cid, "seed-gate", %{
-        11 => 100 * @micro,
-        19 => 100 * @micro,
-        24 => 100 * @micro
-      })
-
-    id = %Session.Identity{session_epoch: 1, scene_id: 1, scene_epoch: 1}
-
-    actor_ctx = fn st ->
-      {:ok,
-       %{
-         cid: st.cid,
-         player: self(),
-         gate: self(),
-         eye: {3.5, 2.5, 2.5},
-         feet: {3.5, 1.0, 2.5},
-         tick_us: 16_667,
-         identity: st.identity,
-         received_us: 100_000,
-         clock_node: node(),
-         refresh: fn _, _ ->
-           {:ok, %{cid: st.cid, eye: {3.5, 2.5, 2.5}, feet: {3.5, 1.0, 2.5}}}
-         end
-       }}
-    end
-
-    state = %{
-      status: :in_scene,
-      cid: cid,
-      identity: id,
-      sink: Sink.quic(self(), id),
-      world_ref: w,
-      actor_context_reader: actor_ctx
-    }
-
-    %{world: w, state: state, id: id}
   end
 
   test "抄本报价与成交刷新钱包和法术书", %{state: state, id: id} do
@@ -276,7 +173,6 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
       Dispatch.handle({:item_query, %Session.ItemQuery{identity: id, request_id: 1}}, state)
 
     assert_receive {:mmo_reliable, ^id, 1, %Session.ItemInventoryState{request_id: 1, items: []}}
-    assert_receive {:mmo_reliable, ^id, 1, %Session.ItemEquipState{request_id: 1, item_id: 0}}
 
     # 2. 无站台制作石镐 -> 回执 ok=1 并自动推最新物品库存
     {:ok, _} =
@@ -313,10 +209,6 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
                       ]
                     }}
 
-    assert %{ok: 1, item_id: 1, name: "Stone镐"} = equip(state, 1, 1, "head=11")
-    assert %{ok: 0, item_id: 1, reason: "invalid_item_slots"} = equip(state, 1, 4, "bad")
-    assert %{ok: 1, item_id: 1} = equip(state, 3, 0, "")
-    assert %{ok: 1, item_id: 0} = equip(state, 2, 0, "")
 
     # 3. 放置冷铜块锻台 (4, 2, 2)，锻造铜刃长剑被显式拒绝且带温度诊断文案
     {:ok, _} = World.apply_edit(w, :operator, {4, 2, 2}, 24)
@@ -365,22 +257,36 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
                     }}
   end
 
-  defp equip(state, action, item, text) do
-    id = state.identity
+  test "真实摘要经 49/50 设价、查询、拒绝旧报价、幂等购买和刷新钱包", %{world: w, state: state, id: id} do
+    bytes = VoxelRegion.Prefab.encode(%{cells: [{{0, 0, 0}, 11}], children: []})
+    {:ok, actor} = state.actor_context_reader.(state)
+    {:ok, raw} = World.publish_prefab(w, actor, bytes, "商业石屋")
+    hex = Base.encode16(raw, case: :lower)
+    buyer = %{state | cid: 1002}
+    {:ok, _} = DataService.Economy.grant("gate-gameplay-buyer", {:character, buyer.cid}, 10_000)
+    assert %{ok: 1, target_id: ^hex, price: 500} = license(state, 1, hex, 500, 5)
+    assert %{ok: 1, licensed: 0, price: 500} = license(buyer, 3, hex, 0, 6)
+    assert %{ok: 1} = license(state, 1, hex, 600, 7)
+    assert %{ok: 0, reason: "price_changed"} = license(buyer, 2, hex, 500, 8)
+    assert DataService.Economy.balance({:character, buyer.cid}) == 10_000
+    assert %{ok: 1, price: 600, licensed: 1} = license(buyer, 2, hex, 600, 9)
+    assert_receive {:mmo_reliable, ^id, 1, %Session.WalletState{balance: 9_400}}
+    assert %{ok: 1, licensed: 1} = license(buyer, 3, hex, 0, 10)
+    assert %{ok: 1} = license(state, 1, hex, 800, 11)
+    assert %{ok: 1, price: 600} = license(buyer, 2, hex, 600, 9)
+    assert DataService.Economy.balance({:character, buyer.cid}) == 9_400
+  end
 
-    request = %Session.ItemEquipAction{
-      identity: id,
-      request_id: 99,
-      action: action,
-      item_id: item,
-      slots_text: text
-    }
+  test "非法摘要、未知蓝图和无上架法术明确拒绝", %{state: state} do
+    for action <- 1..3,
+        target <- ["ab", String.duplicate("AB", 32), String.duplicate("zz", 32)] do
+      assert %{ok: 0, reason: "invalid_prefab_id"} = license(state, action, target, 100, 12)
+    end
 
-    assert {:ok, _} = Dispatch.handle({:item_equip_action, request}, state)
-    assert_receive {:mmo_reliable, ^id, 1, %Session.ItemEquipState{request_id: 99} = reply}
-    assert {:ok, bytes} = Session.Codec.encode(reply)
-    assert {:ok, ^reply} = Session.Codec.decode(bytes)
-    reply
+    assert %{ok: 0, reason: "unknown_prefab"} =
+             license(state, 3, String.duplicate("00", 32), 0, 13)
+
+    assert %{ok: 0, reason: "not_found"} = license(state,6,"17",0,14,999)
   end
 
   defmodule TradeScene do
@@ -451,7 +357,9 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
              World.craft_item(a.world_ref, actor, %{item_id: 4, slots: [{"blade", 24}]})
 
     for {seller, buyer, price} <- [{a, b, 200}, {b, a, 0}] do
-      assert %{ok: 1, holdable_id: "sword"} = equip(seller, 1, 4, "blade=24")
+      assert {:ok, _} =
+               World.equip_item(seller.world_ref, seller.cid, :main_hand, 4, [{"blade", 24}])
+
       %{trade_id: tid} = trade(seller, 1, %{target_id: buyer.cid})
       trade(buyer, 2, %{trade_id: tid})
       sword = %Session.TradeAsset{kind: 2, id: 4, slots_text: "blade=24", amount: 1}
@@ -485,8 +393,7 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
                         %Session.ItemInventoryState{request_id: 75, items: rows}}
 
         assert Enum.map(rows, &{&1.item_id, &1.slots_text, &1.count}) == expected
-        assert_receive {:mmo_reliable, ^identity, 1,
-                        %Session.ItemEquipState{request_id: 75, item_id: 0, ok: 1}}
+        assert World.equipment_state(peer.world_ref, peer.cid).slots == []
       end
 
       assert DataService.Economy.wallet_state(a.cid).balance == 200
@@ -495,8 +402,9 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
 
     assert {:ok, %{count: 2}} =
              World.craft_item(a.world_ref, actor, %{item_id: 4, slots: [{"blade", 24}]})
-    assert %{ok: 1, item_id: 0} = equip(a, 3, 0, "")
-    assert %{ok: 1, item_id: 4} = equip(a, 1, 4, "blade=24")
+
+    assert World.equipment_state(a.world_ref, a.cid).slots == []
+    assert {:ok, _} = World.equip_item(a.world_ref, a.cid, :main_hand, 4, [{"blade", 24}])
   end
 
   defp trade(peer, action, attrs) do
@@ -526,37 +434,5 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
     assert_receive {:mmo_reliable, ^id, 1, %Session.TradeResult{} = reply}
     assert reply.status in [0, 2], inspect(reply)
     reply
-  end
-
-  test "真实摘要经 49/50 设价、查询、拒绝旧报价、幂等购买和刷新钱包", %{world: w, state: state, id: id} do
-    bytes = VoxelRegion.Prefab.encode(%{cells: [{{0, 0, 0}, 11}], children: []})
-    {:ok, actor} = state.actor_context_reader.(state)
-    {:ok, raw} = World.publish_prefab(w, actor, bytes, "商业石屋")
-    hex = Base.encode16(raw, case: :lower)
-    buyer = %{state | cid: 1002}
-    {:ok, _} = DataService.Economy.grant("gate-gameplay-buyer", {:character, buyer.cid}, 10_000)
-    assert %{ok: 1, target_id: ^hex, price: 500} = license(state, 1, hex, 500, 5)
-    assert %{ok: 1, licensed: 0, price: 500} = license(buyer, 3, hex, 0, 6)
-    assert %{ok: 1} = license(state, 1, hex, 600, 7)
-    assert %{ok: 0, reason: "price_changed"} = license(buyer, 2, hex, 500, 8)
-    assert DataService.Economy.balance({:character, buyer.cid}) == 10_000
-    assert %{ok: 1, price: 600, licensed: 1} = license(buyer, 2, hex, 600, 9)
-    assert_receive {:mmo_reliable, ^id, 1, %Session.WalletState{balance: 9_400}}
-    assert %{ok: 1, licensed: 1} = license(buyer, 3, hex, 0, 10)
-    assert %{ok: 1} = license(state, 1, hex, 800, 11)
-    assert %{ok: 1, price: 600} = license(buyer, 2, hex, 600, 9)
-    assert DataService.Economy.balance({:character, buyer.cid}) == 9_400
-  end
-
-  test "非法摘要、未知蓝图和无上架法术明确拒绝", %{state: state} do
-    for action <- 1..3,
-        target <- ["ab", String.duplicate("AB", 32), String.duplicate("zz", 32)] do
-      assert %{ok: 0, reason: "invalid_prefab_id"} = license(state, action, target, 100, 12)
-    end
-
-    assert %{ok: 0, reason: "unknown_prefab"} =
-             license(state, 3, String.duplicate("00", 32), 0, 13)
-
-    assert %{ok: 0, reason: "not_found"} = license(state,6,"17",0,14,999)
   end
 end

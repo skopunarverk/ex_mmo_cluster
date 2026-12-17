@@ -12,7 +12,7 @@ defmodule VoxelRegion.WorldStatePagingTest do
 
   @cv 123
   @slots [{"head", 11}]
-  @keys [:item_balances, :equipped_items, :prefab_licenses]
+  @keys [:item_balances, :equipped_items, :equipped_loadouts, :prefab_licenses]
   @catalog Path.expand(
              "../../../../Voxim/Content/Voxel/Properties/Playable/Published/d895178a66784aba51c15da909ad6d6c0a546d1488f5923f6fb054318ad08199.json",
              __DIR__
@@ -84,7 +84,7 @@ defmodule VoxelRegion.WorldStatePagingTest do
              })
 
     assert {:ok, _} = World.craft_item(w, actor(cid), %{item_id: 1, slots: @slots})
-    assert {:ok, _} = World.equip_item(w, cid, 1, @slots)
+    assert {:ok, _} = World.equip_item(w, cid, :main_hand, 1, @slots)
   end
 
   defp license(w, cid) do
@@ -122,7 +122,7 @@ defmodule VoxelRegion.WorldStatePagingTest do
         craft(w, 2)
         license(w, 1)
         :ok = World.compact(w)
-        assert {:ok, nil} = World.unequip_item(w, 2)
+        assert {:ok, %{slots: []}} = World.unequip_item(w, 2, :main_hand)
         :ok = World.compact(w)
         assert written(c, World.seq(w)) == [{1, <<2::64>>}]
         assert {:ok, seq} = World.apply_edit(w, {1, 2, 3}, 11)
@@ -166,13 +166,13 @@ defmodule VoxelRegion.WorldStatePagingTest do
         values =
           Map.new(head.world_state, &{{&1.domain, &1.entity_key}, Pages.decode(&1.payload)})
 
-        assert Map.fetch!(values, {1, <<1::64>>}) == %{balances: %{}, equipped: nil}
+        assert Map.fetch!(values, {1, <<1::64>>}) == %{balances: %{}, equipped_loadouts: %{}}
         assert Map.fetch!(values, {2, id}) == nil
 
         for _ <- 1..2 do
           w = world(c)
           assert World.item_balances(w, 1) == []
-          assert World.equipped_item(w, 1) == nil
+          assert World.equipment_state(w, 1).slots == []
           assert [%{item_id: 1, count: 1}] = World.item_balances(w, 2)
           assert %{mode: :public_free} = World.prefab_license_status(w, id, 2)
           stop_supervised!(World)
@@ -191,7 +191,7 @@ defmodule VoxelRegion.WorldStatePagingTest do
         await(fn -> World.stats(w).published_seq == cut + 1 end)
         assert written(c, cut + 1) == [{1, <<1::64>>}, {2, id}]
         g = Pages.decode(c.backend.load(c.handle).globals)
-        assert g.page_format == 4
+        assert g.page_format == 5
         assert Map.take(g, @keys) == %{}
         assert {:ok, seq} = World.apply_edit(w, {1, 2, 3}, 11)
         :ok = World.compact(w)
@@ -216,27 +216,27 @@ defmodule VoxelRegion.WorldStatePagingTest do
           })
 
         w = world(c)
-        assert World.equipped_item(w, 1) == nil
+        assert World.equipment_state(w, 1).slots == []
         assert {:ok, _} = World.craft_item(w, actor(1), %{item_id: 1, slots: @slots})
         stop_supervised!(World)
         assert c.backend.prefix(c.handle) == cut
         w = world(c)
         assert [%{item_id: 1, count: 1}] = World.item_balances(w, 1)
-        assert World.equipped_item(w, 1) == nil
+        assert World.equipment_state(w, 1).slots == []
         assert World.seq(w) == cut + 3
       end
 
       test "缺目录的离线粗层重建保留装备", c do
         w = world(c)
         craft(w, 1)
-        expected = World.equipped_item(w, 1)
+        expected = World.equipment_state(w, 1)
         :ok = World.compact(w)
         stop_supervised!(World)
 
         assert {:ok, %{canonical_equal: true}} =
                  World.rebuild_coarse(Keyword.put(c.opts, :property_catalog_path, nil))
 
-        assert World.equipped_item(world(c), 1) == expected
+        assert World.equipment_state(world(c), 1) == expected
       end
 
       test "写回者收到 begin 前冻结，后续同键变更只进后缀", c do
@@ -256,7 +256,7 @@ defmodule VoxelRegion.WorldStatePagingTest do
             Enum.any?(messages, &match?({:"$gen_cast", {:begin, _, ^cut}}, &1))
           end)
 
-          assert {:ok, nil} = World.unequip_item(w, 1)
+          assert {:ok, %{slots: []}} = World.unequip_item(w, 1, :main_hand)
           assert {:ok, %{count: 2}} = World.craft_item(w, actor(1), %{item_id: 1, slots: @slots})
           assert {:ok, _} = World.set_prefab_license(w, actor(1), id, :licensed_royalty, 888)
         after
@@ -268,11 +268,11 @@ defmodule VoxelRegion.WorldStatePagingTest do
         assert %{prefix: ^cut, world_state: rows} = c.backend.load(c.handle)
         values = Map.new(rows, &{{&1.domain, &1.entity_key}, Pages.decode(&1.payload)})
         stack = {1, @slots}
-        assert values[{1, <<1::64>>}] == %{balances: %{stack => 1}, equipped: stack}
+        assert values[{1, <<1::64>>}] == %{balances: %{stack => 1}, equipped_loadouts: %{main_hand: stack}}
         assert values[{2, id}].price == 500
         w = world(c)
         assert [%{count: 2}] = World.item_balances(w, 1)
-        assert World.equipped_item(w, 1) == nil
+        assert World.equipment_state(w, 1).slots == []
         assert World.prefab_license_status(w, id, 2).price == 888
       end
 
@@ -308,7 +308,7 @@ defmodule VoxelRegion.WorldStatePagingTest do
                    %{}
                  )
 
-        assert {:ok, nil} = World.unequip_item(w, 2)
+        assert {:ok, %{slots: []}} = World.unequip_item(w, 2, :main_hand)
         assert {:ok, _} = World.set_prefab_license(w, actor(1), hd(ids), :licensed_royalty, 888)
         expected = truth(w, 1..20, ids)
         stop_supervised!(World)
@@ -374,6 +374,53 @@ defmodule VoxelRegion.WorldStatePagingTest do
     assert truth(world(c), [1], [id]) == expected
   end
 
+  @tag backend: OverlayLog.Db, database: true
+  test "PG 角色实体八槽整行往返，旧单槽切点自动迁为主手", c do
+    # 只隔离胸甲的温度前置，全部库存走制作入口。
+    path = c.opts[:property_catalog_path]
+    data = path |> File.read!() |> Jason.decode!()
+    rows = for row <- data["items"], do: if(row["item_id"] == 9, do: Map.delete(row, "station"), else: row)
+    File.write!(path, Jason.encode!(Map.put(data, "items", rows)))
+    w = world(c)
+    craft(w, 1)
+
+    slots = %{
+      main_hand: {1, @slots}, off_hand: {7, [{"frame", 19}]}, head: {8, [{"lining", 19}]},
+      chest: {9, [{"plate", 24}]}, hands: {10, [{"lining", 19}]}, legs: {11, [{"plate", 24}]},
+      feet: {12, [{"sole", 19}]}, accessory: {13, [{"core", 11}]}
+    }
+
+    for {slot, {id, mats}} <- Map.delete(slots, :main_hand) do
+      assert {:ok, _} = World.craft_item(w, actor(1), %{item_id: id, slots: mats})
+      assert {:ok, _} = World.equip_item(w, 1, slot, id, mats)
+    end
+
+    sheet = World.equipment_state(w, 1)
+    assert length(sheet.slots) == 8
+    :ok = World.compact(w)
+    stop_supervised!(World)
+    head = c.backend.load(c.handle)
+    assert [%{domain: 1, entity_key: <<1::64>>, payload: payload}] = head.world_state
+    # 复用当前构建的模块路径。子进程不预热目录，也不能从测试代码预先获得槽位原子。
+    paths = Enum.flat_map(:code.get_path(), &["-pa", List.to_string(&1)])
+    code = "System.argv() |> hd() |> Base.decode64!() |> VoxelRegion.World.Pages.decode() |> Map.fetch!(:equipped_loadouts) |> map_size() |> IO.write()"
+    assert {"8", 0} = System.cmd("elixir", paths ++ ["-e", code, "--", Base.encode64(payload)], stderr_to_stdout: true)
+    assert %{balances: balances, equipped_loadouts: ^slots} = Pages.decode(payload)
+    assert Map.take(Pages.decode(head.globals), @keys) == %{}
+    assert World.equipment_state(world(c), 1) == sheet
+    stop_supervised!(World)
+
+    legacy = World.PageCodec.encode_term(%{balances: balances, equipped: slots.main_hand})
+    sql("UPDATE voxel_world_state SET payload=$3 WHERE content_version=$1 AND cut_seq=$2 AND domain=1", [@cv, head.prefix, legacy])
+    globals = head.globals |> Pages.decode() |> Map.put(:page_format, 4) |> World.PageCodec.encode_term()
+    sql("UPDATE voxel_world_globals SET payload=$3 WHERE content_version=$1 AND cut_seq=$2", [@cv, head.prefix, globals])
+    w = world(c)
+    assert [%{slot: 1, item_id: 1}] = World.equipment_state(w, 1).slots
+    await(fn -> World.stats(w).published_seq == head.prefix + 1 end)
+    assert [%{payload: migrated}] = c.backend.load(c.handle).world_state
+    assert Pages.decode(migrated) == %{balances: balances, equipped_loadouts: %{main_hand: slots.main_hand}}
+  end
+
   @bad_cid 18_446_744_073_709_551_617
 
   @tag backend: OverlayLog.File
@@ -388,8 +435,8 @@ defmodule VoxelRegion.WorldStatePagingTest do
     results = [
       World.material_supply(w, @bad_cid, "overflow", %{11 => 131_072, 19 => 131_072}),
       World.craft_item(w, actor(@bad_cid), %{item_id: 1, slots: @slots}),
-      World.equip_item(w, @bad_cid, 1, @slots),
-      World.unequip_item(w, @bad_cid)
+      World.equip_item(w, @bad_cid, :main_hand, 1, @slots),
+      World.unequip_item(w, @bad_cid, :main_hand)
     ]
 
     assert results == List.duplicate({:error, :invalid_character_id}, 4)
@@ -490,7 +537,7 @@ defmodule VoxelRegion.WorldStatePagingTest do
     :ok = World.compact(w)
     assert World.seq(w) == cut + 1
     assert [%{payload: payload}] = c.backend.load(c.handle).world_state
-    assert Pages.decode(payload) == %{balances: %{}, equipped: nil}
+    assert Pages.decode(payload) == %{balances: %{}, equipped_loadouts: %{}}
   end
 
   @tag backend: OverlayLog.File
@@ -510,7 +557,7 @@ defmodule VoxelRegion.WorldStatePagingTest do
     w = world(c)
     await(fn -> World.stats(w).published_seq == cut + 1 end)
     assert World.seq(w) == cut + 1
-    assert World.equipped_item(w, 1) == nil
+    assert World.equipment_state(w, 1).slots == []
   end
 
   defp await(predicate) do
@@ -525,7 +572,10 @@ defmodule VoxelRegion.WorldStatePagingTest do
 
   defp legacy_cut(c, w, transform \\ &Function.identity/1) do
     :ok = World.compact(w)
-    old = w |> TestSupport.LegacySave.checkpoint() |> Map.take(@keys) |> transform.()
+    old = w |> TestSupport.LegacySave.checkpoint() |> Map.take(@keys)
+    {slots, old} = Map.pop!(old, :equipped_loadouts)
+    equipped = Map.new(slots, fn {cid, loadout} -> {cid, loadout.main_hand} end)
+    old = old |> Map.put(:equipped_items, equipped) |> transform.()
     stop_supervised!(World)
     head = c.backend.load(c.handle)
 
@@ -542,7 +592,7 @@ defmodule VoxelRegion.WorldStatePagingTest do
   end
 
   defp truth(w, cids, ids) do
-    {Map.new(cids, &{&1, {World.item_balances(w, &1), World.equipped_item(w, &1)}}),
+    {Map.new(cids, &{&1, {World.item_balances(w, &1), World.equipment_state(w, &1)}}),
      for(
        id <- ids,
        cid <- cids,
@@ -593,7 +643,7 @@ defmodule VoxelRegion.WorldStateAdmissionTest do
   @license %{owner: 1, mode: :licensed_royalty, price: 500, holders: MapSet.new([2])}
 
   defp install(d, k, v) do
-    state = %{pages: Pages.new(), item_balances: %{}, equipped_items: %{}, prefab_licenses: %{}}
+    state = %{pages: Pages.new(), item_balances: %{}, equipped_loadouts: %{}, prefab_licenses: %{}}
 
     Pages.install_world_state(state, [
       %{domain: d, entity_key: k, payload: PageCodec.encode_term(v)}
@@ -606,7 +656,7 @@ defmodule VoxelRegion.WorldStateAdmissionTest do
     assert %{world_state: {1, <<@max::64>>}} =
              Pages.row({:world_state, :character_items, @max}, value)
 
-    assert install(1, <<@max::64>>, value).equipped_items == %{@max => @stack}
+    assert install(1, <<@max::64>>, value).equipped_loadouts == %{@max => %{main_hand: @stack}}
 
     for cid <- [@max + 1, @max + 2, 0] do
       assert_raise ArgumentError, fn ->
@@ -621,6 +671,7 @@ defmodule VoxelRegion.WorldStateAdmissionTest do
           {1, <<0::64>>, nil},
           {1, <<1>>, nil},
           {2, <<2>>, nil},
+          {1, <<1::64>>, %{balances: %{}, equipped_loadouts: %{invalid: @stack}}},
           {1, <<1::64>>, %{balances: [], equipped: nil}},
           {1, <<1::64>>, %{balances: %{}, equipped: :invalid}},
           {1, <<1::64>>, %{balances: %{@stack => 0}, equipped: nil}},

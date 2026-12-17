@@ -119,9 +119,9 @@ defmodule VoxelRegion.PersistBacklogTest do
       assert {:error, :persist_backlog} = World.material_supply(w, 1001, "rejected", %{19 => 5})
       assert {:error, :persist_backlog} = World.apply_edit(w, {62, 3, 1}, 11)
       assert {:error, :persist_backlog} = World.apply_edits(w, [{{62, 3, 1}, 11}, {{63, 3, 1}, 11}])
-      assert {:error, :persist_backlog} = World.equip_item(w, 1001, 1, [{"head", 11}])
-      assert {:error, :persist_backlog} = World.unequip_item(w, 1001)
-      assert World.equipped_item(w, 1001) == nil
+      assert {:error, :persist_backlog} = World.equip_item(w, 1001, :main_hand, 1, [{"head", 11}])
+      assert {:error, :persist_backlog} = World.unequip_item(w, 1001, :main_hand)
+      assert World.equipment_state(w, 1001).slots == []
       # 查询不受接纳边界影响；被拒的提交不改世界、余额与序号。
       assert [%{balance: _}, %{balance: _}] = World.material_balances(w, 1001)
       assert World.seq(w) == seq

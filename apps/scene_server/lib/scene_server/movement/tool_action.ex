@@ -3,8 +3,8 @@ defmodule SceneServer.Movement.ToolAction do
   Global system：角色工具编排，只由 `SceneServer.Movement.Intent` 调用（玩家 Gate 编辑 worker 与 NPC Body 共用）。
   Player 授权身份，World 判遮挡和频率，对应目标的 owner 唯一提交 Body。
   """
-  alias MmoContracts.Harm
   alias SceneServer.Mob.Runtime
+  alias SceneServer.Movement.CombatAccess
   alias SceneServer.Movement.{Player, Scene, ToolHit}
   alias VoxelRegion.World
   require Logger
@@ -51,7 +51,7 @@ defmodule SceneServer.Movement.ToolAction do
               Map.put(
                 target,
                 :permitted,
-                Harm.permitted?(target.scope, actor.position, target.position)
+                CombatAccess.permitted?(world, actor, target, actor.legality_resolver)
               )
 
       case World.tool_intent(world, Map.put(actor, :area_targets, targets), request) do
@@ -116,7 +116,9 @@ defmodule SceneServer.Movement.ToolAction do
              body_for
            ),
          true <- target.id == target_id,
-         true <- Harm.permitted?(target.scope, actor.position, target.position),
+         true <-
+           CombatAccess.permitted?(world, actor, target, actor.legality_resolver) ||
+             {:error, :combat_not_permitted},
          true <- request.action == 0 or target.life_generation == request.incarnation,
          {:ok, scale} <- World.body_tool(world, actor, request, distance) do
       if request.action == 0 do

@@ -20,7 +20,7 @@ defmodule VoxelRegion.AreaToolWorldTest do
       body_impact: %{energy_j: 1614.43, impulse_ns: 150.0, contact_kind: "blunt"}}
     single = Map.merge(area, %{tool_id: 22, id: "melee", target_mode: "object", interval_seconds: 0.5})
     pick = %{tool_id: 1, id: "pick", action: "damage", power: 30.0, range_macro: 6.0, interval_seconds: 0.5}
-    File.write!(catalog, Jason.encode!(%{schema_version: 1, tags: [%{id: "damage"}],
+    File.write!(catalog, Jason.encode!(%{schema_version: 1, items: [], tags: [%{id: "damage"}],
       materials: materials, tools: [pick, single, area], definitions: []}))
     prefabs = Path.join(root, "prefabs")
     File.mkdir_p!(prefabs)

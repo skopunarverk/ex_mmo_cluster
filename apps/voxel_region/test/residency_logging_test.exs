@@ -8,6 +8,7 @@ defmodule VoxelRegion.ResidencyLoggingTest do
     %{
       source: VoxelRegion.GeneratedStore,
       thermal: nil,
+      service_anchors: %{},
       # 本文件验证每次维护的日志合同：τ = 0 时每个边界立即求值（采样周期 Δ 合并见 page_eviction_test）。
       residency: Residency.new(residency_idle_s: 0),
       page_load: PageLoad.new(),

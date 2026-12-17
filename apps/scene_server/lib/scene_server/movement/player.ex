@@ -5,7 +5,8 @@ defmodule SceneServer.Movement.Player do
   require Logger
   alias MmoContracts.{Session, Movement, Voxel, Weather}
   alias SceneServer.Movement.{InputSlots, CollisionUpdates, Replication, Clock, PlayerWire}
-  alias MmoContracts.Harm
+  alias MmoContracts.Consumables
+  alias SceneServer.Movement.CombatAccess
   alias VoxelRegion.CollisionStream
   alias SceneServer.Body
   alias SceneServer.Body.Snapshot
@@ -20,6 +21,7 @@ defmodule SceneServer.Movement.Player do
 
   # ---- 跨 Scene 移交（`seal_body/1` 导出、`init/1` 的 :import 分支导入，共用下面三张清单）
   # 新 Scene 据此重建身份与时间轴；导入时逐项解释，不原样覆盖。
+  @reservation_ms 6_000
   @timeline_fields [
     :id,
     :epoch,
@@ -45,6 +47,10 @@ defmodule SceneServer.Movement.Player do
   ]
   # 随角色走、原样带到新 Player 的状态。加一个跨 Scene 保留的字段只改这里。
   @carried_fields [
+    :pending_food,
+    :active_buffs,
+    :consumable_cooldowns,
+    :equipment_mods,
     :body,
     :body_heat,
     :food_cursors,
@@ -103,6 +109,40 @@ defmodule SceneServer.Movement.Player do
 
   @doc "单个 owner 的即时事实；常态全场观测使用 Scene 的低频缓存。"
   def observe(player), do: GenServer.call(player, :observe)
+
+  @doc "按当前角色身份预检效果组的存活、交接、冷却和容量。"
+  def can_use_consumable(player, identity, effect_id),
+    do: target_call(player, {:can_use_consumable, identity, effect_id})
+
+  @doc "按会话、生命代次、效果组和请求号串行预留一笔使用。"
+  def reserve_consumable(player,identity,request_id,spec),
+    do: target_call(player,{:reserve_consumable,identity,request_id,spec})
+
+  @doc "扣件失败、取消或超时后只释放本笔预留。"
+  def release_consumable_reservation(player, token),
+    do: target_call(player, {:release_consumable_reservation, token})
+
+  @doc "凭原预留交付扣件收据，回复只由当前身体 owner 发布。"
+  def commit_consumable(player, token, receipt),
+    do: target_call(player, {:commit_consumable, token, receipt})
+
+  @doc "令当前身份的身体 owner 就地发布 55，避免跨发送者倒序。"
+  def publish_active_effects(player, identity, request_id, reason),
+    do: target_call(player, {:publish_effects, identity, request_id, reason})
+
+  @doc "接纳 World 已提交的消费收据，重投只返回现状。"
+  def apply_consumable(player, identity, receipt_key, spec),
+    do: target_call(player, {:apply_consumable, identity, receipt_key, spec})
+
+  @doc "登录或移交时按身份读取当前正面效果。"
+  def active_effects(player, identity), do: target_call(player, {:active_effects, identity})
+
+  @doc "替换装备派生修饰并立即发布下个移动步的速度。"
+  def set_equipment_mods(player, mods), do: target_call(player, {:set_equipment_mods, mods})
+
+  @doc "Gate 按会话身份更新在场或待激活的角色，迟到请求不能覆盖已封存身体。"
+  def set_equipment_mods(player, identity, mods),
+    do: target_call(player, {:set_equipment_mods, identity, mods})
   @doc "角色owner排序施法请求；默认等待300秒，超时显式取消本请求，已接纳结果仍未知且不回滚。"
   def spell(player, identity, request, ingress, timeout \\ 300_000) do
     ref = make_ref()
@@ -272,7 +312,9 @@ defmodule SceneServer.Movement.Player do
   """
   def gm_travel(player, position), do: GenServer.call(player, {:gm_travel, position})
 
-  def seal(player, identity), do: GenServer.call(player, {:seal, identity})
+  def seal(player, identity),
+    do: GenServer.call(player, {:seal, identity}, @reservation_ms + 5_000)
+
   def activate(player, identity), do: GenServer.call(player, {:activate, identity})
 
   @impl true
@@ -314,6 +356,11 @@ defmodule SceneServer.Movement.Player do
         # 身体由 Player 独占；存档不恢复会话位置。
         # body_heat = 自上次 1 Hz 推进以来 World 回传的接触热累计；body_exchange_j = 本端收到的接触热总和（与 World 账同值）。
         body: Body.new(),
+        consumable_reservation: nil,
+        pending_food: %{},
+        active_buffs: %{},
+        consumable_cooldowns: %{},
+        equipment_mods: MmoContracts.Equipment.mods(MmoContracts.Equipment.empty_sheet()),
         body_store: Keyword.get(opts, :body_store, {DataService.BodyStore, []}),
         body_owned: false,
         body_fence: nil,
@@ -554,8 +601,12 @@ defmodule SceneServer.Movement.Player do
         %{identity: identity, ready: true, transfer: nil, failure: nil} = state
       ),
       do:
-        {:reply, {:ok, Map.put(actor_context(state), :refresh, &__MODULE__.tool_context/2)},
-         state}
+        {:reply,
+         {:ok,
+          Map.merge(actor_context(state), %{
+            refresh: &__MODULE__.tool_context/2,
+            window_box: mechanism_box(state)
+          })}, state}
 
   def handle_call({:tool_context, _}, _, state), do: {:reply, {:error, :invalid_state}, state}
 
@@ -586,6 +637,7 @@ defmodule SceneServer.Movement.Player do
           |> Map.merge(ingress)
           |> Map.merge(%{
             action_key: key,
+            legality_resolver: Map.get(state.config, :legality_resolver),
             life_generation: state.life_generation,
             scene: state.scene,
             refresh: &__MODULE__.tool_context/2
@@ -615,27 +667,147 @@ defmodule SceneServer.Movement.Player do
       ) do
     {:reply,
      {:ok,
-      %{
+      Map.merge(combat_target(state), %{
         player: self(),
-        id: state.id,
         identity: state.identity,
         life_generation: state.life_generation,
-        position: state.state.position,
         # 该确认位置对应的模拟 tick；只进 voxel_area_tool 观察日志。
         sim_tick: state.simulation_tick,
         velocity: state.state.velocity,
         profile: state.config.profile,
-        scope: Map.get(state.config, :combat_scope),
         status: state.body.status,
         # 局部接触组织块此刻的温度（含已收未推进的组织热）与热容：结构命中人物时 World 按它把热份额至多加热到
         # T_port（魔法 v2 切片 5，Q5-2）。
         tissue_k: state.body.tissue_k + state.body_heat.tissue_j / Body.tissue_capacity_j_per_k(),
         tissue_c_j_per_k: Body.tissue_capacity_j_per_k(),
-        body: if(state.id == body_for, do: Body.report(state.body, 1.0), else: nil)
-      }}, state}
+        body: if(state.id == body_for, do: report(state), else: nil)
+      })}, state}
   end
 
   def handle_call({:hit_context, _}, _, state), do: {:reply, {:error, :invalid_state}, state}
+
+  def handle_call({:active_effects, id}, _, %{identity: id} = s),
+    do: {:reply, {:ok, effects(s)}, s}
+
+  def handle_call({:active_effects, _}, _, s), do: {:reply, {:error, :stale_owner}, s}
+
+  def handle_call({:publish_effects, id, request_id, reason}, _, %{identity: id} = s) do
+    send_effects(s, request_id, reason)
+    {:reply, :ok, s}
+  end
+
+  def handle_call({:publish_effects, _, _, _}, _, s), do: {:reply, {:error, :stale_owner}, s}
+
+  def handle_call({:can_use_consumable, id, group}, _, s),
+    do: {:reply, can_consume(s, id, group), s}
+
+  def handle_call({:reserve_consumable, id, request_id, spec}, {owner, _}, s) do
+    case can_consume(s, id, spec) do
+      :ok ->
+        token = %{
+          ref: make_ref(),
+          cid: s.id,
+          identity: id,
+          life_generation: s.life_generation,
+          request_id: request_id,
+          effect_id: spec.effect_id
+        }
+
+        pending = %{
+          token: token,
+          owner: owner,
+          monitor: Process.monitor(owner),
+          spec: spec,
+          seal: nil,
+          timer: Process.send_after(self(), {:consume_expired, token.ref}, @reservation_ms)
+        }
+
+        {:reply, {:ok, token}, %{s | consumable_reservation: pending}}
+
+      error ->
+        {:reply, error, s}
+    end
+  end
+
+  def handle_call(
+        {:release_consumable_reservation, token},
+        _,
+        %{consumable_reservation: %{token: token}} = s
+      ),
+      do: {:reply, :ok, clear_reservation(s)}
+
+  def handle_call({:release_consumable_reservation, _}, _, s), do: {:reply, :ok, s}
+
+  def handle_call(
+        {:commit_consumable, token, %{seq: seq, consumable: spec, reservation: token}},
+        {owner, _},
+        %{
+          identity: id,
+          life_generation: life,
+          body_owned: true,
+          consumable_reservation: %{owner: owner, token: token, spec: spec}
+        } = s
+      )
+      when id == token.identity and life == token.life_generation and s.body.status != :dead do
+    case apply_receipt(s, seq, spec, :direct) do
+      {:error, _} = error ->
+        {:reply, error, clear_reservation(s)}
+
+      %{body_owned: true} = next ->
+        send_effects(next, token.request_id, "ok")
+        {:reply, :ok, clear_reservation(next)}
+
+      next ->
+        {:reply, {:error, :stale_owner}, clear_reservation(next)}
+    end
+  end
+
+  # 同一笔已提交的收据迟到时只确认现状，不重放营养或刷新剩余时间。
+  def handle_call(
+        {:commit_consumable, token, %{seq: seq, reservation: token}},
+        _,
+        %{identity: id, life_generation: life, body_owned: true} = s
+      )
+      when id == token.identity and life == token.life_generation and seq > 0 do
+    if Map.has_key?(s.effect_receipts, {:consumable, s.content_version, seq}) or
+         seq <= Map.get(s.food_cursors, s.content_version, 0) do
+      send_effects(s, token.request_id, "ok")
+      {:reply, :ok, s}
+    else
+      {:reply, {:error, :stale_reservation}, s}
+    end
+  end
+
+  def handle_call({:commit_consumable, _, _}, _, s), do: {:reply, {:error, :stale_reservation}, s}
+
+  def handle_call(
+        {:apply_consumable, id, key, spec},
+        _,
+        %{identity: id, body_owned: true, transfer: nil} = s
+      ) do
+    case apply_receipt(s, key, spec, :unreserved) do
+      {:error, _} = error -> {:reply, error, s}
+      %{body_owned: true} = next -> {:reply, {:ok, effects(next)}, next}
+      next -> {:reply, {:error, :stale_owner}, next}
+    end
+  end
+
+  def handle_call({:apply_consumable, _, _, _}, _, s), do: {:reply, {:error, :stale_owner}, s}
+
+  def handle_call({:set_equipment_mods, identity, mods}, from, %{identity: identity} = state),
+    do: handle_call({:set_equipment_mods, mods}, from, state)
+
+  def handle_call({:set_equipment_mods, _, _}, _, state), do: {:reply, {:error, :stale_owner}, state}
+
+  def handle_call({:set_equipment_mods, _}, _, %{transfer: phase} = state)
+      when phase in [:sealed, :stopping], do: {:reply, {:error, :stale_owner}, state}
+
+  def handle_call({:set_equipment_mods, mods}, _, state) do
+    next = %{state | equipment_mods: mods}
+    next = if state.transfer == nil and state[:climate] != nil and mods != state.equipment_mods,
+      do: register_body_contact(next), else: next
+    {:reply, :ok, publish_movement_scale(next, next.body)}
+  end
 
   def handle_call({:refresh_org_profile, profile}, _, state) when is_map(profile) do
     {:reply, :ok, %{state | profile: profile}}
@@ -664,12 +836,7 @@ defmodule SceneServer.Movement.Player do
       not state.ready or state.transfer != nil or state.failure != nil ->
         {:reply, {:error, :invalid_state}, state}
 
-      not bypass_harm? and
-          not Harm.permitted?(
-            Map.get(state.config, :combat_scope),
-            effect.actor.position,
-            state.state.position
-          ) ->
+      not bypass_harm? and not effect_permitted?(state, effect.actor) ->
         {:reply, {:error, :combat_not_permitted}, state}
 
       # 权限查询也可能等待。只限制首次接纳，已排队冲量和已有回执沿用原语义。
@@ -800,6 +967,13 @@ defmodule SceneServer.Movement.Player do
   def handle_call(:body_snapshot, _, state), do: {:reply, Snapshot.take(state), state}
   def handle_call(:stop, from, state), do: begin_body_detach(state, :stop, from)
 
+  def handle_call(
+        {:seal, identity},
+        from,
+        %{identity: identity, transfer: :requested, consumable_reservation: %{} = pending} = s
+      ),
+      do: {:noreply, %{s | consumable_reservation: %{pending | seal: from}}}
+
   def handle_call({:seal, identity}, from, %{identity: identity, transfer: :requested} = state),
     do: begin_body_detach(state, :seal, from)
 
@@ -827,6 +1001,7 @@ defmodule SceneServer.Movement.Player do
             # 移交后的新 owner 在激活时接替在场（旧 owner seal 时已推 :absent；World 按 pid 登记，先后无关）。
             |> push_presence(:present)
 
+          notify_mechanism_window(state, mechanism_box(state))
           fence(state)
           {:reply, :ok, state}
         else
@@ -1460,6 +1635,8 @@ defmodule SceneServer.Movement.Player do
           spawned = from_pod(native_state, 0)
 
           if query_allowed?(state, spawned) do
+            state = mechanism_window(state, snapshot)
+
             state = %{
               state
               | state: spawned,
@@ -1501,7 +1678,7 @@ defmodule SceneServer.Movement.Player do
             state =
               state
               |> publish_movement_scale(state.body)
-              |> publish_body(Body.report(state.body, 1.0))
+              |> publish_body(report(state))
               |> send_weather(true)
               |> send_floating_island()
 
@@ -1682,6 +1859,19 @@ defmodule SceneServer.Movement.Player do
 
   def handle_info({:projectile_receipt, _, _, _, _}, state), do: {:noreply, state}
 
+  def handle_info({:resume_consumable_seal, from}, %{transfer: :requested} = s),
+    do: begin_body_detach(s, :seal, from)
+
+  def handle_info({:consume_expired, ref}, %{consumable_reservation: %{token: %{ref: ref}}} = s) do
+    Logger.warning("consumable_reservation_expired cid=#{s.id}")
+    {:noreply, clear_reservation(s)}
+  end
+
+  def handle_info({:consume_expired, _}, s), do: {:noreply, s}
+
+  def handle_info({:DOWN, ref, :process, _, _}, %{consumable_reservation: %{monitor: ref}} = s),
+    do: {:noreply, clear_reservation(s)}
+
   def handle_info({:body_detached, ref}, %{body_fence: {ref, monitor, action, from}} = state) do
     Process.demonitor(monitor, [:flush])
     complete_body_detach(%{state | body_fence: nil}, action, from)
@@ -1803,17 +1993,33 @@ defmodule SceneServer.Movement.Player do
     {{:ok, cut}, %{state | transfer: :sealed}}
   end
 
+  defp combat_target(state) do
+    %{
+      id: state.id,
+      position: state.state.position,
+      scope: Map.get(state.config, :combat_scope),
+      kind: controller(state),
+      guild_id: get_in(state, [:profile, :guild, :id]),
+      nation_id: get_in(state, [:profile, :nation, :id])
+    }
+  end
+
+  defp effect_permitted?(state, actor) do
+    world = Map.get(state, :authority_ref) || Map.get(state, :food_receipt_ref)
+    CombatAccess.permitted?(world, actor, combat_target(state), Map.get(state.config, :legality_resolver))
+  end
+
   # 作用按类型结算（§1.1 响应各一处）：工具冲击 → 唯一机械外伤曲线 Body.mechanical_impact/2（切片 1 暂不施加 impulse_ns，留切片 2）；
   # 投射物热 → 局部组织待吸收热。
   defp apply_effect(state, %{impact: %{energy_j: energy_j, contact_kind: kind}} = hit) do
     body =
       Body.mechanical_impact(state.body, %{
         part: hit.part,
-        energy_j: energy_j,
+        energy_j: energy_j * mods(state).part_damage_scales[hit.part],
         contact_kind: kind
       })
 
-    report = Body.report(body, 1.0)
+    report = report(%{state | body: body})
 
     receipt = %{
       source_id: hit.actor.cid,
@@ -1854,7 +2060,7 @@ defmodule SceneServer.Movement.Player do
           body =
             Body.mechanical_impact(next.body, %{
               part: part,
-              energy_j: e_j / 1,
+              energy_j: e_j * mods(state).part_damage_scales[part],
               contact_kind: Map.get(mech, :contact_kind, :blunt)
             })
 
@@ -2038,7 +2244,7 @@ defmodule SceneServer.Movement.Player do
 
       next =
         if next.body.traumas != acc.body.traumas do
-          report = Body.report(next.body, 1.0)
+          report = report(next)
 
           next =
             next
@@ -2217,46 +2423,181 @@ defmodule SceneServer.Movement.Player do
     end
   end
 
-  defp consume_food(state, artifact) do
-    receipts =
-      artifact
-      |> Map.get(:food_receipts, %{})
-      |> Map.get(state.id, %{})
-      |> Enum.reject(fn {_seq, food} -> is_nil(food) end)
-      |> Enum.sort()
+  # 一名角色同一时刻只允许一个扣件事务。预留包含容量，不能跨身份或生命代次复用。
+  defp can_consume(s, id, group) do
+    {key, timed} =
+      case group do
+        %{effect_id: key, duration_s: duration} -> {key, duration > 0}
+        key -> {key, true}
+      end
 
-    next =
-      Enum.reduce(receipts, state, fn {seq, food}, current ->
-        if seq > Map.get(current.food_cursors, current.content_version, 0) do
-          {body, account} = Body.Repair.eat(current.body, food.protein_g, food.energy_j)
+    cond do
+      id != s.identity -> {:error, :stale_owner}
+      s.transfer != nil -> {:error, :transfer_in_progress}
+      not s.ready or not s.body_owned or s.failure != nil -> {:error, :invalid_state}
+      s.body.status == :dead -> {:error, :dead}
+      s.consumable_reservation != nil -> {:error, :consumable_pending}
+      Map.has_key?(s.consumable_cooldowns, key) -> {:error, :cooldown}
+      timed and not Consumables.available?(s.active_buffs, key) -> {:error, :too_many_effects}
+      true -> :ok
+    end
+  end
 
-          next =
-            %{
-              current
-              | body: body,
-                food_cursors: Map.put(current.food_cursors, current.content_version, seq)
-            }
-            |> persist_body()
+  defp clear_reservation(s) do
+    r = s.consumable_reservation
+    Process.demonitor(r.monitor, [:flush])
+    Process.cancel_timer(r.timer)
+    if r.seal, do: send(self(), {:resume_consumable_seal, r.seal})
+    %{s | consumable_reservation: nil}
+  end
 
-          character_event(
-            next,
-            next,
-            :body_food,
-            Map.merge(account, %{
-              world_seq: seq,
-              content_version: next.content_version,
-              protein_in_g: food.protein_g,
-              energy_in_j: food.energy_j,
-              protein_g: body.protein_g,
-              reserve_j: body.reserve_j,
-              fat_reserve_j: body.fat_reserve_j
-            })
-          )
+  defp send_effects(s, request_id, reason) do
+    reliable(s, :control, %{
+      effects(s)
+      | request_id: request_id,
+        reason: reason,
+        ok: if(reason == "ok", do: 1, else: 0)
+    })
+  end
 
-          next
+  defp repair_rate(s), do: Consumables.summarize(s.active_buffs).total_heal_rate_mult
+  defp report(s), do: Body.report(s.body, repair_rate(s))
+
+  defp effects(s), do: Consumables.state(s.identity, s.active_buffs)
+  defp mods(s), do: Consumables.combine(s.equipment_mods, s.active_buffs)
+
+  # 快速路径只保留未被有序游标覆盖的收据。游标、回执与身体同笔写入，补交后删除临时键。
+  defp apply_receipt(s, key, spec, source) do
+    receipt = {:consumable, s.content_version, key}
+    recorded = Map.has_key?(s.effect_receipts, receipt)
+
+    cond do
+      is_integer(key) and key <= Map.get(s.food_cursors, s.content_version, 0) ->
+        s
+
+      source in [:direct, :unreserved] and recorded ->
+        s
+
+      source == :unreserved ->
+        with :ok <- can_consume(s, s.identity, spec),
+             do: activate_consumable(put_in(s.effect_receipts[receipt], :consumed), spec)
+
+      true ->
+        next =
+          case source do
+            :direct ->
+              put_in(s.effect_receipts[receipt], :consumed)
+
+            source when source in [:canonical, :retired] ->
+              %{
+                s
+                | food_cursors: Map.put(s.food_cursors, s.content_version, key),
+                  effect_receipts: Map.delete(s.effect_receipts, receipt)
+              }
+          end
+
+        if recorded or source == :retired,
+          do: persist_body(next),
+          else: activate_consumable(next, spec)
+    end
+  end
+
+  defp activate_consumable(s, spec) do
+    with buffs when is_map(buffs) <- Consumables.apply_buff(s.active_buffs, spec) do
+      body =
+        if spec.protein_g > 0 or spec.energy_j > 0 do
+          {fed, _} = Body.Repair.eat(s.body, spec.protein_g, spec.energy_j)
+          fed
         else
-          current
+          s.body
         end
+
+      body = if spec.clear_daze, do: %{body | daze_s: 0.0}, else: body
+      body = if spec.clear_weakness, do: %{body | weak_s: 0.0}, else: body
+
+      cooldowns =
+        if spec.cooldown_s > 0,
+          do: Map.put(s.consumable_cooldowns, spec.effect_id, spec.cooldown_s),
+          else: s.consumable_cooldowns
+
+      next = persist_body(%{s | body: body, active_buffs: buffs, consumable_cooldowns: cooldowns})
+
+      if next.body_owned and next.ready and next.transfer == nil do
+        next
+        |> register_body_contact()
+        |> publish_body(report(next))
+      else
+        next
+      end
+    end
+  end
+
+  defp consume_food(state, artifact) do
+    incoming = Map.get(Map.get(artifact, :food_receipts, %{}), state.id, %{})
+
+    pending =
+      Map.merge(state.pending_food, incoming) |> Map.reject(fn {_, row} -> is_nil(row) end)
+
+    receipts = Enum.sort(pending)
+
+    # 容量不足时不跨过该收据推进游标。待有效组到期后从有序后缀继续，不重复吸收营养。
+    next =
+      Enum.reduce_while(receipts, %{state | pending_food: %{}}, fn
+        {seq, %{consumable: spec} = food}, current ->
+          source =
+            if Map.get(food, :life_generation, current.life_generation) == current.life_generation and
+                 current.body.status != :dead, do: :canonical, else: :retired
+
+          case apply_receipt(current, seq, spec, source) do
+            {:error, reason} ->
+              if map_size(state.pending_food) == 0 do
+                Logger.warning(
+                  "consumable_delivery_blocked cid=#{state.id} seq=#{seq} reason=#{reason}"
+                )
+
+                send_effects(current, 0, Atom.to_string(reason))
+              end
+
+              {:halt, %{current | pending_food: Map.filter(pending, fn {k, _} -> k >= seq end)}}
+
+            next ->
+              {:cont, next}
+          end
+
+        {seq, food}, current ->
+          next =
+            if seq > Map.get(current.food_cursors, current.content_version, 0) do
+              {body, account} = Body.Repair.eat(current.body, food.protein_g, food.energy_j)
+
+              next =
+                %{
+                  current
+                  | body: body,
+                    food_cursors: Map.put(current.food_cursors, current.content_version, seq)
+                }
+                |> persist_body()
+
+              character_event(
+                next,
+                next,
+                :body_food,
+                Map.merge(account, %{
+                  world_seq: seq,
+                  content_version: next.content_version,
+                  protein_in_g: food.protein_g,
+                  energy_in_j: food.energy_j,
+                  protein_g: body.protein_g,
+                  reserve_j: body.reserve_j,
+                  fat_reserve_j: body.fat_reserve_j
+                })
+              )
+
+              next
+            else
+              current
+            end
+
+          {:cont, next}
       end)
 
     # 只有在当前进程真正拥有身体（body_owned == true 且非 :prepared 移交预备态）且本地已持久游标后，
@@ -2297,14 +2638,53 @@ defmodule SceneServer.Movement.Player do
   # 施法相干度系数每秒报给 World，携带本人会话身份；变化时由 World 复用 0x83 推送权威状态。
   # 空气（温度、风速）= 身体所在格的气候（VoxelRegion.Climate，与 World 热内核同一入口、同一份区表）。
   # 报告里带局部接触组织块温度、热容与组织块-皮肤导热（面积 × 本步组织块导热 `Thermo.contact_tissue_w_per_m2_k/1`），World 用它们接内部边。
-  defp body_tick(%{climate: nil} = state), do: state
+  defp advance_effects(%{active_buffs: buffs, consumable_cooldowns: cds} = state)
+       when map_size(buffs) == 0 and map_size(cds) == 0, do: state
+
+  defp advance_effects(state) do
+    buffs = Consumables.tick(state.active_buffs, @body_step_s)
+
+    cds =
+      for {key, t} <- state.consumable_cooldowns,
+          t > @body_step_s,
+          into: %{},
+          do: {key, t - @body_step_s}
+
+    next = %{state | active_buffs: buffs, consumable_cooldowns: cds}
+    if buffs != state.active_buffs, do: send_effects(next, 0, "ok")
+    next
+  end
+
+  defp drain_food(%{pending_food: pending} = state) when map_size(pending) > 0 do
+    if map_size(state.active_buffs) < Consumables.limit() do
+      next = consume_food(state, %{})
+      send_effects(next, 0, "ok")
+      next
+    else
+      state
+    end
+  end
+
+  defp drain_food(state), do: state
+
+  defp body_tick(%{climate: nil, active_buffs: buffs, consumable_cooldowns: cds} = state)
+       when map_size(buffs) == 0 and map_size(cds) == 0, do: state
+
+  defp body_tick(%{climate: nil} = state),
+    do: state |> advance_effects() |> persist_body_periodic(false) |> drain_food()
+
   defp body_tick(%{state: nil} = state), do: state
 
   defp body_tick(state) do
-    state = if state.body.status == :dead, do: revive(state), else: state
+    reviving = state.body.status == :dead
+    state = if reviving, do: revive(state), else: state
     heat = state.body_heat
     {repair_effect_s, extra_repair_s} = state.body_repair
-    repair_factor = 1.0 + extra_repair_s / @body_step_s
+
+    repair_factor =
+      (1.0 + extra_repair_s / @body_step_s) *
+        repair_rate(state)
+
     before = state.body.status
     {px, py, pz} = state.state.position
 
@@ -2316,6 +2696,7 @@ defmodule SceneServer.Movement.Player do
         state.body,
         @body_step_s,
         %{
+          clothing_m2_k_per_w: mods(state).clothing_m2_k_per_w,
           q_j: heat.q_j,
           tissue_j: heat.tissue_j,
           air_k: air_k,
@@ -2333,20 +2714,23 @@ defmodule SceneServer.Movement.Player do
           life: Body.life(body)
         })
 
+    advanced = advance_effects(state)
+    expired = map_size(advanced.active_buffs) < map_size(state.active_buffs)
+
     state =
       persist_body_periodic(
         %{
-          state
+          advanced
           | body: body,
             body_heat: %{q_j: 0.0, tissue_j: 0.0, max_contact_k: nil, sole_k: nil, immersed: 0.0}
         },
-        body.status != before
+        reviving or expired or body.status != before
       )
 
-    coherence = Body.coherence_factor(body)
+    coherence = coherence(state)
     state = publish_movement_scale(state, body)
     {movement_apply_tick, movement_factor, _} = hd(state.movement_scales)
-    report = Body.report(body, repair_factor)
+    report = report(state)
 
     if report.key != state.body_sent, do: publish_body(state, report)
 
@@ -2405,7 +2789,7 @@ defmodule SceneServer.Movement.Player do
         body_sent: report.key
     }
 
-    state = if body.status == :dead, do: died(state), else: state
+    state = if body.status == :dead, do: died(state), else: drain_food(state)
     register_body_contact(state)
   end
 
@@ -2470,7 +2854,7 @@ defmodule SceneServer.Movement.Player do
       # 已确认姿态的 yaw（canonical Y-up 量化角）；战斗招式据此复核出招朝向（World.AreaTool）。
       yaw: state.state.yaw,
       tick_us: Clock.deadline(state, 1) - Clock.deadline(state, 0),
-      coherence_factor: Body.coherence_factor(state.body),
+      coherence_factor: coherence(state),
       body_repair_ready: Body.Repair.available?(state.body),
       # 施法者身份（魔法 v2 切片 7，决策稿 Q7-2）：入场时由入口声明的角色 kind（`Scene.join` 一处映射，客户端不能自报），
       # World 的分区准入按它区分玩家与 NPC 配额（`VoxelRegion.World.MagicAdmission`）。
@@ -2867,8 +3251,11 @@ defmodule SceneServer.Movement.Player do
 
   defp expire_brace_recovery(state), do: state
 
+  defp coherence(state),
+    do: min(1.0, Body.coherence_factor(state.body) + mods(state).coherence_bonus)
+
   defp publish_movement_scale(state, body) do
-    factor = Body.movement_factor(body)
+    factor = Body.movement_factor(body) * state.equipment_mods.move_speed_factor
     {_, previous, previous_limit} = hd(state.movement_scales)
     tick = state.tick + 1
     limit = if state.action != nil or brace_recovering?(state, tick), do: 0.35, else: 1.0
@@ -2930,7 +3317,11 @@ defmodule SceneServer.Movement.Player do
   end
 
   defp revive(state) do
-    state = state |> flush_structure_loads() |> cancel_pending_impulses(:target_revived, :target_dead)
+    state =
+      state |> flush_structure_loads() |> cancel_pending_impulses(:target_revived, :target_dead)
+
+    state = %{state | active_buffs: %{}, consumable_cooldowns: %{}}
+    send_effects(state, 0, "ok")
     character_event(state, state, :body_revived, %{position: Tuple.to_list(state.state.position)})
 
     %{
@@ -3065,11 +3456,12 @@ defmodule SceneServer.Movement.Player do
       contact =
         if ref, do: Map.put(contact, :condensation, {ref, state.local_fog > 0.0}), else: contact
 
+      contact = Map.put(contact, :contact_heat_factor, mods(state).contact_heat_factor)
       send(authority, {:body_contact, state.id, self(), contact})
 
       send(
         authority,
-        {:body_coherence, state.id, self(), Body.coherence_factor(state.body), state.gate,
+        {:body_coherence, state.id, self(), coherence(state), state.gate,
          state.identity}
       )
 
@@ -3421,7 +3813,7 @@ defmodule SceneServer.Movement.Player do
                 else
                   case Body.mechanical_wound(%{
                          part: part,
-                         dissipated_j: dissipated_j,
+                         dissipated_j: dissipated_j * mods(state).part_damage_scales[part],
                          mass_kg: mass_kg,
                          contact_kind: :blunt,
                          braced: braced,
@@ -3492,7 +3884,7 @@ defmodule SceneServer.Movement.Player do
           next = %{state | body: body} |> persist_body()
           next = if wounded?, do: interrupt_spell(next, :interrupted_wounded), else: next
           next = publish_movement_scale(next, body)
-          report = Body.report(body, 1.0)
+          report = report(next)
           if report.key != next.body_sent, do: publish_body(next, report), else: next
         else
           if brace_triggered?, do: publish_movement_scale(state, state.body), else: state
@@ -3680,6 +4072,7 @@ defmodule SceneServer.Movement.Player do
           reliable(state, :voxel, PlayerWire.relocate(state.identity, apply_tick, spawned))
 
         {:window, snapshot, revision} ->
+          mechanism_window(state, snapshot)
           domain = window_domain(snapshot)
 
           reliable(
@@ -3832,6 +4225,9 @@ defmodule SceneServer.Movement.Player do
       movement_scale(state, state.simulation_tick)
 
     %{
+      active_buffs: state.active_buffs,
+      consumable_cooldowns: state.consumable_cooldowns,
+      equipment_mods: state.equipment_mods,
       identity: state.identity,
       entity_id: state.id,
       entity_epoch: state.epoch,
@@ -4082,6 +4478,28 @@ defmodule SceneServer.Movement.Player do
 
   defp domain_at(state, tick),
     do: state.window_domains |> Enum.find(fn {t, _} -> t <= tick end) |> elem(1)
+
+  defp mechanism_window(state, snapshot) do
+    box = {snapshot.l0_min, snapshot.l0_max_exclusive}
+
+    notify_mechanism_window(state, box)
+    if state.stream == nil, do: put_in(state.config[:l0_box], box), else: state
+  end
+
+  defp mechanism_box(state) do
+    Map.get(domain_at(state, state.tick), :l0_box) || state.config[:l0]
+  end
+
+  defp notify_mechanism_window(state, box) do
+    if state.kind == 0 and state.authority_ref != nil and box != nil do
+      VoxelRegion.World.update_mechanism_window(
+        state.authority_ref,
+        state.gate,
+        state.identity,
+        box
+      )
+    end
+  end
 
   defp window_domain(snapshot), do: PlayerWire.window_domain(snapshot)
 

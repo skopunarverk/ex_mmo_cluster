@@ -41,7 +41,9 @@ defmodule VoxelRegion.BodyContactWorldTest do
     root = Path.join(System.tmp_dir!(), "body_contact_#{System.unique_integer([:positive])}")
     File.mkdir_p!(root)
     on_exit(fn -> File.rm_rf!(root) end)
-    File.cp!(Path.join([@fixtures, "combustion", @catalog <> ".json"]), Path.join(root, "properties.json"))
+    # 热学夹具没有武器持物表，显式关闭物品。
+    data = Path.join([@fixtures, "combustion", @catalog <> ".json"]) |> File.read!() |> Jason.decode!()
+    File.write!(Path.join(root, "properties.json"), Jason.encode!(Map.put(data,"items",[])))
     File.cp!(Path.join([@fixtures, "combustion", "environment-radiation.json"]), Path.join(root, "environment.json"))
     w = start(root)
     ground = for x <- -2..8, z <- -2..8, do: {{x, 0, z}, @stone}

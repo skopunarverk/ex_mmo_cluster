@@ -21,6 +21,7 @@ defmodule VoxelRegion.World.Mechanisms do
   alias VoxelRegion.World.{BodyAdmission, Canonical, Casting, Clock, Prefabs, Structures, Tools}
   alias MmoContracts.Voxel.MechanismSnapshot
   import VoxelRegion.MechanismVector
+  alias VoxelRegion.World.{MechanismEnergy, Log, Observation, PageLoad}
   @ms 50
   @steps 20
   @depth 16
@@ -100,14 +101,14 @@ defmodule VoxelRegion.World.Mechanisms do
          {:ok, mounts} <- MechanismPower.bind_sources(mounts, state.magic),
          {:ok, parts} <- PrefabMechanism.build(geometry, state.properties, specs),
          rotated = rotate(parts, o),
-         {:ok, sim} <- start(rotated, mounts, catalog),
+         {:ok, sim} <- CoupledMechanism.start(rotated, mounts, [], catalog, :quoted),
+         {:ok, state} <- MechanismEnergy.charge(state, actor, sim.power.construction_mj),
          {:ok, state} <- clearance(state, sim, anchor, actor),
          {:ok, state, boxes, keys} <- floor_boxes(state, sim, anchor, id) do
-      dynamic =
-        for name <- sim.dynamic,
-            c <- parts[name].body.cells,
-            into: %{},
-            do: {c.key, c.material_id}
+      {live, dynamic} =
+        materialize(state, node, specs, parts, rotated, sim, anchor, o, boxes, keys)
+
+      live = %{live | owner_cid: actor && actor.cid}
 
       trim = fn cells, kind ->
         :erlang.binary_to_term(cells)
@@ -121,47 +122,6 @@ defmodule VoxelRegion.World.Mechanisms do
           macro_cells: trim.(node.macro_cells, :macro)
       }
 
-      bill =
-        Enum.reduce(dynamic, %{}, fn {{kind, _}, m}, acc ->
-          n =
-            if kind == :micro,
-              do: state.material_units_per_micro,
-              else: Canonical.liquid_capacity(state)
-
-          Map.update(acc, m, n, &(&1 + n))
-        end)
-
-      order = Enum.map(specs, & &1.id)
-
-      descriptors =
-        for name <- sim.dynamic do
-          body = rotated[name].body
-
-          %{
-            part_index: Enum.find_index(order, &(&1 == name)),
-            center_m: body.center_m,
-            cells: body.cells,
-            glow_offsets: for(m <- sim.mounts, m.part == name, m.spell.unit == nil, do: m.offset)
-          }
-        end
-
-      live = %{
-        definition_id: node.definition_id,
-        anchor: anchor,
-        orientation: o,
-        order: order,
-        descriptors: descriptors,
-        bill: bill,
-        static: sim.fixed,
-        revision: state.seq + 1,
-        sim: %{sim | floor: nil, fixed: sim.fixed ++ boxes},
-        pages: keys,
-        mode: :restore,
-        restart: false,
-        age: 0,
-        error: nil
-      }
-
       {:ok, put_in(state.mechanisms[id], live), %{geometry | nodes: [static]}, settlement}
     else
       false -> {:error, :missing_fixed_owner}
@@ -170,6 +130,221 @@ defmodule VoxelRegion.World.Mechanisms do
   end
 
   def stage(state, g, _, _, _, settlement), do: {:ok, state, g, settlement}
+
+  defp gather_cells(%{magic: %{anima: params}}, anchor) when params != nil,
+    do: VoxelRegion.AnimaField.sphere(scale(anchor, 1 / @micro), params.gather_radius_m)
+
+  defp gather_cells(_, _), do: []
+
+  defp materialize(state, node, specs, parts, rotated, sim, anchor, o, boxes, keys) do
+    dynamic =
+      for name <- sim.dynamic,
+          c <- parts[name].body.cells,
+          into: %{},
+          do: {c.key, c.material_id}
+
+    bill =
+      Enum.reduce(dynamic, %{}, fn {{kind, _}, m}, acc ->
+        n =
+          if kind == :micro,
+            do: state.material_units_per_micro,
+            else: Canonical.liquid_capacity(state)
+
+        Map.update(acc, m, n, &(&1 + n))
+      end)
+
+    order = Enum.map(specs, & &1.id)
+
+    descriptors =
+      for name <- sim.dynamic do
+        body = rotated[name].body
+
+        %{
+          part_index: Enum.find_index(order, &(&1 == name)),
+          center_m: body.center_m,
+          cells: body.cells,
+          glow_offsets: for(m <- sim.mounts, m.part == name, m.spell.unit == nil, do: m.offset)
+        }
+      end
+
+    gather = gather_cells(state, anchor)
+    pages = Enum.uniq(keys ++ Enum.map(gather, &{0, Canonical.region_of(&1)}))
+
+    live = %{
+      gather: gather,
+      supply_links: %{},
+      owner_cid: nil,
+      definition_id: node.definition_id,
+      anchor: anchor,
+      orientation: o,
+      order: order,
+      descriptors: descriptors,
+      bill: bill,
+      static: sim.fixed,
+      revision: state.seq + 1,
+      sim: %{sim | floor: nil, fixed: sim.fixed ++ boxes},
+      pages: pages,
+      mode: :restore,
+      restart: false,
+      age: 0,
+      error: nil
+    }
+
+    {live, dynamic}
+  end
+
+  @fields [
+    :definition_id,
+    :anchor,
+    :orientation,
+    :owner_cid,
+    :revision,
+    :age,
+    :mode,
+    :restart,
+    :error,
+    :supply_links
+  ]
+
+  @doc "冻结纯值记录，目录、刚体几何与订阅身份不落盘。"
+  def to_record(m) do
+    s = m.sim
+
+    mounts =
+      Enum.map(s.mounts, fn mount ->
+        Map.take(mount, [:id, :reserve_j, :rounding_j, :field_j, :light_w])
+        |> Map.put(:drive, mount.drive && Structure.to_record(mount.drive))
+      end)
+
+    Map.merge(Map.take(m, @fields), %{
+      v: 1,
+      motions: Map.new(s.motions, fn {id, motion} -> {id, Map.from_struct(motion)} end),
+      seats: Map.reject(s.seats, fn {_, seat} -> is_nil(seat) end),
+      extra_loads: s.extra_loads,
+      mounts: mounts,
+      power: s.power,
+      audit: Map.take(s, [:baseline_j, :heat_j, :impact_j, :impulse_work_j])
+    })
+  end
+
+  @doc "按实例冻结检查点。离线重建可能已经持有日志记录。"
+  def persisted(live),
+    do:
+      Map.new(live, fn
+        {id, %{sim: _} = m} -> {id, to_record(m)}
+        {id, %{v: 1} = r} -> {id, r}
+      end)
+
+  @doc "回放完成后装载定义与完整支撑页，逐条校验，再启动唯一时钟。"
+  def restore(state) do
+    state =
+      Enum.reduce(state.mechanisms, state, fn {id, r}, world ->
+        try do
+          from_record(world, id, r)
+        rescue
+          e ->
+            reason = "mechanism_restore_failed id=#{inspect(id)} reason=#{Exception.message(e)}"
+            Logger.error(reason)
+            raise ArgumentError, reason
+        end
+      end)
+
+    if MechanismEnergy.accounting(state).gap_mj != 0 do
+      Logger.error("mechanism_restore_failed reason=energy_gap")
+      raise ArgumentError, "mechanism_restore_failed reason=energy_gap"
+    end
+
+    wake(state)
+  end
+
+  defp from_record(state, id, r) do
+    if r.v !== 1, do: raise(ArgumentError, "unsupported_version=#{inspect(r.v)}")
+    %{definition_id: <<_::256>> = digest, anchor: {x, y, z} = anchor, orientation: o} = r
+
+    unless Enum.all?([x, y, z], &is_integer/1) and o in 0..23 and
+             r.mode in [:restore, :isolate, :cut],
+           do: raise(ArgumentError, "invalid_anchor_orientation_or_mode")
+
+    true = is_boolean(r.restart) and is_atom(r.error)
+
+    unless is_nil(r.owner_cid) or (is_integer(r.owner_cid) and r.owner_cid > 0),
+      do: raise(ArgumentError, "invalid_owner")
+
+    true =
+      is_integer(r.age) and r.age >= 0 and rem(r.age, @ms) == 0 and is_integer(r.revision) and
+        r.revision >= elem(id, 0) and r.revision <= state.seq
+
+    true = is_map(r.seats) and is_map(r.extra_loads)
+
+    unless is_map(r.supply_links) and
+             Enum.all?(r.supply_links, fn
+               {cid, %{power_w: w} = link} ->
+                 is_integer(cid) and cid > 0 and is_integer(w) and w > 0 and map_size(link) == 1
+
+               _ ->
+                 false
+             end),
+           do: raise(ArgumentError, "invalid_supply")
+
+    descriptor =
+      state.prefabs[digest] || raise(ArgumentError, "missing_definition=#{Base.encode16(digest)}")
+
+    {:ok, bytes} = Prefab.Catalog.read(descriptor)
+    {:ok, definition} = Prefab.decode(bytes)
+    {:ok, geometry} = Prefab.compile_id(%{digest => definition}, digest)
+    [node] = geometry.nodes
+    %{parts: specs, mounts: mounts} = definition.mechanism
+    {:ok, mounts} = MechanismPower.bind_sources(mounts, state.magic)
+    {:ok, parts} = PrefabMechanism.build(geometry, state.properties, specs)
+    rotated = rotate(parts, o)
+    sim = CoupledMechanism.restore(rotated, mounts, [], CouplingProgram.catalog(), r)
+    {:ok, _, cells} = Prefabs.definition_cells(geometry, anchor, o)
+
+    keys =
+      Enum.map(
+        preparation(geometry, cells) ++ gather_cells(state, anchor),
+        &{0, Canonical.region_of(&1)}
+      )
+
+    state = if state.resident == :all, do: state, else: PageLoad.load_sync(state, [], keys, [id])
+
+    %{definition_id: ^digest, anchor: ^anchor, orientation: ^o} =
+      instance = Map.fetch!(state.instances, id)
+
+    if Map.get(instance, :placed_by, r.owner_cid) != r.owner_cid,
+      do: raise(ArgumentError, "owner_mismatch")
+
+    {:ok, state, boxes, keys} = floor_boxes(state, sim, anchor, id)
+    {live, _} = materialize(state, node, specs, parts, rotated, sim, anchor, o, boxes, keys)
+
+    seats =
+      Map.filter(r.seats, fn
+        {part, %{id: seat, normal: {nx, ny, nz} = n} = record} ->
+          valid_id =
+            case seat do
+              {kind, {i, j, k}} when kind in [:macro, :micro] ->
+                is_integer(i) and is_integer(j) and is_integer(k)
+
+              part_id ->
+                Map.has_key?(sim.parts, part_id) and sim.parts[part_id].role == :fixed
+            end
+
+          present = List.keymember?(live.sim.fixed, seat, 0)
+
+          unless map_size(record) == 2 and part in sim.dynamic and valid_id and
+                   Enum.all?([nx, ny, nz], &is_number/1) and abs(norm(n) - 1) < 1.0e-6 and
+                   (present or state.seq != r.revision),
+                 do: raise(ArgumentError, "invalid_seat part=#{inspect(part)}")
+
+          present
+
+        _ ->
+          raise ArgumentError, "invalid_seat"
+      end)
+
+    live = Map.merge(live, Map.take(r, @fields)) |> put_in([:sim, :seats], seats)
+    put_in(state.mechanisms[id], live)
+  end
 
   @doc "按声明顺序安装固定术式，结算及出生记录并入本次预制件事务。"
   def install_mounts(state, txn, nil), do: {:ok, state, txn}
@@ -337,13 +512,33 @@ defmodule VoxelRegion.World.Mechanisms do
         end)
       end)
 
-    {:ok, state, Enum.sort(boxes), Enum.uniq(keys)}
+    # 承座被挖掉时下一帧还会继续向下查，提前保活完整深度。
+    bottom = Enum.map(columns, fn {x, y, z} -> {0, Canonical.region_of({x, y - @depth, z})} end)
+    {:ok, state, Enum.sort(boxes), Enum.uniq(keys ++ bottom)}
   catch
     {:floor, r} -> {:error, r}
   end
 
   defp box(p, size, origin),
     do: %{size_m: size, position_m: sub(scale(add(p, {0.5, 0.5, 0.5}), size), origin)}
+
+  @doc "地块覆盖锚点、活动质心或切入任意活动实体格时禁止分割，固定格另由实例树检查。"
+  def intersects?(state, {lo, hi}) do
+    inside = point_test(lo, hi)
+
+    Enum.any?(state.mechanisms, fn {_, m} ->
+      anchor = scale(m.anchor, 1 / @micro)
+      local_box = {sub(lo, anchor), sub(hi, anchor)}
+
+      inside.(anchor) or
+        Enum.any?(m.sim.dynamic, fn id ->
+          motion = m.sim.motions[id]
+
+          inside.(add(anchor, motion.position_m)) or
+            MechanismContact.overlaps_box?(m.sim.parts[id].body, motion, local_box)
+        end)
+    end)
+  end
 
   @doc "固定件由常驻身份覆盖，真实支撑来自完整三维页。"
   def dependencies(state) do
@@ -372,38 +567,48 @@ defmodule VoxelRegion.World.Mechanisms do
       state
     else
       for {id, live} <- before.mechanisms, not Map.has_key?(state.mechanisms, id) do
-        {:ok, ended} =
-          CoupledMechanism.tick(live.sim, isolate: Enum.map(live.sim.mounts, & &1.id))
-
         Logger.info(
-          "mechanism_removed id=#{inspect(id)} energy=#{inspect(MechanismPower.summary(ended))}"
+          "mechanism_removed id=#{inspect(id)} energy=#{inspect(MechanismPower.summary(live.sim))}"
         )
       end
 
-      state |> broadcast() |> schedule()
+      state |> broadcast() |> wake()
     end
   end
 
-  defp schedule(%{mechanism_due: nil, mechanisms: live} = state) when map_size(live) > 0 do
+  @doc "启动、写回或模拟装页恢复后重排唯一机构时钟。"
+  def wake(%{mechanism_due: nil, mechanisms: live} = state) when map_size(live) > 0 do
     due = Clock.monotonic(state) + @ms
     Clock.send_after(state, self(), {:mechanism_tick, due}, @ms)
     %{state | mechanism_due: due}
   end
 
-  defp schedule(state), do: state
+  def wake(state), do: state
 
   @doc "同一时间最多一条定时消息，每十帧结算一次驱动。"
   def tick(%{mechanism_due: due} = state, due) do
-    {live, state} =
-      Enum.reduce(state.mechanisms, {%{}, state}, fn {id, m}, {live, world} ->
-        {m, world} = refresh(world, id, m)
+    state =
+      case Enum.reduce_while(
+             Enum.sort(state.mechanisms),
+             {state, %{caster_energy: %{}}, false},
+             &advance/2
+           ) do
+        {:error, id, reason} ->
+          Logger.error("mechanism_supply_failed id=#{inspect(id)} reason=#{inspect(reason)}")
+          state
 
-        if Map.has_key?(state.instances, id),
-          do: {Map.put(live, id, step(id, m)), world},
-          else: {live, world}
-      end)
+        {next, txn, true} ->
+          case commit(state, next, txn, :system) do
+            {:ok, committed} -> committed
+            {:error, _} -> state
+          end
 
-    state = %{state | mechanisms: live, mechanism_due: nil} |> broadcast()
+        {next, _, false} ->
+          next
+      end
+
+    live = state.mechanisms
+    state = broadcast(%{state | mechanism_due: nil})
 
     if map_size(live) == 0 do
       state
@@ -423,13 +628,26 @@ defmodule VoxelRegion.World.Mechanisms do
 
   def tick(state, _), do: state
 
+  defp advance({id, m}, {world, txn, dirty}) do
+    {m, world} = refresh(world, id, m)
+
+    if m.error == nil and rem(m.age + @ms, Structure.tick_ms()) == 0 do
+      case MechanismEnergy.supply(world, m, txn) do
+        {:error, reason} -> {:halt, {:error, id, reason}}
+        {world, m, txn} -> {:cont, {put_in(world.mechanisms[id], step(id, power(m))), txn, true}}
+      end
+    else
+      {:cont, {put_in(world.mechanisms[id], step(id, m)), txn, dirty}}
+    end
+  end
+
   # 真实地板被编辑时重查支撑并退掉已不存在的承座。固定件损坏后停止原刚体，等待拆除。
   defp refresh(%{seq: seq} = state, _, %{revision: seq} = m), do: {m, state}
 
   defp refresh(state, id, m) do
     if Enum.all?(m.static, fn {_, c} -> owned?(state, id, c, m.anchor) end) do
       case floor_boxes(state, m.sim, m.anchor, id) do
-        {:ok, state, boxes, keys} ->
+        {:ok, state, boxes, _keys} ->
           fixed = m.static ++ boxes
 
           seats =
@@ -437,8 +655,7 @@ defmodule VoxelRegion.World.Mechanisms do
               seat != nil and List.keymember?(fixed, seat.id, 0)
             end)
 
-          {%{m | revision: state.seq, pages: keys, sim: %{m.sim | fixed: fixed, seats: seats}},
-           state}
+          {%{m | revision: state.seq, sim: %{m.sim | fixed: fixed, seats: seats}}, state}
 
         {:error, r} ->
           Logger.error("mechanism_floor_read_failed id=#{inspect(id)} reason=#{inspect(r)}")
@@ -475,7 +692,6 @@ defmodule VoxelRegion.World.Mechanisms do
 
   defp step(id, m) do
     age = m.age + @ms
-    m = if rem(age, Structure.tick_ms()) == 0, do: power(m), else: m
 
     sim =
       Enum.reduce(1..@steps, m.sim, fn _, s ->
@@ -498,9 +714,15 @@ defmodule VoxelRegion.World.Mechanisms do
           []
 
         :restore ->
+          bank = m.sim.power.bank_mj
+
           [
-            feed_w: trunc(m.sim.catalog.caster.max_power_w),
-            restart: if(m.restart, do: ids, else: [])
+            feed_w:
+              min(
+                trunc(m.sim.catalog.caster.max_power_w),
+                Integer.ceil_div(bank, Structure.tick_ms())
+              ),
+            restart: if(bank >= MechanismEnergy.rebuild(m.sim), do: ids, else: [])
           ]
 
         :isolate ->
@@ -509,29 +731,142 @@ defmodule VoxelRegion.World.Mechanisms do
 
     case CoupledMechanism.tick(m.sim, opts) do
       {:ok, s} ->
-        %{m | sim: s, restart: false}
+        waiting = m.mode == :restore and Enum.any?(s.mounts, &is_nil(&1.drive))
+
+        if waiting and not m.restart do
+          Logger.warning(
+            "mechanism_waiting reason=insufficient_energy anchor=#{inspect(m.anchor)} bank_mj=#{s.power.bank_mj} rebuild_mj=#{MechanismEnergy.rebuild(s)}"
+          )
+        end
+
+        %{m | sim: s, restart: waiting}
 
       {:error, r} ->
         Logger.warning("mechanism_restart_failed reason=#{inspect(r)}")
         {:ok, s} = CoupledMechanism.tick(m.sim)
-        %{m | sim: s, restart: false, mode: :cut}
+        %{m | sim: s, restart: true}
     end
   end
+
+  @doc "同序号切点已经冻结时，先把热拍间的实时姿态提交为新序号。"
+  def freeze(state) do
+    store = state.page_store
+
+    if state.seq == store.published or (store.cut != nil and state.seq == store.cut.seq) do
+      changed =
+        Map.filter(state.mechanisms, fn {_, m} -> rem(m.age, Structure.tick_ms()) != 0 end)
+
+      if map_size(changed) > 0,
+        do: commit(state, state, %{mechanisms_delta: persisted(changed)}, :system),
+        else: {:ok, state}
+    else
+      {:ok, state}
+    end
+  end
+
+  defp commit(before, state, extra, principal) do
+    next = %{state | seq: before.seq + 1}
+    txn = Map.merge(%{seq: next.seq, entries: [], coarse: []}, extra)
+
+    case Log.append_log(before, next, txn, principal) do
+      :ok ->
+        txn = Map.delete(txn, :mechanisms_delta)
+        next = Log.remember_entry(next, txn)
+        Observation.fanout(next, txn)
+        next = Observation.fanout_canonical(next, txn, [], [], before)
+
+        for {cid, _} <- Map.get(txn, :caster_energy, %{}),
+            next.magic != nil,
+            recipient = next.caster_recipients[cid],
+            recipient != nil do
+          Casting.publish_caster_state(recipient, 0, Casting.caster_status(next, cid))
+        end
+
+        {:ok, next}
+
+      {:error, r} = error ->
+        Logger.error("mechanism_commit_failed seq=#{next.seq} reason=#{inspect(r)}")
+        error
+    end
+  end
+
+  @doc "供能绑定只落角色编号与瓦数，提交失败不改变绑定。"
+  def supply(state, actor, id, op) do
+    with {:ok, cid, principal} <- payer(actor),
+         {:ok, m} <- Map.fetch(state.mechanisms, id),
+         :ok <-
+           Access.authorize_cells(
+             principal,
+             state.protection,
+             Prefabs.owner_cells(state, id),
+             :character_intent
+           ),
+         {:ok, links} <- links(m.supply_links, cid, op),
+         {:ok, next} <-
+           commit(state, put_in(state.mechanisms[id].supply_links, links), %{}, principal) do
+      {:reply, :ok, next}
+    else
+      :error -> {:reply, {:error, :instance_not_found}, state}
+      {:error, _} = error -> {:reply, error, state}
+    end
+  end
+
+  defp payer(cid) when is_integer(cid) and cid > 0, do: {:ok, cid, {:character, cid}}
+
+  defp payer(%{player: player, identity: identity, refresh: refresh} = actor)
+       when is_pid(player) and not is_nil(identity) and is_function(refresh, 2) do
+    case Tools.current_actor(actor) do
+      {:ok, %{cid: cid} = current} when is_integer(cid) and cid > 0 ->
+        {:ok, cid, Access.character_principal(current)}
+
+      {:error, _} = error ->
+        error
+
+      _ ->
+        {:error, :invalid_actor}
+    end
+  rescue
+    e ->
+      Logger.warning(
+        "mechanism_supply_rejected reason=invalid_actor error=#{inspect(e.__struct__)}"
+      )
+
+      {:error, :invalid_actor}
+  catch
+    :throw, _ -> {:error, :invalid_actor}
+  end
+
+  defp payer(actor) when is_map(actor), do: {:error, :invalid_actor}
+  defp payer(_), do: {:error, :invalid_payer}
+
+  defp links(links, cid, {:link, w}) when is_integer(w) and w > 0,
+    do: {:ok, Map.put(links, cid, %{power_w: w})}
+
+  defp links(links, cid, :unlink), do: {:ok, Map.delete(links, cid)}
+  defp links(_, _, _), do: {:error, :invalid_power}
 
   @doc "从角色当前会话接纳订阅与幂等操作。"
   def intent(state, actor, r) do
     with {:ok, a} <- Tools.current_actor(actor) do
-      prev = state.mechanism_sessions[a.gate]
+      session = state.mechanism_sessions[a.gate]
+      prev = if session && session.identity == a.identity, do: session
 
       cond do
-        prev != nil and prev.request == r ->
+        prev != nil and r.action != :subscribe and prev.request == r ->
           {:reply, prev.reply, state}
 
-        prev != nil and prev.request.client_intent_seq >= r.client_intent_seq ->
+        prev != nil and
+            (prev.request.client_intent_seq > r.client_intent_seq or
+               (prev.request.client_intent_seq == r.client_intent_seq and r.action != :subscribe)) ->
           {:reply, {:error, :replayed_build}, state}
 
         true ->
-          unless prev, do: Process.monitor(a.gate)
+          unless session, do: Process.monitor(a.gate)
+
+          state =
+            if prev,
+              do: state,
+              else: %{state | mechanism_subs: Map.delete(state.mechanism_subs, a.gate)}
 
           {result, next} =
             case apply_action(state, a, r) do
@@ -539,7 +874,12 @@ defmodule VoxelRegion.World.Mechanisms do
               {:error, reason} -> {{:error, reason}, state}
             end
 
-          {:reply, result, put_in(next.mechanism_sessions[a.gate], %{request: r, reply: result})}
+          {:reply, result,
+           put_in(next.mechanism_sessions[a.gate], %{
+             request: r,
+             reply: result,
+             identity: a.identity
+           })}
       end
     else
       error -> {:reply, error, state}
@@ -547,8 +887,18 @@ defmodule VoxelRegion.World.Mechanisms do
   end
 
   defp apply_action(state, a, %{action: :subscribe}) do
-    send_snapshot(state, a.gate, a.identity, snapshot(state))
-    {:ok, put_in(state.mechanism_subs[a.gate], a.identity)}
+    box = Map.get_lazy(a, :window_box, fn -> eye_box(a[:eye]) end)
+
+    if valid_box?(box) do
+      {rows, ids} = visible(snapshot(state), box)
+      next = %{state | mechanism_frame: state.mechanism_frame + 1}
+      send_snapshot(next, a.gate, a.identity, rows)
+
+      {:ok,
+       put_in(next.mechanism_subs[a.gate], %{identity: a.identity, box: box, visible_ids: ids})}
+    else
+      {:error, :invalid_window}
+    end
   end
 
   defp apply_action(state, a, %{action: :unsubscribe}),
@@ -570,7 +920,7 @@ defmodule VoxelRegion.World.Mechanisms do
            ),
          :ok <- Prefabs.prefab_reach(state, a, cells),
          {:ok, updated} <- control(m, part, r) do
-      {:ok, put_in(state.mechanisms[id], updated)}
+      commit(state, put_in(state.mechanisms[id], updated), %{}, Access.character_principal(a))
     else
       :error -> {:error, :instance_not_found}
       false -> {:error, :not_dynamic}
@@ -608,15 +958,80 @@ defmodule VoxelRegion.World.Mechanisms do
 
   defp bounded(_, _), do: false
 
+  @region VoxelRegion.Spatial.region_size()
+
+  defp eye_box({x, y, z}) when is_number(x) and is_number(y) and is_number(z) do
+    {i, j, k} = {floor(x / @region), floor(y / @region), floor(z / @region)}
+    {{i - 1, j - 1, k - 1}, {i + 2, j + 2, k + 2}}
+  end
+
+  defp eye_box(_), do: nil
+
+  defp valid_box?({{x, y, z}, {i, j, k}}),
+    do: Enum.all?([x, y, z, i, j, k], &is_integer/1) and x < i and y < j and z < k
+
+  defp valid_box?(_), do: false
+
+  defp point_test({a, b, c}, {d, e, f}),
+    do: fn {x, y, z} -> x >= a and x < d and y >= b and y < e and z >= c and z < f end
+
+  defp visible(rows, {lo, hi}) do
+    inside = point_test(scale(lo, @region), scale(hi, @region))
+
+    rows =
+      Enum.filter(rows, fn row ->
+        inside.(scale(row.anchor_micro, 1 / @micro)) or
+          Enum.any?(row.parts, fn %{pose: [x, y, z | _]} -> inside.({x, y, z}) end)
+      end)
+
+    {rows, MapSet.new(rows, & &1.instance_id)}
+  end
+
+  @doc "只接纳当前会话的窗口，跨界立即替换可见集。"
+  def update_window(state, gate, identity, box) do
+    case state.mechanism_subs[gate] do
+      %{identity: ^identity} = sub when sub.box != box ->
+        if valid_box?(box) do
+          {rows, ids} = visible(snapshot(state), box)
+          next = put_in(state.mechanism_subs[gate], %{sub | box: box, visible_ids: ids})
+
+          if ids == sub.visible_ids do
+            next
+          else
+            next = %{next | mechanism_frame: next.mechanism_frame + 1}
+            send_snapshot(next, gate, identity, rows)
+            next
+          end
+        else
+          Logger.warning("mechanism_window_rejected reason=invalid_window gate=#{inspect(gate)}")
+          state
+        end
+
+      _ ->
+        state
+    end
+  end
+
   defp broadcast(state) do
     next = %{state | mechanism_frame: state.mechanism_frame + 1}
 
-    if map_size(state.mechanism_subs) > 0 do
-      rows = snapshot(next)
-      for {gate, identity} <- state.mechanism_subs, do: send_snapshot(next, gate, identity, rows)
-    end
+    if map_size(next.mechanism_subs) == 0 do
+      next
+    else
+      all = snapshot(next)
 
-    next
+      subs =
+        Map.new(next.mechanism_subs, fn {gate, sub} ->
+          {rows, ids} = visible(all, sub.box)
+
+          if rows != [] or MapSet.size(sub.visible_ids) > 0,
+            do: send_snapshot(next, gate, sub.identity, rows)
+
+          {gate, %{sub | visible_ids: ids}}
+        end)
+
+      %{next | mechanism_subs: subs}
+    end
   end
 
   defp send_snapshot(state, gate, identity, rows) do

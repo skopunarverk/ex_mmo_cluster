@@ -1,6 +1,6 @@
 defmodule VoxelRegion.World.ServiceAnchors do
   @moduledoc """
-  全局系统功能（Hello 68）：物理世界服务锚点（市集行情台、商行柜台、冒险者委托公告板等）。
+  全局系统功能（Hello 69）：物理世界服务锚点（市集行情台、商行柜台、冒险者委托公告板等）。
 
   复刻 `VoxelRegion.World.Beacons` 的物理载体不变量：
   - `state.service_anchors`（`id => %{id, scene_id, service_kind, target_id, label, core, reach_m}`）是物理服务锚点唯一真值，

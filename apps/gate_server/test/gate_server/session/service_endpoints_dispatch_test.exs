@@ -1,5 +1,5 @@
 defmodule GateServer.Session.ServiceEndpointsDispatchTest do
-  @moduledoc "Hello 68 GateServer.Session.Dispatch 统一服务入口目录与冒险者公会委托板派发测试。"
+  @moduledoc "Hello 69 GateServer.Session.Dispatch 统一服务入口目录与冒险者公会委托板派发测试。"
   use ExUnit.Case, async: true
 
   alias GateServer.Session.Dispatch
@@ -119,6 +119,41 @@ defmodule GateServer.Session.ServiceEndpointsDispatchTest do
       scene_ref: nil,
       world_ref: nil
     }
+  end
+
+  test "Hello 69 控制流只把 56、58、60 三种服务请求交给编辑队列" do
+    alias GateServer.Session.QuicConnection
+    %{identity: id, cid: cid} = base_state()
+
+    conn = %QuicConnection{
+      identity: id,
+      cid: cid,
+      route: %{world_ref: :world, scene_ref: :scene},
+      edit_worker: self(),
+      streams: %{control: %{purpose: 1, buffer: <<>>}},
+      reliable: %{1 => :queue.new()},
+      busy: MapSet.new()
+    }
+
+    receive_frame = fn message ->
+      {:ok, bytes} = Session.Codec.encode(message)
+      frame = <<byte_size(bytes)::32, bytes::binary>>
+      QuicConnection.handle_info({:quic, frame, :control, %{}}, conn)
+    end
+
+    for {kind, request} <- [
+          service_directory_query: %Session.ServiceDirectoryQuery{identity: id, request_id: 1},
+          order_board_query: %Session.OrderBoardQuery{identity: id, request_id: 2, target_id: "冒险者公会"},
+          order_board_action: %Session.OrderBoardAction{
+            identity: id, request_id: 3, target_id: "冒险者公会", action: 1, commission_key: ""
+          }
+        ] do
+      assert {:noreply, %{edit_pending: 1, closing: false}} = receive_frame.(request)
+      assert_receive {{^kind, ^request}, %{identity: ^id, cid: ^cid}, _}
+    end
+
+    reply = %Session.ServiceDirectory{identity: id, request_id: 1, endpoints: []}
+    assert {:noreply, %{end_reason: :protocol_violation, edit_pending: 0}} = receive_frame.(reply)
   end
 
   test "目录失败只启动一个退避定时器，依赖恢复时允许真正的空集并撤销重试" do

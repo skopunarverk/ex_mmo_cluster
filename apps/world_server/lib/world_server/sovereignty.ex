@@ -37,6 +37,19 @@ defmodule WorldServer.Sovereignty do
   def define_zone(server \\ __MODULE__, attrs) when is_map(attrs),
     do: GenServer.call(server, {:define_zone, attrs})
 
+  @doc "原子种入单区属性和完整几何，提交后同步两个索引并返回目标格数。"
+  @spec seed_zone_with_cells(GenServer.server(), map(), [{integer(), integer()}]) ::
+          {:ok, non_neg_integer()} | {:error, term()}
+  def seed_zone_with_cells(server \\ __MODULE__, attrs, cells)
+      when is_map(attrs) and is_list(cells),
+      do: GenServer.call(server, {:seed_zone_with_cells, attrs, cells})
+
+  @doc "将分区收敛到完整目标单元集，提交后同步清除旧格，空集合表示清空。"
+  @spec replace_zone_cells(GenServer.server(), String.t(), pos_integer(), [{integer(), integer()}]) ::
+          {:ok, non_neg_integer()} | {:error, term()}
+  def replace_zone_cells(server \\ __MODULE__, world_id, zone_id, cells) when is_list(cells),
+    do: GenServer.call(server, {:replace_zone_cells, world_id, zone_id, cells})
+
   @doc "将闭区间宏格矩形 `{min_xz, max_xz}` 覆盖的全部 32 m 行政格划归指定分区。"
   @spec assign_zone_rect(
           GenServer.server(),
@@ -146,12 +159,35 @@ defmodule WorldServer.Sovereignty do
   end
 
   @impl true
+  def handle_call({:seed_zone_with_cells, attrs, cells}, _from, state) do
+    case Store.seed_zone_with_cells(attrs, cells) do
+      {:ok, %{zone: zone, count: count, removed: removed}} ->
+        # 全部查区请求经过同一 GenServer，在下次读取前同时完成两个索引的刷新。
+        state = sync_zone(state, zone)
+        sync_cells(state, zone.world_id, zone.zone_id, cells, removed)
+        {:reply, {:ok, count}, state}
+
+      {:error, _} = err ->
+        {:reply, err, state}
+    end
+  end
+
+  def handle_call({:replace_zone_cells, world_id, zone_id, cells}, _from, state) do
+    case Store.replace_zone_cells(world_id, zone_id, cells) do
+      {:ok, %{count: count, removed: removed}} ->
+        state = ensure_world_loaded(state, world_id)
+        sync_cells(state, world_id, zone_id, cells, removed)
+        {:reply, {:ok, count}, state}
+
+      {:error, _} = err ->
+        {:reply, err, state}
+    end
+  end
+
   def handle_call({:define_zone, attrs}, _from, state) do
     case Store.upsert_zone(attrs) do
       {:ok, zone} ->
-        state = ensure_world_loaded(state, zone.world_id)
-        :ets.insert(state.zones_table, {{zone.world_id, zone.zone_id}, zone})
-        {:reply, {:ok, zone}, state}
+        {:reply, {:ok, zone}, sync_zone(state, zone)}
 
       {:error, _} = err ->
         {:reply, err, state}
@@ -165,9 +201,7 @@ defmodule WorldServer.Sovereignty do
       {:ok, count} ->
         state = ensure_world_loaded(state, world_id)
 
-        Enum.each(cells, fn {zx, zz} ->
-          :ets.insert(state.cells_table, {{world_id, zx, zz}, zone_id})
-        end)
+        sync_cells(state, world_id, zone_id, cells, [])
 
         {:reply, {:ok, count}, state}
 
@@ -203,6 +237,17 @@ defmodule WorldServer.Sovereignty do
       |> Enum.uniq_by(fn z -> {z.zone_id, z.sovereign_id, z.security_tier} end)
 
     {:reply, zones, state}
+  end
+
+  defp sync_zone(state, zone) do
+    state = ensure_world_loaded(state, zone.world_id)
+    :ets.insert(state.zones_table, {{zone.world_id, zone.zone_id}, zone})
+    state
+  end
+
+  defp sync_cells(state, world_id, zone_id, cells, removed) do
+    Enum.each(removed, fn {zx, zz} -> :ets.delete(state.cells_table, {world_id, zx, zz}) end)
+    Enum.each(cells, fn {zx, zz} -> :ets.insert(state.cells_table, {{world_id, zx, zz}, zone_id}) end)
   end
 
   defp ensure_world_loaded(state, world_id) do

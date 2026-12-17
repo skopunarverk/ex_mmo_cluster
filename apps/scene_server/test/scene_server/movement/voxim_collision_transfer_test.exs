@@ -74,7 +74,7 @@ defmodule SceneServer.Movement.VoximCollisionTransferTest do
     assert [first, second] = installs()
     assert Enum.map(first, &elem(&1, 1)) == [{0, 0, 0}, {1, 0, 0}]
     assert Enum.map(second, &elem(&1, 1)) == [{0, 0, 0}]
-    assert [{:set, {0, 0, 0}, 4, 0.5, {0.0, 0.0, 0.0}, _}] = second
+    assert [{:set, {0, 0, 0}, 4, 0.5, {+0.0, +0.0, +0.0}, _}] = second
     assert spawn_y(imported, 9) - spawn_y(imported, 6) > 0.49
     assert_in_delta spawn_y(source, 6), spawn_y(imported, 6), 0.000001
     assert_in_delta spawn_y(source, 9), spawn_y(imported, 9), 0.000001

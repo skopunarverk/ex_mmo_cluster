@@ -99,12 +99,15 @@ defmodule VoxelRegion.World.Catalogs do
       {txn, keys, next} = if migration.slots == [],
         do: {%{seq: next.seq, entries: [], coarse: []}, [], next},
         else: AttachmentOps.attachment_geometry(state, next, migration.slots)
-      txn = Map.merge(txn, %{property_states: tombstones ++ rows, thermal: thermal})
+      carriers = Map.keys(state.equipped_loadouts)
+      {next, revoked} = VoxelRegion.World.Items.prune(next, carriers)
+      txn = Map.merge(txn, %{property_states: tombstones ++ rows, thermal: thermal, equipped_loadouts: revoked})
       case Log.append_log(state, next, txn, :operator) do
         :ok ->
           next = Log.remember_entry(next, txn)
           Observation.fanout(next, txn)
           Observation.fanout_canonical(next, txn, [], keys, state)
+          VoxelRegion.World.Items.notify(next, carriers)
           Logger.info("voxel_parameter_publication seq=#{next.seq} retired_slots=#{length(migration.slots)} old=#{Base.encode16(state.properties.digest, case: :lower)} new=#{Base.encode16(catalog.digest, case: :lower)} rebase_j=#{if thermal, do: Map.get(thermal, :parameter_rebase_j, 0.0), else: 0.0} fuel_rebase_j=#{if thermal, do: Map.get(thermal, :fuel_rebase_j, 0.0), else: 0.0}")
           {:reply, :ok, Liquids.schedule_liquid(Liquids.enable_liquid(state, next))}
         {:error, reason} -> {:reply, {:error, reason}, state}
@@ -170,11 +173,25 @@ defmodule VoxelRegion.World.Catalogs do
          old["electrical_conductivity"] == new["electrical_conductivity"])
   end
 
-  def validate_damage_catalog(state) do
-    if map_size(state.damage) > 0 do
-      true =
-        state.properties != nil and
-          Enum.all?(state.damage, fn {_, t} -> t.digest == state.properties.digest end)
-    end
+  @doc "从冻结原文升级为追加默认物品的有效目录时，只重绑定精确匹配该原文的存量属性行。"
+  def restore_rows(%{source_digest: old, digest: current}, rows) when old != current do
+    Map.new(rows, fn
+      {key, %{digest: ^old} = row} -> {key, %{row | digest: current}}
+      pair -> pair
+    end)
+  end
+
+  def restore_rows(_, rows), do: rows
+
+  @doc "完整日志恢复时仍拒绝其他目录的属性行。"
+  def restore_damage_catalog(state) do
+    rows = restore_rows(state.properties, state.damage)
+
+    true =
+      Enum.all?(rows, fn {_, t} ->
+        state.properties != nil and t.digest == state.properties.digest
+      end)
+
+    %{state | damage: rows}
   end
 end

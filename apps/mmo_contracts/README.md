@@ -43,7 +43,7 @@ Test-only 回归：本 app 的 `voxel_material_catalog_test.exs`，voxel_region 
 
 ## 测试
 
-唯一在线版本取自 [Session.Codec.protocol_version/0](lib/mmo_contracts/session/codec.ex)。Hello 69 为 [指示面灯](../../docs/10-active/magic/2026-12-15-thermocouple-indicator-face-light-design.md) 扩展 PropertyBatch。结构记录 163 B，尾部追加 RGB444（u16）与格面锚面号（u8），状态增量 22 B，尾部追加 RGB444（u16）。旧版独立黄金保留为前缀，测试用默认色与非挂载面补齐。控制流帧布局不变。
+唯一在线版本取自 [Session.Codec.protocol_version/0](lib/mmo_contracts/session/codec.ex)。Hello 69 为 [指示面灯](../../docs/10-active/magic/2026-12-15-thermocouple-indicator-face-light-design.md) 扩展 PropertyBatch。结构记录 163 B，尾部追加 RGB444（u16）与格面锚面号（u8），状态增量 22 B，尾部追加 RGB444（u16）。旧版独立黄金保留为前缀，测试用默认色与非挂载面补齐。保留装备和消耗品帧 51..55，[服务目录与委托板](../../docs/10-active/cross-cutting/2026-12-14-unified-service-endpoints-design.md)新增控制帧 56..61，上行 56、58、60，下行 57、59、61。
 
 Hello 46 是魔法 v2 切片 3 的线协议：0x82 v2 删去偏移 125–136 的 12 B 拟态 id（127 + n B，程序为 IR v2）、0x83 v2 为 161 B（偏移 33 改报 Ω_eff `resolution_eff`、49 改报 S·P，73 起 11 个 f64 报价扩展）、施放记录 v2 加 `fail_step` 与每步 `part_index`；布局与位序见 [切片 3 决策稿 §3](../../docs/10-active/magic/2026-11-19-slice3-protocol.md)，冻结样本 `test/fixtures/wire-v2-samples.json` 与 Voxim 测试共读（`test/mmo_contracts/magic_wire_test.exs`）。
 切片 4a（仍为 Hello 46）一次定型结构字节：PropertyBatch 的 `semblances` 字段改名 `structures`，135 B 拟态记录换成 160 B 结构记录 v2（前 135 B 偏移不变，`flags` 第 0 位 `ends_on_contact`、第 1 位 `massless`，`live` 0 删除 / 1 存在 / 2–6 终止事件，≥ 7 拒绝），并在 `casts` 之后追加 `structure_states`（20 B 状态增量，只在增量批出现、与同批结构记录不重 id）；不保留旧记录的兼容解码。布局见 [切片 4 决策稿 §3](../../docs/10-active/magic/2026-11-26-p1-closure-slices4-8.md)，字段值样本 `voxel_region/test/fixtures/magic/structure-v2-samples.json` 由服务端产品函数产出，线字节仍在 `wire-v2-samples.json`。

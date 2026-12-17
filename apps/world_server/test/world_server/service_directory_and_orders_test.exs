@@ -1,10 +1,9 @@
 defmodule WorldServer.ServiceDirectoryAndOrdersTest do
-  @moduledoc "Hello 68 统一服务入口目录（物理锚点 + NPC 双载体距离裁决）、HubPolicy 多载体校验与 Genesis 清单单测。"
+  @moduledoc "Hello 69 统一服务入口目录（物理锚点 + NPC 双载体距离裁决）、HubPolicy 多载体校验单测。"
   use ExUnit.Case, async: true
 
   alias MmoContracts.Session.ServiceEndpointEntry
   alias WorldServer.Economy.HubPolicy
-  alias WorldServer.Genesis.Manifest
   alias WorldServer.ServiceDirectory
 
   test "ServiceDirectory 合并同一 Scene 内的物理锚点与在线功能 NPC 并按双载体裁决距离" do
@@ -196,57 +195,5 @@ defmodule WorldServer.ServiceDirectoryAndOrdersTest do
 
     # 若没有任何载体（旧单测无 World/Scene 替身），HubPolicy 安全回退至 hub.position
     assert :ok == HubPolicy.check_proximity(hub, scene_id: 1, position: {1.0, 517.0, 0.0})
-  end
-
-  test "Genesis Manifest 正确解析居民 services 与 world_features.service_anchors 并拒绝非法枚举" do
-    raw = %{
-      "schema_version" => 1,
-      "world_pack" => "service_test_pack",
-      "orgs" => [%{"kind" => "order", "name" => "冒险者公会"}],
-      "residents" => [
-        %{
-          "name" => "青岚市集官·周衡",
-          "scene_id" => 1,
-          "spawn" => [16.0, 517.0, 32.0],
-          "brain" => "mind_core",
-          "params" => %{},
-          "services" => [
-            %{
-              "service_kind" => "market",
-              "target_id" => "qinglan_market",
-              "label" => "青岚市集",
-              "reach_m" => 6.0
-            }
-          ]
-        }
-      ],
-      "world_features" => %{
-        "service_anchors" => [
-          %{
-            "key" => "adv_board_01",
-            "service_kind" => "adventurer_guild",
-            "target_id" => "冒险者公会",
-            "label" => "冒险者委托板",
-            "core" => [-128, 4136, 160],
-            "reach_m" => 5.5
-          }
-        ]
-      }
-    }
-
-    assert {:ok, m} = Manifest.parse(raw)
-    assert [%{services: [%{service_kind: :market, target_id: "qinglan_market"}]}] = m.residents
-
-    assert [%{id: "adv_board_01", service_kind: :adventurer_guild, core: {-128, 4136, 160}}] =
-             m.world_features.service_anchors
-
-    bad =
-      put_in(
-        raw,
-        ["world_features", "service_anchors", Access.at(0), "service_kind"],
-        "unknown_kind"
-      )
-
-    assert {:error, _} = Manifest.parse(bad)
   end
 end

@@ -15,7 +15,7 @@ defmodule VoxelRegion.CatalogHoldablesTest do
     path = Path.join(@playable, @holdables <> ".json")
     old = Damage.load(Path.join(@playable, @interaction <> ".json"))
     new = Damage.load(path)
-    assert Base.encode16(new.digest, case: :lower) == @holdables
+    assert Base.encode16(new.source_digest, case: :lower) == @holdables
     assert new.tools == old.tools
     assert new.materials == old.materials
     assert new.attachments == old.attachments and new.liquid == old.liquid and new.retired == old.retired
@@ -45,7 +45,7 @@ defmodule VoxelRegion.CatalogHoldablesTest do
   test "the staff publication carries the bolt's IR v2 bytes and authored basic wind-up 0.3 s" do
     path = Path.expand("fixtures/items/#{@staff}.json", __DIR__)
     catalog = Damage.load(path)
-    assert Base.encode16(catalog.digest, case: :lower) == @staff
+    assert Base.encode16(catalog.source_digest, case: :lower) == @staff
     bolt = Base.decode16!(@bolt_hex, case: :lower)
     assert catalog.basic_windups == [{bolt, 0.3}]
 

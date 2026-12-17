@@ -34,7 +34,7 @@ defmodule VoxelRegion.World.Parcel do
     refined = for cell <- refined_in_regions(state, regions(box)), inside?.(cell), into: %{}, do: {cell, state.refined[cell]}
     macro_owners = Map.filter(state.macro_owners, fn {cell, _} -> inside?.(cell) end)
 
-    with {:ok, ids} <- trees(state, refined, macro_owners, inside?, :instance_crosses_boundary) do
+    with {:ok, ids} <- trees(state, refined, macro_owners, box, :instance_crosses_boundary) do
       owned = for {aid, {owner, _}} <- state.attachment_owners, MapSet.member?(ids, owner), into: MapSet.new(), do: aid
       # 玩家直接挂在格面上的附件没有主人：碰到盒内就随地块走（跨出盒界照样拒绝）。
       owned = for {slot, {aid, _}} <- state.attachments, not Map.has_key?(state.attachment_owners, aid),
@@ -345,16 +345,27 @@ defmodule VoxelRegion.World.Parcel do
   defp verify_expected_base(_state, _target, _invalid), do: {:error, :invalid_expected_base_fingerprint}
 
   # 盒内实例（细化槽与宏格归属的部件及其祖先）整棵树必须在盒内；返回这些树的全部实例身份。
-  defp trees(state, refined, macro_owners, inside?, error) do
+  defp trees(state, refined, macro_owners, box, error) do
+    if VoxelRegion.World.Mechanisms.intersects?(state, box),
+      do: {:error, :dynamic_mechanism_unsupported},
+      else: static_trees(state, refined, macro_owners, &inside?(&1, box), error)
+  end
+
+  defp static_trees(state, refined, macro_owners, inside?, error) do
     owners = for({_, slots} <- refined, {_, {_, owner}} <- slots, do: owner) ++ Map.values(macro_owners)
     roots = for id <- MmoContracts.Voxel.Refined.ancestors(state.instances, Enum.uniq(owners)),
       Map.get(state.instances[id], :parent_id, {0, 0}) == {0, 0}, do: id
 
     Enum.reduce_while(Enum.sort(roots), {:ok, MapSet.new()}, fn root, {:ok, acc} ->
       tree = Prefabs.subtree_ids(state, root)
-      if Enum.all?(Prefabs.subtree_cells(state, tree), inside?),
-        do: {:cont, {:ok, MapSet.union(acc, tree)}},
-        else: {:halt, {:error, {error, root}}}
+      cond do
+        Enum.any?(tree, &Map.has_key?(state.mechanisms, &1)) ->
+          {:halt, {:error, :dynamic_mechanism_unsupported}}
+        Enum.all?(Prefabs.subtree_cells(state, tree), inside?) ->
+          {:cont, {:ok, MapSet.union(acc, tree)}}
+        true ->
+          {:halt, {:error, {error, root}}}
+      end
     end)
   end
 
@@ -364,7 +375,7 @@ defmodule VoxelRegion.World.Parcel do
     refined = for cell <- refined_in_regions(state, regions(box)), inside?.(cell), into: %{}, do: {cell, state.refined[cell]}
 
     with {:ok, ids} <- trees(state, refined, Map.filter(state.macro_owners, fn {cell, _} -> inside?.(cell) end),
-           inside?, :target_instance_crosses_boundary) do
+           box, :target_instance_crosses_boundary) do
       # 先按盒筛：独立附件（玩家所挂）没有主人记录；盒内的这类附件不随任何被清的树移除，按越界拒绝。
       kept = for {slot, {aid, _}} <- state.attachments, Enum.any?(Attachments.macros([slot]), inside?),
         not removed_with_tree?(state.attachment_owners[aid], ids), do: aid

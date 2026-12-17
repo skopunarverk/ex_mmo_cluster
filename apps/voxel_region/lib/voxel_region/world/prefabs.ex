@@ -134,10 +134,8 @@ defmodule VoxelRegion.World.Prefabs do
         else: for({slot, {id, _}} <- next.attachments, MapSet.member?(owned, id), do: slot)
 
     %{
-      drop_attachments(next, slots)
-      | mechanisms: Map.drop(next.mechanisms, MapSet.to_list(dead)),
-        instances: Map.drop(next.instances, MapSet.to_list(dead)),
-        attachment_owners: Map.drop(next.attachment_owners, MapSet.to_list(owned))
+      Payloads.drop_instances(drop_attachments(next, slots), dead)
+      | attachment_owners: Map.drop(next.attachment_owners, MapSet.to_list(owned))
     }
   end
 
@@ -773,16 +771,13 @@ defmodule VoxelRegion.World.Prefabs do
   def prefab_reply(before, state, principal, cells, settlement \\ %{}) do
     started = System.monotonic_time(:microsecond)
     {fixed_mounts, settlement} = Map.pop(settlement, :fixed_mounts)
+    actor = settlement[:prefab_actor]
 
     # 按区域索引只比较改动区域（每笔 O(涉及区域)），结果按槽排序；不全表做差、不取 map 遍历次序。
     removed = dropped_attachments(before, state)
     cells = Enum.uniq(cells ++ Attachments.macros(removed))
 
-    state = %{
-      state
-      | seq: before.seq + 1,
-        instances: Payloads.prune_instances(state)
-    }
+    state = Payloads.drop_instances(%{state | seq: before.seq + 1}, Payloads.dead_instances(state))
 
     macro_changes =
       Enum.filter(cells, fn cell ->
@@ -898,6 +893,13 @@ defmodule VoxelRegion.World.Prefabs do
       metadata = if state.thermal, do: Map.put(metadata, :thermal, state.thermal), else: metadata
       {state, anima_extra} = apply_anima_rest_shifts(before, state, cells)
 
+      charged = actor && before.caster_energy != state.caster_energy
+
+      settlement =
+        if charged,
+          do: Map.put(settlement, :caster_energy, %{actor.cid => state.caster_energy[actor.cid]}),
+          else: settlement
+
       txn =
         Map.merge(%{coarse_txn | entries: entries ++ coarse_txn.entries}, metadata)
         |> Map.merge(settlement)
@@ -923,6 +925,11 @@ defmodule VoxelRegion.World.Prefabs do
         )
 
         Mechanisms.mounts_committed(before, state, fixed_mounts)
+
+        if charged do
+          VoxelRegion.World.MechanismEnergy.publish(before, state, actor)
+        end
+
         state = Mechanisms.committed(before, state)
         {:reply, {:ok, state.seq}, Liquids.schedule_liquid(state)}
       else

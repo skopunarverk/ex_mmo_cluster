@@ -14,6 +14,7 @@ defmodule VoxelRegion.World.Closure do
   @doc "开发期登记的 World 消息形状，区分页需求与显式无页；原子长度为 0，任务引用为 `:reference`。"
   def registered_entries do
     page = [
+      {:mechanism_tick, 2},
       {:prepare, 2},
       {:adopt_liquid, 2},
       {:prepare_intent, 2},
@@ -121,8 +122,10 @@ defmodule VoxelRegion.World.Closure do
       {:publish_prefabs, 2},
       {:prefab_catalog, 0},
       {:mechanism_intent, 3},
+      {:mechanism_window, 4},
+      {:mechanism_accounting, 0},
+      {:mechanism_supply, 4},
       {:mechanism_snapshot, 0},
-      {:mechanism_tick, 2},
       {:published_prefab_metadata, 0},
       {:property_catalog_bytes, 0},
       {:material_catalog, 0},
@@ -164,11 +167,13 @@ defmodule VoxelRegion.World.Closure do
       {:settle_trade, 4},
       {:cancel_trade_receipt, 2},
       {:city_unit_receipts, 3},
+      {:enclave_truce?, 3},
+      {:protection_holder, 2},
       {:item_balances, 2},
-      {:item_snapshot, 2},
-      {:equip_item, 4},
-      {:unequip_item, 2},
-      {:equipped_item, 2},
+      {:inspect_consumable, 3},
+      {:consume_item, 5},
+      {:equipment_state, 3},
+      {:equipment_change, 3},
       {:set_prefab_license, 5},
       {:grant_prefab_license, 3},
       {:prefab_license_status, 3}
@@ -425,6 +430,11 @@ defmodule VoxelRegion.World.Closure do
   # 投射物采样结果（魔法 v2 切片 5）：本轮飞行弦段两端所在区域（`Projectiles.accept/2` 沿段求地形）。
   defp seeds(%{projectile_task: %Task{ref: ref}} = state, {ref, results}),
     do: {Pages.with_ancestors(VoxelRegion.World.Projectiles.result_keys(state, results)), []}
+
+  defp seeds(state, {:mechanism_tick, _}) do
+    {_, keys, ids} = VoxelRegion.World.Mechanisms.dependencies(state)
+    {[], keys, ids}
+  end
 
   defp seeds(_state, _message), do: :none
 

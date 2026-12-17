@@ -1,6 +1,6 @@
 defmodule MmoContracts.Services do
   @moduledoc """
-  全局系统功能（Hello 68）：统一服务入口（物理设施与功能 NPC 双载体触发）纯契约 SSOT。
+  全局系统功能（Hello 69）：统一服务入口（物理设施与功能 NPC 双载体触发）纯契约 SSOT。
 
   载体（`carrier_kind`）与服务（`service_kind`）正交分离：
   - 物理设施（`physical_anchor`）与功能 NPC（`npc_entity`）共用同一份 `ServiceEndpoint` 契约；
@@ -75,7 +75,7 @@ defmodule MmoContracts.Services do
   def valid_reach?(r) when is_number(r) and r > 0 and r <= @max_reach_m, do: true
   def valid_reach?(_), do: false
 
-  @doc "校验 Hello 68 委托板声望字段，禁止有符号 32 位编码截断。"
+  @doc "校验 Hello 69 委托板声望字段，禁止有符号 32 位编码截断。"
   @spec check_reputation(term()) :: :ok | {:error, :reputation_out_of_range}
   def check_reputation(score) when score in -2_147_483_648..2_147_483_647, do: :ok
   def check_reputation(_), do: {:error, :reputation_out_of_range}

@@ -1,5 +1,5 @@
 defmodule VoxelRegion.WorldServiceAnchorsTest do
-  @moduledoc "Hello 68 物理服务锚点安装、核心格存活校验、挖毁自动失效与冷重启持久化集成测试。"
+  @moduledoc "Hello 69 物理服务锚点安装、核心格存活校验、挖毁自动失效与冷重启持久化集成测试。"
   use ExUnit.Case, async: true
 
   alias VoxelRegion.{OverlayLog, TestSupport, World}

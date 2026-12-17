@@ -99,7 +99,7 @@ flowchart LR
 
 ### 3.3 线协议升级：Hello 68 → Hello 69（不触碰 G0 冻结样本）
 
-升级 `MmoContracts.Session.Codec.protocol_version/0` 与 `Voxim` 客户端 `MmoSessionProtocolVersion` 为 **`69`**（既有控制流帧 1..56 与 31 份 G0 样本零修改）：
+升级 `MmoContracts.Session.Codec.protocol_version/0` 与 `Voxim` 客户端 `MmoSessionProtocolVersion` 为 **`69`**（保留既有控制流 1..55 与 31 份 G0 样本，同版本增加[服务目录与委托板](../cross-cutting/2026-12-14-unified-service-endpoints-design.md)控制帧 56..61）：
 
 1. **`PropertyBatch.structures` 结构记录（160 B → 163 B，大端）**：
    - 偏移 `0..159` 保持与 Hello 46/59/65 逐字节一致。

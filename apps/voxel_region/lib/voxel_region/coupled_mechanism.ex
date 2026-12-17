@@ -13,32 +13,7 @@ defmodule VoxelRegion.CoupledMechanism do
   @doc "为分区安装独立结构，支撑质量为静止点样本。首次建构单独占用一拍吞吐。"
   def start(parts, mounts, supports, catalog, bank) do
     with {:ok, ms, power} <- MechanismPower.prepare(parts, mounts, catalog, bank) do
-      motions = Map.new(parts, fn {id, p} -> {id, %RigidMotion{position_m: p.body.center_m}} end)
-      fixed = for {id, %{role: :fixed, body: b}} <- parts, c <- b.cells, do: {id, c}
-      dynamic = for {id, %{role: :dynamic}} <- parts, do: id
-      ground = for p <- supports, do: Map.merge(p, %{body: :ground, velocity_m_s: @zero})
-
-      s = %{
-        parts: parts,
-        motions: motions,
-        dynamic: dynamic,
-        fixed: fixed,
-        floor: 0.0,
-        extra_loads: %{},
-        ground: ground,
-        catalog: catalog,
-        mounts: ms,
-        power: power,
-        seats: %{},
-        heat_j: 0.0,
-        impact_j: 0.0,
-        impulse_work_j: 0.0,
-        impulses: %{},
-        max_abs_residual_j: 0.0,
-        max_impulse_error_ns: 0.0,
-        max_angular_error_nms: 0.0
-      }
-
+      s = assemble(parts, supports, catalog, ms, power)
       elements = elements(s)
 
       with {:ok, paid, _} <-
@@ -52,6 +27,133 @@ defmodule VoxelRegion.CoupledMechanism do
         {:ok, Map.put(ready, :baseline_j, energy_j(ready) - power_start(ready))}
       end
     end
+  end
+
+  defp assemble(parts, supports, catalog, ms, power) do
+    motions = Map.new(parts, fn {id, p} -> {id, %RigidMotion{position_m: p.body.center_m}} end)
+    fixed = for {id, %{role: :fixed, body: b}} <- parts, c <- b.cells, do: {id, c}
+    dynamic = for {id, %{role: :dynamic}} <- parts, do: id
+    ground = for p <- supports, do: Map.merge(p, %{body: :ground, velocity_m_s: @zero})
+
+    %{
+      parts: parts,
+      motions: motions,
+      dynamic: dynamic,
+      fixed: fixed,
+      floor: 0.0,
+      extra_loads: %{},
+      ground: ground,
+      catalog: catalog,
+      mounts: ms,
+      power: power,
+      seats: %{},
+      heat_j: 0.0,
+      impact_j: 0.0,
+      impulse_work_j: 0.0,
+      impulses: %{},
+      max_abs_residual_j: 0.0,
+      max_impulse_error_ns: 0.0,
+      max_angular_error_nms: 0.0
+    }
+  end
+
+  defp loaded_body(body, kg, delta) do
+    cells = Enum.reject(body.cells, &(&1.key == :extra_load))
+
+    point = %{
+      key: :extra_load,
+      position_m: body.center_m,
+      size_m: 0.0,
+      mass_kg: kg,
+      material_id: nil
+    }
+
+    %{
+      body
+      | mass_kg: body.mass_kg + delta,
+        cells: if(kg > 0, do: [point | cells], else: cells)
+    }
+  end
+
+  @doc "由存档恢复刚体与场，不再安装、付费或重复增加外功。"
+  def restore(parts, specs, supports, catalog, r) do
+    {mounts, power} = MechanismPower.restore(parts, specs, catalog, r.mounts, r.power)
+    s = assemble(parts, supports, catalog, mounts, power)
+    true = map_size(r.motions) == map_size(parts)
+
+    motions =
+      Map.new(s.motions, fn {id, initial} ->
+        m = Map.fetch!(r.motions, id)
+        true = map_size(m) == 4
+
+        Enum.each([m.position_m, m.velocity_m_s, m.omega_rad_s], fn {x, y, z} ->
+          true = is_float(x) and is_float(y) and is_float(z)
+        end)
+
+        {w, x, y, z} = m.rotation
+
+        unless Enum.all?([w, x, y, z], &is_float/1) and
+                 abs(w * w + x * x + y * y + z * z - 1.0) < 1.0e-6,
+               do: raise(ArgumentError, "invalid_rotation part=#{inspect(id)}")
+
+        motion = struct!(RigidMotion, m)
+        true = id in s.dynamic or motion == initial
+        {id, motion}
+      end)
+
+    parts =
+      Enum.reduce(r.extra_loads, parts, fn {id, kg}, acc ->
+        true = id in s.dynamic and is_number(kg) and kg >= 0 and kg <= 100_000
+        update_in(acc[id].body, &loaded_body(&1, kg, kg))
+      end)
+
+    a = r.audit
+
+    true =
+      Enum.all?([a.baseline_j, a.heat_j, a.impact_j, a.impulse_work_j], &is_float/1) and
+        a.heat_j >= 0 and a.impact_j >= 0
+
+    restored =
+      Map.merge(
+        %{s | parts: parts, motions: motions, extra_loads: r.extra_loads},
+        Map.take(a, [:baseline_j, :heat_j, :impact_j, :impulse_work_j])
+      )
+
+    # 以当前动量的反量作为恢复时刻的累计反冲，后续继续按增量审计。
+    restored =
+      Enum.reduce(s.dynamic, restored, fn id, acc ->
+        m = motions[id]
+        j = scale(m.velocity_m_s, -parts[id].body.mass_kg)
+
+        react(
+          acc,
+          :external,
+          j,
+          sub(cross(m.position_m, j), RigidMotion.angular_momentum(m, parts[id].body))
+        )
+      end)
+
+    ready = evaluate(restored, motions)
+
+    true =
+      Enum.zip(ready.mounts, mounts)
+      |> Enum.all?(fn {a, b} -> abs(a.field_j - b.field_j) < 1.0e-6 end)
+
+    checked = audit(ready)
+
+    # 中点法的累计误差随机械功变化。小扰动留 10 mJ，累积大功最多容许 1 J。
+    # 只在恢复时检查浮点机械账，驱动与总线仍须逐毫焦闭合。
+    work = abs(checked.impulse_work_j) + checked.heat_j + checked.impact_j
+    tolerance = min(1.0, max(0.01, work * 1.0e-4))
+
+    if checked.max_abs_residual_j > tolerance,
+      do:
+        raise(
+          ArgumentError,
+          "energy_residual_j=#{checked.max_abs_residual_j} tolerance_j=#{tolerance}"
+        )
+
+    checked
   end
 
   @doc "结算一热拍。feed_w 是总线功率，broken、isolate、restart 为驱动编号列表。"
@@ -115,22 +217,7 @@ defmodule VoxelRegion.CoupledMechanism do
       delta = kg - old
       body = s.parts[id].body
       motion = s.motions[id]
-      cells = Enum.reject(body.cells, &(&1.key == :extra_load))
-
-      point = %{
-        key: :extra_load,
-        position_m: body.center_m,
-        size_m: 0.0,
-        mass_kg: kg,
-        material_id: nil
-      }
-
-      updated = %{
-        body
-        | mass_kg: body.mass_kg + delta,
-          cells: if(kg > 0, do: [point | cells], else: cells)
-      }
-
+      updated = loaded_body(body, kg, delta)
       j = scale(motion.velocity_m_s, -delta)
 
       work =

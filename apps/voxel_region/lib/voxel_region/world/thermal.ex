@@ -837,7 +837,7 @@ defmodule VoxelRegion.World.Thermal do
       for({_, b} <- bodies, key <- [b.sole | for({kind, key, _, _} <- b.contacts, kind in [:node, :wet], do: key)],
         key != nil, do: key))
     structure_index = structures |> Enum.with_index(count) |> Map.new(fn {{id, _}, i} -> {id, i} end)
-    {body_nodes, body_edges} = body_terms(bodies, positions, structure_index, count + length(structures))
+    {body_nodes, body_edges} = body_terms(bodies, positions, structure_index, count, work.domain, extra)
     requested = Enum.uniq(for {j, _i, _g} <- body_edges, j < count, do: j)
     # 逐节点环境温度：结构按落点所在宏格，身体两节点（暴露面积 0、恒为种子）取全局值不影响数值。
     ambient =
@@ -1222,19 +1222,41 @@ defmodule VoxelRegion.World.Thermal do
     end
   end
 
-  defp body_terms([], _indices, _structures, _first), do: {[], []}
+  defp body_terms([], _, _, _, _, _), do: {[], []}
 
-  defp body_terms(bodies, indices, structures, first) do
+  defp body_terms(bodies, indices, structures, count, domain, extra) do
+    first = count + length(extra)
+    # 只读本段有隔热装备的干接触端温度。浸没与向外放热不削弱，组织块与皮肤内部边保持原值。
+    keys = for {_, b} <- bodies, b.immersed == 0, Map.get(b, :contact_heat_factor, 1.0) < 1,
+      {:node, key, _, _} <- b.contacts, Map.has_key?(indices, key), do: key
+    temps = ThermalDomain.values(domain, Enum.uniq(keys))
+    ports = List.to_tuple(extra)
+
     edges =
       for {{_cid, b}, k} <- Enum.with_index(bodies), skin <- [first + 2 * k],
           edge <- [{skin, skin + 1, b.tissue_g} |
             for(contact <- b.contacts, j = body_peer(contact, indices, structures), j != nil,
-              do: {j, if(elem(contact, 0) == :wet, do: skin, else: skin + 1), elem(contact, tuple_size(contact) - 1)})],
+              do: {j, if(elem(contact, 0) == :wet, do: skin, else: skin + 1), body_conductance(b, contact, j, temps, ports, count)})],
           do: edge
 
     nodes = for {_cid, b} <- bodies, node <- [{b.skin_k, 1.0, 1.0, b.capacity, 0.0, 1.0e6, 0.0, 0.0, 0.0, true},
       {b.tissue_k, 1.0, 1.0, b.tissue_capacity, 0.0, 1.0e6, 0.0, 0.0, 0.0, true}], do: node
     {nodes, edges}
+  end
+
+  defp body_conductance(b, contact, j, temps, ports, count) do
+    g = elem(contact, tuple_size(contact) - 1)
+    factor = Map.get(b, :contact_heat_factor, 1.0)
+
+    if b.immersed == 0 and factor < 1 do
+      source_k = case contact do
+        {:node, key, _, _} -> elem(Map.fetch!(temps, key), 0)
+        {:structure, _, _} -> elem(elem(elem(ports, j - count), 0), 0)
+      end
+      if source_k > b.tissue_k, do: g * factor, else: g
+    else
+      g
+    end
   end
 
   defp body_peer({kind, key, _cell, _g}, indices, _structures) when kind in [:node, :wet], do: Map.get(indices, key)

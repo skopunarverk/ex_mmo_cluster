@@ -83,7 +83,7 @@ defmodule MmoContracts.StateRegistry do
       holder: DataService.OrderCommissions,
       state_class: :durable_authoritative,
       app: :data_service,
-      spec: "Hello 68 统一服务入口",
+      spec: "Hello 69 统一服务入口",
       note: "角色行会委托接取、交付和结算回执 PostgreSQL 真值"
     },
     %{

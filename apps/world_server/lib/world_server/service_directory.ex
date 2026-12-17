@@ -1,6 +1,6 @@
 defmodule WorldServer.ServiceDirectory do
   @moduledoc """
-  全局系统功能（Hello 68）：统一服务入口目录与双载体（物理设施 + 功能 NPC）信任边界距离校验器。
+  全局系统功能（Hello 69）：统一服务入口目录与双载体（物理设施 + 功能 NPC）信任边界距离校验器。
 
   职责（系统正交 / SSOT）：
   - 汇总指定 Scene 内所有完好的物理服务锚点（`VoxelRegion.World.service_anchor_directory/1`）

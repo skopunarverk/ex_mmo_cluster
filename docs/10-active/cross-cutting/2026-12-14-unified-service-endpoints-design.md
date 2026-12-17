@@ -9,7 +9,7 @@ doc_type: architecture-decision
 # 统一服务入口架构决策稿（人与物理实体双载体触发 · 市集与冒险者公会闭环）
 
 > **分类**：跨仓库全局系统架构设计（`ex_mmo_cluster` + 同级 `../Voxim`）。
-> **状态**　记录 Hello 68 帧 51..56 的服务端实现与验证范围。客户端行为为对接目标，本轮未执行 UE、真实 QUIC 或跨场景实机验证。
+> **状态**　记录 Hello 69 帧 56..61 的服务端实现与验证范围。客户端行为为对接目标，本轮未执行 UE、真实 QUIC 或跨场景实机验证。
 > **遵循基准**：
 > - [`AGENTS.md`](../../../AGENTS.md)（系统正交、唯一事实源、信任边界一次校验、自然数据流、最小充分测试、中文注释）
 > - [`../Voxim/Docs/Testing.md`](../../../../Voxim/Docs/Testing.md)（测试设计与验收唯一正文）
@@ -34,7 +34,7 @@ flowchart LR
     Npc["功能 NPC<br/>在线角色权威坐标 + 业务绑定"]
   end
 
-  subgraph SSOT["统一服务契约（Hello 68）"]
+  subgraph SSOT["统一服务契约（Hello 69）"]
     Endpoint["ServiceEndpoint<br/>endpoint_id · carrier_kind · service_kind<br/>target_id · label · reach_m"]
   end
 
@@ -68,18 +68,20 @@ flowchart LR
 
 ---
 
-## 3. 线协议增量（Hello 67 → Hello 68）
+## 3. 线协议增量（Hello 68 → Hello 69）
 
-本设计覆盖控制流 `51..56`，本轮修复保留字段顺序和类型，不改 G0 的 31 个冻结样本：
+2026-12-16 合并裁定以 `80d3e96c` 为基线。Hello 68 装备与消耗品保留 `51..55`。服务入口与热电偶共用 Hello 69，Gate 仅接收 `56/58/60` 三种服务请求，`57/59/61` 为服务端下行。旧版服务草案的编号已废弃，第 7 节以后的历史记录沿用实测时的版本与路径。
 
-- `51` `Session.ServiceDirectoryQuery`（上行）：`identity, request_id: u64`
-- `52` `Session.ServiceDirectory`（下行）：`identity, request_id: u64, endpoints: [ServiceEndpointEntry]`（上限 64）
+本设计覆盖控制流 `56..61`，本轮修复保留字段顺序和类型，不改 G0 的 31 个冻结样本：
+
+- `56` `Session.ServiceDirectoryQuery`（上行）：`identity, request_id: u64`
+- `57` `Session.ServiceDirectory`（下行）：`identity, request_id: u64, endpoints: [ServiceEndpointEntry]`（上限 64）
   - `ServiceEndpointEntry`：`endpoint_id: utf8`, `carrier_kind: u8`（`1=physical_anchor`, `2=npc_entity`）, `service_kind: u8`（`1=market`, `2=adventurer_guild`）, `target_id: utf8`, `label: utf8`, `reach_m: f64`, `carrier_entity_id: u64`, `core_x: i64`, `core_y: i64`, `core_z: i64`
-- `53` `Session.OrderBoardQuery`（上行）：`identity, request_id: u64, target_id: utf8`
-- `54` `Session.OrderBoardView`（下行）：`identity, request_id: u64, order_id: u64, order_name: utf8, character_name: utf8, political_chain: utf8, registered: u8, rank: u8, reputation: i32, suspended: u8, in_enclave: u8, enclave_name: utf8, commissions: [OrderCommissionEntry]`（上限 32）
+- `58` `Session.OrderBoardQuery`（上行）：`identity, request_id: u64, target_id: utf8`
+- `59` `Session.OrderBoardView`（下行）：`identity, request_id: u64, order_id: u64, order_name: utf8, character_name: utf8, political_chain: utf8, registered: u8, rank: u8, reputation: i32, suspended: u8, in_enclave: u8, enclave_name: utf8, commissions: [OrderCommissionEntry]`（上限 32）
   - `OrderCommissionEntry`：`commission_key: utf8`, `title: utf8`, `region_name: utf8`, `issuer_name: utf8`, `description: utf8`, `min_rank: u8`, `gross_bounty: u64`, `service_fee_bps: u16`, `reputation_reward: i32`, `party_shared_rep: u8`, `accepted: u8`, `ready_to_turn_in: u8`, `objectives_text: utf8`
-- `55` `Session.OrderBoardAction`（上行）：`identity, request_id: u64, target_id: utf8, action: u8`（`1=register`, `2=promote`, `3=accept_commission`, `4=turn_in_commission`）, `commission_key: utf8`
-- `56` `Session.OrderBoardResult`（下行）：`identity, request_id: u64, ok: u8, reason: utf8, rank: u8, reputation: i32, payout: u64, balance: u64`
+- `60` `Session.OrderBoardAction`（上行）：`identity, request_id: u64, target_id: utf8, action: u8`（`1=register`, `2=promote`, `3=accept_commission`, `4=turn_in_commission`）, `commission_key: utf8`
+- `61` `Session.OrderBoardResult`（下行）：`identity, request_id: u64, ok: u8, reason: utf8, rank: u8, reputation: i32, payout: u64, balance: u64`
 
 ---
 
@@ -90,7 +92,7 @@ flowchart LR
 3. **`WorldServer.ServiceDirectory`**：汇总当前 Scene 内的存活物理锚点 + 绑定服务的在线 NPC（支持 `genesis.json` 声明的 `world_features.service_anchors` 与 `residents[].services` 绑定），提供唯一 `list_for_scene/2` 与 `check_proximity/5`；`WorldServer.Economy.HubPolicy` 与 `WorldServer.Orders` 共享此信任边界。
 4. **`WorldServer.Orders`**：扩展委托板查询与动作编排（注册行会、晋升职阶、接取/交付冒险者委托并经 `DataService.OrderCommissions.complete/6` 完成零和赏金与声望结算）。
 5. **客户端设计目标，以下不作为本轮实测结论**。**客户端 `Voxim`**：
-   - `MmoSessionCodec` / `VoxelM1Client` 解码 `51..56` 并维护 `ServiceEndpoints` 与 `OrderBoard` 只读投影；
+   - `MmoSessionCodec` / `VoxelM1Client` 解码 `56..61` 并维护 `ServiceEndpoints` 与 `OrderBoard` 只读投影；
    - `VoxelNearbyInteraction.cpp` 按选项 A 统一扫描物理服务锚点与功能 NPC；
    - `VoximNpcConversationWidget.cpp` 自动将带服务绑定 NPC 的快捷服务键切换为直达对应服务面板；
    - `VoxelProductionInteraction.cpp` 提供统一 `OpenService(kind, target_id)` 路由，接入 `UVoximAdventurerGuildPanel` 生命周期与 `Voxel.Service.*` / `Voxel.Order.*` CLI 观测面。
@@ -101,7 +103,7 @@ flowchart LR
 
 沿用 PostgreSQL [行锁](https://www.postgresql.org/docs/current/explicit-locking.html) 与 [唯一键冲突处理](https://www.postgresql.org/docs/current/sql-insert.html)，对应仓内 DataService.Orders.promote、Economy.post_in_tx 和 Reputation.adjust_in_tx 源码。按角色、行会、委托串行化交付，小队成员按角色 ID 升序锁定，赏金、声望、完成记录一起提交。零赏金仍有完成记录。仅保存接取与完成两态，默认任务接取即可回报，不核验探索轨迹。按 World.Closure.beacon_seeds 和 Residency.required 复用分页依赖，保护区归属由 Protection.holder 判定。在线读取失败必须可见，只有无载体上下文的离线路径使用静态位置。
 
-WSL 测试构建，日志写入 .demo/observe/hello68。协议层手写 51..56 样本。World 用独占临时目录编辑、压缩、退页、重启检查目录。创世预检覆盖无效目标、重复和超限，Gate 替身测试校验派发及失败响应。MmoTest.Database 建临时库并迁移，通过真实注册、接取、交付、进程退出后重查和晋升验证账本与进度，另跑创世启动检查居民绑定。范围不含 UE、真实 QUIC 移交或实机地图验收。
+WSL 测试构建，日志写入 .demo/observe/hello68。协议层手写 56..61 样本。World 用独占临时目录编辑、压缩、退页、重启检查目录。创世预检覆盖无效目标、重复和超限，Gate 替身测试校验派发及失败响应。MmoTest.Database 建临时库并迁移，通过真实注册、接取、交付、进程退出后重查和晋升验证账本与进度，另跑创世启动检查居民绑定。范围不含 UE、真实 QUIC 移交或实机地图验收。
 
 ## 6. 实现与证据边界
 

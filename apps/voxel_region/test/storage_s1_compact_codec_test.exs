@@ -242,7 +242,7 @@ defmodule VoxelRegion.StorageS1CompactCodecTest do
       root: root,
       observer: self(),
       name: nil,
-      prefab_catalog_path: prefabs
+      prefab_catalog_path: nil
     ]
 
     world = start_supervised!({World, opts})
@@ -265,7 +265,7 @@ defmodule VoxelRegion.StorageS1CompactCodecTest do
     assert byte_size(disk_bytes) < byte_size(vxpd)
 
     assert World.published_prefabs(world) == [{1001, "紧凑屋", vxpd}]
-    assert {:ok, catalog} = Catalog.open(prefabs, nil)
+    assert {:ok, catalog} = Catalog.open(nil, prefabs)
     assert {:ok, ^vxpd} = Catalog.read(Map.fetch!(catalog, expected_id))
 
     stop_supervised!(World)

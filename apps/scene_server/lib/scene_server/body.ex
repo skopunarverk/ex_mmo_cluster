@@ -206,7 +206,7 @@ defmodule SceneServer.Body do
     # 食物能量（USDA，Atwater）已含其蛋白部分，进了蛋白储备的那部分不再计入能量储备；超上限的蛋白被氧化，其能量留在能量里。——
     protein_full_g: 100.0,
     hunger_below_fraction: 0.2,
-    protein_atwater_j_per_g: 4 * 4186.8,
+    protein_atwater_j_per_g: MmoContracts.Consumables.protein_atwater_j_per_g(),
     # —— 复活（Magic.md §6.10，用户 2026-09-26 定）：所有人复活后是同一个固定状态（`revive/0`），不用死者储备、不继承死前状态。
     # 复活 debuff 各自计时、各自解除（伤病表 `:timed`）：
     # 虚弱（新愈）`recovery.weakness`：循环 × 0.85（生命最高 85），120 s；

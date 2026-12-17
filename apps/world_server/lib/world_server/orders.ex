@@ -162,7 +162,7 @@ defmodule WorldServer.Orders do
   end
 
   @doc """
-  执行公共行会委托板动作（Hello 68）：
+  执行公共行会委托板动作（Hello 69）：
   - `:register` / `1`：注册见习成员；
   - `:promote` / `2`：按声望门槛晋升下一阶；
   - `:accept_commission` / `3`：接取指定委托（校验已注册、未吊销、职阶达标、未完成）；
