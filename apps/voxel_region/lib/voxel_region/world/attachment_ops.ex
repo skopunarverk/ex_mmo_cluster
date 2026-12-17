@@ -186,7 +186,8 @@ defmodule VoxelRegion.World.AttachmentOps do
       r.size == @micro and Enum.any?(Tuple.to_list(r.anchor), &(rem(&1, @micro) != 0)) ->
         {:error, :invalid_attachment}
 
-      Enum.any?(slots, &Map.has_key?(state.attachments, &1)) ->
+      Enum.any?(slots, &Map.has_key?(state.attachments, &1)) or
+          Enum.any?(Attachments.macros(slots), &VoxelRegion.World.Fine.solid_reserved?(state, &1)) ->
         {:error, :occupied}
 
       not Enum.all?(slots, &Attachments.supported?(&1, samples)) ->

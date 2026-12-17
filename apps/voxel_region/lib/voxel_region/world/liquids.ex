@@ -180,7 +180,7 @@ defmodule VoxelRegion.World.Liquids do
       not VoxelRegion.World.Pages.resident?(state, {0, region_of(nb)}) ->
         {:missing, state}
 
-      Map.has_key?(state.refined, nb) ->
+      Map.has_key?(state.refined, nb) or VoxelRegion.World.Fine.solid_reserved?(state, nb) ->
         {:blocked, state}
 
       true ->
@@ -308,8 +308,8 @@ defmodule VoxelRegion.World.Liquids do
       # Legacy Water21 without a suffix is a full macro, not an empty cell.
       # 散体只有带数量记录的同种格参与流动；天然与建造的同种满格静止，与其他材料一样是墙（D1）。
       same=material==liquid_material and (Phase.liquid?(material) or Map.has_key?(s.liquid_units,cell))
-      # 地面花草可被替换：流入时视同空气，写入即覆盖它。refined 宏格不带数量（D8）。
-      available=(material==0 or same or MmoContracts.VoxelMaterialCatalog.flora?(material)) and not Map.has_key?(s.refined,cell)
+      # 地面花草可被替换：流入时视同空气，写入即覆盖它。refined 宏格与 Solid Fine 保留格不带数量（D8 / §3.2）。
+      available=(material==0 or same or MmoContracts.VoxelMaterialCatalog.flora?(material)) and not Map.has_key?(s.refined,cell) and not VoxelRegion.World.Fine.solid_reserved?(s,cell)
       water=if same, do: Map.put(water,cell,Map.get(s.liquid_units,cell,liquid_capacity(s))), else: water
       {Map.put(open,cell,available),water,s}
     end)
@@ -328,6 +328,7 @@ defmodule VoxelRegion.World.Liquids do
          :ok <- liquid_sight(before,actor.eye,request.coord),
          # D8：数量按宏格存储，细分宏格（micro 开口）不带数量；客户端据此提示“开口需至少 1 m”。
          :ok <- if(Map.has_key?(before.refined,request.coord),do: {:error,:needs_macro_opening},else: :ok),
+         :ok <- if(VoxelRegion.World.Fine.solid_reserved?(before,request.coord),do: {:error,:occupied},else: :ok),
          {:ok,session} <- Damage.admit_attack(Tools.tool_session(before,actor.player,request.tool_id),
            request.client_intent_seq,actor.received_us,ceil(tool["interval_seconds"]*1_000_000),actor.tick_us) do
       state=Tools.put_tool_session(before,actor.player,request.tool_id,session)

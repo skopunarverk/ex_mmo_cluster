@@ -10,5 +10,13 @@
   {
     "file": "fine64_decor.vxpd",
     "name": "青石拱门"
+  },
+  {
+    "file": "fine64_solid.vxpd",
+    "name": "精雕石砌壁垛"
+  },
+  {
+    "file": "fine64_solid_alt.vxpd",
+    "name": "阶梯石墩"
   }
 ]

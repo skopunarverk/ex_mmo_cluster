@@ -39,7 +39,7 @@ defmodule VoxelRegion.World.Pages do
 
   @doc "空索引：World 构造时放入；回放经 `remember/2` 增量建满。"
   def new, do: %{damage_home: %{}, unit_damage: %{}, instance_home: %{}, home_instances: %{}, aid_home: %{}, home_aids: %{},
-    children: %{}, covers: %{}, char_item_stacks: %{}, legacy_world_state: false, remembered: Map.new(@remembered, &{&1, nil})}
+    children: %{}, covers: %{}, fine_refs: %{}, char_item_stacks: %{}, legacy_world_state: false, remembered: Map.new(@remembered, &{&1, nil})}
 
   @doc "热步写回后补齐逐格属性的查询索引；不提前判脏，提交仍由 remember/2 登记。整件属性直接按身份查找。"
   def index_live_damage(state, keys) do
@@ -142,8 +142,9 @@ defmodule VoxelRegion.World.Pages do
     Enum.reduce(units, c, fn
       {{:page, :identity, _}, v}, c ->
         parents = for {_, record} <- v.instances, (p = Map.get(record, :parent_id, {0, 0})) != {0, 0}, do: p
+        fine_refs = Map.get(v, :fine_refs, [])
         %{c | records: Enum.into(Map.keys(v.instances), c.records), aids: Enum.into(Map.keys(v.attachment_owners), c.aids),
-          referenced: Enum.into(parents, c.referenced)}
+          referenced: Enum.into(parents, Enum.into(fine_refs, c.referenced))}
 
       {{:page, :covers, _}, v}, c -> %{c | covers: Enum.reduce(v, c.covers, fn {_, pages}, acc -> MapSet.union(acc, pages) end)}
       {{:chunk, :refined, _}, cells}, c -> %{c | referenced: Enum.into(for({_, slots} <- cells, {_, {_, owner}} <- slots, do: owner), c.referenced)}
@@ -181,6 +182,7 @@ defmodule VoxelRegion.World.Pages do
         {0, page}, acc ->
           acc
           |> put_unseen_enum(Map.get(state.pages.home_instances, page, []), seen_ids)
+          |> put_unseen_enum(Map.get(Map.get(state.pages, :fine_refs, %{}), page, []), seen_ids)
           |> put_unseen_enum(Map.keys(Map.get(state.refined_region_owners, page, %{})), seen_ids)
           |> put_unseen_enum(page_macro_owners(state, page), seen_ids)
           |> put_unseen_attachment_aids(state, page, seen_ids)
@@ -320,6 +322,7 @@ defmodule VoxelRegion.World.Pages do
     index = %{index | instance_home: Map.drop(index.instance_home, instances), home_instances: Map.drop(index.home_instances, MapSet.to_list(l0)),
       aid_home: Map.drop(index.aid_home, aids), home_aids: Map.drop(index.home_aids, MapSet.to_list(l0)),
       children: Map.drop(index.children, instances), covers: Map.drop(index.covers, instances),
+      fine_refs: Map.drop(Map.get(index, :fine_refs, %{}), MapSet.to_list(l0)),
       damage_home: Map.drop(index.damage_home, damage), unit_damage: Map.drop(index.unit_damage, damage_units),
       remembered: %{remembered | instances: Map.drop(remembered.instances || %{}, instances),
         attachment_owners: Map.drop(remembered.attachment_owners || %{}, aids),
@@ -476,29 +479,55 @@ defmodule VoxelRegion.World.Pages do
     old = index.remembered.instances || %{}
     changed = for {id, _} <- Map.merge(old, now), Map.get(old, id) != Map.get(now, id), do: id
 
-    {homes, members, children, dirty} =
-      Enum.reduce(changed, {index.instance_home, index.home_instances, index.children, dirty}, fn id, {homes, members, children, dirty} ->
+    {homes, members, children, fine_refs, dirty} =
+      Enum.reduce(changed, {index.instance_home, index.home_instances, index.children, Map.get(index, :fine_refs, %{}), dirty}, fn id, {homes, members, children, fine_refs, dirty} ->
         {homes, members, dirty} = unhome(homes, members, dirty, id)
-        children = case Map.fetch(old, id) do
-          {:ok, i} -> unlink(children, Map.get(i, :parent_id, {0, 0}), id)
-          :error -> children
-        end
+        {children, fine_refs, dirty} =
+          case Map.fetch(old, id) do
+            {:ok, i} ->
+              {fine_refs, dirty} = drop_fine_refs(fine_refs, dirty, id, i)
+              {unlink(children, Map.get(i, :parent_id, {0, 0}), id), fine_refs, dirty}
+
+            :error ->
+              {children, fine_refs, dirty}
+          end
         # 新身份写定位行（根与根 home 自创建起不变，只插入）。
         dirty = if Map.has_key?(old, id), do: dirty, else: MapSet.put(dirty, {:locator, locator_key(id)})
 
         case Map.fetch(now, id) do
           {:ok, instance} ->
             {homes, members, dirty} = home(homes, members, dirty, id, instance_home(instance))
-            {homes, members, link(children, Map.get(instance, :parent_id, {0, 0}), id), dirty}
+            {fine_refs, dirty} = add_fine_refs(fine_refs, dirty, id, instance)
+            {homes, members, link(children, Map.get(instance, :parent_id, {0, 0}), id), fine_refs, dirty}
 
           :error ->
-            {homes, members, children, dirty}
+            {homes, members, children, fine_refs, dirty}
         end
       end)
 
-    {%{index | instance_home: homes, home_instances: members, children: children, remembered: %{index.remembered | instances: now}},
+    {%{index | instance_home: homes, home_instances: members, children: children, fine_refs: fine_refs, remembered: %{index.remembered | instances: now}},
       dirty, changed}
   end
+
+  defp add_fine_refs(refs, dirty, id, %{fine: _} = row) do
+    home = instance_home(row)
+    Enum.reduce(VoxelRegion.World.Fine.regions(row), {refs, dirty}, fn r, {acc, d} ->
+      if r == home,
+        do: {acc, d},
+        else: {Map.update(acc, r, MapSet.new([id]), &MapSet.put(&1, id)), MapSet.put(d, {:page, :identity, {0, r}})}
+    end)
+  end
+  defp add_fine_refs(refs, dirty, _id, _row), do: {refs, dirty}
+
+  defp drop_fine_refs(refs, dirty, id, %{fine: _} = row) do
+    home = instance_home(row)
+    Enum.reduce(VoxelRegion.World.Fine.regions(row), {refs, dirty}, fn r, {acc, d} ->
+      if r == home,
+        do: {acc, d},
+        else: {drop_member(acc, r, id), MapSet.put(d, {:page, :identity, {0, r}})}
+    end)
+  end
+  defp drop_fine_refs(refs, dirty, _id, _row), do: {refs, dirty}
 
   defp link(children, {0, 0}, _id), do: children
   defp link(children, parent, id), do: Map.update(children, parent, MapSet.new([id]), &MapSet.put(&1, id))
@@ -637,6 +666,7 @@ defmodule VoxelRegion.World.Pages do
       home = instance_home(record)
       cells = MapSet.union(Map.get(state.refined_owners, m, MapSet.new()), Map.get(state.macro_owner_cells, m, MapSet.new()))
       acc = MapSet.put(acc, home) |> then(&Enum.reduce(cells, &1, fn cell, acc -> MapSet.put(acc, region_of(cell)) end))
+      acc = if Map.has_key?(record, :fine), do: Enum.into(VoxelRegion.World.Fine.regions(record), acc), else: acc
 
       for aid <- Map.get(index.home_aids, home, MapSet.new()), match?({^m, _}, Map.get(state.attachment_owners, aid)),
           region <- Map.keys(Map.get(Map.get(state, :aid_regions, %{}), aid, %{})), reduce: acc, do: (acc -> MapSet.put(acc, region))
@@ -719,9 +749,11 @@ defmodule VoxelRegion.World.Pages do
       {:ok, value} <- [Map.fetch(state.overlay, {level, cell})], into: %{}, do: {cell, value})
 
   def extract(state, {:page, :identity, {0, region}} = unit) do
-    %{instances: Map.take(state.instances, MapSet.to_list(Map.get(state.pages.home_instances, region, MapSet.new()))),
+    base = %{instances: Map.take(state.instances, MapSet.to_list(Map.get(state.pages.home_instances, region, MapSet.new()))),
       attachment_owners: Map.take(state.attachment_owners, MapSet.to_list(Map.get(state.pages.home_aids, region, MapSet.new()))),
       damage: Map.take(state.damage, MapSet.to_list(Map.get(state.pages.unit_damage, unit, MapSet.new())))}
+    refs = Map.get(Map.get(state.pages, :fine_refs, %{}), region, MapSet.new())
+    if MapSet.size(refs) == 0, do: base, else: Map.put(base, :fine_refs, refs)
   end
 
   def extract(state, {:page, :covers, {0, region}}),
@@ -771,6 +803,7 @@ defmodule VoxelRegion.World.Pages do
       for({chunk, _} <- state.placed_by, do: {:chunk, :placed_by, chunk}),
       Map.keys(state.pages.unit_damage),
       for({region, _} <- state.pages.home_instances, do: {:page, :identity, {0, region}}),
+      for({region, _} <- Map.get(state.pages, :fine_refs, %{}), do: {:page, :identity, {0, region}}),
       for({region, _} <- state.pages.home_aids, do: {:page, :identity, {0, region}}),
       for({root, _} <- state.pages.covers, do: {:page, :covers, {0, Map.fetch!(state.pages.instance_home, root)}}),
       for(key <- Map.keys(state.region_bases), do: {:page, :base, key}),
@@ -1082,7 +1115,7 @@ defmodule VoxelRegion.World.Pages do
       end
     loaded_rows = for {unit, value} <- units, row <- unit_rows(unit, value), do: row
     state = index_loaded(state, new_instances, new_aids, loaded_rows)
-    fine_keys=for {_,%{fine: _}=row}<-new_instances,do: {0,instance_home(row)}
+    fine_keys=for {_,%{fine: _}=row}<-new_instances, r <- VoxelRegion.World.Fine.regions(row), do: {0,r}
     state=%{state|snapshots: Enum.into(fine_keys,state.snapshots)}
     loaded = %{instances: new_instances, attachment_owners: new_aids,
       liquid_active: for({{:chunk, :liquid_active, _}, cells} <- units, cell <- cells, into: MapSet.new(), do: cell),
@@ -1113,14 +1146,15 @@ defmodule VoxelRegion.World.Pages do
   defp index_loaded(state, instances, aids, rows) do
     index = state.pages
 
-    {homes, members, children} =
-      Enum.reduce(instances, {index.instance_home, index.home_instances, index.children}, fn {id, i}, {homes, members, children} ->
+    {homes, members, children, fine_refs} =
+      Enum.reduce(instances, {index.instance_home, index.home_instances, index.children, Map.get(index, :fine_refs, %{})}, fn {id, i}, {homes, members, children, fine_refs} ->
         region = instance_home(i)
+        {fine_refs, _} = add_fine_refs(fine_refs, MapSet.new(), id, i)
         {Map.put(homes, id, region), Map.update(members, region, MapSet.new([id]), &MapSet.put(&1, id)),
-          link(children, Map.get(i, :parent_id, {0, 0}), id)}
+          link(children, Map.get(i, :parent_id, {0, 0}), id), fine_refs}
       end)
 
-    index = %{index | instance_home: homes, home_instances: members, children: children}
+    index = %{index | instance_home: homes, home_instances: members, children: children, fine_refs: fine_refs}
 
     {homes, members} =
       Enum.reduce(aids, {index.aid_home, index.home_aids}, fn {aid, {owner, _}}, {homes, members} ->

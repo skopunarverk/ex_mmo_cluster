@@ -165,6 +165,8 @@ defmodule VoxelRegion.World.Prefabs do
     case fetch_instance(state,r.instance_id) do
       {:ok,%{fine: _}=row} when kind==:voxel_prefab_remove_v1 ->
         Fine.remove(state,r.instance_id,row,actor)
+      {:ok,%{fine: _}=row} when kind==:voxel_prefab_replace_v1 and is_map_key(definition.summary,:fine) ->
+        Fine.replace(state,r.instance_id,row,definition,actor)
       {:ok,%{fine: _}} -> {:reply,{:error,:fine_unsupported},state}
       {:ok,_} when is_map_key(definition.summary,:fine) -> {:reply,{:error,:fine_unsupported},state}
       {:ok,instance} -> ordinary_change(state,actor,kind,r,definition,instance)
@@ -688,6 +690,9 @@ defmodule VoxelRegion.World.Prefabs do
         VoxelRegion.World.BodyAdmission.check_prefab(actor, macro_additions, nodes) != :ok ->
           {:error, :occupied_by_body}
 
+        Enum.any?(Map.keys(additions) ++ Map.keys(macro_additions), &Fine.solid_reserved?(state, &1)) ->
+          {:error, :occupied}
+
         true ->
           Enum.reduce_while(macro_additions, {:ok, state}, fn {cell, {m, owner}}, {:ok, s} ->
             case cell_value(s, 0, cell) do
@@ -789,6 +794,7 @@ defmodule VoxelRegion.World.Prefabs do
   def prefab_reply(before, state, principal, cells, settlement \\ %{}) do
     started = System.monotonic_time(:microsecond)
     {fine_keys, settlement} = Map.pop(settlement,:fine_keys,[])
+    {fine_solid_cells, settlement} = Map.pop(settlement,:fine_solid_cells,[])
     {fixed_mounts, settlement} = Map.pop(settlement, :fixed_mounts)
     actor = settlement[:prefab_actor]
 
@@ -852,7 +858,7 @@ defmodule VoxelRegion.World.Prefabs do
             end)
         )
 
-      state = Liquids.wake_liquid(state, material_changes)
+      state = Liquids.wake_liquid(state, Enum.uniq(material_changes ++ fine_solid_cells))
 
       {:ok, coarse, state, _} =
         Edits.reduce_batch(state, AttachmentOps.attachment_dirty(state, cells), 1, [], 0)
@@ -928,7 +934,7 @@ defmodule VoxelRegion.World.Prefabs do
 
       with {:ok, state, txn} <- Mechanisms.install_mounts(state, txn, fixed_mounts),
            {:ok, chunks} <-
-             Observation.canonical_changes(before, state, Enum.map(material_changes, &{0, &1})),
+             Observation.canonical_changes(before, state, Enum.map(Enum.uniq(material_changes ++ fine_solid_cells), &{0, &1})),
            collision_done = System.monotonic_time(:microsecond),
            :ok <- Edits.commit_geometry(state, principal, macro_dirty, fn ->
              Log.append_log(before, state, txn, principal)

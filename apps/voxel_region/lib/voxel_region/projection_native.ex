@@ -25,7 +25,8 @@ defmodule VoxelRegion.ProjectionNative do
           binary(),
           non_neg_integer(),
           non_neg_integer(),
-          non_neg_integer()
+          non_neg_integer(),
+          {integer(), integer(), integer()}
         ) :: [{non_neg_integer(), non_neg_integer(), non_neg_integer(), 16 | 128, binary()}]
   def project_region_body(
         _version,
@@ -34,7 +35,8 @@ defmodule VoxelRegion.ProjectionNative do
         _micro_lut,
         _water_id,
         _water_micro_code,
-        _capacity
+        _capacity,
+        _region
       ),
       do: :erlang.nif_error(:nif_not_loaded)
 end

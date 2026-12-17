@@ -10,7 +10,11 @@ sha = fn bytes -> hex.(:crypto.hash(:sha256, bytes)) end
 
 roots = [{"stone_hearth_forge.vxpd", "石砌熔炼锻炉", 24}, {"ore_wash_sluice.vxpd", "简易洗矿溜槽", 49}]
 
-decor = %{"file" => "fine64_decor.vxpd", "name" => "青石拱门"}
+fines = [
+  {"fine64_decor.vxpd", "青石拱门", Prefab.Fine.id(), 2124, 14, 1},
+  {"fine64_solid.vxpd", "精雕石砌壁垛", Prefab.Fine.solid_id(), 86016, 168, 0},
+  {"fine64_solid_alt.vxpd", "阶梯石墩", Prefab.Fine.solid_alt_id(), 45056, 88, 0}
+]
 ore_sense = VoxelRegion.World.Items.starter_prospect_tool()
 
 if System.argv() == ["--build"] do
@@ -60,7 +64,8 @@ if System.argv() == ["--build"] do
       %{"file" => file, "name" => name}
     end
 
-  File.write!(manifest, Jason.encode!(rows ++ [decor], pretty: true) <> "\n")
+  fine_rows = for {file, name, _, _, _, _} <- fines, do: %{"file" => file, "name" => name}
+  File.write!(manifest, Jason.encode!(rows ++ fine_rows, pretty: true) <> "\n")
 end
 
 props = VoxelRegion.Damage.load(path)
@@ -68,18 +73,19 @@ props = VoxelRegion.Damage.load(path)
 true = Jason.decode!(props.raw_bytes)["items"] == MmoContracts.Items.default_raw_items()
 %{"action" => "ore.sort", "sluice_core_materials" => [49]} = props.tools[24]
 {:ok, catalog, system, published} = Catalog.open_with_roots(dir, nil)
-3 = map_size(catalog)
-3 = length(published)
-%{publisher: 0, id: fine_id, name: fine_name} = List.last(published)
-true = fine_id == Prefab.Fine.id() and fine_name == decor["name"]
-fine = Map.fetch!(catalog, fine_id)
-true = Path.basename(fine.source) == decor["file"]
-%{counts: %{11 => 2124}, representatives: reps} = fine.summary.fine
-14 = length(reps)
-{:ok, fine_bytes} = Catalog.read(fine)
-{:ok, leaf} = Prefab.decode(fine_bytes)
-^fine_bytes = Prefab.encode(leaf)
-IO.puts("VXPD #{decor["file"]} #{hex.(fine_id)} n_fine=2124 q=#{div(2124*VoxelRegion.Damage.material_units(props),512)}")
+5 = map_size(catalog)
+5 = length(published)
+for {file, fine_name, expected_id, expected_n, expected_bricks, expected_flags} <- fines do
+  %{publisher: 0, id: ^expected_id, name: ^fine_name} = Enum.find(published, &(&1.id == expected_id))
+  fine = Map.fetch!(catalog, expected_id)
+  true = Path.basename(fine.source) == file
+  %{flags: ^expected_flags, counts: %{11 => ^expected_n}, representatives: reps} = fine.summary.fine
+  ^expected_bricks = length(reps)
+  {:ok, fine_bytes} = Catalog.read(fine)
+  {:ok, leaf} = Prefab.decode(fine_bytes)
+  ^fine_bytes = Prefab.encode(leaf)
+  IO.puts("VXPD #{file} #{hex.(expected_id)} flags=#{expected_flags} n_fine=#{expected_n} q=#{div(expected_n * VoxelRegion.Damage.material_units(props), 512)}")
+end
 true = system == MapSet.new(published, & &1.id)
 
 for {{file, name, core}, root} <- Enum.zip(roots, published) do
@@ -95,7 +101,7 @@ end
 
 # 包摘要为按相对路径升序排列的 sha256sum 清单（含末尾 LF）的 SHA-256。
 files = [path, manifest | Path.wildcard(Path.join(dir, "*.vxpd"))]
-5 = length(files)
+7 = length(files)
 
 sums =
   for file <- Enum.sort(files), into: "" do

@@ -568,14 +568,21 @@ defmodule VoxelRegion.World.Payloads do
            end
 
          quantity = Map.get(state.liquid_units, cell)
+         slots =
+           case VoxelRegion.World.Fine.solid_slots_at(state, cell) do
+             fine_slots when map_size(fine_slots) > 0 ->
+               fine_slots
 
-         {material,
-          CollisionSource.phase_slots(
-            material,
-            Map.get(state.refined, cell, RefinedSlots.empty()),
-            quantity,
-            capacity
-          ), quantity, capacity}
+             _ ->
+               CollisionSource.phase_slots(
+                 material,
+                 Map.get(state.refined, cell, RefinedSlots.empty()),
+                 quantity,
+                 capacity
+               )
+           end
+
+         {material, slots, quantity, capacity}
        end}
     end
   end

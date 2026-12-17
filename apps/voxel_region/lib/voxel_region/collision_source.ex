@@ -132,7 +132,8 @@ defmodule VoxelRegion.CollisionSource do
       @micro_lut,
       @water_material_id,
       @water_micro_code,
-      capacity
+      capacity,
+      {rx, ry, rz}
     )
     |> Enum.map(fn {dx, dy, dz, edge, cells} ->
       cx = rx * n + dx
@@ -201,11 +202,69 @@ defmodule VoxelRegion.CollisionSource do
     IO.iodata_to_binary(Enum.reverse([binary_part(blocks, pos, byte_size(blocks) - pos) | parts]))
   end
 
-  defp chunk_detail_buckets(%Payload{refined: refined, liquid_units: quantities}, _capacity)
-       when map_size(refined) == 0 and map_size(quantities) == 0,
-       do: %{}
+  defp chunk_detail_buckets(
+         %Payload{refined: refined, liquid_units: quantities, instances: instances} = payload,
+         capacity
+       ) do
+    has_solid_fine? =
+      Enum.any?(instances, fn
+        {_, %{fine: _} = r} -> MmoContracts.Voxel.Fine.solid?(r)
+        _ -> false
+      end)
 
-  defp chunk_detail_buckets(%Payload{cells: cells, refined: refined, liquid_units: quantities}, capacity) do
+    if map_size(refined) == 0 and map_size(quantities) == 0 and not has_solid_fine? do
+      %{}
+    else
+      buckets = chunk_detail_buckets_base(payload, capacity)
+      if has_solid_fine?, do: overlay_fine_solid_buckets(payload, buckets), else: buckets
+    end
+  end
+
+  defp overlay_fine_solid_buckets(%Payload{region: {rx, ry, rz}, instances: instances}, buckets) do
+    min_x = rx * @region_size * @micro
+    min_y = ry * @region_size * @micro
+    min_z = rz * @region_size * @micro
+    span = @region_size * @micro
+
+    Enum.reduce(instances, buckets, fn
+      {id, %{fine: _} = row}, acc ->
+        if MmoContracts.Voxel.Fine.solid?(row) do
+          Enum.reduce(MmoContracts.Voxel.Fine.cells(row), acc, fn {{wx, wy, wz}, mat}, acc ->
+            lx = wx - min_x
+            ly = wy - min_y
+            lz = wz - min_z
+
+            if lx >= 0 and lx < span and ly >= 0 and ly < span and lz >= 0 and lz < span do
+              ix = div(lx, @micro)
+              iy = div(ly, @micro)
+              iz = div(lz, @micro)
+              chunk_offset = {div(ix, @chunk_size), div(iy, @chunk_size), div(iz, @chunk_size)}
+              local_cell = {rem(ix, @chunk_size), rem(iy, @chunk_size), rem(iz, @chunk_size)}
+              slot = rem(lx, @micro) + @micro * (rem(ly, @micro) + @micro * rem(lz, @micro))
+
+              Map.update(
+                acc,
+                chunk_offset,
+                {%{local_cell => %{slot => {mat, id}}}, %{}},
+                fn {ref_map, water_map} ->
+                  {Map.update(ref_map, local_cell, %{slot => {mat, id}}, &Map.put(&1, slot, {mat, id})),
+                   water_map}
+                end
+              )
+            else
+              acc
+            end
+          end)
+        else
+          acc
+        end
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  defp chunk_detail_buckets_base(%Payload{cells: cells, refined: refined, liquid_units: quantities}, capacity) do
     extent = Payload.extent()
     plane = extent * extent
     indices = MapSet.union(MapSet.new(Map.keys(refined)), MapSet.new(Map.keys(quantities)))
@@ -300,8 +359,8 @@ defmodule VoxelRegion.CollisionSource do
   @doc "从完整 L0 载荷或世界格读取器投影相同完整 chunk 占用。"
   def capture(payload, coord, capacity \\ 0)
 
-  def capture(%Payload{level: 0, refined: refined, liquid_units: quantities} = payload, {cx, cy, cz} = coord, _capacity)
-      when map_size(refined) == 0 and map_size(quantities) == 0 do
+  def capture(%Payload{level: 0, refined: refined, liquid_units: quantities, instances: instances} = payload, {cx, cy, cz} = coord, _capacity)
+      when map_size(refined) == 0 and map_size(quantities) == 0 and map_size(instances) == 0 do
     %ChunkOccupancy{
       coord: coord,
       n: @chunk_size,

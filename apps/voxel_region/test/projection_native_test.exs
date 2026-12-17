@@ -143,4 +143,52 @@ defmodule VoxelRegion.ProjectionNativeTest do
     assert chunks2 == sentinel_chunks
     assert Map.keys(cache2) == [region_coord]
   end
+
+  test "VXRE/14 Solid 跨区负轴旋转碰撞投影与 Elixir 参考实现逐字节等价，Decor 不改碰撞" do
+    capacity = 1_000_000
+    decor_id = VoxelRegion.Prefab.Fine.id()
+    solid_id = VoxelRegion.Prefab.Fine.solid_id()
+    {:ok, decor_def} = File.read!(Path.expand("../../../deploy/gameplay/qinglan/prefabs/fine64_decor.vxpd", __DIR__)) |> VoxelRegion.Prefab.decode()
+    {:ok, solid_def} = File.read!(Path.expand("../../../deploy/gameplay/qinglan/prefabs/fine64_solid.vxpd", __DIR__)) |> VoxelRegion.Prefab.decode()
+
+    # anchor = {2, 16, 16}, orientation = 5（-Z/-Y/-X 旋转）跨越 X=0 区域边界，同时落入 {-1,0,0} 与 {0,0,0} 两区
+    solid_inst = %{
+      definition_id: solid_id,
+      anchor: {2, 16, 16},
+      orientation: 5,
+      parent_id: {0, 0},
+      component_slot: 0,
+      fine: solid_def.fine
+    }
+
+    decor_inst = %{
+      definition_id: decor_id,
+      anchor: {16, 16, 16},
+      orientation: 1,
+      parent_id: {0, 0},
+      component_slot: 0,
+      fine: decor_def.fine
+    }
+
+    for {region, instances, expect_128?} <- [
+          {{0, 0, 0}, %{{1, 0} => solid_inst, {2, 0} => decor_inst}, true},
+          {{-1, 0, 0}, %{{1, 0} => solid_inst}, true},
+          {{0, 0, 0}, %{{2, 0} => decor_inst}, false}
+        ] do
+      payload = %Payload{
+        level: 0,
+        region: region,
+        cells: :binary.copy(<<0, 0>>, 66 * 66 * 66),
+        instances: instances
+      }
+
+      bytes = Payload.encode(payload, %{}, 3, 1)
+      assert <<"VXRE", 14::32-little, _::binary>> = bytes
+      {:ok, decoded} = Payload.decode(bytes)
+      expected = CollisionSource.capture_region_chunks(decoded, capacity)
+      actual = CollisionSource.project_region_bytes(region, bytes, capacity)
+      assert actual == expected
+      assert Enum.any?(actual, &(&1.n == 128)) == expect_128?
+    end
+  end
 end

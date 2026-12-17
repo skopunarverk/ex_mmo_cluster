@@ -1,21 +1,47 @@
 defmodule VoxelRegion.Prefab.Fine do
-  @moduledoc "官方独立装饰叶。启动时固定目录与编译结果，运行时只读取轻描述。"
+  @moduledoc "官方 1/64 m 精细叶（Decor 与 Solid）。启动时固定目录与编译结果，运行时只读取轻描述。"
   alias MmoContracts.{Voxel.Fine, VoxelMaterialCatalog}
 
-  @asset Path.expand("../../../../../deploy/gameplay/qinglan/prefabs/fine64_decor.vxpd", __DIR__)
-  @external_resource @asset
-  @official :crypto.hash(:sha256,File.read!(@asset))
+  @decor_asset Path.expand("../../../../../deploy/gameplay/qinglan/prefabs/fine64_decor.vxpd", __DIR__)
+  @solid_asset Path.expand("../../../../../deploy/gameplay/qinglan/prefabs/fine64_solid.vxpd", __DIR__)
+  @solid_alt_asset Path.expand("../../../../../deploy/gameplay/qinglan/prefabs/fine64_solid_alt.vxpd", __DIR__)
+  @external_resource @decor_asset
+  @external_resource @solid_asset
+  @external_resource @solid_alt_asset
 
-  @doc "本次构建绑定的官方原文身份。"
-  def id, do: @official
+  @decor_id :crypto.hash(:sha256, File.read!(@decor_asset))
+  @solid_id :crypto.hash(:sha256, File.read!(@solid_asset))
+  @solid_alt_id :crypto.hash(:sha256, File.read!(@solid_alt_asset))
+  @official_ids Enum.sort([@decor_id, @solid_id, @solid_alt_id])
+  @official_set MapSet.new(@official_ids)
+  @source_digest :crypto.hash(:sha256, IO.iodata_to_binary(@official_ids))
+
+  @doc "Phase 1 兼容：官方 Decor 原文身份。"
+  def id, do: @decor_id
+
+  @doc "官方 Solid 主件原文身份。"
+  def solid_id, do: @solid_id
+
+  @doc "官方 Solid 替换件原文身份。"
+  def solid_alt_id, do: @solid_alt_id
+
+  @doc "本次构建冻结的全部官方 Fine 原文身份列表（有序）。"
+  def ids, do: @official_ids
+
+  @doc "本次构建冻结的官方 Fine 目录摘要（写入 page_format=6 globals）。"
+  def source_digest, do: @source_digest
+
+  @doc "判定给定定义身份是否属于本次构建冻结的官方 Fine 集合。"
+  def official?(id), do: MapSet.member?(@official_set, id)
 
   @doc "从规范原文接纳叶。保留原字节供作者无损写回。"
   def decode(<<"VXPD",10::32-little,1::16-little,1::32-little,k,0,n::32-little,
       table::binary-size(k*2),raw::binary-size(n)>> = bytes) when k>0 do
     ids=for <<m::16-little <- table>>,do: m
     with true <- Enum.all?(ids,&VoxelMaterialCatalog.valid_id?/1),
-         {:ok,{volumes,reps,cost}} <- VoxelRegion.ProjectionNative.compile_fine(raw,ids) do
-      fine=%{mask: :binary.copy(binary_part(raw,8,64)),representatives: reps,
+         {:ok,{flags,volumes,reps,cost}} <- VoxelRegion.ProjectionNative.compile_fine(raw,ids),
+         :ok <- validate_category_materials(flags, ids) do
+      fine=%{flags: flags, mask: :binary.copy(binary_part(raw,8,64)),representatives: reps,
         counts: Map.new(Enum.zip(ids,volumes)),quads: cost,rule: 1,dictionary: 1}
       {:ok,%{fine: fine,raw: bytes,cells: [],macro_cells: [],children: []}}
     else
@@ -25,7 +51,22 @@ defmodule VoxelRegion.Prefab.Fine do
   end
   def decode(_),do: {:error,:invalid_definition}
 
-  @doc "唯一根的微格半开盒，不将装饰掩码转成实际物质。"
+  # Phase 2 Solid 仅接纳不透明、惰性、批准阻挡表面类别的正式材质（决策稿 §3.2）。
+  defp validate_category_materials(1, _ids), do: :ok
+  defp validate_category_materials(0, ids) do
+    if Enum.all?(ids, fn m ->
+         VoxelMaterialCatalog.blocks_movement?(m) and
+           VoxelMaterialCatalog.surface_class(m) > 0 and
+           not VoxelRegion.Phase.liquid?(m) and
+           m not in [20, 44, 50]
+       end) do
+      :ok
+    else
+      {:error, :fine_unsupported}
+    end
+  end
+
+  @doc "唯一根的微格半开盒，不将精细掩码转成普通物质槽。"
   def compile(%{fine: fine}=definition) do
     points=Fine.bricks(fine.mask)
     lo=List.to_tuple(for i<-0..2,do: Enum.min(Enum.map(points,&elem(&1,i))))
@@ -37,10 +78,12 @@ defmodule VoxelRegion.Prefab.Fine do
 
   @doc "禁止由运行时目录、未列入清单的文件或额外作者根授权 Fine。"
   def allow_roots(definitions,roots) do
-    case for({id,%{fine: _}} <- definitions,do: id) do
-      [] -> :ok
-      [@official] -> if Enum.any?(roots,&(&1.id==@official)),do: :ok,else: {:error,:fine_unsupported}
-      _ -> {:error,:fine_unsupported}
+    fine_ids = for({id, %{fine: _}} <- definitions, do: id)
+    root_ids = MapSet.new(roots, & &1.id)
+    cond do
+      fine_ids == [] -> :ok
+      Enum.all?(fine_ids, &(official?(&1) and MapSet.member?(root_ids, &1))) -> :ok
+      true -> {:error, :fine_unsupported}
     end
   end
 end

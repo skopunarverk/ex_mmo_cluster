@@ -46,7 +46,6 @@ defmodule VoxelRegion.ParcelWorldTest do
     assert map_size(p.instances)==1
     assert {:ok,<<"VXPL",2,_::binary>>=bytes}=VoxelRegion.ParcelCodec.encode(p)
     assert {:ok,^p}=VoxelRegion.ParcelCodec.decode(bytes)
-    assert {:error,:footprint_outside_chunk}=World.parcel_install(t.w,"fine",p,{14,0,0})
     row=p.instances[{n,0}]
     raw=Map.fetch!(p.definitions,id)
     <<prefix::binary-size(20),_::16,tail::binary>>=raw

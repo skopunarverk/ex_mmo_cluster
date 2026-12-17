@@ -29,6 +29,26 @@ fn to_binary<'a>(env: Env<'a>, bytes: &[u8]) -> NifResult<Binary<'a>> {
 }
 
 #[inline]
+fn read_u16_le(buf: &[u8], off: &mut usize) -> Result<u16, Error> {
+    if *off + 2 > buf.len() {
+        return Err(Error::BadArg);
+    }
+    let v = u16::from_le_bytes([buf[*off], buf[*off + 1]]);
+    *off += 2;
+    Ok(v)
+}
+
+#[inline]
+fn read_i64_le(buf: &[u8], off: &mut usize) -> Result<i64, Error> {
+    if *off + 8 > buf.len() {
+        return Err(Error::BadArg);
+    }
+    let v = i64::from_le_bytes(buf[*off..*off + 8].try_into().map_err(|_| Error::BadArg)?);
+    *off += 8;
+    Ok(v)
+}
+
+#[inline]
 fn read_u32_le(buf: &[u8], off: &mut usize) -> Result<u32, Error> {
     if *off + 4 > buf.len() {
         return Err(Error::BadArg);
@@ -142,6 +162,8 @@ struct ChunkDetail<'a> {
     phase_slots: Vec<(usize, usize, u8)>,
     /// `(local_macro_idx_in_chunk, water_code)` 用于非满水的水体宏格
     water_overrides: Vec<(usize, u8)>,
+    /// `(local_macro_idx_in_chunk, slot_0_511, micro_code)` 用于 Phase 2 Solid Fine 阻挡微格
+    fine_solid: Vec<(usize, usize, u8)>,
 }
 
 impl<'a> ChunkDetail<'a> {
@@ -150,12 +172,13 @@ impl<'a> ChunkDetail<'a> {
             refined: Vec::new(),
             phase_slots: Vec::new(),
             water_overrides: Vec::new(),
+            fine_solid: Vec::new(),
         }
     }
 
     #[inline]
     fn needs_micro(&self) -> bool {
-        !self.refined.is_empty() || !self.phase_slots.is_empty()
+        !self.refined.is_empty() || !self.phase_slots.is_empty() || !self.fine_solid.is_empty()
     }
 }
 
@@ -172,6 +195,111 @@ fn cell_material(cells: &[u8], index: usize) -> u16 {
     u16::from_le_bytes([cells[off], cells[off + 1]])
 }
 
+/// 解析 VXRE/14 尾部 Fine 段，仅将 `flags == 0`（Solid）实例落在本区 64³ core 内的阻挡微格叠加进 `details`。
+fn overlay_fine_solid(
+    fine_tail: &[u8],
+    micro_lut: &[u8],
+    region: (i32, i32, i32),
+    details: &mut [ChunkDetail<'_>],
+) -> Result<(), Error> {
+    let mut off = 0usize;
+    if off + 3 > fine_tail.len() || fine_tail[off] != 1 {
+        return Err(Error::BadArg);
+    }
+    off += 1;
+    let def_count = read_u16_le(fine_tail, &mut off)? as usize;
+    if def_count == 0 || def_count > 256 {
+        return Err(Error::BadArg);
+    }
+
+    struct FineDef {
+        solid: bool,
+        bricks: Vec<([i64; 3], u8)>,
+    }
+    let mut defs = Vec::with_capacity(def_count);
+    for _ in 0..def_count {
+        // definition_id(32) + flags(1) + mask(64)
+        skip(fine_tail, &mut off, 32)?;
+        if off + 65 > fine_tail.len() {
+            return Err(Error::BadArg);
+        }
+        let flags = fine_tail[off];
+        if flags > 1 {
+            return Err(Error::BadArg);
+        }
+        off += 1;
+        let mask = &fine_tail[off..off + 64];
+        off += 64;
+        let solid = flags == 0;
+        let mut bricks = Vec::new();
+        for i in 0..512usize {
+            if (mask[i >> 3] & (1u8 << (i & 7))) != 0 {
+                let mat = read_u16_le(fine_tail, &mut off)? as usize;
+                let code = *micro_lut.get(mat).ok_or(Error::BadArg)?;
+                if solid {
+                    let bx = (i % 8) as i64;
+                    let by = ((i / 8) % 8) as i64;
+                    let bz = (i / 64) as i64;
+                    bricks.push(([bx, by, bz], code));
+                }
+            }
+        }
+        defs.push(FineDef { solid, bricks });
+    }
+
+    let inst_count = read_u16_le(fine_tail, &mut off)? as usize;
+    if inst_count == 0 || inst_count > 1024 || off + inst_count * 39 != fine_tail.len() {
+        return Err(Error::BadArg);
+    }
+    let min_x = i64::from(region.0) * 512;
+    let min_y = i64::from(region.1) * 512;
+    let min_z = i64::from(region.2) * 512;
+
+    for _ in 0..inst_count {
+        // birth(8) + occ(4)
+        skip(fine_tail, &mut off, 12)?;
+        let def_idx = read_u16_le(fine_tail, &mut off)? as usize;
+        let ax = read_i64_le(fine_tail, &mut off)?;
+        let ay = read_i64_le(fine_tail, &mut off)?;
+        let az = read_i64_le(fine_tail, &mut off)?;
+        let orient = fine_tail[off];
+        off += 1;
+        let def = defs.get(def_idx).ok_or(Error::BadArg)?;
+        if orient >= 24 {
+            return Err(Error::BadArg);
+        }
+        if !def.solid {
+            continue;
+        }
+        let params = fine::transform_params([ax, ay, az], orient);
+        for &(local, code) in &def.bricks {
+            let w = fine::transform_brick(local, &params);
+            if w[0] >= min_x
+                && w[0] < min_x + 512
+                && w[1] >= min_y
+                && w[1] < min_y + 512
+                && w[2] >= min_z
+                && w[2] < min_z + 512
+            {
+                let lx = (w[0] - min_x) as usize;
+                let ly = (w[1] - min_y) as usize;
+                let lz = (w[2] - min_z) as usize;
+                let ix = lx / 8;
+                let iy = ly / 8;
+                let iz = lz / 8;
+                let cidx = (ix / 16) * 16 + (iy / 16) * 4 + (iz / 16);
+                let mx = ix % 16;
+                let my = iy % 16;
+                let mz = iz % 16;
+                let local_macro = mx + 16 * (my + 16 * mz);
+                let slot = (lx % 8) + 8 * ((ly % 8) + 8 * (lz % 8));
+                details[cidx].fine_solid.push((local_macro, slot, code));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 纯函数实现：将解压后的 L0 region body 直接投影为 64 个 `{dx, dy, dz, n, cells}`。
 fn project_region_body_impl(
     version: u32,
@@ -181,19 +309,22 @@ fn project_region_body_impl(
     water_id: u16,
     water_micro_code: u8,
     capacity: u64,
+    region: (i32, i32, i32),
 ) -> Result<Vec<(u8, u8, u8, u16, Vec<u8>)>, Error> {
     let (cells, mut tail) = split_terrain_sections(raw)?;
     let mut ver = version;
+    let mut fine_tail: Option<&[u8]> = None;
 
-    // VXRE 保留旧尾段，装饰根不参与物质碰撞。Fine 表由载荷接纳边界验证。
+    // VXRE/14：解出基础尾段与 Fine 尾段；Decor 无碰撞影响，Solid 叠加进对应 chunk 128³ 占用。
     if ver == 14 {
-        let mut offset=0;
-        ver=read_u32_le(tail,&mut offset)?;
-        let len=read_u32_le(tail,&mut offset)? as usize;
-        if !(4..=13).contains(&ver) || ver==6 || tail.get(offset+len)!=Some(&1) {
+        let mut offset = 0;
+        ver = read_u32_le(tail, &mut offset)?;
+        let len = read_u32_le(tail, &mut offset)? as usize;
+        if !(4..=13).contains(&ver) || ver == 6 || offset + len > tail.len() || tail.get(offset + len) != Some(&1) {
             return Err(Error::BadArg);
         }
-        tail=&tail[offset..offset+len];
+        fine_tail = Some(&tail[offset + len..]);
+        tail = &tail[offset..offset + len];
     }
 
     // VXR13 冠层包装：解出底层 base 版本与 base_tail，跳过冠层尾部（碰撞不依赖冠层表现）。
@@ -298,6 +429,10 @@ fn project_region_body_impl(
         }
     }
 
+    if let Some(ft) = fine_tail {
+        overlay_fine_solid(ft, micro_lut, region, &mut details)?;
+    }
+
     let mut results = Vec::with_capacity(CHUNK_COUNT);
     for dx in 0..CHUNKS_PER_AXIS {
         for dy in 0..CHUNKS_PER_AXIS {
@@ -339,11 +474,16 @@ fn project_region_body_impl(
 
                 // 4. 紧凑两级稀疏编码 `"VXSC"`（4 KiB 宏格 + 仅非均匀宏格的 512 B 微格），
                 // 避免每块分配与跨节点复制 2 MiB 扁平 128³ 数组；水体宏格（0x80|layers）留存单字节原码。
-                let mut touched: Vec<usize> = Vec::with_capacity(detail.phase_slots.len() + detail.refined.len());
+                let mut touched: Vec<usize> = Vec::with_capacity(
+                    detail.phase_slots.len() + detail.refined.len() + detail.fine_solid.len(),
+                );
                 for &(local_macro, _, _) in &detail.phase_slots {
                     touched.push(local_macro);
                 }
                 for &(local_macro, _) in &detail.refined {
+                    touched.push(local_macro);
+                }
+                for &(local_macro, _, _) in &detail.fine_solid {
                     touched.push(local_macro);
                 }
                 touched.sort_unstable();
@@ -396,6 +536,11 @@ fn project_region_body_impl(
                             }
                         }
                     }
+                    for &(lm, slot, code) in &detail.fine_solid {
+                        if lm == local_macro {
+                            micro512[slot] = code;
+                        }
+                    }
 
                     // 规范化：已展开进稀疏表的宏格在 4096 B 头部清零，保证同内容字节唯一。
                     out[macro_start + local_macro] = 0;
@@ -421,6 +566,7 @@ fn project_region_body<'a>(
     water_id: u16,
     water_micro_code: u8,
     capacity: u64,
+    region: (i32, i32, i32),
 ) -> NifResult<Vec<(u8, u8, u8, u16, Binary<'a>)>> {
     let chunks = project_region_body_impl(
         version,
@@ -430,6 +576,7 @@ fn project_region_body<'a>(
         water_id,
         water_micro_code,
         capacity,
+        region,
     )?;
     let mut out = Vec::with_capacity(chunks.len());
     for (dx, dy, dz, n, bytes) in chunks {

@@ -232,10 +232,14 @@ defmodule VoxelRegion.World.Edits do
       Enum.reduce_while(Map.new(edits), {Enum.map(removed_cells, &{0, &1}), state}, fn {cell, m},
                                                                                        {changed,
                                                                                         s} ->
-        case if(Map.has_key?(s.refined, cell),
-               do: {:error, :refined_cell, s},
-               else: cell_value(s, 0, cell)
-             ) do
+        check =
+          cond do
+            Map.has_key?(s.refined, cell) -> {:error, :refined_cell, s}
+            VoxelRegion.World.Fine.solid_reserved?(s, cell) -> {:error, :occupied, s}
+            true -> cell_value(s, 0, cell)
+          end
+
+        case check do
           {:ok, {old, _}, s} when old == m ->
             {:cont, {changed, s}}
 

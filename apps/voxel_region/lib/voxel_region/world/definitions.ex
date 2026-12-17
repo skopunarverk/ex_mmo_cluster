@@ -132,7 +132,7 @@ defmodule VoxelRegion.World.Definitions do
     else
       {:error, :definition_not_found}=error -> error
       {:error, reason}=error ->
-        if id==Prefab.Fine.id() do
+        if Prefab.Fine.official?(id) do
           Logger.error("fine_definition_unavailable id=#{Base.encode16(id)} reason=#{inspect(reason)}")
           {:error,:definition_unavailable}
         else
@@ -176,11 +176,10 @@ defmodule VoxelRegion.World.Definitions do
 
   # 已知定义也必须核对包内原文。未知 Fine 不能走普通运行时导入。
   defp validate_sources(incoming,known) do
-    id=Prefab.Fine.id()
     if Enum.all?(incoming,fn
       {key,<<"VXPD",10::32-little,_::binary>>=bytes} ->
-        key==id and Map.has_key?(known,key) and :crypto.hash(:sha256,bytes)==id
-      {key,_} -> key != id
+        Prefab.Fine.official?(key) and Map.has_key?(known,key) and :crypto.hash(:sha256,bytes)==key
+      {key,_} -> not Prefab.Fine.official?(key)
     end),do: :ok,else: {:error,:fine_unsupported}
   end
 

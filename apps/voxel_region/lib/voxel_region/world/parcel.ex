@@ -271,8 +271,13 @@ defmodule VoxelRegion.World.Parcel do
 
       incoming = Enum.map(new_fine, fn {id,i}->{Map.fetch!(ids,id),i} end)
       {next, fine_keys}=Fine.view(next,Map.to_list(old_fine)++incoming)
+      fine_solid_cells =
+        (Map.values(old_fine) ++ Enum.map(incoming, &elem(&1, 1)))
+        |> Enum.filter(&Fine.solid?/1)
+        |> Enum.flat_map(&Fine.macros/1)
+        |> Enum.uniq()
       case Prefabs.prefab_reply(before, next, :operator, dirty_cells,
-             %{fine_keys: fine_keys,material_supplies: %{rkey => receipt}, parcel_phase_values: values, property_states: rows}) do
+             %{fine_keys: fine_keys, fine_solid_cells: fine_solid_cells, material_supplies: %{rkey => receipt}, parcel_phase_values: values, property_states: rows}) do
         {:reply, {:ok, ^seq}, next} ->
           if Keyword.get(opts, :return_post_state, false) do
             # 与本次安装在同一个 World 串行回合内原子导出目标盒结果与实例映射，消除安装后另起读回的并发窗口
@@ -359,22 +364,24 @@ defmodule VoxelRegion.World.Parcel do
   # 授权、配额和内容校验都先于写定义、替换目标与安装回执。
   defp fine_install(state,p,removed,delta,target) do
     old=for id<-removed, %{fine: _}=row <- [state.instances[id]],into: %{},do: {id,row}
-    official=VoxelRegion.Prefab.Fine.id()
-    fine=Map.filter(p.instances,fn {_,row}->Map.has_key?(row,:fine) or row.definition_id==official end)
+    fine=Map.filter(p.instances,fn {_,row}->Map.has_key?(row,:fine) or VoxelRegion.Prefab.Fine.official?(row.definition_id) end)
+    fine_defs = Map.keys(p.definitions) |> Enum.filter(&VoxelRegion.Prefab.Fine.official?/1)
     cond do
       Enum.any?(old,fn {_,row}-> row.placed_by != nil end) -> {:error,:fine_unsupported}
-      map_size(fine)==0 and p.format==1 and not Map.has_key?(p.definitions,official) -> {:ok,old,%{}}
-      p.format != 2 or map_size(fine)==0 or not Map.has_key?(p.definitions,official) or
+      map_size(fine)==0 and p.format==1 and fine_defs == [] -> {:ok,old,%{}}
+      p.format != 2 or map_size(fine)==0 or
           not Fine.enabled?(state) or state.source==VoxelRegion.FloatingIslandStore -> {:error,:fine_unsupported}
       true ->
-        expected=state.prefabs[official].summary.fine
         offset=map3(delta,&(&1*@micro))
         shifted=Enum.reduce_while(fine,{:ok,%{}},fn
-          {id,%{definition_id: ^official,placed_by: nil,fine: ^expected,units_per_micro: units,
+          {id,%{definition_id: def_id,placed_by: nil,fine: row_fine,units_per_micro: units,
                parent_id: {0,0},component_slot: 0,anchor: {x,y,z},orientation: o}=i},{:ok,acc}
                when units==state.material_units_per_micro and is_integer(x) and is_integer(y) and is_integer(z) ->
-            a=shift(i.anchor,offset)
-            with {:ok,_,cells}<-Fine.footprint(expected,a,o),
+            with true <- VoxelRegion.Prefab.Fine.official?(def_id) and Map.has_key?(p.definitions, def_id) and Map.has_key?(state.prefabs, def_id) || {:error, :fine_unsupported},
+                 expected = state.prefabs[def_id].summary.fine,
+                 true <- row_fine == expected || {:error, :fine_unsupported},
+                 a = shift(i.anchor,offset),
+                 {:ok,_,cells}<-Fine.footprint(expected,a,o),
                  true<-Enum.all?([elem(VoxelRegion.Prefab.macro_slot(a),0)|cells],&inside?(&1,target)) do
               {:cont,{:ok,Map.put(acc,id,%{i|anchor: a})}}
             else
@@ -383,7 +390,7 @@ defmodule VoxelRegion.World.Parcel do
             end
           _,_ -> {:halt,{:error,:fine_unsupported}}
         end)
-        with {:ok,rows}<-shifted,:ok<-Fine.admit(state,Map.values(rows),removed),do: {:ok,old,rows}
+        with {:ok,rows}<-shifted,{:ok, _}<-Fine.admit(state,Map.values(rows),removed),do: {:ok,old,rows}
     end
   end
 

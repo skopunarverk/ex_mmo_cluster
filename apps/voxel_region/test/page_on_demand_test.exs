@@ -1026,4 +1026,36 @@ defmodule VoxelRegion.PageOnDemandTest do
       Pages.txn_needs(%{seq: 4, entries: [], coarse: [], attachment_owners: %{}})
     end
   end
+
+  test "Phase 2 跨区负轴 Solid 冷读非 home 页经 locator→home→covers 闭合后才可见", c do
+    stop_supervised!(World)
+    qinglan = Path.expand("../../../deploy/gameplay/qinglan", __DIR__)
+    solid_id = VoxelRegion.Prefab.Fine.solid_id()
+    opts =
+      Keyword.merge(c.opts,
+        property_catalog_path: Path.join(qinglan, "properties.json"),
+        prefab_catalog_path: Path.join(qinglan, "prefabs"),
+        production_materials: [11]
+      )
+
+    c = %{c | opts: opts}
+    w = start_supervised!({World, opts})
+    # anchor={-4,8,8} -> home={-1,0,0}, 足迹跨入非 home 区 {0,0,0}
+    assert {:ok, n} = World.place_prefab(w, solid_id, {-4, 8, 8}, 0)
+    assert :ok = World.compact(w)
+
+    w = restart(c)
+    refute resident?(w, {0, {-1, 0, 0}})
+    refute resident?(w, {0, {0, 0, 0}})
+
+    # 只请求非 home 区 {0,0,0}：必须经 fine_refs -> locator -> home({-1,0,0}) -> covers 装齐两页后才发快照
+    assert :ok = World.canonical_snapshot_and_subscribe(w, {{0, 0, 0}, {1, 1, 1}}, self(), :cold_non_home, false)
+    assert_receive {:canonical_snapshot, :cold_non_home, %{regions: [{{0, 0, 0}, <<"VXRE", _::binary>> = bytes}]}}, 5_000
+    assert resident?(w, {0, {-1, 0, 0}})
+    assert resident?(w, {0, {0, 0, 0}})
+    assert {:ok, cells} = World.instance_cells(w, {n, 0})
+    assert {-1, 1, 1} in cells and {0, 1, 1} in cells
+    chunks = VoxelRegion.CollisionSource.project_region_bytes({0, 0, 0}, bytes, 2_097_152)
+    assert Enum.any?(chunks, &(&1.coord == {0, 0, 0} and &1.n == 128))
+  end
 end

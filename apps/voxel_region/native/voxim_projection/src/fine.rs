@@ -1,17 +1,57 @@
-//! VXPD 精细叶的有界纯编译。局部码 0 为空气，非零码按正式材质升序。
+//! VXPD 精细叶的有界纯编译与 24 向旋转投影。局部码 0 为空气，非零码按正式材质升序。
 use rustler::{Binary,Atom};
-rustler::atoms!{invalid_definition,definition_bytes_limit,density_exceeded}
+rustler::atoms!{invalid_definition,definition_bytes_limit,density_exceeded,fine_unsupported}
 const BAD:&str="invalid_definition";
-type Summary=(Vec<u32>,Vec<u16>,[u32;3]);
+type Summary=(u8,Vec<u32>,Vec<u16>,[u32;3]);
 
-/// 已由所属目录核对正式材质身份，返回按叶表排序的体积与按置位排序的代理。
+/// 已由所属目录核对正式材质身份，返回类别标志（0=Solid / 1=Decor）、按叶表排序的体积与按置位排序的代理。
 #[rustler::nif(schedule="DirtyCpu")]
-fn compile_fine(raw:Binary,ids:Vec<u16>)->Result<(Vec<u32>,Vec<u16>,(u32,u32,u32)),Atom>{
-    compile(raw.as_slice(),&ids).map(|(counts,reps,[a,b,c])|(counts,reps,(a,b,c))).map_err(|e|match e {
+fn compile_fine(raw:Binary,ids:Vec<u16>)->Result<(u8,Vec<u32>,Vec<u16>,(u32,u32,u32)),Atom>{
+    compile(raw.as_slice(),&ids).map(|(flags,counts,reps,[a,b,c])|(flags,counts,reps,(a,b,c))).map_err(|e|match e {
         "definition_bytes_limit"=>definition_bytes_limit(),
         "density_exceeded"=>density_exceeded(),
+        "fine_unsupported"=>fine_unsupported(),
         _=>invalid_definition(),
     })
+}
+
+fn cross(a:[i32;3],b:[i32;3])->[i32;3]{
+    [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]
+}
+
+/// 规范 24 向有符号置换矩阵，与 `MmoContracts.Voxel.Refined.rotation/1` 逐位一致。
+pub(crate) fn rotation(orientation:u8)->[[i32;3];3]{
+    const BASES:[[[i32;3];2];6]=[
+        [[1,0,0],[0,1,0]], [[1,0,0],[0,-1,0]],
+        [[0,-1,0],[1,0,0]], [[0,1,0],[-1,0,0]],
+        [[1,0,0],[0,0,1]], [[1,0,0],[0,0,-1]],
+    ];
+    let [mut ax,ay]=BASES[(orientation/4) as usize];
+    for _ in 0..(orientation%4){ax=cross(ax,ay);}
+    let az=cross(ax,ay);
+    [[ax[0],ay[0],az[0]],[ax[1],ay[1],az[1]],[ax[2],ay[2],az[2]]]
+}
+
+/// 预计算单次旋转的轴置换、符号与原点偏移（负轴减一），与 `Refined.footprint/3` 等价。
+pub(crate) fn transform_params(anchor:[i64;3],orientation:u8)->[(usize,i64,i64);3]{
+    let r=rotation(orientation);
+    let mut out=[(0usize,1i64,0i64);3];
+    for d in 0..3{
+        let row=r[d];
+        let axis=if row[0]!=0 {0} else if row[1]!=0 {1} else {2};
+        let sign=i64::from(row[axis]);
+        out[d]=(axis,sign,anchor[d]+sign.min(0));
+    }
+    out
+}
+
+#[inline]
+pub(crate) fn transform_brick(p:[i64;3],params:&[(usize,i64,i64);3])->[i64;3]{
+    [
+        params[0].1*p[params[0].0]+params[0].2,
+        params[1].1*p[params[1].0]+params[1].2,
+        params[2].1*p[params[2].0]+params[2].2,
+    ]
 }
 
 fn take<'a>(b:&mut &'a [u8],len:usize)->Result<&'a [u8],&'static str>{
@@ -63,8 +103,10 @@ fn mode(values:impl Iterator<Item=u8>)->u8{
 
 fn compile(raw:&[u8],ids:&[u16])->Result<Summary,&'static str>{
     if raw.len()>65536{return Err("definition_bytes_limit")}
-    if raw.len()<74 || &raw[..8]!=b"VXB1\x40\x08\x01\x00" || ids.is_empty() || ids.len()>255 ||
+    if raw.len()<74 || &raw[..6]!=b"VXB1\x40\x08" || raw[6]>1 || raw[7]!=0 || ids.is_empty() || ids.len()>255 ||
        ids[0]==0 || ids.windows(2).any(|v|v[0]>=v[1]) {return Err(BAD)}
+    let flags=raw[6];
+    let solid=flags==0;
     let mut src=&raw[72..];
     let mut counts=vec![0u32;ids.len()];
     let mut reps=Vec::new();
@@ -74,6 +116,8 @@ fn compile(raw:&[u8],ids:&[u16])->Result<Summary,&'static str>{
     for (i,brick) in coarse.iter_mut().enumerate(){
         if raw[8+i/8]&(1<<(i%8))==0{continue}
         let cells=decode_brick(&mut src,ids.len())?;
+        // Phase 2 Solid 首版要求每个置位砖 512 格全实，阻挡与几何零误差，拒半砖与细丝（决策稿 §3.2）。
+        if solid && cells.contains(&0){return Err("fine_unsupported")}
         *brick=mode(cells.iter().copied());
         reps.push(ids[usize::from(*brick)-1]);
         let (x,y,z)=(i%8,i/8%8,i/64);
@@ -91,7 +135,7 @@ fn compile(raw:&[u8],ids:&[u16])->Result<Summary,&'static str>{
     }
     if !src.is_empty() || counts.contains(&0){return Err(BAD)}
     if ids.len()>16{return Err("density_exceeded")}
-    Ok((counts,reps,[quads(&full,64,16000)?,quads(&half,32,8000)?,quads(&coarse,8,3072)?]))
+    Ok((flags,counts,reps,[quads(&full,64,16000)?,quads(&half,32,8000)?,quads(&coarse,8,3072)?]))
 }
 
 // 每个朝向按切平面先扩宽后扩高。只有一类不透明材质通道，AO 不进入合面键。
@@ -138,13 +182,43 @@ mod tests {
     #[test]
     fn fine_single_brick_and_final_merge_key(){
         let a=compile(&one(&[0,1]), &[11]).unwrap();
-        assert_eq!(a, (vec![512], vec![11], [6,6,6]));
+        assert_eq!(a, (1, vec![512], vec![11], [6,6,6]));
         let mut b=one(&[1,2,1,1,2]);
         b.extend([0xf0;64]);
         let a=compile(&b,&[1,65]).unwrap();
-        assert_eq!(a.1, [1]);
+        assert_eq!(a.0, 1);
+        assert_eq!(a.2, [1]);
         // 两材质相邻只保留外表面，AO 不分裂平面。
-        assert_eq!(a.2, [10,10,6]);
+        assert_eq!(a.3, [10,10,6]);
+    }
+
+    #[test]
+    fn fine_solid_requires_full_bricks_and_rejects_semi_bricks(){
+        let mut full_solid = one(&[0,1]);
+        full_solid[6] = 0; // flags = 0 (Solid)
+        assert_eq!(compile(&full_solid, &[11]), Ok((0, vec![512], vec![11], [6,6,6])));
+
+        // Solid 半砖（含空气 0）必须拒绝 fine_unsupported
+        let mut semi_solid = one(&[1,2,1,0,1]);
+        semi_solid[6] = 0;
+        semi_solid.extend([0xf0;64]);
+        assert_eq!(compile(&semi_solid, &[11]), Err("fine_unsupported"));
+
+        // 未知标志位拒绝 invalid_definition
+        let mut bad_flag = one(&[0,1]);
+        bad_flag[6] = 2;
+        assert_eq!(compile(&bad_flag, &[11]), Err("invalid_definition"));
+    }
+
+    #[test]
+    fn fine_transform_brick_handles_negative_axis_lower_bound(){
+        // o=0: +X,+Y,+Z -> anchor + p
+        let p0 = transform_params([8, 0, 0], 0);
+        assert_eq!(transform_brick([1, 2, 3], &p0), [9, 2, 3]);
+        // o=2: 绕 +Y 转 180° -> (-X, +Y, -Z)，负轴减一
+        let p2 = transform_params([0, 0, 0], 2);
+        assert_eq!(transform_brick([0, 0, 0], &p2), [-1, 0, -1]);
+        assert_eq!(transform_brick([1, 2, 3], &p2), [-2, 2, -4]);
     }
 
     #[test]

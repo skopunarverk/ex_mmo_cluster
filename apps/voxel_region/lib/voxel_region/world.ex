@@ -1497,7 +1497,7 @@ defmodule VoxelRegion.World do
           system_prefab_ids: system_ids,
           system_prefab_roots: system_roots,
           prefabs: prefabs,
-          fine_source: if(source != VoxelRegion.FloatingIslandStore and MapSet.member?(system_ids,Prefab.Fine.id()),do: Prefab.Fine.id()),
+          fine_source: if(source != VoxelRegion.FloatingIslandStore and Enum.any?(Prefab.Fine.ids(), &MapSet.member?(system_ids, &1)), do: Prefab.Fine.source_digest()),
           mechanisms: %{},
           mechanism_ledger: %{},
           mechanism_subs: %{},
@@ -1570,7 +1570,9 @@ defmodule VoxelRegion.World do
         # 已有余额必须显式迁移，不能把旧整数静默解释成新量子。
         true = state.material_units_per_micro == Damage.material_units(state.properties)
         if state.fine_source do
-          {:ok,_,_}=VoxelRegion.World.Fine.quantity(state.prefabs[state.fine_source].summary.fine,state.material_units_per_micro)
+          for id <- Prefab.Fine.ids(), Map.has_key?(state.prefabs, id) do
+            {:ok, _} = VoxelRegion.World.Fine.quantities(state.prefabs[id].summary.fine, state.material_units_per_micro)
+          end
         end
         state = Catalogs.restore_damage_catalog(state)
 
@@ -2663,7 +2665,7 @@ defmodule VoxelRegion.World do
 
   defp call({:publish_prefabs, {catalog, ids, roots}}, _from, state) do
     cond do
-      Map.has_key?(catalog,Prefab.Fine.id()) -> {:reply,{:error,:fine_unsupported},state}
+      Enum.any?(Map.keys(catalog), &Prefab.Fine.official?/1) -> {:reply,{:error,:fine_unsupported},state}
       Enum.any?(state.published, &MapSet.member?(ids, &1.id)) ->
       {:reply, {:error, :prefab_source_conflict}, state}
       true -> {:reply, :ok,
@@ -2706,7 +2708,7 @@ defmodule VoxelRegion.World do
     do: {:reply, VoxelRegion.World.Definitions.known(state, token, pid, ids), state}
 
   defp call(:published_prefab_metadata, _, state),
-    do: {:reply, Enum.reject(state.system_prefab_roots,&(&1.id==Prefab.Fine.id())) ++ state.published, state}
+    do: {:reply, Enum.reject(state.system_prefab_roots,&Prefab.Fine.official?(&1.id)) ++ state.published, state}
 
   defp call(:property_catalog_bytes, _, %{properties: nil} = state),
     do: {:reply, {:error, :property_catalog_unavailable}, state}

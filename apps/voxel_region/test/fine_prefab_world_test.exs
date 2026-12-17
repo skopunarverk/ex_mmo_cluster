@@ -5,6 +5,8 @@ defmodule VoxelRegion.FinePrefabWorldTest do
   alias VoxelRegion.TestSupport.{Actor,Source}
   @path Path.expand("../../../deploy/gameplay/qinglan",__DIR__)
   @id Base.decode16!("55cdd98aaeb431e64871e4fc3bffba1556f0dd427d68fe290552da809d41c5e0",case: :lower)
+  @solid_id VoxelRegion.Prefab.Fine.solid_id()
+  @solid_alt_id VoxelRegion.Prefab.Fine.solid_alt_id()
   @a {14,8,16}
 
   setup do
@@ -90,7 +92,6 @@ defmodule VoxelRegion.FinePrefabWorldTest do
 
   test "零槽事务只结算一次，静止订阅收到完整后像与末件清空", c do
     assert {:error,:insufficient_material}=intent(c,1)
-    assert {:error,:footprint_outside_chunk}=intent(c,2,{126,8,16})
     assert {:ok,_}=World.material_supply(c.w,1001,"fine",%{11=>20000})
     start=balance(c.w)
     subscribe(c.w)
@@ -107,7 +108,8 @@ defmodule VoxelRegion.FinePrefabWorldTest do
     assert {:error,:fine_unsupported}=World.replace_prefab(c.w,id,@id)
     assert {:error,:fine_unsupported}=World.gm(c.w,"move",:move_instance,%{instance: id,anchor: @a,orientation: 0})
     assert {:error,:fine_unsupported}=World.city_unit_intent(c.w,c.actor,{"p",1,"u"},%{kind: :prefab,definition_id: @id,anchor_micro: @a,orientation: 0})
-    assert {:error,:fine_unsupported}=World.prefab_intent(c.w,c.actor,:voxel_prefab_replace_v1,%{definition_id: @id,instance_id: id,client_intent_seq: 5})
+    # 跨类替换（Decor -> Solid）必须拒绝 :fine_unsupported
+    assert {:error,:fine_unsupported}=World.prefab_intent(c.w,c.actor,:voxel_prefab_replace_v1,%{definition_id: @solid_id,instance_id: id,client_intent_seq: 5})
     assert World.seq(c.w)==n
     c=restart(c)
     assert {:ok,_}=World.instance_cells(c.w,id)
@@ -120,5 +122,102 @@ defmodule VoxelRegion.FinePrefabWorldTest do
     c=restart(c)
     assert {:error,:instance_not_found}=World.instance_cells(c.w,id)
     assert balance(c.w)==start
+  end
+
+  test "Phase 2 Solid 碰撞阻挡、同类原子替换、冲突矩阵、胶囊准入与跨区冷启", c do
+    assert {:ok, _} = World.material_supply(c.w, 1001, "solid", %{11 => 2_097_152})
+    start = balance(c.w)
+    :ok = World.canonical_snapshot_and_subscribe(c.w, {{-1, 0, 0}, {1, 1, 1}}, self(), :p2, false)
+    assert_receive {:canonical_snapshot, :p2, _}, 5000
+
+    # 1) 胶囊压身拒绝 :occupied_by_body（不扣料、不发增量）
+    body_actor =
+      Map.put(c.actor, :body_capsules, [
+        %{cid: 2002, position: {2.125, 1.5, 2.125}, profile: %{radius: 0.35, half_height: 0.9, skin: 0.01}}
+      ])
+
+    assert {:error, :occupied_by_body} =
+             World.prefab_intent(c.w, body_actor, :voxel_prefab_place_v1, %{
+               definition_id: @solid_id,
+               orientation: 0,
+               anchor: {16, 8, 16},
+               client_intent_seq: 1
+             })
+    assert balance(c.w) == start
+
+    # 2) 放置官方 Solid（168 砖 -> q = 688,128），必须产出 128³ 真实碰撞 chunk，且未置位中空窗格为 0
+    assert {:ok, n1} =
+             World.prefab_intent(c.w, c.actor, :voxel_prefab_place_v1, %{
+               definition_id: @solid_id,
+               orientation: 0,
+               anchor: {16, 8, 16},
+               client_intent_seq: 2
+             })
+
+    assert_receive {:canonical_delta, %{transaction_seq: ^n1, chunks: [chunk1], solid_ops: []}}, 5000
+    assert chunk1.coord == {0, 0, 0}
+    assert chunk1.n == 128
+    # (16,8,16) 是左下柱实心砖 -> 阻挡 > 0；(18,10,16) 是中心镂空窗格 -> 0（可通行）
+    assert MmoContracts.Voxel.ChunkOccupancy.cell_at(chunk1, {16, 8, 16}) > 0
+    assert MmoContracts.Voxel.ChunkOccupancy.cell_at(chunk1, {18, 10, 16}) == 0
+    assert balance(c.w) == start - 688_128
+
+    # 3) 反向写拦截：普通宏格写、另一 Solid 同宏格均拒绝 :occupied；Decor 同宏格允许
+    assert {:error, :occupied} = World.apply_edits(c.w, [{{2, 1, 2}, 11}])
+    assert {:error, :occupied} =
+             World.prefab_intent(c.w, c.actor, :voxel_prefab_place_v1, %{
+               definition_id: @solid_alt_id,
+               orientation: 0,
+               anchor: {16, 8, 16},
+               client_intent_seq: 3
+             })
+    assert {:ok, n_decor} = intent(c, 4, {16, 8, 16})
+    assert_receive {:canonical_delta, %{transaction_seq: ^n_decor, chunks: []}}, 5000
+    assert {:ok, _} = remove(c, 5, {n_decor, 0})
+    assert_receive {:canonical_delta, %{chunks: []}}, 5000
+
+    # 4) 跨类替换（Solid -> Decor）拒 :fine_unsupported；同类原子替换（Solid -> SolidAlt）单笔净退 327,680 并刷新碰撞
+    assert {:error, :fine_unsupported} =
+             World.prefab_intent(c.w, c.actor, :voxel_prefab_replace_v1, %{
+               definition_id: @id,
+               instance_id: {n1, 0},
+               client_intent_seq: 6
+             })
+
+    assert {:ok, n2} =
+             World.prefab_intent(c.w, c.actor, :voxel_prefab_replace_v1, %{
+               definition_id: @solid_alt_id,
+               instance_id: {n1, 0},
+               client_intent_seq: 7
+             })
+
+    assert_receive {:canonical_delta, %{transaction_seq: ^n2, chunks: [chunk2]}}, 5000
+    assert chunk2.n == 128
+    # 旧高柱 (16,14,16) 已随替换清除为 0，新阶梯底座 (16,8,16) 仍阻挡
+    assert MmoContracts.Voxel.ChunkOccupancy.cell_at(chunk2, {16, 14, 16}) == 0
+    assert MmoContracts.Voxel.ChunkOccupancy.cell_at(chunk2, {16, 8, 16}) > 0
+    assert balance(c.w) == start - 360_448
+    assert {:error, :instance_not_found} = World.instance_cells(c.w, {n1, 0})
+    assert {:ok, _} = World.instance_cells(c.w, {n2, 0})
+
+    # 5) 拆除 SolidAlt 恢复 16³ 碰撞 chunk 并全额退料
+    assert {:ok, n3} = remove(c, 8, {n2, 0})
+    assert_receive {:canonical_delta, %{transaction_seq: ^n3, chunks: [chunk3]}}, 5000
+    assert chunk3.n == 16
+    assert balance(c.w) == start
+
+    # 6) 跨区负轴 Solid（anchor = {-4, 8, 8} 跨越 region {-1,0,0} 与 {0,0,0}）双向发布与冷启恢复
+    assert {:ok, n4} = World.place_prefab(c.w, @solid_id, {-4, 8, 8}, 0)
+    assert_receive {:canonical_delta, %{transaction_seq: ^n4, chunks: cross_chunks, transaction: cross_tx}}, 5000
+    assert Enum.sort(Enum.map(cross_chunks, & &1.coord)) == [{-1, 0, 0}, {0, 0, 0}]
+    vxre_regions =
+      for %{payload: <<"VXRE", _::binary>> = bin} <- cross_tx.entries do
+        {:ok, h} = MmoContracts.Voxel.Codec.decode_payload_header(bin)
+        h.region
+      end
+    assert Enum.sort(vxre_regions) == [{-1, 0, 0}, {0, 0, 0}]
+    c = restart(c)
+    assert {:ok, cells} = World.instance_cells(c.w, {n4, 0})
+    assert {-1, 1, 1} in cells and {0, 1, 1} in cells
   end
 end
