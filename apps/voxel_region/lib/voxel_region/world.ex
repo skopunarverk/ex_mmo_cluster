@@ -727,6 +727,18 @@ defmodule VoxelRegion.World do
   def beacon_directory(server \\ @name, cid),
     do: VoxelRegion.World.PageLoad.call(server, {:beacon_directory, cid}, 300_000)
 
+  @doc "全局系统维护（Hello 68）：按 key 幂等安装物理服务锚点（核心格须为实心非空气体素）。"
+  def service_anchor_install(server \\ @name, key, record),
+    do: VoxelRegion.World.PageLoad.call(server, {:service_anchor_install, key, record}, 300_000)
+
+  @doc "全局系统功能（Hello 68）：查询本世界全部完好（核心非空气）物理服务锚点目录。"
+  def service_anchor_directory(server \\ @name),
+    do: VoxelRegion.World.PageLoad.call(server, :service_anchor_directory, 300_000)
+
+  @doc "在同一 World 调用读取目录并订阅锚点失效通知，订阅随接收进程退出而释放。"
+  def service_anchor_directory(server, subscriber) when is_pid(subscriber),
+    do: VoxelRegion.World.PageLoad.call(server, {:service_anchor_directory, subscriber}, 300_000)
+
   @doc "全局系统功能（F4）：校验本世界源信标完好且在交互距离内，供跨世界信标编排复用。"
   def beacon_check_source(server \\ @name, actor, beacon_id),
     do: VoxelRegion.World.PageLoad.call(server, {:beacon_check_source, actor, beacon_id}, 300_000)
@@ -1405,6 +1417,9 @@ defmodule VoxelRegion.World do
           # 传送信标（全局系统）：信标记录与角色调谐，随日志/检查点持久化（World.Beacons）。
           beacons: %{},
           beacon_attunements: %{},
+          # 物理服务锚点（全局系统 Hello 68）：市集行情台、冒险者委托板等物理载体记录，随日志/检查点持久化。
+          service_anchors: %{},
+          service_anchor_subs: %{},
           # 开发期部署开关：全员视为已调谐全部信标；不持久化。
           beacons_all_attuned:
             Keyword.get(opts, :beacons_all_attuned, VoxelRegion.World.Beacons.all_attuned?()),
@@ -1588,6 +1603,7 @@ defmodule VoxelRegion.World do
     :gm,
     :parcel_install,
     :beacon_install,
+    :service_anchor_install,
     :author_regions,
     :claim_guild_region,
     :claim_units,
@@ -2470,6 +2486,18 @@ defmodule VoxelRegion.World do
 
   defp call({:beacon_install, key, record}, _, state),
     do: VoxelRegion.World.Beacons.install(state, key, record)
+
+  defp call({:service_anchor_install, key, record}, _, state),
+    do: VoxelRegion.World.ServiceAnchors.install(state, key, record)
+
+  defp call({:service_anchor_directory, pid}, from, state) when is_pid(pid) do
+    call(:service_anchor_directory, from, VoxelRegion.World.ServiceAnchors.subscribe(state, pid))
+  end
+
+  defp call(:service_anchor_directory, _, state) do
+    {entries, state} = VoxelRegion.World.ServiceAnchors.directory(state)
+    {:reply, entries, state}
+  end
 
   defp call({:clear_airway, key, island, step, opts}, _, state),
     do: VoxelRegion.World.AirwayClearance.clear(state, key, island, step, opts)
@@ -3882,6 +3910,7 @@ defmodule VoxelRegion.World do
     state = %{
       state
       | subs: Map.delete(state.subs, pid),
+        service_anchor_subs: Map.delete(state.service_anchor_subs,pid),
         canonical_subs: Map.delete(state.canonical_subs, pid),
         canonical_feeds: Map.delete(state.canonical_feeds, pid),
         replica_subs: Map.delete(state.replica_subs, pid),

@@ -833,3 +833,90 @@ defmodule MmoContracts.Session.CreativeLicenseResult do
   ]
   defstruct @enforce_keys
 end
+
+defmodule MmoContracts.Session.ServiceEndpointEntry do
+  @moduledoc "Hello 68 统一服务入口条目（carrier_kind: 1物理锚点/2功能NPC；service_kind: 1市集/2冒险者公会）。"
+  @enforce_keys [
+    :endpoint_id,
+    :carrier_kind,
+    :service_kind,
+    :target_id,
+    :label,
+    :reach_m,
+    :carrier_entity_id,
+    :core_x,
+    :core_y,
+    :core_z
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.ServiceDirectoryQuery do
+  @moduledoc "Hello 68 查询当前 Scene 的统一服务入口目录（物理设施锚点 + 功能 NPC）。"
+  @enforce_keys [:identity, :request_id]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.ServiceDirectory do
+  @moduledoc "Hello 68 当前 Scene 存活服务入口目录快照。"
+  @enforce_keys [:identity, :request_id, :endpoints]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.OrderCommissionEntry do
+  @moduledoc "Hello 68 冒险者公会委托板单条委托快照。"
+  @enforce_keys [
+    :commission_key,
+    :title,
+    :region_name,
+    :issuer_name,
+    :description,
+    :min_rank,
+    :gross_bounty,
+    :service_fee_bps,
+    :reputation_reward,
+    :party_shared_rep,
+    :accepted,
+    :ready_to_turn_in,
+    :objectives_text
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.OrderBoardQuery do
+  @moduledoc "Hello 68 查询公共行会（冒险者公会）档案与委托板。"
+  @enforce_keys [:identity, :request_id, :target_id]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.OrderBoardView do
+  @moduledoc "Hello 68 公共行会成员档案与委托板权威投影。"
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :order_id,
+    :order_name,
+    :character_name,
+    :political_chain,
+    :registered,
+    :rank,
+    :reputation,
+    :suspended,
+    :in_enclave,
+    :enclave_name,
+    :commissions
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.OrderBoardAction do
+  @moduledoc "Hello 68 公共行会动作（action: 1注册/2晋升/3接取委托/4交付委托）。"
+  @enforce_keys [:identity, :request_id, :target_id, :action, :commission_key]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.OrderBoardResult do
+  @moduledoc "Hello 68 公共行会动作回执。"
+  @enforce_keys [:identity, :request_id, :ok, :reason, :rank, :reputation, :payout, :balance]
+  defstruct @enforce_keys
+end

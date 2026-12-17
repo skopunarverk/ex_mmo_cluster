@@ -225,7 +225,9 @@ defmodule WorldGenesis.LaunchTest do
     assert report.market_seed.orders == 76
     assert report.market_seed.contracts.created == 5
     assert report.world_features.applied == true
+    assert report.world_features.parcels == 1
     assert report.world_features.protection_regions == 2
+    assert report.world_features.service_anchors == 2
 
     assert %{ok: true, total_balance: 0, tx_imbalanced_count: 0, orphan_escrows: 0} =
              report.economy_audit
@@ -266,11 +268,20 @@ defmodule WorldGenesis.LaunchTest do
                npc_positions: [%{entity_id: clerk_cid, position: clerk_position}]
              )
 
-    assert {:error, :service_unavailable} =
+    # 创世包已在青岚广场安装物理委托公告亭（20.5, 514.5, 36.0）：执事离线时远端位置返回超距，广场物理板前直接放行
+    assert {:error, :service_out_of_range} =
              WorldServer.Orders.query_board(clerk_cid, adv_org.name,
                scene_id: 1,
                world_ref: world,
                position: clerk_position,
+               npc_positions: []
+             )
+
+    assert {:ok, %{order_name: "冒险者公会"}} =
+             WorldServer.Orders.query_board(clerk_cid, adv_org.name,
+               scene_id: 1,
+               world_ref: world,
+               position: {20.5, 513.0, 32.0},
                npc_positions: []
              )
 

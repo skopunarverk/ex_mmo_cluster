@@ -133,7 +133,7 @@ defmodule DataService.Economy do
   提交一笔零和复式记账事务。
 
   先在事务外完成纯契约校验（非空、合法账户、非零整数、零和），再在单 PG 事务内：
-  1. 以 `ON CONFLICT (idempotency_key) DO NOTHING` 占位，并发重放直接返回原事务；
+  1. 以 `ON CONFLICT (idempotency_key, board_org_id) DO NOTHING` 占位，并发重放直接返回原事务；
   2. 按 `(kind, owner_id)` 升序惰性建户，再按 `account_id ASC` 加 `FOR UPDATE` 行锁；
   3. 校验非投放账户余额非负、更新余额与 revision、插入不可变分录；
   4. 提交成功后记录结构化日志 `economy_ledger_commit`。
@@ -481,7 +481,7 @@ defmodule DataService.Economy do
         """
         INSERT INTO economy_transactions (idempotency_key, kind, meta, inserted_at)
         VALUES ($1, $2, $3, $4)
-        ON CONFLICT (idempotency_key) DO NOTHING
+        ON CONFLICT (idempotency_key, board_org_id) DO NOTHING
         RETURNING id
         """,
         [idempotency_key, kind, meta, now]
@@ -490,11 +490,16 @@ defmodule DataService.Economy do
     case inserted_tx do
       [] ->
         # 并发重放或历史重放：等待先到事务提交后读取原事务记录
+        board_org_id =
+          if kind == "order_commission_payout" and (meta[:scope] || meta["scope"]) == "board",
+            do: meta[:order_id] || meta["order_id"],
+            else: 0
+
         [[tx_id, existing_kind]] =
           Ecto.Adapters.SQL.query!(
             Repo,
-            "SELECT id, kind FROM economy_transactions WHERE idempotency_key = $1",
-            [idempotency_key]
+            "SELECT id, kind FROM economy_transactions WHERE idempotency_key = $1 AND board_org_id=$2",
+            [idempotency_key, board_org_id]
           ).rows
 
         {:ok,
@@ -541,6 +546,7 @@ defmodule DataService.Economy do
   end
 
   # 按 (kind, owner_id) 字典序插入，避免并发首次开户时唯一索引冲突成环。
+
   defp ensure_accounts_in_tx(sorted_pairs, now) do
     Enum.each(sorted_pairs, fn {kind, owner_id} ->
       Ecto.Adapters.SQL.query!(

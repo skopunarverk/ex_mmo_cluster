@@ -404,7 +404,13 @@
     }
   ],
   "world_features": {
-    "parcels": [],
+    "parcels": [
+      {
+        "key": "qinglan_plaza_service_facilities_v1",
+        "path": "parcels/qinglan_plaza_service_facilities.vxparcel",
+        "delta_m": [0, 0, 0]
+      }
+    ],
     "protection_regions": [
       {
         "holder": "reserved",
@@ -419,6 +425,27 @@
       }
     ],
     "beacons": [],
-    "service_anchors": []
+    "service_anchors": [
+      {
+        "key": "qinglan_plaza_guild_board_v1",
+        "id": "qinglan_guild_board",
+        "scene_id": 1,
+        "service_kind": "adventurer_guild",
+        "target_id": "冒险者公会",
+        "label": "冒险者委托板",
+        "core": [164, 4116, 288],
+        "reach_m": 6.0
+      },
+      {
+        "key": "qinglan_plaza_market_counter_v1",
+        "id": "qinglan_market_counter",
+        "scene_id": 1,
+        "service_kind": "market",
+        "target_id": "qinglan_market",
+        "label": "青岚市集",
+        "core": [132, 4112, 278],
+        "reach_m": 6.0
+      }
+    ]
   }
 }

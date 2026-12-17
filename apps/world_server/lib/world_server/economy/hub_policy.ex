@@ -28,7 +28,7 @@ defmodule WorldServer.Economy.HubPolicy do
         }
 
   @doc "完整 XYZ 距离与同 Scene 校验（权威位置来自 Movement.Scene）。"
-  @spec check_proximity(map(), keyword()) :: :ok | {:error, :wrong_hub_scene | :hub_out_of_range}
+  @spec check_proximity(map(), keyword()) :: :ok | {:error, :wrong_hub_scene | :hub_out_of_range | :service_unavailable | :position_unavailable}
   def check_proximity(hub, opts) when is_map(hub) and is_list(opts) do
     case Keyword.fetch(opts, :scene_id) do
       {:ok, sid} when sid != hub.scene_id ->
@@ -37,18 +37,35 @@ defmodule WorldServer.Economy.HubPolicy do
       _ ->
         case Keyword.get(opts, :position) do
           nil ->
-            :ok
+            if WorldServer.ServiceDirectory.offline?(opts), do: :ok, else: {:error, :position_unavailable}
 
           {px, py, pz} ->
-            {hx, hy, hz} = hub.position
-            dx = px - hx
-            dy = py - hy
-            dz = pz - hz
-            dist = :math.sqrt(dx * dx + dy * dy + dz * dz)
+            case WorldServer.ServiceDirectory.check_proximity(
+                   :market,
+                   hub.hub_id,
+                   hub.scene_id,
+                   {px, py, pz},
+                   opts
+                 ) do
+              :ok ->
+                :ok
 
-            if dist <= Map.get(hub, :radius_m, @default_radius_m),
-              do: :ok,
-              else: {:error, :hub_out_of_range}
+              {:error, :service_out_of_range} ->
+                {:error, :hub_out_of_range}
+
+              {:error, _} = error -> error
+
+              :no_carriers ->
+                {hx, hy, hz} = hub.position
+                dx = px - hx
+                dy = py - hy
+                dz = pz - hz
+                dist = :math.sqrt(dx * dx + dy * dy + dz * dz)
+
+                if dist <= Map.get(hub, :radius_m, @default_radius_m),
+                  do: :ok,
+                  else: {:error, :hub_out_of_range}
+            end
         end
     end
   end

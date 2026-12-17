@@ -80,6 +80,13 @@ defmodule MmoContracts.StateRegistry do
       note: "角色个人已保存咒语（character_spells）与 9 格战斗技能栏（character_skill_bars）PostgreSQL 真值"
     },
     %{
+      holder: DataService.OrderCommissions,
+      state_class: :durable_authoritative,
+      app: :data_service,
+      spec: "Hello 68 统一服务入口",
+      note: "角色行会委托接取、交付和结算回执 PostgreSQL 真值"
+    },
+    %{
       holder: DataService.Orders,
       state_class: :durable_authoritative,
       app: :data_service,

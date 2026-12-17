@@ -31,7 +31,10 @@ defmodule MmoContracts.Session.Codec do
   # Hello 66：控制流追加载具动作、回执和视野复制（38..42），旧帧布局不变。
   # Hello 67：玩法闭环线协议——控制流追加物品库存与制作（43..46）、权威探矿（47..48）、
   #           蓝图商业授权与法术抄本交易（49..50），既有帧 1..42 字节布局不变。
-  @protocol_version 67
+  # Hello 68：统一服务入口（物理设施与功能 NPC 双载体）与冒险者公会委托板——控制流追加
+  #           ServiceDirectoryQuery/ServiceDirectory（51..52）、OrderBoardQuery/View/Action/Result（53..56），
+  #           既有帧 1..50 字节布局不变。
+  @protocol_version 68
   @max_weather_frame_span_us 86_400_000_000
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
@@ -117,6 +120,35 @@ defmodule MmoContracts.Session.Codec do
                  [x: :i16, y: :i16, z: :i16, material: :u16, role: :u8]}
   @item_stack_entry {:struct, Session.ItemStackEntry,
                      [item_id: :u16, slots_text: :utf8, count: :u32, name: :utf8, power: :f64]}
+  @service_endpoint_entry {:struct, Session.ServiceEndpointEntry,
+                           [
+                             endpoint_id: :utf8,
+                             carrier_kind: :u8,
+                             service_kind: :u8,
+                             target_id: :utf8,
+                             label: :utf8,
+                             reach_m: :f64,
+                             carrier_entity_id: :u64,
+                             core_x: :i64,
+                             core_y: :i64,
+                             core_z: :i64
+                           ]}
+  @order_commission_entry {:struct, Session.OrderCommissionEntry,
+                           [
+                             commission_key: :utf8,
+                             title: :utf8,
+                             region_name: :utf8,
+                             issuer_name: :utf8,
+                             description: :utf8,
+                             min_rank: :u8,
+                             gross_bounty: :u64,
+                             service_fee_bps: :u16,
+                             reputation_reward: :i32,
+                             party_shared_rep: :u8,
+                             accepted: :u8,
+                             ready_to_turn_in: :u8,
+                             objectives_text: :utf8
+                           ]}
 
   @m1_messages %{
     1 =>
@@ -658,6 +690,55 @@ defmodule MmoContracts.Session.Codec do
          price: :u64,
          licensed: :u8,
          new_spell_id: :u64
+       ]},
+    # Hello 68：统一服务入口目录（51..52）与冒险者公会委托板（53..56）。
+    51 => {Session.ServiceDirectoryQuery, [identity: :identity, request_id: :u64]},
+    52 =>
+      {Session.ServiceDirectory,
+       [
+         identity: :identity,
+         request_id: :u64,
+         endpoints: {:array, :u16, @service_endpoint_entry}
+       ]},
+    53 =>
+      {Session.OrderBoardQuery, [identity: :identity, request_id: :u64, target_id: :utf8]},
+    54 =>
+      {Session.OrderBoardView,
+       [
+         identity: :identity,
+         request_id: :u64,
+         order_id: :u64,
+         order_name: :utf8,
+         character_name: :utf8,
+         political_chain: :utf8,
+         registered: :u8,
+         rank: :u8,
+         reputation: :i32,
+         suspended: :u8,
+         in_enclave: :u8,
+         enclave_name: :utf8,
+         commissions: {:array, :u16, @order_commission_entry}
+       ]},
+    55 =>
+      {Session.OrderBoardAction,
+       [
+         identity: :identity,
+         request_id: :u64,
+         target_id: :utf8,
+         action: :u8,
+         commission_key: :utf8
+       ]},
+    56 =>
+      {Session.OrderBoardResult,
+       [
+         identity: :identity,
+         request_id: :u64,
+         ok: :u8,
+         reason: :utf8,
+         rank: :u8,
+         reputation: :i32,
+         payout: :u64,
+         balance: :u64
        ]},
     61 =>
       {Session.ItemEquipAction,
@@ -1225,6 +1306,66 @@ defmodule MmoContracts.Session.Codec do
           do: r.reason == "ok",
           else: r.reason != "ok" and r.licensed == 0 and r.new_spell_id == 0
         )
+
+    :ok
+  end
+
+  defp accept_m1(%Session.ServiceDirectory{endpoints: endpoints}) do
+    true = length(endpoints) <= MmoContracts.Services.max_endpoints()
+
+    Enum.each(endpoints, fn %Session.ServiceEndpointEntry{} = e ->
+      true =
+        MmoContracts.Services.valid_endpoint_text?(e.endpoint_id, e.target_id, e.label) and
+          e.carrier_kind in 1..2 and
+          e.service_kind in 1..2 and
+          MmoContracts.Services.valid_reach?(e.reach_m) and
+          if(e.carrier_kind == 2, do: e.carrier_entity_id > 0, else: e.carrier_entity_id == 0)
+    end)
+
+    :ok
+  end
+
+  defp accept_m1(%Session.OrderBoardQuery{target_id: target_id}) do
+    true = byte_size(target_id) <= 64
+    :ok
+  end
+
+  defp accept_m1(%Session.OrderBoardView{} = v) do
+    true =
+      MmoContracts.Services.valid_board_text?(v) and
+        v.registered in 0..1 and
+        v.rank in 0..6 and
+        v.suspended in 0..1 and
+        v.in_enclave in 0..1 and
+        length(v.commissions) <= MmoContracts.Services.max_commissions()
+
+    Enum.each(v.commissions, fn %Session.OrderCommissionEntry{} = c ->
+      true =
+        MmoContracts.Services.valid_commission?(c) and
+          c.party_shared_rep in 0..1 and
+          c.accepted in 0..1 and
+          c.ready_to_turn_in in 0..1
+    end)
+
+    :ok
+  end
+
+  defp accept_m1(%Session.OrderBoardAction{} = a) do
+    true =
+      byte_size(a.target_id) <= 64 and
+        a.action in 1..4 and
+        byte_size(a.commission_key) <= 64 and
+        if(a.action in 3..4, do: byte_size(a.commission_key) > 0, else: true)
+
+    :ok
+  end
+
+  defp accept_m1(%Session.OrderBoardResult{} = r) do
+    true =
+      r.ok in 0..1 and
+        byte_size(r.reason) in 1..128 and
+        r.rank in 0..6 and
+        if(r.ok == 1, do: r.reason == "ok", else: r.reason != "ok")
 
     :ok
   end

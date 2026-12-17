@@ -51,6 +51,20 @@ defmodule WorldServer.Session do
     ArgumentError -> nil
   end
 
+  @doc "从同一代 Session 在线表筛选队员。登记服务不可用时不将未知状态当成离线。"
+  @spec online_cids([pos_integer()]) :: {:ok, MapSet.t()} | {:error, :session_unavailable}
+  def online_cids(cids) when is_list(cids) do
+    with pid when is_pid(pid) <- Process.whereis(__MODULE__),
+         table when table != :undefined <- :ets.whereis(@online_table),
+         ^pid <- :ets.info(table, :owner) do
+      {:ok, MapSet.new(Enum.filter(cids, &:ets.member(table, &1)))}
+    else
+      _ -> {:error, :session_unavailable}
+    end
+  rescue
+    ArgumentError -> {:error, :session_unavailable}
+  end
+
   @doc "无锁只读查询当前在线真人玩家数量（直读 ETS，排除 NPC）；表不存在返回 0。"
   @spec online_human_count(atom() | :ets.tid()) :: non_neg_integer()
   def online_human_count(table \\ @online_table) do

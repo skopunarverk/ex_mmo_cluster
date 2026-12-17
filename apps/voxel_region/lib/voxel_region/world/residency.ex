@@ -17,7 +17,7 @@ defmodule VoxelRegion.World.Residency do
   """
   require Logger
   alias VoxelRegion.CollisionSource
-  alias VoxelRegion.World.{Beacons, Casting, Clock, Liquids, PageLoad, Pages, Projectiles, SimulationWindows, Thermal}
+  alias VoxelRegion.World.{Beacons, ServiceAnchors, Casting, Clock, Liquids, PageLoad, Pages, Projectiles, SimulationWindows, Thermal}
 
   # 需长于单个操作内两段读之间的最长空档（信标读条 6.86 s 加提交到目的地窗口登记）。
   @idle_retain_s 30
@@ -141,6 +141,7 @@ defmodule VoxelRegion.World.Residency do
       sources = [observation: observations, preparing: preparing, ready: ready,
         thermal: thermal, liquid: liquid, projectiles: projectiles, casting: casting,
         mechanisms: VoxelRegion.World.Mechanisms.dependencies(state),
+        service_anchors: ServiceAnchors.residency_dependencies(state),
         beacons: Beacons.residency_dependencies(state)]
 
       Enum.reduce_while(sources, {:ok, MapSet.new(), %{}}, fn

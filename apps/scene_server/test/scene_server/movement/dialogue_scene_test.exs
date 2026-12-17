@@ -136,6 +136,20 @@ defmodule SceneServer.Movement.DialogueSceneTest do
 
   @tag :transfer
   test "真实移动触发移交后，缓存权威观察明确拒绝新发言", ctx do
+    {who, _player} = request_transfer(ctx, "player")
+    assert {:error, :not_ready} = Scene.say(ctx.scene, who, request(who))
+    assert Scene.observe(ctx.scene).dialogue.accepted == 0
+  end
+
+  @tag :transfer
+  test "NPC 就绪前、请求移交及封存后均不在旧场景服务目录", ctx do
+    {who, player} = request_transfer(ctx, "npc")
+    assert [] = Scene.npc_positions(ctx.scene)
+    assert {:ok, _} = Player.seal(player, who)
+    assert [] = Scene.npc_positions(ctx.scene)
+  end
+
+  defp request_transfer(ctx, kind) do
     config = %{
       ctx.config
       | "travel_min_m" => [3.0, -30.0, -30.0],
@@ -164,7 +178,8 @@ defmodule SceneServer.Movement.DialogueSceneTest do
     {:ok, endpoint} = Scene.neighbour_endpoint(other)
     :ok = Scene.connect_neighbour(ctx.scene, endpoint.pid, 0, endpoint)
     who = identity(1)
-    {player, start} = join(ctx, who, 10, "移动玩家", "player")
+    {player, start} = join(ctx, who, 10, "移动角色", kind)
+    assert [] = Scene.npc_positions(ctx.scene)
     ready(ctx, who, player, start)
     info = Player.observe(player)
     for _ <- (Scene.observe(ctx.scene).tick + 1)..(info.origin_tick - 1), do: tick(ctx)
@@ -187,7 +202,14 @@ defmodule SceneServer.Movement.DialogueSceneTest do
           })
 
     Player.observe(player)
-    for _ <- 1..60, do: tick(ctx)
+    # Player 每三个公共 tick 发布观察，首个 active 观察可能晚于 origin。
+    first_publish = div(info.origin_tick + 2, 3) * 3
+    for _ <- info.origin_tick..first_publish, do: tick(ctx)
+
+    if kind == "npc",
+      do: await(fn -> match?([%{entity_id: 10}], Scene.npc_positions(ctx.scene)) end)
+
+    for _ <- (first_publish + 1)..(info.origin_tick + 59), do: tick(ctx)
     assert_receive {:mmo_transfer_request, ^who, ^player, 2}, 2000
 
     await(fn ->
@@ -197,8 +219,7 @@ defmodule SceneServer.Movement.DialogueSceneTest do
       )
     end)
 
-    assert {:error, :not_ready} = Scene.say(ctx.scene, who, request(who))
-    assert Scene.observe(ctx.scene).dialogue.accepted == 0
+    {who, player}
   end
 
   test "两个玩家并发叫同一NPC，全部听众得到相同序号与归属", ctx do

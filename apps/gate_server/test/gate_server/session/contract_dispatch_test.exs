@@ -11,10 +11,15 @@ defmodule GateServer.Session.ContractDispatchTest do
   alias GateServer.Session.{Dispatch, Sink}
   alias MmoContracts.Session
 
+  defmodule Position do
+    def player_position(:test_scene, _identity), do: {:ok, {1.0, 2.0, 3.0}}
+  end
+
   defmodule FakeContracts do
     def query("qinglan_market", 202, _opts), do: {:error, :hub_hostile_access_denied}
 
-    def query("qinglan_market", 101, _opts) do
+    def query("qinglan_market", 101, opts) do
+      send(self(), {:contract_context, opts})
       {:ok,
        %{
          hub_id: "qinglan_market",
@@ -63,6 +68,8 @@ defmodule GateServer.Session.ContractDispatchTest do
       identity: identity,
       sink: Sink.quic(self(), identity),
       contracts_mod: FakeContracts,
+      scene: Position,
+      scene_ref: :test_scene,
       world_mod: FakeWorld,
       world_ref: :fake_world,
       economy_wallet_reader: fn _cid -> %{balance: 4_800, revision: 7} end
@@ -82,6 +89,9 @@ defmodule GateServer.Session.ContractDispatchTest do
 
     assert {:ok, _} = Dispatch.handle({:contract_query, req}, state)
 
+    assert_receive {:contract_context, opts}
+    assert opts[:world_ref] == :fake_world and opts[:scene_ref] == :test_scene
+    assert opts[:position] == {1.0, 2.0, 3.0}
     assert_receive {:mmo_reliable, ^identity, 1,
                     %Session.ContractView{
                       request_id: 11,

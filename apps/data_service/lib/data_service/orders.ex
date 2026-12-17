@@ -179,11 +179,29 @@ defmodule DataService.Orders do
           map()
         ) :: {:ok, map()} | {:error, term()}
   def record_reputation(idempotency_key, cid, order_org_id, delta, reason, meta \\ %{}) do
-    with %Org{kind: "order"} <- Repo.get(Org, order_org_id) || {:error, :order_not_found},
-         {:ok, rep} <- Reputation.adjust(idempotency_key, cid, order_org_id, delta, reason, meta) do
-      status = sync_status_for_score(cid, order_org_id, rep.score)
-      {:ok, Map.put(rep, :status, status)}
-    end
+    Repo.transaction(fn ->
+      case Repo.get(Org, order_org_id) do
+        %Org{kind: "order"} -> :ok
+        nil -> Repo.rollback(:order_not_found)
+        _ -> Repo.rollback(:org_kind_conflict)
+      end
+
+      # 和委托结算保持相同锁序，避免吊销与发奖并发覆盖。
+      Repo.one(
+        from(m in OrderMembership,
+          where: m.character_id == ^cid and m.order_org_id == ^order_org_id,
+          lock: "FOR UPDATE"
+        )
+      )
+
+      record_reputation_in_tx(idempotency_key, cid, order_org_id, delta, reason, meta)
+    end)
+  end
+
+  @doc "在已锁定成员的交付事务内同步声望流水与徽章状态。"
+  def record_reputation_in_tx(key, cid, order_id, delta, reason, meta) do
+    rep = Reputation.adjust_in_tx(key, cid, order_id, delta, reason, meta)
+    Map.put(rep, :status, sync_status_for_score(cid, order_id, rep.score))
   end
 
   defp sync_status_for_score(cid, order_org_id, score) do

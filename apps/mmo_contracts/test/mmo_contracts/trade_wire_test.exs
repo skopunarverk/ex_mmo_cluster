@@ -103,20 +103,20 @@ defmodule MmoContracts.TradeWireTest do
     512::64
   >>
 
-  test "Hello 67 协商面对面交易与市场能力并拒绝旧版 Hello 57 / 56 / 55 / 54 / 53 / 49 / 48 / 46" do
-    assert Session.Codec.protocol_version() == 67
+  test "Hello 68 协商面对面交易与市场能力并拒绝旧版 Hello 57 / 56 / 55 / 54 / 53 / 49 / 48 / 46" do
+    assert Session.Codec.protocol_version() == 68
 
     {:ok, packet} =
       Session.Codec.encode(%Session.Hello{
-        protocol_version: 67,
+        protocol_version: 68,
         kernel_id: <<1::256>>,
         profile_id: <<2::256>>
       })
 
-    <<prefix::binary-size(9), 67::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 68::16, tail::binary>> = IO.iodata_to_binary(packet)
 
-    assert {:ok, %Session.Hello{protocol_version: 67}} =
-             Session.Codec.decode(prefix <> <<67::16>> <> tail)
+    assert {:ok, %Session.Hello{protocol_version: 68}} =
+             Session.Codec.decode(prefix <> <<68::16>> <> tail)
 
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<57::16>> <> tail)
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<56::16>> <> tail)
@@ -189,11 +189,11 @@ defmodule MmoContracts.TradeWireTest do
   test "非法枚举、乱序/重复资产、超量槽位、截断与尾字节显式拒绝" do
     # 非法 action (0 或 7)
     bad_action_0 =
-      <<255, 1::16, 1, 20, 67::32, 1::64, 2::64, 3::64, 1::64, 1::64, 0::8, 0::64, 0::64, 0::64,
+      <<255, 1::16, 1, 20, 68::32, 1::64, 2::64, 3::64, 1::64, 1::64, 0::8, 0::64, 0::64, 0::64,
         0::16>>
 
     bad_action_7 =
-      <<255, 1::16, 1, 20, 67::32, 1::64, 2::64, 3::64, 1::64, 1::64, 7::8, 0::64, 0::64, 0::64,
+      <<255, 1::16, 1, 20, 68::32, 1::64, 2::64, 3::64, 1::64, 1::64, 7::8, 0::64, 0::64, 0::64,
         0::16>>
 
     # 资产重复/乱序（id=24 在 id=16 之前）

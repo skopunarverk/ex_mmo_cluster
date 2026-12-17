@@ -2105,6 +2105,8 @@ defmodule NpcServer.Body do
     case WorldServer.Party.party_of(party_server, cid) do
       {:ok, party} -> party
       :none -> nil
+      # 队伍服务自身已记录失败；入场只缺名册展示，不能因此中断 NPC 会话。
+      {:error, :party_unavailable} -> nil
     end
   end
 

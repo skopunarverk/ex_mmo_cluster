@@ -6,6 +6,8 @@ defmodule GateServer.Session.QuicConnection do
   alias GateServer.Session.Auth
 
   # 连接状态字段显式冻结为结构体，防止拼写错误在运行时静默写入隐式键。
+  @directory_initial_delay_ms 250
+  @directory_max_delay_ms 5000
   defstruct conn: nil,
             listener: nil,
             hello: nil,
@@ -30,6 +32,10 @@ defmodule GateServer.Session.QuicConnection do
             edit_worker_us: 0,
             bounds: nil,
             voxim_overlay: false,
+            visible_npcs: MapSet.new(),
+            anchor_source: nil,
+            directory_retry: nil,
+            directory_delay_ms: @directory_initial_delay_ms,
             scene: SceneServer.Movement.Scene,
             auth: Auth,
             auth_monitor: nil,
@@ -215,6 +221,39 @@ defmodule GateServer.Session.QuicConnection do
       when is_reference(ref),
       do: {:stop, :normal, close(state, :auth_rejected, "auth_session_down")}
 
+  # World 监控连接释放订阅，连接监控 World 保证重启后重新订阅。
+  def handle_info({:service_anchor_source, pid}, state) when is_pid(pid) do
+    if state.anchor_source, do: Process.demonitor(elem(state.anchor_source, 1), [:flush])
+    {:noreply, %{state | anchor_source: {pid, Process.monitor(pid)}}}
+  end
+
+  def handle_info({:DOWN, ref, :process, pid, reason}, %{anchor_source: {pid, ref}} = state) do
+    Logger.warning("service_anchor_source_down reason=#{inspect(reason)}")
+    {:noreply, schedule_directory_retry(%{state | anchor_source: nil}, 0)}
+  end
+
+  def handle_info(
+        {:service_anchors_changed, pid},
+        %{anchor_source: {pid, _}, closing: false} = state
+      ),
+      do: {:noreply, refresh_directory(state)}
+
+  def handle_info({:service_anchors_changed, _}, state), do: {:noreply, state}
+
+  def handle_info({:service_directory_failed, id, request_id}, %{identity: id} = state),
+    do: {:noreply, schedule_directory_retry(state, request_id)}
+
+  def handle_info({:service_directory_failed, _, _}, state), do: {:noreply, state}
+
+  def handle_info(
+        {:timeout, ref, {:service_directory_retry, id, request_id}},
+        %{directory_retry: ref, identity: id, closing: false} = state
+      ) do
+    {:noreply, refresh_directory(%{state | directory_retry: nil}, request_id)}
+  end
+
+  def handle_info({:timeout, _, {:service_directory_retry, _, _}}, state), do: {:noreply, state}
+
   def handle_info({:quic, :new_stream, _stream, _props}, %{closing: true} = state),
     do: {:noreply, state}
 
@@ -360,7 +399,8 @@ defmodule GateServer.Session.QuicConnection do
         %{identity: identity, closing: false} = state
       )
       when identity != nil do
-    {:noreply, send_message(state, purpose, message)}
+    sent = send_message(state, purpose, message)
+    {:noreply, observe_service_event(sent,message)}
   end
 
   # 编辑回执属于接纳它的连接；正常 Scene 移交不改变此引用，重连则创建新引用。
@@ -572,6 +612,7 @@ defmodule GateServer.Session.QuicConnection do
           to_string(state.end_reason || inspect(reason))
         )
 
+    if state.directory_retry, do: Process.cancel_timer(state.directory_retry)
     if state.edit_worker, do: Process.exit(state.edit_worker, :kill)
 
     if state.pending_transfer do
@@ -724,6 +765,7 @@ defmodule GateServer.Session.QuicConnection do
           {:voxel_beacon_directory_request,
            %{request_id: 0, logical_scene_id: state.identity.scene_id}}
         )
+        |> refresh_directory()
 
       {:ok, {kind, request} = message}
       when kind in [:voxel_production_intent, :voxel_attachment_intent] and state.voxim_overlay ->
@@ -781,6 +823,56 @@ defmodule GateServer.Session.QuicConnection do
   defp edit_scene?(state, scene_id) do
     scene_id == state.identity.scene_id or scene_id == state.previous_scene_id or
       (state.pending_transfer != nil and scene_id == state.pending_transfer.identity.scene_id)
+  end
+
+  # Leave 不携带 kind。可见世代随观察者移交，保留到对应的 Leave 到达。
+  defp observe_service_event(%{closing: true} = state, _), do: state
+
+  defp observe_service_event(state, %Session.ServiceDirectory{}), do: reset_directory_retry(state)
+
+  defp observe_service_event(state, %Session.EntityEnter{kind: 1} = event) do
+    next = %{state | visible_npcs: MapSet.put(state.visible_npcs, visibility_key(event))}
+    if next.voxim_overlay, do: refresh_directory(next), else: next
+  end
+
+  defp observe_service_event(state, %Session.EntityLeave{} = event) do
+    key = visibility_key(event)
+
+    if MapSet.member?(state.visible_npcs, key) do
+      next = %{state | visible_npcs: MapSet.delete(state.visible_npcs, key)}
+      if next.voxim_overlay, do: refresh_directory(next), else: next
+    else
+      state
+    end
+  end
+
+  defp observe_service_event(state, _), do: state
+
+  defp visibility_key(event), do: {event.entity_id, event.entity_epoch, event.interest_generation}
+
+  # 每条连接至多一个定时器；同一编辑 worker 串行查询，延迟封顶，不新建网络连接。
+  defp schedule_directory_retry(%{closing: false, directory_retry: nil} = state, request_id) do
+    delay = state.directory_delay_ms
+
+    timer =
+      :erlang.start_timer(delay, self(), {:service_directory_retry, state.identity, request_id})
+
+    %{state | directory_retry: timer, directory_delay_ms: min(delay * 2, @directory_max_delay_ms)}
+  end
+
+  defp schedule_directory_retry(state, _), do: state
+
+  defp reset_directory_retry(state) do
+    if state.directory_retry, do: Process.cancel_timer(state.directory_retry)
+    %{state | directory_retry: nil, directory_delay_ms: @directory_initial_delay_ms}
+  end
+
+  defp refresh_directory(state, request_id \\ 0) do
+    enqueue_edit(
+      state,
+      {:service_directory_query,
+       %Session.ServiceDirectoryQuery{identity: state.identity, request_id: request_id}}
+    )
   end
 
   defp enqueue_edit(%{edit_worker: nil} = state, message) do
@@ -933,6 +1025,8 @@ defmodule GateServer.Session.QuicConnection do
               snapshot_keys: %{},
               snapshot_order: 0
           }
+          |> reset_directory_retry()
+          |> refresh_directory()
 
         {:error, reason} ->
           Logger.warning(
@@ -1121,6 +1215,59 @@ defmodule GateServer.Session.QuicConnection do
     end
   end
 
+  # Hello 68：统一服务入口目录（51..52）与冒险者公会委托板（53..56）共用串行动作 worker。
+  defp control(%{identity: identity} = state, %Session.ServiceDirectoryQuery{} = request)
+       when identity != nil do
+    cond do
+      request.identity != identity ->
+        %{state | stale_identity: state.stale_identity + 1}
+
+      state.pending_transfer != nil ->
+        state
+
+      true ->
+        enqueue_edit(state, {:service_directory_query, request})
+    end
+  end
+
+  defp control(%{identity: identity} = state, %Session.OrderBoardQuery{} = request)
+       when identity != nil do
+    cond do
+      request.identity != identity ->
+        %{state | stale_identity: state.stale_identity + 1}
+
+      state.pending_transfer != nil ->
+        state
+
+      true ->
+        enqueue_edit(state, {:order_board_query, request})
+    end
+  end
+
+  defp control(%{identity: identity} = state, %Session.OrderBoardAction{} = request)
+       when identity != nil do
+    reason =
+      cond do
+        request.identity != identity -> "invalid_session"
+        state.pending_transfer != nil -> "transfer_in_progress"
+        true -> nil
+      end
+
+    if reason do
+      send_message(state, 1, %Session.OrderBoardResult{
+        identity: identity,
+        request_id: request.request_id,
+        ok: 0,
+        reason: reason,
+        rank: 0,
+        reputation: 0,
+        payout: 0,
+        balance: 0
+      })
+    else
+      enqueue_edit(state, {:order_board_action, request})
+    end
+  end
 
   defp control(%{identity: identity} = state, %Session.TradeAction{} = request)
        when identity != nil do
