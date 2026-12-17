@@ -15,6 +15,7 @@ defmodule SceneServer.Movement.ToolActionTest do
     use GenServer
     def start_link(state), do: GenServer.start_link(__MODULE__, state)
     def init(state), do: {:ok, state}
+
     # 只测试：真实 Player 接纳非零冲量后，夹具回传排队内容；不模拟后续移动拍。
     def handle_call({:receive_effect, %{impact: %{impulse_ns: n}}} = message, from, state)
         when n > 0 do
@@ -33,8 +34,7 @@ defmodule SceneServer.Movement.ToolActionTest do
     def init(players), do: {:ok, players}
     def handle_call({:players, players}, _, _), do: {:reply, :ok, players}
 
-    def handle_call(:combat_targets, from, players),
-      do: handle_call(:tool_candidates, from, players)
+    def handle_call(:combat_targets, from, players), do: handle_call(:tool_candidates, from, players)
 
     def handle_call(:tool_candidates, _, :closed),
       do: {:reply, {:error, :combat_not_permitted}, :closed}
@@ -58,6 +58,7 @@ defmodule SceneServer.Movement.ToolActionTest do
       state: %{position: {2.0, 0.0, 0.0}, velocity: {0.0, 0.0, 0.0}, yaw: 0},
       # 真实 Player 状态恒有该字段；工具上下文把它作为确认位置的 tick 交给观察日志。
       simulation_tick: 0,
+      stream: nil,
       gate: self(),
       sink: Sink,
       config: %{
@@ -65,6 +66,9 @@ defmodule SceneServer.Movement.ToolActionTest do
         combat_scope: {{-5.0, -5.0, -5.0}, {5.0, 5.0, 5.0}}
       },
       body: Body.new(),
+      active_buffs: %{},
+      consumable_cooldowns: %{},
+      equipment_mods: MmoContracts.Equipment.mods(MmoContracts.Equipment.empty_sheet()),
       body_store: {MmoTest.BodyStore, store: body_store},
       body_owned: true,
       body_fence: nil,
@@ -268,8 +272,13 @@ defmodule SceneServer.Movement.ToolActionTest do
 
   # 只测试：真实 World 与 Player 回调，Scene 成员由 Members 夹具给出。手算：攻击者站 {0,0,0}、眼点 (0,0.6,0)、yaw 0（前向 +X）；
   # offset 2、radius 1 → 判定球心 (2,0.6,0)。A(20) 站 {2,0,0} 距中心 0；B(21) 站 {2,0,0.8} 距中心 0.8 ≤ 1+0.3。
-  defp area_world(c) do
-    root = Path.join(System.tmp_dir!(), "area_action_#{System.pid()}_#{System.unique_integer([:positive])}")
+  defp area_world(c, armed \\ false) do
+    root =
+      Path.join(
+        System.tmp_dir!(),
+        "area_action_#{System.pid()}_#{System.unique_integer([:positive])}"
+      )
+
     File.mkdir_p!(root)
     on_exit(fn -> File.rm_rf!(root) end)
     catalog = Path.join(root, "properties.json")
@@ -278,6 +287,7 @@ defmodule SceneServer.Movement.ToolActionTest do
       for id <- 0..23,
           do: %{
             material_id: id,
+            density_kg_m3: 750,
             max_hp_per_macro: 100.0,
             defense: 2.0,
             tags: [],
@@ -321,9 +331,15 @@ defmodule SceneServer.Movement.ToolActionTest do
         schema_version: 1,
         tags: [%{id: "damage"}, %{id: "material.metal"}],
         materials: materials ++ [copper],
-        items: [sword],
+        items: if(armed, do: [sword], else: []),
         holdables: [%{id: "sword", combat_tool_id: 22, skill_tool_ids: [23, 24, 25, 26]}],
-        tools: [single, area, skill, ray, %{area | tool_id: 24, id: "precise", target_mode: "precise"}],
+        tools: [
+          single,
+          area,
+          skill,
+          ray,
+          %{area | tool_id: 24, id: "precise", target_mode: "precise"}
+        ],
         definitions: []
       })
     )
@@ -392,7 +408,7 @@ defmodule SceneServer.Movement.ToolActionTest do
 
   test "铜刃长剑只放大匹配工具的真实近战伤害", c do
     alias VoxelRegion.World
-    w = area_world(c)
+    w = area_world(c, true)
     attacker = owner(w, 10, {0.0, 0.0, 0.0})
     a = owner(w, 20, {2.0, 0.0, 0.0})
     assert :ok = GenServer.call(w.scene, {:players, [attacker, a]})
@@ -412,7 +428,10 @@ defmodule SceneServer.Movement.ToolActionTest do
     actor = Map.put(actor, :refresh, fn _, _ -> {:ok, actor} end)
     assert {:ok, _} = World.craft_item(w.world, actor, %{item_id: 4, slots: [{"blade", 24}]})
     # 45 × (8960 / 2650)^0.25 四舍五入为 61.02。
-    assert {:ok, %{power: 61.02}} = World.equip_item(w.world, 10, 4, [{"blade", 24}])
+    assert {:error, :weapon_required} = swing(w, attacker, c, 69, 500_000, %{tool_id: 22})
+
+    assert {:ok, %{attack_power: 61.02}} =
+             World.equip_item(w.world, 10, :main_hand, 4, [{"blade", 24}])
 
     assert {:area, _, [%{target_id: 20, body: %{life: hp}}]} =
              swing(w, attacker, c, 70, 1_000_000, %{tool_id: 22})
@@ -432,9 +451,13 @@ defmodule SceneServer.Movement.ToolActionTest do
              })
 
     assert {:area, _, [skill]} = swing(w, attacker, c, 72, 3_000_000, %{tool_id: 25})
+
     assert {:body, ray} =
              swing(w, attacker, c, 73, 4_000_000, %{
-               granularity: 5, tool_id: 26, owner: {21, 0}, incarnation: 99
+               granularity: 5,
+               tool_id: 26,
+               owner: {21, 0},
+               incarnation: 99
              })
 
     for hit <- [skill, ray] do

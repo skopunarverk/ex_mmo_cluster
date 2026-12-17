@@ -4,9 +4,10 @@ defmodule VoxelRegion.OverlayLogEquipmentTest do
   alias VoxelRegion.OverlayLog
 
   test "公共元数据不掩盖装备增量与卸下墓碑" do
-    for value <- [{1, [{"head", 11}]}, nil] do
+    for value <- [%{main_hand: {1, [{"head", 11}]}}, %{}] do
       txn = %{seq: 7, entries: [], coarse: [], material_units_per_micro: 4096,
-              attachment_serial: 0, equipped_items: %{10 => value}}
+              attachment_serial: 0, equipped_loadouts: %{10 => value},
+              mechanisms_delta: %{{1, 0} => nil}, mechanism_ledger: %{gap_mj: 0}}
       assert [^txn] = txn |> OverlayLog.rows() |> OverlayLog.transactions()
     end
   end

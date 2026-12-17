@@ -363,7 +363,7 @@ defmodule VoxelRegion.PageStoreMatrixTest do
       ~s|decoded = Enum.map(d.segments, &VoxelRegion.World.Pages.unit_value/1); | <>
       ~s|roundtrip = Enum.map(decoded, fn {unit, value} -> VoxelRegion.World.Pages.unit_value(VoxelRegion.World.Pages.row(unit, value)) end); | <>
       ~s|g = VoxelRegion.World.Pages.decode(d.globals); | <>
-      ~s|IO.write(inspect(decoded == roundtrip and g.page_format == 4))|
+      ~s|IO.write(inspect(decoded == roundtrip and g.page_format == 5))|
     assert {"true", 0} = System.cmd("elixir", paths ++ ["-e", code], stderr_to_stdout: true)
   end
 

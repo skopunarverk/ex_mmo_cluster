@@ -177,36 +177,28 @@ defmodule VoxelRegion.World.Economy do
       end)
 
     # 同一堆叠可能在本笔交易中先转出又转入，只按最后一次余额变化清槽。
-    unequipped =
-      for {{cid, stack}, 0} <- items_delta,
-          Map.get(state.equipped_items, cid) == stack,
-          into: %{},
-          do: {cid, nil}
-
     seq = before.seq + 1
     receipt_delta = %{settlement_id => {:committed, seq}}
 
     next = %{
       state
       | seq: seq,
-        equipped_items: Items.merge_equipped_items(state.equipped_items, unequipped),
         trade_receipts: Map.put(state.trade_receipts, settlement_id, {:committed, seq}),
         phase_inventory: Map.merge(state.phase_inventory, phase_delta)
     }
 
+    {next, revoked} = Items.invalidate(next, items_delta)
     txn =
       %{
         seq: seq,
         entries: [],
         coarse: [],
+        equipped_loadouts: revoked,
         material_balances: balances_delta,
         trade_receipts: receipt_delta
       }
       |> then(fn t ->
         if map_size(items_delta) > 0, do: Map.put(t, :item_balances, items_delta), else: t
-      end)
-      |> then(fn t ->
-        if map_size(unequipped) > 0, do: Map.put(t, :equipped_items, unequipped), else: t
       end)
       |> then(fn t ->
         if map_size(phase_delta) > 0, do: Map.put(t, :phase_inventory, phase_delta), else: t
@@ -217,6 +209,8 @@ defmodule VoxelRegion.World.Economy do
         next = Log.remember_entry(next, txn)
         Observation.fanout(next, txn)
         Observation.fanout_canonical(next, txn, [], [], before)
+
+        Items.notify(next, MapSet.new(items_delta, fn {{cid, _}, _} -> cid end))
 
         Logger.info(
           "voxel_trade_settled seq=#{seq} settlement_id=#{settlement_id} transfers=#{length(transfers)} meta=#{inspect(audit_meta)}"

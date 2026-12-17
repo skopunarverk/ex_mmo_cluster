@@ -15,7 +15,7 @@ defmodule VoxelRegion.InventoryCatalogTest do
   test "backpack catalog loads and its density axis can be added and tuned online" do
     old = Damage.load(Path.join(@fixtures, @food <> ".json"))
     new = Damage.load(Path.join(@fixtures, @backpack <> ".json"))
-    assert Base.encode16(new.digest, case: :lower) == @backpack
+    assert Base.encode16(new.source_digest, case: :lower) == @backpack
     # 手算（设计稿真实密度表）：石 2650 kg/m³；蒲公英一株 40 g 占 1/8 m³ → 0.32 kg/m³。
     assert new.materials[@stone]["density_kg_m3"] == 2650
     assert new.materials[@dandelion]["density_kg_m3"] == 0.32

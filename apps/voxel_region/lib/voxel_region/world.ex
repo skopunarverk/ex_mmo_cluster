@@ -509,13 +509,6 @@ defmodule VoxelRegion.World do
   def protected_cells(server, cid, cells),
     do: VoxelRegion.World.PageLoad.call(server, {:protected_cells, cid, cells})
 
-  @doc "在同一份保护区状态上读取攻击与受击两格是否触发中立飞地停火。"
-  def enclave_truce?(server, source, target),
-    do: VoxelRegion.World.PageLoad.call(server, {:enclave_truce, source, target})
-
-  @doc "读取指定宏格的权威保护区持有者，野外返回 nil。"
-  def protection_holder(server, cell), do: VoxelRegion.World.PageLoad.call(server, {:protection_holder, cell})
-
   @doc "全局系统功能：服务端授权供给材料，同角色/来源只记账一次；不经 Gate 暴露。"
   def material_supply(server, cid, supply_id, quantities),
     do:
@@ -542,25 +535,41 @@ defmodule VoxelRegion.World do
   def property_catalog_bytes(server \\ @name),
     do: VoxelRegion.World.PageLoad.call(server, :property_catalog_bytes)
 
+  @doc "只读解析成品消耗规格，供角色持有方预检。"
+  def inspect_consumable(server, item_id, slots),
+    do: VoxelRegion.World.PageLoad.call(server, {:inspect_consumable, item_id, slots})
+
+  @doc "原子消费一件物品并生成身体收据；提供预检规格时拒绝已换版的设计。"
+  def consume_item(server, cid, item_id, slots, expected \\ nil),
+    do: VoxelRegion.World.PageLoad.call(server, {:consume_item, cid, item_id, slots, expected})
+
+  @doc "读取权威装备面板；在线 Gate 可随查询订阅库存失效。"
+  def equipment_state(server, cid, gate \\ nil),
+    do: VoxelRegion.World.PageLoad.call(server, {:equipment_state, cid, gate})
+
+  @doc "装备已持有的规范堆叠，不扣库。"
+  def equip_item(server, cid, slot, item_id, slots),
+    do: VoxelRegion.World.PageLoad.call(server, {:equipment_change, cid, {:equip, slot, item_id, slots}})
+
+  @doc "卸下指定槽位。"
+  def unequip_item(server, cid, slot),
+    do: VoxelRegion.World.PageLoad.call(server, {:equipment_change, cid, {:unequip, slot}})
+
+  @doc "清空角色装备。"
+  def unequip_all(server, cid),
+    do: VoxelRegion.World.PageLoad.call(server, {:equipment_change, cid, :clear})
+
+  @doc "读取指定宏格的权威保护区持有者，野外返回 nil。"
+  def protection_holder(server, cell),
+    do: VoxelRegion.World.PageLoad.call(server, {:protection_holder, cell})
+
+  @doc "查询攻守双方所在格是否受秩序飞地停战保护。"
+  def enclave_truce?(server, from, to),
+    do: VoxelRegion.World.PageLoad.call(server, {:enclave_truce?, from, to})
+
   @doc "全局系统功能（玩法闭环 P2）：查询角色当前持有的全部物品堆叠（含派生名与物性统计）。"
   def item_balances(server \\ @name, cid),
     do: VoxelRegion.World.PageLoad.call(server, {:item_balances, cid})
-
-  @doc "同一世界序号下读取库存与装备，供查询及交易后双帧刷新。"
-  def item_snapshot(server, cid),
-    do: VoxelRegion.World.PageLoad.call(server, {:item_snapshot, cid})
-
-  @doc "装备已持有的物件堆叠，不扣库存。"
-  def equip_item(server, cid, item_id, slots),
-    do: VoxelRegion.World.PageLoad.call(server, {:equip_item, cid, item_id, slots})
-
-  @doc "卸下当前物件，空槽幂等。"
-  def unequip_item(server, cid),
-    do: VoxelRegion.World.PageLoad.call(server, {:unequip_item, cid})
-
-  @doc "读取当前生效装备，失去最后一件后返回 nil。"
-  def equipped_item(server, cid),
-    do: VoxelRegion.World.PageLoad.call(server, {:equipped_item, cid})
 
   @doc "全局系统功能（玩法闭环 P2）：制作物品（校验槽选材、热锻台确认温度与材料余额，原子扣料加件）。"
   def craft_item(server \\ @name, actor, request),
@@ -930,6 +939,22 @@ defmodule VoxelRegion.World do
 
   @doc "读取全体活动机构的当前连续位姿和能量。"
   def mechanism_snapshot(server), do: VoxelRegion.World.PageLoad.call(server, :mechanism_snapshot)
+
+  @doc "由角色权威通知机构订阅窗口切换。"
+  def update_mechanism_window(server, gate, identity, box),
+    do: send(server, {:mechanism_window, gate, identity, box})
+
+  @doc "只读机构能源收支，含已退役装置。"
+  def mechanism_accounting(server),
+    do: VoxelRegion.World.PageLoad.call(server, :mechanism_accounting)
+
+  @doc "从角色上下文或服务端指定的付款人绑定有限功率供能。"
+  def mechanism_supply_link(server, actor, id, watts),
+    do: VoxelRegion.World.PageLoad.call(server, {:mechanism_supply, actor, id, {:link, watts}})
+
+  @doc "删除指定付款人的持久供能绑定。"
+  def mechanism_supply_unlink(server, cid, id),
+    do: VoxelRegion.World.PageLoad.call(server, {:mechanism_supply, cid, id, :unlink})
 
   def place_prefab(server \\ @name, definition_id, anchor, orientation) do
     with {:ok, geometry} <- prefab_geometry(server, definition_id),
@@ -1401,10 +1426,11 @@ defmodule VoxelRegion.World do
           published_contact_solids: %{},
           magic: Catalogs.load_magic(opts),
           material_supplies: %{},
-          # 物品堆叠余额（{cid, {item_id, normalized_slots}} => count）；随日志/页表 globals 持久化（玩法闭环 P2）。
+          # 物品堆叠余额（{cid, {item_id, normalized_slots}} => count）；随角色实体行持久化。
           item_balances: %{},
-          equipped_items: %{},
-          # 蓝图商业授权表（prefab_id => %{owner, mode, price, holders}）；随日志/页表 globals 持久化（玩法闭环 P3）。
+          equipped_loadouts: %{},
+          equipment_gates: %{},
+          # 蓝图商业授权表（prefab_id => %{owner, mode, price, holders}）；随蓝图实体行持久化。
           prefab_licenses: %{},
           # 跨 World 交易结算的幂等收据（settlement_id => {:committed, seq} | :cancelled）；随日志/页表 globals 持久化。
           trade_receipts: %{},
@@ -1452,6 +1478,7 @@ defmodule VoxelRegion.World do
           system_prefab_roots: system_roots,
           prefabs: prefabs,
           mechanisms: %{},
+          mechanism_ledger: %{},
           mechanism_subs: %{},
           mechanism_sessions: %{},
           mechanism_frame: 0,
@@ -1512,7 +1539,7 @@ defmodule VoxelRegion.World do
         true = state.magic == nil or state.thermal != nil
 
         # 持久化的结构记录一次校验换回运行值（魔法 v2 切片 4c，Q4-7）；须先于本回合任何写日志的事务。
-        state = VoxelRegion.World.Structures.restore(state)
+        state = state |> VoxelRegion.World.Structures.restore() |> Mechanisms.restore()
 
         state =
           if state.seq == 0,
@@ -1521,7 +1548,7 @@ defmodule VoxelRegion.World do
 
         # 已有余额必须显式迁移，不能把旧整数静默解释成新量子。
         true = state.material_units_per_micro == Damage.material_units(state.properties)
-        Catalogs.validate_damage_catalog(state)
+        state = Catalogs.restore_damage_catalog(state)
 
         unless Catalogs.items_compatible?(state.item_balances, state.properties),
           do: raise(ArgumentError, "存档物品与属性目录不兼容")
@@ -1590,6 +1617,8 @@ defmodule VoxelRegion.World do
   # 进行中的动作（已接纳的施法、信标读条、热 / 液体步进）走到自己的提交边界；回落由写回确认恢复（`PageCut.assess/1`）。
   @commit_calls [
     :place_core,
+    :mechanism_intent,
+    :mechanism_supply,
     :apply_edit,
     :apply_edits,
     :tool_intent,
@@ -1603,10 +1632,10 @@ defmodule VoxelRegion.World do
     :material_supply,
     :settle_trade,
     :craft_item,
-    :equip_item,
-    :unequip_item,
     :set_prefab_license,
     :grant_prefab_license,
+    :consume_item,
+    :equipment_change,
     :cancel_trade_receipt,
     :liquid_fill,
     :apply_liquid_cells,
@@ -1630,9 +1659,14 @@ defmodule VoxelRegion.World do
     :prepared_intent
   ]
 
+  defguardp mechanism_read?(message)
+            when is_tuple(message) and elem(message, 0) == :mechanism_intent and
+                   :erlang.map_get(:action, elem(message, 2)) in [:subscribe, :unsubscribe]
+
   defguardp backlog_rejects?(message, state)
             when state.page_store.level == :hard and is_tuple(message) and
                    elem(message, 0) in @commit_calls and
+                   not mechanism_read?(message) and
                    not (elem(message, 0) in [:tool_intent, :spell_intent] and
                           :erlang.map_get(:action, elem(message, 2)) == 0)
 
@@ -2356,7 +2390,8 @@ defmodule VoxelRegion.World do
     previous = VoxelRegion.World.Tools.tool_session(state, actor.player, request.tool_id)
     interval = ceil(tool["interval_seconds"] * 1_000_000)
     # 同一工具和地形攻击共用 GCRA，不能交替打人／挖地规避频率。
-    with true <- distance <= tool["range_macro"],
+    with {:ok, scale} <- if(request.action == 0, do: {:ok, 1.0}, else: Items.combat_impact_scale(state, actor, request.tool_id)),
+         true <- distance <= tool["range_macro"],
          {false, _} <-
            VoxelRegion.World.Tools.body_occluded?(state, actor.eye, request.direction, distance),
          {:ok, session} <-
@@ -2372,10 +2407,9 @@ defmodule VoxelRegion.World do
                )
            ) do
       if session == nil do
-        {:reply, {:ok, 1.0}, state}
+        {:reply, {:ok, scale}, state}
       else
         unless Map.has_key?(state.tool_sessions, actor.player), do: Process.monitor(actor.player)
-        scale = Items.combat_impact_scale(state, actor.cid, request.tool_id)
 
         {:reply, {:ok, scale},
          VoxelRegion.World.Tools.put_tool_session(state, actor.player, request.tool_id, session)}
@@ -2394,11 +2428,6 @@ defmodule VoxelRegion.World do
 
   defp call({:production_options, cid}, _, state),
     do: {:reply, Production.feasible(state, cid), state}
-
-  defp call({:enclave_truce, source, target}, _, state),
-    do: {:reply, Protection.enclave_truce?(state.protection, source, target), state}
-
-  defp call({:protection_holder, cell}, _, state), do: {:reply, {:ok, Protection.holder(state.protection, cell)}, state}
 
   defp call({:protected_cells, cid, cells}, _, state),
     do:
@@ -2438,18 +2467,20 @@ defmodule VoxelRegion.World do
   defp call({:cancel_trade_receipt, settlement_id}, _, state),
     do: Economy.cancel_trade_receipt(state, settlement_id)
 
-  defp call({:equip_item, cid, id, slots}, _, state), do: Items.equip_item(state, cid, id, slots)
-  defp call({:unequip_item, cid}, _, state), do: Items.unequip_item(state, cid)
-  defp call({:equipped_item, cid}, _, state), do: {:reply, Items.equipped_item(state, cid), state}
+  defp call({:protection_holder, cell}, _, state),
+    do: {:reply, {:ok, Protection.holder(state.protection, cell)}, state}
 
-  defp call({:item_snapshot, cid}, _, state) do
-    snapshot =
-      with rows when is_list(rows) <- Items.list_for_character(state, cid) do
-        {rows, Items.equipped_item(state, cid)}
-      end
+  defp call({:enclave_truce?, from, to}, _, state),
+    do: {:reply, Protection.enclave_truce?(state.protection, from, to), state}
 
-    {:reply, snapshot, state}
-  end
+  defp call({:inspect_consumable, id, slots}, _, s),
+    do: {:reply, Items.inspect_consumable(s, id, slots), s}
+
+  defp call({:consume_item, cid, id, slots, expected}, _, s),
+    do: Items.consume_item(s, cid, id, slots, expected)
+
+  defp call({:equipment_state, cid, gate}, _, state), do: Items.equipment_state(state, cid, gate)
+  defp call({:equipment_change, cid, op}, _, state), do: Items.change(state, cid, op)
 
   defp call({:item_balances, cid}, _, state),
     do: {:reply, Items.list_for_character(state, cid), state}
@@ -2594,6 +2625,12 @@ defmodule VoxelRegion.World do
          system_prefab_roots: roots}}
     end
   end
+
+  defp call(:mechanism_accounting, _, state),
+    do: {:reply, VoxelRegion.World.MechanismEnergy.accounting(state), state}
+
+  defp call({:mechanism_supply, actor, id, op}, _, state),
+    do: Mechanisms.supply(state, actor, id, op)
 
   defp call(:mechanism_snapshot, _, state), do: {:reply, Mechanisms.snapshot(state), state}
 
@@ -3177,7 +3214,10 @@ defmodule VoxelRegion.World do
   end
 
   defp call(:compact, from, state) do
-    {:noreply, VoxelRegion.World.PageCut.compact(state, from)}
+    case Mechanisms.freeze(state) do
+      {:ok, next} -> {:noreply, VoxelRegion.World.PageCut.compact(next, from)}
+      {:error, _} = error -> {:reply, error, state}
+    end
   end
 
   defp tool_actor(actor, %{granularity: 6}) do
@@ -3369,7 +3409,25 @@ defmodule VoxelRegion.World do
        else: info(message, state)
   end
 
-  defp info({:mechanism_tick, due}, state), do: {:noreply, Mechanisms.tick(state, due)}
+  defp info({:mechanism_window, gate, identity, box}, state),
+    do: {:noreply, Mechanisms.update_window(state, gate, identity, box)}
+
+  # 机构是定时模拟。装页失败必须保留可显式重试的模拟请求，不能走普通消息重放。
+  defp info({:mechanism_tick, due} = message, %{mechanism_due: due} = state) do
+    waiting = %{state | mechanism_due: nil}
+
+    if state.page_store.level in [:mid, :hard] do
+      {:noreply, VoxelRegion.World.PageCut.pause(waiting)}
+    else
+      case VoxelRegion.World.PageLoad.request(state, VoxelRegion.World.Closure.needs(state, message)) do
+        {:ready, state} -> {:noreply, Mechanisms.tick(state, due)}
+        {:loading, next} -> {:noreply, %{next | mechanism_due: nil}}
+        {:failed, _, _} -> {:noreply, halt_simulation_io(waiting)}
+      end
+    end
+  end
+
+  defp info({:mechanism_tick, _}, state), do: {:noreply, state}
 
   defp info({:prefab_ready, token, result}, state),
     do: {:noreply, VoxelRegion.World.Definitions.finish(state, token, result)}
@@ -3894,6 +3952,7 @@ defmodule VoxelRegion.World do
   end
 
   defp info({:DOWN, _ref, :process, pid, _reason}, state) do
+    state = %{state | equipment_gates: Map.reject(state.equipment_gates, fn {_, {gate, _}} -> gate == pid end)}
     state =
       state
       |> Residency.referenced(VoxelRegion.World.PageLoad.preparation_needs(state, pid))
@@ -4072,7 +4131,7 @@ defmodule VoxelRegion.World do
     if reason == :normal do
       state = put_in(state.page_load.paused, nil)
       if state.thermal_run, do: send(self(), {:thermal_step, state.thermal_run.ref})
-      state |> Thermal.wake() |> Liquids.schedule_liquid() |> VoxelRegion.World.Projectiles.wake()
+      state |> Thermal.wake() |> Liquids.schedule_liquid() |> VoxelRegion.World.Projectiles.wake() |> Mechanisms.wake()
     else
       state |> halt_simulation_io() |> reject_waiting_simulation_inputs(reason)
     end
@@ -4189,11 +4248,13 @@ defmodule VoxelRegion.World do
   defp physical_input?({tag, _, %{action: 0}}) when tag in [:tool_intent, :spell_intent],
     do: false
 
+  defp physical_input?(message) when mechanism_read?(message), do: false
+
   defp physical_input?(message) when is_tuple(message) do
     tag = elem(message, 0)
 
     tag in ((@commit_calls --
-               [:material_supply, :equip_item, :unequip_item, :set_prefab_license, :grant_prefab_license]) ++
+               [:material_supply, :equipment_change, :consume_item, :set_prefab_license, :grant_prefab_license]) ++
               [
                 :prepare,
                 :adopt_liquid,
@@ -4598,12 +4659,12 @@ defmodule VoxelRegion.World do
   # 仅在线目录已接纳后执行。旧行无后缀时须用真实提交越过已发布前缀，否则硬限会挡住首笔写入。
   defp migrate_world_state(state) do
     legacy = state.pages.legacy_world_state
-    %{equipped_items: kept, removed: removed} = Items.restore_equipment(state)
+    {pruned, removed} = Items.prune(state, Map.keys(state.equipped_loadouts))
 
     state =
       if removed != %{} or (legacy and state.seq == state.page_store.published) do
-        next = %{state | seq: state.seq + 1, equipped_items: kept}
-        txn = %{seq: next.seq, entries: [], coarse: [], equipped_items: removed}
+        next = %{pruned | seq: state.seq + 1}
+        txn = %{seq: next.seq, entries: [], coarse: [], equipped_loadouts: removed}
         :ok = Log.append_log(state, next, txn, :system)
         Log.remember_entry(next, txn)
       else

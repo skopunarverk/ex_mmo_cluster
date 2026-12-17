@@ -151,6 +151,17 @@ defmodule SceneServer.Movement.FallContactTest do
     end
   end
 
+  test "装备护腿只缩放组织耗散能，物理落地位置相同", ctx do
+    original = player_at_height(ctx.body_store, 10.0, 24)
+    armored = player_at_height(ctx.body_store, 10.0, 25)
+    mods = put_in(armored.equipment_mods.part_damage_scales.legs, 0.7).equipment_mods
+    {:reply, :ok, armored} = Player.handle_call({:set_equipment_mods, mods}, nil, armored)
+    bare = step_ticks(original, 1..120)
+    protected = step_ticks(armored, 1..120)
+    assert protected.state.position == bare.state.position
+    assert protected.body.traumas.legs.depth < bare.body.traumas.legs.depth
+  end
+
   test "10 m 高台跌落产生恰一次腿伤，当拍立即发布 SpeedScale 与 BodyState 并记录 movement_contact 日志", ctx do
     {final, log} =
       with_log([level: :info], fn ->

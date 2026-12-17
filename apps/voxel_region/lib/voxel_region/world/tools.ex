@@ -274,13 +274,10 @@ defmodule VoxelRegion.World.Tools do
   # 同一范围段只在上层接纳一次；此处复用原材料作用与事务语义，不再按对象扣频率。
   @doc "对一个已授权语义对象应用既有工具效果与事务，不重复接纳频率。"
   def apply_attack(before, state, actor, request, target, tool) do
-    # 普通块与相变固体共用同一把镐，之后只按各自的体积和完整度结算。
     tool =
       if tool["action"] == "damage.impact.pick" do
-        case VoxelRegion.World.Items.effective_mining_power(state, actor.cid) do
-          power when is_number(power) -> Map.put(tool, "power", power)
-          nil -> tool
-        end
+        power = VoxelRegion.World.Items.best_mining_power(state, actor.cid)
+        if is_number(power), do: Map.put(tool, "power", power), else: tool
       else
         tool
       end

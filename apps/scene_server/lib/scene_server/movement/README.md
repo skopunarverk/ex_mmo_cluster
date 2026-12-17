@@ -501,3 +501,7 @@ flowchart LR
 Scene 和 Runtime 非链接互监，场内仅一帧在途，待处理槽覆盖为最新快照。Runtime 退出时 Scene 发布空靶标，玩家继续在线。CLI 和战斗调用者在 Scene 进程外等待 Runtime。Replication 的 targets 不进 members 或观察者 worker，退出活跃集即由 AOI 自然发 Leave。kind 2 的 State 位置、工具候选与命中位置均为胶囊中心，统一由野怪脚点加物种半高得到。Entity ID 为最高位 1 + Scene 31 位 + 场内编号 32 位。entity_epoch 使用实例代次 runtime_epoch。攻击者威胁身份用 Player 的 entity_epoch，公开回执保留 action_key 的 session_epoch。
 
 `Scene.tool_candidates/1` 保留有序角色 PID 列表。`Scene.combat_targets/1` 返回按实体编号排列的 PID 和 `{:mob, runtime, id}`。ToolAction 使用 /3 或 /4，借助 XYZ 网格一次获取范围内野怪同拍上下文。两者均受 Harm 战斗域限制。投射物与爆发使用 Scene.projectile_targets/1 汇集玩家及非休眠野怪。野怪冻结交付通过 Scene.receive_mob_effect/3 核验同代 owner 和 Harm，无 Gate 会话的目标不接收 ProjectileHit。某区缺样时，无法排除相交的飞行本轮暂停，爆发仍可取得完整健康区的候选。详见[野怪 CLI、测试范围与复跑](../mob/README.md)和[决策及验证结果](../../../../../docs/10-active/mob/2026-12-14-mob-system-design.md)。
+
+### Hello 68 的装备与机制
+
+角色所在窗口的完整 XYZ 边界由 Player 传给 World，供机制裁剪。角色工具由 World 校验主手，Player 接纳装备与限时效果后按同一组物性出具身体报告。场内调试可用 `World.mechanism_accounting/1`，自动化入口见 `test/scene_server/movement/equipment_physics_test.exs`。

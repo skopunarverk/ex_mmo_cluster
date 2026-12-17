@@ -379,17 +379,40 @@ defmodule VoxelRegion.Damage do
         {Base.decode16!(hex, case: :lower), windup_s * 1.0}
       end
 
+    # 显式发布的目录保持逐字节不变。旧发布仅追加默认设计，原始物性数值和排版不重新编码。
+    {rows, effective} =
+      case Map.fetch(data, "items") do
+        {:ok, rows} ->
+          {rows, bytes}
+
+        :error ->
+          rows = default_designs(materials, holdable_tools)
+          prefix = bytes |> String.trim_trailing() |> String.slice(0..-2//1)
+          {rows, IO.iodata_to_binary([prefix, ~s(,"items":), Jason.encode_to_iodata!(rows), "}"])}
+      end
+
+    items =
+      MmoContracts.Items.compile_catalog(
+        rows,
+        materials,
+        tags,
+        MapSet.new(Map.keys(holdable_tools))
+      )
+
+    weapon_tools =
+      for %{category: :weapon, holdable_id: id} <- items.list,
+          id != nil,
+          tool <- holdable_tools[id],
+          into: MapSet.new(),
+          do: tool
+
     %{
       liquid: liquid,
-      raw_bytes: bytes,
-      items:
-        MmoContracts.Items.compile_catalog(
-          Map.get(data, "items", []),
-          materials,
-          tags,
-          MapSet.new(Map.keys(holdable_tools))
-        ),
-      digest: :crypto.hash(:sha256, bytes),
+      raw_bytes: effective,
+      source_digest: :crypto.hash(:sha256, bytes),
+      items: items,
+      weapon_tools: weapon_tools,
+      digest: :crypto.hash(:sha256, effective),
       materials: materials,
       tools: tools,
       retired: retired,
@@ -397,6 +420,31 @@ defmodule VoxelRegion.Damage do
       holdable_tools: holdable_tools,
       basic_windups: basic_windups
     }
+  end
+
+  # 历史发布可能早于持物表或部分材料。仅默认配方按依赖可用性启用，显式 items 始终严格编译。
+  defp default_designs(materials, holdables) do
+    tags = for {id, m} <- materials, id != 0, tag <- m["tags"], into: MapSet.new(), do: tag
+
+    {available, unavailable} =
+      Enum.split_with(MmoContracts.Items.default_catalog(), fn row ->
+        (is_nil(row["holdable_id"]) or Map.has_key?(holdables, row["holdable_id"])) and
+          Enum.all?(row["slots"], &MapSet.member?(tags, &1["allowed_tag"])) and
+          Enum.all?(row["fixed"], &Map.has_key?(materials, &1["material_id"])) and
+          Enum.all?(
+            get_in(row, ["station", "core_materials"]) || [],
+            &Map.has_key?(materials, &1)
+          )
+      end)
+
+    if unavailable != [] do
+      require Logger
+
+      Logger.info(
+        "item_default_dependencies_missing item_ids=#{inspect(Enum.map(unavailable, & &1["item_id"]))}"
+      )
+    end
+    available
   end
 
   @doc "既有库存的整数精度；旧 B1–B3 内容保持一单位一微格。"

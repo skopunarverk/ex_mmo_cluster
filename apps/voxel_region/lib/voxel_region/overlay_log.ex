@@ -62,7 +62,8 @@ defmodule VoxelRegion.OverlayLog do
          :semblance_released_j]
 
   # 元数据的写入方：World 与它的状态模块（`world/*.ex`，按文件名得模块名）、结构的持久化记录（`Magic.Structure.to_record/1`）。
-  @metadata_modules [VoxelRegion.World, VoxelRegion.Magic.Structure |
+  # 八槽的原子名只在装备契约中完整定义，冷进程可在加载物品目录前读取实体行。
+  @metadata_modules [MmoContracts.Equipment, VoxelRegion.World, VoxelRegion.World.Mechanisms, VoxelRegion.World.MechanismEnergy, VoxelRegion.MechanismPower, VoxelRegion.CoupledMechanism, VoxelRegion.RigidMotion, VoxelRegion.Magic.Structure |
     for(file <- Path.wildcard(Path.join(__DIR__, "world/*.ex")),
       do: Module.concat(VoxelRegion.World, Macro.camelize(Path.basename(file, ".ex"))))]
 
@@ -97,7 +98,7 @@ defmodule VoxelRegion.OverlayLog do
         %{seq: seq, kind: 2, level: c.level, region: region_of(c.cell), payload: IO.iodata_to_binary(Codec.encode_coarse(c))}
       end)
 
-    metadata = Map.take(txn,[:property_states,:epochs,:material_balances,:item_balances,:equipped_items,:prefab_licenses,:caster_energy,:anima,:anima_ledger,:material_supplies,:trade_receipts,:craft_ledger,:food_ledger,:food_receipts,:placed_by,:macro_owners,:protection,:beacons,:beacon_attunements,:prefab_instances,:instances_delta,:phase_inventory,:thermal,:attachment_serial,:attachment_owners,:attachment_owners_delta,:material_units_per_micro,:liquid_active,:liquid_units,:interaction,:interaction_history,:interaction_floor])
+    metadata = Map.take(txn,[:property_states,:epochs,:material_balances,:item_balances,:equipped_loadouts,:prefab_licenses,:caster_energy,:anima,:anima_ledger,:material_supplies,:trade_receipts,:craft_ledger,:food_ledger,:food_receipts,:placed_by,:macro_owners,:protection,:beacons,:beacon_attunements,:prefab_instances,:instances_delta,:mechanisms,:mechanisms_delta,:mechanism_ledger,:phase_inventory,:thermal,:attachment_serial,:attachment_owners,:attachment_owners_delta,:material_units_per_micro,:liquid_active,:liquid_units,:interaction,:interaction_history,:interaction_floor])
     state_rows = if map_size(metadata)>0, do: [%{seq: seq,kind: 3,level: 0,region: {0,0,0},
       # ETF 自带压缩标记，旧 binary_to_term 读方直接恢复同一元数据。
       payload: :erlang.term_to_binary(metadata,[{:compressed,1}])}],else: []

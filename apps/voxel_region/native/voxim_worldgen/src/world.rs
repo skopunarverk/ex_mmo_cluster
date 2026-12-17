@@ -84,7 +84,6 @@ fn column_height(x: i32, z: i32, c: &Config) -> i32 {
 #[derive(Clone, Copy)]
 struct Profile {
     height: i32,
-    slope: i32,
     cover: u16,
     soil: u16,
     province: u16,
@@ -185,7 +184,6 @@ fn ground(x: i32, z: i32, height: i32, slope: i32, c: &Config) -> Profile {
     }
     Profile {
         height,
-        slope,
         cover,
         soil,
         province,

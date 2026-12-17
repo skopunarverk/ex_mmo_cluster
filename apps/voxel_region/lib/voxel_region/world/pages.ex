@@ -429,7 +429,7 @@ defmodule VoxelRegion.World.Pages do
       end)
 
     index = %{index | char_item_stacks: stacks}
-    dirty = Enum.reduce(Map.get(txn, :equipped_items, %{}), dirty, fn {cid, _}, acc ->
+    dirty = Enum.reduce(Map.get(txn, :equipped_loadouts, %{}), dirty, fn {cid, _}, acc ->
       MapSet.put(acc, {:world_state, :character_items, cid})
     end)
     dirty = Enum.reduce(Map.get(txn, :prefab_licenses, %{}), dirty, fn {id, _}, acc ->
@@ -685,7 +685,7 @@ defmodule VoxelRegion.World.Pages do
     balances = Map.new(Map.get(state.pages.char_item_stacks, cid, []), fn stack ->
       {stack, Map.fetch!(state.item_balances, {cid, stack})}
     end)
-    %{balances: balances, equipped: Map.get(state.equipped_items, cid)}
+    %{balances: balances, equipped_loadouts: Map.get(state.equipped_loadouts, cid, %{})}
   end
 
   def extract(state, {:world_state, :prefab_license, id}), do: Map.get(state.prefab_licenses, id)
@@ -786,7 +786,7 @@ defmodule VoxelRegion.World.Pages do
 
   defp entity_units(state) do
     Enum.map(Map.keys(state.pages.char_item_stacks), &{:world_state, :character_items, &1}) ++
-      Enum.map(Map.keys(state.equipped_items), &{:world_state, :character_items, Items.stored_character_id!(&1)}) ++
+      Enum.map(Map.keys(state.equipped_loadouts), &{:world_state, :character_items, Items.stored_character_id!(&1)}) ++
       Enum.map(Map.keys(state.prefab_licenses), &{:world_state, :prefab_license, &1})
   end
 
@@ -817,15 +817,15 @@ defmodule VoxelRegion.World.Pages do
   @doc "粗层片段段的存储编码（装页时按 `(level, L0 页)` 选行）。"
   def fragment_codes, do: Enum.map(@fragment_segments, &Map.fetch!(@segment_codes, &1))
 
-  # 2 = M2b 旧行，3 = VXP3 压缩，4 = 继续使用 VXP3，实体独立存放。旧读者须拒绝 4，避免静默读空。
+  # 2 = M2b 旧行，3 = VXP3 压缩，4 = 实体独立存放，5 = 角色实体内的八槽装备。
   # M2a（format 1）缺覆盖页 / 活动 / 片段 / 定位段，读到即显式失败。
-  @page_format 4
-  @supported_page_formats [2, 3, 4]
+  @page_format 5
+  @supported_page_formats [2, 3, 4, 5]
 
   # 全局账：每个切点一行（m2a §3）；thermal 去掉逐格的 sources（进页）。灵炁场账在这里，逐格记录进页（段 anima）。
   # 旧库的全局行没有 anima_ledger / trade_receipts：装入时保留构造时的空账。
-  @entity_fields [:item_balances, :equipped_items, :prefab_licenses]
-  @globals [:seq, :material_balances, :caster_energy, :anima_ledger, :material_supplies, :trade_receipts, :craft_ledger, :food_ledger, :food_receipts,
+  @entity_fields [:item_balances, :equipped_loadouts, :prefab_licenses]
+  @globals [:seq, :mechanism_ledger, :mechanisms, :material_balances, :caster_energy, :anima_ledger, :material_supplies, :trade_receipts, :craft_ledger, :food_ledger, :food_receipts,
     :beacons, :beacon_attunements, :phase_inventory, :attachment_serial, :material_units_per_micro, :interaction_history, :interaction_floor]
 
   @doc "单元与值 → 存储行（`VXP3` Zstd 紧凑编码；空值也写，表示该单元已清空，不以缺行表示）。已删除身份的定位单元返回 nil（不写）。"
@@ -886,6 +886,7 @@ defmodule VoxelRegion.World.Pages do
     VoxelRegion.World.PageCodec.encode_term(
       state
       |> Map.take(@globals)
+      |> Map.put(:mechanisms, VoxelRegion.World.Mechanisms.persisted(Map.get(state, :mechanisms, %{})))
       |> Map.put(:protection, state.protection.regions)
       |> Map.put(:thermal, state.thermal && VoxelRegion.World.Structures.persisted_thermal(Map.delete(state.thermal, :sources)))
       |> Map.put(:page_format, @page_format)
@@ -895,9 +896,9 @@ defmodule VoxelRegion.World.Pages do
   @doc "通用存储行载荷解码（支持 `VXP3` 通用项与旧 format 2 ETF）。"
   def decode(bytes), do: VoxelRegion.World.PageCodec.decode_term(bytes)
 
-  @doc "全局行装入（启动读头部之后）：接受 format 2/3/4（前向兼容升级），M2a（format 1）或未知版本显式失败。"
+  @doc "全局行装入（启动读头部之后）：接受 format 2/3/4/5（前向兼容升级），M2a（format 1）或未知版本显式失败。"
   def install_globals(state, globals) do
-    g = decode(globals)
+    g = globals |> decode() |> Items.upgrade_equipment()
     format = Map.get(g, :page_format)
 
     if format not in @supported_page_formats do
@@ -913,7 +914,8 @@ defmodule VoxelRegion.World.Pages do
       old when map_size(old) == 0 -> state
       old ->
         licenses = Items.merge_prefab_licenses(state.prefab_licenses, Map.get(old, :prefab_licenses, %{}))
-        state = state |> Map.merge(old) |> rebuild_stacks()
+        loadouts = Items.merge_loadouts(%{}, Map.get(old, :equipped_loadouts, %{}))
+        state = state |> Map.merge(old) |> Map.put(:equipped_loadouts, loadouts) |> rebuild_stacks()
         state = %{state | prefab_licenses: licenses, pages: %{state.pages | legacy_world_state: true}}
         Enum.reduce(entity_units(state), state, &mark(&2, &1))
     end
@@ -924,8 +926,11 @@ defmodule VoxelRegion.World.Pages do
 
   defp install_entity(%{domain: 1, entity_key: <<cid::64-big>>, payload: payload}, state)
        when is_character_id(cid) do
-    with %{balances: balances, equipped: equipped} when is_map(balances) <- decode(payload),
-         true <- is_nil(equipped) or valid_stack?(equipped) do
+    with %{balances: balances} = row when is_map(balances) <- decode(payload),
+         {loadout, state} <- install_loadout(row, cid, state),
+         true <- is_map(loadout) and Enum.all?(loadout, fn {slot, stack} ->
+           slot in MmoContracts.Equipment.slots() and valid_stack?(stack)
+         end) do
       old = Map.get(state.pages.char_item_stacks, cid, [])
       items = Enum.reduce(old, state.item_balances, &Map.delete(&2, {cid, &1}))
       stacks = Map.delete(state.pages.char_item_stacks, cid)
@@ -939,7 +944,7 @@ defmodule VoxelRegion.World.Pages do
         end)
 
       %{state | item_balances: items, pages: %{state.pages | char_item_stacks: stacks},
-        equipped_items: Items.merge_equipped_items(state.equipped_items, %{cid => equipped})}
+        equipped_loadouts: Items.merge_loadouts(state.equipped_loadouts, %{cid => loadout})}
     else
       _ -> raise ArgumentError, "物品载荷非法 domain=1 cid=#{cid}"
     end
@@ -951,6 +956,16 @@ defmodule VoxelRegion.World.Pages do
 
   defp install_entity(row, _state),
     do: raise(ArgumentError, "非法世界实体行 #{inspect(Map.take(row, [:domain, :entity_key]))}")
+
+  defp install_loadout(%{equipped_loadouts: slots}, _, state), do: {slots, state}
+
+  # 无后缀的 format 4 也须推进切点，避免未再操作的角色一直保留旧行。
+  defp install_loadout(%{equipped: stack}, cid, state) do
+    state = mark(state, {:world_state, :character_items, cid})
+    {Items.legacy_loadout(stack), put_in(state.pages.legacy_world_state, true)}
+  end
+
+  defp install_loadout(_, _, _), do: :error
 
   # ---- 装页接纳（M2b）
 
@@ -1022,7 +1037,24 @@ defmodule VoxelRegion.World.Pages do
 
   # 装入单元（只装 `wanted` 里的页的单元，已驻留的粗层片段跳过）：经同一写入口、不判脏，补页索引与 `remembered`。
   defp install(state, wanted, all_units) do
-    units = for {unit, _} = pair <- all_units, adopt_unit?(state, wanted, unit), do: pair
+    units =
+      for {unit, value} <- all_units, adopt_unit?(state, wanted, unit) do
+        case unit do
+          {:chunk, :damage, _} ->
+            {unit, VoxelRegion.World.Catalogs.restore_rows(state.properties, value)}
+
+          {:page, :identity, _} ->
+            {unit,
+             %{
+               value
+               | damage: VoxelRegion.World.Catalogs.restore_rows(state.properties, value.damage)
+             }}
+
+          _ ->
+            {unit, value}
+        end
+      end
+
     dirty = Map.get(state, :page_dirty, MapSet.new())
     touched = Map.get(state, :owners_touched, MapSet.new())
     written = Map.get(state, :written, MapSet.new())

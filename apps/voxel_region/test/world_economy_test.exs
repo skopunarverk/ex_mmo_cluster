@@ -70,13 +70,13 @@ defmodule VoxelRegion.WorldEconomyTest do
     assert World.seq(w) == seq
     assert balance_map(w, 1001) == %{11 => 60, 19 => 60}
 
-    # 非生产材料 / 预留物品 / 非法转移显式拒绝
+    # 非生产材料 / 无属性目录时交易物品 / 非法转移显式拒绝
     assert {:error, :unknown_resource} =
              World.settle_trade(w, "settle-bad-mat", [
                %{from: 1001, to: 1002, asset: {:material, 99, 1}}
              ])
 
-    assert {:error, :invalid_asset} =
+    assert {:error, :property_catalog_unavailable} =
              World.settle_trade(w, "settle-item", [
                %{from: 1001, to: 1002, asset: {:item, 1, [], 1}}
              ])

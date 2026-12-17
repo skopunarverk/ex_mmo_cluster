@@ -31,7 +31,7 @@ defmodule MmoContracts.Session.Codec do
   # Hello 66：控制流追加载具动作、回执和视野复制（38..42），旧帧布局不变。
   # Hello 67：玩法闭环线协议——控制流追加物品库存与制作（43..46）、权威探矿（47..48）、
   #           蓝图商业授权与法术抄本交易（49..50），既有帧 1..42 字节布局不变。
-  # Hello 68：国家主权 32 m 分区、主权核心（SovHub）、公会宣战与心血保护（57..60），
+  # Hello 68：装备、消耗品与持续效果（51..55），国家主权 32 m 分区、主权核心（SovHub）、公会宣战与心血保护（57..60），
   #           以及组织治理查询/视图/动作/回执（63..66）；既有帧布局不变。
   @protocol_version 68
   @max_weather_frame_span_us 86_400_000_000
@@ -117,6 +117,34 @@ defmodule MmoContracts.Session.Codec do
 
   @vehicle_cell {:struct, Session.VehicleCell,
                  [x: :i16, y: :i16, z: :i16, material: :u16, role: :u8]}
+  @effects {:array, {:bounded_count, :u16, MmoContracts.Consumables.limit()},
+            {:struct, Session.ActiveEffectEntry,
+             [
+               effect_id: :utf8,
+               effect_name: :utf8,
+               remaining_s: :f64,
+               duration_s: :f64,
+               heal_rate_mult: :f64,
+               warmth_clo_bonus: :f64,
+               heat_resist_bonus_pct: :f64,
+               armor_bonus: :f64,
+               coherence_bonus: :f64
+             ]}}
+  @equipment_slots {:array, :u16,
+                    {:struct, Session.EquipmentSlotEntry,
+                     [
+                       slot: :u8,
+                       item_id: :u16,
+                       slots_text: :utf8,
+                       name: :utf8,
+                       holdable_id: :utf8,
+                       category: :u8,
+                       mass_kg: :f64,
+                       power: :f64,
+                       armor: :f64,
+                       insulation_clo: :f64,
+                       thermal_shield: :f64
+                     ]}}
   @item_stack_entry {:struct, Session.ItemStackEntry,
                      [item_id: :u16, slots_text: :utf8, count: :u32, name: :utf8, power: :f64]}
   @sovereignty_zone_entry {:struct, Session.SovereigntyZoneEntry,
@@ -772,6 +800,59 @@ defmodule MmoContracts.Session.Codec do
          licensed: :u8,
          new_spell_id: :u64
        ]},
+    # Hello 68：装备、消耗品与持续效果控制流（51..55）。
+    51 => {Session.EquipmentQuery, [identity: :identity, request_id: :u64]},
+    52 =>
+      {Session.EquipmentAction,
+       [
+         identity: :identity,
+         request_id: :u64,
+         action: :u8,
+         slot: :u8,
+         item_id: :u16,
+         slots_text: :utf8
+       ]},
+    53 =>
+      {Session.EquipmentState,
+       [
+         identity: :identity,
+         request_id: :u64,
+         ok: :u8,
+         reason: :utf8,
+         slots: @equipment_slots,
+         attack_power: :f64,
+         mining_power: :f64,
+         total_armor: :f64,
+         damage_reduction_pct: :f64,
+         head_armor: :f64,
+         torso_armor: :f64,
+         legs_armor: :f64,
+         total_clo: :f64,
+         warmth_score: :u16,
+         comfort_min_c: :f64,
+         heat_resist_pct: :f64,
+         total_mass_kg: :f64,
+         move_speed_factor: :f64,
+         coherence_bonus: :f64,
+         energy_cap_bonus_j: :u64
+       ]},
+    54 =>
+      {Session.ItemUseAction,
+       [identity: :identity, request_id: :u64, item_id: :u16, slots_text: :utf8]},
+    55 =>
+      {Session.ActiveEffectsState,
+       [
+         identity: :identity,
+         request_id: :u64,
+         ok: :u8,
+         reason: :utf8,
+         effects: @effects,
+         total_heal_rate_mult: :f64,
+         total_warmth_clo_bonus: :f64,
+         total_heat_resist_bonus_pct: :f64,
+         total_armor_bonus: :f64,
+         total_coherence_bonus: :f64
+       ]},
     # Hello 68 扩展：国家主权 32 m 分区、主权核心（SovHub）、公会宣战与心血保护实时同步（57..60）。
     57 =>
       {Session.SovereigntyQuery,
@@ -821,22 +902,6 @@ defmodule MmoContracts.Session.Codec do
          reason: :utf8,
          target_id: :u64,
          balance: :u64
-       ]},
-    61 =>
-      {Session.ItemEquipAction,
-       [identity: :identity, request_id: :u64, action: :u8, item_id: :u16, slots_text: :utf8]},
-    62 =>
-      {Session.ItemEquipState,
-       [
-         identity: :identity,
-         request_id: :u64,
-         ok: :u8,
-         reason: :utf8,
-         item_id: :u16,
-         slots_text: :utf8,
-         name: :utf8,
-         holdable_id: :utf8,
-         power: :f64
        ]},
     63 =>
       {Session.OrgQuery,
@@ -951,22 +1016,22 @@ defmodule MmoContracts.Session.Codec do
     _ in [MatchError, FunctionClauseError, ArgumentError, KeyError] -> {:error, :invalid_m1_message}
   end
 
-  def encode(%{__struct__: module} = message)
-      when module in [
-             Session.ItemEquipAction,
-             Session.ItemEquipState,
+  def encode(%mod{} = message)
+      when mod in [
              Session.TradeAction,
-             Session.TradeUpdate
+             Session.TradeUpdate,
+             Session.EquipmentAction,
+             Session.EquipmentState,
+             Session.ItemUseAction,
+             Session.ActiveEffectsState
            ] do
-    if module in [Session.ItemEquipAction, Session.ItemEquipState] do
-      true = String.valid?(message.slots_text)
-
-      if module == Session.ItemEquipState do
-        true = Enum.all?([message.reason, message.name, message.holdable_id], &String.valid?/1)
-      end
-
-      accept_m1(message)
-    end
+    if mod in [
+         Session.EquipmentAction,
+         Session.EquipmentState,
+         Session.ItemUseAction,
+         Session.ActiveEffectsState
+       ],
+       do: accept_m1(message)
 
     MmoContracts.Session.Wire.encode(1, @m1_messages, message)
   rescue
@@ -1359,29 +1424,75 @@ defmodule MmoContracts.Session.Codec do
     :ok
   end
 
-  defp accept_m1(%Session.ItemEquipAction{} = a) do
-    true = byte_size(a.slots_text) <= 128
+  defp accept_m1(%Session.ItemUseAction{} = a) do
+    true = a.request_id in 0..0xFFFFFFFFFFFFFFFF
 
     true =
-      (a.action == 1 and a.item_id in 1..65535) or
-        (a.action in [2, 3] and a.item_id == 0 and a.slots_text == "")
+      a.item_id in 1..65535 and byte_size(a.slots_text) <= 128 and
+        MmoContracts.Consumables.valid_text?(a.slots_text)
 
     :ok
   end
 
-  defp accept_m1(%Session.ItemEquipState{} = r) do
-    true = r.ok in 0..1 and r.ok == 1 == (r.reason == "ok") and byte_size(r.reason) in 1..128
-    true = is_float(r.power) and r.power >= 0.0
+  defp accept_m1(%Session.ActiveEffectsState{} = s) do
+    true = s.request_id in 0..0xFFFFFFFFFFFFFFFF
 
     true =
-      if r.item_id == 0 do
-        r.slots_text == "" and r.name == "" and r.holdable_id == "" and r.power == 0.0
-      else
-        r.item_id in 1..65535 and byte_size(r.slots_text) <= 128 and
-          byte_size(r.name) in 1..64 and byte_size(r.holdable_id) <= 64
+      s.ok in 0..1 and byte_size(s.reason) in 1..128 and
+        MmoContracts.Consumables.valid_text?(s.reason) and
+        s.ok == 1 == (s.reason == "ok")
+
+    true = length(s.effects) <= MmoContracts.Consumables.limit()
+    MmoContracts.Session.Wire.ordered!(Enum.map(s.effects, & &1.effect_id))
+
+    Enum.each(s.effects, fn e ->
+      true =
+        MmoContracts.Consumables.valid_id?(e.effect_id) and
+          MmoContracts.Consumables.valid_name?(e.effect_name)
+
+      true =
+        nonnegative?(e.remaining_s) and nonnegative?(e.duration_s) and
+          e.remaining_s <= e.duration_s + 1.0e-6
+
+      effect_values!(
+        e.heal_rate_mult,
+        e.warmth_clo_bonus,
+        e.heat_resist_bonus_pct,
+        e.armor_bonus,
+        e.coherence_bonus
+      )
+    end)
+
+    effect_values!(
+      s.total_heal_rate_mult,
+      s.total_warmth_clo_bonus,
+      s.total_heat_resist_bonus_pct,
+      s.total_armor_bonus,
+      s.total_coherence_bonus
+    )
+  end
+
+  defp accept_m1(%Session.EquipmentAction{} = a) do
+    true = MmoContracts.Consumables.valid_text?(a.slots_text)
+
+    true =
+      case a.action do
+        1 -> a.slot in 1..8 and a.item_id in 1..65535 and byte_size(a.slots_text) <= 128
+        2 -> a.slot in 1..8 and a.item_id == 0 and a.slots_text == ""
+        3 -> a.slot == 0 and a.item_id == 0 and a.slots_text == ""
+        _ -> false
       end
 
     :ok
+  end
+
+  defp accept_m1(%Session.EquipmentState{} = s) do
+    true =
+      s.ok in 0..1 and MmoContracts.Consumables.valid_text?(s.reason) and
+        byte_size(s.reason) in 1..128 and
+        s.ok == 1 == (s.reason == "ok")
+
+    :ok = equipment_domain!(s)
   end
 
   defp accept_m1(%Session.ItemInventoryState{items: items}) do
@@ -1700,6 +1811,69 @@ defmodule MmoContracts.Session.Codec do
         id > 0 and ak == 1 and aid > 0 and amount > 0 and sk in 1..7
       end)
   end
+
+  @doc "装备提交与 53 共用可表示域，提交前只检查载荷，不创建网络帧。"
+  def validate_equipment(sheet) do
+    equipment_domain!(sheet)
+  rescue
+    _ in [MatchError, ArgumentError, FunctionClauseError] -> {:error, :invalid_equipment_stats}
+  end
+
+  defp equipment_domain!(s) do
+    true = s.warmth_score in 0..65535 and s.energy_cap_bonus_j in 0..0xFFFFFFFFFFFFFFFF
+    true = is_float(s.comfort_min_c)
+
+    true =
+      Enum.all?(
+        [
+          s.attack_power,
+          s.mining_power,
+          s.total_armor,
+          s.head_armor,
+          s.torso_armor,
+          s.legs_armor,
+          s.total_clo,
+          s.total_mass_kg,
+          s.coherence_bonus,
+          s.move_speed_factor,
+          s.damage_reduction_pct,
+          s.heat_resist_pct
+        ],
+        &nonnegative?/1
+      )
+
+    true = s.move_speed_factor <= 1 and s.damage_reduction_pct <= 100 and s.heat_resist_pct <= 100
+    true = length(s.slots) <= 8
+
+    Enum.reduce(s.slots, 0, fn e, prev ->
+      true = e.slot in 1..8 and e.slot > prev and e.item_id in 1..65535 and e.category in 1..7
+
+      true =
+        byte_size(e.slots_text) <= 128 and byte_size(e.name) in 1..64 and
+          byte_size(e.holdable_id) <= 64
+
+      true =
+        Enum.all?([e.name, e.slots_text, e.holdable_id], &MmoContracts.Consumables.valid_text?/1)
+
+      true =
+        Enum.all?(
+          [e.mass_kg, e.power, e.armor, e.insulation_clo, e.thermal_shield],
+          &nonnegative?/1
+        ) and e.thermal_shield <= 0.95
+
+      e.slot
+    end)
+
+    :ok
+  end
+
+  defp effect_values!(heal, clo, heat, armor, coherence) do
+    true = Enum.all?([heal, clo, heat, armor, coherence], &nonnegative?/1)
+    true = heal >= 1 and heal <= 4 and clo <= 6 and heat <= 85 and armor <= 120 and coherence <= 4
+    :ok
+  end
+
+  defp nonnegative?(v), do: is_float(v) and v >= 0
 
   defp asset_key(asset), do: {asset.kind, asset.id, asset.slots_text}
 

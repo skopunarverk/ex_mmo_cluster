@@ -23,6 +23,8 @@ defmodule SceneServer.Movement.CombatLegalityIntegrationTest do
       state: %{position: {2.0, 0.0, 0.0}},
       config: %{combat_scope: {{-4, -4, -4}, {4, 4, 4}}, legality_resolver: resolver},
       body: Body.new(),
+      equipment_mods: MmoContracts.Equipment.mods(MmoContracts.Equipment.empty_sheet()),
+      active_buffs: %{},
       body_owned: false,
       body_sent: nil,
       gate: self(),

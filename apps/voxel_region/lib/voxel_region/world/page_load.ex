@@ -288,11 +288,12 @@ defmodule VoxelRegion.World.PageLoad do
 
   def request(state, keys) when is_function(keys, 1), do: request(state, keys.(state))
 
-  def request(state, keys) do
-    cond do
-      missing(state, Pages.expand(keys)) == [] -> {:ready, state}
-      true -> {:loading, start_simulation(state, {Enum.uniq(keys), [], []})}
-    end
+  def request(state, keys) when is_list(keys), do: request(state, {Enum.uniq(keys), [], []})
+
+  def request(state, {_keys, _exact, _ids} = request) do
+    if simulation_missing(state, request) == [],
+      do: {:ready, state},
+      else: {:loading, start_simulation(state, request)}
   end
 
   @doc "显式开始一次模拟依赖恢复；loading 重入只返回同一尝试，不新起任务，不伪称已经恢复。"
