@@ -27,8 +27,11 @@ defmodule VoxelRegion.World.Mechanisms do
   @depth 16
   @micro VoxelRegion.Spatial.micro_resolution()
 
+  defguardp fixed_mount(program) when elem(program, 0) in [:thermal, :indicator]
+
   @doc "发布时按本世界物性检查分件质量、建场及自动解的稳定性。"
-  def validate(state, %{definition: %{mechanism: %{mounts: [%{program: {:thermal, _}}] = mounts}}}) do
+  def validate(state, %{definition: %{mechanism: %{mounts: [%{program: program} | _] = mounts}}})
+      when fixed_mount(program) do
     with {:ok, _} <- MechanismPower.bind_sources(mounts, state.magic), do: :ok
   end
 
@@ -56,8 +59,9 @@ defmodule VoxelRegion.World.Mechanisms do
       CoupledMechanism.start(parts, mounts, [], catalog, trunc(catalog.caster.capacity_j * 1000))
 
   @doc "准备支撑柱涉及的完整 L0 页，不改变权限、付款和变更足迹。"
-  def preparation(%{definition: %{mechanism: %{mounts: [%{program: {:thermal, _}}]}}}, cells),
-    do: cells
+  def preparation(%{definition: %{mechanism: %{mounts: [%{program: program} | _]}}}, cells)
+      when fixed_mount(program),
+      do: cells
 
   def preparation(%{definition: %{mechanism: %{}}}, cells) do
     Enum.uniq(cells ++ Enum.map(cells, fn {x, y, z} -> {x, y - @depth, z} end))
@@ -65,18 +69,19 @@ defmodule VoxelRegion.World.Mechanisms do
 
   def preparation(_, cells), do: cells
 
-  @doc "活动格单独检查净空。全固定热板随格提交，热术待实际宿主身份和扣料就绪后结算。"
+  @doc "活动格单独检查净空。全固定挂点随格提交，术式待实际宿主身份和扣料就绪后结算。"
   def stage(
         state,
-        %{definition: %{mechanism: %{mounts: [%{program: {:thermal, _}}] = mounts}}} = geometry,
+        %{definition: %{mechanism: %{mounts: [%{program: program} | _] = mounts}}} = geometry,
         anchor,
         o,
         actor,
         settlement
-      ) do
-    with {:ok, [mount]} <- MechanismPower.bind_sources(mounts, state.magic),
+      )
+      when fixed_mount(program) do
+    with {:ok, mounts} <- MechanismPower.bind_sources(mounts, state.magic),
          true <- is_map(actor) or {:error, :caster_required} do
-      {:ok, state, geometry, Map.put(settlement, :heat_mount, {mount, anchor, o, actor})}
+      {:ok, state, geometry, Map.put(settlement, :fixed_mounts, {mounts, anchor, o, actor})}
     end
   end
 
@@ -341,10 +346,21 @@ defmodule VoxelRegion.World.Mechanisms do
     put_in(state.mechanisms[id], live)
   end
 
-  @doc "由已放置的格心与外法线求贴面球心，结算及出生记录并入本次预制件事务。"
-  def install_heat(state, txn, nil), do: {:ok, state, txn}
+  @doc "按声明顺序安装固定术式，结算及出生记录并入本次预制件事务。"
+  def install_mounts(state, txn, nil), do: {:ok, state, txn}
 
-  def install_heat(state, txn, {mount, anchor, o, actor}) do
+  def install_mounts(state, txn, {mounts, anchor, o, actor}) do
+    mounts
+    |> Enum.with_index()
+    |> Enum.reduce_while({:ok, state, txn}, fn {mount, index}, {:ok, state, txn} ->
+      case install_one(state, txn, mount, anchor, o, actor, index) do
+        {:ok, _, _} = next -> {:cont, next}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp install_one(state, txn, mount, anchor, o, actor, index) do
     {kind, cell} = mount.cell
     side = if kind == :micro, do: 1 / @micro, else: 1.0
     local = scale(add(cell, {0.5, 0.5, 0.5}), side)
@@ -353,13 +369,22 @@ defmodule VoxelRegion.World.Mechanisms do
     normal = Prefab.point(put_elem({0, 0, 0}, div(mount.face - 1, 2), step), zero(), o)
     point = add(center, scale(normal, side / 2))
     micro = center |> scale(@micro) |> Tuple.to_list() |> Enum.map(&floor/1) |> List.to_tuple()
-    id = {state.seq, 0}
+    # 预制件只有一个根实例，结构编号则按挂点次序递增。
+    owner = {state.seq, 0}
+    id = {state.seq, index}
 
-    with {%{owner: ^id} = target, state} <- Canonical.target_at(micro, state),
+    with {%{owner: ^owner} = target, state} <- Canonical.target_at(micro, state),
          true <- Canonical.heat_node?(state, target),
-         launch = Structures.mounted_launch(mount.source.group, target, point, normal),
+         launch = Structures.mounted_launch(mount, target, point, normal, side),
          {:ok, state, record} <-
-           Casting.install_thermal(state, id, actor, mount.source.program, launch) do
+           Casting.install_mounted(
+             state,
+             id,
+             actor,
+             mount.source.program,
+             launch,
+             elem(mount.program, 0)
+           ) do
       txn =
         txn
         |> Map.put(:thermal, state.thermal)
@@ -374,16 +399,17 @@ defmodule VoxelRegion.World.Mechanisms do
   end
 
   @doc "放置提交成功后才向施法者同步实扣余额。"
-  def heat_committed(_before, _state, nil), do: :ok
+  def mounts_committed(_before, _state, nil), do: :ok
 
-  def heat_committed(before, state, {_, _, _, actor}) do
+  def mounts_committed(before, state, {mounts, _, _, actor}) do
     cid = actor.cid
     balance = Casting.balance_mj(state, cid)
     spent = Casting.balance_mj(before, cid) - balance
-    created = Structures.stored_mj(Map.take(Structures.all(state), [{state.seq, 0}]))
+    ids = Enum.with_index(mounts, fn _, i -> {state.seq, i} end)
+    created = Structures.stored_mj(Map.take(Structures.all(state), ids))
 
     Logger.info(
-      "voxel_prefab_thermal seq=#{state.seq} cid=#{cid} spent_mj=#{spent} balance_mj=#{balance} created_mj=#{created}"
+      "voxel_prefab_thermal seq=#{state.seq} cid=#{cid} spent_mj=#{spent} balance_mj=#{balance} created_mj=#{created} mounts=#{length(mounts)}"
     )
 
     status = Casting.caster_status(state, cid)

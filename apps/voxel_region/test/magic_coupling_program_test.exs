@@ -12,13 +12,24 @@ defmodule VoxelRegion.MagicCouplingProgramTest do
     %{published: Catalog.load(Catalog.published_path()), catalog: CouplingProgram.catalog()}
   end
 
-  test "发布目录只增两项，保留全部原定义与预设", %{published: published, catalog: c} do
+  test "发布目录依次新增机械响应、测温与调色，保留全部原定义与预设", %{published: published, catalog: c} do
     previous = "000dd48c1c0bd6001d4fe0d93803020783c2e3422b9f8045d988716d200b44d2"
     base = Catalog.load(Application.app_dir(:voxel_region, "priv/magic/#{previous}.json"))
 
     assert c == published
-    assert Map.drop(c.symbols, [66, 67]) == base.symbols
-    assert %{c | symbols: base.symbols, digest: base.digest} == base
+    previous_magic = "8d1d4310478f8aa8af0d92412a90285a903ba7438e4fc8be545ca9016cd9a5be"
+
+    {:ok, mechanical} =
+      CouplingProgram.authored_catalog(Base.decode16!(previous_magic, case: :lower))
+
+    assert Map.drop(mechanical.symbols, [66, 67]) == base.symbols
+    assert %{mechanical | symbols: base.symbols, digest: base.digest} == base
+    assert Map.drop(c.signals, [16, "env.temperature"]) == mechanical.signals
+    assert Map.drop(c.knobs, [12, "glow.color"]) == mechanical.knobs
+
+    assert %{c | signals: mechanical.signals, knobs: mechanical.knobs, digest: mechanical.digest} ==
+             mechanical
+
     assert c.reserved[26] == "cpl.mass"
     assert c.symbols[65].id == "anchor.volley"
     assert c.symbols[66].id == "cpl.mass_coupling"

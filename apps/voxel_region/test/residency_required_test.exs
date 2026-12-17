@@ -80,6 +80,7 @@ defmodule VoxelRegion.ResidencyRequiredTest do
       attachment_regions: %{dense_page => %{{0, 0, {0, 0, 0}} => {aid, 11}}},
       attachment_region_aids: %{dense_page => %{aid => 1}},
       attachment_owners: %{aid => {child, 0}},
+      service_anchors: %{},
       beacons: %{}
     }
 

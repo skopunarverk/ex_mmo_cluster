@@ -86,12 +86,15 @@ defmodule WorldServer.Party do
     GenServer.call(server, {:transfer_leader, leader_cid, new_leader_cid})
   end
 
-  @doc "查询某角色所属队伍快照；未入队或服务未启动返回 `:none`。"
-  @spec party_of(GenServer.server(), integer()) :: {:ok, map()} | :none
+  @doc "查询某角色所属队伍快照；未入队返回 `:none`，服务不可用单独报错。"
+  @spec party_of(GenServer.server(), integer()) ::
+          {:ok, map()} | :none | {:error, :party_unavailable}
   def party_of(server \\ __MODULE__, cid) do
     GenServer.call(server, {:party_of, cid})
   catch
-    :exit, {:noproc, _} -> :none
+    :exit, reason ->
+      Logger.warning("world_party_lookup_failed cid=#{cid} reason=#{inspect(reason)}")
+      {:error, :party_unavailable}
   end
 
   @doc "由部署根注入 Scene；peer 使用 World 所在节点的注册名，Party 重启无需刷新 PID。"

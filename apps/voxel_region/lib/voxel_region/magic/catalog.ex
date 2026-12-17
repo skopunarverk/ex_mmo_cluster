@@ -249,7 +249,7 @@ defmodule VoxelRegion.Magic.Catalog do
     leak_heat_fraction release_heat_fraction thermal_sleep_delta_k thermal_sleep_power_w quote_life_slices
     scratch_unit_step scratch_precision_step)a
 
-  @published_digest "8d1d4310478f8aa8af0d92412a90285a903ba7438e4fc8be545ca9016cd9a5be"
+  @published_digest "c93b455e88d5006496a49fb21f7da1c0b8ed8006e17a4b348d819bdf3280954b"
 
   @doc "当前正式发布目录（v6）的 sha256 十六进制摘要。"
   def published_digest, do: @published_digest
@@ -657,7 +657,9 @@ defmodule VoxelRegion.Magic.Catalog do
     check!(value_type != :bool or (min == 0 and max == 1), "#{at}.min", "bool 旋钮区间须为 [0, 1]")
 
     cooldown_cs = integer!(entry["cooldown_cs"], "#{at}.cooldown_cs")
-    check!(cooldown_cs >= 200, "#{at}.cooldown_cs", "防振荡冷却须 ≥ 200 cs（2.0 s）")
+    # 调色只改变显示，允许每热拍响应一次；其余旋钮保留原防振荡下限。
+    floor_cs = if id == "glow.color", do: 50, else: 200
+    check!(cooldown_cs >= floor_cs, "#{at}.cooldown_cs", "防振荡冷却须 ≥ #{floor_cs} cs")
 
     callable_by = list!(entry, "callable_by")
 

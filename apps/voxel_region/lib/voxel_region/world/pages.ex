@@ -826,7 +826,7 @@ defmodule VoxelRegion.World.Pages do
   # 旧库的全局行没有 anima_ledger / trade_receipts：装入时保留构造时的空账。
   @entity_fields [:item_balances, :equipped_loadouts, :prefab_licenses]
   @globals [:seq, :mechanism_ledger, :mechanisms, :material_balances, :caster_energy, :anima_ledger, :material_supplies, :trade_receipts, :craft_ledger, :food_ledger, :food_receipts,
-    :beacons, :beacon_attunements, :phase_inventory, :attachment_serial, :material_units_per_micro, :interaction_history, :interaction_floor]
+    :beacons, :beacon_attunements, :service_anchors, :phase_inventory, :attachment_serial, :material_units_per_micro, :interaction_history, :interaction_floor]
 
   @doc "单元与值 → 存储行（`VXP3` Zstd 紧凑编码；空值也写，表示该单元已清空，不以缺行表示）。已删除身份的定位单元返回 nil（不写）。"
   def row({:world_state, :character_items, cid}, value),

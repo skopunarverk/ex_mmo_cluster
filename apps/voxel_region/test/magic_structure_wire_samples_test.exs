@@ -149,6 +149,7 @@ defmodule VoxelRegion.MagicStructureWireSamplesTest do
       )
 
     Structures.record(body, %{wire | status: wire.status ++ world_status}, live)
+    |> Map.drop([:glow_color, :mount_face])
   end
 
   # 样本：{名字, 结构 id, 预设, 说明, 拍号, 事件, 记录}。
@@ -317,7 +318,7 @@ defmodule VoxelRegion.MagicStructureWireSamplesTest do
         end)
 
       assert out.events == []
-      {preset, sid, tick, Structure.wire(result)}
+      {preset, sid, tick, Map.delete(Structure.wire(result), :glow_color)}
     end
   end
 

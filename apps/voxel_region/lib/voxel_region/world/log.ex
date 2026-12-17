@@ -370,7 +370,7 @@ defmodule VoxelRegion.World.Log do
     |> Map.take([:log, :seq, :cv, :source, :source_state, :region_bases, :overlay, :overlay_regions,
       :mechanisms, :mechanism_ledger, :snapshots, :refined, :refined_owners, :refined_regions, :instances, :structure, :macro_owners, :macro_owner_regions, :macro_region_owners, :macro_owner_cells, :attachments, :attachment_regions, :attachment_region_aids, :liquid_units, :liquid_regions, :structure_pages, :canopy,
       :properties, :damage, :epochs, :material_balances, :item_balances, :equipped_loadouts, :prefab_licenses, :caster_energy, :anima, :anima_ledger, :material_supplies, :trade_receipts, :craft_ledger,
-      :food_ledger, :food_receipts, :placed_by, :protection, :beacons, :beacon_attunements, :phase_inventory, :thermal,
+      :food_ledger, :food_receipts, :placed_by, :protection, :beacons, :beacon_attunements, :service_anchors, :phase_inventory, :thermal,
       :attachment_serial, :attachment_owners, :material_units_per_micro, :liquid_active,
       :cache, :decoded])
     |> Map.merge(Map.take(state, [:interaction_history, :interaction_floor]))
@@ -423,6 +423,7 @@ defmodule VoxelRegion.World.Log do
         protection: state.protection.regions,
         beacons: state.beacons,
         beacon_attunements: state.beacon_attunements,
+        service_anchors: state.service_anchors,
         phase_inventory: state.phase_inventory,
         thermal: state.thermal
       })
@@ -520,6 +521,8 @@ defmodule VoxelRegion.World.Log do
         protection: Protection.apply(state.protection, Map.get(txn, :protection, %{})),
         beacons: Map.merge(state.beacons, Map.get(txn, :beacons, %{})),
         beacon_attunements: Map.merge(state.beacon_attunements, Map.get(txn, :beacon_attunements, %{})),
+        service_anchors:
+          VoxelRegion.World.ServiceAnchors.merge(state.service_anchors, Map.get(txn, :service_anchors, %{})),
         instances: instances_after(state, txn),
         mechanisms: merge_delta(Map.get(txn, :mechanisms, state.mechanisms), Map.get(txn, :mechanisms_delta, %{})),
         mechanism_ledger: Map.get(txn, :mechanism_ledger, state.mechanism_ledger),

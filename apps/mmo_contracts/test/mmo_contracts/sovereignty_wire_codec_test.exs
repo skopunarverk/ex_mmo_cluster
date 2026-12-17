@@ -1,5 +1,5 @@
 defmodule MmoContracts.SovereigntyWireCodecTest do
-  @moduledoc "Hello 68 主权扩展帧（57..60：SovereigntyQuery / View / Action / Result）编解码与反例契约测试。"
+  @moduledoc "Hello 69 主权扩展帧（67..70：SovereigntyQuery / View / Action / Result）编解码与反例契约测试。"
   use ExUnit.Case, async: true
 
   alias MmoContracts.Session
@@ -7,7 +7,7 @@ defmodule MmoContracts.SovereigntyWireCodecTest do
 
   @id %Session.Identity{session_epoch: 1, scene_id: 2, scene_epoch: 3}
 
-  test "57..60 主权查询、权威视图、动作与回执完整往返编码解码" do
+  test "67..70 主权查询、权威视图、动作与回执完整往返编码解码" do
     q = %Session.SovereigntyQuery{
       identity: @id,
       request_id: 501,
@@ -17,7 +17,7 @@ defmodule MmoContracts.SovereigntyWireCodecTest do
       radius_units: 6
     }
 
-    {:ok, q_bin} = Codec.encode(q)
+    {:ok, <<255, 1::16, 1, 67, _::binary>> = q_bin} = Codec.encode(q)
     assert {:ok, ^q} = Codec.decode(q_bin)
 
     view = %Session.SovereigntyView{
@@ -96,7 +96,7 @@ defmodule MmoContracts.SovereigntyWireCodecTest do
       ]
     }
 
-    {:ok, v_bin} = Codec.encode(view)
+    {:ok, <<255, 1::16, 1, 68, _::binary>> = v_bin} = Codec.encode(view)
     assert {:ok, ^view} = Codec.decode(v_bin)
 
     [zone] = view.zones
@@ -124,7 +124,7 @@ defmodule MmoContracts.SovereigntyWireCodecTest do
       text_param: ""
     }
 
-    {:ok, a_bin} = Codec.encode(act)
+    {:ok, <<255, 1::16, 1, 69, _::binary>> = a_bin} = Codec.encode(act)
     assert {:ok, ^act} = Codec.decode(a_bin)
 
     res = %Session.SovereigntyResult{
@@ -137,7 +137,7 @@ defmodule MmoContracts.SovereigntyWireCodecTest do
       balance: 15000
     }
 
-    {:ok, r_bin} = Codec.encode(res)
+    {:ok, <<255, 1::16, 1, 70, _::binary>> = r_bin} = Codec.encode(res)
     assert {:ok, ^res} = Codec.decode(r_bin)
 
     for action <- 6..9,

@@ -144,7 +144,7 @@ defmodule WorldServer.SovereigntyWireTest do
     }
   end
 
-  test "双 63 字节组织名的主权摘要保留完整码点与省略号，帧 58 可读", ctx do
+  test "双 63 字节组织名的主权摘要保留完整码点与省略号，帧 68 可读", ctx do
     alias MmoContracts.Session
     cid = 7722
     Repo.insert!(%Character{id: cid, name: "远山", kind: "player", account: cid})
@@ -157,7 +157,7 @@ defmodule WorldServer.SovereigntyWireTest do
     assert view.actor_chain_text == String.duplicate("星", 21) <> " · " <> String.duplicate("雪", 19) <> "…"
     id = %Session.Identity{session_epoch: 1, scene_id: 2, scene_epoch: 3}
     msg = struct!(Session.SovereigntyView, Map.merge(view, %{identity: id, request_id: 3}))
-    assert {:ok, <<255, 1::16, 1, 58, _::binary>> = bytes} = Session.Codec.encode(msg)
+    assert {:ok, <<255, 1::16, 1, 68, _::binary>> = bytes} = Session.Codec.encode(msg)
     assert {:ok, ^msg} = Session.Codec.decode(bytes)
   end
 

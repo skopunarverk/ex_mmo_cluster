@@ -3,8 +3,8 @@ defmodule MmoContracts.EquipmentWireTest do
   alias MmoContracts.Session
   alias Session.Codec
   @id %Session.Identity{session_epoch: 1, scene_id: 2, scene_epoch: 3}
-  test "Hello 68 装备请求与回执" do
-    assert Codec.protocol_version() == 68
+  test "Hello 69 装备请求与回执" do
+    assert Codec.protocol_version() == 69
     q = %Session.EquipmentQuery{identity: @id, request_id: 7}
 
     a = %Session.EquipmentAction{

@@ -31,9 +31,11 @@ defmodule MmoContracts.Session.Codec do
   # Hello 66：控制流追加载具动作、回执和视野复制（38..42），旧帧布局不变。
   # Hello 67：玩法闭环线协议——控制流追加物品库存与制作（43..46）、权威探矿（47..48）、
   #           蓝图商业授权与法术抄本交易（49..50），既有帧 1..42 字节布局不变。
-  # Hello 68：装备、消耗品与持续效果（51..55），国家主权 32 m 分区、主权核心（SovHub）、公会宣战与心血保护（57..60），
-  #           以及组织治理查询/视图/动作/回执（63..66）；既有帧布局不变。
-  @protocol_version 68
+  # Hello 68：装备、消耗品与持续效果控制流 51..55。
+  # Hello 69：统一服务入口与委托板（56..61），组织治理查询/视图/动作/回执（63..66），
+  #           国家主权 32 m 分区、主权核心（SovHub）、公会宣战与心血保护（67..70）；
+  #           结构快照追加 RGB444 与贴面编号，状态增量追加 RGB444；既有帧布局不变。
+  @protocol_version 69
   @max_weather_frame_span_us 86_400_000_000
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
@@ -258,6 +260,36 @@ defmodule MmoContracts.Session.Codec do
          kind: :u8,
          sovereign_id: :u64
        ]}
+
+  @service_endpoint_entry {:struct, Session.ServiceEndpointEntry,
+                           [
+                             endpoint_id: :utf8,
+                             carrier_kind: :u8,
+                             service_kind: :u8,
+                             target_id: :utf8,
+                             label: :utf8,
+                             reach_m: :f64,
+                             carrier_entity_id: :u64,
+                             core_x: :i64,
+                             core_y: :i64,
+                             core_z: :i64
+                           ]}
+  @order_commission_entry {:struct, Session.OrderCommissionEntry,
+                           [
+                             commission_key: :utf8,
+                             title: :utf8,
+                             region_name: :utf8,
+                             issuer_name: :utf8,
+                             description: :utf8,
+                             min_rank: :u8,
+                             gross_bounty: :u64,
+                             service_fee_bps: :u16,
+                             reputation_reward: :i32,
+                             party_shared_rep: :u8,
+                             accepted: :u8,
+                             ready_to_turn_in: :u8,
+                             objectives_text: :utf8
+                           ]}
 
   @m1_messages %{
     1 =>
@@ -853,56 +885,56 @@ defmodule MmoContracts.Session.Codec do
          total_armor_bonus: :f64,
          total_coherence_bonus: :f64
        ]},
-    # Hello 68 扩展：国家主权 32 m 分区、主权核心（SovHub）、公会宣战与心血保护实时同步（57..60）。
+    # Hello 69：统一服务入口目录（56..57）与冒险者公会委托板（58..61）。
+    56 => {Session.ServiceDirectoryQuery, [identity: :identity, request_id: :u64]},
     57 =>
-      {Session.SovereigntyQuery,
+      {Session.ServiceDirectory,
        [
          identity: :identity,
          request_id: :u64,
-         world_id: :utf8,
-         zone_x: :i32,
-         zone_z: :i32,
-         radius_units: :u8
+         endpoints: {:array, :u16, @service_endpoint_entry}
        ]},
     58 =>
-      {Session.SovereigntyView,
-       [
-         identity: :identity,
-         request_id: :u64,
-         world_id: :utf8,
-         actor_chain_text: :utf8,
-         can_declare_war: :u8,
-         current_utc_hour: :u8,
-         zones: {:array, :u16, @sovereignty_zone_entry},
-         hubs: {:array, :u16, @sovereignty_hub_entry},
-         wars: {:array, :u16, @guild_war_entry},
-         frozen_plots: {:array, :u16, @frozen_plot_entry},
-         vaults: {:array, :u16, @plot_vault_entry}
-       ]},
+      {Session.OrderBoardQuery, [identity: :identity, request_id: :u64, target_id: :utf8]},
     59 =>
-      {Session.SovereigntyAction,
+      {Session.OrderBoardView,
        [
          identity: :identity,
          request_id: :u64,
-         world_id: :utf8,
-         action: :u8,
-         target_id: :u64,
-         amount: :u64,
-         param_a: :i32,
-         param_b: :i32,
-         text_param: :utf8
+         order_id: :u64,
+         order_name: :utf8,
+         character_name: :utf8,
+         political_chain: :utf8,
+         registered: :u8,
+         rank: :u8,
+         reputation: :i32,
+         suspended: :u8,
+         in_enclave: :u8,
+         enclave_name: :utf8,
+         commissions: {:array, :u16, @order_commission_entry}
        ]},
     60 =>
-      {Session.SovereigntyResult,
+      {Session.OrderBoardAction,
+       [
+         identity: :identity,
+         request_id: :u64,
+         target_id: :utf8,
+         action: :u8,
+         commission_key: :utf8
+       ]},
+    61 =>
+      {Session.OrderBoardResult,
        [
          identity: :identity,
          request_id: :u64,
          ok: :u8,
-         action: :u8,
          reason: :utf8,
-         target_id: :u64,
+         rank: :u8,
+         reputation: :i32,
+         payout: :u64,
          balance: :u64
        ]},
+    # 组织治理查询/视图/动作/回执（63..66）。
     63 =>
       {Session.OrgQuery,
        [
@@ -944,6 +976,56 @@ defmodule MmoContracts.Session.Codec do
        ]},
     66 =>
       {Session.OrgResult,
+       [
+         identity: :identity,
+         request_id: :u64,
+         ok: :u8,
+         action: :u8,
+         reason: :utf8,
+         target_id: :u64,
+         balance: :u64
+       ]},
+    # 国家主权 32 m 分区、主权核心（SovHub）、公会宣战与心血保护实时同步（67..70）。
+    67 =>
+      {Session.SovereigntyQuery,
+       [
+         identity: :identity,
+         request_id: :u64,
+         world_id: :utf8,
+         zone_x: :i32,
+         zone_z: :i32,
+         radius_units: :u8
+       ]},
+    68 =>
+      {Session.SovereigntyView,
+       [
+         identity: :identity,
+         request_id: :u64,
+         world_id: :utf8,
+         actor_chain_text: :utf8,
+         can_declare_war: :u8,
+         current_utc_hour: :u8,
+         zones: {:array, :u16, @sovereignty_zone_entry},
+         hubs: {:array, :u16, @sovereignty_hub_entry},
+         wars: {:array, :u16, @guild_war_entry},
+         frozen_plots: {:array, :u16, @frozen_plot_entry},
+         vaults: {:array, :u16, @plot_vault_entry}
+       ]},
+    69 =>
+      {Session.SovereigntyAction,
+       [
+         identity: :identity,
+         request_id: :u64,
+         world_id: :utf8,
+         action: :u8,
+         target_id: :u64,
+         amount: :u64,
+         param_a: :i32,
+         param_b: :i32,
+         text_param: :utf8
+       ]},
+    70 =>
+      {Session.SovereigntyResult,
        [
          identity: :identity,
          request_id: :u64,
@@ -1561,6 +1643,66 @@ defmodule MmoContracts.Session.Codec do
     :ok
   end
 
+  defp accept_m1(%Session.ServiceDirectory{endpoints: endpoints}) do
+    true = length(endpoints) <= MmoContracts.Services.max_endpoints()
+
+    Enum.each(endpoints, fn %Session.ServiceEndpointEntry{} = e ->
+      true =
+        MmoContracts.Services.valid_endpoint_text?(e.endpoint_id, e.target_id, e.label) and
+          e.carrier_kind in 1..2 and
+          e.service_kind in 1..2 and
+          MmoContracts.Services.valid_reach?(e.reach_m) and
+          if(e.carrier_kind == 2, do: e.carrier_entity_id > 0, else: e.carrier_entity_id == 0)
+    end)
+
+    :ok
+  end
+
+  defp accept_m1(%Session.OrderBoardQuery{target_id: target_id}) do
+    true = byte_size(target_id) <= 64
+    :ok
+  end
+
+  defp accept_m1(%Session.OrderBoardView{} = v) do
+    true =
+      MmoContracts.Services.valid_board_text?(v) and
+        v.registered in 0..1 and
+        v.rank in 0..6 and
+        v.suspended in 0..1 and
+        v.in_enclave in 0..1 and
+        length(v.commissions) <= MmoContracts.Services.max_commissions()
+
+    Enum.each(v.commissions, fn %Session.OrderCommissionEntry{} = c ->
+      true =
+        MmoContracts.Services.valid_commission?(c) and
+          c.party_shared_rep in 0..1 and
+          c.accepted in 0..1 and
+          c.ready_to_turn_in in 0..1
+    end)
+
+    :ok
+  end
+
+  defp accept_m1(%Session.OrderBoardAction{} = a) do
+    true =
+      byte_size(a.target_id) <= 64 and
+        a.action in 1..4 and
+        byte_size(a.commission_key) <= 64 and
+        if(a.action in 3..4, do: byte_size(a.commission_key) > 0, else: true)
+
+    :ok
+  end
+
+  defp accept_m1(%Session.OrderBoardResult{} = r) do
+    true =
+      r.ok in 0..1 and
+        byte_size(r.reason) in 1..128 and
+        r.rank in 0..6 and
+        if(r.ok == 1, do: r.reason == "ok", else: r.reason != "ok")
+
+    :ok
+  end
+
   defp accept_m1(%Session.SovereigntyQuery{world_id: world_id}) do
     true = byte_size(world_id) <= 64
     :ok
@@ -1672,7 +1814,6 @@ defmodule MmoContracts.Session.Codec do
 
     :ok
   end
-
   defp accept_m1(_), do: :ok
 
   defp org_text?(text), do: byte_size(text) <= 65535 and String.valid?(text)

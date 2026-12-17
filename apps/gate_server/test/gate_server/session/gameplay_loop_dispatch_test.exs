@@ -109,6 +109,60 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
     end
   end
 
+  test "静止连接经真实 World 收到柜台安装、挖除与复原后的完整目录", %{world: w, state: state, id: id} do
+    # 传输与编辑 worker 用本进程邮箱替代，真实连接回调组装派发上下文。
+    alias GateServer.Session.QuicConnection
+
+    conn = %QuicConnection{
+      identity: id,
+      cid: state.cid,
+      voxim_overlay: true,
+      route: %{world_ref: w, scene_ref: nil},
+      edit_worker: self(),
+      reliable: %{1 => :queue.new()}
+    }
+
+    assert {:ok, _} =
+             Dispatch.handle(
+               {:service_directory_query,
+                %Session.ServiceDirectoryQuery{identity: id, request_id: 1}},
+               state
+             )
+
+    assert_receive {:service_anchor_source, ^w} = source
+    {:noreply, conn} = QuicConnection.handle_info(source, conn)
+    assert_receive {:mmo_reliable, ^id, 1, %Session.ServiceDirectory{endpoints: []}}
+    cell = {1, 2, 1}
+    assert {:ok, _} = World.apply_edits(w, [{cell, 11}])
+
+    anchor = %{
+      scene_id: 1,
+      id: "counter",
+      service_kind: :market,
+      target_id: "qinglan_market",
+      label: "柜台",
+      core: {8, 16, 8}
+    }
+
+    assert {:ok, _} = World.service_anchor_install(w, "counter", anchor)
+
+    for {material, expected} <- [{nil, ["anchor:counter"]}, {0, []}, {11, ["anchor:counter"]}] do
+      if material != nil, do: assert({:ok, _} = World.apply_edits(w, [{cell, material}]))
+      assert_receive {:service_anchors_changed, ^w} = changed
+      assert {:noreply, _} = QuicConnection.handle_info(changed, conn)
+
+      assert_receive {{:service_directory_query, %Session.ServiceDirectoryQuery{request_id: 0}} =
+                        event, ctx, _}
+
+      assert {:ok, _} = Dispatch.handle(event, ctx)
+
+      assert_receive {:mmo_reliable, ^id, 1,
+                      %Session.ServiceDirectory{request_id: 0, endpoints: entries}}
+
+      assert Enum.map(entries, & &1.endpoint_id) == expected
+    end
+  end
+
   test "ItemQuery、ItemCraftAction（成功+冷锻台拒绝）、ProspectAction 与 CreativeLicenseAction 闭环", %{
     world: w,
     state: state,

@@ -476,7 +476,8 @@ defmodule VoxelRegion.MagicStructureTest do
              status: [],
              failed_segments: 0,
              temperature_k: 0.0,
-             glow_w: 100.0
+             glow_w: 100.0,
+             glow_color: 0
            }
   end
 

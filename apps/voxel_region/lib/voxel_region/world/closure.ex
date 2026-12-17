@@ -36,6 +36,9 @@ defmodule VoxelRegion.World.Closure do
       {:parcel_install, 5},
       {:parcel_install, 6},
       {:beacon_install, 3},
+      {:service_anchor_install, 3},
+      {:service_anchor_directory, 0},
+      {:service_anchor_directory, 2},
       {:beacon_check_source, 3},
       {:beacon_check_destination, 4},
       {:clear_airway, 5},
@@ -383,6 +386,10 @@ defmodule VoxelRegion.World.Closure do
     do: box_macros({shift(lo, delta), shift(hi, delta)})
 
   defp seeds(state, {:beacon_install, _key, %{core: core}}), do: micro(state, [core])
+  defp seeds(state, {:service_anchor_directory, _pid}), do: seeds(state, :service_anchor_directory)
+  defp seeds(state, :service_anchor_directory), do: service_anchor_seeds(state, Map.keys(state.service_anchors))
+  defp seeds(state, {:service_anchor_install, _key, %{core: {x, y, z} = core}})
+       when is_integer(x) and is_integer(y) and is_integer(z), do: micro(state, [core])
 
   defp seeds(state, {:beacon_check_source, _actor, id}), do: beacons(state, [id])
   defp seeds(state, {:beacon_check_destination, _cid, id, _opts}), do: beacons(state, [id])
@@ -535,6 +542,11 @@ defmodule VoxelRegion.World.Closure do
   def beacon_seeds(state, ids) do
     cores = for id <- ids, {:ok, beacon} <- [Map.fetch(state.beacons, id)], do: beacon.core
     micro(state, cores)
+  end
+
+  @doc "用锚点微格生成页种子，交给 Pages 扩展整件预制件的依赖。"
+  def service_anchor_seeds(state, ids) do
+    micro(state, for(id <- ids, do: Map.fetch!(state.service_anchors,id).core))
   end
 
   defp micro(_state, points),

@@ -1047,9 +1047,9 @@ defmodule VoxelRegion.World.Casting do
     end
   end
 
-  @doc "按建造者当前能力、位置和余额接纳固定热术。由放置事务统一提交扣费、结构和脚下废热。"
-  def install_thermal(state, id, %{controller: :player} = actor,
-        %Program{groups: [group]} = program, launch) do
+  @doc "按建造者当前能力、位置和余额逐个接纳固定术式。由放置事务统一提交扣费、结构和脚下废热。"
+  def install_mounted(state, id, %{controller: :player} = actor,
+        %Program{groups: [group]} = program, launch, kind) do
     distance = VoxelRegion.MechanismVector.norm(VoxelRegion.MechanismVector.sub(actor.eye, launch.rest))
     quote = Cost.quote_structure(program, state.magic, site(state, actor, distance))
     balance = balance_mj(state, actor.cid)
@@ -1057,7 +1057,7 @@ defmodule VoxelRegion.World.Casting do
       MmoContracts.ServerTime.server_us(state.server_clock), Map.get(actor, :combat_scope))
 
     with :ok <- numeric_checks(quote),
-         true <- quote.e_th0_mj > 0 or {:error, :invalid_thermal_host},
+         true <- kind == :indicator or quote.e_th0_mj > 0 or {:error, :invalid_thermal_host},
          nil <- Cost.staged_failure(quote, balance, resolution_eff(state, actor)),
          :ok <- MagicAdmission.admit(state, actor, program),
          {:ok, foot, state} <- foot_target(state, actor),
@@ -1074,7 +1074,7 @@ defmodule VoxelRegion.World.Casting do
     end
   end
 
-  def install_thermal(_, _, _, _, _), do: {:error, :caster_required}
+  def install_mounted(_, _, _, _, _, _), do: {:error, :caster_required}
 
   defp create_structure(thermal, foot, s, entry, quote) do
     created_mj = Structures.stored_mj(%{s.id => entry})

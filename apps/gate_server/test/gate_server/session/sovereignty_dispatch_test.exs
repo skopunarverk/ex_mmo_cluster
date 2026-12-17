@@ -1,5 +1,5 @@
 defmodule GateServer.Session.SovereigntyDispatchTest do
-  @moduledoc "Hello 68 GateServer.Session.Dispatch 国家主权实时查询与动作派发测试（kind 57..60）。"
+  @moduledoc "Hello 69 GateServer.Session.Dispatch 国家主权实时查询与动作派发测试（kind 67..70）。"
   use ExUnit.Case, async: true
 
   alias GateServer.Session.Dispatch

@@ -13,11 +13,20 @@ defmodule VoxelRegion.Magic.CouplingProgram do
 
   # 旧版兼容性测试使用的历史目录，不参与挂点编译。
   @base_digest "596cab4c4a7e174bb35c71e3f8e2dc612ca0283e11ef1ac1b81353c95aeaeb06"
-  # VXPD v7、v8 原始术式按冻结的生产目录读回。更新当前目录时旧蓝图仍可解码。
+  # VXPD v7–v9 原始术式按冻结的生产目录读回。更新当前目录时旧蓝图仍可解码。
   @authored_digests [
-    Base.decode16!("7903d8e8dd88e03cb874ea419f4c0aadcec02090ae97f8cafa0de161932dc4b8", case: :lower),
-    Base.decode16!("000dd48c1c0bd6001d4fe0d93803020783c2e3422b9f8045d988716d200b44d2", case: :lower),
-    Base.decode16!("8d1d4310478f8aa8af0d92412a90285a903ba7438e4fc8be545ca9016cd9a5be", case: :lower)
+    Base.decode16!("c93b455e88d5006496a49fb21f7da1c0b8ed8006e17a4b348d819bdf3280954b",
+      case: :lower
+    ),
+    Base.decode16!("7903d8e8dd88e03cb874ea419f4c0aadcec02090ae97f8cafa0de161932dc4b8",
+      case: :lower
+    ),
+    Base.decode16!("000dd48c1c0bd6001d4fe0d93803020783c2e3422b9f8045d988716d200b44d2",
+      case: :lower
+    ),
+    Base.decode16!("8d1d4310478f8aa8af0d92412a90285a903ba7438e4fc8be545ca9016cd9a5be",
+      case: :lower
+    )
   ]
   @mass 66
   @damping 67
@@ -34,7 +43,7 @@ defmodule VoxelRegion.Magic.CouplingProgram do
   @spec base_path() :: Path.t()
   def base_path, do: Path.join(Path.dirname(Catalog.published_path()), "#{@base_digest}.json")
 
-  @doc "按 v7、v8 定义中冻结的生产目录摘要读回原始语义。"
+  @doc "按 v7–v9 定义中冻结的生产目录摘要读回原始语义。"
   def authored_catalog(digest) when digest in @authored_digests do
     file = Base.encode16(digest, case: :lower) <> ".json"
     catalog = Catalog.load(Path.join(Path.dirname(Catalog.published_path()), file))
@@ -74,7 +83,7 @@ defmodule VoxelRegion.Magic.CouplingProgram do
          {:ok, q} <- fixed(args, :q_j_kg, 1000, -32_768_000..32_767_999),
          {:ok, b} <- fixed(args, :b_per_s, 100, 0..10_000),
          {:ok, size} <- fixed(args, :size_mm, 1, 0..65_535),
-         {:ok, energy} <- dec(args[:energy_j], 0) do
+         {:ok, energy} <- positive_dec(args[:energy_j], :energy_j) do
       quality = encode_quality(r, q, b)
 
       {:ok, encode(size, quality, energy)}
@@ -86,8 +95,8 @@ defmodule VoxelRegion.Magic.CouplingProgram do
 
   @doc "用正式发光符号 16 构造独立的表面发光驱动，功率与装载均按十进槽校验。"
   def glow(catalog, power_w, energy_j, id) do
-    with {:ok, power} <- encode_power(power_w),
-         {:ok, energy} <- dec(energy_j, 0),
+    with {:ok, power} <- positive_dec(power_w, :glow_w),
+         {:ok, energy} <- positive_dec(energy_j, :energy_j),
          bytes = encode(250, <<1, 16::16, power::binary>>, energy),
          {:ok, %{groups: [group]}, nil, quote} <- checked(catalog, bytes, :glow) do
       drive = Structure.new(id, group, quote, 0)
@@ -99,7 +108,8 @@ defmodule VoxelRegion.Magic.CouplingProgram do
   end
 
   @doc "按原 IR 验签与报价。保留源组供每次安装建构，功率及储能字段只作一致性检查。"
-  def authored_glow(%Catalog{digest: digest} = catalog, bytes, w, j) when digest in @authored_digests do
+  def authored_glow(%Catalog{digest: digest} = catalog, bytes, w, j)
+      when digest in @authored_digests do
     with {:ok, %{groups: [group]}, target_w, quote} <- checked(catalog, bytes, {:authored, w, j}) do
       # 初始功率受报价的容量检查约束。响应的目标也须在吞吐内，避免运行时裁剪。
       if target_w <= quote.phi_cap_w,
@@ -108,29 +118,84 @@ defmodule VoxelRegion.Magic.CouplingProgram do
     end
   end
 
+  @doc "按冻结目录校验贴面指示术式，逐条检查主响应与备用响应的调光吞吐。"
+  def authored_indicator(%Catalog{digest: digest} = catalog, bytes, w, j)
+      when digest in @authored_digests and is_binary(bytes) and w in 0..0xFFFFFFFF and
+             j in 1..0xFFFFFFFF do
+    with {:ok, %{groups: [group]} = program, peak, quote} <-
+           checked(catalog, bytes, {:indicator, w, j}) do
+      if peak <= quote.phi_cap_w,
+        do: {:ok, %{digest: digest, bytes: bytes, program: program, group: group, quote: quote}},
+        else: {:error, :throughput}
+    end
+  end
+
+  def authored_indicator(_, _, _, _), do: {:error, :unsupported_program}
+
+  @doc "按贴面灯的发布约束复核存档中可执行的能力及主备响应。熄灯仍保留发光能力。"
+  def valid_indicator?(%Structure{glow_capable: true} = s) do
+    s.c_th_j_per_k == nil and s.e_th_mj == 0 and not s.cold_port and s.kinetic_mj == 0 and
+      s.contact_layer == nil and s.rate_mods == %{} and s.activity == nil and
+      s.anima_enabled == nil and s.absorber == nil and s.harvest_enabled == nil and
+      s.receive_enabled == nil and s.appearance == nil and s.hinge == nil and
+      s.vent == nil and s.fold == nil and
+      match?({:ok, peak} when peak <= s.phi_cap_w, indicator_peak(s.rules, s.glow_w))
+  end
+
+  def valid_indicator?(_), do: false
+
+  defp indicator_peak(rules, w) when length(rules) <= 4 do
+    # 固定件只执行调光。备用响应与主响应受同一白名单和峰值吞吐约束。
+    rules
+    |> Enum.flat_map(&(&1.responses ++ List.wrap(&1.backup_response)))
+    |> Enum.reduce_while({:ok, w}, fn
+      %{id: "resp.adjust", params: %{"knob_id" => "glow.color"}}, acc ->
+        {:cont, acc}
+
+      %{id: "resp.adjust", params: %{"knob_id" => "glow.power", "value_raw" => target}},
+      {:ok, peak} ->
+        {:cont, {:ok, max(peak, target)}}
+
+      _, _ ->
+        {:halt, {:error, :unsupported_program}}
+    end)
+  end
+
+  defp indicator_peak(_, _), do: {:error, :unsupported_program}
+
+  @doc "编译温区灯的无质量球形拟态，复用挂点功率和装载的精确十进编码。"
+  def indicator_bytes(size, w, j, rules) do
+    with {:ok, power} <- positive_dec(w, :glow_w),
+         {:ok, energy} <- positive_dec(j, :energy_j) do
+      {:ok, encode(size, <<1, 16::16, power::binary>>, energy, rules)}
+    end
+  end
+
   @doc "按原程序核对热板装载与建构报价。准入使用完整程序，挂点不接受冷源或零显热。"
-  def authored_thermal(%Catalog{digest: digest} = catalog, bytes, j) when digest in @authored_digests do
+  def authored_thermal(%Catalog{digest: digest} = catalog, bytes, j)
+      when digest in @authored_digests do
     with {:ok, %{groups: [group]} = program, nil, quote} <- checked(catalog, bytes, {:thermal, j}) do
       if quote.e_th0_mj > 0 do
-        {:ok, %{digest: catalog.digest, bytes: bytes, program: program, group: group, quote: quote}}
+        {:ok,
+         %{digest: catalog.digest, bytes: bytes, program: program, group: group, quote: quote}}
       else
         {:error, :unsupported_program}
       end
     end
   end
 
-  defp encode_power(w) do
-    case dec(w, 0) do
-      {:ok, _} = ok -> ok
-      _ -> {:error, {:invalid_parameter, :glow_w}}
+  defp positive_dec(value, key) do
+    case Program.encode_dec(value) do
+      {:ok, _} = ok when value > 0 -> ok
+      _ -> {:error, {:invalid_parameter, key}}
     end
   end
 
-  defp encode(size, quality, energy) do
-    # 〈附〉指向表面（无前组引用），〈形〉为球，无质量槽值，〈蓄〉后不附动作与规则。
+  defp encode(size, quality, energy, rules \\ <<0>>) do
+    # 〈附〉指向表面（无前组引用），〈形〉为球，无质量槽值，〈蓄〉后无运动指令，规则按传入顺序排列。
 
     <<2, 1, 1, 8::16, 0xFF, 0, 1, 2::16, 0, size::16, 0::48, quality::binary, 1, 27::16,
-      energy::binary, 0, 0>>
+      energy::binary, 0, rules::binary>>
   end
 
   defp fixed(args, key, scale, first..last//1) do
@@ -143,14 +208,6 @@ defmodule VoxelRegion.Magic.CouplingProgram do
       {:error, {:invalid_parameter, key}}
     end
   end
-
-  # IR v2 的 dec 用最小十进指数，尾数不超过 12 位。禁止把不可表示的储能截断。
-  defp dec(j, e) when is_integer(j) and j in 1..4095, do: {:ok, <<e::4, j::12>>}
-
-  defp dec(j, e) when is_integer(j) and j > 4095 and rem(j, 10) == 0 and e < 15,
-    do: dec(div(j, 10), e + 1)
-
-  defp dec(_, _), do: {:error, {:invalid_parameter, :energy_j}}
 
   defp encode_quality(r, 0, b) when b > 0, do: <<1, @damping::16, r::16, b::16>>
 
@@ -230,6 +287,19 @@ defmodule VoxelRegion.Magic.CouplingProgram do
         {:error, :unsupported_program}
     end
   end
+
+  defp unit({:indicator, w, j}, %Program.Group{
+         form_anchor: %{id: anchor},
+         ref_anchors: [],
+         motion: [],
+         shape: [%{id: "form.semblance", params: %{"shape" => shape, "mass_g" => nil}}],
+         quality: [%{id: "cpl.glow", params: %{"power_w" => w}}],
+         energy: [%{id: "energy.load", params: %{"energy_mj" => energy}}],
+         rules: rules
+       })
+       when anchor in ["anchor.hand", "anchor.surface"] and shape in ["sphere", "plate"] and
+              energy == j * 1000,
+       do: indicator_peak(rules, w)
 
   defp unit({:thermal, j}, %Program.Group{
          form_anchor: %{id: anchor},

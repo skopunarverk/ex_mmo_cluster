@@ -526,6 +526,155 @@ defmodule GateServer.Session.Dispatch do
     {:ok, state}
   end
 
+  # Hello 69：统一服务入口目录（汇总当前 Scene 完好物理设施锚点 + 在线绑定功能 NPC）。
+  def handle({:service_directory_query, request}, %{status: :in_scene, cid: cid} = state) do
+    {gate, _} = state.sink.ref
+    dir_mod = Map.get(state, :service_directory_mod, WorldServer.ServiceDirectory)
+
+    opts = [directory_subscriber: gate] ++ directory_context(state)
+
+    case dir_mod.list_for_scene(state.identity.scene_id, opts) do
+      {:ok, entries} ->
+        emit(state, "services.directory", %{
+          cid: cid,
+          request_id: request.request_id,
+          count: length(entries)
+        })
+
+        Sink.reliable(gate, state.identity, :control, %MmoContracts.Session.ServiceDirectory{
+          identity: state.identity,
+          request_id: request.request_id,
+          endpoints: entries
+        })
+
+      {:error, reason} ->
+        Logger.warning(
+          "service_directory_failed cid=#{cid} scene=#{state.identity.scene_id} reason=#{inspect(reason)}"
+        )
+
+        emit(state, "services.directory_failed", %{
+          cid: cid,
+          request_id: request.request_id,
+          reason: reason
+        })
+
+        send(gate, {:service_directory_failed, state.identity, request.request_id})
+    end
+
+    {:ok, state}
+  end
+
+  # Hello 69：查询公共行会（冒险者公会）档案与委托板。
+  def handle({:order_board_query, request}, %{status: :in_scene, cid: cid} = state) do
+    {gate, _} = state.sink.ref
+    orders_mod = Map.get(state, :orders_mod, WorldServer.Orders)
+
+    with {:ok, opts} <- service_context_opts(state),
+         {:ok, view} <- orders_mod.query_board(cid, request.target_id, opts),
+         :ok <- send_order_board_view(gate, state.identity, request.request_id, view) do
+      :ok
+    else
+      {:error, reason} ->
+        Sink.reliable(gate, state.identity, :control, %MmoContracts.Session.OrderBoardResult{
+          identity: state.identity,
+          request_id: request.request_id,
+          ok: 0,
+          reason: to_string(reason),
+          rank: 0,
+          reputation: 0,
+          payout: 0,
+          balance: 0
+        })
+    end
+
+    {:ok, state}
+  end
+
+  # Hello 69：执行公共行会动作（注册 / 晋升 / 接取委托 / 交付委托），成功后自动推最新委托板与钱包余额。
+  def handle({:order_board_action, request}, %{status: :in_scene, cid: cid} = state) do
+    {gate, _} = state.sink.ref
+    orders_mod = Map.get(state, :orders_mod, WorldServer.Orders)
+
+    with {:ok, opts} <- service_context_opts(state),
+         {:ok, res} <-
+           orders_mod.execute_action(
+             cid,
+             request.target_id,
+             request.action,
+             request.commission_key,
+             opts
+           ),
+         :ok <- MmoContracts.Services.check_reputation(res.reputation) do
+      replayed = Map.get(res, :replayed, false)
+      payout = if replayed, do: 0, else: res.payout
+
+      Sink.reliable(gate, state.identity, :control, %MmoContracts.Session.OrderBoardResult{
+        identity: state.identity,
+        request_id: request.request_id,
+        ok: 1,
+        reason: "ok",
+        rank: res.rank,
+        reputation: res.reputation,
+        payout: payout,
+        balance: res.balance
+      })
+
+      if payout > 0 do
+        %{balance: balance, revision: revision} = read_wallet(state, cid)
+
+        Sink.reliable(gate, state.identity, :control, %MmoContracts.Session.WalletState{
+          identity: state.identity,
+          balance: balance,
+          revision: revision
+        })
+      end
+
+      with {:ok, view} <- orders_mod.query_board(cid, request.target_id, opts),
+           :ok <- send_order_board_view(gate, state.identity, request.request_id, view) do
+        :ok
+      else
+        {:error, reason} ->
+          Logger.warning("order_board_refresh_failed cid=#{cid} reason=#{inspect(reason)}")
+      end
+
+      emit(state, "orders.action", %{
+        cid: cid,
+        request_id: request.request_id,
+        action: request.action,
+        commission_key: request.commission_key,
+        ok: 1,
+        rank: res.rank,
+        replayed: replayed,
+        payout: payout
+      })
+    else
+      {:error, reason} ->
+        reason_str = to_string(reason)
+
+        Sink.reliable(gate, state.identity, :control, %MmoContracts.Session.OrderBoardResult{
+          identity: state.identity,
+          request_id: request.request_id,
+          ok: 0,
+          reason: reason_str,
+          rank: 0,
+          reputation: 0,
+          payout: 0,
+          balance: 0
+        })
+
+        emit(state, "orders.action", %{
+          cid: cid,
+          request_id: request.request_id,
+          action: request.action,
+          commission_key: request.commission_key,
+          ok: 0,
+          reason: reason_str
+        })
+    end
+
+    {:ok, state}
+  end
+
   def handle({:org_query, request}, %{status: :in_scene} = state) do
     send_org_view(state, request.request_id)
     {:ok, state}
@@ -546,7 +695,7 @@ defmodule GateServer.Session.Dispatch do
     {:ok, state}
   end
 
-  # Hello 68 扩展：查询国家主权 32 m 行政分区、主权核心、宣战、冻结地块与安全寄存库快照。
+  # 查询国家主权 32 m 行政分区、主权核心、宣战、冻结地块与安全寄存库快照。
   def handle({:sovereignty_query, request}, %{status: :in_scene, cid: cid} = state) do
     {gate, _} = state.sink.ref
     sov_wire_mod = Map.get(state, :sovereignty_wire_mod, WorldServer.Sovereignty.Wire)
@@ -577,7 +726,7 @@ defmodule GateServer.Session.Dispatch do
     {:ok, state}
   end
 
-  # Hello 68 扩展：执行主权指挥台操作（补燃料 / 争夺核心 / 宣战 / 续费 / 打包撤离），成功后热推最新主权视图。
+  # 执行主权指挥台操作（补燃料 / 争夺核心 / 宣战 / 续费 / 打包撤离），成功后热推最新主权视图。
   def handle({:sovereignty_action, request}, %{status: :in_scene, cid: cid} = state) do
     {gate, _} = state.sink.ref
     sov_wire_mod = Map.get(state, :sovereignty_wire_mod, WorldServer.Sovereignty.Wire)
@@ -660,17 +809,15 @@ defmodule GateServer.Session.Dispatch do
     market_mod = Map.get(state, :market_mod, WorldServer.Market)
     {gate, _} = state.sink.ref
 
-    opts =
-      [
-        asset_kind: request.asset_kind,
-        asset_id: request.asset_id,
-        scene_id: state.identity.scene_id
-      ] ++ player_position_opt(state)
-
-    case market_mod.query(request.hub_id, cid, opts) do
-      {:ok, view} ->
-        send_market_view(gate, state.identity, request.request_id, view)
-
+    with {:ok, opts} <- service_context_opts(state),
+         {:ok, view} <-
+           market_mod.query(
+             request.hub_id,
+             cid,
+             [asset_kind: request.asset_kind, asset_id: request.asset_id] ++ opts
+           ) do
+      send_market_view(gate, state.identity, request.request_id, view)
+    else
       {:error, reason} ->
         send_market_result(
           gate,
@@ -692,13 +839,6 @@ defmodule GateServer.Session.Dispatch do
     market_mod = Map.get(state, :market_mod, WorldServer.Market)
     {gate, _} = state.sink.ref
 
-    opts =
-      [
-        scene_id: state.identity.scene_id,
-        world_ref: Map.get(state, :world_ref),
-        world_mod: Map.get(state, :world_mod, VoxelRegion.World)
-      ] ++ player_position_opt(state)
-
     req_map = %{
       hub_id: request.hub_id,
       cid: cid,
@@ -711,50 +851,50 @@ defmodule GateServer.Session.Dispatch do
       quantity: request.quantity
     }
 
-    case market_mod.execute(req_map, opts) do
-      {:ok, res} ->
-        send_market_result(
-          gate,
-          state.identity,
-          request.request_id,
-          0,
-          "ok",
-          res.order_id,
-          res.filled_qty,
-          res.balance,
-          res.world_seq
-        )
+    with {:ok, opts} <- service_context_opts(state),
+         {:ok, res} <- market_mod.execute(req_map, opts) do
+      send_market_result(
+        gate,
+        state.identity,
+        request.request_id,
+        0,
+        "ok",
+        res.order_id,
+        res.filled_qty,
+        res.balance,
+        res.world_seq
+      )
 
-        # 成功后向本端回推最新钱包余额、变动后的材料余额（若涉及 World）与刷新盘口。
-        %{balance: bal, revision: rev} = read_wallet(state, cid)
+      # 成功后向本端回推最新钱包余额、变动后的材料余额（若涉及 World）与刷新盘口。
+      %{balance: bal, revision: rev} = read_wallet(state, cid)
 
-        Sink.reliable(gate, state.identity, :control, %MmoContracts.Session.WalletState{
-          identity: state.identity,
-          balance: bal,
-          revision: rev
-        })
+      Sink.reliable(gate, state.identity, :control, %MmoContracts.Session.WalletState{
+        identity: state.identity,
+        balance: bal,
+        revision: rev
+      })
 
-        if res.world_seq > 0 and Map.get(state, :world_ref) != nil do
-          world_mod = Map.get(state, :world_mod, VoxelRegion.World)
+      if res.world_seq > 0 and Map.get(state, :world_ref) != nil do
+        world_mod = Map.get(state, :world_mod, VoxelRegion.World)
 
-          for row <- world_mod.material_balances(state.world_ref, cid) do
-            send_encoded(
-              state,
-              {:voxel_material_balance, Map.put(row, :request_id, request.request_id)}
-            )
-          end
+        for row <- world_mod.material_balances(state.world_ref, cid) do
+          send_encoded(
+            state,
+            {:voxel_material_balance, Map.put(row, :request_id, request.request_id)}
+          )
         end
+      end
 
-        emit(state, "economy.market_result", %{
-          request_id: request.request_id,
-          hub_id: request.hub_id,
-          action: request.action,
-          status: :ok,
-          order_id: res.order_id,
-          filled_qty: res.filled_qty,
-          world_seq: res.world_seq
-        })
-
+      emit(state, "economy.market_result", %{
+        request_id: request.request_id,
+        hub_id: request.hub_id,
+        action: request.action,
+        status: :ok,
+        order_id: res.order_id,
+        filled_qty: res.filled_qty,
+        world_seq: res.world_seq
+      })
+    else
       {:error, reason} ->
         reason_str = to_string(reason)
         send_market_result(gate, state.identity, request.request_id, 1, reason_str, 0, 0, 0)
@@ -776,16 +916,10 @@ defmodule GateServer.Session.Dispatch do
     contracts_mod = Map.get(state, :contracts_mod, WorldServer.Contracts)
     {gate, _} = state.sink.ref
 
-    opts =
-      [
-        scope: request.scope,
-        scene_id: state.identity.scene_id
-      ] ++ player_position_opt(state)
-
-    case contracts_mod.query(request.hub_id, cid, opts) do
-      {:ok, view} ->
-        send_contract_view(gate, state.identity, request.request_id, view)
-
+    with {:ok, opts} <- service_context_opts(state),
+         {:ok, view} <- contracts_mod.query(request.hub_id, cid, [scope: request.scope] ++ opts) do
+      send_contract_view(gate, state.identity, request.request_id, view)
+    else
       {:error, reason} ->
         send_contract_result(
           gate,
@@ -807,13 +941,6 @@ defmodule GateServer.Session.Dispatch do
     contracts_mod = Map.get(state, :contracts_mod, WorldServer.Contracts)
     {gate, _} = state.sink.ref
 
-    opts =
-      [
-        scene_id: state.identity.scene_id,
-        world_ref: Map.get(state, :world_ref),
-        world_mod: Map.get(state, :world_mod, VoxelRegion.World)
-      ] ++ player_position_opt(state)
-
     req_map = %{
       hub_id: request.hub_id,
       cid: cid,
@@ -830,47 +957,47 @@ defmodule GateServer.Session.Dispatch do
       ttl_hours: if(request.ttl_hours > 0, do: request.ttl_hours, else: 72)
     }
 
-    case contracts_mod.execute(req_map, opts) do
-      {:ok, res} ->
-        send_contract_result(
-          gate,
-          state.identity,
-          request.request_id,
-          0,
-          "ok",
-          res.contract_id,
-          res.balance,
-          res.world_seq
-        )
+    with {:ok, opts} <- service_context_opts(state),
+         {:ok, res} <- contracts_mod.execute(req_map, opts) do
+      send_contract_result(
+        gate,
+        state.identity,
+        request.request_id,
+        0,
+        "ok",
+        res.contract_id,
+        res.balance,
+        res.world_seq
+      )
 
-        %{balance: bal, revision: rev} = read_wallet(state, cid)
+      %{balance: bal, revision: rev} = read_wallet(state, cid)
 
-        Sink.reliable(gate, state.identity, :control, %MmoContracts.Session.WalletState{
-          identity: state.identity,
-          balance: bal,
-          revision: rev
-        })
+      Sink.reliable(gate, state.identity, :control, %MmoContracts.Session.WalletState{
+        identity: state.identity,
+        balance: bal,
+        revision: rev
+      })
 
-        if res.world_seq > 0 and Map.get(state, :world_ref) != nil do
-          world_mod = Map.get(state, :world_mod, VoxelRegion.World)
+      if res.world_seq > 0 and Map.get(state, :world_ref) != nil do
+        world_mod = Map.get(state, :world_mod, VoxelRegion.World)
 
-          for row <- world_mod.material_balances(state.world_ref, cid) do
-            send_encoded(
-              state,
-              {:voxel_material_balance, Map.put(row, :request_id, request.request_id)}
-            )
-          end
+        for row <- world_mod.material_balances(state.world_ref, cid) do
+          send_encoded(
+            state,
+            {:voxel_material_balance, Map.put(row, :request_id, request.request_id)}
+          )
         end
+      end
 
-        emit(state, "economy.contract_result", %{
-          request_id: request.request_id,
-          hub_id: request.hub_id,
-          action: request.action,
-          status: :ok,
-          contract_id: res.contract_id,
-          world_seq: res.world_seq
-        })
-
+      emit(state, "economy.contract_result", %{
+        request_id: request.request_id,
+        hub_id: request.hub_id,
+        action: request.action,
+        status: :ok,
+        contract_id: res.contract_id,
+        world_seq: res.world_seq
+      })
+    else
       {:error, reason} ->
         reason_str = to_string(reason)
         send_contract_result(gate, state.identity, request.request_id, 1, reason_str, 0, 0, 0)
@@ -1824,23 +1951,40 @@ defmodule GateServer.Session.Dispatch do
     }
   end
 
-  defp player_position_opt(%{scene: scene_mod, scene_ref: scene_ref, identity: identity})
-       when is_atom(scene_mod) and not is_nil(scene_ref) do
-    if function_exported?(scene_mod, :player_position, 2) do
-      try do
-        case scene_mod.player_position(scene_ref, identity) do
-          {:ok, pos} -> [position: pos]
-          _ -> []
-        end
-      catch
-        :exit, _ -> []
-      end
-    else
-      []
-    end
+  defp directory_context(state) do
+    [
+      scene_id: state.identity.scene_id,
+      scene_ref: Map.get(state, :scene_ref),
+      scene_mod: Map.get(state, :scene) || SceneServer.Movement.Scene,
+      world_ref: Map.get(state, :world_ref),
+      world_mod: Map.get(state, :world_mod, VoxelRegion.World)
+    ]
   end
 
-  defp player_position_opt(_), do: []
+  defp service_context_opts(state) do
+    opts = directory_context(state)
+    scene = opts[:scene_mod]
+    ref = opts[:scene_ref]
+
+    if is_nil(ref) do
+      {:ok, opts}
+    else
+      case scene.player_position(ref, state.identity) do
+        {:ok, {_, _, _} = pos} -> {:ok, [position: pos] ++ opts}
+        reason -> position_failed(state, reason)
+      end
+    end
+  catch
+    :exit, reason -> position_failed(state, reason)
+  end
+
+  defp position_failed(state, reason) do
+    Logger.warning(
+      "service_position_failed cid=#{state.cid} scene=#{state.identity.scene_id} reason=#{inspect(reason)}"
+    )
+
+    {:error, :position_unavailable}
+  end
 
   defp send_market_view(gate, identity, request_id, view) do
     Sink.reliable(gate, identity, :control, %MmoContracts.Session.MarketView{
@@ -2177,6 +2321,52 @@ defmodule GateServer.Session.Dispatch do
       wars: wars,
       frozen_plots: frozen_plots,
       vaults: vaults
+    })
+  end
+
+  defp send_order_board_view(gate, identity, request_id, view) do
+    with :ok <- MmoContracts.Services.check_reputation(view.reputation) do
+      emit_order_board_view(gate, identity, request_id, view)
+      :ok
+    end
+  end
+
+  defp emit_order_board_view(gate, identity, request_id, view) do
+    commissions =
+      view
+      |> Map.get(:commissions, [])
+      |> Enum.map(fn c ->
+        %MmoContracts.Session.OrderCommissionEntry{
+          commission_key: c.commission_key,
+          title: c.title,
+          region_name: Map.get(c, :region_name, ""),
+          issuer_name: Map.get(c, :issuer_name, ""),
+          description: Map.get(c, :description, ""),
+          min_rank: c.min_rank,
+          gross_bounty: c.gross_bounty,
+          service_fee_bps: c.service_fee_bps,
+          reputation_reward: c.reputation_reward,
+          party_shared_rep: if(Map.get(c, :party_shared_rep) in [true, 1], do: 1, else: 0),
+          accepted: if(Map.get(c, :accepted) in [true, 1], do: 1, else: 0),
+          ready_to_turn_in: if(Map.get(c, :ready_to_turn_in) in [true, 1], do: 1, else: 0),
+          objectives_text: Map.get(c, :objectives_text, "")
+        }
+      end)
+
+    Sink.reliable(gate, identity, :control, %MmoContracts.Session.OrderBoardView{
+      identity: identity,
+      request_id: request_id,
+      order_id: Map.get(view, :order_id, 0),
+      order_name: Map.get(view, :order_name, ""),
+      character_name: Map.get(view, :character_name, ""),
+      political_chain: Map.get(view, :political_chain, ""),
+      registered: if(Map.get(view, :registered) in [true, 1], do: 1, else: 0),
+      rank: Map.get(view, :rank, 0),
+      reputation: Map.get(view, :reputation, 0),
+      suspended: if(Map.get(view, :suspended) in [true, 1], do: 1, else: 0),
+      in_enclave: if(Map.get(view, :in_enclave) in [true, 1], do: 1, else: 0),
+      enclave_name: Map.get(view, :enclave_name, ""),
+      commissions: commissions
     })
   end
 end

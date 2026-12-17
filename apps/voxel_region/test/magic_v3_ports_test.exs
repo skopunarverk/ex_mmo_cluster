@@ -393,4 +393,146 @@ defmodule VoxelRegion.MagicV3PortsTest do
     assert ended_tick in 6..10
     assert final.status == {:terminated, :exhausted}
   end
+
+  test "施法者远程调色只付一次 50 J，复用同一冷却与增量刷新", %{v6: c} do
+    %{program: bytes} = Enum.find(c.presets, &(&1.id == "lamp"))
+    {:ok, %{groups: [group]} = program} = Program.diagnose_ir(bytes, c)
+    quote = Cost.quote_structure(program, c, @site)
+    lamp = Structure.new({42, 0}, group, quote, 0)
+    wire = Structure.wire({lamp, quote})
+    {:ok, adj} = Program.diagnose_ir(<<2, 0, 1, 1::16, 0, 12, 0xFA1::16>>, c)
+    assert Cost.quote_structure(adj, c, @site).physical_mj == 50_000
+    assert {:ok, next, out} = Structure.caster_adjust(lamp, adj.action, c)
+    assert_closed(out)
+    assert next.e_op_mj == lamp.e_op_mj
+    assert Structure.refresh_wire(next, wire, c).glow_color == 0xFA1
+    assert {:error, :knob_cooldown} = Structure.caster_adjust(next, adj.action, c)
+  end
+
+  test "独立测温与调色覆盖闭区间、每拍冷却、50 J 全额扣费与旧记录迁移", %{v6: c} do
+    alias VoxelRegion.Magic.Thermocouple
+
+    assert {:ok, bytes} =
+             Thermocouple.indicator_ir(c,
+               min_k: 290.1,
+               max_k: 320.2,
+               below_rgb12: 0,
+               in_range_rgb12: 0xFFF,
+               above_rgb12: 0x28F
+             )
+
+    assert {:ok, %{groups: [group]} = prog} = Program.diagnose_ir(bytes, c)
+    s = Structure.new({1, 0}, group, Cost.quote_structure(prog, c, @site), 0)
+    assert s.c_th_j_per_k == nil
+    assert {:ok, ^s} = Structure.from_record(Map.delete(Structure.to_record(s), :glow_color), c)
+
+    assert {:error, {:invalid_structure_record, :glow_color}} =
+             Structure.from_record(Map.put(Structure.to_record(s), :glow_color, 4096), c)
+
+    Enum.reduce([{290.05, 0xFFF}, {320.25, 0x28F}, {320.2, 0xFFF}, {290.0, 0}], s, fn {k, color},
+                                                                                      prev ->
+      tick = prev.last_tick + 1
+      {stepped, out} = Structure.step(prev, base_inputs(temperature_k: k), tick, c)
+      assert_closed(out)
+      assert [%{responses: [glyph]}] = out.triggered
+      {next, receipt} = Structure.respond(stepped, glyph, c)
+      assert_closed(receipt)
+      assert next.glow_color == color
+      assert Structure.wire({next, out}).glow_color == color
+      assert stepped.e_op_mj - next.e_op_mj == 50_000
+      assert next.pending_leak_mj - stepped.pending_leak_mj == 50_000
+      assert {^next, _} = Structure.respond(next, glyph, c)
+      assert {:ok, ^next} = Structure.from_record(Structure.to_record(next), c)
+      next
+    end)
+  end
+
+  defp sensor(c, opts) do
+    {:ok, ir} = VoxelRegion.Magic.Thermocouple.indicator_ir(c, opts)
+    {:ok, %{groups: [group]} = prog} = Program.diagnose_ir(ir, c)
+    Structure.new({42, 0}, group, Cost.quote_structure(prog, c, @site), 0)
+  end
+
+  test "全量程、量程端点和单点闭区间均只有一个目标色", %{v6: c} do
+    for {a, b, k, color} <- [
+          {0, 6553.5, 0, 0x2E4},
+          {0, 6553.5, 6553.5, 0x2E4},
+          {0, 0, 0, 0x2E4},
+          {0, 0, 0.1, 0xFA1},
+          {6553.5, 6553.5, 6553.4, 0xF22},
+          {6553.5, 6553.5, 6553.5, 0x2E4},
+          {300, 300, 300, 0x2E4}
+        ] do
+      s = sensor(c, min_k: a, max_k: b)
+      {_, out} = Structure.step(s, base_inputs(temperature_k: k, local_temperature_k: 293.15), 1, c)
+      assert [%{responses: [%{params: %{"value_raw" => ^color}}]}] = out.triggered
+    end
+  end
+
+  test "事件缺温绝不伪造低温或消费比较边沿，真实零度仍可触发", %{v6: c} do
+    s = sensor(c, [])
+    assert {^s, []} = Structure.evaluate_rules(s, %{contact: true}, 1, c)
+    {hot, [_]} = Structure.evaluate_rules(s, %{contact: false, env_temperature_dk: 16000}, 1, c)
+    assert {^hot, []} = Structure.evaluate_rules(hot, %{contact: true}, 2, c)
+
+    assert {_, [%{rule: 0}]} =
+             Structure.evaluate_rules(hot, %{contact: true, env_temperature_dk: 0}, 2, c)
+  end
+
+  test "加载时拒绝未知信号、禁用算子、越界读数与主备响应的非法旋钮", %{v6: c} do
+    rec = Structure.to_record(sensor(c, []))
+    [rule | rest] = rec.rules
+    [r] = rule.readings
+    [g] = rule.responses
+
+    bad_readings =
+      for bad <- [
+            %{r | signal: "env.missing"},
+            %{r | op: :trigger},
+            %{r | threshold: 65536},
+            %{r | signal: "fold.state", op: :eq, threshold: 2}
+          ],
+          do: %{rule | readings: [bad]}
+
+    bad_responses =
+      for patch <- [
+            %{"knob_id" => "missing"},
+            %{"knob" => 0},
+            %{"value_raw" => 4096},
+            %{"value_raw" => -1},
+            %{"value_raw" => 1.5},
+            %{"knob_id" => "glow.power", "knob" => 0, "value_raw" => 4097}
+          ],
+          backup <- [true, false] do
+        bad = %{g | params: Map.merge(g.params, patch)}
+
+        if backup,
+          do: %{rule | backup: :unmet, backup_response: bad},
+          else: %{rule | responses: [bad]}
+      end
+
+    for invalid <- bad_readings ++ bad_responses do
+      assert {:error, {:invalid_structure_record, :rules}} =
+               Structure.from_record(%{rec | rules: [invalid | rest]}, c)
+    end
+  end
+
+  test "恢复时拒绝目录合法但纯灯不具备的干预旋钮与热读数", %{v6: c} do
+    record = Structure.to_record(sensor(c, []))
+    [rule | rest] = record.rules
+    [g] = rule.responses
+    [r] = rule.readings
+    # 旋钮 9 的槽和数值均合法，灯没有 cpl.anima 的干预活动。
+    adjust = %{g | params: %{"knob" => 9, "knob_id" => "anima.activity_power", "value_raw" => 1000}}
+    assert %Program.Glyph{} = Program.restore_response(adjust, c)
+    for invalid <- [
+          %{rule | responses: [adjust]},
+          %{rule | backup: :unmet, backup_response: adjust},
+          %{rule | readings: [%{r | signal: "thermal.heat_in", threshold: 1}]},
+          %{rule | readings: [%{r | signal: "anima.absorbed_power", threshold: 1}]}
+        ] do
+      assert {:error, {:invalid_structure_record, :rules}} =
+               Structure.from_record(%{record | rules: [invalid | rest]}, c)
+    end
+  end
 end

@@ -65,7 +65,7 @@ defmodule VoxelRegion.Magic.Structure do
   x ≥ 0.8·x* → 过载崩解；其余（含 E_op < E_min）→ 断供衰竭。线上编号属于协议切片，本模块只给类型。
   """
 
-  alias VoxelRegion.Magic.Catalog
+  alias VoxelRegion.Magic.{Catalog, Program}
   alias VoxelRegion.Magic.Program.{Glyph, Group, Rule}
 
   # 热提交拍长（D4：结构时钟 = 热提交拍号，每拍 0.5 模拟秒）。这是全仓唯一的拍长定义（设计 v2.7 R9、决策稿 Q4-9）：
@@ -130,7 +130,7 @@ defmodule VoxelRegion.Magic.Structure do
 
   - `net_heat_j`：热内核本拍给本节点的净热（J，f64，流入为正；已限流；飞行中或无热耦合为 0）。
   - `feed_w`：供能链本拍功率上限（整数 W；无链为 0）。
-  - `temperature_k`：所在格温度；`cell_heat_capacity_j_per_k`：所在格热容（泄漏沉积阈值用）；`embedded`：是否嵌在固体内。
+  - `temperature_k`：测点温度；`local_temperature_k`：测点与结构分离时的结构环境温度；`cell_heat_capacity_j_per_k`：所在格热容（泄漏沉积阈值用）；`embedded`：是否嵌在固体内。
   - `neighbors`：World 在目录 `env_neighbor_radius_m` 内选出的贡献最大的 ≤ `env_neighbor_max` 个邻近结构
     `%{leak_w, distance_m}`（§5.3 第 1 步、§5.3.2）。
   - `fields`：本拍存续中的干预场（`disruption_field/4`）；不含结构自身发出的场（§7.3 R2：发出者不受自身场）。
@@ -142,6 +142,7 @@ defmodule VoxelRegion.Magic.Structure do
   """
   @type inputs :: %{
           optional(:illuminance_bp) => non_neg_integer() | nil,
+          optional(:local_temperature_k) => number(),
           net_heat_j: number(),
           feed_w: non_neg_integer(),
           temperature_k: number(),
@@ -160,11 +161,13 @@ defmodule VoxelRegion.Magic.Structure do
     `leak_heat_fraction`）、`:release`（终止时运转储能中的热份额 `release_heat_fraction`）或 `:kinetic`（动能出口）。
   - `{:release_thermal, mj, port_temperature_k}`：终止时的热份额，每格至多加热（或冷却）到端口温度，余下计入辐射账（§5.2）。
   - `{:caster_heat, mj}`：供能推不进的部分，留在施法者一侧发热（§4.4，现有 `cast_waste` 科目）。
+  - `{:split_spawn, spec}`：按序均分的碎片在接纳前无身份（`id: nil`），仅由 World 分配结构编号。
   """
   @type request ::
           {:deposit_heat, pos_integer(), :leak | :release | :kinetic}
           | {:release_thermal, integer(), float()}
           | {:caster_heat, pos_integer()}
+          | {:split_spawn, %{count: 2..4, spread_deg: non_neg_integer(), fragments: [t()]}}
 
   @typedoc """
   一条被触发的规则：优先级、判定结果与要执行的响应（交给 World 按触发预算调度，再调 `respond/2`）。`contact` 是该规则
@@ -242,6 +245,7 @@ defmodule VoxelRegion.Magic.Structure do
     unfold_remaining_ticks: 0,
     # 耦合：发光功率（W）；干预活动 %{power_w, radius_m, duration_s}（duration_s 为名义存续 τ）
     glow_w: 0,
+    glow_color: 0,
     activity: nil,
     receive_enabled: nil,
     receive_policy: :owner_only,
@@ -353,7 +357,6 @@ defmodule VoxelRegion.Magic.Structure do
   ]
   @record_keys @v6_p2c_record_keys ++ @optics_fold
   @rate_blocks [:thermal_transport, :combustion_chem, :mech_dissipation, :bio_metabolism]
-  @signal_ops [:trigger, :gt, :lt, :eq, :rise, :fall]
 
   @doc """
   运行中结构 → 显式字段 map（持久化形态，Q4-7）。规则里的响应符号写成 `%{index, id, params}`；只有运行中的结构会被
@@ -374,6 +377,7 @@ defmodule VoxelRegion.Magic.Structure do
           @v6_p2b_record_keys
       end
     )
+    |> Map.put(:glow_color, s.glow_color)
     |> Map.update!(:rules, fn rules -> Enum.map(rules, &rule_record/1) end)
   end
 
@@ -392,13 +396,13 @@ defmodule VoxelRegion.Magic.Structure do
   持久化记录 → 运行中结构：持久化加载是信任边界（AGENTS.md §2.2「极简哲学·信任边界校验一次」），这里一次校验全部字段，返回 `{:ok, 结构}` 或
   `{:error, {:invalid_structure_record, 字段}}`。校验：键集合与 `to_record/1` 完全相同；拍号 `0 ≤ born ≤ last`；
   计价与容量量为正（Φ_cap、修复基值非负）；储能池为整数且运转储能、动能、待沉积泄漏非负（热份额可为负）；
-  欠账非负且 `debt_int ≤ debt`；读数是三种已知形态之一；响应符号的下标与 id 在目录 `catalog` 中一致。
+  欠账非负且 `debt_int ≤ debt`；信号、算子、阈值与主备响应的身份及槽值须符合目录，读数与调节须由结构自身提供。
   通过后的结构由内部链路直接消费，不再复核。
   """
   @spec from_record(term(), Catalog.t()) ::
           {:ok, t()} | {:error, {:invalid_structure_record, atom()}}
   def from_record(%{} = record, %Catalog{} = catalog) do
-    sorted_keys = record |> Map.keys() |> Enum.sort()
+    sorted_keys = record |> Map.keys() |> List.delete(:glow_color) |> Enum.sort()
 
     with :ok <-
            check(
@@ -425,11 +429,13 @@ defmodule VoxelRegion.Magic.Structure do
                vent: nil,
                harvest_enabled: nil,
                memos: %{},
+               glow_color: 0,
                glow_capable: Map.get(record, :glow_w, 0) > 0
              },
              Map.merge(Map.take(struct(__MODULE__), @ports ++ @optics_fold), record)
            ),
          %{id: {seq, n}} when is_integer(seq) and seq >= 0 and is_integer(n) and n >= 0 <- record,
+         :ok <- check(record.glow_color in 0..4095, :glow_color),
          :ok <- check(tick_pair?(record.born_tick, record.last_tick), :ticks),
          :ok <-
            check(
@@ -484,7 +490,7 @@ defmodule VoxelRegion.Magic.Structure do
              :debt
            ),
          :ok <- check(record.status == :running, :status),
-         {:ok, rules} <- rules_from_record(record.rules, catalog) do
+         {:ok, rules} <- rules_from_record(record, catalog) do
       {:ok, struct!(__MODULE__, %{record | rules: rules})}
     else
       {:error, _} = error -> error
@@ -640,9 +646,9 @@ defmodule VoxelRegion.Magic.Structure do
 
   defp knob_cooldowns?(_), do: false
 
-  defp rules_from_record(rules, catalog) when is_list(rules) do
+  defp rules_from_record(%{rules: rules} = s, catalog) when is_list(rules) do
     Enum.reduce_while(rules, {:ok, []}, fn rule, {:ok, acc} ->
-      case rule_from_record(rule, catalog) do
+      case rule_from_record(rule, catalog, s) do
         {:ok, rule} -> {:cont, {:ok, [rule | acc]}}
         :error -> {:halt, {:error, {:invalid_structure_record, :rules}}}
       end
@@ -664,27 +670,45 @@ defmodule VoxelRegion.Magic.Structure do
            backup_response: backup_response,
            fired_tick: fired
          } = rule,
-         catalog
+         catalog,
+         s
        )
        when map_size(rule) == 6 and is_integer(priority) and priority >= 0 and is_list(readings) and
               is_list(responses) and backup in [:none, :unmet, :undecidable] and
               (fired == nil or (is_integer(fired) and fired >= 0)) do
-    glyphs = Enum.map(responses, &glyph_from_record(&1, catalog))
-    backup_glyph = backup_response && glyph_from_record(backup_response, catalog)
+    glyphs = Enum.map(responses, &restore_response(&1, catalog, s))
 
-    if Enum.all?(readings, &reading?/1) and :error not in glyphs and backup_glyph != :error,
-      do: {:ok, %{rule | responses: glyphs, backup_response: backup_glyph}},
-      else: :error
+    backup_glyph =
+      case {backup, backup_response} do
+        {:none, nil} -> nil
+        {:none, _} -> :error
+        _ -> restore_response(backup_response, catalog, s)
+      end
+
+    if Enum.all?(readings, &reading?(&1, {catalog, s})) and :error not in glyphs and
+         backup_glyph != :error,
+       do: {:ok, %{rule | responses: glyphs, backup_response: backup_glyph}},
+       else: :error
   end
 
-  defp rule_from_record(_rule, _catalog), do: :error
+  defp rule_from_record(_, _, _), do: :error
 
-  defp reading?(%{kind: :contact, pending: p} = r) when map_size(r) == 2, do: is_boolean(p)
+  defp restore_response(record, catalog, s) do
+    case Program.restore_response(record, catalog) do
+      %Glyph{id: "resp.adjust", params: %{"knob_id" => id}} = glyph ->
+        if supports_knob?(s, Map.fetch!(catalog.knobs, id)), do: glyph, else: :error
 
-  defp reading?(%{kind: :timer, due_tick: due, done: done} = r) when map_size(r) == 3,
+      other ->
+        other
+    end
+  end
+
+  defp reading?(%{kind: :contact, pending: p} = r, _) when map_size(r) == 2, do: is_boolean(p)
+
+  defp reading?(%{kind: :timer, due_tick: due, done: done} = r, _) when map_size(r) == 3,
     do: is_integer(due) and due >= 0 and is_boolean(done)
 
-  defp reading?(%{kind: :load, quantity: q, dir: dir, threshold: t, last_q: last} = r)
+  defp reading?(%{kind: :load, quantity: q, dir: dir, threshold: t, last_q: last} = r, _)
        when map_size(r) == 5,
        do:
          q in [:load, :coherence] and dir in [:above, :below] and is_number(t) and
@@ -698,30 +722,22 @@ defmodule VoxelRegion.Magic.Structure do
            threshold: t,
            pending: p,
            last_holds: last
-         } = r
+         } = r,
+         {catalog, s}
        )
        when map_size(r) == 6,
        do:
-         is_binary(sig) and op in @signal_ops and is_integer(t) and t >= 0 and is_boolean(p) and
+         Program.valid_reading?(catalog, sig, op, t) and
+           Enum.all?(catalog.signals[sig].provider_tags, &provides?(s, &1)) and is_boolean(p) and
            (last == nil or is_boolean(last))
 
-  defp reading?(%{kind: :timer_from, from: f, ticks: t, done: d} = r) when map_size(r) == 4,
+  defp reading?(%{kind: :timer_from, from: f, ticks: t, done: d} = r, _) when map_size(r) == 4,
     do: is_integer(f) and f >= 0 and is_integer(t) and t >= 1 and is_boolean(d)
 
-  defp reading?(%{kind: :memo, rule: rule_idx, last_holds: last} = r) when map_size(r) == 3,
+  defp reading?(%{kind: :memo, rule: rule_idx, last_holds: last} = r, _) when map_size(r) == 3,
     do: is_integer(rule_idx) and rule_idx >= 0 and (last == nil or is_boolean(last))
 
-  defp reading?(_), do: false
-
-  defp glyph_from_record(%{index: index, id: id, params: params} = g, %Catalog{symbols: symbols})
-       when map_size(g) == 3 and is_map(params) do
-    case Map.get(symbols, index) do
-      %{id: ^id} -> %Glyph{index: index, id: id, params: params}
-      _ -> :error
-    end
-  end
-
-  defp glyph_from_record(_g, _catalog), do: :error
+  defp reading?(_, _), do: false
 
   # ---------------------------------------------------------------------------
   # 出生
@@ -1195,7 +1211,8 @@ defmodule VoxelRegion.Magic.Structure do
       harvest_step(s, temperature_k, catalog)
 
     # 第 1、5 步：env、装载、修复上限；第 6 步：修复与欠账（含干预剂量），再加邻近终止释放剂量（不计入 debt_int，§5.5 R4）。
-    env = environment(temperature_k, neighbors, embedded, catalog) + Map.get(inputs, :rate_env, 0.0)
+    local_k = Map.get(inputs, :local_temperature_k, temperature_k)
+    env = environment(local_k, neighbors, embedded, catalog) + Map.get(inputs, :rate_env, 0.0)
     x = load_ratio(s)
     line = line(s, x, env, fields, feed_w, catalog)
     debt = line.debt + release_debt(s, x, release_doses, catalog)
@@ -1275,6 +1292,7 @@ defmodule VoxelRegion.Magic.Structure do
           # 第 12 步：条件求值（只产出触发，响应由 World 按触发预算调用 `respond/2` 执行）。
           obs = %{
             contact: contact,
+            env_temperature_dk: temperature_dk(temperature_k),
             contact_hit: Map.get(inputs, :contact_hit, contact),
             contact_pressure: Map.get(inputs, :contact_pressure, 0),
             heat_in_w: max(0, round(net_heat_j / @tick_s)),
@@ -1450,7 +1468,7 @@ defmodule VoxelRegion.Magic.Structure do
   end
 
   # 通用调参〈调〉（目录 v6，非终止响应）：
-  # - 冷却未到或新光感、折叠端口无法全额支付：空操作（零耗散、零修改）；
+  # - 冷却未到或光感、折叠、调色端口无法全额支付：空操作（零耗散、零修改）；
   # - 冷却已过：从 E_op 扣除调整耗散进入 pending_leak_mj（不超过 max(0, E_op - E_min)，账目严格守恒），
   #   改写对应旋钮并登记下一次允许触发拍号（tick + ⌈cooldown_cs * 10 / tick_ms⌉）。
   def respond(
@@ -1468,7 +1486,7 @@ defmodule VoxelRegion.Magic.Structure do
 
     {s, requests, out} =
       if tick < Map.get(s.knob_cooldowns, knob.id, 0) or
-           (knob.id in ["fold.state", "appearance.enabled"] and available < dissipation_mj) do
+           (knob.id in ["fold.state", "appearance.enabled", "glow.color"] and available < dissipation_mj) do
         {s, [], %{}}
       else
         paid_mj = min(dissipation_mj, available)
@@ -1497,7 +1515,7 @@ defmodule VoxelRegion.Magic.Structure do
   # 终止原结构，将全部剩余运转能、热份额、动能按整数均分（余数依次归前 rem 片）转移到 n 片无规则子碎片；
   # 待沉积泄漏按常规热/辐射比例立刻结算。碎片无规则、无泄放口，永不再分裂，整笔账严格零和。
   def respond(
-        %__MODULE__{status: :running, id: {seq, base_n}} = s,
+        %__MODULE__{status: :running} = s,
         %Glyph{id: "resp.split", params: %{"count" => n, "spread_deg" => spread_deg}},
         %Catalog{runtime: rt},
         _now_us
@@ -1517,7 +1535,8 @@ defmodule VoxelRegion.Magic.Structure do
     fragments =
       for i <- 0..(n - 1) do
         %__MODULE__{
-          id: {seq, base_n + i + 1},
+          # 此时只有能量份额；World 在同一笔提交中为获准的碎片分配最终身份。
+          id: nil,
           born_tick: s.last_tick,
           last_tick: s.last_tick,
           units: max(1, s.units / n),
@@ -1653,7 +1672,7 @@ defmodule VoxelRegion.Magic.Structure do
     knob = Map.fetch!(catalog.knobs, knob_id)
 
     cond do
-      not supports_knob?(s, knob.id) ->
+      not supports_knob?(s, knob) ->
         {:error, :unsupported_knob}
 
       tick < Map.get(s.knob_cooldowns, knob.id, 0) ->
@@ -1681,22 +1700,25 @@ defmodule VoxelRegion.Magic.Structure do
 
   def caster_adjust(_s, _glyph, _catalog, _now_us), do: {:error, :not_running}
 
-  defp supports_knob?(s, "appearance.enabled"), do: s.appearance != nil
-  defp supports_knob?(s, "fold.state"), do: s.fold != nil
-  defp supports_knob?(s, "glow.power"), do: s.glow_capable or s.glow_w > 0
-  defp supports_knob?(s, "rate.k"), do: map_size(s.rate_mods) > 0
-  defp supports_knob?(s, "thermal.enabled"), do: s.c_th_j_per_k != nil
-  defp supports_knob?(s, "contact.enabled"), do: s.contact_layer != nil
-  defp supports_knob?(s, "hinge.target_angle"), do: s.hinge != nil
-  defp supports_knob?(s, "vent.discharge_to"), do: s.vent != nil
-  defp supports_knob?(s, "harvest.enabled"), do: is_boolean(s.harvest_enabled)
-  defp supports_knob?(s, "receive.enabled"), do: is_boolean(s.receive_enabled)
-  defp supports_knob?(s, "anima.enabled"), do: is_boolean(s.anima_enabled)
+  # 目录声明每个端口所需的能力。恢复规则与施法者调整共用判据，关闭端口不会移除能力。
+  defp supports_knob?(s, knob) do
+    knob.provider_tags != [] and Enum.all?(knob.provider_tags, &provides?(s, &1))
+  end
 
-  defp supports_knob?(s, "anima.activity_power"),
-    do: is_boolean(s.anima_enabled) and s.activity != nil
-
-  defp supports_knob?(_s, _id), do: false
+  defp provides?(s, "coupling:appearance"), do: s.appearance != nil
+  defp provides?(s, "capability:fold"), do: s.fold != nil
+  defp provides?(s, "coupling:glow"), do: s.glow_capable or s.glow_w > 0
+  defp provides?(s, "coupling:rate"), do: map_size(s.rate_mods) > 0
+  defp provides?(s, "coupling:thermal"), do: s.c_th_j_per_k != nil
+  defp provides?(s, "coupling:contact"), do: s.contact_layer != nil
+  defp provides?(s, "capability:hinge"), do: s.hinge != nil
+  defp provides?(s, "capability:vent"), do: s.vent != nil
+  defp provides?(s, "coupling:harvest"), do: is_boolean(s.harvest_enabled)
+  defp provides?(s, "coupling:receive"), do: is_boolean(s.receive_enabled)
+  defp provides?(s, "coupling:anima"), do: is_boolean(s.anima_enabled)
+  defp provides?(s, "coupling:anima#disrupt"), do: is_boolean(s.anima_enabled) and s.activity != nil
+  defp provides?(s, "coupling:anima#absorb"), do: is_boolean(s.anima_enabled) and s.absorber != nil
+  defp provides?(_, _), do: false
 
   # 整数有符号守恒均分：保证所有份额之和精确等于 total（支持负热份额）。
   defp divide_signed_int(total, n) when is_integer(total) and is_integer(n) and n > 0 do
@@ -1731,6 +1753,9 @@ defmodule VoxelRegion.Magic.Structure do
 
   defp apply_knob(s, "anima.activity_power", v, _, _),
     do: {%{s | activity: %{s.activity | power_w: v}}, [], %{}}
+
+  defp apply_knob(s, "glow.color", value, _catalog, _now_us) when value in 0..4095,
+    do: {%{s | glow_color: value}, [], %{}}
 
   defp apply_knob(s, "glow.power", value, _catalog, _now_us),
     do: {%{s | glow_w: min(value, trunc(s.phi_cap_w))}, [], %{}}
@@ -2441,6 +2466,9 @@ defmodule VoxelRegion.Magic.Structure do
   defp repair_cap_at_cost(params, feed_w, unit_cost),
     do: params.r_base_per_s + min(feed_w, params.phi_cap_w) / unit_cost
 
+  @doc "将热拍和事件现场的开尔文测值量化为 env.temperature 的 0.1 K 读数。"
+  def temperature_dk(k), do: min(65_535, max(0, round(k * 10)))
+
   @doc """
   运行损耗 P_run = ρ_run·b0·max(b_floor, S·P + V/V_ref + E/E_ref)^α（W，§4.3；底数下限见 §11.4.7）。
   `load_mj` 是总装载 E = E_op + |E_th|（整数 mJ）。
@@ -2500,6 +2528,7 @@ defmodule VoxelRegion.Magic.Structure do
     obs_ctx = %{
       contact: contact,
       contact_hit: contact_hit,
+      env_temperature_dk: Map.get(obs, :env_temperature_dk, :absent),
       contact_pressure: Map.get(obs, :contact_pressure, :absent),
       heat_in_w: Map.get(obs, :heat_in_w, 0),
       heat_out_w: Map.get(obs, :heat_out_w, 0),
@@ -2684,7 +2713,11 @@ defmodule VoxelRegion.Magic.Structure do
     %{pending: reset, consumed: reset, dirty: r.last_holds != nil, holds: :unknown}
   end
 
-  # 事件驱动求值（如弹体受击）未携带 contact_pressure 读数时跳过边沿更新，不把上一拍压力清零。
+  # 未采样的事件保留上次比较结果，不能构造零温或零压力边沿。
+  defp observe(%{kind: :signal, signal: "env.temperature"} = reading, _s, %{env_temperature_dk: :absent}, _tick, _rt) do
+    %{pending: reading, consumed: reading, dirty: false, holds: false}
+  end
+
   defp observe(%{kind: :signal, signal: "contact.pressure"} = reading, _s, %{contact_pressure: :absent}, _tick, _rt) do
     %{pending: reading, consumed: reading, dirty: false, holds: false}
   end
@@ -2732,6 +2765,7 @@ defmodule VoxelRegion.Magic.Structure do
   defp contact_reading?(%{kind: :signal, signal: "contact.hit"}), do: true
   defp contact_reading?(_), do: false
 
+  defp read_signal("env.temperature", _, obs, _), do: obs.env_temperature_dk
   defp read_signal("appearance.illuminance", s, _, _), do: s.illuminance_bp
   defp read_signal("fold.state", s, _, _), do: if(folded?(s), do: 1, else: 0)
   defp read_signal("load.ratio", s, _obs, _rt), do: round(load_ratio(s) * @basis_points)
@@ -2811,7 +2845,7 @@ defmodule VoxelRegion.Magic.Structure do
   - `status`：本模块能判定的状态位名字（`:overline` 越线 x > x*、`:feeding` 本拍有供能），按线上位序；
     `:flying`、`:asleep` 由 World 判定后追加，`:folded` 包括展开过渡，`:vent_damaged` 由泄放次数派生；
   - `failed_segments`：P1 恒为 0；
-  - `temperature_k`：端口温度 T_port（无〈热〉为 0.0）；`glow_w`：本拍实际发出的光功率（W）。
+  - `temperature_k`：端口温度 T_port（无〈热〉为 0.0）；`glow_w`：本拍实际发出的光功率（W）；`glow_color`：RGB444，0 为默认暖光。
 
   形状、尺寸、质量、耦合、锚、`ends_on_contact` 与运动字段由程序与 World 的物理体给出，不在这里。
   """
@@ -2821,6 +2855,7 @@ defmodule VoxelRegion.Magic.Structure do
           status: [:overline | :feeding],
           failed_segments: 0,
           temperature_k: float(),
+          glow_color: 0..4095,
           glow_w: float()
         }
 
@@ -2847,6 +2882,7 @@ defmodule VoxelRegion.Magic.Structure do
       status: fold_flag(s, if(x0 > x_star, do: [:overline], else: [])),
       failed_segments: s.failed_segments,
       temperature_k: wire_temperature(s, port_temperature(s)),
+      glow_color: s.glow_color,
       glow_w: emission_w(s) / 1
     }
   end
@@ -2881,6 +2917,7 @@ defmodule VoxelRegion.Magic.Structure do
       temperature_k: wire_temperature(s, port),
       # 运行中结构本拍必然已全额支付发光（未付全必触发 E_op < E_min 衰竭终止），
       # 取拍末有效功率，立即反映调亮、熄灭和折叠状态变化。
+      glow_color: s.glow_color,
       glow_w: if(s.status == :running, do: emission_w(s) / 1, else: light_mj / @tick_ms)
     }
   end
@@ -2899,6 +2936,7 @@ defmodule VoxelRegion.Magic.Structure do
         load: if(s.status == :running, do: unit_byte(load_ratio(s)), else: wire.load),
         coherence: unit_byte(coherence(s, rt)),
         failed_segments: s.failed_segments,
+        glow_color: s.glow_color,
         glow_w: if(s.status == :running, do: emission_w(s) / 1, else: wire.glow_w)
     }
   end

@@ -54,6 +54,9 @@ defmodule SceneServer.Movement.Scene do
   @doc "经济切片 E3：只读查询指定会话角色的最新权威观察位置（canonical XYZ 米），供区域市集距离校验。"
   def player_position(scene, identity), do: GenServer.call(scene, {:player_position, identity})
 
+  @doc "只读查询当前 Scene 内全部在线 NPC 的实体 ID、名称与权威位置（供统一服务入口目录解析功能 NPC 载体）。"
+  def npc_positions(scene), do: GenServer.call(scene, :npc_positions)
+
   @doc "从本场景的实际移动与出生配置提供只读设计上下文。"
   def design_context(scene), do: GenServer.call(scene, :design_context)
   @doc "公共水位与20Hz玩家事实缓存；不调用玩家或扫描AOI关系。"
@@ -1206,6 +1209,34 @@ defmodule SceneServer.Movement.Scene do
       end
 
     {:reply, reply, state}
+  end
+
+  def handle_call(:npc_positions, _from, state) do
+    npcs =
+      for {_identity, c} <- state.characters,
+          Map.get(c, :kind, 0) == 1,
+          # Player 发布的 dialogue_available 同时要求已就绪、无故障且 transfer 为 nil。
+          match?(
+            %{
+              observation: %{
+                active: true,
+                dialogue_available: true,
+                state: %{position: {_, _, _}}
+              }
+            },
+            c
+          ),
+          Map.get(c.observation, :body_status, 0) == 0,
+          Map.get(c, :body_status, 0) == 0 do
+        %{
+          entity_id: c.id,
+          name: Map.get(c, :name, ""),
+          position: c.observation.state.position
+        }
+      end
+      |> Enum.sort_by(& &1.entity_id)
+
+    {:reply, npcs, state}
   end
 
   @impl true

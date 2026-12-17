@@ -1688,7 +1688,7 @@ defmodule MmoContracts.Voxel.Codec do
   def structure_end_live(event), do: Keyword.fetch!(@structure_ends, event)
 
   @doc """
-  结构增量 `%{{seq, n} => 记录 | nil}` 的线字节（PropertyBatch `structures` 字段）。每条 160 B、大端、按 id 升序且唯一；
+  结构增量 `%{{seq, n} => 记录 | nil}` 的线字节（PropertyBatch `structures` 字段）。每条 163 B、大端、按 id 升序且唯一；
   坐标为 canonical 米（Y-up）：
 
       偏移  0 id_seq:u64 | 8 id_n:u32 | 12 live:u8 | 13 caster:u64 | 21 shape:u8 (0 球 / 1 块 / 2 板)
@@ -1696,14 +1696,14 @@ defmodule MmoContracts.Voxel.Codec do
           39 glow_w:f64 (本拍实际光功率) | 47 origin:f64×3 | 71 velocity:f64×3 | 95 t0_us:u64 | 103 flight_s:f64
           111 rest:f64×3 | 135 size2_mm:u16 | 137 size3_mm:u16 | 139 proto_id:u16 | 141 coupling_mask:u16
           143 load:u8 | 144 coherence:u8 | 145 status:u8 | 146 failed_segments:u8 | 147 anchor_type:u8 (0 手边 / 1 格面 / 2 施法者身体)
-          148 anchor_ref:12 B
+          148 anchor_ref:12 B | 160 glow_color:u16 (RGB444) | 162 mount_face:u8 (0 非贴面，1..6 格面锚)
 
   记录（`live` 1–6）的键：`live caster shape ends_on_contact massless size1_m temperature_k glow_w origin velocity t0_us
-  flight_s rest size2_mm size3_mm proto_id coupling load coherence status failed_segments anchor_type anchor_ref`。
+  flight_s rest size2_mm size3_mm proto_id coupling load coherence status failed_segments anchor_type anchor_ref glow_color mount_face`。
   `coupling`、`status` 是名字列表（`structure_couplings/0`、`structure_status_bits/0`），`load`、`coherence` 是已量化的
   u8（round(x·255)、round(clamp(C, 0, 1)·255)），`anchor_ref` 是 12 B 二进制。身体锚使用 `caster` 确定角色，`anchor_ref` 全 0。
 
-  - `nil` 是无事件删除：id + `live = 0` + 147 B 全 0。
+  - `nil` 是无事件删除：id + `live = 0` + 150 B 全 0。
   - `live` 1 存在；2–6 是终止事件（`structure_end_live/1`），一律带终态完整快照，客户端无需先有存在记录。
     live 2 要求 `ends_on_contact`。完整快照批只能含 live 1（`decode_m1/1` 拒绝）。
   - 位置 p(τ) = origin + velocity·τ − ½·g·τ²·ŷ，`massless` 时 g = 0；τ = (服务端时钟 µs − t0_us)/1e6，t0_us 是服务器
@@ -1717,13 +1717,13 @@ defmodule MmoContracts.Voxel.Codec do
     for {{seq, n} = id, record} <- Enum.sort(delta), into: <<>> do
       case record do
         nil ->
-          <<seq::64, n::32, 0::8, 0::size(147)-unit(8)>>
+          <<seq::64, n::32, 0::8, 0::size(150)-unit(8)>>
 
         record ->
           f = structure_wire_fields(record)
 
           structure_fields_valid?(f) ||
-            raise ArgumentError, "结构记录 #{inspect(id)} 不满足 Hello 46 约束：#{inspect(record)}"
+            raise ArgumentError, "结构记录 #{inspect(id)} 不满足 Hello 69 约束：#{inspect(record)}"
 
           {ox, oy, oz} = f.origin
           {vx, vy, vz} = f.velocity
@@ -1734,7 +1734,8 @@ defmodule MmoContracts.Voxel.Codec do
             oz::float-64, vx::float-64, vy::float-64, vz::float-64, f.t0_us::64,
             f.flight_s::float-64, rx::float-64, ry::float-64, rz::float-64, f.size2_mm::16,
             f.size3_mm::16, f.proto_id::16, f.coupling_mask::16, f.load::8, f.coherence::8,
-            f.status::8, f.failed_segments::8, f.anchor_type::8, f.anchor_ref::binary-size(12)>>
+            f.status::8, f.failed_segments::8, f.anchor_type::8, f.anchor_ref::binary-size(12),
+            f.glow_color::16, f.mount_face::8>>
       end
     end
   end
@@ -1745,12 +1746,12 @@ defmodule MmoContracts.Voxel.Codec do
   defp decode_structures(<<>>, _, acc), do: {:ok, acc}
 
   defp decode_structures(
-         <<seq::64, n::32, 0::8, zero::binary-size(147), rest::binary>>,
+         <<seq::64, n::32, 0::8, zero::binary-size(150), rest::binary>>,
          previous,
          acc
        )
        when previous == nil or {seq, n} > previous do
-    if zero == <<0::size(147)-unit(8)>>,
+    if zero == <<0::size(150)-unit(8)>>,
       do: decode_structures(rest, {seq, n}, Map.put(acc, {seq, n}, nil)),
       else: {:error, :invalid_structure}
   end
@@ -1761,7 +1762,7 @@ defmodule MmoContracts.Voxel.Codec do
            vx::float-64, vy::float-64, vz::float-64, t0::64, flight::float-64, rx::float-64,
            ry::float-64, rz::float-64, size2::16, size3::16, proto::16, coupling::16, load::8,
            coherence::8, status::8, failed::8, anchor_type::8, anchor_ref::binary-size(12),
-           rest::binary>>,
+           color::16, face::8, rest::binary>>,
          previous,
          acc
        )
@@ -1788,7 +1789,9 @@ defmodule MmoContracts.Voxel.Codec do
       status: status,
       failed_segments: failed,
       anchor_type: anchor_type,
-      anchor_ref: anchor_ref
+      anchor_ref: anchor_ref,
+      glow_color: color,
+      mount_face: face
     }
 
     if structure_fields_valid?(f),
@@ -1807,7 +1810,7 @@ defmodule MmoContracts.Voxel.Codec do
     record
     |> Map.take(
       ~w(live caster shape size1_m temperature_k glow_w origin velocity t0_us flight_s rest
-         size2_mm size3_mm proto_id load coherence failed_segments anchor_type anchor_ref)a
+         size2_mm size3_mm proto_id load coherence failed_segments anchor_type anchor_ref glow_color mount_face)a
     )
     |> Map.merge(%{
       flags: names_mask(@structure_flags, flags),
@@ -1828,7 +1831,7 @@ defmodule MmoContracts.Voxel.Codec do
     })
   end
 
-  # 编码与解码共用的唯一约束（Hello 46）：live 1–6（live 2 须 ends_on_contact）；shape 0–2 且球的尺寸 2、3 为 0、
+  # 编码与解码共用的唯一约束（Hello 69）：live 1–6（live 2 须 ends_on_contact）；shape 0–2 且球的尺寸 2、3 为 0、
   # 块与板为正；flags、coupling_mask、status 的保留位为 0；size1 > 0；温度、发光、飞行时长非负；anchor_type 0–2；
   # 整数字段在各自宽度内（编码端防截断）。
   defp structure_fields_valid?(f) do
@@ -1843,16 +1846,17 @@ defmodule MmoContracts.Voxel.Codec do
       f.proto_id in 0..0xFFFF and f.load in 0..255 and f.coherence in 0..255 and
       f.failed_segments in 0..255 and f.anchor_type in 0..2 and
       f.caster in 0..0xFFFF_FFFF_FFFF_FFFF and f.t0_us in 0..0xFFFF_FFFF_FFFF_FFFF and
-      byte_size(f.anchor_ref) == 12
+      byte_size(f.anchor_ref) == 12 and f.glow_color in 0..4095 and
+      f.mount_face in 0..6 and (f.mount_face == 0 or f.anchor_type == 1)
   end
 
   @doc """
-  结构状态增量 `%{{seq, n} => 状态}` 的线字节（PropertyBatch `structure_states` 字段）。每条 20 B、大端、按 id 升序且唯一：
+  结构状态增量 `%{{seq, n} => 状态}` 的线字节（PropertyBatch `structure_states` 字段）。每条 22 B、大端、按 id 升序且唯一：
 
       偏移 0 id_seq:u64 | 8 id_n:u32 | 12 load:u8 | 13 coherence:u8 | 14 status:u8 | 15 failed_segments:u8
-          16 temperature_dk:u16 (0.1 K，饱和到 65535) | 18 glow_w:u16 (W，饱和到 65535)
+          16 temperature_dk:u16 (0.1 K，饱和到 65535) | 18 glow_w:u16 (W，饱和到 65535) | 20 glow_color:u16 (RGB444)
 
-  状态的键：`load coherence status failed_segments temperature_dk glow_w`，含义与结构记录同名字段相同；由完整记录
+  状态的键：`load coherence status failed_segments temperature_dk glow_w glow_color`，含义与结构记录同名字段相同；由完整记录
   投影得到（`structure_state/1`）。完整快照批不带增量；同一批已有结构记录的 id 不再出现在增量里（`decode_m1/1` 拒绝）。
   发送条件（固定分箱，决策稿 §3.3）属于 World，编码端不判。超出字段宽度的值编码时显式失败（`ArgumentError`）。
   """
@@ -1864,16 +1868,17 @@ defmodule MmoContracts.Voxel.Codec do
         status: status,
         failed_segments: failed,
         temperature_dk: temperature,
-        glow_w: glow
+        glow_w: glow,
+        glow_color: color
       } = state
 
       status = names_mask(@structure_status, status)
 
       (load in 0..255 and coherence in 0..255 and failed in 0..255 and temperature in 0..0xFFFF and
-         glow in 0..0xFFFF) ||
+         glow in 0..0xFFFF and color in 0..4095) ||
         raise ArgumentError, "结构状态增量 #{inspect(id)} 超出字段宽度：#{inspect(state)}"
 
-      <<seq::64, n::32, load::8, coherence::8, status::8, failed::8, temperature::16, glow::16>>
+      <<seq::64, n::32, load::8, coherence::8, status::8, failed::8, temperature::16, glow::16, color::16>>
     end
   end
 
@@ -1883,19 +1888,20 @@ defmodule MmoContracts.Voxel.Codec do
   defp decode_structure_states(<<>>, _, acc), do: {:ok, acc}
 
   defp decode_structure_states(
-         <<seq::64, n::32, load::8, coherence::8, status::8, failed::8, temperature::16, glow::16,
+         <<seq::64, n::32, load::8, coherence::8, status::8, failed::8, temperature::16, glow::16, color::16,
            rest::binary>>,
          previous,
          acc
        )
-       when (previous == nil or {seq, n} > previous) and status in 0..63 do
+       when (previous == nil or {seq, n} > previous) and status in 0..63 and color in 0..4095 do
     state = %{
       load: load,
       coherence: coherence,
       status: mask_names(@structure_status, status),
       failed_segments: failed,
       temperature_dk: temperature,
-      glow_w: glow
+      glow_w: glow,
+      glow_color: color
     }
 
     decode_structure_states(rest, {seq, n}, Map.put(acc, {seq, n}, state))
@@ -1914,7 +1920,8 @@ defmodule MmoContracts.Voxel.Codec do
       status: record.status,
       failed_segments: record.failed_segments,
       temperature_dk: min(0xFFFF, round(record.temperature_k * 10)),
-      glow_w: min(0xFFFF, round(record.glow_w))
+      glow_w: min(0xFFFF, round(record.glow_w)),
+      glow_color: record.glow_color
     }
   end
 

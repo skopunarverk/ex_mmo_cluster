@@ -87,12 +87,14 @@ defmodule DataService.Reputation do
 
   def adjust(_key, _cid, _org_id, _delta, _reason, _meta), do: {:error, :invalid_reputation_entry}
 
-  @doc false
-  # 供同库事务内的 DataService.Market / DataService.Contracts 组合记账。
+  @doc "在调用方事务内写入声望流水与聚合分，供市场、合约和行会结算复用。"
   def adjust_in_tx(idempotency_key, cid, org_id, delta, reason, meta \\ %{})
+
+  def adjust_in_tx(idempotency_key, cid, org_id, delta, reason, meta)
       when is_binary(idempotency_key) and byte_size(idempotency_key) > 0 and
              is_integer(cid) and cid > 0 and is_integer(org_id) and org_id > 0 and
-             is_integer(delta) and delta != 0 do
+             is_integer(delta) and delta != 0 and is_binary(reason) and byte_size(reason) > 0 and
+             is_map(meta) do
     now = DateTime.utc_now()
 
     inserted =
@@ -102,7 +104,7 @@ defmodule DataService.Reputation do
         INSERT INTO reputation_entries
           (idempotency_key, character_id, org_id, delta, reason, meta, inserted_at)
         VALUES ($1, $2, $3, $4, $5, $6, $7)
-        ON CONFLICT (idempotency_key) DO NOTHING
+        ON CONFLICT (idempotency_key, board_org_id) DO NOTHING
         RETURNING id
         """,
         [idempotency_key, cid, org_id, delta, reason, meta, now]
@@ -133,4 +135,6 @@ defmodule DataService.Reputation do
         %{score: new_score, tier: Contract.standing_tier(new_score), replayed: false}
     end
   end
+
+  def adjust_in_tx(_, _, _, _, _, _), do: Repo.rollback(:invalid_reputation_entry)
 end

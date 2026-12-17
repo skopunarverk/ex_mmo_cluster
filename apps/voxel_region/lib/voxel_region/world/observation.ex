@@ -752,7 +752,13 @@ defmodule VoxelRegion.World.Observation do
     end)
   end
 
-  def fanout_canonical(
+  @doc "发布已提交的规范增量，并同步通知目录订阅者重新读取发生变化的锚点。"
+  def fanout_canonical(state, txn, chunks, keys, before) do
+    VoxelRegion.World.ServiceAnchors.notify_changes(state, txn, keys, before)
+    publish_canonical(state, txn, chunks, keys, before)
+  end
+
+  defp publish_canonical(
          %{canonical_subs: subs, replica_subs: replicas} = state,
          _txn,
          _chunks,
@@ -763,8 +769,8 @@ defmodule VoxelRegion.World.Observation do
     %{state | published_contact_solids: Structures.stationary_contact_solids_map(state)}
   end
 
-  def fanout_canonical(state, %{coord: _} = entry, chunks, keys, before) do
-    fanout_canonical(
+  defp publish_canonical(state, %{coord: _} = entry, chunks, keys, before) do
+    publish_canonical(
       state,
       Map.merge(
         %{seq: entry.seq, entries: [%{entry | coarse: []}], coarse: entry.coarse},
@@ -776,7 +782,7 @@ defmodule VoxelRegion.World.Observation do
     )
   end
 
-  def fanout_canonical(state, transaction, chunks, keys, before) do
+  defp publish_canonical(state, transaction, chunks, keys, before) do
     transaction = property_transaction(before, state, transaction)
     prev_solids = Map.get(state, :published_contact_solids, %{})
     curr_solids = Structures.stationary_contact_solids_map(state)
