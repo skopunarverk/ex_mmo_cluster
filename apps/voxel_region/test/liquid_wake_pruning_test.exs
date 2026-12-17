@@ -155,5 +155,12 @@ defmodule VoxelRegion.LiquidWakePruningTest do
     refute File.exists?(Path.join(ephemeral_root, "pages.etf"))
     assert Path.wildcard(Path.join([ephemeral_root, "**", "*.log"])) == []
     assert Path.wildcard(Path.join([ephemeral_root, "**", "*.etf"])) == []
+
+    # 回归：Ephemeral 无持久化页存储，显式触发 maintain_residency 不得退休内存唯一真值
+    res = World.maintain_residency(world)
+    assert res.status == :blocked
+    assert res.reason == :ephemeral_log
+    assert res.retired_pages == 0
+    assert %{probe_occupancy: [%{material: 10}]} = World.material_snapshot(world, [], [{20, 2, 20}])
   end
 end

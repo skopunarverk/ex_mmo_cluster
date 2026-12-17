@@ -3679,7 +3679,12 @@ defmodule VoxelRegion.World do
       for d <- plan.deliveries do
         hit = %{
           key: {:burst_shockwave, state.cv, id, d.target.id},
-          actor: %{cid: caster_cid, position: burst.center, identity: nil},
+          actor: %{
+            cid: caster_cid,
+            controller: burst.controller,
+            position: burst.center,
+            identity: nil
+          },
           target: d.target,
           impulse_ns: d.impulse_ns,
           source_kind: 0,

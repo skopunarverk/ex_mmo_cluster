@@ -531,6 +531,7 @@ defmodule VoxelRegion.SekaiStore do
       end
     )
 
+    :ok = BaselineCacheLru.ensure_table()
     :ok
   end
 end
