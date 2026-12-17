@@ -34,7 +34,15 @@ defmodule VoxelRegion.Damage do
       end
 
     materials = Map.new(data["materials"], &{&1["material_id"], &1})
-    tools = Map.new(data["tools"], &{&1["tool_id"], &1})
+    tools =
+      Map.new(data["tools"], fn
+        %{"action" => "ore.sort", "tool_id" => id} = tool ->
+          cores = MmoContracts.Items.sluice_core_materials!(tool, materials)
+          {id, Map.put(tool, "sluice_core_materials", cores)}
+
+        tool ->
+          {tool["tool_id"], tool}
+      end)
     tags = MapSet.new(data["tags"], & &1["id"])
     true = MapSet.member?(tags, "damage")
 

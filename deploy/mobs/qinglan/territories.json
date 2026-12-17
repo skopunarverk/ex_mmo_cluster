@@ -1,0 +1,208 @@
+{
+  "schema": "voxim-mob-territories-v1",
+  "species": {
+    "azure_slime": {
+      "name": "苍蓝史莱姆",
+      "taxonomy": {
+        "kingdom": "ooze",
+        "phylum": "gelatinosa",
+        "class": "myxomycetida",
+        "order": "mana_feeder",
+        "family": "slimidae",
+        "genus": "gelas"
+      },
+      "traits": ["mana_core", "elastic_body"]
+    },
+    "ember_drake": {
+      "name": "绯翼幼龙",
+      "taxonomy": {
+        "kingdom": "draconia",
+        "phylum": "chordata_winged",
+        "class": "draconida",
+        "order": "apex_drake",
+        "family": "draconidae",
+        "genus": "draco"
+      },
+      "traits": ["dragon_scales", "fire_born"]
+    }
+  },
+  "loot_tables": {
+    "deer": {
+      "currency": {
+        "min": 1,
+        "max": 4,
+        "chance": 1.0
+      },
+      "materials": [
+        {
+          "rarity": "common",
+          "material_id": 19,
+          "min_units": 1,
+          "max_units": 2,
+          "chance": 0.8
+        },
+        {
+          "rarity": "common",
+          "material_id": 59,
+          "min_units": 1,
+          "max_units": 1,
+          "chance": 0.25
+        }
+      ]
+    },
+    "boar": {
+      "currency": {
+        "min": 2,
+        "max": 6,
+        "chance": 1.0
+      },
+      "materials": [
+        {
+          "rarity": "common",
+          "material_id": 15,
+          "min_units": 1,
+          "max_units": 2,
+          "chance": 0.7
+        },
+        {
+          "rarity": "common",
+          "material_id": 16,
+          "min_units": 1,
+          "max_units": 1,
+          "chance": 0.3
+        }
+      ]
+    },
+    "wolf": {
+      "currency": {
+        "min": 3,
+        "max": 8,
+        "chance": 1.0
+      },
+      "materials": [
+        {
+          "rarity": "common",
+          "material_id": 17,
+          "min_units": 1,
+          "max_units": 2,
+          "chance": 0.6
+        },
+        {
+          "rarity": "common",
+          "material_id": 89,
+          "min_units": 1,
+          "max_units": 1,
+          "chance": 0.35
+        }
+      ]
+    },
+    "arcanist": {
+      "currency": {
+        "min": 8,
+        "max": 16,
+        "chance": 1.0
+      },
+      "materials": [
+        {
+          "rarity": "common",
+          "material_id": 91,
+          "min_units": 1,
+          "max_units": 2,
+          "chance": 1.0
+        },
+        {
+          "rarity": "rare",
+          "material_id": 23,
+          "min_units": 12288,
+          "max_units": 12288,
+          "chance": 0.4
+        }
+      ]
+    },
+    "azure_slime": {
+      "currency": {"min": 2, "max": 5, "chance": 1.0},
+      "materials": [
+        {"rarity": "common", "material_id": 91, "min_units": 1, "max_units": 2, "chance": 0.65}
+      ]
+    },
+    "ember_drake": {
+      "currency": {"min": 14, "max": 26, "chance": 1.0},
+      "materials": [
+        {"rarity": "common", "material_id": 91, "min_units": 2, "max_units": 4, "chance": 1.0},
+        {"rarity": "rare", "material_id": 23, "min_units": 16384, "max_units": 16384, "chance": 0.55}
+      ]
+    }
+  },
+  "territories": [
+    {
+      "scene_id": 1,
+      "id": "qinglan_west_deer_meadow",
+      "species_id": "deer",
+      "anchor": [-168.0, 482.0, 24.0],
+      "radius_m": 22.0,
+      "max_alive": 6,
+      "respawn_delay_ms": 45000,
+      "pack_id": "qinglan_deer_west"
+    },
+    {
+      "scene_id": 1,
+      "id": "qinglan_north_deer_glade",
+      "species_id": "deer",
+      "anchor": [-32.0, 516.0, 176.0],
+      "radius_m": 24.0,
+      "max_alive": 5,
+      "respawn_delay_ms": 45000,
+      "pack_id": "qinglan_deer_north"
+    },
+    {
+      "scene_id": 1,
+      "id": "qinglan_south_boar_ridge",
+      "species_id": "boar",
+      "anchor": [16.0, 516.0, -168.0],
+      "radius_m": 18.0,
+      "max_alive": 4,
+      "respawn_delay_ms": 60000,
+      "pack_id": "qinglan_boar_south"
+    },
+    {
+      "scene_id": 1,
+      "id": "qinglan_east_wolf_woods",
+      "species_id": "wolf",
+      "anchor": [172.0, 516.0, 36.0],
+      "radius_m": 20.0,
+      "max_alive": 5,
+      "respawn_delay_ms": 60000,
+      "pack_id": "qinglan_wolf_east"
+    },
+    {
+      "scene_id": 1,
+      "id": "north_ruins_arcanist_camp",
+      "species_id": "arcanist",
+      "anchor": [416.0, 553.0, 48.0],
+      "radius_m": 16.0,
+      "max_alive": 3,
+      "respawn_delay_ms": 90000,
+      "pack_id": "north_arcanist_camp"
+    },
+    {
+      "scene_id": 1,
+      "id": "qinglan_lakeside_slimes",
+      "species_id": "azure_slime",
+      "anchor": [152.0, 505.0, -148.0],
+      "radius_m": 16.0,
+      "max_alive": 5,
+      "respawn_delay_ms": 45000,
+      "pack_id": "qinglan_slime_pond"
+    },
+    {
+      "scene_id": 1,
+      "id": "north_ridge_ember_drake",
+      "species_id": "ember_drake",
+      "anchor": [448.0, 553.0, -40.0],
+      "radius_m": 18.0,
+      "max_alive": 2,
+      "respawn_delay_ms": 120000,
+      "pack_id": "north_drake_roost"
+    }
+  ]
+}

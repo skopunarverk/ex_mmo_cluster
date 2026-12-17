@@ -55,10 +55,21 @@ defmodule VoxelRegion.Application do
   end
 
   # 主节点组合根显式配置 `:voxel_region, :weather` 时启动独立平级 `VoxelRegion.Weather`；replica 节点永不启动第二份。
+  # 若同时启用了 Sekai `.vxatlas` 图集与空间气候配置，启动前强制执行同源指纹与锚点一致性门禁。
   defp weather_children do
     case Application.get_env(:voxel_region, :weather) do
-      opts when is_list(opts) and opts != [] -> [{VoxelRegion.Weather, opts}]
-      _ -> []
+      opts when is_list(opts) and opts != [] ->
+        with atlas_dir when is_binary(atlas_dir) and atlas_dir != "" <-
+               Application.get_env(:voxel_region, :sekai_atlas_dir),
+             weather_path when is_binary(weather_path) and weather_path != "" <-
+               Keyword.get(opts, :config_path) do
+          :ok = VoxelRegion.SekaiProvenance.verify_weather_file!(atlas_dir, weather_path)
+        end
+
+        [{VoxelRegion.Weather, opts}]
+
+      _ ->
+        []
     end
   end
 

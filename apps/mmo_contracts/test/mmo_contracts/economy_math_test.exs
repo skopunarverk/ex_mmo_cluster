@@ -8,6 +8,16 @@ defmodule MmoContracts.EconomyMathTest do
 
   alias MmoContracts.Economy
 
+  test "交易双方角色键必须可无损编码为 64 位正整数" do
+    max = 0xFFFF_FFFF_FFFF_FFFF
+    transfer = %{from: 1, to: max, asset: {:item, 1, [{"head", 11}], 1}}
+    assert :ok = Economy.validate_transfers([transfer])
+
+    for cid <- [0, max + 1, max + 2], field <- [:from, :to] do
+      assert {:error, :invalid_transfer} = Economy.validate_transfers([Map.put(transfer, field, cid)])
+    end
+  end
+
   test "默认货币显示名为维尔 / Vael，底层键为中性 currency" do
     assert %{zh: "维尔", en: "Vael", key: "currency"} = Economy.currency_display()
   end

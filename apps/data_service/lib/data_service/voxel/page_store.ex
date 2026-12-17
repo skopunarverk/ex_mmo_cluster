@@ -1,13 +1,13 @@
 defmodule DataService.Voxel.PageStore do
   @moduledoc """
-  PERS:durable_authoritative —— M2a 页表（`voxel_page_segment` / `voxel_world_globals` / `voxel_safe_prefix`，见迁移
+  PERS:durable_authoritative —— M2a 页表（`voxel_page_segment` / `voxel_world_state` / `voxel_world_globals` / `voxel_safe_prefix`，见迁移
   `20261026000001_create_voxel_page_store.exs` 与 `m2a-page-store.md` §6）。
 
   只存行，不解释段内容（段编码与归属由 `VoxelRegion.World.Pages` 唯一定义）。所有语句按 `content_version` 隔离。
 
   写回尝试（§6.1）：`clear_unpublished/3` 删掉高于已发布前缀的残留 → `write/4` 分批新增切点 C 的段 → `publish/5` 在同一 PG 事务里
-  写最后一批、全局行并把前缀推进到 C（只增不减）。恢复（§6.2）：`load/2` 在一个只读 REPEATABLE READ 事务里读前缀、每段可见版本、
-  同前缀的全局行与日志后缀。删除（§6.2）：`collect/4` 每次最多删一批已退休的日志行、被取代的段版本与旧全局行。
+  写最后一批、全局行并把前缀推进到 C（只增不减）。恢复（§6.2）：`load/2` 在一个只读 REPEATABLE READ 事务里读前缀、每段及每个实体的可见版本、
+  同前缀的全局行与日志后缀。删除（§6.2）：`collect/4` 每次最多删一批已退休的日志行、被取代的段及实体版本与旧全局行。
   """
 
   alias DataService.Repo
@@ -35,7 +35,7 @@ defmodule DataService.Voxel.PageStore do
     end
   end
 
-  @doc "删除高于 `prefix`（nil = 全部）的段版本与全局行：未发布尝试的残留，或迁移前清空。"
+  @doc "删除高于 `prefix`（nil = 全部）的段版本、实体版本与全局行：未发布尝试的残留，或迁移前清空。"
   def clear_unpublished(content_version, prefix, opts \\ []) do
     repo = repo(opts)
     cv = signed(content_version)
@@ -43,17 +43,13 @@ defmodule DataService.Voxel.PageStore do
 
     {:ok, :ok} =
       repo.transaction(fn ->
-        Ecto.Adapters.SQL.query!(
-          repo,
-          "DELETE FROM voxel_page_segment WHERE content_version = $1 AND cut_seq > $2",
-          [cv, floor]
-        )
-
-        Ecto.Adapters.SQL.query!(
-          repo,
-          "DELETE FROM voxel_world_globals WHERE content_version = $1 AND cut_seq > $2",
-          [cv, floor]
-        )
+        for table <- ~w(voxel_page_segment voxel_world_globals voxel_world_state) do
+          Ecto.Adapters.SQL.query!(
+            repo,
+            "DELETE FROM #{table} WHERE content_version = $1 AND cut_seq > $2",
+            [cv, floor]
+          )
+        end
 
         :ok
       end)
@@ -62,7 +58,7 @@ defmodule DataService.Voxel.PageStore do
   end
 
   @doc """
-  新增切点 `cut_seq` 的一批段（不可见，直到该切点发布）。`rows` 里带 `:locator` 键的是身份定位行（M2b），与段同一 PG 事务写入；
+  新增切点 `cut_seq` 的一批空间段和非空间实体（不可见，直到该切点发布）。`rows` 里带 `:locator` 键的是身份定位行（M2b），与段同一 PG 事务写入；
   定位行只插入（根与根 home 不变，`ON CONFLICT DO NOTHING`），不随切点版本化。
   """
   def write(content_version, cut_seq, rows, opts \\ []) do
@@ -75,7 +71,7 @@ defmodule DataService.Voxel.PageStore do
   end
 
   @doc """
-  发布切点 `cut_seq`：最后一批段、全局行与前缀推进在同一 PG 事务；前缀只增不减。事务先锁住并读前缀：已不低于 `cut_seq`
+  发布切点 `cut_seq`：最后一批段与实体、全局行与前缀推进在同一 PG 事务；前缀只增不减。事务先锁住并读前缀：已不低于 `cut_seq`
   （确认丢失后重发，或已被取代的旧尝试）即什么都不写、回滚并返回 `{:error, {:prefix, p}}`，由调用方按 `p == cut_seq`
   判定为已发布、否则失败（§6.1 第 3 步，不把影响 0 行当成功）。推进影响 0 行同样回滚并返回该错误。
   """
@@ -118,7 +114,7 @@ defmodule DataService.Voxel.PageStore do
   end
 
   @doc """
-  恢复读取：前缀、每个段 `max(cut_seq) <= 前缀` 的版本、前缀的全局行与日志 `seq > 前缀` 的行，同一只读 REPEATABLE READ 快照。
+  恢复读取：前缀、每个段和实体 `max(cut_seq) <= 前缀` 的版本、前缀的全局行与日志 `seq > 前缀` 的行，同一只读 REPEATABLE READ 快照。
   没有前缀时返回 `%{prefix: nil}`。
   """
   def load(content_version, opts \\ []) do
@@ -170,6 +166,7 @@ defmodule DataService.Voxel.PageStore do
             %{
               prefix: p,
               globals: globals,
+              world_state: load_world_state(repo, cv, p),
               segments:
                 Enum.map(segments, fn [l, x, y, z, s, cx, cy, cz, payload] ->
                   %{
@@ -198,7 +195,7 @@ defmodule DataService.Voxel.PageStore do
     loaded
   end
 
-  @doc "按已发布前缀渐进删除：每类最多 `limit` 行（日志 `seq <= 前缀`、被可见版本取代的段、旧全局行）；返回删掉的总行数。"
+  @doc "按已发布前缀渐进删除：每类最多 `limit` 行（日志 `seq <= 前缀`、被可见版本取代的段与实体、旧全局行）；返回删掉的总行数。"
   def collect(content_version, prefix, limit, opts \\ []) do
     repo = repo(opts)
     cv = signed(content_version)
@@ -209,7 +206,10 @@ defmodule DataService.Voxel.PageStore do
         "AND EXISTS (SELECT 1 FROM voxel_page_segment n WHERE n.content_version = o.content_version AND n.level = o.level " <>
         "AND n.region_x = o.region_x AND n.region_y = o.region_y AND n.region_z = o.region_z AND n.segment = o.segment " <>
         "AND n.chunk_x = o.chunk_x AND n.chunk_y = o.chunk_y AND n.chunk_z = o.chunk_z AND n.cut_seq > o.cut_seq AND n.cut_seq <= $2) LIMIT $3)",
-      "DELETE FROM voxel_world_globals WHERE ctid IN (SELECT ctid FROM voxel_world_globals WHERE content_version = $1 AND cut_seq < $2 LIMIT $3)"
+      "DELETE FROM voxel_world_globals WHERE ctid IN (SELECT ctid FROM voxel_world_globals WHERE content_version = $1 AND cut_seq < $2 LIMIT $3)",
+      "DELETE FROM voxel_world_state WHERE ctid IN (SELECT o.ctid FROM voxel_world_state o WHERE o.content_version = $1 AND o.cut_seq < $2 " <>
+        "AND EXISTS (SELECT 1 FROM voxel_world_state n WHERE n.content_version = o.content_version AND n.domain = o.domain " <>
+        "AND n.entity_key = o.entity_key AND n.cut_seq > o.cut_seq AND n.cut_seq <= $2) LIMIT $3)"
     ]
 
     Enum.reduce(statements, 0, fn sql, n ->
@@ -218,7 +218,7 @@ defmodule DataService.Voxel.PageStore do
   end
 
   @doc """
-  M2b 启动读取（按需装页，`m2b-on-demand-pages.md` §2.5）：同一只读 REPEATABLE READ 快照里读前缀、前缀的全局行、日志 `seq > 前缀`
+  M2b 启动读取（按需装页，`m2b-on-demand-pages.md` §2.5）：同一只读 REPEATABLE READ 快照里读前缀、可见实体、前缀的全局行、日志 `seq > 前缀`
   与活动索引（`activity_segment` 段在前缀下的可见版本：`[%{region, payload}]`，L0 页）。不读其他页段。没有前缀时 `%{prefix: nil}`。
   """
   def load_head(content_version, activity_segment, opts \\ []) do
@@ -269,6 +269,7 @@ defmodule DataService.Voxel.PageStore do
             %{
               prefix: p,
               globals: globals,
+              world_state: load_world_state(repo, cv, p),
               log:
                 Enum.map(log, fn [seq, ordinal, kind, level, x, y, z, payload] ->
                   %{
@@ -558,9 +559,31 @@ defmodule DataService.Voxel.PageStore do
   defp segment_row([l, x, y, z, s, cx, cy, cz, payload]),
     do: %{level: l, region: {x, y, z}, segment: s, chunk: {cx, cy, cz}, payload: payload}
 
+  defp load_world_state(repo, cv, prefix) do
+    rows =
+      Ecto.Adapters.SQL.query!(
+        repo,
+        "SELECT DISTINCT ON (domain, entity_key) domain, entity_key, payload FROM voxel_world_state " <>
+          "WHERE content_version = $1 AND cut_seq <= $2 ORDER BY domain, entity_key, cut_seq DESC",
+        [cv, prefix]
+      ).rows
+
+    for [domain, key, payload] <- rows, do: %{domain: domain, entity_key: key, payload: payload}
+  end
+
   defp insert_rows(repo, cv, cut_seq, rows) do
-    {locators, segments} = Enum.split_with(rows, &Map.has_key?(&1, :locator))
+    {locators, rows} = Enum.split_with(rows, &Map.has_key?(&1, :locator))
+    {entities, segments} = Enum.split_with(rows, &Map.has_key?(&1, :world_state))
     insert_segments(repo, cv, cut_seq, segments)
+
+    for batch <- Enum.chunk_every(entities, @batch) do
+      entries =
+        Enum.map(batch, fn %{world_state: {domain, key}, payload: payload} ->
+          %{content_version: cv, domain: domain, entity_key: key, cut_seq: cut_seq, payload: payload}
+        end)
+
+      repo.insert_all("voxel_world_state", entries)
+    end
 
     locators
     |> Enum.chunk_every(@batch)

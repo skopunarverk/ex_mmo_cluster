@@ -1444,6 +1444,7 @@ defmodule GateServer.Session.QuicConnection do
   defp send_message(state, purpose, message) do
     {:ok, bytes} =
       case {purpose, message} do
+        {1, %MmoContracts.Movement.ActionCue{}} -> MmoContracts.Movement.Codec.encode(message)
         {1, _} -> Session.Codec.encode(message)
         {2, %Session.Transfer{}} -> Session.Codec.encode(message)
         {2, %MmoContracts.Movement.SpeedScale{}} -> MmoContracts.Movement.Codec.encode(message)

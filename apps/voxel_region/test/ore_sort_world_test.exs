@@ -158,7 +158,7 @@ defmodule VoxelRegion.OreSortWorldTest do
              %{"material_id" => 6, "units" => 2867}
            ]
 
-    assert properties.tools[@sort] == @tool
+    assert properties.tools[@sort] == Map.put(@tool, "sluice_core_materials", [])
     # 和恰为每微格单位（独立核对：205 + 3891 = 1229 + 2867 = 4096）。
     assert VoxelRegion.Damage.material_units(properties) == 4096
     refute Map.has_key?(properties.materials[@copper_concentrate], "composition")

@@ -295,7 +295,184 @@ defmodule VoxelRegion.StorageS5SekaiAtlasSynthTest do
 
     {:ok, atlas} = SekaiAtlas.pack_raw_export(raw_dir, out_dir, compression_level: 3)
     assert atlas.atlas_id == "sekai-raw-test"
+    assert atlas.tile_version == 1
     assert {:ok, loaded_raw} = SekaiAtlas.fetch_tile(atlas, {0, 0})
     assert loaded_raw == raw
+  end
+
+  test "SekaiAtlas v2（12 B/点）+ 矢量/放置分桶打包、损坏拒绝与 SekaiStore 全要素合成" do
+    dir = tmp_dir("sekai_v2_full")
+    raw_dir = Path.join(dir, "raw_v2")
+    tiles_dir = Path.join(raw_dir, "tiles")
+    vectors_dir = Path.join(raw_dir, "vectors")
+    placements_dir = Path.join(raw_dir, "placements")
+    atlas_dir = Path.join(dir, "atlas_v2")
+    store_root = Path.join(dir, "store_v2")
+    Enum.each([tiles_dir, vectors_dir, placements_dir], &File.mkdir_p!/1)
+
+    side = 17
+    n = side * side
+    tile_size_m = 128
+    grid_step_m = 8
+    flag_road_flatten = Bitwise.bor(16, 64)
+
+    # 构造 1 块 v2 17x17 瓦片（12 B/点）：
+    # - gx <= 4：官道铺装(79)，高度 76m，富铜矿带(class=2, richness=14)
+    # - gx > 4：冰川带(biome=10)，表雪(4)下冰(20)，高度 96m，灵炁矿脉(class=6, richness=14)
+    {h_b, w_b, b_b, r_b, f_b, m_b, t_b, fl_b, min_b, sub_b} =
+      Enum.reduce(0..(side - 1), {[], [], [], [], [], [], [], [], [], []}, fn _gz, acc ->
+        Enum.reduce(0..(side - 1), acc, fn gx, {ha, wa, ba, ra, fa, ma, ta, fla, mina, suba} ->
+          if gx <= 4 do
+            {
+              [<<76 * 16::16-little-signed>> | ha],
+              [<<SekaiAtlas.no_water_q4()::16-little-signed>> | wa],
+              [<<7>> | ba],
+              [<<10>> | ra],
+              [<<0>> | fa],
+              [<<140>> | ma],
+              [<<14::8-signed>> | ta],
+              [<<flag_road_flatten>> | fla],
+              [<<Bitwise.bor(Bitwise.bsl(14, 4), 2)>> | mina],
+              [<<0x0A>> | suba]
+            }
+          else
+            {
+              [<<96 * 16::16-little-signed>> | ha],
+              [<<SekaiAtlas.no_water_q4()::16-little-signed>> | wa],
+              [<<10>> | ba],
+              [<<14>> | ra],
+              [<<0>> | fa],
+              [<<110>> | ma],
+              [<<-10::8-signed>> | ta],
+              [<<0>> | fla],
+              [<<Bitwise.bor(Bitwise.bsl(14, 4), 6)>> | mina],
+              [<<0x24>> | suba]
+            }
+          end
+        end)
+      end)
+
+    raw =
+      [h_b, w_b, b_b, r_b, f_b, m_b, t_b, fl_b, min_b, sub_b]
+      |> Enum.map(&(&1 |> Enum.reverse() |> IO.iodata_to_binary()))
+      |> IO.iodata_to_binary()
+
+    assert byte_size(raw) == n * 12
+    File.write!(Path.join(tiles_dir, "t_0_0.vxatraw"), raw)
+
+    File.write!(
+      Path.join(vectors_dir, "v_0_0.json"),
+      Jason.encode!(%{
+        "bucket" => [0, 0],
+        "bucket_size_m" => 4096,
+        "rivers" => [
+          %{"from_cell" => 1, "to_cell" => 2, "points" => [[0.0, 72.0, 0.0], [64.0, 70.0, 64.0]]}
+        ],
+        "roads" => [
+          %{"id" => 1, "tier" => "trunk", "width_m" => 9.0, "points" => [[8.0, 8.0], [8.0, 96.0]]}
+        ],
+        "creeks" => [],
+        "lakes" => []
+      })
+    )
+
+    File.write!(
+      Path.join(placements_dir, "p_0_0.json"),
+      Jason.encode!(%{
+        "bucket" => [0, 0],
+        "bucket_size_m" => 4096,
+        "settlements" => [
+          %{"id" => 0, "tier" => "town", "name_zh" => "青岚", "x" => 16.0, "z" => 16.0}
+        ],
+        "passes" => [],
+        "mineral_deposits" => [
+          %{"species_id" => "copper", "grade" => "rich", "x" => 16.0, "z" => 32.0}
+        ]
+      })
+    )
+
+    meta = %{
+      "schema" => "voxim-sekai-raw-export-v2",
+      "tile_version" => 2,
+      "bytes_per_sample" => 12,
+      "coordinate_frame" => "+x_east_+z_south",
+      "atlas_id" => "sekai-v2-test",
+      "source_fingerprint_hex" => String.duplicate("ab", 32),
+      "anchor_lat_deg" => 35.5,
+      "anchor_lon_deg" => 120.25,
+      "heading_deg" => 15.0,
+      "horizontal_scale" => 4.0,
+      "vertical_scale" => 0.5,
+      "tile_size_m" => tile_size_m,
+      "grid_step_m" => grid_step_m,
+      "samples_per_side" => side,
+      "sea_level_m" => 64,
+      "tile_grid" => [0, 0, 0, 0],
+      "vector_bucket_m" => 4096,
+      "micro_detail_enabled" => true,
+      "hydro_refinement_enabled" => true,
+      "human_enabled" => true,
+      "minerals_enabled" => true
+    }
+
+    File.write!(Path.join(raw_dir, "export_meta.json"), Jason.encode!(meta))
+
+    {:ok, atlas} = SekaiAtlas.pack_raw_export(raw_dir, atlas_dir, compression_level: 3)
+    on_exit(fn -> SekaiAtlas.reset_ram_cache(atlas) end)
+
+    assert atlas.tile_version == 2
+    assert atlas.bytes_per_sample == 12
+    assert atlas.coordinate_frame == "+x_east_+z_south"
+    assert atlas.heading_deg == 15.0
+    assert {:ok, ^raw} = SekaiAtlas.fetch_tile(atlas, {0, 0})
+
+    # 矢量与放置桶查询
+    assert {:ok, [vec_bucket]} = SekaiAtlas.fetch_vectors_for_box(atlas, {0, 128}, {0, 128})
+    assert length(vec_bucket["roads"]) == 1
+    assert {:ok, [place_bucket]} = SekaiAtlas.fetch_placements_for_box(atlas, {0, 128}, {0, 128})
+    assert hd(place_bucket["settlements"])["name_zh"] == "青岚"
+
+    # 损坏矢量桶必须显式拒绝（不静默返回 nil）
+    vxv_path = Path.join([atlas_dir, "vectors", "v_0_0.vxv"])
+    orig_vxv = File.read!(vxv_path)
+    prefix_len = byte_size(orig_vxv) - 1
+    <<prefix::binary-size(^prefix_len), last::8>> = orig_vxv
+    File.write!(vxv_path, <<prefix::binary, Bitwise.bxor(last, 1)::8>>)
+    assert {:error, _} = SekaiAtlas.fetch_vector_bucket(atlas, {0, 0})
+    File.write!(vxv_path, orig_vxv)
+
+    # 通过 SekaiStore 合成 v2 L0，验证官道鹅卵石(79)与冰川表雪(4)/下冰(20)
+    {:ok, store} =
+      SekaiStore.open(
+        root: store_root,
+        atlas_dir: atlas_dir,
+        extent: 128,
+        bake_min_level: 3
+      )
+
+    {:ok, bytes, _header} = SekaiStore.read(store, 0, {0, 1, 0})
+    {:ok, %{cells: cells}} = Payload.decode(bytes)
+
+    cell_at = fn {wx, wy, wz} ->
+      lx = wx - (0 * 64 - 1)
+      ly = wy - (1 * 64 - 1)
+      lz = wz - (0 * 64 - 1)
+      idx = lx + 66 * (ly + 66 * lz)
+      :binary.at(cells, idx * 2) + Bitwise.bsl(:binary.at(cells, idx * 2 + 1), 8)
+    end
+
+    # 官道区 (12, 75, 12)：精确表面 y=75 为鹅卵石(79)，y=74 为砂砾(6)，上方空气无树
+    assert cell_at.({12, 75, 12}) == 79
+    assert cell_at.({12, 74, 12}) == 6
+    assert cell_at.({12, 76, 12}) == 0
+
+    # 冰川区 (52, y, 52)：表层雪(4)、下层冰(20)
+    top_y = Enum.find(105..88//-1, fn y -> cell_at.({52, y, 52}) != 0 end)
+    assert cell_at.({52, top_y, 52}) == 4
+    assert cell_at.({52, top_y - 1, 52}) == 20
+
+    # 回归断言：ensure_tables/0 必须同时初始化磁盘 LRU 表，避免短命 bake Task 退出后销毁该表
+    assert :ok == SekaiStore.ensure_tables()
+    assert :ets.whereis(:voxel_region_disk_lru) != :undefined
   end
 end

@@ -50,6 +50,24 @@ defmodule VoxelRegion.ClosureEntriesTest do
     tags
   end
 
+  test "溜槽跨三个负轴页，锻台加载自身页" do
+    for tag <- [:prepare_sort, :commit_sort] do
+      assert {[], keys, []} = Closure.needs(%{}, {tag, :key, %{}, %{sluice_coord: {0, 0, 0}}})
+
+      assert Enum.sort(keys) == [
+               {0, {-1, 0, 0}},
+               {0, {0, -1, 0}},
+               {0, {0, 0, -1}},
+               {0, {0, 0, 0}}
+             ]
+    end
+
+    for tag <- [:prepare_craft, :commit_craft] do
+      assert {[{0, {-1, 0, 0}}], [], []} =
+               Closure.needs(%{}, {tag, :key, %{}, %{station_coord: {-1, 0, 0}}})
+    end
+  end
+
   test "World 的具体分派入口均已登记，未知入口不能被兜底掩盖" do
     ast = __DIR__ |> Path.join("../lib/voxel_region/world.ex") |> File.read!() |> Code.string_to_quoted!()
     actual = entries(ast)

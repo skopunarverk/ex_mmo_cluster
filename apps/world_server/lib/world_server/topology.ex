@@ -84,6 +84,17 @@ defmodule WorldServer.Topology do
     {:ok, %{routes: routes, peers: for({_, _, %{peer: peer}} <- started, do: peer)}}
   end
 
+  defp mob_species_catalog do
+    Application.get_env(:world_server, :mob_species_catalog, SceneServer.Mob.Species.all())
+  end
+
+  defp mob_territories(scene) do
+    SceneServer.Mob.Territories.for_scene(
+      Application.get_env(:world_server, :mob_territories, %{}),
+      scene["scene_id"]
+    )
+  end
+
   defp start_local(scene, world, weather_ref, index, origin_us) do
     config = Scene.load_config!(scene["config"])
     {world_ref, world_api} = region(scene, world, config)
@@ -96,6 +107,11 @@ defmodule WorldServer.Topology do
           {Scene,
            name: name,
            scene_id: scene["scene_id"],
+           mob_territories: mob_territories(scene),
+           mob_species_catalog: mob_species_catalog(),
+           mob_loot_tables: Application.get_env(:world_server, :mob_loot_tables, %{}),
+           mob_loot_enabled: Application.get_env(:world_server, :mob_loot_enabled, true),
+           sovereignty_enabled: true,
            scene_epoch: 1,
            world_ref: world_ref,
            world_api: world_api,
@@ -215,6 +231,11 @@ defmodule WorldServer.Topology do
           [
             name: Scene,
             scene_id: scene["scene_id"],
+            mob_territories: mob_territories(scene),
+            mob_species_catalog: mob_species_catalog(),
+            mob_loot_tables: Application.get_env(:world_server, :mob_loot_tables, %{}),
+            mob_loot_enabled: Application.get_env(:world_server, :mob_loot_enabled, true),
+            sovereignty_enabled: true,
             scene_epoch: 1,
             world_ref: replica,
             world_api: Replica,

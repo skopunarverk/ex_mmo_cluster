@@ -279,7 +279,7 @@ Test-only：只有显式配置 `test_combat_bounds_m` 的场景允许范围内�
 
 ## 2026-10-05 投射物身体热交付（Hello37）
 
-Global system：World 的触散飞行每轮经 WorldServer 查询当前 Player 胶囊，ToolHit 复用球半径膨胀胶囊求交。World 冻结命中与焦耳，Player 接纳后把焦耳送进原 Body 局部组织 pending 热；没有新 HP、机械伤或击退。命中经 `Player.receive_effect/2` 投递，收据记入 `effect_receipts`，与完整身体同笔持久化并随 Scene 移交，新 owner 重投已入账命中只返回原收据；旧会话/生命的新命中拒绝。Session ProjectileHit 供双方关联同一球、事务、人物生命与金额；本人承伤继续从正常 BodyState 推导。完整边界、测试与实际镜像见 `docs/10-active/magic/cast-phases-2026-10-05.md`；正式双客户端验收由 Voxim `Docs/Magic/CombatProjectile-plan.md` 记录。
+Global system：World 的触散飞行每轮经 WorldServer 查询当前 Player 与非休眠野怪胶囊，ToolHit 复用球半径膨胀胶囊求交。World 冻结命中与焦耳，Player 接纳后把焦耳送进原 Body 局部组织 pending 热；没有新 HP、机械伤或击退。命中经 `Player.receive_effect/2` 投递，收据记入 `effect_receipts`，与完整身体同笔持久化并随 Scene 移交，新 owner 重投已入账命中只返回原收据；旧会话/生命的新命中拒绝。Session ProjectileHit 供双方关联同一球、事务、人物生命与金额；本人承伤继续从正常 BodyState 推导。完整边界、测试与实际镜像见 `docs/10-active/magic/cast-phases-2026-10-05.md`；正式双客户端验收由 Voxim `Docs/Magic/CombatProjectile-plan.md` 记录。
 
 ## 2026-10-08 角色世界意图唯一入口（能力库 I1）
 
@@ -480,3 +480,24 @@ Global system：`Scene` 在 `init/1` 紧邻采样移动时钟锚点（`monotonic
 ### Hello 66 载具
 
 [阶段决策、协议与验收范围](../../../../../docs/10-active/vehicles/2026-12-13-universal-vehicle-control-and-mainline-design.md)。Gate 将已绑定身份的动作送入 `Scene.vehicle_action/3`。Scene 从 Ready 成员取角色和位置，将纯状态交给 `SceneServer.Vehicles`，只在有船时推进公共 60 Hz 步。乘员位姿与同拍 timeline 按序交给 Player，输入等待时按 simulation_tick 消费。可见关系使用 `AOI.visible?/3`，Ready、动作、离场和三拍节奏驱动可靠复制。单个角色离场和转区摘除都撤销席位，整船移交显式使用 `Scene.export_vehicle/2`、`Scene.import_vehicle/2`。在连接到场景的 IEx 里用 `SceneServer.Movement.Scene.observe_vehicles(scene_ref)` 读取 entries、rider_index 与车辆控制审计。
+
+## 野怪与玩家、工具、投射物的接线（Slice 2B C+）
+
+```mermaid
+flowchart LR
+  Player -->|确认观察| Scene
+  Scene -->|每六拍异步发送存活玩家脚点| Runtime[Mob.Runtime]
+  Runtime -->|消费完成| Scene
+  Runtime -->|put_targets| Replication
+  Replication --> AOI
+  Replication -->|本地只读帧| Peer[邻区复制]
+  ToolAction -->|combat_targets| Scene
+  ToolAction -->|工具受击| Runtime
+  ToolAction -->|工具受击| Player
+  Projectile -->|每轮采样一次| Scene
+  Scene -->|批量胶囊与冻结交付| Runtime
+```
+
+Scene 和 Runtime 非链接互监，场内仅一帧在途，待处理槽覆盖为最新快照。Runtime 退出时 Scene 发布空靶标，玩家继续在线。CLI 和战斗调用者在 Scene 进程外等待 Runtime。Replication 的 targets 不进 members 或观察者 worker，退出活跃集即由 AOI 自然发 Leave。kind 2 的 State 位置、工具候选与命中位置均为胶囊中心，统一由野怪脚点加物种半高得到。Entity ID 为最高位 1 + Scene 31 位 + 场内编号 32 位。entity_epoch 使用实例代次 runtime_epoch。攻击者威胁身份用 Player 的 entity_epoch，公开回执保留 action_key 的 session_epoch。
+
+`Scene.tool_candidates/1` 保留有序角色 PID 列表。`Scene.combat_targets/1` 返回按实体编号排列的 PID 和 `{:mob, runtime, id}`。ToolAction 使用 /3 或 /4，借助 XYZ 网格一次获取范围内野怪同拍上下文。两者均受 Harm 战斗域限制。投射物与爆发使用 Scene.projectile_targets/1 汇集玩家及非休眠野怪。野怪冻结交付通过 Scene.receive_mob_effect/3 核验同代 owner 和 Harm，无 Gate 会话的目标不接收 ProjectileHit。某区缺样时，无法排除相交的飞行本轮暂停，爆发仍可取得完整健康区的候选。详见[野怪 CLI、测试范围与复跑](../mob/README.md)和[决策及验证结果](../../../../../docs/10-active/mob/2026-12-14-mob-system-design.md)。

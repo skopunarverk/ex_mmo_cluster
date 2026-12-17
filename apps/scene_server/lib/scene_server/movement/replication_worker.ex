@@ -9,6 +9,8 @@ defmodule SceneServer.Movement.ReplicationWorker do
   def join(pid, identity, gate), do: GenServer.cast(pid, {:join, identity, gate})
   @doc "消费一次新事实的合并发布；每个目标保持自己的实际模拟 tick。"
   def publish(pid, frame, tick), do: GenServer.cast(pid, {:publish, frame, tick})
+  @doc "只向当前仍看见同代实体的本地观察者发送。"
+  def action_cue(pid, cue), do: GenServer.cast(pid, {:action_cue, cue})
   @doc "清理离场目标和本组观察者，可靠 Leave 不被快照替换。"
   def leave(pid, identity, id, epoch, tick),
     do: GenServer.cast(pid, {:leave, identity, id, epoch, tick})
@@ -39,6 +41,19 @@ defmodule SceneServer.Movement.ReplicationWorker do
   def handle_cast({:put_observer, identity, gate, observer}, state) do
     aoi = if observer == nil, do: state.aoi, else: Map.put(state.aoi, identity, observer)
     {:noreply, %{state | aoi: aoi, gates: Map.put(state.gates, identity, gate)}}
+  end
+
+  def handle_cast({:action_cue, cue}, state) do
+    target = {cue.entity_id, cue.entity_epoch}
+
+    for {identity, {_, visible, _}} <- state.aoi, is_map_key(visible, target) do
+      state.sink.reliable(Map.fetch!(state.gates, identity), identity, :control, %{
+        cue
+        | identity: identity
+      })
+    end
+
+    {:noreply, state}
   end
 
   def handle_cast({:publish, frame, tick}, state) do

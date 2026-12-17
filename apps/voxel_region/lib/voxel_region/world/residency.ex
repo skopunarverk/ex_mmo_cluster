@@ -213,6 +213,20 @@ defmodule VoxelRegion.World.Residency do
   @doc "显式维护入口（`World.maintain_residency/1`）：立即执行一次驻留闭包评估与退页，不因在途装页推迟、不等工作集窗口或采样周期。"
   def maintain_immediate(state), do: maintain_now(put_in(state.residency.wanted, false), 0, nil)
 
+  # 临时内存沙盒（`OverlayLog.Ephemeral`）无持久化页存储，内存页即为唯一真值；
+  # 严禁退休任何页，否则重读 `Ephemeral.read_pages/3` 返回空导致已提交体素在 τ 窗口后静默丢失。
+  defp maintain_now(%{log: {VoxelRegion.OverlayLog.Ephemeral, _}} = state, _idle_ms, _now) do
+    %{
+      state
+      | residency: %{
+          state.residency
+          | referenced: [],
+            idle: %{},
+            last: %{status: :blocked, reason: :ephemeral_log}
+        }
+    }
+  end
+
   # `now` 为 nil 时不计采样时刻（下一次边界照常求值），只在确有无需求页时读时钟。
   defp maintain_now(state, idle_ms, now) do
     started = System.monotonic_time(:microsecond)

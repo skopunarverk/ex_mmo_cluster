@@ -58,3 +58,12 @@ defmodule MmoContracts.Movement.Snapshot do
   @enforce_keys [:identity, :server_tick, :records]
   defstruct @enforce_keys
 end
+
+defmodule MmoContracts.Movement.ActionCue do
+  @moduledoc "可见实体动作提示，阶段 1 前摇、2 释放、3 取消。仅供表现，按实体生命代次与序号消费。"
+  @enforce_keys ~w(identity server_tick entity_id entity_epoch life_generation cue_seq action_id phase duration_ms)a
+  defstruct @enforce_keys
+
+  @doc "动画键的字节约束，调用方在各自输入边界保证 UTF-8 编码。"
+  def valid_key_bytes?(key), do: byte_size(key) in 1..64 and :binary.match(key, <<0>>) == :nomatch
+end

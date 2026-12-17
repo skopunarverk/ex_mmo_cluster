@@ -52,19 +52,25 @@ fn decode_tiles<'a>(
     tiles_term: Vec<((i32, i32), Binary<'a>)>,
     cfg: &SynthConfig,
 ) -> NifResult<Vec<AtlasTileRef<'a>>> {
-    let expected = cfg.expected_tile_bytes();
+    let expected_v1 = cfg.expected_tile_bytes();
+    let expected_v2 = cfg.expected_tile_bytes_v2();
     let side = cfg.samples_per_side();
     let mut out = Vec::with_capacity(tiles_term.len());
     for ((tx, tz), bin) in tiles_term {
         let slice = bin.as_slice();
-        if slice.len() != expected {
+        let has_v2 = if slice.len() == expected_v2 {
+            true
+        } else if slice.len() == expected_v1 {
+            false
+        } else {
             return Err(Error::BadArg);
-        }
+        };
         out.push(AtlasTileRef {
             tx,
             tz,
             data: slice,
             side,
+            has_v2,
         });
     }
     Ok(out)

@@ -42,14 +42,14 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
     :ok
   end
 
-  defp license(state, action, target, price, request_id) do
+  defp license(state, action, target, price, request_id, seller \\ 0) do
     req = %Session.CreativeLicenseAction{
       identity: state.identity,
       request_id: request_id,
       action: action,
       target_id: target,
-      target_cid: 0,
-      mode: 1,
+      target_cid: seller,
+      mode: if(action == 6, do: 0, else: 1),
       price: price,
       spell_name: ""
     }
@@ -143,6 +143,73 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
     }
 
     %{world: w, state: state, id: id}
+  end
+
+  test "抄本报价与成交刷新钱包和法术书", %{state: state, id: id} do
+    buyer = %{state | cid: 712}
+    {:ok, _} = DataService.Economy.grant("spell:gate", {:character, 712}, 500)
+    {:ok, spell} = DataService.CharacterSpells.create(state.cid, "风", <<1>>, <<0::256>>)
+    target = Integer.to_string(spell.spell_id)
+    assert %{ok: 1, licensed: 0} = license(state, 5, target, 400, 81)
+    assert %{ok: 1, price: 400, mode: 1} = license(buyer, 6, target, 0, 82, state.cid)
+
+    assert %{ok: 1, licensed: 1, new_spell_id: copy} =
+             license(buyer, 4, target, 400, 83, state.cid)
+
+    assert_receive {:mmo_reliable, ^id, 1, %Session.WalletState{balance: 100}}
+
+    assert_receive {:mmo_reliable, ^id, 1,
+                    %Session.SpellBookState{request_id: 83, spells: [%{spell_id: ^copy}]}}
+
+    # 断线重连后新 session_epoch 从相同 request_id 购买另一份法术，不得与旧会话收据撞键。
+    {:ok, spell2} = DataService.CharacterSpells.create(state.cid, "火", <<2>>, <<0::256>>)
+    target2 = Integer.to_string(spell2.spell_id)
+    assert %{ok: 1} = license(state, 5, target2, 50, 84)
+    id2 = %{id | session_epoch: id.session_epoch + 1}
+    buyer2 = %{buyer | identity: id2, sink: Sink.quic(self(), id2)}
+
+    assert %{ok: 1, licensed: 1, new_spell_id: copy2} =
+             license(buyer2, 4, target2, 50, 83, state.cid)
+
+    assert copy2 != copy
+    assert_receive {:mmo_reliable, ^id2, 1, %Session.WalletState{balance: 50}}
+    assert_receive {:mmo_reliable, ^id2, 1, %Session.SpellBookState{request_id: 83, spells: spells2}}
+    assert length(spells2) == 2
+  end
+
+  test "在线制作等待 Player 回执，打断不扣料，完成刷新库存", %{state: state, id: id} do
+    # 本进程替代 Player 时间线，实际提交走真实 World。
+    online = Map.put(state, :player, self())
+
+    for rid <- [90, 91] do
+      r = %Session.ItemCraftAction{
+        identity: id,
+        request_id: rid,
+        item_id: 1,
+        slots_text: "head=11",
+        has_station: 0,
+        station_x: 0,
+        station_y: 0,
+        station_z: 0
+      }
+
+      assert {:ok, _} = Dispatch.handle({:item_craft_action, r}, online)
+      assert_receive {:"$gen_cast", {:craft, ^id, req, from}}
+
+      if rid == 90 do
+        GenServer.reply(from, {:error, :cast_cancelled})
+
+        assert_receive {:mmo_reliable, ^id, 1,
+                        %Session.ItemActionResult{ok: 0, reason: "cast_cancelled"}}
+
+        assert World.item_balances(state.world_ref, state.cid) == []
+      else
+        {:ok, actor} = state.actor_context_reader.(state)
+        GenServer.reply(from, World.craft_item(state.world_ref, actor, req))
+        assert_receive {:mmo_reliable, ^id, 1, %Session.ItemActionResult{ok: 1}}, 1000
+        assert_receive {:mmo_reliable, ^id, 1, %Session.ItemInventoryState{items: [%{count: 1}]}}
+      end
+    end
   end
 
   test "静止连接经真实 World 收到柜台安装、挖除与复原后的完整目录", %{world: w, state: state, id: id} do
@@ -490,7 +557,6 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
     assert %{ok: 0, reason: "unknown_prefab"} =
              license(state, 3, String.duplicate("00", 32), 0, 13)
 
-    assert %{ok: 0, reason: "spell_trade_requires_listing", new_spell_id: 0} =
-             license(state, 4, "17", 1, 14)
+    assert %{ok: 0, reason: "not_found"} = license(state,6,"17",0,14,999)
   end
 end

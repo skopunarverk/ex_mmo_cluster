@@ -205,75 +205,37 @@ defmodule GateServer.Session.Dispatch do
   end
 
   # Hello 67：制作/锻造物品，权威眼位来自角色 owner，冷锻台显式返回可诊断原因；成功后刷新物品与材料余额。
-  def handle({:item_craft_action, request}, %{status: :in_scene, cid: cid} = state) do
-    {gate, _} = state.sink.ref
-    world_mod = Map.get(state, :world_mod, VoxelRegion.World)
-
-    outcome =
-      with {:ok, slots} <- MmoContracts.Items.decode_slots(request.slots_text),
-           {:ok, actor} <- resolve_actor_context(state) do
-        station_coord =
+  def handle({:item_craft_action, request}, %{status: :in_scene} = state) do
+    case MmoContracts.Items.decode_slots(request.slots_text) do
+      {:ok, slots} ->
+        station =
           if request.has_station == 1,
-            do: {request.station_x, request.station_y, request.station_z},
-            else: nil
+            do: {request.station_x, request.station_y, request.station_z}
 
-        world_mod.craft_item(state.world_ref, actor, %{
+        craft = %{
+          request_id: request.request_id,
           item_id: request.item_id,
           slots: slots,
-          station_coord: station_coord
-        })
-      end
+          station_coord: station
+        }
 
-    reply =
-      case outcome do
-        {:ok, res} ->
-          %MmoContracts.Session.ItemActionResult{
-            identity: state.identity,
-            request_id: request.request_id,
-            ok: 1,
-            reason: "ok",
-            item_id: res.item_id,
-            name: res.name,
-            count: res.count,
-            world_seq: res.seq
-          }
+        if player = Map.get(state, :player) do
+          reply_to = await_result(state, &craft_reply(state, request, &1))
+          SceneServer.Movement.Player.craft_item(player, state.identity, craft, reply_to)
+          {:ok, state}
+        else
+          world = Map.get(state, :world_mod, VoxelRegion.World)
 
-        {:error, reason} ->
-          %MmoContracts.Session.ItemActionResult{
-            identity: state.identity,
-            request_id: request.request_id,
-            ok: 0,
-            reason: format_gameplay_reason(reason),
-            item_id: request.item_id,
-            name: "",
-            count: 0,
-            world_seq: 0
-          }
-      end
+          result =
+            with {:ok, actor} <- resolve_actor_context(state),
+                 do: world.craft_item(state.world_ref, actor, craft)
 
-    Sink.reliable(gate, state.identity, :control, reply)
+          craft_reply(state, request, result)
+        end
 
-    if reply.ok == 1 do
-      rows = world_mod.item_balances(state.world_ref, cid)
-      push_item_inventory(state, gate, state.identity, cid, request.request_id, rows)
-
-      for balance <- world_mod.material_balances(state.world_ref, cid) do
-        send_encoded(
-          state,
-          {:voxel_material_balance, Map.put(balance, :request_id, request.request_id)}
-        )
-      end
+      error ->
+        craft_reply(state, request, error)
     end
-
-    emit(state, "gameplay.item_craft", %{
-      cid: cid,
-      request_id: request.request_id,
-      item_id: request.item_id,
-      ok: reply.ok,
-      reason: reply.reason
-    })
-
-    {:ok, state}
   end
 
   # Hello 67：探矿锤权威扫描（按角色持有物品的目录半径，返回最近天然矿脉坐标与方位）。
@@ -355,7 +317,7 @@ defmodule GateServer.Session.Dispatch do
 
     reply =
       case creative_action(state, request) do
-        {:ok, mode, price, licensed} ->
+        {:ok, mode, price, licensed, copy} ->
           %MmoContracts.Session.CreativeLicenseResult{
             identity: state.identity,
             request_id: request.request_id,
@@ -366,7 +328,7 @@ defmodule GateServer.Session.Dispatch do
             mode: mode,
             price: price,
             licensed: if(licensed, do: 1, else: 0),
-            new_spell_id: 0
+            new_spell_id: copy
           }
 
         {:error, reason} ->
@@ -375,7 +337,7 @@ defmodule GateServer.Session.Dispatch do
 
     Sink.reliable(gate, state.identity, :control, reply)
 
-    if request.action == 2 and reply.ok == 1 do
+    if request.action in [2, 4] and reply.ok == 1 do
       %{balance: balance, revision: revision} = read_wallet(state, cid)
 
       Sink.reliable(gate, state.identity, :control, %MmoContracts.Session.WalletState{
@@ -383,6 +345,15 @@ defmodule GateServer.Session.Dispatch do
         balance: balance,
         revision: revision
       })
+    end
+
+    if request.action == 4 and reply.ok == 1 do
+      send_spell_book_state(
+        gate,
+        state.identity,
+        request.request_id,
+        DataService.CharacterSpells.snapshot(cid)
+      )
     end
 
     emit(state, "gameplay.creative_license", %{
@@ -1254,6 +1225,63 @@ defmodule GateServer.Session.Dispatch do
 
   # ── 内部辅助 ──
 
+  defp craft_reply(state, request, outcome) do
+    {gate, _} = state.sink.ref
+    world_mod = Map.get(state, :world_mod, VoxelRegion.World)
+    cid = state.cid
+
+    reply =
+      case outcome do
+        {:ok, res} ->
+          %MmoContracts.Session.ItemActionResult{
+            identity: state.identity,
+            request_id: request.request_id,
+            ok: 1,
+            reason: "ok",
+            item_id: res.item_id,
+            name: res.name,
+            count: res.count,
+            world_seq: res.seq
+          }
+
+        {:error, reason} ->
+          %MmoContracts.Session.ItemActionResult{
+            identity: state.identity,
+            request_id: request.request_id,
+            ok: 0,
+            reason: format_gameplay_reason(reason),
+            item_id: request.item_id,
+            name: "",
+            count: 0,
+            world_seq: 0
+          }
+      end
+
+    Sink.reliable(gate, state.identity, :control, reply)
+
+    if reply.ok == 1 do
+      rows = world_mod.item_balances(state.world_ref, cid)
+      push_item_inventory(state, gate, state.identity, cid, request.request_id, rows)
+
+      for balance <- world_mod.material_balances(state.world_ref, cid) do
+        send_encoded(
+          state,
+          {:voxel_material_balance, Map.put(balance, :request_id, request.request_id)}
+        )
+      end
+    end
+
+    emit(state, "gameplay.item_craft", %{
+      cid: cid,
+      request_id: request.request_id,
+      item_id: request.item_id,
+      ok: reply.ok,
+      reason: reply.reason
+    })
+
+    {:ok, state}
+  end
+
   defp send_encoded(state, message), do: Sink.send_encoded(state.sink, message)
 
   # 读条与施法前摇类意图的结果在计时结束后才有：独立进程等 Player 的唯一回复（`{:ok, _} | {:error, reason}`），
@@ -1573,7 +1601,15 @@ defmodule GateServer.Session.Dispatch do
     "internal_error"
   end
 
-  defp creative_action(_, %{action: 4}), do: {:error, :spell_trade_requires_listing}
+  defp creative_action(state, %{action: action, target_id: target} = request)
+       when action in 4..6 do
+    with {id, ""} when id > 0 <- Integer.parse(target),
+         true <- Integer.to_string(id) == target do
+      spell_action(state, request, id)
+    else
+      _ -> {:error, :not_found}
+    end
+  end
 
   defp creative_action(state, %{target_id: hex} = request) do
     with true <- byte_size(hex) == 64,
@@ -1584,13 +1620,41 @@ defmodule GateServer.Session.Dispatch do
     end
   end
 
+  defp spell_action(state, %{action: 5, target_cid: 0, spell_name: ""} = r, id) do
+    with {:ok, row} <-
+           WorldServer.CreativeTrade.set_spell_listing(state.cid, id, r.mode == 1, r.price) do
+      {:ok, r.mode, row.sale_price, false, 0}
+    end
+  end
+
+  defp spell_action(_, %{action: 6, mode: 0, price: 0, spell_name: "", target_cid: seller}, id) do
+    with {:ok, row} <- WorldServer.CreativeTrade.spell_listing(seller, id) do
+      {:ok, if(row.listed_for_sale, do: 1, else: 0), row.sale_price, false, 0}
+    end
+  end
+
+  defp spell_action(state, %{action: 4} = r, id) do
+    identity = state.identity
+    key = "spell:#{identity.scene_id}:#{state.cid}:#{identity.session_epoch}:#{identity.scene_epoch}:#{r.request_id}"
+
+    with {:ok, row} <-
+           WorldServer.CreativeTrade.buy_spell_recipe(state.cid, r.target_cid, id, r.price,
+             purchase_id: key,
+             spell_name: r.spell_name
+           ) do
+      {:ok, 1, row.price, true, row.new_spell_id}
+    end
+  end
+
+  defp spell_action(_, _, _), do: {:error, :invalid_request}
+
   defp prefab_action(state, %{action: 1} = request, id) do
     mode = if request.mode == 1, do: :licensed_royalty, else: :public_free
 
     with {:ok, actor} <- resolve_actor_context(state),
          {:ok, _} <-
            VoxelRegion.World.set_prefab_license(state.world_ref, actor, id, mode, request.price) do
-      {:ok, request.mode, if(request.mode == 1, do: request.price, else: 0), true}
+      {:ok, request.mode, if(request.mode == 1, do: request.price, else: 0), true, 0}
     end
   end
 
@@ -1605,14 +1669,14 @@ defmodule GateServer.Session.Dispatch do
              purchase_id: key,
              expected_price: request.price
            ) do
-      {:ok, 1, result.price, true}
+      {:ok, 1, result.price, true, 0}
     end
   end
 
   defp prefab_action(state, %{action: 3}, id) do
     with %{mode: mode, price: price, licensed: licensed} <-
            VoxelRegion.World.prefab_license_status(state.world_ref, id, state.cid) do
-      {:ok, if(mode == :licensed_royalty, do: 1, else: 0), price, licensed}
+      {:ok, if(mode == :licensed_royalty, do: 1, else: 0), price, licensed, 0}
     end
   end
 

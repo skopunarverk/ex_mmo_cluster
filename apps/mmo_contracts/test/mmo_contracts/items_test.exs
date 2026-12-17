@@ -3,6 +3,22 @@ defmodule MmoContracts.ItemsTest do
 
   alias MmoContracts.Items
 
+  test "零时长设计直接提交，负时长拒绝" do
+    [row | _] = Items.default_raw_items()
+    assert [%{craft_s: +0.0}] = compile([%{row | "craft_s" => 0.0}]).list
+    assert_raise ArgumentError, fn -> compile([%{row | "craft_s" => -1.0}]) end
+  end
+
+  test "溜槽材料缺省为空，只接受目录中的正整数" do
+    assert Items.sluice_core_materials!(%{}, %{}) == []
+
+    for ids <- [[0], [49], [-1], "49"] do
+      assert_raise ArgumentError, fn ->
+        Items.sluice_core_materials!(%{"sluice_core_materials" => ids}, %{})
+      end
+    end
+  end
+
   test "物品目录与槽材料校验、派生威力与显示名" do
     catalog = compile(Items.default_raw_items())
     assert length(catalog.list) == 6

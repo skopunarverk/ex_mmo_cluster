@@ -102,6 +102,10 @@ defmodule VoxelRegion.PageStoreMatrixTest do
       MmoTest.Database.start!()
       :ok = OverlayLogStore.reset_world(@cv)
       :ok = OverlayLogStore.reset_world(@other)
+      on_exit(fn ->
+        :ok = OverlayLogStore.reset_world(@cv)
+        :ok = OverlayLogStore.reset_world(@other)
+      end)
       # 另一个世界的已发布页、全局行与日志后缀：本 cv 的清残留、迁移与渐进删除都不得碰它。
       row = Pages.row({:chunk, :overlay, {0, 0, 0}}, %{{1, 2, 3} => {11, MmoContracts.Voxel.Skins.uniform(11)}})
       :ok = PageStore.publish(@other, 7, [row], Pages.globals(%{seq: 7, protection: %{regions: %{}}, thermal: nil}))
@@ -359,7 +363,7 @@ defmodule VoxelRegion.PageStoreMatrixTest do
       ~s|decoded = Enum.map(d.segments, &VoxelRegion.World.Pages.unit_value/1); | <>
       ~s|roundtrip = Enum.map(decoded, fn {unit, value} -> VoxelRegion.World.Pages.unit_value(VoxelRegion.World.Pages.row(unit, value)) end); | <>
       ~s|g = VoxelRegion.World.Pages.decode(d.globals); | <>
-      ~s|IO.write(inspect(decoded == roundtrip and g.page_format == 3))|
+      ~s|IO.write(inspect(decoded == roundtrip and g.page_format == 4))|
     assert {"true", 0} = System.cmd("elixir", paths ++ ["-e", code], stderr_to_stdout: true)
   end
 

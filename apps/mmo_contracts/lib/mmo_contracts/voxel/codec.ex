@@ -469,6 +469,8 @@ defmodule MmoContracts.Voxel.Codec do
             granularity: granularity
           }
 
+        {6, <<1>>} -> :sluice
+
         {a, <<>>} when a != 2 ->
           nil
 
@@ -486,7 +488,12 @@ defmodule MmoContracts.Voxel.Codec do
       material: material
     }
 
-    request = if target == nil, do: request, else: Map.put(request, :target, target)
+    request =
+      case target do
+        nil -> request
+        :sluice -> Map.put(request, :sluice_coord, request.coord)
+        _ -> Map.put(request, :target, target)
+      end
 
     if target != :invalid and production_intent?(request),
       do: {:ok, {:voxel_production_intent, request}},
@@ -793,6 +800,27 @@ defmodule MmoContracts.Voxel.Codec do
     case encode_voxel_edit_intent_payload(intent) do
       {:ok, payload} -> {:ok, [<<@msg_voxel_edit_intent>>, payload]}
       {:error, _} = err -> err
+    end
+  end
+
+  def encode({:voxel_production_intent, %{action: 6} = r}) do
+    coord = Map.get(r, :sluice_coord, r[:coord])
+
+    with true <- production_intent?(r),
+         true <-
+           r.request_id in 0..0xFFFFFFFFFFFFFFFF and r.logical_scene_id in 0..0xFFFFFFFFFFFFFFFF,
+         true <-
+           r.client_intent_seq in 0..0xFFFFFFFF and r.tool_id in 1..65535 and
+             r.material in 0..65535,
+         {x, y, z} <- coord,
+         true <- Enum.all?([x, y, z], &(is_integer(&1) and &1 in -2_147_483_648..2_147_483_647)) do
+      suffix = if Map.has_key?(r, :sluice_coord), do: <<1>>, else: <<>>
+
+      {:ok,
+       <<0x7F, r.request_id::64, r.client_intent_seq::32, r.logical_scene_id::64, 6, x::signed-32,
+         y::signed-32, z::signed-32, r.tool_id::16, r.material::16, suffix::binary>>}
+    else
+      _ -> {:error, :invalid_message}
     end
   end
 

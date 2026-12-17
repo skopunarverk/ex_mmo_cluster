@@ -38,6 +38,51 @@ defmodule DataService.CharacterSpellsTest do
   defp preset_slot(pid), do: %{kind: 2, tool_id: 0, spell_id: 0, preset_id: pid}
   defp mine_slot(sid), do: %{kind: 3, tool_id: 0, spell_id: sid, preset_id: ""}
 
+  test "抄本上架、报价、事务交付、重放与内容变更撤单" do
+    alias DataService.{CharacterSpells, Economy}
+    {:ok, %{spell_id: id}} = CharacterSpells.create(501, "风", @prog, @digest)
+    assert {:error, :not_found} = CharacterSpells.set_listing(502, id, true, 400)
+
+    assert {:ok, %{listed_for_sale: false, sale_price: 0}} =
+             CharacterSpells.set_listing(501, id, false, 400)
+
+    assert {:ok, _} = CharacterSpells.set_listing(501, id, true, 400)
+    assert {:ok, %{name: "风", sale_price: 400}} = CharacterSpells.get_listing(501, id)
+
+    buy = fn price, opts ->
+      CharacterSpells.buy_listed_spell(502, 501, id, price, "spell:test", opts)
+    end
+
+    assert {:error, :cannot_buy_own_spell} =
+             CharacterSpells.buy_listed_spell(501, 501, id, 400, "self")
+
+    assert {:error, :price_changed} = buy.(399, [])
+    assert {:error, :spell_limit_reached} = buy.(400, max_spells: 0)
+    assert {:error, :insufficient_funds} = buy.(400, [])
+    assert CharacterSpells.snapshot(502).spells == []
+    {:ok, _} = Economy.grant("spell:seed", {:character, 502}, 500)
+    assert {:ok, %{fee: 10, net: 390, name: "风", new_spell_id: copy} = paid} = buy.(400, [])
+    assert [%{spell_id: ^copy, program: @prog}] = CharacterSpells.snapshot(502).spells
+
+    assert {:error, :duplicate_name} =
+             CharacterSpells.buy_listed_spell(502, 501, id, 400, "duplicate")
+
+    {:ok, _} = CharacterSpells.update(501, id, "风", @prog2, @digest)
+    assert {:ok, %{listed_for_sale: false, sale_price: 0}} = CharacterSpells.get_listing(501, id)
+
+    assert {:error, :spell_not_listed} =
+             CharacterSpells.buy_listed_spell(503, 501, id, 400, "later")
+
+    assert :ok = CharacterSpells.delete(502, copy)
+    assert {:ok, ^paid} = buy.(400, [])
+    assert CharacterSpells.snapshot(502).spells == []
+    assert {:error, :purchase_id_conflict} = buy.(401, [])
+    assert Economy.balance({:character, 502}) == 100
+    assert Economy.balance({:character, 501}) == 390
+    assert Economy.balance({:system, :sink}) == 10
+    assert Economy.audit_zero_sum().ok
+  end
+
   test "空角色快照、CRUD、名称裁剪、字段校验与 id ASC 顺序" do
     assert CharacterSpells.max_spells() == 24
 

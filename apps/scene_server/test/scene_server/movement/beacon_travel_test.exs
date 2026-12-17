@@ -1,3 +1,5 @@
+Code.require_file("../../../../voxel_region/test/support/world_fixtures.exs", __DIR__)
+
 defmodule SceneServer.Movement.BeaconTravelTest do
   @moduledoc """
   只测试：传送信标出发（Voxim `Docs/Gameplay/Beacon.md`）的角色 owner 侧，经真实流送 Scene + Player。
@@ -221,6 +223,82 @@ defmodule SceneServer.Movement.BeaconTravelTest do
     assert_receive {:authority, {:prepare_beacon, key, actor, ^request}}, 2000
     assert actor.cid == 20 and actor.position == Player.observe(p).state.position
     {ref, key, request}
+  end
+
+  test "制作占用动作槽，走开取消且不扣料，静止才提交" do
+    alias VoxelRegion.World
+    root = Path.join(System.tmp_dir!(), "craft_#{System.pid()}_#{System.unique_integer([:positive])}")
+    File.mkdir_p!(root)
+    on_exit(fn -> File.rm_rf!(root) end)
+
+    # 碰撞继续使用 Scene 夹具，制作消息原样转给真实 World。
+    path = Path.expand("../../../../../deploy/gameplay/qinglan/properties.json", __DIR__)
+
+    env =
+      Path.expand(
+        "../../../../voxel_region/test/fixtures/combustion/environment-radiation.json",
+        __DIR__
+      )
+
+    world =
+      start_supervised!(
+        {World,
+         source: VoxelRegion.TestSupport.Source,
+         root: root,
+         name: nil,
+         observer: self(),
+         log: VoxelRegion.OverlayLog.File,
+         property_catalog_path: path,
+         thermal_environment_path: env,
+         production_materials: [11, 19]}
+      )
+
+    {:ok, _} = World.material_supply(world, 20, "pick", %{11 => 16 * 4096, 19 => 8 * 4096})
+    initial = World.material_balances(world, 20)
+    {ctx, p, _} = enter()
+    request = %{request_id: 1, item_id: 1, slots: [{"head", 11}]}
+    ref = make_ref()
+    Player.craft_item(p, identity(), request, {self(), ref})
+    assert_receive {:authority, {:prepare_craft, key, _, _} = prepare}, 2000
+    send(world, prepare)
+    wait(fn -> match?(%{phase: :windup}, :sys.get_state(p).action) end)
+    {x, _, _} = Player.observe(p).state.position
+
+    Enum.reduce_while(5..80, nil, fn seq, _ ->
+      step(ctx, p, seq, 32767)
+      if :sys.get_state(p).action == nil, do: {:halt, seq}, else: {:cont, nil}
+    end)
+
+    assert_receive {^ref, {:error, :cast_cancelled}}
+    assert elem(Player.observe(p).state.position, 0) - x > 0.25
+    refute_receive {:authority, {:commit_craft, ^key, _, _}}, 0
+    assert World.material_balances(world, 20) == initial
+    Player.craft_item(p, identity(), %{request | request_id: 2}, {self(), ref})
+    assert_receive {:authority, {:prepare_craft, k, _, _} = next}, 2000
+    send(world, next)
+    refute_receive {:authority, {:commit_craft, ^k, _, _}}, 1800
+    assert_receive {:authority, {:commit_craft, ^k, _, _} = commit}, 2000
+    send(world, commit)
+    assert_receive {^ref, {:ok, %{count: 1}}}
+    assert [%{item_id: 1, count: 1}] = World.item_balances(world, 20)
+    assert Enum.all?(World.material_balances(world, 20), &(&1.balance == 0))
+  end
+
+  test "溜槽分选使用 World 确认的半时长" do
+    {_, p, _} = enter()
+
+    Player.ore_sort(
+      p,
+      identity(),
+      %{client_intent_seq: 60, material: 89, sluice_coord: {0, 0, 0}},
+      {self(), make_ref()}
+    )
+
+    assert_receive {:authority, {:prepare_sort, key, _, _}}, 2000
+    send(p, {:sort_prepared, key, {:ok, 1.5}})
+    refute_receive {:authority, {:commit_sort, ^key, _, _}}, 1400
+    assert_receive {:authority, {:commit_sort, ^key, _, _}}, 1000
+    send(p, {:sort_committed, key, {:ok, 1}})
   end
 
   test "放行：落点在当前窗口里，下一个 tick 直接 Relocate 到落点柱上的地面、不请求新窗口，回执一次" do

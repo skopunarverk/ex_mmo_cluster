@@ -254,6 +254,39 @@ defmodule MmoContracts.GameplayLoopWireTest do
     new_spell_id: 0
   }
 
+  test "抄本手算金样，法术 17、卖方 99、成交 500、副本 88" do
+    sell = %{
+      @license_action
+      | request_id: 42,
+        action: 5,
+        target_id: "17",
+        target_cid: 0,
+        spell_name: ""
+    }
+
+    quote = %{sell | action: 6, target_cid: 99, mode: 0, price: 0}
+    paid = %{@license_result | request_id: 42, action: 4, target_id: "17", new_spell_id: 88}
+
+    for {msg, hex} <- [
+          {sell,
+           "FF0001013100000038" <> @prefix <> "050002313700000000000000000100000000000001F40000"},
+          {quote,
+           "FF0001013100000038" <> @prefix <> "060002313700000000000000630000000000000000000000"},
+          {paid,
+           "FF000101320000003C" <>
+             @prefix <> "040100026F6B000231370100000000000001F4010000000000000058"}
+        ] do
+      bytes = Base.decode16!(hex)
+      assert {:ok, ^bytes} = Codec.encode(msg)
+      assert {:ok, ^msg} = Codec.decode(bytes)
+    end
+
+    for invalid <- [%{sell | mode: 0}, %{paid | action: 6}] do
+      {:ok, bytes} = Codec.encode(invalid)
+      assert {:error, :invalid_m1_message} = Codec.decode(bytes)
+    end
+  end
+
   test "Hello 69 协商通过并拒绝旧版 Hello 66" do
     assert Codec.protocol_version() == 69
 
@@ -358,9 +391,9 @@ defmodule MmoContracts.GameplayLoopWireTest do
       %{@prospect_result | found: 2},
       %{@prospect_result | distance_m: -0.5},
       %{@license_action | action: 0},
-      %{@license_action | action: 5},
+      %{@license_action | action: 7},
       %{@license_action | target_id: ""},
-      %{@license_result | action: 5},
+      %{@license_result | action: 7},
       %{@license_result | licensed: 2},
       %{@license_result | ok: 1, reason: "err"}
     ]

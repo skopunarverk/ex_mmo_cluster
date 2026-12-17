@@ -213,7 +213,7 @@ defmodule MmoContracts.Items do
       {id, :holdable_id}
     )
 
-    check!(positive?(row["craft_s"]), {id, :craft_s})
+    check!(is_number(row["craft_s"]) and row["craft_s"] >= 0, {id, :craft_s})
     check!(is_number(row["base_power"]) and row["base_power"] >= 0, {id, :base_power})
     check!(row["prospect_radius_m"] in 0..64, {id, :prospect_radius_m})
     slots = slots!(row["slots"], id, tags, allowed)
@@ -292,6 +292,18 @@ defmodule MmoContracts.Items do
     )
 
     %{core_materials: cores, min_kelvin: row["min_kelvin"]}
+  end
+
+  @doc "编译分选工具允许的溜槽核心，缺省只允许徒手分选。"
+  def sluice_core_materials!(tool, materials) do
+    cores = Map.get(tool, "sluice_core_materials", [])
+
+    check!(
+      is_list(cores) and Enum.all?(cores, &(&1 > 0 and material?(materials, &1))),
+      :sluice_core_materials
+    )
+
+    cores
   end
 
   defp material?(materials, id), do: is_integer(id) and id != 0 and Map.has_key?(materials, id)

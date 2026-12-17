@@ -803,7 +803,7 @@ defmodule MmoContracts.Session.ProspectResult do
 end
 
 defmodule MmoContracts.Session.CreativeLicenseAction do
-  @moduledoc "Hello 67 蓝图商业授权与法术抄本交易意图（action: 1设价/2买授权/3查授权/4买法术抄本）。"
+  @moduledoc "蓝图商业授权与法术抄本交易意图（1 设价、2 买授权、3 查授权、4 买抄本、5 上下架抄本、6 查抄本报价）。"
   @enforce_keys [
     :identity,
     :request_id,
@@ -818,7 +818,7 @@ defmodule MmoContracts.Session.CreativeLicenseAction do
 end
 
 defmodule MmoContracts.Session.CreativeLicenseResult do
-  @moduledoc "Hello 67 蓝图授权与法术抄本交易回执。"
+  @moduledoc "蓝图授权与法术抄本交易回执，仅购买抄本可返回副本 ID。"
   @enforce_keys [
     :identity,
     :request_id,

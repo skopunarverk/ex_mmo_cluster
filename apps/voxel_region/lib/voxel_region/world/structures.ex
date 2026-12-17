@@ -3546,7 +3546,7 @@ defmodule VoxelRegion.World.Structures do
 
         delivery = %{
           key: {state.cv, seq, n},
-          actor: hit.actor,
+          actor: Map.put(hit.actor, :controller, body.controller),
           target: Map.take(hit.target, [:id, :identity, :life_generation, :position, :velocity]),
           q_mj: q_mj,
           tick: tick,
@@ -5293,6 +5293,8 @@ defmodule VoxelRegion.World.Structures do
 
     Task.start(fn ->
       candidates = backend.burst_candidates()
+      # 只给内部交付附上施法时控制者，爆发广播仍使用原始记录。
+      burst = Map.put(burst, :controller, body.controller)
 
       send(
         world_pid,

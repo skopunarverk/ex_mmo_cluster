@@ -15,6 +15,13 @@ defmodule DataService.CharacterSpells do
   import Bitwise
 
   alias DataService.Repo
+  alias Ecto.Adapters.SQL
+  alias MmoContracts.Economy
+
+  @bigint_max 9_223_372_036_854_775_807
+
+  @doc "创作授权成交税率，单位为基点。"
+  def sales_tax_bps, do: 250
 
   @lock_namespace 1_397_769_548
   @default_max_spells 24
@@ -103,33 +110,8 @@ defmodule DataService.CharacterSpells do
       tx_write(repo, fn ->
         lock_cid(repo, cid)
 
-        [[count]] =
-          Ecto.Adapters.SQL.query!(
-            repo,
-            "SELECT COUNT(*)::bigint FROM character_spells WHERE cid = $1",
-            [cid]
-          ).rows
-
-        if count >= limit do
-          repo.rollback(:spell_limit_reached)
-        end
-
-        if name_taken?(repo, cid, trimmed, nil) do
-          repo.rollback(:duplicate_name)
-        end
-
-        [row] =
-          Ecto.Adapters.SQL.query!(
-            repo,
-            """
-            INSERT INTO character_spells (cid, name, program, catalog_digest, inserted_at, updated_at)
-            VALUES ($1, $2, $3, $4, $5, $5)
-            RETURNING id, name, program, catalog_digest, updated_at
-            """,
-            [cid, trimmed, program, catalog_digest, now]
-          ).rows
-
-        decode_spell(row)
+        check_capacity(repo, cid, limit, trimmed)
+        insert_spell(repo, cid, trimmed, program, catalog_digest, now)
       end)
     end
   end
@@ -142,7 +124,7 @@ defmodule DataService.CharacterSpells do
     repo = Keyword.get(opts, :repo, Repo)
     now = Keyword.get(opts, :now, DateTime.utc_now())
 
-    with :ok <- validate_spell_id(spell_id),
+    with :ok <- validate_id(spell_id),
          {:ok, trimmed} <- validate_name(name),
          :ok <- validate_program(program),
          :ok <- validate_catalog_digest(catalog_digest) do
@@ -169,7 +151,9 @@ defmodule DataService.CharacterSpells do
                repo,
                """
                UPDATE character_spells
-               SET name = $3, program = $4, catalog_digest = $5, updated_at = $6
+               SET name = $3, program = $4, catalog_digest = $5, updated_at = $6,
+                   listed_for_sale = listed_for_sale AND program = $4 AND catalog_digest = $5,
+                   sale_price = CASE WHEN program = $4 AND catalog_digest = $5 THEN sale_price ELSE 0 END
                WHERE id = $1 AND cid = $2
                RETURNING id, name, program, catalog_digest, updated_at
                """,
@@ -188,7 +172,7 @@ defmodule DataService.CharacterSpells do
     repo = Keyword.get(opts, :repo, Repo)
     now = Keyword.get(opts, :now, DateTime.utc_now())
 
-    with :ok <- validate_spell_id(spell_id) do
+    with :ok <- validate_id(spell_id) do
       case repo.transaction(fn ->
              lock_cid(repo, cid)
 
@@ -282,7 +266,210 @@ defmodule DataService.CharacterSpells do
     end
   end
 
-  # ── 内部辅助 ──
+  @doc "仅作者可以更新报价，下架清零。"
+  def set_listing(cid, id, listed, price, opts \\ []) do
+    repo = Keyword.get(opts, :repo, Repo)
+
+    with :ok <- validate_id(id),
+         true <- is_boolean(listed) and price in 0..@bigint_max do
+      tx_write(repo, fn ->
+        lock_cid(repo, cid)
+        amount = if listed, do: price, else: 0
+
+        case SQL.query!(
+               repo,
+               "UPDATE character_spells SET listed_for_sale=$3,sale_price=$4 WHERE id=$1 AND cid=$2",
+               [id, cid, listed, amount]
+             ).num_rows do
+          0 -> repo.rollback(:not_found)
+          1 -> %{spell_id: id, listed_for_sale: listed, sale_price: amount}
+        end
+      end)
+    else
+      false -> {:error, :invalid_price}
+      error -> error
+    end
+  end
+
+  @doc "读取报价，不暴露程序。"
+  def get_listing(seller, id, opts \\ []) do
+    repo = Keyword.get(opts, :repo, Repo)
+
+    with :ok <- validate_id(id),
+         :ok <- validate_id(seller) do
+      case SQL.query!(
+             repo,
+             "SELECT listed_for_sale,sale_price,name FROM character_spells WHERE id=$1 AND cid=$2",
+             [id, seller]
+           ).rows do
+        [] ->
+          {:error, :not_found}
+
+        [[listed, price, name]] ->
+          {:ok,
+           %{
+             spell_id: id,
+             seller_cid: seller,
+             listed_for_sale: listed,
+             sale_price: price,
+             name: name
+           }}
+      end
+    end
+  end
+
+  @doc "按购买号重放，双方法术书、账本和收据在同一事务内交割。"
+  def buy_listed_spell(buyer, seller, id, price, key, opts \\ []) do
+    cond do
+      buyer == seller ->
+        {:error, :cannot_buy_own_spell}
+
+      price not in 0..@bigint_max ->
+        {:error, :invalid_price}
+
+      not is_binary(key) or key == "" or buyer not in 1..@bigint_max or
+          seller not in 1..@bigint_max ->
+        {:error, :invalid_purchase}
+
+      true ->
+        repo = Keyword.get(opts, :repo, Repo)
+
+        with :ok <- validate_id(id) do
+          tx_write(repo, fn ->
+            # 单参数锁与角色双参数锁空间独立，同号并发等待前一事务提交。
+            SQL.query!(repo, "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))", [key])
+
+            case SQL.query!(
+                   repo,
+                   "SELECT buyer_cid,seller_cid,source_spell_id,price,new_spell_id,name,fee FROM spell_recipe_purchases WHERE purchase_id=$1",
+                   [key]
+                 ).rows do
+              [] ->
+                purchase(repo, buyer, seller, id, price, key, opts)
+
+              [[^buyer, ^seller, ^id, ^price, copy, name, fee]] ->
+                receipt(key, buyer, seller, id, copy, name, price, fee)
+
+              _ ->
+                repo.rollback(:purchase_id_conflict)
+            end
+          end)
+        end
+    end
+  end
+
+  defp purchase(repo, buyer, seller, id, price, key, opts) do
+    lock_cid(repo, min(buyer, seller))
+    lock_cid(repo, max(buyer, seller))
+
+    case SQL.query!(
+           repo,
+           "SELECT id,name,program,catalog_digest,listed_for_sale,sale_price FROM character_spells WHERE id=$1 AND cid=$2 FOR SHARE",
+           [id, seller]
+         ).rows do
+      [] ->
+        repo.rollback(:not_found)
+
+      [[_, _, _, _, false, _]] ->
+        repo.rollback(:spell_not_listed)
+
+      [[_, _, _, _, true, actual]] when actual != price ->
+        repo.rollback(:price_changed)
+
+      [[_, original, program, digest, true, ^price]] ->
+        name =
+          case Keyword.get(opts, :spell_name, "") do
+            "" ->
+              original
+
+            raw ->
+              case validate_name(raw) do
+                {:ok, name} -> name
+                {:error, reason} -> repo.rollback(reason)
+              end
+          end
+
+        check_capacity(repo, buyer, Keyword.get(opts, :max_spells, max_spells()), name)
+        {:ok, %{fee: fee, net: net}} = Economy.fee_and_net(price, sales_tax_bps())
+
+        if price > 0 do
+          entries = [
+            {{:character, buyer}, -price},
+            {{:character, seller}, net},
+            {{:system, :sink}, fee}
+          ]
+
+          {:ok, normalized} = Economy.validate_entries(Enum.reject(entries, &(elem(&1, 1) == 0)))
+
+          case DataService.Economy.post_in_tx(key, "spell_recipe", normalized, %{
+                 source_spell_id: id
+               }) do
+            {:ok, %{replayed: false}} -> :ok
+            {:ok, %{replayed: true}} -> repo.rollback(:purchase_id_conflict)
+            {:error, reason} -> repo.rollback(reason)
+          end
+        end
+
+        copy = insert_spell(repo, buyer, name, program, digest, DateTime.utc_now()).spell_id
+
+        SQL.query!(
+          repo,
+          """
+          INSERT INTO spell_recipe_purchases (purchase_id,buyer_cid,seller_cid,source_spell_id,new_spell_id,name,price,fee,inserted_at)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,now())
+          """,
+          [key, buyer, seller, id, copy, name, price, fee]
+        )
+
+        receipt(key, buyer, seller, id, copy, name, price, fee)
+    end
+  end
+
+  defp receipt(key, buyer, seller, id, copy, name, price, fee) do
+    %{
+      purchase_id: key,
+      buyer_cid: buyer,
+      seller_cid: seller,
+      source_spell_id: id,
+      new_spell_id: copy,
+      name: name,
+      price: price,
+      fee: fee,
+      net: price - fee
+    }
+  end
+
+  defp check_capacity(repo, cid, limit, trimmed) do
+    [[count]] =
+      Ecto.Adapters.SQL.query!(
+        repo,
+        "SELECT COUNT(*)::bigint FROM character_spells WHERE cid = $1",
+        [cid]
+      ).rows
+
+    if count >= limit do
+      repo.rollback(:spell_limit_reached)
+    end
+
+    if name_taken?(repo, cid, trimmed, nil) do
+      repo.rollback(:duplicate_name)
+    end
+  end
+
+  defp insert_spell(repo, cid, trimmed, program, catalog_digest, now) do
+    [row] =
+      Ecto.Adapters.SQL.query!(
+        repo,
+        """
+        INSERT INTO character_spells (cid, name, program, catalog_digest, inserted_at, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $5)
+        RETURNING id, name, program, catalog_digest, updated_at
+        """,
+        [cid, trimmed, program, catalog_digest, now]
+      ).rows
+
+    decode_spell(row)
+  end
 
   defp tx_write(repo, fun) do
     try do
@@ -358,8 +545,8 @@ defmodule DataService.CharacterSpells do
     end
   end
 
-  defp validate_spell_id(id) when is_integer(id) and id > 0, do: :ok
-  defp validate_spell_id(_), do: {:error, :not_found}
+  defp validate_id(id) when id in 1..@bigint_max, do: :ok
+  defp validate_id(_), do: {:error, :not_found}
 
   defp validate_name(name) when is_binary(name) do
     if String.valid?(name) do

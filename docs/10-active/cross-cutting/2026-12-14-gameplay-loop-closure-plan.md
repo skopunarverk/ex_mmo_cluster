@@ -1,7 +1,7 @@
 # 玩法闭环统筹决策与分阶段实施计划（2026-12-14）
 
 > **分类**：跨仓库全局系统统筹决策稿（`ex_mmo_cluster` + 同级 `../Voxim`）。
-> **状态**：前次单客户端冒烟仅覆盖物品查询、石镐和无锤拒绝等局部流程。下文原有进度是历史记录，不能据此认定全链验收。当前握手为 Hello 68，保留 43–50 帧布局，法术抄本交易待正式上架确权。
+> **状态**：前次单客户端冒烟仅覆盖物品查询、石镐和无锤拒绝等局部流程。下文原有进度是历史记录，不能据此认定全链验收。当前握手为 Hello 68，保留 43–50 帧布局，法术抄本上架与购买已接入服务端，P1 双端验收待完成。
 > **遵循基准**：
 > - [`AGENTS.md`](../../../AGENTS.md)（系统正交、唯一事实源、信任边界一次校验、自然数据流、最小充分测试、中文注释）
 > - [`../Voxim/Docs/Testing.md`](../../../../Voxim/Docs/Testing.md)（测试设计与验收唯一正文）
@@ -282,3 +282,47 @@ WSL Linux，OTP 29.1.2，Elixir 1.20.5，MIX_ENV=test，MMO_DB_PORT=55432，未�
    - **明确范围边界**：`voxim-8e` 修订第 4a 步全服强制“未持武禁止基础攻击”属交互线独立任务（与既有未持武 PvE/战斗测试套件直接耦合，按 `Voxim/Docs/Items.md §6` 留待对应阶段切换）。
 
 
+
+### 2026-12-15 P1 服务端决策与验收范围
+
+- Hello 68/69 保持帧 49/50，新增上架与查询动作，购买只接受卖方当前报价。依照 [PG14 显式锁](https://www.postgresql.org/docs/14/explicit-locking.html) 事务咨询锁串行同购买号，再按角色升序锁两本书，最后沿用账本锁序。收据冻结成交名以支持副本改名或删除后的重放。程序或摘要变化由书写入事务撤销上架。
+- Player 复用动作槽与 [Process.send_after](https://hexdocs.pm/elixir/Process.html#send_after/4)，控制流制作与体素意图序号独立。World 在开始和提交分别读权威材料与站点，读条只消费开始时长。0x7F 后缀 01 显式指定溜槽，闭包覆盖核心与六邻。
+- 在 WSL 各 app 跑 mix test，协议手算金样，独占 PG14 测收据、余额和副本，World 文件夹具测站点失效与跨页，Player 和 Gate 分别验证移动中断与异步回执。清岚目录用 `deploy/gameplay/qinglan/verify_pack.exs` 读取发布字节（`properties.json` SHA-256 `775485c5200ffbd8a55b8ec999436ace1533fd7e1b691e08419055dedc3dcd63`，整包摘要 `513e41c09d2bcb9e2cc373adbcb82db5abb8f6f9ae9e4b85b6b02c780b38db28`）。服务端构建日志在 `.demo/observe/p1-7f9521/`，客户端构建与回归日志在 `Voxim/Saved/Automation/p1-client-report.md` 与 `Voxim/Saved/Automation/p1-fix.txt`。
+
+### 2026-12-15 P1 深度审查整改与真实双端联机实跑验收
+
+1. **深度审查发现并修复的 3 项问题（含回归验证）**：
+   - **B1 阻断（`apps/gate_server/lib/gate_server/session/dispatch.ex`）**：`spell_action` 原 `purchase_id` 缺少 `session_epoch` 与 `scene_epoch`，客户端重连后序号归 `1` 会触发永久 `:purchase_id_conflict`。已修正为 `"spell:#{identity.scene_id}:#{state.cid}:#{identity.session_epoch}:#{identity.scene_epoch}:#{r.request_id}"`，并在 `gameplay_loop_dispatch_test.exs` 补齐同 `request_id` 跨 epoch 购买回归。
+   - **H1（`apps/data_service/lib/data_service/character_spells.ex`）**：`buy_listed_spell` 统一透传 `opts[:repo]`，避免自定义 Repo 时硬编码全局 `Repo`。
+   - **H2（`Voxim/Source/Voxim/VoxelRender/VoxelNearbyInteraction.cpp`）**：`Scene.bHasMixedOre` 与 `UseSluice` 对齐 `MaterialUnitsPerMicro`（4096）阈值，消除残余不足 1 微格时误显可分选提示。
+   - 复验结果：WSL `data_service`、`gate_server` 零警告编译，`data_service` 5/5、`world_server` 2/2、`gate_server` 7/7 通过（含 P1 初始全套 85/85）；Windows UE 5.8 增量编译 `VoximEditor` 成功，`Voxim.GameplayLoop+Voxim.M1.Codec+Voxim.Economy+Voxim.Interaction.Holdable` **53/53 项通过**（`rc=0`，`Saved/Automation/p1-fix.txt`）。
+2. **真实双端联机实跑与视觉验收（隔离 WSL PG 28323 + HTTP 28310 + QUIC 28313 + 双 UE 5.8 客户端）**：
+   - 产物归档于 `.demo/observe/2026-12-15-p1-live/`（`p1_summary.json`、`server.log`、`alice.log`、`bob.log` 与 2 张 1280×720 DWM 截图）。
+   - **P1-C 清岚正式资产包实测**：隔离服务端直接从 `deploy/gameplay/qinglan/` 启动，`POST /ingame/voxel/properties` 返回 SHA-256 `775485c5200ffbd8...` 逐字节一致，`POST /ingame/voxel/prefabs` 返回 2 件系统蓝图（648 B）。
+   - **P1-A 法术抄本真实 QUIC 上架 → 询价 → 原子购买**：Alice 上架 `青岚火球` 400 维尔（`action=5 ok=1`）→ Bob 询价（`action=6 ok=1, price=400`）→ Bob 原子购买（`action=4 ok=1`）；PG 账本实测 `a_bal=390, b_bal=100, sink_bal=10, audit_ok=true`（2.5% 税零和守恒），Bob 法术书实得 `青岚火球抄本`；修改 Alice 原法术后 `listed_after_edit=false`（防掉包自动下架生效）。
+   - **P1-B 制作读条与有水溜槽加速分选实测**：石镐 `craft_s=2.0s` 实测 `2.14s` 完成并入库（`item_id=1`）；有水洗矿溜槽（`(20,513,34)` + 邻格水 `(21,513,34)`）通过 `0x7F action=6` `0x01` 后缀实测 **`1.62s`** 完成（非徒手 `3.0s`），贫铜矿精确扣减 1 微格（`4096`），产出铜精矿 `205` + 砾石 `3891`。
+   - 2 张 1280×720 实机截图均已读图确认非黑且界面准确：
+     - `.demo/observe/2026-12-15-p1-live/01_craft_windup_live.png`：`UVoximCraftPanel` 读条中呈禁用态 `制作中…`，底栏与左上 HUD 同步显示 `正在制作：石头镐（约 2.0s，移动将打断）…`；
+     - `.demo/observe/2026-12-15-p1-live/02_sluice_sort_wet_live.png`：清岚实景中显示 `[F] 洗矿溜槽 · 分选 · 有水，加速 ↑ 2.6 m`、`p1_bob_char · 交易 · 发起面对面交易` 及左上分选回执 `敲开 1 份贫铜矿：得到铜精矿 <1 份、砾石 <1 份`。
+
+## P2 角色物件库存、装备与蓝图授权从 `@globals` 迁移至实体分页表（2026-12-15）
+
+### 问题与取舍（证据优先 / 系统正交）
+
+- **现状瓶颈**：`item_balances`、`equipped_items`、`prefab_licenses` 此前挂在 `VoxelRegion.World.Pages.@globals`，每次 30 s 切点（`PageCut`）都会将全服所有角色物品与蓝图授权整体重编码进单行 `voxel_world_globals`（与 `m2a-page-store.md §5.2` 标明的残余上界一致），随角色与作品增长产生写放大，并可能撞击 `page_write_budget`。
+- **正交设计决策**：
+  1. **不混入空间表 `voxel_page_segment`**：`voxel_page_segment` 严格归空间体素页所有（参与 `read_pages`、`Residency.retire` 与 S6 冷页归档删除）；将非空间角色/作品状态混入会导致冷页归档误删离线角色库存。
+  2. **新增独立 MVCC 实体分页表 `voxel_world_state`**（迁移 `20261215000004_create_voxel_world_state.exs`，主键 `(content_version, domain, entity_key, cut_seq)`，`payload` 设为 `STORAGE EXTERNAL`，沿用 `PageCodec.encode_term/1` `VXP3` Zstd 编码）：
+     - `domain = 1`（`:character_items`，`entity_key = <<cid::64-big>>`）：同角色高内聚封装 `%{balances: %{{item_id, slots} => pos_integer()}, equipped: {item_id, slots} | nil}`；
+     - `domain = 2`（`:prefab_license`，`entity_key = prefab_id` 32 B）：单作品授权记录或删除墓碑 `nil`。
+  3. **复用唯一写回与发布事务**：`Pages` 新增 `{:world_state, :character_items, cid}` 与 `{:world_state, :prefab_license, prefab_id}` 脏单元（不钉住任何空间页、不生成活动段）；`PageCut` 信用窗口按脏单元增量写出，`PageStore.publish/5` 同事务推进 `voxel_safe_prefix`，`clear_unpublished/3` 与 `collect/4` 沿用同一 MVCC 规则清理未发布残留与被取代旧版本，`OverlayLog.File` 保持等价语义。
+  4. **零停机前向兼容迁移**：恢复（`PageStore.load_head/3` / `load/2`）在同一只读 `REPEATABLE READ` 快照下读取可见 `voxel_world_state` 行并装入；若旧库 `voxel_world_globals` 仍携带旧三键，启动一次导入并自动标脏全部旧实体单元，下一次切点完整迁入 `voxel_world_state` 且新全局行彻底剥离三键。
+  5. **抽取复杂度 O(单角色堆叠数)**：`state.pages.char_item_stacks` 维护派生按角色堆叠键索引，`Pages.extract/2` 不扫描全服 `item_balances`。
+  6. **防误回滚与统一 64 位角色边界**：页全局格式升级至 `@page_format 4`（前向兼容读 `2/3/4`，写 `4`），阻断旧二进制回滚后静默读空库存；所有角色实体写入与恢复边界统一复用 `MmoContracts.Economy.is_character_id/1`（`1..0xFFFF_FFFF_FFFF_FFFF`），杜绝 64 位截断撞键；旧库无后缀热迁移与悬空装备清理由 `World.init/1` 统一在目录校验后合并为一笔可重放维护提交（遵循 `m2a-page-store.md §4.3`），离线 `World.rebuild_coarse/1` 保持只读不误卸装备。
+- **验证与龙猫模式深度审查闭环（2026-12-15，WSL Linux + OTP 29 + Elixir 1.20.5 + 独占 PG 14.25）**：
+  - 经两轮 `gpt-6.3-astra --effort xhigh` 只读深度审查，定位并全部闭合 **B1**（无后缀旧库在脏单元硬限下首写死锁）、**H1**（悬空装备未落日志重制后复活）、**H2**（离线粗层重建缺目录误卸合法装备）、**H3**（超宽 CID 在交易/供料/制作/蓝图发布/旧档恢复处 64 位截断撞键）、**H4**（实体行 0 余额与坏授权 map 信任边界校验）与 **M2**（`@page_format 4` 防回滚）及 6 处精简删减。
+  - **实跑结果**（完整日志见 `.demo/observe/p2-world-state/report.md`）：
+    - `mmo_contracts` / `data_service` / `voxel_region` 全部 `mix compile --warnings-as-errors` 零警告；
+    - 深度审查复验全套 **82/82** 通过（`mmo_contracts` 交易/线协议 8/8、`world_state_paging_test.exs` 24/24 [含 PG 14 + File 双后端剥离、零写放大、墓碑防复活、跨 `content_version` 隔离、旧 `globals` 无损热迁移、B1 硬限自动迁移、H1 不复活、H2 离线重建保装备、切点冻结并发、S6 冷页归档隔离、20 角色 + 10 蓝图 + 后缀冷重启]、分页矩阵/装备/积压/粗层/S6/预算 35/35 [原失败种子 466749 复验 35/35]、访问与闭包 15/15）；
+    - H3 终轮边界闭合复验 **74/74** 通过（真实 PG 14 三文件集成 59/59 + 访问与闭包 15/15，默认排除 1 项 benchmark；独占 PG 14 实例已停服删目录）；
+    - 注：并行会话在 `world/liquids.ex` 的未提交改动与 `storage_s1_compact_codec_test.exs:272` 的系统/玩家蓝图共用目录冲突均属 P2 范围外既有现场，已原样保留未改动。

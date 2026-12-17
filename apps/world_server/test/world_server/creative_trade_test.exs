@@ -13,9 +13,16 @@ defmodule WorldServer.CreativeTradeTest do
     :ok
   end
 
-  test "没有上架凭证时不读取私有法术书或结算" do
-    assert {:error, :spell_trade_requires_listing} =
-             CreativeTrade.trade_spell_recipe(301, 302, 5, 1)
+  test "上架抄本免费复制，目录摘要变更自动撤单" do
+    alias DataService.CharacterSpells
+    {:ok, %{spell_id: id}} = CharacterSpells.create(601, "火", <<1>>, <<0::256>>)
+    assert {:ok, _} = CreativeTrade.set_spell_listing(601, id, true, 0)
+
+    assert {:ok, %{name: "炎"}} =
+             CreativeTrade.buy_spell_recipe(602, 601, id, 0, purchase_id: "free", spell_name: "炎")
+
+    {:ok, _} = CharacterSpells.update(601, id, "火", <<1>>, <<1::256>>)
+    assert {:ok, %{listed_for_sale: false}} = CreativeTrade.spell_listing(601, id)
   end
 
   test "预留和同笔授权收据、已提交重放、重复购买拒绝和改价退款", %{test: test} do
