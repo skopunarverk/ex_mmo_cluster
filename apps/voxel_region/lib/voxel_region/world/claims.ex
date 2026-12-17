@@ -372,6 +372,7 @@ defmodule VoxelRegion.World.Claims do
 
     Enum.any?(state.placed_by, fn {_, cells} -> Enum.any?(cells, fn {cell, by} -> foreign.(by) and inside.(cell) end) end) or
       Enum.any?(state.macro_owners, fn {cell, id} -> inside.(cell) and foreign.(placer.(id)) end) or
+      Enum.any?(state.instances,fn {_,r}->Map.has_key?(r,:fine) and foreign.(r.placed_by) and Enum.any?(VoxelRegion.World.Fine.macros(r),inside) end) or
       Enum.any?(state.refined, fn {cell, slots} ->
         inside.(cell) and Enum.any?(slots, fn {_, {_, id}} -> foreign.(placer.(id)) end)
       end)
@@ -598,6 +599,14 @@ defmodule VoxelRegion.World.Claims do
   defp maybe_clear_box_to_baseline(state, {{x0, y0, z0}, {x1, y1, z1}}, true) do
     inside? = fn {x, y, z} -> x >= x0 and x < x1 and y >= y0 and y < y1 and z >= z0 and z < z1 end
 
+    if Enum.any?(state.instances,fn {_,r}-> Map.has_key?(r,:fine) and Enum.any?(VoxelRegion.World.Fine.macros(r),inside?) end) do
+      {:error,:fine_unsupported}
+    else
+      clear_ordinary_box(state,inside?)
+    end
+  end
+
+  defp clear_ordinary_box(state,inside?) do
     # 收集盒内所有存在非基线改动的宏格与整棵实例树
     refined_cells = for {cell, _} <- state.refined, inside?.(cell), do: cell
     owner_cells = for {cell, _} <- state.macro_owners, inside?.(cell), do: cell

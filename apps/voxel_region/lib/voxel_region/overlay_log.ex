@@ -63,7 +63,7 @@ defmodule VoxelRegion.OverlayLog do
 
   # 元数据的写入方：World 与它的状态模块（`world/*.ex`，按文件名得模块名）、结构的持久化记录（`Magic.Structure.to_record/1`）。
   # 八槽的原子名只在装备契约中完整定义，冷进程可在加载物品目录前读取实体行。
-  @metadata_modules [MmoContracts.Equipment, VoxelRegion.World, VoxelRegion.World.Mechanisms, VoxelRegion.World.MechanismEnergy, VoxelRegion.MechanismPower, VoxelRegion.CoupledMechanism, VoxelRegion.RigidMotion, VoxelRegion.Magic.Structure |
+  @metadata_modules [VoxelRegion.Prefab.Fine, MmoContracts.Equipment, VoxelRegion.World, VoxelRegion.World.Mechanisms, VoxelRegion.World.MechanismEnergy, VoxelRegion.MechanismPower, VoxelRegion.CoupledMechanism, VoxelRegion.RigidMotion, VoxelRegion.Magic.Structure |
     for(file <- Path.wildcard(Path.join(__DIR__, "world/*.ex")),
       do: Module.concat(VoxelRegion.World, Macro.camelize(Path.basename(file, ".ex"))))]
 

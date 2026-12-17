@@ -68,8 +68,8 @@ defmodule MmoContracts.VehicleWireTest do
     FF0001012A00000021000000000000000100000000000000020000000000000003000000000000000902
 )
 
-  test "Hello 70 新增五帧逐字节往返，拒绝截断" do
-    assert Codec.protocol_version() == 70
+  test "Hello 71 新增五帧逐字节往返，拒绝截断" do
+    assert Codec.protocol_version() == 71
 
     for {value, hex} <- Enum.zip([@action, @result, @enter, @state, @leave], @golden) do
       bytes = Base.decode16!(hex)

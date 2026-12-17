@@ -184,4 +184,32 @@ defmodule MmoContracts.Voxel.Refined do
       |> Enum.map(fn {_, i} -> {i.parent_id, i.component_slot} end)
       |> then(&(length(&1) == MapSet.size(MapSet.new(&1))))
   end
+  @doc "按预制体 24 向变换微格下界，反向轴减一。"
+  def footprint(cells, anchor, orientation) when orientation in 0..23 do
+    # A0 旋转只交换轴并改变符号；体积反向轴的 -1 偏移在本次变换中只计算一次。
+    [{ix,sx,ox},{iy,sy,oy},{iz,sz,oz}] = rotation(orientation)
+      |> Enum.zip(Tuple.to_list(anchor))
+      |> Enum.map(fn {row,origin} ->
+        axis = Enum.find(0..2,&(elem(row,&1)!=0))
+        sign = elem(row,axis)
+        {axis,sign,origin+min(sign,0)}
+      end)
+    Enum.map(cells,fn {cell,m} ->
+      {{sx*elem(cell,ix)+ox,sy*elem(cell,iy)+oy,sz*elem(cell,iz)+oz},m}
+    end)
+  end
+
+  @doc "规范 24 向有符号置换矩阵。"
+  def rotation(orientation) do
+    [ax,ay] = Enum.at([
+      [{1,0,0},{0,1,0}], [{1,0,0},{0,-1,0}],
+      [{0,-1,0},{1,0,0}], [{0,1,0},{-1,0,0}],
+      [{1,0,0},{0,0,1}], [{1,0,0},{0,0,-1}]
+    ],div(orientation,4))
+    ax = Enum.reduce(List.duplicate(nil,rem(orientation,4)),ax,fn _,x -> cross(x,ay) end)
+    az = cross(ax,ay)
+    for i <- 0..2, do: {elem(ax,i),elem(ay,i),elem(az,i)}
+  end
+  defp cross({a,b,c},{d,e,f}), do: {b*f-c*e,c*d-a*f,a*e-b*d}
+
 end

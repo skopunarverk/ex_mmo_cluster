@@ -33,6 +33,9 @@ defmodule VoxelRegion.World.CityConstruction do
   end
 
   @doc "在 World 进程内执行单个规范城市施工单元；返回 GenServer reply 三元组。"
+  def execute(state, _actor, _key, _unit, %{summary: %{fine: _}}),
+    do: {:reply,{:error,:fine_unsupported},state}
+
   def execute(
         state,
         actor,

@@ -9,6 +9,9 @@ defmodule VoxelRegion.ProjectionNative do
 
   use Rustler, otp_app: :voxel_region, crate: "voxim_projection"
 
+  @doc "校验规范砖流，返回精格计数、粗代理材质及三档合面数。"
+  def compile_fine(_bricks, _materials), do: :erlang.nif_error(:nif_not_loaded)
+
   @doc "将 `{cx, cy, cz, epoch_chunk_data}` 列表直接排序并编码为大端 20 B/条 `PropertyBatch.epochs` 二进制。"
   @spec encode_epoch_chunks([{integer(), integer(), integer(), binary()}]) ::
           {non_neg_integer(), binary()}

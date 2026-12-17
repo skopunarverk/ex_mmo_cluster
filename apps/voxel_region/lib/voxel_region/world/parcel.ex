@@ -17,7 +17,7 @@ defmodule VoxelRegion.World.Parcel do
   """
   import VoxelRegion.World.Canonical
   alias VoxelRegion.{Attachments, Damage, Phase, Protection}
-  alias VoxelRegion.World.{Edits, Prefabs}
+  alias VoxelRegion.World.{Edits, Prefabs, Fine}
 
   @micro VoxelRegion.Spatial.micro_resolution()
   @region VoxelRegion.Spatial.region_size()
@@ -55,7 +55,8 @@ defmodule VoxelRegion.World.Parcel do
           rows = for row <- Map.values(state.damage), exported_row?(row, inside?, ids, owned), do: row
           {:ok, definitions} = VoxelRegion.Prefab.Catalog.closure(state.prefabs, Enum.uniq(for {_, i} <- instances, do: i.definition_id))
 
-          {{:ok, %{format: 1, cv: state.cv, seq: state.seq, units_per_micro: state.material_units_per_micro,
+          format=if Enum.any?(instances,fn {_,r}->Map.has_key?(r,:fine) end),do: 2,else: 1
+          {{:ok, %{format: format, cv: state.cv, seq: state.seq, units_per_micro: state.material_units_per_micro,
               box: {lo, hi}, cells: Map.new(values),
               refined: Map.new(refined, fn {cell, slots} -> {cell, RefinedSlots.to_map(slots)} end), macro_owners: macro_owners,
               liquid_units: Map.filter(state.liquid_units, fn {cell, _} -> inside?.(cell) end),
@@ -177,10 +178,12 @@ defmodule VoxelRegion.World.Parcel do
          state = Edits.ensure_sources(state, cells) |> warm(target),
          {:ok, state} <- verify_expected_base(state, target, Keyword.get(opts, :expected_base_fingerprint)),
          {:ok, removed} <- target_trees(state, target),
+         {:ok, old_fine, new_fine} <- fine_install(state,parcel,removed,delta,target),
          {:ok, state} <- publish_definitions(state, Map.drop(parcel.definitions, Map.keys(state.prefabs)), definitions) do
       before = state
       seq = before.seq + 1
       next = Prefabs.clear_subtree(state, removed, Prefabs.subtree_cells(state, removed))
+      next = %{next | instances: Map.drop(next.instances,Map.keys(old_fine))}
 
       {next, changed_macro} =
         Enum.reduce(cells, {next, []}, fn cell, {s, acc} ->
@@ -266,8 +269,10 @@ defmodule VoxelRegion.World.Parcel do
             )
         )
 
+      incoming = Enum.map(new_fine, fn {id,i}->{Map.fetch!(ids,id),i} end)
+      {next, fine_keys}=Fine.view(next,Map.to_list(old_fine)++incoming)
       case Prefabs.prefab_reply(before, next, :operator, dirty_cells,
-             %{material_supplies: %{rkey => receipt}, parcel_phase_values: values, property_states: rows}) do
+             %{fine_keys: fine_keys,material_supplies: %{rkey => receipt}, parcel_phase_values: values, property_states: rows}) do
         {:reply, {:ok, ^seq}, next} ->
           if Keyword.get(opts, :return_post_state, false) do
             # 与本次安装在同一个 World 串行回合内原子导出目标盒结果与实例映射，消除安装后另起读回的并发窗口
@@ -351,9 +356,41 @@ defmodule VoxelRegion.World.Parcel do
       else: static_trees(state, refined, macro_owners, &inside?(&1, box), error)
   end
 
+  # 授权、配额和内容校验都先于写定义、替换目标与安装回执。
+  defp fine_install(state,p,removed,delta,target) do
+    old=for id<-removed, %{fine: _}=row <- [state.instances[id]],into: %{},do: {id,row}
+    official=VoxelRegion.Prefab.Fine.id()
+    fine=Map.filter(p.instances,fn {_,row}->Map.has_key?(row,:fine) or row.definition_id==official end)
+    cond do
+      Enum.any?(old,fn {_,row}-> row.placed_by != nil end) -> {:error,:fine_unsupported}
+      map_size(fine)==0 and p.format==1 and not Map.has_key?(p.definitions,official) -> {:ok,old,%{}}
+      p.format != 2 or map_size(fine)==0 or not Map.has_key?(p.definitions,official) or
+          not Fine.enabled?(state) or state.source==VoxelRegion.FloatingIslandStore -> {:error,:fine_unsupported}
+      true ->
+        expected=state.prefabs[official].summary.fine
+        offset=map3(delta,&(&1*@micro))
+        shifted=Enum.reduce_while(fine,{:ok,%{}},fn
+          {id,%{definition_id: ^official,placed_by: nil,fine: ^expected,units_per_micro: units,
+               parent_id: {0,0},component_slot: 0,anchor: {x,y,z},orientation: o}=i},{:ok,acc}
+               when units==state.material_units_per_micro and is_integer(x) and is_integer(y) and is_integer(z) ->
+            a=shift(i.anchor,offset)
+            with {:ok,_,cells}<-Fine.footprint(expected,a,o),
+                 true<-Enum.all?([elem(VoxelRegion.Prefab.macro_slot(a),0)|cells],&inside?(&1,target)) do
+              {:cont,{:ok,Map.put(acc,id,%{i|anchor: a})}}
+            else
+              false -> {:halt,{:error,{:instance_crosses_boundary,id}}}
+              error -> {:halt,error}
+            end
+          _,_ -> {:halt,{:error,:fine_unsupported}}
+        end)
+        with {:ok,rows}<-shifted,:ok<-Fine.admit(state,Map.values(rows),removed),do: {:ok,old,rows}
+    end
+  end
+
   defp static_trees(state, refined, macro_owners, inside?, error) do
     owners = for({_, slots} <- refined, {_, {_, owner}} <- slots, do: owner) ++ Map.values(macro_owners)
-    roots = for id <- MmoContracts.Voxel.Refined.ancestors(state.instances, Enum.uniq(owners)),
+    decorations=for {id,%{fine: _}=r} <- state.instances,Enum.any?(Fine.macros(r),inside?),do: id
+    roots = for id <- MmoContracts.Voxel.Refined.ancestors(state.instances, Enum.uniq(decorations++owners)),
       Map.get(state.instances[id], :parent_id, {0, 0}) == {0, 0}, do: id
 
     Enum.reduce_while(Enum.sort(roots), {:ok, MapSet.new()}, fn root, {:ok, acc} ->
@@ -361,6 +398,10 @@ defmodule VoxelRegion.World.Parcel do
       cond do
         Enum.any?(tree, &Map.has_key?(state.mechanisms, &1)) ->
           {:halt, {:error, :dynamic_mechanism_unsupported}}
+        Map.has_key?(state.instances[root],:fine) ->
+          row=state.instances[root]
+          if Enum.all?([elem(VoxelRegion.Prefab.macro_slot(row.anchor),0)|Fine.macros(row)],inside?),
+            do: {:cont,{:ok,MapSet.put(acc,root)}},else: {:halt,{:error,{error,root}}}
         Enum.all?(Prefabs.subtree_cells(state, tree), inside?) ->
           {:cont, {:ok, MapSet.union(acc, tree)}}
         true ->

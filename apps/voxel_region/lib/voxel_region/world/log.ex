@@ -172,7 +172,8 @@ defmodule VoxelRegion.World.Log do
           |> then(&Enum.reduce(core, &1, fn {cell, slots}, s -> put_refined(s, cell, slots) end))
 
         # 区域后像里的实例是网络投影（不带 placed_by 等），只补内存里没有的；完整记录的唯一来源是页 / 日志增量（评审 A4）。
-        instances = Map.merge(p.instances, state.instances)
+        # Fine 只有日志或页里的完整结算记录可创建，网络后像不得复活墓碑。
+        instances = Map.merge(Map.reject(p.instances,fn {_,i}->Map.has_key?(i,:fine) end), state.instances)
 
         state =
           state

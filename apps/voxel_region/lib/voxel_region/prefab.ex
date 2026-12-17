@@ -1,5 +1,5 @@
 defmodule VoxelRegion.Prefab do
-  @moduledoc "全局系统功能：VXPD v1–v9 发布 DAG；micro、宏格和初始附件共用 preorder occurrence，实际状态归 World。"
+  @moduledoc "全局系统功能：VXPD v1–v9 发布 DAG 与 v10 独立装饰叶；micro、宏格和初始附件共用 preorder occurrence，实际状态归 World。"
   alias MmoContracts.VoxelMaterialCatalog
   alias VoxelRegion.Prefab.MechanismCodec
   @runtime_limits [macro_cells: {1_048_576,:macro_cell_limit},micro_cells: {32768,:micro_cell_limit},
@@ -48,6 +48,7 @@ defmodule VoxelRegion.Prefab do
   end
 
   @doc "草稿排序后按内容寻址。普通定义无绑定 v3、有绑定 v4，机构定义格心 v5、选面 v6、术式面灯 v7、固定热板 v8、固定指示灯 v9。"
+  def encode(%{fine: _,raw: bytes}),do: bytes
   def encode(definition) do
     cells=Enum.sort(definition.cells)
     macros=Enum.sort(Map.get(definition,:macro_cells,[]))
@@ -74,6 +75,7 @@ defmodule VoxelRegion.Prefab do
 
   defp encode_cells(cells),do: for({{x,y,z},m} <- cells,do: <<x::signed-little-32,y::signed-little-32,z::signed-little-32,m::16-little>>)
 
+  def decode(<<"VXPD",10::32-little,_::binary>>=bytes),do: __MODULE__.Fine.decode(bytes)
   def decode(bytes),do: decode_definition(bytes,false)
   defp decode_definition(<<"VXPD",mechanism_version::32-little,n::32-little,cells::binary-size(n*14),0::32,0::32,
       m::32-little,macros::binary-size(m*14),b::32-little,bindings::binary-size(b*4),tail::binary>>,bounded)
@@ -157,6 +159,13 @@ defmodule VoxelRegion.Prefab do
   end
 
   defp publish_one(definitions,id) do
+    case Map.get(definitions,id) do
+      %{fine: _}=leaf -> __MODULE__.Fine.compile(leaf)
+      _ -> ordinary(definitions,id)
+    end
+  end
+
+  defp ordinary(definitions,id) do
     with {:ok,geometry,diagnostics} <- definition_geometry(definitions,id) do
       if diagnostics.publishable,do: {:ok,geometry},else: {:error,diagnostics.error}
     end
@@ -214,6 +223,7 @@ defmodule VoxelRegion.Prefab do
   @doc "玩家草稿的唯一解码接纳边界，供异步准备先确定子id闭包。"
   def runtime_input(bytes) when is_binary(bytes) and byte_size(bytes) > @runtime_bytes,
     do: {:error,:definition_bytes_limit}
+  def runtime_input(<<"VXPD",10::32-little,_::binary>>),do: {:error,:fine_unsupported}
   def runtime_input(bytes) when is_binary(bytes) do
     with {:ok,definition} <- decode_definition(bytes,true),
       do: {:ok,:crypto.hash(:sha256,bytes),definition}
@@ -339,6 +349,7 @@ defmodule VoxelRegion.Prefab do
     cond do
       MapSet.member?(path,id) -> {:error,:definition_cycle}
       not Map.has_key?(definitions,id) -> {:error,:definition_not_found}
+      MapSet.size(path)>0 and Map.has_key?(definitions[id],:fine) -> {:error,:fine_unsupported}
       MapSet.size(path)>0 and Map.get(definitions[id],:mechanism) != nil -> {:error,:nested_mechanism}
       true -> Enum.reduce_while(definitions[id].children,{:ok,Map.get(definitions[id],:macro_cells,[]) != []},fn child,{:ok,has_macros} ->
         case references(definitions,child.definition_id,MapSet.put(path,id)) do
@@ -425,19 +436,7 @@ defmodule VoxelRegion.Prefab do
   def footprint(%{nodes: nodes},anchor,orientation), do: Enum.flat_map(nodes,&footprint(&1.cells,anchor,orientation))
   def footprint(cells,anchor,orientation) when is_binary(cells), do: footprint(:erlang.binary_to_term(cells),anchor,orientation)
   def footprint(%{cells: cells},anchor,orientation), do: footprint(cells,anchor,orientation)
-  def footprint(cells, anchor, orientation) when orientation in 0..23 do
-    # A0 旋转只交换轴并改变符号；体积反向轴的 -1 偏移在本次变换中只计算一次。
-    [{ix,sx,ox},{iy,sy,oy},{iz,sz,oz}] = rotation(orientation)
-      |> Enum.zip(Tuple.to_list(anchor))
-      |> Enum.map(fn {row,origin} ->
-        axis = Enum.find(0..2,&(elem(row,&1)!=0))
-        sign = elem(row,axis)
-        {axis,sign,origin+min(sign,0)}
-      end)
-    Enum.map(cells,fn {cell,m} ->
-      {{sx*elem(cell,ix)+ox,sy*elem(cell,iy)+oy,sz*elem(cell,iz)+oz},m}
-    end)
-  end
+  defdelegate footprint(cells, anchor, orientation), to: MmoContracts.Voxel.Refined
 
   def point({x,y,z},anchor,orientation) do
     rotation(orientation) |> Enum.with_index() |> Enum.map(fn {{a,b,c},i} -> elem(anchor,i)+a*x+b*y+c*z end) |> List.to_tuple()
@@ -449,18 +448,7 @@ defmodule VoxelRegion.Prefab do
     end
     Enum.find(0..23,&(rotation(&1)==rows))
   end
-  defp rotation(orientation) do
-    [ax,ay] = Enum.at([
-      [{1,0,0},{0,1,0}], [{1,0,0},{0,-1,0}],
-      [{0,-1,0},{1,0,0}], [{0,1,0},{-1,0,0}],
-      [{1,0,0},{0,0,1}], [{1,0,0},{0,0,-1}]
-    ],div(orientation,4))
-    ax = Enum.reduce(List.duplicate(nil,rem(orientation,4)),ax,fn _,x -> cross(x,ay) end)
-    az = cross(ax,ay)
-    for i <- 0..2, do: {elem(ax,i),elem(ay,i),elem(az,i)}
-  end
-  defp cross({a,b,c},{d,e,f}), do: {b*f-c*e,c*d-a*f,a*e-b*d}
-
+  defp rotation(o), do: MmoContracts.Voxel.Refined.rotation(o)
   @doc "全局系统功能：宏格与 slot 转回 canonical 微格地址。"
   def micro_coord({x,y,z}, slot) do
     n = VoxelRegion.Spatial.micro_resolution()

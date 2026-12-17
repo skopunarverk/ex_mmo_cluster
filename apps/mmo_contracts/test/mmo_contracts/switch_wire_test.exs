@@ -68,11 +68,11 @@ defmodule MmoContracts.SwitchWireTest do
              Voxel.Codec.decode(<<0x7F, 21::64, 8::32, 1::64, 8, 0::96, 1::16, 41::16>>)
   end
 
-  test "Hello 70：Hello 20 在线边界拒绝" do
-    assert Session.Codec.protocol_version() == 70
-    hello = %Session.Hello{protocol_version: 70, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+  test "Hello 71：Hello 20 在线边界拒绝" do
+    assert Session.Codec.protocol_version() == 71
+    hello = %Session.Hello{protocol_version: 71, kernel_id: <<1::256>>, profile_id: <<2::256>>}
     {:ok, packet} = Session.Codec.encode(hello)
-    <<prefix::binary-size(9), 70::16, tail::binary>> = packet
+    <<prefix::binary-size(9), 71::16, tail::binary>> = packet
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<20::16>> <> tail)
   end
 end

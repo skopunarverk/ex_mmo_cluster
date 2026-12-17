@@ -87,10 +87,10 @@ defmodule GateServer.VoximPrefabPublishDispatchTest do
   test "机构主动订阅沿真实角色入口回复，未知根的冲量被 World 拒绝", c do
     assert {:ok, subscribe} = Codec.decode(<<0x88, 7::64, 1::32, 3::64, 0::112>>)
     assert {:ok, _} = Dispatch.handle(subscribe, c.state)
-    assert_receive {:mmo_reliable, _, 2, %MmoContracts.Voxel.MechanismSnapshot{instances: []}}
+    assert_receive {:mmo_reliable, _, 2, %MmoContracts.Voxel.MechanismSnapshot{instances: [], frame: 1}}
 
     assert_receive {:mmo_voxel_bytes, :session,
-                    <<0x68, 7::64, 1::32, 3::64, 0, 0::64, 0::16, 2::16, "ok">>}
+                    <<0x68, 7::64, 1::32, 3::64, 0, 1::64, 0::16, 2::16, "ok">>}
 
     assert {:ok, kick} =
              Codec.decode(

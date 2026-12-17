@@ -6,5 +6,9 @@
   {
     "file": "ore_wash_sluice.vxpd",
     "name": "简易洗矿溜槽"
+  },
+  {
+    "file": "fine64_decor.vxpd",
+    "name": "青石拱门"
   }
 ]

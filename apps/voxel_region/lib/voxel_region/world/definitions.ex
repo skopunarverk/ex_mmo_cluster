@@ -124,10 +124,23 @@ defmodule VoxelRegion.World.Definitions do
     with {:ok, _descriptors, bytes} <- bytes(world, token, ids, :exact), do: {:ok, bytes}
   end
   defp execute(world, token, {:geometry, id}) do
-    with {:ok, _descriptors, bytes} <- bytes(world, token, [id]),
-         {:ok, definitions} <- decode(bytes),
-         {:ok, geometry} <- Prefab.compile_id(definitions, id), do: {:ok, compact(geometry)}
+    with {:ok, descriptors, bytes} <- bytes(world, token, [id]) do
+      case Map.fetch!(descriptors,id) do
+        %{summary: %{fine: _}}=descriptor -> {:ok,descriptor}
+        _ -> compile_geometry(bytes,id)
+      end
+    else
+      {:error, :definition_not_found}=error -> error
+      {:error, reason}=error ->
+        if id==Prefab.Fine.id() do
+          Logger.error("fine_definition_unavailable id=#{Base.encode16(id)} reason=#{inspect(reason)}")
+          {:error,:definition_unavailable}
+        else
+          error
+        end
+    end
   end
+
   defp execute(world, token, {kind, binary}) when kind in [:compile, :preview] do
     with {:ok, id, draft} <- Prefab.runtime_input(binary),
          {:ok, descriptors, bytes} <- bytes(world, token, Enum.map(draft.children, & &1.definition_id)),
@@ -141,7 +154,8 @@ defmodule VoxelRegion.World.Definitions do
   end
 
   defp execute(world, token, {:import, incoming}) when is_map(incoming) do
-    with {:ok, known} <- GenServer.call(world, {:prefab_known, token, Map.keys(incoming)}, :infinity) do
+    with {:ok, known} <- GenServer.call(world, {:prefab_known, token, Map.keys(incoming)}, :infinity),
+         :ok <- validate_sources(incoming,known) do
     unknown = Map.drop(incoming, Map.keys(known))
     decoded = Enum.reduce_while(unknown, {:ok, %{}}, fn {id, binary}, {:ok, inputs} ->
       case Prefab.runtime_input(binary) do
@@ -158,6 +172,21 @@ defmodule VoxelRegion.World.Definitions do
       compile_import(inputs, unknown, descriptors, definitions, %{})
     end
     end
+  end
+
+  # 已知定义也必须核对包内原文。未知 Fine 不能走普通运行时导入。
+  defp validate_sources(incoming,known) do
+    id=Prefab.Fine.id()
+    if Enum.all?(incoming,fn
+      {key,<<"VXPD",10::32-little,_::binary>>=bytes} ->
+        key==id and Map.has_key?(known,key) and :crypto.hash(:sha256,bytes)==id
+      {key,_} -> key != id
+    end),do: :ok,else: {:error,:fine_unsupported}
+  end
+
+  defp compile_geometry(bytes,id) do
+    with {:ok, definitions} <- decode(bytes),
+         {:ok, geometry} <- Prefab.compile_id(definitions, id), do: {:ok, compact(geometry)}
   end
 
   defp compile_import(pending, _incoming, _descriptors, _definitions, prepared) when map_size(pending) == 0,

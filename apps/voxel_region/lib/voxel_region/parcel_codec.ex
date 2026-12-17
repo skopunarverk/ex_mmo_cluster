@@ -26,6 +26,8 @@ defmodule VoxelRegion.ParcelCodec do
       )
       when x0 < x1 and y0 < y1 and z0 < z1 and is_map(cells) and is_map(definitions) do
     try do
+      version = Map.get(parcel,:format,@version)
+      true = version in [1,2]
       bricks_bin = encode_cell_bricks({{x0, y0, z0}, {x1, y1, z1}}, cells)
       defs_bin = encode_definitions(definitions)
       refined_bin = encode_refined_chunks(Map.get(parcel, :refined, %{}))
@@ -53,7 +55,7 @@ defmodule VoxelRegion.ParcelCodec do
       compressed = IO.iodata_to_binary(:zstd.compress(raw, @zstd_opts))
 
       {:ok,
-       <<@magic, @version::8, @flag_zstd::8, 0::16-little, sha64::64-little, compressed::binary>>}
+       <<@magic, version::8, @flag_zstd::8, 0::16-little, sha64::64-little, compressed::binary>>}
     rescue
       e in [ArgumentError, MatchError] -> {:error, {:encode_failed, Exception.message(e)}}
     end
@@ -64,12 +66,13 @@ defmodule VoxelRegion.ParcelCodec do
   @doc "解码并校验 `.vxparcel` 二进制，无损还原可供 `World.parcel_install/4` 消费的地块 map。"
   @spec decode(binary()) :: {:ok, map()} | {:error, term()}
   def decode(
-        <<@magic, @version::8, @flag_zstd::8, 0::16-little, expected_hash::64-little,
+        <<@magic, version::8, @flag_zstd::8, 0::16-little, expected_hash::64-little,
           body::binary>>
-      ) do
+      ) when version in [1,2] do
     with {:ok, raw} <- decompress(body),
          true <- hash64(raw) == expected_hash || {:error, :checksum_mismatch},
-         {:ok, parcel} <- decode_raw(raw) do
+         {:ok, parcel} <- decode_raw(raw),
+         true <- version==Map.get(parcel,:format,1) || {:error,:invalid_parcel_format} do
       {:ok, parcel}
     end
   end

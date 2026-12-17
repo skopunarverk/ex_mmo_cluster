@@ -30,6 +30,39 @@ defmodule WorldServer.FloatingIslandTest do
     island
   end
 
+  defmodule EmptySource do
+    alias MmoContracts.Voxel.{Codec, Payload}
+
+    def open(opts),
+      do: {:ok, %{root: Keyword.fetch!(opts, :root), cv: Keyword.fetch!(opts, :cv)}}
+
+    def content_version(s), do: s.cv
+    def world_dir(s), do: s.root
+    def ensure(_s, _l, _r), do: :ok
+    def generated(_s), do: 0
+
+    def read(s, level, region) do
+      p = %Payload{level: level, region: region, cells: :binary.copy(<<0, 0>>, 66 * 66 * 66)}
+      bytes = Payload.encode(p, %{}, 0, s.cv)
+      {:ok, header} = Codec.decode_payload_header(bytes)
+      {:ok, bytes, header}
+    end
+  end
+
+  @tag :tmp_dir
+  test "主域已有官方装饰根时，接缝与换泊都在清场前失败", %{tmp_dir: root} do
+    pack=Path.expand("../../../../deploy/gameplay/qinglan", __DIR__)
+    main=start_supervised!({VoxelRegion.World,name: nil,source: EmptySource,cv: 103,root: root,
+      prefab_catalog_path: Path.join(pack,"prefabs"),property_catalog_path: Path.join(pack,"properties.json")})
+    id=VoxelRegion.Prefab.Fine.id()
+    assert {:ok,n}=VoxelRegion.World.place_prefab(main,id,{8,8,8},0)
+    assert {:error,:fine_unsupported}=WorldServer.FloatingIsland.start_link(
+      main_world: main,island_world: main,island: test_island(),auto_schedule: false)
+    assert {:error,:fine_unsupported}=VoxelRegion.World.clear_airway(main,"step",test_island(),1,[])
+    assert VoxelRegion.World.seq(main)==n
+    assert {:ok,_}=VoxelRegion.World.instance_cells(main,{n,0})
+  end
+
   test "按世界钟推进换泊：先清障后切锚点并广播给订阅者，订阅者退出后自动清理" do
     island = test_island()
     clock_agent = start_supervised!({Agent, fn -> @clock.epoch_us end}, id: :clock_ok)
@@ -199,25 +232,6 @@ defmodule WorldServer.FloatingIslandTest do
     prefabs_dir = Path.join(root, "prefabs")
 
     # 仅使用极简空磁盘源（无需 worldgen 烘焙），在两座真实 VoxelRegion.World 上安装锚心石信标
-    defmodule EmptySource do
-      alias MmoContracts.Voxel.{Codec, Payload}
-
-      def open(opts),
-        do: {:ok, %{root: Keyword.fetch!(opts, :root), cv: Keyword.fetch!(opts, :cv)}}
-
-      def content_version(s), do: s.cv
-      def world_dir(s), do: s.root
-      def ensure(_s, _l, _r), do: :ok
-      def generated(_s), do: 0
-
-      def read(s, level, region) do
-        p = %Payload{level: level, region: region, cells: :binary.copy(<<0, 0>>, 66 * 66 * 66)}
-        bytes = Payload.encode(p, %{}, 0, s.cv)
-        {:ok, header} = Codec.decode_payload_header(bytes)
-        {:ok, bytes, header}
-      end
-    end
-
     main_w =
       start_supervised!(
         {VoxelRegion.World,

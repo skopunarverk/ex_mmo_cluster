@@ -118,6 +118,9 @@ defmodule VoxelRegion.World do
     :ok
   end
 
+  @doc "接缝接纳以启动时固定的内容版本为界，不能按当前驻留页猜测是否有 Fine。"
+  def admit_island_seam(server), do: VoxelRegion.World.PageLoad.call(server,:admit_island_seam)
+
   @doc "唯一 canonical authority 的 PID，供区域视图共享世界身份。"
   def authority_ref(server \\ @name) do
     # 进程身份来自 OTP 注册表，不读取世界真值；不能排在碰撞快照等重计算后面。
@@ -1494,6 +1497,7 @@ defmodule VoxelRegion.World do
           system_prefab_ids: system_ids,
           system_prefab_roots: system_roots,
           prefabs: prefabs,
+          fine_source: if(source != VoxelRegion.FloatingIslandStore and MapSet.member?(system_ids,Prefab.Fine.id()),do: Prefab.Fine.id()),
           mechanisms: %{},
           mechanism_ledger: %{},
           mechanism_subs: %{},
@@ -1565,6 +1569,9 @@ defmodule VoxelRegion.World do
 
         # 已有余额必须显式迁移，不能把旧整数静默解释成新量子。
         true = state.material_units_per_micro == Damage.material_units(state.properties)
+        if state.fine_source do
+          {:ok,_,_}=VoxelRegion.World.Fine.quantity(state.prefabs[state.fine_source].summary.fine,state.material_units_per_micro)
+        end
         state = Catalogs.restore_damage_catalog(state)
 
         unless Catalogs.items_compatible?(state.item_balances, state.properties),
@@ -1586,6 +1593,15 @@ defmodule VoxelRegion.World do
               | page_dirty: VoxelRegion.World.Pages.units(state),
                 page_store: %{state.page_store | wanted: true}
             }
+          else
+            state
+          end
+
+        # 首次 Fine 写入前发布格式门，旧程序即使只见日志后缀也无法打开此世界。
+        state =
+          if state.fine_source && is_nil(state.page_store.published) && elem(state.log,0) != OverlayLog.Ephemeral do
+            VoxelRegion.World.PageCut.publish_now(state)
+            %{state|page_dirty: MapSet.new(),page_store: %{state.page_store|published: state.seq,wanted: false}}
           else
             state
           end
@@ -2646,10 +2662,11 @@ defmodule VoxelRegion.World do
   end
 
   defp call({:publish_prefabs, {catalog, ids, roots}}, _from, state) do
-    if Enum.any?(state.published, &MapSet.member?(ids, &1.id)) do
+    cond do
+      Map.has_key?(catalog,Prefab.Fine.id()) -> {:reply,{:error,:fine_unsupported},state}
+      Enum.any?(state.published, &MapSet.member?(ids, &1.id)) ->
       {:reply, {:error, :prefab_source_conflict}, state}
-    else
-      {:reply, :ok,
+      true -> {:reply, :ok,
        %{state | prefabs: Map.merge(state.prefabs, catalog),
          system_prefab_ids: MapSet.union(state.system_prefab_ids, ids),
          system_prefab_roots: roots}}
@@ -2689,7 +2706,7 @@ defmodule VoxelRegion.World do
     do: {:reply, VoxelRegion.World.Definitions.known(state, token, pid, ids), state}
 
   defp call(:published_prefab_metadata, _, state),
-    do: {:reply, state.system_prefab_roots ++ state.published, state}
+    do: {:reply, Enum.reject(state.system_prefab_roots,&(&1.id==Prefab.Fine.id())) ++ state.published, state}
 
   defp call(:property_catalog_bytes, _, %{properties: nil} = state),
     do: {:reply, {:error, :property_catalog_unavailable}, state}
@@ -2740,6 +2757,9 @@ defmodule VoxelRegion.World do
 
     {:reply, result, state}
   end
+
+  defp call({:place_prefab, _id, anchor, orientation, %{summary: %{fine: _}}=geometry}, _from,state),
+    do: VoxelRegion.World.Fine.place(state,geometry,anchor,orientation,:author)
 
   defp call({:place_prefab, _id, anchor, orientation, geometry}, _from, state) do
     Prefabs.place_tree(state, state, geometry, anchor, orientation, {0, 0}, 0, [])
@@ -2807,6 +2827,9 @@ defmodule VoxelRegion.World do
     ids = Prefabs.subtree_ids(state, id)
 
     case Prefabs.subtree_cells(state, ids) do
+      [] when is_map_key(state.instances,id) ->
+        {:reply, {:error, :fine_unsupported}, state}
+
       [] ->
         {:reply, {:error, :instance_not_found}, state}
 
@@ -2816,7 +2839,8 @@ defmodule VoxelRegion.World do
   end
 
   defp call({:replace_prefab, target, definition}, _from, state) do
-    with {:ok, instance} <- Prefabs.fetch_instance(state, target) do
+    with {:ok, instance} <- Prefabs.fetch_instance(state, target),
+         true <- not (Map.has_key?(instance,:fine) or Map.has_key?(definition.summary,:fine)) || {:error,:fine_unsupported} do
       ids = Prefabs.subtree_ids(state, target)
       cells = Prefabs.subtree_cells(state, ids)
       next = Prefabs.clear_subtree(state, ids, cells)
@@ -2835,6 +2859,9 @@ defmodule VoxelRegion.World do
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
+
+  defp call(:admit_island_seam, _, state),
+    do: {:reply, VoxelRegion.World.Fine.seam(state), state}
 
   defp call(:stats, _from, state) do
     stats =

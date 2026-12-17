@@ -35,6 +35,7 @@ defmodule VoxelRegion.Prefab.Catalog do
     definitions = Map.new(inputs, fn {id, row} -> {id, row.definition} end)
 
     with {:ok, roots} <- roots(author_path, files),
+         :ok <- Prefab.Fine.allow_roots(definitions, roots),
          {:ok, compiled} <- Prefab.publish(definitions) do
       catalog =
         Map.new(compiled, fn {id, geometry} ->

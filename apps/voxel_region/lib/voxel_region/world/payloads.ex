@@ -238,6 +238,7 @@ defmodule VoxelRegion.World.Payloads do
     # 跨度内微格的持有者：部件索引里与跨度相交的身份（与逐槽扫描这些格得到的集合相同）。
     owners = for {owner, cells} <- state.refined_owners, not MapSet.disjoint?(cells, span), do: owner
     ids = MmoContracts.Voxel.Refined.ancestors(state.instances, Enum.uniq(owners ++ Map.values(macro_owners)))
+    ids = VoxelRegion.World.Fine.ids(state,[region]) ++ ids
     owners_end = System.monotonic_time(:microsecond)
     # 原循环内只累计已访问槽与所选字节；两个时间区间分别覆盖原 record 与 owner 自然小段。
     Logger.info(fn ->
@@ -275,7 +276,7 @@ defmodule VoxelRegion.World.Payloads do
 
   @doc "整个世界仍有微格或宏格的实例及其祖先：微格持有者直接读部件索引，与逐槽扫描整表的集合相同。"
   def live_instance_ids(state),
-    do: MmoContracts.Voxel.Refined.ancestors(state.instances,
+    do: for({id,%{fine: _}} <- state.instances, do: id) ++ MmoContracts.Voxel.Refined.ancestors(state.instances,
       Enum.uniq(Map.keys(state.refined_owners) ++ Map.keys(state.macro_owner_cells)))
 
   @doc """

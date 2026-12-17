@@ -20,6 +20,10 @@ defmodule VoxelRegion.PageArchive do
   @spec encode(non_neg_integer(), non_neg_integer(), [map()]) :: binary()
   def encode(content_version, prefix, rows)
       when is_integer(content_version) and is_integer(prefix) and is_list(rows) do
+    encode(content_version,prefix,rows,@version)
+  end
+
+  defp encode(content_version,prefix,rows,version) do
     sorted =
       Enum.sort_by(rows, fn r ->
         {r.level, r.region, r.segment, r.chunk}
@@ -43,7 +47,7 @@ defmodule VoxelRegion.PageArchive do
     sha64 = hash64(raw)
     compressed = IO.iodata_to_binary(:zstd.compress(raw, @zstd_opts))
 
-    <<@magic, @version::8, @flag_zstd::8, 0::16-little, sha64::64-little, compressed::binary>>
+    <<@magic, version::8, @flag_zstd::8, 0::16-little, sha64::64-little, compressed::binary>>
   end
 
   @doc "解码并校验 `.vxarchive` 二进制。"
@@ -51,9 +55,9 @@ defmodule VoxelRegion.PageArchive do
           {:ok, %{content_version: non_neg_integer(), prefix: integer(), rows: [map()]}}
           | {:error, term()}
   def decode(
-        <<@magic, @version::8, @flag_zstd::8, 0::16-little, expected_hash::64-little,
+        <<@magic, version::8, @flag_zstd::8, 0::16-little, expected_hash::64-little,
           body::binary>>
-      ) do
+      ) when version in [1,2] do
     with {:ok, raw} <- decompress(body),
          true <- hash64(raw) == expected_hash || {:error, :checksum_mismatch},
          {:ok, decoded} <- decode_raw(raw) do
@@ -99,10 +103,14 @@ defmodule VoxelRegion.PageArchive do
          prefix: PageStore.prefix(content_version, store_opts)
        }}
     else
-      %{prefix: prefix, rows: rows} =
+      %{prefix: prefix, rows: rows, globals: globals} =
         PageStore.snapshot_pages(content_version, cold_keys, store_opts)
 
-      bytes = encode(content_version, prefix, rows)
+      version=case VoxelRegion.World.Pages.decode(globals) do
+        %{page_format: 6} -> 2
+        %{page_format: old} when old in 2..5 -> 1
+      end
+      bytes = encode(content_version, prefix, rows,version)
       File.mkdir_p!(Path.dirname(archive_path))
       tmp = "#{archive_path}.tmp.#{System.unique_integer([:positive])}"
       File.write!(tmp, bytes)
@@ -114,7 +122,8 @@ defmodule VoxelRegion.PageArchive do
            true <-
              (verified.content_version == content_version and verified.prefix == prefix and
                 length(verified.rows) == length(rows)) || {:error, :archive_verification_failed} do
-        deleted = PageStore.delete_archived_pages(content_version, cold_keys, prefix, store_opts)
+        # Fine 身份仅在 home 页。没有原子归档标记前始终保留源行。
+        deleted = if version==2, do: 0, else: PageStore.delete_archived_pages(content_version, cold_keys, prefix, store_opts)
 
         {:ok,
          %{
@@ -135,6 +144,7 @@ defmodule VoxelRegion.PageArchive do
     store_opts = Keyword.take(opts, [:repo])
 
     with {:ok, bytes} <- File.read(archive_path),
+         true <- not match?(<<@magic,2,_::binary>>,bytes) or Keyword.get(opts,:isolated_copy,false) || {:error,:fine_unsupported},
          {:ok, %{content_version: cv, prefix: prefix, rows: rows}} <- decode(bytes),
          true <- cv == expected_content_version || {:error, :content_version_mismatch} do
       :ok = PageStore.restore_pages(cv, prefix, rows, store_opts)

@@ -177,6 +177,7 @@ defmodule VoxelRegion.Access do
     residency_status: :read,
     liquid_activity: :read,
     source: :read,
+    admit_island_seam: :read,
     stats: :read,
     magic_range: :read,
     magic_digest: :read,

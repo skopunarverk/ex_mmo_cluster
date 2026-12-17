@@ -73,6 +73,7 @@ defmodule VoxelRegion.World.WindowSnapshot do
         Enum.uniq(MapSet.to_list(owners) ++ Map.values(macros))
       )
 
+    ids = VoxelRegion.World.Fine.ids(state,coords) ++ ids
     slots = Canonical.attachments_in_regions(state, near)
     aids = MapSet.new(slots, fn slot -> elem(Map.fetch!(state.attachments, slot), 0) end)
 

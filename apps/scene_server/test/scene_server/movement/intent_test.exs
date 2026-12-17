@@ -176,7 +176,7 @@ defmodule SceneServer.Movement.IntentTest do
       orientation: 0
     }
 
-    assert {{:error, :definition_not_found}, true} =
+    assert {{:error, :unknown_prefab}, true} =
              Intent.run(session(c, c.owner.(%{})), {:voxel_prefab_place_v1, prefab}, ingress())
   end
 

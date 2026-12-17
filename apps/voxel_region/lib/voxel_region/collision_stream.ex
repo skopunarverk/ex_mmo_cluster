@@ -134,14 +134,13 @@ defmodule VoxelRegion.CollisionStream do
       "voxel_window_stage stage=stream_receive request=#{inspect(ref)} pid=#{inspect(self())} owner=#{inspect(state.owner)} cursor=#{state.cursor + 1} at_us=#{System.system_time(:microsecond)}"
     )
 
-    snapshot = maybe_merge_floating_island_snapshot(snapshot, state.box, state.floating_island)
-    state = emit(%{state | worker: nil}, {:window, snapshot})
-
-    Logger.info(
-      "voxel_window_stage stage=stream_sent request=#{inspect(ref)} pid=#{inspect(self())} cursor=#{state.cursor} at_us=#{System.system_time(:microsecond)} elapsed_us=#{System.monotonic_time(:microsecond) - started}"
-    )
-
-    {:noreply, state}
+    case maybe_merge_floating_island_snapshot(snapshot,state.box,state.floating_island) do
+      {:error,reason} ->
+        Logger.error("voxel_seam_rejected box=#{inspect(state.box)} reason=#{inspect(reason)}")
+        {:stop,{:canonical_source,reason},state}
+      snapshot ->
+        send_window(state,snapshot,ref,started)
+    end
   end
 
   def handle_info({:canonical_delta, delta}, state), do: {:noreply, emit(state, delta)}
@@ -181,6 +180,16 @@ defmodule VoxelRegion.CollisionStream do
   defp publish_windows(state, windows) do
     World.request_simulation_windows(state.authority, windows, make_ref())
     %{state | simulation_windows: windows}
+  end
+
+  defp send_window(state,snapshot,ref,started) do
+    state = emit(%{state | worker: nil}, {:window, snapshot})
+
+    Logger.info(
+      "voxel_window_stage stage=stream_sent request=#{inspect(ref)} pid=#{inspect(self())} cursor=#{state.cursor} at_us=#{System.system_time(:microsecond)} elapsed_us=#{System.monotonic_time(:microsecond) - started}"
+    )
+
+    {:noreply, state}
   end
 
   defp begin_snapshot(state, ref) do

@@ -820,7 +820,7 @@ defmodule VoxelRegion.World.Pages do
   # 2 = M2b 旧行，3 = VXP3 压缩，4 = 实体独立存放，5 = 角色实体内的八槽装备。
   # M2a（format 1）缺覆盖页 / 活动 / 片段 / 定位段，读到即显式失败。
   @page_format 5
-  @supported_page_formats [2, 3, 4, 5]
+  @supported_page_formats [2, 3, 4, 5, 6]
 
   # 全局账：每个切点一行（m2a §3）；thermal 去掉逐格的 sources（进页）。灵炁场账在这里，逐格记录进页（段 anima）。
   # 旧库的全局行没有 anima_ledger / trade_receipts：装入时保留构造时的空账。
@@ -877,7 +877,7 @@ defmodule VoxelRegion.World.Pages do
 
   @doc "切点冻结的持久字段引用（同进程零拷贝；不钉住订阅、保留历史与任务，评审 A4.1）。"
   def frozen(state),
-    do: Map.take(state, [:overlay, :overlay_regions, :refined_regions, :liquid_regions, :macro_owner_regions, :attachment_regions,
+    do: Map.take(state, [:fine_source, :overlay, :overlay_regions, :refined_regions, :liquid_regions, :macro_owner_regions, :attachment_regions,
       :liquid_active, :thermal, :anima, :epochs, :placed_by, :damage, :pages, :region_bases, :instances, :attachment_owners, :protection,
       :structure, :structure_pages, :canopy, :properties | @entity_fields ++ @globals])
 
@@ -889,17 +889,22 @@ defmodule VoxelRegion.World.Pages do
       |> Map.put(:mechanisms, VoxelRegion.World.Mechanisms.persisted(Map.get(state, :mechanisms, %{})))
       |> Map.put(:protection, state.protection.regions)
       |> Map.put(:thermal, state.thermal && VoxelRegion.World.Structures.persisted_thermal(Map.delete(state.thermal, :sources)))
-      |> Map.put(:page_format, @page_format)
+      |> Map.merge(if state[:fine_source],do: %{page_format: 6,fine_source: state.fine_source},else: %{page_format: @page_format})
     )
   end
 
   @doc "通用存储行载荷解码（支持 `VXP3` 通用项与旧 format 2 ETF）。"
   def decode(bytes), do: VoxelRegion.World.PageCodec.decode_term(bytes)
 
-  @doc "全局行装入（启动读头部之后）：接受 format 2/3/4/5（前向兼容升级），M2a（format 1）或未知版本显式失败。"
+  @doc "全局行装入（启动读头部之后）：接受 format 2/3/4/5/6（前向兼容升级），M2a（format 1）或未知版本显式失败。"
   def install_globals(state, globals) do
     g = globals |> decode() |> Items.upgrade_equipment()
     format = Map.get(g, :page_format)
+
+    if (format==6 and (is_nil(state[:fine_source]) or state.fine_source != g[:fine_source])) or
+        (format != 6 and not is_nil(state[:fine_source])) do
+      raise "fine_definition_unavailable: 必须使用匹配的发布源和独立内容版本"
+    end
 
     if format not in @supported_page_formats do
       raise "voxel page store format #{inspect(Map.get(g, :page_format, 1))} not in #{inspect(@supported_page_formats)}: restore from the log dump and re-migrate"
@@ -1077,6 +1082,8 @@ defmodule VoxelRegion.World.Pages do
       end
     loaded_rows = for {unit, value} <- units, row <- unit_rows(unit, value), do: row
     state = index_loaded(state, new_instances, new_aids, loaded_rows)
+    fine_keys=for {_,%{fine: _}=row}<-new_instances,do: {0,instance_home(row)}
+    state=%{state|snapshots: Enum.into(fine_keys,state.snapshots)}
     loaded = %{instances: new_instances, attachment_owners: new_aids,
       liquid_active: for({{:chunk, :liquid_active, _}, cells} <- units, cell <- cells, into: MapSet.new(), do: cell),
       sources: for({{:chunk, :sources, _}, cells} <- units, kv <- cells, into: %{}, do: kv)}

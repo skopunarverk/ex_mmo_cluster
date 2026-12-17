@@ -1,11 +1,12 @@
 //! 全局系统功能：窗口快照的纯投影与线字节编码 DirtyCpu NIF（不持有世界状态、不改变内容身份）。
 //!
-//! 职责严格正交，只做两件热路径纯计算：
+//! 职责严格正交，另由 fine 模块负责装饰叶发布编译：
 //! 1. `encode_epoch_chunks/1`：直接消费按 16³ chunk 紧凑存储的 `EpochChunk.data`（10 B/条），
 //!    排序并编码为与 `PlayerWire.property_batch` 逐字节一致的大端 20 B/条线字节，避免在 BEAM 堆展平 200 万键 Map。
-//! 2. `project_region_body/6`：直接消费解压后的 L0 region body（v4..v13），跳过表皮/实例/附件/冠层，
+//! 2. `project_region_body/6`：直接消费解压后的 L0 region body（v4..v14），跳过表皮/实例/附件/冠层，
 //!    将 64 个 chunk 投影为 `16³` 或 `128³` 增强 u8 碰撞占用，输出与 `VoxelRegion.CollisionSource` 逐字节一致。
 
+mod fine;
 use rustler::{Binary, Env, Error, NifResult, OwnedBinary};
 
 const EDGE: i32 = 16;
@@ -183,6 +184,17 @@ fn project_region_body_impl(
 ) -> Result<Vec<(u8, u8, u8, u16, Vec<u8>)>, Error> {
     let (cells, mut tail) = split_terrain_sections(raw)?;
     let mut ver = version;
+
+    // VXRE 保留旧尾段，装饰根不参与物质碰撞。Fine 表由载荷接纳边界验证。
+    if ver == 14 {
+        let mut offset=0;
+        ver=read_u32_le(tail,&mut offset)?;
+        let len=read_u32_le(tail,&mut offset)? as usize;
+        if !(4..=13).contains(&ver) || ver==6 || tail.get(offset+len)!=Some(&1) {
+            return Err(Error::BadArg);
+        }
+        tail=&tail[offset..offset+len];
+    }
 
     // VXR13 冠层包装：解出底层 base 版本与 base_tail，跳过冠层尾部（碰撞不依赖冠层表现）。
     if ver == 13 {

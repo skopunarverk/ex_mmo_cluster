@@ -137,6 +137,7 @@ defmodule VoxelRegion.World.Closure do
       {:prefab_ready, 3},
       {:prefab_known, 3},
       {:publish_prefab, 4},
+      {:admit_island_seam, 0},
       {:stats, 0},
       {:residency_status, 0},
       {:maintain_residency, 0},

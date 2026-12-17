@@ -6,6 +6,16 @@ defmodule VoxelRegion.ProjectionNativeTest do
   alias MmoContracts.Voxel.Payload
   alias VoxelRegion.{CollisionSource, EpochChunk}
 
+  test "VXRE 快慢投影均不把装饰根精化成碰撞" do
+    plain=%Payload{cells: :binary.copy(<<0,0>>,66*66*66)}
+    row=%{definition_id: <<1::256>>,anchor: {0,0,0},orientation: 0,fine: %{mask: <<1,0::504>>, representatives: [11]}}
+    bytes=Payload.encode(%{plain|instances: %{{1,0}=>row}},%{},1,1)
+    assert {:ok,decoded}=Payload.decode(bytes)
+    expected=CollisionSource.capture_region_chunks(plain,4096)
+    assert expected==CollisionSource.capture_region_chunks(decoded,4096)
+    assert expected==CollisionSource.project_region_bytes({0,0,0},bytes,4096)
+  end
+
   defp elixir_encode_epochs(chunks, box) do
     for {{x, y, z}, epoch} <- Enum.sort(EpochChunk.flat(chunks, box)),
         into: <<>>,

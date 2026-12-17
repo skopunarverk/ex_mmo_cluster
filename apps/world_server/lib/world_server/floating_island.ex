@@ -108,7 +108,19 @@ defmodule WorldServer.FloatingIsland do
   """
   def start_link(opts) when is_list(opts) do
     name = Keyword.get(opts, :name)
-    GenServer.start_link(__MODULE__, opts, if(name, do: [name: name], else: []))
+    with :ok <- admit_seam(opts) do
+      GenServer.start_link(__MODULE__, opts, if(name, do: [name: name], else: []))
+    end
+  end
+
+  # 只有绑定独立岛世界时才启用跨域拼接。两边须在广播首个锚点前完成接纳。
+  defp admit_seam(opts) do
+    case Keyword.get(opts,:island_world) do
+      nil -> :ok
+      island ->
+        with :ok <- VoxelRegion.World.admit_island_seam(Keyword.fetch!(opts,:main_world)),
+          do: VoxelRegion.World.admit_island_seam(island)
+    end
   end
 
   @doc "只读观测当前浮空岛权威锚点、步号、下次换泊时刻与最近一次清障回执。"

@@ -12,7 +12,7 @@ defmodule VoxelRegion.ParcelWorldTest do
   @box {{62, 1, 1}, {66, 4, 3}}
   @delta {-128, -5, -4}
 
-  setup do
+  setup context do
     catalog_source = Path.expand("../Playable/Published/7175e287796154282593c925ee8b787c5d0ddce50ceba41925973d3612543d20.json",
       Path.dirname(VoxelRegion.TestSupport.catalog()))
     data = Jason.decode!(File.read!(catalog_source))
@@ -30,10 +30,69 @@ defmodule VoxelRegion.ParcelWorldTest do
       opts = [source: Source, log: Log, root: root, observer: self(), name: nil,
         property_catalog_path: Path.join(root, "catalog.json"), thermal_environment_path: Path.join(root, "environment.json"),
         prefab_catalog_path: Path.join(root, "prefabs"), production_materials: [11, 19, 21], liquid_bounds: bounds, gm_tools: true]
+      opts=if context[:fine],do: Keyword.put(opts,:prefab_catalog_path,Path.expand("../../../deploy/gameplay/qinglan/prefabs",__DIR__)),else: opts
       {name, %{w: start_supervised!({World, opts}, id: name), opts: opts, root: root}}
     end
 
     %{s: worlds.source, t: worlds.target}
+  end
+
+  @tag :fine
+  test "同底图纯新增作者根，先验目标目录、平移和来源，安装仅一次", %{s: s,t: t} do
+    id=VoxelRegion.Prefab.Fine.id()
+    assert {:ok,n}=World.place_prefab(s.w,id,{14,8,16},0)
+    assert {:error,{:instance_crosses_boundary,_}}=World.parcel_export(s.w,{{1,1,2},{2,2,3}})
+    assert {:ok,p}=World.parcel_export(s.w,{{1,1,2},{3,2,3}})
+    assert map_size(p.instances)==1
+    assert {:ok,<<"VXPL",2,_::binary>>=bytes}=VoxelRegion.ParcelCodec.encode(p)
+    assert {:ok,^p}=VoxelRegion.ParcelCodec.decode(bytes)
+    assert {:error,:footprint_outside_chunk}=World.parcel_install(t.w,"fine",p,{14,0,0})
+    row=p.instances[{n,0}]
+    raw=Map.fetch!(p.definitions,id)
+    <<prefix::binary-size(20),_::16,tail::binary>>=raw
+    other=<<prefix::binary,19::16-little,tail::binary>>
+    unknown=:crypto.hash(:sha256,other)
+    for bad <- [%{p|definitions: %{id=>other}}, %{p|definitions: %{unknown=>other},instances: %{{n,0}=>%{row|definition_id: unknown}}},
+        put_in(p.instances[{n,0}].placed_by,42), put_in(p.instances[{n,0}].fine.representatives,[19])] do
+      assert {:error,:fine_unsupported}=World.parcel_install(t.w,"fine",bad,{0,0,0})
+      assert World.seq(t.w)==0
+      refute Map.has_key?(World.prefab_catalog(t.w),unknown)
+      assert Path.wildcard(Path.join(t.root,"prefabs/*.vxpd"))==[]
+    end
+    :ok=World.canonical_snapshot_and_subscribe(t.w,{{0,0,0},{1,1,1}},self(),:fine,false)
+    assert_receive {:canonical_snapshot,:fine,_},5000
+    assert {:ok,%{seq: m}=receipt}=World.parcel_install(t.w,"fine",p,{0,0,0})
+    assert_receive {:canonical_delta,%{transaction_seq: ^m,chunks: [],transaction: tx}},5000
+    assert Enum.any?(tx.entries,&match?(%{payload: <<"VXRE",_::binary>>},&1))
+    assert {:ok,^receipt}=World.parcel_install(t.w,"fine",p,{0,0,0})
+    assert World.seq(t.w)==m
+    assert {:ok,_}=World.instance_cells(restart(t,:target),{m,0})
+  end
+
+  for kind <- [:owner,:liquid] do
+    @tag :fine
+    test "跨两格付费拆除保留同域 #{kind} 的完整地块记录",%{s: s} do
+      case unquote(kind) do
+        :owner -> assert {:ok,_}=World.place_prefab(s.w,post(s),{504,16,8},0)
+        :liquid -> assert {:ok,_}=World.gm(s.w,"finite",:fill,%{box: {{63,2,1},{63,2,1}},material: 21})
+      end
+      actor=%{cid: 201,gate: self(),identity: :fine,eye: {62.75,2.25,-1.0},tick_us: 16667,
+              refresh: &VoxelRegion.TestSupport.Actor.tool_context/2}
+      actor=Map.put(actor,:player,start_supervised!({VoxelRegion.TestSupport.Actor,actor}))
+      assert {:ok,_}=World.material_supply(s.w,201,"paid",%{11=>20000})
+      balance=fn -> Enum.find(World.material_balances(s.w,201),&(&1.material==11)).balance end
+      assert {:ok,before}=World.parcel_export(s.w,@box)
+      id=VoxelRegion.Prefab.Fine.id()
+      assert {:ok,n}=World.prefab_intent(s.w,actor,:voxel_prefab_place_v1,
+          %{definition_id: id,orientation: 0,anchor: {502,16,8},client_intent_seq: 1})
+      assert balance.()==3008
+      assert {:ok,paid}=World.parcel_export(s.w,@box)
+      assert {:error,:fine_unsupported}=World.parcel_install(s.w,"no-copy",paid,{0,0,0})
+      assert {:ok,_}=World.prefab_intent(s.w,actor,:voxel_prefab_remove_v1,%{instance_id: {n,0},client_intent_seq: 2})
+      assert {:ok,restored}=World.parcel_export(s.w,@box)
+      assert Map.delete(restored,:seq)==Map.delete(before,:seq)
+      assert balance.()==20000
+    end
   end
 
   defp material(w, cell), do: hd(World.material_snapshot(w, [], [cell]).probe_occupancy).material

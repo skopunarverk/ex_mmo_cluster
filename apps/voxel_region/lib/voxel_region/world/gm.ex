@@ -89,6 +89,7 @@ defmodule VoxelRegion.World.Gm do
   defp move_input(state, args) do
     with {:ok, id} <- move_reference(args),
          {:ok, instance} <- Prefabs.fetch_instance(state, id),
+         true <- not Map.has_key?(instance,:fine) || {:error,:fine_unsupported},
          true <- Map.get(instance, :parent_id, {0,0}) == {0,0} || {:error, :not_top_level}, do: {:ok, instance}
   end
 

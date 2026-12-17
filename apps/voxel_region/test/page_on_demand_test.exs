@@ -146,6 +146,8 @@ defmodule VoxelRegion.PageOnDemandTest do
       else
         opts
       end
+    opts=if context[:fine],do: Keyword.merge(opts,prefab_catalog_path: Path.expand("../../../deploy/gameplay/qinglan/prefabs",__DIR__),
+      property_catalog_path: Path.expand("../../../deploy/gameplay/qinglan/properties.json",__DIR__)),else: opts
     world = start_supervised!({World, opts})
     %{root: root, opts: opts, world: world}
   end
@@ -466,6 +468,22 @@ defmodule VoxelRegion.PageOnDemandTest do
     GenServer.cast(w, {:release_preparation, token, self()})
   end
 
+  @tag database: true, fine: true
+  test "只含独立装饰根的 PG 页在 VXAR 离线复制后仍能冷读",c do
+    id=Prefab.Fine.id()
+    assert {:ok,n}=World.place_prefab(c.world,id,{14,8,16},0)
+    assert :ok=World.compact(c.world)
+    file=Path.join(c.root,"fine.vxarchive")
+    assert {:ok,%{deleted_rows: 0,archived_rows: rows}}=VoxelRegion.PageArchive.archive_cold_pages(@cv,n,file)
+    assert rows>0
+    assert <<"VXAR",2,_::binary>>=File.read!(file)
+    w=restart(c)
+    assert {:ok,_}=World.instance_cells(w,{n,0})
+    :ok=World.canonical_snapshot_and_subscribe(w,{{0,0,0},{1,1,1}},self(),:cold,false)
+    assert_receive {:canonical_snapshot,:cold,%{regions: [{{0,0,0},<<"VXRE",_::binary>>}]}},5000
+    assert {:error,:fine_unsupported}=VoxelRegion.PageArchive.restore_archive(@cv,file)
+  end
+
   for backend <- [:file, :database] do
     @tag database: backend == :database
     test "跨页 prefab 按 id 拆除：定位表 → 根 home 页 → 覆盖页集合装全整棵树（#{backend}）", c do
@@ -635,7 +653,8 @@ defmodule VoxelRegion.PageOnDemandTest do
     :ok = VoxelRegion.TestSupport.activate_simulation(w, c.opts[:liquid_bounds])
     seq = World.seq(w)
     send(w, :liquid_commit)
-    assert World.seq(w) > seq
+    # 缺页会挂起液体输入，读取 seq 本身不等待实际提交。
+    await(fn -> World.seq(w) > seq end)
     assert :ok = World.compact(w)
     w = restart(c)
     paged = coarse.(w)
@@ -648,8 +667,9 @@ defmodule VoxelRegion.PageOnDemandTest do
     ref = start_supervised!({World, Keyword.put(c.opts, :root, root)})
     :ok = VoxelRegion.TestSupport.activate_simulation(ref, c.opts[:liquid_bounds])
     setup_world.(ref)
+    ref_seq = World.seq(ref)
     send(ref, :liquid_commit)
-    _ = World.seq(ref)
+    await(fn -> World.seq(ref) > ref_seq end)
     assert coarse.(ref) == paged
   end
 

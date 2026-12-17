@@ -427,7 +427,7 @@ defmodule DataService.Voxel.PageStore do
     end
   end
 
-  @doc "切片 S6：在只读 `REPEATABLE READ` 快照下抽取指定 `{level, region}` 集合的最新可见段行，供 `.vxarchive` 归档。"
+  @doc "切片 S6：在只读 `REPEATABLE READ` 快照下抽取指定 `{level, region}` 集合的最新可见段行及同一前缀的全局行，供 `.vxarchive` 归档。"
   def snapshot_pages(content_version, keys, opts \\ []) do
     repo = repo(opts)
     cv = signed(content_version)
@@ -442,13 +442,14 @@ defmodule DataService.Voxel.PageStore do
 
         case Ecto.Adapters.SQL.query!(
                repo,
-               "SELECT seq FROM voxel_safe_prefix WHERE content_version = $1",
+               "SELECT p.seq, g.payload FROM voxel_safe_prefix p LEFT JOIN voxel_world_globals g " <>
+                 "ON p.content_version = g.content_version AND p.seq = g.cut_seq WHERE p.content_version = $1",
                [cv]
              ).rows do
           [] ->
             %{prefix: nil, rows: []}
 
-          [[p]] ->
+          [[p, globals]] when is_binary(globals) ->
             rows =
               keys
               |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
@@ -468,7 +469,7 @@ defmodule DataService.Voxel.PageStore do
               end)
               |> Enum.map(&segment_row/1)
 
-            %{prefix: p, rows: rows}
+            %{prefix: p, rows: rows, globals: globals}
         end
       end)
 

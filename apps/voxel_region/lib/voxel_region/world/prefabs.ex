@@ -30,6 +30,11 @@ defmodule VoxelRegion.World.Prefabs do
 
   @micro VoxelRegion.Spatial.micro_resolution()
 
+  alias VoxelRegion.World.Fine
+
+  def definition_cells(%{summary: %{fine: fine}},anchor,orientation),
+    do: Fine.footprint(fine,anchor,orientation)
+
   def definition_cells(definition, anchor, orientation) do
     with true <- orientation in 0..23,
          :ok <- prefab_alignment(definition, anchor) do
@@ -85,7 +90,10 @@ defmodule VoxelRegion.World.Prefabs do
     do: descendants(children, Map.get(children, id, []) ++ rest, MapSet.put(ids, id))
 
   def owner_cells(state, id) do
-    subtree_cells(state, subtree_ids(state, id))
+    case state.instances[id] do
+      %{fine: _}=row -> Fine.macros(row)
+      _ -> subtree_cells(state, subtree_ids(state, id))
+    end
   end
 
   def subtree_cells(state, ids) do
@@ -139,6 +147,9 @@ defmodule VoxelRegion.World.Prefabs do
     }
   end
 
+  def player_prefab(state, actor, :voxel_prefab_place_v1, r, %{summary: %{fine: _}}=definition),
+    do: Fine.place(state,definition,r.anchor,r.orientation,Map.merge(actor,%{operation_request: r,operation_kind: 2}))
+
   def player_prefab(state, actor, :voxel_prefab_place_v1, r, definition) do
     actor = Map.merge(actor, %{operation_request: r, operation_kind: 2})
     place_tree(state, state, definition, r.anchor, r.orientation, {0, 0}, 0, [], actor)
@@ -151,7 +162,17 @@ defmodule VoxelRegion.World.Prefabs do
         operation_kind: if(kind == :voxel_prefab_remove_v1, do: 1, else: 2)
       })
 
-    with {:ok, instance} <- fetch_instance(state, r.instance_id) do
+    case fetch_instance(state,r.instance_id) do
+      {:ok,%{fine: _}=row} when kind==:voxel_prefab_remove_v1 ->
+        Fine.remove(state,r.instance_id,row,actor)
+      {:ok,%{fine: _}} -> {:reply,{:error,:fine_unsupported},state}
+      {:ok,_} when is_map_key(definition.summary,:fine) -> {:reply,{:error,:fine_unsupported},state}
+      {:ok,instance} -> ordinary_change(state,actor,kind,r,definition,instance)
+      {:error,_}=e -> {:reply,e,state}
+    end
+  end
+
+  defp ordinary_change(state,actor,kind,r,definition,instance) do
       ids = subtree_ids(state, r.instance_id)
       cells = subtree_cells(state, ids)
       next = clear_subtree(state, ids, cells)
@@ -173,9 +194,6 @@ defmodule VoxelRegion.World.Prefabs do
             actor
           )
       end
-    else
-      {:error, reason} -> {:reply, {:error, reason}, state}
-    end
   end
 
   def prefab_settle(before, state, cells, actor, settlement \\ %{})
@@ -770,6 +788,7 @@ defmodule VoxelRegion.World.Prefabs do
 
   def prefab_reply(before, state, principal, cells, settlement \\ %{}) do
     started = System.monotonic_time(:microsecond)
+    {fine_keys, settlement} = Map.pop(settlement,:fine_keys,[])
     {fixed_mounts, settlement} = Map.pop(settlement, :fixed_mounts)
     actor = settlement[:prefab_actor]
 
@@ -859,7 +878,7 @@ defmodule VoxelRegion.World.Prefabs do
 
       l0_keys =
         Enum.uniq(
-          Payloads.region_keys(Enum.map(cells, &{0, &1})) ++ attachment_keys ++ canopy_keys
+          Payloads.region_keys(Enum.map(cells, &{0, &1})) ++ attachment_keys ++ canopy_keys ++ fine_keys
         )
 
       keys = l0_keys ++ structure_keys

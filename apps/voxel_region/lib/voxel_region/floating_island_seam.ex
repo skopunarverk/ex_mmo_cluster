@@ -132,8 +132,15 @@ defmodule VoxelRegion.FloatingIslandSeam do
           CanonicalSnapshot.t(),
           CanonicalSnapshot.t(),
           {integer(), integer(), integer()}
-        ) :: CanonicalSnapshot.t()
-  def merge_with_island_snapshot(
+        ) :: CanonicalSnapshot.t() | {:error,:fine_unsupported}
+  def merge_with_island_snapshot(main,island,anchor) do
+    # 域重标只适用于旧载荷。绝不覆盖主域 Fine 或复用岛域的 birth_seq。
+    if Enum.any?([main,island],fn snap ->
+         Enum.any?(snap.regions,&match?({_,<<"VXRE",_::binary>>},&1))
+       end), do: {:error,:fine_unsupported}, else: merge_ordinary(main,island,anchor)
+  end
+
+  defp merge_ordinary(
         %CanonicalSnapshot{
           l0_min: {tx0, ty0, tz0},
           l0_max_exclusive: {tx1, ty1, tz1},
