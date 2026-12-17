@@ -399,3 +399,9 @@ python Docs/R5/tools/run_tests.py filter=Voxim.Magic.+Voxim.Mechanism.+Voxim.Pre
 ```
 
 回归使用真实 UMG 工坊和暂存入口，派发编号与回执由离线夹具提供，未发起在线云端保存或验证真实网络延迟。
+
+### 玩家制作链路合入复验（2026-12-16）
+
+以服务端 `35bd7b55` 为基线，保留 Hello 69 服务目录和委托板控制帧 56..61。指示灯的安装、按面或按格卸载和移动共用 `prefab-ops-v1.schema.json`。Draft 2020-12 元模式校验及八个正反例通过。按复审记录中的 unittest 命令运行 `Bridge.test_prefab` 和 `Bridge.test_prefab_batch_preflight`，两项均通过，覆盖 HTTP 请求和发包前校验。
+
+在 WSL 的 `apps/voxel_region` 运行 `mix test --no-start test/momentum_slice3b_test.exs`，原接触与速率耦合样本缺失 `glow_color`，在结构编码处失败。为未调色、未贴面的样本补齐 `glow_color: 0` 和 `mount_face: 0` 后 11 项通过。运行时和冻结样本未改动。

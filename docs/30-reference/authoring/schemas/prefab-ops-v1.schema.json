@@ -332,12 +332,16 @@
           "properties": {
             "op": {"const":"mechanism_mount"},
             "target": {"$ref":"#/$defs/target"},
-            "intent": {"enum":["suspend","levitate","damp","glow","clear","clear_glow","clear_thermal"]},
+            "intent": {"enum":["suspend","levitate","damp","glow","clear","clear_glow","clear_thermal","clear_indicator"]},
             "face": {"type":"integer","minimum":0,"maximum":6}
           },
           "required": ["op","target","intent"],
-          "if": {"properties":{"intent":{"not":{"const":"glow"}}}},
-          "then": {"properties":{"face":{"const":0}}}
+          "if": {"properties":{"intent":{"const":"clear_indicator"}}},
+          "then": {"properties":{"face":{"minimum":1,"description":"省略时卸下该格全部指示灯，指定 1–6 时仅卸对应面。"}}},
+          "else": {
+            "if": {"properties":{"intent":{"not":{"const":"glow"}}}},
+            "then": {"properties":{"face":{"const":0}}}
+          }
         },
         {
           "type": "object",
@@ -355,16 +359,26 @@
         {
           "type": "object",
           "properties": {
-            "op": {"const":"mechanism_install_spell"},
+            "op": {"const":"mechanism_install_spell","description":"固定指示灯要求同一目录、全固定部件和 1–4 个不同的外露面。GET /prefab/state 返回 mechanism.is_indicator_assembly 和 mechanism.mounts[].kind（indicator）。"},
             "target": {"$ref":"#/$defs/target"},
             "face": {"type":"integer","minimum":1,"maximum":6},
-            "kind": {"enum":["thermal","glow"]},
+            "kind": {"enum":["thermal","glow","indicator"]},
             "bytes_hex": {"type":"string","minLength":1,"pattern":"^([0-9a-fA-F]{2})+$"},
             "catalog_digest": {"type":"string","pattern":"^[a-fA-F0-9]{64}$"}
           },
           "required": ["op","target","face","kind","bytes_hex"],
-          "if": {"properties":{"kind":{"const":"thermal"}}},
+          "if": {"properties":{"kind":{"enum":["thermal","indicator"]}}},
           "then": {"required":["catalog_digest"]}
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {"const":"mechanism_move_spell"},
+            "target": {"$ref":"#/$defs/target"},
+            "face": {"type":"integer","minimum":1,"maximum":6},
+            "mount_id": {"type":"string","minLength":1}
+          },
+          "required": ["op","target","face","mount_id"]
         },
         {
           "type": "object",

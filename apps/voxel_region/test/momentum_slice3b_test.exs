@@ -97,6 +97,8 @@ defmodule VoxelRegion.MomentumSlice3bTest do
       size1_m: 0.9,
       temperature_k: 0.0,
       glow_w: 60.0,
+      glow_color: 0,
+      mount_face: 0,
       origin: {0.0, 1.0, 0.0},
       velocity: {0.0, 0.0, 0.0},
       t0_us: 1000,
