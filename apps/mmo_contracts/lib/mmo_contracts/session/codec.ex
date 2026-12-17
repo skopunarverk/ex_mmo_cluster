@@ -34,7 +34,8 @@ defmodule MmoContracts.Session.Codec do
   # Hello 68：统一服务入口（物理设施与功能 NPC 双载体）与冒险者公会委托板——控制流追加
   #           ServiceDirectoryQuery/ServiceDirectory（51..52）、OrderBoardQuery/View/Action/Result（53..56），
   #           既有帧 1..50 字节布局不变。
-  @protocol_version 68
+  # Hello 69：结构快照追加 RGB444 与贴面编号，状态增量追加 RGB444；控制流布局不变。
+  @protocol_version 69
   @max_weather_frame_span_us 86_400_000_000
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()

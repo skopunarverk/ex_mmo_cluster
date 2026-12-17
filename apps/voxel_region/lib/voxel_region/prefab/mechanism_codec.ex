@@ -1,5 +1,5 @@
 defmodule VoxelRegion.Prefab.MechanismCodec do
-  @moduledoc "VXPD v5–v8 的有界尾段。格引用为已排序微格、宏格拼接表的零基序号。"
+  @moduledoc "VXPD v5–v9 的有界尾段。格引用为已排序微格、宏格拼接表的零基序号。"
   alias VoxelRegion.{Assembly, Magic.CouplingProgram, Prefab}
   @max_ir VoxelRegion.Magic.Program.hard_limits().program_max_bytes
 
@@ -9,6 +9,7 @@ defmodule VoxelRegion.Prefab.MechanismCodec do
 
   defp version(mounts) do
     cond do
+      Enum.any?(mounts, &match?({:indicator, _, _}, &1.program)) -> 9
       Enum.any?(mounts, &match?({:thermal, _}, &1.program)) -> 8
       Enum.any?(mounts, &(not is_nil(&1[:source]))) -> 7
       Enum.any?(mounts, &(Map.get(&1, :face, 0) !== 0)) -> 6
@@ -23,10 +24,10 @@ defmodule VoxelRegion.Prefab.MechanismCodec do
   defp encode_source(7, nil), do: <<0::16>>
 
   defp encode_source(version, %{digest: digest, bytes: ir})
-       when version in 7..8 and byte_size(digest) == 32 and byte_size(ir) in 1..@max_ir,
+       when version in 7..9 and byte_size(digest) == 32 and byte_size(ir) in 1..@max_ir,
        do: <<byte_size(ir)::little-16, digest::binary, ir::binary>>
 
-  defp encode_source(version, _) when version in 7..8,
+  defp encode_source(version, _) when version in 7..9,
     do: raise(ArgumentError, "术式字节或目录摘要无法编码")
 
   defp encode_source(_, _), do: <<>>
@@ -40,6 +41,13 @@ defmodule VoxelRegion.Prefab.MechanismCodec do
     ids = Map.new(Enum.with_index(parts), fn {p, i} -> {p.id, i} end)
 
     version = version(mounts)
+
+    if version == 9 and
+         (Enum.any?(parts, &(&1.role != :fixed)) or
+            Enum.any?(mounts, &(not match?({:indicator, _, _}, &1.program)))) do
+      raise ArgumentError, "固定指示面灯不得与动件或其他挂点混装"
+    end
+
     face_bits = face_bits(version)
 
     tail = [
@@ -63,6 +71,9 @@ defmodule VoxelRegion.Prefab.MechanismCodec do
 
             {:glow, w, j} ->
               {1, j, 0, 0, 0, w}
+
+            {:indicator, w, j} ->
+              {3, j, 0, 0, 0, w}
 
             {:thermal, j} ->
               {2, j, 0, 0, 0, 0}
@@ -92,7 +103,7 @@ defmodule VoxelRegion.Prefab.MechanismCodec do
   end
 
   @doc "严格检查完整覆盖、顺序、实体挂点、IR 及编译预算。"
-  def decode(version, <<n, tail::binary>>, cells, macros) when version in 5..8 and n in 1..8 do
+  def decode(version, <<n, tail::binary>>, cells, macros) when version in 5..9 and n in 1..8 do
     face_bits = face_bits(version)
     table = keys(cells, macros)
 
@@ -110,9 +121,10 @@ defmodule VoxelRegion.Prefab.MechanismCodec do
     true = Enum.uniq_by(parts, & &1.id) == parts
     true = Enum.sort(Enum.flat_map(parts, & &1.cells)) == Enum.sort(table)
 
-    # v8 只安装一个热术，全部部件固定。既有机构仍至少有一个动件。
-    if version == 8 do
-      true = count == 1 and Enum.all?(parts, &(&1.role == :fixed))
+    # 热板和指示灯全部固定，其他机构至少含一个动件。
+    if version >= 8 do
+      true =
+        count in 1..if(version == 8, do: 1, else: 4) and Enum.all?(parts, &(&1.role == :fixed))
     else
       true = count <= 6 and Enum.any?(parts, &(&1.role == :dynamic))
     end
@@ -130,8 +142,10 @@ defmodule VoxelRegion.Prefab.MechanismCodec do
         key = {if(scale == 0, do: :macro, else: :micro), {x, y, z}}
         true = key in p.cells
 
-        if version == 8 do
-          true = kind == 2 and auto == 0 and face in 1..6 and exposed?(table, key, face)
+        if version >= 8 do
+          true =
+            kind == if(version == 8, do: 2, else: 3) and auto == 0 and face in 1..6 and
+              exposed?(table, key, face)
         else
           true =
             face == 0 or
@@ -154,8 +168,12 @@ defmodule VoxelRegion.Prefab.MechanismCodec do
               if is_nil(source), do: {:ok, _} = CouplingProgram.glow(catalog, w, j, {1, i})
               {:glow, w, j}
 
-            2 when version == 8 and not is_nil(source) and q == 0 and b == 0 and r == 0 and w == 0 ->
+            2
+            when version == 8 and not is_nil(source) and q == 0 and b == 0 and r == 0 and w == 0 ->
               {:thermal, j}
+
+            3 when version == 9 and not is_nil(source) and q == 0 and b == 0 and r == 0 ->
+              {:indicator, w, j}
 
             _ ->
               throw(:invalid_mount)
@@ -168,7 +186,8 @@ defmodule VoxelRegion.Prefab.MechanismCodec do
 
     true =
       version(mounts) == version and Enum.uniq_by(mounts, & &1.id) == mounts and
-        Enum.uniq_by(mounts, &{&1.cell, elem(&1.program, 0)}) == mounts and
+        Enum.uniq_by(mounts, &{&1.cell, if(version == 9, do: &1.face, else: elem(&1.program, 0))}) ==
+          mounts and
         (version != 7 or unambiguous_lights?(mounts))
 
     {:ok, %{parts: parts, mounts: mounts}}
@@ -190,7 +209,7 @@ defmodule VoxelRegion.Prefab.MechanismCodec do
          w,
          j
        )
-       when len in 1..@max_ir and face != 0 and kind in [1, 2] do
+       when len in 1..@max_ir and face != 0 and kind in [1, 2, 3] do
     {:ok, magic} =
       case magic do
         nil -> CouplingProgram.authored_catalog(digest)
@@ -202,6 +221,7 @@ defmodule VoxelRegion.Prefab.MechanismCodec do
       case kind do
         1 -> CouplingProgram.authored_glow(magic, ir, w, j)
         2 -> CouplingProgram.authored_thermal(magic, ir, j)
+        3 -> CouplingProgram.authored_indicator(magic, ir, w, j)
       end
 
     {source, rest, magic}

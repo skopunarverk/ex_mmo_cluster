@@ -139,7 +139,7 @@ defmodule VoxelRegion.World.Structures do
   require Logger
   alias MmoContracts.Voxel.{Codec, SolidCollider}
   alias VoxelRegion.{Access, Damage, Phase}
-  alias VoxelRegion.Magic.{Catalog, Momentum, Semblance, Structure}
+  alias VoxelRegion.Magic.{Catalog, CouplingProgram, Momentum, Semblance, Structure}
   alias VoxelRegion.Magic.Program.Group
   alias VoxelRegion.World.{Bursts, MagicAdmission, Supply, Thermal, Tools, Volley}
   import VoxelRegion.World.Canonical
@@ -494,18 +494,30 @@ defmodule VoxelRegion.World.Structures do
       contact: nil
     }
 
-  # 弹道命中的接触格：只认未细分的宏格（落点、释放与热接触都按宏格；细分构件按 g=1 节点身份）。
+  # 细分构件按 g=1 读取接触微格温度，g=2 是构件共享 HP 身份。
+  defp heat_target(%{granularity: 2} = target), do: %{target | granularity: 1}
+  defp heat_target(target), do: target
+
   defp contact(target) do
-    node = if target.granularity == 2, do: %{target | granularity: 1}, else: target
+    node = heat_target(target)
     %{target: target, key: VoxelRegion.ThermalGeometry.key(node), cell: Damage.macro(target)}
   end
 
-  @doc "固定面术式直接落地，球心沿世界法线偏移半径。接触身份随结构存档。"
-  def mounted_launch(group, target, point, normal) do
-    {radius, _, _} = half(shape_params(group))
-    p = VoxelRegion.MechanismVector.add(point, VoxelRegion.MechanismVector.scale(normal, radius))
+  @doc "热板球心沿法线外移半径，指示灯定位在面心。挂点始终以实占用宿主为接触格。"
+  def mounted_launch(mount, target, point, normal, side) do
+    {p, fields} =
+      case mount.program do
+        {:thermal, _} ->
+          {radius, _, _} = half(shape_params(mount.source.group))
+          {VoxelRegion.MechanismVector.add(point, VoxelRegion.MechanismVector.scale(normal, radius)), %{}}
+
+        {:indicator, _, _} ->
+          axis = Enum.find_index(Tuple.to_list(normal), &(&1 != 0))
+          face = 2 * axis + if(elem(normal, axis) < 0, do: 1, else: 2)
+          {point, %{mount_face: face, mount_size_m: side, anchor_type: 1}}
+      end
     launch = launch({:free, p}, p, {0.0, 0.0, 0.0}, false)
-    %{launch | contact: Map.put(contact(target), :mounted, true)}
+    Map.put(%{launch | contact: Map.put(contact(target), :mounted, true)}, :mount, fields)
   end
 
   @doc "仅检查本次换格覆盖的挂点。宿主消失就随同一笔事务散解，余能进环境，停止复制。"
@@ -609,6 +621,7 @@ defmodule VoxelRegion.World.Structures do
       contact: if(flying, do: nil, else: launch.contact),
       flight: if(flying, do: %{age_s: 0.0, source: nil})
     }
+    |> Map.merge(Map.get(launch, :mount, %{}))
     |> bind_body_life(anchor_type, actor)
   end
 
@@ -861,7 +874,9 @@ defmodule VoxelRegion.World.Structures do
       status: Enum.filter(Codec.structure_status_bits(), &(&1 in wire.status)),
       failed_segments: wire.failed_segments,
       temperature_k: wire.temperature_k,
-      glow_w: wire.glow_w
+      glow_w: wire.glow_w,
+      glow_color: wire.glow_color,
+      mount_face: Map.get(body, :mount_face, 0)
     }
   end
 
@@ -1067,7 +1082,7 @@ defmodule VoxelRegion.World.Structures do
   defp bins(wire) do
     {div(wire.load * 32, 255), div(wire.coherence * 32, 255), floor(wire.temperature_k / 25),
      if(wire.glow_w == 0, do: :dark, else: floor(:math.log(wire.glow_w) / :math.log(1.1))),
-     Enum.sort(wire.status), wire.failed_segments}
+     wire.glow_color, Enum.sort(wire.status), wire.failed_segments}
   end
 
   # ---------------------------------------------------------------------------
@@ -1249,15 +1264,16 @@ defmodule VoxelRegion.World.Structures do
          {:ok, %Structure{id: ^id} = s} <- Structure.from_record(s, magic),
          true <- s.last_tick == commit_tick or delivery != nil or {:error, :tick_or_id},
          true <- body?(body) or {:error, :body},
+         true <- valid_indicator_body?(body, s) or {:error, :indicator},
          true <- Supply.valid?(%{record | structure: s}, magic) or {:error, :feeds},
          true <- body_rate?(body, s.rate_mods) or {:error, :body_rate},
-         true <- wire?(wire) or {:error, :wire},
+         true <- wire?(wire) and Map.get(wire, :glow_color, 0) === s.glow_color or {:error, :wire},
          true <- :folded in wire.status == Structure.folded?(s) or {:error, :fold_status},
          true <- delivery == nil or delivery?(delivery) or {:error, :delivery},
          true <- deferred?(Map.get(record, :deferred, []), s, commit_tick) or {:error, :deferred},
          true <- Map.get(record, :calm, 0) in 0..MagicAdmission.sleep_after() or {:error, :calm},
          true <- Map.get(record, :conducted, true) == true or {:error, :conducted} do
-      {:ok, Map.put(record, :structure, s)}
+      {:ok, %{record | structure: s, wire: Map.put(wire, :glow_color, s.glow_color)}}
     else
       {:ok, %Structure{}} -> {:error, :tick_or_id}
       {:error, _} = error -> error
@@ -1266,16 +1282,32 @@ defmodule VoxelRegion.World.Structures do
 
   defp from_record(_id, _record, _magic, _tick), do: {:error, :record}
 
+  # 面号由物理体持有，纯结构记录单独恢复时无法判定是否受贴面灯约束。
+  defp valid_indicator_body?(%{mount_face: face} = body, s) when face in 1..6 do
+    body.coupling == [:glow] and body.massless == true and body.mass_g == nil and
+      body.shape in [0, 2] and body.flight == nil and body.velocity == {0, 0, 0} and
+      CouplingProgram.valid_indicator?(s)
+  end
+
+  defp valid_indicator_body?(_, _), do: true
+
   @body_keys ~w(caster controller combat_scope shape half size1_m size2_mm size3_mm mass_g massless ends_on_contact coupling anchor_type
                origin velocity t0_us flight_s rest contact flight)a
 
   defp body?(%{shape: shape, half: {a, b, c}, flight_s: flight, caster: caster, anchor_type: anchor} = body) do
-    keys = @body_keys
+    keys =
+      case body do
+        %{mount_face: 0} -> [:mount_face | @body_keys]
+        %{mount_face: _} -> [:mount_face, :mount_size_m | @body_keys]
+        _ -> @body_keys
+      end
+
     keys = if anchor == @body_anchor, do: [:target_life_generation | keys], else: keys
     keys = if Map.has_key?(body, :proto_id), do: [:proto_id | keys], else: keys
     keys = if Map.has_key?(body, :launch_origin), do: [:launch_origin | keys], else: keys
 
     Enum.sort(Map.keys(body)) == Enum.sort(keys) and shape in 0..2 and
+      valid_mount?(body) and
       Enum.all?([a, b, c], &(is_number(&1) and &1 > 0)) and
       is_number(flight) and flight >= 0 and is_integer(caster) and
       body.controller in [:world | MagicAdmission.controllers()] and
@@ -1288,6 +1320,16 @@ defmodule VoxelRegion.World.Structures do
   end
 
   defp body?(_), do: false
+
+  # v8 固定热板有宿主接触但没有面灯字段。v9 的非零面号和宿主接触必须同时存在。
+  defp valid_mount?(%{contact: %{mounted: true}, mount_face: face, mount_size_m: side, anchor_type: 1}),
+    do: face in 1..6 and side in [0.125, 1.0]
+
+  defp valid_mount?(%{contact: %{mounted: true}, coupling: [:thermal]} = body),
+    do: not Map.has_key?(body, :mount_face)
+
+  defp valid_mount?(%{contact: %{mounted: true}}), do: false
+  defp valid_mount?(body), do: Map.get(body, :mount_face, 0) === 0
 
   defp body_rate?(
          %{anchor_type: @body_anchor, target_life_generation: life, flight: nil, contact: nil},
@@ -1354,7 +1396,7 @@ defmodule VoxelRegion.World.Structures do
          %{load: l, coherence: c, status: status, failed_segments: f, temperature_k: t, glow_w: g} =
            w
        )
-       when map_size(w) == 6,
+       when map_size(w) == 6 or (map_size(w) == 7 and is_map_key(w, :glow_color)),
        do:
          l in 0..255 and c in 0..255 and is_list(status) and f in 0..255 and is_number(t) and
            is_number(g)
@@ -1537,7 +1579,7 @@ defmodule VoxelRegion.World.Structures do
   # 休眠判定用的接触节点温度：物理体候选宏格里与其包围盒接触、且是未细分热节点的实占用格（与热内核接触边同一候选集；
   # 细分格不计，近似）。温度取属性记录（提交末已写回原生热域）。
   defp contact_temperatures(state, %{contact: %{mounted: true, target: target}}) do
-    node = if target.granularity == 2, do: %{target | granularity: 1}, else: target
+    node = heat_target(target)
     [temperature(state, node)]
   end
 
@@ -1760,10 +1802,10 @@ defmodule VoxelRegion.World.Structures do
 
   defp emit_step_log({:optics, s}), do: log_optics(s)
 
-  defp emit_step_log({:state, id, tick, metrics, status, temperature}) do
+  defp emit_step_log({:state, id, tick, metrics, wire, temperature}) do
     Logger.info(
       "voxel_structure_state sid=#{inspect(id)} tick=#{tick} load=#{metrics.load} x_star=#{metrics.steady_load} " <>
-        "env=#{metrics.env} coherence=#{metrics.coherence} status=#{inspect(status)} temperature_k=#{temperature}"
+        "env=#{metrics.env} coherence=#{metrics.coherence} status=#{inspect(wire.status)} temperature_k=#{temperature} glow_color=#{wire.glow_color} glow_w=#{wire.glow_w}"
     )
   end
 
@@ -1976,7 +2018,8 @@ defmodule VoxelRegion.World.Structures do
         net_heat_j: heat_j,
         feed_w: offered / Structure.tick_ms(),
         feed_mj: offered,
-        temperature_k: site.temperature_k,
+        temperature_k: site.measured_k,
+        local_temperature_k: site.temperature_k,
         cell_heat_capacity_j_per_k: site.cell_c,
         embedded: site.embedded,
         neighbors: neighbors_of(neighbors, id, position, catalog),
@@ -2067,7 +2110,7 @@ defmodule VoxelRegion.World.Structures do
           # 可观测面（AGENTS §3）：随状态增量（分箱改变时，每结构每拍至多一行）记下装载、稳态线与 env，越线可直接对照 x*。
           logs =
             if changed do
-              [{:state, id, tick, out.metrics, wire.status, site.temperature_k} | acc.logs]
+              [{:state, id, tick, out.metrics, wire, site.measured_k} | acc.logs]
             else
               acc.logs
             end
@@ -2178,10 +2221,8 @@ defmodule VoxelRegion.World.Structures do
     s = rebind_hinge(s, point, now_us)
     {s, kinetic} = Structure.settle_kinetic(s)
 
-    {s, triggered} =
-      Structure.evaluate_rules(s, %{contact: true, contact_hit: true, now_us: now_us}, s.last_tick + 1, catalog)
-
     {site, state} = site_at(state, body)
+    {s, triggered} = evaluate_hit(s, site, true, now_us, catalog)
     {state, extra} = finish_contact(state, id, %{entry | body: body}, s, [kinetic], triggered, site, :terrain, now_us)
     extra = merge_bursts(extra, impact_burst)
 
@@ -2907,6 +2948,7 @@ defmodule VoxelRegion.World.Structures do
           status: [:flying],
           failed_segments: 0,
           temperature_k: 950.0,
+          glow_color: 0,
           glow_w: 0.0
         }
 
@@ -3008,10 +3050,8 @@ defmodule VoxelRegion.World.Structures do
     s = rebind_hinge(s, point, now_us)
     {s, kinetic} = Structure.settle_kinetic(s)
 
-    {s, triggered} =
-      Structure.evaluate_rules(s, %{contact: true, contact_hit: true, now_us: now_us}, s.last_tick + 1, catalog)
-
     {site, state} = site_at(state, body)
+    {s, triggered} = evaluate_hit(s, site, true, now_us, catalog)
     {state, proj_extra} =
       finish_contact(state, id, %{entry | body: body}, s, [kinetic], triggered, site, :structure, now_us)
 
@@ -3063,13 +3103,7 @@ defmodule VoxelRegion.World.Structures do
       extra = with_bursts(%{structures: %{target_id => record(shield_entry.body, wire, Codec.structure_end_live(ending))}}, bursts)
       {state, extra, true, shield_s.failed_segments}
     else
-      {shield_s, triggered} =
-        Structure.evaluate_rules(
-          shield_s,
-          %{contact: false, contact_hit: true, now_us: now_us},
-          shield_s.last_tick + 1,
-          catalog
-        )
+      {shield_s, triggered} = evaluate_hit(shield_s, shield_site, false, now_us, catalog)
 
       {final_s, resp_outs, ending} =
         apply_contact_triggers(state, shield_entry.body.caster, shield_s, triggered, now_us)
@@ -3477,12 +3511,11 @@ defmodule VoxelRegion.World.Structures do
 
     {state, s} = settle_gravity(state, entry.structure, body, traj_pos)
 
-    {s, triggered} =
-      Structure.evaluate_rules(s, %{contact: true, contact_hit: true, now_us: pose_now_us}, tick, catalog)
+    {site, state} = site_at(state, body)
+    {s, triggered} = evaluate_hit(s, site, true, pose_now_us, catalog)
 
     case release_plan(triggered) do
       {pre_resps, trigger, release} ->
-        {site, state} = site_at(state, body)
         {s, pre_outs} = run_pre_release_responses(s, pre_resps, catalog, pose_now_us)
         {state, pre_dep} = execute(state, site, Enum.flat_map(pre_outs, & &1.requests))
         state = account(state, Enum.map(pre_outs, & &1.ledger), pre_dep)
@@ -3541,9 +3574,20 @@ defmodule VoxelRegion.World.Structures do
         # 丢失、无〈散〉或先遇 resp.split：按实际停住点重绑铰链并走 finish_contact 统一收尾。
         s = rebind_hinge(s, point, pose_now_us)
         {s, kinetic} = Structure.settle_kinetic(s)
-        {site, state} = site_at(state, body)
         finish_contact(state, id, entry, s, [kinetic], triggered, site, :body, pose_now_us)
     end
+  end
+
+  # 命中事件沿用同一现场读数和热拍的量化。护盾受击只产生 hit，不伪造首次导热接触。
+  defp evaluate_hit(s, site, contact, now_us, catalog) do
+    obs = %{
+      contact: contact,
+      contact_hit: true,
+      now_us: now_us,
+      env_temperature_dk: Structure.temperature_dk(site.measured_k)
+    }
+
+    Structure.evaluate_rules(s, obs, s.last_tick + 1, catalog)
   end
 
   # 地形落地、结构碰撞与人物命中（丢失）的共同收尾：按优先级依次执行非终止响应（如 resp.adjust），
@@ -4006,7 +4050,7 @@ defmodule VoxelRegion.World.Structures do
   # 同拍沉积只改变有限热源，不改占用、保护区和格温。细分格和有限液面要求
   # 精确到微格；有接触时还要区分原目标及施法者，不能复用另一人的写权限。
   defp step_site(state, body, position, readings) do
-    at = micro(position)
+    at = sample_micro(body, position)
     contact = if body.flight == nil && body.contact, do: {body.contact, body.caster}
     key = {at, contact}
 
@@ -4022,18 +4066,40 @@ defmodule VoxelRegion.World.Structures do
 
   defp site_at(state, %{body: body} = entry, now_us) do
     position = position(entry, now_us)
-    {reading, state} = site_reading(state, body, position, micro(position))
+    {reading, state} = site_reading(state, body, position, sample_micro(body, position))
     {site_geometry(reading, body, position), state}
   end
 
   defp site_at(state, body) do
     position = position(body)
-    {reading, state} = site_reading(state, body, position, micro(position))
+    {reading, state} = site_reading(state, body, position, sample_micro(body, position))
     {site_geometry(reading, body, position), state}
   end
 
   defp site_geometry(reading, %{half: {x, y, z}, caster: caster}, position) do
     Map.merge(reading, %{position: position, max_half: max(max(x, y), z), caster: caster})
+  end
+
+  # 在查询缓存前选定外侧微格。负向面心取整会落回宿主格，须沿法线走一格。
+  defp sample_micro(%{mount_face: face}, position) when face in [1, 3, 5] do
+    at = micro(position)
+    axis = div(face - 1, 2)
+    put_elem(at, axis, elem(at, axis) - 1)
+  end
+
+  defp sample_micro(_, position), do: micro(position)
+
+  defp site_reading(state, %{mount_face: face, contact: %{target: host}}, _position, at)
+       when face in 1..6 do
+    # 传感器测宿主，结构环境扰动取外侧真实温度。
+    measured = temperature(state, heat_target(host))
+    {own, state} = target_at(at, state)
+    local =
+      if own != nil and heat_node?(state, own),
+        do: temperature(state, heat_target(own)),
+        else: ambient_at(state, elem(VoxelRegion.Prefab.macro_slot(at), 0))
+
+    {%{deposit: nil, protected: false, measured_k: measured, temperature_k: local, cell_c: 0.0, embedded: own != nil}, state}
   end
 
   defp site_reading(state, body, position, at) do
@@ -4045,7 +4111,7 @@ defmodule VoxelRegion.World.Structures do
     temperature =
       cond do
         deposit -> temperature(state, deposit)
-        own != nil and heat_node?(state, own) -> temperature(state, own)
+        own != nil and heat_node?(state, own) -> temperature(state, heat_target(own))
         true -> ambient_at(state, Semblance.macro(position))
       end
 
@@ -4055,6 +4121,7 @@ defmodule VoxelRegion.World.Structures do
        deposit: deposit,
        protected: protected,
        temperature_k: temperature * 1.0,
+       measured_k: temperature * 1.0,
        cell_c: cell_c * 1.0,
        embedded: own != nil
      }, state}
@@ -4530,8 +4597,19 @@ defmodule VoxelRegion.World.Structures do
       {:split_spawn, %{count: n, spread_deg: spread_deg, fragments: frags}} ->
         parent_body = parent_entry.body
         caster = parent_body.caster
-        own_count = Enum.count(all(state), fn {_, e} -> e.body.caster == caster end)
-        slots = max(0, state.magic.quotas.structures_per_caster - own_count)
+        # 父体已从活跃表摘除。计配额时一并求同事务最大序号，保留父体终止记录与全部兄弟键。
+        {seq, parent_n} = parent_entry.structure.id
+
+        {own_count, last_n} =
+          Enum.reduce(all(state), {0, parent_n}, fn {{birth, index}, e}, {count, last} ->
+            {if(e.body.caster == caster, do: count + 1, else: count),
+             if(birth == seq, do: max(last, index), else: last)}
+          end)
+
+        # 序号在线上是 u32；超过可用编号的份额与超配额碎片一样直接散解闭账。
+        slots =
+          max(0, min(state.magic.quotas.structures_per_caster - own_count, 0xFFFFFFFF - last_n))
+
         {admitted, overflow} = Enum.split(frags, slots)
         scale = :math.pow(n, -1.0 / 3.0)
         {hx, hy, hz} = parent_body.half
@@ -4551,10 +4629,14 @@ defmodule VoxelRegion.World.Structures do
               {{0.0, 0.0, 0.0}, nil, false}
           end
 
+        # 碎片是独立的自由体。即使历史父体有挂点，也不得继承面号、边长或宿主。
+        free_body = parent_body |> Map.delete(:mount_size_m) |> Map.put(:mount_face, 0)
+
         {state, records} =
           admitted
           |> Enum.with_index()
           |> Enum.reduce({state, %{}}, fn {frag, idx}, {acc_state, acc_rec} ->
+            frag = %{frag | id: {seq, last_n + idx + 1}}
             angle = 2.0 * :math.pi() * idx / max(1, length(admitted))
             pos = {cx + spread_r * :math.cos(angle), cy, cz + spread_r * :math.sin(angle)}
 
@@ -4562,7 +4644,7 @@ defmodule VoxelRegion.World.Structures do
               Enum.filter(parent_body.coupling, &(&1 in [:thermal, :glow]))
 
             child_body = %{
-              parent_body
+              free_body
               | half: child_half,
                 size1_m: max(0.02, parent_body.size1_m * scale),
                 size2_mm:

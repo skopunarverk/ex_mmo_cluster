@@ -574,7 +574,7 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     {dx, dy, dz} = aim(c.a, @leaf_micro)
     assert record.rest == {ex + dx * 0.5, ey + dy * 0.5, ez + dz * 0.5}
     # 记录满足 Hello 46 编码约束（编码端违约即抛错）。
-    assert byte_size(Codec.encode_structures(%{id => record})) == 160
+    assert byte_size(Codec.encode_structures(%{id => record})) == 163
 
     s = observe(c.w)
     assert s.structures == %{id => record}

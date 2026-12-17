@@ -771,7 +771,7 @@ defmodule VoxelRegion.World.Prefabs do
 
   def prefab_reply(before, state, principal, cells, settlement \\ %{}) do
     started = System.monotonic_time(:microsecond)
-    {heat_mount, settlement} = Map.pop(settlement, :heat_mount)
+    {fixed_mounts, settlement} = Map.pop(settlement, :fixed_mounts)
 
     # 按区域索引只比较改动区域（每笔 O(涉及区域)），结果按槽排序；不全表做差、不取 map 遍历次序。
     removed = dropped_attachments(before, state)
@@ -904,7 +904,7 @@ defmodule VoxelRegion.World.Prefabs do
         |> Production.ownership_metadata(before, state, cells)
         |> VoxelRegion.World.Interactions.settle(state)
 
-      with {:ok, state, txn} <- Mechanisms.install_heat(state, txn, heat_mount),
+      with {:ok, state, txn} <- Mechanisms.install_mounts(state, txn, fixed_mounts),
            {:ok, chunks} <-
              Observation.canonical_changes(before, state, Enum.map(material_changes, &{0, &1})),
            collision_done = System.monotonic_time(:microsecond),
@@ -921,7 +921,7 @@ defmodule VoxelRegion.World.Prefabs do
             "fanout_us=#{System.monotonic_time(:microsecond) - log_done}"
         )
 
-        Mechanisms.heat_committed(before, state, heat_mount)
+        Mechanisms.mounts_committed(before, state, fixed_mounts)
         state = Mechanisms.committed(before, state)
         {:reply, {:ok, state.seq}, Liquids.schedule_liquid(state)}
       else

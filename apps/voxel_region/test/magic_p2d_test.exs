@@ -96,7 +96,7 @@ defmodule VoxelRegion.MagicP2DTest do
 
     new_ports =
       Enum.filter(raw["symbols"], &(&1["index"] in [17, 32])) ++
-        Enum.take(raw["signals"], -2) ++ Enum.take(raw["knobs"], -2)
+        Enum.take(raw["signals"], -3) ++ Enum.take(raw["knobs"], -3)
 
     for item <- new_ports do
       pose = item["pose"]

@@ -37,8 +37,43 @@ defmodule MmoContracts.MagicWireTest do
     do:
       Enum.find(@ir["samples"], &(&1["id"] == id))["program_hex"] |> Base.decode16!(case: :lower)
 
-  test "Hello 66 接纳当前握手，拒绝 Hello 65 与更早版本" do
-    assert Session.Codec.protocol_version() == 68
+  test "Hello 69 贴面灯独立黄金及越界拒绝" do
+    [{id, lamp}] =
+      Map.to_list(delta(sample("structure_record_v2_lamp_born"), &structure_fields/1))
+
+    record = Map.merge(lamp, %{anchor_type: 1, glow_color: 0x2E4, mount_face: 6})
+
+    full =
+      Base.decode16!(
+        "0000000000000065000000000100000000000003E900023FC3333333333333000000000000000040590000000000003FE000000000000040040000000000003FF000000000000000000000000000000000000000000000000000000000000000060A24181E400000000000000000003FE000000000000040040000000000003FF0000000000000000000000000000238FF00000100000000000000000000000002E406"
+      )
+
+    state = Codec.structure_state(record)
+    short = Base.decode16!("00000000000000650000000038FF00000000006402E4")
+    assert Codec.encode_structures(%{id => record}) == full
+    assert Codec.decode_structures(full) == {:ok, %{id => record}}
+    assert Codec.encode_structure_states(%{id => state}) == short
+    assert Codec.decode_structure_states(short) == {:ok, %{id => state}}
+    <<head::binary-size(147), _::binary>> = full
+
+    for {a, c, f} <- [{0, 1, 1}, {2, 1, 1}, {1, 4096, 1}, {1, 0, 7}] do
+      bad = %{record | anchor_type: a, glow_color: c, mount_face: f}
+      assert_raise ArgumentError, fn -> Codec.encode_structures(%{id => bad}) end
+
+      assert Codec.decode_structures(head <> <<a, 0::96, c::16, f>>) ==
+               {:error, :invalid_structure}
+    end
+
+    assert_raise ArgumentError, fn ->
+      Codec.encode_structure_states(%{id => Map.put(state, :glow_color, 4096)})
+    end
+
+    assert Codec.decode_structure_states(binary_part(short, 0, 20) <> <<4096::16>>) ==
+             {:error, :invalid_structure_state}
+  end
+
+  test "Hello 69 接纳当前握手，拒绝 Hello 68 与更早版本" do
+    assert Session.Codec.protocol_version() == 69
 
     # 魔法 v2 冻结样本在 Hello 46 冻结，Hello 47 扩展 0x7E 灵炁后缀，Hello 48 追加经济帧 18..26、不改样本字节；
     # Hello 49 给 PropertyBatch 追加 bursts；Hello 50..53 演进动量与结构碰撞线契约；
@@ -47,14 +82,38 @@ defmodule MmoContracts.MagicWireTest do
     # Hello 60 开放身体锚，Hello 65 开放 coupling_mask 位 6（:conduct），PropertyBatch 布局保持不变。
     assert @wire["protocol_version"] == 46
     assert @wire["property_batch_protocol_version"] == 49
-    hello = %Session.Hello{protocol_version: 68, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+    hello = %Session.Hello{protocol_version: 69, kernel_id: <<1::256>>, profile_id: <<2::256>>}
     {:ok, packet} = Session.Codec.encode(hello)
-    <<prefix::binary-size(9), 68::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 69::16, tail::binary>> = IO.iodata_to_binary(packet)
 
-    assert {:ok, %Session.Hello{protocol_version: 68}} =
-             Session.Codec.decode(prefix <> <<68::16>> <> tail)
+    assert {:ok, %Session.Hello{protocol_version: 69}} =
+             Session.Codec.decode(prefix <> <<69::16>> <> tail)
 
-    for old <- [65, 64, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 35, 29] do
+    for old <- [
+          68,
+          67,
+          66,
+          65,
+          64,
+          58,
+          57,
+          56,
+          55,
+          54,
+          53,
+          52,
+          51,
+          50,
+          49,
+          48,
+          47,
+          46,
+          45,
+          44,
+          43,
+          35,
+          29
+        ] do
       assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<old::16>> <> tail)
     end
   end
@@ -105,6 +164,8 @@ defmodule MmoContracts.MagicWireTest do
   defp structure_fields(f) do
     f
     |> Map.new(fn {k, v} -> {String.to_existing_atom(k), v} end)
+    |> Map.put(:mount_face, 0)
+    |> Map.put(:glow_color, 0)
     |> Map.update!(:origin, &List.to_tuple/1)
     |> Map.update!(:velocity, &List.to_tuple/1)
     |> Map.update!(:rest, &List.to_tuple/1)
@@ -115,6 +176,7 @@ defmodule MmoContracts.MagicWireTest do
 
   defp state_fields(f) do
     f
+    |> Map.put("glow_color", 0)
     |> Map.new(fn {k, v} -> {String.to_existing_atom(k), v} end)
     |> Map.update!(:status, fn names -> Enum.map(names, &String.to_existing_atom/1) end)
   end
@@ -122,7 +184,7 @@ defmodule MmoContracts.MagicWireTest do
   defp delta(sample, convert),
     do: Map.new(sample["fields"], fn {key, f} -> {sid(key), convert.(f)} end)
 
-  test "结构记录 v2 golden：8 条（live 0–6）各 160 B，字段取自产品产出的 structure-v2-samples，编解码与 hex 逐字节一致" do
+  test "结构记录 v2 golden：8 条（live 0–6）各 163 B，字段取自产品产出的 structure-v2-samples，编解码与 hex 逐字节一致" do
     samples = structure_samples()
     assert length(samples) == 8
 
@@ -130,8 +192,8 @@ defmodule MmoContracts.MagicWireTest do
              Enum.map(samples, & &1["id"])
 
     for {s, source} <- Enum.zip(samples, @structures["records"]) do
-      record = bytes(s)
-      assert byte_size(record) == 160, s["id"]
+      record = bytes(s) <> <<0::24>>
+      assert byte_size(record) == 163, s["id"]
       # 字段值就是服务端产品函数的产出（独立生成器只负责排字节）。
       assert s["fields"] == %{Enum.join(source["sid"], ":") => source["fields"]}, s["id"]
 
@@ -150,7 +212,10 @@ defmodule MmoContracts.MagicWireTest do
     assert Codec.encode_structures(%{}) == <<>>
 
     # 前 6 位与 golden 同一张（Hello 65 追加位 6 :conduct，不改旧位）。
-    assert Enum.take(Enum.map(Codec.structure_couplings(), &Atom.to_string/1), length(@wire["structure_coupling_bits"])) ==
+    assert Enum.take(
+             Enum.map(Codec.structure_couplings(), &Atom.to_string/1),
+             length(@wire["structure_coupling_bits"])
+           ) ==
              @wire["structure_coupling_bits"]
 
     assert Codec.structure_couplings() == [
@@ -200,6 +265,7 @@ defmodule MmoContracts.MagicWireTest do
     body = prefix <> <<2>> <> tail
     old_rejection = Enum.find(@wire["negatives"], &(&1["id"] == "structure_anchor_type_2"))
     assert bytes(old_rejection) == body
+    body = body <> <<0::24>>
 
     [{id, fields}] =
       Map.to_list(delta(sample("structure_record_v2_lamp_born"), &structure_fields/1))
@@ -208,7 +274,9 @@ defmodule MmoContracts.MagicWireTest do
 
     assert Codec.decode_structures(body) == {:ok, attached}
     assert Codec.encode_structures(attached) == body
-    assert Codec.decode_structures(prefix <> <<3>> <> tail) == {:error, :invalid_structure}
+
+    assert Codec.decode_structures(prefix <> <<3>> <> tail <> <<0::24>>) ==
+             {:error, :invalid_structure}
 
     assert_raise ArgumentError, fn ->
       Codec.encode_structures(%{id => %{fields | anchor_type: 3}})
@@ -231,10 +299,10 @@ defmodule MmoContracts.MagicWireTest do
     end
   end
 
-  test "结构状态增量 golden：2 × 20 B；温度 0.1 K、发光 W 的量化与独立生成器一致，编解码逐字节一致" do
+  test "结构状态增量 golden：2 × 22 B；温度 0.1 K、发光 W 的量化与独立生成器一致，编解码逐字节一致" do
     s = sample("structure_states_v2")
-    states = bytes(s)
-    assert byte_size(states) == 40
+    states = extend_states(bytes(s))
+    assert byte_size(states) == 44
     delta = delta(s, &state_fields/1)
     assert Codec.encode_structure_states(delta) == states
     assert Codec.decode_structure_states(states) == {:ok, delta}
@@ -253,22 +321,46 @@ defmodule MmoContracts.MagicWireTest do
       status: [],
       failed_segments: 0,
       temperature_k: 9000.0,
+      glow_color: 0,
       glow_w: 1.0e6
     }
 
     assert %{temperature_dk: 65_535, glow_w: 65_535} = Codec.structure_state(hot)
   end
 
+  # 只给历史独立样本追加默认值并重排信封长度，保留原有反例的语义。
+  defp extend_records(bytes) when rem(byte_size(bytes), 160) == 0,
+    do: for(<<r::binary-size(160) <- bytes>>, into: <<>>, do: r <> <<0::24>>)
+
+  defp extend_records(truncated), do: truncated
+
+  defp extend_states(bytes),
+    do: for(<<s::binary-size(20) <- bytes>>, into: <<>>, do: s <> <<0::16>>)
+
+  defp extend_batch(
+         <<header::binary-size(5), _::32, meta::binary-size(111), n::32, records::binary-size(n),
+           0::32, m::32, states::binary-size(m), rest::binary>>
+       ) do
+    r = extend_records(records)
+    s = extend_states(states)
+
+    body =
+      <<meta::binary, byte_size(r)::32, r::binary, 0::32, byte_size(s)::32, s::binary,
+        rest::binary>>
+
+    <<header::binary, byte_size(body)::32, body::binary>>
+  end
+
   test "PropertyBatch golden：structures 与 structure_states 同批（增量批），帧逐字节一致；完整批只收 live 1" do
     s = sample("property_batch_structures_v2")
-    frame = bytes(s)
+    frame = extend_batch(bytes(s))
 
     structures =
       s["structure_samples"]
-      |> Enum.map(&bytes(sample("structure_record_v2_" <> &1)))
+      |> Enum.map(&(bytes(sample("structure_record_v2_" <> &1)) <> <<0::24>>))
       |> Enum.join()
 
-    states = bytes(sample(s["states_sample"]))
+    states = extend_states(bytes(sample(s["states_sample"])))
     [e, scene, epoch] = s["identity"]
 
     batch = %MmoContracts.Voxel.PropertyBatch{
@@ -291,7 +383,7 @@ defmodule MmoContracts.MagicWireTest do
     assert {:ok, ^batch} = Codec.decode_m1(frame)
 
     # 完整批：只含 live 1 的结构、不带状态增量时接纳。
-    live = bytes(sample("structure_record_v2_fireball_flight"))
+    live = bytes(sample("structure_record_v2_fireball_flight")) <> <<0::24>>
     complete = %{batch | complete: 1, structures: live, structure_states: <<>>}
     assert {:ok, ^complete} = Codec.decode_m1(elem(Codec.encode_m1(complete), 1))
   end
@@ -299,7 +391,7 @@ defmodule MmoContracts.MagicWireTest do
   test "Hello 65：coupling_mask 位 6（:conduct = 64）与 caster == 0（世界轨道炮）放行，保留位 7 拒绝" do
     # 沿用历史反例 structure_coupling_reserved（coupling_mask = 0x0042 = :glow + :conduct）作为 Hello 65 正例。
     conduct_fixture = Enum.find(@wire["negatives"], &(&1["id"] == "structure_coupling_reserved"))
-    conduct_bytes = bytes(conduct_fixture)
+    conduct_bytes = bytes(conduct_fixture) <> <<0::24>>
     assert {:ok, decoded} = Codec.decode_structures(conduct_bytes)
     [{id, fields}] = Map.to_list(decoded)
     assert fields.coupling == [:glow, :conduct]
@@ -308,7 +400,7 @@ defmodule MmoContracts.MagicWireTest do
     # 放行 caster == 0（世界电路发射的物理轨道炮弹丸）与完整 0..6 位耦合。
     world_railgun = %{fields | caster: 0, coupling: Codec.structure_couplings(), proto_id: 24}
     encoded_world = Codec.encode_structures(%{id => world_railgun})
-    assert byte_size(encoded_world) == 160
+    assert byte_size(encoded_world) == 163
     assert {:ok, %{^id => ^world_railgun}} = Codec.decode_structures(encoded_world)
 
     # 位 7（0x0080）仍是保留位，必须显式拒绝。
@@ -322,6 +414,7 @@ defmodule MmoContracts.MagicWireTest do
         @wire["negatives"],
         fn fixture ->
           id = fixture["id"]
+
           # Hello 58/64 的冻结反例分别由 Hello 60（身体锚）与 Hello 65（:conduct 位 6）正例覆盖。
           String.starts_with?(id, ["structure", "property_batch"]) and
             id not in ["structure_anchor_type_2", "structure_coupling_reserved"]
@@ -333,9 +426,9 @@ defmodule MmoContracts.MagicWireTest do
     for n <- negatives do
       result =
         case n["expect"] do
-          "invalid_structure" -> Codec.decode_structures(bytes(n))
-          "invalid_structure_state" -> Codec.decode_structure_states(bytes(n))
-          "invalid_m1_message" -> Codec.decode_m1(bytes(n))
+          "invalid_structure" -> Codec.decode_structures(extend_records(bytes(n)))
+          "invalid_structure_state" -> Codec.decode_structure_states(extend_states(bytes(n)))
+          "invalid_m1_message" -> Codec.decode_m1(extend_batch(bytes(n)))
         end
 
       assert result == {:error, String.to_existing_atom(n["expect"])}, n["id"]
@@ -381,11 +474,11 @@ defmodule MmoContracts.MagicWireTest do
 
   test "PropertyBatch golden（Hello 49）：终止记录与其爆发同批，帧逐字节一致；同一字节换成完整批即拒绝" do
     s = sample("property_batch_bursts")
-    frame = bytes(s)
+    frame = extend_batch(bytes(s))
 
     structures =
       s["structure_samples"]
-      |> Enum.map(&bytes(sample("structure_record_v2_" <> &1)))
+      |> Enum.map(&(bytes(sample("structure_record_v2_" <> &1)) <> <<0::24>>))
       |> Enum.join()
 
     bursts = s["burst_samples"] |> Enum.map(&bytes(sample(&1))) |> Enum.join()

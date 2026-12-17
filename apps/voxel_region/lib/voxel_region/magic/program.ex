@@ -311,6 +311,53 @@ defmodule VoxelRegion.Magic.Program do
     end
   end
 
+  @doc "把非负整数精确编码为 IR v2 最小指数的十进槽，不能表示时返回 :error。"
+  def encode_dec(value), do: encode_dec(value, 0)
+
+  defp encode_dec(m, e) when m in 0..4095, do: {:ok, <<e::4, m::12>>}
+
+  defp encode_dec(m, e) when is_integer(m) and m > 4095 and rem(m, 10) == 0 and e < 15,
+    do: encode_dec(div(m, 10), e + 1)
+
+  defp encode_dec(_, _), do: :error
+
+  @doc "恢复 cond.read 时校验已发布的信号、算子与阈值，沿用 IR 的数值和枚举域。"
+  def valid_reading?(catalog, id, op, threshold)
+      when is_binary(id) and is_atom(op) and threshold in 0..65535 do
+    case Map.fetch(catalog.signals, id) do
+      {:ok, signal} -> Atom.to_string(op) in signal.ops and signal_value_valid?(signal, threshold)
+      :error -> false
+    end
+  end
+
+  def valid_reading?(_, _, _, _), do: false
+
+  @doc "从存档恢复可执行响应。槽值与派生旋钮身份必须和当前目录的解码结果一致。"
+  def restore_response(%{index: index, id: id, params: params} = record, catalog)
+      when map_size(record) == 3 and is_map(params) do
+    with %Symbol{id: ^id, section: :response, in_program: true} = symbol <- catalog.symbols[index],
+         {:ok, raw} <- response_bytes(id, params),
+         {:ok, ^params} <- params(symbol, raw, 0, catalog),
+         true <- id != "resp.adjust" or "rule" in catalog.knobs[params["knob_id"]].callable_by do
+      %Glyph{index: index, id: id, params: params}
+    else
+      _ -> :error
+    end
+  end
+
+  def restore_response(_, _), do: :error
+
+  defp response_bytes("resp.release", _), do: {:ok, <<>>}
+
+  defp response_bytes("resp.split", %{"count" => n, "spread_deg" => spread})
+       when n in 0..255 and spread in 0..255, do: {:ok, <<n, spread>>}
+
+  defp response_bytes("resp.adjust", %{"knob" => code, "value_raw" => value}) when code in 0..255 do
+    with {:ok, dec} <- encode_dec(value), do: {:ok, <<code, dec::binary>>}
+  end
+
+  defp response_bytes(_, _), do: :error
+
   defp signal_value_valid?(%{class: :enum8, enum: enum}, value), do: Map.has_key?(enum, value)
   defp signal_value_valid?(%{min: min, max: max}, value), do: value >= min and value <= max
 

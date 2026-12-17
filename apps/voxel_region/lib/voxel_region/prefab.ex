@@ -1,5 +1,5 @@
 defmodule VoxelRegion.Prefab do
-  @moduledoc "全局系统功能：VXPD v1–v8 发布 DAG；micro、宏格和初始附件共用 preorder occurrence，实际状态归 World。"
+  @moduledoc "全局系统功能：VXPD v1–v9 发布 DAG；micro、宏格和初始附件共用 preorder occurrence，实际状态归 World。"
   alias MmoContracts.VoxelMaterialCatalog
   alias VoxelRegion.Prefab.MechanismCodec
   @runtime_limits [macro_cells: {1_048_576,:macro_cell_limit},micro_cells: {32768,:micro_cell_limit},
@@ -47,7 +47,7 @@ defmodule VoxelRegion.Prefab do
     end)
   end
 
-  @doc "草稿排序后按内容寻址。普通定义无绑定 v3、有绑定 v4，机构定义格心 v5、选面 v6、术式面灯 v7、固定热板 v8。"
+  @doc "草稿排序后按内容寻址。普通定义无绑定 v3、有绑定 v4，机构定义格心 v5、选面 v6、术式面灯 v7、固定热板 v8、固定指示灯 v9。"
   def encode(definition) do
     cells=Enum.sort(definition.cells)
     macros=Enum.sort(Map.get(definition,:macro_cells,[]))
@@ -77,7 +77,7 @@ defmodule VoxelRegion.Prefab do
   def decode(bytes),do: decode_definition(bytes,false)
   defp decode_definition(<<"VXPD",mechanism_version::32-little,n::32-little,cells::binary-size(n*14),0::32,0::32,
       m::32-little,macros::binary-size(m*14),b::32-little,bindings::binary-size(b*4),tail::binary>>,bounded)
-      when mechanism_version in 5..8 and n+m in 1..128 and b<=m do
+      when mechanism_version in 5..9 and n+m in 1..128 and b<=m do
     version=if b==0,do: 3,else: 4
     suffix=if b==0,do: <<>>,else: <<b::32-little,bindings::binary>>
     base=<<"VXPD",version::32-little,n::32-little,cells::binary,0::64,m::32-little,macros::binary,suffix::binary>>
