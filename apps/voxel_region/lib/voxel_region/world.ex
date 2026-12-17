@@ -575,7 +575,7 @@ defmodule VoxelRegion.World do
   def craft_item(server \\ @name, actor, request),
     do: VoxelRegion.World.PageLoad.call(server, {:craft_item, actor, request}, 300_000)
 
-  @doc "全局系统功能（玩法闭环 P4）：持探矿锤扫描周边矿脉方向、距离与矿种（只读权威采样）。"
+  @doc "地脉透视按权威脚点扫描基础矿格，忽略客户端传入的中心。"
   def prospect(server, actor, _client_origin \\ nil) do
     with {:ok, current} <- Tools.current_actor(actor) do
       VoxelRegion.World.PageLoad.call(
@@ -1442,6 +1442,8 @@ defmodule VoxelRegion.World do
           item_balances: %{},
           equipped_loadouts: %{},
           equipment_gates: %{},
+          # 角色施法冷却只在当前 World 的单调时钟内有效。
+          prospect_ready_at: %{},
           # 蓝图商业授权表（prefab_id => %{owner, mode, price, holders}）；随蓝图实体行持久化。
           prefab_licenses: %{},
           # 跨 World 交易结算的幂等收据（settlement_id => {:committed, seq} | :cancelled）；随日志/页表 globals 持久化。

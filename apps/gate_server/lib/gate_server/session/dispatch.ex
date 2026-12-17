@@ -296,62 +296,35 @@ defmodule GateServer.Session.Dispatch do
     end
   end
 
-  # Hello 67：探矿锤权威扫描（按角色持有物品的目录半径，返回最近天然矿脉坐标与方位）。
+  # 地脉透视只向施法连接单播，客户端坐标不参与扫描。
   def handle({:prospect_action, request}, %{status: :in_scene, cid: cid} = state) do
     {gate, _} = state.sink.ref
     world_mod = Map.get(state, :world_mod, VoxelRegion.World)
 
-    outcome =
-      with {:ok, actor} <- resolve_actor_context(state) do
-        world_mod.prospect(state.world_ref, actor)
-      end
-
     reply =
-      case outcome do
-        {:ok,
-         %{found: true, material: mat, coord: {ox, oy, oz}, distance_m: dist, direction: dir}} ->
-          %MmoContracts.Session.ProspectResult{
-            identity: state.identity,
-            request_id: request.request_id,
-            ok: 1,
-            reason: "ok",
-            found: 1,
-            material_id: mat,
-            ore_x: ox,
-            ore_y: oy,
-            ore_z: oz,
-            distance_m: dist,
-            direction: dir
-          }
-
-        {:ok, %{found: false}} ->
-          %MmoContracts.Session.ProspectResult{
-            identity: state.identity,
-            request_id: request.request_id,
-            ok: 1,
-            reason: "ok",
-            found: 0,
-            material_id: 0,
-            ore_x: 0,
-            ore_y: 0,
-            ore_z: 0,
-            distance_m: 0.0,
-            direction: ""
-          }
-
+      with {:ok, actor} <- resolve_actor_context(state),
+           {:ok, result} <- world_mod.prospect(state.world_ref, actor) do
+        %MmoContracts.Session.ProspectResult{
+          identity: state.identity,
+          request_id: request.request_id,
+          ok: 1,
+          reason: "ok",
+          world_seq: result.world_seq,
+          duration_ms: result.duration_ms,
+          radius_m: result.radius_m,
+          cells: Enum.map(result.cells, &struct!(MmoContracts.Session.ProspectCell, &1))
+        }
+      else
         {:error, reason} ->
           %MmoContracts.Session.ProspectResult{
             identity: state.identity,
             request_id: request.request_id,
             ok: 0,
             reason: format_gameplay_reason(reason),
-            found: 0,
-            material_id: 0,
-            ore_x: 0,
-            ore_y: 0,
-            ore_z: 0,
-            distance_m: 0.0,
-            direction: ""
+            world_seq: 0,
+            duration_ms: 0,
+            radius_m: 0,
+            cells: []
           }
       end
 
@@ -361,8 +334,10 @@ defmodule GateServer.Session.Dispatch do
       cid: cid,
       request_id: request.request_id,
       ok: reply.ok,
-      found: reply.found,
-      material_id: reply.material_id,
+      world_seq: reply.world_seq,
+      cell_count: length(reply.cells),
+      radius_m: reply.radius_m,
+      duration_ms: reply.duration_ms,
       reason: reply.reason
     })
 

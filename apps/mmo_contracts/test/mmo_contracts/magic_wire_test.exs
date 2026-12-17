@@ -37,7 +37,7 @@ defmodule MmoContracts.MagicWireTest do
     do:
       Enum.find(@ir["samples"], &(&1["id"] == id))["program_hex"] |> Base.decode16!(case: :lower)
 
-  test "Hello 69 贴面灯独立黄金及越界拒绝" do
+  test "Hello 70 贴面灯独立黄金及越界拒绝" do
     [{id, lamp}] =
       Map.to_list(delta(sample("structure_record_v2_lamp_born"), &structure_fields/1))
 
@@ -72,8 +72,8 @@ defmodule MmoContracts.MagicWireTest do
              {:error, :invalid_structure_state}
   end
 
-  test "Hello 69 接纳当前握手，拒绝 Hello 68 与更早版本" do
-    assert Session.Codec.protocol_version() == 69
+  test "Hello 70 接纳当前握手，拒绝 Hello 68 与更早版本" do
+    assert Session.Codec.protocol_version() == 70
 
     # 魔法 v2 冻结样本在 Hello 46 冻结，Hello 47 扩展 0x7E 灵炁后缀，Hello 48 追加经济帧 18..26、不改样本字节；
     # Hello 49 给 PropertyBatch 追加 bursts；Hello 50..53 演进动量与结构碰撞线契约；
@@ -82,12 +82,12 @@ defmodule MmoContracts.MagicWireTest do
     # Hello 60 开放身体锚，Hello 65 开放 coupling_mask 位 6（:conduct），PropertyBatch 布局保持不变。
     assert @wire["protocol_version"] == 46
     assert @wire["property_batch_protocol_version"] == 49
-    hello = %Session.Hello{protocol_version: 69, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+    hello = %Session.Hello{protocol_version: 70, kernel_id: <<1::256>>, profile_id: <<2::256>>}
     {:ok, packet} = Session.Codec.encode(hello)
-    <<prefix::binary-size(9), 69::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 70::16, tail::binary>> = IO.iodata_to_binary(packet)
 
-    assert {:ok, %Session.Hello{protocol_version: 69}} =
-             Session.Codec.decode(prefix <> <<69::16>> <> tail)
+    assert {:ok, %Session.Hello{protocol_version: 70}} =
+             Session.Codec.decode(prefix <> <<70::16>> <> tail)
 
     for old <- [
           68,

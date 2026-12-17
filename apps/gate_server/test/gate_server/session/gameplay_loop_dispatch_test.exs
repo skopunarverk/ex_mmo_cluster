@@ -3,7 +3,7 @@ Code.require_file("item_case.exs", __DIR__)
 defmodule GateServer.Session.GameplayLoopDispatchTest do
   @moduledoc """
   只测试（GateServer 权威派发集成，真实 `VoxelRegion.World`）：
-  验证 Hello 67 控制流四条派发路径（`item_query`、`item_craft_action`、`prospect_action`、
+  验证 Hello 70 控制流四条派发路径（`item_query`、`item_craft_action`、`prospect_action`、
   `creative_license_action`）经 `GateServer.Session.Dispatch` 正确调用 World 权威接口，
   并按协议顺序推送回执、最新物品库存与钱包更新。
   """
@@ -234,26 +234,45 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
 
     assert cold_reason =~ "station_too_cold:"
 
-    # 4. 未持探矿锤执行探矿 -> 显式拒绝 prospecting_tool_required
-    {:ok, _} =
-      Dispatch.handle(
-        {:prospect_action,
-         %Session.ProspectAction{
-           identity: id,
-           request_id: 4,
-           origin_x: 2,
-           origin_y: 2,
-           origin_z: 2
-         }},
-        state
-      )
+    # 4. 权威脚点覆盖客户端远端坐标，当前连接收到命中和冷却回执。
+    {:ok, _} = World.apply_edit(w, :operator, {8, 2, 2}, 16)
+
+    action = %Session.ProspectAction{
+      identity: id,
+      request_id: 4,
+      origin_x: 300,
+      origin_y: 300,
+      origin_z: 300
+    }
+
+    {:ok, packet} = Session.Codec.encode(action)
+    {:ok, decoded} = Session.Codec.decode(packet)
+    {:ok, _} = Dispatch.handle({:prospect_action, decoded}, state)
+
+    assert_receive {:mmo_reliable, ^id, 1, %Session.ProspectResult{request_id: 4, ok: 1} = result}
+
+    seq = World.seq(w)
+
+    assert %{
+             world_seq: ^seq,
+             duration_ms: 10_000,
+             radius_m: 14,
+             cells: [%{x: 8, y: 2, z: 2, material_id: 16}]
+           } = result
+
+    {:ok, bytes} = Session.Codec.encode(result)
+    assert {:ok, ^result} = Session.Codec.decode(bytes)
+    {:ok, _} = Dispatch.handle({:prospect_action, %{action | request_id: 5}}, state)
 
     assert_receive {:mmo_reliable, ^id, 1,
-                    %Session.ProspectResult{
-                      request_id: 4,
+                    %{
+                      request_id: 5,
                       ok: 0,
-                      reason: "prospecting_tool_required",
-                      found: 0
+                      reason: "prospect_cooldown",
+                      world_seq: 0,
+                      duration_ms: 0,
+                      radius_m: 0,
+                      cells: []
                     }}
   end
 

@@ -305,8 +305,8 @@ defmodule VoxelRegion.World.Closure do
 
   defp seeds(_state, {:city_unit_intent, _actor, _key, _unit, _geometry}), do: :none
 
-  defp seeds(state, {:prospect, cid, feet}) do
-    case VoxelRegion.World.Items.prospect_area(state, cid, feet) do
+  defp seeds(state, {:prospect, _cid, feet}) do
+    case VoxelRegion.World.Items.prospect_area(state, feet) do
       {:ok, {x, y, z}, r} ->
         lo = region_of({x - r, y - r, z - r})
         {hx, hy, hz} = region_of({x + r, y + r, z + r})

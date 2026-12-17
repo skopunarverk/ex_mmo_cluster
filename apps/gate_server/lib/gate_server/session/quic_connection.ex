@@ -1190,7 +1190,7 @@ defmodule GateServer.Session.QuicConnection do
     end
   end
 
-  # Hello 67：物品查询、物品制作/锻造、探矿锤探矿、蓝图授权与法术抄本交易共用串行动作 worker。
+  # 物品查询、物品制作/锻造、地脉透视、蓝图授权与法术抄本交易共用串行动作 worker。
   defp control(
          %{pending_transfer: %{identity: id, player: target}} = state,
          %Session.ItemUseAction{identity: id} = request
@@ -1262,13 +1262,10 @@ defmodule GateServer.Session.QuicConnection do
         request_id: request.request_id,
         ok: 0,
         reason: reason,
-        found: 0,
-        material_id: 0,
-        ore_x: 0,
-        ore_y: 0,
-        ore_z: 0,
-        distance_m: 0.0,
-        direction: ""
+        world_seq: 0,
+        duration_ms: 0,
+        radius_m: 0,
+        cells: []
       })
     else
       enqueue_edit(state, {:prospect_action, request})

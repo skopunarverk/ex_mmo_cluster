@@ -10,13 +10,13 @@ defmodule MmoContracts.BeaconWireTest do
   alias MmoContracts.{Session, Voxel.Codec}
 
   test "Hello 协议版本升至 66 且拒绝旧版本 63 / 62" do
-    assert Session.Codec.protocol_version() == 69
-    hello = %Session.Hello{protocol_version: 69, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+    assert Session.Codec.protocol_version() == 70
+    hello = %Session.Hello{protocol_version: 70, kernel_id: <<1::256>>, profile_id: <<2::256>>}
     assert {:ok, packet} = Session.Codec.encode(hello)
     bytes = IO.iodata_to_binary(packet)
     assert {:ok, ^hello} = Session.Codec.decode(bytes)
 
-    <<prefix::binary-size(9), 69::16, tail::binary>> = bytes
+    <<prefix::binary-size(9), 70::16, tail::binary>> = bytes
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<63::16>> <> tail)
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<62::16>> <> tail)
   end

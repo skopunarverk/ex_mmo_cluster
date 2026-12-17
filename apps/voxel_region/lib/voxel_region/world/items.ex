@@ -6,7 +6,7 @@ defmodule VoxelRegion.World.Items do
   - 物品堆叠键 `{item_id, normalized_slots}` 与 `material_balances` 共享同一原子事务提交点（`Log.append_log`）；
   - 锻台核心只读自身已确认温度（`Circuit.temperature/3 >= min_kelvin`），冷锻台显式拒绝 `{:error, {:station_too_cold, current_k, min_k}}`；
   - 溜槽核心只读 6 面邻宏格是否含水（材料 21），含水时分选读条减半；
-  - 探矿取角色持有物品中的最大目录半径，按权威体素真值在有界半径内扫描最近矿脉。
+  - 地脉透视由角色直接施放，按权威脚点扫描球内基础矿格。
   """
 
   import MmoContracts.Economy, only: [is_character_id: 1]
@@ -15,8 +15,11 @@ defmodule VoxelRegion.World.Items do
   alias VoxelRegion.{Circuit, Thermal}
   alias VoxelRegion.World.{Canonical, Log, Observation, Production}
 
-  # 只扫描天然矿脉/原矿材料，排除成品冶炼金属块（如 24 铜块锻台）以免探矿锤误报自家工坊设施
-  @ore_materials MapSet.new([15, 16, 17, 18, 23, 89, 90])
+  @starter_prospect_materials MapSet.new([15, 16, 17, 89])
+  @starter_prospect_radius_m 14
+  @starter_prospect_duration_ms 10_000
+  @starter_prospect_max_cells 128
+  @starter_prospect_cooldown_ms 5_000
 
   @doc "旧全局行和日志增量在装入时拒绝无法编码的角色键。"
   def stored_character_id!(cid) when is_character_id(cid), do: cid
@@ -438,44 +441,58 @@ defmodule VoxelRegion.World.Items do
 
   def sluice_has_adjacent_water?(_state, _coord), do: false
 
-  @doc "按当前库存和权威脚点推导装页与扫描范围。"
-  def prospect_area(%{properties: nil}, _, _), do: {:error, :property_catalog_unavailable}
-
-  def prospect_area(state, cid, {x, y, z}) do
-    radius =
-      for {{^cid, {id, _}}, _} <- state.item_balances, reduce: 0 do
-        best -> max(best, Map.fetch!(state.properties.items.by_id, id).prospect_radius_m)
-      end
-
-    if radius > 0,
-      do: {:ok, {floor(x), floor(y), floor(z)}, radius},
-      else: {:error, :prospecting_tool_required}
+  @doc "发布地脉透视工具时，客户端显示范围和间隔取自同一施法规则。"
+  def starter_prospect_tool do
+    %{
+      "action" => "magic.ore_sense",
+      "display_name" => "地脉透视",
+      "id" => "magic.ore_sense",
+      "interval_seconds" => @starter_prospect_cooldown_ms / 1_000,
+      "power" => 1,
+      "range_macro" => @starter_prospect_radius_m,
+      "tool_id" => 25
+    }
   end
 
-  @doc "持探矿工具的角色按一米步长读取球内最近矿格，保留解码缓存与读取错误。"
-  def prospect(state, cid, feet) do
-    with {:ok, origin, radius} <- prospect_area(state, cid, feet) do
-      case scan_nearest_ore(state, origin, radius) do
-        {:ok, nil, next} ->
-          {:reply, {:ok, %{found: false, radius_m: radius}}, next}
+  @doc "装页闭包与实际扫描共用权威脚点和固定半径。"
+  def prospect_area(%{properties: nil}, _), do: {:error, :property_catalog_unavailable}
 
-        {:ok, {dist_sq, coord, mat}, next} ->
-          result = %{
-            found: true,
-            material: mat,
-            coord: coord,
-            distance_m: Float.round(:math.sqrt(dist_sq), 1),
-            direction: direction_hint(origin, coord)
-          }
+  def prospect_area(_state, {x, y, z}),
+    do: {:ok, {floor(x), floor(y), floor(z)}, @starter_prospect_radius_m}
 
-          {:reply, {:ok, result}, next}
+  @doc "地脉透视仅在完整扫描成功后计入角色冷却，空扫描同样计入。"
+  def prospect(state, cid, feet, now_ms \\ System.monotonic_time(:millisecond)) do
+    with {:ok, origin, radius} <- prospect_area(state, feet),
+         true <- now_ms >= Map.get(state.prospect_ready_at, cid, now_ms),
+         {:ok, hits, next} <- scan_ores(state, origin, radius) do
+      ready_at =
+        state.prospect_ready_at
+        |> Map.filter(fn {_, deadline} -> deadline > now_ms end)
+        |> Map.put(cid, now_ms + @starter_prospect_cooldown_ms)
 
-        {:error, reason, next} ->
-          {:reply, {:error, reason}, next}
-      end
+      result = Map.put(prospect_result(hits), :world_seq, state.seq)
+      {:reply, {:ok, result}, %{next | prospect_ready_at: ready_at}}
     else
+      false -> {:reply, {:error, :prospect_cooldown}, state}
       {:error, _} = error -> {:reply, error, state}
+      {:error, reason, next} -> {:reply, {:error, reason}, next}
     end
+  end
+
+  defp prospect_result([]), do: %{duration_ms: 0, radius_m: 0, cells: []}
+
+  defp prospect_result(hits) do
+    cells =
+      hits
+      |> Enum.sort()
+      |> Enum.take(@starter_prospect_max_cells)
+      |> Enum.map(fn {_, {x, y, z}, mat} -> %{x: x, y: y, z: z, material_id: mat} end)
+
+    %{
+      duration_ms: @starter_prospect_duration_ms,
+      radius_m: @starter_prospect_radius_m,
+      cells: cells
+    }
   end
 
   @doc "只有原发布者可以设价，作者身份不重复写入持有人集合。"
@@ -662,57 +679,31 @@ defmodule VoxelRegion.World.Items do
     end)
   end
 
-  defp scan_nearest_ore(state, {ox, oy, oz}, radius) do
+  defp scan_ores(state, {ox, oy, oz}, radius) do
     offsets = -radius..radius
+    materials = state.properties.materials
 
     for dx <- offsets,
         dy <- offsets,
         dz <- offsets,
         d = dx * dx + dy * dy + dz * dz,
         d <= radius * radius,
-        reduce: {:ok, nil, state} do
-      {:ok, best, state} when best == nil or d < elem(best, 0) ->
+        reduce: {:ok, [], state} do
+      {:ok, hits, state} ->
         coord = {ox + dx, oy + dy, oz + dz}
 
         case Canonical.cell_value(state, 0, coord) do
           {:ok, {mat, _}, next} ->
-            nearest = if MapSet.member?(@ore_materials, mat), do: {d, coord, mat}, else: best
-            {:ok, nearest, next}
+            if MapSet.member?(@starter_prospect_materials, mat) and Map.has_key?(materials, mat),
+              do: {:ok, [{d, coord, mat} | hits], next},
+              else: {:ok, hits, next}
 
           {:error, _, _} = error ->
             error
         end
 
-      acc ->
-        acc
+      error ->
+        error
     end
-  end
-
-  defp direction_hint({ox, oy, oz}, {tx, ty, tz}) do
-    dx = tx - ox
-    dy = ty - oy
-    dz = tz - oz
-
-    vert =
-      cond do
-        dy >= 3 -> "上方"
-        dy <= -3 -> "下方"
-        true -> "同层"
-      end
-
-    horiz =
-      cond do
-        abs(dx) < 2 and abs(dz) < 2 -> "正"
-        dx >= 2 and dz >= 2 -> "东南"
-        dx >= 2 and dz <= -2 -> "东北"
-        dx <= -2 and dz >= 2 -> "西南"
-        dx <= -2 and dz <= -2 -> "西北"
-        dx >= 2 -> "东"
-        dx <= -2 -> "西"
-        dz >= 2 -> "南"
-        true -> "北"
-      end
-
-    "#{horiz}·#{vert}"
   end
 end

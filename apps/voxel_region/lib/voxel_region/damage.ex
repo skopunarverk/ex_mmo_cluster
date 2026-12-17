@@ -93,7 +93,7 @@ defmodule VoxelRegion.Damage do
         id in 1..65535 and MapSet.member?(tags, t["action"]) and
           (t["action"] == "ore.sort" or
              (t["power"] > 0 and t["range_macro"] > 0 and t["interval_seconds"] > 0)) and
-          (t["action"] in ~w(heat circuit.install circuit.toggle circuit.feed damage liquid.scoop liquid.pour phase.heat phase.cool protection.claim beacon.use ore.sort) or
+          (t["action"] in ~w(heat circuit.install circuit.toggle circuit.feed damage liquid.scoop liquid.pour phase.heat phase.cool protection.claim beacon.use ore.sort magic.ore_sense) or
              String.starts_with?(t["action"], "damage.") or
              String.starts_with?(t["action"], "combustion."))
       end)

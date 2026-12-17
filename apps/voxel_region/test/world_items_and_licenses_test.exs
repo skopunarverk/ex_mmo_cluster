@@ -10,7 +10,7 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
   验证玩法闭环 P2 / P3 / P4 服务端核心契约：
   - 无站台物品制作（石镐）与材料守恒；
   - 锻台核心格冷态拒绝 `{:station_too_cold, _, _}`，真实加热达温后成功锻造铜镐/探矿锤/铜刃长剑；
-  - 持探矿锤 `World.prospect/3` 扫描周边矿脉（无锤显式拒 `:prospecting_tool_required`）；
+  - `World.prospect/3` 按权威脚点徒手施放地脉透视；
   - `World.settle_trade/4` 原子划转已制作物品 `{:item, ...}` 及幂等重放；
   - 蓝图商业授权策略（作者设价、未授权拒用、授权后放行）与冷重启完整恢复。
   """
@@ -236,9 +236,8 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
     # 4. 跨页放置两个矿格，验证负坐标、奇数距离和伪造远端中心。
     assert {:ok, _} = World.apply_edit(w, :operator, {8, 2, 2}, 16)
     assert {:ok, _} = World.apply_edit(w, :operator, {-1, 1, 2}, 16)
-    assert {:error, :prospecting_tool_required} = World.prospect(w, a2, {2, 2, 2})
 
-    assert {:ok, %{found: true, material: 16, coord: {-1, 1, 2}, distance_m: 3.0}} =
+    assert {:ok, %{cells: [%{x: -1, y: 1, z: 2}, %{x: 8, y: 2, z: 2}]}} =
              World.prospect(w, %{a1 | feet: {300.0, 300.0, 300.0}}, {300, 300, 300})
 
     assert {[], keys, []} = World.Closure.needs(:sys.get_state(w), {:prospect, 1001, a1.feet})
@@ -261,8 +260,9 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
     assert {:error, :insufficient_item} =
              World.settle_trade(w, "item-trade-over", transfers, %{kind: "p2p_item"})
 
-    remote = %{a1 | refresh: fn _, _ -> {:ok, %{cid: 1001, feet: {280.0, 280.0, 280.0}}} end}
+    remote = %{a2 | refresh: fn _, _ -> {:ok, %{cid: 1002, feet: {280.0, 280.0, 280.0}}} end}
     assert {:error, :source_unavailable} = World.prospect(w, remote)
+    assert {:ok, _} = World.prospect(w, a2)
     # 6. 发布页切点后重启，初始冷页必须由探矿主动装入。
     assert {:ok, _} = World.apply_edit(w, :operator, {-130, 130, 130}, 16)
     assert :ok = World.compact(w)
@@ -276,7 +276,7 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
     loaded = World.Pages.resident?(:sys.get_state(w2), {0, {-3, 2, 2}})
     refute loaded
 
-    assert {:ok, %{coord: {-130, 130, 130}, distance_m: 4.0}} =
+    assert {:ok, %{cells: [%{x: -130, y: 130, z: 130, material_id: 16}]}} =
              World.prospect(w2, cold, {500, 500, 500})
     assert {:ok, %{slots: []}} = World.unequip_item(w2, 1002, :main_hand)
     assert {:ok, %{slots: []}} = World.unequip_item(w2, 1002, :main_hand)
@@ -418,7 +418,75 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
     assert {:ok, ^seq} = World.grant_prefab_license(w2, prefab_id, purchase)
   end
 
-  test "动态设计决定已持有工具中的最大探矿半径", %{root: root, catalog: catalog} do
+  test "地脉透视的扫描半径不能作为放置和附件工具的射程" do
+    tool = World.Items.starter_prospect_tool()
+    state = %{properties: %{tools: %{25 => tool}}}
+    assert {:error, :invalid_tool} = World.Tools.tool_range(state, 25)
+  end
+
+  test "徒手地脉透视限定三维球域与基础矿种，等距按 XYZ 排序", %{root: root, catalog: catalog} do
+    w = start_supervised!({World, world_opts(root, catalog, nil)})
+
+    for {coord, mat} <- [
+          {{2, 1, 2}, 18},
+          {{2, 1, 3}, 11},
+          {{2, 15, 3}, 15},
+          {{2, 15, 2}, 89},
+          {{3, 1, 2}, 17},
+          {{2, 1, 1}, 16},
+          {{1, 1, 2}, 15}
+        ] do
+      assert {:ok, _} = World.apply_edit(w, :operator, coord, mat)
+    end
+
+    assert {:ok,
+            %{
+              duration_ms: 10_000,
+              radius_m: 14,
+              cells: [
+                %{x: 1, y: 1, z: 2, material_id: 15},
+                %{x: 2, y: 1, z: 1, material_id: 16},
+                %{x: 3, y: 1, z: 2, material_id: 17},
+                %{x: 2, y: 15, z: 2, material_id: 89}
+              ]
+            }} = World.prospect(w, actor(1001))
+
+    assert {:error, :prospect_cooldown} = World.prospect(w, actor(1001))
+  end
+
+  test "地脉透视只取最近 128 格，同距按坐标截断", %{root: root, catalog: catalog} do
+    w = start_supervised!({World, world_opts(root, catalog, nil)})
+    # 5³ 个格最远距离为 √12，末三席留给四个距离恰为 4 的格子。
+    cube = for x <- 0..4, y <- -1..3, z <- 0..4, do: {x, y, z}
+
+    for coord <- cube ++ [{6, 1, 2}, {2, 5, 2}, {2, -3, 2}, {-2, 1, 2}] do
+      assert {:ok, _} = World.apply_edit(w, :operator, coord, 15)
+    end
+
+    assert {:ok, %{cells: cells}} = World.prospect(w, actor(1001))
+    assert length(cells) == 128
+    assert %{x: 2, y: 1, z: 2} = hd(cells)
+
+    assert Enum.map(Enum.take(cells, -3), &{&1.x, &1.y, &1.z}) ==
+             [{-2, 1, 2}, {2, -3, 2}, {2, 5, 2}]
+  end
+
+  test "空扫描也按角色冷却，负单调时间下到期立即可用", %{root: root, catalog: catalog} do
+    w = start_supervised!({World, world_opts(root, catalog, nil)})
+    assert {:ok, _} = World.apply_edit(w, :operator, {2, 1, 2}, 11)
+    empty = {:ok, %{world_seq: World.seq(w), duration_ms: 0, radius_m: 0, cells: []}}
+    assert ^empty = World.prospect(w, actor(1001))
+    # 只测试回调，用正常装页后的独立状态副本控制时钟，不写回 World。
+    feet = actor(1002).feet
+    assert {:reply, ^empty, state} = World.Items.prospect(:sys.get_state(w), 1002, feet, -6_000)
+
+    assert {:reply, {:error, :prospect_cooldown}, ^state} =
+             World.Items.prospect(state, 1002, feet, -1_001)
+
+    assert {:reply, ^empty, _} = World.Items.prospect(state, 1002, feet, -1_000)
+  end
+
+  test "已持有的动态工具设计禁止从属性目录移除", %{root: root, catalog: catalog} do
     data = Jason.decode!(File.read!(catalog))
 
     extra =
@@ -443,11 +511,9 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
           )
 
     assert [%{item_id: 101}, %{item_id: 102}] = World.item_balances(w, 1001)
-    assert {:ok, %{found: false, radius_m: 5}} = World.prospect(w, actor(1001))
 
     File.write!(catalog, Jason.encode!(data))
     assert {:error, :property_version_in_use} = World.publish_properties(w, catalog)
-    assert {:ok, %{radius_m: 5}} = World.prospect(w, actor(1001))
 
     assert {:error, :invalid_asset} =
              World.settle_trade(

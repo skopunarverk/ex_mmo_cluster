@@ -99,7 +99,7 @@ defmodule MmoContracts.ItemsTest do
   end
 
   test "新增设计与物性调整只依赖加载数据" do
-    row = %{hd(Items.default_raw_items()) | "item_id" => 101, "prospect_radius_m" => 5}
+    row = %{hd(Items.default_raw_items()) | "item_id" => 101}
     a = compile([row])
 
     b =
@@ -114,7 +114,6 @@ defmodule MmoContracts.ItemsTest do
       )
 
     assert {:ok, d} = Items.design(a, 101)
-    assert Items.prospect_design(a) == d
     slots = [{"head", 11}]
     assert Items.derive_stats(a, d, slots).power == 36.0
     assert Items.derive_stats(b, d, slots).power > 36.0

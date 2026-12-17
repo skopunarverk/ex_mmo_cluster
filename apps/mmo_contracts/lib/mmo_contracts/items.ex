@@ -461,6 +461,8 @@ defmodule MmoContracts.Items do
       {id, :base_power}
     )
 
+    # 兼容已发布的 JSON 目录（含物品 3 探矿锤）。地脉透视不读取此值，
+    # 待发布目录和双端读取器均迁移至无此字段的版本后移除。
     check!(row["prospect_radius_m"] in 0..64, {id, :prospect_radius_m})
     slots = slots!(row["slots"], id, tags, allowed)
     check!(is_list(row["fixed"]), {id, :fixed})
@@ -566,9 +568,6 @@ defmodule MmoContracts.Items do
   defp text?(s), do: is_binary(s) and byte_size(s) in 1..64 and String.valid?(s)
   defp check!(true, _), do: :ok
   defp check!(false, field), do: raise(ArgumentError, "物品目录字段非法 #{inspect(field)}")
-
-  @doc "返回目录中首个可探矿设计，无则返回 nil。"
-  def prospect_design(catalog), do: Enum.find(catalog.list, &(&1.prospect_radius_m > 0))
 
   @doc "按 item_id 查询物品设计。"
   def design(catalog, item_id) do

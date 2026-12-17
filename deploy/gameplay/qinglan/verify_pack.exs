@@ -10,6 +10,8 @@ sha = fn bytes -> hex.(:crypto.hash(:sha256, bytes)) end
 
 roots = [{"stone_hearth_forge.vxpd", "石砌熔炼锻炉", 24}, {"ore_wash_sluice.vxpd", "简易洗矿溜槽", 49}]
 
+ore_sense = VoxelRegion.World.Items.starter_prospect_tool()
+
 if System.argv() == ["--build"] do
   digest = "d895178a66784aba51c15da909ad6d6c0a546d1488f5923f6fb054318ad08199"
 
@@ -26,6 +28,7 @@ if System.argv() == ["--build"] do
   data =
     Jason.decode!(raw)
     |> Map.put("items", MmoContracts.Items.default_raw_items())
+    |> Map.update!("tags", &(&1 ++ [Map.take(ore_sense, ["id", "display_name"])]))
     |> Map.update!("tools", fn tools ->
       Enum.map(tools, fn
         %{"tool_id" => 24, "action" => "ore.sort"} = tool ->
@@ -33,7 +36,7 @@ if System.argv() == ["--build"] do
 
         tool ->
           tool
-      end)
+      end) ++ [ore_sense]
     end)
 
   File.write!(path, Jason.encode!(data))
@@ -60,7 +63,7 @@ if System.argv() == ["--build"] do
 end
 
 props = VoxelRegion.Damage.load(path)
-6 = length(props.items.list)
+^ore_sense = props.tools[25]
 true = Jason.decode!(props.raw_bytes)["items"] == MmoContracts.Items.default_raw_items()
 %{"action" => "ore.sort", "sluice_core_materials" => [49]} = props.tools[24]
 {:ok, catalog, system, published} = Catalog.open_with_roots(dir, nil)

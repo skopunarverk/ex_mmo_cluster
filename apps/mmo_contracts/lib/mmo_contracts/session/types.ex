@@ -757,26 +757,20 @@ defmodule MmoContracts.Session.ItemActionResult do
 end
 
 defmodule MmoContracts.Session.ProspectAction do
-  @moduledoc "Hello 67 探矿锤敲击探矿意图（需持有探矿锤）。"
+  @moduledoc "地脉透视施法意图，服务端采用权威脚点。"
   @enforce_keys [:identity, :request_id, :origin_x, :origin_y, :origin_z]
   defstruct @enforce_keys
 end
 
+defmodule MmoContracts.Session.ProspectCell do
+  @moduledoc "地脉透视显像的权威宏格坐标与矿材。"
+  @enforce_keys [:x, :y, :z, :material_id]
+  defstruct @enforce_keys
+end
+
 defmodule MmoContracts.Session.ProspectResult do
-  @moduledoc "Hello 67 权威探矿回执（含最近天然矿脉材质、坐标、距离与方位）。"
-  @enforce_keys [
-    :identity,
-    :request_id,
-    :ok,
-    :reason,
-    :found,
-    :material_id,
-    :ore_x,
-    :ore_y,
-    :ore_z,
-    :distance_m,
-    :direction
-  ]
+  @moduledoc "Hello 70 地脉透视单播回执，world_seq 为扫描时的权威事务序号，拒绝时为零。"
+  @enforce_keys [:identity, :request_id, :ok, :reason, :world_seq, :duration_ms, :radius_m, :cells]
   defstruct @enforce_keys
 end
 

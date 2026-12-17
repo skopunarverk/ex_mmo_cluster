@@ -35,7 +35,8 @@ defmodule MmoContracts.Session.Codec do
   # Hello 69：统一服务入口与委托板（56..61），组织治理查询/视图/动作/回执（63..66），
   #           国家主权 32 m 分区、主权核心（SovHub）、公会宣战与心血保护（67..70）；
   #           结构快照追加 RGB444 与贴面编号，状态增量追加 RGB444；既有帧布局不变。
-  @protocol_version 69
+  # Hello 70：48 Session.ProspectResult 升级为多格显像 world_seq/duration_ms/radius_m/cells，其余帧字节布局不变。
+  @protocol_version 70
   @max_weather_frame_span_us 86_400_000_000
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
@@ -147,6 +148,8 @@ defmodule MmoContracts.Session.Codec do
                        insulation_clo: :f64,
                        thermal_shield: :f64
                      ]}}
+  @prospect_cell_entry {:struct, Session.ProspectCell,
+                        [x: :i32, y: :i32, z: :i32, material_id: :u16]}
   @item_stack_entry {:struct, Session.ItemStackEntry,
                      [item_id: :u16, slots_text: :utf8, count: :u32, name: :utf8, power: :f64]}
   @sovereignty_zone_entry {:struct, Session.SovereigntyZoneEntry,
@@ -798,13 +801,10 @@ defmodule MmoContracts.Session.Codec do
          request_id: :u64,
          ok: :u8,
          reason: :utf8,
-         found: :u8,
-         material_id: :u16,
-         ore_x: :i32,
-         ore_y: :i32,
-         ore_z: :i32,
-         distance_m: :f64,
-         direction: :utf8
+         world_seq: :u64,
+         duration_ms: :u32,
+         radius_m: :u16,
+         cells: {:array, :u16, @prospect_cell_entry}
        ]},
     49 =>
       {Session.CreativeLicenseAction,
@@ -1091,7 +1091,13 @@ defmodule MmoContracts.Session.Codec do
   @doc "协议值编码为现行帧 iodata。"
   @spec encode(struct() | tuple()) :: {:ok, iodata()} | {:error, term()}
   def encode(%{__struct__: module} = message)
-      when module in [Session.OrgQuery, Session.OrgView, Session.OrgAction, Session.OrgResult] do
+      when module in [
+             Session.OrgQuery,
+             Session.OrgView,
+             Session.OrgAction,
+             Session.OrgResult,
+             Session.ProspectResult
+           ] do
     accept_m1(message)
     MmoContracts.Session.Wire.encode(1, @m1_messages, message)
   rescue
@@ -1606,18 +1612,29 @@ defmodule MmoContracts.Session.Codec do
   end
 
   defp accept_m1(%Session.ProspectResult{} = r) do
-    true =
-      r.ok in 0..1 and r.found in 0..1 and byte_size(r.reason) in 1..128 and
-        byte_size(r.direction) <= 64 and r.distance_m >= 0.0 and
-        if(r.ok == 1, do: r.reason == "ok", else: r.reason != "ok" and r.found == 0)
+    # 身份、请求号和事务序号的 u64 位宽由 Wire 统一约束。
+    %Session.Identity{} = r.identity
 
     true =
-      if r.found == 1 do
-        r.material_id > 0
-      else
-        r.material_id == 0 and r.ore_x == 0 and r.ore_y == 0 and r.ore_z == 0 and
-          r.distance_m == 0.0 and r.direction == ""
-      end
+      r.ok in 0..1 and byte_size(r.reason) in 1..128 and
+        MmoContracts.Consumables.valid_text?(r.reason) and
+        (r.ok == 1) == (r.reason == "ok")
+
+    true = r.ok == 1 or r.world_seq === 0
+
+    if r.ok == 0 or r.cells == [] do
+      true = r.duration_ms === 0 and r.radius_m === 0 and r.cells == []
+    else
+      true = r.duration_ms in 1..60_000 and r.radius_m in 1..64 and length(r.cells) <= 128
+
+      true =
+        Enum.all?(r.cells, fn %Session.ProspectCell{} = cell ->
+          cell.material_id in 1..65_535 and
+            Enum.all?([cell.x, cell.y, cell.z], &(&1 in -2_147_483_648..2_147_483_647))
+        end)
+
+      true = Enum.uniq_by(r.cells, &{&1.x, &1.y, &1.z}) == r.cells
+    end
 
     :ok
   end

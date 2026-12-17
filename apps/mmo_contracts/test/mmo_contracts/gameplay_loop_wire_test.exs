@@ -1,8 +1,8 @@
 defmodule MmoContracts.GameplayLoopWireTest do
   @moduledoc """
-  只测试（Hello 68 线契约单测）：
+  只测试（Hello 70 线契约单测）：
   验证控制流新增 8 帧（kind 43..50：物品查询/库存/制作/回执、探矿/回执、蓝图授权与法术抄本交易/回执）
-  的逐字节往返、截断拒绝、非法枚举/长度拒绝，以及旧版 Hello 67 在解码边界显式拒绝。
+  的逐字节往返、截断拒绝、非法枚举/长度拒绝，以及旧版 Hello 69 在解码边界显式拒绝。
   """
   use ExUnit.Case, async: true
   @moduletag :t0
@@ -125,14 +125,120 @@ defmodule MmoContracts.GameplayLoopWireTest do
     request_id: 13,
     ok: 1,
     reason: "ok",
-    found: 1,
-    material_id: 16,
-    ore_x: 8,
-    ore_y: 5,
-    ore_z: -7,
-    distance_m: 6.0,
-    direction: "东·同层"
+    world_seq: 42,
+    duration_ms: 10_000,
+    radius_m: 14,
+    cells: [
+      %Session.ProspectCell{x: 8, y: 5, z: -7, material_id: 15},
+      %Session.ProspectCell{x: 10, y: 4, z: -6, material_id: 16}
+    ]
   }
+
+  test "地脉透视 48 双端手算金样" do
+    bytes =
+      Base.decode16!(
+        "ff0001013000000051000000000000000100000000000000020000000000000003000000000000000d" <>
+          "0100026f6b000000000000002a00002710000e00020000000800000005fffffff9000f0000000a00000004fffffffa0010",
+        case: :lower
+      )
+
+    assert {:ok, @prospect_result} = Codec.decode(bytes)
+    assert {:ok, ^bytes} = Codec.encode(@prospect_result)
+  end
+
+  test "地脉透视编码拒绝位宽溢出，极值可往返" do
+    [cell, _] = @prospect_result.cells
+    edge = %{cell | x: -2_147_483_648, y: 2_147_483_647, material_id: 65_535}
+    max = 0xFFFF_FFFF_FFFF_FFFF
+    valid = %{@prospect_result | cells: [edge], request_id: max, world_seq: max}
+    {:ok, bytes} = Codec.encode(valid)
+    assert {:ok, ^valid} = Codec.decode(bytes)
+
+    for invalid <- [
+          %{valid | identity: %{@id | scene_epoch: -1}},
+          %{valid | request_id: max + 1},
+          %{valid | world_seq: -1},
+          %{valid | world_seq: max + 1},
+          %{valid | duration_ms: 0x1_0000_0001},
+          %{valid | radius_m: 65_537},
+          %{valid | cells: [%{edge | material_id: 65_537}]},
+          %{valid | cells: [%{edge | x: -2_147_483_649}]},
+          %{valid | cells: [%{edge | y: 2_147_483_648}]},
+          %{valid | cells: [%{edge | z: 2_147_483_648}]}
+        ] do
+      assert {:error, :invalid_m1_message} = Codec.encode(invalid)
+    end
+  end
+
+  test "地脉透视双向拒绝非法文本、超量、重复坐标和不自洽回执" do
+    hit = @prospect_result
+    [cell, other] = hit.cells
+    empty = %{hit | duration_ms: 0, radius_m: 0, cells: []}
+    failure = %{empty | ok: 0, reason: "no", world_seq: 0}
+
+    full = %{
+      hit
+      | duration_ms: 60_000,
+        radius_m: 64,
+        cells: for(x <- 1..128, do: %{cell | x: x})
+    }
+
+    for valid <- [%{hit | world_seq: 0}, empty, failure, full] do
+      {:ok, bytes} = Codec.encode(valid)
+      assert {:ok, ^valid} = Codec.decode(bytes)
+    end
+
+    # 两字节原因时，序号、时长、半径、计数、首格从整帧偏移 46、54、58、60、62 开始。
+    extra = %{cell | x: 129}
+    xyz = <<8::32, 5::32, -7::signed-32>>
+    entry = <<129::32, 5::32, -7::signed-32, 15::16>>
+
+    for {valid, invalid, offset, size, replacement} <- [
+          {hit, %{hit | ok: 2}, 41, 1, <<2>>},
+          {hit, %{hit | reason: "no"}, 44, 2, "no"},
+          {failure, %{failure | reason: "ok"}, 44, 2, "ok"},
+          {failure, %{failure | world_seq: 1}, 46, 8, <<1::64>>},
+          {failure, %{failure | duration_ms: 1}, 54, 4, <<1::32>>},
+          {failure, %{failure | radius_m: 1}, 58, 2, <<1::16>>},
+          {failure, %{failure | cells: [extra]}, 60, 2, <<1::16, entry::binary>>},
+          {empty, %{empty | duration_ms: 1}, 54, 4, <<1::32>>},
+          {empty, %{empty | radius_m: 1}, 58, 2, <<1::16>>},
+          {hit, %{hit | duration_ms: 0}, 54, 4, <<0::32>>},
+          {hit, %{hit | duration_ms: 60_001}, 54, 4, <<60_001::32>>},
+          {hit, %{hit | radius_m: 0}, 58, 2, <<0::16>>},
+          {hit, %{hit | radius_m: 65}, 58, 2, <<65::16>>},
+          {hit, %{hit | cells: [%{cell | material_id: 0}, other]}, 74, 2, <<0::16>>},
+          {hit, %{hit | cells: [cell, %{cell | material_id: 16}]}, 76, 12, xyz},
+          {full, %{full | cells: [extra | full.cells]}, 60, 2, <<129::16, entry::binary>>}
+        ] do
+      assert_rejected(valid, invalid, offset, size, replacement)
+    end
+
+    for text <- ["", String.duplicate("a", 129), <<255>>, "\uFFFE", "\uFFFF"] do
+      assert_rejected(
+        failure,
+        %{failure | reason: text},
+        42,
+        4,
+        <<byte_size(text)::16, text::binary>>
+      )
+    end
+  end
+
+  # 按手算偏移篡改合法帧，同步信封长度，确保反例确实到达字段校验。
+  defp assert_rejected(valid, invalid, offset, size, replacement) do
+    assert {:error, :invalid_m1_message} = Codec.encode(invalid)
+    {:ok, bytes} = Codec.encode(valid)
+
+    <<header::binary-size(5), _::32, head::binary-size(^offset - 9), _::binary-size(^size),
+      tail::binary>> = bytes
+
+    body = head <> replacement <> tail
+
+    assert {:error, :invalid_m1_message} =
+             Codec.decode(<<header::binary, byte_size(body)::32, body::binary>>)
+  end
+
   @license_action %Session.CreativeLicenseAction{
     identity: @id,
     request_id: 14,
@@ -189,20 +295,20 @@ defmodule MmoContracts.GameplayLoopWireTest do
     end
   end
 
-  test "Hello 69 协商通过并拒绝旧版 Hello 67" do
-    assert Codec.protocol_version() == 69
+  test "Hello 70 协商通过并拒绝旧版 Hello 69" do
+    assert Codec.protocol_version() == 70
 
     hello = %Session.Hello{
-      protocol_version: 69,
+      protocol_version: 70,
       kernel_id: <<1::256>>,
       profile_id: <<2::256>>
     }
 
     assert {:ok, packet} = Codec.encode(hello)
     bytes = IO.iodata_to_binary(packet)
-    <<prefix::binary-size(9), 69::16, tail::binary>> = bytes
+    <<prefix::binary-size(9), 70::16, tail::binary>> = bytes
     assert {:ok, ^hello} = Codec.decode(bytes)
-    assert {:error, :invalid_m1_message} = Codec.decode(prefix <> <<67::16>> <> tail)
+    assert {:error, :invalid_m1_message} = Codec.decode(prefix <> <<69::16>> <> tail)
   end
 
   test "Hello 67 新增 8 帧（kind 43..50）往返、大端信封与截断拒绝" do
@@ -281,17 +387,12 @@ defmodule MmoContracts.GameplayLoopWireTest do
       %{@item_result | count: 0},
       %{@item_result | ok: 0, reason: "bad", count: 0},
       %{@item_result | ok: 0, reason: "bad", world_seq: 0},
-      %{@prospect_result | material_id: 0},
-      %{@prospect_result | found: 0, material_id: 0},
-      %{@prospect_result | ok: 0, reason: "bad"},
       %{@license_result | new_spell_id: 77},
       %{@license_result | ok: 0, reason: "bad"},
       %{@license_result | action: 4, ok: 0, reason: "bad", licensed: 0, new_spell_id: 1},
       %{@item_result | ok: 2},
       %{@item_result | ok: 1, reason: "bad"},
       %{@item_result | ok: 0, reason: "ok"},
-      %{@prospect_result | found: 2},
-      %{@prospect_result | distance_m: -0.5},
       %{@license_action | action: 0},
       %{@license_action | action: 7},
       %{@license_action | target_id: ""},

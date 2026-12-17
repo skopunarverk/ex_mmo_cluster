@@ -809,6 +809,8 @@ defmodule VoxelRegion.World.Tools do
     result =
       with %{tools: tools} <- state.properties,
            {:ok, tool} <- Map.fetch(tools, id),
+           # 显像半径只供技能展示，不授予工具、放置或附件操作射程。
+           true <- tool["action"] != "magic.ore_sense",
            do: tool["range_macro"]
 
     if is_number(result), do: result, else: {:error, :invalid_tool}
