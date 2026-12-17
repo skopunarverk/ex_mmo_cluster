@@ -833,3 +833,195 @@ defmodule MmoContracts.Session.CreativeLicenseResult do
   ]
   defstruct @enforce_keys
 end
+
+defmodule MmoContracts.Session.SovereigntyZoneEntry do
+  @moduledoc "Hello 68 国家主权 32 m 行政单位格条目（与服务端全服统一 32 m 归属单位一致）。"
+  @enforce_keys [
+    :zx,
+    :zz,
+    :zone_id,
+    :security_tier,
+    :sovereign_id,
+    :tax_bps,
+    :name,
+    :sovereign_name
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.SovereigntyHubEntry do
+  @moduledoc "Hello 68 零安实体主权核心（SovHub）实时投影条目。"
+  @enforce_keys [
+    :hub_id,
+    :zone_id,
+    :zone_name,
+    :alliance_id,
+    :alliance_name,
+    :state,
+    :fuel_units,
+    :base_hourly_fuel,
+    :effective_hourly_fuel,
+    :alliance_hub_count,
+    :vuln_start_utc,
+    :vuln_end_utc,
+    :anchor_x,
+    :anchor_z,
+    :can_manage,
+    :can_contest,
+    :next_transition_text
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.GuildWarEntry do
+  @moduledoc "Hello 68 公会/联盟正式宣战实时条目。"
+  @enforce_keys [
+    :war_id,
+    :attacker_org_id,
+    :defender_org_id,
+    :attacker_name,
+    :defender_name,
+    :state,
+    :weekly_fee,
+    :locked_hostile,
+    :can_renew,
+    :phase_timer_text
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.FrozenPlotEntry do
+  @moduledoc "Hello 68 主权失守后进入 7 天冻结宽限期的保护区条目。"
+  @enforce_keys [
+    :grace_id,
+    :zone_name,
+    :holder_label,
+    :bounds_text,
+    :grace_remaining_hours,
+    :can_evacuate
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.PlotVaultEntry do
+  @moduledoc "Hello 68 已通过 VXPL 无损封存入安全寄存库的地块包只读条目。"
+  @enforce_keys [:vault_id, :zone_name, :label, :block_count, :payload_bytes, :reason_text]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.SovereigntyQuery do
+  @moduledoc "Hello 68 查询当前世界的 32 m 主权分区、SovHub、宣战、冻结地块与寄存库快照。"
+  @enforce_keys [:identity, :request_id, :world_id, :zone_x, :zone_z, :radius_units]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.SovereigntyView do
+  @moduledoc "Hello 68 主权权威视图快照（驱动客户端大地图非方形主权叠加、32 m 过境横幅与主权指挥台）。"
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :world_id,
+    :actor_chain_text,
+    :can_declare_war,
+    :current_utc_hour,
+    :zones,
+    :hubs,
+    :wars,
+    :frozen_plots,
+    :vaults
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.SovereigntyAction do
+  @moduledoc """
+  Hello 68 主权指挥台操作意图。动作 1 至 9 依次为补燃料、争夺、宣战、续费、撤离、重摆、圈地、退地、锚定。
+  动作 9 的 target_id 为分区，amount 为联盟付费初始燃料，param_a / param_b 为 X / Z，
+  text_param 为十进制整数 Y（空串表示零）。成功回执的 target_id 为新核心 ID。
+  """
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :world_id,
+    :action,
+    :target_id,
+    :amount,
+    :param_a,
+    :param_b,
+    :text_param
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.SovereigntyResult do
+  @moduledoc "Hello 68 主权指挥台操作权威回执。"
+  @enforce_keys [:identity, :request_id, :ok, :action, :reason, :target_id, :balance]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.OrgMemberEntry do
+  @moduledoc "组织治理成员条目。"
+  @enforce_keys [:cid, :name, :role_id, :role_name, :priority, :is_leader]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.OrgRoleEntry do
+  @moduledoc "组织治理职位条目。"
+  @enforce_keys [:role_id, :system_key, :name, :priority, :is_default, :permissions_mask]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.OrgStandingEntry do
+  @moduledoc "组织治理外交条目。"
+  @enforce_keys [:target_org_id, :target_name, :target_kind, :relation, :locked]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.OrgDirectoryEntry do
+  @moduledoc "组织治理目录条目。"
+  @enforce_keys [:org_id, :name, :kind, :sovereign_id]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.OrgQuery do
+  @moduledoc "组织治理查询。"
+  @enforce_keys [:identity, :request_id]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.OrgView do
+  @moduledoc "组织治理权威视图。"
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :guild_id,
+    :guild_name,
+    :guild_tax_bps,
+    :guild_treasury,
+    :alliance_id,
+    :alliance_name,
+    :alliance_kind,
+    :alliance_treasury,
+    :is_alliance_executor,
+    :my_role_id,
+    :my_role_name,
+    :my_permissions_mask,
+    :members,
+    :roles,
+    :standings,
+    :known_orgs
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.OrgAction do
+  @moduledoc "组织治理动作。"
+  @enforce_keys [:identity, :request_id, :action, :target_id, :secondary_id, :value, :text_param]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.OrgResult do
+  @moduledoc "组织治理回执。"
+  @enforce_keys [:identity, :request_id, :ok, :action, :reason, :target_id, :balance]
+  defstruct @enforce_keys
+end

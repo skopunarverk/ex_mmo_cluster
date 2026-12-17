@@ -8,6 +8,96 @@ defmodule MmoContracts.SovereigntyHubTest do
 
   alias MmoContracts.SovereigntyHub
 
+  test "变费率按原价结转半单位，余量不足在第二段的首个耗尽秒断供" do
+    t = ~U[2026-12-12 12:00:00Z]
+
+    hub =
+      SovereigntyHub.new(%{
+        world_id: "qinglan",
+        zone_id: 1,
+        alliance_id: 1,
+        anchor: {0, 0, 0},
+        fuel_units: 85,
+        now_utc: t,
+        anchoring_seconds: 0,
+        base_hourly_fuel: 78
+      })
+
+    {half, _} = SovereigntyHub.advance(hub, DateTime.add(t, 1800), 2)
+    assert half.fuel_units == 37
+    assert half.fuel_remainder == 1800
+    assert half.fuel_updated_at == DateTime.add(t, 1800)
+    {empty, [:entered_low_fuel]} = SovereigntyHub.advance(half, DateTime.add(t, 3600), 1)
+    assert %{state: :low_fuel, fuel_units: 0, fuel_remainder: 0} = empty
+    assert empty.fuel_updated_at == DateTime.add(t, 3485)
+    {funded, []} = SovereigntyHub.advance(%{half | fuel_units: 52}, DateTime.add(t, 3600), 1)
+    assert %{fuel_units: 13, fuel_remainder: 1800} = funded
+  end
+
+  test "78 每小时的日账与分拍无关，小余量在首个耗尽秒进入断供" do
+    t = ~U[2026-12-12 12:00:00Z]
+
+    hub =
+      SovereigntyHub.new(%{
+        world_id: "qinglan",
+        zone_id: 1,
+        alliance_id: 1,
+        anchor: {0, 0, 0},
+        fuel_units: 10000,
+        now_utc: t,
+        anchoring_seconds: 0,
+        base_hourly_fuel: 78
+      })
+
+    for step <- [60, 3600, 86400] do
+      result =
+        Enum.reduce(1..div(86400, step), hub, fn i, h ->
+          elem(SovereigntyHub.advance(h, DateTime.add(t, i * step), 1), 0)
+        end)
+
+      assert result.fuel_units == 8128
+      assert result.fuel_updated_at == DateTime.add(t, 86400)
+    end
+
+    {low, _} = SovereigntyHub.advance(%{hub | fuel_units: 1}, DateTime.add(t, 600), 1)
+    assert low.fuel_updated_at == DateTime.add(t, 47)
+  end
+
+  test "零库存守住争夺仍按原来的断供截止期失效" do
+    t = ~U[2026-12-12 12:00:00Z]
+
+    hub =
+      SovereigntyHub.new(%{
+        world_id: "qinglan",
+        zone_id: 1,
+        alliance_id: 1,
+        anchor: {0, 0, 0},
+        fuel_units: 0,
+        now_utc: t,
+        anchoring_seconds: 0
+      })
+
+    {low, _} = SovereigntyHub.advance(hub, t, 1)
+    {:ok, contested} = SovereigntyHub.start_contest(low, 2, t)
+    {defended, _} = SovereigntyHub.advance(contested, DateTime.add(t, 7200), 1)
+    assert defended == low
+    assert {%{state: :expired}, _} = SovereigntyHub.advance(contested, low.next_transition_at, 1)
+  end
+
+  test "面积阶梯、计费进位和核心易伤状态" do
+    assert Enum.map([0, 1, 8, 9, 126, 432], &SovereigntyHub.base_hourly_fuel_for_units/1) ==
+             [100, 25, 25, 26, 40, 78]
+
+    assert Enum.map([199, 200, 360, 361], &SovereigntyHub.territory_scale_tier/1) ==
+             [:outpost, :domain, :domain, :heartland]
+
+    for state <- [:anchoring, :low_fuel, :contested],
+        do: assert(SovereigntyHub.core_vulnerable?(%{state: state}))
+
+    for state <- [:active, :transferring, :expired],
+        do: refute(SovereigntyHub.core_vulnerable?(%{state: state}))
+  end
+
   test "边际递增燃料公式随联盟核心数量单调递增，避免无成本寡头圈地" do
     assert SovereigntyHub.hourly_fuel_cost(1, 100) == 100
     assert SovereigntyHub.hourly_fuel_cost(2, 100) == 125
@@ -44,6 +134,10 @@ defmodule MmoContracts.SovereigntyHubTest do
       })
 
     assert hub.state == :anchoring
+
+    assert {:ok, %{state: :expired}, [{:revoke_sovereignty, 50, :core_destroyed}]} =
+             SovereigntyHub.destroy_core(hub, nil, t0)
+
     assert hub.next_transition_at == ~U[2026-12-15 00:00:00Z]
 
     # 12 小时仍在锚定中

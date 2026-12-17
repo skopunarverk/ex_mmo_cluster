@@ -27,6 +27,25 @@ defmodule MmoContracts.SovereigntyHub do
   @default_base_hourly_fuel 100
   @default_window %{start_hour_utc: 12, duration_hours: 2}
 
+  @doc "按 32 米行政单元数区分小型前哨、标准领地和核心大领。"
+  def territory_scale_tier(n) when is_integer(n) and n >= 0 do
+    cond do
+      n < 200 -> :outpost
+      n <= 360 -> :domain
+      true -> :heartland
+    end
+  end
+
+  @doc "每小时固定基座加每八格一单位；无格数时沿用默认账单。"
+  def base_hourly_fuel_for_units(0), do: @default_base_hourly_fuel
+  def base_hourly_fuel_for_units(n) when is_integer(n) and n > 0, do: 24 + div(n + 7, 8)
+
+  @doc "只有锚定中、断供或争夺中的核心允许物理破坏。"
+  def core_vulnerable?(%{state: state}), do: state in [:anchoring, :low_fuel, :contested]
+
+  @doc "核心使用 priv/voxim_materials.json 的实体石材 stone（阻挡移动）。"
+  def core_voxel_material, do: 11
+
   @doc "默认攻防易伤窗口（UTC 12:00 起 2 小时 = 北京时间 20:00–22:00）。"
   @spec default_window() :: window()
   def default_window, do: @default_window
@@ -86,6 +105,7 @@ defmodule MmoContracts.SovereigntyHub do
       anchor: Map.fetch!(attrs, :anchor),
       state: :anchoring,
       fuel_units: max(Map.get(attrs, :fuel_units, 0), 0),
+      fuel_remainder: 0,
       base_hourly_fuel: Map.get(attrs, :base_hourly_fuel, @default_base_hourly_fuel),
       fuel_updated_at: now,
       next_transition_at: DateTime.add(now, anchor_sec, :second),
@@ -106,6 +126,31 @@ defmodule MmoContracts.SovereigntyHub do
     {hub, win_events} = apply_pending_window(hub, now_utc)
     do_advance(hub, now_utc, alliance_hub_count, win_events)
   end
+
+  @doc "按当前联盟规模把本段终点收窄到下一次状态变化。只在本段内构造燃尽时间，避免超长库存越过日期上界。"
+  @spec segment_end(map(), pos_integer(), DateTime.t()) :: DateTime.t()
+  def segment_end(%{state: :active} = hub, count, limit) do
+    seconds = depletion_seconds(hub, hourly_fuel_cost(count, hub.base_hourly_fuel))
+
+    if seconds <= DateTime.diff(limit, hub.fuel_updated_at, :second),
+      do: DateTime.add(hub.fuel_updated_at, seconds, :second),
+      else: limit
+  end
+
+  def segment_end(%{state: :contested, fuel_units: 0} = hub, _, limit) do
+    Enum.min([limit, hub.next_transition_at, low_fuel_deadline(hub)], DateTime)
+  end
+
+  def segment_end(%{state: state, next_transition_at: %DateTime{} = due}, _, limit)
+      when state in [:anchoring, :low_fuel, :contested], do: Enum.min([due, limit], DateTime)
+
+  def segment_end(_, _, limit), do: limit
+
+  defp depletion_seconds(hub, rate),
+    do: div(hub.fuel_units * 3_600 - hub.fuel_remainder + rate - 1, rate)
+
+  defp low_fuel_deadline(hub),
+    do: DateTime.add(hub.fuel_updated_at, @low_fuel_grace_seconds, :second)
 
   @doc "向主权核心补充燃料；若当前处于 `:low_fuel` 断供预警且补充后余量 > 0，立即恢复 `:active`。"
   @spec refuel(map(), pos_integer(), DateTime.t()) :: {:ok, map()} | {:error, atom()}
@@ -184,22 +229,17 @@ defmodule MmoContracts.SovereigntyHub do
 
   def start_contest(_hub, _attacker, _now, _opts), do: {:error, :hub_not_contestable}
 
-  @doc "主权核心体素结构被物理摧毁时的权威结算：立即转 `:expired` 并发出主权剥夺事件（锚定期被毁不触发剥夺）。"
+  @doc "主权核心体素结构被物理摧毁时的权威结算：立即转 `:expired` 并发出主权剥夺事件（含锚定期）。"
   @spec destroy_core(map(), pos_integer() | nil, DateTime.t()) ::
           {:ok, map(), [event()]} | {:error, atom()}
   def destroy_core(%{state: :expired}, _destroyer, _now), do: {:error, :hub_expired}
-
-  def destroy_core(%{state: :anchoring} = hub, _destroyer, %DateTime{} = now_utc) do
-    {:ok,
-     %{hub | state: :expired, fuel_units: 0, fuel_updated_at: now_utc, next_transition_at: nil},
-     []}
-  end
 
   def destroy_core(hub, _destroyer, %DateTime{} = now_utc) do
     updated = %{
       hub
       | state: :expired,
         fuel_units: 0,
+        fuel_remainder: 0,
         fuel_updated_at: now_utc,
         next_transition_at: nil,
         contest_attacker_id: nil
@@ -258,38 +298,33 @@ defmodule MmoContracts.SovereigntyHub do
   defp do_advance(%{state: :active} = hub, now_utc, count, events) do
     elapsed = max(DateTime.diff(now_utc, hub.fuel_updated_at, :second), 0)
     hourly = hourly_fuel_cost(count, hub.base_hourly_fuel)
-    needed = div(elapsed * hourly, 3_600)
 
-    cond do
-      needed <= 0 ->
-        {hub, Enum.reverse(events)}
+    total = hub.fuel_remainder + elapsed * hourly
+    consumed = div(total, 3_600)
 
-      needed < hub.fuel_units ->
-        # 仅推进到已扣整单位燃料对应的精确秒数，避免零散 tick 丢失余数时间
-        paid_seconds = div(needed * 3_600, hourly)
+    if consumed < hub.fuel_units do
+      # 时钟只跨过完整秒，亚秒留在时间轴上；已计费的分子余数始终按旧费率保留。
+      updated = %{
+        hub
+        | fuel_units: hub.fuel_units - consumed,
+          fuel_remainder: rem(total, 3_600),
+          fuel_updated_at: DateTime.add(hub.fuel_updated_at, elapsed, :second)
+      }
 
-        next_hub = %{
-          hub
-          | fuel_units: hub.fuel_units - needed,
-            fuel_updated_at: DateTime.add(hub.fuel_updated_at, paid_seconds, :second)
-        }
+      {updated, Enum.reverse(events)}
+    else
+      depleted_at = DateTime.add(hub.fuel_updated_at, depletion_seconds(hub, hourly), :second)
 
-        {next_hub, Enum.reverse(events)}
+      depleted = %{
+        hub
+        | state: :low_fuel,
+          fuel_units: 0,
+          fuel_remainder: 0,
+          fuel_updated_at: depleted_at,
+          next_transition_at: DateTime.add(depleted_at, @low_fuel_grace_seconds, :second)
+      }
 
-      true ->
-        # 燃料恰好在 depleted_at 耗尽，随后进入 72h 断供宽限期，再继续向 now_utc 推演
-        seconds_until_empty = div(hub.fuel_units * 3_600, hourly)
-        depleted_at = DateTime.add(hub.fuel_updated_at, seconds_until_empty, :second)
-
-        next_hub = %{
-          hub
-          | state: :low_fuel,
-            fuel_units: 0,
-            fuel_updated_at: depleted_at,
-            next_transition_at: DateTime.add(depleted_at, @low_fuel_grace_seconds, :second)
-        }
-
-        do_advance(next_hub, now_utc, count, [:entered_low_fuel | events])
+      do_advance(depleted, now_utc, count, [:entered_low_fuel | events])
     end
   end
 
@@ -299,6 +334,7 @@ defmodule MmoContracts.SovereigntyHub do
         hub
         | state: :expired,
           fuel_units: 0,
+          fuel_remainder: 0,
           fuel_updated_at: due,
           next_transition_at: nil
       }
@@ -310,13 +346,16 @@ defmodule MmoContracts.SovereigntyHub do
   end
 
   defp do_advance(%{state: :contested, next_transition_at: due} = hub, now_utc, count, events) do
-    if due != nil and DateTime.compare(now_utc, due) != :lt do
+    grace = low_fuel_deadline(hub)
+    out = hub.fuel_units == 0
+
+    if DateTime.compare(now_utc, due) != :lt or (out and DateTime.compare(now_utc, grace) != :lt) do
       defended = %{
         hub
-        | state: :active,
+        | state: if(out, do: :low_fuel, else: :active),
           contest_attacker_id: nil,
-          fuel_updated_at: due,
-          next_transition_at: nil
+          fuel_updated_at: if(out, do: hub.fuel_updated_at, else: due),
+          next_transition_at: if(out, do: grace)
       }
 
       do_advance(defended, now_utc, count, [:contest_defended | events])

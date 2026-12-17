@@ -132,6 +132,8 @@ defmodule WorldServer.SovereigntySupervisorAndCliTest do
           world_id: "qinglan",
           zone_id: 50,
           anchor: {10, 4, 10},
+          # 固定一小时耗尽的测试前提，面积账单另由 Wire 场景验证。
+          base_hourly_fuel: 100,
           initial_fuel: 99,
           vulnerability_window: %{start_hour_utc: 20, duration_hours: 2}
         },
@@ -153,6 +155,7 @@ defmodule WorldServer.SovereigntySupervisorAndCliTest do
     # CLI.inspect_zone 联合输出分区主权与绑定的 SovHub 实时状态
     z = CLI.inspect_zone("qinglan", {10, 10}, cli_opts)
     assert z.zone_id == 50
+    assert %{unit_count: 1, scale_tier: :outpost} = z
     assert z.sovereign_id == ctx.alliance.id
     assert z.hub.state == :active
     assert z.hub.fuel_units == 100

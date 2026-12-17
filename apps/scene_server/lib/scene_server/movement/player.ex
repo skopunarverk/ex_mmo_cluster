@@ -5,7 +5,7 @@ defmodule SceneServer.Movement.Player do
   require Logger
   alias MmoContracts.{Session, Movement, Voxel, Weather}
   alias SceneServer.Movement.{InputSlots, CollisionUpdates, Replication, Clock, PlayerWire}
-  alias MmoContracts.Harm
+  alias SceneServer.Movement.CombatAccess
   alias VoxelRegion.CollisionStream
   alias SceneServer.Body
   alias SceneServer.Body.Snapshot
@@ -586,6 +586,7 @@ defmodule SceneServer.Movement.Player do
           |> Map.merge(ingress)
           |> Map.merge(%{
             action_key: key,
+            legality_resolver: Map.get(state.config, :legality_resolver),
             life_generation: state.life_generation,
             scene: state.scene,
             refresh: &__MODULE__.tool_context/2
@@ -615,24 +616,21 @@ defmodule SceneServer.Movement.Player do
       ) do
     {:reply,
      {:ok,
-      %{
+      Map.merge(combat_target(state), %{
         player: self(),
-        id: state.id,
         identity: state.identity,
         life_generation: state.life_generation,
-        position: state.state.position,
         # 该确认位置对应的模拟 tick；只进 voxel_area_tool 观察日志。
         sim_tick: state.simulation_tick,
         velocity: state.state.velocity,
         profile: state.config.profile,
-        scope: Map.get(state.config, :combat_scope),
         status: state.body.status,
         # 局部接触组织块此刻的温度（含已收未推进的组织热）与热容：结构命中人物时 World 按它把热份额至多加热到
         # T_port（魔法 v2 切片 5，Q5-2）。
         tissue_k: state.body.tissue_k + state.body_heat.tissue_j / Body.tissue_capacity_j_per_k(),
         tissue_c_j_per_k: Body.tissue_capacity_j_per_k(),
         body: if(state.id == body_for, do: Body.report(state.body, 1.0), else: nil)
-      }}, state}
+      })}, state}
   end
 
   def handle_call({:hit_context, _}, _, state), do: {:reply, {:error, :invalid_state}, state}
@@ -664,12 +662,7 @@ defmodule SceneServer.Movement.Player do
       not state.ready or state.transfer != nil or state.failure != nil ->
         {:reply, {:error, :invalid_state}, state}
 
-      not bypass_harm? and
-          not Harm.permitted?(
-            Map.get(state.config, :combat_scope),
-            effect.actor.position,
-            state.state.position
-          ) ->
+      not bypass_harm? and not effect_permitted?(state, effect.actor) ->
         {:reply, {:error, :combat_not_permitted}, state}
 
       # 权限查询也可能等待。只限制首次接纳，已排队冲量和已有回执沿用原语义。
@@ -1801,6 +1794,22 @@ defmodule SceneServer.Movement.Player do
     })
 
     {{:ok, cut}, %{state | transfer: :sealed}}
+  end
+
+  defp combat_target(state) do
+    %{
+      id: state.id,
+      position: state.state.position,
+      scope: Map.get(state.config, :combat_scope),
+      kind: controller(state),
+      guild_id: get_in(state, [:profile, :guild, :id]),
+      nation_id: get_in(state, [:profile, :nation, :id])
+    }
+  end
+
+  defp effect_permitted?(state, actor) do
+    world = Map.get(state, :authority_ref) || Map.get(state, :food_receipt_ref)
+    CombatAccess.permitted?(world, actor, combat_target(state), Map.get(state.config, :legality_resolver))
   end
 
   # 作用按类型结算（§1.1 响应各一处）：工具冲击 → 唯一机械外伤曲线 Body.mechanical_impact/2（切片 1 暂不施加 impulse_ns，留切片 2）；

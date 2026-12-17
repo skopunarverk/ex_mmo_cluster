@@ -78,6 +78,16 @@ defmodule WorldServer.PlotProtection do
     GenServer.call(server, {:evacuate_plot, grace_record_id, actor}, 300_000)
   end
 
+  @doc "按主权服务配置解析目标世界，供未携带会话引用的单位格操作使用。"
+  def resolve_world(server \\ __MODULE__, world_id) do
+    GenServer.call(server, {:resolve_world, world_id})
+  end
+
+  @doc "将未取出的建筑包重摆到持有人合法地块，省略高度时沿用原盒底。"
+  def restore_vault(server \\ __MODULE__, vault_id, actor, target_origin, opts \\ []) do
+    GenServer.call(server, {:restore_vault, vault_id, actor, target_origin, opts}, 300_000)
+  end
+
   @doc "新主权方（或运维审批）在宽限期内为冻结地块办理续租解冻，恢复为 `:active`。"
   @spec renew_lease(GenServer.server(), pos_integer()) :: {:ok, map()} | {:error, term()}
   def renew_lease(server \\ __MODULE__, grace_record_id)
@@ -120,7 +130,8 @@ defmodule WorldServer.PlotProtection do
         state
       ) do
     now_utc = Keyword.get(opts, :now_utc, DateTime.utc_now())
-    expires_at = DateTime.add(now_utc, state.grace_period_seconds, :second)
+    grace = if reason == :core_destroyed, do: 72 * 3600, else: state.grace_period_seconds
+    expires_at = DateTime.add(now_utc, grace, :second)
     boxes = Sovereignty.zone_boxes(state.sovereignty_server, world_id, zone_id)
 
     reply =
@@ -128,6 +139,8 @@ defmodule WorldServer.PlotProtection do
            {:ok, %{frozen_regions: frozen}} <-
              World.freeze_protection_regions(world_ref, boxes,
                grace_expires_at: expires_at,
+               recover: Keyword.get(opts, :recover, false),
+               freeze_through_seq: opts[:freeze_through_seq],
                reason: reason
              ) do
         records =
@@ -168,6 +181,24 @@ defmodule WorldServer.PlotProtection do
     {:reply, reply, state}
   end
 
+  def handle_call({:resolve_world, world_id}, _from, state) do
+    {:reply, state.world_resolver.(world_id), state}
+  end
+
+  def handle_call({:restore_vault, id, actor, origin, opts}, _from, state) do
+    result = restore(state, id, actor, origin, opts)
+
+    case result do
+      {:ok, receipt} ->
+        Logger.info("plot_vault_restored vault_id=#{id} seq=#{receipt.seq} box=#{inspect(receipt.box)}")
+
+      {:error, reason} ->
+        Logger.warning("plot_vault_restore_failed vault_id=#{id} origin=#{inspect(origin)} reason=#{inspect(reason)}")
+    end
+
+    {:reply, result, state}
+  end
+
   def handle_call({:renew_lease, grace_record_id}, _from, state) do
     reply =
       with %{} = record <- PlotVaults.get_grace_record(grace_record_id) || {:error, :grace_record_not_found},
@@ -190,6 +221,44 @@ defmodule WorldServer.PlotProtection do
     _ = run_expiry_scan(state, now_utc)
     {:reply, :ok, state}
   end
+
+  defp restore(state, id, actor, origin, opts) do
+    with true <- (is_integer(id) and id in 1..9_223_372_036_854_775_807) || {:error, :vault_not_found},
+         %{} = vault <- PlotVaults.get_vault(id) || {:error, :vault_not_found},
+         true <- vault.status == :stored || {:error, :vault_already_restored},
+         :ok <- authorize_plot_owner(vault.holder, actor),
+         true <- Keyword.get(opts, :world_id, vault.world_id) == vault.world_id || {:error, :world_mismatch},
+         {:ok, world} <- restore_world(state, vault.world_id, opts[:world_ref]),
+         {:ok, parcel} <- ParcelCodec.decode(vault.vxpl_bytes),
+         true <- parcel.box == vault.box || {:error, :vault_box_mismatch},
+         {:ok, delta, rect} <- translation(parcel.box, origin),
+         zones = Sovereignty.zones_for_rect(state.sovereignty_server, vault.world_id, rect),
+         :ok <- MmoContracts.Sovereignty.evaluate_restore(zones, actor, rect, elem(vault.holder, 0)),
+         # 日志提交与数据库更新之间若中断，换落点重试也只能读回首次安装回执。
+         key = "plot_vault:#{vault.world_id}:#{id}",
+         {:ok, receipt} <- World.parcel_install(world, key, parcel, delta, vault_holder: vault.holder),
+         {:ok, _} <- PlotVaults.mark_vault_restored(id),
+         true <- receipt.delta == delta || {:error, :vault_already_restored} do
+      {:ok, Map.put(receipt, :vault_id, id)}
+    end
+  rescue
+    error in [Postgrex.Error, DBConnection.ConnectionError] ->
+      {:error, {:vault_storage_failed, Exception.message(error)}}
+  catch
+    :exit, reason -> {:error, {:restore_unavailable, reason}}
+  end
+
+  defp restore_world(state, world_id, nil), do: state.world_resolver.(world_id)
+  defp restore_world(_, _, world), do: {:ok, world}
+
+  # Parcel 以源世界坐标保存格、实例与附件，统一传位移量；分区查询使用闭区间。
+  defp translation({{x, y, z}, {x1, _, z1}}, {tx, ty, tz})
+       when is_integer(tx) and (is_nil(ty) or is_integer(ty)) and is_integer(tz) do
+    delta = {tx - x, (ty || y) - y, tz - z}
+    {:ok, delta, {{tx, tz}, {tx + x1 - x - 1, tz + z1 - z - 1}}}
+  end
+
+  defp translation(_, _), do: {:error, :invalid_target_origin}
 
   defp run_expiry_scan(state, now_utc) do
     PlotVaults.list_expired_frozen_records(now_utc)
@@ -258,10 +327,21 @@ defmodule WorldServer.PlotProtection do
     end
   end
 
-  defp default_world_resolver(_world_id) do
+  @doc "按行政世界标识定位主世界或在线浮空岛。"
+  def default_world_resolver("qinglan") do
     if Process.whereis(VoxelRegion.World),
       do: {:ok, VoxelRegion.World},
       else: {:error, :world_not_running}
+  end
+
+  def default_world_resolver(world_id) do
+    with server when not is_nil(server) <- WorldServer.FloatingIsland.active(),
+         %{island: %{id: ^world_id}, island_world: world} when not is_nil(world) <-
+           WorldServer.FloatingIsland.routing_info(server) do
+      {:ok, world}
+    else
+      _ -> {:error, :world_not_found}
+    end
   end
 
   defp schedule_tick(:disabled), do: :ok

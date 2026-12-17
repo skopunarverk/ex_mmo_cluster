@@ -74,8 +74,8 @@ defmodule WorldServer.OrgsSyncTest do
     {:ok, p101} = OnlinePlayerStub.start_link(101, Orgs.profile(Repo.get!(Character, 101)))
     {:ok, p102} = OnlinePlayerStub.start_link(102, Orgs.profile(Repo.get!(Character, 102)))
 
-    owners = %{101 => %{pid: p101}, 102 => %{pid: p102}}
-    sync_opts = [lookup_owners_fn: fn ids -> Map.take(owners, ids) end]
+    owners = %{101 => %{player: p101}, 102 => %{player: p102}}
+    sync_opts = [lookup_players_fn: fn ids -> {:ok, Map.take(owners, ids)} end]
 
     guild_plot =
       Protection.apply(Protection.new(), %{

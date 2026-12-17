@@ -106,6 +106,7 @@ defmodule VoxelRegion.World.Edits do
   defp written(state, _level, _cell), do: state
 
   # `principal` 是这笔提交的主体，提交入口按它检查写集（`Log.append_journal/3`）。
+  @doc "提交主体的逐格写集，统一经几何守卫与日志写集授权后发布。"
   def apply_batch(
          state,
          principal,
@@ -405,7 +406,9 @@ defmodule VoxelRegion.World.Edits do
                      {:ok,{m,_},_}=cell_value(state,0,c); MmoContracts.VoxelMaterialCatalog.cell_code(m) != 0
                    end))),
                  collided = System.monotonic_time(:microsecond),
-                 :ok <- append_journal(before, state, principal, txn, afterimages, all, liquid_dirty, attachment_keys, removed_cells, canopy_keys) do
+                 :ok <- commit_geometry(state, principal, geometry_changed, fn ->
+                   append_journal(before, state, principal, txn, afterimages, all, liquid_dirty, attachment_keys, removed_cells, canopy_keys)
+                 end) do
               appended = System.monotonic_time(:microsecond)
               state = Log.remember_entry(state, txn)
               Observation.fanout(state, txn)
@@ -433,6 +436,62 @@ defmodule VoxelRegion.World.Edits do
         end
     end
     end
+  end
+
+  @doc "宏格批次与整区后像共用的 L0 提交边界，成功追加日志后才发布该序号。"
+  def commit_geometry(state, principal, changed, append) do
+    modified = modified_edits(state, changed)
+    with :ok <- guard_edits(state, modified, principal),
+         :ok <- append.() do
+      notify_edits(state, modified, principal)
+      :ok
+    end
+  end
+
+  @doc "损伤在尚未删格时也遵守同一格的破坏权限。"
+  def guard_damage(state, _, _) when not is_map_key(state, :voxel_edit_guard_fn), do: :ok
+  def guard_damage(state, cell, principal), do: guard_edits(state, [{cell, 0}], principal)
+
+  # 只传实际改变的宏格，过滤无效写入和仅液量变化；未配置时不构造列表。
+  defp modified_edits(%{voxel_edit_guard_fn: nil, on_voxels_committed_fn: nil}, _), do: []
+
+  defp modified_edits(state, changed) do
+    for {0, coord} <- Enum.uniq(changed) do
+      {material, _} = Map.fetch!(state.overlay, {0, coord})
+      {coord, material}
+    end
+  end
+
+  defp guard_edits(_, [], _), do: :ok
+  defp guard_edits(%{voxel_edit_guard_fn: nil}, _, _), do: :ok
+
+  defp guard_edits(state, edits, principal) do
+    case state.voxel_edit_guard_fn.(state.world_id, edits, principal) do
+      :ok -> :ok
+      {:error, _} = error -> error
+    end
+  catch
+    kind, reason ->
+      Logger.error(
+        "voxel_guard_failed world_id=#{state.world_id} kind=#{kind} reason=#{inspect(reason)}"
+      )
+
+      {:error, :voxel_guard_unavailable}
+  end
+
+  defp notify_edits(_, [], _), do: :ok
+  defp notify_edits(%{on_voxels_committed_fn: nil}, _, _), do: :ok
+
+  defp notify_edits(state, edits, principal) do
+    observer = state.on_voxels_committed_fn
+    if is_function(observer, 4),
+      do: :ok = observer.(state.world_id, edits, principal, state.seq),
+      else: :ok = observer.(state.world_id, edits, principal)
+  catch
+    kind, reason ->
+      Logger.error(
+        "voxel_observer_failed world_id=#{state.world_id} seq=#{state.seq} kind=#{kind} reason=#{inspect(reason)}"
+      )
   end
 
   # 持久日志的表示：区域后像只因液体数量变化而产生（无附件、实例、细化、移除）时，日志改记变化格——

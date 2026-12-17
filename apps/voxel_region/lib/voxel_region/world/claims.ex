@@ -410,8 +410,13 @@ defmodule VoxelRegion.World.Claims do
     grace_expires_at = Keyword.get(opts, :grace_expires_at)
     reason = Keyword.get(opts, :reason, :sovereignty_lost)
 
+    replay = Keyword.get(opts, :recover, false)
+    through_seq = Keyword.get(opts, :freeze_through_seq)
+
+    # 区域 ID 首项为创建事务序号。老待办若没有失守序号，只能补已冻结记录。
     matched =
-      for {id, region} <- state.protection.regions,
+      for {{birth, _} = id, region} <- state.protection.regions,
+          if(is_integer(through_seq), do: birth <= through_seq, else: not replay),
           freezable_holder?(region.holder),
           Map.get(region, :lifecycle, :active) != :frozen_grace,
           region_matches_targets?(id, region, targets) do
@@ -424,26 +429,34 @@ defmodule VoxelRegion.World.Claims do
         {id, updated}
       end
 
+    # 失守回放只补同一事发时间的既有冻结，不能延长旧宽限或重复写 World。
+    recovered =
+      if replay do
+        for {{birth, _} = id,
+             %{
+               lifecycle: :frozen_grace,
+               grace_expires_at: %DateTime{} = deadline,
+               freeze_reason: ^reason
+             } = r} <-
+              state.protection.regions,
+            is_nil(through_seq) or birth <= through_seq,
+            DateTime.compare(deadline, grace_expires_at) == :eq,
+            region_matches_targets?(id, r, targets),
+            do: frozen_summary(id, r)
+      else
+        []
+      end
+
     case matched do
       [] ->
-        {:reply, {:ok, %{seq: state.seq, frozen_regions: []}}, state}
+        {:reply, {:ok, %{seq: state.seq, frozen_regions: recovered}}, state}
 
       entries ->
         delta = Map.new(entries)
 
         case commit_protection(before, state, :operator, delta) do
           {:reply, {:ok, seq}, next} ->
-            summary =
-              Enum.map(entries, fn {id, r} ->
-                %{
-                  region_id: id,
-                  holder: r.holder,
-                  min: r.min,
-                  max: r.max,
-                  grace_expires_at: r.grace_expires_at,
-                  freeze_reason: r.freeze_reason
-                }
-              end)
+            summary = recovered ++ Enum.map(entries, fn {id, r} -> frozen_summary(id, r) end)
 
             {:reply, {:ok, %{seq: seq, frozen_regions: summary}}, next}
 
@@ -451,6 +464,12 @@ defmodule VoxelRegion.World.Claims do
             other
         end
     end
+  end
+
+  defp frozen_summary(id, region) do
+    region
+    |> Map.take([:holder, :min, :max, :grace_expires_at, :freeze_reason])
+    |> Map.put(:region_id, id)
   end
 
   @doc "将处于 `:frozen_grace` 的保护区解冻恢复为 `:active`（用于新主权方续租或补缴欠费）。"

@@ -48,7 +48,7 @@ defmodule DataService.Schema.OrgStanding do
     standing
     |> cast(attrs, [:from_org_id, :to_org_id, :relation, :locked, :source])
     |> validate_required([:from_org_id, :to_org_id, :relation, :source])
-    |> validate_inclusion(:relation, ["friendly", "neutral", "hostile"])
+    |> validate_inclusion(:relation, ["allied", "friendly", "neutral", "hostile"])
   end
 end
 

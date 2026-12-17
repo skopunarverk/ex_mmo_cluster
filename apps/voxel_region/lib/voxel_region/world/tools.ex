@@ -386,7 +386,12 @@ defmodule VoxelRegion.World.Tools do
               |> Map.merge(Observation.operation_metadata(before, actor, request, 0, target))
               |> VoxelRegion.World.Interactions.settle(state)
 
-            case Log.append_log(before, state, txn, VoxelRegion.Access.character_principal(actor)) do
+            principal = VoxelRegion.Access.character_principal(actor)
+            result =
+              with :ok <- Edits.guard_damage(state, Damage.macro(target), principal),
+                   do: Log.append_log(before, state, txn, principal)
+
+            case result do
               :ok ->
                 state = Log.remember_entry(state, txn)
                 Observation.fanout(state, txn)

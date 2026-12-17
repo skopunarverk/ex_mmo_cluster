@@ -29,7 +29,13 @@ defmodule WorldServer.Sovereignty.CLI do
         nil
       end
 
-    Map.put(zone, :hub, hub)
+    count = Sovereignty.zone_unit_count(sov_server, world_id, zone.zone_id)
+
+    Map.merge(zone, %{
+      hub: hub,
+      unit_count: count,
+      scale_tier: MmoContracts.SovereigntyHub.territory_scale_tier(count)
+    })
   end
 
   @doc "列出指定世界全部未失效的零安主权核心（含燃料余量、易伤窗口与下次跃迁时间）。"

@@ -266,8 +266,12 @@ defmodule VoxelRegion.World.Liquids do
           if map_size(water)==0 do
             s
           else
-            {:ok,s}=commit_liquid(s,:system,water,%{liquid_wake: false,liquid_material: material})
-            s
+            case commit_liquid(s, :system, water, %{liquid_wake: false, liquid_material: material}) do
+              {:ok, next} -> next
+              {:error, reason} ->
+                Logger.error("voxel_liquid_adoption_rejected seq=#{s.seq} reason=#{inspect(reason)}")
+                s
+            end
           end
         end)
       else

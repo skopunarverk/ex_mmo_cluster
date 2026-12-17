@@ -369,7 +369,7 @@ defmodule VoxelRegion.World.Thermal do
     state = %{state | bodies: bodies}
 
     if continues?(state) do
-      run = %{ref: make_ref(), scheduled_due: scheduled_due, damage: state.damage, visited: MapSet.new(),
+      run = %{ref: make_ref(), scheduled_due: scheduled_due, damage: state.damage, thermal: state.thermal, visited: MapSet.new(),
         remaining: @tick_s, segment: nil, seq: state.seq, busy_us: 0, steps: 0, structure_heat: %{}, structure_edges: %{},
         railgun_launches: [], kernel: nil, started: System.monotonic_time(:microsecond), powered: false, disturbed: false}
       # 燃烧行在提交之间可被工具、放置等事务改写（已由 touch 并入）或删除：首轮按当前记录过滤。
@@ -600,6 +600,7 @@ defmodule VoxelRegion.World.Thermal do
     state = if Structures.all(state) != %{} or extra != %{},
       do: %{state | thermal: Map.put(state.thermal, :commit_tick, tick)}, else: state
     {state, %{rows: rows, phase_changes: phase_changes, settled: settled,
+      prior_damage: run.damage, prior_thermal: run.thermal,
       quiet: quiet,
       dead: Enum.filter(rows, &(&1.hp == 0.0 and not phase_target?(state, &1))),
       removed_micros: removed_micros,

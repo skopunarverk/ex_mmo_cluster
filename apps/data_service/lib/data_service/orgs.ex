@@ -3,8 +3,7 @@ defmodule DataService.Orgs do
   全局系统功能：组织、成员与立场的持久真值（Voxim Docs/Factions.md §2、§3）。
 
   `profile/1` 在登录时把角色的主链与所属组织的立场组装成 `MmoContracts.Relation` 档案，随实体值传播；
-  立场在会话期间不刷新（P1 只有登录前写入的作者数据，运行时变更与补发见 Factions §10）。
-  其余函数是写入入口：P1 由 Test-only 作者脚本调用，P4 的玩家公会操作复用同一组函数。
+  在线治理由 WorldServer.Org.Wire 在提交后刷新受影响的会话。
   """
 
   import Ecto.Query, only: [from: 2]
@@ -13,6 +12,115 @@ defmodule DataService.Orgs do
   alias DataService.Repo
   alias DataService.Schema.{Character, Org, OrgMembership, OrgRole, OrgStanding}
   alias MmoContracts.OrgPermissions
+
+  @doc "新建公会并让创始人以会长身份加入；调用方在治理事务内裁决角色归属。"
+  def create_guild_for_character(cid, name) do
+    Repo.transact(fn ->
+      with {:ok, guild} <- Repo.insert(Org.changeset(%Org{}, %{name: name, kind: "guild"})),
+           {:ok, _} <- join(cid, guild.id, role: "leader") do
+        {:ok, guild}
+      end
+    end)
+  end
+
+  @doc "按公会与角色查职位，返回规范权限。"
+  def member_role(gid, cid) do
+    role =
+      Repo.one(
+        from(m in OrgMembership,
+          join: r in OrgRole,
+          on: r.id == m.role_id and r.org_id == m.org_id,
+          where: m.org_id == ^gid and m.character_id == ^cid,
+          select: r
+        )
+      )
+
+    if role, do: role_summary(role)
+  end
+
+  @doc "组织视图成员按职位、角色编号稳定排序。"
+  def list_members_with_roles(gid) do
+    Repo.all(
+      from(m in OrgMembership,
+        join: c in Character,
+        on: c.id == m.character_id,
+        join: r in OrgRole,
+        on: r.id == m.role_id,
+        where: m.org_id == ^gid,
+        order_by: [r.priority, c.id],
+        limit: ^MmoContracts.Session.Codec.max_org_members(),
+        select: {c.id, c.name, r}
+      )
+    )
+  end
+
+  @doc "检查其余成员中是否存在会长，不能依赖有上限的视图。"
+  def other_members(gid, cid) do
+    Repo.one(
+      from(m in OrgMembership,
+        join: r in OrgRole,
+        on: r.id == m.role_id,
+        where: m.org_id == ^gid and m.character_id != ^cid,
+        select: {count(), filter(count(), r.system_key == "leader")}
+      )
+    )
+  end
+
+  @doc "在线招募事务内按全部成员计数，不从截断视图判断容量。"
+  def member_count(gid) do
+    Repo.aggregate(from(m in OrgMembership, where: m.org_id == ^gid), :count)
+  end
+
+  @doc "列出政治组织，不含非排他行业行会。"
+  def directory do
+    Repo.all(from(o in Org, where: o.kind != "order", order_by: o.id, limit: 64))
+  end
+
+  @doc "每个目标展示当前生效的一条立场，锁定优先，同级优先公会。"
+  def list_standings(gid, aid) do
+    ids = Enum.reject([gid, aid], &is_nil/1)
+
+    Repo.all(
+      from(s in OrgStanding,
+        join: o in Org,
+        on: o.id == s.to_org_id,
+        where: s.from_org_id in ^ids and o.kind != "order",
+        distinct: s.to_org_id,
+        order_by: [desc: s.locked, desc: s.from_org_id == ^(gid || 0)],
+        limit: 64,
+        select: {s, o}
+      )
+    )
+  end
+
+  @doc "玩家外交写入仅能覆盖未锁定行，冲突条件在数据库行锁下检查。"
+  def set_diplomacy(source, target, relation) do
+    now = NaiveDateTime.utc_now() |> NaiveDateTime.truncate(:second)
+
+    row = %{
+      from_org_id: source,
+      to_org_id: target,
+      relation: relation,
+      locked: false,
+      source: "diplomacy",
+      inserted_at: now,
+      updated_at: now
+    }
+
+    update =
+      from(s in OrgStanding,
+        where: not s.locked,
+        update: [set: [relation: ^relation, source: "diplomacy", updated_at: ^now]]
+      )
+
+    case Repo.insert_all(OrgStanding, [row],
+           on_conflict: update,
+           conflict_target: [:from_org_id, :to_org_id]
+         ) do
+      {1, _} -> {:ok, target}
+      {0, _} -> {:error, :standing_locked_by_war}
+    end
+  end
 
   @doc "按名字取或建国家。"
   def ensure_nation(name), do: ensure(%{kind: "nation", name: name})
@@ -87,16 +195,13 @@ defmodule DataService.Orgs do
              (is_nil(sovereign_id) or (is_integer(sovereign_id) and sovereign_id > 0)) do
     Repo.transaction(fn ->
       guild =
-        case Repo.get(Org, guild_id) do
+        case Repo.one(from(o in Org, where: o.id == ^guild_id, lock: "FOR UPDATE")) do
           %Org{kind: "guild"} = g -> g
           _ -> Repo.rollback(:guild_not_found)
         end
 
-      if sovereign_id != nil do
-        case Repo.get(Org, sovereign_id) do
-          %Org{kind: kind} when kind in ["nation", "alliance"] -> :ok
-          _ -> Repo.rollback(:sovereign_not_found)
-        end
+      if guild.nation_id != sovereign_id do
+        change_executor(guild, sovereign_id)
       end
 
       {:ok, updated} = guild |> Org.changeset(%{nation_id: sovereign_id}) |> Repo.update()
@@ -112,6 +217,44 @@ defmodule DataService.Orgs do
 
       updated
     end)
+  end
+
+  # 按同一顺序锁定两个上级，退盟与首会入盟不能各自依据过时的成员集合决策。
+  defp change_executor(guild, sovereign_id) do
+    ids = Enum.reject([guild.nation_id, sovereign_id], &is_nil/1)
+
+    orgs =
+      Repo.all(from(o in Org, where: o.id in ^ids, order_by: o.id, lock: "FOR UPDATE"))
+      |> Map.new(&{&1.id, &1})
+
+    if sovereign_id &&
+         not match?(%Org{kind: k} when k in ["nation", "alliance"], orgs[sovereign_id]) do
+      Repo.rollback(:sovereign_not_found)
+    end
+
+    gid = guild.id
+
+    case orgs[guild.nation_id] do
+      %Org{kind: "alliance", executor_guild_id: ^gid} = old ->
+        if Repo.exists?(
+             from(o in Org, where: o.kind == "guild" and o.nation_id == ^old.id and o.id != ^gid)
+           ) do
+          Repo.rollback(:executor_has_other_guilds)
+        end
+
+        Repo.update!(Org.changeset(old, %{executor_guild_id: nil}))
+
+      _ ->
+        :ok
+    end
+
+    case orgs[sovereign_id] do
+      %Org{kind: "alliance", executor_guild_id: nil} = new ->
+        Repo.update!(Org.changeset(new, %{executor_guild_id: gid}))
+
+      _ ->
+        :ok
+    end
   end
 
   @doc "更换玩家联盟的执政公会；目标公会必须属于该联盟。"
@@ -151,7 +294,8 @@ defmodule DataService.Orgs do
       |> MapSet.new()
 
     Repo.transaction(fn ->
-      for preset <- OrgPermissions.preset_roles(), not MapSet.member?(existing, preset.system_key) do
+      for preset <- OrgPermissions.preset_roles(),
+          not MapSet.member?(existing, preset.system_key) do
         %OrgRole{}
         |> OrgRole.changeset(%{
           org_id: org_id,
@@ -175,12 +319,19 @@ defmodule DataService.Orgs do
   @doc "按优先级升序列出公会全部职位（包含规范化后的原子权限列表）。"
   @spec list_roles(pos_integer()) :: [map()]
   def list_roles(org_id) when is_integer(org_id) and org_id > 0 do
-    Repo.all(from(r in OrgRole, where: r.org_id == ^org_id, order_by: [asc: r.priority, asc: r.id]))
+    Repo.all(
+      from(r in OrgRole, where: r.org_id == ^org_id, order_by: [asc: r.priority, asc: r.id])
+    )
     |> Enum.map(&role_summary/1)
   end
 
   @doc "在公会内新建自定义职位；`permissions` 按 `MmoContracts.OrgPermissions` 校验。"
-  @spec create_role(pos_integer(), String.t(), [OrgPermissions.permission() | String.t()], keyword()) ::
+  @spec create_role(
+          pos_integer(),
+          String.t(),
+          [OrgPermissions.permission() | String.t()],
+          keyword()
+        ) ::
           {:ok, map()} | {:error, term()}
   def create_role(org_id, name, permissions, opts \\ [])
       when is_integer(org_id) and org_id > 0 and is_binary(name) and is_list(permissions) do
@@ -288,18 +439,7 @@ defmodule DataService.Orgs do
 
         role =
           if is_integer(character.guild_id) do
-            Repo.one(
-              from(m in OrgMembership,
-                join: r in OrgRole,
-                on: r.id == m.role_id,
-                where: m.character_id == ^cid and m.org_id == ^character.guild_id,
-                select: r
-              )
-            )
-            |> case do
-              nil -> nil
-              %OrgRole{} = r -> role_summary(r)
-            end
+            member_role(character.guild_id, cid)
           else
             nil
           end
@@ -429,13 +569,22 @@ defmodule DataService.Orgs do
     end)
   end
 
-  @doc "离开公会（同步清除 `org_memberships`）；国籍保留。"
+  @doc "离开公会时清除职位和随公会取得的玩家联盟归属，保留独立的系统国家国籍。"
   def leave_guild(cid) do
     Repo.transaction(fn ->
-      character = Repo.get!(Character, cid)
+      character = Repo.one!(from(c in Character, where: c.id == ^cid, lock: "FOR UPDATE"))
       prev_guild = character.guild_id
+
+      nation_id =
+        case character.nation_id && Repo.get!(Org, character.nation_id) do
+          %Org{kind: "alliance"} -> nil
+          _ -> character.nation_id
+        end
+
       Repo.delete_all(from(m in OrgMembership, where: m.character_id == ^cid))
-      {:ok, updated} = character |> Ecto.Changeset.change(guild_id: nil) |> Repo.update()
+
+      {:ok, updated} =
+        character |> Ecto.Changeset.change(guild_id: nil, nation_id: nation_id) |> Repo.update()
 
       Logger.info(
         "org_membership_changed cid=#{cid} org_id=#{inspect(prev_guild)} kind=guild action=leave"
@@ -578,7 +727,7 @@ defmodule DataService.Orgs do
         Enum.find(rows, fn [to, _rel, _l] -> to == nation_id end)
 
     case chosen do
-      [_, "friendly", _] -> :friendly
+      [_, relation, _] when relation in ["allied", "friendly"] -> :friendly
       [_, "hostile", _] -> :hostile
       _ -> :neutral
     end
@@ -601,7 +750,8 @@ defmodule DataService.Orgs do
           %{
             from: if(s.from_org_id == character.guild_id, do: :guild, else: :nation),
             to: s.to_org_id,
-            relation: String.to_existing_atom(s.relation),
+            relation:
+              if(s.relation == "allied", do: :friendly, else: String.to_existing_atom(s.relation)),
             locked: s.locked,
             source: s.source
           }

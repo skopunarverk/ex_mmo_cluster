@@ -33,8 +33,8 @@ defmodule DataService.SovereigntyHubs do
             (world_id, zone_id, alliance_id, anchor_x, anchor_y, anchor_z, state,
              fuel_units, base_hourly_fuel, fuel_updated_at, next_transition_at,
              vulnerability_window, pending_window, window_effective_at, contest_attacker_id,
-             inserted_at, updated_at)
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16)
+             inserted_at, updated_at, fuel_remainder)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16, $17)
           RETURNING id
           """,
           [
@@ -53,7 +53,8 @@ defmodule DataService.SovereigntyHubs do
             encode_window(hub.pending_window),
             hub.window_effective_at,
             hub.contest_attacker_id,
-            now
+            now,
+            hub.fuel_remainder
           ]
         ).rows
 
@@ -85,7 +86,8 @@ defmodule DataService.SovereigntyHubs do
           pending_window = $6,
           window_effective_at = $7,
           contest_attacker_id = $8,
-          updated_at = $9
+          updated_at = $9,
+          fuel_remainder = $11
       WHERE id = $10
       """,
       [
@@ -98,11 +100,20 @@ defmodule DataService.SovereigntyHubs do
         hub.window_effective_at,
         hub.contest_attacker_id,
         now,
-        id
+        id,
+        hub.fuel_remainder
       ]
     )
 
     {:ok, hub}
+  end
+
+  @doc "与首次插入共用事务，绑定 World 实际落体序号。"
+  def bind_placement(record, seq) do
+    %{num_rows: 1} =
+      Repo.query!("UPDATE sovereignty_hubs SET placed_seq = $1 WHERE id = $2", [seq, record.id])
+
+    {:ok, Map.put(record, :placed_seq, seq)}
   end
 
   @doc "按 ID 读取主权核心；不存在返回 nil。"
@@ -113,7 +124,7 @@ defmodule DataService.SovereigntyHubs do
            """
            SELECT id, world_id, zone_id, alliance_id, anchor_x, anchor_y, anchor_z, state,
                   fuel_units, base_hourly_fuel, fuel_updated_at, next_transition_at,
-                  vulnerability_window, pending_window, window_effective_at, contest_attacker_id
+                  vulnerability_window, pending_window, window_effective_at, contest_attacker_id, placed_seq, fuel_remainder, freeze_through_seq
            FROM sovereignty_hubs
            WHERE id = $1
            """,
@@ -132,7 +143,7 @@ defmodule DataService.SovereigntyHubs do
       """
       SELECT id, world_id, zone_id, alliance_id, anchor_x, anchor_y, anchor_z, state,
              fuel_units, base_hourly_fuel, fuel_updated_at, next_transition_at,
-             vulnerability_window, pending_window, window_effective_at, contest_attacker_id
+             vulnerability_window, pending_window, window_effective_at, contest_attacker_id, placed_seq, fuel_remainder, freeze_through_seq
       FROM sovereignty_hubs
       WHERE state <> 'expired'
       ORDER BY id ASC
@@ -150,7 +161,7 @@ defmodule DataService.SovereigntyHubs do
       """
       SELECT id, world_id, zone_id, alliance_id, anchor_x, anchor_y, anchor_z, state,
              fuel_units, base_hourly_fuel, fuel_updated_at, next_transition_at,
-             vulnerability_window, pending_window, window_effective_at, contest_attacker_id
+             vulnerability_window, pending_window, window_effective_at, contest_attacker_id, placed_seq, fuel_remainder, freeze_through_seq
       FROM sovereignty_hubs
       WHERE world_id = $1 AND state <> 'expired'
       ORDER BY zone_id ASC, id ASC
@@ -158,6 +169,40 @@ defmodule DataService.SovereigntyHubs do
       [world_id]
     ).rows
     |> Enum.map(&decode_row/1)
+  end
+
+  @doc "核心失效、行政区撤权与后续冻结标记必须同成同败。"
+  def destroy_and_revoke(hub) do
+    Repo.transact(fn ->
+      with {:ok, _} <- update_hub(hub),
+           {:ok, zone} <-
+             DataService.Sovereignty.transfer_zone_sovereign(
+               hub.world_id,
+               hub.zone_id,
+               nil,
+               "core_destroyed"
+             ) do
+        %{num_rows: 1} =
+          Repo.query!(
+            "UPDATE sovereignty_hubs SET freeze_pending = true, freeze_through_seq = $2 WHERE id = $1",
+            [hub.id, Map.get(hub, :freeze_through_seq)]
+          )
+
+        {:ok, zone}
+      end
+    end)
+  end
+
+  @doc "列出未完成冻结的已毁核心；燃料时间戳在摧毁时固定为事发时间。"
+  def pending_freezes do
+    Repo.query!("SELECT id FROM sovereignty_hubs WHERE freeze_pending ORDER BY id").rows
+    |> Enum.map(fn [id] -> get_hub(id) end)
+  end
+
+  @doc "World 冻结与宽限记录都完成后，幂等确认失守处理。"
+  def complete_freeze(id) do
+    Repo.query!("UPDATE sovereignty_hubs SET freeze_pending = false WHERE id = $1", [id])
+    :ok
   end
 
   defp encode_window(nil), do: nil
@@ -186,10 +231,16 @@ defmodule DataService.SovereigntyHubs do
          vuln_window,
          pending_window,
          window_effective_at,
-         contest_attacker_id
+         contest_attacker_id,
+         placed_seq,
+         fuel_remainder,
+         freeze_through_seq
        ]) do
     %{
       id: id,
+      placed_seq: placed_seq,
+      fuel_remainder: fuel_remainder,
+      freeze_through_seq: freeze_through_seq,
       world_id: world_id,
       zone_id: zone_id,
       alliance_id: alliance_id,

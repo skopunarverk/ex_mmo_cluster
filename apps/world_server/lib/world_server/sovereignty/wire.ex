@@ -6,7 +6,7 @@ defmodule WorldServer.Sovereignty.Wire do
   - 所有操作者身份（`nation_id` / `guild_id` / 原子权限集合）均由服务端按 `cid` 从 `DataService.Orgs.inspect_member/1`
     实时构造，绝不信任客户端自报组织或权限；
   - `query_snapshot/3` 聚合并投影 32 m 行政分区、零安主权核心、进行中宣战、冻结宽限地块与安全寄存库摘要；
-  - `execute_action/4` 将线协议动作码（`1..5`）转发给对应权威 GenServer（`SovereigntyHub` / `GuildWars` / `PlotProtection`），
+  - `execute_action/4` 将线协议动作码（`1..9`）转发给对应权威 GenServer（`SovereigntyHub` / `GuildWars` / `PlotProtection`），
     并回传最新余额与显式错误原因。
   """
 
@@ -16,7 +16,8 @@ defmodule WorldServer.Sovereignty.Wire do
   alias DataService.Schema.Org
   alias DataService.Sovereignty, as: SovStore
   alias MmoContracts.{OrgPermissions, SovereigntyHub}
-  alias WorldServer.{GuildWars, PlotProtection}
+  alias VoxelRegion.World
+  alias WorldServer.{GuildWars, PlotProtection, Sovereignty}
   alias WorldServer.SovereigntyHub, as: HubServer
 
   @action_map %{
@@ -25,12 +26,13 @@ defmodule WorldServer.Sovereignty.Wire do
     3 => :declare_war,
     4 => :renew_war,
     5 => :evacuate_plot,
-    :refuel_hub => :refuel_hub,
-    :contest_hub => :contest_hub,
-    :declare_war => :declare_war,
-    :renew_war => :renew_war,
-    :evacuate_plot => :evacuate_plot
+    6 => :restore_vault,
+    7 => :claim_unit,
+    8 => :release_unit,
+    9 => :anchor_hub
   }
+
+  @action_codes Map.new(@action_map, fn {code, action} -> {action, code} end)
 
   @max_zone_cells_in_view MmoContracts.Session.Codec.max_sovereignty_zones()
   @max_hubs_in_view 32
@@ -40,6 +42,8 @@ defmodule WorldServer.Sovereignty.Wire do
 
   @doc "将动作原子或协议 u8 编码归一化为标准动作原子。"
   @spec normalize_action(term()) :: {:ok, atom()} | {:error, :invalid_sovereignty_action}
+  def normalize_action(action) when is_map_key(@action_codes, action), do: {:ok, action}
+
   def normalize_action(action) do
     case Map.fetch(@action_map, action) do
       {:ok, norm} -> {:ok, norm}
@@ -48,12 +52,8 @@ defmodule WorldServer.Sovereignty.Wire do
   end
 
   @doc "返回动作原子对应的线协议 u8 编码。"
-  @spec action_code(atom()) :: 1..5
-  def action_code(:refuel_hub), do: 1
-  def action_code(:contest_hub), do: 2
-  def action_code(:declare_war), do: 3
-  def action_code(:renew_war), do: 4
-  def action_code(:evacuate_plot), do: 5
+  @spec action_code(atom()) :: 1..9
+  def action_code(action), do: Map.fetch!(@action_codes, action)
 
   @doc "返回主权核心状态对应的线协议 u8 编码（1..5）。"
   @spec hub_state_code(atom()) :: 1..5
@@ -93,16 +93,10 @@ defmodule WorldServer.Sovereignty.Wire do
     actor = load_actor(cid)
     %{zones: zones_map, cells: cells_map} = SovStore.load_world(world_id)
 
-    hubs =
-      try do
-        HubServer.list_hubs(hub_server, world_id)
-      catch
-        :exit, _ ->
-          DataService.SovereigntyHubs.list_active_hubs()
-          |> Enum.filter(&(&1.world_id == world_id))
-      end
+    {hubs, active_hub_counts} = HubServer.view_hubs(hub_server, world_id)
+    current_zone = Map.get(cells_map, {center_zx, center_zz})
 
-    wars = DataService.GuildWars.list_open_wars()
+    wars = DataService.GuildWars.list_visible_wars(now_utc)
     frozen = filter_actor_frozen(PlotVaults.list_frozen_records(world_id), actor)
     vaults = load_actor_vaults(actor, world_id)
 
@@ -118,11 +112,6 @@ defmodule WorldServer.Sovereignty.Wire do
       |> Enum.uniq()
 
     org_names = load_org_names(org_ids)
-
-    active_hub_counts =
-      hubs
-      |> Enum.filter(&(&1.state in [:active, :low_fuel, :contested]))
-      |> Enum.frequencies_by(& &1.alliance_id)
 
     zone_entries =
       cells_map
@@ -152,6 +141,7 @@ defmodule WorldServer.Sovereignty.Wire do
 
     hub_entries =
       hubs
+      |> focus_hub(current_zone, opts[:focus_hub_id])
       |> Enum.take(@max_hubs_in_view)
       |> Enum.map(fn h ->
         zone = Map.get(zones_map, h.zone_id)
@@ -266,9 +256,9 @@ defmodule WorldServer.Sovereignty.Wire do
   end
 
   @doc """
-  执行一次主权线协议操作（`1=refuel_hub`, `2=contest_hub`, `3=declare_war`, `4=renew_war`, `5=evacuate_plot`）。
+  执行一次主权线协议操作（`1=refuel_hub`, `2=contest_hub`, `3=declare_war`, `4=renew_war`, `5=evacuate_plot`, `6=restore_vault`, `7=claim_unit`, `8=release_unit`, `9=anchor_hub`）。
   """
-  @spec execute_action(pos_integer(), atom() | 1..5, map(), keyword()) ::
+  @spec execute_action(pos_integer(), atom() | 1..9, map(), keyword()) ::
           {:ok, map()} | {:error, term()}
   def execute_action(cid, action, params \\ %{}, opts \\ [])
       when is_integer(cid) and cid > 0 and is_map(params) do
@@ -282,6 +272,21 @@ defmodule WorldServer.Sovereignty.Wire do
 
       result =
         case norm do
+          :anchor_hub ->
+            world_id = Keyword.get(opts, :world_id, "qinglan")
+            zone_id = Map.get(params, :target_id)
+            {x, z} = coordinates(params)
+
+            with true <- Map.get(params, :world_id, world_id) == world_id || {:error, :world_mismatch},
+                 true <- zone_id in 1..65_535 || {:error, :invalid_zone_id},
+                 {:ok, y} <- anchor_y(Map.get(params, :text_param, "")),
+                 {:ok, hub} <- HubServer.anchor_hub(hub_server, actor, %{
+                   world_id: world_id, zone_id: zone_id, anchor: {x, y, z},
+                   initial_fuel: Map.get(params, :amount, 0)
+                 }, now_utc: now_utc, charge_initial_fuel: true, require_world: true) do
+              {:ok, %{action: norm, target_id: hub.id, balance: Economy.balance({:character, cid})}}
+            end
+
           :refuel_hub ->
             hub_id = Map.get(params, :target_id, 0)
             amount = Map.get(params, :amount, 0)
@@ -314,12 +319,13 @@ defmodule WorldServer.Sovereignty.Wire do
           :declare_war ->
             defender_org_id = Map.get(params, :target_id, 0)
             weekly_fee = Map.get(params, :amount, 5_000)
-            world_id = Map.get(params, :text_param, "qinglan")
-            world_id = if world_id == "", do: "qinglan", else: world_id
+            world_id = Keyword.get(opts, :world_id, "qinglan")
             hx = Map.get(params, :param_a, 0)
             hz = Map.get(params, :param_b, 0)
 
-            if defender_org_id > 0 do
+            with true <- Map.get(params, :world_id, world_id) == world_id || {:error, :world_mismatch},
+                 true <- Map.get(params, :text_param, "") in ["", world_id] || {:error, :world_mismatch},
+                 true <- defender_org_id > 0 || {:error, :invalid_defender_org} do
               war_params = %{
                 attacker_org_id: actor.guild_id,
                 defender_org_id: defender_org_id,
@@ -331,8 +337,6 @@ defmodule WorldServer.Sovereignty.Wire do
               with {:ok, war} <- GuildWars.declare_war(war_server, actor, war_params, now_utc: now_utc) do
                 {:ok, %{action: norm, target_id: war.id, balance: Economy.balance({:character, cid})}}
               end
-            else
-              {:error, :invalid_defender_org}
             end
 
           :renew_war ->
@@ -344,6 +348,16 @@ defmodule WorldServer.Sovereignty.Wire do
               end
             else
               {:error, :invalid_war_id}
+            end
+
+          action when action in [:restore_vault, :claim_unit, :release_unit] ->
+            world_id = Keyword.get(opts, :world_id, Map.get(params, :world_id, "qinglan"))
+            target = Map.get(params, :target_id, 0)
+            opts = Keyword.merge(opts, world_id: world_id, plot_protection_server: pp_server)
+
+            with true <- Map.get(params, :world_id, world_id) == world_id || {:error, :world_mismatch},
+                 {:ok, _} <- plot_action(action, actor, target, params, opts) do
+              {:ok, %{action: action, target_id: target, balance: Economy.balance({:character, cid})}}
             end
 
           :evacuate_plot ->
@@ -361,6 +375,64 @@ defmodule WorldServer.Sovereignty.Wire do
       result
     end
   end
+
+  defp plot_action(:restore_vault, actor, id, params, opts) do
+    {x, z} = coordinates(params)
+
+    with {:ok, y} <- target_y(Map.get(params, :text_param, "")) do
+      PlotProtection.restore_vault(opts[:plot_protection_server], id, actor, {x, y, z}, opts)
+    end
+  end
+
+  defp plot_action(action, actor, target, params, opts) do
+    unit = coordinates(params)
+    world_id = opts[:world_id]
+
+    with {:ok, kind} <- holder_kind(target),
+         {:ok, world} <- resolve_world(opts[:world_ref], opts[:plot_protection_server], world_id) do
+      case action do
+        :claim_unit ->
+          sov = Keyword.get(opts, :sovereignty_server, Sovereignty)
+
+          authorizer = fn claimant, min, max, holder ->
+            Sovereignty.authorize_claim(sov, world_id, claimant, {min, max}, holder)
+          end
+
+          World.claim_units(world, actor, kind, [unit], authorizer: authorizer)
+
+        :release_unit ->
+          World.release_units(world, actor, kind, [unit])
+      end
+    end
+  end
+
+  defp coordinates(params), do: {Map.get(params, :param_a, 0), Map.get(params, :param_b, 0)}
+
+  defp resolve_world(nil, server, id), do: PlotProtection.resolve_world(server, id)
+  defp resolve_world(world, _, _), do: {:ok, world}
+
+  defp holder_kind(0), do: {:ok, :character}
+  defp holder_kind(1), do: {:ok, :guild}
+  defp holder_kind(_), do: {:error, :invalid_holder_kind}
+
+  defp anchor_y(text) do
+    case target_y(text) do
+      {:ok, nil} -> {:ok, 0}
+      {:ok, y} when y in -2_147_483_648..2_147_483_647 -> {:ok, y}
+      _ -> {:error, :invalid_anchor_y}
+    end
+  end
+
+  defp target_y(""), do: {:ok, nil}
+
+  defp target_y(text) when is_binary(text) do
+    case Integer.parse(text) do
+      {y, ""} -> {:ok, y}
+      _ -> {:error, :invalid_target_y}
+    end
+  end
+
+  defp target_y(_), do: {:error, :invalid_target_y}
 
   defp load_actor(cid) do
     case Orgs.inspect_member(cid) do
@@ -395,6 +467,11 @@ defmodule WorldServer.Sovereignty.Wire do
     from(o in Org, where: o.id in ^ids, select: {o.id, o.name})
     |> Repo.all()
     |> Map.new()
+  end
+
+  # 视图最多容纳 32 座，动作成功回推时优先包含刚落地的核心。
+  defp focus_hub(hubs, zone, id) do
+    Enum.sort_by(hubs, fn h -> {h.id != id, h.zone_id != zone, h.zone_id} end)
   end
 
   defp filter_cells(cells, cx, cz, radius) do
@@ -436,12 +513,12 @@ defmodule WorldServer.Sovereignty.Wire do
     nation = if actor.nation_id, do: Map.get(org_names, actor.nation_id), else: nil
     guild = if actor.guild_id, do: Map.get(org_names, actor.guild_id), else: nil
 
-    case {nation, guild} do
-      {nil, nil} -> ""
-      {n, nil} -> n
-      {nil, g} -> g
-      {n, g} -> "#{n} · #{g}"
-    end
+    text = [nation, guild] |> Enum.reject(&is_nil/1) |> Enum.join(" · ")
+    limit = MmoContracts.Session.Codec.max_actor_chain_bytes()
+
+    if byte_size(text) > limit,
+      do: String.byte_slice(text, 0, limit - byte_size("…")) <> "…",
+      else: text
   end
 
   defp format_holder({:character, cid}, _org_names), do: "个人角色 ##{cid}"
@@ -467,6 +544,11 @@ defmodule WorldServer.Sovereignty.Wire do
     days = div(sec, 86_400)
     hours = div(rem(sec, 86_400), 3600)
     "本周期剩余 #{days}天 #{hours}h"
+  end
+
+  defp format_war_timer(%{state: :cooldown, cooldown_until: dt}, now) do
+    hours = div(DateTime.diff(dt, now, :second), 3600)
+    "停战冷却剩余 #{div(hours, 24)}天 #{rem(hours, 24)}h"
   end
 
   defp format_war_timer(_, _), do: "已停战"

@@ -97,6 +97,7 @@ defmodule VoxelRegion.Access do
     retry_death_drop: :character_intent,
 
     # 原始格编辑：不经玩法裁决，只给运维与创世 NPC
+    place_core: :character_intent,
     apply_edit: :raw_edit,
     apply_edits: :raw_edit,
 
@@ -188,6 +189,8 @@ defmodule VoxelRegion.Access do
     prefab_license_status: :read,
     production_options: :read,
     protected_cells: :read,
+    enclave_truce: :read,
+    protection_holder: :read,
     property_catalog_bytes: :read,
     material_catalog: :read,
     beacon_directory: :read,

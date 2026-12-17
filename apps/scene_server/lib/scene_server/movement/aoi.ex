@@ -64,61 +64,35 @@ defmodule SceneServer.Movement.AOI do
                                                              {next, lifecycle, snapshots} ->
         {generation, visible, ordered} = Map.get(aoi, observer.identity, {0, %{}, []})
 
+        # 保留关系仍在 34 米滞回区内时也要检查名牌，不能只检查 30 米进入候选。
         {retained, leaves} =
-          Enum.reduce(ordered, {visible, []}, fn target, {seen, events} ->
-            case Map.fetch(by_key, target) do
-              {:ok, entity} ->
-                if visible?(observer.state.position, entity.state.position, true),
-                  do: {seen, events},
-                  else:
-                    {Map.delete(seen, target),
-                     [leave(observer.identity, target, visible[target], tick) | events]}
+          Enum.reduce(ordered, {{generation, visible, []}, []}, fn target,
+                                                                   {{gen, seen, updates} = acc,
+                                                                    events} ->
+            entity = by_key[target]
 
-              :error ->
-                {Map.delete(seen, target),
-                 [leave(observer.identity, target, visible[target], tick) | events]}
+            if entity && visible?(observer.state.position, entity.state.position, true) do
+              {track(observer, entity, target, acc), events}
+            else
+              {old, seen} = Map.pop!(seen, target)
+
+              {{gen, seen, updates},
+               [leave(observer.identity, target, old.generation, tick) | events]}
             end
           end)
 
         {generation, visible, enters} =
-          Enum.reduce(
-            candidates[cell(observer.state.position)],
-            {generation, retained, []},
-            fn entity, {gen, seen, events} ->
-              target = key(entity)
+          Enum.reduce(candidates[cell(observer.state.position)], retained, fn entity,
+                                                                              {_, seen, _} = acc ->
+            target = key(entity)
 
-              if entity.entity_id != observer.entity_id and not Map.has_key?(seen, target) and
-                   visible?(observer.state.position, entity.state.position, false) do
-                gen = gen + 1
-                seen_by = Map.get(observer, :profile, Relation.blank())
-                profile = Map.get(entity, :profile, Relation.blank())
-
-                {relation, source} =
-                  Relation.resolve(observer.entity_id, seen_by, entity.entity_id, profile)
-
-                event = %Session.EntityEnter{
-                  identity: observer.identity,
-                  entity_id: entity.entity_id,
-                  entity_epoch: entity.entity_epoch,
-                  interest_generation: gen,
-                  server_tick: entity.simulation_tick,
-                  state: entity.state,
-                  kind: entity.kind,
-                  name: profile.name || "",
-                  guild_name: org_name(profile.guild),
-                  nation_name: org_name(profile.nation),
-                  relation: Relation.code(relation),
-                  relation_source: source,
-                  life_generation: entity.life_generation,
-                  body_status: entity.body_status
-                }
-
-                {gen, Map.put(seen, target, gen), [event | events]}
-              else
-                {gen, seen, events}
-              end
+            if entity.entity_id != observer.entity_id and not Map.has_key?(seen, target) and
+                 visible?(observer.state.position, entity.state.position, false) do
+              track(observer, entity, target, acc)
+            else
+              acc
             end
-          )
+          end)
 
         ordered =
           if leaves == [] and enters == [],
@@ -132,7 +106,7 @@ defmodule SceneServer.Movement.AOI do
             record = %Movement.SnapshotRecord{
               entity_id: entity.entity_id,
               entity_epoch: entity.entity_epoch,
-              interest_generation: visible[target],
+              interest_generation: visible[target].generation,
               collision_revision: entity.collision_revision,
               state: entity.state,
               life_generation: entity.life_generation,
@@ -168,7 +142,7 @@ defmodule SceneServer.Movement.AOI do
     |> Enum.sort()
     |> Enum.reduce({new(), []}, fn {observer, {generation, visible, ordered}}, {next, events} ->
       {old, visible} = Map.pop(visible, target)
-      leaves = if old == nil, do: [], else: [leave(observer, target, old, tick)]
+      leaves = if old == nil, do: [], else: [leave(observer, target, old.generation, tick)]
 
       {Map.put(next, observer, {generation, visible, List.delete(ordered, target)}),
        [leaves | events]}
@@ -186,10 +160,61 @@ defmodule SceneServer.Movement.AOI do
         last_generation: generation,
         visible:
           Enum.map(ordered, fn {id, epoch} = key ->
-            %{entity_id: id, entity_epoch: epoch, interest_generation: Map.fetch!(visible, key)}
+            %{
+              entity_id: id,
+              entity_epoch: epoch,
+              interest_generation: Map.fetch!(visible, key).generation
+            }
           end)
       }
     end)
+  end
+
+  # 档案是不可变值。稳定帧直接复用上次解析，权限变化而显示不变时只更新输入。
+  defp track(observer, entity, target, {gen, seen, events} = acc) do
+    viewer = Map.get(observer, :profile, Relation.blank())
+    profile = Map.get(entity, :profile, Relation.blank())
+    old = seen[target]
+
+    if old && old.viewer == viewer && old.profile == profile do
+      acc
+    else
+      {relation, source} = Relation.resolve(observer.entity_id, viewer, entity.entity_id, profile)
+
+      label = %{
+        name: profile.name || "",
+        guild_name: org_name(profile.guild),
+        nation_name: org_name(profile.nation),
+        relation: Relation.code(relation),
+        relation_source: source
+      }
+
+      if old && old.label == label do
+        {gen, Map.put(seen, target, %{old | viewer: viewer, profile: profile}), events}
+      else
+        # RemoteStore 仅接纳观察者单调递增的 Enter，后续绝对快照与 Leave 必须使用新代次。
+        gen = gen + 1
+        pair = %{generation: gen, viewer: viewer, profile: profile, label: label}
+
+        event =
+          struct!(
+            Session.EntityEnter,
+            Map.merge(label, %{
+              identity: observer.identity,
+              entity_id: entity.entity_id,
+              entity_epoch: entity.entity_epoch,
+              interest_generation: gen,
+              server_tick: entity.simulation_tick,
+              state: entity.state,
+              kind: entity.kind,
+              life_generation: entity.life_generation,
+              body_status: entity.body_status
+            })
+          )
+
+        {gen, Map.put(seen, target, pair), [event | events]}
+      end
+    end
   end
 
   defp leave(identity, {id, epoch}, generation, tick),

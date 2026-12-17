@@ -4,7 +4,7 @@ defmodule WorldServer.Orgs do
 
   职责与边界：
   - 将写操作委托给唯一持久真值 `DataService.Orgs`；
-  - 写入成功后立刻经 `WorldServer.Session.lookup_owners/2` 查出受影响在线角色的 `SceneServer.Movement.Player` 进程，
+  - 写入成功后立刻经 `WorldServer.Session.lookup_players/2` 查出受影响在线角色的 `SceneServer.Movement.Player` 进程，
     热推送最新 `profile`（含 `guild_permissions`），维护“在线权限/立场即时生效、不依赖重登”的自维护不变量（设计稿 §3.3 T1）；
   - 不维护第二份在线进程表，也不在 `DataService` 反向依赖 `SceneServer`。
   """
@@ -90,57 +90,68 @@ defmodule WorldServer.Orgs do
   def sync_online_members(cids, opts \\ []) when is_list(cids) do
     uniq_cids = cids |> Enum.filter(&(is_integer(&1) and &1 > 0)) |> Enum.uniq()
 
-    if uniq_cids == [] do
-      %{synced: [], offline: [], failed: []}
-    else
-      lookup_owners =
-        Keyword.get(opts, :lookup_owners_fn, fn ids ->
-          session_server = Keyword.get(opts, :session_server, Session)
-          Session.lookup_owners(session_server, ids)
-        end)
+    lookup =
+      Keyword.get(
+        opts,
+        :lookup_players_fn,
+        &Session.lookup_players(Keyword.get(opts, :session_server, Session), &1)
+      )
 
-      refresh =
-        Keyword.get(opts, :refresh_fn, fn pid, profile ->
-          Player.refresh_org_profile(pid, profile)
-        end)
+    refresh = Keyword.get(opts, :refresh_fn, &Player.refresh_org_profile/2)
+    empty = %{synced: [], offline: [], failed: []}
 
-      owners = lookup_owners.(uniq_cids)
+    case uniq_cids != [] && lookup.(uniq_cids) do
+      false ->
+        empty
 
-      result =
-        Enum.reduce(uniq_cids, %{synced: [], offline: [], failed: []}, fn cid, acc ->
-          case Map.get(owners, cid) do
-            %{pid: pid} when is_pid(pid) ->
-              case OrgStore.profile_by_cid(cid) do
-                nil ->
-                  %{acc | failed: [{cid, :character_not_found} | acc.failed]}
-
-                profile ->
-                  case safe_refresh(refresh, pid, profile) do
-                    :ok -> %{acc | synced: [cid | acc.synced]}
-                    {:error, reason} -> %{acc | failed: [{cid, reason} | acc.failed]}
-                  end
-              end
-
-            _ ->
-              %{acc | offline: [cid | acc.offline]}
-          end
-        end)
-
-      summary = %{
-        synced: Enum.reverse(result.synced),
-        offline: Enum.reverse(result.offline),
-        failed: Enum.reverse(result.failed)
-      }
-
-      if summary.synced != [] or summary.failed != [] do
-        Logger.info(
-          "world_org_profile_synced synced=#{inspect(summary.synced, charlists: :as_lists)} offline=#{inspect(summary.offline, charlists: :as_lists)} failed=#{inspect(summary.failed, charlists: :as_lists)}"
+      {:error, reason} ->
+        Logger.error(
+          "org_player_lookup_failed cids=#{inspect(uniq_cids, charlists: :as_lists)} reason=#{inspect(reason)}"
         )
-      end
 
-      summary
+        %{empty | failed: Enum.map(uniq_cids, &{&1, reason})}
+
+      {:ok, owners} ->
+        summary =
+          Enum.reduce(Enum.reverse(uniq_cids), empty, fn cid, acc ->
+            case Map.fetch(owners, cid) do
+              :error ->
+                %{acc | offline: [cid | acc.offline]}
+
+              {:ok, owner} ->
+                # 请求者由 Dispatch 在回执后刷新，其余连接在自己的队列中异步读取最新视图。
+                if opts[:initiator_cid] && cid != opts[:initiator_cid] do
+                  send(owner.pid, {:mmo_org_changed, owner.identity})
+                end
+
+                case refresh_member(cid, owner.player, refresh) do
+                  :ok -> %{acc | synced: [cid | acc.synced]}
+                  {:error, reason} -> %{acc | failed: [{cid, reason} | acc.failed]}
+                end
+            end
+          end)
+
+        if summary.synced != [] or summary.failed != [] do
+          Logger.info(
+            "world_org_profile_synced synced=#{inspect(summary.synced, charlists: :as_lists)} offline=#{inspect(summary.offline, charlists: :as_lists)} failed=#{inspect(summary.failed, charlists: :as_lists)}"
+          )
+        end
+
+        summary
     end
   end
+
+  defp refresh_member(cid, player, refresh) when is_pid(player) do
+    case OrgStore.profile_by_cid(cid) do
+      nil -> {:error, :character_not_found}
+      profile -> safe_refresh(refresh, player, profile)
+    end
+  rescue
+    e in [Postgrex.Error, DBConnection.ConnectionError] ->
+      {:error, {:profile_lookup_failed, Exception.message(e)}}
+  end
+
+  defp refresh_member(_, _, _), do: {:error, :player_unavailable}
 
   defp safe_refresh(refresh, pid, profile) do
     refresh.(pid, profile)

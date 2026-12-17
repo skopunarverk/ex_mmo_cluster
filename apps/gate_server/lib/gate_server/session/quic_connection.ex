@@ -355,6 +355,15 @@ defmodule GateServer.Session.QuicConnection do
 
   def handle_info({:mmo_transfer_request, _, _, _}, state), do: {:noreply, state}
 
+  # 使用连接自己的角色与身份异步重查，不接受其他连接构造的视图。
+  def handle_info({:mmo_org_changed, id}, %{identity: id, closing: false} = state)
+      when id != nil do
+    query = %Session.OrgQuery{identity: id, request_id: 0}
+    {:noreply, enqueue_edit(state, {:org_query, query})}
+  end
+
+  def handle_info({:mmo_org_changed, _}, state), do: {:noreply, state}
+
   def handle_info(
         {:mmo_reliable, identity, purpose, message},
         %{identity: identity, closing: false} = state
@@ -1121,6 +1130,62 @@ defmodule GateServer.Session.QuicConnection do
     end
   end
 
+
+  defp control(%{identity: identity} = state, %module{} = request)
+       when identity != nil and module in [Session.OrgQuery, Session.OrgAction] do
+    if reason = gameplay_rejection(state, request) do
+      send_message(state, 1, %Session.OrgResult{
+        identity: identity,
+        request_id: request.request_id,
+        ok: 0,
+        action: Map.get(request, :action, 0),
+        reason: reason,
+        target_id: Map.get(request, :target_id, 0),
+        balance: 0
+      })
+    else
+      kind = if module == Session.OrgQuery, do: :org_query, else: :org_action
+      enqueue_edit(state, {kind, request})
+    end
+  end
+
+  defp control(%{identity: identity} = state, %Session.SovereigntyQuery{} = request)
+       when identity != nil do
+    cond do
+      request.identity != identity ->
+        %{state | stale_identity: state.stale_identity + 1}
+
+      state.pending_transfer != nil ->
+        state
+
+      true ->
+        enqueue_edit(state, {:sovereignty_query, request})
+    end
+  end
+
+  defp control(%{identity: identity} = state, %Session.SovereigntyAction{} = request)
+       when identity != nil do
+    reason =
+      cond do
+        request.identity != identity -> "invalid_session"
+        state.pending_transfer != nil -> "transfer_in_progress"
+        true -> nil
+      end
+
+    if reason do
+      send_message(state, 1, %Session.SovereigntyResult{
+        identity: identity,
+        request_id: request.request_id,
+        ok: 0,
+        action: request.action,
+        reason: reason,
+        target_id: request.target_id,
+        balance: 0
+      })
+    else
+      enqueue_edit(state, {:sovereignty_action, request})
+    end
+  end
 
   defp control(%{identity: identity} = state, %Session.TradeAction{} = request)
        when identity != nil do

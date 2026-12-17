@@ -5,6 +5,7 @@ defmodule WorldServer.PlotProtectionTest do
   """
   use ExUnit.Case, async: false
 
+  alias WorldServer.Sovereignty.Wire
   alias DataService.{Orgs, PlotVaults, Repo}
   alias DataService.Schema.Character
   alias MmoContracts.Voxel.{Codec, Payload}
@@ -27,7 +28,7 @@ defmodule WorldServer.PlotProtectionTest do
     end
   end
 
-  setup do
+  setup context do
     MmoTest.Database.start!()
     Repo.query!("DELETE FROM plot_grace_records")
     Repo.query!("DELETE FROM plot_vaults")
@@ -71,10 +72,19 @@ defmodule WorldServer.PlotProtectionTest do
 
     {:ok, _} = Sovereignty.assign_zone_rect(sov_pid, "qinglan", 40, {{0, 0}, {31, 31}})
 
+    catalog =
+      if context[:restore] do
+        Path.expand(
+          "../../../voxel_region/test/fixtures/combustion/b1aca50376c972b4d40b75f19bc6fb36a535e897e0ae73223e8b0e52235aa3ec.json",
+          __DIR__
+        )
+      end
+
     {:ok, world_pid} =
       World.start_link(
         name: nil,
         source: EmptySource,
+        property_catalog_path: catalog,
         log: VoxelRegion.OverlayLog.File,
         root: tmp_root
       )
@@ -119,6 +129,60 @@ defmodule WorldServer.PlotProtectionTest do
       guild_1: guild_1,
       adv_order: adv_order
     }
+  end
+
+  @tag :restore
+  test "整格撤离后只能在本人完整持有的目标范围重摆一次", ctx do
+    opts = [plot_protection_server: ctx.pp_pid, hub_server: ctx.hub_pid,
+            sovereignty_server: ctx.sov_pid, world_id: "qinglan", world_ref: ctx.world_pid]
+    unit = %{target_id: 0, param_a: 0, param_b: 0}
+    assert {:ok, _} = Wire.execute_action(101, 7, unit, opts)
+    assert {:ok, _} = World.apply_edit(ctx.world_pid, {0, 2, 0}, 1)
+    assert {:ok, _} = World.apply_edit(ctx.world_pid, {31, 3, 31}, 2)
+    assert {:ok, [record]} = PlotProtection.handle_sovereignty_lost(ctx.pp_pid, "qinglan", 40, nil, :expired)
+    assert {:ok, %{target_id: id}} = Wire.execute_action(101, 5, %{target_id: record.id}, opts)
+    assert {:ok, %{vaults: [%{vault_id: ^id}]}} = Wire.query_snapshot(101, "qinglan", opts)
+
+    assert {:ok, _} = Wire.execute_action(101, 7, %{unit | param_a: -1}, opts)
+    target = %{target_id: id, param_a: -32, param_b: 0, text_param: "-5"}
+    assert {:error, :invalid_target_y} = Wire.execute_action(101, 6, %{target | text_param: "5x"}, opts)
+    assert {:error, :not_plot_owner} = Wire.execute_action(202, 6, target, opts)
+    assert {:error, :unit_not_owned} = Wire.execute_action(101, 6, %{target | param_a: -31}, opts)
+    assert {:ok, _} = Sovereignty.define_zone(ctx.sov_pid, %{
+      world_id: "qinglan", zone_id: 41, name: "新区", security_tier: :city, sovereign_id: nil
+    })
+    assert {:ok, _} = Sovereignty.assign_zone_rect(ctx.sov_pid, "qinglan", 41, {{-32, 0}, {-1, 31}})
+    assert {:error, :claim_policy_denied} = Wire.execute_action(101, 6, target, opts)
+    assert {:ok, _} = Sovereignty.assign_zone_rect(ctx.sov_pid, "qinglan", 40, {{-32, 0}, {-1, 31}})
+    assert PlotVaults.get_vault(id).status == :stored
+
+    assert {:ok, %{action: :restore_vault, target_id: ^id}} = Wire.execute_action(101, 6, target, opts)
+    assert {:ok, parcel} = World.parcel_export(ctx.world_pid, {{-32, -5, 0}, {0, -3, 32}})
+    assert for({pos, {m, _}} <- parcel.cells, m != 0, into: %{}, do: {pos, m}) ==
+             %{{-32, -5, 0} => 1, {-1, -4, 31} => 2}
+    assert {:ok, %{vaults: []}} = Wire.query_snapshot(101, "qinglan", opts)
+    assert %{status: :restored, restored_at: %DateTime{}} = PlotVaults.get_vault(id)
+    assert {:error, :vault_already_restored} = Wire.execute_action(101, 6, target, opts)
+    assert {:error, :vault_already_restored} = PlotVaults.mark_vault_restored(id)
+    assert {:error, :vault_not_found} = PlotVaults.mark_vault_restored(id + 1)
+  end
+
+  @tag :restore
+  test "公会工匠可沿原高度重摆，无权替公会圈地", ctx do
+    {:ok, _} = Orgs.join(103, ctx.guild_1.id, role: "leader")
+    {:ok, _} = Orgs.assign_role(ctx.guild_1.id, 102, "builder")
+    opts = [plot_protection_server: ctx.pp_pid, sovereignty_server: ctx.sov_pid]
+    unit = %{target_id: 1, param_a: 0, param_b: 0}
+    assert {:error, :guild_claim_permission_required} = Wire.execute_action(102, 7, unit, opts)
+    assert {:ok, _} = Wire.execute_action(103, 7, unit, opts)
+    assert {:ok, _} = World.apply_edit(ctx.world_pid, {3, 7, 1}, 1)
+    assert {:ok, [record]} = PlotProtection.handle_sovereignty_lost(ctx.pp_pid, "qinglan", 40, nil, :expired)
+    assert {:ok, %{target_id: id}} = Wire.execute_action(102, 5, %{target_id: record.id}, opts)
+    assert {:ok, _} = Wire.execute_action(103, 7, %{unit | param_b: 1}, opts)
+    target = %{target_id: id, param_a: 0, param_b: 32, text_param: ""}
+    assert {:ok, _} = Wire.execute_action(102, 6, target, opts)
+    assert {:ok, parcel} = World.parcel_export(ctx.world_pid, {{3, 7, 33}, {4, 8, 34}})
+    assert {1, _} = Map.fetch!(parcel.cells, {3, 7, 33})
   end
 
   test "主权核心断供失效自动冻结区内玩家/公会地块，中立冒险者飞地不受影响，且支持原主 Parcel 撤离、新主权续租与到期跨重启自动封存",

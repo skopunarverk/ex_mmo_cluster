@@ -32,6 +32,25 @@ defmodule MmoContracts.OrgPermissions do
     :manage_sov_hub
   ]
 
+  import Bitwise
+  @bits Enum.with_index(@all_permissions, fn p, i -> {p, 1 <<< i} end)
+  @max_mask (1 <<< length(@all_permissions)) - 1
+
+  @doc "按冻结顺序打包规范权限集合。"
+  @spec to_mask([permission()] | MapSet.t(permission())) :: 0..1023
+  def to_mask(perms) do
+    for {p, bit} <- @bits, has?(perms, p), reduce: 0 do
+      mask -> mask ||| bit
+    end
+  end
+
+  @doc "拒绝未知位，按位序还原权限。"
+  @spec from_mask(term()) :: {:ok, [permission()]} | {:error, :invalid_permission_mask}
+  def from_mask(mask) when mask in 0..@max_mask,
+    do: {:ok, for({p, bit} <- @bits, (mask &&& bit) != 0, do: p)}
+
+  def from_mask(_), do: {:error, :invalid_permission_mask}
+
   @string_to_atom Map.new(@all_permissions, fn perm -> {Atom.to_string(perm), perm} end)
 
   @doc "全部 10 项规范原子权限列表。"

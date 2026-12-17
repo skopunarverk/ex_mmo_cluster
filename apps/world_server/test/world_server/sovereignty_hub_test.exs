@@ -30,6 +30,89 @@ defmodule WorldServer.SovereigntyHubTest do
     :ok
   end
 
+  defp billing_pair(first, second, offset) do
+    {:ok, alliance} = Orgs.ensure_alliance("计费联盟")
+    sov = start_supervised!({Sovereignty, name: nil})
+
+    hub =
+      start_supervised!(
+        {SovereigntyHub, name: nil, sovereignty_server: sov, auto_tick_ms: :disabled}
+      )
+
+    actor = %{nation_id: alliance.id, guild_permissions: [:manage_sov_hub]}
+    t = ~U[2026-12-01 00:00:00.000000Z]
+
+    ids =
+      for {zone, fuel, delay} <- [{1, first, 0}, {2, second, offset}] do
+        {:ok, _} =
+          Sovereignty.seed_zone_with_cells(
+            sov,
+            %{
+              world_id: "qinglan",
+              zone_id: zone,
+              name: "计费#{zone}",
+              security_tier: :null_sec,
+              sovereign_id: nil,
+              tax_bps: 0
+            },
+            [{zone, 0}]
+          )
+
+        {:ok, saved} =
+          SovereigntyHub.anchor_hub(
+            hub,
+            actor,
+            %{
+              world_id: "qinglan",
+              zone_id: zone,
+              anchor: {zone * 32, 1, 1},
+              initial_fuel: fuel,
+              base_hourly_fuel: 78
+            }, now_utc: DateTime.add(t, delay))
+
+        saved.id
+      end
+
+    {hub, sov, ids, t}
+  end
+
+  for mode <- [:direct, :split] do
+    test "两座同时激活，90 燃料按 97 每小时在同一秒断供 #{mode}" do
+      {hub, _, ids, t} = billing_pair(90, 90, 0)
+      if unquote(mode == :split), do: SovereigntyHub.tick(hub, DateTime.add(t, 24, :hour))
+      :ok = SovereigntyHub.tick(hub, DateTime.add(t, 25, :hour))
+
+      for id <- ids do
+        saved = SovereigntyHubs.get_hub(id)
+        assert saved.state == :low_fuel
+        assert saved.fuel_updated_at == DateTime.add(t, 86400 + 3341)
+        assert saved.fuel_units == 0 and saved.fuel_remainder == 0
+      end
+    end
+  end
+
+  test "前一座宽限到期后降低费率，冷启沿用已付半单位" do
+    {hub, sov, [first, second], t} = billing_pair(0, 85, 72 * 3600 - 1800)
+    cutoff = DateTime.add(t, 96, :hour)
+    :ok = SovereigntyHub.tick(hub, cutoff)
+    assert SovereigntyHubs.get_hub(first).state == :expired
+    assert %{fuel_units: 37, fuel_remainder: 1800} = SovereigntyHubs.get_hub(second)
+    stop_supervised!(SovereigntyHub)
+
+    start_supervised!(
+      {SovereigntyHub,
+       name: nil,
+       sovereignty_server: sov,
+       auto_tick_ms: :disabled,
+       initial_tick_now_utc: DateTime.add(cutoff, 1800)}
+    )
+
+    assert %{state: :low_fuel, fuel_units: 0, fuel_remainder: 0} =
+             saved = SovereigntyHubs.get_hub(second)
+
+    assert saved.fuel_updated_at == DateTime.add(cutoff, 1685)
+  end
+
   test "零安主权核心全生命周期：权限校验、锚定自动赋权、停服冷重启断供自动失权与核心被毁触发剥夺回调" do
     {:ok, qinglan} = Orgs.ensure_nation("青岚国")
     {:ok, guild_a} = Orgs.ensure_guild("星火公会", nil)

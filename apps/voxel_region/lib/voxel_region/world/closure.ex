@@ -52,6 +52,7 @@ defmodule VoxelRegion.World.Closure do
       {:remove_prefab, 2},
       {:replace_prefab, 3},
       {:serve_item, 4},
+      {:place_core, 4},
       {:apply_edit, 4},
       {:canonical_snapshot, 5},
       {:canonical_snapshot, 6},
@@ -115,6 +116,8 @@ defmodule VoxelRegion.World.Closure do
       {:protected_cells, 3},
       {:material_supply, 4},
       {:beacon_directory, 2},
+      {:enclave_truce, 3},
+      {:protection_holder, 2},
       {:publish_prefabs, 2},
       {:prefab_catalog, 0},
       {:mechanism_intent, 3},
@@ -205,6 +208,9 @@ defmodule VoxelRegion.World.Closure do
     do: box(box)
 
   defp seeds(_state, {:replica_snapshot, box, _pid}), do: box(box)
+
+  defp seeds(state, {:place_core, principal, coord, material}),
+    do: seeds(state, {:apply_edit, principal, coord, material})
 
   defp seeds(_state, {:apply_edit, _principal, coord, _material}),
     do: {Edits.edit_keys([coord]), []}

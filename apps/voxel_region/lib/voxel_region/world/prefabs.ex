@@ -909,7 +909,9 @@ defmodule VoxelRegion.World.Prefabs do
            {:ok, chunks} <-
              Observation.canonical_changes(before, state, Enum.map(material_changes, &{0, &1})),
            collision_done = System.monotonic_time(:microsecond),
-           :ok <- Log.append_log(before, state, txn, principal) do
+           :ok <- Edits.commit_geometry(state, principal, macro_dirty, fn ->
+             Log.append_log(before, state, txn, principal)
+           end) do
         log_done = System.monotonic_time(:microsecond)
         state = Log.remember_entry(state, txn)
         Observation.fanout(state, txn)

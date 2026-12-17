@@ -29,6 +29,31 @@ defmodule WorldServer.Sovereignty.Supervisor do
     Supervisor.start_link(__MODULE__, opts, name: name)
   end
 
+  @doc "生成可注入 World 的批量编辑保护入口。"
+  def voxel_guard_fn(opts \\ []) do
+    hub = Keyword.get(opts, :sovereignty_hub_name, SovereigntyHub)
+    &SovereigntyHub.guard_voxel_edits(hub, &1, &2, &3)
+  end
+
+  @doc "生成可注入 World 的提交观察入口，按本次实际修改同时分派给主权和战争。"
+  def voxel_commit_observer_fn(opts \\ []) do
+    hub = Keyword.get(opts, :sovereignty_hub_name, SovereigntyHub)
+    wars = Keyword.get(opts, :guild_wars_name, GuildWars)
+    &dispatch_commits(hub, wars, &1, &2, &3, &4)
+  end
+
+  @doc "正式组合根的提交观察入口。"
+  def voxels_committed(world, edits, principal, seq),
+    do: dispatch_commits(SovereigntyHub, GuildWars, world, edits, principal, seq)
+
+  defp dispatch_commits(hub, wars, world, edits, principal, seq) do
+    try do
+      SovereigntyHub.handle_voxels_committed(hub, world, edits, principal, event_seq: seq)
+    after
+      GuildWars.handle_voxels_committed(wars, world, edits, principal, event_seq: seq)
+    end
+  end
+
   @impl true
   def init(opts) do
     sov_name = Keyword.get(opts, :sovereignty_name, Sovereignty)
@@ -38,26 +63,30 @@ defmodule WorldServer.Sovereignty.Supervisor do
     worlds = Keyword.get(opts, :worlds, [])
     auto_tick_ms = Keyword.get(opts, :auto_tick_ms, 60_000)
 
+    resolver = Keyword.get(opts, :world_resolver, &PlotProtection.default_world_resolver/1)
+    physical = [world_resolver: resolver] ++ Keyword.take(opts, [:core_material])
+
     pp_opts =
       [
         name: pp_name,
         sovereignty_server: sov_name,
         tick_interval_ms: auto_tick_ms
       ]
-      |> maybe_put(:world_resolver, Keyword.get(opts, :world_resolver))
+      |> maybe_put(:world_resolver, &WorldServer.Sovereignty.CoreVoxels.resolve(resolver, &1))
       |> maybe_put(:grace_period_seconds, Keyword.get(opts, :grace_period_seconds))
 
     hub_opts = [
       name: hub_name,
       sovereignty_server: sov_name,
       auto_tick_ms: auto_tick_ms,
-      on_sovereignty_lost_fn: fn world_id, zone_id, prev_alliance_id, reason ->
+      on_sovereignty_lost_fn: fn world_id, zone_id, prev_alliance_id, reason, opts ->
         PlotProtection.handle_sovereignty_lost(
           pp_name,
           world_id,
           zone_id,
           prev_alliance_id,
-          reason
+          reason,
+          opts
         )
       end
     ]
@@ -65,8 +94,8 @@ defmodule WorldServer.Sovereignty.Supervisor do
     children = [
       {Sovereignty, [name: sov_name, worlds: worlds]},
       {PlotProtection, pp_opts},
-      {SovereigntyHub, hub_opts},
-      {GuildWars, [name: war_name, auto_tick_ms: auto_tick_ms]}
+      {SovereigntyHub, hub_opts ++ physical},
+      {GuildWars, [name: war_name, auto_tick_ms: auto_tick_ms] ++ physical}
     ]
 
     Supervisor.init(children, strategy: :one_for_one)

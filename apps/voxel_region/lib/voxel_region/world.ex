@@ -298,6 +298,18 @@ defmodule VoxelRegion.World do
     end
   end
 
+  @doc "按角色地块权限在空宏格内落体，返回本次实际写入序号；与运维原始编辑隔离。"
+  def place_core(server, actor, coord, material) do
+    if Edits.valid_edit_coord?(coord) do
+      principal = Access.character_principal(actor)
+      prepare(server, Edits.edit_keys([coord]), fn ->
+        VoxelRegion.World.PageLoad.call(server, {:place_core, principal, coord, material}, 60_000)
+      end)
+    else
+      {:error, :invalid_coordinate}
+    end
+  end
+
   # 读整张属性表的维护入口：有前缀时先装全部有行的页（M2b），等装页而不用 5 s 默认超时。
   def publish_properties(server, path),
     do: VoxelRegion.World.PageLoad.call(server, {:publish_properties, Damage.load(path)}, 300_000)
@@ -392,7 +404,7 @@ defmodule VoxelRegion.World do
   end
 
   @doc """
-  全局系统角色意图（Sov-3）：持 `:claim_guild_plot` 权限的公会成员在允许分区内以公会名义圈定 `{:guild, guild_id}` 保护区。
+  全局系统角色意图（Sov-3）：持 `:claim_guild_plot` 权限的公会成员在允许分区内以公会名义圈定 32 m 对齐的 `{:guild, guild_id}` 保护区。
   """
   def claim_guild_region(server, actor, min_xz, max_xz, opts \\ []) do
     VoxelRegion.World.PageLoad.call(
@@ -404,6 +416,7 @@ defmodule VoxelRegion.World do
 
   @doc """
   全局系统角色意图：全服统一 32 m × 32 m 归属单位拼接认领（支持个人 `:character` 与公会 `:guild` 一次认领任意非方形单位格集合）。
+  可选 authorizer 回调与世界原有政策同时生效，任一拒绝即不提交。
   """
   def claim_units(server, actor, holder_kind, unit_coords, opts \\ []) do
     VoxelRegion.World.PageLoad.call(
@@ -495,6 +508,10 @@ defmodule VoxelRegion.World do
   """
   def protected_cells(server, cid, cells),
     do: VoxelRegion.World.PageLoad.call(server, {:protected_cells, cid, cells})
+
+  @doc "在同一份保护区状态上读取攻击与受击两格是否触发中立飞地停火。"
+  def enclave_truce?(server, source, target),
+    do: VoxelRegion.World.PageLoad.call(server, {:enclave_truce, source, target})
 
   @doc "读取指定宏格的权威保护区持有者，野外返回 nil。"
   def protection_holder(server, cell), do: VoxelRegion.World.PageLoad.call(server, {:protection_holder, cell})
@@ -681,7 +698,7 @@ defmodule VoxelRegion.World do
   @doc """
   全局系统维护：把地块整体平移整米 delta 后装入本世界，一笔正常提交；同 key 只装一次，返回 `{:ok, 回执}`。
   可选 `opts[:expected_base_fingerprint]` 在同一提交点原子校验目标盒当前内容指纹（CAS，忽略盒外活动）。
-  维护窗口内经 release rpc 调用，不接 Gate。
+  维护安装不允许触及保护区。在线重摆仅由 PlotProtection 传入 vault_holder，提交时校验全域归属。
   """
   def parcel_install(server \\ @name, key, parcel, delta, opts \\ []) do
     case VoxelRegion.World.PageLoad.call(server, {:parcel_prepare, key}) do
@@ -1287,6 +1304,9 @@ defmodule VoxelRegion.World do
           # 发给客户端的施放／拟态时刻与 Scene 移动时间回复同一条线（MmoContracts.ServerTime）；测试可注入单调时钟。
           server_clock: Keyword.get(opts, :server_clock, {MmoContracts.ServerTime, nil}),
           circuit_component_limit: VoxelRegion.World.CircuitAdmission.configure(opts),
+          world_id: Keyword.get(opts, :world_id, "qinglan"),
+          voxel_edit_guard_fn: Keyword.get(opts, :voxel_edit_guard_fn, Application.get_env(:voxel_region, :voxel_edit_guard_fn)),
+          on_voxels_committed_fn: Keyword.get(opts, :on_voxels_committed_fn, Application.get_env(:voxel_region, :on_voxels_committed_fn)),
           source: source,
           source_state: source_state,
           cv: cv,
@@ -1569,6 +1589,7 @@ defmodule VoxelRegion.World do
   # `{:error, reason}` 回执（客户端为 `ResultFrame.error`）。工具 / 施法的 action 0 只查询、不提交，照常服务。
   # 进行中的动作（已接纳的施法、信标读条、热 / 液体步进）走到自己的提交边界；回落由写回确认恢复（`PageCut.assess/1`）。
   @commit_calls [
+    :place_core,
     :apply_edit,
     :apply_edits,
     :tool_intent,
@@ -2374,12 +2395,15 @@ defmodule VoxelRegion.World do
   defp call({:production_options, cid}, _, state),
     do: {:reply, Production.feasible(state, cid), state}
 
+  defp call({:enclave_truce, source, target}, _, state),
+    do: {:reply, Protection.enclave_truce?(state.protection, source, target), state}
+
+  defp call({:protection_holder, cell}, _, state), do: {:reply, {:ok, Protection.holder(state.protection, cell)}, state}
+
   defp call({:protected_cells, cid, cells}, _, state),
     do:
       {:reply, Enum.reject(cells, &Access.writable?({:character, cid}, state.protection, [&1])),
        state}
-
-  defp call({:protection_holder, cell}, _, state), do: {:reply, {:ok, Protection.holder(state.protection, cell)}, state}
 
   defp call({:material_supply, cid, _, _}, _, state) when not is_character_id(cid),
     do: {:reply, {:error, :invalid_character_id}, state}
@@ -2860,6 +2884,22 @@ defmodule VoxelRegion.World do
         }
 
     {:reply, :ok, state}
+  end
+
+  defp call({:place_core, principal, coord, material}, _from, state) do
+    with :ok <- Access.authorize(principal, :character_intent),
+         true <- (MmoContracts.VoxelMaterialCatalog.valid_id?(material) and
+                   MmoContracts.VoxelMaterialCatalog.blocks_movement?(material)) || {:error, :invalid_material},
+         :ok <- Access.authorize_cells(principal, state.protection, [coord], :character_intent),
+         {:ok, {0, _}, read} <- Canonical.cell_value(state, 0, coord),
+         false <- Map.has_key?(read.refined, coord),
+         {:ok, entry, next} <- Edits.do_apply_edit(read, principal, coord, material) do
+      {:reply, {:ok, entry.seq}, next}
+    else
+      {:error, reason} -> {:reply, {:error, reason}, state}
+      {:error, :missing, _} -> {:reply, {:error, :missing_region}, state}
+      _ -> {:reply, {:error, :occupied}, state}
+    end
   end
 
   # 原始编辑：主体是否可写这些格由提交入口的写集检查判定（`Log.append_journal/3`），这里不另算格。

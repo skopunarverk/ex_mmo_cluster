@@ -99,6 +99,14 @@ defmodule DataService.GuildWars do
     {:ok, war}
   end
 
+  @doc "与首次插入共用事务，绑定 World 实际落体序号。"
+  def bind_placement(record, seq) do
+    %{num_rows: 1} =
+      Repo.query!("UPDATE guild_wars SET placed_seq = $1 WHERE id = $2", [seq, record.id])
+
+    {:ok, Map.put(record, :placed_seq, seq)}
+  end
+
   @doc "按 ID 读取宣战记录。"
   @spec get_war(pos_integer()) :: map() | nil
   def get_war(id) when is_integer(id) and id > 0 do
@@ -107,7 +115,7 @@ defmodule DataService.GuildWars do
            """
            SELECT id, attacker_org_id, defender_org_id, state, war_hq_world_id,
                   war_hq_x, war_hq_y, war_hq_z, weekly_fee, announced_at, starts_at,
-                  expires_at, ended_at, end_reason, cooldown_until
+                  expires_at, ended_at, end_reason, cooldown_until, placed_seq
            FROM guild_wars
            WHERE id = $1
            """,
@@ -120,20 +128,30 @@ defmodule DataService.GuildWars do
 
   @doc "列出全服尚未结束（`announced` / `active`）的全部战争。"
   @spec list_open_wars() :: [map()]
-  def list_open_wars do
+  def list_open_wars, do: list_wars(nil)
+
+  @doc "读取进行中及仍在冷却期的战争，冷却状态由截止时间派生，不写入第二份状态。"
+  def list_visible_wars(%DateTime{} = now), do: list_wars(now)
+
+  defp list_wars(now) do
     Ecto.Adapters.SQL.query!(
       Repo,
       """
       SELECT id, attacker_org_id, defender_org_id, state, war_hq_world_id,
              war_hq_x, war_hq_y, war_hq_z, weekly_fee, announced_at, starts_at,
-             expires_at, ended_at, end_reason, cooldown_until
+             expires_at, ended_at, end_reason, cooldown_until, placed_seq
       FROM guild_wars
-      WHERE state IN ('announced', 'active')
-      ORDER BY id ASC
+      WHERE state IN ('announced', 'active') OR (state = 'ended' AND cooldown_until > $1)
+      ORDER BY (state = 'ended'), id ASC
       """,
-      []
+      [now]
     ).rows
-    |> Enum.map(&decode_row/1)
+    |> Enum.map(fn row ->
+      case decode_row(row) do
+        %{state: :ended} = war -> %{war | state: :cooldown}
+        war -> war
+      end
+    end)
   end
 
   @doc "检查两个组织之间是否存在正在生效（`active`）的正式宣战（无向匹配）。"
@@ -195,10 +213,12 @@ defmodule DataService.GuildWars do
          expires_at,
          ended_at,
          end_reason,
-         cooldown_until
+         cooldown_until,
+         placed_seq
        ]) do
     %{
       id: id,
+      placed_seq: placed_seq,
       attacker_org_id: attacker_id,
       defender_org_id: defender_id,
       state: Map.fetch!(@state_atoms, state_str),

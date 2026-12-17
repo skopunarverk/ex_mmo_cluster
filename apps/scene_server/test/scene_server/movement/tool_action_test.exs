@@ -478,6 +478,29 @@ defmodule SceneServer.Movement.ToolActionTest do
     assert damage(w) == walls
   end
 
+  test "城区禁伤候选不抢占单体招式，目标 owner 独立拒绝禁伤提交", c do
+    w = area_world(c)
+    city = fn _, _ -> %{zone: %{security_tier: :city}} end
+    resolver = fn actor, target -> if target.id == 20, do: city.(actor, target) end
+    attacker = owner(w, 10, {0.0, 0.0, 0.0}, %{legality_resolver: resolver})
+    a = owner(w, 20, {2.0, 0.0, 0.0})
+    b = owner(w, 21, {2.0, 0.0, 0.8}, %{legality_resolver: city})
+    assert :ok = GenServer.call(w.scene, {:players, [attacker, a, b]})
+
+    assert {:error, :combat_not_permitted} =
+             swing(w, attacker, c, 91, 1_000_000, %{tool_id: 22})
+
+    assert {:error, :combat_not_permitted} =
+             swing(w, attacker, c, 92, 2_000_000, %{
+               granularity: 5,
+               tool_id: 24,
+               owner: {20, 0},
+               incarnation: 99
+             })
+
+    assert life(a, 20) == 100 and life(b, 21) == 100
+  end
+
   test "单体段候选先经 Harm 许可：更近的禁伤人物不抢选，作用落到区内可伤者", c do
     w = area_world(c)
     attacker = owner(w, 10, {0.0, 0.0, 0.0})

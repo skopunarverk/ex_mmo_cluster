@@ -21,14 +21,20 @@ defmodule VoxelRegion.World.HeatCommit do
     committing = System.monotonic_time(:microsecond)
     removed_micros = Map.get(commit, :removed_micros, [])
 
-    state =
+    # 只对 HP 下降的宏格检查损伤权限。温度变化不等于破坏，受盾格保留原 HP。
+    {rows, state} = protect_damage(state, rows, commit.prior_damage)
+    dead =
+      Enum.filter(dead, fn row ->
+        row.granularity != 0 or match?(%{hp: hp} when hp == 0, Map.get(state.damage, Damage.key(row)))
+      end)
+
+    result =
       cond do
         dead == [] and removed_micros == [] and map_size(phase_changes) > 0 ->
-          {:ok, state} = Liquids.commit_liquid(state, :system, phase_changes, Map.merge(%{property_states: rows}, extra))
-          state
+          Liquids.commit_liquid(state, :system, phase_changes, Map.merge(%{property_states: rows}, extra))
 
         dead == [] and removed_micros == [] ->
-          thermal_commit(state, rows, extra)
+          {:ok, thermal_commit(state, rows, extra)}
 
         true ->
           # 归零与占用删除（含工坊轨道炮出膛电枢微格）在原宏格损伤事务中一起持久化，不能留下已提交的零血量实体。
@@ -44,11 +50,43 @@ defmodule VoxelRegion.World.HeatCommit do
             |> Map.merge(extra)
             |> then(&if(removed_micros != [], do: Map.put(&1, :removed_micros, removed_micros), else: &1))
 
-          {:ok, state} =
-            Liquids.commit_liquid(state, :system, phase_changes, settlement, macros, owners, attachments)
-
-          state
+          Liquids.commit_liquid(state, :system, phase_changes, settlement, macros, owners, attachments)
       end
+
+    case result do
+      {:ok, next} -> after_thermal(next, commit, extra, committing)
+      {:error, reason} ->
+        Logger.error("voxel_thermal_rejected seq=#{state.seq} reason=#{inspect(reason)}")
+        # 仅恢复本拍触及的属性，丢弃已消费的原生热域并按原值重建。
+        keys = Enum.map(rows, &Damage.key/1)
+        damage = Map.merge(Map.drop(state.damage, keys), Map.take(commit.prior_damage, keys))
+        %{state | damage: damage, thermal: commit.prior_thermal}
+        |> VoxelRegion.World.Pages.index_live_damage(keys)
+        |> VoxelRegion.World.Thermal.rebuild_work()
+    end
+  end
+
+  defp protect_damage(%{voxel_edit_guard_fn: nil} = state, rows, _), do: {rows, state}
+  defp protect_damage(state, rows, prior) do
+    Enum.map_reduce(rows, state, fn row, s ->
+      key = Damage.key(row)
+      hp =
+        case Map.fetch(prior, key) do
+          {:ok, old} -> old.hp
+          :error -> row.max_hp
+        end
+
+      if row.granularity == 0 and row.hp < hp and
+           Edits.guard_damage(s, Damage.macro(row), :system) != :ok do
+        restored = %{row | hp: hp}
+        {restored, put_in(s.damage[key], restored)}
+      else
+        {row, s}
+      end
+    end)
+  end
+
+  defp after_thermal(state, commit, extra, committing) do
 
     # 仅在热事务已提交后推送供能者实付余额。
     for {cid, _} <- Map.get(extra, :caster_energy, %{}),

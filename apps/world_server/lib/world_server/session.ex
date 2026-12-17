@@ -51,6 +51,20 @@ defmodule WorldServer.Session do
     ArgumentError -> nil
   end
 
+  @doc "从同一代 Session 在线表筛选队员。登记服务不可用时不将未知状态当成离线。"
+  @spec online_cids([pos_integer()]) :: {:ok, MapSet.t()} | {:error, :session_unavailable}
+  def online_cids(cids) when is_list(cids) do
+    with pid when is_pid(pid) <- Process.whereis(__MODULE__),
+         table when table != :undefined <- :ets.whereis(@online_table),
+         ^pid <- :ets.info(table, :owner) do
+      {:ok, MapSet.new(Enum.filter(cids, &:ets.member(table, &1)))}
+    else
+      _ -> {:error, :session_unavailable}
+    end
+  rescue
+    ArgumentError -> {:error, :session_unavailable}
+  end
+
   @doc "无锁只读查询当前在线真人玩家数量（直读 ETS，排除 NPC）；表不存在返回 0。"
   @spec online_human_count(atom() | :ets.tid()) :: non_neg_integer()
   def online_human_count(table \\ @online_table) do
@@ -113,7 +127,7 @@ defmodule WorldServer.Session do
 
   @doc """
   按角色 ID 批量查询当前在线归属进程（供 `WorldServer.Party` 等跨 Scene 路由消费，唯一事实源）。
-  返回 `%{cid => %{pid: pid, identity: Identity.t(), scene_id: integer()}}`；服务未启动或离线角色不在表中。
+  返回 `%{cid => %{pid: 连接, player: 场景角色, identity: Identity.t(), scene_id: integer()}}`；服务未启动或离线角色不在表中。
   """
   @spec lookup_owners(GenServer.server(), [integer()]) :: %{optional(integer()) => map()}
   def lookup_owners(server \\ __MODULE__, cids) when is_list(cids) do
@@ -125,6 +139,16 @@ defmodule WorldServer.Session do
   catch
     :exit, {:noproc, _} -> %{}
     :exit, {:timeout, _} -> %{}
+  end
+
+  @doc "按同一登记快照返回角色的当前 Player 与连接，查询失败和正常离线分开报告。"
+  @spec lookup_players(GenServer.server(), [integer()]) ::
+          {:ok, map()} | {:error, :session_timeout | :session_unavailable}
+  def lookup_players(server \\ __MODULE__, cids) when is_list(cids) do
+    {:ok, GenServer.call(server, {:lookup_owners, cids}, 5_000)}
+  catch
+    :exit, {:timeout, _} -> {:error, :session_timeout}
+    :exit, _ -> {:error, :session_unavailable}
   end
 
   @impl true
@@ -323,10 +347,10 @@ defmodule WorldServer.Session do
   def handle_call({:lookup_owners, cids}, _from, state) do
     owners =
       for cid <- cids,
-          %{pid: pid, identity: identity} <- [Map.get(state.characters, cid)],
+          %{pid: pid, player: player, identity: identity} <- [Map.get(state.characters, cid)],
           Process.alive?(pid),
           into: %{} do
-        {cid, %{pid: pid, identity: identity, scene_id: identity.scene_id}}
+        {cid, %{pid: pid, player: player, identity: identity, scene_id: identity.scene_id}}
       end
 
     {:reply, owners, state}

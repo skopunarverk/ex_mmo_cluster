@@ -31,7 +31,9 @@ defmodule MmoContracts.Session.Codec do
   # Hello 66：控制流追加载具动作、回执和视野复制（38..42），旧帧布局不变。
   # Hello 67：玩法闭环线协议——控制流追加物品库存与制作（43..46）、权威探矿（47..48）、
   #           蓝图商业授权与法术抄本交易（49..50），既有帧 1..42 字节布局不变。
-  @protocol_version 67
+  # Hello 68：国家主权 32 m 分区、主权核心（SovHub）、公会宣战与心血保护（57..60），
+  #           以及组织治理查询/视图/动作/回执（63..66）；既有帧布局不变。
+  @protocol_version 68
   @max_weather_frame_span_us 86_400_000_000
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
@@ -117,6 +119,117 @@ defmodule MmoContracts.Session.Codec do
                  [x: :i16, y: :i16, z: :i16, material: :u16, role: :u8]}
   @item_stack_entry {:struct, Session.ItemStackEntry,
                      [item_id: :u16, slots_text: :utf8, count: :u32, name: :utf8, power: :f64]}
+  @sovereignty_zone_entry {:struct, Session.SovereigntyZoneEntry,
+                           [
+                             zx: :i32,
+                             zz: :i32,
+                             zone_id: :u16,
+                             security_tier: :u8,
+                             sovereign_id: :u64,
+                             tax_bps: :u16,
+                             name: :utf8,
+                             sovereign_name: :utf8
+                           ]}
+  @sovereignty_hub_entry {:struct, Session.SovereigntyHubEntry,
+                          [
+                            hub_id: :u64,
+                            zone_id: :u16,
+                            zone_name: :utf8,
+                            alliance_id: :u64,
+                            alliance_name: :utf8,
+                            state: :u8,
+                            fuel_units: :u64,
+                            base_hourly_fuel: :u32,
+                            effective_hourly_fuel: :u32,
+                            alliance_hub_count: :u16,
+                            vuln_start_utc: :u8,
+                            vuln_end_utc: :u8,
+                            anchor_x: :i32,
+                            anchor_z: :i32,
+                            can_manage: :u8,
+                            can_contest: :u8,
+                            next_transition_text: :utf8
+                          ]}
+  @guild_war_entry {:struct, Session.GuildWarEntry,
+                    [
+                      war_id: :u64,
+                      attacker_org_id: :u64,
+                      defender_org_id: :u64,
+                      attacker_name: :utf8,
+                      defender_name: :utf8,
+                      state: :u8,
+                      weekly_fee: :u64,
+                      locked_hostile: :u8,
+                      can_renew: :u8,
+                      phase_timer_text: :utf8
+                    ]}
+  @frozen_plot_entry {:struct, Session.FrozenPlotEntry,
+                      [
+                        grace_id: :u64,
+                        zone_name: :utf8,
+                        holder_label: :utf8,
+                        bounds_text: :utf8,
+                        grace_remaining_hours: :f64,
+                        can_evacuate: :u8
+                      ]}
+  @plot_vault_entry {:struct, Session.PlotVaultEntry,
+                     [
+                       vault_id: :u64,
+                       zone_name: :utf8,
+                       label: :utf8,
+                       block_count: :u32,
+                       payload_bytes: :u32,
+                       reason_text: :utf8
+                     ]}
+  @max_sovereignty_zones 1024
+
+  @doc "主权视图单帧行政分区格上限，供服务端裁剪使用。"
+  def max_sovereignty_zones, do: @max_sovereignty_zones
+
+  @max_sovereignty_entries 32
+
+  @max_org_members 64
+  @max_actor_chain_bytes 128
+
+  @doc "组织视图成员容量，当前在线招募上限与此一致。"
+  def max_org_members, do: @max_org_members
+
+  @doc "主权视图的角色组织摘要字节上限。"
+  def max_actor_chain_bytes, do: @max_actor_chain_bytes
+
+  @org_member_entry {:struct, Session.OrgMemberEntry,
+       [
+         cid: :u64,
+         name: :utf8,
+         role_id: :u64,
+         role_name: :utf8,
+         priority: :u16,
+         is_leader: :u8
+       ]}
+  @org_role_entry {:struct, Session.OrgRoleEntry,
+       [
+         role_id: :u64,
+         system_key: :utf8,
+         name: :utf8,
+         priority: :u16,
+         is_default: :u8,
+         permissions_mask: :u32
+       ]}
+  @org_standing_entry {:struct, Session.OrgStandingEntry,
+       [
+         target_org_id: :u64,
+         target_name: :utf8,
+         target_kind: :u8,
+         relation: :u8,
+         locked: :u8
+       ]}
+  @org_directory_entry {:struct, Session.OrgDirectoryEntry,
+       [
+         org_id: :u64,
+         name: :utf8,
+         kind: :u8,
+         sovereign_id: :u64
+       ]}
 
   @m1_messages %{
     1 =>
@@ -659,6 +772,56 @@ defmodule MmoContracts.Session.Codec do
          licensed: :u8,
          new_spell_id: :u64
        ]},
+    # Hello 68 扩展：国家主权 32 m 分区、主权核心（SovHub）、公会宣战与心血保护实时同步（57..60）。
+    57 =>
+      {Session.SovereigntyQuery,
+       [
+         identity: :identity,
+         request_id: :u64,
+         world_id: :utf8,
+         zone_x: :i32,
+         zone_z: :i32,
+         radius_units: :u8
+       ]},
+    58 =>
+      {Session.SovereigntyView,
+       [
+         identity: :identity,
+         request_id: :u64,
+         world_id: :utf8,
+         actor_chain_text: :utf8,
+         can_declare_war: :u8,
+         current_utc_hour: :u8,
+         zones: {:array, :u16, @sovereignty_zone_entry},
+         hubs: {:array, :u16, @sovereignty_hub_entry},
+         wars: {:array, :u16, @guild_war_entry},
+         frozen_plots: {:array, :u16, @frozen_plot_entry},
+         vaults: {:array, :u16, @plot_vault_entry}
+       ]},
+    59 =>
+      {Session.SovereigntyAction,
+       [
+         identity: :identity,
+         request_id: :u64,
+         world_id: :utf8,
+         action: :u8,
+         target_id: :u64,
+         amount: :u64,
+         param_a: :i32,
+         param_b: :i32,
+         text_param: :utf8
+       ]},
+    60 =>
+      {Session.SovereigntyResult,
+       [
+         identity: :identity,
+         request_id: :u64,
+         ok: :u8,
+         action: :u8,
+         reason: :utf8,
+         target_id: :u64,
+         balance: :u64
+       ]},
     61 =>
       {Session.ItemEquipAction,
        [identity: :identity, request_id: :u64, action: :u8, item_id: :u16, slots_text: :utf8]},
@@ -674,6 +837,56 @@ defmodule MmoContracts.Session.Codec do
          name: :utf8,
          holdable_id: :utf8,
          power: :f64
+       ]},
+    63 =>
+      {Session.OrgQuery,
+       [
+         identity: :identity,
+         request_id: :u64
+       ]},
+    64 =>
+      {Session.OrgView,
+       [
+         identity: :identity,
+         request_id: :u64,
+         guild_id: :u64,
+         guild_name: :utf8,
+         guild_tax_bps: :u16,
+         guild_treasury: :u64,
+         alliance_id: :u64,
+         alliance_name: :utf8,
+         alliance_kind: :u8,
+         alliance_treasury: :u64,
+         is_alliance_executor: :u8,
+         my_role_id: :u64,
+         my_role_name: :utf8,
+         my_permissions_mask: :u32,
+         members: {:array, :u16, @org_member_entry},
+         roles: {:array, :u16, @org_role_entry},
+         standings: {:array, :u16, @org_standing_entry},
+         known_orgs: {:array, :u16, @org_directory_entry}
+       ]},
+    65 =>
+      {Session.OrgAction,
+       [
+         identity: :identity,
+         request_id: :u64,
+         action: :u8,
+         target_id: :u64,
+         secondary_id: :u64,
+         value: :u64,
+         text_param: :utf8
+       ]},
+    66 =>
+      {Session.OrgResult,
+       [
+         identity: :identity,
+         request_id: :u64,
+         ok: :u8,
+         action: :u8,
+         reason: :utf8,
+         target_id: :u64,
+         balance: :u64
        ]}
   }
 
@@ -730,6 +943,14 @@ defmodule MmoContracts.Session.Codec do
 
   @doc "协议值编码为现行帧 iodata。"
   @spec encode(struct() | tuple()) :: {:ok, iodata()} | {:error, term()}
+  def encode(%{__struct__: module} = message)
+      when module in [Session.OrgQuery, Session.OrgView, Session.OrgAction, Session.OrgResult] do
+    accept_m1(message)
+    MmoContracts.Session.Wire.encode(1, @m1_messages, message)
+  rescue
+    _ in [MatchError, FunctionClauseError, ArgumentError, KeyError] -> {:error, :invalid_m1_message}
+  end
+
   def encode(%{__struct__: module} = message)
       when module in [
              Session.ItemEquipAction,
@@ -1229,7 +1450,121 @@ defmodule MmoContracts.Session.Codec do
     :ok
   end
 
+  defp accept_m1(%Session.SovereigntyQuery{world_id: world_id}) do
+    true = byte_size(world_id) <= 64
+    :ok
+  end
+
+  defp accept_m1(%Session.SovereigntyView{} = v) do
+    true =
+      byte_size(v.world_id) <= 64 and
+        byte_size(v.actor_chain_text) <= @max_actor_chain_bytes and
+        v.can_declare_war in 0..1 and
+        v.current_utc_hour in 0..23 and
+        length(v.zones) <= @max_sovereignty_zones and
+        length(v.hubs) <= @max_sovereignty_entries and
+        length(v.wars) <= @max_sovereignty_entries and
+        length(v.frozen_plots) <= @max_sovereignty_entries and
+        length(v.vaults) <= @max_sovereignty_entries
+
+    Enum.each(v.zones, fn %Session.SovereigntyZoneEntry{} = z ->
+      true =
+        z.security_tier in 1..5 and z.tax_bps <= 2_000 and
+          byte_size(z.name) <= 64 and byte_size(z.sovereign_name) <= 64
+    end)
+
+    Enum.each(v.hubs, fn %Session.SovereigntyHubEntry{} = h ->
+      true =
+        h.hub_id > 0 and h.state in 1..5 and
+          h.vuln_start_utc in 0..23 and h.vuln_end_utc in 0..23 and
+          h.can_manage in 0..1 and h.can_contest in 0..1 and
+          byte_size(h.zone_name) <= 64 and byte_size(h.alliance_name) <= 64 and
+          byte_size(h.next_transition_text) <= 128
+    end)
+
+    Enum.each(v.wars, fn %Session.GuildWarEntry{} = w ->
+      true =
+        w.war_id > 0 and w.state in 1..4 and
+          w.locked_hostile in 0..1 and w.can_renew in 0..1 and
+          byte_size(w.attacker_name) <= 64 and byte_size(w.defender_name) <= 64 and
+          byte_size(w.phase_timer_text) <= 128
+    end)
+
+    Enum.each(v.frozen_plots, fn %Session.FrozenPlotEntry{} = f ->
+      true =
+        f.grace_id > 0 and f.grace_remaining_hours >= 0.0 and f.can_evacuate in 0..1 and
+          byte_size(f.zone_name) <= 64 and byte_size(f.holder_label) <= 64 and
+          byte_size(f.bounds_text) <= 64
+    end)
+
+    Enum.each(v.vaults, fn %Session.PlotVaultEntry{} = pv ->
+      true =
+        pv.vault_id > 0 and byte_size(pv.zone_name) <= 64 and byte_size(pv.label) <= 64 and
+          byte_size(pv.reason_text) <= 64
+    end)
+
+    :ok
+  end
+
+  defp accept_m1(%Session.SovereigntyAction{} = a) do
+    true =
+      byte_size(a.world_id) <= 64 and
+        a.action in 1..9 and
+        byte_size(a.text_param) <= 64
+
+    :ok
+  end
+
+  defp accept_m1(%Session.SovereigntyResult{} = r) do
+    true =
+      r.ok in 0..1 and r.action in 0..9 and byte_size(r.reason) in 1..128 and
+        if(r.ok == 1, do: r.reason == "ok", else: r.reason != "ok")
+
+    :ok
+  end
+
+  defp accept_m1(%Session.OrgAction{} = a) do
+    true = a.action in 1..11 and byte_size(a.text_param) <= 64 and String.valid?(a.text_param)
+    true = a.action != 10 or a.value in 1..4
+    :ok
+  end
+
+  defp accept_m1(%Session.OrgResult{} = r) do
+    true = r.ok in 0..1 and r.action in 0..11 and byte_size(r.reason) in 1..128
+    true = String.valid?(r.reason) and (r.ok == 1) == (r.reason == "ok")
+    :ok
+  end
+
+  defp accept_m1(%Session.OrgView{} = v) do
+    true = v.alliance_kind in 0..2 and v.is_alliance_executor in 0..1 and v.guild_tax_bps in 0..2000
+    {:ok, _} = MmoContracts.OrgPermissions.from_mask(v.my_permissions_mask)
+    true = length(v.members) <= @max_org_members and length(v.roles) <= 16 and
+             length(v.standings) <= 64 and length(v.known_orgs) <= 64
+    true = Enum.all?([v.guild_name, v.alliance_name, v.my_role_name], &org_text?/1)
+
+    Enum.each(v.members, fn %Session.OrgMemberEntry{} = m ->
+      true = m.is_leader in 0..1 and m.priority in 0..65535 and org_text?(m.name) and org_text?(m.role_name)
+    end)
+
+    Enum.each(v.roles, fn %Session.OrgRoleEntry{} = r ->
+      {:ok, _} = MmoContracts.OrgPermissions.from_mask(r.permissions_mask)
+      true = r.is_default in 0..1 and r.priority in 0..65535 and org_text?(r.name) and org_text?(r.system_key)
+    end)
+
+    Enum.each(v.standings, fn %Session.OrgStandingEntry{} = s ->
+      true = s.target_kind in 1..3 and s.relation in 1..4 and s.locked in 0..1 and org_text?(s.target_name)
+    end)
+
+    Enum.each(v.known_orgs, fn %Session.OrgDirectoryEntry{} = o ->
+      true = o.kind in 1..3 and org_text?(o.name)
+    end)
+
+    :ok
+  end
+
   defp accept_m1(_), do: :ok
+
+  defp org_text?(text), do: byte_size(text) <= 65535 and String.valid?(text)
 
   defp valid_contract_entry!(%Session.ContractEntry{
          contract_id: id,

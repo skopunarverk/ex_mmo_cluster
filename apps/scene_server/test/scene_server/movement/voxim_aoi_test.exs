@@ -396,6 +396,61 @@ defmodule SceneServer.Movement.VoximAoiTest do
 
   defp position(entity, point), do: %{entity | state: %{entity.state | position: point}}
 
+  test "静止双方入退会、外交与名牌变化沿用实体代际，可靠更新推进观察者代次" do
+    guild = %{id: 1, name: "云山"}
+    other = %{id: 2, name: "沧海"}
+    blank = MmoContracts.Relation.blank()
+    a = Map.put(entity(10, {0.0, 500.0, 0.0}), :profile, %{blank | guild: guild, name: "甲"})
+    b = Map.put(entity(20, {1.0, 500.0, 0.0}), :profile, %{blank | name: "乙"})
+    {aoi, [_, _], _} = update(AOI.new(), [a, b], 1, 1)
+    joined = %{b | profile: %{b.profile | guild: guild, nation: %{id: 3, name: "青岚"}}}
+    {aoi, events, snapshots} = update(aoi, [a, joined], 2, 1)
+
+    assert [
+             %Session.EntityEnter{
+               entity_id: 20,
+               guild_name: "云山",
+               nation_name: "青岚",
+               relation_source: "同属云山"
+             },
+             %Session.EntityEnter{entity_id: 10}
+           ] = events
+
+    for event <- events do
+      assert %{entity_epoch: 1, interest_generation: 2, relation: 2} = event
+
+      assert [%{interest_generation: 2}] =
+               Enum.find(snapshots, &(&1.identity == event.identity)).records
+    end
+
+    {aoi, [], _} = update(aoi, [a, joined], 3, 1)
+
+    {aoi,
+     [
+       %Session.EntityEnter{guild_name: "", nation_name: "", relation: 0},
+       %Session.EntityEnter{relation: 0}
+     ], _} = update(aoi, [a, b], 4, 1)
+
+    rival = %{b | profile: %{b.profile | guild: other}}
+
+    {aoi, [%Session.EntityEnter{entity_id: 20, interest_generation: 4}], _} =
+      update(aoi, [a, rival], 5, 1)
+
+    hostile = %{from: :guild, to: 2, relation: :hostile, locked: false, source: "外交"}
+    a = %{a | profile: %{a.profile | standings: [hostile]}}
+    {aoi, events, _} = update(aoi, [a, rival], 6, 1)
+
+    assert [
+             %Session.EntityEnter{entity_id: 20, interest_generation: 5, relation: 4},
+             %Session.EntityEnter{entity_id: 10, interest_generation: 4, relation: 4}
+           ] = events
+
+    {aoi, [], _} = update(aoi, [a, rival], 7, 1)
+
+    {_, [%Session.EntityLeave{entity_id: 20, interest_generation: 5}]} =
+      AOI.remove(aoi, b.identity, 20, 1, 8)
+  end
+
   test "public life follows existing AOI enter and snapshot without tool permission or HP" do
     a = entity(10, {0.0, 500.0, 0.0})
     b = %{entity(20, {1.0, 500.0, 0.0}) | life_generation: 7, body_status: 1}

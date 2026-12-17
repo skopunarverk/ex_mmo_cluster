@@ -13,6 +13,8 @@ defmodule GateServer.Session.Dispatch do
   require Logger
 
   alias GateServer.Session.Sink
+  alias MmoContracts.Session.{OrgResult, OrgView}
+  alias WorldServer.Org.Wire, as: OrgWire
   alias GateServer.Voxel.ResultFrame
 
   @intents [
@@ -463,6 +465,135 @@ defmodule GateServer.Session.Dispatch do
               reason: reason_str
             })
         end
+    end
+
+    {:ok, state}
+  end
+
+  def handle({:org_query, request}, %{status: :in_scene} = state) do
+    send_org_view(state, request.request_id)
+    {:ok, state}
+  end
+
+  def handle({:org_action, request}, %{status: :in_scene, cid: cid} = state) do
+    params = Map.take(request, [:target_id, :secondary_id, :value, :text_param])
+
+    case OrgWire.execute_action(cid, request.action, params, []) do
+      {:ok, receipt} ->
+        send_org_result(state, request.request_id, request.action, :ok, receipt.target_id, receipt.balance)
+        send_org_view(state, request.request_id)
+
+      {:error, reason} ->
+        send_org_result(state, request.request_id, request.action, reason, request.target_id, 0)
+    end
+
+    {:ok, state}
+  end
+
+  # Hello 68 扩展：查询国家主权 32 m 行政分区、主权核心、宣战、冻结地块与安全寄存库快照。
+  def handle({:sovereignty_query, request}, %{status: :in_scene, cid: cid} = state) do
+    {gate, _} = state.sink.ref
+    sov_wire_mod = Map.get(state, :sovereignty_wire_mod, WorldServer.Sovereignty.Wire)
+    world_id = if request.world_id == "", do: "qinglan", else: request.world_id
+
+    opts = [
+      zone_x: request.zone_x,
+      zone_z: request.zone_z,
+      radius_units: request.radius_units
+    ]
+
+    case sov_wire_mod.query_snapshot(cid, world_id, opts) do
+      {:ok, view} ->
+        send_sovereignty_view(gate, state.identity, request.request_id, view)
+
+      {:error, reason} ->
+        Sink.reliable(gate, state.identity, :control, %MmoContracts.Session.SovereigntyResult{
+          identity: state.identity,
+          request_id: request.request_id,
+          ok: 0,
+          action: 0,
+          reason: to_string(reason),
+          target_id: 0,
+          balance: 0
+        })
+    end
+
+    {:ok, state}
+  end
+
+  # Hello 68 扩展：执行主权指挥台操作（补燃料 / 争夺核心 / 宣战 / 续费 / 打包撤离），成功后热推最新主权视图。
+  def handle({:sovereignty_action, request}, %{status: :in_scene, cid: cid} = state) do
+    {gate, _} = state.sink.ref
+    sov_wire_mod = Map.get(state, :sovereignty_wire_mod, WorldServer.Sovereignty.Wire)
+    world_id = if request.world_id == "", do: "qinglan", else: request.world_id
+
+    params = %{
+      target_id: request.target_id,
+      amount: request.amount,
+      param_a: request.param_a,
+      param_b: request.param_b,
+      text_param: request.text_param
+    }
+
+    # 写入只使用会话绑定的世界，不能让客户端另选一套分区政策。
+    result =
+      with {:ok, opts} <- sovereignty_route(state, request.action) do
+        sov_wire_mod.execute_action(cid, request.action, Map.put(params, :world_id, world_id), opts)
+      end
+
+    case result do
+      {:ok, res} ->
+        Sink.reliable(gate, state.identity, :control, %MmoContracts.Session.SovereigntyResult{
+          identity: state.identity,
+          request_id: request.request_id,
+          ok: 1,
+          action: request.action,
+          reason: "ok",
+          target_id: Map.get(res, :target_id, request.target_id),
+          balance: Map.get(res, :balance, 0)
+        })
+
+        view_opts = sovereignty_view_opts(request, res)
+
+        case sov_wire_mod.query_snapshot(cid, world_id, view_opts) do
+          {:ok, view} ->
+            send_sovereignty_view(gate, state.identity, request.request_id, view)
+
+          {:error, why} ->
+            Logger.error(
+              "sovereignty_refresh_failed cid=#{cid} request_id=#{request.request_id} reason=#{inspect(why)}"
+            )
+        end
+
+        emit(state, "sovereignty.action", %{
+          cid: cid,
+          request_id: request.request_id,
+          action: request.action,
+          target_id: Map.get(res, :target_id, request.target_id),
+          ok: 1
+        })
+
+      {:error, reason} ->
+        reason_str = format_gameplay_reason(reason)
+
+        Sink.reliable(gate, state.identity, :control, %MmoContracts.Session.SovereigntyResult{
+          identity: state.identity,
+          request_id: request.request_id,
+          ok: 0,
+          action: request.action,
+          reason: reason_str,
+          target_id: request.target_id,
+          balance: 0
+        })
+
+        emit(state, "sovereignty.action", %{
+          cid: cid,
+          request_id: request.request_id,
+          action: request.action,
+          target_id: request.target_id,
+          ok: 0,
+          reason: reason_str
+        })
     end
 
     {:ok, state}
@@ -1460,6 +1591,50 @@ defmodule GateServer.Session.Dispatch do
 
   defp resolve_actor_context(_), do: {:error, :player_unavailable}
 
+  # QUIC 路由提供主世界引用；岛上操作按角色确认位置与当前锚点计算，不取请求自报域。
+  defp sovereignty_route(state, action) do
+    opts = [world_ref: Map.get(state, :world_ref), world_id: Map.get(state, :world_id, "qinglan")]
+
+    island =
+      if action in [3, 6, 7, 8, 9] and not Map.has_key?(state, :world_id),
+        do: WorldServer.FloatingIsland.active()
+
+    if island do
+      with {:ok, %{position: pos}} <- resolve_actor_context(state) do
+        %{island: spec, active_anchor: anchor, island_world: world} =
+          WorldServer.FloatingIsland.routing_info(island)
+
+        case MmoContracts.FloatingIsland.domain_transition("main", pos, {0, 0, 0}, spec, anchor) do
+          :stay -> {:ok, opts}
+          {:transfer, %{to_world: id}} -> {:ok, [world_id: id, world_ref: world]}
+        end
+      end
+    else
+      {:ok, opts}
+    end
+  catch
+    :exit, _ -> {:error, :world_not_running}
+  end
+
+  defp sovereignty_view_opts(%{action: code, param_a: x, param_b: z}, res) when code in [3, 6, 9] do
+    {zx, zz} = MmoContracts.Sovereignty.cell_of(x, z)
+    opts = [zone_x: zx, zone_z: zz]
+    if code == 9, do: Keyword.put(opts, :focus_hub_id, res.target_id), else: opts
+  end
+
+  defp sovereignty_view_opts(%{action: code, param_a: x, param_b: z}, _) when code in [7, 8],
+    do: [zone_x: x, zone_z: z]
+
+  defp sovereignty_view_opts(_, _), do: []
+
+  defp format_gameplay_reason({:voxel_anchor_failed, reason}) when is_atom(reason),
+    do: "voxel_anchor_failed:#{reason}"
+
+  defp format_gameplay_reason({:voxel_anchor_failed, {:outcome_unknown, _}}),
+    do: "voxel_anchor_failed:outcome_unknown"
+
+  defp format_gameplay_reason({:voxel_anchor_failed, _}), do: "voxel_anchor_failed"
+
   defp format_gameplay_reason({:station_too_cold, cur_k, min_k}) do
     cur_c = round(cur_k - 273.15)
     min_c = round(min_k - 273.15)
@@ -1802,5 +1977,124 @@ defmodule GateServer.Session.Dispatch do
       spell_id: slot.spell_id,
       preset_id: slot.preset_id
     }
+  end
+
+  defp send_org_view(state, request_id) do
+    case OrgWire.query_snapshot(state.cid) do
+      {:ok, view} ->
+        {gate, _} = state.sink.ref
+        message = struct!(OrgView, Map.merge(view, %{identity: state.identity, request_id: request_id}))
+        Sink.reliable(gate, state.identity, :control, message)
+
+      {:error, reason} ->
+        send_org_result(state, request_id, 0, reason, 0, 0)
+    end
+  end
+
+  defp send_org_result(state, request_id, action, reason, target, balance) do
+    {gate, _} = state.sink.ref
+
+    Sink.reliable(gate, state.identity, :control, %OrgResult{
+      identity: state.identity,
+      request_id: request_id,
+      ok: if(reason == :ok, do: 1, else: 0),
+      action: action,
+      reason: format_gameplay_reason(reason),
+      target_id: target,
+      balance: balance
+    })
+  end
+
+  defp send_sovereignty_view(gate, identity, request_id, view) do
+    zones =
+      Enum.map(Map.get(view, :zones, []), fn z ->
+        %MmoContracts.Session.SovereigntyZoneEntry{
+          zx: z.zx,
+          zz: z.zz,
+          zone_id: z.zone_id,
+          security_tier: z.security_tier,
+          sovereign_id: z.sovereign_id,
+          tax_bps: z.tax_bps,
+          name: z.name,
+          sovereign_name: z.sovereign_name
+        }
+      end)
+
+    hubs =
+      Enum.map(Map.get(view, :hubs, []), fn h ->
+        %MmoContracts.Session.SovereigntyHubEntry{
+          hub_id: h.hub_id,
+          zone_id: h.zone_id,
+          zone_name: h.zone_name,
+          alliance_id: h.alliance_id,
+          alliance_name: h.alliance_name,
+          state: h.state,
+          fuel_units: h.fuel_units,
+          base_hourly_fuel: h.base_hourly_fuel,
+          effective_hourly_fuel: h.effective_hourly_fuel,
+          alliance_hub_count: h.alliance_hub_count,
+          vuln_start_utc: h.vuln_start_utc,
+          vuln_end_utc: h.vuln_end_utc,
+          anchor_x: h.anchor_x,
+          anchor_z: h.anchor_z,
+          can_manage: h.can_manage,
+          can_contest: h.can_contest,
+          next_transition_text: h.next_transition_text
+        }
+      end)
+
+    wars =
+      Enum.map(Map.get(view, :wars, []), fn w ->
+        %MmoContracts.Session.GuildWarEntry{
+          war_id: w.war_id,
+          attacker_org_id: w.attacker_org_id,
+          defender_org_id: w.defender_org_id,
+          attacker_name: w.attacker_name,
+          defender_name: w.defender_name,
+          state: w.state,
+          weekly_fee: w.weekly_fee,
+          locked_hostile: w.locked_hostile,
+          can_renew: w.can_renew,
+          phase_timer_text: w.phase_timer_text
+        }
+      end)
+
+    frozen_plots =
+      Enum.map(Map.get(view, :frozen_plots, []), fn f ->
+        %MmoContracts.Session.FrozenPlotEntry{
+          grace_id: f.grace_id,
+          zone_name: f.zone_name,
+          holder_label: f.holder_label,
+          bounds_text: f.bounds_text,
+          grace_remaining_hours: f.grace_remaining_hours,
+          can_evacuate: f.can_evacuate
+        }
+      end)
+
+    vaults =
+      Enum.map(Map.get(view, :vaults, []), fn pv ->
+        %MmoContracts.Session.PlotVaultEntry{
+          vault_id: pv.vault_id,
+          zone_name: pv.zone_name,
+          label: pv.label,
+          block_count: pv.block_count,
+          payload_bytes: pv.payload_bytes,
+          reason_text: pv.reason_text
+        }
+      end)
+
+    Sink.reliable(gate, identity, :control, %MmoContracts.Session.SovereigntyView{
+      identity: identity,
+      request_id: request_id,
+      world_id: Map.get(view, :world_id, "qinglan"),
+      actor_chain_text: Map.get(view, :actor_chain_text, ""),
+      can_declare_war: Map.get(view, :can_declare_war, 0),
+      current_utc_hour: Map.get(view, :current_utc_hour, 0),
+      zones: zones,
+      hubs: hubs,
+      wars: wars,
+      frozen_plots: frozen_plots,
+      vaults: vaults
+    })
   end
 end
