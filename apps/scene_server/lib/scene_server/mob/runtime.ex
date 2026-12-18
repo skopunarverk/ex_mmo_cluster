@@ -82,6 +82,10 @@ defmodule SceneServer.Mob.Runtime do
   def observe_mob(pid, id), do: call(pid, {:observe, id})
   @doc "向指定目标转移威胁。"
   def taunt(pid, id, key, pos, lock), do: call(pid, {:taunt, id, key, pos, lock})
+
+  @doc "将队友或自身的有效促愈治疗量分摊为交战野怪的治疗威胁（Phase 3）。"
+  def apply_heal_event(pid, healer_key, patient_key, amount, pos),
+    do: call(pid, {:heal_event, healer_key, patient_key, amount, pos})
   @doc "只在工具请求时取存活靶标。"
   def candidates(pid), do: call(pid, :candidates)
   @doc "同 Player 的胶囊中心和身体查询口径。"
@@ -114,10 +118,13 @@ defmodule SceneServer.Mob.Runtime do
 
     field =
       Field.new(
-        Keyword.merge(Map.get(opts, :field_opts, []),
-          scene_id: opts.scene_id,
-          species_catalog: catalog,
-          loot_enabled: enabled
+        Keyword.merge(
+          [idle_wander_radius_m: 4.0],
+          Keyword.merge(Map.get(opts, :field_opts, []),
+            scene_id: opts.scene_id,
+            species_catalog: catalog,
+            loot_enabled: enabled
+          )
         )
       )
 
@@ -249,6 +256,13 @@ defmodule SceneServer.Mob.Runtime do
   def handle_cast({:player_left, cid}, s),
     do: {:noreply, %{s | loot_players: Map.delete(s.loot_players, cid)}}
 
+  def handle_cast({:heal_event, healer_key, patient_key, amount, pos}, s) do
+    case Field.apply_heal_event(s.field, healer_key, patient_key, amount, pos, s.now) do
+      {:error, _} -> {:noreply, s}
+      field -> {:noreply, %{s | field: field}}
+    end
+  end
+
   def handle_cast({:scene_tick, tick, now, revision, players}, s),
     do: handle_cast({:scene_tick, tick, now, revision, players, :local}, s)
 
@@ -260,7 +274,11 @@ defmodule SceneServer.Mob.Runtime do
     sensed =
       for p <- players,
           Map.get(p, :alive, true),
-          do: p |> Map.put_new(:casting?, false) |> Map.merge(%{hostile?: true, noise_level: 0.0})
+          do:
+            p
+            |> Map.put_new(:casting?, false)
+            |> Map.put_new(:noise_level, 0.0)
+            |> Map.put_new(:hostile?, true)
 
     # 受击回调也消费最近一拍的在线名单。倒地不影响分配，但不进入 AI 感知。
     loot_players =
@@ -441,6 +459,13 @@ defmodule SceneServer.Mob.Runtime do
   def handle_call({:remove_territory, id}, _, s),
     do: territory_reply(Spawner.remove(s.field, id), s)
 
+  def handle_call({:heal_event, healer_key, patient_key, amount, pos}, _, s) do
+    case Field.apply_heal_event(s.field, healer_key, patient_key, amount, pos, s.now) do
+      {:error, _} = err -> {:reply, err, s}
+      field -> {:reply, :ok, %{s | field: field}}
+    end
+  end
+
   def handle_call(:observe, _, s),
     do:
       {:reply,
@@ -472,21 +497,25 @@ defmodule SceneServer.Mob.Runtime do
   end
 
   def handle_call({:spawn, species, pos, opts}, _, s) do
-    opts =
-      Keyword.merge([yaw: 0.0], Keyword.take(opts, [:yaw, :pack_id]))
-      |> Keyword.merge(
-        now_ms: s.now,
-        life_generation: s.runtime_epoch,
-        protected_fn: s.env.protected_fn
-      )
+    with {:ok, resolved_pos} <- resolve_spawn_pos(s, species, pos, opts) do
+      spawn_opts =
+        Keyword.merge([yaw: 0.0], Keyword.take(opts, [:yaw, :pack_id]))
+        |> Keyword.merge(
+          now_ms: s.now,
+          life_generation: s.runtime_epoch,
+          protected_fn: s.env.protected_fn
+        )
 
-    case Field.spawn(s.field, species, pos, opts) do
-      {:ok, field, id} ->
-        log(s, :mob_spawn, id, %{species: species, pos: Tuple.to_list(pos)})
-        {:reply, {:ok, id}, %{s | field: field}}
+      case Field.spawn(s.field, species, resolved_pos, spawn_opts) do
+        {:ok, field, id} ->
+          log(s, :mob_spawn, id, %{species: species, pos: Tuple.to_list(resolved_pos)})
+          {:reply, {:ok, id}, %{s | field: field}}
 
-      error ->
-        {:reply, error, s}
+        error ->
+          {:reply, error, s}
+      end
+    else
+      error -> {:reply, error, s}
     end
   end
 
@@ -569,6 +598,17 @@ defmodule SceneServer.Mob.Runtime do
 
   defp territory_reply({:ok, field}, s), do: {:reply, :ok, %{s | field: field}}
   defp territory_reply(error, s), do: {:reply, error, s}
+
+  # 显式传入 resolve_ground: true 时复用与 Spawner 相同的单列贴地解析，防止悬空或埋地生成导致寻路永久 no_path。
+  defp resolve_spawn_pos(s, species, pos, opts) do
+    if Keyword.get(opts, :resolve_ground, false) do
+      with {:ok, spec} <- Species.fetch(s.field.species_catalog, species) do
+        s.env.ground_fn.(pos, spec)
+      end
+    else
+      {:ok, pos}
+    end
+  end
 
   defp context(s, %{id: id} = m, body_for) do
     spec = Species.fetch!(s.field.species_catalog, m.species_id)
@@ -735,10 +775,10 @@ defmodule SceneServer.Mob.Runtime do
     kind, reason -> {:unavailable, {:sovereignty_error, {kind, reason}}}
   end
 
-  # 只有寻路需要邻列和台阶余量，领地直接读取单列。
+  # 只有寻路需要邻列和台阶余量，领地直接读取单列。纵向留足低洼/阶梯垫层与净空，避免 2~4m 地形起伏截断脚下实心层导致假 no_path。
   defp grid(api, ref, {x, y, z}, {a, b, c}) do
     xs = (min(x, a) - 3)..(max(x, a) + 3)
-    ys = (min(y, b) - 2)..(max(y, b) + 3)
+    ys = (min(y, b) - 5)..(max(y, b) + 4)
     zs = (min(z, c) - 3)..(max(z, c) + 3)
     snapshot(api, ref, xs, ys, zs)
   end
@@ -843,6 +883,15 @@ defmodule SceneServer.Mob.Runtime do
       {:mob_loot_eligible, id, species, territory, life, cid, pos, contributors}, acc ->
         grant_loot(acc, id, species, territory, life, cid, pos, contributors)
 
+      {:mob_wall_impact, id, cell, spec}, acc ->
+        log(acc, :mob_wall_impact, id, %{cell: Tuple.to_list(cell), attack: spec.name})
+        dispatch_wall_impact(acc, id, cell, spec)
+        acc
+
+      {:mob_wall_stagger, id, cell}, acc ->
+        log(acc, :mob_wall_stagger, id, %{cell: Tuple.to_list(cell)})
+        acc
+
       {:mob_attack_release, id, seq, spec, target, origin, yaw}, acc ->
         %{player_pid: player} = Enum.find(players, &(&1.key == target))
         m = acc.field.mobs[id]
@@ -885,6 +934,41 @@ defmodule SceneServer.Mob.Runtime do
         log_event(acc, event)
         acc
     end)
+  end
+
+  # Phase 3：野怪重型撞墙经由异步任务走 Phase 2 的 VoxelRegion.World.wild_impact 权威入口（零阻塞 10Hz 步）。
+  defp dispatch_wall_impact(s, mob_id, cell, spec) do
+    impact_spec = %{
+      energy_j: spec.energy_j,
+      contact_kind: spec.contact_kind,
+      heat_j: Map.get(spec, :heat_j, 0.0)
+    }
+
+    cond do
+      is_function(s.env[:wild_impact_fn], 3) ->
+        Task.Supervisor.start_child(s.delivery_sup, fn ->
+          s.env.wild_impact_fn.(mob_id, cell, impact_spec)
+        end)
+
+      s.world_api != nil and s.world_ref != nil ->
+        api = s.world_api
+        ref = s.world_ref
+
+        Task.Supervisor.start_child(s.delivery_sup, fn ->
+          try do
+            {source, world} = authority(api, ref)
+
+            if function_exported?(source, :wild_impact, 4) do
+              source.wild_impact(world, mob_id, cell, impact_spec)
+            end
+          catch
+            _, _ -> :ok
+          end
+        end)
+
+      true ->
+        :ok
+    end
   end
 
   defp grant_loot(s, id, species, territory, life, killer, pos, contributors) do

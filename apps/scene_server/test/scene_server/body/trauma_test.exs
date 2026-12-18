@@ -22,8 +22,8 @@ defmodule SceneServer.Body.TraumaTest do
 
   test "机械和热在同一循环功能相乘，不额外扣 HP" do
     body = %{Body.new() | burn_dose_s: 1.0, burn_age_s: Body.burn_onset_s()}
-    assert Body.life(body) == 75
-    assert Body.life(Body.trauma(body, :torso, @impact)) == 60
+    assert Body.life(body) == 95
+    assert Body.life(Body.trauma(body, :torso, @impact)) == 76
   end
 
   test "外伤修复消耗组织蛋白与既有合成能，没有营养就停止" do

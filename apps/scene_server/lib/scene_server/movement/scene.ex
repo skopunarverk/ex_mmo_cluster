@@ -15,6 +15,11 @@ defmodule SceneServer.Movement.Scene do
 
   @doc "结束此 identity；旧 epoch 不影响重连。"
   def leave(scene, identity, reason \\ 1), do: GenServer.call(scene, {:leave, identity, reason})
+  @doc "Phase 4 断线留场：若角色处于 12s 有效敌对战斗窗口内则保留唯一可受击/可被救身体，否则正常离场。"
+  def disconnect(scene, identity), do: GenServer.call(scene, {:disconnect, identity})
+  @doc "Phase 4 断线重连接管：绑定新 gate 到留场中的同一 Player 进程与同一生命。"
+  def reattach_linger(scene, identity, gate),
+    do: GenServer.call(scene, {:reattach_linger, identity, gate})
   @doc "只读标量统计与角色状态，不暴露可变 NIF resource。"
   def observe(scene), do: GenServer.call(scene, :observe)
   @doc "玩家与 NPC 共用的发言入口（channel 0=附近公开 / 1=密语私聊）；只以本 Scene 最新权威观察接纳并可靠投递。"
@@ -284,9 +289,18 @@ defmodule SceneServer.Movement.Scene do
       probes: probes,
       spawn_min_y: min_y,
       combat_scope:
-        case raw["test_combat_bounds_m"] do
-          nil -> nil
-          [low, high] -> {float_tuple(low), float_tuple(high)}
+        case raw["combat_bounds_m"] do
+          [low, high] ->
+            {float_tuple(low), float_tuple(high)}
+
+          nil ->
+            cond do
+              raw["combat_policy"] == "sovereignty" -> travel
+              is_list(raw["test_combat_bounds_m"]) ->
+                [low, high] = raw["test_combat_bounds_m"]
+                {float_tuple(low), float_tuple(high)}
+              true -> nil
+            end
         end
     }
   end
@@ -1020,6 +1034,48 @@ defmodule SceneServer.Movement.Scene do
     end
   end
 
+  def handle_call({:disconnect, identity}, _, state) do
+    case Map.get(state.characters, identity) do
+      nil ->
+        {:reply, :ok, state}
+
+      c ->
+        case Player.begin_disconnect_linger(c.player) do
+          {:ok, :lingering, remaining_ticks} ->
+            updated = put_in(state.characters[identity], Map.put(c, :lingering, true))
+            {:reply, {:ok, :lingering, remaining_ticks}, updated}
+
+          {:ok, :not_in_combat} ->
+            case drop_durable(state, identity, 1) do
+              {:ok, next} -> {:reply, :ok, next}
+              {:error, stop_reason, unchanged} -> {:reply, {:error, stop_reason}, unchanged}
+            end
+        end
+    end
+  end
+
+  def handle_call({:reattach_linger, identity, new_gate}, _, state) do
+    case Map.get(state.characters, identity) do
+      %{lingering: true, player: player} = c ->
+        case Player.reattach_linger(player, new_gate) do
+          {:ok, info} ->
+            updated =
+              put_in(
+                state.characters[identity],
+                c |> Map.put(:gate, new_gate) |> Map.delete(:lingering)
+              )
+
+            {:reply, {:ok, info}, updated}
+
+          error ->
+            {:reply, error, state}
+        end
+
+      _ ->
+        {:reply, {:error, :not_lingering}, state}
+    end
+  end
+
   def handle_call({:join, identity, %{id: cid} = character, gate}, _, state) do
     # 显式出生点（NPC）不占 probe 名额；普通角色按空闲 probe 槽出生。
     spawn = Map.get(character, :spawn)
@@ -1589,6 +1645,27 @@ defmodule SceneServer.Movement.Scene do
     end
   end
 
+  def handle_info({:linger_expired, identity, pid}, state) do
+    case Map.get(state.characters, identity) do
+      %{player: ^pid} ->
+        case drop_durable(state, identity, 1) do
+          {:ok, next} -> {:noreply, next}
+          {:error, _, unchanged} -> {:noreply, unchanged}
+        end
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:player_heal_event, healer_key, patient_key, amount, pos}, state) do
+    if is_pid(state.mob_runtime) do
+      GenServer.cast(state.mob_runtime, {:heal_event, healer_key, patient_key, amount, pos})
+    end
+
+    {:noreply, state}
+  end
+
   def handle_info({:mob_tick_done, pid}, %{mob_runtime: pid} = state) do
     case state.mob_pending do
       nil ->
@@ -1729,7 +1806,9 @@ defmodule SceneServer.Movement.Scene do
               controller: "player",
               alive: o.body_status == alive,
               player_pid: o.player_pid,
-              pos: {x, y - state.config.profile.half_height, z}
+              pos: {x, y - state.config.profile.half_height, z},
+              casting?: Map.get(o, :casting?, false),
+              noise_level: Map.get(o, :noise_level, 0.0)
             }
           end
 

@@ -102,7 +102,7 @@ defmodule SceneServer.Mob.Spawner do
             now_ms: now,
             pack_id: s.pack_id,
             territory_id: id,
-            yaw: 0.0
+            yaw: rem(:erlang.phash2({id, entry.round}), 628) / 100.0
           ]
 
           case attempt(f, s, entry.round, opts, ground_fn) do

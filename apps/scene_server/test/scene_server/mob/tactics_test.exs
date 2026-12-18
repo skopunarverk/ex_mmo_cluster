@@ -90,9 +90,45 @@ defmodule SceneServer.Mob.TacticsTest do
   end
 
   test "同群损失一半时已负伤的狼溃逃，同群未损失时同等伤势仍作战" do
-    f = scene(:wolf, [{2, 0, 0}, {0, 0, 2}]) |> strike(1, 270)
+    # 灰狼 E50=1200：1050 J 压至约 56 生命（<=60 且 >28）；对 2 号狼两击击杀使其群落损失过半。
+    f = scene(:wolf, [{2, 0, 0}, {0, 0, 2}]) |> strike(1, 1050)
     assert view(advance(f, {0, 0, 0}, false, true, 100), 1).state == :combat
-    loss = f |> strike(2, 900) |> advance({0, 0, 0}, false, true, 100)
+
+    {:ok, mid, _} =
+      Field.apply_effect(
+        f,
+        2,
+        %{
+          life_generation: 1,
+          effect_id: :kill_1,
+          source_pos: {0, 0, 0},
+          source_key: {1, 1, 1},
+          kind: :impact,
+          part: :torso,
+          contact_kind: :blunt,
+          impact_j: 10_000
+        },
+        0
+      )
+
+    {:ok, killed, _} =
+      Field.apply_effect(
+        mid,
+        2,
+        %{
+          life_generation: 1,
+          effect_id: :kill_2,
+          source_pos: {0, 0, 0},
+          source_key: {1, 1, 1},
+          kind: :impact,
+          part: :torso,
+          contact_kind: :blunt,
+          impact_j: 10_000
+        },
+        0
+      )
+
+    loss = advance(killed, {0, 0, 0}, false, true, 100)
     assert view(loss, 1).action == :flee_threat
   end
 

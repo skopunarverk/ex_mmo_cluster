@@ -271,6 +271,99 @@ defmodule VoxelRegion.World.Tools do
           )
     }
 
+  @doc """
+  战斗重构 Phase 2：野怪或野外重型冲击对单个宏格的统一完整度响应入口。
+  与玩家工具共享 `VoxelRegion.Damage.amount/3` 与 `VoxelRegion.Access` 保护校验，
+  区别仅在于主体为 `{:mob, mob_id}`（只允许无主野外格）且归零破坏不发放任何采掘掉落。
+  """
+  def apply_wild_impact(state, mob_id, {mx, my, mz} = macro_cell, impact_spec) do
+    principal = {:mob, mob_id}
+
+    with :ok <-
+           VoxelRegion.Access.authorize_cells(
+             principal,
+             state.protection,
+             [macro_cell],
+             :wild_impact
+           ),
+         :ok <- Edits.guard_damage(state, macro_cell, principal) do
+      micro = {mx * @micro, my * @micro, mz * @micro}
+
+      case fetch_target_at(micro, state) do
+        {:ok, nil, next_state} ->
+          {:reply, {:error, :empty_cell}, next_state}
+
+        {:error, reason, next_state} ->
+          {:reply, {:error, reason}, next_state}
+
+        {:ok, %{granularity: 0} = hit, state} ->
+          before = state
+          target = property_state(state, hit)
+          material = Map.fetch!(state.properties.materials, target.material)
+
+          tool_like = %{
+            "action" => Map.get(impact_spec, :action, "damage"),
+            "power" => Map.fetch!(impact_spec, :power) * 1.0
+          }
+
+          amount = Damage.amount(material, tool_like, 0)
+
+          if amount <= 0.0 do
+            {:reply, {:ok, :resisted}, state}
+          else
+            updated = %{target | hp: max(0.0, target.hp - amount), seq: state.seq + 1}
+
+            if updated.hp == 0.0 do
+              case destroy_target(
+                     before,
+                     %{state | damage: Map.put(state.damage, Damage.key(updated), updated)},
+                     principal,
+                     updated,
+                     %{}
+                   ) do
+                {:reply, {:ok, seq}, next} ->
+                  {:reply, {:ok, %{seq: seq, destroyed: true, hp: 0.0}}, next}
+
+                {:reply, {:error, reason}, next} ->
+                  {:reply, {:error, reason}, next}
+              end
+            else
+              next = %{
+                state
+                | seq: state.seq + 1,
+                  damage: Map.put(state.damage, Damage.key(updated), updated)
+              }
+
+              txn = %{
+                seq: next.seq,
+                entries: [],
+                coarse: [],
+                property_states: [updated],
+                epochs: %{}
+              }
+
+              case Log.append_log(before, next, txn, principal) do
+                :ok ->
+                  next = Log.remember_entry(next, txn)
+                  Observation.fanout(next, txn)
+                  Observation.fanout_canonical(next, txn, [], [], before)
+                  {:reply, {:ok, %{seq: next.seq, destroyed: false, hp: updated.hp}}, next}
+
+                {:error, reason} ->
+                  {:reply, {:error, reason}, before}
+              end
+            end
+          end
+
+        {:ok, _non_macro, next_state} ->
+          {:reply, {:error, :unsupported_granularity}, next_state}
+      end
+    else
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
+  end
+
   # 同一范围段只在上层接纳一次；此处复用原材料作用与事务语义，不再按对象扣频率。
   @doc "对一个已授权语义对象应用既有工具效果与事务，不重复接纳频率。"
   def apply_attack(before, state, actor, request, target, tool) do

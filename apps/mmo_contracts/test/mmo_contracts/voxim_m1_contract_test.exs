@@ -806,12 +806,13 @@ defmodule MmoContracts.VoximM1ContractTest do
     assert_in_delta x, -:math.sqrt(0.5), 1.0e-15
     assert_in_delta z, :math.sqrt(0.5), 1.0e-15
 
-    # bit 0 (jump)、bit 1 (brace) 与 bit 2 (jump_hold) 任意组合 0..7 均合法，保留位 bit 3..7 (8..255) 必须拒绝。
+    # bit 0 (jump)、bit 1 (brace)、bit 2 (jump_hold) 与 bit 3 (evade) 任意组合 0..15 均合法，保留位 bit 4..7 (16..255) 必须拒绝。
     assert Movement.Codec.action_jump() == 1
     assert Movement.Codec.action_brace() == 2
     assert Movement.Codec.action_jump_hold() == 4
+    assert Movement.Codec.action_evade() == 8
 
-    for flags <- 0..7 do
+    for flags <- 0..15 do
       encoded_flags = replace(bytes, 44, <<flags>>)
 
       assert {:ok, %Movement.InputBatch{frames: [%{action_flags: ^flags}]} = batch} =
@@ -820,7 +821,8 @@ defmodule MmoContracts.VoximM1ContractTest do
       assert {:ok, ^encoded_flags} = Movement.Codec.encode(batch)
     end
 
-    # constrain/2 在 limit < 1.0 时同时清除 bit 0 (jump) 与 bit 2 (jump_hold)，保留 bit 1 (brace)。
+    # constrain/2 在 limit < 1.0 时同时清除 bit 0 (jump) 与 bit 2 (jump_hold)，保留 bit 1 (brace) 与 bit 3 (evade)。
+    assert Movement.Codec.constrain({1.0, 0.0, 15}, 0.5) == {0.5, 0.0, 10}
     assert Movement.Codec.constrain({1.0, 0.0, 7}, 0.5) == {0.5, 0.0, 2}
     assert Movement.Codec.constrain({1.0, 0.0, 6}, 0.5) == {0.5, 0.0, 2}
     assert Movement.Codec.constrain({1.0, 0.0, 5}, 0.5) == {0.5, 0.0, 0}
@@ -830,7 +832,7 @@ defmodule MmoContracts.VoximM1ContractTest do
     assert Movement.Codec.constrain({0.2, 0.0, 2}, 0.5) == {0.2, 0.0, 2}
     assert Movement.Codec.constrain({1.0, 0.0, 7}, 1.0) == {1.0, 0.0, 7}
 
-    for bad_flags <- 8..255 do
+    for bad_flags <- 16..255 do
       assert {:error, :invalid_m1_message} =
                Movement.Codec.decode(replace(bytes, 44, <<bad_flags>>))
     end
@@ -838,8 +840,8 @@ defmodule MmoContracts.VoximM1ContractTest do
     for {offset, bad} <- [
           {38, <<-32768::signed-16>>},
           {40, <<-32768::signed-16>>},
-          {44, <<8>>},
-          {44, <<15>>},
+          {44, <<16>>},
+          {44, <<31>>},
           {44, <<255>>},
           {34, <<0::32>>},
           {33, <<0>>},

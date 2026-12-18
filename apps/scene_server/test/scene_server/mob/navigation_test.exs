@@ -44,7 +44,8 @@ defmodule SceneServer.Mob.NavigationTest do
     env = %{grid_fn: step, revision: 1, max_nodes: 128}
     assert {{:ok, {0.5, 2.0, 0.5} = up}, cache} = route(nil, goal, 0, env)
     assert {{:ok, ^goal}, _} = Navigation.next(cache, up, goal, Species.fetch!(:wolf), env, 100)
-    assert {:no_path, _} = Navigation.next(nil, @from, goal, Species.fetch!(:boar), env, 0)
+    assert {:no_path, _} =
+             Navigation.next(nil, @from, goal, %{Species.fetch!(:boar) | step_height_m: 0.8}, env, 0)
   end
 
   test "四足按整体响应，直立者区分高度，锐击放大" do
@@ -54,7 +55,7 @@ defmodule SceneServer.Mob.NavigationTest do
       {:ok, _, r} =
         Body.apply_effect(Body.new(s), s, %{
           kind: :impact,
-          impact_j: 60,
+          impact_j: 600,
           contact_kind: kind,
           part: part,
           effect_id: 1,
@@ -68,7 +69,10 @@ defmodule SceneServer.Mob.NavigationTest do
       assert delta.(id, :head, :blunt) == delta.(id, :legs, :blunt)
     end
 
-    assert_in_delta delta.(:wolf, :torso, :sharp), 0.15, 1.0e-6
+    # 灰狼 E50=1200，600 J 锐击（×1.5 = 900 J）走与玩家 Body 共用的 Hill 曲线。
+    {_, expected_sharp} = SceneServer.Body.mechanical_hill_depth(900.0, 1200.0)
+    assert_in_delta delta.(:wolf, :torso, :sharp), expected_sharp, 1.0e-6
+    assert delta.(:wolf, :torso, :sharp) > delta.(:wolf, :torso, :blunt)
     assert delta.(:arcanist, :head, :blunt) > delta.(:arcanist, :torso, :blunt)
     assert delta.(:arcanist, :torso, :blunt) > delta.(:arcanist, :legs, :blunt)
   end

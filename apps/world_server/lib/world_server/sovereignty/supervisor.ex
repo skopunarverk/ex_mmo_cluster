@@ -8,7 +8,7 @@ defmodule WorldServer.Sovereignty.Supervisor do
   """
   use Supervisor
 
-  alias WorldServer.{GuildWars, PlotProtection, Sovereignty, SovereigntyHub}
+  alias WorldServer.{Enforcement, GuildWars, PlotProtection, Sovereignty, SovereigntyHub}
 
   @doc "供上层 `WorldServer.Application` 挂载的标准 `child_specs/1` 入口。"
   @spec child_specs(keyword()) :: [Supervisor.child_spec()]
@@ -60,6 +60,7 @@ defmodule WorldServer.Sovereignty.Supervisor do
     pp_name = Keyword.get(opts, :plot_protection_name, PlotProtection)
     hub_name = Keyword.get(opts, :sovereignty_hub_name, SovereigntyHub)
     war_name = Keyword.get(opts, :guild_wars_name, GuildWars)
+    enf_name = Keyword.get(opts, :enforcement_name, Enforcement)
     worlds = Keyword.get(opts, :worlds, [])
     auto_tick_ms = Keyword.get(opts, :auto_tick_ms, 60_000)
 
@@ -95,7 +96,8 @@ defmodule WorldServer.Sovereignty.Supervisor do
       {Sovereignty, [name: sov_name, worlds: worlds]},
       {PlotProtection, pp_opts},
       {SovereigntyHub, hub_opts ++ physical},
-      {GuildWars, [name: war_name, auto_tick_ms: auto_tick_ms] ++ physical}
+      {GuildWars, [name: war_name, auto_tick_ms: auto_tick_ms] ++ physical},
+      {Enforcement, [name: enf_name]}
     ]
 
     Supervisor.init(children, strategy: :one_for_one)

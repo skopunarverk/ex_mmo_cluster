@@ -96,17 +96,53 @@ defmodule WorldServer.Sovereignty do
     GenServer.call(server, {:inspect_zone, world_id, {x, z}})
   end
 
-  @doc "按受击者行政区、双方飞地位置与交战记录构造 Factions §5.4 战斗上下文。"
+  @doc "按受击者行政区、双方飞地位置、执法案件、罪犯标记与交战记录构造 Factions §5.4 完整战斗上下文。"
   def combat_context(server, world, world_id, actor, target) do
     source = cell(actor.position)
     {tx, _, tz} = dest = cell(target.position)
+    attacker_kind = Map.get(actor, :controller, :player)
+    attacker_cid = Map.get(actor, :cid)
+    victim_id = Map.get(target, :id)
+
+    enforced_flags =
+      if is_integer(victim_id),
+        do: WorldServer.Enforcement.criminal_flags(WorldServer.Enforcement, victim_id),
+        else: []
+
+    victim_flags = Enum.uniq(Map.get(target, :flags, []) ++ enforced_flags)
+
+    guard_enforcing? =
+      attacker_kind == :npc and
+        (Map.get(actor, :enforcing_target_id) == victim_id or
+           (is_integer(attacker_cid) and is_integer(victim_id) and
+              WorldServer.Enforcement.enforcing?(WorldServer.Enforcement, attacker_cid, victim_id)))
+
+    nations_at_war? = Map.get(actor, :nations_at_war?, false)
+
+    both_warring_militia? =
+      nations_at_war? and Map.get(actor, :militia?, false) and Map.get(target, :militia?, false)
 
     %{
       zone: inspect_zone(server, world_id, {tx, tz}),
-      attacker: %{kind: Map.get(actor, :controller, :player), nation_id: actor[:nation_id]},
-      victim: %{kind: Map.get(target, :kind, :player), nation_id: target[:nation_id]},
+      attacker: %{
+        kind: attacker_kind,
+        cid: attacker_cid,
+        nation_id: actor[:nation_id],
+        guild_id: actor[:guild_id]
+      },
+      victim: %{
+        kind: Map.get(target, :kind, :player),
+        id: victim_id,
+        nation_id: target[:nation_id],
+        guild_id: target[:guild_id],
+        flags: victim_flags,
+        zone_reputation: Map.get(target, :zone_reputation, 0)
+      },
       in_order_enclave?: VoxelRegion.World.enclave_truce?(world, source, dest),
-      active_guild_war?: WorldServer.GuildWars.active_war?(actor[:guild_id], target[:guild_id])
+      active_guild_war?: WorldServer.GuildWars.active_war?(actor[:guild_id], target[:guild_id]),
+      guard_enforcing?: guard_enforcing?,
+      nations_at_war?: nations_at_war?,
+      both_warring_militia?: both_warring_militia?
     }
   end
 

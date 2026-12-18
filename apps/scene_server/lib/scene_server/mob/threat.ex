@@ -95,7 +95,14 @@ defmodule SceneServer.Mob.Threat do
         do: 65 * o.noise_level * (1 - d / s.hearing_range_m),
         else: 0.0
 
-    vision + hearing
+    # 近距侧后方存在感感知：仅补盲区（正面未看见且非浓雾/无遮挡、4.5 m 内），不叠加正面视觉增益。
+    presence =
+      if not visible and not o.occluded? and is_number(o.visibility) and o.visibility > 0.0 and
+           d < 4.5,
+         do: 45.0 * o.visibility * (1.0 - d / 4.5),
+         else: 0.0
+
+    vision + hearing + presence
   end
 
   @doc "正伤害立即建立威胁。"

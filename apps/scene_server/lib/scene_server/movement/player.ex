@@ -53,6 +53,7 @@ defmodule SceneServer.Movement.Player do
     :equipment_mods,
     :body,
     :body_heat,
+    :body_repair,
     :food_cursors,
     :food_receipts_unacked,
     :body_exchange_j,
@@ -63,18 +64,29 @@ defmodule SceneServer.Movement.Player do
     :revive,
     :movement_scales,
     :brace_recover_until_tick,
+    :evade_ready_tick,
+    :evade_until_tick,
     :pending_impulses,
     :impulse_seq,
     :push_attribution,
     :life_generation,
     :effect_receipts,
     :tool_action,
+    :last_hostile_combat_tick,
     :teleported_at_us,
     :embedded
   ]
 
+  # Phase 4：有效敌对战斗断线留场 12 秒（720 拍 @ 60 Hz），保留唯一可受击/可被救身体，重连接管同一生命。
+  @combat_linger_ticks 720
+
   @push_attribution_ttl_ticks 600
   @push_attribution_steady_ticks 90
+  # 战斗重构 §3.2：物理急步闪避冷却 72 拍（1.20 s），目标水平初速 12.0 m/s（乘 movement_factor），
+  # 主动急步擦墙免自伤窗 18 拍（0.30 s；遇墙仍真实截停，且不提供任何受击无敌帧）。
+  @evade_cooldown_ticks 72
+  @evade_target_speed_mps 12.0
+  @evade_contact_grace_ticks 18
   @body_step_s 1.0
   # 动量切片 3c（C4）：静止结构单向载荷聚合刷新间隔（15 模拟拍 ≈ 250 ms）。
   @structure_load_flush_interval_ticks 15
@@ -89,6 +101,24 @@ defmodule SceneServer.Movement.Player do
 
   @doc "由 Scene 的 DynamicSupervisor 创建；断线不从派生状态重启。"
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+
+  @doc "计算有效敌对战斗断线留场剩余拍数（12 s = 720 拍 @ 60 Hz）；非存活或未交战返回 0。"
+  def combat_linger_remaining_ticks(%{
+        body: %{status: status},
+        last_hostile_combat_tick: last,
+        simulation_tick: now_tick
+      })
+      when status != :dead and is_integer(last) do
+    max(0, last + @combat_linger_ticks - now_tick)
+  end
+
+  def combat_linger_remaining_ticks(_), do: 0
+
+  @doc "断线时尝试进入 12s 战斗留场：停收客户端输入并断开 gate，但保留唯一存活身体供受击/救援/重连接管。"
+  def begin_disconnect_linger(player), do: GenServer.call(player, :begin_disconnect_linger)
+
+  @doc "断线留场期内重连接管同一 Player 进程与同一生命。"
+  def reattach_linger(player, gate), do: GenServer.call(player, {:reattach_linger, gate})
   @doc "Gate 直接转发已鉴权输入并冻结服务端接收时刻；测试时钟通过同一参数传入。"
   def input(
         player,
@@ -376,6 +406,9 @@ defmodule SceneServer.Movement.Player do
         # 空中蓄势缓冲（Hold-to-Brace）成功卸力后的收势限速截止 tick（设计 §7.2 F1，候选 0.35 s = 21 ticks）；
         # nil 表示当前无收势限速。经既有 movement_scales 发布 input_limit，不新增 Session.State 字段。
         brace_recover_until_tick: nil,
+        # 战斗重构 §3.2：物理急步闪避冷却截止 tick 与主动急步擦墙免自伤窗口截止 tick（跨 Scene 移交保留）。
+        evade_ready_tick: 0,
+        evade_until_tick: 0,
         # 动量切片 2（设计 §9.1 / D5）：已定拍待在 apply_tick 执行的外力冲量队列与单调序列号。
         pending_impulses: [],
         impulse_seq: 0,
@@ -394,6 +427,8 @@ defmodule SceneServer.Movement.Player do
         # 只持有本Player转交的施法/报价等待；World接纳和支付真值仍由原owner维护。
         spell_requests: %{},
         tool_action: nil,
+        last_hostile_combat_tick: nil,
+        detached_linger_until_tick: nil,
         life_generation: System.unique_integer([:positive, :monotonic]),
         # 已接纳离散作用的回执（工具冲击、投射物热），按作用 key 去重；随身体存档与 Scene 移交，复活不清空。
         effect_receipts: %{},
@@ -599,14 +634,18 @@ defmodule SceneServer.Movement.Player do
         {:tool_context, identity},
         _,
         %{identity: identity, ready: true, transfer: nil, failure: nil} = state
-      ),
-      do:
-        {:reply,
-         {:ok,
-          Map.merge(actor_context(state), %{
-            refresh: &__MODULE__.tool_context/2,
-            window_box: mechanism_box(state)
-          })}, state}
+      ) do
+    if Body.incapacitated?(state.body) do
+      {:reply, {:error, :incapacitated}, state}
+    else
+      {:reply,
+       {:ok,
+        Map.merge(actor_context(state), %{
+          refresh: &__MODULE__.tool_context/2,
+          window_box: mechanism_box(state)
+        })}, state}
+    end
+  end
 
   def handle_call({:tool_context, _}, _, state), do: {:reply, {:error, :invalid_state}, state}
 
@@ -630,6 +669,9 @@ defmodule SceneServer.Movement.Player do
 
       state.body.status == :dead ->
         {:reply, {:error, :dead}, state}
+
+      request.action != 0 and Body.incapacitated?(state.body) ->
+        {:reply, {:error, :incapacitated}, state}
 
       true ->
         actor =
@@ -813,6 +855,39 @@ defmodule SceneServer.Movement.Player do
     {:reply, :ok, %{state | profile: profile}}
   end
 
+  def handle_call(:begin_disconnect_linger, _, state) do
+    remaining = combat_linger_remaining_ticks(state)
+
+    if remaining > 0 and state.ready and state.transfer == nil and state.failure == nil do
+      until_tick = state.simulation_tick + remaining
+      next = %{state | gate: nil, detached_linger_until_tick: until_tick}
+
+      character_event(next, next, :combat_linger_started, %{
+        remaining_ticks: remaining,
+        until_tick: until_tick,
+        life_generation: next.life_generation
+      })
+
+      {:reply, {:ok, :lingering, remaining}, next}
+    else
+      {:reply, {:ok, :not_in_combat}, state}
+    end
+  end
+
+  def handle_call({:reattach_linger, new_gate}, _, %{detached_linger_until_tick: until_tick} = state)
+      when is_integer(until_tick) do
+    next = %{state | gate: new_gate, detached_linger_until_tick: nil}
+
+    character_event(next, next, :combat_linger_reattached, %{
+      life_generation: next.life_generation
+    })
+
+    {:reply, {:ok, %{life_generation: next.life_generation, position: next.state.position}}, next}
+  end
+
+  def handle_call({:reattach_linger, _}, _, state),
+    do: {:reply, {:error, :not_lingering}, state}
+
   def handle_call({:receive_effect, effect}, from, state) do
     receipts = state.effect_receipts
     self_effect? = Map.get(effect, :actor) != nil and Map.get(effect.actor, :cid) == state.id
@@ -824,7 +899,7 @@ defmodule SceneServer.Movement.Player do
         log_impulse_replay(state, effect, receipt)
         {:reply, {:ok, receipt}, state}
 
-      Enum.any?(state.pending_impulses, &(&1.effect.key == effect.key)) ->
+      Enum.any?(state.pending_impulses, &(is_map(&1.effect) and &1.effect.key == effect.key)) ->
         attach_pending_impulse_reply(state, effect.key, from)
 
       state.life_generation != effect.target.life_generation or state.body.status == :dead ->
@@ -836,76 +911,23 @@ defmodule SceneServer.Movement.Player do
       not state.ready or state.transfer != nil or state.failure != nil ->
         {:reply, {:error, :invalid_state}, state}
 
-      not bypass_harm? and not effect_permitted?(state, effect.actor) ->
-        {:reply, {:error, :combat_not_permitted}, state}
-
-      # 权限查询也可能等待。只限制首次接纳，已排队冲量和已有回执沿用原语义。
-      is_map_key(effect, :accept_deadline_ms) and
-          SceneServer.Mob.Delivery.now_ms(elem(from, 0)) >= effect.accept_deadline_ms ->
-        {:reply, {:error, :request_expired}, state}
-
       true ->
-        case impulse_for_effect(state, effect) do
-          {:impulse, impulse_ns, source_kind} ->
-            requested_tick =
-              case Map.get(effect, :impact_time_us) do
-                us when is_integer(us) -> Clock.tick_at_us(state, us)
-                _ -> state.tick + 1
-              end
+        case evaluate_effect_legality(state, effect, bypass_harm?) do
+          {:error, _reason} ->
+            {:reply, {:error, :combat_not_permitted}, state}
 
-            apply_tick = max(state.tick + 1, max(state.simulation_tick + 1, requested_tick))
-            impulse_seq = state.impulse_seq + 1
+          {:ok, verdict} ->
+            if is_map_key(effect, :accept_deadline_ms) and
+                 SceneServer.Mob.Delivery.now_ms(elem(from, 0)) >= effect.accept_deadline_ms do
+              {:reply, {:error, :request_expired}, state}
+            else
+              state =
+                if not bypass_harm?,
+                  do: Map.put(state, :last_hostile_combat_tick, Map.get(state, :simulation_tick, 0)),
+                  else: state
 
-            reliable(state, :voxel, %Movement.Impulse{
-              identity: state.identity,
-              apply_tick: apply_tick,
-              impulse_seq: impulse_seq,
-              impulse_ns: impulse_ns,
-              source_kind: source_kind
-            })
-
-            item = %{
-              apply_tick: apply_tick,
-              impulse_seq: impulse_seq,
-              impulse_ns: impulse_ns,
-              source_kind: source_kind,
-              effect: effect,
-              reply_to: from
-            }
-
-            next = %{
-              state
-              | impulse_seq: impulse_seq,
-                pending_impulses: state.pending_impulses ++ [item]
-            }
-
-            character_event(next, next, :movement_impulse, %{
-              effect_key: inspect(effect.key),
-              source_kind: source_kind,
-              apply_tick: apply_tick,
-              impulse_seq: impulse_seq,
-              impulse_ns: Tuple.to_list(impulse_ns),
-              disposition: :queued
-            })
-
-            # D5：挂起调用方 from 不阻塞 Player 与 World，到达 apply_tick 结算后单次 GenServer.reply。
-            {:noreply, next}
-
-          :none ->
-            {receipt, next} = apply_effect(state, effect)
-
-            next =
-              %{next | effect_receipts: Map.put(receipts, effect.key, receipt)}
-              |> persist_body()
-
-            next =
-              if next.body.traumas != state.body.traumas do
-                next |> interrupt_spell(:interrupted_wounded) |> publish_movement_scale(next.body)
-              else
-                next
-              end
-
-            {:reply, {:ok, receipt}, publish_effect(next, effect, receipt)}
+              commit_permitted_effect(state, effect, verdict, from, receipts)
+            end
         end
     end
   end
@@ -1044,6 +1066,10 @@ defmodule SceneServer.Movement.Player do
         GenServer.reply(from, {:error, :dead})
         {:noreply, state}
 
+      Body.incapacitated?(state.body) ->
+        GenServer.reply(from, {:error, :incapacitated})
+        {:noreply, state}
+
       state.action != nil or (kind != :craft and request.client_intent_seq <= state.action_seq) ->
         GenServer.reply(from, {:error, :cast_too_soon})
         {:noreply, state}
@@ -1108,6 +1134,10 @@ defmodule SceneServer.Movement.Player do
       state.body.status == :dead ->
         GenServer.reply(from, {:error, :dead})
         reject.(:dead, %{})
+
+      Body.incapacitated?(state.body) ->
+        GenServer.reply(from, {:error, :incapacitated})
+        reject.(:incapacitated, %{})
 
       state.action != nil or request.client_intent_seq <= state.action_seq ->
         GenServer.reply(from, {:error, :cast_too_soon})
@@ -1757,7 +1787,7 @@ defmodule SceneServer.Movement.Player do
     state =
       if tick == state.tick and rem(tick, 3) == 0 and state.failure == nil and
            state.transfer != :prepared do
-        if active?(state) do
+        if active?(state) and state.gate != nil do
           fence(state)
 
           state.sink.datagram(state.gate, state.identity, %Movement.OwnerAck{
@@ -1776,37 +1806,55 @@ defmodule SceneServer.Movement.Player do
         state
       end
 
+    state = maybe_expire_combat_linger(state)
     finish(state)
   end
 
-  # 魔法增量 4：World 每段热演化回传的接触热（J）、鞋底格温度、裸接触最高温度与浸没比例；下一次 1 Hz 推进时一并吃进 Body。
+  # 魔法增量 4 + Phase 4 城区全源无害：World 每段热演化回传的接触热（J）、鞋底格温度、裸接触最高温度与浸没比例。
+  # 在城区/停火飞地内阻断全部新增外源热注入（含同产权上下层火源/熔岩），但已有伤病与体温演化照常推进。
   def handle_info(
         {:body_heat, %{q_j: q, max_contact_k: max_k, sole_k: sole_k, immersed: immersed} = step},
         state
       ) do
-    next = absorb_heat(state, q, step.tissue_j)
-    heat = next.body_heat
+    if q > 0.0 and state.state != nil and city_safe?(state) do
+      character_event(state, state, :city_heat_blocked, %{
+        world_seq: step.seq,
+        blocked_q_j: q
+      })
 
-    heat = %{
-      heat
-      | immersed: immersed,
-        max_contact_k: highest(heat.max_contact_k, max_k),
-        sole_k: highest(heat.sole_k, sole_k)
-    }
+      {:noreply, state}
+    else
+      next = absorb_heat(state, q, step.tissue_j)
+      heat = next.body_heat
 
-    character_event(
-      state,
-      state,
-      :body_heat,
-      Map.merge(step, %{world_seq: step.seq, body_exchange_j: next.body_exchange_j})
-    )
+      heat = %{
+        heat
+        | immersed: immersed,
+          max_contact_k: highest(heat.max_contact_k, max_k),
+          sole_k: highest(heat.sole_k, sole_k)
+      }
 
-    {:noreply, persist_body_periodic(%{next | body_heat: heat}, false)}
+      character_event(
+        state,
+        state,
+        :body_heat,
+        Map.merge(step, %{world_seq: step.seq, body_exchange_j: next.body_exchange_j})
+      )
+
+      {:noreply, persist_body_periodic(%{next | body_heat: heat}, false)}
+    end
   end
 
   # 只收当前 World 为这一生命结算的有效时段。把半秒拍折算成这一身体步的额外修复秒数。
+  # Phase 3：携带施法者身份（6 元组）时向 Scene 转发有效救援治疗威胁，触发 Field.apply_heal_event。
   def handle_info(
         {:body_repair, world, life, factor, duration_s},
+        state
+      ),
+      do: handle_info({:body_repair, world, life, factor, duration_s, nil}, state)
+
+  def handle_info(
+        {:body_repair, world, life, factor, duration_s, healer_key},
         %{
           authority_ref: world,
           life_generation: life,
@@ -1818,10 +1866,19 @@ defmodule SceneServer.Movement.Player do
       )
       when is_pid(world) and status != :dead and factor > 1.0 and duration_s > 0.0 do
     dt = min(duration_s, @body_step_s - elapsed_s)
-    {:noreply, %{state | body_repair: {elapsed_s + dt, extra_s + (factor - 1.0) * dt}}}
+    added = (factor - 1.0) * dt
+
+    if added > 0.0 and is_pid(state.scene) and is_tuple(healer_key) and state.state != nil do
+      {x, y, z} = state.state.position
+      foot = {x, y - state.config.profile.half_height, z}
+      patient_key = {state.id, state.epoch, state.life_generation}
+      send(state.scene, {:player_heal_event, healer_key, patient_key, added * 25.0, foot})
+    end
+
+    {:noreply, %{state | body_repair: {elapsed_s + dt, extra_s + added}}}
   end
 
-  def handle_info({:body_repair, _, _, _, _}, state), do: {:noreply, state}
+  def handle_info({:body_repair, _, _, _, _, _}, state), do: {:noreply, state}
 
   def handle_info(
         {:projectile_receipt, identity, life, hit, seq},
@@ -2004,9 +2061,145 @@ defmodule SceneServer.Movement.Player do
     }
   end
 
-  defp effect_permitted?(state, actor) do
+  defp commit_permitted_effect(state, effect, verdict, from, receipts) do
+    case impulse_for_effect(state, effect) do
+      {:impulse, impulse_ns, source_kind} ->
+        requested_tick =
+          case Map.get(effect, :impact_time_us) do
+            us when is_integer(us) -> Clock.tick_at_us(state, us)
+            _ -> state.tick + 1
+          end
+
+        apply_tick = max(state.tick + 1, max(state.simulation_tick + 1, requested_tick))
+        impulse_seq = state.impulse_seq + 1
+
+        if state.gate != nil do
+          reliable(state, :voxel, %Movement.Impulse{
+            identity: state.identity,
+            apply_tick: apply_tick,
+            impulse_seq: impulse_seq,
+            impulse_ns: impulse_ns,
+            source_kind: source_kind
+          })
+        end
+
+        item = %{
+          apply_tick: apply_tick,
+          impulse_seq: impulse_seq,
+          impulse_ns: impulse_ns,
+          source_kind: source_kind,
+          effect: Map.put(effect, :legality_verdict, verdict),
+          reply_to: from
+        }
+
+        next = %{
+          state
+          | impulse_seq: impulse_seq,
+            pending_impulses: state.pending_impulses ++ [item]
+        }
+
+        apply_legality_consequence(next, effect, verdict)
+
+        character_event(next, next, :movement_impulse, %{
+          effect_key: inspect(effect.key),
+          source_kind: source_kind,
+          apply_tick: apply_tick,
+          impulse_seq: impulse_seq,
+          impulse_ns: Tuple.to_list(impulse_ns),
+          disposition: :queued
+        })
+
+        # D5：挂起调用方 from 不阻塞 Player 与 World，到达 apply_tick 结算后单次 GenServer.reply。
+        {:noreply, next}
+
+      :none ->
+        {receipt, next} = apply_effect(state, effect)
+        receipt = if verdict, do: Map.put(receipt, :legality, verdict), else: receipt
+        apply_legality_consequence(next, effect, verdict)
+
+        next =
+          %{next | effect_receipts: Map.put(receipts, effect.key, receipt)}
+          |> persist_body()
+
+        next =
+          if next.body.traumas != state.body.traumas do
+            next |> interrupt_spell(:interrupted_wounded) |> publish_movement_scale(next.body)
+          else
+            next
+          end
+
+        {:reply, {:ok, receipt}, publish_effect(next, effect, receipt)}
+    end
+  end
+
+  defp maybe_expire_combat_linger(%{detached_linger_until_tick: until_tick} = state)
+       when is_integer(until_tick) do
+    if state.simulation_tick >= until_tick or state.body.status == :dead do
+      if is_pid(state.scene) do
+        send(state.scene, {:linger_expired, state.identity, self()})
+      end
+
+      %{state | detached_linger_until_tick: nil}
+    else
+      state
+    end
+  end
+
+  defp maybe_expire_combat_linger(state), do: state
+
+  defp evaluate_effect_legality(_state, _effect, true), do: {:ok, nil}
+
+  defp evaluate_effect_legality(state, effect, false) do
     world = Map.get(state, :authority_ref) || Map.get(state, :food_receipt_ref)
-    CombatAccess.permitted?(world, actor, combat_target(state), Map.get(state.config, :legality_resolver))
+
+    CombatAccess.evaluate(
+      world,
+      effect.actor,
+      combat_target(state),
+      Map.get(state.config, :legality_resolver)
+    )
+  end
+
+  defp city_safe?(state) do
+    world = Map.get(state, :authority_ref) || Map.get(state, :food_receipt_ref)
+    CombatAccess.city_safe?(world, combat_target(state), Map.get(state.config, :legality_resolver))
+  end
+
+  defp apply_legality_consequence(_state, _effect, nil), do: :ok
+
+  defp apply_legality_consequence(state, effect, %{reason: reason, effects: effects}) do
+    consequence? =
+      reason == :crime or Map.get(effects, :notify_guards, false) or
+        Map.get(effects, :reputation_delta, 0) != 0 or
+        Map.get(effects, :victim_nation_rep_delta, 0) != 0
+
+    if consequence? do
+      payload = %{
+        source_id: effect.actor.cid,
+        target_id: state.id,
+        reason: reason,
+        effects: effects
+      }
+
+      character_event(state, state, :combat_legality_consequence, payload)
+
+      case Map.get(state.config, :enforcement_sink) do
+        sink when is_function(sink, 1) ->
+          sink.(payload)
+
+        _ ->
+          if reason == :crime do
+            world = Map.get(state, :authority_ref) || Map.get(state, :food_receipt_ref)
+
+            CombatAccess.report_crime(
+              world,
+              Map.merge(effects, %{source_id: effect.actor.cid, target_id: state.id})
+            )
+          end
+      end
+    end
+
+    :ok
   end
 
   # 作用按类型结算（§1.1 响应各一处）：工具冲击 → 唯一机械外伤曲线 Body.mechanical_impact/2（切片 1 暂不施加 impulse_ns，留切片 2）；
@@ -2048,7 +2241,8 @@ defmodule SceneServer.Movement.Player do
       })
     )
 
-    {receipt, %{state | body: body}}
+    next = maybe_cancel_if_incapacitated(%{state | body: body})
+    {receipt, next}
   end
 
   defp apply_effect(state, %{q_j: q} = hit) do
@@ -2081,6 +2275,7 @@ defmodule SceneServer.Movement.Player do
       })
     end
 
+    next = maybe_cancel_if_incapacitated(next)
     {Map.take(hit, [:key, :q_j, :position, :target, :actor]), next}
   end
 
@@ -2164,19 +2359,23 @@ defmodule SceneServer.Movement.Player do
 
   defp cancel_pending_impulses(state, reason, reply_error) do
     receipts =
-      Enum.reduce(state.pending_impulses, state.effect_receipts, fn item, acc ->
-        if item.reply_to, do: GenServer.reply(item.reply_to, {:error, reply_error})
+      Enum.reduce(state.pending_impulses, state.effect_receipts, fn
+        %{effect: :evade}, acc ->
+          acc
 
-        character_event(state, state, :movement_impulse, %{
-          effect_key: inspect(item.effect.key),
-          source_kind: item.source_kind,
-          apply_tick: item.apply_tick,
-          impulse_seq: item.impulse_seq,
-          impulse_ns: Tuple.to_list(item.impulse_ns),
-          disposition: if(reason == :target_revived, do: :cancelled_revived, else: :rejected)
-        })
+        item, acc ->
+          if item.reply_to, do: GenServer.reply(item.reply_to, {:error, reply_error})
 
-        Map.put(acc, item.effect.key, {:cancelled, reason})
+          character_event(state, state, :movement_impulse, %{
+            effect_key: inspect(item.effect.key),
+            source_kind: item.source_kind,
+            apply_tick: item.apply_tick,
+            impulse_seq: item.impulse_seq,
+            impulse_ns: Tuple.to_list(item.impulse_ns),
+            disposition: if(reason == :target_revived, do: :cancelled_revived, else: :rejected)
+          })
+
+          Map.put(acc, item.effect.key, {:cancelled, reason})
       end)
 
     %{state | pending_impulses: [], push_attribution: nil, effect_receipts: receipts}
@@ -2218,8 +2417,21 @@ defmodule SceneServer.Movement.Player do
 
     due_impulses
     |> Enum.with_index(1)
-    |> Enum.reduce(state, fn {item, slot}, acc ->
-      effect = item.effect
+    |> Enum.reduce(state, fn
+      {%{effect: :evade} = item, _slot}, acc ->
+        character_event(acc, acc, :movement_evade, %{
+          apply_tick: tick,
+          impulse_seq: item.impulse_seq,
+          impulse_ns: Tuple.to_list(item.impulse_ns),
+          v_before: Tuple.to_list(v_before),
+          v_after: Tuple.to_list(v_after),
+          disposition: :applied
+        })
+
+        acc
+
+      {item, slot}, acc ->
+        effect = item.effect
       {receipt, next} = apply_effect(acc, effect)
       effective_pusher? = slot == effective_pusher_slot
 
@@ -2714,6 +2926,13 @@ defmodule SceneServer.Movement.Player do
           life: Body.life(body)
         })
 
+    if crossing = Body.heat_crossing(state.body, body) do
+      character_event(state, state, :body_tissue_heat_crossing, %{
+        zone: crossing,
+        tissue_c: Float.round(body.tissue_k - 273.15, 2)
+      })
+    end
+
     advanced = advance_effects(state)
     expired = map_size(advanced.active_buffs) < map_size(state.active_buffs)
 
@@ -2722,7 +2941,8 @@ defmodule SceneServer.Movement.Player do
         %{
           advanced
           | body: body,
-            body_heat: %{q_j: 0.0, tissue_j: 0.0, max_contact_k: nil, sole_k: nil, immersed: 0.0}
+            body_heat: %{q_j: 0.0, tissue_j: 0.0, max_contact_k: nil, sole_k: nil, immersed: 0.0},
+            body_repair: {0.0, 0.0}
         },
         reviving or expired or body.status != before
       )
@@ -2789,7 +3009,13 @@ defmodule SceneServer.Movement.Player do
         body_sent: report.key
     }
 
-    state = if body.status == :dead, do: died(state), else: drain_food(state)
+    state =
+      cond do
+        body.status == :dead -> died(state)
+        Body.incapacitated?(body) -> cancel_cast(drain_food(state), :incapacitated)
+        true -> drain_food(state)
+      end
+
     register_body_contact(state)
   end
 
@@ -2912,9 +3138,11 @@ defmodule SceneServer.Movement.Player do
 
         step_time_us = Clock.step_time_us(state, tick)
 
+        kernel_flags = band(action_flags, bnot(Movement.Codec.action_evade()))
+
         [{_, result, _contacts, _energy}] =
           state.updates.native.step_characters(world, profile, [
-            {state.id, pod(current), {ax, az, action_flags}, movement_factor, input_limit,
+            {state.id, pod(current), {ax, az, kernel_flags}, movement_factor, input_limit,
              due_impulses, step_time_us}
           ])
 
@@ -3031,39 +3259,46 @@ defmodule SceneServer.Movement.Player do
           {:error, _} = error -> {:reply, error, state}
         end
 
-      # 死亡统一拒绝为 dead（与 tool_context 同一原因），不再混作 cast_too_soon。
+      # 死亡统一拒绝为 dead（与 tool_context 同一原因），失能统一拒绝为 incapacitated，不再混作 cast_too_soon。
       {1, _} when state.body.status == :dead ->
         {:reply, {:error, :dead}, state}
 
-      {1, nil} when request.client_intent_seq > state.action_seq ->
-        with {:ok, actor} <- spell_context(state, ingress) do
-          {state, reply_to} = track_spell(state, ref, from, key)
-
-          send(
-            state.authority_ref,
-            {:player_spell_request, ref, reply_to, {:prepare_cast, key, actor, request, reply_to}}
-          )
-
-          next = %{
-            state
-            | action: %{
-                key: key,
-                kind: :spell,
-                request: request,
-                phase: :preparing,
-                timer: nil,
-                origin: state.state.position
-              },
-              action_seq: request.client_intent_seq
-          }
-
-          {:noreply, publish_movement_scale(next, next.body)}
-        else
-          {:error, _} = error -> {:reply, error, state}
-        end
-
       {1, _} ->
-        {:reply, {:error, :cast_too_soon}, state}
+        cond do
+          Body.incapacitated?(state.body) ->
+            {:reply, {:error, :incapacitated}, state}
+
+          state.action == nil and request.client_intent_seq > state.action_seq ->
+            with {:ok, actor} <- spell_context(state, ingress) do
+              {state, reply_to} = track_spell(state, ref, from, key)
+
+              send(
+                state.authority_ref,
+                {:player_spell_request, ref, reply_to,
+                 {:prepare_cast, key, actor, request, reply_to}}
+              )
+
+              next = %{
+                state
+                | action: %{
+                    key: key,
+                    kind: :spell,
+                    request: request,
+                    phase: :preparing,
+                    timer: nil,
+                    origin: state.state.position
+                  },
+                  action_seq: request.client_intent_seq
+              }
+
+              {:noreply, publish_movement_scale(next, next.body)}
+            else
+              {:error, _} = error -> {:reply, error, state}
+            end
+
+          true ->
+            {:reply, {:error, :cast_too_soon}, state}
+        end
 
       {2, %{key: ^key}} ->
         {:reply, {:ok, :controlled}, interrupt_spell(state, :interrupted_cancelled)}
@@ -3116,6 +3351,12 @@ defmodule SceneServer.Movement.Player do
 
         state
     end
+  end
+
+  defp maybe_cancel_if_incapacitated(%{action: nil} = state), do: state
+
+  defp maybe_cancel_if_incapacitated(state) do
+    if Body.incapacitated?(state.body), do: cancel_cast(state, :incapacitated), else: state
   end
 
   defp cancel_cast(%{action: nil} = state, _), do: state
@@ -3649,11 +3890,13 @@ defmodule SceneServer.Movement.Player do
                {{0.0, 0.0, 0.0}, 0.0, 0.0, 0.0, 0, 0, 0, 0.0, 0.0, 0, [], 0, {0, 0}}, frozen,
                recovery_status == :embedded}
             else
+              kernel_input = {x, z, band(action_flags, bnot(Movement.Codec.action_evade()))}
+
               {step_us, [{_, step_result, step_contacts, step_energy}]} =
                 :timer.tc(fn ->
                   state.updates.native.step_characters(world, profile, [
-                    {state.id, pre_step_pod, input, movement_factor, input_limit, nif_impulses,
-                     step_time_us}
+                    {state.id, pre_step_pod, kernel_input, movement_factor, input_limit,
+                     nif_impulses, step_time_us}
                   ])
                 end)
 
@@ -3733,6 +3976,18 @@ defmodule SceneServer.Movement.Player do
               walk_speed
             )
 
+          state =
+            maybe_trigger_evade(
+              state,
+              tick,
+              x,
+              z,
+              yaw,
+              action_flags,
+              movement_factor,
+              elem(profile, 15)
+            )
+
           state
           |> stream_window()
           |> boundary()
@@ -3743,6 +3998,78 @@ defmodule SceneServer.Movement.Player do
 
   # 动量切片 1b（设计 §7、§13.2）：消费运动核的分类接触事实，只对 NewImpact 映射部位、同部位合并后经唯一
   # Body.mechanical_wound/1 产伤；受伤或蓄势缓冲收势当拍立即发布 SpeedScale（I5、I4），不等 1 Hz body_tick。
+  # 战斗重构 §3.2：60 Hz 权威物理急步闪避（action_flags bit 3）。
+  # 无无敌帧、受 movement_factor 缩放、短冷却 72 拍（1.20 s），前摇中触发自动急停取消施法并沿 WASD（无输入则沿朝向）施加速度目标冲量。
+  defp maybe_trigger_evade(state, tick, x, z, yaw, action_flags, movement_factor, mass_kg) do
+    evade? = band(action_flags, Movement.Codec.action_evade()) != 0
+
+    cond do
+      not evade? ->
+        state
+
+      state.embedded or state.state.grounded != 1 ->
+        state
+
+      state.body.status == :dead or Body.incapacitated?(state.body) ->
+        state
+
+      tick < state.evade_ready_tick ->
+        state
+
+      true ->
+        state = if state.action != nil, do: cancel_cast(state, :evade_cancelled), else: state
+        {dir_x, dir_z} = evade_direction(x, z, yaw)
+        {vx, _vy, vz} = state.state.velocity
+        target_speed = @evade_target_speed_mps * movement_factor
+        dv_x = dir_x * target_speed - vx
+        dv_z = dir_z * target_speed - vz
+
+        if dv_x * dv_x + dv_z * dv_z <= 1.0e-4 do
+          state
+        else
+          impulse_ns = {dv_x * mass_kg, 0.0, dv_z * mass_kg}
+          apply_tick = tick + 1
+          impulse_seq = state.impulse_seq + 1
+
+          reliable(state, :voxel, %Movement.Impulse{
+            identity: state.identity,
+            apply_tick: apply_tick,
+            impulse_seq: impulse_seq,
+            impulse_ns: impulse_ns,
+            source_kind: 3
+          })
+
+          item = %{
+            apply_tick: apply_tick,
+            impulse_seq: impulse_seq,
+            impulse_ns: impulse_ns,
+            source_kind: 3,
+            effect: :evade,
+            reply_to: nil
+          }
+
+          %{
+            state
+            | impulse_seq: impulse_seq,
+              pending_impulses: state.pending_impulses ++ [item],
+              evade_ready_tick: tick + @evade_cooldown_ticks,
+              evade_until_tick: tick + @evade_contact_grace_ticks
+          }
+        end
+    end
+  end
+
+  defp evade_direction(x, z, yaw) do
+    len = :math.sqrt(x * x + z * z)
+
+    if len > 1.0e-2 do
+      {x / len, z / len}
+    else
+      angle = yaw * 2.0 * :math.pi() / 65_536.0
+      {:math.cos(angle), :math.sin(angle)}
+    end
+  end
+
   defp apply_movement_contacts(state, tick, revision, action_flags, result, contacts, energy) do
     {v_pre, _impulse_dk, _fric_j, safety_cap_removed_j, _dropped, _support_seq, _support_n,
      _support_work_j, water_immersion, _foot_surface_class, _structure_works,
@@ -3807,8 +4134,13 @@ defmodule SceneServer.Movement.Player do
 
               life_before = Body.life(acc_body)
 
+              # 主动急步闪避擦墙（无外源推飞归因）仍真实截停，但免去躯干自撞外伤；受外力击退撞墙仍照常计伤。
+              self_evade_brush? =
+                part == :torso and state.evade_until_tick >= tick and
+                  state.push_attribution == nil
+
               {next_body, wound_depth} =
-                if acc_body.status == :dead do
+                if acc_body.status == :dead or self_evade_brush? do
                   {acc_body, 0.0}
                 else
                   case Body.mechanical_wound(%{
@@ -4218,11 +4550,31 @@ defmodule SceneServer.Movement.Player do
     end
   end
 
+  @doc "向 Scene / Mob 投影真实施法状态与基于水平速度和施法的听觉噪声强度（Phase 3）。"
+  def project_mob_sense(state) do
+    casting? =
+      match?(
+        %{kind: :spell, phase: phase} when phase in [:preparing, :windup, :checking],
+        Map.get(state, :action)
+      )
+
+    move_noise =
+      case Map.get(state, :state) do
+        %{velocity: {vx, _vy, vz}} -> min(1.0, :math.sqrt(vx * vx + vz * vz) / 6.0)
+        _ -> 0.0
+      end
+
+    noise_level = if casting?, do: max(move_noise, 0.35), else: move_noise
+    %{casting?: casting?, noise_level: noise_level}
+  end
+
   defp observation(state) do
     {:message_queue_len, mailbox} = Process.info(self(), :message_queue_len)
 
     {movement_apply_tick, movement_factor, input_limit} =
       movement_scale(state, state.simulation_tick)
+
+    %{casting?: casting?, noise_level: noise_level} = project_mob_sense(state)
 
     %{
       active_buffs: state.active_buffs,
@@ -4238,6 +4590,8 @@ defmodule SceneServer.Movement.Player do
       player_pid: self(),
       gate_pid: state.gate,
       state: state.state,
+      casting?: casting?,
+      noise_level: noise_level,
       origin_tick: state.origin,
       simulation_tick: state.simulation_tick,
       mass_kg: elem(state.config.profile_tuple, 15),
@@ -4279,6 +4633,8 @@ defmodule SceneServer.Movement.Player do
     Replication.result(state.replication, result)
     state
   end
+
+  defp reliable(%{gate: nil}, _purpose, _event), do: :ok
 
   defp reliable(state, purpose, event),
     do: state.sink.reliable(state.gate, state.identity, purpose, event)

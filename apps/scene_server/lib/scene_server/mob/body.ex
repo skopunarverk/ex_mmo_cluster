@@ -99,8 +99,15 @@ defmodule SceneServer.Mob.Body do
         1.0
       end
 
-    delta = min(1.0 - b.trauma, j * contact * part / s.toughness_j)
-    {:ok, %{b | trauma: b.trauma + delta}, delta}
+    # 与玩家 Body 共用唯一 Hill 响应曲线（toughness_j 即半饱和能量 E50），并按剩余完好比例叠乘。
+    case Human.mechanical_hill_depth(j * contact * part, s.toughness_j) do
+      nil ->
+        {:ok, b, 0.0}
+
+      {_sat, depth} ->
+        delta = (1.0 - b.trauma) * depth
+        {:ok, %{b | trauma: b.trauma + delta}, delta}
+    end
   end
 
   defp respond(b, s, %{kind: :heat, heat_j: j})

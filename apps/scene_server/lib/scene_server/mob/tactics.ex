@@ -4,6 +4,8 @@ defmodule SceneServer.Mob.Tactics do
   import SceneServer.Mob.Geometry, only: [distance: 2]
   @slots 6
   @tokens 2
+  # 战斗重构 Phase 3：同群（pack_id != nil）野怪对同一目标近战起手错峰 350 ms，避免狼群同拍齐步瞬杀。
+  @pack_stagger_ms 350
 
   @doc "冻结本步状态、原因和按目标累计的不可达时间。"
   def classify(
@@ -88,29 +90,35 @@ defmodule SceneServer.Mob.Tactics do
     end
   end
 
-  @doc "先保留前摇令牌。仅实际新发证推进该目标游标，空转步不改变攻击顺序。"
-  def assign_slots_and_tokens(frames, cursors, tick, now) do
-    frames
-    |> Enum.filter(&(&1.reason == :ready or &1.mob.attack.phase == :windup))
-    |> Enum.group_by(& &1.target.key)
-    |> Enum.reduce({%{}, cursors}, fn {key, group}, {assignments, cursors} ->
-      cursor = Map.get(cursors, key, 0)
+  @doc "先保留前摇令牌。仅实际新发证推进该目标游标，空转步不改变攻击顺序；同群成员对同一目标错峰 350ms。"
+  def assign_slots_and_tokens(frames, cursors, tick, now, pack_attack_at \\ %{}) do
+    {assignments, cursors, pack_attack_at} =
+      frames
+      |> Enum.filter(&(&1.reason == :ready or &1.mob.attack.phase == :windup))
+      |> Enum.group_by(& &1.target.key)
+      |> Enum.reduce({%{}, cursors, pack_attack_at}, fn {key, group}, {assignments, cursors, packs} ->
+        cursor = Map.get(cursors, key, 0)
 
-      # 出手按实际获证者轮转。剩余走位者独立轮用侧槽，即使无人能出手也要让远处同伴接近。
-      {fighters, movers} =
-        group
-        |> Enum.sort_by(& &1.mob.id)
-        |> Enum.map(&{&1, candidates(&1, now)})
-        |> Enum.split_with(fn {f, attacks} -> f.mob.attack.phase == :windup or attacks != [] end)
+        # 出手按实际获证者轮转。剩余走位者独立轮用侧槽，即使无人能出手也要让远处同伴接近。
+        {fighters, movers} =
+          group
+          |> Enum.sort_by(& &1.mob.id)
+          |> Enum.map(&{&1, candidates(&1, now)})
+          |> Enum.split_with(fn {f, attacks} -> f.mob.attack.phase == :windup or attacks != [] end)
 
-      {busy, ready} = Enum.split_with(fighters, fn {f, _} -> f.mob.attack.phase == :windup end)
-      {before_cursor, after_cursor} = Enum.split_while(ready, fn {f, _} -> f.mob.id <= cursor end)
-      ordered = busy ++ after_cursor ++ before_cursor ++ rotate_movers(movers, tick)
+        {busy, ready} = Enum.split_with(fighters, fn {f, _} -> f.mob.attack.phase == :windup end)
+        {before_cursor, after_cursor} = Enum.split_while(ready, fn {f, _} -> f.mob.id <= cursor end)
+        ordered = busy ++ after_cursor ++ before_cursor ++ rotate_movers(movers, tick)
 
-      initial = {assignments, Enum.to_list(0..(@slots - 1)), @tokens, nil}
-      {assignments, _, _, last} = Enum.reduce(ordered, initial, &assign/2)
-      {assignments, if(last, do: Map.put(cursors, key, last), else: cursors)}
-    end)
+        initial = {assignments, Enum.to_list(0..(@slots - 1)), @tokens, nil, packs}
+
+        {assignments, _, _, last, packs} =
+          Enum.reduce(ordered, initial, &assign(&1, &2, key, now))
+
+        {assignments, if(last, do: Map.put(cursors, key, last), else: cursors), packs}
+      end)
+
+    {assignments, cursors, pack_attack_at}
   end
 
   defp rotate_movers([], _), do: []
@@ -121,21 +129,24 @@ defmodule SceneServer.Mob.Tactics do
   end
 
   defp candidates(%{mob: %{attack: %{phase: :idle, cooldowns: cooldowns}}} = f, now) do
+    heat_ok? = Map.get(f, :thermal_pathway_ok?, true)
+
     for {name, spec} <- f.species.attacks,
         not is_map_key(cooldowns, name) or cooldowns[name] <= now,
         f.target.distance_m <= spec.range_m,
+        spec.heat_j <= 0 or heat_ok?,
         legal?(spec.pattern, f.species, f.target),
         do: name
   end
 
   defp candidates(_, _), do: []
 
-  defp assign({%{mob: %{attack: %{phase: :windup}} = m}, _}, {map, slots, left, last}) do
+  defp assign({%{mob: %{attack: %{phase: :windup}} = m}, _}, {map, slots, left, last, packs}, _, _) do
     {Map.put(map, m.id, %{slot_index: m.slot_index}), List.delete(slots, m.slot_index), left - 1,
-     last}
+     last, packs}
   end
 
-  defp assign({f, candidates}, {map, slots, left, last}) do
+  defp assign({f, candidates}, {map, slots, left, last, packs}, target_key, now) do
     ranged = max_reach(f.species, :ranged)
 
     {index, pos, free} =
@@ -147,13 +158,30 @@ defmodule SceneServer.Mob.Tactics do
         {i, slot(f.target.pos, i, radius), List.delete(slots, i)}
       end
 
-    attacks = if left > 0 and (ranged > 0 or index != nil), do: candidates, else: []
+    pack_key = if f.mob.pack_id != nil, do: {target_key, f.mob.pack_id, f.mob.species_id}
+
+    pack_staggered? =
+      case pack_key && Map.get(packs, pack_key) do
+        nil -> false
+        last_ms -> now - last_ms < @pack_stagger_ms
+      end
+
+    attacks =
+      if left > 0 and (ranged > 0 or index != nil) and not pack_staggered?,
+        do: candidates,
+        else: []
 
     # 只有实际胜出的攻击才占证，后撤等移动选择把本步机会留给下一位。
     {action, _, _} = decision = choose(f, pos, attacks, ranged)
     info = %{slot_index: index, decision: decision}
     map = Map.put(map, f.mob.id, info)
-    if action in attacks, do: {map, free, left - 1, f.mob.id}, else: {map, free, left, last}
+
+    if action in attacks do
+      next_packs = if pack_key, do: Map.put(packs, pack_key, now), else: packs
+      {map, free, left - 1, f.mob.id, next_packs}
+    else
+      {map, free, left, last, packs}
+    end
   end
 
   defp slot({x, y, z}, i, radius) do
@@ -243,7 +271,10 @@ defmodule SceneServer.Mob.Tactics do
           {:hold_position, nil}
 
         :idle ->
-          {:hold_position, nil}
+          case Map.get(f, :wander_goal) do
+            nil -> {:hold_position, nil}
+            goal -> {:idle_wander, goal}
+          end
       end
 
     {action, goal, %{}}

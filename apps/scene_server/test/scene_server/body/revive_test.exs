@@ -78,22 +78,22 @@ defmodule SceneServer.Body.ReviveTest do
       assert Body.life(body) == 24
     end
 
-    test "濒死读合成水平（改前取最弱不会濒死）：核心 29.5 °C + 一度烧伤压满 + 虚弱 → 循环 0.438281、神经 0.214286，各自 ≥ 0.1，合成 0.034146 → 10 秒后濒死" do
+    test "濒死读合成水平（改前取最弱不会濒死）：核心 29.5 °C + 三度烧伤压满 + 虚弱 → 循环 0.496719、神经 0.214286，各自 ≥ 0.1，合成 0.066920 → 10 秒后濒死" do
       body = %{
         Body.new()
         | core_k: 29.5 + @c,
-          burn_dose_s: 1.0,
+          burn_dose_s: 5.0,
           burn_age_s: @onset,
           weak_s: 500.0,
           daze_s: 500.0
       }
 
       %{circulation: circ, nervous: nerve} = Body.systems(body)
-      assert_in_delta circ, 0.6875 * 0.75 * 0.85, 1.0e-12
+      assert_in_delta circ, 0.6875 * 0.85 * 0.85, 1.0e-12
       assert_in_delta nerve, 1.5 / 7, 1.0e-12
       assert circ >= 0.1 and nerve >= 0.1
-      assert_in_delta Body.lethal_level(body), 0.034146, 1.0e-6
-      assert Body.life(body) == 3
+      assert_in_delta Body.lethal_level(body), 0.066920, 1.0e-6
+      assert Body.life(body) == 7
       nine = Enum.reduce(1..9, body, fn _, b -> Body.progress(b, 1.0) end)
       assert nine.status == :alive
       assert Body.progress(nine, 1.0).status == :dying
@@ -102,8 +102,8 @@ defmodule SceneServer.Body.ReviveTest do
 
   describe "相干度系数（疼痛、恍惚只降相干度，不进生命）" do
     # 回归（改前失败）：body-h2 首版把疼痛与恍惚乘进神经，一度压满生命 65、复活生命 43。
-    test "烧伤急性期满：相干度系数 0.75 / 0.848713 / 0.909094，神经仍 1.0，生命 75 / 85 / 91、可恢复 25 / 15 / 9" do
-      for {dose, factor, life} <- [{1.0, 0.75, 75}, {3.0, 0.848713, 85}, {5.0, 0.909094, 91}] do
+    test "烧伤急性期满：相干度系数 0.95 / 0.90 / 0.85，神经仍 1.0，生命 95 / 90 / 85、可恢复 5 / 10 / 15" do
+      for {dose, factor, life} <- [{1.0, 0.95, 95}, {3.0, 0.90, 90}, {5.0, 0.85, 85}] do
         body = %{Body.new() | burn_dose_s: dose, burn_age_s: @onset}
         assert_in_delta Body.coherence_factor(body), factor, 1.0e-6
         assert Body.systems(body).nervous == 1.0
@@ -111,8 +111,8 @@ defmodule SceneServer.Body.ReviveTest do
       end
     end
 
-    test "烧伤生命谷底（含 30 s 急性期）：一 / 二 / 三度逐秒推进到愈合，最低生命 82 / 87 / 91" do
-      for {dose, trough} <- [{1.0, 82}, {3.0, 87}, {5.0, 91}] do
+    test "烧伤生命谷底（含 30 s 急性期）：一 / 二 / 三度逐秒推进到愈合，最低生命 97 / 91 / 86" do
+      for {dose, trough} <- [{1.0, 97}, {3.0, 91}, {5.0, 86}] do
         lives =
           %{Body.new() | burn_dose_s: dose}
           |> Stream.iterate(&tick!/1)
@@ -123,9 +123,9 @@ defmodule SceneServer.Body.ReviveTest do
       end
     end
 
-    test "疼痛随急性期先升后随愈合降：一度计时 15 s → 1 − 0.25 × 0.5 = 0.875；压满且进度 0.5 → 0.875" do
+    test "疼痛随急性期先升后随愈合降：一度计时 15 s → 1 − 0.05 × 0.5 = 0.975；压满且进度 0.5 → 0.975" do
       assert_in_delta Body.coherence_factor(%{Body.new() | burn_dose_s: 1.0, burn_age_s: 15.0}),
-                      0.875,
+                      0.975,
                       1.0e-12
 
       assert_in_delta Body.coherence_factor(%{
@@ -134,14 +134,14 @@ defmodule SceneServer.Body.ReviveTest do
                           burn_age_s: @onset,
                           burn_heal: 0.5
                       }),
-                      0.875,
+                      0.975,
                       1.0e-12
     end
 
-    test "恍惚与疼痛相乘：恍惚 0.45 × 一度压满 0.75 = 0.3375；恍惚不改生命（75）；核心 30 °C 神经 0.285714 也进系数" do
+    test "恍惚与疼痛相乘：恍惚 0.45 × 一度压满 0.95 = 0.4275；恍惚不改生命（95）；核心 30 °C 神经 0.285714 也进系数" do
       body = %{Body.new() | burn_dose_s: 1.0, burn_age_s: @onset, daze_s: 10.0}
-      assert_in_delta Body.coherence_factor(body), 0.3375, 1.0e-12
-      assert Body.life(body) == 75
+      assert_in_delta Body.coherence_factor(body), 0.4275, 1.0e-12
+      assert Body.life(body) == 95
       assert_in_delta Body.coherence_factor(%{Body.new() | core_k: 30.0 + @c}), 2 / 7, 1.0e-12
       assert Body.coherence_factor(Body.new()) == 1.0
     end

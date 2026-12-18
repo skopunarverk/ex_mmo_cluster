@@ -84,11 +84,12 @@ defmodule SceneServer.Mob.BodyTest do
         kind: :impact,
         part: :torso,
         contact_kind: :blunt,
-        impact_j: 300
+        impact_j: s.toughness_j
       })
 
-    assert Body.life(hurt, s) == 50
-    assert Body.life(Body.step_thermo(hurt, s, 1, %{@env | natural_heal?: true}), s) > 50
+    # Hill 曲线在有效能量等于 E50（toughness_j）时饱和度 0.5，单次深度 0.49 → 生命 51。
+    assert Body.life(hurt, s) == 51
+    assert Body.life(Body.step_thermo(hurt, s, 1, %{@env | natural_heal?: true}), s) > 51
     assert {:error, :invalid_dt} = Body.step_thermo(b, s, 0, @env)
   end
 
@@ -112,5 +113,52 @@ defmodule SceneServer.Mob.BodyTest do
         ] do
       assert {:error, :invalid_effect} = Body.apply_effect(Body.new(s), s, e)
     end
+  end
+
+  test "人怪共用 Hill 机械外伤曲线，青岚标准工具 1614.43 J 不会一击打满野怪外伤" do
+    catalog =
+      Path.expand("../../../../../deploy/mobs/qinglan/territories.json", __DIR__)
+      |> SceneServer.Mob.Territories.load_file!()
+      |> SceneServer.Mob.Territories.species_catalog()
+
+    hit = fn i ->
+      %{
+        effect_id: i,
+        life_generation: 1,
+        kind: :impact,
+        part: :torso,
+        contact_kind: :blunt,
+        impact_j: 1614.43
+      }
+    end
+
+    # 标准 1614.43 J 钝击基准：史莱姆 4 段、灰狼 5 段、野猪 7 段、绯翼幼龙 22 段。
+    for {id, expected_hits} <- [
+          {"azure_slime", 4},
+          {:wolf, 5},
+          {:boar, 7},
+          {"ember_drake", 22}
+        ] do
+      s = Species.fetch!(catalog, id)
+
+      {final, count} =
+        Enum.reduce_while(1..30, {Body.new(s), 0}, fn i, {b, _} ->
+          {:ok, next, _} = Body.apply_effect(b, s, hit.(i))
+
+          if next.status == :dead do
+            {:halt, {next, i}}
+          else
+            {:cont, {next, i}}
+          end
+        end)
+
+      assert final.status == :dead, "#{id} should die within 30 hits"
+      assert count == expected_hits, "#{id} expected #{expected_hits} hits, got #{count}"
+    end
+
+    # 苍蓝史莱姆不再携带无真实水量的 aqua_spit，只保留近身轻碰与长前摇短弧扑击。
+    slime = Species.fetch!(catalog, "azure_slime")
+    refute Map.has_key?(slime.attacks, "aqua_spit")
+    assert %{windup_ms: 700, recovery_ms: 900} = slime.attacks["spring_pounce"]
   end
 end

@@ -110,7 +110,6 @@ defmodule SceneServer.Mob.Species do
      %{
        id: :boar,
        name: "荆棘野猪",
-       step_height_m: 0.8,
        heat_fear_k: 430.0,
        stagger_trauma_delta: 0.30,
        cowardice: 0.15,

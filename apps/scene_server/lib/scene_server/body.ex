@@ -191,9 +191,9 @@ defmodule SceneServer.Body do
     heal_scale_s: 30.0,
     heal_exponent: 0.7,
     heal_bounds_s: {30.0, 1800.0},
-    # 慢性影响（Magic.md §12）：伤口压低系统上限的深度 = 0.25 × √(一度烧伤时长 / 本伤时长)——越长每秒越弱、
-    # 总量（深度 × 时长 ∝ √时长）越高；愈合中按进度线性回到 1.0。只有烧伤压循环（体液丢失），冻伤另由 movement_factor/1 推导移动影响。
-    # 基数 0.25（用户 2026-09-26 定，原 0.10 时可恢复段只有 4–10%、玩家感知不到）：烧伤 1 / 2 / 3 度生命 75 / 85 / 91。
+    # 烧伤慢性压低深度（战斗重构 Phase 2）：按 1 / 2 / 3 度严格单调递增 5% / 10% / 15%，修复旧版 √(T1/T) 倒挂；
+    # 冻伤仍保留 chronic_depth_at_first_degree 公式且移动另由 movement_factor/1 推导。
+    burn_chronic_depth: [0.05, 0.10, 0.15],
     chronic_depth_at_first_degree: 0.25,
     # 急性期（用户 2026-09-26 定）：伤后压低深度不瞬间到位，按 r = min(1, burn_age_s / onset) 线性加深。onset 用同一时长公式换算
     # 真实烧伤休克期约 1 天（伤后毛细血管渗漏、体液丢失在 24 h 内最甚，Parkland 公式按伤后 24 h 补液）：30 s × 1^0.7 = 30 s（`burn_onset_s/0`）。
@@ -391,23 +391,36 @@ defmodule SceneServer.Body do
     end
   end
 
-  defp hill_wound(_part, effective_j) when effective_j <= 0.0, do: nil
+  @doc """
+  唯一机械外伤 Hill 响应（玩家与野怪共用，SSOT）：
+  给定有效冲击能 `effective_j`（J）与半饱和能量 `e50_j`（J），按 Hill 曲线返回 `{饱和度 s, 单次深度 d}`；
+  深度低于起伤阈值 `mechanical_min_depth`（0.02）或输入非正时返回 `nil`。
+  """
+  @spec mechanical_hill_depth(number(), number()) :: {float(), float()} | nil
+  def mechanical_hill_depth(effective_j, e50_j)
+      when is_number(effective_j) and effective_j > 0 and is_number(e50_j) and e50_j > 0 do
+    ratio = :math.pow(effective_j / e50_j, @params.mechanical_hill_gamma)
+    s = ratio / (1.0 + ratio)
+    depth = @params.mechanical_max_depth * s
+    if depth < @params.mechanical_min_depth, do: nil, else: {s, depth}
+  end
+
+  def mechanical_hill_depth(_, _), do: nil
 
   defp hill_wound(part, effective_j) do
     e50 = Map.fetch!(@params.mechanical_e50_j, part)
-    ratio = :math.pow(effective_j / e50, @params.mechanical_hill_gamma)
-    s = ratio / (1.0 + ratio)
-    depth = @params.mechanical_max_depth * s
 
-    if depth < @params.mechanical_min_depth do
-      nil
-    else
-      %{
-        depth: depth,
-        protein_g: @params.mechanical_protein_base_g + @params.mechanical_protein_span_g * s,
-        heal_s: @params.mechanical_heal_base_s + @params.mechanical_heal_span_s * s,
-        effective_j: effective_j
-      }
+    case mechanical_hill_depth(effective_j, e50) do
+      nil ->
+        nil
+
+      {s, depth} ->
+        %{
+          depth: depth,
+          protein_g: @params.mechanical_protein_base_g + @params.mechanical_protein_span_g * s,
+          heal_s: @params.mechanical_heal_base_s + @params.mechanical_heal_span_s * s,
+          effective_j: effective_j
+        }
     end
   end
 
@@ -476,12 +489,36 @@ defmodule SceneServer.Body do
   def heal_s(kind, severity),
     do: @params.wound_heal_days |> Map.fetch!(kind) |> Enum.at(severity - 1) |> heal_s()
 
-  @doc "慢性伤口压低系统上限的深度（未愈合时）：0.25 × √(一度烧伤时长 / 本伤时长)。"
+  @doc "组织块温度所处的灼伤警戒区间（`< 44 °C` 为 `:normal`，`[44 °C, 60 °C)` 为 `:burn_onset`，`≥ 60 °C` 为 `:scalding`）。"
+  @spec tissue_heat_zone(t()) :: :normal | :burn_onset | :scalding
+  def tissue_heat_zone(%__MODULE__{tissue_k: t}) do
+    cond do
+      t >= @params.burn_reference_k -> :scalding
+      t >= @params.burn_onset_k -> :burn_onset
+      true -> :normal
+    end
+  end
+
+  @doc "两帧组织温度之间是否发生向上的灼伤警戒跨区（仅上跨返回目标区间，同区或降温返回 nil）。"
+  @spec heat_crossing(t(), t()) :: nil | :burn_onset | :scalding
+  def heat_crossing(%__MODULE__{} = prev, %__MODULE__{} = next) do
+    case {tissue_heat_zone(prev), tissue_heat_zone(next)} do
+      {:normal, :burn_onset} -> :burn_onset
+      {:normal, :scalding} -> :scalding
+      {:burn_onset, :scalding} -> :scalding
+      _ -> nil
+    end
+  end
+
+  @doc "慢性伤口压低系统上限的深度（未愈合时）：烧伤按 1/2/3 度单调 5%/10%/15%；冻伤沿用参考时长根号缩放。"
   @spec chronic_depth(:burn | :frostbite, pos_integer()) :: float()
-  def chronic_depth(kind, severity),
+  def chronic_depth(:burn, severity),
+    do: Enum.at(@params.burn_chronic_depth, severity - 1)
+
+  def chronic_depth(:frostbite, severity),
     do:
       @params.chronic_depth_at_first_degree *
-        :math.sqrt(heal_s(:burn, 1) / heal_s(kind, severity))
+        :math.sqrt(heal_s(:burn, 1) / heal_s(:frostbite, severity))
 
   @doc "烧伤急性期时长 s：同一时长公式换算真实 `burn_onset_days`（1 天 → 30 s）。"
   @spec burn_onset_s() :: float()
@@ -750,6 +787,14 @@ defmodule SceneServer.Body do
     %{circulation: circulation, nervous: nervous} = systems(body)
     combined_level([circulation, nervous], @params.lethal_norm_p)
   end
+
+  @doc """
+  是否处于即时失能态（战斗重构 §3.1）：未死亡但致命水平严格低于 `lethal_level`（0.10）时返回 `true`。
+  失能阻止发起或维持攻击、施法与工具写意图，同时保留既有 `10s + 120s` 濒死与救援窗口。
+  """
+  @spec incapacitated?(t()) :: boolean()
+  def incapacitated?(%__MODULE__{status: :dead}), do: false
+  def incapacitated?(%__MODULE__{} = body), do: lethal_level(body) < @params.lethal_level
 
   @doc """
   致命系统合成规则：缺损 dᵢ = 1 − fᵢ，水平 = `1 − min(1, (Σ dᵢ^p)^(1/p))`。

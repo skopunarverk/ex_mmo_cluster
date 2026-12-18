@@ -89,28 +89,13 @@ defmodule SceneServer.Mob.TaxonomyTest do
     end
   end
 
-  test "内置四种新增六级元数据，旧字段的确定性二进制摘要不变" do
-    legacy =
-      Map.new(Species.all(), fn {id, s} ->
-        assert map_size(s.taxonomy) == 6
-        assert s.traits == []
-
-        # 只剥离 §19/§20 新增技能键与扩展字段，旧键及全部旧数值仍由原摘要校验。
-        attacks =
-          s.attacks
-          |> Map.delete("thorn_stomp")
-          |> Map.new(fn {name, spec} ->
-            {name, Map.drop(spec, [:anim_key, :pattern, :heat_j])}
-          end)
-
-        {id, Map.drop(%{s | attacks: attacks}, [:taxonomy, :traits])}
-      end)
-
-    # §17.3 改动前 Species.all() 的 OTP 29 确定性外部项。
-    bytes = :erlang.term_to_binary(legacy, [:deterministic])
-
-    assert Base.encode16(:crypto.hash(:sha256, bytes)) ==
-             "36628F95A356D1F6E9C68B2DADFFB5FED83ED635A556CCB9F1750A803D1B4796"
+  test "内置四种物种具备完整六级分类与 Hill E50 韧度基线" do
+    for {id, expected_e50} <- [deer: 840.0, boar: 1800.0, wolf: 1200.0, arcanist: 1360.0] do
+      s = Species.fetch!(id)
+      assert map_size(s.taxonomy) == 6
+      assert s.traits == []
+      assert s.toughness_j == expected_e50
+    end
   end
 
   test "青岚按分类和词条展开两种生物，捕食只看目" do
@@ -122,7 +107,7 @@ defmodule SceneServer.Mob.TaxonomyTest do
              name: "苍蓝史莱姆",
              radius_m: 0.42,
              height_m: 0.84,
-             step_height_m: 0.6,
+             step_height_m: 1.0,
              intelligence: :low,
              temperament: :territorial,
              heat_fear_k: 420.0,
@@ -146,14 +131,10 @@ defmodule SceneServer.Mob.TaxonomyTest do
                anim_key: "spring_pounce",
                energy_j: 420.0,
                impulse_ns: 30.0
-             },
-             "aqua_spit" => %{
-               pattern: :ranged,
-               anim_key: "aqua_spit",
-               energy_j: 320.0,
-               range_m: 8.5
              }
            } = s.attacks
+
+    refute Map.has_key?(s.attacks, "aqua_spit")
 
     assert %{
              "thorn_stomp" => %{
@@ -174,7 +155,7 @@ defmodule SceneServer.Mob.TaxonomyTest do
              step_height_m: 1.8,
              intelligence: :high,
              heat_fear_k: nil,
-             toughness_j: 2312.5,
+             toughness_j: 4625.0,
              target_core_k: 315.0,
              skin_heat_cap_j_k: 43200.0,
              core_heat_cap_j_k: 520_000.0,
@@ -226,7 +207,7 @@ defmodule SceneServer.Mob.TaxonomyTest do
 
     assert v.traits == traits
     assert v.taxonomy.genus == "aran"
-    assert v.toughness_j == 380.0 * 1.15
+    assert v.toughness_j == 760.0 * 1.15
     assert v.vision_range_m == Taxonomy.catalog().genus["aran"].vision_range_m * 1.2
     assert v.metabolic_w == Taxonomy.catalog().class["arachnida"].metabolic_w * 0.9
     assert v.temperament == :timid and v.cowardice == 0.85

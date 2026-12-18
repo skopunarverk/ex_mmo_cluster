@@ -16,10 +16,16 @@ defmodule SceneServer.Mob.SpawnerAndRetirementTest do
     effect_id: :fatal,
     life_generation: 1,
     kind: :impact,
-    impact_j: 900,
+    impact_j: 10_000,
     contact_kind: :blunt,
     part: :torso
   }
+
+  defp finish_kill(f, id, now) do
+    {:ok, f, _} = Field.apply_effect(f, id, @kill, now)
+    {:ok, f, _} = Field.apply_effect(f, id, %{@kill | effect_id: :fatal_2}, now)
+    f
+  end
 
   defp fill(f, now, us \\ @dawn, check \\ fn _ -> false end),
     do: Spawner.step(f, now, us, check, 1)
@@ -57,7 +63,7 @@ defmodule SceneServer.Mob.SpawnerAndRetirementTest do
     {f, [{:mob_spawn, 1}]} = fill(f, 500, night)
     {f, [{:mob_spawn, 2}]} = fill(f, 1000, night)
     assert {^f, []} = fill(f, 1600, night)
-    {:ok, f, _} = Field.apply_effect(f, 1, @kill, 1700)
+    f = finish_kill(f, 1, 1700)
     assert {^f, []} = fill(f, 2199, night)
     {f, [{:mob_spawn, 3}]} = fill(f, 2200, night)
     assert f.packs.grey == {2, 1}
@@ -71,7 +77,7 @@ defmodule SceneServer.Mob.SpawnerAndRetirementTest do
     Enum.reduce(1..200, f, fn id, f ->
       now = id * 500
       {f, [{:mob_spawn, ^id}]} = fill(f, now)
-      {:ok, f, _} = Field.apply_effect(f, id, @kill, now)
+      f = finish_kill(f, id, now)
       assert {:duplicate, ^f, _} = Field.apply_effect(f, id, @kill, now)
       {f, []} = tick(f, now + 199)
       assert f.mobs[id].died_at_ms == now
