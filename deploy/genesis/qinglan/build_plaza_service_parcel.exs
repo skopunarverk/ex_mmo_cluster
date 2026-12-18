@@ -292,7 +292,9 @@ File.mkdir_p!(target_world_dir)
     manifest_path: manifest_path,
     bake_min_level: 5,
     property_catalog_path: "/home/dyz/qinglan-ortutol-rehearsal/properties.json",
-    prefab_catalog_path: prefab_dir
+    prefab_catalog_path: prefab_dir,
+    voxel_edit_guard_fn: nil,
+    on_voxels_committed_fn: nil
   )
 
 box = {{14, 509, 30}, {24, 520, 39}}
