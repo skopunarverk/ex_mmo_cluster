@@ -34,57 +34,213 @@ defmodule VoxelRegion.World.Fine do
     row |> Wire.cells() |> Enum.map(fn {p, _} -> Wire.bucket(p, @region) end) |> Enum.uniq()
   end
 
-  @doc "返回与给定 L0 区域集合相交（任一足迹微格落入该区 core）的全部 Fine 实例身份。"
-  def ids(%{pages: pages} = state, regions) do
-    region_set = MapSet.new(regions)
+  @doc "派生内存索引空结构：由 `World.instances` 中的 Fine 记录派生，不持久化，不是第二真值。"
+  def empty_index do
+    %{
+      by_id: %{},
+      region_ids: %{},
+      chunk_usage: %{},
+      region_usage: %{},
+      decor_micros: %{},
+      solid_by_cell: %{},
+      solid_owners: %{}
+    }
+  end
 
-    candidates =
-      regions
-      |> Enum.flat_map(fn r ->
-        home_ids = Map.get(pages.home_instances, r, MapSet.new()) |> MapSet.to_list()
-        ref_ids = Map.get(Map.get(pages, :fine_refs, %{}), r, MapSet.new()) |> MapSet.to_list()
-        home_ids ++ ref_ids
-      end)
-      |> Enum.into(Map.get(state, :owners_touched, MapSet.new()) |> MapSet.to_list() |> MapSet.new())
+  @doc "将单条 Fine 记录同步进派生索引（同记录幂等短路；非 Fine 记录忽略）。"
+  def index_put(idx, id, %{fine: _} = row) do
+    case Map.get(idx.by_id, id) do
+      %{row: ^row} ->
+        idx
 
-    for id <- candidates,
-        %{fine: _} = row <- [state.instances[id]],
-        Enum.any?(core_regions(row), &MapSet.member?(region_set, &1)),
-        do: id
+      _ ->
+        idx = index_delete(idx, id)
+        cells = Wire.cells(row)
+        quads = elem(row.fine.quads, 0)
+        chunk_counts = Enum.frequencies_by(cells, fn {p, _} -> Wire.bucket(p, @chunk) end)
+        region_counts = Enum.frequencies_by(cells, fn {p, _} -> Wire.bucket(p, @region) end)
+        core_regions = Map.keys(region_counts)
+        solid = solid?(row)
+
+        {decor_points, solid_macros, decor_micros, solid_by_cell, solid_owners} =
+          if solid do
+            macro_slots =
+              Enum.reduce(cells, %{}, fn {micro, mat}, acc ->
+                {cell, slot} = Prefab.macro_slot(micro)
+                Map.update(acc, cell, %{slot => {mat, id}}, &Map.put(&1, slot, {mat, id}))
+              end)
+
+            macros = Map.keys(macro_slots)
+            sbc = Map.merge(idx.solid_by_cell, macro_slots)
+            so = Enum.reduce(macros, idx.solid_owners, &Map.put(&2, &1, id))
+            {[], macros, idx.decor_micros, sbc, so}
+          else
+            points = Enum.map(cells, &elem(&1, 0))
+            dm = Enum.reduce(points, idx.decor_micros, &Map.put(&2, &1, id))
+            {points, [], dm, idx.solid_by_cell, idx.solid_owners}
+          end
+
+        entry = %{
+          row: row,
+          core_regions: core_regions,
+          chunk_counts: chunk_counts,
+          region_counts: region_counts,
+          quads: quads,
+          solid?: solid,
+          decor_points: decor_points,
+          solid_macros: solid_macros
+        }
+
+        %{
+          by_id: Map.put(idx.by_id, id, entry),
+          region_ids:
+            Enum.reduce(core_regions, idx.region_ids, fn r, acc ->
+              Map.update(acc, r, MapSet.new([id]), &MapSet.put(&1, id))
+            end),
+          chunk_usage: add_usage(idx.chunk_usage, chunk_counts, quads, 1),
+          region_usage: add_usage(idx.region_usage, region_counts, quads, 1),
+          decor_micros: decor_micros,
+          solid_by_cell: solid_by_cell,
+          solid_owners: solid_owners
+        }
+    end
+  end
+
+  def index_put(idx, _id, _row), do: idx
+
+  @doc "从派生索引移除单条 Fine 记录（不存在时幂等无操作）。"
+  def index_delete(idx, id) do
+    case Map.pop(idx.by_id, id) do
+      {nil, _} ->
+        idx
+
+      {entry, by_id} ->
+        region_ids =
+          Enum.reduce(entry.core_regions, idx.region_ids, fn r, acc ->
+            case Map.get(acc, r) do
+              nil ->
+                acc
+
+              set ->
+                next = MapSet.delete(set, id)
+                if MapSet.size(next) == 0, do: Map.delete(acc, r), else: Map.put(acc, r, next)
+            end
+          end)
+
+        decor_micros =
+          Enum.reduce(entry.decor_points, idx.decor_micros, fn p, acc ->
+            if Map.get(acc, p) == id, do: Map.delete(acc, p), else: acc
+          end)
+
+        {solid_by_cell, solid_owners} =
+          Enum.reduce(entry.solid_macros, {idx.solid_by_cell, idx.solid_owners}, fn c, {sbc, so} ->
+            if Map.get(so, c) == id,
+              do: {Map.delete(sbc, c), Map.delete(so, c)},
+              else: {sbc, so}
+          end)
+
+        %{
+          by_id: by_id,
+          region_ids: region_ids,
+          chunk_usage: add_usage(idx.chunk_usage, entry.chunk_counts, entry.quads, -1),
+          region_usage: add_usage(idx.region_usage, entry.region_counts, entry.quads, -1),
+          decor_micros: decor_micros,
+          solid_by_cell: solid_by_cell,
+          solid_owners: solid_owners
+        }
+    end
+  end
+
+  defp add_usage(usage, counts, quads, sign) do
+    Enum.reduce(counts, usage, fn {unit, slots}, acc ->
+      {c, s, q} = Map.get(acc, unit, {0, 0, 0})
+      nc = c + sign
+      ns = s + sign * slots
+      nq = q + sign * quads
+      if nc <= 0, do: Map.delete(acc, unit), else: Map.put(acc, unit, {nc, ns, nq})
+    end)
+  end
+
+  @doc "读取派生 Fine 索引（World 状态 O(1) 直取，缺 pages 的单测夹具按需派生）。"
+  def index(%{pages: %{fine: idx}}), do: idx
+
+  def index(state) do
+    Enum.reduce(state.instances, empty_index(), fn {id, row}, acc -> index_put(acc, id, row) end)
+  end
+
+  defp put_indexed(state, id, row) do
+    instances = Map.put(state.instances, id, row)
+
+    case state do
+      %{pages: %{fine: idx} = pages} ->
+        %{state | instances: instances, pages: %{pages | fine: index_put(idx, id, row)}}
+
+      _ ->
+        %{state | instances: instances}
+    end
+  end
+
+  defp delete_indexed(state, id) do
+    instances = Map.delete(state.instances, id)
+
+    case state do
+      %{pages: %{fine: idx} = pages} ->
+        %{state | instances: instances, pages: %{pages | fine: index_delete(idx, id)}}
+
+      _ ->
+        %{state | instances: instances}
+    end
+  end
+
+  @doc "返回与给定 L0 区域集合相交（任一足迹微格落入该区 core）的全部 Fine 实例身份（O(1) 查表）。"
+  def ids(state, [region]) do
+    state |> index() |> Map.fetch!(:region_ids) |> Map.get(region, MapSet.new()) |> MapSet.to_list()
   end
 
   def ids(state, regions) do
-    region_set = MapSet.new(regions)
+    reg_ids = index(state).region_ids
 
-    for {id, %{fine: _} = row} <- state.instances,
-        Enum.any?(core_regions(row), &MapSet.member?(region_set, &1)),
-        do: id
-  end
-
-  @doc "检查某宏格是否被任一在世 Solid Fine 保留占位（用于反向写拦截与液体排空）。"
-  def solid_reserved?(state, cell) do
-    region = Canonical.region_of(cell)
-    solid_slots_at(state, cell, [region]) != %{}
-  end
-
-  @doc "返回给定宏格上所有在世 Solid Fine 的微格碰撞槽 `%{slot => {mat, id}}`（不写入普通 `state.refined`）。"
-  def solid_slots_at(state, cell), do: solid_slots_at(state, cell, [Canonical.region_of(cell)])
-
-  defp solid_slots_at(state, cell, regions) do
-    Enum.reduce(ids(state, regions), %{}, fn id, acc ->
-      row = Map.fetch!(state.instances, id)
-
-      if solid?(row) do
-        Enum.reduce(Wire.cells(row), acc, fn {micro, mat}, inner ->
-          case Prefab.macro_slot(micro) do
-            {^cell, slot} -> Map.put(inner, slot, {mat, id})
-            _ -> inner
-          end
-        end)
-      else
-        acc
+    regions
+    |> Enum.reduce(MapSet.new(), fn r, acc ->
+      case Map.get(reg_ids, r) do
+        nil -> acc
+        set -> MapSet.union(acc, set)
       end
     end)
+    |> MapSet.to_list()
+  end
+
+  @doc "检查某宏格是否被任一在世 Solid Fine 保留占位（O(1) 查表，用于反向写拦截与液体排空）。"
+  def solid_reserved?(state, cell) do
+    Map.has_key?(index(state).solid_by_cell, cell)
+  end
+
+  @doc "O(1) 返回全量 Solid 宏格碰撞槽索引（供 `collision_reader` 零分配按格查询）。"
+  def solid_slots_map(state, _region), do: index(state).solid_by_cell
+
+  @doc "一次性返回单个 region 内全部在世 Solid Fine 的宏格碰撞槽 `%{macro_cell => %{slot => {mat, id}}}`。"
+  def solid_slots_in_region(state, region) do
+    idx = index(state)
+
+    Enum.reduce(Map.get(idx.region_ids, region, MapSet.new()), %{}, fn id, acc ->
+      case Map.get(idx.by_id, id) do
+        %{solid?: true, solid_macros: macros} ->
+          Enum.reduce(macros, acc, fn c, inner ->
+            case Map.fetch(idx.solid_by_cell, c) do
+              {:ok, slots} -> Map.put(inner, c, slots)
+              :error -> inner
+            end
+          end)
+
+        _ ->
+          acc
+      end
+    end)
+  end
+
+  @doc "返回给定宏格上所有在世 Solid Fine 的微格碰撞槽 `%{slot => {mat, id}}`（O(1) 查表）。"
+  def solid_slots_at(state, cell) do
+    Map.get(index(state).solid_by_cell, cell, %{})
   end
 
   @doc "规范姿态与实际非空覆盖（Phase 2 放开跨 chunk 与跨页，仍校验全部坐标合法）。"
@@ -145,7 +301,7 @@ defmodule VoxelRegion.World.Fine do
          {:ok, state} <- admit(state, [row], MapSet.new(), actor),
          {:ok, bill} <- quantities(fine, row.units_per_micro) do
       key = {state.seq + 1, 0}
-      next = %{state | instances: Map.put(state.instances, key, row)}
+      next = put_indexed(state, key, row)
       deltas = Map.new(bill, fn {m, q} -> {m, -q} end)
       solid_cells = if solid?(row), do: ms, else: []
       commit(state, next, [{key, row}], key, cells, source, deltas, solid_cells)
@@ -158,7 +314,7 @@ defmodule VoxelRegion.World.Fine do
   def remove(state, key, row, actor) do
     with true <- row.placed_by == actor.cid || {:error, :forbidden},
          {:ok, bill} <- quantities(row.fine, row.units_per_micro) do
-      next = %{state | instances: Map.delete(state.instances, key)}
+      next = delete_indexed(state, key)
       cells = Wire.cells(row)
       solid_cells = if solid?(row), do: macros(row), else: []
       commit(state, next, [{key, row}], key, cells, actor, bill, solid_cells)
@@ -188,11 +344,7 @@ defmodule VoxelRegion.World.Fine do
          {:ok, new_bill} <- quantities(fine, new_row.units_per_micro),
          {:ok, state} <- admit(state, [new_row], MapSet.new([old_key]), actor) do
       new_key = {state.seq + 1, 0}
-
-      next = %{
-        state
-        | instances: state.instances |> Map.delete(old_key) |> Map.put(new_key, new_row)
-      }
+      next = state |> delete_indexed(old_key) |> put_indexed(new_key, new_row)
 
       deltas =
         Enum.reduce(new_bill, old_bill, fn {m, q}, acc ->
@@ -289,14 +441,13 @@ defmodule VoxelRegion.World.Fine do
     end)
   end
 
-  @doc "先扣旧后加新。按每个实际覆盖的完整三维 chunk 与 region 独立验配额、同类冲突、Solid 宏格排他与胶囊准入。"
+  @doc "先扣旧后加新。基于派生 Fine 索引 O(1) 校验每个触及的完整三维 chunk 与 region 配额、同类冲突、Solid 宏格排他与胶囊准入。"
   def admit(state, incoming, removed, actor \\ nil) do
-    touched_regions = incoming |> Enum.flat_map(&core_regions/1) |> Enum.uniq()
-    existing = for id <- ids(state, touched_regions), not MapSet.member?(removed, id), do: state.instances[id]
-    rows = incoming ++ existing
+    idx = index(state)
+    expanded = Enum.map(incoming, fn r -> {r, Wire.cells(r)} end)
 
-    with :ok <- check_quotas(rows),
-         :ok <- check_fine_overlap(rows),
+    with :ok <- check_quotas_indexed(idx, expanded, removed),
+         :ok <- check_fine_overlap_indexed(idx, expanded, removed),
          {:ok, state} <- check_solid_world_conflicts(state, incoming, removed),
          :ok <- check_solid_bodies(incoming, actor) do
       {:ok, state}
@@ -304,46 +455,70 @@ defmodule VoxelRegion.World.Fine do
   end
 
   # 决策稿 §5.2：每件对每个实际触及的完整三维 chunk / region 独立计量，不按 home 摊薄。
-  defp check_quotas(rows) do
-    if unit_cost_ok?(rows, @chunk, 256, 4096, 65536) and
-         unit_cost_ok?(rows, @region, 1024, 32768, 262144) do
+  # 被移除件只会减少占用，只需对 incoming 触及的 chunk / region 计算净差。
+  defp check_quotas_indexed(idx, expanded, removed) do
+    removed_entries =
+      for id <- removed, {:ok, entry} <- [Map.fetch(idx.by_id, id)], do: entry
+
+    if unit_quota_ok?(idx.chunk_usage, :chunk_counts, expanded, removed_entries, @chunk, 256, 4096, 65536) and
+         unit_quota_ok?(idx.region_usage, :region_counts, expanded, removed_entries, @region, 1024, 32768, 262144) do
       :ok
     else
       {:error, :density_exceeded}
     end
   end
 
-  defp unit_cost_ok?(rows, size, max_count, max_slots, max_quads) do
-    by_unit =
-      Enum.reduce(rows, %{}, fn row, acc ->
-        cells = Wire.cells(row)
+  defp unit_quota_ok?(base_usage, count_field, expanded, removed_entries, size, max_count, max_slots, max_quads) do
+    incoming_deltas =
+      Enum.reduce(expanded, %{}, fn {row, cells}, acc ->
         quads = elem(row.fine.quads, 0)
 
         cells
-        |> Enum.group_by(fn {p, _} -> Wire.bucket(p, size) end)
-        |> Enum.reduce(acc, fn {bucket, bucket_cells}, inner ->
-          Map.update(
-            inner,
-            bucket,
-            {1, length(bucket_cells), quads},
-            fn {c, s, q} -> {c + 1, s + length(bucket_cells), q + quads} end
-          )
+        |> Enum.frequencies_by(fn {p, _} -> Wire.bucket(p, size) end)
+        |> Enum.reduce(acc, fn {unit, slots}, inner ->
+          Map.update(inner, unit, {1, slots, quads}, fn {c, s, q} -> {c + 1, s + slots, q + quads} end)
         end)
       end)
 
-    Enum.all?(by_unit, fn {_, {c, s, q}} -> c <= max_count and s <= max_slots and q <= max_quads end)
+    Enum.all?(incoming_deltas, fn {unit, {dc, ds, dq}} ->
+      {bc, bs, bq} = Map.get(base_usage, unit, {0, 0, 0})
+
+      {rc, rs, rq} =
+        Enum.reduce(removed_entries, {0, 0, 0}, fn entry, {ac, as, aq} ->
+          case Map.get(Map.fetch!(entry, count_field), unit) do
+            nil -> {ac, as, aq}
+            slots -> {ac + 1, as + slots, aq + entry.quads}
+          end
+        end)
+
+      bc - rc + dc <= max_count and bs - rs + ds <= max_slots and bq - rq + dq <= max_quads
+    end)
   end
 
   # 决策稿 §3.2：Decor 与 Solid 允许同域；两 Decor 微格相交拒；两 Solid 宏格相交拒。
-  defp check_fine_overlap(rows) do
-    decor_points = for r <- rows, not solid?(r), {p, _} <- Wire.cells(r), do: p
-    solid_macros = for r <- rows, solid?(r), m <- macros(r), do: m
+  defp check_fine_overlap_indexed(idx, expanded, removed) do
+    decor_points = for {r, cells} <- expanded, not solid?(r), {p, _} <- cells, do: p
+    solid_macros = for {r, cells} <- expanded, solid?(r), m <- Prefabs.footprint_macros(cells), do: m
 
-    cond do
-      length(decor_points) != MapSet.size(MapSet.new(decor_points)) -> {:error, :occupied}
-      length(solid_macros) != MapSet.size(MapSet.new(solid_macros)) -> {:error, :occupied}
-      true -> :ok
-    end
+    decor_conflict? =
+      length(decor_points) != MapSet.size(MapSet.new(decor_points)) or
+        Enum.any?(decor_points, fn p ->
+          case Map.get(idx.decor_micros, p) do
+            nil -> false
+            owner -> not MapSet.member?(removed, owner)
+          end
+        end)
+
+    solid_conflict? =
+      length(solid_macros) != MapSet.size(MapSet.new(solid_macros)) or
+        Enum.any?(solid_macros, fn m ->
+          case Map.get(idx.solid_owners, m) do
+            nil -> false
+            owner -> not MapSet.member?(removed, owner)
+          end
+        end)
+
+    if decor_conflict? or solid_conflict?, do: {:error, :occupied}, else: :ok
   end
 
   # 决策稿 §3.2：新 Solid 触及的任一宏格均不得含普通实体、普通微格、有限液体或附件（含附件邻接格）。

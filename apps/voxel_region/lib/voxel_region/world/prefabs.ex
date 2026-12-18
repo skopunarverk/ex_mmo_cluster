@@ -876,16 +876,16 @@ defmodule VoxelRegion.World.Prefabs do
 
       macro_dirty = Enum.map(macro_changes, &{0, &1})
 
-      # 宏格所在区域全都随本笔重编 L0 后像（l0_keys ⊇ 这些格的区域），后像直接在提交前缓存上改格，不先刷一遍地形缓存。
-      terrain_payloads = Map.merge(Payloads.export_cached(before), Payloads.export_cached(state))
-      {state, structure_keys, structure_cells} = Payloads.refresh_structure(state, cells)
-      state = VoxelRegion.World.Canopy.refresh(before, state, cells, canopy_keys)
-      structure_done = System.monotonic_time(:microsecond)
-
       l0_keys =
         Enum.uniq(
           Payloads.region_keys(Enum.map(cells, &{0, &1})) ++ attachment_keys ++ canopy_keys ++ fine_keys
         )
+
+      # 宏格所在区域全都随本笔重编 L0 后像（l0_keys ⊇ 这些格的区域），后像直接在提交前缓存上改格，只按受影响 l0_keys 导出。
+      terrain_payloads = Map.merge(Payloads.export_cached(before, l0_keys), Payloads.export_cached(state, l0_keys))
+      {state, structure_keys, structure_cells} = Payloads.refresh_structure(state, cells)
+      state = VoxelRegion.World.Canopy.refresh(before, state, cells, canopy_keys)
+      structure_done = System.monotonic_time(:microsecond)
 
       keys = l0_keys ++ structure_keys
 

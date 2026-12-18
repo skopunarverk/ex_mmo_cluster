@@ -219,5 +219,38 @@ defmodule VoxelRegion.FinePrefabWorldTest do
     c = restart(c)
     assert {:ok, cells} = World.instance_cells(c.w, {n4, 0})
     assert {-1, 1, 1} in cells and {0, 1, 1} in cells
+
+    # 7) 派生索引反例：日志追加失败不得污染派生索引（同位立即重试仍可放置），替换/拆除精确释放旧占位
+    File.write!(Path.join(c.opts[:root], "overlay.log.reject"), "")
+
+    assert {:error, :fine_commit_failed} =
+             World.prefab_intent(c.w, c.actor, :voxel_prefab_place_v1, %{
+               definition_id: @solid_id,
+               orientation: 0,
+               anchor: {16, 8, 16},
+               client_intent_seq: 9
+             })
+
+    File.rm!(Path.join(c.opts[:root], "overlay.log.reject"))
+    # 若失败时派生索引未回滚，此处会误报 :occupied
+    assert {:ok, n5} =
+             World.prefab_intent(c.w, c.actor, :voxel_prefab_place_v1, %{
+               definition_id: @solid_id,
+               orientation: 0,
+               anchor: {16, 8, 16},
+               client_intent_seq: 10
+             })
+
+    # 替换成 SolidAlt（不占高处 {2,1,2} 以外的旧宏格后，相邻可立即正常编辑），再拆完恢复可编辑
+    assert {:ok, n6} =
+             World.prefab_intent(c.w, c.actor, :voxel_prefab_replace_v1, %{
+               definition_id: @solid_alt_id,
+               instance_id: {n5, 0},
+               client_intent_seq: 11
+             })
+
+    assert {:ok, _} = remove(c, 12, {n6, 0})
+    # 末件拆除后派生 solid_by_cell 必须彻底清空，普通编辑立即恢复允许
+    assert {:ok, _} = World.apply_edits(c.w, [{{2, 1, 2}, 11}])
   end
 end

@@ -235,8 +235,8 @@ defmodule VoxelRegion.World.Payloads do
     owners_start = System.monotonic_time(:microsecond)
     macro_owners = for {cell, _} = entry <- macro_owners_in_regions(state, for(dx <- -1..1, dy <- -1..1, dz <- -1..1, do: {rx + dx, ry + dy, rz + dz})),
       Payload.in_span?(Payload.local(region, cell)), into: %{}, do: entry
-    # 跨度内微格的持有者：部件索引里与跨度相交的身份（与逐槽扫描这些格得到的集合相同）。
-    owners = for {owner, cells} <- state.refined_owners, not MapSet.disjoint?(cells, span), do: owner
+    # 跨度内微格的持有者：部件索引里与跨度相交的身份（与逐槽扫描这些格得到的集合相同）；空 span 时跳过整表扫描。
+    owners = if MapSet.size(span) == 0, do: [], else: for({owner, cells} <- state.refined_owners, not MapSet.disjoint?(cells, span), do: owner)
     ids = MmoContracts.Voxel.Refined.ancestors(state.instances, Enum.uniq(owners ++ Map.values(macro_owners)))
     ids = VoxelRegion.World.Fine.ids(state,[region]) ++ ids
     owners_end = System.monotonic_time(:microsecond)
@@ -284,7 +284,13 @@ defmodule VoxelRegion.World.Payloads do
   例如按需装页时整树尚未闭合、或别处未改动的——不因本笔与它们无关的提交被当成死实例删掉；存活判据与 `live_instance_ids/1` 相同。
   """
   def dead_instances(state) do
-    touched = for id <- Map.get(state, :owners_touched, MapSet.new()), not match?({:aid, _}, id), Map.has_key?(state.instances, id), do: id
+    # Fine 实例独立在世、显式移除，只要仍在 `state.instances` 中必然存活，避免为纯 Fine 提交扫描全量实例表。
+    touched =
+      for id <- Map.get(state, :owners_touched, MapSet.new()),
+          not match?({:aid, _}, id),
+          {:ok, row} <- [Map.fetch(state.instances, id)],
+          not Map.has_key?(row, :fine),
+          do: id
 
     if touched == [] do
       []
@@ -558,6 +564,7 @@ defmodule VoxelRegion.World.Payloads do
   defp collision_reader(state, region) do
     with {:ok, payload, state} <- decoded(state, 0, region) do
       capacity = liquid_capacity(state)
+      fine_solid_map = VoxelRegion.World.Fine.solid_slots_map(state, region)
 
       {:ok,
        fn cell ->
@@ -569,11 +576,11 @@ defmodule VoxelRegion.World.Payloads do
 
          quantity = Map.get(state.liquid_units, cell)
          slots =
-           case VoxelRegion.World.Fine.solid_slots_at(state, cell) do
-             fine_slots when map_size(fine_slots) > 0 ->
+           case Map.get(fine_solid_map, cell) do
+             fine_slots when is_map(fine_slots) ->
                fine_slots
 
-             _ ->
+             nil ->
                CollisionSource.phase_slots(
                  material,
                  Map.get(state.refined, cell, RefinedSlots.empty()),
