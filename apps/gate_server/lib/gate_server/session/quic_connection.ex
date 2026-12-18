@@ -405,8 +405,12 @@ defmodule GateServer.Session.QuicConnection do
   # 使用连接自己的角色与身份异步重查，不接受其他连接构造的视图。
   def handle_info({:mmo_org_changed, id}, %{identity: id, closing: false} = state)
       when id != nil do
-    query = %Session.OrgQuery{identity: id, request_id: 0}
-    {:noreply, enqueue_edit(state, {:org_query, query})}
+    if isolated_account?(state.route) or not sovereignty_enabled?(state.route) do
+      {:noreply, state}
+    else
+      query = %Session.OrgQuery{identity: id, request_id: 0}
+      {:noreply, enqueue_edit(state, {:org_query, query})}
+    end
   end
 
   def handle_info({:mmo_org_changed, _}, state), do: {:noreply, state}
@@ -834,22 +838,26 @@ defmodule GateServer.Session.QuicConnection do
       {:ok, {kind, request} = message}
       when kind in [:voxel_prefab_place_v1, :voxel_prefab_remove_v1, :voxel_prefab_replace_v1] and
              state.voxim_overlay ->
+        bounds = route_bounds(state)
+
         if edit_scene?(state, request.logical_scene_id) and
-             VoxelRegion.EditBounds.prefab_within?(
-               state.route.world_ref,
-               kind,
-               request,
-               state.bounds
-             ),
+             (bounds == nil or
+                VoxelRegion.EditBounds.prefab_within?(
+                  state.route.world_ref,
+                  kind,
+                  request,
+                  bounds
+                )),
            do: enqueue_edit(state, message),
            else: close(state, :unsupported_range, "prefab_bounds kind=#{kind}")
 
       {:ok, {kind, request} = message}
       when kind in [:voxel_edit_intent, :voxel_batch_edit_intent] and state.voxim_overlay ->
         coords = GateServer.Session.Dispatch.voxim_edit_coords(message)
+        bounds = route_bounds(state)
 
         if edit_scene?(state, request.logical_scene_id) and
-             Enum.all?(coords, &VoxelRegion.EditBounds.within?(&1, state.bounds)) do
+             (bounds == nil or Enum.all?(coords, &VoxelRegion.EditBounds.within?(&1, bounds))) do
           enqueue_edit(state, message)
         else
           close(state, :unsupported_range, "edit_bounds kind=#{kind}")
@@ -868,6 +876,24 @@ defmodule GateServer.Session.QuicConnection do
     scene_id == state.identity.scene_id or scene_id == state.previous_scene_id or
       (state.pending_transfer != nil and scene_id == state.pending_transfer.identity.scene_id)
   end
+
+  # 动态世界路由携带自身 edit_bounds 时优先使用；带 world_profile 但未声明 edit_bounds 的动态世界不静默回退到主世界边界。
+  defp route_bounds(%{route: %{edit_bounds: bounds}}) when bounds != nil, do: bounds
+  defp route_bounds(%{route: %{world_profile: %MmoContracts.WorldProfile{}}}), do: nil
+  defp route_bounds(%{bounds: bounds}), do: bounds
+
+  defp route_world_profile(%{route: %{world_profile: %MmoContracts.WorldProfile{} = wp}}), do: wp
+  defp route_world_profile(_), do: nil
+
+  defp isolated_account?(%{world_profile: %MmoContracts.WorldProfile{} = wp}),
+    do: MmoContracts.WorldProfile.isolated_account?(wp)
+
+  defp isolated_account?(_), do: false
+
+  defp sovereignty_enabled?(%{world_profile: %MmoContracts.WorldProfile{} = wp}),
+    do: MmoContracts.WorldProfile.module_enabled?(wp, :sovereignty)
+
+  defp sovereignty_enabled?(_), do: true
 
   # Leave 不携带 kind。可见世代随观察者移交，保留到对应的 Leave 到达。
   defp observe_service_event(%{closing: true} = state, _), do: state
@@ -912,11 +938,22 @@ defmodule GateServer.Session.QuicConnection do
   end
 
   defp refresh_directory(state, request_id \\ 0) do
-    enqueue_edit(
-      state,
-      {:service_directory_query,
-       %Session.ServiceDirectoryQuery{identity: state.identity, request_id: request_id}}
-    )
+    # 隔离且关闭经济的沙盒世界不含主世界设施服务目录，跳过入场/订阅时的无请求主动推送（显式查询仍由 Dispatch 返回空表）。
+    case route_world_profile(state) do
+      %MmoContracts.WorldProfile{
+        isolation: %{account_isolation: :isolated},
+        modules: %{economy: false}
+      }
+      when request_id == 0 ->
+        state
+
+      _ ->
+        enqueue_edit(
+          state,
+          {:service_directory_query,
+           %Session.ServiceDirectoryQuery{identity: state.identity, request_id: request_id}}
+        )
+    end
   end
 
   defp enqueue_edit(%{edit_worker: nil} = state, message) do
@@ -938,6 +975,7 @@ defmodule GateServer.Session.QuicConnection do
       status: :in_scene,
       voxim_overlay: true,
       world_ref: state.route.world_ref,
+      world_profile: route_world_profile(state),
       player: state.player,
       scene: state.scene,
       scene_ref: state.route.scene_ref,
@@ -991,6 +1029,7 @@ defmodule GateServer.Session.QuicConnection do
       status: :in_scene,
       world_mod: state.world_mod,
       world_ref: target.route.world_ref,
+      world_profile: route_world_profile(target),
       player: target.player,
       cid: target.cid,
       identity: target.identity,
@@ -1030,6 +1069,20 @@ defmodule GateServer.Session.QuicConnection do
     with {:ok, character, auth_monitor} <- state.auth.join(join, state.hello) do
       case state.router.route(join.scene_id) do
         {:ok, route} ->
+          # 隔离世界入场剥离主世界公会/国家档案，防止 PG 组织权限与头衔渗入沙盒实体，同时保留角色显示名。
+          character =
+            if isolated_account?(route) and is_map(character) and Map.has_key?(character, :profile) do
+              display_name =
+                case character.profile do
+                  %{name: n} when is_binary(n) -> n
+                  _ -> Map.get(character, :name, "")
+                end
+
+              %{character | profile: %{MmoContracts.Relation.blank() | name: display_name}}
+            else
+              character
+            end
+
           {identity, result} =
             WorldServer.Session.claim(
               state.listener,
@@ -1051,7 +1104,7 @@ defmodule GateServer.Session.QuicConnection do
               GateServer.Telemetry.session_start(join.cid)
               state = %{state | player: player, joined_ms: System.monotonic_time(:millisecond)}
 
-              if state.spell_book_mod != nil,
+              if state.spell_book_mod != nil and not isolated_account?(route),
                 do: enqueue_edit(state, {:spell_book_sync, %{request_id: 0}}),
                 else: state
 

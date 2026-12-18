@@ -33,8 +33,9 @@ defmodule VoxelRegion.World do
   alias VoxelRegion.{CollisionSource, FileStore, Prefab}
   alias VoxelRegion.{Access, Phase, Protection}
   alias VoxelRegion.World.Mechanisms
+  alias MmoContracts.WorldProfile
   alias MmoContracts.Voxel.{Codec, Payload}
-  alias VoxelRegion.World.{Admission, Cache, Clock, DecodedCache, Residency, Thermal}
+  alias VoxelRegion.World.{Admission, Cache, Clock, DecodedCache, ProfileGate, Residency, Thermal}
 
   alias VoxelRegion.World.{
     AttachmentOps,
@@ -73,7 +74,16 @@ defmodule VoxelRegion.World do
   def content_version(server \\ @name),
     do: VoxelRegion.World.PageLoad.call(server, :content_version)
 
-  def seq(server \\ @name), do: VoxelRegion.World.PageLoad.call(server, :seq)
+  @file_snapshot_entries ["overlay.log", "overlay.log.checkpoint", "pages.etf", "prefabs"]
+
+  def seq(server \\ @name, timeout \\ 5_000),
+    do: VoxelRegion.World.PageLoad.call(server, :seq, timeout)
+
+  @doc "只读查询当前 World 绑定的 `MmoContracts.WorldProfile`（未显式配置时返回 nil）。"
+  def world_profile(server \\ @name), do: VoxelRegion.World.PageLoad.call(server, :world_profile)
+
+  @doc "只读查询当前 World 的基底来源 `{source_module, source_state}`。"
+  def source(server \\ @name), do: VoxelRegion.World.PageLoad.call(server, :source)
   @doc "读取最近 512 个已提交操作；nil 建立当前起点，过旧游标返回显式缺口。"
   def interactions_since(server, cursor),
     do: VoxelRegion.World.PageLoad.call(server, {:interactions_since, {:strict, cursor}})
@@ -139,7 +149,8 @@ defmodule VoxelRegion.World do
   end
 
   @doc "载荷缓存与生成统计，以及区域基底、稀疏增量、refined 宏格和 instance 数量；entries 指缓存条目数。"
-  def stats(server \\ @name), do: VoxelRegion.World.PageLoad.call(server, :stats)
+  def stats(server \\ @name, timeout \\ 5_000),
+    do: VoxelRegion.World.PageLoad.call(server, :stats, timeout)
 
   @doc "`POST /voxel/regions` 的整个请求 → 应答 iodata。"
   def serve(server \\ @name, request) when is_binary(request) do
@@ -1271,6 +1282,40 @@ defmodule VoxelRegion.World do
   def compact(server \\ @name), do: VoxelRegion.World.PageLoad.call(server, :compact, 300_000)
 
   @doc """
+  在 World 单线程消息回合内导出文件日志一致性快照（仅支持 `OverlayLog.File` 后端）。
+
+  调用方应先完成 `compact/1`；本调用等待写回进程完成 `collect/4` 屏障后，在无并发追加写的状态下复制
+  `overlay.log`、`overlay.log.checkpoint`、`pages.etf` 与 `prefabs/` 到 `target_dir`，返回 `{:ok, %{seq, files}}`。
+  非文件日志后端显式返回 `{:error, :unsupported_log_backend}`。
+  """
+  @spec export_file_snapshot(GenServer.server(), Path.t()) ::
+          {:ok, %{seq: non_neg_integer(), files: [String.t()]}} | {:error, term()}
+  def export_file_snapshot(server \\ @name, target_dir) when is_binary(target_dir) do
+    VoxelRegion.World.PageLoad.call(server, {:export_file_snapshot, target_dir}, 300_000)
+  end
+
+  @doc """
+  离线/停机态将 `world_dir` 下的文件日志可变状态清空并按需从 `snapshot_dir` 恢复。
+
+  调用方须先停止对应的 `VoxelRegion.World` 进程；`snapshot_dir` 为 `nil` 或不存在时仅清空可变文件，
+  使世界重启后回退到干净基线模板。所有持久化文件名清单仅由 `VoxelRegion.World` 内部唯一维护。
+  """
+  @spec restore_file_snapshot(Path.t(), Path.t() | nil) ::
+          {:ok, boolean()} | {:error, term()}
+  def restore_file_snapshot(world_dir, snapshot_dir \\ nil) when is_binary(world_dir) do
+    with :ok <- clear_file_snapshot_entries(world_dir) do
+      if is_binary(snapshot_dir) and File.dir?(snapshot_dir) do
+        case copy_snapshot_entries(snapshot_dir, world_dir) do
+          {:ok, _} -> {:ok, true}
+          {:error, reason} -> {:error, {:snapshot_restore_failed, reason}}
+        end
+      else
+        {:ok, false}
+      end
+    end
+  end
+
+  @doc """
   全局系统维护：停服后一次性重建粗层，独占数据库与新 baseline 目录。
 
   仅供 release eval／离线工具调用；不启动 World、网络或模拟，不增加事务序号。
@@ -1308,12 +1353,17 @@ defmodule VoxelRegion.World do
 
   # 在线启动与离线维护共用同一个完整日志恢复入口；恢复本身不迁移真值、不唤醒模拟。
   defp restore(opts) do
-    source = Keyword.get(opts, :source, FileStore)
+    case resolve_world_profile(Keyword.get(opts, :world_profile), Keyword.get(opts, :world_id)) do
+      {:error, reason} ->
+        {:stop, {:invalid_world_profile, reason}}
 
-    case source.open(opts) do
-      {:ok, source_state} ->
-        cv = source.content_version(source_state)
-        world_dir = source.world_dir(source_state)
+      {:ok, world_profile} ->
+        source = Keyword.get(opts, :source, FileStore)
+
+        case source.open(opts) do
+          {:ok, source_state} ->
+            cv = source.content_version(source_state)
+            world_dir = source.world_dir(source_state)
 
         author_catalog =
           Keyword.get(
@@ -1362,9 +1412,36 @@ defmodule VoxelRegion.World do
           # 发给客户端的施放／拟态时刻与 Scene 移动时间回复同一条线（MmoContracts.ServerTime）；测试可注入单调时钟。
           server_clock: Keyword.get(opts, :server_clock, {MmoContracts.ServerTime, nil}),
           circuit_component_limit: VoxelRegion.World.CircuitAdmission.configure(opts),
-          world_id: Keyword.get(opts, :world_id, "qinglan"),
-          voxel_edit_guard_fn: Keyword.get(opts, :voxel_edit_guard_fn, Application.get_env(:voxel_region, :voxel_edit_guard_fn)),
-          on_voxels_committed_fn: Keyword.get(opts, :on_voxels_committed_fn, Application.get_env(:voxel_region, :on_voxels_committed_fn)),
+          world_profile: world_profile,
+          world_id:
+            if(world_profile != nil,
+              do: world_profile.world_id,
+              else: Keyword.get(opts, :world_id, "qinglan")
+            ),
+          voxel_edit_guard_fn:
+            if(
+              world_profile != nil and
+                not WorldProfile.module_enabled?(world_profile, :sovereignty),
+              do: nil,
+              else:
+                Keyword.get(
+                  opts,
+                  :voxel_edit_guard_fn,
+                  Application.get_env(:voxel_region, :voxel_edit_guard_fn)
+                )
+            ),
+          on_voxels_committed_fn:
+            if(
+              world_profile != nil and
+                not WorldProfile.module_enabled?(world_profile, :sovereignty),
+              do: nil,
+              else:
+                Keyword.get(
+                  opts,
+                  :on_voxels_committed_fn,
+                  Application.get_env(:voxel_region, :on_voxels_committed_fn)
+                )
+            ),
           source: source,
           source_state: source_state,
           cv: cv,
@@ -1399,7 +1476,15 @@ defmodule VoxelRegion.World do
           liquid_due: nil,
           # Test-only first-slice domain; the demo supplies its closed experimental bounds.
           liquid_bounds:
-            Keyword.get(opts, :liquid_bounds, Application.get_env(:voxel_region, :liquid_bounds)),
+            if(world_profile != nil and not WorldProfile.module_enabled?(world_profile, :liquid),
+              do: nil,
+              else:
+                Keyword.get(
+                  opts,
+                  :liquid_bounds,
+                  Application.get_env(:voxel_region, :liquid_bounds)
+                )
+            ),
           damage: %{},
           epochs: %{},
           tool_sessions: %{},
@@ -1416,11 +1501,20 @@ defmodule VoxelRegion.World do
           # 飞行中结构的墙钟飞行驱动（魔法 v2 切片 5，`World.Projectiles`）：人物采样后端（生产为
           # `WorldServer.Movement.Projectile`；nil 时只求地形、不采样人物）、50 ms 投射物拍的定时器与在途采样任务。
           projectile_backend:
-            Keyword.get(
-              opts,
-              :projectile_backend,
-              Application.get_env(:voxel_region, :projectile_backend)
-            ),
+            cond do
+              world_profile != nil and not WorldProfile.module_enabled?(world_profile, :magic) ->
+                nil
+
+              world_profile != nil and world_profile.kind != :mmo ->
+                Keyword.get(opts, :projectile_backend)
+
+              true ->
+                Keyword.get(
+                  opts,
+                  :projectile_backend,
+                  Application.get_env(:voxel_region, :projectile_backend)
+                )
+            end,
           projectile_timer: nil,
           projectile_task: nil,
           material_balances: %{},
@@ -1486,7 +1580,13 @@ defmodule VoxelRegion.World do
           # 受保护区域（全局系统）：唯一真值，随日志/检查点持久化；物理边界与意图许可都只读它。
           protection: Protection.new(),
           # 可选世界级认领准入策略（F4 浮空岛主城禁认领半径 / 限公会成员认领；主世界默认 nil 不限制）。
-          claim_policy: Keyword.get(opts, :claim_policy),
+          claim_policy:
+            if(
+              world_profile != nil and
+                not WorldProfile.module_enabled?(world_profile, :sovereignty),
+              do: nil,
+              else: Keyword.get(opts, :claim_policy)
+            ),
           # 传送信标（全局系统）：信标记录与角色调谐，随日志/检查点持久化（World.Beacons）。
           beacons: %{},
           beacon_attunements: %{},
@@ -1562,11 +1662,46 @@ defmodule VoxelRegion.World do
           log: {log, log.open(world_dir, cv)}
         }
 
-        {:ok, restore_pages(state)}
+        {:ok, state |> restore_pages() |> enforce_profile_modules()}
 
       {:error, :no_world} ->
-        {:stop, {:no_world, Keyword.fetch!(opts, :root)}}
+        {:stop, {:no_world, Keyword.get(opts, :root)}}
+
+      {:error, reason} ->
+        {:stop, {:source_open_failed, reason}}
+        end
     end
+  end
+
+  defp resolve_world_profile(nil, _world_id), do: {:ok, nil}
+
+  defp resolve_world_profile(%WorldProfile{} = profile, opt_world_id) do
+    with {:ok, valid} <- WorldProfile.validate(profile) do
+      if opt_world_id != nil and opt_world_id != valid.world_id,
+        do: {:error, :world_id_mismatch},
+        else: {:ok, valid}
+    end
+  end
+
+  defp resolve_world_profile(_, _), do: {:error, :invalid_profile}
+
+  # 重放快照或切片日志后再次强制收敛已关闭模块状态，防止旧日志复活被禁用的热、机构或保护区。
+  defp enforce_profile_modules(%{world_profile: nil} = state), do: state
+
+  defp enforce_profile_modules(%{world_profile: %WorldProfile{} = profile} = state) do
+    state =
+      if WorldProfile.module_enabled?(profile, :thermal),
+        do: state,
+        else: %{state | thermal: nil, thermal_work: ThermalWork.new()}
+
+    state =
+      if WorldProfile.module_enabled?(profile, :sovereignty),
+        do: state,
+        else: %{state | protection: Protection.new()}
+
+    if WorldProfile.module_enabled?(profile, :mechanisms),
+      do: state,
+      else: %{state | mechanisms: %{}, mechanism_due: nil}
   end
 
   @impl true
@@ -1578,7 +1713,13 @@ defmodule VoxelRegion.World do
         true = state.magic == nil or state.thermal != nil
 
         # 持久化的结构记录一次校验换回运行值（魔法 v2 切片 4c，Q4-7）；须先于本回合任何写日志的事务。
-        state = state |> VoxelRegion.World.Structures.restore() |> Mechanisms.restore()
+        state = VoxelRegion.World.Structures.restore(state)
+
+        state =
+          if state.world_profile != nil and
+               not WorldProfile.module_enabled?(state.world_profile, :mechanisms),
+            do: state,
+            else: Mechanisms.restore(state)
 
         state =
           if state.seq == 0,
@@ -1734,6 +1875,7 @@ defmodule VoxelRegion.World do
     :tool_definition,
     :content_version,
     :seq,
+    :world_profile,
     :body_coherence,
     :caster_presence,
     :food_receipt_ack,
@@ -1762,31 +1904,29 @@ defmodule VoxelRegion.World do
     :prefab_known
   ]
 
-  # 统一授权的执行点：每个请求先经 `VoxelRegion.Access.admit/1`（未登记的消息、无权的主体在这里拒绝），再进入接纳与装页。
+  # 统一授权的执行点：每个请求先经 `VoxelRegion.Access.admit/1` 与 `World.ProfileGate.admit/2`，再进入接纳与装页。
   @impl true
   def handle_call({:page_request, request, message}, from, state) do
-    case Access.admit(message) do
-      :ok ->
-        gate_input(
-          Admission.input({:call, message, from}, Clock.monotonic(state), request),
-          state,
-          0
-        )
-        |> continue_callback()
-
-      error ->
-        {:reply, error, state}
+    with :ok <- Access.admit(message),
+         :ok <- ProfileGate.admit(state.world_profile, message) do
+      gate_input(
+        Admission.input({:call, message, from}, Clock.monotonic(state), request),
+        state,
+        0
+      )
+      |> continue_callback()
+    else
+      error -> {:reply, error, state}
     end
   end
 
   def handle_call(message, from, state) do
-    case Access.admit(message) do
-      :ok ->
-        gate_input(Admission.input({:call, message, from}, Clock.monotonic(state)), state, 0)
-        |> continue_callback()
-
-      error ->
-        {:reply, error, state}
+    with :ok <- Access.admit(message),
+         :ok <- ProfileGate.admit(state.world_profile, message) do
+      gate_input(Admission.input({:call, message, from}, Clock.monotonic(state)), state, 0)
+      |> continue_callback()
+    else
+      error -> {:reply, error, state}
     end
   end
 
@@ -1925,6 +2065,7 @@ defmodule VoxelRegion.World do
 
   defp call(:content_version, _from, state), do: {:reply, state.cv, state}
   defp call(:seq, _from, state), do: {:reply, state.seq, state}
+  defp call(:world_profile, _from, state), do: {:reply, state.world_profile, state}
   defp call(:residency_status, _from, state), do: {:reply, Residency.observe(state), state}
 
   defp call(:maintain_residency, _from, state) do
@@ -3306,6 +3447,23 @@ defmodule VoxelRegion.World do
     end
   end
 
+  defp call({:export_file_snapshot, target_dir}, _from, state) do
+    case state.log do
+      {OverlayLog.File, log_path} ->
+        writer = get_in(state, [:page_store, :writer])
+
+        if is_pid(writer) and Process.alive?(writer) do
+          :ok = VoxelRegion.World.PageWriter.sync(writer)
+        end
+
+        world_dir = Path.dirname(log_path)
+        {:reply, copy_file_snapshot(world_dir, target_dir, state.seq), state}
+
+      _ ->
+        {:reply, {:error, :unsupported_log_backend}, state}
+    end
+  end
+
   defp tool_actor(actor, %{granularity: 6}) do
     # 即时段的源/目标几何共同冻结在Scene采样时；装页后只复核源身份，不混入另一时刻的位置。
     with {:ok, current} <- Tools.current_actor(actor) do
@@ -3489,8 +3647,15 @@ defmodule VoxelRegion.World do
 
   @impl true
   def handle_info({:player_spell_request, request, from, message}, state) do
-    input = Admission.async_input(message, from, Clock.monotonic(state), request)
-    gate_input(input, state, 0) |> continue_callback()
+    case ProfileGate.admit(state.world_profile, message) do
+      :ok ->
+        input = Admission.async_input(message, from, Clock.monotonic(state), request)
+        gate_input(input, state, 0) |> continue_callback()
+
+      error ->
+        GenServer.reply(from, error)
+        {:noreply, state}
+    end
   end
 
   def handle_info({:DOWN, ref, :process, _pid, reason} = message, state) do
@@ -4955,6 +5120,56 @@ defmodule VoxelRegion.World do
 
   defp resident_count(%{resident: :all}), do: :all
   defp resident_count(%{resident: resident}), do: MapSet.size(resident)
+
+  defp copy_file_snapshot(world_dir, target_dir, seq) do
+    with :ok <- File.mkdir_p(target_dir),
+         {:ok, copied} <- copy_snapshot_entries(world_dir, target_dir) do
+      {:ok, %{seq: seq, files: copied}}
+    end
+  end
+
+  defp clear_file_snapshot_entries(world_dir) do
+    Enum.reduce_while(@file_snapshot_entries, :ok, fn rel, :ok ->
+      path = Path.join(world_dir, rel)
+
+      if File.exists?(path) do
+        case File.rm_rf(path) do
+          {:ok, _} -> {:cont, :ok}
+          {:error, reason, _} -> {:halt, {:error, {:clear_world_file_failed, rel, reason}}}
+        end
+      else
+        {:cont, :ok}
+      end
+    end)
+  end
+
+  defp copy_snapshot_entries(world_dir, target_dir) do
+    Enum.reduce_while(@file_snapshot_entries, {:ok, []}, fn rel, {:ok, acc} ->
+      src = Path.join(world_dir, rel)
+      dst = Path.join(target_dir, rel)
+
+      cond do
+        File.dir?(src) ->
+          case File.cp_r(src, dst) do
+            {:ok, _} -> {:cont, {:ok, [rel | acc]}}
+            {:error, reason, _file} -> {:halt, {:error, {:snapshot_copy_failed, rel, reason}}}
+          end
+
+        File.regular?(src) ->
+          case File.cp(src, dst) do
+            :ok -> {:cont, {:ok, [rel | acc]}}
+            {:error, reason} -> {:halt, {:error, {:snapshot_copy_failed, rel, reason}}}
+          end
+
+        true ->
+          {:cont, {:ok, acc}}
+      end
+    end)
+    |> case do
+      {:ok, copied} -> {:ok, Enum.reverse(copied)}
+      error -> error
+    end
+  end
 
   @impl true
   def terminate(_reason, state) do

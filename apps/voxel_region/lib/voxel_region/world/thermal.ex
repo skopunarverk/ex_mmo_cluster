@@ -158,12 +158,18 @@ defmodule VoxelRegion.World.Thermal do
     visited = if state.thermal_run, do: state.thermal_run.visited, else: MapSet.new()
     electric_candidates = if work.electric, do: Enum.into(visited, work.electric), else: Map.keys(state.damage)
 
-    # 电路驻留仅保有真实电动势种子或待清理电观察行，静息空蓄能石不永久钉页。
+    # 电路驻留仅保有真实电动势种子或待清理电观察行，静息空蓄能石不永久钉页；电路模块关闭时零驻留零构图。
+    circuit_disabled? = VoxelRegion.World.ProfileGate.module_disabled?(state, :circuit)
+
     electric_active =
-      for key <- electric_candidates,
-          {:ok, row} <- [Map.fetch(state.damage, key)],
-          VoxelRegion.Circuit.active_row?(row, state.properties),
-          do: key
+      if circuit_disabled? do
+        []
+      else
+        for key <- electric_candidates,
+            {:ok, row} <- [Map.fetch(state.damage, key)],
+            VoxelRegion.Circuit.active_row?(row, state.properties),
+            do: key
+      end
 
     # nil 是 owner 尚未派生的待判集合，下一次真实结算仍要读取当前全部属性行。
     pending = ThermalWork.transform_keys(visited, work.pending, work.due, state.damage)
@@ -178,10 +184,14 @@ defmodule VoxelRegion.World.Thermal do
       Enum.flat_map(burning, &elem(&1, 1)), Enum.flat_map(rows ++ contacts, &ThermalWork.cells/1)])
     keys = cells |> Enum.map(&{0, region_of(&1)}) |> Enum.uniq() |> with_sight_halo(state) |> Pages.with_ancestors()
     ids = Enum.flat_map(rows ++ contacts, &residency_id(state, &1)) |> Enum.uniq()
-    graph = Map.get(work, :circuit)
-    circuit = VoxelRegion.Circuit.seeds(state.damage, state.properties, electric_candidates) |> Enum.reject(&loose_cell?(state, &1))
-    graph = if match?(%{status: :complete}, graph) and circuit == [],
-      do: nil, else: graph
+    graph =
+      if circuit_disabled? do
+        nil
+      else
+        graph = Map.get(work, :circuit)
+        circuit = VoxelRegion.Circuit.seeds(state.damage, state.properties, electric_candidates) |> Enum.reject(&loose_cell?(state, &1))
+        if match?(%{status: :complete}, graph) and circuit == [], do: nil, else: graph
+      end
     {:ok, {Enum.uniq(keys ++ CircuitGraph.dependencies(graph)), [], ids}}
   end
 
@@ -747,9 +757,16 @@ defmodule VoxelRegion.World.Thermal do
 
   # D6：散体格（带数量记录）不导电——不是种子、不是线端宿主、不参与实体接触。
   # 只在电路候选与本次提交改写过的行（`visited`）里判定（R8-05）：候选之外的行不是种子。
-  defp circuit_seeds(state, visited),
-    do: Enum.reject(VoxelRegion.Circuit.seeds(state.damage, state.properties, electric_candidates(state, visited)),
-      &loose_cell?(state, &1))
+  defp circuit_seeds(state, visited) do
+    if VoxelRegion.World.ProfileGate.module_disabled?(state, :circuit) do
+      []
+    else
+      Enum.reject(
+        VoxelRegion.Circuit.seeds(state.damage, state.properties, electric_candidates(state, visited)),
+        &loose_cell?(state, &1)
+      )
+    end
+  end
 
   # 可能带电观察字段或是种子的行键：上次结算后的候选、此后事务改写（touch 已并入）与本次提交改写过的行。
   defp electric_candidates(state, visited), do: Enum.into(visited, state.thermal_work.electric)

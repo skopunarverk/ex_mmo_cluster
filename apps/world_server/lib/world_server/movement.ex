@@ -1,20 +1,39 @@
 defmodule WorldServer.Movement do
   @moduledoc "Low-frequency routing to the explicitly deployed Scene and canonical World."
 
-  @doc "Resolve one configured scene_id; no process discovery or local singleton inference."
+  @doc "Resolve one configured scene_id (static topology or dynamic WorldManager); no local singleton inference."
   def route(scene_id) do
-    case Map.fetch(Application.fetch_env!(:world_server, :movement_routes), scene_id) do
-      {:ok, route} -> {:ok, route}
-      :error -> {:error, :scene_unavailable}
+    static = Application.get_env(:world_server, :movement_routes, %{})
+
+    case Map.fetch(static, scene_id) do
+      {:ok, route} ->
+        {:ok, route}
+
+      :error ->
+        case WorldServer.WorldManager.lookup_route(scene_id) do
+          {:ok, route} -> {:ok, route}
+          :error -> {:error, :scene_unavailable}
+        end
     end
   end
 
+  @doc "按 `world_id` 解析动态世界实例的 `{scene_id, route}`。"
+  def route_by_world(world_id) when is_binary(world_id) do
+    WorldServer.WorldManager.lookup_route_by_world(world_id)
+  end
+
   @doc """
-  从已部署 Scene 的当前成员查询角色 owner；移交重叠时取新会话，不保存第二份角色路由表。
+  从已部署 Scene（含静态拓扑与动态世界实例）的当前成员查询角色 owner；移交重叠时取新会话，不保存第二份角色路由表。
   路由已部署但 Scene 进程尚未启动（World 恢复先于 Scene）时该 Scene 没有 owner，投射物交付按目标不可用重试。
   """
   def character_owner(cid) do
-    Application.fetch_env!(:world_server, :movement_routes)
+    routes =
+      Map.merge(
+        WorldServer.WorldManager.list_routes(),
+        Application.get_env(:world_server, :movement_routes, %{})
+      )
+
+    routes
     |> Enum.map(fn {_, route} -> scene_owner(route.scene_ref, cid) end)
     |> Enum.reject(&is_nil/1)
     |> Enum.max_by(& &1.identity.session_epoch, fn -> nil end)
@@ -23,7 +42,8 @@ defmodule WorldServer.Movement do
   defp scene_owner(scene, cid) do
     SceneServer.Movement.Scene.character_owner(scene, cid)
   catch
-    :exit, {:noproc, _} -> nil
+    :exit, {reason, _} when reason in [:noproc, :normal, :shutdown, :killed] -> nil
+    :exit, {{:shutdown, _}, _} -> nil
   end
 
   @doc "显式连接两个相邻 Scene 的只读复制并同步多区权威域；已在运行的流送集群按调用进程串行化预校验全分区与发布，非法扩区零副作用拒绝。"

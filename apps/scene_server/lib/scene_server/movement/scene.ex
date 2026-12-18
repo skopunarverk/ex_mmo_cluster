@@ -2,7 +2,8 @@ defmodule SceneServer.Movement.Scene do
   @moduledoc "公共60Hz碰撞时间线与成员 owner；物理输入归属独立 Player。"
   use GenServer
   require Logger
-  alias MmoContracts.{Session, Voxel}
+  alias MmoContracts.{Session, Voxel, WorldProfile}
+  alias SceneServer.Body.EphemeralStore
   alias SceneServer.Mob.Runtime, as: Mobs
   alias SceneServer.{Dialogue, Trade, Vehicles}
   alias SceneServer.Movement.{AOI, Player, CollisionUpdates, Replication, Clock}
@@ -14,9 +15,13 @@ defmodule SceneServer.Movement.Scene do
     do: GenServer.call(scene, {:join, identity, authorized_character, gate_pid})
 
   @doc "结束此 identity；旧 epoch 不影响重连。"
-  def leave(scene, identity, reason \\ 1), do: GenServer.call(scene, {:leave, identity, reason})
+  def leave(scene, identity, reason \\ 1, timeout \\ 5_000),
+    do: GenServer.call(scene, {:leave, identity, reason}, timeout)
+
   @doc "只读标量统计与角色状态，不暴露可变 NIF resource。"
-  def observe(scene), do: GenServer.call(scene, :observe)
+  def observe(scene, timeout \\ 5_000), do: GenServer.call(scene, :observe, timeout)
+  @doc "只读查询本 Scene 绑定的 `MmoContracts.WorldProfile`（未显式配置时返回 nil）。"
+  def world_profile(scene), do: GenServer.call(scene, :world_profile)
   @doc "玩家与 NPC 共用的发言入口（channel 0=附近公开 / 1=密语私聊）；只以本 Scene 最新权威观察接纳并可靠投递。"
   def say(scene, identity, request), do: GenServer.call(scene, {:say, identity, request})
   @doc "对话扩展（Hello 58）：NPC 异步上报当前活动与思考中状态；变更时广播给同 Scene 可用玩家。"
@@ -67,11 +72,18 @@ defmodule SceneServer.Movement.Scene do
   @player_sample_ms 100
   @doc "一次读取本场成员与非休眠野怪。局部缺样不能声明整区可见。"
   def projectile_targets(scene) do
-    with {:members, members, runtime} <- GenServer.call(scene, :burst_candidates),
-         {:ok, mobs} <- Mobs.projectile_contexts(runtime) do
-      sample_players(members, [], mobs)
-    else
-      {:error, reason} -> {:unavailable, reason}
+    case GenServer.call(scene, :burst_candidates) do
+      {:members, members, nil} ->
+        sample_players(members, [], [])
+
+      {:members, members, runtime} ->
+        case Mobs.projectile_contexts(runtime) do
+          {:ok, mobs} -> sample_players(members, [], mobs)
+          {:error, reason} -> {:unavailable, reason}
+        end
+
+      {:error, reason} ->
+        {:unavailable, reason}
     end
   end
 
@@ -109,53 +121,70 @@ defmodule SceneServer.Movement.Scene do
 
   @doc "替换局部热源列表。"
   def put_mob_heat_sources(scene, sources),
-    do: Mobs.put_heat_sources(GenServer.call(scene, :mobs), sources)
+    do: with_mobs(scene, &Mobs.put_heat_sources(&1, sources))
 
   @doc "设置或更新刷新领地。"
-  def put_mob_territory(scene, spec), do: Mobs.put_territory(GenServer.call(scene, :mobs), spec)
+  def put_mob_territory(scene, spec), do: with_mobs(scene, &Mobs.put_territory(&1, spec))
   @doc "在线安装已接纳的物种目录。"
-  def put_mob_species(scene, catalog), do: Mobs.put_species(GenServer.call(scene, :mobs), catalog)
+  def put_mob_species(scene, catalog), do: with_mobs(scene, &Mobs.put_species(&1, catalog))
   @doc "替换场内物种掉落覆盖表。"
   def put_mob_loot_tables(scene, tables),
-    do: Mobs.put_loot_tables(GenServer.call(scene, :mobs), tables)
+    do: with_mobs(scene, &Mobs.put_loot_tables(&1, tables))
 
   @doc "以已鉴权角色身份提交稀有掉落选择。"
   def cast_loot_roll(scene, cid, roll_id, choice),
-    do: Mobs.cast_loot_roll(GenServer.call(scene, :mobs), cid, roll_id, choice)
+    do: with_mobs(scene, &Mobs.cast_loot_roll(&1, cid, roll_id, choice))
 
   @doc "查询待投票的稀有物和最近结算。"
-  def observe_loot_rolls(scene), do: Mobs.observe_loot_rolls(GenServer.call(scene, :mobs))
+  def observe_loot_rolls(scene), do: with_mobs(scene, &Mobs.observe_loot_rolls/1)
 
   @doc "停止指定领地刷新。"
-  def remove_mob_territory(scene, id), do: Mobs.remove_territory(GenServer.call(scene, :mobs), id)
+  def remove_mob_territory(scene, id), do: with_mobs(scene, &Mobs.remove_territory(&1, id))
 
   @doc "按实体编号返回角色 PID 和野怪句柄。"
   def combat_targets(scene) do
-    with {:targets, players, runtime} <- GenServer.call(scene, :combat_targets),
-         {:ok, handles} <- Mobs.candidates(runtime) do
-      {:ok, players ++ Enum.map(Enum.sort(handles), &elem(&1, 1))}
+    case GenServer.call(scene, :combat_targets) do
+      {:targets, players, runtime} ->
+        with {:ok, handles} <- Mobs.candidates(runtime) do
+          {:ok, players ++ Enum.map(Enum.sort(handles), &elem(&1, 1))}
+        end
+
+      other ->
+        other
     end
   end
 
   @doc "工具取同拍的范围内野怪上下文，角色仍由各 Player 提供。"
   def combat_targets(scene, center, radius, body_for \\ nil) do
-    with {:targets, players, runtime} <- GenServer.call(scene, :combat_targets),
-         {:ok, contexts} <- Mobs.hit_contexts_in_range(runtime, center, radius, body_for) do
-      {:ok, players ++ contexts}
+    case GenServer.call(scene, :combat_targets) do
+      {:targets, players, runtime} ->
+        with {:ok, contexts} <- Mobs.hit_contexts_in_range(runtime, center, radius, body_for) do
+          {:ok, players ++ contexts}
+        end
+
+      other ->
+        other
     end
   end
 
   @doc "在本场生成一只野怪，坐标为脚点。"
   def spawn_mob(scene, species_id, pos, opts \\ []),
-    do: Mobs.spawn(GenServer.call(scene, :mobs), species_id, pos, opts)
+    do: with_mobs(scene, &Mobs.spawn(&1, species_id, pos, opts))
 
   @doc "查看本场野怪调度概况。"
-  def observe_mobs(scene), do: Mobs.observe(GenServer.call(scene, :mobs))
+  def observe_mobs(scene), do: with_mobs(scene, &Mobs.observe/1)
   @doc "查看指定野怪的权威状态。"
-  def observe_mob(scene, id), do: Mobs.observe_mob(GenServer.call(scene, :mobs), id)
+  def observe_mob(scene, id), do: with_mobs(scene, &Mobs.observe_mob(&1, id))
   @doc "按目标生命身份锁定嘲讽。"
   def taunt_mob(scene, id, key, pos, lock_ms),
-    do: Mobs.taunt(GenServer.call(scene, :mobs), id, key, pos, lock_ms)
+    do: with_mobs(scene, &Mobs.taunt(&1, id, key, pos, lock_ms))
+
+  defp with_mobs(scene, fun) do
+    case GenServer.call(scene, :mobs) do
+      nil -> {:error, :module_disabled}
+      runtime -> fun.(runtime)
+    end
+  end
 
   @doc "动量切片 3（E3）：爆发冲击波成员路由（包含施法者自作用，不因 combat_scope 关闭而跳过；跨玩家仍由 Harm 门禁）。"
   def burst_candidates(scene) do
@@ -224,10 +253,7 @@ defmodule SceneServer.Movement.Scene do
         end)
       )
 
-    Session.Codec.valid_profile!(profile)
-    profile_bytes = Session.Codec.profile_float_bytes()
-    <<bytes::binary-size(^profile_bytes), 60::16>> = Session.Codec.encode_profile(profile)
-    profile_tuple = for(<<value::float-64 <- bytes>>, do: value) |> List.to_tuple()
+    profile_tuple = compile_profile!(profile)
 
     l0 =
       {List.to_tuple(Map.fetch!(raw, "l0_min")),
@@ -293,11 +319,22 @@ defmodule SceneServer.Movement.Scene do
 
   @impl true
   def init(opts) do
+    case resolve_world_profile(Keyword.get(opts, :world_profile)) do
+      {:error, reason} ->
+        {:stop, {:invalid_world_profile, reason}}
+
+      {:ok, world_profile} ->
+        init_with_profile(opts, world_profile)
+    end
+  end
+
+  defp init_with_profile(opts, world_profile) do
     config =
       case Keyword.fetch(opts, :config) do
         {:ok, fixture} -> config!(fixture)
         :error -> load_config!(Keyword.fetch!(opts, :config_path))
       end
+      |> apply_movement_profile(world_profile)
 
     clock = Keyword.get(opts, :clock, {Clock, nil})
     {clock_module, clock_ref} = clock
@@ -313,44 +350,64 @@ defmodule SceneServer.Movement.Scene do
     {:ok, replication} =
       Replication.start_link(sink: Keyword.get(opts, :sink, MmoContracts.Session.Outbound))
 
-    weather_ref = Keyword.get(opts, :weather_ref)
+    weather_enabled? =
+      world_profile == nil or WorldProfile.module_enabled?(world_profile, :weather)
+
+    weather_ref = if weather_enabled?, do: Keyword.get(opts, :weather_ref), else: nil
 
     weather_ets_table =
-      Keyword.get(opts, :weather_ets_table, VoxelRegion.Weather.default_ets_table())
+      if weather_enabled?,
+        do: Keyword.get(opts, :weather_ets_table, VoxelRegion.Weather.default_ets_table()),
+        else: nil
 
-    mob_opts =
-      %{
-        scene_id: Keyword.fetch!(opts, :scene_id),
-        scene_epoch: Keyword.fetch!(opts, :scene_epoch),
-        replication: replication,
-        combat_scope: config.combat_scope,
-        world_ref: Keyword.fetch!(opts, :world_ref),
-        world_api: Keyword.get(opts, :world_api, VoxelRegion.World),
-        initial_weather_source: mob_weather(%{weather_ref: weather_ref, weather: nil}),
-        weather_ets_table:
-          if(weather_ref != nil or Keyword.has_key?(opts, :weather_ets_table),
-            do: weather_ets_table
-          ),
-        field_opts: Keyword.take(opts, [:corpse_retain_ms]),
-        species_catalog: Keyword.get(opts, :mob_species_catalog, SceneServer.Mob.Species.all()),
-        initial_territories: Keyword.get(opts, :mob_territories, []),
-        loot_enabled: Keyword.get(opts, :mob_loot_enabled, false),
-        loot_tables: Keyword.get(opts, :mob_loot_tables, %{}),
-        sovereignty_enabled: Keyword.get(opts, :sovereignty_enabled, true),
-        mob_env: Keyword.get(opts, :mob_env, %{})
-      }
+    mobs_enabled? =
+      world_profile == nil or WorldProfile.module_enabled?(world_profile, :mobs)
 
-    publish_opts =
-      Map.new(
-        Keyword.take(opts, [
-          :corpse_publish_ms,
-          :economy_grant_fn,
-          :party_source,
-          :roll_timeout_ms
-        ])
-      )
+    sovereignty_enabled =
+      if world_profile != nil,
+        do: WorldProfile.module_enabled?(world_profile, :sovereignty),
+        else: Keyword.get(opts, :sovereignty_enabled, true)
 
-    {:ok, mobs} = Mobs.start(Map.merge(mob_opts, publish_opts))
+    {mobs, mob_monitor} =
+      if mobs_enabled? do
+        mob_opts =
+          %{
+            scene_id: Keyword.fetch!(opts, :scene_id),
+            scene_epoch: Keyword.fetch!(opts, :scene_epoch),
+            replication: replication,
+            combat_scope: config.combat_scope,
+            world_ref: Keyword.fetch!(opts, :world_ref),
+            world_api: Keyword.get(opts, :world_api, VoxelRegion.World),
+            initial_weather_source: mob_weather(%{weather_ref: weather_ref, weather: nil}),
+            weather_ets_table:
+              if(weather_enabled? and (weather_ref != nil or Keyword.has_key?(opts, :weather_ets_table)),
+                do: weather_ets_table
+              ),
+            field_opts: Keyword.take(opts, [:corpse_retain_ms]),
+            species_catalog:
+              Keyword.get(opts, :mob_species_catalog, SceneServer.Mob.Species.all()),
+            initial_territories: Keyword.get(opts, :mob_territories, []),
+            loot_enabled: Keyword.get(opts, :mob_loot_enabled, false),
+            loot_tables: Keyword.get(opts, :mob_loot_tables, %{}),
+            sovereignty_enabled: sovereignty_enabled,
+            mob_env: Keyword.get(opts, :mob_env, %{})
+          }
+
+        publish_opts =
+          Map.new(
+            Keyword.take(opts, [
+              :corpse_publish_ms,
+              :economy_grant_fn,
+              :party_source,
+              :roll_timeout_ms
+            ])
+          )
+
+        {:ok, pid} = Mobs.start(Map.merge(mob_opts, publish_opts))
+        {pid, Process.monitor(pid)}
+      else
+        {nil, nil}
+      end
 
     weather_pg_scope =
       Keyword.get(opts, :weather_pg_scope, VoxelRegion.Weather.default_pg_scope())
@@ -374,13 +431,21 @@ defmodule SceneServer.Movement.Scene do
         nil
       end
 
+    body_store =
+      if world_profile != nil and WorldProfile.isolated_account?(world_profile) do
+        {EphemeralStore, []}
+      else
+        Keyword.get(opts, :body_store, {DataService.BodyStore, []})
+      end
+
     state = %{
       players: players,
       replication: replication,
       mob_runtime: mobs,
-      mob_monitor: Process.monitor(mobs),
+      mob_monitor: mob_monitor,
       mob_busy: false,
       mob_pending: nil,
+      world_profile: world_profile,
       scene_id: Keyword.fetch!(opts, :scene_id),
       scene_epoch: Keyword.fetch!(opts, :scene_epoch),
       world_ref: Keyword.fetch!(opts, :world_ref),
@@ -394,7 +459,7 @@ defmodule SceneServer.Movement.Scene do
       weather: nil,
       sink: Keyword.get(opts, :sink, MmoContracts.Session.Outbound),
       online_lookup: Keyword.get(opts, :online_lookup, &default_online_lookup/1),
-      body_store: Keyword.get(opts, :body_store, {DataService.BodyStore, []}),
+      body_store: body_store,
       clock: clock,
       config: config,
       authority_version: 0,
@@ -475,6 +540,7 @@ defmodule SceneServer.Movement.Scene do
   def handle_call(:neighbour_endpoint, _, state), do: {:reply, {:error, :scene_not_ready}, state}
 
   def handle_call(:mobs, _, state), do: {:reply, state.mob_runtime, state}
+  def handle_call(:world_profile, _, state), do: {:reply, state.world_profile, state}
 
   def handle_call(request, _, state) when request in [:tool_candidates, :combat_targets] do
     if MmoContracts.Harm.open?(state.config.combat_scope) do
@@ -619,36 +685,49 @@ defmodule SceneServer.Movement.Scene do
   def handle_call(:observe_vehicles, _, state), do: {:reply, state.vehicles, state}
 
   def handle_call({:vehicle_action, identity, %Session.VehicleAction{} = request}, _, state) do
-    case state.characters[identity] do
-      %{kind: 0} = c when request.identity == identity ->
-        if vehicle_ready?(c) and state.failure == nil do
-          vehicle_action_reply(state, c, request)
-        else
-          {:reply, {:error, :not_ready}, state}
-        end
+    if state.world_profile != nil and
+         not WorldProfile.module_enabled?(state.world_profile, :vehicles) do
+      {:reply, {:error, :module_disabled}, state}
+    else
+      case state.characters[identity] do
+        %{kind: 0} = c when request.identity == identity ->
+          if vehicle_ready?(c) and state.failure == nil do
+            vehicle_action_reply(state, c, request)
+          else
+            {:reply, {:error, :not_ready}, state}
+          end
 
-      _ ->
-        {:reply, {:error, :invalid_session}, state}
+        _ ->
+          {:reply, {:error, :invalid_session}, state}
+      end
     end
   end
 
   def handle_call({:export_vehicle, id}, _, state) do
-    case Vehicles.export_vehicle(state.vehicles, id) do
-      {:ok, entry, vehicles} ->
-        {:reply, {:ok, entry}, retire_vehicle(%{state | vehicles: vehicles}, id, 1)}
+    if module_disabled?(state, :vehicles) do
+      {:reply, {:error, :module_disabled}, state}
+    else
+      case Vehicles.export_vehicle(state.vehicles, id) do
+        {:ok, entry, vehicles} ->
+          {:reply, {:ok, entry}, retire_vehicle(%{state | vehicles: vehicles}, id, 1)}
 
-      error ->
-        {:reply, error, state}
+        error ->
+          {:reply, error, state}
+      end
     end
   end
 
   def handle_call({:import_vehicle, snapshot}, _, state) do
-    case Vehicles.import_vehicle(state.vehicles, snapshot) do
-      {:ok, entry, vehicles} ->
-        {:reply, {:ok, entry.id}, broadcast_vehicle(%{state | vehicles: vehicles}, entry.id)}
+    if module_disabled?(state, :vehicles) do
+      {:reply, {:error, :module_disabled}, state}
+    else
+      case Vehicles.import_vehicle(state.vehicles, snapshot) do
+        {:ok, entry, vehicles} ->
+          {:reply, {:ok, entry.id}, broadcast_vehicle(%{state | vehicles: vehicles}, entry.id)}
 
-      error ->
-        {:reply, error, state}
+        error ->
+          {:reply, error, state}
+      end
     end
   end
 
@@ -656,38 +735,11 @@ defmodule SceneServer.Movement.Scene do
     do: {:reply, Trade.observe(state.trade), state}
 
   def handle_call({:trade_action, identity, request}, _, state) do
-    monotonic_ms = div(now(state), 1000)
-    roster = dialogue_roster(state)
-    {trade, outcome, updates} = Trade.handle(state.trade, identity, request, roster, monotonic_ms)
-    state = %{state | trade: trade} |> schedule_trade()
-    push_trade_updates(state, updates)
-
-    reply =
-      case outcome do
-        {:settle, plan} ->
-          peers =
-            Enum.map(plan.peers, fn %{identity: peer_id, cid: cid} ->
-              gate =
-                case Map.get(state.characters, peer_id),
-                  do: (
-                    %{gate: g} -> g
-                    _ -> nil
-                  )
-
-              %{identity: peer_id, cid: cid, gate: gate}
-            end)
-
-          {:settle, %{plan | peers: peers}}
-
-        other ->
-          other
-      end
-
-    Logger.info(
-      "trade_session scene_id=#{state.scene_id} request_id=#{Map.get(request, :request_id)} action=#{Map.get(request, :action)} outcome=#{inspect(elem(reply, 0))}"
-    )
-
-    {:reply, reply, state}
+    if isolated_account?(state) or module_disabled?(state, :economy) do
+      {:reply, {:error, :module_disabled}, state}
+    else
+      do_trade_action(identity, request, state)
+    end
   end
 
   def handle_call({:finish_trade_settlement, trade_id, revision, result}, _, state) do
@@ -882,6 +934,7 @@ defmodule SceneServer.Movement.Scene do
         mono_origin: state.mono_origin,
         sink: state.sink,
         body_store: state.body_store,
+        world_profile: state.world_profile,
         updates: updates,
         content_version: state.content_version,
         scene_id: state.scene_id,
@@ -1041,17 +1094,18 @@ defmodule SceneServer.Movement.Scene do
         {:reply, {:error, :closed}, state}
 
       spawn == nil and
-          Enum.count(state.characters, fn {_, c} -> c.slot != nil end) ==
-            length(state.config.probes) ->
+          Enum.count(state.characters, fn {_, c} -> c.slot != nil end) >=
+            player_capacity(state) ->
         close_sink(state, gate, identity, 10)
         {:reply, {:error, :closed}, state}
 
       true ->
         occupied = Enum.map(state.characters, fn {_, c} -> c.slot end)
+        cap = player_capacity(state)
 
         slot =
           if spawn == nil,
-            do: Enum.find(0..(length(state.config.probes) - 1), &(&1 not in occupied))
+            do: Enum.find(0..(cap - 1), &(&1 not in occupied))
 
         request = make_ref()
 
@@ -1068,7 +1122,7 @@ defmodule SceneServer.Movement.Scene do
           # 阵营档案（Voxim Docs/Factions.md §3）：玩家由 Gate 鉴权时附上；没有档案的调用方按无组织、无名字处理。
           profile: Map.get(character, :profile) || MmoContracts.Relation.blank(),
           slot: slot,
-          probe: spawn || Enum.at(state.config.probes, slot),
+          probe: spawn || Enum.at(state.config.probes, rem(slot, length(state.config.probes))),
           config: state.config,
           clock: state.clock,
           time_origin: state.time_origin,
@@ -1076,6 +1130,7 @@ defmodule SceneServer.Movement.Scene do
           mono_origin: if(state.initialized, do: state.mono_origin, else: nil),
           sink: state.sink,
           body_store: state.body_store,
+          world_profile: state.world_profile,
           updates: %{state.updates | queue: :queue.new()},
           content_version: state.content_version,
           scene_id: state.scene_id,
@@ -2316,6 +2371,74 @@ defmodule SceneServer.Movement.Scene do
     end
   catch
     :exit, _ -> nil
+  end
+
+  defp do_trade_action(identity, request, state) do
+    monotonic_ms = div(now(state), 1000)
+    roster = dialogue_roster(state)
+    {trade, outcome, updates} = Trade.handle(state.trade, identity, request, roster, monotonic_ms)
+    state = %{state | trade: trade} |> schedule_trade()
+    push_trade_updates(state, updates)
+
+    reply =
+      case outcome do
+        {:settle, plan} ->
+          peers =
+            Enum.map(plan.peers, fn %{identity: peer_id, cid: cid} ->
+              gate =
+                case Map.get(state.characters, peer_id),
+                  do: (
+                    %{gate: g} -> g
+                    _ -> nil
+                  )
+
+              %{identity: peer_id, cid: cid, gate: gate}
+            end)
+
+          {:settle, %{plan | peers: peers}}
+
+        other ->
+          other
+      end
+
+    Logger.info(
+      "trade_session scene_id=#{state.scene_id} request_id=#{Map.get(request, :request_id)} action=#{Map.get(request, :action)} outcome=#{inspect(elem(reply, 0))}"
+    )
+
+    {:reply, reply, state}
+  end
+
+  defp module_disabled?(%{world_profile: %WorldProfile{} = profile}, module),
+    do: not WorldProfile.module_enabled?(profile, module)
+
+  defp module_disabled?(_, _), do: false
+
+  defp isolated_account?(%{world_profile: %WorldProfile{} = profile}),
+    do: WorldProfile.isolated_account?(profile)
+
+  defp isolated_account?(_), do: false
+
+  defp player_capacity(%{world_profile: %WorldProfile{quota: %{max_players: max}}})
+       when is_integer(max) and max > 0,
+       do: max
+
+  defp player_capacity(%{config: %{probes: probes}}), do: length(probes)
+
+  defp resolve_world_profile(nil), do: {:ok, nil}
+  defp resolve_world_profile(%WorldProfile{} = profile), do: WorldProfile.validate(profile)
+  defp resolve_world_profile(_), do: {:error, :invalid_profile}
+
+  defp apply_movement_profile(config, %WorldProfile{movement_profile: %Session.Profile{} = mp}) do
+    %{config | profile: mp, profile_tuple: compile_profile!(mp)}
+  end
+
+  defp apply_movement_profile(config, _), do: config
+
+  defp compile_profile!(%Session.Profile{} = profile) do
+    Session.Codec.valid_profile!(profile)
+    profile_bytes = Session.Codec.profile_float_bytes()
+    <<bytes::binary-size(^profile_bytes), 60::16>> = Session.Codec.encode_profile(profile)
+    for(<<value::float-64 <- bytes>>, do: value) |> List.to_tuple()
   end
 
   defp inside?(point, domain), do: SceneServer.Movement.Authority.contains?(point, domain)

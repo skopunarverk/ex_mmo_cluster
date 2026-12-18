@@ -47,6 +47,57 @@ defmodule MmoContracts.Session.Profile do
     :fixed_hz
   ]
   defstruct @enforce_keys
+
+  @doc "标准 M0 角色移动物理默认参数（字符串键，供 `Scene.config!/1` 与动态世界模板单一真源复用）。"
+  @spec default_map() :: %{String.t() => number()}
+  def default_map do
+    %{
+      "radius" => 0.35,
+      "half_height" => 0.9,
+      "speed" => 8.0,
+      "acceleration" => 20.48,
+      "braking" => 20.0,
+      "air_braking" => 15.0,
+      "friction" => 8.0,
+      "braking_friction_factor" => 2.0,
+      "air_control" => 0.35,
+      "gravity" => 9.8,
+      "jump_speed" => 7.0,
+      "step_height" => 1.0,
+      "snap_distance" => 0.2,
+      "skin" => 0.01,
+      "slope_radians" => 0.7812980937412168,
+      "mass_kg" => 70.0,
+      "ground_slide_friction" => 8.0,
+      "air_drag_coeff" => 0.015,
+      "max_speed_mps" => 30.0,
+      "fixed_hz" => 60
+    }
+  end
+
+  @doc "返回允许通过外部配置覆写的移动物理标量字符串键到原子键映射表（排除固定步频 `fixed_hz`）。"
+  @spec scalar_key_map() :: %{String.t() => atom()}
+  def scalar_key_map do
+    default_map()
+    |> Map.delete("fixed_hz")
+    |> Map.new(fn {k, _v} -> {k, String.to_existing_atom(k)} end)
+  end
+
+  @doc "构造标准 M0 `%MmoContracts.Session.Profile{}`，支持以 map 或 keyword 覆盖单项标量。"
+  @spec default(map() | keyword()) :: %__MODULE__{}
+  def default(overrides \\ %{}) do
+    base =
+      Map.new(default_map(), fn {k, v} -> {String.to_existing_atom(k), v} end)
+
+    merged =
+      Enum.reduce(overrides, base, fn {k, v}, acc ->
+        key = if is_binary(k), do: String.to_existing_atom(k), else: k
+        val = if key == :fixed_hz, do: v, else: v / 1
+        Map.put(acc, key, val)
+      end)
+
+    struct!(__MODULE__, merged)
+  end
 end
 
 defmodule MmoContracts.Session.Hello do

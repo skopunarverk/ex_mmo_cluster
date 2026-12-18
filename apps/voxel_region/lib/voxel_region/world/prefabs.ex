@@ -312,19 +312,24 @@ defmodule VoxelRegion.World.Prefabs do
            ),
          :ok <-
            if(
-             Enum.all?(delta, fn {m, n} ->
-               Production.balance_state(state, actor.cid, m).balance + n >= 0
-             end),
+             VoxelRegion.World.ProfileGate.creative_supply?(state) or
+               Enum.all?(delta, fn {m, n} ->
+                 Production.balance_state(state, actor.cid, m).balance + n >= 0
+               end),
              do: :ok,
              else: {:error, :insufficient_material}
            ),
          {:ok, state, phase} <-
            prefab_phase_payment(before, state, removed_macros, added_macros, cells, actor.cid) do
       {next, balances} =
-        Enum.reduce(delta, {state, %{}}, fn {m, n}, {s, b} ->
-          {s, paid} = Production.settle_material(s, actor.cid, m, n)
-          {s, Map.merge(b, paid.material_balances)}
-        end)
+        if VoxelRegion.World.ProfileGate.creative_supply?(state) do
+          {state, %{}}
+        else
+          Enum.reduce(delta, {state, %{}}, fn {m, n}, {s, b} ->
+            {s, paid} = Production.settle_material(s, actor.cid, m, n)
+            {s, Map.merge(b, paid.material_balances)}
+          end)
+        end
 
       {next, extra_settlement} =
         case Map.get(settlement, :material_supplies) do
@@ -515,47 +520,68 @@ defmodule VoxelRegion.World.Prefabs do
           {{:micro, target}, target.material, state.material_units_per_micro}
         end)
 
-    Enum.reduce_while(added, {:ok, inventory, balances, %{}, []}, fn {address, m, q},
-                                                                     {:ok, inventory, balances,
-                                                                      values, micro_values} ->
-      key = {cid, m}
-      balance = Map.get(balances, key, 0)
+    if VoxelRegion.World.ProfileGate.creative_supply?(state) do
+      {values, micro_values} =
+        Enum.reduce(added, {%{}, []}, fn {address, m, q}, {vals, micros} ->
+          value = Phases.creative_portion(state, m, q)
 
-      carried =
-        Map.get_lazy(inventory, key, fn -> Phases.inventory_phase(state, cid, m, balance) end)
-
-      if not Phase.liquid?(m) and elem(carried, 1) <= 0 do
-        {:halt, {:error, :broken_material}}
-      else
-        {value, carried} = Phase.transfer({0, 0}, carried, balance, q, :pour)
-
-        {values, micro_values} =
           case address do
-            {:macro, cell} -> {Map.put(values, cell, value), micro_values}
-            {:micro, target} -> {values, [{target, value} | micro_values]}
+            {:macro, cell} -> {Map.put(vals, cell, value), micros}
+            {:micro, target} -> {vals, [{target, value} | micros]}
           end
+        end)
 
-        {:cont,
-         {:ok, Map.put(inventory, key, carried), Map.put(balances, key, balance - q), values,
-          micro_values}}
+      thermal = Phases.authored(state.thermal, values)
+
+      {:ok, %{put_liquid(state, quantities) | thermal: thermal},
+       %{
+         prefab_phase_values: values,
+         prefab_phase_micro: micro_values,
+         prefab_phase_preserved: MapSet.new(removed_micro, &Damage.key/1)
+       }}
+    else
+      Enum.reduce_while(added, {:ok, inventory, balances, %{}, []}, fn {address, m, q},
+                                                                       {:ok, inventory, balances,
+                                                                        values, micro_values} ->
+        key = {cid, m}
+        balance = Map.get(balances, key, 0)
+
+        carried =
+          Map.get_lazy(inventory, key, fn -> Phases.inventory_phase(state, cid, m, balance) end)
+
+        if not Phase.liquid?(m) and elem(carried, 1) <= 0 do
+          {:halt, {:error, :broken_material}}
+        else
+          {value, carried} = Phase.transfer({0, 0}, carried, balance, q, :pour)
+
+          {values, micro_values} =
+            case address do
+              {:macro, cell} -> {Map.put(values, cell, value), micro_values}
+              {:micro, target} -> {values, [{target, value} | micro_values]}
+            end
+
+          {:cont,
+           {:ok, Map.put(inventory, key, carried), Map.put(balances, key, balance - q), values,
+            micro_values}}
+        end
+      end)
+      |> case do
+        {:ok, inventory, _balances, values, micro_values} ->
+          {:ok,
+           %{
+             put_liquid(state, quantities)
+             | phase_inventory: Map.merge(state.phase_inventory, inventory)
+           },
+           %{
+             phase_inventory: inventory,
+             prefab_phase_values: values,
+             prefab_phase_micro: micro_values,
+             prefab_phase_preserved: MapSet.new(removed_micro, &Damage.key/1)
+           }}
+
+        {:error, _} = error ->
+          error
       end
-    end)
-    |> case do
-      {:ok, inventory, _balances, values, micro_values} ->
-        {:ok,
-         %{
-           put_liquid(state, quantities)
-           | phase_inventory: Map.merge(state.phase_inventory, inventory)
-         },
-         %{
-           phase_inventory: inventory,
-           prefab_phase_values: values,
-           prefab_phase_micro: micro_values,
-           prefab_phase_preserved: MapSet.new(removed_micro, &Damage.key/1)
-         }}
-
-      {:error, _} = error ->
-        error
     end
   end
 

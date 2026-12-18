@@ -72,22 +72,29 @@ defmodule VoxelRegion.WorldRegistry do
   @doc """
   在 `VoxelRegion.WorldSupervisor` 下按指定 `world_id` 启动独立 `VoxelRegion.World`。
   `opts` 同 `VoxelRegion.World.start_link/1`（自动绑定 `name: via(world_id)`，且默认 `world_id: world_id`）。
+  支持 `:restart` 覆盖子进程重启策略（默认 `:transient`；动态沙盒由 `WorldManager` 传入 `:temporary` 防止崩溃自重启与撕裂清理竞态）。
   """
   @spec start_world(String.t(), keyword()) :: DynamicSupervisor.on_start_child()
   def start_world(world_id, opts)
       when is_binary(world_id) and byte_size(world_id) > 0 and is_list(opts) do
-    child_opts =
-      opts
-      |> Keyword.put(:name, via(world_id))
-      |> Keyword.put_new(:world_id, world_id)
+    {restart, raw_opts} = Keyword.pop(opts, :restart, :transient)
 
-    spec = %{
-      id: {:voxel_world, world_id},
-      start: {VoxelRegion.World, :start_link, [child_opts]},
-      restart: :transient
-    }
+    if restart not in [:permanent, :transient, :temporary] do
+      {:error, {:invalid_restart, restart}}
+    else
+      child_opts =
+        raw_opts
+        |> Keyword.put(:name, via(world_id))
+        |> Keyword.put_new(:world_id, world_id)
 
-    DynamicSupervisor.start_child(@supervisor, spec)
+      spec = %{
+        id: {:voxel_world, world_id},
+        start: {VoxelRegion.World, :start_link, [child_opts]},
+        restart: restart
+      }
+
+      DynamicSupervisor.start_child(@supervisor, spec)
+    end
   end
 
   @doc "停止并摘除指定动态 World；未运行时返回 `{:error, :unknown_world}`。"

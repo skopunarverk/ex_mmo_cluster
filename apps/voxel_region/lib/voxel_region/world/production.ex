@@ -7,7 +7,7 @@ defmodule VoxelRegion.World.Production do
   require Logger
   alias VoxelRegion.{Liquid, Phase, Protection}
   import VoxelRegion.World.Canonical
-  alias VoxelRegion.World.{Observation, Log, Edits, Phases, Liquids}
+  alias VoxelRegion.World.{Observation, Log, Edits, Phases, Liquids, ProfileGate}
 
   @micro VoxelRegion.Spatial.micro_resolution()
 
@@ -682,13 +682,14 @@ defmodule VoxelRegion.World.Production do
   @doc "提交已选中的整格，放置费用、身体、支撑、相态与电路准入共用。"
   def place_macro(before, actor, request, old) do
     principal = VoxelRegion.Access.character_principal(actor)
+    creative? = ProfileGate.creative_supply?(before)
 
     cost = build_cost(before, request.material)
     balance = balance_state(before, actor.cid, request.material).balance
 
-    with true <- balance >= cost || {:error, :insufficient_material},
+    with true <- creative? or balance >= cost || {:error, :insufficient_material},
          carried =
-           if(phase_material?(before, request.material),
+           if(not creative? and phase_material?(before, request.material),
              do: Phases.inventory_phase(before, actor.cid, request.material, balance)
            ),
          true <- (is_nil(carried) or elem(carried, 1) > 0) || {:error, :broken_material},
@@ -705,7 +706,12 @@ defmodule VoxelRegion.World.Production do
              actor.cid,
              state.circuit_component_limit
            ) do
-      {state, settlement} = settle_material(state, actor.cid, request.material, -cost)
+      {state, settlement} =
+        if creative? do
+          {state, %{material_balances: %{}}}
+        else
+          settle_material(state, actor.cid, request.material, -cost)
+        end
 
       # 溯源：这一格是 actor 花自己的材料放下的。
       settlement =
@@ -719,18 +725,30 @@ defmodule VoxelRegion.World.Production do
         )
 
       {state, displacement} =
-        if carried do
-          {portion, remaining} = Phase.transfer({0, 0}, carried, balance, cost, :pour)
-          inventory = %{{actor.cid, request.material} => remaining}
+        cond do
+          creative? and phase_material?(state, request.material) ->
+            portion = Phases.creative_portion(state, request.material, cost)
+            thermal = Phases.authored(state.thermal, %{request.coord => portion})
 
-          {%{state | phase_inventory: Map.merge(state.phase_inventory, inventory)},
-           %{
-             liquid_changes: Map.put(displacement.liquid_changes, request.coord, cost),
-             phase_values: Map.put(displacement.phase_values, request.coord, portion),
-             phase_inventory: inventory
-           }}
-        else
-          {state, displacement}
+            {%{state | thermal: thermal},
+             %{
+               liquid_changes: Map.put(displacement.liquid_changes, request.coord, cost),
+               phase_values: Map.put(displacement.phase_values, request.coord, portion)
+             }}
+
+          carried != nil ->
+            {portion, remaining} = Phase.transfer({0, 0}, carried, balance, cost, :pour)
+            inventory = %{{actor.cid, request.material} => remaining}
+
+            {%{state | phase_inventory: Map.merge(state.phase_inventory, inventory)},
+             %{
+               liquid_changes: Map.put(displacement.liquid_changes, request.coord, cost),
+               phase_values: Map.put(displacement.phase_values, request.coord, portion),
+               phase_inventory: inventory
+             }}
+
+          true ->
+            {state, displacement}
         end
 
       Edits.apply_batch(

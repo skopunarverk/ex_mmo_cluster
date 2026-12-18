@@ -18,10 +18,17 @@ defmodule VoxelRegion.World.PageWriter do
   # 从持久前缀恢复（与“新写回进程按持久前缀收口”同一保证，评审 R5 / X5）。
   def start_link(world, log), do: GenServer.start_link(__MODULE__, {world, log})
 
+  @doc "串行屏障：等待此前已派发的发布与旧版本回收（`collect/4`）彻底落盘后再返回。"
+  @spec sync(pid(), timeout()) :: :ok
+  def sync(writer, timeout \\ 30_000) when is_pid(writer), do: GenServer.call(writer, :sync, timeout)
+
   @impl true
   def init({world, log}) do
     {:ok, %{world: world, log: log}}
   end
+
+  @impl true
+  def handle_call(:sync, _from, state), do: {:reply, :ok, state}
 
   @impl true
   def handle_cast(request, state), do: run(request, state)

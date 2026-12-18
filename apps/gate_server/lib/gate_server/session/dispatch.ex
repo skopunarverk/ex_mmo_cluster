@@ -50,6 +50,350 @@ defmodule GateServer.Session.Dispatch do
   @spec handle(term(), state()) :: {:ok, state()}
   def handle(message, state)
 
+  # WorldProfile 边界门控：隔离账号或关闭经济/主权模块的世界在入口即截断，绝不触碰主世界 PG 表。
+  def handle(
+        {:wallet_query, request},
+        %{
+          status: :in_scene,
+          world_profile: %MmoContracts.WorldProfile{
+            isolation: %{account_isolation: iso},
+            modules: %{economy: econ}
+          }
+        } = state
+      )
+      when iso == :isolated or not econ do
+    {gate, _} = state.sink.ref
+
+    Sink.reliable(gate, state.identity, :control, %MmoContracts.Session.WalletState{
+      identity: state.identity,
+      balance: 0,
+      revision: 0
+    })
+
+    emit(state, "economy.wallet", %{request_id: request.request_id, balance: 0, revision: 0})
+    {:ok, state}
+  end
+
+  def handle(
+        {:trade_action, request},
+        %{
+          status: :in_scene,
+          world_profile: %MmoContracts.WorldProfile{
+            isolation: %{account_isolation: iso},
+            modules: %{economy: econ}
+          }
+        } = state
+      )
+      when iso == :isolated or not econ do
+    {gate, _} = state.sink.ref
+
+    Sink.reliable(gate, state.identity, :control, %MmoContracts.Session.TradeResult{
+      identity: state.identity,
+      request_id: request.request_id,
+      trade_id: request.trade_id,
+      status: 1,
+      reason: "module_disabled",
+      world_seq: 0
+    })
+
+    {:ok, state}
+  end
+
+  def handle(
+        {:service_directory_query, request},
+        %{
+          status: :in_scene,
+          world_profile: %MmoContracts.WorldProfile{
+            isolation: %{account_isolation: :isolated},
+            modules: %{economy: false}
+          }
+        } = state
+      ) do
+    {gate, _} = state.sink.ref
+
+    Sink.reliable(gate, state.identity, :control, %MmoContracts.Session.ServiceDirectory{
+      identity: state.identity,
+      request_id: request.request_id,
+      endpoints: []
+    })
+
+    {:ok, state}
+  end
+
+  def handle(
+        {:creative_license_action, request},
+        %{
+          status: :in_scene,
+          world_profile: %MmoContracts.WorldProfile{
+            isolation: %{account_isolation: iso},
+            modules: %{economy: econ}
+          }
+        } = state
+      )
+      when iso == :isolated or not econ do
+    {gate, _} = state.sink.ref
+
+    Sink.reliable(
+      gate,
+      state.identity,
+      :control,
+      creative_error(state.identity, request, :module_disabled)
+    )
+
+    {:ok, state}
+  end
+
+  def handle(
+        {kind, request},
+        %{
+          status: :in_scene,
+          world_profile: %MmoContracts.WorldProfile{
+            isolation: %{account_isolation: iso},
+            modules: %{economy: econ}
+          }
+        } = state
+      )
+      when kind in [:order_board_query, :order_board_action] and (iso == :isolated or not econ) do
+    {gate, _} = state.sink.ref
+
+    Sink.reliable(gate, state.identity, :control, %MmoContracts.Session.OrderBoardResult{
+      identity: state.identity,
+      request_id: request.request_id,
+      ok: 0,
+      reason: "module_disabled",
+      rank: 0,
+      reputation: 0,
+      payout: 0,
+      balance: 0
+    })
+
+    {:ok, state}
+  end
+
+  def handle(
+        {kind, request},
+        %{
+          status: :in_scene,
+          world_profile: %MmoContracts.WorldProfile{
+            isolation: %{account_isolation: iso},
+            modules: %{economy: econ}
+          }
+        } = state
+      )
+      when kind in [:market_query, :market_action] and (iso == :isolated or not econ) do
+    {gate, _} = state.sink.ref
+    send_market_result(gate, state.identity, request.request_id, 1, "module_disabled", 0, 0, 0)
+    {:ok, state}
+  end
+
+  def handle(
+        {kind, request},
+        %{
+          status: :in_scene,
+          world_profile: %MmoContracts.WorldProfile{
+            isolation: %{account_isolation: iso},
+            modules: %{economy: econ}
+          }
+        } = state
+      )
+      when kind in [:contract_query, :contract_action] and (iso == :isolated or not econ) do
+    {gate, _} = state.sink.ref
+    send_contract_result(gate, state.identity, request.request_id, 1, "module_disabled", 0, 0, 0)
+    {:ok, state}
+  end
+
+  def handle(
+        {:org_query, request},
+        %{
+          status: :in_scene,
+          world_profile: %MmoContracts.WorldProfile{
+            isolation: %{account_isolation: iso},
+            modules: %{sovereignty: sov}
+          }
+        } = state
+      )
+      when iso == :isolated or not sov do
+    send_org_result(state, request.request_id, 0, :module_disabled, 0, 0)
+    {:ok, state}
+  end
+
+  def handle(
+        {:org_action, request},
+        %{
+          status: :in_scene,
+          world_profile: %MmoContracts.WorldProfile{
+            isolation: %{account_isolation: iso},
+            modules: %{sovereignty: sov}
+          }
+        } = state
+      )
+      when iso == :isolated or not sov do
+    send_org_result(state, request.request_id, request.action, :module_disabled, request.target_id, 0)
+    {:ok, state}
+  end
+
+  def handle(
+        {kind, request},
+        %{
+          status: :in_scene,
+          world_profile: %MmoContracts.WorldProfile{
+            isolation: %{account_isolation: iso},
+            modules: %{sovereignty: sov}
+          }
+        } = state
+      )
+      when kind in [:sovereignty_query, :sovereignty_action] and (iso == :isolated or not sov) do
+    {gate, _} = state.sink.ref
+
+    Sink.reliable(gate, state.identity, :control, %MmoContracts.Session.SovereigntyResult{
+      identity: state.identity,
+      request_id: request.request_id,
+      ok: 0,
+      action: Map.get(request, :action, 0),
+      reason: "module_disabled",
+      target_id: Map.get(request, :target_id, 0),
+      balance: 0
+    })
+
+    {:ok, state}
+  end
+
+  def handle(
+        {:spell_book_sync, request},
+        %{
+          status: :in_scene,
+          world_profile: %MmoContracts.WorldProfile{isolation: %{account_isolation: :isolated}}
+        } = state
+      ) do
+    {gate, _} = state.sink.ref
+
+    send_spell_book_state(gate, state.identity, request.request_id, %{
+      spells: [],
+      max_spells: 0,
+      has_skill_bar: false,
+      skill_bar: []
+    })
+
+    {:ok, state}
+  end
+
+  def handle(
+        {:spell_book_action, request},
+        %{
+          status: :in_scene,
+          world_profile: %MmoContracts.WorldProfile{isolation: %{account_isolation: :isolated}}
+        } = state
+      ) do
+    {gate, _} = state.sink.ref
+
+    send_spell_book_result(
+      gate,
+      state.identity,
+      request.request_id,
+      request.action,
+      1,
+      "account_isolated",
+      0,
+      0
+    )
+
+    {:ok, state}
+  end
+
+  def handle(
+        {:equipment_ready, _request},
+        %{
+          status: :in_scene,
+          world_profile: %MmoContracts.WorldProfile{isolation: %{account_isolation: :isolated}}
+        } = state
+      ) do
+    # 隔离沙盒禁用主线装备/消耗品/物品锻造链路：入场仅安装空装备修饰并跳过装备快照推送，
+    # 与下方 equipment_*/item_use_action/item_query/item_craft_action 保持同一隔离契约。
+    case Map.get(state, :player) do
+      nil ->
+        {:ok, state}
+
+      player ->
+        case SceneServer.Movement.Player.set_equipment_mods(
+               player,
+               state.identity,
+               MmoContracts.Equipment.mods(MmoContracts.Equipment.empty_sheet())
+             ) do
+          :ok -> {:ok, state}
+          {:error, error} -> {:error, error}
+        end
+    end
+  end
+
+  def handle(
+        {kind, request},
+        %{
+          status: :in_scene,
+          world_profile: %MmoContracts.WorldProfile{isolation: %{account_isolation: :isolated}}
+        } = state
+      )
+      when kind in [:equipment_query, :equipment_action, :equipment_invalidated] do
+    {gate, _} = state.sink.ref
+    reason = if kind == :equipment_action, do: :account_isolated, else: :ok
+
+    send_sheet(
+      gate,
+      state.identity,
+      request.request_id,
+      MmoContracts.Equipment.empty_sheet(),
+      reason
+    )
+
+    {:ok, state}
+  end
+
+  def handle(
+        {:item_use_action, request},
+        %{
+          status: :in_scene,
+          world_profile: %MmoContracts.WorldProfile{isolation: %{account_isolation: :isolated}}
+        } = state
+      ) do
+    case Map.get(state, :player) do
+      nil ->
+        {:ok, state}
+
+      player ->
+        with :ok <-
+               Player.publish_active_effects(
+                 player,
+                 state.identity,
+                 request.request_id,
+                 "account_isolated"
+               ),
+             do: {:ok, state}
+    end
+  end
+
+  def handle(
+        {:item_query, request},
+        %{
+          status: :in_scene,
+          cid: cid,
+          world_profile: %MmoContracts.WorldProfile{isolation: %{account_isolation: :isolated}}
+        } = state
+      ) do
+    {gate, _} = state.sink.ref
+    push_item_inventory(state, gate, state.identity, cid, request.request_id, [])
+    {:ok, state}
+  end
+
+  def handle(
+        {:item_craft_action, request},
+        %{
+          status: :in_scene,
+          world_profile: %MmoContracts.WorldProfile{isolation: %{account_isolation: :isolated}}
+        } = state
+      ) do
+    craft_reply(state, request, {:error, :account_isolated})
+    {:ok, state}
+  end
+
   # 对话复用串行动作 worker；Scene 只处理权威发言，不等待听者模型或记忆写入。
   def handle({:say, request}, %{status: :in_scene} = state) do
     result =
@@ -1560,10 +1904,21 @@ defmodule GateServer.Session.Dispatch do
   end
 
   defp send_beacon_directory(state, request_id) do
+    mmo_world? =
+      case Map.get(state, :world_profile) do
+        nil -> true
+        %MmoContracts.WorldProfile{kind: :mmo} -> true
+        _ -> false
+      end
+
     entries =
-      case WorldServer.FloatingIsland.active() do
-        nil -> VoxelRegion.World.beacon_directory(state.world_ref, state.cid)
-        pid -> WorldServer.FloatingIsland.merged_wire_beacon_directory(pid, state.cid)
+      if mmo_world? do
+        case WorldServer.FloatingIsland.active() do
+          nil -> VoxelRegion.World.beacon_directory(state.world_ref, state.cid)
+          pid -> WorldServer.FloatingIsland.merged_wire_beacon_directory(pid, state.cid)
+        end
+      else
+        VoxelRegion.World.beacon_directory(state.world_ref, state.cid)
       end
 
     send_encoded(state, {:voxel_beacon_directory, %{request_id: request_id, entries: entries}})

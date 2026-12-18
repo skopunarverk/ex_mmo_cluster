@@ -156,17 +156,28 @@ defmodule AuthServerWeb.IngameController do
         |> put_resp_content_type("application/octet-stream")
         |> send_resp(200, MmoContracts.Voxel.Codec.encode_prefab_list(rows))
 
-      {:error, reason} ->
-        Logger.warning(%{
-          event: :voxel_prefabs_unavailable,
-          world_id: conn.query_params["world_id"],
-          reason: reason
-        })
-
+      {:error, :unknown_world} ->
         conn
-        |> put_status(:service_unavailable)
-        |> json(%{error: "voxel_prefabs_unavailable"})
+        |> put_status(:not_found)
+        |> json(%{error: "unknown_world"})
+
+      {:error, reason} ->
+        prefabs_unavailable(conn, reason)
     end
+  catch
+    :exit, reason -> prefabs_unavailable(conn, reason)
+  end
+
+  defp prefabs_unavailable(conn, reason) do
+    Logger.warning(%{
+      event: :voxel_prefabs_unavailable,
+      world_id: conn.query_params["world_id"],
+      reason: reason
+    })
+
+    conn
+    |> put_status(:service_unavailable)
+    |> json(%{error: "voxel_prefabs_unavailable"})
   end
 
   defp do_voxel_regions(conn) do
@@ -196,16 +207,25 @@ defmodule AuthServerWeb.IngameController do
         |> put_status(:service_unavailable)
         |> json(%{error: "voxel_region_root_unavailable"})
     end
+  catch
+    :exit, _reason ->
+      conn
+      |> put_status(:service_unavailable)
+      |> json(%{error: "voxel_region_root_unavailable"})
   end
 
-  # 多体素域路由：显式携带 `world_id` 时按 `WorldRegistry` 寻址（如浮空岛 `"galaxia"`），
-  # 缺省保持既有主 Scene 路由，完全向后兼容单世界客户端。
+  # 多体素域路由：显式携带 `world_id` 时按 `WorldRegistry` 寻址（如浮空岛 `"galaxia"` 或动态沙盒）；
+  # 非 dev_auto_login 生产入口只放行主世界与共享主世界账号域（含 `:mmo` 与 `:floating_island`），
+  # 防止 `:isolated` 隔离沙盒被生产端点越权读取。
   defp resolve_world_ref(conn) do
     conn = Plug.Conn.fetch_query_params(conn)
 
     case Map.get(conn.query_params, "world_id") do
       world_id when is_binary(world_id) and byte_size(world_id) > 0 ->
-        VoxelRegion.WorldRegistry.fetch(world_id)
+        with {:ok, world_ref} <- VoxelRegion.WorldRegistry.fetch(world_id),
+             :ok <- authorize_world_read(world_ref) do
+          {:ok, world_ref}
+        end
 
       _ ->
         scene_id = Application.fetch_env!(:auth_server, :voxel_scene_id)
@@ -213,6 +233,18 @@ defmodule AuthServerWeb.IngameController do
         with {:ok, %{world_ref: world_ref}} <- WorldServer.Movement.route(scene_id) do
           {:ok, world_ref}
         end
+    end
+  end
+
+  defp authorize_world_read(world_ref) do
+    if Application.get_env(:auth_server, :dev_auto_login, false) do
+      :ok
+    else
+      case VoxelRegion.World.world_profile(world_ref) do
+        nil -> :ok
+        %MmoContracts.WorldProfile{isolation: %{account_isolation: :shared_mmo}} -> :ok
+        _ -> {:error, :unknown_world}
+      end
     end
   end
 

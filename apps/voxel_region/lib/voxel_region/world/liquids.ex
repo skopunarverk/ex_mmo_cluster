@@ -363,7 +363,8 @@ defmodule VoxelRegion.World.Liquids do
   def move_flowing(state,principal,cell,material,action,limit) do
     cid = elem(principal, 1)
     {open,water,state}=liquid_cells(state,[cell],material)
-    balance=Production.balance_state(state,cid,material).balance
+    creative_pour? = action == 3 and VoxelRegion.World.ProfileGate.creative_supply?(state)
+    balance = if creative_pour?, do: limit, else: Production.balance_state(state,cid,material).balance
     transfer=case action do
       2 -> Liquid.scoop(water,cell,balance,limit)
       3 -> Liquid.pour(water,cell,balance,limit,liquid_capacity(state),state.liquid_bounds,&Map.fetch!(open,&1))
@@ -371,10 +372,29 @@ defmodule VoxelRegion.World.Liquids do
     if transfer.transferred_units == 0 or not Map.fetch!(open,cell) do
       {:error,:no_liquid_transfer}
     else
-      {state,carried,inventory,units}=Phases.transfer_phase_inventory(state,cid,cell,material,action,transfer.transferred_units,balance)
-      {state,settlement}=Production.settle_material(state,cid,material,units)
-      settlement=Map.merge(settlement,%{phase_values: carried,phase_inventory: inventory,liquid_material: material})
-      commit_liquid(state,principal,transfer.changes,settlement)
+      if creative_pour? do
+        {state, carried} = creative_pour_phase(state, cell, material, transfer.transferred_units)
+        settlement = %{material_balances: %{}, phase_values: carried, liquid_material: material}
+        commit_liquid(state, principal, transfer.changes, settlement)
+      else
+        {state,carried,inventory,units}=Phases.transfer_phase_inventory(state,cid,cell,material,action,transfer.transferred_units,balance)
+        {state,settlement}=Production.settle_material(state,cid,material,units)
+        settlement=Map.merge(settlement,%{phase_values: carried,phase_inventory: inventory,liquid_material: material})
+        commit_liquid(state,principal,transfer.changes,settlement)
+      end
+    end
+  end
+
+  defp creative_pour_phase(state, cell, material, transferred) do
+    if phase_material?(state, material) do
+      portion = Phases.creative_portion(state, material, transferred)
+      {values, state} = Phases.phase_values(state, [cell])
+      {e, i, b, f} = Map.fetch!(values, cell)
+      {de, di} = portion
+      thermal = Phases.authored(state.thermal, %{cell => portion})
+      {%{state | thermal: thermal}, %{cell => {e + de, i + di, b, f}}}
+    else
+      {state, %{}}
     end
   end
 

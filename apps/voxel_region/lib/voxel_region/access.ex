@@ -131,6 +131,7 @@ defmodule VoxelRegion.Access do
     remove_prefab: :world_authoring,
     replace_prefab: :world_authoring,
     compact: :world_authoring,
+    export_file_snapshot: :world_authoring,
     maintain_residency: :world_authoring,
     retry_simulation_io: :world_authoring,
 
@@ -173,6 +174,7 @@ defmodule VoxelRegion.Access do
     # 只读查询与订阅
     content_version: :read,
     seq: :read,
+    world_profile: :read,
     interactions_since: :read,
     admission_status: :read,
     residency_status: :read,

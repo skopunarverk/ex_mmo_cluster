@@ -296,7 +296,9 @@ defmodule VoxelRegion.World.Tools do
         Claims.claim_region(before, state, actor, request, target, tool)
 
       tool["action"] == "circuit.toggle" ->
-        toggle_switch(before, state, actor, request, target)
+        if VoxelRegion.World.ProfileGate.module_disabled?(state, :circuit),
+          do: {:reply, {:error, :module_disabled}, before},
+          else: toggle_switch(before, state, actor, request, target)
 
       tool["action"] == "beacon.use" ->
         VoxelRegion.World.Beacons.use_tool(before, state, actor, request, target, tool)
@@ -509,12 +511,17 @@ defmodule VoxelRegion.World.Tools do
       action == "combustion.extinguish" and not Map.get(target, :burning, false) ->
         {:reply, {:error, :not_burning}, before}
 
-      Map.get(state.material_balances, {actor.cid, tool["fuel_material_id"]}, 0) < units ->
+      not VoxelRegion.World.ProfileGate.creative_supply?(state) and
+          Map.get(state.material_balances, {actor.cid, tool["fuel_material_id"]}, 0) < units ->
         {:reply, {:error, :insufficient_material}, before}
 
       true ->
         {state, settlement} =
-          Production.settle_material(state, actor.cid, tool["fuel_material_id"], -units)
+          if VoxelRegion.World.ProfileGate.creative_supply?(state) do
+            {state, %{material_balances: %{}}}
+          else
+            Production.settle_material(state, actor.cid, tool["fuel_material_id"], -units)
+          end
 
         {row, thermal} =
           if action == "combustion.ignite" do

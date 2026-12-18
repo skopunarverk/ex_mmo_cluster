@@ -109,6 +109,13 @@ defmodule AuthServerWeb.Router do
     post "/city_plan/sandbox/:id/refresh", CityPlanSandboxController, :refresh
     post "/city_plan/sandbox/:id/publish", CityPlanSandboxController, :publish
     delete "/city_plan/sandbox/:id", CityPlanSandboxController, :delete
+
+    get "/worlds", WorldInstanceController, :index
+    post "/worlds", WorldInstanceController, :create
+    get "/worlds/:world_id", WorldInstanceController, :show
+    post "/worlds/:world_id/snapshot", WorldInstanceController, :snapshot
+    post "/worlds/:world_id/reset", WorldInstanceController, :reset
+    delete "/worlds/:world_id", WorldInstanceController, :delete
   end
 
   # Other scopes may use custom stacks.

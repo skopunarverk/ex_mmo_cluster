@@ -5,6 +5,7 @@ defmodule VoxelRegion.World.Catalogs do
   由 `VoxelRegion.World` 拆出的状态函数：输入与返回都是 World 状态，真值归属与调用时机仍由 World 决定。
   """
   require Logger
+  alias MmoContracts.WorldProfile
   alias VoxelRegion.Damage
   alias VoxelRegion.Magic
   alias VoxelRegion.World.Thermal
@@ -22,9 +23,17 @@ defmodule VoxelRegion.World.Catalogs do
   end
 
   def load_magic(opts) do
-    case Keyword.get(opts, :magic_catalog_path, Application.get_env(:voxel_region, :magic_catalog_path)) do
-      nil -> nil
-      path -> Magic.Catalog.load(path)
+    if module_disabled?(opts, :magic) do
+      nil
+    else
+      case Keyword.get(
+             opts,
+             :magic_catalog_path,
+             Application.get_env(:voxel_region, :magic_catalog_path)
+           ) do
+        nil -> nil
+        path -> Magic.Catalog.load(path)
+      end
     end
   end
 
@@ -46,31 +55,42 @@ defmodule VoxelRegion.World.Catalogs do
 
   # 全局环境不包含测试源；玩家设施只从已经支付的燃料获得能量。
   def load_thermal_environment(opts) do
-    case Keyword.get(
-           opts,
-           :thermal_environment_path,
-           Application.get_env(:voxel_region, :thermal_environment_path)
-         ) do
-      nil ->
-        nil
+    if module_disabled?(opts, :thermal) do
+      nil
+    else
+      case Keyword.get(
+             opts,
+             :thermal_environment_path,
+             Application.get_env(:voxel_region, :thermal_environment_path)
+           ) do
+        nil ->
+          nil
 
-      path ->
-        config =
-          Jason.decode!(File.read!(path))
-          |> Map.take(~w(ambient_kelvin environment_w_per_m2_k tolerance_kelvin emissivity view_range_cells
-            circuit_min_power_w climate_zones))
+        path ->
+          config =
+            Jason.decode!(File.read!(path))
+            |> Map.take(~w(ambient_kelvin environment_w_per_m2_k tolerance_kelvin emissivity view_range_cells
+              circuit_min_power_w climate_zones))
 
-        # circuit_min_power_w：电路零功率判据（W），电源输出功率低于它的连通网络视为断流（`VoxelRegion.Circuit`）。
-        true =
-          Enum.all?(
-            ~w(ambient_kelvin environment_w_per_m2_k tolerance_kelvin circuit_min_power_w),
-            &is_number(config[&1])
-          ) and config["circuit_min_power_w"] >= 0 and
-            config["ambient_kelvin"] > 0 and config["environment_w_per_m2_k"] >= 0 and
-            config["tolerance_kelvin"] > 0 and radiation_config?(config) and
-            VoxelRegion.Climate.valid?(config)
+          # circuit_min_power_w：电路零功率判据（W），电源输出功率低于它的连通网络视为断流（`VoxelRegion.Circuit`）。
+          true =
+            Enum.all?(
+              ~w(ambient_kelvin environment_w_per_m2_k tolerance_kelvin circuit_min_power_w),
+              &is_number(config[&1])
+            ) and config["circuit_min_power_w"] >= 0 and
+              config["ambient_kelvin"] > 0 and config["environment_w_per_m2_k"] >= 0 and
+              config["tolerance_kelvin"] > 0 and radiation_config?(config) and
+              VoxelRegion.Climate.valid?(config)
 
-        empty_thermal(config)
+          empty_thermal(config)
+      end
+    end
+  end
+
+  defp module_disabled?(opts, module) do
+    case Keyword.get(opts, :world_profile) do
+      %WorldProfile{} = profile -> not WorldProfile.module_enabled?(profile, module)
+      _ -> false
     end
   end
 

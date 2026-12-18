@@ -79,7 +79,8 @@ defmodule VoxelRegion.World.BlueprintActions do
           not BlueprintActions.matches_filter?(filter, mat, state.properties.materials) ->
         {:error, :unknown_resource}
 
-      Production.balance_state(state, actor.cid, mat).balance <= 0 ->
+      not VoxelRegion.World.ProfileGate.creative_supply?(state) and
+          Production.balance_state(state, actor.cid, mat).balance <= 0 ->
         {:error, :insufficient_material}
 
       true ->

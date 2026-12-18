@@ -15,6 +15,9 @@ defmodule WorldServer.Application do
     children =
       [
         {WorldServer.Session, name: WorldServer.Session},
+        {DynamicSupervisor,
+         strategy: :one_for_one, name: WorldServer.WorldInstanceSceneSupervisor},
+        {WorldServer.WorldManager, name: WorldServer.WorldManager},
         {WorldServer.Party, name: WorldServer.Party},
         {WorldServer.CityProject, name: WorldServer.CityProject},
         WorldServer.Sovereignty.Supervisor,

@@ -19,6 +19,7 @@ defmodule VoxelRegion.World.Mechanisms do
 
   alias VoxelRegion.Magic.{CouplingProgram, Structure}
   alias VoxelRegion.World.{BodyAdmission, Canonical, Casting, Clock, Prefabs, Structures, Tools}
+  alias MmoContracts.WorldProfile
   alias MmoContracts.Voxel.MechanismSnapshot
   import VoxelRegion.MechanismVector
   alias VoxelRegion.World.{MechanismEnergy, Log, Observation, PageLoad}
@@ -70,6 +71,10 @@ defmodule VoxelRegion.World.Mechanisms do
   def preparation(_, cells), do: cells
 
   @doc "活动格单独检查净空。全固定挂点随格提交，术式待实际宿主身份和扣料就绪后结算。"
+  def stage(%{world_profile: %WorldProfile{} = profile}, %{definition: %{mechanism: _}}, _, _, _, _)
+      when profile.modules.mechanisms == false,
+      do: {:error, :module_disabled}
+
   def stage(
         state,
         %{definition: %{mechanism: %{mounts: [%{program: program} | _] = mounts}}} = geometry,
