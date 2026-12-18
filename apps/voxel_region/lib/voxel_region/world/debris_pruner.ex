@@ -8,14 +8,53 @@ defmodule VoxelRegion.World.DebrisPruner do
   (c) 触及未驻留页或 `decoded` 缺失边界即早停保留（禁止把缺失当空气）；
   (d) 触及无权格、`:system` 跨保护区主体、整件/机构（`local_damage == false`）、附着附件或挂载固定结构即早停保留。
   """
-  alias VoxelRegion.{Access, Prefab, Protection, RefinedSlots}
-  alias VoxelRegion.World.{Canonical, Edits, Fine, Pages}
+  alias VoxelRegion.{Access, Attachments, Prefab, Protection, RefinedSlots}
+  alias VoxelRegion.World.{Canonical, Edits, Fine, Pages, Structures}
 
   @max_debris_cells 16
   @dirs [{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}]
 
   @doc "最大允许清理的孤立微渣颗数上限（超过即视作大结构，绝不误删）。"
   def max_debris_cells, do: @max_debris_cells
+
+  @doc """
+  先在内存候选态应用主破坏移除的 `removed_micros`（微格坐标或含 `:micro` 映射）与 `fine_removed_bricks`，
+  再执行有界微渣清理（供工具、投射物、热燃烧与爆破四条路径共用，避免重复构造候选态）。
+  """
+  def prune_after_removals(state, principal, removed_micros, fine_removed_bricks, opts \\ [])
+  def prune_after_removals(_state, _principal, [], [], _opts), do: {[], []}
+
+  def prune_after_removals(state, principal, removed_micros, fine_removed_bricks, opts) do
+    micro_coords =
+      Enum.map(removed_micros, fn
+        %{micro: micro} -> micro
+        micro when is_tuple(micro) -> micro
+      end)
+
+    cand =
+      Enum.reduce(micro_coords, state, fn micro, s ->
+        {cell, slot} = Prefab.macro_slot(micro)
+
+        case Map.fetch(s.refined, cell) do
+          {:ok, refined} ->
+            slots = RefinedSlots.to_map(refined) |> Map.delete(slot)
+            Canonical.put_refined(s, cell, slots)
+
+          :error ->
+            s
+        end
+      end)
+
+    {cand, _, _} =
+      if fine_removed_bricks == [] do
+        {cand, [], []}
+      else
+        Fine.apply_brick_removals(cand, fine_removed_bricks)
+      end
+
+    all_coords = micro_coords ++ Enum.map(fine_removed_bricks, & &1.micro)
+    prune(cand, principal, all_coords, opts)
+  end
 
   @doc """
   对刚刚移除了 `removed_micros`（微格坐标列表）之后的候选世界状态 `state` 执行有界微渣剪枝。
@@ -29,9 +68,11 @@ defmodule VoxelRegion.World.DebrisPruner do
     attached_micros = attached_micro_set(state)
     mounted_macros = mounted_macro_set(state)
 
-    # 收集所有紧邻已移除微格的存活 granularity: 1 种子，并记录触发它的 seed_macro（供 :system 保护区边界校验）
+    # 先对已移除坐标排序，确保跨保护区边界同时移除多格时 seed_macro 选择完全确定
     seeds =
       removed_micros
+      |> Enum.uniq()
+      |> Enum.sort()
       |> Enum.reduce(%{}, fn micro, acc ->
         seed_macro = elem(Prefab.macro_slot(micro), 0)
 
@@ -218,19 +259,22 @@ defmodule VoxelRegion.World.DebrisPruner do
   defp attached_micro_set(%{attachments: attachments}) when map_size(attachments) == 0, do: MapSet.new()
 
   defp attached_micro_set(%{attachments: attachments}) do
-    Enum.reduce(attachments, MapSet.new(), fn {{_kind, _axis, anchor}, _}, acc ->
-      MapSet.put(acc, anchor)
+    # 面附件依托 anchor 与 -1 侧双格、棱附件依托 4 邻微格，全部展开保护。
+    Enum.reduce(attachments, MapSet.new(), fn {slot, _}, acc ->
+      Enum.into(Attachments.neighbors(slot), acc)
     end)
   end
 
   defp attached_micro_set(_), do: MapSet.new()
 
-  defp mounted_macro_set(%{structures: structs}) when is_map(structs) and map_size(structs) > 0 do
-    Enum.reduce(structs, MapSet.new(), fn
-      {_, %{mount_cell: cell}}, acc when is_tuple(cell) -> MapSet.put(acc, cell)
-      _, acc -> acc
-    end)
-  end
+  defp mounted_macro_set(state) do
+    # 生产真值在 `World.Structures.all(state)`（`state.thermal.structures`）；同时保留兼容测试简化夹具的挂载提取。
+    from_thermal =
+      for {_id, %{body: %{contact: %{mounted: true, cell: cell}}}} <- Structures.all(state),
+          is_tuple(cell),
+          into: MapSet.new(),
+          do: cell
 
-  defp mounted_macro_set(_), do: MapSet.new()
+    from_thermal
+  end
 end

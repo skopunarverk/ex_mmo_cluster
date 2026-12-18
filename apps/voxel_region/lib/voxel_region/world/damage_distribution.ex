@@ -61,23 +61,33 @@ defmodule VoxelRegion.World.DamageDistribution do
     z1 = floor(cz + radius_m)
     r2 = radius_m * radius_m
 
-    initial = %{rows: [], dead_macros: [], dead_micros: [], dead_fine_bricks: [], state: state}
+    initial = %{
+      rows: [],
+      dead_macros: [],
+      dead_micros: [],
+      dead_fine_bricks: [],
+      energy_consumed_j: 0.0,
+      state: state
+    }
 
-    for x <- x0..x1, y <- y0..y1, z <- z0..z1, reduce: initial do
-      acc ->
-        cell = {x, y, z}
-        # 宏格包围盒到球心的最短距离平方初筛
-        dx = clamp_dist(cx, x * 1.0, x + 1.0)
-        dy = clamp_dist(cy, y * 1.0, y + 1.0)
-        dz = clamp_dist(cz, z * 1.0, z + 1.0)
+    res =
+      for x <- x0..x1, y <- y0..y1, z <- z0..z1, reduce: initial do
+        acc ->
+          cell = {x, y, z}
+          # 宏格包围盒到球心的最短距离平方初筛
+          dx = clamp_dist(cx, x * 1.0, x + 1.0)
+          dy = clamp_dist(cy, y * 1.0, y + 1.0)
+          dz = clamp_dist(cz, z * 1.0, z + 1.0)
 
-        if dx * dx + dy * dy + dz * dz > r2 or not Edits.valid_edit_coord?(cell) or
-             not cell_writable?(acc.state, principal, cell) do
-          acc
-        else
-          eval_blast_macro(acc, cell, center_m, radius_m, energy_j, action)
-        end
-    end
+          if dx * dx + dy * dy + dz * dz > r2 or not Edits.valid_edit_coord?(cell) or
+               not cell_writable?(acc.state, principal, cell) do
+            acc
+          else
+            eval_blast_macro(acc, cell, center_m, radius_m, energy_j, action)
+          end
+      end
+
+    %{res | energy_consumed_j: min(energy_j * 1.0, res.energy_consumed_j)}
   end
 
   defp eval_blast_macro(acc, {x, y, z} = cell, {cx, cy, cz} = center_m, radius_m, energy_j, action) do
@@ -111,12 +121,20 @@ defmodule VoxelRegion.World.DamageDistribution do
                 %{acc | state: next_s}
               else
                 hp = max(0.0, row.hp - dmg)
+                applied = row.hp - hp
+                spent_j = acc.energy_consumed_j + applied * @j_per_hp
                 updated = %{row | hp: hp, seq: next_s.seq + 1, request_id: 0}
 
                 if hp == 0.0 do
-                  %{acc | state: next_s, rows: [%{updated | flags: 1} | acc.rows], dead_macros: [cell | acc.dead_macros]}
+                  %{
+                    acc
+                    | state: next_s,
+                      energy_consumed_j: spent_j,
+                      rows: [%{updated | flags: 1} | acc.rows],
+                      dead_macros: [cell | acc.dead_macros]
+                  }
                 else
-                  %{acc | state: next_s, rows: [updated | acc.rows]}
+                  %{acc | state: next_s, energy_consumed_j: spent_j, rows: [updated | acc.rows]}
                 end
               end
 
@@ -168,19 +186,31 @@ defmodule VoxelRegion.World.DamageDistribution do
             inner
           else
             hp = max(0.0, row.hp - dmg)
+            applied = row.hp - hp
+            spent_j = inner.energy_consumed_j + applied * @j_per_hp
             updated = %{row | hp: hp, seq: inner.state.seq + 1, request_id: 0}
 
             cond do
               hp > 0.0 ->
-                %{inner | rows: [updated | inner.rows]}
+                %{inner | energy_consumed_j: spent_j, rows: [updated | inner.rows]}
 
               fine? ->
                 entry = %{micro: micro, owner: owner, material: mat_id, fine_brick: target.fine_brick}
-                %{inner | rows: [%{updated | flags: 1} | inner.rows], dead_fine_bricks: [entry | inner.dead_fine_bricks]}
+                %{
+                  inner
+                  | energy_consumed_j: spent_j,
+                    rows: [%{updated | flags: 1} | inner.rows],
+                    dead_fine_bricks: [entry | inner.dead_fine_bricks]
+                }
 
               true ->
                 entry = %{micro: micro, owner: owner, material: mat_id}
-                %{inner | rows: [%{updated | flags: 1} | inner.rows], dead_micros: [entry | inner.dead_micros]}
+                %{
+                  inner
+                  | energy_consumed_j: spent_j,
+                    rows: [%{updated | flags: 1} | inner.rows],
+                    dead_micros: [entry | inner.dead_micros]
+                }
             end
           end
         end
@@ -334,7 +364,10 @@ defmodule VoxelRegion.World.DamageDistribution do
 
   defp best_multiplier(material, action) do
     material["responses"]
-    |> Enum.filter(fn r -> action == r["action"] or String.starts_with?(action, r["action"] <> ".") end)
+    |> Enum.filter(fn r ->
+      ra = r["action"]
+      action == ra or String.starts_with?(action, ra <> ".") or String.starts_with?(ra, action <> ".")
+    end)
     |> Enum.map(&(&1["multiplier"] * 1.0))
     |> Enum.max(fn -> 0.0 end)
   end

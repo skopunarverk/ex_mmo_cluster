@@ -138,6 +138,9 @@ defmodule MmoContracts.VoxelMaterialCatalog do
   """
   def natural_vegetation?(id), do: trunk?(id) or foliage?(id) or id in 65..73
 
+  @doc "全局系统功能：与客户端 MaterialIsTransparent 逐 ID 一致的透明材质集合。"
+  def transparent?(id), do: id in [20, 21, 44, 50, 74, 87]
+
   @doc "ReduceCellV2 水平薄层资格：非空、非液体、非透明、非自然植被层；不等同移动阻挡。"
   def lod_dry_sheet?(id) do
     id != 0 and id not in [20, 21, 22, 44, 50, 74, 87] and not natural_vegetation?(id)

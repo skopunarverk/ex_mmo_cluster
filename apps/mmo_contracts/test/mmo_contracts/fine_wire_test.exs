@@ -165,6 +165,28 @@ defmodule MmoContracts.FineWireTest do
     bad_raw = <<prefix::binary, 0b0000_0101, 2, 0::16-little, 0::16-little>>
     bad_bytes = Codec.encode_payload(0, {0, 0, 0}, 5, 2, bad_raw, 15)
     assert {:error, :invalid_payload} = Payload.decode(bad_bytes)
+
+    # P1-4 对称校验：透明材质（44=Glass）必须被 Fine.decode 拒收
+    trans_def = <<@id::binary, 1, @mask::binary, 44::16-little>>
+    trans_row = <<1::64-little, 0::32, 0::16, 0::192, 0, 0>>
+    trans_seg = <<2, 1::16-little, trans_def::binary, 1::16-little, trans_row::binary>>
+    assert {:error, :invalid_payload} = Payload.decode(bytes(trans_seg))
+
+    # P1-4 对称校验：单 chunk 超过 256 件 Fine 实例必须被 Fine.valid?/2 拒收
+    over_chunk =
+      for i <- 1..257, into: %{} do
+        {{i, 0},
+         %{
+           definition_id: @id,
+           anchor: {rem(i, 16), div(i, 16), 0},
+           orientation: 0,
+           parent_id: {0, 0},
+           component_slot: 0,
+           fine: %{flags: 1, mask: @mask, representatives: [11]}
+         }}
+      end
+
+    refute Fine.valid?(over_chunk, %{level: 0, region: {0, 0, 0}, seq: 300})
   end
 
   test "Phase 2 Solid 标志位、跨区覆盖与同类冲突校验" do

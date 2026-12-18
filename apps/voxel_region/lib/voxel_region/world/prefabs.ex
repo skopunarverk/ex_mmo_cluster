@@ -255,16 +255,24 @@ defmodule VoxelRegion.World.Prefabs do
                  {:ok, value} do
               Map.update(d, m, n, &(&1 + n))
             else
-              row = %{
-                micro: Prefab.micro_coord(cell, slot),
-                granularity: 1,
-                incarnation: elem(owner, 0),
-                owner: owner,
-                material: m
-              }
+              free_author_local? =
+                local_damage_owner?(before, owner) and
+                  Map.get(Map.get(before.instances, owner, %{}), :placed_by) == nil
 
-              recovered = Tools.recover_units(before, row, n)
-              Map.update(d, m, recovered, &(&1 + recovered))
+              if free_author_local? do
+                d
+              else
+                row = %{
+                  micro: Prefab.micro_coord(cell, slot),
+                  granularity: 1,
+                  incarnation: elem(owner, 0),
+                  owner: owner,
+                  material: m
+                }
+
+                recovered = Tools.recover_units(before, row, n)
+                Map.update(d, m, recovered, &(&1 + recovered))
+              end
             end
           end)
 
@@ -768,12 +776,16 @@ defmodule VoxelRegion.World.Prefabs do
 
     case result do
       {:ok, next} ->
-        # Phase 3 冻结不可变破坏粒度：无动态机构且初始微格数 > 16 的普通微格叶子统一走 granularity: 1 局部破坏。
-        is_mechanism = Map.get(definition.definition, :mechanism) != nil
-
+        # Phase 3 冻结不可变破坏粒度：按每个节点自身定义判定动态机构，无动态机构且初始微格数 > 16 的普通微格叶子统一走 granularity: 1 局部破坏。
         instances =
           Enum.reduce(nodes, next.instances, fn {owner, instance, cells}, acc ->
-            local_dmg = not is_mechanism and length(cells) > 16
+            node_def = Map.get(next.prefabs, instance.definition_id, definition)
+
+            node_mechanism? =
+              Map.has_key?(next.mechanisms, owner) or
+                (is_map(node_def) and Map.get(Map.get(node_def, :definition, %{}), :mechanism) != nil)
+
+            local_dmg = not node_mechanism? and length(cells) > 16
 
             rec =
               instance

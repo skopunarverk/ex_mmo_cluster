@@ -415,10 +415,13 @@ defmodule VoxelRegion.World.Parcel do
             with true <- VoxelRegion.Prefab.Fine.official?(def_id) and Map.has_key?(p.definitions, def_id) and Map.has_key?(state.prefabs, def_id) || {:error, :fine_unsupported},
                  expected = state.prefabs[def_id].summary.fine,
                  true <- row_fine == expected || {:error, :fine_unsupported},
+                 true <- valid_fine_damaged_mask?(expected, Map.get(i, :fine_damaged_mask)) || {:error, :fine_unsupported},
                  a = shift(i.anchor,offset),
-                 {:ok,_,cells}<-Fine.footprint(expected,a,o),
-                 true<-Enum.all?([elem(VoxelRegion.Prefab.macro_slot(a),0)|cells],&inside?(&1,target)) do
-              {:cont,{:ok,Map.put(acc,id,%{i|anchor: a})}}
+                 shifted_row = %{i | anchor: a},
+                 {:ok,_,_}<-Fine.footprint(expected,a,o),
+                 cells = Fine.macros(shifted_row),
+                 true<-cells != [] and Enum.all?([elem(VoxelRegion.Prefab.macro_slot(a),0)|cells],&inside?(&1,target)) do
+              {:cont,{:ok,Map.put(acc,id,shifted_row)}}
             else
               false -> {:halt,{:error,{:instance_crosses_boundary,id}}}
               error -> {:halt,error}
@@ -428,6 +431,15 @@ defmodule VoxelRegion.World.Parcel do
         with {:ok,rows}<-shifted,{:ok, _}<-Fine.admit(state,Map.values(rows),removed),do: {:ok,old,rows}
     end
   end
+
+  defp valid_fine_damaged_mask?(_expected, nil), do: true
+
+  defp valid_fine_damaged_mask?(%{flags: 0, mask: <<def_int::little-512>>}, <<dm_int::little-512>>) do
+    import Bitwise
+    dm_int != 0 and band(dm_int, bnot(def_int)) == 0 and bxor(def_int, dm_int) != 0
+  end
+
+  defp valid_fine_damaged_mask?(_, _), do: false
 
   defp static_trees(state, refined, macro_owners, inside?, error) do
     owners = for({_, slots} <- refined, {_, {_, owner}} <- slots, do: owner) ++ Map.values(macro_owners)
@@ -540,13 +552,28 @@ defmodule VoxelRegion.World.Parcel do
         Map.update(acc, m, state.material_units_per_micro, &(&1 + state.material_units_per_micro))
       end)
     end)
-    Enum.reduce(state.attachments, acc, fn {{_, _, p} = slot, {_, m}}, acc ->
-      if inside?(map3(p, &Integer.floor_div(&1, @micro)), box) do
-        n = Attachments.units([slot], state.properties)
-        Map.update(acc, m, n, &(&1 + n))
-      else
+    acc =
+      Enum.reduce(state.attachments, acc, fn {{_, _, p} = slot, {_, m}}, acc ->
+        if inside?(map3(p, &Integer.floor_div(&1, @micro)), box) do
+          n = Attachments.units([slot], state.properties)
+          Map.update(acc, m, n, &(&1 + n))
+        else
+          acc
+        end
+      end)
+
+    Enum.reduce(state.instances, acc, fn
+      {_id, %{fine: _, anchor: a} = row}, acc ->
+        if inside?(map3(a, &Integer.floor_div(&1, @micro)), box) do
+          Enum.reduce(Fine.raw_live_quantities(state, row), acc, fn {m, n}, inner ->
+            if n > 0, do: Map.update(inner, m, n, &(&1 + n)), else: inner
+          end)
+        else
+          acc
+        end
+
+      _, acc ->
         acc
-      end
     end)
   end
 

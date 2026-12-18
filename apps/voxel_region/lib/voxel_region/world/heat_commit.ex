@@ -38,6 +38,12 @@ defmodule VoxelRegion.World.HeatCommit do
     removed_micros = Enum.uniq(removed_micros ++ dead_g1_micros)
     fine_removed_bricks = Map.get(commit, :fine_removed_bricks, []) ++ dead_g1_fine
 
+    {pruned_micros, pruned_fine} =
+      VoxelRegion.World.DebrisPruner.prune_after_removals(state, :system, removed_micros, fine_removed_bricks)
+
+    removed_micros = Enum.uniq(removed_micros ++ Enum.map(pruned_micros, & &1.micro))
+    fine_removed_bricks = fine_removed_bricks ++ pruned_fine
+
     result =
       cond do
         dead == [] and removed_micros == [] and fine_removed_bricks == [] and map_size(phase_changes) > 0 ->

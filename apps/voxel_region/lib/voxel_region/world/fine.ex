@@ -314,7 +314,7 @@ defmodule VoxelRegion.World.Fine do
     end
   end
 
-  @doc "返回单颗砖的精确整数材料单位（按 `u_per_micro` 与可选燃烧剩余燃料折算）。"
+  @doc "返回单颗砖的精确整数材料单位（按 `u_per_micro` 与代表材质行上的燃烧剩余燃料统一折算全部可燃材质）。"
   def brick_units(state, row, owner_id, micro, brick_bit_idx) do
     u = Map.get(row, :units_per_micro, state.material_units_per_micro)
 
@@ -322,11 +322,25 @@ defmodule VoxelRegion.World.Fine do
       {:error, :fine_unsupported}
     else
       per_fine = div(u, 512)
-      counts = brick_counts(row, brick_bit_idx)
+      f = row.fine
+      def_bricks = Wire.bricks(f.mask)
+
+      rank =
+        Enum.find_index(def_bricks, fn {bx, by, bz} ->
+          bx + 8 * (by + 8 * bz) == brick_bit_idx
+        end)
+
+      counts =
+        case {rank, Map.get(f, :brick_counts)} do
+          {r, list} when is_integer(r) and is_list(list) -> Enum.at(list, r, %{})
+          {r, _} when is_integer(r) -> %{Enum.at(f.representatives, r) => 512}
+          _ -> %{}
+        end
+
       total_fine = Enum.sum(Map.values(counts))
       mass_frac = total_fine / 512.0
       {birth, _} = owner_id
-      rep_mat = elem(Enum.max_by(counts, fn {m, c} -> {c, -m} end, fn -> {0, 0} end), 0)
+      rep_mat = if is_integer(rank), do: Enum.at(f.representatives, rank, 0), else: 0
 
       dmg_target = %{
         micro: micro,
@@ -338,14 +352,58 @@ defmodule VoxelRegion.World.Fine do
         mass_fraction: mass_frac
       }
 
+      dmg_row = Map.get(state.damage, VoxelRegion.Damage.key(dmg_target))
+      rep_spec = state.properties && Map.get(state.properties.materials, rep_mat)
+
+      fuel_ratio =
+        if dmg_row != nil and Map.has_key?(dmg_row, :remaining_fuel_j) and rep_spec != nil do
+          vol = Canonical.combustion_volume(state, dmg_target)
+          cap = VoxelRegion.Combustion.capacity_j(rep_spec, vol)
+          if cap > 0, do: max(0.0, min(1.0, dmg_row.remaining_fuel_j / cap)), else: 0.0
+        else
+          nil
+        end
+
       units =
         Map.new(counts, fn {m, n} ->
           raw_units = n * per_fine
-          recovered = Tools.recover_units(state, %{dmg_target | material: m}, raw_units)
+          m_spec = state.properties && Map.get(state.properties.materials, m)
+
+          recovered =
+            if fuel_ratio != nil and m_spec != nil and VoxelRegion.Combustion.combustible?(m_spec) do
+              floor(raw_units * fuel_ratio)
+            else
+              raw_units
+            end
+
           {m, recovered}
         end)
 
       {:ok, units}
+    end
+  end
+
+  @doc "按 `live_mask` 计算 Fine64 实例当前在世精格的原始精确整数材料量（不含燃料折算，供 Parcel 净差记账）。"
+  def raw_live_quantities(state, row) do
+    u = Map.get(row, :units_per_micro, state.material_units_per_micro)
+
+    if rem(u, 512) != 0 do
+      %{}
+    else
+      per_fine = div(u, 512)
+
+      if solid?(row) do
+        Enum.reduce(live_brick_entries(row), %{}, fn {_micro, _mat, brick_idx, _mass}, acc ->
+          Enum.reduce(brick_counts(row, brick_idx), acc, fn {m, n}, inner ->
+            Map.update(inner, m, n * per_fine, &(&1 + n * per_fine))
+          end)
+        end)
+      else
+        case quantities(row.fine, u) do
+          {:ok, map} -> map
+          _ -> %{}
+        end
+      end
     end
   end
 

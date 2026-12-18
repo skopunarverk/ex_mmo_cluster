@@ -410,7 +410,19 @@ defmodule VoxelRegion.World.Projectiles do
         }
 
         macros = for t <- dead, t.granularity == 0, do: {VoxelRegion.Damage.macro(t), 0}
-        removed_micros = for t <- dead, t.granularity == 1, do: t.micro
+
+        dead_g1_fine =
+          for t <- dead, t.granularity == 1, Map.has_key?(t, :fine_brick),
+              do: %{micro: t.micro, owner: t.owner, material: t.material, fine_brick: t.fine_brick}
+
+        dead_g1_micros =
+          for t <- dead, t.granularity == 1, not Map.has_key?(t, :fine_brick), do: t.micro
+
+        {pruned_micros, pruned_fine} =
+          VoxelRegion.World.DebrisPruner.prune_after_removals(state, :system, dead_g1_micros, dead_g1_fine)
+
+        removed_micros = Enum.uniq(dead_g1_micros ++ Enum.map(pruned_micros, & &1.micro))
+        fine_removed_bricks = dead_g1_fine ++ pruned_fine
         owners = MapSet.new(for t <- dead, t.granularity == 2, do: t.owner)
         attachments = MapSet.new(for t <- dead, t.granularity == 3, do: t.incarnation)
 
@@ -418,6 +430,7 @@ defmodule VoxelRegion.World.Projectiles do
           %{property_states: rows}
           |> Map.merge(clean)
           |> then(&if(removed_micros != [], do: Map.put(&1, :removed_micros, removed_micros), else: &1))
+          |> then(&if(fine_removed_bricks != [], do: Map.put(&1, :fine_removed_bricks, fine_removed_bricks), else: &1))
 
         {:ok, next} =
           VoxelRegion.World.Liquids.commit_liquid(

@@ -477,7 +477,7 @@ defmodule VoxelRegion.World.Tools do
           property_state(
             state,
             %{target | granularity: granularity}
-            |> Map.take([:micro, :granularity, :incarnation, :owner, :material])
+            |> Map.take([:micro, :granularity, :incarnation, :owner, :material, :fine_brick, :mass_fraction])
           )
 
         row = Map.put(row, :request_id, request.request_id)
@@ -642,22 +642,31 @@ defmodule VoxelRegion.World.Tools do
           ids = MapSet.new([target.owner])
           cells = micro_owner_cells(state, ids)
 
-          amounts =
-            for cell <- cells,
-                {slot, {material, owner}} <- Map.fetch!(state.refined, cell),
-                owner == target.owner and material in state.production_materials,
-                reduce: %{} do
-              counts ->
-                row = %{
-                  micro: Prefab.micro_coord(cell, slot),
-                  granularity: 1,
-                  incarnation: elem(owner, 0),
-                  owner: owner,
-                  material: material
-                }
+          # 免费作者结构件（local_damage == true 且 placed_by == nil）拆收一律 0 返料
+          free_author_local? =
+            local_damage_owner?(state, target.owner) and
+              Map.get(Map.get(state.instances, target.owner, %{}), :placed_by) == nil
 
-                units = recover_units(state, row, state.material_units_per_micro)
-                Map.update(counts, material, units, &(&1 + units))
+          amounts =
+            if free_author_local? do
+              %{}
+            else
+              for cell <- cells,
+                  {slot, {material, owner}} <- Map.fetch!(state.refined, cell),
+                  owner == target.owner and material in state.production_materials,
+                  reduce: %{} do
+                counts ->
+                  row = %{
+                    micro: Prefab.micro_coord(cell, slot),
+                    granularity: 1,
+                    incarnation: elem(owner, 0),
+                    owner: owner,
+                    material: material
+                  }
+
+                  units = recover_units(state, row, state.material_units_per_micro)
+                  Map.update(counts, material, units, &(&1 + units))
+              end
             end
 
           {state, balances} =
@@ -727,9 +736,8 @@ defmodule VoxelRegion.World.Tools do
 
       {:ok, %{rows: rows, dead_micros: dead_micros, dead_fine_bricks: dead_fine_bricks}} ->
         # 构造主破坏后的候选状态，运行有界微渣清理（K_max=16，四柱吊脚楼/桥梁/浮空岛早停保护）
-        cand = apply_candidate_micro_removals(state, dead_micros, dead_fine_bricks)
-        removed_coords = Enum.map(dead_micros, & &1.micro) ++ Enum.map(dead_fine_bricks, & &1.micro)
-        {pruned_micros, pruned_fine} = VoxelRegion.World.DebrisPruner.prune(cand, principal, removed_coords)
+        {pruned_micros, pruned_fine} =
+          VoxelRegion.World.DebrisPruner.prune_after_removals(state, principal, dead_micros, dead_fine_bricks)
 
         all_micros = dead_micros ++ pruned_micros
         all_fine = dead_fine_bricks ++ pruned_fine
@@ -759,29 +767,14 @@ defmodule VoxelRegion.World.Tools do
     end
   end
 
-  defp apply_candidate_micro_removals(state, dead_micros, dead_fine_bricks) do
-    state =
-      Enum.reduce(dead_micros, state, fn %{micro: micro}, s ->
-        {cell, slot} = Prefab.macro_slot(micro)
-
-        case Map.fetch(s.refined, cell) do
-          {:ok, refined} ->
-            slots = VoxelRegion.RefinedSlots.to_map(refined) |> Map.delete(slot)
-            put_refined(s, cell, slots)
-
-          :error ->
-            s
-        end
-      end)
-
-    {state, _, _} = VoxelRegion.World.Fine.apply_brick_removals(state, dead_fine_bricks)
-    state
-  end
-
   defp settle_local_removals(state, cid, micros, fine_bricks) do
     micro_amounts =
       Enum.reduce(micros, %{}, fn %{micro: micro, owner: owner, material: mat}, acc ->
-        if mat in state.production_materials do
+        free_author_local? =
+          local_damage_owner?(state, owner) and
+            Map.get(Map.get(state.instances, owner, %{}), :placed_by) == nil
+
+        if mat in state.production_materials and not free_author_local? do
           row = %{micro: micro, granularity: 1, incarnation: elem(owner, 0), owner: owner, material: mat}
           units = recover_units(state, row, state.material_units_per_micro)
           if units > 0, do: Map.update(acc, mat, units, &(&1 + units)), else: acc

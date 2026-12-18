@@ -61,7 +61,7 @@ flowchart TD
 | 目标类型 | 冻结 `local_damage` | 损伤/涌现粒度 | 归零后果 | `action == 2` 主动拆收 | `0x7C` 替换 |
 |---|---|---|---|---|---|
 | 地形/建筑宏格 | — | `granularity: 0` | 该 `1 m` 宏格置空气 `0` | 仅限有 `owner` 构件宏格 | 不适用 |
-| 普通结构微格 Prefab（无 `mechanism` 且初始 `total_micros > 16`） | **`true`** | **`granularity: 1`** | 经 `removed_micros` 仅删归零微格；末格移除时退休实例 | 按当前存活微格逐格折算返料（含剩余燃料） | 仅限完好件；已受损拒 `:instance_damaged` |
+| 普通结构微格 Prefab（无 `mechanism` 且初始 `total_micros > 16`） | **`true`** | **`granularity: 1`** | 经 `removed_micros` 仅删归零微格；末格移除时退休实例 | 按当前存活微格逐格折算返料（含剩余燃料，作者件 0 返料） | 按当前存活槽净差结算允许替换（保留相变路径语义） |
 | **Fine64 Solid** | **`true`** | **`granularity: 1`**（每颗存活 `1/8 m` 砖） | 置位 `fine_damaged_mask` 移除该砖；`live_mask == 0` 时墓碑退休实例 | 按 `live_mask` 存活砖逐砖折算返料（含剩余燃料） | **仅限完好件；已受损拒 `:instance_damaged`** |
 | **Fine64 Decor** | `false` | 整件（非阻挡） | 仅显式拆/换，不参与碰撞与普通热/破坏 | Phase 1–2 整件拆收 | 沿 Phase 2 同类替换 |
 | 精密机构（`mechanism != nil`）与小摆件（无 `mechanism` 且初始 `total_micros <= 16`） | `false` | `granularity: 2`（整件） | 血空整件移除，不留悬空把手或残缺运转机构 | 整件拆收 | 沿既有行为 |

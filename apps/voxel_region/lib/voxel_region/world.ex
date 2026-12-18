@@ -3751,16 +3751,12 @@ defmodule VoxelRegion.World do
         "fallback_mj=#{plan.fallback_mj} targets=#{length(plan.deliveries)} shields=#{length(shield_obstacles)}"
     )
 
-    # 未分配给任何目标的预留机械份额立即退回灵炁辐射账并随热账提交落盘，避免冷重启丢退款；
+    # 未分配给人物目标的预留机械份额先供给体素跨尺度统一爆破断裂（与人物冲击波互斥记账，零双重造能），
+    # 剩余未消耗额再退回灵炁辐射账并随同笔事务落盘，避免冷重启丢退款；
     # 已交付分项仅在目标真实接纳回执到达时记账，避免拒绝后与 fallback 重复统计。
     state =
       if state.thermal != nil and plan.fallback_mj > 0 do
-        thermal =
-          state.thermal
-          |> refund_burst_mech_to_radiation(plan.fallback_mj)
-          |> Thermal.ledger(:burst_mech_fallback_j, plan.fallback_mj / 1000)
-
-        HeatCommit.thermal_commit(%{state | thermal: thermal}, [], %{})
+        apply_burst_voxel_fracture_and_refund(state, burst, plan.fallback_mj)
       else
         state
       end
@@ -4110,6 +4106,87 @@ defmodule VoxelRegion.World do
   defp info({:retry_death_drop, input}, state), do: {:noreply, replay(input, state, 1)}
 
   defp info(_msg, state), do: {:noreply, state}
+
+  defp apply_burst_voxel_fracture_and_refund(%{properties: nil} = state, _burst, fallback_mj) do
+    thermal =
+      state.thermal
+      |> refund_burst_mech_to_radiation(fallback_mj)
+      |> Thermal.ledger(:burst_mech_fallback_j, fallback_mj / 1000)
+
+    HeatCommit.thermal_commit(%{state | thermal: thermal}, [], %{})
+  end
+
+  defp apply_burst_voxel_fracture_and_refund(state, burst, fallback_mj) do
+    blast =
+      VoxelRegion.World.DamageDistribution.blast_targets(
+        state,
+        :system,
+        burst.center,
+        burst.radius_m,
+        fallback_mj / 1000.0
+      )
+
+    state = blast.state
+
+    if blast.rows == [] do
+      thermal =
+        state.thermal
+        |> refund_burst_mech_to_radiation(fallback_mj)
+        |> Thermal.ledger(:burst_mech_fallback_j, fallback_mj / 1000)
+
+      HeatCommit.thermal_commit(%{state | thermal: thermal}, [], %{})
+    else
+      voxel_spent_mj = min(fallback_mj, round(blast.energy_consumed_j * 1000.0))
+      unspent_mj = max(0, fallback_mj - voxel_spent_mj)
+
+      thermal =
+        state.thermal
+        |> refund_burst_mech_to_radiation(unspent_mj)
+        |> then(fn th ->
+          if unspent_mj > 0, do: Thermal.ledger(th, :burst_mech_fallback_j, unspent_mj / 1000), else: th
+        end)
+
+      {pruned_micros, pruned_fine} =
+        VoxelRegion.World.DebrisPruner.prune_after_removals(
+          state,
+          :system,
+          blast.dead_micros,
+          blast.dead_fine_bricks
+        )
+
+      all_micros = Enum.uniq(Enum.map(blast.dead_micros, & &1.micro) ++ Enum.map(pruned_micros, & &1.micro))
+      all_fine = blast.dead_fine_bricks ++ pruned_fine
+      macros = Enum.map(blast.dead_macros, &{&1, 0})
+
+      next_damage =
+        Enum.reduce(blast.rows, state.damage, fn r, acc -> Map.put(acc, VoxelRegion.Damage.key(r), r) end)
+
+      next_state = %{state | damage: next_damage, thermal: thermal}
+
+      if macros == [] and all_micros == [] and all_fine == [] do
+        HeatCommit.thermal_commit(next_state, blast.rows, %{})
+      else
+        settlement =
+          %{property_states: blast.rows, thermal: thermal}
+          |> then(&if(all_micros != [], do: Map.put(&1, :removed_micros, all_micros), else: &1))
+          |> then(&if(all_fine != [], do: Map.put(&1, :fine_removed_bricks, all_fine), else: &1))
+
+        case Liquids.commit_liquid(next_state, :system, %{}, settlement, macros) do
+          {:ok, committed} ->
+            committed
+
+          {:error, reason} ->
+            Logger.error("voxel_burst_fracture_rejected seq=#{state.seq} reason=#{inspect(reason)}")
+            refund_thermal =
+              state.thermal
+              |> refund_burst_mech_to_radiation(fallback_mj)
+              |> Thermal.ledger(:burst_mech_fallback_j, fallback_mj / 1000)
+
+            HeatCommit.thermal_commit(%{state | thermal: refund_thermal}, [], %{})
+        end
+      end
+    end
+  end
 
   defp refund_burst_mech_to_radiation(thermal, 0), do: thermal
 

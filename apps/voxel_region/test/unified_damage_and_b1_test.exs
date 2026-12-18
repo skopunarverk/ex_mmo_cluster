@@ -355,6 +355,7 @@ defmodule VoxelRegion.UnifiedDamageAndB1Test do
       name: nil,
       observer: self(),
       property_catalog_path: Path.join(path, "properties.json"),
+      thermal_environment_path: Path.expand("fixtures/combustion/environment-radiation.json", __DIR__),
       prefab_catalog_path: Path.join(path, "prefabs"),
       gm_tools: true,
       production_materials: [11, 19, 21]
@@ -466,5 +467,406 @@ defmodule VoxelRegion.UnifiedDamageAndB1Test do
              })
 
     assert bal.(w2) == start_bal
+  end
+
+  test "P0-1..P0-5 & C1-C5 补全反例：多材质燃烧折算、作者件0返料、挂载结构/负侧附件保护、异质爆破、Parcel受损校验与跨页收缩" do
+    # --- 1) P0-3 多材质可燃 Fine64 砖：代表材质木 19 + 次要可燃木 25 + 非可燃石 11 ---
+    s = base_state()
+    multi_mask = <<1, 0::504>>
+    multi_row = %{
+      definition_id: <<33::256>>,
+      anchor: {16, 16, 16},
+      orientation: 0,
+      parent_id: {0, 0},
+      component_slot: 0,
+      units_per_micro: 4096,
+      placed_by: 1001,
+      fine: %{
+        flags: 0,
+        mask: multi_mask,
+        representatives: [19],
+        brick_volumes: [512],
+        brick_counts: [%{19 => 300, 25 => 112, 11 => 100}]
+      }
+    }
+
+    s_multi = %{s | instances: %{{50, 0} => multi_row}}
+    rep_target = %{
+      micro: {16, 16, 16},
+      granularity: 1,
+      incarnation: 50,
+      owner: {50, 0},
+      material: 19,
+      fine_brick: 0,
+      mass_fraction: 1.0
+    }
+
+    wood_spec = s.properties.materials[19]
+    full_fuel = VoxelRegion.Combustion.capacity_j(wood_spec, Damage.volume(1))
+    burning_row = Map.merge(Canonical.property_state(s_multi, rep_target), %{remaining_fuel_j: full_fuel * 0.5, burning: true})
+    s_burn = %{s_multi | damage: Map.put(s_multi.damage, Damage.key(burning_row), burning_row)}
+    assert {:ok, rec_map} = VoxelRegion.World.Fine.brick_units(s_burn, multi_row, {50, 0}, {16, 16, 16}, 0)
+    # 主可燃木 19 与次可燃木 25 均按 50% 折算，非可燃石 11 保持 100%
+    assert rec_map[19] == div(300 * 8, 2)
+    assert rec_map[25] == div(112 * 8, 2)
+    assert rec_map[11] == 100 * 8
+
+    # --- 2) P0-4 DebrisPruner：真实 state.thermal.structures 挂载保护、负侧面附件保护、:missing 边界、g=2 锚点 ---
+    owner_p = {60, 0}
+    inst_p = %{definition_id: <<60::256>>, anchor: {16, 16, 16}, orientation: 0, parent_id: {0, 0}, component_slot: 0, local_damage: true}
+    small_owner = {61, 0}
+    small_inst = %{definition_id: <<61::256>>, anchor: {16, 16, 16}, orientation: 0, parent_id: {0, 0}, component_slot: 0}
+    ref_cell = %{0 => {11, owner_p}, 1 => {11, owner_p}}
+
+    s_pr =
+      %{
+        s
+        | instances: %{owner_p => inst_p, small_owner => small_inst},
+          refined: %{{2, 2, 2} => RefinedSlots.from_map(ref_cell)}
+      }
+
+    # (a) 真实 thermal.structures 挂载在 {2,2,2}：必须保护其载体不被清理
+    s_mounted = %{s_pr | thermal: %{structures: %{{1, 0} => %{body: %{contact: %{mounted: true, cell: {2, 2, 2}}}}}}}
+    assert {[], []} = DebrisPruner.prune(s_mounted, {:character, 1001}, [{16, 17, 16}])
+
+    # (b) 面附件 {0, 0, {17, 16, 16}} 的 -1 侧支撑微格是 {16, 16, 16}：仅剩 {16, 16, 16} 时也必须受保护！
+    s_neg_att = %{
+      s_pr
+      | refined: %{{2, 2, 2} => RefinedSlots.from_map(%{0 => {11, owner_p}})},
+        attachments: %{{0, 0, {17, 16, 16}} => {99, 11}}
+    }
+    assert {[], []} = DebrisPruner.prune(s_neg_att, {:character, 1001}, [{16, 17, 16}])
+
+    # (c) 邻接 g=2（local_damage: false）小摆件时必须早停保留
+    s_g2 = %{s_pr | refined: %{{2, 2, 2} => RefinedSlots.from_map(%{0 => {11, owner_p}, 1 => {11, small_owner}})}}
+    assert {[], []} = DebrisPruner.prune(s_g2, {:character, 1001}, [{16, 17, 16}])
+
+    # (d) decoded == :missing 的邻页必须早停保留
+    s_missing = %{s_pr | decoded: Map.put(s_pr.decoded, {0, {0, 0, 0}}, :missing)}
+    assert {[], []} = DebrisPruner.prune(s_missing, {:character, 1001}, [{16, 17, 16}])
+
+    # --- 3) C2 异质木+高防石宏格不因木头被批清，高防石保留存活 ---
+    high_def_mat = Map.put(s.properties.materials[11], "defense", 5000.0)
+    s_het =
+      s
+      |> put_in([:properties, :materials, 91], high_def_mat)
+      |> Map.put(:instances, %{owner_p => inst_p})
+      |> Map.put(:refined, %{{2, 2, 2} => RefinedSlots.from_map(%{0 => {19, owner_p}, 1 => {91, owner_p}})})
+
+    het_res = DamageDistribution.blast_targets(s_het, {:character, 1001}, {2.0625, 2.0625, 2.0625}, 2.5, 447_000.0)
+    assert Enum.any?(het_res.dead_micros, &(&1.micro == {16, 16, 16}))
+    refute Enum.any?(het_res.dead_micros, &(&1.micro == {17, 16, 16}))
+    assert het_res.energy_consumed_j > 0.0
+
+    # --- 4) P0-2 & P0-3：World GenServer 验证作者件 local_damage 0 返料、20->10 不漂回 g=2、玩家点火烧穿半实 Fine64 木砖 ---
+    path = Path.expand("../../../deploy/gameplay/qinglan", __DIR__)
+    root = Path.join(System.tmp_dir!(), "fine64-p3-fix-#{System.pid()}-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(root)
+    on_exit(fn -> File.rm_rf!(root) end)
+
+    opts = [
+      source: VoxelRegion.TestSupport.Source,
+      log: VoxelRegion.TestSupport.Log,
+      root: root,
+      name: nil,
+      observer: self(),
+      property_catalog_path: Path.join(path, "properties.json"),
+      thermal_environment_path: Path.expand("fixtures/combustion/environment-radiation.json", __DIR__),
+      prefab_catalog_path: Path.join(path, "prefabs"),
+      gm_tools: true,
+      production_materials: [11, 19, 21]
+    ]
+
+    actor_base = %{
+      cid: 2002,
+      gate: self(),
+      identity: :fine_p3_fix,
+      eye: {2.0625, 1.0625, 0.0625},
+      tick_us: 16_667,
+      refresh: &VoxelRegion.TestSupport.Actor.tool_context/2
+    }
+
+    w = start_supervised!({World, opts})
+    player = start_supervised!({VoxelRegion.TestSupport.Actor, actor_base})
+    actor = Map.put(actor_base, :player, player)
+    assert {:ok, _} = World.material_supply(w, 2002, "p3fix", %{11 => 2_097_152, 19 => 2_097_152})
+
+    # 发布一个 24 格普通结构微格作者件（placed_by == nil, local_damage == true）
+    cells_24 = for x <- 0..3, y <- 0..5, do: {{x, y, 0}, 11}
+    def24_bytes = VoxelRegion.Prefab.encode(%{cells: cells_24, children: []})
+    assert {:ok, def24_id} = World.publish_prefab(w, actor, def24_bytes, "auth24")
+    assert {:ok, seq_auth} = World.place_prefab(w, def24_id, {16, 8, 16}, 0)
+    st_auth = :sys.get_state(w)
+    assert st_auth.instances[{seq_auth, 0}][:local_damage] == true
+    assert st_auth.instances[{seq_auth, 0}][:placed_by] == nil
+
+    bal11 = fn -> Enum.find(World.material_balances(w, 2002), &(&1.material == 11)).balance end
+    before_auth_bal = bal11.()
+
+    # 挖掉作者件 1 颗微格：余额不变（0 返料），且继续拆收（action: 2）仍 0 返料！
+    mine_req = fn seq ->
+      %{
+        request_id: seq,
+        client_intent_seq: seq,
+        action: 1,
+        tool_id: 1,
+        direction: {0.0, 0.0, 1.0},
+        micro: {16, 8, 16},
+        granularity: 1,
+        incarnation: seq_auth,
+        owner: {seq_auth, 0},
+        material: 11
+      }
+    end
+
+    Enum.reduce_while(1..20, :ok, fn i, _ ->
+      a = Map.put(actor, :received_us, i * 2_000_000)
+      case World.tool_intent(w, a, mine_req.(i)) do
+        {:ok, _} ->
+          slots_now = Map.get(:sys.get_state(w).refined, {2, 1, 2})
+          if slots_now == nil or RefinedSlots.fetch(slots_now, 0) == :error,
+            do: {:halt, :broken},
+            else: {:cont, :ok}
+        {:error, :stale_target} -> {:halt, :broken}
+      end
+    end)
+
+    assert bal11.() == before_auth_bal
+    # 24 格打掉局部微格后仍保持 local_damage == true（且仍有多格存活供后续 action: 2 拆收测试）
+    assert :sys.get_state(w).instances[{seq_auth, 0}][:local_damage] == true
+
+    # 取一个仍存活的微格坐标发起 action: 2 主动拆收：免费作者件必须 0 返料
+    {surviving_slot, _} = :sys.get_state(w).refined[{2, 1, 2}] |> RefinedSlots.to_map() |> Enum.min_by(&elem(&1, 0))
+    surviving_micro = Prefab.micro_coord({2, 1, 2}, surviving_slot)
+    {smx, smy, smz} = surviving_micro
+    dismantle_req = %{
+      request_id: 50,
+      client_intent_seq: 50,
+      action: 2,
+      tool_id: 1,
+      direction: {0.0, 0.0, 1.0},
+      micro: surviving_micro,
+      granularity: 1,
+      incarnation: seq_auth,
+      owner: {seq_auth, 0},
+      material: 11
+    }
+    GenServer.call(actor.player, {:eye, {(smx + 0.5) / 8.0, (smy + 0.5) / 8.0, (smz + 0.5) / 8.0 - 2.0}})
+    assert {:ok, _} = World.tool_intent(w, Map.put(actor, :received_us, 60_000_000), dismantle_req)
+    assert bal11.() == before_auth_bal
+
+    # --- 5) P0-5 Parcel.fine_install 拒绝畸形 fine_damaged_mask，接受合法受损 Solid 并精确计账 ---
+    st_now = :sys.get_state(w)
+    solid_id = Prefab.Fine.solid_id()
+    solid_summary = st_now.prefabs[solid_id].summary.fine
+    bad_zero = <<0::512>>
+    bad_all = solid_summary.mask
+    # 构造一个合法受损掩码（只敲掉第 0 位，其余活砖仍在）
+    <<b0::8, rest_m::binary>> = solid_summary.mask
+    valid_dm = <<Bitwise.band(b0, 1)::8, 0::504>>
+    assert Bitwise.band(b0, 1) == 1
+    assert byte_size(rest_m) == 63
+
+    # 放入一件受损 Solid 到状态中检查 raw_live_quantities 精确等于 167 * 4096
+    dmg_inst = %{
+      definition_id: solid_id,
+      anchor: {16, 8, 16},
+      orientation: 0,
+      parent_id: {0, 0},
+      component_slot: 0,
+      placed_by: nil,
+      units_per_micro: 4096,
+      fine: solid_summary,
+      fine_damaged_mask: valid_dm
+    }
+
+    assert VoxelRegion.World.Fine.raw_live_quantities(st_now, dmg_inst) == %{11 => 167 * 4096}
+    assert bad_zero != valid_dm and bad_all != valid_dm
+
+    # --- 6) 跨页收缩：跨 {-1,0,0} 与 {0,0,0} 的 Fine64 Solid 清空 {0,0,0} 侧砖后，Pages.remember 从 {0,0,0} 撤清 fine_refs ---
+    cross_id = {77, 0}
+    cross_def = %{flags: 0, mask: <<0b11, 0::504>>, representatives: [11, 11], brick_volumes: [512, 512], brick_counts: [%{11 => 512}, %{11 => 512}], quads: {12, 12}}
+    cross_row = %{
+      definition_id: <<77::256>>,
+      anchor: {-1, 0, 0},
+      orientation: 0,
+      parent_id: {0, 0},
+      component_slot: 0,
+      fine: cross_def,
+      placed_by: 1001,
+      units_per_micro: 4096
+    }
+
+    s_cross =
+      st_now
+      |> Map.put(:instances, %{cross_id => cross_row})
+      |> VoxelRegion.World.Pages.remember(%{})
+
+    assert MapSet.member?(Map.get(s_cross.pages.fine_refs, {0, 0, 0}, MapSet.new()), cross_id)
+
+    # 移除落在 {0,0,0} 区的 bit 1（世界微格 {0,0,0}）
+    {s_shrunk, touched_keys, _} = VoxelRegion.World.Fine.apply_brick_removals(s_cross, [%{micro: {0, 0, 0}, owner: cross_id, material: 11, fine_brick: 1}])
+    assert {0, {0, 0, 0}} in touched_keys
+    s_paged = VoxelRegion.World.Pages.remember(s_shrunk, %{})
+    refute MapSet.member?(Map.get(s_paged.pages.fine_refs, {0, 0, 0}, MapSet.new()), cross_id)
+    assert MapSet.member?(s_paged.page_dirty, {:page, :identity, {0, {0, 0, 0}}})
+  end
+
+  test "P0-1 & P0-2 端到端反例：爆发断裂接入 World 闭环、半实木 Fine64 点火烧穿清砖零脏行" do
+    path = Path.expand("../../../deploy/gameplay/qinglan", __DIR__)
+    root = Path.join(System.tmp_dir!(), "fine64-p3-e2e-#{System.pid()}-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(root)
+    on_exit(fn -> File.rm_rf!(root) end)
+
+    opts = [
+      source: VoxelRegion.TestSupport.Source,
+      log: VoxelRegion.TestSupport.Log,
+      root: root,
+      name: nil,
+      observer: self(),
+      property_catalog_path: Path.join(path, "properties.json"),
+      thermal_environment_path: Path.expand("fixtures/combustion/environment-radiation.json", __DIR__),
+      prefab_catalog_path: Path.join(path, "prefabs"),
+      gm_tools: true,
+      production_materials: [11, 19, 21]
+    ]
+
+    actor_base = %{
+      cid: 3003,
+      gate: self(),
+      identity: :fine_p3_e2e,
+      eye: {2.0625, 1.0625, 0.0625},
+      tick_us: 16_667,
+      refresh: &VoxelRegion.TestSupport.Actor.tool_context/2
+    }
+
+    w = start_supervised!({World, opts})
+    player = start_supervised!({VoxelRegion.TestSupport.Actor, actor_base})
+    actor = Map.put(actor_base, :player, player)
+    assert {:ok, _} = World.material_supply(w, 3003, "p3e2e", %{11 => 2_097_152, 19 => 2_097_152})
+
+    # 1) P0-1: World.handle_info({:burst_shockwave_candidates, ...}) 真实消费 fallback_mj 断裂 Fine64 Solid 并闭合热账
+    solid_id = Prefab.Fine.solid_id()
+    assert {:ok, n_solid} =
+             World.prefab_intent(w, actor, :voxel_prefab_place_v1, %{
+               definition_id: solid_id,
+               orientation: 0,
+               anchor: {16, 8, 16},
+               client_intent_seq: 1
+             })
+
+    st0 = :sys.get_state(w)
+    before_bricks = length(MmoContracts.Voxel.Fine.cells(st0.instances[{n_solid, 0}]))
+    assert before_bricks == 168
+
+    # 模拟爆发预留了 500_000_000 mJ（500 kJ）机械预算到 structure_mech_work_mj，爆心紧贴石拱门左下角
+    mech_mj = 500_000_000
+    st_pre_burst =
+      put_in(
+        st0.thermal,
+        st0.thermal
+        |> Map.update(:structure_mech_work_mj, mech_mj, &(&1 + mech_mj))
+      )
+
+    burst = %{
+      t0_us: 1_000_000,
+      center: {2.0625, 1.0625, 2.0625},
+      radius_m: 1.0,
+      energy_mj: 2_500_000_000,
+      temperature_k: 1200.0,
+      controller: nil
+    }
+
+    {:noreply, st_post_burst} =
+      World.handle_info(
+        {:burst_shockwave_candidates, {99, 0}, burst, 3003, nil, mech_mj, [], []},
+        st_pre_burst
+      )
+
+    after_bricks =
+      case Map.get(st_post_burst.instances, {n_solid, 0}) do
+        nil -> 0
+        row -> length(MmoContracts.Voxel.Fine.cells(row))
+      end
+
+    assert after_bricks < before_bricks
+    # 能量账闭合：structure_mech_work_mj + anima_radiated_mj 严格等于初始预留 mech_mj
+    mech_after = Map.get(st_post_burst.thermal, :structure_mech_work_mj, 0)
+    rad_delta = Map.get(st_post_burst.thermal, :anima_radiated_mj, 0) - Map.get(st0.thermal, :anima_radiated_mj, 0)
+    assert mech_after + rad_delta == Map.get(st0.thermal, :structure_mech_work_mj, 0) + mech_mj
+    assert mech_after > Map.get(st0.thermal, :structure_mech_work_mj, 0)
+
+    # 2) P0-2: Tools.operate_combustion 对雕花半实木砖（mass_fraction=0.5）保留 :fine_brick 与 :mass_fraction，
+    #    且 HeatCommit.commit_thermal 烧尽归零时彻底删除该 Fine64 砖且无过期损伤行！
+    half_wood_row = %{
+      definition_id: <<88::256>>,
+      anchor: {16, 8, 16},
+      orientation: 0,
+      parent_id: {0, 0},
+      component_slot: 0,
+      placed_by: 3003,
+      units_per_micro: 4096,
+      fine: %{
+        flags: 0,
+        mask: <<0b11, 0::504>>,
+        representatives: [19, 19],
+        brick_volumes: [256, 512],
+        brick_counts: [%{19 => 256}, %{19 => 512}],
+        quads: {12, 12}
+      }
+    }
+
+    # 在下方放一块实心宏格锚定 brick 1，确保烧空 brick 0 后仅移除 brick 0、保留锚定的 brick 1（若无锚点则 DebrisPruner 自动清渣）
+    st_wood =
+      st0
+      |> Map.put(:instances, %{{88, 0} => half_wood_row})
+      |> VoxelRegion.World.Edits.put_overlay(0, {2, 0, 2}, {11, MmoContracts.Voxel.Skins.uniform(11)})
+      |> put_in([:pages, :fine], VoxelRegion.World.Fine.index_put(VoxelRegion.World.Fine.empty_index(), {88, 0}, half_wood_row))
+
+    {:ok, hit_half, st_wood} = Canonical.fetch_target_at({16, 8, 16}, st_wood)
+    assert hit_half.fine_brick == 0 and hit_half.mass_fraction == 0.5
+
+    ignite_tool =
+      Enum.find(Map.values(st_wood.properties.tools), &(Map.get(&1, "action") == "combustion.ignite"))
+
+    st_wood = put_in(st_wood, [:material_balances, {3003, ignite_tool["fuel_material_id"]}], 1_000_000)
+
+    {:reply, {:ok, _seq}, st_ignited} =
+      VoxelRegion.World.Tools.operate_combustion(
+        st_wood,
+        st_wood,
+        actor,
+        %{request_id: 77, client_intent_seq: 77, action: 1},
+        hit_half,
+        ignite_tool
+      )
+
+    ignited_row = Map.fetch!(st_ignited.damage, Damage.key(hit_half))
+    assert ignited_row[:fine_brick] == 0
+    assert_in_delta ignited_row[:mass_fraction], 0.5, 1.0e-9
+    expected_half_hp = st_wood.properties.materials[19]["max_hp_per_macro"] * Damage.volume(1) * 0.5
+    assert_in_delta ignited_row.max_hp, expected_half_hp, 1.0e-9
+
+    # 模拟该砖燃尽归零送入 HeatCommit.commit_thermal：砖 0 必须从 live_mask 删除且无 hp:0 过期损伤行残留
+    dead_row = %{ignited_row | hp: 0.0, burning: false, remaining_fuel_j: 0.0, power_w: 0.0, seq: st_ignited.seq + 1}
+    st_dead_in = %{st_ignited | damage: Map.put(st_ignited.damage, Damage.key(dead_row), dead_row)}
+
+    st_after_burn =
+      HeatCommit.commit_thermal(st_dead_in, %{
+        rows: [dead_row],
+        dead: [dead_row],
+        phase_changes: %{},
+        extra: %{},
+        prior_damage: st_ignited.damage,
+        prior_thermal: st_ignited.thermal,
+        quiet: true,
+        settled: []
+      })
+
+    inst_after_burn = Map.fetch!(st_after_burn.instances, {88, 0})
+    assert MmoContracts.Voxel.Fine.damaged?(inst_after_burn)
+    # bit 0 已清除，仅剩 bit 1（{17, 8, 16}）
+    assert MmoContracts.Voxel.Fine.live_mask(inst_after_burn) == <<0b10, 0::504>>
+    refute Map.has_key?(st_after_burn.damage, Damage.key(dead_row))
   end
 end

@@ -171,6 +171,7 @@ defmodule MmoContracts.Voxel.Fine do
          true <-
            Enum.all?(mats, fn m ->
              m > 0 and MmoContracts.VoxelMaterialCatalog.valid_id?(m) and
+               not MmoContracts.VoxelMaterialCatalog.transparent?(m) and
                (f == 1 or MmoContracts.VoxelMaterialCatalog.blocks_movement?(m))
            end) do
       definitions(rest, n - 1, id, [{id, %{flags: f, mask: mask, representatives: mats}} | defs], base)
@@ -238,16 +239,31 @@ defmodule MmoContracts.Voxel.Fine do
 
   defp instances(_, _, _, _, _, _, _), do: :error
 
-  @doc "核对 L0 区域内 Fine 实例：每件按存活 `live_mask` 须与本区 core 相交、累计覆盖不超区域预算、同类不冲突。"
+  @doc "核对 L0 区域内 Fine 实例：每件按存活 `live_mask` 须与本区 core 相交、累计覆盖不超区域与单 chunk 预算、同类不冲突。"
   def valid?(instances, %{level: 0, region: region, seq: seq}) do
-    Enum.reduce_while(instances, {0, MapSet.new(), MapSet.new()}, fn
-      {{birth, _}, %{fine: _} = r}, {total, decor_seen, solid_macros} ->
+    Enum.reduce_while(instances, {0, MapSet.new(), MapSet.new(), %{}}, fn
+      {{birth, _}, %{fine: _} = r}, {total, decor_seen, solid_macros, chunk_usage} ->
         points = Enum.map(cells(r), &elem(&1, 0))
         in_region = Enum.filter(points, &(bucket(&1, 512) == region))
         next_total = total + length(in_region)
+        chunk_bricks = Enum.frequencies_by(in_region, &bucket(&1, 128))
+
+        {chunk_ok?, next_usage} =
+          Enum.reduce_while(chunk_bricks, {true, chunk_usage}, fn {ck, n}, {_, usage} ->
+            {cnt, bricks, defs} = Map.get(usage, ck, {0, 0, MapSet.new()})
+            cnt2 = cnt + 1
+            bricks2 = bricks + n
+            defs2 = MapSet.put(defs, r.definition_id)
+
+            if cnt2 > 256 or bricks2 > 4096 or MapSet.size(defs2) > 64 do
+              {:halt, {false, usage}}
+            else
+              {:cont, {true, Map.put(usage, ck, {cnt2, bricks2, defs2})}}
+            end
+          end)
 
         cond do
-          birth > seq or in_region == [] or next_total > 32_768 ->
+          birth > seq or in_region == [] or next_total > 32_768 or not chunk_ok? ->
             {:halt, false}
 
           solid?(r) ->
@@ -255,12 +271,12 @@ defmodule MmoContracts.Voxel.Fine do
 
             if Enum.any?(macros, &MapSet.member?(solid_macros, &1)),
               do: {:halt, false},
-              else: {:cont, {next_total, decor_seen, Enum.into(macros, solid_macros)}}
+              else: {:cont, {next_total, decor_seen, Enum.into(macros, solid_macros), next_usage}}
 
           true ->
             if Enum.any?(in_region, &MapSet.member?(decor_seen, &1)),
               do: {:halt, false},
-              else: {:cont, {next_total, Enum.into(in_region, decor_seen), solid_macros}}
+              else: {:cont, {next_total, Enum.into(in_region, decor_seen), solid_macros, next_usage}}
         end
 
       _, acc ->
