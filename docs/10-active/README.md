@@ -46,6 +46,7 @@
 - [`2026-10-29-npc-motion-hast-sec-evaluation.md`](cross-cutting/2026-10-29-npc-motion-hast-sec-evaluation.md) — NPC 动作表现调研：HAST-SEC 实为动捕片段检索、不引入；会商业化、先走跑后交互；Motion Matching 走跑进入隔离 probe，Control Rig IK 交互与离线生成未批准
 - [`2026-11-10-player-telemetry.md`](cross-cutting/2026-11-10-player-telemetry.md) — 玩家使用遥测：Gate 把 `session_start` / `session_end` / `first_edit` 追加进 `auth_audit`，供 D1/D7 留存、时长与注册漏斗统计；已实现，未部署
 - [`2026-12-10-city-planner-architecture-design.md`](cross-cutting/2026-12-10-city-planner-architecture-design.md) — 城市级规划系统（City Planner）跨三仓架构设计：对接 Sekai `LocalCityPlan` 双向闭环、五层声明式总规、Voxim 内置 3D 沙盘、出口 A（`.vxparcel` 作者造城）与出口 B（线上公会虚影/工单/NPC 协作建城）；方向已拍板，待按 P0–P4 切片立项实施
+- [`2026-12-17-modular-sandbox-world-profile-design.md`](cross-cutting/2026-12-17-modular-sandbox-world-profile-design.md) — 模块化可插拔多世界与高自由度沙盒架构设计：`MmoContracts.WorldProfile` 唯一事实源、启动期模块插拔 + 运行期参数热调、`WorldInstance` 动态生命周期与账本硬隔离、S0–S4 切片路线；方向已拍板，待按 S0–S4 立项实施
 
 ### field-emergence
 
