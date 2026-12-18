@@ -89,7 +89,11 @@ defmodule SceneServer.Movement.CombatLegalityIntegrationTest do
   test "城区玩家被拒且生命不变，卫兵可执法" do
     state =
       owner(fn actor, _ ->
-        %{zone: %{security_tier: :city}, attacker: %{kind: actor.controller}}
+        %{
+          zone: %{security_tier: :city},
+          attacker: %{kind: actor.controller},
+          guard_enforcing?: actor.controller == :npc
+        }
       end)
 
     assert {:reply, {:error, :combat_not_permitted}, ^state} = hit(state, :player, 1)

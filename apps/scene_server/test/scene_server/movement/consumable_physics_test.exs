@@ -51,12 +51,12 @@ defmodule SceneServer.Movement.ConsumablePhysicsTest do
     assert fast.body.protein_g < slow.body.protein_g
     assert fast.body.reserve_j < slow.body.reserve_j
     assert apply_item(fast, 10, salve).active_buffs == fast.active_buffs
-    assert {:body, 4, _} = :erlang.binary_to_term(Snapshot.encode(fast))
+    assert {:body, 5, _} = :erlang.binary_to_term(Snapshot.encode(fast))
     saved = Snapshot.take(fast)
     assert Snapshot.decode!(Snapshot.encode(fast)) == saved
     corrupted = put_in(saved, [:active_buffs, "herbal_heal", :remaining_s], 10.0)
     assert_raise ArgumentError, fn -> Snapshot.decode!(Snapshot.encode(corrupted)) end
-    old = Map.drop(saved, [:active_buffs, :consumable_cooldowns])
+    old = Map.drop(saved, [:active_buffs, :consumable_cooldowns, :body_repair])
     assert Snapshot.decode!(:erlang.term_to_binary({:body, 3, old})) == old
 
     assert {:reliable, _, :control, %Session.ActiveEffectsState{effects: [%{remaining_s: 1.0}]}} =

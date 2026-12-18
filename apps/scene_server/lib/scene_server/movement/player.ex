@@ -4075,20 +4075,6 @@ defmodule SceneServer.Movement.Player do
     end
   end
 
-  # 无敌身体模式跳过坠落与高速撞墙外伤，防止被碰撞核致死并永久卡在死亡态。
-  defp apply_movement_contacts(
-         %{body_mode: :invulnerable} = state,
-         _tick,
-         _revision,
-         _action_flags,
-         _result,
-         _contacts,
-         _energy
-       ),
-       do: state
-
-  # 动量切片 1b（设计 §7、§13.2）：消费运动核的分类接触事实，只对 NewImpact 映射部位、同部位合并后经唯一
-  # Body.mechanical_wound/1 产伤；受伤或蓄势缓冲收势当拍立即发布 SpeedScale（I5、I4），不等 1 Hz body_tick。
   # 战斗重构 §3.2：60 Hz 权威物理急步闪避（action_flags bit 3）。
   # 无无敌帧、受 movement_factor 缩放、短冷却 72 拍（1.20 s），前摇中触发自动急停取消施法并沿 WASD（无输入则沿朝向）施加速度目标冲量。
   defp maybe_trigger_evade(state, tick, x, z, yaw, action_flags, movement_factor, mass_kg) do
@@ -4161,6 +4147,20 @@ defmodule SceneServer.Movement.Player do
     end
   end
 
+  # 无敌身体模式跳过坠落与高速撞墙外伤，防止被碰撞核致死并永久卡在死亡态。
+  defp apply_movement_contacts(
+         %{body_mode: :invulnerable} = state,
+         _tick,
+         _revision,
+         _action_flags,
+         _result,
+         _contacts,
+         _energy
+       ),
+       do: state
+
+  # 动量切片 1b（设计 §7、§13.2）：消费运动核的分类接触事实，只对 NewImpact 映射部位、同部位合并后经唯一
+  # Body.mechanical_wound/1 产伤；受伤或蓄势缓冲收势当拍立即发布 SpeedScale（I5、I4），不等 1 Hz body_tick。
   defp apply_movement_contacts(state, tick, revision, action_flags, result, contacts, energy) do
     {v_pre, _impulse_dk, _fric_j, safety_cap_removed_j, _dropped, _support_seq, _support_n,
      _support_work_j, water_immersion, _foot_surface_class, _structure_works,

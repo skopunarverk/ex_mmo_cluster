@@ -119,8 +119,8 @@ defmodule SceneServer.Movement.Scene do
   @doc "按冻结身份提交给当前场的野怪 owner。"
   def receive_mob_effect(scene, id, hit) do
     case GenServer.call(scene, :mobs) do
-      nil -> {:error, :unavailable}
-      runtime -> Mobs.receive_effect(runtime, id, hit, @mob_delivery_ms)
+      {:ok, runtime} -> Mobs.receive_effect(runtime, id, hit, @mob_delivery_ms)
+      {:error, _} -> {:error, :unavailable}
     end
   end
 
@@ -186,8 +186,8 @@ defmodule SceneServer.Movement.Scene do
 
   defp with_mobs(scene, fun) do
     case GenServer.call(scene, :mobs) do
-      nil -> {:error, :module_disabled}
-      runtime -> fun.(runtime)
+      {:ok, runtime} -> fun.(runtime)
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -553,7 +553,13 @@ defmodule SceneServer.Movement.Scene do
 
   def handle_call(:neighbour_endpoint, _, state), do: {:reply, {:error, :scene_not_ready}, state}
 
-  def handle_call(:mobs, _, state), do: {:reply, state.mob_runtime, state}
+  def handle_call(:mobs, _, state) do
+    cond do
+      is_pid(state.mob_runtime) -> {:reply, {:ok, state.mob_runtime}, state}
+      module_disabled?(state, :mobs) -> {:reply, {:error, :module_disabled}, state}
+      true -> {:reply, {:error, :invalid_state}, state}
+    end
+  end
   def handle_call(:world_profile, _, state), do: {:reply, state.world_profile, state}
 
   def handle_call(request, _, state) when request in [:tool_candidates, :combat_targets] do
