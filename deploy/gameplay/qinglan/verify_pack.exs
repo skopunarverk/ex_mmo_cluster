@@ -12,6 +12,22 @@ roots = [{"stone_hearth_forge.vxpd", "石砌熔炼锻炉", 24}, {"ore_wash_sluic
 
 ore_sense = VoxelRegion.World.Items.starter_prospect_tool()
 
+# 清岚五档采掘硬度与血量表（严格复用既有 max(0, power - defense) * multiplier 权威公式，不改冻结基础目录与线协议）。
+mining_tiers = %{
+  # 软土/表层覆盖（徒手 2 击 / 1.0 s，铜镐 1 击）
+  1 => {50, 2}, 2 => {50, 2}, 3 => {50, 2}, 4 => {50, 2}, 5 => {50, 2}, 6 => {50, 2}, 7 => {50, 2}, 8 => {50, 2},
+  # 木质（徒手 2 击）
+  19 => {70, 2}, 49 => {70, 2},
+  # 常见岩层与煤矿（徒手 5 击，石镐 4 击，铜镐 2 击）
+  9 => {100, 10}, 10 => {100, 10}, 11 => {100, 10}, 12 => {100, 10}, 14 => {100, 10}, 15 => {100, 10},
+  # 坚岩与初阶铜矿（徒手 9 击，石镐 6 击，铜镐 2 击）
+  13 => {120, 16}, 16 => {120, 16}, 89 => {120, 16},
+  # 深层铁矿与富铜（徒手 27 击，石镐 14 击，铜镐 3 击）
+  17 => {160, 24}, 90 => {160, 24},
+  # 深层珍稀与锻造金属（徒手 0 伤 :ineffective_tool，石镐可慢凿，铜镐 5 击）
+  18 => {200, 32}, 23 => {200, 32}, 24 => {200, 32}, 40 => {200, 32}
+}
+
 if System.argv() == ["--build"] do
   digest = "d895178a66784aba51c15da909ad6d6c0a546d1488f5923f6fb054318ad08199"
 
@@ -27,6 +43,14 @@ if System.argv() == ["--build"] do
 
   data =
     Jason.decode!(raw)
+    |> Map.update!("materials", fn mats ->
+      Enum.map(mats, fn mat ->
+        case Map.get(mining_tiers, mat["material_id"]) do
+          {hp, defn} -> Map.merge(mat, %{"max_hp_per_macro" => hp, "defense" => defn})
+          nil -> mat
+        end
+      end)
+    end)
     |> Map.put("items", MmoContracts.Items.default_raw_items())
     |> Map.update!("tags", &(&1 ++ [Map.take(ore_sense, ["id", "display_name"])]))
     |> Map.update!("tools", fn tools ->
@@ -66,6 +90,21 @@ props = VoxelRegion.Damage.load(path)
 ^ore_sense = props.tools[25]
 true = Jason.decode!(props.raw_bytes)["items"] == MmoContracts.Items.default_raw_items()
 %{"action" => "ore.sort", "sluice_core_materials" => [49]} = props.tools[24]
+# 校验五档硬度与徒手→石镐→铜镐阶梯单调生效（金矿徒手 0 伤、石镐可敲、铜镐 5 击破）
+for {mid, {hp, defn}} <- mining_tiers do
+  %{"max_hp_per_macro" => ^hp, "defense" => ^defn} = props.materials[mid]
+end
+
+bare_pick = props.tools[1]
+{:ok, stone_design} = MmoContracts.Items.design(props.items, 1)
+{:ok, copper_design} = MmoContracts.Items.design(props.items, 2)
+stone_pick = Map.put(bare_pick, "power", MmoContracts.Items.derive_stats(props.items, stone_design, [{"head", 11}]).power)
+copper_pick = Map.put(bare_pick, "power", MmoContracts.Items.derive_stats(props.items, copper_design, [{"head", 24}]).power)
+true = VoxelRegion.Damage.amount(props.materials[18], bare_pick, 0) == 0.0
+true = VoxelRegion.Damage.amount(props.materials[18], stone_pick, 0) > 0.0
+true = ceil(props.materials[18]["max_hp_per_macro"] / VoxelRegion.Damage.amount(props.materials[18], copper_pick, 0)) == 5
+true = ceil(props.materials[17]["max_hp_per_macro"] / VoxelRegion.Damage.amount(props.materials[17], copper_pick, 0)) == 3
+true = VoxelRegion.Damage.amount(props.materials[88], copper_pick, 0) == 0.0
 {:ok, catalog, system, published} = Catalog.open_with_roots(dir, nil)
 2 = map_size(catalog)
 2 = length(published)
