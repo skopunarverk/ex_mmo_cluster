@@ -868,5 +868,90 @@ defmodule VoxelRegion.UnifiedDamageAndB1Test do
     # bit 0 已清除，仅剩 bit 1（{17, 8, 16}）
     assert MmoContracts.Voxel.Fine.live_mask(inst_after_burn) == <<0b10, 0::504>>
     refute Map.has_key?(st_after_burn.damage, Damage.key(dead_row))
+
+    # 3) R2-P0-1: 爆发领地保护不穿盾（非领主 caster_cid 与野外爆心 caster_cid: nil 均不得破坏受保护格）
+    protected =
+      VoxelRegion.Protection.apply(
+        st0.protection,
+        %{{1, 0} => %{holder: {:character, 9999}, min: {2, 2}, max: {3, 3}}}
+      )
+
+    st_prot = %{st_pre_burst | protection: protected}
+
+    # 3a) 非领主 3003 放火球在领地正上方：受保护石拱门 168 砖 0 损伤，全部 fallback_mj 退回辐射账
+    {:noreply, st_prot_after_player} =
+      World.handle_info(
+        {:burst_shockwave_candidates, {101, 0}, burst, 3003, nil, mech_mj, [], []},
+        st_prot
+      )
+
+    assert length(MmoContracts.Voxel.Fine.cells(st_prot_after_player.instances[{n_solid, 0}])) == 168
+    assert Map.get(st_prot_after_player.thermal, :anima_radiated_mj, 0) - Map.get(st_prot.thermal, :anima_radiated_mj, 0) == mech_mj
+
+    # 3b) 野外爆心 {1.5, 1.0625, 2.0625} 的无主 :system 爆发（caster_cid: nil）：不得跨保护区边界炸毁 x=2 受保护拱门
+    wild_burst = %{burst | center: {1.5, 1.0625, 2.0625}, radius_m: 1.5}
+
+    {:noreply, st_prot_after_sys} =
+      World.handle_info(
+        {:burst_shockwave_candidates, {102, 0}, wild_burst, nil, nil, mech_mj, [], []},
+        st_prot
+      )
+
+    assert length(MmoContracts.Voxel.Fine.cells(st_prot_after_sys.instances[{n_solid, 0}])) == 168
+
+    # 4) R2-P0-2: 爆发炸毁受热 Fine64 砖时，落盘 txn.thermal 不被旧 thermal 覆写，removed_j > 0 且与内存热账完全一致
+    hot_micro = {16, 8, 16}
+    {:ok, hot_hit, st_hot_base} = Canonical.fetch_target_at(hot_micro, st_pre_burst)
+    hot_row = Map.put(Canonical.property_state(st_hot_base, hot_hit), :temperature_kelvin, 900.0)
+    st_hot = %{st_hot_base | damage: Map.put(st_hot_base.damage, Damage.key(hot_row), hot_row)}
+
+    {:noreply, st_hot_after} =
+      World.handle_info(
+        {:burst_shockwave_candidates, {103, 0}, burst, 3003, nil, mech_mj, [], []},
+        st_hot
+      )
+
+    assert st_hot_after.thermal.removed_j > Map.get(st_hot.thermal, :removed_j, 0.0)
+    {log_mod, log_handle} = st_hot_after.log
+    last_txn = log_mod.replay(log_handle) |> List.last()
+    assert last_txn.thermal.removed_j == st_hot_after.thermal.removed_j
+    assert last_txn.thermal.structure_mech_work_mj == st_hot_after.thermal.structure_mech_work_mj
+
+    # 5) P2: 直接调用 World.Parcel.install 拒收畸形 fine_damaged_mask（全零 / 越界 / Decor 挂损）
+    solid_summary = st0.prefabs[solid_id].summary.fine
+
+    for bad_mask <- [<<0::512>>, solid_summary.mask] do
+      bad_parcel = %{
+        format: 2,
+        cv: st0.cv,
+        seq: st0.seq,
+        units_per_micro: st0.material_units_per_micro,
+        box: {{2, 1, 2}, {4, 3, 4}},
+        cells: %{},
+        refined: %{},
+        macro_owners: %{},
+        liquid_units: %{},
+        instances: %{
+          {1, 0} => %{
+            definition_id: solid_id,
+            anchor: {16, 8, 16},
+            orientation: 0,
+            parent_id: {0, 0},
+            component_slot: 0,
+            placed_by: nil,
+            units_per_micro: st0.material_units_per_micro,
+            fine: solid_summary,
+            fine_damaged_mask: bad_mask
+          }
+        },
+        attachments: %{},
+        attachment_owners: %{},
+        property_rows: [],
+        definitions: %{solid_id => <<>>}
+      }
+
+      assert {:reply, {:error, :fine_unsupported}, _} =
+               VoxelRegion.World.Parcel.install(st0, "bad-mask-#{:erlang.phash2(bad_mask)}", bad_parcel, {0, 0, 0}, %{}, [])
+    end
   end
 end

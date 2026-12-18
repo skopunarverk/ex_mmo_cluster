@@ -7,7 +7,7 @@ defmodule VoxelRegion.World.DamageDistribution do
   - **工具作用球** `tool_sphere_damage/5`：采用无量纲剩余挥击份额 `f_left ∈ [0, 1]`，逐格校验各自 `Damage.amount(m_i, tool, 0)`，
     既保持同质墙体与宏格一致的采掘耗时，又彻底杜绝“软木跳板秒切高防黑曜石”的防御穿透漏洞。
   """
-  alias VoxelRegion.{Access, Damage, Prefab, Spatial}
+  alias VoxelRegion.{Access, Damage, Prefab, Protection, Spatial}
   alias VoxelRegion.World.{Canonical, Edits, Fine}
 
   @micro Spatial.micro_resolution()
@@ -60,6 +60,7 @@ defmodule VoxelRegion.World.DamageDistribution do
     z0 = floor(cz - radius_m)
     z1 = floor(cz + radius_m)
     r2 = radius_m * radius_m
+    center_macro = {floor(cx), floor(cy), floor(cz)}
 
     initial = %{
       rows: [],
@@ -80,7 +81,7 @@ defmodule VoxelRegion.World.DamageDistribution do
           dz = clamp_dist(cz, z * 1.0, z + 1.0)
 
           if dx * dx + dy * dy + dz * dz > r2 or not Edits.valid_edit_coord?(cell) or
-               not cell_writable?(acc.state, principal, cell) do
+               not blast_cell_writable?(acc.state, principal, center_macro, cell) do
             acc
           else
             eval_blast_macro(acc, cell, center_m, radius_m, energy_j, action)
@@ -356,6 +357,15 @@ defmodule VoxelRegion.World.DamageDistribution do
       _ ->
         {%{micro: micro, granularity: 1, incarnation: birth, owner: owner, material: mat_id, mass_fraction: 1.0}, 1.0}
     end
+  end
+
+  defp blast_cell_writable?(state, :system, center_macro, cell) do
+    Protection.same_holder?(state.protection, center_macro, cell) and
+      Edits.guard_damage(state, cell, :system) == :ok
+  end
+
+  defp blast_cell_writable?(state, principal, _center_macro, cell) do
+    cell_writable?(state, principal, cell)
   end
 
   defp cell_writable?(state, principal, cell) do

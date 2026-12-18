@@ -3756,7 +3756,7 @@ defmodule VoxelRegion.World do
     # 已交付分项仅在目标真实接纳回执到达时记账，避免拒绝后与 fallback 重复统计。
     state =
       if state.thermal != nil and plan.fallback_mj > 0 do
-        apply_burst_voxel_fracture_and_refund(state, burst, plan.fallback_mj)
+        apply_burst_voxel_fracture_and_refund(state, burst, caster_cid, plan.fallback_mj)
       else
         state
       end
@@ -4107,7 +4107,7 @@ defmodule VoxelRegion.World do
 
   defp info(_msg, state), do: {:noreply, state}
 
-  defp apply_burst_voxel_fracture_and_refund(%{properties: nil} = state, _burst, fallback_mj) do
+  defp apply_burst_voxel_fracture_and_refund(%{properties: nil} = state, _burst, _caster_cid, fallback_mj) do
     thermal =
       state.thermal
       |> refund_burst_mech_to_radiation(fallback_mj)
@@ -4116,11 +4116,16 @@ defmodule VoxelRegion.World do
     HeatCommit.thermal_commit(%{state | thermal: thermal}, [], %{})
   end
 
-  defp apply_burst_voxel_fracture_and_refund(state, burst, fallback_mj) do
+  defp apply_burst_voxel_fracture_and_refund(state, burst, caster_cid, fallback_mj) do
+    blast_principal =
+      if is_integer(caster_cid) and caster_cid > 0,
+        do: {:character, caster_cid},
+        else: :system
+
     blast =
       VoxelRegion.World.DamageDistribution.blast_targets(
         state,
-        :system,
+        blast_principal,
         burst.center,
         burst.radius_m,
         fallback_mj / 1000.0
@@ -4149,7 +4154,7 @@ defmodule VoxelRegion.World do
       {pruned_micros, pruned_fine} =
         VoxelRegion.World.DebrisPruner.prune_after_removals(
           state,
-          :system,
+          blast_principal,
           blast.dead_micros,
           blast.dead_fine_bricks
         )
@@ -4166,8 +4171,9 @@ defmodule VoxelRegion.World do
       if macros == [] and all_micros == [] and all_fine == [] do
         HeatCommit.thermal_commit(next_state, blast.rows, %{})
       else
+        # 不把旧 thermal 放进 settlement，由 Edits.apply_batch 在 Tools.damage_geometry 结算移除热/燃料后统一写入最终 state.thermal。
         settlement =
-          %{property_states: blast.rows, thermal: thermal}
+          %{property_states: blast.rows}
           |> then(&if(all_micros != [], do: Map.put(&1, :removed_micros, all_micros), else: &1))
           |> then(&if(all_fine != [], do: Map.put(&1, :fine_removed_bricks, all_fine), else: &1))
 
