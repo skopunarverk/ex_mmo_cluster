@@ -821,7 +821,7 @@ defmodule GateServer.Session.QuicConnection do
                state.route.world_ref,
                kind,
                request,
-               state.bounds
+               route_bounds(state)
              ),
            do: enqueue_edit(state, message),
            else: close(state, :unsupported_range, "prefab_bounds kind=#{kind}")
@@ -831,7 +831,7 @@ defmodule GateServer.Session.QuicConnection do
         coords = GateServer.Session.Dispatch.voxim_edit_coords(message)
 
         if edit_scene?(state, request.logical_scene_id) and
-             Enum.all?(coords, &VoxelRegion.EditBounds.within?(&1, state.bounds)) do
+             Enum.all?(coords, &VoxelRegion.EditBounds.within?(&1, route_bounds(state))) do
           enqueue_edit(state, message)
         else
           close(state, :unsupported_range, "edit_bounds kind=#{kind}")
@@ -850,6 +850,18 @@ defmodule GateServer.Session.QuicConnection do
     scene_id == state.identity.scene_id or scene_id == state.previous_scene_id or
       (state.pending_transfer != nil and scene_id == state.pending_transfer.identity.scene_id)
   end
+
+  # 动态世界路由携带自身 edit_bounds 时优先使用，避免拿主世界的编辑边界拦截独立沙盒坐标。
+  defp route_bounds(%{route: %{edit_bounds: bounds}}) when bounds != nil, do: bounds
+  defp route_bounds(%{bounds: bounds}), do: bounds
+
+  defp route_world_profile(%{route: %{world_profile: %MmoContracts.WorldProfile{} = wp}}), do: wp
+  defp route_world_profile(_), do: nil
+
+  defp isolated_account?(%{world_profile: %MmoContracts.WorldProfile{} = wp}),
+    do: MmoContracts.WorldProfile.isolated_account?(wp)
+
+  defp isolated_account?(_), do: false
 
   # Leave 不携带 kind。可见世代随观察者移交，保留到对应的 Leave 到达。
   defp observe_service_event(%{closing: true} = state, _), do: state
@@ -920,6 +932,7 @@ defmodule GateServer.Session.QuicConnection do
       status: :in_scene,
       voxim_overlay: true,
       world_ref: state.route.world_ref,
+      world_profile: route_world_profile(state),
       player: state.player,
       scene: state.scene,
       scene_ref: state.route.scene_ref,
@@ -1033,7 +1046,7 @@ defmodule GateServer.Session.QuicConnection do
               GateServer.Telemetry.session_start(join.cid)
               state = %{state | player: player, joined_ms: System.monotonic_time(:millisecond)}
 
-              if state.spell_book_mod != nil,
+              if state.spell_book_mod != nil and not isolated_account?(route),
                 do: enqueue_edit(state, {:spell_book_sync, %{request_id: 0}}),
                 else: state
 

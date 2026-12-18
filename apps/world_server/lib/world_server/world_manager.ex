@@ -575,6 +575,7 @@ defmodule WorldServer.WorldManager do
                  scene_epoch: scene_epoch,
                  world_pid: world_pid,
                  scene_pid: scene_pid,
+                 edit_bounds: edit_bounds_from_config(scene_config),
                  log_mod: log_mod,
                  world_monitor: nil,
                  scene_monitor: nil,
@@ -902,7 +903,8 @@ defmodule WorldServer.WorldManager do
       scene_epoch: entry.scene_epoch,
       world_ref: entry.world_pid,
       world_id: entry.world_id,
-      world_profile: entry.profile
+      world_profile: entry.profile,
+      edit_bounds: entry.edit_bounds
     }
 
     :ets.insert(table, [
@@ -910,6 +912,12 @@ defmodule WorldServer.WorldManager do
       {{:by_world, entry.world_id}, {entry.scene_id, route}}
     ])
   end
+
+  defp edit_bounds_from_config(%{"l0_min" => [x0, y0, z0], "l0_max_exclusive" => [x1, y1, z1]}) do
+    {{x0 * 64.0, y0 * 64.0, z0 * 64.0}, {x1 * 64.0, y1 * 64.0, z1 * 64.0}}
+  end
+
+  defp edit_bounds_from_config(_), do: nil
 
   defp unpublish_route(table, entry) do
     :ets.delete(table, entry.scene_id)
