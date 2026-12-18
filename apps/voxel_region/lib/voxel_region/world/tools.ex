@@ -228,28 +228,34 @@ defmodule VoxelRegion.World.Tools do
   end
 
   @doc "接纳一次工具段并更新该工具的频率；范围内多个对象共用这次授权。"
-  def admit_tool(state, actor, request, tool) do
+  def admit_tool(state, actor, request, tool),
+    do: with_tool_session(state, actor, request, tool, fn -> {:ok, state} end)
+
+  @doc "作业只在提交成功后保留工具冷却与监视，缺页重放或拒单不会消耗额度。"
+  def with_tool_session(state, actor, request, tool, commit) do
     # 同一会话只比较 Gate 入口时钟；World/Player 的处理抖动不改变输入相位。
     now = actor.received_us
-    previous = tool_session(state, actor.player, request.tool_id)
+    id = tool["tool_id"]
+    previous = tool_session(state, actor.player, id)
     interval = ceil(tool["interval_seconds"] * 1_000_000)
 
     case Damage.admit_attack(previous, request.client_intent_seq, now, interval, actor.tick_us) do
       {:error, reason} ->
         Logger.info(
-          "voxel_tool_rate request_id=#{request.request_id} client_seq=#{request.client_intent_seq} result=#{reason} clock_node=#{actor.clock_node} received_us=#{now} tat_us=#{previous.next_us} tick_us=#{actor.tick_us}"
+          "voxel_tool_rate request_id=#{request.request_id} client_seq=#{request.client_intent_seq} result=#{reason} clock_node=#{Map.get(actor, :clock_node)} received_us=#{now} tat_us=#{previous.next_us} tick_us=#{actor.tick_us}"
         )
 
         {:error, reason}
 
       {:ok, session} ->
-        unless Map.has_key?(state.tool_sessions, actor.player), do: Process.monitor(actor.player)
-
         Logger.info(
-          "voxel_tool_rate request_id=#{request.request_id} client_seq=#{request.client_intent_seq} result=admitted clock_node=#{actor.clock_node} received_us=#{now} next_us=#{session.next_us} borrowed_us=#{max(0, session.next_us - interval - now)} tick_us=#{actor.tick_us}"
+          "voxel_tool_rate request_id=#{request.request_id} client_seq=#{request.client_intent_seq} result=admitted clock_node=#{Map.get(actor, :clock_node)} received_us=#{now} next_us=#{session.next_us} borrowed_us=#{max(0, session.next_us - interval - now)} tick_us=#{actor.tick_us}"
         )
 
-        {:ok, put_tool_session(state, actor.player, request.tool_id, session)}
+        with {:ok, next} <- commit.() do
+          unless Map.has_key?(state.tool_sessions, actor.player), do: Process.monitor(actor.player)
+          {:ok, put_tool_session(next, actor.player, id, session)}
+        end
     end
   end
 
@@ -848,6 +854,13 @@ defmodule VoxelRegion.World.Tools do
 
       miss ->
         miss
+    end
+  end
+
+  def intent_keys(state, {:blueprint_action_intent, actor, request}) do
+    case VoxelRegion.World.BlueprintActions.binding(state, actor, request) do
+      {:ok, binding} -> {:ok, Edits.edit_keys(binding.cells ++ binding.triggers)}
+      {:error, _} -> {:ok, []}
     end
   end
 

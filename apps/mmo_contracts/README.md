@@ -43,7 +43,9 @@ Test-only 回归：本 app 的 `voxel_material_catalog_test.exs`，voxel_region 
 
 ## 测试
 
-唯一在线版本取自 [Session.Codec.protocol_version/0](lib/mmo_contracts/session/codec.ex)。Hello 70 将 [地脉透视](../../docs/10-active/cross-cutting/2026-12-16-starter-ore-sense-overlay-plan.md) 回执 48 改为扫描事务序号、时长、半径和最多 128 个唯一 XYZ 矿格。成功时返回扫描所在的 World 序号，失败时序号为零。意图 47 的坐标不参与裁决，空扫描和失败均返回零时长、零半径和空列表。
+唯一在线版本取自 [Session.Codec.protocol_version/0](lib/mmo_contracts/session/codec.ex)。Hello 71 在既有体素可靠流新增 `0x89` 36 B `VoxelBlueprintActionIntent` 与 VXPD v10 显式蓝图作业绑定（`triggers` 炉体挂载块 + `cells` 目标格，设计见 [蓝图显式 [F] 作业绑定设计稿](../../docs/10-active/cross-cutting/2026-12-15-blueprint-action-bindings-design.md)），并保留全部 Hello 70 帧布局。
+
+Hello 70 将 [地脉透视](../../docs/10-active/cross-cutting/2026-12-16-starter-ore-sense-overlay-plan.md) 回执 48 改为扫描事务序号、时长、半径和最多 128 个唯一 XYZ 矿格。成功时返回扫描所在的 World 序号，失败时序号为零。意图 47 的坐标不参与裁决，空扫描和失败均返回零时长、零半径和空列表。
 
 Hello 69 为 [指示面灯](../../docs/10-active/magic/2026-12-15-thermocouple-indicator-face-light-design.md) 扩展 PropertyBatch。结构记录 163 B，尾部追加 RGB444（u16）与格面锚面号（u8），状态增量 22 B，尾部追加 RGB444（u16）。旧版独立黄金保留为前缀，测试用默认色与非挂载面补齐。保留装备和消耗品帧 51..55，[服务目录与委托板](../../docs/10-active/cross-cutting/2026-12-14-unified-service-endpoints-design.md)新增控制帧 56..61，上行 56、58、60，下行 57、59、61。
 

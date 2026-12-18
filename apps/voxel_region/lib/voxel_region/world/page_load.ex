@@ -31,11 +31,11 @@ defmodule VoxelRegion.World.PageLoad do
   def new, do: %{tasks: %{}, sim: nil, held: %{}, paused: nil, pending: %{}, staged: MapSet.new(), callers: %{}, preparations: %{}}
 
   @doc "准备完成至实际使用结束的唯一owner；外部baseline生成期间仍持有当前canonical读取闭包。"
-  def prepare(state, token, caller, keys) do
+  def prepare(state, token, caller, {keys, exact, ids}) do
     {:input, context, _} = state.input_current
     request = context.request_ref
     put_in(state.page_load.preparations[token], %{caller: caller, monitor: Process.monitor(caller),
-      request: request, needs: {Pages.with_ancestors(keys), [], []}, payloads: %{}})
+      request: request, needs: {Pages.with_ancestors(keys), exact, ids}, payloads: %{}})
   end
 
   @doc "冻结区域的派生计算凭证归现有请求作用域所有；完成、取消或 DOWN 一起释放。"

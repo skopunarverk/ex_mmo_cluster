@@ -45,6 +45,7 @@ defmodule VoxelRegion.World.ProfileGate do
 
   @terrain_edit_messages [
     :attachment_intent,
+    :blueprint_action_intent,
     :prefab_intent,
     :city_unit_intent,
     :place_core

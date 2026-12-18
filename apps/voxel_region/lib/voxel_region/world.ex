@@ -53,6 +53,7 @@ defmodule VoxelRegion.World do
     Observation,
     Payloads,
     Prefabs,
+    BlueprintActions,
     Production,
     Tools
   }
@@ -214,21 +215,22 @@ defmodule VoxelRegion.World do
 
         ensure_source(source, source_state, missing)
 
-        if missing != [],
-          do:
-            VoxelRegion.World.PageLoad.call(
-              server,
-              {:adopt_liquid, Enum.uniq(for {0, region} <- keys, do: region)},
-              300_000
-            ),
-          else: :ok
-
-        if is_function(operation, 1), do: operation.(token), else: operation.()
+        with :ok <- adopt_prepared(server, keys, missing) do
+          if is_function(operation, 1), do: operation.(token), else: operation.()
+        end
       after
         GenServer.cast(server, {:release_preparation, token, self()})
       end
     end
   end
+
+  defp adopt_prepared(_, _, []), do: :ok
+
+  defp adopt_prepared(server, keys, _) do
+    VoxelRegion.World.PageLoad.call(server, {:adopt_liquid, liquid_regions(keys)}, 300_000)
+  end
+
+  defp liquid_regions(keys), do: Enum.uniq(for {0, region} <- keys, do: region)
 
   defp ensure_source(source, source_state, missing) do
     default_concurrency = max(1, min(System.schedulers_online(), 4))
@@ -242,26 +244,35 @@ defmodule VoxelRegion.World do
     |> Stream.run()
   end
 
-  # Resident intents prepare and commit in one owner turn; cold sources are ensured outside it.
+  # 刷新姿态可能带来新的来源键。下一轮令牌已在 World 登记后才释放上一轮。
   defp prepared_intent(server, message) do
-    case VoxelRegion.World.PageLoad.call(server, {:prepare_intent, message}, 300_000) do
-      {:prepare, token, source, source_state, keys, missing, undecoded} ->
-        try do
-          ensure_source(source, source_state, missing)
-
-          VoxelRegion.World.PageLoad.call(
-            server,
-            {:prepared_intent, keys, message, decode_sources(source, source_state, undecoded)},
-            300_000
-          )
-        after
-          GenServer.cast(server, {:release_preparation, token, self()})
-        end
-
-      result ->
-        result
-    end
+    result = VoxelRegion.World.PageLoad.call(server, {:prepare_intent, message}, 300_000)
+    finish_preparation(server, message, result)
   end
+
+  defp finish_preparation(
+         server,
+         message,
+         {:prepare, token, source, view, needs, missing, undecoded}
+       ) do
+    result =
+      try do
+        ensure_source(source, view, missing)
+        decoded = decode_sources(source, view, undecoded)
+
+        VoxelRegion.World.PageLoad.call(
+          server,
+          {:prepared_intent, needs, message, decoded},
+          300_000
+        )
+      after
+        GenServer.cast(server, {:release_preparation, token, self()})
+      end
+
+    finish_preparation(server, message, result)
+  end
+
+  defp finish_preparation(_, _, result), do: result
 
   # 来源载荷按内容版本不可变：L1+ 归约要读的冷区域在调用方解码，World 只接纳结果；读不到的仍由 World 按原语义处理。
   defp decode_sources(source, source_state, keys) do
@@ -818,6 +829,13 @@ defmodule VoxelRegion.World do
   @doc "读取一批已由感知入口限距的 canonical 射线；共享 World seq，不修改世界事务。独立附件未采样。"
   def sight_snapshot(server, origin, rays),
     do: VoxelRegion.World.PageLoad.call(server, {:sight_snapshot, origin, rays}, 300_000)
+
+  @doc "按存活预制件实例的定义执行单格作业。"
+  def blueprint_action_intent(server, actor, request) do
+    if MmoContracts.BlueprintActions.intent?(request),
+      do: prepared_intent(server, {:blueprint_action_intent, actor, request}),
+      else: {:error, :invalid_blueprint_action}
+  end
 
   @doc "普通角色查询或付费建造，复用世界事务。"
   def production_intent(server, actor, request) do
@@ -1780,6 +1798,7 @@ defmodule VoxelRegion.World do
     :apply_edit,
     :apply_edits,
     :tool_intent,
+    :blueprint_action_intent,
     :production_intent,
     :attachment_intent,
     :prefab_intent,
@@ -1912,6 +1931,17 @@ defmodule VoxelRegion.World do
      |> schedule_inputs()}
   end
 
+  # Access 已鉴权。重放不进入装页、来源准备或液体事务；真正提交仍由生产会话复核。
+  defp blueprint_replay(state, {:prepare_intent, message}), do: blueprint_replay(state, message)
+
+  defp blueprint_replay(state, {:prepared_intent, _, message, _}),
+    do: blueprint_replay(state, message)
+
+  defp blueprint_replay(state, {:blueprint_action_intent, actor, request}),
+    do: Production.build_replay(state, actor, request)
+
+  defp blueprint_replay(_, _), do: nil
+
   # 冷准备不占ready队列；同action/body的held直到真正接纳、失败或取消才释放。
   defp gate_input({:input, _context, entry} = input, state, attempt) do
     alias VoxelRegion.World.PageLoad
@@ -1920,6 +1950,9 @@ defmodule VoxelRegion.World do
     failure = PageLoad.failure(state)
 
     cond do
+      reply = blueprint_replay(state, message) ->
+        finish_input(input, reply)
+
       physical_input?(message) and not confirmed_input?(message) and failure != nil ->
         reject_simulation_input(
           input,
@@ -2070,10 +2103,8 @@ defmodule VoxelRegion.World do
     # 已驻留时本次 owner 调用即可完成接纳，避免排到下一轮热提交之后。
     adopt_started = System.monotonic_time(:microsecond)
 
-    state =
-      if missing == [],
-        do: Liquids.adopt_liquid_regions(state, Enum.uniq(for {0, region} <- keys, do: region)),
-        else: state
+    result =
+      if missing == [], do: Liquids.adopt_liquid_regions(state, liquid_regions(keys)), else: state
 
     finished = System.monotonic_time(:microsecond)
 
@@ -2082,46 +2113,42 @@ defmodule VoxelRegion.World do
         "lookup_us=#{adopt_started - started} adopt_us=#{finished - adopt_started} total_us=#{finished - started}"
     )
 
-    token = make_ref()
-    state = VoxelRegion.World.PageLoad.prepare(state, token, caller, keys)
-    source_view = VoxelRegion.GeneratedStore.project_view(state.source_state, missing)
-    {:reply, {token, state.source, source_view, missing}, state}
+    case result do
+      {:error, reason, committed} ->
+        {:reply, {:error, reason}, committed}
+
+      state ->
+        token = make_ref()
+        state = VoxelRegion.World.PageLoad.prepare(state, token, caller, {keys, [], []})
+        source_view = VoxelRegion.GeneratedStore.project_view(state.source_state, missing)
+        {:reply, {token, state.source, source_view, missing}, state}
+    end
   end
 
   defp call({:adopt_liquid, regions}, _, state) do
-    {:reply, :ok, Liquids.adopt_liquid_regions(state, regions)}
+    case Liquids.adopt_liquid_regions(state, regions) do
+      {:error, reason, committed} -> {:reply, {:error, reason}, committed}
+      state -> {:reply, :ok, state}
+    end
   end
 
   defp call({:prepare_intent, message}, from, state) do
     case Tools.intent_keys(state, message) do
       {:ok, keys} ->
-        keys = Enum.uniq(keys)
-
-        missing =
-          Enum.filter(keys, &(Edits.needs_source?(state, &1) and not Payloads.cached?(state, &1)))
-
-        # 编辑链上的 L1+ 区域：载荷可能已缓存（供客户端），但归约读的是解码后的来源。
-        undecoded =
-          for {level, _} = key <- keys, level > 0, Edits.needs_source?(state, key), do: key
-
-        if missing == [] and undecoded == [] do
-          call({:prepared_intent, keys, message, []}, from, state)
-        else
-          token = make_ref()
-          state = VoxelRegion.World.PageLoad.prepare(state, token, elem(from, 0), keys)
-
-          source_view =
-            VoxelRegion.GeneratedStore.project_view(state.source_state, missing ++ undecoded)
-
-          {:reply, {:prepare, token, state.source, source_view, keys, missing, undecoded}, state}
-        end
+        prepare_intent(
+          state,
+          from,
+          message,
+          {[], [], VoxelRegion.World.Closure.intent_ids(message)},
+          Enum.uniq(keys)
+        )
 
       error ->
         {:reply, error, state}
     end
   end
 
-  defp call({:prepared_intent, keys, message, decoded}, from, state) do
+  defp call({:prepared_intent, {keys, _, _} = needs, message, decoded}, from, state) do
     state =
       Enum.reduce(decoded, state, fn {key, payload}, acc ->
         if Edits.needs_source?(acc, key),
@@ -2129,13 +2156,10 @@ defmodule VoxelRegion.World do
           else: acc
       end)
 
-    state =
-      Liquids.adopt_liquid_regions(
-        state,
-        Enum.uniq(for {0, region} <- keys, do: region)
-      )
-
-    call(message, from, state)
+    case Liquids.adopt_liquid_regions(state, liquid_regions(keys)) do
+      {:error, reason, committed} -> {:reply, {:error, reason}, committed}
+      state -> prepared_action(state, from, message, needs)
+    end
   end
 
   defp call({:publish_properties, catalog}, _, state) do
@@ -2734,6 +2758,9 @@ defmodule VoxelRegion.World do
         end
     end
   end
+
+  defp call({:blueprint_action_intent, _, _} = message, from, state),
+    do: call({:prepare_intent, message}, from, state)
 
   defp call({:production_intent, actor, request} = message, from, state) do
     with {:ok, current} <- Tools.current_actor(actor),
@@ -3502,6 +3529,54 @@ defmodule VoxelRegion.World do
         end
     end
   end
+
+  defp prepare_intent(state, from, message, {prepared, exact, ids}, added) do
+    {:input, context, _} = state.input_current
+    needs = {prepared ++ added, Enum.uniq(exact ++ context.page_dependencies), ids}
+
+    missing =
+      Enum.filter(added, &(Edits.needs_source?(state, &1) and not Payloads.cached?(state, &1)))
+
+    # 编辑链上的 L1+ 区域：载荷可能已缓存，但归约读的是解码后的来源。
+    undecoded = for {level, _} = key <- added, level > 0, Edits.needs_source?(state, key), do: key
+
+    if missing == [] and undecoded == [] do
+      call({:prepared_intent, needs, message, []}, from, state)
+    else
+      token = make_ref()
+      state = VoxelRegion.World.PageLoad.prepare(state, token, elem(from, 0), needs)
+      view = VoxelRegion.GeneratedStore.project_view(state.source_state, missing ++ undecoded)
+      {:reply, {:prepare, token, state.source, view, needs, missing, undecoded}, state}
+    end
+  end
+
+  # 准备中角色可移动。每轮只追加新键，已发现的动态页随原意图重放。
+  defp prepared_action(
+         state,
+         from,
+         {:blueprint_action_intent, actor, request} = message,
+         {keys, _, _} = needs
+       ) do
+    replay = {:prepared_intent, needs, message, []}
+
+    with {:ok, current} <- Tools.current_actor(actor),
+         {:ok, final} <- Tools.intent_keys(state, {:blueprint_action_intent, current, request}) do
+      case Enum.uniq(final) -- keys do
+        [] ->
+          BlueprintActions.run(state, current, request) |> missing_pages(replay, from)
+
+        added ->
+          case VoxelRegion.World.PageLoad.missing_keys(state, {added, [], []}) do
+            [] -> prepare_intent(state, from, message, needs, added)
+            missing -> defer_input(state, {:call, replay, from}, missing)
+          end
+      end
+    else
+      {:error, reason} -> {:reply, {:error, reason}, state}
+    end
+  end
+
+  defp prepared_action(state, from, message, _needs), do: call(message, from, state)
 
   # 裁决用的最终快照（刷新后的姿态等）的闭包复核：全部驻留即 `:ready`，否则挂起原消息装页，装齐重放（父稿 P4 接纳复核）。
   defp posed(%{resident: :all}, _message, _from, _final), do: :ready

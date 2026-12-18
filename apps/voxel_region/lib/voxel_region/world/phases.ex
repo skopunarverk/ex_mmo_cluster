@@ -88,7 +88,7 @@ defmodule VoxelRegion.World.Phases do
       phase_material?(state,material) ->
         {values,state}=phase_values(state,[cell])
         carried=inventory_phase(state,cid,material,balance)
-        q=if action==2,do: Map.fetch!(state.liquid_units,cell),else: balance
+        q=if action==2,do: Map.get(state.liquid_units,cell,liquid_capacity(state)),else: balance
         {e,i,b,f}=Map.fetch!(values,cell)
         {{e,i},carried}=Phase.transfer({e,i},carried,q,moved,if(action==2,do: :scoop,else: :pour))
         values=Map.put(values,cell,{e,i,b,f})

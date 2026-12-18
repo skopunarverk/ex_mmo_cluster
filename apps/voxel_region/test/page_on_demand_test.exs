@@ -630,12 +630,17 @@ defmodule VoxelRegion.PageOnDemandTest do
 
     coarse = fn w -> for level <- 1..5, do: fetch(w, level, {0, 0, 0}) end
 
+    # 液步可能挂起补装祖页；两个独占世界都等这一笔真实提交后再取切点或读取载荷。
+    step = fn world ->
+      seq = World.seq(world)
+      send(world, :liquid_commit)
+      await(fn -> World.seq(world) == seq + 1 end)
+    end
+
     setup_world.(c.world)
     w = restart(c)
     :ok = VoxelRegion.TestSupport.activate_simulation(w, c.opts[:liquid_bounds])
-    seq = World.seq(w)
-    send(w, :liquid_commit)
-    assert World.seq(w) > seq
+    step.(w)
     assert :ok = World.compact(w)
     w = restart(c)
     paged = coarse.(w)
@@ -648,8 +653,7 @@ defmodule VoxelRegion.PageOnDemandTest do
     ref = start_supervised!({World, Keyword.put(c.opts, :root, root)})
     :ok = VoxelRegion.TestSupport.activate_simulation(ref, c.opts[:liquid_bounds])
     setup_world.(ref)
-    send(ref, :liquid_commit)
-    _ = World.seq(ref)
+    step.(ref)
     assert coarse.(ref) == paged
   end
 

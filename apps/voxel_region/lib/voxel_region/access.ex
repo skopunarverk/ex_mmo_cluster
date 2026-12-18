@@ -62,6 +62,7 @@ defmodule VoxelRegion.Access do
     cancel_cast: :character_intent,
     # 发施法者状态时可能开户（一次性充能事务），以角色身份提交
     send_caster_state: :character_intent,
+    blueprint_action_intent: :character_intent,
     production_intent: :character_intent,
     attachment_intent: :character_intent,
     prefab_intent: :character_intent,

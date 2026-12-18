@@ -216,8 +216,16 @@ defmodule VoxelRegion.World.Liquids do
   end
 
   def adopt_liquid_regions(state, regions) do
-    if liquid_enabled?(state),
-      do: Enum.reduce(regions, state, &adopt_liquid_sources(&2, &1)), else: state
+    if liquid_enabled?(state) do
+      Enum.reduce_while(regions, state, fn region, acc ->
+        case adopt_liquid_sources(acc, region) do
+          {:error, _, _} = error -> {:halt, error}
+          next -> {:cont, next}
+        end
+      end)
+    else
+      state
+    end
   end
 
   def adopt_liquid_sources(state, region) do
@@ -261,16 +269,16 @@ defmodule VoxelRegion.World.Liquids do
         else
           state
         end
-        Enum.reduce([21,22],state,fn material,s ->
+        Enum.reduce_while([21,22],state,fn material,s ->
           {_open,water,s}=liquid_cells(s,cells,material)
           if map_size(water)==0 do
-            s
+            {:cont, s}
           else
             case commit_liquid(s, :system, water, %{liquid_wake: false, liquid_material: material}) do
-              {:ok, next} -> next
+              {:ok, next} -> {:cont, next}
               {:error, reason} ->
-                Logger.error("voxel_liquid_adoption_rejected seq=#{s.seq} reason=#{inspect(reason)}")
-                s
+                Logger.error("voxel_liquid_adoption_rejected seq=#{s.seq} region=#{inspect(region)} material=#{material} reason=#{inspect(reason)}")
+                {:halt, {:error, reason, s}}
             end
           end
         end)
@@ -327,14 +335,11 @@ defmodule VoxelRegion.World.Liquids do
          :ok <- Production.build_reach(actor.eye,request.coord,tool["range_macro"]),
          :ok <- liquid_sight(before,actor.eye,request.coord),
          # D8：数量按宏格存储，细分宏格（micro 开口）不带数量；客户端据此提示“开口需至少 1 m”。
-         :ok <- if(Map.has_key?(before.refined,request.coord),do: {:error,:needs_macro_opening},else: :ok),
-         {:ok,session} <- Damage.admit_attack(Tools.tool_session(before,actor.player,request.tool_id),
-           request.client_intent_seq,actor.received_us,ceil(tool["interval_seconds"]*1_000_000),actor.tick_us) do
-      state=Tools.put_tool_session(before,actor.player,request.tool_id,session)
-      with {:ok,_}=result <- move_flowing(state,actor.cid,request.coord,request.material,request.action,tool["liquid_transfer_units"]) do
-        unless Map.has_key?(before.tool_sessions,actor.player), do: Process.monitor(actor.player)
-        result
-      end
+         :ok <- if(Map.has_key?(before.refined,request.coord),do: {:error,:needs_macro_opening},else: :ok) do
+      Tools.with_tool_session(before, actor, request, tool, fn ->
+        move_flowing(before, VoxelRegion.Access.character_principal(actor), request.coord,
+          request.material, request.action, tool["liquid_transfer_units"])
+      end)
     else
       false -> {:error,:invalid_liquid_operation}
       :error -> {:error,:invalid_tool}
@@ -353,7 +358,9 @@ defmodule VoxelRegion.World.Liquids do
 
   # 盛取（action 2）/ 倾倒（action 3）一格至多 limit 单位的流动材料：数量、相态账与余额同一笔提交。
   # 玩家盛倒（`transfer_liquid/3`）与死亡掉落（`death_drop/3`）共用。
-  def move_flowing(state,cid,cell,material,action,limit) do
+  @doc "按完整角色主体提交一次限量盛倒。"
+  def move_flowing(state,principal,cell,material,action,limit) do
+    cid = elem(principal, 1)
     {open,water,state}=liquid_cells(state,[cell],material)
     creative_pour? = action == 3 and VoxelRegion.World.ProfileGate.creative_supply?(state)
     balance = if creative_pour?, do: limit, else: Production.balance_state(state,cid,material).balance
@@ -367,12 +374,12 @@ defmodule VoxelRegion.World.Liquids do
       if creative_pour? do
         {state, carried} = creative_pour_phase(state, cell, material, transfer.transferred_units)
         settlement = %{material_balances: %{}, phase_values: carried, liquid_material: material}
-        commit_liquid(state,{:character,cid},transfer.changes,settlement)
+        commit_liquid(state, principal, transfer.changes, settlement)
       else
         {state,carried,inventory,units}=Phases.transfer_phase_inventory(state,cid,cell,material,action,transfer.transferred_units,balance)
         {state,settlement}=Production.settle_material(state,cid,material,units)
         settlement=Map.merge(settlement,%{phase_values: carried,phase_inventory: inventory,liquid_material: material})
-        commit_liquid(state,{:character,cid},transfer.changes,settlement)
+        commit_liquid(state,principal,transfer.changes,settlement)
       end
     end
   end

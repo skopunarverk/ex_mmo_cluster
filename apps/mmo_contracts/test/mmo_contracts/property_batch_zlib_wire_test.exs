@@ -71,13 +71,13 @@ defmodule MmoContracts.PropertyBatchZlibWireTest do
     }
   end
 
-  test "Hello 70 版本号生效，旧 Hello 61 / 60 被显式拒绝" do
-    assert Session.Codec.protocol_version() == 70
-    hello = %Session.Hello{protocol_version: 70, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+  test "Hello 71 版本号生效，旧 Hello 61 / 60 被显式拒绝" do
+    assert Session.Codec.protocol_version() == 71
+    hello = %Session.Hello{protocol_version: 71, kernel_id: <<1::256>>, profile_id: <<2::256>>}
     assert {:ok, wire} = Session.Codec.encode(hello)
     assert {:ok, ^hello} = Session.Codec.decode(wire)
 
-    <<prefix::binary-size(9), 70::16, tail::binary>> = wire
+    <<prefix::binary-size(9), 71::16, tail::binary>> = wire
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<61::16>> <> tail)
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<60::16>> <> tail)
   end

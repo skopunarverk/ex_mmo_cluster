@@ -17,7 +17,7 @@ owner: ex_mmo_cluster + Voxim
 
 为世界上最大公会 **Galaxia** 的本部建立一套可长期演化的浮空岛运行时能力，用户已拍板核心约束如下：
 
-1. **体量与空间尺度（方案 A 浮空群岛）**：整体领地外接直径 **5 km**（`5000 m`，半径 `2500 m`），默认悬停高度 **3008 m（约 3 km**，严格 `16 m` 对齐，高悬云海之上）。形态采用**中央主城巨岛（直径 ~2.3 km、底部倒锥山体深 520 m+）+ 外圈 9 座错落卫星浮岛（直径 500–800 m，供玩家领地与浮空港口）+ 6 座悬空岩礁**，主岛与卫星岛间留出 250–500 m 采光云隙。
+1. **体量与空间尺度（方案 A 浮空群岛）**：整体领地外接直径 **5 km**（`5000 m`，半径 `2500 m`），默认悬停高度 **3008 m**（约 3 km，严格 `16 m` 对齐，高悬云海之上）。形态采用**中央多岬主岛 + 9 座卫星浮岛 + 16 座成簇岩礁**，云峡疏密随板块分布变化。
 2. **离散对齐移动**：
    - 不需要连续物理飞行或旋转；与昼夜时钟（`MmoContracts.WorldTime`）同源定时离散移动（例如每游戏日移动若干格，或沿路径点序列周期步进）。
    - **锚点严格对齐整数格网**：默认强制对齐到 `16 m`（`1 chunk`）整数倍（可配置为 `16 m` 或 `64 m` 区域倍数，不允许亚格或旋转）。
@@ -236,3 +236,64 @@ flowchart TB
   - **Option A 公共免调谐登岛信标**：新增 `VOXIM_FLOATING_ISLAND_PUBLIC_BEACONS`（默认 `"skybridge_gate"`），在 `VOXIM_BEACONS_ALL_ATTUNED` 关闭的青岚生产环境下，所有玩家打开信标列表即可见 `galaxia:skybridge_gate`（`attuned: true`）并直飞云海天桥门港；`palmin_cathedral` 与 `palmin_south_gate` 仍保持到场调谐。
   - **数据包压实与青岚内存摸底**：`compact_galaxia_bundle.exs` 清理 256 个历史页版本并裁剪冗余 613 MB `overlay.log`，总目录由 **655.86 MB → 68.45 MB**（`pages.etf` 42.34 MB），冷启 `1.1 s`（`resident=0`）；装入大教堂最密 3×3×3 碰撞窗（27 个 L0 region）增量 **~950 MiB RSS**（`VmRSS=1193.8 MiB`, `VmHWM=1271.5 MiB`），配 `VOXIM_FLOATING_ISLAND_RESIDENCY_IDLE_S=180` 自动回收，适配青岚 `4600m` 容器与 `qinglan-memory-guard.py`。
   - **部署模板与备份**：`deploy/.env.example`、`deploy/README.md` 与 `deploy/upgrade.sh`（自动备份 `floating-islands` 目录）已补齐。
+
+## 2026-12-14 · 群岛轮廓与岩根重塑
+
+- 目标是保留首都三级台地、官道、信标和桥面坐标，消除十字山口与等距岛环。局部 XZ 按 2500 m 设计半径同比缩放，八字段配置、列折叠、材质与 NIF 契约保持不变。旧版形态与截图仅作历史记录。
+- 依据 [FastNoiseLite 的独立多频坐标扭曲](https://github.com/Auburn/FastNoiseLite/blob/master/Cpp/FastNoiseLite.h#L325-L340) 与 [GPU Gems 3 §1 的密度场塑形](https://developer.nvidia.com/gpugems/gpugems3/part-i-geometry/chapter-1-generating-complex-procedural-terrains-using-gpu)，用现有确定性 value noise 位移局部坐标，再用隐式场组合海岬与裂谷。这里每列只有一个连续岩体，采用二维场加独立上下表面，避免三维体密度扫描，不能表达垂直重叠的孤岛或洞穴。
+- 验证范围为默认种子下的 Rust 纯计算、真实 Store/NIF 与离线作者工具。先用方位半径差、南御道与双港全覆盖、斜桥净空反证旧地形，再核对地理包络和已有小配置剪枝等价测试。以 Rust 列采样对照 Windows 标量与向量化高度，检查 4K 源图、剖面和侧影。证据在 `.demo/observe/galaxia-shape-v2/`，不涵盖 UE 重导、服务器重灌或游戏内渲染。
+
+### 地形契约与复测
+
+- `island.rs` 先在默认尺度做两频位移，用倾斜椭圆并集伸出东西海岬，沿三道峡湾切入，岸边再叠 51 m 短波。东北、西北两片山体沿四条斜向官道局部降坡，南御道缓降至北港。主龙骨向北倾斜，西岬与东北各有次脊。岛礁按各自长轴、短轴、弯度和剖面生成，尖礁取折线棱面。16 是独立配置的礁体数，岸线噪声也会离出小块碎石。
+- 主岛的蓝图外接半径为 1800 m。每块离岛只在长半轴的 1.25 倍内求值，中心距加该半径均小于 2436 m，连同蓝图一起按领地半径缩放，故对任意种子都在现有剪枝外接圆内。实测默认配置最远格水平半径 2334.14 m，北侧采样窗最高 Y=152 m，中心岩底 Y=-528 m，最深处 Y=-600 m。南御道轴线至 Z=-1059 m 收崖，北港 Y=14 m，南港中心 (74, -1878) 周围 36 m 顶面 Y=-38 m。桥轴 Z=-1800..-1120 m 左右各 48 m 全空。
+- WSL 在 `apps/voxel_region/native/voxim_floating_island` 执行 `cargo test`，14 项通过，包含旧形态下失败的方位差与桥头测试、小配置剪枝等价、卫星岛长宽与包络测试。`cargo build --release` 成功。随后在 `apps/voxel_region` 执行 `mix test --no-start test/floating_island_f2_f3_test.exs test/floating_island_f4_f6_test.exs`，7 项通过。中途并行修改曾阻断编译，基于 `6f34e021` 加本次内核的隔离副本和最终工作区都已复测通过。两份 NIF 内核身份一致，SHA-256 为 `09381dc618e480b9e5a656c2d42809b669094e14bfe1a687f052d42cbce7bdc5`。
+- 只读取证在 WSL 临时 crate 副本附加 `probe.rs` 测试，`cargo test observe_shape -- --nocapture` 导出默认领地闭区间的 25,010,001 列到 `shape.bin`。使用相同测试构建在 i7-13700F 上对比 `6f34e021`，各预热一次后取三次中位数。L4 `column_bounds` 的 [0,0]、[1,-2] 分别由 422、174 ms 变为 303、106 ms，L2 `generate_body` 的 [2,0,2] 由 177 变为 137 ms。仅代表这些离线样本，不代表整服性能。
+- Windows 从服务端仓根运行 `python .demo/observe/galaxia-shape-v2/verify.py`，主岛 19,886 点和地图 6,250,000 个整数采样点均与 Rust 零偏差，25 个离岛中心也一致。五条官道覆盖的 24,258 个地面格全部落地，沿线相邻采样高差最大 1 m。实际桥体 845 排均未被地形穿出，三座信标已核对。运行同目录 `capital.py` 在临时目录生成 1,055 个实例，含 5 座岗哨和 12 个农庄设施，均已核对地面覆盖。城建和桥梁脚本无需调整。
+- Windows 执行 `python ../Voxim/Docs/Map/tools/bake_galaxia_map.py` 重烘 `../Voxim/ContentSource/Map/T_Map_Galaxia.png`（4096×4096 RGBA）。已查看证据目录的 `top_map_preview.png`、`cross_sections_3d.png`、`oblique_3d.png`，旧同心圆与十字山口消失，双港落地，中跨可见连续云隙，岩底可见偏心主脊与分叉。三维图取自 Rust 列投影。上线前需重导 UE 贴图、按新基底重新生成并灌装匹配的 Galaxia 首都包，另行验收真实服务器与客户端。
+
+### 2026-12-14 · 新基底重新灌注与实机验收
+
+- 准备环境为 WSL Linux（OTP 29.1.2、Elixir 1.20.5）和 Windows UE 5.8。服务端主工作区 `mix compile` 成功，实载 NIF 内核身份仍为上节的 `09381dc6…bdc5`，Galaxia `content_version=eebc7d940f0e84c6`。本轮日志、验证脚本与截图统一在 `.demo/observe/galaxia-shape-v2/live/`（下称 `live/`）。两仓起点为 `5705f034`、`0c9c9ea6` 加本地改动，输入与客户端 DLL 的 SHA-256 见 `versions.log`。
+- 地图作者化仅调用 `import_map_assets.py` 的 `import_textures()`，将目标列表限定为 `T_Map_Galaxia`。在第二个 UE 进程读回 4096×4096、`Distribution-only`、sRGB、`TC_EDITOR_ICON`、`TMGS_SIMPLE_AVERAGE`、`TEXTUREGROUP_UI`、`TF_TRILINEAR`、上限 4096、LOD bias 0，`DA_QinglanMapAtlas` 的浮空岛层 `galaxia` 指向该纹理。两次启动在 Python 执行前均有 `LogAutomationTest: Error: Condition failed`，脚本均退出 0。仅核验指定资产与引用，详见 `ue_map_import.log`、`ue_map_verify.log`。
+- 初次全量灌注遇到 `:occupied` 后中止，独立展开 VCTY/VXPD 复现 37 个冲突实例（`bundle_rejected.log`、`audit-red.log`）。原因是作者工具先为预制件预挖，后续城墙、地坪和御道又覆盖了部分占位。按 [World.Prefabs 的空格接纳条件](../../../apps/voxel_region/lib/voxel_region/world/prefabs.ex) 和 Voxim `Docs/Prefab/tools/ortutol_city/test_city_bundle.py` 的最终包碰撞检验，改在全部地形和铺装结束、写出 spans 前按已接纳的实际宏格与微格占位统一预挖。保留 1,055 个实例与 73 个定义，未放宽服务端接纳条件。
+- 重生的 `city.vxcity` 含 651,738 段、1,219,749 宏格，离线解包冲突清零。Rust 列高对照覆盖 1,639 棵宏体素林木、114,376 个农田格、24,185 个实铺官道格、12 处农庄设施与 5 座岗哨。Phase C 仅御道延伸段与岗哨基础相交的 49 格交给预制件（X=-3..3、Y=16、Z=-863..-857），桥体、双港和三处信标台保持原值。重复生成二进制相同，详见 `audit-green.log`、`final-check.log`。全量生成包含 `build_phase_c_cells()`，灌注脚本通过 `beacon_install` 注册信标，未执行旧档增量补丁。
+- 灌注与压实使用 `seed_and_serve_galaxia.exs --seed-only` 及 `compact_galaxia_bundle.exs`，输入是正式 Playable 发布 `d895178a66784aba51c15da909ad6d6c0a546d1488f5923f6fb054318ad08199`。25 批、592 个区域、1,055/1,055 实例、零失败，三笔信标事务提交于 1651–1653。压实前后 615.62 → 28.66 MiB，热窗验证补生成少量基底后归档文件合计 30,071,973 B（28.68 MiB），其中 `pages.etf` 21,157,844 B（20.18 MiB），无 `overlay.log`。切点 1653，压实阶段回收旧页版本数为 0。归档 `.demo/observe/galaxia-shape-v2/galaxia-bundle.tar.gz` 为 26,529,655 B，SHA-256 为 `48e507e9e318bbb4454c02bf5ededad434313ff9735cc75fe643f5810630a0e7`。
+- `bundle_build.log` 记录压实进程及独立 `--verify-only` 两次 `ALL_CHECKS_PASSED`。独立进程冷启 9,731 ms，resident=0，VmRSS/VmHWM 为 209.6/219.0 MiB；大教堂 3×3×3 窗（27 个 L0 region、1,728 chunks）10,624 ms，seq=1653，VmRSS/VmHWM 为 1,107.2/1,178.1 MiB，RSS 增量 897.6 MiB，BEAM 613.0 MiB。仅作单次内存观察。Option A 对角色 999 返回 `skybridge_gate=true`、`palmin_cathedral=false`、`palmin_south_gate=false`。附加量子检查初次误将 VXP3 globals 当旧 ETF 行解码，改用 `VoxelRegion.World.Pages.decode/1` 读回 `material_units_per_micro=4096`，未改写任何页。
+
+#### UE 5.8 双域实机取景（Test-only）
+
+- 从归档解出独立的预览副本，WSL 的 `127.0.0.1:28490` 提供主世界 `b7c9dd0bb9e99712` 和 Galaxia，锚点 (0,3008,0)。客户端以真实 HTTP 区域加载和双域碰撞运行。固定机位用 `Voxim.R7.B3.ReplayInputs` 驱动，`Voxel.R5.View/Stand` 在就绪连续 30 帧后经 `FScreenshotRequest` 捕获真实游戏帧，飞行视角隐藏角色骨骼网格。未测试生产登录、QUIC、玩家移动、传送操作或分发包。
+- 原始记录 `cold-main/` 保留主世界首次现烘导致 4 次 HTTP 120 s 超时、300 s 未就绪的失败。使用 `warm.exs` 按取景窗口向同一服务端串行读取 681 个三维 L4/L5 区域后另开客户端缓存。原关卡的 20000 自动登录失败，独立的 28490 区域流可用。`client.log` 中远景已就绪，但随后在广场收到有数量的格时触发 `VoxelLiquid.h:40` 容量断言。原 `L_VoxelR6Demo` 无属性目录，按 `VoxelWorldActor.cpp` 默认每微格 1 单位。依据 `Docs/Prefab/tools/ortutol_city/author_demo_level_mcp.py` 的关卡复制方法，用 `probe2.py` 将临时副本的交互组件绑定同一发布的 `DA_MaterialCoverageV1` 并清空未使用的登录地址。首次复制后立即重载触发 UE 旧世界回收错误，改为直接保存副本（`probe.log`、`probe2.log`）。原关卡未改，不能用于新包的近场验收。
+
+四组记录分别见 `shots.log`（原关卡，回放中途断言）、`details-shots.log`（Playable 副本）、`wide-shots.log`、`bridge-shots.log`（同一副本的取景参数实验）。后两组临时把 L1/L2 加载半径设为 (4,3,4)、L3 设为 (3,3,3)，其余保持；仅证明细节带内的几何和接缝，不代表默认远景质量。下列 PNG 位于 `live/`，逐张目检，均为 1920×1080、双域 Pending=0/0、Ready=1，无黑帧。命令前缀为 `Voxel.R5.`，实例按 Main / Island 排列，最后两项读数为 Grounded / IslandColBoxes。
+
+| PNG | 命令 | 实例 | 着地 / 盒 | 目检与限制 |
+|---|---|---:|---:|---|
+| live_1_aerial_archipelago.png | `View -810 4060 -1540 -34 62` | 363047 / 249478 | 0 / 0 | 多岬、切入的湾口、雪岭和散布的离岛清晰，城心塔尖在该距离不可辨 |
+| city_detail.png | `View -412 3588 -698 -32 60` | 363047 / 380728 | 0 / 0 | 可辨街网与台地，远塔仍有简化 |
+| live_2_coast_and_underside_roots.png | `View -1490 2808 1140 2 -37` | 362940 / 380097 | 0 / 0 | 崖冠、蓝灰与红褐岩带、偏心分叉岩底清晰，崖顶局部偏亮 |
+| south_roots.png | `View -300 2828 -1680 -2 80` | 364307 / 362366 | 0 / 0 | 从桥下可见多根岩脊与悬礁 |
+| live_3_skybridge_and_south_port.png | `View -570 3121 -1510 -12 7` | 364307 / 460034 | 0 / 0 | 两港之间桥面连续，云隙开阔，远景拱肋简化明显 |
+| live_4_grounded_stand_vista.png | `Stand 0 3046 -86 28 90` | 369904 / 1021013 | 1 / 102 | 落至 LocalViewer=(-1,31,-89)，正对教堂玫瑰窗，脚部在画外 |
+| cathedral_aerial.png | `View -255 3282 -358 -26 54` | 369904 / 916594 | 0 / 0 | 三塔、棋盘圣台、街区与雪峰同框 |
+| arch_detail.png | `View -112 2980 -1570 1 38` | 367099 / 372983 | 0 / 0 | 近拱、灯墩可辨，远门楣局部呈悬浮状 |
+| port_detail.png | `View -82 3004 -1760 -10 -33` | 367099 / 422789 | 0 / 0 | 南港门塔接入卫星岛，桥头无可见断口 |
+| bridge_axis.png | `View -42 3076 -1045 -12 -79` | 367099 / 455037 | 0 / 0 | 实际画面为城向御道，远塔局部悬浮，不能作桥轴验收 |
+| root_silhouette.png | `View -1990 2840 -1730 0 42` | 369513 / 272843 | 0 / 0 | 侧影高低不一，深根错落，未见圆盘底部 |
+| bridge_wide.png | `View -452 3020 -1423 -4 -1` | 367099 / 777076 | 0 / 0 | 拱肋可见，前景尖礁遮住北段 |
+| north_port.png | `View -92 3070 -1200 -14 55` | 367099 / 928357 | 0 / 0 | 北港接南崖与御道，可见首跨与桥台 |
+| city_panorama.png | `View -385 3500 -574 -30 56`，FOV 112 | 367099 / 1258317 | 0 / 0 | 教堂、城墙、麦田、北侧雪岭与卫星岛同框 |
+| plaza_feet.png | `Stand 0 3044 -95 3 90` | 367099 / 1809663 | 1 / 102 | LocalViewer=(-1,31,-98)，角色脚底与平台贴合 |
+| six_spans_east.png | `View 496 3052 -1440 -7 -177`，FOV 100 | 363490 / 722366 | 0 / 0 | 六跨、五座中间灯墩和两端入口同框，云下可见主世界远景边缘 |
+| six_spans_west.png | `View -480 3120 -1548 -13 12`，FOV 100 | 378092 / 792708 | 0 / 0 | 西侧反看桥面、南门户岛与主岛，桥头衔接连续，未见桥面穿山 |
+
+结论是新包、资产引用、双域取景及 Playable 量子下的广场站立已验证。默认远景存在细长结构丢失或看似悬空的现象，不能把扩大细节范围的取景当作该问题已修复。未拍摄可选的青岚地图界面。临时关卡已移出项目，留在证据目录。UE 退出、WSL 预览 PID 51438 收到 SIGTERM 后消失，28490 不再监听。预览阶段 Windows UDP 采样 104–114，结束 107，见 `udp.jsonl`。
+
+#### 复现入口
+
+以下从服务端仓根执行。复跑需用空证据目录及独立临时根，保留原始记录；脚本中的 `live/` 和 `/tmp/galaxia-shape-v2-*` 路径对应本轮。UE 命令的 `$ue` 为不含扩展名的 `C:/Program Files/Epic Games/UE_5.8/Engine/Binaries/Win64/UnrealEditor`，`$v` 为 `D:/hemifuture/Voxim`，`$o` 为上述 live 绝对路径。
+
+1. Windows PowerShell 执行 `& "$o/asset.ps1" $ue $v $o`，随后 `python "$v/Docs/Prefab/tools/galaxia_capital/generate_galaxia_capital.py" --plan-png "$o/plan.png"`。从 WSL 运行 `bash .demo/observe/galaxia-shape-v2/live/shape.sh` 生成对照列，Windows 运行 `python "$o/audit.py"` 和 `python "$o/check_final.py"`。
+2. WSL 执行 `o=.demo/observe/galaxia-shape-v2/live`、`source "$o/env.sh"`、`mix compile`、`bash "$o/build.sh" >"$o/bundle_build.log" 2>&1`。归档解包校验可独立运行 `mix run --no-start /mnt/d/hemifuture/Voxim/Docs/Prefab/tools/galaxia_capital/compact_galaxia_bundle.exs --verify-only /tmp/galaxia-shape-v2-bundle/galaxia`。
+3. WSL 以 `timeout -k 20s 1500s bash "$o/serve.sh" >"$o/server.log" 2>&1` 启动预览；另一 WSL 终端设置同一 o 与 env，确认 `/health` 后用 `mix run --no-start --no-compile "$o/warm.exs" "$o/cold-main/views.json"` 预热。Windows 使用 `& "$ue-Cmd.exe" "$v/Voxim.uproject" "-ExecutePythonScript=$o/probe2.py" -NoP4 -NoAutoSave -Unattended -NoLiveCoding -nosplash` 创建临时 Playable 副本；执行 `python "$o/details.py" run "$o/details-input.json"`。要重现补充机位，以相同 UE 命令执行 `wide.py` 后分别运行 `python "$o/wide-shots.py" run "$o/wide-input.json"`、`python "$o/bridge.py" run "$o/bridge-input.json"`。结束时 `bash "$o/stop.sh"` 并移出本次创建的 `Content/TestOnly/L_GalaxiaShapeV2Probe.umap`。原始远景的 `live.py` 仅供查看参数，原关卡在近场会触发上述断言。

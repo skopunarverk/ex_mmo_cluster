@@ -6,5 +6,9 @@
   {
     "file": "ore_wash_sluice.vxpd",
     "name": "简易洗矿溜槽"
+  },
+  {
+    "file": "stone_smelting_furnace.vxpd",
+    "name": "石砌熔炼锻炉（作业版）"
   }
 ]

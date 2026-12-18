@@ -120,6 +120,25 @@ defmodule MmoContracts.ItemsTest do
     assert Items.display_name(b, d, slots) == "新岩镐"
   end
 
+  test "不可熔哨兵耐热值（玄武岩 1_000_000 K）封顶，石镐威力不会反超铜精锻镐" do
+    mats =
+      Map.put(@materials, 13, %{
+        "tags" => ["material.rock"],
+        "display_name" => "玄武岩",
+        "density_kg_m3" => 2900,
+        "heat_resistance_kelvin" => 1_000_000
+      })
+
+    catalog = compile(Items.default_raw_items(), mats)
+    {:ok, stone_pick} = Items.design(catalog, 1)
+    {:ok, copper_pick} = Items.design(catalog, 2)
+    basalt = Items.derive_stats(catalog, stone_pick, [{"head", 13}])
+    copper = Items.derive_stats(catalog, copper_pick, [{"head", 24}])
+    assert_in_delta basalt.power, 46.02, 0.05
+    assert basalt.power > 36.0
+    assert basalt.power < copper.power
+  end
+
   test "拒绝重复身份、不可选槽、非法引用及不可编码槽" do
     row = hd(Items.default_raw_items())
     slot = hd(row["slots"])
