@@ -80,6 +80,13 @@ defmodule VoxelRegion.World.ProfileGate do
     end
   end
 
+  @doc "当前 World 状态是否显式关闭了指定模块（未配置 `world_profile` 时默认为启用）。"
+  @spec module_disabled?(map(), atom()) :: boolean()
+  def module_disabled?(%{world_profile: %WorldProfile{} = profile}, module),
+    do: not WorldProfile.module_enabled?(profile, module)
+
+  def module_disabled?(_, _), do: false
+
   @doc "当前 World 状态是否开启了免扣料无限创意供料（仅隔离沙盒世界合法开启）。"
   @spec creative_supply?(map()) :: boolean()
   def creative_supply?(%{world_profile: %WorldProfile{} = profile}),

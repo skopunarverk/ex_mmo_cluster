@@ -1051,11 +1051,19 @@ defmodule GateServer.Session.QuicConnection do
     with {:ok, character, auth_monitor} <- state.auth.join(join, state.hello) do
       case state.router.route(join.scene_id) do
         {:ok, route} ->
-          # 隔离世界入场清除主世界阵营/公会档案，防止 PG 组织权限与头衔渗入沙盒实体。
+          # 隔离世界入场剥离主世界公会/国家档案，防止 PG 组织权限与头衔渗入沙盒实体，同时保留角色显示名。
           character =
-            if isolated_account?(route) and is_map(character) and Map.has_key?(character, :profile),
-              do: %{character | profile: nil},
-              else: character
+            if isolated_account?(route) and is_map(character) and Map.has_key?(character, :profile) do
+              display_name =
+                case character.profile do
+                  %{name: n} when is_binary(n) -> n
+                  _ -> Map.get(character, :name, "")
+                end
+
+              %{character | profile: %{MmoContracts.Relation.blank() | name: display_name}}
+            else
+              character
+            end
 
           {identity, result} =
             WorldServer.Session.claim(

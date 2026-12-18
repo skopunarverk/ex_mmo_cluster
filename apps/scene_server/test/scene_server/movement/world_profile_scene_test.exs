@@ -313,7 +313,8 @@ defmodule SceneServer.Movement.WorldProfileSceneTest do
           economy: false,
           sovereignty: false,
           body_mode: :simple_hp
-        }
+        },
+        rules: %{pvp: :enabled}
       })
 
     scene =
@@ -349,20 +350,78 @@ defmodule SceneServer.Movement.WorldProfileSceneTest do
     Player.ready(player, who, start.baseline_transaction_seq, start.collision_revision)
     tick(scene, clock)
 
-    # 模拟致死状态：首拍触发 died（发布死亡态 + 重定位），次拍触发 revive（恢复存活并更新 body_sent 与代次）
-    gen_before = :sys.get_state(player).life_generation
-    :sys.replace_state(player, fn s -> %{s | body: %{s.body | status: :dead}} end)
+    # 通过正常伤害路径连续施加两次高能头部钝击直至致死，验证 :simple_hp 真正发布死亡态并在体拍复活（零 :sys.replace_state 注入）
+    assert {:ok, [target]} = Scene.projectile_targets(scene)
+
+    for n <- 1..2 do
+      effect = %{
+        key: {:simple_hp_lethal, n},
+        request_id: n,
+        bypass_harm: true,
+        part: :head,
+        target: %{id: 202, identity: who, life_generation: target.life_generation},
+        actor: %{cid: 202, identity: who, life_generation: target.life_generation},
+        impact: %{energy_j: 500_000.0, contact_kind: :blunt}
+      }
+
+      assert {:ok, _receipt} = GenServer.call(player, {:receive_effect, effect})
+    end
+
+    # 首拍将归零生命转为死亡并发布死亡态，次拍触发复活并递增生命代次
+    send(player, :body_tick)
+    assert_receive {:mmo_reliable, ^who, 1, %Session.BodyState{status: 2}}, 1_000
 
     send(player, :body_tick)
-    after_death = :sys.get_state(player)
-    assert after_death.death_notified == true
-    assert after_death.body_sent != nil
-
-    send(player, :body_tick)
-    after_revive = :sys.get_state(player)
-    assert after_revive.death_notified == false
-    assert after_revive.body.status == :alive
-    assert after_revive.life_generation > gen_before
+    assert_receive {:mmo_reliable, ^who, 1, %Session.BodyState{status: 0, life: 100}}, 1_000
+    assert {:ok, [revived]} = Scene.projectile_targets(scene)
+    assert revived.life_generation > target.life_generation
     assert :ok = Scene.leave(scene, who)
+  end
+
+  test "quota.max_players 在 Scene.join 边界真实限流并支持超过探针数的槽位复用" do
+    source = start_supervised!({TestSource, floor_snapshot()})
+    clock = :atomics.new(1, signed: true)
+
+    {:ok, profile} =
+      WorldProfile.sandbox_default("sbx_cap2", %{
+        modules: %{
+          thermal: false,
+          liquid: false,
+          circuit: false,
+          magic: false,
+          mobs: false,
+          weather: false,
+          economy: false,
+          sovereignty: false
+        },
+        quota: %{max_players: 2}
+      })
+
+    scene =
+      start_supervised!(
+        {Scene,
+         [
+           scene_id: 3,
+           scene_epoch: 1,
+           world_ref: source,
+           world_api: TestSource,
+           config: scene_config(),
+           clock: {TestClock, clock},
+           world_profile: profile
+         ]}
+      )
+
+    await(fn -> Scene.observe(scene).initialized end)
+
+    id1 = %Session.Identity{session_epoch: 1, scene_id: 3, scene_epoch: 1}
+    id2 = %Session.Identity{session_epoch: 2, scene_id: 3, scene_epoch: 1}
+    id3 = %Session.Identity{session_epoch: 3, scene_id: 3, scene_epoch: 1}
+
+    assert {:ok, _} = Scene.join(scene, id1, %{id: 1001, kind: "player"}, self())
+    assert {:ok, _} = Scene.join(scene, id2, %{id: 1002, kind: "player"}, self())
+    assert {:error, :closed} = Scene.join(scene, id3, %{id: 1003, kind: "player"}, self())
+
+    assert :ok = Scene.leave(scene, id1)
+    assert :ok = Scene.leave(scene, id2)
   end
 end

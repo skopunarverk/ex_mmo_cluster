@@ -1,3 +1,5 @@
+# 契约：GateServer.Session.Dispatch 隔离沙盒顶层模块与账号隔离门控（S3）。
+# 层次：权威层单测（桩依赖 ForbiddenDep，证明隔离世界零触碰主世界 PG 与受禁模块）。
 defmodule GateServer.Session.WorldProfileDispatchTest do
   use ExUnit.Case, async: true
 
@@ -16,6 +18,8 @@ defmodule GateServer.Session.WorldProfileDispatchTest do
     def equipment_state(_ref, _cid), do: flunk("must not read main-world equipment")
     def equipment_state(_ref, _cid, _gate), do: flunk("must not read main-world equipment")
     def inspect_consumable(_ref, _id, _slots), do: flunk("must not read main-world consumables")
+    def item_balances(_ref, _cid), do: flunk("must not read world item balances in isolated sandbox")
+    def craft_item(_ref, _actor, _craft), do: flunk("must not craft items in isolated sandbox")
   end
 
   setup do
@@ -250,5 +254,34 @@ defmodule GateServer.Session.WorldProfileDispatchTest do
                 }},
                iso_equip_state
              )
+
+    # 11. item_query / item_craft_action 与装备/消耗品保持同一隔离契约
+    assert {:ok, _} =
+             Dispatch.handle(
+               {:item_query, %Session.ItemQuery{identity: identity, request_id: 15}},
+               iso_equip_state
+             )
+
+    assert_receive {:mmo_reliable, ^identity, 1,
+                    %Session.ItemInventoryState{request_id: 15, items: []}}
+
+    assert {:ok, _} =
+             Dispatch.handle(
+               {:item_craft_action,
+                %Session.ItemCraftAction{
+                  identity: identity,
+                  request_id: 16,
+                  item_id: 1,
+                  slots_text: "",
+                  has_station: 0,
+                  station_x: 0,
+                  station_y: 0,
+                  station_z: 0
+                }},
+               iso_equip_state
+             )
+
+    assert_receive {:mmo_reliable, ^identity, 1,
+                    %Session.ItemActionResult{request_id: 16, ok: 0, reason: "account_isolated"}}
   end
 end

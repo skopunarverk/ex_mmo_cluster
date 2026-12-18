@@ -65,7 +65,7 @@ defmodule VoxelRegion.WorldProfileGateTest do
     catalog = %{
       schema_version: 1,
       items: [],
-      tags: [%{id: "damage"}],
+      tags: [%{id: "damage"}, %{id: "circuit.toggle"}],
       materials: materials,
       liquid: %{
         "step_seconds" => 0.2,
@@ -79,6 +79,14 @@ defmodule VoxelRegion.WorldProfileGateTest do
           tool_id: 1,
           action: "damage",
           power: 50.0,
+          range_macro: 8.0,
+          interval_seconds: 0.1
+        },
+        %{
+          id: "circuit.toggle",
+          tool_id: 7,
+          action: "circuit.toggle",
+          power: 1.0,
           range_macro: 8.0,
           interval_seconds: 0.1
         }
@@ -129,7 +137,8 @@ defmodule VoxelRegion.WorldProfileGateTest do
       identity: identity,
       eye: {0.5, 1.5, -1.0},
       feet: {0.5, 0.0, -1.0},
-      life_generation: 1
+      life_generation: 1,
+      tick_us: 500_000
     }
 
     player = start_supervised!({Actor, actor_state})
@@ -245,6 +254,41 @@ defmodule VoxelRegion.WorldProfileGateTest do
     ref = make_ref()
     send(w, {:player_spell_request, ref, {self(), ref}, {:quote_cast, %{}, %{}, %{}}})
     assert_receive {^ref, {:error, :module_disabled}}, 1_000
+  end
+
+  test "modules.circuit: false 在热模块开启时仍显式拦截 circuit.toggle 工具操作", c do
+    {:ok, profile} =
+      WorldProfile.sandbox_default("sbx_no_circuit", %{
+        modules: %{thermal: true, circuit: false, magic: false, liquid: false}
+      })
+
+    w = start_supervised!({World, base_opts(c, world_profile: profile)})
+    assert {:ok, _} = World.apply_edit(w, :operator, {0, 1, 1}, 11)
+
+    actor = Map.merge(make_actor(), %{received_us: 500_000, tick_us: 500_000, clock_node: node()})
+
+    query = %{
+      request_id: 1,
+      client_intent_seq: 1,
+      logical_scene_id: 1,
+      action: 0,
+      tool_id: 7,
+      granularity: 0,
+      material: 11,
+      owner: {0, 0},
+      incarnation: 0,
+      micro: {0, 8, 8},
+      direction: {0.0, 0.0, 1.0}
+    }
+
+    assert {:ok, target} = World.tool_intent(w, actor, query)
+
+    toggle_req =
+      query
+      |> Map.merge(Map.take(target, [:micro, :incarnation, :owner, :material]))
+      |> Map.merge(%{action: 1, request_id: 2, client_intent_seq: 2})
+
+    assert {:error, :module_disabled} = World.tool_intent(w, actor, toggle_req)
   end
 
   test "沙盒 creative_unlimited 支持空背包建造且不产生负余额；inventory 模式拒绝空背包", c do

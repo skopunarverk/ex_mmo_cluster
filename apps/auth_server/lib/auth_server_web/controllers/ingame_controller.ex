@@ -215,7 +215,8 @@ defmodule AuthServerWeb.IngameController do
   end
 
   # 多体素域路由：显式携带 `world_id` 时按 `WorldRegistry` 寻址（如浮空岛 `"galaxia"` 或动态沙盒）；
-  # 非 dev_auto_login 生产入口只放行主世界与 `:mmo` 域，防止隔离/临时沙盒被生产端点越权读取。
+  # 非 dev_auto_login 生产入口只放行主世界与共享主世界账号域（含 `:mmo` 与 `:floating_island`），
+  # 防止 `:isolated` 隔离沙盒被生产端点越权读取。
   defp resolve_world_ref(conn) do
     conn = Plug.Conn.fetch_query_params(conn)
 
@@ -241,7 +242,7 @@ defmodule AuthServerWeb.IngameController do
     else
       case VoxelRegion.World.world_profile(world_ref) do
         nil -> :ok
-        %MmoContracts.WorldProfile{kind: :mmo} -> :ok
+        %MmoContracts.WorldProfile{isolation: %{account_isolation: :shared_mmo}} -> :ok
         _ -> {:error, :unknown_world}
       end
     end

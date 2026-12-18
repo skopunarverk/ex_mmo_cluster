@@ -123,15 +123,19 @@ defmodule VoxelRegion.World.Casting do
   没有键 = 0（尚未开户；开户见 `open_account/2`）。
   """
   def balance_mj(state, cid) do
-    case Map.get(state.caster_energy, cid, 0) do
-      mj when is_integer(mj) ->
-        mj
+    if VoxelRegion.World.ProfileGate.creative_supply?(state) and state.magic != nil do
+      round(state.magic.caster.capacity_j * 1000)
+    else
+      case Map.get(state.caster_energy, cid, 0) do
+        mj when is_integer(mj) ->
+          mj
 
-      # 迁移兼容：来源 = 整数化之前已持久化的浮点 J 余额（如青岚生产日志与检查点）；原因 = 日志按键合并、不改写历史条目；
-      # 规则 = 向零截断到 mJ（与魔法 v2 决策 P8 同一取整）；该键下一次结算即写回整数。
-      # 退出条件：S1a A1 把施法者能量迁入 `Pages.character_row` 时一次性换算，届时删除本分支。
-      j when is_float(j) ->
-        trunc(j * 1000)
+        # 迁移兼容：来源 = 整数化之前已持久化的浮点 J 余额（如青岚生产日志与检查点）；原因 = 日志按键合并、不改写历史条目；
+        # 规则 = 向零截断到 mJ（与魔法 v2 决策 P8 同一取整）；该键下一次结算即写回整数。
+        # 退出条件：S1a A1 把施法者能量迁入 `Pages.character_row` 时一次性换算，届时删除本分支。
+        j when is_float(j) ->
+          trunc(j * 1000)
+      end
     end
   end
 
@@ -1065,7 +1069,12 @@ defmodule VoxelRegion.World.Casting do
       s = Structure.new(id, group, quote, Structures.commit_tick(state))
       entry = Structures.entry(s, body, quote)
       {thermal, _, _} = create_structure(state.thermal, foot, s, entry, quote)
-      energy = Map.put(state.caster_energy, actor.cid, balance - quote.total_mj)
+      next_balance =
+        if VoxelRegion.World.ProfileGate.creative_supply?(state),
+          do: balance,
+          else: balance - quote.total_mj
+
+      energy = Map.put(state.caster_energy, actor.cid, next_balance)
       {:ok, %{state | thermal: thermal, caster_energy: energy}, Structures.record(body, entry.wire, 1)}
     else
       {:error, reason, _} -> {:error, reason}
@@ -1147,12 +1156,17 @@ defmodule VoxelRegion.World.Casting do
                 "predicted_flight_s=#{body.flight_s} predicted_rest=#{inspect(body.rest)}"
             )
 
+        left_mj =
+          if VoxelRegion.World.ProfileGate.creative_supply?(state),
+            do: funding.balance_mj,
+            else: funding.balance_mj - quote.total_mj
+
         case commit_settlement(state, pending, checked, quote, %{
                thermal: thermal,
                rows: [],
                balance_mj: funding.balance_mj,
-               left_mj: funding.balance_mj - quote.total_mj,
-               spent_mj: quote.total_mj,
+               left_mj: left_mj,
+               spent_mj: if(VoxelRegion.World.ProfileGate.creative_supply?(state), do: 0, else: quote.total_mj),
                outcome: nil,
                record: %{live: 0, outcome: 0, fail_step: 0},
                extra: %{structures: %{s.id => Structures.record(body, entry.wire, 1)}},

@@ -1,8 +1,11 @@
+# 契约：WorldServer.WorldManager 动态多世界生命周期、路由隔离、快照/重置、空载回收与崩溃自愈（S2）。
+# 层次：权威层集成测试（真实 VoxelRegion.World + SceneServer.Movement.Scene 对，通过公共 API 驱动）。
 defmodule WorldServer.WorldManagerTest do
   use ExUnit.Case, async: false
 
   alias MmoContracts.Session.Identity
   alias MmoContracts.WorldProfile
+  alias SceneServer.Movement.Scene
   alias VoxelRegion.{World, WorldRegistry}
   alias WorldServer.{Movement, WorldManager}
 
@@ -133,9 +136,11 @@ defmodule WorldServer.WorldManagerTest do
     }
 
     assert {:ok, _player} =
-             GenServer.call(
+             Scene.join(
                started.scene_pid,
-               {:join, identity, %{id: 9001, name: "sandbox_tester"}, self()}
+               identity,
+               %{id: 9001, name: "sandbox_tester"},
+               self()
              )
 
     assert {:error, :players_online} = WorldManager.reset_instance(manager, world_id)
@@ -345,6 +350,51 @@ defmodule WorldServer.WorldManagerTest do
     assert {:ok, reset} = WorldManager.reset_instance(world_id, force: true)
     assert reset.scene_epoch == 2
     assert :ok = WorldManager.stop_instance(world_id, [])
+  end
+
+  test "idle_ttl_s: :infinity 在多次空闲巡检下绝不崩溃 WorldManager 也不误回收常驻实例", %{
+    tmp_dir: tmp_dir
+  } do
+    scene_sup_name = :"wm_inf_scene_sup_#{System.unique_integer([:positive, :monotonic])}"
+    wm_name = :"wm_inf_#{System.unique_integer([:positive, :monotonic])}"
+    route_table = :"wm_inf_routes_#{System.unique_integer([:positive, :monotonic])}"
+
+    start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: scene_sup_name})
+
+    {:ok, inf_manager} =
+      start_supervised(
+        Supervisor.child_spec(
+          {WorldManager,
+           name: wm_name,
+           route_table: route_table,
+           scene_supervisor: scene_sup_name,
+           base_dir: tmp_dir,
+           sweep_interval_ms: 40,
+           first_scene_id: 35_000},
+          id: wm_name
+        )
+      )
+
+    world_id = "sbx_inf_#{System.unique_integer([:positive])}"
+
+    {:ok, profile} =
+      WorldProfile.sandbox_default(world_id, %{
+        template: {:flat, %{size_m: 64}},
+        isolation: %{storage_mode: :persistent, account_isolation: :isolated},
+        quota: %{idle_ttl_s: :infinity}
+      })
+
+    assert {:ok, started} = WorldManager.start_instance(inf_manager, profile)
+    # 主动触发并等待多轮 :sweep_idle，验证 :infinity 不会引发 ArithmeticError 崩溃
+    send(inf_manager, :sweep_idle)
+    Process.sleep(150)
+
+    assert Process.alive?(inf_manager)
+    assert Process.alive?(started.world_pid)
+    assert Process.alive?(started.scene_pid)
+    assert {:ok, obs} = WorldManager.observe_world(inf_manager, world_id)
+    assert obs.world_id == world_id
+    assert :ok = WorldManager.stop_instance(inf_manager, world_id)
   end
 
   defp wait_until(fun, timeout_ms \\ 1_500) do

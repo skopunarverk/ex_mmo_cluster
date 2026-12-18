@@ -486,18 +486,7 @@ defmodule VoxelRegion.World.Prefabs do
     if VoxelRegion.World.ProfileGate.creative_supply?(state) do
       {values, micro_values} =
         Enum.reduce(added, {%{}, []}, fn {address, m, q}, {vals, micros} ->
-          mat = state.properties.materials[m]
-          ambient = Phases.phase_ambient(state)
-
-          temp =
-            if Phase.liquid?(m),
-              do: max(ambient, mat["phase_transition_kelvin"]),
-              else: min(ambient, mat["phase_transition_kelvin"])
-
-          value =
-            Phase.quantize(
-              {Phase.energy(%{material: m}, q / liquid_capacity(state), mat, temp), q}
-            )
+          value = Phases.creative_portion(state, m, q)
 
           case address do
             {:macro, cell} -> {Map.put(vals, cell, value), micros}

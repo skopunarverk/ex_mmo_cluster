@@ -717,10 +717,7 @@ defmodule VoxelRegion.World.Production do
         cost = liquid_capacity(state)
 
         if ProfileGate.creative_supply?(state) do
-          m = state.properties.materials[request.material]
-          ambient = Phases.phase_ambient(state)
-          temperature = min(ambient, m["phase_transition_kelvin"])
-          portion = Phase.quantize({Phase.energy(%{material: request.material}, 1.0, m, temperature), cost})
+          portion = Phases.creative_portion(state, request.material, cost)
           thermal = Phases.authored(state.thermal, %{request.coord => portion})
           state = %{state | thermal: thermal}
 

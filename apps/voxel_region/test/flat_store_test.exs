@@ -1,3 +1,5 @@
+# 契约：VoxelRegion.FlatStore 有界欧式广场模板 L0–L5 精确归约与边界外空气返回（S2）。
+# 层次：权威层单测（纯区域生成与磁盘缓存校验，零外部依赖）。
 defmodule VoxelRegion.FlatStoreTest do
   use ExUnit.Case, async: true
 

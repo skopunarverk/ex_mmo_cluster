@@ -16,12 +16,18 @@ defmodule MmoContracts.WorldProfile do
   alias MmoContracts.Session
 
   @max_world_id_bytes 64
+  @region_size_m 64
+  @flat_min_size_m 16
+  @flat_max_size_m 1024
+  @flat_min_depth_m 1
+  @flat_max_depth_m 64
   @valid_kinds [:mmo, :sandbox, :floating_island]
   @valid_body_modes [:full_sim, :simple_hp, :invulnerable]
   @valid_storage_modes [:persistent, :snapshot_reset, :ephemeral]
   @valid_account_isolations [:shared_mmo, :isolated]
   @valid_supply_modes [:inventory, :creative_unlimited]
-  @valid_terrain_edits [:all, :owner_only, :allowlist, :disabled]
+  @valid_terrain_edits [:all, :disabled]
+  @unsupported_terrain_edits [:owner_only, :allowlist]
   @valid_pvps [:disabled, :enabled, :sovereignty]
 
   @top_keys [
@@ -73,7 +79,7 @@ defmodule MmoContracts.WorldProfile do
   @type storage_mode :: :persistent | :snapshot_reset | :ephemeral
   @type account_isolation :: :shared_mmo | :isolated
   @type supply_mode :: :inventory | :creative_unlimited
-  @type terrain_edit :: :all | :owner_only | :allowlist | :disabled
+  @type terrain_edit :: :all | :disabled
   @type pvp_mode :: :disabled | :enabled | :sovereignty
   @type respawn_policy :: :instant | {:delay_s, number()} | {:spawn_point, vec3f()}
   @type world_time_mode :: :follow_cluster | {:fixed_minute, 0..1439} | {:rate, number()}
@@ -98,6 +104,56 @@ defmodule MmoContracts.WorldProfile do
           movement_profile: Session.Profile.t() | nil,
           sim_params: map()
         }
+
+  @doc "返回 L0 区域单边尺寸（米），供模板生成、配额与场景推导唯一复用。"
+  @spec region_size_m() :: pos_integer()
+  def region_size_m, do: @region_size_m
+
+  @doc "返回有界平地模板合法边长闭区间 `{min_m, max_m}`。"
+  @spec flat_size_bounds() :: {pos_integer(), pos_integer()}
+  def flat_size_bounds, do: {@flat_min_size_m, @flat_max_size_m}
+
+  @doc "返回有界平地模板合法地基深度闭区间 `{min_m, max_m}`。"
+  @spec flat_depth_bounds() :: {pos_integer(), pos_integer()}
+  def flat_depth_bounds, do: {@flat_min_depth_m, @flat_max_depth_m}
+
+  @doc "返回合法模块布尔开关键列表（供控制面解析白名单唯一复用）。"
+  @spec module_bool_keys() :: [atom()]
+  def module_bool_keys, do: @module_bool_keys
+
+  @doc "返回合法身体模式列表。"
+  @spec valid_body_modes() :: [body_mode()]
+  def valid_body_modes, do: @valid_body_modes
+
+  @doc "返回合法存储模式列表。"
+  @spec valid_storage_modes() :: [storage_mode()]
+  def valid_storage_modes, do: @valid_storage_modes
+
+  @doc "返回合法供料模式列表。"
+  @spec valid_supply_modes() :: [supply_mode()]
+  def valid_supply_modes, do: @valid_supply_modes
+
+  @doc "返回当前已闭环支持的地形编辑策略列表。"
+  @spec valid_terrain_edits() :: [terrain_edit()]
+  def valid_terrain_edits, do: @valid_terrain_edits
+
+  @doc """
+  按完整三维 XYZ 推导有界平地模板的 L0 区域半开包围盒 `{{rx_min, ry_min, rz_min}, {rx_max, ry_max, rz_max}}`。
+
+  为底部留出 4 m 移动余量，确保 `bounds_min_y < travel_min_y < spawn_min_y` 对全部合法 `floor_depth_m` 成立，
+  并与 `WorldProfile` 配额校验及 `WorldManager.build_flat_scene_config/3` 共享同一公式。
+  """
+  @spec flat_l0_box(pos_integer(), pos_integer()) :: box3i()
+  def flat_l0_box(size_m, floor_depth_m \\ 16)
+      when is_integer(size_m) and size_m >= @flat_min_size_m and size_m <= @flat_max_size_m and
+             rem(size_m, 2) == 0 and is_integer(floor_depth_m) and
+             floor_depth_m >= @flat_min_depth_m and floor_depth_m <= @flat_max_depth_m do
+    half = div(size_m, 2)
+    rx_min = Integer.floor_div(-half, @region_size_m)
+    rx_max = Integer.floor_div(half - 1, @region_size_m) + 1
+    l0_min_y = Integer.floor_div(-(floor_depth_m + 4) - 1, @region_size_m)
+    {{rx_min, l0_min_y, rx_min}, {rx_max, 1, rx_max}}
+  end
 
   @doc "信任边界一次校验并构造合法的 `WorldProfile`；存在未知键、依赖缺失或安全红线冲突时显式失败。"
   @spec new(map()) :: {:ok, t()} | {:error, term()}
@@ -372,8 +428,9 @@ defmodule MmoContracts.WorldProfile do
     allowed_keys = Map.keys(opts) -- [:size_m, :floor_depth_m]
     depth = Map.get(opts, :floor_depth_m, 16)
 
-    if allowed_keys == [] and size >= 16 and size <= 1024 and rem(size, 2) == 0 and
-         is_integer(depth) and depth >= 1 and depth <= 64,
+    if allowed_keys == [] and size >= @flat_min_size_m and size <= @flat_max_size_m and
+         rem(size, 2) == 0 and is_integer(depth) and
+         depth >= @flat_min_depth_m and depth <= @flat_max_depth_m,
        do: :ok,
        else: {:error, :invalid_template}
   end
@@ -457,6 +514,9 @@ defmodule MmoContracts.WorldProfile do
 
         Map.get(rules, :inventory_entry_policy) != :empty ->
           {:error, {:unsupported_inventory_entry_policy, Map.get(rules, :inventory_entry_policy)}}
+
+        Map.get(rules, :terrain_edit) in @unsupported_terrain_edits ->
+          {:error, {:unsupported_terrain_edit, Map.get(rules, :terrain_edit)}}
 
         Map.get(rules, :terrain_edit) not in @valid_terrain_edits ->
           {:error, {:invalid_rule, :terrain_edit}}
@@ -577,10 +637,10 @@ defmodule MmoContracts.WorldProfile do
     end
   end
 
-  defp flat_l0_region_count({:flat, %{size_m: size}}) do
-    half = div(size, 2)
-    span_xz = Integer.floor_div(half - 1, 64) + 1 - Integer.floor_div(-half, 64)
-    span_xz * 2 * span_xz
+  defp flat_l0_region_count({:flat, %{size_m: size} = opts}) do
+    depth = Map.get(opts, :floor_depth_m, 16)
+    {{x0, y0, z0}, {x1, y1, z1}} = flat_l0_box(size, depth)
+    (x1 - x0) * (y1 - y0) * (z1 - z0)
   end
 
   defp require_booleans(map, keys, error_tag) do

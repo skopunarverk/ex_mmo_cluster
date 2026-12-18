@@ -306,7 +306,8 @@ defmodule GateServer.Session.Dispatch do
           world_profile: %MmoContracts.WorldProfile{isolation: %{account_isolation: :isolated}}
         } = state
       ) do
-    # 隔离沙盒绝不读取主世界 PG 装备与效果：仅在本地角色上安装空装备修饰并跳过主世界装备快照下发。
+    # 隔离沙盒禁用主线装备/消耗品/物品锻造链路：入场仅安装空装备修饰并跳过装备快照推送，
+    # 与下方 equipment_*/item_use_action/item_query/item_craft_action 保持同一隔离契约。
     case Map.get(state, :player) do
       nil ->
         {:ok, state}
@@ -366,6 +367,30 @@ defmodule GateServer.Session.Dispatch do
                ),
              do: {:ok, state}
     end
+  end
+
+  def handle(
+        {:item_query, request},
+        %{
+          status: :in_scene,
+          cid: cid,
+          world_profile: %MmoContracts.WorldProfile{isolation: %{account_isolation: :isolated}}
+        } = state
+      ) do
+    {gate, _} = state.sink.ref
+    push_item_inventory(state, gate, state.identity, cid, request.request_id, [])
+    {:ok, state}
+  end
+
+  def handle(
+        {:item_craft_action, request},
+        %{
+          status: :in_scene,
+          world_profile: %MmoContracts.WorldProfile{isolation: %{account_isolation: :isolated}}
+        } = state
+      ) do
+    craft_reply(state, request, {:error, :account_isolated})
+    {:ok, state}
   end
 
   # 对话复用串行动作 worker；Scene 只处理权威发言，不等待听者模型或记忆写入。

@@ -15,9 +15,11 @@ defmodule SceneServer.Movement.Scene do
     do: GenServer.call(scene, {:join, identity, authorized_character, gate_pid})
 
   @doc "结束此 identity；旧 epoch 不影响重连。"
-  def leave(scene, identity, reason \\ 1), do: GenServer.call(scene, {:leave, identity, reason})
+  def leave(scene, identity, reason \\ 1, timeout \\ 5_000),
+    do: GenServer.call(scene, {:leave, identity, reason}, timeout)
+
   @doc "只读标量统计与角色状态，不暴露可变 NIF resource。"
-  def observe(scene), do: GenServer.call(scene, :observe)
+  def observe(scene, timeout \\ 5_000), do: GenServer.call(scene, :observe, timeout)
   @doc "只读查询本 Scene 绑定的 `MmoContracts.WorldProfile`（未显式配置时返回 nil）。"
   def world_profile(scene), do: GenServer.call(scene, :world_profile)
   @doc "玩家与 NPC 共用的发言入口（channel 0=附近公开 / 1=密语私聊）；只以本 Scene 最新权威观察接纳并可靠投递。"
@@ -1092,17 +1094,18 @@ defmodule SceneServer.Movement.Scene do
         {:reply, {:error, :closed}, state}
 
       spawn == nil and
-          Enum.count(state.characters, fn {_, c} -> c.slot != nil end) ==
-            length(state.config.probes) ->
+          Enum.count(state.characters, fn {_, c} -> c.slot != nil end) >=
+            player_capacity(state) ->
         close_sink(state, gate, identity, 10)
         {:reply, {:error, :closed}, state}
 
       true ->
         occupied = Enum.map(state.characters, fn {_, c} -> c.slot end)
+        cap = player_capacity(state)
 
         slot =
           if spawn == nil,
-            do: Enum.find(0..(length(state.config.probes) - 1), &(&1 not in occupied))
+            do: Enum.find(0..(cap - 1), &(&1 not in occupied))
 
         request = make_ref()
 
@@ -1119,7 +1122,7 @@ defmodule SceneServer.Movement.Scene do
           # 阵营档案（Voxim Docs/Factions.md §3）：玩家由 Gate 鉴权时附上；没有档案的调用方按无组织、无名字处理。
           profile: Map.get(character, :profile) || MmoContracts.Relation.blank(),
           slot: slot,
-          probe: spawn || Enum.at(state.config.probes, slot),
+          probe: spawn || Enum.at(state.config.probes, rem(slot, length(state.config.probes))),
           config: state.config,
           clock: state.clock,
           time_origin: state.time_origin,
@@ -2414,6 +2417,12 @@ defmodule SceneServer.Movement.Scene do
     do: WorldProfile.isolated_account?(profile)
 
   defp isolated_account?(_), do: false
+
+  defp player_capacity(%{world_profile: %WorldProfile{quota: %{max_players: max}}})
+       when is_integer(max) and max > 0,
+       do: max
+
+  defp player_capacity(%{config: %{probes: probes}}), do: length(probes)
 
   defp resolve_world_profile(nil), do: {:ok, nil}
   defp resolve_world_profile(%WorldProfile{} = profile), do: WorldProfile.validate(profile)

@@ -140,10 +140,25 @@ defmodule MmoContracts.WorldProfileTest do
                })
     end
 
-    test "显式拒绝未开放的入场背包策略与非法数值标量" do
+    test "显式拒绝未开放的入场背包策略、未实现的地形编辑权限与非法数值标量" do
       assert {:error, {:unsupported_inventory_entry_policy, :readonly_mirror}} =
                WorldProfile.sandbox_default("sbx_mirror", %{
                  rules: %{inventory_entry_policy: :readonly_mirror}
+               })
+
+      assert {:error, {:unsupported_terrain_edit, :owner_only}} =
+               WorldProfile.sandbox_default("sbx_owner_only", %{
+                 rules: %{terrain_edit: :owner_only}
+               })
+
+      assert {:error, {:unsupported_terrain_edit, :allowlist}} =
+               WorldProfile.sandbox_default("sbx_allowlist", %{
+                 rules: %{terrain_edit: :allowlist}
+               })
+
+      assert {:error, {:invalid_rule, :terrain_edit}} =
+               WorldProfile.sandbox_default("sbx_bad_edit", %{
+                 rules: %{terrain_edit: :bogus}
                })
 
       assert {:error, {:invalid_sim_param, :structure_hp_scale}} =
@@ -154,6 +169,23 @@ defmodule MmoContracts.WorldProfileTest do
       assert {:error, {:invalid_quota, :idle_ttl_s}} =
                WorldProfile.sandbox_default("sbx_bad_ttl", %{
                  quota: %{idle_ttl_s: 0}
+               })
+    end
+
+    test "flat_l0_box 与平地配额校验对深地基（floor_depth_m=64，3 层 Y）保持唯一公式一致" do
+      assert {{-1, -2, -1}, {1, 1, 1}} = WorldProfile.flat_l0_box(128, 64)
+
+      # 128 m × 3 层 Y = 2*3*2 = 12 个 L0 区域；配额 11 时必须被拒，配额 12 时放行
+      assert {:error, :flat_exceeds_resident_quota} =
+               WorldProfile.sandbox_default("sbx_deep_over", %{
+                 template: {:flat, %{size_m: 128, floor_depth_m: 64}},
+                 quota: %{max_resident_regions: 11}
+               })
+
+      assert {:ok, _} =
+               WorldProfile.sandbox_default("sbx_deep_fit", %{
+                 template: {:flat, %{size_m: 128, floor_depth_m: 64}},
+                 quota: %{max_resident_regions: 12}
                })
     end
 

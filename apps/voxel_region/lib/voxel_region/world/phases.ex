@@ -20,6 +20,19 @@ defmodule VoxelRegion.World.Phases do
   def phase_ambient(%{thermal: nil}), do: 293.15
   def phase_ambient(s), do: s.thermal.config["ambient_kelvin"]
 
+  @doc "为创意无限供料生成合法相态份量 `{energy_q, units_q}`（液体取不低于熔点、固态取不高于熔点的参考温度），供倾倒/建造/拼装统一复用。"
+  def creative_portion(state, material, units) do
+    m = state.properties.materials[material]
+    ambient = phase_ambient(state)
+
+    temp =
+      if Phase.liquid?(material),
+        do: max(ambient, m["phase_transition_kelvin"]),
+        else: min(ambient, m["phase_transition_kelvin"])
+
+    Phase.quantize({Phase.energy(%{material: material}, units / liquid_capacity(state), m, temp), units})
+  end
+
   @doc "作者初态的相态焓与数量记入 phase_authored 账（独立参考账，不算模拟供热）；浮点和按格键序累加，不取 map 遍历次序。"
   def authored(nil, _values), do: nil
   def authored(thermal, values) do

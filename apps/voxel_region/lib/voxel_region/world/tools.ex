@@ -287,7 +287,9 @@ defmodule VoxelRegion.World.Tools do
         Claims.claim_region(before, state, actor, request, target, tool)
 
       tool["action"] == "circuit.toggle" ->
-        toggle_switch(before, state, actor, request, target)
+        if VoxelRegion.World.ProfileGate.module_disabled?(state, :circuit),
+          do: {:reply, {:error, :module_disabled}, before},
+          else: toggle_switch(before, state, actor, request, target)
 
       tool["action"] == "beacon.use" ->
         VoxelRegion.World.Beacons.use_tool(before, state, actor, request, target, tool)

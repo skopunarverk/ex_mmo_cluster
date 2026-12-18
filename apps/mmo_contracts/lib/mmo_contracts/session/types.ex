@@ -75,6 +75,14 @@ defmodule MmoContracts.Session.Profile do
     }
   end
 
+  @doc "返回允许通过外部配置覆写的移动物理标量字符串键到原子键映射表（排除固定步频 `fixed_hz`）。"
+  @spec scalar_key_map() :: %{String.t() => atom()}
+  def scalar_key_map do
+    default_map()
+    |> Map.delete("fixed_hz")
+    |> Map.new(fn {k, _v} -> {k, String.to_existing_atom(k)} end)
+  end
+
   @doc "构造标准 M0 `%MmoContracts.Session.Profile{}`，支持以 map 或 keyword 覆盖单项标量。"
   @spec default(map() | keyword()) :: %__MODULE__{}
   def default(overrides \\ %{}) do

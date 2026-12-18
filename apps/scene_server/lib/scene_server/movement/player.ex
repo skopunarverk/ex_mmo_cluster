@@ -2703,6 +2703,14 @@ defmodule SceneServer.Movement.Player do
     empty_heat = %{q_j: 0.0, tissue_j: 0.0, max_contact_k: nil, sole_k: nil, immersed: 0.0}
     state = %{state | body_heat: empty_heat} |> advance_effects()
 
+    # 简化血条模式：跳过体温/饥饿与濒死抢救窗，生命值归零即进入死亡态，随后按既定死亡→复活流转。
+    body =
+      if state.body.status != :dead and report(state).life == 0,
+        do: %{state.body | status: :dead},
+        else: state.body
+
+    state = %{state | body: body}
+
     cond do
       state.body.status == :dead and state.death_notified ->
         state =

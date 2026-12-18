@@ -28,6 +28,13 @@ defmodule WorldServer.WorldManager do
   @ready_timeout_ms 5_000
   @observe_rpc_timeout_ms 500
   @leave_reason_scene_unavailable 11
+  @region_size WorldProfile.region_size_m()
+  {flat_min_size_m, flat_max_size_m} = WorldProfile.flat_size_bounds()
+  {flat_min_depth_m, flat_max_depth_m} = WorldProfile.flat_depth_bounds()
+  @flat_min_size_m flat_min_size_m
+  @flat_max_size_m flat_max_size_m
+  @flat_min_depth_m flat_min_depth_m
+  @flat_max_depth_m flat_max_depth_m
 
   defstruct [
     :route_table,
@@ -52,7 +59,7 @@ defmodule WorldServer.WorldManager do
           profile_revision: non_neg_integer(),
           seq: non_neg_integer() | nil,
           resident_pages: non_neg_integer() | :all | nil,
-          online_players: non_neg_integer(),
+          online_players: non_neg_integer() | nil,
           idle_ms: non_neg_integer(),
           snapshot_saved?: boolean(),
           started_at_ms: integer()
@@ -209,17 +216,18 @@ defmodule WorldServer.WorldManager do
     ArgumentError -> %{}
   end
 
-  @doc "为有界平坦广场模板推导合法的 `Scene.config!/1` 输入 map（纯函数，供测试与运维核验）。"
+  @doc "为有界平坦广场模板推导合法的 `Scene.config!/1` 输入 map（纯函数，与 `WorldProfile.flat_l0_box/2` 共享三维 L0 公式）。"
   @spec build_flat_scene_config(pos_integer(), pos_integer(), map()) :: map()
   def build_flat_scene_config(size_m, floor_depth_m \\ 16, movement_profile_overrides \\ %{})
-      when is_integer(size_m) and size_m >= 16 and rem(size_m, 2) == 0 and
-             is_integer(floor_depth_m) and floor_depth_m >= 1 and floor_depth_m <= 64 do
+      when is_integer(size_m) and size_m >= @flat_min_size_m and size_m <= @flat_max_size_m and
+             rem(size_m, 2) == 0 and is_integer(floor_depth_m) and
+             floor_depth_m >= @flat_min_depth_m and floor_depth_m <= @flat_max_depth_m do
     half = div(size_m, 2)
-    rx_min = Integer.floor_div(-half, 64)
-    rx_max = Integer.floor_div(half - 1, 64) + 1
+    {{rx_min, l0_min_y, rz_min}, {rx_max, l0_max_y, rz_max}} =
+      WorldProfile.flat_l0_box(size_m, floor_depth_m)
+
     # 留足 4 m 底部余量，确保 bounds_min_y < travel_min_y < spawn_min_y < probe_y 对全范围 floor_depth_m 成立
     travel_min_y = -(floor_depth_m + 4.0)
-    l0_min_y = Integer.floor_div(-(floor_depth_m + 4) - 1, 64)
     margin = 2.0
     travel_xz = half - margin
     # 出生探针严格落在 travel 内（距边界至少 1 m，size_m=16 时 travel_xz=6.0, offset=2.5）
@@ -232,8 +240,8 @@ defmodule WorldServer.WorldManager do
 
     %{
       "schema" => "voxim-m1-demo-v1",
-      "l0_min" => [rx_min, l0_min_y, rx_min],
-      "l0_max_exclusive" => [rx_max, 1, rx_max],
+      "l0_min" => [rx_min, l0_min_y, rz_min],
+      "l0_max_exclusive" => [rx_max, l0_max_y, rz_max],
       "travel_min_m" => [-travel_xz, travel_min_y, -travel_xz],
       "travel_max_exclusive_m" => [travel_xz, 60.0, travel_xz],
       "spawn_probes_m" => [
@@ -378,52 +386,53 @@ defmodule WorldServer.WorldManager do
 
       {:ok, entry} ->
         force? = Keyword.get(opts, :force, false)
-        online = online_characters(entry.scene_pid, @observe_rpc_timeout_ms)
 
-        if online != [] and not force? do
-          {:reply, {:error, :players_online}, state}
-        else
-          # 1. 先驱逐在线玩家、摘除旧路由并停掉旧 {Scene, World}（保留 scene_id，递增 scene_epoch）
-          evict_characters(entry.scene_pid, online, @leave_reason_scene_unavailable)
-          state = unregister_entry(state, entry)
-          stop_pair(state.scene_supervisor, entry)
+        case check_reset_occupancy(entry.scene_pid, force?) do
+          {:error, reason} ->
+            {:reply, {:error, reason}, state}
 
-          Logger.info(
-            "world_instance_stopped world_id=#{world_id} scene_id=#{entry.scene_id} reason=reset"
-          )
+          :ok ->
+            # 1. 先摘除路由切断新入场，再获取实时在线成员并驱逐，最后停掉旧 {Scene, World}
+            state = unregister_entry(state, entry)
+            evict_online_players(entry.scene_pid, @leave_reason_scene_unavailable)
+            stop_pair(state.scene_supervisor, entry)
 
-          # 2. 用快照覆盖可变日志文件；无快照则清空可变日志回到干净模板初态
-          case restore_mutable_from_snapshot(entry) do
-            {:ok, from_snapshot?} ->
-              next_epoch = entry.scene_epoch + 1
+            Logger.info(
+              "world_instance_stopped world_id=#{world_id} scene_id=#{entry.scene_id} reason=reset"
+            )
 
-              # 3. 以相同 scene_id + 新 scene_epoch 重拉 {World, Scene}
-              case boot_pair(state, entry.profile, entry.scene_id, next_epoch, entry.boot_opts) do
-                {:ok, fresh} ->
-                  state = register_entry(state, fresh)
+            # 2. 经 VoxelRegion.World 公共 API 清空可变日志并按需从快照恢复（无快照则回退干净模板初态）
+            case World.restore_file_snapshot(entry.instance_root, entry.snapshot_dir) do
+              {:ok, from_snapshot?} ->
+                next_epoch = entry.scene_epoch + 1
 
-                  Logger.info(
-                    "world_instance_reset world_id=#{world_id} scene_id=#{fresh.scene_id} " <>
-                      "scene_epoch=#{fresh.scene_epoch} from_snapshot=#{from_snapshot?}"
-                  )
+                # 3. 以相同 scene_id + 新 scene_epoch 重拉 {World, Scene}
+                case boot_pair(state, entry.profile, entry.scene_id, next_epoch, entry.boot_opts) do
+                  {:ok, fresh} ->
+                    state = register_entry(state, fresh)
 
-                  {:reply, {:ok, summarize_entry(fresh, now_ms())}, state}
+                    Logger.info(
+                      "world_instance_reset world_id=#{world_id} scene_id=#{fresh.scene_id} " <>
+                        "scene_epoch=#{fresh.scene_epoch} from_snapshot=#{from_snapshot?}"
+                    )
 
-                {:error, reason} ->
-                  if entry.profile.isolation.storage_mode == :ephemeral do
-                    _ = File.rm_rf(entry.instance_root)
-                  end
+                    {:reply, {:ok, summarize_entry(fresh, now_ms())}, state}
 
-                  {:reply, {:error, {:reset_reboot_failed, reason}}, state}
-              end
+                  {:error, reason} ->
+                    if entry.profile.isolation.storage_mode == :ephemeral do
+                      _ = File.rm_rf(entry.instance_root)
+                    end
 
-            {:error, reason} ->
-              if entry.profile.isolation.storage_mode == :ephemeral do
-                _ = File.rm_rf(entry.instance_root)
-              end
+                    {:reply, {:error, {:reset_reboot_failed, reason}}, state}
+                end
 
-              {:reply, {:error, {:reset_restore_failed, reason}}, state}
-          end
+              {:error, reason} ->
+                if entry.profile.isolation.storage_mode == :ephemeral do
+                  _ = File.rm_rf(entry.instance_root)
+                end
+
+                {:reply, {:error, {:reset_restore_failed, reason}}, state}
+            end
         end
     end
   end
@@ -485,6 +494,7 @@ defmodule WorldServer.WorldManager do
     if state.sweep_timer, do: Process.cancel_timer(state.sweep_timer)
 
     Enum.each(state.instances, fn {_world_id, entry} ->
+      unpublish_route(state.route_table, entry)
       evict_online_players(entry.scene_pid, @leave_reason_scene_unavailable)
       stop_pair(state.scene_supervisor, entry)
 
@@ -572,15 +582,18 @@ defmodule WorldServer.WorldManager do
     with {:ok, source, source_opts} <- resolve_source_opts(profile, instance_root, opts),
          {:ok, scene_config} <- resolve_scene_config(profile, opts),
          :ok <- File.mkdir_p(instance_root),
+         edit_bounds = edit_bounds_from_config(scene_config),
+         liquid_bounds = Keyword.get(opts, :liquid_bounds, edit_bounds),
          world_opts =
-           [
-             root: instance_root,
-             source: source,
-             log: log_mod,
-             world_id: world_id,
-             world_profile: profile,
-             restart: :temporary
-           ] ++ source_opts,
+           ([
+              root: instance_root,
+              source: source,
+              log: log_mod,
+              world_id: world_id,
+              world_profile: profile,
+              restart: :temporary
+            ]
+            |> maybe_put_opt(:liquid_bounds, liquid_bounds)) ++ source_opts,
          {:ok, world_pid} <- WorldRegistry.start_world(world_id, world_opts) do
       scene_opts =
         [
@@ -608,7 +621,7 @@ defmodule WorldServer.WorldManager do
                  scene_epoch: scene_epoch,
                  world_pid: world_pid,
                  scene_pid: scene_pid,
-                 edit_bounds: edit_bounds_from_config(scene_config),
+                 edit_bounds: edit_bounds,
                  log_mod: log_mod,
                  world_monitor: nil,
                  scene_monitor: nil,
@@ -734,8 +747,9 @@ defmodule WorldServer.WorldManager do
   end
 
   defp teardown_entry(state, entry, reason) do
-    evict_online_players(entry.scene_pid, @leave_reason_scene_unavailable)
+    # 先摘除 ETS 动态路由切断新入场，再驱逐存量在线玩家并停机，防止驱逐窗口准入竞态。
     state = unregister_entry(state, entry)
+    evict_online_players(entry.scene_pid, @leave_reason_scene_unavailable)
     stop_pair(state.scene_supervisor, entry)
 
     if entry.profile.isolation.storage_mode == :ephemeral do
@@ -767,15 +781,28 @@ defmodule WorldServer.WorldManager do
 
   # ---- 玩家驱逐（停机/强制重置前干净断开 Gate Sink 与 Player）
 
+  defp check_reset_occupancy(_scene_pid, true), do: :ok
+
+  defp check_reset_occupancy(scene_pid, false) do
+    case online_characters(scene_pid, @observe_rpc_timeout_ms) do
+      {:ok, []} -> :ok
+      {:ok, [_ | _]} -> {:error, :players_online}
+      {:error, _reason} -> {:error, :scene_unavailable}
+    end
+  end
+
   defp evict_online_players(scene_pid, leave_reason) do
-    characters = online_characters(scene_pid, 1_000)
-    evict_characters(scene_pid, characters, leave_reason)
+    case online_characters(scene_pid, 1_000) do
+      {:ok, characters} -> evict_characters(scene_pid, characters, leave_reason)
+      {:error, _} -> :ok
+    end
   end
 
   defp online_characters(scene_pid, timeout_ms) do
     case safe_scene_observe(scene_pid, timeout_ms) do
-      {:ok, %{characters: chars}} when is_list(chars) -> chars
-      _ -> []
+      {:ok, %{characters: chars}} when is_list(chars) -> {:ok, chars}
+      {:ok, _} -> {:ok, []}
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -785,7 +812,7 @@ defmodule WorldServer.WorldManager do
     Enum.each(characters, fn
       %{identity: identity} when identity != nil ->
         try do
-          _ = GenServer.call(scene_pid, {:leave, identity, leave_reason}, 5_000)
+          _ = Scene.leave(scene_pid, identity, leave_reason, 5_000)
         catch
           :exit, _ -> :ok
         end
@@ -845,59 +872,6 @@ defmodule WorldServer.WorldManager do
     end
   end
 
-  defp restore_mutable_from_snapshot(entry) do
-    mutable_entries = ["overlay.log", "overlay.log.checkpoint", "pages.etf", "prefabs"]
-
-    with :ok <- remove_entries(entry.instance_root, mutable_entries) do
-      if File.dir?(entry.snapshot_dir) do
-        with :ok <- copy_entries(entry.snapshot_dir, entry.instance_root, mutable_entries) do
-          {:ok, true}
-        end
-      else
-        {:ok, false}
-      end
-    end
-  end
-
-  defp remove_entries(root, names) do
-    Enum.reduce_while(names, :ok, fn rel, :ok ->
-      path = Path.join(root, rel)
-
-      if File.exists?(path) do
-        case File.rm_rf(path) do
-          {:ok, _} -> {:cont, :ok}
-          {:error, reason, _} -> {:halt, {:error, {:remove_failed, rel, reason}}}
-        end
-      else
-        {:cont, :ok}
-      end
-    end)
-  end
-
-  defp copy_entries(src_root, dst_root, names) do
-    Enum.reduce_while(names, :ok, fn rel, :ok ->
-      src = Path.join(src_root, rel)
-      dst = Path.join(dst_root, rel)
-
-      cond do
-        File.dir?(src) ->
-          case File.cp_r(src, dst) do
-            {:ok, _} -> {:cont, :ok}
-            {:error, reason, _} -> {:halt, {:error, {:restore_copy_failed, rel, reason}}}
-          end
-
-        File.regular?(src) ->
-          case File.cp(src, dst) do
-            :ok -> {:cont, :ok}
-            {:error, reason} -> {:halt, {:error, {:restore_copy_failed, rel, reason}}}
-          end
-
-        true ->
-          {:cont, :ok}
-      end
-    end)
-  end
-
   # ---- 空载超时回收
 
   defp sweep_idle_instances(state, now) do
@@ -907,22 +881,31 @@ defmodule WorldServer.WorldManager do
         :error ->
           acc
 
+        {:ok, %{profile: %{quota: %{idle_ttl_s: :infinity}}}} ->
+          acc
+
         {:ok, current} ->
           ttl_s = current.profile.quota.idle_ttl_s
-          online = online_count(current.scene_pid, @observe_rpc_timeout_ms)
 
-          cond do
-            online > 0 ->
+          case online_count(current.scene_pid, @observe_rpc_timeout_ms) do
+            {:error, _reason} ->
+              # Scene 繁忙或短暂超时时绝不伪装成 0 人在线误回收活房间。
+              acc
+
+            {:ok, online} when online > 0 ->
               put_in(acc.instances[world_id], %{current | idle_since_ms: nil})
 
-            current.idle_since_ms == nil ->
-              put_in(acc.instances[world_id], %{current | idle_since_ms: now})
+            {:ok, 0} ->
+              cond do
+                current.idle_since_ms == nil ->
+                  put_in(acc.instances[world_id], %{current | idle_since_ms: now})
 
-            now - current.idle_since_ms >= ttl_s * 1_000 ->
-              teardown_entry(acc, current, :idle_ttl_expired)
+                now - current.idle_since_ms >= ttl_s * 1_000 ->
+                  teardown_entry(acc, current, :idle_ttl_expired)
 
-            true ->
-              acc
+                true ->
+                  acc
+              end
           end
       end
     end)
@@ -947,7 +930,8 @@ defmodule WorldServer.WorldManager do
   end
 
   defp edit_bounds_from_config(%{"l0_min" => [x0, y0, z0], "l0_max_exclusive" => [x1, y1, z1]}) do
-    {{x0 * 64, y0 * 64, z0 * 64}, {x1 * 64, y1 * 64, z1 * 64}}
+    {{x0 * @region_size, y0 * @region_size, z0 * @region_size},
+     {x1 * @region_size, y1 * @region_size, z1 * @region_size}}
   end
 
   defp edit_bounds_from_config(_), do: nil
@@ -958,12 +942,18 @@ defmodule WorldServer.WorldManager do
   end
 
   defp summarize_entry(entry, now) do
-    online = online_count(entry.scene_pid, @observe_rpc_timeout_ms)
+    online =
+      case online_count(entry.scene_pid, @observe_rpc_timeout_ms) do
+        {:ok, count} -> count
+        {:error, _} -> nil
+      end
+
     {seq, resident_pages} = safe_world_stats(entry.world_pid, @observe_rpc_timeout_ms)
 
     idle_ms =
       cond do
-        online > 0 -> 0
+        is_integer(online) and online > 0 -> 0
+        online == nil -> 0
         entry.idle_since_ms == nil -> 0
         true -> max(now - entry.idle_since_ms, 0)
       end
@@ -996,14 +986,15 @@ defmodule WorldServer.WorldManager do
 
   defp online_count(scene_pid, timeout_ms) do
     case safe_scene_observe(scene_pid, timeout_ms) do
-      {:ok, %{character_count: n}} when is_integer(n) -> n
-      {:ok, %{characters: list}} when is_list(list) -> length(list)
-      _ -> 0
+      {:ok, %{character_count: n}} when is_integer(n) -> {:ok, n}
+      {:ok, %{characters: list}} when is_list(list) -> {:ok, length(list)}
+      {:ok, _} -> {:ok, 0}
+      {:error, reason} -> {:error, reason}
     end
   end
 
   defp safe_scene_observe(scene_pid, timeout_ms) do
-    {:ok, GenServer.call(scene_pid, :observe, timeout_ms)}
+    {:ok, Scene.observe(scene_pid, timeout_ms)}
   catch
     :exit, reason -> {:error, reason}
   end
@@ -1011,14 +1002,14 @@ defmodule WorldServer.WorldManager do
   defp safe_world_stats(world_pid, timeout_ms) do
     seq =
       try do
-        GenServer.call(world_pid, :seq, timeout_ms)
+        World.seq(world_pid, timeout_ms)
       catch
         :exit, _ -> nil
       end
 
     resident_pages =
       try do
-        case GenServer.call(world_pid, :stats, timeout_ms) do
+        case World.stats(world_pid, timeout_ms) do
           %{resident_pages: rp} -> rp
           _ -> nil
         end

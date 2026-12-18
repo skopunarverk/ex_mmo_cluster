@@ -1,3 +1,5 @@
+# 契约：AuthServerWeb.WorldInstanceController 开发控制面白名单解析、门禁与异常降级（S3）。
+# 层次：控制器层单测（FakeWorldManager 桩，覆盖 201/200/400/403/404/409/503/504 边界）。
 defmodule AuthServerWeb.WorldInstanceControllerTest do
   use ExUnit.Case, async: false
   import Plug.Test

@@ -379,10 +379,7 @@ defmodule VoxelRegion.World.Liquids do
 
   defp creative_pour_phase(state, cell, material, transferred) do
     if phase_material?(state, material) do
-      m = state.properties.materials[material]
-      ambient = Phases.phase_ambient(state)
-      temp = if Phase.liquid?(material), do: max(ambient, m["phase_transition_kelvin"]), else: min(ambient, m["phase_transition_kelvin"])
-      portion = Phase.quantize({Phase.energy(%{material: material}, transferred / liquid_capacity(state), m, temp), transferred})
+      portion = Phases.creative_portion(state, material, transferred)
       {values, state} = Phases.phase_values(state, [cell])
       {e, i, b, f} = Map.fetch!(values, cell)
       {de, di} = portion

@@ -9,7 +9,7 @@ owner: ex_mmo_cluster + Voxim
 
 > **分类**：全局系统功能（跨 `mmo_contracts` / `voxel_region` / `scene_server` / `world_server` / `gate_server` / `Voxim` 客户端的多世界契约、模块插拔、参数调优与实例隔离）。
 >
-> **状态**：`active`（2026-12-17 草案拍板；§9 四项决策已由用户确认，待立项按 S0–S4 切片实施）。
+> **状态**：`active`（2026-12-17 草案拍板；S0–S3 已在独立分支 `dyzdyz010/modular-sandbox-world-profile` 落地并通过双端实机与独立审计整改；S4–S5 待后续切片推进）。
 
 ---
 
@@ -184,12 +184,12 @@ flowchart TB
    - [`Player`](../../../apps/scene_server/lib/scene_server/movement/player.ex)：支持 `body_mode`（`:invulnerable` 跳过体温/饥饿/死亡与 `BodyStore` 落盘；`:simple_hp` 仅维护生命值与复活，不跑复杂生理与食物游标）；`account_isolation == :isolated` 时绑定内存态临时 `EphemeralBodyStore`，不碰 PostgreSQL；
    - 复用 `Scene.config!` 中的 `Session.Profile` 装载逻辑，允许从 `WorldProfile.movement_profile` 直接构造并同步给客户端。
 4. **`apps/world_server`**：
-   - 新增 `WorldServer.WorldManager`（`DynamicSupervisor` + 注册表）：按 `WorldProfile` 原子拉起并管理一对 `{VoxelRegion.World, SceneServer.Movement.Scene}`（称为一个 `WorldInstance`），自维护成员计数、空闲超时回收与一键重置；
-   - [`WorldServer.Topology`](../../../apps/world_server/lib/world_server/topology.ex) 保持主世界多 Scene 静态拓扑不变，将主世界同样登记为 `WorldManager` 中的 `"main"` 实例（统一查询接口，消灭双轨）；
-   - [`WorldServer.Session`](../../../apps/world_server/lib/world_server/session.ex) 增加通用跨 `world_id` 切换原语（先安全保存并解绑旧世界会话，再绑定目标 `WorldInstance`）。
-5. **`apps/gate_server` 与 `Voxim` 客户端**：
-   - [`GateServer.Session.Dispatch`](../../../apps/gate_server/lib/gate_server/session/dispatch.ex)：按当前会话绑定的 `world_id` 与 `world_ref` 统一转发，移除“只有主世界或浮空岛”的二元假设；
-   - `Voxim` 客户端：支持不重启进程执行通用 `SwitchWorld(world_id)`——完整清理旧世界 `Canonical Mirror / Patch / Collider / Entity`，接收新世界 `SessionStart`（携带新 `Session.Profile`）并重走标准 `CanonicalBootstrap → Ready` 管线。
+   - 新增 [`WorldServer.WorldManager`](../../../apps/world_server/lib/world_server/world_manager.ex)（`DynamicSupervisor` + `:protected` ETS 动态路由表 `:world_server_dynamic_routes`）：按 `WorldProfile` 原子拉起并管理一对 `{VoxelRegion.World, SceneServer.Movement.Scene}`（`restart: :temporary`），自维护成员驱逐、空闲超时回收与基于 `VoxelRegion.World.{export_file_snapshot/2, restore_file_snapshot/2}` 的原子快照/重置；
+   - **过渡双轨与退出条件（铁律 9）**：权威路由读取收敛于 [`WorldServer.Movement.route/1`](../../../apps/world_server/lib/world_server/movement.ex)——主世界暂保留 `:movement_routes` 静态 env 轨，动态沙盒走 `:world_server_dynamic_routes` ETS 轨；原因是不阻塞主世界多 Scene 静态拓扑联调；**退出条件**：S4 将主世界 `"main"` 接入 `WorldManager` 统一登记后删除静态 `:movement_routes` 兼容分支。
+5. **`apps/gate_server`、`apps/auth_server` 与 `Voxim` 客户端**：
+   - [`GateServer.Session.Dispatch`](../../../apps/gate_server/lib/gate_server/session/dispatch.ex) 与 [`QuicConnection`](../../../apps/gate_server/lib/gate_server/session/quic_connection.ex)：按路由绑定的 `WorldProfile` 与 `edit_bounds` 统一实施隔离门控与转发，剥离隔离沙盒组织档案并保留角色显示名；
+   - [`AuthServerWeb.WorldInstanceController`](../../../apps/auth_server/lib/auth_server_web/controllers/world_instance_controller.ex)：提供 `/ingame/worlds` 开发运维控制面（受 `dev_auto_login` 门禁保护）；[`IngameController`](../../../apps/auth_server/lib/auth_server_web/controllers/ingame_controller.ex) 生产入口仅放行主世界与 `:shared_mmo` 域（含 `:floating_island`）；
+   - `Voxim` 客户端：支持启动参数 `-MmoWorldId=`/`-MmoSceneId=`（非法 `world_id` 显式中止不静默回退主世界）及运行期通用 `SwitchWorld(world_id, scene_id)`，完整清理旧世界状态、按 `host_port + world_id` 隔离本地缓存，并直接消费服务端 `SessionStart.Profile` 动态物理参数。
 
 ---
 
@@ -207,17 +207,17 @@ flowchart TB
 
 严格遵守 [`Voxim/Docs/Testing.md`](../../../../Voxim/Docs/Testing.md)（先写最小反例、同事实只在权威层测一次）与可观测面先行原则：
 
-| 切片 | 目标范围 | 关键交付与最小充分验收 |
-| --- | --- | --- |
-| **S0 · 契约与校验** | `mmo_contracts` | `WorldProfile` 结构、`mmo_default`/`sandbox_default`、`validate/1`（覆盖依赖缺失、创意模式绑定主库拒绝、非法物理标量拒绝的纯单测）。 |
-| **S1 · 模块解耦与按需关闭** | `voxel_region` + `scene_server` | `Catalogs` 显式配置不误回退全局 env；`World` 接入模块/创意供料门禁；`Scene` 支持 `mobs: false` 不启进程；`Player` 支持 `body_mode: :invulnerable / :simple_hp` + 内存临时 `BodyStore`（验证零 PG 写入）。 |
-| **S2 · `WorldInstance` 生命周期** | `world_server` | `WorldManager` 动态启停 `{World, Scene}`、空闲自动回收、快照保存与一键重置；提供可查询 CLI 观测接口（列出在线实例、profile、人数、内存页数、空闲倒计时）。 |
-| **S3 · 通用跨世界切换（双端）** | `gate_server` + `Voxim` | 玩家从主世界切入独立 `:sandbox` 世界再切回主世界：验证旧 Mirror 清理干净、新世界 `Session.Profile`（如低重力）双端一致无拉扯、主世界角色资产/位置零污染。 |
-| **S4 · 运行期热调参与配额护栏** | 全链路 | 沙盒房内在线热改规则（友伤、地形锁定、重力/移速、材料燃点/导热）并同步生效；注入高负载热/电路压力验证单世界限流不拖垮主世界。 |
+| 切片 | 目标范围 | 关键交付与最小充分验收 | 当前状态 |
+| --- | --- | --- | :---: |
+| **S0 · 契约与校验** | `mmo_contracts` | `WorldProfile` 结构、`mmo_default`/`sandbox_default`、`flat_l0_box/2`、`validate/1`（含模块依赖、红线与未实现 `terrain_edit` 显式拒绝）。 | **已完成** |
+| **S1 · 模块解耦与按需关闭** | `voxel_region` + `scene_server` | `Catalogs` 不回退全局 env；`ProfileGate` 覆盖 `economy/sovereignty/magic/mechanisms/circuit/terrain_edit/creative_unlimited`；`Scene` 支持 `mobs: false`、`quota.max_players`；`Player` 支持 `invulnerable`/`simple_hp` + `EphemeralStore` 零 PG 写入。 | **已完成** |
+| **S2 · `WorldInstance` 生命周期** | `world_server` + `voxel_region` | `FlatStore` 欧式广场 L0–L5 精确归约；`WorldManager` 动态启停、先摘路由再驱逐、`:infinity` 巡检保护、快照导出与原子重置。 | **已完成** |
+| **S3 · 通用跨世界切换与控制面（双端）** | `gate_server` + `auth_server` + `Voxim` | 动态 `edit_bounds`、`Dispatch` 隔离门控、`/ingame/worlds` 控制面；UE5.8 客户端动态 `Session.Profile`、`SwitchWorld`、256 m 广场实机渲染与控制面闭环验收。 | **已完成** |
+| **S4 · 运行期热调参与配额护栏** | 全链路 | 落地运行期热改规则/参数与广播；消费当前契约中预留给 S4 的字段（`sim_params`、`sim_budget_ms_per_tick`、`pvp`/`friendly_fire`/`respawn_policy`/`world_time_mode`）；将主世界迁入 `WorldManager` 拆除静态路由双轨。 | **待排期** |
 
-### 可观测面（先于交互定义）
-- **结构化日志事件**：`world_instance_started`、`world_instance_stopped`（含 reason：`idle_ttl | operator | reset | crash`）、`world_profile_updated`（含 `world_id`、`profile_revision`、diff 摘要）、`world_switch_completed`、`world_quota_throttled`。
-- **只读 CLI 查询**：`WorldServer.WorldManager.observe/0`（全部实例摘要）与 `observe(world_id)`（当前 `WorldProfile`、在线人数、驻留页数、单步耗时尚余预算、空闲剩余秒数）。
+### 可观测面（与实现同步）
+- **结构化日志事件**：`world_instance_started`、`world_instance_stopped`（含 reason：`:requested | :idle_ttl_expired | reset | {:crash, role, reason}`）、`world_instance_snapshot_saved`、`world_instance_reset`、`world_manager_unavailable`、`world_manager_timeout`。
+- **只读 CLI / HTTP 查询**：`WorldServer.WorldManager.observe/0`（全部运行中动态实例摘要）、`WorldServer.WorldManager.observe_world/2`（单实例 `scene_id` / `scene_epoch` / `seq` / `resident_pages` / `online_players` / `idle_ms` / `snapshot_saved?`）以及开发控制面 `GET/POST/DELETE /ingame/worlds`。
 
 ---
 

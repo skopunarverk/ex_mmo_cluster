@@ -13,57 +13,11 @@ defmodule AuthServerWeb.WorldInstanceController do
   alias MmoContracts.WorldProfile
   alias WorldServer.WorldManager
 
-  @storage_modes %{
-    "ephemeral" => :ephemeral,
-    "snapshot_reset" => :snapshot_reset,
-    "persistent" => :persistent
-  }
-
-  @body_modes %{
-    "full_sim" => :full_sim,
-    "simple_hp" => :simple_hp,
-    "invulnerable" => :invulnerable
-  }
-
-  @supply_modes %{
-    "creative_unlimited" => :creative_unlimited,
-    "inventory" => :inventory
-  }
-
-  @module_bool_map %{
-    "thermal" => :thermal,
-    "liquid" => :liquid,
-    "circuit" => :circuit,
-    "magic" => :magic,
-    "mechanisms" => :mechanisms,
-    "vehicles" => :vehicles,
-    "weather" => :weather,
-    "mobs" => :mobs,
-    "sovereignty" => :sovereignty,
-    "economy" => :economy
-  }
-
-  @movement_scalar_map %{
-    "radius" => :radius,
-    "half_height" => :half_height,
-    "speed" => :speed,
-    "acceleration" => :acceleration,
-    "braking" => :braking,
-    "air_braking" => :air_braking,
-    "friction" => :friction,
-    "braking_friction_factor" => :braking_friction_factor,
-    "air_control" => :air_control,
-    "gravity" => :gravity,
-    "jump_speed" => :jump_speed,
-    "step_height" => :step_height,
-    "snap_distance" => :snap_distance,
-    "skin" => :skin,
-    "slope_radians" => :slope_radians,
-    "mass_kg" => :mass_kg,
-    "ground_slide_friction" => :ground_slide_friction,
-    "air_drag_coeff" => :air_drag_coeff,
-    "max_speed_mps" => :max_speed_mps
-  }
+  @storage_modes Map.new(WorldProfile.valid_storage_modes(), &{Atom.to_string(&1), &1})
+  @body_modes Map.new(WorldProfile.valid_body_modes(), &{Atom.to_string(&1), &1})
+  @supply_modes Map.new(WorldProfile.valid_supply_modes(), &{Atom.to_string(&1), &1})
+  @module_bool_map Map.new(WorldProfile.module_bool_keys(), &{Atom.to_string(&1), &1})
+  @movement_scalar_map SessionProfile.scalar_key_map()
 
   @doc "列出主世界及全部运行中的动态世界实例。"
   def index(conn, _params) do

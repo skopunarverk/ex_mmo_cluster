@@ -17,17 +17,20 @@ defmodule VoxelRegion.FlatStore do
 
   import Bitwise
   alias MmoContracts.Voxel.{Codec, Payload, Skins}
+  alias MmoContracts.WorldProfile
   alias VoxelRegion.Reducer
 
-  @region_size 64
-  @extent 66
+  @region_size WorldProfile.region_size_m()
+  @extent @region_size + 2
   @max_level 5
   @default_size_m 256
   @default_floor_depth_m 16
-  @min_size_m 16
-  @max_size_m 1024
-  @min_floor_depth_m 1
-  @max_floor_depth_m 64
+  {min_size_m, max_size_m} = WorldProfile.flat_size_bounds()
+  {min_depth_m, max_depth_m} = WorldProfile.flat_depth_bounds()
+  @min_size_m min_size_m
+  @max_size_m max_size_m
+  @min_floor_depth_m min_depth_m
+  @max_floor_depth_m max_depth_m
 
   # 现行体素材质目录 ID（MmoContracts.VoxelMaterialCatalog）
   @mat_air 0

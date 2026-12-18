@@ -73,7 +73,10 @@ defmodule VoxelRegion.World do
   def content_version(server \\ @name),
     do: VoxelRegion.World.PageLoad.call(server, :content_version)
 
-  def seq(server \\ @name), do: VoxelRegion.World.PageLoad.call(server, :seq)
+  @file_snapshot_entries ["overlay.log", "overlay.log.checkpoint", "pages.etf", "prefabs"]
+
+  def seq(server \\ @name, timeout \\ 5_000),
+    do: VoxelRegion.World.PageLoad.call(server, :seq, timeout)
 
   @doc "只读查询当前 World 绑定的 `MmoContracts.WorldProfile`（未显式配置时返回 nil）。"
   def world_profile(server \\ @name), do: VoxelRegion.World.PageLoad.call(server, :world_profile)
@@ -142,7 +145,8 @@ defmodule VoxelRegion.World do
   end
 
   @doc "载荷缓存与生成统计，以及区域基底、稀疏增量、refined 宏格和 instance 数量；entries 指缓存条目数。"
-  def stats(server \\ @name), do: VoxelRegion.World.PageLoad.call(server, :stats)
+  def stats(server \\ @name, timeout \\ 5_000),
+    do: VoxelRegion.World.PageLoad.call(server, :stats, timeout)
 
   @doc "`POST /voxel/regions` 的整个请求 → 应答 iodata。"
   def serve(server \\ @name, request) when is_binary(request) do
@@ -1267,6 +1271,27 @@ defmodule VoxelRegion.World do
           {:ok, %{seq: non_neg_integer(), files: [String.t()]}} | {:error, term()}
   def export_file_snapshot(server \\ @name, target_dir) when is_binary(target_dir) do
     VoxelRegion.World.PageLoad.call(server, {:export_file_snapshot, target_dir}, 300_000)
+  end
+
+  @doc """
+  离线/停机态将 `world_dir` 下的文件日志可变状态清空并按需从 `snapshot_dir` 恢复。
+
+  调用方须先停止对应的 `VoxelRegion.World` 进程；`snapshot_dir` 为 `nil` 或不存在时仅清空可变文件，
+  使世界重启后回退到干净基线模板。所有持久化文件名清单仅由 `VoxelRegion.World` 内部唯一维护。
+  """
+  @spec restore_file_snapshot(Path.t(), Path.t() | nil) ::
+          {:ok, boolean()} | {:error, term()}
+  def restore_file_snapshot(world_dir, snapshot_dir \\ nil) when is_binary(world_dir) do
+    with :ok <- clear_file_snapshot_entries(world_dir) do
+      if is_binary(snapshot_dir) and File.dir?(snapshot_dir) do
+        case copy_snapshot_entries(snapshot_dir, world_dir) do
+          {:ok, _} -> {:ok, true}
+          {:error, reason} -> {:error, {:snapshot_restore_failed, reason}}
+        end
+      else
+        {:ok, false}
+      end
+    end
   end
 
   @doc """
@@ -4916,10 +4941,23 @@ defmodule VoxelRegion.World do
     end
   end
 
-  defp copy_snapshot_entries(world_dir, target_dir) do
-    entries = ["overlay.log", "overlay.log.checkpoint", "pages.etf", "prefabs"]
+  defp clear_file_snapshot_entries(world_dir) do
+    Enum.reduce_while(@file_snapshot_entries, :ok, fn rel, :ok ->
+      path = Path.join(world_dir, rel)
 
-    Enum.reduce_while(entries, {:ok, []}, fn rel, {:ok, acc} ->
+      if File.exists?(path) do
+        case File.rm_rf(path) do
+          {:ok, _} -> {:cont, :ok}
+          {:error, reason, _} -> {:halt, {:error, {:clear_world_file_failed, rel, reason}}}
+        end
+      else
+        {:cont, :ok}
+      end
+    end)
+  end
+
+  defp copy_snapshot_entries(world_dir, target_dir) do
+    Enum.reduce_while(@file_snapshot_entries, {:ok, []}, fn rel, {:ok, acc} ->
       src = Path.join(world_dir, rel)
       dst = Path.join(target_dir, rel)
 
