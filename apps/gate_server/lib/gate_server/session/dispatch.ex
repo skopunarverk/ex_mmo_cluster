@@ -74,6 +74,52 @@ defmodule GateServer.Session.Dispatch do
   end
 
   def handle(
+        {:trade_action, request},
+        %{
+          status: :in_scene,
+          world_profile: %MmoContracts.WorldProfile{
+            isolation: %{account_isolation: iso},
+            modules: %{economy: econ}
+          }
+        } = state
+      )
+      when iso == :isolated or not econ do
+    {gate, _} = state.sink.ref
+
+    Sink.reliable(gate, state.identity, :control, %MmoContracts.Session.TradeResult{
+      identity: state.identity,
+      request_id: request.request_id,
+      trade_id: request.trade_id,
+      status: 1,
+      reason: "module_disabled",
+      world_seq: 0
+    })
+
+    {:ok, state}
+  end
+
+  def handle(
+        {:service_directory_query, request},
+        %{
+          status: :in_scene,
+          world_profile: %MmoContracts.WorldProfile{
+            isolation: %{account_isolation: :isolated},
+            modules: %{economy: false}
+          }
+        } = state
+      ) do
+    {gate, _} = state.sink.ref
+
+    Sink.reliable(gate, state.identity, :control, %MmoContracts.Session.ServiceDirectory{
+      identity: state.identity,
+      request_id: request.request_id,
+      endpoints: []
+    })
+
+    {:ok, state}
+  end
+
+  def handle(
         {:creative_license_action, request},
         %{
           status: :in_scene,
@@ -1763,10 +1809,21 @@ defmodule GateServer.Session.Dispatch do
   end
 
   defp send_beacon_directory(state, request_id) do
+    mmo_world? =
+      case Map.get(state, :world_profile) do
+        nil -> true
+        %MmoContracts.WorldProfile{kind: :mmo} -> true
+        _ -> false
+      end
+
     entries =
-      case WorldServer.FloatingIsland.active() do
-        nil -> VoxelRegion.World.beacon_directory(state.world_ref, state.cid)
-        pid -> WorldServer.FloatingIsland.merged_wire_beacon_directory(pid, state.cid)
+      if mmo_world? do
+        case WorldServer.FloatingIsland.active() do
+          nil -> VoxelRegion.World.beacon_directory(state.world_ref, state.cid)
+          pid -> WorldServer.FloatingIsland.merged_wire_beacon_directory(pid, state.cid)
+        end
+      else
+        VoxelRegion.World.beacon_directory(state.world_ref, state.cid)
       end
 
     send_encoded(state, {:voxel_beacon_directory, %{request_id: request_id, entries: entries}})

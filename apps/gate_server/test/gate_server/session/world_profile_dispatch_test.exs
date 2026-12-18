@@ -174,5 +174,44 @@ defmodule GateServer.Session.WorldProfileDispatchTest do
 
     assert_receive {:mmo_reliable, ^identity, 1,
                     %Session.SpellBookResult{request_id: 10, status: 1, reason: "account_isolated"}}
+
+    # 8. 即使隔离沙盒启用 modules.economy=true，trade_action 也必须被硬截断，绝不结算主世界 PG 钱包
+    {:ok, isolated_with_econ} =
+      WorldProfile.sandbox_default("sbx_econ_iso", %{modules: %{economy: true}})
+
+    econ_state =
+      state
+      |> Map.put(:world_profile, isolated_with_econ)
+      |> Map.put(:scene, ForbiddenDep)
+
+    assert {:ok, _} =
+             Dispatch.handle(
+               {:trade_action,
+                %Session.TradeAction{
+                  identity: identity,
+                  request_id: 11,
+                  action: 1,
+                  trade_id: 0,
+                  target_id: 99,
+                  revision: 0,
+                  currency: 100,
+                  assets: []
+                }},
+               econ_state
+             )
+
+    assert_receive {:mmo_reliable, ^identity, 1,
+                    %Session.TradeResult{request_id: 11, status: 1, reason: "module_disabled"}}
+
+    # 9. service_directory_query 在隔离且关闭经济的沙盒中直接返回空列表
+    assert {:ok, _} =
+             Dispatch.handle(
+               {:service_directory_query,
+                %Session.ServiceDirectoryQuery{identity: identity, request_id: 12}},
+               state
+             )
+
+    assert_receive {:mmo_reliable, ^identity, 1,
+                    %Session.ServiceDirectory{request_id: 12, endpoints: []}}
   end
 end

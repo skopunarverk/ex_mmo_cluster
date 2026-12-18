@@ -914,7 +914,7 @@ defmodule WorldServer.WorldManager do
   end
 
   defp edit_bounds_from_config(%{"l0_min" => [x0, y0, z0], "l0_max_exclusive" => [x1, y1, z1]}) do
-    {{x0 * 64.0, y0 * 64.0, z0 * 64.0}, {x1 * 64.0, y1 * 64.0, z1 * 64.0}}
+    {{x0 * 64, y0 * 64, z0 * 64}, {x1 * 64, y1 * 64, z1 * 64}}
   end
 
   defp edit_bounds_from_config(_), do: nil

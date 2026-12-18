@@ -130,6 +130,37 @@ defmodule AuthServerWeb.WorldInstanceControllerTest do
     del_conn = call_action(:delete, %{"world_id" => "sbx_demo"})
     assert del_conn.status == 200
     assert Jason.decode!(del_conn.resp_body)["stopped"] == true
+
+    # 5. supply_mode: "inventory" 与 WorldProfile SSOT 对齐
+    inv_conn =
+      call_action(:create, %{
+        "world_id" => "sbx_inv",
+        "supply_mode" => "inventory"
+      })
+
+    assert inv_conn.status == 201
+    assert_received {:started_profile, inv_profile, []}
+    assert inv_profile.rules.supply_mode == :inventory
+
+    # 6. format_reason 不泄露原始 Elixir tuple 文本
+    assert Jason.decode!(bad.resp_body)["error"] == "invalid_module_flag:evil_atom"
+  end
+
+  test "WorldManager 不可用或超时时返回结构化 503/504 JSON 而不抛 500" do
+    defmodule ExitingManager do
+      def observe, do: exit(:noproc)
+      def observe_world(_), do: exit({:timeout, {GenServer, :call, []}})
+    end
+
+    Application.put_env(:auth_server, :world_manager_module, ExitingManager)
+
+    down = call_action(:index, %{})
+    assert down.status == 503
+    assert Jason.decode!(down.resp_body)["error"] == "world_manager_unavailable"
+
+    timeout = call_action(:show, %{"world_id" => "sbx_demo"})
+    assert timeout.status == 504
+    assert Jason.decode!(timeout.resp_body)["error"] == "world_manager_timeout"
   end
 
   defp call_action(action, params) do

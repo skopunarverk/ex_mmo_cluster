@@ -405,8 +405,12 @@ defmodule GateServer.Session.QuicConnection do
   # 使用连接自己的角色与身份异步重查，不接受其他连接构造的视图。
   def handle_info({:mmo_org_changed, id}, %{identity: id, closing: false} = state)
       when id != nil do
-    query = %Session.OrgQuery{identity: id, request_id: 0}
-    {:noreply, enqueue_edit(state, {:org_query, query})}
+    if isolated_account?(state.route) or not sovereignty_enabled?(state.route) do
+      {:noreply, state}
+    else
+      query = %Session.OrgQuery{identity: id, request_id: 0}
+      {:noreply, enqueue_edit(state, {:org_query, query})}
+    end
   end
 
   def handle_info({:mmo_org_changed, _}, state), do: {:noreply, state}
@@ -816,22 +820,26 @@ defmodule GateServer.Session.QuicConnection do
       {:ok, {kind, request} = message}
       when kind in [:voxel_prefab_place_v1, :voxel_prefab_remove_v1, :voxel_prefab_replace_v1] and
              state.voxim_overlay ->
+        bounds = route_bounds(state)
+
         if edit_scene?(state, request.logical_scene_id) and
-             VoxelRegion.EditBounds.prefab_within?(
-               state.route.world_ref,
-               kind,
-               request,
-               route_bounds(state)
-             ),
+             (bounds == nil or
+                VoxelRegion.EditBounds.prefab_within?(
+                  state.route.world_ref,
+                  kind,
+                  request,
+                  bounds
+                )),
            do: enqueue_edit(state, message),
            else: close(state, :unsupported_range, "prefab_bounds kind=#{kind}")
 
       {:ok, {kind, request} = message}
       when kind in [:voxel_edit_intent, :voxel_batch_edit_intent] and state.voxim_overlay ->
         coords = GateServer.Session.Dispatch.voxim_edit_coords(message)
+        bounds = route_bounds(state)
 
         if edit_scene?(state, request.logical_scene_id) and
-             Enum.all?(coords, &VoxelRegion.EditBounds.within?(&1, route_bounds(state))) do
+             (bounds == nil or Enum.all?(coords, &VoxelRegion.EditBounds.within?(&1, bounds))) do
           enqueue_edit(state, message)
         else
           close(state, :unsupported_range, "edit_bounds kind=#{kind}")
@@ -851,8 +859,9 @@ defmodule GateServer.Session.QuicConnection do
       (state.pending_transfer != nil and scene_id == state.pending_transfer.identity.scene_id)
   end
 
-  # 动态世界路由携带自身 edit_bounds 时优先使用，避免拿主世界的编辑边界拦截独立沙盒坐标。
+  # 动态世界路由携带自身 edit_bounds 时优先使用；带 world_profile 但未声明 edit_bounds 的动态世界不静默回退到主世界边界。
   defp route_bounds(%{route: %{edit_bounds: bounds}}) when bounds != nil, do: bounds
+  defp route_bounds(%{route: %{world_profile: %MmoContracts.WorldProfile{}}}), do: nil
   defp route_bounds(%{bounds: bounds}), do: bounds
 
   defp route_world_profile(%{route: %{world_profile: %MmoContracts.WorldProfile{} = wp}}), do: wp
@@ -862,6 +871,11 @@ defmodule GateServer.Session.QuicConnection do
     do: MmoContracts.WorldProfile.isolated_account?(wp)
 
   defp isolated_account?(_), do: false
+
+  defp sovereignty_enabled?(%{world_profile: %MmoContracts.WorldProfile{} = wp}),
+    do: MmoContracts.WorldProfile.module_enabled?(wp, :sovereignty)
+
+  defp sovereignty_enabled?(_), do: true
 
   # Leave 不携带 kind。可见世代随观察者移交，保留到对应的 Leave 到达。
   defp observe_service_event(%{closing: true} = state, _), do: state
@@ -986,6 +1000,7 @@ defmodule GateServer.Session.QuicConnection do
       status: :in_scene,
       world_mod: state.world_mod,
       world_ref: target.route.world_ref,
+      world_profile: route_world_profile(target),
       player: target.player,
       cid: target.cid,
       identity: target.identity,
@@ -1025,6 +1040,12 @@ defmodule GateServer.Session.QuicConnection do
     with {:ok, character, auth_monitor} <- state.auth.join(join, state.hello) do
       case state.router.route(join.scene_id) do
         {:ok, route} ->
+          # 隔离世界入场清除主世界阵营/公会档案，防止 PG 组织权限与头衔渗入沙盒实体。
+          character =
+            if isolated_account?(route) and is_map(character) and Map.has_key?(character, :profile),
+              do: %{character | profile: nil},
+              else: character
+
           {identity, result} =
             WorldServer.Session.claim(
               state.listener,

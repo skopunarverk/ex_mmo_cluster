@@ -7,6 +7,7 @@ defmodule AuthServerWeb.WorldInstanceController do
   禁止对不可信字符串调用 `String.to_atom/1`。
   """
   use AuthServerWeb, :controller
+  require Logger
 
   alias MmoContracts.Session.Profile, as: SessionProfile
   alias MmoContracts.WorldProfile
@@ -26,7 +27,7 @@ defmodule AuthServerWeb.WorldInstanceController do
 
   @supply_modes %{
     "creative_unlimited" => :creative_unlimited,
-    "inventory_only" => :inventory_only
+    "inventory" => :inventory
   }
 
   @module_bool_map %{
@@ -67,25 +68,32 @@ defmodule AuthServerWeb.WorldInstanceController do
   @doc "列出主世界及全部运行中的动态世界实例。"
   def index(conn, _params) do
     with_dev_gate(conn, fn ->
-      %{instances: instances, count: count} = manager().observe()
+      case safe_manager_call(:index, fn -> manager().observe() end) do
+        {:ok, %{instances: instances, count: count}} ->
+          json(conn, %{
+            main_scene_id: Application.get_env(:auth_server, :voxel_scene_id, 1),
+            count: count,
+            instances: Enum.map(instances, &serialize_summary/1)
+          })
 
-      json(conn, %{
-        main_scene_id: Application.get_env(:auth_server, :voxel_scene_id, 1),
-        count: count,
-        instances: Enum.map(instances, &serialize_summary/1)
-      })
+        {:error, reason} ->
+          conn |> put_status(error_status(reason)) |> json(%{error: format_reason(reason)})
+      end
     end)
   end
 
   @doc "按 `world_id` 查询单个动态世界实例的观测状态。"
   def show(conn, %{"world_id" => world_id}) do
     with_dev_gate(conn, fn ->
-      case manager().observe_world(world_id) do
-        {:ok, summary} ->
+      case safe_manager_call(:show, fn -> manager().observe_world(world_id) end) do
+        {:ok, {:ok, summary}} ->
           json(conn, serialize_summary(summary))
 
-        {:error, :unknown_world} ->
-          conn |> put_status(:not_found) |> json(%{error: "unknown_world"})
+        {:ok, {:error, reason}} ->
+          conn |> put_status(error_status(reason)) |> json(%{error: format_reason(reason)})
+
+        {:error, reason} ->
+          conn |> put_status(error_status(reason)) |> json(%{error: format_reason(reason)})
       end
     end)
   end
@@ -97,14 +105,17 @@ defmodule AuthServerWeb.WorldInstanceController do
            {:ok, overrides} <- parse_sandbox_overrides(params),
            {:ok, profile} <- WorldProfile.sandbox_default(world_id, overrides),
            {:ok, start_opts} <- parse_start_opts(params),
-           {:ok, summary} <- manager().start_instance(profile, start_opts) do
+           {:ok, {:ok, summary}} <-
+             safe_manager_call(:create, fn -> manager().start_instance(profile, start_opts) end) do
         conn
         |> put_status(:created)
         |> json(serialize_summary(summary))
       else
+        {:ok, {:error, reason}} ->
+          conn |> put_status(error_status(reason)) |> json(%{error: format_reason(reason)})
+
         {:error, reason} ->
-          status = error_status(reason)
-          conn |> put_status(status) |> json(%{error: format_reason(reason)})
+          conn |> put_status(error_status(reason)) |> json(%{error: format_reason(reason)})
       end
     end)
   end
@@ -112,14 +123,17 @@ defmodule AuthServerWeb.WorldInstanceController do
   @doc "为指定动态世界保存一份一致性文件快照。"
   def snapshot(conn, %{"world_id" => world_id}) do
     with_dev_gate(conn, fn ->
-      case manager().save_snapshot(world_id) do
-        {:ok, meta} ->
+      case safe_manager_call(:snapshot, fn -> manager().save_snapshot(world_id) end) do
+        {:ok, {:ok, meta}} ->
           json(conn, %{
             world_id: meta.world_id,
             seq: meta.seq,
             files: meta.files,
             saved_at_us: meta.saved_at_us
           })
+
+        {:ok, {:error, reason}} ->
+          conn |> put_status(error_status(reason)) |> json(%{error: format_reason(reason)})
 
         {:error, reason} ->
           conn |> put_status(error_status(reason)) |> json(%{error: format_reason(reason)})
@@ -132,9 +146,12 @@ defmodule AuthServerWeb.WorldInstanceController do
     with_dev_gate(conn, fn ->
       force? = params["force"] in [true, "true", 1, "1"]
 
-      case manager().reset_instance(world_id, force: force?) do
-        {:ok, summary} ->
+      case safe_manager_call(:reset, fn -> manager().reset_instance(world_id, force: force?) end) do
+        {:ok, {:ok, summary}} ->
           json(conn, serialize_summary(summary))
+
+        {:ok, {:error, reason}} ->
+          conn |> put_status(error_status(reason)) |> json(%{error: format_reason(reason)})
 
         {:error, reason} ->
           conn |> put_status(error_status(reason)) |> json(%{error: format_reason(reason)})
@@ -145,9 +162,12 @@ defmodule AuthServerWeb.WorldInstanceController do
   @doc "停止并回收指定动态世界实例。"
   def delete(conn, %{"world_id" => world_id}) do
     with_dev_gate(conn, fn ->
-      case manager().stop_instance(world_id) do
-        :ok ->
+      case safe_manager_call(:delete, fn -> manager().stop_instance(world_id) end) do
+        {:ok, :ok} ->
           json(conn, %{world_id: world_id, stopped: true})
+
+        {:ok, {:error, reason}} ->
+          conn |> put_status(error_status(reason)) |> json(%{error: format_reason(reason)})
 
         {:error, reason} ->
           conn |> put_status(error_status(reason)) |> json(%{error: format_reason(reason)})
@@ -336,16 +356,34 @@ defmodule AuthServerWeb.WorldInstanceController do
     }
   end
 
+  defp safe_manager_call(action, fun) do
+    {:ok, fun.()}
+  catch
+    :exit, {:timeout, _} ->
+      Logger.warning(%{event: :world_manager_timeout, action: action})
+      {:error, :world_manager_timeout}
+
+    :exit, reason ->
+      Logger.warning(%{event: :world_manager_unavailable, action: action, reason: inspect(reason)})
+      {:error, :world_manager_unavailable}
+  end
+
   defp error_status(:unknown_world), do: :not_found
   defp error_status(:already_started), do: :conflict
   defp error_status(:world_already_registered), do: :conflict
   defp error_status(:scene_id_in_use), do: :conflict
   defp error_status(:players_online), do: :conflict
   defp error_status(:reset_forbidden_for_persistent_world), do: :unprocessable_entity
+  defp error_status(:world_manager_timeout), do: :gateway_timeout
+  defp error_status(:world_manager_unavailable), do: :service_unavailable
   defp error_status(_), do: :bad_request
 
   defp format_reason(reason) when is_atom(reason), do: Atom.to_string(reason)
-  defp format_reason(reason), do: inspect(reason)
+  defp format_reason({tag, detail}) when is_atom(tag) and is_atom(detail), do: "#{tag}:#{detail}"
+  defp format_reason({tag, detail}) when is_atom(tag) and is_binary(detail), do: "#{tag}:#{detail}"
+  defp format_reason({tag, _}) when is_atom(tag), do: Atom.to_string(tag)
+  defp format_reason({tag, _, _}) when is_atom(tag), do: Atom.to_string(tag)
+  defp format_reason(_), do: "invalid_request"
 
   defp maybe_put(map, _key, nil), do: map
   defp maybe_put(map, key, val), do: Map.put(map, key, val)

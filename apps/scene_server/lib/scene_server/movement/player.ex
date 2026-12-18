@@ -820,7 +820,11 @@ defmodule SceneServer.Movement.Player do
   end
 
   def handle_call({:refresh_org_profile, profile}, _, state) when is_map(profile) do
-    {:reply, :ok, %{state | profile: profile}}
+    if state.world_profile != nil and MmoContracts.WorldProfile.isolated_account?(state.world_profile) do
+      {:reply, :ok, state}
+    else
+      {:reply, :ok, %{state | profile: profile}}
+    end
   end
 
   def handle_call({:receive_effect, _effect}, _from, %{body_mode: :invulnerable} = state) do

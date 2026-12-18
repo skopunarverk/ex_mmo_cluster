@@ -733,7 +733,7 @@ defmodule SceneServer.Movement.Scene do
     do: {:reply, Trade.observe(state.trade), state}
 
   def handle_call({:trade_action, identity, request}, _, state) do
-    if module_disabled?(state, :economy) do
+    if isolated_account?(state) or module_disabled?(state, :economy) do
       {:reply, {:error, :module_disabled}, state}
     else
       do_trade_action(identity, request, state)
@@ -2409,6 +2409,11 @@ defmodule SceneServer.Movement.Scene do
     do: not WorldProfile.module_enabled?(profile, module)
 
   defp module_disabled?(_, _), do: false
+
+  defp isolated_account?(%{world_profile: %WorldProfile{} = profile}),
+    do: WorldProfile.isolated_account?(profile)
+
+  defp isolated_account?(_), do: false
 
   defp resolve_world_profile(nil), do: {:ok, nil}
   defp resolve_world_profile(%WorldProfile{} = profile), do: WorldProfile.validate(profile)
