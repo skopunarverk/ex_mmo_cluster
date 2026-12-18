@@ -217,18 +217,27 @@ defmodule SceneServer.Movement.Path do
         do: next
   end
 
-  defp step_to(grid, {x, y, z}, {nx, nz}, step, height) do
-    up =
-      Enum.find(1..step//1, fn k ->
-        standable?(grid, {nx, y + k, nz}, height) and
-          Enum.all?(1..k, &(sample(grid, {x, y + height - 1 + &1, z}) == :open))
-      end)
-
+  @doc """
+  单步迈入邻列 `{nx, nz}` 的唯一步行规则：依次判平走、上 `1..step` 格（起步列头顶需净空）或下落至首个站立格；
+  不可行返回 `nil`。寻路与扑击共享此单一真相源。
+  """
+  def step_to(grid, {x, y, z}, {nx, nz}, step, height) do
     cond do
-      standable?(grid, {nx, y, nz}, height) -> {nx, y, nz}
-      up -> {nx, y + up, nz}
-      clear?(grid, {nx, y, nz}, height) -> land(grid, {nx, y - 1, nz}, height)
-      true -> nil
+      standable?(grid, {nx, y, nz}, height) ->
+        {nx, y, nz}
+
+      up =
+          Enum.find(1..step//1, fn k ->
+            standable?(grid, {nx, y + k, nz}, height) and
+                Enum.all?(1..k, &(sample(grid, {x, y + height - 1 + &1, z}) == :open))
+          end) ->
+        {nx, y + up, nz}
+
+      clear?(grid, {nx, y, nz}, height) ->
+        land(grid, {nx, y - 1, nz}, height)
+
+      true ->
+        nil
     end
   end
 

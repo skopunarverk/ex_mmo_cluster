@@ -577,6 +577,361 @@ defmodule SceneServer.Mob.Phase3CombatTest do
       assert_in_delta sy, 2.0, 0.01
     end
 
+    test "Attack.resolve_lunge 下坡跨越 2m 落差时正确落地，按步高阈值决定能否上阶，遇悬崖虚空停在崖边不误报撞墙" do
+      # x < 3 地面 y=3（y<=2 实心）；x in 3..6 地面 y=1（2m 落差，y==0 实心）；x >= 7 为悬崖虚空（无地面）
+      drop_grid =
+        for x <- 0..8, y <- 0..6, z <- -1..1, into: %{} do
+          solid? = (x < 3 and y <= 2) or (x in 3..6 and y == 0)
+          {{x, y, z}, if(solid?, do: :solid, else: :open)}
+        end
+
+      # 向下 2m 落差冲锋：应落地到 y=1.0 而非悬空保持 y=3.0
+      assert {:clear, {lx, ly, _}} =
+               SceneServer.Mob.Attack.resolve_lunge({0.5, 3.0, 0.5}, 0.0, 5.0, drop_grid, 1, 2)
+
+      assert_in_delta lx, 5.5, 0.01
+      assert_in_delta ly, 1.0, 0.01
+
+      # 冲向无地面悬崖（x >= 7 全空气）：安全停在崖边 x < 7.0，不触发撞墙
+      assert {:clear, {cx, cy, _}} =
+               SceneServer.Mob.Attack.resolve_lunge({4.5, 1.0, 0.5}, 0.0, 4.0, drop_grid, 1, 2)
+
+      assert cx >= 6.0 and cx < 7.0
+      assert_in_delta cy, 1.0, 0.01
+
+      # 反向面对 2m 台阶（从 x=4, y=1 向 -X 冲上 x<=2, y=3）：step_height=1 撞墙，step_height=2 自动上去
+      assert {:wall, {wx, wy, _}, {2, 1, 0}} =
+               SceneServer.Mob.Attack.resolve_lunge(
+                 {4.5, 1.0, 0.5},
+                 :math.pi(),
+                 3.0,
+                 drop_grid,
+                 1,
+                 2
+               )
+
+      assert wx >= 3.0 and wx < 4.0
+      assert_in_delta wy, 1.0, 0.01
+
+      assert {:clear, {ux, uy, _}} =
+               SceneServer.Mob.Attack.resolve_lunge(
+                 {4.5, 1.0, 0.5},
+                 :math.pi(),
+                 3.0,
+                 drop_grid,
+                 2,
+                 2
+               )
+
+      assert_in_delta ux, 1.5, 0.01
+      assert_in_delta uy, 3.0, 0.01
+
+      # 对角线 45° 遇 L 型实心墙角（{1,1..2,0} 与 {0,1..2,1} 皆为实心）必须撞墙截停，禁止斜穿墙角
+      corner_grid =
+        for x <- 0..3, y <- 0..4, z <- 0..3, into: %{} do
+          solid? = y == 0 or (y in 1..2 and ((x == 1 and z == 0) or (x == 0 and z == 1)))
+          {{x, y, z}, if(solid?, do: :solid, else: :open)}
+        end
+
+      assert {:wall, {kx, ky, kz}, hit_cell} =
+               SceneServer.Mob.Attack.resolve_lunge(
+                 {0.5, 1.0, 0.5},
+                 :math.pi() / 4,
+                 2.0,
+                 corner_grid,
+                 1,
+                 2
+               )
+
+      assert kx < 1.0 and kz < 1.0
+      assert_in_delta ky, 1.0, 0.01
+      assert hit_cell in [{1, 1, 0}, {0, 1, 1}]
+    end
+
+    test "突进释放时若网格查询不可用，显式取消本次攻击而不原地空放" do
+      field = Field.new(species_catalog: Species.all())
+
+      {:ok, field, boar_id} =
+        Field.spawn(field, :boar, {0.0, 1.0, 0.0},
+          protected_fn: fn _ -> false end,
+          yaw: 0.0,
+          now_ms: 0
+        )
+
+      key = {309, 1, 1}
+      pos = {7.0, 1.0, 0.0}
+      {:ok, field, _} = Field.apply_effect(field, boar_id, hit_effect(key, pos), 100)
+      player = %{key: key, pos: pos, hostile?: true, noise_level: 0.0, casting?: false}
+
+      {field, _} = Field.step(field, [player], open_env(), 200, 0.1)
+      assert field.mobs[boar_id].attack.phase == :windup
+      assert field.mobs[boar_id].attack.name == :charge
+
+      # 释放拍网格不可用：显式取消，不发 mob_attack_release、不进冷却
+      broken_env = open_env(%{revision: 2, grid_fn: fn _, _ -> {:unavailable, :timeout} end})
+      {field_after, events} = Field.step(field, [player], broken_env, 800, 0.1)
+
+      refute Enum.any?(events, &match?({:mob_attack_release, _, _, _, _, _, _}, &1))
+      assert {:mob_attack_cancelled, boar_id, 1, :grid_unavailable} in events
+      assert field_after.mobs[boar_id].attack.phase == :idle
+      assert field_after.mobs[boar_id].pos == {0.0, 1.0, 0.0}
+    end
+
+    test "1m 起伏地形上，待机漫游、受惊逃跑与近战侧槽均自动上下单格台阶而不被目标层锁死" do
+      # 巢点附近做成 1m 阶梯地形：原点 {0, 1, 0} 周围外圈抬升 1 格到 y=2
+      ring_step_grid = fn {x, y, z} ->
+        floor_y = if abs(x) <= 1 and abs(z) <= 1, do: 0, else: 1
+        if y <= floor_y, do: :solid, else: :open
+      end
+
+      step_env = open_env(%{grid_fn: ring_step_grid})
+
+      # 1) 待机漫游：巢点在 y=1，外圈全在 y=2，野猪应能迈上 y=2 并正常判定到达（不会永久卡在漫游态）
+      wander_field = Field.new(species_catalog: Species.all(), idle_wander_radius_m: 4.0)
+
+      {:ok, wander_field, boar_id} =
+        Field.spawn(wander_field, :boar, {0.5, 1.0, 0.5},
+          protected_fn: fn _ -> false end,
+          yaw: 0.0,
+          now_ms: 0
+        )
+
+      far_observer = %{
+        key: {703, 1, 1},
+        pos: {25.0, 2.0, 0.5},
+        hostile?: false,
+        noise_level: 0.0,
+        casting?: false
+      }
+
+      {after_wander, climbed?, paused_on_step?} =
+        Enum.reduce(1..60, {wander_field, false, false}, fn i, {acc, seen, paused} ->
+          {next, _} = Field.step(acc, [far_observer], step_env, i * 100, 0.1)
+          m = next.mobs[boar_id]
+          {_, y, _} = m.pos
+          seen = seen or y >= 2.0
+          paused = paused or (y >= 2.0 and m.wander_goal == nil)
+          {next, seen, paused}
+        end)
+
+      assert climbed?
+      assert paused_on_step?
+      assert after_wander.mobs[boar_id].state == :idle
+
+      # 2) 受惊逃跑：鹿站在 {0.5, 1.0, 0.5}，玩家在 {-2.0, 2.0, 0.5} 方向，逃跑方向（+X）抬升 1 格到 y=2
+      flee_field = Field.new(species_catalog: Species.all())
+
+      {:ok, flee_field, deer_id} =
+        Field.spawn(flee_field, :deer, {0.5, 1.0, 0.5},
+          protected_fn: fn _ -> false end,
+          yaw: 0.0,
+          now_ms: 0
+        )
+
+      threat_player = %{
+        key: {704, 1, 1},
+        pos: {-2.0, 2.0, 0.5},
+        hostile?: true,
+        noise_level: 1.0,
+        casting?: false
+      }
+
+      {:ok, flee_field, _} =
+        Field.apply_effect(flee_field, deer_id, hit_effect({704, 1, 1}, {-2.0, 2.0, 0.5}), 50)
+
+      after_flee =
+        Enum.reduce(1..15, flee_field, fn i, acc ->
+          {next, _} = Field.step(acc, [threat_player], step_env, i * 100, 0.1)
+          next
+        end)
+
+      {fx, fy, _} = after_flee.mobs[deer_id].pos
+      assert fx > 2.0
+      assert_in_delta fy, 2.0, 0.01
+
+      # 3) 近战侧槽（禁用 gap_closer，排除扑击旁路）：玩家在 {0.5, 1.0, 0.5}，其 2m 侧槽落在 y=2 台阶上
+      # 野猪 melee_reach=2.2 < sqrt(2^2 + 1^2)=2.236：应先经 :flank_slot 逼近侧槽，随后进入 :approach 下阶贴近并近战出招，不发生侧槽↔接近死循环
+      melee_boar = %{
+        Species.fetch!(:boar)
+        | attacks: Map.take(Species.fetch!(:boar).attacks, [:melee_attack])
+      }
+
+      flank_field = Field.new(species_catalog: Map.put(Species.all(), :boar, melee_boar))
+
+      {:ok, flank_field, boar_flank_id} =
+        Field.spawn(flank_field, :boar, {4.5, 2.0, 0.5},
+          protected_fn: fn _ -> false end,
+          yaw: :math.pi(),
+          now_ms: 0
+        )
+
+      target_player = %{
+        key: {705, 1, 1},
+        pos: {0.5, 1.0, 0.5},
+        hostile?: true,
+        noise_level: 0.0,
+        casting?: false
+      }
+
+      {:ok, flank_field, _} =
+        Field.apply_effect(
+          flank_field,
+          boar_flank_id,
+          hit_effect({705, 1, 1}, {0.5, 1.0, 0.5}),
+          50
+        )
+
+      {after_flank, saw_flank?, attacked?} =
+        Enum.reduce(1..30, {flank_field, false, false}, fn i, {acc, flanked?, hit?} ->
+          {next, events} = Field.step(acc, [target_player], step_env, i * 100, 0.1)
+          m = next.mobs[boar_flank_id]
+          cued? = Enum.any?(events, &match?({:mob_action_cue, ^boar_flank_id, _, _, _, 1, _}, &1))
+          {next, flanked? or m.last_action == :flank_slot, hit? or cued?}
+        end)
+
+      assert saw_flank?
+      assert attacked?
+      assert after_flank.mobs[boar_flank_id].unreachable == nil
+    end
+
+    test "2m 悬崖带侧边楼梯时，纯近战野怪不震荡，直接绕楼梯上高台并近战命中" do
+      # x <= 1 且 z <= 2 为 y=3 高台；x >= 2 为 y=1 平地；z == 3 是从 x=3(y=1) -> x=2(y=2) -> x=1(y=3) 的外绕阶梯
+      cliff_stairs = fn
+        {x, y, z} when x in -1..6 and z in -1..5 and y in -1..7 ->
+          floor_y =
+            cond do
+              x <= 1 and z <= 2 -> 3
+              z == 3 and x <= 1 -> 3
+              z == 3 and x == 2 -> 2
+              true -> 1
+            end
+
+          if y < floor_y, do: :solid, else: :open
+
+        _ ->
+          nil
+      end
+
+      stairs_env = open_env(%{grid_fn: cliff_stairs, max_nodes: 256})
+
+      melee_boar = %{
+        Species.fetch!(:boar)
+        | attacks: Map.take(Species.fetch!(:boar).attacks, [:melee_attack])
+      }
+
+      field = Field.new(species_catalog: Map.put(Species.all(), :boar, melee_boar))
+
+      {:ok, field, id} =
+        Field.spawn(field, :boar, {4.5, 1.0, 0.5},
+          protected_fn: fn _ -> false end,
+          yaw: :math.pi(),
+          now_ms: 0
+        )
+
+      high_player = %{
+        key: {706, 1, 1},
+        pos: {0.5, 3.0, 0.5},
+        hostile?: true,
+        noise_level: 0.0,
+        casting?: false
+      }
+
+      {:ok, field, _} = Field.apply_effect(field, id, hit_effect({706, 1, 1}, {0.5, 3.0, 0.5}), 50)
+
+      {after_climb, attacked?} =
+        Enum.reduce(1..60, {field, false}, fn i, {acc, hit?} ->
+          {next, events} = Field.step(acc, [high_player], stairs_env, i * 100, 0.1)
+          cued? = Enum.any?(events, &match?({:mob_action_cue, ^id, _, _, _, 1, _}, &1))
+          {next, hit? or cued?}
+        end)
+
+      {_, climbed_y, _} = after_climb.mobs[id].pos
+      assert climbed_y >= 2.99
+      assert attacked?
+      assert after_climb.mobs[id].state == :combat
+    end
+
+    test "resolve_lunge：顶棚净空不足阻停、单侧通桥对角通过、不同身高门楣按 height 裁决" do
+      # 1) 上 1 格台阶但起步列头顶 (0, 3, 0) 为实心（height=2 需要 y=3 净空）-> 撞墙停步
+      headroom_blocked = fn
+        {0, 3, 0} -> :solid
+        {x, y, z} when x in 0..3 and z in -1..1 and y in 0..5 ->
+          floor_y = if x >= 1, do: 2, else: 1
+          if y < floor_y, do: :solid, else: :open
+
+        _ ->
+          nil
+      end
+
+      assert {:wall, {px, 1.0, _}, {1, 1, 0}} =
+               SceneServer.Mob.Attack.resolve_lunge(
+                 {0.5, 1.0, 0.5},
+                 0.0,
+                 2.0,
+                 headroom_blocked,
+                 1,
+                 2
+               )
+
+      assert px < 1.0
+
+      # 2) 对角步进：仅 (1, 0) 一侧为墙、(0, 1) 正交桥可通 -> 允许绕桥通过而非误判撞墙
+      one_open_bridge = fn
+        {1, y, 0} when y in 1..2 -> :solid
+        {x, y, z} when x in 0..2 and z in 0..2 and y in 0..4 ->
+          if y == 0, do: :solid, else: :open
+
+        _ ->
+          nil
+      end
+
+      assert {:clear, {dx, 1.0, dz}} =
+               SceneServer.Mob.Attack.resolve_lunge(
+                 {0.5, 1.0, 0.5},
+                 :math.pi() / 4,
+                 1.4,
+                 one_open_bridge,
+                 1,
+                 2
+               )
+
+      assert dx > 1.2 and dz > 1.2
+
+      # 3) 低门楣（y=2 实心）：height=1 可钻过，height=2 撞上门楣 {1, 2, 0}
+      low_lintel = fn
+        {1, 2, 0} -> :solid
+        {x, y, z} when x in 0..3 and z in -1..1 and y in 0..4 ->
+          if y == 0, do: :solid, else: :open
+
+        _ ->
+          nil
+      end
+
+      assert {:clear, {lx, 1.0, _}} =
+               SceneServer.Mob.Attack.resolve_lunge(
+                 {0.5, 1.0, 0.5},
+                 0.0,
+                 2.0,
+                 low_lintel,
+                 1,
+                 1
+               )
+
+      assert lx > 2.0
+
+      assert {:wall, {bx, 1.0, _}, {1, 2, 0}} =
+               SceneServer.Mob.Attack.resolve_lunge(
+                 {0.5, 1.0, 0.5},
+                 0.0,
+                 2.0,
+                 low_lintel,
+                 1,
+                 2
+               )
+
+      assert bx < 1.0
+    end
+
     test "Runtime.spawn 传入 resolve_ground: true 时按 ground_fn 贴地生成" do
       {:ok, rep} = SceneServer.Movement.Replication.start_link(sink: fn _, _ -> :ok end)
 

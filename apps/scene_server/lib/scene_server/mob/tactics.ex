@@ -205,6 +205,18 @@ defmodule SceneServer.Mob.Tactics do
     # 为一次移动保留空间，避免短射程技能在接近与后撤之间往返。
     too_close = t.distance_m < min(5, preferred - f.step_m)
 
+    slot_radius = min(2.0, melee_reach(s))
+    dy = abs(elem(f.mob.pos, 1) - elem(t.pos, 1))
+    step_band = max(0.5, floor(s.step_height_m) + 0.5)
+
+    # 1) 垂直高差超过单步步高时（如二层建筑或 >=2m 悬崖），直接走已核准三维路径的 :approach 绕行楼梯/坡道，不被底层侧槽拉住；
+    # 2) 处于单步高差带内时，一旦进入水平侧槽环或已切入 :approach 绕行，继续沿 :approach 贴近，避免侧槽<->接近往返震荡。
+    skip_elevated_flank? =
+      dy > step_band or
+        (dy > 0.5 and
+           (f.mob.last_action == :approach or
+              Geometry.planar_distance(f.mob.pos, t.pos) <= slot_radius + 0.1))
+
     {move, goal, weight} =
       cond do
         t.nav_status != :ok ->
@@ -215,7 +227,8 @@ defmodule SceneServer.Mob.Tactics do
                not Enum.any?(attacks, &(s.attacks[&1].pattern == :melee))) ->
           {:kite_back, Geometry.away(f.mob.pos, t.pos), 0.92 - 0.06 * t.distance_m}
 
-        slot_pos != nil and distance(f.mob.pos, slot_pos) > 0.1 ->
+        slot_pos != nil and not skip_elevated_flank? and
+            Geometry.planar_distance(f.mob.pos, slot_pos) > 0.1 ->
           {:flank_slot, slot_pos, 0.55}
 
         # 侧槽容差只用于停止绕行，仍在射程外时沿已核准的目标路径靠近。

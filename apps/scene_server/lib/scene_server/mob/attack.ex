@@ -1,6 +1,7 @@
 defmodule SceneServer.Mob.Attack do
   @moduledoc "动作槽由 Scene 毫秒推进。前摇本身即令牌，出手与撤销都在本步分配之前生效。"
   alias SceneServer.Mob.Geometry
+  alias SceneServer.Movement.Path
   @wall_stagger_ms 1_200
   @lunge_step_m 0.5
   @lunge_stop_margin_m 0.6
@@ -99,53 +100,62 @@ defmodule SceneServer.Mob.Attack do
   def advance(m, _, _, events, _), do: {m, events}
 
   # Phase 3：突进/冲锋沿冻结水平朝向真实步进，遇实心墙截停（重冲触发 wild_impact 与 1.2s 破绽），
-  # 畅通则抵达目标身前并以近身接触半径投递，彻底消除原地 10m 隔空冲锋。
+  # 畅通则抵达目标身前并以近身接触半径投递，彻底消除原地 10m 隔空冲锋。网格不可用时显式撤销，不静默降级。
   defp advance_gap_closer(m, slot, now, events, ctx) do
-    spec = slot.spec
-    grid = lunge_grid(m.pos, slot.yaw, slot.charge_dist_m, ctx)
-    step_height = floor(Map.get(ctx, :step_height_m, 1.0))
+    case lunge_grid(m.pos, slot.yaw, slot.charge_dist_m, ctx) do
+      :unavailable ->
+        cancel(m, :grid_unavailable, events)
 
-    case resolve_lunge(m.pos, slot.yaw, slot.charge_dist_m, grid, step_height) do
-      {:wall, stop_pos, hit_cell} ->
-        heavy_charge? = spec.anim_key == "charge" or Map.get(spec, :wall_impact, false)
-        rec_ms = if heavy_charge?, do: max(spec.recovery_ms, @wall_stagger_ms), else: spec.recovery_ms
+      {:ok, grid} ->
+        spec = slot.spec
+        step_height = floor(Map.get(ctx, :step_height_m, 1.0))
+        height = max(1, ceil(Map.get(ctx, :height_m, 2.0)))
 
-        recovery = %{
-          phase: :recovery,
-          seq: slot.seq,
-          due_ms: now + rec_ms,
-          cooldowns: Map.put(slot.cooldowns, slot.name, now + spec.cooldown_ms)
-        }
+        case resolve_lunge(m.pos, slot.yaw, slot.charge_dist_m, grid, step_height, height) do
+          {:wall, stop_pos, hit_cell} ->
+            heavy_charge? = spec.anim_key == "charge" or Map.get(spec, :wall_impact, false)
 
-        wall_events =
-          if heavy_charge? do
-            [
-              {:mob_wall_impact, m.id, hit_cell, Map.put(spec, :name, slot.name)},
-              {:mob_wall_stagger, m.id, hit_cell},
-              cue(m, 2, rec_ms)
-              | events
-            ]
-          else
-            [cue(m, 2, rec_ms) | events]
-          end
+            rec_ms =
+              if heavy_charge?, do: max(spec.recovery_ms, @wall_stagger_ms), else: spec.recovery_ms
 
-        {%{m | pos: stop_pos, attack: recovery}, wall_events}
+            recovery = %{
+              phase: :recovery,
+              seq: slot.seq,
+              due_ms: now + rec_ms,
+              cooldowns: Map.put(slot.cooldowns, slot.name, now + spec.cooldown_ms)
+            }
 
-      {:clear, land_pos} ->
-        contact_reach = min(spec.range_m, max(Map.get(ctx, :melee_range_m, 2.2) + 0.5, 2.6))
-        contact_spec = spec |> Map.put(:range_m, contact_reach) |> Map.put(:name, slot.name)
+            wall_events =
+              if heavy_charge? do
+                [
+                  {:mob_wall_impact, m.id, hit_cell, Map.put(spec, :name, slot.name)},
+                  {:mob_wall_stagger, m.id, hit_cell},
+                  cue(m, 2, rec_ms)
+                  | events
+                ]
+              else
+                [cue(m, 2, rec_ms) | events]
+              end
 
-        release =
-          {:mob_attack_release, m.id, slot.seq, contact_spec, slot.target, land_pos, slot.yaw}
+            {%{m | pos: stop_pos, attack: recovery}, wall_events}
 
-        recovery = %{
-          phase: :recovery,
-          seq: slot.seq,
-          due_ms: now + spec.recovery_ms,
-          cooldowns: Map.put(slot.cooldowns, slot.name, now + spec.cooldown_ms)
-        }
+          {:clear, land_pos} ->
+            contact_reach = min(spec.range_m, max(Map.get(ctx, :melee_range_m, 2.2) + 0.5, 2.6))
+            contact_spec = spec |> Map.put(:range_m, contact_reach) |> Map.put(:name, slot.name)
 
-        {%{m | pos: land_pos, attack: recovery}, [release, cue(m, 2, spec.recovery_ms) | events]}
+            release =
+              {:mob_attack_release, m.id, slot.seq, contact_spec, slot.target, land_pos, slot.yaw}
+
+            recovery = %{
+              phase: :recovery,
+              seq: slot.seq,
+              due_ms: now + spec.recovery_ms,
+              cooldowns: Map.put(slot.cooldowns, slot.name, now + spec.cooldown_ms)
+            }
+
+            {%{m | pos: land_pos, attack: recovery},
+             [release, cue(m, 2, spec.recovery_ms) | events]}
+        end
     end
   end
 
@@ -154,68 +164,96 @@ defmodule SceneServer.Mob.Attack do
     start_cell = {floor(x), floor(y), floor(z)}
 
     case grid_fn.(start_cell, end_cell) do
-      %{} = grid -> grid
-      _ -> %{}
+      grid when is_map(grid) or is_function(grid, 1) -> {:ok, grid}
+      _ -> :unavailable
     end
   end
 
-  defp lunge_grid(_, _, _, %{grid_fn: grid_fn}) when is_function(grid_fn, 1), do: grid_fn
+  defp lunge_grid(_, _, _, %{grid_fn: grid_fn}) when is_function(grid_fn, 1), do: {:ok, grid_fn}
 
-  defp lunge_grid(_, _, _, _), do: %{}
+  defp lunge_grid(_, _, _, _), do: :unavailable
 
-  @doc "沿冻结方向逐 0.5m 检查身体高度实心格：允许跨越 1m 可行台阶与自然下阶，撞上真实高墙则返回 `{:wall, stop_pos, hit_cell}`。"
-  def resolve_lunge(origin, yaw, max_dist, grid, step_height \\ 1)
+  @doc "沿冻结方向逐 0.5m 按 Path 同款步高与落地规则检查：允许迈上 `step_height` 格以内台阶与任意安全落差，禁止斜穿 L 型墙角，撞上实心墙返回 `{:wall, stop_pos, hit_cell}`，遇无地悬崖或未知格停在边缘。"
+  def resolve_lunge(origin, yaw, max_dist, grid, step_height \\ 1, height \\ 2)
 
-  def resolve_lunge({x, _y, z} = origin, yaw, max_dist, grid, step_height) when max_dist > 0.0 do
+  def resolve_lunge({x, _y, z} = origin, yaw, max_dist, grid, step_height, height)
+      when max_dist > 0.0 and is_integer(height) and height > 0 do
     dx = :math.cos(yaw)
     dz = :math.sin(yaw)
     steps = max(1, ceil(max_dist / @lunge_step_m))
 
-    Enum.reduce_while(1..steps, {:clear, origin}, fn step, {:clear, {_, cur_y, _} = prev} ->
+    Enum.reduce_while(1..steps, {:clear, origin}, fn step, {:clear, {px, cur_y, pz} = prev} ->
       d = min(max_dist, step * @lunge_step_m)
       nx = x + dx * d
       nz = z + dz * d
       cx = floor(nx)
       cz = floor(nz)
+      prev_cx = floor(px)
+      prev_cz = floor(pz)
       base_y = floor(cur_y)
-      cell_low = {cx, base_y, cz}
-      cell_high = {cx, base_y + 1, cz}
-      cell_above = {cx, base_y + 2, cz}
 
       cond do
-        cell_solid?(grid, cell_high) ->
-          {:halt, {:wall, prev, if(cell_solid?(grid, cell_low), do: cell_low, else: cell_high)}}
+        cx == prev_cx and cz == prev_cz ->
+          {:cont, {:clear, {nx, cur_y, nz}}}
 
-        cell_solid?(grid, cell_low) ->
-          # 1m 可行台阶（上两格明确为空气且物种允许跨阶）平滑抬脚上阶，避免把坡地台阶误判为撞墙。
-          if step_height >= 1 and cell_open?(grid, cell_high) and cell_open?(grid, cell_above) do
-            {:cont, {:clear, {nx, (base_y + 1) * 1.0, nz}}}
-          else
-            {:halt, {:wall, prev, cell_low}}
+        cx != prev_cx and cz != prev_cz ->
+          # 对角跨两格时必须至少存在一条合法 4 邻接正交桥接列，禁止斜穿 L 型实心墙角。
+          case step_lunge_diagonal(
+                 grid,
+                 {prev_cx, base_y, prev_cz},
+                 {cx, cz},
+                 step_height,
+                 height
+               ) do
+            {:ok, next_y} -> {:cont, {:clear, {nx, next_y * 1.0, nz}}}
+            {:wall, hit_cell} -> {:halt, {:wall, prev, hit_cell}}
+            :stop -> {:halt, {:clear, prev}}
           end
 
         true ->
-          next_y =
-            if cell_open?(grid, {cx, base_y - 1, cz}) and cell_solid?(grid, {cx, base_y - 2, cz}) do
-              (base_y - 1) * 1.0
-            else
-              cur_y
-            end
-
-          {:cont, {:clear, {nx, next_y, nz}}}
+          case step_lunge_column(grid, {prev_cx, base_y, prev_cz}, {cx, cz}, step_height, height) do
+            {:ok, next_y} -> {:cont, {:clear, {nx, next_y * 1.0, nz}}}
+            {:wall, hit_cell} -> {:halt, {:wall, prev, hit_cell}}
+            :stop -> {:halt, {:clear, prev}}
+          end
       end
     end)
   end
 
-  def resolve_lunge(origin, _, _, _, _), do: {:clear, origin}
+  def resolve_lunge(origin, _, _, _, _, _), do: {:clear, origin}
+
+  defp step_lunge_diagonal(grid, {prev_cx, _base_y, prev_cz} = from, {cx, cz}, step_height, height) do
+    bridges = [{cx, prev_cz}, {prev_cx, cz}]
+
+    results =
+      Enum.map(bridges, fn {bx, bz} ->
+        with {:ok, mid_y} <- step_lunge_column(grid, from, {bx, bz}, step_height, height) do
+          step_lunge_column(grid, {bx, mid_y, bz}, {cx, cz}, step_height, height)
+        end
+      end)
+
+    case Enum.find(results, &match?({:ok, _}, &1)) do
+      {:ok, _} = ok -> ok
+      nil -> Enum.find(results, :stop, &match?({:wall, _}, &1))
+    end
+  end
+
+  defp step_lunge_column(grid, {_, base_y, _} = from, {cx, cz}, step_height, height) do
+    case Path.step_to(grid, from, {cx, cz}, step_height, height) do
+      {^cx, next_y, ^cz} ->
+        {:ok, next_y}
+
+      nil ->
+        case Enum.find(0..(height - 1), &cell_solid?(grid, {cx, base_y + &1, cz})) do
+          nil -> :stop
+          dy -> {:wall, {cx, base_y + dy, cz}}
+        end
+    end
+  end
 
   defp cell_solid?(grid_fn, cell) when is_function(grid_fn, 1), do: grid_fn.(cell) == :solid
   defp cell_solid?(grid, cell) when is_map(grid), do: Map.get(grid, cell) == :solid
   defp cell_solid?(_, _), do: false
-
-  defp cell_open?(grid_fn, cell) when is_function(grid_fn, 1), do: grid_fn.(cell) == :open
-  defp cell_open?(grid, cell) when is_map(grid), do: Map.get(grid, cell) == :open
-  defp cell_open?(_, _), do: false
 
   @doc "后摇只依赖时间，即使失联或本步感知失败也必须结束。"
   def finish_recovery(%{attack: %{phase: :recovery, due_ms: due}} = m, now) when now >= due,

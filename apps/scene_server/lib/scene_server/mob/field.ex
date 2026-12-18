@@ -534,7 +534,8 @@ defmodule SceneServer.Mob.Field do
           Attack.advance(m, state, now, events, %{
             grid_fn: env.grid_fn,
             melee_range_m: frame.species.melee_range_m,
-            step_height_m: frame.species.step_height_m
+            step_height_m: frame.species.step_height_m,
+            height_m: frame.species.height_m
           })
 
         {m, wander_goal} = step_idle_wander(m, frame.species, state, f.idle_wander_radius_m, now)
@@ -885,9 +886,9 @@ defmodule SceneServer.Mob.Field do
 
   defp velocity({x, y, z}, {a, b, c}, dt), do: {(a - x) / dt, (b - y) / dt, (c - z) / dt}
 
-  defp waypoint(m, species, p, slot, env) do
+  defp waypoint(m, species, p, slot, env, opts \\ []) do
     {result, cache} =
-      Navigation.next(m.routes[slot], m.pos, p.pos, species, env, env.now)
+      Navigation.next(m.routes[slot], m.pos, p.pos, species, env, env.now, opts)
 
     m = put_in(m.routes[slot], cache)
 
@@ -915,7 +916,13 @@ defmodule SceneServer.Mob.Field do
         obstructed(frame, action, env, dt, events, :fire_boundary)
 
       true ->
-        {m, point} = waypoint(m, frame.species, %{pos: goal}, :move, env)
+        # 漫游、逃跑、后撤与侧槽只给出水平方向/槽位，按物种步高自动匹配目标列的可达地表高度。
+        nav_opts =
+          if action in [:idle_wander, :flee_threat, :flee_heat, :kite_back, :flank_slot],
+            do: [match_y: false],
+            else: []
+
+        {m, point} = waypoint(m, frame.species, %{pos: goal}, :move, env, nav_opts)
         frame = %{frame | mob: m}
 
         # 回巢免疫以实际进展为限。追逐时暂不可判只停步，不能当成无路。
@@ -930,9 +937,21 @@ defmodule SceneServer.Mob.Field do
             obstructed(frame, action, env, dt, events, :unreachable)
 
           :ok ->
-            if action != :flee_heat and crosses_fire?(frame.zones, m.pos, point),
-              do: obstructed(frame, action, env, dt, events, :fire_boundary),
-              else: {frame, action, point, scores, events}
+            cond do
+              action != :flee_heat and crosses_fire?(frame.zones, m.pos, point) ->
+                obstructed(frame, action, env, dt, events, :fire_boundary)
+
+              action == :flank_slot and
+                  not within_target_step_band?(
+                    route_final_goal(m, :move, point),
+                    frame.target,
+                    frame.species
+                  ) ->
+                obstructed(frame, action, env, dt, events, :elevation_mismatch)
+
+              true ->
+                {frame, action, point, scores, events}
+            end
         end
     end
   end
@@ -947,7 +966,7 @@ defmodule SceneServer.Mob.Field do
     {%{frame | state: state, reason: why, unreachable: clock}, :hold_position, nil, %{}, events}
   end
 
-  defp obstructed(frame, :flank_slot, env, dt, events, _) do
+  defp obstructed(frame, :flank_slot, env, dt, events, reason) do
     m = frame.mob
     t = frame.target
     reach = Tactics.melee_reach(frame.species)
@@ -955,18 +974,29 @@ defmodule SceneServer.Mob.Field do
     if t.distance_m <= reach do
       {frame, :hold_position, nil, %{}, events}
     else
-      # 该点在已确认不穿越热区的目标连线上，仍需单独核准落点。
+      # 该点在已确认不穿越热区的目标连线上，仍需单独核准落点且不得落到远离目标楼层的高度。
       near = Geometry.approach(m.pos, t, reach)
 
-      {m, point} = waypoint(m, frame.species, %{pos: near}, :near, env)
+      {m, point} = waypoint(m, frame.species, %{pos: near}, :near, env, match_y: false)
       frame = %{frame | mob: m}
+
+      near_on_target_floor? =
+        point != nil and
+          within_target_step_band?(route_final_goal(m, :near, point), t, frame.species)
+
+      elevation_fallback? =
+        reason == :elevation_mismatch or (point != nil and not near_on_target_floor?)
 
       cond do
         match?({:unavailable, _}, m.nav_status) ->
           {frame, :hold_position, nil, %{}, events}
 
-        point && not crosses_fire?(frame.zones, m.pos, point) ->
+        near_on_target_floor? and not crosses_fire?(frame.zones, m.pos, point) ->
           {frame, :approach, point, %{}, events}
+
+        elevation_fallback? and t.nav_status == :ok and t.waypoint != nil and
+            not crosses_fire?(frame.zones, m.pos, t.waypoint) ->
+          {frame, :approach, t.waypoint, %{}, events}
 
         true ->
           {state, why, clock} = Tactics.blocked(m, frame.species, t.key, dt)
@@ -984,13 +1014,25 @@ defmodule SceneServer.Mob.Field do
 
   defp obstructed(frame, _, _, _, events, _), do: {frame, :hold_position, nil, %{}, events}
 
+  defp route_final_goal(%{routes: routes}, slot, fallback) do
+    case routes do
+      %{^slot => %{final_goal: final_goal}} -> final_goal
+      _ -> fallback
+    end
+  end
+
+  defp within_target_step_band?({_, py, _}, %{pos: {_, ty, _}}, s),
+    do: abs(py - ty) <= max(0.5, floor(s.step_height_m) + 0.5)
+
+  defp within_target_step_band?(_, _, _), do: true
+
   # 自然待机漫游：非战斗状态绕巢点小范围慢走并短暂停留张望，避免野怪如木桩般静止。
   defp step_idle_wander(m, s, :idle, radius_m, now) when radius_m > 0.0 do
     goal = Map.get(m, :wander_goal)
     due = Map.get(m, :wander_due_ms, 0)
 
     cond do
-      goal != nil and distance(m.pos, goal) > 0.4 ->
+      goal != nil and Geometry.planar_distance(m.pos, goal) > 0.4 ->
         {m, goal}
 
       goal != nil ->

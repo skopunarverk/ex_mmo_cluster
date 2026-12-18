@@ -36,57 +36,85 @@ defmodule SceneServer.Mob.Navigation do
     end
   end
 
-  @doc "返回本步路点或明确失败，以及下次查询所需缓存。版本变更时不沿用旧路径。"
-  def next(cache, from, {gx, gy, gz}, s, env, now) do
-    goal = {gx, floor(gy) * 1.0, gz}
-    key = {cell(goal), env.revision}
+  @doc "返回本步路点或明确失败，以及下次查询所需缓存。版本变更时不沿用旧路径。`match_y: false` 时按可达地表解析目标列高度。"
+  def next(cache, from, {gx, gy, gz}, s, env, now, opts \\ []) do
+    match_y = Keyword.get(opts, :match_y, true)
+    {tx, ty, tz} = target = cell({gx, gy, gz})
+    req_goal = if(match_y, do: {gx, ty * 1.0, gz}, else: {gx, :any, gz})
+    key = {if(match_y, do: target, else: {tx, :any, tz}), env.revision}
 
     case cache do
-      %{key: ^key, path: path, goal: ^goal} ->
+      %{key: ^key, path: path, goal: ^req_goal, final_goal: final_goal} ->
         # 最后一个已批准的脚点也是到达后的停留点。
         case Enum.drop_while(path, &(&1 == from)) do
-          [] -> {{:ok, goal}, cache}
+          [] -> {{:ok, final_goal}, cache}
           [point | _] = rest -> {{:ok, point}, %{cache | path: rest}}
         end
 
       %{key: ^key, cells: cells} ->
         # 同格横移会改变胶囊扫掠范围。只复用尚在原格路径上的后缀，不缓存整片 World 网格。
         case Enum.drop_while(cells, &(&1 != cell(from))) do
-          [_ | rest] -> plan(key, from, goal, s, env, now, rest, cache.due)
-          [] -> search(cache, key, from, goal, s, env, now)
+          [_ | rest] ->
+            plan(key, target, match_y, req_goal, from, {gx, gz}, s, env, now, rest, cache.due)
+
+          [] ->
+            search(cache, key, target, match_y, req_goal, from, {gx, gz}, s, env, now)
         end
 
       %{key: ^key, result: result, due: due} when now < due ->
         {result, cache}
 
       _ ->
-        search(cache, key, from, goal, s, env, now)
+        search(cache, key, target, match_y, req_goal, from, {gx, gz}, s, env, now)
     end
   end
 
-  defp search(%{due: due} = cache, _, _, _, _, _, now) when now < due,
+  defp search(%{due: due} = cache, _, _, _, _, _, _, _, _, now) when now < due,
     do: {{:unavailable, :throttled}, cache}
 
-  defp search(_, key, from, goal, s, env, now),
-    do: plan(key, from, goal, s, env, now, nil, now + @interval_ms)
+  defp search(_, key, target, match_y, req_goal, from, xz, s, env, now),
+    do: plan(key, target, match_y, req_goal, from, xz, s, env, now, nil, now + @interval_ms)
 
-  defp plan({target, _} = key, from, goal, s, env, now, suffix, due) do
+  defp plan(
+         key,
+         {gx, gy, gz} = target,
+         match_y,
+         req_goal,
+         from,
+         {px, pz},
+         s,
+         env,
+         now,
+         suffix,
+         due
+       ) do
     start = cell(from)
     grid = if is_function(env.grid_fn, 2), do: env.grid_fn.(start, target), else: env.grid_fn
     height = ceil(s.height_m)
-    {gx, gy, gz} = target
+    goal_y = if(match_y, do: gy, else: nil)
 
     with grid when is_map(grid) or is_function(grid, 1) <- grid,
          {:ok, cells} <-
            if(is_nil(suffix),
              do:
-               Path.find(grid, start, {gx, gz}, gy, floor(s.step_height_m), height,
+               Path.find(grid, start, {gx, gz}, goal_y, floor(s.step_height_m), height,
                  max_nodes: env.max_nodes
                ),
              else: {:ok, suffix}
            ) do
-      [point | _] = path = waypoints(grid, from, goal, cells, s.radius_m, height)
-      {{:ok, point}, %{key: key, cells: [start | cells], goal: goal, path: path, due: due}}
+      final_y = resolved_y(grid, start, cells, gy, match_y, height)
+      final_goal = {px, final_y * 1.0, pz}
+      [point | _] = path = waypoints(grid, from, final_goal, cells, s.radius_m, height)
+
+      {{:ok, point},
+       %{
+         key: key,
+         cells: [start | cells],
+         goal: req_goal,
+         final_goal: final_goal,
+         path: path,
+         due: due
+       }}
     else
       failure ->
         result =
@@ -100,6 +128,17 @@ defmodule SceneServer.Mob.Navigation do
         {result, %{key: key, result: result, due: now + @interval_ms}}
     end
   end
+
+  defp resolved_y(_grid, _start, _cells, gy, true, _height), do: gy
+
+  defp resolved_y(grid, start, [], _gy, false, height) do
+    case Path.position(grid, start, height).landed do
+      {_, ly, _} -> ly
+      nil -> elem(start, 1)
+    end
+  end
+
+  defp resolved_y(_grid, _start, cells, _gy, false, _height), do: cells |> List.last() |> elem(1)
 
   defp waypoints(grid, {x, sy, z}, {a, gy, b}, cells, radius, height) do
     y = floor(sy)
