@@ -183,7 +183,15 @@ defmodule VoxelRegion.World.Parcel do
       before = state
       seq = before.seq + 1
       next = Prefabs.clear_subtree(state, removed, Prefabs.subtree_cells(state, removed))
-      next = %{next | instances: Map.drop(next.instances,Map.keys(old_fine))}
+      next = %{next | instances: Map.drop(next.instances, Map.keys(old_fine))}
+      next =
+        case next do
+          %{pages: %{fine: idx} = pages} ->
+            %{next | pages: %{pages | fine: Enum.reduce(Map.keys(old_fine), idx, &VoxelRegion.World.Fine.index_delete(&2, &1))}}
+
+          _ ->
+            next
+        end
 
       {next, changed_macro} =
         Enum.reduce(cells, {next, []}, fn cell, {s, acc} ->
@@ -219,14 +227,41 @@ defmodule VoxelRegion.World.Parcel do
       next = Enum.reduce(parcel.macro_owners, next, fn {cell, owner}, s -> put_macro_owner(s, shift(cell, delta), ids[owner]) end)
       next = put_liquid(next, Map.new(parcel.liquid_units, fn {cell, q} -> {shift(cell, delta), q} end))
 
-      next = %{next |
-        instances: Map.merge(next.instances, Map.new(parcel.instances, fn {id, i} ->
+      installed_instances =
+        Map.new(parcel.instances, fn {id, i} ->
           {ids[id], %{i | anchor: shift(i.anchor, micro), parent_id: Map.get(ids, i.parent_id, {0, 0})} |> Map.put(:placed_by, nil)}
-        end)),
-        attachment_owners: Map.merge(next.attachment_owners, Map.new(parcel.attachment_owners, fn {aid, {owner, slot}} ->
-          {aids[aid], {ids[owner], slot}}
-        end)),
-        attachment_serial: base + map_size(aids)}
+        end)
+
+      next = %{
+        next
+        | instances: Map.merge(next.instances, installed_instances),
+          attachment_owners:
+            Map.merge(
+              next.attachment_owners,
+              Map.new(parcel.attachment_owners, fn {aid, {owner, slot}} ->
+                {aids[aid], {ids[owner], slot}}
+              end)
+            ),
+          attachment_serial: base + map_size(aids)
+      }
+
+      next =
+        case next do
+          %{pages: %{fine: idx} = pages} ->
+            %{
+              next
+              | pages: %{
+                  pages
+                  | fine:
+                      Enum.reduce(installed_instances, idx, fn {id, row}, acc ->
+                        VoxelRegion.World.Fine.index_put(acc, id, row)
+                      end)
+                }
+            }
+
+          _ ->
+            next
+        end
 
       # 带数量记录的相态宏格：数量随地块，焓按目标环境温度重设（与作者填相同的初态与 phase_authored 账）；
       # 无记录的天然相态地形仍是默认满格、环境温度，不新建记录。

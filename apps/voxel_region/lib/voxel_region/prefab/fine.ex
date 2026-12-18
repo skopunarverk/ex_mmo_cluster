@@ -38,12 +38,25 @@ defmodule VoxelRegion.Prefab.Fine do
   def decode(<<"VXPD",10::32-little,1::16-little,1::32-little,k,0,n::32-little,
       table::binary-size(k*2),raw::binary-size(n)>> = bytes) when k>0 do
     ids=for <<m::16-little <- table>>,do: m
-    with true <- Enum.all?(ids,&VoxelMaterialCatalog.valid_id?/1),
-         {:ok,{flags,volumes,reps,cost}} <- VoxelRegion.ProjectionNative.compile_fine(raw,ids),
+    with true <- Enum.all?(ids, &VoxelMaterialCatalog.valid_id?/1),
+         {:ok, {flags, volumes, reps, cost, brick_entries}} <- VoxelRegion.ProjectionNative.compile_fine(raw, ids),
          :ok <- validate_category_materials(flags, ids) do
-      fine=%{flags: flags, mask: :binary.copy(binary_part(raw,8,64)),representatives: reps,
-        counts: Map.new(Enum.zip(ids,volumes)),quads: cost,rule: 1,dictionary: 1}
-      {:ok,%{fine: fine,raw: bytes,cells: [],macro_cells: [],children: []}}
+      brick_volumes = Enum.map(brick_entries, &elem(&1, 0))
+      brick_counts = Enum.map(brick_entries, fn {_tot, pairs} -> Map.new(pairs) end)
+
+      fine = %{
+        flags: flags,
+        mask: :binary.copy(binary_part(raw, 8, 64)),
+        representatives: reps,
+        counts: Map.new(Enum.zip(ids, volumes)),
+        brick_volumes: brick_volumes,
+        brick_counts: brick_counts,
+        quads: cost,
+        rule: 1,
+        dictionary: 1
+      }
+
+      {:ok, %{fine: fine, raw: bytes, cells: [], macro_cells: [], children: []}}
     else
       false -> {:error,:invalid_definition}
       error -> error
@@ -51,8 +64,9 @@ defmodule VoxelRegion.Prefab.Fine do
   end
   def decode(_),do: {:error,:invalid_definition}
 
-  # Phase 2 Solid 仅接纳不透明、惰性、批准阻挡表面类别的正式材质（决策稿 §3.2）。
+  # Phase 3 Solid 仅接纳不透明、非相变、非液体、非达温转化、非导电的批准结构材质（决策稿 §3.2）。
   defp validate_category_materials(1, _ids), do: :ok
+
   defp validate_category_materials(0, ids) do
     if Enum.all?(ids, fn m ->
          VoxelMaterialCatalog.blocks_movement?(m) and
@@ -65,6 +79,27 @@ defmodule VoxelRegion.Prefab.Fine do
       {:error, :fine_unsupported}
     end
   end
+
+  @doc "世界边界按已发布属性目录核查 Solid 材质白名单（拒相变、达温转化与导电材质）。"
+  def validate_solid_properties(ids, %{materials: materials}) do
+    if Enum.all?(ids, fn id ->
+         case Map.get(materials, id) do
+           nil ->
+             false
+
+           m ->
+             not VoxelRegion.Phase.enabled?(m) and
+               not VoxelRegion.Transform.enabled?(m) and
+               Map.get(m, "electrical_conductivity", 0) == 0
+         end
+       end) do
+      :ok
+    else
+      {:error, :fine_unsupported}
+    end
+  end
+
+  def validate_solid_properties(_ids, _properties), do: :ok
 
   @doc "唯一根的微格半开盒，不将精细掩码转成普通物质槽。"
   def compile(%{fine: fine}=definition) do

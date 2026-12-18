@@ -8,8 +8,8 @@ defmodule VoxelRegion.ThermalGeometry do
   def key(%{granularity: 4}=t),do: VoxelRegion.ThermalAttachments.key(VoxelRegion.Attachments.slot(t))
   def key(t), do: {t.granularity,t.micro}
 
-  @doc "列出宏格或实际微格的面采样点 {点, 法向轴, 采样面片边长(m)}；仅使用 refined 的占用索引，不读取世界。"
-  def faces(cell, refined) do
+  @doc "列出宏格或实际微格的面采样点 {点, 法向轴, 采样面片边长(m)}；同时识别 refined 与 Fine64 Solid 细化宏格。"
+  def faces(cell, refined, fine_solid \\ %{}) do
     case Map.fetch(refined, cell) do
       {:ok, slots} ->
         Enum.map(slots, fn {slot, _} ->
@@ -19,25 +19,35 @@ defmodule VoxelRegion.ThermalGeometry do
         end)
 
       :error ->
-        micro = scale(cell, @micro)
-        faces = for axis <- 0..2, sign <- [-1, 1], reduce: [] do
-          acc ->
-            neighbor = put_elem(cell, axis, elem(cell, axis) + sign)
-            if Map.has_key?(refined, neighbor) do
-              [u, v] = Enum.reject(0..2, &(&1 == axis))
-              samples = for a <- 0..(@micro-1), b <- 0..(@micro-1) do
-                point = micro
-                  |> put_elem(axis, elem(micro, axis) + if(sign == 1, do: @micro, else: -1))
-                  |> put_elem(u, elem(micro, u) + a)
-                  |> put_elem(v, elem(micro, v) + b)
-                {point, axis, @length}
-              end
-              samples ++ acc
-            else
-              [{scale(neighbor, @micro), axis, 1.0} | acc]
+        case Map.fetch(fine_solid, cell) do
+          {:ok, slots} when map_size(slots) > 0 ->
+            Enum.map(slots, fn {slot, _} ->
+              micro = Prefab.micro_coord(cell, slot)
+              {micro, for(axis <- 0..2, sign <- [-1, 1],
+                do: {put_elem(micro, axis, elem(micro, axis) + sign), axis, @length})}
+            end)
+
+          _ ->
+            micro = scale(cell, @micro)
+            faces = for axis <- 0..2, sign <- [-1, 1], reduce: [] do
+              acc ->
+                neighbor = put_elem(cell, axis, elem(cell, axis) + sign)
+                if Map.has_key?(refined, neighbor) or Map.has_key?(fine_solid, neighbor) do
+                  [u, v] = Enum.reject(0..2, &(&1 == axis))
+                  samples = for a <- 0..(@micro-1), b <- 0..(@micro-1) do
+                    point = micro
+                      |> put_elem(axis, elem(micro, axis) + if(sign == 1, do: @micro, else: -1))
+                      |> put_elem(u, elem(micro, u) + a)
+                      |> put_elem(v, elem(micro, v) + b)
+                    {point, axis, @length}
+                  end
+                  samples ++ acc
+                else
+                  [{scale(neighbor, @micro), axis, 1.0} | acc]
+                end
             end
+            [{micro, faces}]
         end
-        [{micro, faces}]
     end
   end
 
@@ -75,8 +85,9 @@ defmodule VoxelRegion.ThermalGeometry do
                 area = overlap(bounds, patch(point, size), axis), area > 0,
                 do: ray(bounds, point, axis, size, area)
             {x, y, z} = lengths(bounds)
+            mass_frac = Map.get(target, :mass_fraction, 1.0)
             [{key(target), %{target: target, material: material,
-              capacity: material["heat_capacity_per_macro"]*x*y*z,
+              capacity: material["heat_capacity_per_macro"]*x*y*z*mass_frac,
               exposed_faces: 2*(x*y+x*z+y*z)-covered, contacts: contacts, rays: rays}}]
           else
             []

@@ -62,7 +62,7 @@ defmodule VoxelRegion.ParcelWorldTest do
     assert_receive {:canonical_snapshot,:fine,_},5000
     assert {:ok,%{seq: m}=receipt}=World.parcel_install(t.w,"fine",p,{0,0,0})
     assert_receive {:canonical_delta,%{transaction_seq: ^m,chunks: [],transaction: tx}},5000
-    assert Enum.any?(tx.entries,&match?(%{payload: <<"VXRE",_::binary>>},&1))
+    assert Enum.any?(tx.entries,&match?(%{payload: <<"VXRF",_::binary>>},&1))
     assert {:ok,^receipt}=World.parcel_install(t.w,"fine",p,{0,0,0})
     assert World.seq(t.w)==m
     assert {:ok,_}=World.instance_cells(restart(t,:target),{m,0})

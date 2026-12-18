@@ -98,6 +98,14 @@ defmodule VoxelRegion.DamageWorldTest do
           power: 30.0,
           range_macro: 6.0,
           interval_seconds: 0.5
+        },
+        %{
+          id: "light_hammer",
+          tool_id: 9,
+          action: "damage",
+          power: 2.875,
+          range_macro: 6.0,
+          interval_seconds: 0.5
         }
       ],
       definitions: []
@@ -1053,12 +1061,12 @@ defmodule VoxelRegion.DamageWorldTest do
     end
   end
 
-  defp b2_hit(c, actor, target, seq) do
+  defp b2_hit(c, actor, target, seq, tool_id \\ 1) do
     actor = Map.merge(actor, %{received_us: seq * 500_000, clock_node: node()})
 
     request =
       Map.merge(c.request, Map.take(target, [:micro, :incarnation, :owner, :material]))
-      |> Map.merge(%{action: 1, client_intent_seq: seq})
+      |> Map.merge(%{action: 1, client_intent_seq: seq, tool_id: tool_id})
 
     World.tool_intent(c.w, actor, request)
   end
@@ -1786,17 +1794,18 @@ defmodule VoxelRegion.DamageWorldTest do
     assert {:error, :no_target} = World.tool_intent(w, c.actor, c.request)
   end
 
+  # Phase 3：≤16 颗微格的小型预制体保留整件 g=2 血池（8 石 + 8 木 = 16 颗，max_hp = 3.125）；>16 颗走局部 g=1（见 unified_damage_and_b1_test）。
   defp full_component(c, anchor) do
     cells =
       for x <- 0..7,
-          y <- 0..7,
-          z <- 0..7,
+          y <- 0..1,
+          z <- 0..0,
           into: <<>>,
           do:
             <<x::signed-little-32, y::signed-little-32, z::signed-little-32,
               if(x < 4, do: 11, else: 19)::16-little>>
 
-    bytes = <<"VXPD", 1::32-little, 512::32-little, cells::binary, 0::32-little>>
+    bytes = <<"VXPD", 1::32-little, 16::32-little, cells::binary, 0::32-little>>
     path = Keyword.fetch!(c.opts, :prefab_catalog_path)
     File.write!(Path.join(path, "full.vxpd"), bytes)
     :ok = World.publish_prefabs(c.w, path)
@@ -1814,7 +1823,7 @@ defmodule VoxelRegion.DamageWorldTest do
         c.request,
         Map.take(front, [:micro, :granularity, :incarnation, :owner, :material])
       )
-      |> Map.merge(%{action: 1, client_intent_seq: 1})
+      |> Map.merge(%{action: 1, client_intent_seq: 1, tool_id: 9})
 
     GenServer.call(c.actor.player, {:eye, {3.0, 1.0625, 2.0625}})
     request = %{request | direction: {-1.0, 0.0, 0.0}}
@@ -1824,7 +1833,7 @@ defmodule VoxelRegion.DamageWorldTest do
     assert result.owner == front.owner
     assert result.material == 19
     refute result.micro == front.micro
-    assert result.hp == 72.0
+    assert result.hp == 2.25
 
     assert {:error, :stale_target} =
              World.tool_intent(c.w, %{actor | received_us: 2_000_000}, %{
@@ -1839,22 +1848,22 @@ defmodule VoxelRegion.DamageWorldTest do
     assert {:ok, 1} = full_component(c, {8, 8, 16})
     assert {:ok, 2} = full_component(c, {8, 8, 24})
     assert {:ok, stone} = World.tool_intent(c.w, c.actor, c.request)
-    assert stone.granularity == 2 and stone.hp == 100.0
+    assert stone.granularity == 2 and stone.hp == 3.125
 
     for seq <- 1..3 do
-      assert {:ok, _} = b2_hit(c, c.actor, stone, seq)
-      assert map_size(refined(c.w, {1, 1, 2})) == 512
+      assert {:ok, _} = b2_hit(c, c.actor, stone, seq, 9)
+      assert map_size(refined(c.w, {1, 1, 2})) == 16
       assert balance(c.w, 1001, 11).balance == 0
     end
 
     GenServer.call(c.actor.player, {:eye, {1.8125, 1.0625, 0.0625}})
     assert {:ok, wood} = World.tool_intent(c.w, c.actor, c.request)
-    assert wood.material == 19 and wood.hp == 16.0 and wood.owner == stone.owner
-    assert {:ok, 6} = b2_hit(c, c.actor, wood, 4)
+    assert wood.material == 19 and wood.hp == 0.5 and wood.owner == stone.owner
+    assert {:ok, 6} = b2_hit(c, c.actor, wood, 4, 9)
     assert refined(c.w, {1, 1, 2}) == %{}
-    assert map_size(refined(c.w, {1, 1, 3})) == 512
-    assert balance(c.w, 1001, 11).balance == 256 and balance(c.w, 1001, 19).balance == 256
-    assert {:error, :stale_target} = b2_hit(c, c.actor, wood, 5)
+    assert map_size(refined(c.w, {1, 1, 3})) == 16
+    assert balance(c.w, 1001, 11).balance == 8 and balance(c.w, 1001, 19).balance == 8
+    assert {:error, :stale_target} = b2_hit(c, c.actor, wood, 5, 9)
   end
 
   @tag :b2
@@ -1864,7 +1873,7 @@ defmodule VoxelRegion.DamageWorldTest do
     assert {:ok, 2} = World.place_prefab(c.w, c.id, {8, 8, 24}, 0)
     GenServer.call(c.actor.player, {:eye, {1.1875, 1.0625, 0.0625}})
     assert {:ok, target} = World.tool_intent(c.w, c.actor, c.request)
-    assert {:ok, 3} = b2_hit(c, c.actor, target, 1)
+    assert {:ok, 3} = b2_hit(c, c.actor, target, 1, 9)
 
     request =
       Map.merge(c.request, Map.take(target, [:micro, :incarnation, :owner, :material]))
@@ -1875,14 +1884,14 @@ defmodule VoxelRegion.DamageWorldTest do
     remaining_refined = payload(c.w).refined
     assert refined(c.w, {1, 1, 2}) == %{}
     assert map_size(refined(c.w, {1, 1, 3})) == 2
-    assert balance(c.w, 1001).balance == 256
-    assert balance(c.w, 1001, 11).balance == 256
+    assert balance(c.w, 1001).balance == 8
+    assert balance(c.w, 1001, 11).balance == 8
     assert {:error, :stale_target} = World.tool_intent(c.w, actor, request)
     assert World.seq(c.w) == 4
     stop_supervised(World)
     w = start_supervised!({World, c.opts})
-    assert balance(w, 1001).balance == 256
-    assert balance(w, 1001, 11).balance == 256
+    assert balance(w, 1001).balance == 8
+    assert balance(w, 1001, 11).balance == 8
     assert payload(w).refined == remaining_refined
   end
 
@@ -1951,8 +1960,8 @@ defmodule VoxelRegion.DamageWorldTest do
 
     assert {:ok, leaf} = World.tool_intent(w, c.actor, c.request)
 
-    assert leaf.granularity == 2 and leaf.max_hp == 511 * 100.0 / 512 and
-             leaf.hp == (511 * 100.0 - 84.0) / 512
+    assert leaf.granularity == 2 and leaf.max_hp == 15 * 100.0 / 512 and
+             leaf.hp == (15 * 100.0 - 84.0) / 512
 
     assert map_size(migrated.damage) == 1
     assert :ok = World.compact(w)
@@ -1967,7 +1976,7 @@ defmodule VoxelRegion.DamageWorldTest do
     actor = Map.merge(c.actor, %{received_us: 500_000, clock_node: node()})
     assert {:error, :stale_target} = World.tool_intent(w, actor, %{request | owner: {999, 0}})
     assert {:ok, 3} = World.tool_intent(w, actor, request)
-    assert balance(w, 1001, 11).balance == 256 and balance(w, 1001, 19).balance == 256
+    assert balance(w, 1001, 11).balance == 8 and balance(w, 1001, 19).balance == 8
     assert :sys.get_state(w).refined == %{}
   end
 
@@ -1975,7 +1984,7 @@ defmodule VoxelRegion.DamageWorldTest do
   test "B2 failed dismantle append rolls back materials, damage and occurrence", c do
     assert {:ok, 1} = full_component(c, {8, 8, 16})
     assert {:ok, target} = World.tool_intent(c.w, c.actor, c.request)
-    assert {:ok, 2} = b2_hit(c, c.actor, target, 1)
+    assert {:ok, 2} = b2_hit(c, c.actor, target, 1, 9)
     before = observe(c.w)
     geometry = Map.take(payload(c.w), [:refined, :instances])
     path = Log.open(c.opts[:root], World.content_version(c.w))
@@ -1995,7 +2004,7 @@ defmodule VoxelRegion.DamageWorldTest do
 
     File.rm!(path <> ".reject")
     assert {:ok, 3} = World.tool_intent(c.w, actor, request)
-    assert balance(c.w, 1001).balance == 256
+    assert balance(c.w, 1001).balance == 8
   end
 
   defp b2_actor(c, cid) do
@@ -2022,11 +2031,11 @@ defmodule VoxelRegion.DamageWorldTest do
     GenServer.call(other.player, {:eye, {1.8125, 1.0625, 0.0625}})
     assert {:ok, stone} = World.tool_intent(c.w, c.actor, c.request)
     assert {:ok, wood} = World.tool_intent(c.w, other, c.request)
-    for seq <- 1..3, do: assert({:ok, _} = b2_hit(c, c.actor, stone, seq))
+    for seq <- 1..3, do: assert({:ok, _} = b2_hit(c, c.actor, stone, seq, 9))
 
     tasks =
       for {actor, target, seq} <- [{c.actor, stone, 4}, {other, wood, 1}],
-          do: Task.async(fn -> b2_hit(c, actor, target, seq) end)
+          do: Task.async(fn -> b2_hit(c, actor, target, seq, 9) end)
 
     results = Enum.map(tasks, &Task.await(&1, 10_000))
     assert Enum.count(results, &match?({:ok, 5}, &1)) == 1
@@ -2037,13 +2046,13 @@ defmodule VoxelRegion.DamageWorldTest do
           assert(
             Enum.sort(for cid <- [1001, 1002], do: balance(c.w, cid, material).balance) == [
               0,
-              256
+              8
             ]
           )
 
     assert balance(c.w, 1001, 19).balance == balance(c.w, 1001, 11).balance
-    assert {:error, _} = b2_hit(c, c.actor, stone, 4)
-    assert {:error, _} = b2_hit(c, other, wood, 1)
+    assert {:error, _} = b2_hit(c, c.actor, stone, 4, 9)
+    assert {:error, _} = b2_hit(c, other, wood, 1, 9)
     assert World.stats(c.w).refined_macros == 0 and observe(c.w).damage == %{}
   end
 
@@ -2550,20 +2559,21 @@ defmodule VoxelRegion.DamageWorldTest do
   test "failed refined lethal persistence leaves prior HP, occupancy and seq", c do
     assert {:ok, 1} = full_component(c, {8, 8, 16})
     assert {:ok, t} = World.tool_intent(c.w, c.actor, c.request)
+    light_req = %{c.request | tool_id: 9}
 
     for seq <- 1..3 do
       if seq > 1, do: Process.sleep(510)
-      assert {:ok, _} = attack(c.w, c.actor, c.request, t, seq)
+      assert {:ok, _} = attack(c.w, c.actor, light_req, t, seq)
     end
 
     path = Log.open(c.opts[:root], World.content_version(c.w))
     File.write!(path <> ".reject", "")
     Process.sleep(510)
-    assert {:error, :test_disk_failure} = attack(c.w, c.actor, c.request, t, 4)
+    assert {:error, :test_disk_failure} = attack(c.w, c.actor, light_req, t, 4)
     assert World.seq(c.w) == 4
     assert {:ok, current} = World.tool_intent(c.w, c.actor, c.request)
-    assert current.hp == 16.0
-    assert map_size(refined(c.w, {1, 1, 2})) == 512
+    assert current.hp == 0.5
+    assert map_size(refined(c.w, {1, 1, 2})) == 16
     assert balance(c.w, 1001).balance == 0 and balance(c.w, 1001, 11).balance == 0
   end
 

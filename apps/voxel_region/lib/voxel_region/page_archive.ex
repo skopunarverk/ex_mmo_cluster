@@ -106,10 +106,11 @@ defmodule VoxelRegion.PageArchive do
       %{prefix: prefix, rows: rows, globals: globals} =
         PageStore.snapshot_pages(content_version, cold_keys, store_opts)
 
-      version=case VoxelRegion.World.Pages.decode(globals) do
-        %{page_format: 6} -> 2
-        %{page_format: old} when old in 2..5 -> 1
-      end
+      version =
+        case VoxelRegion.World.Pages.decode(globals) do
+          %{page_format: f} when f in [6, 7] -> 2
+          %{page_format: old} when old in 2..5 -> 1
+        end
       bytes = encode(content_version, prefix, rows,version)
       File.mkdir_p!(Path.dirname(archive_path))
       tmp = "#{archive_path}.tmp.#{System.unique_integer([:positive])}"

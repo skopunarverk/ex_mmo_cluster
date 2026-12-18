@@ -21,23 +21,33 @@ defmodule VoxelRegion.World.HeatCommit do
     committing = System.monotonic_time(:microsecond)
     removed_micros = Map.get(commit, :removed_micros, [])
 
-    # 只对 HP 下降的宏格检查损伤权限。温度变化不等于破坏，受盾格保留原 HP。
+    # 对 HP 下降的宏格与局部微格（granularity 0/1）检查损伤权限。温度变化不等于破坏，受盾格保留原 HP。
     {rows, state} = protect_damage(state, rows, commit.prior_damage)
     dead =
       Enum.filter(dead, fn row ->
-        row.granularity != 0 or match?(%{hp: hp} when hp == 0, Map.get(state.damage, Damage.key(row)))
+        row.granularity not in [0, 1] or match?(%{hp: hp} when hp == 0, Map.get(state.damage, Damage.key(row)))
       end)
+
+    dead_g1_fine =
+      for t <- dead, t.granularity == 1, Map.has_key?(t, :fine_brick),
+          do: %{micro: t.micro, owner: t.owner, material: t.material, fine_brick: t.fine_brick}
+
+    dead_g1_micros =
+      for t <- dead, t.granularity == 1, not Map.has_key?(t, :fine_brick), do: t.micro
+
+    removed_micros = Enum.uniq(removed_micros ++ dead_g1_micros)
+    fine_removed_bricks = Map.get(commit, :fine_removed_bricks, []) ++ dead_g1_fine
 
     result =
       cond do
-        dead == [] and removed_micros == [] and map_size(phase_changes) > 0 ->
+        dead == [] and removed_micros == [] and fine_removed_bricks == [] and map_size(phase_changes) > 0 ->
           Liquids.commit_liquid(state, :system, phase_changes, Map.merge(%{property_states: rows}, extra))
 
-        dead == [] and removed_micros == [] ->
+        dead == [] and removed_micros == [] and fine_removed_bricks == [] ->
           {:ok, thermal_commit(state, rows, extra)}
 
         true ->
-          # 归零与占用删除（含工坊轨道炮出膛电枢微格）在原宏格损伤事务中一起持久化，不能留下已提交的零血量实体。
+          # 归零与占用删除（含工坊轨道炮出膛电枢微格、燃烧烧空的结构微格与 Fine64 Solid 砖）在同笔事务持久化。
           # 同一步其他节点的温度、热源余量也属于这笔事务；热损伤不发放采掘奖励。
           rows = Enum.map(rows, fn t -> if t.hp == 0.0, do: %{t | flags: 1}, else: t end)
           state = %{state | damage: Enum.reduce(rows, state.damage, fn t, all -> Map.put(all, Damage.key(t), t) end)}
@@ -49,6 +59,7 @@ defmodule VoxelRegion.World.HeatCommit do
             %{property_states: rows}
             |> Map.merge(extra)
             |> then(&if(removed_micros != [], do: Map.put(&1, :removed_micros, removed_micros), else: &1))
+            |> then(&if(fine_removed_bricks != [], do: Map.put(&1, :fine_removed_bricks, fine_removed_bricks), else: &1))
 
           Liquids.commit_liquid(state, :system, phase_changes, settlement, macros, owners, attachments)
       end
@@ -76,7 +87,7 @@ defmodule VoxelRegion.World.HeatCommit do
           :error -> row.max_hp
         end
 
-      if row.granularity == 0 and row.hp < hp and
+      if row.granularity in [0, 1] and row.hp < hp and
            Edits.guard_damage(s, Damage.macro(row), :system) != :ok do
         restored = %{row | hp: hp}
         {restored, put_in(s.damage[key], restored)}
@@ -236,7 +247,10 @@ defmodule VoxelRegion.World.HeatCommit do
     legacy =
       state.damage
       |> Map.values()
-      |> Enum.filter(&(&1.granularity == 1 and not Map.has_key?(&1, :temperature_kelvin)))
+      |> Enum.filter(fn row ->
+        row.granularity == 1 and not Map.has_key?(row, :temperature_kelvin) and
+          not local_damage_owner?(state, row.owner)
+      end)
       # 代表行（hd）、损失浮点和与事务行序按行键序定义（叶子无加入次序），不取整表 map 遍历次序。
       |> Enum.sort_by(&Damage.key/1)
       |> Enum.group_by(& &1.owner)

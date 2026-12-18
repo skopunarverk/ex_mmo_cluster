@@ -135,7 +135,7 @@ defmodule MmoContracts.Voxel.Payload do
   `Codec.unpack_payload_body/1`），写得出就读得回；不是运行时预算。
   """
   def max_body_bytes(4), do: @terrain_max_body_bytes
-  def max_body_bytes(version) when version in 5..14, do: @detail_max_body_bytes
+  def max_body_bytes(version) when version in 5..15, do: @detail_max_body_bytes
 
   @doc "region 的 66³ 原点（level 单位）。"
   def origin({x, y, z}), do: {x * 64 - 1, y * 64 - 1, z * 64 - 1}
@@ -168,7 +168,7 @@ defmodule MmoContracts.Voxel.Payload do
              end)
            end),
          true <- header.version == payload.format_version,
-         true <- header.version != 14 or MmoContracts.Voxel.Fine.valid?(payload.instances,header),
+         true <- header.version != 15 or MmoContracts.Voxel.Fine.valid?(payload.instances, header),
          true <- canopy_in_span?(payload, header),
          true <-
            Enum.all?(payload.refined, fn {index, _} ->
@@ -205,15 +205,25 @@ defmodule MmoContracts.Voxel.Payload do
   @doc "VXR4 解压后的 CSR body 解码为不可变载荷。"
   def decode_body(raw, version \\ 4)
 
-  def decode_body(raw, 14) do
+  def decode_body(raw, 15) do
     with {:ok, _, tail} <- terrain_sections(raw),
          <<base::32-little, size::32-little, original::binary-size(size), fine::binary>> <- tail,
          true <- base in 4..13 and base != 6,
          terrain = binary_part(raw, 0, byte_size(raw) - byte_size(tail)),
-         true <- byte_size(terrain)+size <= max_body_bytes(base),
+         true <- byte_size(terrain) + size <= max_body_bytes(base),
          {:ok, %{format_version: ^base} = p} <- decode_body(terrain <> original, base),
-         {:ok, rows} <- MmoContracts.Voxel.Fine.decode(fine, p.instances) do
-      {:ok, %{p | format_version: 14, instances: Map.merge(p.instances, rows)}}
+         base_refined = p.base_instances || p.instances,
+         {:ok, rows, local_damage_ids} <- MmoContracts.Voxel.Fine.decode(fine, base_refined, p.instances) do
+      mark_local = fn map ->
+        Enum.reduce(local_damage_ids, map, fn id, acc ->
+          Map.update!(acc, id, &Map.put(&1, :local_damage, true))
+        end)
+      end
+
+      updated_base = if p.base_instances, do: mark_local.(p.base_instances), else: nil
+      updated_instances = p.instances |> mark_local.() |> Map.merge(rows)
+
+      {:ok, %{p | format_version: 15, base_instances: updated_base, instances: updated_instances}}
     else
       _ -> {:error, :invalid_payload}
     end
@@ -283,8 +293,8 @@ defmodule MmoContracts.Voxel.Payload do
   end
 
   # 地形段布局只有这一处；完整解码与细节重写共用分段，不重复展开 CSR。
-  defp canopy_in_span?(%{format_version: 14, base_format_version: b}=p, h) when not is_nil(b),
-    do: canopy_in_span?(%{p | format_version: 13},h)
+  defp canopy_in_span?(%{format_version: 15, base_format_version: b} = p, h) when not is_nil(b),
+    do: canopy_in_span?(%{p | format_version: 13}, h)
 
   defp canopy_in_span?(%{format_version: version}, _) when version != 13, do: true
 
@@ -835,13 +845,20 @@ defmodule MmoContracts.Voxel.Payload do
         {[terrain, tail], version}
       end
 
+    has_local_damage = Enum.any?(instances, fn {_, i} -> Map.get(i, :local_damage, false) end)
+
     {raw, version} =
-      if map_size(fine) == 0 do
+      if map_size(fine) == 0 and not has_local_damage do
         {raw, version}
       else
         [_ | base_tail] = raw
-        {[terrain, <<version::32-little, IO.iodata_length(base_tail)::32-little>>, base_tail,
-          MmoContracts.Voxel.Fine.encode(fine)], 14}
+
+        {[
+           terrain,
+           <<version::32-little, IO.iodata_length(base_tail)::32-little>>,
+           base_tail,
+           MmoContracts.Voxel.Fine.encode(fine, instances)
+         ], 15}
       end
 
     MmoContracts.Voxel.Codec.encode_payload(p.level, p.region, seq, content_version, raw, version)

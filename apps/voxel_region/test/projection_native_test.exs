@@ -183,12 +183,77 @@ defmodule VoxelRegion.ProjectionNativeTest do
       }
 
       bytes = Payload.encode(payload, %{}, 3, 1)
-      assert <<"VXRE", 14::32-little, _::binary>> = bytes
+      assert <<"VXRF", 15::32-little, _::binary>> = bytes
       {:ok, decoded} = Payload.decode(bytes)
       expected = CollisionSource.capture_region_chunks(decoded, capacity)
       actual = CollisionSource.project_region_bytes(region, bytes, capacity)
       assert actual == expected
       assert Enum.any?(actual, &(&1.n == 128)) == expect_128?
     end
+  end
+
+  test "VXRF/15 受损 Fine64 Solid（live_mask 剔除砖）与无 Fine local_damage（D=0,I=0）Rust NIF 与 Elixir 碰撞投影逐字节等价" do
+    capacity = 1_000_000
+    solid_id = VoxelRegion.Prefab.Fine.solid_id()
+    {:ok, solid_def} =
+      File.read!(Path.expand("../../../deploy/gameplay/qinglan/prefabs/fine64_solid.vxpd", __DIR__))
+      |> VoxelRegion.Prefab.decode()
+
+    # 剔除第一颗置位砖
+    <<def_bits::little-512>> = solid_def.fine.mask
+    first_brick = MmoContracts.Voxel.Fine.bricks(solid_def.fine.mask) |> hd()
+    {bx, by, bz} = first_brick
+    dm_bits = Bitwise.bsl(1, bx + 8 * (by + 8 * bz))
+    assert Bitwise.band(def_bits, dm_bits) != 0
+
+    damaged_solid = %{
+      definition_id: solid_id,
+      anchor: {16, 16, 16},
+      orientation: 0,
+      parent_id: {0, 0},
+      component_slot: 0,
+      fine: solid_def.fine,
+      fine_damaged_mask: <<dm_bits::little-512>>
+    }
+
+    p_dmg = %Payload{
+      level: 0,
+      region: {0, 0, 0},
+      cells: :binary.copy(<<0, 0>>, 66 * 66 * 66),
+      instances: %{{1, 0} => damaged_solid}
+    }
+
+    bytes_dmg = Payload.encode(p_dmg, %{}, 5, 1)
+    assert <<"VXRF", 15::32-little, _::binary>> = bytes_dmg
+    {:ok, dec_dmg} = Payload.decode(bytes_dmg)
+    expected_dmg = CollisionSource.capture_region_chunks(dec_dmg, capacity)
+    actual_dmg = CollisionSource.project_region_bytes({0, 0, 0}, bytes_dmg, capacity)
+    assert actual_dmg == expected_dmg
+
+    # 仅含 local_damage 普通微格（无 Fine64，D=0, I=0）
+    cell_idx = Payload.cell_index({2, 2, 2})
+
+    p_local = %Payload{
+      level: 0,
+      region: {0, 0, 0},
+      cells: :binary.copy(<<0, 0>>, 66 * 66 * 66),
+      refined: %{cell_idx => %{0 => {11, {2, 0}}}},
+      instances: %{
+        {2, 0} => %{
+          definition_id: <<7::256>>,
+          anchor: {8, 8, 8},
+          orientation: 0,
+          parent_id: {0, 0},
+          component_slot: 0,
+          local_damage: true
+        }
+      }
+    }
+
+    bytes_local = Payload.encode(p_local, %{}, 6, 1)
+    assert <<"VXRF", 15::32-little, _::binary>> = bytes_local
+    {:ok, dec_local} = Payload.decode(bytes_local)
+    assert CollisionSource.project_region_bytes({0, 0, 0}, bytes_local, capacity) ==
+             CollisionSource.capture_region_chunks(dec_local, capacity)
   end
 end

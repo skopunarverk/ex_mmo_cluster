@@ -195,26 +195,47 @@ fn cell_material(cells: &[u8], index: usize) -> u16 {
     u16::from_le_bytes([cells[off], cells[off + 1]])
 }
 
-/// 解析 VXRE/14 尾部 Fine 段，仅将 `flags == 0`（Solid）实例落在本区 64³ core 内的阻挡微格叠加进 `details`。
+/// 解析 VXRF/15（`fine_version = 2`）尾部扩展段：
+/// 先跳过按 `base_refined_inst_count` 对齐的 `local_damage_bitmask`，再将 `flags == 0`（Solid）实例
+/// 按存活 `live_mask`（严守 `def_mask` 秩取材质）落在本区 64³ core 内的阻挡微格叠加进 `details`。
 fn overlay_fine_solid(
     fine_tail: &[u8],
+    base_refined_inst_count: usize,
     micro_lut: &[u8],
     region: (i32, i32, i32),
     details: &mut [ChunkDetail<'_>],
 ) -> Result<(), Error> {
-    let mut off = 0usize;
-    if off + 3 > fine_tail.len() || fine_tail[off] != 1 {
+    let bitmask_len = (base_refined_inst_count + 7) / 8;
+    if bitmask_len + 3 > fine_tail.len() {
+        return Err(Error::BadArg);
+    }
+    let bitmask = &fine_tail[..bitmask_len];
+    let rem_bits = base_refined_inst_count % 8;
+    if rem_bits != 0 && (bitmask[bitmask_len - 1] >> rem_bits) != 0 {
+        return Err(Error::BadArg);
+    }
+    let any_local = bitmask.iter().any(|&b| b != 0);
+    let mut off = bitmask_len;
+    if fine_tail[off] != 2 {
         return Err(Error::BadArg);
     }
     off += 1;
     let def_count = read_u16_le(fine_tail, &mut off)? as usize;
-    if def_count == 0 || def_count > 256 {
+    if def_count == 0 {
+        let inst_count = read_u16_le(fine_tail, &mut off)? as usize;
+        if inst_count != 0 || off != fine_tail.len() || !any_local {
+            return Err(Error::BadArg);
+        }
+        return Ok(());
+    }
+    if def_count > 256 {
         return Err(Error::BadArg);
     }
 
     struct FineDef {
         solid: bool,
-        bricks: Vec<([i64; 3], u8)>,
+        def_mask: [u8; 64],
+        bricks: Vec<(usize, [i64; 3], u8)>,
     }
     let mut defs = Vec::with_capacity(def_count);
     for _ in 0..def_count {
@@ -228,27 +249,32 @@ fn overlay_fine_solid(
             return Err(Error::BadArg);
         }
         off += 1;
-        let mask = &fine_tail[off..off + 64];
+        let mut def_mask = [0u8; 64];
+        def_mask.copy_from_slice(&fine_tail[off..off + 64]);
         off += 64;
         let solid = flags == 0;
         let mut bricks = Vec::new();
         for i in 0..512usize {
-            if (mask[i >> 3] & (1u8 << (i & 7))) != 0 {
+            if (def_mask[i >> 3] & (1u8 << (i & 7))) != 0 {
                 let mat = read_u16_le(fine_tail, &mut off)? as usize;
                 let code = *micro_lut.get(mat).ok_or(Error::BadArg)?;
                 if solid {
                     let bx = (i % 8) as i64;
                     let by = ((i / 8) % 8) as i64;
                     let bz = (i / 64) as i64;
-                    bricks.push(([bx, by, bz], code));
+                    bricks.push((i, [bx, by, bz], code));
                 }
             }
         }
-        defs.push(FineDef { solid, bricks });
+        defs.push(FineDef {
+            solid,
+            def_mask,
+            bricks,
+        });
     }
 
     let inst_count = read_u16_le(fine_tail, &mut off)? as usize;
-    if inst_count == 0 || inst_count > 1024 || off + inst_count * 39 != fine_tail.len() {
+    if inst_count == 0 || inst_count > 1024 {
         return Err(Error::BadArg);
     }
     let min_x = i64::from(region.0) * 512;
@@ -262,17 +288,50 @@ fn overlay_fine_solid(
         let ax = read_i64_le(fine_tail, &mut off)?;
         let ay = read_i64_le(fine_tail, &mut off)?;
         let az = read_i64_le(fine_tail, &mut off)?;
-        let orient = fine_tail[off];
-        off += 1;
-        let def = defs.get(def_idx).ok_or(Error::BadArg)?;
-        if orient >= 24 {
+        if off + 2 > fine_tail.len() {
             return Err(Error::BadArg);
         }
+        let orient = fine_tail[off];
+        let inst_flags = fine_tail[off + 1];
+        off += 2;
+        let def = defs.get(def_idx).ok_or(Error::BadArg)?;
+        if orient >= 24 || inst_flags > 1 || (inst_flags == 1 && !def.solid) {
+            return Err(Error::BadArg);
+        }
+        let live_mask: &[u8] = if inst_flags == 1 {
+            if off + 64 > fine_tail.len() {
+                return Err(Error::BadArg);
+            }
+            let lm = &fine_tail[off..off + 64];
+            off += 64;
+            let mut any_live = false;
+            let mut same_as_def = true;
+            for k in 0..64 {
+                if (lm[k] & !def.def_mask[k]) != 0 {
+                    return Err(Error::BadArg);
+                }
+                if lm[k] != 0 {
+                    any_live = true;
+                }
+                if lm[k] != def.def_mask[k] {
+                    same_as_def = false;
+                }
+            }
+            if !any_live || same_as_def {
+                return Err(Error::BadArg);
+            }
+            lm
+        } else {
+            &def.def_mask
+        };
         if !def.solid {
             continue;
         }
         let params = fine::transform_params([ax, ay, az], orient);
-        for &(local, code) in &def.bricks {
+        for &(bit_idx, local, code) in &def.bricks {
+            if (live_mask[bit_idx >> 3] & (1u8 << (bit_idx & 7))) == 0 {
+                continue;
+            }
             let w = fine::transform_brick(local, &params);
             if w[0] >= min_x
                 && w[0] < min_x + 512
@@ -297,6 +356,9 @@ fn overlay_fine_solid(
             }
         }
     }
+    if off != fine_tail.len() {
+        return Err(Error::BadArg);
+    }
     Ok(())
 }
 
@@ -315,12 +377,12 @@ fn project_region_body_impl(
     let mut ver = version;
     let mut fine_tail: Option<&[u8]> = None;
 
-    // VXRE/14：解出基础尾段与 Fine 尾段；Decor 无碰撞影响，Solid 叠加进对应 chunk 128³ 占用。
-    if ver == 14 {
+    // VXRF/15：解出基础尾段与扩展尾段（local_damage_bitmask + Fine v2）。
+    if ver == 15 {
         let mut offset = 0;
         ver = read_u32_le(tail, &mut offset)?;
         let len = read_u32_le(tail, &mut offset)? as usize;
-        if !(4..=13).contains(&ver) || ver == 6 || offset + len > tail.len() || tail.get(offset + len) != Some(&1) {
+        if !(4..=13).contains(&ver) || ver == 6 || offset + len > tail.len() {
             return Err(Error::BadArg);
         }
         fine_tail = Some(&tail[offset + len..]);
@@ -343,7 +405,8 @@ fn project_region_body_impl(
     let plane = REGION_EXTENT * REGION_EXTENT;
     let water_full_code = WATER_CELL_FLAG | 8;
 
-    // 按版本解析 refined 与 liquid_units（跳过 instances 与 attachments）。
+    // 按版本解析 refined 与 liquid_units，同时读取 base_refined_inst_count 供 VXRF/15 位图对齐。
+    let mut base_refined_inst_count = 0usize;
     if matches!(ver, 5 | 7 | 8 | 9 | 10 | 11 | 12) && !tail.is_empty() {
         let mut toff = 0usize;
         let refined_count = read_u32_le(tail, &mut toff)? as usize;
@@ -380,10 +443,11 @@ fn project_region_body_impl(
             }
         }
 
+        base_refined_inst_count = read_u32_le(tail, &mut toff)? as usize;
+
         // 仅 v9..v12 携带 liquid_units；跳过 instances（v7+ 每条 85 B）和 attachments（每条 36 B）。
         if matches!(ver, 9 | 10 | 11 | 12) {
-            let inst_count = read_u32_le(tail, &mut toff)? as usize;
-            skip(tail, &mut toff, inst_count * 85)?;
+            skip(tail, &mut toff, base_refined_inst_count * 85)?;
             let att_count = read_u32_le(tail, &mut toff)? as usize;
             skip(tail, &mut toff, att_count * 36)?;
             let liq_count = read_u32_le(tail, &mut toff)? as usize;
@@ -430,7 +494,7 @@ fn project_region_body_impl(
     }
 
     if let Some(ft) = fine_tail {
-        overlay_fine_solid(ft, micro_lut, region, &mut details)?;
+        overlay_fine_solid(ft, base_refined_inst_count, micro_lut, region, &mut details)?;
     }
 
     let mut results = Vec::with_capacity(CHUNK_COUNT);

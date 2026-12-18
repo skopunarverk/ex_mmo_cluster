@@ -2,17 +2,24 @@
 use rustler::{Binary,Atom};
 rustler::atoms!{invalid_definition,definition_bytes_limit,density_exceeded,fine_unsupported}
 const BAD:&str="invalid_definition";
-type Summary=(u8,Vec<u32>,Vec<u16>,[u32;3]);
+type BrickCounts = Vec<(u16, Vec<(u16, u16)>)>;
+type Summary = (u8, Vec<u32>, Vec<u16>, [u32; 3], BrickCounts);
 
-/// 已由所属目录核对正式材质身份，返回类别标志（0=Solid / 1=Decor）、按叶表排序的体积与按置位排序的代理。
-#[rustler::nif(schedule="DirtyCpu")]
-fn compile_fine(raw:Binary,ids:Vec<u16>)->Result<(u8,Vec<u32>,Vec<u16>,(u32,u32,u32)),Atom>{
-    compile(raw.as_slice(),&ids).map(|(flags,counts,reps,[a,b,c])|(flags,counts,reps,(a,b,c))).map_err(|e|match e {
-        "definition_bytes_limit"=>definition_bytes_limit(),
-        "density_exceeded"=>density_exceeded(),
-        "fine_unsupported"=>fine_unsupported(),
-        _=>invalid_definition(),
-    })
+/// 已由所属目录核对正式材质身份，返回类别标志（0=Solid / 1=Decor）、按叶表排序的总体积、
+/// 按 `def_mask` 置位序排列的代表材质、三档合面数及逐砖分材质精格计数（用于雕花半实砖精确整数守恒）。
+#[rustler::nif(schedule = "DirtyCpu")]
+fn compile_fine(
+    raw: Binary,
+    ids: Vec<u16>,
+) -> Result<(u8, Vec<u32>, Vec<u16>, (u32, u32, u32), BrickCounts), Atom> {
+    compile(raw.as_slice(), &ids)
+        .map(|(flags, counts, reps, [a, b, c], bricks)| (flags, counts, reps, (a, b, c), bricks))
+        .map_err(|e| match e {
+            "definition_bytes_limit" => definition_bytes_limit(),
+            "density_exceeded" => density_exceeded(),
+            "fine_unsupported" => fine_unsupported(),
+            _ => invalid_definition(),
+        })
 }
 
 fn cross(a:[i32;3],b:[i32;3])->[i32;3]{
@@ -106,27 +113,38 @@ fn compile(raw:&[u8],ids:&[u16])->Result<Summary,&'static str>{
     if raw.len()<74 || &raw[..6]!=b"VXB1\x40\x08" || raw[6]>1 || raw[7]!=0 || ids.is_empty() || ids.len()>255 ||
        ids[0]==0 || ids.windows(2).any(|v|v[0]>=v[1]) {return Err(BAD)}
     let flags=raw[6];
-    let solid=flags==0;
     let mut src=&raw[72..];
     let mut counts=vec![0u32;ids.len()];
     let mut reps=Vec::new();
+    let mut brick_entries: BrickCounts = Vec::new();
     let mut full=vec![0u8;64*64*64];
     let mut half=vec![0u8;32*32*32];
     let mut coarse=[0u8;512];
     for (i,brick) in coarse.iter_mut().enumerate(){
         if raw[8+i/8]&(1<<(i%8))==0{continue}
         let cells=decode_brick(&mut src,ids.len())?;
-        // Phase 2 Solid 首版要求每个置位砖 512 格全实，阻挡与几何零误差，拒半砖与细丝（决策稿 §3.2）。
-        if solid && cells.contains(&0){return Err("fine_unsupported")}
+        // Phase 3 放开 Solid 雕花半实砖（n_b ∈ 1..512），拒绝全空伪置位砖。
         *brick=mode(cells.iter().copied());
+        if *brick==0{return Err(BAD)}
         reps.push(ids[usize::from(*brick)-1]);
         let (x,y,z)=(i%8,i/8%8,i/64);
+        let mut brick_freq = vec![0u16; ids.len()];
+        let mut brick_total: u16 = 0;
         for (j,&m) in cells.iter().enumerate(){
             if m!=0{
-                counts[usize::from(m)-1]+=1;
+                let idx_m = usize::from(m)-1;
+                counts[idx_m]+=1;
+                brick_freq[idx_m]+=1;
+                brick_total+=1;
                 full[index(x*8+j%8,y*8+j/8%8,z*8+j/64,64)]=m;
             }
         }
+        let per_mat: Vec<(u16, u16)> = brick_freq
+            .iter()
+            .enumerate()
+            .filter_map(|(k, &c)| if c > 0 { Some((ids[k], c)) } else { None })
+            .collect();
+        brick_entries.push((brick_total, per_mat));
         for j in 0..64{
             let (a,b,c)=(j%4,j/4%4,j/16);
             let start=index(2*a,2*b,2*c,8);
@@ -135,7 +153,7 @@ fn compile(raw:&[u8],ids:&[u16])->Result<Summary,&'static str>{
     }
     if !src.is_empty() || counts.contains(&0){return Err(BAD)}
     if ids.len()>16{return Err("density_exceeded")}
-    Ok((flags,counts,reps,[quads(&full,64,16000)?,quads(&half,32,8000)?,quads(&coarse,8,3072)?]))
+    Ok((flags,counts,reps,[quads(&full,64,16000)?,quads(&half,32,8000)?,quads(&coarse,8,3072)?],brick_entries))
 }
 
 // 每个朝向按切平面先扩宽后扩高。只有一类不透明材质通道，AO 不进入合面键。
@@ -182,7 +200,7 @@ mod tests {
     #[test]
     fn fine_single_brick_and_final_merge_key(){
         let a=compile(&one(&[0,1]), &[11]).unwrap();
-        assert_eq!(a, (1, vec![512], vec![11], [6,6,6]));
+        assert_eq!(a, (1, vec![512], vec![11], [6,6,6], vec![(512, vec![(11, 512)])]));
         let mut b=one(&[1,2,1,1,2]);
         b.extend([0xf0;64]);
         let a=compile(&b,&[1,65]).unwrap();
@@ -190,19 +208,27 @@ mod tests {
         assert_eq!(a.2, [1]);
         // 两材质相邻只保留外表面，AO 不分裂平面。
         assert_eq!(a.3, [10,10,6]);
+        assert_eq!(a.4, vec![(512, vec![(1, 256), (65, 256)])]);
     }
 
     #[test]
-    fn fine_solid_requires_full_bricks_and_rejects_semi_bricks(){
+    fn fine_solid_accepts_carved_semi_bricks_and_emits_exact_brick_counts(){
         let mut full_solid = one(&[0,1]);
         full_solid[6] = 0; // flags = 0 (Solid)
-        assert_eq!(compile(&full_solid, &[11]), Ok((0, vec![512], vec![11], [6,6,6])));
+        assert_eq!(
+            compile(&full_solid, &[11]),
+            Ok((0, vec![512], vec![11], [6,6,6], vec![(512, vec![(11, 512)])]))
+        );
 
-        // Solid 半砖（含空气 0）必须拒绝 fine_unsupported
+        // Phase 3 Solid 雕花半实砖（256 非空精格）必须接纳并返回精确分砖精格数
         let mut semi_solid = one(&[1,2,1,0,1]);
         semi_solid[6] = 0;
         semi_solid.extend([0xf0;64]);
-        assert_eq!(compile(&semi_solid, &[11]), Err("fine_unsupported"));
+        let res = compile(&semi_solid, &[11]).unwrap();
+        assert_eq!(res.0, 0);
+        assert_eq!(res.1, vec![256]);
+        assert_eq!(res.2, vec![11]);
+        assert_eq!(res.4, vec![(256, vec![(11, 256)])]);
 
         // 未知标志位拒绝 invalid_definition
         let mut bad_flag = one(&[0,1]);

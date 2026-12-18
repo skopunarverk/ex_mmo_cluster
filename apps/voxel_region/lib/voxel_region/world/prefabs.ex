@@ -455,8 +455,12 @@ defmodule VoxelRegion.World.Prefabs do
       removed_micro
       |> Enum.uniq_by(& &1.owner)
       |> Map.new(fn target ->
-        component = property_state(before, %{target | granularity: 2})
-        {target.owner, component.hp / component.max_hp}
+        if local_damage_owner?(before, target.owner) do
+          {target.owner, 1.0}
+        else
+          component = property_state(before, %{target | granularity: 2})
+          {target.owner, component.hp / component.max_hp}
+        end
       end)
 
     removed =
@@ -475,8 +479,13 @@ defmodule VoxelRegion.World.Prefabs do
               ambient_at(before, Damage.macro(target))
             )
 
+          ratio =
+            if local_damage_owner?(before, target.owner),
+              do: row.hp / row.max_hp,
+              else: ratios[target.owner]
+
           {target.material, before.material_units_per_micro,
-           Phase.quantize({energy, before.material_units_per_micro * ratios[target.owner]})}
+           Phase.quantize({energy, before.material_units_per_micro * ratio})}
         end)
 
     {inventory, balances} =
@@ -576,6 +585,11 @@ defmodule VoxelRegion.World.Prefabs do
         row = property_state(s, target) |> Map.put(:temperature_kelvin, temperature)
         loss = row.max_hp * (1.0 - max(0.0, min(1.0, integrity / s.material_units_per_micro)))
 
+        row =
+          if local_damage_owner?(s, target.owner),
+            do: %{row | hp: max(0.0, row.max_hp - loss)},
+            else: row
+
         pools =
           Map.update(pools, target.owner, {target, loss}, fn {previous, total} ->
             {previous, total + loss}
@@ -595,10 +609,14 @@ defmodule VoxelRegion.World.Prefabs do
         {s, [row | rows], pools}
       end)
 
-    Enum.reduce(pools, {state, rows}, fn {_owner, {target, loss}}, {s, rows} ->
-      row = property_state(s, %{target | granularity: 2})
-      row = %{row | hp: row.max_hp - loss}
-      {%{s | damage: Map.put(s.damage, Damage.key(row), row)}, [row | rows]}
+    Enum.reduce(pools, {state, rows}, fn {owner, {target, loss}}, {s, rows} ->
+      if local_damage_owner?(s, owner) do
+        {s, rows}
+      else
+        row = property_state(s, %{target | granularity: 2})
+        row = %{row | hp: row.max_hp - loss}
+        {%{s | damage: Map.put(s.damage, Damage.key(row), row)}, [row | rows]}
+      end
     end)
   end
 
@@ -750,9 +768,19 @@ defmodule VoxelRegion.World.Prefabs do
 
     case result do
       {:ok, next} ->
+        # Phase 3 冻结不可变破坏粒度：无动态机构且初始微格数 > 16 的普通微格叶子统一走 granularity: 1 局部破坏。
+        is_mechanism = Map.get(definition.definition, :mechanism) != nil
+
         instances =
-          Enum.reduce(nodes, next.instances, fn {owner, instance, _}, acc ->
-            Map.put(acc, owner, Map.put(instance, :placed_by, if(actor, do: actor.cid)))
+          Enum.reduce(nodes, next.instances, fn {owner, instance, cells}, acc ->
+            local_dmg = not is_mechanism and length(cells) > 16
+
+            rec =
+              instance
+              |> Map.put(:placed_by, if(actor, do: actor.cid))
+              |> then(&if(local_dmg, do: Map.put(&1, :local_damage, true), else: &1))
+
+            Map.put(acc, owner, rec)
           end)
 
         groups = Prefab.attachments(definition, anchor, orientation, before.seq + 1)
@@ -899,7 +927,7 @@ defmodule VoxelRegion.World.Prefabs do
       regions_done = System.monotonic_time(:microsecond)
 
       {state, metadata} =
-        Tools.damage_geometry(before, state, cells, macro_identity_changes, phase_preserved)
+        Tools.damage_geometry(before, state, Enum.uniq(cells ++ fine_solid_cells), macro_identity_changes, phase_preserved)
 
       {state, phase_rows} = Phases.put_phase_values(state, phase_values)
       {state, micro_rows} = put_prefab_phase_micro(state, phase_micro)

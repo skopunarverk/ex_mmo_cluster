@@ -513,16 +513,25 @@ defmodule VoxelRegion.World.Thermal do
     exhausted = for(key <- settled, {:ok, row} <- [Map.fetch(damage, key)], Combustion.exhausted?(row), do: row)
       |> Enum.sort_by(&Damage.key/1)
     # 燃料耗尽表示材料被消耗，不保留可重新采掘的整块木材。
-    # 微格／附件沿已有最低层整件完整度语义归零，其余未燃料量记入移除账。
+    # 局部破坏结构件（local_damage_owner?）直接将单微格/单砖归零（granularity: 1）；整件/附件沿原整件血池语义归零。
     {state, visited} = Enum.reduce(exhausted, {state, visited}, fn row, {s, keys} ->
       if Combustion.exhausted?(row) do
-        granularity = case row.granularity do
-          1 -> 2
-          4 -> 3
-          g -> g
-        end
-        target = property_state(s, %{row | granularity: granularity}
-          |> Map.take([:micro, :granularity, :incarnation, :owner, :material]))
+        granularity =
+          case row.granularity do
+            1 -> if local_damage_owner?(s, row.owner), do: 1, else: 2
+            4 -> 3
+            g -> g
+          end
+
+        base_target =
+          if granularity == 1 do
+            Map.take(row, [:micro, :granularity, :incarnation, :owner, :material, :fine_brick, :mass_fraction])
+          else
+            %{row | granularity: granularity}
+            |> Map.take([:micro, :granularity, :incarnation, :owner, :material])
+          end
+
+        target = property_state(s, base_target)
         key = Damage.key(target)
         {%{s | damage: Map.put(s.damage, key, %{target | hp: 0.0})}, MapSet.put(keys, key)}
       else
@@ -866,21 +875,36 @@ defmodule VoxelRegion.World.Thermal do
     {structure_result, body_result} = Enum.split(step.extra, length(structures))
     sources = for {cell, rest} <- step.sources, into: %{}, do: {cell, %{Map.fetch!(sources, cell) | remaining_j: rest}}
 
-    # 共享完整度损失按内核次序累计到部件／附件池（同原结算的算式与次序），在部件记录上扣减。
-    losses = Enum.reduce(step.losses, %{}, fn {key, before, hp}, losses ->
-      micro = work.domain.table[key].target
-      pool = if micro.granularity == 4, do: {3, micro.incarnation}, else: {2, micro.owner}
-      Map.update(losses, pool, {micro, before - hp}, fn {row, loss} -> {row, loss + before - hp} end)
-    end)
+    # 过热完整度损失：local_damage_owner? 直接扣各自 granularity: 1 微格/砖行；整件/附件按原次序累计到池行。
+    losses =
+      Enum.reduce(step.losses, %{}, fn {key, before, hp}, losses ->
+        micro = work.domain.table[key].target
+
+        pool =
+          cond do
+            micro.granularity == 4 -> {3, micro.incarnation}
+            micro.granularity == 1 and local_damage_owner?(state, micro.owner) -> {:local, Damage.key(micro)}
+            true -> {2, micro.owner}
+          end
+
+        Map.update(losses, pool, {micro, before - hp}, fn {row, loss} -> {row, loss + before - hp} end)
+      end)
 
     changes =
-      for {{granularity, _}, {micro, loss}} <- losses do
-        target =
-          property_state(state, %{
-            Map.take(micro, [:micro, :granularity, :incarnation, :owner, :material])
-            | granularity: granularity
-          })
+      for {pool_key, {micro, loss}} <- losses do
+        base =
+          case pool_key do
+            {:local, _} ->
+              Map.take(micro, [:micro, :granularity, :incarnation, :owner, :material, :fine_brick, :mass_fraction])
 
+            {granularity, _} ->
+              %{
+                Map.take(micro, [:micro, :granularity, :incarnation, :owner, :material])
+                | granularity: granularity
+              }
+          end
+
+        target = property_state(state, base)
         target = %{target | hp: max(0.0, target.hp - loss)}
         {Damage.key(target), target}
       end
@@ -1292,7 +1316,8 @@ defmodule VoxelRegion.World.Thermal do
 
   # 一个宏格的热节点几何：canonical 读取留在 owner 内，摘要由 ThermalGeometry 纯函数生成。
   defp thermal_cell(cell, {geometry, s}) do
-    faces = VoxelRegion.ThermalGeometry.faces(cell, s.refined)
+    fine_solid = VoxelRegion.World.Fine.solid_slots_map(s, nil)
+    faces = VoxelRegion.ThermalGeometry.faces(cell, s.refined, fine_solid)
     {samples, s} = thermal_samples(s, Enum.map(faces, &elem(&1, 0)), %{})
     thermal_faces = Enum.filter(faces, fn {point, _} ->
       case Map.fetch!(samples, point) do
@@ -1358,9 +1383,15 @@ defmodule VoxelRegion.World.Thermal do
 
         step =
           cond do
-            Map.has_key?(state.refined, cell) or Map.has_key?(state.liquid_units, cell) -> 1
-            sign > 0 -> @micro - offset
-            true -> offset + 1
+            Map.has_key?(state.refined, cell) or Map.has_key?(state.liquid_units, cell) or
+                VoxelRegion.World.Fine.solid_reserved?(state, cell) ->
+              1
+
+            sign > 0 ->
+              @micro - offset
+
+            true ->
+              offset + 1
           end
 
         sight(state, put_elem(point, axis, elem(point, axis) + sign * step), axis, sign, left - step, holder)

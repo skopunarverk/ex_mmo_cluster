@@ -440,6 +440,15 @@ defmodule VoxelRegion.World.Canonical do
     {target, state}
   end
 
+  @doc "判定归属实例是否走 Phase 3 局部格破坏（`granularity: 1`）而非整件血池（`granularity: 2`）。"
+  def local_damage_owner?(state, owner) do
+    case Map.get(state.instances, owner) do
+      %{local_damage: true} -> true
+      %{fine: fine} -> MmoContracts.Voxel.Fine.solid?(fine)
+      _ -> false
+    end
+  end
+
   @doc """
   在调用方已确认驻留的页上读取实占用。空位返回 `{:ok, nil, state}`，
   基底读失败返回 `{:error, reason, state}`，保留读取缓存。
@@ -451,10 +460,12 @@ defmodule VoxelRegion.World.Canonical do
       {:ok, slots} ->
         case RefinedSlots.fetch(slots, slot) do
           {:ok, {material, {birth, _} = owner}} ->
+            granularity = if local_damage_owner?(state, owner), do: 1, else: 2
+
             {:ok,
              %{
                micro: micro,
-               granularity: 2,
+               granularity: granularity,
                incarnation: birth,
                owner: owner,
                material: material
@@ -465,28 +476,43 @@ defmodule VoxelRegion.World.Canonical do
         end
 
       :error ->
-        with {:ok, {material, _}, state} <- cell_value(state, 0, cell) do
-          target =
-            if material != 0 and not (finite_material?(state,material) and Map.has_key?(state.liquid_units,cell) and
-              rem(div(slot,@micro),@micro) >= div(state.liquid_units[cell]*@micro+liquid_capacity(state)-1,liquid_capacity(state))),
-              do: %{
-                micro: cell |> Tuple.to_list() |> Enum.map(&(&1 * @micro)) |> List.to_tuple(),
-                granularity: 0,
-                incarnation: EpochChunk.get(state.epochs, cell, 0),
-                owner: Map.get(state.macro_owners,cell,{0,0}),
-                material: material
-              }
+        case VoxelRegion.World.Fine.solid_at(state, micro) do
+          {:ok, material, {birth, _} = owner, brick_idx, mass_frac} ->
+            {:ok,
+             %{
+               micro: micro,
+               granularity: 1,
+               incarnation: birth,
+               owner: owner,
+               material: material,
+               fine_brick: brick_idx,
+               mass_fraction: mass_frac
+             }, state}
 
-          {:ok, target, state}
+          :error ->
+            with {:ok, {material, _}, state} <- cell_value(state, 0, cell) do
+              target =
+                if material != 0 and
+                     not (finite_material?(state, material) and Map.has_key?(state.liquid_units, cell) and
+                            rem(div(slot, @micro), @micro) >=
+                              div(state.liquid_units[cell] * @micro + liquid_capacity(state) - 1, liquid_capacity(state))),
+                  do: %{
+                    micro: cell |> Tuple.to_list() |> Enum.map(&(&1 * @micro)) |> List.to_tuple(),
+                    granularity: 0,
+                    incarnation: EpochChunk.get(state.epochs, cell, 0),
+                    owner: Map.get(state.macro_owners, cell, {0, 0}),
+                    material: material
+                  }
+
+              {:ok, target, state}
+            end
         end
     end
   end
 
   @doc """
   提交前（before）这些宏格上实占目标（`target_at/2`）的 damage 行：未细分格的宏格行，refined 格逐槽的微格热节点行（granularity 1）
-  与部件行（granularity 2，只取代表坐标落在这些格里的）。damage 无过期行——每行的键都等于其坐标上实占目标的键
-  （`test/support/damage_invariant.exs`）——时，与整表筛出代表坐标落在这些格里的 0／1／2 行相同，代价只随这些格的槽数。
-  读提交前的格值时借用本笔（state）已解码的源基线（不可变），不在 World 里重读；区域基底仍只用提交前的（换基底会并入编辑）。
+  与部件行（granularity 2，只取代表坐标落在这些格里的），以及 Fine64 Solid 活砖的 granularity 1 属性行。
   """
   def damage_rows_in(before, state, cells) do
     {keys, _} =
@@ -497,9 +523,16 @@ defmodule VoxelRegion.World.Canonical do
                into: keys, do: key), at}
 
           :error ->
-            case target_at(cell |> Tuple.to_list() |> Enum.map(&(&1 * @micro)) |> List.to_tuple(), at) do
-              {nil, at} -> {keys, at}
-              {target, at} -> {MapSet.put(keys, Damage.key(target)), at}
+            fine_slots = VoxelRegion.World.Fine.solid_slots_at(before, cell)
+
+            if map_size(fine_slots) > 0 do
+              {for({slot, {material, {birth, _} = owner}} <- fine_slots,
+                 into: keys, do: {1, Prefab.micro_coord(cell, slot), birth, owner, material}), at}
+            else
+              case target_at(cell |> Tuple.to_list() |> Enum.map(&(&1 * @micro)) |> List.to_tuple(), at) do
+                {nil, at} -> {keys, at}
+                {target, at} -> {MapSet.put(keys, Damage.key(target)), at}
+              end
             end
         end
       end)
@@ -535,6 +568,9 @@ defmodule VoxelRegion.World.Canonical do
 
               0 ->
                 Damage.max_hp(m, 0) * finite_volume(state, target)
+
+              1 ->
+                Damage.max_hp(m, 1) * Map.get(target, :mass_fraction, 1.0)
 
               g ->
                 Damage.max_hp(m, g)
@@ -640,7 +676,8 @@ defmodule VoxelRegion.World.Canonical do
   def combustion_volume(state, %{granularity: 4} = target),
     do: VoxelRegion.ThermalAttachments.volume(Attachments.slot(target), state.properties)
 
-  def combustion_volume(state, target), do: Damage.volume(target.granularity) * finite_volume(state, target)
+  def combustion_volume(state, target),
+    do: Damage.volume(target.granularity) * finite_volume(state, target) * Map.get(target, :mass_fraction, 1.0)
 
   @doc "材质是否启用相态。"
   def phase_material?(s,m), do: s.properties != nil and Phase.enabled?(s.properties.materials[m])

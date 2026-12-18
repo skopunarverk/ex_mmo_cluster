@@ -214,8 +214,11 @@ defmodule VoxelRegion.World.Tools do
     end)
   end
 
-  # 权威射线决定实际微格和材料；实例操作不能穿透遮挡或跨代。
-  def same_tool_target?(%{granularity: g} = hit, %{granularity: g} = request) when g in [1, 2],
+  # 权威射线决定实际微格和材料；g=1 局部格须精确命中同一微格，g=2 整件按实例归属与代次校验。
+  def same_tool_target?(%{granularity: 1} = hit, %{granularity: 1} = request),
+    do: hit.micro == request.micro and hit.owner == request.owner and hit.incarnation == request.incarnation
+
+  def same_tool_target?(%{granularity: 2} = hit, %{granularity: 2} = request),
     do: hit.owner == request.owner and hit.incarnation == request.incarnation
 
   def same_tool_target?(hit, request), do: same_target?(hit, request)
@@ -308,6 +311,9 @@ defmodule VoxelRegion.World.Tools do
 
       phase_target?(state, target) and not Phase.liquid?(target.material) ->
         Phases.damage_phase_solid(before, state, actor, request, target, tool)
+
+      target.granularity == 1 and request.action == 1 ->
+        apply_local_micro_attack(before, state, actor, request, target, tool)
 
       true ->
         material = Map.fetch!(state.properties.materials, target.material)
@@ -619,55 +625,196 @@ defmodule VoxelRegion.World.Tools do
   end
 
   def dismantle_target(before, state, actor, request, target) do
-    # 拆卸只认权威射线命中的叶子 occurrence，不采用客户端选中的父级。
-    if not leaf_component?(state, target.owner) do
-      {:reply, {:error, :not_a_leaf_component}, before}
-    else
-      ids = MapSet.new([target.owner])
-      cells = micro_owner_cells(state, ids)
+    case Map.get(state.instances, target.owner) do
+      %{fine: _} = fine_row ->
+        VoxelRegion.World.Fine.remove(
+          state,
+          target.owner,
+          fine_row,
+          actor |> Map.put(:operation_kind, 1) |> Map.put(:operation_request, request)
+        )
 
-      amounts =
-        for cell <- cells,
-            {slot, {material, owner}} <- Map.fetch!(state.refined, cell),
-            owner == target.owner and material in state.production_materials,
-            reduce: %{} do
-          counts ->
-            row = %{
-              micro: Prefab.micro_coord(cell, slot),
-              granularity: 1,
-              incarnation: elem(owner, 0),
-              owner: owner,
-              material: material
-            }
+      _inst ->
+        # 拆卸只认权威射线命中的叶子 occurrence，不采用客户端选中的父级。
+        if not leaf_component?(state, target.owner) do
+          {:reply, {:error, :not_a_leaf_component}, before}
+        else
+          ids = MapSet.new([target.owner])
+          cells = micro_owner_cells(state, ids)
 
-            units = recover_units(state, row, state.material_units_per_micro)
-            Map.update(counts, material, units, &(&1 + units))
+          amounts =
+            for cell <- cells,
+                {slot, {material, owner}} <- Map.fetch!(state.refined, cell),
+                owner == target.owner and material in state.production_materials,
+                reduce: %{} do
+              counts ->
+                row = %{
+                  micro: Prefab.micro_coord(cell, slot),
+                  granularity: 1,
+                  incarnation: elem(owner, 0),
+                  owner: owner,
+                  material: material
+                }
+
+                units = recover_units(state, row, state.material_units_per_micro)
+                Map.update(counts, material, units, &(&1 + units))
+            end
+
+          {state, balances} =
+            Enum.reduce(amounts, {state, %{}}, fn {material, units}, {s, balances} ->
+              {s, settlement} = Production.settle_material(s, actor.cid, material, units)
+              {s, Map.merge(balances, settlement.material_balances)}
+            end)
+
+          settlement =
+            (if map_size(balances) == 0, do: %{}, else: %{material_balances: balances})
+            |> Map.put(:recovery_cid, actor.cid)
+            |> Map.merge(Observation.operation_metadata(before, actor, request, 1, target))
+
+          # Include a tombstone even when a small leaf dies on its first hit.
+          damaged = %{before | damage: Map.put(before.damage, Damage.key(target), target)}
+
+          case Prefabs.prefab_reply(
+                 damaged,
+                 Prefabs.clear_subtree(state, ids, cells),
+                 VoxelRegion.Access.character_principal(actor),
+                 cells,
+                 settlement
+               ) do
+            {:reply, {:error, reason}, _} -> {:reply, {:error, reason}, before}
+            result -> result
+          end
+        end
+    end
+  end
+
+  # Phase 3 统一局部格工具打击（granularity: 1 结构微格 + Fine64 Solid 活砖）：
+  # 无量纲 f_left 分配 -> 归零时有界微渣清理（K_max=16） -> 逐来源整数材料与燃料守恒结算 -> 单笔原子提交。
+  defp apply_local_micro_attack(before, state, actor, request, target, tool) do
+    principal = VoxelRegion.Access.character_principal(actor)
+
+    case VoxelRegion.World.DamageDistribution.tool_sphere_damage(state, principal, target, tool) do
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+
+      {:ok, %{rows: rows, dead_micros: [], dead_fine_bricks: []}} ->
+        next_damage =
+          Enum.reduce(rows, state.damage, fn r, acc -> Map.put(acc, Damage.key(r), r) end)
+
+        next = %{state | seq: state.seq + 1, damage: next_damage}
+
+        txn =
+          %{
+            seq: next.seq,
+            entries: [],
+            coarse: [],
+            property_states: rows,
+            epochs: %{}
+          }
+          |> Map.merge(Observation.operation_metadata(before, actor, request, 0, target))
+          |> VoxelRegion.World.Interactions.settle(next)
+
+        case Log.append_log(before, next, txn, principal) do
+          :ok ->
+            next = Log.remember_entry(next, txn)
+            Observation.fanout(next, txn)
+            Observation.fanout_canonical(next, txn, [], [], next)
+            {:reply, {:ok, next.seq}, next}
+
+          {:error, reason} ->
+            {:reply, {:error, reason}, before}
         end
 
-      {state, balances} =
-        Enum.reduce(amounts, {state, %{}}, fn {material, units}, {s, balances} ->
-          {s, settlement} = Production.settle_material(s, actor.cid, material, units)
-          {s, Map.merge(balances, settlement.material_balances)}
-        end)
+      {:ok, %{rows: rows, dead_micros: dead_micros, dead_fine_bricks: dead_fine_bricks}} ->
+        # 构造主破坏后的候选状态，运行有界微渣清理（K_max=16，四柱吊脚楼/桥梁/浮空岛早停保护）
+        cand = apply_candidate_micro_removals(state, dead_micros, dead_fine_bricks)
+        removed_coords = Enum.map(dead_micros, & &1.micro) ++ Enum.map(dead_fine_bricks, & &1.micro)
+        {pruned_micros, pruned_fine} = VoxelRegion.World.DebrisPruner.prune(cand, principal, removed_coords)
 
-      settlement =
-        %{material_balances: balances, recovery_cid: actor.cid}
-        |> Map.merge(Observation.operation_metadata(before, actor, request, 1, target))
+        all_micros = dead_micros ++ pruned_micros
+        all_fine = dead_fine_bricks ++ pruned_fine
 
-      # Include a tombstone even when a small leaf dies on its first hit.
-      damaged = %{before | damage: Map.put(before.damage, Damage.key(target), target)}
+        # 逐格按付费来源（免费作者件 0 返料）与剩余燃料精确结算回收材料
+        {state, balances} = settle_local_removals(state, actor.cid, all_micros, all_fine)
 
-      case Prefabs.prefab_reply(
-             damaged,
-             Prefabs.clear_subtree(state, ids, cells),
-             VoxelRegion.Access.character_principal(actor),
-             cells,
-             settlement
-           ) do
-        {:reply, {:error, reason}, _} -> {:reply, {:error, reason}, before}
-        result -> result
-      end
+        next_damage =
+          Enum.reduce(rows, state.damage, fn r, acc -> Map.put(acc, Damage.key(r), r) end)
+
+        settlement =
+          (if map_size(balances) == 0, do: %{}, else: %{material_balances: balances})
+          |> Map.put(:recovery_cid, actor.cid)
+          |> Map.put(:property_states, rows)
+          |> then(fn s ->
+            if(all_micros != [], do: Map.put(s, :removed_micros, Enum.map(all_micros, & &1.micro)), else: s)
+          end)
+          |> then(fn s ->
+            if(all_fine != [], do: Map.put(s, :fine_removed_bricks, all_fine), else: s)
+          end)
+          |> Map.merge(Observation.operation_metadata(before, actor, request, 1, target))
+
+        case Edits.apply_batch(%{state | damage: next_damage}, principal, [], false, settlement) do
+          {:ok, next} -> {:reply, {:ok, next.seq}, next}
+          {:error, reason} -> {:reply, {:error, reason}, before}
+        end
     end
+  end
+
+  defp apply_candidate_micro_removals(state, dead_micros, dead_fine_bricks) do
+    state =
+      Enum.reduce(dead_micros, state, fn %{micro: micro}, s ->
+        {cell, slot} = Prefab.macro_slot(micro)
+
+        case Map.fetch(s.refined, cell) do
+          {:ok, refined} ->
+            slots = VoxelRegion.RefinedSlots.to_map(refined) |> Map.delete(slot)
+            put_refined(s, cell, slots)
+
+          :error ->
+            s
+        end
+      end)
+
+    {state, _, _} = VoxelRegion.World.Fine.apply_brick_removals(state, dead_fine_bricks)
+    state
+  end
+
+  defp settle_local_removals(state, cid, micros, fine_bricks) do
+    micro_amounts =
+      Enum.reduce(micros, %{}, fn %{micro: micro, owner: owner, material: mat}, acc ->
+        if mat in state.production_materials do
+          row = %{micro: micro, granularity: 1, incarnation: elem(owner, 0), owner: owner, material: mat}
+          units = recover_units(state, row, state.material_units_per_micro)
+          if units > 0, do: Map.update(acc, mat, units, &(&1 + units)), else: acc
+        else
+          acc
+        end
+      end)
+
+    all_amounts =
+      Enum.reduce(fine_bricks, micro_amounts, fn %{micro: micro, owner: owner, fine_brick: bit_idx}, acc ->
+        case Map.get(state.instances, owner) do
+          %{fine: _, placed_by: paid_cid} = row when paid_cid != nil ->
+            case VoxelRegion.World.Fine.brick_units(state, row, owner, micro, bit_idx) do
+              {:ok, map} ->
+                Enum.reduce(map, acc, fn {m, u}, inner ->
+                  if u > 0 and m in state.production_materials,
+                    do: Map.update(inner, m, u, &(&1 + u)),
+                    else: inner
+                end)
+
+              _ ->
+                acc
+            end
+
+          _ ->
+            acc
+        end
+      end)
+
+    Enum.reduce(all_amounts, {state, %{}}, fn {mat, units}, {s, balances} ->
+      {s, settled} = Production.settle_material(s, cid, mat, units)
+      {s, Map.merge(balances, settled.material_balances)}
+    end)
   end
 
   # 只读取实际剩余燃料；回收比例和取整规则由燃烧模块统一定义。
@@ -731,6 +878,7 @@ defmodule VoxelRegion.World.Tools do
                  sum +
                    state.properties.materials[t.material]["heat_capacity_per_macro"] *
                      Damage.volume(t.granularity) * finite_volume(before, t) *
+                     Map.get(t, :mass_fraction, 1.0) *
                      (t.temperature_kelvin - ambient_at(state, Damage.macro(t))),
                else: sum
           end)

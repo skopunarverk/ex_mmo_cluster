@@ -860,7 +860,7 @@ defmodule VoxelRegion.World.Pages do
   # 2 = M2b 旧行，3 = VXP3 压缩，4 = 实体独立存放，5 = 角色实体内的八槽装备。
   # M2a（format 1）缺覆盖页 / 活动 / 片段 / 定位段，读到即显式失败。
   @page_format 5
-  @supported_page_formats [2, 3, 4, 5, 6]
+  @supported_page_formats [2, 3, 4, 5, 6, 7]
 
   # 全局账：每个切点一行（m2a §3）；thermal 去掉逐格的 sources（进页）。灵炁场账在这里，逐格记录进页（段 anima）。
   # 旧库的全局行没有 anima_ledger / trade_receipts：装入时保留构造时的空账。
@@ -929,7 +929,7 @@ defmodule VoxelRegion.World.Pages do
       |> Map.put(:mechanisms, VoxelRegion.World.Mechanisms.persisted(Map.get(state, :mechanisms, %{})))
       |> Map.put(:protection, state.protection.regions)
       |> Map.put(:thermal, state.thermal && VoxelRegion.World.Structures.persisted_thermal(Map.delete(state.thermal, :sources)))
-      |> Map.merge(if state[:fine_source],do: %{page_format: 6,fine_source: state.fine_source},else: %{page_format: @page_format})
+      |> Map.merge(if state[:fine_source], do: %{page_format: 7, fine_source: state.fine_source}, else: %{page_format: @page_format})
     )
   end
 
@@ -941,8 +941,8 @@ defmodule VoxelRegion.World.Pages do
     g = globals |> decode() |> Items.upgrade_equipment()
     format = Map.get(g, :page_format)
 
-    if (format==6 and (is_nil(state[:fine_source]) or state.fine_source != g[:fine_source])) or
-        (format != 6 and not is_nil(state[:fine_source])) do
+    if (format in [6, 7] and (is_nil(state[:fine_source]) or state.fine_source != g[:fine_source])) or
+        (format not in [6, 7] and not is_nil(state[:fine_source])) do
       raise "fine_definition_unavailable: 必须使用匹配的发布源和独立内容版本"
     end
 
@@ -1223,6 +1223,7 @@ defmodule VoxelRegion.World.Pages do
       Enum.reduce(l0, MapSet.new(), fn page, acc ->
         acc = Enum.into(Map.keys(Map.get(state.refined_region_owners, page, %{})), acc)
         acc = Enum.into(page_macro_owners(state, page), acc)
+        acc = Enum.into(Map.get(Map.get(state.pages, :fine_refs, %{}), page, MapSet.new()), acc)
         Enum.reduce(page_attachment_aids(state, page), acc, &MapSet.put(&2, {:aid, &1}))
       end)
 

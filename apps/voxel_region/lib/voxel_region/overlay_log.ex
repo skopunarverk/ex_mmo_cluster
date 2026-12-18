@@ -59,7 +59,8 @@ defmodule VoxelRegion.OverlayLog do
          :semblances, :mass_kg, :radius_m, :capacity, :temperature_k, :glow_w, :lifetime_s, :age_s, :kinetic_j,
          :origin, :velocity, :t0_us, :flight_s, :rest, :contact, :caster, :shape, :no_gravity, :break_on_hit,
          :projectile_source, :impact_delivery, :semblance_created_j, :semblance_exchanged_j, :semblance_light_j,
-         :semblance_released_j]
+         :semblance_released_j, :local_damage, :fine_damaged_mask, :fine_brick, :mass_fraction, :brick_volumes,
+         :brick_counts]
 
   # 元数据的写入方：World 与它的状态模块（`world/*.ex`，按文件名得模块名）、结构的持久化记录（`Magic.Structure.to_record/1`）。
   # 八槽的原子名只在装备契约中完整定义，冷进程可在加载物品目录前读取实体行。

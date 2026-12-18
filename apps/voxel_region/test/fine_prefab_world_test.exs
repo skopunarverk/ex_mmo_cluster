@@ -83,7 +83,7 @@ defmodule VoxelRegion.FinePrefabWorldTest do
     assert {:ok,_}=World.material_supply(c.w,1001,"replica",%{11=>20000})
     assert {:ok,n}=intent(c,1)
     assert :ok=VoxelRegion.Replica.canonical_snapshot_and_subscribe(replica,box,self(),:rep,false)
-    assert_receive {:canonical_snapshot,:rep,%{transaction_seq: ^n,regions: [{{0,0,0},<<"VXRE",_::binary>>}]}},5000
+    assert_receive {:canonical_snapshot,:rep,%{transaction_seq: ^n,regions: [{{0,0,0},<<"VXRF",_::binary>>}]}},5000
     assert {:ok,m}=remove(c,2,{n,0})
     assert_receive {:canonical_delta,%{transaction_seq: ^m,chunks: []}},5000
     assert :ok=VoxelRegion.Replica.canonical_snapshot_and_subscribe(replica,box,self(),:clear,false)
@@ -97,7 +97,7 @@ defmodule VoxelRegion.FinePrefabWorldTest do
     subscribe(c.w)
     assert {:ok,n}=intent(c,3)
     assert_receive {:canonical_delta,%{transaction_seq: ^n,chunks: [],solid_ops: [],transaction: tx}},5000
-    assert Enum.any?(tx.entries,&match?(%{payload: <<"VXRE",_::binary>>},&1))
+    assert Enum.any?(tx.entries,&match?(%{payload: <<"VXRF",_::binary>>},&1))
     assert {:ok,^n}=intent(c,3)
     id={n,0}
     assert {:ok,cells}=World.instance_cells(c.w,id)
@@ -113,7 +113,7 @@ defmodule VoxelRegion.FinePrefabWorldTest do
     assert World.seq(c.w)==n
     c=restart(c)
     assert {:ok,_}=World.instance_cells(c.w,id)
-    assert [{{0,0,0},<<"VXRE",_::binary>>}]=subscribe(c.w).regions
+    assert [{{0,0,0},<<"VXRF",_::binary>>}]=subscribe(c.w).regions
     assert {:ok,m}=remove(c,6,id)
     assert_receive {:canonical_delta,%{transaction_seq: ^m,chunks: [],solid_ops: [],transaction: tx}},5000
     assert Enum.any?(tx.entries,&match?(%{payload: <<"VXR4",_::binary>>},&1))
@@ -210,12 +210,12 @@ defmodule VoxelRegion.FinePrefabWorldTest do
     assert {:ok, n4} = World.place_prefab(c.w, @solid_id, {-4, 8, 8}, 0)
     assert_receive {:canonical_delta, %{transaction_seq: ^n4, chunks: cross_chunks, transaction: cross_tx}}, 5000
     assert Enum.sort(Enum.map(cross_chunks, & &1.coord)) == [{-1, 0, 0}, {0, 0, 0}]
-    vxre_regions =
-      for %{payload: <<"VXRE", _::binary>> = bin} <- cross_tx.entries do
+    vxrf_regions =
+      for %{payload: <<"VXRF", _::binary>> = bin} <- cross_tx.entries do
         {:ok, h} = MmoContracts.Voxel.Codec.decode_payload_header(bin)
         h.region
       end
-    assert Enum.sort(vxre_regions) == [{-1, 0, 0}, {0, 0, 0}]
+    assert Enum.sort(vxrf_regions) == [{-1, 0, 0}, {0, 0, 0}]
     c = restart(c)
     assert {:ok, cells} = World.instance_cells(c.w, {n4, 0})
     assert {-1, 1, 1} in cells and {0, 1, 1} in cells

@@ -1112,7 +1112,7 @@ defmodule MmoContracts.Voxel.Codec do
              (magic == "VXR6" and version == 6) or (magic == "VXR7" and version == 7) or
              (magic == "VXR8" and version == 8) or (magic == "VXR9" and version == 9) or
              (magic == "VXRA" and version == 10) or (magic == "VXRB" and version == 11) or
-             (magic == "VXRC" and version == 12) or (magic == "VXRD" and version == 13) or (magic == "VXRE" and version == 14) do
+             (magic == "VXRC" and version == 12) or (magic == "VXRD" and version == 13) or (magic == "VXRF" and version == 15) do
     {:ok,
      %{
        version: version,
@@ -1153,6 +1153,7 @@ defmodule MmoContracts.Voxel.Codec do
   end
 
   def restamp_payload(<<"VXRE", _::binary>>, _, _, _), do: raise(ArgumentError, "fine_unsupported")
+  def restamp_payload(<<"VXRF", _::binary>>, _, _, _), do: raise(ArgumentError, "fine_unsupported")
 
   def restamp_payload(bytes, {nx, ny, nz} = new_region, seq, cv) when is_binary(bytes) do
     alias MmoContracts.Voxel.Payload
@@ -1206,7 +1207,7 @@ defmodule MmoContracts.Voxel.Codec do
     magic =
       case version do
         9 -> "VXR9"
-        14 -> "VXRE"
+        15 -> "VXRF"
         13 -> "VXRD"
         12 -> "VXRC"
         11 -> "VXRB"

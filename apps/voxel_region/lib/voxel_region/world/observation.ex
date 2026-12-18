@@ -274,8 +274,10 @@ defmodule VoxelRegion.World.Observation do
     cache = Map.take(Map.get(state, :component_cache, %{}), Map.keys(state.refined_owners))
     wanted = only && MapSet.new(only)
     Enum.reduce(state.refined_owners, {%{}, cache}, fn {owner, cells}, {rows, cache} ->
-      selected = (wanted == nil or MapSet.member?(wanted, owner)) and
-        (box == nil or Enum.any?(cells, &VoxelRegion.PropertyObservation.contains?(&1, box)))
+      selected =
+        not local_damage_owner?(state, owner) and
+          (wanted == nil or MapSet.member?(wanted, owner)) and
+          (box == nil or Enum.any?(cells, &VoxelRegion.PropertyObservation.contains?(&1, box)))
       if selected do
         {_, inputs} = tag = component_tag(state, cells)
         geometry = case Map.get(cache, owner) do

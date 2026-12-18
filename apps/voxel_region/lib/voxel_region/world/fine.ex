@@ -43,7 +43,8 @@ defmodule VoxelRegion.World.Fine do
       region_usage: %{},
       decor_micros: %{},
       solid_by_cell: %{},
-      solid_owners: %{}
+      solid_owners: %{},
+      solid_brick_meta: %{}
     }
   end
 
@@ -62,22 +63,26 @@ defmodule VoxelRegion.World.Fine do
         core_regions = Map.keys(region_counts)
         solid = solid?(row)
 
-        {decor_points, solid_macros, decor_micros, solid_by_cell, solid_owners} =
+        {decor_points, solid_macros, solid_micros, decor_micros, solid_by_cell, solid_owners, solid_brick_meta} =
           if solid do
-            macro_slots =
-              Enum.reduce(cells, %{}, fn {micro, mat}, acc ->
+            brick_entries = live_brick_entries(row)
+
+            {macro_slots, brick_meta, micros} =
+              Enum.reduce(brick_entries, {%{}, idx.solid_brick_meta, []}, fn {micro, mat, brick_idx, mass_frac}, {ms_acc, bm_acc, m_acc} ->
                 {cell, slot} = Prefab.macro_slot(micro)
-                Map.update(acc, cell, %{slot => {mat, id}}, &Map.put(&1, slot, {mat, id}))
+                ms_acc = Map.update(ms_acc, cell, %{slot => {mat, id}}, &Map.put(&1, slot, {mat, id}))
+                bm_acc = Map.put(bm_acc, micro, {mat, id, brick_idx, mass_frac})
+                {ms_acc, bm_acc, [micro | m_acc]}
               end)
 
             macros = Map.keys(macro_slots)
             sbc = Map.merge(idx.solid_by_cell, macro_slots)
             so = Enum.reduce(macros, idx.solid_owners, &Map.put(&2, &1, id))
-            {[], macros, idx.decor_micros, sbc, so}
+            {[], macros, micros, idx.decor_micros, sbc, so, brick_meta}
           else
             points = Enum.map(cells, &elem(&1, 0))
             dm = Enum.reduce(points, idx.decor_micros, &Map.put(&2, &1, id))
-            {points, [], dm, idx.solid_by_cell, idx.solid_owners}
+            {points, [], [], dm, idx.solid_by_cell, idx.solid_owners, idx.solid_brick_meta}
           end
 
         entry = %{
@@ -88,7 +93,8 @@ defmodule VoxelRegion.World.Fine do
           quads: quads,
           solid?: solid,
           decor_points: decor_points,
-          solid_macros: solid_macros
+          solid_macros: solid_macros,
+          solid_micros: solid_micros
         }
 
         %{
@@ -101,7 +107,8 @@ defmodule VoxelRegion.World.Fine do
           region_usage: add_usage(idx.region_usage, region_counts, quads, 1),
           decor_micros: decor_micros,
           solid_by_cell: solid_by_cell,
-          solid_owners: solid_owners
+          solid_owners: solid_owners,
+          solid_brick_meta: solid_brick_meta
         }
     end
   end
@@ -139,6 +146,14 @@ defmodule VoxelRegion.World.Fine do
               else: {sbc, so}
           end)
 
+        solid_brick_meta =
+          Enum.reduce(Map.get(entry, :solid_micros, []), Map.get(idx, :solid_brick_meta, %{}), fn p, acc ->
+            case Map.get(acc, p) do
+              {_, ^id, _, _} -> Map.delete(acc, p)
+              _ -> acc
+            end
+          end)
+
         %{
           by_id: by_id,
           region_ids: region_ids,
@@ -146,7 +161,8 @@ defmodule VoxelRegion.World.Fine do
           region_usage: add_usage(idx.region_usage, entry.region_counts, entry.quads, -1),
           decor_micros: decor_micros,
           solid_by_cell: solid_by_cell,
-          solid_owners: solid_owners
+          solid_owners: solid_owners,
+          solid_brick_meta: solid_brick_meta
         }
     end
   end
@@ -243,6 +259,182 @@ defmodule VoxelRegion.World.Fine do
     Map.get(index(state).solid_by_cell, cell, %{})
   end
 
+  @doc "O(1) 查询微格坐标上的在世 Solid Fine 活砖：`{:ok, mat_id, owner_id, brick_idx, mass_fraction}` 或 `:error`。"
+  def solid_at(state, micro) do
+    case Map.fetch(Map.get(index(state), :solid_brick_meta, %{}), micro) do
+      {:ok, {mat, id, brick_idx, mass_frac}} -> {:ok, mat, id, brick_idx, mass_frac}
+      :error -> :error
+    end
+  end
+
+  @doc "按 `def_mask` 秩展开单件 Fine64 Solid 的全部存活砖 `{world_micro, rep_mat, brick_bit_idx, mass_fraction}`。"
+  def live_brick_entries(%{anchor: a, orientation: o, fine: f} = row) do
+    <<live_bits::little-512>> = Wire.live_mask(row)
+    volumes = Map.get(f, :brick_volumes)
+    def_bricks = Wire.bricks(f.mask)
+
+    pairs =
+      def_bricks
+      |> Enum.zip(f.representatives)
+      |> Enum.with_index()
+      |> Enum.reduce([], fn {{{bx, by, bz} = p, mat}, rank}, acc ->
+        bit_idx = bx + 8 * (by + 8 * bz)
+
+        if Bitwise.band(live_bits, Bitwise.bsl(1, bit_idx)) != 0 do
+          n_b = if is_list(volumes), do: Enum.at(volumes, rank, 512), else: 512
+          [{p, {mat, bit_idx, n_b / 512.0}} | acc]
+        else
+          acc
+        end
+      end)
+      |> Enum.reverse()
+
+    MmoContracts.Voxel.Refined.footprint(pairs, a, o)
+    |> Enum.map(fn {world_micro, {mat, bit_idx, mass_frac}} -> {world_micro, mat, bit_idx, mass_frac} end)
+  end
+
+  @doc "按砖位下标 `brick_bit_idx` 返回该砖的精确分材质精格计数 `%{mat_id => count}`。"
+  def brick_counts(%{fine: f}, brick_bit_idx) do
+    def_bricks = Wire.bricks(f.mask)
+
+    rank =
+      Enum.find_index(def_bricks, fn {bx, by, bz} ->
+        bx + 8 * (by + 8 * bz) == brick_bit_idx
+      end)
+
+    case {rank, Map.get(f, :brick_counts)} do
+      {r, list} when is_integer(r) and is_list(list) ->
+        Enum.at(list, r, %{})
+
+      {r, _} when is_integer(r) ->
+        %{Enum.at(f.representatives, r) => 512}
+
+      _ ->
+        %{}
+    end
+  end
+
+  @doc "返回单颗砖的精确整数材料单位（按 `u_per_micro` 与可选燃烧剩余燃料折算）。"
+  def brick_units(state, row, owner_id, micro, brick_bit_idx) do
+    u = Map.get(row, :units_per_micro, state.material_units_per_micro)
+
+    if rem(u, 512) != 0 do
+      {:error, :fine_unsupported}
+    else
+      per_fine = div(u, 512)
+      counts = brick_counts(row, brick_bit_idx)
+      total_fine = Enum.sum(Map.values(counts))
+      mass_frac = total_fine / 512.0
+      {birth, _} = owner_id
+      rep_mat = elem(Enum.max_by(counts, fn {m, c} -> {c, -m} end, fn -> {0, 0} end), 0)
+
+      dmg_target = %{
+        micro: micro,
+        granularity: 1,
+        incarnation: birth,
+        owner: owner_id,
+        material: rep_mat,
+        fine_brick: brick_bit_idx,
+        mass_fraction: mass_frac
+      }
+
+      units =
+        Map.new(counts, fn {m, n} ->
+          raw_units = n * per_fine
+          recovered = Tools.recover_units(state, %{dmg_target | material: m}, raw_units)
+          {m, recovered}
+        end)
+
+      {:ok, units}
+    end
+  end
+
+  @doc "按 `live_mask` 计算在世 Fine64 实例当前剩余可回收的精确整数材料账（含燃烧剩余燃料折算）。"
+  def live_quantities(state, key, row) do
+    if solid?(row) and Wire.damaged?(row) do
+      live_brick_entries(row)
+      |> Enum.reduce_while({:ok, %{}}, fn {micro, _mat, brick_idx, _mass}, {:ok, acc} ->
+        case brick_units(state, row, key, micro, brick_idx) do
+          {:ok, map} ->
+            merged = Enum.reduce(map, acc, fn {m, q}, a -> Map.update(a, m, q, &(&1 + q)) end)
+            {:cont, {:ok, merged}}
+
+          error ->
+            {:halt, error}
+        end
+      end)
+    else
+      # 完好件（但可能有部分燃烧但未烧尽的砖）同样过燃烧折算
+      if solid?(row) and state.thermal != nil do
+        live_brick_entries(row)
+        |> Enum.reduce_while({:ok, %{}}, fn {micro, _mat, brick_idx, _mass}, {:ok, acc} ->
+          case brick_units(state, row, key, micro, brick_idx) do
+            {:ok, map} ->
+              merged = Enum.reduce(map, acc, fn {m, q}, a -> Map.update(a, m, q, &(&1 + q)) end)
+              {:cont, {:ok, merged}}
+
+            error ->
+              {:halt, error}
+          end
+        end)
+      else
+        quantities(row.fine, row.units_per_micro)
+      end
+    end
+  end
+
+  @doc """
+  批量移除一批 Fine64 Solid 活砖（`[%{owner: id, fine_brick: bit_idx, micro: micro}, ...]`）：
+  - 更新 `fine_damaged_mask`；当 `live_mask == 0` 时墓碑删除整条实例记录；
+  - 返回 `{next_state, affected_fine_keys, affected_solid_macros}`（含 `before ∪ after` 跨页收缩区域）。
+  """
+  def apply_brick_removals(state, []), do: {state, [], []}
+
+  def apply_brick_removals(state, removals) do
+    grouped = Enum.group_by(removals, & &1.owner)
+
+    Enum.reduce(grouped, {state, [], []}, fn {id, list}, {s, keys_acc, macros_acc} ->
+      case Map.fetch(s.instances, id) do
+        {:ok, %{fine: f} = old_row} ->
+          old_regions = core_regions(old_row)
+          old_macros = macros(old_row)
+          <<def_bits::little-512>> = f.mask
+
+          <<cur_dm::little-512>> =
+            case Map.get(old_row, :fine_damaged_mask) do
+              <<dm::binary-size(64)>> -> dm
+              _ -> <<0::512>>
+            end
+
+          add_bits =
+            Enum.reduce(list, 0, fn %{fine_brick: bit_idx}, bits ->
+              Bitwise.bor(bits, Bitwise.bsl(1, bit_idx))
+            end)
+
+          next_dm = Bitwise.band(Bitwise.bor(cur_dm, add_bits), def_bits)
+          next_live = Bitwise.band(def_bits, Bitwise.bnot(next_dm))
+
+          {next_s, new_regions} =
+            if next_live == 0 do
+              {delete_indexed(s, id), []}
+            else
+              updated = Map.put(old_row, :fine_damaged_mask, <<next_dm::little-512>>)
+              {put_indexed(s, id, updated), core_regions(updated)}
+            end
+
+          next_s =
+            Enum.reduce(old_macros, Pages.touch(next_s, id), &Pages.wrote(&2, &1))
+
+          reg_keys = Enum.uniq(old_regions ++ new_regions) |> Enum.map(&{0, &1})
+          {next_s, reg_keys ++ keys_acc, old_macros ++ macros_acc}
+
+        _ ->
+          {s, keys_acc, macros_acc}
+      end
+    end)
+    |> then(fn {s, k, m} -> {s, Enum.uniq(k), Enum.uniq(m)} end)
+  end
+
   @doc "规范姿态与实际非空覆盖（Phase 2 放开跨 chunk 与跨页，仍校验全部坐标合法）。"
   def footprint(fine, anchor, o) when o in 0..23 do
     cells = Wire.cells(%{fine: fine, anchor: anchor, orientation: o})
@@ -283,6 +475,8 @@ defmodule VoxelRegion.World.Fine do
 
   @doc "正式玩家和显式作者入口共享放置准入。"
   def place(state, %{id: id, summary: %{fine: fine}}, anchor, o, source) do
+    is_solid = Wire.flags(fine) == 0
+
     row = %{
       definition_id: id,
       anchor: anchor,
@@ -290,6 +484,7 @@ defmodule VoxelRegion.World.Fine do
       parent_id: {0, 0},
       component_slot: 0,
       placed_by: if(source == :author, do: nil, else: source.cid),
+      local_damage: is_solid,
       fine: fine,
       units_per_micro: state.material_units_per_micro
     }
@@ -297,6 +492,8 @@ defmodule VoxelRegion.World.Fine do
     actor = if source == :author, do: nil, else: source
 
     with true <- enabled?(state) and Prefab.Fine.official?(id) || {:error, :fine_unsupported},
+         true <- (not is_solid or rem(row.units_per_micro, 512) == 0) || {:error, :fine_unsupported},
+         :ok <- if(is_solid, do: Prefab.Fine.validate_solid_properties(Map.keys(fine.counts), state.properties), else: :ok),
          {:ok, cells, ms} <- footprint(fine, anchor, o),
          {:ok, state} <- admit(state, [row], MapSet.new(), actor),
          {:ok, bill} <- quantities(fine, row.units_per_micro) do
@@ -310,10 +507,10 @@ defmodule VoxelRegion.World.Fine do
     end
   end
 
-  @doc "按旧身份直接删除，日志将差集记为墓碑，存活裁剪在其后。"
+  @doc "按旧身份直接删除，日志将差集记为墓碑，存活裁剪在其后；受损件按 `live_mask` 剩余量及剩余燃料精确返料。"
   def remove(state, key, row, actor) do
     with true <- row.placed_by == actor.cid || {:error, :forbidden},
-         {:ok, bill} <- quantities(row.fine, row.units_per_micro) do
+         {:ok, bill} <- live_quantities(state, key, row) do
       next = delete_indexed(state, key)
       cells = Wire.cells(row)
       solid_cells = if solid?(row), do: macros(row), else: []
@@ -323,8 +520,10 @@ defmodule VoxelRegion.World.Fine do
     end
   end
 
-  @doc "Phase 2 同类原子替换（`0x7C`）：继承原姿态，单笔按净额扣还并同步更新碰撞与后像。"
+  @doc "Phase 2/3 同类原子替换（`0x7C`）：继承原姿态，受损件显式拒 `:instance_damaged`。"
   def replace(state, old_key, old_row, %{id: id, summary: %{fine: fine}}, actor) do
+    is_solid = Wire.flags(fine) == 0
+
     new_row = %{
       definition_id: id,
       anchor: old_row.anchor,
@@ -332,15 +531,19 @@ defmodule VoxelRegion.World.Fine do
       parent_id: {0, 0},
       component_slot: 0,
       placed_by: actor.cid,
+      local_damage: is_solid,
       fine: fine,
       units_per_micro: state.material_units_per_micro
     }
 
     with true <- enabled?(state) and Prefab.Fine.official?(id) || {:error, :fine_unsupported},
+         true <- not Wire.damaged?(old_row) || {:error, :instance_damaged},
          true <- Wire.flags(old_row) == Wire.flags(new_row) || {:error, :fine_unsupported},
          true <- old_row.placed_by == actor.cid || {:error, :forbidden},
+         true <- (not is_solid or rem(new_row.units_per_micro, 512) == 0) || {:error, :fine_unsupported},
+         :ok <- if(is_solid, do: Prefab.Fine.validate_solid_properties(Map.keys(fine.counts), state.properties), else: :ok),
          {:ok, new_cells, new_macros} <- footprint(fine, new_row.anchor, new_row.orientation),
-         {:ok, old_bill} <- quantities(old_row.fine, old_row.units_per_micro),
+         {:ok, old_bill} <- live_quantities(state, old_key, old_row),
          {:ok, new_bill} <- quantities(fine, new_row.units_per_micro),
          {:ok, state} <- admit(state, [new_row], MapSet.new([old_key]), actor) do
       new_key = {state.seq + 1, 0}
@@ -360,7 +563,12 @@ defmodule VoxelRegion.World.Fine do
   end
 
   defp commit(before, next, changes, feedback_key, cells, source, deltas, solid_cells) do
-    with {:ok, next, principal, settlement} <- settle(before, next, feedback_key, cells, source, deltas) do
+    sight_state =
+      Enum.reduce(changes, before, fn {id, _row}, s ->
+        if Map.has_key?(s.instances, id), do: delete_indexed(s, id), else: s
+      end)
+
+    with {:ok, next, principal, settlement} <- settle(before, next, sight_state, feedback_key, cells, source, deltas) do
       {next, keys} = view(next, changes)
       extra = settlement |> Map.put(:fine_keys, keys) |> Map.put(:fine_solid_cells, solid_cells)
       # 已知未落盘的存储错误对外收口为 :fine_commit_failed，同时在日志保留原始底因（决策稿 §3.2）。
@@ -378,14 +586,14 @@ defmodule VoxelRegion.World.Fine do
     end
   end
 
-  defp settle(_, next, _, _, :author, _), do: {:ok, next, :operator, %{}}
+  defp settle(_, next, _, _, _, :author, _), do: {:ok, next, :operator, %{}}
 
-  defp settle(before, next, key, cells, actor, deltas) do
+  defp settle(before, next, sight_state, key, cells, actor, deltas) do
     mats = Map.keys(deltas)
     primary_mat = cells |> hd() |> elem(1)
 
     with true <- Enum.all?(mats, &(&1 in before.production_materials)) || {:error, :unknown_resource},
-         {:ok, micro} <- visible(before, actor.eye, cells),
+         {:ok, micro} <- visible(sight_state, actor.eye, cells),
          true <-
            Enum.all?(deltas, fn {m, d} ->
              Production.balance_state(before, actor.cid, m).balance + d >= 0

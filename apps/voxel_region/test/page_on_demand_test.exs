@@ -480,7 +480,7 @@ defmodule VoxelRegion.PageOnDemandTest do
     w=restart(c)
     assert {:ok,_}=World.instance_cells(w,{n,0})
     :ok=World.canonical_snapshot_and_subscribe(w,{{0,0,0},{1,1,1}},self(),:cold,false)
-    assert_receive {:canonical_snapshot,:cold,%{regions: [{{0,0,0},<<"VXRE",_::binary>>}]}},5000
+    assert_receive {:canonical_snapshot,:cold,%{regions: [{{0,0,0},<<"VXRF",_::binary>>}]}},5000
     assert {:error,:fine_unsupported}=VoxelRegion.PageArchive.restore_archive(@cv,file)
   end
 
@@ -1050,7 +1050,7 @@ defmodule VoxelRegion.PageOnDemandTest do
 
     # 只请求非 home 区 {0,0,0}：必须经 fine_refs -> locator -> home({-1,0,0}) -> covers 装齐两页后才发快照
     assert :ok = World.canonical_snapshot_and_subscribe(w, {{0, 0, 0}, {1, 1, 1}}, self(), :cold_non_home, false)
-    assert_receive {:canonical_snapshot, :cold_non_home, %{regions: [{{0, 0, 0}, <<"VXRE", _::binary>> = bytes}]}}, 5_000
+    assert_receive {:canonical_snapshot, :cold_non_home, %{regions: [{{0, 0, 0}, <<"VXRF", _::binary>> = bytes}]}}, 5_000
     assert resident?(w, {0, {-1, 0, 0}})
     assert resident?(w, {0, {0, 0, 0}})
     assert {:ok, cells} = World.instance_cells(w, {n, 0})

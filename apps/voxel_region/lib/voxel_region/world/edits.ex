@@ -123,6 +123,7 @@ defmodule VoxelRegion.World.Edits do
     {liquid_wake, settlement} = Map.pop(settlement, :liquid_wake, true)
     {placed, settlement} = Map.pop(settlement, :placed, %{})
     {removed_micros, settlement} = Map.pop(settlement, :removed_micros, [])
+    {fine_removed_bricks, settlement} = Map.pop(settlement, :fine_removed_bricks, [])
 
     liquid_dirty = Enum.map(Map.keys(liquid_changes), &{0,&1})
     state = put_liquid(state, liquid_changes)
@@ -179,25 +180,41 @@ defmodule VoxelRegion.World.Edits do
         end
       end)
 
+    {state, fine_keys, fine_solid_cells} =
+      if fine_removed_bricks == [] do
+        {state, [], []}
+      else
+        VoxelRegion.World.Fine.apply_brick_removals(state, fine_removed_bricks)
+      end
+
     removed_cells = Enum.uniq(removed_cells ++ micro_removed_cells)
 
-    # 地面花草失去支撑即消失：下方格变成不挡移动的材质（挖空、液体、花草）时，同一事务里清掉上面的花草。
+    # 地面花草失去支撑即消失：下方格变成不挡移动的材质（挖空、液体、花草）或微格/Fine64 砖完全清空时，同一事务里清掉上面的花草。
     # 本笔已写格的查找集合：逐格查上方是否也在本笔里（列表 keymember 会使大批量编辑 O(E²)）。
-    edited = MapSet.new(edits, &elem(&1, 0))
-    with {:ok,unsupported,state} <-
-      Enum.reduce_while(edits, {:ok,[],state}, fn {{x, y, z}, m}, {:ok,found,s} ->
-        above = {x, y + 1, z}
+    emptied_sub_macros =
+      Enum.filter(micro_removed_cells, &(not is_map_key(state.refined, &1))) ++
+        Enum.filter(fine_solid_cells, &(not VoxelRegion.World.Fine.solid_reserved?(state, &1)))
 
-        if MmoContracts.VoxelMaterialCatalog.blocks_movement?(m) or MapSet.member?(edited, above) or is_map_key(s.refined, above) do
-          {:cont,{:ok,found,s}}
-        else
-          case cell_value(s,0,above) do
-            {:ok,{top,_},s} ->
-              {:cont,{:ok,if(MmoContracts.VoxelMaterialCatalog.flora?(top),do: [{above,0}|found],else: found),s}}
-            {:error,:missing,_} -> {:halt,{:error,:missing_region}}
-          end
-        end
-      end) do
+    flora_checks = edits ++ Enum.map(Enum.uniq(emptied_sub_macros), &{&1, 0})
+    edited = MapSet.new(edits, &elem(&1, 0))
+
+    with {:ok, unsupported, state} <-
+           Enum.reduce_while(flora_checks, {:ok, [], state}, fn {{x, y, z}, m}, {:ok, found, s} ->
+             above = {x, y + 1, z}
+
+             if MmoContracts.VoxelMaterialCatalog.blocks_movement?(m) or MapSet.member?(edited, above) or
+                  is_map_key(s.refined, above) or VoxelRegion.World.Fine.solid_reserved?(s, above) do
+               {:cont, {:ok, found, s}}
+             else
+               case cell_value(s, 0, above) do
+                 {:ok, {top, _}, s} ->
+                   {:cont, {:ok, if(MmoContracts.VoxelMaterialCatalog.flora?(top), do: [{above, 0} | found], else: found), s}}
+
+                 {:error, :missing, _} ->
+                   {:halt, {:error, :missing_region}}
+               end
+             end
+           end) do
 
     edits = edits ++ unsupported
     legacy = legacy and unsupported == []
@@ -262,7 +279,7 @@ defmodule VoxelRegion.World.Edits do
       {:error, reason} ->
         {:error, reason}
 
-      {[], state} when map_size(liquid_changes) == 0 ->
+      {[], state} when map_size(liquid_changes) == 0 and fine_solid_cells == [] ->
         cond do
           removed_slots != [] -> AttachmentOps.commit_attachment(before, state, principal, removed_slots, settlement)
           Map.has_key?(settlement, :liquid_falls) ->
@@ -277,7 +294,8 @@ defmodule VoxelRegion.World.Edits do
           true -> {:ok, state}
         end
 
-      {geometry_changed, state} ->
+      {terrain_changed, state} ->
+        geometry_changed = Enum.uniq(terrain_changed ++ Enum.map(fine_solid_cells, &{0, &1}))
         state = Payloads.drop_instances(state, Payloads.dead_instances(state))
         # 换了材料却没有随笔数量的格（挖掉、热毁、作者覆盖）不再是那份有限量：删除其数量记录（R8-07）。
         stale = for {0, cell} <- geometry_changed, not Map.has_key?(liquid_changes, cell),
@@ -288,14 +306,15 @@ defmodule VoxelRegion.World.Edits do
         state = if liquid_wake, do: Liquids.wake_liquid(state, Enum.map(changed, &elem(&1,1))), else: state
         # Quantity-only changes require a new seq and full owner/ring afterimages,
         # but never a fresh solid identity, HP invalidation or collision edit.
+        # 注意：Fine64 Solid 活砖存于 state.instances 而非 state.overlay，仅 terrain_changed 参与 reduce_batch 写 overlay。
         case reduce_batch(
                state,
                AttachmentOps.attachment_dirty(
                  state,
-                 Enum.map(geometry_changed, &elem(&1, 1)) ++ Attachments.macros(removed_slots)
+                 Enum.map(terrain_changed, &elem(&1, 1)) ++ Attachments.macros(removed_slots)
                ),
                1,
-               geometry_changed,
+               terrain_changed,
                0
              ) do
           {:error, reason} ->
@@ -310,7 +329,7 @@ defmodule VoxelRegion.World.Edits do
             canopy_keys = VoxelRegion.World.Canopy.affected_keys(before,state,Enum.map(geometry_changed,&elem(&1,1)))
             afterimage_keys =
               Enum.uniq(
-                canopy_keys ++ attachment_keys ++
+                fine_keys ++ canopy_keys ++ attachment_keys ++
                   Payloads.region_keys(Enum.map(removed_cells, &{0, &1})) ++ Payloads.region_keys(liquid_dirty)
               )
 
@@ -419,7 +438,7 @@ defmodule VoxelRegion.World.Edits do
                 state,
                 txn,
                 collision_chunks,
-                Payloads.region_keys(changed) ++ attachment_keys,
+                Enum.uniq(Payloads.region_keys(changed) ++ attachment_keys ++ fine_keys),
                 before
               )
 
@@ -460,7 +479,7 @@ defmodule VoxelRegion.World.Edits do
 
   defp modified_edits(state, changed) do
     for {0, coord} <- Enum.uniq(changed) do
-      {material, _} = Map.fetch!(state.overlay, {0, coord})
+      {material, _} = Map.get(state.overlay, {0, coord}, {0, nil})
       {coord, material}
     end
   end

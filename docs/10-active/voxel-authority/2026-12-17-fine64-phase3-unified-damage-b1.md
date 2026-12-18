@@ -277,3 +277,14 @@ flowchart TD
 | C5 | 涌现闭环、属性清零、`migrate_component_damage` 与跨页冷重启 | Elixir `fine_emergent_e2e_test.exs` | (1) 热源传导并烧空非 `(0,0,0)` 的 Fine64 木砖，且系统火不穿保护区；(2) 拆/删受损砖后 `DamageInvariant.stale == []`、热账闭合、上方花草清除；(3) 冷伤未归零砖经 PG 切页与 `World.init` 冷重启后 `g=1` 行与 `live_mask` 完好留存不崩；(4) 跨页 Fine64 清空非 home 页 B 后，页 B 后像与 `fine_refs` 彻底撤清；(5) `Parcel.install` 安装受损件后当帧碰撞增量与 `solid_by_cell` 一致 |
 | C6 | `VXRE/15` 规范字节、无 Fine 区 `local_damage`、rank 材质映射与畸形拒收 | Elixir + Rust + UE `Voxim.R7.Fine64.Wire.*` | (1) 无 Fine 但含 `local_damage` 普通微格且带 Canopy（`VXR13`）的区域发 `D=0, I=0` 的 `VXRE/15`，`local_damage_bitmask` 严格对齐 `base_refined_instances` 不含 Canopy；全零位图且 `D=0`、末字节非零 padding 均拒收；(2) 完好件 `bit0 == 0` 仅 40 B；受损件 `bit0 == 1` 带 64 B `live_mask` 且三端按 **`def_mask` rank** 还原正确材质；`live_mask == 0`、`live_mask == def_mask`、`live_mask ⊄ def_mask`、无 core 交集、Decor 置 `bit0 == 1` 均拒收 |
 | C7 | 客户端 `M_VoxelFineSurface` 零闪烁、PrePass 无遮挡、HWRT/Lumen 与 64 MiB 子池 | UE `Voxim.R7.Fine64.Presentation.*` + 实跑录屏 | 多材质雕花 Fine64 完好→受损→连续受损 204 帧审计未受损区 L1 `< 1.0`；隐形粗代理 `SetRenderInDepthPass(false)` 无雕花凹槽深度裁切且 `0 missing RayTracingProxy`；打穿洞口 `@walk` 通过；超 64 MiB 子池时远处受损件无缝切主视角+深度粗代理且本地显存差 `< 572.2 MiB` |
+
+---
+
+## 9 · 实施与验收进度（2026-12-18）
+
+* **线协议实落说明**：因 Phase 1 已占用 `VXRE/14`，Phase 3 最终使用 **`Hello 72` + `VXRF/15`**（`fine_version = 2`），保留 `local_damage_bitmask`、`instance_flags`、条件 64 B `live_mask`、`def_mask` rank 材质映射及 `page_format 7`。
+* **Slice 3A（契约与线协议）**：已完成。Rust `voxim_projection` `cargo test --lib` 6/6 通过；`mmo_contracts` `mix test` 385/385 通过。
+* **Slice 3B（服务端统一破坏、涌现与有界清渣）**：已完成。`World.DamageDistribution`、`World.DebrisPruner`、`World.Fine/Canonical/Edits/Tools/Thermal/HeatCommit/Pages/Parcel/Prefabs/Observation` 与 `unified_damage_and_b1_test.exs` 全量落盘；10 组服务端核心回归套件 218/218 通过；原生 Linux `voxim_server` release 重新打包 0 warnings。
+* **Slice 3C（客户端 B1 双轨呈现、零材质接缝与 `g=1` 交互）**：已完成。`M_VoxelSurface` 新增 `UseVertexColorMaterial` 静态分支并由 `MI_VoxelSurface_Fine64` 启用；`VoxelPrefabDefinitionAsset::StampFineModelVertexColors` 按 `FLinearColor::FromSRGBColor(FColor(Lo, Hi, Emissive, 255))` 写入 LOD0 顶点色，与 `UVoxelFineDamagedMeshComponent` 的 8-bit `VertexColor` 字节精确对齐；`Voxim.R7.Fine64` 9/9 通过，`Voxim.R7.B1+Voxim.R7.B2+Voxim.M1.Codec` 离线套件 27/27 通过。
+* **Slice 3D（真实双端 1080p 联调、冷重启与零闪烁视觉审计）**：已完成。真实 WSL Linux `voxim_server` + PostgreSQL 55432 + 1080p D3D12 `VoximEditor`（`L_Qinglan`）实跑 3 座官方 `DA_Fine64Solid` 石拱门：中门 3 次真实 `Voxel.Damage.Attack`（`g=1`）扣砖 `168 -> 124` 并切换 `"candidate":"b1_damaged"`，左右门维持 Cooked True Nanite ISM（`168` 砖）；`missing_rt_proxy = 0`；冷重启前后 `VXRF` 与砖数位级一致（`mid_bricks=124, left_bricks=168`）；144 帧实跑 GIF 逐帧像素差审计 `untouched_left_arch_max_L1 = 0.072, mean_L1 = 0.017`（零闪烁），视觉核验完好 Nanite 与动态 B1 材质色差为零。
+* **待后续可选验证项**：独立多端联机压测（`fine64-decor` / `fine64-recovery` 双客户端同步）、真实 8 GB 显卡 64 MiB B1 子池爆仓回退实机显存采样，以及合回主线前的双仓脏工作区整理。

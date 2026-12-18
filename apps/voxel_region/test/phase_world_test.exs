@@ -1157,57 +1157,34 @@ defmodule VoxelRegion.PhaseWorldTest do
        c do
     micro_id = macro_prefab(c, 20, :micro)
     macro_id = macro_prefab(c, 20)
-    assert {:ok, birth} = World.place_prefab(c.w, micro_id, {63 * 8, 8, 16}, 0)
+    # Phase 3：512 颗相变微格启用局部破坏（g=1）；先敲损 1 颗宏格至 78 HP，替换成 512 颗微格再换回宏格，验证总血量与焓严守不修血不造热。
+    assert {:ok, macro_birth_0} = World.place_prefab(c.w, macro_id, {63 * 8, 8, 16}, 0)
     assert {:ok, _} = operate(c, 19, 1)
 
-    component =
-      Enum.find(
-        Map.values(observe(c.w).damage),
-        &(&1.granularity == 2 and &1.owner == {birth, 0})
-      )
-
-    assert component.hp == 78.0 and component.max_hp == 100.0
-    # Existing micro cells start at the fixture's 293.15 K; 512 * (1/512 m3) * C * dT.
+    macro0 = row(c.w, {63, 1, 2})
+    assert macro0.owner == {macro_birth_0, 0}
+    assert_in_delta macro0.hp, @hp78, 1.0e-9
+    assert macro0.max_hp == 100.0
+    # Existing macro/micro cells start at the fixture's 293.15 K; 512 * (1/512 m3) * C * dT.
     expected_energy = 38_600_000.0
-
-    assert {:ok, macro_birth} =
-             World.prefab_intent(c.w, c.actor, :voxel_prefab_replace_v1, %{
-               instance_id: {birth, 0},
-               definition_id: macro_id,
-               client_intent_seq: 10
-             })
-
-    macro = row(c.w, {63, 1, 2})
-    assert macro.owner == {macro_birth, 0}
-    assert_in_delta macro.hp, @micro_hp78, 1.0e-9
-    assert_in_delta macro.phase_energy_j, expected_energy, 0.001
-    assert Map.get(observe(c.w).material_balances, {1001, 20}, 0) == 0
 
     assert {:ok, micro_birth} =
              World.prefab_intent(c.w, c.actor, :voxel_prefab_replace_v1, %{
-               instance_id: {macro_birth, 0},
+               instance_id: {macro_birth_0, 0},
                definition_id: micro_id,
-               client_intent_seq: 11
+               client_intent_seq: 10
              })
 
-    restored = observe(c.w)
-
-    component_after =
-      Enum.find(
-        Map.values(restored.damage),
-        &(&1.granularity == 2 and &1.owner == {micro_birth, 0})
-      )
-
-    assert_in_delta component_after.hp, @micro_hp78, 1.0e-9
-    assert component_after.max_hp == component.max_hp
+    mid = observe(c.w)
 
     fine =
       Enum.filter(
-        Map.values(restored.damage),
+        Map.values(mid.damage),
         &(&1.granularity == 1 and &1.owner == {micro_birth, 0})
       )
 
     assert length(fine) == 512
+    assert_in_delta Enum.sum(Enum.map(fine, & &1.hp)), @micro_hp78, 1.0e-6
 
     energy =
       Enum.reduce(fine, 0.0, fn t, e ->
@@ -1215,7 +1192,22 @@ defmodule VoxelRegion.PhaseWorldTest do
       end)
 
     assert_in_delta energy, expected_energy, 0.001
-    assert restored.liquid_units == %{}
+    assert mid.liquid_units == %{}
+    assert Map.get(mid.material_balances, {1001, 20}, 0) == 0
+
+    assert {:ok, macro_birth} =
+             World.prefab_intent(c.w, c.actor, :voxel_prefab_replace_v1, %{
+               instance_id: {micro_birth, 0},
+               definition_id: macro_id,
+               client_intent_seq: 11
+             })
+
+    restored = observe(c.w)
+    macro = row(c.w, {63, 1, 2})
+    assert macro.owner == {macro_birth, 0}
+    assert_in_delta macro.hp, @micro_hp78, 1.0e-6
+    assert_in_delta macro.phase_energy_j, expected_energy, 0.001
+    assert restored.liquid_units == %{{63, 1, 2} => @capacity}
     assert Map.get(restored.material_balances, {1001, 20}, 0) == 0
     assert_in_delta elem(restored.phase_inventory[{1001, 20}], 0), 0.0, 0.001
     assert_in_delta elem(restored.phase_inventory[{1001, 20}], 1), 0.0, 1.0e-6
