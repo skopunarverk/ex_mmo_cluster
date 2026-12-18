@@ -17,12 +17,12 @@ defmodule MmoContracts.LiquidWireTest do
      }, index}
   end
 
-  test "Hello 70 and explicit scoop/pour retain the production envelope" do
-    assert Session.Codec.protocol_version() == 70
-    hello = %Session.Hello{protocol_version: 70, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+  test "Hello 71 and explicit scoop/pour retain the production envelope" do
+    assert Session.Codec.protocol_version() == 71
+    hello = %Session.Hello{protocol_version: 71, kernel_id: <<1::256>>, profile_id: <<2::256>>}
     {:ok, packet} = Session.Codec.encode(hello)
     assert {:ok, ^hello} = Session.Codec.decode(packet)
-    <<prefix::binary-size(9), 70::16, tail::binary>> = packet
+    <<prefix::binary-size(9), 71::16, tail::binary>> = packet
 
     for version <- [10, 15, 16, 17, 18, 19, 20, 21, 22] do
       assert {:error, :invalid_m1_message} =

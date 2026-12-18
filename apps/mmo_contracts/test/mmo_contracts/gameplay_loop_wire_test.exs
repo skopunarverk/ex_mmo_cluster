@@ -1,6 +1,6 @@
 defmodule MmoContracts.GameplayLoopWireTest do
   @moduledoc """
-  只测试（Hello 70 线契约单测）：
+  只测试（Hello 71 线契约单测）：
   验证控制流新增 8 帧（kind 43..50：物品查询/库存/制作/回执、探矿/回执、蓝图授权与法术抄本交易/回执）
   的逐字节往返、截断拒绝、非法枚举/长度拒绝，以及旧版 Hello 69 在解码边界显式拒绝。
   """
@@ -295,18 +295,18 @@ defmodule MmoContracts.GameplayLoopWireTest do
     end
   end
 
-  test "Hello 70 协商通过并拒绝旧版 Hello 69" do
-    assert Codec.protocol_version() == 70
+  test "Hello 71 协商通过并拒绝旧版 Hello 69" do
+    assert Codec.protocol_version() == 71
 
     hello = %Session.Hello{
-      protocol_version: 70,
+      protocol_version: 71,
       kernel_id: <<1::256>>,
       profile_id: <<2::256>>
     }
 
     assert {:ok, packet} = Codec.encode(hello)
     bytes = IO.iodata_to_binary(packet)
-    <<prefix::binary-size(9), 70::16, tail::binary>> = bytes
+    <<prefix::binary-size(9), 71::16, tail::binary>> = bytes
     assert {:ok, ^hello} = Codec.decode(bytes)
     assert {:error, :invalid_m1_message} = Codec.decode(prefix <> <<69::16>> <> tail)
   end

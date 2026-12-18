@@ -639,21 +639,14 @@ defmodule VoxelRegion.World.Items do
 
   defp check_station(state, actor, %{core_materials: cores, min_kelvin: min_k}, {x, y, z} = coord)
        when is_integer(x) and is_integer(y) and is_integer(z) do
+    micro = VoxelRegion.Spatial.micro_resolution()
+
     with :ok <- Production.build_reach(actor.eye, coord, 3.0),
-         {:ok, {mat, _}, state} <- Canonical.cell_value(state, 0, coord),
+         # 复用权威实占目标构造（含真实宏格 owner 与 incarnation），同时排除细分微格充当整格锻台。
+         {:ok, %{granularity: 0, material: mat} = target, state} <-
+           Canonical.fetch_target_at({x * micro, y * micro, z * micro}, state),
          true <- mat in cores,
          %{config: env} <- state.thermal do
-      epoch = VoxelRegion.EpochChunk.get(state.epochs, coord)
-      micro = VoxelRegion.Spatial.micro_resolution()
-
-      target = %{
-        granularity: 0,
-        micro: {x * micro, y * micro, z * micro},
-        owner: {0, 0},
-        incarnation: epoch,
-        material: mat
-      }
-
       temp_k = Circuit.temperature(state.damage, env, target)
 
       if temp_k >= min_k do
@@ -665,6 +658,7 @@ defmodule VoxelRegion.World.Items do
     else
       nil -> {:error, :thermal_unavailable}
       false -> {:error, :invalid_station}
+      {:ok, _, _} -> {:error, :invalid_station}
       {:error, reason, _} -> {:error, reason}
       {:error, reason} -> {:error, reason}
     end

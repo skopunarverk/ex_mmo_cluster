@@ -794,7 +794,7 @@ defmodule GateServer.Session.QuicConnection do
         |> refresh_directory()
 
       {:ok, {kind, request} = message}
-      when kind in [:voxel_production_intent, :voxel_attachment_intent] and state.voxim_overlay ->
+      when kind in [:voxel_production_intent, :voxel_attachment_intent, :voxel_blueprint_action_intent] and state.voxim_overlay ->
         # World 按当前权威角色位置校验建造距离、材料与占用；固定 probe 盒不限制正式建造。
         if edit_scene?(state, request.logical_scene_id),
           do: enqueue_edit(state, message),

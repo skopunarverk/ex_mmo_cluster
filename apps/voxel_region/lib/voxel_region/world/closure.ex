@@ -44,6 +44,7 @@ defmodule VoxelRegion.World.Closure do
       {:clear_airway, 5},
       {:liquid_fill, 7},
       {:apply_liquid_cells, 3},
+      {:blueprint_action_intent, 3},
       {:production_intent, 3},
       {:attachment_intent, 3},
       {:tool_intent, 3},
@@ -202,7 +203,7 @@ defmodule VoxelRegion.World.Closure do
     do: {Pages.with_ancestors(Enum.map(regions, &{0, &1})), []}
 
   defp seeds(state, {:prepare_intent, message}), do: intent(state, message)
-  defp seeds(_state, {:prepared_intent, keys, _message, _decoded}), do: {keys, []}
+  defp seeds(_state, {:prepared_intent, needs, _message, _decoded}), do: needs
 
   defp seeds(_state, {:serve_item, _token, _version, %{level: level, region: region}}),
     do: {[{level, region}], []}
@@ -252,6 +253,7 @@ defmodule VoxelRegion.World.Closure do
   end
 
   defp seeds(state, {:tool_intent, _actor, _request} = message), do: intent(state, message)
+  defp seeds(state, {:blueprint_action_intent, _, _} = message), do: intent(state, message)
   defp seeds(state, {:production_intent, _actor, _request} = message), do: intent(state, message)
 
   defp seeds(state, {:attachment_intent, actor, request}) do
@@ -449,10 +451,19 @@ defmodule VoxelRegion.World.Closure do
 
   defp exact({keys, ids}), do: {[], keys, ids}
 
+  @doc "准备与裁决期间始终持有作业实例的整树，坐标页不能代替实例身份。"
+  def intent_ids({:blueprint_action_intent, _, request}), do: [request.instance_id]
+  def intent_ids(_), do: []
+
   defp intent(state, message) do
-    case Tools.intent_keys(state, message) do
-      {:ok, keys} -> {keys, []}
-      _ -> :none
+    ids = intent_ids(message)
+    if Enum.all?(ids, &Pages.tree_complete?(state, &1)) do
+      case Tools.intent_keys(state, message) do
+        {:ok, keys} -> {keys, ids}
+        _ -> :none
+      end
+    else
+      {[], ids}
     end
   end
 

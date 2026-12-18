@@ -361,9 +361,9 @@ defmodule VoxelRegion.World.Edits do
               end
 
             # 随笔搬运值覆盖的有限宏格：其热与燃料已随数量搬走或结算，清空时不再记为移除。
-            # 只取这些格上提交前目标的行（damage 无过期行，Canonical.damage_rows_in/3）。
+            # 新材料携带相态值时，被覆盖的旧花草仍需结算显热。
             carried = for(%{granularity: 0} = t <- damage_rows_in(before, state, MapSet.new(Map.keys(phase_values))),
-              into: MapSet.new(), do: Damage.key(t))
+              finite_target?(before, t), into: MapSet.new(), do: Damage.key(t))
 
             {state, metadata} =
               Tools.damage_geometry(before, state, Enum.map(geometry_changed, &elem(&1, 1)), Enum.map(geometry_changed, &elem(&1, 1)), carried)

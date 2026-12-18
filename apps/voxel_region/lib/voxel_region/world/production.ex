@@ -214,39 +214,51 @@ defmodule VoxelRegion.World.Production do
   end
 
   def build_target(before, actor, request) do
+    with_build_session(before, actor, request, fn ->
+      cond do
+        request.action == 4 ->
+          craft(before, actor, request)
+
+        request.action == 5 ->
+          consume(before, actor, request)
+
+        VoxelRegion.Access.authorize_cells(
+          VoxelRegion.Access.character_principal(actor),
+          before.protection,
+          [request.coord],
+          :character_intent
+        ) != :ok ->
+          {:error, :protected_region}
+
+        request.action in [2, 3] ->
+          Liquids.transfer_liquid(before, actor, request)
+
+        true ->
+          build_material(before, actor, request)
+      end
+    end)
+  end
+
+  @doc "只读检查已鉴权连接的最近回执，未结算的请求留给提交边界裁决。"
+  def build_replay(state, actor, request) do
     # Scene 移交会换 Player 与 epoch，同一已鉴权连接的请求序号仍继续递增。
-    previous = Map.get(before.build_sessions, actor.gate)
+    case Map.get(state.build_sessions, actor.gate) do
+      %{request: ^request, result: reply} ->
+        {:reply, reply, state}
 
-    cond do
-      previous != nil and previous.request == request ->
-        {:reply, previous.result, before}
+      %{request: prev} when request.client_intent_seq <= prev.client_intent_seq ->
+        {:reply, {:error, :replayed_build}, state}
 
-      previous != nil and request.client_intent_seq <= previous.request.client_intent_seq ->
-        {:reply, {:error, :replayed_build}, before}
+      _ ->
+        nil
+    end
+  end
 
-      true ->
-        result =
-          cond do
-            request.action == 4 ->
-              craft(before, actor, request)
-
-            request.action == 5 ->
-              consume(before, actor, request)
-
-            VoxelRegion.Access.authorize_cells(
-              {:character, actor.cid},
-              before.protection,
-              [request.coord],
-              :character_intent
-            ) != :ok ->
-              {:error, :protected_region}
-
-            request.action in [2, 3] ->
-              Liquids.transfer_liquid(before, actor, request)
-
-            true ->
-              build_material(before, actor, request)
-          end
+  @doc "生产与蓝图作业共用连接序号；缺页不写最终回执。"
+  def with_build_session(before, actor, request, commit) do
+    case build_replay(before, actor, request) do
+      nil ->
+        result = commit.()
 
         if match?({:error, {:pages_missing, _}}, result) do
           {:reply, result, before}
@@ -257,7 +269,7 @@ defmodule VoxelRegion.World.Production do
               {:error, _} = error -> {error, before}
             end
 
-          unless previous != nil, do: Process.monitor(actor.gate)
+          unless Map.has_key?(before.build_sessions, actor.gate), do: Process.monitor(actor.gate)
 
           state = %{
             state
@@ -267,6 +279,9 @@ defmodule VoxelRegion.World.Production do
 
           {:reply, reply, state}
         end
+
+      replay ->
+        replay
     end
   end
 
@@ -578,7 +593,7 @@ defmodule VoxelRegion.World.Production do
           {target, state} ->
             committed =
               if form == :pour,
-                do: Liquids.move_flowing(state, cid, target, material, 3, eighth),
+                do: Liquids.move_flowing(state, {:character, cid}, target, material, 3, eighth),
                 else: death_place(state, cid, target, material)
 
             case committed do
@@ -654,30 +669,32 @@ defmodule VoxelRegion.World.Production do
          range when is_number(range) <-
            VoxelRegion.World.Tools.tool_range(before, request.tool_id),
          :ok <- build_reach(actor.eye, request.coord, range),
-         :ok <-
-           if(
-             balance_state(before, actor.cid, request.material).balance >=
-               build_cost(before, request.material),
-             do: :ok,
-             else: {:error, :insufficient_material}
-           ),
-         :ok <-
-           if(
-             phase_material?(before, request.material) and
-               elem(
-                 Phases.inventory_phase(
-                   before,
-                   actor.cid,
-                   request.material,
-                   balance_state(before, actor.cid, request.material).balance
-                 ),
-                 1
-               ) <= 0, do: {:error, :broken_material}, else: :ok),
          false <- Map.has_key?(before.refined, request.coord),
-         {:ok, {old, _}, state} <- cell_value(before, 0, request.coord),
+         {:ok, {old, _}, state} <- cell_value(before, 0, request.coord) do
+      place_macro(state, actor, request, old)
+    else
+      true -> {:error, :occupied}
+      {:error, reason, _} -> {:error, reason}
+      {:error, _} = error -> error
+    end
+  end
+
+  @doc "提交已选中的整格，放置费用、身体、支撑、相态与电路准入共用。"
+  def place_macro(before, actor, request, old) do
+    principal = VoxelRegion.Access.character_principal(actor)
+
+    cost = build_cost(before, request.material)
+    balance = balance_state(before, actor.cid, request.material).balance
+
+    with true <- balance >= cost || {:error, :insufficient_material},
+         carried =
+           if(phase_material?(before, request.material),
+             do: Phases.inventory_phase(before, actor.cid, request.material, balance)
+           ),
+         true <- (is_nil(carried) or elem(carried, 1) > 0) || {:error, :broken_material},
          :ok <-
            VoxelRegion.World.BodyAdmission.check_macro(actor, request.coord, request.material),
-         {:ok, state} <- plant_support(state, request),
+         {:ok, state} <- plant_support(before, request),
          {:ok, state, displaced, displacement} <- displace_for_build(state, request.coord, old),
          :ok <-
            VoxelRegion.World.CircuitAdmission.macro(
@@ -688,13 +705,7 @@ defmodule VoxelRegion.World.Production do
              actor.cid,
              state.circuit_component_limit
            ) do
-      {state, settlement} =
-        settle_material(
-          state,
-          actor.cid,
-          request.material,
-          -build_cost(state, request.material)
-        )
+      {state, settlement} = settle_material(state, actor.cid, request.material, -cost)
 
       # 溯源：这一格是 actor 花自己的材料放下的。
       settlement =
@@ -707,39 +718,61 @@ defmodule VoxelRegion.World.Production do
           })
         )
 
-      if phase_material?(state, request.material) do
-        cost = liquid_capacity(state)
-        balance = balance_state(before, actor.cid, request.material).balance
-        carried = Phases.inventory_phase(before, actor.cid, request.material, balance)
-        {portion, remaining} = Phase.transfer({0, 0}, carried, balance, cost, :pour)
-        inventory = %{{actor.cid, request.material} => remaining}
-        state = %{state | phase_inventory: Map.merge(state.phase_inventory, inventory)}
-        # Inventory Ice stays solid; any later thermal phase completion is ordinary simulation.
-        Edits.apply_batch(
-          state,
-          {:character, actor.cid},
-          displaced ++ [{request.coord, request.material}],
-          false,
-          Map.merge(settlement, %{
-            liquid_changes: Map.put(displacement.liquid_changes, request.coord, cost),
-            phase_values: Map.put(displacement.phase_values, request.coord, portion),
-            phase_inventory: inventory
-          })
-        )
-      else
-        Edits.apply_batch(
-          state,
-          {:character, actor.cid},
-          displaced ++ [{request.coord, request.material}],
-          false,
-          Map.merge(settlement, displacement)
-        )
-      end
-    else
-      true -> {:error, :occupied}
-      {:ok, _, _} -> {:error, :occupied}
-      {:error, reason} -> {:error, reason}
+      {state, displacement} =
+        if carried do
+          {portion, remaining} = Phase.transfer({0, 0}, carried, balance, cost, :pour)
+          inventory = %{{actor.cid, request.material} => remaining}
+
+          {%{state | phase_inventory: Map.merge(state.phase_inventory, inventory)},
+           %{
+             liquid_changes: Map.put(displacement.liquid_changes, request.coord, cost),
+             phase_values: Map.put(displacement.phase_values, request.coord, portion),
+             phase_inventory: inventory
+           }}
+        else
+          {state, displacement}
+        end
+
+      Edits.apply_batch(
+        state,
+        principal,
+        displaced ++ [{request.coord, request.material}],
+        false,
+        Map.merge(settlement, displacement)
+      )
     end
+  end
+
+  @doc "只按投料来源回收一次；清格不传放置或掉落主体。"
+  def take_macro(state, principal, cell, target) do
+    cid = elem(principal, 1)
+    mat = target.material
+    cost = build_cost(state, mat)
+
+    {state, extra, units} =
+      if phase_material?(state, mat) do
+        q = Map.get(state.liquid_units, cell, cost)
+        balance = balance_state(state, cid, mat).balance
+
+        {state, values, inventory, units} =
+          Phases.transfer_phase_inventory(state, cid, cell, mat, 2, q, balance)
+
+        {state, %{liquid_changes: %{cell => 0}, phase_values: values, phase_inventory: inventory},
+         units}
+      else
+        row = property_state(state, target)
+
+        {state, %{},
+         VoxelRegion.Combustion.recover_units(
+           row,
+           state.properties.materials[mat],
+           combustion_volume(state, target),
+           cost
+         )}
+      end
+
+    {state, paid} = settle_material(state, cid, mat, units)
+    Edits.apply_batch(state, principal, [{cell, 0}], false, Map.merge(paid, extra))
   end
 
   # 地面花草只能种在草、苔或土上；其余材料不看下方。

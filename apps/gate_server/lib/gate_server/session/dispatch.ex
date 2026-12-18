@@ -21,6 +21,7 @@ defmodule GateServer.Session.Dispatch do
   @intents [
     :voxel_tool_intent,
     :voxel_production_intent,
+    :voxel_blueprint_action_intent,
     :voxel_attachment_intent,
     :voxel_mechanism_intent,
     :voxel_prefab_place_v1,
@@ -1267,7 +1268,7 @@ defmodule GateServer.Session.Dispatch do
   end
 
   def handle({kind, request}, state)
-      when kind in [:voxel_production_intent, :voxel_attachment_intent] do
+      when kind in [:voxel_production_intent, :voxel_attachment_intent, :voxel_blueprint_action_intent] do
     send_encoded(state, ResultFrame.error(request, :invalid_state))
     {:ok, state}
   end

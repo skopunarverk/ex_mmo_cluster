@@ -12,6 +12,7 @@ defmodule VoxelRegion.Prefab.Catalog do
       :summary,
       :has_macro_cells,
       :presentation_bindings,
+      :action_bindings,
       :child_ids,
       :material_counts
     ]
@@ -90,6 +91,10 @@ defmodule VoxelRegion.Prefab.Catalog do
       summary: geometry.summary,
       has_macro_cells: geometry.has_macro_cells,
       presentation_bindings: geometry.presentation_bindings,
+      action_bindings:
+        geometry
+        |> Map.get(:action_bindings, [])
+        |> Enum.map(fn b -> %{b | label: :binary.copy(b.label)} end),
       child_ids: geometry.child_ids,
       material_counts: geometry.material_counts
     }

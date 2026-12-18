@@ -185,7 +185,8 @@ defmodule MmoContracts.Voxel.Codec do
                   0x7F,
                   0x81,
                   0x82,
-                  0x88
+                  0x88,
+                  0x89
                 ]
 
   @doc "当前下行消息的归属，用于 Gate 纯路由选择。"
@@ -251,6 +252,9 @@ defmodule MmoContracts.Voxel.Codec do
   def prefab_replace?(%{definition_id: id} = request),
     do: prefab_remove?(request) and byte_size(id) == 32
 
+  @doc "蓝图绑定作业意图 0x89 的取值约束，线解码与进程内调用方共用。"
+  def blueprint_action_intent?(request), do: MmoContracts.BlueprintActions.intent?(request)
+
   @doc """
   角色世界意图 `{kind, request}`（`decode/1` 的输出形状）按 kind 分派上面的取值谓词。
   只做取值约束，类型守卫由进程内调用方（`NpcServer.WorldRequest`）先做；`decode/1` 与字节不受影响。
@@ -264,6 +268,7 @@ defmodule MmoContracts.Voxel.Codec do
   def intent?({:voxel_prefab_remove_v1, request}), do: prefab_remove?(request)
   def intent?({:voxel_prefab_replace_v1, request}), do: prefab_replace?(request)
   def intent?({:voxel_spell_intent, request}), do: spell_intent?(request)
+  def intent?({:voxel_blueprint_action_intent, request}), do: blueprint_action_intent?(request)
 
   @doc """
   魔法施法意图 0x82 v2（Hello 46，设计 §11.4.6，决策稿 slice3-protocol §3.1）的取值约束，线解码与进程内调用方
@@ -660,6 +665,7 @@ defmodule MmoContracts.Voxel.Codec do
   def decode(<<@msg_voxel_batch_edit_intent, _::binary>>), do: {:error, :invalid_message}
 
   def decode(<<0x88, _::binary>> = bytes), do: Voxel.MechanismSnapshot.decode_intent(bytes)
+  def decode(<<0x89, _::binary>> = bytes), do: MmoContracts.BlueprintActions.decode_intent(bytes)
 
   def decode(<<type::8, _::binary>>), do: {:error, {:unknown_message_type, type}}
   def decode(_), do: {:error, :invalid_message}
@@ -825,6 +831,7 @@ defmodule MmoContracts.Voxel.Codec do
   end
 
   def encode({:voxel_mechanism_intent, r}), do: Voxel.MechanismSnapshot.encode_intent(r)
+  def encode({:voxel_blueprint_action_intent, r}), do: MmoContracts.BlueprintActions.encode_intent(r)
   def encode(_), do: {:error, :unknown_message}
 
   # flags 位 5 指示 17 字节的只读预览。定长尾部与既有温度、燃烧字段的长度判定相互独立。

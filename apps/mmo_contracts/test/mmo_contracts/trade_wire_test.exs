@@ -103,20 +103,20 @@ defmodule MmoContracts.TradeWireTest do
     512::64
   >>
 
-  test "Hello 70 协商面对面交易与市场能力并拒绝旧版 Hello 57 / 56 / 55 / 54 / 53 / 49 / 48 / 46" do
-    assert Session.Codec.protocol_version() == 70
+  test "Hello 71 协商面对面交易与市场能力并拒绝旧版 Hello 57 / 56 / 55 / 54 / 53 / 49 / 48 / 46" do
+    assert Session.Codec.protocol_version() == 71
 
     {:ok, packet} =
       Session.Codec.encode(%Session.Hello{
-        protocol_version: 70,
+        protocol_version: 71,
         kernel_id: <<1::256>>,
         profile_id: <<2::256>>
       })
 
-    <<prefix::binary-size(9), 70::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 71::16, tail::binary>> = IO.iodata_to_binary(packet)
 
-    assert {:ok, %Session.Hello{protocol_version: 70}} =
-             Session.Codec.decode(prefix <> <<70::16>> <> tail)
+    assert {:ok, %Session.Hello{protocol_version: 71}} =
+             Session.Codec.decode(prefix <> <<71::16>> <> tail)
 
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<57::16>> <> tail)
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<56::16>> <> tail)

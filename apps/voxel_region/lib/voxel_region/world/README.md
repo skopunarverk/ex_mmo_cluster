@@ -44,7 +44,7 @@ sequenceDiagram
 | 提交与持久化 | `Log`、`Interactions`、`PageCut`、`PageWriter`、`CoarseRebuild` | 事务追加与回放；周期性切点把脏页写进 PostgreSQL；离线重建粗层 |
 | 页与缓存 | `Pages`、`Residency`、`Cache`、`DecodedCache`、`Payloads`、`WindowSnapshot` | 页索引与脏单元、驻留与单调 `retire_epoch` 退休、有界 LRU 载荷缓存、有界字节计权解码基线缓存、区域载荷物化、窗口快照 |
 | 读取 | `Canonical`、`Observation`、`Canopy` | 权威格读取与材料判定；订阅者视图与增量；树冠派生 |
-| 玩法意图 | `Tools`、`Production`、`Prefabs`、`Definitions`、`AttachmentOps`、`Casting`、`MagicAdmission`、`Beacons`、`Claims`、`Phases`、`Edits` | 工具、建造与合成、预制件、附件、施法、魔法分区容量（准入、在场、触发预算、热节点休眠规则）、信标、领地认领、相态操作、逐格编辑批次；灵炁场规则在纯模块 `VoxelRegion.AnimaField`，记录 `anima` 与场账 `anima_ledger` 随日志、检查点与页段 11 持久化（〈聚〉写入口待按目录 v5 移植） |
+| 玩法意图 | `Tools`、`Production`、`BlueprintActions`、`Prefabs`、`Definitions`、`AttachmentOps`、`Casting`、`MagicAdmission`、`Beacons`、`Claims`、`Phases`、`Edits` | 工具、建造与合成、预制件、附件、施法、魔法分区容量（准入、在场、触发预算、热节点休眠规则）、信标、领地认领、相态操作、逐格编辑批次；灵炁场规则在纯模块 `VoxelRegion.AnimaField`，记录 `anima` 与场账 `anima_ledger` 随日志、检查点与页段 11 持久化（〈聚〉写入口待按目录 v5 移植） |
 | 运维与作者 | `Catalogs`、`Parcel`、`AirwayClearance`、`Gm` | 目录发布、地块导出与安装、浮空岛航道三维稀疏障碍拆除（幂等防重）、只测试的 GM 施工 |
 | 模拟 | `Thermal`、`HeatCommit`、`Liquids`、`Structures`、`Projectiles`、`CircuitGraph`、`CircuitAdmission` | 热步与热提交的世界后果、液体流动、魔法结构的运行时（物理体、逐拍步进、记录与持久化）、飞行中结构的墙钟飞行驱动（地形求交、人物采样、接触结算）、电路图与新增连接的接纳 |
 | 迁移 | `SemblanceMigration` | 旧存档拟态的一次性散解（恢复时，魔法 v2 Q4-6；退出条件见模块头注） |
@@ -293,3 +293,21 @@ sequenceDiagram
   需求集合按采样周期 Δ = min(τ, 1 s) 求值：生命周期边界（serve 释放准备、热/液体 tick、DOWN）只登记请求，Δ 内合并为一次；
   采样间隙内开始又结束的准备作用域按引用位（需求 + 释放时刻）在下次采样计入。τ = 0 时每个边界立即求值。
   信标核心的出发校验闭包（`Beacons.residency_dependencies/1`）是常驻需求，传送目的地不随无人停留而冷却。
+
+## 蓝图单格作业
+
+`World.blueprint_action_intent/3` 接受 Scene 已鉴权角色与 `0x89` 请求。冷实例按定位表恢复，按该实例轻描述的绑定和最终姿态变换目标，
+先筛选角色中心 3 米以内的格，再准备编辑页。按作者顺序只结算首个候选格，地块授权失败立即拒绝。实心放置检查身体与电路，
+流动材料按域与实际数量盛倒，点燃和熄灭分别执行一次目录工具。手动倾倒保留射线校验。连接防重与生产共用，缺页重放不消耗工具冷却或材料。
+
+World 在装页前按连接回放最终回执，提交时仍以最新会话裁决。外部准备与重放期间同时保留实例整树、已准备的键和裁决发现的页。
+刷新姿态进入新区域时，补齐新键的来源与液体接纳，再刷新裁决。接纳失败保留此前已提交的区域，透传原错，不缓存为作业结论。
+冷恢复缺定义时返回 `unknown_prefab`，部署目录须保留存活实例引用的历史定义。点灭只选择当前生产材料范围内的目标。
+
+防重参考 [AWS 的幂等请求实践](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/)，等价回执范围限于连接最近一次请求。
+等待后重新检查候选条件参考 [PostgreSQL Read Committed](https://www.postgresql.org/docs/current/transaction-iso.html#XACT-READ-COMMITTED)，由 World 在同一回合完成。
+目录缺项和按区停在首个提交错误分别使用 [Map.fetch](https://hexdocs.pm/elixir/Map.html#fetch/2) 和 [Enum.reduce_while](https://hexdocs.pm/elixir/Enum.html#reduce_while/3)。
+
+按 `voxel_blueprint_action` 日志的请求号、角色、实例、格、事务号及移除和入账数量核对结果。
+在本应用执行 `mix test --no-start test/world_blueprint_actions_test.exs`，测试使用隔离文件日志和角色替身。
+设计依据和跨端范围见[作业绑定决策稿](../../../../../docs/10-active/cross-cutting/2026-12-15-blueprint-action-bindings-design.md)。

@@ -47,20 +47,20 @@ defmodule MmoContracts.SpellBookWireTest do
     <<k::8, t::16, s::64, byte_size(p)::16, p::binary>>
   end
 
-  test "Hello 70 协商云端法术书与技能栏能力，并拒绝 Hello 57 及更早版本" do
-    assert Session.Codec.protocol_version() == 70
+  test "Hello 71 协商云端法术书与技能栏能力，并拒绝 Hello 57 及更早版本" do
+    assert Session.Codec.protocol_version() == 71
 
     {:ok, packet} =
       Session.Codec.encode(%Session.Hello{
-        protocol_version: 70,
+        protocol_version: 71,
         kernel_id: <<1::256>>,
         profile_id: <<2::256>>
       })
 
-    <<prefix::binary-size(9), 70::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 71::16, tail::binary>> = IO.iodata_to_binary(packet)
 
-    assert {:ok, %Session.Hello{protocol_version: 70}} =
-             Session.Codec.decode(prefix <> <<70::16>> <> tail)
+    assert {:ok, %Session.Hello{protocol_version: 71}} =
+             Session.Codec.decode(prefix <> <<71::16>> <> tail)
 
     for old <- [57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 1, 58] do
       assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<old::16>> <> tail)

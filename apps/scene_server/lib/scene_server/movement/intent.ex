@@ -22,6 +22,7 @@ defmodule SceneServer.Movement.Intent do
 
   @type kind ::
           :voxel_tool_intent
+          | :voxel_blueprint_action_intent
           | :voxel_production_intent
           | :voxel_attachment_intent
           | :voxel_mechanism_intent
@@ -94,6 +95,7 @@ defmodule SceneServer.Movement.Intent do
     end
   end
 
+  defp solid_placement_intent?(:voxel_blueprint_action_intent, %{extinguish: false}), do: true
   defp solid_placement_intent?(:voxel_production_intent, %{action: 1}), do: true
 
   defp solid_placement_intent?(kind, _request)
@@ -144,6 +146,9 @@ defmodule SceneServer.Movement.Intent do
 
   defp world_call(world, actor, :voxel_mechanism_intent, request),
     do: World.mechanism_intent(world, actor, request)
+
+  defp world_call(world, actor, :voxel_blueprint_action_intent, request),
+    do: World.blueprint_action_intent(world, actor, request)
 
   defp world_call(world, actor, :voxel_production_intent, request),
     do: World.production_intent(world, actor, request)
