@@ -73,7 +73,7 @@ defmodule WorldServer.OrdersAndEnclaveTest do
     {:ok, pid} = PlayerProfileStub.start_link(301, Orgs.profile(Repo.get!(Character, 301)))
     assert PlayerProfileStub.profile(pid).nation == nil
 
-    sync_opts = [lookup_owners_fn: fn ids -> Map.take(%{301 => %{pid: pid}}, ids) end]
+    sync_opts = [lookup_players_fn: fn ids -> {:ok, Map.take(%{301 => %{player: pid}}, ids)} end]
     {:ok, alliance, %{synced: [301]}} = WorldOrgs.create_alliance("北辰联盟", guild_a.id, sync_opts)
 
     refreshed = PlayerProfileStub.profile(pid)
