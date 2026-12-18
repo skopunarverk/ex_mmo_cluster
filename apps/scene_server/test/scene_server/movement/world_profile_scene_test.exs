@@ -383,7 +383,7 @@ defmodule SceneServer.Movement.WorldProfileSceneTest do
     clock = :atomics.new(1, signed: true)
 
     {:ok, profile} =
-      WorldProfile.sandbox_default("sbx_cap2", %{
+      WorldProfile.sandbox_default("sbx_cap3", %{
         modules: %{
           thermal: false,
           liquid: false,
@@ -394,7 +394,7 @@ defmodule SceneServer.Movement.WorldProfileSceneTest do
           economy: false,
           sovereignty: false
         },
-        quota: %{max_players: 2}
+        quota: %{max_players: 3}
       })
 
     scene =
@@ -413,15 +413,19 @@ defmodule SceneServer.Movement.WorldProfileSceneTest do
 
     await(fn -> Scene.observe(scene).initialized end)
 
+    # scene_config() 仅含 2 个出生探针；max_players: 3 须放行第 3 人（探针取模复用）并拒绝第 4 人
     id1 = %Session.Identity{session_epoch: 1, scene_id: 3, scene_epoch: 1}
     id2 = %Session.Identity{session_epoch: 2, scene_id: 3, scene_epoch: 1}
     id3 = %Session.Identity{session_epoch: 3, scene_id: 3, scene_epoch: 1}
+    id4 = %Session.Identity{session_epoch: 4, scene_id: 3, scene_epoch: 1}
 
     assert {:ok, _} = Scene.join(scene, id1, %{id: 1001, kind: "player"}, self())
     assert {:ok, _} = Scene.join(scene, id2, %{id: 1002, kind: "player"}, self())
-    assert {:error, :closed} = Scene.join(scene, id3, %{id: 1003, kind: "player"}, self())
+    assert {:ok, _} = Scene.join(scene, id3, %{id: 1003, kind: "player"}, self())
+    assert {:error, :closed} = Scene.join(scene, id4, %{id: 1004, kind: "player"}, self())
 
     assert :ok = Scene.leave(scene, id1)
     assert :ok = Scene.leave(scene, id2)
+    assert :ok = Scene.leave(scene, id3)
   end
 end

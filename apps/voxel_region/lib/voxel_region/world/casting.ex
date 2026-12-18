@@ -986,13 +986,16 @@ defmodule VoxelRegion.World.Casting do
           %{adjusted.thermal | active: true}
           |> cast_waste(checked.foot, quote.total_mj / 1000)
 
+        {thermal, left_mj, spent_mj} =
+          creative_charge(before, thermal, funding.balance_mj, quote.total_mj)
+
         # 保留改前原始 `before` 供日志与规范扇出比对，且仅在事务落盘成功后才派发 E3 冲击波。
         case commit_settlement(before, pending, checked, quote, %{
                thermal: thermal,
                rows: [],
                balance_mj: funding.balance_mj,
-               left_mj: funding.balance_mj - quote.total_mj,
-               spent_mj: quote.total_mj,
+               left_mj: left_mj,
+               spent_mj: spent_mj,
                outcome: nil,
                record: %{live: 0, outcome: 0, fail_step: 0},
                extra: extra,
@@ -1069,10 +1072,7 @@ defmodule VoxelRegion.World.Casting do
       s = Structure.new(id, group, quote, Structures.commit_tick(state))
       entry = Structures.entry(s, body, quote)
       {thermal, _, _} = create_structure(state.thermal, foot, s, entry, quote)
-      next_balance =
-        if VoxelRegion.World.ProfileGate.creative_supply?(state),
-          do: balance,
-          else: balance - quote.total_mj
+      {thermal, next_balance, _spent} = creative_charge(state, thermal, balance, quote.total_mj)
 
       energy = Map.put(state.caster_energy, actor.cid, next_balance)
       {:ok, %{state | thermal: thermal, caster_energy: energy}, Structures.record(body, entry.wire, 1)}
@@ -1156,17 +1156,15 @@ defmodule VoxelRegion.World.Casting do
                 "predicted_flight_s=#{body.flight_s} predicted_rest=#{inspect(body.rest)}"
             )
 
-        left_mj =
-          if VoxelRegion.World.ProfileGate.creative_supply?(state),
-            do: funding.balance_mj,
-            else: funding.balance_mj - quote.total_mj
+        {thermal, left_mj, spent_mj} =
+          creative_charge(state, thermal, funding.balance_mj, quote.total_mj)
 
         case commit_settlement(state, pending, checked, quote, %{
                thermal: thermal,
                rows: [],
                balance_mj: funding.balance_mj,
                left_mj: left_mj,
-               spent_mj: if(VoxelRegion.World.ProfileGate.creative_supply?(state), do: 0, else: quote.total_mj),
+               spent_mj: spent_mj,
                outcome: nil,
                record: %{live: 0, outcome: 0, fail_step: 0},
                extra: %{structures: %{s.id => Structures.record(body, entry.wire, 1)}},
@@ -1252,14 +1250,15 @@ defmodule VoxelRegion.World.Casting do
           |> Thermal.ledger(:cast_interrupt_radiation_j, radiation_mj / 1000)
       end
 
+    {thermal, left_mj, spent_mj} = creative_charge(state, thermal, funding.balance_mj, charge_mj)
     gather_log = if funding.gather != nil, do: " anima_taken_mj=0", else: ""
 
     commit_settlement(state, pending, checked, quote, %{
       thermal: thermal,
       rows: [],
       balance_mj: funding.balance_mj,
-      left_mj: funding.balance_mj - charge_mj,
-      spent_mj: charge_mj,
+      left_mj: left_mj,
+      spent_mj: spent_mj,
       outcome: interrupt_outcome(cause),
       record: %{live: 0, outcome: 1, fail_step: k},
       log:
@@ -1267,6 +1266,16 @@ defmodule VoxelRegion.World.Casting do
           "heat_mj=#{if node, do: heat_mj, else: 0} radiation_mj=#{if node, do: radiation_mj, else: charge_mj}" <>
           gather_log
     })
+  end
+
+  # 创意无限供料模式下免扣施法者余额，并将本次免扣能量记入热账 `:caster_granted_j` 保持总账闭合。
+  defp creative_charge(state, thermal, balance_mj, cost_mj) do
+    if VoxelRegion.World.ProfileGate.creative_supply?(state) do
+      thermal = if thermal != nil, do: Thermal.ledger(thermal, :caster_granted_j, cost_mj / 1000), else: nil
+      {thermal, balance_mj, 0}
+    else
+      {thermal, balance_mj - cost_mj, cost_mj}
+    end
   end
 
   # 中断的结算回复原因（0x68 accepted 原因串即其文本，决策稿 §3.4）：分阶段失败的两种原因（P6）与前摇打断的四种原因
