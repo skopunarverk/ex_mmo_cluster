@@ -56,6 +56,7 @@ COPY mix.exs mix.lock ./
 COPY config config
 COPY apps apps
 COPY rel rel
+COPY deploy/gameplay/qinglan/prefabs/fine64_*.vxpd deploy/gameplay/qinglan/prefabs/
 
 ARG HEX_MIRROR=https://repo.hex.pm
 RUN HEX_MIRROR=${HEX_MIRROR} HEX_HTTP_TIMEOUT=120 mix deps.get --only prod \

@@ -53,9 +53,16 @@ apps/*/test-results/
 *.exe
 *.pdb
 
-# Not part of the server image
+# Not part of the server image (except compile-time official fine64 prefabs)
 clients/
 .worktrees/
 scripts/
-deploy/
+deploy/*
+!deploy/gameplay/
+deploy/gameplay/*
+!deploy/gameplay/qinglan/
+deploy/gameplay/qinglan/*
+!deploy/gameplay/qinglan/prefabs/
+deploy/gameplay/qinglan/prefabs/*
+!deploy/gameplay/qinglan/prefabs/fine64_*.vxpd
 .demo/
