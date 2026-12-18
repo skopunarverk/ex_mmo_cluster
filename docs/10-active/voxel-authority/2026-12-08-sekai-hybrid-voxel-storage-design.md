@@ -343,3 +343,24 @@ $$\text{Truth}(p) = \text{DynamicPG}(p) \;\triangleright\; \text{OverrideParcel}
     - 磁盘体积实降：**`pages.etf` `42.34 MB → 20.44 MB`（−51.7%），整包 `68.45 MB → 29.96 MB`（−56.2%）**；
     - 独立进程 `--verify-only` 冷启校验通过：冷启 `VmRSS = 220.0 MiB / VmHWM = 233.8 MiB`，大教堂 27-region 碰撞窗 `beam_total_mb = 868.1 MB`、`VmRSS = 1335.0 MiB`、`VmHWM = 1526.0 MiB`（注意离线 `World.rebuild_coarse` 需在构建机执行，不在 8 GB 生产机运行）。
   - **全量回归门禁**：`ex_mmo_cluster` `mix compile --warnings-as-errors` 零警告、`voxim_worldgen` 8/8、`voxim_sekai_synth` 11/11、`voxel_region` S1–S6 + 浮空岛 11/11、`world_server` 浮空岛全绿、`scene_server` 传送 8/8、`.github/test_test_scope.py` 11/11；`Voxim` `Build.bat VoximEditor Win64 Development` 17/17 成功、`Voxim.Skin + Voxim.SkinMap` 20/20、`Voxim.Net` S4 LRU 2/2 全绿；`sekai` `cargo test --bin export_vxatlas` 3/3 全绿。
+- **2026-12-14（Sekai → Voxim 全地形要素补齐：复用 Sekai LOD 微地形 + 平面水文精化 + `.vxat` v2 + 矢量/放置桶 + 3D 地下要素）**：
+  - **LOD 与区域精化正交收敛（DRY / SSOT）**：将 Sekai 展示层已有的 [`AtlasMicroDetail`](../../../../sekai/src/world/natural/atlas_micro_detail.rs)（零偏置 Musgrave 锐脊微地形 + 连续湖岸掩码 + Daly 1994 / Roe 2005 地形降水与 ISA 直减率降温降尺度）抽至 `sekai::world::natural` 作为唯一事实源，同时服务 UI 展示与 [`export_vxatlas.rs`](../../../../sekai/src/bin/export_vxatlas.rs)；在其细化床面上补齐展示 LOD 不具备的确定性平面水文精化（上游→下游主干河严格单调不增水面曲线 + Barnes 2014 Priority-Flood & O'Callaghan–Mark 1984 D8 次级支流溪涧 `FLAG_CREEK`）。
+  - **坐标系与桥接全补齐**：
+    - 统一 `export_vxatlas.rs` 投影为 Voxim 规范 **`+X=东, +Z=南` + `--heading-deg`**（与 `site_climatology::SiteFootprint` / `GeoAnchor` 完全同源，修复原 `+Z=北` 南北镜像偏差，并将地理配准元数据持久化进 `manifest.json`）；
+    - 升级 `.vxat` 至 **v2（12 B/采样点，完全前向兼容 v1 10 B/点）**：新增 `mineral_pack`（Sekai 9 类成矿环境场 + 矿床热点映射的矿种亲和 0..7 与品位 0..15）与 `subsurface_pack`（喀斯特孔隙度 0..15 + 次瓦片微起伏权重 0..15，避免与 `AtlasMicroDetail` 重复叠加 220m/360m 丘陵），扩充 6 类全岩性（9..14）、16 类生态群落（新增冰川/永冻、淡水湿地荷塘、内流盐碱滩、东方竹/松/桃/柳林、浅海大陆架、火山高地）及 `FLAG_ROAD` / `FLAG_CREEK`；
+    - 接入 Sekai 人文地理（聚落台地 `FLAG_FLATTEN`、三级城际官道 `FLAG_FLATTEN | FLAG_ROAD`、港口与山口、M5 地名），导出并由 [`sekai_atlas.ex`](../../../apps/voxel_region/lib/voxel_region/sekai_atlas.ex) 以 `:zstd` + 64 位 SHA-256 打包为 `vectors/v_<bx>_<bz>.vxv` 与 `placements/p_<bx>_<bz>.vxp`（纳入图集 `fingerprint`，提供 `fetch_vectors_for_box/3` 与 `fetch_placements_for_box/3` 显式校验读接口）。
+  - **`voxim_sekai_synth` 3D 与扩展材质补齐（[`synth.rs`](../../../apps/voxel_region/native/voxim_sekai_synth/src/synth.rs)）**：同时兼容 v1/v2 瓦片；移植受喀斯特孔隙度调制的地表自然洞口 `Entrance`（禁穿水面/城路/冰川）；按 `mineral_pack` 驱动贫/中/富铜矿（`89/16/90`）、煤/铁/金/灵炁石（`91`）/萤石及火山深层岩浆腔（`lava=22`）；支持官道鹅卵石/夯土路面（`79/81`）、8 树种（含柳/松/竹/桃）、湿地荷花/荷叶（`65/73`）与岩苔（`72`），并保持 `column_bounds` / `classify_region` / 八叉树剪枝严格保守。
+  - **自动化与真实端到端验证（全部通过）**：
+    - `sekai`：`cargo test --lib atlas_micro_detail`（3/3）+ `cargo test --bin export_vxatlas`（5/5，覆盖 `+X=东/+Z=南` 与 `heading` 对合、单调河面、D8 溪涧、扩展群落/岩性）；
+    - WSL Linux（OTP 29 / Elixir 1.20.5）：`voxim_sekai_synth` `cargo test --lib`（**12/12**，零警告）、`voxel_region` `storage_s5_sekai_atlas_synth_test.exs`（**5/5**，含 v1 兼容与 v2 12 B/点 + 矢量/放置桶损坏拒绝 + 官道/冰川/矿脉合成）、`mix format --check-formatted` 通过；
+    - 真实 8 km × 8 km Sekai Standard v2 切片端到端实测（`seed=1337, h_scale=16, v_scale=0.65, heading=15°`，锚点 `(-36.445°, -176.464°)`）：`export_vxatlas` 生成 `1952 ms` + 导出 `407 ms`；`SekaiAtlas.pack_raw_export` `12.19 MiB → 2.27 MiB`（`5.36×`），打包 `4` 个矢量/放置桶（`6` 条单调主干河、`78` 条精化 D8 支流溪涧、`12` 条城际官道、`1` 座实名聚落「伊斯哈斯」）；`SekaiStore` 烘焙与地表 L0 合成跨瓦片缝 `seam_y={9, 9, 9}` 零接缝，实测产出鹅卵石官道(`79`)与花岗岩基岩(`12`)。
+  - **验证边界声明**：以上覆盖单元、模块集成与 WSL Linux 服务端真实端到端闭环；UE 5.8 客户端 Real-RHI 实景视觉验收尚未对新 v2 切片重拍。
+- **2026-12-14（平面物理精化三道闭环补齐：2D 岸线连通复核 + Fastscape 隐式流功侵蚀 + 父格元零偏置校准）**：
+  - 在 [`export_vxatlas.rs`](../../../../sekai/src/bin/export_vxatlas.rs) 平面采样之后、主干河与 D8 溪涧之前新增三道正交物理精化（新增 `--no-erosion` 开关，并在 `export_meta.json` 落盘 `physics_report` 守恒与单调审计报告）：
+    1. **2D 岸线连通洪水复核（`repair_planar_water_connectivity`，NOAA 2017 / Sekai R3 同源原则）**：4-邻域 BFS 从域边界与核心海盆深水格复核海洋连通性，清除微地形切出的孤立负高程死海洼并连通自然海湾；对湖泊做 4-邻域连通片复核清除 1..3 格伪湖坑。
+    2. **轻量局部水力侵蚀（`apply_stream_power_erosion`，Braun & Willett 2013 Fastscape 隐式 `n = 1` 流功方程 + Culling 1960 坡面扩散，按 Perron–Dietrich–Kirchner 2008 佩克莱数配比并在河道内衰减扩散）**：3 轮无条件稳定 O(N) 下切 + 温和坡面扩散，严守干地不破海岸、封闭低于海平面干洼地不触发下界冲突，随后主干河与 D8 溪涧直接落在侵蚀成型的冲沟底。
+    3. **父格元零偏置校准与硬审计（`calibrate_parent_cell_bias` / `measure_parent_cell_bias` / `count_*_monotonic_violations`）**：按离海高度平滑权重（岸线 0 m 处权重为 0 严守海岸线不动）将每个 Sekai 父格元干地均高拉回宏观真值 `macro_bed_m`，并在导出末尾硬审计全图河道/溪涧单调性。
+  - **实测与验证（全通过）**：
+    - `sekai` `cargo test --bin export_vxatlas`：**13/13 通过（0.03s，零警告）**（含新增 3 项物理反例测试：2D 孤立海洼/湖坑清理与海湾连通、Fastscape 谷底下切+低于海平面封闭干洼地保护、父格元零偏置校准不移岸线）；
+    - 真实 8 km × 8 km 海岸+山地切片实测（`seed=1337, lat=-37.876°, lon=-69.636°, h_scale=12, v_scale=0.65, heading=15°`）：`gen=2018 ms`、`export=944 ms`，清理 **`5,318` 处孤立海岸伪水洼**，Fastscape 平均下切 **`1.00 m`** / 最大 **`18.20 m`**，父格元干地平均高程偏差 **`39.61 m → 28.27 m`**，主干河/溪涧单调违例 **`0 / 0`**；
+    - WSL Linux `pack_sekai_atlas.exs` 打包通过：`64` 瓦片 / `4` 分片 / `4` 矢量桶 = **`2.31 MiB`（`1103 ms`）**。
