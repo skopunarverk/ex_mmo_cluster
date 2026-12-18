@@ -2229,6 +2229,13 @@ defmodule VoxelRegion.World do
             catalog
           )
 
+        damage =
+          VoxelRegion.ParameterEvolution.rescale_hardness(
+            damage,
+            state.properties,
+            catalog
+          )
+
         # R8-04 增量 2：目录撤下的设备工具在同一笔发布事务里迁移成材料面（D8）。
         migration =
           VoxelRegion.ParameterEvolution.retire_devices(

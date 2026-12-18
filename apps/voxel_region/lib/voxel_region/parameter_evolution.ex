@@ -16,15 +16,19 @@ defmodule VoxelRegion.ParameterEvolution do
         # Voxim 背包（2026-09-26）：密度只供客户端派生重量显示，服务端不读、行上无相关状态：可在线新增或调整。
         ~w(density_kg_m3) ++
         # 身体闭环 H1 可食轴：只在进食裁决时现读（Production.consume），行上无相关状态：可在线新增或调整。
-        ~w(food)
+        ~w(food) ++
+        # 五档采掘硬度分层（6735c936）：最大耐久与防御可在线调整；发布时按新旧 max_hp_per_macro 之比缩放存量行
+        # 的 hp 与 max_hp（受损比例与相变完整度不变）并刷新 defense。
+        ~w(max_hp_per_macro defense)
 
     # 设备电阻只在每次建电路时按目录现读（Circuit.prepare），行上不存与之相关的量：可在线调整。
     # 工具伤身参数只在命中时现读（Scene ToolAction / World.body_tool），同样可在线新增或调整。
+    # 洗矿槽核心材料白名单只在徒手分选（ore.sort）时现读，行上无相关状态：可在线新增或调整。
     tool_fields =
-      ~w(display_name interval_seconds fuel_units heat_energy_j heat_power_w cooling_energy_j circuit_energy_j circuit_resistance_ohm body_impact)
+      ~w(display_name interval_seconds fuel_units heat_energy_j heat_power_w cooling_energy_j circuit_energy_j circuit_resistance_ohm body_impact sluice_core_materials)
 
     phase_fields =
-      ~w(phase_peer_material_id phase_transition_kelvin latent_heat_per_macro_j heat_capacity_per_macro max_hp_per_macro)
+      ~w(phase_peer_material_id phase_transition_kelvin latent_heat_per_macro_j heat_capacity_per_macro)
 
     old.attachments == new.attachments and liquid_compatible?(old.liquid, new.liquid) and
       Enum.all?(old.materials, fn {id, material} ->
@@ -145,6 +149,30 @@ defmodule VoxelRegion.ParameterEvolution do
       end)
 
     {Map.new(damage), Map.update(thermal, :fuel_rebase_j, rebase, &(&1 + rebase))}
+  end
+
+  @doc """
+  按新目录重标存量属性行的采掘硬度（`max_hp`、`hp` 与 `defense`），保持原有受损比例（及相变完整度比例）不变。
+  """
+  def rescale_hardness(damage, old_catalog, catalog) do
+    Map.new(damage, fn {key, row} ->
+      old = old_catalog.materials[row.material]
+      next = catalog.materials[row.material]
+
+      if old["max_hp_per_macro"] != next["max_hp_per_macro"] or old["defense"] != next["defense"] do
+        ratio = next["max_hp_per_macro"] / old["max_hp_per_macro"]
+
+        updated =
+          row
+          |> Map.put(:hp, row.hp * ratio)
+          |> Map.put(:max_hp, row.max_hp * ratio)
+          |> Map.put(:defense, next["defense"] * 1.0)
+
+        {key, updated}
+      else
+        {key, row}
+      end
+    end)
   end
 
   @doc """

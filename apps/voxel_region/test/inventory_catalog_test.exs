@@ -22,7 +22,7 @@ defmodule VoxelRegion.InventoryCatalogTest do
     refute Map.has_key?(old.materials[@stone], "density_kg_m3")
     assert ParameterEvolution.compatible?(old, new)
     assert ParameterEvolution.compatible?(new, put_in(new.materials[@stone]["density_kg_m3"], 2700))
-    # 其余字段的守卫不变：HP 不能在线改（不是相态材料）。
-    refute ParameterEvolution.compatible?(new, put_in(new.materials[@stone]["max_hp_per_macro"], 1))
+    # 其余字段的守卫不变：材料 responses 不能在线改。
+    refute ParameterEvolution.compatible?(new, put_in(new.materials[@stone]["responses"], []))
   end
 end

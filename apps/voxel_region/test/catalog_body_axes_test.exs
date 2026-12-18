@@ -55,10 +55,10 @@ defmodule VoxelRegion.CatalogBodyAxesTest do
 
     assert ParameterEvolution.compatible?(legacy, upgraded)
 
-    # 其余字段的守卫不变：非相态材料的 HP、工具射程都不能在线改。
+    # 其余字段的守卫不变：相态材料的相变温与工具射程都不能在线改。
     refute ParameterEvolution.compatible?(
              armed,
-             put_in(armed.materials[@dandelion]["max_hp_per_macro"], 1)
+             put_in(armed.materials[20]["phase_transition_kelvin"], 250.0)
            )
 
     refute ParameterEvolution.compatible?(armed, put_in(armed.tools[@pick]["range_macro"], 99))

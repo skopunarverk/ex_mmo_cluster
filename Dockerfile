@@ -59,7 +59,12 @@ COPY rel rel
 COPY deploy/gameplay/qinglan/prefabs/fine64_*.vxpd deploy/gameplay/qinglan/prefabs/
 
 ARG HEX_MIRROR=https://repo.hex.pm
-RUN HEX_MIRROR=${HEX_MIRROR} HEX_HTTP_TIMEOUT=120 mix deps.get --only prod \
+ARG CARGO_REGISTRIES_CRATES_IO_INDEX
+RUN if [ -n "${CARGO_REGISTRIES_CRATES_IO_INDEX:-}" ]; then \
+      mkdir -p /root/.cargo && \
+      printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "%s"\n' "${CARGO_REGISTRIES_CRATES_IO_INDEX}" > /root/.cargo/config.toml; \
+    fi \
+ && HEX_MIRROR=${HEX_MIRROR} HEX_HTTP_TIMEOUT=120 mix deps.get --only prod \
  && mix deps.compile \
  && mix compile \
  && mix release voxim_server
