@@ -284,19 +284,24 @@ defmodule VoxelRegion.World.Prefabs do
            ),
          :ok <-
            if(
-             Enum.all?(delta, fn {m, n} ->
-               Production.balance_state(state, actor.cid, m).balance + n >= 0
-             end),
+             VoxelRegion.World.ProfileGate.creative_supply?(state) or
+               Enum.all?(delta, fn {m, n} ->
+                 Production.balance_state(state, actor.cid, m).balance + n >= 0
+               end),
              do: :ok,
              else: {:error, :insufficient_material}
            ),
          {:ok, state, phase} <-
            prefab_phase_payment(before, state, removed_macros, added_macros, cells, actor.cid) do
       {next, balances} =
-        Enum.reduce(delta, {state, %{}}, fn {m, n}, {s, b} ->
-          {s, paid} = Production.settle_material(s, actor.cid, m, n)
-          {s, Map.merge(b, paid.material_balances)}
-        end)
+        if VoxelRegion.World.ProfileGate.creative_supply?(state) do
+          {state, %{}}
+        else
+          Enum.reduce(delta, {state, %{}}, fn {m, n}, {s, b} ->
+            {s, paid} = Production.settle_material(s, actor.cid, m, n)
+            {s, Map.merge(b, paid.material_balances)}
+          end)
+        end
 
       {next, extra_settlement} =
         case Map.get(settlement, :material_supplies) do

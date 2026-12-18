@@ -33,8 +33,9 @@ defmodule VoxelRegion.World do
   alias VoxelRegion.{CollisionSource, FileStore, Prefab}
   alias VoxelRegion.{Access, Phase, Protection}
   alias VoxelRegion.World.Mechanisms
+  alias MmoContracts.WorldProfile
   alias MmoContracts.Voxel.{Codec, Payload}
-  alias VoxelRegion.World.{Admission, Cache, Clock, DecodedCache, Residency, Thermal}
+  alias VoxelRegion.World.{Admission, Cache, Clock, DecodedCache, ProfileGate, Residency, Thermal}
 
   alias VoxelRegion.World.{
     AttachmentOps,
@@ -73,6 +74,9 @@ defmodule VoxelRegion.World do
     do: VoxelRegion.World.PageLoad.call(server, :content_version)
 
   def seq(server \\ @name), do: VoxelRegion.World.PageLoad.call(server, :seq)
+
+  @doc "只读查询当前 World 绑定的 `MmoContracts.WorldProfile`（未显式配置时返回 nil）。"
+  def world_profile(server \\ @name), do: VoxelRegion.World.PageLoad.call(server, :world_profile)
   @doc "读取最近 512 个已提交操作；nil 建立当前起点，过旧游标返回显式缺口。"
   def interactions_since(server, cursor),
     do: VoxelRegion.World.PageLoad.call(server, {:interactions_since, {:strict, cursor}})
@@ -1287,12 +1291,17 @@ defmodule VoxelRegion.World do
 
   # 在线启动与离线维护共用同一个完整日志恢复入口；恢复本身不迁移真值、不唤醒模拟。
   defp restore(opts) do
-    source = Keyword.get(opts, :source, FileStore)
+    case resolve_world_profile(Keyword.get(opts, :world_profile)) do
+      {:error, reason} ->
+        {:stop, {:invalid_world_profile, reason}}
 
-    case source.open(opts) do
-      {:ok, source_state} ->
-        cv = source.content_version(source_state)
-        world_dir = source.world_dir(source_state)
+      {:ok, world_profile} ->
+        source = Keyword.get(opts, :source, FileStore)
+
+        case source.open(opts) do
+          {:ok, source_state} ->
+            cv = source.content_version(source_state)
+            world_dir = source.world_dir(source_state)
 
         author_catalog =
           Keyword.get(
@@ -1341,7 +1350,13 @@ defmodule VoxelRegion.World do
           # 发给客户端的施放／拟态时刻与 Scene 移动时间回复同一条线（MmoContracts.ServerTime）；测试可注入单调时钟。
           server_clock: Keyword.get(opts, :server_clock, {MmoContracts.ServerTime, nil}),
           circuit_component_limit: VoxelRegion.World.CircuitAdmission.configure(opts),
-          world_id: Keyword.get(opts, :world_id, "qinglan"),
+          world_profile: world_profile,
+          world_id:
+            Keyword.get(
+              opts,
+              :world_id,
+              if(world_profile, do: world_profile.world_id, else: "qinglan")
+            ),
           voxel_edit_guard_fn: Keyword.get(opts, :voxel_edit_guard_fn, Application.get_env(:voxel_region, :voxel_edit_guard_fn)),
           on_voxels_committed_fn: Keyword.get(opts, :on_voxels_committed_fn, Application.get_env(:voxel_region, :on_voxels_committed_fn)),
           source: source,
@@ -1378,7 +1393,15 @@ defmodule VoxelRegion.World do
           liquid_due: nil,
           # Test-only first-slice domain; the demo supplies its closed experimental bounds.
           liquid_bounds:
-            Keyword.get(opts, :liquid_bounds, Application.get_env(:voxel_region, :liquid_bounds)),
+            if(world_profile != nil and not WorldProfile.module_enabled?(world_profile, :liquid),
+              do: nil,
+              else:
+                Keyword.get(
+                  opts,
+                  :liquid_bounds,
+                  Application.get_env(:voxel_region, :liquid_bounds)
+                )
+            ),
           damage: %{},
           epochs: %{},
           tool_sessions: %{},
@@ -1465,7 +1488,13 @@ defmodule VoxelRegion.World do
           # 受保护区域（全局系统）：唯一真值，随日志/检查点持久化；物理边界与意图许可都只读它。
           protection: Protection.new(),
           # 可选世界级认领准入策略（F4 浮空岛主城禁认领半径 / 限公会成员认领；主世界默认 nil 不限制）。
-          claim_policy: Keyword.get(opts, :claim_policy),
+          claim_policy:
+            if(
+              world_profile != nil and
+                not WorldProfile.module_enabled?(world_profile, :sovereignty),
+              do: nil,
+              else: Keyword.get(opts, :claim_policy)
+            ),
           # 传送信标（全局系统）：信标记录与角色调谐，随日志/检查点持久化（World.Beacons）。
           beacons: %{},
           beacon_attunements: %{},
@@ -1544,8 +1573,13 @@ defmodule VoxelRegion.World do
 
       {:error, :no_world} ->
         {:stop, {:no_world, Keyword.fetch!(opts, :root)}}
+        end
     end
   end
+
+  defp resolve_world_profile(nil), do: {:ok, nil}
+  defp resolve_world_profile(%WorldProfile{} = profile), do: WorldProfile.validate(profile)
+  defp resolve_world_profile(_), do: {:error, :invalid_profile}
 
   @impl true
   def init(opts) do
@@ -1697,6 +1731,7 @@ defmodule VoxelRegion.World do
     :tool_definition,
     :content_version,
     :seq,
+    :world_profile,
     :body_coherence,
     :caster_presence,
     :food_receipt_ack,
@@ -1725,31 +1760,29 @@ defmodule VoxelRegion.World do
     :prefab_known
   ]
 
-  # 统一授权的执行点：每个请求先经 `VoxelRegion.Access.admit/1`（未登记的消息、无权的主体在这里拒绝），再进入接纳与装页。
+  # 统一授权的执行点：每个请求先经 `VoxelRegion.Access.admit/1` 与 `World.ProfileGate.admit/2`，再进入接纳与装页。
   @impl true
   def handle_call({:page_request, request, message}, from, state) do
-    case Access.admit(message) do
-      :ok ->
-        gate_input(
-          Admission.input({:call, message, from}, Clock.monotonic(state), request),
-          state,
-          0
-        )
-        |> continue_callback()
-
-      error ->
-        {:reply, error, state}
+    with :ok <- Access.admit(message),
+         :ok <- ProfileGate.admit(state.world_profile, message) do
+      gate_input(
+        Admission.input({:call, message, from}, Clock.monotonic(state), request),
+        state,
+        0
+      )
+      |> continue_callback()
+    else
+      error -> {:reply, error, state}
     end
   end
 
   def handle_call(message, from, state) do
-    case Access.admit(message) do
-      :ok ->
-        gate_input(Admission.input({:call, message, from}, Clock.monotonic(state)), state, 0)
-        |> continue_callback()
-
-      error ->
-        {:reply, error, state}
+    with :ok <- Access.admit(message),
+         :ok <- ProfileGate.admit(state.world_profile, message) do
+      gate_input(Admission.input({:call, message, from}, Clock.monotonic(state)), state, 0)
+      |> continue_callback()
+    else
+      error -> {:reply, error, state}
     end
   end
 
@@ -1874,6 +1907,7 @@ defmodule VoxelRegion.World do
 
   defp call(:content_version, _from, state), do: {:reply, state.cv, state}
   defp call(:seq, _from, state), do: {:reply, state.seq, state}
+  defp call(:world_profile, _from, state), do: {:reply, state.world_profile, state}
   defp call(:residency_status, _from, state), do: {:reply, Residency.observe(state), state}
 
   defp call(:maintain_residency, _from, state) do

@@ -94,6 +94,7 @@ defmodule VoxelRegion.World.Closure do
       {:page_resident_all, 0},
       {:content_version, 0},
       {:seq, 0},
+      {:world_profile, 0},
       {:simulation_windows, 0},
       {:simulation_windows, 2},
       {:interactions_since, 2},

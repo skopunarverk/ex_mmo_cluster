@@ -7,7 +7,7 @@ defmodule VoxelRegion.World.Production do
   require Logger
   alias VoxelRegion.{Liquid, Phase, Protection}
   import VoxelRegion.World.Canonical
-  alias VoxelRegion.World.{Observation, Log, Edits, Phases, Liquids}
+  alias VoxelRegion.World.{Observation, Log, Edits, Phases, Liquids, ProfileGate}
 
   @micro VoxelRegion.Spatial.micro_resolution()
 
@@ -656,14 +656,16 @@ defmodule VoxelRegion.World.Production do
          :ok <- build_reach(actor.eye, request.coord, range),
          :ok <-
            if(
-             balance_state(before, actor.cid, request.material).balance >=
-               build_cost(before, request.material),
+             ProfileGate.creative_supply?(before) or
+               balance_state(before, actor.cid, request.material).balance >=
+                 build_cost(before, request.material),
              do: :ok,
              else: {:error, :insufficient_material}
            ),
          :ok <-
            if(
-             phase_material?(before, request.material) and
+             not ProfileGate.creative_supply?(before) and
+               phase_material?(before, request.material) and
                elem(
                  Phases.inventory_phase(
                    before,
@@ -689,12 +691,16 @@ defmodule VoxelRegion.World.Production do
              state.circuit_component_limit
            ) do
       {state, settlement} =
-        settle_material(
-          state,
-          actor.cid,
-          request.material,
-          -build_cost(state, request.material)
-        )
+        if ProfileGate.creative_supply?(state) do
+          {state, %{material_balances: %{}}}
+        else
+          settle_material(
+            state,
+            actor.cid,
+            request.material,
+            -build_cost(state, request.material)
+          )
+        end
 
       # 溯源：这一格是 actor 花自己的材料放下的。
       settlement =

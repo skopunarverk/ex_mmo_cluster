@@ -416,7 +416,8 @@ defmodule MmoContracts.WorldProfile do
         not positive_int?(Map.get(quota, :sim_budget_ms_per_tick)) ->
           {:error, {:invalid_quota, :sim_budget_ms_per_tick}}
 
-        not (Map.get(quota, :idle_ttl_s) == :infinity or positive_int?(Map.get(quota, :idle_ttl_s))) ->
+        not (Map.get(quota, :idle_ttl_s) == :infinity or
+                 positive_int?(Map.get(quota, :idle_ttl_s))) ->
           {:error, {:invalid_quota, :idle_ttl_s}}
 
         true ->

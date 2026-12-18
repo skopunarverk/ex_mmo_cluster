@@ -172,6 +172,7 @@ defmodule VoxelRegion.Access do
     # 只读查询与订阅
     content_version: :read,
     seq: :read,
+    world_profile: :read,
     interactions_since: :read,
     admission_status: :read,
     residency_status: :read,

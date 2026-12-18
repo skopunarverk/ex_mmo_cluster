@@ -319,10 +319,19 @@ defmodule SceneServer.Movement.Player do
 
   @impl true
   def init(opts) do
+    world_profile = Keyword.get(opts, :world_profile)
+
+    body_mode =
+      if world_profile != nil,
+        do: MmoContracts.WorldProfile.body_mode(world_profile),
+        else: :full_sim
+
     state =
       Map.new(opts)
       |> Map.put_new(:profile, MmoContracts.Relation.blank())
       |> Map.merge(%{
+        world_profile: world_profile,
+        body_mode: body_mode,
         state: nil,
         baseline: nil,
         ready: false,
@@ -811,6 +820,10 @@ defmodule SceneServer.Movement.Player do
 
   def handle_call({:refresh_org_profile, profile}, _, state) when is_map(profile) do
     {:reply, :ok, %{state | profile: profile}}
+  end
+
+  def handle_call({:receive_effect, _effect}, _from, %{body_mode: :invulnerable} = state) do
+    {:reply, {:error, :invulnerable}, state}
   end
 
   def handle_call({:receive_effect, effect}, from, state) do
@@ -2666,6 +2679,33 @@ defmodule SceneServer.Movement.Player do
   end
 
   defp drain_food(state), do: state
+
+  defp body_tick(%{body_mode: :invulnerable} = state) do
+    %{
+      state
+      | body_heat: %{q_j: 0.0, tissue_j: 0.0, max_contact_k: nil, sole_k: nil, immersed: 0.0}
+    }
+  end
+
+  defp body_tick(%{body_mode: :simple_hp} = state) do
+    reviving = state.body.status == :dead
+    state = if reviving, do: revive(state), else: state
+
+    state =
+      %{
+        state
+        | body_heat: %{q_j: 0.0, tissue_j: 0.0, max_contact_k: nil, sole_k: nil, immersed: 0.0}
+      }
+
+    if reviving do
+      state = persist_body(state)
+      report = report(state)
+      if report.key != state.body_sent, do: publish_body(state, report)
+      state
+    else
+      state
+    end
+  end
 
   defp body_tick(%{climate: nil, active_buffs: buffs, consumable_cooldowns: cds} = state)
        when map_size(buffs) == 0 and map_size(cds) == 0, do: state
