@@ -77,6 +77,9 @@ defmodule VoxelRegion.World do
 
   @doc "只读查询当前 World 绑定的 `MmoContracts.WorldProfile`（未显式配置时返回 nil）。"
   def world_profile(server \\ @name), do: VoxelRegion.World.PageLoad.call(server, :world_profile)
+
+  @doc "只读查询当前 World 的基底来源 `{source_module, source_state}`。"
+  def source(server \\ @name), do: VoxelRegion.World.PageLoad.call(server, :source)
   @doc "读取最近 512 个已提交操作；nil 建立当前起点，过旧游标返回显式缺口。"
   def interactions_since(server, cursor),
     do: VoxelRegion.World.PageLoad.call(server, {:interactions_since, {:strict, cursor}})
