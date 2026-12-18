@@ -4,7 +4,7 @@ defmodule VoxelRegion.FinePrefabWorldTest do
   alias VoxelRegion.{Prefab,World}
   alias VoxelRegion.TestSupport.{Actor,Source}
   @path Path.expand("../../../deploy/gameplay/qinglan",__DIR__)
-  @id Base.decode16!("55cdd98aaeb431e64871e4fc3bffba1556f0dd427d68fe290552da809d41c5e0",case: :lower)
+  @id Base.decode16!("5508382e9bcd9f2706e517a1606b961747b6f4180e7b5fb4925ec4a1851fdf54",case: :lower)
   @solid_id VoxelRegion.Prefab.Fine.solid_id()
   @solid_alt_id VoxelRegion.Prefab.Fine.solid_alt_id()
   @a {14,8,16}
@@ -38,7 +38,7 @@ defmodule VoxelRegion.FinePrefabWorldTest do
     assert {:ok,leaf}=Prefab.decode(bytes)
     assert Prefab.encode(leaf)==bytes
     assert {:error,:fine_unsupported}=World.publish_prefab(c.w,c.actor,bytes,"fine")
-    assert length(World.published_prefabs(c.w))==2
+    assert length(World.published_prefabs(c.w))==3
     for o <- 0..23 do
       assert {:ok,cells}=World.prefab_cells(c.w,@id,{-16,16,-16},o)
       assert length(cells)==14

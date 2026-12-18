@@ -177,7 +177,7 @@ defmodule VoxelRegion.World.Definitions do
   # 已知定义也必须核对包内原文。未知 Fine 不能走普通运行时导入。
   defp validate_sources(incoming,known) do
     if Enum.all?(incoming,fn
-      {key,<<"VXPD",10::32-little,_::binary>>=bytes} ->
+      {key,<<"VXPD",11::32-little,_::binary>>=bytes} ->
         Prefab.Fine.official?(key) and Map.has_key?(known,key) and :crypto.hash(:sha256,bytes)==key
       {key,_} -> not Prefab.Fine.official?(key)
     end),do: :ok,else: {:error,:fine_unsupported}

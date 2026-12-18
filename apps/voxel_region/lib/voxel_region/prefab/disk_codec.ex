@@ -13,10 +13,15 @@ defmodule VoxelRegion.Prefab.DiskCodec do
   @disk_version 1
   @zstd_opts %{compressionLevel: 12}
 
-  @doc "将合法 `VXPD` v1–v4 压缩为 `VXPZ`，v5–v10 直接写入完整原字节。"
+  @doc "将合法 `VXPD` v1–v4 与 v10 压缩为 `VXPZ`，v5–v9（机构）与 v11（精细叶）直接写入完整原字节。"
   @spec encode(binary()) :: {:ok, binary()} | {:error, :invalid_prefab_disk_format}
-  def encode(<<"VXPD", version::32-little, rest::binary>>) when version in 1..4 do
+  def encode(<<"VXPD", version::32-little, rest::binary>>) when version in [1, 2, 3, 4, 10] do
     with {:ok, parts} <- split_vxpd(version, rest) do
+      action_tail =
+        if version == 10,
+          do: [<<byte_size(parts.actions)::32-little>>, parts.actions],
+          else: []
+
       raw =
         IO.iodata_to_binary([
           <<version::8>>,
@@ -28,6 +33,7 @@ defmodule VoxelRegion.Prefab.DiskCodec do
           pack_cells(parts.macros),
           <<parts.bind_count::32-little>>,
           parts.bindings
+          | action_tail
         ])
 
       compressed = :zstd.compress(raw, @zstd_opts) |> IO.iodata_to_binary()
@@ -35,8 +41,8 @@ defmodule VoxelRegion.Prefab.DiskCodec do
     end
   end
 
-  # 小型机构定义直接保留完整尾段，读取沿用原始字节分支。
-  def encode(<<"VXPD", version::32-little, _::binary>> = bytes) when version in 5..10,
+  # 小型机构定义（v5..v9）与独立精细叶（v11）直接保留完整原字节，读取沿用原始字节分支。
+  def encode(<<"VXPD", version::32-little, _::binary>> = bytes) when version in 5..9 or version == 11,
     do: {:ok, bytes}
 
   def encode(_), do: {:error, :invalid_prefab_disk_format}
@@ -139,7 +145,25 @@ defmodule VoxelRegion.Prefab.DiskCodec do
            attachments: att,
            macros: macros,
            bind_count: b,
-           bindings: bindings
+           bindings: bindings,
+           actions: <<>>
+         }}
+
+      {10,
+       <<a::32-little, att::binary-size(a * 21), m::32-little, macros::binary-size(m * 14),
+         b::32-little, bindings::binary-size(b * 4), actions::binary>>}
+      when byte_size(actions) > 0 ->
+        {:ok,
+         %{
+           cells: cells,
+           child_count: c,
+           children: children,
+           att_count: a,
+           attachments: att,
+           macros: macros,
+           bind_count: b,
+           bindings: bindings,
+           actions: actions
          }}
 
       _ ->
@@ -149,24 +173,24 @@ defmodule VoxelRegion.Prefab.DiskCodec do
 
   defp split_vxpd(_, _), do: {:error, :invalid_prefab_disk_format}
 
-  defp rebuild_vxpd(<<version::8, rest::binary>>) when version in 1..4 do
+  defp rebuild_vxpd(<<version::8, rest::binary>>) when version in [1, 2, 3, 4, 10] do
     with {:ok, cell_count, cells_bin, rest} <- unpack_cells(rest),
          <<c::32-little, children::binary-size(c * 49), a::32-little, att::binary-size(a * 21),
            rest::binary>> <- rest,
          {:ok, macro_count, macros_bin, rest} <- unpack_cells(rest),
-         <<b::32-little, bindings::binary-size(b * 4)>> <- rest do
+         <<b::32-little, bindings::binary-size(b * 4), tail_rest::binary>> <- rest do
       tail =
-        case version do
-          1 when a == 0 and macro_count == 0 and b == 0 ->
+        case {version, tail_rest} do
+          {1, <<>>} when a == 0 and macro_count == 0 and b == 0 ->
             []
 
-          2 when macro_count == 0 and b == 0 ->
+          {2, <<>>} when macro_count == 0 and b == 0 ->
             [<<a::32-little>>, att]
 
-          3 when b == 0 ->
+          {3, <<>>} when b == 0 ->
             [<<a::32-little>>, att, <<macro_count::32-little>>, macros_bin]
 
-          4 ->
+          {4, <<>>} ->
             [
               <<a::32-little>>,
               att,
@@ -174,6 +198,17 @@ defmodule VoxelRegion.Prefab.DiskCodec do
               macros_bin,
               <<b::32-little>>,
               bindings
+            ]
+
+          {10, <<act_len::32-little, actions::binary-size(act_len)>>} when act_len > 0 ->
+            [
+              <<a::32-little>>,
+              att,
+              <<macro_count::32-little>>,
+              macros_bin,
+              <<b::32-little>>,
+              bindings,
+              actions
             ]
 
           _ ->

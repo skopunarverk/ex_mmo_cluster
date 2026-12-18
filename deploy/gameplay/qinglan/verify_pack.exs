@@ -1,5 +1,5 @@
 # 在 apps/voxel_region 执行 mix run --no-start ../../deploy/gameplay/qinglan/verify_pack.exs
-# 仅作者重建时追加 --build，使用同级 Voxim 的冻结发布目录。
+# 单独生成作业炉追加 --build-furnace。全包重建 --build 使用同级 Voxim 的冻结发布目录。
 alias VoxelRegion.Prefab
 alias VoxelRegion.Prefab.{Catalog, DiskCodec}
 dir = Path.join(__DIR__, "prefabs")
@@ -8,7 +8,13 @@ manifest = Path.join(dir, "manifest.json")
 hex = fn bytes -> Base.encode16(bytes, case: :lower) end
 sha = fn bytes -> hex.(:crypto.hash(:sha256, bytes)) end
 
-roots = [{"stone_hearth_forge.vxpd", "石砌熔炼锻炉", 24}, {"ore_wash_sluice.vxpd", "简易洗矿溜槽", 49}]
+furnace = "stone_smelting_furnace.vxpd"
+
+roots = [
+  {"stone_hearth_forge.vxpd", "石砌熔炼锻炉", 24},
+  {"ore_wash_sluice.vxpd", "简易洗矿溜槽", 49},
+  {furnace, "石砌熔炼锻炉（作业版）", 24}
+]
 
 fines = [
   {"fine64_decor.vxpd", "青石拱门", Prefab.Fine.id(), 2124, 14, 1},
@@ -16,6 +22,22 @@ fines = [
   {"fine64_solid_alt.vxpd", "阶梯石墩", Prefab.Fine.solid_alt_id(), 45056, 88, 0}
 ]
 ore_sense = VoxelRegion.World.Items.starter_prospect_tool()
+
+# 清岚五档采掘硬度与血量表（严格复用既有 max(0, power - defense) * multiplier 权威公式，不改冻结基础目录与线协议）。
+mining_tiers = %{
+  # 软土/表层覆盖（徒手 2 击 / 1.0 s，铜镐 1 击）
+  1 => {50, 2}, 2 => {50, 2}, 3 => {50, 2}, 4 => {50, 2}, 5 => {50, 2}, 6 => {50, 2}, 7 => {50, 2}, 8 => {50, 2},
+  # 木质（徒手 3 击）
+  19 => {70, 2}, 49 => {70, 2},
+  # 常见岩层与煤矿（徒手 5 击，石镐 4 击，铜镐 2 击）
+  9 => {100, 10}, 10 => {100, 10}, 11 => {100, 10}, 12 => {100, 10}, 14 => {100, 10}, 15 => {100, 10},
+  # 坚岩与初阶铜矿（徒手 9 击，石镐 6 击，铜镐 2 击）
+  13 => {120, 16}, 16 => {120, 16}, 89 => {120, 16},
+  # 深层铁矿与富铜（徒手 27 击，石镐 14 击，铜镐 3 击）
+  17 => {160, 24}, 90 => {160, 24},
+  # 深层珍稀与锻造金属（徒手 0 伤 :ineffective_tool，石镐可慢凿，铜镐 5 击）
+  18 => {200, 32}, 23 => {200, 32}, 24 => {200, 32}, 40 => {200, 32}
+}
 
 if System.argv() == ["--build"] do
   digest = "d895178a66784aba51c15da909ad6d6c0a546d1488f5923f6fb054318ad08199"
@@ -32,6 +54,14 @@ if System.argv() == ["--build"] do
 
   data =
     Jason.decode!(raw)
+    |> Map.update!("materials", fn mats ->
+      Enum.map(mats, fn mat ->
+        case Map.get(mining_tiers, mat["material_id"]) do
+          {hp, defn} -> Map.merge(mat, %{"max_hp_per_macro" => hp, "defense" => defn})
+          nil -> mat
+        end
+      end)
+    end)
     |> Map.put("items", MmoContracts.Items.default_raw_items())
     |> Map.update!("tags", &(&1 ++ [Map.take(ore_sense, ["id", "display_name"])]))
     |> Map.update!("tools", fn tools ->
@@ -57,24 +87,379 @@ if System.argv() == ["--build"] do
       for(x <- [-1, 1], z <- -2..2, do: {{x, 1, z}, 19}) ++
       for x <- [-1, 1], z <- [-2, 2], do: {{x, 0, z}, 11}
 
-  rows =
-    for {{file, name, _}, macros} <- Enum.zip(roots, [forge, sluice]) do
-      bytes = Prefab.encode(%{cells: [], macro_cells: macros, children: []})
-      File.write!(Path.join(dir, file), DiskCodec.encode!(bytes))
-      %{"file" => file, "name" => name}
-    end
+  for {{file, _, _}, macros} <- Enum.zip(roots, [forge, sluice]) do
+    bytes = Prefab.encode(%{cells: [], macro_cells: macros, children: []})
+    File.write!(Path.join(dir, file), DiskCodec.encode!(bytes))
+  end
 
+  rows = for {file, name, _} <- roots, do: %{"file" => file, "name" => name}
   fine_rows = for {file, name, _, _, _, _} <- fines, do: %{"file" => file, "name" => name}
   File.write!(manifest, Jason.encode!(rows ++ fine_rows, pretty: true) <> "\n")
+end
+
+if System.argv() in [["--build"], ["--build-furnace"]] do
+  # 日式西幻 / 欧式奇幻石砌微格熔炼锻炉（宏格热核主体 + 薄壳 1/8 m 微格立面 + 4 条 VXPD v10 绑定）：
+  # - 宏格承重与热核（23 宏格）：中心煤膛 (0,1,0) + 上腔矿室 (0,2,0) 由五面三合土 81 锁热，右侧 (1,1,0) 为唯一外露铜锻台
+  #   （三面灰砖 55 保温、顶面三合土 81、正面敞开石拱工位）；实心基座与四隅石柱直接用宏格，减少冗余热节点与建造消耗。
+  # - 薄壳微格外观：阶梯花岗岩地台与灰坑小龛、深凹石拱与耐热暗铁观火栅（RoofTile 48 耐热百万 K，12/64 透空兼顾
+  #   真实见火、防洒料与 ~2000 K 煤温平衡）、左侧锻铁壁灯（2×2×2 荧光石）与铆钉铁箍、右侧锻台石拱与阶梯斜扶壁、
+  #   悬挑石牛腿壁炉台、铁箍坩埚门浮雕、八层收分烟罩、隅石烟囱、四面哥特拱窗排烟塔与深灰板岩尖顶铜刹。
+  coal = [{0, 1, 0}]
+  ore = [{0, 2, 0}]
+
+  shell = [
+    # Y = 0 承重基座与双前柱脚（后底敞开加快煤底与煤背停火散热）
+    {{-1, 0, -1}, 46},
+    {{1, 0, -1}, 46},
+    {{-1, 0, 0}, 46},
+    {{0, 0, 0}, 46},
+    {{1, 0, 0}, 55},
+    {{2, 0, 0}, 46},
+    # Y = 1 左砌石柱、煤膛两侧（左灰褐砌石 46、右外露铜锻台 24）、右灰砖保温护壁与后壁
+    {{-1, 1, -1}, 46},
+    {{-1, 1, 0}, 46},
+    {{1, 1, 0}, 24},
+    {{2, 1, 0}, 55},
+    {{0, 1, 1}, 46},
+    {{1, 1, 1}, 55},
+    # Y = 2 四实心转角砌石柱 + 矿室四面三合土绝热内衬
+    {{-1, 2, -1}, 46},
+    {{1, 2, -1}, 46},
+    {{-1, 2, 1}, 46},
+    {{1, 2, 1}, 46},
+    {{0, 2, -1}, 81},
+    {{-1, 2, 0}, 81},
+    {{1, 2, 0}, 81},
+    {{0, 2, 1}, 81},
+    # Y = 3 矿室顶盖三合土绝热内衬
+    {{0, 3, 0}, 81}
+  ]
+
+  reserved_macros = MapSet.new(Enum.map(shell, &elem(&1, 0)) ++ coal ++ ore)
+
+  put_box = fn acc, xs, ys, zs, mat ->
+    for x <- xs, y <- ys, z <- zs, reduce: acc do
+      m -> Map.put(m, {x, y, z}, mat)
+    end
+  end
+
+  del_box = fn acc, xs, ys, zs ->
+    for x <- xs, y <- ys, z <- zs, reduce: acc do
+      m -> Map.delete(m, {x, y, z})
+    end
+  end
+
+  # 材质常量（全部位于正式青岚白名单 VOXIM_PRODUCTION_MATERIALS）
+  masonry = 46
+  dressed = 47
+  iron = 48
+  brick = 55
+  copper = 24
+  glow = 23
+
+  micro = %{}
+
+  # 1. Y = 0 阶梯石砌基座（深灰板岩踢脚 + 灰褐砌石台基）、前炉台挑檐与中央灰坑拱龛（薄壳轻热容）
+  micro =
+    micro
+    # 中央 (0,0,-1) 灰坑壁龛：深灰板岩底阶、砌石台基、左右雕石墩、顶面炉台石板与暗铁薄背板
+    |> put_box.(0..7, 0..0, -9..-6, iron)
+    |> put_box.(0..7, 1..1, -9..-6, masonry)
+    |> put_box.(0..0, 2..6, -8..-6, dressed)
+    |> put_box.(7..7, 2..6, -8..-6, dressed)
+    |> put_box.(1..6, 2..5, -5..-5, iron)
+    |> put_box.(0..7, 6..7, -9..-5, dressed)
+    |> put_box.(1..6, 5..5, -8..-7, dressed)
+    # 左右前侧底圈阶梯台基（底层深灰板岩 48 压脚，上层灰褐砌石 46 过渡）
+    |> put_box.(-9..-1, 0..0, -10..-9, iron)
+    |> put_box.(0..7, 0..0, -10..-10, iron)
+    |> put_box.(8..16, 0..0, -10..-9, iron)
+    |> put_box.(16..24, 0..0, -1..-1, iron)
+    |> put_box.(-9..-9, 0..0, -8..7, iron)
+    |> put_box.(24..24, 0..0, 0..7, iron)
+    |> put_box.(-9..-1, 1..1, -10..-9, masonry)
+    |> put_box.(0..7, 1..1, -10..-10, masonry)
+    |> put_box.(8..16, 1..1, -10..-9, masonry)
+    |> put_box.(16..24, 1..1, -1..-1, masonry)
+    |> put_box.(-9..-9, 1..1, -8..7, masonry)
+    |> put_box.(24..24, 1..1, 0..7, masonry)
+    # 后外角双细长雕石落柱（位于外角 z 14..15，距煤背与左墙留空，零热学影响且 360° 稳固落地）
+    |> put_box.(-8..-7, 0..0, 14..15, iron)
+    |> put_box.(-8..-7, 1..15, 14..15, dressed)
+    |> put_box.(-8..-7, 14..15, 10..13, dressed)
+    |> put_box.(14..15, 0..0, 14..15, iron)
+    |> put_box.(14..15, 1..7, 14..15, dressed)
+    # 炉台腰线挑檐（y = 7，绕炉前侧）
+    |> put_box.(-9..-1, 7..7, -9..-9, dressed)
+    |> put_box.(8..16, 7..7, -9..-9, dressed)
+    |> put_box.(-9..-9, 7..7, -8..7, dressed)
+    |> put_box.(24..24, 7..7, 0..7, dressed)
+    |> put_box.(16..23, 7..7, -1..-1, dressed)
+    |> put_box.(16..23, 7..7, 8..8, dressed)
+
+  # 2. 正面深凹石拱与耐热暗铁观火门（宏格 (0,1,-1)，x 0..7, y 8..15, z -8..-1）
+  # z = -1 为 1 微格薄暗铁膛板（RoofTile 48 耐热百万 K，轻热容），中央开 2×2 醒目火心观火口（4/64 透空）
+  micro =
+    micro
+    |> put_box.(0..7, 8..15, -1..-1, iron)
+    |> del_box.(3..4, 10..11, -1..-1)
+    # 外层深凹半圆雕石拱券（z -8..-6，薄拱深腔强立体感）
+    |> then(fn m ->
+      for x <- 0..7, y <- 8..15, z <- -8..-6, reduce: m do
+        acc ->
+          dx = x - 3.5
+          dy = y - 10.5
+          r2 = dx * dx + dy * dy
+          in_opening = x in 1..6 and y >= 9 and (y <= 10 or r2 < 7.5)
+
+          cond do
+            in_opening ->
+              acc
+
+            y == 8 ->
+              Map.put(acc, {x, y, z}, iron)
+
+            (x in [0, 7] and y <= 12) or (y >= 11 and r2 <= 14.5) ->
+              Map.put(acc, {x, y, z}, dressed)
+
+            true ->
+              Map.put(acc, {x, y, z}, masonry)
+          end
+      end
+    end)
+    # 拱腔四边内衬暗铁连接框（z -5..-2，闭合缝隙且外框清晰衬托中央 2×2 火心）
+    |> put_box.(0..7, 8..8, -5..-2, iron)
+    |> put_box.(0..0, 9..15, -5..-2, iron)
+    |> put_box.(7..7, 9..15, -5..-2, iron)
+    |> put_box.(1..6, 15..15, -5..-2, iron)
+    # 观火口两侧立铁柱装饰（z = -2，强化欧式铁匠炉门层次）
+    |> put_box.(2..2, 9..12, -2..-2, iron)
+    |> put_box.(5..5, 9..12, -2..-2, iron)
+    |> put_box.(2..5, 12..12, -2..-2, iron)
+    # 凸出雕石拱心石（z = -9）与暗铁拱脚饰钉
+    |> put_box.(3..4, 14..15, -9..-9, dressed)
+    |> put_box.(0..0, 11..11, -9..-9, iron)
+    |> put_box.(7..7, 11..11, -9..-9, iron)
+
+  # 3. 左侧砌石柱外饰：隅石壁柱、锻铁箍带与铆钉、悬挑锻铁荧光石壁灯（挂于凉区 (-1,1,-2)）
+  micro =
+    micro
+    # 左角交替隅石装饰（1 微格薄贴）
+    |> put_box.(-9..-9, 8..9, -8..-7, dressed)
+    |> put_box.(-9..-9, 12..13, -8..-7, dressed)
+    |> put_box.(-8..-7, 8..9, -9..-9, dressed)
+    |> put_box.(-8..-7, 12..13, -9..-9, dressed)
+    # 水平锻铁箍带与双铜铆钉
+    |> put_box.(-9..-1, 11..11, -9..-9, iron)
+    |> put_box.(-9..-9, 11..11, -8..7, iron)
+    |> put_box.(-6..-6, 11..11, -9..-9, copper)
+    |> put_box.(-2..-2, 11..11, -9..-9, copper)
+    # 悬挑锻铁笼壁灯（2×2×2 = 8 枚荧光石灯芯，挂于左柱前上方）
+    |> put_box.(-5..-4, 15..15, -11..-9, iron)
+    |> put_box.(-5..-4, 14..14, -11..-11, iron)
+    |> put_box.(-6..-3, 13..13, -12..-9, iron)
+    |> put_box.(-6..-3, 10..10, -12..-9, iron)
+    |> put_box.(-6..-6, 11..12, -12..-12, iron)
+    |> put_box.(-3..-3, 11..12, -12..-12, iron)
+    |> put_box.(-6..-6, 11..12, -9..-9, iron)
+    |> put_box.(-3..-3, 11..12, -9..-9, iron)
+    |> put_box.(-5..-4, 11..12, -11..-10, glow)
+
+  # 4. 右侧外露铜锻台拱门工位（宏格 (1,1,-1) 中央留 5×4 精致锻造口，保温提速且清晰直视并操作铜锻台 (1,1,0)）与右斜扶壁
+  micro =
+    micro
+    # 锻台拱门石框与加厚锻台铁护台（保留中央 x 9..13, y 10..13 宽 62.5 cm × 高 50 cm 敞开见铜）
+    |> put_box.(8..8, 8..15, -8..-6, dressed)
+    |> put_box.(14..15, 8..15, -8..-6, dressed)
+    |> put_box.(8..15, 14..15, -8..-6, dressed)
+    |> put_box.(9..9, 13..13, -8..-6, dressed)
+    |> put_box.(13..13, 13..13, -8..-6, dressed)
+    |> put_box.(15..15, 8..15, -5..-3, masonry)
+    # 锻台前沿双层锻铁护台（y 8..9，既像真实铁匠砧座护沿又减少无谓辐射泄热）
+    |> put_box.(8..14, 8..9, -8..-6, iron)
+    # 右扶壁 (2,1,0) 轻量化转角隅石、铁箍与顶部阶梯斜坡石帽（y 16..20）
+    |> put_box.(22..23, 8..15, -1..-1, dressed)
+    |> put_box.(16..23, 11..11, -1..-1, iron)
+    |> put_box.(24..24, 11..11, 0..7, iron)
+    |> put_box.(16..23, 11..11, 8..8, iron)
+    |> put_box.(16..24, 16..16, -1..8, dressed)
+    |> put_box.(16..21, 17..17, 0..7, dressed)
+    |> put_box.(16..19, 18..18, 0..7, masonry)
+    |> put_box.(16..17, 19..19, 0..7, dressed)
+    # 背面悬挑石牛腿（承托上层后角，同时保持 (0,1,1) 与 (-1,1,0) 后侧大面积通风快冷）
+    |> put_box.(-8..-5, 14..15, 8..13, dressed)
+    |> put_box.(-8..-6, 12..13, 8..10, dressed)
+    |> put_box.(14..15, 8..15, 16..16, dressed)
+    |> put_box.(0..15, 11..11, 16..16, iron)
+
+  # 5. 上腔熔炼窑体、悬挑石牛腿壁炉台与锻铁坩埚门浮雕（Y = 2，薄壳完全遮盖三合土 81）
+  micro =
+    micro
+    # 四枚雕石牛腿（corbels）与正面悬挑石壁炉台（z -11..-9）
+    |> put_box.(-7..-6, 16..16, -10..-9, dressed)
+    |> put_box.(-1..0, 16..16, -10..-9, dressed)
+    |> put_box.(7..8, 16..16, -10..-9, dressed)
+    |> put_box.(13..14, 16..16, -10..-9, dressed)
+    |> put_box.(-9..16, 17..17, -11..-9, dressed)
+    # 正面薄石砖包覆（1 微格厚，完全遮盖 {0,2,-1}=81 并统一立面质感）
+    |> put_box.(-8..15, 18..22, -9..-9, masonry)
+    |> put_box.(-6..-2, 18..22, -9..-9, brick)
+    |> put_box.(9..13, 18..22, -9..-9, brick)
+    |> put_box.(-8..-7, 18..22, -9..-9, dressed)
+    |> put_box.(14..15, 18..22, -9..-9, dressed)
+    # 中央锻铁坩埚投矿门浮雕 + 铜把手与铆钉
+    |> put_box.(1..6, 18..22, -10..-10, iron)
+    |> put_box.(2..5, 19..21, -10..-10, brick)
+    |> put_box.(1..6, 20..20, -10..-10, iron)
+    |> put_box.(3..4, 20..20, -11..-11, copper)
+    |> put_box.(2..5, 22..22, -10..-10, dressed)
+    # 左右背面 1 微格薄壁包覆（完全遮盖三合土 81）+ 檐口与水平铁箍
+    |> put_box.(-9..16, 23..23, -10..-9, dressed)
+    |> put_box.(-9..16, 23..23, 16..16, dressed)
+    |> put_box.(-9..-9, 16..23, -8..15, masonry)
+    |> put_box.(-9..-9, 17..17, -8..15, dressed)
+    |> put_box.(-9..-9, 23..23, -8..15, dressed)
+    |> put_box.(-9..-9, 20..20, -8..15, iron)
+    |> put_box.(16..16, 16..23, -8..15, masonry)
+    |> put_box.(16..16, 17..17, -8..15, dressed)
+    |> put_box.(16..16, 23..23, -8..15, dressed)
+    |> put_box.(16..16, 20..20, -8..15, iron)
+    |> put_box.(-8..15, 16..22, 16..16, masonry)
+    |> put_box.(-8..15, 17..17, 16..16, dressed)
+    |> put_box.(-8..15, 20..20, 16..16, iron)
+
+  # 6. 八层平滑收分薄壳烟罩（Y = 3，y ∈ 24..31，1 微格薄壁环绕中心宏格 (0,3,0)=81）
+  micro =
+    for y <- 24..31, reduce: micro do
+      acc ->
+        dy = y - 24
+        lo = -8 + round(dy * 0.9)
+        hi = 15 - round(dy * 0.9)
+
+        for x <- lo..hi, z <- lo..hi,
+            x == lo or x == hi or z == lo or z == hi,
+            reduce: acc do
+          m ->
+            at_corner = (x <= lo + 1 or x >= hi - 1) and (z <= lo + 1 or z >= hi - 1)
+
+            mat =
+              cond do
+                y == 24 -> dressed
+                y == 28 and at_corner -> copper
+                y == 28 -> iron
+                at_corner -> dressed
+                rem(y, 2) == 0 -> masonry
+                true -> brick
+              end
+
+            Map.put(m, {x, y, z}, mat)
+        end
+    end
+
+  # 7. 隅石烟囱柱（Y = 4，y ∈ 32..39，外径 10×10 微格薄壁空心烟道）
+  micro =
+    for y <- 32..39,
+        x <- -1..8,
+        z <- -1..8,
+        x == -1 or x == 8 or z == -1 or z == 8,
+        reduce: micro do
+      acc ->
+        at_corner = (x <= 0 or x >= 7) and (z <= 0 or z >= 7)
+
+        mat =
+          cond do
+            y in 38..39 -> dressed
+            y == 35 -> iron
+            at_corner and rem(div(y - 32, 2), 2) == 0 -> dressed
+            at_corner -> masonry
+            true -> brick
+          end
+
+        Map.put(acc, {x, y, z}, mat)
+    end
+    # 烟囱颈部外挑雕石檐口（y 38..39）
+    |> put_box.(-2..9, 38..39, -2..-2, dressed)
+    |> put_box.(-2..9, 38..39, 9..9, dressed)
+    |> put_box.(-2..-2, 38..39, -1..8, dressed)
+    |> put_box.(9..9, 38..39, -1..8, dressed)
+
+  # 8. 四面哥特拱窗排烟塔 + 深灰板岩四坡尖顶帽 + 铜刹尖（Y = 5，y ∈ 40..51）
+  micro =
+    micro
+    # 四角雕石柱（y 40..44，四面中央留 4×4 敞开排烟拱窗）
+    |> put_box.(-1..1, 40..44, -1..1, dressed)
+    |> put_box.(6..8, 40..44, -1..1, dressed)
+    |> put_box.(-1..1, 40..44, 6..8, dressed)
+    |> put_box.(6..8, 40..44, 6..8, dressed)
+    # 拱窗过梁与拱肩（y 43..44）
+    |> put_box.(-1..8, 44..44, -1..0, dressed)
+    |> put_box.(-1..8, 44..44, 7..8, dressed)
+    |> put_box.(-1..0, 44..44, -1..8, dressed)
+    |> put_box.(7..8, 44..44, -1..8, dressed)
+    |> put_box.(2..2, 43..43, -1..-1, dressed)
+    |> put_box.(5..5, 43..43, -1..-1, dressed)
+    |> put_box.(2..2, 43..43, 8..8, dressed)
+    |> put_box.(5..5, 43..43, 8..8, dressed)
+    |> put_box.(-1..-1, 43..43, 2..2, dressed)
+    |> put_box.(-1..-1, 43..43, 5..5, dressed)
+    |> put_box.(8..8, 43..43, 2..2, dressed)
+    |> put_box.(8..8, 43..43, 5..5, dressed)
+    # 深灰板岩四坡雨帽（y 45..48，底部空心罩盖）
+    |> put_box.(-2..9, 45..45, -2..9, iron)
+    |> del_box.(1..6, 45..45, 1..6)
+    |> put_box.(0..7, 46..46, 0..7, iron)
+    |> del_box.(2..5, 46..46, 2..5)
+    |> put_box.(1..6, 47..47, 1..6, iron)
+    |> put_box.(2..5, 48..48, 2..5, iron)
+    # 铜角饰与对称铜尖顶刹（y 49..50）
+    |> put_box.(-2..-2, 45..45, -2..-2, copper)
+    |> put_box.(9..9, 45..45, -2..-2, copper)
+    |> put_box.(-2..-2, 45..45, 9..9, copper)
+    |> put_box.(9..9, 45..45, 9..9, copper)
+    |> put_box.(3..4, 49..50, 3..4, copper)
+
+  # 清除任何落入宏格核心或空腔的微格（严格零 macro_micro 重叠）
+  cells =
+    for {{x, y, z}, mat} <- micro,
+        not MapSet.member?(
+          reserved_macros,
+          {Integer.floor_div(x, 8), Integer.floor_div(y, 8), Integer.floor_div(z, 8)}
+        ),
+        do: {{x, y, z}, mat}
+
+  actions = [
+    %{action: :fill, filter: :fuel, label: "加燃料", triggers: [{0, 1, -1}], cells: coal},
+    %{action: :fill, filter: :smeltable, label: "投矿料", triggers: [{0, 2, -2}], cells: ore},
+    %{action: :ignite, filter: :fuel, label: "炉火", triggers: [{0, 1, -1}], cells: coal},
+    %{action: :take, filter: :smelt_product, label: "取成品", triggers: [{0, 2, -2}], cells: ore}
+  ]
+
+  bytes = Prefab.encode(%{cells: cells, macro_cells: shell, children: [], action_bindings: actions})
+  File.write!(Path.join(dir, furnace), DiskCodec.encode!(bytes))
 end
 
 props = VoxelRegion.Damage.load(path)
 ^ore_sense = props.tools[25]
 true = Jason.decode!(props.raw_bytes)["items"] == MmoContracts.Items.default_raw_items()
 %{"action" => "ore.sort", "sluice_core_materials" => [49]} = props.tools[24]
+# 校验五档硬度与徒手→石镐→铜镐阶梯单调生效（金矿徒手 0 伤、石镐可敲、铜镐 5 击破）
+for {mid, {hp, defn}} <- mining_tiers do
+  %{"max_hp_per_macro" => ^hp, "defense" => ^defn} = props.materials[mid]
+end
+
+bare_pick = props.tools[1]
+{:ok, stone_design} = MmoContracts.Items.design(props.items, 1)
+{:ok, copper_design} = MmoContracts.Items.design(props.items, 2)
+stone_pick = Map.put(bare_pick, "power", MmoContracts.Items.derive_stats(props.items, stone_design, [{"head", 11}]).power)
+copper_pick = Map.put(bare_pick, "power", MmoContracts.Items.derive_stats(props.items, copper_design, [{"head", 24}]).power)
+true = VoxelRegion.Damage.amount(props.materials[18], bare_pick, 0) == 0.0
+true = VoxelRegion.Damage.amount(props.materials[18], stone_pick, 0) > 0.0
+true = ceil(props.materials[18]["max_hp_per_macro"] / VoxelRegion.Damage.amount(props.materials[18], copper_pick, 0)) == 5
+true = ceil(props.materials[17]["max_hp_per_macro"] / VoxelRegion.Damage.amount(props.materials[17], copper_pick, 0)) == 3
+true = VoxelRegion.Damage.amount(props.materials[88], copper_pick, 0) == 0.0
 {:ok, catalog, system, published} = Catalog.open_with_roots(dir, nil)
-5 = map_size(catalog)
-5 = length(published)
+true = map_size(catalog) == length(roots) + length(fines)
+true = length(published) == length(roots) + length(fines)
 for {file, fine_name, expected_id, expected_n, expected_bricks, expected_flags} <- fines do
   %{publisher: 0, id: ^expected_id, name: ^fine_name} = Enum.find(published, &(&1.id == expected_id))
   fine = Map.fetch!(catalog, expected_id)
@@ -101,7 +486,7 @@ end
 
 # 包摘要为按相对路径升序排列的 sha256sum 清单（含末尾 LF）的 SHA-256。
 files = [path, manifest | Path.wildcard(Path.join(dir, "*.vxpd"))]
-7 = length(files)
+true = length(files) == length(roots) + length(fines) + 2
 
 sums =
   for file <- Enum.sort(files), into: "" do

@@ -1,11 +1,12 @@
 defmodule VoxelRegion.Prefab do
-  @moduledoc "全局系统功能：VXPD v1–v9 发布 DAG 与 v10 独立装饰叶；micro、宏格和初始附件共用 preorder occurrence，实际状态归 World。"
-  alias MmoContracts.VoxelMaterialCatalog
+  @moduledoc "全局系统功能：VXPD v1–v10 发布 DAG（含 v10 单 occurrence 局部动作绑定）与 v11 独立精细叶；micro、宏格和初始附件共用 preorder occurrence，实际状态归 World。"
+  alias MmoContracts.{BlueprintActions, VoxelMaterialCatalog}
   alias VoxelRegion.Prefab.MechanismCodec
   @runtime_limits [macro_cells: {1_048_576,:macro_cell_limit},micro_cells: {32768,:micro_cell_limit},
     nodes: {128,:node_limit},depth: {8,:depth_limit},attachment_slots: {8192,:attachment_slot_limit}]
   @runtime_bytes 24 + 14*(elem(@runtime_limits[:macro_cells],0)+elem(@runtime_limits[:micro_cells],0)) +
-    49*(elem(@runtime_limits[:nodes],0)-1) + 21*elem(@runtime_limits[:attachment_slots],0)
+    49*(elem(@runtime_limits[:nodes],0)-1) + 21*elem(@runtime_limits[:attachment_slots],0) +
+    4 + 4*256 + BlueprintActions.max_section_bytes()
   @runtime_height 828 * VoxelRegion.Spatial.micro_resolution()
 
   @doc "工作台与发布入口共用的运行时预算；作者目录不受这些预算限制。"
@@ -47,7 +48,7 @@ defmodule VoxelRegion.Prefab do
     end)
   end
 
-  @doc "草稿排序后按内容寻址。普通定义无绑定 v3、有绑定 v4，机构定义格心 v5、选面 v6、术式面灯 v7、固定热板 v8、固定指示灯 v9。"
+  @doc "草稿排序后按内容寻址。普通定义无绑定 v3、有绑定 v4、含显式作业绑定 v10；机构定义格心 v5、选面 v6、术式面灯 v7、固定热板 v8、固定指示灯 v9；独立精细叶 v11。"
   def encode(%{fine: _,raw: bytes}),do: bytes
   def encode(definition) do
     cells=Enum.sort(definition.cells)
@@ -56,8 +57,13 @@ defmodule VoxelRegion.Prefab do
     attachments=Enum.sort_by(Map.get(definition,:attachments,[]),& &1.slot)
     bindings=Enum.sort(Map.get(definition,:presentation_bindings,%{}))
     mechanism=Map.get(definition,:mechanism)
+    actions=Map.get(definition,:action_bindings,[])
+    if mechanism != nil and actions != [], do: raise(ArgumentError, "mechanism definition cannot carry action_bindings")
+    if actions != [] and not valid_action_triggers?(actions, cells, macros),
+      do: raise(ArgumentError, "action_bindings triggers must reference occupied definition cells")
     {version,tail}=cond do
       mechanism != nil -> MechanismCodec.encode(mechanism,cells,macros)
+      actions != [] -> {10, BlueprintActions.encode_section(actions)}
       bindings==[] -> {3,[]}
       true -> {4,[]}
     end
@@ -75,7 +81,7 @@ defmodule VoxelRegion.Prefab do
 
   defp encode_cells(cells),do: for({{x,y,z},m} <- cells,do: <<x::signed-little-32,y::signed-little-32,z::signed-little-32,m::16-little>>)
 
-  def decode(<<"VXPD",10::32-little,_::binary>>=bytes),do: __MODULE__.Fine.decode(bytes)
+  def decode(<<"VXPD",11::32-little,_::binary>>=bytes),do: __MODULE__.Fine.decode(bytes)
   def decode(bytes),do: decode_definition(bytes,false)
   defp decode_definition(<<"VXPD",mechanism_version::32-little,n::32-little,cells::binary-size(n*14),0::32,0::32,
       m::32-little,macros::binary-size(m*14),b::32-little,bindings::binary-size(b*4),tail::binary>>,bounded)
@@ -87,6 +93,21 @@ defmodule VoxelRegion.Prefab do
          %{macro_micro: []} <- overlaps(d.cells,d.macro_cells),
          {:ok,meta} <- MechanismCodec.decode(mechanism_version,tail,d.cells,d.macro_cells) do
       {:ok,Map.put(d,:mechanism,meta)}
+    else
+      _ -> {:error,:invalid_definition}
+    end
+  end
+  defp decode_definition(<<"VXPD",10::32-little,n::32-little,cells::binary-size(n*14),count::32-little,children::binary-size(count*49),a::32-little,attachments::binary-size(a*21),m::32-little,macros::binary-size(m*14),b::32-little,bindings::binary-size(b*4),action_tail::binary>>,bounded) when b<=65535 do
+    base=<<"VXPD",3::32-little,n::32-little,cells::binary,count::32-little,children::binary,a::32-little,attachments::binary,m::32-little,macros::binary>>
+    pairs=for <<material::16-little,presentation::16-little <- bindings>>,do: {material,presentation}
+    materials=Enum.map(pairs,&elem(&1,0))
+    with {:ok,definition} <- decode_definition(base,bounded),
+         true <- materials==Enum.sort(Enum.uniq(materials)),
+         true <- Enum.all?(pairs,fn {material,presentation}->presentation>0 and Enum.any?(definition.macro_cells,fn {_,m}->m==material end) end),
+         {:ok,actions} <- BlueprintActions.decode_section(action_tail),
+         true <- valid_action_triggers?(actions,definition.cells,definition.macro_cells) do
+      definition=if b>0,do: Map.put(definition,:presentation_bindings,Map.new(pairs)),else: definition
+      {:ok,Map.put(definition,:action_bindings,actions)}
     else
       _ -> {:error,:invalid_definition}
     end
@@ -122,6 +143,23 @@ defmodule VoxelRegion.Prefab do
   defp valid_cells?(cells) do
     coords = Enum.map(cells,&elem(&1,0))
     coords == Enum.sort(Enum.uniq(coords)) and Enum.all?(cells,fn {_,m} -> m != 0 and VoxelMaterialCatalog.valid_id?(m) end)
+  end
+
+  # 每条作业绑定的挂载块必须落在定义自身实际占用的宏格或微格所在宏格内，禁止绑在空气上。
+  defp valid_action_triggers?(actions, cells, macros) do
+    occupied =
+      MapSet.new(
+        Enum.map(macros, &elem(&1, 0)) ++
+          Enum.map(cells, fn {micro, _} -> elem(macro_slot(micro), 0) end)
+      )
+
+    Enum.all?(actions, fn
+      %{triggers: triggers} when is_list(triggers) and triggers != [] ->
+        Enum.all?(triggers, &MapSet.member?(occupied, &1))
+
+      _ ->
+        false
+    end)
   end
 
   defp decode_tail(1,<<>>,_),do: {:ok,[],[]}
@@ -172,7 +210,7 @@ defmodule VoxelRegion.Prefab do
   end
 
   defp definition_geometry(definitions,id) do
-    with {:ok,_} <- references(definitions,id,MapSet.new()),
+    with {:ok,macro_aligned} <- references(definitions,id,MapSet.new()),
            nodes = expand_definition(definitions,id,{0,0,0},0,nil,0,[]) |> elem(0),
            cells = Enum.flat_map(nodes,& &1.cells),
            macros = Enum.flat_map(nodes,& &1.macro_cells) do
@@ -190,9 +228,10 @@ defmodule VoxelRegion.Prefab do
       material_counts=material_counts(nodes,cells,macros)
       nodes = Enum.map(nodes,fn node -> %{node | cells: :erlang.term_to_binary(node.cells),macro_cells: :erlang.term_to_binary(node.macro_cells)} end)
       definition=Map.fetch!(definitions,id)
-      {:ok,%{nodes: nodes,has_macro_cells: macros != [],definition: definition,summary: summary,material_counts: material_counts,
+      {:ok,%{nodes: nodes,has_macro_cells: macro_aligned,definition: definition,summary: summary,material_counts: material_counts,
         child_ids: Enum.map(definition.children, &(:binary.copy(&1.definition_id))),
-        presentation_bindings: Map.get(definition,:presentation_bindings,%{})},
+        presentation_bindings: Map.get(definition,:presentation_bindings,%{}),
+        action_bindings: Map.get(definition,:action_bindings,[])},
         %{publishable: error==nil,error: error,overlaps: overlaps}}
     end
   end
@@ -223,7 +262,7 @@ defmodule VoxelRegion.Prefab do
   @doc "玩家草稿的唯一解码接纳边界，供异步准备先确定子id闭包。"
   def runtime_input(bytes) when is_binary(bytes) and byte_size(bytes) > @runtime_bytes,
     do: {:error,:definition_bytes_limit}
-  def runtime_input(<<"VXPD",10::32-little,_::binary>>),do: {:error,:fine_unsupported}
+  def runtime_input(<<"VXPD",11::32-little,_::binary>>),do: {:error,:fine_unsupported}
   def runtime_input(bytes) when is_binary(bytes) do
     with {:ok,definition} <- decode_definition(bytes,true),
       do: {:ok,:crypto.hash(:sha256,bytes),definition}
@@ -351,7 +390,9 @@ defmodule VoxelRegion.Prefab do
       not Map.has_key?(definitions,id) -> {:error,:definition_not_found}
       MapSet.size(path)>0 and Map.has_key?(definitions[id],:fine) -> {:error,:fine_unsupported}
       MapSet.size(path)>0 and Map.get(definitions[id],:mechanism) != nil -> {:error,:nested_mechanism}
-      true -> Enum.reduce_while(definitions[id].children,{:ok,Map.get(definitions[id],:macro_cells,[]) != []},fn child,{:ok,has_macros} ->
+      true ->
+        own_aligned = Map.get(definitions[id],:macro_cells,[]) != [] or Map.get(definitions[id],:action_bindings,[]) != []
+        Enum.reduce_while(definitions[id].children,{:ok,own_aligned},fn child,{:ok,has_macros} ->
         case references(definitions,child.definition_id,MapSet.put(path,id)) do
           {:ok,child_macros} ->
             if child_macros and not Enum.all?(Tuple.to_list(child.anchor),&(rem(&1,VoxelRegion.Spatial.micro_resolution())==0)),
@@ -427,6 +468,12 @@ defmodule VoxelRegion.Prefab do
 
   def macro_footprint(%{nodes: nodes},anchor,orientation),
     do: Enum.flat_map(nodes,&transform_macros(&1.macro_cells,anchor,orientation))
+
+  @doc "按已 8 对齐的实例锚点与 24 向朝向将局部宏格坐标列表变换为世界宏格坐标，保持声明顺序。"
+  def transform_macro_coords(local_cells,anchor,orientation) when is_list(local_cells) and orientation in 0..23 do
+    macro_anchor = anchor |> Tuple.to_list() |> Enum.map(&div(&1,VoxelRegion.Spatial.micro_resolution())) |> List.to_tuple()
+    local_cells |> Enum.map(&{&1,0}) |> footprint(macro_anchor,orientation) |> Enum.map(&elem(&1,0))
+  end
 
   defp transform_macros(cells,anchor,orientation) do
     macro_anchor = anchor |> Tuple.to_list() |> Enum.map(&div(&1,VoxelRegion.Spatial.micro_resolution())) |> List.to_tuple()

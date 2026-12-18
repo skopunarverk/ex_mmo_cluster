@@ -1220,6 +1220,19 @@ defmodule VoxelRegion.PhaseWorldTest do
     snapshot = World.material_snapshot(w, [1001], [{63, 1, 2}])
     assert snapshot.material_balances == []
     assert [%{material: 0}] = snapshot.probe_occupancy
+
+    assert {:error, :insufficient_material} =
+             World.production_intent(w, c.actor, %{
+               request_id: 1,
+               client_intent_seq: 1,
+               logical_scene_id: 1,
+               action: 1,
+               material: 20,
+               tool_id: 1,
+               coord: {63, 1, 2}
+             })
+
+    assert World.material_snapshot(w, [1001], [{63, 1, 2}]) == snapshot
   end
 
   test "paid partial latent interval, exact quantity, Ice collision and cold phase recovery", c do
@@ -1237,12 +1250,12 @@ defmodule VoxelRegion.PhaseWorldTest do
              )
 
     assert_receive {:canonical_snapshot, :phase, _}
-    assert {:ok, _} = operate(c, 13, 2)
+    assert {:ok, cooled_seq} = operate(c, 13, 2)
     water = row(c.w, {63, 1, 2})
     assert water.material == 21
     assert_in_delta water.temperature_kelvin, 273.15, 0.00001
     assert_in_delta water.phase_energy_j, 44_400_000.0, 0.001
-    assert {:ok, _} = operate(c, 13, 3)
+    assert {:ok, frozen_seq} = operate(c, 13, 3)
     frozen = observe(c.w)
     ice = row(c.w, {63, 1, 2})
     assert ice.material == 20 and ice.max_hp == 25.0
@@ -1252,10 +1265,10 @@ defmodule VoxelRegion.PhaseWorldTest do
     assert_in_delta frozen.thermal.phase_paid_j, 120_000_000.0, 0.001
     assert_in_delta frozen.thermal.phase_unused_j, 15_600_000.0, 0.001
     assert_in_delta initial + frozen.thermal.phase_supplied_j, ice.phase_energy_j, 0.001
-    assert_receive {:canonical_delta, %{transaction_seq: seq, chunks: []}}
-    assert seq == frozen.seq - 1
-    assert_receive {:canonical_delta, %{transaction_seq: seq, chunks: [chunk]}}
-    assert seq == frozen.seq and chunk.n == 128
+    # 热步可在两笔玩家操作间提交，按实际回执匹配各自的碰撞增量。
+    assert_receive {:canonical_delta, %{transaction_seq: ^cooled_seq, chunks: []}}
+    assert_receive {:canonical_delta, %{transaction_seq: ^frozen_seq, chunks: [chunk]}}
+    assert chunk.n == 128
     # x=63 => chunk-local15, y=1; exact .25m => two occupied Ice (surface_class = 2) micro layers.
     assert MmoContracts.Voxel.ChunkOccupancy.cell_at(chunk, {120, 9, 16}) == 2
     assert MmoContracts.Voxel.ChunkOccupancy.cell_at(chunk, {120, 10, 16}) == 0

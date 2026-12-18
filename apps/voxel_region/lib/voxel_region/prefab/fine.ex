@@ -35,7 +35,7 @@ defmodule VoxelRegion.Prefab.Fine do
   def official?(id), do: MapSet.member?(@official_set, id)
 
   @doc "从规范原文接纳叶。保留原字节供作者无损写回。"
-  def decode(<<"VXPD",10::32-little,1::16-little,1::32-little,k,0,n::32-little,
+  def decode(<<"VXPD",11::32-little,1::16-little,1::32-little,k,0,n::32-little,
       table::binary-size(k*2),raw::binary-size(n)>> = bytes) when k>0 do
     ids=for <<m::16-little <- table>>,do: m
     with true <- Enum.all?(ids, &VoxelMaterialCatalog.valid_id?/1),

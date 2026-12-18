@@ -1,5 +1,7 @@
 Code.require_file("../../../../voxel_region/test/support/world_fixtures.exs", __DIR__)
 
+Code.require_file("../../../../voxel_region/test/support/blueprint_fixture.exs", __DIR__)
+
 defmodule SceneServer.Movement.IntentTest do
   @moduledoc """
   只测试：`SceneServer.Movement.Intent.run/3` 的接缝——角色 owner 接纳 → 真实 `VoxelRegion.World` → 原样结果与补余额标志。
@@ -49,7 +51,13 @@ defmodule SceneServer.Movement.IntentTest do
   # 与 Prefab 发布派发测试同一份最小 VXPD v3 定义（一个材料 11 的节点）。
   @vxpd "VXPD" <> <<3::32-little, 0::32, 0::32, 0::32, 1::32-little, 0::96, 11::16-little>>
 
-  setup do
+  setup ctx do
+    if ctx[:blueprint],
+      do: VoxelRegion.TestSupport.Blueprint.setup_world(ctx),
+      else: setup_intent()
+  end
+
+  defp setup_intent do
     root = Path.join(System.tmp_dir!(), "intent_#{System.unique_integer([:positive])}")
     File.mkdir_p!(root)
     on_exit(fn -> File.rm_rf!(root) end)
@@ -243,6 +251,41 @@ defmodule SceneServer.Movement.IntentTest do
 
     assert id == :crypto.hash(:sha256, @vxpd)
     assert World.published_prefabs(c.world) == [{@cid, "intent", @vxpd}]
+  end
+
+  @tag :blueprint
+  test "蓝图装填携带和平区旁观者胶囊，World 拒绝埋人", c do
+    c =
+      VoxelRegion.TestSupport.Blueprint.install(c, [{:fill, 19, [{0, 1, 0}]}], %{19 => 2_097_152})
+
+    ctx = %{
+      id: 2002,
+      position: {1.5, 2.5, 1.5},
+      profile: %{radius: 0.35, half_height: 0.9},
+      sim_tick: 1,
+      status: :alive
+    }
+
+    other = start_supervised!({Owner, %{hit_context: ctx}})
+    scene = start_supervised!({PeacefulScene, [other]})
+    actor = VoxelRegion.TestSupport.Blueprint.actor(@cid, self(), %{scene: scene})
+    session = %{player: actor.player, identity: actor.identity, world_ref: c.w, cid: @cid}
+
+    request = %{
+      request_id: 2,
+      client_intent_seq: 2,
+      logical_scene_id: 1,
+      instance_id: c.id,
+      action_index: 0,
+      material: 19,
+      extinguish: false
+    }
+
+    assert {{:error, :occupied_by_body}, true} =
+             Intent.run(session, {:voxel_blueprint_action_intent, request}, %{
+               received_us: 2_000_000,
+               clock_node: node()
+             })
   end
 
   test "和平区 Intent 经 Scene.burst_candidates 采集自身与他人胶囊：自埋/埋人拒绝并记 coord，邻格放行", c do

@@ -36,8 +36,8 @@ defmodule MmoContracts.Session.Codec do
   #           国家主权 32 m 分区、主权核心（SovHub）、公会宣战与心血保护（67..70）；
   #           结构快照追加 RGB444 与贴面编号，状态增量追加 RGB444；既有帧布局不变。
   # Hello 70：48 Session.ProspectResult 升级为多格显像 world_seq/duration_ms/radius_m/cells，其余帧字节布局不变。
-  # Hello 71：保留多格探矿，新增 VXRE/14。
-  # Hello 72：升级 VXRF/15（统一局部格破坏 local_damage 位图 + Fine64 Solid 条件 live_mask）。
+  # Hello 71：体素可靠流新增 0x89 `VoxelBlueprintActionIntent`（36 B）与 VXPD v10 显式蓝图作业绑定（含挂载炉体方块 triggers），其余帧字节布局不变。
+  # Hello 72：升级 VXRF/15（统一局部格破坏 local_damage 位图 + Fine64 Solid 条件 live_mask）与 VXPD v11 独立精细叶。
   @protocol_version 72
   @max_weather_frame_span_us 86_400_000_000
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"

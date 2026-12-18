@@ -670,6 +670,17 @@ defmodule VoxelRegion.World.Prefabs do
     end
   end
 
+  # 作业空腔不参加占用与计价；按每个子件的最终姿态独立检查坐标范围。
+  defp valid_action_cells?(state, nodes) do
+    Enum.all?(nodes, fn {_, instance, _} ->
+      Enum.all?(state.prefabs[instance.definition_id].action_bindings, fn binding ->
+        (binding.triggers ++ binding.cells)
+        |> Prefab.transform_macro_coords(instance.anchor, instance.orientation)
+        |> Enum.all?(&Edits.valid_edit_coord?/1)
+      end)
+    end)
+  end
+
   def place_aligned_tree(
         before,
         state,
@@ -710,7 +721,7 @@ defmodule VoxelRegion.World.Prefabs do
         not Enum.all?(
           Map.keys(additions) ++ Map.keys(macro_additions),
           &Edits.valid_edit_coord?/1
-        ) ->
+        ) or not valid_action_cells?(state, nodes) ->
           {:error, :invalid_coordinate}
 
         VoxelRegion.World.BodyAdmission.check_prefab(actor, macro_additions, nodes) != :ok ->

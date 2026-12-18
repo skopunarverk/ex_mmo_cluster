@@ -652,10 +652,13 @@ defmodule MmoContracts.Items do
     end
   end
 
-  # 石材基准归一化，压低密度对游戏平衡的影响。旧目录没有密度时采用中性倍率。
+  @max_multiplier_heat_k 2_500.0
+
+  # 石材基准归一化，压低密度对游戏平衡的影响；不可熔哨兵值（如玄武岩 1_000_000 K）封顶至物理上限，
+  # 避免石镐反超金属精锻镐。旧目录没有密度时采用中性倍率。
   defp material_multiplier(%{"density_kg_m3" => density} = m) when is_number(density) do
-    :math.sqrt(:math.sqrt(density / 2650)) *
-      :math.sqrt(Map.get(m, "heat_resistance_kelvin", 1600) / 1600)
+    heat = min(Map.get(m, "heat_resistance_kelvin", 1600) * 1.0, @max_multiplier_heat_k)
+    :math.sqrt(:math.sqrt(density / 2650)) * :math.sqrt(heat / 1600)
   end
 
   defp material_multiplier(_), do: 1.0
