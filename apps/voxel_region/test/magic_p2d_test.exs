@@ -60,7 +60,7 @@ defmodule VoxelRegion.MagicP2DTest do
       d39a545d70621e3d6940e31c7f3e2d1f35e5d5ac410506362b4a7817f3eb104e
     )
 
-    assert length(c.presets) == 35
+    assert length(c.presets) == 38
     assert c.limits.counts.n_energy == 2
     assert c.knobs["glow.power"].min == 0
     presets = Map.new(c.presets, &{&1.id, &1.program})
@@ -84,10 +84,10 @@ defmodule VoxelRegion.MagicP2DTest do
 
   test "连续发布，保留原符号和旧预设原始字节，追加光感、折叠与连施构型", %{c: c} do
     old = Catalog.load(Application.app_dir(:voxel_region, "priv/magic/#{@old}.json"))
-    assert {map_size(c.symbols), map_size(c.reserved), map_size(c.retired)} == {37, 13, 18}
+    assert {map_size(c.symbols), map_size(c.reserved), map_size(c.retired)} == {38, 13, 18}
 
     assert Enum.sort(Map.keys(c.symbols) ++ Map.keys(c.reserved) ++ Map.keys(c.retired)) ==
-             Enum.to_list(0..67)
+             Enum.to_list(0..68)
 
     assert Map.take(c.symbols, Map.keys(old.symbols)) == old.symbols
     assert Enum.take(c.presets, 29) == old.presets
@@ -104,7 +104,7 @@ defmodule VoxelRegion.MagicP2DTest do
       assert Enum.count(poses, &(&1 == pose)) == 1
     end
 
-    assert Enum.map(Enum.drop(c.presets, 29), & &1.id) ==
+    assert Enum.map(Enum.slice(c.presets, 29, 6), & &1.id) ==
              ~w(daylight_lantern door_alarm folded_guardian fire_rain steam_mist sky_lightning)
 
     assert c.signals[14].id == "appearance.illuminance" and

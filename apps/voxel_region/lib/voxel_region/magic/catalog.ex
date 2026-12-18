@@ -249,7 +249,7 @@ defmodule VoxelRegion.Magic.Catalog do
     leak_heat_fraction release_heat_fraction thermal_sleep_delta_k thermal_sleep_power_w quote_life_slices
     scratch_unit_step scratch_precision_step)a
 
-  @published_digest "c93b455e88d5006496a49fb21f7da1c0b8ed8006e17a4b348d819bdf3280954b"
+  @published_digest "17277807664736b9af6837b1a7b5c9dded80b696b9c340a6ec55b571a2ac510a"
 
   @doc "当前正式发布目录（v6）的 sha256 十六进制摘要。"
   def published_digest, do: @published_digest

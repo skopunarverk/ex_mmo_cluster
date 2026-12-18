@@ -39,6 +39,12 @@ mining_tiers = %{
   18 => {200, 32}, 23 => {200, 32}, 24 => {200, 32}, 40 => {200, 32}
 }
 
+# 清岚高密度矿脉物理标定（让含金矿岩密度 6800 kg/m³ 与普通岩石 ≤2900 / 铜矿 4200 / 铁矿 5200 形成真实物理梯度，
+# 使〈探〉物理场法术按 density > 5800 可自然筛出深层金矿与锻造金属，而无需按材料 ID 写死列表）。
+density_overrides = %{
+  18 => 6800
+}
+
 if System.argv() == ["--build"] do
   digest = "d895178a66784aba51c15da909ad6d6c0a546d1488f5923f6fb054318ad08199"
 
@@ -56,9 +62,15 @@ if System.argv() == ["--build"] do
     Jason.decode!(raw)
     |> Map.update!("materials", fn mats ->
       Enum.map(mats, fn mat ->
-        case Map.get(mining_tiers, mat["material_id"]) do
-          {hp, defn} -> Map.merge(mat, %{"max_hp_per_macro" => hp, "defense" => defn})
+        mat =
+          case Map.get(mining_tiers, mat["material_id"]) do
+            {hp, defn} -> Map.merge(mat, %{"max_hp_per_macro" => hp, "defense" => defn})
+            nil -> mat
+          end
+
+        case Map.get(density_overrides, mat["material_id"]) do
           nil -> mat
+          rho -> Map.put(mat, "density_kg_m3", rho)
         end
       end)
     end)
@@ -457,6 +469,12 @@ true = VoxelRegion.Damage.amount(props.materials[18], stone_pick, 0) > 0.0
 true = ceil(props.materials[18]["max_hp_per_macro"] / VoxelRegion.Damage.amount(props.materials[18], copper_pick, 0)) == 5
 true = ceil(props.materials[17]["max_hp_per_macro"] / VoxelRegion.Damage.amount(props.materials[17], copper_pick, 0)) == 3
 true = VoxelRegion.Damage.amount(props.materials[88], copper_pick, 0) == 0.0
+# 校验密度梯度：岩石 ≤2900 < 铜矿 4200 < 铁矿 5200 < 金矿 6800 < 锻造铜 8960
+true = props.materials[11]["density_kg_m3"] <= 2900
+true = props.materials[16]["density_kg_m3"] == 4200
+true = props.materials[17]["density_kg_m3"] == 5200
+true = props.materials[18]["density_kg_m3"] == 6800
+true = props.materials[24]["density_kg_m3"] > 6800
 {:ok, catalog, system, published} = Catalog.open_with_roots(dir, nil)
 true = map_size(catalog) == length(roots) + length(fines)
 true = length(published) == length(roots) + length(fines)

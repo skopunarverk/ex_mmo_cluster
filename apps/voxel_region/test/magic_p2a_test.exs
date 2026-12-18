@@ -69,7 +69,7 @@ defmodule VoxelRegion.MagicP2aTest do
 
   # ---- 1. 目录与向后兼容 ----
 
-  test "目录 v6 发布 P2-A 新符号、信号、旋钮与预设，且 0..67 连续无空洞", %{v6: v6} do
+  test "目录 v6 发布 P2-A 新符号、信号、旋钮与预设，且 0..68 连续无空洞", %{v6: v6} do
     assert v6.version == 6
     assert map_size(v6.symbols) >= 23
     assert map_size(v6.retired) == 18
@@ -78,7 +78,7 @@ defmodule VoxelRegion.MagicP2aTest do
       (Map.keys(v6.symbols) ++ Map.keys(v6.reserved) ++ Map.keys(v6.retired))
       |> Enum.sort()
 
-    assert all_indices == Enum.to_list(0..67)
+    assert all_indices == Enum.to_list(0..68)
 
     # 新符号：geo.vent (3) 与 cpl.harvest (24)
     assert v6.symbols[3].id == "geo.vent"

@@ -157,6 +157,10 @@ defmodule VoxelRegion.Magic.Cost do
         %Glyph{id: "act.adjust", params: %{"target_op" => "rebuild_vent"}} ->
           %{"act.adjust" => 2_000_000}
 
+        # 物理场感知〈探〉：扫描耗能随球体体积三次方（5 J/m³ × r³）超线性增长，全额走施法者灵能与脚下废热闭账。
+        %Glyph{id: "sense.field", params: %{"radius_m" => radius_m}} ->
+          %{"sense.field" => 5_000 * radius_m * radius_m * radius_m}
+
         _ ->
           %{}
       end

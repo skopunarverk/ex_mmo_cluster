@@ -26,15 +26,24 @@ defmodule VoxelRegion.MagicCouplingProgramTest do
     assert %{mechanical | symbols: base.symbols, digest: base.digest} == base
     assert Map.drop(c.signals, [16, "env.temperature"]) == mechanical.signals
     assert Map.drop(c.knobs, [12, "glow.color"]) == mechanical.knobs
+    assert Map.drop(c.symbols, [68]) == mechanical.symbols
+    assert Enum.take(c.presets, 35) == mechanical.presets
 
-    assert %{c | signals: mechanical.signals, knobs: mechanical.knobs, digest: mechanical.digest} ==
-             mechanical
+    assert %{
+             c
+             | symbols: mechanical.symbols,
+               presets: mechanical.presets,
+               signals: mechanical.signals,
+               knobs: mechanical.knobs,
+               digest: mechanical.digest
+           } == mechanical
 
     assert c.reserved[26] == "cpl.mass"
     assert c.symbols[65].id == "anchor.volley"
     assert c.symbols[66].id == "cpl.mass_coupling"
     assert c.symbols[67].id == "cpl.radial_damping"
-    assert length(c.presets) == 35
+    assert c.symbols[68].id == "sense.field"
+    assert length(c.presets) == 38
     for preset <- c.presets, do: assert({:ok, _} = Program.decode_ir(preset.program, c))
   end
 

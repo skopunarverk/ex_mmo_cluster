@@ -15,6 +15,9 @@ defmodule VoxelRegion.Magic.CouplingProgram do
   @base_digest "596cab4c4a7e174bb35c71e3f8e2dc612ca0283e11ef1ac1b81353c95aeaeb06"
   # VXPD v7–v9 原始术式按冻结的生产目录读回。更新当前目录时旧蓝图仍可解码。
   @authored_digests [
+    Base.decode16!("17277807664736b9af6837b1a7b5c9dded80b696b9c340a6ec55b571a2ac510a",
+      case: :lower
+    ),
     Base.decode16!("c93b455e88d5006496a49fb21f7da1c0b8ed8006e17a4b348d819bdf3280954b",
       case: :lower
     ),

@@ -71,6 +71,7 @@ defmodule VoxelRegion.World.Casting do
 
   alias VoxelRegion.World.{
     Clock,
+    Items,
     Log,
     MagicAdmission,
     Observation,
@@ -648,7 +649,11 @@ defmodule VoxelRegion.World.Casting do
       basic_attack: basic_attack,
       allow_move:
         basic_attack or
-          match?(%Program{kind: :caster_action, action: %{id: "energy.gather"}}, program)
+          match?(
+            %Program{kind: :caster_action, action: %{id: id}}
+            when id in ["energy.gather", "sense.field"],
+            program
+          )
     }
 
     record = %{
@@ -831,6 +836,9 @@ defmodule VoxelRegion.World.Casting do
 
               {action, _} when action in [:adjust, :chain] ->
                 settle_adjust(next, pending, checked, quote, funding)
+
+              {:sense, _} ->
+                settle_sense(next, pending, checked, quote, funding)
             end
 
           program.kind == :structure ->
@@ -998,6 +1006,42 @@ defmodule VoxelRegion.World.Casting do
           {{:ok, _}, _settled} = ok ->
             e3_job.()
             ok
+
+          other ->
+            other
+        end
+    end
+  end
+
+  # 〈探〉物理场感知结算：按权威脚点与半径扫描完整 XYZ 球域，全额扣减角色灵能并落脚下废热闭账，结果附于回复单播 48 帧。
+  defp settle_sense(before, pending, checked, quote, funding) do
+    %{origin: origin, radius_m: radius, query: query} = checked.effect
+
+    case Items.scan_field(before, origin, radius, query) do
+      {:error, reason, _scanned} ->
+        settle_rejected(before, pending, :release, reason, checked.effect)
+
+      {:ok, scan, scanned} ->
+        thermal =
+          %{scanned.thermal | active: true}
+          |> cast_waste(checked.foot, quote.total_mj / 1000)
+
+        {axis, op, threshold} = query
+
+        case commit_settlement(scanned, pending, checked, quote, %{
+               thermal: thermal,
+               rows: [],
+               balance_mj: funding.balance_mj,
+               left_mj: funding.balance_mj - quote.total_mj,
+               spent_mj: quote.total_mj,
+               outcome: nil,
+               record: %{live: 0, outcome: 0, fail_step: 0},
+               extra: %{},
+               log:
+                 "outcome=sensed axis=#{axis} op=#{op} threshold=#{threshold} radius=#{radius} hits=#{length(scan.cells)}"
+             }) do
+          {{:ok, reply}, settled} ->
+            {{:ok, Map.put(reply, :prospect, Map.put(scan, :world_seq, settled.seq))}, settled}
 
           other ->
             other
@@ -1474,6 +1518,35 @@ defmodule VoxelRegion.World.Casting do
      }, state}
   end
 
+  defp spell_effect(state, actor, _request, %Program{
+         kind: :caster_action,
+         action: %{
+           id: "sense.field",
+           params: %{
+             "field_axis" => axis,
+             "op" => op,
+             "threshold_raw" => threshold,
+             "radius_m" => radius_m
+           }
+         }
+       }) do
+    {fx, fy, fz} = actor.feet
+    origin = {floor(fx), floor(fy), floor(fz)}
+
+    {:ok,
+     %{
+       kind: :caster_action,
+       action: :sense,
+       target: nil,
+       origin: origin,
+       radius_m: radius_m,
+       query: {axis, op, threshold},
+       formation: origin,
+       formation_distance_m: 0.0,
+       cells: [origin]
+     }, state}
+  end
+
   defp spell_effect(state, actor, request, %Program{
          kind: :caster_action,
          action: %{id: action, params: params} = glyph
@@ -1619,11 +1692,10 @@ defmodule VoxelRegion.World.Casting do
   end
 
   # 作用对象：〈取〉支持未细分蓄能石，或启用灵炁场（目录含 anima 段）时的任意未细分整宏格；
-  # 〈聚〉取自手边球内灵炁场，不要求实体目标；结构的作用面已由形成锚确定。
-  defp spell_subject(_state, %{kind: :caster_action, action: :gather}), do: :ok
-
-  defp spell_subject(_state, %{kind: :caster_action, action: op}) when op in [:adjust, :chain],
-    do: :ok
+  # 〈聚〉取自手边球内灵炁场、〈探〉扫描角色脚下物理场，均不要求实体目标；结构的作用面已由形成锚确定。
+  defp spell_subject(_state, %{kind: :caster_action, action: op})
+       when op in [:gather, :adjust, :chain, :sense],
+       do: :ok
 
   defp spell_subject(state, %{kind: :caster_action, action: :draw, target: target}) do
     cond do
@@ -1684,6 +1756,15 @@ defmodule VoxelRegion.World.Casting do
   end
 
   def flight_keys(_state, _pending, _actor, _request), do: []
+
+  @doc "物理场感知〈探〉出手时的精确只读 L0 页闭包，完整覆盖扫描球域 XYZ。"
+  def sense_keys(
+        %{program: %Program{kind: :caster_action, action: %{id: "sense.field", params: %{"radius_m" => r}}}},
+        %{feet: {x, y, z}}
+      ),
+      do: Items.sphere_region_keys({floor(x), floor(y), floor(z)}, r)
+
+  def sense_keys(_pending, _actor), do: []
 
   @doc """
   持物普攻法术的固定前摇（Voxim 交互设计"2026-11-20 修订"，用户 2026-11-20 定）：程序与已发布属性目录某持物的

@@ -426,6 +426,99 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
     assert {:ok, _} = World.equip_item(a.world_ref, a.cid, :main_hand, 4, [{"blade", 24}])
   end
 
+  test "〈探〉法术结算回复仅对施法者单播 48 帧 ProspectResult，报价与非感知法术不触发", %{state: state, id: id} do
+    alias GateServer.Session.QuicConnection
+
+    ref = make_ref()
+
+    conn = %QuicConnection{
+      identity: id,
+      cid: state.cid,
+      voxim_overlay: true,
+      edit_ref: ref,
+      closing: false,
+      reliable: %{1 => :queue.new(), 2 => :queue.new()}
+    }
+
+    caster_view = %{
+      seq: 77,
+      energy_j: 420.0,
+      capacity_j: 1_000_000.0,
+      resolution_eff: 16.0,
+      quote_j: 69.5,
+      quote_s: 0.25,
+      spent_j: 69.5,
+      quote_windup_s: 0.25,
+      x0: 0.0,
+      x_star: 0.0,
+      e_min_j: 0.0,
+      p_maint_w: 0.0,
+      life_s: 0.0,
+      detect_w: 0.0,
+      fail_step: 0.0,
+      rejects: [],
+      entries_charge: 0.0,
+      entries_spoof: 0.0,
+      first_tick_min_j: 0.0
+    }
+
+    sense_reply = %{
+      seq: 77,
+      outcome: nil,
+      fail_step: 0,
+      caster: caster_view,
+      prospect: %{
+        world_seq: 77,
+        duration_ms: 12_000,
+        radius_m: 24,
+        cells: [%{x: 4, y: -3, z: 3, material_id: 18}]
+      }
+    }
+
+    # 1. 施放动作（action: 1）携带 prospect -> 流 1 队列收到解码为 ProspectResult 的 48 帧
+    {:noreply, after_cast} =
+      QuicConnection.handle_info(
+        {:mmo_spell_reply, ref,
+         %{action: 1, request_id: 501, client_intent_seq: 1, logical_scene_id: 1}, sense_reply},
+        conn
+      )
+
+    assert [{bytes, 0, _}] = :queue.to_list(after_cast.reliable[1])
+
+    assert {:ok,
+            %Session.ProspectResult{
+              identity: ^id,
+              request_id: 501,
+              ok: 1,
+              reason: "ok",
+              world_seq: 77,
+              duration_ms: 12_000,
+              radius_m: 24,
+              cells: [%Session.ProspectCell{x: 4, y: -3, z: 3, material_id: 18}]
+            }} = Session.Codec.decode(bytes)
+
+    # 2. 报价动作（action: 0）不发 48 帧
+    {:noreply, after_quote} =
+      QuicConnection.handle_info(
+        {:mmo_spell_reply, ref,
+         %{action: 0, request_id: 502, client_intent_seq: 2, logical_scene_id: 1}, sense_reply},
+        conn
+      )
+
+    assert :queue.is_empty(after_quote.reliable[1])
+
+    # 3. 普通法术（无 prospect）不发 48 帧
+    {:noreply, after_plain} =
+      QuicConnection.handle_info(
+        {:mmo_spell_reply, ref,
+         %{action: 1, request_id: 503, client_intent_seq: 3, logical_scene_id: 1},
+         Map.delete(sense_reply, :prospect)},
+        conn
+      )
+
+    assert :queue.is_empty(after_plain.reliable[1])
+  end
+
   defp trade(peer, action, attrs) do
     id = peer.identity
 

@@ -61,8 +61,8 @@ defmodule VoxelRegion.MagicP2BTest do
            "结构账不闭合: before=#{l.stored_before_mj} in=#{inspect(l.in)} after=#{l.stored_after_mj} out=#{inspect(l.out)}"
   end
 
-  test "目录 P2-B 结构完整：37 已发布 / 13 预留 / 18 封存、backup_modes=[0,1,2]、2 个新预设零 rejects", %{v6: v6} do
-    assert map_size(v6.symbols) == 37
+  test "目录 P2-B 结构完整：38 已发布 / 13 预留 / 18 封存、backup_modes=[0,1,2]、2 个新预设零 rejects", %{v6: v6} do
+    assert map_size(v6.symbols) == 38
     assert map_size(v6.reserved) == 13
     assert map_size(v6.retired) == 18
     assert v6.limits.backup_modes == [0, 1, 2]
@@ -71,7 +71,7 @@ defmodule VoxelRegion.MagicP2BTest do
       (Map.keys(v6.symbols) ++ Map.keys(v6.reserved) ++ Map.keys(v6.retired))
       |> Enum.sort()
 
-    assert all_idx == Enum.to_list(0..67)
+    assert all_idx == Enum.to_list(0..68)
 
     for id <- ~w(split_burst staged_beacon) do
       preset = Enum.find(v6.presets, &(&1.id == id))

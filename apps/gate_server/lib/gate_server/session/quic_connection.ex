@@ -456,6 +456,24 @@ defmodule GateServer.Session.QuicConnection do
           ),
         else: state
 
+    state =
+      case {request.action, Map.get(reply, :prospect), state.identity} do
+        {1, %{} = prospect, id} when id != nil ->
+          send_message(state, 1, %Session.ProspectResult{
+            identity: id,
+            request_id: request.request_id,
+            ok: 1,
+            reason: "ok",
+            world_seq: prospect.world_seq,
+            duration_ms: prospect.duration_ms,
+            radius_m: prospect.radius_m,
+            cells: Enum.map(prospect.cells, &struct!(Session.ProspectCell, &1))
+          })
+
+        _ ->
+          state
+      end
+
     {:noreply, state}
   end
 

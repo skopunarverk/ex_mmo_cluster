@@ -310,10 +310,8 @@ defmodule VoxelRegion.World.Closure do
 
   defp seeds(state, {:prospect, _cid, feet}) do
     case VoxelRegion.World.Items.prospect_area(state, feet) do
-      {:ok, {x, y, z}, r} ->
-        lo = region_of({x - r, y - r, z - r})
-        {hx, hy, hz} = region_of({x + r, y + r, z + r})
-        {[], Enum.map(CollisionSource.regions({lo, {hx + 1, hy + 1, hz + 1}}), &{0, &1}), []}
+      {:ok, origin, r} ->
+        {[], VoxelRegion.World.Items.sphere_region_keys(origin, r), []}
 
       {:error, _} ->
         :none
@@ -475,7 +473,9 @@ defmodule VoxelRegion.World.Closure do
          {keys, ids} <- magic(state, actor) do
       # 与结算同一份当前 actor / 方向（`refresh_pending/3`），走廊与出手时的预测同源。
       pending = Casting.refresh_pending(pending, actor, request)
-      {keys ++ Casting.flight_keys(state, pending, pending.actor, pending.request), ids}
+
+      {keys ++ Casting.flight_keys(state, pending, pending.actor, pending.request),
+       Casting.sense_keys(pending, pending.actor), ids}
     else
       _ -> :none
     end

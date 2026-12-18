@@ -12,12 +12,13 @@ defmodule VoxelRegion.World.Items do
   import MmoContracts.Economy, only: [is_character_id: 1]
   alias MmoContracts.Equipment
   alias MmoContracts.Items, as: Contract
-  alias VoxelRegion.{Circuit, Thermal}
+  alias VoxelRegion.{Circuit, Climate, Damage, Thermal}
   alias VoxelRegion.World.{Canonical, Log, Observation, Production}
 
   @starter_prospect_materials MapSet.new([15, 16, 17, 89])
   @starter_prospect_radius_m 14
   @starter_prospect_duration_ms 10_000
+  @magic_sense_duration_ms 12_000
   @starter_prospect_max_cells 128
   @starter_prospect_cooldown_ms 5_000
 
@@ -454,6 +455,13 @@ defmodule VoxelRegion.World.Items do
     }
   end
 
+  @doc "装页闭包与实际扫描共用球域 L0 页键计算（完整 XYZ）。"
+  def sphere_region_keys({x, y, z}, radius) when is_integer(radius) and radius >= 0 do
+    lo = Canonical.region_of({x - radius, y - radius, z - radius})
+    {hx, hy, hz} = Canonical.region_of({x + radius, y + radius, z + radius})
+    Enum.map(VoxelRegion.CollisionSource.regions({lo, {hx + 1, hy + 1, hz + 1}}), &{0, &1})
+  end
+
   @doc "装页闭包与实际扫描共用权威脚点和固定半径。"
   def prospect_area(%{properties: nil}, _), do: {:error, :property_catalog_unavailable}
 
@@ -464,13 +472,17 @@ defmodule VoxelRegion.World.Items do
   def prospect(state, cid, feet, now_ms \\ System.monotonic_time(:millisecond)) do
     with {:ok, origin, radius} <- prospect_area(state, feet),
          true <- now_ms >= Map.get(state.prospect_ready_at, cid, now_ms),
-         {:ok, hits, next} <- scan_ores(state, origin, radius) do
+         {:ok, hits, next} <- scan_starter_ores(state, origin, radius) do
       ready_at =
         state.prospect_ready_at
         |> Map.filter(fn {_, deadline} -> deadline > now_ms end)
         |> Map.put(cid, now_ms + @starter_prospect_cooldown_ms)
 
-      result = Map.put(prospect_result(hits), :world_seq, state.seq)
+      result =
+        hits
+        |> prospect_result(radius, @starter_prospect_duration_ms)
+        |> Map.put(:world_seq, state.seq)
+
       {:reply, {:ok, result}, %{next | prospect_ready_at: ready_at}}
     else
       false -> {:reply, {:error, :prospect_cooldown}, state}
@@ -479,9 +491,85 @@ defmodule VoxelRegion.World.Items do
     end
   end
 
-  defp prospect_result([]), do: %{duration_ms: 0, radius_m: 0, cells: []}
+  @doc "高阶物理场感知〈探〉：按真实物理轴与阈值扫描完整 XYZ 球域，复用 48 帧显像载荷。"
+  def scan_field(%{properties: nil} = state, _origin, _radius, _query),
+    do: {:error, :property_catalog_unavailable, state}
 
-  defp prospect_result(hits) do
+  def scan_field(%{thermal: nil} = state, _origin, _radius, {"temperature", _op, _threshold}),
+    do: {:error, :thermal_unavailable, state}
+
+  def scan_field(state, origin, radius, {"temperature", op, threshold}) do
+    env = state.thermal.config
+    materials = state.properties.materials
+
+    # 从权威属性表一次性抽取当前所有带温度记录的宏格/微格热行，按所属宏格取最高温度；
+    # 未建热行的格与 `Circuit.temperature/3` 一致，回退为该格气候环境空气温度。
+    temps =
+      Enum.reduce(state.damage, %{}, fn
+        {_key, %{granularity: g, temperature_kelvin: t} = row}, acc
+        when g in [0, 1] and is_number(t) ->
+          Map.update(acc, Damage.macro(row), t, &max(&1, t))
+
+        _, acc ->
+          acc
+      end)
+
+    matcher = fn coord, mat ->
+      if mat != 0 and Map.has_key?(materials, mat) do
+        temp = Map.get_lazy(temps, coord, fn -> Climate.air_k(env, coord) end)
+        compare_value(temp, op, threshold)
+      else
+        false
+      end
+    end
+
+    case scan_sphere(state, origin, radius, matcher) do
+      {:ok, hits, next} ->
+        {:ok, prospect_result(hits, radius, @magic_sense_duration_ms), next}
+
+      {:error, _, _} = error ->
+        error
+    end
+  end
+
+  def scan_field(state, origin, radius, {axis, op, threshold}) do
+    matching =
+      state.properties.materials
+      |> Enum.filter(fn {id, props} ->
+        id != 0 and
+          case material_axis_value(props, axis) do
+            nil -> false
+            value -> compare_value(value, op, threshold)
+          end
+      end)
+      |> MapSet.new(&elem(&1, 0))
+
+    if MapSet.size(matching) == 0 do
+      {:ok, prospect_result([], radius, @magic_sense_duration_ms), state}
+    else
+      case scan_sphere(state, origin, radius, fn _coord, mat -> MapSet.member?(matching, mat) end) do
+        {:ok, hits, next} ->
+          {:ok, prospect_result(hits, radius, @magic_sense_duration_ms), next}
+
+        {:error, _, _} = error ->
+          error
+      end
+    end
+  end
+
+  defp material_axis_value(props, "density"), do: Map.get(props, "density_kg_m3")
+  defp material_axis_value(props, "thermal_cond"), do: Map.get(props, "thermal_conductivity")
+  defp material_axis_value(props, "electrical"), do: Map.get(props, "electrical_conductivity", 0.0)
+  defp material_axis_value(props, "anima_cap"), do: Map.get(props, "anima_capacity", 1.0)
+  defp material_axis_value(_props, _axis), do: nil
+
+  defp compare_value(value, "gt", threshold) when is_number(value), do: value > threshold
+  defp compare_value(value, "lt", threshold) when is_number(value), do: value < threshold
+  defp compare_value(_, _, _), do: false
+
+  defp prospect_result([], _radius, _duration_ms), do: %{duration_ms: 0, radius_m: 0, cells: []}
+
+  defp prospect_result(hits, radius, duration_ms) do
     cells =
       hits
       |> Enum.sort()
@@ -489,8 +577,8 @@ defmodule VoxelRegion.World.Items do
       |> Enum.map(fn {_, {x, y, z}, mat} -> %{x: x, y: y, z: z, material_id: mat} end)
 
     %{
-      duration_ms: @starter_prospect_duration_ms,
-      radius_m: @starter_prospect_radius_m,
+      duration_ms: duration_ms,
+      radius_m: radius,
       cells: cells
     }
   end
@@ -673,22 +761,30 @@ defmodule VoxelRegion.World.Items do
     end)
   end
 
-  defp scan_ores(state, {ox, oy, oz}, radius) do
-    offsets = -radius..radius
+  defp scan_starter_ores(state, origin, radius) do
     materials = state.properties.materials
+
+    scan_sphere(state, origin, radius, fn _coord, mat ->
+      MapSet.member?(@starter_prospect_materials, mat) and Map.has_key?(materials, mat)
+    end)
+  end
+
+  defp scan_sphere(state, {ox, oy, oz}, radius, matcher) do
+    offsets = -radius..radius
+    r2 = radius * radius
 
     for dx <- offsets,
         dy <- offsets,
         dz <- offsets,
         d = dx * dx + dy * dy + dz * dz,
-        d <= radius * radius,
+        d <= r2,
         reduce: {:ok, [], state} do
       {:ok, hits, state} ->
         coord = {ox + dx, oy + dy, oz + dz}
 
         case Canonical.cell_value(state, 0, coord) do
           {:ok, {mat, _}, next} ->
-            if MapSet.member?(@starter_prospect_materials, mat) and Map.has_key?(materials, mat),
+            if matcher.(coord, mat),
               do: {:ok, [{d, coord, mat} | hits], next},
               else: {:ok, hits, next}
 
