@@ -920,11 +920,22 @@ defmodule GateServer.Session.QuicConnection do
   end
 
   defp refresh_directory(state, request_id \\ 0) do
-    enqueue_edit(
-      state,
-      {:service_directory_query,
-       %Session.ServiceDirectoryQuery{identity: state.identity, request_id: request_id}}
-    )
+    # 隔离且关闭经济的沙盒世界不含主世界设施服务目录，跳过入场/订阅时的无请求主动推送（显式查询仍由 Dispatch 返回空表）。
+    case route_world_profile(state) do
+      %MmoContracts.WorldProfile{
+        isolation: %{account_isolation: :isolated},
+        modules: %{economy: false}
+      }
+      when request_id == 0 ->
+        state
+
+      _ ->
+        enqueue_edit(
+          state,
+          {:service_directory_query,
+           %Session.ServiceDirectoryQuery{identity: state.identity, request_id: request_id}}
+        )
+    end
   end
 
   defp enqueue_edit(%{edit_worker: nil} = state, message) do

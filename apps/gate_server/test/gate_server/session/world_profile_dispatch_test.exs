@@ -13,6 +13,9 @@ defmodule GateServer.Session.WorldProfileDispatchTest do
     def query_board(_cid, _t, _o), do: flunk("must not touch main-world orders PG")
     def execute_action(_cid, _t, _a, _k, _o), do: flunk("must not mutate main-world orders PG")
     def query_snapshot(_cid, _w, _o), do: flunk("must not touch main-world sovereignty PG")
+    def equipment_state(_ref, _cid), do: flunk("must not read main-world equipment")
+    def equipment_state(_ref, _cid, _gate), do: flunk("must not read main-world equipment")
+    def inspect_consumable(_ref, _id, _slots), do: flunk("must not read main-world consumables")
   end
 
   setup do
@@ -213,5 +216,39 @@ defmodule GateServer.Session.WorldProfileDispatchTest do
 
     assert_receive {:mmo_reliable, ^identity, 1,
                     %Session.ServiceDirectory{request_id: 12, endpoints: []}}
+
+    # 10. equipment_ready / equipment_action / item_use_action 在隔离沙盒绝不读取主世界装备/消耗品
+    iso_equip_state = Map.merge(state, %{world_mod: ForbiddenDep, world_ref: :unused_ref})
+    assert {:ok, _} = Dispatch.handle({:equipment_ready, %{request_id: 0}}, iso_equip_state)
+    refute_receive {:mmo_reliable, ^identity, 1, %Session.EquipmentState{}}
+
+    assert {:ok, _} =
+             Dispatch.handle(
+               {:equipment_action,
+                %Session.EquipmentAction{
+                  identity: identity,
+                  request_id: 13,
+                  action: 1,
+                  slot: 1,
+                  item_id: 1,
+                  slots_text: ""
+                }},
+               iso_equip_state
+             )
+
+    assert_receive {:mmo_reliable, ^identity, 1,
+                    %Session.EquipmentState{request_id: 13, ok: 0, reason: "account_isolated"}}
+
+    assert {:ok, _} =
+             Dispatch.handle(
+               {:item_use_action,
+                %Session.ItemUseAction{
+                  identity: identity,
+                  request_id: 14,
+                  item_id: 1,
+                  slots_text: ""
+                }},
+               iso_equip_state
+             )
   end
 end

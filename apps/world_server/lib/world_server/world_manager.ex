@@ -83,16 +83,37 @@ defmodule WorldServer.WorldManager do
   - `:scene_config` — 覆盖为模板推导的 Scene 配置 map（非 `:flat` 模板必填）；
   - `:source` — 覆盖 `RegionStore` 模块（`:flat` 默认 `VoxelRegion.FlatStore`，其余模板必填）。
   """
+  @spec start_instance(WorldProfile.t()) :: {:ok, map()} | {:error, term()}
+  def start_instance(%WorldProfile{} = profile), do: start_instance(__MODULE__, profile, [])
+
+  @spec start_instance(WorldProfile.t(), keyword()) :: {:ok, map()} | {:error, term()}
+  @spec start_instance(GenServer.server(), WorldProfile.t()) :: {:ok, map()} | {:error, term()}
+  def start_instance(%WorldProfile{} = profile, opts) when is_list(opts),
+    do: start_instance(__MODULE__, profile, opts)
+
+  def start_instance(server, %WorldProfile{} = profile),
+    do: start_instance(server, profile, [])
+
   @spec start_instance(GenServer.server(), WorldProfile.t(), keyword()) ::
           {:ok, map()} | {:error, term()}
-  def start_instance(server \\ __MODULE__, %WorldProfile{} = profile, opts \\ [])
-      when is_list(opts) do
+  def start_instance(server, %WorldProfile{} = profile, opts) when is_list(opts) do
     GenServer.call(server, {:start_instance, profile, opts}, 30_000)
   end
 
   @doc "停止并回收指定 `world_id` 的动态世界实例；停机前驱逐在线玩家并清理路由，`:ephemeral` 模式同步清理临时目录。"
+  @spec stop_instance(String.t()) :: :ok | {:error, term()}
+  def stop_instance(world_id) when is_binary(world_id), do: stop_instance(__MODULE__, world_id, [])
+
+  @spec stop_instance(String.t(), keyword()) :: :ok | {:error, term()}
+  @spec stop_instance(GenServer.server(), String.t()) :: :ok | {:error, term()}
+  def stop_instance(world_id, opts) when is_binary(world_id) and is_list(opts),
+    do: stop_instance(__MODULE__, world_id, opts)
+
+  def stop_instance(server, world_id) when is_binary(world_id),
+    do: stop_instance(server, world_id, [])
+
   @spec stop_instance(GenServer.server(), String.t(), keyword()) :: :ok | {:error, term()}
-  def stop_instance(server \\ __MODULE__, world_id, opts \\ [])
+  def stop_instance(server, world_id, opts)
       when is_binary(world_id) and is_list(opts) do
     GenServer.call(server, {:stop_instance, world_id, opts}, 15_000)
   end
@@ -114,9 +135,21 @@ defmodule WorldServer.WorldManager do
   - 若实例内仍有在线玩家：默认返回 `{:error, :players_online}`，传入 `force: true` 时先通过 `Scene.leave/3` 干净驱逐再重置；
   - `:persistent` 世界显式拒绝（`{:error, :reset_forbidden_for_persistent_world}`）。
   """
+  @spec reset_instance(String.t()) :: {:ok, map()} | {:error, term()}
+  def reset_instance(world_id) when is_binary(world_id),
+    do: reset_instance(__MODULE__, world_id, [])
+
+  @spec reset_instance(String.t(), keyword()) :: {:ok, map()} | {:error, term()}
+  @spec reset_instance(GenServer.server(), String.t()) :: {:ok, map()} | {:error, term()}
+  def reset_instance(world_id, opts) when is_binary(world_id) and is_list(opts),
+    do: reset_instance(__MODULE__, world_id, opts)
+
+  def reset_instance(server, world_id) when is_binary(world_id),
+    do: reset_instance(server, world_id, [])
+
   @spec reset_instance(GenServer.server(), String.t(), keyword()) ::
           {:ok, map()} | {:error, term()}
-  def reset_instance(server \\ __MODULE__, world_id, opts \\ [])
+  def reset_instance(server, world_id, opts)
       when is_binary(world_id) and is_list(opts) do
     GenServer.call(server, {:reset_instance, world_id, opts}, 30_000)
   end

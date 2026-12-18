@@ -299,6 +299,75 @@ defmodule GateServer.Session.Dispatch do
     {:ok, state}
   end
 
+  def handle(
+        {:equipment_ready, _request},
+        %{
+          status: :in_scene,
+          world_profile: %MmoContracts.WorldProfile{isolation: %{account_isolation: :isolated}}
+        } = state
+      ) do
+    # 隔离沙盒绝不读取主世界 PG 装备与效果：仅在本地角色上安装空装备修饰并跳过主世界装备快照下发。
+    case Map.get(state, :player) do
+      nil ->
+        {:ok, state}
+
+      player ->
+        case SceneServer.Movement.Player.set_equipment_mods(
+               player,
+               state.identity,
+               MmoContracts.Equipment.mods(MmoContracts.Equipment.empty_sheet())
+             ) do
+          :ok -> {:ok, state}
+          {:error, error} -> {:error, error}
+        end
+    end
+  end
+
+  def handle(
+        {kind, request},
+        %{
+          status: :in_scene,
+          world_profile: %MmoContracts.WorldProfile{isolation: %{account_isolation: :isolated}}
+        } = state
+      )
+      when kind in [:equipment_query, :equipment_action, :equipment_invalidated] do
+    {gate, _} = state.sink.ref
+    reason = if kind == :equipment_action, do: :account_isolated, else: :ok
+
+    send_sheet(
+      gate,
+      state.identity,
+      request.request_id,
+      MmoContracts.Equipment.empty_sheet(),
+      reason
+    )
+
+    {:ok, state}
+  end
+
+  def handle(
+        {:item_use_action, request},
+        %{
+          status: :in_scene,
+          world_profile: %MmoContracts.WorldProfile{isolation: %{account_isolation: :isolated}}
+        } = state
+      ) do
+    case Map.get(state, :player) do
+      nil ->
+        {:ok, state}
+
+      player ->
+        with :ok <-
+               Player.publish_active_effects(
+                 player,
+                 state.identity,
+                 request.request_id,
+                 "account_isolated"
+               ),
+             do: {:ok, state}
+    end
+  end
+
   # 对话复用串行动作 worker；Scene 只处理权威发言，不等待听者模型或记忆写入。
   def handle({:say, request}, %{status: :in_scene} = state) do
     result =

@@ -311,6 +311,42 @@ defmodule WorldServer.WorldManagerTest do
     refute Process.alive?(started.scene_pid)
   end
 
+  test "默认命名 WorldManager 的二元重载 start_instance(profile, opts) / reset_instance(world_id, opts) / stop_instance(world_id, opts) 可直接工作",
+       %{tmp_dir: tmp_dir} do
+    if Process.whereis(WorldManager) == nil do
+      scene_sup_name = :"wm_default_scene_sup_#{System.unique_integer([:positive, :monotonic])}"
+      route_table = :"wm_default_routes_#{System.unique_integer([:positive, :monotonic])}"
+      start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: scene_sup_name})
+
+      start_supervised!(
+        Supervisor.child_spec(
+          {WorldManager,
+           name: WorldManager,
+           route_table: route_table,
+           scene_supervisor: scene_sup_name,
+           base_dir: tmp_dir,
+           first_scene_id: 40_000},
+          id: :default_named_world_manager
+        )
+      )
+    end
+
+    world_id = "sbx_arity2_#{System.unique_integer([:positive])}"
+    root = Path.join(tmp_dir, world_id)
+
+    {:ok, profile} =
+      WorldProfile.sandbox_default(world_id, %{
+        template: {:flat, %{size_m: 64}},
+        isolation: %{storage_mode: :snapshot_reset, account_isolation: :isolated}
+      })
+
+    assert {:ok, started} = WorldManager.start_instance(profile, root: root)
+    assert started.world_id == world_id
+    assert {:ok, reset} = WorldManager.reset_instance(world_id, force: true)
+    assert reset.scene_epoch == 2
+    assert :ok = WorldManager.stop_instance(world_id, [])
+  end
+
   defp wait_until(fun, timeout_ms \\ 1_500) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
     do_wait_until(fun, deadline)
