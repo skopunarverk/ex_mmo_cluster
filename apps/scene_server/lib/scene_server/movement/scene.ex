@@ -251,10 +251,7 @@ defmodule SceneServer.Movement.Scene do
         end)
       )
 
-    Session.Codec.valid_profile!(profile)
-    profile_bytes = Session.Codec.profile_float_bytes()
-    <<bytes::binary-size(^profile_bytes), 60::16>> = Session.Codec.encode_profile(profile)
-    profile_tuple = for(<<value::float-64 <- bytes>>, do: value) |> List.to_tuple()
+    profile_tuple = compile_profile!(profile)
 
     l0 =
       {List.to_tuple(Map.fetch!(raw, "l0_min")),
@@ -351,21 +348,23 @@ defmodule SceneServer.Movement.Scene do
     {:ok, replication} =
       Replication.start_link(sink: Keyword.get(opts, :sink, MmoContracts.Session.Outbound))
 
-    weather_ref =
-      if world_profile != nil and not WorldProfile.module_enabled?(world_profile, :weather),
-        do: nil,
-        else: Keyword.get(opts, :weather_ref)
+    weather_enabled? =
+      world_profile == nil or WorldProfile.module_enabled?(world_profile, :weather)
+
+    weather_ref = if weather_enabled?, do: Keyword.get(opts, :weather_ref), else: nil
 
     weather_ets_table =
-      Keyword.get(opts, :weather_ets_table, VoxelRegion.Weather.default_ets_table())
+      if weather_enabled?,
+        do: Keyword.get(opts, :weather_ets_table, VoxelRegion.Weather.default_ets_table()),
+        else: nil
 
     mobs_enabled? =
       world_profile == nil or WorldProfile.module_enabled?(world_profile, :mobs)
 
-    default_sovereignty =
+    sovereignty_enabled =
       if world_profile != nil,
         do: WorldProfile.module_enabled?(world_profile, :sovereignty),
-        else: true
+        else: Keyword.get(opts, :sovereignty_enabled, true)
 
     {mobs, mob_monitor} =
       if mobs_enabled? do
@@ -379,7 +378,7 @@ defmodule SceneServer.Movement.Scene do
             world_api: Keyword.get(opts, :world_api, VoxelRegion.World),
             initial_weather_source: mob_weather(%{weather_ref: weather_ref, weather: nil}),
             weather_ets_table:
-              if(weather_ref != nil or Keyword.has_key?(opts, :weather_ets_table),
+              if(weather_enabled? and (weather_ref != nil or Keyword.has_key?(opts, :weather_ets_table)),
                 do: weather_ets_table
               ),
             field_opts: Keyword.take(opts, [:corpse_retain_ms]),
@@ -388,7 +387,7 @@ defmodule SceneServer.Movement.Scene do
             initial_territories: Keyword.get(opts, :mob_territories, []),
             loot_enabled: Keyword.get(opts, :mob_loot_enabled, false),
             loot_tables: Keyword.get(opts, :mob_loot_tables, %{}),
-            sovereignty_enabled: Keyword.get(opts, :sovereignty_enabled, default_sovereignty),
+            sovereignty_enabled: sovereignty_enabled,
             mob_env: Keyword.get(opts, :mob_env, %{})
           }
 
@@ -703,66 +702,42 @@ defmodule SceneServer.Movement.Scene do
   end
 
   def handle_call({:export_vehicle, id}, _, state) do
-    case Vehicles.export_vehicle(state.vehicles, id) do
-      {:ok, entry, vehicles} ->
-        {:reply, {:ok, entry}, retire_vehicle(%{state | vehicles: vehicles}, id, 1)}
+    if module_disabled?(state, :vehicles) do
+      {:reply, {:error, :module_disabled}, state}
+    else
+      case Vehicles.export_vehicle(state.vehicles, id) do
+        {:ok, entry, vehicles} ->
+          {:reply, {:ok, entry}, retire_vehicle(%{state | vehicles: vehicles}, id, 1)}
 
-      error ->
-        {:reply, error, state}
+        error ->
+          {:reply, error, state}
+      end
     end
   end
 
   def handle_call({:import_vehicle, snapshot}, _, state) do
-    case Vehicles.import_vehicle(state.vehicles, snapshot) do
-      {:ok, entry, vehicles} ->
-        {:reply, {:ok, entry.id}, broadcast_vehicle(%{state | vehicles: vehicles}, entry.id)}
+    if module_disabled?(state, :vehicles) do
+      {:reply, {:error, :module_disabled}, state}
+    else
+      case Vehicles.import_vehicle(state.vehicles, snapshot) do
+        {:ok, entry, vehicles} ->
+          {:reply, {:ok, entry.id}, broadcast_vehicle(%{state | vehicles: vehicles}, entry.id)}
 
-      error ->
-        {:reply, error, state}
+        error ->
+          {:reply, error, state}
+      end
     end
   end
 
   def handle_call(:observe_trades, _, state),
     do: {:reply, Trade.observe(state.trade), state}
 
-  def handle_call({:trade_action, _identity, _request}, _, %{world_profile: %WorldProfile{} = p} = state)
-      when p.modules.economy == false do
-    {:reply, {:error, :module_disabled}, state}
-  end
-
   def handle_call({:trade_action, identity, request}, _, state) do
-    monotonic_ms = div(now(state), 1000)
-    roster = dialogue_roster(state)
-    {trade, outcome, updates} = Trade.handle(state.trade, identity, request, roster, monotonic_ms)
-    state = %{state | trade: trade} |> schedule_trade()
-    push_trade_updates(state, updates)
-
-    reply =
-      case outcome do
-        {:settle, plan} ->
-          peers =
-            Enum.map(plan.peers, fn %{identity: peer_id, cid: cid} ->
-              gate =
-                case Map.get(state.characters, peer_id),
-                  do: (
-                    %{gate: g} -> g
-                    _ -> nil
-                  )
-
-              %{identity: peer_id, cid: cid, gate: gate}
-            end)
-
-          {:settle, %{plan | peers: peers}}
-
-        other ->
-          other
-      end
-
-    Logger.info(
-      "trade_session scene_id=#{state.scene_id} request_id=#{Map.get(request, :request_id)} action=#{Map.get(request, :action)} outcome=#{inspect(elem(reply, 0))}"
-    )
-
-    {:reply, reply, state}
+    if module_disabled?(state, :economy) do
+      {:reply, {:error, :module_disabled}, state}
+    else
+      do_trade_action(identity, request, state)
+    end
   end
 
   def handle_call({:finish_trade_settlement, trade_id, revision, result}, _, state) do
@@ -2395,19 +2370,62 @@ defmodule SceneServer.Movement.Scene do
     :exit, _ -> nil
   end
 
+  defp do_trade_action(identity, request, state) do
+    monotonic_ms = div(now(state), 1000)
+    roster = dialogue_roster(state)
+    {trade, outcome, updates} = Trade.handle(state.trade, identity, request, roster, monotonic_ms)
+    state = %{state | trade: trade} |> schedule_trade()
+    push_trade_updates(state, updates)
+
+    reply =
+      case outcome do
+        {:settle, plan} ->
+          peers =
+            Enum.map(plan.peers, fn %{identity: peer_id, cid: cid} ->
+              gate =
+                case Map.get(state.characters, peer_id),
+                  do: (
+                    %{gate: g} -> g
+                    _ -> nil
+                  )
+
+              %{identity: peer_id, cid: cid, gate: gate}
+            end)
+
+          {:settle, %{plan | peers: peers}}
+
+        other ->
+          other
+      end
+
+    Logger.info(
+      "trade_session scene_id=#{state.scene_id} request_id=#{Map.get(request, :request_id)} action=#{Map.get(request, :action)} outcome=#{inspect(elem(reply, 0))}"
+    )
+
+    {:reply, reply, state}
+  end
+
+  defp module_disabled?(%{world_profile: %WorldProfile{} = profile}, module),
+    do: not WorldProfile.module_enabled?(profile, module)
+
+  defp module_disabled?(_, _), do: false
+
   defp resolve_world_profile(nil), do: {:ok, nil}
   defp resolve_world_profile(%WorldProfile{} = profile), do: WorldProfile.validate(profile)
   defp resolve_world_profile(_), do: {:error, :invalid_profile}
 
   defp apply_movement_profile(config, %WorldProfile{movement_profile: %Session.Profile{} = mp}) do
-    Session.Codec.valid_profile!(mp)
-    profile_bytes = Session.Codec.profile_float_bytes()
-    <<bytes::binary-size(^profile_bytes), 60::16>> = Session.Codec.encode_profile(mp)
-    profile_tuple = for(<<value::float-64 <- bytes>>, do: value) |> List.to_tuple()
-    %{config | profile: mp, profile_tuple: profile_tuple}
+    %{config | profile: mp, profile_tuple: compile_profile!(mp)}
   end
 
   defp apply_movement_profile(config, _), do: config
+
+  defp compile_profile!(%Session.Profile{} = profile) do
+    Session.Codec.valid_profile!(profile)
+    profile_bytes = Session.Codec.profile_float_bytes()
+    <<bytes::binary-size(^profile_bytes), 60::16>> = Session.Codec.encode_profile(profile)
+    for(<<value::float-64 <- bytes>>, do: value) |> List.to_tuple()
+  end
 
   defp inside?(point, domain), do: SceneServer.Movement.Authority.contains?(point, domain)
 

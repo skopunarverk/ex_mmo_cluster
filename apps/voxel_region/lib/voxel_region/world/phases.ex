@@ -16,6 +16,8 @@ defmodule VoxelRegion.World.Phases do
   # carries only their extensive sums; material_balances remains quantity SSOT.
   def phase_enabled?(s), do: s.properties != nil and Enum.any?(s.properties.materials,fn {_,m}->Phase.enabled?(m) end)
   # 无位置的库存（供给、背包里的相态材料）按全局环境；落在格上的一律按该格气候区（ambient_at）。
+  # 热模块关闭（`thermal == nil`）时使用标准常温参考 293.15 K。
+  def phase_ambient(%{thermal: nil}), do: 293.15
   def phase_ambient(s), do: s.thermal.config["ambient_kelvin"]
 
   @doc "作者初态的相态焓与数量记入 phase_authored 账（独立参考账，不算模拟供热）；浮点和按格键序累加，不取 map 遍历次序。"

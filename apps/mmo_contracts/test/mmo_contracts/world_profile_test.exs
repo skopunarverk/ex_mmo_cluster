@@ -94,23 +94,38 @@ defmodule MmoContracts.WorldProfileTest do
                })
     end
 
-    test "显式拒绝创意模式或临时世界绑定主世界共享账本" do
+    test "显式拒绝创意模式或非持久存储绑定主世界共享账本" do
       assert {:error, :creative_requires_isolated_account} =
                WorldProfile.mmo_default(%{
                  rules: %{supply_mode: :creative_unlimited}
                })
 
-      assert {:error, :ephemeral_requires_isolated_account} =
+      assert {:error, :non_persistent_requires_isolated_account} =
                WorldProfile.mmo_default(%{
                  isolation: %{storage_mode: :ephemeral}
                })
+
+      assert {:error, :non_persistent_requires_isolated_account} =
+               WorldProfile.mmo_default(%{
+                 isolation: %{storage_mode: :snapshot_reset}
+               })
     end
 
-    test "显式拒绝非法 world_id（空串、路径穿越、过长）" do
+    test "显式拒绝非法 world_id（空串、单点/路径穿越、过长）与非法模板" do
       assert {:error, :invalid_world_id} = WorldProfile.sandbox_default("")
+      assert {:error, :invalid_world_id} = WorldProfile.sandbox_default(".")
+      assert {:error, :invalid_world_id} = WorldProfile.sandbox_default(".hidden")
       assert {:error, :invalid_world_id} = WorldProfile.sandbox_default("../escape")
       assert {:error, :invalid_world_id} = WorldProfile.sandbox_default("a/b")
       assert {:error, :invalid_world_id} = WorldProfile.sandbox_default(String.duplicate("x", 65))
+
+      assert {:error, :invalid_template} =
+               WorldProfile.sandbox_default("sbx_zero_flat", %{template: {:flat, %{size_m: 0}}})
+
+      assert {:error, :invalid_template} =
+               WorldProfile.sandbox_default("sbx_bad_slice", %{
+                 template: {:slice_from, "main", {{10, 0, 0}, {5, 10, 10}}}
+               })
     end
 
     test "显式拒绝拼写错误或未知配置键（fail-closed）" do
@@ -159,12 +174,18 @@ defmodule MmoContracts.WorldProfileTest do
 
       assert {:error, :invalid_movement_profile} =
                WorldProfile.sandbox_default("sbx_bad_max_speed", %{movement_profile: bad_speed})
+
+      bad_slope = sample_movement_profile(%{slope_radians: :math.pi() / 2})
+
+      assert {:error, :invalid_movement_profile} =
+               WorldProfile.sandbox_default("sbx_bad_slope", %{movement_profile: bad_slope})
     end
   end
 
   describe "runtime updates" do
-    test "允许热调 rules / movement_profile / sim_params 并递增 profile_revision" do
+    test "允许热调 rules / movement_profile / sim_params 并递增 profile_revision；空更新不递增" do
       {:ok, profile} = WorldProfile.sandbox_default("sbx_live")
+      assert {:ok, ^profile} = WorldProfile.apply_runtime_update(profile, %{})
       lunar = sample_movement_profile(%{gravity: 1.62})
 
       assert {:ok, updated} =

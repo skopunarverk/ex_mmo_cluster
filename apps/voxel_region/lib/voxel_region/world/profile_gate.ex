@@ -40,17 +40,14 @@ defmodule VoxelRegion.World.ProfileGate do
 
   @mechanism_messages [
     :mechanism_intent,
-    :mechanism_supply,
-    :mechanism_tick
+    :mechanism_supply
   ]
 
   @terrain_edit_messages [
     :attachment_intent,
     :prefab_intent,
     :city_unit_intent,
-    :place_core,
-    :prepare_beacon,
-    :commit_beacon
+    :place_core
   ]
 
   @doc "按 `WorldProfile` 裁决一条 World 入口消息是否允许进入执行管线。"

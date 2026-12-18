@@ -192,11 +192,17 @@ defmodule VoxelRegion.World.AttachmentOps do
       not Enum.all?(slots, &Attachments.supported?(&1, samples)) ->
         {:error, :unsupported_attachment}
 
-      Production.balance_state(state, actor.cid, r.material).balance < cost ->
+      not VoxelRegion.World.ProfileGate.creative_supply?(state) and
+          Production.balance_state(state, actor.cid, r.material).balance < cost ->
         {:error, :insufficient_material}
 
       true ->
-        {state, settlement} = Production.settle_material(state, actor.cid, r.material, -cost)
+        {state, settlement} =
+          if VoxelRegion.World.ProfileGate.creative_supply?(state) do
+            {state, %{material_balances: %{}}}
+          else
+            Production.settle_material(state, actor.cid, r.material, -cost)
+          end
         id = max(state.attachment_serial, state.seq) + 1
         slots_map = Map.new(slots, &{&1, {id, r.material}})
 

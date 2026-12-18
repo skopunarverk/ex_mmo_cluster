@@ -28,13 +28,38 @@ defmodule VoxelRegion.WorldProfileGateTest do
 
     materials =
       for id <- 0..23 do
-        %{
+        base = %{
           material_id: id,
           max_hp_per_macro: if(id == 0, do: 0.0, else: 100.0),
           defense: 2.0,
           tags: [],
           responses: [%{action: "damage", multiplier: 1.0}]
         }
+
+        case id do
+          20 ->
+            Map.merge(base, %{
+              heat_capacity_per_macro: 2.0e6,
+              thermal_conductivity: 2.0,
+              heat_resistance_kelvin: 1000.0,
+              phase_peer_material_id: 21,
+              phase_transition_kelvin: 273.15,
+              latent_heat_per_macro_j: 3.0e8
+            })
+
+          21 ->
+            Map.merge(base, %{
+              heat_capacity_per_macro: 4.18e6,
+              thermal_conductivity: 0.6,
+              heat_resistance_kelvin: 1000.0,
+              phase_peer_material_id: 20,
+              phase_transition_kelvin: 273.15,
+              latent_heat_per_macro_j: 3.0e8
+            })
+
+          _ ->
+            base
+        end
       end
 
     catalog = %{
@@ -42,6 +67,12 @@ defmodule VoxelRegion.WorldProfileGateTest do
       items: [],
       tags: [%{id: "damage"}],
       materials: materials,
+      liquid: %{
+        "step_seconds" => 0.2,
+        "gravity_units_per_step" => 128,
+        "side_units_per_step" => 64,
+        "side_threshold_units" => 0
+      },
       tools: [
         %{
           id: "pickaxe",
@@ -83,7 +114,7 @@ defmodule VoxelRegion.WorldProfileGateTest do
         observer: self(),
         property_catalog_path: c.catalog_path,
         name: nil,
-        production_materials: [11, 19]
+        production_materials: [11, 19, 20, 21]
       ],
       extra
     )
@@ -158,18 +189,30 @@ defmodule VoxelRegion.WorldProfileGateTest do
 
     assert {:error, {:invalid_world_profile, :invalid_world_id}} =
              World.start_link(base_opts(c, world_profile: bad_profile))
+
+    {:ok, valid_profile} = WorldProfile.sandbox_default("sbx_a")
+
+    assert {:error, {:invalid_world_profile, :world_id_mismatch}} =
+             World.start_link(base_opts(c, world_id: "sbx_b", world_profile: valid_profile))
   end
 
-  test "模块禁用时严格忽略全局 Application env，并拒绝经济与主权入口", c do
+  test "模块禁用时严格忽略全局 Application env 与主世界钩子，并拒绝经济/主权/异步施法入口", c do
     prev_thermal = Application.get_env(:voxel_region, :thermal_environment_path)
     prev_liquid = Application.get_env(:voxel_region, :liquid_bounds)
+    prev_guard = Application.get_env(:voxel_region, :voxel_edit_guard_fn)
+    prev_commit = Application.get_env(:voxel_region, :on_voxels_committed_fn)
 
     Application.put_env(:voxel_region, :thermal_environment_path, c.env_path)
     Application.put_env(:voxel_region, :liquid_bounds, {{0, 0, 0}, {16, 16, 16}})
+    Application.put_env(:voxel_region, :voxel_edit_guard_fn, fn _, _, _ -> raise("leak") end)
+
+    Application.put_env(:voxel_region, :on_voxels_committed_fn, fn _, _, _, _ -> raise("leak") end)
 
     on_exit(fn ->
       restore_env(:thermal_environment_path, prev_thermal)
       restore_env(:liquid_bounds, prev_liquid)
+      restore_env(:voxel_edit_guard_fn, prev_guard)
+      restore_env(:on_voxels_committed_fn, prev_commit)
     end)
 
     {:ok, profile} =
@@ -186,6 +229,8 @@ defmodule VoxelRegion.WorldProfileGateTest do
     assert state.magic == nil
     assert state.liquid_bounds == nil
     assert state.claim_policy == nil
+    assert state.voxel_edit_guard_fn == nil
+    assert state.on_voxels_committed_fn == nil
 
     # 经济与主权模块关闭时在统一入口拒绝
     assert {:error, :module_disabled} =
@@ -195,6 +240,11 @@ defmodule VoxelRegion.WorldProfileGateTest do
 
     assert {:error, :module_disabled} =
              World.claim_units(w, 1001, {0, 0}, {4, 4})
+
+    # 异步 {:player_spell_request, ...} 同样被 ProfileGate 拦截（不绕过）
+    ref = make_ref()
+    send(w, {:player_spell_request, ref, {self(), ref}, {:quote_cast, %{}, %{}, %{}}})
+    assert_receive {^ref, {:error, :module_disabled}}, 1_000
   end
 
   test "沙盒 creative_unlimited 支持空背包建造且不产生负余额；inventory 模式拒绝空背包", c do
@@ -226,13 +276,20 @@ defmodule VoxelRegion.WorldProfileGateTest do
     assert {:ok, seq} = World.production_intent(w_creative, actor, build)
     assert seq >= 1
 
-    assert [%{material: 0}, %{material: 19}] = [
-             %{material: 0},
-             hd(World.material_snapshot(w_creative, [], [{2, 1, 0}]).probe_occupancy)
-           ]
+    assert [%{material: 19}] =
+             World.material_snapshot(w_creative, [], [{2, 1, 0}]).probe_occupancy
+
+    # P0-1 回归：空背包创意放置相变材料（冰 20）不除零崩溃且余额保持 0
+    ice_build = %{build | request_id: 2, client_intent_seq: 2, material: 20, coord: {3, 1, 0}}
+    assert {:ok, seq2} = World.production_intent(w_creative, actor, ice_build)
+    assert seq2 > seq
+
+    assert [%{material: 20}] =
+             World.material_snapshot(w_creative, [], [{3, 1, 0}]).probe_occupancy
 
     balances = World.material_balances(w_creative, 1001) |> Map.new(&{&1.material, &1.balance})
     assert Map.get(balances, 19, 0) == 0
+    assert Map.get(balances, 20, 0) == 0
 
     # 2. 对照：关闭无限供料（:inventory）后，空背包建同一格显式返回 :insufficient_material
     inv_root = Path.join(c.root, "inv_world")

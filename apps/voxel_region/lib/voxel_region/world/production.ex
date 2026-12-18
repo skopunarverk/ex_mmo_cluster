@@ -715,23 +715,44 @@ defmodule VoxelRegion.World.Production do
 
       if phase_material?(state, request.material) do
         cost = liquid_capacity(state)
-        balance = balance_state(before, actor.cid, request.material).balance
-        carried = Phases.inventory_phase(before, actor.cid, request.material, balance)
-        {portion, remaining} = Phase.transfer({0, 0}, carried, balance, cost, :pour)
-        inventory = %{{actor.cid, request.material} => remaining}
-        state = %{state | phase_inventory: Map.merge(state.phase_inventory, inventory)}
-        # Inventory Ice stays solid; any later thermal phase completion is ordinary simulation.
-        Edits.apply_batch(
-          state,
-          {:character, actor.cid},
-          displaced ++ [{request.coord, request.material}],
-          false,
-          Map.merge(settlement, %{
-            liquid_changes: Map.put(displacement.liquid_changes, request.coord, cost),
-            phase_values: Map.put(displacement.phase_values, request.coord, portion),
-            phase_inventory: inventory
-          })
-        )
+
+        if ProfileGate.creative_supply?(state) do
+          m = state.properties.materials[request.material]
+          ambient = Phases.phase_ambient(state)
+          temperature = min(ambient, m["phase_transition_kelvin"])
+          portion = Phase.quantize({Phase.energy(%{material: request.material}, 1.0, m, temperature), cost})
+          thermal = Phases.authored(state.thermal, %{request.coord => portion})
+          state = %{state | thermal: thermal}
+
+          Edits.apply_batch(
+            state,
+            {:character, actor.cid},
+            displaced ++ [{request.coord, request.material}],
+            false,
+            Map.merge(settlement, %{
+              liquid_changes: Map.put(displacement.liquid_changes, request.coord, cost),
+              phase_values: Map.put(displacement.phase_values, request.coord, portion)
+            })
+          )
+        else
+          balance = balance_state(before, actor.cid, request.material).balance
+          carried = Phases.inventory_phase(before, actor.cid, request.material, balance)
+          {portion, remaining} = Phase.transfer({0, 0}, carried, balance, cost, :pour)
+          inventory = %{{actor.cid, request.material} => remaining}
+          state = %{state | phase_inventory: Map.merge(state.phase_inventory, inventory)}
+          # Inventory Ice stays solid; any later thermal phase completion is ordinary simulation.
+          Edits.apply_batch(
+            state,
+            {:character, actor.cid},
+            displaced ++ [{request.coord, request.material}],
+            false,
+            Map.merge(settlement, %{
+              liquid_changes: Map.put(displacement.liquid_changes, request.coord, cost),
+              phase_values: Map.put(displacement.phase_values, request.coord, portion),
+              phase_inventory: inventory
+            })
+          )
+        end
       else
         Edits.apply_batch(
           state,

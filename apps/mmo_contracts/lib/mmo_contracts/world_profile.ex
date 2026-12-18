@@ -251,9 +251,13 @@ defmodule MmoContracts.WorldProfile do
 
   @doc """
   应用运行期热调参更新：只允许修改 `rules`、`movement_profile`、`sim_params`，
-  拒绝篡改启动期冻结字段；校验通过后返回 `profile_revision + 1` 的新不可变配置。
+  拒绝篡改启动期冻结字段；校验通过且有实际变更时返回 `profile_revision + 1` 的新不可变配置。
   """
   @spec apply_runtime_update(t(), map()) :: {:ok, t()} | {:error, term()}
+  def apply_runtime_update(%__MODULE__{} = profile, updates)
+      when is_map(updates) and map_size(updates) == 0,
+      do: {:ok, profile}
+
   def apply_runtime_update(%__MODULE__{} = profile, updates) when is_map(updates) do
     with :ok <- reject_frozen_or_unknown_updates(updates) do
       merged_rules =
@@ -275,12 +279,18 @@ defmodule MmoContracts.WorldProfile do
           do: Map.get(updates, :movement_profile),
           else: profile.movement_profile
 
+      changed? =
+        merged_rules != profile.rules or
+          merged_sim_params != profile.sim_params or
+          next_movement != profile.movement_profile
+
       candidate = %{
         profile
         | rules: merged_rules,
           movement_profile: next_movement,
           sim_params: merged_sim_params,
-          profile_revision: profile.profile_revision + 1
+          profile_revision:
+            if(changed?, do: profile.profile_revision + 1, else: profile.profile_revision)
       }
 
       validate(candidate)
@@ -343,7 +353,7 @@ defmodule MmoContracts.WorldProfile do
       byte_size(id) > 0 and byte_size(id) <= @max_world_id_bytes and
         String.valid?(id) and
         not String.contains?(id, ["/", "\\", "..", "\0"]) and
-        Regex.match?(~r/\A[A-Za-z0-9._-]+\z/, id)
+        Regex.match?(~r/\A[A-Za-z0-9][A-Za-z0-9._-]*\z/, id)
 
     if valid?, do: :ok, else: {:error, :invalid_world_id}
   end
@@ -362,7 +372,12 @@ defmodule MmoContracts.WorldProfile do
        when is_integer(size) and size > 0 and map_size(opts) == 1,
        do: :ok
 
-  defp validate_template({:snapshot, path}) when is_binary(path) and byte_size(path) > 0, do: :ok
+  defp validate_template({:snapshot, path})
+       when is_binary(path) and byte_size(path) > 0 do
+    if String.valid?(path) and not String.contains?(path, "\0"),
+      do: :ok,
+      else: {:error, :invalid_template}
+  end
 
   defp validate_template({:slice_from, src_id, {{x0, y0, z0}, {x1, y1, z1}}})
        when is_integer(x0) and is_integer(y0) and is_integer(z0) and
@@ -543,8 +558,8 @@ defmodule MmoContracts.WorldProfile do
       rules.supply_mode == :creative_unlimited and isolation.account_isolation == :shared_mmo ->
         {:error, :creative_requires_isolated_account}
 
-      isolation.storage_mode == :ephemeral and isolation.account_isolation == :shared_mmo ->
-        {:error, :ephemeral_requires_isolated_account}
+      isolation.storage_mode != :persistent and isolation.account_isolation == :shared_mmo ->
+        {:error, :non_persistent_requires_isolated_account}
 
       true ->
         :ok

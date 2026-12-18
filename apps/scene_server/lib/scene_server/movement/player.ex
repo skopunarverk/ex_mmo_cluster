@@ -332,6 +332,7 @@ defmodule SceneServer.Movement.Player do
       |> Map.merge(%{
         world_profile: world_profile,
         body_mode: body_mode,
+        death_notified: false,
         state: nil,
         baseline: nil,
         ready: false,
@@ -1792,6 +1793,10 @@ defmodule SceneServer.Movement.Player do
     finish(state)
   end
 
+  # 非 :full_sim 身体模式不吸收世界接触热。
+  def handle_info({:body_heat, _step}, %{body_mode: mode} = state) when mode != :full_sim,
+    do: {:noreply, state}
+
   # 魔法增量 4：World 每段热演化回传的接触热（J）、鞋底格温度、裸接触最高温度与浸没比例；下一次 1 Hz 推进时一并吃进 Body。
   def handle_info(
         {:body_heat, %{q_j: q, max_contact_k: max_k, sole_k: sole_k, immersed: immersed} = step},
@@ -2680,30 +2685,42 @@ defmodule SceneServer.Movement.Player do
 
   defp drain_food(state), do: state
 
+  defp body_tick(%{state: nil} = state), do: state
+
   defp body_tick(%{body_mode: :invulnerable} = state) do
     %{
       state
       | body_heat: %{q_j: 0.0, tissue_j: 0.0, max_contact_k: nil, sole_k: nil, immersed: 0.0}
     }
+    |> advance_effects()
   end
 
   defp body_tick(%{body_mode: :simple_hp} = state) do
-    reviving = state.body.status == :dead
-    state = if reviving, do: revive(state), else: state
+    empty_heat = %{q_j: 0.0, tissue_j: 0.0, max_contact_k: nil, sole_k: nil, immersed: 0.0}
+    state = %{state | body_heat: empty_heat} |> advance_effects()
 
-    state =
-      %{
-        state
-        | body_heat: %{q_j: 0.0, tissue_j: 0.0, max_contact_k: nil, sole_k: nil, immersed: 0.0}
-      }
+    cond do
+      state.body.status == :dead and state.death_notified ->
+        state =
+          state
+          |> Map.put(:death_notified, false)
+          |> revive()
+          |> then(&publish_movement_scale(&1, &1.body))
+          |> persist_body()
 
-    if reviving do
-      state = persist_body(state)
-      report = report(state)
-      if report.key != state.body_sent, do: publish_body(state, report)
-      state
-    else
-      state
+        report = report(state)
+        if report.key != state.body_sent, do: publish_body(state, report), else: state
+
+      state.body.status == :dead ->
+        state = %{state | death_notified: true} |> persist_body()
+        report = report(state)
+        state = if report.key != state.body_sent, do: publish_body(state, report), else: state
+        died(state)
+
+      true ->
+        state = publish_movement_scale(state, state.body)
+        report = report(state)
+        if report.key != state.body_sent, do: publish_body(state, report), else: state
     end
   end
 
@@ -2712,8 +2729,6 @@ defmodule SceneServer.Movement.Player do
 
   defp body_tick(%{climate: nil} = state),
     do: state |> advance_effects() |> persist_body_periodic(false) |> drain_food()
-
-  defp body_tick(%{state: nil} = state), do: state
 
   defp body_tick(state) do
     reviving = state.body.status == :dead
@@ -3479,6 +3494,18 @@ defmodule SceneServer.Movement.Player do
   defp register_body_contact(%{climate: nil} = state), do: state
   defp register_body_contact(%{state: nil} = state), do: state
 
+  # 非 :full_sim 身体模式不向热求解器注册身体导热接触（避免冻结皮肤充当无限热源/冷源），但仍同步施法相干度。
+  defp register_body_contact(%{body_mode: mode} = state) when mode != :full_sim do
+    if authority = Map.get(state, :authority_ref) do
+      send(
+        authority,
+        {:body_coherence, state.id, self(), coherence(state), state.gate, state.identity}
+      )
+    end
+
+    state
+  end
+
   defp register_body_contact(state) do
     if authority = Map.get(state, :authority_ref) do
       contact =
@@ -3780,6 +3807,18 @@ defmodule SceneServer.Movement.Player do
         end
     end
   end
+
+  # 无敌身体模式跳过坠落与高速撞墙外伤，防止被碰撞核致死并永久卡在死亡态。
+  defp apply_movement_contacts(
+         %{body_mode: :invulnerable} = state,
+         _tick,
+         _revision,
+         _action_flags,
+         _result,
+         _contacts,
+         _energy
+       ),
+       do: state
 
   # 动量切片 1b（设计 §7、§13.2）：消费运动核的分类接触事实，只对 NewImpact 映射部位、同部位合并后经唯一
   # Body.mechanical_wound/1 产伤；受伤或蓄势缓冲收势当拍立即发布 SpeedScale（I5、I4），不等 1 Hz body_tick。

@@ -1291,7 +1291,7 @@ defmodule VoxelRegion.World do
 
   # 在线启动与离线维护共用同一个完整日志恢复入口；恢复本身不迁移真值、不唤醒模拟。
   defp restore(opts) do
-    case resolve_world_profile(Keyword.get(opts, :world_profile)) do
+    case resolve_world_profile(Keyword.get(opts, :world_profile), Keyword.get(opts, :world_id)) do
       {:error, reason} ->
         {:stop, {:invalid_world_profile, reason}}
 
@@ -1352,13 +1352,34 @@ defmodule VoxelRegion.World do
           circuit_component_limit: VoxelRegion.World.CircuitAdmission.configure(opts),
           world_profile: world_profile,
           world_id:
-            Keyword.get(
-              opts,
-              :world_id,
-              if(world_profile, do: world_profile.world_id, else: "qinglan")
+            if(world_profile != nil,
+              do: world_profile.world_id,
+              else: Keyword.get(opts, :world_id, "qinglan")
             ),
-          voxel_edit_guard_fn: Keyword.get(opts, :voxel_edit_guard_fn, Application.get_env(:voxel_region, :voxel_edit_guard_fn)),
-          on_voxels_committed_fn: Keyword.get(opts, :on_voxels_committed_fn, Application.get_env(:voxel_region, :on_voxels_committed_fn)),
+          voxel_edit_guard_fn:
+            if(
+              world_profile != nil and
+                not WorldProfile.module_enabled?(world_profile, :sovereignty),
+              do: nil,
+              else:
+                Keyword.get(
+                  opts,
+                  :voxel_edit_guard_fn,
+                  Application.get_env(:voxel_region, :voxel_edit_guard_fn)
+                )
+            ),
+          on_voxels_committed_fn:
+            if(
+              world_profile != nil and
+                not WorldProfile.module_enabled?(world_profile, :sovereignty),
+              do: nil,
+              else:
+                Keyword.get(
+                  opts,
+                  :on_voxels_committed_fn,
+                  Application.get_env(:voxel_region, :on_voxels_committed_fn)
+                )
+            ),
           source: source,
           source_state: source_state,
           cv: cv,
@@ -1418,11 +1439,20 @@ defmodule VoxelRegion.World do
           # 飞行中结构的墙钟飞行驱动（魔法 v2 切片 5，`World.Projectiles`）：人物采样后端（生产为
           # `WorldServer.Movement.Projectile`；nil 时只求地形、不采样人物）、50 ms 投射物拍的定时器与在途采样任务。
           projectile_backend:
-            Keyword.get(
-              opts,
-              :projectile_backend,
-              Application.get_env(:voxel_region, :projectile_backend)
-            ),
+            cond do
+              world_profile != nil and not WorldProfile.module_enabled?(world_profile, :magic) ->
+                nil
+
+              world_profile != nil and world_profile.kind != :mmo ->
+                Keyword.get(opts, :projectile_backend)
+
+              true ->
+                Keyword.get(
+                  opts,
+                  :projectile_backend,
+                  Application.get_env(:voxel_region, :projectile_backend)
+                )
+            end,
           projectile_timer: nil,
           projectile_task: nil,
           material_balances: %{},
@@ -1569,7 +1599,7 @@ defmodule VoxelRegion.World do
           log: {log, log.open(world_dir, cv)}
         }
 
-        {:ok, restore_pages(state)}
+        {:ok, state |> restore_pages() |> enforce_profile_modules()}
 
       {:error, :no_world} ->
         {:stop, {:no_world, Keyword.fetch!(opts, :root)}}
@@ -1577,9 +1607,36 @@ defmodule VoxelRegion.World do
     end
   end
 
-  defp resolve_world_profile(nil), do: {:ok, nil}
-  defp resolve_world_profile(%WorldProfile{} = profile), do: WorldProfile.validate(profile)
-  defp resolve_world_profile(_), do: {:error, :invalid_profile}
+  defp resolve_world_profile(nil, _world_id), do: {:ok, nil}
+
+  defp resolve_world_profile(%WorldProfile{} = profile, opt_world_id) do
+    with {:ok, valid} <- WorldProfile.validate(profile) do
+      if opt_world_id != nil and opt_world_id != valid.world_id,
+        do: {:error, :world_id_mismatch},
+        else: {:ok, valid}
+    end
+  end
+
+  defp resolve_world_profile(_, _), do: {:error, :invalid_profile}
+
+  # 重放快照或切片日志后再次强制收敛已关闭模块状态，防止旧日志复活被禁用的热、机构或保护区。
+  defp enforce_profile_modules(%{world_profile: nil} = state), do: state
+
+  defp enforce_profile_modules(%{world_profile: %WorldProfile{} = profile} = state) do
+    state =
+      if WorldProfile.module_enabled?(profile, :thermal),
+        do: state,
+        else: %{state | thermal: nil, thermal_work: ThermalWork.new()}
+
+    state =
+      if WorldProfile.module_enabled?(profile, :sovereignty),
+        do: state,
+        else: %{state | protection: Protection.new()}
+
+    if WorldProfile.module_enabled?(profile, :mechanisms),
+      do: state,
+      else: %{state | mechanisms: %{}, mechanism_due: nil}
+  end
 
   @impl true
   def init(opts) do
@@ -1590,7 +1647,13 @@ defmodule VoxelRegion.World do
         true = state.magic == nil or state.thermal != nil
 
         # 持久化的结构记录一次校验换回运行值（魔法 v2 切片 4c，Q4-7）；须先于本回合任何写日志的事务。
-        state = state |> VoxelRegion.World.Structures.restore() |> Mechanisms.restore()
+        state = VoxelRegion.World.Structures.restore(state)
+
+        state =
+          if state.world_profile != nil and
+               not WorldProfile.module_enabled?(state.world_profile, :mechanisms),
+            do: state,
+            else: Mechanisms.restore(state)
 
         state =
           if state.seq == 0,
@@ -3419,8 +3482,15 @@ defmodule VoxelRegion.World do
 
   @impl true
   def handle_info({:player_spell_request, request, from, message}, state) do
-    input = Admission.async_input(message, from, Clock.monotonic(state), request)
-    gate_input(input, state, 0) |> continue_callback()
+    case ProfileGate.admit(state.world_profile, message) do
+      :ok ->
+        input = Admission.async_input(message, from, Clock.monotonic(state), request)
+        gate_input(input, state, 0) |> continue_callback()
+
+      error ->
+        GenServer.reply(from, error)
+        {:noreply, state}
+    end
   end
 
   def handle_info({:DOWN, ref, :process, _pid, reason} = message, state) do

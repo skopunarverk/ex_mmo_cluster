@@ -242,6 +242,10 @@ defmodule SceneServer.Movement.WorldProfileSceneTest do
                flags: 0
              })
 
+    assert {:error, :module_disabled} = Scene.export_vehicle(scene, 1)
+    assert {:error, :module_disabled} = Scene.import_vehicle(scene, %{})
+    assert {:error, :combat_not_permitted} = Scene.combat_targets(scene)
+
     # 玩家入场：不触发 ForbiddenBodyStore，并直接拿到自定义月球重力 Session.Profile
     {:ok, player} =
       Scene.join(
@@ -268,7 +272,7 @@ defmodule SceneServer.Movement.WorldProfileSceneTest do
     assert {:ok, targets} = Scene.projectile_targets(scene)
     assert length(targets) == 1
 
-    # body_mode: :invulnerable 拒绝伤害作用
+    # body_mode: :invulnerable 拒绝真实伤害作用且忽略接触热
     assert {:error, :invulnerable} =
              GenServer.call(
                player,
@@ -277,12 +281,88 @@ defmodule SceneServer.Movement.WorldProfileSceneTest do
                   key: :test_hit_1,
                   target: %{id: 101, identity: who, life_generation: 1},
                   actor: %{cid: 202},
-                  kind: :tool_impact,
-                  damage: 50.0
+                  impact: %{energy_j: 5_000.0, contact_kind: :blunt}
                 }}
              )
 
+    send(
+      player,
+      {:body_heat,
+       %{seq: 1, q_j: 99_999.0, tissue_j: 99_999.0, max_contact_k: 900.0, sole_k: 900.0, immersed: 1.0}}
+    )
+
+    assert :sys.get_state(player).body_exchange_j == 0.0
+
     # 离场同样零数据库访问
+    assert :ok = Scene.leave(scene, who)
+  end
+
+  test "body_mode: :simple_hp 跳过环境热衰并完整执行死亡通知与复活状态发布" do
+    source = start_supervised!({TestSource, floor_snapshot()})
+    clock = :atomics.new(1, signed: true)
+
+    {:ok, profile} =
+      WorldProfile.sandbox_default("sbx_simple_hp", %{
+        modules: %{
+          thermal: false,
+          liquid: false,
+          circuit: false,
+          magic: false,
+          mobs: false,
+          weather: false,
+          economy: false,
+          sovereignty: false,
+          body_mode: :simple_hp
+        }
+      })
+
+    scene =
+      start_supervised!(
+        {Scene,
+         [
+           scene_id: 2,
+           scene_epoch: 1,
+           world_ref: source,
+           world_api: TestSource,
+           config: scene_config(),
+           clock: {TestClock, clock},
+           world_profile: profile
+         ]}
+      )
+
+    await(fn -> Scene.observe(scene).initialized end)
+    who = %Session.Identity{session_epoch: 1, scene_id: 2, scene_epoch: 1}
+
+    {:ok, player} =
+      Scene.join(
+        scene,
+        who,
+        %{id: 202, kind: "player", profile: %{MmoContracts.Relation.blank() | name: "简化血条甲"}},
+        self()
+      )
+
+    await(fn -> Scene.observe(scene).queue_length > 0 end)
+    tick(scene, clock)
+    assert_receive {:mmo_reliable, ^who, 1, %Session.SessionStart{} = start}, 2000
+
+    Player.time_probe(player, who, %Session.TimeProbe{request_id: 1, client_send_us: 0})
+    Player.ready(player, who, start.baseline_transaction_seq, start.collision_revision)
+    tick(scene, clock)
+
+    # 模拟致死状态：首拍触发 died（发布死亡态 + 重定位），次拍触发 revive（恢复存活并更新 body_sent 与代次）
+    gen_before = :sys.get_state(player).life_generation
+    :sys.replace_state(player, fn s -> %{s | body: %{s.body | status: :dead}} end)
+
+    send(player, :body_tick)
+    after_death = :sys.get_state(player)
+    assert after_death.death_notified == true
+    assert after_death.body_sent != nil
+
+    send(player, :body_tick)
+    after_revive = :sys.get_state(player)
+    assert after_revive.death_notified == false
+    assert after_revive.body.status == :alive
+    assert after_revive.life_generation > gen_before
     assert :ok = Scene.leave(scene, who)
   end
 end
