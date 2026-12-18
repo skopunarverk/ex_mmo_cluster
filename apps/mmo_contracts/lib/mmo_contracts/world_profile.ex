@@ -368,9 +368,15 @@ defmodule MmoContracts.WorldProfile do
 
   defp validate_template({:generated, opts}) when is_map(opts), do: :ok
 
-  defp validate_template({:flat, %{size_m: size} = opts})
-       when is_integer(size) and size > 0 and map_size(opts) == 1,
-       do: :ok
+  defp validate_template({:flat, %{size_m: size} = opts}) when is_integer(size) do
+    allowed_keys = Map.keys(opts) -- [:size_m, :floor_depth_m]
+    depth = Map.get(opts, :floor_depth_m, 16)
+
+    if allowed_keys == [] and size >= 16 and size <= 1024 and rem(size, 2) == 0 and
+         is_integer(depth) and depth >= 1 and depth <= 64,
+       do: :ok,
+       else: {:error, :invalid_template}
+  end
 
   defp validate_template({:snapshot, path})
        when is_binary(path) and byte_size(path) > 0 do
@@ -541,9 +547,11 @@ defmodule MmoContracts.WorldProfile do
   # ---- 跨段依赖与安全红线校验
 
   defp validate_cross_section_invariants(%__MODULE__{
+         template: template,
          modules: modules,
          isolation: isolation,
-         rules: rules
+         rules: rules,
+         quota: quota
        }) do
     cond do
       modules.magic and not modules.thermal ->
@@ -561,9 +569,18 @@ defmodule MmoContracts.WorldProfile do
       isolation.storage_mode != :persistent and isolation.account_isolation == :shared_mmo ->
         {:error, :non_persistent_requires_isolated_account}
 
+      match?({:flat, %{size_m: _}}, template) and flat_l0_region_count(template) > quota.max_resident_regions ->
+        {:error, :flat_exceeds_resident_quota}
+
       true ->
         :ok
     end
+  end
+
+  defp flat_l0_region_count({:flat, %{size_m: size}}) do
+    half = div(size, 2)
+    span_xz = Integer.floor_div(half - 1, 64) + 1 - Integer.floor_div(-half, 64)
+    span_xz * 2 * span_xz
   end
 
   defp require_booleans(map, keys, error_tag) do

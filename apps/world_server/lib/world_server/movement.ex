@@ -42,7 +42,8 @@ defmodule WorldServer.Movement do
   defp scene_owner(scene, cid) do
     SceneServer.Movement.Scene.character_owner(scene, cid)
   catch
-    :exit, {:noproc, _} -> nil
+    :exit, {reason, _} when reason in [:noproc, :normal, :shutdown, :killed] -> nil
+    :exit, {{:shutdown, _}, _} -> nil
   end
 
   @doc "显式连接两个相邻 Scene 的只读复制并同步多区权威域；已在运行的流送集群按调用进程串行化预校验全分区与发布，非法扩区零副作用拒绝。"

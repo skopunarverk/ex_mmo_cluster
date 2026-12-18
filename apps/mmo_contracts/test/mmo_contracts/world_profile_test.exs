@@ -225,5 +225,32 @@ defmodule MmoContracts.WorldProfileTest do
                  rules: %{supply_mode: :creative_unlimited}
                })
     end
+
+    test "flat 模板校验尺寸偶性、范围、底深与驻留配额边界" do
+      assert {:error, :invalid_template} =
+               WorldProfile.sandbox_default("sbx_odd", %{template: {:flat, %{size_m: 15}}})
+
+      assert {:error, :invalid_template} =
+               WorldProfile.sandbox_default("sbx_tiny", %{template: {:flat, %{size_m: 8}}})
+
+      assert {:error, :invalid_template} =
+               WorldProfile.sandbox_default("sbx_huge", %{template: {:flat, %{size_m: 4096}}})
+
+      assert {:error, :invalid_template} =
+               WorldProfile.sandbox_default("sbx_bad_depth", %{
+                 template: {:flat, %{size_m: 64, floor_depth_m: 0}}
+               })
+
+      assert {:error, :flat_exceeds_resident_quota} =
+               WorldProfile.sandbox_default("sbx_over_quota", %{
+                 template: {:flat, %{size_m: 1024}},
+                 quota: %{max_resident_regions: 256}
+               })
+
+      assert {:ok, _} =
+               WorldProfile.sandbox_default("sbx_min", %{
+                 template: {:flat, %{size_m: 16, floor_depth_m: 4}}
+               })
+    end
   end
 end

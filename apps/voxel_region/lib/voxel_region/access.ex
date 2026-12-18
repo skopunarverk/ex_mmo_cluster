@@ -130,6 +130,7 @@ defmodule VoxelRegion.Access do
     remove_prefab: :world_authoring,
     replace_prefab: :world_authoring,
     compact: :world_authoring,
+    export_file_snapshot: :world_authoring,
     maintain_residency: :world_authoring,
     retry_simulation_io: :world_authoring,
 

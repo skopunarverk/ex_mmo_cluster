@@ -1257,6 +1257,19 @@ defmodule VoxelRegion.World do
   def compact(server \\ @name), do: VoxelRegion.World.PageLoad.call(server, :compact, 300_000)
 
   @doc """
+  在 World 单线程消息回合内导出文件日志一致性快照（仅支持 `OverlayLog.File` 后端）。
+
+  调用方应先完成 `compact/1`；本调用等待写回进程完成 `collect/4` 屏障后，在无并发追加写的状态下复制
+  `overlay.log`、`overlay.log.checkpoint`、`pages.etf` 与 `prefabs/` 到 `target_dir`，返回 `{:ok, %{seq, files}}`。
+  非文件日志后端显式返回 `{:error, :unsupported_log_backend}`。
+  """
+  @spec export_file_snapshot(GenServer.server(), Path.t()) ::
+          {:ok, %{seq: non_neg_integer(), files: [String.t()]}} | {:error, term()}
+  def export_file_snapshot(server \\ @name, target_dir) when is_binary(target_dir) do
+    VoxelRegion.World.PageLoad.call(server, {:export_file_snapshot, target_dir}, 300_000)
+  end
+
+  @doc """
   全局系统维护：停服后一次性重建粗层，独占数据库与新 baseline 目录。
 
   仅供 release eval／离线工具调用；不启动 World、网络或模拟，不增加事务序号。
@@ -1605,7 +1618,10 @@ defmodule VoxelRegion.World do
         {:ok, state |> restore_pages() |> enforce_profile_modules()}
 
       {:error, :no_world} ->
-        {:stop, {:no_world, Keyword.fetch!(opts, :root)}}
+        {:stop, {:no_world, Keyword.get(opts, :root)}}
+
+      {:error, reason} ->
+        {:stop, {:source_open_failed, reason}}
         end
     end
   end
@@ -3350,6 +3366,23 @@ defmodule VoxelRegion.World do
     end
   end
 
+  defp call({:export_file_snapshot, target_dir}, _from, state) do
+    case state.log do
+      {OverlayLog.File, log_path} ->
+        writer = get_in(state, [:page_store, :writer])
+
+        if is_pid(writer) and Process.alive?(writer) do
+          :ok = VoxelRegion.World.PageWriter.sync(writer)
+        end
+
+        world_dir = Path.dirname(log_path)
+        {:reply, copy_file_snapshot(world_dir, target_dir, state.seq), state}
+
+      _ ->
+        {:reply, {:error, :unsupported_log_backend}, state}
+    end
+  end
+
   defp tool_actor(actor, %{granularity: 6}) do
     # 即时段的源/目标几何共同冻结在Scene采样时；装页后只复核源身份，不混入另一时刻的位置。
     with {:ok, current} <- Tools.current_actor(actor) do
@@ -4875,6 +4908,43 @@ defmodule VoxelRegion.World do
 
   defp resident_count(%{resident: :all}), do: :all
   defp resident_count(%{resident: resident}), do: MapSet.size(resident)
+
+  defp copy_file_snapshot(world_dir, target_dir, seq) do
+    with :ok <- File.mkdir_p(target_dir),
+         {:ok, copied} <- copy_snapshot_entries(world_dir, target_dir) do
+      {:ok, %{seq: seq, files: copied}}
+    end
+  end
+
+  defp copy_snapshot_entries(world_dir, target_dir) do
+    entries = ["overlay.log", "overlay.log.checkpoint", "pages.etf", "prefabs"]
+
+    Enum.reduce_while(entries, {:ok, []}, fn rel, {:ok, acc} ->
+      src = Path.join(world_dir, rel)
+      dst = Path.join(target_dir, rel)
+
+      cond do
+        File.dir?(src) ->
+          case File.cp_r(src, dst) do
+            {:ok, _} -> {:cont, {:ok, [rel | acc]}}
+            {:error, reason, _file} -> {:halt, {:error, {:snapshot_copy_failed, rel, reason}}}
+          end
+
+        File.regular?(src) ->
+          case File.cp(src, dst) do
+            :ok -> {:cont, {:ok, [rel | acc]}}
+            {:error, reason} -> {:halt, {:error, {:snapshot_copy_failed, rel, reason}}}
+          end
+
+        true ->
+          {:cont, {:ok, acc}}
+      end
+    end)
+    |> case do
+      {:ok, copied} -> {:ok, Enum.reverse(copied)}
+      error -> error
+    end
+  end
 
   @impl true
   def terminate(_reason, state) do

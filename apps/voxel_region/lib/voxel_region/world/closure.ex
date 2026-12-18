@@ -148,6 +148,7 @@ defmodule VoxelRegion.World.Closure do
       {:window_geometry, 3},
       {:serve_result, 6},
       {:compact, 0},
+      {:export_file_snapshot, 2},
       {:timeout, 3},
       {:projectile_tick, 0},
       {:burst_shockwave_result, 5},
