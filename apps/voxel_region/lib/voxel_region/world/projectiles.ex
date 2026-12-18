@@ -190,6 +190,35 @@ defmodule VoxelRegion.World.Projectiles do
     next
   end
 
+  @doc """
+  战斗重构 Phase 2：同一飞行段内多候选接触的唯一优先级裁决。
+  时刻最早者胜出；等时严格遵守 `盾 > 地形 > 胶囊`（命中前一拍立墙/开盾有效拦阻，命中后一拍不回溯）。
+  """
+  def select_earliest_contact(shield_hit, terrain, person) do
+    terrain_t = if terrain, do: elem(terrain, 1), else: :infinity
+    shield_t = if shield_hit, do: elem(shield_hit, 1), else: :infinity
+
+    person_valid =
+      case person do
+        {t, _target} when t < terrain_t and t < shield_t -> {:person, person}
+        _ -> nil
+      end
+
+    cond do
+      person_valid != nil ->
+        person_valid
+
+      shield_hit != nil and shield_t <= terrain_t ->
+        shield_hit
+
+      terrain != nil ->
+        terrain
+
+      true ->
+        nil
+    end
+  end
+
   defp flown(state, id, body, {:sample, age, actor, hit, sampled_us}),
     do: flown(state, id, body, {:sample, age, actor, hit, sampled_us, nil})
 
@@ -205,7 +234,6 @@ defmodule VoxelRegion.World.Projectiles do
       )
 
     {terrain, state} = walk(segments, body.half, state)
-    limit = if terrain, do: elem(terrain, 1), else: :infinity
 
     # 动量切片 3b（C3 结构 ↔ 结构）：沿同一组弦段求与开启 `cpl.contact` 运行中结构的最早接触。
     shield_hit =
@@ -215,32 +243,16 @@ defmodule VoxelRegion.World.Projectiles do
         Structures.contact_targets(state, id, MapSet.new(), pose_now_us)
       )
 
-    shield_limit = if shield_hit, do: elem(shield_hit, 1), else: :infinity
-
     person =
       case hit do
         {fraction, target} when age > from ->
-          t = from + (age - from) * fraction
-          if t < limit and t < shield_limit, do: {t, target}
+          {from + (age - from) * fraction, target}
 
         _ ->
           nil
       end
 
-    earliest =
-      cond do
-        person != nil ->
-          {:person, person}
-
-        shield_hit != nil and shield_limit <= limit ->
-          shield_hit
-
-        terrain != nil ->
-          terrain
-
-        true ->
-          nil
-      end
+    earliest = select_earliest_contact(shield_hit, terrain, person)
 
     # 仅处理真实命中之前的弦段，不允许隔墙采样。
     stop =
@@ -508,11 +520,13 @@ defmodule VoxelRegion.World.Projectiles do
 
   @doc """
   页闸种子：本轮任务结果要求交的弦段两端所在 region（带祖页）。只认当前任务的结果，其余引用消息返回 `:none`。
+  兼容本地无候选 5 元 `:sample` 与后端带候选 6 元 `:sample`（与 `flown/4` 口径一致）。
   """
   def result_keys(state, results) do
     all = Structures.all(state)
 
-    for {id, from, {:sample, age, _, _, _}} <- results,
+    for {id, from, result} <- results,
+        {:ok, age} <- [sample_age(result)],
         %{body: %{flight: %{age_s: ^from}} = body} <- [Map.get(all, id)],
         {_, _, a, b} <-
           Semblance.flight_segments(
@@ -523,6 +537,10 @@ defmodule VoxelRegion.World.Projectiles do
         uniq: true,
         do: {0, region}
   end
+
+  defp sample_age({:sample, age, _, _, _}), do: {:ok, age}
+  defp sample_age({:sample, age, _, _, _, _}), do: {:ok, age}
+  defp sample_age(_), do: :none
 
   @doc "驻留需求（`World.Residency` 的一个 owner）：每个飞行体自已推进处起 1 s 弦段所在的页（带祖页）。"
   def residency_dependencies(state) do

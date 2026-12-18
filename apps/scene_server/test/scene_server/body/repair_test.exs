@@ -100,46 +100,42 @@ defmodule SceneServer.Body.RepairTest do
       assert_in_delta Body.heal_s(2), 48.735, 1.0e-3
     end
 
-    test "慢性深度 0.25 × √(T_1度 / T)：随时长单调下降，深度 × 时长（总量）单调上升" do
-      assert Body.chronic_depth(:burn, 1) == 0.25
-      assert_in_delta Body.chronic_depth(:burn, 2), 0.151287, 1.0e-6
-      assert_in_delta Body.chronic_depth(:burn, 3), 0.090906, 1.0e-6
+    test "慢性深度：烧伤按 1/2/3 度单调 5%/10%/15% 且总量单调上升；冻伤沿用参考时长缩放" do
+      assert_in_delta Body.chronic_depth(:burn, 1), 0.05, 1.0e-9
+      assert_in_delta Body.chronic_depth(:burn, 2), 0.10, 1.0e-9
+      assert_in_delta Body.chronic_depth(:burn, 3), 0.15, 1.0e-9
       assert_in_delta Body.chronic_depth(:frostbite, 1), 0.222226, 1.0e-6
       assert_in_delta Body.chronic_depth(:frostbite, 2), 0.118698, 1.0e-6
 
       durations = for {k, s} <- @wounds, do: Body.heal_s(k, s)
-      depths = for {k, s} <- @wounds, do: Body.chronic_depth(k, s)
-      totals = Enum.zip_with(depths, durations, &(&1 * &2))
       assert durations == Enum.sort(durations)
-      assert depths |> Enum.chunk_every(2, 1, :discard) |> Enum.all?(fn [a, b] -> a > b end)
-      assert totals |> Enum.chunk_every(2, 1, :discard) |> Enum.all?(fn [a, b] -> a < b end)
-      # 总量手算：1 度 0.25 × 92.5551 = 23.1388，3 度 0.090906 × 699.9887 = 63.633
-      assert_in_delta hd(totals), 23.1388, 1.0e-3
-      assert_in_delta List.last(totals), 63.633, 1.0e-2
+      burn_totals = for s <- 1..3, do: Body.chronic_depth(:burn, s) * Body.heal_s(:burn, s)
+      assert burn_totals |> Enum.chunk_every(2, 1, :discard) |> Enum.all?(fn [a, b] -> a < b end)
+      assert_in_delta hd(burn_totals), 0.05 * Body.heal_s(:burn, 1), 1.0e-3
+      assert_in_delta List.last(burn_totals), 0.15 * Body.heal_s(:burn, 3), 1.0e-2
     end
 
-    # 急性期满（计时 ≥ onset 30 s）后烧伤循环上限 1 − 深度 × (1 − 进度)：未愈合 1/2/3 度生命 75 / 85 / 91；3 度进度 0.5 → 1 − 0.090906 × 0.5 = 0.954547（生命 95）；冻伤不压循环
+    # 急性期满（计时 ≥ onset 30 s）后烧伤循环上限 1 − 深度 × (1 − 进度)：未愈合 1/2/3 度生命 95 / 90 / 85；3 度进度 0.5 → 1 − 0.15 × 0.5 = 0.925（生命 93）；冻伤不压循环
     test "急性期后烧伤循环上限随深度和愈合进度变化；冻伤不压循环" do
       assert Body.burn_onset_s() == 30.0
 
       assert_in_delta Body.systems(%{Body.new() | burn_dose_s: 1.0, burn_age_s: @onset}).circulation,
-                      0.75,
+                      0.95,
                       1.0e-12
 
-      assert Body.life(%{Body.new() | burn_dose_s: 1.0, burn_age_s: @onset}) == 75
-      assert Body.life(%{Body.new() | burn_dose_s: 3.0, burn_age_s: @onset}) == 85
-      assert Body.life(%{Body.new() | burn_dose_s: 5.0, burn_age_s: 100.0}) == 91
+      assert Body.life(%{Body.new() | burn_dose_s: 1.0, burn_age_s: @onset}) == 95
+      assert Body.life(%{Body.new() | burn_dose_s: 3.0, burn_age_s: @onset}) == 90
+      assert Body.life(%{Body.new() | burn_dose_s: 5.0, burn_age_s: 100.0}) == 85
       half = %{Body.new() | burn_dose_s: 5.0, burn_heal: 0.5, burn_age_s: @onset}
-      assert_in_delta Body.systems(half).circulation, 0.954547, 1.0e-6
-      assert Body.life(half) == 95
+      assert_in_delta Body.systems(half).circulation, 0.925, 1.0e-6
+      assert Body.life(half) == 93
       assert Body.life(%{Body.new() | frost_dose_k_s: 600.0}) == 100
     end
   end
 
   describe "自然愈合" do
-    # 回归（改前失败）：旧实现伤口剂量只增不减、`:permanent`；K 实现下一度烧伤不压循环、需传 K。
-    # 一度烧伤（从受伤起，含急性期）：首步上限 1 → 进度 1/92.5551 = 0.0108044；第 102 步 0.998484 仍在，第 103 步剂量、进度与计时归零；共耗蛋白 0.9 g、合成能 10 800 J
-    test "一度烧伤103步愈合：共耗0.9g蛋白和10800J合成能" do
+    # 一度烧伤（从受伤起，含急性期，深度 5%）：第 94 步 0.997330 仍在，第 95 步归零；共耗蛋白 0.9 g、合成能 10 800 J
+    test "一度烧伤95步愈合：共耗0.9g蛋白和10800J合成能" do
       burnt = %{Body.new() | burn_dose_s: 1.0}
 
       assert [
@@ -156,35 +152,35 @@ defmodule SceneServer.Body.RepairTest do
       assert_in_delta b1.burn_heal, 0.0108044, 1.0e-7
       assert b1.burn_age_s == 1.0
 
-      {b102, protein, synth} = run(burnt, 102)
-      assert severity(b102, "trauma.thermal.burn") == 1
-      assert_in_delta b102.burn_heal, 0.998484, 1.0e-6
+      {b94, protein, synth} = run(burnt, 94)
+      assert severity(b94, "trauma.thermal.burn") == 1
+      assert_in_delta b94.burn_heal, 0.997330, 1.0e-6
 
-      {b103, a} = tick!(b102)
-      assert Body.injuries(b103) == []
-      assert b103.burn_dose_s == 0.0 and b103.burn_heal == 0.0 and b103.burn_age_s == 0.0
+      {b95, a} = tick!(b94)
+      assert Body.injuries(b95) == []
+      assert b95.burn_dose_s == 0.0 and b95.burn_heal == 0.0 and b95.burn_age_s == 0.0
       assert_in_delta protein + a.repair_protein_g, 0.9, 1.0e-9
-      assert_in_delta 100.0 - b103.protein_g, 0.9, 1.0e-9
+      assert_in_delta 100.0 - b95.protein_g, 0.9, 1.0e-9
       assert_in_delta synth + a.synth_j, 10_800.0, 1.0e-6
       # 20 °C 空气不寒战：储备的减少全部是合成能，按 27% / 73% 拆分
-      assert_in_delta @glycogen_full - b103.reserve_j, 2_916.0, 1.0e-6
-      assert_in_delta Body.params().fat_full_j - b103.fat_reserve_j, 7_884.0, 1.0e-6
-      assert Body.life(b103) == 100
+      assert_in_delta @glycogen_full - b95.reserve_j, 2_916.0, 1.0e-6
+      assert_in_delta Body.params().fat_full_j - b95.fat_reserve_j, 7_884.0, 1.0e-6
+      assert Body.life(b95) == 100
     end
 
-    test "二度烧伤（从受伤起）：第 271 步仍在、第 272 步愈合，共耗蛋白 9 g" do
-      {b271, protein, _} = run(%{Body.new() | burn_dose_s: 3.0}, 271)
-      assert severity(b271, "trauma.thermal.burn") == 2
-      {b272, a} = tick!(b271)
-      assert severity(b272, "trauma.thermal.burn") == 0
+    test "二度烧伤（从受伤起）：第 264 步仍在、第 265 步愈合，共耗蛋白 9 g" do
+      {b264, protein, _} = run(%{Body.new() | burn_dose_s: 3.0}, 264)
+      assert severity(b264, "trauma.thermal.burn") == 2
+      {b265, a} = tick!(b264)
+      assert severity(b265, "trauma.thermal.burn") == 0
       assert_in_delta protein + a.repair_protein_g, 9.0, 1.0e-9
     end
 
-    test "三度烧伤（急性期已满）一步：进度 = 循环 0.909094 / 699.9887 = 0.00129873；蛋白 × 18 = 0.0233771 g，合成 280.525 J" do
+    test "三度烧伤（急性期已满）一步：进度 = 循环 0.85 / 699.9887 = 0.00121431；蛋白 × 18 = 0.0218575 g，合成 262.290 J" do
       {b, a} = tick!(%{Body.new() | burn_dose_s: 5.0, burn_age_s: @onset})
-      assert_in_delta b.burn_heal, 0.00129873, 1.0e-8
-      assert_in_delta a.repair_protein_g, 0.0233771, 1.0e-7
-      assert_in_delta a.synth_j, 280.525, 1.0e-3
+      assert_in_delta b.burn_heal, 0.00121431, 1.0e-8
+      assert_in_delta a.repair_protein_g, 0.0218575, 1.0e-7
+      assert_in_delta a.synth_j, 262.290, 1.0e-3
     end
 
     test "浅冻伤（300 K·s，部位脚、不压循环）：117/117.1359 = 0.99884 第 117 步仍在，第 118 步愈合，耗蛋白 9 g" do
@@ -212,10 +208,6 @@ defmodule SceneServer.Body.RepairTest do
     end
 
     test "愈合中再烧到更深一度：进度归零，已付的蛋白不返还；急性期计时接上此刻下压量，生命不跳回" do
-      # 组织块 60 °C 每秒剂量 +1：第 1 步剂量 2.0 仍是一度（进度 0.5 + (0.75 + 0.25 × 0.5)/92.5551 = 0.5094538，
-      # 上限 1 − 0.25 × 0.4905462 = 0.877363 → 生命 88）；第 2 步 3.0 进二度 → 进度 0。第 2 步修复后一度进度
-      # 0.5094538 + (1 − 0.25 × 0.4905462)/92.5551 = 0.5189332，此刻下压 0.25 × 0.4810668 = 0.1202667，
-      # r₀ = 0.1202667 / 0.151287 = 0.794955 → 计时 30 × r₀ = 23.8487 s，上限 1 − 0.1202667 = 0.879733 → 生命仍 88
       healing = %{
         Body.new()
         | burn_dose_s: 1.0,
@@ -226,24 +218,23 @@ defmodule SceneServer.Body.RepairTest do
 
       {b1, _} = tick!(healing)
       assert severity(b1, "trauma.thermal.burn") == 1
-      assert_in_delta b1.burn_heal, 0.5094538, 1.0e-7
-      assert Body.life(b1) == 88
+      assert_in_delta b1.burn_heal, 0.5105343, 1.0e-7
+      assert Body.life(b1) == 98
       {b2, _} = tick!(b1)
       assert severity(b2, "trauma.thermal.burn") == 2 and b2.burn_heal == 0.0
-      assert_in_delta b2.burn_age_s, 23.8487, 1.0e-3
-      assert Body.life(b2) == 88
+      assert_in_delta b2.burn_age_s, 7.1839, 1.0e-3
+      assert Body.life(b2) == 98
       assert b2.protein_g < 100.0
     end
 
-    test "一度压满后再烧进二度：旧下压 0.245943 超过二度满深度 0.151287 → 计时直接满 30 s，生命回升到二度最低值 85（更深一度的满深度更浅）" do
-      # 第 1 步进度 0.75/92.5551 = 0.0081033（生命 round(100 × (1 − 0.25 × 0.9918967)) = 75）；第 2 步修复后
-      # 0.0081033 + (1 − 0.25 × 0.9918967)/92.5551 = 0.0162285，下压 0.25 × 0.9837715 = 0.245943 > 0.151287 → r₀ = 1
+    test "一度压满后再烧进二度：单调加深，急性期从原下压续计（~14.69 s）且生命平滑承接不回升" do
       burnt = %{Body.new() | burn_dose_s: 1.0, burn_age_s: @onset, tissue_k: 60.0 + @c}
       {b1, _} = tick!(burnt)
-      assert severity(b1, "trauma.thermal.burn") == 1 and Body.life(b1) == 75
+      assert severity(b1, "trauma.thermal.burn") == 1 and Body.life(b1) == 95
       {b2, _} = tick!(b1)
-      assert severity(b2, "trauma.thermal.burn") == 2 and b2.burn_age_s == @onset
-      assert Body.life(b2) == 85
+      assert severity(b2, "trauma.thermal.burn") == 2
+      assert_in_delta b2.burn_age_s, 14.6920, 1.0e-3
+      assert Body.life(b2) == 95
     end
 
     test "浅冻伤愈合中冻成深冻伤：进度归零" do
@@ -353,24 +344,23 @@ defmodule SceneServer.Body.RepairTest do
   end
 
   test "report：伤病带愈合进度 ⌊heal × 100⌋ 与剩余秒数，下行带蛋白质储备；进度、剩余整秒或蛋白变化 0.1 g 即换比较键" do
-    # 二度、进度 0.504：上限 1 − 0.151287 × 0.496 = 0.924962，剩余 0.496 × 252.7405 / 0.924962 = 135.5292 s
+    # 二度、进度 0.504：上限 1 − 0.10 × 0.496 = 0.950400，剩余 0.496 × 252.7405 / 0.950400 = 131.9016 s
     body = %{Body.new() | burn_dose_s: 3.0, burn_heal: 0.504, burn_age_s: @onset, protein_g: 42.0}
     r = Body.report(body, 1.0)
     assert [{"trauma.thermal.burn", 2, 50, left}] = r.injuries
-    assert_in_delta left, 135.5292, 1.0e-3
+    assert_in_delta left, 131.9016, 1.0e-3
     assert r.protein_g == 42.0
     refute Body.report(%{body | burn_heal: 0.51}, 1.0).key == r.key
     refute Body.report(%{body | protein_g: 42.1}, 1.0).key == r.key
     assert Body.report(%{body | protein_g: 42.01}, 1.0).key == r.key
 
-    # 进度 0.508 仍是 50 %，但剩余 0.492 × 252.7405 / 0.925567 = 134.35 s → 整秒 134 ≠ 136，换键
+    # 进度 0.508 仍是 50 %，但剩余整秒变化，换键
     refute Body.report(%{body | burn_heal: 0.508}, 1.0).key == r.key
   end
 
-  # 生命条可恢复段与剩余愈合时间（Hello 30）。期望手算，见 moduledoc 的时长与慢性深度；循环带 24/32/40/43 °C、神经带 28/35/39/42 °C（body.ex）。
+  # 生命条可恢复段与剩余愈合时间（Hello 30）。期望按单调烧伤深度 5% / 10% / 15% 计算。
   describe "可恢复生命与剩余愈合时间" do
-    # 回归（改前失败）：旧实现受伤瞬间即压到最低（生命 75、可恢复 25、剩余 92.5551 / 0.75 = 123.407 s）。
-    test "一度烧伤急性期：第 0 / 15 / 30 / 60 秒生命 100 / 89 / 82 / 89、可恢复 0 / 11 / 18 / 11；剩余按此刻速度 92.5551 / 87.6119 / 79.5306 / 44.5688 s" do
+    test "一度烧伤急性期：第 0 / 15 / 30 / 60 秒生命 100 / 98 / 97 / 98、可恢复 0 / 2 / 3 / 2" do
       burnt = %{Body.new() | burn_dose_s: 1.0}
       r = Body.report(burnt, 1.0)
       assert {r.life, r.recoverable} == {100, 0}
@@ -378,11 +368,10 @@ defmodule SceneServer.Body.RepairTest do
       assert_in_delta left, 92.5551, 1.0e-3
       states = Enum.scan(1..60, burnt, fn _, b -> tick!(b) |> elem(0) end)
 
-      # 剩余 = (1 − h) × 92.5551 / 上限：第 15 秒 0.8464382 × 92.5551 / 0.894195、第 30 秒 0.7073301 × 92.5551 / 0.823167、第 60 秒 0.4297975 × 92.5551 / 0.892551
       for {k, heal, life, recoverable, left} <- [
-            {15, 0.1535618, 89, 11, 87.6119},
-            {30, 0.2926699, 82, 18, 79.5306},
-            {60, 0.5702025, 89, 11, 44.5688}
+            {15, 0.1603709, 98, 2, 79.3781},
+            {30, 0.3179381, 97, 3, 65.3572},
+            {60, 0.6334804, 98, 2, 34.5565}
           ] do
         b = Enum.at(states, k - 1)
         assert b.burn_age_s == k * 1.0
@@ -394,34 +383,33 @@ defmodule SceneServer.Body.RepairTest do
       end
     end
 
-    test "急性期满后二度上限 0.848713 → 生命 85、可恢复 15；急性期一半（15 s）→ 1 − 0.151287 × 0.5 = 0.924357 → 生命 92、可恢复 8" do
+    test "急性期满后二度上限 0.90 → 生命 90、可恢复 10；急性期一半（15 s）→ 1 − 0.10 × 0.5 = 0.95 → 生命 95、可恢复 5" do
       second = %{Body.new() | burn_dose_s: 3.0, burn_age_s: @onset}
-      assert {Body.life(second), Body.recoverable_life(second)} == {85, 15}
+      assert {Body.life(second), Body.recoverable_life(second)} == {90, 10}
       half = %{second | burn_age_s: 15.0}
-      assert {Body.life(half), Body.recoverable_life(half)} == {92, 8}
+      assert {Body.life(half), Body.recoverable_life(half)} == {95, 5}
     end
 
-    # 三度烧伤（急性期满）：进度 0 生命 91、可恢复 9、剩余 699.9887 / 0.909094 = 769.99 s；进度 0.5 → 生命 95、可恢复 5、剩余 0.5 × 699.9887 / 0.954547 = 366.66 s
+    # 三度烧伤（急性期满，15%）：进度 0 生命 85、可恢复 15、剩余 699.9887 / 0.85 = 823.52 s；进度 0.5 → 生命 93、可恢复 7、剩余 378.37 s
     test "三度烧伤：进度0与0.5的生命、可恢复及剩余时间" do
       r = Body.report(%{Body.new() | burn_dose_s: 5.0, burn_age_s: @onset}, 1.0)
-      assert {r.life, r.recoverable} == {91, 9}
+      assert {r.life, r.recoverable} == {85, 15}
       assert [{_, 3, 0, left}] = r.injuries
-      assert_in_delta left, 769.99, 1.0e-2
+      assert_in_delta left, 823.52, 1.0e-2
       r = Body.report(%{Body.new() | burn_dose_s: 5.0, burn_heal: 0.5, burn_age_s: @onset}, 1.0)
-      assert {r.life, r.recoverable} == {95, 5}
+      assert {r.life, r.recoverable} == {93, 7}
       assert [{_, 3, 50, left}] = r.injuries
-      assert_in_delta left, 366.66, 1.0e-2
+      assert_in_delta left, 378.37, 1.0e-2
     end
 
-    # H2 合成（p = 2）：核心 32.9 °C 神经 (32.9 − 28)/7 = 0.70，循环 1 × 一度上限 0.75 → 1 − √(0.25² + 0.30²) = 1 − √0.1525 = 0.609488
-    # → 生命 61；去掉伤口只剩神经 0.70 → 70，可恢复 9（体温那 30 不算）。核心 33.6 °C 神经 0.80 → 1 − √(0.0625 + 0.04) = 0.679844
-    # → 68；去掉伤口 80 → 可恢复 12。疼痛不进神经（用户 2026-09-27 定）。
-    test "急性损失不算可恢复：核心 32.9 °C 一度压满 → 生命 61、可恢复 9（去掉伤口 70）；核心 33.6 °C → 生命 68、可恢复 12（去掉伤口 80）" do
-      burnt = %{Body.new() | burn_dose_s: 1.0, burn_age_s: @onset}
-      assert Body.life(%{burnt | core_k: 32.9 + @c}) == 61
-      assert Body.recoverable_life(%{burnt | core_k: 32.9 + @c}) == 9
-      assert Body.life(%{burnt | core_k: 33.6 + @c}) == 68
-      assert Body.recoverable_life(%{burnt | core_k: 33.6 + @c}) == 12
+    # H2 合成（p = 2）：核心 32.9 °C 神经 0.70，循环 1 × 三度上限 0.85 → 1 − √(0.15² + 0.30²) = 0.664590 → 生命 66、可恢复 4；
+    # 核心 33.6 °C 神经 0.80 → 1 − √(0.15² + 0.20²) = 0.75 → 生命 75、可恢复 5。
+    test "急性损失不算可恢复：核心 32.9 °C 三度压满 → 生命 66、可恢复 4（去掉伤口 70）；核心 33.6 °C → 生命 75、可恢复 5（去掉伤口 80）" do
+      burnt = %{Body.new() | burn_dose_s: 5.0, burn_age_s: @onset}
+      assert Body.life(%{burnt | core_k: 32.9 + @c}) == 66
+      assert Body.recoverable_life(%{burnt | core_k: 32.9 + @c}) == 4
+      assert Body.life(%{burnt | core_k: 33.6 + @c}) == 75
+      assert Body.recoverable_life(%{burnt | core_k: 33.6 + @c}) == 5
       # 无伤口时同一体温：生命 80，可恢复 0
       assert Body.recoverable_life(%{Body.new() | core_k: 33.6 + @c}) == 0
     end
@@ -453,9 +441,9 @@ defmodule SceneServer.Body.RepairTest do
                -2.0
     end
 
-    test "一度烧伤：前30秒生命不增，随后不减；剩余每步降至少1秒，第102步剩0.140秒，第103步愈合" do
+    test "一度烧伤：前30秒生命不增，随后不减；剩余每步降至少1秒，第94步剩0.247秒，第95步愈合" do
       burnt = %{Body.new() | burn_dose_s: 1.0}
-      bodies = [burnt | Enum.scan(1..102, burnt, fn _, b -> tick!(b) |> elem(0) end)]
+      bodies = [burnt | Enum.scan(1..94, burnt, fn _, b -> tick!(b) |> elem(0) end)]
       lives = Enum.map(bodies, &Body.life/1)
       {falling, rising} = Enum.split(lives, 31)
       assert falling |> Enum.chunk_every(2, 1, :discard) |> Enum.all?(fn [a, b] -> a >= b end)
@@ -464,7 +452,7 @@ defmodule SceneServer.Body.RepairTest do
              |> Enum.chunk_every(2, 1, :discard)
              |> Enum.all?(fn [a, b] -> a <= b end)
 
-      assert Enum.min(lives) == 82 and Enum.at(lives, 30) == 82
+      assert Enum.min(lives) == 97 and Enum.at(lives, 30) == 97
       assert Enum.all?(bodies, &(Body.life(&1) + Body.recoverable_life(&1) == 100))
 
       lefts = bodies |> Enum.drop(30) |> Enum.map(&Body.remaining_s(&1, :burn, 1.0))
@@ -473,11 +461,11 @@ defmodule SceneServer.Body.RepairTest do
              |> Enum.chunk_every(2, 1, :discard)
              |> Enum.all?(fn [a, b] -> a - b >= 1.0 - 1.0e-9 end)
 
-      assert_in_delta List.last(lefts), 0.140, 1.0e-3
-      b102 = List.last(bodies)
-      assert {Body.life(b102), Body.recoverable_life(b102)} == {100, 0}
-      {b103, _} = tick!(b102)
-      assert Body.injuries(b103) == [] and Body.recoverable_life(b103) == 0
+      assert_in_delta List.last(lefts), 0.247, 1.0e-3
+      b94 = List.last(bodies)
+      assert {Body.life(b94), Body.recoverable_life(b94)} == {100, 0}
+      {b95, _} = tick!(b94)
+      assert Body.injuries(b95) == [] and Body.recoverable_life(b95) == 0
     end
   end
 end

@@ -18,6 +18,7 @@ defmodule SceneServer.Mob.Field do
             scene_id: 0,
             species_catalog: Species.all(),
             loot_enabled: false,
+            idle_wander_radius_m: 0.0,
             corpse_retain_ms: 15_000,
             corpses: :queue.new(),
             territories: %{},
@@ -27,6 +28,7 @@ defmodule SceneServer.Mob.Field do
             active_ids: MapSet.new(),
             engaged: %{},
             token_cursors: %{},
+            pack_attack_at: %{},
             packs: %{},
             pending_calls: :queue.new(),
             tick_count: 0
@@ -46,7 +48,13 @@ defmodule SceneServer.Mob.Field do
     f =
       struct!(
         __MODULE__,
-        Keyword.take(opts, [:species_catalog, :scene_id, :corpse_retain_ms, :loot_enabled])
+        Keyword.take(opts, [
+          :species_catalog,
+          :scene_id,
+          :corpse_retain_ms,
+          :loot_enabled,
+          :idle_wander_radius_m
+        ])
       )
 
     if not is_integer(f.corpse_retain_ms) or f.corpse_retain_ms < 0,
@@ -131,6 +139,8 @@ defmodule SceneServer.Mob.Field do
         unreachable: nil,
         leash_reason: nil,
         slot_index: nil,
+        wander_goal: nil,
+        wander_due_ms: now + 600 + rem(id * 430, 1400),
         attack: Attack.new()
       }
 
@@ -203,7 +213,8 @@ defmodule SceneServer.Mob.Field do
                   abs(receipt.applied_delta) * 2.5
               end
 
-            threat = Threat.add_damage_threat(m.threat, key, points, pos, now)
+            # 低于 Hill 起伤阈值的轻微蹭击不产生外伤，但仍记作最低挑衅仇恨，避免 Threat 拒绝 0 分。
+            threat = Threat.add_damage_threat(m.threat, key, max(points, 1.0), pos, now)
             {engage(f, %{changed | last_combat_contact_ms: now}, threat, key, pos, :direct), []}
         end
 
@@ -519,14 +530,29 @@ defmodule SceneServer.Mob.Field do
         {state, reason, clock} =
           Tactics.classify(frame, broken, now, dt)
 
-        {m, events} = Attack.advance(m, state, now, events)
-        {Map.merge(frame, %{mob: m, state: state, reason: reason, unreachable: clock}), events}
+        {m, events} =
+          Attack.advance(m, state, now, events, %{
+            grid_fn: env.grid_fn,
+            melee_range_m: frame.species.melee_range_m,
+            step_height_m: frame.species.step_height_m,
+            height_m: frame.species.height_m
+          })
+
+        {m, wander_goal} = step_idle_wander(m, frame.species, state, f.idle_wander_radius_m, now)
+
+        {Map.merge(frame, %{
+           mob: m,
+           state: state,
+           reason: reason,
+           unreachable: clock,
+           wander_goal: wander_goal
+         }), events}
       end)
 
-    {grants, cursors} =
-      Tactics.assign_slots_and_tokens(frames, f.token_cursors, f.tick_count, now)
+    {grants, cursors, pack_attack_at} =
+      Tactics.assign_slots_and_tokens(frames, f.token_cursors, f.tick_count, now, f.pack_attack_at)
 
-    f = %{f | token_cursors: cursors}
+    f = %{f | token_cursors: cursors, pack_attack_at: pack_attack_at}
 
     {next, events} =
       Enum.reduce(frames, {f, events}, fn frame, {field, events} ->
@@ -633,6 +659,10 @@ defmodule SceneServer.Mob.Field do
           danger = Enum.find(zones, fn z -> distance(m.pos, z.pos) < z.radius_m end)
           updated = %{m | body: body, ambient_due_ms: now + 500}
 
+          # Phase 3 幼龙有限热通路：局部环境被冷阱压至 <= 268.15K (-5°C) 或表皮失温 (<285K) 时阻断喷火吐息。
+          thermal_pathway_ok? =
+            (is_nil(heat) or heat > 268.15) and Body.skin_k(body, s) >= 285.0
+
           frame = %{
             mob: updated,
             species: s,
@@ -640,6 +670,7 @@ defmodule SceneServer.Mob.Field do
             target: target,
             danger: danger,
             zones: zones,
+            thermal_pathway_ok?: thermal_pathway_ok?,
             weather_missing?: is_nil(env.air_k),
             # 已锁定目标时只有胆怯物种逃跑还需另选警戒点。
             alert_pos:
@@ -771,7 +802,12 @@ defmodule SceneServer.Mob.Field do
           {m.pos, m.yaw}
 
         goal != nil ->
-          boost = if action in [:return_home, :flee_threat, :flee_heat], do: 1.25, else: 1.0
+          boost =
+            cond do
+              action in [:return_home, :flee_threat, :flee_heat] -> 1.25
+              action == :idle_wander -> 0.38
+              true -> 1.0
+            end
 
           limit = frame.step_m * boost
 
@@ -809,9 +845,10 @@ defmodule SceneServer.Mob.Field do
         do: set_threat(m, Threat.new(), :evade, events),
         else: {m, events}
 
+    origin_pos = f.mobs[m.id].pos
     # 实际推进或发起有效招式时清除阻断计时；无槽轮休停步只暂停累计，不归零。
     progressed? =
-      pos != m.pos or match?(%{phase: :windup}, m.attack)
+      pos != origin_pos or match?(%{phase: :windup}, m.attack)
 
     unreachable = if progressed?, do: nil, else: frame.unreachable
 
@@ -819,7 +856,7 @@ defmodule SceneServer.Mob.Field do
       m
       | pos: pos,
         yaw: yaw,
-        velocity: velocity(m.pos, pos, dt),
+        velocity: velocity(origin_pos, pos, dt),
         routes: remaining_routes(m, goal, frame.species),
         state: frame.state,
         last_action: action,
@@ -849,9 +886,9 @@ defmodule SceneServer.Mob.Field do
 
   defp velocity({x, y, z}, {a, b, c}, dt), do: {(a - x) / dt, (b - y) / dt, (c - z) / dt}
 
-  defp waypoint(m, species, p, slot, env) do
+  defp waypoint(m, species, p, slot, env, opts \\ []) do
     {result, cache} =
-      Navigation.next(m.routes[slot], m.pos, p.pos, species, env, env.now)
+      Navigation.next(m.routes[slot], m.pos, p.pos, species, env, env.now, opts)
 
     m = put_in(m.routes[slot], cache)
 
@@ -879,7 +916,13 @@ defmodule SceneServer.Mob.Field do
         obstructed(frame, action, env, dt, events, :fire_boundary)
 
       true ->
-        {m, point} = waypoint(m, frame.species, %{pos: goal}, :move, env)
+        # 漫游、逃跑、后撤与侧槽只给出水平方向/槽位，按物种步高自动匹配目标列的可达地表高度。
+        nav_opts =
+          if action in [:idle_wander, :flee_threat, :flee_heat, :kite_back, :flank_slot],
+            do: [match_y: false],
+            else: []
+
+        {m, point} = waypoint(m, frame.species, %{pos: goal}, :move, env, nav_opts)
         frame = %{frame | mob: m}
 
         # 回巢免疫以实际进展为限。追逐时暂不可判只停步，不能当成无路。
@@ -894,9 +937,21 @@ defmodule SceneServer.Mob.Field do
             obstructed(frame, action, env, dt, events, :unreachable)
 
           :ok ->
-            if action != :flee_heat and crosses_fire?(frame.zones, m.pos, point),
-              do: obstructed(frame, action, env, dt, events, :fire_boundary),
-              else: {frame, action, point, scores, events}
+            cond do
+              action != :flee_heat and crosses_fire?(frame.zones, m.pos, point) ->
+                obstructed(frame, action, env, dt, events, :fire_boundary)
+
+              action == :flank_slot and
+                  not within_target_step_band?(
+                    route_final_goal(m, :move, point),
+                    frame.target,
+                    frame.species
+                  ) ->
+                obstructed(frame, action, env, dt, events, :elevation_mismatch)
+
+              true ->
+                {frame, action, point, scores, events}
+            end
         end
     end
   end
@@ -911,7 +966,7 @@ defmodule SceneServer.Mob.Field do
     {%{frame | state: state, reason: why, unreachable: clock}, :hold_position, nil, %{}, events}
   end
 
-  defp obstructed(frame, :flank_slot, env, dt, events, _) do
+  defp obstructed(frame, :flank_slot, env, dt, events, reason) do
     m = frame.mob
     t = frame.target
     reach = Tactics.melee_reach(frame.species)
@@ -919,18 +974,29 @@ defmodule SceneServer.Mob.Field do
     if t.distance_m <= reach do
       {frame, :hold_position, nil, %{}, events}
     else
-      # 该点在已确认不穿越热区的目标连线上，仍需单独核准落点。
+      # 该点在已确认不穿越热区的目标连线上，仍需单独核准落点且不得落到远离目标楼层的高度。
       near = Geometry.approach(m.pos, t, reach)
 
-      {m, point} = waypoint(m, frame.species, %{pos: near}, :near, env)
+      {m, point} = waypoint(m, frame.species, %{pos: near}, :near, env, match_y: false)
       frame = %{frame | mob: m}
+
+      near_on_target_floor? =
+        point != nil and
+          within_target_step_band?(route_final_goal(m, :near, point), t, frame.species)
+
+      elevation_fallback? =
+        reason == :elevation_mismatch or (point != nil and not near_on_target_floor?)
 
       cond do
         match?({:unavailable, _}, m.nav_status) ->
           {frame, :hold_position, nil, %{}, events}
 
-        point && not crosses_fire?(frame.zones, m.pos, point) ->
+        near_on_target_floor? and not crosses_fire?(frame.zones, m.pos, point) ->
           {frame, :approach, point, %{}, events}
+
+        elevation_fallback? and t.nav_status == :ok and t.waypoint != nil and
+            not crosses_fire?(frame.zones, m.pos, t.waypoint) ->
+          {frame, :approach, t.waypoint, %{}, events}
 
         true ->
           {state, why, clock} = Tactics.blocked(m, frame.species, t.key, dt)
@@ -941,7 +1007,53 @@ defmodule SceneServer.Mob.Field do
     end
   end
 
+  defp obstructed(frame, :idle_wander, _, _, events, _) do
+    m = %{frame.mob | wander_goal: nil, wander_due_ms: frame.mob.ambient_due_ms + 1_200}
+    {%{frame | mob: m, wander_goal: nil}, :hold_position, nil, %{}, events}
+  end
+
   defp obstructed(frame, _, _, _, events, _), do: {frame, :hold_position, nil, %{}, events}
+
+  defp route_final_goal(%{routes: routes}, slot, fallback) do
+    case routes do
+      %{^slot => %{final_goal: final_goal}} -> final_goal
+      _ -> fallback
+    end
+  end
+
+  defp within_target_step_band?({_, py, _}, %{pos: {_, ty, _}}, s),
+    do: abs(py - ty) <= max(0.5, floor(s.step_height_m) + 0.5)
+
+  defp within_target_step_band?(_, _, _), do: true
+
+  # 自然待机漫游：非战斗状态绕巢点小范围慢走并短暂停留张望，避免野怪如木桩般静止。
+  defp step_idle_wander(m, s, :idle, radius_m, now) when radius_m > 0.0 do
+    goal = Map.get(m, :wander_goal)
+    due = Map.get(m, :wander_due_ms, 0)
+
+    cond do
+      goal != nil and Geometry.planar_distance(m.pos, goal) > 0.4 ->
+        {m, goal}
+
+      goal != nil ->
+        pause = 1_400 + rem(:erlang.phash2({m.id, now}), 1_800)
+        {%{m | wander_goal: nil, wander_due_ms: now + pause}, nil}
+
+      now >= due ->
+        r_max = min(radius_m, s.leash_radius_m * 0.25)
+        h = :erlang.phash2({m.id, div(now, 100)})
+        angle = rem(h, 628) / 100.0
+        dist = r_max * (0.35 + rem(div(h, 628), 65) / 100.0)
+        {hx, hy, hz} = m.home_pos
+        next_goal = {hx + dist * :math.cos(angle), hy, hz + dist * :math.sin(angle)}
+        {%{m | wander_goal: next_goal}, next_goal}
+
+      true ->
+        {m, nil}
+    end
+  end
+
+  defp step_idle_wander(m, _, _, _, _), do: {%{m | wander_goal: nil}, nil}
 
   defp transition(events, %{state: state}, %{state: state}, _), do: events
 
@@ -1031,13 +1143,19 @@ defmodule SceneServer.Mob.Field do
     before = old.threat.entries
     after_entries = m.threat.entries
 
-    {engaged, cursors} =
+    {engaged, cursors, pack_attack_at} =
       for key <- Map.keys(before),
           not is_map_key(after_entries, key),
-          reduce: {f.engaged, f.token_cursors} do
-        {acc, cursors} ->
+          reduce: {f.engaged, f.token_cursors, f.pack_attack_at} do
+        {acc, cursors, packs} ->
           acc = remove(acc, key, id)
-          {acc, if(is_map_key(acc, key), do: cursors, else: Map.delete(cursors, key))}
+
+          if is_map_key(acc, key) do
+            {acc, cursors, packs}
+          else
+            {acc, Map.delete(cursors, key),
+             Map.reject(packs, fn {pack_key, _} -> elem(pack_key, 0) == key end)}
+          end
       end
 
     engaged =
@@ -1051,7 +1169,8 @@ defmodule SceneServer.Mob.Field do
         grid: grid,
         active_ids: active,
         engaged: engaged,
-        token_cursors: cursors
+        token_cursors: cursors,
+        pack_attack_at: pack_attack_at
     }
   end
 

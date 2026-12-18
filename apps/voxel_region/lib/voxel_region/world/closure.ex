@@ -48,6 +48,7 @@ defmodule VoxelRegion.World.Closure do
       {:production_intent, 3},
       {:attachment_intent, 3},
       {:tool_intent, 3},
+      {:wild_impact, 4},
       {:instance_cells, 2},
       {:gm_prepare, 3},
       {:replacement_cells, 3},
@@ -413,6 +414,7 @@ defmodule VoxelRegion.World.Closure do
     do: {[{0, region_of(meters(feet))}], []}
 
   defp seeds(_state, {:body_death, _cid, feet}), do: {Edits.edit_keys([meters(feet)]), []}
+  defp seeds(_state, {:wild_impact, _mob_id, macro_cell, _impact}), do: {Edits.edit_keys([macro_cell]), []}
 
   # 已取消 / 已结算的旧授权在入口是空操作，不读页；否则前摇取消后施法区域已退休，旧授权会白白起一个冷装页任务。
   # 同序排队先于闭包（`PageLoad.held?/2`），挂起中的准备之后到达的授权仍排在其后，不会因这里返回 :none 越过它。

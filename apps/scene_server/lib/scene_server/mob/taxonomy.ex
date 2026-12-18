@@ -24,7 +24,7 @@ defmodule SceneServer.Mob.Taxonomy do
   @catalog %{
     kingdom: %{
       "animalia" => %{heat_fear_k: 380.0, stagger_trauma_delta: 0.20},
-      "draconia" => %{heat_fear_k: nil, stagger_trauma_delta: 0.25, toughness_j: 1850.0},
+      "draconia" => %{heat_fear_k: nil, stagger_trauma_delta: 0.25, toughness_j: 3700.0},
       "ooze" => %{heat_fear_k: 350.0, stagger_trauma_delta: 0.35},
       "elementalia" => %{heat_fear_k: nil, stagger_trauma_delta: nil},
       "plantae" => %{heat_fear_k: 340.0, stagger_trauma_delta: 0.3, move_speed_mps: 1.5}
@@ -33,9 +33,9 @@ defmodule SceneServer.Mob.Taxonomy do
       "chordata_quadruped" => %{hit_zones: :whole, step_height_m: 1.0},
       "chordata_biped" => %{hit_zones: :humanoid, step_height_m: 1.0},
       "chordata_winged" => %{hit_zones: :whole, step_height_m: 1.8},
-      "gelatinosa" => %{hit_zones: :whole, step_height_m: 0.6},
+      "gelatinosa" => %{hit_zones: :whole, step_height_m: 1.0},
       "arthropoda" => %{hit_zones: :whole, step_height_m: 1.2},
-      "litho_construct" => %{hit_zones: :whole, step_height_m: 0.8}
+      "litho_construct" => %{hit_zones: :whole, step_height_m: 1.0}
     },
     class: %{
       "mammalia" => %{
@@ -129,7 +129,7 @@ defmodule SceneServer.Mob.Taxonomy do
         height_m: 1.5,
         mass_kg: 65.0,
         move_speed_mps: 6.5,
-        toughness_j: 420.0,
+        toughness_j: 840.0,
         vision_range_m: 20.0,
         vision_half_angle_deg: 75.0,
         hearing_range_m: 26.0,
@@ -146,7 +146,7 @@ defmodule SceneServer.Mob.Taxonomy do
         height_m: 1.1,
         mass_kg: 110.0,
         move_speed_mps: 5.4,
-        toughness_j: 900.0,
+        toughness_j: 1800.0,
         vision_range_m: 15.0,
         vision_half_angle_deg: 55.0,
         hearing_range_m: 14.0,
@@ -203,7 +203,7 @@ defmodule SceneServer.Mob.Taxonomy do
         height_m: 1.0,
         mass_kg: 45.0,
         move_speed_mps: 6.2,
-        toughness_j: 600.0,
+        toughness_j: 1200.0,
         vision_range_m: 22.0,
         vision_half_angle_deg: 60.0,
         hearing_range_m: 22.0,
@@ -247,7 +247,7 @@ defmodule SceneServer.Mob.Taxonomy do
         height_m: 1.8,
         mass_kg: 72.0,
         move_speed_mps: 4.8,
-        toughness_j: 680.0,
+        toughness_j: 1360.0,
         vision_range_m: 28.0,
         vision_half_angle_deg: 65.0,
         hearing_range_m: 20.0,
@@ -304,13 +304,13 @@ defmodule SceneServer.Mob.Taxonomy do
         height_m: 0.84,
         mass_kg: 38.0,
         move_speed_mps: 3.6,
-        toughness_j: 460.0,
+        toughness_j: 920.0,
         vision_range_m: 14.0,
         vision_half_angle_deg: 90.0,
         hearing_range_m: 12.0,
         melee_range_m: 1.8,
-        preferred_range_m: 5.5,
-        max_attack_range_m: 8.5,
+        preferred_range_m: 2.0,
+        max_attack_range_m: 7.5,
         leash_radius_m: 24.0,
         leash_grace_ms: 4500,
         unreachable_timeout_ms: 4000,
@@ -341,19 +341,6 @@ defmodule SceneServer.Mob.Taxonomy do
             contact_kind: :blunt,
             range_m: 7.5,
             aim_max_deg: 25
-          },
-          "aqua_spit" => %{
-            pattern: :ranged,
-            anim_key: "aqua_spit",
-            heat_j: 0.0,
-            windup_ms: 550,
-            recovery_ms: 500,
-            cooldown_ms: 2600,
-            energy_j: 320.0,
-            impulse_ns: 20.0,
-            contact_kind: :blunt,
-            range_m: 8.5,
-            aim_max_deg: 28
           }
         }
       },
@@ -362,7 +349,7 @@ defmodule SceneServer.Mob.Taxonomy do
         height_m: 1.85,
         mass_kg: 260.0,
         move_speed_mps: 6.0,
-        toughness_j: 1850.0,
+        toughness_j: 3700.0,
         vision_range_m: 32.0,
         vision_half_angle_deg: 70.0,
         hearing_range_m: 26.0,
@@ -420,7 +407,7 @@ defmodule SceneServer.Mob.Taxonomy do
         height_m: 0.70,
         mass_kg: 24.0,
         move_speed_mps: 5.2,
-        toughness_j: 380.0,
+        toughness_j: 760.0,
         vision_range_m: 18.0,
         vision_half_angle_deg: 80.0,
         hearing_range_m: 16.0,

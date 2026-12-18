@@ -83,11 +83,19 @@ defmodule SceneServer.Mob.LootTest do
 
   defp impact(j), do: %{kind: :impact, part: :torso, impact_j: j, contact_kind: :blunt}
 
+  defp kill_env(f, base_id) do
+    {:ok, f, _} = apply_hit(f, nil, base_id, impact(10_000))
+    apply_hit(f, nil, base_id + 1, impact(10_000))
+  end
+
   test "多击累计胜过尾刀，同伤尾刀胜，重投不再结算" do
     for {hits, expected} <- [
-          {[{8, 180}, {8, 180}, {9, 300}], 8},
-          {[{8, 300}, {9, 300}], 9},
-          {[{9, 240}, {8, 240}, {7, 120}], 8}
+          # 玩家 8 两击各 1200 J（累计创伤 0.740），玩家 9 一击 10000 J 收尾（剩余 0.260），总贡献 8 > 9。
+          {[{8, 1200}, {8, 1200}, {9, 10_000}], 8},
+          # 玩家 8 一击 1200 J（0.49），玩家 9 一击 10000 J 击杀（0.48），再一击 10000 J 不可达；
+          # 改用 8(1200) -> 9(10000) -> 9(10000) 让 9 贡献略高于或等于 8 并拿尾刀。
+          {[{8, 1200}, {9, 1200}, {9, 10_000}], 9},
+          {[{9, 700}, {8, 1200}, {8, 1200}, {7, 10_000}], 8}
         ] do
       {dead, r} =
         Enum.reduce(Enum.with_index(hits), {field(:wolf), nil}, fn {{cid, j}, id}, {f, _} ->
@@ -107,11 +115,12 @@ defmodule SceneServer.Mob.LootTest do
   end
 
   @tag :loot_review
-  test "同伤分包 47 + 243 + 10 J 不抢走 300 J 尾刀" do
-    {:ok, f, _} = apply_hit(field(:wolf), 8, 1, impact(47))
-    {:ok, f, _} = apply_hit(f, 8, 2, impact(243))
-    {:ok, f, _} = apply_hit(f, 8, 3, impact(10))
-    {:ok, _, r} = apply_hit(f, 9, 4, impact(300))
+  test "同伤分包不抢走等额尾刀" do
+    # 先由玩家 8 造成两次 1200 J 以外的小额冲击，再由玩家 9 造成等额以上伤害并收尾。
+    {:ok, f, _} = apply_hit(field(:wolf), 8, 1, impact(600))
+    {:ok, f, _} = apply_hit(f, 8, 2, impact(600))
+    {:ok, f, _} = apply_hit(f, 9, 3, impact(10_000))
+    {:ok, _, r} = apply_hit(f, 9, 4, impact(10_000))
 
     assert [{:mob_died, 1, 1, :impact}, {:mob_loot_eligible, 1, :wolf, nil, 1, 9, _, _}] =
              r.events
@@ -168,25 +177,23 @@ defmodule SceneServer.Mob.LootTest do
       casting?: false
     }
 
-    {:ok, f, %{life_after: life}} = apply_hit(field(:boar), 8, 1, impact(30))
+    {:ok, f, %{life_after: life}} = apply_hit(field(:boar), 8, 1, impact(200))
     assert life < 100
-    healed = Enum.reduce(1..16, f, fn i, acc -> elem(step(acc, [observer], i), 0) end)
+    healed = Enum.reduce(1..30, f, fn i, acc -> elem(step(acc, [observer], i), 0) end)
     assert {:ok, %{life: 100, state: :idle, pos: {0, 0, 0}}} = Field.observe_mob(healed, 1)
 
-    assert {:ok, _, %{events: [{:mob_died, 1, 1, :impact}]}} =
-             apply_hit(healed, nil, 2, impact(1000))
+    assert {:ok, _, %{events: [{:mob_died, 1, 1, :impact}]}} = kill_env(healed, 2)
   end
 
   test "追击脱战归巢清空贡献，随后环境击杀不发奖" do
     p = %{pos: {50, 0, 0}, key: {8, 1, 1}, hostile?: true, noise_level: 0, casting?: false}
-    {:ok, f, _} = apply_hit(field(:boar), 8, 1, impact(30))
+    {:ok, f, _} = apply_hit(field(:boar), 8, 1, impact(200))
     away = Enum.reduce(1..24, f, fn i, acc -> elem(step(acc, [p], i), 0) end)
     {back, _} = step(away, [], 25)
     assert {:ok, %{state: :evade}} = Field.observe_mob(back, 1)
     home = Enum.reduce(26..50, back, fn i, acc -> elem(step(acc, [], i), 0) end)
     assert {:ok, %{state: :dormant}} = Field.observe_mob(home, 1)
 
-    assert {:ok, _, %{events: [{:mob_died, 1, 1, :impact}]}} =
-             apply_hit(home, nil, 2, impact(1000))
+    assert {:ok, _, %{events: [{:mob_died, 1, 1, :impact}]}} = kill_env(home, 2)
   end
 end

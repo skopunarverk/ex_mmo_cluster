@@ -60,6 +60,13 @@ defmodule SceneServer.Body.SnapshotTest do
 
     v3 = Map.put(v1, :effect_receipts, %{{:identity, 11} => :tool, {77, 15, 0} => :projectile})
     assert Snapshot.decode!(Snapshot.encode(v3)) == v3
+
+    v4 = Map.put(v3, :body_repair, {0.5, 0.75})
+    assert Snapshot.decode!(Snapshot.encode(v4)) == v4
+
+    assert_raise ArgumentError, fn ->
+      Snapshot.decode!(:erlang.term_to_binary({:body, 4, Map.put(v3, :body_repair, {-0.1, 0.5})}))
+    end
   end
 
   test "不接受未知存档版本并重置为健康身体" do

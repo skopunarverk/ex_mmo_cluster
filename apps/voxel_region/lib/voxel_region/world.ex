@@ -977,6 +977,16 @@ defmodule VoxelRegion.World do
   @doc "B6 玩家燃烧意图，复用 DamageInput 的目标、会话、射程与速率校验。"
   def combustion_intent(server, actor, request), do: tool_intent(server, actor, request)
 
+  @doc """
+  战斗重构 Phase 2：野怪重型冲击（如冲锋/吐息）对单个宏格的统一材料完整度入口。
+  - 有产权/主权保护地块一律经 `Access` + `Protection` 拒绝（`{:error, :protected_region | :protected_region_frozen}`），零损伤；
+  - 无主野外格复用 `VoxelRegion.Damage.amount/3` 扣减完整度，归零破毁且不发放采掘物料。
+  """
+  def wild_impact(server, mob_id, {_x, _y, _z} = macro_cell, impact_spec)
+      when is_integer(mob_id) and is_map(impact_spec) do
+    VoxelRegion.World.PageLoad.call(server, {:wild_impact, mob_id, macro_cell, impact_spec})
+  end
+
   @doc "权威机构交互与会话订阅。"
   def mechanism_intent(server, actor, request),
     do: VoxelRegion.World.PageLoad.call(server, {:mechanism_intent, actor, request})
@@ -2802,6 +2812,10 @@ defmodule VoxelRegion.World do
       false -> {:reply, {:error, :production_unavailable}, state}
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
+  end
+
+  defp call({:wild_impact, mob_id, macro_cell, impact_spec}, _from, state) do
+    Tools.apply_wild_impact(state, mob_id, macro_cell, impact_spec)
   end
 
   defp call({:tool_intent, actor, request} = message, from, state) do

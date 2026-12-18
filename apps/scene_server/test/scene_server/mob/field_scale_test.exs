@@ -21,12 +21,14 @@ defmodule SceneServer.Mob.FieldTest do
   defp player(pos, key \\ @a),
     do: %{pos: pos, key: key, hostile?: true, noise_level: 0, casting?: false}
 
-  defp field(spawns) do
+  defp field(spawns, opts \\ []) do
+    pack_id = Keyword.get(opts, :pack_id, :pack)
+
     Enum.reduce(spawns, Field.new(), fn {s, pos}, f ->
       {:ok, next, _} =
         Field.spawn(f, s, pos,
           protected_fn: fn _ -> false end,
-          pack_id: :pack,
+          pack_id: pack_id,
           yaw: 0.0,
           now_ms: 0
         )
@@ -112,7 +114,8 @@ defmodule SceneServer.Mob.FieldTest do
     assert {:mob_evade_aborted, 1, :weather_unavailable} in events
     assert mob(aborted).state == :idle
     final = run(aborted, [], 91..95, missing)
-    assert {:ok, _, %{status_after: :dead}} = hit(final, 1, p, 900, 2, 9500)
+    {:ok, mid, _} = hit(final, 1, p, 10_000, 2, 9500)
+    assert {:ok, _, %{status_after: :dead}} = hit(mid, 1, p, 10_000, 3, 9500)
   end
 
   test "15 狼围攻 180 步，所有个体均完成前摇且离场后丢弃游标" do
@@ -148,10 +151,14 @@ defmodule SceneServer.Mob.FieldTest do
     p = player({2, 0, 0})
 
     f =
-      Enum.reduce(1..3, field(wolf: @origin, wolf: @origin, wolf: @origin), fn id, f ->
-        {:ok, f, _} = hit(f, id, p)
-        f
-      end)
+      Enum.reduce(
+        1..3,
+        field([wolf: @origin, wolf: @origin, wolf: @origin], pack_id: nil),
+        fn id, f ->
+          {:ok, f, _} = hit(f, id, p)
+          f
+        end
+      )
 
     f = run(f, [p], 1..1, env())
 
@@ -186,7 +193,7 @@ defmodule SceneServer.Mob.FieldTest do
 
   test "秘术师选择后撤时不消耗同目标狼的出手机会" do
     p = player(@origin)
-    f = field(arcanist: {2, 0, 0}, wolf: {0, 0, 2}, wolf: {-2, 0, 0})
+    f = field([arcanist: {2, 0, 0}, wolf: {0, 0, 2}, wolf: {-2, 0, 0}], pack_id: nil)
 
     f =
       Enum.reduce(1..3, f, fn id, f ->
@@ -203,9 +210,10 @@ defmodule SceneServer.Mob.FieldTest do
     p = player({2, 0, 0})
     {:ok, f, _} = hit(field(wolf: @origin), 1, p)
     f = run(f, [p], 1..1, env())
-    {:ok, light, _} = hit(f, 1, p, 120, 2, 200)
+    # 灰狼 E50=1200、硬直阈值 0.20：420 J 仅约 0.167 不打断，600 J 约 0.256（乘剩余）> 0.20 触发硬直。
+    {:ok, light, _} = hit(f, 1, p, 420, 2, 200)
     assert mob(light).has_attack_token?
-    {:ok, staggered, r} = hit(light, 1, p, 121, 3, 300)
+    {:ok, staggered, r} = hit(light, 1, p, 600, 3, 300)
     assert r.events == [{:mob_attack_cancelled, 1, 1, :stagger}]
     refute mob(staggered).has_attack_token?
     {_, events} = Field.step(staggered, [p], env(), 400, 0.1)
@@ -387,8 +395,9 @@ defmodule SceneServer.Mob.FieldTest do
     {:ok, f, _} = hit(field(wolf: @origin), 1, p)
     fighting = run(f, [p], 1..1, env())
     assert mob(fighting).has_attack_token?
-    {:ok, dead, receipt} = hit(fighting, 1, p, 900, 2, 100)
-    assert receipt.events == [{:mob_attack_cancelled, 1, 1, :dead}, {:mob_died, 1, 1, :impact}]
+    {:ok, mid, _} = hit(fighting, 1, p, 10_000, 2, 100)
+    {:ok, dead, receipt} = hit(mid, 1, p, 10_000, 20, 100)
+    assert receipt.events == [{:mob_died, 1, 1, :impact}]
 
     {:ok, hot, _} =
       Field.apply_effect(
@@ -514,7 +523,8 @@ defmodule SceneServer.Mob.FieldTest do
       assert {:mob_evade_aborted, 1, reason} in events
       assert mob(aborted).state == :idle
       assert mob(aborted).pos == origin
-      {:ok, _, receipt} = hit(aborted, 1, p, 900, 2, 6900)
+      {:ok, mid, _} = hit(aborted, 1, p, 10_000, 2, 6900)
+      {:ok, _, receipt} = hit(mid, 1, p, 10_000, 3, 6900)
       assert receipt.events == [{:mob_died, 1, 1, :impact}]
     end
   end
@@ -715,7 +725,8 @@ defmodule SceneServer.Mob.FieldTest do
       {aborted, events} = Field.step(waiting, [], e, 8900, 0.1)
       assert {:mob_evade_aborted, 1, reason} in events
       assert %{state: :idle, unreachable_ms: 0} = mob(aborted)
-      assert {:ok, dead, _} = hit(aborted, 1, p, 900, 2, 8900)
+      {:ok, mid, _} = hit(aborted, 1, p, 10_000, 2, 8900)
+      assert {:ok, dead, _} = hit(mid, 1, p, 10_000, 3, 8900)
       assert mob(dead).state == :dead
     end
   end

@@ -5,7 +5,8 @@ defmodule MmoContracts.Movement.Codec do
   @action_jump 1
   @action_brace 2
   @action_jump_hold 4
-  @valid_action_mask 7
+  @action_evade 8
+  @valid_action_mask 15
 
   @frame [input_seq: :seq, axis_x: :axis, axis_z: :axis, yaw: :u16, action_flags: :u8]
   @record [
@@ -91,6 +92,9 @@ defmodule MmoContracts.Movement.Codec do
 
   @doc "action_flags 位常量：跳跃按住持续态（bit 2，水中踩水上浮与贴墙摸沿翻越）。"
   def action_jump_hold, do: @action_jump_hold
+
+  @doc "action_flags 位常量：物理急步闪避按下沿（bit 3，右键战斗态闪避）。"
+  def action_evade, do: @action_evade
 
   @doc "限制输入幅度，不二次乘速度；前摇不能起跳、蹬墙或翻越，保留 brace 位。"
   def constrain({x, z, flags}, limit) do

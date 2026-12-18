@@ -6,6 +6,13 @@ defmodule SceneServer.Mob.Geometry do
     :math.sqrt(dot(v, v))
   end
 
+  @doc "两点间水平距离（忽略 Y），单位米。"
+  def planar_distance({x, _, z}, {a, _, c}) do
+    dx = x - a
+    dz = z - c
+    :math.sqrt(dx * dx + dz * dz)
+  end
+
   @doc "线段与危险球内部是否相交，包含跨越整个火堆的长步。"
   def crosses?(from, to, center, radius) do
     v = diff(to, from)

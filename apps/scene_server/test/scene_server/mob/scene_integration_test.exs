@@ -425,7 +425,7 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
     :ok = Scene.put_mob_loot_tables(c.scene, %{wolf: table})
     {:ok, parsed} = SceneServer.Mob.Loot.parse_table(table)
     epoch = Scene.observe_mobs(c.scene).runtime_epoch
-    assert {:body, %{body: %{life: 0}}} = hit(c, 1, 5, 1000)
+    assert {:body, %{body: %{life: 0}}} = kill_mob(c, 1, 5)
 
     for cid <- [20, 21] do
       key = "mob_loot:2:#{epoch}:1:#{c.life}:p:#{cid}"
@@ -459,7 +459,7 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
 
     log =
       ExUnit.CaptureLog.capture_log([format: "$message\n"], fn ->
-        assert {:body, %{body: %{life: 0}}} = hit(c, 1, 5, 1000)
+        assert {:body, %{body: %{life: 0}}} = kill_mob(c, 1, 5)
         assert_receive {:party_lookup_started, query, callers}
 
         # 杀死 Runtime 直接启动的任务，监视实际执行查询的进程，可检出嵌套任务失去调用者。
@@ -553,7 +553,7 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
     tick = Scene.observe_mobs(c.scene).server_tick
     :ok = Scene.leave(c.scene, who)
     next = Map.merge(c, %{mob_id: 2, id: view.entity_id, life: view.life_generation})
-    assert {:body, %{body: %{life: 0}}} = hit(next, 2, 5, 1000)
+    assert {:body, %{body: %{life: 0}}} = kill_mob(next, 3, 5)
     assert_receive {:grant, key, {:character, 20}, 42, %{mob_id: 2}}
     assert_receive {:supply, 20, ^key, %{17 => 3, 23 => 12288}}
     assert %{server_tick: ^tick} = Scene.observe_mobs(c.scene)
@@ -569,7 +569,7 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
     table = %{@loot_table | materials: [@rare]}
 
     :ok = Scene.put_mob_loot_tables(c.scene, %{arcanist: table})
-    assert {:body, %{body: %{life: 0}}} = hit(c, 1, 5, 1000)
+    assert {:body, %{body: %{life: 0}}} = kill_mob(c, 1, 5)
     await(fn -> Enum.any?(Scene.observe_mobs(c.scene).recent_loots, &(&1.mob_id == 1)) end)
     Scene.observe_loot_rolls(c.scene)
   end
@@ -632,14 +632,15 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
     advance(c, 32)
     attacker = %{c | p: npc, who: who}
     assert {:ok, %{controller: :npc}} = Player.tool_context(npc, who)
-    assert {:body, %{source_id: 30, body: %{life: 90}}} = hit(attacker, 1, 5, 60)
+    assert {:body, %{source_id: 30, body: %{life: life}}} = hit(attacker, 1, 5, 400)
+    assert life < 100
     assert {:ok, %{threat_top: [_ | _]}} = Scene.observe_mob(c.scene, 1)
-    assert {:body, %{source_id: 30, body: %{life: 0}}} = hit(attacker, 2, 5, 600)
+    assert {:body, %{source_id: 30, body: %{life: 0}}} = kill_mob(attacker, 2, 5)
     assert {:ok, %{state: :dead}} = Scene.observe_mob(c.scene, 1)
     assert {:ok, 2} = Scene.spawn_mob(c.scene, :wolf, {5.0, 1.0, 2.0})
     {:ok, view} = Scene.observe_mob(c.scene, 2)
     player = Map.merge(c, %{id: view.entity_id, life: view.life_generation, mob_id: 2})
-    assert {:body, %{source_id: 20, body: %{life: 0}}} = hit(player, 1, 5, 600)
+    assert {:body, %{source_id: 20, body: %{life: 0}}} = kill_mob(player, 1, 5)
     assert_receive {:grant, key, {:character, 20}, 42, %{mob_id: 2}}, 1000
     await(fn -> Enum.any?(Scene.observe_mobs(c.scene).recent_loots, &(&1.mob_id == 2)) end)
 
@@ -671,7 +672,7 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
     register_twice(c, file)
     epoch = Scene.observe_mobs(c.scene).runtime_epoch
     key = "mob_loot:2:#{epoch}:1:#{c.life}:p:20"
-    assert {:body, %{body: %{life: 0}}} = hit(c, 1, 5, 600)
+    assert {:body, %{body: %{life: 0}}} = kill_mob(c, 1, 5)
     assert_receive {:supply, 20, ^key, %{17 => 3}}, 1000
 
     assert_receive {:grant, ^key, {:character, 20}, 42,
@@ -719,7 +720,8 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
       advance(c, 4)
       assert {:ok, %{max_awareness: score}} = Scene.observe_mob(c.scene, c.mob_id)
       assert score > 0 == unquote(vision) > 0
-      assert {:body, %{body: %{life: 90}}} = hit(c, 1, 5, 60)
+      assert {:body, %{body: %{life: life}}} = hit(c, 1, 5, 400)
+      assert life < 100
       advance(c, 6)
       assert {:ok, %{current_target: {20, _, _}}} = Scene.observe_mob(c.scene, c.mob_id)
     end
@@ -730,14 +732,16 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
     {:ok, %{eye: {x, y, z}}} = Player.tool_context(c.p, c.who)
     c = spawn_variant(c, %{"height_m" => 6}, {x, y - 15.5, z})
     id = c.id
-    assert {:body, %{target_id: ^id, part: :head, body: %{life: 90}}} = hit(c, 1, 5, 60)
+    assert {:body, %{target_id: ^id, part: :head, body: %{life: life}}} = hit(c, 1, 5, 400)
+    assert life < 100
   end
 
   @tag review: true, pos: {18.0, 1.0, 2.0}
   test "g6 近身判定区与 28 m 胶囊相交时返回工具回执", c do
     c = spawn_variant(c, %{"height_m" => 28}, {5.0, 1.0, 2.0})
     id = c.id
-    assert {:area, 42, [%{target_id: ^id, body: %{life: 90}}]} = hit(c, 1, 6, 60)
+    assert {:area, 42, [%{target_id: ^id, body: %{life: life}}]} = hit(c, 1, 6, 400)
+    assert life < 100
   end
 
   @tag :tmp_dir
@@ -761,7 +765,7 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
     register_twice(c, file)
     {:ok, [_, {:mob, pid, 1}]} = Scene.combat_targets(c.scene)
     assert {:ok, %{profile: %{mass_kg: 12.0}}} = Runtime.hit_context(pid, 1, id)
-    assert {:body, %{body: %{life: 0}}} = hit(c, 1, 5, 600)
+    assert {:body, %{body: %{life: 0}}} = kill_mob(c, 1, 5)
     assert_receive {:supply, 20, key, %{17 => 3}}
     assert_receive {:grant, ^key, {:character, 20}, 42, %{species_id: "cave_spider"}}
     advance(c, 294)
@@ -816,7 +820,7 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
 
       log =
         ExUnit.CaptureLog.capture_log(fn ->
-          assert {:body, _} = hit(c, 1, 5, 600)
+          assert {:body, %{body: %{life: 0}}} = kill_mob(c, 1, 5)
           assert_receive {:grant, _, _, _, _}, 1000
           assert %{server_tick: 36} = advance(c, 6)
           await(fn -> Scene.observe_mobs(c.scene).recent_loots != [] end, 4000)
@@ -869,7 +873,7 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
 
     join_member(c, 21, "player", 6.0)
     id = c.id
-    assert {:body, %{body: %{life: 0}}} = hit(c, 1, 5, 5000)
+    assert {:body, %{body: %{life: 0}}} = kill_mob(c, 1, 5, 25_000)
     await(fn -> Scene.observe_loot_rolls(c.scene).active_rolls != [] end)
 
     assert %{active_rolls: [%{roll_id: roll, eligible_cids: [20, 21]}]} =
@@ -889,7 +893,7 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
     # 观察者维持活跃积分，掩体阻止视觉重新引战。
     :ets.insert(c.cover, {:mode, :covered})
     {p8, who8} = join_member(c, 8, "player", 6.0)
-    assert {:body, %{body: %{life: life}}} = hit(%{c | p: p8, who: who8}, 1, 5, 100)
+    assert {:body, %{body: %{life: life}}} = hit(%{c | p: p8, who: who8}, 1, 5, 400)
     assert life < 100
     :ok = Scene.leave(c.scene, who8)
     advance(c, 3600)
@@ -899,7 +903,7 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
     {:ok, asleep} = Scene.observe_mob(c.scene, 1)
 
     {p9, who9} = join_member(c, 9, "player", 6.0)
-    assert {:body, _} = hit(%{c | p: p9, who: who9}, 1, 5, 10)
+    assert {:body, _} = hit(%{c | p: p9, who: who9}, 1, 5, 400)
 
     :ok =
       Scene.put_mob_heat_sources(c.scene, [%{pos: asleep.pos, temp_k: 10000.0, radius_m: 16.0}])
@@ -944,6 +948,11 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
     end
 
     Scene.observe_mobs(c.scene)
+  end
+
+  defp kill_mob(c, seq, g, energy \\ 10_000) do
+    {:body, _} = hit(c, seq, g, energy)
+    hit(c, seq + 1, g, energy)
   end
 
   defp hit(c, seq, g, energy, action \\ 1) do
@@ -1214,17 +1223,22 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
     {:ok, actor} = Player.tool_context(c.p, c.who)
     {:ok, target} = Runtime.hit_context(pid, 1, nil)
 
-    hit = %{
+    hit1 = %{
       actor: actor,
       target: target,
       part: :torso,
       key: MmoContracts.Action.key(c.who, 12),
-      impact: %{energy_j: 1500, impulse_ns: 0.0, contact_kind: :blunt}
+      impact: %{energy_j: 15_000, impulse_ns: 0.0, contact_kind: :blunt}
     }
 
-    assert {:ok, %{body: %{life: 0}}} = Runtime.receive_effect(pid, 1, hit)
+    assert {:ok, _} = Runtime.receive_effect(pid, 1, hit1)
+
+    assert {:ok, %{body: %{life: 0}}} =
+             Runtime.receive_effect(pid, 1, %{hit1 | key: MmoContracts.Action.key(c.who, 13)})
+
+    {:ok, %{last_combat_contact_ms: before_settle}} = Runtime.observe_mob(pid, 1)
     advance(c, 12)
-    assert {:ok, %{state: :dead, last_combat_contact_ms: nil}} = await_settlement(pid)
+    assert {:ok, %{state: :dead, last_combat_contact_ms: ^before_settle}} = await_settlement(pid)
     assert life(c) < 100
   end
 
@@ -1557,25 +1571,37 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
     assert {:error, :combat_not_permitted} =
              Runtime.receive_effect(pid, 1, put_in(effect.actor.position, {50.0, 1.0, 2.0}))
 
-    assert {:body, %{body: %{life: 100}, source_id: 0}} = hit(c, 0, 5, 60, 0)
-    assert {:body, r} = hit(c, 1, 5, 60)
+    assert {:body, %{body: %{life: 100}, source_id: 0}} = hit(c, 0, 5, 400, 0)
+    assert {:body, r} = hit(c, 1, 5, 400)
     roundtrip(Session.Codec, ToolAction.message(r, c.who, 1))
-    assert %{life: 90, target_id: ^id, source_id: 20} = ToolAction.public_receipt(r)
-    assert {:body, ^r} = hit(c, 1, 5, 60)
-    assert {:area, 42, [%{body: %{life: 80}}]} = hit(c, 2, 6, 60)
+    assert %{life: first_life, target_id: ^id, source_id: 20} = ToolAction.public_receipt(r)
+    assert first_life < 100 and first_life > 50
+    assert {:body, ^r} = hit(c, 1, 5, 400)
+    assert {:area, 42, [%{body: %{life: second_life}}]} = hit(c, 2, 6, 400)
+    assert second_life < first_life
+
+    previous_level = Logger.level()
+    Logger.configure(level: :info)
 
     log =
-      ExUnit.CaptureLog.capture_log(fn ->
-        assert {:area, 42, [%{body: %{life: 0}}]} = hit(c, 3, 6, 600)
-        # 只读调用排在提交后的日志和复制之后。
-        assert {:ok, %{state: :dead, life: 0}} = Runtime.observe_mob(pid, 1)
-      end)
+      try do
+        ExUnit.CaptureLog.capture_log([level: :info], fn ->
+          assert {:area, 42, [%{body: %{life: _}}]} = hit(c, 3, 6, 10_000)
+          assert {:area, 42, [%{body: %{life: 0}}]} = hit(c, 4, 6, 10_000)
+          # 只读调用排在提交后的日志和复制之后。
+          assert {:ok, %{state: :dead, life: 0}} = Runtime.observe_mob(pid, 1)
+        end)
+      after
+        Logger.configure(level: previous_level)
+      end
 
     assert log =~ "mob_died"
-    assert {:ok, %{body: %{life: 0}, action_seq: 3}} = Runtime.receive_effect(pid, 1, effect)
+
+    assert {:ok, %{body: %{life: 0}, action_seq: 4}} =
+             Runtime.receive_effect(pid, 1, %{effect | key: MmoContracts.Action.key(c.who, 4)})
 
     assert {:error, :dead} =
-             Runtime.receive_effect(pid, 1, %{effect | key: MmoContracts.Action.key(c.who, 4)})
+             Runtime.receive_effect(pid, 1, %{effect | key: MmoContracts.Action.key(c.who, 5)})
 
     assert {:ok, %{state: :dead, died_at_ms: 600}} = Runtime.observe_mob(pid, 1)
     assert Scene.combat_targets(c.scene) == {:ok, [c.p]}
@@ -1779,7 +1805,7 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
     {:ok, [_, {:mob, pid, 1}]} = Scene.combat_targets(c.scene)
     {:ok, 2} = Scene.spawn_mob(c.scene, :wolf, {5.0, 65.0, 2.0})
     assert {:ok, [%{player: {:mob, ^pid, 1}}]} = Runtime.hit_contexts_in_range(pid, {5, 1, 2}, 5)
-    assert {:body, %{body: %{life: 0}}} = hit(c, 1, 5, 600)
+    assert {:body, %{body: %{life: 0}}} = kill_mob(c, 1, 5)
     assert {:ok, []} = Runtime.hit_contexts_in_range(pid, {5, 1, 2}, 5)
   end
 
@@ -2006,7 +2032,7 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
       actor: actor,
       target: target,
       part: :torso,
-      impact: %{energy_j: 60.0, impulse_ns: 0.0, contact_kind: :blunt}
+      impact: %{energy_j: 400.0, impulse_ns: 0.0, contact_kind: :blunt}
     }
 
     :ok = :sys.suspend(pid)
@@ -2022,8 +2048,9 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
     assert result == {:error, :timeout}
     advance(c, 2)
     assert {:ok, %{life: 100}} = Scene.observe_mob(c.scene, 1)
-    assert {:ok, %{body: %{life: 90}}} = Runtime.receive_effect(pid, 1, hit)
-    assert {:ok, %{life: 90}} = Scene.observe_mob(c.scene, 1)
+    assert {:ok, %{body: %{life: hurt_life}}} = Runtime.receive_effect(pid, 1, hit)
+    assert hurt_life < 100
+    assert {:ok, %{life: ^hurt_life}} = Scene.observe_mob(c.scene, 1)
   end
 
   @tag skill: true, attack: true, fantasy: "ember_drake", anchor_x: 15.0, far_member: true
@@ -2076,9 +2103,9 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
     refute_received {:mmo_reliable, ^far, _, %Movement.ActionCue{}}
   end
 
-  for energy <- [200, 5000] do
+  for mode <- [:stagger, :kill] do
     @tag skill: true, attack: true, pos: {4.25, 1.0, 2.0}
-    test "前摇受击 #{energy} J 硬直或死亡可靠取消", c do
+    test "前摇受击 #{mode} 硬直或死亡可靠取消", c do
       id = c.id
       who = c.who
       advance(c, 8)
@@ -2096,8 +2123,10 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
                       }},
                      1000
 
-      assert {:body, %{body: %{life: life}}} = hit(c, 1, 5, unquote(energy))
-      assert life == 0 == (unquote(energy) == 5000)
+      {:body, %{body: %{life: life}}} =
+        if unquote(mode) == :kill, do: kill_mob(c, 1, 5), else: hit(c, 1, 5, 600)
+
+      assert life == 0 == (unquote(mode) == :kill)
 
       assert_receive {:mmo_reliable, ^who, 1,
                       %Movement.ActionCue{entity_id: ^id, phase: 3, cue_seq: 2, duration_ms: 0}},

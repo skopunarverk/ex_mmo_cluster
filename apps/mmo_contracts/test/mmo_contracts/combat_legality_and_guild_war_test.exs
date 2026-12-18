@@ -32,11 +32,26 @@ defmodule MmoContracts.CombatLegalityAndGuildWarTest do
                  victim: %{kind: :player, nation_id: 20}
                })
 
-      assert {:legal, :npc_enforcement, _} =
+      assert {:blocked, :city_no_damage} =
+               CombatLegality.evaluate(%{
+                 zone: %{security_tier: :city, sovereign_id: 10},
+                 attacker: %{kind: :beast},
+                 victim: %{kind: :player, nation_id: 20}
+               })
+
+      assert {:blocked, :city_no_damage} =
                CombatLegality.evaluate(%{
                  zone: %{security_tier: :city, sovereign_id: 10},
                  attacker: %{kind: :npc, nation_id: 10},
                  victim: %{kind: :player, nation_id: 20, flags: [:criminal]}
+               })
+
+      assert {:legal, :npc_enforcement, _} =
+               CombatLegality.evaluate(%{
+                 zone: %{security_tier: :city, sovereign_id: 10},
+                 attacker: %{kind: :npc, nation_id: 10},
+                 victim: %{kind: :player, nation_id: 20, flags: [:criminal]},
+                 guard_enforcing?: true
                })
 
       # 2. 野兽合法

@@ -32,14 +32,22 @@ defmodule VoxelRegion.Access do
           | {:character, integer(), integer() | nil}
           | {:character, integer(), integer() | nil, [OrgPermissions.permission()]}
           | {:genesis, integer()}
+          | {:mob, integer()}
           | :operator
           | :system
   @type action ::
-          :character_intent | :raw_edit | :gm_build | :world_authoring | :simulation | :read
+          :character_intent
+          | :wild_impact
+          | :raw_edit
+          | :gm_build
+          | :world_authoring
+          | :simulation
+          | :read
 
   # 动作类 => 允许的主体类别。`:any` 表示只读，任何调用方都可以。
   @policy %{
     character_intent: [:character],
+    wild_impact: [:mob],
     raw_edit: [:operator, :genesis],
     gm_build: [:operator],
     world_authoring: [:operator],
@@ -89,6 +97,8 @@ defmodule VoxelRegion.Access do
     body_contact: :character_intent,
     # 动量切片 3c（C4）：角色对静止结构的单向接触载荷回报（累计到 pending_contact_loads 并唤醒热拍）
     structure_contact_load: :character_intent,
+    # 战斗重构 Phase 2：野怪重型动作对无主野外方块的统一完整度损伤入口（严格受保护区约束，零采掘掉落）
+    wild_impact: :wild_impact,
     body_death: :character_intent,
     body_detach: :character_intent,
     body_coherence: :character_intent,
@@ -331,6 +341,10 @@ defmodule VoxelRegion.Access do
 
   def writable?({kind, cid}, protection, cells) when kind in [:character, :genesis],
     do: Protection.permitted?(protection, {:character, cid}, cells)
+
+  # 野怪 / 野外重型冲击主体只可写无主野外格，任何个人/公会/中立行会/保留/冻结保护区一律拒绝。
+  def writable?({:mob, _id}, protection, cells),
+    do: Protection.permitted?(protection, [], cells)
 
   @doc "同 `writable?/3`，不可写时记拒绝日志并返回 `{:error, :protected_region | :protected_region_frozen}`。"
   @spec authorize_cells(
