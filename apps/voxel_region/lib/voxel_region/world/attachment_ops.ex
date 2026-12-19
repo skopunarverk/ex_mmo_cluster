@@ -170,6 +170,12 @@ defmodule VoxelRegion.World.AttachmentOps do
     end
   end
 
+  @doc "检查一组附件微格槽是否与既有附件槽或已保留的 Fine64 Solid 邻接宏格冲突。"
+  def slots_occupied?(state, slots) do
+    Enum.any?(slots, &Map.has_key?(state.attachments, &1)) or
+      Enum.any?(Attachments.macros(slots), &VoxelRegion.World.Fine.solid_reserved?(state, &1))
+  end
+
   def attachment_change(state, actor, %{action: 0} = r) do
     slots = Attachments.footprint(r.kind, r.axis, r.anchor, r.size)
     {samples, state} = attachment_samples(state, slots)
@@ -186,8 +192,7 @@ defmodule VoxelRegion.World.AttachmentOps do
       r.size == @micro and Enum.any?(Tuple.to_list(r.anchor), &(rem(&1, @micro) != 0)) ->
         {:error, :invalid_attachment}
 
-      Enum.any?(slots, &Map.has_key?(state.attachments, &1)) or
-          Enum.any?(Attachments.macros(slots), &VoxelRegion.World.Fine.solid_reserved?(state, &1)) ->
+      slots_occupied?(state, slots) ->
         {:error, :occupied}
 
       not Enum.all?(slots, &Attachments.supported?(&1, samples)) ->

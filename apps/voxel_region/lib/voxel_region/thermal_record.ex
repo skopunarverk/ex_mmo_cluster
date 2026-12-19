@@ -12,14 +12,14 @@ defmodule VoxelRegion.ThermalRecord do
 
   @doc """
   节点静态量 `{热容, 导热率, 耐热阈值, 暴露面, 空气温度, 点燃温度, 共享完整度?, 整宏格?, 相态目录值}`；
-  `phase?` 为该节点是否按相态宏格结算（有限数量的相态材料）。
+  `phase?` 为该节点是否按相态宏格结算（有限数量的相态材料）；`shared?` 为是否共享部件/附件整件血池（局部破坏 `g=1` 为 `false`）。
   """
-  def static(node, ambient, phase?) do
+  def static(node, ambient, phase?, shared?) when is_boolean(shared?) do
     m = node.material
     granularity = node.target.granularity
 
     {node.capacity * 1.0, m["thermal_conductivity"] * 1.0, m["heat_resistance_kelvin"] * 1.0,
-     node.exposed_faces * 1.0, ambient * 1.0, node.ignition, granularity in [1, 4], granularity == 0,
+     node.exposed_faces * 1.0, ambient * 1.0, node.ignition, shared?, granularity == 0,
      if(phase?, do: {m["phase_transition_kelvin"] * 1.0, m["latent_heat_per_macro_j"] * 1.0,
                      m["heat_capacity_per_macro"] * 1.0, Phase.liquid?(node.target.material)})}
   end

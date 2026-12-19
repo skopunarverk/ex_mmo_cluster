@@ -253,4 +253,154 @@ defmodule VoxelRegion.FinePrefabWorldTest do
     # 末件拆除后派生 solid_by_cell 必须彻底清空，普通编辑立即恢复允许
     assert {:ok, _} = World.apply_edits(c.w, [{{2, 1, 2}, 11}])
   end
+
+  test "跨保护区 Fine64 Solid 敲击本方半边砖不被邻格保护误拒", c do
+    assert {:ok, n} = World.place_prefab(c.w, @solid_id, {12, 8, 16}, 0)
+    assert {:ok, _} = World.author_regions(c.w, [%{holder: {:character, 2002}, min: {1, 2}, max: {1, 2}}])
+    {:ok, cells} = World.instance_cells(c.w, {n, 0})
+    assert {1, 1, 2} in cells and {2, 1, 2} in cells
+
+    base_actor = %{
+      cid: 1001,
+      gate: self(),
+      identity: :fine_shield,
+      eye: {2.4375, 1.0625, 0.0625},
+      tick_us: 16667,
+      refresh: &Actor.tool_context/2
+    }
+
+    eye_actor =
+      Map.merge(base_actor, %{
+        player: Supervisor.child_spec({Actor, base_actor}, id: :fine_shield_actor) |> start_supervised!(),
+        received_us: 2_000_000
+      })
+
+    req = %{
+      request_id: 1,
+      client_intent_seq: 1,
+      action: 1,
+      tool_id: 1,
+      direction: {0.0, 0.0, 1.0},
+      micro: {19, 8, 16},
+      granularity: 1,
+      incarnation: n,
+      owner: {n, 0},
+      material: 11
+    }
+
+    assert {:ok, _} = World.tool_intent(c.w, eye_actor, req)
+    after_cells = MmoContracts.Voxel.Fine.cells(:sys.get_state(c.w).instances[{n, 0}])
+    assert length(after_cells) < 168
+    assert Enum.count(after_cells, fn {{x, _, _}, _} -> x < 16 end) == 84
+    refute List.keymember?(after_cells, req.micro, 0)
+  end
+
+  test "普通蓝图内置附件邻接宏格与 Fine64 Solid 双向放置顺序无关互斥", c do
+    definition = %{
+      cells: [],
+      macro_cells: [{{0, 0, 0}, 19}],
+      children: [],
+      attachments: [%{slot: 1, kind: 0, axis: 1, anchor: {0, 8, 0}, size: 8, material: 11}]
+    }
+
+    dir = Path.join(c.opts[:root], "posts")
+    File.mkdir_p!(dir)
+    bytes = Prefab.encode(definition)
+    File.write!(Path.join(dir, "post.vxpd"), bytes)
+    assert :ok = World.publish_prefabs(c.w, dir)
+    post = :crypto.hash(:sha256, bytes)
+
+    # 顺序 A：先放 Fine64 Solid（占 {2,2,2}），后放带顶面石片附件的木柱（主格 {2,1,2}，附件邻接 {2,2,2}）
+    assert {:ok, _} = World.place_prefab(c.w, @solid_id, {16, 16, 16}, 0)
+    assert {:error, :occupied} = World.place_prefab(c.w, post, {16, 8, 16}, 0)
+    assert map_size(:sys.get_state(c.w).attachments) == 0
+
+    # 顺序 B（独立未占坐标 {4,1,2}/{4,2,2}，零私有状态篡改）：先放带附件木柱，后放 Fine64 Solid
+    assert {:ok, _} = World.place_prefab(c.w, post, {32, 8, 16}, 0)
+    assert {:error, :occupied} = World.place_prefab(c.w, @solid_id, {32, 16, 16}, 0)
+  end
+
+  test "material_snapshot 包含 Fine64 Solid 活砖并保持 Decor 非阻挡语义", c do
+    assert {:ok, _} = World.material_supply(c.w, 1001, "snap", %{11 => 2_097_152})
+
+    assert {:ok, n_solid} =
+             World.prefab_intent(c.w, c.actor, :voxel_prefab_place_v1, %{
+               definition_id: @solid_id,
+               orientation: 0,
+               anchor: {-4, 8, 8},
+               client_intent_seq: 1
+             })
+
+    assert {:ok, _n_decor} = World.place_prefab(c.w, @id, {24, 8, 16}, 0)
+
+    %{probe_occupancy: [solid_row, decor_row]} =
+      World.material_snapshot(c.w, [], [{0, 1, 1}, {3, 1, 2}], :micro)
+
+    assert solid_row.refined == true
+    assert [%{material: 11, instance: [^n_solid, 0], count: 84, placed_by: 1001}] = solid_row.slots
+    assert length(solid_row.micro_cells) == 84
+
+    assert decor_row.refined == false
+    assert decor_row.slots == []
+    refute Map.has_key?(decor_row, :micro_cells)
+  end
+
+  test "隔离创意沙盒（creative_supply?）空包可放置、替换与拆除 Fine64 且零余额漂移", c do
+    stop_supervised!(World)
+
+    {:ok, profile} =
+      MmoContracts.WorldProfile.sandbox_default("sbx_fine_creative", %{
+        modules: %{thermal: false, liquid: false, circuit: false, magic: false}
+      })
+
+    assert MmoContracts.WorldProfile.creative_supply?(profile)
+    w = start_supervised!({World, Keyword.put(c.opts, :world_profile, profile)})
+    assert balance(w) == 0
+
+    assert {:ok, n1} =
+             World.prefab_intent(w, c.actor, :voxel_prefab_place_v1, %{
+               definition_id: @solid_id,
+               orientation: 0,
+               anchor: {16, 8, 16},
+               client_intent_seq: 1
+             })
+
+    assert balance(w) == 0
+
+    assert {:ok, n2} =
+             World.prefab_intent(w, c.actor, :voxel_prefab_replace_v1, %{
+               definition_id: @solid_alt_id,
+               instance_id: {n1, 0},
+               client_intent_seq: 2
+             })
+
+    assert balance(w) == 0
+
+    # 挥镐打碎创意免费放置的 Fine64 Solid 活砖，同样不得凭空铸出材料余额（防免扣可兑付）
+    mine_actor = Map.put(c.actor, :received_us, 2_000_000)
+
+    assert {:ok, _} =
+             World.tool_intent(w, mine_actor, %{
+               request_id: 10,
+               client_intent_seq: 10,
+               action: 1,
+               tool_id: 1,
+               direction: {0.0, 0.0, 1.0},
+               micro: {16, 8, 16},
+               granularity: 1,
+               incarnation: n2,
+               owner: {n2, 0},
+               material: 11
+             })
+
+    assert balance(w) == 0
+
+    assert {:ok, _} =
+             World.prefab_intent(w, c.actor, :voxel_prefab_remove_v1, %{
+               instance_id: {n2, 0},
+               client_intent_seq: 3
+             })
+
+    assert balance(w) == 0
+  end
 end

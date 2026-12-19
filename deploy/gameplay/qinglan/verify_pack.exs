@@ -17,9 +17,17 @@ roots = [
 ]
 
 fines = [
-  {"fine64_decor.vxpd", "青石拱门", Prefab.Fine.id(), 2124, 14, 1},
-  {"fine64_solid.vxpd", "精雕石砌壁垛", Prefab.Fine.solid_id(), 86016, 168, 0},
-  {"fine64_solid_alt.vxpd", "阶梯石墩", Prefab.Fine.solid_alt_id(), 45056, 88, 0}
+  {"fine64_decor.vxpd", "青石拱门", Prefab.Fine.id(), %{11 => 2124}, 14, 1},
+  {"fine64_solid.vxpd", "精雕石砌壁垛", Prefab.Fine.solid_id(), %{11 => 86016}, 168, 0},
+  {"fine64_solid_alt.vxpd", "阶梯石墩", Prefab.Fine.solid_alt_id(), %{11 => 45056}, 88, 0},
+  {"fine64_belfry_corner_y0.vxpd", "星盘钟亭·螺旋柱基座", Prefab.Fine.belfry_id("fine64_belfry_corner_y0.vxpd"), %{10 => 3063, 12 => 16322, 18 => 789, 46 => 16688, 47 => 17761, 48 => 4056}, 200, 0},
+  {"fine64_belfry_corner_y1.vxpd", "星盘钟亭·螺旋柱与街灯", Prefab.Fine.belfry_id("fine64_belfry_corner_y1.vxpd"), %{10 => 3101, 12 => 6968, 18 => 1301, 46 => 8736, 47 => 13725, 48 => 3766, 49 => 176, 91 => 1521}, 177, 0},
+  {"fine64_belfry_corner_y2.vxpd", "星盘钟亭·玫瑰拱肩挑檐", Prefab.Fine.belfry_id("fine64_belfry_corner_y2.vxpd"), %{10 => 8972, 12 => 252, 18 => 658, 46 => 21552, 47 => 13609, 48 => 4630, 49 => 5770, 91 => 832}, 193, 0},
+  {"fine64_belfry_arch_y2.vxpd", "星盘钟亭·尖券三叶拱冠", Prefab.Fine.belfry_id("fine64_belfry_arch_y2.vxpd"), %{10 => 8904, 18 => 440, 46 => 3860, 47 => 15244, 48 => 4310, 49 => 7586}, 168, 0},
+  {"fine64_belfry_astral_y2.vxpd", "星盘钟亭·悬吊浑天星盘钟", Prefab.Fine.belfry_id("fine64_belfry_astral_y2.vxpd"), %{10 => 635, 18 => 2453, 48 => 2383, 91 => 1092}, 147, 0},
+  {"fine64_belfry_corner_y3.vxpd", "星盘钟亭·哥特角尖塔", Prefab.Fine.belfry_id("fine64_belfry_corner_y3.vxpd"), %{18 => 132, 47 => 2936, 48 => 2508, 49 => 836}, 39, 0},
+  {"fine64_belfry_dome_y3.vxpd", "星盘钟亭·鱼鳞肋拱花窗", Prefab.Fine.belfry_id("fine64_belfry_dome_y3.vxpd"), %{10 => 916, 18 => 176, 47 => 3684, 48 => 6888, 49 => 2892}, 96, 0},
+  {"fine64_belfry_spire_y3.vxpd", "星盘钟亭·采光亭星月尖塔", Prefab.Fine.belfry_id("fine64_belfry_spire_y3.vxpd"), %{10 => 306, 18 => 1618, 47 => 11062, 48 => 9639, 49 => 2592}, 179, 0}
 ]
 ore_sense = VoxelRegion.World.Items.starter_prospect_tool()
 
@@ -478,16 +486,19 @@ true = props.materials[24]["density_kg_m3"] > 6800
 {:ok, catalog, system, published} = Catalog.open_with_roots(dir, nil)
 true = map_size(catalog) == length(roots) + length(fines)
 true = length(published) == length(roots) + length(fines)
-for {file, fine_name, expected_id, expected_n, expected_bricks, expected_flags} <- fines do
+for {file, fine_name, expected_id, expected_counts, expected_bricks, expected_flags} <- fines do
   %{publisher: 0, id: ^expected_id, name: ^fine_name} = Enum.find(published, &(&1.id == expected_id))
   fine = Map.fetch!(catalog, expected_id)
   true = Path.basename(fine.source) == file
-  %{flags: ^expected_flags, counts: %{11 => ^expected_n}, representatives: reps} = fine.summary.fine
+  %{flags: ^expected_flags, counts: ^expected_counts, representatives: reps} = fine.summary.fine
   ^expected_bricks = length(reps)
   {:ok, fine_bytes} = Catalog.read(fine)
   {:ok, leaf} = Prefab.decode(fine_bytes)
   ^fine_bytes = Prefab.encode(leaf)
-  IO.puts("VXPD #{file} #{hex.(expected_id)} flags=#{expected_flags} n_fine=#{expected_n} q=#{div(expected_n * VoxelRegion.Damage.material_units(props), 512)}")
+  {:ok, qs} = VoxelRegion.World.Fine.quantities(fine.summary.fine, VoxelRegion.Damage.material_units(props))
+  total_n = Enum.sum(Map.values(expected_counts))
+  total_q = Enum.sum(Map.values(qs))
+  IO.puts("VXPD #{file} #{hex.(expected_id)} flags=#{expected_flags} n_fine=#{total_n} q=#{total_q}")
 end
 true = system == MapSet.new(published, & &1.id)
 

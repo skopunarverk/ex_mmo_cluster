@@ -1122,8 +1122,8 @@ defmodule VoxelRegion.World.Pages do
       end
     loaded_rows = for {unit, value} <- units, row <- unit_rows(unit, value), do: row
     state = index_loaded(state, new_instances, new_aids, loaded_rows)
-    fine_keys=for {_,%{fine: _}=row}<-new_instances, r <- VoxelRegion.World.Fine.regions(row), do: {0,r}
-    state=%{state|snapshots: Enum.into(fine_keys,state.snapshots)}
+    fine_keys = for {_, %{fine: _} = row} <- new_instances, r <- VoxelRegion.World.Fine.regions(row), do: {0, r}
+    state = if fine_keys == [], do: state, else: %{state | snapshots: Enum.into(fine_keys, state.snapshots)}
     loaded = %{instances: new_instances, attachment_owners: new_aids,
       liquid_active: for({{:chunk, :liquid_active, _}, cells} <- units, cell <- cells, into: MapSet.new(), do: cell),
       sources: for({{:chunk, :sources, _}, cells} <- units, kv <- cells, into: %{}, do: kv)}
@@ -1272,9 +1272,24 @@ defmodule VoxelRegion.World.Pages do
   defp put_unit(s, {:chunk, segment, _}, _empty) when segment in [:epochs, :placed_by], do: s
   defp put_unit(s, {:chunk, :damage, _}, rows), do: %{s | damage: Map.merge(s.damage, rows)}
 
-  defp put_unit(s, {:page, :identity, _}, v),
-    do: %{s | instances: Map.merge(s.instances, v.instances), attachment_owners: Map.merge(s.attachment_owners, v.attachment_owners),
+  defp put_unit(s, {:page, :identity, {0, region}}, v) do
+    s =
+      case Map.get(v, :fine_refs) do
+        %MapSet{} = refs ->
+          if MapSet.size(refs) == 0 do
+            s
+          else
+            fine_refs = Map.update(Map.get(s.pages, :fine_refs, %{}), region, refs, &MapSet.union(&1, refs))
+            %{s | pages: Map.put(s.pages, :fine_refs, fine_refs)}
+          end
+
+        _ ->
+          s
+      end
+
+    %{s | instances: Map.merge(s.instances, v.instances), attachment_owners: Map.merge(s.attachment_owners, v.attachment_owners),
       damage: Map.merge(s.damage, v.damage)}
+  end
 
   defp put_unit(s, {:page, :covers, _}, covers), do: %{s | pages: %{s.pages | covers: Map.merge(s.pages.covers, covers)}}
   defp put_unit(s, {:page, :activity, _}, _active), do: s

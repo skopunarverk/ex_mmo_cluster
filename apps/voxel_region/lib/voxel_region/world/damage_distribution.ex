@@ -2,10 +2,10 @@ defmodule VoxelRegion.World.DamageDistribution do
   @moduledoc """
   Phase 3 跨尺度统一局部格破坏分配内核（宏格 `granularity: 0`、普通结构微格 `granularity: 1`、Fine64 Solid 活砖 `granularity: 1`）。
 
-  - **爆破应力场** `blast_stress/3`：能量守恒径向 `p = 4, κ = 35` 球体积分（与 Hopkinson–Cranz `R = 5 m · (E/1 MJ)^(1/3)` 及 `200 J/HP` 闭合），
-    令同材质 `1 m` 宏格、`1/8 m` 微格与 `1/64 m` Fine64 Solid 墙体呈现严格尺度不变的弹坑半径；
+  - **爆破应力场** `blast_stress/3`：能量守恒径向 `p = 4, κ = 35` 球体积分（按实际可用机械断裂能量 `E_mech` 对应的 Hopkinson–Cranz 断裂半径
+    `R_frac = min(R_air, 5 m · (E_mech / 1 MJ)^(1/3))` 及 `200 J/HP` 闭合），令同材质 `1 m` 宏格、`1/8 m` 微格与 `1/64 m` Fine64 Solid 墙体呈现严格尺度不变的弹坑半径；
   - **工具作用球** `tool_sphere_damage/5`：采用无量纲剩余挥击份额 `f_left ∈ [0, 1]`，逐格校验各自 `Damage.amount(m_i, tool, 0)`，
-    既保持同质墙体与宏格一致的采掘耗时，又彻底杜绝“软木跳板秒切高防黑曜石”的防御穿透漏洞。
+    单次总扣血上限为 `min(d_hit, 作用球内受击格总剩余血量)`（不向作用球外结转），并彻底杜绝“软木跳板秒切高防黑曜石”的防御穿透漏洞。
   """
   alias VoxelRegion.{Access, Damage, Prefab, Protection, Spatial}
   alias VoxelRegion.World.{Canonical, Edits, Fine}

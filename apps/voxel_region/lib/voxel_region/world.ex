@@ -2349,12 +2349,15 @@ defmodule VoxelRegion.World do
         refined = Map.get(s.refined, cell, RefinedSlots.empty())
 
         slots =
-          refined
-          |> Enum.map(&elem(&1, 1))
+          sub_slots
+          |> Map.values()
           |> Enum.group_by(fn {m, owner} -> {m, owner} end)
           |> Enum.map(fn {{m, {birth, occurrence} = owner}, values} ->
             # placed_by：放下这个实例的角色 cid（实例记录里的同一份溯源；作者放置或旧实例为 nil）。
             %{
+        fine_slots = VoxelRegion.World.Fine.solid_slots_at(s, cell)
+        sub_slots = if map_size(fine_slots) > 0, do: fine_slots, else: RefinedSlots.to_map(refined)
+        has_sub? = map_size(sub_slots) > 0
               material: m,
               instance: [birth, occurrence],
               count: length(values),
@@ -2365,18 +2368,18 @@ defmodule VoxelRegion.World do
         row = %{
           cell: Tuple.to_list(cell),
           material: material,
-          refined: RefinedSlots.size(refined) > 0,
+          refined: has_sub?,
           slots: slots,
           placed_by: Canonical.chunk_get(s.placed_by, cell)
         }
 
         row =
-          if detail == :micro and RefinedSlots.size(refined) > 0 do
+          if detail == :micro and has_sub? do
             Map.put(
               row,
               :micro_cells,
               for(
-                {slot, {m, owner}} <- Enum.sort(refined),
+                {slot, {m, owner}} <- Enum.sort(sub_slots),
                 do: %{micro: Prefab.micro_coord(cell, slot), material: m, instance: owner}
               )
             )
@@ -4388,7 +4391,7 @@ defmodule VoxelRegion.World do
         state,
         blast_principal,
         burst.center,
-        burst.radius_m,
+        fracture_radius_m,
         fallback_mj / 1000.0
       )
 
@@ -4407,6 +4410,8 @@ defmodule VoxelRegion.World do
 
       thermal =
         state.thermal
+    fracture_radius_m = min(burst.radius_m, VoxelRegion.World.Bursts.radius_m(fallback_mj))
+
         |> refund_burst_mech_to_radiation(unspent_mj)
         |> then(fn th ->
           if unspent_mj > 0, do: Thermal.ledger(th, :burst_mech_fallback_j, unspent_mj / 1000), else: th

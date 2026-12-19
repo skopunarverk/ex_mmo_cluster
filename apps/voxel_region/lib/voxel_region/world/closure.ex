@@ -283,7 +283,7 @@ defmodule VoxelRegion.World.Closure do
          {:burst_shockwave_candidates, _id, burst, _caster_cid, _scope, _mech_budget_mj,
           _shield_obstacles, _candidates}
        ),
-       do: {Tools.tool_regions(%{eye: burst.center}, burst.radius_m), []}
+       do: {Pages.with_ancestors(Tools.tool_regions(%{eye: burst.center}, burst.radius_m)), []}
 
   defp seeds(state, {:spell_intent, actor, _request}), do: magic(state, actor)
 

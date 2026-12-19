@@ -892,34 +892,20 @@ defmodule VoxelRegion.World.Thermal do
     {structure_result, body_result} = Enum.split(step.extra, length(structures))
     sources = for {cell, rest} <- step.sources, into: %{}, do: {cell, %{Map.fetch!(sources, cell) | remaining_j: rest}}
 
-    # 过热完整度损失：local_damage_owner? 直接扣各自 granularity: 1 微格/砖行；整件/附件按原次序累计到池行。
+    # 共享血池（整件 g=2 / 附件 g=3）过热损失按原次序累计到池行；局部破坏 g=1（shared=false）与宏格 g=0 同由原生热域唯一演进并在 flush 写回。
     losses =
       Enum.reduce(step.losses, %{}, fn {key, before, hp}, losses ->
         micro = work.domain.table[key].target
-
-        pool =
-          cond do
-            micro.granularity == 4 -> {3, micro.incarnation}
-            micro.granularity == 1 and local_damage_owner?(state, micro.owner) -> {:local, Damage.key(micro)}
-            true -> {2, micro.owner}
-          end
-
+        pool = if micro.granularity == 4, do: {3, micro.incarnation}, else: {2, micro.owner}
         Map.update(losses, pool, {micro, before - hp}, fn {row, loss} -> {row, loss + before - hp} end)
       end)
 
     changes =
-      for {pool_key, {micro, loss}} <- losses do
-        base =
-          case pool_key do
-            {:local, _} ->
-              Map.take(micro, [:micro, :granularity, :incarnation, :owner, :material, :fine_brick, :mass_fraction])
-
-            {granularity, _} ->
-              %{
-                Map.take(micro, [:micro, :granularity, :incarnation, :owner, :material])
-                | granularity: granularity
-              }
-          end
+      for {{granularity, _}, {micro, loss}} <- losses do
+        base = %{
+          Map.take(micro, [:micro, :granularity, :incarnation, :owner, :material])
+          | granularity: granularity
+        }
 
         target = property_state(state, base)
         target = %{target | hp: max(0.0, target.hp - loss)}
@@ -1058,7 +1044,9 @@ defmodule VoxelRegion.World.Thermal do
     ambient = VoxelRegion.Climate.air_k(state.thermal.config, node.cell)
     phase? = phase_target?(state, node.target)
     volume = if phase?, do: finite_volume(state, node.target)
-    {ThermalRecord.static(node, ambient, phase?), ThermalRecord.dynamic(row, ambient, node.material, volume)}
+    g = node.target.granularity
+    shared? = g == 4 or (g == 1 and not local_damage_owner?(state, node.target.owner))
+    {ThermalRecord.static(node, ambient, phase?, shared?), ThermalRecord.dynamic(row, ambient, node.material, volume)}
   end
 
   # ---- 魔法 v2 切片 4c：带〈热〉且已落地的结构作为热内核的受限外部节点（几何规则在 Magic.Semblance）

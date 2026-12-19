@@ -446,7 +446,8 @@ defmodule VoxelRegion.World.Tools do
 
           target.hp == 0.0 ->
             {state, settlement} =
-              if target.material in state.production_materials and
+              if not VoxelRegion.World.ProfileGate.creative_supply?(state) and
+                   target.material in state.production_materials and
                    Production.drop_table(state, target.material) == nil do
                 Production.settle_material(
                   state,
@@ -714,8 +715,12 @@ defmodule VoxelRegion.World.Tools do
   end
 
   def dismantle_target(before, state, actor, request, %{granularity: 0} = target) do
-    units =
-      recover_units(state, target, @micro * @micro * @micro * state.material_units_per_micro)
+    {state, settlement} =
+      if VoxelRegion.World.ProfileGate.creative_supply?(state) do
+        {state, %{}}
+      else
+        units =
+          recover_units(state, target, @micro * @micro * @micro * state.material_units_per_micro)
 
     {state, settlement} = Production.settle_material(state, actor.cid, target.material, units)
 
@@ -776,10 +781,14 @@ defmodule VoxelRegion.World.Tools do
             end
 
           {state, balances} =
-            Enum.reduce(amounts, {state, %{}}, fn {material, units}, {s, balances} ->
-              {s, settlement} = Production.settle_material(s, actor.cid, material, units)
-              {s, Map.merge(balances, settlement.material_balances)}
-            end)
+            if VoxelRegion.World.ProfileGate.creative_supply?(state) do
+              {state, %{}}
+            else
+              Enum.reduce(amounts, {state, %{}}, fn {material, units}, {s, balances} ->
+                {s, settlement} = Production.settle_material(s, actor.cid, material, units)
+                {s, Map.merge(balances, settlement.material_balances)}
+              end)
+            end
 
           settlement =
             (if map_size(balances) == 0, do: %{}, else: %{material_balances: balances})
@@ -875,6 +884,14 @@ defmodule VoxelRegion.World.Tools do
 
   defp settle_local_removals(state, cid, micros, fine_bricks) do
     micro_amounts =
+    if VoxelRegion.World.ProfileGate.creative_supply?(state) do
+      {state, %{}}
+    else
+      do_settle_local_removals(state, cid, micros, fine_bricks)
+    end
+  end
+
+  defp do_settle_local_removals(state, cid, micros, fine_bricks) do
       Enum.reduce(micros, %{}, fn %{micro: micro, owner: owner, material: mat}, acc ->
         free_author_local? =
           local_damage_owner?(state, owner) and

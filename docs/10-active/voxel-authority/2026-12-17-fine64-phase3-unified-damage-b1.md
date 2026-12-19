@@ -129,12 +129,12 @@ flowchart TD
 * **原创决策（需 §8 反例验证）**：以下跨尺度体积应力场 `S(d)` 与无量纲工具挥击比例预算 `f_left` 为本项目原创标定，目标是在不破坏既有 `granularity: 0` 宏格与 `granularity: 2` 整件平衡的前提下，令 `1 m` / `1/8 m` / `1/64 m` 达到相同的弹坑尺寸、采掘耗时与严格防御边界。
 
 ### 4.2 爆破 / 冲量应力场（尺度不变弹坑 + 能量守恒 + 保护区安全）
-对中心 `C`、可用机械爆破能量 `E_j`（来自 `Structures` 已记账 `released_mj` 折算，不凭空生能）、半径 `R = Bursts.radius_m(released_mj)` 的一次爆发：
-1. **闭合闭包装页**：爆发结算前由 `Closure` 补齐半径 `R` 覆盖的所有 L0 页及粗层祖页（沿铁律 3，缺页不猜测）。
+对中心 `C`、冲击波空气半径 `R_air = Bursts.radius_m(released_mj)`、人物分账后剩余可用体素断裂机械能 `E_j = fallback_mj / 1000.0`（来自 `Structures` 已记账 `released_mj` 的 `η_mech = 15%` 机械预算余额，不凭空生能）、体素断裂半径 `R_frac = min(R_air, Bursts.radius_m(fallback_mj))` 的一次爆发：
+1. **闭合闭包装页**：爆发结算前由 `Closure` 补齐半径覆盖的所有 L0 页及粗层祖页（沿铁律 3，缺页不猜测）。
 2. **明确定义体积应力场 `S(d)`（单位 `HP / m³`，匹配青岚真实材料表与能量守恒）**：
-   $$S(d) = \begin{cases} \dfrac{E_j}{200 \cdot \frac{4}{3}\pi R^3} \cdot 35 \cdot \left(1 - \dfrac{d}{R}\right)^4, & d < R \\ 0, & d \ge R \end{cases}$$
-   * **能量守恒闭合**：径向指数 `p = 4` 的精确归一化常数 $\kappa = \frac{(p+1)(p+2)(p+3)}{6} = 35$，球体积分 $\int_0^R S(r)\cdot 4\pi r^2 dr \equiv E_j / 200$ 严格不超过总可用机械能 `E_j`；且在 `Structures` 账目中，体素断裂机械能 `E_j` 与人物冲击波 `burst_shockwave_candidates`（`mech_budget_mj`）**从同一 `released_mj` 机械份额内划分互斥科目，绝不重复记账**；
-   * **青岚实测参数验算**（`deploy/gameplay/qinglan/properties.json`：石/砖 `HP=100, def=8`，木 `HP=100, def=2`）：因 $E_j / R^3 \equiv 8000\text{ J/m}^3$，爆心峰值 $S(0) \approx 334.2\text{ HP/m}^3$；`447 kJ` 火球（`R = 3.825 m`）击穿石头半径 `≈ 0.94 m`（直径 ~2 m 弹坑）、木头 `≈ 1.00 m`、`1 MJ` 大爆石头半径 `≈ 1.23 m`、`5.8 MJ` 巨爆石头半径 `≈ 2.22 m`；
+   $$S(d) = \begin{cases} \dfrac{E_j}{200 \cdot \frac{4}{3}\pi R_{\text{frac}}^3} \cdot 35 \cdot \left(1 - \dfrac{d}{R_{\text{frac}}}\right)^4, & d < R_{\text{frac}} \\ 0, & d \ge R_{\text{frac}} \end{cases}$$
+   * **能量守恒闭合**：径向指数 `p = 4` 的精确归一化常数 $\kappa = \frac{(p+1)(p+2)(p+3)}{6} = 35$，球体积分 $\int_0^{R_{\text{frac}}} S(r)\cdot 4\pi r^2 dr \equiv E_j / 200$ 严格不超过总可用机械能 `E_j`；且在 `Structures` 账目中，体素断裂机械能 `E_j` 与人物冲击波 `burst_shockwave_candidates`（`mech_budget_mj`）**从同一 `released_mj` 机械份额内划分互斥科目，绝不重复记账**；
+   * **青岚实测参数验算**（`deploy/gameplay/qinglan/properties.json`：石 `HP=100, def=10`，木 `HP=70, def=2`）：因 $E_j / R_{\text{frac}}^3 \equiv 8000\text{ J/m}^3$，爆心峰值 $S(0) \approx 334.2\text{ HP/m}^3$；无人物分账时（`E_j = 0.15 E_total`），`447 kJ` 火球（`E_j = 67.05 kJ, R_frac ≈ 2.03 m`）击穿石头半径 `≈ 0.49 m`（直径 ~1 m 弹坑）、`1 MJ` 大爆（`E_j = 150 kJ, R_frac ≈ 2.66 m`）石头半径 `≈ 0.64 m`、`5.8 MJ` 巨爆（`E_j = 870 kJ, R_frac ≈ 4.77 m`）石头半径 `≈ 1.16 m`；
    * 对每个受击格 `i`（材质 `m_i`，抗爆防御 `def_i = defense(m_i)`、响应倍率 `mult_i`）：
      * 有效应力密度 $s_i(d_i) = \max\left(0,\, S(d_i)\cdot \text{mult}_i - \text{def}_i\right)$；
      * 格受损量 $\Delta \text{HP}_i = s_i(d_i) \cdot \text{vol}(i)$（其中宏格 `vol = 1`，普通微格 `vol = 1/512`，Fine64 砖 `vol = n_b / 262_144`）；
@@ -158,7 +158,7 @@ flowchart TD
      end
      ```
    * **双重性质证明**：
-     * **纯同质区**：所有格 `d_i == d_hit`，总扣除 `Σ applied ≤ d_hit`，挖空 `1 m³` 同材质墙体耗时与宏格 100% 一致；
+     * **纯同质局部凿击上限**：所有格 `d_i == d_hit`，单次总扣除严格满足 `Σ applied == min(d_hit, 作用球内受击格总剩余血量)`，剩余份额不向 `r_tool` 接触球外结转（默认 `r_tool = 0.25 m` 接触球最多覆盖 `33` 颗微格/砖，保证建筑精细局部凿击而不会一镐塌穿整座构件；当 `r_tool` 覆盖血量 `≥ d_hit` 时单次总伤害与宏格 `d_hit` 相等）；
      * **多材质混合区**：木斧命中木梁时，球内相邻高防玄武岩的 `d_i == 0.0`，直接跳过（**0 伤害、绝不穿透**）；木与普通软石混合时各自严格按自身 `defense` 与工具倍率消耗挥击份额 `applied / d_i`，零漏洞。
 
 ---

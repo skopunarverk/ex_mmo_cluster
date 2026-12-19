@@ -181,11 +181,13 @@ defmodule VoxelRegion.UnifiedDamageAndB1Test do
   test "C2: 爆破应力场（p=4, κ=35）跨尺度弹坑一致、异质核心区不穿透且保护区按格隔离" do
     props = qinglan_props()
     stone = props.materials[11]
-    # 447 kJ 火球（R ≈ 3.825 m）爆心应力约 334.2 HP/m³，石头在 d=0.5 m 必破、d=1.2 m 不破
-    e_j = 447_000.0
-    r_m = VoxelRegion.World.Bursts.radius_m(447_000_000)
+    # 正式 447 kJ 火球经 Momentum.burst_targets 分出 15%（67.05 kJ）机械断裂预算，按机械断裂半径标定后爆心必破石头、1.2 m 外不破
+    burst_447 = VoxelRegion.World.Bursts.structure_release({1, 0}, {0, 0, 0}, 447_000_000, 1200.0, 0)[{:structure, {1, 0}}]
+    {plan_447, _} = VoxelRegion.Magic.Momentum.burst_targets(burst_447.center, burst_447.radius_m, burst_447.energy_mj, [], nil, nil)
+    e_j = plan_447.fallback_mj / 1000.0
+    r_m = min(burst_447.radius_m, VoxelRegion.World.Bursts.radius_m(plan_447.fallback_mj))
     assert DamageDistribution.blast_stress(0.0, r_m, e_j) > 330.0
-    assert DamageDistribution.blast_cell_damage(stone, 0.5, r_m, e_j, 1.0) >= stone["max_hp_per_macro"]
+    assert DamageDistribution.blast_cell_damage(stone, 0.45, r_m, e_j, 1.0) >= stone["max_hp_per_macro"]
     assert DamageDistribution.blast_cell_damage(stone, 1.2, r_m, e_j, 1.0) < stone["max_hp_per_macro"]
 
     # 对比同一 447 kJ 爆发命中：(a) 1/8 m 结构微格石墙 vs (b) Fine64 Solid 石墙
@@ -220,13 +222,13 @@ defmodule VoxelRegion.UnifiedDamageAndB1Test do
     assert MapSet.size(ref_dead) > 0
     assert ref_dead == fine_dead
 
-    # 保护区测试：保护宏格 {2,2,2} 时，外部宏格 {3,2,2} 照常受爆破破坏，保护区内 0 损伤
-    s_prot = put_refined_prefab(base_state(props), {3, 0}, [{{16, 16, 16}, 11}, {{24, 16, 16}, 11}], true)
+    # 保护区测试：爆心恰在 {2,2,2} 与 {3,2,2} 交界处（x = 3.0 m），受保护宏格 {2,2,2} 内 0 损伤，外部宏格 {3,2,2} 照常受爆破破坏
+    s_prot = put_refined_prefab(base_state(props), {3, 0}, [{{23, 16, 16}, 11}, {{24, 16, 16}, 11}], true)
     prot = Protection.apply(s_prot.protection, %{{1, 0} => %{holder: {:character, 9999}, min: {2, 2}, max: {2, 2}}})
     s_prot = %{s_prot | protection: prot}
-    res_prot = DamageDistribution.blast_targets(s_prot, {:character, 1001}, {2.5, 2.0, 2.0}, r_m, e_j)
+    res_prot = DamageDistribution.blast_targets(s_prot, {:character, 1001}, {3.0, 2.0625, 2.0625}, r_m, e_j)
     dead_coords = Enum.map(res_prot.dead_micros, & &1.micro)
-    refute {16, 16, 16} in dead_coords
+    refute {23, 16, 16} in dead_coords
     assert {24, 16, 16} in dead_coords
   end
 
@@ -254,6 +256,15 @@ defmodule VoxelRegion.UnifiedDamageAndB1Test do
     # g=1 精确校验 micro，g=2 整件按 owner
     assert World.Tools.same_tool_target?(hit_wood, hit_wood)
     refute World.Tools.same_tool_target?(hit_wood, %{hit_wood | micro: {17, 16, 16}})
+
+    # 默认 0.25 m 作用球契约：单次总扣血 = min(d_hit, 作用球内受击格总剩余血量)，不向球外结转
+    stone_block = for x <- 16..23, y <- 16..23, z <- 16..23, do: {{x, y, z}, 11}
+    s_stone = put_refined_prefab(base_state(props), {12, 0}, stone_block, true)
+    pick = props.tools[1]
+    hit_center = %{micro: {19, 19, 19}, granularity: 1, incarnation: 12, owner: {12, 0}, material: 11}
+    assert {:ok, res_stone} = DamageDistribution.tool_sphere_damage(s_stone, {:character, 1001}, hit_center, pick)
+    assert length(res_stone.dead_micros) == 33
+    assert length(res_stone.rows) == 33
   end
 
   test "C4: 有界微渣清理（≤16 颗孤立碎渣自动清理）绝不误删 ≥17 颗微格的四柱吊脚楼二层、未装页或跨保护区结构" do
@@ -735,7 +746,7 @@ defmodule VoxelRegion.UnifiedDamageAndB1Test do
       cid: 3003,
       gate: self(),
       identity: :fine_p3_e2e,
-      eye: {2.0625, 1.0625, 0.0625},
+      eye: {10.0625, 9.0625, 8.0625},
       tick_us: 16_667,
       refresh: &VoxelRegion.TestSupport.Actor.tool_context/2
     }
@@ -751,7 +762,7 @@ defmodule VoxelRegion.UnifiedDamageAndB1Test do
              World.prefab_intent(w, actor, :voxel_prefab_place_v1, %{
                definition_id: solid_id,
                orientation: 0,
-               anchor: {16, 8, 16},
+               anchor: {80, 72, 80},
                client_intent_seq: 1
              })
 
@@ -759,8 +770,9 @@ defmodule VoxelRegion.UnifiedDamageAndB1Test do
     before_bricks = length(MmoContracts.Voxel.Fine.cells(st0.instances[{n_solid, 0}]))
     assert before_bricks == 168
 
-    # 模拟爆发预留了 500_000_000 mJ（500 kJ）机械预算到 structure_mech_work_mj，爆心紧贴石拱门左下角
-    mech_mj = 500_000_000
+    # 经正式 Bursts.structure_release 与 Momentum.eta_mech（15%）构造 2.5 MJ 爆发（真实冲击波半径 ≈ 6.79 m，机械预算 375 kJ）
+    released_mj = 2_500_000_000
+    mech_mj = round(released_mj * VoxelRegion.Magic.Momentum.eta_mech())
     st_pre_burst =
       put_in(
         st0.thermal,
@@ -768,14 +780,19 @@ defmodule VoxelRegion.UnifiedDamageAndB1Test do
         |> Map.update(:structure_mech_work_mj, mech_mj, &(&1 + mech_mj))
       )
 
-    burst = %{
-      t0_us: 1_000_000,
-      center: {2.0625, 1.0625, 2.0625},
-      radius_m: 1.0,
-      energy_mj: 2_500_000_000,
-      temperature_k: 1200.0,
-      controller: nil
-    }
+    burst =
+      VoxelRegion.World.Bursts.structure_release({99, 0}, {10.0625, 9.0625, 10.0625}, released_mj, 1200.0, 1_000_000)[
+        {:structure, {99, 0}}
+      ]
+      |> Map.put(:controller, nil)
+
+    {burst_keys, _, _} =
+      VoxelRegion.World.Closure.needs(
+        st0,
+        {:burst_shockwave_candidates, {99, 0}, burst, 3003, nil, mech_mj, [], []}
+      )
+
+    assert Enum.any?(burst_keys, fn {level, _} -> level > 0 end)
 
     {:noreply, st_post_burst} =
       World.handle_info(
@@ -800,7 +817,7 @@ defmodule VoxelRegion.UnifiedDamageAndB1Test do
     #    且 HeatCommit.commit_thermal 烧尽归零时彻底删除该 Fine64 砖且无过期损伤行！
     half_wood_row = %{
       definition_id: <<88::256>>,
-      anchor: {16, 8, 16},
+      anchor: {80, 72, 80},
       orientation: 0,
       parent_id: {0, 0},
       component_slot: 0,
@@ -820,10 +837,10 @@ defmodule VoxelRegion.UnifiedDamageAndB1Test do
     st_wood =
       st0
       |> Map.put(:instances, %{{88, 0} => half_wood_row})
-      |> VoxelRegion.World.Edits.put_overlay(0, {2, 0, 2}, {11, MmoContracts.Voxel.Skins.uniform(11)})
+      |> VoxelRegion.World.Edits.put_overlay(0, {10, 8, 10}, {11, MmoContracts.Voxel.Skins.uniform(11)})
       |> put_in([:pages, :fine], VoxelRegion.World.Fine.index_put(VoxelRegion.World.Fine.empty_index(), {88, 0}, half_wood_row))
 
-    {:ok, hit_half, st_wood} = Canonical.fetch_target_at({16, 8, 16}, st_wood)
+    {:ok, hit_half, st_wood} = Canonical.fetch_target_at({80, 72, 80}, st_wood)
     assert hit_half.fine_brick == 0 and hit_half.mass_fraction == 0.5
 
     ignite_tool =
@@ -865,7 +882,7 @@ defmodule VoxelRegion.UnifiedDamageAndB1Test do
 
     inst_after_burn = Map.fetch!(st_after_burn.instances, {88, 0})
     assert MmoContracts.Voxel.Fine.damaged?(inst_after_burn)
-    # bit 0 已清除，仅剩 bit 1（{17, 8, 16}）
+    # bit 0 已清除，仅剩 bit 1（{81, 72, 80}）
     assert MmoContracts.Voxel.Fine.live_mask(inst_after_burn) == <<0b10, 0::504>>
     refute Map.has_key?(st_after_burn.damage, Damage.key(dead_row))
 
@@ -873,7 +890,7 @@ defmodule VoxelRegion.UnifiedDamageAndB1Test do
     protected =
       VoxelRegion.Protection.apply(
         st0.protection,
-        %{{1, 0} => %{holder: {:character, 9999}, min: {2, 2}, max: {3, 3}}}
+        %{{1, 0} => %{holder: {:character, 9999}, min: {10, 10}, max: {11, 11}}}
       )
 
     st_prot = %{st_pre_burst | protection: protected}
@@ -888,8 +905,8 @@ defmodule VoxelRegion.UnifiedDamageAndB1Test do
     assert length(MmoContracts.Voxel.Fine.cells(st_prot_after_player.instances[{n_solid, 0}])) == 168
     assert Map.get(st_prot_after_player.thermal, :anima_radiated_mj, 0) - Map.get(st_prot.thermal, :anima_radiated_mj, 0) == mech_mj
 
-    # 3b) 野外爆心 {1.5, 1.0625, 2.0625} 的无主 :system 爆发（caster_cid: nil）：不得跨保护区边界炸毁 x=2 受保护拱门
-    wild_burst = %{burst | center: {1.5, 1.0625, 2.0625}, radius_m: 1.5}
+    # 3b) 野外爆心 {9.5, 9.0625, 10.0625} 的无主 :system 爆发（caster_cid: nil）：不得跨保护区边界炸毁 x=10 受保护拱门
+    wild_burst = %{burst | center: {9.5, 9.0625, 10.0625}}
 
     {:noreply, st_prot_after_sys} =
       World.handle_info(
@@ -900,7 +917,7 @@ defmodule VoxelRegion.UnifiedDamageAndB1Test do
     assert length(MmoContracts.Voxel.Fine.cells(st_prot_after_sys.instances[{n_solid, 0}])) == 168
 
     # 4) R2-P0-2: 爆发炸毁受热 Fine64 砖时，落盘 txn.thermal 不被旧 thermal 覆写，removed_j > 0 且与内存热账完全一致
-    hot_micro = {16, 8, 16}
+    hot_micro = {80, 72, 80}
     {:ok, hot_hit, st_hot_base} = Canonical.fetch_target_at(hot_micro, st_pre_burst)
     hot_row = Map.put(Canonical.property_state(st_hot_base, hot_hit), :temperature_kelvin, 900.0)
     st_hot = %{st_hot_base | damage: Map.put(st_hot_base.damage, Damage.key(hot_row), hot_row)}
@@ -926,7 +943,7 @@ defmodule VoxelRegion.UnifiedDamageAndB1Test do
         cv: st0.cv,
         seq: st0.seq,
         units_per_micro: st0.material_units_per_micro,
-        box: {{2, 1, 2}, {4, 3, 4}},
+        box: {{10, 9, 10}, {12, 11, 12}},
         cells: %{},
         refined: %{},
         macro_owners: %{},
@@ -934,7 +951,7 @@ defmodule VoxelRegion.UnifiedDamageAndB1Test do
         instances: %{
           {1, 0} => %{
             definition_id: solid_id,
-            anchor: {16, 8, 16},
+            anchor: {80, 72, 80},
             orientation: 0,
             parent_id: {0, 0},
             component_slot: 0,
@@ -953,5 +970,83 @@ defmodule VoxelRegion.UnifiedDamageAndB1Test do
       assert {:reply, {:error, :fine_unsupported}, _} =
                VoxelRegion.World.Parcel.install(st0, "bad-mask-#{:erlang.phash2(bad_mask)}", bad_parcel, {0, 0, 0}, %{}, [])
     end
+  end
+
+  test "非可燃 Fine64 Solid 导热超过耐热阈值时，正式热提交与 flush 持续扣减单砖血量且不回写旧满血" do
+    root =
+      Path.join(
+        System.tmp_dir!(),
+        "fine64-overheat-#{System.pid()}-#{System.unique_integer([:positive])}"
+      )
+
+    File.mkdir_p!(root)
+    on_exit(fn -> File.rm_rf!(root) end)
+    qinglan = Path.expand("../../../deploy/gameplay/qinglan", __DIR__)
+    env = Path.expand("fixtures/combustion/environment-radiation.json", __DIR__)
+    clock = start_supervised!({VoxelRegion.TestSupport.WorldClock, 10_000})
+
+    opts = [
+      source: VoxelRegion.TestSupport.Source,
+      log: VoxelRegion.TestSupport.Log,
+      root: root,
+      name: nil,
+      observer: self(),
+      property_catalog_path: Path.join(qinglan, "properties.json"),
+      prefab_catalog_path: Path.join(qinglan, "prefabs"),
+      gm_tools: true,
+      thermal_environment_path: env,
+      clock: {VoxelRegion.TestSupport.WorldClock, clock},
+      production_materials: [11, 19, 21, 48]
+    ]
+
+    w = start_supervised!({World, opts})
+    assert :ok = VoxelRegion.TestSupport.activate_simulation(w, {{0, 0, 0}, {12, 12, 12}})
+    assert {:ok, _} = World.apply_edits(w, [{{4, 4, 3}, 48}])
+    assert {:ok, n} = World.place_prefab(w, Prefab.Fine.solid_id(), {32, 32, 32}, 0)
+    pulse = Path.join(root, "pulse.json")
+
+    File.write!(
+      pulse,
+      Jason.encode!(%{
+        classification: "Test-only",
+        source_macro: [4, 4, 3],
+        emissivity: 0.0,
+        power_w: 640_000_000.0,
+        energy_j: 320_000_000.0
+      })
+    )
+
+    assert :ok = World.thermal_experiment(w, pulse)
+
+    samples =
+      for _ <- 1..48 do
+        send(w, :thermal_commit)
+
+        Enum.reduce_while(1..500, :timeout, fn _, _ ->
+          if VoxelRegion.TestSupport.simulation_settled?(w) do
+            {:halt, :ok}
+          else
+            Process.sleep(10)
+            {:cont, :timeout}
+          end
+        end)
+        |> then(&assert(&1 == :ok))
+
+        s = VoxelRegion.TestSupport.observe(w, [], {{0, 0, 0}, {1, 1, 1}})
+        cells = for {_, %{owner: {^n, 0}, granularity: 1} = r} <- s.damage, do: r
+        max_k = Enum.max(Enum.map(cells, & &1.temperature_kelvin), fn -> 0.0 end)
+        min_hp = Enum.min(Enum.map(cells, &(&1.hp / &1.max_hp)), fn -> 1.0 end)
+        {max_k, min_hp}
+      end
+
+    assert Enum.any?(samples, fn {k, _} -> k > 1600.0 end)
+
+    remaining =
+      case :sys.get_state(w).instances[{n, 0}] do
+        nil -> 0
+        row -> length(MmoContracts.Voxel.Fine.cells(row))
+      end
+
+    assert Enum.any?(samples, fn {_, ratio} -> ratio < 1.0 end) or remaining < 168
   end
 end

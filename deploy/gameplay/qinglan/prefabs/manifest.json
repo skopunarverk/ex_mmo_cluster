@@ -22,5 +22,37 @@
   {
     "file": "fine64_solid_alt.vxpd",
     "name": "阶梯石墩"
+  },
+  {
+    "file": "fine64_belfry_corner_y0.vxpd",
+    "name": "星盘钟亭·螺旋柱基座"
+  },
+  {
+    "file": "fine64_belfry_corner_y1.vxpd",
+    "name": "星盘钟亭·螺旋柱与街灯"
+  },
+  {
+    "file": "fine64_belfry_corner_y2.vxpd",
+    "name": "星盘钟亭·玫瑰拱肩挑檐"
+  },
+  {
+    "file": "fine64_belfry_arch_y2.vxpd",
+    "name": "星盘钟亭·尖券三叶拱冠"
+  },
+  {
+    "file": "fine64_belfry_astral_y2.vxpd",
+    "name": "星盘钟亭·悬吊浑天星盘钟"
+  },
+  {
+    "file": "fine64_belfry_corner_y3.vxpd",
+    "name": "星盘钟亭·哥特角尖塔"
+  },
+  {
+    "file": "fine64_belfry_dome_y3.vxpd",
+    "name": "星盘钟亭·鱼鳞肋拱花窗"
+  },
+  {
+    "file": "fine64_belfry_spire_y3.vxpd",
+    "name": "星盘钟亭·采光亭星月尖塔"
   }
 ]

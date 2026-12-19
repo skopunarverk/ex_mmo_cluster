@@ -1060,4 +1060,35 @@ defmodule VoxelRegion.PageOnDemandTest do
     chunks = VoxelRegion.CollisionSource.project_region_bytes({0, 0, 0}, bytes, 2_097_152)
     assert Enum.any?(chunks, &(&1.coord == {0, 0, 0} and &1.n == 128))
   end
+
+  test "切点后无关后缀重放触发同步装入非 home 页时，必须追齐 Fine64 归属页", c do
+    stop_supervised!(World)
+    qinglan = Path.expand("../../../deploy/gameplay/qinglan", __DIR__)
+    solid_id = VoxelRegion.Prefab.Fine.solid_id()
+
+    opts =
+      Keyword.merge(c.opts,
+        property_catalog_path: Path.join(qinglan, "properties.json"),
+        prefab_catalog_path: Path.join(qinglan, "prefabs"),
+        production_materials: [11]
+      )
+
+    c = %{c | opts: opts}
+    w = start_supervised!({World, opts})
+    assert {:ok, n} = World.place_prefab(w, solid_id, {-4, 8, 8}, 0)
+    assert :ok = World.compact(w)
+    # 区域 {1,0,0} 的后缀重放 27 邻域包含非归属页 {0,0,0}，但不直接包含归属页 {-1,0,0}
+    assert {:ok, _} = World.apply_edits(w, [{{96, 32, 32}, 11}])
+
+    look = fn pid ->
+      %{hits: [hit]} = World.sight_snapshot(pid, {0.4375, 1.0625, 0.8125}, [{{0.0, 0.0, 1.0}, 0.375}])
+      hit && hit.target.owner
+    end
+
+    assert look.(w) == {n, 0}
+    w = restart(c)
+    assert resident?(w, {0, {0, 0, 0}})
+    assert resident?(w, {0, {-1, 0, 0}})
+    assert look.(w) == {n, 0}
+  end
 end

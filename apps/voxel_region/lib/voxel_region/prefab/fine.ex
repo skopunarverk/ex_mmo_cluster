@@ -5,14 +5,32 @@ defmodule VoxelRegion.Prefab.Fine do
   @decor_asset Path.expand("../../../../../deploy/gameplay/qinglan/prefabs/fine64_decor.vxpd", __DIR__)
   @solid_asset Path.expand("../../../../../deploy/gameplay/qinglan/prefabs/fine64_solid.vxpd", __DIR__)
   @solid_alt_asset Path.expand("../../../../../deploy/gameplay/qinglan/prefabs/fine64_solid_alt.vxpd", __DIR__)
+  @belfry_files [
+    "fine64_belfry_corner_y0.vxpd",
+    "fine64_belfry_corner_y1.vxpd",
+    "fine64_belfry_corner_y2.vxpd",
+    "fine64_belfry_arch_y2.vxpd",
+    "fine64_belfry_astral_y2.vxpd",
+    "fine64_belfry_corner_y3.vxpd",
+    "fine64_belfry_dome_y3.vxpd",
+    "fine64_belfry_spire_y3.vxpd"
+  ]
+  @belfry_assets Enum.map(@belfry_files, &Path.expand("../../../../../deploy/gameplay/qinglan/prefabs/#{&1}", __DIR__))
   @external_resource @decor_asset
   @external_resource @solid_asset
   @external_resource @solid_alt_asset
+  for path <- @belfry_assets do
+    @external_resource path
+  end
 
   @decor_id :crypto.hash(:sha256, File.read!(@decor_asset))
   @solid_id :crypto.hash(:sha256, File.read!(@solid_asset))
   @solid_alt_id :crypto.hash(:sha256, File.read!(@solid_alt_asset))
-  @official_ids Enum.sort([@decor_id, @solid_id, @solid_alt_id])
+  @belfry_ids Map.new(@belfry_files, fn file ->
+    path = Path.expand("../../../../../deploy/gameplay/qinglan/prefabs/#{file}", __DIR__)
+    {file, :crypto.hash(:sha256, File.read!(path))}
+  end)
+  @official_ids Enum.sort([@decor_id, @solid_id, @solid_alt_id | Map.values(@belfry_ids)])
   @official_set MapSet.new(@official_ids)
   @source_digest :crypto.hash(:sha256, IO.iodata_to_binary(@official_ids))
 
@@ -24,6 +42,9 @@ defmodule VoxelRegion.Prefab.Fine do
 
   @doc "官方 Solid 替换件原文身份。"
   def solid_alt_id, do: @solid_alt_id
+
+  @doc "按文件名读取官方星盘玫瑰钟亭分叶原文身份。"
+  def belfry_id(file), do: Map.fetch!(@belfry_ids, file)
 
   @doc "本次构建冻结的全部官方 Fine 原文身份列表（有序）。"
   def ids, do: @official_ids

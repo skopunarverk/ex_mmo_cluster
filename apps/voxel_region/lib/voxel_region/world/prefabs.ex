@@ -835,7 +835,7 @@ defmodule VoxelRegion.World.Prefabs do
         groups = Prefab.attachments(definition, anchor, orientation, before.seq + 1)
         slots = Enum.flat_map(groups, & &1.slots)
 
-        if Enum.any?(slots, &Map.has_key?(next.attachments, &1)) do
+        if AttachmentOps.slots_occupied?(next, slots) do
           {:reply, {:error, :occupied}, before}
         else
           next =

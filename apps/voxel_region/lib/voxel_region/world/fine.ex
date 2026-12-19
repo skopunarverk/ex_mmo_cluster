@@ -455,7 +455,7 @@ defmodule VoxelRegion.World.Fine do
       case Map.fetch(s.instances, id) do
         {:ok, %{fine: f} = old_row} ->
           old_regions = core_regions(old_row)
-          old_macros = macros(old_row)
+          removed_macros = Prefabs.footprint_macros(Enum.map(list, &{&1.micro, 0}))
           <<def_bits::little-512>> = f.mask
 
           <<cur_dm::little-512>> =
@@ -481,10 +481,10 @@ defmodule VoxelRegion.World.Fine do
             end
 
           next_s =
-            Enum.reduce(old_macros, Pages.touch(next_s, id), &Pages.wrote(&2, &1))
+            Enum.reduce(removed_macros, Pages.touch(next_s, id), &Pages.wrote(&2, &1))
 
           reg_keys = Enum.uniq(old_regions ++ new_regions) |> Enum.map(&{0, &1})
-          {next_s, reg_keys ++ keys_acc, old_macros ++ macros_acc}
+          {next_s, reg_keys ++ keys_acc, removed_macros ++ macros_acc}
 
         _ ->
           {s, keys_acc, macros_acc}
@@ -649,22 +649,28 @@ defmodule VoxelRegion.World.Fine do
   defp settle(before, next, sight_state, key, cells, actor, deltas) do
     mats = Map.keys(deltas)
     primary_mat = cells |> hd() |> elem(1)
+    creative? = VoxelRegion.World.ProfileGate.creative_supply?(before)
 
     with true <- Enum.all?(mats, &(&1 in before.production_materials)) || {:error, :unknown_resource},
          {:ok, micro} <- visible(sight_state, actor.eye, cells),
          true <-
-           Enum.all?(deltas, fn {m, d} ->
-             Production.balance_state(before, actor.cid, m).balance + d >= 0
-           end) || {:error, :insufficient_material} do
+           creative? or
+             Enum.all?(deltas, fn {m, d} ->
+               Production.balance_state(before, actor.cid, m).balance + d >= 0
+             end) || {:error, :insufficient_material} do
       {next, paid_balances} =
-        Enum.reduce(deltas, {next, %{}}, fn
-          {_m, 0}, acc ->
-            acc
+        if creative? do
+          {next, %{}}
+        else
+          Enum.reduce(deltas, {next, %{}}, fn
+            {_m, 0}, acc ->
+              acc
 
-          {m, d}, {s, balances} ->
-            {s, %{material_balances: b}} = Production.settle_material(s, actor.cid, m, d)
-            {s, Map.merge(balances, b)}
-        end)
+            {m, d}, {s, balances} ->
+              {s, %{material_balances: b}} = Production.settle_material(s, actor.cid, m, d)
+              {s, Map.merge(balances, b)}
+          end)
+        end
 
       paid = if map_size(paid_balances) == 0, do: %{}, else: %{material_balances: paid_balances}
       target = %{micro: micro, material: primary_mat, owner: key, granularity: 1}
