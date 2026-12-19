@@ -11,9 +11,19 @@ sha = fn bytes -> hex.(:crypto.hash(:sha256, bytes)) end
 furnace = "stone_smelting_furnace.vxpd"
 
 roots = [
-  {"stone_hearth_forge.vxpd", "石砌熔炼锻炉", 24},
-  {"ore_wash_sluice.vxpd", "简易洗矿溜槽", 49},
-  {furnace, "石砌熔炼锻炉（作业版）", 24}
+  {"stone_hearth_forge.vxpd", "石砌熔炼锻炉", 24, 1, 0},
+  {"ore_wash_sluice.vxpd", "简易洗矿溜槽", 49, 1, 0},
+  {furnace, "石砌熔炼锻炉（作业版）", 24, 1, 0},
+  {"dag_sub_chamfer_pillar.vxpd", "奇观构件·精琢倒角石木立柱", 49, 1, 0},
+  {"dag_sub_fluted_marble_pillar.vxpd", "奇观构件·鎏金凹槽石雕立柱", 47, 1, 0},
+  {"dag_sub_gothic_arch_span.vxpd", "奇观构件·哥特木石尖拱跨梁", 47, 1, 0},
+  {"dag_sub_walkable_stair.vxpd", "奇观构件·八阶礼仪缓坡石阶", 47, 1, 0},
+  {"dag_sub_stained_lancet_bay.vxpd", "奇观构件·彩绘花窗尖拱墙段", 50, 1, 0},
+  {"dag_guild_arcade_kiosk.vxpd", "行会拱廊陈列亭", 48, 3, 6},
+  {"dag_mod_grand_stairway.vxpd", "奇观模块·四级礼仪大阶梯组", 46, 2, 4},
+  {"dag_mod_cloister_wing.vxpd", "奇观模块·哥特彩窗回廊翼楼", 47, 4, 4},
+  {"dag_mod_spire_tower.vxpd", "奇观模块·飞扶壁彩窗钟楼高塔", 48, 3, 4},
+  {"dag_wonder_celestial_sanctum.vxpd", "星穹回廊大圣堂奇观", 51, 8, 8}
 ]
 
 fines = [
@@ -27,7 +37,11 @@ fines = [
   {"fine64_belfry_astral_y2.vxpd", "星盘钟亭·悬吊浑天星盘钟", Prefab.Fine.belfry_id("fine64_belfry_astral_y2.vxpd"), %{10 => 635, 18 => 2453, 48 => 2383, 91 => 1092}, 147, 0},
   {"fine64_belfry_corner_y3.vxpd", "星盘钟亭·哥特角尖塔", Prefab.Fine.belfry_id("fine64_belfry_corner_y3.vxpd"), %{18 => 132, 47 => 2936, 48 => 2508, 49 => 836}, 39, 0},
   {"fine64_belfry_dome_y3.vxpd", "星盘钟亭·鱼鳞肋拱花窗", Prefab.Fine.belfry_id("fine64_belfry_dome_y3.vxpd"), %{10 => 916, 18 => 176, 47 => 3684, 48 => 6888, 49 => 2892}, 96, 0},
-  {"fine64_belfry_spire_y3.vxpd", "星盘钟亭·采光亭星月尖塔", Prefab.Fine.belfry_id("fine64_belfry_spire_y3.vxpd"), %{10 => 306, 18 => 1618, 47 => 11062, 48 => 9639, 49 => 2592}, 179, 0}
+  {"fine64_belfry_spire_y3.vxpd", "星盘钟亭·采光亭星月尖塔", Prefab.Fine.belfry_id("fine64_belfry_spire_y3.vxpd"), %{10 => 306, 18 => 1618, 47 => 11062, 48 => 9639, 49 => 2592}, 179, 0},
+  {"fine64_alchemist_lectern.vxpd", "炼金星象典籍台", Prefab.Fine.belfry_id("fine64_alchemist_lectern.vxpd"), %{18 => 735, 47 => 871, 48 => 882, 49 => 3020, 91 => 300}, 82, 1},
+  {"fine64_equatorial_sundial.vxpd", "赤道日晷罗盘石座", Prefab.Fine.belfry_id("fine64_equatorial_sundial.vxpd"), %{10 => 3904, 12 => 1196, 18 => 1056, 47 => 8472, 48 => 10142, 91 => 88}, 138, 0},
+  {"fine64_griffin_pedestal.vxpd", "狮鹫纹章守卫雕像·基座", Prefab.Fine.belfry_id("fine64_griffin_pedestal.vxpd"), %{10 => 7638, 12 => 27350, 18 => 976, 46 => 16656, 47 => 31992, 48 => 17854, 91 => 60}, 302, 0},
+  {"fine64_griffin_statue.vxpd", "狮鹫纹章守卫雕像·展翼身", Prefab.Fine.belfry_id("fine64_griffin_statue.vxpd"), %{10 => 6498, 12 => 2920, 18 => 2930, 47 => 19548, 48 => 1034, 91 => 114}, 206, 0}
 ]
 ore_sense = VoxelRegion.World.Items.starter_prospect_tool()
 
@@ -502,15 +516,18 @@ for {file, fine_name, expected_id, expected_counts, expected_bricks, expected_fl
 end
 true = system == MapSet.new(published, & &1.id)
 
-for {{file, name, core}, root} <- Enum.zip(roots, published) do
+for {{file, name, core, expected_closure, expected_children}, root} <- Enum.zip(roots, published) do
   %{id: id, name: ^name, publisher: 0} = root
   descriptor = Map.fetch!(catalog, id)
   true = Path.basename(descriptor.source) == file
-  {:ok, [^id]} = Catalog.closure(catalog, [id])
+  {:ok, closure_ids} = Catalog.closure(catalog, [id])
+  ^expected_closure = length(closure_ids)
+  true = id in closure_ids
   {:ok, bytes} = Catalog.read(descriptor)
-  {:ok, %{children: [], macro_cells: cells}} = Prefab.decode(bytes)
-  true = Enum.any?(cells, fn {_, m} -> m == core end)
-  IO.puts("VXPD #{file} #{hex.(id)}")
+  {:ok, %{children: children, cells: micros, macro_cells: macros}} = Prefab.decode(bytes)
+  ^expected_children = length(children)
+  true = Enum.any?(macros ++ micros, fn {_, m} -> m == core end)
+  IO.puts("VXPD #{file} #{hex.(id)} closure=#{expected_closure} children=#{expected_children}")
 end
 
 # 包摘要为按相对路径升序排列的 sha256sum 清单（含末尾 LF）的 SHA-256。

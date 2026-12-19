@@ -13,7 +13,11 @@ defmodule VoxelRegion.Prefab.Fine do
     "fine64_belfry_astral_y2.vxpd",
     "fine64_belfry_corner_y3.vxpd",
     "fine64_belfry_dome_y3.vxpd",
-    "fine64_belfry_spire_y3.vxpd"
+    "fine64_belfry_spire_y3.vxpd",
+    "fine64_alchemist_lectern.vxpd",
+    "fine64_equatorial_sundial.vxpd",
+    "fine64_griffin_pedestal.vxpd",
+    "fine64_griffin_statue.vxpd"
   ]
   @belfry_assets Enum.map(@belfry_files, &Path.expand("../../../../../deploy/gameplay/qinglan/prefabs/#{&1}", __DIR__))
   @external_resource @decor_asset

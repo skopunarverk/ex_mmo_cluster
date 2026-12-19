@@ -12,6 +12,46 @@
     "name": "石砌熔炼锻炉（作业版）"
   },
   {
+    "file": "dag_sub_chamfer_pillar.vxpd",
+    "name": "奇观构件·精琢倒角石木立柱"
+  },
+  {
+    "file": "dag_sub_fluted_marble_pillar.vxpd",
+    "name": "奇观构件·鎏金凹槽石雕立柱"
+  },
+  {
+    "file": "dag_sub_gothic_arch_span.vxpd",
+    "name": "奇观构件·哥特木石尖拱跨梁"
+  },
+  {
+    "file": "dag_sub_walkable_stair.vxpd",
+    "name": "奇观构件·八阶礼仪缓坡石阶"
+  },
+  {
+    "file": "dag_sub_stained_lancet_bay.vxpd",
+    "name": "奇观构件·彩绘花窗尖拱墙段"
+  },
+  {
+    "file": "dag_guild_arcade_kiosk.vxpd",
+    "name": "行会拱廊陈列亭"
+  },
+  {
+    "file": "dag_mod_grand_stairway.vxpd",
+    "name": "奇观模块·四级礼仪大阶梯组"
+  },
+  {
+    "file": "dag_mod_cloister_wing.vxpd",
+    "name": "奇观模块·哥特彩窗回廊翼楼"
+  },
+  {
+    "file": "dag_mod_spire_tower.vxpd",
+    "name": "奇观模块·飞扶壁彩窗钟楼高塔"
+  },
+  {
+    "file": "dag_wonder_celestial_sanctum.vxpd",
+    "name": "星穹回廊大圣堂奇观"
+  },
+  {
     "file": "fine64_decor.vxpd",
     "name": "青石拱门"
   },
@@ -54,5 +94,21 @@
   {
     "file": "fine64_belfry_spire_y3.vxpd",
     "name": "星盘钟亭·采光亭星月尖塔"
+  },
+  {
+    "file": "fine64_alchemist_lectern.vxpd",
+    "name": "炼金星象典籍台"
+  },
+  {
+    "file": "fine64_equatorial_sundial.vxpd",
+    "name": "赤道日晷罗盘石座"
+  },
+  {
+    "file": "fine64_griffin_pedestal.vxpd",
+    "name": "狮鹫纹章守卫雕像·基座"
+  },
+  {
+    "file": "fine64_griffin_statue.vxpd",
+    "name": "狮鹫纹章守卫雕像·展翼身"
   }
 ]
