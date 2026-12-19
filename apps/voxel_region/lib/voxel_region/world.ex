@@ -243,7 +243,10 @@ defmodule VoxelRegion.World do
     default_concurrency = max(1, min(div(System.schedulers_online(), 2), 4))
 
     missing
-    |> Task.async_stream(fn {level, region} -> source.ensure(source_state, level, region) end,
+    |> Task.async_stream(
+      fn {level, region} ->
+        VoxelRegion.ServeGate.run(fn -> source.ensure(source_state, level, region) end)
+      end,
       max_concurrency: Application.get_env(:voxel_region, :generation_concurrency, default_concurrency),
       ordered: false,
       timeout: :infinity
@@ -286,9 +289,11 @@ defmodule VoxelRegion.World do
     keys
     |> Task.async_stream(
       fn {level, region} = key ->
-        with {:ok, bytes, _header} <- source.read(source_state, level, region),
-             {:ok, payload} <- Payload.decode(bytes),
-             do: {:decoded, key, payload}
+        VoxelRegion.ServeGate.run(fn ->
+          with {:ok, bytes, _header} <- source.read(source_state, level, region),
+               {:ok, payload} <- Payload.decode(bytes),
+               do: {:decoded, key, payload}
+        end)
       end,
       ordered: false,
       timeout: :infinity
@@ -810,6 +815,13 @@ defmodule VoxelRegion.World do
         {:beacon_check_destination, cid, beacon_id, opts},
         300_000
       )
+
+  @doc """
+  只读查询指定局部脚下坐标是否为有热容的未细分整宏格，并按本世界保护区判定角色写权；
+  供浮空岛等外部实体域向主世界施法提供真实落脚点与本域保护裁决（不跨 World 提交事务）。
+  """
+  def footing_at(server, actor, {_, _, _} = local_feet),
+    do: VoxelRegion.World.PageLoad.call(server, {:footing_at, actor, local_feet}, 60_000)
 
   @doc "全局系统功能：同一事务位置下的指定角色余额与格占用投影；detail=:micro 增加细化格精确坐标，不读取热/液体模拟状态。"
   def material_snapshot(server, characters, cells, detail \\ :summary)
@@ -2045,9 +2057,10 @@ defmodule VoxelRegion.World do
     )
 
     state = Thermal.touch_loaded(state, loaded)
+    state = if ready == [], do: state, else: Liquids.schedule_liquid(state)
+    state = if keys != [], do: VoxelRegion.World.Residency.relieve_pressure(state), else: state
 
-    {:reply, {:ok, length(loaded)},
-     if(ready == [], do: state, else: Liquids.schedule_liquid(state))}
+    {:reply, {:ok, length(loaded)}, state}
   end
 
   defp call({:page_commit, task}, _from, state) do
@@ -2347,6 +2360,9 @@ defmodule VoxelRegion.World do
       Enum.map_reduce(cells, state, fn cell, s ->
         {:ok, {material, _}, s} = Canonical.cell_value(s, 0, cell)
         refined = Map.get(s.refined, cell, RefinedSlots.empty())
+        fine_slots = VoxelRegion.World.Fine.solid_slots_at(s, cell)
+        sub_slots = if map_size(fine_slots) > 0, do: fine_slots, else: RefinedSlots.to_map(refined)
+        has_sub? = map_size(sub_slots) > 0
 
         slots =
           sub_slots
@@ -2355,9 +2371,6 @@ defmodule VoxelRegion.World do
           |> Enum.map(fn {{m, {birth, occurrence} = owner}, values} ->
             # placed_by：放下这个实例的角色 cid（实例记录里的同一份溯源；作者放置或旧实例为 nil）。
             %{
-        fine_slots = VoxelRegion.World.Fine.solid_slots_at(s, cell)
-        sub_slots = if map_size(fine_slots) > 0, do: fine_slots, else: RefinedSlots.to_map(refined)
-        has_sub? = map_size(sub_slots) > 0
               material: m,
               instance: [birth, occurrence],
               count: length(values),
@@ -2786,6 +2799,22 @@ defmodule VoxelRegion.World do
   defp call({:beacon_check_destination, cid, beacon_id, opts}, _, state) do
     {result, state} = VoxelRegion.World.Beacons.check_destination(state, cid, beacon_id, opts)
     {:reply, result, state}
+  end
+
+  defp call({:footing_at, actor, {fx, fy, fz} = local_feet}, _, state) do
+    cell = {floor(fx), floor(fy + 0.5) - 1, floor(fz)}
+    state = Edits.ensure_sources(state, [cell])
+
+    case Canonical.foot_target(state, %{feet: local_feet}) do
+      {:ok, foot, state} ->
+        writable =
+          Access.writable?(Access.character_principal(actor), state.protection, [Damage.macro(foot)])
+
+        {:reply, {:ok, %{material: foot.material, writable: writable}}, state}
+
+      {:error, reason, state} ->
+        {:reply, {:error, reason}, state}
+    end
   end
 
   defp call({:liquid_fill, cid, key, material, seed, level_y, max_cells} = message, from, state) do
@@ -3283,7 +3312,7 @@ defmodule VoxelRegion.World do
       from: from,
       seq: state.seq,
       properties: state.properties,
-      cursor: VoxelRegion.World.WindowSnapshot.freeze(state, box)
+      cursor: VoxelRegion.World.WindowSnapshot.freeze(state, box, opts)
     }
 
     send(
@@ -4386,6 +4415,8 @@ defmodule VoxelRegion.World do
         do: {:character, caster_cid},
         else: :system
 
+    fracture_radius_m = min(burst.radius_m, VoxelRegion.World.Bursts.radius_m(fallback_mj))
+
     blast =
       VoxelRegion.World.DamageDistribution.blast_targets(
         state,
@@ -4410,8 +4441,6 @@ defmodule VoxelRegion.World do
 
       thermal =
         state.thermal
-    fracture_radius_m = min(burst.radius_m, VoxelRegion.World.Bursts.radius_m(fallback_mj))
-
         |> refund_burst_mech_to_radiation(unspent_mj)
         |> then(fn th ->
           if unspent_mj > 0, do: Thermal.ledger(th, :burst_mech_fallback_j, unspent_mj / 1000), else: th

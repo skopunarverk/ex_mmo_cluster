@@ -1421,12 +1421,20 @@ defmodule VoxelRegion.World.Casting do
     end
   end
 
-  @doc "在已授权的脚下宏格结算施法或供能溢出废热（J）。"
+  @doc "在已授权的脚下宏格结算施法或供能溢出废热（J）；外部实体域（如浮空岛）脚格不在主世界热网格中，仅记入总账保持守恒、不向空气格写入空热源。"
+  def cast_waste(thermal, %{external_domain: true}, energy) when energy > 0,
+    do: Thermal.ledger(thermal, :cast_waste_j, energy)
+
+  def cast_waste(thermal, %{external_domain: true}, _energy), do: thermal
+
   def cast_waste(thermal, foot, energy),
     do: thermal |> Thermal.deposit_heat(foot, energy) |> Thermal.ledger(:cast_waste_j, energy)
 
   # Q8 冷端口排热：把 |E_th0| + W_cold 排到施法者脚下格（施法者/环境/结构三方严格零和）。
   defp cast_cold_reject(thermal, _foot, energy) when energy <= 0, do: thermal
+
+  defp cast_cold_reject(thermal, %{external_domain: true}, energy),
+    do: Thermal.ledger(thermal, :cast_cold_reject_j, energy)
 
   defp cast_cold_reject(thermal, foot, energy),
     do:
@@ -1454,6 +1462,10 @@ defmodule VoxelRegion.World.Casting do
       {:error, reason} -> {:error, reason}
       {:error, reason, _} -> {:error, reason}
     end
+  end
+
+  defp authorize_formation(_state, _actor, %{external_domain: true, external_writable: writable?}, _effect) do
+    if writable?, do: :ok, else: {:error, :protected_region}
   end
 
   defp authorize_formation(state, actor, foot, effect) do

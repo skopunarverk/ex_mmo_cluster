@@ -3,7 +3,7 @@ defmodule VoxelRegion.ServeOffloadTest do
   只测试（2.2）：证明 `World.serve/2` 将冷 `:source` 与 `:terrain` 区域的源读取、解码与编码完全移出 `VoxelRegion.World` 进程，
   不阻塞 World 的实时响应，且输出字节与 `Payloads.payload_bytes/3` 一致、在途编辑失效不污染缓存。
   """
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias MmoContracts.Voxel.{Codec, Payload}
   alias VoxelRegion.{OverlayLog, World}
@@ -158,5 +158,93 @@ defmodule VoxelRegion.ServeOffloadTest do
     refute Task.yield(waiter, 40)
     Process.exit(holder, :kill)
     assert :ok == Task.await(waiter, 1_000)
+  end
+
+  defmodule CountingEnsureSource do
+    @moduledoc "只测试替身：在 ensure/3 中统计并发进入数，验证 World.prepare/ensure_source 受全局 ServeGate 限流。"
+    def open(opts) do
+      {:ok,
+       %{
+         cv: 0x1234_5678_9ABC_DEF1,
+         root: Keyword.fetch!(opts, :root),
+         active: Keyword.fetch!(opts, :active),
+         max_active: Keyword.fetch!(opts, :max_active)
+       }}
+    end
+
+    def content_version(s), do: s.cv
+    def world_dir(s), do: s.root
+    def generated(_s), do: 0
+
+    def ensure(s, _level, _region) do
+      now = :atomics.add_get(s.active, 1, 1)
+      update_max(s.max_active, now)
+      Process.sleep(30)
+      :atomics.sub(s.active, 1, 1)
+      :ok
+    end
+
+    def read(s, level, region) do
+      cells = :binary.copy(<<0::16-little>>, 66 * 66 * 66)
+      payload = %Payload{level: level, region: region, cells: cells}
+      bytes = Payload.encode(payload, %{}, 0, s.cv)
+      {:ok, header} = Codec.decode_payload_header(bytes)
+      {:ok, bytes, header}
+    end
+
+    defp update_max(ref, val) do
+      cur = :atomics.get(ref, 1)
+
+      if val > cur do
+        case :atomics.compare_exchange(ref, 1, cur, val) do
+          :ok -> :ok
+          _ -> update_max(ref, val)
+        end
+      end
+    end
+  end
+
+  # 回归（2026-12-19 线上 HTTP 13.3 s / thermal_sim 9.84 s 尖峰）：
+  # 多路并发 serve 的 ensure_source 冷生成未经过全局 ServeGate，打满 1.8 vCPU 容器 DirtyCpu 引发 CFS 限流。
+  test "并发 serve 的 ensure_source 冷生成受全局 ServeGate 并发上限约束" do
+    root = Path.join(System.tmp_dir!(), "serve-gate-ensure-#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(root) end)
+    active = :atomics.new(1, signed: true)
+    max_active = :atomics.new(1, signed: true)
+
+    start_supervised!({VoxelRegion.ServeGate, name: VoxelRegion.ServeGate, limit: 1})
+
+    world =
+      start_supervised!(
+        {World,
+         name: nil,
+         source: CountingEnsureSource,
+         active: active,
+         max_active: max_active,
+         log: OverlayLog.Ephemeral,
+         root: root}
+      )
+
+    cv = World.content_version(world)
+
+    req1 =
+      Codec.encode_request(cv, [
+        %{level: 0, region: {10, 0, 0}, have_seq: 0, have_hash: 0},
+        %{level: 0, region: {11, 0, 0}, have_seq: 0, have_hash: 0}
+      ])
+      |> IO.iodata_to_binary()
+
+    req2 =
+      Codec.encode_request(cv, [
+        %{level: 0, region: {12, 0, 0}, have_seq: 0, have_hash: 0},
+        %{level: 0, region: {13, 0, 0}, have_seq: 0, have_hash: 0}
+      ])
+      |> IO.iodata_to_binary()
+
+    t1 = Task.async(fn -> World.serve(world, req1) end)
+    t2 = Task.async(fn -> World.serve(world, req2) end)
+    assert {:ok, _} = Task.await(t1, 5_000)
+    assert {:ok, _} = Task.await(t2, 5_000)
+    assert :atomics.get(max_active, 1) == 1
   end
 end

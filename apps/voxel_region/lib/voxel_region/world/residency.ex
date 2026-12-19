@@ -213,6 +213,83 @@ defmodule VoxelRegion.World.Residency do
   @doc "显式维护入口（`World.maintain_residency/1`）：立即执行一次驻留闭包评估与退页，不因在途装页推迟、不等工作集窗口或采样周期。"
   def maintain_immediate(state), do: maintain_now(put_in(state.residency.wanted, false), 0, nil)
 
+  @doc """
+  内存水线即时减压：大装页任务在途时若容器/进程常驻内存触达 `pressure_bytes`，立即退休与当前在途任务无关的
+  干净空闲驻留页并触发进程 GC，严禁退休当前在途装页任务的 `staged` 与 `pending` 页，防止高密度大城装页触发 cgroup OOM。
+  未配置水线、未达水线或处于 `Ephemeral` 沙盒时零成本直返。
+  """
+  def relieve_pressure(%{log: {VoxelRegion.OverlayLog.Ephemeral, _}} = state), do: state
+
+  def relieve_pressure(%{residency: %{pressure_bytes: pressure, memory_fun: memory_fun}} = state)
+      when is_integer(pressure) and pressure > 0 do
+    if memory_fun.() < pressure do
+      state
+    else
+      started = System.monotonic_time(:microsecond)
+
+      with {:ok, required, reasons} when required != :all <- required(state),
+           {:ok, blocked} <- Pages.residency_closure(state, persistence_pages(state), []) do
+        resident =
+          if state.resident == :all,
+            do: MapSet.union(Pages.loaded_keys(state), required),
+            else: state.resident
+
+        in_flight =
+          MapSet.union(state.page_load.staged, MapSet.new(Map.keys(state.page_load.pending)))
+
+        candidates =
+          resident
+          |> MapSet.difference(required)
+          |> MapSet.difference(blocked)
+          |> MapSet.difference(in_flight)
+
+        count = MapSet.size(candidates)
+
+        if count == 0 do
+          state
+        else
+          state = %{state | resident: resident} |> Pages.retire(candidates) |> Thermal.release_residency(candidates)
+          :erlang.garbage_collect(self())
+
+          Logger.info(
+            "voxel_page_retire_pressure pages=#{count} resident=#{MapSet.size(state.resident)} " <>
+              "in_flight=#{MapSet.size(in_flight)} published=#{state.page_store.published} " <>
+              "evaluate_us=#{System.monotonic_time(:microsecond) - started}"
+          )
+
+          now = if state.residency.sample_ms > 0, do: Clock.monotonic(state), else: nil
+
+          %{
+            state
+            | residency: %{
+                state.residency
+                | wanted: false,
+                  sampled_at: now,
+                  evaluations: state.residency.evaluations + 1,
+                  retired_pages: state.residency.retired_pages + count,
+                  idle: Map.drop(state.residency.idle, MapSet.to_list(candidates)),
+                  last: %{
+                    status: :ready,
+                    required_pages: MapSet.size(required),
+                    reasons: reasons,
+                    persistent_blocked_pages: MapSet.size(blocked),
+                    retired_last: count,
+                    pressure_evicted: count,
+                    cap_evicted: 0,
+                    resident_pages: MapSet.size(state.resident),
+                    evaluate_us: System.monotonic_time(:microsecond) - started
+                  }
+              }
+          }
+        end
+      else
+        _ -> state
+      end
+    end
+  end
+
+  def relieve_pressure(state), do: state
+
   # 临时内存沙盒（`OverlayLog.Ephemeral`）无持久化页存储，内存页即为唯一真值；
   # 严禁退休任何页，否则重读 `Ephemeral.read_pages/3` 返回空导致已提交体素在 τ 窗口后静默丢失。
   defp maintain_now(%{log: {VoxelRegion.OverlayLog.Ephemeral, _}} = state, _idle_ms, _now) do

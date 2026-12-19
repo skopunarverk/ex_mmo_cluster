@@ -66,6 +66,25 @@ defmodule VoxelRegion.FloatingIslandF2F3Test do
       assert Payload.skin_stats(l5_payload).maps_bytes == 0
     end
 
+    # 回归（2026-12-19 浮空岛冷区并发重复生成）：同 BEAM 内多协程并发读同一冷混合区只执行一次 NIF 生成。
+    test "FloatingIslandStore 同区并发冷读经 ETS 锁去重，只生成一次" do
+      {:ok, store} =
+        FloatingIslandStore.open(
+          root: Path.join(System.tmp_dir!(), "fi_dedup_#{System.unique_integer([:positive])}")
+        )
+
+      on_exit(fn -> File.rm_rf!(store.root) end)
+
+      tasks =
+        for _ <- 1..4 do
+          Task.async(fn -> FloatingIslandStore.read(store, 0, {0, 0, 0}) end)
+        end
+
+      results = Enum.map(tasks, &Task.await(&1, 15_000))
+      assert Enum.all?(results, &match?({:ok, _, _}, &1))
+      assert FloatingIslandStore.generated(store) == 1
+    end
+
     test "WorldRegistry 可并行托管 main 与 galaxia 两个独立 World，编辑完全隔离，退出后自动摘除", %{
       root: root
     } do

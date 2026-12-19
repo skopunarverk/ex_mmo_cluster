@@ -399,12 +399,13 @@ defmodule VoxelRegion.World.PageLoad do
   World 的 `{:page_stage, task, keys, units, ready}`：只装入发令牌时已归该任务的页；`keys` 保留批次观测接口。`ready`（粗层页与不带树身份 /
   引用的 L0 页，单元已全部装完）随本批标驻留、不再占住（`Pages.ready_batches/2`）。返回 `{state, 装入的属性行, 标驻留的页}`。
   """
-  def stage(state, task, _keys, units, ready) do
+  def stage(state, task, keys, units, ready) do
     ref = owner(state, task)
     mine = for {key, ^ref} <- state.page_load.pending, into: MapSet.new(), do: key
     {state, loaded} = Pages.stage(state, mine, units)
     ready = Enum.filter(ready, &MapSet.member?(mine, &1))
-    state = update_in(state.page_load.staged, &MapSet.difference(MapSet.union(&1, mine), MapSet.new(ready)))
+    staged_now = for key <- keys, MapSet.member?(mine, key), into: MapSet.new(), do: key
+    state = update_in(state.page_load.staged, &MapSet.difference(MapSet.union(&1, staged_now), MapSet.new(ready)))
     {state |> Pages.mark_resident(ready) |> update_in([:page_load, :pending], &Map.drop(&1, ready)), loaded, ready}
   end
 
@@ -505,6 +506,8 @@ defmodule VoxelRegion.World.PageLoad do
   # 每批：控制单次 `:page_stage` 占用 World 回合的上限，避免大装页回合阻塞并发施法与移动裁决。
   @stage_bytes 64 * 1024
   @stage_rows 16
+  # 每轮按小批流式读页、限并发解码、暂存并立即 GC，避免如园等高密度大城百页解码项同时滞留在任务堆内冲垮容器内存。
+  @read_page_chunk 16
 
   defp empty, do: %{pages: MapSet.new(), located: %{}, asked: MapSet.new(), closure: Pages.closure_new()}
 
@@ -525,25 +528,56 @@ defmodule VoxelRegion.World.PageLoad do
         tokens = Enum.reject(tokens, fn {key, _} -> MapSet.member?(acc.pages, key) end)
         located = backend.locate(handle, Enum.map(ids, &Pages.locator_key/1))
         t1 = System.monotonic_time(:microsecond)
-        rows = tokens |> Enum.map(&elem(&1, 0)) |> Enum.chunk_every(@batch)
-          |> Enum.flat_map(&backend.read_pages(handle, &1, Pages.fragment_codes()).rows)
-        t2 = System.monotonic_time(:microsecond)
-        # 解码（解压 + binary_to_term）只在任务里做一次，按行并行（不占 World 回合）。
-        units =
-          rows
-          |> Task.async_stream(&{Pages.unit_value(&1), byte_size(&1.payload)}, ordered: true, timeout: :infinity)
-          |> Enum.map(fn {:ok, unit} -> unit end)
-        t3 = System.monotonic_time(:microsecond)
-        closure = Pages.closure_add(acc.closure, Enum.map(units, &elem(&1, 0)))
-        acc = %{acc | closure: closure, pages: Enum.into(Enum.map(tokens, &elem(&1, 0)), acc.pages), asked: Enum.into(ids, acc.asked),
-          located: Map.merge(acc.located, located)}
+        decode_concurrency = max(1, min(div(System.schedulers_online(), 2), 4))
+
+        {closure, read_us, decode_us, closure_us, stage_us, row_count, total_bytes, stages} =
+          tokens
+          |> Enum.map(&elem(&1, 0))
+          |> Enum.chunk_every(@read_page_chunk)
+          |> Enum.reduce({acc.closure, 0, 0, 0, 0, 0, 0, 0}, fn chunk_keys,
+                                                                 {c, r_us, d_us, cl_us, st_us, r_cnt, b_cnt, st_cnt} ->
+            ct0 = System.monotonic_time(:microsecond)
+            rows = backend.read_pages(handle, chunk_keys, Pages.fragment_codes()).rows
+            ct1 = System.monotonic_time(:microsecond)
+
+            units =
+              rows
+              |> Task.async_stream(&{Pages.unit_value(&1), byte_size(&1.payload)},
+                max_concurrency: decode_concurrency,
+                ordered: true,
+                timeout: :infinity
+              )
+              |> Enum.map(fn {:ok, unit} -> unit end)
+
+            ct2 = System.monotonic_time(:microsecond)
+            next_closure = Pages.closure_add(c, Enum.map(units, &elem(&1, 0)))
+            ct3 = System.monotonic_time(:microsecond)
+            chunk_stages = stage(world, chunk_keys, units)
+            ct4 = System.monotonic_time(:microsecond)
+            chunk_bytes = Enum.reduce(rows, 0, &(byte_size(&1.payload) + &2))
+            :erlang.garbage_collect(self())
+
+            {next_closure, r_us + (ct1 - ct0), d_us + (ct2 - ct1), cl_us + (ct3 - ct2),
+             st_us + (ct4 - ct3), r_cnt + length(rows), b_cnt + chunk_bytes, st_cnt + chunk_stages}
+          end)
+
+        acc = %{
+          acc
+          | closure: closure,
+            pages: Enum.into(Enum.map(tokens, &elem(&1, 0)), acc.pages),
+            asked: Enum.into(ids, acc.asked),
+            located: Map.merge(acc.located, located)
+        }
+
         {exact, ids} = Pages.closure_next(closure, acc.located, acc.pages, acc.asked)
-        t4 = System.monotonic_time(:microsecond)
-        stages = stage(world, Enum.map(tokens, &elem(&1, 0)), units)
+
         # 装页任务每轮的耗时拆分（定位 / 读段 / 解码 / 求闭包 / 分批暂存），World 回合另见 `voxel_page_stage`。
-        Logger.info("voxel_page_load_round pages=#{length(tokens)} ids=#{map_size(located)} rows=#{length(rows)} " <>
-          "bytes=#{Enum.sum(Enum.map(rows, &byte_size(&1.payload)))} locate_us=#{t1 - t0} read_us=#{t2 - t1} decode_us=#{t3 - t2} " <>
-          "closure_us=#{t4 - t3} stage_us=#{System.monotonic_time(:microsecond) - t4} stages=#{stages} next_pages=#{length(exact)} next_ids=#{length(ids)}")
+        Logger.info(
+          "voxel_page_load_round pages=#{length(tokens)} ids=#{map_size(located)} rows=#{row_count} " <>
+            "bytes=#{total_bytes} locate_us=#{t1 - t0} read_us=#{read_us} decode_us=#{decode_us} " <>
+            "closure_us=#{closure_us} stage_us=#{stage_us} stages=#{stages} next_pages=#{length(exact)} next_ids=#{length(ids)}"
+        )
+
         loop(world, backend, handle, [], exact, ids, acc)
     end
   end

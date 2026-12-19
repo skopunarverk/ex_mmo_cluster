@@ -215,6 +215,7 @@ defmodule VoxelRegion.Access do
     service_anchor_directory: :read,
     beacon_check_source: :read,
     beacon_check_destination: :read,
+    footing_at: :read,
     prefab_catalog: :read,
     published_prefab_metadata: :read,
     instance_cells: :read,

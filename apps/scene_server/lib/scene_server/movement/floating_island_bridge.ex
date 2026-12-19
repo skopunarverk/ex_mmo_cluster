@@ -211,6 +211,42 @@ defmodule SceneServer.Movement.FloatingIslandBridge do
     end)
   end
 
+  @doc "当角色站在浮空岛包络内且物理着地时，向岛世界只读查询脚下实体整宏格材质与岛内保护写权，供主世界施法脚下裁决。"
+  @spec footing(map() | nil, map(), boolean()) :: map() | nil
+  def footing(nil, _actor, _grounded?), do: nil
+  def footing(_bridge, _actor, false), do: nil
+
+  def footing(
+        %{
+          routing: %{island: island, island_world: island_w},
+          snap: %{active_anchor: anchor}
+        },
+        %{feet: {fx, fy, fz} = feet} = actor,
+        true
+      )
+      when island_w != nil do
+    if FloatingIsland.contains_main_point?(feet, island, anchor, 16) do
+      local_feet = FloatingIsland.main_to_local(feet, anchor)
+      main_cell = {floor(fx), floor(fy + 0.5) - 1, floor(fz)}
+
+      try do
+        case VoxelRegion.World.footing_at(island_w, actor, local_feet) do
+          {:ok, %{material: material, writable: writable?}} ->
+            %{material: material, main_cell: main_cell, writable: writable?}
+
+          _ ->
+            nil
+        end
+      catch
+        :exit, _ -> nil
+      end
+    else
+      nil
+    end
+  end
+
+  def footing(_, _, _), do: nil
+
   defp resolve_world("main", main_w, _id, _iw) when main_w != nil, do: {:ok, main_w}
   defp resolve_world(id, _main_w, id, iw) when iw != nil, do: {:ok, iw}
   defp resolve_world(_, _, _, _), do: {:error, :unknown_world}

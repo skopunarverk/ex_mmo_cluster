@@ -336,6 +336,97 @@ defmodule VoxelRegion.WindowSnapshotTest do
     end
   end
 
+  # 回归（2026-12-19 奥尔图托尔 89.6 s properties_us）：WindowSnapshot.build 缺少派生 pages.fine 索引时，
+  # owned_macro_observations 每格调用 target_at -> Fine.solid_at 都会全量重扫 view.instances（O(macro_owners × instances)）。
+  test "WindowSnapshot.build 一次性重建 Fine 索引，大量宏格归属与实例下不退化为二次方扫描" do
+    # 构造 500 个普通实例 + 2,000 个窗口内 macro_owners 宏格（改前：2,000 × 500 = 1,000,000 次 Fine.index_put 遍历）
+    instances = Map.new(1..500, fn n -> {{1, n}, %{definition_id: 1}} end)
+    macro_owners =
+      for i <- 0..1_999, into: %{} do
+        {{rem(i, 64), rem(div(i, 64), 32), div(i, 2048)}, {1, rem(i, 500) + 1}}
+      end
+
+    cells = Map.new(macro_owners, fn {cell, _} -> {{0, cell}, {11, 0}} end)
+    overlay_cells = MapSet.new(Map.keys(macro_owners))
+    {:ok, bytes, header} =
+      VoxelRegion.TestSupport.Source.read(%{observer: self(), root: "unused"}, 0, {0, 0, 0})
+
+    source = %{observer: self(), root: "unused"}
+
+    properties = %{
+      digest: <<1::256>>,
+      materials: %{11 => %{"max_hp_per_macro" => 100.0, "defense" => 1.0}}
+    }
+
+    state =
+      %{
+        empty()
+        | seq: 1,
+          cv: header.content_version,
+          source: VoxelRegion.TestSupport.Source,
+          source_state: source,
+          properties: properties,
+          instances: instances,
+          prefabs: %{1 => %{presentation_bindings: %{}}},
+          overlay: cells,
+          overlay_regions: %{{0, {0, 0, 0}} => overlay_cells},
+          region_bases: %{{0, {0, 0, 0}} => bytes},
+          pages: Pages.new()
+      }
+      |> Map.put(:macro_owners, macro_owners)
+      |> Payloads.cache_put({0, {0, 0, 0}}, bytes, header)
+      |> VoxelRegion.World.Canonical.index_macro_owners()
+
+    {view, _} = transfer(WindowSnapshot.freeze(state, @box))
+    {elapsed_us, {:ok, snapshot, built_view}} =
+      :timer.tc(fn -> WindowSnapshot.build(view, @box, compact_property_batch: true) end)
+
+    assert Map.has_key?(built_view, :pages) and Map.has_key?(built_view.pages, :fine)
+    assert snapshot.preencoded_property_batch.stats.states == 2_000
+    assert elapsed_us < 250_000
+  end
+
+  # 回归（2026-12-19 浮空岛接缝 29.9 s properties_us）：CollisionStream 岛侧接缝快照只消费 regions/chunks，
+  # 传 include_properties: false 时不得冻结或编码 damage / epochs / macro_owners 属性行。
+  test "include_properties: false 跳过属性冻结与属性行物化，仅保留区域载荷" do
+    row = damage_row({0, 0, 0})
+    key = Damage.key(row)
+    {:ok, bytes, header} =
+      VoxelRegion.TestSupport.Source.read(%{observer: self(), root: "unused"}, 0, {0, 0, 0})
+
+    source = %{observer: self(), root: "unused"}
+    properties = %{digest: <<1::256>>, materials: %{11 => %{"max_hp_per_macro" => 100.0, "defense" => 1.0}}}
+
+    state =
+      %{
+        empty()
+        | seq: 1,
+          cv: header.content_version,
+          source: VoxelRegion.TestSupport.Source,
+          source_state: source,
+          properties: properties,
+          damage: %{key => row},
+          epochs: %{{0, 0, 0} => VoxelRegion.EpochChunk.from_map({0, 0, 0}, %{{0, 0, 0} => 5})},
+          instances: %{{1, 1} => %{definition_id: 1}},
+          prefabs: %{1 => %{presentation_bindings: %{}}},
+          overlay: %{{0, {0, 0, 0}} => {11, 0}},
+          overlay_regions: %{{0, {0, 0, 0}} => MapSet.new([{0, 0, 0}])},
+          region_bases: %{{0, {0, 0, 0}} => bytes},
+          pages: %{Pages.new() | unit_damage: %{{:chunk, :damage, {0, 0, 0}} => MapSet.new([key])}}
+      }
+      |> Map.put(:macro_owners, %{{0, 0, 0} => {1, 1}})
+      |> Payloads.cache_put({0, {0, 0, 0}}, bytes, header)
+      |> VoxelRegion.World.Canonical.index_macro_owners()
+
+    {view, _} = transfer(WindowSnapshot.freeze(state, @box, include_properties: false))
+    assert view.damage == %{}
+    assert view.epochs == %{}
+    assert {:ok, snapshot, _} = WindowSnapshot.build(view, @box, include_properties: false)
+    assert length(snapshot.regions) == 1
+    assert snapshot.property_states == []
+    assert snapshot.epochs == %{}
+  end
+
   defp transfer(cursor, view \\ %{}, max_words \\ 0) do
     case WindowSnapshot.next(cursor) do
       :done ->

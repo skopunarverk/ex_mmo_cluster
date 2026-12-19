@@ -12,8 +12,9 @@ defmodule VoxelRegion.World.WindowSnapshot do
   # 256 条一批兼顾单次运输峰值（满足 flat_size 上界）并把跨进程同步往返次数缩减为原 1/4。
   @batch 256
 
-  @doc "在 World 堆上冻结窗口输入引用；不编码，不跨进程复制。"
-  def freeze(state, box) do
+  @doc "在 World 堆上冻结窗口输入引用；不编码，不跨进程复制。`include_properties: false` 跳过属性行/世代/灵炁冻结（如浮空岛只读碰撞接缝）。"
+  def freeze(state, box, opts \\ []) do
+    include_properties = Keyword.get(opts, :include_properties, true)
     coords = CollisionSource.regions(box)
 
     near =
@@ -25,10 +26,17 @@ defmodule VoxelRegion.World.WindowSnapshot do
           do: {x + dx, y + dy, z + dz}
 
     keys = Enum.map(near, &{0, &1})
-    whole = Canonical.refined_owners_in_regions(state, coords)
-    geometry = Observation.cached_component_geometry(state, whole)
-    missing = MapSet.difference(whole, MapSet.new(Map.keys(geometry)))
-    missing = if state.properties == nil, do: MapSet.new(), else: missing
+
+    {geometry, missing} =
+      if include_properties do
+        whole = Canonical.refined_owners_in_regions(state, coords)
+        geometry = Observation.cached_component_geometry(state, whole)
+        missing = MapSet.difference(whole, MapSet.new(Map.keys(geometry)))
+        missing = if state.properties == nil, do: MapSet.new(), else: missing
+        {geometry, missing}
+      else
+        {%{}, MapSet.new()}
+      end
 
     # 完整载荷命中后不再携带它的原始几何；属性汇总只取缓存未命中的完整整件。
     payload_near =
@@ -45,27 +53,38 @@ defmodule VoxelRegion.World.WindowSnapshot do
     cells =
       Enum.reduce(missing, local_cells, &MapSet.union(&2, Map.fetch!(state.refined_owners, &1)))
 
-    owners = Canonical.refined_owners_in_regions(state, near)
+    owners =
+      Canonical.refined_owners_in_regions(state, if(include_properties, do: near, else: payload_near))
 
-    macros = Map.new(Canonical.macro_owners_in_regions(state, near))
+    macros =
+      Map.new(
+        Canonical.macro_owners_in_regions(
+          state,
+          if(include_properties, do: near, else: payload_near)
+        )
+      )
 
     # 宏格观察沿原 target_at 语义读取槽 0；若宏／微记录同格，保留相同的实际目标与整件汇总输入。
     cells =
-      Enum.reduce(macros, cells, fn {cell, _}, cells ->
-        case Map.fetch(state.refined, cell) do
-          {:ok, slots} ->
-            case RefinedSlots.fetch(slots, 0) do
-              {:ok, {_, owner}} ->
-                MapSet.union(MapSet.put(cells, cell), Map.fetch!(state.refined_owners, owner))
+      if include_properties do
+        Enum.reduce(macros, cells, fn {cell, _}, cells ->
+          case Map.fetch(state.refined, cell) do
+            {:ok, slots} ->
+              case RefinedSlots.fetch(slots, 0) do
+                {:ok, {_, owner}} ->
+                  MapSet.union(MapSet.put(cells, cell), Map.fetch!(state.refined_owners, owner))
 
-              :error ->
-                MapSet.put(cells, cell)
-            end
+                :error ->
+                  MapSet.put(cells, cell)
+              end
 
-          :error ->
-            cells
-        end
-      end)
+            :error ->
+              cells
+          end
+        end)
+      else
+        cells
+      end
 
     ids =
       MmoContracts.Voxel.Refined.ancestors(
@@ -73,8 +92,8 @@ defmodule VoxelRegion.World.WindowSnapshot do
         Enum.uniq(MapSet.to_list(owners) ++ Map.values(macros))
       )
 
-    ids = VoxelRegion.World.Fine.ids(state,coords) ++ ids
-    slots = Canonical.attachments_in_regions(state, near)
+    ids = VoxelRegion.World.Fine.ids(state, coords) ++ ids
+    slots = Canonical.attachments_in_regions(state, if(include_properties, do: near, else: payload_near))
     aids = MapSet.new(slots, fn slot -> elem(Map.fetch!(state.attachments, slot), 0) end)
 
     attachment_regions =
@@ -89,15 +108,34 @@ defmodule VoxelRegion.World.WindowSnapshot do
           into: %{},
           do: {slot, value}
 
-    chunks = Enum.flat_map(coords, &CollisionSource.chunk_coords/1)
+    {damage, epochs, anima, pending_casts} =
+      if include_properties do
+        chunks = Enum.flat_map(coords, &CollisionSource.chunk_coords/1)
 
-    # 页索引定位逐格键；整件与附件按相交几何的身份取完整属性，不受属性行最后命中坐标影响。
-    damage_keys =
-      for chunk <- chunks,
-          key <- Map.get(state.pages.unit_damage, {:chunk, :damage, chunk}, MapSet.new()),
-          do: key
+        # 页索引定位逐格键；整件与附件按相交几何的身份取完整属性，不受属性行最后命中坐标影响。
+        damage_keys =
+          for chunk <- chunks,
+              key <- Map.get(state.pages.unit_damage, {:chunk, :damage, chunk}, MapSet.new()),
+              do: key
 
-    damage_keys = damage_keys ++ Enum.map(owners, &{2, &1}) ++ Enum.map(aids, &{3, &1})
+        damage_keys = damage_keys ++ Enum.map(owners, &{2, &1}) ++ Enum.map(aids, &{3, &1})
+
+        anima =
+          if(state.magic && state.magic.anima,
+            do:
+              Map.filter(state.anima, fn {cell, _} ->
+                VoxelRegion.PropertyObservation.contains?(cell, box)
+              end),
+            else: %{}
+          )
+
+        pending =
+          Map.new(state.pending_casts, fn {cid, pending} -> {cid, %{record: pending.record}} end)
+
+        {Map.take(state.damage, damage_keys), Map.take(state.epochs, chunks), anima, pending}
+      else
+        {%{}, %{}, %{}, %{}}
+      end
 
     overlay_keys =
       for key <- keys, cell <- Map.get(state.overlay_regions, key, MapSet.new()), do: {0, cell}
@@ -138,23 +176,15 @@ defmodule VoxelRegion.World.WindowSnapshot do
         snapshots: MapSet.new(Enum.filter(keys, &MapSet.member?(state.snapshots, &1))),
         payloads: Payloads.export_cached(state, Enum.map(coords, &{0, &1})),
         cache_limit: VoxelRegion.World.Cache.stats(state.cache).limit_bytes,
-        damage: Map.take(state.damage, damage_keys),
+        damage: damage,
         # 自然chunk只运输不可变紧凑正文；发送端观察仍枚举原globalXYZ世代。
-        epochs: Map.take(state.epochs, chunks),
-        protection: %{regions: state.protection.regions},
+        epochs: epochs,
+        protection: %{regions: if(include_properties, do: state.protection.regions, else: %{})},
         # 动量切片 3c（C4）：保留热环境中的运行结构表，供发送进程同时投影线上结构记录与静止运动学碰撞体。
         thermal: state.thermal && Map.take(state.thermal, [:config, :structures]),
         magic: state.magic && Map.take(state.magic, [:anima]),
-        anima:
-          if(state.magic && state.magic.anima,
-            do:
-              Map.filter(state.anima, fn {cell, _} ->
-                VoxelRegion.PropertyObservation.contains?(cell, box)
-              end),
-            else: %{}
-          ),
-        pending_casts:
-          Map.new(state.pending_casts, fn {cid, pending} -> {cid, %{record: pending.record}} end)
+        anima: anima,
+        pending_casts: pending_casts
       })
 
     %{
@@ -262,16 +292,23 @@ defmodule VoxelRegion.World.WindowSnapshot do
       |> Canonical.index_liquid()
       |> Canonical.index_attachments()
 
+    # 一次性重建 Fine 派生索引，避免后续每格 target_at/Fine.solid_at 退化为全量重扫 view.instances。
+    view = Map.put(view, :pages, %{fine: VoxelRegion.World.Fine.index(view)})
+
     view =
       Enum.reduce(cached, view, fn {key, {bytes, header}}, acc ->
         Payloads.cache_put(acc, key, bytes, header)
       end)
 
     geometry =
-      Map.merge(
-        view.snapshot_geometry,
-        Observation.snapshot_component_geometry(view, box, view.snapshot_owners)
-      )
+      if Keyword.get(opts, :include_properties, true) do
+        Map.merge(
+          view.snapshot_geometry,
+          Observation.snapshot_component_geometry(view, box, view.snapshot_owners)
+        )
+      else
+        %{}
+      end
 
     Observation.capture_canonical_snapshot(
       %{view | snapshot_geometry: geometry},

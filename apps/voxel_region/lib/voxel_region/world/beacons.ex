@@ -87,8 +87,7 @@ defmodule VoxelRegion.World.Beacons do
   客户端读条与加载计时却从点击起算；常驻后出发两次校验与 20261204 前全量常驻时一样即时。
   """
   def residency_dependencies(state) do
-    {keys, ids} = VoxelRegion.World.Closure.beacon_seeds(state, Map.keys(state.beacons))
-    {keys, [], ids}
+    VoxelRegion.World.Closure.beacon_seeds(state, Map.keys(state.beacons))
   end
 
   @doc "部署开关：开发期全员视为已调谐全部信标（用户 2026-10-30）。"

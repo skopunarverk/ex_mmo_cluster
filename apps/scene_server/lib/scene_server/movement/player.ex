@@ -3110,7 +3110,19 @@ defmodule SceneServer.Movement.Player do
 
   defp spell_context(state, ingress \\ %{}) do
     with {:ok, pose} <- supply_context(state) do
-      {:ok, Map.merge(ingress, actor_context(state, pose))}
+      actor = Map.merge(ingress, actor_context(state, pose))
+
+      actor =
+        case SceneServer.Movement.FloatingIslandBridge.footing(
+               state.floating_island,
+               actor,
+               state.state.grounded == 1
+             ) do
+          nil -> actor
+          foot -> Map.put(actor, :floating_island_foot, foot)
+        end
+
+      {:ok, actor}
     end
   end
 

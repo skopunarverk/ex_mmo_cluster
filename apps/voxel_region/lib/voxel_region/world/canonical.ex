@@ -654,21 +654,47 @@ defmodule VoxelRegion.World.Canonical do
 
   # 脚下宏格：position 是胶囊中心，feet = 中心下移半高；+0.5 容忍贴地 skin（同 NPC Body 的脚格约定）。
   # 施法留热与走火只能作为未细分宏格的有限热源落地；脚下不是这样的格（腾空、细分构件、空气）时拒绝施放。
-  @doc "角色脚下的未细分热宏格；脚下不是这样的格时 `{:error, :no_footing, state}`。"
+  @doc "角色脚下的未细分热宏格；主世界为空且角色携带外部实体域落脚点时按目录热容复核。脚下不是这样的格时 `{:error, :no_footing, state}`。"
   def foot_target(state, actor) do
     {fx, fy, fz} = actor.feet
-    {x, y, z} = {floor(fx), floor(fy + 0.5) - 1, floor(fz)}
+    {x, y, z} = cell = {floor(fx), floor(fy + 0.5) - 1, floor(fz)}
 
     case target_at({x * @micro + 4, y * @micro, z * @micro + 4}, state) do
       {%{granularity: 0} = foot, state} ->
         if heat_node?(state, foot), do: {:ok, foot, state}, else: {:error, :no_footing, state}
+
+      {nil, state} ->
+        external_foot_target(state, actor, cell)
 
       {_, state} ->
         {:error, :no_footing, state}
     end
   end
 
+  defp external_foot_target(
+         state,
+         %{floating_island_foot: %{material: material, main_cell: {x, y, z} = cell, writable: writable?}},
+         cell
+       )
+       when is_integer(material) and material != 0 and is_boolean(writable?) do
+    foot = %{
+      micro: {x * @micro, y * @micro, z * @micro},
+      granularity: 0,
+      incarnation: 0,
+      owner: {0, 0},
+      material: material,
+      external_domain: true,
+      external_writable: writable?
+    }
+
+    if heat_node?(state, foot), do: {:ok, foot, state}, else: {:error, :no_footing, state}
+  end
+
+  defp external_foot_target(state, _actor, _cell), do: {:error, :no_footing, state}
+
   @doc "目录材质是否有热容量。"
+  def heat_node?(%{properties: nil}, %{material: m}), do: is_integer(m) and m != 0
+
   def heat_node?(state, target),
     do: is_number(state.properties.materials[target.material]["heat_capacity_per_macro"])
 

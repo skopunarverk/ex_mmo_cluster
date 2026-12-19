@@ -10,10 +10,11 @@ defmodule VoxelRegion.FloatingIslandStore do
   """
 
   import Bitwise
-  alias MmoContracts.Voxel.{Codec, Payload}
+  alias MmoContracts.Voxel.Codec
   alias VoxelRegion.FloatingIslandNative, as: Native
 
   @identity_schema "voxim-floating-island-content-version-md5-64-v1"
+  @lock_table :voxel_region_floating_island_generation
   @bounds_table :voxel_region_floating_island_bounds
   @max_bounds_entries 16_384
 
@@ -183,15 +184,17 @@ defmodule VoxelRegion.FloatingIslandStore do
      }}
   end
 
-  @doc "确保共享列边界缓存 ETS 表存在。"
+  @doc "确保共享列边界与并发生成锁 ETS 表存在。"
   def ensure_tables do
-    if :ets.whereis(@bounds_table) == :undefined do
-      try do
-        :ets.new(@bounds_table, [:named_table, :public, :set, read_concurrency: true])
-      rescue
-        ArgumentError -> :ok
+    Enum.each([@bounds_table, @lock_table], fn table ->
+      if :ets.whereis(table) == :undefined do
+        try do
+          :ets.new(table, [:named_table, :public, :set, read_concurrency: true])
+        rescue
+          ArgumentError -> :ok
+        end
       end
-    end
+    end)
 
     :ok
   end
@@ -214,10 +217,54 @@ defmodule VoxelRegion.FloatingIslandStore do
     end
   end
 
+  # 同一 BEAM 内同一 region 同时只有一个生成者（同 GeneratedStore）；其余等待锁释放后直接读取发布文件。
   defp generate(store, path, level, region) do
+    ensure_tables()
+    key = {store.world_dir, level, region}
+
+    if :ets.insert_new(@lock_table, {key, self()}) do
+      try do
+        case File.read(path) do
+          {:ok, existing} ->
+            case read_cached(existing, store.content_version, level, region) do
+              {:ok, _, _} = ok -> ok
+              {:error, _} -> generate_locked(store, path, level, region)
+            end
+
+          {:error, _} ->
+            generate_locked(store, path, level, region)
+        end
+      after
+        :ets.delete(@lock_table, key)
+      end
+    else
+      await_generation(key)
+      read(store, level, region)
+    end
+  end
+
+  defp await_generation(key) do
+    case :ets.lookup(@lock_table, key) do
+      [] ->
+        :ok
+
+      [{_, pid}] ->
+        if Process.alive?(pid) do
+          receive do
+          after
+            25 -> :ok
+          end
+        else
+          :ets.delete_object(@lock_table, {key, pid})
+        end
+
+        await_generation(key)
+    end
+  end
+
+  defp generate_locked(store, path, level, region) do
     :counters.add(store.generations, 1, 1)
     raw = Native.generate_region(level, region, store.config)
-    {:ok, _payload} = Payload.decode_body(raw)
     bytes = Codec.encode_payload(level, region, 0, store.content_version, raw)
     File.mkdir_p!(Path.dirname(path))
 

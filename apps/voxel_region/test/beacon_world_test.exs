@@ -259,22 +259,24 @@ defmodule VoxelRegion.BeaconWorldTest do
     assert {:error, :beacon_lost} = travel(w, :commit_beacon, far_pos, go)
   end
 
-  # 回归（2026-12-05 信标传送）：目的地如园整树退休后，每次出发都要在读条开始前冷装 13 s。信标核心闭包是常驻需求：
-  # 其余需求全部释放后显式维护（不等工作集窗口）仍保留两座核心所在页，同时照常退休无需求的远处页。
-  # 手算：核心宏格 (0,2,0) 与 (10,2,0) 都在 L0 页 {0,0,0}；宏格 (1282,129,-127) 在 L0 页 {20,2,-2}。
-  test "信标核心读取闭包常驻：其余需求释放后显式维护只退休非信标页", c do
+  # 回归（2026-12-05 信标传送 & 2026-12-19 驻留膨胀）：信标核心只需精确所在 L0 页（含所属整树），
+  # 不得经 Edits.edit_keys + Pages.expand 扩成 6 层 LOD × 27 邻页（162 页/信标）把整座远端城市永久钉死在内存。
+  # 手算：核心宏格 (0,2,0) 与 (10,2,0) 都在 L0 页 {0,0,0}；邻页宏格 (65,2,0) 在 {1,0,0}；远页 (1282,129,-127) 在 {20,2,-2}。
+  test "信标核心读取闭包常驻：仅钉住精确 L0 页，邻页与粗层页照常退休", c do
     w = c |> start() |> build()
     {:ok, _} = World.beacon_install(w, "q1", @qinglan)
     {:ok, _} = World.beacon_install(w, "r1", @ruyuan)
-    {:ok, _} = World.apply_edits(w, [{{1282, 129, -127}, @stone}])
+    {:ok, _} = World.apply_edits(w, [{{65, 2, 0}, @stone}, {{1282, 129, -127}, @stone}])
     assert :ok = World.compact(w)
 
     status = World.maintain_residency(w)
     state = :sys.get_state(w)
     assert status.status == :ready
     assert VoxelRegion.World.Pages.resident?(state, {0, {0, 0, 0}})
+    refute VoxelRegion.World.Pages.resident?(state, {0, {1, 0, 0}})
+    refute VoxelRegion.World.Pages.resident?(state, {1, {0, 0, 0}})
     refute VoxelRegion.World.Pages.resident?(state, {0, {20, 2, -2}})
-    assert status.reasons[:beacons] > 0
+    assert status.reasons[:beacons] == 1
   end
 
   # 开发期部署开关（用户 2026-10-30）：未到访的角色也视为已调谐全部信标，不写调谐账；其余校验照旧。

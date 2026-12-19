@@ -55,7 +55,8 @@ defmodule VoxelRegion.World.Observation do
 
     with {:ok, regions, state} <- Payloads.canonical_regions(state, CollisionSource.regions(box), captured) do
       regions_done = System.monotonic_time(:microsecond)
-      state = if geometry == nil, do: prepare_component_cache(state, box), else: state
+      include_properties = Keyword.get(opts, :include_properties, true)
+      state = if include_properties and geometry == nil, do: prepare_component_cache(state, box), else: state
 
       solids =
         state
@@ -63,10 +64,22 @@ defmodule VoxelRegion.World.Observation do
         |> Enum.filter(&VoxelRegion.PropertyObservation.solid_in_window?(&1, box))
 
       properties =
-        if Keyword.get(opts, :compact_property_batch, false) do
-          compact_property_snapshot(state, box, geometry)
-        else
-          property_snapshot(state, box, geometry)
+        cond do
+          not include_properties ->
+            %{
+              property_context: property_context(state),
+              property_states: [],
+              epochs: %{},
+              protection: %{},
+              structures: %{},
+              casts: %{}
+            }
+
+          Keyword.get(opts, :compact_property_batch, false) ->
+            compact_property_snapshot(state, box, geometry)
+
+          true ->
+            property_snapshot(state, box, geometry)
         end
 
       snapshot =

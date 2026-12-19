@@ -722,7 +722,8 @@ defmodule VoxelRegion.World.Tools do
         units =
           recover_units(state, target, @micro * @micro * @micro * state.material_units_per_micro)
 
-    {state, settlement} = Production.settle_material(state, actor.cid, target.material, units)
+        Production.settle_material(state, actor.cid, target.material, units)
+      end
 
     destroy_target(
       before,
@@ -883,7 +884,6 @@ defmodule VoxelRegion.World.Tools do
   end
 
   defp settle_local_removals(state, cid, micros, fine_bricks) do
-    micro_amounts =
     if VoxelRegion.World.ProfileGate.creative_supply?(state) do
       {state, %{}}
     else
@@ -892,6 +892,7 @@ defmodule VoxelRegion.World.Tools do
   end
 
   defp do_settle_local_removals(state, cid, micros, fine_bricks) do
+    micro_amounts =
       Enum.reduce(micros, %{}, fn %{micro: micro, owner: owner, material: mat}, acc ->
         free_author_local? =
           local_damage_owner?(state, owner) and
@@ -1061,7 +1062,7 @@ defmodule VoxelRegion.World.Tools do
         {:ok,
          Map.merge(
            current,
-           Map.take(actor, [:received_us, :clock_node, :area_targets, :body_capsules])
+           Map.take(actor, [:received_us, :clock_node, :area_targets, :body_capsules, :floating_island_foot])
          )}
       end
     catch

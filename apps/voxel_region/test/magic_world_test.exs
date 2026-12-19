@@ -591,4 +591,105 @@ defmodule VoxelRegion.MagicWorldTest do
     fund(c, 1_000_000, 1_000_000)
     assert {:ok, %{outcome: nil, fail_step: 0}} = spell(c, @leaf_micro, program("lamp"), at: 2_000_000)
   end
+
+  # 回归（2026-12-19 浮空岛 Galaxia 施法全部被拒 :no_footing）：
+  # 站在浮空岛高空（主世界 Y ≈ 3029 m 为纯空气）时：
+  # 1. 悬空未带外部实体域落脚点 -> 仍拒 :no_footing（保持腾空禁施法规则）；
+  # 2. 浮空岛实体块且岛内无保护区（World.footing_at 返回 writable: true）-> 施法成功、建出结构、废热精确记入 cast_waste_j 且不向主世界空气格写空热源；
+  # 3. 浮空岛实体块但位于岛内 :reserved 保护区（writable: false）-> 精确拒 :protected_region（而非误报 :no_footing）；
+  # 4. 主世界 3 km 正下方地面保护区绝不向上穿透至浮空岛。
+  test "浮空岛高空施法：腾空拒 :no_footing，踏实非保护块成功且总账闭合，岛内保护区拒 :protected_region", c do
+    fund(c, 1_000_000, 1_000_000)
+
+    island_root = Path.join(c.root, "galaxia")
+    File.mkdir_p!(island_root)
+    File.cp!(Path.join(c.root, "properties.json"), Path.join(island_root, "properties.json"))
+
+    island =
+      start_supervised!(
+        {World,
+         [
+           source: Source,
+           log: Log,
+           root: island_root,
+           observer: self(),
+           name: nil,
+           property_catalog_path: Path.join(island_root, "properties.json")
+         ]},
+        id: :island_world
+      )
+
+    # 浮空岛局部坐标：开放广场 (0, 20, 0) 与大教堂保护区 (10, 20, 0)
+    {:ok, _} = World.apply_edits(island, [{{0, 20, 0}, @stone}, {{10, 20, 0}, @stone}])
+    {:ok, _} = World.author_regions(island, [%{holder: :reserved, min: {9, -1}, max: {11, 1}}])
+
+    # 主世界正下方地面 (0, 0, 0) 设为 :reserved，验证主世界 2D 保护区不向上穿透到 3008 m 高空浮空岛
+    {:ok, _} = World.author_regions(c.w, [%{holder: :reserved, min: {-1, -1}, max: {1, 1}}])
+
+    anchor = {0, 3008, 0}
+    open_local_feet = {0.5, 21.0, 0.5}
+    open_main_feet = {0.5, 3029.0, 0.5}
+    open_main_eye = {0.5, 3030.5, 0.5}
+    reserved_local_feet = {10.5, 21.0, 0.5}
+    reserved_main_feet = {10.5, 3029.0, 0.5}
+    reserved_main_eye = {10.5, 3030.5, 0.5}
+
+    # 1. 浮空岛只读落脚查询：开放块可写、保护区不可写、空中无落脚
+    assert {:ok, %{material: @stone, writable: true}} =
+             World.footing_at(island, %{cid: @cid}, open_local_feet)
+
+    assert {:ok, %{material: @stone, writable: false}} =
+             World.footing_at(island, %{cid: @cid}, reserved_local_feet)
+
+    assert {:error, :no_footing} =
+             World.footing_at(island, %{cid: @cid}, {0.5, 25.0, 0.5})
+
+    # 2. 高空腾空（无 floating_island_foot）仍被拒绝为 :no_footing
+    air_actor = actor(@cid, open_main_eye, open_main_feet)
+
+    assert {:error, :no_footing} =
+             spell(%{c | a: air_actor}, @leaf_micro, program("lamp"),
+               scout: c.a,
+               direction: {0.0, 0.0, 1.0},
+               at: 3_000_000
+             )
+
+    # 3. 浮空岛大教堂 :reserved 保护区拒绝为 :protected_region（而非 :no_footing）
+    reserved_actor =
+      actor(@cid, reserved_main_eye, reserved_main_feet)
+      |> Map.put(:floating_island_foot, %{material: @stone, main_cell: {10, 3028, 0}, writable: false})
+
+    assert {:error, :protected_region} =
+             spell(%{c | a: reserved_actor}, @leaf_micro, program("lamp"),
+               scout: c.a,
+               direction: {0.0, 0.0, 1.0},
+               at: 4_000_000
+             )
+
+    # 4. 浮空岛开放广场（尽管主世界 3 km 下方为 :reserved）施法成功、能量闭合、不向主世界空气格写空热源
+    before = :sys.get_state(c.w)
+    before_waste_j = Map.get(before.thermal, :cast_waste_j, 0.0)
+    before_created_mj = Map.get(before.thermal, :structure_created_mj, 0)
+
+    open_actor =
+      actor(@cid, open_main_eye, open_main_feet)
+      |> Map.put(:floating_island_foot, %{material: @stone, main_cell: {0, 3028, 0}, writable: true})
+
+    assert {:ok, %{outcome: nil, fail_step: 0, caster: caster}} =
+             spell(%{c | a: open_actor}, @leaf_micro, program("lamp"),
+               scout: c.a,
+               direction: {0.0, 0.0, 1.0},
+               at: 5_000_000
+             )
+
+    after_state = :sys.get_state(c.w)
+    waste_delta_j = Map.get(after_state.thermal, :cast_waste_j, 0.0) - before_waste_j
+    created_delta_mj = Map.get(after_state.thermal, :structure_created_mj, 0) - before_created_mj
+
+    assert waste_delta_j > 0.0
+    assert created_delta_mj > 0
+    assert_in_delta created_delta_mj / 1000.0 + waste_delta_j, caster.spent_j, 1.0e-3
+    refute Map.has_key?(after_state.thermal.sources, {0, 3028, 0})
+    _ = anchor
+  end
 end

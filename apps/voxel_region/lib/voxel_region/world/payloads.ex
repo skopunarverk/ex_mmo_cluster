@@ -81,8 +81,10 @@ defmodule VoxelRegion.World.Payloads do
   end
 
   def encode_reply(job) do
-    {:ok, bytes, header} = encode_input(job.input, :infinity)
-    finalize_serve_reply(job, bytes, header)
+    VoxelRegion.ServeGate.run(fn ->
+      {:ok, bytes, header} = encode_input(job.input, :infinity)
+      finalize_serve_reply(job, bytes, header)
+    end)
   end
 
   defp finalize_serve_reply(job, bytes, header) do

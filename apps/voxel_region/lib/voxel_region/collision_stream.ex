@@ -233,13 +233,14 @@ defmodule VoxelRegion.CollisionStream do
 
       {pid, mon} =
         Node.spawn_monitor(target_node, fn ->
-          # 浮空岛接缝只合并碰撞 chunks 与 64 m L0 regions，不消费岛侧属性批次，跳过无用压缩与编码。
+          # 浮空岛接缝只合并碰撞 chunks 与 64 m L0 regions，不消费岛侧属性批次，直接跳过属性冻结与编码。
           case World.canonical_snapshot_and_subscribe(
                  island_world,
                  local_box,
                  self(),
                  ref,
                  true,
+                 include_properties: false,
                  compact_property_batch: false
                ) do
             :ok ->

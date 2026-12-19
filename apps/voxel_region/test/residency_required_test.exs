@@ -115,6 +115,65 @@ defmodule VoxelRegion.ResidencyRequiredTest do
     assert maintained.residency.last.status == :ready
   end
 
+  # 回归（2026-12-19 如园大装页 cgroup OOM）：装页任务在途时若容器 RSS 达到 pressure_bytes 水线，
+  # 必须允许立即回收与当前任务无关的干净空闲驻留页，同时严禁误退当前在途任务的 pending/staged 页。
+  test "装页在途触达内存水线时，relieve_pressure 立即退休无关干净空闲页并保护在途 pending/staged 页" do
+    idle_page = {0, {10, 0, 0}}
+    staged_page = {0, {20, 0, 0}}
+    pending_page = {0, {21, 0, 0}}
+    task_ref = make_ref()
+
+    state = %{
+      source: VoxelRegion.GeneratedStore,
+      thermal: %{active: false, sources: %{}, config: %{}},
+      thermal_work: %{VoxelRegion.ThermalWork.new() | pending: MapSet.new(), electric: MapSet.new(), burning: %{}},
+      thermal_run: nil,
+      bodies: %{}, damage: %{}, properties: %{materials: %{}}, seq: 0, thermal_quiet_seq: 0,
+      liquid_active: MapSet.new(), liquid_bounds: nil, pending_casts: %{}, magic: nil,
+      canonical_subs: %{}, replica_subs: %{},
+      simulation_windows: %{}, input_ready: :queue.new(), input_current: nil,
+      log: {VoxelRegion.OverlayLog.File, "dummy"},
+      clock: {VoxelRegion.World.Clock, nil},
+      page_dirty: MapSet.new(),
+      page_store: %{cut: nil, published: 0},
+      resident: MapSet.new([idle_page]),
+      retire_epoch: 0,
+      region_bases: %{idle_page => <<>>},
+      snapshots: MapSet.new([idle_page]),
+      served_headers: %{},
+      liquid_adopted: %{},
+      overlay: %{}, overlay_regions: %{},
+      refined: %{}, refined_regions: %{}, refined_owners: %{}, refined_region_owners: %{},
+      macro_owners: %{}, macro_owner_cells: %{}, macro_owner_regions: %{},
+      liquid_units: %{}, liquid_regions: %{},
+      attachments: %{}, attachment_regions: %{}, aid_regions: %{},
+      instances: %{}, attachment_owners: %{},
+      epochs: %{}, placed_by: %{}, anima: %{},
+      structure: %{}, structure_pages: %{}, canopy: %{},
+      decoded: %{}, decoded_order: :queue.new(), decoded_bytes: 0,
+      service_anchors: %{}, beacons: %{},
+      pages: Pages.new(),
+      page_load: %{
+        PageLoad.new()
+        | tasks: %{task_ref => %{entries: [], request: :none}},
+          pending: %{pending_page => task_ref, staged_page => task_ref},
+          staged: MapSet.new([staged_page])
+      },
+      residency:
+        Residency.new(
+          residency_idle_s: 30,
+          residency_pressure_bytes: 1_000,
+          residency_memory_fun: fn -> 2_000 end
+        )
+    }
+
+    relieved = Residency.relieve_pressure(state)
+    refute MapSet.member?(relieved.resident, idle_page)
+    assert MapSet.member?(relieved.page_load.staged, staged_page)
+    assert Map.has_key?(relieved.page_load.pending, pending_page)
+    assert relieved.residency.retired_pages == 1
+  end
+
   defp count_closures(action) do
     mfa = {Pages, :residency_closure, 3}
     assert {:module, Pages} = Code.ensure_loaded(Pages)

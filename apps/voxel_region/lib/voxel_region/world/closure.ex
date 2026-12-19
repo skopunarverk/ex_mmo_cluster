@@ -41,6 +41,7 @@ defmodule VoxelRegion.World.Closure do
       {:service_anchor_directory, 2},
       {:beacon_check_source, 3},
       {:beacon_check_destination, 4},
+      {:footing_at, 3},
       {:clear_airway, 5},
       {:liquid_fill, 7},
       {:apply_liquid_cells, 3},
@@ -398,6 +399,10 @@ defmodule VoxelRegion.World.Closure do
   defp seeds(state, {:beacon_check_source, _actor, id}), do: beacons(state, [id])
   defp seeds(state, {:beacon_check_destination, _cid, id, _opts}), do: beacons(state, [id])
 
+  defp seeds(_state, {:footing_at, _actor, {fx, fy, fz}}) do
+    {[], [{0, region_of({floor(fx), floor(fy + 0.5) - 1, floor(fz)})}], []}
+  end
+
   defp seeds(state, {:clear_airway, key, island, step, opts}),
     do: VoxelRegion.World.AirwayClearance.closure_seeds(state, key, island, step, opts)
 
@@ -588,19 +593,25 @@ defmodule VoxelRegion.World.Closure do
 
   defp beacons(state, ids), do: beacon_seeds(state, ids)
 
-  @doc "信标核心的读取闭包种子 `{区域键, 身份}`：出发两次校验与信标常驻驻留（`Beacons.residency_dependencies/1`）共用。"
+  @doc "信标核心的精确读取闭包种子 `{[], exact_l0_keys, []}`：只读核心所在 L0 页（含所属实例整树），不扩 26 邻页或 L1–L5 粗层。"
   def beacon_seeds(state, ids) do
     cores = for id <- ids, {:ok, beacon} <- [Map.fetch(state.beacons, id)], do: beacon.core
     micro(state, cores)
   end
 
-  @doc "用锚点微格生成页种子，交给 Pages 扩展整件预制件的依赖。"
+  @doc "用锚点微格生成精确 L0 页种子，交给 Pages 扩展整件预制件的依赖，不扩 26 邻页或粗层。"
   def service_anchor_seeds(state, ids) do
-    micro(state, for(id <- ids, do: Map.fetch!(state.service_anchors,id).core))
+    micro(state, for(id <- ids, do: Map.fetch!(state.service_anchors, id).core))
   end
 
-  defp micro(_state, points),
-    do: {Edits.edit_keys(Enum.map(points, &elem(VoxelRegion.Prefab.macro_slot(&1), 0))), []}
+  defp micro(_state, points) do
+    exact =
+      points
+      |> Enum.map(&{0, region_of(elem(VoxelRegion.Prefab.macro_slot(&1), 0))})
+      |> Enum.uniq()
+
+    {[], exact, []}
+  end
 
   defp meters({x, y, z}), do: {floor(x), floor(y), floor(z)}
 end
