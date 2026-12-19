@@ -235,6 +235,30 @@ defmodule VoxelRegion.World.Liquids do
     end
   end
 
+  @doc "判断该 L0 区域是否可能触发有限液体首次接纳：启用液体、落入液体边界内且尚未经缓存元信息记为已检时为真。"
+  def may_adopt_region?(state, region) do
+    if liquid_enabled?(state) and not liquid_checked_cached?(state, region) do
+      {{lx, ly, lz}, {hx, hy, hz}} = state.liquid_bounds
+      {ox, oy, oz} = Payload.origin(region)
+      extent = Payload.extent()
+
+      max(lx, ox) < min(hx, ox + extent) and
+        max(ly, oy) < min(hy, oy + extent) and
+        max(lz, oz) < min(hz, oz + extent)
+    else
+      false
+    end
+  end
+
+  defp liquid_checked_cached?(%{cache: cache}, region) when cache != nil do
+    match?(
+      {:ok, %{metadata: %VoxelRegion.World.Cache.PayloadMetadata{liquid_checked: true}}},
+      VoxelRegion.World.Cache.peek(cache, {:payload, {0, region}})
+    )
+  end
+
+  defp liquid_checked_cached?(_state, _region), do: false
+
   defp check_liquid_sources(state, region) do
     # 全局系统：只接纳本次加载区域（含 ring）的有限液体；地图边界不是启动扫描任务。
     # 地形只给保守候选，最终仍按 canonical owner core 读取；不为筛材质编完整 refined 载荷。

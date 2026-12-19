@@ -56,7 +56,7 @@ defmodule VoxelRegion.World.Residency do
 
     %{wanted: false, retired_pages: 0, last: %{status: :idle}, idle_ms: idle_ms, sample_ms: min(idle_ms, @sample_ms),
       max_idle_pages: max_idle_pages, pressure_bytes: pressure_bytes, memory_fun: memory_fun,
-      idle: %{}, timer: nil, timer_at: nil, sampled_at: nil, referenced: [], evaluations: 0}
+      idle: %{}, timer: nil, timer_at: nil, sampled_at: nil, pressure_checked_at: nil, referenced: [], evaluations: 0}
   end
 
   @doc """
@@ -74,13 +74,36 @@ defmodule VoxelRegion.World.Residency do
   # 1 PiB：cgroup v1 无上限时常见 9223372036854771712（~8 EiB），低于此值视为受限容器。
   @cgroup_finite_cap 1_125_899_906_842_624
 
+  @doc """
+  按 Docker / Kubernetes 标准工作集口径计算 cgroup 常驻工作集字节数：
+  从 `memory.current`（v2）或 `memory.usage_in_bytes`（v1）中扣减可由内核随时回收的
+  `inactive_file` / `total_inactive_file` 文件页缓存，避免只读磁盘缓存误触发压力驱逐。
+  """
+  @spec parse_cgroup_working_set(non_neg_integer(), binary()) :: non_neg_integer()
+  def parse_cgroup_working_set(current_bytes, stat_content)
+      when is_integer(current_bytes) and is_binary(stat_content) do
+    inactive =
+      case Regex.run(~r/^(?:total_inactive_file|inactive_file)\s+(\d+)$/m, stat_content) do
+        [_, raw] -> String.to_integer(raw)
+        _ -> 0
+      end
+
+    max(0, current_bytes - inactive)
+  end
+
   defp read_cgroup_memory_bytes do
     with {:ok, max_raw} <- File.read("/sys/fs/cgroup/memory.max"),
          {max_val, ""} <- Integer.parse(String.trim(max_raw)),
          true <- max_val > 0 and max_val < @cgroup_finite_cap,
          {:ok, cur_raw} <- File.read("/sys/fs/cgroup/memory.current"),
          {cur_val, ""} <- Integer.parse(String.trim(cur_raw)) do
-      cur_val
+      stat =
+        case File.read("/sys/fs/cgroup/memory.stat") do
+          {:ok, content} -> content
+          _ -> ""
+        end
+
+      parse_cgroup_working_set(cur_val, stat)
     else
       _ ->
         with {:ok, lim_raw} <- File.read("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
@@ -88,7 +111,13 @@ defmodule VoxelRegion.World.Residency do
              true <- lim_val > 0 and lim_val < @cgroup_finite_cap,
              {:ok, use_raw} <- File.read("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
              {use_val, ""} <- Integer.parse(String.trim(use_raw)) do
-          use_val
+          stat =
+            case File.read("/sys/fs/cgroup/memory/memory.stat") do
+              {:ok, content} -> content
+              _ -> ""
+            end
+
+          parse_cgroup_working_set(use_val, stat)
         else
           _ -> nil
         end
@@ -222,68 +251,75 @@ defmodule VoxelRegion.World.Residency do
 
   def relieve_pressure(%{residency: %{pressure_bytes: pressure, memory_fun: memory_fun}} = state)
       when is_integer(pressure) and pressure > 0 do
-    if memory_fun.() < pressure do
+    now = if state.residency.sample_ms > 0, do: Clock.monotonic(state), else: nil
+    checked_at = Map.get(state.residency, :pressure_checked_at)
+
+    if now != nil and checked_at != nil and now - checked_at < state.residency.sample_ms do
       state
     else
-      started = System.monotonic_time(:microsecond)
-
-      with {:ok, required, reasons} when required != :all <- required(state),
-           {:ok, blocked} <- Pages.residency_closure(state, persistence_pages(state), []) do
-        resident =
-          if state.resident == :all,
-            do: MapSet.union(Pages.loaded_keys(state), required),
-            else: state.resident
-
-        in_flight =
-          MapSet.union(state.page_load.staged, MapSet.new(Map.keys(state.page_load.pending)))
-
-        candidates =
-          resident
-          |> MapSet.difference(required)
-          |> MapSet.difference(blocked)
-          |> MapSet.difference(in_flight)
-
-        count = MapSet.size(candidates)
-
-        if count == 0 do
-          state
-        else
-          state = %{state | resident: resident} |> Pages.retire(candidates) |> Thermal.release_residency(candidates)
-          :erlang.garbage_collect(self())
-
-          Logger.info(
-            "voxel_page_retire_pressure pages=#{count} resident=#{MapSet.size(state.resident)} " <>
-              "in_flight=#{MapSet.size(in_flight)} published=#{state.page_store.published} " <>
-              "evaluate_us=#{System.monotonic_time(:microsecond) - started}"
-          )
-
-          now = if state.residency.sample_ms > 0, do: Clock.monotonic(state), else: nil
-
-          %{
-            state
-            | residency: %{
-                state.residency
-                | wanted: false,
-                  sampled_at: now,
-                  evaluations: state.residency.evaluations + 1,
-                  retired_pages: state.residency.retired_pages + count,
-                  idle: Map.drop(state.residency.idle, MapSet.to_list(candidates)),
-                  last: %{
-                    status: :ready,
-                    required_pages: MapSet.size(required),
-                    reasons: reasons,
-                    persistent_blocked_pages: MapSet.size(blocked),
-                    retired_last: count,
-                    pressure_evicted: count,
-                    cap_evicted: 0,
-                    resident_pages: MapSet.size(state.resident),
-                    evaluate_us: System.monotonic_time(:microsecond) - started
-                  }
-              }
-          }
-        end
+      if memory_fun.() < pressure do
+        state
       else
-        _ -> state
+        state = put_in(state.residency.pressure_checked_at, now)
+        started = System.monotonic_time(:microsecond)
+
+        with {:ok, required, reasons} when required != :all <- required(state),
+             {:ok, blocked} <- Pages.residency_closure(state, persistence_pages(state), []) do
+          resident =
+            if state.resident == :all,
+              do: MapSet.union(Pages.loaded_keys(state), required),
+              else: state.resident
+
+          in_flight =
+            MapSet.union(state.page_load.staged, MapSet.new(Map.keys(state.page_load.pending)))
+
+          candidates =
+            resident
+            |> MapSet.difference(required)
+            |> MapSet.difference(blocked)
+            |> MapSet.difference(in_flight)
+
+          count = MapSet.size(candidates)
+
+          if count == 0 do
+            state
+          else
+            state = %{state | resident: resident} |> Pages.retire(candidates) |> Thermal.release_residency(candidates)
+            :erlang.garbage_collect(self())
+
+            Logger.info(
+              "voxel_page_retire_pressure pages=#{count} resident=#{MapSet.size(state.resident)} " <>
+                "in_flight=#{MapSet.size(in_flight)} published=#{state.page_store.published} " <>
+                "evaluate_us=#{System.monotonic_time(:microsecond) - started}"
+            )
+
+            %{
+              state
+              | residency: %{
+                  state.residency
+                  | wanted: false,
+                    sampled_at: now,
+                    pressure_checked_at: now,
+                    evaluations: state.residency.evaluations + 1,
+                    retired_pages: state.residency.retired_pages + count,
+                    idle: Map.drop(state.residency.idle, MapSet.to_list(candidates)),
+                    last: %{
+                      status: :ready,
+                      required_pages: MapSet.size(required),
+                      reasons: reasons,
+                      persistent_blocked_pages: MapSet.size(blocked),
+                      retired_last: count,
+                      pressure_evicted: count,
+                      cap_evicted: 0,
+                      resident_pages: MapSet.size(state.resident),
+                      evaluate_us: System.monotonic_time(:microsecond) - started
+                    }
+                }
+            }
+          end
+        else
+          _ -> state
+        end
       end
     end
   end

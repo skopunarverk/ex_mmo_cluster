@@ -82,8 +82,21 @@ defmodule VoxelRegion.World.Canonical do
   # 区域载荷与区域换基底只碰相关区域的数量记录，不随世界的有限数量格总数线性扫描。
 
   @doc "按 liquid_units 整表重建派生索引：单测核对增量结果。"
-  def index_liquid(state),
-    do: put_liquid(Map.merge(state, %{liquid_units: %{}, liquid_regions: %{}}), state.liquid_units)
+  def index_liquid(state) do
+    {units, regions} =
+      Enum.reduce(state.liquid_units, {%{}, %{}}, fn
+        {_cell, 0}, acc ->
+          acc
+
+        {cell, quantity}, {units, regions} ->
+          region = region_of(cell)
+
+          {Map.put(units, cell, quantity),
+           Map.update(regions, region, %{cell => quantity}, &Map.put(&1, cell, quantity))}
+      end)
+
+    Map.merge(state, %{liquid_units: units, liquid_regions: regions})
+  end
 
   @doc "写数量变化 `{cell, quantity}`（0 即删除，与 `Liquid.apply_changes/2` 同义），同步维护派生索引。"
   def put_liquid(state, changes) do
@@ -111,13 +124,30 @@ defmodule VoxelRegion.World.Canonical do
   # macro_owner_cells：归属 => 宏格集合。只由 put_macro_owner/3 与 index_macro_owners/1 写；树冠投影、区域载荷、
   # 驻留闭包与存活实例只碰相关区域或归属者，不随世界的归属宏格总数或单页十万级宏格线性扫描。
 
-  @doc "按 macro_owners 整表重建派生索引：载入后与单测核对增量结果。"
+  @doc "按 macro_owners 整表重建派生索引：纯单遍重建，不触发页脏标记，载入后与单测核对增量结果。"
   def index_macro_owners(state) do
-    Enum.reduce(
-      state.macro_owners,
-      Map.merge(state, %{macro_owners: %{}, macro_owner_regions: %{}, macro_region_owners: %{}, macro_owner_cells: %{}}),
-      fn {cell, owner}, s -> put_macro_owner(s, cell, owner) end
-    )
+    {owners, owner_regions, region_owners, owner_cells} =
+      Enum.reduce(state.macro_owners, {%{}, %{}, %{}, %{}}, fn
+        {_cell, nil}, acc ->
+          acc
+
+        {cell, owner}, {owners, owner_regions, region_owners, owner_cells} ->
+          region = region_of(cell)
+
+          {
+            Map.put(owners, cell, owner),
+            Map.update(owner_regions, region, %{cell => owner}, &Map.put(&1, cell, owner)),
+            count_member(region_owners, region, owner, 1),
+            index_cell(owner_cells, owner, cell, true)
+          }
+      end)
+
+    Map.merge(state, %{
+      macro_owners: owners,
+      macro_owner_regions: owner_regions,
+      macro_region_owners: region_owners,
+      macro_owner_cells: owner_cells
+    })
   end
 
   @doc "写一个宏格的归属（nil 即删除），同步维护派生索引。"

@@ -20,6 +20,69 @@ defmodule VoxelRegion.World.Payloads do
 
   # ---- 应答
 
+  @doc """
+  无页闸缓存快路径：对已命中 `state.cache` 的请求项直接产出 `{:unchanged}` / `{:entries}` / `{:payload}`，
+  不触发 `PageLoad` 或磁盘读取；对仍驻留的命中页登记工作集引用以保持 Denning 计时语义。
+  未命中项原样返回供后续 `prepare` + `serve_item` 路径物化。
+  """
+  def serve_cached(state, client_version, items) do
+    {hits, misses, resident_hits, state} =
+      items
+      |> Enum.with_index()
+      |> Enum.reduce(
+        {%{}, [], [], state},
+        fn {%{level: level, region: region, have_seq: have_seq, have_hash: have_hash} = item, idx},
+           {hits, misses, resident_hits, s} ->
+          key = {level, region}
+
+          case cache_fetch(s, key) do
+            {:ok, bytes, header, s} ->
+              known = Map.get(s.served_headers, key) == {have_seq, have_hash}
+
+              transactions =
+                if client_version == s.cv and have_seq != 0 and known and not expired?(s, have_seq),
+                  do: LogProjection.since(s.entry_regions, s.entries, level, region, have_seq),
+                  else: :region
+
+              job = %{
+                seq: s.seq,
+                cv: s.cv,
+                client_version: client_version,
+                item: item,
+                transactions: transactions
+              }
+
+              {reply, _cache} = finalize_serve_reply(job, bytes, header)
+
+              s =
+                if elem(reply, 0) == :entries,
+                  do: s,
+                  else: %{
+                    s
+                    | served_headers: Map.put(s.served_headers, key, {header.seq, header.hash})
+                  }
+
+              resident_hits =
+                if VoxelRegion.World.Pages.resident?(s, key),
+                  do: [key | resident_hits],
+                  else: resident_hits
+
+              {Map.put(hits, idx, reply), misses, resident_hits, s}
+
+            {:miss, s} ->
+              {hits, [{idx, item} | misses], resident_hits, s}
+          end
+        end
+      )
+
+    state =
+      if resident_hits == [],
+        do: state,
+        else: VoxelRegion.World.Residency.referenced(state, [{Enum.uniq(resident_hits), [], []}])
+
+    {{state.cv, hits, Enum.reverse(misses)}, state}
+  end
+
   @doc "在权威回合仅冻结轻量输入与增量候选，不在 World 进程内执行磁盘读、Payload.decode、ring_overrides 或编码。"
   def serve_item(state, client_version, %{level: level, region: region, have_seq: have_seq, have_hash: have_hash} = item) do
     {:ok, input, state} = serve_input(state, level, region)
@@ -648,17 +711,69 @@ defmodule VoxelRegion.World.Payloads do
     end
   end
 
-  @doc "组装完整区域；已经冻结的字节是本轮只读输入，不受工作进程临时 LRU 淘汰影响。"
+  @doc "组装完整区域；已经冻结的字节是本轮只读输入，不受工作进程临时 LRU 淘汰影响；未命中区按有界并发物化。"
   def canonical_regions(state, coords, captured \\ %{}) do
-    Enum.reduce_while(coords, {:ok, [], state}, fn coord, {:ok, regions, state} ->
-      result = case Map.fetch(captured, {0, coord}) do
-        {:ok, {bytes, _header}} -> {:ok, Codec.stamp_payload_seq(bytes, state.seq), state}
-        :error -> canonical_region_bytes(state, coord)
-      end
-      case result do
-        {:ok, bytes, state} -> {:cont, {:ok, regions ++ [{coord, bytes}], state}}
-        _ -> {:halt, {:error, :canonical_incomplete}}
-      end
+    {ready, missing} =
+      Enum.reduce(coords, {%{}, []}, fn coord, {ready, missing} ->
+        key = {0, coord}
+
+        case Map.fetch(captured, key) do
+          {:ok, {bytes, _header}} ->
+            {Map.put(ready, coord, bytes), missing}
+
+          :error ->
+            case Cache.peek(state.cache, {:payload, key}) do
+              {:ok, %Cache.Entry{bytes: bytes}} -> {Map.put(ready, coord, bytes), missing}
+              :miss -> {ready, [coord | missing]}
+            end
+        end
+      end)
+
+    missing = Enum.reverse(missing)
+
+    with {:ok, built, state} <- materialize_canonical_missing(state, missing) do
+      regions =
+        Enum.map(coords, fn coord ->
+          bytes = Map.get(ready, coord) || Map.fetch!(built, coord)
+          {coord, Codec.stamp_payload_seq(bytes, state.seq)}
+        end)
+
+      {:ok, regions, state}
+    end
+  end
+
+  defp materialize_canonical_missing(state, []), do: {:ok, %{}, state}
+
+  defp materialize_canonical_missing(state, [coord]) do
+    case payload_bytes(state, 0, coord) do
+      {:ok, bytes, _header, state} -> {:ok, %{coord => bytes}, state}
+      _ -> {:error, :canonical_incomplete}
+    end
+  end
+
+  defp materialize_canonical_missing(state, coords) do
+    concurrency = max(1, min(System.schedulers_online(), 4))
+
+    coords
+    |> Task.async_stream(
+      fn coord ->
+        VoxelRegion.ServeGate.run(fn ->
+          case payload_bytes(state, 0, coord) do
+            {:ok, bytes, header, _s} -> {:ok, coord, bytes, header}
+            _ -> :error
+          end
+        end)
+      end,
+      max_concurrency: concurrency,
+      ordered: true,
+      timeout: :infinity
+    )
+    |> Enum.reduce_while({:ok, %{}, state}, fn
+      {:ok, {:ok, coord, bytes, header}}, {:ok, built, s} ->
+        {:cont, {:ok, Map.put(built, coord, bytes), cache_put(s, {0, coord}, bytes, header)}}
+
+      _, _ ->
+        {:halt, {:error, :canonical_incomplete}}
     end)
   end
 

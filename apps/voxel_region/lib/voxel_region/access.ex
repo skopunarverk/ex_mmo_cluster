@@ -225,6 +225,7 @@ defmodule VoxelRegion.Access do
     simulation_snapshot: :read,
     canonical_snapshot: :read,
     replica_snapshot: :read,
+    serve_cached: :read,
     serve_item: :read,
     serve_result: :read,
     subscribe: :read,

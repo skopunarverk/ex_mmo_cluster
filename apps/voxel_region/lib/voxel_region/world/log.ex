@@ -240,12 +240,17 @@ defmodule VoxelRegion.World.Log do
   稀疏编辑并入基底，只改真值的表示，不改任何区域物化出的字节。基底页与清空的稀疏格单元经写入口标脏，随下个切点写出。
   `compact/1` 用 1（全部压实），发布后按阈值只压实稀疏格多的区域，基底页重写摊到多次编辑上。
   """
-  def rebase_overlay(state, min_cells) do
+  def rebase_overlay(state, min_cells, max_regions \\ :infinity) do
     keys =
       for {{level, region} = key, cells} <- state.overlay_regions,
           Enum.count(cells, &(region_of(&1) == region)) >= min_cells, do: {level, key}
 
-    Enum.reduce(Enum.sort(keys), state, fn {level, {_, region}}, s ->
+    keys =
+      keys
+      |> Enum.sort()
+      |> then(fn list -> if max_regions == :infinity, do: list, else: Enum.take(list, max_regions) end)
+
+    Enum.reduce(keys, state, fn {level, {_, region}}, s ->
       {:ok, bytes, _, s} = Payloads.payload_bytes(s, level, region)
       {:ok, p} = Payload.decode(bytes)
       rebase_region(s, p)

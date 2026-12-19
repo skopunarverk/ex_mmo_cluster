@@ -150,6 +150,7 @@ defmodule VoxelRegion.World.Closure do
       {:window_input, 2},
       {:window_finished, 4},
       {:window_geometry, 3},
+      {:serve_cached, 3},
       {:serve_result, 6},
       {:compact, 0},
       {:export_file_snapshot, 2},
@@ -197,15 +198,44 @@ defmodule VoxelRegion.World.Closure do
     end
   end
 
+  @doc "预备区域所需页键：仅可能触发有限液体首次接纳的 L0 区域携带粗层祖页，L1–L5 及无需液体接纳的 L0 只读自身层级。"
+  def prepare_keys(state, keys) do
+    liquid_keys =
+      if VoxelRegion.World.Liquids.liquid_enabled?(state) do
+        for {0, region} = key <- keys,
+            VoxelRegion.World.Liquids.may_adopt_region?(state, region),
+            do: key
+      else
+        []
+      end
+
+    if liquid_keys == [],
+      do: keys,
+      else: Enum.uniq(keys ++ Pages.with_ancestors(liquid_keys))
+  end
+
   # 读整张属性 / 热表的维护入口（目录与参数发布、热实验）：装全部有行的页（父稿 P7 允许 O(范围)）。
   defp seeds(_state, {tag, _}) when tag in [:publish_properties, :thermal_experiment], do: :all
   defp seeds(_state, {:publish_parameters, _, _}), do: :all
 
-  # 预备之后的有限液体接纳（`adopt_liquid_regions`）会提交液体：L0 键带粗层祖页。
-  defp seeds(_state, {:prepare, keys}), do: {Pages.with_ancestors(keys), []}
+  # 预备之后的有限液体接纳（`adopt_liquid_regions`）只在命中边界且未校验的 L0 区域提交液体。
+  defp seeds(state, {:prepare, keys}), do: {prepare_keys(state, keys), []}
 
-  defp seeds(_state, {:adopt_liquid, regions}),
-    do: {Pages.with_ancestors(Enum.map(regions, &{0, &1})), []}
+  defp seeds(state, {:adopt_liquid, regions}) do
+    case prepare_keys(state, Enum.map(regions, &{0, &1})) do
+      keys ->
+        liquid_keys =
+          if VoxelRegion.World.Liquids.liquid_enabled?(state) do
+            for {0, r} = key <- Enum.map(regions, &{0, &1}),
+                VoxelRegion.World.Liquids.may_adopt_region?(state, r),
+                do: key
+          else
+            []
+          end
+
+        if liquid_keys == [], do: :none, else: {keys, []}
+    end
+  end
 
   defp seeds(state, {:prepare_intent, message}), do: intent(state, message)
   defp seeds(_state, {:prepared_intent, needs, _message, _decoded}), do: needs

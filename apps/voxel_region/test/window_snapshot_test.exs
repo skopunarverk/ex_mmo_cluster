@@ -427,6 +427,47 @@ defmodule VoxelRegion.WindowSnapshotTest do
     assert snapshot.epochs == %{}
   end
 
+  # 回归（2026-12-19 奥图托尔 27 区串行编码 6.66 s + index_macro_owners 逐格调用 put_macro_owner）：
+  # canonical_regions 对未缓存 L0 区并发物化并保持确定序与缓存写入；index_macro_owners/index_liquid 纯重建索引。
+  test "canonical_regions 并发物化未缓存区并保持确定序，index_macro_owners/index_liquid 纯重建不触碰脏标记" do
+    box = {{0, 0, 0}, {2, 1, 2}}
+    coords = VoxelRegion.CollisionSource.regions(box)
+    assert length(coords) == 4
+
+    source = %{observer: self(), root: "unused"}
+    {:ok, bytes0, header0} = VoxelRegion.TestSupport.Source.read(source, 0, {0, 0, 0})
+
+    state =
+      %{
+        empty()
+        | seq: 7,
+          cv: header0.content_version,
+          source: VoxelRegion.TestSupport.Source,
+          source_state: source
+      }
+      |> Map.merge(%{
+        macro_owners: %{{1, 1, 1} => {1, 1}, {65, 1, 1} => {1, 2}},
+        liquid_units: %{{2, 2, 2} => 500}
+      })
+      |> Payloads.cache_put({0, {0, 0, 0}}, bytes0, header0)
+      |> VoxelRegion.World.Canonical.index_macro_owners()
+      |> VoxelRegion.World.Canonical.index_liquid()
+
+    assert state.macro_owner_regions[{0, 0, 0}] == %{{1, 1, 1} => {1, 1}}
+    assert state.macro_owner_regions[{1, 0, 0}] == %{{65, 1, 1} => {1, 2}}
+    assert state.macro_region_owners[{0, 0, 0}] == %{{1, 1} => 1}
+    assert state.macro_owner_cells[{1, 1}] == MapSet.new([{1, 1, 1}])
+    assert state.liquid_regions[{0, 0, 0}] == %{{2, 2, 2} => 500}
+
+    captured = %{{0, {0, 0, 0}} => {bytes0, header0}}
+    assert {:ok, regions, next_state} = Payloads.canonical_regions(state, coords, captured)
+    assert Enum.map(regions, &elem(&1, 0)) == coords
+
+    for coord <- coords do
+      assert Payloads.cached?(next_state, {0, coord})
+    end
+  end
+
   defp transfer(cursor, view \\ %{}, max_words \\ 0) do
     case WindowSnapshot.next(cursor) do
       :done ->

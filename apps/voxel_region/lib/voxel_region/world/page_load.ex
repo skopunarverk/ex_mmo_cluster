@@ -35,7 +35,7 @@ defmodule VoxelRegion.World.PageLoad do
     {:input, context, _} = state.input_current
     request = context.request_ref
     put_in(state.page_load.preparations[token], %{caller: caller, monitor: Process.monitor(caller),
-      request: request, needs: {Pages.with_ancestors(keys), exact, ids}, payloads: %{}})
+      request: request, needs: {Closure.prepare_keys(state, keys), exact, ids}, payloads: %{}})
   end
 
   @doc "冻结区域的派生计算凭证归现有请求作用域所有；完成、取消或 DOWN 一起释放。"

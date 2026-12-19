@@ -285,18 +285,32 @@ defmodule VoxelRegion.World.Observation do
   defp component_geometry(state, box, only) do
     # 按格坐标的确定序累加（父稿 Q5）：浮点求和与窗口代表点不随驻留的 refined 整表次序变化（M2b 按需装页）。
     cache = Map.take(Map.get(state, :component_cache, %{}), Map.keys(state.refined_owners))
-    wanted = only && MapSet.new(only)
-    Enum.reduce(state.refined_owners, {%{}, cache}, fn {owner, cells}, {rows, cache} ->
+
+    entries =
+      case only do
+        nil ->
+          state.refined_owners
+
+        owners ->
+          for owner <- owners,
+              {:ok, cells} <- [Map.fetch(state.refined_owners, owner)],
+              do: {owner, cells}
+      end
+
+    Enum.reduce(entries, {%{}, cache}, fn {owner, cells}, {rows, cache} ->
       selected =
         not local_damage_owner?(state, owner) and
-          (wanted == nil or MapSet.member?(wanted, owner)) and
           (box == nil or Enum.any?(cells, &VoxelRegion.PropertyObservation.contains?(&1, box)))
+
       if selected do
         {_, inputs} = tag = component_tag(state, cells)
-        geometry = case Map.get(cache, owner) do
-          {^tag, geometry} -> geometry
-          _ -> component_geometry(state.properties, owner, inputs, {0.0, MapSet.new(), []})
-        end
+
+        geometry =
+          case Map.get(cache, owner) do
+            {^tag, geometry} -> geometry
+            _ -> component_geometry(state.properties, owner, inputs, {0.0, MapSet.new(), []})
+          end
+
         {Map.put(rows, owner, geometry), Map.put(cache, owner, {tag, geometry})}
       else
         {rows, cache}

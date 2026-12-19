@@ -18,8 +18,9 @@ defmodule VoxelRegion.World.PageCut do
   alias VoxelRegion.LogProjection
   alias VoxelRegion.World.{Casting, Liquids, Log, Pages, PageWriter, Projectiles, Thermal}
 
-  # 发布后压实 core 稀疏格达到这个数的区域（`Log.rebase_overlay/2`）。
+  # 发布后压实 core 稀疏格达到这个数的区域（`Log.rebase_overlay/3`）；单次后台发布最多压实 1 个区避免长时间阻塞 World。
   @rebase_cells 4096
+  @rebase_max_regions_per_cut 1
 
   @interval_ms 30_000
   @retry_ms 200
@@ -364,8 +365,11 @@ defmodule VoxelRegion.World.PageCut do
     state = retire_replicas(state)
     Enum.each(done, fn {from, _} -> GenServer.reply(from, :ok) end)
     state = assess(state)
-    # 按区压实是非必要的后台维护：超软上限时不做（§5.3）。
-    state = if at_least?(state, :soft), do: state, else: Log.rebase_overlay(state, @rebase_cells)
+    # 按区压实是非必要的后台维护：超软上限或有在途装页任务时不做（§5.3），且每次最多压实 1 个区防止阻塞 World。
+    state =
+      if at_least?(state, :soft) or map_size(state.page_load.tasks) > 0,
+        do: state,
+        else: Log.rebase_overlay(state, @rebase_cells, @rebase_max_regions_per_cut)
     state = maybe_open(state)
     state = if state.seq > seq, do: schedule(state), else: state
     VoxelRegion.World.Residency.request(state)

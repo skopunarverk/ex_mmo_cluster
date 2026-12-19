@@ -325,9 +325,9 @@ defmodule VoxelRegion.PageEvictionTest do
   end
 
   # 回归（2026-12-09 线上空闲页无界堆积）：即使未触达 RSS 水线，空闲等待页超过上限时按最久未用（at 升序）提前退休最旧页。
-  # 第一城释放后整批驻留页数记为 cap（含其 L0–L5 3×3×3 邻域，共 162 页）；设上限 162 页，
+  # 第一城释放后整批驻留页数记为 cap（未启用液体时仅 L0 3×3×3 邻域，共 27 页）；设上限 27 页，
   # 第二城释放后总空闲页超限 → 更旧的第一城页按最久未用提前退休，较新的第二城页保留。
-  @tag idle_s: 30, max_idle_pages: 162
+  @tag idle_s: 30, max_idle_pages: 27
   test "空闲页上限：超限时按最久未用提前退休最早离开的页，保留较新的空闲页", c do
     clock = elem(Keyword.fetch!(c.opts, :clock), 1)
     old_key = {0, {0, 0, 0}}
@@ -337,10 +337,10 @@ defmodule VoxelRegion.PageEvictionTest do
     assert [%{material: 0}] = World.material_snapshot(c.world, [], [{2, 1, 2}]).probe_occupancy
     assert :ok = World.set_simulation_windows(c.world, [])
     WorldClock.advance(clock, 1_000)
-    await(fn -> World.residency_status(c.world).idle_pages == 162 end)
+    await(fn -> World.residency_status(c.world).idle_pages == 27 end)
     assert Pages.resident?(:sys.get_state(c.world), old_key)
 
-    # t = 5 s：装入并释放第二城；两城均未满 τ（30 s），总空闲页超过 162 → 更旧的第一城（t=0）被提前退休，较新的第二城保留。
+    # t = 5 s：装入并释放第二城；两城均未满 τ（30 s），总空闲页超过 27 → 更旧的第一城（t=0）被提前退休，较新的第二城保留。
     WorldClock.advance(clock, 4_000)
     assert :ok = World.set_simulation_windows(c.world, [{{5, 0, 0}, {6, 1, 1}}])
     assert [%{material: 0}] = World.material_snapshot(c.world, [], [{5 * 64 + 2, 1, 2}]).probe_occupancy
@@ -350,7 +350,7 @@ defmodule VoxelRegion.PageEvictionTest do
     assert Pages.resident?(:sys.get_state(c.world), new_key)
     status = World.residency_status(c.world)
     assert status.cap_evicted > 0
-    assert status.idle_pages == 162
+    assert status.idle_pages == 27
   end
 
   @tag source: HeldEnsure
@@ -572,6 +572,99 @@ defmodule VoxelRegion.PageEvictionTest do
     refute Pages.resident?(state, {1, {0, 0, 0}})
     refute Map.has_key?(state.structure_pages, fragment)
     assert state.structure == %{}
+  end
+
+  # 回归（2026-12-19 线上 cgroup memory.current 计入 ~1.2 GiB 可回收文件缓存导致永久压力抖动）：
+  # 工作集口径必须扣减 cgroup v2 inactive_file / cgroup v1 total_inactive_file。
+  test "cgroup 工作集内存解析扣减可回收 inactive_file 页缓存（v2 与 v1）" do
+    v2_stat = "anon 2315558912\nfile 1200000000\ninactive_file 1100000000\nactive_file 100000000\n"
+    assert VoxelRegion.World.Residency.parse_cgroup_working_set(3_515_558_912, v2_stat) == 2_415_558_912
+
+    v1_stat = "cache 1200000000\nrss 2315558912\ntotal_inactive_file 1150000000\n"
+    assert VoxelRegion.World.Residency.parse_cgroup_working_set(3_515_558_912, v1_stat) == 2_365_558_912
+
+    # 极端情况下 inactive_file 大于 current 不得下溢为负。
+    assert VoxelRegion.World.Residency.parse_cgroup_working_set(100, "inactive_file 500\n") == 0
+  end
+
+  # 回归（2026-12-19 线上回青岚 46s 内触发 63 次 relieve_pressure 占用主进程 10.88 s）：
+  # sample_ms > 0 时，同一采样周期内重复调用 relieve_pressure 必须节流，最多求值一次。
+  @tag idle_s: 30
+  test "relieve_pressure 在 sample_ms 冷却期内节流，不因高频 page_stage 反复全量求值", c do
+    clock = elem(Keyword.fetch!(c.opts, :clock), 1)
+    world =
+      start_supervised!(
+        {World,
+         Keyword.merge(c.opts,
+           residency_pressure_bytes: 1,
+           residency_memory_fun: fn -> 10_000 end
+         )},
+        id: :pressure_cooldown_world
+      )
+
+    # 装入一批无关页并越过初始冷却，确保 st0 含有待驱逐空闲页且处于超水线状态。
+    assert :ok = World.set_simulation_windows(world, [{{0, 0, 0}, {1, 1, 1}}])
+    assert [%{material: 0}] = World.material_snapshot(world, [], [{2, 1, 2}]).probe_occupancy
+    assert :ok = World.set_simulation_windows(world, [])
+    WorldClock.advance(clock, 1_000)
+
+    st0 = :sys.get_state(world)
+    st0 = Map.put(st0, :resident, MapSet.put(st0.resident, {0, {8, 0, 0}}))
+    evals0 = st0.residency.evaluations
+    st1 = VoxelRegion.World.Residency.relieve_pressure(st0)
+    assert st1.residency.evaluations == evals0 + 1
+    refute Pages.resident?(st1, {0, {8, 0, 0}})
+
+    # 同一时钟刻（< sample_ms）即使又有新的无关驻留页，仍必须因冷却期直接跳过，不再跑 required/1。
+    st1_with_page = Map.put(st1, :resident, MapSet.put(st1.resident, {0, {9, 0, 0}}))
+    st2 = VoxelRegion.World.Residency.relieve_pressure(st1_with_page)
+    assert st2.residency.evaluations == st1.residency.evaluations
+    assert Pages.resident?(st2, {0, {9, 0, 0}})
+
+    # 推进满 sample_ms（1 s）后重新允许减压评估并驱逐该空闲页。
+    WorldClock.advance(clock, 1_000)
+    st3 = VoxelRegion.World.Residency.relieve_pressure(st2)
+    assert st3.residency.evaluations == st1.residency.evaluations + 1
+    refute Pages.resident?(st3, {0, {9, 0, 0}})
+  end
+
+  # 回归（2026-12-19 线上如苑冷装期间 PageCut.published 同步调用 rebase_overlay 卡死 World 18.6 s）：
+  # Log.rebase_overlay/3 支持单次最大压实区数上限，且 PageCut 后台发布在有在途装页任务时跳过非必要压实。
+  test "Log.rebase_overlay/3 支持 max_regions 上限，避免单次后台发布压实全部高密度区" do
+    root = Path.join(System.tmp_dir!(), "rebase-cap-#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(root) end)
+
+    world =
+      start_supervised!(
+        {World,
+         name: nil,
+         source: VoxelRegion.TestSupport.Source,
+         observer: self(),
+         log: VoxelRegion.OverlayLog.Ephemeral,
+         root: root},
+        id: :rebase_cap_world
+      )
+
+    # 在两个不同 L0 区域各写入 1 格稀疏编辑。
+    assert {:ok, _} = World.apply_edits(world, [{{1, 1, 1}, 11}, {{129, 1, 1}, 11}])
+    st = :sys.get_state(world)
+    l0_before =
+      for {{0, r} = k, cells} <- st.overlay_regions,
+          Enum.any?(cells, &(VoxelRegion.World.Canonical.region_of(&1) == r)),
+          do: k
+
+    assert length(l0_before) == 2
+
+    # 限制 max_regions = 1：只压实 1 个区，其余留待下一周期。
+    st_one = VoxelRegion.World.Log.rebase_overlay(st, 1, 1)
+    rebased_count =
+      Enum.count(l0_before, &Map.has_key?(st_one.region_bases, &1))
+
+    assert rebased_count == 1
+
+    # 默认 :infinity（compact/1 显式全量压实）：全部压实。
+    st_all = VoxelRegion.World.Log.rebase_overlay(st, 1)
+    assert Enum.all?(l0_before, &Map.has_key?(st_all.region_bases, &1))
   end
 
   defp relay(parent) do

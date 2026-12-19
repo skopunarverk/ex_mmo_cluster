@@ -157,41 +157,51 @@ defmodule VoxelRegion.World do
     case Codec.decode_request(request) do
       {:ok, client_version, items} ->
         if Enum.all?(items, &valid_request_item?/1) do
-          prepare(server, Enum.map(items, &{&1.level, &1.region}), fn token ->
-            # 一个 region（含 ring）在 owner 内原子冻结；请求进程编码期间，交互可以继续提交。
-            # cv 在 World 生命周期内不变，每个 payload 自带其物化时的 seq/hash。
-            cv = VoxelRegion.World.PageLoad.call(server, :content_version, 60_000)
+          {cv, hits, misses} =
+            VoxelRegion.World.PageLoad.call(server, {:serve_cached, client_version, items}, 60_000)
 
-            case Enum.reduce_while(items, {:ok, []}, fn item, {:ok, replies} ->
-                   case VoxelRegion.World.PageLoad.call(
-                          server,
-                          {:serve_item, token, client_version, item},
-                          60_000
-                        ) do
-                     {:ok, job} ->
-                       case VoxelRegion.World.Payloads.encode_reply(job) do
-                         {:error, _} = error ->
-                           {:halt, error}
+          if misses == [] do
+            replies = for {_, idx} <- Enum.with_index(items), do: Map.fetch!(hits, idx)
+            {:ok, Codec.encode_reply(cv, replies)}
+          else
+            miss_keys = Enum.map(misses, fn {_, item} -> {item.level, item.region} end)
 
-                         {reply, cache} ->
-                           :ok =
-                             VoxelRegion.World.PageLoad.call(
-                               server,
-                               {:serve_result, token, job.cache_ref, item, cache, elem(reply, 0)},
-                               60_000
-                             )
+            prepare(server, miss_keys, fn token ->
+              case Enum.reduce_while(misses, {:ok, hits}, fn {idx, item}, {:ok, acc} ->
+                     case VoxelRegion.World.PageLoad.call(
+                            server,
+                            {:serve_item, token, client_version, item},
+                            60_000
+                          ) do
+                       {:ok, job} ->
+                         case VoxelRegion.World.Payloads.encode_reply(job) do
+                           {:error, _} = error ->
+                             {:halt, error}
 
-                           {:cont, {:ok, [reply | replies]}}
-                       end
+                           {reply, cache} ->
+                             :ok =
+                               VoxelRegion.World.PageLoad.call(
+                                 server,
+                                 {:serve_result, token, job.cache_ref, item, cache, elem(reply, 0)},
+                                 60_000
+                               )
 
-                     {:error, _} = error ->
-                       {:halt, error}
-                   end
-                 end) do
-              {:ok, replies} -> {:ok, Codec.encode_reply(cv, Enum.reverse(replies))}
-              error -> error
-            end
-          end)
+                             {:cont, {:ok, Map.put(acc, idx, reply)}}
+                         end
+
+                       {:error, _} = error ->
+                         {:halt, error}
+                     end
+                   end) do
+                {:ok, merged} ->
+                  replies = for {_, idx} <- Enum.with_index(items), do: Map.fetch!(merged, idx)
+                  {:ok, Codec.encode_reply(cv, replies)}
+
+                error ->
+                  error
+              end
+            end)
+          end
         else
           {:error, :invalid_request}
         end
@@ -1896,6 +1906,7 @@ defmodule VoxelRegion.World do
   # 豁免的消息整条处理链都不读写属性记录（区域载荷、工具目录、版本号），不必写回；身体接触只读脚格温度，
   # 由 Thermal.body_contacts 直接读原生侧当前值。
   @unflushed [
+    :serve_cached,
     :serve_item,
     :serve_result,
     :tool_definition,
@@ -3151,6 +3162,19 @@ defmodule VoxelRegion.World do
       })
 
     {:reply, stats, state}
+  end
+
+  defp call({:serve_cached, client_version, items}, _from, state) do
+    started = System.monotonic_time(:microsecond)
+    {{cv, hits, misses} = reply, state} = Payloads.serve_cached(state, client_version, items)
+
+    if map_size(hits) > 0 do
+      Logger.info(
+        "voxel_serve_cached hits=#{map_size(hits)} misses=#{length(misses)} cv=#{cv} us=#{System.monotonic_time(:microsecond) - started}"
+      )
+    end
+
+    {:reply, reply, state}
   end
 
   defp call({:serve_item, token, client_version, item}, _from, state) do

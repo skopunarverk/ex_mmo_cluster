@@ -247,4 +247,84 @@ defmodule VoxelRegion.ServeOffloadTest do
     assert {:ok, _} = Task.await(t2, 5_000)
     assert :atomics.get(max_active, 1) == 1
   end
+
+  # 回归（2026-12-19 线上回青岚 47 s / 78 轮 PageLoad / 894/1025 缓存命中仍触发装页）：
+  # 载荷缓存命中的已退休区域必须经无页闸快路径直接回 unchanged / payload，不得重装 PG 页。
+  test "serve 命中 state.cache 的已退休区域直接返回 unchanged/payload，不触发 PageLoad 重装" do
+    root = Path.join(System.tmp_dir!(), "serve-cache-fast-#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(root) end)
+
+    world =
+      start_supervised!(
+        {World,
+         name: nil,
+         source: TracingSource,
+         notify: self(),
+         log: OverlayLog.File,
+         residency_idle_s: 30,
+         root: root}
+      )
+
+    cv = World.content_version(world)
+    key = {0, {3, 0, 0}}
+
+    req_cold =
+      Codec.encode_request(cv, [%{level: 0, region: {3, 0, 0}, have_seq: 0, have_hash: 0}])
+      |> IO.iodata_to_binary()
+
+    assert {:ok, resp1} = World.serve(world, req_cold)
+    assert {:ok, ^cv, [{:payload, 0, {3, 0, 0}, bytes1}]} = Codec.decode_reply(IO.iodata_to_binary(resp1))
+    assert {:ok, header1} = Codec.decode_payload_header(bytes1)
+
+    # 显式维护后该页退休（离开 state.resident），但压缩载荷仍保留在 state.cache 中。
+    assert World.maintain_residency(world).status == :ready
+    refute VoxelRegion.World.Pages.resident?(:sys.get_state(world), key)
+    assert VoxelRegion.World.Payloads.cached?(:sys.get_state(world), key)
+
+    # 1. 带匹配 (have_seq, have_hash) 再次请求 -> 直接回 unchanged，且不得重新装入 state.resident！
+    req_unchanged =
+      Codec.encode_request(cv, [
+        %{level: 0, region: {3, 0, 0}, have_seq: header1.seq, have_hash: header1.hash}
+      ])
+      |> IO.iodata_to_binary()
+
+    assert {:ok, resp2} = World.serve(world, req_unchanged)
+    assert {:ok, ^cv, [{:unchanged, 0, {3, 0, 0}}]} = Codec.decode_reply(IO.iodata_to_binary(resp2))
+    refute VoxelRegion.World.Pages.resident?(:sys.get_state(world), key)
+
+    # 2. 不带本地基底（have_seq=0）再次请求 -> 直接从 state.cache 回 payload，同样不触发 PageLoad！
+    assert {:ok, resp3} = World.serve(world, req_cold)
+    assert {:ok, ^cv, [{:payload, 0, {3, 0, 0}, ^bytes1}]} = Codec.decode_reply(IO.iodata_to_binary(resp3))
+    refute VoxelRegion.World.Pages.resident?(:sys.get_state(world), key)
+  end
+
+  # 回归（2026-12-19 线上 HTTP L1-L5 批次每次多装上百个无用祖页 pages=514 rows=0）：
+  # Closure {:prepare, keys} 只对可能触发有限液体接纳的 L0 区域携带粗层祖页，L1-L5 及无液体 L0 不膨胀祖页。
+  test "Closure {:prepare, keys} 不为 L1-L5 或未启用液体的 L0 区域膨胀粗层祖页" do
+    base_state = %{liquid_bounds: nil, properties: nil, cache: nil}
+
+    assert {[{1, {2, 0, 0}}], [], []} ==
+             VoxelRegion.World.Closure.needs(base_state, {:prepare, [{1, {2, 0, 0}}]})
+
+    assert {[{0, {2, 0, 0}}], [], []} ==
+             VoxelRegion.World.Closure.needs(base_state, {:prepare, [{0, {2, 0, 0}}]})
+
+    liquid_state = %{
+      liquid_bounds: {{-64, -64, -64}, {64, 64, 64}},
+      properties: %{liquid: %{step_seconds: 1}},
+      cache: nil
+    }
+
+    # L1 区域永远不会触发 adopt_liquid_regions，不得带 L2-L5 祖页。
+    assert {[{1, {0, 0, 0}}], [], []} ==
+             VoxelRegion.World.Closure.needs(liquid_state, {:prepare, [{1, {0, 0, 0}}]})
+
+    # 越界 L0 也不触发液体接纳，不带粗层祖页。
+    assert {[{0, {10, 0, 0}}], [], []} ==
+             VoxelRegion.World.Closure.needs(liquid_state, {:prepare, [{0, {10, 0, 0}}]})
+
+    # 边界内且未检查的 L0 必须保留 L1-L5 祖页以支持液体提交。
+    {keys, [], []} = VoxelRegion.World.Closure.needs(liquid_state, {:prepare, [{0, {0, 0, 0}}]})
+    assert Enum.sort(Enum.map(keys, &elem(&1, 0))) == [0, 1, 2, 3, 4, 5]
+  end
 end
