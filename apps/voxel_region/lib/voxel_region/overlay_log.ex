@@ -196,6 +196,26 @@ defmodule VoxelRegion.OverlayLog do
     @behaviour VoxelRegion.OverlayLog
     import Bitwise
 
+    @pages_cache :voxim_overlay_file_pages_cache
+    @max_cached_files 32
+
+    @doc "确保文件页表只读索引缓存 ETS 表已创建（应用启动时由监督树根进程持有）。"
+    def ensure_cache_table do
+      case :ets.whereis(@pages_cache) do
+        :undefined ->
+          try do
+            :ets.new(@pages_cache, [:named_table, :set, :public, read_concurrency: true])
+          rescue
+            ArgumentError -> :ok
+          end
+
+          :ok
+
+        _tid ->
+          :ok
+      end
+    end
+
     @impl true
     def open(world_dir, _cv), do: Path.join(world_dir, "overlay.log")
 
@@ -307,22 +327,56 @@ defmodule VoxelRegion.OverlayLog do
 
     @impl true
     def read_pages(path, keys, fragment_segments) do
-      pages = read_pages(path)
+      {pages, index} = read_pages_indexed(path)
       p = pages.prefix
-      wanted = MapSet.new(keys)
 
       rows =
-        if p == nil do
+        if p == nil or keys == [] do
           []
         else
-          for {key, versions} <- pages.segments, page_row?(key, wanted, fragment_segments),
-              {cut, payload} = visible(versions, p), cut != nil, do: Map.put(key, :payload, payload)
+          frags = MapSet.new(fragment_segments)
+
+          keys
+          |> Enum.uniq()
+          |> Enum.reduce(%{}, fn key, acc ->
+            acc =
+              case Map.get(index.by_direct, key) do
+                nil ->
+                  acc
+
+                list ->
+                  Enum.reduce(list, acc, fn {row_key, row}, m ->
+                    if row.level == 0 or not MapSet.member?(frags, row.segment),
+                      do: Map.put(m, row_key, row),
+                      else: m
+                  end)
+              end
+
+            frag_list =
+              case key do
+                {0, _} -> Map.get(index.by_l0_high, key)
+                _ -> Map.get(index.by_coarse_high, key)
+              end
+
+            case frag_list do
+              nil ->
+                acc
+
+              list ->
+                Enum.reduce(list, acc, fn {row_key, row}, m ->
+                  if MapSet.member?(frags, row.segment), do: Map.put(m, row_key, row), else: m
+                end)
+            end
+          end)
+          |> Map.values()
         end
 
       %{prefix: p, rows: rows}
     end
 
     @impl true
+    def locate(_path, []), do: %{}
+
     def locate(path, ids) do
       locators = Map.get(read_pages(path), :locators, %{})
       for id <- ids, {:ok, value} <- [Map.fetch(locators, id)], into: %{}, do: {id, value}
@@ -338,22 +392,13 @@ defmodule VoxelRegion.OverlayLog do
       end
     end
 
-    # 与 `DataService.Voxel.PageStore.read_pages/4` 同一选行规则。
-    defp page_row?(%{level: level, region: {x, y, z} = region, segment: segment}, wanted, fragments) do
-      fragment? = segment in fragments
-
-      (level == 0 and MapSet.member?(wanted, {0, region})) or
-        (fragment? and MapSet.member?(wanted, {0, region})) or
-        (not fragment? and level > 0 and MapSet.member?(wanted, {level, region})) or
-        (fragment? and MapSet.member?(wanted, {level, {Integer.floor_div(x, 1 <<< level), Integer.floor_div(y, 1 <<< level),
-          Integer.floor_div(z, 1 <<< level)}}))
-    end
-
-    defp visible(versions, p), do: versions |> Enum.filter(&(elem(&1, 0) <= p)) |> Enum.max_by(&elem(&1, 0), fn -> {nil, nil} end)
+    defp visible(versions, p),
+      do: versions |> Enum.filter(&(elem(&1, 0) <= p)) |> Enum.max_by(&elem(&1, 0), fn -> {nil, nil} end)
 
     defp visible_entities(pages) do
       for {{domain, key}, versions} <- pages.world_state,
-          {cut, payload} = visible(versions, pages.prefix), cut != nil,
+          {cut, payload} = visible(versions, pages.prefix),
+          cut != nil,
           do: %{domain: domain, entity_key: key, payload: payload}
     end
 
@@ -370,30 +415,123 @@ defmodule VoxelRegion.OverlayLog do
     defp put_rows(pages, cut_seq, rows) do
       {locators, rows} = Enum.split_with(rows, &Map.has_key?(&1, :locator))
       {entities, rows} = Enum.split_with(rows, &Map.has_key?(&1, :world_state))
+
       put = fn key, payload, acc ->
         Map.update(acc, key, %{cut_seq => payload}, &Map.put(&1, cut_seq, payload))
       end
+
       segments = Enum.reduce(rows, pages.segments, &put.(Map.delete(&1, :payload), &1.payload, &2))
       world_state = Enum.reduce(entities, pages.world_state, &put.(&1.world_state, &1.payload, &2))
 
       # 定位行只插入（与 PG 的 ON CONFLICT DO NOTHING 同义）。
       found = Map.get(pages, :locators, %{})
-      located = Enum.reduce(locators, found, fn row, acc -> Map.put_new(acc, row.locator, Map.take(row, [:root, :home])) end)
+
+      located =
+        Enum.reduce(locators, found, fn row, acc ->
+          Map.put_new(acc, row.locator, Map.take(row, [:root, :home]))
+        end)
+
       %{pages | segments: segments, world_state: world_state} |> Map.put(:locators, located)
     end
 
-    # 旧测试文件缺实体表，仅在此补齐。旧夹具全部重建为格式 4 后即可移除。
-    defp read_pages(path) do
-      case Elixir.File.read(pages_path(path)) do
-        {:ok, bytes} -> Map.put_new(:erlang.binary_to_term(bytes), :world_state, %{})
-        {:error, :enoent} -> %{prefix: nil, segments: %{}, world_state: %{}, globals: %{}}
+    # 仅保留空或已有文件索引读取；写入后同步刷新 ETS 索引缓存，避免每次装页重读并反序列化整份 pages.etf。
+    defp read_pages(path), do: elem(read_pages_indexed(path), 0)
+
+    defp read_pages_indexed(path) do
+      file = pages_path(path)
+      ensure_cache_table()
+
+      case Elixir.File.stat(file, time: :posix) do
+        {:ok, %Elixir.File.Stat{inode: inode, mtime: mtime, size: size}} ->
+          stamp = {inode, mtime, size}
+
+          case :ets.lookup(@pages_cache, file) do
+            [{^file, ^stamp, pages, index}] ->
+              {pages, index}
+
+            _ ->
+              pages = decode_pages_file!(file)
+              index = build_pages_index(pages)
+              cache_put_pages(file, stamp, pages, index)
+              {pages, index}
+          end
+
+        {:error, :enoent} ->
+          :ets.delete(@pages_cache, file)
+          empty = %{prefix: nil, segments: %{}, world_state: %{}, globals: %{}}
+          {empty, empty_index()}
       end
     end
 
+    defp decode_pages_file!(file) do
+      bytes = Elixir.File.read!(file)
+      Map.put_new(:erlang.binary_to_term(bytes), :world_state, %{})
+    end
+
+    defp cache_put_pages(file, stamp, pages, index) do
+      if :ets.info(@pages_cache, :size) >= @max_cached_files do
+        :ets.delete_all_objects(@pages_cache)
+      end
+
+      :ets.insert(@pages_cache, {file, stamp, pages, index})
+      :ok
+    end
+
+    defp empty_index, do: %{by_direct: %{}, by_l0_high: %{}, by_coarse_high: %{}}
+
+    defp build_pages_index(%{prefix: nil}), do: empty_index()
+
+    defp build_pages_index(%{prefix: p, segments: segments}) do
+      Enum.reduce(segments, empty_index(), fn {key, versions}, acc ->
+        case visible(versions, p) do
+          {nil, _} ->
+            acc
+
+          {_cut, payload} ->
+            row = Map.put(key, :payload, payload)
+            entry = {key, row}
+            %{level: level, region: {x, y, z} = region} = key
+
+            acc =
+              update_in(acc.by_direct, fn m ->
+                Map.update(m, {level, region}, [entry], &[entry | &1])
+              end)
+
+            if level > 0 do
+              coarse =
+                {Integer.floor_div(x, 1 <<< level), Integer.floor_div(y, 1 <<< level),
+                 Integer.floor_div(z, 1 <<< level)}
+
+              acc
+              |> update_in([:by_l0_high], fn m ->
+                Map.update(m, {0, region}, [entry], &[entry | &1])
+              end)
+              |> update_in([:by_coarse_high], fn m ->
+                Map.update(m, {level, coarse}, [entry], &[entry | &1])
+              end)
+            else
+              acc
+            end
+        end
+      end)
+    end
+
     defp write_pages_file(path, pages) do
+      file = pages_path(path)
       Elixir.File.mkdir_p!(Path.dirname(path))
-      Elixir.File.write!(pages_path(path) <> ".tmp", :erlang.term_to_binary(pages))
-      Elixir.File.rename!(pages_path(path) <> ".tmp", pages_path(path))
+      Elixir.File.write!(file <> ".tmp", :erlang.term_to_binary(pages))
+      Elixir.File.rename!(file <> ".tmp", file)
+      ensure_cache_table()
+
+      case Elixir.File.stat(file, time: :posix) do
+        {:ok, %Elixir.File.Stat{inode: inode, mtime: mtime, size: size}} ->
+          cache_put_pages(file, {inode, mtime, size}, pages, build_pages_index(pages))
+
+        _ ->
+          :ets.delete(@pages_cache, file)
+      end
+
+      :ok
     end
 
     defp pages_path(path), do: Path.join(Path.dirname(path), "pages.etf")

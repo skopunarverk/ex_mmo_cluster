@@ -293,8 +293,8 @@ defmodule VoxelRegion.MagicSenseFieldTest do
       {expand_keys, exact_keys, _ids} =
         Closure.needs(fake_state, {:authorize_cast, token, a, req})
 
-      # feet={0.5, 1.0, 0.5} -> origin={0, 1, 0}, radius=28 -> 覆盖多象限 L0 页
-      assert {0, {0, 0, 0}} in expand_keys
+      # feet={0.5, 1.0, 0.5} -> origin={0, 1, 0}, radius=28 -> 覆盖多象限精确 L0 页，无 27 邻页膨胀
+      assert expand_keys == []
       assert {0, {0, 0, 0}} in exact_keys
       assert {0, {-1, -1, -1}} in exact_keys
     end

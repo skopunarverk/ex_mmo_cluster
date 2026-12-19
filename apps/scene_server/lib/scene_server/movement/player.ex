@@ -4544,9 +4544,18 @@ defmodule SceneServer.Movement.Player do
 
       {:ok, message, stats} ->
         reliable(state, :voxel, message)
+        wire_bytes = Map.get(stats, :wire_bytes, stats.body_bytes)
 
-        Logger.info(
-          "voxel_property_batch seq=#{message.transaction_seq} complete=#{complete} states=#{stats.states} epochs=#{stats.epochs} body_bytes=#{stats.body_bytes} wire_bytes=#{Map.get(stats, :wire_bytes, stats.body_bytes)} box=#{inspect(box)}"
+        # 空心跳增量批次高频触发，降为 debug；非空批次与完整快照保持 info 以便线上观测。
+        level =
+          if not complete and stats.states == 0 and stats.epochs == 0 and stats.body_bytes == 0 and
+               wire_bytes == 0,
+             do: :debug,
+             else: :info
+
+        Logger.log(
+          level,
+          "voxel_property_batch seq=#{message.transaction_seq} complete=#{complete} states=#{stats.states} epochs=#{stats.epochs} body_bytes=#{stats.body_bytes} wire_bytes=#{wire_bytes} box=#{inspect(box)}"
         )
     end
   end

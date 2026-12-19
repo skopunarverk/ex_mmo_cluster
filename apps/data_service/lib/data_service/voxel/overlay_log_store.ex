@@ -29,9 +29,20 @@ defmodule DataService.Voxel.OverlayLogStore do
   @world_tables ~w(voxel_overlay_log voxel_page_segment voxel_world_globals voxel_safe_prefix voxel_identity_locator voxel_world_state)
 
   @spec append(non_neg_integer(), [row()], keyword()) :: :ok
-  def append(content_version, rows, opts \\ []) do
+  def append(content_version, rows, opts \\ [])
+  def append(_content_version, [], _opts), do: :ok
+
+  def append(content_version, rows, opts) do
     repo = repo(opts)
-    {:ok, :ok} = repo.transaction(fn -> insert_rows(repo, signed(content_version), rows) end)
+    cv = signed(content_version)
+
+    # 单批 INSERT 在 PostgreSQL 中本身是原子单语句事务；直接执行可省去每笔事务的 BEGIN/COMMIT 两次往返。
+    if length(rows) <= @batch do
+      insert_chunk(repo, cv, rows)
+    else
+      {:ok, :ok} = repo.transaction(fn -> insert_rows(repo, cv, rows) end)
+    end
+
     :ok
   end
 
@@ -102,33 +113,37 @@ defmodule DataService.Voxel.OverlayLogStore do
   defp insert_rows(repo, cv, rows) do
     rows
     |> Enum.chunk_every(@batch)
-    |> Enum.each(fn chunk ->
-      values =
-        chunk
-        |> Enum.with_index()
-        |> Enum.map_join(", ", fn {_row, i} ->
-          "(" <> Enum.map_join(1..@columns, ", ", &"$#{i * @columns + &1}") <> ")"
-        end)
+    |> Enum.each(&insert_chunk(repo, cv, &1))
 
-      params =
-        Enum.flat_map(chunk, fn %{
-                                  seq: seq,
-                                  ordinal: ordinal,
-                                  kind: kind,
-                                  level: level,
-                                  region: {x, y, z},
-                                  payload: payload
-                                } ->
-          [cv, seq, ordinal, kind, level, x, y, z, payload]
-        end)
+    :ok
+  end
 
-      Ecto.Adapters.SQL.query!(
-        repo,
-        "INSERT INTO voxel_overlay_log (content_version, seq, ordinal, kind, level, region_x, region_y, region_z, payload) VALUES " <>
-          values,
-        params
-      )
-    end)
+  defp insert_chunk(repo, cv, chunk) do
+    values =
+      chunk
+      |> Enum.with_index()
+      |> Enum.map_join(", ", fn {_row, i} ->
+        "(" <> Enum.map_join(1..@columns, ", ", &"$#{i * @columns + &1}") <> ")"
+      end)
+
+    params =
+      Enum.flat_map(chunk, fn %{
+                                seq: seq,
+                                ordinal: ordinal,
+                                kind: kind,
+                                level: level,
+                                region: {x, y, z},
+                                payload: payload
+                              } ->
+        [cv, seq, ordinal, kind, level, x, y, z, payload]
+      end)
+
+    Ecto.Adapters.SQL.query!(
+      repo,
+      "INSERT INTO voxel_overlay_log (content_version, seq, ordinal, kind, level, region_x, region_y, region_z, payload) VALUES " <>
+        values,
+      params
+    )
 
     :ok
   end

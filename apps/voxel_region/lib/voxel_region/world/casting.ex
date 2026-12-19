@@ -332,9 +332,9 @@ defmodule VoxelRegion.World.Casting do
 
         {fx, fy, fz} = pending.actor.feet
         foot = {floor(fx), floor(fy + 0.5) - 1, floor(fz)}
-        foot_keys = VoxelRegion.World.Pages.with_ancestors([{0, region_of(foot)}])
+        foot_keys = [{0, region_of(foot)}]
         flight = flight_keys(state, pending, pending.actor, pending.request)
-        {keys ++ more ++ foot_keys ++ flight, exact ++ precise, ids ++ identities}
+        {keys ++ more, exact ++ precise ++ foot_keys ++ flight, ids ++ identities}
       end)
 
     {:ok, {Enum.uniq(keys), Enum.uniq(exact), Enum.uniq(ids)}}

@@ -1627,13 +1627,13 @@ defmodule GateServer.Session.Dispatch do
   # （result_ref = seq，reason "ok" / "interrupted_omega" / "interrupted_energy"，由 World 的 outcome 给出）；
   # 报价只回 0x83；拒绝只回 0x68 rejected（reason 同工具意图的 inspect 形式，如 ":no_target"；计价数值检查违规为
   # "rejects:<检查名,…>"，见 `ResultFrame.error/2`）。
-  # 施放前摇（Voxim Docs/Magic.md §13.6）：施放的回执在前摇结束后才有，在独立进程里等，编辑 worker 不被占住
-  # （前摇中的再次施放要立即拿到 cast_too_soon，其他编辑意图照常）；报价同步回复。
-  # 施放经角色 owner 的公共入口 Player.cast_spell/5（与 NPC Body 同一个），回复发往这里的等待进程。
+  # 施放（action 1）与前摇控制（action 2 取消 / action 3 方向更新）均通过 `Player.cast_spell/5` 异步投递并在独立 waiter
+  # 里收回复，编辑 worker 保持 FIFO 投递顺序且绝不被 Player 阻塞（避免高频 action 3 积压拖慢取消与新施法）；报价（action 0）同步回复。
   def handle(
-        {:voxel_spell_intent, %{action: 1} = request},
+        {:voxel_spell_intent, %{action: action} = request},
         %{status: :in_scene, voxim_overlay: true} = state
-      ) do
+      )
+      when action in [1, 2, 3] do
     reply_to = await_result(state, &reply_spell_result(&1, request, state))
 
     SceneServer.Movement.Player.cast_spell(

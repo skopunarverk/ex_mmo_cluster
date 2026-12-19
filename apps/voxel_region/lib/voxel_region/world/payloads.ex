@@ -20,41 +20,165 @@ defmodule VoxelRegion.World.Payloads do
 
   # ---- 应答
 
-  @doc "在权威回合冻结一个区域的编码输入和增量候选，不执行派生编码。"
+  @doc "在权威回合仅冻结轻量输入与增量候选，不在 World 进程内执行磁盘读、Payload.decode、ring_overrides 或编码。"
   def serve_item(state, client_version, %{level: level, region: region, have_seq: have_seq, have_hash: have_hash} = item) do
-    case payload_input(state, level, region, :infinity) do
-      {:ok, input, state} ->
-        known = Map.get(state.served_headers, {level, region}) == {have_seq, have_hash}
-        transactions =
-          if client_version == state.cv and have_seq != 0 and known and not expired?(state, have_seq),
-            do: LogProjection.since(state.entry_regions, state.entries, level, region, have_seq),
-            else: :region
-        {%{input: input, seq: state.seq, cv: state.cv, client_version: client_version,
-           item: item, transactions: transactions}, state}
+    {:ok, input, state} = serve_input(state, level, region)
+    known = Map.get(state.served_headers, {level, region}) == {have_seq, have_hash}
 
-      {:error, :missing, state} ->
-        {%{input: :missing, seq: state.seq, item: item}, state}
+    transactions =
+      if client_version == state.cv and have_seq != 0 and known and not expired?(state, have_seq),
+        do: LogProjection.since(state.entry_regions, state.entries, level, region, have_seq),
+        else: :region
 
-      {:error, reason, state} -> {:error, reason, state}
+    {%{
+       input: input,
+       seq: state.seq,
+       cv: state.cv,
+       client_version: client_version,
+       item: item,
+       transactions: transactions
+     }, state}
+  end
+
+  @doc "请求进程消费不可变输入；源读取、解码与编码均在 World 外执行，响应与正文来自同一冻结切点。"
+  def encode_reply(%{input: :missing, item: item}), do: {{:missing, item.level, item.region}, nil}
+
+  def encode_reply(%{input: {:bytes, bytes, header}} = job),
+    do: finalize_serve_reply(job, bytes, header)
+
+  def encode_reply(%{input: {:read_source, source, source_state, level, region}} = job) do
+    case source.read(source_state, level, region) do
+      {:ok, bytes, header} -> finalize_serve_reply(job, bytes, header)
+      {:error, :missing} -> {{:missing, level, region}, nil}
+      {:error, reason} -> {:error, reason}
     end
   end
 
-  @doc "请求进程消费不可变输入；响应的区域、事务与正文均来自同一冻结切点。"
-  def encode_reply(%{input: :missing, item: item}), do: {{:missing, item.level, item.region}, nil}
+  def encode_reply(%{input: {:encode_with_bases, payload, cell_overrides, bases, seq, cv}} = job) do
+    VoxelRegion.ServeGate.run(fn ->
+      overrides = Map.merge(ring_overrides(bases, payload), cell_overrides)
+      {:ok, bytes, header} = encode_input({:encode, payload, overrides, seq, cv}, :infinity)
+      finalize_serve_reply(job, bytes, header)
+    end)
+  end
+
+  def encode_reply(
+        %{input: {:decode_and_encode, source, source_state, level, region, cell_overrides, bases, details, seq, cv}} = job
+      ) do
+    VoxelRegion.ServeGate.run(fn ->
+      with {:ok, raw_bytes, _header} <- source.read(source_state, level, region),
+           {:ok, base} <- Payload.decode(raw_bytes) do
+        payload = apply_frozen_details(base, details)
+        overrides = Map.merge(ring_overrides(bases, payload), cell_overrides)
+        {:ok, bytes, header} = encode_input({:encode, payload, overrides, seq, cv}, :infinity)
+        finalize_serve_reply(job, bytes, header)
+      else
+        {:error, :missing} -> {{:missing, level, region}, nil}
+        {:error, reason} -> {:error, reason}
+        other -> {:error, {:invalid_payload, other}}
+      end
+    end)
+  end
+
   def encode_reply(job) do
     {:ok, bytes, header} = encode_input(job.input, :infinity)
+    finalize_serve_reply(job, bytes, header)
+  end
+
+  defp finalize_serve_reply(job, bytes, header) do
     %{level: level, region: region, have_seq: have_seq, have_hash: have_hash} = job.item
     payload = {:payload, level, region, bytes}
     entries = {:entries, level, region, job.transactions}
-    reply = cond do
-      job.client_version == job.cv and header.hash == have_hash and header.seq == have_seq ->
-        {:unchanged, level, region}
-      job.transactions != :region and job.transactions != [] and
-          IO.iodata_length(Codec.encode_reply(job.cv, [entries])) < IO.iodata_length(Codec.encode_reply(job.cv, [payload])) ->
-        entries
-      true -> payload
-    end
+
+    reply =
+      cond do
+        job.client_version == job.cv and header.hash == have_hash and header.seq == have_seq ->
+          {:unchanged, level, region}
+
+        job.transactions != :region and job.transactions != [] and
+            IO.iodata_length(Codec.encode_reply(job.cv, [entries])) < IO.iodata_length(Codec.encode_reply(job.cv, [payload])) ->
+          entries
+
+        true ->
+          payload
+      end
+
     {reply, {bytes, header}}
+  end
+
+  defp serve_input(state, level, region) do
+    case cache_fetch(state, {level, region}) do
+      {:ok, bytes, header, state} ->
+        {:ok, {:bytes, bytes, header}, state}
+
+      {:miss, state} ->
+        case terrain_input(state, level, region) do
+          :source ->
+            {:ok, {:read_source, state.source, state.source_state, level, region}, state}
+
+          {:terrain, cells, bases} ->
+            cell_overrides =
+              Map.new(cells, fn cell ->
+                {Payload.local(region, cell), Map.fetch!(state.overlay, {level, cell})}
+              end)
+
+            case resident_decoded(state, {level, region}) do
+              {:ok, payload, state} ->
+                {payload, state} = with_refined(state, payload)
+                {:ok, {:encode_with_bases, payload, cell_overrides, bases, state.seq, state.cv}, state}
+
+              :miss ->
+                {details, state} = with_refined(state, %Payload{level: level, region: region, format_version: 4})
+                {:ok,
+                 {:decode_and_encode, state.source, state.source_state, level, region, cell_overrides, bases, details,
+                  state.seq, state.cv}, state}
+            end
+        end
+    end
+  end
+
+  defp resident_decoded(state, key) do
+    case Map.fetch(state.region_bases, key) do
+      {:ok, payload} ->
+        {:ok, payload, state}
+
+      :error ->
+        case VoxelRegion.World.DecodedCache.get(state, key) do
+          {:ok, payload, state} -> {:ok, payload, state}
+          {:miss, _state} -> :miss
+        end
+    end
+  end
+
+  defp apply_frozen_details(%Payload{level: 0} = base, %Payload{} = details) do
+    %{
+      base
+      | liquid_units: details.liquid_units,
+        attachments: details.attachments,
+        refined: %{},
+        refined_encoding: details.refined_encoding,
+        instances: details.instances,
+        canopy: details.canopy,
+        canopy_instances: details.canopy_instances,
+        canopy_residual: details.canopy_residual,
+        canopy_residual_structure: details.canopy_residual_structure,
+        base_instances: nil,
+        base_format_version: nil,
+        format_version: if(details.format_version == 5 or base.format_version == 5, do: 5, else: 4)
+    }
+  end
+
+  defp apply_frozen_details(%Payload{} = base, %Payload{} = details) do
+    %{
+      base
+      | structure: details.structure,
+        canopy: details.canopy,
+        canopy_instances: details.canopy_instances,
+        canopy_residual: details.canopy_residual,
+        canopy_residual_structure: details.canopy_residual_structure,
+        base_instances: nil,
+        base_format_version: nil
+    }
   end
 
   @doc "缓存或来源字节直接返回；内部同步调用和外部区域服务共享相同的输入构造与编码。"
@@ -93,7 +217,6 @@ defmodule VoxelRegion.World.Payloads do
     end
   end
 
-  defp encode_input({:bytes, bytes, header}, _limit), do: {:ok, bytes, header}
   defp encode_input({:encode, payload, overrides, seq, cv}, limit) do
     started = System.monotonic_time(:microsecond)
     encoded = if limit == :infinity,

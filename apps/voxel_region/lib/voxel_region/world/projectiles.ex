@@ -503,9 +503,10 @@ defmodule VoxelRegion.World.Projectiles do
   end
 
   @doc """
-  读取闭包的飞行走廊（魔法 v2 切片 5b）：`Structures.flight_plan/5` 的计划 → 带祖页的 L0 页键。对每个出发点按
+  读取闭包的飞行走廊（魔法 v2 切片 5b）：`Structures.flight_plan/5` 的计划 → 精确 L0 页键。对每个出发点按
   `Magic.Semblance.flight_segments/2` 切出 0 … 预计飞行时长 T 的弦段，同一时段各出发点的弦段端点取 region 包围范围，
-  全部合并。T 由报价推导（`Structures.flight_horizon_s/4`），与施放时预测同一上界；T 之后的飞行由本模块的页闸按段装入，
+  全部合并。弹道预测（`readable/3`）只读 L0 canonical，不写粗层也不读邻页 ring，因此不附带 L1–L5 粗层祖页。
+  T 由报价推导（`Structures.flight_horizon_s/4`），与施放时预测同一上界；T 之后的飞行由本模块的页闸按段装入，
   读不出 canonical 时按显式规则散解，所以走廊不必覆盖整个飞行。
   """
   def corridor_keys(%{starts: starts, velocity: velocity, massless: massless, horizon_s: horizon}) do
@@ -515,7 +516,6 @@ defmodule VoxelRegion.World.Projectiles do
     |> Enum.flat_map(fn chords -> chords |> Tuple.to_list() |> Enum.flat_map(fn {_, _, a, b} -> [a, b] end) |> regions() end)
     |> Enum.uniq()
     |> Enum.map(&{0, &1})
-    |> Pages.with_ancestors()
   end
 
   @doc """

@@ -421,8 +421,13 @@ defmodule VoxelRegion.World.Closure do
   defp seeds(state, {:volley_step, cid, token}) do
     case VoxelRegion.World.Volley.next(state, cid, token) do
       %{pending: %{actor: actor, request: request} = pending} ->
-        {keys, ids} = magic(state, actor)
-        {keys ++ Casting.flight_keys(state, pending, actor, request), ids}
+        case magic(state, actor) do
+          {[], magic_keys, ids} ->
+            {[], Enum.uniq(magic_keys ++ Casting.flight_keys(state, pending, actor, request)), ids}
+
+          :none ->
+            :none
+        end
 
       nil ->
         :none
@@ -474,12 +479,18 @@ defmodule VoxelRegion.World.Closure do
   # `Casting.flight_keys/4`）。走廊之后的飞行由 `World.Projectiles` 的页闸按段装入，不在这里装。
   defp pending_cast(state, key, actor, request) do
     with %{} = pending <- Casting.authorized_pending(state, key, actor),
-         {keys, ids} <- magic(state, actor) do
+         {[], magic_keys, ids} <- magic(state, actor) do
       # 与结算同一份当前 actor / 方向（`refresh_pending/3`），走廊与出手时的预测同源。
       pending = Casting.refresh_pending(pending, actor, request)
 
-      {keys ++ Casting.flight_keys(state, pending, pending.actor, pending.request),
-       Casting.sense_keys(pending, pending.actor), ids}
+      exact =
+        Enum.uniq(
+          magic_keys ++
+            Casting.flight_keys(state, pending, pending.actor, pending.request) ++
+            Casting.sense_keys(pending, pending.actor)
+        )
+
+      {[], exact, ids}
     else
       _ -> :none
     end
@@ -487,10 +498,33 @@ defmodule VoxelRegion.World.Closure do
 
   defp magic(state, actor) do
     case state.magic do
-      # 施法会提交（扣能、作用格、中断支出落地）：施法域（目录 v5 `limits.range_m`：准星射线、形成位置、〈附〉格面）带粗层祖页。
-      %{limits: %{range_m: range}} -> {Pages.with_ancestors(Tools.tool_regions(actor, range)), []}
+      # 施法与报价只读 L0 施法域（目录 v5 `limits.range_m`：准星射线、形成位置、脚下与〈附〉格面），
+      # 不物化区域载荷（不读 ring）、不写粗层几何（`entries: [], coarse: []`），故按精确 L0 页装入，
+      # 不做 27 邻页膨胀也不拉取 L1–L5 粗层祖页。
+      %{limits: %{range_m: range}} -> {[], magic_regions(actor, range), []}
       _ -> :none
     end
+  end
+
+  defp magic_regions(actor, range) do
+    eyes =
+      case Map.get(actor, :aim_eyes) do
+        list when is_list(list) and list != [] -> Enum.uniq([actor.eye | list])
+        _ -> [actor.eye]
+      end
+
+    ray_keys = Enum.flat_map(eyes, &Tools.tool_regions(%{eye: &1}, range))
+
+    foot_keys =
+      case Map.get(actor, :feet) do
+        {fx, fy, fz} ->
+          [{0, region_of({floor(fx), floor(fy), floor(fz)})}, {0, region_of({floor(fx), floor(fy + 0.5) - 1, floor(fz)})}]
+
+        _ ->
+          []
+      end
+
+    Enum.uniq(ray_keys ++ foot_keys)
   end
 
   defp box(box), do: {Enum.map(CollisionSource.regions(box), &{0, &1}), []}

@@ -1277,18 +1277,18 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     assert_in_delta quote.life_s, 4.886, 0.001
     assert Structures.flight_horizon_s(quote, {30.0, 0.0, 0.0}, true, 2.5) == 5.0
 
-    # 出手闭包：施法域（眼 ±30 m → x region −1..0）加 +x 走廊到 x = 1 + 150 = 151 m（region 2，[128, 192)）；
-    # 走廊止于 T，不到 region 3；施法域方向之外（−x 的 region −2）不装。
-    {keys, [], []} = Closure.needs(state, {:authorize_cast, key, actor, request})
+    # 出手闭包：精确 L0 施法域（眼 ±30 m → x region −1..0）加 +x 走廊到 x = 1 + 150 = 151 m（region 2，[128, 192)）；
+    # 走廊止于 T，不到 region 3；施法域方向之外（−x 的 region −2）不装，也不做 27 邻页膨胀。
+    {[], keys, []} = Closure.needs(state, {:authorize_cast, key, actor, request})
     regions = MapSet.new(for {0, r} <- keys, do: r)
     assert {2, 0, 0} in regions and {1, 0, 0} in regions
     refute {3, 0, 0} in regions
     refute {-2, 0, 0} in regions
     # 报价（前摇开始）不建结构、不预测：只装施法域。
-    {quote_keys, [], []} = Closure.needs(state, {:spell_intent, actor, request})
+    {[], quote_keys, []} = Closure.needs(state, {:spell_intent, actor, request})
     refute {0, {2, 0, 0}} in quote_keys
     # 前摇期间的驻留需求与出手闭包同一走廊。
-    assert {:ok, {resident, _, _}} = Casting.residency_dependencies(state)
+    assert {:ok, {[], resident, _}} = Casting.residency_dependencies(state)
     assert {0, {2, 0, 0}} in resident
   end
 

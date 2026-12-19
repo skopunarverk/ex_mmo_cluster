@@ -169,16 +169,20 @@ defmodule VoxelRegion.World do
                           60_000
                         ) do
                      {:ok, job} ->
-                       {reply, cache} = VoxelRegion.World.Payloads.encode_reply(job)
+                       case VoxelRegion.World.Payloads.encode_reply(job) do
+                         {:error, _} = error ->
+                           {:halt, error}
 
-                       :ok =
-                         VoxelRegion.World.PageLoad.call(
-                           server,
-                           {:serve_result, token, job.cache_ref, item, cache, elem(reply, 0)},
-                           60_000
-                         )
+                         {reply, cache} ->
+                           :ok =
+                             VoxelRegion.World.PageLoad.call(
+                               server,
+                               {:serve_result, token, job.cache_ref, item, cache, elem(reply, 0)},
+                               60_000
+                             )
 
-                       {:cont, {:ok, [reply | replies]}}
+                           {:cont, {:ok, [reply | replies]}}
+                       end
 
                      {:error, _} = error ->
                        {:halt, error}
@@ -236,7 +240,7 @@ defmodule VoxelRegion.World do
   defp liquid_regions(keys), do: Enum.uniq(for {0, region} <- keys, do: region)
 
   defp ensure_source(source, source_state, missing) do
-    default_concurrency = max(1, min(System.schedulers_online(), 4))
+    default_concurrency = max(1, min(div(System.schedulers_online(), 2), 4))
 
     missing
     |> Task.async_stream(fn {level, region} -> source.ensure(source_state, level, region) end,
@@ -3120,29 +3124,25 @@ defmodule VoxelRegion.World do
   defp call({:serve_item, token, client_version, item}, _from, state) do
     started = System.monotonic_time(:microsecond)
 
-    case Payloads.serve_item(state, client_version, item) do
-      {:error, reason, _state} ->
-        {:reply, {:error, reason}, state}
+    # 浏览请求只保留最终载荷缓存，期间解码的源数据随本区域释放。
+    {job, served} = Payloads.serve_item(state, client_version, item)
 
-      # 浏览请求只保留最终载荷缓存，期间解码的源数据随本区域释放。
-      {job, served} ->
-        {ref, served} =
-          case job.input do
-            {:encode, _, _, _, _} ->
-              VoxelRegion.World.PageLoad.capture_payload(served, token, {item.level, item.region})
+    {ref, served} =
+      case job.input do
+        input when is_tuple(input) and elem(input, 0) in [:encode, :encode_with_bases, :read_source, :decode_and_encode] ->
+          VoxelRegion.World.PageLoad.capture_payload(served, token, {item.level, item.region})
 
-            _ ->
-              {nil, served}
-          end
+        _ ->
+          {nil, served}
+      end
 
-        Logger.info(
-          "voxel_serve_prepare level=#{item.level} region=#{inspect(item.region)} " <>
-            "hit=#{Payloads.cached?(state, {item.level, item.region})} us=#{System.monotonic_time(:microsecond) - started}"
-        )
+    Logger.info(
+      "voxel_serve_prepare level=#{item.level} region=#{inspect(item.region)} " <>
+        "hit=#{Payloads.cached?(state, {item.level, item.region})} us=#{System.monotonic_time(:microsecond) - started}"
+    )
 
-        {:reply, {:ok, Map.put(job, :cache_ref, ref)},
-         %{served | decoded: state.decoded, decoded_lru: state.decoded_lru}}
-    end
+    {:reply, {:ok, Map.put(job, :cache_ref, ref)},
+     %{served | decoded: state.decoded, decoded_lru: state.decoded_lru}}
   end
 
   defp call({:serve_result, _token, _ref, _item, nil, :missing}, _from, state),
@@ -4741,9 +4741,12 @@ defmodule VoxelRegion.World do
 
   defp queue_ready_input(input, state) do
     {:input, context, _} = input = Admission.ready(input, Clock.monotonic(state))
+    message = Admission.message(input)
+    log_level = if keepalive_input?(message), do: :debug, else: :info
 
-    Logger.info(
-      "voxel_input_ready id=#{inspect(context.id)} kind=#{Admission.kind(Admission.message(input))} round=#{context.ready_round} cutoff_ms=#{context.ready_cutoff_ms}"
+    Logger.log(
+      log_level,
+      "voxel_input_ready id=#{inspect(context.id)} kind=#{Admission.kind(message)} round=#{context.ready_round} cutoff_ms=#{context.ready_cutoff_ms}"
     )
 
     if :queue.is_empty(state.input_ready) and
@@ -4792,23 +4795,19 @@ defmodule VoxelRegion.World do
     do: {:noreply, complete_input(input, state, outcome)}
 
   defp complete_input({:input, context, _} = input, state, outcome) do
+    message = Admission.message(input)
+    keepalive? = keepalive_input?(message)
+
     if context.ready_cutoff_ms != nil do
-      Logger.info(
-        "voxel_input_#{outcome} id=#{inspect(context.id)} kind=#{Admission.kind(Admission.message(input))} round=#{context.ready_round} cutoff_ms=#{context.ready_cutoff_ms} seq=#{state.seq}"
+      log_level = if keepalive?, do: :debug, else: :info
+
+      Logger.log(
+        log_level,
+        "voxel_input_#{outcome} id=#{inspect(context.id)} kind=#{Admission.kind(message)} round=#{context.ready_round} cutoff_ms=#{context.ready_cutoff_ms} seq=#{state.seq}"
       )
     end
 
     state = %{state | input_current: nil}
-    message = Admission.message(input)
-
-    keepalive? =
-      is_tuple(message) and
-        elem(message, 0) in [
-          :body_contact,
-          :body_coherence,
-          :caster_presence,
-          :structure_contact_load
-        ]
 
     state =
       if not keepalive? and
@@ -4827,6 +4826,16 @@ defmodule VoxelRegion.World do
       VoxelRegion.World.PageLoad.release(state, VoxelRegion.World.PageLoad.order_key(input))
 
     Enum.reduce(queued, state, &replay/2)
+  end
+
+  defp keepalive_input?(message) do
+    is_tuple(message) and
+      elem(message, 0) in [
+        :body_contact,
+        :body_coherence,
+        :caster_presence,
+        :structure_contact_load
+      ]
   end
 
   defp deliver_result(input, {:reply, reply, state}) do

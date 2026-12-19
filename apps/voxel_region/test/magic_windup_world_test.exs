@@ -355,23 +355,53 @@ defmodule VoxelRegion.MagicWindupWorldTest do
     assert elem(Process.info(c.w, :monitors), 1) == monitors
   end
 
+  # 冷页施放夹具：角色站在 x = -40（位于非活动页 {-1, 0, 0}），射程 30 m 真实伸入冷页 {-2, 0, 0}，
+  # 验证精确 L0 施法闭包在真正触达冷页时会先挂起装页，再开始前摇或按失败收尾。
+  defp cold_cast_actor_and_request(c) do
+    {:ok, _} = World.apply_edits(c.w, [{{-40, 0, 0}, @stone}])
+    _ = funded(c)
+
+    actor =
+      c
+      |> snapshot(%{received_us: 2_000_000, clock_node: node()})
+      |> Map.merge(%{eye: {-40.0, 2.5, 0.5}, feet: {-40.0, 1.0, 0.5}})
+
+    seq = next()
+
+    req = %{
+      request_id: seq,
+      client_intent_seq: seq,
+      logical_scene_id: 1,
+      action: 1,
+      direction: {-1.0, 0.0, 0.0},
+      micro: {0, 0, 0},
+      granularity: 0,
+      incarnation: 0,
+      owner: {0, 0},
+      material: 0,
+      catalog_digest: c.digest,
+      program: program("lamp")
+    }
+
+    {actor, req}
+  end
+
   # W-7：施法读取闭包按目录 v5 的 `limits.range_m` 装射程区域。若闭包仍按 v4 扁平 `range_m` 匹配，会静默返回“不读页”，
   # 冷页不装、射线在缺页处当空气。
   test "W-7 冷页上施放：前摇准备先按射程装页（含 x = -2 的冷页），再开始前摇", c do
-    {actor, request} = request(c, @stone_micro, program("draw_1mj"), 1_000_000)
-    actor = snapshot(c, actor)
+    {actor, request} = cold_cast_actor_and_request(c)
     :ok = World.compact(c.w)
     :ok = stop_supervised(:world)
     w = start(c.root)
 
-    # 启动只装活动页（蓄能石所在页及其邻页 {-1..1}³）；施法闭包（眼周射程区域再扩邻页）伸到 x = -2 的冷页。
+    # 启动只装活动页（蓄能石所在页及其邻页 {-1..1}³）；角色在 x = -40，射程 30 m 真实伸入冷页 x = -2。
     refute VoxelRegion.World.Pages.resident?(:sys.get_state(w), {0, {-2, 0, 0}})
 
     key = {actor.identity, request.client_intent_seq}
     ref = make_ref()
     send(w, {:prepare_cast, key, Map.put(actor, :player, self()), request, {self(), ref}})
     assert_receive {:cast_prepared, ^key, %{windup_s: windup, checkpoint_s: nil}}, 10_000
-    assert_in_delta windup, sample("draw_1mj")["windup_s"], 1.0e-6
+    assert_in_delta windup, sample("lamp")["windup_s"], 1.0e-6
     assert VoxelRegion.World.Pages.resident?(:sys.get_state(w), {0, {-2, 0, 0}})
     send(w, {:cancel_cast, key, :cast_cancelled, 0})
     assert_receive {^ref, {:error, :cast_cancelled}}, 5_000
@@ -380,8 +410,8 @@ defmodule VoxelRegion.MagicWindupWorldTest do
   # M2b 按需装页：Player 发来的前摇准备 `prepare_cast` 被挂起装页时，同一动作的取消必须排在它后面——先处理取消会落空，
   # 准备随后建起永远等不到授权的待施放。期望（取消不扣能、调用方收到 cast_cancelled、不留待施放）同上面的取消用例。
   test "冷页上前摇准备被挂起装页时，同一动作的取消排在其后：调用方收到取消，不留待施放", c do
-    {actor, request} = request(c, @stone_micro, program("draw_1mj"), 1_000_000)
-    actor = snapshot(c, actor)
+    {actor, request} = cold_cast_actor_and_request(c)
+    before_energy = energy(c)
     :ok = World.compact(c.w)
     :ok = stop_supervised(:world)
     w = start(c.root)
@@ -393,14 +423,13 @@ defmodule VoxelRegion.MagicWindupWorldTest do
     send(w, {:cancel_cast, key, :cast_cancelled, 0})
     assert_receive {^ref, {:error, :cast_cancelled}}, 10_000
     assert :sys.get_state(w).pending_casts == %{}
-    assert energy(%{c | w: w}) == 0.0
+    assert_in_delta energy(%{c | w: w}), before_energy, 1.0e-6
   end
 
   # 评审 A5 / F3：挂起的施法准备装页失败时，按原业务收尾——调用方收到错误、Player 收到 cast_failed（清掉 :preparing），
   # 同序队列释放；不能只记日志丢弃，让调用方等满超时。
   test "冷页上前摇准备装页失败：调用方收到错误、Player 收到 cast_failed，同序队列释放", c do
-    {actor, request} = request(c, @stone_micro, program("draw_1mj"), 1_000_000)
-    actor = snapshot(c, actor)
+    {actor, request} = cold_cast_actor_and_request(c)
     :ok = World.compact(c.w)
     :ok = stop_supervised(:world)
     w = start(c.root, FailLog)
