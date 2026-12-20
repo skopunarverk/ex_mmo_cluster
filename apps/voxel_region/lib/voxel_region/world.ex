@@ -2144,7 +2144,7 @@ defmodule VoxelRegion.World do
 
   defp call(:source, _from, state), do: {:reply, {state.source, state.source_state}, state}
 
-  defp call({:prepare, keys}, {caller, _}, state) do
+  defp call({:prepare, keys}, {caller, _} = from, state) do
     started = System.monotonic_time(:microsecond)
     at = System.system_time(:microsecond)
     # 已物化载荷可直接供 payload_bytes 读取；预备不再重复触碰来源磁盘。
@@ -2170,6 +2170,9 @@ defmodule VoxelRegion.World do
     )
 
     case result do
+      {:pages_missing, missing_coarse, committed} ->
+        defer_input(committed, {:call, {:prepare, keys}, from}, missing_coarse)
+
       {:error, reason, committed} ->
         {:reply, {:error, reason}, committed}
 
@@ -2181,10 +2184,16 @@ defmodule VoxelRegion.World do
     end
   end
 
-  defp call({:adopt_liquid, regions}, _, state) do
+  defp call({:adopt_liquid, regions}, from, state) do
     case Liquids.adopt_liquid_regions(state, regions) do
-      {:error, reason, committed} -> {:reply, {:error, reason}, committed}
-      state -> {:reply, :ok, state}
+      {:pages_missing, missing_coarse, committed} ->
+        defer_input(committed, {:call, {:adopt_liquid, regions}, from}, missing_coarse)
+
+      {:error, reason, committed} ->
+        {:reply, {:error, reason}, committed}
+
+      state ->
+        {:reply, :ok, state}
     end
   end
 
@@ -2213,8 +2222,14 @@ defmodule VoxelRegion.World do
       end)
 
     case Liquids.adopt_liquid_regions(state, liquid_regions(keys)) do
-      {:error, reason, committed} -> {:reply, {:error, reason}, committed}
-      state -> prepared_action(state, from, message, needs)
+      {:pages_missing, missing_coarse, committed} ->
+        defer_input(committed, {:call, {:prepared_intent, needs, message, decoded}, from}, missing_coarse)
+
+      {:error, reason, committed} ->
+        {:reply, {:error, reason}, committed}
+
+      state ->
+        prepared_action(state, from, message, needs)
     end
   end
 
@@ -3335,15 +3350,27 @@ defmodule VoxelRegion.World do
 
     deferred = Keyword.get(opts, :defer_properties, false)
     collision_opts = if deferred, do: Keyword.put(opts, :include_properties, false), else: opts
+
+    {property_cursor, geometry_inputs} =
+      cond do
+        deferred ->
+          VoxelRegion.World.WindowSnapshot.freeze_properties(state, box, opts)
+
+        Keyword.get(opts, :include_properties, true) ->
+          {nil, VoxelRegion.World.WindowSnapshot.geometry_inputs(state, box)}
+
+        true ->
+          {nil, %{}}
+      end
+
     job = %{
       subscriber: pid,
       feed: feed,
       from: from,
       payload_keys: MapSet.new(CollisionSource.regions(box), &{0, &1}),
-      geometry_inputs: if(Keyword.get(opts, :include_properties, true),
-        do: VoxelRegion.World.WindowSnapshot.geometry_inputs(state, box), else: %{}),
+      geometry_inputs: geometry_inputs,
       cursor: VoxelRegion.World.WindowSnapshot.freeze(state, box, collision_opts),
-      property_cursor: if(deferred, do: VoxelRegion.World.WindowSnapshot.freeze(state, box, opts))
+      property_cursor: property_cursor
     }
 
     send(

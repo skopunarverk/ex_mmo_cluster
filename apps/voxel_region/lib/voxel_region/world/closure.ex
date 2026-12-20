@@ -199,43 +199,21 @@ defmodule VoxelRegion.World.Closure do
     end
   end
 
-  @doc "预备区域所需页键：仅可能触发有限液体首次接纳的 L0 区域携带粗层祖页，L1–L5 及无需液体接纳的 L0 只读自身层级。"
-  def prepare_keys(state, keys) do
-    liquid_keys =
-      if VoxelRegion.World.Liquids.liquid_enabled?(state) do
-        for {0, region} = key <- keys,
-            VoxelRegion.World.Liquids.may_adopt_region?(state, region),
-            do: key
-      else
-        []
-      end
-
-    if liquid_keys == [],
-      do: keys,
-      else: Enum.uniq(keys ++ Pages.with_ancestors(liquid_keys))
-  end
+  @doc "预备区域所需页键：只读自身层级；若有限液体首次接纳发现真实待提交水源，由 `Liquids.adopt_liquid_regions/2` 经既有动态缺页挂闸补齐 L1–L5 粗层祖页。"
+  def prepare_keys(_state, keys), do: keys
 
   # 读整张属性 / 热表的维护入口（目录与参数发布、热实验）：装全部有行的页（父稿 P7 允许 O(范围)）。
   defp seeds(_state, {tag, _}) when tag in [:publish_properties, :thermal_experiment], do: :all
   defp seeds(_state, {:publish_parameters, _, _}), do: :all
 
-  # 预备之后的有限液体接纳（`adopt_liquid_regions`）只在命中边界且未校验的 L0 区域提交液体。
+  # 预备之后的有限液体接纳（`adopt_liquid_regions`）只先读 L0 区域及其邻页；确有待接纳水源时再动态挂闸补齐粗层祖页。
   defp seeds(state, {:prepare, keys}), do: {prepare_keys(state, keys), []}
 
   defp seeds(state, {:adopt_liquid, regions}) do
-    case prepare_keys(state, Enum.map(regions, &{0, &1})) do
-      keys ->
-        liquid_keys =
-          if VoxelRegion.World.Liquids.liquid_enabled?(state) do
-            for {0, r} = key <- Enum.map(regions, &{0, &1}),
-                VoxelRegion.World.Liquids.may_adopt_region?(state, r),
-                do: key
-          else
-            []
-          end
-
-        if liquid_keys == [], do: :none, else: {keys, []}
-    end
+    if VoxelRegion.World.Liquids.liquid_enabled?(state) and
+         Enum.any?(regions, &VoxelRegion.World.Liquids.may_adopt_region?(state, &1)),
+       do: {Enum.map(regions, &{0, &1}), []},
+       else: :none
   end
 
   defp seeds(state, {:prepare_intent, message}), do: intent(state, message)

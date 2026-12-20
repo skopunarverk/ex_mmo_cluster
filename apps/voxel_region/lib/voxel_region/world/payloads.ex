@@ -394,8 +394,9 @@ defmodule VoxelRegion.World.Payloads do
   defp refined_count(%Payload{refined_encoding: encoding}), do: MmoContracts.Voxel.Refined.Encoding.size(encoding)
 
   defp with_existing_details(state, %Payload{level: 0, region: {rx, ry, rz} = region} = payload) do
+    near_regions = for dx <- -1..1, dy <- -1..1, dz <- -1..1, do: {rx + dx, ry + dy, rz + dz}
     # 载荷跨度含一圈 ring：只看本区与 26 个相邻区的 refined 宏格（区域索引），不扫全世界。
-    near = refined_in_regions(state, for(dx <- -1..1, dy <- -1..1, dz <- -1..1, do: {rx + dx, ry + dy, rz + dz}))
+    near = refined_in_regions(state, near_regions)
 
     span = MapSet.filter(near, &Payload.in_span?(Payload.local(region, &1)))
 
@@ -411,10 +412,17 @@ defmodule VoxelRegion.World.Payloads do
     record_end = System.monotonic_time(:microsecond)
 
     owners_start = System.monotonic_time(:microsecond)
-    macro_owners = for {cell, _} = entry <- macro_owners_in_regions(state, for(dx <- -1..1, dy <- -1..1, dz <- -1..1, do: {rx + dx, ry + dy, rz + dz})),
+    macro_owners = for {cell, _} = entry <- macro_owners_in_regions(state, near_regions),
       Payload.in_span?(Payload.local(region, cell)), into: %{}, do: entry
-    # 跨度内微格的持有者：部件索引里与跨度相交的身份（与逐槽扫描这些格得到的集合相同）；空 span 时跳过整表扫描。
-    owners = if MapSet.size(span) == 0, do: [], else: for({owner, cells} <- state.refined_owners, not MapSet.disjoint?(cells, span), do: owner)
+    # 跨度内微格的持有者：只看本区及 26 邻区的部件索引（与逐槽扫描这些格得到的集合相同），不扫全世界 refined_owners。
+    owners =
+      if MapSet.size(span) == 0 do
+        []
+      else
+        for owner <- refined_owners_in_regions(state, near_regions),
+            not MapSet.disjoint?(Map.fetch!(state.refined_owners, owner), span),
+            do: owner
+      end
     ids =
       MmoContracts.Voxel.Refined.ancestors(
         state.instances,

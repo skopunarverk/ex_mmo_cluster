@@ -219,6 +219,7 @@ defmodule VoxelRegion.World.Liquids do
     if liquid_enabled?(state) do
       Enum.reduce_while(regions, state, fn region, acc ->
         case adopt_liquid_sources(acc, region) do
+          {:pages_missing, _, _} = missing -> {:halt, missing}
           {:error, _, _} = error -> {:halt, error}
           next -> {:cont, next}
         end
@@ -280,32 +281,57 @@ defmodule VoxelRegion.World.Liquids do
            {:unchecked,_} <- if(Map.get(loaded.liquid_adopted,region) == terrain, do: {:checked,loaded}, else: {:unchecked,loaded}) do
         state = loaded
         pending = fn cell -> in_box?(cell,lo,hi) and not Map.has_key?(state.liquid_units,cell) end
-        # 液体材料只有 21／22（Phase.liquid?/1）；材料 id 是 u16 小端，只取偶数偏移处的匹配，按 x、y、z 字典序。
+        # 液体材料只有 21／22（Phase.liquid?/1）；材料 id 是 u16 小端，只取偶数偏移处的匹配，按 x、y、z 字典序；
+        # 已被 overrides 改写为非液体的基线格直接跳过（overrides 中的液体格由下方 changed 覆盖），避免干区反复触发粗层装页。
         baseline=for({at,_} <- :binary.matches(materials,[<<21,0>>,<<22,0>>]), rem(at,2) == 0,
-          index = div(at,2), cell = {ox+rem(index,extent),oy+rem(div(index,extent),extent),oz+div(index,extent*extent)},
+          index = div(at,2),
+          lx = rem(index,extent), ly = rem(div(index,extent),extent), lz = div(index,extent*extent),
+          not Map.has_key?(overrides, {lx, ly, lz}),
+          cell = {ox+lx,oy+ly,oz+lz},
           pending.(cell), do: cell)
         changed=for {{x,y,z},{material,_}} <- overrides, Phase.liquid?(material),
           cell={ox+x,oy+y,oz+z}, pending.(cell), do: cell
         cells=(baseline ++ changed) |> Enum.uniq() |> Enum.sort()
-        state = if cells == [] do
-          %{state | liquid_adopted: Map.put(state.liquid_adopted,region,terrain)}
-          |> Payloads.mark_liquid_checked(region)
-        else
-          state
-        end
-        Enum.reduce_while([21,22],state,fn material,s ->
-          {_open,water,s}=liquid_cells(s,cells,material)
-          if map_size(water)==0 do
-            {:cont, s}
+        missing_coarse =
+          if cells == [] or Map.get(state, :resident, :all) == :all do
+            []
           else
-            case commit_liquid(s, :system, water, %{liquid_wake: false, liquid_material: material}) do
-              {:ok, next} -> {:cont, next}
-              {:error, reason} ->
-                Logger.error("voxel_liquid_adoption_rejected seq=#{s.seq} region=#{inspect(region)} material=#{material} reason=#{inspect(reason)}")
-                {:halt, {:error, reason, s}}
-            end
+            VoxelRegion.World.PageLoad.missing_keys(state, {Enum.uniq(Edits.edit_keys(cells)), [], []})
           end
-        end)
+
+        if missing_coarse != [] do
+          {:pages_missing, missing_coarse, state}
+        else
+          case Enum.reduce_while([21, 22], {false, state}, fn material, {committed?, s} ->
+                 {_open, water, s} = liquid_cells(s, cells, material)
+
+                 if map_size(water) == 0 do
+                   {:cont, {committed?, s}}
+                 else
+                   case commit_liquid(s, :system, water, %{liquid_wake: false, liquid_material: material}) do
+                     {:ok, next} ->
+                       {:cont, {true, next}}
+
+                     {:error, reason} ->
+                       Logger.error(
+                         "voxel_liquid_adoption_rejected seq=#{s.seq} region=#{inspect(region)} material=#{material} reason=#{inspect(reason)}"
+                       )
+
+                       {:halt, {:error, reason, s}}
+                   end
+                 end
+               end) do
+            {:error, _, _} = error ->
+              error
+
+            {false, next} ->
+              %{next | liquid_adopted: Map.put(next.liquid_adopted, region, terrain)}
+              |> Payloads.mark_liquid_checked(region)
+
+            {true, next} ->
+              next
+          end
+        end
       else
         {:checked,loaded} -> Payloads.mark_liquid_checked(loaded, region)
         # 保留实际请求入口的 missing/canonical_incomplete 错误，不把缺失源当空气。

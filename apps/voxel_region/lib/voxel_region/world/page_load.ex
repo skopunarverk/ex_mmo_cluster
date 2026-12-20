@@ -537,7 +537,7 @@ defmodule VoxelRegion.World.PageLoad do
         tokens = Enum.reject(tokens, fn {key, _} -> MapSet.member?(acc.pages, key) end)
         located = backend.locate(handle, Enum.map(ids, &Pages.locator_key/1))
         t1 = System.monotonic_time(:microsecond)
-        decode_concurrency = max(1, min(div(System.schedulers_online(), 2), 4))
+        decode_concurrency = max(1, min(System.schedulers_online(), 4))
 
         {closure, read_us, decode_us, closure_us, stage_us, row_count, total_bytes, stages} =
           tokens

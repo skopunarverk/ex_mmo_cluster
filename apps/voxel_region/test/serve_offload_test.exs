@@ -323,8 +323,8 @@ defmodule VoxelRegion.ServeOffloadTest do
     assert {[{0, {10, 0, 0}}], [], []} ==
              VoxelRegion.World.Closure.needs(liquid_state, {:prepare, [{0, {10, 0, 0}}]})
 
-    # 边界内且未检查的 L0 必须保留 L1-L5 祖页以支持液体提交。
-    {keys, [], []} = VoxelRegion.World.Closure.needs(liquid_state, {:prepare, [{0, {0, 0, 0}}]})
-    assert Enum.sort(Enum.map(keys, &elem(&1, 0))) == [0, 1, 2, 3, 4, 5]
+    # 干区/湿区在 prepare 阶段统一只预备 L0；确有待接纳水源时由 adopt_liquid_regions 动态补齐 L1–L5（见 prepare_liquid_paging_test）。
+    assert {[{0, {0, 0, 0}}], [], []} ==
+             VoxelRegion.World.Closure.needs(liquid_state, {:prepare, [{0, {0, 0, 0}}]})
   end
 end

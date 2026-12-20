@@ -488,6 +488,168 @@ defmodule VoxelRegion.WindowSnapshotTest do
     end
   end
 
+  # 回归（2026-12-20 公网奥城 731 pulls / 1.30s prepare_view）：
+  # include_properties: false 碰撞路径只冻结未缓存区域 core 与 1 格 ring 所需的微格/宏格归属/液体，
+  # 不得搬运已缓存邻区的 63×64×64 内部微格，且产出区域载荷与全量冻结逐字节一致。
+  test "include_properties: false 只冻结未缓存区 core 与 1 格 ring，不搬运已缓存邻区内部微格" do
+    alias MmoContracts.Voxel.Payload
+    source = %{observer: self(), root: "unused"}
+    {:ok, bytes1, header1} = VoxelRegion.TestSupport.Source.read(source, 0, {1, 0, 0})
+
+    border_owner = {1, 1}
+    interior_owner = {1, 2}
+    border_cell = {64, 20, 5}
+    liquid_border_cell = {64, 21, 5}
+    interior_cells = for x <- 66..115, y <- 20..29, do: {x, y, 5}
+    refined =
+      Map.new(interior_cells, &{&1, %{0 => {11, interior_owner}}})
+      |> Map.put(border_cell, %{0 => {11, border_owner}})
+
+    state =
+      %{
+        empty()
+        | seq: 5,
+          cv: header1.content_version,
+          source: VoxelRegion.TestSupport.Source,
+          source_state: source,
+          refined: refined,
+          overlay: %{{0, liquid_border_cell} => {21, MmoContracts.Voxel.Skins.uniform(21)}},
+          overlay_regions: %{{0, {0, 0, 0}} => MapSet.new([liquid_border_cell])},
+          instances: %{
+            border_owner => %{definition_id: <<1::256>>, parent_id: {0, 0}, anchor: {512, 160, 40}, orientation: 0, component_slot: 0},
+            interior_owner => %{definition_id: <<1::256>>, parent_id: {0, 0}, anchor: {640, 160, 40}, orientation: 0, component_slot: 0}
+          },
+          prefabs: %{<<1::256>> => %{presentation_bindings: %{}}}
+      }
+      |> Map.merge(%{
+        macro_owners: %{border_cell => border_owner, {80, 20, 5} => interior_owner},
+        liquid_units: %{liquid_border_cell => 500, {80, 21, 5} => 500},
+        snapshots: MapSet.new([{0, {0, 0, 0}}])
+      })
+      |> Payloads.cache_put({0, {1, 0, 0}}, bytes1, header1)
+      |> VoxelRegion.World.Canonical.index_refined()
+      |> VoxelRegion.World.Canonical.index_macro_owners()
+      |> VoxelRegion.World.Canonical.index_liquid()
+
+    box = {{0, 0, 0}, {2, 1, 1}}
+    {view, _} = transfer(WindowSnapshot.freeze(state, box, include_properties: false))
+    assert Map.keys(view.refined) == [border_cell]
+    assert Map.keys(view.macro_owners) == [border_cell]
+    assert Map.keys(view.liquid_units) == [liquid_border_cell]
+    assert Map.has_key?(view.instances, border_owner)
+    refute Map.has_key?(view.instances, interior_owner)
+
+    # 产出载荷须保留 {0,0,0} 的 1 格 ring 边界微格与液体以及 {1,0,0} 的缓存字节，并与全量冻结逐字节一致。
+    assert {:ok, snap, _} = WindowSnapshot.build(view, box, include_properties: false)
+    {full_view, _} = transfer(WindowSnapshot.freeze(state, box, include_properties: true))
+    assert {:ok, full_snap, _} = WindowSnapshot.build(full_view, box, include_properties: false)
+    assert snap.regions == full_snap.regions
+    regions = Map.new(snap.regions)
+    assert regions[{1, 0, 0}] == MmoContracts.Voxel.Codec.stamp_payload_seq(bytes1, 5)
+    {:ok, decoded0} = Payload.decode(regions[{0, 0, 0}])
+    assert Map.has_key?(decoded0.refined, Payload.cell_index(Payload.local({0, 0, 0}, border_cell)))
+    assert decoded0.liquid_units[Payload.cell_index(Payload.local({0, 0, 0}, liquid_border_cell))] == 500
+  end
+
+  test "全窗口载荷已命中缓存时，include_properties: false 不搬运微格、液体或外圈叠加" do
+    source = %{observer: self(), root: "unused"}
+    {:ok, bytes0, header0} = VoxelRegion.TestSupport.Source.read(source, 0, {0, 0, 0})
+
+    state =
+      %{
+        empty()
+        | seq: 3,
+          cv: header0.content_version,
+          source: VoxelRegion.TestSupport.Source,
+          source_state: source,
+          refined: %{{1, 1, 1} => %{0 => {11, {1, 1}}}},
+          overlay: %{{0, {3, 3, 3}} => {11, 0}, {0, {-5, 3, 3}} => {11, 0}},
+          overlay_regions: %{{0, {0, 0, 0}} => MapSet.new([{3, 3, 3}]), {0, {-1, 0, 0}} => MapSet.new([{-5, 3, 3}])},
+          instances: %{{1, 1} => %{definition_id: 1}}
+      }
+      |> Map.put(:liquid_units, %{{2, 2, 2} => 500, {-5, 2, 2} => 500})
+      |> Payloads.cache_put({0, {0, 0, 0}}, bytes0, header0)
+      |> VoxelRegion.World.Canonical.index_refined()
+      |> VoxelRegion.World.Canonical.index_liquid()
+
+    {view, _} = transfer(WindowSnapshot.freeze(state, @box, include_properties: false))
+    assert view.refined == %{}
+    assert view.liquid_units == %{}
+    assert view.overlay == %{}
+    assert view.overlay_regions == %{}
+    assert {:ok, snap, _} = WindowSnapshot.build(view, @box, include_properties: false)
+    assert length(snap.regions) == 1
+  end
+
+  test "freeze_properties 跳过载荷与外圈邻区、保留跨边界附件与局部液体，属性输出与完整快照逐行一致" do
+    owner_cached = {1, 1}
+    owner_missing = {1, 2}
+    cell_cached = {1, 1, 1}
+    cell_missing = {2, 1, 1}
+    outer_cell = {-10, 1, 1}
+    # 锚点在 {1,0,0}（near \ coords）的面附件，其 -1 侧支撑落在窗口内宏格 {63,1,1}。
+    boundary_slot = {0, 0, {512, 8, 8}}
+    boundary_aid = 99
+    boundary_damage = %{damage_row({512, 8, 8}) | granularity: 3, owner: {boundary_aid, 0}, incarnation: boundary_aid, hp: 7.5, max_hp: 10.0} |> Map.merge(%{digest: <<1::256>>, flags: 0})
+    source = %{observer: self(), root: "unused"}
+    {:ok, bytes0, header0} = VoxelRegion.TestSupport.Source.read(source, 0, {0, 0, 0})
+    properties = %{digest: <<1::256>>, materials: %{11 => %{"max_hp_per_macro" => 512.0, "defense" => 1.0}}}
+
+    state =
+      %{
+        empty()
+        | seq: 4,
+          cv: header0.content_version,
+          source: VoxelRegion.TestSupport.Source,
+          source_state: source,
+          properties: properties,
+          refined: %{cell_cached => %{0 => {11, owner_cached}}, cell_missing => %{0 => {11, owner_missing}}},
+          overlay: %{{0, {5, 1, 1}} => {11, 0}, {0, outer_cell} => {11, 0}},
+          overlay_regions: %{{0, {0, 0, 0}} => MapSet.new([{5, 1, 1}]), {0, {-1, 0, 0}} => MapSet.new([outer_cell])},
+          attachments: %{boundary_slot => {boundary_aid, 11}},
+          damage: %{Damage.key(boundary_damage) => boundary_damage},
+          instances: %{owner_cached => %{definition_id: 1}, owner_missing => %{definition_id: 1}},
+          prefabs: %{1 => %{presentation_bindings: %{}}}
+      }
+      |> Map.merge(%{
+        macro_owners: %{{5, 1, 1} => owner_cached, outer_cell => owner_missing},
+        liquid_units: %{{6, 1, 1} => 500}
+      })
+      |> Payloads.cache_put({0, {0, 0, 0}}, bytes0, header0)
+      |> VoxelRegion.World.Canonical.index_refined()
+      |> VoxelRegion.World.Canonical.index_macro_owners()
+      |> VoxelRegion.World.Canonical.index_liquid()
+      |> VoxelRegion.World.Canonical.index_attachments()
+
+    # 仅预热 owner_cached 的整件几何缓存，owner_missing 保持未命中。
+    cached_geom = VoxelRegion.World.Observation.snapshot_component_geometry(state, @box, MapSet.new([owner_cached]))
+    state = VoxelRegion.World.Observation.remember_component_geometry(state, Map.to_list(cached_geom))
+
+    {cursor, missing_inputs} = WindowSnapshot.freeze_properties(state, @box, compact_property_batch: true)
+    assert Map.keys(missing_inputs) == [owner_missing]
+    {prop_view, _} = transfer(cursor)
+    assert prop_view.payloads == %{}
+    assert prop_view.liquid_units == %{}
+    refute Map.has_key?(prop_view.macro_owners, outer_cell)
+    refute Map.has_key?(prop_view.overlay, {0, outer_cell})
+    refute Map.has_key?(prop_view.refined, cell_cached)
+    assert Map.has_key?(prop_view.refined, cell_missing)
+    assert Map.has_key?(prop_view.attachments, boundary_slot)
+
+    # 非紧凑模式直接逐行核对 property_states（含跨边界附件与两枚整件），紧凑模式核对预编码包等价。
+    {props_plain, new_geometry} = WindowSnapshot.build_properties(prop_view, @box, [])
+    {full_view, _} = transfer(WindowSnapshot.freeze(state, @box))
+    {:ok, full_snap_plain, _} = WindowSnapshot.build(full_view, @box)
+    assert Map.keys(new_geometry) == [owner_missing]
+    assert Enum.sort_by(props_plain.property_states, &Damage.key/1) ==
+             Enum.sort_by(full_snap_plain.property_states, &Damage.key/1)
+    assert Enum.any?(props_plain.property_states, &(&1.granularity == 3 and &1.incarnation == boundary_aid and &1.hp == 7.5))
+
+    {props, _} = WindowSnapshot.build_properties(prop_view, @box, compact_property_batch: true)
+    {:ok, full_snap, _} = WindowSnapshot.build(full_view, @box, compact_property_batch: true)
+    assert props.preencoded_property_batch.stats == full_snap.preencoded_property_batch.stats
+  end
+
   defp transfer(cursor, view \\ %{}, max_words \\ 0) do
     case WindowSnapshot.next(cursor) do
       :done ->
