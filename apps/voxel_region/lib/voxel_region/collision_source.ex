@@ -247,8 +247,14 @@ defmodule VoxelRegion.CollisionSource do
                 chunk_offset,
                 {%{local_cell => %{slot => {mat, id}}}, %{}},
                 fn {ref_map, water_map} ->
-                  {Map.update(ref_map, local_cell, %{slot => {mat, id}}, &Map.put(&1, slot, {mat, id})),
-                   water_map}
+                  {Map.update(
+                     ref_map,
+                     local_cell,
+                     %{slot => {mat, id}},
+                     fn existing ->
+                       Map.put(existing, slot, {mat, id})
+                     end
+                   ), water_map}
                 end
               )
             else

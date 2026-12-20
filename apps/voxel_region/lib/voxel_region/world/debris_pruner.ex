@@ -189,21 +189,15 @@ defmodule VoxelRegion.World.DebrisPruner do
         :anchored
 
       true ->
-        case Map.fetch(state.refined, cell) do
-          {:ok, slots} ->
-            case RefinedSlots.fetch(slots, slot) do
-              :error ->
-                :air
-
-              {:ok, {mat_id, owner}} ->
-                if can_prune_cell?(state, principal, micro, cell, seed_macro, owner, false, attached_micros, mounted_macros) do
-                  {:prunable, %{micro: micro, owner: owner, material: mat_id, fine?: false}}
-                else
-                  :anchored
-                end
-            end
-
-          :error ->
+        with {:ok, slots} <- Map.fetch(state.refined, cell),
+             {:ok, {mat_id, owner}} <- RefinedSlots.fetch(slots, slot) do
+          if can_prune_cell?(state, principal, micro, cell, seed_macro, owner, false, attached_micros, mounted_macros) do
+            {:prunable, %{micro: micro, owner: owner, material: mat_id, fine?: false}}
+          else
+            :anchored
+          end
+        else
+          _ ->
             case Fine.solid_at(state, micro) do
               {:ok, mat_id, owner, brick_idx, _mass_frac} ->
                 if can_prune_cell?(state, principal, micro, cell, seed_macro, owner, true, attached_micros, mounted_macros) do
@@ -213,7 +207,9 @@ defmodule VoxelRegion.World.DebrisPruner do
                 end
 
               :error ->
-                inspect_macro_cell(state, cell)
+                if is_map_key(state.refined, cell) or Fine.solid_reserved?(state, cell),
+                  do: :air,
+                  else: inspect_macro_cell(state, cell)
             end
         end
     end

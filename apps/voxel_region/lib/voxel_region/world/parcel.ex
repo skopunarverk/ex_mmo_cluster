@@ -178,20 +178,10 @@ defmodule VoxelRegion.World.Parcel do
          state = Edits.ensure_sources(state, cells) |> warm(target),
          {:ok, state} <- verify_expected_base(state, target, Keyword.get(opts, :expected_base_fingerprint)),
          {:ok, removed} <- target_trees(state, target),
-         {:ok, old_fine, new_fine} <- fine_install(state,parcel,removed,delta,target),
-         {:ok, state} <- publish_definitions(state, Map.drop(parcel.definitions, Map.keys(state.prefabs)), definitions) do
+         {:ok, old_fine, _new_fine} <- fine_install(state, parcel, removed, delta, target) do
       before = state
       seq = before.seq + 1
-      next = Prefabs.clear_subtree(state, removed, Prefabs.subtree_cells(state, removed))
-      next = %{next | instances: Map.drop(next.instances, Map.keys(old_fine))}
-      next =
-        case next do
-          %{pages: %{fine: idx} = pages} ->
-            %{next | pages: %{pages | fine: Enum.reduce(Map.keys(old_fine), idx, &VoxelRegion.World.Fine.index_delete(&2, &1))}}
-
-          _ ->
-            next
-        end
+      next = Prefabs.clear_subtree(state, removed)
 
       {next, changed_macro} =
         Enum.reduce(cells, {next, []}, fn cell, {s, acc} ->
@@ -232,6 +222,15 @@ defmodule VoxelRegion.World.Parcel do
           {ids[id], %{i | anchor: shift(i.anchor, micro), parent_id: Map.get(ids, i.parent_id, {0, 0})} |> Map.put(:placed_by, nil)}
         end)
 
+      installed_fine = Map.filter(installed_instances, fn {_, row} -> Map.has_key?(row, :fine) end)
+
+      with {:ok, next} <-
+             if(map_size(installed_fine) == 0,
+               do: {:ok, next},
+               else: Fine.admit(next, Map.values(installed_fine), MapSet.new())
+             ),
+           {:ok, next} <-
+             publish_definitions(next, Map.drop(parcel.definitions, Map.keys(before.prefabs)), definitions) do
       next = %{
         next
         | instances: Map.merge(next.instances, installed_instances),
@@ -246,22 +245,9 @@ defmodule VoxelRegion.World.Parcel do
       }
 
       next =
-        case next do
-          %{pages: %{fine: idx} = pages} ->
-            %{
-              next
-              | pages: %{
-                  pages
-                  | fine:
-                      Enum.reduce(installed_instances, idx, fn {id, row}, acc ->
-                        VoxelRegion.World.Fine.index_put(acc, id, row)
-                      end)
-                }
-            }
-
-          _ ->
-            next
-        end
+        Enum.reduce(installed_fine, next, fn {id, row}, s ->
+          Fine.put_instance(s, id, row)
+        end)
 
       # 带数量记录的相态宏格：数量随地块，焓按目标环境温度重设（与作者填相同的初态与 phase_authored 账）；
       # 无记录的天然相态地形仍是默认满格、环境温度，不新建记录。
@@ -291,26 +277,27 @@ defmodule VoxelRegion.World.Parcel do
       next = %{next | damage: Map.merge(next.damage, Map.new(rows, &{Damage.key(&1), &1})),
         material_supplies: Map.put(next.material_supplies, rkey, receipt)}
 
-      # 只将真实涉及变化的格传入 prefab_reply，避免对数百万未改动底图格重复遍历后像与碰撞。
+      incoming = Map.to_list(installed_fine)
+      {next, fine_keys} = Fine.view(next, Map.to_list(old_fine) ++ incoming)
+      fine_solid_cells =
+        (Map.values(old_fine) ++ Map.values(installed_fine))
+        |> Enum.filter(&Fine.solid?/1)
+        |> Enum.flat_map(&Fine.macros/1)
+        |> Enum.uniq()
+
       dirty_cells =
         Enum.uniq(
           changed_macro ++
-            Prefabs.subtree_cells(state, removed) ++
+            Prefabs.subtree_cells(before, removed) ++
             Enum.map(Map.keys(parcel.refined), &shift(&1, delta)) ++
             Enum.map(Map.keys(parcel.macro_owners), &shift(&1, delta)) ++
             Enum.map(Map.keys(parcel.liquid_units), &shift(&1, delta)) ++
             Attachments.macros(
               Enum.map(Map.keys(parcel.attachments), fn {k, a, p} -> {k, a, shift(p, micro)} end)
-            )
+            ) ++
+            fine_solid_cells
         )
 
-      incoming = Enum.map(new_fine, fn {id,i}->{Map.fetch!(ids,id),i} end)
-      {next, fine_keys}=Fine.view(next,Map.to_list(old_fine)++incoming)
-      fine_solid_cells =
-        (Map.values(old_fine) ++ Enum.map(incoming, &elem(&1, 1)))
-        |> Enum.filter(&Fine.solid?/1)
-        |> Enum.flat_map(&Fine.macros/1)
-        |> Enum.uniq()
       case Prefabs.prefab_reply(before, next, :operator, dirty_cells,
              %{fine_keys: fine_keys, fine_solid_cells: fine_solid_cells, material_supplies: %{rkey => receipt}, parcel_phase_values: values, property_states: rows}) do
         {:reply, {:ok, ^seq}, next} ->
@@ -336,6 +323,9 @@ defmodule VoxelRegion.World.Parcel do
 
         {:reply, {:error, reason}, _} ->
           {:reply, {:error, reason}, before}
+      end
+      else
+        {:error, reason} -> {:reply, {:error, reason}, before}
       end
     else
       {:error, reason} -> {:reply, {:error, reason}, state}
@@ -407,28 +397,69 @@ defmodule VoxelRegion.World.Parcel do
       p.format != 2 or map_size(fine)==0 or
           not Fine.enabled?(state) or state.source==VoxelRegion.FloatingIslandStore -> {:error,:fine_unsupported}
       true ->
-        offset=map3(delta,&(&1*@micro))
-        shifted=Enum.reduce_while(fine,{:ok,%{}},fn
-          {id,%{definition_id: def_id,placed_by: nil,fine: row_fine,units_per_micro: units,
-               parent_id: {0,0},component_slot: 0,anchor: {x,y,z},orientation: o}=i},{:ok,acc}
-               when units==state.material_units_per_micro and is_integer(x) and is_integer(y) and is_integer(z) ->
-            with true <- VoxelRegion.Prefab.Fine.official?(def_id) and Map.has_key?(p.definitions, def_id) and Map.has_key?(state.prefabs, def_id) || {:error, :fine_unsupported},
-                 expected = state.prefabs[def_id].summary.fine,
-                 true <- row_fine == expected || {:error, :fine_unsupported},
-                 true <- valid_fine_damaged_mask?(expected, Map.get(i, :fine_damaged_mask)) || {:error, :fine_unsupported},
-                 a = shift(i.anchor,offset),
-                 shifted_row = %{i | anchor: a},
-                 {:ok,_,_}<-Fine.footprint(expected,a,o),
-                 cells = Fine.macros(shifted_row),
-                 true<-cells != [] and Enum.all?([elem(VoxelRegion.Prefab.macro_slot(a),0)|cells],&inside?(&1,target)) do
-              {:cont,{:ok,Map.put(acc,id,shifted_row)}}
-            else
-              false -> {:halt,{:error,{:instance_crosses_boundary,id}}}
-              error -> {:halt,error}
-            end
-          _,_ -> {:halt,{:error,:fine_unsupported}}
-        end)
-        with {:ok,rows}<-shifted,{:ok, _}<-Fine.admit(state,Map.values(rows),removed),do: {:ok,old,rows}
+        offset = map3(delta, &(&1 * @micro))
+        ordinary_slots =
+          for {_oid, inst} <- p.instances,
+              not Map.has_key?(inst, :fine),
+              parent = Map.get(inst, :parent_id, {0, 0}),
+              parent != {0, 0},
+              into: MapSet.new(),
+              do: {parent, Map.get(inst, :component_slot, 0)}
+
+        shifted =
+          Enum.reduce_while(Enum.sort(fine), {:ok, %{}, ordinary_slots}, fn
+            {id,
+             %{
+               definition_id: def_id,
+               placed_by: nil,
+               fine: row_fine,
+               units_per_micro: units,
+               parent_id: p_id,
+               component_slot: slot,
+               anchor: {x, y, z},
+               orientation: o
+             } = i},
+            {:ok, acc, used_slots}
+            when units == state.material_units_per_micro and is_integer(x) and is_integer(y) and
+                   is_integer(z) and is_integer(slot) and slot >= 0 ->
+              parent_ok? =
+                if p_id == {0, 0} do
+                  slot == 0
+                else
+                  p_id < id and match?(%{}, p.instances[p_id]) and
+                    not Map.has_key?(p.instances[p_id], :fine) and
+                    not MapSet.member?(used_slots, {p_id, slot})
+                end
+
+              with true <- parent_ok? || {:error, :fine_unsupported},
+                   true <-
+                     (VoxelRegion.Prefab.Fine.official?(def_id) and
+                        Map.has_key?(p.definitions, def_id) and Map.has_key?(state.prefabs, def_id)) ||
+                       {:error, :fine_unsupported},
+                   expected = state.prefabs[def_id].summary.fine,
+                   true <- row_fine == expected || {:error, :fine_unsupported},
+                   true <-
+                     valid_fine_damaged_mask?(expected, Map.get(i, :fine_damaged_mask)) ||
+                       {:error, :fine_unsupported},
+                   a = shift(i.anchor, offset),
+                   shifted_row = %{i | anchor: a},
+                   {:ok, _, _} <- Fine.footprint(expected, a, o),
+                   cells = Fine.macros(shifted_row),
+                   true <-
+                     cells != [] and
+                       Enum.all?([elem(VoxelRegion.Prefab.macro_slot(a), 0) | cells], &inside?(&1, target)) do
+                next_slots = if p_id == {0, 0}, do: used_slots, else: MapSet.put(used_slots, {p_id, slot})
+                {:cont, {:ok, Map.put(acc, id, shifted_row), next_slots}}
+              else
+                false -> {:halt, {:error, {:instance_crosses_boundary, id}}}
+                error -> {:halt, error}
+              end
+
+            _, _ ->
+              {:halt, {:error, :fine_unsupported}}
+          end)
+
+        with {:ok, rows, _} <- shifted, do: {:ok, old, rows}
     end
   end
 
@@ -456,7 +487,13 @@ defmodule VoxelRegion.World.Parcel do
           row=state.instances[root]
           if Enum.all?([elem(VoxelRegion.Prefab.macro_slot(row.anchor),0)|Fine.macros(row)],inside?),
             do: {:cont,{:ok,MapSet.put(acc,root)}},else: {:halt,{:error,{error,root}}}
-        Enum.all?(Prefabs.subtree_cells(state, tree), inside?) ->
+        Enum.all?(Prefabs.subtree_cells(state, tree), inside?) and
+            Enum.all?(tree, fn id ->
+              case Map.get(state.instances, id) do
+                %{fine: _, anchor: a} -> inside?.(elem(VoxelRegion.Prefab.macro_slot(a), 0))
+                _ -> true
+              end
+            end) ->
           {:cont, {:ok, MapSet.union(acc, tree)}}
         true ->
           {:halt, {:error, {error, root}}}

@@ -2372,7 +2372,7 @@ defmodule VoxelRegion.World do
         {:ok, {material, _}, s} = Canonical.cell_value(s, 0, cell)
         refined = Map.get(s.refined, cell, RefinedSlots.empty())
         fine_slots = VoxelRegion.World.Fine.solid_slots_at(s, cell)
-        sub_slots = if map_size(fine_slots) > 0, do: fine_slots, else: RefinedSlots.to_map(refined)
+        sub_slots = Map.merge(RefinedSlots.to_map(refined), fine_slots)
         has_sub? = map_size(sub_slots) > 0
 
         slots =
@@ -2944,7 +2944,7 @@ defmodule VoxelRegion.World do
     do: {:reply, VoxelRegion.World.Definitions.known(state, token, pid, ids), state}
 
   defp call(:published_prefab_metadata, _, state),
-    do: {:reply, Enum.reject(state.system_prefab_roots,&Prefab.Fine.official?(&1.id)) ++ state.published, state}
+    do: {:reply, state.system_prefab_roots ++ state.published, state}
 
   defp call(:property_catalog_bytes, _, %{properties: nil} = state),
     do: {:reply, {:error, :property_catalog_unavailable}, state}
@@ -3062,26 +3062,27 @@ defmodule VoxelRegion.World do
   end
 
   defp call({:remove_prefab, id}, _from, state) do
-    ids = Prefabs.subtree_ids(state, id)
-
-    case Prefabs.subtree_cells(state, ids) do
-      [] when is_map_key(state.instances,id) ->
-        {:reply, {:error, :fine_unsupported}, state}
-
-      [] ->
+    case Map.fetch(state.instances, id) do
+      :error ->
         {:reply, {:error, :instance_not_found}, state}
 
-      cells ->
-        Prefabs.prefab_reply(state, Prefabs.clear_subtree(state, ids, cells), :operator, cells)
+      {:ok, %{fine: _}} ->
+        {:reply, {:error, :fine_unsupported}, state}
+
+      {:ok, _} ->
+        ids = Prefabs.subtree_ids(state, id)
+        cells = Prefabs.subtree_cells(state, ids)
+        {next, settlement} = Prefabs.clear_subtree_with_fine(state, ids, cells)
+        Prefabs.prefab_reply(state, next, :operator, cells, settlement)
     end
   end
 
   defp call({:replace_prefab, target, definition}, _from, state) do
     with {:ok, instance} <- Prefabs.fetch_instance(state, target),
-         true <- not (Map.has_key?(instance,:fine) or Map.has_key?(definition.summary,:fine)) || {:error,:fine_unsupported} do
+         true <- not (Map.has_key?(instance, :fine) or Map.has_key?(definition.summary, :fine)) || {:error, :fine_unsupported} do
       ids = Prefabs.subtree_ids(state, target)
       cells = Prefabs.subtree_cells(state, ids)
-      next = Prefabs.clear_subtree(state, ids, cells)
+      {next, settlement} = Prefabs.clear_subtree_with_fine(state, ids, cells)
 
       Prefabs.place_tree(
         state,
@@ -3091,7 +3092,9 @@ defmodule VoxelRegion.World do
         instance.orientation,
         Map.get(instance, :parent_id, {0, 0}),
         Map.get(instance, :component_slot, 0),
-        cells
+        cells,
+        nil,
+        settlement
       )
     else
       {:error, reason} -> {:reply, {:error, reason}, state}

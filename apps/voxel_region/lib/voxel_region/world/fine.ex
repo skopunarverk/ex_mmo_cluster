@@ -43,7 +43,7 @@ defmodule VoxelRegion.World.Fine do
       region_usage: %{},
       decor_micros: %{},
       solid_by_cell: %{},
-      solid_owners: %{},
+      solid_micros: %{},
       solid_brick_meta: %{}
     }
   end
@@ -63,7 +63,7 @@ defmodule VoxelRegion.World.Fine do
         core_regions = Map.keys(region_counts)
         solid = solid?(row)
 
-        {decor_points, solid_macros, solid_micros, decor_micros, solid_by_cell, solid_owners, solid_brick_meta} =
+        {decor_points, solid_macros, solid_points, decor_micros, solid_by_cell, solid_micros, solid_brick_meta} =
           if solid do
             brick_entries = live_brick_entries(row)
 
@@ -76,13 +76,13 @@ defmodule VoxelRegion.World.Fine do
               end)
 
             macros = Map.keys(macro_slots)
-            sbc = Map.merge(idx.solid_by_cell, macro_slots)
-            so = Enum.reduce(macros, idx.solid_owners, &Map.put(&2, &1, id))
-            {[], macros, micros, idx.decor_micros, sbc, so, brick_meta}
+            sbc = Map.merge(idx.solid_by_cell, macro_slots, fn _c, a, b -> Map.merge(a, b) end)
+            sm = Enum.reduce(micros, idx.solid_micros, &Map.put(&2, &1, id))
+            {[], macros, micros, idx.decor_micros, sbc, sm, brick_meta}
           else
             points = Enum.map(cells, &elem(&1, 0))
             dm = Enum.reduce(points, idx.decor_micros, &Map.put(&2, &1, id))
-            {points, [], [], dm, idx.solid_by_cell, idx.solid_owners, idx.solid_brick_meta}
+            {points, [], [], dm, idx.solid_by_cell, idx.solid_micros, idx.solid_brick_meta}
           end
 
         entry = %{
@@ -94,7 +94,7 @@ defmodule VoxelRegion.World.Fine do
           solid?: solid,
           decor_points: decor_points,
           solid_macros: solid_macros,
-          solid_micros: solid_micros
+          solid_micros: solid_points
         }
 
         %{
@@ -107,7 +107,7 @@ defmodule VoxelRegion.World.Fine do
           region_usage: add_usage(idx.region_usage, region_counts, quads, 1),
           decor_micros: decor_micros,
           solid_by_cell: solid_by_cell,
-          solid_owners: solid_owners,
+          solid_micros: solid_micros,
           solid_brick_meta: solid_brick_meta
         }
     end
@@ -139,15 +139,25 @@ defmodule VoxelRegion.World.Fine do
             if Map.get(acc, p) == id, do: Map.delete(acc, p), else: acc
           end)
 
-        {solid_by_cell, solid_owners} =
-          Enum.reduce(entry.solid_macros, {idx.solid_by_cell, idx.solid_owners}, fn c, {sbc, so} ->
-            if Map.get(so, c) == id,
-              do: {Map.delete(sbc, c), Map.delete(so, c)},
-              else: {sbc, so}
+        solid_by_cell =
+          Enum.reduce(entry.solid_macros, idx.solid_by_cell, fn c, sbc ->
+            case Map.get(sbc, c) do
+              nil ->
+                sbc
+
+              slots ->
+                next = Map.reject(slots, fn {_slot, {_mat, owner}} -> owner == id end)
+                if map_size(next) == 0, do: Map.delete(sbc, c), else: Map.put(sbc, c, next)
+            end
+          end)
+
+        solid_micros =
+          Enum.reduce(entry.solid_micros, idx.solid_micros, fn p, acc ->
+            if Map.get(acc, p) == id, do: Map.delete(acc, p), else: acc
           end)
 
         solid_brick_meta =
-          Enum.reduce(Map.get(entry, :solid_micros, []), Map.get(idx, :solid_brick_meta, %{}), fn p, acc ->
+          Enum.reduce(entry.solid_micros, idx.solid_brick_meta, fn p, acc ->
             case Map.get(acc, p) do
               {_, ^id, _, _} -> Map.delete(acc, p)
               _ -> acc
@@ -161,7 +171,7 @@ defmodule VoxelRegion.World.Fine do
           region_usage: add_usage(idx.region_usage, entry.region_counts, entry.quads, -1),
           decor_micros: decor_micros,
           solid_by_cell: solid_by_cell,
-          solid_owners: solid_owners,
+          solid_micros: solid_micros,
           solid_brick_meta: solid_brick_meta
         }
     end
@@ -182,6 +192,33 @@ defmodule VoxelRegion.World.Fine do
 
   def index(state) do
     Enum.reduce(state.instances, empty_index(), fn {id, row}, acc -> index_put(acc, id, row) end)
+  end
+
+  @doc "将 Fine 实例写入 `World.instances` 并同步派生索引。"
+  def put_instance(state, id, row), do: put_indexed(state, id, row)
+
+  @doc "从 `World.instances` 移除 Fine 实例并同步派生索引。"
+  def delete_instance(state, id), do: delete_indexed(state, id)
+
+  @doc "复合树内 Fine64 子叶的目录授权、坐标边界、材质属性与精确整除校验。"
+  def validate_tree_fine_rows(state, rows) do
+    if not enabled?(state) do
+      {:error, :fine_unsupported}
+    else
+      Enum.reduce_while(rows, :ok, fn row, :ok ->
+        is_solid = solid?(row)
+
+        with true <- Prefab.Fine.official?(row.definition_id) || {:error, :fine_unsupported},
+             true <- (not is_solid or rem(row.units_per_micro, 512) == 0) || {:error, :fine_unsupported},
+             :ok <- if(is_solid, do: Prefab.Fine.validate_solid_properties(Map.keys(row.fine.counts), state.properties), else: :ok),
+             {:ok, _, _} <- footprint(row.fine, row.anchor, row.orientation),
+             {:ok, _} <- quantities(row.fine, row.units_per_micro) do
+          {:cont, :ok}
+        else
+          {:error, _} = e -> {:halt, e}
+        end
+      end)
+    end
   end
 
   defp put_indexed(state, id, row) do
@@ -261,7 +298,7 @@ defmodule VoxelRegion.World.Fine do
 
   @doc "O(1) 查询微格坐标上的在世 Solid Fine 活砖：`{:ok, mat_id, owner_id, brick_idx, mass_fraction}` 或 `:error`。"
   def solid_at(state, micro) do
-    case Map.fetch(Map.get(index(state), :solid_brick_meta, %{}), micro) do
+    case Map.fetch(index(state).solid_brick_meta, micro) do
       {:ok, {mat, id, brick_idx, mass_frac}} -> {:ok, mat, id, brick_idx, mass_frac}
       :error -> :error
     end
@@ -474,7 +511,10 @@ defmodule VoxelRegion.World.Fine do
 
           {next_s, new_regions} =
             if next_live == 0 do
-              {delete_indexed(s, id), []}
+              s1 = delete_indexed(s, id)
+              parent_id = Map.get(old_row, :parent_id, {0, 0})
+              s2 = if parent_id != {0, 0}, do: Pages.touch(s1, parent_id), else: s1
+              {s2, []}
             else
               updated = Map.put(old_row, :fine_damaged_mask, <<next_dm::little-512>>)
               {put_indexed(s, id, updated), core_regions(updated)}
@@ -586,8 +626,8 @@ defmodule VoxelRegion.World.Fine do
       definition_id: id,
       anchor: old_row.anchor,
       orientation: old_row.orientation,
-      parent_id: {0, 0},
-      component_slot: 0,
+      parent_id: Map.get(old_row, :parent_id, {0, 0}),
+      component_slot: Map.get(old_row, :component_slot, 0),
       placed_by: actor.cid,
       local_damage: is_solid,
       fine: fine,
@@ -707,20 +747,22 @@ defmodule VoxelRegion.World.Fine do
   @doc "从本次变更推导授权写集与全部相交区域的视图后像，普通物质与阻挡集独立。"
   def view(state, changes) do
     Enum.reduce(changes, {state, []}, fn {id, row}, {s, keys} ->
+      parent_id = Map.get(row, :parent_id, {0, 0})
+      s = if parent_id != {0, 0}, do: Pages.touch(s, parent_id), else: s
       s = Enum.reduce(macros(row), Pages.touch(s, id), &Pages.wrote(&2, &1))
       row_keys = Enum.map(core_regions(row), &{0, &1})
       {s, row_keys ++ keys}
     end)
   end
 
-  @doc "先扣旧后加新。基于派生 Fine 索引 O(1) 校验每个触及的完整三维 chunk 与 region 配额、同类冲突、Solid 宏格排他与胶囊准入。"
+  @doc "先扣旧后加新。基于派生 Fine 索引 O(1) 校验每个触及的完整三维 chunk 与 region 配额、1/8 m 砖级排他与胶囊准入。"
   def admit(state, incoming, removed, actor \\ nil) do
     idx = index(state)
     expanded = Enum.map(incoming, fn r -> {r, Wire.cells(r)} end)
 
     with :ok <- check_quotas_indexed(idx, expanded, removed),
          :ok <- check_fine_overlap_indexed(idx, expanded, removed),
-         {:ok, state} <- check_solid_world_conflicts(state, incoming, removed),
+         {:ok, state} <- check_solid_world_conflicts(state, expanded, removed),
          :ok <- check_solid_bodies(incoming, actor) do
       {:ok, state}
     end
@@ -767,10 +809,10 @@ defmodule VoxelRegion.World.Fine do
     end)
   end
 
-  # 决策稿 §3.2：Decor 与 Solid 允许同域；两 Decor 微格相交拒；两 Solid 宏格相交拒。
+  # Decor 与 Solid 允许同域；两 Decor 微格相交拒；两 Solid 按 1/8 m 活砖微格相交拒（同 1 m³ 宏格内不重叠活砖合法共处）。
   defp check_fine_overlap_indexed(idx, expanded, removed) do
     decor_points = for {r, cells} <- expanded, not solid?(r), {p, _} <- cells, do: p
-    solid_macros = for {r, cells} <- expanded, solid?(r), m <- Prefabs.footprint_macros(cells), do: m
+    solid_points = for {r, cells} <- expanded, solid?(r), {p, _} <- cells, do: p
 
     decor_conflict? =
       length(decor_points) != MapSet.size(MapSet.new(decor_points)) or
@@ -782,9 +824,9 @@ defmodule VoxelRegion.World.Fine do
         end)
 
     solid_conflict? =
-      length(solid_macros) != MapSet.size(MapSet.new(solid_macros)) or
-        Enum.any?(solid_macros, fn m ->
-          case Map.get(idx.solid_owners, m) do
+      length(solid_points) != MapSet.size(MapSet.new(solid_points)) or
+        Enum.any?(solid_points, fn p ->
+          case Map.get(idx.solid_micros, p) do
             nil -> false
             owner -> not MapSet.member?(removed, owner)
           end
@@ -793,9 +835,16 @@ defmodule VoxelRegion.World.Fine do
     if decor_conflict? or solid_conflict?, do: {:error, :occupied}, else: :ok
   end
 
-  # 决策稿 §3.2：新 Solid 触及的任一宏格均不得含普通实体、普通微格、有限液体或附件（含附件邻接格）。
-  defp check_solid_world_conflicts(state, incoming, _removed) do
-    solid_macros = incoming |> Enum.filter(&solid?/1) |> Enum.flat_map(&macros/1) |> Enum.uniq()
+  # 新 Solid 触及的宏格不得含整格实体、有限液体或附件；与普通 refined 微格按 1/8 m 槽位精确判重。
+  defp check_solid_world_conflicts(state, expanded, _removed) do
+    solid_slots_by_cell =
+      for {r, cells} <- expanded, solid?(r), {p, _} <- cells, reduce: %{} do
+        acc ->
+          {cell, slot} = Prefab.macro_slot(p)
+          Map.update(acc, cell, [slot], &[slot | &1])
+      end
+
+    solid_macros = Map.keys(solid_slots_by_cell)
 
     if solid_macros == [] do
       {:ok, state}
@@ -816,10 +865,13 @@ defmodule VoxelRegion.World.Fine do
       if attachment_conflict? do
         {:error, :occupied}
       else
-        Enum.reduce_while(solid_macros, {:ok, state}, fn cell, {:ok, s} ->
+        Enum.reduce_while(solid_slots_by_cell, {:ok, state}, fn {cell, incoming_slots}, {:ok, s} ->
           cond do
-            Map.has_key?(s.refined, cell) or Map.has_key?(s.liquid_units, cell) or
-                Map.has_key?(s.macro_owners, cell) ->
+            Map.has_key?(s.liquid_units, cell) or Map.has_key?(s.macro_owners, cell) ->
+              {:halt, {:error, :occupied}}
+
+            Map.has_key?(s.refined, cell) and
+                Enum.any?(incoming_slots, &(VoxelRegion.RefinedSlots.fetch(s.refined[cell], &1) != :error)) ->
               {:halt, {:error, :occupied}}
 
             true ->

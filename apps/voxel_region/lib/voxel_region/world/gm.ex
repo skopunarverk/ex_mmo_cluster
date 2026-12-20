@@ -166,7 +166,7 @@ defmodule VoxelRegion.World.Gm do
       {targets, state} =
         Enum.reduce(full, {[], state}, fn cell, {acc, s} ->
           {:ok, {m, _}, s} = cell_value(s, 0, cell)
-          {if(m == 0 and not Map.has_key?(s.refined, cell), do: [cell | acc], else: acc), s}
+          {if(m == 0 and not Map.has_key?(s.refined, cell) and not VoxelRegion.World.Fine.solid_reserved?(s, cell), do: [cell | acc], else: acc), s}
         end)
       finite? = Phase.liquid?(material) or phase_material?(state, material)
 

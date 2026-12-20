@@ -39,15 +39,21 @@ defmodule VoxelRegion.World.Prefabs do
     with true <- orientation in 0..23,
          :ok <- prefab_alignment(definition, anchor) do
       # Callers use these samples to prepare/check macro bounds, never as micro volume.
+      fine_rows = Prefab.fine_occurrences(definition, anchor, orientation, 0)
+      fine_cells = for {_, r} <- fine_rows, c <- MmoContracts.Voxel.Fine.cells(r), do: c
+      fine_anchors = Enum.map(fine_rows, fn {_, r} -> elem(Prefab.macro_slot(r.anchor), 0) end)
+
       cells =
         Prefab.footprint(definition, anchor, orientation) ++
           Enum.map(Prefab.macro_footprint(definition, anchor, orientation), fn {cell, m} ->
             {Prefab.micro_coord(cell, 0), m}
-          end)
+          end) ++
+          fine_cells
 
       macros = footprint_macros(cells)
+      anchors_to_check = [elem(Prefab.macro_slot(anchor), 0) | fine_anchors]
 
-      if Enum.all?(macros, &Edits.valid_edit_coord?/1),
+      if Enum.all?(anchors_to_check ++ macros, &Edits.valid_edit_coord?/1),
         do: {:ok, cells, macros},
         else: {:error, :invalid_coordinate}
     else
@@ -97,6 +103,16 @@ defmodule VoxelRegion.World.Prefabs do
   end
 
   def subtree_cells(state, ids) do
+    fine =
+      for id <- ids,
+          %{fine: _} = row <- [Map.get(state.instances, id)],
+          m <- Fine.macros(row),
+          do: m
+
+    Enum.uniq(ordinary_subtree_cells(state, ids) ++ Enum.sort(fine))
+  end
+
+  defp ordinary_subtree_cells(state, ids) do
     macro =
       ids
       |> Enum.flat_map(&MapSet.to_list(Map.get(state.macro_owner_cells, &1, MapSet.new())))
@@ -105,9 +121,17 @@ defmodule VoxelRegion.World.Prefabs do
     Enum.uniq(micro_owner_cells(state, ids) ++ macro)
   end
 
-  def clear_subtree(state, ids, cells) do
+  def clear_subtree(state, ids, _cells \\ nil) do
+    {next, _settlement} = clear_subtree_with_fine(state, ids)
+    next
+  end
+
+  def clear_subtree_with_fine(state, ids, _cells \\ nil) do
+    ordinary_cells = ordinary_subtree_cells(state, ids)
+    removed_fine = for id <- ids, %{fine: _} = row <- [Map.get(state.instances, id)], do: {id, row}
+
     next =
-      Enum.reduce(cells, state, fn cell, s ->
+      Enum.reduce(ordinary_cells, state, fn cell, s ->
         slots =
           Map.get(s.refined, cell, RefinedSlots.empty())
           |> RefinedSlots.to_map()
@@ -128,8 +152,22 @@ defmodule VoxelRegion.World.Prefabs do
         )
       end)
 
+    next = Enum.reduce(removed_fine, next, fn {id, _}, s -> Fine.delete_instance(s, id) end)
+    {next, fine_keys} = if removed_fine == [], do: {next, []}, else: Fine.view(next, removed_fine)
+    fine_solid_cells = for {_, r} <- removed_fine, Fine.solid?(r), m <- Fine.macros(r), do: m
+
     live = Payloads.live_instance_ids(next) |> MapSet.new()
     dead = MapSet.difference(ids, live)
+
+    # 在删去 dead 前先触碰其存活直接父节点，使深度 >= 3 复合树在移除中间容器时能由 dead_instances 自动向上剪除空壳祖先。
+    next =
+      for id <- dead,
+          {:ok, row} <- [Map.fetch(next.instances, id)],
+          parent_id = Map.get(row, :parent_id, {0, 0}),
+          parent_id != {0, 0} and not MapSet.member?(dead, parent_id),
+          reduce: next do
+        acc -> VoxelRegion.World.Pages.touch(acc, parent_id)
+      end
 
     owned =
       Map.filter(next.attachment_owners, fn {_, {owner, _}} -> MapSet.member?(dead, owner) end)
@@ -141,10 +179,17 @@ defmodule VoxelRegion.World.Prefabs do
         do: [],
         else: for({slot, {id, _}} <- next.attachments, MapSet.member?(owned, id), do: slot)
 
-    %{
+    cleared = %{
       Payloads.drop_instances(drop_attachments(next, slots), dead)
       | attachment_owners: Map.drop(next.attachment_owners, MapSet.to_list(owned))
     }
+
+    settlement =
+      if removed_fine == [],
+        do: %{},
+        else: %{fine_keys: fine_keys, fine_solid_cells: Enum.uniq(fine_solid_cells)}
+
+    {cleared, settlement}
   end
 
   def player_prefab(state, actor, :voxel_prefab_place_v1, r, %{summary: %{fine: _}}=definition),
@@ -174,28 +219,40 @@ defmodule VoxelRegion.World.Prefabs do
     end
   end
 
-  defp ordinary_change(state,actor,kind,r,definition,instance) do
-      ids = subtree_ids(state, r.instance_id)
-      cells = subtree_cells(state, ids)
-      next = clear_subtree(state, ids, cells)
+  defp ordinary_change(state, actor, kind, r, definition, instance) do
+    ids = subtree_ids(state, r.instance_id)
+    removed_fine = for id <- ids, %{fine: _} = frow <- [Map.get(state.instances, id)], do: {id, frow}
 
-      case kind do
-        :voxel_prefab_remove_v1 ->
-          prefab_settle(state, next, cells, actor)
+    cond do
+      Enum.any?(removed_fine, fn {_, frow} -> frow.placed_by != actor.cid end) ->
+        {:reply, {:error, :forbidden}, state}
 
-        :voxel_prefab_replace_v1 ->
-          place_tree(
-            state,
-            next,
-            definition,
-            instance.anchor,
-            instance.orientation,
-            instance.parent_id,
-            instance.component_slot,
-            cells,
-            actor
-          )
-      end
+      kind == :voxel_prefab_replace_v1 and Enum.any?(removed_fine, fn {_, frow} -> MmoContracts.Voxel.Fine.damaged?(frow) end) ->
+        {:reply, {:error, :instance_damaged}, state}
+
+      true ->
+        cells = subtree_cells(state, ids)
+        {next, settlement} = clear_subtree_with_fine(state, ids, cells)
+
+        case kind do
+          :voxel_prefab_remove_v1 ->
+            prefab_settle(state, next, cells, actor, settlement)
+
+          :voxel_prefab_replace_v1 ->
+            place_tree(
+              state,
+              next,
+              definition,
+              instance.anchor,
+              instance.orientation,
+              instance.parent_id,
+              instance.component_slot,
+              cells,
+              actor,
+              settlement
+            )
+        end
+    end
   end
 
   def prefab_settle(before, state, cells, actor, settlement \\ %{})
@@ -303,9 +360,10 @@ defmodule VoxelRegion.World.Prefabs do
       end)
 
     delta = Mechanisms.payment(delta, before, state)
-    delta = Map.reject(delta, fn {_, n} -> n == 0 end)
 
-    with :ok <-
+    with {:ok, delta} <- fine_prefab_payment(delta, before, state),
+         delta = Map.reject(delta, fn {_, n} -> n == 0 end),
+         :ok <-
            if(Enum.all?(delta, fn {m, _} -> m in state.production_materials end),
              do: :ok,
              else: {:error, :unknown_resource}
@@ -388,6 +446,45 @@ defmodule VoxelRegion.World.Prefabs do
      Map.put(settlement, :prefab_phase_values, values)}
   end
 
+  defp fine_prefab_payment(delta, before, state) do
+    before_fine = Fine.index(before).by_id
+    after_fine = Fine.index(state).by_id
+
+    removed =
+      for {id, %{row: old_row}} <- before_fine,
+          not Map.has_key?(after_fine, id),
+          old_row.placed_by != nil,
+          do: {id, old_row}
+
+    added =
+      for {id, %{row: new_row}} <- after_fine,
+          not Map.has_key?(before_fine, id),
+          do: {id, new_row}
+
+    with {:ok, delta} <-
+           Enum.reduce_while(removed, {:ok, delta}, fn {id, old_row}, {:ok, d} ->
+             case Fine.live_quantities(before, id, old_row) do
+               {:ok, bill} ->
+                 {:cont, {:ok, Enum.reduce(bill, d, fn {m, q}, acc -> Map.update(acc, m, q, &(&1 + q)) end)}}
+
+               error ->
+                 {:halt, error}
+             end
+           end),
+         {:ok, delta} <-
+           Enum.reduce_while(added, {:ok, delta}, fn {_id, new_row}, {:ok, d} ->
+             case Fine.quantities(new_row.fine, new_row.units_per_micro) do
+               {:ok, bill} ->
+                 {:cont, {:ok, Enum.reduce(bill, d, fn {m, q}, acc -> Map.update(acc, m, -q, &(&1 - q)) end)}}
+
+               error ->
+                 {:halt, error}
+             end
+           end) do
+      {:ok, delta}
+    end
+  end
+
   # 在支撑裁剪后的实际提交 footprint 里选同一个反馈目标；经历归属使用其真实身份。
   defp prefab_operation(before, state, cells, actor) do
     {source, other} = if actor.operation_kind == 1, do: {before, state}, else: {state, before}
@@ -419,7 +516,17 @@ defmodule VoxelRegion.World.Prefabs do
             {micro, material,
              %{micro: micro, material: material, granularity: 3, incarnation: id, slot: slot}}
 
-    {_micro, _material, target} = Enum.min(macro ++ micro ++ attachments)
+    other_fine = Fine.index(other).by_id
+
+    fine =
+      for {id, %{row: row}} <- Fine.index(source).by_id,
+          not match?(%{row: ^row}, Map.get(other_fine, id)),
+          [{micro, material} | _] <- [MmoContracts.Voxel.Fine.cells(row)],
+          do:
+            {micro, material,
+             %{micro: micro, material: material, granularity: 1, owner: id}}
+
+    {_micro, _material, target} = Enum.min(macro ++ micro ++ attachments ++ fine)
     # operation 原有 prefab 坐标保持 footprint 微格，不按宏格居中改写。
     # 目标所属建筑取目标存在的那一侧（拆除取提交前，放置 / 替换取提交后，与 target 的来源 source 相同）；placed_by 仍取提交前。
     %{
@@ -724,6 +831,19 @@ defmodule VoxelRegion.World.Prefabs do
     macro_nodes =
       Prefab.macro_occurrences(definition, anchor, orientation, before.seq + 1, parent, slot)
 
+    fine_nodes =
+      definition
+      |> Prefab.fine_occurrences(anchor, orientation, before.seq + 1, parent, slot)
+      |> Enum.map(fn {id, row} ->
+        is_solid = Fine.solid?(row)
+
+        {id,
+         row
+         |> Map.put(:placed_by, if(actor, do: actor.cid))
+         |> Map.put(:local_damage, is_solid)
+         |> Map.put(:units_per_micro, state.material_units_per_micro)}
+      end)
+
     macro_additions =
       for {owner, _, cells} <- macro_nodes, {cell, m} <- cells, into: %{}, do: {cell, {m, owner}}
 
@@ -745,7 +865,7 @@ defmodule VoxelRegion.World.Prefabs do
     result =
       cond do
         not Enum.all?(
-          Map.keys(additions) ++ Map.keys(macro_additions),
+          [elem(Prefab.macro_slot(anchor), 0) | Map.keys(additions) ++ Map.keys(macro_additions)],
           &Edits.valid_edit_coord?/1
         ) or not valid_action_cells?(state, nodes) ->
           {:error, :invalid_coordinate}
@@ -753,7 +873,7 @@ defmodule VoxelRegion.World.Prefabs do
         VoxelRegion.World.BodyAdmission.check_prefab(actor, macro_additions, nodes) != :ok ->
           {:error, :occupied_by_body}
 
-        Enum.any?(Map.keys(additions) ++ Map.keys(macro_additions), &Fine.solid_reserved?(state, &1)) ->
+        Enum.any?(Map.keys(macro_additions), &Fine.solid_reserved?(state, &1)) ->
           {:error, :occupied}
 
         true ->
@@ -786,11 +906,12 @@ defmodule VoxelRegion.World.Prefabs do
 
               {cell, added}, {:ok, s} ->
                 slots = Map.get(s.refined, cell, RefinedSlots.empty())
+                fine_slots = Fine.solid_slots_at(s, cell)
 
                 case cell_value(s, 0, cell) do
                   {:ok, {0, _}, s} ->
                     if Enum.any?(added, fn {slot, _} ->
-                         RefinedSlots.fetch(slots, slot) != :error
+                         RefinedSlots.fetch(slots, slot) != :error or Map.has_key?(fine_slots, slot)
                        end) do
                       {:halt, {:error, :occupied}}
                     else
@@ -850,17 +971,50 @@ defmodule VoxelRegion.World.Prefabs do
               }
             end)
 
-          prefab_settle(
-            before,
-            next,
-            # 格序决定相态库存逐格分摊（浮点）与事务行序；按格坐标键序（同 subtree_cells），不用 map 遍历次序。
-            Enum.uniq(
-              Enum.sort(Map.keys(additions)) ++
-                Enum.sort(Map.keys(macro_additions)) ++ changed ++ Attachments.macros(slots)
-            ),
-            actor,
-            settlement
-          )
+          if fine_nodes == [] do
+            prefab_settle(
+              before,
+              next,
+              # 格序决定相态库存逐格分摊（浮点）与事务行序；按格坐标键序（同 subtree_cells），不用 map 遍历次序。
+              Enum.uniq(
+                Enum.sort(Map.keys(additions)) ++
+                  Enum.sort(Map.keys(macro_additions)) ++ changed ++ Attachments.macros(slots)
+              ),
+              actor,
+              settlement
+            )
+          else
+            fine_rows = Enum.map(fine_nodes, &elem(&1, 1))
+
+            with :ok <- Fine.validate_tree_fine_rows(next, fine_rows),
+                 {:ok, next} <- Fine.admit(next, fine_rows, MapSet.new(), actor) do
+              next = Enum.reduce(fine_nodes, next, fn {id, row}, s -> Fine.put_instance(s, id, row) end)
+              {next, add_fine_keys} = Fine.view(next, fine_nodes)
+              add_solid_cells =
+                (for {_, r} <- fine_nodes, Fine.solid?(r), m <- Fine.macros(r), do: m)
+                |> Enum.uniq()
+
+              settlement =
+                settlement
+                |> Map.update(:fine_keys, add_fine_keys, &Enum.uniq(&1 ++ add_fine_keys))
+                |> Map.update(:fine_solid_cells, add_solid_cells, &Enum.uniq(&1 ++ add_solid_cells))
+
+              prefab_settle(
+                before,
+                next,
+                Enum.uniq(
+                  Enum.sort(Map.keys(additions)) ++
+                    Enum.sort(Map.keys(macro_additions)) ++
+                    Enum.sort(add_solid_cells) ++
+                    changed ++ Attachments.macros(slots)
+                ),
+                actor,
+                settlement
+              )
+            else
+              {:error, reason} -> {:reply, {:error, reason}, before}
+            end
+          end
         end
 
       {:error, reason} ->

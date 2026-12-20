@@ -4,6 +4,7 @@ defmodule VoxelRegion.Prefab do
   alias VoxelRegion.Prefab.MechanismCodec
   @runtime_limits [macro_cells: {1_048_576,:macro_cell_limit},micro_cells: {32768,:micro_cell_limit},
     nodes: {128,:node_limit},depth: {8,:depth_limit},attachment_slots: {8192,:attachment_slot_limit}]
+  @tree_micro_limit 262_144
   @runtime_bytes 24 + 14*(elem(@runtime_limits[:macro_cells],0)+elem(@runtime_limits[:micro_cells],0)) +
     49*(elem(@runtime_limits[:nodes],0)-1) + 21*elem(@runtime_limits[:attachment_slots],0) +
     4 + 4*256 + BlueprintActions.max_section_bytes()
@@ -11,7 +12,7 @@ defmodule VoxelRegion.Prefab do
 
   @doc "工作台与发布入口共用的运行时预算；作者目录不受这些预算限制。"
   def limits, do: Map.new(@runtime_limits,fn {key,{limit,_}} -> {key,limit} end)
-    |> Map.merge(%{height_micro: @runtime_height,bytes: @runtime_bytes})
+    |> Map.merge(%{tree_micro_cells: @tree_micro_limit,height_micro: @runtime_height,bytes: @runtime_bytes})
 
   @doc "已编译完整几何包围盒转到目标坐标；含全部子件与附件，沿用正交旋转的八角点变换。"
   def bounds(compiled,anchor,orientation), do: transform_bounds(compiled.summary.bounds,anchor,orientation)
@@ -214,11 +215,24 @@ defmodule VoxelRegion.Prefab do
            nodes = expand_definition(definitions,id,{0,0,0},0,nil,0,[]) |> elem(0),
            cells = Enum.flat_map(nodes,& &1.cells),
            macros = Enum.flat_map(nodes,& &1.macro_cells) do
-      overlaps=overlaps(cells,macros)
+      fine_solid_cells =
+        for node <- nodes, node.fine != nil and MmoContracts.Voxel.Fine.solid?(node.fine),
+            c <- MmoContracts.Voxel.Fine.cells(%{fine: node.fine, anchor: node.anchor, orientation: node.orientation}),
+            do: c
+      fine_decor_cells =
+        for node <- nodes, node.fine != nil and not MmoContracts.Voxel.Fine.solid?(node.fine),
+            c <- MmoContracts.Voxel.Fine.cells(%{fine: node.fine, anchor: node.anchor, orientation: node.orientation}),
+            do: c
+      base_overlaps = overlaps(cells ++ fine_solid_cells, macros)
+      decor_dups = duplicate_coords(fine_decor_cells)
+      overlaps =
+        if decor_dups == [],
+          do: base_overlaps,
+          else: Map.update!(base_overlaps, :micro_cells, &Enum.sort(Enum.uniq(&1 ++ decor_dups)))
       error=if Enum.any?(overlaps,fn {_,points}->points != [] end) do
         :overlapping_definition
       else
-        case attachment_definition(nodes,cells,macros) do
+        case attachment_definition(nodes,cells,macros,fine_solid_cells) do
           :ok->nil
           {:error,reason}->reason
         end
@@ -239,7 +253,12 @@ defmodule VoxelRegion.Prefab do
   defp material_counts(nodes,cells,macros) do
     count=fn values -> values |> Map.new() |> Map.values() |> Enum.frequencies() end
     attachments=for node<-nodes,g<-node.attachments,{kind,_,_}<-g.slots,do: {kind,g.material}
-    %{micro: count.(cells),macro: count.(macros),attachments: Enum.frequencies(attachments)}
+    fine=
+      Enum.reduce(nodes,%{},fn
+        %{fine: %{counts: counts}},acc -> Map.merge(acc,counts,fn _,a,b -> a+b end)
+        _,acc -> acc
+      end)
+    %{micro: count.(cells),macro: count.(macros),attachments: Enum.frequencies(attachments),fine: fine}
   end
 
   @doc "已接纳不可变定义闭包的指定根几何；不重新套用玩家草稿预算，不重编码改变旧版身份。"
@@ -295,12 +314,15 @@ defmodule VoxelRegion.Prefab do
     if count<=limit,do: :ok,else: {:error,reason}
   end
 
-  defp summary_limit(summary) do
-    result=Enum.reduce_while(@runtime_limits,:ok,fn {key,_},:ok ->
-      case count_limit(key,Map.fetch!(summary,key),true) do
-        :ok -> {:cont,:ok}
-        error -> {:halt,error}
-      end
+  defp summary_limit(summary, tree?) do
+    result=Enum.reduce_while(@runtime_limits,:ok,fn
+      {:micro_cells, _}, :ok when tree? ->
+        if Map.fetch!(summary, :micro_cells) <= @tree_micro_limit, do: {:cont, :ok}, else: {:halt, {:error, :micro_cell_limit}}
+      {key,_},:ok ->
+        case count_limit(key,Map.fetch!(summary,key),true) do
+          :ok -> {:cont,:ok}
+          error -> {:halt,error}
+        end
     end)
     case {result,summary.bounds} do
       {:ok,{lo,hi}} -> if elem(hi,1)-elem(lo,1)<=@runtime_height,do: :ok,else: {:error,:bounds_limit}
@@ -310,13 +332,13 @@ defmodule VoxelRegion.Prefab do
 
   defp runtime_summary(definition,catalog) do
     summary=local_summary(definition)
-    with :ok <- summary_limit(summary) do
+    with :ok <- summary_limit(summary, false) do
       Enum.reduce_while(definition.children,{:ok,summary},fn child,{:ok,summary} ->
         case Map.fetch(catalog,child.definition_id) do
           :error -> {:halt,{:error,:definition_not_found}}
           {:ok,compiled} ->
             summary=merge_summary(summary,compiled.summary,child.anchor,child.orientation)
-            case summary_limit(summary) do
+            case summary_limit(summary, true) do
               :ok -> {:cont,{:ok,summary}}
               error -> {:halt,error}
             end
@@ -344,7 +366,8 @@ defmodule VoxelRegion.Prefab do
     {summary,_depths}=Enum.with_index(nodes) |> Enum.reduce({%{macro_cells: 0,micro_cells: 0,nodes: length(nodes),depth: 0,bounds: nil,attachment_slots: 0},%{}},fn {node,index},{s,depths} ->
       depth=if node.parent==nil,do: 1,else: Map.fetch!(depths,node.parent)+1
       slots=for g<-node.attachments,slot<-g.slots,do: slot
-      bounds=Enum.reduce(slots,volume_bounds(node.cells,node.macro_cells),fn {kind,axis,p},b -> union_bounds(b,slot_bounds(kind,axis,p,1)) end)
+      fine_cells=if node.fine != nil, do: MmoContracts.Voxel.Fine.cells(%{fine: node.fine, anchor: node.anchor, orientation: node.orientation}), else: []
+      bounds=Enum.reduce(slots,volume_bounds(node.cells ++ fine_cells,node.macro_cells),fn {kind,axis,p},b -> union_bounds(b,slot_bounds(kind,axis,p,1)) end)
       {%{s | macro_cells: s.macro_cells+length(node.macro_cells),micro_cells: s.micro_cells+length(node.cells),
         depth: max(s.depth,depth),bounds: union_bounds(s.bounds,bounds),attachment_slots: s.attachment_slots+length(slots)},Map.put(depths,index,depth)}
     end)
@@ -381,18 +404,22 @@ defmodule VoxelRegion.Prefab do
       macro_micro: Enum.sort(Enum.uniq(macro_micro))}
   end
 
-  defp duplicate_coords(cells),do: cells |> Enum.frequencies_by(&elem(&1,0))
-    |> Enum.flat_map(fn {point,count}->if count>1,do: [point],else: [] end) |> Enum.sort()
+  defp duplicate_coords(cells) do
+    {_, dups} =
+      Enum.reduce(cells, {MapSet.new(), MapSet.new()}, fn {point, _}, {seen, dup} ->
+        if MapSet.member?(seen, point), do: {seen, MapSet.put(dup, point)}, else: {MapSet.put(seen, point), dup}
+      end)
+    dups |> MapSet.to_list() |> Enum.sort()
+  end
 
   defp references(definitions,id,path) do
     cond do
       MapSet.member?(path,id) -> {:error,:definition_cycle}
       not Map.has_key?(definitions,id) -> {:error,:definition_not_found}
-      MapSet.size(path)>0 and Map.has_key?(definitions[id],:fine) -> {:error,:fine_unsupported}
       MapSet.size(path)>0 and Map.get(definitions[id],:mechanism) != nil -> {:error,:nested_mechanism}
       true ->
         own_aligned = Map.get(definitions[id],:macro_cells,[]) != [] or Map.get(definitions[id],:action_bindings,[]) != []
-        Enum.reduce_while(definitions[id].children,{:ok,own_aligned},fn child,{:ok,has_macros} ->
+        Enum.reduce_while(Map.get(definitions[id],:children,[]),{:ok,own_aligned},fn child,{:ok,has_macros} ->
         case references(definitions,child.definition_id,MapSet.put(path,id)) do
           {:ok,child_macros} ->
             if child_macros and not Enum.all?(Tuple.to_list(child.anchor),&(rem(&1,VoxelRegion.Spatial.micro_resolution())==0)),
@@ -407,13 +434,14 @@ defmodule VoxelRegion.Prefab do
     index = length(nodes)
     definition = Map.fetch!(definitions,id)
     node = %{definition_id: id,anchor: anchor,orientation: orientation,parent: parent,component_slot: slot,
-      cells: footprint(definition,anchor,orientation),
+      fine: Map.get(definition,:fine),
+      cells: footprint(Map.get(definition,:cells,[]),anchor,orientation),
       macro_cells: transform_macros(Map.get(definition,:macro_cells,[]),anchor,orientation),
       attachments: Enum.map(Map.get(definition,:attachments,[]),fn g ->
         %{slot: g.slot,material: g.material,slots: VoxelRegion.Attachments.footprint(g.kind,g.axis,g.anchor,g.size)
           |> Enum.map(&attachment_slot(&1,anchor,orientation))}
       end)}
-    Enum.reduce(definition.children,{nodes ++ [node],index},fn child,{nodes,_} ->
+    Enum.reduce(Map.get(definition,:children,[]),{nodes ++ [node],index},fn child,{nodes,_} ->
       {nodes,_} = expand_definition(definitions,child.definition_id,point(child.anchor,anchor,orientation),
         compose(orientation,child.orientation),index,child.slot,nodes)
       {nodes,index}
@@ -429,12 +457,15 @@ defmodule VoxelRegion.Prefab do
     {kind,axis,List.to_tuple(for d<-0..2,do: min(elem(a,d),elem(b,d)))}
   end
 
-  defp attachment_definition(nodes,cells,macros) do
+  defp attachment_definition(nodes,cells,macros,fine_solid_cells) do
     slots=for node<-nodes,g<-node.attachments,s<-g.slots,do: s
     samples=Map.new(cells)
     macro_samples=Map.new(macros)
+    fine_solid_macros=MapSet.new(fine_solid_cells,fn {m,_} -> elem(macro_slot(m),0) end)
     cond do
       length(slots)!=MapSet.size(MapSet.new(slots)) -> {:error,:overlapping_attachments}
+      Enum.any?(slots,fn slot -> Enum.any?(VoxelRegion.Attachments.macros([slot]),&MapSet.member?(fine_solid_macros,&1)) end) ->
+        {:error,:overlapping_definition}
       not Enum.all?(slots,fn slot -> Enum.any?(VoxelRegion.Attachments.neighbors(slot),
         &VoxelMaterialCatalog.supports_attachments?(Map.get(samples,&1,Map.get(macro_samples,elem(macro_slot(&1),0),0)))) end) -> {:error,:unsupported_attachment}
       true -> :ok
@@ -455,15 +486,31 @@ defmodule VoxelRegion.Prefab do
   def macro_occurrences(definition,anchor,orientation,birth,parent_id \\ {0,0},slot \\ 0),
     do: occurrence_rows(definition,anchor,orientation,birth,parent_id,slot,:macro_cells)
 
+  @doc "复合树内全部 Fine64 叶节点的展开实例元数据（共享同一 preorder occurrence 编号）。"
+  def fine_occurrences(%{nodes: nodes},anchor,orientation,birth,parent_id \\ {0,0},slot \\ 0) do
+    for {node,index} <- Enum.with_index(nodes), Map.get(node,:fine) != nil do
+      parent = if node.parent == nil, do: parent_id, else: {birth,node.parent}
+      row = %{
+        definition_id: node.definition_id,
+        anchor: point(node.anchor,anchor,orientation),
+        orientation: compose(orientation,node.orientation),
+        parent_id: parent,
+        component_slot: if(node.parent == nil, do: slot, else: node.component_slot),
+        fine: node.fine
+      }
+      {{birth,index}, row}
+    end
+  end
+
   defp occurrence_rows(%{nodes: nodes},anchor,orientation,birth,parent_id,slot,field) do
-    nodes |> Enum.with_index() |> Enum.map(fn {node,index} ->
+    for {node,index} <- Enum.with_index(nodes), Map.get(node,:fine) == nil do
       parent = if node.parent == nil, do: parent_id, else: {birth,node.parent}
       metadata = %{definition_id: node.definition_id,anchor: point(node.anchor,anchor,orientation),
         orientation: compose(orientation,node.orientation),parent_id: parent,
         component_slot: if(node.parent == nil,do: slot,else: node.component_slot)}
       cells = if field == :cells,do: footprint(node.cells,anchor,orientation),else: transform_macros(node.macro_cells,anchor,orientation)
       {{birth,index},metadata,cells}
-    end)
+    end
   end
 
   def macro_footprint(%{nodes: nodes},anchor,orientation),

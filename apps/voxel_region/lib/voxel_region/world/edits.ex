@@ -192,8 +192,10 @@ defmodule VoxelRegion.World.Edits do
     # 地面花草失去支撑即消失：下方格变成不挡移动的材质（挖空、液体、花草）或微格/Fine64 砖完全清空时，同一事务里清掉上面的花草。
     # 本笔已写格的查找集合：逐格查上方是否也在本笔里（列表 keymember 会使大批量编辑 O(E²)）。
     emptied_sub_macros =
-      Enum.filter(micro_removed_cells, &(not is_map_key(state.refined, &1))) ++
-        Enum.filter(fine_solid_cells, &(not VoxelRegion.World.Fine.solid_reserved?(state, &1)))
+      Enum.filter(
+        Enum.uniq(micro_removed_cells ++ fine_solid_cells),
+        &(not is_map_key(state.refined, &1) and not VoxelRegion.World.Fine.solid_reserved?(state, &1))
+      )
 
     flora_checks = edits ++ Enum.map(Enum.uniq(emptied_sub_macros), &{&1, 0})
     edited = MapSet.new(edits, &elem(&1, 0))

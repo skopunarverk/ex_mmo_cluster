@@ -110,5 +110,21 @@
   {
     "file": "fine64_griffin_statue.vxpd",
     "name": "狮鹫纹章守卫雕像·展翼身"
+  },
+  {
+    "file": "fine64_guild_astrolabe_chalice.vxpd",
+    "name": "行会浑天星晶沙漏爵"
+  },
+  {
+    "file": "dag_guild_scholar_desk_set.vxpd",
+    "name": "行会学者雕花书案与星晶沙漏组"
+  },
+  {
+    "file": "dag_royal_griffin_statue.vxpd",
+    "name": "皇家狮鹫纹章守卫整像"
+  },
+  {
+    "file": "dag_astral_belfry_shrine.vxpd",
+    "name": "星盘玫瑰钟亭整座圣殿"
   }
 ]

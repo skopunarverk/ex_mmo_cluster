@@ -2,39 +2,25 @@ defmodule VoxelRegion.Prefab.Fine do
   @moduledoc "官方 1/64 m 精细叶（Decor 与 Solid）。启动时固定目录与编译结果，运行时只读取轻描述。"
   alias MmoContracts.{Voxel.Fine, VoxelMaterialCatalog}
 
-  @decor_asset Path.expand("../../../../../deploy/gameplay/qinglan/prefabs/fine64_decor.vxpd", __DIR__)
-  @solid_asset Path.expand("../../../../../deploy/gameplay/qinglan/prefabs/fine64_solid.vxpd", __DIR__)
-  @solid_alt_asset Path.expand("../../../../../deploy/gameplay/qinglan/prefabs/fine64_solid_alt.vxpd", __DIR__)
-  @belfry_files [
-    "fine64_belfry_corner_y0.vxpd",
-    "fine64_belfry_corner_y1.vxpd",
-    "fine64_belfry_corner_y2.vxpd",
-    "fine64_belfry_arch_y2.vxpd",
-    "fine64_belfry_astral_y2.vxpd",
-    "fine64_belfry_corner_y3.vxpd",
-    "fine64_belfry_dome_y3.vxpd",
-    "fine64_belfry_spire_y3.vxpd",
-    "fine64_alchemist_lectern.vxpd",
-    "fine64_equatorial_sundial.vxpd",
-    "fine64_griffin_pedestal.vxpd",
-    "fine64_griffin_statue.vxpd"
-  ]
-  @belfry_assets Enum.map(@belfry_files, &Path.expand("../../../../../deploy/gameplay/qinglan/prefabs/#{&1}", __DIR__))
-  @external_resource @decor_asset
-  @external_resource @solid_asset
-  @external_resource @solid_alt_asset
-  for path <- @belfry_assets do
-    @external_resource path
-  end
+  @prefab_dir Path.expand("../../../../../deploy/gameplay/qinglan/prefabs", __DIR__)
+  @manifest_path Path.join(@prefab_dir, "manifest.json")
+  @external_resource @manifest_path
 
-  @decor_id :crypto.hash(:sha256, File.read!(@decor_asset))
-  @solid_id :crypto.hash(:sha256, File.read!(@solid_asset))
-  @solid_alt_id :crypto.hash(:sha256, File.read!(@solid_alt_asset))
-  @belfry_ids Map.new(@belfry_files, fn file ->
-    path = Path.expand("../../../../../deploy/gameplay/qinglan/prefabs/#{file}", __DIR__)
-    {file, :crypto.hash(:sha256, File.read!(path))}
-  end)
-  @official_ids Enum.sort([@decor_id, @solid_id, @solid_alt_id | Map.values(@belfry_ids)])
+  @id_by_file (
+    for %{"file" => file} <- :json.decode(File.read!(@manifest_path)),
+        path = Path.join(@prefab_dir, file),
+        bytes = File.read!(path),
+        match?(<<"VXPD", 11::32-little, _::binary>>, bytes),
+        into: %{} do
+      Module.put_attribute(__MODULE__, :external_resource, path)
+      {file, :crypto.hash(:sha256, bytes)}
+    end
+  )
+
+  @decor_id Map.fetch!(@id_by_file, "fine64_decor.vxpd")
+  @solid_id Map.fetch!(@id_by_file, "fine64_solid.vxpd")
+  @solid_alt_id Map.fetch!(@id_by_file, "fine64_solid_alt.vxpd")
+  @official_ids @id_by_file |> Map.values() |> Enum.sort()
   @official_set MapSet.new(@official_ids)
   @source_digest :crypto.hash(:sha256, IO.iodata_to_binary(@official_ids))
 
@@ -47,8 +33,8 @@ defmodule VoxelRegion.Prefab.Fine do
   @doc "官方 Solid 替换件原文身份。"
   def solid_alt_id, do: @solid_alt_id
 
-  @doc "按文件名读取官方星盘玫瑰钟亭分叶原文身份。"
-  def belfry_id(file), do: Map.fetch!(@belfry_ids, file)
+  @doc "按清单内文件名读取官方 Fine64 叶原文身份。"
+  def belfry_id(file), do: Map.fetch!(@id_by_file, file)
 
   @doc "本次构建冻结的全部官方 Fine 原文身份列表（有序）。"
   def ids, do: @official_ids
@@ -133,7 +119,8 @@ defmodule VoxelRegion.Prefab.Fine do
     hi=List.to_tuple(for i<-0..2,do: Enum.max(Enum.map(points,&elem(&1,i)))+1)
     summary=%{fine: fine,bounds: {lo,hi},nodes: 1,depth: 1,micro_cells: 0,macro_cells: 0,attachment_slots: 0}
     {:ok,%{definition: definition,summary: summary,child_ids: [],has_macro_cells: false,
-      material_counts: %{},presentation_bindings: %{},nodes: []}}
+      material_counts: %{micro: %{},macro: %{},attachments: %{},fine: fine.counts},
+      presentation_bindings: %{},nodes: []}}
   end
 
   @doc "禁止由运行时目录、未列入清单的文件或额外作者根授权 Fine。"

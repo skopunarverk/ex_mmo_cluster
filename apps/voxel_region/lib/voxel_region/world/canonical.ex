@@ -486,26 +486,20 @@ defmodule VoxelRegion.World.Canonical do
   def fetch_target_at(micro, state) do
     {cell, slot} = Prefab.macro_slot(micro)
 
-    case Map.fetch(state.refined, cell) do
-      {:ok, slots} ->
-        case RefinedSlots.fetch(slots, slot) do
-          {:ok, {material, {birth, _} = owner}} ->
-            granularity = if local_damage_owner?(state, owner), do: 1, else: 2
+    with {:ok, slots} <- Map.fetch(state.refined, cell),
+         {:ok, {material, {birth, _} = owner}} <- RefinedSlots.fetch(slots, slot) do
+      granularity = if local_damage_owner?(state, owner), do: 1, else: 2
 
-            {:ok,
-             %{
-               micro: micro,
-               granularity: granularity,
-               incarnation: birth,
-               owner: owner,
-               material: material
-             }, state}
-
-          :error ->
-            {:ok, nil, state}
-        end
-
-      :error ->
+      {:ok,
+       %{
+         micro: micro,
+         granularity: granularity,
+         incarnation: birth,
+         owner: owner,
+         material: material
+       }, state}
+    else
+      _ ->
         case VoxelRegion.World.Fine.solid_at(state, micro) do
           {:ok, material, {birth, _} = owner, brick_idx, mass_frac} ->
             {:ok,
@@ -520,21 +514,25 @@ defmodule VoxelRegion.World.Canonical do
              }, state}
 
           :error ->
-            with {:ok, {material, _}, state} <- cell_value(state, 0, cell) do
-              target =
-                if material != 0 and
-                     not (finite_material?(state, material) and Map.has_key?(state.liquid_units, cell) and
-                            rem(div(slot, @micro), @micro) >=
-                              div(state.liquid_units[cell] * @micro + liquid_capacity(state) - 1, liquid_capacity(state))),
-                  do: %{
-                    micro: cell |> Tuple.to_list() |> Enum.map(&(&1 * @micro)) |> List.to_tuple(),
-                    granularity: 0,
-                    incarnation: EpochChunk.get(state.epochs, cell, 0),
-                    owner: Map.get(state.macro_owners, cell, {0, 0}),
-                    material: material
-                  }
+            if is_map_key(state.refined, cell) do
+              {:ok, nil, state}
+            else
+              with {:ok, {material, _}, state} <- cell_value(state, 0, cell) do
+                target =
+                  if material != 0 and
+                       not (finite_material?(state, material) and Map.has_key?(state.liquid_units, cell) and
+                              rem(div(slot, @micro), @micro) >=
+                                div(state.liquid_units[cell] * @micro + liquid_capacity(state) - 1, liquid_capacity(state))),
+                    do: %{
+                      micro: cell |> Tuple.to_list() |> Enum.map(&(&1 * @micro)) |> List.to_tuple(),
+                      granularity: 0,
+                      incarnation: EpochChunk.get(state.epochs, cell, 0),
+                      owner: Map.get(state.macro_owners, cell, {0, 0}),
+                      material: material
+                    }
 
-              {:ok, target, state}
+                {:ok, target, state}
+              end
             end
         end
     end
@@ -547,22 +545,34 @@ defmodule VoxelRegion.World.Canonical do
   def damage_rows_in(before, state, cells) do
     {keys, _} =
       Enum.reduce(cells, {MapSet.new(), %{before | decoded: Map.merge(state.decoded, before.decoded)}}, fn cell, {keys, at} ->
-        case Map.fetch(before.refined, cell) do
-          {:ok, slots} ->
-            {for({slot, {material, {birth, _} = owner}} <- slots, key <- [{1, Prefab.micro_coord(cell, slot), birth, owner, material}, {2, owner}],
-               into: keys, do: key), at}
+        ref_slots = Map.fetch(before.refined, cell)
+        fine_slots = VoxelRegion.World.Fine.solid_slots_at(before, cell)
 
-          :error ->
-            fine_slots = VoxelRegion.World.Fine.solid_slots_at(before, cell)
+        cond do
+          ref_slots != :error or map_size(fine_slots) > 0 ->
+            keys =
+              case ref_slots do
+                {:ok, slots} ->
+                  for {slot, {material, {birth, _} = owner}} <- slots,
+                      key <- [{1, Prefab.micro_coord(cell, slot), birth, owner, material}, {2, owner}],
+                      into: keys,
+                      do: key
 
-            if map_size(fine_slots) > 0 do
-              {for({slot, {material, {birth, _} = owner}} <- fine_slots,
-                 into: keys, do: {1, Prefab.micro_coord(cell, slot), birth, owner, material}), at}
-            else
-              case target_at(cell |> Tuple.to_list() |> Enum.map(&(&1 * @micro)) |> List.to_tuple(), at) do
-                {nil, at} -> {keys, at}
-                {target, at} -> {MapSet.put(keys, Damage.key(target)), at}
+                :error ->
+                  keys
               end
+
+            keys =
+              for {slot, {material, {birth, _} = owner}} <- fine_slots,
+                  into: keys,
+                  do: {1, Prefab.micro_coord(cell, slot), birth, owner, material}
+
+            {keys, at}
+
+          true ->
+            case target_at(cell |> Tuple.to_list() |> Enum.map(&(&1 * @micro)) |> List.to_tuple(), at) do
+              {nil, at} -> {keys, at}
+              {target, at} -> {MapSet.put(keys, Damage.key(target)), at}
             end
         end
       end)

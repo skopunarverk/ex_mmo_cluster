@@ -425,8 +425,11 @@ defmodule VoxelRegion.World.Payloads do
       Payload.in_span?(Payload.local(region, cell)), into: %{}, do: entry
     # 跨度内微格的持有者：部件索引里与跨度相交的身份（与逐槽扫描这些格得到的集合相同）；空 span 时跳过整表扫描。
     owners = if MapSet.size(span) == 0, do: [], else: for({owner, cells} <- state.refined_owners, not MapSet.disjoint?(cells, span), do: owner)
-    ids = MmoContracts.Voxel.Refined.ancestors(state.instances, Enum.uniq(owners ++ Map.values(macro_owners)))
-    ids = VoxelRegion.World.Fine.ids(state,[region]) ++ ids
+    ids =
+      MmoContracts.Voxel.Refined.ancestors(
+        state.instances,
+        Enum.uniq(VoxelRegion.World.Fine.ids(state, [region]) ++ owners ++ Map.values(macro_owners))
+      )
     owners_end = System.monotonic_time(:microsecond)
     # 原循环内只累计已访问槽与所选字节；两个时间区间分别覆盖原 record 与 owner 自然小段。
     Logger.info(fn ->
@@ -462,10 +465,15 @@ defmodule VoxelRegion.World.Payloads do
     {%{payload | structure: structure}, state}
   end
 
-  @doc "整个世界仍有微格或宏格的实例及其祖先：微格持有者直接读部件索引，与逐槽扫描整表的集合相同。"
-  def live_instance_ids(state),
-    do: for({id,%{fine: _}} <- state.instances, do: id) ++ MmoContracts.Voxel.Refined.ancestors(state.instances,
-      Enum.uniq(Map.keys(state.refined_owners) ++ Map.keys(state.macro_owner_cells)))
+  @doc "整个世界仍有微格、宏格或精细件的实例及其祖先：微格持有者直接读部件索引，与逐槽扫描整表的集合相同。"
+  def live_instance_ids(state) do
+    fine_ids = Map.keys(VoxelRegion.World.Fine.index(state).by_id)
+
+    MmoContracts.Voxel.Refined.ancestors(
+      state.instances,
+      Enum.uniq(fine_ids ++ Map.keys(state.refined_owners) ++ Map.keys(state.macro_owner_cells))
+    )
+  end
 
   @doc """
   本笔失去全部格（且没有存活后代）的实例：只在本笔碰过的身份及其祖先里裁（评审 A1 / F2）。内存里还有别的实例——
@@ -818,7 +826,10 @@ defmodule VoxelRegion.World.Payloads do
          slots =
            case Map.get(fine_solid_map, cell) do
              fine_slots when is_map(fine_slots) ->
-               fine_slots
+               case Map.fetch(state.refined, cell) do
+                 {:ok, ref_slots} -> Enum.into(ref_slots, fine_slots)
+                 :error -> fine_slots
+               end
 
              nil ->
                CollisionSource.phase_slots(

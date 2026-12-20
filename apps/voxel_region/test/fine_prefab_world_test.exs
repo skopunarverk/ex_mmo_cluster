@@ -38,7 +38,7 @@ defmodule VoxelRegion.FinePrefabWorldTest do
     assert {:ok,leaf}=Prefab.decode(bytes)
     assert Prefab.encode(leaf)==bytes
     assert {:error,:fine_unsupported}=World.publish_prefab(c.w,c.actor,bytes,"fine")
-    assert length(World.published_prefabs(c.w))==3
+    assert length(World.published_prefabs(c.w))==length(:json.decode(File.read!(Path.join(@path,"prefabs/manifest.json"))))
     for o <- 0..23 do
       assert {:ok,cells}=World.prefab_cells(c.w,@id,{-16,16,-16},o)
       assert length(cells)==14

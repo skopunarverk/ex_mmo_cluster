@@ -10,44 +10,46 @@ defmodule VoxelRegion.ThermalGeometry do
 
   @doc "列出宏格或实际微格的面采样点 {点, 法向轴, 采样面片边长(m)}；同时识别 refined 与 Fine64 Solid 细化宏格。"
   def faces(cell, refined, fine_solid \\ %{}) do
-    case Map.fetch(refined, cell) do
-      {:ok, slots} ->
-        Enum.map(slots, fn {slot, _} ->
+    ref_slots =
+      case Map.fetch(refined, cell) do
+        {:ok, slots} -> Enum.to_list(slots)
+        :error -> []
+      end
+
+    fine_slots =
+      case Map.fetch(fine_solid, cell) do
+        {:ok, slots} when map_size(slots) > 0 -> Map.to_list(slots)
+        _ -> []
+      end
+
+    case ref_slots ++ fine_slots do
+      [_ | _] = all_slots ->
+        Enum.map(all_slots, fn {slot, _} ->
           micro = Prefab.micro_coord(cell, slot)
           {micro, for(axis <- 0..2, sign <- [-1, 1],
             do: {put_elem(micro, axis, elem(micro, axis) + sign), axis, @length})}
         end)
 
-      :error ->
-        case Map.fetch(fine_solid, cell) do
-          {:ok, slots} when map_size(slots) > 0 ->
-            Enum.map(slots, fn {slot, _} ->
-              micro = Prefab.micro_coord(cell, slot)
-              {micro, for(axis <- 0..2, sign <- [-1, 1],
-                do: {put_elem(micro, axis, elem(micro, axis) + sign), axis, @length})}
-            end)
-
-          _ ->
-            micro = scale(cell, @micro)
-            faces = for axis <- 0..2, sign <- [-1, 1], reduce: [] do
-              acc ->
-                neighbor = put_elem(cell, axis, elem(cell, axis) + sign)
-                if Map.has_key?(refined, neighbor) or Map.has_key?(fine_solid, neighbor) do
-                  [u, v] = Enum.reject(0..2, &(&1 == axis))
-                  samples = for a <- 0..(@micro-1), b <- 0..(@micro-1) do
-                    point = micro
-                      |> put_elem(axis, elem(micro, axis) + if(sign == 1, do: @micro, else: -1))
-                      |> put_elem(u, elem(micro, u) + a)
-                      |> put_elem(v, elem(micro, v) + b)
-                    {point, axis, @length}
-                  end
-                  samples ++ acc
-                else
-                  [{scale(neighbor, @micro), axis, 1.0} | acc]
-                end
+      [] ->
+        micro = scale(cell, @micro)
+        faces = for axis <- 0..2, sign <- [-1, 1], reduce: [] do
+          acc ->
+            neighbor = put_elem(cell, axis, elem(cell, axis) + sign)
+            if Map.has_key?(refined, neighbor) or Map.has_key?(fine_solid, neighbor) do
+              [u, v] = Enum.reject(0..2, &(&1 == axis))
+              samples = for a <- 0..(@micro-1), b <- 0..(@micro-1) do
+                point = micro
+                  |> put_elem(axis, elem(micro, axis) + if(sign == 1, do: @micro, else: -1))
+                  |> put_elem(u, elem(micro, u) + a)
+                  |> put_elem(v, elem(micro, v) + b)
+                {point, axis, @length}
+              end
+              samples ++ acc
+            else
+              [{scale(neighbor, @micro), axis, 1.0} | acc]
             end
-            [{micro, faces}]
         end
+        [{micro, faces}]
     end
   end
 

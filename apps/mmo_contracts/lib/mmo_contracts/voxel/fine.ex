@@ -73,14 +73,17 @@ defmodule MmoContracts.Voxel.Fine do
             <<b::64-little, i::32-little, Map.fetch!(indices, r.definition_id)::16-little,
               x::signed-little-64, y::signed-little-64, z::signed-little-64, r.orientation>>
 
-          case Map.get(r, :fine_damaged_mask) do
-            <<dm::little-512>> when dm != 0 ->
-              lm = live_mask(r)
-              [base_row, <<1>>, lm]
+          {pb, po} = Map.get(r, :parent_id, {0, 0})
+          has_dm? = match?(<<dm::little-512>> when dm != 0, Map.get(r, :fine_damaged_mask))
+          has_parent? = {pb, po} != {0, 0}
+          inst_flags = (if has_dm?, do: 1, else: 0) ||| (if has_parent?, do: 2, else: 0)
 
-            _ ->
-              [base_row, <<0>>]
-          end
+          [
+            base_row,
+            <<inst_flags>>,
+            if(has_dm?, do: live_mask(r), else: []),
+            if(has_parent?, do: <<pb::64-little, po::32-little, Map.get(r, :component_slot, 0)::32-little>>, else: [])
+          ]
         end
       ]
     end
@@ -103,7 +106,7 @@ defmodule MmoContracts.Voxel.Fine do
           end
 
         d in 1..256 ->
-          case definitions(rest, d, nil, [], all_base) do
+          case definitions(rest, d, nil, [], base_refined_instances, all_base) do
             {:ok, rows} -> {:ok, rows, local_damage_ids}
             :error -> :error
           end
@@ -156,12 +159,20 @@ defmodule MmoContracts.Voxel.Fine do
     end
   end
 
-  defp definitions(<<i::16-little, rows::binary>>, 0, _, defs, base) when i in 1..1024 do
+  defp definitions(<<i::16-little, rows::binary>>, 0, _, defs, base_refined, all_base) when i in 1..1024 do
     table = List.to_tuple(Enum.reverse(defs))
-    instances(rows, i, table, base, {0, 0}, MapSet.new(), %{})
+
+    used_slots =
+      for {_id, inst} <- base_refined,
+          parent = Map.get(inst, :parent_id, {0, 0}),
+          parent != {0, 0},
+          into: MapSet.new(),
+          do: {parent, Map.get(inst, :component_slot, 0)}
+
+    instances(rows, i, table, base_refined, all_base, {0, 0}, MapSet.new(), used_slots, %{})
   end
 
-  defp definitions(<<id::binary-size(32), f, mask::binary-size(64), tail::binary>>, n, prev, defs, base)
+  defp definitions(<<id::binary-size(32), f, mask::binary-size(64), tail::binary>>, n, prev, defs, base_refined, all_base)
        when n > 0 and f in 0..1 and (is_nil(prev) or id > prev) do
     count = length(bricks(mask))
 
@@ -174,15 +185,15 @@ defmodule MmoContracts.Voxel.Fine do
                not MmoContracts.VoxelMaterialCatalog.transparent?(m) and
                (f == 1 or MmoContracts.VoxelMaterialCatalog.blocks_movement?(m))
            end) do
-      definitions(rest, n - 1, id, [{id, %{flags: f, mask: mask, representatives: mats}} | defs], base)
+      definitions(rest, n - 1, id, [{id, %{flags: f, mask: mask, representatives: mats}} | defs], base_refined, all_base)
     else
       _ -> :error
     end
   end
 
-  defp definitions(_, _, _, _, _), do: :error
+  defp definitions(_, _, _, _, _, _), do: :error
 
-  defp instances(<<>>, 0, defs, _, _, used, acc) do
+  defp instances(<<>>, 0, defs, _, _, _, used, _used_slots, acc) do
     if MapSet.size(used) == tuple_size(defs), do: {:ok, acc}, else: :error
   end
 
@@ -191,58 +202,79 @@ defmodule MmoContracts.Voxel.Fine do
            y::signed-little-64, z::signed-little-64, o, inst_flags, rest::binary>>,
          rem_count,
          defs,
-         base,
+         base_refined,
+         all_base,
          prev,
          used,
+         used_slots,
          acc
        )
        when rem_count > 0 and b > 0 and {b, i} > prev and index < tuple_size(defs) and o < 24 and
-              inst_flags in 0..1 and not is_map_key(base, {b, i}) do
+              inst_flags in 0..3 and not is_map_key(all_base, {b, i}) do
     {id, fine} = elem(defs, index)
 
-    case inst_flags do
-      0 ->
-        row = %{definition_id: id, anchor: {x, y, z}, orientation: o, parent_id: {0, 0}, component_slot: 0, fine: fine}
-        instances(rest, rem_count - 1, defs, base, {b, i}, MapSet.put(used, index), Map.put(acc, {b, i}, row))
+    dm_res =
+      cond do
+        band(inst_flags, 1) == 0 ->
+          {:ok, nil, rest}
 
-      1 when fine.flags == 0 ->
-        case rest do
-          <<lm::little-512, tail::binary>> ->
-            <<dm_def::little-512>> = fine.mask
+        fine.flags == 0 ->
+          case rest do
+            <<lm::little-512, tail::binary>> ->
+              <<dm_def::little-512>> = fine.mask
 
-            if lm != 0 and lm != dm_def and band(lm, bnot(dm_def)) == 0 do
-              damaged = <<bxor(dm_def, lm)::little-512>>
+              if lm != 0 and lm != dm_def and band(lm, bnot(dm_def)) == 0 do
+                {:ok, <<bxor(dm_def, lm)::little-512>>, tail}
+              else
+                :error
+              end
 
-              row = %{
-                definition_id: id,
-                anchor: {x, y, z},
-                orientation: o,
-                parent_id: {0, 0},
-                component_slot: 0,
-                fine: fine,
-                fine_damaged_mask: damaged
-              }
-
-              instances(tail, rem_count - 1, defs, base, {b, i}, MapSet.put(used, index), Map.put(acc, {b, i}, row))
-            else
+            _ ->
               :error
-            end
+          end
 
-          _ ->
-            :error
-        end
+        true ->
+          :error
+      end
 
-      _ ->
-        :error
+    with {:ok, damaged, rest2} <- dm_res,
+         {:ok, parent_id, slot, used_slots2, tail} <- decode_parent(band(inst_flags, 2) != 0, rest2, {b, i}, base_refined, used_slots) do
+      row = %{
+        definition_id: id,
+        anchor: {x, y, z},
+        orientation: o,
+        parent_id: parent_id,
+        component_slot: slot,
+        fine: fine
+      }
+
+      row = if damaged != nil, do: Map.put(row, :fine_damaged_mask, damaged), else: row
+      instances(tail, rem_count - 1, defs, base_refined, all_base, {b, i}, MapSet.put(used, index), used_slots2, Map.put(acc, {b, i}, row))
+    else
+      _ -> :error
     end
   end
 
-  defp instances(_, _, _, _, _, _, _), do: :error
+  defp instances(_, _, _, _, _, _, _, _, _), do: :error
+
+  defp decode_parent(false, rest, _key, _base, used_slots), do: {:ok, {0, 0}, 0, used_slots, rest}
+
+  defp decode_parent(true, <<pb::64-little, po::32-little, slot::32-little, tail::binary>>, key, base, used_slots) do
+    parent = {pb, po}
+
+    if pb > 0 and parent < key and is_map_key(base, parent) and not MapSet.member?(used_slots, {parent, slot}) do
+      {:ok, parent, slot, MapSet.put(used_slots, {parent, slot}), tail}
+    else
+      :error
+    end
+  end
+
+  defp decode_parent(true, _, _, _, _), do: :error
 
   @doc "核对 L0 区域内 Fine 实例：每件按存活 `live_mask` 须与本区 core 相交、累计覆盖不超区域与单 chunk 预算、同类不冲突。"
   def valid?(instances, %{level: 0, region: region, seq: seq}) do
     Enum.reduce_while(instances, {0, MapSet.new(), MapSet.new(), %{}}, fn
-      {{birth, _}, %{fine: _} = r}, {total, decor_seen, solid_macros, chunk_usage} ->
+      {{birth, _}, %{fine: _} = r}, {total, decor_seen, solid_seen, chunk_usage} ->
         points = Enum.map(cells(r), &elem(&1, 0))
         in_region = Enum.filter(points, &(bucket(&1, 512) == region))
         next_total = total + length(in_region)
@@ -267,16 +299,14 @@ defmodule MmoContracts.Voxel.Fine do
             {:halt, false}
 
           solid?(r) ->
-            macros = in_region |> Enum.map(&bucket(&1, 8)) |> Enum.uniq()
-
-            if Enum.any?(macros, &MapSet.member?(solid_macros, &1)),
+            if Enum.any?(in_region, &MapSet.member?(solid_seen, &1)),
               do: {:halt, false},
-              else: {:cont, {next_total, decor_seen, Enum.into(macros, solid_macros), next_usage}}
+              else: {:cont, {next_total, decor_seen, Enum.into(in_region, solid_seen), next_usage}}
 
           true ->
             if Enum.any?(in_region, &MapSet.member?(decor_seen, &1)),
               do: {:halt, false},
-              else: {:cont, {next_total, Enum.into(in_region, decor_seen), solid_macros, next_usage}}
+              else: {:cont, {next_total, Enum.into(in_region, decor_seen), solid_seen, next_usage}}
         end
 
       _, acc ->

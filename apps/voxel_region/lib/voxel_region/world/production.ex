@@ -628,6 +628,7 @@ defmodule VoxelRegion.World.Production do
 
       if VoxelRegion.Access.writable?({:character, cid}, s.protection, [c]) and
            not Map.has_key?(s.refined, c) and
+           not VoxelRegion.World.Fine.solid_reserved?(s, c) and
            (form == :place or Liquids.liquid_inside?(c, s.liquid_bounds)) do
         case cell_value(s, 0, c) do
           {:ok, {0, _}, s} ->

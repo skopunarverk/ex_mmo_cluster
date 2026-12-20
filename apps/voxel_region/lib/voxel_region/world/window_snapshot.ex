@@ -89,10 +89,8 @@ defmodule VoxelRegion.World.WindowSnapshot do
     ids =
       MmoContracts.Voxel.Refined.ancestors(
         state.instances,
-        Enum.uniq(MapSet.to_list(owners) ++ Map.values(macros))
+        Enum.uniq(VoxelRegion.World.Fine.ids(state, coords) ++ MapSet.to_list(owners) ++ Map.values(macros))
       )
-
-    ids = VoxelRegion.World.Fine.ids(state, coords) ++ ids
     slots = Canonical.attachments_in_regions(state, if(include_properties, do: near, else: payload_near))
     aids = MapSet.new(slots, fn slot -> elem(Map.fetch!(state.attachments, slot), 0) end)
 

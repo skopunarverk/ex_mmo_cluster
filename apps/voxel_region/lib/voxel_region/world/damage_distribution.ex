@@ -94,16 +94,25 @@ defmodule VoxelRegion.World.DamageDistribution do
   defp eval_blast_macro(acc, {x, y, z} = cell, {cx, cy, cz} = center_m, radius_m, energy_j, action) do
     s = acc.state
 
-    cond do
-      Map.has_key?(s.refined, cell) ->
-        slots = Map.fetch!(s.refined, cell) |> VoxelRegion.RefinedSlots.to_map()
-        eval_blast_refined_slots(acc, cell, slots, center_m, radius_m, energy_j, action, false)
+    has_refined? = Map.has_key?(s.refined, cell)
+    has_fine_solid? = Fine.solid_reserved?(s, cell)
 
-      Fine.solid_reserved?(s, cell) ->
+    if has_refined? or has_fine_solid? do
+      acc =
+        if has_refined? do
+          slots = Map.fetch!(s.refined, cell) |> VoxelRegion.RefinedSlots.to_map()
+          eval_blast_refined_slots(acc, cell, slots, center_m, radius_m, energy_j, action, false)
+        else
+          acc
+        end
+
+      if has_fine_solid? do
         slots = Fine.solid_slots_at(s, cell)
         eval_blast_refined_slots(acc, cell, slots, center_m, radius_m, energy_j, action, true)
-
-      true ->
+      else
+        acc
+      end
+    else
         d_center = dist3({x + 0.5, y + 0.5, z + 0.5}, {cx, cy, cz})
 
         if d_center >= radius_m do
@@ -299,20 +308,22 @@ defmodule VoxelRegion.World.DamageDistribution do
     {cell, slot} = Prefab.macro_slot(micro)
 
     if Edits.valid_edit_coord?(cell) and cell_writable?(state, principal, cell) do
-      case Map.fetch(state.refined, cell) do
-        {:ok, slots} ->
-          case VoxelRegion.RefinedSlots.fetch(slots, slot) do
-            {:ok, {mat_id, owner}} ->
-              if Canonical.local_damage_owner?(state, owner) do
-                {target, _} = micro_target_for_slot(state, micro, mat_id, owner, false)
-                %{target: target, fine?: false}
-              end
+      ref_hit =
+        with {:ok, slots} <- Map.fetch(state.refined, cell),
+             {:ok, {mat_id, owner}} <- VoxelRegion.RefinedSlots.fetch(slots, slot) do
+          {:refined, mat_id, owner}
+        else
+          _ -> :none
+        end
 
-            :error ->
-              nil
+      case ref_hit do
+        {:refined, mat_id, owner} ->
+          if Canonical.local_damage_owner?(state, owner) do
+            {target, _} = micro_target_for_slot(state, micro, mat_id, owner, false)
+            %{target: target, fine?: false}
           end
 
-        :error ->
+        :none ->
           case Fine.solid_at(state, micro) do
             {:ok, mat_id, owner, brick_idx, mass_frac} ->
               {birth, _} = owner

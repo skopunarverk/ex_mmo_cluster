@@ -211,10 +211,61 @@ defmodule MmoContracts.FineWireTest do
     bad_region = %{base() | region: {1, 0, 0}, instances: %{{1, 0} => solid}}
     assert {:error, :invalid_payload} = Payload.decode(Payload.encode(bad_region, %{}, 1, 2))
 
-    solid2 = %{solid | anchor: {2, 0, 0}}
+    # 同 1 m 宏格内不重叠 1/8 m 活砖合法共处；1/8 m 活砖重叠（如 {0, 0, 0}）显式拒收
+    solid_disjoint = %{solid | anchor: {2, 0, 0}}
+
+    assert {:ok, dec_coexist} =
+             Payload.decode(
+               Payload.encode(%{base() | instances: %{{1, 0} => solid, {2, 0} => solid_disjoint}}, %{}, 2, 2)
+             )
+
+    assert map_size(dec_coexist.instances) == 2
+
+    solid_overlap = %{solid | anchor: {0, 0, 0}}
 
     assert {:error, :invalid_payload} =
-             Payload.decode(Payload.encode(%{base() | instances: %{{1, 0} => solid, {2, 0} => solid2}}, %{}, 2, 2))
+             Payload.decode(
+               Payload.encode(%{base() | instances: %{{1, 0} => solid, {2, 0} => solid_overlap}}, %{}, 2, 2)
+             )
+
+    # 复合树父祖先关联（inst_flags bit 1）往返一致
+    parent_row = %{
+      definition_id: :crypto.hash(:sha256, "composite-parent"),
+      anchor: {0, 0, 0},
+      orientation: 0,
+      parent_id: {0, 0},
+      component_slot: 0
+    }
+
+    child_fine = %{solid_disjoint | parent_id: {1, 0}, component_slot: 3}
+
+    assert {:ok, dec_tree} =
+             Payload.decode(
+               Payload.encode(%{base() | instances: %{{1, 0} => parent_row, {1, 1} => child_fine}}, %{}, 2, 2)
+             )
+
+    assert dec_tree.instances[{1, 1}].parent_id == {1, 0}
+    assert dec_tree.instances[{1, 1}].component_slot == 3
+
+    # VXR13 canopy_instances 不得冒充 Fine 子叶的 VXR7 父节点
+    canopy_parent = %{
+      definition_id: :crypto.hash(:sha256, "canopy-parent"),
+      anchor: {0, 0, 0},
+      orientation: 0,
+      parent_id: {0, 0},
+      component_slot: 0
+    }
+
+    bad_canopy_bytes =
+      MmoContracts.Voxel.Fine.encode(%{{1, 1} => child_fine}, %{})
+      |> IO.iodata_to_binary()
+
+    assert :error =
+             MmoContracts.Voxel.Fine.decode(
+               bad_canopy_bytes,
+               %{},
+               %{{1, 0} => canopy_parent}
+             )
 
     decor_id = :crypto.hash(:sha256, "decor-coexist-same-macro")
 

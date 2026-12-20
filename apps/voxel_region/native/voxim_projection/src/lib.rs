@@ -295,10 +295,10 @@ fn overlay_fine_solid(
         let inst_flags = fine_tail[off + 1];
         off += 2;
         let def = defs.get(def_idx).ok_or(Error::BadArg)?;
-        if orient >= 24 || inst_flags > 1 || (inst_flags == 1 && !def.solid) {
+        if orient >= 24 || inst_flags > 3 || ((inst_flags & 1) != 0 && !def.solid) {
             return Err(Error::BadArg);
         }
-        let live_mask: &[u8] = if inst_flags == 1 {
+        let live_mask: &[u8] = if (inst_flags & 1) != 0 {
             if off + 64 > fine_tail.len() {
                 return Err(Error::BadArg);
             }
@@ -324,6 +324,9 @@ fn overlay_fine_solid(
         } else {
             &def.def_mask
         };
+        if (inst_flags & 2) != 0 {
+            skip(fine_tail, &mut off, 16)?;
+        }
         if !def.solid {
             continue;
         }
