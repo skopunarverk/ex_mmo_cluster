@@ -356,8 +356,14 @@ defmodule VoxelRegion.World.PageCut do
         "elapsed_us=#{System.monotonic_time(:microsecond) - cut.started}"
     )
 
+    persisted_pages =
+      if state.persisted_pages != nil,
+        do: Enum.into(Pages.units_pages(cut.frozen, cut.units), state.persisted_pages),
+        else: nil
+
     state = %{state | entries: entries, entry_regions: Enum.reduce(entries, %{}, fn {_, txn}, acc -> LogProjection.index(acc, txn) end),
       checkpoints: state.checkpoints + 1,
+      persisted_pages: persisted_pages,
       page_store: %{store | published: seq, cut: nil, waiters: waiting, wanted: waiting != [],
         replica_pending: store.replica_pending ++ [{seq, System.monotonic_time(:millisecond)}]}}
 

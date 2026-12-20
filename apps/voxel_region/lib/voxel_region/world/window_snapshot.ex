@@ -2,8 +2,8 @@ defmodule VoxelRegion.World.WindowSnapshot do
   alias VoxelRegion.RefinedSlots
 
   @moduledoc """
-  全局系统功能：窗口观察切点的只读输入。World 冻结引用，发送进程按信用 1 拉取条目，
-  在自己的堆里重建派生索引并调用既有观察算法。运输批次不改变输入或快照语义。
+  全局系统功能：窗口观察切点的只读输入。World 冻结引用后经受保护 ETS 表一次性交接给发送进程，
+  发送进程在自己的堆里重建派生索引并调用既有观察算法。不改变输入或快照语义，
   不捕获日志、模拟工作态或其他窗口的几何；跨窗整件保留完整微格／附件槽。
   """
   alias MmoContracts.Voxel.Payload
@@ -29,21 +29,26 @@ defmodule VoxelRegion.World.WindowSnapshot do
     Observation.remember_component_geometry(state, current)
   end
 
-  @doc "在 World 堆上冻结窗口输入引用；不编码，不跨进程复制。`include_properties: false` 仅冻结未缓存区 core 与 1 格 ring 所需的最小碰撞输入。"
-  def freeze(state, box, opts \\ []) do
+  @doc "在 World 堆上冻结窗口只读输入视图；不编码，供 ETS 一次性交接或游标运输。"
+  def freeze_view(state, box, opts \\ []) do
     if Keyword.get(opts, :include_properties, true) do
-      freeze_combined(state, box)
+      freeze_combined_view(state, box)
     else
-      freeze_collision(state, box)
+      freeze_collision_view(state, box)
     end
   end
 
+  @doc "在 World 堆上冻结窗口输入引用并包装成批量拉取游标；`include_properties: false` 仅冻结未缓存区 core 与 1 格 ring 所需的最小碰撞输入。"
+  def freeze(state, box, opts \\ []) do
+    %{fields: transport_fields(freeze_view(state, box, opts)), entries: nil}
+  end
+
   @doc """
-  延迟属性路径专用冻结（`defer_properties: true`）：单遍扫描 `coords` 整件几何缓存，返回 `{cursor, missing_inputs}`。
+  延迟属性路径专用冻结（`defer_properties: true`）：单遍扫描 `coords` 整件几何缓存，返回 `{view, missing_inputs}`。
   只携带 `build_properties/3` 实际消费的 27 区属性与整件输入，跳过 `payloads`、`liquid_units` 与外圈 98 个邻区，
   并仅对未命中缓存的 `missing` 整件保存回填依赖，消除 `World` 回合内的双倍 `component_tag` 排序。
   """
-  def freeze_properties(state, box, _opts \\ []) do
+  def freeze_properties_view(state, box, _opts \\ []) do
     coords = CollisionSource.regions(box)
     keys = Enum.map(coords, &{0, &1})
     whole = Canonical.refined_owners_in_regions(state, coords)
@@ -199,10 +204,16 @@ defmodule VoxelRegion.World.WindowSnapshot do
         pending_casts: pending_casts
       })
 
+    {view, missing_inputs}
+  end
+
+  @doc "同 `freeze_properties_view/3`，将冻结视图包装为分批拉取游标。"
+  def freeze_properties(state, box, opts \\ []) do
+    {view, missing_inputs} = freeze_properties_view(state, box, opts)
     {%{fields: transport_fields(view), entries: nil}, missing_inputs}
   end
 
-  defp freeze_collision(state, box) do
+  defp freeze_collision_view(state, box) do
     coords = CollisionSource.regions(box)
     missing_coords = Enum.reject(coords, &Payloads.cached?(state, {0, &1}))
     missing_set = MapSet.new(missing_coords)
@@ -342,10 +353,10 @@ defmodule VoxelRegion.World.WindowSnapshot do
         pending_casts: %{}
       })
 
-    %{fields: transport_fields(view), entries: nil}
+    view
   end
 
-  defp freeze_combined(state, box) do
+  defp freeze_combined_view(state, box) do
     coords = CollisionSource.regions(box)
 
     near =
@@ -449,10 +460,7 @@ defmodule VoxelRegion.World.WindowSnapshot do
         pending_casts: pending_casts
       })
 
-    %{
-      fields: transport_fields(view),
-      entries: nil
-    }
+    view
   end
 
   defp adjacent_missing({nx, ny, nz}, missing_coords) do

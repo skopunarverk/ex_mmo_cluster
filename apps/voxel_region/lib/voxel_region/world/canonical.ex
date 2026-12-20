@@ -474,7 +474,7 @@ defmodule VoxelRegion.World.Canonical do
 
   # ---- structure 的片段索引（M2b，可由 structure 重建，不持久化）
   #
-  # structure_pages：`{level, L0 页}` => 该片段里的格（level 坐标）。只由 put_structure/3 写；页按片段写回与抽取。
+  # structure_pages：`{level, L0 页}` => 该片段里的格（level 坐标）。只由 put_structure/3 与 put_structure_loaded/3 写；页按片段写回与抽取。
 
   @doc "写一项 L1–L5 structure（nil 即删除），同步维护片段索引并判脏。缺字段的局部 state（单测夹具）也可用。"
   def put_structure(state, {level, cell} = key, grid) do
@@ -487,6 +487,32 @@ defmodule VoxelRegion.World.Canonical do
     else
       Map.merge(state, %{structure: Map.put(state.structure, key, grid),
         structure_pages: Map.update(index, page, MapSet.new([cell]), &MapSet.put(&1, cell))})
+    end
+  end
+
+  @doc "装页批量写入单个粗层片段的 L1–L5 structure 与片段索引：不判脏，语义与逐项 `put_structure/3` 严格等价。"
+  def put_structure_loaded(state, _frag_key, entries) when map_size(entries) == 0, do: state
+
+  def put_structure_loaded(state, frag_key, entries) do
+    index = Map.get(state, :structure_pages, %{})
+
+    if Enum.any?(entries, fn {_, grid} -> grid == nil end) do
+      {structure, pages} =
+        Enum.reduce(entries, {state.structure, index}, fn
+          {{level, cell} = key, nil}, {st, sp} ->
+            {Map.delete(st, key), unset(sp, {level, Pages.fragment_page(level, cell)}, cell)}
+
+          {{level, cell} = key, grid}, {st, sp} ->
+            page = {level, Pages.fragment_page(level, cell)}
+            {Map.put(st, key, grid), Map.update(sp, page, MapSet.new([cell]), &MapSet.put(&1, cell))}
+        end)
+
+      Map.merge(state, %{structure: structure, structure_pages: pages})
+    else
+      structure = if map_size(state.structure) == 0, do: entries, else: Map.merge(state.structure, entries)
+      cells = MapSet.new(entries, fn {{_level, cell}, _grid} -> cell end)
+      pages = Map.update(index, frag_key, cells, &MapSet.union(&1, cells))
+      Map.merge(state, %{structure: structure, structure_pages: pages})
     end
   end
 

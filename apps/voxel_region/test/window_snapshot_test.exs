@@ -861,6 +861,119 @@ defmodule VoxelRegion.WindowSnapshotTest do
     assert large < small * 3 + 15_000, "with_refined 随无绑定城建宏格数线性暴涨: small=#{small} large=#{large}"
   end
 
+  test "with_refined 空中心邻接正负坐标高密度邻区时输出严格等价且不随邻区内部格数线性暴涨" do
+    # 回归（2026-12-20 线上奥尔图托尔空中心 {22,4,-19} 邻接高密度邻区耗时 312 ms）：
+    # 仅探查 26 邻区与本区 66³ 跨度相交的 1 格边界（面/棱/角），不整表扫描邻区内部液体、宏格、细化格与附件。
+    region = {22, 4, -19}
+    {cx0, cy0, cz0} = {22 * 64, 4 * 64, -19 * 64}
+    ring_macro = {10, 1}
+    far_macro = {11, 1}
+    ring_ref = {12, 1}
+    far_ref = {13, 1}
+
+    make_state = fn n ->
+      # 4 类邻区内部填充（全在 {22,4,-19} 的 66³ 跨度外）
+      nb_liq_interior =
+        for i <- 0..(n - 1), into: %{} do
+          # 分布在 -X 面邻区 {21,4,-19}、-X-Z 棱邻区 {21,4,-20}、角邻区 {21,3,-20} 与 +X 面邻区 {23,4,-19} 的内部
+          {bx, by, bz} =
+            case rem(i, 4) do
+              0 -> {cx0 - 60, cy0 + 2, cz0 + 2}
+              1 -> {cx0 - 60, cy0 + 2, cz0 - 60}
+              2 -> {cx0 - 60, cy0 - 60, cz0 - 60}
+              3 -> {cx0 + 68, cy0 + 2, cz0 + 2}
+            end
+
+          {{bx + rem(i, 50), by + rem(div(i, 50), 50), bz + div(i, 2500)}, 1_000}
+        end
+
+      # 精确 1 格边界液体（面、棱、角与正负边界）
+      border_liq = %{
+        {cx0 - 1, cy0 + 3, cz0 + 4} => 2_000,
+        {cx0 - 1, cy0 + 5, cz0 - 1} => 3_000,
+        {cx0 - 1, cy0 - 1, cz0 - 1} => 4_000,
+        {cx0 + 64, cy0 + 63, cz0 + 64} => 5_000
+      }
+
+      nb_macro_interior =
+        for i <- 0..(n - 1), into: %{} do
+          # far_macro 跨多个邻区但不触及 {22,4,-19} 的 1 格边界
+          {{cx0 - 60 + rem(i, 50), cy0 + 2 + rem(div(i, 50), 50), cz0 - 60 + div(i, 2500)}, far_macro}
+        end
+
+      border_macro = %{
+        {cx0 - 1, cy0 + 10, cz0 - 1} => ring_macro
+      }
+
+      slot_ring = VoxelRegion.RefinedSlots.new(%{0 => {11, ring_ref}})
+      slot_far = VoxelRegion.RefinedSlots.new(%{0 => {11, far_ref}})
+
+      nb_ref_interior =
+        for i <- 0..(div(n, 4)), into: %{} do
+          {{cx0 - 50 + rem(i, 40), cy0 + 10 + rem(div(i, 40), 40), cz0 + 10 + div(i, 1600)}, slot_far}
+        end
+
+      border_ref = %{
+        {cx0 - 1, cy0 + 12, cz0 + 12} => slot_ring,
+        {cx0 + 64, cy0 - 1, cz0 + 64} => slot_ring
+      }
+
+      # 附件锚点微格：边界 [-8..519] 相对 {cx0*8, cy0*8, cz0*8}
+      {ax0, ay0, az0} = {cx0 * 8, cy0 * 8, cz0 * 8}
+
+      nb_att_interior =
+        for i <- 0..199, into: %{} do
+          {{0, 0, {ax0 - 400 + rem(i, 200), ay0 + 32, az0 + 32}}, {100 + i, 11}}
+        end
+
+      border_att = %{
+        {0, 0, {ax0 - 8, ay0 + 16, az0 - 1}} => {1, 11},
+        {0, 0, {ax0 + 519, ay0 + 519, az0 + 519}} => {2, 12}
+      }
+
+      empty()
+      |> Map.merge(%{
+        instances: %{
+          ring_macro => %{definition_id: 1, parent_id: {0, 0}},
+          far_macro => %{definition_id: 1, parent_id: {0, 0}},
+          ring_ref => %{definition_id: 1, parent_id: {0, 0}},
+          far_ref => %{definition_id: 1, parent_id: {0, 0}}
+        },
+        prefabs: %{1 => %{presentation_bindings: %{}}},
+        liquid_units: Map.merge(nb_liq_interior, border_liq),
+        macro_owners: Map.merge(nb_macro_interior, border_macro),
+        refined: Map.merge(nb_ref_interior, border_ref),
+        attachments: Map.merge(nb_att_interior, border_att)
+      })
+      |> VoxelRegion.World.Canonical.index_liquid()
+      |> VoxelRegion.World.Canonical.index_macro_owners()
+      |> VoxelRegion.World.Canonical.index_refined()
+      |> VoxelRegion.World.Canonical.index_attachments()
+    end
+
+    sparse = make_state.(40)
+    medium = make_state.(20_000)
+    dense = make_state.(60_000)
+    base_payload = %MmoContracts.Voxel.Payload{level: 0, region: region, cells: :binary.copy(<<0, 0>>, 66 * 66 * 66), format_version: 4}
+
+    {res_sparse, _} = Payloads.with_refined(sparse, base_payload)
+    {res_dense, _} = Payloads.with_refined(dense, base_payload)
+
+    assert res_dense.liquid_units == res_sparse.liquid_units
+    assert map_size(res_dense.liquid_units) == 4
+    assert res_dense.attachments == res_sparse.attachments
+    assert map_size(res_dense.attachments) == 2
+    assert res_dense.refined_encoding == res_sparse.refined_encoding
+    assert MmoContracts.Voxel.Refined.Encoding.size(res_dense.refined_encoding) == 2
+    assert Map.keys(res_dense.instances) |> Enum.sort() == [ring_macro, ring_ref]
+    assert res_dense.instances == res_sparse.instances
+
+    # 超过 1 格边界阈值（面 4096 / 棱 64 / 角 1）后，邻区内部格数扩大 3 倍时归约步数保持 O(border) 常数上界
+    med_reds = reductions(fn -> Payloads.with_refined(medium, base_payload) end)
+    large_reds = reductions(fn -> Payloads.with_refined(dense, base_payload) end)
+    assert large_reds < div(med_reds * 3, 2) + 5_000, "with_refined 随邻区内部格数线性暴涨: medium=#{med_reds} dense=#{large_reds}"
+  end
+
   defp transfer(cursor, view \\ %{}, max_words \\ 0) do
     case WindowSnapshot.next(cursor) do
       :done ->

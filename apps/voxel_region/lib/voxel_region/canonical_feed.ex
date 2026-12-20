@@ -1,7 +1,8 @@
 defmodule VoxelRegion.CanonicalFeed do
   @moduledoc """
-  全局系统功能：一个 canonical 订阅者的发送进程。World 同回合冻结输入与登记订阅；本进程按信用 1 拉取冻结条目，
-  沿既有算法编码区域、汇总属性并投影碰撞。发出完整快照后再转发排队的增量，所有输出来自同一个进程。
+  全局系统功能：一个 canonical 订阅者的发送进程。World 同回合冻结输入并登记到自有只读 ETS 表与订阅表；
+  本进程与延迟属性工作进程直接按 token 读取不可变冻结视图，沿既有算法编码区域、汇总属性并投影碰撞，
+  避免经 World 邮箱多轮同步拉取导致滑窗排队。发出完整快照后再转发排队的增量，所有输出来自同一个进程。
   World 与本进程互相监视；订阅者退出时释放冻结输入与本进程，失败不拖垮权威进程、不发送部分快照。
   """
   require Logger
@@ -33,7 +34,7 @@ defmodule VoxelRegion.CanonicalFeed do
 
   defp loop(subscriber, world, chunk_cache) do
     receive do
-      {:snapshot, _, _, _, _, _, _} = snap ->
+      {:snapshot, _, _, _, _, _, _, _} = snap ->
         handle_snapshot(snap, subscriber, world, chunk_cache)
 
       {:canonical_delta, _} = delta ->
@@ -47,7 +48,7 @@ defmodule VoxelRegion.CanonicalFeed do
   end
 
   defp handle_snapshot(
-         {:snapshot, token, request, box, include_chunks, capacity, opts},
+         {:snapshot, token, snapshot_ets, request, box, include_chunks, capacity, opts},
          subscriber,
          world,
          chunk_cache
@@ -56,13 +57,13 @@ defmodule VoxelRegion.CanonicalFeed do
     deferred = Keyword.get(opts, :defer_properties, false)
     collision_opts = if deferred, do: Keyword.put(opts, :include_properties, false), else: opts
 
-    case snapshot(world, token, box, include_chunks, capacity, chunk_cache, collision_opts) do
+    case snapshot(world, token, snapshot_ets, box, include_chunks, capacity, chunk_cache, collision_opts) do
       {:ok, snapshot, payloads, next_cache} ->
         snapshot = if deferred, do: Map.delete(snapshot, :property_context), else: snapshot
         send(subscriber, {:canonical_snapshot, request, snapshot})
 
         if deferred do
-          {prop_pid, prop_tag, prop_mon} = spawn_property_worker(world, token, box, opts)
+          {prop_pid, prop_tag, prop_mon} = spawn_property_worker(token, snapshot_ets, box, opts)
 
           await_deferred_properties(
             subscriber,
@@ -149,7 +150,7 @@ defmodule VoxelRegion.CanonicalFeed do
         err = {:canonical_assembly, inspect(reason)}
         finish_error(world, token, request, err, {:error, err})
 
-      {:snapshot, _, _, _, _, _, _} = next_snapshot ->
+      {:snapshot, _, _, _, _, _, _, _} = next_snapshot ->
         Process.exit(prop_pid, :kill)
         Process.demonitor(prop_mon, [:flush])
 
@@ -165,7 +166,7 @@ defmodule VoxelRegion.CanonicalFeed do
     end
   end
 
-  defp spawn_property_worker(world, token, box, opts) do
+  defp spawn_property_worker(token, snapshot_ets, box, opts) do
     feed = self()
     tag = make_ref()
 
@@ -173,7 +174,7 @@ defmodule VoxelRegion.CanonicalFeed do
       spawn_monitor(fn ->
         worker = self()
 
-        # 发送进程退出时立即中断属性工作进程，不留孤儿进程继续占用 CPU 或拉取游标。
+        # 发送进程退出时立即中断属性工作进程，不留孤儿进程继续占用 CPU。
         spawn_link(fn ->
           Process.monitor(feed)
           Process.monitor(worker)
@@ -186,7 +187,7 @@ defmodule VoxelRegion.CanonicalFeed do
 
         result =
           try do
-            with {:ok, view, _pulls} <- input(world, token, %{}, 0, :property_cursor) do
+            with {:ok, view} <- fetch_view(snapshot_ets, token, :properties) do
               {properties, geometry} = WindowSnapshot.build_properties(view, box, opts)
               {:ok, properties, geometry}
             end
@@ -225,8 +226,8 @@ defmodule VoxelRegion.CanonicalFeed do
     GenServer.call(world, {:window_finished, token, error, %{}}, 300_000)
   end
 
-  defp snapshot(world, token, box, include_chunks, capacity, chunk_cache, opts) do
-    with {:ok, snapshot, payloads} <- assemble(world, token, box, opts) do
+  defp snapshot(world, token, snapshot_ets, box, include_chunks, capacity, chunk_cache, opts) do
+    with {:ok, snapshot, payloads} <- assemble(world, token, snapshot_ets, box, opts) do
       # 组装输入（微格、epochs、目录等）不再被调用帧引用。先在发送进程释放它们，避免碰撞投影反复回收整份旧输入。
       # World 不执行这次回收；快照与已排队的增量仍由同一发送进程持有。
       started = System.monotonic_time(:microsecond)
@@ -249,10 +250,10 @@ defmodule VoxelRegion.CanonicalFeed do
     error -> {:error, {:canonical_assembly, Exception.message(error)}}
   end
 
-  defp assemble(world, token, box, opts) do
+  defp assemble(world, token, snapshot_ets, box, opts) do
     started = System.monotonic_time(:microsecond)
-    with {:ok, view, pulls} <- input(world, token, %{}, 0),
-         :ok <- log_input(started, pulls, view.seq),
+    with {:ok, view} <- fetch_view(snapshot_ets, token, :collision),
+         :ok <- log_input(started, 1, view.seq),
          {:ok, snapshot, %{cache: _cache, snapshot_geometry: geometry} = prepared} <-
            WindowSnapshot.build(view, box, opts) do
       remember_geometry(world, token, geometry)
@@ -271,11 +272,14 @@ defmodule VoxelRegion.CanonicalFeed do
         do: :ok = GenServer.call(world, {:window_geometry, token, rows}, 300_000)
   end
 
-  defp input(world, token, view, pulls, field \\ :cursor) do
-    case GenServer.call(world, {:window_input, token, field}, 300_000) do
-      :done -> {:ok, view, pulls}
-      {:error, _} = error -> error
-      items -> input(world, token, WindowSnapshot.accept(view, items), pulls + 1, field)
+  defp fetch_view(snapshot_ets, token, field) do
+    try do
+      case :ets.lookup(snapshot_ets, {token, field}) do
+        [{{^token, ^field}, view}] -> {:ok, view}
+        [] -> {:error, :canonical_cancelled}
+      end
+    rescue
+      ArgumentError -> {:error, :canonical_cancelled}
     end
   end
 end

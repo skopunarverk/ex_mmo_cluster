@@ -35,11 +35,15 @@ defmodule VoxelRegion.PageOnDemandTest do
 
     def hold(owner, key), do: :persistent_term.put(__MODULE__, {:hold, owner, key})
     def shared(owner, key), do: :persistent_term.put(__MODULE__, {:shared, owner, key})
+    def watch(owner), do: :persistent_term.put(__MODULE__, {:watch, owner})
     def fail(owner, times \\ :infinity), do: :persistent_term.put(__MODULE__, {:fail, owner, times})
     def clear, do: :persistent_term.erase(__MODULE__)
 
     def read_pages(path, keys, fragments) do
       case :persistent_term.get(__MODULE__, nil) do
+        {:watch, owner} ->
+          send(owner, {:read_pages, keys})
+
         {:shared, owner, key} ->
           if key in keys do
             send(owner, {:shared_read, self(), key})
@@ -383,6 +387,8 @@ defmodule VoxelRegion.PageOnDemandTest do
     supply = Path.join(c.root, "high-water.json")
     File.write!(supply, Jason.encode!(%{classification: "Test-only", deposits: [%{macro: [64, 193, 2], material: 21}]}))
     assert {:ok, _} = World.liquid_experiment(w, supply)
+    # 持久化目标冷邻页 {0,{1,1,0}} 的一颗界外惰性石格，使该冷页真实触发共享磁盘读页。
+    assert {:ok, _} = World.apply_edits(w, [{{120, 65, 60}, 19}])
     assert :ok = World.compact(w)
     w = restart(c)
     key = {0, {1, 1, 0}}
@@ -1090,5 +1096,50 @@ defmodule VoxelRegion.PageOnDemandTest do
     assert resident?(w, {0, {0, 0, 0}})
     assert resident?(w, {0, {-1, 0, 0}})
     assert look.(w) == {n, 0}
+  end
+
+  @tag log: GateRead
+  test "persisted_pages 跳过已知空页不触发磁盘 read_pages，已持久页与新提交退休页正常回读", c do
+    # 持久化 L0 {0,0,0} 与带 L1 structure 片段的 prefab（对应 {1,{0,0,0}}）
+    id = define(c, %{cells: [{{0, 0, 0}, 11}], macro_cells: [{{1, 0, 0}, 19}]})
+    assert {:ok, _} = World.place_prefab(c.world, id, {16, 8, 16}, 0)
+    assert :ok = World.compact(c.world)
+
+    w = restart(c)
+    GateRead.watch(self())
+
+    # 1. 未持久化的冷空 L0 与粗层页：直接标驻留，0 次 read_pages
+    empty_cell = {10 * 64 + 2, 2, -5 * 64 + 2}
+    assert [%{material: 0}] = World.material_snapshot(w, [], [empty_cell]).probe_occupancy
+    assert %Payload{level: 2, region: {5, 0, -5}} = fetch(w, 2, {5, 0, -5})
+    refute_received {:read_pages, _}
+
+    # 2. 已持久化的 L0 与 L1（因 structure 片段）页：正常走 read_pages 恢复完整内容
+    assert [%{material: 19}] = World.material_snapshot(w, [], [{3, 1, 2}]).probe_occupancy
+    assert_received {:read_pages, _}
+    l1 = fetch(w, 1, {0, 0, 0})
+    assert map_size(l1.structure) > 0
+
+    # 清空之前收到的观测消息
+    flush_reads = fn f ->
+      receive do
+        {:read_pages, _} -> f.(f)
+      after
+        0 -> :ok
+      end
+    end
+
+    flush_reads.(flush_reads)
+
+    # 3. 对此前为空的页 {0,{10,0,-5}} 写入新编辑、压实发布、退休后重读：必须更新 persisted_pages 并从磁盘回读新值
+    assert {:ok, _} = World.apply_edits(w, [{empty_cell, 19}])
+    assert :ok = World.compact(w)
+    assert World.maintain_residency(w).status == :ready
+    refute resident?(w, {0, {10, 0, -5}})
+
+    flush_reads.(flush_reads)
+    assert [%{material: 19}] = World.material_snapshot(w, [], [empty_cell]).probe_occupancy
+    assert_received {:read_pages, keys}
+    assert {0, {10, 0, -5}} in keys
   end
 end

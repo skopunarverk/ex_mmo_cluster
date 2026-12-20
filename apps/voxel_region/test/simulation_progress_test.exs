@@ -166,6 +166,8 @@ defmodule VoxelRegion.SimulationProgressTest do
   test "装页等待保留同一due，IO放行后完成全部已到期热步且账不重放", c do
     c = %{c | opts: Keyword.put(c.opts, :log, HeldRead)}
     world = start_heat(c)
+    # 持久化冷邻页 {0,{2,0,0}} 一颗 60 m 外惰性石格，确保撤销驻留后真实触发磁盘读页。
+    assert {:ok, _} = World.apply_edits(world, [{{128, 60, 60}, 19}])
     assert :ok = World.compact(world)
     stop_supervised!(World)
     world = start_supervised!({World, c.opts})
@@ -231,6 +233,8 @@ defmodule VoxelRegion.SimulationProgressTest do
     clock = start_supervised!({WorldClock, 0})
     c = %{c | opts: c.opts |> Keyword.put(:log, HeldRead) |> Keyword.put(:clock, {WorldClock, clock})}
     world = start_heat(c)
+    # 持久化冷邻页 {0,{2,0,0}} 一颗 60 m 外惰性石格，确保撤销驻留后真实触发磁盘读页。
+    assert {:ok, _} = World.apply_edits(world, [{{128, 60, 60}, 19}])
     assert :ok = World.compact(world)
     stop_supervised!(World)
     world = start_supervised!({World, c.opts})

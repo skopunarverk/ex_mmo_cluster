@@ -282,6 +282,23 @@ defmodule VoxelRegion.World.Pages do
     |> MapSet.new()
   end
 
+  @doc "持久存储全部可见行键（`backend.page_keys/1`）映射到可读页键集合，与 `PageStore.read_pages/4` 选行规则一一对应。"
+  def persisted_keys(raw_keys) do
+    fragments = MapSet.new(fragment_codes())
+
+    Enum.reduce(raw_keys, MapSet.new(), fn
+      {0, region, _segment}, acc ->
+        MapSet.put(acc, {0, region})
+
+      {level, region, segment}, acc ->
+        if MapSet.member?(fragments, segment) do
+          acc |> MapSet.put({0, region}) |> MapSet.put({level, coarse_region(level, region)})
+        else
+          MapSet.put(acc, {level, region})
+        end
+    end)
+  end
+
   @doc "批量退休已证明可退的内存表示；不走业务删除、不判脏、不删除持久页或定位行。"
   def retire(state, keys) do
     resident = MapSet.difference(state.resident, keys)
@@ -1189,32 +1206,61 @@ defmodule VoxelRegion.World.Pages do
       sources: Map.merge(r.sources || %{}, loaded.sources)}}
   end
 
-  # 新驻留页及其邻页的载荷缓存可能是装页前按缺页物化的：批量展开去重后再清缓存，避免同批重叠邻页重复失效。
+  # 新驻留页及其邻页的载荷缓存可能是装页前按缺页物化的：批量展开去重后再清缓存，空缓存且无在途任务时跳过粗层展开。
   defp invalidate_keys(state, []), do: state
 
   defp invalidate_keys(state, keys) do
-    {cache_keys, liquid_regions} =
-      Enum.reduce(keys, {MapSet.new(), MapSet.new()}, fn
-        {0, page} = key, {ck, lr} ->
-          coarse = for level <- 1..@max_level, do: {level, coarse_region(level, page)}
-          expanded = expand([key | coarse])
-          ck = Enum.into(expanded, ck)
-          lr = Enum.reduce(expanded, lr, fn
-            {0, coord}, acc -> MapSet.put(acc, coord)
-            _, acc -> acc
+    has_cache = VoxelRegion.World.Cache.stats(state.cache).namespaces.payload.entries > 0
+    has_inflight =
+      map_size(get_in(state, [:page_load, :preparations]) || %{}) > 0 or
+        map_size(Map.get(state, :canonical_snapshots, %{})) > 0
+    has_liquid = map_size(state.liquid_adopted) > 0
+
+    cond do
+      not has_cache and not has_inflight and not has_liquid ->
+        state
+
+      not has_cache and not has_inflight ->
+        l0 = for {0, _} = key <- keys, do: key
+
+        if l0 == [] do
+          state
+        else
+          regions = for {0, coord} <- expand(l0), do: coord
+          %{state | liquid_adopted: Map.drop(state.liquid_adopted, regions)}
+        end
+
+      true ->
+        {cache_keys, liquid_regions} =
+          Enum.reduce(keys, {MapSet.new(), MapSet.new()}, fn
+            {0, page} = key, {ck, lr} ->
+              coarse = for level <- 1..@max_level, do: {level, coarse_region(level, page)}
+              expanded = expand([key | coarse])
+              ck = Enum.into(expanded, ck)
+
+              lr =
+                if has_liquid do
+                  Enum.reduce(expanded, lr, fn
+                    {0, coord}, acc -> MapSet.put(acc, coord)
+                    _, acc -> acc
+                  end)
+                else
+                  lr
+                end
+
+              {ck, lr}
+
+            key, {ck, lr} ->
+              {Enum.into(expand([key]), ck), lr}
           end)
-          {ck, lr}
 
-        key, {ck, lr} ->
-          {Enum.into(expand([key]), ck), lr}
-      end)
+        state = Enum.reduce(cache_keys, state, &Payloads.cache_delete(&2, &1))
 
-    state = Enum.reduce(cache_keys, state, &Payloads.cache_delete(&2, &1))
-
-    if MapSet.size(liquid_regions) == 0 do
-      state
-    else
-      %{state | liquid_adopted: Map.drop(state.liquid_adopted, MapSet.to_list(liquid_regions))}
+        if MapSet.size(liquid_regions) == 0 do
+          state
+        else
+          %{state | liquid_adopted: Map.drop(state.liquid_adopted, MapSet.to_list(liquid_regions))}
+        end
     end
   end
 
@@ -1304,9 +1350,9 @@ defmodule VoxelRegion.World.Pages do
     %{s | region_bases: Map.put(s.region_bases, key, base), snapshots: MapSet.put(s.snapshots, key)}
   end
 
-  # 粗层片段：structure 项经唯一写入口装入；有 structure 或树冠的粗层区域（含 ring）按完整快照物化（与回放 structure 条目同一规则）。
-  defp put_unit(s, {:fragment, :structure, _}, entries) do
-    s = Enum.reduce(entries, s, fn {key, grid}, s -> Canonical.put_structure(s, key, grid) end)
+  # 粗层片段：structure 项经批量装页写入口装入（不判脏）；有 structure 或树冠的粗层区域（含 ring）按完整快照物化（与回放 structure 条目同一规则）。
+  defp put_unit(s, {:fragment, :structure, key}, entries) do
+    s = Canonical.put_structure_loaded(s, key, entries)
     %{s | snapshots: Enum.into(LogProjection.region_keys(Map.keys(entries)), s.snapshots)}
   end
 

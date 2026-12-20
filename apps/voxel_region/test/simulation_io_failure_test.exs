@@ -94,8 +94,10 @@ defmodule VoxelRegion.SimulationIoFailureTest do
       production_materials: [19, 21], property_catalog_path: catalog,
       prefab_catalog_path: Path.join(root, "prefabs"), liquid_bounds: {{64, 0, 2}, {65, 196, 3}}]
     world = start_supervised!({World, opts})
+    # 持久化目标冷邻页 {0,{1,1,0}} 的一颗界外惰性石格（不干扰 liquid_bounds 内落水），使该冷页真实触发磁盘读页。
+    assert {:ok, _} = World.apply_edits(world, [{{120, 65, 60}, 19}])
     water = Path.join(root, "water.json")
-    File.write!(water, Jason.encode!(%{classification: "Test-only", deposits: [%{macro: [64, 193, 2], material: 21}]}))
+    File.write!(water, Jason.encode!(%{classification: "Test-only", deposits: [%{macro: [64, 192, 2], material: 21}]}))
     assert {:ok, _} = World.liquid_experiment(world, water)
     assert :ok = World.compact(world)
     stop_supervised!(World)
@@ -117,7 +119,7 @@ defmodule VoxelRegion.SimulationIoFailureTest do
     assert is_integer(due)
     seq = World.seq(world)
     before = World.simulation_snapshot(world, [], {{1, 2, 0}, {2, 4, 1}})
-    assert before.liquid_quantities[{64, 193, 2}] == @capacity
+    assert before.liquid_quantities[{64, 192, 2}] == @capacity
 
     # 同一World故障明确拒绝未接纳物理输入；不能把caller或无from消息无限积在ready/held。
     for cid <- 1001..1003 do
@@ -167,7 +169,7 @@ defmodule VoxelRegion.SimulationIoFailureTest do
     end)
     snapshot = World.simulation_snapshot(world, [], {{1, 2, 0}, {2, 4, 1}})
     assert Enum.sum(Map.values(snapshot.liquid_quantities)) == @capacity
-    assert Enum.all?(snapshot.liquid_quantities, fn {{64, y, 2}, units} -> y <= 192 and units > 0 end)
+    assert Enum.all?(snapshot.liquid_quantities, fn {{64, y, 2}, units} -> y <= 191 and units > 0 end)
     assert World.seq(world) > seq
     assert World.stats(world).simulation_progress.liquid.wait_reason != :page_io_failed
     assert World.admission_status(world).held_sequences == 0
@@ -181,7 +183,8 @@ defmodule VoxelRegion.SimulationIoFailureTest do
       production_materials: [19], property_catalog_path: TestSupport.catalog(),
       prefab_catalog_path: Path.join(root, "prefabs")]
     world = start_supervised!({World, opts})
-    assert {:ok, _} = World.apply_edits(world, [{{191, 0, 0}, 19}, {{192, 0, 0}, 19}])
+    # {256,60,60} 落在冷邻页 {0,{4,0,0}} 且远离 {191,0,0}/{192,0,0}（60 m 外），不改变热传导物理，仅确保冷页有持久行需经读页边界。
+    assert {:ok, _} = World.apply_edits(world, [{{191, 0, 0}, 19}, {{192, 0, 0}, 19}, {{256, 60, 60}, 19}])
     assert :ok = World.compact(world)
     heat = Path.join(root, "heat.json")
     File.write!(heat, Jason.encode!(%{classification: "Test-only", source_macro: [191, 0, 0],

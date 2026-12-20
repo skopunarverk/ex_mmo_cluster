@@ -1672,8 +1672,9 @@ defmodule VoxelRegion.World do
           page_dirty: MapSet.new(),
           # 本笔写入口碰过的身份（覆盖页集合按根重算，`Pages.remember/2` 取走）。
           owners_touched: MapSet.new(),
-          # 驻留集（`:all`为全量迁移哨兵）、P1退休推进的页代数及装页任务；有限观察不改变活动资格。
+          # 驻留集（`:all`为全量迁移哨兵）、持久页索引（唯一写者维护）、P1退休推进的页代数及装页任务；有限观察不改变活动资格。
           resident: :all,
+          persisted_pages: nil,
           retire_epoch: 0,
           page_load: VoxelRegion.World.PageLoad.new(),
           residency: Residency.new(opts),
@@ -1695,6 +1696,8 @@ defmodule VoxelRegion.World do
           canonical_subs: %{},
           canonical_feeds: %{},
           canonical_snapshots: %{},
+          # 仅 World 可写的受保护 ETS 表：一次性交接窗口冻结视图给 CanonicalFeed，消除多轮 GenServer.call 邮箱排队。
+          snapshot_ets: :ets.new(:voxel_world_snapshots, [:set, :protected, read_concurrency: true]),
           simulation_windows: %{},
           # 只存本轮依赖ready的不可变输入；冷请求仍在PageLoad，不阻塞无关ready输入。
           input_ready: :queue.new(),
@@ -1802,9 +1805,11 @@ defmodule VoxelRegion.World do
 
         # 首次 Fine 写入前发布格式门，旧程序即使只见日志后缀也无法打开此世界。
         state =
-          if state.fine_source && is_nil(state.page_store.published) && elem(state.log,0) != OverlayLog.Ephemeral do
+          if state.fine_source && is_nil(state.page_store.published) && elem(state.log, 0) != OverlayLog.Ephemeral do
+            units = VoxelRegion.World.Pages.with_activity(MapSet.to_list(state.page_dirty))
             VoxelRegion.World.PageCut.publish_now(state)
-            %{state|page_dirty: MapSet.new(),page_store: %{state.page_store|published: state.seq,wanted: false}}
+            persisted = Enum.into(VoxelRegion.World.Pages.units_pages(state, units), state.persisted_pages)
+            %{state | page_dirty: MapSet.new(), persisted_pages: persisted, page_store: %{state.page_store | published: state.seq, wanted: false}}
           else
             state
           end
@@ -1925,7 +1930,6 @@ defmodule VoxelRegion.World do
     :body_contact,
     :structure_contact_load,
     :interactions_since,
-    :window_input,
     :window_geometry,
     :window_finished,
     :simulation_windows
@@ -1938,7 +1942,6 @@ defmodule VoxelRegion.World do
     :page_stage,
     :page_commit,
     :page_yield,
-    :window_input,
     :window_geometry,
     :window_finished,
     :simulation_windows,
@@ -2055,11 +2058,13 @@ defmodule VoxelRegion.World do
            Thermal.flush(state, if(is_tuple(message), do: elem(message, 0), else: message))
          )
 
-  defp call({:page_need, keys, exact, ids}, _from, state),
-    do: {:reply, VoxelRegion.World.PageLoad.need(state, keys, exact, ids), state}
+  defp call({:page_need, keys, exact, ids}, _from, state) do
+    {reply, state} = VoxelRegion.World.PageLoad.resolve_need(state, keys, exact, ids)
+    {:reply, reply, state}
+  end
 
   defp call({:page_need, keys, exact, ids, task}, _from, state) do
-    reply = VoxelRegion.World.PageLoad.need(state, keys, exact, ids, task)
+    {reply, state} = VoxelRegion.World.PageLoad.resolve_need(state, keys, exact, ids, task)
     {:reply, reply, VoxelRegion.World.PageLoad.reserve(state, task, reply)}
   end
 
@@ -3367,38 +3372,13 @@ defmodule VoxelRegion.World do
     call_canonical_snapshot(box, pid, request, include_chunks, opts, MapSet.new(), from, state)
   end
 
-  defp call({:window_input, token}, from, state),
-    do: call({:window_input, token, :cursor}, from, state)
-
-  defp call({:window_input, token, field}, {caller, _}, state) when field in [:cursor, :property_cursor] do
-    # 订阅者的 DOWN 或新窗口抢占都可能先于工作进程排入的拉取消息；取消或游标已释放后立即返回 :canonical_cancelled。
-    case Map.fetch(state.canonical_snapshots, token) do
-      {:ok, %{feed: feed} = job} when caller == feed or field == :property_cursor ->
-        case Map.get(job, field) do
-          nil ->
-            {:reply, {:error, :canonical_cancelled}, state}
-
-          cursor ->
-            case VoxelRegion.World.WindowSnapshot.next(cursor) do
-              :done ->
-                {:reply, :done, put_in(state.canonical_snapshots[token], Map.put(job, field, nil))}
-
-              {items, next_cursor} ->
-                {:reply, items, put_in(state.canonical_snapshots[token], Map.put(job, field, next_cursor))}
-            end
-        end
-
-      _ ->
-        {:reply, {:error, :canonical_cancelled}, state}
-    end
-  end
-
   defp call({:window_finished, token, result, payloads}, {feed, _}, state) do
     case Map.pop(state.canonical_snapshots, token) do
       {nil, _} ->
         {:reply, :ok, state}
 
       {%{feed: ^feed} = job, jobs} ->
+        delete_snapshot_views(state, token)
         # 只拒绝构建期间被原载荷失效入口撤销的区域；无关事务不能让整窗缓存永远无法回填。
         checked_liquid = Map.get(job, :liquid_checked, MapSet.new())
 
@@ -3590,10 +3570,10 @@ defmodule VoxelRegion.World do
     deferred = Keyword.get(opts, :defer_properties, false)
     collision_opts = if deferred, do: Keyword.put(opts, :include_properties, false), else: opts
 
-    {property_cursor, geometry_inputs} =
+    {property_view, geometry_inputs} =
       cond do
         deferred ->
-          VoxelRegion.World.WindowSnapshot.freeze_properties(state, box, opts)
+          VoxelRegion.World.WindowSnapshot.freeze_properties_view(state, box, opts)
 
         Keyword.get(opts, :include_properties, true) ->
           {nil, VoxelRegion.World.WindowSnapshot.geometry_inputs(state, box)}
@@ -3602,20 +3582,22 @@ defmodule VoxelRegion.World do
           {nil, %{}}
       end
 
+    collision_view = VoxelRegion.World.WindowSnapshot.freeze_view(state, box, collision_opts)
+    :ets.insert(state.snapshot_ets, {{token, :collision}, collision_view})
+    if property_view != nil, do: :ets.insert(state.snapshot_ets, {{token, :properties}, property_view})
+
     job = %{
       subscriber: pid,
       feed: feed,
       from: from,
       payload_keys: MapSet.new(CollisionSource.regions(box), &{0, &1}),
       liquid_checked: checked_liquid,
-      geometry_inputs: geometry_inputs,
-      cursor: VoxelRegion.World.WindowSnapshot.freeze(state, box, collision_opts),
-      property_cursor: property_cursor
+      geometry_inputs: geometry_inputs
     }
 
     send(
       feed,
-      {:snapshot, token, request, box, include_chunks, Canonical.liquid_capacity(state), opts}
+      {:snapshot, token, state.snapshot_ets, request, box, include_chunks, Canonical.liquid_capacity(state), opts}
     )
 
     Logger.info(
@@ -4445,7 +4427,10 @@ defmodule VoxelRegion.World do
         job.subscriber == pid or job.feed == pid
       end)
 
-    for {_, job} <- abandoned, do: GenServer.reply(job.from, {:error, :canonical_feed_down})
+    for {token, job} <- abandoned do
+      delete_snapshot_views(state, token)
+      GenServer.reply(job.from, {:error, :canonical_feed_down})
+    end
     if feed = Map.get(state.canonical_feeds, pid), do: Process.exit(feed, :shutdown)
     failed = for {subscriber, feed} <- state.canonical_feeds, feed == pid, do: subscriber
 
@@ -5248,10 +5233,10 @@ defmodule VoxelRegion.World do
     case backend.load_head(handle, Pages.activity_code()) do
       %{prefix: nil} ->
         :ok = backend.clear_unpublished(handle, nil)
-        Log.replay_log(state)
+        %{state | persisted_pages: MapSet.new()} |> Log.replay_log()
 
       %{prefix: 0} = head ->
-        state
+        %{state | persisted_pages: MapSet.new()}
         |> Pages.install_globals(head.globals)
         |> Pages.install_world_state(head.world_state)
         |> Log.replay_txns(head.txns)
@@ -5260,8 +5245,9 @@ defmodule VoxelRegion.World do
 
       head ->
         started = System.monotonic_time(:microsecond)
+        persisted = Pages.persisted_keys(backend.page_keys(handle))
         state =
-          %{state | resident: MapSet.new()}
+          %{state | resident: MapSet.new(), persisted_pages: persisted}
           |> Pages.install_globals(head.globals)
           |> Pages.install_world_state(head.world_state)
 
@@ -5294,6 +5280,11 @@ defmodule VoxelRegion.World do
 
         put_in(state.page_store.published, head.prefix)
     end
+  end
+
+  defp delete_snapshot_views(state, token) do
+    :ets.delete(state.snapshot_ets, {token, :collision})
+    :ets.delete(state.snapshot_ets, {token, :properties})
   end
 
   defp resident_count(%{resident: :all}), do: :all

@@ -86,7 +86,7 @@ defmodule VoxelRegion.PageLoadContextTest do
     {:deferred, state} = PageLoad.gate(state, entry, 0)
     assert state.page_load.callers[from].monitor == monitor
     assert_receive {:"$gen_call", {reader, _} = load_from, {:page_need, keys, exact, ids, reader}}, 1_000
-    reply = PageLoad.need(state, keys, exact, ids, reader)
+    {reply, state} = PageLoad.resolve_need(state, keys, exact, ids, reader)
     state = PageLoad.reserve(state, reader, reply)
     {:loading, state} = PageLoad.request(state, [key])
     attempt = state.page_load.sim.attempt_id

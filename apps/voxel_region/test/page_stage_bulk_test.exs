@@ -222,4 +222,61 @@ defmodule VoxelRegion.PageStageBulkTest do
     expected_neg = MapSet.new(VoxelRegion.LogProjection.region_keys(Enum.map(Map.keys(neg_border), &{0, &1})))
     assert st_neg.snapshots == expected_neg
   end
+
+  test "put_structure_loaded 与逐项 put_structure 严格等价且零判脏；Pages.stage 在非空时仍精确失效缓存、液体与在途准备" do
+    frag_pos = {1, {0, 0, 0}}
+    frag_neg = {1, {-1, 0, -1}}
+    entries_pos = %{{1, {0, 0, 0}} => <<1>>, {1, {31, 31, 31}} => <<2>>}
+    entries_neg = %{{1, {-1, 0, -1}} => <<3>>, {1, {-32, 31, -32}} => <<4>>}
+    overwrite_pos = %{{1, {0, 0, 0}} => <<9>>, {1, {31, 31, 31}} => nil}
+
+    s_inc =
+      base_state()
+      |> then(fn s -> Enum.reduce(entries_pos, s, fn {k, g}, acc -> Canonical.put_structure(acc, k, g) end) end)
+      |> then(fn s -> Enum.reduce(entries_neg, s, fn {k, g}, acc -> Canonical.put_structure(acc, k, g) end) end)
+      |> then(fn s -> Enum.reduce(overwrite_pos, s, fn {k, g}, acc -> Canonical.put_structure(acc, k, g) end) end)
+      |> Map.put(:page_dirty, MapSet.new())
+
+    s_bulk =
+      base_state()
+      |> Canonical.put_structure_loaded(frag_pos, entries_pos)
+      |> Canonical.put_structure_loaded(frag_neg, entries_neg)
+      |> Canonical.put_structure_loaded(frag_pos, overwrite_pos)
+
+    assert s_bulk.structure == s_inc.structure
+    assert s_bulk.structure_pages == s_inc.structure_pages
+    assert s_bulk.page_dirty == MapSet.new()
+
+    # Pages.stage 装入粗层 structure 片段：零判脏、正确记入 snapshots，并精确失效缓存/液体/在途准备
+    encoded = MmoContracts.Voxel.Payload.encode(%MmoContracts.Voxel.Payload{level: 0, region: {-1, 0, -1}}, %{}, 10, 1)
+    {:ok, header} = MmoContracts.Voxel.Codec.decode_payload_header(encoded)
+    {:ok, cache} = Cache.put(Cache.new(1_048_576), {:payload, {0, {-1, 0, -1}}}, encoded, {header.content_version, header.seq, header.hash}, %Cache.PayloadMetadata{header: header})
+    prep_ref = make_ref()
+
+    st0 =
+      base_state()
+      |> Map.merge(%{
+        cache: cache,
+        liquid_adopted: %{{-1, 0, -1} => true, {9, 9, 9} => true},
+        page_load: %{
+          VoxelRegion.World.PageLoad.new()
+          | preparations: %{:t1 => %{payloads: %{{0, {-1, 0, -1}} => prep_ref}, liquid_checked: MapSet.new([{-1, 0, -1}])}}
+        },
+        canonical_snapshots: %{:s1 => %{payload_keys: MapSet.new([{0, {-1, 0, -1}}]), liquid_checked: MapSet.new([{-1, 0, -1}])}}
+      })
+
+    wanted = MapSet.new([{0, {-1, 0, -1}}])
+    {st1, _} = Pages.stage(st0, wanted, [{{:fragment, :structure, frag_neg}, entries_neg}])
+
+    assert st1.structure == entries_neg
+    assert st1.structure_pages == %{frag_neg => MapSet.new([{-1, 0, -1}, {-32, 31, -32}])}
+    assert st1.page_dirty == MapSet.new()
+    assert Cache.peek(st1.cache, {:payload, {0, {-1, 0, -1}}}) == :miss
+    refute Map.has_key?(st1.liquid_adopted, {-1, 0, -1})
+    assert Map.has_key?(st1.liquid_adopted, {9, 9, 9})
+    assert st1.page_load.preparations[:t1].payloads == %{}
+    assert st1.page_load.preparations[:t1].liquid_checked == MapSet.new()
+    assert st1.canonical_snapshots[:s1].payload_keys == MapSet.new()
+    assert st1.canonical_snapshots[:s1].liquid_checked == MapSet.new()
+  end
 end

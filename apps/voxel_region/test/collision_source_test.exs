@@ -86,86 +86,60 @@ defmodule VoxelRegion.CollisionSourceTest do
   end
 
   @tag :window_assembly
-  test "普通换窗先交付碰撞，再交付同切点完整属性，后续增量保持 FIFO", %{world: world} do
+  test "普通换窗先交付碰撞，再交付同切点完整属性，后续增量保持 FIFO", %{root: root} do
     subscriber = self()
-    # 只测试：在既有 OTP 调试面暂停发送进程的属性拉取，World 本身继续处理真实编辑。
-    hold = spawn_link(fn ->
-      receive do
-        {:hold, feed, world} ->
-          :erlang.suspend_process(feed)
-          send(world, :property_input_held)
-          send(subscriber, {:properties_held, feed})
-          receive do: (:release -> :erlang.resume_process(feed))
-      end
-    end)
-    :ok = :sys.install(world, {fn
-      gate, {:in, {:"$gen_call", {feed, _}, {:window_input, _, :property_cursor}}}, _ ->
-        send(gate, {:hold, feed, self()})
-        receive do: (:property_input_held -> :ok)
-        :done
-      gate, _, _ -> gate
-    end, hold})
-    join = Task.async(fn -> World.canonical_snapshot_and_subscribe(world, @box, subscriber, :split_window,
-      true, defer_properties: true, compact_property_batch: true) end)
-    assert_receive {:properties_held, _feed}, 10_000
+    {world, base_seq} = start_deferred_property_world(root)
+
+    # 只测试：通过既有 PreparingStore 读源闸暂停属性工作进程对冷源区域的读取；碰撞已命中缓存先行交付，World 继续处理真实编辑。
+    Application.put_env(:voxel_region, :w1_prepare_observer, self())
+    Application.put_env(:voxel_region, :w1_read_barrier, {0, {0, 8, 0}})
+
+    join =
+      Task.async(fn ->
+        World.canonical_snapshot_and_subscribe(world, @box, subscriber, :split_window, true,
+          defer_properties: true,
+          compact_property_batch: true
+        )
+      end)
+
+    assert_receive {:reading, prop_worker}, 10_000
+    # prop_worker 已停在 receive :continue_read，立即撤销读源闸避免后续 World.apply_edits 的 prepare 也被拦截。
+    Application.delete_env(:voxel_region, :w1_read_barrier)
+
     try do
       assert_receive event when elem(event, 0) in [:canonical_snapshot, :canonical_window_properties, :canonical_delta], 10_000
       assert {:canonical_snapshot, :split_window, snapshot} = event
       refute Map.has_key?(snapshot, :property_context)
-      assert snapshot.transaction_seq == 0
+      assert snapshot.transaction_seq == base_seq
       assert length(snapshot.chunks) == 512
-      assert {:ok, 1} = World.apply_edits(world, [{{40, 558, 40}, 11}])
+      assert {:ok, next_seq} = World.apply_edits(world, [{{40, 558, 40}, 11}])
+      assert next_seq == base_seq + 1
       assert Task.yield(join, 0) == nil
     after
-      send(hold, :release)
+      Application.delete_env(:voxel_region, :w1_read_barrier)
+      send(prop_worker, :continue_read)
     end
+
     assert :ok = Task.await(join, 300_000)
     assert_receive event when elem(event, 0) in [:canonical_snapshot, :canonical_window_properties, :canonical_delta], 10_000
     assert {:canonical_window_properties, :split_window, properties, @box} = event
-    assert properties.transaction_seq == 0
+    assert properties.transaction_seq == base_seq
     assert Map.has_key?(properties, :property_context)
     assert_receive event when elem(event, 0) in [:canonical_snapshot, :canonical_window_properties, :canonical_delta], 10_000
-    assert {:canonical_delta, %CanonicalDelta{transaction_seq: 1}} = event
+    assert {:canonical_delta, %CanonicalDelta{transaction_seq: seq}} = event
+    assert seq == base_seq + 1
   end
 
   @tag :window_assembly
-  test "属性延后构建阻塞时，新窗口快照立即抢占旧属性构建且保持增量严格先后序", %{world: world} do
+  test "属性延后构建阻塞时，新窗口快照立即抢占旧属性构建且保持增量严格先后序", %{root: root} do
     subscriber = self()
     box2 = {{0, 7, -1}, {2, 9, 1}}
+    {world, base_seq} = start_deferred_property_world(root)
 
-    # 只测试：暂停第一窗的属性拉取且不放行，验证第二窗快照到来时立刻抢占旧属性工作进程、
-    # 先按序补发两窗之间的增量，再交付第二窗快照与第二窗属性，且第一窗调用正常收口、无残留快照作业。
-    hold =
-      spawn_link(fn ->
-        receive do
-          {:hold, worker, world_pid} ->
-            :erlang.suspend_process(worker)
-            send(world_pid, :property_input_held)
-            send(subscriber, {:properties_held, worker})
-
-            receive do
-              :release ->
-                if Process.alive?(worker), do: :erlang.resume_process(worker)
-            end
-        end
-      end)
-
-    :ok =
-      :sys.install(
-        world,
-        {fn
-           :done, _, _ ->
-             :done
-
-           gate, {:in, {:"$gen_call", {worker, _}, {:window_input, _, :property_cursor}}}, _ ->
-             send(gate, {:hold, worker, self()})
-             receive do: (:property_input_held -> :ok)
-             :done
-
-           gate, _, _ ->
-             gate
-         end, hold}
-      )
+    # 只测试：通过既有 PreparingStore 读源闸阻塞第一窗属性工作进程且不放行，验证第二窗快照到来时立刻抢占旧属性工作进程、
+    # 先按序补发两窗之间的增量，再交付第二窗快照与第二窗属性，且第一窗调用正常收口、无残留快照作业与 ETS 视图。
+    Application.put_env(:voxel_region, :w1_prepare_observer, self())
+    Application.put_env(:voxel_region, :w1_read_barrier, {0, {0, 8, 0}})
 
     join1 =
       Task.async(fn ->
@@ -175,12 +149,15 @@ defmodule VoxelRegion.CollisionSourceTest do
         )
       end)
 
-    assert_receive {:properties_held, _worker}, 10_000
+    assert_receive {:reading, prop_worker}, 10_000
+    # prop_worker 已停在 receive :continue_read，立即撤销读源闸避免后续 World.apply_edits 的 prepare 也被拦截。
+    Application.delete_env(:voxel_region, :w1_read_barrier)
 
     try do
       assert_receive {:canonical_snapshot, :window_1, snap1}, 10_000
-      assert snap1.transaction_seq == 0
-      assert {:ok, 1} = World.apply_edits(world, [{{40, 558, 40}, 11}])
+      assert snap1.transaction_seq == base_seq
+      assert {:ok, seq1} = World.apply_edits(world, [{{40, 558, 40}, 11}])
+      assert seq1 == base_seq + 1
 
       join2 =
         Task.async(fn ->
@@ -190,38 +167,104 @@ defmodule VoxelRegion.CollisionSourceTest do
           )
         end)
 
-      # 不放行 hold：第二窗必须立即抢占旧属性构建，严禁死等旧窗口属性完成。
+      # 不放行 prop_worker：第二窗必须立即抢占旧属性构建，严禁死等旧窗口属性完成。
       assert_receive event when elem(event, 0) in [:canonical_snapshot, :canonical_window_properties, :canonical_delta],
                      3_000
 
-      assert {:canonical_delta, %CanonicalDelta{transaction_seq: 1}} = event
+      assert {:canonical_delta, %CanonicalDelta{transaction_seq: ^seq1}} = event
 
       assert_receive event when elem(event, 0) in [:canonical_snapshot, :canonical_window_properties, :canonical_delta],
                      3_000
 
       assert {:canonical_snapshot, :window_2, snap2} = event
-      assert snap2.transaction_seq == 1
+      assert snap2.transaction_seq == seq1
 
       assert_receive event when elem(event, 0) in [:canonical_snapshot, :canonical_window_properties, :canonical_delta],
                      5_000
 
       assert {:canonical_window_properties, :window_2, props2, ^box2} = event
-      assert props2.transaction_seq == 1
+      assert props2.transaction_seq == seq1
 
       assert :ok = Task.await(join1, 5_000)
       assert :ok = Task.await(join2, 5_000)
-      assert :sys.get_state(world).canonical_snapshots == %{}
+      st = :sys.get_state(world)
+      assert st.canonical_snapshots == %{}
+      assert :ets.tab2list(st.snapshot_ets) == []
 
       # 即使已抢占的旧属性工作进程在 kill 竞态后迟到发出 {:property_worker, stale_tag, ...}，
       # CanonicalFeed 也必须立即丢弃，不得滞留在信箱里拖住大内存。
-      feed = Map.fetch!(:sys.get_state(world).canonical_feeds, subscriber)
+      feed = Map.fetch!(st.canonical_feeds, subscriber)
       send(feed, {:property_worker, make_ref(), {:ok, %{stale: true}, %{}}})
-      assert {:ok, 2} = World.apply_edits(world, [{{40, 558, 41}, 11}])
-      assert_receive {:canonical_delta, %CanonicalDelta{transaction_seq: 2}}, 5_000
+      assert {:ok, seq2} = World.apply_edits(world, [{{40, 558, 41}, 11}])
+      assert seq2 == seq1 + 1
+      assert_receive {:canonical_delta, %CanonicalDelta{transaction_seq: ^seq2}}, 5_000
       assert {:message_queue_len, 0} = Process.info(feed, :message_queue_len)
     after
-      send(hold, :release)
+      Application.delete_env(:voxel_region, :w1_read_barrier)
+      if Process.alive?(prop_worker), do: send(prop_worker, :continue_read)
     end
+  end
+
+  defp start_deferred_property_world(root) do
+    stop_supervised!(World)
+    fixtures = Path.expand("fixtures", __DIR__)
+    magic_path = Path.join([fixtures, "magic", "1338b18efa9c1499667f84a648c4758eabb3df2fdf1f74d89317336330fa2dd5.json"])
+    prop_path = Path.join(root, "w1_deferred_props.json")
+    File.cp!(VoxelRegion.TestSupport.catalog(), prop_path)
+    env_path = Path.join([fixtures, "combustion", "environment-radiation.json"])
+
+    opts = [
+      source: PreparingStore,
+      log: VoxelRegion.OverlayLog.File,
+      root: root,
+      manifest_path: Path.join(root, "manifest.json"),
+      property_catalog_path: prop_path,
+      thermal_environment_path: env_path,
+      magic_catalog_path: magic_path,
+      name: nil
+    ]
+
+    w1 = start_supervised!({World, opts}, id: :deferred_prop_world)
+    # 在相邻区 {-1,8,0} 放一块垫脚石，施法者站在其上做〈聚〉，使 4 m 球跨入未改写区域 {0,8,0} 写入灵炁偏离记录而不改 {0,8,0} 地形。
+    assert {:ok, _} = World.apply_edits(w1, [{{-1, 557, 40}, 11}])
+
+    actor_cfg = %{
+      cid: 1001,
+      gate: self(),
+      identity: make_ref(),
+      refresh: &VoxelRegion.TestSupport.Actor.tool_context/2,
+      eye: {-0.5, 559.5, 40.5},
+      feet: {-0.5, 558.0, 40.5},
+      tick_us: 16_667,
+      controller: :player
+    }
+
+    actor = Map.put(actor_cfg, :player, start_supervised!({VoxelRegion.TestSupport.Actor, actor_cfg}, id: make_ref()))
+
+    req = %{
+      request_id: 1,
+      client_intent_seq: 1,
+      logical_scene_id: 1,
+      action: 1,
+      catalog_digest: :crypto.hash(:sha256, File.read!(magic_path)),
+      direction: {1.0, 0.0, 0.0},
+      program: Base.decode16!("020001003d21f4", case: :lower),
+      micro: {0, 0, 0},
+      granularity: 0,
+      incarnation: 0,
+      owner: {0, 0},
+      material: 0
+    }
+
+    assert {:ok, _} = VoxelRegion.TestSupport.spell(w1, Map.merge(actor, %{received_us: 1_000_000, clock_node: node()}), req)
+    assert :ok = World.compact(w1)
+    :ok = stop_supervised!(:deferred_prop_world)
+
+    w2 = start_supervised!({World, opts}, id: :deferred_prop_world)
+    # 预先通过公开 serve 预热 {0,{0,8,0}} 载荷缓存（不写 decoded）：
+    # 碰撞路径命中缓存零读源；属性工作进程扫灵炁偏离格时经 PreparingStore.read 冷读 {0,{0,8,0}}。
+    _ = serve(w2, {0, 8, 0})
+    {w2, World.seq(w2)}
   end
 
   @tag :window_assembly
@@ -624,6 +667,55 @@ defmodule VoxelRegion.CollisionSourceTest do
 
     refute_receive {:canonical_snapshot, ^request, _}
     assert World.seq(world) == 0
+  end
+
+  @tag :window_assembly
+  test "canonical_snapshot_and_subscribe 经 ETS 直传冻结视图（零 window_input 同步调用），完成与订阅者退出后零残留",
+       %{world: world} do
+    parent = self()
+
+    :ok =
+      :sys.install(
+        world,
+        {fn
+           acc, {:in, {:"$gen_call", _, msg}}, _ when is_tuple(msg) and elem(msg, 0) == :window_input ->
+             send(parent, {:unexpected_window_input, msg})
+             acc
+
+           acc, _, _ ->
+             acc
+         end, :ok}
+      )
+
+    # 1. 订阅者异常退出时（冷读闸命中），在途 ETS 视图条目也必须立即清理，不得残留内存。
+    sub = spawn(fn -> receive do: (:stop -> :ok) end)
+    Application.put_env(:voxel_region, :w1_prepare_observer, self())
+    Application.put_env(:voxel_region, :w1_read_barrier, {0, {0, 8, 0}})
+    join = Task.async(fn -> World.canonical_snapshot_and_subscribe(world, @box, sub, :ets_down, false) end)
+    assert_receive {:reading, _feed}, 10_000
+    Process.exit(sub, :kill)
+    assert {:error, :canonical_feed_down} = Task.await(join, 10_000)
+    Application.delete_env(:voxel_region, :w1_read_barrier)
+
+    st_after = :sys.get_state(world)
+    assert st_after.canonical_snapshots == %{}
+    assert :ets.tab2list(st_after.snapshot_ets) == []
+
+    # 2. 正常与延迟属性路径均零 window_input 同步调用，完成后 ETS 零残留。
+    assert :ok =
+             World.canonical_snapshot_and_subscribe(world, @box, self(), :ets_normal, true,
+               defer_properties: true,
+               compact_property_batch: true
+             )
+
+    assert_receive {:canonical_snapshot, :ets_normal, snap}, 10_000
+    assert length(snap.chunks) == 512
+    assert_receive {:canonical_window_properties, :ets_normal, _props, @box}, 10_000
+    refute_received {:unexpected_window_input, _}
+
+    st = :sys.get_state(world)
+    assert st.canonical_snapshots == %{}
+    assert :ets.tab2list(st.snapshot_ets) == []
   end
 
   defp queued(world, n),

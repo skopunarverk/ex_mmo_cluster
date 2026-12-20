@@ -17,6 +17,7 @@ defmodule VoxelRegion.World.Payloads do
   alias VoxelRegion.World.Cache
 
   @max_level VoxelRegion.Spatial.max_level()
+  @neighbor_deltas for(dx <- -1..1, dy <- -1..1, dz <- -1..1, {dx, dy, dz} != {0, 0, 0}, do: {dx, dy, dz})
 
   # ---- 应答
 
@@ -419,39 +420,56 @@ defmodule VoxelRegion.World.Payloads do
   defp refined_count(%Payload{refined_encoding: encoding}), do: MmoContracts.Voxel.Refined.Encoding.size(encoding)
 
   defp with_existing_details(state, %Payload{level: 0, region: {rx, ry, rz} = region} = payload) do
-    near_regions = for dx <- -1..1, dy <- -1..1, dz <- -1..1, do: {rx + dx, ry + dy, rz + dz}
-    # 载荷跨度含一圈 ring：只看本区与 26 个相邻区的 refined 宏格（区域索引），不扫全世界。
-    near = refined_in_regions(state, near_regions)
+    {ox, oy, oz} = {rx * 64 - 1, ry * 64 - 1, rz * 64 - 1}
 
-    span = MapSet.filter(near, &Payload.in_span?(Payload.local(region, &1)))
-
-    # 记录直接引用已接纳槽的有序前缀；该O(1)投影不再另存可写备忘。
+    # 记录直接引用已接纳槽的有序前缀；本区全量在 66³ 跨度内，26 邻区只探查 1 格边界（面/棱/角），不整表扫描邻区内部。
     record_start = System.monotonic_time(:microsecond)
+
+    center_refined = Map.get(state.refined_regions, region, %{})
+
     {records, slot_count, record_bytes} =
-      Enum.reduce(Map.take(state.refined, MapSet.to_list(span)), {%{}, 0, 0}, fn {cell, slots}, {records, slot_count, record_bytes} ->
-        index = Payload.cell_index(Payload.local(region, cell))
-        bin = RefinedSlots.sorted_records(slots)
-        {Map.put(records, index, {RefinedSlots.size(slots), bin}),
-         slot_count + RefinedSlots.size(slots), record_bytes + byte_size(bin)}
+      :maps.fold(
+        fn {x, y, z}, slots, {recs, sc, rb} ->
+          index = (x - ox) + 66 * ((y - oy) + 66 * (z - oz))
+          bin = RefinedSlots.sorted_records(slots)
+          {Map.put(recs, index, {RefinedSlots.size(slots), bin}), sc + RefinedSlots.size(slots), rb + byte_size(bin)}
+        end,
+        {%{}, 0, 0},
+        center_refined
+      )
+
+    refined_owners =
+      if map_size(center_refined) == 0 do
+        MapSet.new()
+      else
+        Map.get(state.refined_region_owners, region, %{})
+        |> Map.keys()
+        |> MapSet.new()
+      end
+
+    {records, slot_count, record_bytes, refined_owners} =
+      Enum.reduce(@neighbor_deltas, {records, slot_count, record_bytes, refined_owners}, fn {dx, dy, dz} = delta, acc ->
+        nb = {rx + dx, ry + dy, rz + dz}
+
+        reduce_neighbor_span(Map.get(state.refined_regions, nb), region, delta, acc, fn {x, y, z}, slots, {recs, sc, rb, owns} ->
+          index = (x - ox) + 66 * ((y - oy) + 66 * (z - oz))
+          bin = RefinedSlots.sorted_records(slots)
+          owns = Enum.reduce(slots, owns, fn {_, {_, owner}}, s -> MapSet.put(s, owner) end)
+          {Map.put(recs, index, {RefinedSlots.size(slots), bin}), sc + RefinedSlots.size(slots), rb + byte_size(bin), owns}
+        end)
       end)
+
     record_end = System.monotonic_time(:microsecond)
 
     owners_start = System.monotonic_time(:microsecond)
-    macro_owner_ids = span_macro_owners(state, region, near_regions)
-    # 跨度内微格的持有者：只看本区及 26 邻区的部件索引（与逐槽扫描这些格得到的集合相同），不扫全世界 refined_owners。
-    owners =
-      if MapSet.size(span) == 0 do
-        []
-      else
-        for owner <- refined_owners_in_regions(state, near_regions),
-            not MapSet.disjoint?(Map.fetch!(state.refined_owners, owner), span),
-            do: owner
-      end
+    macro_owner_ids = span_macro_owners(state, region)
+
     ids =
       MmoContracts.Voxel.Refined.ancestors(
         state.instances,
-        Enum.uniq(VoxelRegion.World.Fine.ids(state, [region]) ++ owners ++ macro_owner_ids)
+        Enum.uniq(VoxelRegion.World.Fine.ids(state, [region]) ++ MapSet.to_list(refined_owners) ++ macro_owner_ids)
       )
+
     owners_end = System.monotonic_time(:microsecond)
     # 原循环内只累计已访问槽与所选字节；两个时间区间分别覆盖原 record 与 owner 自然小段。
     Logger.info(fn ->
@@ -461,12 +479,13 @@ defmodule VoxelRegion.World.Payloads do
         "slots=#{slot_count} record_bytes=#{record_bytes}"
     end)
 
+    liquid_units = span_liquid_units(state, region, ox, oy, oz)
+    attachments = span_attachments(state, region)
+
     {%{
        payload
-       | liquid_units: for({cell, units} <- liquid_in_regions(state, for(dx <- -1..1, dy <- -1..1, dz <- -1..1, do: {rx + dx, ry + dy, rz + dz})),
-             local = Payload.local(region, cell), Payload.in_span?(local),
-             into: %{}, do: {Payload.cell_index(local), units}),
-         attachments: Attachments.extract(attachments_around_region(state, region), region),
+       | liquid_units: liquid_units,
+         attachments: attachments,
          refined: %{},
          refined_encoding: MmoContracts.Voxel.Refined.Encoding.new(records),
          instances: Map.take(state.instances, ids),
@@ -487,43 +506,149 @@ defmodule VoxelRegion.World.Payloads do
     {%{payload | structure: structure}, state}
   end
 
-  # 本区（O(唯一归属数)）与 26 邻区 1 格 ring 跨度内的唯一宏格归属者列表，避免逐格展平 27 区十万级 macro_owners。
-  defp span_macro_owners(state, region, near_regions) do
-    region_owners = Map.get(state, :macro_region_owners)
-    owner_cells = Map.get(state, :macro_owner_cells)
+  # 单一边界归约辅助：邻区落在中心区 66³ 跨度内的唯一 1 格面/棱/角区间；
+  # 邻区表大于边界格数时用紧致尾递归整数循环直接探查边界格，否则用原生 :maps.fold 按整数边界直滤，避免协议分发开销。
+  defp border_bounds(r, -1), do: {r * 64 - 1, r * 64 - 1}
+  defp border_bounds(r, 0), do: {r * 64, r * 64 + 63}
+  defp border_bounds(r, 1), do: {r * 64 + 64, r * 64 + 64}
 
-    if is_map(region_owners) and map_size(region_owners) > 0 and is_map(owner_cells) do
+  defp reduce_neighbor_span(nil, _region, _delta, acc, _fun), do: acc
+  defp reduce_neighbor_span(table, _region, _delta, acc, _fun) when map_size(table) == 0, do: acc
+
+  defp reduce_neighbor_span(table, {rx, ry, rz}, {dx, dy, dz}, acc, fun) do
+    {x0, x1} = border_bounds(rx, dx)
+    {y0, y1} = border_bounds(ry, dy)
+    {z0, z1} = border_bounds(rz, dz)
+    border_size = (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1)
+
+    if map_size(table) > border_size do
+      probe_x(table, x0, x1, y0, y1, z0, z1, acc, fun)
+    else
+      :maps.fold(
+        fn {x, y, z} = cell, val, a ->
+          if x >= x0 and x <= x1 and y >= y0 and y <= y1 and z >= z0 and z <= z1,
+            do: fun.(cell, val, a),
+            else: a
+        end,
+        acc,
+        table
+      )
+    end
+  end
+
+  defp probe_x(table, x, x1, y0, y1, z0, z1, acc, fun) when x <= x1 do
+    acc = probe_y(table, x, y0, y1, z0, z1, acc, fun)
+    probe_x(table, x + 1, x1, y0, y1, z0, z1, acc, fun)
+  end
+
+  defp probe_x(_table, _x, _x1, _y0, _y1, _z0, _z1, acc, _fun), do: acc
+
+  defp probe_y(table, x, y, y1, z0, z1, acc, fun) when y <= y1 do
+    acc = probe_z(table, x, y, z0, z1, acc, fun)
+    probe_y(table, x, y + 1, y1, z0, z1, acc, fun)
+  end
+
+  defp probe_y(_table, _x, _y, _y1, _z0, _z1, acc, _fun), do: acc
+
+  defp probe_z(table, x, y, z, z1, acc, fun) when z <= z1 do
+    cell = {x, y, z}
+
+    acc =
+      case :maps.find(cell, table) do
+        {:ok, val} -> fun.(cell, val, acc)
+        :error -> acc
+      end
+
+    probe_z(table, x, y, z + 1, z1, acc, fun)
+  end
+
+  defp probe_z(_table, _x, _y, _z, _z1, acc, _fun), do: acc
+
+  # 本区（O(唯一归属数)）与 26 邻区 1 格边界内的唯一宏格归属者列表，不扫邻区内部或跨区 owner_cells 全表。
+  defp span_macro_owners(state, {rx, ry, rz} = region) do
+    region_owners = Map.get(state, :macro_region_owners)
+
+    if is_map(region_owners) do
       center = MapSet.new(Map.keys(Map.get(region_owners, region, %{})))
 
-      candidate_nb =
-        Enum.reduce(near_regions, MapSet.new(), fn
-          ^region, acc ->
-            acc
+      Enum.reduce(@neighbor_deltas, center, fn {dx, dy, dz} = delta, acc ->
+        nb = {rx + dx, ry + dy, rz + dz}
 
-          nb, acc ->
-            case Map.get(region_owners, nb) do
-              owners when is_map(owners) and map_size(owners) > 0 ->
-                Enum.reduce(owners, acc, fn {owner, _}, a ->
-                  if MapSet.member?(center, owner), do: a, else: MapSet.put(a, owner)
-                end)
-
-              _ ->
-                acc
+        case Map.get(region_owners, nb) do
+          owners when is_map(owners) and map_size(owners) > 0 ->
+            if Enum.any?(owners, fn {owner, _} -> not MapSet.member?(acc, owner) end) do
+              reduce_neighbor_span(Map.get(state.macro_owner_regions, nb), region, delta, acc, fn _cell, owner, a ->
+                MapSet.put(a, owner)
+              end)
+            else
+              acc
             end
-        end)
 
-      ring_owners =
-        for owner <- candidate_nb,
-            Enum.any?(Map.get(owner_cells, owner, []), &Payload.in_span?(Payload.local(region, &1))),
-            do: owner
-
-      MapSet.to_list(center) ++ ring_owners
+          _ ->
+            acc
+        end
+      end)
+      |> MapSet.to_list()
     else
-      for {cell, owner} <- macro_owners_in_regions(state, near_regions),
-          Payload.in_span?(Payload.local(region, cell)),
-          uniq: true,
-          do: owner
+      center = MapSet.new(Map.values(Map.get(state.macro_owner_regions, region, %{})))
+
+      Enum.reduce(@neighbor_deltas, center, fn {dx, dy, dz} = delta, acc ->
+        nb = {rx + dx, ry + dy, rz + dz}
+
+        reduce_neighbor_span(Map.get(state.macro_owner_regions, nb), region, delta, acc, fn _cell, owner, a ->
+          MapSet.put(a, owner)
+        end)
+      end)
+      |> MapSet.to_list()
     end
+  end
+
+  defp span_liquid_units(state, {rx, ry, rz} = region, ox, oy, oz) do
+    center =
+      :maps.fold(
+        fn {x, y, z}, units, acc ->
+          Map.put(acc, (x - ox) + 66 * ((y - oy) + 66 * (z - oz)), units)
+        end,
+        %{},
+        Map.get(state.liquid_regions, region, %{})
+      )
+
+    Enum.reduce(@neighbor_deltas, center, fn {dx, dy, dz} = delta, acc ->
+      nb = {rx + dx, ry + dy, rz + dz}
+
+      reduce_neighbor_span(Map.get(state.liquid_regions, nb), region, delta, acc, fn {x, y, z}, units, a ->
+        Map.put(a, (x - ox) + 66 * ((y - oy) + 66 * (z - oz)), units)
+      end)
+    end)
+  end
+
+  # 本区 attachment_regions 锚点全部落在 [r*512, r*512+511]，100% 位于载荷 [-8, +520) 跨度内；26 邻区用原生 :maps.fold 按微格边界筛选。
+  defp span_attachments(state, {rx, ry, rz} = region) do
+    ax0 = rx * 512 - 8
+    ay0 = ry * 512 - 8
+    az0 = rz * 512 - 8
+    ax1 = rx * 512 + 520
+    ay1 = ry * 512 + 520
+    az1 = rz * 512 + 520
+    center = Map.get(state.attachment_regions, region, %{})
+
+    Enum.reduce(@neighbor_deltas, center, fn {dx, dy, dz}, acc ->
+      case Map.get(state.attachment_regions, {rx + dx, ry + dy, rz + dz}) do
+        table when is_map(table) and map_size(table) > 0 ->
+          :maps.fold(
+            fn {_, _, {x, y, z}} = slot, val, a ->
+              if x >= ax0 and x < ax1 and y >= ay0 and y < ay1 and z >= az0 and z < az1,
+                do: Map.put(a, slot, val),
+                else: a
+            end,
+            acc,
+            table
+          )
+
+        _ ->
+          acc
+      end
+    end)
   end
 
   @doc "整个世界仍有微格、宏格或精细件的实例及其祖先：微格持有者直接读部件索引，与逐槽扫描整表的集合相同。"
