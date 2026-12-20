@@ -64,38 +64,90 @@ defmodule VoxelRegion.World.Thermal do
   def touch_loaded(state, rows) do
     work = state.thermal_work
     config = state.thermal.config
-    catalog = state.properties
+    tolerance = config["tolerance_kelvin"]
+    zoned? = VoxelRegion.Climate.zoned?(config)
+    default_air_k = config["ambient_kelvin"]
+    materials = state.properties.materials
+    check_electric? = work.electric != nil
 
     {hot_rows, loaded_hot, burning, electric, pending, due, wake?, activate?} =
       Enum.reduce(
         rows,
         {work.hot_rows, MapSet.new(), work.burning, work.electric, work.pending, work.due, false, false},
         fn row, {hr, lh, br, el, pn, du, wk, act} ->
-          key = Damage.key(row)
-          hot? = hot_row?(row, config)
+          mat = Map.fetch!(materials, row.material)
           burning? = Map.get(row, :burning, false)
-          electric? = VoxelRegion.Circuit.candidate?(row, catalog)
-          transform_due? = VoxelRegion.Transform.due?(row, catalog.materials[row.material])
-          exhausted? = Combustion.exhausted?(row)
-          pending? = transform_due? or exhausted? or phase_change_due?(state, row)
 
-          hr = if hot?, do: Map.put(hr, key, ThermalWork.cells(row)), else: Map.delete(hr, key)
-          lh = if hot?, do: Enum.into(ThermalWork.cells(row), lh), else: lh
-          br = if br, do: (if burning?, do: Map.put(br, key, ThermalWork.cells(row)), else: Map.delete(br, key)), else: br
-          el = if el && electric?, do: MapSet.put(el, key), else: el
-          pn = if pn && pending?, do: MapSet.put(pn, key), else: pn
-          du = if transform_due?, do: MapSet.put(du, key), else: du
-          wk = wk or hot? or burning? or electric? or pending?
-          act = act or hot? or burning? or exhausted?
-          {hr, lh, br, el, pn, du, wk, act}
+          hot? =
+            burning? or
+              case Map.fetch(row, :temperature_kelvin) do
+                {:ok, tk} ->
+                  air_k =
+                    if zoned?,
+                      do: VoxelRegion.Climate.air_k(config, Damage.macro(row)),
+                      else: default_air_k
+
+                  abs(tk - air_k) > tolerance
+
+                :error ->
+                  false
+              end
+
+          electric? =
+            check_electric? and
+              (is_map_key(row, :electric_w) or is_map_key(row, :source_emf_v) or
+                 (row.granularity in [0, 1] and
+                    (is_map_key(mat, "battery_volts_per_m") or
+                       Map.get(mat, "seebeck_v_per_k", 0.0) != 0.0)))
+
+          transform_due? =
+            is_map_key(mat, "transform_material_id") and VoxelRegion.Transform.due?(row, mat)
+
+          exhausted? = Combustion.exhausted?(row)
+
+          pending? =
+            transform_due? or exhausted? or
+              (row.granularity == 0 and is_map_key(mat, "phase_peer_material_id") and
+                 phase_change_due_loaded?(state, row))
+
+          if hot? or burning? or electric? or pending? or transform_due? or map_size(hr) > 0 or (br != nil and map_size(br) > 0) do
+            key = Damage.key(row)
+
+            {hr, lh} =
+              if hot? do
+                cells = ThermalWork.cells(row)
+                {Map.put(hr, key, cells), Enum.into(cells, lh)}
+              else
+                {if(is_map_key(hr, key), do: Map.delete(hr, key), else: hr), lh}
+              end
+
+            br =
+              cond do
+                br == nil -> nil
+                burning? -> Map.put(br, key, ThermalWork.cells(row))
+                is_map_key(br, key) -> Map.delete(br, key)
+                true -> br
+              end
+
+            el = if el && electric?, do: MapSet.put(el, key), else: el
+            pn = if pn && pending?, do: MapSet.put(pn, key), else: pn
+            du = if transform_due?, do: MapSet.put(du, key), else: du
+            wk = wk or hot? or burning? or electric? or pending?
+            act = act or hot? or burning? or exhausted?
+            {hr, lh, br, el, pn, du, wk, act}
+          else
+            {hr, lh, br, el, pn, du, wk, act}
+          end
         end
       )
 
     # 仅并入新装入的热格足迹，绝不覆盖当前原生求解器在步中已加热但尚未 flush 的 work.hot！
+    hot = if MapSet.size(loaded_hot) == 0, do: work.hot, else: MapSet.union(work.hot, loaded_hot)
+
     next_work = %{
       work
       | hot_rows: hot_rows,
-        hot: MapSet.union(work.hot, loaded_hot),
+        hot: hot,
         burning: burning,
         electric: electric,
         pending: pending,
@@ -107,13 +159,6 @@ defmodule VoxelRegion.World.Thermal do
 
     next = %{state | thermal: next_thermal, thermal_work: next_work}
     if wake?, do: wake(next), else: next
-  end
-
-  defp hot_row?(row, config) do
-    Map.get(row, :burning, false) or
-      (Map.has_key?(row, :temperature_kelvin) and
-         abs(row.temperature_kelvin - VoxelRegion.Climate.air_k(config, Damage.macro(row))) >
-           config["tolerance_kelvin"])
   end
 
   @doc "节拍已到（World 处理 `:thermal_tick` 时调用）：不再有待到期节拍。"
@@ -351,6 +396,14 @@ defmodule VoxelRegion.World.Thermal do
             electric: electric
         }
     }
+  end
+
+  defp phase_change_due_loaded?(state, row) do
+    case Map.fetch(row, :phase_energy_j) do
+      {:ok, e} when e > 0.0 and row.material in [21, 22] -> false
+      {:ok, e} when e < 0.0 and row.material not in [21, 22] -> false
+      _ -> phase_change_due?(state, row)
+    end
   end
 
   defp phase_change_due?(state, row) do

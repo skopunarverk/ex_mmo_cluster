@@ -7,8 +7,8 @@ defmodule VoxelRegion.RefinedSlots do
   不随 map 遍历次序变化（Erlang 不承诺该次序；OTP 29 对超过 32 键的 map 反转了 `maps:to_list`）。
   旧 map 只在局部编辑或持久编码边界临时导出，不作为第二份常驻真值。
   """
-  defstruct count: 0, data: <<>>
-  @opaque t :: %__MODULE__{count: 0..512, data: binary()}
+  defstruct count: 0, data: <<>>, owner: nil
+  @opaque t :: %__MODULE__{count: 0..512, data: binary(), owner: nil | :multi | {non_neg_integer(), non_neg_integer()}}
 
   @doc "空槽值；canonical owner 不为它保留宏格。"
   def empty, do: %__MODULE__{}
@@ -19,17 +19,19 @@ defmodule VoxelRegion.RefinedSlots do
 
   @doc "外部旧格式只接纳普通 map，不能用伪造 struct 冒充已验证值。"
   def from_map(slots) when is_map(slots) and not is_struct(slots) and map_size(slots) <= 512 do
-    records = for row <- Enum.sort(slots), into: <<>> do
-      case row do
-        {slot, {material, {birth, occurrence}}}
-        when is_integer(slot) and slot in 0..511 and is_integer(material) and material in 1..65_535
-          and is_integer(birth) and birth in 0..18_446_744_073_709_551_615
-          and is_integer(occurrence) and occurrence in 0..4_294_967_295 ->
-          MmoContracts.Voxel.Refined.slot_record(row)
-        _ -> raise ArgumentError, "invalid refined slot: #{inspect(row)}"
-      end
-    end
-    %__MODULE__{count: map_size(slots), data: records}
+    {rev, owner} =
+      Enum.reduce(Enum.sort(slots), {[], nil}, fn
+        {slot, {material, {birth, occurrence} = o}} = row, {acc, cur_owner}
+        when is_integer(slot) and slot in 0..511 and is_integer(material) and material in 1..65_535 and
+               is_integer(birth) and birth in 0..18_446_744_073_709_551_615 and
+               is_integer(occurrence) and occurrence in 0..4_294_967_295 ->
+          {[MmoContracts.Voxel.Refined.slot_record(row) | acc], merge_single_owner(cur_owner, o)}
+
+        row, _ ->
+          raise ArgumentError, "invalid refined slot: #{inspect(row)}"
+      end)
+
+    %__MODULE__{count: map_size(slots), data: IO.iodata_to_binary(Enum.reverse(rev)), owner: owner}
   end
   def from_map(_), do: raise(ArgumentError, "refined slots require a map with at most 512 entries")
 
@@ -37,8 +39,8 @@ defmodule VoxelRegion.RefinedSlots do
   def from_records(data) when is_binary(data) and rem(byte_size(data), 16) == 0 do
     count = div(byte_size(data), 16)
     if count > 512, do: raise(ArgumentError, "refined slots exceed 512 entries: #{count}")
-    validate_sorted_records(data, -1)
-    %__MODULE__{count: count, data: :binary.copy(data)}
+    owner = validate_sorted_records(data, -1, nil)
+    %__MODULE__{count: count, data: :binary.copy(data), owner: owner}
   end
 
   def from_records(_), do: raise(ArgumentError, "refined slots records must be a 16-byte aligned binary")
@@ -46,14 +48,19 @@ defmodule VoxelRegion.RefinedSlots do
   @doc "VXP3 紧凑细化槽单遍校验并构造合法槽：校验槽号严格升序与调色板界，零二次扫描与冗余拷贝。"
   def from_vxp3_packed(bin, owners, mats, ow, mw)
       when is_binary(bin) and is_tuple(owners) and is_tuple(mats) and ow in [1, 2, 4] and mw in [1, 2] do
-    {rev, count} = unpack_vxp3(bin, -1, owners, mats, tuple_size(owners), tuple_size(mats), ow, mw, [], 0)
+    {rev, count, owner} = unpack_vxp3(bin, -1, owners, mats, tuple_size(owners), tuple_size(mats), ow, mw, [], 0, nil)
     if count > 512, do: raise(ArgumentError, "refined slots exceed 512 entries: #{count}")
-    %__MODULE__{count: count, data: IO.iodata_to_binary(Enum.reverse(rev))}
+    %__MODULE__{count: count, data: IO.iodata_to_binary(Enum.reverse(rev)), owner: owner}
   end
 
-  defp unpack_vxp3(<<>>, _prev, _owners, _mats, _oc, _mc, _ow, _mw, acc, count), do: {acc, count}
+  defp merge_single_owner(nil, o), do: o
+  defp merge_single_owner(o, o), do: o
+  defp merge_single_owner(_, _), do: :multi
 
-  defp unpack_vxp3(<<slot::16-little, rest::binary>>, prev, owners, mats, oc, mc, ow, mw, acc, count)
+  defp unpack_vxp3(<<>>, _prev, _owners, _mats, _oc, _mc, _ow, _mw, acc, count, owner),
+    do: {acc, count, owner}
+
+  defp unpack_vxp3(<<slot::16-little, rest::binary>>, prev, owners, mats, oc, mc, ow, mw, acc, count, cur_owner)
        when slot > prev and slot <= 511 do
     {mi, rest} = read_uint(rest, mw)
     {oi, rest} = read_uint(rest, ow)
@@ -64,19 +71,21 @@ defmodule VoxelRegion.RefinedSlots do
 
     mat = elem(mats, mi)
     if mat < 1, do: raise(ArgumentError, "invalid material id #{mat} in VXP3 refined slot")
-    {birth, occ} = elem(owners, oi)
+    {birth, occ} = o = elem(owners, oi)
     record = <<slot::16-little, mat::16-little, birth::64-little, occ::32-little>>
-    unpack_vxp3(rest, slot, owners, mats, oc, mc, ow, mw, [record | acc], count + 1)
+    unpack_vxp3(rest, slot, owners, mats, oc, mc, ow, mw, [record | acc], count + 1, merge_single_owner(cur_owner, o))
   end
 
-  defp unpack_vxp3(_, prev, _, _, _, _, _, _, _, _),
+  defp unpack_vxp3(_, prev, _, _, _, _, _, _, _, _, _),
     do: raise(ArgumentError, "invalid or unsorted VXP3 refined slot after #{prev}")
 
   defp read_uint(<<v::8, rest::binary>>, 1), do: {v, rest}
   defp read_uint(<<v::16-little, rest::binary>>, 2), do: {v, rest}
   defp read_uint(<<v::32-little, rest::binary>>, 4), do: {v, rest}
 
-  @doc "直接按二进制布局把去重后的部件归属写入集合，避免经 Enumerable 逐槽解包分配。"
+  @doc "直接按单归属缓存或二进制布局把去重后的部件归属写入集合，避免经 Enumerable 逐槽解包分配。"
+  def owners_into(%__MODULE__{count: 0}, acc), do: acc
+  def owners_into(%__MODULE__{owner: {_, _} = o}, acc), do: MapSet.put(acc, o)
   def owners_into(%__MODULE__{data: data}, acc), do: scan_owners(data, nil, nil, acc)
 
   @doc "单宏格内全部细化槽的唯一部件归属集合。"
@@ -90,17 +99,18 @@ defmodule VoxelRegion.RefinedSlots do
   defp scan_owners(<<_::32, birth::64-little, occ::32-little, rest::binary>>, _lb, _lo, acc),
     do: scan_owners(rest, birth, occ, MapSet.put(acc, {birth, occ}))
 
-  defp validate_sorted_records(<<>>, _prev), do: :ok
+  defp validate_sorted_records(<<>>, _prev, owner), do: owner
 
   defp validate_sorted_records(
-         <<slot::16-little, material::16-little, _birth::64-little, _occ::32-little, rest::binary>>,
-         prev
+         <<slot::16-little, material::16-little, birth::64-little, occ::32-little, rest::binary>>,
+         prev,
+         cur_owner
        )
        when slot > prev and slot <= 511 and material >= 1 do
-    validate_sorted_records(rest, slot)
+    validate_sorted_records(rest, slot, merge_single_owner(cur_owner, {birth, occ}))
   end
 
-  defp validate_sorted_records(bad, prev),
+  defp validate_sorted_records(bad, prev, _owner),
     do: raise(ArgumentError, "invalid or unsorted refined record after slot #{prev}: #{inspect(binary_part(bad, 0, min(16, byte_size(bad))))}")
 
   @doc "合法值的槽数，不扫描记录。"

@@ -1225,22 +1225,41 @@ defmodule MmoContracts.Voxel.Codec do
   end
 
   @doc "接纳原始body的binary或iodata，在唯一边界物化后生成头与原zlib正文。"
-  def encode_payload(level, {x, y, z}, seq, content_version, raw_body, version \\ 4)
-      when is_binary(raw_body) or is_list(raw_body) do
+  def encode_payload(level, {x, y, z} = region, seq, content_version, raw_body, version \\ 4)
+      when (is_binary(raw_body) or is_list(raw_body)) and is_integer(x) and is_integer(y) and
+             is_integer(z) do
     raw_bytes = IO.iodata_length(raw_body)
-
-    # 写端与解码同界：超出 Payload.max_body_bytes/1 的 body 写出后读不回，显式拒绝。
-    if raw_bytes > MmoContracts.Voxel.Payload.max_body_bytes(version),
-      do:
-        raise(
-          ArgumentError,
-          "VXR#{version} raw body #{raw_bytes} B exceeds format capacity"
-        )
+    check_payload_body_capacity!(version, raw_bytes)
 
     raw_body = IO.iodata_to_binary(raw_body)
     body = :zlib.compress(raw_body)
 
     # 与 compressed_prefix_bytes/1 同一 zlib 流（OTP :zlib.compress/1 = deflateInit(:default) 后一次 :finish）。
+    pack_encoded_payload(
+      level,
+      region,
+      seq,
+      content_version,
+      version,
+      raw_bytes,
+      body_hash(raw_body),
+      body
+    )
+  end
+
+  @doc "按 VXR4..VXRF 唯一头布局封装已压缩的 zlib 正文与原始正文 MD5 内容 hash。"
+  def pack_encoded_payload(
+        level,
+        {x, y, z},
+        seq,
+        content_version,
+        version,
+        raw_bytes,
+        hash,
+        body
+      )
+      when is_integer(raw_bytes) and raw_bytes >= 0 and is_integer(hash) and is_binary(body) do
+    check_payload_body_capacity!(version, raw_bytes)
 
     magic =
       case version do
@@ -1258,9 +1277,18 @@ defmodule MmoContracts.Voxel.Codec do
       end
 
     <<magic::binary, version::32-little, level::8, x::32-little-signed, y::32-little-signed,
-      z::32-little-signed, seq::64-little, content_version::64-little,
-      body_hash(raw_body)::64-little, 1::8, raw_bytes::32-little, byte_size(body)::32-little,
-      body::binary>>
+      z::32-little-signed, seq::64-little, content_version::64-little, hash::64-little, 1::8,
+      raw_bytes::32-little, byte_size(body)::32-little, body::binary>>
+  end
+
+  defp check_payload_body_capacity!(version, raw_bytes) do
+    # 写端与解码同界：超出 Payload.max_body_bytes/1 的 body 写出后读不回，显式拒绝。
+    if raw_bytes > MmoContracts.Voxel.Payload.max_body_bytes(version),
+      do:
+        raise(
+          ArgumentError,
+          "VXR#{version} raw body #{raw_bytes} B exceeds format capacity"
+        )
   end
 
   @doc """

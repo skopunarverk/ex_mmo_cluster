@@ -217,4 +217,45 @@ defmodule MmoContracts.PayloadCanonicalEncodingTest do
       maps
     ])
   end
+
+  test "R6: Structure.encode_iodata、Payload.encode_iodata 与 Codec.pack_encoded_payload 零展平契约等价且校验严格" do
+    alias MmoContracts.Voxel.Structure
+
+    occ_ok = <<257::16-little>> <> :binary.copy(<<0::16-little>>, 4095)
+    faces_ok = :binary.copy(<<11::16-little>>, 4096 * 6)
+    dir_grid = occ_ok <> faces_ok
+
+    assert Structure.valid?(occ_ok)
+    assert Structure.valid?(dir_grid)
+    refute Structure.valid?(<<256::16-little>> <> :binary.copy(<<257::16-little>>, 4095))
+    refute Structure.valid?(<<512::16-little>> <> :binary.copy(<<257::16-little>>, 4095))
+    refute Structure.valid?(:binary.copy(<<1::16-little>>, 4096))
+    refute Structure.valid?(occ_ok <> <<256::16-little>> <> :binary.copy(<<0::16-little>>, 4096 * 6 - 1))
+
+    grids = %{42 => dir_grid, 3 => occ_ok}
+    io = Structure.encode_iodata(grids)
+    assert is_list(io)
+    assert IO.iodata_to_binary(io) == Structure.encode(grids)
+
+    {base_p, overrides} = packed_fixture()
+    p = %{base_p | level: 1, region: {5, 1, -5}, structure: grids}
+    {raw_io, version} = Payload.encode_iodata(p, overrides, 99, 77)
+    assert version == 6
+    raw_bin = IO.iodata_to_binary(raw_io)
+    packed =
+      Codec.pack_encoded_payload(
+        1,
+        {5, 1, -5},
+        99,
+        77,
+        version,
+        byte_size(raw_bin),
+        Codec.body_hash(raw_bin),
+        :zlib.compress(raw_bin)
+      )
+
+    assert packed == Payload.encode(p, overrides, 99, 77)
+    assert {:ok, decoded} = Payload.decode(packed)
+    assert decoded.structure == grids
+  end
 end

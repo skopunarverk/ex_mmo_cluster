@@ -69,7 +69,11 @@ defmodule VoxelRegion.World do
   # ---- API
 
   def start_link(opts),
-    do: GenServer.start_link(__MODULE__, opts, name: Keyword.get(opts, :name, @name))
+    do:
+      GenServer.start_link(__MODULE__, opts,
+        name: Keyword.get(opts, :name, @name),
+        spawn_opt: [min_heap_size: 1_048_576, min_bin_vheap_size: 524_288]
+      )
 
   def content_version(server \\ @name),
     do: VoxelRegion.World.PageLoad.call(server, :content_version)

@@ -606,6 +606,10 @@ defmodule MmoContracts.Voxel.Payload do
   def encode(%__MODULE__{} = p, overrides, seq, content_version),
     do: encode_with_details(terrain_raw(p, overrides), p, seq, content_version)
 
+  @doc "按 overrides 改写后返回未展平的 `{raw_iodata, version}`，与 `encode/4` 的未压缩正文严格一致，供流式压缩与哈希直接消费。"
+  def encode_iodata(%__MODULE__{} = p, overrides, _seq \\ 0, _content_version \\ 0),
+    do: encode_raw_iodata(terrain_raw(p, overrides), p)
+
   @doc "纯地形 VXR4 未压缩正文（格 + 规范表皮场），供页存储直接压缩落盘（DRY/SSOT）。"
   def encode_terrain_body(%__MODULE__{} = p), do: terrain_raw(p, %{})
 
@@ -762,6 +766,11 @@ defmodule MmoContracts.Voxel.Payload do
   defp refined_count(refined), do: map_size(refined)
 
   defp encode_with_details(terrain, p, seq, content_version) do
+    {raw, version} = encode_raw_iodata(terrain, p)
+    MmoContracts.Voxel.Codec.encode_payload(p.level, p.region, seq, content_version, raw, version)
+  end
+
+  defp encode_raw_iodata(terrain, p) do
     {fine, ordinary} = Map.split_with(p.instances, fn {_, i} -> Map.has_key?(i, :fine) end)
     instances = p.base_instances || ordinary
     refined = refined_input(p)
@@ -819,7 +828,7 @@ defmodule MmoContracts.Voxel.Payload do
           ]
 
         6 ->
-          MmoContracts.Voxel.Structure.encode(p.structure)
+          MmoContracts.Voxel.Structure.encode_iodata(p.structure)
 
         v when v in [5, 7] ->
           MmoContracts.Voxel.Refined.encode_iodata(refined, instances, v)
@@ -847,21 +856,18 @@ defmodule MmoContracts.Voxel.Payload do
 
     has_local_damage = Enum.any?(instances, fn {_, i} -> Map.get(i, :local_damage, false) end)
 
-    {raw, version} =
-      if map_size(fine) == 0 and not has_local_damage do
-        {raw, version}
-      else
-        [_ | base_tail] = raw
+    if map_size(fine) == 0 and not has_local_damage do
+      {raw, version}
+    else
+      [_ | base_tail] = raw
 
-        {[
-           terrain,
-           <<version::32-little, IO.iodata_length(base_tail)::32-little>>,
-           base_tail,
-           MmoContracts.Voxel.Fine.encode(fine, instances)
-         ], 15}
-      end
-
-    MmoContracts.Voxel.Codec.encode_payload(p.level, p.region, seq, content_version, raw, version)
+      {[
+         terrain,
+         <<version::32-little, IO.iodata_length(base_tail)::32-little>>,
+         base_tail,
+         MmoContracts.Voxel.Fine.encode(fine, instances)
+       ], 15}
+    end
   end
 
   defp splice_cells(cells, overrides) when map_size(overrides) == 0, do: cells

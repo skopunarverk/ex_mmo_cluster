@@ -264,14 +264,18 @@ defmodule VoxelRegion.World.WindowSnapshot do
           true ->
             adj = adjacent_missing(region, missing_coords)
 
-            Enum.reduce(table, {ref_acc, own_acc}, fn {cell, slots}, {r_acc, o_acc} ->
-              if in_any_span?(cell, adj) do
-                o_acc = Enum.reduce(slots, o_acc, fn {_, {_, owner}}, acc -> MapSet.put(acc, owner) end)
-                {Map.put(r_acc, cell, slots), o_acc}
-              else
-                {r_acc, o_acc}
-              end
-            end)
+            if adj == [] do
+              {ref_acc, own_acc}
+            else
+              Enum.reduce(table, {ref_acc, own_acc}, fn {cell, slots}, {r_acc, o_acc} ->
+                if in_any_span?(cell, adj) do
+                  o_acc = RefinedSlots.owners_into(slots, o_acc)
+                  {Map.put(r_acc, cell, slots), o_acc}
+                else
+                  {r_acc, o_acc}
+                end
+              end)
+            end
         end
       end)
 
@@ -289,9 +293,13 @@ defmodule VoxelRegion.World.WindowSnapshot do
           true ->
             adj = adjacent_missing(region, missing_coords)
 
-            Enum.reduce(table, acc, fn {cell, owner}, a ->
-              if in_any_span?(cell, adj), do: Map.put(a, cell, owner), else: a
-            end)
+            if adj == [] do
+              acc
+            else
+              Enum.reduce(table, acc, fn {cell, owner}, a ->
+                if in_any_span?(cell, adj), do: Map.put(a, cell, owner), else: a
+              end)
+            end
         end
       end)
 
@@ -309,9 +317,13 @@ defmodule VoxelRegion.World.WindowSnapshot do
           true ->
             adj = adjacent_missing(region, missing_coords)
 
-            Enum.reduce(table, acc, fn {cell, units}, a ->
-              if in_any_span?(cell, adj), do: Map.put(a, cell, units), else: a
-            end)
+            if adj == [] do
+              acc
+            else
+              Enum.reduce(table, acc, fn {cell, units}, a ->
+                if in_any_span?(cell, adj), do: Map.put(a, cell, units), else: a
+              end)
+            end
         end
       end)
 
@@ -329,10 +341,14 @@ defmodule VoxelRegion.World.WindowSnapshot do
           true ->
             adj = adjacent_missing(region, missing_coords)
 
-            Enum.reduce(table, acc, fn {{_, _, micro} = slot, val}, a ->
-              anchor_macro = elem(Prefab.macro_slot(micro), 0)
-              if in_any_span?(anchor_macro, adj), do: Map.put(a, slot, val), else: a
-            end)
+            if adj == [] do
+              acc
+            else
+              Enum.reduce(table, acc, fn {{_, _, micro} = slot, val}, a ->
+                anchor_macro = elem(Prefab.macro_slot(micro), 0)
+                if in_any_span?(anchor_macro, adj), do: Map.put(a, slot, val), else: a
+              end)
+            end
         end
       end)
 
@@ -347,8 +363,10 @@ defmodule VoxelRegion.World.WindowSnapshot do
 
     view =
       state
-      |> Map.take([:cv, :seq, :source, :material_units_per_micro, :properties, :food_receipts])
+      |> Map.take([:cv, :seq, :source, :material_units_per_micro])
       |> Map.merge(%{
+        properties: nil,
+        food_receipts: %{},
         source_state: source_view(state.source_state, keys),
         refined: refined,
         snapshot_geometry: %{},

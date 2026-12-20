@@ -275,9 +275,36 @@ defmodule VoxelRegion.World.Payloads do
 
   defp encode_input({:encode, payload, overrides, seq, cv}, limit) do
     started = System.monotonic_time(:microsecond)
-    encoded = if limit == :infinity,
-      do: {:ok, Payload.encode(payload, overrides, seq, cv)},
-      else: Payload.encode_below(payload, overrides, seq, cv, limit)
+
+    encoded =
+      if limit == :infinity do
+        {raw_iodata, version} = Payload.encode_iodata(payload, overrides, seq, cv)
+
+        if map_size(payload.structure) > 0 do
+          {raw_bytes, hash, compressed} =
+            VoxelRegion.ProjectionNative.zlib_md5_iodata(
+              raw_iodata,
+              Payload.max_body_bytes(version)
+            )
+
+          {:ok,
+           Codec.pack_encoded_payload(
+             payload.level,
+             payload.region,
+             seq,
+             cv,
+             version,
+             raw_bytes,
+             hash,
+             compressed
+           )}
+        else
+          {:ok, Codec.encode_payload(payload.level, payload.region, seq, cv, raw_iodata, version)}
+        end
+      else
+        Payload.encode_below(payload, overrides, seq, cv, limit)
+      end
+
     case encoded do
       {:ok, bytes} ->
         {:ok, header} = Codec.decode_payload_header(bytes)
@@ -454,7 +481,7 @@ defmodule VoxelRegion.World.Payloads do
         reduce_neighbor_span(Map.get(state.refined_regions, nb), region, delta, acc, fn {x, y, z}, slots, {recs, sc, rb, owns} ->
           index = (x - ox) + 66 * ((y - oy) + 66 * (z - oz))
           bin = RefinedSlots.sorted_records(slots)
-          owns = Enum.reduce(slots, owns, fn {_, {_, owner}}, s -> MapSet.put(s, owner) end)
+          owns = RefinedSlots.owners_into(slots, owns)
           {Map.put(recs, index, {RefinedSlots.size(slots), bin}), sc + RefinedSlots.size(slots), rb + byte_size(bin), owns}
         end)
       end)

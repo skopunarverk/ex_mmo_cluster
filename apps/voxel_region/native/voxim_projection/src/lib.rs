@@ -7,7 +7,8 @@
 //!    将 64 个 chunk 投影为 `16³` 或 `128³` 增强 u8 碰撞占用，输出与 `VoxelRegion.CollisionSource` 逐字节一致。
 
 mod fine;
-use rustler::{Binary, Env, Error, NifResult, OwnedBinary};
+use flate2::{write::ZlibEncoder, Compression};
+use rustler::{types::list::ListIterator, Binary, Env, Error, NifResult, OwnedBinary, Term};
 
 const EDGE: i32 = 16;
 const MICRO: usize = 8;
@@ -766,6 +767,234 @@ fn project_region_body<'a>(
     Ok(out)
 }
 
+#[rustler::nif(schedule = "DirtyCpu")]
+fn zlib_md5_iodata<'a>(
+    env: Env<'a>,
+    iodata: Term<'a>,
+    max_bytes: usize,
+) -> NifResult<(u32, u64, Binary<'a>)> {
+    let (raw_len, md5_u64, compressed) = compress_and_md5_iodata_term(iodata, max_bytes)?;
+    Ok((raw_len, md5_u64, to_binary(env, &compressed)?))
+}
+
+const MD5_S: [u32; 64] = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9,
+    14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15,
+    21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+];
+
+const MD5_K: [u32; 64] = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+];
+
+struct Md5State {
+    state: [u32; 4],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Md5State {
+    fn new() -> Self {
+        Self {
+            state: [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    #[inline]
+    fn process_block(state: &mut [u32; 4], block: &[u8; 64]) {
+        let mut m = [0u32; 16];
+        for (i, chunk) in block.chunks_exact(4).enumerate() {
+            m[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        let [mut a, mut b, mut c, mut d] = *state;
+        for i in 0..64 {
+            let (f, g) = if i < 16 {
+                ((b & c) | (!b & d), i)
+            } else if i < 32 {
+                ((d & b) | (!d & c), (5 * i + 1) & 15)
+            } else if i < 48 {
+                (b ^ c ^ d, (3 * i + 5) & 15)
+            } else {
+                (c ^ (b | !d), (7 * i) & 15)
+            };
+            let tmp = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(
+                a.wrapping_add(f)
+                    .wrapping_add(MD5_K[i])
+                    .wrapping_add(m[g])
+                    .rotate_left(MD5_S[i]),
+            );
+            a = tmp;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes += data.len() as u64;
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::process_block(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let block: &[u8; 64] = data[..64].try_into().unwrap();
+            Self::process_block(&mut self.state, block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finish_digest(mut self) -> [u8; 16] {
+        let bits = self.total_bytes.wrapping_mul(8).to_le_bytes();
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            Self::process_block(&mut self.state, &self.buf);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bits);
+        Self::process_block(&mut self.state, &self.buf);
+
+        let mut out = [0u8; 16];
+        for (i, w) in self.state.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    fn finish_u64_le(self) -> u64 {
+        let d = self.finish_digest();
+        u64::from_le_bytes(d[..8].try_into().unwrap())
+    }
+}
+
+struct ZlibMd5Sink {
+    md5: Md5State,
+    zlib: ZlibEncoder<Vec<u8>>,
+    stage: Vec<u8>,
+    total: usize,
+    max_bytes: usize,
+}
+
+impl ZlibMd5Sink {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            md5: Md5State::new(),
+            zlib: ZlibEncoder::new(Vec::with_capacity(64 * 1024), Compression::default()),
+            stage: Vec::with_capacity(64 * 1024),
+            total: 0,
+            max_bytes,
+        }
+    }
+
+    fn flush_stage(&mut self) -> Result<(), Error> {
+        if !self.stage.is_empty() {
+            use std::io::Write;
+            self.md5.update(&self.stage);
+            self.zlib.write_all(&self.stage).map_err(|_| Error::BadArg)?;
+            self.stage.clear();
+        }
+        Ok(())
+    }
+
+    fn push_slice(&mut self, slice: &[u8]) -> Result<(), Error> {
+        if slice.is_empty() {
+            return Ok(());
+        }
+        self.total = self.total.checked_add(slice.len()).ok_or(Error::BadArg)?;
+        if self.total > self.max_bytes || self.total > u32::MAX as usize {
+            return Err(Error::BadArg);
+        }
+        use std::io::Write;
+        let mut rest = slice;
+        if !self.stage.is_empty() {
+            let take = (64 * 1024 - self.stage.len()).min(rest.len());
+            self.stage.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            if self.stage.len() == 64 * 1024 {
+                self.flush_stage()?;
+            }
+        }
+        let mut chunks = rest.chunks_exact(64 * 1024);
+        for block in &mut chunks {
+            self.md5.update(block);
+            self.zlib.write_all(block).map_err(|_| Error::BadArg)?;
+        }
+        self.stage.extend_from_slice(chunks.remainder());
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(u32, u64, Vec<u8>), Error> {
+        self.flush_stage()?;
+        let compressed = self.zlib.finish().map_err(|_| Error::BadArg)?;
+        Ok((self.total as u32, self.md5.finish_u64_le(), compressed))
+    }
+}
+
+enum IodataFrame<'a> {
+    Term(Term<'a>),
+    Iter(ListIterator<'a>),
+}
+
+fn compress_and_md5_iodata_term<'a>(
+    root: Term<'a>,
+    max_bytes: usize,
+) -> Result<(u32, u64, Vec<u8>), Error> {
+    let mut sink = ZlibMd5Sink::new(max_bytes);
+    let mut stack = vec![IodataFrame::Term(root)];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            IodataFrame::Term(t) => {
+                if t.is_binary() {
+                    let b: Binary<'a> = t.decode()?;
+                    sink.push_slice(b.as_slice())?;
+                } else if t.is_empty_list() {
+                    continue;
+                } else if t.is_list() {
+                    let iter: ListIterator<'a> = t.decode()?;
+                    stack.push(IodataFrame::Iter(iter));
+                } else {
+                    let byte: u8 = t.decode()?;
+                    sink.push_slice(&[byte])?;
+                }
+            }
+            IodataFrame::Iter(mut iter) => {
+                if let Some(next) = iter.next() {
+                    stack.push(IodataFrame::Iter(iter));
+                    stack.push(IodataFrame::Term(next));
+                }
+            }
+        }
+    }
+    sink.finish()
+}
+
 rustler::init!("Elixir.VoxelRegion.ProjectionNative");
 
 #[cfg(test)]
@@ -848,5 +1077,45 @@ mod tests {
             );
             assert_eq!(got, *exp);
         }
+    }
+
+    #[test]
+    fn streaming_md5_and_zlib_sink_match_rfc1321_and_enforce_capacity() {
+        use flate2::read::ZlibDecoder;
+        use std::io::Read;
+
+        let hex = |d: [u8; 16]| -> String { d.iter().map(|b| format!("{:02x}", b)).collect() };
+        assert_eq!(hex(Md5State::new().finish_digest()), "d41d8cd98f00b204e9800998ecf8427e");
+
+        let mut m_abc = Md5State::new();
+        m_abc.update(b"abc");
+        assert_eq!(hex(m_abc.finish_digest()), "900150983cd24fb0d6963f7d28e17f72");
+
+        let mut m_alpha = Md5State::new();
+        m_alpha.update(b"abcdefghij");
+        m_alpha.update(b"klmnopqrstuvwxyz");
+        assert_eq!(hex(m_alpha.finish_digest()), "c3fcd3d76192e4007dfb496cca67e13b");
+
+        let mut sink = ZlibMd5Sink::new(300_000);
+        let big = vec![0x5au8; 200_000];
+        sink.push_slice(b"head").unwrap();
+        sink.push_slice(&big).unwrap();
+        sink.push_slice(b"tail").unwrap();
+        let (len, h, compressed) = sink.finish().unwrap();
+        assert_eq!(len, 200_008);
+
+        let mut dec = ZlibDecoder::new(&compressed[..]);
+        let mut roundtrip = Vec::new();
+        dec.read_to_end(&mut roundtrip).unwrap();
+        assert_eq!(roundtrip.len(), 200_008);
+        assert_eq!(&roundtrip[..4], b"head");
+        assert_eq!(&roundtrip[200_004..], b"tail");
+
+        let mut m_all = Md5State::new();
+        m_all.update(&roundtrip);
+        assert_eq!(h, m_all.finish_u64_le());
+
+        let mut small_cap = ZlibMd5Sink::new(10);
+        assert!(small_cap.push_slice(&[0u8; 11]).is_err());
     }
 }

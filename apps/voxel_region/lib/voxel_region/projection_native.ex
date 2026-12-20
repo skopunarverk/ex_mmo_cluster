@@ -17,6 +17,11 @@ defmodule VoxelRegion.ProjectionNative do
           {non_neg_integer(), binary()}
   def encode_epoch_chunks(_chunks), do: :erlang.nif_error(:nif_not_loaded)
 
+  @doc "单趟流式遍历 iodata，同步计算 RFC-1321 MD5 前 8 字节小端 u64 与 RFC-1950 zlib 压缩正文；超出 `max_bytes` 显式抛出 `ArgumentError`。"
+  @spec zlib_md5_iodata(iodata(), non_neg_integer()) ::
+          {non_neg_integer(), non_neg_integer(), binary()}
+  def zlib_md5_iodata(_iodata, _max_bytes), do: :erlang.nif_error(:nif_not_loaded)
+
   @doc "将解压后的 L0 region body 投影为 64 个 `{dx, dy, dz, n, cells_binary}` 碰撞块。"
   @spec project_region_body(
           non_neg_integer(),

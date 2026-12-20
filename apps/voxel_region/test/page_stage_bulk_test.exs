@@ -332,4 +332,98 @@ defmodule VoxelRegion.PageStageBulkTest do
     assert st_dmg2.damage[k1].hp == 20.0
     assert st_dmg2.pages.unit_damage == %{{:chunk, :damage, {0, 0, 0}} => MapSet.new([k1, k2])}
   end
+
+  test "R6: ProjectionNative.zlib_md5_iodata 流式压缩哈希、批量 liquid/overlay 装页及 Thermal.touch_loaded 被动行快路径严格等价" do
+    alias MmoContracts.Voxel.{Codec, Payload, Skins, Structure}
+    alias VoxelRegion.ProjectionNative
+    alias VoxelRegion.World.{Payloads, Thermal}
+
+    # 1) 流式 iodata（含嵌套列表、单字节整数、空二进制与大二进制块）MD5 + SIMD zlib 与 OTP 解码逐字节一致，超限显式失败
+    occ = <<257::16-little>> <> :binary.copy(<<0::16-little>>, 4095)
+    grid = occ <> :binary.copy(<<11::16-little>>, 4096 * 6)
+    nested_io = [<<>>, [65, <<1, 2, 3>>], [Structure.encode_iodata(%{1 => grid, 9 => occ})]]
+    expected_raw = IO.iodata_to_binary(nested_io)
+
+    {raw_len, md5_u64, z_bin} = ProjectionNative.zlib_md5_iodata(nested_io, byte_size(expected_raw))
+    assert raw_len == byte_size(expected_raw)
+    assert md5_u64 == Codec.body_hash(expected_raw)
+
+    packed = Codec.pack_encoded_payload(2, {5, 1, -5}, 10, 20, 6, raw_len, md5_u64, z_bin)
+    assert {:ok, _hdr, unpacked} = Codec.decode_payload_body(packed)
+    assert unpacked == expected_raw
+    assert_raise ArgumentError, fn -> ProjectionNative.zlib_md5_iodata(nested_io, raw_len - 1) end
+
+    # Payloads.encode_reply 对带 structure 的粗层载荷走流式压缩后与 Payload.decode 完整往返一致
+    coarse_p =
+      %Payload{level: 2, region: {5, 1, -5}, cells: :binary.copy(<<0, 0>>, 66 * 66 * 66), structure: %{7 => grid}}
+      |> Payload.admit()
+
+    job = %{
+      input: {:encode_with_bases, coarse_p, %{}, [], 88, 99},
+      seq: 88,
+      cv: 99,
+      client_version: 0,
+      item: %{level: 2, region: {5, 1, -5}, have_seq: 0, have_hash: 0},
+      transactions: :region
+    }
+
+    assert {{:payload, 2, {5, 1, -5}, served_bytes}, {_b, hdr}} = Payloads.encode_reply(job)
+    assert {:ok, served_decoded} = Payload.decode(served_bytes)
+    assert served_decoded.structure == %{7 => grid}
+    assert hdr.seq == 88
+
+    # 2) put_liquid_loaded（单区、跨区与 0 删除）与逐格 put_liquid 等价且零判脏
+    liq_a = %{{1, 2, 3} => 500, {15, 15, 15} => 800}
+    liq_b = %{{-1, 0, -1} => 300, {1, 2, 3} => 0}
+
+    s_liq_inc =
+      base_state()
+      |> Canonical.put_liquid(liq_a)
+      |> Canonical.put_liquid(liq_b)
+      |> Map.merge(%{page_dirty: MapSet.new(), written: MapSet.new()})
+
+    s_liq_bulk =
+      base_state()
+      |> Canonical.put_liquid_loaded(liq_a)
+      |> Canonical.put_liquid_loaded(liq_b)
+
+    assert s_liq_bulk.liquid_units == s_liq_inc.liquid_units
+    assert s_liq_bulk.liquid_regions == s_liq_inc.liquid_regions
+    assert s_liq_bulk.page_dirty == MapSet.new()
+
+    # 3) Thermal.touch_loaded：静息被动行不唤醒、覆盖已记录旧热键时精确移除，真实热/燃/电行精确激活
+    props = VoxelRegion.World.Catalogs.load_properties(property_catalog_path: Path.expand("../../../deploy/gameplay/qinglan/properties.json", __DIR__))
+    passive_stale = %{granularity: 0, micro: {8, 8, 8}, incarnation: 0, owner: {0, 0}, material: 1, hp: 100.0}
+    k_stale = VoxelRegion.Damage.key(passive_stale)
+    passive_other = %{granularity: 0, micro: {24, 8, 8}, incarnation: 0, owner: {0, 0}, material: 1, hp: 100.0}
+    hot_row = %{granularity: 0, micro: {40, 8, 8}, incarnation: 0, owner: {0, 0}, material: 1, hp: 100.0, temperature_kelvin: 600.0}
+
+    th_state =
+      base_state()
+      |> Map.merge(%{
+        material_units_per_micro: 1000,
+        properties: props,
+        thermal_timer: :existing_timer,
+        thermal_run: nil,
+        thermal: %{active: false, sources: %{}, config: %{"ambient_kelvin" => 293.15, "tolerance_kelvin" => 0.5}},
+        thermal_work: %{
+          hot_rows: %{k_stale => [{1, 1, 1}]},
+          hot: MapSet.new([{1, 1, 1}]),
+          burning: %{k_stale => [{1, 1, 1}]},
+          electric: MapSet.new(),
+          pending: MapSet.new(),
+          due: MapSet.new()
+        }
+      })
+
+    after_passive = Thermal.touch_loaded(th_state, [passive_stale, passive_other])
+    assert after_passive.thermal.active == false
+    assert after_passive.thermal_work.hot_rows == %{}
+    assert after_passive.thermal_work.burning == %{}
+
+    after_hot = Thermal.touch_loaded(after_passive, [hot_row])
+    assert after_hot.thermal.active == true
+    assert Map.has_key?(after_hot.thermal_work.hot_rows, VoxelRegion.Damage.key(hot_row))
+    assert MapSet.member?(after_hot.thermal_work.hot, {5, 1, 1})
+  end
 end

@@ -7,6 +7,7 @@ edition = "2021"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 rustler = "=0.37.3"
 
 [profile.release]

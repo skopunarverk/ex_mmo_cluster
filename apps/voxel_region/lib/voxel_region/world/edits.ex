@@ -83,14 +83,17 @@ defmodule VoxelRegion.World.Edits do
   def put_overlay_loaded(state, _level, cells) when map_size(cells) == 0, do: state
 
   def put_overlay_loaded(state, level, cells) do
-    {overlay, buckets} =
-      Enum.reduce(cells, {state.overlay, %{}}, fn {{x, y, z} = cell, value}, {ov, buckets} ->
+    existing = state.overlay
+    empty_ov? = map_size(existing) == 0
+
+    {delta, buckets} =
+      Enum.reduce(cells, {%{}, %{}}, fn {{x, y, z} = cell, value}, {delta, buckets} ->
         key = {level, cell}
 
-        if Map.get(ov, key) == value do
-          {ov, buckets}
+        if not empty_ov? and Map.get(existing, key) == value do
+          {delta, buckets}
         else
-          ov = Map.put(ov, key, value)
+          delta = Map.put(delta, key, value)
           rx = bsr(x, 6)
           ry = bsr(y, 6)
           rz = bsr(z, 6)
@@ -111,13 +114,15 @@ defmodule VoxelRegion.World.Edits do
               end)
             end
 
-          {ov, buckets}
+          {delta, buckets}
         end
       end)
 
-    if map_size(buckets) == 0 do
+    if map_size(delta) == 0 do
       state
     else
+      overlay = if empty_ov?, do: delta, else: Map.merge(existing, delta)
+
       overlay_regions =
         Enum.reduce(buckets, state.overlay_regions, fn {rkey, list}, acc ->
           set = MapSet.new(list)

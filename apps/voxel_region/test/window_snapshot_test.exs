@@ -1067,6 +1067,56 @@ defmodule VoxelRegion.WindowSnapshotTest do
            "freeze_properties_view 随宏格数线性暴涨: small=#{small_reds} large=#{large_reds}"
   end
 
+  test "R6: freeze_view(include_properties: false) 剥离无关大表且邻区边界微格归属提取不随微格槽数线性扫描" do
+    alias MmoContracts.Voxel.Payload
+    alias VoxelRegion.RefinedSlots
+    alias VoxelRegion.World.Canonical
+
+    owner = {77, 0}
+    base_cells = :binary.copy(<<0, 0>>, 66 * 66 * 66)
+    base_r0 = %Payload{level: 0, region: {0, 0, 0}, cells: base_cells, format_version: 4} |> Payload.admit()
+    base_r1 = %Payload{level: 0, region: {1, 0, 0}, cells: base_cells, format_version: 4} |> Payload.admit()
+
+    make_world = fn slot_count ->
+      slots =
+        for s <- 0..(slot_count - 1), into: %{}, do: {s, {11, owner}}
+
+      # 放在邻区 {1, 0, 0} 贴近 {0, 0, 0} 的 1 格边界 x = 64（共 40 个边界宏格）
+      border_refined =
+        for y <- 0..39, into: %{}, do: {{64, y, 0}, RefinedSlots.from_map(slots)}
+
+      %{
+        empty()
+        | seq: 12,
+          properties: %{huge_catalog: :should_not_copy},
+          food_receipts: %{999 => :should_not_copy},
+          instances: %{owner => %{definition_id: <<1::256>>, anchor: {512, 0, 0}, orientation: 0, parent_id: {0, 0}}},
+          prefabs: %{<<1::256>> => %{presentation_bindings: []}},
+          region_bases: %{{0, {0, 0, 0}} => base_r0, {0, {1, 0, 0}} => base_r1}
+      }
+      |> Map.merge(%{component_cache: %{}, snapshots: MapSet.new([{0, {0, 0, 0}}, {0, {1, 0, 0}}])})
+      |> Canonical.put_refined_loaded(border_refined)
+    end
+
+    box = {{0, 0, 0}, {1, 1, 1}}
+    w2 = make_world.(2)
+    w512 = make_world.(512)
+
+    view2 = WindowSnapshot.freeze_view(w2, box, include_properties: false)
+    assert view2.properties == nil
+    assert view2.food_receipts == %{}
+
+    reds_2 = reductions(fn -> WindowSnapshot.freeze_view(w2, box, include_properties: false) end)
+    reds_512 = reductions(fn -> WindowSnapshot.freeze_view(w512, box, include_properties: false) end)
+    assert reds_512 < reds_2 * 3 + 2_000,
+           "freeze_collision_view 邻区微格归属随槽数线性暴涨: slots2=#{reds_2} slots512=#{reds_512}"
+
+    reds_pay_2 = reductions(fn -> Payloads.with_refined(w2, base_r0) end)
+    reds_pay_512 = reductions(fn -> Payloads.with_refined(w512, base_r0) end)
+    assert reds_pay_512 < reds_pay_2 * 3 + 2_000,
+           "Payloads.with_refined 邻区微格归属随槽数线性暴涨: slots2=#{reds_pay_2} slots512=#{reds_pay_512}"
+  end
+
   defp transfer(cursor, view \\ %{}, max_words \\ 0) do
     case WindowSnapshot.next(cursor) do
       :done ->

@@ -227,17 +227,48 @@ defmodule VoxelRegion.World.Canonical do
   def put_liquid_loaded(state, changes) when map_size(changes) == 0, do: state
 
   def put_liquid_loaded(state, changes) do
-    {units, regions} =
-      Enum.reduce(changes, {state.liquid_units, state.liquid_regions}, fn
-        {cell, 0}, {u, r} ->
-          {Map.delete(u, cell), put_region_cell(r, region_of(cell), cell, %{})}
+    case single_positive_liquid_region(:maps.iterator(changes), nil) do
+      {:ok, region} ->
+        units =
+          if map_size(state.liquid_units) == 0,
+            do: changes,
+            else: Map.merge(state.liquid_units, changes)
 
-        {cell, quantity}, {u, r} ->
-          region = region_of(cell)
-          {Map.put(u, cell, quantity), Map.update(r, region, %{cell => quantity}, &Map.put(&1, cell, quantity))}
-      end)
+        regions =
+          Map.update(state.liquid_regions, region, changes, &Map.merge(&1, changes))
 
-    %{state | liquid_units: units, liquid_regions: regions}
+        %{state | liquid_units: units, liquid_regions: regions}
+
+      :fallback ->
+        {units, regions} =
+          Enum.reduce(changes, {state.liquid_units, state.liquid_regions}, fn
+            {cell, 0}, {u, r} ->
+              {Map.delete(u, cell), put_region_cell(r, region_of(cell), cell, %{})}
+
+            {cell, quantity}, {u, r} ->
+              region = region_of(cell)
+              {Map.put(u, cell, quantity), Map.update(r, region, %{cell => quantity}, &Map.put(&1, cell, quantity))}
+          end)
+
+        %{state | liquid_units: units, liquid_regions: regions}
+    end
+  end
+
+  defp single_positive_liquid_region(iter, current) do
+    case :maps.next(iter) do
+      :none ->
+        {:ok, current}
+
+      {cell, quantity, next} when is_integer(quantity) and quantity > 0 ->
+        reg = region_of(cell)
+
+        if current == nil or current == reg,
+          do: single_positive_liquid_region(next, reg),
+          else: :fallback
+
+      _ ->
+        :fallback
+    end
   end
 
   @doc "这些 L0 区域内的 `{宏格, 数量}`。"
