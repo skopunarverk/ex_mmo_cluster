@@ -31,6 +31,42 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
     def close(pid, identity, reason), do: send(pid, {:closed, identity, reason})
   end
 
+  # 只测试：挂起真实 NIF 前的构建调用，积分与几何查询仍用生产内核。
+  defmodule SlowWindowNative do
+    alias SceneServer.Native.VoximMovement, as: Native
+    defdelegate new_world(), to: Native
+    defdelegate world_stats(world), to: Native
+    defdelegate kinematic_dv_bound(world), to: Native
+    defdelegate query_bounds(profile, state, impulse, kinematic), to: Native
+    defdelegate constrain_travel(previous, next, bounds), to: Native
+    defdelegate find_spawn(world, profile, probe, min_y), to: Native
+    defdelegate recover_geometry(world, profile, state, bounds, time), to: Native
+    defdelegate step_characters(world, profile, characters), to: Native
+
+    def set_chunks(world, operations) do
+      if observer = Application.get_env(:scene_server, :slow_window_observer) do
+        send(observer, {:window_build_blocked, self()})
+        receive do: (:continue_window_build -> :ok)
+      end
+
+      Native.set_chunks(world, operations)
+    end
+  end
+
+  # 只测试：挂起目标 owner 的身体 claim，存储所有权与保存仍调用本测试的真实内存适配器。
+  defmodule HeldClaimStore do
+    def claim(cid, epoch, opts) do
+      send(Keyword.fetch!(opts, :observer), {:claim_blocked, self()})
+
+      receive do
+        {:continue_claim, :ok} -> MmoTest.BodyStore.claim(cid, epoch, opts)
+        {:continue_claim, :stale_owner} -> {:error, :stale_owner}
+      end
+    end
+
+    defdelegate save(cid, epoch, snapshot, opts), to: MmoTest.BodyStore
+  end
+
   # 同一进程既是 Scene 的 world_ref（初始快照）也是流送窗口的 authority（`VoxelRegion.World` 的 prepare / canonical_snapshot 调用形状）；
   # 身体消息转给测试进程。
   defmodule Source do
@@ -42,6 +78,9 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
     def canonical_snapshot_and_subscribe(pid, box, subscriber, ref, _include_chunks \\ true),
       do: GenServer.call(pid, {:canonical_snapshot, box, subscriber, ref, true})
 
+    # 本文件的静态地面没有事务，非流送移交的同一零前缀没有后续增量。
+    def canonical_deltas_after(_pid, 0), do: []
+
     def ensure(_state, _level, _region), do: :ok
 
     def world_call(:hold_windows, _, state), do: {:reply, :ok, Map.put(state, :hold, true)}
@@ -49,13 +88,19 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
     def world_call(:window_contributions, _, state),
       do: {:reply, Map.get(state, :window_contributions, %{}), state}
 
+    def world_call({:window_properties, properties}, _, state),
+      do: {:reply, :ok, Map.put(state, :window_properties, properties)}
+
     def world_call(:release_windows, _, state) do
-      for {subscriber, ref, box} <- Map.get(state, :held_windows, []),
-          do:
-            send(
-              subscriber,
-              {:canonical_snapshot, ref, SceneServer.Movement.ReviveRelocationTest.snapshot(box)}
-            )
+      for {subscriber, ref, box} <- Map.get(state, :held_windows, []) do
+        send(
+          subscriber,
+          {:canonical_snapshot, ref, SceneServer.Movement.ReviveRelocationTest.snapshot(box)}
+        )
+
+        if properties = Map.get(state, :window_properties),
+          do: send(subscriber, {:canonical_window_properties, ref, properties, box})
+      end
 
       {:reply, :ok, Map.merge(state, %{hold: false, held_windows: []})}
     end
@@ -151,7 +196,7 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
 
   defp identity, do: %Session.Identity{session_epoch: 1, scene_id: 1, scene_epoch: 7}
 
-  defp setup_scene(radius, overrides \\ %{}) do
+  defp setup_scene(radius, overrides \\ %{}, native \\ SceneServer.Native.VoximMovement) do
     clock = :atomics.new(1, signed: true)
     source = start_supervised!({Source, %{owner: self()}})
     body_store = start_supervised!({MmoTest.BodyStore, []})
@@ -166,6 +211,7 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
            config: Map.merge(config(radius), overrides),
            clock: {Clock, clock},
            sink: Sink,
+           native: native,
            body_store: {MmoTest.BodyStore, store: body_store},
            world_api: Source
          ]}
@@ -279,6 +325,194 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
   defp same_spot?(a, b),
     do: {a.position, a.velocity, a.grounded} == {b.position, b.velocity, b.grounded}
 
+  defp prepared_activation() do
+    ctx = setup_scene(0, %{"travel_max_exclusive_m" => [80.0, 624.0, 112.0]})
+
+    target_config =
+      Map.merge(config(0), %{
+        "travel_min_m" => [80.0, 464.0, -48.0],
+        "spawn_probes_m" => [[100.0, 558.0, 40.0]]
+      })
+
+    target =
+      start_supervised!(
+        Supervisor.child_spec(
+          {Scene,
+           [
+             scene_id: 2,
+             scene_epoch: 7,
+             world_ref: ctx.source,
+             config: target_config,
+             clock: {Clock, ctx.clock},
+             sink: Sink,
+             body_store: {HeldClaimStore, store: ctx.body_store, observer: self()},
+             world_api: Source
+           ]},
+          id: :activation_target
+        )
+      )
+
+    wait(fn -> Scene.observe(target).initialized end)
+    {:ok, endpoint} = Scene.neighbour_endpoint(target)
+    :ok = Scene.connect_neighbour(ctx.scene, endpoint.pid, 0, endpoint)
+    {ctx, player, _} = walk(ctx)
+
+    last =
+      Enum.reduce_while(13..1_500, nil, fn seq, _ ->
+        step(ctx, player, seq, 32767)
+
+        if elem(Player.observe(player).state.position, 0) >= 80.0,
+          do: {:halt, seq},
+          else: {:cont, nil}
+      end)
+
+    assert is_integer(last)
+    who = identity()
+    assert_receive {:mmo_transfer_request, ^who, ^player, 2}, 2_000
+    request = Player.seal_request(player, who)
+    assert {:reply, {:ok, cut}} = :gen_server.wait_response(request, 2_000)
+    next_identity = %Session.Identity{session_epoch: 2, scene_id: 2, scene_epoch: 7}
+    assert {:ok, imported} = Scene.prepare_transfer(target, next_identity, cut, self())
+    assert {:ok, _observer} = Scene.detach_transfer(ctx.scene, who, next_identity)
+    {%{ctx | scene: target}, imported, next_identity, cut, last}
+  end
+
+  @tag :activation_mailbox
+  test "claim 阻塞期间合法输入在 timeline 后排队，激活不得先代填这些槽" do
+    {ctx, player, who, cut, last} = prepared_activation()
+    before = Player.observe(player)
+    activating = Task.async(fn -> Player.activate(player, who) end)
+    assert_receive {:claim_blocked, ^player}, 2_000
+
+    # Gate 在切点冻结的合法到达戳。跨发送者运输让 timeline 先排入繁忙 owner 邮箱，输入随后送达；
+    # timestamp 与 origin 不变，不能把 owner 自身处理延迟误判为输入迟到。
+    arrived = div(cut.published_tick * 1_000_000 + 59, 60)
+    tick(ctx, cut.published_tick + 6)
+    frames = for seq <- (last + 1)..(last + 6), do: frame(seq, -32767)
+    Player.input(player, who, %Movement.InputBatch{identity: who, frames: frames}, arrived)
+    send(player, {:continue_claim, :ok})
+    assert :ok = Task.await(activating, 2_000)
+    wait(fn -> Player.observe(player).processed_input_seq == last + 6 end)
+    after_activate = Player.observe(player)
+    assert after_activate.substitutions == before.substitutions
+    assert after_activate.rejected_inputs == before.rejected_inputs
+    assert after_activate.pending_inputs == 0
+    assert after_activate.active
+  end
+
+  @tag :activation_mailbox
+  test "重复 activate 共享同一 claim 结果且不重复推进" do
+    {_ctx, player, who, _cut, _last} = prepared_activation()
+    activating = Task.async(fn -> Player.activate(player, who) end)
+    assert_receive {:claim_blocked, ^player}, 2_000
+    duplicate = :gen_server.send_request(player, {:activate, who})
+    send(player, {:continue_claim, :ok})
+    assert :ok = Task.await(activating, 2_000)
+    assert {:reply, :ok} = :gen_server.wait_response(duplicate, 2_000)
+    before = Player.observe(player)
+    assert :ok = Player.activate(player, who)
+    assert Player.observe(player).physics_steps == before.physics_steps
+    refute_receive {:claim_blocked, ^player}
+  end
+
+  @tag :activation_mailbox
+  test "claim 期间已排队的 stop 优先于激活切点，原 activate 调用明确结束" do
+    {_ctx, player, who, _cut, _last} = prepared_activation()
+
+    activating =
+      Task.async(fn ->
+        try do
+          Player.activate(player, who)
+        catch
+          :exit, reason -> {:exit, reason}
+        end
+      end)
+
+    assert_receive {:claim_blocked, ^player}, 2_000
+    monitor = Process.monitor(player)
+    stopping = :gen_server.send_request(player, :stop)
+    send(player, {:continue_claim, :ok})
+    assert {:reply, :ok} = :gen_server.wait_response(stopping, 2_000)
+    assert {:exit, {:normal, _call}} = Task.await(activating, 2_000)
+    assert_receive {:DOWN, ^monitor, :process, ^player, :normal}, 2_000
+  end
+
+  @tag :activation_mailbox
+  test "claim 已被更高 epoch 取代时不排入激活切点" do
+    {_ctx, player, who, _cut, _last} = prepared_activation()
+    activating = Task.async(fn -> Player.activate(player, who) end)
+    assert_receive {:claim_blocked, ^player}, 2_000
+    monitor = Process.monitor(player)
+    send(player, {:continue_claim, :stale_owner})
+    assert {:error, :stale_owner} = Task.await(activating, 2_000)
+    assert_receive {:DOWN, ^monitor, :process, ^player, :normal}, 2_000
+  end
+
+  @tag :simulation_windows
+  @tag :async_window
+  test "慢碰撞构建期间 Player 继续接收输入、积分和 ACK，完成后才发布窗口" do
+    on_exit(fn -> Application.delete_env(:scene_server, :slow_window_observer) end)
+    {ctx, player, _} = walk(setup_scene(1, %{}, SlowWindowNative))
+    :ok = GenServer.call(ctx.source, :hold_windows)
+
+    last =
+      Enum.reduce_while(13..1_500, nil, fn seq, _ ->
+        step(ctx, player, seq, 32767)
+
+        if elem(Player.observe(player).state.position, 0) > 80.0,
+          do: {:halt, seq},
+          else: {:cont, nil}
+      end)
+
+    assert_receive {:window_held, _, _}, 2_000
+
+    properties = %{
+      transaction_seq: 0,
+      property_context: %{
+        hp_enabled: false,
+        digest: <<0::256>>,
+        thermal_enabled: false,
+        ambient_kelvin: 293.15
+      }
+    }
+
+    :ok = GenServer.call(ctx.source, {:window_properties, properties})
+    Application.put_env(:scene_server, :slow_window_observer, self())
+    :ok = GenServer.call(ctx.source, :release_windows)
+    wait(fn -> Player.observe(player).collision_queue_length > 0 end)
+    tick(ctx, ctx.origin + last)
+    assert_receive {:window_build_blocked, builder}, 2_000
+
+    try do
+      # 此 call 在旧实现会超时：构建就在 Player 自身回调内，无法处理任何消息。
+      before = GenServer.call(player, :observe, 200)
+      assert builder != player
+      for seq <- (last + 2)..(last + 7), do: step(ctx, player, seq, 32767)
+      after_move = Player.observe(player)
+      assert elem(after_move.state.position, 0) > elem(before.state.position, 0)
+      assert after_move.collision_revision == before.collision_revision
+      assert after_move.collision_queue_length > 0
+      final_seq = last + 7
+      ack_seq = final_seq - rem(ctx.origin + final_seq - 1, 3)
+      assert_receive {:datagram, _, %Movement.OwnerAck{processed_input_seq: ^ack_seq}}
+      refute_receive {:reliable, _, :voxel, %Voxel.CollisionWindow{}}
+      refute_receive {:reliable, _, :voxel, %Voxel.PropertyBatch{}}
+    after
+      Application.delete_env(:scene_server, :slow_window_observer)
+      send(builder, :continue_window_build)
+    end
+
+    wait(fn -> Player.observe(player).collision_window_build == :ready end)
+    step(ctx, player, last + 8, 32767)
+    assert_receive {:reliable, _, :voxel, %Voxel.CollisionWindow{}}, 2_000
+    step(ctx, player, last + 9, 32767)
+
+    assert_receive {:reliable, _, :voxel, %Voxel.PropertyBatch{transaction_seq: 0, complete: 1}},
+                   2_000
+
+    assert Player.observe(player).collision_queue_length == 0
+  end
+
   @tag :simulation_windows
   test "正常跨窗保留旧窗和请求窗，收到快照仍保留，到模拟 tick 消费后才退休" do
     {ctx, player, _} = walk(setup_scene(1))
@@ -313,6 +547,7 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
     wait(fn -> Player.observe(player).collision_queue_length > 0 end)
     assert Player.observe(player).simulation_windows == [old, next]
     assert contributions.() == [old, next]
+    wait(fn -> Player.observe(player).collision_window_build == :ready end)
     step(ctx, player, last + 1, 0)
     wait(fn -> contributions.() == [next] end)
     assert Player.observe(player).simulation_windows == [next]
@@ -427,6 +662,7 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
     assert_receive {:window_held, ^stream, ^next_box}, 2_000
     :ok = GenServer.call(ctx.source, :release_windows)
     wait(fn -> Player.observe(imported).collision_queue_length > 0 end)
+    wait(fn -> Player.observe(imported).collision_window_build == :ready end)
     tick(%{ctx | scene: target}, cut.published_tick + 1)
     wait(fn -> Player.observe(imported).collision_queue_length == 0 end)
     prepared = Player.observe(imported)
@@ -439,6 +675,159 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
     wait(fn -> GenServer.call(ctx.source, :window_contributions)[stream] == [next_box] end)
     assert Player.observe(imported).simulation_windows == [next_box]
     assert Map.keys(GenServer.call(ctx.source, :window_contributions)) == [stream]
+  end
+
+  @tag :async_window_lifecycle
+  test "源 Player 已在构建窗口时 seal/import 运输 marker，目标重建且源退出取消旧 worker" do
+    on_exit(fn -> Application.delete_env(:scene_server, :slow_window_observer) end)
+    combat = [[-48.0, 464.0, -48.0], [240.0, 624.0, 112.0]]
+
+    ctx =
+      setup_scene(
+        1,
+        %{
+          "travel_max_exclusive_m" => [96.0, 624.0, 112.0],
+          "test_combat_bounds_m" => combat
+        },
+        SlowWindowNative
+      )
+
+    target_config =
+      Map.merge(config(1), %{
+        "travel_min_m" => [96.0, 464.0, -48.0],
+        "travel_max_exclusive_m" => [240.0, 624.0, 112.0],
+        "spawn_probes_m" => [[100.0, 558.0, 40.0]],
+        "test_combat_bounds_m" => combat
+      })
+
+    target =
+      start_supervised!(
+        Supervisor.child_spec(
+          {Scene,
+           [
+             scene_id: 2,
+             scene_epoch: 7,
+             world_ref: ctx.source,
+             config: target_config,
+             clock: {Clock, ctx.clock},
+             sink: Sink,
+             body_store: {MmoTest.BodyStore, store: ctx.body_store},
+             world_api: Source
+           ]},
+          id: :building_window_target
+        )
+      )
+
+    wait(fn -> Scene.observe(target).initialized end)
+    {:ok, endpoint} = Scene.neighbour_endpoint(target)
+    :ok = Scene.connect_neighbour(ctx.scene, endpoint.pid, 0, endpoint)
+    {ctx, player, _} = walk(ctx)
+    :ok = GenServer.call(ctx.source, :hold_windows)
+
+    requested_at =
+      Enum.reduce_while(13..1_500, nil, fn seq, _ ->
+        step(ctx, player, seq, 32767)
+
+        if elem(Player.observe(player).state.position, 0) > 80.0,
+          do: {:halt, seq},
+          else: {:cont, nil}
+      end)
+
+    next_box = {{0, 6, -1}, {3, 9, 2}}
+    assert_receive {:window_held, stream, ^next_box}, 2_000
+    Application.put_env(:scene_server, :slow_window_observer, self())
+    :ok = GenServer.call(ctx.source, :release_windows)
+    assert_receive {:window_build_blocked, builder}, 2_000
+    assert builder != player
+    builder_monitor = Process.monitor(builder)
+    assert Player.observe(player).collision_window_build == :building
+
+    # 窗口已送达源 owner、后台 NIF 尚未运行；继续普通输入到真正 Scene 边界。
+    last =
+      Enum.reduce_while((requested_at + 1)..1_500, nil, fn seq, _ ->
+        step(ctx, player, seq, 32767)
+
+        if elem(Player.observe(player).state.position, 0) >= 96.0,
+          do: {:halt, seq},
+          else: {:cont, nil}
+      end)
+
+    assert is_integer(last)
+    who = identity()
+    assert_receive {:mmo_transfer_request, ^who, ^player, 2}, 2_000
+    assert {:ok, cut} = Player.seal(player, who)
+    assert cut.window_pending and cut.requested_window == next_box
+
+    assert [{{:marker, :stream_window, snapshot}, _}] =
+             :queue.to_list(cut.collision_checkpoint.queue)
+
+    assert {snapshot.l0_min, snapshot.l0_max_exclusive} == next_box
+    refute Map.has_key?(cut, :window_build)
+    assert Process.alive?(builder)
+
+    next_identity = %Session.Identity{session_epoch: 2, scene_id: 2, scene_epoch: 7}
+    assert {:ok, imported} = Scene.prepare_transfer(target, next_identity, cut, self())
+    assert Player.observe(imported).collision_window_build in [:building, :ready]
+    wait(fn -> Player.observe(imported).collision_window_build == :ready end)
+    assert Player.observe(imported).collision_revision == cut.collision_checkpoint.revision
+    assert Player.observe(imported).processed_input_seq == last
+    assert Player.observe(imported).simulation_windows == [{{-1, 7, -1}, {2, 10, 2}}, next_box]
+
+    # prepared owner 只预安装、不积分；此时不能提前发布窗口或退休旧域。
+    tick(%{ctx | scene: target}, cut.published_tick + 1)
+    wait(fn -> Player.observe(imported).collision_queue_length == 0 end)
+    prepared = Player.observe(imported)
+    assert prepared.collision_window_build == :idle
+
+    # observe 暴露已模拟的 R；prepared 的新安装 R 要到激活后才成为运动真值。
+    assert prepared.collision_revision == cut.simulation_revision
+    assert prepared.simulation_tick == cut.simulation_tick
+    refute_receive {:reliable, ^next_identity, :voxel, %Voxel.CollisionWindow{}}
+
+    assert {:ok, observer} = Scene.detach_transfer(ctx.scene, who, next_identity)
+    # Scene 通过监督树 shutdown 源 owner；链接的构建任务随该原因退出。
+    assert_receive {:DOWN, ^builder_monitor, :process, ^builder, :shutdown}, 2_000
+    refute Process.alive?(player)
+    assert Process.alive?(stream)
+    assert :ok = Scene.activate_transfer(target, next_identity, observer)
+
+    assert_receive {:reliable, ^next_identity, :voxel,
+                    %Voxel.CollisionWindow{transaction_seq: 0, collision_revision: revision}},
+                   2_000
+
+    assert revision == cut.collision_checkpoint.revision + 1
+    wait(fn -> Player.observe(imported).simulation_windows == [next_box] end)
+    assert Player.observe(imported).active
+    assert Map.keys(GenServer.call(ctx.source, :window_contributions)) == [stream]
+  end
+
+  @tag :async_window_lifecycle
+  test "正常 Player.stop 在窗口构建未完成时结束所拥有的 worker" do
+    on_exit(fn -> Application.delete_env(:scene_server, :slow_window_observer) end)
+    {ctx, player, _} = walk(setup_scene(1, %{}, SlowWindowNative))
+    :ok = GenServer.call(ctx.source, :hold_windows)
+
+    Enum.reduce_while(13..1_500, nil, fn seq, _ ->
+      step(ctx, player, seq, 32767)
+
+      if elem(Player.observe(player).state.position, 0) > 80.0,
+        do: {:halt, seq},
+        else: {:cont, nil}
+    end)
+
+    assert_receive {:window_held, stream, _}, 2_000
+    Application.put_env(:scene_server, :slow_window_observer, self())
+    :ok = GenServer.call(ctx.source, :release_windows)
+    assert_receive {:window_build_blocked, builder}, 2_000
+    builder_monitor = Process.monitor(builder)
+    player_monitor = Process.monitor(player)
+    stream_monitor = Process.monitor(stream)
+    assert Player.observe(player).collision_window_build == :building
+    assert :ok = Player.stop(player)
+    assert_receive {:DOWN, ^player_monitor, :process, ^player, :normal}, 2_000
+    assert_receive {:DOWN, ^builder_monitor, :process, ^builder, :killed}, 2_000
+    assert_receive {:DOWN, ^stream_monitor, :process, ^stream, :normal}, 2_000
+    refute_receive {:reliable, _, :voxel, %Voxel.CollisionWindow{}}
   end
 
   test "非流送：死亡下发 status 2 与 Relocate（apply_tick = 死亡时模拟 tick + 1，出生点 = SessionStart），该 tick 从出生点推进；下一秒复活身体" do
@@ -484,6 +873,8 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
       s = :sys.get_state(p)
       s.revive == :window and :queue.len(s.updates.queue) > 0
     end)
+
+    wait(fn -> Player.observe(p).collision_window_build == :ready end)
 
     # 中性输入须在该 tick 截止前到达；先 tick 再送同 tick 输入只会保留旧 +x，不能证明复活后的中性积分。
     step(ctx, p, 13, 0)

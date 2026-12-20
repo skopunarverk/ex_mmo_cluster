@@ -30,6 +30,69 @@ defmodule WorldServer.SessionTest do
     def commit_transfer(_old, _fresh), do: :ok
   end
 
+  defmodule AsyncTarget do
+    use GenServer
+    def start_link(owner), do: GenServer.start_link(__MODULE__, owner, name: __MODULE__)
+    def init(owner), do: {:ok, owner}
+
+    def handle_cast(message, owner) do
+      send(owner, {:target_message, message})
+      {:noreply, owner}
+    end
+  end
+
+  defmodule AsyncRouter do
+    def route(2), do: {:ok, %{scene_ref: AsyncTarget, scene_epoch: 9}}
+
+    def prepare_transfer(old, fresh, artifact, gate) do
+      send(gate, {:prepared, old, fresh, artifact})
+      {:ok, Process.whereis(AsyncTarget)}
+    end
+
+    def commit_transfer(_, _), do: :ok
+  end
+
+  test "异步prepare/commit仍以原Gate caller裁决，另一进程不能伪装" do
+    target = start_supervised!({AsyncTarget, self()})
+    server = start_supervised!({Session, route_module: AsyncRouter})
+
+    {old, _} =
+      Session.claim(server, Scene, %{scene_id: 1, scene_epoch: 7, scene_ref: self()}, %{id: 301})
+
+    foreign =
+      Task.async(fn ->
+        request = Session.prepare_transfer_request(server, old, 2, %{id: 301})
+        :gen_server.wait_response(request, 1_000)
+      end)
+
+    assert {:reply, {:error, :stale_owner}} = Task.await(foreign)
+    request = Session.prepare_transfer_request(server, old, 2, %{id: 301})
+    assert {:reply, {:ok, fresh, _, ^target}} = :gen_server.wait_response(request, 1_000)
+    assert_receive {:prepared, ^old, ^fresh, %{id: 301}}
+    commit = Session.commit_transfer_request(server, old, fresh, 301)
+    assert {:reply, :ok} = :gen_server.wait_response(commit, 1_000)
+    assert %{301 => %{pid: owner, identity: ^fresh}} = Session.lookup_owners(server, [301])
+    assert owner == self()
+  end
+
+  test "放弃prepare的alias后同Gate取消消息仍清理迟到预留" do
+    start_supervised!({AsyncTarget, self()})
+    server = start_supervised!({Session, route_module: AsyncRouter})
+
+    {old, _} =
+      Session.claim(server, Scene, %{scene_id: 1, scene_epoch: 7, scene_ref: self()}, %{id: 302})
+
+    request = Session.prepare_transfer_request(server, old, 2, %{id: 302})
+    Session.cancel_transfer(server, old, 302)
+    :gen_server.receive_response(request, 0)
+    assert_receive {:prepared, ^old, fresh, %{id: 302}}
+    assert_receive {:target_message, {:leave, ^fresh, 1}}
+    assert %{302 => %{identity: ^old}} = Session.lookup_owners(server, [302])
+    Session.cancel_transfer(server, old, 302)
+    Session.lookup_owners(server, [302])
+    refute_receive {:target_message, {:leave, _, _}}, 20
+  end
+
   @tag :idle_binary_release
   test "移交成功或拒绝后空闲自动释放artifact二进制，休眠后仍可提交" do
     server = start_supervised!({Session, route_module: Router})

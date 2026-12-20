@@ -104,51 +104,41 @@ defmodule VoxelRegion.World.Payloads do
   end
 
   @doc "请求进程消费不可变输入；源读取、解码与编码均在 World 外执行，响应与正文来自同一冻结切点。"
-  def encode_reply(%{input: :missing, item: item}), do: {{:missing, item.level, item.region}, nil}
-
-  def encode_reply(%{input: {:bytes, bytes, header}} = job),
-    do: finalize_serve_reply(job, bytes, header)
-
-  def encode_reply(%{input: {:read_source, source, source_state, level, region}} = job) do
-    case source.read(source_state, level, region) do
+  def encode_reply(%{input: input, item: item} = job) do
+    case encode_frozen_input(input) do
       {:ok, bytes, header} -> finalize_serve_reply(job, bytes, header)
-      {:error, :missing} -> {{:missing, level, region}, nil}
-      {:error, reason} -> {:error, reason}
+      {:error, :missing} -> {{:missing, item.level, item.region}, nil}
+      {:error, _} = error -> error
     end
   end
 
-  def encode_reply(%{input: {:encode_with_bases, payload, cell_overrides, bases, seq, cv}} = job) do
-    VoxelRegion.ServeGate.run(fn ->
+  # HTTP 应答与 canonical 区域物化共用冻结输入，不为内部任务伪造客户端 have_seq/have_hash。
+  defp encode_frozen_input(:missing), do: {:error, :missing}
+  defp encode_frozen_input({:bytes, bytes, header}), do: {:ok, bytes, header}
+  defp encode_frozen_input(input), do: VoxelRegion.ServeGate.run(fn -> materialize_input(input) end)
+
+  defp materialize_input({:read_source, source, source_state, level, region}),
+    do: source.read(source_state, level, region)
+
+  defp materialize_input({:encode_with_bases, payload, cell_overrides, bases, seq, cv}) do
+    overrides = Map.merge(ring_overrides(bases, payload), cell_overrides)
+    encode_input({:encode, payload, overrides, seq, cv}, :infinity)
+  end
+
+  defp materialize_input({:decode_and_encode, source, source_state, level, region,
+                          cell_overrides, bases, details, seq, cv}) do
+    with {:ok, raw_bytes, _header} <- source.read(source_state, level, region),
+         {:ok, base} <- Payload.decode(raw_bytes) do
+      payload = apply_frozen_details(base, details)
       overrides = Map.merge(ring_overrides(bases, payload), cell_overrides)
-      {:ok, bytes, header} = encode_input({:encode, payload, overrides, seq, cv}, :infinity)
-      finalize_serve_reply(job, bytes, header)
-    end)
+      encode_input({:encode, payload, overrides, seq, cv}, :infinity)
+    else
+      {:error, _} = error -> error
+      other -> {:error, {:invalid_payload, other}}
+    end
   end
 
-  def encode_reply(
-        %{input: {:decode_and_encode, source, source_state, level, region, cell_overrides, bases, details, seq, cv}} = job
-      ) do
-    VoxelRegion.ServeGate.run(fn ->
-      with {:ok, raw_bytes, _header} <- source.read(source_state, level, region),
-           {:ok, base} <- Payload.decode(raw_bytes) do
-        payload = apply_frozen_details(base, details)
-        overrides = Map.merge(ring_overrides(bases, payload), cell_overrides)
-        {:ok, bytes, header} = encode_input({:encode, payload, overrides, seq, cv}, :infinity)
-        finalize_serve_reply(job, bytes, header)
-      else
-        {:error, :missing} -> {{:missing, level, region}, nil}
-        {:error, reason} -> {:error, reason}
-        other -> {:error, {:invalid_payload, other}}
-      end
-    end)
-  end
-
-  def encode_reply(job) do
-    VoxelRegion.ServeGate.run(fn ->
-      {:ok, bytes, header} = encode_input(job.input, :infinity)
-      finalize_serve_reply(job, bytes, header)
-    end)
-  end
+  defp materialize_input(input), do: encode_input(input, :infinity)
 
   defp finalize_serve_reply(job, bytes, header) do
     %{level: level, region: region, have_seq: have_seq, have_hash: have_hash} = job.item
@@ -752,25 +742,22 @@ defmodule VoxelRegion.World.Payloads do
 
   defp materialize_canonical_missing(state, []), do: {:ok, %{}, state}
 
-  defp materialize_canonical_missing(state, [coord]) do
-    case payload_bytes(state, 0, coord) do
-      {:ok, bytes, _header, state} -> {:ok, %{coord => bytes}, state}
-      _ -> {:error, :canonical_incomplete}
-    end
-  end
-
   defp materialize_canonical_missing(state, coords) do
     concurrency = max(1, min(System.schedulers_online(), 4))
 
-    coords
+    # 在唯一 owner 上冻结自然区域输入；worker 不能捕获整份 World（Replica 冷启动曾复制数 GiB 堆）。
+    {inputs, state} = Enum.map_reduce(coords, state, fn coord, current ->
+      {:ok, input, next} = serve_input(current, 0, coord)
+      {{coord, input}, next}
+    end)
+
+    inputs
     |> Task.async_stream(
-      fn coord ->
-        VoxelRegion.ServeGate.run(fn ->
-          case payload_bytes(state, 0, coord) do
-            {:ok, bytes, header, _s} -> {:ok, coord, bytes, header}
-            _ -> :error
-          end
-        end)
+      fn {coord, input} ->
+        case encode_frozen_input(input) do
+          {:ok, bytes, header} -> {:ok, coord, bytes, header}
+          _ -> :error
+        end
       end,
       max_concurrency: concurrency,
       ordered: true,

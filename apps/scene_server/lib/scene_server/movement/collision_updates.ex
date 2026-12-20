@@ -115,34 +115,55 @@ defmodule SceneServer.Movement.CollisionUpdates do
 
   @doc "在 FIFO 快照切点替换完整占用与静止结构碰撞体，旧版本保留到历史锚点退休；未变化的 chunk 与静止结构增量复用原 SharedShape 与 BVH。"
   def replace_window(updates, snapshot, tick) do
-    true = snapshot.transaction_seq == updates.transaction_seq
-    new_chunks = Map.new(snapshot.chunks, &{&1.coord, &1})
-    old_chunks = Map.get(updates.artifacts, updates.revision, %{})
-    new_solids = solids_map(Map.get(snapshot, :solids, []))
-    old_solids = Map.get(updates.solid_artifacts, updates.revision, %{})
-    new_casters = Map.get(snapshot, :solid_casters, %{})
+    built = updates |> window_build_input(snapshot) |> build_window()
+    install_window(updates, built, tick)
+  end
 
+  @doc "冻结窗口构建的最小不可变输入；不携带 Player、FIFO、属性批或历史版本。"
+  def window_build_input(updates, snapshot) do
+    %{
+      native: updates.native,
+      previous_world: updates.world,
+      previous_chunks: Map.get(updates.artifacts, updates.revision, %{}),
+      previous_solids: solids(updates),
+      transaction_seq: snapshot.transaction_seq,
+      chunks: Map.new(snapshot.chunks, &{&1.coord, &1}),
+      solids: solids_map(Map.get(snapshot, :solids, [])),
+      casters: Map.get(snapshot, :solid_casters, %{})
+    }
+  end
+
+  @doc "在离 owner 进程中复用未变 chunk，构建完整目标窗口的不可变碰撞资源。"
+  def build_window(input) do
     {us, world} =
       apply_window_diff(
-        updates.native,
-        updates.world,
-        old_chunks,
-        old_solids,
-        new_chunks,
-        new_solids
+        input.native,
+        input.previous_world,
+        input.previous_chunks,
+        input.previous_solids,
+        input.chunks,
+        input.solids
       )
 
+    input
+    |> Map.take([:transaction_seq, :chunks, :solids, :casters])
+    |> Map.merge(%{world: world, build_us: us})
+  end
+
+  @doc "owner 在 FIFO 窗口切点安装已构建资源，N 不变、R 加一；不执行 NIF。"
+  def install_window(updates, built, tick) do
+    true = built.transaction_seq == updates.transaction_seq
     revision = updates.revision + 1
 
     %{
       updates
-      | world: world,
+      | world: built.world,
         revision: revision,
-        build_us: updates.build_us + us,
-        revisions: [{tick, revision, world} | updates.revisions],
-        artifacts: Map.put(updates.artifacts, revision, new_chunks),
-        solid_artifacts: Map.put(updates.solid_artifacts, revision, new_solids),
-        solid_casters: Map.put(updates.solid_casters, revision, new_casters)
+        build_us: updates.build_us + built.build_us,
+        revisions: [{tick, revision, built.world} | updates.revisions],
+        artifacts: Map.put(updates.artifacts, revision, built.chunks),
+        solid_artifacts: Map.put(updates.solid_artifacts, revision, built.solids),
+        solid_casters: Map.put(updates.solid_casters, revision, built.casters)
     }
   end
 
@@ -256,7 +277,8 @@ defmodule SceneServer.Movement.CollisionUpdates do
   def enqueue(updates, item, now), do: %{updates | queue: :queue.in({item, now}, updates.queue)}
 
   @doc "每步至多安装一个非空事务；空事务可跟随，marker 后留到下步。"
-  def consume(updates, now), do: consume(updates, now, false, [])
+  def consume(updates, now, window_ready \\ true),
+    do: consume(updates, now, false, [], window_ready)
 
   @doc "提交本世界 tick 的派生碰撞版本；不可变 binary 与旧版本共享。"
   def record_tick(updates, tick, events) do
@@ -472,9 +494,12 @@ defmodule SceneServer.Movement.CollisionUpdates do
     end)
   end
 
-  defp consume(updates, now, changed, events) do
+  defp consume(updates, now, changed, events, window_ready) do
     case :queue.peek(updates.queue) do
       :empty ->
+        {updates, Enum.reverse(events)}
+
+      {:value, {{:marker, :stream_window, _}, _}} when not window_ready ->
         {updates, Enum.reverse(events)}
 
       {:value, {{:marker, ref, snapshot}, _}} ->
@@ -513,9 +538,15 @@ defmodule SceneServer.Movement.CollisionUpdates do
             queue_wait_us: max(updates.queue_wait_us, now - received)
         }
 
-        consume(updates, now, changed or has_collision, [
-          {:delta, delta, revision, us} | events
-        ])
+        consume(
+          updates,
+          now,
+          changed or has_collision,
+          [
+            {:delta, delta, revision, us} | events
+          ],
+          window_ready
+        )
     end
   end
 

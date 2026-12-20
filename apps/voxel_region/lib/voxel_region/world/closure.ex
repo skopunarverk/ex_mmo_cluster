@@ -148,6 +148,7 @@ defmodule VoxelRegion.World.Closure do
       {:subscribe, 5},
       {:entries_after, 2},
       {:window_input, 2},
+      {:window_input, 3},
       {:window_finished, 4},
       {:window_geometry, 3},
       {:serve_cached, 3},

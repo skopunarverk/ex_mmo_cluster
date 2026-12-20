@@ -1,5 +1,28 @@
 # Movement module map
 
+连续换窗的碰撞构建在 Player 的单个临时 `Task` 中进行，输入只含当前不可变碰撞资源与目标快照几何，仍复用未变 chunk。
+Player 保留 FIFO 中的窗口 marker；构建期间继续在原窗口、原 N/R 上接收输入、积分与发送 ACK，后续 delta 不越过 marker。
+完成后在下一个自然 tick 安装新资源、发布 CollisionWindow；安装不再执行重型 NIF。完整属性可以随后以独立 marker 发布同一切点的
+complete PropertyBatch，不增碰撞 R。首次 bootstrap 仍完整，跨 Scene cut 只携带原始 FIFO/占用，不运输 Task 或原生句柄；
+目标从自己的已导入基线重建，Player 结束时释放所拥有的构建任务。
+
+依据 [Elixir Task](https://hexdocs.pm/elixir/Task.html#module-tasks-are-processes) 的结果消息、链接生命周期与最小输入复制，
+以及 [OTP 同发送者信号顺序](https://www.erlang.org/doc/system/ref_man_processes.html#signals)；不添加任务池、重试或第二世界。
+`Player.observe/1` 的 `collision_window_build` 为 idle/building/ready；`collision_window` 日志的 `install_us` 只计安装，
+`native_build_us` 计后台构建，`build_async=true` 区分历史同步样本。
+最小反例是 `revive_relocation_test.exs --only async_window`：真实 Scene/Player、可控世界源与在真实 NIF 前挂起的构建替身，
+证明构建未完成时输入、位移和 ACK 仍推进；不替代真实客户端、网络和城市性能验收。FIFO 与移交数据契约由
+`collision_window_diff_test.exs`、`voxim_collision_transfer_test.exs` 和真实 owner 的 `revive_relocation_test.exs` 覆盖。
+WSL 执行：`cd apps/scene_server && mix test --no-start test/scene_server/movement/{collision_window_diff,voxim_collision_transfer,revive_relocation}_test.exs`。
+
+移交激活的身体 claim/persist 完成后，Player 仍处于 `prepared`，把最终激活消息排到自身邮箱尾部；
+先接纳等待期间已排队的输入，再按原时钟推进并回复调用者。输入的原到达戳、截止时刻、三拍 hold 和已完成槽规则不变。
+`seal_request/2` 让 Gate 发起异步请求，同时保留原发送者的输入与 seal 顺序。真实 Player 的激活屏障、重复激活、
+过期身份及停止等待者由 `revive_relocation_test.exs` 覆盖；跨 Scene 体验仍须按真实路线的首次 ACK 纠偏验收。
+已排队世界意图的 `tool_context` 遇到旧 Player 明确退休（noproc/normal/shutdown）返回既有 `invalid_state`，
+不联系新 owner、不重绑旧付费意图、不重试；未知故障及真实调用超时仍传播。
+最小生命周期与 Intent 接缝反例在 `tool_context_lifecycle_test.exs`，不替代 Gate 的 Ready/commit 顺序屏障。
+
 2026-11-04 设计导航：[动量、接触与角色操作设计](../../../../../docs/10-active/movement-sync/2026-11-04-momentum-contact-design.md)
 是该主线唯一当前设计入口，切片 1–3 架构与功能口径已定稿（2026-11-25），暂不实施；
 [研究稿](../../../../../docs/10-active/movement-sync/2026-11-04-momentum-contact-research.md)只保留证据与候选方案。

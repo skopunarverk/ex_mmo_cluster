@@ -1,0 +1,355 @@
+---
+status: active
+---
+
+# 公网奥尔图托尔连续行走停顿：排查与独立审查
+
+前段为只读排查的改前证据；用户随后授权根因修复、独立审查与长距离跨权威区实测，修复进度见文末。用户确认现场为公网青岚。取证时间为 2026-12-20 UTC（用户时区 2026-12-19）。生产服务、配置和世界未被本任务修改。
+
+## 结论与证据等级
+
+**已证实的主缺陷：权威碰撞窗口供应延迟达到 11–23 秒，随后 Player 内的同步碰撞安装再阻塞约 0.5–0.7 秒。滑动 LOD 没有为这条移动关键路径提供连续可行走的时间保证。**
+
+已有移动内核会拒绝越出尚未更新的合法行程域。这条机制与本次严重延迟足以解释连续行走撞空气墙；但本次没有对应客户端输入、位置、预测及 ACK 日志，尚不能声称每一次用户撞墙均由此触发，也不能把窗口准备时长直接称为实际停步时长。
+
+由服务端、客户端两名独立代理审查源码，再由第三名代理独立复算线上日志并审查归因边界。独立复核纠正了一个重要措辞：**服务端 native 已做窗口差分，不能说它每次全量重建 1728 chunks；客户端仍有整窗重建。**
+
+## 版本和采样范围
+
+- 本地服务端审查提交 `51668a99`，工作树排查前干净；客户端 `ac37610f`，存在其他任务未提交修改，本次未触碰。
+- 实际生产容器 `voxim-server:20261218-qinglan-r5`，镜像 ID `sha256:82bbf5c7a5cb9149d55457d17cf734a77ddc18ae7458614781e971c6e5cc1108`，启动于 `2026-12-20T04:57:01Z`，采样时重启数 0、OOM false。
+- 服务器 `/data/voxim_qinglan/release-manifest.json` 仍指 r4 / `0cef916f`；线上 r5 的精确源码身份没有在本次闭合。公开 Windows 频道记录为 r3 / `530ff498`。不得将本地 HEAD 的所有细节冒称已验证的部署字节。
+- `MmoBootstrap.cpp`、`MmoCollisionHistory.cpp`、`MmoPrediction.cpp`、`VoxelM1Client.cpp` 相对于客户端发布提交 `530ff498` 无 diff；`VoxelCollision.cpp` 有后续 Fine64 修改，现码细节与发布版本须分别处理。另经 `git show 530ff498:Source/Voxim/Voxel/VoxelCollision.cpp` 确认，发布版本也已存在 refined/FineSolid 触发整 chunk 128³ 占用数组的规则。
+- 日志中的同一 Scene 2、同一角色会话从 `[21,4,-22]` 连续换到 `[20,4,-22]`、`[19,4,-22]`、`[18,4,-21]`。这里分析后面三次邻窗，排除先前跨城传送首窗。
+
+## 实测
+
+请求和接收间隔以同一 Player 的 `monotonic_us` 相减，避免跨节点时钟误差。
+
+| 请求 UTC | 新窗口 L0 最小 XYZ | 请求→服务端收到窗口 | Player 安装 | 其中 native |
+|---|---|---:|---:|---:|
+| 05:48:12.057 | `[20,4,-22]` | 20.722458 s | 542.068 ms | 536.708 ms |
+| 05:48:55.290 | `[19,4,-22]` | 11.164925 s | 468.664 ms | 461.171 ms |
+| 05:49:15.089 | `[18,4,-21]` | 22.699674 s | 716.989 ms | 710.517 ms |
+
+同三窗的已有阶段指标：
+
+| 阶段 | 第一次 | 第二次 | 第三次 |
+|---|---:|---:|---:|
+| prepare_start→done | 7.293 s | 0.331 s | 3.596 s |
+| regions_us | 1.111 s | 1.244 s | 4.125 s |
+| properties_us | 3.005 s | 3.478 s | 2.734 s |
+| 完整属性行数 | 99,698 | 107,907 | 101,559 |
+| 世代记录数 epochs | 956,259 | 956,112 | 833,969 |
+| 属性正文 bytes | 34,271,886 | 35,537,043 | 32,116,435 |
+| 压缩后 wire bytes | 3,965,187 | 4,090,366 | 3,777,577 |
+
+每窗均 27 regions / 1728 chunks。区域 payload 约 1.10–1.17 MB，上表属性流量另外计算。压缩已经存在，不能建议“只要加压缩即可解决”。
+
+请求→收到的 11–23 秒发生在服务端内部，不包含随后公网下发和客户端安装，所以不能用公网 RTT 解释这个区间。现有阶段指标仍有约 5.8–12 秒未拆清，可能分布在队列、冻结输入搬运、索引／组件几何、GC、碰撞投影等；本次没有足够计时把它们分别定罪。
+
+事后 05:58 UTC 宿主机 load average 为 `0.19/0.50/0.89`，可用内存约 3890 MiB，app 约 1.81 GiB / 4.492 GiB；06 时附近 app 约 1.843 GiB，压力阈值配置 3072 MB。**这只是事后快照，不证明故障窗口内没有 CPU/内存竞争。** 不应直接复用 12/6 Hindsight 抢占的历史归因。
+
+## 因果链与 owner
+
+```mermaid
+flowchart LR
+  P[连续移动] --> R[触发新碰撞窗口]
+  R --> W[World prepare 与冻结输入]
+  W --> F[Feed 整窗区域与完整属性组装]
+  F --> C[碰撞投影]
+  C --> I[Player 同步差分安装]
+  I --> D[窗口与属性可靠下发]
+  D --> U[客户端整窗碰撞准备及时间线接纳]
+  P --> G[旧窗口合法行程域]
+  G --> B[新窗未就绪而到达边界：限制前进]
+```
+
+### 1. 只有约四秒的正常速度提前量，却需要十几至二十几秒
+
+生产 Scene 2 配置确认 `collision_window_radius_tiles=1`、`speed=8 m/s`、`fixed_hz=60`。`CollisionStream.box/3` 保留四分之一 tile 滞回；tile 为 64m，`PlayerWire.window_domain/1` 将窗口边缘内缩 16m。
+
+沿单轴持续前进，在触发下一窗时，旧 travel 边界通常只剩约 32m，即按配置速度约 **4秒**（并非本次实际速度测量）。`Player.stream_window/1` 前一窗口 pending 时不会再请求下一窗。实际供给 11–23秒明显超过这个预算。
+
+`Player` 每步调用共享内核 `constrain_travel`，越出 travel 域时回退位置并清零速度。它是防止在未知权威空间继续移动的正确边界；问题是上游没有及时履行覆盖承诺。删除这个保护会把停步变为穿透或失去权威碰撞。
+
+代码：`collision_stream.ex:39`、`player_wire.ex:36`、`player.ex:3995,4980`；共享核 `../Voxim/Plugins/VoximMovement/Native/src/online.rs:363`。
+
+### 2. 移动窗口被完整属性快照拖住
+
+`CanonicalFeed.snapshot/7` 先 assemble，再构造碰撞 chunks，成功后才发送。`Observation.capture_canonical_snapshot/5` 在同一 snapshot 中准备区域与完整属性；`Player.emit_transactions/3` 发送 CollisionWindow 后又发送 complete=true 属性批。
+
+这份非碰撞属性投影不是占用构建的输入，但其准备已经成为窗口可用性的前置条件。实测 properties_us 单独就占 **2.7–3.5秒**。后台预编码避免了 Player 编码，但没有解除这条前置依赖。整窗约十万属性、近百万世代记录说明相邻移动仍在承担大量重复观察成本。
+
+代码：`canonical_feed.ex:37,68,88`、`world/observation.ex:47,373`、`player.ex:4503`。
+
+### 3. 差分 native 安装仍同步挡住角色进程
+
+`Player.private_ticks/2` 在回调内直接调用 `CollisionUpdates.replace_window/3`，后者差分后同步执行 `native.set_chunks/apply_updates`。实测 native 占安装 **98.4%–99.1%**。这些时段 Player 不能处理后续输入或继续发送移动 ACK，独立构成半秒级延迟。
+
+DirtyCpu 将工作安排到独立调度器，不使当前调用者的后续代码并行执行。官方依据：[Erlang NIF 文档](https://www.erlang.org/doc/apps/erts/erl_nif.html)。适用于本项目的是把长计算与 Player 消息处理解耦、在明确版本切点接纳结果；不是把 DirtyCpu 标记当异步完成保证。
+
+代码：`player.ex:4611`、`collision_updates.ex:117,149,169`。当前实现已有未变化 chunk/shape 复用；优化方向须基于已有差分继续减少成本并移出输入处理回调，不能重复发明差分层。
+
+### 4. 客户端仍有整窗重复工作，属于已查实实现、待测贡献
+
+`MmoBootstrap.cpp:35` 每次解码全部 regions、每 region 捕获64 chunks，建立完整新 collision history；`MmoCollisionHistory.cpp:19` 复制 occupancy cores 并建立 native world。`VoxelLodWorld.cpp:1821` 最终对保留 region 不再重复接纳 canonical 数据，但此前碰撞工作已做。
+
+当前 `VoxelCollision.cpp:13` 的 refined/FineSolid 规则可将一个 chunk 占用从16³提升至128³，数组4KiB→2MiB。**512倍是该数组容量倍率，不是耗时倍率，也不是全城倍率。** 密集城市会放大整窗构建和复制成本，需以发布版本及客户端 capture/history 指标量化。
+
+`MmoPrediction.cpp:109` 在 pending 时允许新旧查询域交集内继续预测，并非换窗立即全停。`VoxelWorldPipeline.cpp:192` 直接接纳 canonical，未等待远景表面。`VoxelM1Client.cpp:748` 的窗口时间线准备仍会阻挡后续可靠事件及 fence。ACK 回放跨版本的同步 native 更新也是可达长帧风险，未在本次量化。
+
+角色 UE capsule 为 NoCollision，位置设置不 Sweep；不能把问题直接归为远景 ISM 的另一套碰撞墙。仍未完全排除权威实体几何不正确导致的个别撞墙。
+
+### 5. World 物理接纳门是放大器，不是已证实的全部原因
+
+`canonical_snapshot_and_subscribe` 仍先调用 prepare；prepare 归入 physical_input，等待既有热／液体接纳时刻。`0cef916f` HTTP serve 缓存快路径没有替换此路径。
+
+三次 prepare 内 ready→accepted 约0.153/0.053/1.676秒，第三次有较长热准备。它解释部分等待；其他阶段也明确耗秒，不能写成“全是热模拟”。任何拆分必须保留源数据、液体采纳及 FIFO 快照的一致性，不能绕过权威接纳。
+
+## 验收与版本管理缺口
+
+r4 `live-5stop/tour-r4-meta.json` 证明五个信标到站、存活、截图和内存观察，其中奥尔图托尔 done_s=62.755。没有普通输入连续跨窗、预测停步、纠偏和碰撞安装预算的判据。它不能证明城内连续行走顺畅；12/6 如园局部基准也不能外推到今天的奥尔图托尔。
+
+线上实际 r5 而 manifest 仍 r4，使性能观察与代码来源难以严格对应。这是证据溯源缺口，不是空气墙的直接根因。
+
+## 后续修复顺序及最小验证矩阵
+
+用户已授权实施根因修复、独立审查和长距离跨权威区域实测。以下排查数字保留为改前证据，实施与验收结果在本节续写，不覆盖原始失败。
+
+### 本轮实施决策
+
+- World 在原有同一冻结切点构造碰撞与属性两个只读输入；普通换窗先发送碰撞窗口，再发送同 N 的完整属性投影，之后继续原 FIFO 增量。初次 bootstrap 继续完整快照。沿既有线协议，不添加网络重试或第二权威来源。
+- 当前窗口载荷/组件缓存回填按其实际依赖失效，不能被无关区域的世界 seq 前进一律废弃。复用已有请求作用域和失效入口；测试必须证明相关编辑仍拒绝旧结果。
+- Player 保留现有差分算法，单个生命周期受控任务构造不可变碰撞结果，原 FIFO marker 到达后在自然 tick 安装；等待期间继续旧合法域的移动。移交只运输原 marker/数据，不运输本机任务或 native资源。
+- 客户端通过既有 Rust World 的 Clone/SharedShape 复用未变区域，按已消费 FIFO 最新版本准备新窗；历史版本保留各自不可变 native引用，ACK回放不重复重建。
+- 可观测面复用 window阶段、输入/ACK、碰撞构建和Scene移交记录。判定预算仅属测试；正式运行不增加兜底、重试、自愈或重复校验。
+
+开工自查：World维护切点及增量连续性，Player维护移动与碰撞版本，客户端只消费权威数据；新任务随owner结束释放；缓存是派生物，失效走原owner；属性准备的延迟不再决定碰撞供给。依据为上文Erlang官方NIF语义及本仓已存在的不可变World/SharedShape实现，不新建另一套碰撞算法。
+
+1. 补齐同一请求的 freeze/input/index/geometry/projection 阶段耗时；先解释现有未分解区间，避免盲目增并发或扩窗。
+2. 在同一权威版本/FIFO 契约下，避免完整非碰撞属性准备阻塞运动所需碰撞数据；复用重叠区域与既有版本，不另设世界真值。
+3. 将重型碰撞准备移出 Player 输入处理回调，明确异步结果版本、期间增量和安装切点。客户端复用未变 occupancy/shape，避免重叠区反复全量构造。
+4. 依正常最大速度与实测准备上界确定有界预取提前量，保持完整 XYZ。仅增大窗口会增加快照和内存负担，不能作为根治。
+5. 保留未知空间保护与显式失败；验收预算只在测试侧，不添加生产兜底门禁。
+
+| 要证明的事实 | 最小验证 |
+|---|---|
+| 慢窗口期间重叠已知域仍能移动 | 现有预测集成反例：延迟窗口、继续输入、未知边界拒绝、新墙不穿透 |
+| 属性准备不再拖住碰撞 | 同一权威切点、有意延迟属性构造，验证碰撞及后续可靠事务顺序 |
+| Player 不因构建停处理 | 真实 native 与密集城市样本，测输入处理/ACK间隔及 install耗时，不用空Source替代 |
+| 城内连续行走达到目标 | 同版本公网或等价镜像，1个受控客户端、1连接、明确120秒路线及清理；跨至少3个相邻窗，对齐输入/位置/travel/预测/ACK/服务端阶段时延；启动前记录UDP基线，过程中观察 |
+| 不破坏共享契约 | 新旧窗口交集、XYZ负坐标与垂直跨窗、期间权威增量、真实障碍和有限回放；协议变更再扩大到双端兼容验证 |
+
+流送先于到达的工程参照：[Epic World Partition](https://dev.epicgames.com/documentation/en-us/unreal-engine/world-partition-in-unreal-engine)。这里只借鉴 loading source 与预加载职责，**不引入 UE World Partition 作为第二套体素权威**。
+
+## 产物、复现命令与未验证项
+
+产物目录：`.demo/observe/ortutol-walk-audit-20261219/`。
+
+- `production-filtered.log`：70分钟范围内按关键事件过滤，451行；三次邻窗请求始于403、414、434行。
+- `production-window-detail.log`：05:41–05:51 UTC 关键词采样，取最后18000行；不是完整无截断服务器日志。
+- `production-movement.log`：05:48–05:50 UTC 窗口、属性、contact等事件；当前info级没有逐输入/逐位置证据。
+- `production-scene.txt`：实际生产 Scene2、拓扑和事后资源配置。
+- `analyze.py` / `analysis.json`：完全离线的窗口配对和数值复算，无网络、无服务端启动。
+
+```powershell
+python .demo/observe/ortutol-walk-audit-20261219/analyze.py
+```
+
+只读远端日志原始采集命令（SSH连接已退出）：
+
+```sh
+docker logs --since 70m voxim_qinglan-app-1 2>&1 | grep -E 'collision_window|canonical_snapshot|canonical_feed|voxel_prepare|voxel_serve_item|voxel_page_load|voxel_residency|voxim_session|movement_tick|tick_overrun|input_expired' | tail -10000
+docker logs --since 2026-12-20T05:48:00Z --until 2026-12-20T05:50:00Z voxim_qinglan-app-1 2>&1 | grep -E 'region_tick|voxel_property_batch|voxel_window_|movement_embedded|movement_geometry|input_start|movement_contact' | tail -2000
+docker exec voxim_qinglan-app-1 cat /demo-20261204/topology.json /demo-20261204/scene-2.json
+```
+
+初次只读排查未运行：新客户端复现、性能压测、服务端/客户端构建与功能测试。未闭合：本次用户逐帧停步的直接关联、线上r5准确源码身份、改前服务端剩余等待的完整细分。以下修复与实测单独记录。
+
+## 修复与分阶段验证
+
+已实现碰撞／属性同切点分开发送、逐区域载荷回填失效、按整件输入回填几何、碰撞投影比较归一化世界前缀seq、Player异步差分构建，以及客户端未变chunk与历史native复用。没有新增生产重试、自愈或未知数据兜底，未改冻结协议样本。
+
+- World/Feed/投影相关回归 **40/40**；最小反例已记录分离属性的改前红、无关提交使缓存失效的改前红，相关编辑仍拒绝旧结果，split期间真实编辑严格验证window→properties→delta顺序。
+- Player关联回归 **20/20**；另补真实Player构建途中seal/import与正常stop清理 **2/2**。延迟构建替身仅证明owner持续响应与FIFO语义，不代表城市耗时。
+- 客户端两个改前重复构建反例失败；修复后M1 WindowReuse/Prediction/CollisionTimeline/ClientEntry **65/65**，missing/unexpected均0。Native正式online_ffi **3/3**。
+- 服务端、客户端分别独立审查。审查中发现并修正世界seq打失效碰撞投影缓存、碰撞专用路径多做几何输入捕获、测试暂停/恢复进程归属问题；补齐构建途中实际移交与任务退出反例。
+- 客户端历史native增加了Rapier容器/BVH保留，长路线必须测RSS与版本退休；不以ArtifactBytes下降冒充总内存改善。
+
+实跑准备及失败均保留于 `.demo/observe/ortutol-walk-fix-20261220/`。原12/8城市副本缺完整基底、粗层混有MapExtent=4；run-01在行走前触发当前MapExtent=2的尺寸断言，不能计移动验证。改用2026-12-20只读pg_dump取得的生产一致性数据库、生产不可变基底与发布定义；复制生产主世界系统目录范围，未将其他独立内容版本的Fine目录混入该世界。匹配现有生产驻留压力参数3072MB，保留本轮12GiB进程树资源上限。副本NPC通过现有公开注册表API停用，避免测试调用外部模型；三Scene分界1280/1408仅为测试配置。原生产和原旧副本均不改。
+
+### run-02 新发现与后续切片
+
+服务端两次请求→安装为1.183/1.450秒，后台构建173/237ms，owner安装均2µs；Scene1→2的cut/resumed输入号4859→4860、模拟tick12561→12562连续，移交约381ms。
+
+但客户端frame893→894间隔7.636秒。该帧补录458个序号，其中已确认前缀不再积分，其后仍从旧状态沿旧采样轴预测，冲到1277.72；后续ACK4301记录raw_error=54.448m。另有9.011秒长帧。测试未完成，累计预测路径不能作为真实路线成绩。
+
+`replay.command`原来经异步日志队列、B5到点记录为同步日志，外层时间和文件行顺序会错位；第一段实际上成功，随后第二段超时。测试驱动已补采样时wall/engine_frame及目标/起点时刻；超时释放键并立即终止后续步骤，不改10秒或20cm门槛。
+
+输入补录放大器已定位：PendingAck只保首个，后续更新ACK直接丢弃；碰撞就绪后从过旧锚点重放大量已经由权威处理的输入。最小决策为保留首个固定fence目标及最新ACK两个有界样本，避免确认饥饿又不丢最新事实；预测是否等待直接从待接纳ACK的SimulationTick与CurrentTick派生，墙钟采样序号仍按原60Hz记录，不跳号、不改dt、不引入额外超时/恢复状态。正常预测领先ACK时仍按原已知域前进。依据为既有M2a固定fence契约及[已确认状态只重放未处理后缀](https://www.gabrielgambetta.com/client-side-prediction-server-reconciliation.html)原则，不照搬其他引擎的变dt批次。
+
+7–9秒长帧的具体owner还需CPU/GPU/任务Trace。`GGameThreadTime`扣除了等待，Actor GT统计不能排除完整帧停顿；诊断轮与最终性能轮分开。共享Voxim目录另有前厅任务持续修改并曾破坏构建，因此客户端后续在 `../Voxim-walk-fix-20261220` 的同一HEAD加本任务变更上构建，最终只同步本任务拥有的文件，不覆盖其他工作。
+
+### long-06 移交输入接纳切片（实施前决策）
+
+此前独占 GPU 的 `profile-04` 两段诊断路线共约 53m，CPU/GPU trace 的完整 FrameLoop 最大 117.860ms，
+p95 26.073ms，未重现 run-02 的 7–9 秒长帧。它不能区分此前其他渲染争用与并行 UI 修改各自的贡献，
+也不能代替后续长路线。客户端首个固定 ACK 加最新 ACK 的实现经过健康预测领先场景复核，
+最终 Prediction / Transfer / WindowReuse / 行走超时 harness 共 61 项通过；该修复已同步回主客户端目录。
+
+World canonical 编码任务另发现整个 World state 被闭包捕获，每个并发编码进程复制大堆。
+改为 owner 按区域冻结现有 serve_input，复用原编码函数；最小 worker 堆反例由 13,819,864 B 降至 2,840 B。
+25 项直接测试、8 项关联集成和 1 项 Fine 边界通过；城市三 Scene 启动采样峰值约 5.25GiB，
+先前失败为 14.46GiB 触发原 12GiB 守护上限。未扩大上限、强制 GC 或新增缓存兜底。
+
+`long-05` 只遇到其他 UE 构建占据全局 UBT 锁，未开始移动，不计作行为验收。
+`long-06` 的 88 段目标全部到达，计划路线 1,845.923m、实际测量 237.288s，
+Scene 为 1→2→3→2→1→2→3→2→1；14,238 条输入样本中预测暂停为 0。
+帧间隔 p95/p99/max 为 19.096/47.417/155.652ms；28 个窗口的服务端请求→安装 p95/max 为 2.300/2.467s，
+owner 安装 p95/max 为 3/9µs。客户端只完成 27 个窗口，最后一个在测量结束后到达并在退出前未驻留，
+原报告保持 incomplete；后续恢复既有 harness 默认 5 秒收尾期，只用于已发出窗口交付，不扩大移动测量时段。
+行走期客户端 RSS 峰值约 8.68GiB，服务进程树约 3.94GiB；客户端 UDP 2、服务端 24，清理后本轮占用为 0。
+1,912.9m 是客户端预测轨迹累计值，不能作为权威路程。以下移交纠偏阻止本轮整体体验验收。
+
+88段普通行走和8次Scene身份移交完成，但8次新epoch均出现0.785–3.849m ACK纠偏。Gate在seal/prepare/commit中同步等待，quicer消息不携带原到达戳，恢复后才采now；目标Player还会在claim/persist等待结束后立即追帧，抢在邮箱内合法输入之前最终处理槽。不能以输入号连续或predicted=0为零宣称丝滑。
+
+- Gate继续独占入站时间和路由，使用OTP `:gen_server.send_request/check_response`调用Player seal与Session prepare/commit的公开异步入口，caller仍是Gate。禁止Task包装这些有caller身份和同发送者顺序要求的调用。
+- seal/prepare期间每个已解码InputBatch一次冻结`{node, monotonic_us, server_us}`，原样FIFO运输到目标`Player.input/4`；不做第二套InputSlots接纳、去重或冲突规约。暂存字节与现有出站reliable队列共用16MiB连接预算，不新增配置。既有transfer_ready_timeout覆盖整个异步移交，关闭/超时释放alias、队列及目标预留。
+- 装备准备使用单个Gate生命周期内的临时Task，context在Gate构造、sink仍指向Gate；Session调用仍由Gate发起。已有冷编辑反例证明装备排入串行edit_worker会让移交等待无关的慢编辑，因此不共享该运输队列。任务结果与停止清理沿 [Elixir Task 生命周期](https://hexdocs.pm/elixir/Task.html#module-async-and-await)，不新增任务池或重试。Player在claim/persist后保持prepared，最终激活消息排邮箱尾部，先处理已排队输入，再advance并回复。
+- 不改变线协议、origin、固定60Hz、deadline、3tick hold、旧槽不可重写规则。正常缺包仍held→neutral，真实迟到仍拒绝。
+- 最小红例：Gate seal/prepare/装备/commit屏障中仍接纳输入，释放后ingress早于屏障；合法重复/冲突批完整保留；预算超限与等待超时清理；真实Session证明异步caller仍是Gate；真实prepared Player在body claim等待期间已有合法输入先于激活追帧消费。只启动必要模块，不启动网络。通过后才做同一长路线8次实际移交复验。
+
+依据：[OTP异步GenServer请求](https://www.erlang.org/doc/apps/stdlib/gen_server.html#send_request/2)和[同发送者信号顺序](https://www.erlang.org/doc/system/ref_man_processes.html#signals)。改动owner为Gate连接、WorldServer.Session公开请求边界和Player激活生命周期；InputSlots算法保持不变。阶段证据保存在`.demo/observe/ortutol-walk-fix-20261220/`。
+
+Player 最小反例改前误替代 6 槽，改后为 0；4 项激活生命周期和相关 5 个文件共 30 项通过。
+Gate 最小反例改前在 seal 屏障内不能响应 500ms 的状态查询，改后四个等待点持续收输入且保持原 ingress。
+独立审查发现并修正 fresh 身份在 commit 回复前发出的关闭通知被丢弃，另补装备任务取消、异常与旧编辑任务存活反例。
+最终 Gate 生命周期 14、既有 M4a 11、Session 6 项通过；M4a 文件中另 94 项未选，不计通过。
+复跑为 WSL 执行 `bash .demo/observe/ortutol-walk-fix-20261220/test-handoff-gate-session.sh <新的输出目录>`；
+本轮证据在 `handoff-verification-final/`。独立审查放行代码，但不以这些替身测试替代真实路线。
+
+### long-07 联合验收配置
+
+服务端基线 `a1f34508bd719a2317328209e973aab153c43407` 加本轮修复，客户端隔离树基线
+`ac37610f8fc27ec2f0a8f7138240c15d8731f4e5` 加本轮修复；运行前补丁与摘要分别保存为
+`long-07-source-{server,client}.patch`、`long-07-source.json`，实际客户端二进制身份由 harness manifest 记录。
+正式 release 经 `build-release.sh` 在 WSL 重新构建，退出 0，日志 `release-handoff-build.log`。
+三 Scene 已加载同一生产副本，未修改公网；只在三个测试 VM 使用官方
+[Logger 模块级配置](https://hexdocs.pm/logger/Logger.html#put_module_level/2) 开启 Player 原有 debug 输入事件，
+其余模块仍为 info。配置命令见 `enable-player-input-observation.exs`，实际输出在 `long-07-player-debug.log`。
+额外输入观测成本计入此次样本，不能把不同日志配置当严格同条件性能对照。
+
+本轮仍为单真实 RHI 客户端、单连接、原 88 段路线及 600 秒客户端总上限，服务器守护最多 900 秒、12GiB 进程树上限。
+GPU 和 UE 全局构建锁已向实际占用者协调；结束由驱动清理自己的 UE、release、PG，并保存双端 UDP 基线和运行采样。
+
+### long-07 失败与后续范围
+
+本轮到达 40/88 个目标，第 41 段未闭合，第四次 Scene 2→1 提交前连接关闭，不能验收完整路线。
+前三次移交共 106 个恢复槽全部 `received_once`，轴和动作与客户端原输入一致，首个新 epoch ACK 的
+raw/replay 误差均为 0，substituted 水位 434 没有新增。第四次目标已经收到 198 条 arrival（197 accepted、
+1 条 late 冗余），但无积分、transfer_resumed 或新 ACK。客户端 08:38:26.914 UTC 记录
+`QUIC closed status=0 app=0`，随后 session_end reason=3，harness 按既有故障规则中断。
+服务端没有 mmo_session_closed / transfer_failed，流 DOWN 与 Scene 清理 reason=2 是结果，不能当成重复登录根因。
+
+独立代码排查发现异步 commit 后的请求归属竞态：客户端 Ready 后立即发出新 Scene 的 mechanism subscribe，
+Gate 此时 `state.player/state.identity` 尚指旧 owner，串行编辑 worker 冻结了旧 context。
+`Intent.execute → Player.tool_context` 可能撞上旧 Player 退场，进程调用退出沿链接终止 Gate。
+前三次同类请求在旧 Player 尚活时返回 invalid_state；第四次该请求只有 ingress、没有完成日志。
+下一切片先用正常订阅入口写最小反例，再修复请求的自然 FIFO 和 owner 切换；不以吞掉 noproc、重试、
+放宽输入截止或永久返回 invalid_state 代替修复。日志本身尚不足以单独证明具体调用的退出原因。
+
+独立审查随后找到现有双端契约的精确入口：客户端 `FVoxelGateSession::SubscribeMechanismsAfterReady`
+把 Ready 后同一 control 流的 TimeProbe / TimeReply 作为移交已提交屏障，再从独立 voxel 流订阅。
+Gate 异步等待期间提前把 TimeProbe 发给旧 Player，破坏了该既有屏障。修复切片恢复 Ready 后普通可靠请求
+在 commit 完成后处理的自然顺序，包括 TimeProbe；移动 InputBatch 仍先匹配并即时转发。
+运输缓冲沿同一连接预算，不添加新的确认协议，不改客户端屏障、输入截止、路线或容差。
+
+产物：`long-07/walk-analysis.json` 为 incomplete；独立 `handoff-input-audit-20261220T084139948339Z.json` 为 failed，
+实际 4 / 配对 3 / 预期 8。审计器 9 个离线反例通过；未闭合移交也保留在报告中。驱动退出 1，
+所有自身 UE / release / PG 已清理，guard returncode=0、reason=null、owned UDP=0，未触发资源上限。
+GPU/构建窗口已经归还，修复后另开新输出目录重跑原路线。
+
+### postReady 修复的红绿与复核
+
+`post-ready-barrier-red.log` 中两项明确失败：TimeProbe 在 commit 前已到旧身份；装备通知未刷新。
+修复后 control 消息仅解码一次并暂存合法值，voxel 暂存原帧，内部通知与外部帧按接收顺序运输；
+只有 InputBatch、Ready 和 SessionEnd 保持即时处理。commit 先切新身份，再经原入口顺序处理，
+首帧拒绝关闭后清空剩余队列。未知身份没有放宽；fresh 身份的正常退出仍立即清理。
+
+`tool-context-retired-red.log` 通过真实 Intent 入口复现旧 PID 的 noproc；最终只将 tool_context 明确退休
+（noproc/normal/shutdown）归为原 invalid_state，不联系新 owner、不执行第二次 World 工作、不重试。
+未知错误和真实 5 秒调用超时继续传播，其余 Player API 保持原语义。
+
+相关结果：Gate 生命周期 20/20、M4a 12/12（94 未选）、Session 6/6；Player 新生命周期 5 加既有 Intent 6，
+共 11/11。产物 `post-ready-lifecycle.log`、`post-ready-m4a-final.log`、`tool-context-retired-regression.log`。
+独立审查逐项核对原屏障、字节预算、通知、关闭短路和旧付费请求不重绑，未发现确定阻塞缺陷。
+`release-barrier-build.log` 记录 WSL prod 正式 release 构建退出 0；以上仍不代替下一轮 88 段真实路线。
+
+## 最终真实路线：long-08
+
+**连续行走行为在本轮生产数据副本中完成；严格全量诊断仍为 incomplete，公网未部署。**
+实际经过 `1→2→3→2→1→2→3→2→1`，88/88 个目标全部到达，测量 233.788925 秒，
+计划路线 1,845.923m。全程通过正常移动输入行走，未传送或放宽 10 秒 / 20cm 判定。
+本轮属同一自有隔离副本修复套件，使用新账号；未手工回填在线权威状态。服务端来源补丁为
+`long-08-source-server.patch`，客户端二进制与 long-07 相同，来源身份见 `long-08-source.json` 和运行 manifest。
+
+| 已直接观察的事实 | long-08 结果 |
+|---|---|
+| 输入样本与预测暂停 | 14,028 条；暂停 0；持续输入静止区间 0 |
+| 跨区 | 8 次客户端移交；8 次首次 ACK 的 raw/replay 误差均为 0 |
+| 全行走段 ACK | 4,277 个可比较样本；最大误差 0.000003922m；substituted 水位始终为 280，未新增 |
+| 客户端提交帧间隔 | 13,410 个间隔；p50 16.680ms / p95 18.687ms / p99 45.105ms / max 108.251ms |
+| 换窗交付 | 28 次 received / installed / client begin / resident 一一对应，R 连续 2..29，N 单调；最后一窗在行走结束后 123.296ms 完成 |
+| 完整请求链时延 | 有 request 记录的 27 窗：中位 920.117ms / p95 1749.760ms / max 2383.803ms；另一窗不补算 |
+| Player 碰撞安装 | 28 窗中位 2µs / p95 8µs / max 230µs；后台 native 构建 max 266.083ms，未移回输入回调 |
+| 内存采样峰值 | 服务启动全段 5.313GiB、行走期 4.299GiB；UE 8.922GiB。采样峰值不等于瞬时上界 |
+| UDP | 行走期客户端 2、服务端 24，均稳定；结束本轮 owned=0 |
+| 客户端退出 | 正常 ClientLeave；驱动退出 0、replay_completed |
+| 本轮清理 | UE、release、PG 已退出；guard reason=null / returncode=0；owned UDP=0 |
+
+`client_prediction_distance_m=1863.945` 是客户端轨迹累计，不称为独立权威里程。
+第 22 / 44 / 66 段的三个低目标进展候选均紧接折返：输入轴已反向，原速度连续减速穿零后反向，
+位置持续变化且 ACK 一致；它们不是预测停步或空气墙。p99 和最大帧间隔仍保留，不能把 p95 数值写成每帧恒定 60fps，
+也不把提交时刻冒充显示器实际呈现延迟。
+
+### 独立复核与证据缺口
+
+独立输入审计见 `long-08/handoff-final-review.md`、`handoff-direct-evidence.json`，
+独立窗口/资源审计见 `independent-server-review.json`，主会话客户端复核见 `root-client-review.json`。
+8 次移交恢复前缀共 307 槽，实际有 selection 记录的 228 槽
+全部 received 且轴/动作逐条一致；第 4 次缺 5 槽、第 8 次缺 74 槽，并缺对应两条 transfer_resumed。
+另外一笔窗口缺原始 request 日志，Gate commit 日志只有 7 条，第 8 条也缺失；第 8 次仍有新身份 ACK 和
+提交屏障后的正常订阅结果，不能拿这些结果补造日志。缺口在未裁剪源日志也存在，不是身份配对规则可修复的问题。
+因此原 `walk-analysis.json`、严格移交审计和其非零诊断退出码保留，不跳过、补写或把缺日志计作通过。
+
+同一 release 的实际启动 handler 配置为 burst 500 条 / 1000ms、sync queue 10 / drop 200 / flush 1000，
+见 `release-logger-default.log`（通过 release eval 读取，未启动项目应用或网络服务）；本轮只增加 Player 模块 debug，
+未修改 handler。该配置支持限流造成高频诊断缺口的解释，但不足以重建缺失事件或证明每条具体丢弃原因。
+六次完整记录的 cut→resume 可报实测值，另两次精确时延与逐槽完整性保持未验证。
+28 个窗口的服务端完整 PropertyBatch（加初始共 29 批）均有发送记录，客户端属性收妥未独立逐批记录；
+只将 28 个碰撞窗口驻留计作完整交付。未采集 CPU 利用率或显示器实际呈现时延，不从安装耗时推断整机 CPU 降幅。
+
+本次完成结论限定为：根因代码修复、独立代码审查，以及上述单客户端实际路线的行为结果。
+不扩为公网网络、多玩家容量、跨主机时钟、故障接管、完整画面质量或打包分发验收。
+公网青岚仍运行原版本；本轮 native 接口导致 kernel 身份更新，发布时客户端和服务端必须使用匹配构建。
+
+### 复现与复判命令
+
+以下使用本轮已经准备好的隔离生产副本和匹配客户端；运行前仍须协调 GPU / UE 构建锁，输出目录每次取新名字。
+
+```powershell
+wsl -d Ubuntu-22.04 --exec bash /mnt/d/hemifuture/ex_mmo_cluster/.demo/observe/ortutol-walk-fix-20261220/build-release.sh
+python .demo/observe/ortutol-walk-fix-20261220/server/native-server.py start
+Get-Content .demo/observe/ortutol-walk-fix-20261220/enable-player-input-observation.exs -Encoding utf8 | python .demo/observe/ortutol-walk-fix-20261220/server/native-server.py rpc
+python .demo/observe/ortutol-walk-fix-20261220/run_walk.py --run <新的运行名>
+```
+
+`run_walk.py` 的 finally 清理自身 UE / release / PG 并保存资源记录。离线复判保留原报告，单独输出新文件：
+
+```powershell
+python .demo/observe/ortutol-walk-fix-20261220/analyze_walk.py .demo/observe/ortutol-walk-fix-20261220/long-08 --output .demo/observe/ortutol-walk-fix-20261220/long-08/new-walk-review.json
+python .demo/observe/ortutol-walk-fix-20261220/audit_handoff_inputs.py .demo/observe/ortutol-walk-fix-20261220/long-08
+```
+
+当前诊断退出非零表示上述已保留的证据缺口，不与实际路线完成或驱动退出 0 混为一谈。

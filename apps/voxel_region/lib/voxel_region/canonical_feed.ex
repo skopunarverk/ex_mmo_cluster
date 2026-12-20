@@ -36,9 +36,8 @@ defmodule VoxelRegion.CanonicalFeed do
       {:snapshot, token, request, box, include_chunks, capacity, opts} ->
         started = System.monotonic_time(:microsecond)
 
-        case snapshot(world, token, box, include_chunks, capacity, chunk_cache, opts) do
+        case deliver(subscriber, world, token, request, box, include_chunks, capacity, chunk_cache, opts) do
           {:ok, snapshot, payloads, next_cache} ->
-            send(subscriber, {:canonical_snapshot, request, snapshot})
             :ok = GenServer.call(world, {:window_finished, token, :ok, payloads}, 300_000)
 
             Logger.info(
@@ -62,6 +61,31 @@ defmodule VoxelRegion.CanonicalFeed do
         send(subscriber, delta)
         loop(subscriber, world, chunk_cache)
     end
+  end
+
+  # 同一发送进程维持窗口、同 N 属性、后续增量的原有顺序；只有首次入场需要合并完成再交付。
+  defp deliver(subscriber, world, token, request, box, chunks, capacity, cache, opts) do
+    deferred = Keyword.get(opts, :defer_properties, false)
+    collision_opts = if deferred, do: Keyword.put(opts, :include_properties, false), else: opts
+
+    with {:ok, snapshot, payloads, next_cache} <-
+           snapshot(world, token, box, chunks, capacity, cache, collision_opts) do
+      snapshot = if deferred, do: Map.delete(snapshot, :property_context), else: snapshot
+      send(subscriber, {:canonical_snapshot, request, snapshot})
+
+      if deferred do
+        with {:ok, view, _pulls} <- input(world, token, %{}, 0, :property_cursor) do
+          {properties, geometry} = WindowSnapshot.build_properties(view, box, opts)
+          send(subscriber, {:canonical_window_properties, request, properties, box})
+          remember_geometry(world, token, geometry)
+          {:ok, snapshot, payloads, next_cache}
+        end
+      else
+        {:ok, snapshot, payloads, next_cache}
+      end
+    end
+  rescue
+    error -> {:error, {:canonical_assembly, Exception.message(error)}}
   end
 
   defp snapshot(world, token, box, include_chunks, capacity, chunk_cache, opts) do
@@ -94,8 +118,7 @@ defmodule VoxelRegion.CanonicalFeed do
          :ok <- log_input(started, pulls, view.seq),
          {:ok, snapshot, %{cache: _cache, snapshot_geometry: geometry} = prepared} <-
            WindowSnapshot.build(view, box, opts) do
-      for rows <- Enum.chunk_every(geometry, 16),
-          do: :ok = GenServer.call(world, {:window_geometry, token, rows}, 300_000)
+      remember_geometry(world, token, geometry)
 
       {:ok, snapshot, VoxelRegion.World.Payloads.export_cached(prepared)}
     end
@@ -106,11 +129,16 @@ defmodule VoxelRegion.CanonicalFeed do
     :ok
   end
 
-  defp input(world, token, view, pulls) do
-    case GenServer.call(world, {:window_input, token}, 300_000) do
+  defp remember_geometry(world, token, geometry) do
+    for rows <- Enum.chunk_every(geometry, 16),
+        do: :ok = GenServer.call(world, {:window_geometry, token, rows}, 300_000)
+  end
+
+  defp input(world, token, view, pulls, field \\ :cursor) do
+    case GenServer.call(world, {:window_input, token, field}, 300_000) do
       :done -> {:ok, view, pulls}
       {:error, _} = error -> error
-      items -> input(world, token, WindowSnapshot.accept(view, items), pulls + 1)
+      items -> input(world, token, WindowSnapshot.accept(view, items), pulls + 1, field)
     end
   end
 end

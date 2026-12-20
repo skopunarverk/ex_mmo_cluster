@@ -12,6 +12,22 @@ defmodule VoxelRegion.World.WindowSnapshot do
   # 256 条一批兼顾单次运输峰值（满足 flat_size 上界）并把跨进程同步往返次数缩减为原 1/4。
   @batch 256
 
+  @doc "在 World 内保留本窗口整件的原输入引用；不跨进程运输，不以世界总 seq 代替几何依赖。"
+  def geometry_inputs(%{properties: nil}, _box), do: %{}
+  def geometry_inputs(state, box) do
+    for owner <- Canonical.refined_owners_in_regions(state, CollisionSource.regions(box)),
+      into: %{}, do: {owner, Observation.component_inputs(state, owner)}
+  end
+
+  @doc "异步结果只在该整件几何与目录未改变时回填既有缓存；其他世界提交不废弃它。"
+  def accept_geometry(state, inputs, rows) do
+    current = Enum.filter(rows, fn {owner, _} ->
+      Map.has_key?(state.refined_owners, owner) and
+        Map.get(inputs, owner) == Observation.component_inputs(state, owner)
+    end)
+    Observation.remember_component_geometry(state, current)
+  end
+
   @doc "在 World 堆上冻结窗口输入引用；不编码，不跨进程复制。`include_properties: false` 跳过属性行/世代/灵炁冻结（如浮空岛只读碰撞接缝）。"
   def freeze(state, box, opts \\ []) do
     include_properties = Keyword.get(opts, :include_properties, true)
@@ -275,6 +291,23 @@ defmodule VoxelRegion.World.WindowSnapshot do
 
   @doc "在发送进程重建可丢弃索引，沿唯一观察算法组装快照。"
   def build(view, box, opts \\ []) do
+    {view, cached} = prepare_view(view)
+    geometry = prepare_geometry(view, box, opts)
+
+    Observation.capture_canonical_snapshot(
+      %{view | snapshot_geometry: geometry}, box, geometry, cached, opts
+    )
+  end
+
+  @doc "消费已冻结的属性输入；不重新物化区域或建立碰撞，保持窗口 N 不变。"
+  def build_properties(view, box, opts) do
+    {view, _cached} = prepare_view(view)
+    geometry = prepare_geometry(view, box, opts)
+    properties = Observation.capture_properties(view, box, geometry, opts)
+    {Map.put(properties, :transaction_seq, view.seq), geometry}
+  end
+
+  defp prepare_view(view) do
     cached = view.payloads
     view = Map.drop(view, [:payloads])
 
@@ -298,22 +331,15 @@ defmodule VoxelRegion.World.WindowSnapshot do
         Payloads.cache_put(acc, key, bytes, header)
       end)
 
-    geometry =
-      if Keyword.get(opts, :include_properties, true) do
-        Map.merge(
-          view.snapshot_geometry,
-          Observation.snapshot_component_geometry(view, box, view.snapshot_owners)
-        )
-      else
-        %{}
-      end
+    {view, cached}
+  end
 
-    Observation.capture_canonical_snapshot(
-      %{view | snapshot_geometry: geometry},
-      box,
-      geometry,
-      cached,
-      opts
-    )
+  defp prepare_geometry(view, box, opts) do
+    if Keyword.get(opts, :include_properties, true) do
+      Map.merge(view.snapshot_geometry,
+        Observation.snapshot_component_geometry(view, box, view.snapshot_owners))
+    else
+      %{}
+    end
   end
 end

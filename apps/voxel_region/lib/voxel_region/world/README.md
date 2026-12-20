@@ -33,6 +33,14 @@ sequenceDiagram
    成功后 `Log.remember_entry` 更新页索引、保留事务并唤醒热模拟；失败就回复原因、返回 `before`，不留下半个修改。
 5. **下发**：`Observation.fanout` 推给订阅者，`fanout_canonical` 推给每个角色的碰撞流。
 
+连续移动换窗在同一 World 切点冻结碰撞与属性输入，`CanonicalFeed` 先交付碰撞窗口，随后交付同 N 的完整属性批，
+最后继续原 FIFO 增量。首次 bootstrap 仍合并完成。属性计算不再是运动窗口供给的前置条件；两份输入随原订阅任务结束释放。
+载荷异步回填沿原 `Payloads.cache_delete` 按区域撤销，整件几何按原输入和目录接纳；无关世界事务不废弃未变缓存。
+碰撞投影缓存比较时只归一化世界前缀 seq，其余身份及正文仍逐字节比较，避免无关热事务让重叠区重新投影。
+缺失 canonical 载荷先由 World 按区域冻结既有 `serve_input`，编码任务只接收该区域的不可变输入，
+不捕获整个 World state；HTTP 与 canonical 使用同一编码实现。任务复制成本的最小反例见
+`test/canonical_materialization_test.exs`，城市副本的实际进程树内存记录见连续行走修复报告。
+
 模拟由 World 自己的定时消息推进：`thermal_tick`（热）、`liquid_tick`（液体）、`projectile_tick`（飞行体），
 结果同样经 `Log` 提交。没有玩家时模拟照常推进（[持续演化决策](../../../../../docs/10-active/voxel-authority/2026-10-24-world-region-paging/continuous-world-decision.md)）。
 

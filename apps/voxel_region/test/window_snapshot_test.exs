@@ -244,6 +244,25 @@ defmodule VoxelRegion.WindowSnapshotTest do
     assert catalog_changed.snapshot_geometry == %{}
   end
 
+  test "异步整件几何只按自身输入接纳，无关 seq 前进仍命中，相关编辑拒绝旧结果" do
+    alias VoxelRegion.World.{Canonical, Observation}
+    owner = {1, 1}
+    cell = {0, 0, 0}
+    state = %{empty() | properties: %{digest: <<1::256>>, materials: %{11 => %{"max_hp_per_macro" => 512.0}}},
+      refined: %{cell => %{0 => {11, owner}}}}
+      |> Canonical.index_refined()
+    dependencies = WindowSnapshot.geometry_inputs(state, @box)
+    geometry = Observation.snapshot_component_geometry(state, @box, MapSet.new([owner]))
+    accepted = WindowSnapshot.accept_geometry(%{state | seq: state.seq + 1}, dependencies, Map.to_list(geometry))
+    assert Observation.cached_component_geometry(accepted, [owner]) == geometry
+    changed = Canonical.put_refined(state, cell, %{0 => {11, owner}, 1 => {11, owner}})
+    rejected = WindowSnapshot.accept_geometry(changed, dependencies, Map.to_list(geometry))
+    assert Observation.cached_component_geometry(rejected, [owner]) == %{}
+    catalog_changed = %{state | properties: %{state.properties | digest: <<2::256>>}}
+    rejected = WindowSnapshot.accept_geometry(catalog_changed, dependencies, Map.to_list(geometry))
+    assert Observation.cached_component_geometry(rejected, [owner]) == %{}
+  end
+
   test "组装的临时 LRU 淘汰不能丢掉已经冻结的完整区域字节" do
     alias MmoContracts.Voxel.{Payload, Codec}
     source = %{observer: self(), root: "unused"}
@@ -309,7 +328,7 @@ defmodule VoxelRegion.WindowSnapshotTest do
     assert Map.new(snapshot.regions)[{3, 0, 0}] == frozen
   end
 
-  test "异步几何缓存接纳拒绝旧切点和旧目录，不把旧汇总标成新输入的缓存" do
+  test "World 异步几何接纳保留无关提交结果，拒绝旧目录" do
     # 只测试：纯 World 回调的缓存接纳边界，不启动服务，不给运行中的 authority 注入状态。
     owner = {1, 0}
     old = %{digest: <<1::256>>, materials: %{}}
@@ -318,11 +337,12 @@ defmodule VoxelRegion.WindowSnapshotTest do
     state =
       %{empty() | properties: old, seq: 1, refined: %{{0, 0, 0} => %{0 => {11, owner}}}}
       |> VoxelRegion.World.Canonical.index_refined()
-      |> Map.put(:canonical_snapshots, %{token => %{feed: self(), seq: 1, properties: old}})
       |> Map.merge(%{clock: {VoxelRegion.World.Clock, nil}, input_ready: :queue.new(),
         input_scheduled: false, thermal_run: nil, thermal_due: nil, liquid_due: nil,
         page_load: VoxelRegion.World.PageLoad.new(), page_store: %{level: :ok},
-        residency: VoxelRegion.World.Residency.new()})
+        residency: VoxelRegion.World.Residency.new(), world_profile: nil})
+    state = Map.put(state, :canonical_snapshots, %{token => %{feed: self(),
+      geometry_inputs: WindowSnapshot.geometry_inputs(state, @box)}})
 
     for current <- [%{state | seq: 2}, %{state | properties: %{old | digest: <<2::256>>}}] do
       assert {:reply, :ok, next} =
@@ -332,7 +352,7 @@ defmodule VoxelRegion.WindowSnapshotTest do
                  current
                )
 
-      assert Map.get(next, :component_cache, %{}) == %{}
+      assert Map.has_key?(Map.get(next, :component_cache, %{}), owner) == (current.properties == old)
     end
   end
 
@@ -515,7 +535,7 @@ defmodule VoxelRegion.WindowSnapshotTest do
       magic: nil,
       anima: %{},
       pending_casts: %{},
-      pages: %{unit_damage: %{}}
+      pages: Pages.new()
     }
   end
 end

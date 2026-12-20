@@ -70,32 +70,39 @@ OwnerAck 在树中单独置于快照之前，仍逐包获取 native 发送进展
 
 ## Voxim M4a 受控移交
 
-`QuicConnection` 在收到当前 Player 的越界请求后同步 `Player.seal/2`，使先前输入与 seal
-来自同一 Gate 发送者。连接调用 `WorldServer.Session.prepare_transfer/4`，登记处经现有 `route_module` 调用 World prepare，先预留新 session epoch，
+`QuicConnection` 在收到当前 Player 的越界请求后调用 `Player.seal_request/2`，使先前输入与 seal
+来自同一 Gate 发送者，网络邮箱不等待回复。连接继续通过 `WorldServer.Session.prepare_transfer_request/4` 异步准备，登记处经现有 `route_module` 调用 World prepare，先预留新 session epoch，
 角色表仍保持旧 identity。连接可靠发送 `Session.Transfer`，等待客户端按切点 Fence、N/R 完成重绑。
-等待期间旧、新 identity 的 InputBatch 都改绑到被动目标 Player，datagram 与 control stream 共用同一入口；
+目标尚未创建时每批输入在Gate一次冻结原始到达三元组并FIFO暂存；目标存在后旧、新 identity 的 InputBatch 都改绑到被动目标 Player，保留该时间，经 `Player.input/4` 投递。datagram 与 control stream 共用同一入口；
 不再向源发送输入，不重编号输入序列或 tick，其他身份只计入 stale_identity。
 
-匹配新 identity 与移交 N/R 的 Ready 才触发 `WorldServer.Session.commit_transfer/4`。登记处以 Gate PID 与旧 identity
+匹配新 identity 与移交 N/R 的 Ready 后，连接拥有的单个临时Task完成装备安装，再由Gate调用 `WorldServer.Session.commit_transfer_request/4`。装备context与sink在Gate冻结，不等待无关的串行体素编辑；Dispatch异常显式回失败并关闭连接，不重试。
+登记处以原Gate PID与旧 identity
 比较当前角色 owner，World 完成源 detach / 目标 activate 后才更新 owner identity / scene_ref。
 重复登录改变 owner 会使旧 Gate prepare / commit 明确失败；连接结束显式清理源与待提交目标，
 Player 对 Gate 的 monitor 还负责连接退出后的生命周期清理。旧 Ready、错误 N/R 与提交后重复 Ready
-明确关闭连接，不能二次激活。目标输出在提交返回后按新身份接纳；旧输入和旧输出被隔离。
+明确关闭连接，不能二次激活。Ready接纳后的装备/激活输出按已知目标身份发送，目标终止通知在等待期也立即关闭；迟到commit成功不能复活已关闭连接。旧输入和旧输出被隔离。
 
-提交清空旧待发 datagram 和 snapshot 索引，但保留 `datagram_busy`，由真实 native sent 事件释放发送槽。
+客户端既有 `Ready → TimeProbe → TimeReply` 是提交屏障：Ready接纳后的普通control与voxel帧在Gate有界FIFO运输，提交成功、连接切到fresh后才正常接纳与分派。
+InputBatch先匹配并持续直通；重复Ready和SessionEnd仍立即处理。control帧只解码一次，voxel帧保留原字节到提交后解码；回放中一帧明确关闭连接即停止后续分派。
+同期间按cid产生的 `equipment_invalidated` 通知也保留，提交后沿原入口刷新新owner，不能丢弃导致装备投影永久陈旧。
+已进入编辑worker的旧角色动作不改绑新位置；角色退休由Player的公共上下文接口明确回 `invalid_state`，World未接纳的动作正常拒绝，不以worker泛catch或重试掩盖。
+
+发起提交时清空旧待发 datagram 和 snapshot 索引，提交期间接纳目标新输出，但保留 `datagram_busy`，由真实 native sent 事件释放发送槽。
 旧 Fence 在等待期间仍可正常下行，可靠 Control 与 Voxel 两条流不假设相互到达顺序。
 依据 [OTP Processes: Signals](https://www.erlang.org/doc/system/ref_man_processes.html#signals)
 的同发送者顺序语义，seal 必须由转发输入的 Gate 发起；`WorldServer.Session` 的单邮箱完成角色归属比较和提交，
 不新增第二份 authority 目录。World / Scene 拥有目标准备与碰撞一致性，Gate 不复制该校验。
 
 `:stats` 提供 `transfer_prepared`、`transfer_committed`、`transfer_pending_inputs`、`transfer_last_us`，
-以及 `pending_transfer` 的新 identity、切点 tick / seq、N/R、输入批次数与等待微秒数。
+以及 `pending_transfer` 的阶段、新 identity、切点 tick / seq、N/R、输入批次数、暂存字节与等待微秒数；`transfer_frame_bytes`记录postReady帧/通知的暂存字节。观察接口不复制artifact、输入队列或Task。
 `mmo_transfer_prepare` / `mmo_transfer_commit` 日志记录旧/新 Scene 与 epoch、切点、N/R、
 单调时间与等待输入样本数，不记录 Join token。时间是 Gate 本地 monotonic，不能拿跨 VM 原值相减。
 
 最小测试为现有 `test/gate_server/quic_connection_test.exs` 的 `M4aGateTransferTest`，
 纯 callback 测试不启动 QUIC / Scene 服务，覆盖 seal→prepare、等待输入、Ready、owner CAS 和旧输出隔离。
 真实 QUIC 与双 UE 移交仍由 Voxim M4a 集成入口验证，callback 通过不代表运行验收。
+`async_transfer_ingress_test.exs`以受控seal/prepare/装备/commit屏障验证真实时间戳、重复/冲突FIFO、共享预算、全程超时、fresh close与装备异常清理。公开async API沿[OTP send_request](https://www.erlang.org/doc/apps/stdlib/gen_server.html#send_request/2)保留caller，不能用Task替代Session调用者。
 
 M4a 并发编辑实跑发现：冷区域的 `World.prepare` 耗时曾占住 Gate 会话约 30 秒，连 Player 的移交请求都只能排在其后。
 现在普通单格、批次与 Prefab 的 `Dispatch.handle/2` 均由连接首次编辑时懒启动的一个 linked worker 串行执行；
@@ -120,7 +127,7 @@ Ready 在 control、编辑在 voxel，因此目标 Scene 编辑可能先到，�
 
 ### 连接内存边界（2026-12-03）
 
-- **可靠出站队列字节硬上限**：`QuicConnection` 累计待发可靠帧字节 `reliable_bytes`（在 `:stats` 暴露 `reliable_bytes` / `max_reliable_queue_bytes`，默认 16 MiB）；慢消费者导致队列超限时立即释放积压缓冲、记录 `reliable_queue_overflow` 并以 `:transport_closed` 显式断连。
-- **移交 Ready 截止时间**：进入 `pending_transfer` 后启动 `transfer_ready_timeout_ms`（默认 30 s）定时器；超时未收到匹配 Ready 时显式调用目标 `scene.leave/2` 释放预留、记录 `mmo_transfer_ready_timeout` 并断连。
+- **连接队列字节硬上限**：可靠等待字节 `reliable_bytes`、目标尚未创建时的输入运输字节以及postReady帧/通知字节共用既有 `max_reliable_queue_bytes`（默认16 MiB）；外部按原帧长度、内部通知按序列化大小计账。任一来源使合计超限都会释放积压并以 `:transport_closed` 显式断连。不丢弃重复/冲突批来凑预算，输入合法性只由Player裁决。
+- **移交 Ready 截止时间**：从发起seal起，`transfer_ready_timeout_ms`（默认30 s）覆盖seal、prepare、客户端Ready、装备与commit全部等待。关闭/超时取消请求alias、装备Task和队列，并经Session取消尚未返回的目标预留；已知目标立即leave。迟到回复不产生新连接状态。
 复现：在 Voxim 运行 `python Docs/M4a/tools/test.py --gate --out Saved/M4a/edit-worker-repeat voxim_aoi`；
 改前 Gate 阻塞见 `Saved/M4a/edit-worker-red`，跨流标签改前失败见 `Saved/M4a/edit-scene-red`，最终定向回归 `edit-scene-green` 为 18/18。

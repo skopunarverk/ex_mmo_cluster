@@ -15,6 +15,9 @@
 
 `WorldServer.Session` 是玩家和 NPC 共用的角色会话占用 owner，由本应用常驻监督。
 控制器通过 `claim/4`、`prepare_transfer/4`、`commit_transfer/4` 协作，原调用进程是被监视的 owner；Gate 停止不撤销 NPC 会话。
+Gate使用 `prepare_transfer_request/4`、`commit_transfer_request/4` 的OTP异步请求形式，仍由原Gate发出，caller身份与同步入口裁决相同。
+`cancel_transfer/3`与prepare来自同一发送者：超时或关闭即使早于prepare回执，也能撤销随后产生的目标预留；旧/其他owner不能取消新会话。
+该控制面不拥有第二套输入槽或时间锚点，网络到达时间仍在Gate冻结，由Player唯一接纳。
 
 `WorldServer.CityProject` 是城市规划出口 B（线上协同建城）的权威批准修订与分期单元 owner，由 `WorldServer.Application` 常驻监督。玩家与 NPC（经 `NpcServer.Skills.CityBuild`）共用 `execute_unit/4` 提交施工键 `{project_id, plan_rev, unit_id}`，由本服务核验批准修订与分期解锁资格后交 `VoxelRegion.World.city_unit_intent/4` 按角色权限与真实材料扣款原子提交并落盘持久完工回执；项目进度纯粹从 `World.city_unit_receipts/3` 派生，零影子状态。
 

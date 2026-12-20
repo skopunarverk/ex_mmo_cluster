@@ -56,11 +56,20 @@ defmodule VoxelRegion.World.PageLoad do
 
   @doc "既有载荷失效入口撤销该区域在途结果；无关事务和缓存容量淘汰不撤销。"
   def invalidate_payload(%{page_load: %{preparations: preparations}} = state, key) do
-    Enum.reduce(preparations, state, fn {token, %{payloads: payloads}}, acc ->
+    state = Enum.reduce(preparations, state, fn {token, %{payloads: payloads}}, acc ->
       if Map.has_key?(payloads, key),
         do: put_in(acc.page_load.preparations[token].payloads, Map.delete(payloads, key)),
         else: acc
     end)
+
+    # canonical 发送任务与 HTTP 请求共用内容失效入口，各自只撤销拥有的在途结果。
+    case Map.fetch(state, :canonical_snapshots) do
+      {:ok, jobs} ->
+        Map.put(state, :canonical_snapshots, Map.new(jobs, fn {token, job} ->
+          {token, %{job | payload_keys: MapSet.delete(job.payload_keys, key)}}
+        end))
+      :error -> state
+    end
   end
 
   # 冻结的只读组装视图没有请求生命周期；它的临时缓存不参与 World 在途结果接纳。

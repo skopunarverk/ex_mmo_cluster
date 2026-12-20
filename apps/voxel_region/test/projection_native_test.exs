@@ -3,8 +3,30 @@ defmodule VoxelRegion.ProjectionNativeTest do
 
   @moduletag :t0
 
-  alias MmoContracts.Voxel.Payload
+  alias MmoContracts.Voxel.{Codec, Payload}
   alias VoxelRegion.{CollisionSource, EpochChunk}
+
+  @tag :collision_cache_seq
+  test "无关世界事务只改快照 seq 时复用碰撞，内容或世界身份改变仍重投影" do
+    region = {0, 0, 0}
+    payload = %Payload{cells: :binary.copy(<<0, 0>>, Payload.extent() ** 3)}
+    bytes = Payload.encode(payload, %{}, 7, 1)
+    {_, cache} = CollisionSource.snapshot_chunks_with_cache([{region, bytes}], 4096, %{})
+    {stored, _} = Map.fetch!(cache, region)
+    reused = [%{coord: {0, 0, 0}, sentinel: :cached_projection}]
+    cache = %{region => {stored, reused}}
+
+    {chunks, _} = CollisionSource.snapshot_chunks_with_cache(
+      [{region, Codec.stamp_payload_seq(bytes, 8)}], 4096, cache)
+    assert chunks == reused
+
+    for changed <- [Payload.encode(payload, %{{1, 1, 1} => {11, MmoContracts.Voxel.Skins.uniform(11)}}, 8, 1),
+                    Payload.encode(payload, %{}, 8, 2)] do
+      {chunks, _} = CollisionSource.snapshot_chunks_with_cache([{region, changed}], 4096, cache)
+      refute chunks == reused
+      assert chunks == CollisionSource.project_region_bytes(region, changed, 4096)
+    end
+  end
 
   test "VXRE 快慢投影均不把装饰根精化成碰撞" do
     plain=%Payload{cells: :binary.copy(<<0,0>>,66*66*66)}
@@ -135,7 +157,8 @@ defmodule VoxelRegion.ProjectionNativeTest do
     assert Map.has_key?(cache1, region_coord)
 
     sentinel_chunks = [%{coord: {0, 0, 0}, sentinel: true}]
-    fake_cache = %{region_coord => {payload_bytes, sentinel_chunks}, {9, 9, 9} => {<<>>, []}}
+    {cached_bytes, _} = Map.fetch!(cache1, region_coord)
+    fake_cache = %{region_coord => {cached_bytes, sentinel_chunks}, {9, 9, 9} => {<<>>, []}}
 
     {chunks2, cache2} =
       CollisionSource.snapshot_chunks_with_cache([{region_coord, payload_bytes}], capacity, fake_cache)

@@ -3333,13 +3333,17 @@ defmodule VoxelRegion.World do
 
     token = make_ref()
 
+    deferred = Keyword.get(opts, :defer_properties, false)
+    collision_opts = if deferred, do: Keyword.put(opts, :include_properties, false), else: opts
     job = %{
       subscriber: pid,
       feed: feed,
       from: from,
-      seq: state.seq,
-      properties: state.properties,
-      cursor: VoxelRegion.World.WindowSnapshot.freeze(state, box, opts)
+      payload_keys: MapSet.new(CollisionSource.regions(box), &{0, &1}),
+      geometry_inputs: if(Keyword.get(opts, :include_properties, true),
+        do: VoxelRegion.World.WindowSnapshot.geometry_inputs(state, box), else: %{}),
+      cursor: VoxelRegion.World.WindowSnapshot.freeze(state, box, collision_opts),
+      property_cursor: if(deferred, do: VoxelRegion.World.WindowSnapshot.freeze(state, box, opts))
     }
 
     send(
@@ -3360,19 +3364,22 @@ defmodule VoxelRegion.World do
      }}
   end
 
-  defp call({:window_input, token}, {feed, _}, state) do
+  defp call({:window_input, token}, from, state),
+    do: call({:window_input, token, :cursor}, from, state)
+
+  defp call({:window_input, token, field}, {feed, _}, state) when field in [:cursor, :property_cursor] do
     # 订阅者的 DOWN 可以先于发送进程已经排入的拉取消息；取消后不能再解引用已释放的输入。
     case Map.fetch(state.canonical_snapshots, token) do
       :error ->
         {:reply, {:error, :canonical_cancelled}, state}
 
-      {:ok, %{feed: ^feed, cursor: cursor} = job} ->
-        case VoxelRegion.World.WindowSnapshot.next(cursor) do
+      {:ok, %{feed: ^feed} = job} ->
+        case VoxelRegion.World.WindowSnapshot.next(Map.fetch!(job, field)) do
           :done ->
-            {:reply, :done, put_in(state.canonical_snapshots[token], %{job | cursor: nil})}
+            {:reply, :done, put_in(state.canonical_snapshots[token], Map.put(job, field, nil))}
 
           {items, cursor} ->
-            {:reply, items, put_in(state.canonical_snapshots[token], %{job | cursor: cursor})}
+            {:reply, items, put_in(state.canonical_snapshots[token], Map.put(job, field, cursor))}
         end
     end
   end
@@ -3383,11 +3390,12 @@ defmodule VoxelRegion.World do
         {:reply, :ok, state}
 
       {%{feed: ^feed} = job, jobs} ->
-        # 旧观察切点只用于发送，不能把缓存写回后来已变化的世界；无关远端页退休不废弃本窗口驻留页的合法载荷。
+        # 只拒绝构建期间被原载荷失效入口撤销的区域；无关事务不能让整窗缓存永远无法回填。
         state =
-          if result == :ok and state.seq == job.seq do
+          if result == :ok do
             Enum.reduce(payloads, state, fn {key, {bytes, header}}, acc ->
-              if VoxelRegion.World.Pages.resident?(acc, key),
+              if MapSet.member?(job.payload_keys, key) and VoxelRegion.World.Pages.resident?(acc, key)
+                   and not Payloads.cached?(acc, key),
                 do: Payloads.cache_put(acc, key, bytes, header),
                 else: acc
             end)
@@ -3412,12 +3420,8 @@ defmodule VoxelRegion.World do
   defp call({:window_geometry, token, rows}, {feed, _}, state) do
     state =
       case Map.get(state.canonical_snapshots, token) do
-        %{feed: ^feed, seq: seq, properties: properties}
-        when seq == state.seq and properties == state.properties ->
-          live_rows =
-            Enum.filter(rows, fn {owner, _} -> Map.has_key?(state.refined_owners, owner) end)
-
-          VoxelRegion.World.Observation.remember_component_geometry(state, live_rows)
+        %{feed: ^feed, geometry_inputs: inputs} ->
+          VoxelRegion.World.WindowSnapshot.accept_geometry(state, inputs, rows)
 
         _ ->
           state

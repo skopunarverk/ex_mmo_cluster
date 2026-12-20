@@ -143,6 +143,9 @@ defmodule VoxelRegion.CollisionStream do
     end
   end
 
+  def handle_info({:canonical_window_properties, _ref, properties, box}, state),
+    do: {:noreply, emit(state, {:window_properties, properties, box})}
+
   def handle_info({:canonical_delta, delta}, state), do: {:noreply, emit(state, delta)}
   def handle_info({:source_result, :ok}, state), do: {:noreply, state}
   def handle_info({:source_result, error}, state), do: {:stop, {:canonical_source, error}, state}
@@ -196,12 +199,13 @@ defmodule VoxelRegion.CollisionStream do
     receiver = self()
     authority = state.authority
     box = state.box
+    deferred = state.cursor > 0
 
     {_, monitor} =
       Node.spawn_monitor(node(authority), fn ->
         result =
           World.canonical_snapshot_and_subscribe(authority, box, receiver, ref, true,
-            compact_property_batch: true
+            compact_property_batch: true, defer_properties: deferred
           )
 
         send(receiver, {:source_result, result})

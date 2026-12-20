@@ -86,6 +86,64 @@ defmodule VoxelRegion.CollisionSourceTest do
   end
 
   @tag :window_assembly
+  test "普通换窗先交付碰撞，再交付同切点完整属性，后续增量保持 FIFO", %{world: world} do
+    subscriber = self()
+    # 只测试：在既有 OTP 调试面暂停发送进程的属性拉取，World 本身继续处理真实编辑。
+    hold = spawn_link(fn ->
+      receive do
+        {:hold, feed, world} ->
+          :erlang.suspend_process(feed)
+          send(world, :property_input_held)
+          send(subscriber, {:properties_held, feed})
+          receive do: (:release -> :erlang.resume_process(feed))
+      end
+    end)
+    :ok = :sys.install(world, {fn
+      gate, {:in, {:"$gen_call", {feed, _}, {:window_input, _, :property_cursor}}}, _ ->
+        send(gate, {:hold, feed, self()})
+        receive do: (:property_input_held -> :ok)
+        :done
+      gate, _, _ -> gate
+    end, hold})
+    join = Task.async(fn -> World.canonical_snapshot_and_subscribe(world, @box, subscriber, :split_window,
+      true, defer_properties: true, compact_property_batch: true) end)
+    assert_receive {:properties_held, _feed}, 10_000
+    try do
+      assert_receive event when elem(event, 0) in [:canonical_snapshot, :canonical_window_properties, :canonical_delta], 10_000
+      assert {:canonical_snapshot, :split_window, snapshot} = event
+      refute Map.has_key?(snapshot, :property_context)
+      assert snapshot.transaction_seq == 0
+      assert length(snapshot.chunks) == 512
+      assert {:ok, 1} = World.apply_edits(world, [{{40, 558, 40}, 11}])
+      assert Task.yield(join, 0) == nil
+    after
+      send(hold, :release)
+    end
+    assert :ok = Task.await(join, 300_000)
+    assert_receive event when elem(event, 0) in [:canonical_snapshot, :canonical_window_properties, :canonical_delta], 10_000
+    assert {:canonical_window_properties, :split_window, properties, @box} = event
+    assert properties.transaction_seq == 0
+    assert Map.has_key?(properties, :property_context)
+    assert_receive event when elem(event, 0) in [:canonical_snapshot, :canonical_window_properties, :canonical_delta], 10_000
+    assert {:canonical_delta, %CanonicalDelta{transaction_seq: 1}} = event
+  end
+
+  @tag :window_assembly
+  test "窗口编码期间的无关远处提交不废弃本窗口载荷缓存", %{world: world} do
+    subscriber = self()
+    Application.put_env(:voxel_region, :w1_prepare_observer, self())
+    Application.put_env(:voxel_region, :w1_read_barrier, {0, {-1, 7, -1}})
+    join = Task.async(fn -> World.canonical_snapshot_and_subscribe(world, @box, subscriber, :cache_window) end)
+    assert_receive {:reading, reader}, 10_000
+    Application.delete_env(:voxel_region, :w1_read_barrier)
+    assert {:ok, 1} = World.apply_edits(world, [{{400, 558, 40}, 11}])
+    send(reader, :continue_read)
+    assert :ok = Task.await(join, 300_000)
+    assert_receive {:canonical_snapshot, :cache_window, %{transaction_seq: 0}}, 10_000
+    assert VoxelRegion.World.Payloads.cached?(:sys.get_state(world), {0, {-1, 7, -1}})
+  end
+
+  @tag :window_assembly
   test "窗口组装被来源读取阻塞时 World 仍服务，快照与后续编辑保持切点", %{world: world} do
     subscriber = self()
     request = make_ref()
@@ -180,16 +238,17 @@ defmodule VoxelRegion.CollisionSourceTest do
     )
   end
 
-  for cause <- [:subscriber, :feed] do
+  for cause <- [:subscriber, :feed], deferred <- [false, true] do
     @tag :window_assembly
-    test "窗口组装途中 #{cause} 退出会释放输入并显式结束调用", %{world: world} do
+    test "窗口组装途中 #{cause} 退出释放输入（属性延后=#{deferred}）", %{world: world} do
       subscriber = spawn(fn -> receive do: (:stop -> :ok) end)
       Application.put_env(:voxel_region, :w1_prepare_observer, self())
       Application.put_env(:voxel_region, :w1_read_barrier, {0, {-1, 7, -1}})
 
       join =
         Task.async(fn ->
-          World.canonical_snapshot_and_subscribe(world, @box, subscriber, make_ref())
+          World.canonical_snapshot_and_subscribe(world, @box, subscriber, make_ref(), true,
+            defer_properties: unquote(deferred))
         end)
 
       assert_receive {:reading, reader}, 10_000

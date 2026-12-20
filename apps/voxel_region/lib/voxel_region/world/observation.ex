@@ -63,24 +63,9 @@ defmodule VoxelRegion.World.Observation do
         |> Structures.stationary_contact_solids()
         |> Enum.filter(&VoxelRegion.PropertyObservation.solid_in_window?(&1, box))
 
-      properties =
-        cond do
-          not include_properties ->
-            %{
-              property_context: property_context(state),
-              property_states: [],
-              epochs: %{},
-              protection: %{},
-              structures: %{},
-              casts: %{}
-            }
-
-          Keyword.get(opts, :compact_property_batch, false) ->
-            compact_property_snapshot(state, box, geometry)
-
-          true ->
-            property_snapshot(state, box, geometry)
-        end
+      properties = if include_properties, do: capture_properties(state, box, geometry, opts),
+        else: %{property_context: property_context(state), property_states: [], epochs: %{},
+          protection: %{}, structures: %{}, casts: %{}}
 
       snapshot =
         %CanonicalSnapshot{
@@ -104,6 +89,13 @@ defmodule VoxelRegion.World.Observation do
 
       {:ok, snapshot, state}
     end
+  end
+
+  @doc "从同一冻结切点构造非碰撞属性投影；普通换窗在碰撞发送后沿原 FIFO 调用。"
+  def capture_properties(state, box, geometry, opts) do
+    if Keyword.get(opts, :compact_property_batch, false),
+      do: compact_property_snapshot(state, box, geometry),
+      else: property_snapshot(state, box, geometry)
   end
 
   def balance_projection(balances, characters) do
@@ -281,6 +273,9 @@ defmodule VoxelRegion.World.Observation do
 
   defp component_tag(state, cells),
     do: {state.properties.digest, cells |> Enum.sort() |> Enum.map(&{&1, Map.fetch!(state.refined, &1)})}
+
+  @doc "整件几何的现有缓存依赖；供 World 在异步回填边界比较同一份输入。"
+  def component_inputs(state, owner), do: component_tag(state, Map.fetch!(state.refined_owners, owner))
 
   defp component_geometry(state, box, only) do
     # 按格坐标的确定序累加（父稿 Q5）：浮点求和与窗口代表点不随驻留的 refined 整表次序变化（M2b 按需装页）。

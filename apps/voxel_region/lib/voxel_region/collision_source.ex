@@ -71,10 +71,13 @@ defmodule VoxelRegion.CollisionSource do
   end
 
   @doc """
-  带相邻换窗复用缓存的碰撞 chunk 投影：同一区域字节未变时（相邻步进通常 18/27 个 tile）直接复用原 chunk 列表，
+  带相邻换窗复用缓存的碰撞 chunk 投影：同一区域内容未变时（相邻步进通常 18/27 个 tile）直接复用原 chunk 列表，
   仅对新进入或发生编辑的区域调用 DirtyCpu NIF 投影。返回的缓存只保留本次窗口的 27 个区域，严格有界。
+  窗口 seq 是世界前缀而非碰撞内容；复用 codec 仅将该字段归零，其余身份与正文仍逐字节比较。
   """
   def snapshot_chunks_with_cache(regions, capacity, prev_cache) when is_map(prev_cache) do
+    regions = Enum.map(regions, fn {coord, bytes} -> {coord, Codec.stamp_payload_seq(bytes, 0)} end)
+
     {hits, misses} =
       Enum.split_with(regions, fn {coord, bytes} ->
         case Map.fetch(prev_cache, coord) do

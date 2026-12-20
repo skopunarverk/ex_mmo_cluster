@@ -19,6 +19,8 @@ defmodule GateServer.Session.QuicConnection do
             route: nil,
             player: nil,
             pending_transfer: nil,
+            transfer_frames: {[], []},
+            transfer_frame_bytes: 0,
             transfer_prepared: 0,
             transfer_committed: 0,
             previous_scene_id: nil,
@@ -179,6 +181,7 @@ defmodule GateServer.Session.QuicConnection do
         :transfer_prepared,
         :transfer_committed,
         :transfer_pending_inputs,
+        :transfer_frame_bytes,
         :transfer_last_us,
         :edit_pending,
         :edit_completed,
@@ -199,7 +202,9 @@ defmodule GateServer.Session.QuicConnection do
             :processed_input_seq,
             :transaction_seq,
             :collision_revision,
-            :input_batches
+            :input_batches,
+            :phase,
+            :input_bytes
           ])
           |> Map.put(:pending_us, System.monotonic_time(:microsecond) - transfer.started_us)
       end
@@ -293,7 +298,7 @@ defmodule GateServer.Session.QuicConnection do
       true ->
         case Movement.Codec.decode(bytes) do
           {:ok, %Movement.InputBatch{} = message} ->
-            {:noreply, forward_input(state, message)}
+            {:noreply, forward_input(state, message, byte_size(bytes))}
 
           _ ->
             {:noreply,
@@ -320,6 +325,15 @@ defmodule GateServer.Session.QuicConnection do
 
   # 会话 owner（World 会话表、Scene）按线上数值要求断开本连接。
   def handle_info(
+        {:equipment_invalidated, cid} = message,
+        %{cid: cid, pending_transfer: %{phase: phase}, closing: false} = state
+      )
+      when phase in [:equipping, :committing],
+      do:
+        {:noreply,
+         defer_transfer_frame(state, {:notification, message}, :erlang.external_size(message))}
+
+  def handle_info(
         {:equipment_invalidated, cid},
         %{cid: cid, closing: false, pending_transfer: nil} = state
       ),
@@ -331,76 +345,81 @@ defmodule GateServer.Session.QuicConnection do
     do: {:noreply, close(state, Session.Codec.end_reason_name(code), "requested_by_owner")}
 
   def handle_info(
+        {:mmo_close, identity, code},
+        %{pending_transfer: %{identity: identity}, closing: false} = state
+      )
+      when identity != nil,
+      do:
+        {:noreply,
+         close(state, Session.Codec.end_reason_name(code), "requested_by_pending_owner")}
+
+  def handle_info(
         {:mmo_transfer_request, identity, player, target_scene_id},
         %{identity: identity, player: player, pending_transfer: nil, closing: false} = state
       ) do
-    started = System.monotonic_time(:microsecond)
+    token = make_ref()
 
-    # seal 与此前输入由同一个 Gate 发送，源处理完该输入前缀后才能交出 artifact；
-    # 若本连接生效的 transfer_ready_timeout_ms 偏离默认 30 s（含 listener 级覆盖），随 artifact 直传给目标 Player，
-    # 确保跨节点 InputSlots 绝对缓冲上限与本连接 Ready 截止时间严格对齐，同时保持默认路径 artifact 形态不变。
-    with {:ok, artifact} <- SceneServer.Movement.Player.seal(player, identity),
-         prepared_artifact =
-           if(state.transfer_ready_timeout_ms != @default_transfer_ready_timeout_ms,
-             do: Map.put(artifact, :transfer_ready_timeout_ms, state.transfer_ready_timeout_ms),
-             else: artifact
-           ),
-         {:ok, fresh, route, target} <-
-           WorldServer.Session.prepare_transfer(
-             state.listener,
-             identity,
-             target_scene_id,
-             prepared_artifact
-           ) do
-      ready_timer =
+    pending = %{
+      phase: :sealing,
+      token: token,
+      target_scene_id: target_scene_id,
+      request: SceneServer.Movement.Player.seal_request(player, identity),
+      equipment_task: nil,
+      identity: nil,
+      route: nil,
+      player: nil,
+      cid: state.cid,
+      started_us: System.monotonic_time(:microsecond),
+      input_batches: 0,
+      input_queue: :queue.new(),
+      input_bytes: 0,
+      ready_timer:
         Process.send_after(
           self(),
-          {:transfer_ready_timeout, fresh},
+          {:transfer_ready_timeout, token},
           state.transfer_ready_timeout_ms
         )
+    }
 
-      pending = %{
-        identity: fresh,
-        route: route,
-        player: target,
-        cid: artifact.id,
-        transaction_seq: artifact.transaction_seq,
-        collision_revision: artifact.simulation_revision,
-        cut_tick: artifact.simulation_tick,
-        processed_input_seq: artifact.slots.processed_input_seq,
-        started_us: started,
-        input_batches: 0,
-        ready_timer: ready_timer
-      }
-
-      transfer_log(:transfer_prepare, identity, pending, started)
-      state = %{state | pending_transfer: pending, transfer_prepared: state.transfer_prepared + 1}
-
-      message = %Session.Transfer{
-        identity: identity,
-        next_identity: fresh,
-        cut_tick: pending.cut_tick,
-        processed_input_seq: pending.processed_input_seq,
-        transaction_seq: pending.transaction_seq,
-        collision_revision: pending.collision_revision,
-        state: artifact.state,
-        timeline_origin_us: Map.get(artifact, :timeline_origin_us, 0)
-      }
-
-      # Player 在 seal 回复前已把最后的倍率与 fence 发入本邮箱；排到其后，不能直接越过邮箱写流。
-      send(self(), {:mmo_reliable, identity, 2, message})
-      {:noreply, state}
-    else
-      {:error, reason} ->
-        Logger.warning(
-          "mmo_transfer_prepare_failed old_scene=#{identity.scene_id} target_scene=#{target_scene_id} reason=#{inspect(reason)}"
-        )
-
-        {:noreply, close(state, :scene_unavailable, "transfer_prepare_failed")}
-    end
+    {:noreply, %{state | pending_transfer: pending}}
   end
 
   def handle_info({:mmo_transfer_request, _, _, _}, state), do: {:noreply, state}
+
+  def handle_info(
+        {ref, result},
+        %{
+          pending_transfer: %{equipment_task: %Task{ref: ref}, phase: :equipping} = pending,
+          closing: false
+        } = state
+      ) do
+    Process.demonitor(ref, [:flush])
+    pending = %{pending | equipment_task: nil}
+    state = %{state | pending_transfer: pending}
+
+    case result do
+      :ok ->
+        request =
+          WorldServer.Session.commit_transfer_request(
+            state.listener,
+            state.identity,
+            pending.identity,
+            pending.cid
+          )
+
+        {:noreply,
+         %{
+           state
+           | pending_transfer: %{pending | phase: :committing, request: request},
+             pending_datagrams: :gb_trees.empty(),
+             snapshot_keys: %{},
+             snapshot_order: 0
+         }}
+
+      {:error, reason} ->
+        {:noreply, transfer_failed(state, reason)}
+    end
+  end
 
   # 使用连接自己的角色与身份异步重查，不接受其他连接构造的视图。
   def handle_info({:mmo_org_changed, id}, %{identity: id, closing: false} = state)
@@ -421,10 +440,18 @@ defmodule GateServer.Session.QuicConnection do
       )
       when identity != nil do
     sent = send_message(state, purpose, message)
-    {:noreply, observe_service_event(sent,message)}
+    {:noreply, observe_service_event(sent, message)}
   end
 
   # 目标已发 Transfer、尚未 Ready 的窗口仅允许该身份的 54 拒绝回执通过。
+  # Ready 已接纳后装备与激活结果可沿既有传输输出；异步commit不再把这些消息堵在Gate邮箱里。
+  def handle_info(
+        {:mmo_reliable, id, purpose, message},
+        %{pending_transfer: %{identity: id, phase: phase}, closing: false} = state
+      )
+      when phase in [:equipping, :committing],
+      do: {:noreply, send_message(state, purpose, message)}
+
   def handle_info(
         {:mmo_reliable, id, 1,
          %Session.ActiveEffectsState{identity: id, ok: 0, reason: "transfer_in_progress"} =
@@ -543,6 +570,20 @@ defmodule GateServer.Session.QuicConnection do
     do: {:noreply, close(state, :transport_closed, "send_canceled")}
 
   def handle_info(
+        {:mmo_datagram, old, _},
+        %{identity: old, pending_transfer: %{phase: :committing}} = state
+      ),
+      do: {:noreply, state}
+
+  def handle_info(
+        {:mmo_datagram, id, message},
+        %{pending_transfer: %{identity: id, phase: :committing}, closing: false} = state
+      ) do
+    send(self(), :flush_datagrams)
+    {:noreply, queue_datagram(state, message, System.monotonic_time(:microsecond))}
+  end
+
+  def handle_info(
         {:mmo_datagram, identity, message},
         %{identity: identity, closing: false} = state
       )
@@ -619,7 +660,7 @@ defmodule GateServer.Session.QuicConnection do
 
   def handle_info({:quic, event, conn, _}, %{conn: conn} = state)
       when event in [:shutdown, :transport_shutdown],
-      do: {:noreply, %{state | closing: true}}
+      do: {:noreply, %{cancel_transfer(state) | closing: true}}
 
   def handle_info({:quic, :peer_send_shutdown, _stream, _}, %{closing: false} = state),
     do: {:noreply, close(state, :transport_closed, "peer_send_shutdown")}
@@ -630,17 +671,14 @@ defmodule GateServer.Session.QuicConnection do
 
   # 移交已进入 :prepared 但对端超时未发 Ready：显式撤销目标 Scene 预留并断开连接，防止双 Player 与窗口长期悬空。
   def handle_info(
-        {:transfer_ready_timeout, fresh},
-        %{pending_transfer: %{identity: fresh} = pending, closing: false} = state
+        {:transfer_ready_timeout, token},
+        %{pending_transfer: %{token: token} = pending, closing: false} = state
       ) do
     Logger.warning(
-      "mmo_transfer_ready_timeout old_scene=#{state.identity.scene_id} new_scene=#{fresh.scene_id} cid=#{pending.cid} timeout_ms=#{state.transfer_ready_timeout_ms}"
+      "mmo_transfer_ready_timeout old_scene=#{state.identity.scene_id} phase=#{pending.phase} cid=#{pending.cid} timeout_ms=#{state.transfer_ready_timeout_ms}"
     )
 
-    state.scene.leave(pending.route.scene_ref, pending.identity)
-
-    {:noreply,
-     close(%{state | pending_transfer: nil}, :transport_closed, "transfer_ready_timeout")}
+    {:noreply, close(state, :transport_closed, "transfer_ready_timeout")}
   end
 
   def handle_info({:transfer_ready_timeout, _fresh}, state), do: {:noreply, state}
@@ -649,6 +687,15 @@ defmodule GateServer.Session.QuicConnection do
   def handle_info({:mmo_reliable, _, _, _}, state), do: {:noreply, state}
   def handle_info({:mmo_close, _, _}, state), do: {:noreply, state}
   def handle_info({:mmo_datagram, _, _}, state), do: {:noreply, state}
+
+  def handle_info(message, %{pending_transfer: %{request: request}} = state)
+      when request != nil do
+    case :gen_server.check_response(message, request) do
+      {:reply, reply} -> {:noreply, transfer_reply(state, reply)}
+      {:error, reason} -> {:noreply, transfer_failed(state, reason)}
+      :no_reply -> raise ArgumentError, "unexpected transfer response"
+    end
+  end
 
   @impl true
   def terminate(reason, state) do
@@ -663,11 +710,7 @@ defmodule GateServer.Session.QuicConnection do
     if state.directory_retry, do: Process.cancel_timer(state.directory_retry)
     if state.edit_worker, do: Process.exit(state.edit_worker, :kill)
 
-    if state.pending_transfer do
-      pending = state.pending_transfer
-      if Map.get(pending, :ready_timer), do: Process.cancel_timer(pending.ready_timer)
-      state.scene.leave(pending.route.scene_ref, pending.identity)
-    end
+    cancel_transfer(state)
 
     if state.shutdown_timer, do: Process.cancel_timer(state.shutdown_timer)
     if state.identity, do: state.scene.leave(state.route.scene_ref, state.identity)
@@ -785,17 +828,22 @@ defmodule GateServer.Session.QuicConnection do
   defp frame(%{identity: identity} = state, 1, <<255, 1::16, 2, _::binary>> = bytes)
        when identity != nil do
     case Movement.Codec.decode(bytes) do
-      {:ok, %Movement.InputBatch{} = message} -> forward_input(state, message)
+      {:ok, %Movement.InputBatch{} = message} -> forward_input(state, message, byte_size(bytes))
       _ -> close(state, :protocol_violation, "input_decode " <> frame_header(bytes))
     end
   end
 
   defp frame(state, 1, bytes) do
     case Session.Codec.decode(bytes) do
-      {:ok, message} -> control(state, message)
+      {:ok, message} -> control_frame(state, message, byte_size(bytes))
       _ -> close(state, :protocol_violation, "control_decode " <> frame_header(bytes))
     end
   end
+
+  # Ready后的可靠请求必须等提交；移动帧已在前面的专属子句直通，不能被此队列挡住。
+  defp frame(%{pending_transfer: %{phase: phase}} = state, 2, bytes)
+       when phase in [:equipping, :committing],
+       do: defer_transfer_frame(state, {:voxel, bytes}, byte_size(bytes))
 
   defp frame(%{identity: identity} = state, 2, bytes) when identity != nil do
     case MmoContracts.Voxel.Codec.decode(bytes) do
@@ -816,7 +864,11 @@ defmodule GateServer.Session.QuicConnection do
         |> refresh_directory()
 
       {:ok, {kind, request} = message}
-      when kind in [:voxel_production_intent, :voxel_attachment_intent, :voxel_blueprint_action_intent] and state.voxim_overlay ->
+      when kind in [
+             :voxel_production_intent,
+             :voxel_attachment_intent,
+             :voxel_blueprint_action_intent
+           ] and state.voxim_overlay ->
         # World 按当前权威角色位置校验建造距离、材料与占用；固定 probe 盒不限制正式建造。
         if edit_scene?(state, request.logical_scene_id),
           do: enqueue_edit(state, message),
@@ -871,10 +923,20 @@ defmodule GateServer.Session.QuicConnection do
   defp frame(state, purpose, bytes),
     do: close(state, :protocol_violation, "frame purpose=#{purpose} " <> frame_header(bytes))
 
+  defp control_frame(state, %type{} = message, _bytes)
+       when type in [Session.Ready, Session.SessionEnd],
+       do: control(state, message)
+
+  defp control_frame(%{pending_transfer: %{phase: phase}} = state, message, bytes)
+       when phase in [:equipping, :committing],
+       do: defer_transfer_frame(state, {:control, message}, bytes)
+
+  defp control_frame(state, message, _bytes), do: control(state, message)
+
   # 多区集群共用同一权威 World；control/voxel 流之间无顺序保证，编辑标签接纳当前、上一区与待提交移交目标三槽滑动窗口。
   defp edit_scene?(state, scene_id) do
     scene_id == state.identity.scene_id or scene_id == state.previous_scene_id or
-      (state.pending_transfer != nil and scene_id == state.pending_transfer.identity.scene_id)
+      match?(%{identity: %{scene_id: ^scene_id}}, state.pending_transfer)
   end
 
   # 动态世界路由携带自身 edit_bounds 时优先使用；带 world_profile 但未声明 edit_bounds 的动态世界不静默回退到主世界边界。
@@ -1025,7 +1087,14 @@ defmodule GateServer.Session.QuicConnection do
 
   # Gate 串行接纳 Ready；移交时在目标激活之前安装该身份的当前修饰。
   defp install_equipment(state, target) do
-    ctx = %{
+    GateServer.Session.Dispatch.handle(
+      {:equipment_ready, %{request_id: 0}},
+      equipment_context(state, target)
+    )
+  end
+
+  defp equipment_context(state, target) do
+    %{
       status: :in_scene,
       world_mod: state.world_mod,
       world_ref: target.route.world_ref,
@@ -1035,8 +1104,6 @@ defmodule GateServer.Session.QuicConnection do
       identity: target.identity,
       sink: GateServer.Session.Sink.quic(self(), state.edit_ref)
     }
-
-    GateServer.Session.Dispatch.handle({:equipment_ready, %{request_id: 0}}, ctx)
   end
 
   defp reject_transferring_use(state, player, request) do
@@ -1071,7 +1138,8 @@ defmodule GateServer.Session.QuicConnection do
         {:ok, route} ->
           # 隔离世界入场剥离主世界公会/国家档案，防止 PG 组织权限与头衔渗入沙盒实体，同时保留角色显示名。
           character =
-            if isolated_account?(route) and is_map(character) and Map.has_key?(character, :profile) do
+            if isolated_account?(route) and is_map(character) and
+                 Map.has_key?(character, :profile) do
               display_name =
                 case character.profile do
                   %{name: n} when is_binary(n) -> n
@@ -1130,50 +1198,32 @@ defmodule GateServer.Session.QuicConnection do
     end
   end
 
-  defp control(%{pending_transfer: pending} = state, %Session.Ready{} = ready)
-       when pending != nil do
+  defp control(%{pending_transfer: %{phase: :ready} = pending} = state, %Session.Ready{} = ready) do
     if ready.identity == pending.identity and
          ready.baseline_transaction_seq == pending.transaction_seq and
          ready.collision_revision == pending.collision_revision do
-      with {:ok, _} <- install_equipment(state, pending),
-           :ok <-
-             WorldServer.Session.commit_transfer(
-               state.listener,
-               state.identity,
-               pending.identity,
-               pending.cid
-             ) do
-        if Map.get(pending, :ready_timer), do: Process.cancel_timer(pending.ready_timer)
-        now = System.monotonic_time(:microsecond)
-        transfer_log(:transfer_commit, state.identity, pending, now)
+      ctx = equipment_context(state, pending)
 
-        %{
-          state
-          | identity: pending.identity,
-            route: pending.route,
-            player: pending.player,
-            previous_scene_id: state.identity.scene_id,
-            pending_transfer: nil,
-            transfer_committed: state.transfer_committed + 1,
-            transfer_last_us: now - pending.started_us,
-            pending_datagrams: :gb_trees.empty(),
-            snapshot_keys: %{},
-            snapshot_order: 0
-        }
-        |> reset_directory_retry()
-        |> refresh_directory()
-      else
-        {:error, reason} ->
-          Logger.warning(
-            "mmo_transfer_commit_failed old_scene=#{state.identity.scene_id} target_scene=#{pending.identity.scene_id} reason=#{inspect(reason)}"
-          )
+      task =
+        Task.async(fn ->
+          try do
+            case GateServer.Session.Dispatch.handle({:equipment_ready, %{request_id: 0}}, ctx) do
+              {:ok, _} -> :ok
+              {:error, _} = error -> error
+            end
+          catch
+            kind, reason -> {:error, {:equipment_dispatch, kind, reason}}
+          end
+        end)
 
-          close(state, :scene_unavailable, "transfer_commit_failed")
-      end
+      %{state | pending_transfer: %{pending | phase: :equipping, equipment_task: task}}
     else
       close(state, :protocol_violation, "transfer_ready_mismatch")
     end
   end
+
+  defp control(%{pending_transfer: pending} = state, %Session.Ready{}) when pending != nil,
+    do: close(state, :protocol_violation, "transfer_ready_phase")
 
   defp control(%{transfer_committed: count} = state, %Session.Ready{}) when count > 0,
     do: close(state, :protocol_violation, "ready_after_transfer")
@@ -1601,20 +1651,71 @@ defmodule GateServer.Session.QuicConnection do
        when identity != nil,
        do: close(state, :client_leave, "client_leave")
 
+  defp control(
+         %{pending_transfer: %{identity: identity}} = state,
+         %Session.SessionEnd{identity: identity, reason: 1}
+       )
+       when identity != nil,
+       do: close(state, :client_leave, "client_leave")
+
   # 只记消息类型：Join 等消息带凭据，不能整体写进日志。
   defp control(state, %module{}),
     do: close(state, :protocol_violation, "unexpected_control kind=#{inspect(module)}")
 
+  defp forward_input(state, batch, bytes) do
+    ingress = {node(), System.monotonic_time(:microsecond), MmoContracts.ServerTime.server_us()}
+    forward_input(state, batch, bytes, ingress)
+  end
+
+  # 目标尚未创建时只运输原批次和原接纳时刻；不在Gate去重或重新裁决InputSlots。
+  defp forward_input(
+         %{pending_transfer: %{player: nil} = pending} = state,
+         %Movement.InputBatch{identity: identity} = batch,
+         bytes,
+         ingress
+       ) do
+    cond do
+      identity != state.identity ->
+        %{state | stale_identity: state.stale_identity + 1}
+
+      state.reliable_bytes + pending.input_bytes + state.transfer_frame_bytes + bytes >
+          state.max_reliable_queue_bytes ->
+        close(
+          %{state | reliable: %{1 => :queue.new(), 2 => :queue.new()}, reliable_bytes: 0},
+          :transport_closed,
+          "transfer_input_queue_overflow"
+        )
+
+      true ->
+        %{
+          state
+          | pending_transfer: %{
+              pending
+              | input_queue: :queue.in({batch, ingress}, pending.input_queue),
+                input_bytes: pending.input_bytes + bytes,
+                input_batches: pending.input_batches + 1
+            }
+        }
+    end
+  end
+
   defp forward_input(
          %{pending_transfer: pending} = state,
-         %Movement.InputBatch{identity: identity} = batch
+         %Movement.InputBatch{identity: identity} = batch,
+         _bytes,
+         ingress
        )
        when pending != nil do
     if identity == state.identity or identity == pending.identity do
-      SceneServer.Movement.Player.input(pending.player, pending.identity, %{
-        batch
-        | identity: pending.identity
-      })
+      SceneServer.Movement.Player.input(
+        pending.player,
+        pending.identity,
+        %{
+          batch
+          | identity: pending.identity
+        },
+        ingress
+      )
 
       %{
         state
@@ -1626,12 +1727,174 @@ defmodule GateServer.Session.QuicConnection do
     end
   end
 
-  defp forward_input(state, %Movement.InputBatch{identity: identity} = batch) do
+  defp forward_input(state, %Movement.InputBatch{identity: identity} = batch, _bytes, ingress) do
     if identity == state.identity do
-      SceneServer.Movement.Player.input(state.player, identity, batch)
+      SceneServer.Movement.Player.input(state.player, identity, batch, ingress)
       state
     else
       %{state | stale_identity: state.stale_identity + 1}
+    end
+  end
+
+  defp transfer_reply(%{pending_transfer: %{phase: :sealing} = pending} = state, {:ok, artifact}) do
+    prepared =
+      if state.transfer_ready_timeout_ms != @default_transfer_ready_timeout_ms,
+        do: Map.put(artifact, :transfer_ready_timeout_ms, state.transfer_ready_timeout_ms),
+        else: artifact
+
+    request =
+      WorldServer.Session.prepare_transfer_request(
+        state.listener,
+        state.identity,
+        pending.target_scene_id,
+        prepared
+      )
+
+    pending =
+      Map.merge(pending, %{
+        phase: :preparing,
+        request: request,
+        cid: artifact.id,
+        transaction_seq: artifact.transaction_seq,
+        collision_revision: artifact.simulation_revision,
+        cut_tick: artifact.simulation_tick,
+        processed_input_seq: artifact.slots.processed_input_seq,
+        state: artifact.state,
+        timeline_origin_us: Map.get(artifact, :timeline_origin_us, 0)
+      })
+
+    %{state | pending_transfer: pending}
+  end
+
+  defp transfer_reply(
+         %{pending_transfer: %{phase: :preparing} = pending} = state,
+         {:ok, fresh, route, target}
+       ) do
+    for {batch, ingress} <- :queue.to_list(pending.input_queue),
+        do: SceneServer.Movement.Player.input(target, fresh, %{batch | identity: fresh}, ingress)
+
+    pending = %{
+      pending
+      | phase: :ready,
+        request: nil,
+        identity: fresh,
+        route: route,
+        player: target,
+        input_queue: :queue.new(),
+        input_bytes: 0
+    }
+
+    transfer_log(:transfer_prepare, state.identity, pending, System.monotonic_time(:microsecond))
+
+    message = %Session.Transfer{
+      identity: state.identity,
+      next_identity: fresh,
+      cut_tick: pending.cut_tick,
+      processed_input_seq: pending.processed_input_seq,
+      transaction_seq: pending.transaction_seq,
+      collision_revision: pending.collision_revision,
+      state: pending.state,
+      timeline_origin_us: pending.timeline_origin_us
+    }
+
+    # seal回复前的最后倍率/fence已进入本邮箱；仍将Transfer排到其后。
+    send(self(), {:mmo_reliable, state.identity, 2, message})
+    %{state | pending_transfer: pending, transfer_prepared: state.transfer_prepared + 1}
+  end
+
+  defp transfer_reply(%{pending_transfer: %{phase: :committing} = pending} = state, :ok) do
+    if timer = Map.get(pending, :ready_timer), do: Process.cancel_timer(timer)
+    now = System.monotonic_time(:microsecond)
+    transfer_log(:transfer_commit, state.identity, pending, now)
+
+    %{
+      state
+      | identity: pending.identity,
+        route: pending.route,
+        player: pending.player,
+        previous_scene_id: state.identity.scene_id,
+        pending_transfer: nil,
+        transfer_committed: state.transfer_committed + 1,
+        transfer_last_us: now - pending.started_us
+    }
+    |> reset_directory_retry()
+    |> refresh_directory()
+    |> drain_transfer_frames()
+  end
+
+  defp transfer_reply(state, {:error, reason}), do: transfer_failed(state, reason)
+
+  defp transfer_failed(state, reason) do
+    Logger.warning(
+      "mmo_transfer_failed phase=#{state.pending_transfer.phase} reason=#{inspect(reason)}"
+    )
+
+    close(state, :scene_unavailable, "transfer_failed")
+  end
+
+  defp transfer_input_bytes(%{pending_transfer: nil}), do: 0
+  defp transfer_input_bytes(%{pending_transfer: pending}), do: Map.get(pending, :input_bytes, 0)
+
+  defp cancel_transfer(%{pending_transfer: nil} = state), do: clear_transfer_frames(state)
+
+  defp cancel_transfer(%{pending_transfer: pending} = state) do
+    if task = Map.get(pending, :equipment_task), do: Task.shutdown(task, :brutal_kill)
+    if request = Map.get(pending, :request), do: :gen_server.receive_response(request, 0)
+    if timer = Map.get(pending, :ready_timer), do: Process.cancel_timer(timer)
+    WorldServer.Session.cancel_transfer(state.listener, state.identity, pending.cid)
+    if pending.route != nil, do: state.scene.leave(pending.route.scene_ref, pending.identity)
+    clear_transfer_frames(%{state | pending_transfer: nil})
+  end
+
+  # 只运输尚未按提交后身份接纳的帧；不冻结旧Player context，不合并或重试请求。
+  defp defer_transfer_frame(state, item, bytes) do
+    if state.reliable_bytes + transfer_input_bytes(state) + state.transfer_frame_bytes + bytes >
+         state.max_reliable_queue_bytes do
+      close(
+        %{state | reliable: %{1 => :queue.new(), 2 => :queue.new()}, reliable_bytes: 0},
+        :transport_closed,
+        "transfer_frame_queue_overflow"
+      )
+    else
+      %{
+        state
+        | transfer_frames: :queue.in({item, bytes}, state.transfer_frames),
+          transfer_frame_bytes: state.transfer_frame_bytes + bytes
+      }
+    end
+  end
+
+  defp clear_transfer_frames(state),
+    do: %{state | transfer_frames: :queue.new(), transfer_frame_bytes: 0}
+
+  defp drain_transfer_frames(%{closing: true} = state), do: clear_transfer_frames(state)
+
+  defp drain_transfer_frames(state) do
+    case :queue.out(state.transfer_frames) do
+      {:empty, _} ->
+        state
+
+      {{:value, {item, bytes}}, rest} ->
+        state = %{
+          state
+          | transfer_frames: rest,
+            transfer_frame_bytes: state.transfer_frame_bytes - bytes
+        }
+
+        next =
+          case item do
+            {:control, message} ->
+              control(state, message)
+
+            {:voxel, bytes} ->
+              frame(state, 2, bytes)
+
+            {:notification, message} ->
+              {:noreply, next} = handle_info(message, state)
+              next
+          end
+
+        drain_transfer_frames(next)
     end
   end
 
@@ -1669,7 +1932,9 @@ defmodule GateServer.Session.QuicConnection do
         not :queue.is_empty(state.reliable[purpose])
 
     if not state.closing and would_queue? and
-         state.reliable_bytes + incoming > state.max_reliable_queue_bytes do
+         state.reliable_bytes + transfer_input_bytes(state) + state.transfer_frame_bytes +
+           incoming >
+           state.max_reliable_queue_bytes do
       detail =
         "reliable_queue_overflow purpose=#{purpose} queued_bytes=#{state.reliable_bytes} " <>
           "incoming_bytes=#{incoming} limit_bytes=#{state.max_reliable_queue_bytes}"
@@ -1761,6 +2026,7 @@ defmodule GateServer.Session.QuicConnection do
   defp close(%{closing: true} = state, _reason, _detail), do: state
 
   defp close(state, reason, detail) do
+    state = cancel_transfer(state)
     code = Session.Codec.end_reason(reason)
     level = if reason in [:client_leave, :transport_closed], do: :info, else: :warning
 

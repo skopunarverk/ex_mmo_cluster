@@ -116,6 +116,10 @@ defmodule WorldServer.Session do
     :exit, {:timeout, _} = reason -> {:error, {:prepare_timeout, reason}}
   end
 
+  @doc "由当前 Gate 异步准备移交；请求 caller 与身份裁决仍是原 Gate。"
+  def prepare_transfer_request(server, identity, target_scene_id, artifact),
+    do: :gen_server.send_request(server, {:prepare_transfer, identity, target_scene_id, artifact})
+
   @doc "提交已经准备好的移交；提交前旧 Scene 保持 owner。"
   @spec commit_transfer(GenServer.server(), Identity.t(), Identity.t(), integer()) ::
           :ok | {:error, term()}
@@ -124,6 +128,14 @@ defmodule WorldServer.Session do
   catch
     :exit, {:timeout, _} = reason -> {:error, {:commit_timeout, reason}}
   end
+
+  @doc "由当前 Gate 异步提交移交；不让网络邮箱等待目标激活。"
+  def commit_transfer_request(server, old, fresh, cid),
+    do: :gen_server.send_request(server, {:commit_transfer, old, fresh, cid})
+
+  @doc "Gate 结束等待时撤销其旧身份下尚未提交的目标预留；同发送者顺序涵盖迟到的 prepare 完成。"
+  def cancel_transfer(server, old, cid),
+    do: GenServer.cast(server, {:cancel_transfer, self(), old, cid})
 
   @doc """
   按角色 ID 批量查询当前在线归属进程（供 `WorldServer.Party` 等跨 Scene 路由消费，唯一事实源）。
@@ -343,6 +355,24 @@ defmodule WorldServer.Session do
     {:noreply, %{state | claim_queues: queues, active_claims: active_claims}}
   end
 
+  def handle_cast({:cancel_transfer, gate, old, cid}, state) do
+    case state.characters[cid] do
+      %{pid: ^gate, identity: ^old} ->
+        {cancelled, kept} =
+          Enum.split_with(state.prepared_players, fn {_, entry} ->
+            entry.pid == gate and entry.cid == cid
+          end)
+
+        for {fresh, entry} <- cancelled,
+            do: safe_leave_scene(entry.scene_ref, fresh, 1)
+
+        {:noreply, %{state | prepared_players: Map.new(kept)}}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   @impl true
   def handle_call({:lookup_owners, cids}, _from, state) do
     owners =
@@ -417,7 +447,8 @@ defmodule WorldServer.Session do
                 Map.put(state.prepared_players, fresh, %{
                   cid: artifact.id,
                   pid: pid,
-                  player: player
+                  player: player,
+                  scene_ref: route.scene_ref
                 })
 
               {:reply, {:ok, fresh, route, player}, %{state | prepared_players: prepared}}

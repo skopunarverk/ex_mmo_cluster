@@ -1062,6 +1062,12 @@ defmodule M4aGateTransferTest do
   # 角色 owner 替身：只给出接纳用的角色上下文（死亡门、施法互斥等不属于本传输用例）。
   defmodule EquipmentWorld do
     def equipment_state(:shared_world, 101, _gate), do: MmoContracts.Equipment.empty_sheet()
+    def service_anchor_directory(_world, _subscriber), do: []
+  end
+
+  defmodule TransferScene do
+    def leave(_scene, _identity), do: :ok
+    def npc_positions(_scene), do: []
   end
 
   defmodule PassiveTarget do
@@ -1191,8 +1197,7 @@ defmodule M4aGateTransferTest do
 
     bytes = IO.iodata_to_binary(bytes)
     send(gate, {:quic, <<byte_size(bytes)::32, bytes::binary>>, :control_stream, %{}})
-    send(gate, {:inspect_state, owner})
-    assert_receive {:gate_state, transferred}, 500
+    transferred = await_transfer(gate, fresh)
     assert transferred.identity == fresh
     assert transferred.edit_ref == queued.edit_ref
 
@@ -1203,7 +1208,8 @@ defmodule M4aGateTransferTest do
     assert_receive {:world_edit, {2, 1, 1}}, 2_000
 
     # 来自worker的结果与完成事件保持同一发送者顺序，取到两次完成再观察队列。
-    assert_receive {:gate_edit_completed, 2, completed}, 2_000
+    # 两笔作者意图之后还有移交成功触发的只读服务目录刷新。
+    assert_receive {:gate_edit_completed, 3, completed}, 2_000
     assert completed.identity == fresh and completed.edit_pending == 0
     assert completed.edit_worker_us > 0 and completed.edit_queue_wait_us > 0
 
@@ -1290,6 +1296,77 @@ defmodule M4aGateTransferTest do
 
     {:noreply, rejected} = QuicConnection.handle_info(batch_event(1, 4, 1), new)
     assert rejected.closing and rejected.edit_worker == nil
+  end
+
+  test "移交前已入编辑FIFO的旧角色请求退休后明确拒绝，不重绑新owner且Gate存活" do
+    owner = self()
+    world = start_supervised!({EditWorld, owner})
+    player = start_supervised!({ContextPlayer, 101})
+
+    listener =
+      spawn_link(fn ->
+        receive do
+          {:"$gen_call", from, {:commit_transfer, _, _, 101}} -> GenServer.reply(from, :ok)
+        end
+      end)
+
+    initial = pending_state()
+
+    initial = %{
+      initial
+      | listener: listener,
+        player: player,
+        voxim_overlay: true,
+        bounds: {{0, 0, 0}, {16, 16, 16}},
+        route: %{scene_ref: :source_scene, world_ref: world},
+        streams: %{
+          voxel_stream: %{purpose: 2, buffer: <<>>, started: true},
+          control_stream: %{purpose: 1, buffer: <<>>, started: true}
+        }
+    }
+
+    gate = spawn(fn -> edit_gate(initial, owner) end)
+    on_exit(fn -> Process.exit(gate, :kill) end)
+    send(gate, production_event(1, 1, 1))
+    assert_receive {:edit_preparing, first}, 2_000
+    send(gate, production_event(1, 2, 2))
+    send(gate, {:inspect_state, owner})
+    assert_receive {:gate_state, %{edit_pending: 2}}
+    fresh = initial.pending_transfer.identity
+
+    {:ok, bytes} =
+      Session.Codec.encode(%Session.Ready{
+        identity: fresh,
+        baseline_transaction_seq: 20,
+        collision_revision: 3
+      })
+
+    bytes = IO.iodata_to_binary(bytes)
+    send(gate, {:quic, <<byte_size(bytes)::32, bytes::binary>>, :control_stream, %{}})
+    await_transfer(gate, fresh)
+    GenServer.stop(player, :normal)
+    send(first, :continue)
+    assert_receive {:world_edit, {1, 1, 1}}, 2_000
+    assert_receive {:gate_edit_completed, 3, completed}, 2_000
+    refute completed.closing
+    refute_receive {:edit_preparing, _}, 50
+    refute_receive {:world_edit, {2, 2, 2}}, 50
+
+    {:ok, expected} =
+      MmoContracts.Voxel.Codec.encode(
+        GateServer.Voxel.ResultFrame.error(
+          %{request_id: 2, client_intent_seq: 2, logical_scene_id: 1},
+          :invalid_state
+        )
+      )
+
+    expected = IO.iodata_to_binary(expected)
+
+    assert Enum.any?(:queue.to_list(completed.reliable[2]), fn {wire, _, _} ->
+             wire == expected
+           end)
+
+    assert Process.alive?(gate)
   end
 
   @tag :streaming
@@ -1396,6 +1473,11 @@ defmodule M4aGateTransferTest do
     state = authenticated_state(old)
 
     pending = %{
+      phase: :ready,
+      token: make_ref(),
+      request: nil,
+      equipment_task: nil,
+      ready_timer: nil,
       identity: fresh,
       route: %{scene_ref: :target_scene, world_ref: :shared_world},
       player: start_supervised!({PassiveTarget, self()}, id: make_ref()),
@@ -1411,6 +1493,7 @@ defmodule M4aGateTransferTest do
     %{
       state
       | identity: old,
+        scene: TransferScene,
         route: %{scene_ref: :source_scene},
         world_mod: EquipmentWorld,
         player: :sealed_source,
@@ -1451,6 +1534,8 @@ defmodule M4aGateTransferTest do
   end
 
   defp ready(state, identity, seq \\ 20, revision \\ 3) do
+    original_worker = state.edit_worker
+
     {:ok, bytes} =
       Session.Codec.encode(%Session.Ready{
         identity: identity,
@@ -1467,7 +1552,51 @@ defmodule M4aGateTransferTest do
         state
       )
 
-    state
+    state = settle_transfer(state)
+
+    if state.edit_worker != nil and state.edit_worker != original_worker do
+      worker = state.edit_worker
+
+      if original_worker == self() do
+        Process.unlink(worker)
+        Process.exit(worker, :kill)
+      else
+        on_exit(fn -> Process.exit(worker, :kill) end)
+      end
+    end
+
+    if original_worker == self(), do: %{state | edit_worker: original_worker}, else: state
+  end
+
+  defp settle_transfer(%{closing: true} = state), do: state
+  defp settle_transfer(%{pending_transfer: nil} = state), do: state
+  defp settle_transfer(%{pending_transfer: %{phase: :ready}} = state), do: state
+
+  defp settle_transfer(state) do
+    receive do
+      {ref, _} = message when is_reference(ref) ->
+        {:noreply, next} = QuicConnection.handle_info(message, state)
+        settle_transfer(next)
+
+      {tag, _} = message when is_list(tag) ->
+        {:noreply, next} = QuicConnection.handle_info(message, state)
+        settle_transfer(next)
+    after
+      2_000 -> flunk("Gate异步移交未完成")
+    end
+  end
+
+  defp await_transfer(gate, fresh, attempts \\ 500) do
+    send(gate, {:inspect_state, self()})
+    assert_receive {:gate_state, state}, 500
+
+    if state.identity == fresh do
+      state
+    else
+      assert attempts > 0
+      Process.sleep(1)
+      await_transfer(gate, fresh, attempts - 1)
+    end
   end
 
   test "pending old and new inputs reach only passive target on both transports" do
@@ -1556,6 +1685,7 @@ defmodule M4aGateTransferTest do
       QuicConnection.handle_info({:mmo_transfer_request, old, source, 2}, initial)
 
     assert_receive :source_sealed
+    state = settle_transfer(state)
     assert_receive :target_prepared
     assert state.identity == old and state.player == source
     assert state.pending_transfer.identity == fresh

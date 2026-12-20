@@ -272,8 +272,9 @@ defmodule SceneServer.Movement.Player do
   它也是 NPC 技能上下文（`NpcServer.Body.skill_context/1`）与 `design_house` 每轮请求、look / inspect、
   记忆工具前刷新 actor 的来源：死亡期间技能无法开始（`:dead`）；进行中的 `design_house` 的这些工具回
   `error: dead`，下一轮模型请求前以 `dead` 结束。
+  排队请求的 owner 已明确退休时返回 `:invalid_state`；不重绑到新 owner，超时与其他故障仍传播。
   """
-  def tool_context(player, identity), do: GenServer.call(player, {:tool_context, identity})
+  def tool_context(player, identity), do: target_call(player, {:tool_context, identity})
 
   @doc """
   Player 进程是否仍在运行（进程层面，不是角色生死）。Scene 可以跑在 peer 节点（`WorldServer.Topology`），
@@ -309,6 +310,14 @@ defmodule SceneServer.Movement.Player do
   def receive_effect(player, effect), do: target_call(player, {:receive_effect, effect})
 
   # 目标可在 Scene 候选采样后离场；目标 owner 退出是明确拒绝，不断开攻击者的请求 worker。
+  # 旧编辑上下文仅把明确退休视为领域拒绝；不能吞掉超时或 owner 实现错误。
+  defp target_call(player, {:tool_context, _identity} = request) do
+    GenServer.call(player, request)
+  catch
+    :exit, {reason, _call} when reason in [:noproc, :normal, :shutdown] ->
+      {:error, :invalid_state}
+  end
+
   defp target_call(player, request) do
     GenServer.call(player, request)
   catch
@@ -345,6 +354,10 @@ defmodule SceneServer.Movement.Player do
   def seal(player, identity),
     do: GenServer.call(player, {:seal, identity}, @reservation_ms + 5_000)
 
+  @doc "由当前调用者异步请求同一封口；保留 Gate 到 Player 的发送者与 FIFO，不另起转发进程。"
+  def seal_request(player, identity), do: :gen_server.send_request(player, {:seal, identity})
+
+  @doc "接纳身体写权后，在既有邮箱切点消费已排队输入再激活；同身份重复调用不重复推进。"
   def activate(player, identity), do: GenServer.call(player, {:activate, identity})
 
   @impl true
@@ -393,6 +406,7 @@ defmodule SceneServer.Movement.Player do
         window_domains: [],
         requested_window: nil,
         window_pending: false,
+        window_build: nil,
         # 身体由 Player 独占；存档不恢复会话位置。
         # body_heat = 自上次 1 Hz 推进以来 World 回传的接触热累计；body_exchange_j = 本端收到的接触热总和（与 World 账同值）。
         body: Body.new(),
@@ -537,6 +551,7 @@ defmodule SceneServer.Movement.Player do
           end
 
           %{state | floating_island: floating_island}
+          |> prepare_imported_window()
 
         nil ->
           if state.config.streaming_radius > 0 do
@@ -1017,7 +1032,14 @@ defmodule SceneServer.Movement.Player do
   def handle_call({:seal, identity}, from, %{identity: identity, transfer: :requested} = state),
     do: begin_body_detach(state, :seal, from)
 
-  def handle_call({:activate, identity}, _, %{identity: identity, transfer: :prepared} = state) do
+  def handle_call({:activate, identity}, from,
+        %{identity: identity, transfer: :prepared, body_owned: true} = state) do
+    # 重复激活只等待同一个邮箱切点，不重复 claim、保存或积分。
+    send(self(), {:finish_activation, identity, from})
+    {:noreply, state}
+  end
+
+  def handle_call({:activate, identity}, from, %{identity: identity, transfer: :prepared} = state) do
     {store, opts} = state.body_store
 
     case store.claim(state.id, state.identity.session_epoch, opts) do
@@ -1025,25 +1047,10 @@ defmodule SceneServer.Movement.Player do
         state = persist_body(%{state | body_owned: true})
 
         if state.body_owned do
-          state = maybe_ack_pending_food(state)
-
-          for {tick, events} <- Enum.reverse(state.deferred),
-              do: emit_transactions(state, tick, events)
-
-          state =
-            %{state | transfer: nil, deferred: [], body_owned: true, boundary_miss_logged: false}
-            |> register_body_contact()
-            |> send_weather(true)
-            |> send_floating_island()
-            |> advance()
-            |> publish()
-            |> sync_embedded_to_controller()
-            # 移交后的新 owner 在激活时接替在场（旧 owner seal 时已推 :absent；World 按 pid 登记，先后无关）。
-            |> push_presence(:present)
-
-          notify_mechanism_window(state, mechanism_box(state))
-          fence(state)
-          {:reply, :ok, state}
+          # claim/persist 期间已有 timeline 和合法输入排队。保留 prepared 到此邮箱切点，
+          # 先按各自原到达戳接纳已排队输入，再推进；不等待邮箱清空或改变输入截止时间。
+          send(self(), {:finish_activation, identity, from})
+          {:noreply, state}
         else
           {:stop, :normal, {:error, :stale_owner}, state}
         end
@@ -1056,6 +1063,13 @@ defmodule SceneServer.Movement.Player do
         {:stop, :normal, {:error, :stale_owner}, %{state | body_owned: false}}
     end
   end
+
+  def handle_call({:activate, identity}, _,
+        %{identity: identity, transfer: nil, body_owned: true} = state),
+    do: {:reply, :ok, state}
+
+  def handle_call({:activate, _identity}, _, state),
+    do: {:reply, {:error, :stale_owner}, state}
 
   # `cast_spell/5` 的异步形：与同步施法同一处理，立即回复改由 GenServer.reply 发给调用方给的 reply_to。
   @impl true
@@ -1617,8 +1631,48 @@ defmodule SceneServer.Movement.Player do
 
   def handle_info({:clock_origin, origin}, state), do: {:noreply, %{state | mono_origin: origin}}
 
+  def handle_info({:finish_activation, identity, from},
+        %{identity: identity, transfer: :prepared, body_owned: true} = state) do
+    state = maybe_ack_pending_food(state)
+
+    for {tick, events} <- Enum.reverse(state.deferred),
+        do: emit_transactions(state, tick, events)
+
+    state =
+      %{state | transfer: nil, deferred: [], boundary_miss_logged: false}
+      |> register_body_contact()
+      |> send_weather(true)
+      |> send_floating_island()
+      |> advance()
+      |> publish()
+      |> sync_embedded_to_controller()
+      # 目标在实际激活时接替在场；旧 owner 的 absent 已由封口保证。
+      |> push_presence(:present)
+
+    notify_mechanism_window(state, mechanism_box(state))
+    fence(state)
+    GenServer.reply(from, :ok)
+    {:noreply, state}
+  end
+
+  def handle_info({:finish_activation, identity, from},
+        %{identity: identity, transfer: nil, body_owned: true} = state) do
+    GenServer.reply(from, :ok)
+    {:noreply, state}
+  end
+
+  def handle_info({:finish_activation, _identity, from}, state) do
+    GenServer.reply(from, {:error, :stale_owner})
+    {:noreply, state}
+  end
+
   def handle_info({:collision_stream, _, _, _}, %{transfer: :sealed} = state),
     do: {:noreply, state}
+
+  def handle_info({ref, built}, %{window_build: %Task{ref: ref}} = state) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, %{state | window_build: {:ready, built}}}
+  end
 
   def handle_info({:collision_stream, stream, cursor, event}, %{stream: stream} = state) do
     CollisionStream.acknowledge(stream, cursor)
@@ -1650,11 +1704,23 @@ defmodule SceneServer.Movement.Player do
 
         {:noreply,
          %{
-           state
+           start_window_build(state, snapshot)
            | updates:
                CollisionUpdates.enqueue(
                  state.updates,
                  {:marker, :stream_window, snapshot},
+                 now(state)
+               )
+         }}
+
+      {:window_properties, projection, box} ->
+        {:noreply,
+         %{
+           state
+           | updates:
+               CollisionUpdates.enqueue(
+                 state.updates,
+                 {:marker, :stream_properties, {projection, box}},
                  now(state)
                )
          }}
@@ -4506,6 +4572,9 @@ defmodule SceneServer.Movement.Player do
         {:relocate, apply_tick, spawned} ->
           reliable(state, :voxel, PlayerWire.relocate(state.identity, apply_tick, spawned))
 
+        {:window_properties, projection, box} ->
+          property_batch(state, projection, true, box)
+
         {:window, snapshot, revision} ->
           mechanism_window(state, snapshot)
           domain = window_domain(snapshot)
@@ -4592,7 +4661,14 @@ defmodule SceneServer.Movement.Player do
 
   defp private_ticks(state, tick) do
     next = state.tick + 1
-    {updates, events} = CollisionUpdates.consume(state.updates, now(state))
+
+    {updates, events} =
+      CollisionUpdates.consume(
+        state.updates,
+        now(state),
+        match?({:ready, _}, state.window_build)
+      )
+
     updates = CollisionUpdates.record_tick(updates, next, events)
 
     {state, transactions} =
@@ -4608,7 +4684,8 @@ defmodule SceneServer.Movement.Player do
         {:marker, :stream_window, snapshot}, {s, output} ->
           started = System.monotonic_time(:microsecond)
           at = System.system_time(:microsecond)
-          updates = CollisionUpdates.replace_window(s.updates, snapshot, next)
+          {:ready, built} = s.window_build
+          updates = CollisionUpdates.install_window(s.updates, built, next)
           installed = System.monotonic_time(:microsecond)
           native_build_us = updates.build_us - s.updates.build_us
 
@@ -4616,6 +4693,7 @@ defmodule SceneServer.Movement.Player do
             s
             | updates: updates,
               window_pending: false,
+              window_build: nil,
               window_domains: [{next, window_domain(snapshot)} | s.window_domains]
           }
 
@@ -4627,11 +4705,15 @@ defmodule SceneServer.Movement.Player do
             chunks: length(snapshot.chunks),
             install_start_us: at,
             install_us: installed - started,
-            native_build_us: native_build_us
+            native_build_us: native_build_us,
+            build_async: true
           })
 
           {s, relocation} = revive_spawn(s, window_domain(snapshot), next)
           {s, output ++ relocation ++ [{:window, snapshot, updates.revision}]}
+
+        {:marker, :stream_properties, {projection, box}}, {s, output} ->
+          {s, output ++ [{:window_properties, projection, box}]}
       end)
 
     %{state | tick: next}
@@ -4734,6 +4816,12 @@ defmodule SceneServer.Movement.Player do
       substitutions: state.substitutions,
       mailbox: mailbox,
       collision_queue_length: :queue.len(state.updates.queue),
+      collision_window_build:
+        case state.window_build do
+          nil -> :idle
+          %Task{} -> :building
+          {:ready, _} -> :ready
+        end,
       simulation_windows: simulation_windows(state),
       retained_versions: length(state.updates.revisions)
     }
@@ -4970,6 +5058,32 @@ defmodule SceneServer.Movement.Player do
   end
 
   defp window_domain(snapshot), do: PlayerWire.window_domain(snapshot)
+
+  # worker 只捕获本次构建所需输入；完整属性与 Player 历史不跨进程复制。
+  defp start_window_build(%{window_build: nil} = state, snapshot) do
+    input = CollisionUpdates.window_build_input(state.updates, snapshot)
+    %{state | window_build: Task.async(fn -> CollisionUpdates.build_window(input) end)}
+  end
+
+  # 移交只运输原 FIFO marker；原生资源留在源节点，目标用自己的已导入基线重建。
+  defp prepare_imported_window(state) do
+    case Enum.find_value(:queue.to_list(state.updates.queue), fn
+           {{:marker, :stream_window, snapshot}, _} -> snapshot
+           _ -> nil
+         end) do
+      nil -> state
+      snapshot -> start_window_build(state, snapshot)
+    end
+  end
+
+  @impl true
+  def terminate(_reason, %{window_build: %Task{} = task}) do
+    Process.unlink(task.pid)
+    Process.exit(task.pid, :kill)
+    :ok
+  end
+
+  def terminate(_reason, _state), do: :ok
 
   defp stream_window(%{stream: nil} = state), do: state
 

@@ -85,6 +85,9 @@ defmodule GateServer.Session.QuicConnectionBoundsTest do
     stale = id(2, 99)
 
     pending = %{
+      phase: :ready,
+      token: fresh,
+      request: nil,
       identity: fresh,
       route: %{scene_ref: self(), world_ref: :unused},
       player: self(),
