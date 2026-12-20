@@ -43,6 +43,53 @@ defmodule VoxelRegion.RefinedSlots do
 
   def from_records(_), do: raise(ArgumentError, "refined slots records must be a 16-byte aligned binary")
 
+  @doc "VXP3 紧凑细化槽单遍校验并构造合法槽：校验槽号严格升序与调色板界，零二次扫描与冗余拷贝。"
+  def from_vxp3_packed(bin, owners, mats, ow, mw)
+      when is_binary(bin) and is_tuple(owners) and is_tuple(mats) and ow in [1, 2, 4] and mw in [1, 2] do
+    {rev, count} = unpack_vxp3(bin, -1, owners, mats, tuple_size(owners), tuple_size(mats), ow, mw, [], 0)
+    if count > 512, do: raise(ArgumentError, "refined slots exceed 512 entries: #{count}")
+    %__MODULE__{count: count, data: IO.iodata_to_binary(Enum.reverse(rev))}
+  end
+
+  defp unpack_vxp3(<<>>, _prev, _owners, _mats, _oc, _mc, _ow, _mw, acc, count), do: {acc, count}
+
+  defp unpack_vxp3(<<slot::16-little, rest::binary>>, prev, owners, mats, oc, mc, ow, mw, acc, count)
+       when slot > prev and slot <= 511 do
+    {mi, rest} = read_uint(rest, mw)
+    {oi, rest} = read_uint(rest, ow)
+
+    if mi >= mc or oi >= oc do
+      raise ArgumentError, "VXP3 refined palette index out of range"
+    end
+
+    mat = elem(mats, mi)
+    if mat < 1, do: raise(ArgumentError, "invalid material id #{mat} in VXP3 refined slot")
+    {birth, occ} = elem(owners, oi)
+    record = <<slot::16-little, mat::16-little, birth::64-little, occ::32-little>>
+    unpack_vxp3(rest, slot, owners, mats, oc, mc, ow, mw, [record | acc], count + 1)
+  end
+
+  defp unpack_vxp3(_, prev, _, _, _, _, _, _, _, _),
+    do: raise(ArgumentError, "invalid or unsorted VXP3 refined slot after #{prev}")
+
+  defp read_uint(<<v::8, rest::binary>>, 1), do: {v, rest}
+  defp read_uint(<<v::16-little, rest::binary>>, 2), do: {v, rest}
+  defp read_uint(<<v::32-little, rest::binary>>, 4), do: {v, rest}
+
+  @doc "直接按二进制布局把去重后的部件归属写入集合，避免经 Enumerable 逐槽解包分配。"
+  def owners_into(%__MODULE__{data: data}, acc), do: scan_owners(data, nil, nil, acc)
+
+  @doc "单宏格内全部细化槽的唯一部件归属集合。"
+  def owners(%__MODULE__{} = slots), do: owners_into(slots, MapSet.new())
+
+  defp scan_owners(<<>>, _lb, _lo, acc), do: acc
+
+  defp scan_owners(<<_::32, birth::64-little, occ::32-little, rest::binary>>, birth, occ, acc),
+    do: scan_owners(rest, birth, occ, acc)
+
+  defp scan_owners(<<_::32, birth::64-little, occ::32-little, rest::binary>>, _lb, _lo, acc),
+    do: scan_owners(rest, birth, occ, MapSet.put(acc, {birth, occ}))
+
   defp validate_sorted_records(<<>>, _prev), do: :ok
 
   defp validate_sorted_records(

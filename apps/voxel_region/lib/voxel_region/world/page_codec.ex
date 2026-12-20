@@ -324,9 +324,8 @@ defmodule VoxelRegion.World.PageCodec do
 
     case rest do
       <<slots_bin::binary-size(^need), tail::binary>> ->
-        records = unpack_refined_slots(slots_bin, owners, mats, ow, mw)
         cell = global_cell(chunk, local)
-        slots = RefinedSlots.from_records(records)
+        slots = RefinedSlots.from_vxp3_packed(slots_bin, owners, mats, ow, mw)
 
         decode_refined_cells(
           tail,
@@ -347,30 +346,6 @@ defmodule VoxelRegion.World.PageCodec do
 
   defp decode_refined_cells(_, _, _, chunk, _, _, _, _, _),
     do: raise(ArgumentError, "invalid or unsorted VXP3 refined cell in #{inspect(chunk)}")
-
-  defp unpack_refined_slots(bin, owners, mats, ow, mw) do
-    unpack_refined_slots(bin, owners, mats, ow, mw, []) |> IO.iodata_to_binary()
-  end
-
-  defp unpack_refined_slots(<<>>, _owners, _mats, _ow, _mw, acc), do: Enum.reverse(acc)
-
-  defp unpack_refined_slots(<<slot::16-little, rest::binary>>, owners, mats, ow, mw, acc) do
-    {mi, rest} = read_uint(rest, mw)
-    {oi, rest} = read_uint(rest, ow)
-
-    if mi >= tuple_size(mats) or oi >= tuple_size(owners) do
-      raise ArgumentError, "VXP3 refined palette index out of range"
-    end
-
-    mat = elem(mats, mi)
-    {birth, occ} = elem(owners, oi)
-    record = <<slot::16-little, mat::16-little, birth::64-little, occ::32-little>>
-    unpack_refined_slots(rest, owners, mats, ow, mw, [record | acc])
-  end
-
-  defp read_uint(<<v::8, rest::binary>>, 1), do: {v, rest}
-  defp read_uint(<<v::16-little, rest::binary>>, 2), do: {v, rest}
-  defp read_uint(<<v::32-little, rest::binary>>, 4), do: {v, rest}
 
   defp decode_epochs_raw(
          <<cx::signed-little-32, cy::signed-little-32, cz::signed-little-32, data::binary>>,

@@ -469,9 +469,12 @@ defmodule VoxelRegion.World.Observation do
     seq = state.seq
     epochs = state.epochs
     overlay = state.overlay
+    has_overlay? = map_size(overlay) > 0
+    macro_regions = Map.get(state, :macro_owner_regions, %{})
+    has_macros? = map_size(state.macro_owners) > 0 or map_size(macro_regions) > 0
 
     {fast_bins, fast_count, slow_cells, next_state} =
-      if map_size(state.macro_owners) == 0 do
+      if not has_macros? do
         {[], 0, [], state}
       else
         material_cache =
@@ -488,62 +491,43 @@ defmodule VoxelRegion.World.Observation do
             {id, {hp, defense, has_heat, rest_j}}
           end)
 
-        Enum.reduce(state.macro_owners, {[], 0, [], state}, fn {{x, y, z} = cell, {birth, occurrence}},
-                                                               {bins, cnt, slow, s} ->
-          if x >= min_x and x < max_x and y >= min_y and y < max_y and z >= min_z and z < max_z do
-            if is_map_key(refined, cell) or is_map_key(liquids, cell) or is_map_key(fine_solid, cell) or
-                 is_map_key(anima_map, cell) or MapSet.member?(damage_cells, cell) do
-              {bins, cnt, [cell | slow], s}
+        ctx = %{
+          min_x: min_x,
+          max_x: max_x,
+          min_y: min_y,
+          max_y: max_y,
+          min_z: min_z,
+          max_z: max_z,
+          micro: micro,
+          refined: refined,
+          liquids: liquids,
+          fine_solid: fine_solid,
+          anima_map: anima_map,
+          damage_cells: damage_cells,
+          overlay: overlay,
+          has_overlay?: has_overlay?,
+          material_cache: material_cache,
+          epochs: epochs,
+          thermal_cfg: thermal_cfg,
+          zoned_climate: zoned_climate,
+          const_ambient: const_ambient,
+          seq: seq,
+          digest: digest
+        }
+
+        if map_size(macro_regions) > 0 do
+          Enum.reduce(macro_regions, {[], 0, [], state}, fn {{rx, ry, rz} = region, table}, acc ->
+            if rx >= bx0 and rx < bx1 and ry >= by0 and ry < by1 and rz >= bz0 and rz < bz1 and
+                 map_size(table) > 0 do
+              {ox, oy, oz} = {rx * region_m - 1, ry * region_m - 1, rz * region_m - 1}
+              encode_region_macros(table, region, ox, oy, oz, ctx, acc)
             else
-              {material, s} =
-                case Map.fetch(overlay, {0, cell}) do
-                  {:ok, {mat, _}} ->
-                    {mat, s}
-
-                  :error ->
-                    case cell_value(s, 0, cell) do
-                      {:ok, {mat, _}, next_s} -> {mat, next_s}
-                      {:error, _, next_s} -> {0, next_s}
-                    end
-                end
-
-              if material == 0 do
-                {bins, cnt, [cell | slow], s}
-              else
-                {hp, defense, has_heat, rest_j} = Map.fetch!(material_cache, material)
-                epoch = VoxelRegion.EpochChunk.get(epochs, cell, 0)
-
-                temp_k =
-                  cond do
-                    not has_heat -> nil
-                    zoned_climate -> VoxelRegion.Climate.air_k(thermal_cfg, cell)
-                    true -> const_ambient
-                  end
-
-                bin =
-                  Codec.encode_default_macro_property_state(
-                    seq,
-                    x * micro,
-                    y * micro,
-                    z * micro,
-                    epoch,
-                    birth,
-                    occurrence,
-                    material,
-                    hp,
-                    defense,
-                    digest,
-                    temp_k,
-                    rest_j
-                  )
-
-                {[bin | bins], cnt + 1, slow, s}
-              end
+              acc
             end
-          else
-            {bins, cnt, slow, s}
-          end
-        end)
+          end)
+        else
+          encode_flat_macros(state.macro_owners, ctx, {[], 0, [], state})
+        end
       end
 
     slow_owned =
@@ -565,6 +549,151 @@ defmodule VoxelRegion.World.Observation do
     {fast_bins ++ other_bins, fast_count + other_count}
   end
 
+  # 单区基线材质平面一次取出，消除十万级归属宏格逐格走 `cell_value/3` 与 `decoded/3` 查表开销。
+  defp region_base_cells(state, region) do
+    case decoded(state, 0, region) do
+      {:ok, %{cells: cells}, next_state} -> {cells, next_state}
+      {:error, _, next_state} -> {nil, next_state}
+    end
+  end
+
+  defp encode_region_macros(table, region, ox, oy, oz, ctx, {bins0, cnt0, slow0, s0}) do
+    %{
+      refined: refined,
+      liquids: liquids,
+      fine_solid: fine_solid,
+      anima_map: anima_map,
+      damage_cells: damage_cells,
+      overlay: overlay,
+      has_overlay?: has_overlay?
+    } = ctx
+
+    {bins, cnt, slow, s, _base_cells} =
+      Enum.reduce(table, {bins0, cnt0, slow0, s0, :unloaded}, fn {{x, y, z} = cell, owner},
+                                                                 {bins, cnt, slow, s, base_cells} ->
+        if is_map_key(refined, cell) or is_map_key(liquids, cell) or is_map_key(fine_solid, cell) or
+             is_map_key(anima_map, cell) or MapSet.member?(damage_cells, cell) do
+          {bins, cnt, [cell | slow], s, base_cells}
+        else
+          {material, s, base_cells} =
+            case has_overlay? && Map.get(overlay, {0, cell}) do
+              {mat, _} ->
+                {mat, s, base_cells}
+
+              _ ->
+                {cells, s} =
+                  if base_cells == :unloaded,
+                    do: region_base_cells(s, region),
+                    else: {base_cells, s}
+
+                mat =
+                  if cells != nil do
+                    idx = x - ox + 66 * (y - oy + 66 * (z - oz))
+                    <<m::16-little>> = binary_part(cells, idx * 2, 2)
+                    m
+                  else
+                    0
+                  end
+
+                {mat, s, cells}
+            end
+
+          {bins, cnt, slow, s} = emit_fast_macro(cell, owner, material, ctx, bins, cnt, slow, s)
+          {bins, cnt, slow, s, base_cells}
+        end
+      end)
+
+    {bins, cnt, slow, s}
+  end
+
+  defp encode_flat_macros(table, ctx, acc) do
+    %{
+      min_x: min_x,
+      max_x: max_x,
+      min_y: min_y,
+      max_y: max_y,
+      min_z: min_z,
+      max_z: max_z,
+      refined: refined,
+      liquids: liquids,
+      fine_solid: fine_solid,
+      anima_map: anima_map,
+      damage_cells: damage_cells,
+      overlay: overlay,
+      has_overlay?: has_overlay?
+    } = ctx
+
+    Enum.reduce(table, acc, fn {{x, y, z} = cell, owner}, {bins, cnt, slow, s} ->
+      if x >= min_x and x < max_x and y >= min_y and y < max_y and z >= min_z and z < max_z do
+        if is_map_key(refined, cell) or is_map_key(liquids, cell) or is_map_key(fine_solid, cell) or
+             is_map_key(anima_map, cell) or MapSet.member?(damage_cells, cell) do
+          {bins, cnt, [cell | slow], s}
+        else
+          {material, s} =
+            case has_overlay? && Map.get(overlay, {0, cell}) do
+              {mat, _} ->
+                {mat, s}
+
+              _ ->
+                case cell_value(s, 0, cell) do
+                  {:ok, {mat, _}, next_s} -> {mat, next_s}
+                  {:error, _, next_s} -> {0, next_s}
+                end
+            end
+
+          emit_fast_macro(cell, owner, material, ctx, bins, cnt, slow, s)
+        end
+      else
+        {bins, cnt, slow, s}
+      end
+    end)
+  end
+
+  defp emit_fast_macro(cell, _owner, 0, _ctx, bins, cnt, slow, s),
+    do: {bins, cnt, [cell | slow], s}
+
+  defp emit_fast_macro({x, y, z} = cell, {birth, occurrence}, material, ctx, bins, cnt, slow, s) do
+    %{
+      material_cache: material_cache,
+      epochs: epochs,
+      thermal_cfg: thermal_cfg,
+      zoned_climate: zoned_climate,
+      const_ambient: const_ambient,
+      seq: seq,
+      digest: digest,
+      micro: micro
+    } = ctx
+
+    {hp, defense, has_heat, rest_j} = Map.fetch!(material_cache, material)
+    epoch = VoxelRegion.EpochChunk.get(epochs, cell, 0)
+
+    temp_k =
+      cond do
+        not has_heat -> nil
+        zoned_climate -> VoxelRegion.Climate.air_k(thermal_cfg, cell)
+        true -> const_ambient
+      end
+
+    bin =
+      Codec.encode_default_macro_property_state(
+        seq,
+        x * micro,
+        y * micro,
+        z * micro,
+        epoch,
+        birth,
+        occurrence,
+        material,
+        hp,
+        defense,
+        digest,
+        temp_k,
+        rest_j
+      )
+
+    {[bin | bins], cnt + 1, slow, s}
+  end
+
   defp encode_property_rows(rows, box) do
     {bins, count} =
       Enum.reduce(rows, {[], 0}, fn row, {acc, cnt} ->
@@ -583,7 +712,19 @@ defmodule VoxelRegion.World.Observation do
   def owned_macro_observations(state, box, cells \\ nil)
   def owned_macro_observations(%{properties: nil}, _box, _cells), do: []
   def owned_macro_observations(state, box, cells) do
-    owned = if cells == nil, do: Map.keys(state.macro_owners), else: Enum.filter(cells, &Map.has_key?(state.macro_owners, &1))
+    owned =
+      cond do
+        cells != nil ->
+          Enum.filter(cells, &(macro_owner(state, &1) != {0, 0}))
+
+        map_size(state.macro_owners) > 0 ->
+          Map.keys(state.macro_owners)
+
+        true ->
+          for {_region, table} <- Map.get(state, :macro_owner_regions, %{}),
+              cell <- Map.keys(table),
+              do: cell
+      end
 
     # 串联返回的新 state 以保留 DecodedCache，避免同区域内每个宏格重复从磁盘读解 .vxr。
     {rows, _state} =

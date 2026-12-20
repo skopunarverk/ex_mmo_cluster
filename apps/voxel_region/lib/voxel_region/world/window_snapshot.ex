@@ -73,26 +73,33 @@ defmodule VoxelRegion.World.WindowSnapshot do
         end)
       end
 
-    macros =
-      Enum.reduce(coords, %{}, fn region, acc ->
-        case Map.get(state.macro_owner_regions, region) do
-          table when is_map(table) and map_size(table) > 0 ->
-            if map_size(acc) == 0, do: table, else: Map.merge(acc, table)
+    macro_owner_regions =
+      for region <- coords,
+          table = Map.get(state.macro_owner_regions, region),
+          is_map(table) and map_size(table) > 0,
+          into: %{},
+          do: {region, table}
 
-          _ ->
-            acc
-        end
-      end)
+    missing_cells =
+      if MapSet.size(missing) == 0 do
+        MapSet.new()
+      else
+        for owner <- missing,
+            cell <- Map.fetch!(state.refined_owners, owner),
+            into: MapSet.new(),
+            do: cell
+      end
 
     {cells, extra_owners} =
       Enum.reduce(
         coords,
-        {Enum.reduce(missing, MapSet.new(), &MapSet.union(&2, Map.fetch!(state.refined_owners, &1))), MapSet.new()},
+        {missing_cells, MapSet.new()},
         fn region, acc ->
-          case Map.get(state.refined_regions, region) do
-            table when is_map(table) and map_size(table) > 0 ->
+          case {Map.get(macro_owner_regions, region), Map.get(state.refined_regions, region)} do
+            {reg_macros, table}
+            when is_map(reg_macros) and is_map(table) and map_size(table) > 0 ->
               Enum.reduce(table, acc, fn {cell, slots}, {cells, extra} ->
-                if Map.has_key?(macros, cell) do
+                if is_map_key(reg_macros, cell) do
                   case RefinedSlots.fetch(slots, 0) do
                     {:ok, {_, owner}} ->
                       {MapSet.union(MapSet.put(cells, cell), Map.fetch!(state.refined_owners, owner)),
@@ -122,7 +129,7 @@ defmodule VoxelRegion.World.WindowSnapshot do
               do: owner
 
         _ ->
-          Map.values(macros)
+          for {_region, table} <- macro_owner_regions, owner <- Map.values(table), do: owner
       end
 
     ids =
@@ -141,8 +148,10 @@ defmodule VoxelRegion.World.WindowSnapshot do
         Enum.reduce(coords, %{}, fn region, acc ->
           case Map.get(state.liquid_regions, region) do
             table when is_map(table) and map_size(table) > 0 ->
+              reg_macros = Map.get(macro_owner_regions, region, %{})
+
               Enum.reduce(table, acc, fn {cell, units}, a ->
-                if Map.has_key?(macros, cell) or Map.has_key?(anima, cell),
+                if is_map_key(reg_macros, cell) or is_map_key(anima, cell),
                   do: Map.put(a, cell, units),
                   else: a
               end)
@@ -153,24 +162,35 @@ defmodule VoxelRegion.World.WindowSnapshot do
         end)
       end
 
+    # 按窗口 27 区的 `overlay_regions` 精确筛选，避免因他区存在 overlay 而全量扫描本窗十万级归属宏格。
     overlay =
       if map_size(state.overlay) == 0 do
         %{}
       else
-        acc =
-          Enum.reduce(macros, %{}, fn {cell, _}, a ->
-            key = {0, cell}
-            case Map.fetch(state.overlay, key) do
-              {:ok, val} -> Map.put(a, key, val)
-              :error -> a
-            end
-          end)
+        Enum.reduce(coords, %{}, fn region, acc ->
+          case Map.get(state.overlay_regions, {0, region}) do
+            %MapSet{} = region_cells ->
+              if MapSet.size(region_cells) == 0 do
+                acc
+              else
+                reg_macros = Map.get(macro_owner_regions, region, %{})
 
-        Enum.reduce(anima, acc, fn {cell, _}, a ->
-          key = {0, cell}
-          case Map.fetch(state.overlay, key) do
-            {:ok, val} -> Map.put(a, key, val)
-            :error -> a
+                Enum.reduce(region_cells, acc, fn cell, a ->
+                  if is_map_key(reg_macros, cell) or is_map_key(anima, cell) do
+                    key = {0, cell}
+
+                    case Map.fetch(state.overlay, key) do
+                      {:ok, val} -> Map.put(a, key, val)
+                      :error -> a
+                    end
+                  else
+                    a
+                  end
+                end)
+              end
+
+            _ ->
+              acc
           end
         end)
       end
@@ -183,7 +203,8 @@ defmodule VoxelRegion.World.WindowSnapshot do
         refined: Map.take(state.refined, MapSet.to_list(cells)),
         snapshot_geometry: geometry,
         snapshot_owners: missing,
-        macro_owners: macros,
+        macro_owners: %{},
+        macro_owner_regions: macro_owner_regions,
         attachments: attachments,
         instances: Map.take(state.instances, ids),
         prefabs: take_prefabs(state, ids),
@@ -475,9 +496,34 @@ defmodule VoxelRegion.World.WindowSnapshot do
     do: expand_attachments(state, Canonical.attachments_in_regions(state, regions))
 
   # 附件按锚点所在 L0 区建索引，但面/棱附件的 -1 侧支撑可落在盒内正边界宏格上；
-  # 仅对 +X/+Y/+Z 紧邻外区按足迹与 box 判交，保持与 collect_attachments(state, near) 严格等价。
+  # 盒内 27 区直接经 `attachment_region_aids` 取唯一附件 id 并 C 级整区合并，仅对 +X/+Y/+Z 紧邻外区按足迹与 box 判交。
   defp collect_box_attachments(state, box, coords) do
     coords_set = MapSet.new(coords)
+
+    inner_aids =
+      case Map.get(state, :attachment_region_aids) do
+        region_aids when is_map(region_aids) and map_size(region_aids) > 0 ->
+          Enum.reduce(coords, MapSet.new(), fn region, acc ->
+            case Map.get(region_aids, region) do
+              table when is_map(table) and map_size(table) > 0 ->
+                Enum.into(Map.keys(table), acc)
+
+              _ ->
+                acc
+            end
+          end)
+
+        _ ->
+          Enum.reduce(coords, MapSet.new(), fn region, acc ->
+            case Map.get(state.attachment_regions, region) do
+              table when is_map(table) and map_size(table) > 0 ->
+                Enum.reduce(table, acc, fn {_slot, {aid, _}}, a -> MapSet.put(a, aid) end)
+
+              _ ->
+                acc
+            end
+          end)
+      end
 
     outer_plus =
       for {x, y, z} <- coords,
@@ -490,35 +536,60 @@ defmodule VoxelRegion.World.WindowSnapshot do
           uniq: true,
           do: nb
 
-    inner_slots = Canonical.attachments_in_regions(state, coords)
+    aids =
+      Enum.reduce(outer_plus, inner_aids, fn region, acc ->
+        case Map.get(state.attachment_regions, region) do
+          table when is_map(table) and map_size(table) > 0 ->
+            Enum.reduce(table, acc, fn {slot, {aid, _}}, a ->
+              if MapSet.member?(a, aid) do
+                a
+              else
+                if Enum.any?(
+                     VoxelRegion.Attachments.macros([slot]),
+                     &VoxelRegion.PropertyObservation.contains?(&1, box)
+                   ),
+                   do: MapSet.put(a, aid),
+                   else: a
+              end
+            end)
 
-    outer_slots =
-      Canonical.attachments_in_regions(state, outer_plus, fn slot ->
-        Enum.any?(
-          VoxelRegion.Attachments.macros([slot]),
-          &VoxelRegion.PropertyObservation.contains?(&1, box)
-        )
+          _ ->
+            acc
+        end
       end)
 
-    expand_attachments(state, inner_slots ++ outer_slots)
+    expand_aids(state, aids, coords_set)
   end
 
   defp expand_attachments(state, slots) do
     aids = MapSet.new(slots, fn slot -> elem(Map.fetch!(state.attachments, slot), 0) end)
+    expand_aids(state, aids, MapSet.new())
+  end
 
-    attachment_regions =
-      Enum.reduce(aids, MapSet.new(), fn aid, acc ->
-        Enum.into(Map.keys(Map.fetch!(state.aid_regions, aid)), acc)
-      end)
+  defp expand_aids(state, aids, full_regions) do
+    if MapSet.size(aids) == 0 do
+      {%{}, aids}
+    else
+      attachment_regions =
+        Enum.reduce(aids, MapSet.new(), fn aid, acc ->
+          Enum.into(Map.keys(Map.fetch!(state.aid_regions, aid)), acc)
+        end)
 
-    attachments =
-      for region <- attachment_regions,
-          {slot, {aid, _} = value} <- Map.fetch!(state.attachment_regions, region),
-          MapSet.member?(aids, aid),
-          into: %{},
-          do: {slot, value}
+      attachments =
+        Enum.reduce(attachment_regions, %{}, fn region, acc ->
+          table = Map.fetch!(state.attachment_regions, region)
 
-    {attachments, aids}
+          if MapSet.member?(full_regions, region) do
+            if map_size(acc) == 0, do: table, else: Map.merge(acc, table)
+          else
+            Enum.reduce(table, acc, fn {slot, {aid, _} = value}, a ->
+              if MapSet.member?(aids, aid), do: Map.put(a, slot, value), else: a
+            end)
+          end
+        end)
+
+      {attachments, aids}
+    end
   end
 
   defp collect_properties(state, box, coords, owners, aids) do

@@ -974,6 +974,99 @@ defmodule VoxelRegion.WindowSnapshotTest do
     assert large_reds < div(med_reds * 3, 2) + 5_000, "with_refined 随邻区内部格数线性暴涨: medium=#{med_reds} dense=#{large_reds}"
   end
 
+  test "R5: freeze_properties_view 不在 World 回合合并宏格或因无关 overlay 扫全窗宏格，且 compact 属性批逐字节等价" do
+    alias MmoContracts.Voxel.{Codec, Payload, Skins}
+    alias VoxelRegion.World.{Canonical, Edits, Observation}
+
+    owner = {7, 0}
+    props = %{
+      digest: <<9::256>>,
+      materials: %{11 => %{"max_hp_per_macro" => 100.0, "defense" => 2.0, "heat_capacity_per_macro" => 500.0}}
+    }
+    base_cells = :binary.copy(<<11::16-little>>, 66 * 66 * 66)
+    base_r0 = %Payload{level: 0, region: {0, 0, 0}, cells: base_cells, format_version: 4} |> Payload.admit()
+    base_r1 = %Payload{level: 0, region: {1, 0, 0}, cells: base_cells, format_version: 4} |> Payload.admit()
+
+    make_world = fn n_per_region ->
+      r0_macros = for i <- 0..(n_per_region - 1), into: %{}, do: {{rem(i, 64), div(i, 64), 0}, owner}
+      r1_macros = for i <- 0..(n_per_region - 1), into: %{}, do: {{64 + rem(i, 64), div(i, 64), 0}, owner}
+      epochs =
+        VoxelRegion.EpochChunk.merge(%{}, %{
+          {0, 0, 0} => 5,
+          {64, 0, 0} => 9
+        })
+
+      %{
+        empty()
+        | seq: 42,
+          properties: props,
+          thermal: %{config: %{"ambient_kelvin" => 293.15}, structures: %{}},
+          instances: %{owner => %{definition_id: <<1::256>>, anchor: {0, 0, 0}, orientation: 0, parent_id: {0, 0}}},
+          prefabs: %{<<1::256>> => %{presentation_bindings: []}},
+          region_bases: %{{0, {0, 0, 0}} => base_r0, {0, {1, 0, 0}} => base_r1},
+          epochs: epochs
+      }
+      |> Map.merge(%{macro_owners: %{}, macro_region_owners: %{}, macro_owner_cells: %{}, liquid_units: %{}})
+      |> Canonical.put_macro_owners_loaded({0, 0, 0}, r0_macros)
+      |> Canonical.put_macro_owners_loaded({4, 0, 0}, r1_macros)
+      # 远区存在无关 overlay，窗口内 overlay_regions 为空
+      |> Edits.put_overlay_loaded(0, %{{9999, 0, 0} => {11, Skins.uniform(11)}})
+    end
+
+    box = {{0, 0, 0}, {2, 1, 1}}
+    small = make_world.(200)
+    large = make_world.(4_000)
+
+    {view_small, _} = WindowSnapshot.freeze_properties_view(small, box)
+    assert view_small.macro_owners == %{}
+    assert map_size(view_small.macro_owner_regions) == 2
+    assert view_small.overlay == %{}
+
+    # 窗口内加 1 格真实 overlay 时仍精确携带并影响属性材质
+    with_win_ov = Edits.put_overlay_loaded(small, 0, %{{0, 0, 0} => {11, Skins.uniform(11)}})
+    {view_ov, _} = WindowSnapshot.freeze_properties_view(with_win_ov, box)
+    assert Map.keys(view_ov.overlay) == [{0, {0, 0, 0}}]
+
+    # 与完整 property_snapshot 编码逐条等价
+    {built, _} = WindowSnapshot.build_properties(view_ov, box, compact_property_batch: true)
+    assert built.preencoded_property_batch.stats.states == 400
+    assert built.preencoded_property_batch.stats.epochs == 2
+
+    {:ok, wire} =
+      Codec.encode_m1(%MmoContracts.Voxel.PropertyBatch{
+        identity: %MmoContracts.Session.Identity{session_epoch: 1, scene_id: 1, scene_epoch: 1},
+        transaction_seq: 42,
+        l0_min: {0, 0, 0},
+        l0_max_exclusive: {2, 1, 1},
+        complete: 1,
+        hp_enabled: 1,
+        digest: props.digest,
+        thermal_enabled: 1,
+        ambient_kelvin: 293.15,
+        epochs: <<>>,
+        states: [],
+        preencoded_payload: built.preencoded_property_batch.payload
+      })
+
+    {:ok, decoded} = Codec.decode_m1(wire)
+    expected = Observation.property_snapshot(with_win_ov, box)
+    expected_states =
+      expected.property_states
+      |> Enum.map(fn row ->
+        {:ok, b} = Codec.encode({:voxel_property_state, row})
+        IO.iodata_to_binary(b)
+      end)
+      |> Enum.sort()
+
+    assert Enum.sort(decoded.states) == expected_states
+
+    # 窗口宏格数扩大 20 倍时，freeze_properties_view 在 World 内的归约步数不随宏格数线性暴涨
+    small_reds = reductions(fn -> WindowSnapshot.freeze_properties_view(small, box) end)
+    large_reds = reductions(fn -> WindowSnapshot.freeze_properties_view(large, box) end)
+    assert large_reds < small_reds * 2 + 2_000,
+           "freeze_properties_view 随宏格数线性暴涨: small=#{small_reds} large=#{large_reds}"
+  end
+
   defp transfer(cursor, view \\ %{}, max_words \\ 0) do
     case WindowSnapshot.next(cursor) do
       :done ->

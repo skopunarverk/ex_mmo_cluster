@@ -279,4 +279,57 @@ defmodule VoxelRegion.PageStageBulkTest do
     assert st1.canonical_snapshots[:s1].payload_keys == MapSet.new()
     assert st1.canonical_snapshots[:s1].liquid_checked == MapSet.new()
   end
+
+  test "R5: RefinedSlots 直扫归属与 VXP3 单遍解码、附件内部块 O(1) 快照与批量 damage 索引严格等价" do
+    o1 = {10, 0}
+    o2 = {10, 1}
+    slots = RefinedSlots.from_map(%{0 => {11, o1}, 1 => {11, o1}, 7 => {12, o2}, 511 => {11, o1}})
+
+    assert RefinedSlots.owners(slots) == MapSet.new([o1, o2])
+    assert RefinedSlots.owners_into(slots, MapSet.new([{99, 0}])) == MapSet.new([{99, 0}, o1, o2])
+
+    # VXP3 packed 单遍解码：正常升序等价，乱序与越界调色板显式拒绝
+    owners_t = {o1, o2}
+    mats_t = {11, 12}
+    packed_ok = <<0::16-little, 0::8, 0::8, 7::16-little, 1::8, 1::8, 511::16-little, 0::8, 0::8>>
+    decoded = RefinedSlots.from_vxp3_packed(packed_ok, owners_t, mats_t, 1, 1)
+    assert decoded == RefinedSlots.from_map(%{0 => {11, o1}, 7 => {12, o2}, 511 => {11, o1}})
+
+    packed_unsorted = <<7::16-little, 0::8, 0::8, 7::16-little, 0::8, 0::8>>
+    assert_raise ArgumentError, fn -> RefinedSlots.from_vxp3_packed(packed_unsorted, owners_t, mats_t, 1, 1) end
+
+    packed_oob = <<0::16-little, 2::8, 0::8>>
+    assert_raise ArgumentError, fn -> RefinedSlots.from_vxp3_packed(packed_oob, owners_t, mats_t, 1, 1) end
+
+    # 附件内部块与边界块（含负坐标）快照范围与逐槽路径完全一致
+    att_int = %{{0, 0, {128, 128, 128}} => {10, 11}, {1, 2, {255, 255, 255}} => {10, 12}}
+    att_bor = %{{0, 0, {0, 0, 0}} => {11, 11}, {0, 1, {8, 8, 8}} => {12, 11}}
+    att_neg = %{{0, 0, {-8, -8, -8}} => {13, 11}}
+    wanted = MapSet.new([{0, {0, 0, 0}}, {0, {-1, -1, -1}}])
+
+    {st_int, _} = Pages.stage(base_state(), wanted, [{{:chunk, :attachments, {1, 1, 1}}, att_int}])
+    assert st_int.snapshots == MapSet.new([{0, {0, 0, 0}}])
+
+    {st_bor, _} = Pages.stage(base_state(), wanted, [{{:chunk, :attachments, {0, 0, 0}}, att_bor}])
+    expected_bor = MapSet.new(VoxelRegion.LogProjection.region_keys(Enum.map(VoxelRegion.Attachments.macros(Map.keys(att_bor)), &{0, &1})))
+    assert st_bor.snapshots == expected_bor
+
+    {st_neg, _} = Pages.stage(base_state(), wanted, [{{:chunk, :attachments, {-1, -1, -1}}, att_neg}])
+    expected_neg = MapSet.new(VoxelRegion.LogProjection.region_keys(Enum.map(VoxelRegion.Attachments.macros(Map.keys(att_neg)), &{0, &1})))
+    assert st_neg.snapshots == expected_neg
+
+    # 批量 damage 索引与覆盖更新
+    d1 = %{granularity: 0, micro: {8, 8, 8}, incarnation: 0, owner: {0, 0}, material: 11, hp: 50.0, max_hp: 100.0, defense: 1.0, digest: <<1::256>>, seq: 1, request_id: 0}
+    d2 = %{d1 | micro: {16, 8, 8}, hp: 40.0}
+    d1_upd = %{d1 | hp: 20.0}
+    k1 = VoxelRegion.Damage.key(d1)
+    k2 = VoxelRegion.Damage.key(d2)
+    {st_dmg, _} = Pages.stage(base_state(), wanted, [{{:chunk, :damage, {0, 0, 0}}, %{k1 => d1, k2 => d2}}])
+    assert st_dmg.pages.damage_home == %{k1 => {:chunk, :damage, {0, 0, 0}}, k2 => {:chunk, :damage, {0, 0, 0}}}
+    assert st_dmg.pages.unit_damage == %{{:chunk, :damage, {0, 0, 0}} => MapSet.new([k1, k2])}
+
+    {st_dmg2, _} = Pages.stage(st_dmg, wanted, [{{:chunk, :damage, {0, 0, 0}}, %{k1 => d1_upd}}])
+    assert st_dmg2.damage[k1].hp == 20.0
+    assert st_dmg2.pages.unit_damage == %{{:chunk, :damage, {0, 0, 0}} => MapSet.new([k1, k2])}
+  end
 end

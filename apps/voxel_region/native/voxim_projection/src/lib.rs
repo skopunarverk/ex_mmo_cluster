@@ -68,16 +68,89 @@ fn skip(buf: &[u8], off: &mut usize, n: usize) -> Result<(), Error> {
     Ok(())
 }
 
-/// 纯函数实现：将若干 `{cx, cy, cz, packed_10b}` 编码为按 `(x, y, z)` 升序排列的大端 20 B/条线字节。
-fn encode_epoch_chunks_impl(chunks: &[(i32, i32, i32, &[u8])]) -> Result<(usize, Vec<u8>), Error> {
-    let mut total = 0usize;
-    for &(_, _, _, data) in chunks {
-        if data.len() % EPOCH_RECORD_BYTES != 0 {
-            return Err(Error::BadArg);
-        }
-        total += data.len() / EPOCH_RECORD_BYTES;
+/// 将若干 `{cx, cy, cz, packed_10b}` 编码为按 `(x, y, z)` 升序排列的大端 20 B/条线字节并直接写入目标缓冲。
+///
+/// 合法 `EpochChunk` 在单块内按 `local = lx + 16*ly + 256*lz` 严格升序，且块坐标两两相异：
+/// 按 `(cx, cy, cz)` 排序块索引后，按 `cx` 分组并分桶到 `(lx, cy_idx, ly)`，每个桶内 `z` 天然升序，
+/// 实现 O(N) 线性直写（免去百万级通用比较排序与二次 20 MiB 缓冲拷贝）；若输入含重复块或乱序 `local`
+/// 则回退通用排序以保持测试兼容语义。
+fn encode_epoch_chunks_into(chunks: &[(i32, i32, i32, &[u8])], out: &mut [u8]) -> Result<usize, Error> {
+    if chunks.is_empty() {
+        return Ok(0);
     }
 
+    let mut order: Vec<usize> = (0..chunks.len()).collect();
+    order.sort_unstable_by_key(|&i| (chunks[i].0, chunks[i].1, chunks[i].2));
+
+    let mut unique_chunks = true;
+    for w in order.windows(2) {
+        let a = chunks[w[0]];
+        let b = chunks[w[1]];
+        if a.0 == b.0 && a.1 == b.1 && a.2 == b.2 {
+            unique_chunks = false;
+            break;
+        }
+    }
+
+    if unique_chunks && chunks_are_sorted_local(chunks)? {
+        let mut pos = 0usize;
+        let mut i = 0usize;
+        while i < order.len() {
+            let cx = chunks[order[i]].0;
+            let ox = cx.checked_mul(EDGE).ok_or(Error::BadArg)?;
+            let mut j = i;
+            let mut cy_vals: Vec<i32> = Vec::new();
+            while j < order.len() && chunks[order[j]].0 == cx {
+                let cy = chunks[order[j]].1;
+                if cy_vals.last() != Some(&cy) {
+                    cy_vals.push(cy);
+                }
+                j += 1;
+            }
+            let num_cy = cy_vals.len();
+            let num_buckets = 16 * num_cy * 16;
+            let mut buckets: Vec<Vec<(i32, i32, u64)>> = vec![Vec::new(); num_buckets];
+
+            let mut cy_idx = 0usize;
+            for &idx in &order[i..j] {
+                let (_, cy, cz, data) = chunks[idx];
+                while cy_vals[cy_idx] != cy {
+                    cy_idx += 1;
+                }
+                let oy = cy.checked_mul(EDGE).ok_or(Error::BadArg)?;
+                let oz = cz.checked_mul(EDGE).ok_or(Error::BadArg)?;
+                for rec in data.chunks_exact(EPOCH_RECORD_BYTES) {
+                    let local = u16::from_le_bytes([rec[0], rec[1]]) as usize;
+                    let lx = local & 15;
+                    let ly = (local >> 4) & 15;
+                    let lz = (local >> 8) as i32;
+                    let epoch = u64::from_le_bytes([
+                        rec[2], rec[3], rec[4], rec[5], rec[6], rec[7], rec[8], rec[9],
+                    ]);
+                    let b = (lx * num_cy + cy_idx) * 16 + ly;
+                    buckets[b].push((oy + ly as i32, oz + lz, epoch));
+                }
+            }
+
+            for lx in 0..16usize {
+                let x_be = (ox + lx as i32).to_be_bytes();
+                let base = lx * num_cy * 16;
+                for b in &buckets[base..base + num_cy * 16] {
+                    for &(y, z, epoch) in b {
+                        out[pos..pos + 4].copy_from_slice(&x_be);
+                        out[pos + 4..pos + 8].copy_from_slice(&y.to_be_bytes());
+                        out[pos + 8..pos + 12].copy_from_slice(&z.to_be_bytes());
+                        out[pos + 12..pos + 20].copy_from_slice(&epoch.to_be_bytes());
+                        pos += EPOCH_WIRE_BYTES;
+                    }
+                }
+            }
+            i = j;
+        }
+        return Ok(pos / EPOCH_WIRE_BYTES);
+    }
+
+    let total = out.len() / EPOCH_WIRE_BYTES;
     let mut rows: Vec<(i32, i32, i32, u64)> = Vec::with_capacity(total);
     for &(cx, cy, cz, data) in chunks {
         let ox = cx.checked_mul(EDGE).ok_or(Error::BadArg)?;
@@ -100,14 +173,47 @@ fn encode_epoch_chunks_impl(chunks: &[(i32, i32, i32, &[u8])]) -> Result<(usize,
 
     rows.sort_unstable_by_key(|&(x, y, z, _)| (x, y, z));
 
-    let mut out = Vec::with_capacity(rows.len() * EPOCH_WIRE_BYTES);
+    let mut pos = 0usize;
     for (x, y, z, epoch) in rows {
-        out.extend_from_slice(&x.to_be_bytes());
-        out.extend_from_slice(&y.to_be_bytes());
-        out.extend_from_slice(&z.to_be_bytes());
-        out.extend_from_slice(&epoch.to_be_bytes());
+        out[pos..pos + 4].copy_from_slice(&x.to_be_bytes());
+        out[pos + 4..pos + 8].copy_from_slice(&y.to_be_bytes());
+        out[pos + 8..pos + 12].copy_from_slice(&z.to_be_bytes());
+        out[pos + 12..pos + 20].copy_from_slice(&epoch.to_be_bytes());
+        pos += EPOCH_WIRE_BYTES;
     }
-    Ok((total, out))
+    Ok(total)
+}
+
+fn chunks_are_sorted_local(chunks: &[(i32, i32, i32, &[u8])]) -> Result<bool, Error> {
+    let mut sorted = true;
+    for &(_, _, _, data) in chunks {
+        let mut prev: i32 = -1;
+        for rec in data.chunks_exact(EPOCH_RECORD_BYTES) {
+            let local = u16::from_le_bytes([rec[0], rec[1]]) as i32;
+            if local >= 4096 {
+                return Err(Error::BadArg);
+            }
+            if local <= prev {
+                sorted = false;
+            }
+            prev = local;
+        }
+    }
+    Ok(sorted)
+}
+
+#[cfg(test)]
+fn encode_epoch_chunks_impl(chunks: &[(i32, i32, i32, &[u8])]) -> Result<(usize, Vec<u8>), Error> {
+    let mut total = 0usize;
+    for &(_, _, _, data) in chunks {
+        if data.len() % EPOCH_RECORD_BYTES != 0 {
+            return Err(Error::BadArg);
+        }
+        total += data.len() / EPOCH_RECORD_BYTES;
+    }
+    let mut out = vec![0u8; total * EPOCH_WIRE_BYTES];
+    let count = encode_epoch_chunks_into(chunks, &mut out)?;
+    Ok((count, out))
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
@@ -115,12 +221,20 @@ fn encode_epoch_chunks<'a>(
     env: Env<'a>,
     chunks: Vec<(i32, i32, i32, Binary<'a>)>,
 ) -> NifResult<(usize, Binary<'a>)> {
-    let slices: Vec<(i32, i32, i32, &[u8])> = chunks
-        .iter()
-        .map(|(cx, cy, cz, b)| (*cx, *cy, *cz, b.as_slice()))
-        .collect();
-    let (count, bytes) = encode_epoch_chunks_impl(&slices)?;
-    Ok((count, to_binary(env, &bytes)?))
+    let mut total = 0usize;
+    let mut slices: Vec<(i32, i32, i32, &[u8])> = Vec::with_capacity(chunks.len());
+    for (cx, cy, cz, b) in &chunks {
+        let data = b.as_slice();
+        if data.len() % EPOCH_RECORD_BYTES != 0 {
+            return Err(Error::BadArg);
+        }
+        total += data.len() / EPOCH_RECORD_BYTES;
+        slices.push((*cx, *cy, *cz, data));
+    }
+    let mut out = OwnedBinary::new(total * EPOCH_WIRE_BYTES)
+        .ok_or_else(|| Error::Term(Box::new("allocation_failed")))?;
+    let count = encode_epoch_chunks_into(&slices, out.as_mut_slice())?;
+    Ok((count, out.release(env)))
 }
 
 /// 跳过 L0 region body 的地形段，返回 `(cells_slice, tail_slice)`。
@@ -690,5 +804,49 @@ mod tests {
         assert_eq!(decode(0), (-17, 15, 15, u64::MAX));
         assert_eq!(decode(1), (-16, 0, 0, 42));
         assert_eq!(decode(2), (-15, 1, 0, 7));
+    }
+
+    #[test]
+    fn encode_epoch_chunks_bucketed_matches_full_sort_across_multi_chunk_xyz() {
+        let mk_chunk = |locals: &[(u16, u64)]| {
+            let mut v = Vec::new();
+            for &(l, e) in locals {
+                v.extend_from_slice(&l.to_le_bytes());
+                v.extend_from_slice(&e.to_le_bytes());
+            }
+            v
+        };
+        // 同 cx=-1 下跨多个 cy/cz 与混合 (lx, ly, lz)，输入块故意乱序
+        let a = mk_chunk(&[(0, 1), (16, 2), (256, 3), (273, 4), (4095, 5)]);
+        let b = mk_chunk(&[(1, 6), (17, 7), (512, 8), (528, 9)]);
+        let c = mk_chunk(&[(0, 10), (15, 11), (255, 12), (4080, 13)]);
+        let d = mk_chunk(&[(0, 14), (256, 15)]);
+        let chunks: Vec<(i32, i32, i32, &[u8])> = vec![
+            (-1, 2, 1, &a),
+            (-1, -1, 0, &b),
+            (-1, 2, -2, &c),
+            (0, -3, -1, &d),
+        ];
+        let (count, bin) = encode_epoch_chunks_impl(&chunks).unwrap();
+        assert_eq!(count, 15);
+        let mut expected = Vec::new();
+        for &(cx, cy, cz, data) in &chunks {
+            for rec in data.chunks_exact(10) {
+                let l = u16::from_le_bytes([rec[0], rec[1]]) as i32;
+                let e = u64::from_le_bytes(rec[2..10].try_into().unwrap());
+                expected.push((cx * 16 + (l & 15), cy * 16 + ((l >> 4) & 15), cz * 16 + (l >> 8), e));
+            }
+        }
+        expected.sort_unstable_by_key(|&(x, y, z, _)| (x, y, z));
+        for (i, exp) in expected.iter().enumerate() {
+            let s = &bin[i * 20..(i + 1) * 20];
+            let got = (
+                i32::from_be_bytes(s[0..4].try_into().unwrap()),
+                i32::from_be_bytes(s[4..8].try_into().unwrap()),
+                i32::from_be_bytes(s[8..12].try_into().unwrap()),
+                u64::from_be_bytes(s[12..20].try_into().unwrap()),
+            );
+            assert_eq!(got, *exp);
+        }
     }
 }

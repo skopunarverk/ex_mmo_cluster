@@ -74,7 +74,11 @@ defmodule VoxelRegion.OverlayLog do
   所以解码前先加载全部写入方（magic-inc2 首次双端实跑的冷重启即因此失败；World 拆出状态模块后同理）。
   """
   def term(bytes) do
-    Enum.each(@metadata_modules, &({:module, _} = Code.ensure_loaded(&1)))
+    unless :persistent_term.get({__MODULE__, :metadata_loaded}, false) do
+      Enum.each(@metadata_modules, &({:module, _} = Code.ensure_loaded(&1)))
+      :persistent_term.put({__MODULE__, :metadata_loaded}, true)
+    end
+
     :erlang.binary_to_term(bytes, [:safe])
   end
 

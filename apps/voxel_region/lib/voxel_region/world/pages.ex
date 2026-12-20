@@ -148,7 +148,8 @@ defmodule VoxelRegion.World.Pages do
           referenced: Enum.into(parents, Enum.into(fine_refs, c.referenced))}
 
       {{:page, :covers, _}, v}, c -> %{c | covers: Enum.reduce(v, c.covers, fn {_, pages}, acc -> MapSet.union(acc, pages) end)}
-      {{:chunk, :refined, _}, cells}, c -> %{c | referenced: Enum.into(for({_, slots} <- cells, {_, {_, owner}} <- slots, do: owner), c.referenced)}
+      {{:chunk, :refined, _}, cells}, c ->
+        %{c | referenced: Enum.reduce(cells, c.referenced, fn {_, slots}, acc -> VoxelRegion.RefinedSlots.owners_into(slots, acc) end)}
       {{:chunk, :macro_owners, _}, cells}, c -> %{c | referenced: Enum.into(Map.values(cells), c.referenced)}
       {{:chunk, :attachments, _}, slots}, c -> %{c | referenced: Enum.into(for({_, {aid, _}} <- slots, do: {:aid, aid}), c.referenced)}
       _, c -> c
@@ -1190,10 +1191,53 @@ defmodule VoxelRegion.World.Pages do
 
     index = %{index | aid_home: homes, home_aids: members}
 
-    {index, _} =
-      Enum.reduce(rows, {index, MapSet.new()}, fn row, acc -> damage(acc, Damage.key(row), row) end)
+    index = index_loaded_damage(index, rows)
 
     %{state | pages: index}
+  end
+
+  defp index_loaded_damage(index, []), do: index
+
+  defp index_loaded_damage(index, rows) do
+    existing = index.damage_home
+
+    {fresh_homes, by_unit, overwrites} =
+      Enum.reduce(rows, {%{}, %{}, []}, fn row, {fh, bu, ov} ->
+        key = Damage.key(row)
+
+        if is_map_key(existing, key) do
+          {fh, bu, [{key, row} | ov]}
+        else
+          unit = damage_unit(index, row)
+          {Map.put(fh, key, unit), Map.update(bu, unit, [key], &[key | &1]), ov}
+        end
+      end)
+
+    index =
+      if map_size(fresh_homes) == 0 do
+        index
+      else
+        unit_damage =
+          Enum.reduce(by_unit, index.unit_damage, fn {unit, keys}, acc ->
+            set = MapSet.new(keys)
+            Map.update(acc, unit, set, &MapSet.union(&1, set))
+          end)
+
+        %{index | damage_home: Map.merge(existing, fresh_homes), unit_damage: unit_damage}
+      end
+
+    case overwrites do
+      [] ->
+        index
+
+      list ->
+        {index, _} =
+          Enum.reduce(Enum.reverse(list), {index, MapSet.new()}, fn {key, row}, acc ->
+            damage(acc, key, row)
+          end)
+
+        index
+    end
   end
 
   # 装入的键并入 `remembered`（评审 A3 / F5）：只加本次接纳的页带来的键，不把别处自上次记住以来、尚未提交的差异（如热步中途耗尽的热源）
@@ -1310,7 +1354,8 @@ defmodule VoxelRegion.World.Pages do
   defp put_unit(s, {:chunk, :overlay, _}, cells), do: Edits.put_overlay_loaded(s, 0, cells)
   defp put_unit(s, {:page, :coarse_overlay, {level, _}}, cells), do: Edits.put_overlay_loaded(s, level, cells)
   defp put_unit(s, {:chunk, :refined, chunk}, cells), do: s |> Canonical.put_refined_loaded(cells) |> snapshot_chunk(chunk, cells)
-  defp put_unit(s, {:chunk, :attachments, _}, slots), do: s |> Canonical.put_attachments_loaded(slots) |> snapshot(Attachments.macros(Map.keys(slots)))
+  defp put_unit(s, {:chunk, :attachments, chunk}, slots),
+    do: s |> Canonical.put_attachments_loaded(slots) |> snapshot_attachments_chunk(chunk, slots)
   defp put_unit(s, {:chunk, :liquid_units, chunk}, cells), do: s |> Canonical.put_liquid_loaded(cells) |> snapshot_chunk(chunk, cells)
   defp put_unit(s, {:chunk, :macro_owners, chunk}, cells), do: s |> Canonical.put_macro_owners_loaded(chunk, cells) |> snapshot_chunk(chunk, cells)
   defp put_unit(s, {:chunk, :liquid_active, _}, cells), do: %{s | liquid_active: MapSet.union(s.liquid_active, cells)}
@@ -1364,6 +1409,18 @@ defmodule VoxelRegion.World.Pages do
   # 有细节的格所在及以其为 ring 的 L0 区域都按完整快照物化（与回放区域后像、液体数量增量同一规则）。
   defp snapshot(s, cells),
     do: %{s | snapshots: Enum.into(LogProjection.region_keys(Enum.map(cells, &{0, &1})), s.snapshots)}
+
+  # 16³ 附件子块快照范围：附件支撑最多向负侧延伸 1 微格（≤1 宏格），内部子块 [16..47] 的支撑严格落在本区 [15..47] 内 O(1)；
+  # 边界子块沿原 Attachments.macros 精确求邻区，保证与逐槽写严格等价。
+  defp snapshot_attachments_chunk(s, _chunk, slots) when map_size(slots) == 0, do: s
+
+  defp snapshot_attachments_chunk(s, {cx, cy, cz}, slots) do
+    if band(cx, 3) in [1, 2] and band(cy, 3) in [1, 2] and band(cz, 3) in [1, 2] do
+      %{s | snapshots: MapSet.put(s.snapshots, {0, {bsr(cx, 2), bsr(cy, 2), bsr(cz, 2)}})}
+    else
+      snapshot(s, Attachments.macros(Map.keys(slots)))
+    end
+  end
 
   # 16³ 子块装页专用快照范围：不贴近 64³ 区域 1 格边界的内部子块只影响自身所在区域 O(1)；边界子块直接按位算邻区，免去中间列表分配。
   defp snapshot_chunk(s, _chunk, cells) when map_size(cells) == 0, do: s

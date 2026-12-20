@@ -71,6 +71,69 @@ defmodule VoxelRegion.World.Canonical do
   def put_refined_loaded(state, cells) when map_size(cells) == 0, do: state
 
   def put_refined_loaded(state, cells) do
+    if cold_refined_batch?(state.refined, cells) do
+      put_refined_loaded_fresh(state, cells)
+    else
+      put_refined_loaded_merge(state, cells)
+    end
+  end
+
+  defp cold_refined_batch?(existing, cells) do
+    Enum.all?(cells, fn
+      {cell, %RefinedSlots{count: count}} when count > 0 -> not is_map_key(existing, cell)
+      _ -> false
+    end)
+  end
+
+  # 冷装页快路径：所有格均为非空新格时，单遍按 owner 与 region 汇总，C 层 Map.merge/MapSet.union 一次合并。
+  defp put_refined_loaded_fresh(state, cells) do
+    {by_region, by_owner, reg_owner_counts} =
+      Enum.reduce(cells, {%{}, %{}, %{}}, fn {cell, slots}, {br, bo, roc} ->
+        region = region_of(cell)
+        owners = RefinedSlots.owners(slots)
+        br = Map.update(br, region, [{cell, slots}], &[{cell, slots} | &1])
+
+        {bo, roc} =
+          Enum.reduce(owners, {bo, roc}, fn owner, {bo_acc, roc_acc} ->
+            {Map.update(bo_acc, owner, [cell], &[cell | &1]),
+             Map.update(roc_acc, {region, owner}, 1, &(&1 + 1))}
+          end)
+
+        {br, bo, roc}
+      end)
+
+    refined = if map_size(state.refined) == 0, do: cells, else: Map.merge(state.refined, cells)
+
+    refined_regions =
+      if map_size(by_region) == 1 do
+        [{region, _}] = Map.to_list(by_region)
+        Map.update(state.refined_regions, region, cells, &Map.merge(&1, cells))
+      else
+        Enum.reduce(by_region, state.refined_regions, fn {region, list}, acc ->
+          part = Map.new(list)
+          Map.update(acc, region, part, &Map.merge(&1, part))
+        end)
+      end
+
+    refined_owners =
+      Enum.reduce(by_owner, state.refined_owners, fn {owner, list}, acc ->
+        set = MapSet.new(list)
+        Map.update(acc, owner, set, &MapSet.union(&1, set))
+      end)
+
+    region_owners =
+      Enum.reduce(reg_owner_counts, Map.get(state, :refined_region_owners, %{}), fn {{region, owner}, cnt}, acc ->
+        count_member(acc, region, owner, cnt)
+      end)
+
+    Map.put(
+      %{state | refined: refined, refined_owners: refined_owners, refined_regions: refined_regions},
+      :refined_region_owners,
+      region_owners
+    )
+  end
+
+  defp put_refined_loaded_merge(state, cells) do
     {refined, refined_regions, region_owners, owners, dead_candidates} =
       Enum.reduce(
         cells,
@@ -384,6 +447,19 @@ defmodule VoxelRegion.World.Canonical do
     end
   end
 
+  @doc "读取单个宏格的归属实例；属性快照只冻结分区的 `macro_owner_regions` 时同样 O(1) 命中。"
+  def macro_owner(%{macro_owners: owners}, cell) when map_size(owners) > 0,
+    do: Map.get(owners, cell, {0, 0})
+
+  def macro_owner(%{macro_owner_regions: regions}, cell) when map_size(regions) > 0 do
+    case Map.get(regions, region_of(cell)) do
+      table when is_map(table) -> Map.get(table, cell, {0, 0})
+      _ -> {0, 0}
+    end
+  end
+
+  def macro_owner(_state, _cell), do: {0, 0}
+
   @doc "这些 L0 区域内的 `{宏格, 归属}`。"
   def macro_owners_in_regions(state, regions),
     do: regions |> Enum.uniq() |> Enum.flat_map(&Map.to_list(Map.get(state.macro_owner_regions, &1, %{})))
@@ -438,22 +514,67 @@ defmodule VoxelRegion.World.Canonical do
     |> Map.put(:attachment_region_aids, region_aids)
   end
 
-  @doc "装页批量写入附件槽与派生索引：不判脏、不写 `written`/`owners_touched`，语义与 `put_attachments/2` 严格等价。"
+  @doc "装页批量写入附件槽与派生索引：不判脏、不写 `written`/`owners_touched`，单遍按区与附件 id 汇总后批量合并，语义与 `put_attachments/2` 严格等价。"
   def put_attachments_loaded(state, entries) when map_size(entries) == 0, do: state
 
   def put_attachments_loaded(state, entries) do
-    replaced = for {slot, _} <- entries, {:ok, old} <- [Map.fetch(state.attachments, slot)], do: {slot, old}
-    regions = aid_slots(%{aid_regions: aid_slots(state, replaced, -1)}, entries, 1)
-    region_aids = region_aid_slots(%{attachment_region_aids: region_aid_slots(state, replaced, -1)}, entries, 1)
+    existing = state.attachments
 
-    %{
-      state
-      | attachments: Map.merge(state.attachments, entries),
-        attachment_regions:
+    {single_region, deltas} =
+      Enum.reduce(entries, {nil, %{}}, fn {slot, {aid, _}}, {sr, dl} ->
+        region = Attachments.region(slot)
+
+        sr =
+          case sr do
+            nil -> region
+            ^region -> region
+            _ -> :multi
+          end
+
+        dl =
+          case Map.fetch(existing, slot) do
+            {:ok, {^aid, _}} ->
+              dl
+
+            {:ok, {old_aid, _}} ->
+              dl
+              |> Map.update({old_aid, region}, -1, &(&1 - 1))
+              |> Map.update({aid, region}, 1, &(&1 + 1))
+
+            :error ->
+              Map.update(dl, {aid, region}, 1, &(&1 + 1))
+          end
+
+        {sr, dl}
+      end)
+
+    attachments = if map_size(existing) == 0, do: entries, else: Map.merge(existing, entries)
+
+    attachment_regions =
+      case single_region do
+        :multi ->
           Enum.reduce(entries, state.attachment_regions, fn {slot, value}, index ->
             put_region_cell(index, Attachments.region(slot), slot, value)
           end)
-    }
+
+        region ->
+          Map.update(state.attachment_regions, region, entries, &Map.merge(&1, entries))
+      end
+
+    {regions, region_aids} =
+      Enum.reduce(
+        deltas,
+        {Map.get(state, :aid_regions, %{}), Map.get(state, :attachment_region_aids, %{})},
+        fn
+          {{_aid, _region}, 0}, acc ->
+            acc
+
+          {{aid, region}, delta}, {ar, ra} ->
+            {count_member(ar, aid, region, delta), count_member(ra, region, aid, delta)}
+        end
+      )
+
+    %{state | attachments: attachments, attachment_regions: attachment_regions}
     |> Map.put(:aid_regions, regions)
     |> Map.put(:attachment_region_aids, region_aids)
   end
@@ -635,6 +756,7 @@ defmodule VoxelRegion.World.Canonical do
   def in_refined_order(state, cells),
     do: for(cell <- Enum.sort(cells), {:ok, slots} <- [Map.fetch(state.refined, cell)], do: {cell, slots})
 
+  defp slot_owners(%RefinedSlots{} = slots), do: RefinedSlots.owners(slots)
   defp slot_owners(slots), do: for({_, {_, owner}} <- slots, into: MapSet.new(), do: owner)
 
   defp index_owners(index, cell, added, removed) do
@@ -775,7 +897,7 @@ defmodule VoxelRegion.World.Canonical do
                       micro: {cx * @micro, cy * @micro, cz * @micro},
                       granularity: 0,
                       incarnation: EpochChunk.get(state.epochs, cell, 0),
-                      owner: Map.get(state.macro_owners, cell, {0, 0}),
+                      owner: macro_owner(state, cell),
                       material: material
                     }
 
