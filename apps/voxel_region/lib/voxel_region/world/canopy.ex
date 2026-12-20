@@ -140,11 +140,47 @@ defmodule VoxelRegion.World.Canopy do
     for x<-axis.(rx),y<-axis.(ry),z<-axis.(rz),do: {x,y,z}
   end
 
-  defp candidates(state,regions) do
-    for {cell,owner}<-macro_owners_in_regions(state,regions),
-        instance=Map.fetch!(state.instances,owner),
-        bindings=Map.fetch!(state.prefabs,instance.definition_id).presentation_bindings,map_size(bindings)>0,
-        do: {cell,owner,bindings}
+  defp candidates(state, regions) do
+    region_owners = Map.get(state, :macro_region_owners)
+    owner_cells = Map.get(state, :macro_owner_cells)
+
+    if is_map(region_owners) and map_size(region_owners) > 0 and is_map(owner_cells) do
+      # 先按区域级唯一归属者索引 O(唯一实例数) 筛出确有非空 presentation_bindings 的实例（绝大多数城建建筑为空），
+      # 零绑定时彻底跳过数十万宏格扫描；有绑定时仅遍历绑定实例的 macro_owner_cells，结果与全量扫描严格等价。
+      region_set = MapSet.new(regions)
+
+      bound =
+        region_set
+        |> Enum.reduce(MapSet.new(), fn region, acc ->
+          case Map.get(region_owners, region) do
+            owners when is_map(owners) and map_size(owners) > 0 ->
+              Enum.into(Map.keys(owners), acc)
+
+            _ ->
+              acc
+          end
+        end)
+        |> Enum.reduce(%{}, fn owner, acc ->
+          instance = Map.fetch!(state.instances, owner)
+          bindings = Map.fetch!(state.prefabs, instance.definition_id).presentation_bindings
+          if map_size(bindings) > 0, do: Map.put(acc, owner, bindings), else: acc
+        end)
+
+      if map_size(bound) == 0 do
+        []
+      else
+        for {owner, bindings} <- bound,
+            cell <- Map.get(owner_cells, owner, []),
+            MapSet.member?(region_set, region_of(cell)),
+            do: {cell, owner, bindings}
+      end
+    else
+      for {cell, owner} <- macro_owners_in_regions(state, regions),
+          instance = Map.fetch!(state.instances, owner),
+          bindings = Map.fetch!(state.prefabs, instance.definition_id).presentation_bindings,
+          map_size(bindings) > 0,
+          do: {cell, owner, bindings}
+    end
   end
 
   @doc "L0 宏格在 level 级的祖格。"

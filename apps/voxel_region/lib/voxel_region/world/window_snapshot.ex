@@ -68,36 +68,107 @@ defmodule VoxelRegion.World.WindowSnapshot do
         end)
       end
 
-    macros = Map.new(Canonical.macro_owners_in_regions(state, coords))
+    macros =
+      Enum.reduce(coords, %{}, fn region, acc ->
+        case Map.get(state.macro_owner_regions, region) do
+          table when is_map(table) and map_size(table) > 0 ->
+            if map_size(acc) == 0, do: table, else: Map.merge(acc, table)
 
-    {cells, extra_owners} =
-      Enum.reduce(macros, {Enum.reduce(missing, MapSet.new(), &MapSet.union(&2, Map.fetch!(state.refined_owners, &1))), MapSet.new()}, fn {cell, _}, {cells, extra} ->
-        case Map.fetch(state.refined, cell) do
-          {:ok, slots} ->
-            case RefinedSlots.fetch(slots, 0) do
-              {:ok, {_, owner}} ->
-                {MapSet.union(MapSet.put(cells, cell), Map.fetch!(state.refined_owners, owner)),
-                 MapSet.put(extra, owner)}
-
-              :error ->
-                {MapSet.put(cells, cell), extra}
-            end
-
-          :error ->
-            {cells, extra}
+          _ ->
+            acc
         end
       end)
 
+    {cells, extra_owners} =
+      Enum.reduce(
+        coords,
+        {Enum.reduce(missing, MapSet.new(), &MapSet.union(&2, Map.fetch!(state.refined_owners, &1))), MapSet.new()},
+        fn region, acc ->
+          case Map.get(state.refined_regions, region) do
+            table when is_map(table) and map_size(table) > 0 ->
+              Enum.reduce(table, acc, fn {cell, slots}, {cells, extra} ->
+                if Map.has_key?(macros, cell) do
+                  case RefinedSlots.fetch(slots, 0) do
+                    {:ok, {_, owner}} ->
+                      {MapSet.union(MapSet.put(cells, cell), Map.fetch!(state.refined_owners, owner)),
+                       MapSet.put(extra, owner)}
+
+                    :error ->
+                      {MapSet.put(cells, cell), extra}
+                  end
+                else
+                  {cells, extra}
+                end
+              end)
+
+            _ ->
+              acc
+          end
+        end
+      )
+
     owners = MapSet.union(whole, extra_owners)
+
+    macro_owner_ids =
+      case Map.get(state, :macro_region_owners) do
+        region_owners when is_map(region_owners) and map_size(region_owners) > 0 ->
+          for region <- coords,
+              owner <- Map.keys(Map.get(region_owners, region, %{})),
+              do: owner
+
+        _ ->
+          Map.values(macros)
+      end
+
     ids =
       MmoContracts.Voxel.Refined.ancestors(
         state.instances,
-        Enum.uniq(VoxelRegion.World.Fine.ids(state, coords) ++ MapSet.to_list(owners) ++ Map.values(macros))
+        Enum.uniq(VoxelRegion.World.Fine.ids(state, coords) ++ MapSet.to_list(owners) ++ macro_owner_ids)
       )
 
     {attachments, aids} = collect_box_attachments(state, box, coords)
     {damage, epochs, anima, pending_casts} = collect_properties(state, box, coords, owners, aids)
-    overlay_keys = for key <- keys, cell <- Map.get(state.overlay_regions, key, MapSet.new()), do: {0, cell}
+
+    liquid_units =
+      if map_size(state.liquid_units) == 0 do
+        %{}
+      else
+        Enum.reduce(coords, %{}, fn region, acc ->
+          case Map.get(state.liquid_regions, region) do
+            table when is_map(table) and map_size(table) > 0 ->
+              Enum.reduce(table, acc, fn {cell, units}, a ->
+                if Map.has_key?(macros, cell) or Map.has_key?(anima, cell),
+                  do: Map.put(a, cell, units),
+                  else: a
+              end)
+
+            _ ->
+              acc
+          end
+        end)
+      end
+
+    overlay =
+      if map_size(state.overlay) == 0 do
+        %{}
+      else
+        acc =
+          Enum.reduce(macros, %{}, fn {cell, _}, a ->
+            key = {0, cell}
+            case Map.fetch(state.overlay, key) do
+              {:ok, val} -> Map.put(a, key, val)
+              :error -> a
+            end
+          end)
+
+        Enum.reduce(anima, acc, fn {cell, _}, a ->
+          key = {0, cell}
+          case Map.fetch(state.overlay, key) do
+            {:ok, val} -> Map.put(a, key, val)
+            :error -> a
+          end
+        end)
+      end
 
     view =
       state
@@ -111,9 +182,9 @@ defmodule VoxelRegion.World.WindowSnapshot do
         attachments: attachments,
         instances: Map.take(state.instances, ids),
         prefabs: take_prefabs(state, ids),
-        liquid_units: Map.take(state.liquid_units, Map.keys(macros) ++ Map.keys(anima)),
-        overlay: Map.take(state.overlay, overlay_keys),
-        overlay_regions: Map.take(state.overlay_regions, keys),
+        liquid_units: liquid_units,
+        overlay: overlay,
+        overlay_regions: %{},
         region_bases: Map.take(state.region_bases, keys),
         decoded: Map.take(state.decoded, keys),
         snapshots: MapSet.new(Enum.filter(keys, &MapSet.member?(state.snapshots, &1))),
@@ -572,11 +643,26 @@ defmodule VoxelRegion.World.WindowSnapshot do
 
   @doc "消费已冻结的属性输入；不重新物化区域或建立碰撞，保持窗口 N 不变，仅回传本次新算的整件几何。"
   def build_properties(view, box, opts) do
-    {view, _cached} = prepare_view(view)
+    view = prepare_properties_view(view)
     newly_built = Observation.snapshot_component_geometry(view, box, view.snapshot_owners)
     geometry = Map.merge(view.snapshot_geometry, newly_built)
     properties = Observation.capture_properties(view, box, geometry, opts)
     {Map.put(properties, :transaction_seq, view.seq), newly_built}
+  end
+
+  # 属性组装不物化区域载荷，无需重建 macro_owners / liquid / attachments 的区域派生索引；仅在存在细化格时建 refined 索引。
+  defp prepare_properties_view(view) do
+    view =
+      view
+      |> Map.drop([:payloads])
+      |> Map.put(:cache, VoxelRegion.World.Cache.new(view.cache_limit))
+
+    view =
+      if map_size(view.refined) > 0,
+        do: Canonical.index_refined(view),
+        else: Map.merge(view, %{refined_owners: %{}, refined_regions: %{}, refined_region_owners: %{}})
+
+    Map.put(view, :pages, %{fine: VoxelRegion.World.Fine.index(view)})
   end
 
   defp prepare_view(view) do

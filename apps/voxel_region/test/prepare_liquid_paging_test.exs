@@ -100,6 +100,47 @@ defmodule VoxelRegion.PrepareLiquidPagingTest do
     resident = :sys.get_state(w).resident
     coarse_loaded = Enum.filter(resident, fn {level, _} -> level > 0 end)
     assert coarse_loaded == [], "干区不应加载 L1-L5 粗层页，实际加载了 #{length(coarse_loaded)} 个粗层页"
+
+    # 干区开窗完成后回填的载荷缓存应携带 liquid_checked=true，避免相邻滑窗重算干地形指纹；编辑后缓存失效自动复位。
+    assert {:checked, _} = VoxelRegion.World.Payloads.checked_liquid(:sys.get_state(w), {0, 0, 0})
+    assert {:ok, _} = World.apply_edit(w, {1, 1, 1}, 19)
+    assert :unchecked = VoxelRegion.World.Payloads.checked_liquid(:sys.get_state(w), {0, 0, 0})
+  end
+
+  test "带持久化干区 overlay 编辑的 L0 区域开窗回填缓存后自动标记 liquid_checked=true" do
+    w = start_paged_world(Source, {{-64, -64, -64}, {128, 128, 128}})
+    # 在 {0,0,0} 写入一格非液体 overlay 编辑（使 terrain_input 走 {:terrain, cells, bases}，与奥图托尔城建区同路径）。
+    assert {:ok, _} = World.apply_edit(w, {2, 2, 2}, 19)
+    ref = make_ref()
+
+    assert :ok =
+             World.canonical_snapshot_and_subscribe(
+               w,
+               {{0, 0, 0}, {1, 1, 1}},
+               self(),
+               ref,
+               false,
+               include_properties: false
+             )
+
+    assert_receive {:canonical_snapshot, ^ref, _snap}, 10_000
+    assert {:checked, _} = VoxelRegion.World.Payloads.checked_liquid(:sys.get_state(w), {0, 0, 0})
+  end
+
+  test "prepare 后到 serve_result 期间区域发生编辑失效，不得将旧干区检查误标为 liquid_checked=true" do
+    w = start_paged_world(Source, {{-64, -64, -64}, {128, 128, 128}})
+    assert {:ok, _} = World.apply_edit(w, {2, 2, 2}, 19)
+
+    # 模拟 prepare 完成干区检查后、在 canonical_snapshot 消费 token 之前另一笔编辑改写该区（invalidate_payload）：
+    {token, _source, _view, _missing} = VoxelRegion.World.PageLoad.call(w, {:prepare, [{0, {0, 0, 0}}]}, 30_000)
+
+    try do
+      assert MapSet.member?(VoxelRegion.World.PageLoad.prepared_liquid_checked(:sys.get_state(w), token), {0, 0, 0})
+      assert {:ok, _} = World.apply_edit(w, {3, 3, 3}, 19)
+      refute MapSet.member?(VoxelRegion.World.PageLoad.prepared_liquid_checked(:sys.get_state(w), token), {0, 0, 0})
+    after
+      GenServer.cast(w, {:release_preparation, token, self()})
+    end
   end
 
   test "含未接纳地形水的 L0 区域动态补齐 L1–L5 粗层祖页并正确提交有限液体" do

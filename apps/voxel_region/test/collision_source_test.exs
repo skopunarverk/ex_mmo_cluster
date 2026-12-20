@@ -129,6 +129,102 @@ defmodule VoxelRegion.CollisionSourceTest do
   end
 
   @tag :window_assembly
+  test "属性延后构建阻塞时，新窗口快照立即抢占旧属性构建且保持增量严格先后序", %{world: world} do
+    subscriber = self()
+    box2 = {{0, 7, -1}, {2, 9, 1}}
+
+    # 只测试：暂停第一窗的属性拉取且不放行，验证第二窗快照到来时立刻抢占旧属性工作进程、
+    # 先按序补发两窗之间的增量，再交付第二窗快照与第二窗属性，且第一窗调用正常收口、无残留快照作业。
+    hold =
+      spawn_link(fn ->
+        receive do
+          {:hold, worker, world_pid} ->
+            :erlang.suspend_process(worker)
+            send(world_pid, :property_input_held)
+            send(subscriber, {:properties_held, worker})
+
+            receive do
+              :release ->
+                if Process.alive?(worker), do: :erlang.resume_process(worker)
+            end
+        end
+      end)
+
+    :ok =
+      :sys.install(
+        world,
+        {fn
+           :done, _, _ ->
+             :done
+
+           gate, {:in, {:"$gen_call", {worker, _}, {:window_input, _, :property_cursor}}}, _ ->
+             send(gate, {:hold, worker, self()})
+             receive do: (:property_input_held -> :ok)
+             :done
+
+           gate, _, _ ->
+             gate
+         end, hold}
+      )
+
+    join1 =
+      Task.async(fn ->
+        World.canonical_snapshot_and_subscribe(world, @box, subscriber, :window_1, true,
+          defer_properties: true,
+          compact_property_batch: true
+        )
+      end)
+
+    assert_receive {:properties_held, _worker}, 10_000
+
+    try do
+      assert_receive {:canonical_snapshot, :window_1, snap1}, 10_000
+      assert snap1.transaction_seq == 0
+      assert {:ok, 1} = World.apply_edits(world, [{{40, 558, 40}, 11}])
+
+      join2 =
+        Task.async(fn ->
+          World.canonical_snapshot_and_subscribe(world, box2, subscriber, :window_2, true,
+            defer_properties: true,
+            compact_property_batch: true
+          )
+        end)
+
+      # 不放行 hold：第二窗必须立即抢占旧属性构建，严禁死等旧窗口属性完成。
+      assert_receive event when elem(event, 0) in [:canonical_snapshot, :canonical_window_properties, :canonical_delta],
+                     3_000
+
+      assert {:canonical_delta, %CanonicalDelta{transaction_seq: 1}} = event
+
+      assert_receive event when elem(event, 0) in [:canonical_snapshot, :canonical_window_properties, :canonical_delta],
+                     3_000
+
+      assert {:canonical_snapshot, :window_2, snap2} = event
+      assert snap2.transaction_seq == 1
+
+      assert_receive event when elem(event, 0) in [:canonical_snapshot, :canonical_window_properties, :canonical_delta],
+                     5_000
+
+      assert {:canonical_window_properties, :window_2, props2, ^box2} = event
+      assert props2.transaction_seq == 1
+
+      assert :ok = Task.await(join1, 5_000)
+      assert :ok = Task.await(join2, 5_000)
+      assert :sys.get_state(world).canonical_snapshots == %{}
+
+      # 即使已抢占的旧属性工作进程在 kill 竞态后迟到发出 {:property_worker, stale_tag, ...}，
+      # CanonicalFeed 也必须立即丢弃，不得滞留在信箱里拖住大内存。
+      feed = Map.fetch!(:sys.get_state(world).canonical_feeds, subscriber)
+      send(feed, {:property_worker, make_ref(), {:ok, %{stale: true}, %{}}})
+      assert {:ok, 2} = World.apply_edits(world, [{{40, 558, 41}, 11}])
+      assert_receive {:canonical_delta, %CanonicalDelta{transaction_seq: 2}}, 5_000
+      assert {:message_queue_len, 0} = Process.info(feed, :message_queue_len)
+    after
+      send(hold, :release)
+    end
+  end
+
+  @tag :window_assembly
   test "窗口编码期间的无关远处提交不废弃本窗口载荷缓存", %{world: world} do
     subscriber = self()
     Application.put_env(:voxel_region, :w1_prepare_observer, self())

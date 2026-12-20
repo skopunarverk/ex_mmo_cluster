@@ -9,8 +9,10 @@ defmodule VoxelRegion.World.Canonical do
   alias VoxelRegion.{Attachments, CollisionSource, Damage, EpochChunk, Phase, Prefab}
   alias VoxelRegion.World.Pages
   alias MmoContracts.Voxel.Payload
+  import Bitwise
 
   @micro VoxelRegion.Spatial.micro_resolution()
+  true = VoxelRegion.Spatial.region_size() == 64 and VoxelRegion.Spatial.chunk_size() == 16
 
   @doc "持有给定部件身份微格的 refined 宏格，按格坐标的确定序（`in_refined_order/2`）。"
   def micro_owner_cells(state,ids), do: for({cell, _} <- owner_refined(state, ids), do: cell)
@@ -23,7 +25,7 @@ defmodule VoxelRegion.World.Canonical do
   # ---- refined 的派生索引（可由 refined 重建，不持久化、不是第二真值）
   #
   # refined_owners：部件身份 => 含其微格的宏格集合；refined_regions：L0 区域 => 区域内的 refined 子表（宏格 => 槽，
-  # 与 refined 共享同一槽值）。两者只由 put_refined/3 与 index_refined/1 写，随 refined 的每次写入同步更新，让按部件或
+  # 与 refined 共享同一槽值）。两者只由 put_refined/3、put_refined_loaded/2 与 index_refined/1 写，随 refined 的每次写入同步更新，让按部件或
   # 按区域的读取只碰相关的格，不再随世界的细化格总数线性扫描；区域子表随写入换新，提交前后按区域比较即得改动格。
   # refined_region_owners：区域 => %{部件 => 占用宏格数}，由同一写入口维护；开窗只定位整件，不再展开微格槽。
 
@@ -65,6 +67,50 @@ defmodule VoxelRegion.World.Canonical do
       refined_regions: put_region_cell(state.refined_regions, region_of(cell), cell, slots)}
   end
 
+  @doc "装页批量写入 refined 宏格与派生索引：不判脏、不写 `written`/`owners_touched`，语义与逐格 `put_refined/3` 严格等价。"
+  def put_refined_loaded(state, cells) when map_size(cells) == 0, do: state
+
+  def put_refined_loaded(state, cells) do
+    {refined, refined_regions, region_owners, owners, dead_candidates} =
+      Enum.reduce(
+        cells,
+        {state.refined, state.refined_regions, Map.get(state, :refined_region_owners, %{}),
+         state.refined_owners, MapSet.new()},
+        fn {cell, raw_slots}, {ref_map, reg_map, ro_map, own_map, dead_acc} ->
+          slots = RefinedSlots.new(raw_slots)
+          old = slot_owners(Map.get(ref_map, cell, RefinedSlots.empty()))
+          new = slot_owners(slots)
+          added = MapSet.difference(new, old)
+          removed = MapSet.difference(old, new)
+          region = region_of(cell)
+
+          ref_map =
+            if RefinedSlots.size(slots) == 0,
+              do: Map.delete(ref_map, cell),
+              else: Map.put(ref_map, cell, slots)
+
+          ro_map = index_region_owners(ro_map, region, added, removed)
+          own_map = own_map |> index_owners(cell, added, MapSet.new()) |> index_owners(cell, MapSet.new(), removed)
+          reg_map = put_region_cell(reg_map, region, cell, slots)
+          dead_acc = if MapSet.size(removed) == 0, do: dead_acc, else: MapSet.union(dead_acc, removed)
+          {ref_map, reg_map, ro_map, own_map, dead_acc}
+        end
+      )
+
+    dead = Enum.reject(dead_candidates, &Map.has_key?(owners, &1))
+
+    state =
+      if dead == [],
+        do: state,
+        else: Map.update(state, :component_cache, %{}, &Map.drop(&1, dead))
+
+    Map.put(
+      %{state | refined: refined, refined_owners: owners, refined_regions: refined_regions},
+      :refined_region_owners,
+      region_owners
+    )
+  end
+
   @doc "这些 L0 区域内的细化部件身份；读取随写入维护的宏格计数，不展开微格槽。"
   def refined_owners_in_regions(state, regions) do
     for region <- regions, owner <- Map.keys(Map.get(state.refined_region_owners, region, %{})),
@@ -78,7 +124,7 @@ defmodule VoxelRegion.World.Canonical do
 
   # ---- liquid_units 的派生索引（可由 liquid_units 重建，不持久化、不是第二真值）
   #
-  # liquid_regions：L0 区域 => 该区「宏格 => 数量」子表。只由 put_liquid/2 与 index_liquid/1 写；
+  # liquid_regions：L0 区域 => 该区「宏格 => 数量」子表。只由 put_liquid/2、put_liquid_loaded/2 与 index_liquid/1 写；
   # 区域载荷与区域换基底只碰相关区域的数量记录，不随世界的有限数量格总数线性扫描。
 
   @doc "按 liquid_units 整表重建派生索引：单测核对增量结果。"
@@ -114,6 +160,23 @@ defmodule VoxelRegion.World.Canonical do
     end)
   end
 
+  @doc "装页批量写入有限液体数量与区域索引：不判脏、不写 `written`，语义与逐格 `put_liquid/2` 严格等价。"
+  def put_liquid_loaded(state, changes) when map_size(changes) == 0, do: state
+
+  def put_liquid_loaded(state, changes) do
+    {units, regions} =
+      Enum.reduce(changes, {state.liquid_units, state.liquid_regions}, fn
+        {cell, 0}, {u, r} ->
+          {Map.delete(u, cell), put_region_cell(r, region_of(cell), cell, %{})}
+
+        {cell, quantity}, {u, r} ->
+          region = region_of(cell)
+          {Map.put(u, cell, quantity), Map.update(r, region, %{cell => quantity}, &Map.put(&1, cell, quantity))}
+      end)
+
+    %{state | liquid_units: units, liquid_regions: regions}
+  end
+
   @doc "这些 L0 区域内的 `{宏格, 数量}`。"
   def liquid_in_regions(state, regions),
     do: regions |> Enum.uniq() |> Enum.flat_map(&Map.to_list(Map.get(state.liquid_regions, &1, %{})))
@@ -121,7 +184,7 @@ defmodule VoxelRegion.World.Canonical do
   # ---- macro_owners 的派生索引（可由 macro_owners 重建，不持久化、不是第二真值）
   #
   # macro_owner_regions：L0 区域 => 该区「宏格 => 归属」子表；macro_region_owners：L0 区域 => %{归属 => 宏格数}；
-  # macro_owner_cells：归属 => 宏格集合。只由 put_macro_owner/3 与 index_macro_owners/1 写；树冠投影、区域载荷、
+  # macro_owner_cells：归属 => 宏格集合。只由 put_macro_owner/3、put_macro_owners_loaded/3 与 index_macro_owners/1 写；树冠投影、区域载荷、
   # 驻留闭包与存活实例只碰相关区域或归属者，不随世界的归属宏格总数或单页十万级宏格线性扫描。
 
   @doc "按 macro_owners 整表重建派生索引：纯单遍重建，不触发页脏标记，载入后与单测核对增量结果。"
@@ -184,6 +247,143 @@ defmodule VoxelRegion.World.Canonical do
     end
   end
 
+  @doc "装页批量写入单个 16³ 子块的归属宏格与派生索引：不判脏、不写 `written`/`owners_touched`，按唯一归属者批量汇总计数，语义与逐格 `put_macro_owner/3` 严格等价。"
+  def put_macro_owners_loaded(state, _chunk, cells) when map_size(cells) == 0, do: state
+
+  def put_macro_owners_loaded(state, {cx, cy, cz}, cells) do
+    region = {bsr(cx, 2), bsr(cy, 2), bsr(cz, 2)}
+    reg_existing = Map.get(state.macro_owner_regions, region, %{})
+
+    if map_size(reg_existing) == 0 do
+      put_macro_owners_fresh(state, region, cells)
+    else
+      put_macro_owners_merge(state, region, reg_existing, cells)
+    end
+  end
+
+  # 冷区首块：区表为空且不含 nil 时直接复用传入的 cells map 做 C 级 Map.merge，免去逐格重建中间 map。
+  defp put_macro_owners_fresh(state, region, cells) do
+    {has_nil?, adds} =
+      Enum.reduce(cells, {false, %{}}, fn
+        {_cell, nil}, {_nil?, adds} -> {true, adds}
+        {cell, owner}, {nil?, adds} -> {nil?, Map.update(adds, owner, [cell], &[cell | &1])}
+      end)
+
+    if map_size(adds) == 0 do
+      state
+    else
+      clean = if has_nil?, do: Map.reject(cells, fn {_, o} -> o == nil end), else: cells
+      macro_owners = if map_size(state.macro_owners) == 0, do: clean, else: Map.merge(state.macro_owners, clean)
+      macro_owner_regions = Map.put(state.macro_owner_regions, region, clean)
+
+      region_owners =
+        Enum.reduce(adds, Map.get(state, :macro_region_owners, %{}), fn {o, list}, acc ->
+          count_member(acc, region, o, length(list))
+        end)
+
+      owner_cells =
+        Enum.reduce(adds, state.macro_owner_cells, fn {o, list}, acc ->
+          set = MapSet.new(list)
+          Map.update(acc, o, set, &MapSet.union(&1, set))
+        end)
+
+      Map.put(
+        %{
+          state
+          | macro_owners: macro_owners,
+            macro_owner_regions: macro_owner_regions,
+            macro_owner_cells: owner_cells
+        },
+        :macro_region_owners,
+        region_owners
+      )
+    end
+  end
+
+  defp put_macro_owners_merge(state, region, reg_existing, cells) do
+    {all_fresh?, changed?, deletes, adds, removes} =
+      Enum.reduce(cells, {true, false, [], %{}, %{}}, fn {cell, owner}, {fresh?, chg?, dels, adds, rems} ->
+        case Map.fetch(reg_existing, cell) do
+          {:ok, ^owner} ->
+            {false, chg?, dels, adds, rems}
+
+          {:ok, old} ->
+            rems = Map.update(rems, old, [cell], &[cell | &1])
+
+            if owner == nil,
+              do: {false, true, [cell | dels], adds, rems},
+              else: {false, true, dels, Map.update(adds, owner, [cell], &[cell | &1]), rems}
+
+          :error ->
+            if owner == nil,
+              do: {false, chg?, dels, adds, rems},
+              else: {fresh?, true, dels, Map.update(adds, owner, [cell], &[cell | &1]), rems}
+        end
+      end)
+
+    if not changed? do
+      state
+    else
+      puts = if all_fresh?, do: cells, else: Map.reject(cells, fn {_, o} -> o == nil end)
+
+      macro_owners =
+        state.macro_owners
+        |> then(&if(map_size(puts) == 0, do: &1, else: Map.merge(&1, puts)))
+        |> then(&if(deletes == [], do: &1, else: Map.drop(&1, deletes)))
+
+      reg_table =
+        reg_existing
+        |> then(&if(map_size(puts) == 0, do: &1, else: Map.merge(&1, puts)))
+        |> then(&if(deletes == [], do: &1, else: Map.drop(&1, deletes)))
+
+      macro_owner_regions =
+        if map_size(reg_table) == 0,
+          do: Map.delete(state.macro_owner_regions, region),
+          else: Map.put(state.macro_owner_regions, region, reg_table)
+
+      region_owners =
+        Map.get(state, :macro_region_owners, %{})
+        |> then(fn ro ->
+          Enum.reduce(removes, ro, fn {o, list}, acc -> count_member(acc, region, o, -length(list)) end)
+        end)
+        |> then(fn ro ->
+          Enum.reduce(adds, ro, fn {o, list}, acc -> count_member(acc, region, o, length(list)) end)
+        end)
+
+      owner_cells =
+        state.macro_owner_cells
+        |> then(fn oc ->
+          Enum.reduce(removes, oc, fn {o, list}, acc ->
+            case Map.fetch(acc, o) do
+              {:ok, set} ->
+                rest = MapSet.difference(set, MapSet.new(list))
+                if MapSet.size(rest) == 0, do: Map.delete(acc, o), else: Map.put(acc, o, rest)
+
+              :error ->
+                acc
+            end
+          end)
+        end)
+        |> then(fn oc ->
+          Enum.reduce(adds, oc, fn {o, list}, acc ->
+            set = MapSet.new(list)
+            Map.update(acc, o, set, &MapSet.union(&1, set))
+          end)
+        end)
+
+      Map.put(
+        %{
+          state
+          | macro_owners: macro_owners,
+            macro_owner_regions: macro_owner_regions,
+            macro_owner_cells: owner_cells
+        },
+        :macro_region_owners,
+        region_owners
+      )
+    end
+  end
+
   @doc "这些 L0 区域内的 `{宏格, 归属}`。"
   def macro_owners_in_regions(state, regions),
     do: regions |> Enum.uniq() |> Enum.flat_map(&Map.to_list(Map.get(state.macro_owner_regions, &1, %{})))
@@ -195,7 +395,7 @@ defmodule VoxelRegion.World.Canonical do
   #
   # attachment_regions：L0 区域 => 锚点在该区的 %{附件槽 => 值}（`Attachments.region/1`，与区域换基底同一归属）。
   # 子表随值一起存：未写的区域子表与提交前是同一个值，比较提交前后只碰写过的区域，改值也看得见。
-  # 只由 put_attachments/2、drop_attachments/2 与 index_attachments/1 写，随 attachments 的每次写入同步更新，
+  # 只由 put_attachments/2、put_attachments_loaded/2、drop_attachments/2 与 index_attachments/1 写，随 attachments 的每次写入同步更新，
   # 让按格／按区域找附件只碰相关区域，不随世界附件总数线性扫描（M1：单格编辑每笔曾多次整表展开全部附件）。
 
   @doc "按 attachments 整表重建派生索引：载入、整体替换附件表（目录迁移、GM、维护入口）后调用，单测核对增量结果。"
@@ -234,6 +434,26 @@ defmodule VoxelRegion.World.Canonical do
     %{state | attachments: Map.merge(state.attachments, entries),
       attachment_regions: Enum.reduce(entries, state.attachment_regions,
         fn {slot, value}, index -> put_region_cell(index, Attachments.region(slot), slot, value) end)}
+    |> Map.put(:aid_regions, regions)
+    |> Map.put(:attachment_region_aids, region_aids)
+  end
+
+  @doc "装页批量写入附件槽与派生索引：不判脏、不写 `written`/`owners_touched`，语义与 `put_attachments/2` 严格等价。"
+  def put_attachments_loaded(state, entries) when map_size(entries) == 0, do: state
+
+  def put_attachments_loaded(state, entries) do
+    replaced = for {slot, _} <- entries, {:ok, old} <- [Map.fetch(state.attachments, slot)], do: {slot, old}
+    regions = aid_slots(%{aid_regions: aid_slots(state, replaced, -1)}, entries, 1)
+    region_aids = region_aid_slots(%{attachment_region_aids: region_aid_slots(state, replaced, -1)}, entries, 1)
+
+    %{
+      state
+      | attachments: Map.merge(state.attachments, entries),
+        attachment_regions:
+          Enum.reduce(entries, state.attachment_regions, fn {slot, value}, index ->
+            put_region_cell(index, Attachments.region(slot), slot, value)
+          end)
+    }
     |> Map.put(:aid_regions, regions)
     |> Map.put(:attachment_region_aids, region_aids)
   end
@@ -518,13 +738,15 @@ defmodule VoxelRegion.World.Canonical do
               {:ok, nil, state}
             else
               with {:ok, {material, _}, state} <- cell_value(state, 0, cell) do
+                {cx, cy, cz} = cell
+
                 target =
                   if material != 0 and
                        not (finite_material?(state, material) and Map.has_key?(state.liquid_units, cell) and
                               rem(div(slot, @micro), @micro) >=
                                 div(state.liquid_units[cell] * @micro + liquid_capacity(state) - 1, liquid_capacity(state))),
                     do: %{
-                      micro: cell |> Tuple.to_list() |> Enum.map(&(&1 * @micro)) |> List.to_tuple(),
+                      micro: {cx * @micro, cy * @micro, cz * @micro},
                       granularity: 0,
                       incarnation: EpochChunk.get(state.epochs, cell, 0),
                       owner: Map.get(state.macro_owners, cell, {0, 0}),

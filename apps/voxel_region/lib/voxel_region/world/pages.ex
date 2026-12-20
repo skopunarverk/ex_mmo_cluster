@@ -36,6 +36,7 @@ defmodule VoxelRegion.World.Pages do
 
   @remembered [:instances, :attachment_owners, :liquid_active, :sources]
   @max_level VoxelRegion.Spatial.max_level()
+  true = VoxelRegion.Spatial.region_size() == 64 and VoxelRegion.Spatial.chunk_size() == 16
 
   @doc "空索引：World 构造时放入；回放经 `remember/2` 增量建满。"
   def new, do: %{damage_home: %{}, unit_damage: %{}, instance_home: %{}, home_instances: %{}, aid_home: %{}, home_aids: %{},
@@ -1198,7 +1199,10 @@ defmodule VoxelRegion.World.Pages do
           coarse = for level <- 1..@max_level, do: {level, coarse_region(level, page)}
           expanded = expand([key | coarse])
           ck = Enum.into(expanded, ck)
-          lr = Enum.reduce(expanded, lr, fn {_, coord}, acc -> MapSet.put(acc, coord) end)
+          lr = Enum.reduce(expanded, lr, fn
+            {0, coord}, acc -> MapSet.put(acc, coord)
+            _, acc -> acc
+          end)
           {ck, lr}
 
         key, {ck, lr} ->
@@ -1259,10 +1263,10 @@ defmodule VoxelRegion.World.Pages do
   defp put_unit(s, _unit, nil), do: s
   defp put_unit(s, {:chunk, :overlay, _}, cells), do: Edits.put_overlay_loaded(s, 0, cells)
   defp put_unit(s, {:page, :coarse_overlay, {level, _}}, cells), do: Edits.put_overlay_loaded(s, level, cells)
-  defp put_unit(s, {:chunk, :refined, _}, cells), do: cells |> Enum.reduce(s, fn {cell, slots}, s -> Canonical.put_refined(s, cell, slots) end) |> snapshot(Map.keys(cells))
-  defp put_unit(s, {:chunk, :attachments, _}, slots), do: s |> Canonical.put_attachments(slots) |> snapshot(Attachments.macros(Map.keys(slots)))
-  defp put_unit(s, {:chunk, :liquid_units, _}, cells), do: s |> Canonical.put_liquid(cells) |> snapshot(Map.keys(cells))
-  defp put_unit(s, {:chunk, :macro_owners, _}, cells), do: cells |> Enum.reduce(s, fn {cell, o}, s -> Canonical.put_macro_owner(s, cell, o) end) |> snapshot(Map.keys(cells))
+  defp put_unit(s, {:chunk, :refined, chunk}, cells), do: s |> Canonical.put_refined_loaded(cells) |> snapshot_chunk(chunk, cells)
+  defp put_unit(s, {:chunk, :attachments, _}, slots), do: s |> Canonical.put_attachments_loaded(slots) |> snapshot(Attachments.macros(Map.keys(slots)))
+  defp put_unit(s, {:chunk, :liquid_units, chunk}, cells), do: s |> Canonical.put_liquid_loaded(cells) |> snapshot_chunk(chunk, cells)
+  defp put_unit(s, {:chunk, :macro_owners, chunk}, cells), do: s |> Canonical.put_macro_owners_loaded(chunk, cells) |> snapshot_chunk(chunk, cells)
   defp put_unit(s, {:chunk, :liquid_active, _}, cells), do: %{s | liquid_active: MapSet.union(s.liquid_active, cells)}
   defp put_unit(s, {:chunk, :sources, _}, cells), do: %{s | thermal: %{s.thermal | sources: Map.merge(s.thermal.sources, cells)}}
   defp put_unit(s, {:chunk, :anima, _}, cells), do: %{s | anima: Map.merge(s.anima, cells)}
@@ -1314,6 +1318,38 @@ defmodule VoxelRegion.World.Pages do
   # 有细节的格所在及以其为 ring 的 L0 区域都按完整快照物化（与回放区域后像、液体数量增量同一规则）。
   defp snapshot(s, cells),
     do: %{s | snapshots: Enum.into(LogProjection.region_keys(Enum.map(cells, &{0, &1})), s.snapshots)}
+
+  # 16³ 子块装页专用快照范围：不贴近 64³ 区域 1 格边界的内部子块只影响自身所在区域 O(1)；边界子块直接按位算邻区，免去中间列表分配。
+  defp snapshot_chunk(s, _chunk, cells) when map_size(cells) == 0, do: s
+
+  defp snapshot_chunk(s, {cx, cy, cz}, cells) do
+    region_key = {0, {bsr(cx, 2), bsr(cy, 2), bsr(cz, 2)}}
+
+    if band(cx, 3) in [1, 2] and band(cy, 3) in [1, 2] and band(cz, 3) in [1, 2] do
+      %{s | snapshots: MapSet.put(s.snapshots, region_key)}
+    else
+      snapshots =
+        Enum.reduce(cells, MapSet.put(s.snapshots, region_key), fn {{x, y, z}, _}, acc ->
+          lx = band(x, 63)
+          ly = band(y, 63)
+          lz = band(z, 63)
+
+          if lx > 0 and lx < 63 and ly > 0 and ly < 63 and lz > 0 and lz < 63 do
+            acc
+          else
+            Enum.reduce(bsr(x - 1, 6)..bsr(x + 1, 6), acc, fn rxi, a1 ->
+              Enum.reduce(bsr(y - 1, 6)..bsr(y + 1, 6), a1, fn ryi, a2 ->
+                Enum.reduce(bsr(z - 1, 6)..bsr(z + 1, 6), a2, fn rzi, a3 ->
+                  MapSet.put(a3, {0, {rxi, ryi, rzi}})
+                end)
+              end)
+            end)
+          end
+        end)
+
+      %{s | snapshots: snapshots}
+    end
+  end
 
   @doc "从全量状态重建页索引与覆盖页集合并清空脏集（迁移与全新世界启动；O(世界)，只在启动）。"
   def rebuild(state) do

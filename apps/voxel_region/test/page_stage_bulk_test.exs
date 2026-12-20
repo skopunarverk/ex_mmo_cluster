@@ -1,0 +1,225 @@
+defmodule VoxelRegion.PageStageBulkTest do
+  @moduledoc """
+  只测试（Test-only）：验证按需装页批量写入口与逐格写入口的严格语义等价、幂等重装、跨区边界与零无效判脏开销。
+  """
+  use ExUnit.Case, async: true
+  @moduletag :t0
+
+  alias MmoContracts.Voxel.Skins
+  alias VoxelRegion.RefinedSlots
+  alias VoxelRegion.World.{Cache, Canonical, Edits, Pages}
+
+  defp base_state do
+    %{
+      cv: 1,
+      seq: 10,
+      source: nil,
+      source_state: %{},
+      cache: Cache.new(1_048_576),
+      material_units_per_micro: 1,
+      properties: nil,
+      food_receipts: %{},
+      protection: %{regions: %{}},
+      refined: %{},
+      refined_regions: %{},
+      refined_region_owners: %{},
+      refined_owners: %{},
+      component_cache: %{},
+      macro_owners: %{},
+      macro_owner_regions: %{},
+      macro_region_owners: %{},
+      macro_owner_cells: %{},
+      instances: %{},
+      prefabs: %{},
+      attachment_owners: %{},
+      attachment_regions: %{},
+      attachments: %{},
+      aid_regions: %{},
+      attachment_region_aids: %{},
+      liquid_units: %{},
+      liquid_regions: %{},
+      liquid_active: MapSet.new(),
+      liquid_adopted: %{},
+      overlay: %{},
+      overlay_regions: %{},
+      region_bases: %{},
+      decoded: %{},
+      decoded_lru: %{},
+      snapshots: MapSet.new(),
+      damage: %{},
+      epochs: %{},
+      placed_by: %{},
+      structure: %{},
+      structure_pages: %{},
+      canopy: %{},
+      thermal: nil,
+      magic: nil,
+      anima: %{},
+      pending_casts: %{},
+      pages: Pages.new(),
+      resident: MapSet.new(),
+      page_dirty: MapSet.new(),
+      owners_touched: MapSet.new(),
+      written: MapSet.new()
+    }
+  end
+
+  defp canonical_fields(s) do
+    Map.take(s, [
+      :macro_owners,
+      :macro_owner_regions,
+      :macro_region_owners,
+      :macro_owner_cells,
+      :refined,
+      :refined_owners,
+      :refined_regions,
+      :refined_region_owners,
+      :component_cache,
+      :liquid_units,
+      :liquid_regions,
+      :attachments,
+      :attachment_regions,
+      :aid_regions,
+      :attachment_region_aids,
+      :overlay,
+      :overlay_regions,
+      :snapshots,
+      :page_dirty,
+      :owners_touched,
+      :written
+    ])
+  end
+
+  test "批量装页写入口与逐格写入口在正负坐标、边界格、覆盖与幂等重装上状态严格一致且零判脏" do
+    o1 = {1, 1}
+    o2 = {2, 1}
+    skin = Skins.uniform(11)
+
+    # 覆盖正负坐标、区间边界（-1/0/63/64）与同 chunk 内多归属者
+    macro_chunk0 = %{{-1, 0, -64} => o1, {-16, 15, -49} => o2, {-2, 1, -63} => o1}
+    macro_chunk1 = %{{0, 0, 0} => o1, {15, 15, 15} => o2}
+    macro_overwrite = %{{0, 0, 0} => o2, {15, 15, 15} => nil}
+
+    s_inc =
+      base_state()
+      |> then(fn s -> Enum.reduce(macro_chunk0, s, fn {c, o}, acc -> Canonical.put_macro_owner(acc, c, o) end) end)
+      |> then(fn s -> Enum.reduce(macro_chunk1, s, fn {c, o}, acc -> Canonical.put_macro_owner(acc, c, o) end) end)
+      |> then(fn s -> Enum.reduce(macro_chunk1, s, fn {c, o}, acc -> Canonical.put_macro_owner(acc, c, o) end) end)
+      |> then(fn s -> Enum.reduce(macro_overwrite, s, fn {c, o}, acc -> Canonical.put_macro_owner(acc, c, o) end) end)
+      |> Map.merge(%{page_dirty: MapSet.new(), owners_touched: MapSet.new(), written: MapSet.new()})
+
+    s_bulk =
+      base_state()
+      |> Canonical.put_macro_owners_loaded({-1, 0, -4}, macro_chunk0)
+      |> Canonical.put_macro_owners_loaded({0, 0, 0}, macro_chunk1)
+      |> Canonical.put_macro_owners_loaded({0, 0, 0}, macro_chunk1)
+      |> Canonical.put_macro_owners_loaded({0, 0, 0}, macro_overwrite)
+
+    assert canonical_fields(s_bulk) == canonical_fields(s_inc)
+
+    # refined 批量装页（含 component_cache 失效与槽清空删除）
+    slots1 = RefinedSlots.new(%{0 => {11, o1}, 1 => {12, o2}})
+    slots2 = RefinedSlots.new(%{0 => {11, o1}})
+    ref_chunk = %{{0, 0, 0} => slots1, {63, 63, 63} => slots2}
+    ref_update = %{{0, 0, 0} => RefinedSlots.empty()}
+
+    r_base = %{base_state() | component_cache: %{o1 => :cached1, o2 => :cached2}}
+
+    r_inc =
+      r_base
+      |> then(fn s -> Enum.reduce(ref_chunk, s, fn {c, sl}, acc -> Canonical.put_refined(acc, c, sl) end) end)
+      |> then(fn s -> Enum.reduce(ref_update, s, fn {c, sl}, acc -> Canonical.put_refined(acc, c, sl) end) end)
+      |> Map.merge(%{page_dirty: MapSet.new(), owners_touched: MapSet.new(), written: MapSet.new()})
+
+    r_bulk =
+      r_base
+      |> Canonical.put_refined_loaded(ref_chunk)
+      |> Canonical.put_refined_loaded(ref_update)
+
+    assert canonical_fields(r_bulk) == canonical_fields(r_inc)
+    refute Map.has_key?(r_bulk.component_cache, o2)
+    assert Map.has_key?(r_bulk.component_cache, o1)
+
+    # liquid_units & attachments 批量装页
+    liq_chunk = %{{0, 0, 0} => 500, {63, 1, 2} => 1000}
+    liq_update = %{{0, 0, 0} => 0, {63, 1, 2} => 800}
+
+    l_inc =
+      base_state()
+      |> Canonical.put_liquid(liq_chunk)
+      |> Canonical.put_liquid(liq_update)
+      |> Map.merge(%{page_dirty: MapSet.new(), owners_touched: MapSet.new(), written: MapSet.new()})
+
+    l_bulk =
+      base_state()
+      |> Canonical.put_liquid_loaded(liq_chunk)
+      |> Canonical.put_liquid_loaded(liq_update)
+
+    assert canonical_fields(l_bulk) == canonical_fields(l_inc)
+
+    att1 = %{{0, 0, {0, 0, 0}} => {10, 11}, {0, 0, {512, 8, 8}} => {11, 12}}
+    att2 = %{{0, 0, {0, 0, 0}} => {12, 11}}
+
+    a_inc =
+      base_state()
+      |> Canonical.put_attachments(att1)
+      |> Canonical.put_attachments(att2)
+      |> Map.merge(%{page_dirty: MapSet.new(), owners_touched: MapSet.new(), written: MapSet.new()})
+
+    a_bulk =
+      base_state()
+      |> Canonical.put_attachments_loaded(att1)
+      |> Canonical.put_attachments_loaded(att2)
+
+    assert canonical_fields(a_bulk) == canonical_fields(a_inc)
+
+    # overlay 批量装页（含 L0 区间边界与内部格、负坐标与 L1 粗层）
+    ov_cells = %{
+      {-1, -1, -1} => {11, skin},
+      {0, 0, 0} => {11, skin},
+      {10, 20, 30} => {12, skin},
+      {63, 63, 63} => {11, skin},
+      {64, 0, 0} => {13, skin}
+    }
+
+    o_inc =
+      Enum.reduce(ov_cells, base_state(), fn {cell, val}, acc -> Edits.put_overlay(acc, 0, cell, val) end)
+      |> then(fn s -> Edits.put_overlay(s, 1, {-1, 0, 63}, {11, skin}) end)
+      |> Map.merge(%{page_dirty: MapSet.new(), owners_touched: MapSet.new(), written: MapSet.new()})
+
+    o_bulk =
+      base_state()
+      |> Edits.put_overlay_loaded(0, ov_cells)
+      |> Edits.put_overlay_loaded(1, %{{-1, 0, 63} => {11, skin}})
+
+    assert canonical_fields(o_bulk) == canonical_fields(o_inc)
+
+    # 新区首块含 nil 与清空整区归属宏格时，macro_owner_regions / macro_region_owners / macro_owner_cells 保持零残留键。
+    fresh_nil = Canonical.put_macro_owners_loaded(base_state(), {0, 0, 0}, %{{1, 1, 1} => nil, {2, 2, 2} => o1})
+    cleared = Canonical.put_macro_owners_loaded(fresh_nil, {0, 0, 0}, %{{2, 2, 2} => nil})
+    assert cleared.macro_owners == %{}
+    assert cleared.macro_owner_regions == %{}
+    assert cleared.macro_region_owners == %{}
+    assert cleared.macro_owner_cells == %{}
+  end
+
+  test "Pages.stage 对内部块与边界块（含负坐标）生成完全等价的 snapshots 集合且无逐格判脏拷贝开销" do
+    owner = {1, 1}
+    # 内部子块 {1,1,1}（16..31）只触及 {0,{0,0,0}}；边界子块 {0,0,0} 与负坐标边界子块 {-1,-1,-1} 触及精确邻区
+    interior = for x <- 16..31, y <- 16..31, z <- 16..31, into: %{}, do: {{x, y, z}, owner}
+    border = %{{0, 0, 0} => owner, {15, 15, 15} => owner}
+    neg_border = %{{-1, -1, -1} => owner, {-16, -16, -16} => owner}
+    wanted = MapSet.new([{0, {0, 0, 0}}, {0, {-1, -1, -1}}])
+
+    {st_int, _} = Pages.stage(base_state(), wanted, [{{:chunk, :macro_owners, {1, 1, 1}}, interior}])
+    assert st_int.snapshots == MapSet.new([{0, {0, 0, 0}}])
+
+    {st_bor, _} = Pages.stage(base_state(), wanted, [{{:chunk, :macro_owners, {0, 0, 0}}, border}])
+    expected_bor = MapSet.new(VoxelRegion.LogProjection.region_keys(Enum.map(Map.keys(border), &{0, &1})))
+    assert st_bor.snapshots == expected_bor
+
+    {st_neg, _} = Pages.stage(base_state(), wanted, [{{:chunk, :macro_owners, {-1, -1, -1}}, neg_border}])
+    expected_neg = MapSet.new(VoxelRegion.LogProjection.region_keys(Enum.map(Map.keys(neg_border), &{0, &1})))
+    assert st_neg.snapshots == expected_neg
+  end
+end

@@ -216,22 +216,40 @@ defmodule VoxelRegion.World.Liquids do
   end
 
   def adopt_liquid_regions(state, regions) do
+    case adopt_liquid_regions_with_checked(state, regions) do
+      {:pages_missing, _, _} = missing -> missing
+      {:error, _, _} = error -> error
+      {next, _checked} -> next
+    end
+  end
+
+  @doc "逐区核查有限液体接纳并返回 `{state, 本次确认为干区的 L0 区域集合}`；发生真实提交、读源失败或界外区域均不记入干区集合。"
+  def adopt_liquid_regions_with_checked(state, regions) do
     if liquid_enabled?(state) do
-      Enum.reduce_while(regions, state, fn region, acc ->
-        case adopt_liquid_sources(acc, region) do
+      Enum.reduce_while(regions, {state, MapSet.new()}, fn region, {acc, checked} ->
+        case adopt_liquid_sources_status(acc, region) do
           {:pages_missing, _, _} = missing -> {:halt, missing}
           {:error, _, _} = error -> {:halt, error}
-          next -> {:cont, next}
+          {:dry, next} -> {:cont, {next, MapSet.put(checked, region)}}
+          {:other, next} -> {:cont, {next, checked}}
         end
       end)
     else
-      state
+      {state, MapSet.new()}
     end
   end
 
   def adopt_liquid_sources(state, region) do
+    case adopt_liquid_sources_status(state, region) do
+      {:pages_missing, _, _} = missing -> missing
+      {:error, _, _} = error -> error
+      {_status, next} -> next
+    end
+  end
+
+  defp adopt_liquid_sources_status(state, region) do
     case Payloads.checked_liquid(state, region) do
-      {:checked, state} -> state
+      {:checked, state} -> {:dry, state}
       :unchecked -> check_liquid_sources(state, region)
     end
   end
@@ -262,7 +280,7 @@ defmodule VoxelRegion.World.Liquids do
 
   defp check_liquid_sources(state, region) do
     # 全局系统：只接纳本次加载区域（含 ring）的有限液体；地图边界不是启动扫描任务。
-    # 地形只给保守候选，最终仍按 canonical owner core 读取；不为筛材质编完整 refined 载荷。
+    # 地形只给保守候选，最终仍按 canonical owner core 读取；不为筛材质编完整 refined 载荷，也不对数万非液体城建 overlay 做 ETF 序列化。
     {{lx,ly,lz},{hx,hy,hz}}=state.liquid_bounds
     {ox,oy,oz}=Payload.origin(region)
     extent=Payload.extent()
@@ -271,26 +289,26 @@ defmodule VoxelRegion.World.Liquids do
     {ax,ay,az}=lo
     {bx,by,bz}=hi
     if ax<bx and ay<by and az<bz do
-      with {:ok,materials,overrides,loaded} <- Payloads.terrain_materials(state,0,region),
-           # 完整内容身份仅保留32字节；不能持有展开的ring map或源材料段的大父二进制。
-           # 材料平面长度由Payload合同固定；分段喂同一摘要，不为指纹再复制整段材料到ETF。
-           terrain = :crypto.hash_init(:sha256)
-             |> :crypto.hash_update(materials)
-             |> :crypto.hash_update(:erlang.term_to_binary(overrides, [:deterministic]))
-             |> :crypto.hash_final(),
+      with {:ok, materials, loaded} <- Payloads.region_materials(state, 0, region),
+           baseline_locals = baseline_liquid_locals(materials, extent),
+           liquid_overrides = collect_liquid_overrides(loaded, region, materials, baseline_locals),
+           # 完整内容身份仅保留 32 字节（材料平面 + 液体相关覆盖的确定性编码），不持有大父二进制，也不对无关非液体格做 term_to_binary。
+           terrain = liquid_terrain_digest(materials, liquid_overrides),
            {:unchecked,_} <- if(Map.get(loaded.liquid_adopted,region) == terrain, do: {:checked,loaded}, else: {:unchecked,loaded}) do
         state = loaded
         pending = fn cell -> in_box?(cell,lo,hi) and not Map.has_key?(state.liquid_units,cell) end
-        # 液体材料只有 21／22（Phase.liquid?/1）；材料 id 是 u16 小端，只取偶数偏移处的匹配，按 x、y、z 字典序；
-        # 已被 overrides 改写为非液体的基线格直接跳过（overrides 中的液体格由下方 changed 覆盖），避免干区反复触发粗层装页。
-        baseline=for({at,_} <- :binary.matches(materials,[<<21,0>>,<<22,0>>]), rem(at,2) == 0,
-          index = div(at,2),
-          lx = rem(index,extent), ly = rem(div(index,extent),extent), lz = div(index,extent*extent),
-          not Map.has_key?(overrides, {lx, ly, lz}),
-          cell = {ox+lx,oy+ly,oz+lz},
-          pending.(cell), do: cell)
-        changed=for {{x,y,z},{material,_}} <- overrides, Phase.liquid?(material),
-          cell={ox+x,oy+y,oz+z}, pending.(cell), do: cell
+        baseline =
+          for {lx, ly, lz} = local <- baseline_locals,
+              not Map.has_key?(liquid_overrides, local),
+              cell = {ox + lx, oy + ly, oz + lz},
+              pending.(cell),
+              do: cell
+        changed =
+          for {{x, y, z}, material} <- liquid_overrides,
+              Phase.liquid?(material),
+              cell = {ox + x, oy + y, oz + z},
+              pending.(cell),
+              do: cell
         cells=(baseline ++ changed) |> Enum.uniq() |> Enum.sort()
         missing_coarse =
           if cells == [] or Map.get(state, :resident, :all) == :all do
@@ -325,22 +343,98 @@ defmodule VoxelRegion.World.Liquids do
               error
 
             {false, next} ->
-              %{next | liquid_adopted: Map.put(next.liquid_adopted, region, terrain)}
-              |> Payloads.mark_liquid_checked(region)
+              next =
+                %{next | liquid_adopted: Map.put(next.liquid_adopted, region, terrain)}
+                |> Payloads.mark_liquid_checked(region)
+
+              {:dry, next}
 
             {true, next} ->
-              next
+              {:other, next}
           end
         end
       else
-        {:checked,loaded} -> Payloads.mark_liquid_checked(loaded, region)
+        {:checked, loaded} -> {:dry, Payloads.mark_liquid_checked(loaded, region)}
         # 保留实际请求入口的 missing/canonical_incomplete 错误，不把缺失源当空气。
-        {:error,_,state} -> state
-        {:error,_} -> state
+        {:error, _, state} -> {:other, state}
+        {:error, _} -> {:other, state}
       end
     else
-      state
+      {:other, state}
     end
+  end
+
+  # 液体材料只有 21／22（Phase.liquid?/1）；材料 id 是 u16 小端，只取偶数偏移处的匹配。
+  defp baseline_liquid_locals(materials, extent) do
+    for {at, _} <- :binary.matches(materials, [<<21, 0>>, <<22, 0>>]),
+        rem(at, 2) == 0,
+        index = div(at, 2),
+        into: MapSet.new(),
+        do: {rem(index, extent), rem(div(index, extent), extent), div(index, extent * extent)}
+  end
+
+  # 只收集两类液体相关覆盖：覆盖值为液体（21/22）或覆盖落在基线液体格上（遮盖基线水源）；overlay 优先于邻区 ring_overrides。
+  defp collect_liquid_overrides(state, region, materials, baseline_locals) do
+    has_baseline_liquid = MapSet.size(baseline_locals) > 0
+
+    ring =
+      case Payloads.neighboring_bases(state, 0, region) do
+        [] ->
+          %{}
+
+        bases ->
+          Payloads.ring_overrides(bases, %Payload{level: 0, region: region, cells: materials})
+          |> Enum.reduce(%{}, fn {local, {mat, _}}, acc ->
+            if Phase.liquid?(mat) or (has_baseline_liquid and MapSet.member?(baseline_locals, local)),
+              do: Map.put(acc, local, mat),
+              else: acc
+          end)
+      end
+
+    cells = Map.get(state.overlay_regions, {0, region}, MapSet.new())
+
+    if MapSet.size(cells) == 0 do
+      ring
+    else
+      overlay = state.overlay
+
+      Enum.reduce(cells, ring, fn cell, acc ->
+        {mat, _} = Map.fetch!(overlay, {0, cell})
+
+        cond do
+          Phase.liquid?(mat) ->
+            Map.put(acc, Payload.local(region, cell), mat)
+
+          has_baseline_liquid or map_size(acc) > 0 ->
+            # 若基线该格是液体，或邻区 ring_overrides 该格曾是液体而当前 overlay 覆写为非液体，均须记录覆盖以免误判。
+            local = Payload.local(region, cell)
+
+            if (has_baseline_liquid and MapSet.member?(baseline_locals, local)) or Map.has_key?(acc, local),
+              do: Map.put(acc, local, mat),
+              else: acc
+
+          true ->
+            acc
+        end
+      end)
+    end
+  end
+
+  defp liquid_terrain_digest(materials, liquid_overrides) do
+    hash = :crypto.hash_init(:sha256) |> :crypto.hash_update(materials)
+
+    hash =
+      if map_size(liquid_overrides) == 0 do
+        hash
+      else
+        liquid_overrides
+        |> Enum.sort()
+        |> Enum.reduce(hash, fn {{lx, ly, lz}, mat}, h ->
+          :crypto.hash_update(h, <<lx::8, ly::8, lz::8, mat::16-little>>)
+        end)
+      end
+
+    :crypto.hash_final(hash)
   end
 
   @doc """

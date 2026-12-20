@@ -40,5 +40,49 @@ defmodule VoxelRegion.LiquidAdoptionSignatureTest do
     refute next.liquid_adopted[{0,0,0}] == memo
     assert byte_size(next.liquid_adopted[{0,0,0}]) == 32
     assert next.liquid_units == changed.liquid_units
+
+    # 基线含水但被非液体 overlay 遮盖时指纹记录遮盖关系；遮盖移除后指纹变化，不得误复旧干区备忘。
+    wet_cells = :binary.copy(<<21, 0>>, 1) <> :binary.copy(<<0, 0>>, 66 * 66 * 66 - 1)
+    wet_base = %{dry_state() | region_bases: Map.put(dry_state().region_bases, {0, {0, 0, 0}}, %Payload{level: 0, region: {0, 0, 0}, cells: wet_cells})}
+    masked_cell = {-1, -1, -1}
+    masked = %{wet_base | overlay: %{{0, masked_cell} => {11, Skins.uniform(11)}},
+      overlay_regions: %{{0, {0, 0, 0}} => MapSet.new([masked_cell])}}
+    checked_masked = Liquids.adopt_liquid_sources(masked, {0, 0, 0})
+    assert byte_size(checked_masked.liquid_adopted[{0, 0, 0}]) == 32
+    assert checked_masked.liquid_units == %{}
+    # 改写为另一非液体遮盖（12）也反映在遮盖指纹中，防止错把旧遮盖当当前地形。
+    remasked = %{checked_masked | overlay: %{{0, masked_cell} => {12, Skins.uniform(12)}}}
+    checked_remasked = Liquids.adopt_liquid_sources(remasked, {0, 0, 0})
+    refute checked_remasked.liquid_adopted[{0, 0, 0}] == checked_masked.liquid_adopted[{0, 0, 0}]
+
+    # 基线含水（local_A = {0,0,0} -> world {-1,-1,-1}）且邻区 region_base 在 ring 放水（world {64,1,1} -> local_B = {65,2,2}）时，
+    # 非液体 overlay 覆盖 local_B 必须压制邻区 ring 水，不得误留 ring 水候选导致误接纳或错误指纹。
+    nb_water_cells =
+      for z <- 0..65, y <- 0..65, x <- 0..65, into: <<>> do
+        if {x, y, z} == {1, 2, 2}, do: <<21, 0>>, else: <<0, 0>>
+      end
+
+    ring_masked =
+      %{
+        masked
+        | region_bases:
+            Map.put(
+              masked.region_bases,
+              {0, {1, 0, 0}},
+              %Payload{level: 0, region: {1, 0, 0}, cells: nb_water_cells}
+            ),
+          overlay:
+            Map.put(masked.overlay, {0, {64, 1, 1}}, {11, Skins.uniform(11)}),
+          overlay_regions:
+            Map.update!(masked.overlay_regions, {0, {0, 0, 0}}, &MapSet.put(&1, {64, 1, 1})),
+          liquid_bounds: {{-2, -2, -2}, {66, 66, 66}}
+      }
+      |> Map.put(:resident, MapSet.new([{0, {0, 0, 0}}]))
+
+    # 验证非液体 overlay 遮盖 ring 水后，{64,1,1} 不会被视为待接纳水源（不触发粗层缺页挂闸，直接判定为干区并写指纹）。
+    checked_ring_masked = Liquids.adopt_liquid_sources(ring_masked, {0, 0, 0})
+    assert is_map(checked_ring_masked)
+    assert byte_size(checked_ring_masked.liquid_adopted[{0, 0, 0}]) == 32
+    assert checked_ring_masked.liquid_units == %{}
   end
 end

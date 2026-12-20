@@ -164,43 +164,49 @@ defmodule VoxelRegion.World do
             replies = for {_, idx} <- Enum.with_index(items), do: Map.fetch!(hits, idx)
             {:ok, Codec.encode_reply(cv, replies)}
           else
-            miss_keys = Enum.map(misses, fn {_, item} -> {item.level, item.region} end)
+            # 浏览批量请求按小批准备页与来源，避免单次 32 区 HTTP 浏览拼出 170+ 页巨型装页任务长期阻塞同区玩家滑窗。
+            case Enum.reduce_while(Enum.chunk_every(misses, 8), {:ok, hits}, fn batch, {:ok, acc} ->
+                   batch_keys = Enum.map(batch, fn {_, item} -> {item.level, item.region} end)
 
-            prepare(server, miss_keys, fn token ->
-              case Enum.reduce_while(misses, {:ok, hits}, fn {idx, item}, {:ok, acc} ->
-                     case VoxelRegion.World.PageLoad.call(
-                            server,
-                            {:serve_item, token, client_version, item},
-                            60_000
-                          ) do
-                       {:ok, job} ->
-                         case VoxelRegion.World.Payloads.encode_reply(job) do
-                           {:error, _} = error ->
-                             {:halt, error}
+                   case prepare(server, batch_keys, fn token ->
+                          Enum.reduce_while(batch, {:ok, acc}, fn {idx, item}, {:ok, inner} ->
+                            case VoxelRegion.World.PageLoad.call(
+                                   server,
+                                   {:serve_item, token, client_version, item},
+                                   60_000
+                                 ) do
+                              {:ok, job} ->
+                                case VoxelRegion.World.Payloads.encode_reply(job) do
+                                  {:error, _} = error ->
+                                    {:halt, error}
 
-                           {reply, cache} ->
-                             :ok =
-                               VoxelRegion.World.PageLoad.call(
-                                 server,
-                                 {:serve_result, token, job.cache_ref, item, cache, elem(reply, 0)},
-                                 60_000
-                               )
+                                  {reply, cache} ->
+                                    :ok =
+                                      VoxelRegion.World.PageLoad.call(
+                                        server,
+                                        {:serve_result, token, job.cache_ref, item, cache, elem(reply, 0)},
+                                        60_000
+                                      )
 
-                             {:cont, {:ok, Map.put(acc, idx, reply)}}
-                         end
+                                    {:cont, {:ok, Map.put(inner, idx, reply)}}
+                                end
 
-                       {:error, _} = error ->
-                         {:halt, error}
-                     end
-                   end) do
-                {:ok, merged} ->
-                  replies = for {_, idx} <- Enum.with_index(items), do: Map.fetch!(merged, idx)
-                  {:ok, Codec.encode_reply(cv, replies)}
+                              {:error, _} = error ->
+                                {:halt, error}
+                            end
+                          end)
+                        end) do
+                     {:ok, next_acc} -> {:cont, {:ok, next_acc}}
+                     error -> {:halt, error}
+                   end
+                 end) do
+              {:ok, merged} ->
+                replies = for {_, idx} <- Enum.with_index(items), do: Map.fetch!(merged, idx)
+                {:ok, Codec.encode_reply(cv, replies)}
 
-                error ->
-                  error
-              end
-            end)
+              error ->
+                error
+            end
           end
         else
           {:error, :invalid_request}
@@ -232,7 +238,7 @@ defmodule VoxelRegion.World do
 
         ensure_source(source, source_state, missing)
 
-        with :ok <- adopt_prepared(server, keys, missing) do
+        with :ok <- adopt_prepared(server, token, keys, missing) do
           if is_function(operation, 1), do: operation.(token), else: operation.()
         end
       after
@@ -241,10 +247,10 @@ defmodule VoxelRegion.World do
     end
   end
 
-  defp adopt_prepared(_, _, []), do: :ok
+  defp adopt_prepared(_, _, _, []), do: :ok
 
-  defp adopt_prepared(server, keys, _) do
-    VoxelRegion.World.PageLoad.call(server, {:adopt_liquid, liquid_regions(keys)}, 300_000)
+  defp adopt_prepared(server, token, keys, _) do
+    VoxelRegion.World.PageLoad.call(server, {:adopt_liquid, token, liquid_regions(keys)}, 300_000)
   end
 
   defp liquid_regions(keys), do: Enum.uniq(for {0, region} <- keys, do: region)
@@ -2160,7 +2166,9 @@ defmodule VoxelRegion.World do
     adopt_started = System.monotonic_time(:microsecond)
 
     result =
-      if missing == [], do: Liquids.adopt_liquid_regions(state, liquid_regions(keys)), else: state
+      if missing == [],
+        do: Liquids.adopt_liquid_regions_with_checked(state, liquid_regions(keys)),
+        else: {state, MapSet.new()}
 
     finished = System.monotonic_time(:microsecond)
 
@@ -2176,23 +2184,31 @@ defmodule VoxelRegion.World do
       {:error, reason, committed} ->
         {:reply, {:error, reason}, committed}
 
-      state ->
+      {state, verified} ->
         token = make_ref()
-        state = VoxelRegion.World.PageLoad.prepare(state, token, caller, {keys, [], []})
+        state = VoxelRegion.World.PageLoad.prepare(state, token, caller, {keys, [], []}, verified)
         source_view = VoxelRegion.GeneratedStore.project_view(state.source_state, missing)
         {:reply, {token, state.source, source_view, missing}, state}
     end
   end
 
-  defp call({:adopt_liquid, regions}, from, state) do
-    case Liquids.adopt_liquid_regions(state, regions) do
+  defp call({:adopt_liquid, regions}, from, state),
+    do: call({:adopt_liquid, nil, regions}, from, state)
+
+  defp call({:adopt_liquid, token, regions}, {caller, _} = from, state) do
+    case Liquids.adopt_liquid_regions_with_checked(state, regions) do
       {:pages_missing, missing_coarse, committed} ->
-        defer_input(committed, {:call, {:adopt_liquid, regions}, from}, missing_coarse)
+        defer_input(committed, {:call, {:adopt_liquid, token, regions}, from}, missing_coarse)
 
       {:error, reason, committed} ->
         {:reply, {:error, reason}, committed}
 
-      state ->
+      {state, verified} ->
+        state =
+          if token != nil,
+            do: VoxelRegion.World.PageLoad.mark_prepared_liquid(state, token, caller, verified),
+            else: state
+
         {:reply, :ok, state}
     end
   end
@@ -3226,12 +3242,25 @@ defmodule VoxelRegion.World do
     key = {item.level, item.region}
 
     # 凭证只随该区域（含 ring／细节）的既有内容失效撤销；无关热属性提交不废弃合法字节。
+    checked_liquid = VoxelRegion.World.PageLoad.prepared_liquid_checked(state, token)
     {current, state} = VoxelRegion.World.PageLoad.finish_payload(state, token, key, ref)
 
     state =
-      if current and not Payloads.cached?(state, key),
-        do: Payloads.cache_put(state, key, bytes, header),
-        else: state
+      if current and not Payloads.cached?(state, key) do
+        state = Payloads.cache_put(state, key, bytes, header)
+
+        case key do
+          {0, region} ->
+            if MapSet.member?(checked_liquid, region) and Map.has_key?(state.liquid_adopted, region),
+              do: Payloads.mark_liquid_checked(state, region),
+              else: state
+
+          _ ->
+            state
+        end
+      else
+        state
+      end
 
     # entries 沿用原来已知的客户端基底；完整响应才发布新的可核对头。
     state =
@@ -3321,93 +3350,46 @@ defmodule VoxelRegion.World do
 
   # 同回合冻结输入并登记订阅；编码与属性汇总均由同一个发送进程完成，后续增量排在快照标记之后。
   defp call({:canonical_snapshot, box, pid, request, include_chunks, opts, token}, from, state) do
+    checked_liquid = VoxelRegion.World.PageLoad.prepared_liquid_checked(state, token)
     state = VoxelRegion.World.PageLoad.release_preparation(state, token, elem(from, 0))
-    call({:canonical_snapshot, box, pid, request, include_chunks, opts}, from, state)
+    call_canonical_snapshot(box, pid, request, include_chunks, opts, checked_liquid, from, state)
   end
 
   defp call({:canonical_snapshot, box, pid, request, include_chunks, token}, from, state)
        when not is_list(token) do
+    checked_liquid = VoxelRegion.World.PageLoad.prepared_liquid_checked(state, token)
     state = VoxelRegion.World.PageLoad.release_preparation(state, token, elem(from, 0))
-    call({:canonical_snapshot, box, pid, request, include_chunks, []}, from, state)
+    call_canonical_snapshot(box, pid, request, include_chunks, [], checked_liquid, from, state)
   end
 
   defp call({:canonical_snapshot, box, pid, request, include_chunks, opts}, from, state)
        when is_list(opts) do
-    started = System.monotonic_time(:microsecond)
-
-    Logger.info(
-      "voxel_window_stage stage=world_start request=#{inspect(request)} pid=#{inspect(self())} at_us=#{System.system_time(:microsecond)}"
-    )
-
-    unless Map.has_key?(state.canonical_subs, pid), do: Process.monitor(pid)
-
-    feed =
-      Map.get_lazy(state.canonical_feeds, pid, fn ->
-        VoxelRegion.CanonicalFeed.start(pid, self())
-      end)
-
-    token = make_ref()
-
-    deferred = Keyword.get(opts, :defer_properties, false)
-    collision_opts = if deferred, do: Keyword.put(opts, :include_properties, false), else: opts
-
-    {property_cursor, geometry_inputs} =
-      cond do
-        deferred ->
-          VoxelRegion.World.WindowSnapshot.freeze_properties(state, box, opts)
-
-        Keyword.get(opts, :include_properties, true) ->
-          {nil, VoxelRegion.World.WindowSnapshot.geometry_inputs(state, box)}
-
-        true ->
-          {nil, %{}}
-      end
-
-    job = %{
-      subscriber: pid,
-      feed: feed,
-      from: from,
-      payload_keys: MapSet.new(CollisionSource.regions(box), &{0, &1}),
-      geometry_inputs: geometry_inputs,
-      cursor: VoxelRegion.World.WindowSnapshot.freeze(state, box, collision_opts),
-      property_cursor: property_cursor
-    }
-
-    send(
-      feed,
-      {:snapshot, token, request, box, include_chunks, Canonical.liquid_capacity(state), opts}
-    )
-
-    Logger.info(
-      "voxel_window_stage stage=world_send request=#{inspect(request)} pid=#{inspect(self())} at_us=#{System.system_time(:microsecond)} elapsed_us=#{System.monotonic_time(:microsecond) - started}"
-    )
-
-    {:noreply,
-     %{
-       state
-       | canonical_subs: Map.put(state.canonical_subs, pid, box),
-         canonical_feeds: Map.put(state.canonical_feeds, pid, feed),
-         canonical_snapshots: Map.put(state.canonical_snapshots, token, job)
-     }}
+    call_canonical_snapshot(box, pid, request, include_chunks, opts, MapSet.new(), from, state)
   end
 
   defp call({:window_input, token}, from, state),
     do: call({:window_input, token, :cursor}, from, state)
 
-  defp call({:window_input, token, field}, {feed, _}, state) when field in [:cursor, :property_cursor] do
-    # 订阅者的 DOWN 可以先于发送进程已经排入的拉取消息；取消后不能再解引用已释放的输入。
+  defp call({:window_input, token, field}, {caller, _}, state) when field in [:cursor, :property_cursor] do
+    # 订阅者的 DOWN 或新窗口抢占都可能先于工作进程排入的拉取消息；取消或游标已释放后立即返回 :canonical_cancelled。
     case Map.fetch(state.canonical_snapshots, token) do
-      :error ->
-        {:reply, {:error, :canonical_cancelled}, state}
+      {:ok, %{feed: feed} = job} when caller == feed or field == :property_cursor ->
+        case Map.get(job, field) do
+          nil ->
+            {:reply, {:error, :canonical_cancelled}, state}
 
-      {:ok, %{feed: ^feed} = job} ->
-        case VoxelRegion.World.WindowSnapshot.next(Map.fetch!(job, field)) do
-          :done ->
-            {:reply, :done, put_in(state.canonical_snapshots[token], Map.put(job, field, nil))}
+          cursor ->
+            case VoxelRegion.World.WindowSnapshot.next(cursor) do
+              :done ->
+                {:reply, :done, put_in(state.canonical_snapshots[token], Map.put(job, field, nil))}
 
-          {items, cursor} ->
-            {:reply, items, put_in(state.canonical_snapshots[token], Map.put(job, field, cursor))}
+              {items, next_cursor} ->
+                {:reply, items, put_in(state.canonical_snapshots[token], Map.put(job, field, next_cursor))}
+            end
         end
+
+      _ ->
+        {:reply, {:error, :canonical_cancelled}, state}
     end
   end
 
@@ -3418,13 +3400,27 @@ defmodule VoxelRegion.World do
 
       {%{feed: ^feed} = job, jobs} ->
         # 只拒绝构建期间被原载荷失效入口撤销的区域；无关事务不能让整窗缓存永远无法回填。
+        checked_liquid = Map.get(job, :liquid_checked, MapSet.new())
+
         state =
           if result == :ok do
             Enum.reduce(payloads, state, fn {key, {bytes, header}}, acc ->
               if MapSet.member?(job.payload_keys, key) and VoxelRegion.World.Pages.resident?(acc, key)
-                   and not Payloads.cached?(acc, key),
-                do: Payloads.cache_put(acc, key, bytes, header),
-                else: acc
+                   and not Payloads.cached?(acc, key) do
+                acc = Payloads.cache_put(acc, key, bytes, header)
+
+                case key do
+                  {0, region} ->
+                    if MapSet.member?(checked_liquid, region) and Map.has_key?(acc.liquid_adopted, region),
+                      do: Payloads.mark_liquid_checked(acc, region),
+                      else: acc
+
+                  _ ->
+                    acc
+                end
+              else
+                acc
+              end
             end)
           else
             state
@@ -3573,6 +3569,66 @@ defmodule VoxelRegion.World do
       _ ->
         {:reply, {:error, :unsupported_log_backend}, state}
     end
+  end
+
+  defp call_canonical_snapshot(box, pid, request, include_chunks, opts, checked_liquid, from, state) do
+    started = System.monotonic_time(:microsecond)
+
+    Logger.info(
+      "voxel_window_stage stage=world_start request=#{inspect(request)} pid=#{inspect(self())} at_us=#{System.system_time(:microsecond)}"
+    )
+
+    unless Map.has_key?(state.canonical_subs, pid), do: Process.monitor(pid)
+
+    feed =
+      Map.get_lazy(state.canonical_feeds, pid, fn ->
+        VoxelRegion.CanonicalFeed.start(pid, self())
+      end)
+
+    token = make_ref()
+
+    deferred = Keyword.get(opts, :defer_properties, false)
+    collision_opts = if deferred, do: Keyword.put(opts, :include_properties, false), else: opts
+
+    {property_cursor, geometry_inputs} =
+      cond do
+        deferred ->
+          VoxelRegion.World.WindowSnapshot.freeze_properties(state, box, opts)
+
+        Keyword.get(opts, :include_properties, true) ->
+          {nil, VoxelRegion.World.WindowSnapshot.geometry_inputs(state, box)}
+
+        true ->
+          {nil, %{}}
+      end
+
+    job = %{
+      subscriber: pid,
+      feed: feed,
+      from: from,
+      payload_keys: MapSet.new(CollisionSource.regions(box), &{0, &1}),
+      liquid_checked: checked_liquid,
+      geometry_inputs: geometry_inputs,
+      cursor: VoxelRegion.World.WindowSnapshot.freeze(state, box, collision_opts),
+      property_cursor: property_cursor
+    }
+
+    send(
+      feed,
+      {:snapshot, token, request, box, include_chunks, Canonical.liquid_capacity(state), opts}
+    )
+
+    Logger.info(
+      "voxel_window_stage stage=world_send request=#{inspect(request)} pid=#{inspect(self())} at_us=#{System.system_time(:microsecond)} elapsed_us=#{System.monotonic_time(:microsecond) - started}"
+    )
+
+    {:noreply,
+     %{
+       state
+       | canonical_subs: Map.put(state.canonical_subs, pid, box),
+         canonical_feeds: Map.put(state.canonical_feeds, pid, feed),
+         canonical_snapshots: Map.put(state.canonical_snapshots, token, job)
+     }}
   end
 
   defp tool_actor(actor, %{granularity: 6}) do

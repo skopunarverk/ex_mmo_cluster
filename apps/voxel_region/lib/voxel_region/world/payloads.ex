@@ -323,6 +323,31 @@ defmodule VoxelRegion.World.Payloads do
     end
   end
 
+  @doc "只读某区基线材料平面（用于液体筛查）：命中 region_bases / decoded 时零解码；纯 source 走缓存；有 overlay 编辑但未解码时只解材料段，避免构造整区 overrides 与完整 decoded。"
+  def region_materials(state, level, region) do
+    key = {level, region}
+
+    cond do
+      Map.has_key?(state.region_bases, key) ->
+        {:ok, Map.fetch!(state.region_bases, key).cells, state}
+
+      Map.has_key?(state.decoded, key) ->
+        {:ok, Map.fetch!(state.decoded, key).cells, state}
+
+      terrain_input(state, level, region) == :source ->
+        case terrain_materials(state, level, region) do
+          {:ok, materials, _overrides, loaded} -> {:ok, materials, loaded}
+          other -> other
+        end
+
+      true ->
+        with {:ok, bytes, _header} <- state.source.read(state.source_state, level, region),
+             {:ok, materials} <- Payload.decode_cells(bytes) do
+          {:ok, materials, state}
+        end
+    end
+  end
+
   defp terrain(state, level, region, cells, bases) do
     case decoded(state, level, region) do
       {:ok, payload, state} ->
@@ -412,8 +437,7 @@ defmodule VoxelRegion.World.Payloads do
     record_end = System.monotonic_time(:microsecond)
 
     owners_start = System.monotonic_time(:microsecond)
-    macro_owners = for {cell, _} = entry <- macro_owners_in_regions(state, near_regions),
-      Payload.in_span?(Payload.local(region, cell)), into: %{}, do: entry
+    macro_owner_ids = span_macro_owners(state, region, near_regions)
     # 跨度内微格的持有者：只看本区及 26 邻区的部件索引（与逐槽扫描这些格得到的集合相同），不扫全世界 refined_owners。
     owners =
       if MapSet.size(span) == 0 do
@@ -426,7 +450,7 @@ defmodule VoxelRegion.World.Payloads do
     ids =
       MmoContracts.Voxel.Refined.ancestors(
         state.instances,
-        Enum.uniq(VoxelRegion.World.Fine.ids(state, [region]) ++ owners ++ Map.values(macro_owners))
+        Enum.uniq(VoxelRegion.World.Fine.ids(state, [region]) ++ owners ++ macro_owner_ids)
       )
     owners_end = System.monotonic_time(:microsecond)
     # 原循环内只累计已访问槽与所选字节；两个时间区间分别覆盖原 record 与 owner 自然小段。
@@ -461,6 +485,45 @@ defmodule VoxelRegion.World.Payloads do
           do: {Payload.cell_index(local), Map.fetch!(state.structure, {level, cell})}
 
     {%{payload | structure: structure}, state}
+  end
+
+  # 本区（O(唯一归属数)）与 26 邻区 1 格 ring 跨度内的唯一宏格归属者列表，避免逐格展平 27 区十万级 macro_owners。
+  defp span_macro_owners(state, region, near_regions) do
+    region_owners = Map.get(state, :macro_region_owners)
+    owner_cells = Map.get(state, :macro_owner_cells)
+
+    if is_map(region_owners) and map_size(region_owners) > 0 and is_map(owner_cells) do
+      center = MapSet.new(Map.keys(Map.get(region_owners, region, %{})))
+
+      candidate_nb =
+        Enum.reduce(near_regions, MapSet.new(), fn
+          ^region, acc ->
+            acc
+
+          nb, acc ->
+            case Map.get(region_owners, nb) do
+              owners when is_map(owners) and map_size(owners) > 0 ->
+                Enum.reduce(owners, acc, fn {owner, _}, a ->
+                  if MapSet.member?(center, owner), do: a, else: MapSet.put(a, owner)
+                end)
+
+              _ ->
+                acc
+            end
+        end)
+
+      ring_owners =
+        for owner <- candidate_nb,
+            Enum.any?(Map.get(owner_cells, owner, []), &Payload.in_span?(Payload.local(region, &1))),
+            do: owner
+
+      MapSet.to_list(center) ++ ring_owners
+    else
+      for {cell, owner} <- macro_owners_in_regions(state, near_regions),
+          Payload.in_span?(Payload.local(region, cell)),
+          uniq: true,
+          do: owner
+    end
   end
 
   @doc "整个世界仍有微格、宏格或精细件的实例及其祖先：微格持有者直接读部件索引，与逐槽扫描整表的集合相同。"

@@ -367,24 +367,8 @@ defmodule VoxelRegion.World.Observation do
   # 跨节点 50 MB Erlang 分发拷贝，以及 Scene/Player 主 tick 循环中的同步排序冻结。
   defp compact_property_snapshot(state, {l0_min, l0_max} = box, geometry) do
     context = property_context(state)
-
-    rows =
-      state
-      |> property_state_rows(box, geometry)
-      |> Enum.reduce([], fn row, acc ->
-        if VoxelRegion.PropertyObservation.relevant?(row, box),
-          do: [public_property(row) | acc],
-          else: acc
-      end)
-      |> Enum.reverse()
-
+    {states, state_count} = encode_compact_property_states(state, box, geometry)
     {epoch_count, epochs_bin} = VoxelRegion.EpochChunk.encode_wire(state.epochs, box)
-
-    states =
-      Enum.map(rows, fn row ->
-        {:ok, bytes} = Codec.encode({:voxel_property_state, row})
-        IO.iodata_to_binary(bytes)
-      end)
 
     projected =
       VoxelRegion.PropertyObservation.project(
@@ -438,13 +422,161 @@ defmodule VoxelRegion.World.Observation do
         complete: 1,
         payload: payload,
         stats: %{
-          states: length(rows),
+          states: state_count,
           epochs: epoch_count,
           body_bytes: body_bytes,
           wire_bytes: wire_bytes
         }
       }
     }
+  end
+
+  # 未受损常态归属整宏格走直接二进制编码快路径（免去十万级中间 Map、去重表与 public_property 复制），
+  # 含受损、灵炁偏离、细化、Fine64 实占或有限液体的格一律回退既有 `property_state_rows` 完整路径，保证线协议逐字节等价。
+  defp encode_compact_property_states(%{properties: nil} = state, box, geometry) do
+    encode_property_rows(property_state_rows(state, box, geometry), box)
+  end
+
+  defp encode_compact_property_states(state, {{bx0, by0, bz0}, {bx1, by1, bz1}} = box, geometry) do
+    region_m = VoxelRegion.Spatial.region_size()
+    micro = VoxelRegion.Spatial.micro_resolution()
+    {min_x, max_x} = {bx0 * region_m, bx1 * region_m}
+    {min_y, max_y} = {by0 * region_m, by1 * region_m}
+    {min_z, max_z} = {bz0 * region_m, bz1 * region_m}
+
+    damage_macros =
+      for {_, t} <- state.damage,
+          t.granularity in [0, 1, 4],
+          VoxelRegion.PropertyObservation.relevant?(t, box),
+          do: attach_anima(state, t, %{t | seq: state.seq, request_id: 0})
+
+    damage_cells = MapSet.new(damage_macros, &Damage.macro/1)
+    anima_map = Map.get(state, :anima, %{})
+    refined = state.refined
+    liquids = state.liquid_units
+    fine_solid = VoxelRegion.World.Fine.index(state).solid_by_cell
+
+    anima_params =
+      case state do
+        %{magic: %{anima: params}} when params != nil -> params
+        _ -> nil
+      end
+
+    thermal_cfg = if state.thermal, do: state.thermal.config, else: nil
+    zoned_climate = thermal_cfg != nil and VoxelRegion.Climate.zoned?(thermal_cfg)
+    const_ambient = if thermal_cfg != nil and not zoned_climate, do: thermal_cfg["ambient_kelvin"] * 1.0, else: nil
+    digest = state.properties.digest
+    seq = state.seq
+    epochs = state.epochs
+    overlay = state.overlay
+
+    {fast_bins, fast_count, slow_cells, next_state} =
+      if map_size(state.macro_owners) == 0 do
+        {[], 0, [], state}
+      else
+        material_cache =
+          Map.new(state.properties.materials, fn {id, m} ->
+            hp = Damage.max_hp(m, 0) * 1.0
+            defense = m["defense"] * 1.0
+            has_heat = thermal_cfg != nil and Map.has_key?(m, "heat_capacity_per_macro")
+
+            rest_j =
+              if anima_params != nil,
+                do: AnimaField.rest_j(anima_params, Damage.anima_capacity(state.properties, id)) * 1.0,
+                else: nil
+
+            {id, {hp, defense, has_heat, rest_j}}
+          end)
+
+        Enum.reduce(state.macro_owners, {[], 0, [], state}, fn {{x, y, z} = cell, {birth, occurrence}},
+                                                               {bins, cnt, slow, s} ->
+          if x >= min_x and x < max_x and y >= min_y and y < max_y and z >= min_z and z < max_z do
+            if is_map_key(refined, cell) or is_map_key(liquids, cell) or is_map_key(fine_solid, cell) or
+                 is_map_key(anima_map, cell) or MapSet.member?(damage_cells, cell) do
+              {bins, cnt, [cell | slow], s}
+            else
+              {material, s} =
+                case Map.fetch(overlay, {0, cell}) do
+                  {:ok, {mat, _}} ->
+                    {mat, s}
+
+                  :error ->
+                    case cell_value(s, 0, cell) do
+                      {:ok, {mat, _}, next_s} -> {mat, next_s}
+                      {:error, _, next_s} -> {0, next_s}
+                    end
+                end
+
+              if material == 0 do
+                {bins, cnt, [cell | slow], s}
+              else
+                {hp, defense, has_heat, rest_j} = Map.fetch!(material_cache, material)
+                epoch = VoxelRegion.EpochChunk.get(epochs, cell, 0)
+
+                temp_k =
+                  cond do
+                    not has_heat -> nil
+                    zoned_climate -> VoxelRegion.Climate.air_k(thermal_cfg, cell)
+                    true -> const_ambient
+                  end
+
+                bin =
+                  Codec.encode_default_macro_property_state(
+                    seq,
+                    x * micro,
+                    y * micro,
+                    z * micro,
+                    epoch,
+                    birth,
+                    occurrence,
+                    material,
+                    hp,
+                    defense,
+                    digest,
+                    temp_k,
+                    rest_j
+                  )
+
+                {[bin | bins], cnt + 1, slow, s}
+              end
+            end
+          else
+            {bins, cnt, slow, s}
+          end
+        end)
+      end
+
+    slow_owned =
+      if slow_cells == [], do: [], else: owned_macro_observations(next_state, box, slow_cells)
+
+    slow_macros =
+      (damage_macros ++ slow_owned ++ anima_macro_observations(next_state, box))
+      |> Map.new(&{Damage.key(&1), &1})
+      |> Map.values()
+
+    components =
+      if geometry == nil,
+        do: component_observations(state, box),
+        else: component_rows(state, box, geometry)
+
+    {other_bins, other_count} =
+      encode_property_rows(slow_macros ++ components ++ attachment_observations(state, box), box)
+
+    {fast_bins ++ other_bins, fast_count + other_count}
+  end
+
+  defp encode_property_rows(rows, box) do
+    {bins, count} =
+      Enum.reduce(rows, {[], 0}, fn row, {acc, cnt} ->
+        if VoxelRegion.PropertyObservation.relevant?(row, box) do
+          {:ok, bytes} = Codec.encode({:voxel_property_state, public_property(row)})
+          {[IO.iodata_to_binary(bytes) | acc], cnt + 1}
+        else
+          {acc, cnt}
+        end
+      end)
+
+    {Enum.reverse(bins), count}
   end
 
   # cells：只取这些宏格（nil = 全部）；提交只需 owner 或纪元变化的宏格，不再逐个物化全世界的实例宏格。

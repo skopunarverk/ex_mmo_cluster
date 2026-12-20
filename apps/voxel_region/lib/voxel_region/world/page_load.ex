@@ -30,12 +30,39 @@ defmodule VoxelRegion.World.PageLoad do
   @doc "World 构造时的空状态。"
   def new, do: %{tasks: %{}, sim: nil, held: %{}, paused: nil, pending: %{}, staged: MapSet.new(), callers: %{}, preparations: %{}}
 
-  @doc "准备完成至实际使用结束的唯一owner；外部baseline生成期间仍持有当前canonical读取闭包。"
-  def prepare(state, token, caller, {keys, exact, ids}) do
+  @doc "准备完成至实际使用结束的唯一owner；外部baseline生成期间仍持有当前canonical读取闭包与本次已验证的干区液体集合。"
+  def prepare(state, token, caller, {keys, exact, ids}, liquid_checked \\ MapSet.new()) do
     {:input, context, _} = state.input_current
     request = context.request_ref
     put_in(state.page_load.preparations[token], %{caller: caller, monitor: Process.monitor(caller),
-      request: request, needs: {Closure.prepare_keys(state, keys), exact, ids}, payloads: %{}})
+      request: request, needs: {Closure.prepare_keys(state, keys), exact, ids}, payloads: %{},
+      liquid_checked: liquid_checked})
+  end
+
+  @doc "记录指定准备作用域在补齐来源后新确认无待接纳液体的 L0 区域。"
+  def mark_prepared_liquid(state, token, caller, regions) do
+    if MapSet.size(regions) == 0 do
+      state
+    else
+      case state.page_load.preparations[token] do
+        %{caller: ^caller} = prep ->
+          put_in(
+            state.page_load.preparations[token],
+            Map.update(prep, :liquid_checked, regions, &MapSet.union(&1, regions))
+          )
+
+        _ ->
+          state
+      end
+    end
+  end
+
+  @doc "查询指定准备作用域下已验证干区的 L0 区域集合。"
+  def prepared_liquid_checked(state, token) do
+    case state.page_load.preparations[token] do
+      %{liquid_checked: checked} -> checked
+      _ -> MapSet.new()
+    end
   end
 
   @doc "冻结区域的派生计算凭证归现有请求作用域所有；完成、取消或 DOWN 一起释放。"
@@ -54,21 +81,57 @@ defmodule VoxelRegion.World.PageLoad do
     end
   end
 
-  @doc "既有载荷失效入口撤销该区域在途结果；无关事务和缓存容量淘汰不撤销。"
+  @doc "既有载荷失效入口撤销该区域在途结果与干区液体核验标记；无关事务和缓存容量淘汰不撤销。"
   def invalidate_payload(%{page_load: %{preparations: preparations}} = state, key) do
-    state = Enum.reduce(preparations, state, fn {token, %{payloads: payloads}}, acc ->
-      if Map.has_key?(payloads, key),
-        do: put_in(acc.page_load.preparations[token].payloads, Map.delete(payloads, key)),
-        else: acc
-    end)
+    l0_region = case key do
+      {0, region} -> region
+      _ -> nil
+    end
 
-    # canonical 发送任务与 HTTP 请求共用内容失效入口，各自只撤销拥有的在途结果。
+    state =
+      Enum.reduce(preparations, state, fn {token, %{payloads: payloads} = prep}, acc ->
+        has_payload = Map.has_key?(payloads, key)
+        checked = Map.get(prep, :liquid_checked)
+        has_checked = l0_region != nil and checked != nil and MapSet.member?(checked, l0_region)
+
+        cond do
+          has_payload and has_checked ->
+            put_in(
+              acc.page_load.preparations[token],
+              %{prep | payloads: Map.delete(payloads, key), liquid_checked: MapSet.delete(checked, l0_region)}
+            )
+
+          has_payload ->
+            put_in(acc.page_load.preparations[token].payloads, Map.delete(payloads, key))
+
+          has_checked ->
+            put_in(acc.page_load.preparations[token].liquid_checked, MapSet.delete(checked, l0_region))
+
+          true ->
+            acc
+        end
+      end)
+
+    # canonical 发送任务与 HTTP 请求共用内容失效入口，各自只撤销拥有的在途结果与干区核验标记。
     case Map.fetch(state, :canonical_snapshots) do
       {:ok, jobs} ->
-        Map.put(state, :canonical_snapshots, Map.new(jobs, fn {token, job} ->
-          {token, %{job | payload_keys: MapSet.delete(job.payload_keys, key)}}
-        end))
-      :error -> state
+        Map.put(
+          state,
+          :canonical_snapshots,
+          Map.new(jobs, fn {token, job} ->
+            job = %{job | payload_keys: MapSet.delete(job.payload_keys, key)}
+
+            job =
+              if l0_region != nil and is_map_key(job, :liquid_checked),
+                do: %{job | liquid_checked: MapSet.delete(job.liquid_checked, l0_region)},
+                else: job
+
+            {token, job}
+          end)
+        )
+
+      :error ->
+        state
     end
   end
 

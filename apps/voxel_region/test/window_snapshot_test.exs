@@ -650,6 +650,217 @@ defmodule VoxelRegion.WindowSnapshotTest do
     assert props.preencoded_property_batch.stats == full_snap.preencoded_property_batch.stats
   end
 
+  test "freeze_properties 仅携带宏格与灵炁所需叠加，紧凑属性快路径与完整解码结果逐条等价" do
+    owner1 = {1, 1}
+    owner2 = {2, 3}
+    skin11 = MmoContracts.Voxel.Skins.uniform(11)
+    skin12 = MmoContracts.Voxel.Skins.uniform(12)
+    source = %{observer: self(), root: "unused"}
+    {:ok, bytes0, header0} = VoxelRegion.TestSupport.Source.read(source, 0, {0, 0, 0})
+
+    properties = %{
+      digest: <<7::256>>,
+      materials: %{
+        11 => %{"max_hp_per_macro" => 512.0, "defense" => 2.5, "heat_capacity_per_macro" => 1000.0},
+        12 => %{"max_hp_per_macro" => 256.0, "defense" => 1.0}
+      }
+    }
+
+    # 混合场景：常态未受损归属宏格（含 epoch>0 与 epoch=0、有热容与无热容）、受损归属宏格、灵炁偏离归属宏格、
+    # 以及大量无归属纯地形叠加格（freeze_properties 不得搬运无消费方的非归属叠加格）。
+    clean_cell_a = {2, 3, 4}
+    clean_cell_b = {5, 6, 7}
+    damaged_cell = {8, 9, 10}
+    anima_cell = {11, 12, 13}
+    unowned_cells = for x <- 20..39, y <- 20..24, z <- 20..21, do: {x, y, z}
+
+    overlay =
+      Map.new(unowned_cells, &{{0, &1}, {11, skin11}})
+      |> Map.merge(%{
+        {0, clean_cell_a} => {11, skin11},
+        {0, clean_cell_b} => {12, skin12},
+        {0, damaged_cell} => {11, skin11},
+        {0, anima_cell} => {11, skin11}
+      })
+
+    overlay_regions = %{{0, {0, 0, 0}} => MapSet.new([clean_cell_a, clean_cell_b, damaged_cell, anima_cell | unowned_cells])}
+
+    damaged_row =
+      damage_row({64, 72, 80})
+      |> Map.merge(%{
+        granularity: 0,
+        incarnation: 9,
+        owner: owner1,
+        material: 11,
+        hp: 123.5,
+        max_hp: 512.0,
+        defense: 2.5,
+        digest: <<7::256>>,
+        seq: 1,
+        request_id: 0,
+        flags: 0,
+        temperature_kelvin: 340.0
+      })
+
+    epochs =
+      VoxelRegion.EpochChunk.merge(%{}, %{clean_cell_a => 42, damaged_cell => 9})
+
+    state =
+      %{
+        empty()
+        | seq: 15,
+          cv: header0.content_version,
+          source: VoxelRegion.TestSupport.Source,
+          source_state: source,
+          properties: properties,
+          overlay: overlay,
+          overlay_regions: overlay_regions,
+          damage: %{Damage.key(damaged_row) => damaged_row},
+          pages: %{
+            Pages.new()
+            | unit_damage: %{
+                Pages.cell_unit(:damage, damaged_cell) => MapSet.new([Damage.key(damaged_row)])
+              }
+          },
+          epochs: epochs,
+          instances: %{owner1 => %{definition_id: 1}, owner2 => %{definition_id: 1}},
+          prefabs: %{1 => %{presentation_bindings: %{}}},
+          thermal: %{config: %{"ambient_kelvin" => 293.15}, structures: %{}},
+          magic: %{anima: %{background_j_per_m3: 80.0, half_life_s: 60.0}},
+          anima: %{anima_cell => %{a_j: 12.5, at_us: 999}}
+      }
+      |> Map.merge(%{
+        macro_owners: %{
+          clean_cell_a => owner1,
+          clean_cell_b => owner2,
+          damaged_cell => owner1,
+          anima_cell => owner1
+        },
+        liquid_units: %{}
+      })
+      |> Payloads.cache_put({0, {0, 0, 0}}, bytes0, header0)
+      |> VoxelRegion.World.Canonical.index_macro_owners()
+
+    {cursor, _} = WindowSnapshot.freeze_properties(state, @box, compact_property_batch: true)
+    {prop_view, _} = transfer(cursor)
+
+    # 非归属且非灵炁的叠加格不应随属性游标搬运。
+    refute Map.has_key?(prop_view.overlay, {0, hd(unowned_cells)})
+    assert Map.has_key?(prop_view.overlay, {0, clean_cell_a})
+
+    {props_compact, _} = WindowSnapshot.build_properties(prop_view, @box, compact_property_batch: true)
+    {full_view, _} = transfer(WindowSnapshot.freeze(state, @box))
+    {:ok, full_plain, _} = WindowSnapshot.build(full_view, @box)
+    {:ok, full_compact, _} = WindowSnapshot.build(full_view, @box, compact_property_batch: true)
+
+    assert props_compact.preencoded_property_batch.stats.states == full_compact.preencoded_property_batch.stats.states
+    assert props_compact.preencoded_property_batch.stats.epochs == full_compact.preencoded_property_batch.stats.epochs
+    assert props_compact.preencoded_property_batch.stats.body_bytes == full_compact.preencoded_property_batch.stats.body_bytes
+
+    # 经统一线协议解码核对每一条属性状态与完整明文快照逐项等价。
+    decode_batch = fn batch ->
+      msg = %MmoContracts.Voxel.PropertyBatch{
+        identity: %{session_epoch: 1, scene_id: 2, scene_epoch: 3},
+        transaction_seq: batch.transaction_seq,
+        l0_min: batch.l0_min,
+        l0_max_exclusive: batch.l0_max_exclusive,
+        complete: batch.complete,
+        hp_enabled: 0,
+        digest: <<0::256>>,
+        thermal_enabled: 0,
+        ambient_kelvin: 0.0,
+        epochs: %{},
+        states: [],
+        preencoded_payload: batch.payload
+      }
+
+      {:ok, wire} = MmoContracts.Voxel.Codec.encode_m1(msg)
+      {:ok, decoded} = MmoContracts.Voxel.Codec.decode_m1(wire)
+      Enum.sort(decoded.states)
+    end
+
+    compact_bins = decode_batch.(props_compact.preencoded_property_batch)
+    full_bins = decode_batch.(full_compact.preencoded_property_batch)
+
+    expected_bins =
+      full_plain.property_states
+      |> Enum.map(fn row ->
+        {:ok, b} = MmoContracts.Voxel.Codec.encode({:voxel_property_state, row})
+        IO.iodata_to_binary(b)
+      end)
+      |> Enum.sort()
+
+    assert compact_bins == full_bins
+    assert compact_bins == expected_bins
+    assert Enum.any?(full_plain.property_states, &(&1.micro == {64, 72, 80} and &1.hp == 123.5))
+    assert Enum.any?(full_plain.property_states, &(&1.micro == {88, 96, 104} and &1.anima_j == 12.5))
+    assert Enum.any?(full_plain.property_states, &(&1.micro == {16, 24, 32} and &1.incarnation == 42 and &1.hp == 512.0))
+
+    {props_plain, _} = WindowSnapshot.build_properties(prop_view, @box, [])
+    assert Enum.sort_by(props_plain.property_states, &Damage.key/1) ==
+             Enum.sort_by(full_plain.property_states, &Damage.key/1)
+  end
+
+  test "Payloads.with_refined 与 Canopy.project 走归属者索引，不随同区无绑定城建宏格数线性暴涨且保留 ring 邻区实例" do
+    stone_owner = {1, 1}
+    tree_owner = {2, 1}
+    ring_owner = {3, 1}
+    far_nb_owner = {4, 1}
+    skin11 = MmoContracts.Voxel.Skins.uniform(11)
+    skin58 = MmoContracts.Voxel.Skins.uniform(58)
+
+    make_state = fn stone_count ->
+      stone_cells =
+        for i <- 0..(stone_count - 1),
+            into: %{},
+            do: {{1 + rem(i, 60), 1 + rem(div(i, 60), 60), 1 + div(i, 3600)}, stone_owner}
+
+      macros =
+        stone_cells
+        |> Map.put({2, 2, 60}, tree_owner)
+        |> Map.put({64, 5, 5}, ring_owner)
+        |> Map.put({70, 5, 5}, far_nb_owner)
+
+      %{
+        empty()
+        | seq: 7,
+          cv: 1,
+          instances: %{
+            stone_owner => %{definition_id: 1, parent_id: {0, 0}},
+            tree_owner => %{definition_id: 2, parent_id: {0, 0}},
+            ring_owner => %{definition_id: 1, parent_id: {0, 0}},
+            far_nb_owner => %{definition_id: 1, parent_id: {0, 0}}
+          },
+          prefabs: %{
+            1 => %{presentation_bindings: %{}},
+            2 => %{presentation_bindings: %{58 => 2}}
+          },
+          overlay: %{
+            {0, {2, 2, 60}} => {58, skin58},
+            {0, {64, 5, 5}} => {11, skin11}
+          }
+      }
+      |> Map.put(:macro_owners, macros)
+      |> VoxelRegion.World.Canonical.index_macro_owners()
+    end
+
+    sparse = make_state.(10)
+    dense = make_state.(8_000)
+    base_payload = %MmoContracts.Voxel.Payload{level: 0, region: {0, 0, 0}, cells: :binary.copy(<<0, 0>>, 66 * 66 * 66), format_version: 4}
+
+    {res_sparse, _} = Payloads.with_refined(sparse, base_payload)
+    {res_dense, _} = Payloads.with_refined(dense, base_payload)
+
+    assert Map.keys(res_dense.instances) |> Enum.sort() == [stone_owner, tree_owner, ring_owner]
+    assert res_dense.instances == res_sparse.instances
+    assert res_dense.canopy == %{{2, 2, 60} => {58, tree_owner, 2}}
+    assert res_dense.canopy == res_sparse.canopy
+
+    small = reductions(fn -> Payloads.with_refined(sparse, base_payload) end)
+    large = reductions(fn -> Payloads.with_refined(dense, base_payload) end)
+    assert large < small * 3 + 15_000, "with_refined 随无绑定城建宏格数线性暴涨: small=#{small} large=#{large}"
+  end
+
   defp transfer(cursor, view \\ %{}, max_words \\ 0) do
     case WindowSnapshot.next(cursor) do
       :done ->

@@ -16,6 +16,7 @@ defmodule VoxelRegion.World.Edits do
 
   @max_level VoxelRegion.Spatial.max_level()
   @region VoxelRegion.Spatial.region_size()
+  true = @region == 64
 
   def valid_region?({x, y, z}, step) when is_integer(x) and is_integer(y) and is_integer(z) do
     Enum.all?([x, y, z], fn value ->
@@ -78,27 +79,53 @@ defmodule VoxelRegion.World.Edits do
     end
   end
 
-  @doc "装页批量写入 overlay 与 overlay_regions：不判脏、不逐格清缓存（由 `Pages.install` 按批去重失效）。"
-  def put_overlay_loaded(state, level, cells) do
-    Enum.reduce(cells, state, fn {cell, value}, s ->
-      if Map.get(s.overlay, {level, cell}) == value do
-        s
-      else
-        regions = Payloads.region_keys([{level, cell}])
+  @doc "装页批量写入 overlay 与 overlay_regions：不判脏、不逐格清缓存（由 `Pages.install` 按批去重失效）；直接写入 overlay 并按区域 C 级并集合并，避免逐格复制 World 状态与中间 map。"
+  def put_overlay_loaded(state, _level, cells) when map_size(cells) == 0, do: state
 
-        Enum.reduce(
-          regions,
-          %{s | overlay: Map.put(s.overlay, {level, cell}, value)},
-          fn key, acc ->
-            %{
-              acc
-              | overlay_regions:
-                  Map.update(acc.overlay_regions, key, MapSet.new([cell]), &MapSet.put(&1, cell))
-            }
-          end
-        )
-      end
-    end)
+  def put_overlay_loaded(state, level, cells) do
+    {overlay, buckets} =
+      Enum.reduce(cells, {state.overlay, %{}}, fn {{x, y, z} = cell, value}, {ov, buckets} ->
+        key = {level, cell}
+
+        if Map.get(ov, key) == value do
+          {ov, buckets}
+        else
+          ov = Map.put(ov, key, value)
+          rx = bsr(x, 6)
+          ry = bsr(y, 6)
+          rz = bsr(z, 6)
+          lx = band(x, 63)
+          ly = band(y, 63)
+          lz = band(z, 63)
+
+          buckets =
+            if lx > 0 and lx < 63 and ly > 0 and ly < 63 and lz > 0 and lz < 63 do
+              Map.update(buckets, {level, {rx, ry, rz}}, [cell], &[cell | &1])
+            else
+              Enum.reduce(bsr(x - 1, 6)..bsr(x + 1, 6), buckets, fn rxi, acc ->
+                Enum.reduce(bsr(y - 1, 6)..bsr(y + 1, 6), acc, fn ryi, acc2 ->
+                  Enum.reduce(bsr(z - 1, 6)..bsr(z + 1, 6), acc2, fn rzi, acc3 ->
+                    Map.update(acc3, {level, {rxi, ryi, rzi}}, [cell], &[cell | &1])
+                  end)
+                end)
+              end)
+            end
+
+          {ov, buckets}
+        end
+      end)
+
+    if map_size(buckets) == 0 do
+      state
+    else
+      overlay_regions =
+        Enum.reduce(buckets, state.overlay_regions, fn {rkey, list}, acc ->
+          set = MapSet.new(list)
+          Map.update(acc, rkey, set, &MapSet.union(&1, set))
+        end)
+
+      %{state | overlay: overlay, overlay_regions: overlay_regions}
+    end
   end
 
   # 粗层格由 L0 写逐级归约而来，授权写集只记 L0 宏格。

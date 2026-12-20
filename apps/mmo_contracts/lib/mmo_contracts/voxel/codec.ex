@@ -105,6 +105,37 @@ defmodule MmoContracts.Voxel.Codec do
     end
   end
 
+  @doc """
+  直接编码未受损常态归属整宏格（`granularity = 0`、`request_id = 0`、`flags = 0`）的 `0x7E` 线记录，
+  与 `encode({:voxel_property_state, t})` 逐字节等价；避免窗口属性快照为十万级归属宏格构造中间 Elixir Map。
+  """
+  def encode_default_macro_property_state(
+        seq,
+        mx,
+        my,
+        mz,
+        epoch,
+        birth,
+        occurrence,
+        material,
+        hp,
+        defense,
+        digest,
+        temp_k,
+        anima_rest_j
+      ) do
+    temperature = if temp_k == nil, do: <<>>, else: <<temp_k::float-64>>
+
+    {anima_flag, anima} =
+      if anima_rest_j == nil,
+        do: {0, <<>>},
+        else: {16, <<anima_rest_j::float-64, 0::64, anima_rest_j::float-64>>}
+
+    <<0x7E, 0::64, seq::64, mx::signed-64, my::signed-64, mz::signed-64, 0::8, epoch::64,
+      birth::64, occurrence::32, material::16, hp::float-64, hp::float-64, defense::float-64,
+      digest::binary-size(32), anima_flag::8, temperature::binary, anima::binary>>
+  end
+
   @doc "新增 M1 Voxel envelope；既有 R6 入口和内嵌字节不变。Hello 61 起大体积 PropertyBatch 自动经 kind 7 透明 zlib 传输。"
   def encode_m1(%Voxel.PropertyBatch{preencoded_payload: {:zlib, raw_bytes, compressed}} = msg)
       when is_integer(raw_bytes) and raw_bytes > 0 and raw_bytes <= @max_property_batch_raw_bytes and

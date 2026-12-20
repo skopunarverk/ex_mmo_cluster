@@ -17,6 +17,7 @@ defmodule VoxelRegion.World.Closure do
       {:mechanism_tick, 2},
       {:prepare, 2},
       {:adopt_liquid, 2},
+      {:adopt_liquid, 3},
       {:prepare_intent, 2},
       {:prepared_intent, 4},
       {:publish_properties, 2},
@@ -208,6 +209,8 @@ defmodule VoxelRegion.World.Closure do
 
   # 预备之后的有限液体接纳（`adopt_liquid_regions`）只先读 L0 区域及其邻页；确有待接纳水源时再动态挂闸补齐粗层祖页。
   defp seeds(state, {:prepare, keys}), do: {prepare_keys(state, keys), []}
+
+  defp seeds(state, {:adopt_liquid, _token, regions}), do: seeds(state, {:adopt_liquid, regions})
 
   defp seeds(state, {:adopt_liquid, regions}) do
     if VoxelRegion.World.Liquids.liquid_enabled?(state) and
