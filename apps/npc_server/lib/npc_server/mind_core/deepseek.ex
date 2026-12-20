@@ -46,7 +46,8 @@ defmodule NpcServer.MindCore.DeepSeek do
           id: String.t(),
           name: String.t(),
           arguments: {:ok, map()} | {:error, term()},
-          raw_arguments: String.t()
+          raw_arguments: String.t(),
+          extra_content: map() | nil
         }
 
   @type chat_reply :: %{
@@ -217,7 +218,12 @@ defmodule NpcServer.MindCore.DeepSeek do
 
     base =
       if tools != [] do
-        Map.put(base, :tools, Formats.for_api(tools))
+        formatted =
+          if gemini_model?(base.model),
+            do: Formats.for_gemini_api(tools),
+            else: Formats.for_api(tools)
+
+        Map.put(base, :tools, formatted)
       else
         base
       end
@@ -285,7 +291,12 @@ defmodule NpcServer.MindCore.DeepSeek do
         id: to_string(id),
         name: name,
         arguments: decoded,
-        raw_arguments: if(is_binary(raw_args), do: raw_args, else: Jason.encode!(raw_args))
+        raw_arguments: if(is_binary(raw_args), do: raw_args, else: Jason.encode!(raw_args)),
+        extra_content:
+          case Map.get(call, "extra_content") do
+            %{} = extra -> extra
+            _ -> nil
+          end
       }
     end)
   end
@@ -294,7 +305,13 @@ defmodule NpcServer.MindCore.DeepSeek do
 
   defp parse_fallback_usage(%{"prompt_tokens" => input, "completion_tokens" => output} = raw)
        when is_integer(input) and is_integer(output) do
-    base = %{input_tokens: input, output_tokens: output}
+    effective_output =
+      case Map.get(raw, "total_tokens") do
+        total when is_integer(total) and total > input + output -> total - input
+        _ -> output
+      end
+
+    base = %{input_tokens: input, output_tokens: effective_output}
 
     case Map.get(raw, "prompt_cache_hit_tokens") ||
            get_in(raw, ["prompt_tokens_details", "cached_tokens"]) do
@@ -407,11 +424,16 @@ defmodule NpcServer.MindCore.DeepSeek do
   defp build_assistant_message(reply) do
     api_calls =
       Enum.map(reply.tool_calls, fn tc ->
-        %{
+        call = %{
           "id" => tc.id,
           "type" => "function",
           "function" => %{"name" => tc.name, "arguments" => tc.raw_arguments}
         }
+
+        case Map.get(tc, :extra_content) do
+          %{} = extra -> Map.put(call, "extra_content", extra)
+          _ -> call
+        end
       end)
 
     msg = %{
@@ -507,6 +529,11 @@ defmodule NpcServer.MindCore.DeepSeek do
   defp json_safe(val) when is_boolean(val) or is_nil(val), do: val
   defp json_safe(val) when is_atom(val), do: Atom.to_string(val)
   defp json_safe(val), do: val
+
+  defp gemini_model?(model) when is_binary(model),
+    do: String.starts_with?(String.downcase(model), "gemini")
+
+  defp gemini_model?(_), do: false
 
   defp format_reason(atom) when is_atom(atom), do: Atom.to_string(atom)
   defp format_reason({code, detail}), do: "#{code}: #{inspect(detail)}"

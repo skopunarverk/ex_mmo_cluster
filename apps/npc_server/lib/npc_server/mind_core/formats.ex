@@ -184,6 +184,54 @@ defmodule NpcServer.MindCore.Formats do
   def for_api(other), do: other
 
   @doc """
+  在 `for_api/1` 的基础上派生满足 Google Gemini OpenAI 兼容端点约束的工具表：
+  1. 将非标准 `"$def"` 与 `"#/$def/..."` 规范化为 JSON Schema 标准 `"$defs"` 与 `"#/$defs/..."`；
+  2. 对 `"$defs"` 定义体内的对象属性，若其 schema 直接指向 `"#/$defs/..."`（如 `repeat.body`），
+     将其从 `"required"` 中移除以解除 Gemini 拒绝的必填自引用循环（运行时仍由 `Accept.accept/6` 强校验）。
+  """
+  @spec for_gemini_api(term()) :: term()
+  def for_gemini_api(tools) do
+    tools
+    |> for_api()
+    |> normalize_gemini_schema(false)
+  end
+
+  defp normalize_gemini_schema(list, in_defs?) when is_list(list),
+    do: Enum.map(list, &normalize_gemini_schema(&1, in_defs?))
+
+  defp normalize_gemini_schema(schema, in_defs?) when is_map(schema) do
+    mapped =
+      Map.new(schema, fn
+        {"$def", defs} ->
+          {"$defs", normalize_gemini_schema(defs, true)}
+
+        {"$defs", defs} ->
+          {"$defs", normalize_gemini_schema(defs, true)}
+
+        {"$ref", "#/$def/" <> rest} ->
+          {"$ref", "#/$defs/" <> rest}
+
+        {k, v} ->
+          {k, normalize_gemini_schema(v, in_defs?)}
+      end)
+
+    if in_defs? and is_map(Map.get(mapped, "properties")) and is_list(Map.get(mapped, "required")) do
+      props = mapped["properties"]
+
+      relaxed_required =
+        Enum.reject(mapped["required"], fn prop_name ->
+          match?(%{"$ref" => "#/$defs/" <> _}, Map.get(props, prop_name))
+        end)
+
+      Map.put(mapped, "required", relaxed_required)
+    else
+      mapped
+    end
+  end
+
+  defp normalize_gemini_schema(other, _in_defs?), do: other
+
+  @doc """
   离线校验工具列表或 JSON Schema 是否完全满足 DeepSeek `/beta` 严格模式约束。
   返回 `[]` 表示零违例；否则返回描述所有违例路径与原因的字符串列表。
   """

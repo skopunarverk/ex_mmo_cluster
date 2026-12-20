@@ -172,7 +172,7 @@ defmodule NpcServer.Http do
 
   `endpoint.key` 是 `NpcServer.Secret`（`NpcServer.Registry` 在读运行环境时包好），本函数是唯一取出它的地方：
   在拼请求头的那一刻按 `auth` 写成鉴权头——缺省 `authorization: Bearer <key>`，`auth: :x_api_key` 时为 `x-api-key: <key>`
-  （Anthropic Messages 形状的入口）。endpoint 可带 `headers`（`[{名, 值}]`，都是小写字符串，不放敏感值）附加在鉴权头之后。
+  （Anthropic Messages 形状的入口），`auth: :x_goog_api_key` 时为 `x-goog-api-key: <key>`（Gemini Decisions API）。endpoint 可带 `headers`（`[{名, 值}]`，都是小写字符串，不放敏感值）附加在鉴权头之后。
   `content-type: application/json` 总由本函数带上，调用方不必写进 `headers`。
   endpoint 带 `cacertfile`（PEM 路径）时 https 请求只信这个 CA 文件（见 moduledoc）。
 
@@ -312,7 +312,9 @@ defmodule NpcServer.Http do
   defp instance(lane, "http"), do: Map.fetch!(@instances, {lane, :http1})
 
   # 鉴权头：key 只在这里取出（`NpcServer.Secret`）。缺省 Bearer（OpenAI 形状入口、Jev、LLM 大脑）；
-  # Anthropic Messages 形状的写作入口由 `Life.Reflection.Writer` 标 `auth: :x_api_key`。
+  # Anthropic Messages 形状的写作入口由 `Life.Reflection.Writer` 标 `auth: :x_api_key`；
+  # Gemini Decisions API 入口由 `Registry` 标 `auth: :x_goog_api_key`。
   defp auth_header(%{auth: :x_api_key, key: key}), do: {"x-api-key", Secret.reveal(key)}
+  defp auth_header(%{auth: :x_goog_api_key, key: key}), do: {"x-goog-api-key", Secret.reveal(key)}
   defp auth_header(%{key: key}), do: {"authorization", "Bearer " <> Secret.reveal(key)}
 end

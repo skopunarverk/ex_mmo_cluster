@@ -85,7 +85,11 @@ defmodule NpcServer.Registry do
   # 一次 Jev 请求的超时（毫秒）。选择是秒级决策（离线实验 4,076 次里最慢 3.12 秒），不沿用给 LLM 定的 60 秒缺省。
   @jev_timeout_ms 10_000
   # 选择位置（Jev）每种入口形状的模型名在哪个运行环境变量里（`jev_model_env/1` 与 `jev_endpoint/0` 共用）。
-  @jev_model_env %{answers: "TYPESAFE_MODEL", openai: "NPC_JEV_MODEL"}
+  @jev_model_env %{
+    answers: "TYPESAFE_MODEL",
+    openai: "NPC_JEV_MODEL",
+    gemini_decisions: "NPC_JEV_MODEL"
+  }
   @life_llm_limit 60
 
   @type spec :: %{
@@ -527,17 +531,23 @@ defmodule NpcServer.Registry do
 
   @doc """
   选择位置（Jev）的模型名在哪个运行环境变量里，由 `NPC_JEV_API` 的值 `api` 定（`nil` 即没写）：不写、`answers`、`typesafe` →
-  `"TYPESAFE_MODEL"`；`openai`、`openai-completions` → `"NPC_JEV_MODEL"`；其余 raise `ArgumentError`（不猜、不退回 TypeSafe；
-  消息只点变量名与合法值，不带原值）。登记时建 Jev endpoint 与花费额度启动时核价目表都按这一份规则。
+  `"TYPESAFE_MODEL"`；`openai`、`openai-completions`、`gemini_decisions`、`gemini-decisions` → `"NPC_JEV_MODEL"`；
+  其余 raise `ArgumentError`（不猜、不退回 TypeSafe；消息只点变量名与合法值，不带原值）。
+  登记时建 Jev endpoint 与花费额度启动时核价目表都按这一份规则。
   """
   @spec jev_model_env(String.t() | nil) :: String.t()
   def jev_model_env(api), do: Map.fetch!(@jev_model_env, jev_api(api))
 
   defp jev_api(api) when api in [nil, "answers", "typesafe"], do: :answers
   defp jev_api(api) when api in ["openai", "openai-completions"], do: :openai
+  defp jev_api(api) when api in ["gemini_decisions", "gemini-decisions"], do: :gemini_decisions
 
   defp jev_api(_),
-    do: raise(ArgumentError, "NPC_JEV_API 只接受 answers / openai（不猜，也不退回 TypeSafe）")
+    do:
+      raise(
+        ArgumentError,
+        "NPC_JEV_API 只接受 answers / openai / gemini_decisions（不猜，也不退回 TypeSafe）"
+      )
 
   defp restart(name, cid, scene_id, spawn, {module, profile}) do
     stop(cid)
@@ -660,6 +670,20 @@ defmodule NpcServer.Registry do
     case jev_api(System.get_env("NPC_JEV_API")) do
       :answers ->
         typesafe_endpoint()
+
+      :gemini_decisions ->
+        endpoint = %{
+          api: :gemini_decisions,
+          auth: :x_goog_api_key,
+          url: System.fetch_env!("NPC_JEV_URL"),
+          key: secret_env!("NPC_JEV_KEY"),
+          model: System.fetch_env!(@jev_model_env.gemini_decisions),
+          timeout_ms: @jev_timeout_ms,
+          lane: :interactive
+        }
+
+        Logger.info("npc_jev_endpoint api=gemini_decisions model=#{endpoint.model}")
+        endpoint
 
       :openai ->
         endpoint = %{

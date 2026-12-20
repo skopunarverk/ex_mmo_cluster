@@ -16,10 +16,13 @@ defmodule NpcServer.Jev do
   候选次序原样进请求体。
   endpoint: `%{url:, key:, model:, lane: 可选, cacertfile: 可选}`，`key` 是 `NpcServer.Secret`。
 
-  ## 两种入口形状（`endpoint.api`）
+  ## 三种入口形状（`endpoint.api`）
 
-  - `:answers`（缺省，TypeSafe System One）：一问一答的 JSON，`questions` 里带选项与判据，应答是
-    `answers.activity.{choice,confidence}`。中断与 harm 护栏都只支持这一种。
+  - `:answers`（缺省，TypeSafe System One）：一问一答的 JSON，`questions` 里带选项与判据，顶层上下文键为 `state`，应答是
+    `answers.activity.{choice,confidence}`。中断与 harm 护栏支持本形状与 `:gemini_decisions`。
+  - `:gemini_decisions`（Google Gemini Decisions API，`POST .../v1beta/decisions`，如 `gemini-decision-2`）：与 `:answers`
+    共享同一份 `questions` 与 `answers` 契约，区别仅在于顶层上下文键为 `input`、鉴权头为 `x-goog-api-key`、不附带
+    TypeSafe 长上下文头，且 `usage` 为 `total_input_tokens` / `total_output_tokens`。
   - `:openai`（OpenAI 兼容 chat completions，例如本机的 deepseek）：system 只放固定的输出契约，user 是 `state` 后接问法与判据
     （易变的问题放在最后，让同一角色的各次请求共享缓存前缀，见 `openai_body/4` 的注释），
     应答取 `choices[0].message.content` 里的 JSON `{"choice", "confidence", "reason"}`。**只有选择位置用它**
@@ -109,15 +112,17 @@ defmodule NpcServer.Jev do
   def body(endpoint, profile, situation, planned_action \\ nil) do
     case api(endpoint) do
       :openai -> openai_body(endpoint, profile, situation, planned_action)
+      :gemini_decisions -> gemini_decisions_body(endpoint, profile, situation, planned_action)
       _ -> answers_body(endpoint, profile, situation, planned_action)
     end
   end
 
   defp api(%{api: :openai}), do: :openai
+  defp api(%{api: :gemini_decisions}), do: :gemini_decisions
   defp api(_endpoint), do: :answers
 
-  # TypeSafe System One 形状：一问（可选两问）的 JSON。
-  defp answers_body(endpoint, profile, situation, planned_action) do
+  # TypeSafe System One 与 Gemini Decisions 共用的问题与输入构造（仅顶层字段名 state vs input 不同）。
+  defp questions_and_state(profile, situation, planned_action) do
     questions = %{
       activity: %{
         type: "choice",
@@ -143,7 +148,19 @@ defmodule NpcServer.Jev do
     state =
       if planned_action, do: situation <> " Planned action: " <> planned_action, else: situation
 
+    {questions, state}
+  end
+
+  # TypeSafe System One 形状：一问（可选两问）的 JSON。
+  defp answers_body(endpoint, profile, situation, planned_action) do
+    {questions, state} = questions_and_state(profile, situation, planned_action)
     %{model: endpoint.model, state: state, questions: questions}
+  end
+
+  # Gemini Decisions API 形状：与 TypeSafe 共用 questions / answers 契约，上下文键名为 `input`。
+  defp gemini_decisions_body(endpoint, profile, situation, planned_action) do
+    {questions, input} = questions_and_state(profile, situation, planned_action)
+    %{model: endpoint.model, input: input, questions: questions}
   end
 
   # OpenAI 兼容 chat completions：system 只放固定不变的输出契约；user 先放 state，问法与选项排在最后。

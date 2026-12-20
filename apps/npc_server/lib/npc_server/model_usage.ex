@@ -145,6 +145,18 @@ defmodule NpcServer.ModelUsage do
        when is_integer(input) and input >= 0 and is_integer(output) and output >= 0,
        do: %{input_tokens: input, output_tokens: output}
 
+  # Gemini Decisions API（`POST /v1beta/decisions`）：只计输入 token，输出恒为 0。
+  defp usage(:gemini_decisions, %{"total_input_tokens" => input} = usage)
+       when is_integer(input) and input >= 0 do
+    case Map.get(usage, "total_output_tokens", 0) do
+      output when is_integer(output) and output >= 0 ->
+        %{input_tokens: input, output_tokens: output}
+
+      _ ->
+        nil
+    end
+  end
+
   # Messages 的普通输入不含缓存读取与写入，输出已包含推理。
   defp usage(:messages, %{"input_tokens" => input, "output_tokens" => output} = usage)
        when is_integer(input) and input >= 0 and is_integer(output) and output >= 0 do
@@ -163,10 +175,18 @@ defmodule NpcServer.ModelUsage do
     end
   end
 
-  # Chat Completions 的缓存命中已包含在提示 token 中。DeepSeek 给出同一分项的顶层字段。
+  # Chat Completions 的缓存命中已包含在提示 token 中。DeepSeek 给出同一分项的顶层字段；
+  # Gemini OpenAI 兼容端点不把思考 token 计入 `completion_tokens`，但会汇总到 `total_tokens`，
+  # 故 `total_tokens > prompt_tokens + completion_tokens` 时按 `total_tokens - prompt_tokens` 计完整输出。
   defp usage(:openai, %{"prompt_tokens" => input, "completion_tokens" => output} = usage)
        when is_integer(input) and input >= 0 and is_integer(output) and output >= 0 do
-    counts = %{input_tokens: input, output_tokens: output}
+    effective_output =
+      case Map.get(usage, "total_tokens") do
+        total when is_integer(total) and total > input + output -> total - input
+        _ -> output
+      end
+
+    counts = %{input_tokens: input, output_tokens: effective_output}
 
     case chat_cache_tokens(usage) do
       cached when is_integer(cached) and cached >= 0 ->
