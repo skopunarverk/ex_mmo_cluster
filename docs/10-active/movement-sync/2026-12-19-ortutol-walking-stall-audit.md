@@ -354,9 +354,9 @@ python .demo/observe/ortutol-walk-fix-20261220/audit_handoff_inputs.py .demo/obs
 
 当前诊断退出非零表示上述已保留的证据缺口，不与实际路线完成或驱动退出 0 混为一谈。
 
-## 公网 2-vCPU 发版实测闭合（`r1` → `r2` → `r3`）
+## 公网 2-vCPU 发版实测闭合（`r1` → `r2` → `r3` → `r4`）
 
-以下为上线生产服务器（`192.144.200.208`，2 vCPU / 8 GiB，两 Scene `X=41` 拓扑）后的连续迭代与完整 88 段（`1,845.923 m`）公网闭环证据；历次失败轮次原样保留。完整发布明细同时见 `../Voxim/Docs/Playtest/release-20261220-qinglan.md`。
+以下为上线生产服务器（`192.144.200.208`，2 vCPU / 8 GiB，两 Scene `X=41` 拓扑）后的连续迭代与公网实测证据；历次失败与中断轮次均原样保留。完整发布明细同时见 `../Voxim/Docs/Playtest/release-20261220-qinglan.md`。
 
 | 轮次 / 版本 | 服务端提交 / 镜像 | 客户端提交 / 版本 | 实测结果 | 暴露问题与处置 |
 |---|---|---|---|---|
@@ -364,6 +364,8 @@ python .demo/observe/ortutol-walk-fix-20261220/audit_handoff_inputs.py .demo/obs
 | `public-city-long-03` (`r2`) | `2aa3fa89` / `20261220-qinglan-r2` | `d684b3f3` / `20261220-qinglan-r2` | 接入 18/18 完成（`53.084s`，0 崩溃），未执行 88 段 | 客户端崩溃闭合；但双核冷滑窗仍达 **12.49–13.38s**（`leg 9 = 9.532s`）。日志与 WSL 微基准定位出 5 项双核服务端残余瓶颈。 |
 | `public-city-long-04` (`r3`) | `e6d90d5f` / `20261220-qinglan-r3` | `d684b3f3` / `20261220-qinglan-r2` | 青岚登录 `36s`（`W00 e2e=326ms`），600s 停止未离青岚 | 地图卡片标题折行使「传送」按钮下移至 `(1226, 312)` 致点击落空；奥尔图托尔保持 100% 冷态。 |
 | **`public-city-long-05` (`r3`)** | **`e6d90d5f` / `20261220-qinglan-r3`** | **`d684b3f3` / `20261220-qinglan-r2`** | **冷接入 19/19（`38.131s`）+ 原 88/88 路线（`1,845.923 m`，`239.199s`）一次走通** | **0 崩溃、0 腿超时、0 ACK 误差、0 `predicted=0`；32 个滑窗 p50 `580.7 ms`（较改前 11–23s 降 20×+）；诚实检出 `W17`/`W31` 两次 `180–229 ms` 短边界停顿与冷传送 60s 揭幕超时残余项。** |
+| `public-city-long-06` (`r4`) | `64e85648` / `20261220-qinglan-r4` | `d684b3f3` / `20261220-qinglan-r2` | 冷青岚登录 `47.629s` ready / `48.733s` done（`feed_sent 233.5 ms`、`pulls=1` `9.1 ms`），未离青岚 | 0 ms 鼠标点击未触发地图按钮 hover；600s `bounded_stop`，奥尔图托尔保持 100% 冷态。 |
+| **`public-city-long-07` (`r4`)** | **`64e85648` / `20261220-qinglan-r4`** | **`d684b3f3` / `20261220-qinglan-r2`** | **冷奥尔图托尔 `relocated 29.746s` / `progress 98.0%`；冷接入 19/19（`36.085s`）+ 主路线前 21/88（`53.965s`）全程 `0` 停顿（第 22 段窗口失焦中断）** | **S1–S4 全部兑现：空页查询 `258 → 0`、`feed_input` `4,842ms → 0.09–27.1ms`、冷传送 345 区 details `23.8s → 4.00s`、`access/route` 0 停顿（`max_zero_disp 0.0ms`）；同时暴露出被遮蔽的下一层瓶颈（真页 `stage_us 19.67s` + 每窗 `33.9 MiB` `PropertyBatch` zlib 压缩 `1.8–2.9s`）。** |
 
 ### `r3` 服务端 5 项双核瓶颈根因修复（提交 `e6d90d5f`）
 
@@ -389,13 +391,35 @@ python .demo/observe/ortutol-walk-fix-20261220/audit_handoff_inputs.py .demo/obs
   2. **冷态长距信标传送揭幕超时**：`ortutol_plaza` 冷传送 `W01 e2e = 14.165 s`、`relocated = 34.127 s`，仍于 `60.017 s` 触发 `travel.loading_timeout`（`progress = 0.845`，`60.624 s` 揭幕完成）。
   3. **未验证范围**：音频静音未测、macOS 旧版不兼容未测、多人并发与公网三 Scene 移交未测。
 
+### `r4` 服务端 4 项残余根因修复与公网实测（提交 `64e85648`）
+
+针对 `r3` 暴露的 4 个热点（空心邻区 `with_existing_details` 125k 扫表、空页重复 DB 读、524 次串行 `{:window_input, ...}` GenServer.call 阻塞、`put_structure_loaded`/空缓存失效开销），按极简/DRY/SSOT 实施 S1–S4（零协议/kernel 变更，客户端保持 `r2`）：
+
+1. **S1 邻区 1-格边界探测 + `:maps.fold`**：`Payloads.with_existing_details/2`（`level: 0`）与 `span_macro_owners/2` 复用单一尾递归边界探测 `probe_x/y/z` + `:maps.fold`（`reduce_neighbor_span/5`），邻区表规模大于 1-格边界（面 4096 / 边 64 / 角 1）时只探测边界格；中心区直接消费，`span_attachments/2` 改用 `:maps.fold`；同步修复 `Log.checkpoint_input/1` 补入 `:refined_region_owners`（WSL 微基准空心+6 密邻：`59 ms → 4.6 ms`，`12.7×`）。
+2. **S2 持久化页键索引 `persisted_pages`**：`Pages.persisted_keys/1` 与 `PageStore`/`OverlayLog.File` 精确双射；`restore_pages/1` 一次性载入已持久化页集合，`PageCut.published/3` 与 `World.init` 的 `PageCut.publish_now/1` 原子增量更新；`PageLoad.resolve_missing/2` 与 `resolve_need/5` 直接将已知未持久化空页标为驻留，零 DB 空读。
+3. **S3 只读 ETS 窗口快照视图**：`World` 拥有 `:protected, read_concurrency: true` ETS 表 `snapshot_ets`（`:collision` / `:properties` 子键），`WindowSnapshot.freeze_view/3` 与 `freeze_properties_view/3` 发布视图，`CanonicalFeed` 以单次 `:ets.lookup` 替代 65–524 次串行 `GenServer.call`，于 `:window_finished` 与订阅者/feed `:DOWN` 时回收，并删除失效的 `:window_input` 分支。
+4. **S4 结构装载快路径与空缓存短路**：`Canonical.put_structure_loaded/3` 以 C 层 `Map.merge`/`MapSet.union` 跳过 `Pages.mark`；`Pages.invalidate_keys/2` 与 `PageLoad.invalidate_payload/2` 在缓存与在途快照为空时跳过 L1..L5 粗层展开。
+
+- **最小红绿与独立审查**：4 项最小反例改前红、改后绿（`window_snapshot_test.exs:864`、`page_on_demand_test.exs:1100`、`collision_source_test.exs:673`、`page_stage_bulk_test.exs:226`），`mix compile --warnings-as-errors` 0 警告；独立只读审查查出并修复 2 项阻塞（`world.ex:1808` `publish_now` 补更新 `persisted_pages`、`log.ex:377` 补 `:refined_region_owners`）。
+- **上线与切换证据（`.demo/observe/ortutol-release-20261220-r4/`）**：
+  - 镜像 `voxim-server:20261220-qinglan-r4`（远端 OCI ID `sha256:50565580948da0f9837ae7467a2c9d1f1f19e2c9979b7753677398aaff66b02a`），于 `2026-12-20T15:39:42Z` 无回滚切换（耗时 `84.01s`，restarts=0、OOM=false、4 份停机校验备份于 `/data/voxim_qinglan/releases/20261220-qinglan-r4/backup-20261220T153839Z/`）。
+- **公网实测（`public-city-long-06` + `public-city-long-07`）**：
+  - **S1–S4 在真实双核公网全数兑现**：
+    - 空页 `voxel_page_load_round`（`rows=0`）：`r3` `258` 轮（`4,241` 页、`17.39s`）→ **`r4` `0 / 72` 轮（100% 消除）**；
+    - `CanonicalFeed` `feed_input`：`r3` `W00 4,842 ms` + 滑窗 `462–1,688 ms` → **`r4` 全 12 个奥尔图托尔窗 `0.09–27.11 ms`（12 窗合计 `70.99 ms`）**；
+    - 冷传送 345 区 `voxel_payload_details` 合计：`r3` `23.8 s` → **`r4` `4.00 s`（`6.0×`）**；
+    - 冷奥尔图托尔信标传送：`relocated` **`34.127s → 29.746s`（`-4.38s`）**，60s 进度 **`84.5% → 98.0%`**（仍于 `60.005s` 擦边触发 `travel.loading_timeout`，`60.616s` 揭幕完成，FPS 91）。
+  - **步行与资源**：`public-city-access-07`（19/19，`285.447 m`，`36.085s`，均速 `7.910 m/s`）与 `public-city-route-07` 前 21/88 段（`428.535 m`，`53.965s`，均速 `7.941 m/s`）共 `5,396` 持键样本实现 **`0` 停顿（`max_zero_disp_dur_ms = 0.0 ms`）、`0` `predicted=0`、`0.0 m` ACK 误差、`0` `>100ms` 帧间隔**；第 22 段因游戏窗口失去前台焦点由 `normal_walk.py` 安全中止（`route-07` 保留为未完成，不冒称 88/88 通过）。服务端 79 样本：`restarts=0`、`oom=false`、容器 `[error]=0`、`memory_current 775.6–3,193.6 MiB`、`memory_peak 3,352.5 / 4,600 MiB`、`quic_port_20003_endpoints` 恒 `2`；结束后 0 残留进程、本机 UDP 114。
+  - **新暴露的下一层瓶颈（此前被 S1–S4 遮蔽）**：
+    1. **冷传送真实非空页 `stage_us = 19.67 s`（190 页、`decode = 8.16 s`）**：S2 清除空页后，190 个真实奥尔图托尔城建页的 `Pages.put_unit`/`index_loaded` 仍是冷传送 `29.7s` 的主要耗时。
+    2. **每滑窗全量 `33.9 MiB` `PropertyBatch` 预编码与 zlib 压缩（`1.8–2.9 s/窗`、`W00 11.04 s`）**：虽 `feed_input` 已降至 `0.1 ms`、`properties_us` 已降至 `0.03 ms`，但 `Observation.compact_property_snapshot/3` 每换窗仍将 `~100k states + ~1.0M epochs`（`33.9 MiB`）重编码并以默认 zlib 压缩至 `~4.0 MiB`，使 `W07=3.87s` / `W08=3.66s` 仍紧贴 4s 提前量。
+
 ### 复现与产物位置
 
-- 服务端 `r3` 单元测试（WSL）：
+- 服务端 `r3` / `r4` 最小单元测试（WSL）：
   ```bash
-  cd /mnt/d/hemifuture/ex_mmo_cluster/apps/voxel_region && mix test test/voxel_region/page_stage_bulk_test.exs test/voxel_region/window_snapshot_test.exs test/voxel_region/prepare_liquid_paging_test.exs test/voxel_region/liquid_adoption_signature_test.exs test/voxel_region/collision_source_test.exs test/voxel_region/canonical_materialization_test.exs test/voxel_region/world_residency_test.exs test/voxel_region/canopy_test.exs && mix test test/serve_offload_test.exs --no-start
-  cd /mnt/d/hemifuture/ex_mmo_cluster/apps/mmo_contracts && mix test
+  cd /mnt/d/hemifuture/ex_mmo_cluster/apps/voxel_region && mix test test/voxel_region/window_snapshot_test.exs test/voxel_region/page_on_demand_test.exs test/voxel_region/collision_source_test.exs test/voxel_region/page_stage_bulk_test.exs test/voxel_region/page_load_context_test.exs test/voxel_region/simulation_io_failure_test.exs test/voxel_region/simulation_progress_test.exs
   ```
 - 产物位置：
-  - 服务端 `r3` 构建/预传/切换证据：`.demo/observe/ortutol-release-20261220-r3/`
-  - 客户端 `public-city-long-05` 汇总、日志、采样与截图：`../Voxim/Saved/Playtest/release-20261220-qinglan/public-city-long-05/observed-summary.json`、`../Voxim/Saved/Playtest/release-20261220-qinglan/public-city-route-05/`、`../Voxim/Captures/Playtest/release-20261220-qinglan/public-city-long-05-*.png`
+  - 服务端 `r3` / `r4` 构建、预传与切换证据：`.demo/observe/ortutol-release-20261220-r3/`、`.demo/observe/ortutol-release-20261220-r4/`
+  - 客户端 `public-city-long-05`（`r3` 88/88）与 `public-city-long-06`/`long-07`（`r4`）汇总、日志、采样与截图：`../Voxim/Saved/Playtest/release-20261220-qinglan/public-city-long-{05,06,07}/`、`../Voxim/Captures/Playtest/release-20261220-qinglan/public-city-long-{05,06,07}-*.png`
