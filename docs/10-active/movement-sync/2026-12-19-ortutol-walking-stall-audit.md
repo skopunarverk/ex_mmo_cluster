@@ -353,3 +353,49 @@ python .demo/observe/ortutol-walk-fix-20261220/audit_handoff_inputs.py .demo/obs
 ```
 
 当前诊断退出非零表示上述已保留的证据缺口，不与实际路线完成或驱动退出 0 混为一谈。
+
+## 公网 2-vCPU 发版实测闭合（`r1` → `r2` → `r3`）
+
+以下为上线生产服务器（`192.144.200.208`，2 vCPU / 8 GiB，两 Scene `X=41` 拓扑）后的连续迭代与完整 88 段（`1,845.923 m`）公网闭环证据；历次失败轮次原样保留。完整发布明细同时见 `../Voxim/Docs/Playtest/release-20261220-qinglan.md`。
+
+| 轮次 / 版本 | 服务端提交 / 镜像 | 客户端提交 / 版本 | 实测结果 | 暴露问题与处置 |
+|---|---|---|---|---|
+| `public-city-long-02` (`r1`) | `a8768d9e` / `20261220-qinglan` | `96237795` / `20261220-qinglan` | 接入 9/18 段后崩溃，原 88 段未执行 | ① 首个冷滑窗 `6.230s` 致 `2.182s` 空气墙停步；② `FMmoPrediction::RelocationWaits()` 跨 Scene 传送后未清理陈旧 `Relocation` 触发空指针崩溃（同源触发 60s `relocated=false`）。 |
+| `public-city-long-03` (`r2`) | `2aa3fa89` / `20261220-qinglan-r2` | `d684b3f3` / `20261220-qinglan-r2` | 接入 18/18 完成（`53.084s`，0 崩溃），未执行 88 段 | 客户端崩溃闭合；但双核冷滑窗仍达 **12.49–13.38s**（`leg 9 = 9.532s`）。日志与 WSL 微基准定位出 5 项双核服务端残余瓶颈。 |
+| `public-city-long-04` (`r3`) | `e6d90d5f` / `20261220-qinglan-r3` | `d684b3f3` / `20261220-qinglan-r2` | 青岚登录 `36s`（`W00 e2e=326ms`），600s 停止未离青岚 | 地图卡片标题折行使「传送」按钮下移至 `(1226, 312)` 致点击落空；奥尔图托尔保持 100% 冷态。 |
+| **`public-city-long-05` (`r3`)** | **`e6d90d5f` / `20261220-qinglan-r3`** | **`d684b3f3` / `20261220-qinglan-r2`** | **冷接入 19/19（`38.131s`）+ 原 88/88 路线（`1,845.923 m`，`239.199s`）一次走通** | **0 崩溃、0 腿超时、0 ACK 误差、0 `predicted=0`；32 个滑窗 p50 `580.7 ms`（较改前 11–23s 降 20×+）；诚实检出 `W17`/`W31` 两次 `180–229 ms` 短边界停顿与冷传送 60s 揭幕超时残余项。** |
+
+### `r3` 服务端 5 项双核瓶颈根因修复（提交 `e6d90d5f`）
+
+1. **批量装页快路径**：`Canonical.put_*_loaded`、`Edits.put_overlay_loaded/3` 与 `Pages.snapshot_chunk/3` 消除装页期间逐格 60-key map 拷贝与废弃脏标记（WSL 65k 格：`stage_macro` 200ms → 68ms、`stage_overlay` 99ms → 74ms；公网 2,748 次 `voxel_page_stage` p50 `0.4 ms` / p95 `32.9 ms`）。
+2. **可抢占延迟属性构造**：`CanonicalFeed` 将延迟 `WindowSnapshot.build_properties/3` 移入受监控子任务，新滑窗到达立即终止过时任务、清理延迟 `{:property_worker, _, _}` 并按原 FIFO 发送 `S1+1..S2` 增量，不再阻塞下一滑窗。
+3. **属性冻结与编码裁剪**：`WindowSnapshot.freeze_properties/3` 裁剪覆盖表、跳过无用索引，`MmoContracts.Voxel.Codec.encode_default_macro_property_state/13` 提供未损毁宏格直编路径（WSL 65k 格：`build_props` 572ms → 227ms）。
+4. **干液体快速判定与 `liquid_checked` 透传**：`Payloads.region_materials/3` 跳过整区完整解包，仅收集液体覆盖计算摘要；`Liquids.adopt_liquid_regions_with_checked/2` + `PageLoad` 透传并在编辑/失效时清除（WSL 65k 覆盖：`104ms → 10ms`；公网 431 次 `adopt_us` p50 `0.0 ms` / p95 `0.1 ms` / max `71.6 ms`）。
+5. **索引化 Canopy / Details 与分批 HTTP 缺页**：`Canopy.candidates/2` 与 `Payloads.span_macro_owners/3` 改走 `macro_region_owners`/`macro_owner_cells` 索引（消除 125k 双扫），`World.serve/2` 缺页按 8 个 region 分批（公网 2,436 次 `voxel_serve_prepare` p50 `0.0 ms` / p95 `72.9 ms`）。
+
+红绿验证与独立审查：`voxel_region` 66/66、`mmo_contracts` 404/404、`mix compile --warnings-as-errors` 0 警告；独立只读审查发现并全部补红绿修复 3 项阻塞问题（`liquid_checked` 编辑/湿态/冷缺失陈旧、液体基线掩码丢失、`CanonicalFeed` 抢占后迟到消息滞留邮箱）及 5 项非阻塞改进。
+
+### `public-city-long-05` 公网关键实测数据与残余项
+
+- **路线与移动行为**：
+  - `public-city-access-05`：19/19 段、`289.165 m`、`38.131 s`（平均 `7.583 m/s`），`2,290` 持键样本 `predicted=0` 为 `0`，`>=150ms` 静止 `0` 次，`747` 条 ACK 误差恒 `0`。
+  - `public-city-route-05`（未改动 `route-plan.json`，SHA256 `e38e6a5bb5661b3dd1f907db8efa86a3c41976117c308d3d020ef58df31eb60b`）：**88/88 段、`1,845.923 m`、`239.199 s`**（平均 `7.717 m/s`，最长单段 `5.084 s`），`14,362` 持键样本 `predicted=0` 为 `0`，`4,302` 条 ACK（全会话 `10,017` 条）`max_raw_err_m = 0.000000000`、`max_replay_delta_m = 0.000000000`、`substituted` 增量 `0`。
+  - 客户端帧间隔（`24,051` 帧）：`p50 = 9.12 ms`、`p95 = 14.86 ms`、`p99 = 35.42 ms`、`p99.9 = 68.86 ms`、`max = 110.73 ms`。
+- **滑窗与资源表现**：
+  - 全 32 个奥尔图托尔滑窗（`W02..W33`）：服务端 `stream_request→stream_sent` **`min 230.9 ms` / `p50 580.7 ms` / `p95 3,579.6 ms` / `max 3,688.3 ms`**；客户端全 33 窗 `B3 window_resident`：`resident_ms max = 0.009 ms`、`apply_ms p50 = 0.380 ms / max = 0.887 ms`。
+  - 服务端 116 个资源样本：`restarts=0`、`oom=false`、cgroup `memory_events` 全 0、容器日志 `[error]` 为 `0`；`memory_current` `833.1 → 峰 3,517.2 → 末 2,123.4 MiB`（`memory_peak = 3,916.5 / 4,600.0 MiB`）、`cpu_single_core` p50 `63.3%` / max `154.9%`、`quic_port_20003_endpoints` 恒为 `2`；客户端 UDP `147 → 145` 回到基线，零残留进程。
+- **诚实保留的残余项与未验证项**：
+  1. **2/32 滑窗尾延迟微顿**：`W17`（`3,688.3 ms`，Leg 38）与 `W31`（`3,579.6 ms`，Leg 82）两次西行进入 `{{19,4,-22},{22,7,-19}}` 时，双核宿主机叠加 HTTP 预取 `voxel_page_stage`（448–498 ms）与热核步进竞争，导致到达 `x = 1296.005`（`1280 + 16m` 内缩边界）时各短停 **`229.2 ms`（14 tick）与 `180.0 ms`（11 tick）** 后平滑续行（其余 30/32 滑窗 0 停顿）。
+  2. **冷态长距信标传送揭幕超时**：`ortutol_plaza` 冷传送 `W01 e2e = 14.165 s`、`relocated = 34.127 s`，仍于 `60.017 s` 触发 `travel.loading_timeout`（`progress = 0.845`，`60.624 s` 揭幕完成）。
+  3. **未验证范围**：音频静音未测、macOS 旧版不兼容未测、多人并发与公网三 Scene 移交未测。
+
+### 复现与产物位置
+
+- 服务端 `r3` 单元测试（WSL）：
+  ```bash
+  cd /mnt/d/hemifuture/ex_mmo_cluster/apps/voxel_region && mix test test/voxel_region/page_stage_bulk_test.exs test/voxel_region/window_snapshot_test.exs test/voxel_region/prepare_liquid_paging_test.exs test/voxel_region/liquid_adoption_signature_test.exs test/voxel_region/collision_source_test.exs test/voxel_region/canonical_materialization_test.exs test/voxel_region/world_residency_test.exs test/voxel_region/canopy_test.exs && mix test test/serve_offload_test.exs --no-start
+  cd /mnt/d/hemifuture/ex_mmo_cluster/apps/mmo_contracts && mix test
+  ```
+- 产物位置：
+  - 服务端 `r3` 构建/预传/切换证据：`.demo/observe/ortutol-release-20261220-r3/`
+  - 客户端 `public-city-long-05` 汇总、日志、采样与截图：`../Voxim/Saved/Playtest/release-20261220-qinglan/public-city-long-05/observed-summary.json`、`../Voxim/Saved/Playtest/release-20261220-qinglan/public-city-route-05/`、`../Voxim/Captures/Playtest/release-20261220-qinglan/public-city-long-05-*.png`
