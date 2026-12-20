@@ -53,7 +53,7 @@ apps/*/test-results/
 *.exe
 *.pdb
 
-# Not part of the server image (except compile-time official fine64 prefabs)
+# 排除服务端镜像不需要的目录，保留编译期官方预制件清单与原文。
 clients/
 .worktrees/
 scripts/
@@ -64,5 +64,6 @@ deploy/gameplay/*
 deploy/gameplay/qinglan/*
 !deploy/gameplay/qinglan/prefabs/
 deploy/gameplay/qinglan/prefabs/*
-!deploy/gameplay/qinglan/prefabs/fine64_*.vxpd
+!deploy/gameplay/qinglan/prefabs/manifest.json
+!deploy/gameplay/qinglan/prefabs/*.vxpd
 .demo/

@@ -56,7 +56,8 @@ COPY mix.exs mix.lock ./
 COPY config config
 COPY apps apps
 COPY rel rel
-COPY deploy/gameplay/qinglan/prefabs/fine64_*.vxpd deploy/gameplay/qinglan/prefabs/
+# 官方 Fine 目录由 manifest 冻结；编译时读取清单中的每份 VXPD 后判定叶类型。
+COPY deploy/gameplay/qinglan/prefabs/manifest.json deploy/gameplay/qinglan/prefabs/*.vxpd deploy/gameplay/qinglan/prefabs/
 
 ARG HEX_MIRROR=https://repo.hex.pm
 ARG CARGO_REGISTRIES_CRATES_IO_INDEX
