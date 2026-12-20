@@ -441,13 +441,41 @@ python .demo/observe/ortutol-walk-fix-20261220/audit_handoff_inputs.py .demo/obs
     - 仍于 `60.008 s` 擦边触发 `travel.loading_timeout`（`relocated=true, progress=0.962`，`60.610 s` 揭幕完成，FPS 94）：实测日志定位后半程 `34.5 s` 的主因为冷 HTTP 344 区 `voxel_payload_encode` 合计 **`20.09 s` CPU**（墙钟 `17:08:51.7..17:09:31.1 = 39.32 s`，线载 `15.24 MiB`），其中 **`L1`（`6.12s`）+ `L2`（`7.14s`）+ `L3`（`3.51s`）粗层占 `16.77 s`（`83.5%`）**，单区最高达 `911.5 ms`（`L3 {2,0,-3}` `581.8 KiB`）。
   - **服务端资源与诚实异常记录**：105 采样，`restarts=0`、`oom=false`、`memory_current 667.0–3,462.1 MiB`、`memory_peak 3,711.3 / 4,600 MiB`、`cpu_single_core max 151.9%`、`quic_port_20003_endpoints` 恒 `2`；容器日志检出 **`5` 条 `mob_world_unavailable`（`:timeout` on `material_snapshot`）**，均发生在冷页/峰值滑窗期间，未导致重启或玩家停顿，已如实记录待后续治理。
 
+### `r6` 冷信标 `<60s` 零超时收口：流式粗层编码与装页/热唤醒减负（提交 `f56e4127`）
+
+针对 `r5` `public-city-long-08` 暴露的最后两段冷信标耗时（前半程 `World` 装页 `stage_us = 14.74 s` + `Thermal.touch_loaded` 扫 39 万静息水格；后半程 344 区 HTTP `L1–L3` 粗层 `Structure` 三重 `54 MiB` 展平拷贝 + 默认 zlib 耗时 `16.77 s`），按极简/DRY/SSOT 实施 `r6`（零协议/kernel 变更，客户端保持 `r2`）：
+
+1. **零展平 `Structure` / `Payload` `iodata` + DirtyCpu 流式 SIMD `zlib-rs` & MD5**：
+   - `MmoContracts.Voxel.Structure.encode_iodata/1` 与 `Payload.encode_iodata/4` 保持结构网格引用为 `iodata`，消除每粗层区 `3 × 54 MiB` 中间大二进制分配与拷贝；`Structure.valid?/1` 改为零列表分配尾递归校验；`Codec.pack_encoded_payload/8` 提取单一 VXR4..VXRF 头封装真值（DRY）。
+   - `voxim_projection` 启用离线缓存内的 `flate2` `zlib-rs` SIMD 后端，新增 64 KiB 连续块合并的 `ProjectionNative.zlib_md5_iodata/2`（DirtyCpu NIF），单趟流式完成 RFC-1321 MD5 前 8 字节哈希与 RFC-1950 level-6 压缩（不膨胀公网 3.7 Mbps 带宽线字节）；`Payloads.encode_input/2` 对带 `structure` 的粗层载荷走该流式路径（WSL 51–53 MiB `L2/L3` 粗层编码 `236–278 ms → 155–158 ms`，线长反降 `4–6 KiB`）。
+2. **装页批度、老年代堆下界与静息水格热唤醒快路径**：
+   - `PageLoad` 暂存批度由 `64 KiB / 16 行` 提升至 `256 KiB / 64 行`，`World.start_link/1` 配置 `min_heap_size: 1_048_576` / `min_bin_vheap_size: 524_288`（~8 MB 年轻代），减少冷装页期间全表 HAMT 路径节点过早晋升 `old_heap`（WSL 奥尔图托尔全量装页 `World` 峰值堆由 `79.47M → 66.22M words`）。
+   - `Canonical.put_liquid_loaded/2` 单区正量快路径与 `Edits.put_overlay_loaded/3` 增量 `Map.merge` 替代逐格 `Map.put`；`Thermal.touch_loaded/2` 对非气候区免去逐行 `Damage.macro/1` + `Climate.at/2` 分配，并对 `phase_energy_j > 0` 的静息液态水格（奥尔图托尔 `390,247 / 391,256` 行）代数短路 `phase_change_due?`（WSL `touch_loaded` `1,343 ms → 537–704 ms`）。
+3. **单归属 `RefinedSlots` O(1) 缓存与纯碰撞快照瘦身**：
+   - `RefinedSlots` 构造时单趟缓存单一归属者（99% 微格），使 `owners/1` 与 `owners_into/2` 在单归属格上 O(1) 零二进制重扫；`WindowSnapshot.freeze_view(..., include_properties: false)` 邻区边界改调 `owners_into/2` 且不再向 `snapshot_ets` 深拷贝 `:properties` 目录与 `:food_receipts`。
+
+- **最小红绿验证**：先补 `mmo_contracts/payload_test.exs`、`voxel_region/page_stage_bulk_test.exs`、`voxel_region/window_snapshot_test.exs` 最小反例（确认改前红、改后绿）与 Rust `streaming_md5_and_zlib_sink_match_rfc1321_and_enforce_capacity` 单测；`cargo test --lib --offline` **8/8**、`mmo_contracts` `payload_test.exs` **9/9**、`voxel_region` `page_stage_bulk_test.exs` + `window_snapshot_test.exs` + `lazy_payload_cache_test.exs` **34/34**，`--warnings-as-errors` 0 警告。
+- **上线与切换证据（`.demo/observe/ortutol-release-20261220-r6/`）**：
+  - 镜像 `voxim-server:20261220-qinglan-r6`（本地 `sha256:a61273a6…`、远端 OCI `sha256:f14f0ed615337996cea49c034e080ed6b9ba6415ee9f257cacf837a68d21c657`；`image.tgz` `109,329,663 B`），于 **`2026-12-20T23:43:49Z` 无回滚切换成功**（耗时 `81.0 s`，容器 `fa011ecad7b4…`，`restarts=0`、`oom=false`，4 份停机校验备份位于 `/data/voxim_qinglan/releases/20261220-qinglan-r6/backup-20261220T234229Z/`）。
+- **公网实测（`public-city-long-09`，PID `5972`）——冷信标 `<60s` 零超时 + 全路线零停顿双闭环**：
+  - **冷青岚登录与冷奥尔图托尔信标传送双双零超时**：
+    - 冷青岚登录：`ready = 36.210 s` / **`done = 37.311 s`**（较 `r5` `49.457 s` 缩短 **`12.15 s`**，FPS 172）；
+    - 冷奥尔图托尔信标传送（2.0 km）：`view_override` **`16.457 s → 11.710 s`（`-4.75 s`）**，`relocated` **`25.450 s → 19.791 s`（`-5.66 s`，累计较 `r2` `46.38 s` 缩短 `26.59 s`）**，`ready = 56.112 s`（`progress = 0.999`），`reveal = 56.624 s`，**`done = 57.231 s`（`progress = 1.000`，`travel.loading_timeout` 计数 = `0`，FPS 124）**！
+    - 服务端冷信标拆解（`23:45:44..23:46:48`）：空页 `page_load_round` 维持 `0 / 131`；真实页装页轮次由 `66 → 36` 轮，`stage_us` 由 **`14.74 s → 10.83 s`（`-3.91 s`）**；`W00` `feed_sent` 降至 `8.53 s`；冷 HTTP 355 区 `L1+L2+L3` 粗层编码 CPU 由 `16.77 s`（344 区，单区峰值 `911.5 ms`）降至 **`12.55 s`（355 区，单区峰值降至 `306.2 ms`，削峰 `3.0×`）**。
+  - **完整 19/19 接入 + 88/88 主路线复测零停顿保持**：
+    - `public-city-access-09`：**19/19**、`285.367 m`、`37.988 s`（均速 `7.512 m/s`），`2,276` 持键样本 **`0` 停顿（`stalls_ge_150ms = 0`）、`0` `predicted=0`、`701` 条 ACK 误差恒 `0`**；
+    - `public-city-route-09`：**88/88**、`1,845.923 m`、`234.082 s`（均速 **`7.886 m/s`**，最长单段 `5.058 s`），`14,038` 持键样本（合计 `16,314` 样本 / `2,131.29 m`）实现 **`0` 停顿（`stalls_ge_150ms = 0`、`max_zero_disp_dur_ms = 0.0 ms`）、`0` `predicted=0`、`4,161` 条 ACK 误差恒 `0`、`substituted_delta = 0`**；帧间隔 `p50 = 7.71 ms`（~130 FPS）、`p95 = 13.68 ms`、`p99 = 29.63 ms`、`max = 105.84 ms`；`0` 崩溃/断言/ensure。
+  - **32 个奥尔图托尔滑窗（`W01..W32`）**：`sum_ms` **`min 646.0 ms / p50 1,471.2 ms / p95 3,675.8 ms / max 3,700.0 ms`**，**`>4,000 ms` 为 `0 / 32`**。
+  - **服务端资源与残余项定位**：93 采样，`restarts=0`、`oom=false`、`memory_current 665.1–3,219.6 MiB`、`memory_peak 3,791.5 / 4,600 MiB`、`cpu_single_core max 145.6%`、`quic_port_20003_endpoints` 恒 `2`，结束后正常菜单退出、0 残留进程。奥尔图托尔（`scene_id: 2`）全程 `0` 错误；容器 5 条 `mob_world_unavailable` 均来自青岚野外刷怪点（`scene_id: 1`）：4 条发生于冷青岚登录期 `23:45:15..16`（首次热域激活 `voxel_thermal_prepare rebuild_us = 1,728.8 ms` 叠加野外未驻留页按需装页 `3.64 s`，超出 `SceneServer.Mob.Runtime.read/4` 为保护刷怪 tick 设定的 `500 ms` 硬超时上限并显式记录），1 条发生于 `23:48:45` 青岚退页后野外刷怪重装页期间；属 `Mob.Runtime` 既定有界只读探针超时日志，不影响玩家会话与刷怪下一周期恢复。
+
 ### 复现与产物位置
 
-- 服务端 `r3` / `r4` / `r5` 最小单元测试（WSL）：
+- 服务端 `r3`..`r6` 最小单元测试（WSL）：
   ```bash
-  cd /mnt/d/hemifuture/ex_mmo_cluster/apps/voxel_region/native/voxim_projection && cargo test --lib
-  cd /mnt/d/hemifuture/ex_mmo_cluster/apps/voxel_region && mix test --no-start test/page_stage_bulk_test.exs test/window_snapshot_test.exs test/epoch_chunk_test.exs
+  cd /mnt/d/hemifuture/ex_mmo_cluster/apps/voxel_region/native/voxim_projection && cargo test --lib --offline
+  cd /mnt/d/hemifuture/ex_mmo_cluster/apps/mmo_contracts && mix test --no-start test/mmo_contracts/payload_test.exs
+  cd /mnt/d/hemifuture/ex_mmo_cluster/apps/voxel_region && mix test --no-start test/page_stage_bulk_test.exs test/window_snapshot_test.exs test/lazy_payload_cache_test.exs test/epoch_chunk_test.exs
   ```
 - 产物位置：
-  - 服务端 `r3` / `r4` / `r5` 构建、预传与切换证据：`.demo/observe/ortutol-release-20261220-r3/`、`.demo/observe/ortutol-release-20261220-r4/`、`.demo/observe/ortutol-release-20261220-r5/`
-  - 客户端 `public-city-long-05`（`r3` 88/88）、`long-06`/`long-07`（`r4`）与 `long-08`（`r5` 88/88 零停顿）汇总、日志、采样与截图：`../Voxim/Saved/Playtest/release-20261220-qinglan/public-city-long-{05,06,07,08}/`、`../Voxim/Captures/Playtest/release-20261220-qinglan/public-city-long-{05,06,07,08}-*.png`
+  - 服务端 `r3`..`r6` 构建、预传与切换证据：`.demo/observe/ortutol-release-20261220-{r3,r4,r5,r6}/`
+  - 客户端 `public-city-long-05`（`r3` 88/88）、`long-06`/`long-07`（`r4`）、`long-08`（`r5` 88/88 零停顿）与 `long-09`（`r6` 冷信标 `57.231 s` 零超时 + 88/88 零停顿）汇总、日志、采样与截图：`../Voxim/Saved/Playtest/release-20261220-qinglan/public-city-long-{05,06,07,08,09}/`、`../Voxim/Captures/Playtest/release-20261220-qinglan/public-city-long-{05,06,07,08,09}-*.png`
