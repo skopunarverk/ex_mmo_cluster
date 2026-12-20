@@ -10,7 +10,9 @@ defmodule NpcServer.ServiceResidentsTest do
     assert MapSet.new(residents, &Map.fetch!(&1, "scene_id")) == MapSet.new([1, 2])
 
     for r <- residents do
-      assert {module, profile} = NpcServer.Registry.brain(Map.fetch!(r, "brain"), Map.fetch!(r, "params"))
+      assert {module, profile} =
+               NpcServer.Registry.brain(Map.fetch!(r, "brain"), Map.fetch!(r, "params"))
+
       assert is_atom(module) and is_map(profile)
     end
   end

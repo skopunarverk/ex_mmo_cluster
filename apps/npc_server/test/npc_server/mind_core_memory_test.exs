@@ -12,7 +12,7 @@ defmodule NpcServer.MindCoreMemoryTest do
   import ExUnit.CaptureLog
 
   alias NpcServer.Brain
-  alias NpcServer.MindCore.{Memory, Store}
+  alias NpcServer.MindCore.{Memory, MemoryLimiter, Store}
   alias NpcServer.Secret
 
   # 内存态 Hindsight 适配替身：实现与 `NpcServer.Life.Hindsight` 完全一致的函数签名，供离线精确断言。
@@ -121,6 +121,64 @@ defmodule NpcServer.MindCoreMemoryTest do
       },
       overrides
     )
+  end
+
+  defmodule SlowRecall do
+    def recall(cfg, desc, _now_ms) do
+      send(
+        Application.fetch_env!(:npc_server, :slow_recall_test),
+        {:route, self(), cfg.timeout_ms}
+      )
+
+      if desc[:tags] == ["actor:500"] do
+        {:ok, %{results: [%{"id" => "a", "text" => "Alice", "type" => "experience"}]}}
+      else
+        receive do
+          :release -> {:ok, %{results: []}}
+        end
+      end
+    end
+  end
+
+  test "交互自动召回默认缩短预算，显式超时覆盖整批，超时保留已完成路由并结束在途请求" do
+    start_supervised!({MemoryLimiter, max_inflight: 2, timeout_cooldown_ms: 5_000})
+    Application.put_env(:npc_server, :slow_recall_test, self())
+    on_exit(fn -> Application.delete_env(:npc_server, :slow_recall_test) end)
+
+    cfg = Memory.config(%{hindsight: %{adapter: SlowRecall}}, 101)
+    task = Task.async(fn -> Memory.recall(cfg, Store.new(), %{}, lane: :interactive) end)
+    assert_receive {:route, worker, timeout}
+    send(worker, :release)
+    assert {:ok, %{failed_routes: 0}} = Task.await(task)
+    assert timeout in 1..2000
+
+    cfg = Memory.config(%{hindsight: %{adapter: SlowRecall, recall_timeout_ms: 150}}, 101)
+
+    task =
+      Task.async(fn ->
+        Memory.recall(cfg, Store.new(), %{}, lane: :interactive, focus_actor: 500)
+      end)
+
+    assert_receive {:route, pid1, first}
+    assert_receive {:route, pid2, second}
+    assert first in 1..150 and second in 1..150
+    assert {:ok, %{failed_routes: 1, raw: [%{"text" => "Alice"}]}} = Task.await(task, 1_000)
+    refute Process.alive?(pid1) or Process.alive?(pid2)
+    assert %{inflight: 0, queued: 0, cooldowns: 1} = MemoryLimiter.observe()
+  end
+
+  test "主动记忆查询不把失真的 actor_id 当成无人物过滤" do
+    {:ok, pid} = StubHindsight.start_link()
+    StubHindsight.set_agent(pid)
+    on_exit(fn -> Application.delete_env(:npc_server, :test_stub_hindsight) end)
+    cfg = Memory.config(%{hindsight: %{adapter: StubHindsight}}, 101)
+
+    assert {:error, :invalid_actor_id} =
+             Memory.query_memory(
+               cfg,
+               %{"query" => "Alice", "actor_id" => 1.7779972667885287e19},
+               []
+             )
   end
 
   describe "1. Store 记忆游标与持久化兼容" do

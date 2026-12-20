@@ -1917,7 +1917,7 @@ defmodule NpcServer.Brain.MindCore do
 
         system_prompt =
           "You are replying briefly while continuing your current task without stopping. " <>
-            "Respond naturally in character using the #{reply_tool_name} tool once (reuse the speaker's conversation_id and target_id). " <>
+            "Respond naturally in character using the #{reply_tool_name} tool once (reuse conversation_id and set target_id to the incoming speaker_id). " <>
             "If the exchange has naturally wrapped up or you already gave the same greeting/farewell, stay silent (do not call #{reply_tool_name}); avoid repeating stock phrasing verbatim. " <>
             "Do not claim to stop working or promise actions you have not planned."
 
@@ -1939,17 +1939,20 @@ defmodule NpcServer.Brain.MindCore do
           operation: :mind_core_dialogue_reply,
           trigger: :answer_while_working,
           cid: cid,
-          max_tokens: 512,
+          max_tokens: 1024,
           reasoning_effort: "low",
           request: Map.get(profile, :request, &NpcServer.Http.request/2)
         ]
 
         case DeepSeek.chat_once(endpoint, messages, say_tools, chat_opts) do
-          {:ok, %{tool_calls: [%{name: ^reply_tool_name, arguments: {:ok, args}} | _]}} ->
-            {:ok, if(party?, do: Map.put(args, "channel", "party"), else: args)}
-
-          {:ok, _} ->
+          {:ok, %{tool_calls: []}} ->
             :silent
+
+          {:ok, %{tool_calls: calls}} ->
+            case Enum.find(calls, &(&1.name == reply_tool_name)) do
+              nil -> {:error, :unexpected_dialogue_tool}
+              call -> call.arguments
+            end
 
           {:error, reason} ->
             {:error, reason}
@@ -3640,18 +3643,31 @@ defmodule NpcServer.Brain.MindCore do
   defp normalize_dialogue_result(:silent, _fact), do: :silent
   defp normalize_dialogue_result({:error, reason}, _fact), do: {:error, reason}
 
-  defp normalize_dialogue_result({:ok, payload}, fact) when is_map(payload) do
-    text = payload |> field(:text, "") |> to_string() |> String.trim()
+  defp normalize_dialogue_result({:ok, payload}, %{data: data}) when is_map(payload) do
+    text = field(payload, :text)
 
-    if text == "" do
-      :silent
+    if is_binary(text) and String.trim(text) != "" do
+      # 此通道只能回复触发它的来话。即使失真值被序列化为整数，也不能换会话或把密语发给别人。
+      channel = data["channel"]
+      speaker = data["speaker_id"]
+
+      target =
+        case field(payload, :target_id, speaker) do
+          _ when channel == "whisper" -> speaker
+          nil -> 0
+          id when is_integer(id) -> id
+          _ -> speaker
+        end
+
+      {:ok,
+       %{
+         text: String.trim(text),
+         target_id: target,
+         conversation_id: data["conversation_id"],
+         channel: channel
+       }}
     else
-      fact_data = if is_map(fact && fact.data), do: fact.data, else: %{}
-      target_id = field(payload, :target_id) || field(fact_data, :speaker_id) || 0
-      conv_id = field(payload, :conversation_id) || field(fact_data, :conversation_id) || 0
-      channel = field(payload, :channel) || field(fact_data, :channel)
-
-      {:ok, %{text: text, target_id: target_id, conversation_id: conv_id, channel: channel}}
+      {:error, :invalid_say_text}
     end
   end
 

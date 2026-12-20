@@ -19,6 +19,7 @@ defmodule NpcServer.MindCore.Formats do
   @excluded_atom_names ["speak", "find_route"]
   @query_atom_names ["look", "survey", "inspect", "read_catalog", "query_balances"]
   @scalars ["string", "number", "integer", "boolean", "null"]
+  @large_int_id_fields ~w(conversation_id target_id actor_id entity_id entity_epoch incarnation owner instance)
   @region_bearing_sems [:source, :site, :route]
 
   @max_tree_depth 6
@@ -183,11 +184,16 @@ defmodule NpcServer.MindCore.Formats do
 
   def for_api(other), do: other
 
+  @doc "Gemini 以十进制字符串传输的 64 位标识字段。owner 与 instance 为含 birth 的整数对。"
+  @spec large_int_id_fields() :: [String.t()]
+  def large_int_id_fields, do: @large_int_id_fields
+
   @doc """
   在 `for_api/1` 的基础上派生满足 Google Gemini OpenAI 兼容端点约束的工具表：
   1. 将非标准 `"$def"` 与 `"#/$def/..."` 规范化为 JSON Schema 标准 `"$defs"` 与 `"#/$defs/..."`；
   2. 对 `"$defs"` 定义体内的对象属性，若其 schema 直接指向 `"#/$defs/..."`（如 `repeat.body`），
-     将其从 `"required"` 中移除以解除 Gemini 拒绝的必填自引用循环（运行时仍由 `Accept.accept/6` 强校验）。
+     将其从 `"required"` 中移除以解除 Gemini 拒绝的必填自引用循环（运行时仍由 `Accept.accept/6` 强校验）；
+  3. 标识的整数分支用字符串传输，避免 Struct 的 double 丢失低位。
   """
   @spec for_gemini_api(term()) :: term()
   def for_gemini_api(tools) do
@@ -211,6 +217,9 @@ defmodule NpcServer.MindCore.Formats do
         {"$ref", "#/$def/" <> rest} ->
           {"$ref", "#/$defs/" <> rest}
 
+        {name, field} when name in @large_int_id_fields ->
+          {name, field |> normalize_gemini_schema(in_defs?) |> gemini_id_schema()}
+
         {k, v} ->
           {k, normalize_gemini_schema(v, in_defs?)}
       end)
@@ -230,6 +239,30 @@ defmodule NpcServer.MindCore.Formats do
   end
 
   defp normalize_gemini_schema(other, _in_defs?), do: other
+
+  defp gemini_id_schema(%{"anyOf" => branches} = schema),
+    do: %{schema | "anyOf" => Enum.map(branches, &gemini_id_schema/1)}
+
+  defp gemini_id_schema(%{"items" => items} = schema),
+    do: %{schema | "items" => gemini_id_schema(items)}
+
+  defp gemini_id_schema(%{"type" => type} = schema) do
+    if "integer" in List.wrap(type) do
+      target =
+        if is_list(type),
+          do: Enum.map(type, &if(&1 == "integer", do: "string", else: &1)),
+          else: "string"
+
+      schema
+      |> Map.drop(["minimum", "maximum"])
+      |> Map.put("type", target)
+      |> Map.put("pattern", "^[0-9]+$")
+    else
+      schema
+    end
+  end
+
+  defp gemini_id_schema(schema), do: schema
 
   @doc """
   离线校验工具列表或 JSON Schema 是否完全满足 DeepSeek `/beta` 严格模式约束。

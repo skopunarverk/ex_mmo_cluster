@@ -13,10 +13,149 @@ defmodule NpcServer.MindCoreSayChannelTest do
 
   alias NpcServer.Brain.MindCore
   alias NpcServer.MindCore.Accept
+  alias NpcServer.Runtime
 
   @now %{day: 1, minute: 9 * 60}
   @cid 101
   @player 351_382_016_001
+  @conversation 17_779_972_667_885_287_842
+  @speaker 4_611_686_018_427_387_923
+
+  defp speech(channel) do
+    %{
+      channel: channel,
+      speaker_id: @speaker,
+      speaker_name: "玩家",
+      speaker_kind: 0,
+      target_id: @cid,
+      conversation_id: @conversation,
+      turn: 1,
+      text: "近来可好？"
+    }
+  end
+
+  defp dialogue_response(reason, calls, channel \\ 0) do
+    owner = self()
+
+    profile = %{
+      cid: @cid,
+      memory_store: nil,
+      tools: %{},
+      groups: [:dialogue],
+      outer_endpoint: %{url: "http://stub.local", model: "gemini-helium"},
+      jev_fn: fn _, _ -> :answer_while_working end,
+      outer_fn: fn store, _, _, _ -> {:ok, store} end,
+      request: fn _, payload ->
+        send(owner, {:reply_budget, payload.max_tokens})
+
+        {:ok,
+         %{"choices" => [%{"finish_reason" => reason, "message" => %{"tool_calls" => calls}}]}}
+      end
+    }
+
+    {[], state} = MindCore.handle_event({:heard, speech(channel)}, MindCore.init(profile))
+    assert_receive {:mind_core, _, {:jev, :fact_stop, _, _}} = ev
+    {_, state} = MindCore.handle_event(ev, state)
+    assert_receive {:mind_core, _, {:dialogue_done, result}} = done
+    assert_receive {:reply_budget, budget}
+    {cmds, state} = MindCore.handle_event(done, state)
+    refute state.workers.dialogue
+    {result, cmds, budget}
+  end
+
+  defp say_call(args), do: %{"function" => %{"name" => "say", "arguments" => args}}
+
+  test "失真浮点、错误整数与缺失会话号都不能改变来话会话，密语只回原说话人" do
+    for args <- [
+          %{"target_id" => 4.611686018427388e18, "conversation_id" => 1.7779972667885287e19},
+          %{
+            "target_id" => 0,
+            "conversation_id" => 17_779_972_667_885_287_000,
+            "channel" => "nearby"
+          },
+          %{}
+        ] do
+      call = say_call(Map.put(args, "text", "还好。"))
+
+      assert {{:ok, _},
+              [%{verb: :say, channel: 1, target_id: @speaker, conversation_id: @conversation}], _} =
+               dialogue_response("tool_calls", [call], 1)
+    end
+  end
+
+  test "附近回复保留显式广播，损坏的地址则取说话人，允许更多思考及中文工具参数" do
+    for {target, expected} <- [{nil, 0}, {4.611686018427388e18, @speaker}] do
+      call = say_call(%{"text" => "大家好", "target_id" => target})
+
+      assert {{:ok, _}, [%{channel: 0, target_id: ^expected, conversation_id: @conversation}],
+              1024} =
+               dialogue_response("stop", [call])
+    end
+  end
+
+  @tag :capture_log
+  test "未调用工具可沉默，损坏的调用、空白发言和异常结束必须可诊断" do
+    assert {:silent, [], _} = dialogue_response("stop", [])
+
+    for {reason, calls} <- [
+          {"tool_calls", []},
+          {"tool_calls", [say_call("{")]},
+          {"tool_calls", [say_call(%{"text" => " "})]},
+          {"tool_calls", [say_call(%{"text" => %{}})]},
+          {"stop", %{}},
+          {"content_filter", []},
+          {"length", []}
+        ] do
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {_, [], _} = dialogue_response(reason, calls)
+        end)
+
+      assert log =~ "npc_mind_core_dialogue_failed"
+    end
+  end
+
+  @tag :capture_log
+  test "Runtime 对话完成、拒收、沉默、超时、异常和进程退出均向 Body 撤销思考状态" do
+    for result <- [
+          {:ok, %{text: "好"}},
+          :silent,
+          {:error, :timeout},
+          {:error, :invalid_json},
+          :crash
+        ] do
+      profile = %{
+        memory_store: nil,
+        tools: %{},
+        groups: [:dialogue],
+        jev_fn: fn _, _ -> :answer_while_working end,
+        outer_fn: fn store, _, _, _ -> {:ok, store} end,
+        dialogue_fn: fn _, _ -> if result == :crash, do: exit(:forced), else: result end
+      }
+
+      runtime = Runtime.init({MindCore, profile}, %{cid: @cid})
+
+      try do
+        Runtime.handle_event({:heard, speech(0)}, runtime)
+        assert_receive {:npc_status_changed, %{thinking: true}}
+        assert_receive {:npc_status_changed, %{thinking: false}}
+
+        if match?({:ok, _}, result) do
+          assert_receive {:"$gen_cast", {:command, %{verb: :say, id: id}}}
+
+          Runtime.handle_event(
+            {:outcome, %{id: id, verb: :say, status: :rejected, reason: :invalid_command}},
+            runtime
+          )
+        end
+
+        refute Map.has_key?(Runtime.observe(runtime).mind_core.active_workers, :dialogue)
+      after
+        Process.unlink(runtime)
+        Process.exit(runtime, :kill)
+      end
+    end
+  end
 
   defp start_mind(extra) do
     profile =

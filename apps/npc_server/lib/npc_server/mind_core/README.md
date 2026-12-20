@@ -43,6 +43,25 @@ flowchart LR
 | `Executor` | L1 可恢复数据树执行器（`do_in_order`/`try_in_order`/`repeat`/`wait_seconds`/`do_listed`/`$result`/`sleep_until` 发 `step_done`、`go_idle` 按 `frame_id` 隔离） |
 | `DeepSeek` | 基于 `NpcServer.Http` + `ModelUsage` + `SpendBudget` 的原生 DeepSeek `/beta` strict 多轮客户端 |
 
+## Gemini 工具参数与边干边聊
+
+[Gemini FunctionCall.args](https://github.com/googleapis/googleapis/blob/master/google/ai/generativelanguage/v1beta/content.proto) 经 Struct 传输，
+[Value.number_value](https://protobuf.dev/reference/protobuf/google.protobuf/#value) 为 double。按 [ProtoJSON 的 64 位整数约定](https://protobuf.dev/programming-guides/json/#strings-for-int64)，
+只有 Gemini 在工具边界用十进制字符串传递 `Formats.large_int_id_fields/0` 指定的标识。动作句柄的 `owner` 和预制件 `instance` 是同构整数数组，
+首项 birth 为 u64，故两项一起传字符串。DeepSeek 严格表、内部整数、引用及多轮回放的原始参数保持原样。
+
+边干边聊只接纳对应的 `say` 或 `party_say`。回复沿用来话频道和会话，密语只回原说话人。正常结束且未调用工具时保持沉默。
+通过 `npc_mind_core_dialogue_failed`、`npc_mind_core_say_rejected` 和 `npc_mind_core_memory_recall_failed` 区分生成、投递和召回失败。
+Runtime 在 dialogue、Jev、outer 全部结束时通知 Body 清除思考状态。
+
+交互自动召回默认共用 2 秒（与交互 HTTP 取连接预算一致），显式 `hindsight.recall_timeout_ms` 优先。各路按剩余时间排队和请求，
+用 [Task.yield/2 与 Task.shutdown/2](https://hexdocs.pm/elixir/Task.html#yield/2) 在许可内终止超时请求，保留已返回的记忆与限流器冷却。
+后台与主动查询沿用原单次预算。
+
+WSL 在本目录运行 `mix test --no-start`，以终端 ExUnit 结果为证。Gemini、Jev、Hindsight 用替身，
+以真实大整数样本检查工具表、解码、Runtime 通知、发言命令和召回超时。带数据库的用例由测试 VM 自建自清，
+不覆盖线上模型或客户端显示。
+
 ## 验证入口（WSL Linux）
 
 ```bash

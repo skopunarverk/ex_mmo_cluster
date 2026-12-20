@@ -19,7 +19,7 @@ defmodule NpcServer.NpcGeminiCompatTest do
   @moduletag :t0
 
   alias NpcServer.{Http, Jev, KeepAliveStub, ModelUsage, Registry, Secret}
-  alias NpcServer.MindCore.{DeepSeek, Formats, G0, Store}
+  alias NpcServer.MindCore.{Accept, DeepSeek, Formats, G0, Store}
   alias NpcServer.SpendBudget.Config, as: SpendConfig
 
   defp with_env(vars, fun) do
@@ -184,6 +184,175 @@ defmodule NpcServer.NpcGeminiCompatTest do
                lane: :interactive
              } = profile.jev
     end)
+  end
+
+  @profile %{
+    groups: [:sense, :act, :attend, :build, :dialogue, :skill],
+    tools: %{1 => "Pickaxe"},
+    skills: %{travel: %{}}
+  }
+
+  defp params(tools, name) do
+    Enum.find(tools, &(&1["function"]["name"] == name))["function"]["parameters"]
+  end
+
+  defp atom_args(branches, name) do
+    branch = Enum.find(branches, &(&1["properties"]["atom"]["enum"] == [name]))
+    branch["properties"]["args"]["properties"]
+  end
+
+  test "Gemini 只改写标识的整数分支，保留可空、引用、说明、普通数值及 DeepSeek 表" do
+    tools = Formats.outer_tools(@profile)
+    gemini = Formats.for_gemini_api(tools)
+    strict = Formats.for_api(tools)
+
+    for name <- ["say", "party_say"], key <- ["conversation_id", "target_id"] do
+      assert params(gemini, name)["properties"][key]["type"] == ["string", "null"]
+      assert params(strict, name)["properties"][key]["type"] == ["integer", "null"]
+    end
+
+    for table <- [gemini, Formats.for_gemini_api(Formats.inner_tools())] do
+      assert params(table, "recall_memory")["properties"]["actor_id"]["type"] == [
+               "string",
+               "null"
+             ]
+    end
+
+    calls = params(gemini, "add_command")["properties"]["calls"]["items"]["anyOf"]
+    assert atom_args(calls, "say")["conversation_id"]["type"] == ["string", "null"]
+    assert atom_args(calls, "travel")["entity_id"]["type"] == ["string", "null"]
+    assert atom_args(calls, "get_target_status")["entity_epoch"]["type"] == "string"
+    assert atom_args(calls, "strike")["tool_id"]["type"] == "integer"
+    assert atom_args(calls, "strike")["target_id"]["type"] == ["string", "null"]
+    handle = atom_args(calls, "use_tool")["target"]["properties"]
+    assert handle["incarnation"]["type"] == "string"
+    assert handle["owner"]["items"]["type"] == "string"
+    assert handle["micro"]["items"]["type"] == "integer"
+
+    assert [%{"items" => %{"type" => "string"}}, %{"type" => "null"}] =
+             atom_args(calls, "prefab")["instance"]["anyOf"]
+
+    nodes = params(gemini, "write_experience")["$defs"]["node"]["anyOf"]
+    branches = atom_args(nodes, "say")["target_id"]["anyOf"]
+    assert Enum.any?(branches, &(&1["type"] == "string"))
+    assert Enum.any?(branches, &(&1["type"] == "null"))
+    refute Enum.any?(branches, &(&1["type"] == "integer"))
+    assert Enum.any?(branches, & &1["properties"]["$param"])
+    assert Enum.any?(branches, & &1["properties"]["$result"])
+
+    schema = %{"properties" => %{"entity_id" => %{"type" => "integer", "description" => "角色"}}}
+
+    assert %{"description" => "角色", "type" => "string"} =
+             Formats.for_gemini_api(schema)["properties"]["entity_id"]
+  end
+
+  defp chat_calls(calls, model \\ "gemini-helium") do
+    request = fn _, _ ->
+      tools =
+        for {name, args} <- calls, do: %{"function" => %{"name" => name, "arguments" => args}}
+
+      {:ok,
+       %{"choices" => [%{"finish_reason" => "tool_calls", "message" => %{"tool_calls" => tools}}]}}
+    end
+
+    assert {:ok, reply} =
+             DeepSeek.chat_once(%{model: model, url: "http://stub.local"}, [], [],
+               request: request
+             )
+
+    reply.tool_calls
+  end
+
+  test "Gemini 以十进制原样传回生产会话、玩家、NPC，嵌套指令可接纳，多轮重放保留原文" do
+    raw =
+      ~s({"target_id": "4611686018427387923", "conversation_id":"17779972667885287842","text":"007"})
+
+    say = Jason.decode!(raw)
+    actor = %{"entity_id" => "784326553994530816", "entity_epoch" => "17779972667885287842"}
+
+    command = %{
+      "what" => "跟上并打招呼",
+      "calls" => [
+        %{"atom" => "get_target_status", "args" => actor},
+        %{"atom" => "travel", "args" => Map.merge(actor, %{"x" => nil, "z" => nil})},
+        %{"atom" => "say", "args" => say}
+      ]
+    }
+
+    ref = %{"$result" => "seen", "path" => ["0", "entity_id"]}
+
+    tree = %{
+      "steps" => %{"do_in_order" => [%{"atom" => "say", "args" => %{say | "target_id" => ref}}]}
+    }
+
+    [nearby, party, recall, nested, experience] =
+      chat_calls([
+        {"say", raw},
+        {"party_say", say},
+        {"recall_memory", %{"actor_id" => "784326553994530816"}},
+        {"add_command", Jason.encode!(command)},
+        {"write_experience", tree}
+      ])
+
+    assert nearby.raw_arguments == raw
+
+    for call <- [nearby, party] do
+      assert {:ok,
+              %{
+                "target_id" => 4_611_686_018_427_387_923,
+                "conversation_id" => 17_779_972_667_885_287_842,
+                "text" => "007"
+              }} = call.arguments
+    end
+
+    assert {:ok, %{"actor_id" => 784_326_553_994_530_816}} = recall.arguments
+    assert {:ok, args} = nested.arguments
+
+    now = %{day: 1, minute: 0}
+
+    assert {:ok, store, %{id: id}} =
+             Accept.accept(Store.new(), :outer, "add_command", args, now, @profile)
+
+    [attention, travel, speech] = store.tree[id].calls
+
+    for step <- [attention, travel] do
+      assert step["args"]["entity_id"] === 784_326_553_994_530_816
+      assert step["args"]["entity_epoch"] === 17_779_972_667_885_287_842
+    end
+
+    assert {:ok, speech["args"]} === nearby.arguments
+
+    assert {:ok, %{"steps" => %{"do_in_order" => [step]}}} = experience.arguments
+    assert step["args"]["target_id"] == ref
+    assert step["args"]["conversation_id"] === 17_779_972_667_885_287_842
+
+    assert [%{arguments: {:ok, ^say}}] = chat_calls([{"say", raw}], "deepseek-chat")
+  end
+
+  test "Gemini 不舍入失真浮点或非整数，不改无关字段、null 和参数引用" do
+    args = %{
+      "conversation_id" => 1.7779972667885287e+19,
+      "target_id" => 42.0,
+      "entity_epoch" => 9_007_199_254_740_992.0,
+      "actor_id" => 2.5,
+      "entity_id" => "42e3",
+      "tool_id" => "7",
+      "owner" => ["17779972667885287842", "2"],
+      "instance" => nil,
+      "incarnation" => %{"$param" => "123"}
+    }
+
+    nested = Jason.encode!(%{"steps" => [%{"params" => args}]})
+
+    assert [%{arguments: {:ok, %{"steps" => [%{"params" => result}]}}}] =
+             chat_calls([{"add_command", nested}])
+
+    assert result === %{
+             args
+             | "target_id" => 42,
+               "entity_epoch" => 9_007_199_254_740_992,
+               "owner" => [17_779_972_667_885_287_842, 2]
+           }
   end
 
   test "MindCore.DeepSeek 多轮工具调用保留 extra_content，Gemini 模型转换 $defs 且计入思考 token" do

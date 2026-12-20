@@ -86,7 +86,7 @@ defmodule NpcServer.MindCore.DeepSeek do
     try do
       case ModelUsage.request(ep, payload, scope, request_fn) do
         {{:ok, response}, normalized_usage} when is_map(response) ->
-          parse_chat_response(response, normalized_usage)
+          parse_chat_response(response, normalized_usage, gemini_model?(ep.model))
 
         {{:ok, _other}, _usage} ->
           {:error, :malformed_response}
@@ -242,66 +242,103 @@ defmodule NpcServer.MindCore.DeepSeek do
     end
   end
 
-  defp parse_chat_response(%{"choices" => [%{"message" => %{} = msg} = choice | _]} = resp, usage) do
+  defp parse_chat_response(
+         %{"choices" => [%{"message" => %{} = msg} = choice | _]} = resp,
+         usage,
+         gemini?
+       ) do
     finish_reason = Map.get(choice, "finish_reason")
+    calls = Map.get(msg, "tool_calls")
 
-    if finish_reason == "length" do
-      {:error, {:truncated, "length"}}
-    else
-      tool_calls = parse_tool_calls(Map.get(msg, "tool_calls"))
-      final_usage = usage || parse_fallback_usage(Map.get(resp, "usage"))
+    cond do
+      finish_reason == "length" ->
+        {:error, {:truncated, finish_reason}}
 
-      {:ok,
-       %{
-         content: Map.get(msg, "content"),
-         reasoning_content: Map.get(msg, "reasoning_content"),
-         tool_calls: tool_calls,
-         finish_reason: finish_reason,
-         usage: final_usage
-       }}
+      finish_reason not in [nil, "stop", "tool_calls"] ->
+        {:error, {:finish_reason, finish_reason}}
+
+      finish_reason == "tool_calls" and calls in [nil, []] ->
+        {:error, :missing_tool_calls}
+
+      true ->
+        with {:ok, tool_calls} <- parse_tool_calls(calls, gemini?) do
+          {:ok,
+           %{
+             content: Map.get(msg, "content"),
+             reasoning_content: Map.get(msg, "reasoning_content"),
+             tool_calls: tool_calls,
+             finish_reason: finish_reason,
+             usage: usage || parse_fallback_usage(Map.get(resp, "usage"))
+           }}
+        end
     end
   end
 
-  defp parse_chat_response(_other, _usage), do: {:error, :malformed_response}
+  defp parse_chat_response(_other, _usage, _gemini?), do: {:error, :malformed_response}
 
-  defp parse_tool_calls(list) when is_list(list) do
-    Enum.with_index(list, 1)
-    |> Enum.map(fn {call, idx} ->
-      id = Map.get(call, "id") || "call_#{idx}"
-      func = Map.get(call, "function") || %{}
-      name = to_string(Map.get(func, "name", ""))
-      raw_args = Map.get(func, "arguments", "{}")
+  defp parse_tool_calls(nil, _gemini?), do: {:ok, []}
 
-      decoded =
-        case raw_args do
-          %{} = map ->
-            {:ok, map}
+  defp parse_tool_calls(list, gemini?) when is_list(list) do
+    list
+    |> Enum.with_index(1)
+    |> Enum.reduce_while({:ok, []}, fn
+      {%{"function" => %{"name" => name} = func} = call, idx}, {:ok, acc} when is_binary(name) ->
+        raw = Map.get(func, "arguments", "{}")
+        decoded = if is_binary(raw), do: Jason.decode(raw), else: {:ok, raw}
 
-          bin when is_binary(bin) ->
-            case Jason.decode(bin) do
-              {:ok, %{} = map} -> {:ok, map}
-              _ -> {:error, :invalid_arguments}
-            end
-
-          _ ->
-            {:error, :invalid_arguments}
-        end
-
-      %{
-        id: to_string(id),
-        name: name,
-        arguments: decoded,
-        raw_arguments: if(is_binary(raw_args), do: raw_args, else: Jason.encode!(raw_args)),
-        extra_content:
-          case Map.get(call, "extra_content") do
-            %{} = extra -> extra
-            _ -> nil
+        arguments =
+          case decoded do
+            {:ok, %{} = args} when gemini? -> {:ok, decode_gemini_ids(args)}
+            {:ok, %{} = args} -> {:ok, args}
+            _ -> {:error, :invalid_arguments}
           end
-      }
+
+        tool = %{
+          id: to_string(call["id"] || "call_#{idx}"),
+          name: name,
+          arguments: arguments,
+          raw_arguments: if(is_binary(raw), do: raw, else: Jason.encode!(raw)),
+          extra_content: if(is_map(call["extra_content"]), do: call["extra_content"])
+        }
+
+        {:cont, {:ok, [tool | acc]}}
+
+      _, _ ->
+        {:halt, {:error, :invalid_tool_calls}}
+    end)
+    |> case do
+      {:ok, calls} -> {:ok, Enum.reverse(calls)}
+      error -> error
+    end
+  end
+
+  defp parse_tool_calls(_, _gemini?), do: {:error, :invalid_tool_calls}
+
+  # 仅解码可执行副本。多轮回放保留原始参数及 Gemini 的思考签名。
+  defp decode_gemini_ids(value, id? \\ false)
+
+  defp decode_gemini_ids(map, _) when is_map(map) do
+    Map.new(map, fn {key, value} ->
+      {key, decode_gemini_ids(value, key in Formats.large_int_id_fields())}
     end)
   end
 
-  defp parse_tool_calls(_), do: []
+  defp decode_gemini_ids(list, id?) when is_list(list),
+    do: Enum.map(list, &decode_gemini_ids(&1, id?))
+
+  defp decode_gemini_ids(<<digit, _::binary>> = text, true) when digit in ?0..?9 do
+    case Integer.parse(text) do
+      {id, ""} -> id
+      _ -> text
+    end
+  end
+
+  defp decode_gemini_ids(value, true)
+       when is_float(value) and abs(value) <= 9_007_199_254_740_992 do
+    if Float.floor(value) == value, do: trunc(value), else: value
+  end
+
+  defp decode_gemini_ids(value, _), do: value
 
   defp parse_fallback_usage(%{"prompt_tokens" => input, "completion_tokens" => output} = raw)
        when is_integer(input) and is_integer(output) do

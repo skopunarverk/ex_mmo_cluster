@@ -26,6 +26,7 @@ defmodule NpcServer.MindCore.Memory do
   alias NpcServer.MindCore.{MemoryLimiter, Store}
 
   @default_recall_timeout_ms 12_000
+  @interactive_recall_timeout_ms 2_000
   @default_retain_timeout_ms 120_000
   @max_per_recall_concurrency 2
   @default_recall_people 2
@@ -50,24 +51,10 @@ defmodule NpcServer.MindCore.Memory do
   def config(profile, cid) when is_map(profile) and is_integer(cid) do
     case Map.get(profile, :hindsight) do
       %{url: url} = raw when is_binary(url) and url != "" ->
-        %{
-          url: url,
-          bank: Map.get(raw, :bank) || "npc-life-#{cid}",
-          adapter: Map.get(raw, :adapter, Hindsight),
-          timeout_ms: Map.get(raw, :retain_timeout_ms, @default_retain_timeout_ms),
-          recall_timeout_ms: Map.get(raw, :recall_timeout_ms, @default_recall_timeout_ms),
-          who: Map.get(profile, :who, "resident #{cid}")
-        }
+        memory_config(raw, profile, cid)
 
       %{adapter: adapter} = raw when is_atom(adapter) and not is_nil(adapter) ->
-        %{
-          url: Map.get(raw, :url, "http://stub.local"),
-          bank: Map.get(raw, :bank) || "npc-life-#{cid}",
-          adapter: adapter,
-          timeout_ms: Map.get(raw, :retain_timeout_ms, @default_retain_timeout_ms),
-          recall_timeout_ms: Map.get(raw, :recall_timeout_ms, @default_recall_timeout_ms),
-          who: Map.get(profile, :who, "resident #{cid}")
-        }
+        memory_config(raw, profile, cid)
 
       _ ->
         nil
@@ -75,6 +62,19 @@ defmodule NpcServer.MindCore.Memory do
   end
 
   def config(_profile, _cid), do: nil
+
+  defp memory_config(raw, profile, cid) do
+    %{
+      url: Map.get(raw, :url, "http://stub.local"),
+      bank: Map.get(raw, :bank) || "npc-life-#{cid}",
+      adapter: Map.get(raw, :adapter, Hindsight),
+      timeout_ms: Map.get(raw, :retain_timeout_ms, @default_retain_timeout_ms),
+      recall_timeout_ms: Map.get(raw, :recall_timeout_ms, @default_recall_timeout_ms),
+      interactive_recall_timeout_ms:
+        Map.get(raw, :recall_timeout_ms, @interactive_recall_timeout_ms),
+      who: Map.get(profile, :who, "resident #{cid}")
+    }
+  end
 
   @doc """
   从 `Store` 提取尚未写入 Hindsight 的高价值事实与日记条目。
@@ -169,20 +169,15 @@ defmodule NpcServer.MindCore.Memory do
 
   def query_memory(%{adapter: adapter} = cfg, args, opts) when is_map(args) do
     query = args["query"] || args[:query]
-    actor_id = args["actor_id"] || args[:actor_id]
+    actor_id = Map.get(args, "actor_id", args[:actor_id])
     place = args["place"] || args[:place]
     cid = Keyword.get(opts, :cid)
     now_ms = Keyword.get(opts, :now_ms, System.system_time(:millisecond))
     lane = Keyword.get(opts, :lane, :interactive)
 
-    if not is_binary(query) or String.trim(query) == "" do
-      {:error, :empty_recall_query}
-    else
+    with :ok <- validate_recall_query(query, actor_id) do
       tags =
-        []
-        |> then(fn acc ->
-          if is_integer(actor_id) and actor_id > 0, do: acc ++ ["actor:#{actor_id}"], else: acc
-        end)
+        if(actor_id, do: ["actor:#{actor_id}"], else: [])
         |> then(fn acc ->
           trimmed = if is_binary(place), do: String.trim(place), else: ""
 
@@ -242,9 +237,18 @@ defmodule NpcServer.MindCore.Memory do
 
   def query_memory(_cfg, _args, _opts), do: {:error, :invalid_recall_args}
 
+  defp validate_recall_query(query, actor_id) do
+    cond do
+      not is_binary(query) or String.trim(query) == "" -> {:error, :empty_recall_query}
+      is_nil(actor_id) or (is_integer(actor_id) and actor_id > 0) -> :ok
+      true -> {:error, :invalid_actor_id}
+    end
+  end
+
   @doc """
   执行按处境多路并行召回，合并去重后返回可直接喂给 `MindCore.Render` 的记忆文本列表。
 
+  交互车道的排队和所有召回共享一个截止时间（默认 #{@interactive_recall_timeout_ms} 毫秒），后台仍按单路限时。
   `cfg` 为 `nil` 时显式返回 `{:disabled, []}`；任意路由失败时显式打告警日志，保留其余成功路由。
   """
   @spec recall(map() | nil, Store.t(), map(), keyword()) ::
@@ -276,35 +280,37 @@ defmodule NpcServer.MindCore.Memory do
           else: list
       end)
 
-    base_cfg =
-      cfg
-      |> Map.take([:url, :bank])
-      |> Map.put(:timeout_ms, cfg.recall_timeout_ms)
-      |> then(fn c -> if lane == :background, do: Hindsight.for_background_recall(c), else: c end)
+    base = Map.take(cfg, [:url, :bank])
 
-    stream_timeout = cfg.recall_timeout_ms + 4_000
+    recall =
+      if lane == :background do
+        background =
+          Hindsight.for_background_recall(Map.put(base, :timeout_ms, cfg.recall_timeout_ms))
+
+        fn desc ->
+          MemoryLimiter.with_permit(cfg.recall_timeout_ms, fn ->
+            adapter.recall(background, desc, now_ms)
+          end)
+        end
+      else
+        deadline = started + Map.get(cfg, :interactive_recall_timeout_ms, cfg.recall_timeout_ms)
+        fn desc -> interactive_recall(adapter, base, desc, now_ms, deadline) end
+      end
+
     max_concurrency = recall_concurrency(lane, length(queries))
 
     outcomes =
       if max_concurrency == 1 do
         # 串行召回（后台车道或单并发限流）一旦命中 :timeout / :limiter_timeout 立即熔断本批剩余路由，
         # 防止继续向已过载的 Hindsight 灌入必超时的 ONNX 请求。
-        run_sequential_recall(queries, adapter, base_cfg, cfg.recall_timeout_ms, now_ms)
+        run_sequential_recall(queries, recall)
       else
         queries
         |> Enum.with_index(1)
         |> Task.async_stream(
-          fn {desc, idx} ->
-            res =
-              MemoryLimiter.with_permit(cfg.recall_timeout_ms, fn ->
-                adapter.recall(base_cfg, desc, now_ms)
-              end)
-
-            {idx, desc, res}
-          end,
+          fn {desc, idx} -> {idx, desc, recall.(desc)} end,
           max_concurrency: max_concurrency,
-          timeout: stream_timeout,
-          on_timeout: :kill_task,
+          timeout: :infinity,
           ordered: true
         )
         |> Enum.to_list()
@@ -379,7 +385,35 @@ defmodule NpcServer.MindCore.Memory do
     min(MemoryLimiter.configured_max_inflight(), min(@max_per_recall_concurrency, max(1, count)))
   end
 
-  defp run_sequential_recall(queries, adapter, base_cfg, recall_timeout_ms, now_ms) do
+  # 先扣掉排队时间，再在许可内限时等待。Finch 的连接池、建连、读写各有时限，
+  # 仅缩短 HTTP 超时无法约束整批等待。由持证者返回 :timeout 以保留限流器冷却。
+  defp interactive_recall(adapter, base, desc, now_ms, deadline) do
+    wait = deadline - System.monotonic_time(:millisecond)
+
+    if wait > 0 do
+      MemoryLimiter.with_permit(wait, fn ->
+        remaining = deadline - System.monotonic_time(:millisecond)
+
+        if remaining > 0 do
+          task =
+            Task.async(fn ->
+              adapter.recall(Map.put(base, :timeout_ms, remaining), desc, now_ms)
+            end)
+
+          case Task.yield(task, remaining) || Task.shutdown(task, :brutal_kill) do
+            {:ok, result} -> result
+            nil -> {:error, :timeout}
+          end
+        else
+          {:error, :limiter_timeout}
+        end
+      end)
+    else
+      {:error, :recall_batch_short_circuited}
+    end
+  end
+
+  defp run_sequential_recall(queries, recall) do
     {outcomes, _halted?} =
       queries
       |> Enum.with_index(1)
@@ -387,10 +421,7 @@ defmodule NpcServer.MindCore.Memory do
         if halted? do
           {[{:ok, {idx, desc, {:error, :recall_batch_short_circuited}}} | acc], true}
         else
-          res =
-            MemoryLimiter.with_permit(recall_timeout_ms, fn ->
-              adapter.recall(base_cfg, desc, now_ms)
-            end)
+          res = recall.(desc)
 
           trip? = match?({:error, reason} when reason in [:timeout, :limiter_timeout], res)
           {[{:ok, {idx, desc, res}} | acc], trip?}
