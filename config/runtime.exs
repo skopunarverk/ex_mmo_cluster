@@ -169,6 +169,22 @@ if config_path = System.get_env("VOXIM_M1_CONFIG") do
   loot_tables = SceneServer.Mob.Territories.loot_tables(territories)
 
   if topology = System.get_env("VOXIM_TOPOLOGY") do
+    sharded? =
+      case File.read(topology) do
+        {:ok, raw} ->
+          case Jason.decode(raw) do
+            {:ok, %{"scenes" => scenes}} when is_list(scenes) ->
+              Enum.any?(scenes, &is_map(&1["shard"]))
+
+            _ ->
+              false
+          end
+
+        _ ->
+          false
+      end
+
+    config :voxel_region, :topology_sharded, sharded?
     config :world_server, :topology, topology
     config :world_server, :mob_territories, SceneServer.Mob.Territories.scenes(territories)
     config :world_server, :mob_species_catalog, species_catalog

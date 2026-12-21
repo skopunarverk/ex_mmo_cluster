@@ -39,8 +39,8 @@ defmodule WorldServer.Topology do
   @impl true
   def init(path) do
     topology = load!(path)
-    world = Process.whereis(VoxelRegion.World) || raise "VoxelRegion.World is not running"
-    {local, peers} = Enum.split_with(topology["scenes"], &(&1["node"] == "local"))
+    scenes = Map.fetch!(topology, "scenes")
+    sharded? = Enum.any?(scenes, &is_map(&1["shard"]))
 
     # 按显式配置而非瞬态 Process.whereis 决定是否启用天气订阅，避免 Weather 重启瞬间导致全服 Scene 永久固化 nil。
     weather_ref =
@@ -48,6 +48,17 @@ defmodule WorldServer.Topology do
         opts when is_list(opts) and opts != [] -> {VoxelRegion.Weather, node()}
         _ -> nil
       end
+
+    if sharded? do
+      init_sharded(topology, scenes, weather_ref)
+    else
+      init_single_world(topology, scenes, weather_ref)
+    end
+  end
+
+  defp init_single_world(topology, scenes, weather_ref) do
+    world = Process.whereis(VoxelRegion.World) || raise "VoxelRegion.World is not running"
+    {local, peers} = Enum.split_with(scenes, &(&1["node"] == "local"))
 
     # 所有 Scene（含全 peer 拓扑）共用首个就绪 Scene 的时间线原点（跨 Scene 移交比较 origin_us）。
     {started, origin_us} =
@@ -62,6 +73,90 @@ defmodule WorldServer.Topology do
         {acc ++ [{id, route, info}], origin_us || ready!(route.scene_ref).origin_us}
       end)
 
+    finalize_topology(topology, started)
+  end
+
+  # 多 WorldShard 水平扩展拓扑（决策稿 D2/D3）：每个 Zone 通过 `WorldServer.ZoneSupervisor`（`:rest_for_one`）
+  # 共置 `{WorldShard, Scene}`，并在主节点拉起唯一异步 `CoarseAggregator`（`L4–L5`）与透明 HTTP `ShardRouter`。
+  defp init_sharded(topology, scenes, weather_ref) do
+    if Enum.any?(scenes, &(not is_map(&1["shard"]))) do
+      raise ArgumentError, "sharded topology requires every scene to declare a `shard` object"
+    end
+
+    parsed_bounds =
+      Map.new(scenes, fn scene ->
+        bounds = parse_shard_bounds!(scene["shard"])
+
+        if bounds.shard_code == 0 do
+          raise ArgumentError,
+                "sharded scene #{scene["scene_id"]} must declare non-zero shard_code (1..4294967295)"
+        end
+
+        {scene["scene_id"], bounds}
+      end)
+
+    codes = parsed_bounds |> Map.values() |> Enum.map(& &1.shard_code)
+
+    if length(codes) != length(Enum.uniq(codes)) do
+      raise ArgumentError, "duplicate shard_code across sharded topology: #{inspect(codes)}"
+    end
+
+    base_world_opts = Application.fetch_env!(:voxel_region, :world_base_opts)
+
+    {:ok, _agg_pid} =
+      Supervisor.start_child(
+        VoxelRegion.Supervisor,
+        Supervisor.child_spec(
+          {VoxelRegion.CoarseAggregator,
+           Keyword.put(base_world_opts, :name, VoxelRegion.CoarseAggregator)},
+          id: VoxelRegion.CoarseAggregator
+        )
+      )
+
+    agg_ref = {VoxelRegion.CoarseAggregator, node()}
+    {local, peers} = Enum.split_with(scenes, &(&1["node"] == "local"))
+
+    {started, origin_us} =
+      Enum.reduce(Enum.with_index(local), {[], nil}, fn {scene, index}, {acc, origin_us} ->
+        bounds = Map.fetch!(parsed_bounds, scene["scene_id"])
+
+        {id, route, info} =
+          start_local_sharded(scene, bounds, base_world_opts, agg_ref, weather_ref, index, origin_us)
+
+        {acc ++ [{id, route, info}], origin_us || ready!(route.scene_ref).origin_us}
+      end)
+
+    {started, _origin_us} =
+      Enum.reduce(peers, {started, origin_us}, fn scene, {acc, origin_us} ->
+        bounds = Map.fetch!(parsed_bounds, scene["scene_id"])
+
+        {id, route, info} =
+          start_peer_sharded(scene, bounds, base_world_opts, agg_ref, weather_ref, origin_us)
+
+        {acc ++ [{id, route, info}], origin_us || ready!(route.scene_ref).origin_us}
+      end)
+
+    routes = Map.new(started, fn {id, route, _} -> {id, route} end)
+
+    for [a, b] <- Map.get(topology, "neighbours", []) do
+      wa = Map.fetch!(routes, a).world_ref
+      wb = Map.fetch!(routes, b).world_ref
+      ba = Map.fetch!(parsed_bounds, a)
+      bb = Map.fetch!(parsed_bounds, b)
+      :ok = VoxelRegion.World.register_halo_peer(wa, bb.shard_id, %{pid: wb, bounds: bb})
+      :ok = VoxelRegion.World.register_halo_peer(wb, ba.shard_id, %{pid: wa, bounds: ba})
+    end
+
+    shard_entries =
+      for {id, route, _} <- started do
+        %{bounds: Map.fetch!(parsed_bounds, id), server: route.world_ref}
+      end
+
+    Application.put_env(:voxel_region, :shard_router, %{shards: shard_entries, coarse: agg_ref})
+    finalize_topology(topology, started)
+  end
+
+  defp finalize_topology(topology, started) do
     routes = Map.new(started, fn {id, route, _} -> {id, route} end)
     Application.put_env(:world_server, :movement_routes, routes)
     Enum.each(routes, fn {_, route} -> ready!(route.scene_ref) end)
@@ -81,6 +176,130 @@ defmodule WorldServer.Topology do
 
     Logger.info("voxim_topology_ready scenes=#{inspect(Map.keys(routes))} world_node=#{node()}")
     {:ok, %{routes: routes, peers: for({_, _, %{peer: peer}} <- started, do: peer)}}
+  end
+
+  defp parse_shard_bounds!(%{} = raw) do
+    VoxelRegion.ShardBounds.new!(
+      shard_id: Map.fetch!(raw, "shard_id"),
+      shard_code: Map.fetch!(raw, "shard_code"),
+      rx_min: parse_bound(Map.get(raw, "rx_min"), :neg_inf),
+      rx_max: parse_bound(Map.get(raw, "rx_max"), :pos_inf),
+      rz_min: parse_bound(Map.get(raw, "rz_min"), :neg_inf),
+      rz_max: parse_bound(Map.get(raw, "rz_max"), :pos_inf)
+    )
+  end
+
+  defp parse_bound(nil, default), do: default
+  defp parse_bound(v, _default) when is_integer(v), do: v
+
+  defp start_local_sharded(scene, bounds, base_world_opts, agg_ref, weather_ref, index, origin_us) do
+    scene_id = scene["scene_id"]
+    scene_name = if index == 0, do: Scene, else: :"voxim_scene#{scene_id}"
+    world_name = if index == 0, do: VoxelRegion.World, else: :"voxim_world_shard_#{scene_id}"
+    zone_sup_id = :"voxim_zone_#{scene_id}"
+
+    world_opts =
+      base_world_opts
+      |> Keyword.put(:shard_id, bounds.shard_id)
+      |> Keyword.put(:shard_bounds, bounds)
+      |> Keyword.put(:coarse_aggregator, agg_ref)
+
+    scene_opts = [
+      name: scene_name,
+      scene_id: scene_id,
+      mob_territories: mob_territories(scene),
+      mob_species_catalog: mob_species_catalog(),
+      mob_loot_tables: Application.get_env(:world_server, :mob_loot_tables, %{}),
+      mob_loot_enabled: Application.get_env(:world_server, :mob_loot_enabled, true),
+      sovereignty_enabled: true,
+      max_players: MmoContracts.WorldProfile.default_mmo_max_players(),
+      scene_epoch: 1,
+      party_source: WorldServer.Party.source(),
+      weather_ref: weather_ref,
+      timeline_origin_us: origin_us,
+      config_path: scene["config"]
+    ]
+
+    {:ok, _} =
+      Supervisor.start_child(
+        SceneServer.Supervisor,
+        Supervisor.child_spec(
+          {WorldServer.ZoneSupervisor,
+           zone_id: scene_id,
+           name: zone_sup_id,
+           world_name: world_name,
+           world_opts: world_opts,
+           scene_opts: scene_opts},
+          id: zone_sup_id
+        )
+      )
+
+    {scene_id, route({scene_name, node()}, {world_name, node()}),
+     %{os_pid: System.pid(), shard_id: bounds.shard_id, shard_code: bounds.shard_code}}
+  end
+
+  defp start_peer_sharded(scene, bounds, base_world_opts, agg_ref, weather_ref, origin_us) do
+    scene_id = scene["scene_id"]
+    {peer, peer_node} = start_peer_node(scene)
+
+    :ok =
+      :peer.call(peer, Application, :put_env, [:voxel_region, :topology_sharded, true], @peer_call_timeout)
+
+    {:ok, _} = :peer.call(peer, Application, :ensure_all_started, [:data_service], 300_000)
+    {:ok, _} = :peer.call(peer, Application, :ensure_all_started, [:voxel_region], 300_000)
+    {:ok, _} = :peer.call(peer, Application, :ensure_all_started, [:scene_server], 300_000)
+    true = Node.connect(peer_node)
+
+    world_opts =
+      base_world_opts
+      |> Keyword.put(:shard_id, bounds.shard_id)
+      |> Keyword.put(:shard_bounds, bounds)
+      |> Keyword.put(:coarse_aggregator, agg_ref)
+
+    scene_opts = [
+      name: Scene,
+      scene_id: scene_id,
+      mob_territories: mob_territories(scene),
+      mob_species_catalog: mob_species_catalog(),
+      mob_loot_tables: Application.get_env(:world_server, :mob_loot_tables, %{}),
+      mob_loot_enabled: Application.get_env(:world_server, :mob_loot_enabled, true),
+      sovereignty_enabled: true,
+      max_players: MmoContracts.WorldProfile.default_mmo_max_players(),
+      scene_epoch: 1,
+      party_source: WorldServer.Party.source(),
+      weather_ref: weather_ref,
+      timeline_origin_us: origin_us,
+      config_path: scene["config"]
+    ]
+
+    {:ok, _} =
+      :peer.call(
+        peer,
+        Supervisor,
+        :start_child,
+        [
+          SceneServer.Supervisor,
+          Supervisor.child_spec(
+            {WorldServer.ZoneSupervisor,
+             zone_id: scene_id,
+             name: :"voxim_zone_#{scene_id}",
+             world_name: VoxelRegion.World,
+             world_opts: world_opts,
+             scene_opts: scene_opts},
+            id: :"voxim_zone_#{scene_id}"
+          )
+        ],
+        300_000
+      )
+
+    info = %{
+      peer: peer,
+      os_pid: :peer.call(peer, System, :pid, [], @peer_call_timeout),
+      shard_id: bounds.shard_id,
+      shard_code: bounds.shard_code
+    }
+
+    {scene_id, route({Scene, peer_node}, {VoxelRegion.World, peer_node}), info}
   end
 
   defp mob_species_catalog do
@@ -126,6 +345,46 @@ defmodule WorldServer.Topology do
 
   # 另一个 BEAM 节点：直连权威 World（不再启动 VoxelRegion.Replica 只读中间层）；时间线原点与本地 Scene 对齐。
   defp start_peer(scene, world, weather_ref, origin_us) do
+    {peer, peer_node} = start_peer_node(scene)
+
+    {:ok, _} = :peer.call(peer, Application, :ensure_all_started, [:voxel_region], 300_000)
+    true = Node.connect(peer_node)
+
+    :ok =
+      :peer.call(
+        peer,
+        Application,
+        :put_env,
+        [
+          :scene_server,
+          Scene,
+          [
+            name: Scene,
+            scene_id: scene["scene_id"],
+            mob_territories: mob_territories(scene),
+            mob_species_catalog: mob_species_catalog(),
+            mob_loot_tables: Application.get_env(:world_server, :mob_loot_tables, %{}),
+            mob_loot_enabled: Application.get_env(:world_server, :mob_loot_enabled, true),
+            sovereignty_enabled: true,
+            max_players: MmoContracts.WorldProfile.default_mmo_max_players(),
+            scene_epoch: 1,
+            world_ref: world,
+            world_api: VoxelRegion.World,
+            party_source: WorldServer.Party.source(),
+            weather_ref: weather_ref,
+            timeline_origin_us: origin_us,
+            config_path: scene["config"]
+          ]
+        ],
+        @peer_call_timeout
+      )
+
+    {:ok, _} = :peer.call(peer, Application, :ensure_all_started, [:scene_server], 300_000)
+    info = %{peer: peer, os_pid: :peer.call(peer, System, :pid, [], @peer_call_timeout)}
+    {scene["scene_id"], route({Scene, peer_node}, world), info}
+  end
+
+  defp start_peer_node(scene) do
     [_, host] = node() |> Atom.to_string() |> String.split("@")
 
     {:ok, peer, peer_node} =
@@ -181,41 +440,7 @@ defmodule WorldServer.Topology do
         )
     end
 
-    {:ok, _} = :peer.call(peer, Application, :ensure_all_started, [:voxel_region], 300_000)
-    true = Node.connect(peer_node)
-
-    :ok =
-      :peer.call(
-        peer,
-        Application,
-        :put_env,
-        [
-          :scene_server,
-          Scene,
-          [
-            name: Scene,
-            scene_id: scene["scene_id"],
-            mob_territories: mob_territories(scene),
-            mob_species_catalog: mob_species_catalog(),
-            mob_loot_tables: Application.get_env(:world_server, :mob_loot_tables, %{}),
-            mob_loot_enabled: Application.get_env(:world_server, :mob_loot_enabled, true),
-            sovereignty_enabled: true,
-            max_players: MmoContracts.WorldProfile.default_mmo_max_players(),
-            scene_epoch: 1,
-            world_ref: world,
-            world_api: VoxelRegion.World,
-            party_source: WorldServer.Party.source(),
-            weather_ref: weather_ref,
-            timeline_origin_us: origin_us,
-            config_path: scene["config"]
-          ]
-        ],
-        @peer_call_timeout
-      )
-
-    {:ok, _} = :peer.call(peer, Application, :ensure_all_started, [:scene_server], 300_000)
-    info = %{peer: peer, os_pid: :peer.call(peer, System, :pid, [], @peer_call_timeout)}
-    {scene["scene_id"], route({Scene, peer_node}, world), info}
+    {peer, peer_node}
   end
 
   # release 里用本发布自带 erts 的启动器与 start_clean 引导（代码路径随后从本节点复制）；Mix 运行时直接用 PATH 上的 erl。

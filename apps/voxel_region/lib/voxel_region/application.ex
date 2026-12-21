@@ -95,7 +95,8 @@ defmodule VoxelRegion.Application do
             :ok = VoxelRegion.SekaiAtlas.ensure_tables()
             :ok = VoxelRegion.SekaiStore.ensure_tables()
             :ok = Task.async(fn -> bake_sekai(opts) end) |> Task.await(:infinity)
-            [{VoxelRegion.World, opts}]
+            Application.put_env(:voxel_region, :world_base_opts, opts)
+            if Application.get_env(:voxel_region, :topology_sharded, false), do: [], else: [{VoxelRegion.World, opts}]
 
           _ ->
             manifest_path =
@@ -115,7 +116,8 @@ defmodule VoxelRegion.Application do
             # Bake 会产生大量临时数据。本进程启动后不再运行、永不触发 GC，在这里跑的话临时数据会一直占着
             # （青岚生产实测约 47 MiB）。所以放进短命进程，跑完随进程整体释放；仍同步等待，Bake 完成前本应用不完成启动。
             :ok = Task.async(fn -> bake(opts) end) |> Task.await(:infinity)
-            [{VoxelRegion.World, opts}]
+            Application.put_env(:voxel_region, :world_base_opts, opts)
+            if Application.get_env(:voxel_region, :topology_sharded, false), do: [], else: [{VoxelRegion.World, opts}]
         end
     end
   end

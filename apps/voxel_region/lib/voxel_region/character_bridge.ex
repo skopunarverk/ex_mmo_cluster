@@ -83,16 +83,33 @@ defmodule VoxelRegion.CharacterBridge do
     :ok
   end
 
-  @doc "无锁判断目标 `World` 是否启用 `character_server`（PG 单真值）模式。"
+  @doc "无锁判断目标 `World` 是否启用 `character_server`（PG 单真值）模式；支持本节点及跨节点 `{name, node}`。"
   @spec mode(GenServer.server()) :: {:pg, map()} | :local
   def mode(server) do
-    with pid when is_pid(pid) <- GenServer.whereis(server),
-         true <- Process.whereis(DataService.Repo) != nil,
-         true <- :ets.whereis(@meta_table) != :undefined,
-         [{^pid, %{isolated?: false} = meta}] <- :ets.lookup(@meta_table, pid) do
+    with true <- Process.whereis(DataService.Repo) != nil,
+         {:ok, %{isolated?: false} = meta} <- fetch_meta(server) do
       {:pg, meta}
     else
       _ -> :local
+    end
+  end
+
+  defp fetch_meta({name, remote}) when is_atom(name) and is_atom(remote) and remote != node() do
+    :erpc.call(remote, __MODULE__, :fetch_local_meta, [name])
+  catch
+    _, _ -> :error
+  end
+
+  defp fetch_meta(server), do: fetch_local_meta(server)
+
+  @doc false
+  def fetch_local_meta(server) do
+    with pid when is_pid(pid) <- GenServer.whereis(server),
+         true <- :ets.whereis(@meta_table) != :undefined,
+         [{^pid, meta}] <- :ets.lookup(@meta_table, pid) do
+      {:ok, meta}
+    else
+      _ -> :error
     end
   end
 
