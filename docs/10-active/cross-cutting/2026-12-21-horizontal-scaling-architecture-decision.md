@@ -225,5 +225,17 @@ flowchart TB
 ### 5.5 已收口边界项与当前残余风险
 
 1. **已收口（SSOT 分片写边界守门）**：已在 `VoxelRegion.World.Log.append_journal/3` 唯一提交入口接入 `ShardBounds.owns_cell?/2` 写集校验（越界统一返回 `{:error, :outside_shard}`，覆盖 `apply_edit` / `apply_edits` / `place_core` / 工具挖建 / 施法等全部写路径；未分片世界零额外开销），并同步把 `Liquids.advance_liquid/4` 侧流与 `ThermalWork.plan/5` + `Thermal.sight_domain/3` 热域扩张裁切至本分片边界；`world_sharding_and_halo_test.exs` + `access_test.exs`（15/15）与全仓 `--warnings-as-errors` 全绿通过；
-2. 当前双 `WorldShard` 实机验证运行在单容器多监督树（同节点），跨物理主机多 BEAM 节点分布式互连（远端 Erlang Distribution + 跨机 Halo 延迟）及持续高并发跨缝体素改写下的 `CoarseAggregator` L4–L5 周期落盘，待上线多机演练阶段复测；
-3. 两仓成果目前完整隔离在分支 `dyzdyz010/zone-sharding`，正与本机混合部署会话协同整合分片拓扑、数据迁移与上线发版流程。
+2. 当前双 `WorldShard` 实机验证运行在单容器多监督树（本地 + `:peer` 节点），跨物理主机多 BEAM 节点分布式互连（远端 Erlang Distribution + 跨机 Halo 延迟）及持续高并发跨缝体素改写下的 `CoarseAggregator` L4–L5 周期落盘，待后续多机横向扩缩容演练阶段复测。
+
+### 5.6 生产正式上线与真实公网验收（2026-12-21，本机混合部署 + 腾讯云 WireGuard）
+
+- **上线拓扑与版本**：生产 `X = 512 m`（`rx = 8`，L3=1 对齐）双分片已于本机混合部署正式切流上线：
+  - `zone_west`（`scene_id=1`, `shard_code=1`, `rx_max=8`）完整承载青岚驿与全部存量 `voxel_overlay_log`；
+  - `zone_east`（`scene_id=2`, `shard_code=2`, `rx_min=8`, `:peer` `schedulers=4:4`）完整承载奥尔图托尔城建区；
+  - 生产镜像 **`voxim-server:20261221-qinglan-sharded-r2`**（`sha256:85b677516421b4f350f0fc92020aab4bec66b979fcfb7a56bbf53ac075e4b3d3`，提交 `62adc086`），配套 Hello 73 Windows 客户端 **`20261221-qinglan-r4`**（`9e45d3f0`，同步 `kernel_id=5932ef152c9077dce53eebda7793b623dad914bd5eee8b6663ee48e251b75a10`）。
+- **切流前预演拦截与修复（`62adc086`）**：生产库 `pg_dump` 隔离预演拦截到普通入场 `Player` 首次跨片收窗因未初始化 `:stream_shard_id` 抛出 `KeyError`（`player.ex:1735`）；已在 `Player.init/1` 与 `@stream_fields` 补齐、统一线协议 `shard_id` 至 `state.updates.shard_id`，并在 `World.unsubscribe_canonical/4` + `CollisionStream` 补齐跨片切窗旧分片原子退订（`revive_relocation_test.exs` 12/12、`world_sharding_and_halo_test.exs` 5/5 全绿）。
+- **生产迁移与存量完整性**：`DataService.Release.migrate()`、`CharacterServer.Migration.backfill_from_voxel_tables/1`（`casters=4, materials=358`）与 `VoxelRegion.ShardMigration.split_default_shard_from_topology!/2`（`prefix=8958557`，`beacons east=4 / west=1`）幂等通过；启动前后 `voxel_page_segment` 严格保持 **22,147 行**、`0` 次 `clear_unpublished`、浮空岛 `Galaxia`（`cleared_cells=0`）正常就绪。
+- **真实公网 Hello 73 验收（`https://mmo.hemifuture.cn` + `192.144.200.208:20003/udp → wg0 → 本机`）**：
+  - 青岚（`zone_west, scene_id=1`）：QUIC `41 ms`、`InputStart 904 ms`、行走 `40.95 m`（`0` 停顿、`0` 代填、`OwnerAck max_gap 52 ms`、双跳 RTT p50 `26.89 ms`）；
+  - 跨分片信标传奥尔图托尔（`zone_east, scene_id=2, shard_id=2`）：**`relocated 6.72 s`**、`1,071` 区 HTTP（`16.82 MB`）`0` 错误；
+  - 奥尔图托尔 `290.4 m` 密集城建连续行走（20/20 路点，连跨 3 窗）：**`0` 停顿（`max_zero 50 ms`）、`0` 代填、`0` 反向拉回、`0` 异常跳变（`max_step 0.40 m`）**、`OwnerAck p50=50 ms / p95=54 ms / max=124 ms`（`>150 ms` 为 `0`）、双跳 RTT `p50=26.90 ms / p95=35.11 ms`。
