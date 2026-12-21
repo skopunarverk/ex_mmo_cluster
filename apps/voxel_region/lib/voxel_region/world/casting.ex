@@ -1449,6 +1449,7 @@ defmodule VoxelRegion.World.Casting do
     previous = Map.get(state.spell_sessions, actor.player)
 
     with {:ok, session} <- admit_cast(previous, request, actor, state.magic),
+         :ok <- require_track_target(actor, request, program),
          :ok <- available_anchor(state, actor.cid, program),
          :ok <- MagicAdmission.admit(state, actor, program),
          {:ok, effect, state} <- spell_effect(state, actor, request, program),
@@ -1488,6 +1489,25 @@ defmodule VoxelRegion.World.Casting do
   end
 
   defp available_anchor(_, _, _), do: :ok
+
+  # 带 `move.track` 的结构施放（action 1）必须绑定存活的非自身人物目标（g=5、target_id > 0、incarnation > 0）；
+  # 报价（action 0）不经此处，允许在工坊中无目标计价。
+  defp require_track_target(actor, request, program) do
+    if Structures.has_track?(program) do
+      case request do
+        %{granularity: 5, owner: {target_id, 0}, incarnation: target_life}
+        when is_integer(target_id) and target_id > 0 and
+               is_integer(target_life) and target_life > 0 and
+               target_id != actor.cid ->
+          :ok
+
+        _ ->
+          {:error, :no_target}
+      end
+    else
+      :ok
+    end
+  end
 
   # 施法间隔与工具同一 GCRA（Gate 入口时钟、一个权威 tick 的相位借用）；过快即 cast_too_soon。
   defp admit_cast(previous, request, actor, magic) do

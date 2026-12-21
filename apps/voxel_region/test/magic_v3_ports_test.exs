@@ -98,11 +98,24 @@ defmodule VoxelRegion.MagicV3PortsTest do
 
     assert c.v6.version == 6
     assert Base.encode16(c.v6.digest, case: :lower) == @v6_digest
-    assert map_size(c.v6.symbols) == 38
-    assert map_size(c.v6.reserved) == 13
+    assert map_size(c.v6.symbols) == 39
+    assert map_size(c.v6.reserved) == 12
     assert map_size(c.v6.retired) == 18
     assert length(@retired_indices) == 18
     assert c.v6.limits.counts.n_rule == 4
+    assert c.v6.limits.counts.n_motion == 2
+    assert c.v6.symbols[33].id == "move.track"
+    assert c.v6.symbols[33].requires_all == ["motion:throw"]
+    assert c.v6.symbols[33].provides == ["motion:track"]
+
+    # homing_bolt 预设合法、无数值拒绝且可完整建构。
+    assert %{name: "追踪光弹", program: homing_bytes} =
+             Enum.find(c.v6.presets, &(&1.id == "homing_bolt"))
+
+    assert {:ok, homing_prog} = Program.diagnose_ir(homing_bytes, c.v6)
+    homing_quote = Cost.quote_structure(homing_prog, c.v6, %{@site | formation_distance_m: 0.0})
+    assert homing_quote.rejects == []
+    assert Cost.staged_failure(homing_quote, 5_000_000_000, c.v6.caster.resolution_omega) == nil
 
     # 已发布、预留与封存共同覆盖 0..68，无空洞。
     all_indices =

@@ -196,18 +196,47 @@ defmodule VoxelRegion.AreaToolWorldTest do
     assert {:area, _, [], 1.0} = swing(turned, [], 6_000_000, %{direction: {0.0, 0.0, 1.0}})
   end
 
-  test "俯仰：判定球只沿水平朝向前移，伪造俯仰不能把球抬到眼点上方；竖直方向没有朝向即拒绝", c do
-    # 手算：方向 (0.28,0.96,0) 水平朝向 +X → 球心 (2.5,1.5,0.5)。若按三维方向则球心 (1.06,3.42,0.5)。
-    # 高处人物 up 站 (0.5,3.9,0.5)，轴段 y ∈ [3.3,4.5]：离三维球心 0.56 m（会入区），离水平球心 √(2²+1.8²)=2.69 m > 1.3（区外）。
+  test "三维俯仰：判定球沿归一化三维方向前移，可命中高处与脚下低矮目标；竖直单位方向放行，非单位竖直向量拒绝", c do
+    # 手算：方向 (0.28,0.96,0) 为单位向量 → 三维球心 (0.5 + 0.56, 1.5 + 1.92, 0.5) = (1.06, 3.42, 0.5)。
+    # 高处人物 up 站 (0.5,3.9,0.5)，轴段 y ∈ [3.3,4.5]：离三维球心 0.56 m ≤ 1.3，命中；
+    # 水平前方眼高人物 level 站 (2.5,1.5,0.5)，轴段 y ∈ [0.9,2.1]：离三维球心 √(1.44²+1.32²) = 1.95 m > 1.3，不命中。
     up = body(1, {0.5, 3.9, 0.5})
-    assert [] = ids(swing(c, [up], 1_000_000, %{direction: {0.28, 0.96, 0.0}}))
-    # 水平分量为零：旧实现 atan2(0,0)=0 当作 +X 放行，球心落到眼点正下方 2 m。
-    for {direction, at} <- [{{0.0, -1.0, 0.0}, 2_000_000}, {{0.0, 1.0, 0.0}, 2_000_000}],
-      do: assert({:error, :facing} = swing(c, [body(2, {0.5, -0.5, 0.5})], at, %{direction: direction}))
-    # 近乎竖直但仍有水平分量 (0.001,-1,0)：投影为 +X，球心 (2.5,1.5,0.5)。身后下方 low 站 (-0.7,-0.5,0.5)
-    # （水平身后 1.2 m）：三维球心 (0.502,-0.5,0.5) 离它 1.202 m ≤ 1.3 会入区；投影后离 3.33 m，不命中。
-    low = body(3, {-0.7, -0.5, 0.5})
-    assert [] = ids(swing(c, [low], 3_000_000, %{direction: {0.001, -1.0, 0.0}}))
+    level = body(4, {2.5, 1.5, 0.5})
+    assert [1] = ids(swing(c, [up, level], 1_000_000, %{direction: {0.28, 0.96, 0.0}}))
+
+    # 直视正下方 {0,-1,0}（如脚下低矮史莱姆）与正上方 {0,1,0}：水平分量 < @vertical 且三维模长 > 0.99，允许出招。
+    below = body(2, {0.5, -0.5, 0.5})
+    overhead = body(3, {0.5, 3.5, 0.5})
+    assert [2] = ids(swing(c, [below, overhead], 2_000_000, %{direction: {0.0, -1.0, 0.0}}))
+    assert [3] = ids(swing(c, [below, overhead], 3_000_000, %{direction: {0.0, 1.0, 0.0}}))
+
+    # 斜向下 {0.6,-0.8,0} 命中前方低处目标 (1.7, -0.1, 0.5)（球心 (1.7, -0.1, 0.5)），
+    # 不命中高处目标 up (0.5, 3.9, 0.5) 与上方眼高外目标 (2.5, 2.0, 0.5)（轴段 y ∈ [1.4, 2.6]，距球心 √(0.8²+1.5²)=1.70 m > 1.3）。
+    low_front = body(5, {1.7, -0.1, 0.5})
+    high_front = body(6, {2.5, 2.0, 0.5})
+    assert [5] = ids(swing(c, [low_front, high_front, up], 4_000_000, %{direction: {0.6, -0.8, 0.0}}))
+
+    # 零向量或模长不足 0.99 的竖直向量仍被 facing? 拒绝。
+    for bad <- [{0.0, 0.0, 0.0}, {0.0, -0.5, 0.0}] do
+      assert {:error, :facing} = swing(c, [below], 5_000_000, %{direction: bad})
+    end
+  end
+
+  test "青岚属性目录包含无绑定空手推击工具（tool_id: 26）且可由 Damage.load 正常加载" do
+    path = Path.expand("../../../deploy/gameplay/qinglan/properties.json", __DIR__)
+    catalog = VoxelRegion.Damage.load(path)
+    push = Map.fetch!(catalog.tools, 26)
+    assert push["id"] == "damage.impact.push"
+    assert push["action"] == "damage.impact.push"
+    assert push["display_name"] == "空手推击"
+    assert push["target_mode"] == "object"
+    assert push["range_macro"] == 2.2
+    assert push["area_offset_m"] == 1.1
+    assert push["area_radius_m"] == 0.95
+    assert push["aim_max_deg"] == 60
+    assert push["interval_seconds"] == 0.45
+    assert push["body_impact"] == %{"contact_kind" => "blunt", "energy_j" => 380.0, "impulse_ns" => 165.0}
+    refute MapSet.member?(catalog.weapon_tools, 26)
   end
 
   test "yaw 回绕：已确认 yaw 超过 32768 时按最短角差复核", c do

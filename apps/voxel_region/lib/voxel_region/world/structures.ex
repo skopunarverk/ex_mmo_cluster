@@ -325,9 +325,47 @@ defmodule VoxelRegion.World.Structures do
         end
     end
     |> then(fn
-      {:ok, launch, state} -> {:ok, Map.put(launch, :direction, direction), state}
-      error -> error
+      {:ok, launch, state} ->
+        launch =
+          launch
+          |> Map.put(:direction, direction)
+          |> attach_track_target(group, request)
+
+        {:ok, launch, state}
+
+      error ->
+        error
     end)
+  end
+
+  @doc "返回结构组内 `move.track` 符号的转向速率（deg/s），未带则返回 `nil`。"
+  def track_turn_deg_per_s(%Group{motion: motion}) do
+    Enum.find_value(motion, fn
+      %{id: "move.track", params: %{"turn_deg_per_s" => rate}} -> rate
+      _ -> nil
+    end)
+  end
+
+  @doc "结构程序是否包含任意带 `move.track` 跟踪转向符号的结构组。"
+  def has_track?(%VoxelRegion.Magic.Program{kind: :structure, groups: groups}),
+    do: Enum.any?(groups, &(track_turn_deg_per_s(&1) != nil))
+
+  def has_track?(_), do: false
+
+  defp attach_track_target(launch, group, request) do
+    case {track_turn_deg_per_s(group), request} do
+      {rate, %{granularity: 5, owner: {target_id, 0}, incarnation: target_life}}
+      when is_number(rate) and rate > 0 and is_integer(target_id) and target_id > 0 and
+             is_integer(target_life) and target_life > 0 ->
+        Map.put(launch, :track_target, %{
+          id: target_id,
+          life_generation: target_life,
+          turn_rad_per_s: rate * :math.pi() / 180.0
+        })
+
+      _ ->
+        launch
+    end
   end
 
   @doc """
@@ -619,7 +657,13 @@ defmodule VoxelRegion.World.Structures do
       flight_s: launch.flight_s,
       rest: launch.rest,
       contact: if(flying, do: nil, else: launch.contact),
-      flight: if(flying, do: %{age_s: 0.0, source: nil})
+      flight:
+        if flying do
+          case Map.get(launch, :track_target) do
+            %{} = track -> %{age_s: 0.0, source: nil, track_target: track}
+            nil -> %{age_s: 0.0, source: nil}
+          end
+        end
     }
     |> Map.merge(Map.get(launch, :mount, %{}))
     |> bind_body_life(anchor_type, actor)
@@ -636,9 +680,10 @@ defmodule VoxelRegion.World.Structures do
   owner 并判战斗范围（`Harm`，设计 §12.1 的 World 侧判定点）。
   """
   def sampled(
-        %{flight: %{} = flight, ends_on_contact: true} = body,
+        %{flight: %{} = flight, ends_on_contact: ends} = body,
         %{life_generation: _} = actor
-      ),
+      )
+      when ends == true or is_map_key(flight, :track_target),
       do: %{
         body
         | flight: %{
@@ -1349,7 +1394,20 @@ defmodule VoxelRegion.World.Structures do
   defp flight?(%{age_s: age, source: source} = f) when map_size(f) == 2,
     do: is_number(age) and age >= 0 and (source == nil or is_map(source))
 
+  defp flight?(%{age_s: age, source: source, track_target: track} = f) when map_size(f) == 3,
+    do:
+      is_number(age) and age >= 0 and (source == nil or is_map(source)) and
+        track_target?(track)
+
   defp flight?(_), do: false
+
+  defp track_target?(%{id: id, life_generation: life, turn_rad_per_s: rate} = t)
+       when map_size(t) == 3,
+       do:
+         is_integer(id) and id > 0 and is_integer(life) and life > 0 and
+           is_number(rate) and rate > 0
+
+  defp track_target?(_), do: false
 
   @delivery_required_keys [:key, :actor, :target, :q_mj, :tick, :live, :position, :sampled_us]
   @delivery_optional_keys [:impulse_ns, :mech_loss_j, :target_dk_mj, :release_rule, :release_outcome]
@@ -3254,6 +3312,134 @@ defmodule VoxelRegion.World.Structures do
         {state, %{structures: %{id => record(next_body, entry.wire, 1)}}, true}
       end
     end
+  end
+
+  @doc """
+  物理跟踪飞行（`move.track`）：在 50 ms 投射物拍无碰撞推进后，若绑定目标存活、处于 `Harm` 允许列表（`eligible`）、
+  视线路径 canonical 可读且无地形/附件面遮挡、且结构 `e_op_mj > 0`，则按 `turn_rad_per_s * dt_s` 上限将速度方向转向目标，
+  按转向角扣除整数 mJ 运转耗散并记入灵炁辐射账（严格 0 mJ 闭合），先结算重力做功再重锚弹道并产出 `live: 1` 记录。
+  返回 `{state, extra, steered?}`。
+  """
+  def apply_homing_steering(state, id, age_s, dt_s, sampled_us, eligible)
+      when is_number(dt_s) and dt_s > 0.0 and is_list(eligible) do
+    entry = Map.fetch!(all(state), id)
+    body = entry.body
+
+    with %{track_target: %{} = track} <- body.flight,
+         true <- entry.structure.e_op_mj > 0,
+         %{position: target_pos, profile: %{radius: target_radius}} <-
+           Enum.find(eligible, &(&1.id == track.id and &1.life_generation == track.life_generation)) do
+      pos_now = Semblance.position(body.origin, body.velocity, age_s, body.massless)
+      v_now = Semblance.velocity(body.velocity, age_s, body.massless)
+      {dx, dy, dz} = vec_sub(target_pos, pos_now)
+      dist = :math.sqrt(dx * dx + dy * dy + dz * dz)
+
+      if dist <= 1.0e-6 do
+        {state, %{}, false}
+      else
+        u_want = {dx / dist, dy / dist, dz / dist}
+        los_dist = max(0.0, dist - target_radius)
+
+        with {:ok, state} <- VoxelRegion.World.Projectiles.readable(state, pos_now, target_pos),
+             {false, state} <- Tools.body_occluded?(state, pos_now, u_want, los_dist) do
+          u_cur = unit_or_fallback(v_now, body.velocity)
+          cos_theta = vec_dot(u_cur, u_want) |> max(-1.0) |> min(1.0)
+          angle = :math.acos(cos_theta)
+          turn_rad = min(angle, track.turn_rad_per_s * dt_s)
+
+          if turn_rad > 0.005 do
+            spd = max(0.1, vec_norm(body.velocity))
+            u_new = rotate_toward(u_cur, u_want, cos_theta, angle, turn_rad)
+            {nx, ny, nz} = u_new
+            new_vel = {nx * spd, ny * spd, nz * spd}
+
+            steer_mj = min(entry.structure.e_op_mj, max(1, round(40.0 * turn_rad)))
+            {state, s} = settle_gravity(state, entry.structure, body, pos_now)
+            {s, steer_out} = Structure.spend_steering(s, steer_mj)
+            state = account(state, [steer_out.ledger], zero_deposit())
+
+            next_body =
+              %{
+                body
+                | origin: pos_now,
+                  velocity: new_vel,
+                  t0_us: sampled_us,
+                  flight_s: 0.0,
+                  rest: pos_now,
+                  flight: %{body.flight | age_s: 0.0}
+              }
+              |> Map.put(:launch_origin, Map.get(body, :launch_origin, body.origin))
+
+            wire = Structure.refresh_wire(s, entry.wire, catalog_for(state))
+            state = put_entry(state, id, %{entry | structure: s, body: next_body, wire: wire})
+
+            Logger.info(
+              "voxel_structure_steer sid=#{inspect(id)} target_id=#{track.id} target_life=#{track.life_generation} " <>
+                "turn_rad=#{Float.round(turn_rad, 4)} steer_mj=#{steer_mj} spd=#{Float.round(spd, 2)}"
+            )
+
+            {state, %{structures: %{id => record(next_body, wire, 1)}}, true}
+          else
+            {state, %{}, false}
+          end
+        else
+          {:error, _reason, state} -> {state, %{}, false}
+          {true, state} -> {state, %{}, false}
+        end
+      end
+    else
+      _ -> {state, %{}, false}
+    end
+  end
+
+  def apply_homing_steering(state, _id, _age_s, _dt_s, _sampled_us, _eligible),
+    do: {state, %{}, false}
+
+  defp vec_sub({ax, ay, az}, {bx, by, bz}), do: {ax - bx, ay - by, az - bz}
+  defp vec_dot({ax, ay, az}, {bx, by, bz}), do: ax * bx + ay * by + az * bz
+  defp vec_norm({x, y, z}), do: :math.sqrt(x * x + y * y + z * z)
+
+  defp unit_or_fallback(v, fallback) do
+    len = vec_norm(v)
+
+    cond do
+      len > 1.0e-9 ->
+        {elem(v, 0) / len, elem(v, 1) / len, elem(v, 2) / len}
+
+      vec_norm(fallback) > 1.0e-9 ->
+        fl = vec_norm(fallback)
+        {elem(fallback, 0) / fl, elem(fallback, 1) / fl, elem(fallback, 2) / fl}
+
+      true ->
+        {1.0, 0.0, 0.0}
+    end
+  end
+
+  defp rotate_toward(_u_cur, u_want, _cos_theta, angle, turn_rad)
+       when turn_rad >= angle - 1.0e-9,
+       do: u_want
+
+  defp rotate_toward({cx, cy, cz}, {wx, wy, wz}, cos_theta, _angle, turn_rad) do
+    # 正交切向量；反向近乎 180° 时取任意垂直单位向量完成平面内旋转。
+    {tx, ty, tz} = {wx - cos_theta * cx, wy - cos_theta * cy, wz - cos_theta * cz}
+    t_len = :math.sqrt(tx * tx + ty * ty + tz * tz)
+
+    {ux, uy, uz} =
+      if t_len > 1.0e-6 do
+        {tx / t_len, ty / t_len, tz / t_len}
+      else
+        ref = if abs(cx) < 0.9, do: {1.0, 0.0, 0.0}, else: {0.0, 1.0, 0.0}
+        {rx, ry, rz} = ref
+        {px, py, pz} = {cy * rz - cz * ry, cz * rx - cx * rz, cx * ry - cy * rx}
+        p_len = :math.sqrt(px * px + py * py + pz * pz)
+        {px / p_len, py / p_len, pz / p_len}
+      end
+
+    c = :math.cos(turn_rad)
+    s = :math.sin(turn_rad)
+    {nx, ny, nz} = {cx * c + ux * s, cy * c + uy * s, cz * c + uz * s}
+    n_len = :math.sqrt(nx * nx + ny * ny + nz * nz)
+    {nx / n_len, ny / n_len, nz / n_len}
   end
 
   # C8 (#10)：按所有黏滞场（含 k < 1 与 k > 1）的进出断点切分活动集合恒定子区间，

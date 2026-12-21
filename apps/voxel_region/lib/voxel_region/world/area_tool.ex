@@ -7,20 +7,20 @@ defmodule VoxelRegion.World.AreaTool do
   alias MmoContracts.Session.Codec
   alias VoxelRegion.World.{Items, Tools}
 
-  # 水平分量短于此值的方向视为竖直，没有出招朝向。
+  # 水平分量短于此值的方向视为近乎竖直（直视脚下或头顶目标）。
   @vertical 1.0e-6
 
   @doc """
-  判定球心：眼点沿出招水平朝向前移 `area_offset_m`。请求方向只表达水平朝向（客户端 `AttackDirection` 恒为水平），
-  俯仰分量在权威端丢弃，判定球不随俯仰移到眼点上下；所有形状参数来自同一作者目录。
+  判定球心：眼点沿归一化三维出招方向前移 `area_offset_m`，使近战能自然命中脚下低矮目标与高处目标；
+  所有形状参数来自同一作者目录。
   """
-  def center(eye, direction, tool) do
-    {hx, _, hz} = bearing(direction)
-    {x, y, z} = eye
-    {x + hx * tool["area_offset_m"], y, z + hz * tool["area_offset_m"]}
+  def center({x, y, z}, {dx, dy, dz}, tool) do
+    length = :math.sqrt(dx * dx + dy * dy + dz * dz)
+    offset = tool["area_offset_m"]
+    {x + dx / length * offset, y + dy / length * offset, z + dz / length * offset}
   end
 
-  # 请求方向投影到水平面后归一化；近乎竖直（水平分量 < @vertical）没有朝向，返回 nil。
+  # 请求方向投影到水平面后归一化；近乎竖直（水平分量 < @vertical）返回 nil。
   defp bearing({dx, _, dz}) do
     length = :math.sqrt(dx * dx + dz * dz)
     if length < @vertical, do: nil, else: {dx / length, 0.0, dz / length}
@@ -71,13 +71,15 @@ defmodule VoxelRegion.World.AreaTool do
   end
 
   @doc """
-  出招水平朝向复核：请求方向的水平分量与已确认 yaw 前向夹角 ≤ `max_deg`；俯仰不参与判定区（见 `center/3`），
-  水平分量为零的竖直方向没有朝向，拒绝。
+  出招朝向复核：请求方向的水平分量与已确认 yaw 前向夹角 ≤ `max_deg`；
+  近乎竖直（水平分量 < `@vertical`）且三维模长 > 0.99 时允许垂直挥击（脚下低矮或头顶目标），不因无水平方位误拒。
   yaw 为 canonical Y-up 量化角，前向同 `Session.Codec.yaw_forward/1`（0 → +X，16384 → +Z）。
   """
-  def facing?(yaw, direction, max_deg) do
+  def facing?(yaw, {dx, dy, dz} = direction, max_deg) do
     case bearing(direction) do
-      nil -> false
+      nil ->
+        :math.sqrt(dx * dx + dy * dy + dz * dz) > 0.99
+
       {hx, _, hz} ->
         aim = round(:math.atan2(hz, hx) * 65536 / (2 * :math.pi()))
         abs(Codec.yaw_delta(yaw, aim)) * 360 / 65536 <= max_deg

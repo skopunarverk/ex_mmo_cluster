@@ -331,17 +331,39 @@ defmodule MmoContracts.Voxel.Codec do
   | 102 | `incarnation` | u64 |
   | 110 | `owner` | birth u64、occurrence u32 |
   | 122 | `material` | u16 |
-  | 124 | `granularity` | u8（0..2） |
+  | 124 | `granularity` | u8（0..2 或 5 人物目标） |
   | 125 | `program_len` | u16 |
   | 127 | `program` | n B，IR v2 字节 |
 
   v1 偏移 125–136 的 12 B 拟态 id 已删除（驱散改为区域，〈调〉的目标走程序内的 `sid96`）。
+  `granularity == 5` 复用 0x7D 的人物目标布局：`micro` 与 `material` 及 `owner` 的 `occurrence` 须为 0；
+  施放（`action == 1`）要求 `target_id > 0` 且 `incarnation > 0`，报价/取消/改向（`action in [0, 2, 3]`）允许 0。
   这里只判帧形与上表的取值；n 的上下限与程序内容归 World 的 `VoxelRegion.Magic.Program`（唯一信任边界）。
   """
-  def spell_intent?(%{action: action, direction: {dx, dy, dz}, granularity: granularity}) do
+  def spell_intent?(%{action: action, direction: {dx, dy, dz}, granularity: granularity})
+      when granularity in [0, 1, 2] do
     norm = dx * dx + dy * dy + dz * dz
-    action in [0, 1, 2, 3] and granularity in [0, 1, 2] and norm > 0.99 and norm < 1.01
+    action in [0, 1, 2, 3] and norm > 0.99 and norm < 1.01
   end
+
+  def spell_intent?(%{
+        action: action,
+        direction: {dx, dy, dz},
+        granularity: 5,
+        micro: {0, 0, 0},
+        material: 0,
+        owner: {target_id, 0},
+        incarnation: incarnation
+      })
+      when is_integer(target_id) and is_integer(incarnation) do
+    norm = dx * dx + dy * dy + dz * dz
+
+    action in [0, 1, 2, 3] and norm > 0.99 and norm < 1.01 and
+      ((action == 1 and target_id > 0 and incarnation > 0) or
+         (action in [0, 2, 3] and target_id >= 0 and incarnation >= 0))
+  end
+
+  def spell_intent?(_), do: false
 
   # 计价层数值检查（设计 §3.3）的线上位序：0x83 `rejects` 位掩码的第 0–4 位与 0x68 "rejects:<名,…>" 的排列
   # 同用这一张表，客户端用同一张“检查名 → 提示文案”表处理两种来源（决策稿 §3.5）。

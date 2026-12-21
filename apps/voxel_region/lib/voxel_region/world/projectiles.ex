@@ -328,23 +328,37 @@ defmodule VoxelRegion.World.Projectiles do
         state |> Structures.advance(id, t) |> Structures.dissipate(id, :out_of_domain) |> commit()
 
       nil ->
-        # 动量切片 3b（C3-C）：未碰撞时检查是否处于 `cpl.rate(mech_dissipation)` 黏滞减速场内。
+        dt = max(0.0, age - from)
+
+        # 动量切片 3b（C3-C）：未碰撞时先检查黏滞减速场，再执行 `move.track` 物理跟踪转向。
         case Structures.apply_viscous_damping(
                state,
                id,
                age,
-               max(0.0, age - from),
+               dt,
                sampled_us,
                pose_now_us
              ) do
-          {next_state, extra, true} ->
-            commit({next_state, extra})
+          {next_state, damp_extra, true} ->
+            case Structures.apply_homing_steering(next_state, id, 0.0, dt, sampled_us, candidates) do
+              {steered_state, steer_extra, true} ->
+                commit({steered_state, merge_viscous_extra(damp_extra, steer_extra)})
+
+              {steered_state, _steer_extra, false} ->
+                commit({steered_state, damp_extra})
+            end
 
           {next_state, _extra, false} ->
-            next_state = Structures.advance(next_state, id, age)
+            case Structures.apply_homing_steering(next_state, id, age, dt, sampled_us, candidates) do
+              {steered_state, steer_extra, true} ->
+                commit({steered_state, steer_extra})
 
-            # 无碰撞时，只有发生实际能量转移才需要把飞行进度、双方储能与签名立即一并持久化。
-            if absorbed?, do: commit({next_state, %{}}), else: next_state
+              {steered_state, _steer_extra, false} ->
+                next_state = Structures.advance(steered_state, id, age)
+
+                # 无碰撞时，只有发生实际能量转移才需要把飞行进度、双方储能与签名立即一并持久化。
+                if absorbed?, do: commit({next_state, %{}}), else: next_state
+            end
         end
     end
   end
@@ -525,17 +539,38 @@ defmodule VoxelRegion.World.Projectiles do
   def result_keys(state, results) do
     all = Structures.all(state)
 
-    for {id, from, result} <- results,
-        {:ok, age} <- [sample_age(result)],
-        %{body: %{flight: %{age_s: ^from}} = body} <- [Map.get(all, id)],
-        {_, _, a, b} <-
-          Semblance.flight_segments(
-            %{origin: body.origin, velocity: body.velocity, age_s: from, massless: body.massless},
-            age
-          ),
-        region <- regions([a, b]),
-        uniq: true,
-        do: {0, region}
+    flight_regions =
+      for {id, from, result} <- results,
+          {:ok, age} <- [sample_age(result)],
+          %{body: %{flight: %{age_s: ^from}} = body} <- [Map.get(all, id)],
+          {_, _, a, b} <-
+            Semblance.flight_segments(
+              %{origin: body.origin, velocity: body.velocity, age_s: from, massless: body.massless},
+              age
+            ),
+          region <- regions([a, b]),
+          do: {0, region}
+
+    homing_regions =
+      for {id, from, {:sample, age, _, _, _, eligible}} <- results,
+          is_list(eligible),
+          %{body: %{flight: %{age_s: ^from, track_target: track}} = body} <- [Map.get(all, id)],
+          %{position: target_pos} <- [
+            Enum.find(eligible, &(&1.id == track.id and &1.life_generation == track.life_generation))
+          ],
+          pos_now = Semblance.position(body.origin, body.velocity, age, body.massless),
+          within_los_paging?(pos_now, target_pos),
+          region <- regions([pos_now, target_pos]),
+          do: {0, region}
+
+    Enum.uniq(flight_regions ++ homing_regions)
+  end
+
+  defp within_los_paging?({ax, ay, az}, {bx, by, bz}) do
+    dx = bx - ax
+    dy = by - ay
+    dz = bz - az
+    dx * dx + dy * dy + dz * dz <= 256.0 * 256.0
   end
 
   defp sample_age({:sample, age, _, _, _}), do: {:ok, age}

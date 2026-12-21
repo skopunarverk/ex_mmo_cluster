@@ -604,6 +604,69 @@ defmodule MmoContracts.MagicWireTest do
     assert {:error, :invalid_message} = Codec.decode(binary_part(spell, 0, 126))
   end
 
+  test "0x82 v2 人物目标（granularity == 5）：施放要求目标与生命代次正值，报价/控制允许零目标，非法字段显式拒绝" do
+    program = ir_program("fireball")
+    digest = Base.decode16!(@ir["catalog_digest"], case: :lower)
+
+    encode_0x82 = fn opts ->
+      action = Keyword.fetch!(opts, :action)
+      {dx, dy, dz} = Keyword.get(opts, :direction, {1.0, 0.0, 0.0})
+      {x, y, z} = Keyword.get(opts, :micro, {0, 0, 0})
+      incarnation = Keyword.get(opts, :incarnation, 0)
+      {birth, occ} = Keyword.get(opts, :owner, {0, 0})
+      material = Keyword.get(opts, :material, 0)
+      granularity = Keyword.get(opts, :granularity, 5)
+
+      <<0x82, 42::64, 7::32, 1::64, action::8, digest::binary-size(32), dx::float-64,
+        dy::float-64, dz::float-64, x::signed-64, y::signed-64, z::signed-64, incarnation::64,
+        birth::64, occ::32, material::16, granularity::8, byte_size(program)::16, program::binary>>
+    end
+
+    # action == 1 施放：target_id > 0 且 incarnation > 0 通过。
+    cast_frame = encode_0x82.(action: 1, owner: {2002, 0}, incarnation: 3)
+
+    assert {:ok,
+            {:voxel_spell_intent,
+             %{
+               action: 1,
+               granularity: 5,
+               owner: {2002, 0},
+               incarnation: 3,
+               micro: {0, 0, 0},
+               material: 0,
+               program: ^program
+             } = req}} = Codec.decode(cast_frame)
+
+    assert Codec.intent?({:voxel_spell_intent, req})
+
+    # action in [0, 2, 3]：无目标（{0, 0} / 0）与正目标均允许。
+    for action <- [0, 2, 3] do
+      assert {:ok, {:voxel_spell_intent, %{action: ^action, granularity: 5, owner: {0, 0}}}} =
+               Codec.decode(encode_0x82.(action: action, owner: {0, 0}, incarnation: 0))
+
+      assert {:ok, {:voxel_spell_intent, %{action: ^action, granularity: 5, owner: {2002, 0}}}} =
+               Codec.decode(encode_0x82.(action: action, owner: {2002, 0}, incarnation: 3))
+    end
+
+    # 反例：action == 1 缺少 target_id 或 incarnation，或非零 micro / material / occurrence / 非单位方向 / 非法 granularity。
+    for bad <- [
+          encode_0x82.(action: 1, owner: {0, 0}, incarnation: 3),
+          encode_0x82.(action: 1, owner: {2002, 0}, incarnation: 0),
+          encode_0x82.(action: 1, owner: {0, 0}, incarnation: 0),
+          encode_0x82.(action: 1, owner: {2002, 1}, incarnation: 3),
+          encode_0x82.(action: 1, owner: {2002, 0}, incarnation: 3, micro: {1, 0, 0}),
+          encode_0x82.(action: 1, owner: {2002, 0}, incarnation: 3, material: 11),
+          encode_0x82.(action: 0, owner: {0, 1}, incarnation: 0),
+          encode_0x82.(action: 0, micro: {0, 1, 0}),
+          encode_0x82.(action: 0, material: 1),
+          encode_0x82.(action: 1, owner: {2002, 0}, incarnation: 3, direction: {0.5, 0.0, 0.0}),
+          encode_0x82.(action: 1, owner: {2002, 0}, incarnation: 3, granularity: 4),
+          encode_0x82.(action: 1, owner: {2002, 0}, incarnation: 3, granularity: 6)
+        ] do
+      assert {:error, :invalid_message} = Codec.decode(bad)
+    end
+  end
+
   # ── 0x83 v2 ──
 
   defp caster_fields(f) do

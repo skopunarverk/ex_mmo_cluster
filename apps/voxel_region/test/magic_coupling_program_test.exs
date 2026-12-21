@@ -26,12 +26,14 @@ defmodule VoxelRegion.MagicCouplingProgramTest do
     assert %{mechanical | symbols: base.symbols, digest: base.digest} == base
     assert Map.drop(c.signals, [16, "env.temperature"]) == mechanical.signals
     assert Map.drop(c.knobs, [12, "glow.color"]) == mechanical.knobs
-    assert Map.drop(c.symbols, [68]) == mechanical.symbols
+    assert Map.drop(c.symbols, [33, 68]) == mechanical.symbols
     assert Enum.take(c.presets, 35) == mechanical.presets
 
     assert %{
              c
              | symbols: mechanical.symbols,
+               reserved: mechanical.reserved,
+               limits: mechanical.limits,
                presets: mechanical.presets,
                signals: mechanical.signals,
                knobs: mechanical.knobs,
@@ -39,11 +41,14 @@ defmodule VoxelRegion.MagicCouplingProgramTest do
            } == mechanical
 
     assert c.reserved[26] == "cpl.mass"
+    refute Map.has_key?(c.reserved, 33)
+    assert c.symbols[33].id == "move.track"
+    assert c.limits.counts.n_motion == 2
     assert c.symbols[65].id == "anchor.volley"
     assert c.symbols[66].id == "cpl.mass_coupling"
     assert c.symbols[67].id == "cpl.radial_damping"
     assert c.symbols[68].id == "sense.field"
-    assert length(c.presets) == 38
+    assert length(c.presets) == 39
     for preset <- c.presets, do: assert({:ok, _} = Program.decode_ir(preset.program, c))
   end
 

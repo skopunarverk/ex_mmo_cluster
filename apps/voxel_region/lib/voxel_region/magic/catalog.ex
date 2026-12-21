@@ -205,6 +205,7 @@ defmodule VoxelRegion.Magic.Catalog do
     "mm" => {:lin16, "_mm", 1, "_mm"},
     "dK" => {:lin16, "_dk", 1, "_dk"},
     "mm/s" => {:lin16, "_mmps", 1, "_mmps"},
+    "deg/s" => {:lin16, "_deg_per_s", 1, "_deg_per_s"},
     "cs" => {:lin16, "_cs", 1, "_cs"},
     "cdeg" => {:lin16, "_cdeg", 1, "_cdeg"},
     "bp" => {:lin16, "_bp", 1, "_bp"},
@@ -249,7 +250,7 @@ defmodule VoxelRegion.Magic.Catalog do
     leak_heat_fraction release_heat_fraction thermal_sleep_delta_k thermal_sleep_power_w quote_life_slices
     scratch_unit_step scratch_precision_step)a
 
-  @published_digest "17277807664736b9af6837b1a7b5c9dded80b696b9c340a6ec55b571a2ac510a"
+  @published_digest "5d170f2b6bb43c36d1f7514fc39cef419943e91551b3e446dd2fe0b1a8797605"
 
   @doc "当前正式发布目录（v6）的 sha256 十六进制摘要。"
   def published_digest, do: @published_digest

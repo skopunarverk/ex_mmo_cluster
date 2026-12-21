@@ -2201,6 +2201,40 @@ defmodule VoxelRegion.Magic.Structure do
   end
 
   @doc """
+  跟踪转向（`move.track`）的运转能耗出账：从 `e_op_mj` 扣除整数 `actual = min(e_op_mj, steer_mj)` 并记为灵炁辐射
+  `activity_mj`（同干预活动，不进 `pending_leak`），账目严格整数闭合。
+  """
+  @spec spend_steering(t(), non_neg_integer()) :: {t(), outputs()}
+  def spend_steering(%__MODULE__{status: :running, e_op_mj: e_op} = s, steer_mj)
+      when is_integer(steer_mj) and steer_mj > 0 do
+    before = stored_mj(s)
+    actual = min(e_op, steer_mj)
+    next_s = %{s | e_op_mj: e_op - actual}
+
+    {next_s,
+     %{
+       requests: [],
+       events: [],
+       triggered: [],
+       ledger: ledger(before, next_s, %{}, %{activity_mj: actual}),
+       metrics: %{steer_mj: actual}
+     }}
+  end
+
+  def spend_steering(%__MODULE__{} = s, _steer_mj) do
+    before = stored_mj(s)
+
+    {s,
+     %{
+       requests: [],
+       events: [],
+       triggered: [],
+       ledger: ledger(before, s, %{}, %{}),
+       metrics: %{steer_mj: 0}
+     }}
+  end
+
+  @doc """
   单弹重力做功整数账目更新（设计稿 §8 L298）：带质量飞行结构从高度 `y0` 到 `y1` 时，重力做功
   `delta_g_mj = round(mass_g * g * (y0 - y1))` 直接同步到 `kinetic_mj`（下限 0），并在账本流入端
   `in.gravity_work_mj` 记 `actual_delta`，严格保持整数账闭合。

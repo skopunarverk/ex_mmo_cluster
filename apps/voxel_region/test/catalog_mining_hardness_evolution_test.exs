@@ -22,7 +22,7 @@ defmodule VoxelRegion.CatalogMiningHardnessEvolutionTest do
     assert Base.encode16(old.source_digest, case: :lower) == @qinglan_prev
 
     assert Base.encode16(new.digest, case: :lower) ==
-             "c9d6ff952a1dc74c111b68c40fe9cf6ae922be3f00885d9fe3acc2cdfe5da4c0"
+             "e40a32605480e1b4b0054440c99f8c3778d1300f8d40f60379f8a3321ea260a2"
 
     assert ParameterEvolution.compatible?(old, new)
 
