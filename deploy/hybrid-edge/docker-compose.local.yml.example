@@ -1,0 +1,107 @@
+# 本机混合部署生产编排模板（脱敏版；正式使用请复制到外置生产目录并配合 .env 使用）
+# 与云端薄入口（Nginx + WireGuard + nftables）配套，严禁把真实密钥与 .env 提交入库。
+name: voxim_qinglan_local
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+    env_file:
+      - ./data/.env
+    environment:
+      POSTGRES_USER: ${MMO_DB_USER}
+      POSTGRES_PASSWORD: ${MMO_DB_PASSWORD}
+      POSTGRES_DB: ${MMO_DB_NAME}
+    ports:
+      - "127.0.0.1:24632:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${MMO_DB_USER} -d ${MMO_DB_NAME}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  hindsight:
+    image: voxim-hindsight:${HINDSIGHT_VERSION:-e7-0.10.3-20261120}
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+    env_file:
+      - ./data/hindsight.env
+    environment:
+      # 通过 WSL2 voxim-llm-proxy.py -> wg0 -> 云端本地 LLM 网关
+      HINDSIGHT_API_LLM_BASE_URL: http://host.docker.internal:24655/v1beta/openai
+    ports:
+      - "127.0.0.1:24650:8888"
+    volumes:
+      - hindsight_data:/home/hindsight/.pg0
+    mem_limit: 4096m
+    memswap_limit: 4096m
+    cpus: 2.0
+    stop_grace_period: 45s
+
+  app:
+    image: voxim-server:${VOXIM_VERSION:-20261221-qinglan-sharded-r2}
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - ./data/release.env
+    environment:
+      MMO_DB_HOST: db
+      MMO_DB_PORT: "5432"
+      NPC_LIFE_HINDSIGHT_URL: http://hindsight:8888
+      NPC_JEV_URL: http://host.docker.internal:24655/v1beta/decisions
+      NPC_REFLECT_URL: http://host.docker.internal:24655/v1beta/openai/chat/completions
+      ERL_FLAGS: "+S 8:8"
+      VOXEL_REGION_GENERATION_CONCURRENCY: "4"
+      VOXEL_REGION_RESIDENCY_PRESSURE_MB: "8192"
+      VOXIM_TOPOLOGY: /demo-sharded/topology.json
+      VOXIM_M1_CONFIG: /demo-sharded/scene-1.json
+      VOXIM_KERNEL_MANIFEST: /demo-sharded/kernel-manifest.bin
+    ports:
+      # 绑定宿主机物理网卡 IP（供 WSL2 nftables 从 wg0 转发进入）与回环地址
+      - "${VOXIM_HOST_IP:?set VOXIM_HOST_IP in .env}:20003:20003/udp"
+      - "127.0.0.1:20003:20003/udp"
+      - "${VOXIM_HOST_IP:?set VOXIM_HOST_IP in .env}:24641:24641/tcp"
+      - "127.0.0.1:24641:24641/tcp"
+    mem_limit: 16g
+    memswap_limit: 16g
+    cpus: 8.0
+    stop_grace_period: 60s
+    volumes:
+      - ./data/server-state:/demo
+      - ./data/catalogs-sharded:/demo-sharded:ro
+      - ./data/world:/demo-20261209-world
+      - ./data/floating-islands:/srv/voxim/floating-islands
+      - ./data/tls:/access:ro
+
+  # 与 app 共享同一网络命名空间，使转发到 127.0.0.1:24640 的请求对端为回环，
+  # 零代码改动满足 AuthServerWeb.Plugs.ClientIP 的 X-Real-IP 回环校验。
+  http_bridge:
+    image: nginx:1.26-alpine
+    restart: unless-stopped
+    network_mode: "service:app"
+    depends_on:
+      - app
+    volumes:
+      - ./http_bridge.conf:/etc/nginx/nginx.conf:ro
+
+volumes:
+  pg_data:
+  hindsight_data:

@@ -2,8 +2,9 @@
 
 One release (`voxim_server`) runs the canonical World, Auth (HTTP) and Gate (QUIC) on one BEAM node.
 Scenes are started from a topology file: one local Scene, plus any number of Scene peer nodes started
-from the same release on the same host (Qinglan: two Scenes split at X = 41 m). Postgres holds the
-authoritative overlay log, accounts/characters and NPC memories.
+from the same release on the same host (Qinglan: two WorldShards `zone_west` / `zone_east` split at
+`X = 512 m` / `rx = 8`, L3-aligned). Postgres holds the authoritative overlay log, accounts/characters
+and NPC memories.
 
 ## Files
 
@@ -14,6 +15,7 @@ authoritative overlay log, accounts/characters and NPC memories.
 | `.env.example` | Every setting; copy to `.env` |
 | `upgrade.sh <version>` | Backup (pg_dump + published prefabs + Hindsight `hindsight-admin backup`) → switch version → wait for QUIC |
 | `nginx.conf.example` | TLS termination for the portal and game hosts (see Domains) |
+| `hybrid-edge/` | 云端薄入口（Nginx + WireGuard + nftables）+ 本机算力混合部署模板、脚本与多 WorldShard 切流/回滚手册 |
 | `qinglan-memory-guard.py` | 青岚 app 容器的内存守护（见“青岚内存兜底”） |
 | `hindsight/build-image.sh <version>` | 构建 `voxim-hindsight:<version>`（见“Hindsight”） |
 | `hindsight/Dockerfile` | 生产 Hindsight 镜像：0.10.3 slim（digest 钉死）+ 钉版本的 ONNX / flashrank 依赖 + 烘入的两个模型 + M-3c 配置 |
