@@ -226,13 +226,21 @@ defmodule CharacterServer.Migration do
     end)
   end
 
+  # 一次性历史表回填：读取本系统自身持久化在 PostgreSQL 中的历史快照（可能包含已迁出/删除的旧版本原子，
+  # 且离线 eval 进程未必已加载 voxel_region 模块），与 `VoxelRegion.OverlayLog` 快照读取一致。
   defp decode_payload(<<"VXP3", 0, compressed::binary>>) do
     bin = compressed |> :zstd.decompress() |> IO.iodata_to_binary()
-    %{format: 1, value: value} = :erlang.binary_to_term(bin, [:safe])
-    value
+
+    case :erlang.binary_to_term(bin) do
+      %{format: 1, value: value} -> value
+      other -> other
+    end
   end
 
   defp decode_payload(bin) when is_binary(bin) do
-    :erlang.binary_to_term(bin, [:safe])
+    case :erlang.binary_to_term(bin) do
+      %{format: 1, value: value} -> value
+      other -> other
+    end
   end
 end
