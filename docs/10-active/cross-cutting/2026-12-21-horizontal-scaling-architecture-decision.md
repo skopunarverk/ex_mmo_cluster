@@ -161,8 +161,8 @@ flowchart TB
 | **Slice 1** | 新建 `apps/character_server`；PG 角色资产表 + 迁移；8 类资产迁出 `VoxelRegion.World`；`Economy/Market/Contracts/Orders/Orgs/Party/CreativeTrade` 收口至 `character_server`；删 Escrow/Reconciler Saga；采集/建造幂等凭证 | 1) `character_server` 脱离 `scene_server`/`voxel_region` 独立启动与并发 P2P/Market 单库 ACID 零和审计（`3/3` + `data_service 25/25`）；<br/>2) `world_server` / `gate_server` / `world_genesis` 经济与玩法闭环验证（`10/10` + `18/18` + `2/2`）；<br/>3) 双 `WorldShard` 共享 PG 资产 + `World` 零滞留外迁字段 + `Migration` 幂等回填 + `voxel_region` 65/65 全绿；<br/>4) 全仓 `--warnings-as-errors` 0 警告 | 已完成 |
 | **Slice 2** | `VoximMovement` Rust 共享碰撞缓存/Zone 共享 `WorldResource`；`ZoneSupervisor`（`:rest_for_one`）共置 `{WorldShard, Scene}`；彻底删除 `VoxelRegion.Replica` | 1) Rust 并发共享 `ChunkGeometryCache` 单测（`6/6`，16 并发世界 48 块 → 2 miss / 46 hits + 释放归零）；<br/>2) BEAM NIF `shared_chunk_cache_test.exs`（`1/1`）；<br/>3) `ZoneSupervisor`（`:rest_for_one`）+ `Topology`（零 Replica）+ `VoximTransfer`（`3/3`）；<br/>4) 全仓 `--warnings-as-errors` 0 警告 | 已完成 |
 | **Slice 3** | DB 按 `shard_id` 分区；`512 m`（`L3`）对齐双 `WorldShard` 分片；1-region Halo（payload 环/热/液/投射物/跨缝预制件拒单）；异步 `CoarseAggregator`（`L4–L5`）；HTTP `/game/regions` 跨片路由 | 1) 双 `WorldShard` 同 `content_version` 独立 `shard_seq` 写库与冷恢复无冲突 + L3 对齐校验（`world_sharding_and_halo_test.exs`）；<br/>2) 1-region Halo `66³` 邻环、热通量幂等、液体质量/焓守恒与拒收退回、投射物移交、跨缝预制件拒单 + 异步 `L4–L5` 收敛与 `ShardRouter` 混批路由（`3/3`）；<br/>3) `access_test.exs`（`11/11`）+ `world_state_paging_test.exs`（`33/33`）+ `data_service/voxel/`（`5/5`）+ `--warnings-as-errors` 0 警告 | 已完成 |
-| **Slice 4** | 双端升级 Hello 73（`shard_id` + per-shard `seq`）；`ex_mmo_cluster` + `../Voxim` 黄金字节测试；UE 5.8 编译与跨分片预测/体素/属性窗单测；双 Zone 实机联调与 16p/100p 容器验收（待合入后实机复核） | 1) 服务端 Hello 73 协议 + 跨 `WorldShard` 流式移交放行 + `Ready.shard_id` 校验：`apps/mmo_contracts`（`409/409`，31 份 G0 冻结样本零改动，含 `hello73_shard_wire_test.exs`）+ `voxim_transfer_test.exs`（`1/1`）+ `apps/gate_server`（`8/8`）+ 全仓 `--warnings-as-errors` 0 警告；<br/>2) 客户端 `Voxim` Hello 73 编解码 + `FMmoPrediction`/`FVoxelLodWorld`/`FVoxelDamageStore` 跨分片重锚 + UE 5.8 Win64 编译（`UnrealEditor-Voxim.dll` 0 错）+ `VoximTestOnly` 23/23 全绿（含 Elixir↔C++ 逐字节一致 `Voxim.M1.Codec.Hello73ShardId`、`Voxim.M1.Codec.Golden` 36 向量、`Voxim.M1.Timeline.CrossShardTransferReanchor`、`Voxim.Magic.WireV2.Golden`、`Voxim.R7.B3.PropertyWindow`）；<br/>3) 残余实机验收项（本地 `2 vCPU / 4.6 GiB` 双真实 UE 跨 Zone 步行/传送/挖建/水流/交易与 16p/100p 容器压测）待合入联调阶段执行 | 已完成（协议与双端单测闭环；实机/容器联调待合入后复核） |
-| **Slice 5** | 百人同屏 AOI $O(N^2)$ UDP 广播优化：`AOI` 距离/密度分级降频 + 静止抑制 + 饥饿累加器实体预算调度；`QuicConnection.pack_datagram` $O(k)$ 线性化合包 | 1) `aoi_lod_and_budget_test.exs`（`3/3`）：100 人同屏 60 Hz 连续移动单观察者每拍 ≤ 16 条（默认预算）、近距 20 Hz > 中距 > 远距且零饿死、100 人叠点公平轮询零饿死、静止保活降频 + 状态突变即时穿透、100p 聚合 UDP TX ≤ 45 Mbps（`> 82%` 降幅）；<br/>2) `voxim_aoi_test.exs` + `voxim_replication_test.exs`（合共 `26/26`）+ `quic_datagram_packing_test.exs` + `quic_connection_bounds_test.exs`（`8/8`，交错 tick 15 条压成 3 个 MTU-1200 满载包，单包仅 1 次编码）；<br/>3) 全仓 `--warnings-as-errors` 0 警告（实机 100p/130p 同构容器压测待分支合入后复核） | 已完成 |
+| **Slice 4** | 双端升级 Hello 73（`shard_id` + per-shard `seq`）；`ex_mmo_cluster` + `../Voxim` 黄金字节测试；UE 5.8 编译与跨分片预测/体素/属性窗单测；生产组合根多 `WorldShard` 接线 + 真实双 `WorldShard` 与真 UE 5.8 客户端实机验证 | 1) 服务端 Hello 73 协议 + 跨 `WorldShard` 流式移交放行 + `Ready.shard_id` 校验：`apps/mmo_contracts`（`409/409`，31 份 G0 冻结样本零改动，含 `hello73_shard_wire_test.exs`）+ `voxim_transfer_test.exs` / `topology_test.exs` / `zone_supervisor_test.exs`（`4/4`）+ `apps/gate_server`（`6/6`）+ 全仓 `--warnings-as-errors` 0 警告；<br/>2) 客户端 `Voxim` Hello 73 编解码 + `FMmoPrediction`/`FVoxelLodWorld`/`FVoxelDamageStore` 跨分片重锚 + UE 5.8 Win64 编译（`UnrealEditor-Voxim.dll` 0 错）+ `VoximTestOnly` 23/23 全绿；<br/>3) 实机生产镜像（`voxim-server:zone-sharding-verify`）双 `WorldShard`（`zone_west`/`zone_east`）+ 真 UE 5.8 客户端实机步行跨 `X = 0 m` 接缝验收通过（详见 §5） | 已完成并实机验收 |
+| **Slice 5** | 百人同屏 AOI $O(N^2)$ UDP 广播优化：`AOI` 距离/密度分级降频 + 静止抑制 + 饥饿累加器实体预算调度；`QuicConnection.pack_datagram` $O(k)$ 线性化合包 | 1) `aoi_lod_and_budget_test.exs`（`3/3`）+ `voxim_aoi_test.exs` + `voxim_replication_test.exs`（`26/26`）+ `quic_datagram_packing_test.exs` + `quic_connection_bounds_test.exs`（`8/8`）；<br/>2) 8C/16G 同构生产镜像 100p / 130p 全员同屏 60 Hz 实机压测验收通过：100p UDP TX `260.3 → 54.69 Mbps`（`-79.0%`），130p `p95 RTT 888.5 → 5.38 ms`（`165×`）、`OwnerAck 72.8% → 99.89%`（详见 §5） | 已完成并实机验收 |
 
 ---
 
@@ -170,3 +170,60 @@ flowchart TB
 
 1. **双仓路径隔离**：`C:/Users/DYZ/orca/workspaces/ex_mmo_cluster/Voxim` 当前为指向 `D:/hemifuture/Voxim` 的共享 junction；从 Slice 2 起修改 `Voxim` Rust 核与 C++ 时，将在 `zone-sharding` 工作区内显式指向 `C:/Users/DYZ/orca/workspaces/Voxim/zone-sharding`（绝不修改共享 junction 影响主工作区，也绝不触碰 `D:/hemifuture/Voxim` 中用户的未提交改动）。
 2. **数据迁移可验证**：Slice 1（`voxel_world_globals` / `voxel_world_state` → PG 角色资产表）与 Slice 3（旧单世界体素表 → 带 `shard_id` 分片表）均提供可重复、幂等、可审计的一次性迁移任务，并在本地生产库快照复刻上跑通验证。
+
+---
+
+## 5. 实机端到端与容器压测验收记录（2026-12-21）
+
+所有实机验证均在隔离 Docker Compose 环境（项目 `voxim_zs_verify`，容器镜像 `voxim-server:zone-sharding-verify` 基于 `ex_mmo_cluster@db580937` + `Voxim@c6ec0e45` 构建，导入青岚生产库快照 `production-current.sql` 并执行 `DataService.Release.migrate()` + `CharacterServer.Migration.backfill_from_voxel_tables/1` 实测回填 `casters=4, materials=355`）上完成，未触碰线上或主工作区环境。全部原始采样产物保留于本工作区 `.demo/observe/zone-sharding-verify-20261221/`。
+
+### 5.1 实机验收暴露并根因修复的 4 个真实生产缺陷
+
+| # | 提交 | 暴露场景 | 根因与修复 |
+| --- | --- | --- | --- |
+| 1 | `0339f334` | 生产快照 `backfill_from_voxel_tables/1` | 历史 `voxel_world_globals` ETF 含已退场模块原子，`:safe` 解码崩溃；改为信任库历史快照直接 `:erlang.binary_to_term/1`（与 `OverlayLog`/`CityProjects` 一致） |
+| 2 | `edcc6b6a` | 生产库冷启动 `VoxelRegion.World` | Slice 1 移除 `:trade_receipts` 等外迁原子后 `OverlayLog.term/1` `[:safe]` 报 `ArgumentError`；在 `OverlayLog.historical_atoms/0` 登记退场原子，24/24 条生产 ETF `bad=0` |
+| 3 | `8d04be1d` | 多 Scene `:peer` 节点冷启动 | 删除 `Replica` 后 `Topology.start_peer/4` 仍向 `:peer` 透传 `:voxel_region` `:root/:weather`，导致 `voxim_scene2` 误起第二个 `VoxelRegion.World` 争抢 PG `voxel_overlay_log`（`23505` 冲突且内存翻倍至 `2.57 GiB`）；非分片 peer 剥离 `:root/:weather`、分片 peer 剥离 `:weather` |
+| 4 | `db580937` | 双 `WorldShard` 实机跨片步行 | `WindowSnapshot` 三个冻结视图漏带 `:shard_bounds` 致线协议 `shard_id` 恒为 `0`；且跨 `WorldShard` `Transfer` 未更新目标 `shard_id` 与重连目标分片 `CollisionStream`；补齐冻结字段、Gate `shard_info` 解析、`CollisionUpdates` 跨片重锚与目标 `Player` 独立 `CollisionStream` 重建 |
+
+### 5.2 8C / 16G 同构容器百人同屏 60 Hz AOI 压测（vs `r8` 基线）
+
+| 场景 | 进服 / 断连 / 容器报错 | 服务端 CPU（满 800%） | 容器峰值内存 | `TimeProbe` RTT (`p50 / p95 / max`) | `OwnerAck` 完整度 | 实测内核 UDP TX 带宽 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `r8` 基线 100p | 100/100 / — / — | 均 521.9% / 峰 742.2% | 870 MiB | 12.5 / 19.8 ms | 94.8% | **260.3 Mbps** |
+| **本次 100p（`stress-100p-v3`）** | **100/100 / 0 断连 / 0 error** | **均 428.5% / 峰 467.3%** | 2,247.8 MiB（`oom=false`） | **1.04 / 4.55 / 8.67 ms** | **99.94%** | **54.69 Mbps（-79.0% / 4.76×）** |
+| `r8` 基线 130p（拐点崩溃） | 130/130 / — / — | 均 592.0% / 峰 **805.5%** | 1.18 GiB | 21.8 / **888.5 ms** | 72.8% | 拥塞跌至 160.7 Mbps |
+| **本次 130p（`stress-130p-v3`）** | **130/130 / 0 断连 / 0 error** | **均 561.7% / 峰 627.4%** | 2,767.4 MiB（`oom=false`） | **1.83 / 5.38 / 9.71 ms** | **99.89%** | **78.06 Mbps（无拥塞）** |
+
+- 实测客户端 QUIC 应用层载荷：100p `49.37 Mbps`（单人 `63.9 dgram/s`，每包平均 `7.38 records`）；130p `70.73 Mbps`。
+
+### 5.3 2 vCPU / 4600 MiB 生产约束全链路 & 经济审计
+
+- **`tier2-16p`（16 人全链路）**：16/16 冷登 + 1,315 区 HTTP（`19.5 s`，全员互见 15 邻）；16/16 跨 Scene `1→2→1`（2 次移交/人，0 停顿）；16/16 冷奥尔图托尔信标 + 1,071 区 HTTP（`40.5 s`，**0 超时**）+ 城内主路步行 `290–301 m`（64 窗）；峰值内存 **`3,671.63 MiB`（`oom=false`）**，相较 `r8` 同配置 `4,475.84 MiB`（`oom=true`）**净降 `804 MiB` 并消除 OOM**；`restarts=0`、`container_errors=0`。
+- **`tier3-8p-v2`（8 人并发经济/隔离/法术/断连）**：20/20 并发 P2P 交易（PG ACID `character_server`，透支拒绝 `overdraft_rejected=true`，总额 `400,000 → 400,000` 严格零和）；私聊隔离零泄露；8/8 野外并发施法（`0x68 status=0`）；半数断连 `0` 幽灵残留；`restarts=0`、`container_errors=0`。
+
+### 5.4 生产组合根真实双 `WorldShard`（`X = 0 m` L3 接缝）+ 真 UE 5.8 客户端实机验证
+
+拓扑配置：`zone_west`（`scene_id=1`, `shard_code=1`, `rx_max=0`）与 `zone_east`（`scene_id=2`, `shard_code=2`, `rx_min=0`）由 `WorldServer.Topology` + `ZoneSupervisor`（`:rest_for_one`）同容器启动，挂载 `VoxelRegion.CoarseAggregator` 与 `VoxelRegion.ShardRouter`（`467.7 MiB` RAM，0 error）：
+
+1. **双分片 Harness 端到端（`sharded-e2e-v2`）**：
+   - 东/西入场握手严格返回 `initial_shards: {east: 2, west: 1}`；
+   - HTTP `/ingame/voxel/regions` 单次混批请求同时返回西片 `L0 {-1,8,0}` + 东片 `L0 {0,8,0}` + `CoarseAggregator` `L4 {0,0,0}`（`51,988 B`，`28.34 ms`）；
+   - 跨缝步行 `X=+12 → -11.05 → +8.47 m` 完成 `2` 次跨分片移交（`shard 2 → 1 → 2`，`0` 停顿）；
+   - 跨分片 P2P 交易总额 `100,000 → 100,000`（`zero_sum_ok=true`）。
+2. **双向 1-region Halo `66³` 实时边界传播**：
+   - 在运行中 `zone_east` 对贴缝坐标 `{0, 520, 32}` 写入石材（`seq=2`），150 ms 内 `zone_west` `halo.ring_index` 收到精确 `66³` 邻环坐标 `{-1, 8, 0} => %{{65, 9, 33} => {1, ...}}`，复原为 `0` 后同步更新；
+   - 跨缝热通量投递 `deliver_halo_heat_flux/5` 首次 `{:ok, :applied}`、重放 `{:ok, :replayed}`，`zone_west` 账本精确入账 `1500.0 J`。
+3. **真实 UE 5.8 客户端实机跨 `WorldShard` 步行与视口截图（`ue-sharded-e2e`）**：
+   - 由 `C:/Users/DYZ/orca/workspaces/Voxim/zone-sharding` 编译产物直连本地双分片 Hello 73 服务端（`MmoSceneId=2`），冷登揭幕 `9.555 s`（`27` L0 区域，`117,451 B`），HTTP 经 `ShardRouter` 成功响应 **`62`** 次 `200 OK`；
+   - 通过普通 Win32 键盘输入向西走过 `X = 0 m` 接缝（`X=12.0 → -7.44 m`）：
+     - `M4a transfer_commit old_scene=2 new_scene=1 cut=36188 seq=983 N=13 R=1 logical_delta_m=0.000000000 wait_ms=0.000 ready=1`；
+     - 跨片重连 `CollisionStream` 后独立分片序号从 `zone_east` `N=13` 无缝重锚至 `zone_west` `N=3`：`B3 window_begin seq=3` → `B3 window_resident seq=3 resident_ms=0.008 apply_ms=0.542`；
+     - 全程所有 `M1 ack_applied` 非零误差帧数 **`0`**，`server_errors = 0`；
+   - 东片（`青岚市集 · 东 12 · 南 32 · 516m`，`FPS 189`）与西片（`西门拓荒区 · 西 7 · 南 32 · 518m`，`FPS 135`）前后实机 D3D12 视口截图均已读图确认渲染完整、接缝无破洞，且包含真实施法扣能（`5,000 → 4,989 kJ`）闭环。
+
+### 5.5 未验证项与残余风险
+
+1. `:operator` 运维原始单格写（`VoxelRegion.World.apply_edit/3`）当前未加 `ShardBounds` 越界拦阻（玩家交互与 HTTP `ShardRouter` 已按归属分片路由），后续如需运维直连容错可按需在写入口补单点边界断言；
+2. 当前双 `WorldShard` 实机验证运行在单容器多监督树（同节点），跨物理主机多 BEAM 节点分布式互连（远端 Erlang Distribution + 跨机 Halo 延迟）及持续高并发跨缝体素改写下的 `CoarseAggregator` L4–L5 周期落盘，待上线多机演练阶段复测；
+3. 两仓成果目前完整隔离在分支 `dyzdyz010/zone-sharding`，合入主线 `master`/`main` 与构建正式上线镜像前需用户确认。
