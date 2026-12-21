@@ -160,92 +160,59 @@ defmodule VoxelRegion.ServeOffloadTest do
     assert :ok == Task.await(waiter, 1_000)
   end
 
-  defmodule CountingEnsureSource do
-    @moduledoc "只测试替身：在 ensure/3 中统计并发进入数，验证 World.prepare/ensure_source 受全局 ServeGate 限流。"
-    def open(opts) do
-      {:ok,
-       %{
-         cv: 0x1234_5678_9ABC_DEF1,
-         root: Keyword.fetch!(opts, :root),
-         active: Keyword.fetch!(opts, :active),
-         max_active: Keyword.fetch!(opts, :max_active)
-       }}
-    end
-
-    def content_version(s), do: s.cv
-    def world_dir(s), do: s.root
-    def generated(_s), do: 0
-
-    def ensure(s, _level, _region) do
-      now = :atomics.add_get(s.active, 1, 1)
-      update_max(s.max_active, now)
-      Process.sleep(30)
-      :atomics.sub(s.active, 1, 1)
-      :ok
-    end
-
-    def read(s, level, region) do
-      cells = :binary.copy(<<0::16-little>>, 66 * 66 * 66)
-      payload = %Payload{level: level, region: region, cells: cells}
-      bytes = Payload.encode(payload, %{}, 0, s.cv)
-      {:ok, header} = Codec.decode_payload_header(bytes)
-      {:ok, bytes, header}
-    end
-
-    defp update_max(ref, val) do
-      cur = :atomics.get(ref, 1)
-
-      if val > cur do
-        case :atomics.compare_exchange(ref, 1, cur, val) do
-          :ok -> :ok
-          _ -> update_max(ref, val)
-        end
-      end
-    end
-  end
-
-  # 回归（2026-12-19 线上 HTTP 13.3 s / thermal_sim 9.84 s 尖峰）：
-  # 多路并发 serve 的 ensure_source 冷生成未经过全局 ServeGate，打满 1.8 vCPU 容器 DirtyCpu 引发 CFS 限流。
-  test "并发 serve 的 ensure_source 冷生成受全局 ServeGate 并发上限约束" do
-    root = Path.join(System.tmp_dir!(), "serve-gate-ensure-#{System.unique_integer([:positive])}")
+  # 回归（2026-12-19 线上 HTTP 13.3 s / thermal_sim 9.84 s 尖峰；R7 收敛到 Store 冷生成边界）：
+  # 仅真正冷生成（GeneratedStore / FloatingIslandStore generate_locked）受 ServeGate 限流，避免打满低核 DirtyCpu 同时不误阻均匀区。
+  test "并发 serve 的冷生成受全局 ServeGate 并发上限约束" do
+    root = Path.join(System.tmp_dir!(), "serve-gate-cold-#{System.unique_integer([:positive])}")
     on_exit(fn -> File.rm_rf!(root) end)
-    active = :atomics.new(1, signed: true)
-    max_active = :atomics.new(1, signed: true)
 
-    start_supervised!({VoxelRegion.ServeGate, name: VoxelRegion.ServeGate, limit: 1})
+    limit =
+      case Process.whereis(VoxelRegion.ServeGate) do
+        nil ->
+          start_supervised!({VoxelRegion.ServeGate, name: VoxelRegion.ServeGate, limit: 1})
+          1
+
+        pid ->
+          :sys.get_state(pid).limit
+      end
 
     world =
       start_supervised!(
         {World,
          name: nil,
-         source: CountingEnsureSource,
-         active: active,
-         max_active: max_active,
+         source: VoxelRegion.FloatingIslandStore,
          log: OverlayLog.Ephemeral,
          root: root}
       )
 
     cv = World.content_version(world)
+    parent = self()
 
-    req1 =
+    holders =
+      for i <- 1..limit do
+        spawn(fn ->
+          VoxelRegion.ServeGate.run(fn ->
+            send(parent, {:cold_gate_held, i})
+            Process.sleep(:infinity)
+          end)
+        end)
+      end
+
+    on_exit(fn -> Enum.each(holders, &Process.exit(&1, :kill)) end)
+    for i <- 1..limit, do: assert_receive({:cold_gate_held, ^i}, 1_000)
+
+    # 主岛地表 mixed region {0, 0, 0} 未缓存：冷生成必须排队等待 ServeGate，释放后立刻完成。
+    req =
       Codec.encode_request(cv, [
-        %{level: 0, region: {10, 0, 0}, have_seq: 0, have_hash: 0},
-        %{level: 0, region: {11, 0, 0}, have_seq: 0, have_hash: 0}
+        %{level: 0, region: {0, 0, 0}, have_seq: 0, have_hash: 0}
       ])
       |> IO.iodata_to_binary()
 
-    req2 =
-      Codec.encode_request(cv, [
-        %{level: 0, region: {12, 0, 0}, have_seq: 0, have_hash: 0},
-        %{level: 0, region: {13, 0, 0}, have_seq: 0, have_hash: 0}
-      ])
-      |> IO.iodata_to_binary()
-
-    t1 = Task.async(fn -> World.serve(world, req1) end)
-    t2 = Task.async(fn -> World.serve(world, req2) end)
-    assert {:ok, _} = Task.await(t1, 5_000)
-    assert {:ok, _} = Task.await(t2, 5_000)
-    assert :atomics.get(max_active, 1) == 1
+    task = Task.async(fn -> World.serve(world, req) end)
+    refute Task.yield(task, 80)
+    Enum.each(holders, &Process.exit(&1, :kill))
+    assert {:ok, reply_iodata} = Task.await(task, 15_000)
+    assert {:ok, ^cv, [{:payload, 0, {0, 0, 0}, _}]} = Codec.decode_reply(IO.iodata_to_binary(reply_iodata))
   end
 
   # 回归（2026-12-19 线上回青岚 47 s / 78 轮 PageLoad / 894/1025 缓存命中仍触发装页）：
@@ -326,5 +293,58 @@ defmodule VoxelRegion.ServeOffloadTest do
     # 干区/湿区在 prepare 阶段统一只预备 L0；确有待接纳水源时由 adopt_liquid_regions 动态补齐 L1–L5（见 prepare_liquid_paging_test）。
     assert {[{0, {0, 0, 0}}], [], []} ==
              VoxelRegion.World.Closure.needs(liquid_state, {:prepare, [{0, {0, 0, 0}}]})
+  end
+
+  # R7 回归（RC4）：ServeGate 仅限流真正的重生成与重编解码；均匀空气 region 的 ensure/read 必须在闸门占满时立即返回。
+  test "R7: ServeGate 占满时均匀空气 region 的 serve 立即返回不阻塞" do
+    root = Path.join(System.tmp_dir!(), "serve-gate-uniform-#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(root) end)
+
+    limit =
+      case Process.whereis(VoxelRegion.ServeGate) do
+        nil ->
+          start_supervised!({VoxelRegion.ServeGate, name: VoxelRegion.ServeGate, limit: 1})
+          1
+
+        pid ->
+          :sys.get_state(pid).limit
+      end
+
+    world =
+      start_supervised!(
+        {World,
+         name: nil,
+         source: VoxelRegion.FloatingIslandStore,
+         log: OverlayLog.Ephemeral,
+         root: root}
+      )
+
+    cv = World.content_version(world)
+    parent = self()
+
+    holders =
+      for i <- 1..limit do
+        spawn(fn ->
+          VoxelRegion.ServeGate.run(fn ->
+            send(parent, {:gate_held, i})
+            Process.sleep(:infinity)
+          end)
+        end)
+      end
+
+    on_exit(fn -> Enum.each(holders, &Process.exit(&1, :kill)) end)
+    for i <- 1..limit, do: assert_receive({:gate_held, ^i}, 1_000)
+
+    # 远超出浮空岛外接圆的高空纯空气区，绝不该排在 ServeGate 后面被饿死。
+    req =
+      Codec.encode_request(cv, [
+        %{level: 0, region: {200, 10, 200}, have_seq: 0, have_hash: 0}
+      ])
+      |> IO.iodata_to_binary()
+
+    task = Task.async(fn -> World.serve(world, req) end)
+    assert {:ok, reply_iodata} = Task.await(task, 500)
+    assert {:ok, ^cv, [{:payload, 0, {200, 10, 200}, _bytes}]} =
+             Codec.decode_reply(IO.iodata_to_binary(reply_iodata))
   end
 end

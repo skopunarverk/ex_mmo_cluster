@@ -44,20 +44,29 @@ defmodule VoxelRegion.World.Pages do
 
   @doc "热步写回后补齐逐格属性的查询索引；不提前判脏，提交仍由 remember/2 登记。整件属性直接按身份查找。"
   def index_live_damage(state, keys) do
-    index = Enum.reduce(keys, state.pages, fn
-      {g, _, _, _, _} = key, index when g in [0, 1, 4] ->
-        # 逐格键含完整空间身份，已有成员的单元不会随温度/HP变化；步间被编辑删除的行交提交入口退休。
-        if Map.has_key?(index.damage_home, key) do
-          index
-        else
-          case Map.fetch(state.damage, key) do
-            {:ok, row} -> elem(damage({index, MapSet.new()}, key, row), 0)
-            :error -> index
+    unit_damage =
+      Enum.reduce(keys, state.pages.unit_damage, fn
+        {g, {mx, my, mz}, _, _, _} = key, acc when g in [0, 1, 4] ->
+          # 逐格键含完整空间身份，单元由微格坐标静态唯一决定（bsr 7 = 8 微格 × 16 宏格），不再冗余写入 damage_home。
+          if Map.has_key?(state.damage, key) do
+            unit = {:chunk, :damage, {bsr(mx, 7), bsr(my, 7), bsr(mz, 7)}}
+
+            case acc do
+              %{^unit => set} ->
+                if MapSet.member?(set, key), do: acc, else: Map.put(acc, unit, MapSet.put(set, key))
+
+              _ ->
+                Map.put(acc, unit, MapSet.new([key]))
+            end
+          else
+            acc
           end
-        end
-      _, index -> index
-    end)
-    %{state | pages: index}
+
+        _, acc ->
+          acc
+      end)
+
+    %{state | pages: %{state.pages | unit_damage: unit_damage}}
   end
 
   @doc "登记一个脏单元（写入口调用）。缺 `page_dirty` 的局部 state（单测夹具）也可用。"
@@ -342,12 +351,16 @@ defmodule VoxelRegion.World.Pages do
       Enum.reduce(instances, Map.get(index, :fine, VoxelRegion.World.Fine.empty_index()), fn id, acc ->
         VoxelRegion.World.Fine.index_delete(acc, id)
       end)
+    identity_damage =
+      for {:page, :identity, _} = unit <- damage_units,
+          id <- Map.fetch!(state.pages.unit_damage, unit),
+          do: id
     index = %{index | instance_home: Map.drop(index.instance_home, instances), home_instances: Map.drop(index.home_instances, MapSet.to_list(l0)),
       aid_home: Map.drop(index.aid_home, aids), home_aids: Map.drop(index.home_aids, MapSet.to_list(l0)),
       children: Map.drop(index.children, instances), covers: Map.drop(index.covers, instances),
       fine_refs: Map.drop(Map.get(index, :fine_refs, %{}), MapSet.to_list(l0)),
       fine: fine_index,
-      damage_home: Map.drop(index.damage_home, damage), unit_damage: Map.drop(index.unit_damage, damage_units),
+      damage_home: Map.drop(index.damage_home, identity_damage), unit_damage: Map.drop(index.unit_damage, damage_units),
       remembered: %{remembered | instances: Map.drop(remembered.instances || %{}, instances),
         attachment_owners: Map.drop(remembered.attachment_owners || %{}, aids),
         liquid_active: MapSet.reject(remembered.liquid_active || MapSet.new(), &MapSet.member?(l0, region_of(&1))),
@@ -615,7 +628,32 @@ defmodule VoxelRegion.World.Pages do
   defp member(%MapSet{} = set, cell), do: MapSet.member?(set, cell)
   defp member(map, cell), do: Map.get(map, cell)
 
-  # 属性行：新旧单元都登记（g=2/3 的 micro 随命中改变，旧单元只能从索引读，不从 before 推）。
+  # 属性行：g=0/1/4 的单元由微格坐标静态唯一决定，直接维护 unit_damage（不入 damage_home）；
+  # g=2/3 的归属依赖实例/附件 home（且 micro 随命中改变），旧单元由 damage_home 追踪。
+  defp damage({index, dirty}, {g, {mx, my, mz}, _, _, _} = key, nil) when g in [0, 1, 4] do
+    unit = {:chunk, :damage, {bsr(mx, 7), bsr(my, 7), bsr(mz, 7)}}
+
+    case index.unit_damage do
+      %{^unit => set} ->
+        if MapSet.member?(set, key) do
+          rest = MapSet.delete(set, key)
+          members = if MapSet.size(rest) == 0, do: Map.delete(index.unit_damage, unit), else: Map.put(index.unit_damage, unit, rest)
+          {%{index | unit_damage: members}, MapSet.put(dirty, unit)}
+        else
+          {index, dirty}
+        end
+
+      _ ->
+        {index, dirty}
+    end
+  end
+
+  defp damage({index, dirty}, {g, {mx, my, mz}, _, _, _} = key, _row) when g in [0, 1, 4] do
+    unit = {:chunk, :damage, {bsr(mx, 7), bsr(my, 7), bsr(mz, 7)}}
+    {%{index | unit_damage: Map.update(index.unit_damage, unit, MapSet.new([key]), &MapSet.put(&1, key))},
+     MapSet.put(dirty, unit)}
+  end
+
   defp damage({index, dirty}, key, row) do
     {old, homes} = Map.pop(index.damage_home, key)
     members = if old, do: drop_member(index.unit_damage, old, key), else: index.unit_damage
@@ -1125,9 +1163,23 @@ defmodule VoxelRegion.World.Pages do
     before_instances = state.instances
     before_owners = state.attachment_owners
 
-    # 身份先于属性行（g=2/3 行的单元读 owner 的 home）。
+    # 身份先于属性行（g=2/3 行的单元读 owner 的 home）；逐格 damage 子块按批归并一次并入 state.damage，减少大表反复路径复制。
     {identity, rest} = Enum.split_with(units, fn {unit, _} -> match?({:page, segment, _} when segment in [:identity, :covers], unit) end)
-    state = Enum.reduce(identity ++ rest, state, fn {unit, value}, s -> put_unit(s, unit, value) end)
+    {chunk_damage, other_rest} = Enum.split_with(rest, fn {unit, _} -> match?({:chunk, :damage, _}, unit) end)
+    state = Enum.reduce(identity ++ other_rest, state, fn {unit, value}, s -> put_unit(s, unit, value) end)
+
+    state =
+      case chunk_damage do
+        [] ->
+          state
+
+        [{_, rows}] ->
+          if map_size(rows) == 0, do: state, else: %{state | damage: Map.merge(state.damage, rows)}
+
+        many ->
+          batch = Enum.reduce(many, %{}, fn {_, rows}, acc -> if map_size(rows) == 0, do: acc, else: Map.merge(acc, rows) end)
+          if map_size(batch) == 0, do: state, else: %{state | damage: Map.merge(state.damage, batch)}
+      end
 
     # 仅 `:identity` 单元会新增 instances / attachment_owners；按增量提取 O(|delta|)，避免每批对全世界做 Map.drop。
     {new_instances, new_aids} =
@@ -1139,8 +1191,14 @@ defmodule VoxelRegion.World.Pages do
           for({{:page, :identity, _}, v} <- identity, {aid, rec} <- v.attachment_owners, not Map.has_key?(before_owners, aid), into: %{}, do: {aid, rec})
         }
       end
-    loaded_rows = for {unit, value} <- units, row <- unit_rows(unit, value), do: row
-    state = index_loaded(state, new_instances, new_aids, loaded_rows)
+
+    identity_damage_rows = for {{:page, :identity, _}, v} <- identity, row <- Map.values(v.damage), do: row
+    loaded_rows =
+      Enum.reduce(chunk_damage, identity_damage_rows, fn {_, rows}, acc ->
+        Enum.reduce(rows, acc, fn {_, row}, a -> [row | a] end)
+      end)
+
+    state = index_loaded(state, new_instances, new_aids, chunk_damage, identity_damage_rows)
     fine_keys = for {_, %{fine: _} = row} <- new_instances, r <- VoxelRegion.World.Fine.regions(row), do: {0, r}
     state = if fine_keys == [], do: state, else: %{state | snapshots: Enum.into(fine_keys, state.snapshots)}
     loaded = %{instances: new_instances, attachment_owners: new_aids,
@@ -1164,12 +1222,8 @@ defmodule VoxelRegion.World.Pages do
   defp unit_key({:fragment, _, {_, page}}), do: {0, page}
   defp unit_key({:page, _, key}), do: key
 
-  defp unit_rows({:chunk, :damage, _}, rows), do: Map.values(rows)
-  defp unit_rows({:page, :identity, _}, value), do: Map.values(value.damage)
-  defp unit_rows(_unit, _value), do: []
-
   # 装入的身份与属性行进页索引（与 `remember/2` 同一归属规则，不判脏）；`remembered` 换成装入后的整表，下一笔提交只比较其后的改动。
-  defp index_loaded(state, instances, aids, rows) do
+  defp index_loaded(state, instances, aids, chunk_damage, identity_rows) do
     index = state.pages
 
     {homes, members, children, fine_refs, fine_index} =
@@ -1189,9 +1243,18 @@ defmodule VoxelRegion.World.Pages do
         {Map.put(homes, aid, region), Map.update(members, region, MapSet.new([aid]), &MapSet.put(&1, aid))}
       end)
 
-    index = %{index | aid_home: homes, home_aids: members}
+    unit_damage =
+      Enum.reduce(chunk_damage, index.unit_damage, fn {unit, rows}, acc ->
+        if map_size(rows) == 0 do
+          acc
+        else
+          set = MapSet.new(Map.keys(rows))
+          Map.update(acc, unit, set, &MapSet.union(&1, set))
+        end
+      end)
 
-    index = index_loaded_damage(index, rows)
+    index = %{index | aid_home: homes, home_aids: members, unit_damage: unit_damage}
+    index = index_loaded_damage(index, identity_rows)
 
     %{state | pages: index}
   end
@@ -1365,7 +1428,6 @@ defmodule VoxelRegion.World.Pages do
     do: %{s | epochs: Map.put(s.epochs, chunk, cells)}
   defp put_unit(s, {:chunk, :placed_by, chunk}, cells) when map_size(cells) > 0, do: %{s | placed_by: Map.put(s.placed_by, chunk, cells)}
   defp put_unit(s, {:chunk, segment, _}, _empty) when segment in [:epochs, :placed_by], do: s
-  defp put_unit(s, {:chunk, :damage, _}, rows), do: %{s | damage: Map.merge(s.damage, rows)}
 
   defp put_unit(s, {:page, :identity, {0, region}}, v) do
     s =

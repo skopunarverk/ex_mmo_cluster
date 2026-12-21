@@ -158,7 +158,7 @@
       "scene_id": 1,
       "id": "qinglan_south_boar_ridge",
       "species_id": "boar",
-      "anchor": [16.0, 516.0, -168.0],
+      "anchor": [16.0, 495.0, -168.0],
       "radius_m": 18.0,
       "max_alive": 4,
       "respawn_delay_ms": 60000,

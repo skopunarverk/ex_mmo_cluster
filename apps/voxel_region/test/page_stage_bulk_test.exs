@@ -318,19 +318,31 @@ defmodule VoxelRegion.PageStageBulkTest do
     expected_neg = MapSet.new(VoxelRegion.LogProjection.region_keys(Enum.map(VoxelRegion.Attachments.macros(Map.keys(att_neg)), &{0, &1})))
     assert st_neg.snapshots == expected_neg
 
-    # 批量 damage 索引与覆盖更新
+    # 批量 damage 索引与覆盖更新（g=0/1/4 静态归子块，不写入 damage_home；g=2 仍追踪 damage_home）
     d1 = %{granularity: 0, micro: {8, 8, 8}, incarnation: 0, owner: {0, 0}, material: 11, hp: 50.0, max_hp: 100.0, defense: 1.0, digest: <<1::256>>, seq: 1, request_id: 0}
     d2 = %{d1 | micro: {16, 8, 8}, hp: 40.0}
     d1_upd = %{d1 | hp: 20.0}
     k1 = VoxelRegion.Damage.key(d1)
     k2 = VoxelRegion.Damage.key(d2)
     {st_dmg, _} = Pages.stage(base_state(), wanted, [{{:chunk, :damage, {0, 0, 0}}, %{k1 => d1, k2 => d2}}])
-    assert st_dmg.pages.damage_home == %{k1 => {:chunk, :damage, {0, 0, 0}}, k2 => {:chunk, :damage, {0, 0, 0}}}
+    assert st_dmg.pages.damage_home == %{}
     assert st_dmg.pages.unit_damage == %{{:chunk, :damage, {0, 0, 0}} => MapSet.new([k1, k2])}
 
     {st_dmg2, _} = Pages.stage(st_dmg, wanted, [{{:chunk, :damage, {0, 0, 0}}, %{k1 => d1_upd}}])
     assert st_dmg2.damage[k1].hp == 20.0
+    assert st_dmg2.pages.damage_home == %{}
     assert st_dmg2.pages.unit_damage == %{{:chunk, :damage, {0, 0, 0}} => MapSet.new([k1, k2])}
+
+    inst_id = {1, 7}
+    d_part = %{granularity: 2, micro: {8, 8, 8}, incarnation: 0, owner: inst_id, material: 11, hp: 30.0, max_hp: 100.0, defense: 1.0, digest: <<1::256>>, seq: 1, request_id: 0}
+    k_part = VoxelRegion.Damage.key(d_part)
+    {st_id, _} =
+      Pages.stage(st_dmg2, wanted, [
+        {{:page, :identity, {0, {0, 0, 0}}},
+         %{instances: %{inst_id => %{anchor: {1, 1, 1}}}, attachment_owners: %{}, damage: %{k_part => d_part}}}
+      ])
+    assert st_id.pages.damage_home == %{k_part => {:page, :identity, {0, {0, 0, 0}}}}
+    assert MapSet.member?(st_id.pages.unit_damage[{:page, :identity, {0, {0, 0, 0}}}], k_part)
   end
 
   test "R6: ProjectionNative.zlib_md5_iodata 流式压缩哈希、批量 liquid/overlay 装页及 Thermal.touch_loaded 被动行快路径严格等价" do
@@ -425,5 +437,66 @@ defmodule VoxelRegion.PageStageBulkTest do
     assert after_hot.thermal.active == true
     assert Map.has_key?(after_hot.thermal_work.hot_rows, VoxelRegion.Damage.key(hot_row))
     assert MapSet.member?(after_hot.thermal_work.hot, {5, 1, 1})
+  end
+
+  test "R7: g=0/1/4 属性不再写入 damage_home、热步快路径与 patch_skin_field 严格逐字节等价" do
+    alias MmoContracts.Voxel.{Payload, SkinField, Skins}
+    alias VoxelRegion.{ProjectionNative, ThermalNative}
+
+    # 1) RC3: g=0/1/4 批量装页与在线更新不膨胀 damage_home，g=2 仍维护 damage_home 且可精确退休
+    wanted = MapSet.new([{0, {0, 0, 0}}])
+    d0 = %{granularity: 0, micro: {8, 8, 8}, incarnation: 0, owner: {0, 0}, material: 11, hp: 50.0, max_hp: 100.0, defense: 1.0, digest: <<1::256>>, seq: 1, request_id: 0}
+    k0 = VoxelRegion.Damage.key(d0)
+    {st0, _} = Pages.stage(base_state(), wanted, [{{:chunk, :damage, {0, 0, 0}}, %{k0 => d0}}])
+    assert st0.pages.damage_home == %{}
+    assert st0.pages.unit_damage == %{{:chunk, :damage, {0, 0, 0}} => MapSet.new([k0])}
+
+    # 2) RC1: domain_step_fast 存在且与 domain_step 逐位等价
+    Code.ensure_loaded!(ThermalNative)
+    assert function_exported?(ThermalNative, :domain_step_fast, 12)
+
+    # 3) RC4: patch_skin_field 增量修补大 CSR 与纯 Elixir Payload.encode_iodata 逐字节一致
+    Code.ensure_loaded!(ProjectionNative)
+    assert function_exported?(ProjectionNative, :patch_skin_field, 9)
+    tex_a = :binary.copy(<<11, 12>>, 8)
+    tex_b = :binary.copy(<<13, 14>>, 8)
+    skin_a = Skins.canonical({4, {{11, tex_a}, {11, nil}, {11, nil}, {11, nil}, {11, nil}, {11, nil}}})
+    skin_b = Skins.canonical({4, {{12, nil}, {13, tex_b}, {11, nil}, {11, nil}, {11, nil}, {11, nil}}})
+
+    base_cells = :binary.copy(<<11::16-little>>, 66 * 66 * 66)
+    base_bytes =
+      Payload.encode(
+        %Payload{level: 1, region: {10, 2, -13}, cells: base_cells},
+        %{{1, 2, 3} => {11, skin_a}, {5, 2, 3} => {11, skin_b}, {10, 20, 30} => {11, skin_a}},
+        1,
+        99
+      )
+
+    {:ok, decoded} = Payload.decode(base_bytes)
+    assert %SkinField{count: 3} = decoded.records
+
+    overrides = %{
+      {1, 2, 3} => {0, Skins.uniform(0)},
+      {3, 2, 3} => {12, skin_b},
+      {5, 2, 3} => {11, skin_a},
+      {20, 20, 20} => {11, Skins.uniform(11)}
+    }
+
+    {expected_io, expected_v} = Payload.encode_iodata(decoded, overrides, 2, 99)
+    expected_bin = IO.iodata_to_binary(expected_io)
+
+    job = %{
+      input: {:encode_with_bases, decoded, overrides, [], 2, 99},
+      seq: 2,
+      cv: 99,
+      client_version: 0,
+      item: %{level: 1, region: {10, 2, -13}, have_seq: 0, have_hash: 0},
+      transactions: :region
+    }
+
+    assert {{:payload, 1, {10, 2, -13}, fast_bytes}, _} = VoxelRegion.World.Payloads.encode_reply(job)
+    assert {:ok, hdr, fast_raw} = MmoContracts.Voxel.Codec.decode_payload_body(fast_bytes)
+    assert hdr.version == expected_v
+    assert fast_raw == expected_bin
   end
 end

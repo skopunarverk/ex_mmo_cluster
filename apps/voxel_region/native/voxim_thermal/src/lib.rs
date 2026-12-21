@@ -154,8 +154,9 @@ fn domain_new() -> ResourceArc<DomainResource> {
 }
 
 // 写入变化的节点接触、移除离开的槽位（连同其工作副本）、替换节点视线（`reset_sights` 时先清空全部视线）；
+// 常规单热域更新仅几十至数百微秒，走常规调度器避免在低核主机上排在 DirtyCpu 队列尾部拖死 World。
 // 内核边与辐射项在下一次 `domain_index` 时按次序重建。
-#[cfg_attr(not(test), rustler::nif(schedule = "DirtyCpu"))]
+#[cfg_attr(not(test), rustler::nif)]
 fn domain_put(domain: ResourceArc<DomainResource>, nodes: Vec<(u32, Vec<Contact>)>, removed: Vec<u32>,
               sights: Vec<(u32, Vec<Sight>)>, reset_sights: bool) -> NifResult<rustler::Atom> {
     if nodes.iter().flat_map(|(_, c)| c).any(|&(_, g, _)| !g.is_finite() || g < 0.0)
@@ -170,8 +171,8 @@ fn domain_put(domain: ResourceArc<DomainResource>, nodes: Vec<(u32, Vec<Contact>
     Ok(rustler::types::atom::ok())
 }
 
-// 装入节点的静态量与当前记录值（新加入热域，或几何／目录改变）。
-#[cfg_attr(not(test), rustler::nif(schedule = "DirtyCpu"))]
+// 装入节点的静态量与当前记录值（新加入热域，或几何／目录改变）；亚毫秒级内存写入，走常规调度器避免 DirtyCpu 排队。
+#[cfg_attr(not(test), rustler::nif)]
 fn domain_load(domain: ResourceArc<DomainResource>, nodes: Vec<(u32, NodeStatic, NodeDynamic)>) -> NifResult<rustler::Atom> {
     if nodes.iter().any(|(_, s, d)| !finite(&[s.0, s.1, s.2, s.3, s.4, d.0, d.1, d.2, d.4])
         || s.0 <= 0.0 || s.2 <= 0.0 || s.3 < 0.0 || s.5.is_some_and(|t| !t.is_finite() || t <= 0.0)) {
@@ -181,8 +182,8 @@ fn domain_load(domain: ResourceArc<DomainResource>, nodes: Vec<(u32, NodeStatic,
     Ok(rustler::types::atom::ok())
 }
 
-// 按当前记录替换节点的动态量（外部事务改写、点燃之后）；`only_clean` 时跳过有待写回变化的节点。
-#[cfg_attr(not(test), rustler::nif(schedule = "DirtyCpu"))]
+// 按当前记录替换节点的动态量（外部事务改写、点燃之后）；`only_clean` 时跳过有待写回变化的节点；亚毫秒级内存更新，走常规调度器。
+#[cfg_attr(not(test), rustler::nif)]
 fn domain_reload(domain: ResourceArc<DomainResource>, nodes: Vec<(u32, NodeDynamic)>, only_clean: bool)
                  -> NifResult<rustler::Atom> {
     if nodes.iter().any(|(_, d)| !finite(&[d.0, d.1, d.2, d.4])) { return Err(Error::BadArg); }
@@ -198,8 +199,8 @@ fn domain_hot(domain: ResourceArc<DomainResource>, cells: Vec<u32>) -> NifResult
     Ok(rustler::types::atom::ok())
 }
 
-// 本轮节点次序（槽位列表，World 按节点键序给出；决定内核下标与发边次序）；返回 {边数, 互见半对数, 对天空面数}。
-#[cfg_attr(not(test), rustler::nif(schedule = "DirtyCpu"))]
+// 本轮节点次序（槽位列表，World 按节点键序给出；决定内核下标与发边次序）；返回 {边数, 互见半对数, 对天空面数}；走常规调度器避免 DirtyCpu 饥饿。
+#[cfg_attr(not(test), rustler::nif)]
 fn domain_index(domain: ResourceArc<DomainResource>, order: Vec<u32>, emissivity: f64)
                 -> NifResult<(usize, usize, usize)> {
     if !emissivity.is_finite() || !(0.0..2.0).contains(&emissivity) {
@@ -211,14 +212,23 @@ fn domain_index(domain: ResourceArc<DomainResource>, order: Vec<u32>, emissivity
     Ok((r.domain.edges.len(), r.domain.pairs.len(), r.domain.sky.len()))
 }
 
-// 一个内核步：世界节点取自常驻工作副本（上次 `domain_index` 的次序）；外部节点（拟态、身体）的接触追加在世界边之后，
-// 外部辐射项排在世界辐射项之前，与 World 端原拼接次序相同。外部节点可带限流参数（见 `AdvanceInput::Limited`）。`sources` 为 {宏格编号, 功率, 余能}，`powers` 为 {槽位, 电功率}，
-// `epsilon` 为燃料耗尽阈值（VoxelRegion.Combustion.fuel_epsilon_j/0）。
-#[cfg_attr(not(test), rustler::nif(schedule = "DirtyCpu"))]
-fn domain_step(domain: ResourceArc<DomainResource>, duration: f64, exchange: f64, tolerance: f64, epsilon: f64,
-               sources: Vec<(u32, f64, f64)>, powers: Vec<(u32, f64)>, extra: Vec<AdvanceInput>,
-               extra_contacts: Vec<(usize,usize,f64)>, extra_ambient: Vec<f64>, prefix: Radiation,
-               requested: Vec<usize>) -> NifResult<StepOut> {
+// 一个内核步共用实现（DRY）：大热域经 `domain_step` 走 DirtyCpu，常规小热域（≤512 节点且 ≤0.5s）经 `domain_step_fast` 走常规调度器，
+// 避免在低核宿主（仅 1 条 DirtyCpu 线程）上排在离线世界生成／压缩之后冻结 World 进程数秒。
+#[allow(clippy::too_many_arguments)]
+fn do_domain_step(
+    domain: ResourceArc<DomainResource>,
+    duration: f64,
+    exchange: f64,
+    tolerance: f64,
+    epsilon: f64,
+    sources: Vec<(u32, f64, f64)>,
+    powers: Vec<(u32, f64)>,
+    extra: Vec<AdvanceInput>,
+    extra_contacts: Vec<(usize, usize, f64)>,
+    extra_ambient: Vec<f64>,
+    prefix: Radiation,
+    requested: Vec<usize>,
+) -> NifResult<StepOut> {
     if sources.iter().any(|&(_, p, r)| !finite(&[p, r]) || p == 0.0 || r < 0.0) || powers.iter().any(|&(_, p)| !p.is_finite()) {
         return Err(Error::BadArg);
     }
@@ -235,6 +245,26 @@ fn domain_step(domain: ResourceArc<DomainResource>, duration: f64, exchange: f64
     let k = s.kernel;
     Ok(StepOut(s.elapsed, s.supplied, s.environment, s.combustion, s.extra, s.hot, s.ignitions, s.losses,
                s.extinguished, s.changed, s.sources, s.requested, (k.steps, k.throttled, k.clamped, k.min_scale)))
+}
+
+#[cfg_attr(not(test), rustler::nif(schedule = "DirtyCpu"))]
+#[allow(clippy::too_many_arguments)]
+fn domain_step(domain: ResourceArc<DomainResource>, duration: f64, exchange: f64, tolerance: f64, epsilon: f64,
+               sources: Vec<(u32, f64, f64)>, powers: Vec<(u32, f64)>, extra: Vec<AdvanceInput>,
+               extra_contacts: Vec<(usize,usize,f64)>, extra_ambient: Vec<f64>, prefix: Radiation,
+               requested: Vec<usize>) -> NifResult<StepOut> {
+    do_domain_step(domain, duration, exchange, tolerance, epsilon, sources, powers, extra,
+                   extra_contacts, extra_ambient, prefix, requested)
+}
+
+#[cfg_attr(not(test), rustler::nif)]
+#[allow(clippy::too_many_arguments)]
+fn domain_step_fast(domain: ResourceArc<DomainResource>, duration: f64, exchange: f64, tolerance: f64, epsilon: f64,
+                    sources: Vec<(u32, f64, f64)>, powers: Vec<(u32, f64)>, extra: Vec<AdvanceInput>,
+                    extra_contacts: Vec<(usize,usize,f64)>, extra_ambient: Vec<f64>, prefix: Radiation,
+                    requested: Vec<usize>) -> NifResult<StepOut> {
+    do_domain_step(domain, duration, exchange, tolerance, epsilon, sources, powers, extra,
+                   extra_contacts, extra_ambient, prefix, requested)
 }
 
 // 取回自上次取回以来变化的节点当前值 {槽位, 动态量}，交 World 写回属性记录；

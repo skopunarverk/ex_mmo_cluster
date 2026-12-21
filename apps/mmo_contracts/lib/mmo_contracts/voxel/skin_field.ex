@@ -17,6 +17,21 @@ defmodule MmoContracts.Voxel.SkinField do
   end
 
   @doc false
+  def from_patched(ext, rows, xs, faces, masks, bases, fmi, maps, count) do
+    %__MODULE__{
+      rows: rows,
+      xs: xs,
+      faces: faces,
+      masks: masks,
+      bases: bases,
+      fmi: fmi,
+      maps: maps,
+      map_extent: ext,
+      count: count
+    }
+  end
+
+  @doc false
   def canonical(ext, rows, xs, faces, masks, fmi, maps) do
     {bases, _} =
       for <<mask::16-little <- masks>>, reduce: {[], 0} do

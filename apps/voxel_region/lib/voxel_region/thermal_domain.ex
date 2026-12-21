@@ -146,10 +146,22 @@ defmodule VoxelRegion.ThermalDomain do
       Map.put(table, key, Map.put(kernel, :slot, Map.fetch!(table, key).slot))
     end)
 
-    :ok = ThermalNative.domain_put(domain.native, upserts, Enum.map(removed, &Map.fetch!(domain.slots, &1)), [], false)
-    :ok = ThermalNative.domain_load(domain.native, loads)
-    :ok = ThermalNative.domain_reload(domain.native,
-      for(key <- refreshed, kernel = table[key], do: {kernel.slot, elem(load.(kernel), 1)}), true)
+    removed_slots = Enum.map(removed, &Map.fetch!(domain.slots, &1))
+
+    if upserts != [] or removed_slots != [] do
+      :ok = ThermalNative.domain_put(domain.native, upserts, removed_slots, [], false)
+    end
+
+    if loads != [] do
+      :ok = ThermalNative.domain_load(domain.native, loads)
+    end
+
+    reloads = for(key <- refreshed, kernel = table[key], do: {kernel.slot, elem(load.(kernel), 1)})
+
+    if reloads != [] do
+      :ok = ThermalNative.domain_reload(domain.native, reloads, true)
+    end
+
     %{domain | table: table}
   end
 
@@ -186,9 +198,13 @@ defmodule VoxelRegion.ThermalDomain do
 
     {elapsed, supplied, environment, combustion, extra_out, hot, ignitions, losses, extinguished, changed, left, temps,
      {steps, throttled, clamped, min_scale}} =
-      ThermalNative.domain_step(domain.native, duration, exchange, tolerance, Combustion.fuel_epsilon_j(), sources,
-        powers, extra, extra_contacts,
-        extra_ambient, prefix, requested)
+      if map_size(domain.table) + length(extra) <= 512 and duration <= 0.5 do
+        ThermalNative.domain_step_fast(domain.native, duration, exchange, tolerance, Combustion.fuel_epsilon_j(),
+          sources, powers, extra, extra_contacts, extra_ambient, prefix, requested)
+      else
+        ThermalNative.domain_step(domain.native, duration, exchange, tolerance, Combustion.fuel_epsilon_j(),
+          sources, powers, extra, extra_contacts, extra_ambient, prefix, requested)
+      end
 
     new_hot = Enum.map(hot, &domain.cell_at[&1])
     key = &Map.fetch!(domain.keys, &1)

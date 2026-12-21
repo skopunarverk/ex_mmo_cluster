@@ -1136,7 +1136,8 @@ defmodule SceneServer.Movement.Player do
           phase: :preparing,
           timer: nil,
           from: from,
-          origin: nil
+          origin: if(kind == :beacon, do: state.state.position, else: nil),
+          started_ms: System.monotonic_time(:millisecond)
         }
 
         next = %{state | action: action, action_seq: seq}
@@ -1454,14 +1455,15 @@ defmodule SceneServer.Movement.Player do
 
   def handle_info({:floating_island_anchor, _snap}, state), do: {:noreply, state}
 
-  # 传送信标：World 校验开始 → 读条；读条起点记下，移动超过 0.25 m 即打断（`interrupt_channel/1`）。
+  # 传送信标：World 校验开始 → 读条；冷装页耗时计入读条窗口，起点自 :preparing 起锁定，移动超过 0.25 m 即打断（`interrupt_channel/1`）。
   def handle_info(
         {:beacon_prepared, key, result},
         %{action: %{key: key, kind: :beacon, phase: :preparing} = action} = state
       ) do
     case result do
       {:ok, windup_s} ->
-        timer = Process.send_after(self(), {:release_cast, key}, ceil(windup_s * 1000))
+        elapsed_ms = max(0, System.monotonic_time(:millisecond) - action.started_ms)
+        remaining_ms = max(0, ceil(windup_s * 1000) - elapsed_ms)
 
         character_event(state, state, :beacon_channel, %{
           client_intent_seq: action.request.client_intent_seq,
@@ -1470,8 +1472,14 @@ defmodule SceneServer.Movement.Player do
           windup_s: windup_s
         })
 
-        {:noreply,
-         %{state | action: %{action | phase: :windup, timer: timer, origin: state.state.position}}}
+        action = %{action | phase: :windup, origin: action.origin || state.state.position}
+
+        if remaining_ms == 0 do
+          handle_info({:release_cast, key}, %{state | action: action})
+        else
+          timer = Process.send_after(self(), {:release_cast, key}, remaining_ms)
+          {:noreply, %{state | action: %{action | timer: timer}}}
+        end
 
       {:error, reason} ->
         GenServer.reply(action.from, {:error, reason})
@@ -3590,11 +3598,12 @@ defmodule SceneServer.Movement.Player do
 
   defp interrupt_channel(
          %{
-           action: %{kind: kind, phase: :windup, origin: {ox, oy, oz}},
+           action: %{kind: kind, phase: phase, origin: {ox, oy, oz}},
            state: %{position: {x, y, z}}
          } = state
        )
-       when is_map_key(@channel_moved, kind) do
+       when is_map_key(@channel_moved, kind) and
+              (phase == :windup or (kind == :beacon and phase == :preparing)) do
     if (x - ox) * (x - ox) + (y - oy) * (y - oy) + (z - oz) * (z - oz) >
          @channel_interrupt_m * @channel_interrupt_m,
        do: cancel_cast(state, Map.fetch!(@channel_moved, kind)),

@@ -632,16 +632,24 @@ defmodule MmoContracts.Voxel.Payload do
   # body 的地形段：格与表皮场 CSR；细节尾部由 encode_with_details/4 接在其后。
   defp terrain_raw(p, overrides) do
     field =
-      if map_size(overrides) == 0 do
-        admit(p).records
-      else
-        {records, ext} = updated_records(p, overrides)
+      cond do
+        map_size(overrides) == 0 ->
+          admit(p).records
 
-        normalize_field(
-          skin_source(p),
-          Enum.sort_by(records, fn {{x, y, z}, _} -> {z, y, x} end),
-          ext
-        )
+        match?(%SkinField{}, p.records) and
+            Enum.all?(overrides, fn {local, {m, s}} ->
+              Skins.trivial?(s, m) and not SkinField.member?(p.records, local)
+            end) ->
+          p.records
+
+        true ->
+          {records, ext} = updated_records(p, overrides)
+
+          normalize_field(
+            skin_source(p),
+            Enum.sort_by(records, fn {{x, y, z}, _} -> {z, y, x} end),
+            ext
+          )
       end
 
     IO.iodata_to_binary([
@@ -870,9 +878,10 @@ defmodule MmoContracts.Voxel.Payload do
     end
   end
 
-  defp splice_cells(cells, overrides) when map_size(overrides) == 0, do: cells
+  @doc false
+  def splice_cells(cells, overrides) when map_size(overrides) == 0, do: cells
 
-  defp splice_cells(cells, overrides) do
+  def splice_cells(cells, overrides) do
     {acc, pos} =
       overrides
       |> Enum.map(fn {local, {m, _}} -> {cell_index(local) * 2, m} end)

@@ -72,7 +72,7 @@ defmodule VoxelRegion.World do
     do:
       GenServer.start_link(__MODULE__, opts,
         name: Keyword.get(opts, :name, @name),
-        spawn_opt: [min_heap_size: 1_048_576, min_bin_vheap_size: 524_288]
+        spawn_opt: [min_heap_size: 4_194_304, min_bin_vheap_size: 2_097_152]
       )
 
   def content_version(server \\ @name),
@@ -265,7 +265,8 @@ defmodule VoxelRegion.World do
     missing
     |> Task.async_stream(
       fn {level, region} ->
-        VoxelRegion.ServeGate.run(fn -> source.ensure(source_state, level, region) end)
+        # 重计算世界生成由各 Store 在 generate_locked 内经 ServeGate 限流；均匀区与命中磁盘缓存的检查直接放行。
+        source.ensure(source_state, level, region)
       end,
       max_concurrency: Application.get_env(:voxel_region, :generation_concurrency, default_concurrency),
       ordered: false,
@@ -309,11 +310,10 @@ defmodule VoxelRegion.World do
     keys
     |> Task.async_stream(
       fn {level, region} = key ->
-        VoxelRegion.ServeGate.run(fn ->
-          with {:ok, bytes, _header} <- source.read(source_state, level, region),
-               {:ok, payload} <- Payload.decode(bytes),
-               do: {:decoded, key, payload}
-        end)
+        # source.read 在闸外执行（冷生成由 Store 自限流），避免与 ServeGate 嵌套死锁；仅重解码占闸。
+        with {:ok, bytes, _header} <- source.read(source_state, level, region),
+             {:ok, payload} <- VoxelRegion.ServeGate.run(fn -> Payload.decode(bytes) end),
+             do: {:decoded, key, payload}
       end,
       ordered: false,
       timeout: :infinity

@@ -496,11 +496,13 @@ defmodule SceneServer.Movement.BeaconTravelTest do
     send(p, {:beacon_committed, key, {:ok, {70.5, 280.0, 40.5}}})
     assert_receive {^ref, {:ok, 0}}, 2000
 
-    # 覆盖落点的窗口异步到达：等它排进 Player 的 FIFO 再推进 tick（同 ReviveRelocationTest 流送用例）。
+    # 覆盖落点的窗口异步到达：等它排进 Player 的 FIFO 且异步原生窗构建就绪再推进 tick（同 ReviveRelocationTest 流送用例）。
     wait(fn ->
       s = :sys.get_state(p)
       s.revive == :window and :queue.len(s.updates.queue) > 0
     end)
+
+    wait(fn -> Player.observe(p).collision_window_build == :ready end)
 
     step(ctx, p, 5, 0)
 
@@ -795,5 +797,32 @@ defmodule SceneServer.Movement.BeaconTravelTest do
     assert {:ok, _} = Player.receive_effect(p, hit)
     assert_receive {:authority, {:cancel_cast, ^key, :interrupted_wounded, 0}}, 2000
     assert :sys.get_state(p).action == nil
+  end
+
+  # R7 回归（RC2）：冷传送信标在 :preparing 装页耗时已覆盖读条时间时，不再额外空等一整段 windup_s。
+  test "R7: 冷信标 :preparing 耗时计入读条窗口，装页超时后立即提交不再双等" do
+    {_ctx, p, _} = enter()
+    {ref, key, request} = depart(p)
+    Process.sleep(130)
+    send(p, {:beacon_prepared, key, {:ok, 0.1}})
+    # 准备耗时已 >= 100 ms，必须立即发 commit_beacon 而非再睡 100 ms。
+    assert_receive {:authority, {:commit_beacon, ^key, _, ^request}}, 50
+    send(p, {:beacon_committed, key, {:ok, @landing}})
+    assert_receive {^ref, {:ok, 0}}, 2000
+  end
+
+  # R7 回归（RC2）：:preparing 期间移动超过 0.25 m 与 :windup 同样按 :beacon_moved 打断，迟到回执被忽略。
+  test "R7: 冷信标 :preparing 期间走开超过 0.25 m 即打断" do
+    {ctx, p, _} = enter()
+    {ref, key, _} = depart(p)
+
+    Enum.reduce_while(5..80, nil, fn seq, _ ->
+      step(ctx, p, seq, 32767)
+      if :sys.get_state(p).action == nil, do: {:halt, seq}, else: {:cont, nil}
+    end)
+
+    assert_receive {^ref, {:error, :beacon_moved}}, 2000
+    send(p, {:beacon_prepared, key, {:ok, 0.05}})
+    refute_receive {:authority, {:commit_beacon, ^key, _, _}}, 100
   end
 end

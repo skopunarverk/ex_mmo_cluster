@@ -23,8 +23,9 @@ defmodule VoxelRegion.World.Residency do
   @idle_retain_s 30
   # 采样周期上限：远小于 τ，退休时刻误差不超过一个周期；单次求值成本按此摊薄到 World 时间的几个百分点。
   @sample_ms 1_000
-  # 单次退休页数达到该阈值（或发生内存水线压力退休）时主动触发一次进程 GC，及时归还旧代大 map 与 refc 二进制。
-  @gc_retire_threshold 16
+  # 仅在发生 RSS 压力退休或单次大批量跨城退休（≥256 页）时主动触发整堆 GC；
+  # 常规小批闲置退休交给 BEAM 分代回收，避免反复清空 old_heap 诱发数百毫秒 fullsweep 停顿。
+  @gc_retire_threshold 256
 
   @doc """
   World 构造时的派生维护状态；不保存第二份页内容或活动真值。`idle` 只记“最后一次被引用后首次无需求”的时刻，

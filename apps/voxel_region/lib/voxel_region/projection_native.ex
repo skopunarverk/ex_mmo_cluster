@@ -22,6 +22,10 @@ defmodule VoxelRegion.ProjectionNative do
           {non_neg_integer(), non_neg_integer(), binary()}
   def zlib_md5_iodata(_iodata, _max_bytes), do: :erlang.nif_error(:nif_not_loaded)
 
+  @doc "对已接纳的规范 `SkinField` CSR 做稀疏增删改并按首次使用序重建贴图池，与 `Payload.terrain_raw/2` 逐字节一致。"
+  def patch_skin_field(_old_ext, _rows, _xs, _faces, _masks, _bases, _fmi, _maps, _patches),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   @doc "将解压后的 L0 region body 投影为 64 个 `{dx, dy, dz, n, cells_binary}` 碰撞块。"
   @spec project_region_body(
           non_neg_integer(),

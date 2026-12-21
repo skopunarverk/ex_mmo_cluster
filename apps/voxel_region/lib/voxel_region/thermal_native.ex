@@ -49,6 +49,10 @@ defmodule VoxelRegion.ThermalNative do
   def domain_step(_domain, _duration, _exchange, _tolerance, _epsilon, _sources, _powers, _extra, _extra_contacts,
         _extra_ambient, _prefix, _requested), do: :erlang.nif_error(:nif_not_loaded)
 
+  @doc "与 `domain_step/12` 数值逐位相同的常规调度器快路径，专供小热域（≤512 节点且 ≤0.5 s）避免排在低核宿主 DirtyCpu 队尾。"
+  def domain_step_fast(_domain, _duration, _exchange, _tolerance, _epsilon, _sources, _powers, _extra, _extra_contacts,
+        _extra_ambient, _prefix, _requested), do: :erlang.nif_error(:nif_not_loaded)
+
   @doc "取走自上次取回以来变化的节点 `[{槽位, 动态量}]`。"
   def domain_flush(_domain), do: :erlang.nif_error(:nif_not_loaded)
 

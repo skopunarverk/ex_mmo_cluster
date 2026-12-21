@@ -36,7 +36,7 @@ defmodule VoxelRegion.World.Payloads do
            {hits, misses, resident_hits, s} ->
           key = {level, region}
 
-          case cache_fetch(s, key) do
+          case if(cached?(s, key), do: cache_fetch(s, key), else: {:miss, s}) do
             {:ok, bytes, header, s} ->
               known = Map.get(s.served_headers, key) == {have_seq, have_hash}
 
@@ -114,29 +114,44 @@ defmodule VoxelRegion.World.Payloads do
   end
 
   # HTTP 应答与 canonical 区域物化共用冻结输入，不为内部任务伪造客户端 have_seq/have_hash。
+  # 纯来源读取不占 ServeGate（均匀区与磁盘缓存 O(1) 放行，冷生成由 Store.generate_locked 自行限流）；
+  # decode_and_encode 先在闸外读来源，再进闸做重解码与编码，彻底避免 ServeGate 嵌套死锁与队头阻塞。
   defp encode_frozen_input(:missing), do: {:error, :missing}
   defp encode_frozen_input({:bytes, bytes, header}), do: {:ok, bytes, header}
-  defp encode_frozen_input(input), do: VoxelRegion.ServeGate.run(fn -> materialize_input(input) end)
 
-  defp materialize_input({:read_source, source, source_state, level, region}),
+  defp encode_frozen_input({:read_source, source, source_state, level, region}),
     do: source.read(source_state, level, region)
+
+  defp encode_frozen_input(
+         {:decode_and_encode, source, source_state, level, region, cell_overrides, bases, details, seq, cv}
+       ) do
+    case source.read(source_state, level, region) do
+      {:ok, raw_bytes, _header} ->
+        VoxelRegion.ServeGate.run(fn ->
+          case Payload.decode(raw_bytes) do
+            {:ok, base} ->
+              payload = apply_frozen_details(base, details)
+              overrides = Map.merge(ring_overrides(bases, payload), cell_overrides)
+              encode_input({:encode, payload, overrides, seq, cv}, :infinity)
+
+            {:error, _} = error ->
+              error
+
+            other ->
+              {:error, {:invalid_payload, other}}
+          end
+        end)
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp encode_frozen_input(input), do: VoxelRegion.ServeGate.run(fn -> materialize_input(input) end)
 
   defp materialize_input({:encode_with_bases, payload, cell_overrides, bases, seq, cv}) do
     overrides = Map.merge(ring_overrides(bases, payload), cell_overrides)
     encode_input({:encode, payload, overrides, seq, cv}, :infinity)
-  end
-
-  defp materialize_input({:decode_and_encode, source, source_state, level, region,
-                          cell_overrides, bases, details, seq, cv}) do
-    with {:ok, raw_bytes, _header} <- source.read(source_state, level, region),
-         {:ok, base} <- Payload.decode(raw_bytes) do
-      payload = apply_frozen_details(base, details)
-      overrides = Map.merge(ring_overrides(bases, payload), cell_overrides)
-      encode_input({:encode, payload, overrides, seq, cv}, :infinity)
-    else
-      {:error, _} = error -> error
-      other -> {:error, {:invalid_payload, other}}
-    end
   end
 
   defp materialize_input(input), do: encode_input(input, :infinity)
@@ -278,9 +293,10 @@ defmodule VoxelRegion.World.Payloads do
 
     encoded =
       if limit == :infinity do
+        {payload, overrides} = patch_terrain_fast(payload, overrides)
         {raw_iodata, version} = Payload.encode_iodata(payload, overrides, seq, cv)
 
-        if map_size(payload.structure) > 0 do
+        if payload.level > 0 or map_size(payload.structure) > 0 or map_size(payload.liquid_units) > 0 do
           {raw_bytes, hash, compressed} =
             VoxelRegion.ProjectionNative.zlib_md5_iodata(
               raw_iodata,
@@ -313,6 +329,74 @@ defmodule VoxelRegion.World.Payloads do
         {:ok, bytes, header}
       :not_smaller -> :not_smaller
     end
+  end
+
+  # 大规模规范表皮 CSR（如 L1 城建页 16k–22k 条记录）收到稀疏覆盖时，经原生 NIF 线性合并，避免纯 Elixir 展平重排耗时近 1 秒。
+  defp patch_terrain_fast(%Payload{records: %MmoContracts.Voxel.SkinField{count: count} = field} = payload, overrides)
+       when count > 0 and map_size(overrides) > 0 do
+    alias MmoContracts.Voxel.{SkinField, Skins}
+
+    patches =
+      Enum.reduce(overrides, [], fn {{x, y, z} = local, {m, s}}, acc ->
+        cond do
+          not Skins.trivial?(s, m) ->
+            {ext, faces} = Skins.canonical(s)
+            [{x, y, z, ext, Tuple.to_list(faces)} | acc]
+
+          SkinField.member?(field, local) ->
+            [{x, y, z, nil} | acc]
+
+          true ->
+            acc
+        end
+      end)
+
+    cond do
+      patches == [] ->
+        {%{payload | cells: Payload.splice_cells(payload.cells, overrides)}, %{}}
+
+      patch_ext_compatible?(field, patches) ->
+        {ext, rows, xs, faces, masks, bases, fmi, maps, out_count} =
+          VoxelRegion.ProjectionNative.patch_skin_field(
+            field.map_extent,
+            field.rows,
+            field.xs,
+            field.faces,
+            field.masks,
+            field.bases,
+            field.fmi,
+            field.maps,
+            patches
+          )
+
+        patched_field = SkinField.from_patched(ext, rows, xs, faces, masks, bases, fmi, maps, out_count)
+        {%{payload | cells: Payload.splice_cells(payload.cells, overrides), records: patched_field}, %{}}
+
+      true ->
+        {payload, overrides}
+    end
+  end
+
+  defp patch_terrain_fast(payload, overrides), do: {payload, overrides}
+
+  defp patch_ext_compatible?(field, patches) do
+    base_ext = if field.fmi == <<>>, do: nil, else: field.map_extent
+
+    Enum.reduce_while(patches, base_ext, fn
+      {_, _, _, nil}, target ->
+        {:cont, target}
+
+      {_, _, _, ext, faces}, target ->
+        if Enum.all?(faces, fn {_, t} -> t == nil end) do
+          {:cont, target}
+        else
+          cond do
+            target == nil -> {:cont, ext}
+            target == ext -> {:cont, target}
+            true -> {:halt, :incompatible}
+          end
+        end
+    end) != :incompatible
   end
 
   # 未改动区域沿来源字节直通；完整载荷与材料读取共用同一个物化判据。

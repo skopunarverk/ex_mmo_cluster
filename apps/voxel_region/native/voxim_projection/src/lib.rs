@@ -9,6 +9,7 @@
 mod fine;
 use flate2::{write::ZlibEncoder, Compression};
 use rustler::{types::list::ListIterator, Binary, Env, Error, NifResult, OwnedBinary, Term};
+use std::collections::HashMap;
 
 const EDGE: i32 = 16;
 const MICRO: usize = 8;
@@ -775,6 +776,473 @@ fn zlib_md5_iodata<'a>(
 ) -> NifResult<(u32, u64, Binary<'a>)> {
     let (raw_len, md5_u64, compressed) = compress_and_md5_iodata_term(iodata, max_bytes)?;
     Ok((raw_len, md5_u64, to_binary(env, &compressed)?))
+}
+
+const CSR_ROWS: usize = REGION_EXTENT * REGION_EXTENT;
+
+enum SkinPatch<'a> {
+    Delete,
+    Upsert([(u8, Option<&'a [u8]>); 6]),
+}
+
+struct ParsedSkinPatch<'a> {
+    row: usize,
+    x: u16,
+    ext: u32,
+    op: SkinPatch<'a>,
+}
+
+struct PatchedSkinField {
+    ext: u32,
+    rows: Vec<u8>,
+    xs: Vec<u8>,
+    faces: Vec<u8>,
+    masks: Vec<u8>,
+    bases: Vec<u8>,
+    fmi: Vec<u8>,
+    maps: Vec<u8>,
+    count: usize,
+}
+
+#[inline]
+fn get_u16_le(buf: &[u8], off: usize) -> Result<u16, Error> {
+    if off + 2 > buf.len() {
+        return Err(Error::BadArg);
+    }
+    Ok(u16::from_le_bytes([buf[off], buf[off + 1]]))
+}
+
+#[inline]
+fn get_u32_le(buf: &[u8], off: usize) -> Result<u32, Error> {
+    if off + 4 > buf.len() {
+        return Err(Error::BadArg);
+    }
+    Ok(u32::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+    ]))
+}
+
+#[inline]
+fn intern_skin_tex<'a>(
+    tex: &'a [u8],
+    pool: &mut HashMap<&'a [u8], u16>,
+    out_maps: &mut Vec<u8>,
+) -> Result<u16, Error> {
+    if let Some(&idx) = pool.get(tex) {
+        Ok(idx)
+    } else {
+        let idx = u16::try_from(pool.len()).map_err(|_| Error::BadArg)?;
+        pool.insert(tex, idx);
+        out_maps.extend_from_slice(tex);
+        Ok(idx)
+    }
+}
+
+/// 线性单趟合并规范表皮 CSR 与稀疏补丁，按首次使用序重建贴图池，与 Elixir `Payload.build_csr/2` 逐字节一致。
+#[allow(clippy::too_many_arguments)]
+fn patch_skin_field_impl<'a>(
+    old_ext: u32,
+    rows: &[u8],
+    xs: &[u8],
+    faces: &[u8],
+    masks: &[u8],
+    bases: &[u8],
+    fmi: &[u8],
+    maps: &'a [u8],
+    mut patches: Vec<ParsedSkinPatch<'a>>,
+) -> Result<PatchedSkinField, Error> {
+    if old_ext == 0 || masks.len() % 2 != 0 || fmi.len() % 2 != 0 {
+        return Err(Error::BadArg);
+    }
+    let old_n = masks.len() / 2;
+    if xs.len() != old_n * 2 || faces.len() != old_n * 6 || bases.len() != old_n * 4 {
+        return Err(Error::BadArg);
+    }
+    if old_n > 0 && rows.len() != (CSR_ROWS + 1) * 4 {
+        return Err(Error::BadArg);
+    }
+    let old_tex_size = (old_ext as usize)
+        .checked_mul(old_ext as usize)
+        .ok_or(Error::BadArg)?;
+    if !fmi.is_empty() && (old_tex_size == 0 || maps.len() % old_tex_size != 0) {
+        return Err(Error::BadArg);
+    }
+
+    let mut out_ext = old_ext;
+    for p in &patches {
+        if matches!(p.op, SkinPatch::Upsert(_)) && p.ext > out_ext {
+            out_ext = p.ext;
+        }
+    }
+    let out_tex_size = (out_ext as usize)
+        .checked_mul(out_ext as usize)
+        .ok_or(Error::BadArg)?;
+    if !fmi.is_empty() && old_ext != out_ext {
+        return Err(Error::BadArg);
+    }
+    for p in &patches {
+        if let SkinPatch::Upsert(ref f6) = p.op {
+            for &(_, opt_tex) in f6 {
+                if let Some(tex) = opt_tex {
+                    if tex.len() != out_tex_size {
+                        return Err(Error::BadArg);
+                    }
+                }
+            }
+        }
+    }
+
+    patches.sort_by_key(|p| (p.row, p.x));
+    let est_n = old_n + patches.len();
+    let mut out_rows = vec![0u32; CSR_ROWS + 1];
+    let mut out_xs: Vec<u16> = Vec::with_capacity(est_n);
+    let mut out_faces: [Vec<u8>; 6] = std::array::from_fn(|_| Vec::with_capacity(est_n));
+    let mut out_masks: Vec<u16> = Vec::with_capacity(est_n);
+    let mut out_bases: Vec<u32> = Vec::with_capacity(est_n);
+    let mut out_fmi: Vec<u16> = Vec::with_capacity(fmi.len() / 2 + 16);
+    let mut out_maps: Vec<u8> = Vec::with_capacity(maps.len());
+    let mut pool: HashMap<&'a [u8], u16> = HashMap::with_capacity(if old_tex_size > 0 {
+        maps.len() / old_tex_size + 16
+    } else {
+        16
+    });
+
+    let emit_old = |i: usize,
+                    out_xs: &mut Vec<u16>,
+                    out_faces: &mut [Vec<u8>; 6],
+                    out_masks: &mut Vec<u16>,
+                    out_bases: &mut Vec<u32>,
+                    out_fmi: &mut Vec<u16>,
+                    out_maps: &mut Vec<u8>,
+                    pool: &mut HashMap<&'a [u8], u16>|
+     -> Result<(), Error> {
+        let x = get_u16_le(xs, i * 2)?;
+        let old_mask = get_u16_le(masks, i * 2)?;
+        let mut cursor = get_u32_le(bases, i * 4)? as usize;
+        out_xs.push(x);
+        out_bases.push(u32::try_from(out_fmi.len()).map_err(|_| Error::BadArg)?);
+        let mut new_mask = 0u16;
+        for (face, plane) in out_faces.iter_mut().enumerate() {
+            let id = faces[face * old_n + i];
+            plane.push(id);
+            if (old_mask & (1u16 << face)) != 0 {
+                let idx = get_u16_le(fmi, cursor * 2)? as usize;
+                cursor += 1;
+                let start = idx.checked_mul(old_tex_size).ok_or(Error::BadArg)?;
+                let end = start.checked_add(old_tex_size).ok_or(Error::BadArg)?;
+                if end > maps.len() {
+                    return Err(Error::BadArg);
+                }
+                let tex = &maps[start..end];
+                if !tex.iter().all(|&b| b == id) {
+                    let pool_idx = intern_skin_tex(tex, pool, out_maps)?;
+                    new_mask |= 1u16 << face;
+                    out_fmi.push(pool_idx);
+                }
+            }
+        }
+        out_masks.push(new_mask);
+        Ok(())
+    };
+
+    let emit_upsert = |x: u16,
+                       f6: &[(u8, Option<&'a [u8]>); 6],
+                       out_xs: &mut Vec<u16>,
+                       out_faces: &mut [Vec<u8>; 6],
+                       out_masks: &mut Vec<u16>,
+                       out_bases: &mut Vec<u32>,
+                       out_fmi: &mut Vec<u16>,
+                       out_maps: &mut Vec<u8>,
+                       pool: &mut HashMap<&'a [u8], u16>|
+     -> Result<(), Error> {
+        out_xs.push(x);
+        out_bases.push(u32::try_from(out_fmi.len()).map_err(|_| Error::BadArg)?);
+        let mut new_mask = 0u16;
+        for (face, plane) in out_faces.iter_mut().enumerate() {
+            let (id, opt_tex) = f6[face];
+            plane.push(id);
+            if let Some(tex) = opt_tex {
+                if !tex.iter().all(|&b| b == id) {
+                    let pool_idx = intern_skin_tex(tex, pool, out_maps)?;
+                    new_mask |= 1u16 << face;
+                    out_fmi.push(pool_idx);
+                }
+            }
+        }
+        out_masks.push(new_mask);
+        Ok(())
+    };
+
+    let mut pi = 0usize;
+    let plen = patches.len();
+    for row in 0..CSR_ROWS {
+        let (mut oi, oend) = if old_n == 0 {
+            (0usize, 0usize)
+        } else {
+            (
+                get_u32_le(rows, row * 4)? as usize,
+                get_u32_le(rows, (row + 1) * 4)? as usize,
+            )
+        };
+        if oi > oend || oend > old_n {
+            return Err(Error::BadArg);
+        }
+
+        while oi < oend && pi < plen && patches[pi].row == row {
+            let ox = get_u16_le(xs, oi * 2)?;
+            let px = patches[pi].x;
+            if ox < px {
+                emit_old(
+                    oi,
+                    &mut out_xs,
+                    &mut out_faces,
+                    &mut out_masks,
+                    &mut out_bases,
+                    &mut out_fmi,
+                    &mut out_maps,
+                    &mut pool,
+                )?;
+                oi += 1;
+            } else if ox == px {
+                if let SkinPatch::Upsert(ref f6) = patches[pi].op {
+                    emit_upsert(
+                        px,
+                        f6,
+                        &mut out_xs,
+                        &mut out_faces,
+                        &mut out_masks,
+                        &mut out_bases,
+                        &mut out_fmi,
+                        &mut out_maps,
+                        &mut pool,
+                    )?;
+                }
+                oi += 1;
+                pi += 1;
+            } else {
+                if let SkinPatch::Upsert(ref f6) = patches[pi].op {
+                    emit_upsert(
+                        px,
+                        f6,
+                        &mut out_xs,
+                        &mut out_faces,
+                        &mut out_masks,
+                        &mut out_bases,
+                        &mut out_fmi,
+                        &mut out_maps,
+                        &mut pool,
+                    )?;
+                }
+                pi += 1;
+            }
+        }
+
+        while oi < oend {
+            emit_old(
+                oi,
+                &mut out_xs,
+                &mut out_faces,
+                &mut out_masks,
+                &mut out_bases,
+                &mut out_fmi,
+                &mut out_maps,
+                &mut pool,
+            )?;
+            oi += 1;
+        }
+        while pi < plen && patches[pi].row == row {
+            if let SkinPatch::Upsert(ref f6) = patches[pi].op {
+                emit_upsert(
+                    patches[pi].x,
+                    f6,
+                    &mut out_xs,
+                    &mut out_faces,
+                    &mut out_masks,
+                    &mut out_bases,
+                    &mut out_fmi,
+                    &mut out_maps,
+                    &mut pool,
+                )?;
+            }
+            pi += 1;
+        }
+
+        out_rows[row + 1] = u32::try_from(out_xs.len()).map_err(|_| Error::BadArg)?;
+    }
+
+    let count = out_xs.len();
+    if count == 0 {
+        return Ok(PatchedSkinField {
+            ext: 1,
+            rows: Vec::new(),
+            xs: Vec::new(),
+            faces: Vec::new(),
+            masks: Vec::new(),
+            bases: Vec::new(),
+            fmi: Vec::new(),
+            maps: Vec::new(),
+            count: 0,
+        });
+    }
+
+    let mut rows_bytes = Vec::with_capacity(out_rows.len() * 4);
+    for r in out_rows {
+        rows_bytes.extend_from_slice(&r.to_le_bytes());
+    }
+    let mut xs_bytes = Vec::with_capacity(count * 2);
+    for x in out_xs {
+        xs_bytes.extend_from_slice(&x.to_le_bytes());
+    }
+    let mut faces_bytes = Vec::with_capacity(count * 6);
+    for plane in &out_faces {
+        faces_bytes.extend_from_slice(plane);
+    }
+    let mut masks_bytes = Vec::with_capacity(count * 2);
+    for m in out_masks {
+        masks_bytes.extend_from_slice(&m.to_le_bytes());
+    }
+    let mut bases_bytes = Vec::with_capacity(count * 4);
+    for b in out_bases {
+        bases_bytes.extend_from_slice(&b.to_le_bytes());
+    }
+    let mut fmi_bytes = Vec::with_capacity(out_fmi.len() * 2);
+    for idx in out_fmi {
+        fmi_bytes.extend_from_slice(&idx.to_le_bytes());
+    }
+
+    Ok(PatchedSkinField {
+        ext: out_ext,
+        rows: rows_bytes,
+        xs: xs_bytes,
+        faces: faces_bytes,
+        masks: masks_bytes,
+        bases: bases_bytes,
+        fmi: fmi_bytes,
+        maps: out_maps,
+        count,
+    })
+}
+
+/// 常规调度器稀疏表皮 CSR 修补 NIF（2 万级记录 < 0.5 ms），避免纯 Elixir 展平重建阻塞近 1 秒或排队 DirtyCpu。
+#[derive(rustler::NifTuple)]
+struct PatchedSkinFieldOut<'a>(
+    u32,
+    Binary<'a>,
+    Binary<'a>,
+    Binary<'a>,
+    Binary<'a>,
+    Binary<'a>,
+    Binary<'a>,
+    Binary<'a>,
+    usize,
+);
+
+#[rustler::nif]
+#[allow(clippy::too_many_arguments)]
+fn patch_skin_field<'a>(
+    env: Env<'a>,
+    old_ext: u32,
+    rows: Binary<'a>,
+    xs: Binary<'a>,
+    faces: Binary<'a>,
+    masks: Binary<'a>,
+    bases: Binary<'a>,
+    fmi: Binary<'a>,
+    maps: Binary<'a>,
+    patches_term: Term<'a>,
+) -> NifResult<PatchedSkinFieldOut<'a>> {
+    let iter: ListIterator<'a> = patches_term.decode()?;
+    let mut parsed = Vec::new();
+    for item in iter {
+        let tup = rustler::types::tuple::get_tuple(item)?;
+        match tup.as_slice() {
+            [tx, ty, tz, t_nil] => {
+                let x: u16 = tx.decode()?;
+                let y: u16 = ty.decode()?;
+                let z: u16 = tz.decode()?;
+                let none: Option<u8> = t_nil.decode()?;
+                if none.is_some()
+                    || x as usize >= REGION_EXTENT
+                    || y as usize >= REGION_EXTENT
+                    || z as usize >= REGION_EXTENT
+                {
+                    return Err(Error::BadArg);
+                }
+                parsed.push(ParsedSkinPatch {
+                    row: (y as usize) + REGION_EXTENT * (z as usize),
+                    x,
+                    ext: 1,
+                    op: SkinPatch::Delete,
+                });
+            }
+            [tx, ty, tz, t_ext, t_faces] => {
+                let x: u16 = tx.decode()?;
+                let y: u16 = ty.decode()?;
+                let z: u16 = tz.decode()?;
+                let ext: u32 = t_ext.decode()?;
+                if ext == 0
+                    || x as usize >= REGION_EXTENT
+                    || y as usize >= REGION_EXTENT
+                    || z as usize >= REGION_EXTENT
+                {
+                    return Err(Error::BadArg);
+                }
+                let f_iter: ListIterator<'a> = t_faces.decode()?;
+                let mut f6: [(u8, Option<&'a [u8]>); 6] = [(0, None); 6];
+                let mut fi = 0usize;
+                for f_item in f_iter {
+                    if fi >= 6 {
+                        return Err(Error::BadArg);
+                    }
+                    let ft = rustler::types::tuple::get_tuple(f_item)?;
+                    let [t_id, t_tex] = ft.as_slice() else {
+                        return Err(Error::BadArg);
+                    };
+                    let id: u8 = t_id.decode()?;
+                    let opt_bin: Option<Binary<'a>> = t_tex.decode()?;
+                    f6[fi] = (id, opt_bin.map(|b| b.as_slice()));
+                    fi += 1;
+                }
+                if fi != 6 {
+                    return Err(Error::BadArg);
+                }
+                parsed.push(ParsedSkinPatch {
+                    row: (y as usize) + REGION_EXTENT * (z as usize),
+                    x,
+                    ext,
+                    op: SkinPatch::Upsert(f6),
+                });
+            }
+            _ => return Err(Error::BadArg),
+        }
+    }
+
+    let patched = patch_skin_field_impl(
+        old_ext,
+        rows.as_slice(),
+        xs.as_slice(),
+        faces.as_slice(),
+        masks.as_slice(),
+        bases.as_slice(),
+        fmi.as_slice(),
+        maps.as_slice(),
+        parsed,
+    )?;
+
+    Ok(PatchedSkinFieldOut(
+        patched.ext,
+        to_binary(env, &patched.rows)?,
+        to_binary(env, &patched.xs)?,
+        to_binary(env, &patched.faces)?,
+        to_binary(env, &patched.masks)?,
+        to_binary(env, &patched.bases)?,
+        to_binary(env, &patched.fmi)?,
+        to_binary(env, &patched.maps)?,
+        patched.count,
+    ))
 }
 
 const MD5_S: [u32; 64] = [

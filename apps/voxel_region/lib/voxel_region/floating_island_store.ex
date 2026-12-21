@@ -102,13 +102,18 @@ defmodule VoxelRegion.FloatingIslandStore do
   def read(store, level, {_, _, _} = region) do
     case classify(store, level, region) do
       {:uniform, material} ->
+        {raw_bytes, hash, compressed} = uniform_encoded(level, material)
+
         bytes =
-          Codec.encode_payload(
+          Codec.pack_encoded_payload(
             level,
             region,
             0,
             store.content_version,
-            Native.uniform_body(level, material)
+            4,
+            raw_bytes,
+            hash,
+            compressed
           )
 
         {:ok, header} = Codec.decode_payload_header(bytes)
@@ -199,21 +204,65 @@ defmodule VoxelRegion.FloatingIslandStore do
     :ok
   end
 
+  defp uniform_encoded(level, material) do
+    key = {__MODULE__, :uniform_encoded, level, material}
+
+    case :persistent_term.get(key, nil) do
+      nil ->
+        raw = Native.uniform_body(level, material)
+        val = {byte_size(raw), Codec.body_hash(raw), :zlib.compress(raw)}
+        :persistent_term.put(key, val)
+        val
+
+      val ->
+        val
+    end
+  end
+
+  # 与 island.rs `rect_outside_island/5` 同一几何判据：完全落在群岛外接圆之外的列直接返回空边界，避免无谓占用 DirtyCpu 或污染 ETS。
+  defp outside_island?(level, {rx, rz}, config) do
+    scale = 1 <<< level
+    min_x = (rx * 64 - 1) * scale
+    min_z = (rz * 64 - 1) * scale
+    span = 66 <<< level
+    max_x = min_x + span - 1
+    max_z = min_z + span - 1
+
+    nearest_x = cond do
+      max_x < 0 -> max_x * 1.0
+      min_x > 0 -> min_x * 1.0
+      true -> 0.0
+    end
+
+    nearest_z = cond do
+      max_z < 0 -> max_z * 1.0
+      min_z > 0 -> min_z * 1.0
+      true -> 0.0
+    end
+
+    r = elem(config, 1) * 1.02 + 6.0
+    nearest_x * nearest_x + nearest_z * nearest_z > r * r
+  end
+
   defp bounds(store, level, {rx, rz}) do
-    key = {store.world_dir, level, rx, rz}
+    if outside_island?(level, {rx, rz}, store.config) do
+      {2_147_483_647, -2_147_483_648, 2_147_483_647, -2_147_483_648}
+    else
+      key = {store.world_dir, level, rx, rz}
 
-    case :ets.lookup(@bounds_table, key) do
-      [{_, b}] ->
-        b
+      case :ets.lookup(@bounds_table, key) do
+        [{_, b}] ->
+          b
 
-      [] ->
-        b = Native.column_bounds(level, {rx, rz}, store.config)
+        [] ->
+          b = Native.column_bounds(level, {rx, rz}, store.config)
 
-        if :ets.info(@bounds_table, :size) < @max_bounds_entries do
-          :ets.insert(@bounds_table, {key, b})
-        end
+          if :ets.info(@bounds_table, :size) < @max_bounds_entries do
+            :ets.insert(@bounds_table, {key, b})
+          end
 
-        b
+          b
+      end
     end
   end
 
@@ -264,8 +313,12 @@ defmodule VoxelRegion.FloatingIslandStore do
 
   defp generate_locked(store, path, level, region) do
     :counters.add(store.generations, 1, 1)
-    raw = Native.generate_region(level, region, store.config)
-    bytes = Codec.encode_payload(level, region, 0, store.content_version, raw)
+
+    bytes =
+      VoxelRegion.ServeGate.run(fn ->
+        raw = Native.generate_region(level, region, store.config)
+        Codec.encode_payload(level, region, 0, store.content_version, raw)
+      end)
     File.mkdir_p!(Path.dirname(path))
 
     tmp = path <> ".#{System.pid()}.#{System.unique_integer([:positive, :monotonic])}.tmp"

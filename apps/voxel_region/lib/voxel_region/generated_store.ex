@@ -276,13 +276,18 @@ defmodule VoxelRegion.GeneratedStore do
   def read(store, level, {_, _, _} = region) do
     case classify(store, level, region) do
       {:uniform, material} ->
+        {raw_bytes, hash, compressed} = uniform_encoded(level, material)
+
         bytes =
-          Codec.encode_payload(
+          Codec.pack_encoded_payload(
             level,
             region,
             0,
             store.content_version,
-            Native.uniform_body(level, material)
+            4,
+            raw_bytes,
+            hash,
+            compressed
           )
 
         {:ok, header} = Codec.decode_payload_header(bytes)
@@ -539,8 +544,23 @@ defmodule VoxelRegion.GeneratedStore do
     end
   end
 
+  defp uniform_encoded(level, material) do
+    key = {__MODULE__, :uniform_encoded, level, material}
+
+    case :persistent_term.get(key, nil) do
+      nil ->
+        raw = Native.uniform_body(level, material)
+        val = {byte_size(raw), Codec.body_hash(raw), :zlib.compress(raw)}
+        :persistent_term.put(key, val)
+        val
+
+      val ->
+        val
+    end
+  end
+
   defp generate_locked(store, path, level, region) do
-    bytes = generate_encoded(store, level, region)
+    bytes = VoxelRegion.ServeGate.run(fn -> generate_encoded(store, level, region) end)
     File.mkdir_p!(Path.dirname(path))
 
     temporary =
