@@ -91,6 +91,8 @@ defmodule VoxelRegion.Access do
     commit_craft: :character_intent,
     prepare_sort: :character_intent,
     commit_sort: :character_intent,
+    channel_prepare: :character_intent,
+    channel_commit: :character_intent,
     craft_item: :character_intent,
     prospect: :character_intent,
     set_prefab_license: :character_intent,
@@ -169,6 +171,15 @@ defmodule VoxelRegion.Access do
     thermal_tick: :simulation,
     thermal_step: :simulation,
     projectile_tick: :simulation,
+    # 水平扩展 D3（Slice 3）：分片间 Halo 邻环与跨缝物理通量/移交（主体 :system）
+    register_halo_peer: :simulation,
+    halo_heat_flux: :simulation,
+    halo_liquid_transfer_send: :simulation,
+    halo_projectile_handoff_send: :simulation,
+    halo_region_update: :simulation,
+    halo_liquid_transfer: :simulation,
+    halo_liquid_ack: :simulation,
+    halo_projectile_handoff: :simulation,
     # 动量切片 3：爆发冲击波候选路由回报与投递回执（主体 :system）
     burst_shockwave_candidates: :simulation,
     burst_shockwave_result: :simulation,
@@ -229,6 +240,8 @@ defmodule VoxelRegion.Access do
     subscribe: :read,
     entries_after: :read,
     canonical_deltas_after: :read,
+    shard_info: :read,
+    halo_liquid_state: :read,
     city_unit_receipts: :read
   }
 

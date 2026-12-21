@@ -23,9 +23,10 @@ defmodule DataService.Voxel.OverlayLogStore do
           payload: binary()
         }
 
-  # 一次 INSERT 多行：检查点可有上千行，逐行 round trip 实测占了稠密事务的大头。Postgres 参数上限 65535，9 列 → 每批 500 行。
-  @columns 9
+  # 一次 INSERT 多行：检查点可有上千行，逐行 round trip 实测占了稠密事务的大头。Postgres 参数上限 65535，10 列 → 每批 500 行。
+  @columns 10
   @batch 500
+  @default_shard "default"
   @world_tables ~w(voxel_overlay_log voxel_page_segment voxel_world_globals voxel_safe_prefix voxel_identity_locator voxel_world_state)
 
   @spec append(non_neg_integer(), [row()], keyword()) :: :ok
@@ -35,12 +36,13 @@ defmodule DataService.Voxel.OverlayLogStore do
   def append(content_version, rows, opts) do
     repo = repo(opts)
     cv = signed(content_version)
+    shard_id = shard_id(opts)
 
     # 单批 INSERT 在 PostgreSQL 中本身是原子单语句事务；直接执行可省去每笔事务的 BEGIN/COMMIT 两次往返。
     if length(rows) <= @batch do
-      insert_chunk(repo, cv, rows)
+      insert_chunk(repo, cv, shard_id, rows)
     else
-      {:ok, :ok} = repo.transaction(fn -> insert_rows(repo, cv, rows) end)
+      {:ok, :ok} = repo.transaction(fn -> insert_rows(repo, cv, shard_id, rows) end)
     end
 
     :ok
@@ -50,11 +52,12 @@ defmodule DataService.Voxel.OverlayLogStore do
   def replace(content_version, rows, opts \\ []) do
     repo = repo(opts)
     cv = signed(content_version)
+    shard_id = shard_id(opts)
 
     {predicate, params} =
       case Keyword.fetch(opts, :through_seq) do
-        {:ok, seq} -> {"content_version = $1 AND seq <= $2", [cv, seq]}
-        :error -> {"content_version = $1", [cv]}
+        {:ok, seq} -> {"content_version = $1 AND shard_id = $2 AND seq <= $3", [cv, shard_id, seq]}
+        :error -> {"content_version = $1 AND shard_id = $2", [cv, shard_id]}
       end
 
     {:ok, :ok} =
@@ -65,7 +68,7 @@ defmodule DataService.Voxel.OverlayLogStore do
           params
         )
 
-        insert_rows(repo, cv, rows)
+        insert_rows(repo, cv, shard_id, rows)
       end)
 
     :ok
@@ -75,11 +78,12 @@ defmodule DataService.Voxel.OverlayLogStore do
   def read_all(content_version, opts \\ []) do
     sql = """
     SELECT seq, ordinal, kind, level, region_x, region_y, region_z, payload
-    FROM voxel_overlay_log WHERE content_version = $1
+    FROM voxel_overlay_log WHERE content_version = $1 AND shard_id = $2
     ORDER BY seq ASC, ordinal ASC
     """
 
-    %{rows: rows} = Ecto.Adapters.SQL.query!(repo(opts), sql, [signed(content_version)])
+    %{rows: rows} =
+      Ecto.Adapters.SQL.query!(repo(opts), sql, [signed(content_version), shard_id(opts)])
 
     Enum.map(rows, fn [seq, ordinal, kind, level, x, y, z, payload] ->
       %{seq: seq, ordinal: ordinal, kind: kind, level: level, region: {x, y, z}, payload: payload}
@@ -110,15 +114,15 @@ defmodule DataService.Voxel.OverlayLogStore do
     :ok
   end
 
-  defp insert_rows(repo, cv, rows) do
+  defp insert_rows(repo, cv, shard_id, rows) do
     rows
     |> Enum.chunk_every(@batch)
-    |> Enum.each(&insert_chunk(repo, cv, &1))
+    |> Enum.each(&insert_chunk(repo, cv, shard_id, &1))
 
     :ok
   end
 
-  defp insert_chunk(repo, cv, chunk) do
+  defp insert_chunk(repo, cv, shard_id, chunk) do
     values =
       chunk
       |> Enum.with_index()
@@ -135,17 +139,24 @@ defmodule DataService.Voxel.OverlayLogStore do
                                 region: {x, y, z},
                                 payload: payload
                               } ->
-        [cv, seq, ordinal, kind, level, x, y, z, payload]
+        [cv, shard_id, seq, ordinal, kind, level, x, y, z, payload]
       end)
 
     Ecto.Adapters.SQL.query!(
       repo,
-      "INSERT INTO voxel_overlay_log (content_version, seq, ordinal, kind, level, region_x, region_y, region_z, payload) VALUES " <>
+      "INSERT INTO voxel_overlay_log (content_version, shard_id, seq, ordinal, kind, level, region_x, region_y, region_z, payload) VALUES " <>
         values,
       params
     )
 
     :ok
+  end
+
+  defp shard_id(opts) do
+    case Keyword.get(opts, :shard_id, @default_shard) do
+      id when is_binary(id) and byte_size(id) > 0 -> id
+      _ -> @default_shard
+    end
   end
 
   defp signed(cv) do

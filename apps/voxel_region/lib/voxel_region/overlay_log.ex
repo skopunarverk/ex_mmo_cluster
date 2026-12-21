@@ -129,65 +129,113 @@ defmodule VoxelRegion.OverlayLog do
   defp region_of(cell), do: VoxelRegion.Spatial.region_of(cell)
 
   defmodule Db do
-    @moduledoc "DataService `voxel_overlay_log` 表后端（正式）。"
+    @moduledoc "DataService `voxel_overlay_log` 表后端（正式，支持按 `shard_id` / `shard_bounds` 分片隔离）。"
     @behaviour VoxelRegion.OverlayLog
-    alias DataService.Voxel.OverlayLogStore
+    alias DataService.Voxel.{OverlayLogStore, PageStore}
     alias VoxelRegion.OverlayLog
 
     @impl true
     def open(_world_dir, cv), do: cv
 
-    @impl true
-    def append(cv, txn), do: OverlayLogStore.append(cv, OverlayLog.rows(txn))
+    @doc "打开指定分片的数据库日志句柄（单世界默认 `shard_id = \"default\"`）。"
+    def open(_world_dir, cv, opts) when is_list(opts) do
+      case {Keyword.get(opts, :shard_id), Keyword.get(opts, :shard_bounds)} do
+        {nil, nil} -> cv
+        {"default", nil} -> cv
+        {shard_id, bounds} -> {cv, shard_id || "default", bounds}
+      end
+    end
+
+    defp unpack({cv, shard_id, bounds}),
+      do: {cv, [shard_id: shard_id, shard_bounds: bounds]}
+
+    defp unpack(cv), do: {cv, []}
 
     @impl true
-    def replay(cv), do: cv |> OverlayLogStore.read_all() |> OverlayLog.transactions()
+    def append(handle, txn) do
+      {cv, opts} = unpack(handle)
+      OverlayLogStore.append(cv, OverlayLog.rows(txn), opts)
+    end
 
     @impl true
-    def checkpoint(cv, txn),
-      do: OverlayLogStore.replace(cv, OverlayLog.rows(txn), through_seq: txn.seq)
-
-    alias DataService.Voxel.PageStore
-
-    @impl true
-    def prefix(cv), do: PageStore.prefix(cv)
+    def replay(handle) do
+      {cv, opts} = unpack(handle)
+      cv |> OverlayLogStore.read_all(opts) |> OverlayLog.transactions()
+    end
 
     @impl true
-    def clear_unpublished(cv, prefix), do: PageStore.clear_unpublished(cv, prefix)
+    def checkpoint(handle, txn) do
+      {cv, opts} = unpack(handle)
+      OverlayLogStore.replace(cv, OverlayLog.rows(txn), Keyword.put(opts, :through_seq, txn.seq))
+    end
 
     @impl true
-    def write_pages(cv, cut_seq, rows), do: PageStore.write(cv, cut_seq, rows)
+    def prefix(handle) do
+      {cv, opts} = unpack(handle)
+      PageStore.prefix(cv, opts)
+    end
 
     @impl true
-    def publish(cv, cut_seq, rows, globals), do: PageStore.publish(cv, cut_seq, rows, globals)
+    def clear_unpublished(handle, prefix) do
+      {cv, opts} = unpack(handle)
+      PageStore.clear_unpublished(cv, prefix, opts)
+    end
 
     @impl true
-    def load(cv) do
-      case PageStore.load(cv) do
+    def write_pages(handle, cut_seq, rows) do
+      {cv, opts} = unpack(handle)
+      PageStore.write(cv, cut_seq, rows, opts)
+    end
+
+    @impl true
+    def publish(handle, cut_seq, rows, globals) do
+      {cv, opts} = unpack(handle)
+      PageStore.publish(cv, cut_seq, rows, globals, opts)
+    end
+
+    @impl true
+    def load(handle) do
+      {cv, opts} = unpack(handle)
+
+      case PageStore.load(cv, opts) do
         %{prefix: nil} = none -> none
         loaded -> loaded |> Map.put(:txns, OverlayLog.transactions(loaded.log)) |> Map.delete(:log)
       end
     end
 
     @impl true
-    def collect(cv, prefix, limit), do: PageStore.collect(cv, prefix, limit)
+    def collect(handle, prefix, limit) do
+      {cv, opts} = unpack(handle)
+      PageStore.collect(cv, prefix, limit, opts)
+    end
 
     @impl true
-    def load_head(cv, activity_segment) do
-      case PageStore.load_head(cv, activity_segment) do
+    def load_head(handle, activity_segment) do
+      {cv, opts} = unpack(handle)
+
+      case PageStore.load_head(cv, activity_segment, opts) do
         %{prefix: nil} = none -> none
         loaded -> loaded |> Map.put(:txns, OverlayLog.transactions(loaded.log)) |> Map.delete(:log)
       end
     end
 
     @impl true
-    def read_pages(cv, keys, fragment_segments), do: PageStore.read_pages(cv, keys, fragment_segments)
+    def read_pages(handle, keys, fragment_segments) do
+      {cv, opts} = unpack(handle)
+      PageStore.read_pages(cv, keys, fragment_segments, opts)
+    end
 
     @impl true
-    def locate(cv, ids), do: PageStore.locate(cv, ids)
+    def locate(handle, ids) do
+      {cv, opts} = unpack(handle)
+      PageStore.locate(cv, ids, opts)
+    end
 
     @impl true
-    def page_keys(cv), do: PageStore.page_keys(cv)
+    def page_keys(handle) do
+      {cv, opts} = unpack(handle)
+      PageStore.page_keys(cv, opts)
+    end
   end
 
   defmodule File do

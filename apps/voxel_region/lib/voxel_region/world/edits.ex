@@ -487,6 +487,7 @@ defmodule VoxelRegion.World.Edits do
               )
 
               state = VoxelRegion.World.Mechanisms.committed(before, state)
+              notify_shard_observers(state, all, geometry_changed)
               {:ok, Liquids.schedule_liquid(state)}
             end
         end
@@ -516,6 +517,21 @@ defmodule VoxelRegion.World.Edits do
       {material, _} = Map.get(state.overlay, {0, coord}, {0, nil})
       {coord, material}
     end
+  end
+
+  defp notify_shard_observers(state, all, geometry_changed) do
+    if agg = Map.get(state, :coarse_aggregator) do
+      l3_entries =
+        for {3, cell} <- all,
+            {:ok, val} <- [Map.fetch(state.overlay, {3, cell})],
+            do: {cell, val}
+
+      if l3_entries != [] do
+        VoxelRegion.CoarseAggregator.notify_l3(agg, Map.get(state, :shard_id, "default"), l3_entries)
+      end
+    end
+
+    VoxelRegion.World.Halo.publish_border_updates(state, geometry_changed)
   end
 
   defp guard_edits(_, [], _), do: :ok
@@ -582,6 +598,10 @@ defmodule VoxelRegion.World.Edits do
 
   def reduce_batch(state, _dirty, level, all, visits) when level > @max_level,
     do: {:ok, all, state, visits}
+
+  def reduce_batch(%{max_sync_level: max_level} = state, _dirty, level, all, visits)
+      when is_integer(max_level) and level > max_level,
+      do: {:ok, all, state, visits}
 
   def reduce_batch(state, dirty, level, all, visits) do
     parents = dirty |> Enum.map(fn {_, c} -> parent_of(c) end) |> Enum.uniq()

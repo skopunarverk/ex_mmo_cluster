@@ -22,13 +22,14 @@ defmodule DataService.Voxel.PageStore do
 
   @columns 11
   @batch 400
+  @default_shard "default"
 
   @doc "已发布的安全前缀；没有（未初始化 / 未迁移）为 nil。"
   def prefix(content_version, opts \\ []) do
     case Ecto.Adapters.SQL.query!(
            repo(opts),
-           "SELECT seq FROM voxel_safe_prefix WHERE content_version = $1",
-           [signed(content_version)]
+           "SELECT seq FROM voxel_safe_prefix WHERE content_version = $1 AND shard_id = $2",
+           [signed(content_version), shard_id(opts)]
          ) do
       %{rows: [[seq]]} -> seq
       %{rows: []} -> nil
@@ -39,14 +40,28 @@ defmodule DataService.Voxel.PageStore do
   def clear_unpublished(content_version, prefix, opts \\ []) do
     repo = repo(opts)
     cv = signed(content_version)
+    shard = shard_id(opts)
     floor = prefix || -1
+    {seg_sql, seg_params} = segment_scope_clause(opts, 3, "")
 
     {:ok, :ok} =
       repo.transaction(fn ->
-        for table <- ~w(voxel_page_segment voxel_world_globals voxel_world_state) do
+        Ecto.Adapters.SQL.query!(
+          repo,
+          "DELETE FROM voxel_page_segment WHERE content_version = $1 AND cut_seq > $2" <> seg_sql,
+          [cv, floor | seg_params]
+        )
+
+        Ecto.Adapters.SQL.query!(
+          repo,
+          "DELETE FROM voxel_world_globals WHERE content_version = $1 AND shard_id = $2 AND cut_seq > $3",
+          [cv, shard, floor]
+        )
+
+        if Keyword.get(opts, :shard_bounds) == nil do
           Ecto.Adapters.SQL.query!(
             repo,
-            "DELETE FROM #{table} WHERE content_version = $1 AND cut_seq > $2",
+            "DELETE FROM voxel_world_state WHERE content_version = $1 AND cut_seq > $2",
             [cv, floor]
           )
         end
@@ -78,12 +93,13 @@ defmodule DataService.Voxel.PageStore do
   def publish(content_version, cut_seq, rows, globals, opts \\ []) do
     repo = repo(opts)
     cv = signed(content_version)
+    shard = shard_id(opts)
 
     repo.transaction(fn ->
       case Ecto.Adapters.SQL.query!(
              repo,
-             "SELECT seq FROM voxel_safe_prefix WHERE content_version = $1 FOR UPDATE",
-             [cv]
+             "SELECT seq FROM voxel_safe_prefix WHERE content_version = $1 AND shard_id = $2 FOR UPDATE",
+             [cv, shard]
            ).rows do
         [[p]] when p >= cut_seq -> repo.rollback({:prefix, p})
         _ -> :ok
@@ -93,16 +109,16 @@ defmodule DataService.Voxel.PageStore do
 
       Ecto.Adapters.SQL.query!(
         repo,
-        "INSERT INTO voxel_world_globals (content_version, cut_seq, payload) VALUES ($1, $2, $3)",
-        [cv, cut_seq, globals]
+        "INSERT INTO voxel_world_globals (content_version, shard_id, cut_seq, payload) VALUES ($1, $2, $3, $4)",
+        [cv, shard, cut_seq, globals]
       )
 
       %{num_rows: n} =
         Ecto.Adapters.SQL.query!(
           repo,
-          "INSERT INTO voxel_safe_prefix (content_version, seq) VALUES ($1, $2) " <>
-            "ON CONFLICT (content_version) DO UPDATE SET seq = EXCLUDED.seq WHERE voxel_safe_prefix.seq < EXCLUDED.seq",
-          [cv, cut_seq]
+          "INSERT INTO voxel_safe_prefix (content_version, shard_id, seq) VALUES ($1, $2, $3) " <>
+            "ON CONFLICT (content_version, shard_id) DO UPDATE SET seq = EXCLUDED.seq WHERE voxel_safe_prefix.seq < EXCLUDED.seq",
+          [cv, shard, cut_seq]
         )
 
       if n != 1, do: repo.rollback({:prefix, prefix(content_version, opts)})
@@ -120,6 +136,8 @@ defmodule DataService.Voxel.PageStore do
   def load(content_version, opts \\ []) do
     repo = repo(opts)
     cv = signed(content_version)
+    shard = shard_id(opts)
+    {seg_sql, seg_params} = segment_scope_clause(opts, 3, "")
 
     {:ok, loaded} =
       repo.transaction(fn ->
@@ -131,8 +149,8 @@ defmodule DataService.Voxel.PageStore do
 
         case Ecto.Adapters.SQL.query!(
                repo,
-               "SELECT seq FROM voxel_safe_prefix WHERE content_version = $1",
-               [cv]
+               "SELECT seq FROM voxel_safe_prefix WHERE content_version = $1 AND shard_id = $2",
+               [cv, shard]
              ).rows do
           [] ->
             %{prefix: nil}
@@ -143,24 +161,25 @@ defmodule DataService.Voxel.PageStore do
                 repo,
                 "SELECT DISTINCT ON (level, region_x, region_y, region_z, segment, chunk_x, chunk_y, chunk_z) " <>
                   "level, region_x, region_y, region_z, segment, chunk_x, chunk_y, chunk_z, payload FROM voxel_page_segment " <>
-                  "WHERE content_version = $1 AND cut_seq <= $2 " <>
-                  "ORDER BY level, region_x, region_y, region_z, segment, chunk_x, chunk_y, chunk_z, cut_seq DESC",
-                [cv, p]
+                  "WHERE content_version = $1 AND cut_seq <= $2" <>
+                  seg_sql <>
+                  " ORDER BY level, region_x, region_y, region_z, segment, chunk_x, chunk_y, chunk_z, cut_seq DESC",
+                [cv, p | seg_params]
               )
 
             %{rows: [[globals]]} =
               Ecto.Adapters.SQL.query!(
                 repo,
-                "SELECT payload FROM voxel_world_globals WHERE content_version = $1 AND cut_seq = $2",
-                [cv, p]
+                "SELECT payload FROM voxel_world_globals WHERE content_version = $1 AND shard_id = $2 AND cut_seq = $3",
+                [cv, shard, p]
               )
 
             %{rows: log} =
               Ecto.Adapters.SQL.query!(
                 repo,
                 "SELECT seq, ordinal, kind, level, region_x, region_y, region_z, payload FROM voxel_overlay_log " <>
-                  "WHERE content_version = $1 AND seq > $2 ORDER BY seq ASC, ordinal ASC",
-                [cv, p]
+                  "WHERE content_version = $1 AND shard_id = $2 AND seq > $3 ORDER BY seq ASC, ordinal ASC",
+                [cv, shard, p]
               )
 
             %{
@@ -199,22 +218,48 @@ defmodule DataService.Voxel.PageStore do
   def collect(content_version, prefix, limit, opts \\ []) do
     repo = repo(opts)
     cv = signed(content_version)
+    shard = shard_id(opts)
+    {seg_sql, seg_params} = segment_scope_clause(opts, 4, "o.")
 
-    statements = [
-      "DELETE FROM voxel_overlay_log WHERE ctid IN (SELECT ctid FROM voxel_overlay_log WHERE content_version = $1 AND seq <= $2 LIMIT $3)",
-      "DELETE FROM voxel_page_segment WHERE ctid IN (SELECT o.ctid FROM voxel_page_segment o WHERE o.content_version = $1 AND o.cut_seq < $2 " <>
-        "AND EXISTS (SELECT 1 FROM voxel_page_segment n WHERE n.content_version = o.content_version AND n.level = o.level " <>
-        "AND n.region_x = o.region_x AND n.region_y = o.region_y AND n.region_z = o.region_z AND n.segment = o.segment " <>
-        "AND n.chunk_x = o.chunk_x AND n.chunk_y = o.chunk_y AND n.chunk_z = o.chunk_z AND n.cut_seq > o.cut_seq AND n.cut_seq <= $2) LIMIT $3)",
-      "DELETE FROM voxel_world_globals WHERE ctid IN (SELECT ctid FROM voxel_world_globals WHERE content_version = $1 AND cut_seq < $2 LIMIT $3)",
-      "DELETE FROM voxel_world_state WHERE ctid IN (SELECT o.ctid FROM voxel_world_state o WHERE o.content_version = $1 AND o.cut_seq < $2 " <>
-        "AND EXISTS (SELECT 1 FROM voxel_world_state n WHERE n.content_version = o.content_version AND n.domain = o.domain " <>
-        "AND n.entity_key = o.entity_key AND n.cut_seq > o.cut_seq AND n.cut_seq <= $2) LIMIT $3)"
-    ]
+    deleted_log =
+      Ecto.Adapters.SQL.query!(
+        repo,
+        "DELETE FROM voxel_overlay_log WHERE ctid IN (SELECT ctid FROM voxel_overlay_log WHERE content_version = $1 AND shard_id = $2 AND seq <= $3 LIMIT $4)",
+        [cv, shard, prefix, limit]
+      ).num_rows
 
-    Enum.reduce(statements, 0, fn sql, n ->
-      n + Ecto.Adapters.SQL.query!(repo, sql, [cv, prefix, limit]).num_rows
-    end)
+    deleted_seg =
+      Ecto.Adapters.SQL.query!(
+        repo,
+        "DELETE FROM voxel_page_segment WHERE ctid IN (SELECT o.ctid FROM voxel_page_segment o WHERE o.content_version = $1 AND o.cut_seq < $2" <>
+          seg_sql <>
+          " AND EXISTS (SELECT 1 FROM voxel_page_segment n WHERE n.content_version = o.content_version AND n.level = o.level " <>
+          "AND n.region_x = o.region_x AND n.region_y = o.region_y AND n.region_z = o.region_z AND n.segment = o.segment " <>
+          "AND n.chunk_x = o.chunk_x AND n.chunk_y = o.chunk_y AND n.chunk_z = o.chunk_z AND n.cut_seq > o.cut_seq AND n.cut_seq <= $2) LIMIT $3)",
+        [cv, prefix, limit | seg_params]
+      ).num_rows
+
+    deleted_globals =
+      Ecto.Adapters.SQL.query!(
+        repo,
+        "DELETE FROM voxel_world_globals WHERE ctid IN (SELECT ctid FROM voxel_world_globals WHERE content_version = $1 AND shard_id = $2 AND cut_seq < $3 LIMIT $4)",
+        [cv, shard, prefix, limit]
+      ).num_rows
+
+    deleted_state =
+      if Keyword.get(opts, :shard_bounds) == nil do
+        Ecto.Adapters.SQL.query!(
+          repo,
+          "DELETE FROM voxel_world_state WHERE ctid IN (SELECT o.ctid FROM voxel_world_state o WHERE o.content_version = $1 AND o.cut_seq < $2 " <>
+            "AND EXISTS (SELECT 1 FROM voxel_world_state n WHERE n.content_version = o.content_version AND n.domain = o.domain " <>
+            "AND n.entity_key = o.entity_key AND n.cut_seq > o.cut_seq AND n.cut_seq <= $2) LIMIT $3)",
+          [cv, prefix, limit]
+        ).num_rows
+      else
+        0
+      end
+
+    deleted_log + deleted_seg + deleted_globals + deleted_state
   end
 
   @doc """
@@ -224,6 +269,8 @@ defmodule DataService.Voxel.PageStore do
   def load_head(content_version, activity_segment, opts \\ []) do
     repo = repo(opts)
     cv = signed(content_version)
+    shard = shard_id(opts)
+    {act_sql, act_params} = l0_scope_clause(opts, 4)
 
     {:ok, loaded} =
       repo.transaction(fn ->
@@ -235,8 +282,8 @@ defmodule DataService.Voxel.PageStore do
 
         case Ecto.Adapters.SQL.query!(
                repo,
-               "SELECT seq FROM voxel_safe_prefix WHERE content_version = $1",
-               [cv]
+               "SELECT seq FROM voxel_safe_prefix WHERE content_version = $1 AND shard_id = $2",
+               [cv, shard]
              ).rows do
           [] ->
             %{prefix: nil}
@@ -245,25 +292,26 @@ defmodule DataService.Voxel.PageStore do
             %{rows: [[globals]]} =
               Ecto.Adapters.SQL.query!(
                 repo,
-                "SELECT payload FROM voxel_world_globals WHERE content_version = $1 AND cut_seq = $2",
-                [cv, p]
+                "SELECT payload FROM voxel_world_globals WHERE content_version = $1 AND shard_id = $2 AND cut_seq = $3",
+                [cv, shard, p]
               )
 
             %{rows: log} =
               Ecto.Adapters.SQL.query!(
                 repo,
                 "SELECT seq, ordinal, kind, level, region_x, region_y, region_z, payload FROM voxel_overlay_log " <>
-                  "WHERE content_version = $1 AND seq > $2 ORDER BY seq ASC, ordinal ASC",
-                [cv, p]
+                  "WHERE content_version = $1 AND shard_id = $2 AND seq > $3 ORDER BY seq ASC, ordinal ASC",
+                [cv, shard, p]
               )
 
             %{rows: activity} =
               Ecto.Adapters.SQL.query!(
                 repo,
                 "SELECT DISTINCT ON (region_x, region_y, region_z) region_x, region_y, region_z, payload FROM voxel_page_segment " <>
-                  "WHERE content_version = $1 AND level = 0 AND segment = $2 AND cut_seq <= $3 " <>
-                  "ORDER BY region_x, region_y, region_z, cut_seq DESC",
-                [cv, activity_segment, p]
+                  "WHERE content_version = $1 AND level = 0 AND segment = $2 AND cut_seq <= $3" <>
+                  act_sql <>
+                  " ORDER BY region_x, region_y, region_z, cut_seq DESC",
+                [cv, activity_segment, p | act_params]
               )
 
             %{
@@ -301,6 +349,7 @@ defmodule DataService.Voxel.PageStore do
   def read_pages(content_version, keys, fragment_segments, opts \\ []) do
     repo = repo(opts)
     cv = signed(content_version)
+    shard = shard_id(opts)
     {l0, coarse} = Enum.split_with(keys, fn {level, _} -> level == 0 end)
     columns = "level, region_x, region_y, region_z, segment, chunk_x, chunk_y, chunk_z, payload"
 
@@ -320,8 +369,8 @@ defmodule DataService.Voxel.PageStore do
 
         case Ecto.Adapters.SQL.query!(
                repo,
-               "SELECT seq FROM voxel_safe_prefix WHERE content_version = $1",
-               [cv]
+               "SELECT seq FROM voxel_safe_prefix WHERE content_version = $1 AND shard_id = $2",
+               [cv, shard]
              ).rows do
           [] ->
             %{prefix: nil, rows: []}
@@ -399,10 +448,13 @@ defmodule DataService.Voxel.PageStore do
         []
 
       p ->
+        {seg_sql, seg_params} = segment_scope_clause(opts, 3, "")
+
         Ecto.Adapters.SQL.query!(
           repo(opts),
-          "SELECT DISTINCT level, region_x, region_y, region_z, segment FROM voxel_page_segment WHERE content_version = $1 AND cut_seq <= $2",
-          [signed(content_version), p]
+          "SELECT DISTINCT level, region_x, region_y, region_z, segment FROM voxel_page_segment WHERE content_version = $1 AND cut_seq <= $2" <>
+            seg_sql,
+          [signed(content_version), p | seg_params]
         ).rows
         |> Enum.map(fn [l, x, y, z, s] -> {l, {x, y, z}, s} end)
     end
@@ -431,6 +483,7 @@ defmodule DataService.Voxel.PageStore do
   def snapshot_pages(content_version, keys, opts \\ []) do
     repo = repo(opts)
     cv = signed(content_version)
+    shard = shard_id(opts)
 
     {:ok, loaded} =
       repo.transaction(fn ->
@@ -443,8 +496,8 @@ defmodule DataService.Voxel.PageStore do
         case Ecto.Adapters.SQL.query!(
                repo,
                "SELECT p.seq, g.payload FROM voxel_safe_prefix p LEFT JOIN voxel_world_globals g " <>
-                 "ON p.content_version = g.content_version AND p.seq = g.cut_seq WHERE p.content_version = $1",
-               [cv]
+                 "ON p.content_version = g.content_version AND p.shard_id = g.shard_id AND p.seq = g.cut_seq WHERE p.content_version = $1 AND p.shard_id = $2",
+               [cv, shard]
              ).rows do
           [] ->
             %{prefix: nil, rows: []}
@@ -643,6 +696,60 @@ defmodule DataService.Voxel.PageStore do
     end)
 
     :ok
+  end
+
+  defp shard_id(opts) do
+    case Keyword.get(opts, :shard_id, @default_shard) do
+      id when is_binary(id) and byte_size(id) > 0 -> id
+      _ -> @default_shard
+    end
+  end
+
+  # 分片边界过滤（L0..L3 严格归属本分片，完整 XYZ 无 Y 截断；未设 bounds 时全表兼容单世界）。
+  defp segment_scope_clause(opts, start_idx, prefix) do
+    case Keyword.get(opts, :shard_bounds) do
+      %{rx_min: rx_min, rx_max: rx_max, rz_min: rz_min, rz_max: rz_max} ->
+        {clauses, params, _} =
+          [
+            {"#{prefix}level <= 3", nil},
+            if(is_integer(rx_min), do: {"(#{prefix}region_x << #{prefix}level) >= $", rx_min}),
+            if(is_integer(rx_max), do: {"(#{prefix}region_x << #{prefix}level) < $", rx_max}),
+            if(is_integer(rz_min), do: {"(#{prefix}region_z << #{prefix}level) >= $", rz_min}),
+            if(is_integer(rz_max), do: {"(#{prefix}region_z << #{prefix}level) < $", rz_max})
+          ]
+          |> Enum.reject(&is_nil/1)
+          |> Enum.reduce({[], [], start_idx}, fn
+            {sql, nil}, {cs, ps, idx} -> {cs ++ [sql], ps, idx}
+            {sql, val}, {cs, ps, idx} -> {cs ++ [sql <> Integer.to_string(idx)], ps ++ [val], idx + 1}
+          end)
+
+        {" AND " <> Enum.join(clauses, " AND "), params}
+
+      _ ->
+        {"", []}
+    end
+  end
+
+  defp l0_scope_clause(opts, start_idx) do
+    case Keyword.get(opts, :shard_bounds) do
+      %{rx_min: rx_min, rx_max: rx_max, rz_min: rz_min, rz_max: rz_max} ->
+        {clauses, params, _} =
+          [
+            if(is_integer(rx_min), do: {"region_x >= $", rx_min}),
+            if(is_integer(rx_max), do: {"region_x < $", rx_max}),
+            if(is_integer(rz_min), do: {"region_z >= $", rz_min}),
+            if(is_integer(rz_max), do: {"region_z < $", rz_max})
+          ]
+          |> Enum.reject(&is_nil/1)
+          |> Enum.reduce({[], [], start_idx}, fn {sql, val}, {cs, ps, idx} ->
+            {cs ++ [sql <> Integer.to_string(idx)], ps ++ [val], idx + 1}
+          end)
+
+        if clauses == [], do: {"", []}, else: {" AND " <> Enum.join(clauses, " AND "), params}
+
+      _ ->
+        {"", []}
+    end
   end
 
   defp signed(cv) do

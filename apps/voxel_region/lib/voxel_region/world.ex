@@ -145,6 +145,41 @@ defmodule VoxelRegion.World do
     end
   end
 
+  @doc "查询当前 WorldShard 的分片元数据（`shard_id`、`shard_code`、`shard_bounds`、`max_sync_level`、`seq`、`halo_heat_ledger`、`halo_pending_liquid`）。"
+  def shard_info(server \\ @name), do: VoxelRegion.World.PageLoad.call(server, :shard_info)
+
+  @doc "登记相邻分片 Halo 对端（支持启动后动态互连）。"
+  def register_halo_peer(server, peer_shard_id, peer_spec),
+    do: VoxelRegion.World.PageLoad.call(server, {:register_halo_peer, peer_shard_id, peer_spec})
+
+  @doc "跨缝热传导/热辐射通量投递（同 `flux_id` 幂等，返回 `{:ok, :applied | :replayed}`）。"
+  def deliver_halo_heat_flux(server, flux_id, target_cell, delta_j, source_temp_k),
+    do:
+      VoxelRegion.World.PageLoad.call(
+        server,
+        {:halo_heat_flux, flux_id, target_cell, delta_j, source_temp_k}
+      )
+
+  @doc "发起跨缝液体质量与相态焓守恒转移（异步投递至邻片，拒收自动退回）。"
+  def transfer_halo_liquid(server, peer, flux_id, from_cell, to_cell, material, units),
+    do:
+      VoxelRegion.World.PageLoad.call(
+        server,
+        {:halo_liquid_transfer_send, peer, flux_id, from_cell, to_cell, material, units}
+      )
+
+  @doc "查询某宏格当前液体 `{units, phase_energy_j}`（供守恒校验与观测）。"
+  def halo_liquid_state(server, cell),
+    do: VoxelRegion.World.PageLoad.call(server, {:halo_liquid_state, cell})
+
+  @doc "将本片中指定飞行投射物移交至邻片继续飞行。"
+  def handoff_halo_projectile(server, handoff_id, structure_id, peer),
+    do:
+      VoxelRegion.World.PageLoad.call(
+        server,
+        {:halo_projectile_handoff_send, handoff_id, structure_id, peer}
+      )
+
   @doc "载荷缓存与生成统计，以及区域基底、稀疏增量、refined 宏格和 instance 数量；entries 指缓存条目数。"
   def stats(server \\ @name, timeout \\ 5_000),
     do: VoxelRegion.World.PageLoad.call(server, :stats, timeout)
@@ -1609,58 +1644,57 @@ defmodule VoxelRegion.World do
 
   # 在线启动与离线维护共用同一个完整日志恢复入口；恢复本身不迁移真值、不唤醒模拟。
   defp restore(opts) do
-    case resolve_world_profile(Keyword.get(opts, :world_profile), Keyword.get(opts, :world_id)) do
-      {:error, reason} ->
-        {:stop, {:invalid_world_profile, reason}}
+    with {:ok, world_profile} <-
+           resolve_world_profile(Keyword.get(opts, :world_profile), Keyword.get(opts, :world_id)),
+         {:ok, shard_id, shard_bounds} <-
+           resolve_shard_bounds(Keyword.get(opts, :shard_bounds), Keyword.get(opts, :shard_id)) do
+      source = Keyword.get(opts, :source, FileStore)
 
-      {:ok, world_profile} ->
-        source = Keyword.get(opts, :source, FileStore)
+      case source.open(opts) do
+        {:ok, source_state} ->
+          cv = source.content_version(source_state)
+          world_dir = source.world_dir(source_state)
 
-        case source.open(opts) do
-          {:ok, source_state} ->
-            cv = source.content_version(source_state)
-            world_dir = source.world_dir(source_state)
-
-        author_catalog =
-          Keyword.get(
-            opts,
-            :prefab_catalog_path,
-            Application.get_env(:voxel_region, :prefab_catalog_path)
-          )
-
-        runtime_catalog = Path.join(world_dir, "prefabs")
-
-        # 启动准备进程只捕获两个路径；完整解析／展开在其堆内结束，World仅接纳轻描述。
-        {:ok, prefabs, system_ids, system_roots, published} =
-          Task.async(fn ->
-            with {:ok, catalog, ids, roots} <-
-                   VoxelRegion.Prefab.Catalog.open_with_roots(author_catalog, runtime_catalog) do
-              published = VoxelRegion.Prefab.Catalog.publications(runtime_catalog, catalog, ids)
-              {:ok, catalog, ids, roots, published}
-            end
-          end)
-          |> Task.await(:infinity)
-
-        # 正式启动用 DataService 表（application.ex）；不起数据库的测试默认文件后端。
-        log = Keyword.get(opts, :log, OverlayLog.File)
-
-        cache_limit =
-          Keyword.get(
-            opts,
-            :payload_cache_bytes,
-            Application.get_env(:voxel_region, :payload_cache_bytes, @default_cache_bytes)
-          )
-
-        decoded_limit =
-          Keyword.get(
-            opts,
-            :decoded_cache_bytes,
-            Application.get_env(
-              :voxel_region,
-              :decoded_cache_bytes,
-              DecodedCache.default_limit_bytes()
+          author_catalog =
+            Keyword.get(
+              opts,
+              :prefab_catalog_path,
+              Application.get_env(:voxel_region, :prefab_catalog_path)
             )
-          )
+
+          runtime_catalog = Path.join(world_dir, "prefabs")
+
+          # 启动准备进程只捕获两个路径；完整解析／展开在其堆内结束，World仅接纳轻描述。
+          {:ok, prefabs, system_ids, system_roots, published} =
+            Task.async(fn ->
+              with {:ok, catalog, ids, roots} <-
+                     VoxelRegion.Prefab.Catalog.open_with_roots(author_catalog, runtime_catalog) do
+                published = VoxelRegion.Prefab.Catalog.publications(runtime_catalog, catalog, ids)
+                {:ok, catalog, ids, roots, published}
+              end
+            end)
+            |> Task.await(:infinity)
+
+          # 正式启动用 DataService 表（application.ex）；不起数据库的测试默认文件后端。
+          log = Keyword.get(opts, :log, OverlayLog.File)
+
+          cache_limit =
+            Keyword.get(
+              opts,
+              :payload_cache_bytes,
+              Application.get_env(:voxel_region, :payload_cache_bytes, @default_cache_bytes)
+            )
+
+          decoded_limit =
+            Keyword.get(
+              opts,
+              :decoded_cache_bytes,
+              Application.get_env(
+                :voxel_region,
+                :decoded_cache_bytes,
+                DecodedCache.default_limit_bytes()
+              )
+            )
 
         # 缓存容量由Cache维护；二进制GC阈值沿用VM策略，不由缓存预算抬高回收下限。
         state = %{
@@ -1921,7 +1955,13 @@ defmodule VoxelRegion.World do
           input_ready: :queue.new(),
           input_current: nil,
           input_scheduled: false,
-          log: {log, log.open(world_dir, cv)}
+          shard_id: shard_id,
+          shard_bounds: shard_bounds,
+          max_sync_level:
+            Keyword.get(opts, :max_sync_level, if(shard_bounds != nil, do: 3, else: @max_level)),
+          coarse_aggregator: Keyword.get(opts, :coarse_aggregator),
+          halo: VoxelRegion.World.Halo.new(opts),
+          log: {log, open_log_handle(log, world_dir, cv, shard_id, shard_bounds)}
         }
 
         {:ok, state |> restore_pages() |> enforce_profile_modules()}
@@ -1931,9 +1971,54 @@ defmodule VoxelRegion.World do
 
       {:error, reason} ->
         {:stop, {:source_open_failed, reason}}
-        end
+      end
+    else
+      {:error, {:invalid_shard_bounds, reason}} ->
+        {:stop, {:invalid_shard_bounds, reason}}
+
+      {:error, reason} ->
+        {:stop, {:invalid_world_profile, reason}}
     end
   end
+
+  defp open_log_handle(OverlayLog.Db, world_dir, cv, shard_id, shard_bounds) do
+    OverlayLog.Db.open(world_dir, cv,
+      shard_id: shard_id,
+      shard_bounds: VoxelRegion.ShardBounds.to_store_bounds(shard_bounds)
+    )
+  end
+
+  defp open_log_handle(log, world_dir, cv, _shard_id, _shard_bounds),
+    do: log.open(world_dir, cv)
+
+  defp resolve_shard_bounds(nil, nil), do: {:ok, "default", nil}
+
+  defp resolve_shard_bounds(nil, shard_id) when is_binary(shard_id) and byte_size(shard_id) > 0,
+    do: {:ok, shard_id, nil}
+
+  defp resolve_shard_bounds(nil, _), do: {:error, {:invalid_shard_bounds, :invalid_shard_id}}
+
+  defp resolve_shard_bounds(%VoxelRegion.ShardBounds{} = bounds, shard_id) do
+    if shard_id != nil and shard_id != bounds.shard_id do
+      {:error, {:invalid_shard_bounds, :shard_id_mismatch}}
+    else
+      {:ok, bounds.shard_id, bounds}
+    end
+  end
+
+  defp resolve_shard_bounds(spec, shard_id) when is_map(spec) or is_list(spec) do
+    attrs =
+      spec
+      |> Map.new()
+      |> then(fn m -> if shard_id != nil, do: Map.put_new(m, :shard_id, shard_id), else: m end)
+
+    case VoxelRegion.ShardBounds.new(attrs) do
+      {:ok, bounds} -> {:ok, bounds.shard_id, bounds}
+      {:error, reason} -> {:error, {:invalid_shard_bounds, reason}}
+    end
+  end
+
+  defp resolve_shard_bounds(_, _), do: {:error, {:invalid_shard_bounds, :invalid_shard_bounds}}
 
   defp resolve_world_profile(nil, _world_id), do: {:ok, nil}
 
@@ -2349,6 +2434,58 @@ defmodule VoxelRegion.World do
   defp call(:content_version, _from, state), do: {:reply, state.cv, state}
   defp call(:seq, _from, state), do: {:reply, state.seq, state}
   defp call(:world_profile, _from, state), do: {:reply, state.world_profile, state}
+
+  defp call(:shard_info, _from, state) do
+    info = %{
+      shard_id: state.shard_id,
+      shard_code: if(state.shard_bounds, do: state.shard_bounds.shard_code, else: 0),
+      shard_bounds: state.shard_bounds,
+      max_sync_level: state.max_sync_level,
+      seq: state.seq,
+      halo_heat_ledger: state.halo.heat_ledger,
+      halo_pending_liquid: state.halo.pending_liquid,
+      structures_count: map_size(VoxelRegion.World.Structures.all(state))
+    }
+
+    {:reply, info, state}
+  end
+
+  defp call({:register_halo_peer, peer_id, peer_spec}, _from, state) do
+    {:reply, :ok, put_in(state.halo.peers[peer_id], peer_spec)}
+  end
+
+  defp call({:halo_heat_flux, flux_id, target_cell, delta_j, source_temp_k}, _from, state) do
+    {reply, next} =
+      VoxelRegion.World.Halo.apply_heat_flux(state, flux_id, target_cell, delta_j, source_temp_k)
+
+    {:reply, reply, next}
+  end
+
+  defp call({:halo_liquid_transfer_send, peer, flux_id, from_cell, to_cell, material, units}, _from, state) do
+    {reply, next} =
+      VoxelRegion.World.Halo.send_liquid_transfer(
+        state,
+        peer,
+        flux_id,
+        from_cell,
+        to_cell,
+        material,
+        units
+      )
+
+    {:reply, reply, next}
+  end
+
+  defp call({:halo_liquid_state, cell}, _from, state) do
+    {:reply, VoxelRegion.World.Halo.liquid_cell_state(state, cell), state}
+  end
+
+  defp call({:halo_projectile_handoff_send, handoff_id, structure_id, peer}, _from, state) do
+    {reply, next} =
+      VoxelRegion.World.Halo.handoff_projectile(state, handoff_id, structure_id, peer)
+
+    {:reply, reply, next}
+  end
   defp call(:residency_status, _from, state), do: {:reply, Residency.observe(state), state}
 
   defp call(:maintain_residency, _from, state) do
@@ -4769,6 +4906,44 @@ defmodule VoxelRegion.World do
 
   defp info(:input_continue, state),
     do: {:noreply, drive_inputs(%{state | input_scheduled: false})}
+
+  defp info({:halo_region_update, from_shard_id, l0_region, cells_map}, state) do
+    {:noreply, VoxelRegion.World.Halo.apply_region_update(state, from_shard_id, l0_region, cells_map)}
+  end
+
+  defp info({:halo_heat_flux, flux_id, target_cell, delta_j, source_temp_k}, state) do
+    {_reply, next} =
+      VoxelRegion.World.Halo.apply_heat_flux(state, flux_id, target_cell, delta_j, source_temp_k)
+
+    {:noreply, next}
+  end
+
+  defp info(
+         {:halo_liquid_transfer, flux_id, from_pid, from_cell, to_cell, material, units, enthalpy_j},
+         state
+       ) do
+    next =
+      VoxelRegion.World.Halo.receive_liquid_transfer(
+        state,
+        flux_id,
+        from_pid,
+        from_cell,
+        to_cell,
+        material,
+        units,
+        enthalpy_j
+      )
+
+    {:noreply, next}
+  end
+
+  defp info({:halo_liquid_ack, flux_id, result}, state) do
+    {:noreply, VoxelRegion.World.Halo.ack_liquid_transfer(state, flux_id, result)}
+  end
+
+  defp info({:halo_projectile_handoff, handoff_id, structure_id, entry}, state) do
+    {:noreply, VoxelRegion.World.Halo.receive_projectile(state, handoff_id, structure_id, entry)}
+  end
 
   defp info({:retry_death_drop, input}, state), do: {:noreply, replay(input, state, 1)}
 

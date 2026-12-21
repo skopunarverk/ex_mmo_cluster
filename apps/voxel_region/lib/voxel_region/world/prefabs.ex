@@ -861,14 +861,20 @@ defmodule VoxelRegion.World.Prefabs do
           )
       end
 
+    all_placed_cells = [
+      elem(Prefab.macro_slot(anchor), 0) | Map.keys(additions) ++ Map.keys(macro_additions)
+    ]
+
     # 在当前权威提交中检查这次实际构造的占用，不另展开一份模板作预检。
     result =
       cond do
-        not Enum.all?(
-          [elem(Prefab.macro_slot(anchor), 0) | Map.keys(additions) ++ Map.keys(macro_additions)],
-          &Edits.valid_edit_coord?/1
-        ) or not valid_action_cells?(state, nodes) ->
+        not Enum.all?(all_placed_cells, &Edits.valid_edit_coord?/1) or
+            not valid_action_cells?(state, nodes) ->
           {:error, :invalid_coordinate}
+
+        state.shard_bounds != nil and
+            not Enum.all?(all_placed_cells, &VoxelRegion.ShardBounds.owns_cell?(state.shard_bounds, &1)) ->
+          {:error, :cross_shard_placement_unsupported}
 
         VoxelRegion.World.BodyAdmission.check_prefab(actor, macro_additions, nodes) != :ok ->
           {:error, :occupied_by_body}

@@ -198,8 +198,12 @@ defmodule VoxelRegion.World.Payloads do
 
           {:terrain, cells, bases} ->
             cell_overrides =
-              Map.new(cells, fn cell ->
+              cells
+              |> Map.new(fn cell ->
                 {Payload.local(region, cell), Map.fetch!(state.overlay, {level, cell})}
+              end)
+              |> Map.merge(VoxelRegion.World.Halo.ring_overrides(state, level, region), fn _k, local_v, _halo_v ->
+                local_v
               end)
 
             case resident_decoded(state, {level, region}) do
@@ -433,7 +437,8 @@ defmodule VoxelRegion.World.Payloads do
     key = {level, region}
     cells = Map.get(state.overlay_regions, key, MapSet.new())
     bases = neighboring_bases(state, level, region)
-    if MapSet.size(cells) == 0 and not MapSet.member?(state.snapshots, key) and bases == [],
+    halo = VoxelRegion.World.Halo.ring_overrides(state, level, region)
+    if MapSet.size(cells) == 0 and not MapSet.member?(state.snapshots, key) and bases == [] and map_size(halo) == 0,
       do: :source, else: {:terrain, cells, bases}
   end
 
@@ -492,9 +497,15 @@ defmodule VoxelRegion.World.Payloads do
   defp terrain(state, level, region, cells, bases) do
     case decoded(state, level, region) do
       {:ok, payload, state} ->
-        overrides = Map.new(cells, fn cell ->
-          {Payload.local(region, cell), Map.fetch!(state.overlay, {level, cell})}
-        end)
+        overrides =
+          cells
+          |> Map.new(fn cell ->
+            {Payload.local(region, cell), Map.fetch!(state.overlay, {level, cell})}
+          end)
+          |> Map.merge(VoxelRegion.World.Halo.ring_overrides(state, level, region), fn _k, local_v, _halo_v ->
+            local_v
+          end)
+
         {:ok, payload, Map.merge(ring_overrides(bases, payload), overrides), state}
       error -> error
     end
@@ -890,8 +901,10 @@ defmodule VoxelRegion.World.Payloads do
     parents = Enum.map(cells, &Edits.parent_of/1)
     faces = Attachments.l1_faces(attachments_near_parents(state, parents), parents)
 
+    max_level = Map.get(state, :max_sync_level, @max_level)
+
     {state, _, changed} =
-      Enum.reduce(1..@max_level, {state, cells, []}, fn level, {s, dirty, changed} ->
+      Enum.reduce(1..max_level, {state, cells, []}, fn level, {s, dirty, changed} ->
         parents = dirty |> Enum.map(&Edits.parent_of/1) |> Enum.uniq()
 
         {s, changed} =

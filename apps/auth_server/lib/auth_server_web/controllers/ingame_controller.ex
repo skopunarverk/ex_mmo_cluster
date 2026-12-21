@@ -184,8 +184,14 @@ defmodule AuthServerWeb.IngameController do
     {:ok, body, conn} = Plug.Conn.read_body(conn, length: 16_000_000, read_length: 1_000_000)
 
     result =
-      with {:ok, world_ref} <- resolve_world_ref(conn) do
-        VoxelRegion.World.serve(world_ref, body)
+      case {conn.query_params["world_id"], Application.get_env(:voxel_region, :shard_router)} do
+        {nil, %{shards: [_ | _]} = router} ->
+          VoxelRegion.ShardRouter.serve(router, body)
+
+        _ ->
+          with {:ok, world_ref} <- resolve_world_ref(conn) do
+            VoxelRegion.World.serve(world_ref, body)
+          end
       end
 
     case result do

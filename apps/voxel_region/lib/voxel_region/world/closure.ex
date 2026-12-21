@@ -20,6 +20,7 @@ defmodule VoxelRegion.World.Closure do
       {:adopt_liquid, 3},
       {:prepare_intent, 2},
       {:prepared_intent, 4},
+      {:with_character_ctx, 4},
       {:publish_properties, 2},
       {:publish_parameters, 3},
       {:thermal_experiment, 2},
@@ -187,7 +188,17 @@ defmodule VoxelRegion.World.Closure do
       {:equipment_state, 3},
       {:equipment_change, 3},
       {:set_prefab_license, 5},
-      {:prefab_license_status, 3}
+      {:prefab_license_status, 3},
+      {:shard_info, 0},
+      {:register_halo_peer, 3},
+      {:halo_heat_flux, 5},
+      {:halo_liquid_transfer_send, 7},
+      {:halo_projectile_handoff_send, 4},
+      {:halo_liquid_state, 2},
+      {:halo_region_update, 4},
+      {:halo_liquid_transfer, 8},
+      {:halo_liquid_ack, 3},
+      {:halo_projectile_handoff, 4}
     ]
 
     %{page: page, none: none}
