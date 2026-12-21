@@ -17,7 +17,9 @@ defmodule MmoContracts.Voxel.Codec do
     casts: :bytes,
     structure_states: :bytes,
     # Hello 49：能量爆发记录（`encode_bursts/1`，每条 69 B），只在增量批次出现。
-    bursts: :bytes
+    bursts: :bytes,
+    # Hello 73：所属 WorldShard 分片编号（0 = 单世界默认分片）。
+    shard_id: :u32
   ]
   @property_batch_compress_min_bytes 4096
   @max_property_batch_raw_bytes 268_435_456
@@ -31,7 +33,8 @@ defmodule MmoContracts.Voxel.Codec do
          transaction_seq: :u64,
          apply_tick: :u64,
          changed_chunks: {:array, :u32, :coord},
-         solid_ops: {:array, :u32, :solid_op}
+         solid_ops: {:array, :u32, :solid_op},
+         shard_id: :u32
        ]},
     2 =>
       {Voxel.CanonicalBootstrap,
@@ -45,11 +48,18 @@ defmodule MmoContracts.Voxel.Codec do
          travel_min_m: :vec3,
          travel_max_exclusive_m: :vec3,
          regions: {:array, :u32, :region},
-         solids: {:array, :u32, :solid}
+         solids: {:array, :u32, :solid},
+         shard_id: :u32
        ]},
     3 =>
       {Voxel.TimelineFence,
-       [identity: :identity, server_tick: :u64, transaction_seq: :u64, collision_revision: :u64]},
+       [
+         identity: :identity,
+         server_tick: :u64,
+         transaction_seq: :u64,
+         collision_revision: :u64,
+         shard_id: :u32
+       ]},
     4 =>
       {Voxel.CollisionWindow,
        [
@@ -63,7 +73,8 @@ defmodule MmoContracts.Voxel.Codec do
          travel_min_m: :vec3,
          travel_max_exclusive_m: :vec3,
          regions: {:array, :u32, :region},
-         solids: {:array, :u32, :solid}
+         solids: {:array, :u32, :solid},
+         shard_id: :u32
        ]},
     5 => {Voxel.PropertyBatch, [{:identity, :identity} | @property_batch_tail_fields]},
     # 身体闭环 H2（Hello 31）/ 动量切片 2（Hello 51）：重定位，末尾 flags:u8（bit 0 清待应用冲量默认 1，bit 1 保留现有速度默认 0）。
@@ -1393,7 +1404,8 @@ defmodule MmoContracts.Voxel.Codec do
       <<length(coarse)::32-little>>,
       Enum.map(coarse, &encode_coarse/1),
       encode_liquid_falls(Map.get(txn, :liquid_falls)),
-      encode_operation(Map.get(txn, :operation))
+      encode_operation(Map.get(txn, :operation)),
+      encode_shard_id(Map.get(txn, :shard_id))
     ]
   end
 
@@ -1435,6 +1447,13 @@ defmodule MmoContracts.Voxel.Codec do
       x::little-signed-64, y::little-signed-64, z::little-signed-64>>
   end
 
+  # Hello 73：仅非零 WorldShard 写入 tag 4（5 B LE），零分片零字节输出以保持 G0 冻结样本逐字节不变。
+  defp encode_shard_id(nil), do: []
+  defp encode_shard_id(0), do: []
+
+  defp encode_shard_id(shard_id) when is_integer(shard_id) and shard_id > 0 and shard_id <= 0xFFFF_FFFF,
+    do: <<4, shard_id::little-32>>
+
   defp decode_transaction_metadata(<<>>, metadata), do: {:ok, metadata}
 
   defp decode_transaction_metadata(
@@ -1473,6 +1492,11 @@ defmodule MmoContracts.Voxel.Codec do
         micro: {x, y, z}
       })
     )
+  end
+
+  defp decode_transaction_metadata(<<4, shard_id::little-32, rest::binary>>, metadata)
+       when shard_id > 0 and not is_map_key(metadata, :shard_id) do
+    decode_transaction_metadata(rest, Map.put(metadata, :shard_id, shard_id))
   end
 
   defp decode_transaction_metadata(_, _), do: {:error, :invalid_transaction}

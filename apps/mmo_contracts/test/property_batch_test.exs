@@ -3,12 +3,18 @@ defmodule MmoContracts.PropertyBatchTest do
   @moduletag :t0
   alias MmoContracts.Voxel.Codec
 
-  # 只测试：与 UE 解码器共用新增属性批次黄金帧，不改变任何已冻结旧帧。
+  # 只测试：历史冻结 property-batch.bin（Hello 72 前无尾部 shard_id）显式拒收；补齐 Hello 73 尾部 4 B shard_id 后逐字节往返一致。
   test "完整批次跨语言黄金帧与截断拒绝" do
     path = Path.expand("../../../../Voxim/Docs/R7/fixtures/property-batch.bin", __DIR__)
-    bytes = File.read!(path)
+    legacy = File.read!(path)
+    assert {:error, :invalid_m1_message} = Codec.decode_m1(legacy)
+
+    <<head::binary-size(5), size::32, body::binary-size(size)>> = legacy
+    bytes = <<head::binary, size + 4::32, body::binary, 0::32>>
+
     assert {:ok, batch} = Codec.decode_m1(bytes)
     assert batch.transaction_seq == 10
+    assert batch.shard_id == 0
     assert batch.complete == 1 and batch.hp_enabled == 1
     assert batch.epochs == <<1::32, 1::32, 1::32, 4::64>>
     assert [<<0x7E, _::binary>>] = batch.states

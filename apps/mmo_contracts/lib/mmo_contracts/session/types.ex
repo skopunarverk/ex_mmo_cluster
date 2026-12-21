@@ -113,7 +113,7 @@ defmodule MmoContracts.Session.Join do
 end
 
 defmodule MmoContracts.Session.SessionStart do
-  @moduledoc "M1 SessionStart 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2；Hello 55 尾部追加 timeline_origin_us。"
+  @moduledoc "M1 SessionStart 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2；Hello 55 尾部追加 timeline_origin_us；Hello 73 尾部追加 shard_id。"
   @enforce_keys [
     :identity,
     :entity_id,
@@ -126,17 +126,17 @@ defmodule MmoContracts.Session.SessionStart do
     :state,
     :profile
   ]
-  defstruct @enforce_keys ++ [timeline_origin_us: 0]
+  defstruct @enforce_keys ++ [timeline_origin_us: 0, shard_id: 0]
 end
 
 defmodule MmoContracts.Session.Ready do
-  @moduledoc "M1 Ready 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。"
+  @moduledoc "M1 Ready 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2；Hello 73 尾部追加 shard_id。"
   @enforce_keys [:identity, :baseline_transaction_seq, :collision_revision]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [shard_id: 0]
 end
 
 defmodule MmoContracts.Session.InputStart do
-  @moduledoc "M1 InputStart 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。"
+  @moduledoc "M1 InputStart 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2；Hello 73 尾部追加 shard_id。"
   @enforce_keys [
     :identity,
     :anchor_tick,
@@ -147,7 +147,7 @@ defmodule MmoContracts.Session.InputStart do
     :first_input_seq,
     :prediction_lead_ticks
   ]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [shard_id: 0]
 end
 
 defmodule MmoContracts.Session.TimeProbe do
@@ -195,7 +195,7 @@ defmodule MmoContracts.Session.EntityLeave do
 end
 
 defmodule MmoContracts.Session.Transfer do
-  @moduledoc "同一角色在公共时间线上移交的不可变切点；Hello 55 尾部追加 timeline_origin_us。"
+  @moduledoc "同一角色在公共时间线上移交的不可变切点；Hello 55 尾部追加 timeline_origin_us；Hello 73 尾部追加目标分片 shard_id。"
   @enforce_keys [
     :identity,
     :next_identity,
@@ -205,7 +205,7 @@ defmodule MmoContracts.Session.Transfer do
     :collision_revision,
     :state
   ]
-  defstruct @enforce_keys ++ [timeline_origin_us: 0]
+  defstruct @enforce_keys ++ [timeline_origin_us: 0, shard_id: 0]
 end
 
 defmodule MmoContracts.Session.SessionEnd do

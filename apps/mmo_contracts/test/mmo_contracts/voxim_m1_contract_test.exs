@@ -25,6 +25,7 @@ defmodule MmoContracts.VoximM1ContractTest do
   @v58 Path.join(@root, "fixtures/movement-wire-v58")
   @v64 Path.join(@root, "fixtures/movement-wire-v64")
   @state_messages ~w(session_start profile_order input_start entity_enter entity_reenter snapshot ack1 ack2 ack3)
+  @shard_id_messages ~w(session_start profile_order ready input_start collision_applied canonical_bootstrap timeline_fence)
 
   defp replace(bytes, offset, value) do
     <<prefix::binary-size(^offset), _::binary-size(byte_size(^value)), rest::binary>> = bytes
@@ -84,9 +85,9 @@ defmodule MmoContracts.VoximM1ContractTest do
              "3f500289511b3b112e428b5e5b3724d4f4dd581dc2cdbd332e6a74283b41c0ea"
   end
 
-  test "非 Hello/Profile/Solids/State 消息仍消费实际双方冻结样本并逐字节相等" do
+  test "非 Hello/Profile/Solids/State/ShardId 消息仍消费实际双方冻结样本并逐字节相等" do
     for {name, domain, value} <- VoximM1Vectors.vectors(),
-        name not in (["hello", "collision_applied", "canonical_bootstrap"] ++ @state_messages),
+        name not in (["hello"] ++ @state_messages ++ @shard_id_messages),
         producer <- ["elixir", "ue"] do
       golden = File.read!(Path.join(@fixtures, "#{producer}_#{name}.bin"))
       assert {:ok, ^value} = VoximM1Vectors.decode(domain, golden)
@@ -94,10 +95,11 @@ defmodule MmoContracts.VoximM1ContractTest do
     end
   end
 
-  test "历史双方 v42..v65 Hello、旧 51 B State 帧与旧 Voxel solids 帧拒绝；Hello 71 匹配 v2 profile_id" do
+  test "历史双方 v42..v65 Hello、旧 51 B State 帧与旧 Voxel solids/无 shard_id 帧拒绝；Hello 73 匹配 v2 profile_id" do
     {1, value, current} = packet("hello")
-    assert value.protocol_version == 72
+    assert value.protocol_version == 73
     assert {:ok, ^value} = Codec.decode(current)
+    assert {:error, :invalid_m1_message} = Codec.decode(replace(current, 9, <<72::16>>))
     assert {:error, :invalid_m1_message} = Codec.decode(replace(current, 9, <<65::16>>))
     assert {:error, :invalid_m1_message} = Codec.decode(replace(current, 9, <<64::16>>))
     assert {:error, :invalid_m1_message} = Codec.decode(replace(current, 9, <<63::16>>))
@@ -126,7 +128,7 @@ defmodule MmoContracts.VoximM1ContractTest do
 
       if version in [57, 58, 64] do
         # 对照这些旧版，Hello 帧本身仅变更 protocol_version。
-        assert replace(old, 9, <<72::16>>) == current
+        assert replace(old, 9, <<73::16>>) == current
       end
     end
 
@@ -148,16 +150,25 @@ defmodule MmoContracts.VoximM1ContractTest do
       end
     end
 
-    # 保持历史样本不变：若存在 v64 黄金夹具则对拍全部非 Hello 矢量（含 78 B State）与 profile/profile_id；
-    # 否则在 v58 对拍全部非 Hello/State 矢量。
+    # 保持历史样本不变：v64 中未在 Hello 73 追加 shard_id 的非 Hello 矢量逐字节对拍；
+    # 含 shard_id 的 7 条旧 v64 矢量显式拒收，并在尾部补 0::32 后逐字节匹配 Hello 73 编码。
     cond do
       File.dir?(@v64) ->
         for {name, domain, value} <- VoximM1Vectors.vectors(),
             name != "hello",
             producer <- ["elixir", "ue"] do
           golden = File.read!(Path.join(@v64, "#{producer}_#{name}.bin"))
-          assert {:ok, ^value} = VoximM1Vectors.decode(domain, golden)
-          assert {:ok, ^golden} = VoximM1Vectors.encode(domain, value)
+
+          if name in @shard_id_messages do
+            assert {:error, :invalid_m1_message} = VoximM1Vectors.decode(domain, golden)
+            <<head::binary-size(5), size::32, body::binary-size(size)>> = golden
+            upgraded = <<head::binary, size + 4::32, body::binary, 0::32>>
+            assert {:ok, ^value} = VoximM1Vectors.decode(domain, upgraded)
+            assert {:ok, ^upgraded} = VoximM1Vectors.encode(domain, value)
+          else
+            assert {:ok, ^value} = VoximM1Vectors.decode(domain, golden)
+            assert {:ok, ^golden} = VoximM1Vectors.encode(domain, value)
+          end
         end
 
         for producer <- ["elixir", "ue"] do
@@ -206,38 +217,40 @@ defmodule MmoContracts.VoximM1ContractTest do
     end
   end
 
-  test "Hello 62 SessionStart (320 B)、Transfer (162 B)、OwnerAck (134 B)、SnapshotRecord (119 B) 与 78 B State 往返与非法翻越拒收" do
+  test "Hello 73 SessionStart (324 B)、Transfer (166 B)、OwnerAck (134 B)、SnapshotRecord (119 B) 与 78 B State 往返与非法翻越拒收" do
     {1, base_start, base_start_bytes} = packet("session_start")
     assert base_start.timeline_origin_us == 0
-    assert byte_size(base_start_bytes) == 9 + 320
+    assert base_start.shard_id == 0
+    assert byte_size(base_start_bytes) == 9 + 324
     assert binary_part(base_start_bytes, 9 + 312, 8) == <<0::unsigned-big-64>>
+    assert binary_part(base_start_bytes, 9 + 320, 4) == <<0::unsigned-big-32>>
     assert {:ok, ^base_start} = Codec.decode(base_start_bytes)
 
     for origin_us <- [0, 1_764_720_000_123_456, 0xFFFF_FFFF_FFFF_FFFF] do
       msg = %{base_start | timeline_origin_us: origin_us}
       {:ok, bytes} = Codec.encode(msg)
-      assert byte_size(bytes) == 9 + 320
+      assert byte_size(bytes) == 9 + 324
       assert binary_part(bytes, 9 + 312, 8) == <<origin_us::unsigned-big-64>>
       assert {:ok, ^msg} = Codec.decode(bytes)
     end
 
-    # 截断为旧 293 B 载荷（声明长度同步改 293）或尾部多 1 B 均拒绝。
-    old_body = binary_part(base_start_bytes, 9, 293)
+    # 截断为旧 320 B 或 293 B 载荷（声明长度同步改）或尾部多 1 B 均拒绝。
+    old_body = binary_part(base_start_bytes, 9, 320)
 
     assert {:error, :invalid_m1_message} =
-             Codec.decode(<<255, 1::16, 1, 3, 293::32, old_body::binary>>)
+             Codec.decode(<<255, 1::16, 1, 3, 320::32, old_body::binary>>)
 
-    extra_body = binary_part(base_start_bytes, 9, 320) <> <<0>>
+    extra_body = binary_part(base_start_bytes, 9, 324) <> <<0>>
 
     assert {:error, :invalid_m1_message} =
-             Codec.decode(<<255, 1::16, 1, 3, 321::32, extra_body::binary>>)
+             Codec.decode(<<255, 1::16, 1, 3, 325::32, extra_body::binary>>)
 
     assert {:error, :invalid_m1_message} =
              Codec.decode(binary_part(base_start_bytes, 0, byte_size(base_start_bytes) - 1))
 
     assert {:error, :invalid_m1_message} = Codec.decode(base_start_bytes <> <<0>>)
 
-    # Transfer: 24(id) + 24(next_id) + 8(cut_tick) + 4(processed_input_seq) + 8(txn_seq) + 8(rev) + 78(state) + 8(origin_us) = 162 B
+    # Transfer: 24(id) + 24(next_id) + 8(cut_tick) + 4(processed_input_seq) + 8(txn_seq) + 8(rev) + 78(state) + 8(origin_us) + 4(shard_id) = 166 B
     id = VoximM1Vectors.identity()
     next_id = %{id | session_epoch: id.session_epoch + 1, scene_id: id.scene_id + 1}
 
@@ -252,28 +265,30 @@ defmodule MmoContracts.VoximM1ContractTest do
     }
 
     assert base_transfer.timeline_origin_us == 0
+    assert base_transfer.shard_id == 0
     {:ok, base_transfer_bytes} = Codec.encode(base_transfer)
-    assert byte_size(base_transfer_bytes) == 9 + 162
+    assert byte_size(base_transfer_bytes) == 9 + 166
     assert binary_part(base_transfer_bytes, 9 + 154, 8) == <<0::unsigned-big-64>>
+    assert binary_part(base_transfer_bytes, 9 + 162, 4) == <<0::unsigned-big-32>>
     assert {:ok, ^base_transfer} = Codec.decode(base_transfer_bytes)
 
     for origin_us <- [0, 1_764_720_000_654_321, 0xFFFF_FFFF_FFFF_FFFF] do
       msg = %{base_transfer | timeline_origin_us: origin_us}
       {:ok, bytes} = Codec.encode(msg)
-      assert byte_size(bytes) == 9 + 162
+      assert byte_size(bytes) == 9 + 166
       assert binary_part(bytes, 9 + 154, 8) == <<origin_us::unsigned-big-64>>
       assert {:ok, ^msg} = Codec.decode(bytes)
     end
 
-    old_transfer_body = binary_part(base_transfer_bytes, 9, 135)
+    old_transfer_body = binary_part(base_transfer_bytes, 9, 162)
 
     assert {:error, :invalid_m1_message} =
-             Codec.decode(<<255, 1::16, 1, 11, 135::32, old_transfer_body::binary>>)
+             Codec.decode(<<255, 1::16, 1, 11, 162::32, old_transfer_body::binary>>)
 
-    extra_transfer_body = binary_part(base_transfer_bytes, 9, 162) <> <<0>>
+    extra_transfer_body = binary_part(base_transfer_bytes, 9, 166) <> <<0>>
 
     assert {:error, :invalid_m1_message} =
-             Codec.decode(<<255, 1::16, 1, 11, 163::32, extra_transfer_body::binary>>)
+             Codec.decode(<<255, 1::16, 1, 11, 167::32, extra_transfer_body::binary>>)
 
     assert {:error, :invalid_m1_message} =
              Codec.decode(binary_part(base_transfer_bytes, 0, byte_size(base_transfer_bytes) - 1))
@@ -473,7 +488,7 @@ defmodule MmoContracts.VoximM1ContractTest do
     {:ok, kinematic_applied_bytes} = Voxel.Codec.encode_m1(kinematic_applied)
     assert byte_size(kinematic_applied_bytes) == byte_size(empty_applied_bytes) + 319
 
-    assert binary_part(kinematic_applied_bytes, byte_size(empty_applied_bytes), 319) ==
+    assert binary_part(kinematic_applied_bytes, byte_size(empty_applied_bytes) - 4, 319) ==
              expected_ops_bin
 
     assert {:ok, ^kinematic_applied} = Voxel.Codec.decode_m1(kinematic_applied_bytes)
@@ -1016,6 +1031,7 @@ defmodule MmoContracts.VoximM1ContractTest do
     assert Map.keys(delta) |> Enum.sort() == [
              :__struct__,
              :chunks,
+             :shard_id,
              :solid_casters,
              :solid_ops,
              :transaction,

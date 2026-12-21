@@ -74,7 +74,8 @@ defmodule SceneServer.Movement.PlayerWire do
       travel_min_m: elem(travel, 0),
       travel_max_exclusive_m: elem(travel, 1),
       regions: snapshot.regions,
-      solids: Map.get(snapshot, :solids, [])
+      solids: Map.get(snapshot, :solids, []),
+      shard_id: Map.get(snapshot, :shard_id, 0)
     }
   end
 
@@ -99,7 +100,8 @@ defmodule SceneServer.Movement.PlayerWire do
       travel_min_m: elem(domain.travel, 0),
       travel_max_exclusive_m: elem(domain.travel, 1),
       regions: snapshot.regions,
-      solids: Map.get(snapshot, :solids, [])
+      solids: Map.get(snapshot, :solids, []),
+      shard_id: Map.get(snapshot, :shard_id, 0)
     }
   end
 
@@ -110,7 +112,8 @@ defmodule SceneServer.Movement.PlayerWire do
           non_neg_integer(),
           non_neg_integer(),
           [%{coord: l0_coord()}],
-          [Voxel.SolidOp.t()]
+          [Voxel.SolidOp.t()],
+          non_neg_integer()
         ) :: Voxel.CollisionApplied.t()
   def collision_applied(
         identity,
@@ -118,7 +121,8 @@ defmodule SceneServer.Movement.PlayerWire do
         transaction_seq,
         collision_revision,
         chunks,
-        solid_ops \\ []
+        solid_ops \\ [],
+        shard_id \\ 0
       ) do
     %Voxel.CollisionApplied{
       identity: identity,
@@ -126,7 +130,8 @@ defmodule SceneServer.Movement.PlayerWire do
       transaction_seq: transaction_seq,
       apply_tick: apply_tick,
       changed_chunks: Enum.map(chunks, & &1.coord),
-      solid_ops: solid_ops
+      solid_ops: solid_ops,
+      shard_id: shard_id
     }
   end
 
@@ -161,7 +166,7 @@ defmodule SceneServer.Movement.PlayerWire do
             complete: 1,
             payload: payload,
             stats: stats
-          }
+          } = pre
         },
         true,
         {low, high}
@@ -178,6 +183,7 @@ defmodule SceneServer.Movement.PlayerWire do
       ambient_kelvin: context.ambient_kelvin,
       epochs: <<>>,
       states: [],
+      shard_id: Map.get(pre, :shard_id, 0),
       preencoded_payload: payload
     }
 
@@ -227,7 +233,8 @@ defmodule SceneServer.Movement.PlayerWire do
               end)
             ),
           # 能量爆发（Hello 49，`VoxelRegion.World.Bursts`）：只在产生它的那笔事务里出现；完整快照从不携带。
-          bursts: Voxel.Codec.encode_bursts(Map.get(value, :bursts, %{}))
+          bursts: Voxel.Codec.encode_bursts(Map.get(value, :bursts, %{})),
+          shard_id: Map.get(value, :shard_id, 0)
         }
 
         stats = %{

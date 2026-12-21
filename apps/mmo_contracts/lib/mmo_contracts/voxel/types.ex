@@ -165,23 +165,23 @@ defmodule MmoContracts.Voxel.CanonicalSnapshot do
     :regions,
     :chunks
   ]
-  defstruct @enforce_keys ++ [solids: [], solid_casters: %{}]
+  defstruct @enforce_keys ++ [solids: [], solid_casters: %{}, shard_id: 0]
 end
 
 defmodule MmoContracts.Voxel.CanonicalDelta do
   @moduledoc "M1 CanonicalDelta 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。`solid_casters` 为服务端内部 `{seq, n} => caster_cid` 归因映射，不下发客户端。"
   @enforce_keys [:transaction_seq, :transaction, :chunks]
-  defstruct @enforce_keys ++ [solid_ops: [], solid_casters: %{}]
+  defstruct @enforce_keys ++ [solid_ops: [], solid_casters: %{}, shard_id: 0]
 end
 
 defmodule MmoContracts.Voxel.CollisionApplied do
-  @moduledoc "M1 CollisionApplied 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。"
+  @moduledoc "M1 CollisionApplied 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2；Hello 73 尾部追加 shard_id。"
   @enforce_keys [:identity, :collision_revision, :transaction_seq, :apply_tick, :changed_chunks]
-  defstruct @enforce_keys ++ [solid_ops: []]
+  defstruct @enforce_keys ++ [solid_ops: [], shard_id: 0]
 end
 
 defmodule MmoContracts.Voxel.CanonicalBootstrap do
-  @moduledoc "M1 CanonicalBootstrap 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。"
+  @moduledoc "M1 CanonicalBootstrap 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2；Hello 73 尾部追加 shard_id。"
   @enforce_keys [
     :identity,
     :content_version,
@@ -193,17 +193,17 @@ defmodule MmoContracts.Voxel.CanonicalBootstrap do
     :travel_max_exclusive_m,
     :regions
   ]
-  defstruct @enforce_keys ++ [solids: []]
+  defstruct @enforce_keys ++ [solids: [], shard_id: 0]
 end
 
 defmodule MmoContracts.Voxel.TimelineFence do
-  @moduledoc "M1 TimelineFence 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。"
+  @moduledoc "M1 TimelineFence 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2；Hello 73 尾部追加 shard_id。"
   @enforce_keys [:identity, :server_tick, :transaction_seq, :collision_revision]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [shard_id: 0]
 end
 
 defmodule MmoContracts.Voxel.CollisionWindow do
-  @moduledoc "完整移动碰撞窗口在 apply_tick 原子替换；N 仍是 World 事务水位。"
+  @moduledoc "完整移动碰撞窗口在 apply_tick 原子替换；N 仍是分片 WorldShard 事务水位；Hello 73 尾部追加 shard_id。"
   @enforce_keys [
     :identity,
     :apply_tick,
@@ -216,7 +216,7 @@ defmodule MmoContracts.Voxel.CollisionWindow do
     :travel_max_exclusive_m,
     :regions
   ]
-  defstruct @enforce_keys ++ [solids: []]
+  defstruct @enforce_keys ++ [solids: [], shard_id: 0]
 end
 
 defmodule MmoContracts.Voxel.Relocate do
@@ -259,6 +259,7 @@ defmodule MmoContracts.Voxel.PropertyBatch do
                 casts: <<>>,
                 structure_states: <<>>,
                 bursts: <<>>,
+                shard_id: 0,
                 preencoded_payload: nil
               ]
 end

@@ -40,7 +40,10 @@ defmodule MmoContracts.VoxelBoundedInflateTest do
 
     bootstrap =
       if File.regular?(fixture_v55) do
-        assert {:ok, boot} = Codec.decode_m1(File.read!(fixture_v55))
+        legacy = File.read!(fixture_v55)
+        assert {:error, :invalid_m1_message} = Codec.decode_m1(legacy)
+        <<head::binary-size(5), size::32, body::binary-size(size)>> = legacy
+        assert {:ok, boot} = Codec.decode_m1(<<head::binary, size + 4::32, body::binary, 0::32>>)
         boot
       else
         region_fixture =

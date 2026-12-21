@@ -1753,6 +1753,8 @@ defmodule SceneServer.Movement.Player do
           if query_allowed?(state, spawned) do
             state = mechanism_window(state, snapshot)
 
+            shard_id = Map.get(snapshot, :shard_id, 0)
+
             state = %{
               state
               | state: spawned,
@@ -1760,6 +1762,7 @@ defmodule SceneServer.Movement.Player do
                 simulation_revision: updates.revision,
                 baseline: {snapshot.transaction_seq, updates.revision}
             }
+            |> Map.put(:shard_id, shard_id)
 
             reliable(state, :control, %Session.SessionStart{
               identity: state.identity,
@@ -1772,7 +1775,8 @@ defmodule SceneServer.Movement.Player do
               baseline_transaction_seq: snapshot.transaction_seq,
               state: spawned,
               profile: state.config.profile,
-              timeline_origin_us: Clock.origin_us(state)
+              timeline_origin_us: Clock.origin_us(state),
+              shard_id: shard_id
             })
 
             reliable(
@@ -2128,6 +2132,7 @@ defmodule SceneServer.Movement.Player do
         transaction_seq: state.updates.transaction_seq,
         published_tick: state.tick,
         timeline_origin_us: Clock.origin_us(state),
+        shard_id: Map.get(state, :shard_id, 0),
         collision_checkpoint: checkpoint
       })
 
@@ -3896,7 +3901,8 @@ defmodule SceneServer.Movement.Player do
         state: state.state,
         origin_tick: origin,
         first_input_seq: 1,
-        prediction_lead_ticks: lead_ticks
+        prediction_lead_ticks: lead_ticks,
+        shard_id: Map.get(state, :shard_id, 0)
       })
 
       fence(state)
@@ -4614,7 +4620,15 @@ defmodule SceneServer.Movement.Player do
               reliable(
                 state,
                 :voxel,
-                PlayerWire.collision_applied(state.identity, tick, n, r, chunks, solid_ops)
+                PlayerWire.collision_applied(
+                  state.identity,
+                  tick,
+                  n,
+                  r,
+                  chunks,
+                  solid_ops,
+                  Map.get(state, :shard_id, 0)
+                )
               )
       end
     end
@@ -4848,7 +4862,8 @@ defmodule SceneServer.Movement.Player do
         identity: state.identity,
         server_tick: state.tick,
         transaction_seq: state.updates.transaction_seq,
-        collision_revision: state.updates.revision
+        collision_revision: state.updates.revision,
+        shard_id: Map.get(state, :shard_id, 0)
       })
 
   defp now(state), do: Clock.monotonic(state)

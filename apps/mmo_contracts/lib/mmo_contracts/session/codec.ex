@@ -38,7 +38,10 @@ defmodule MmoContracts.Session.Codec do
   # Hello 70：48 Session.ProspectResult 升级为多格显像 world_seq/duration_ms/radius_m/cells，其余帧字节布局不变。
   # Hello 71：体素可靠流新增 0x89 `VoxelBlueprintActionIntent`（36 B）与 VXPD v10 显式蓝图作业绑定（含挂载炉体方块 triggers），其余帧字节布局不变。
   # Hello 72：升级 VXRF/15（统一局部格破坏 local_damage 位图 + Fine64 Solid 条件 live_mask）与 VXPD v11 独立精细叶。
-  @protocol_version 72
+  # Hello 73：水平扩展多 WorldShard 分片——Session（SessionStart/Ready/InputStart/Transfer）与 Voxel
+  #           （CanonicalBootstrap/CollisionWindow/CollisionApplied/TimelineFence/PropertyBatch）尾部追加 shard_id:u32 BE；
+  #           0x79 VoxelLogTransaction 增加可选小端元数据 tag 4（shard_id:u32 LE，零分片零字节保持 G0 冻结样本不变）。
+  @protocol_version 73
   @max_weather_frame_span_us 86_400_000_000
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
@@ -319,11 +322,12 @@ defmodule MmoContracts.Session.Codec do
          baseline_transaction_seq: :u64,
          state: :state,
          profile: :profile,
-         timeline_origin_us: :u64
+         timeline_origin_us: :u64,
+         shard_id: :u32
        ]},
     4 =>
       {Session.Ready,
-       [identity: :identity, baseline_transaction_seq: :u64, collision_revision: :u64]},
+       [identity: :identity, baseline_transaction_seq: :u64, collision_revision: :u64, shard_id: :u32]},
     5 =>
       {Session.InputStart,
        [
@@ -334,7 +338,8 @@ defmodule MmoContracts.Session.Codec do
          state: :state,
          origin_tick: :u64,
          first_input_seq: {:constant, :u32, 1},
-         prediction_lead_ticks: {:constant, :u16, 8}
+         prediction_lead_ticks: {:constant, :u16, 8},
+         shard_id: :u32
        ]},
     6 => {Session.TimeProbe, [request_id: :u64, client_send_us: :u64]},
     7 =>
@@ -385,7 +390,8 @@ defmodule MmoContracts.Session.Codec do
          transaction_seq: :u64,
          collision_revision: :u64,
          state: :state,
-         timeline_origin_us: :u64
+         timeline_origin_us: :u64,
+         shard_id: :u32
        ]},
     # 魔法增量 4（Hello 26）：本人身体的推导视图，有变化才发（Voxim Docs/Magic.md §6）。
     # 生命 0..100、状态 0 存活 / 1 濒死 / 2 死亡、核心与皮肤温度 K、伤病 [标签 utf8, 严重度 u8, 愈合进度 u8 0..100 %]、

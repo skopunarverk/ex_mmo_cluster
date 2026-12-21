@@ -73,7 +73,7 @@ defmodule MmoContracts.MagicWireTest do
   end
 
   test "Hello 71 接纳当前握手，拒绝 Hello 68 与更早版本" do
-    assert Session.Codec.protocol_version() == 72
+    assert Session.Codec.protocol_version() == 73
 
     # 魔法 v2 冻结样本在 Hello 46 冻结，Hello 47 扩展 0x7E 灵炁后缀，Hello 48 追加经济帧 18..26、不改样本字节；
     # Hello 49 给 PropertyBatch 追加 bursts；Hello 50..53 演进动量与结构碰撞线契约；
@@ -82,12 +82,12 @@ defmodule MmoContracts.MagicWireTest do
     # Hello 60 开放身体锚，Hello 65 开放 coupling_mask 位 6（:conduct），PropertyBatch 布局保持不变。
     assert @wire["protocol_version"] == 46
     assert @wire["property_batch_protocol_version"] == 49
-    hello = %Session.Hello{protocol_version: 72, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+    hello = %Session.Hello{protocol_version: 73, kernel_id: <<1::256>>, profile_id: <<2::256>>}
     {:ok, packet} = Session.Codec.encode(hello)
-    <<prefix::binary-size(9), 72::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 73::16, tail::binary>> = IO.iodata_to_binary(packet)
 
-    assert {:ok, %Session.Hello{protocol_version: 72}} =
-             Session.Codec.decode(prefix <> <<72::16>> <> tail)
+    assert {:ok, %Session.Hello{protocol_version: 73}} =
+             Session.Codec.decode(prefix <> <<73::16>> <> tail)
 
     for old <- [
           68,
@@ -346,7 +346,7 @@ defmodule MmoContracts.MagicWireTest do
 
     body =
       <<meta::binary, byte_size(r)::32, r::binary, 0::32, byte_size(s)::32, s::binary,
-        rest::binary>>
+        rest::binary, 0::32>>
 
     <<header::binary, byte_size(body)::32, body::binary>>
   end
@@ -734,9 +734,9 @@ defmodule MmoContracts.MagicWireTest do
     {:ok, frame} = Codec.encode_m1(batch.(0, casts))
     size = byte_size(casts)
 
-    # 帧尾：区域段、结构段各 0 长度，随后施放段 u32 长度与样本，最后是 0 长度的结构状态增量段与爆发段（Hello 49）。
-    assert binary_part(frame, byte_size(frame) - size - 20, size + 20) ==
-             <<0::32, 0::32, size::32>> <> casts <> <<0::32, 0::32>>
+    # 帧尾：区域段、结构段各 0 长度，随后施放段 u32 长度与样本，最后是 0 长度的结构状态增量段、爆发段（Hello 49）与 shard_id:u32（Hello 73）。
+    assert binary_part(frame, byte_size(frame) - size - 24, size + 24) ==
+             <<0::32, 0::32, size::32>> <> casts <> <<0::32, 0::32, 0::32>>
 
     assert {:ok, %{casts: ^casts}} = Codec.decode_m1(frame)
 

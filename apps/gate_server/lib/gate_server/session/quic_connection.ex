@@ -1283,7 +1283,8 @@ defmodule GateServer.Session.QuicConnection do
   defp control(%{pending_transfer: %{phase: :ready} = pending} = state, %Session.Ready{} = ready) do
     if ready.identity == pending.identity and
          ready.baseline_transaction_seq == pending.transaction_seq and
-         ready.collision_revision == pending.collision_revision do
+         ready.collision_revision == pending.collision_revision and
+         ready.shard_id == Map.get(pending, :shard_id, 0) do
       ctx = equipment_context(state, pending)
 
       task =
@@ -1842,7 +1843,8 @@ defmodule GateServer.Session.QuicConnection do
         cut_tick: artifact.simulation_tick,
         processed_input_seq: artifact.slots.processed_input_seq,
         state: artifact.state,
-        timeline_origin_us: Map.get(artifact, :timeline_origin_us, 0)
+        timeline_origin_us: Map.get(artifact, :timeline_origin_us, 0),
+        shard_id: Map.get(artifact, :shard_id, 0)
       })
 
     %{state | pending_transfer: pending}
@@ -1876,7 +1878,8 @@ defmodule GateServer.Session.QuicConnection do
       transaction_seq: pending.transaction_seq,
       collision_revision: pending.collision_revision,
       state: pending.state,
-      timeline_origin_us: pending.timeline_origin_us
+      timeline_origin_us: pending.timeline_origin_us,
+      shard_id: Map.get(pending, :shard_id, 0)
     }
 
     # seal回复前的最后倍率/fence已进入本邮箱；仍将Transfer排到其后。

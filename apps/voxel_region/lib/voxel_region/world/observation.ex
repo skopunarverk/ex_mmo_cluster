@@ -76,7 +76,8 @@ defmodule VoxelRegion.World.Observation do
           regions: regions,
           chunks: [],
           solids: solids,
-          solid_casters: Structures.contact_solid_casters(state, solids)
+          solid_casters: Structures.contact_solid_casters(state, solids),
+          shard_id: shard_code(state)
         }
         |> Map.merge(properties)
         |> Map.put(:food_receipts, state.food_receipts)
@@ -410,7 +411,8 @@ defmodule VoxelRegion.World.Observation do
           structures: Codec.encode_structures(projected.structures),
           casts: Codec.encode_casts(projected.casts),
           structure_states: <<>>,
-          bursts: <<>>
+          bursts: <<>>,
+          shard_id: shard_code(state)
         },
         &VoxelRegion.ProjectionNative.zlib_compress_iodata/2
       )
@@ -436,6 +438,7 @@ defmodule VoxelRegion.World.Observation do
         l0_min: l0_min,
         l0_max_exclusive: l0_max,
         complete: 1,
+        shard_id: shard_code(state),
         payload: payload,
         stats: %{
           states: state_count,
@@ -1096,7 +1099,9 @@ defmodule VoxelRegion.World.Observation do
   end
 
   defp publish_canonical(state, transaction, chunks, _keys, before) do
+    code = shard_code(state)
     transaction = property_transaction(before, state, transaction)
+    transaction = if code > 0, do: Map.put(transaction, :shard_id, code), else: transaction
     prev_solids = Map.get(state, :published_contact_solids, %{})
     curr_solids = Structures.stationary_contact_solids_map(state)
     all_solid_ops = diff_contact_solids(prev_solids, curr_solids)
@@ -1117,7 +1122,8 @@ defmodule VoxelRegion.World.Observation do
         transaction: VoxelRegion.PropertyObservation.project(transaction, box),
         chunks: Enum.filter(chunks, &CollisionSource.in_box?(&1.coord, box)),
         solid_ops: projected_solid_ops,
-        solid_casters: Structures.contact_solid_casters(state, projected_solid_ops)
+        solid_casters: Structures.contact_solid_casters(state, projected_solid_ops),
+        shard_id: code
       }
 
       send(Map.fetch!(state.canonical_feeds, pid), {:canonical_delta, delta})
@@ -1128,7 +1134,8 @@ defmodule VoxelRegion.World.Observation do
       transaction: transaction,
       chunks: chunks,
       solid_ops: all_solid_ops,
-      solid_casters: Structures.contact_solid_casters(state, all_solid_ops)
+      solid_casters: Structures.contact_solid_casters(state, all_solid_ops),
+      shard_id: code
     }
 
     %{
@@ -1137,6 +1144,11 @@ defmodule VoxelRegion.World.Observation do
         canonical_deltas: [full_delta | Map.get(state, :canonical_deltas, [])]
     }
   end
+
+  defp shard_code(%{shard_bounds: %{shard_code: code}}) when is_integer(code) and code >= 0,
+    do: code
+
+  defp shard_code(_state), do: 0
 
   def send_filtered(pid, entry, filter) do
     if message = VoxelRegion.LogProjection.message(entry, filter), do: send(pid, message)

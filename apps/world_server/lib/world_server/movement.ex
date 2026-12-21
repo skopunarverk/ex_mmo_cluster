@@ -283,8 +283,9 @@ defmodule WorldServer.Movement do
          {:ok, b} <- route(next.scene_id),
          {:ok, ae} <- Scene.neighbour_endpoint(a.scene_ref),
          {:ok, be} <- Scene.neighbour_endpoint(b.scene_ref) do
-      # 流送碰撞模式（cut.stream != nil）下各 Scene 的驻留 l0 盒可独立配置，不再强制两区共享同一块大 l0 盒。
-      if a.world_ref == b.world_ref and ae.origin_us == be.origin_us and
+      # 流送碰撞模式（cut.stream != nil）下各 Scene 支持各自共置的 WorldShard（同 content_version 即可跨分片移交），
+      # 仅非流送模式要求共享同一 world_ref 与 l0 盒。
+      if (cut.stream != nil or a.world_ref == b.world_ref) and ae.origin_us == be.origin_us and
            (cut.stream != nil or ae.l0 == be.l0) and ae.profile == be.profile and
            ae.content_version == be.content_version and
            cut.identity == old and next.session_epoch > old.session_epoch do
