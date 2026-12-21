@@ -961,6 +961,8 @@ defmodule SceneServer.Movement.Scene do
         world_profile: state.world_profile,
         updates: updates,
         content_version: state.content_version,
+        shard_id: Map.get(state, :shard_id, 0),
+        authority_ref: state.world_api.authority_ref(state.world_ref),
         scene_id: state.scene_id,
         scene_epoch: state.scene_epoch,
         party_source: state.party_source,
@@ -1593,17 +1595,19 @@ defmodule SceneServer.Movement.Scene do
         CollisionUpdates.initialize(state.updates, snapshot)
       end
 
-    state = %{
-      state
-      | updates: updates,
-        initialized: true,
-        content_version: snapshot.content_version,
-        mono_origin:
-          if(state.timeline_origin_us,
-            do: state.time_mono_origin + state.timeline_origin_us - state.time_origin,
-            else: now(state)
-          )
-    }
+    state =
+      %{
+        state
+        | updates: updates,
+          initialized: true,
+          content_version: snapshot.content_version,
+          mono_origin:
+            if(state.timeline_origin_us,
+              do: state.time_mono_origin + state.timeline_origin_us - state.time_origin,
+              else: now(state)
+            )
+      }
+      |> Map.put(:shard_id, Map.get(snapshot, :shard_id, 0))
 
     state =
       if state.timeline_origin_us,

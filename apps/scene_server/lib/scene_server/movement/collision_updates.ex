@@ -17,6 +17,7 @@ defmodule SceneServer.Movement.CollisionUpdates do
     queue: :queue.new(),
     revision: 0,
     transaction_seq: 0,
+    shard_id: 0,
     build_us: 0,
     queue_wait_us: 0
   ]
@@ -50,6 +51,7 @@ defmodule SceneServer.Movement.CollisionUpdates do
       | world: world,
         revision: 1,
         transaction_seq: snapshot.transaction_seq,
+        shard_id: Map.get(snapshot, :shard_id, 0),
         build_us: us,
         baseline_world: world,
         baseline_transaction_seq: snapshot.transaction_seq,
@@ -100,6 +102,7 @@ defmodule SceneServer.Movement.CollisionUpdates do
       | world: world,
         revision: 1,
         transaction_seq: snapshot.transaction_seq,
+        shard_id: Map.get(snapshot, :shard_id, 0),
         build_us: us,
         baseline_world: nil,
         baseline_transaction_seq: nil,
@@ -127,6 +130,7 @@ defmodule SceneServer.Movement.CollisionUpdates do
       previous_chunks: Map.get(updates.artifacts, updates.revision, %{}),
       previous_solids: solids(updates),
       transaction_seq: snapshot.transaction_seq,
+      shard_id: Map.get(snapshot, :shard_id, 0),
       chunks: Map.new(snapshot.chunks, &{&1.coord, &1}),
       solids: solids_map(Map.get(snapshot, :solids, [])),
       casters: Map.get(snapshot, :solid_casters, %{})
@@ -146,19 +150,26 @@ defmodule SceneServer.Movement.CollisionUpdates do
       )
 
     input
-    |> Map.take([:transaction_seq, :chunks, :solids, :casters])
+    |> Map.take([:transaction_seq, :shard_id, :chunks, :solids, :casters])
     |> Map.merge(%{world: world, build_us: us})
   end
 
-  @doc "owner 在 FIFO 窗口切点安装已构建资源，N 不变、R 加一；不执行 NIF。"
+  @doc "owner 在 FIFO 窗口切点安装已构建资源，同片 N 不变、跨片按目标分片重锚 N，R 加一；不执行 NIF。"
   def install_window(updates, built, tick) do
-    true = built.transaction_seq == updates.transaction_seq
+    built_shard = Map.get(built, :shard_id, updates.shard_id)
+
+    if built_shard == updates.shard_id do
+      true = built.transaction_seq == updates.transaction_seq
+    end
+
     revision = updates.revision + 1
 
     %{
       updates
       | world: built.world,
         revision: revision,
+        transaction_seq: built.transaction_seq,
+        shard_id: built_shard,
         build_us: updates.build_us + built.build_us,
         revisions: [{tick, revision, built.world} | updates.revisions],
         artifacts: Map.put(updates.artifacts, revision, built.chunks),
@@ -211,6 +222,7 @@ defmodule SceneServer.Movement.CollisionUpdates do
 
     %{
       transaction_seq: updates.transaction_seq,
+      shard_id: updates.shard_id,
       revision: updates.revision,
       revisions: revisions,
       solid_artifacts: Map.take(updates.solid_artifacts, revision_ids),
@@ -267,6 +279,7 @@ defmodule SceneServer.Movement.CollisionUpdates do
         solid_casters:
           Map.new(checkpoint.revisions, fn {_, r, _} -> {r, Map.get(caster_arts, r, %{})} end),
         transaction_seq: checkpoint.transaction_seq,
+        shard_id: Map.get(checkpoint, :shard_id, 0),
         revision: checkpoint.revision,
         build_us: updates.build_us + total_us,
         queue: checkpoint.queue

@@ -494,10 +494,15 @@ defmodule SceneServer.Movement.Player do
           %{cut.slots | identity: state.identity}
           |> InputSlots.with_ready_timeout(Map.get(cut, :transfer_ready_timeout_ms))
 
+        target_shard = Keyword.get(opts, :shard_id, Map.get(cut, :shard_id, 0))
+        source_shard = Map.get(cut, :shard_id, 0)
+
         imported =
           Map.merge(state, %{
             state: cut.state,
             baseline: {cut.transaction_seq, cut.simulation_revision},
+            shard_id: target_shard,
+            stream_shard_id: source_shard,
             ready: true,
             clock_ready: true,
             slots: imported_slots,
@@ -528,27 +533,53 @@ defmodule SceneServer.Movement.Player do
               Map.take(cut, @stream_fields)
             )
 
-          Process.monitor(stream)
-
-          :ok =
-            CollisionStream.attach(stream, self(), cut.stream_cursor, simulation_windows(state))
-
-          # 跨 Scene 移交（含 peer 节点）后重新订阅全局浮空岛协调器并同步最新锚点到复用流，
-          # 避免跨越 scene-1/scene-2 分界后丢失锚点推送、随岛伴行或跨世界信标路由。
           floating_island =
             if state.kind == 1,
               do: nil,
               else: SceneServer.Movement.FloatingIslandBridge.attach(opts)
 
-          if floating_island != nil do
-            CollisionStream.set_floating_island(
-              stream,
-              SceneServer.Movement.FloatingIslandBridge.stream_spec(floating_island)
-            )
-          end
+          source_shard = Map.get(cut, :shard_id, 0)
 
-          %{state | floating_island: floating_island}
-          |> prepare_imported_window()
+          if state.shard_id != source_shard do
+            # 跨 WorldShard 移交：不复用旧分片的 CollisionStream，立即按当前坐标连向目标 WorldShard 拉取新窗并切换后续增量流。
+            box = CollisionStream.box(cut.state.position, state.config.streaming_radius)
+
+            {:ok, new_stream} =
+              CollisionStream.start(
+                Keyword.fetch!(opts, :authority_ref),
+                state.gate,
+                self(),
+                box,
+                SceneServer.Movement.FloatingIslandBridge.stream_spec(floating_island)
+              )
+
+            Process.monitor(new_stream)
+
+            %{
+              state
+              | stream: new_stream,
+                stream_cursor: 0,
+                requested_window: box,
+                window_pending: true,
+                floating_island: floating_island,
+                updates: %{state.updates | queue: :queue.new()}
+            }
+          else
+            Process.monitor(stream)
+
+            :ok =
+              CollisionStream.attach(stream, self(), cut.stream_cursor, simulation_windows(state))
+
+            if floating_island != nil do
+              CollisionStream.set_floating_island(
+                stream,
+                SceneServer.Movement.FloatingIslandBridge.stream_spec(floating_island)
+              )
+            end
+
+            %{state | floating_island: floating_island}
+            |> prepare_imported_window()
+          end
 
         nil ->
           if state.config.streaming_radius > 0 do
@@ -1696,6 +1727,16 @@ defmodule SceneServer.Movement.Player do
         handle_info({:anchor, state.tick, updates, snapshot.content_version, snapshot}, state)
 
       {:window, snapshot} ->
+        snap_shard = Map.get(snapshot, :shard_id, 0)
+        prev_stream_shard = Map.get(state, :stream_shard_id, Map.get(state, :shard_id, 0))
+
+        state =
+          if snap_shard != prev_stream_shard do
+            %{state | queued_seq: snapshot.transaction_seq, stream_shard_id: snap_shard}
+          else
+            state
+          end
+
         character_event(state, state, :collision_window_received, %{
           stream: inspect(stream),
           cursor: cursor,

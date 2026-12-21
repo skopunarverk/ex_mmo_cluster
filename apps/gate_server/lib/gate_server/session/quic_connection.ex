@@ -1857,6 +1857,17 @@ defmodule GateServer.Session.QuicConnection do
     for {batch, ingress} <- :queue.to_list(pending.input_queue),
         do: SceneServer.Movement.Player.input(target, fresh, %{batch | identity: fresh}, ingress)
 
+    target_shard_id =
+      if route.world_ref != state.route.world_ref and
+           function_exported?(state.world_mod, :shard_info, 1) do
+        case state.world_mod.shard_info(route.world_ref) do
+          %{shard_code: code} when is_integer(code) -> code
+          _ -> Map.get(pending, :shard_id, 0)
+        end
+      else
+        Map.get(pending, :shard_id, 0)
+      end
+
     pending = %{
       pending
       | phase: :ready,
@@ -1864,6 +1875,7 @@ defmodule GateServer.Session.QuicConnection do
         identity: fresh,
         route: route,
         player: target,
+        shard_id: target_shard_id,
         input_queue: :queue.new(),
         input_bytes: 0
     }
@@ -1879,7 +1891,7 @@ defmodule GateServer.Session.QuicConnection do
       collision_revision: pending.collision_revision,
       state: pending.state,
       timeline_origin_us: pending.timeline_origin_us,
-      shard_id: Map.get(pending, :shard_id, 0)
+      shard_id: target_shard_id
     }
 
     # seal回复前的最后倍率/fence已进入本邮箱；仍将Transfer排到其后。
