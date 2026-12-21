@@ -245,6 +245,8 @@ defmodule WorldServer.Topology do
     :ok =
       :peer.call(peer, Application, :put_env, [:voxel_region, :topology_sharded, true], @peer_call_timeout)
 
+    :ok = :peer.call(peer, Application, :delete_env, [:voxel_region, :weather], @peer_call_timeout)
+
     {:ok, _} = :peer.call(peer, Application, :ensure_all_started, [:data_service], 300_000)
     {:ok, _} = :peer.call(peer, Application, :ensure_all_started, [:voxel_region], 300_000)
     {:ok, _} = :peer.call(peer, Application, :ensure_all_started, [:scene_server], 300_000)
@@ -347,6 +349,9 @@ defmodule WorldServer.Topology do
   defp start_peer(scene, world, weather_ref, origin_us) do
     {peer, peer_node} = start_peer_node(scene)
 
+    # 非分片 peer 节点只运行该 Scene，严禁启动第二份权威 VoxelRegion.World 或 Weather 争写同一数据库。
+    :ok = :peer.call(peer, Application, :delete_env, [:voxel_region, :root], @peer_call_timeout)
+    :ok = :peer.call(peer, Application, :delete_env, [:voxel_region, :weather], @peer_call_timeout)
     {:ok, _} = :peer.call(peer, Application, :ensure_all_started, [:voxel_region], 300_000)
     true = Node.connect(peer_node)
 
