@@ -452,6 +452,9 @@ defmodule SceneServer.Movement.Scene do
         Keyword.get(opts, :body_store, {DataService.BodyStore, []})
       end
 
+    max_players = Keyword.get(opts, :max_players)
+    true = is_nil(max_players) or (is_integer(max_players) and max_players > 0)
+
     state = %{
       players: players,
       replication: replication,
@@ -460,6 +463,7 @@ defmodule SceneServer.Movement.Scene do
       mob_busy: false,
       mob_pending: nil,
       world_profile: world_profile,
+      max_players: max_players,
       scene_id: Keyword.fetch!(opts, :scene_id),
       scene_epoch: Keyword.fetch!(opts, :scene_epoch),
       world_ref: Keyword.fetch!(opts, :world_ref),
@@ -2506,6 +2510,9 @@ defmodule SceneServer.Movement.Scene do
   defp player_capacity(%{world_profile: %WorldProfile{quota: %{max_players: max}}})
        when is_integer(max) and max > 0,
        do: max
+
+  defp player_capacity(%{max_players: max}) when is_integer(max) and max > 0,
+    do: max
 
   defp player_capacity(%{config: %{probes: probes}}), do: length(probes)
 

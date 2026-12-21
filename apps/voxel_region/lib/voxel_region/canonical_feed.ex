@@ -63,6 +63,11 @@ defmodule VoxelRegion.CanonicalFeed do
         send(subscriber, {:canonical_snapshot, request, snapshot})
 
         if deferred do
+          # 延迟属性期间立即回填已物化的 L0 载荷缓存，避免并发玩家与 HTTP 请求在属性组装完成前重复编码同一批区。
+          if map_size(payloads) > 0 do
+            :ok = GenServer.call(world, {:window_payloads, token, payloads}, 300_000)
+          end
+
           {prop_pid, prop_tag, prop_mon} = spawn_property_worker(token, snapshot_ets, box, opts)
 
           await_deferred_properties(
@@ -72,7 +77,7 @@ defmodule VoxelRegion.CanonicalFeed do
             request,
             box,
             snapshot,
-            payloads,
+            %{},
             next_cache,
             {prop_pid, prop_tag, prop_mon},
             started,
@@ -252,14 +257,63 @@ defmodule VoxelRegion.CanonicalFeed do
 
   defp assemble(world, token, snapshot_ets, box, opts) do
     started = System.monotonic_time(:microsecond)
-    with {:ok, view} <- fetch_view(snapshot_ets, token, :collision),
-         :ok <- log_input(started, 1, view.seq),
-         {:ok, snapshot, %{cache: _cache, snapshot_geometry: geometry} = prepared} <-
-           WindowSnapshot.build(view, box, opts) do
-      remember_geometry(world, token, geometry)
 
-      {:ok, snapshot, VoxelRegion.World.Payloads.export_cached(prepared)}
+    with {:ok, view} <- fetch_view(snapshot_ets, token, :collision),
+         :ok <- log_input(started, 1, view.seq) do
+      build_collision_view(world, token, view, box, opts)
     end
+  end
+
+  # 延迟属性路径（仅碰撞 L0 载荷）下，多位玩家同盒冷滑窗时整盒合并 `prepare_view + 27 区编码`：
+  # 领跑者在释放 singleflight 键前先回填 World.Cache，确保跟随者零 CPU 复用且后续玩家直接命中缓存。
+  defp build_collision_view(world, token, view, box, opts) do
+    coalesce_id = Map.get(view, :coalesce_id)
+    include_props? = Keyword.get(opts, :include_properties, true)
+
+    if not include_props? and coalesce_id != nil and has_uncached_regions?(view, box) do
+      coords = CollisionSource.regions(box)
+      epochs = Map.get(view, :payload_epoch, %{})
+      box_epochs = for c <- coords, do: Map.get(epochs, {0, c}, 0)
+
+      case VoxelRegion.ServeGate.coalesce({:collision_window, coalesce_id, box, box_epochs}, fn ->
+             with {:ok, snap, prepared} <- WindowSnapshot.build(view, box, opts) do
+               built = VoxelRegion.World.Payloads.export_cached(prepared)
+
+               if map_size(built) > 0 do
+                 :ok = GenServer.call(world, {:window_payloads, token, built}, 300_000)
+               end
+
+               {:ok, snap}
+             end
+           end) do
+        {:ok, snap} -> {:ok, restamp_snapshot(snap, view.seq), %{}}
+        error -> error
+      end
+    else
+      with {:ok, snapshot, %{cache: _cache, snapshot_geometry: geometry} = prepared} <-
+             WindowSnapshot.build(view, box, opts) do
+        remember_geometry(world, token, geometry)
+        {:ok, snapshot, VoxelRegion.World.Payloads.export_cached(prepared)}
+      end
+    end
+  end
+
+  defp has_uncached_regions?(view, box) do
+    payloads = Map.get(view, :payloads, %{})
+    Enum.any?(CollisionSource.regions(box), &(not Map.has_key?(payloads, {0, &1})))
+  end
+
+  defp restamp_snapshot(%{transaction_seq: seq} = snap, seq), do: snap
+
+  defp restamp_snapshot(snap, seq) do
+    %{
+      snap
+      | transaction_seq: seq,
+        regions:
+          Enum.map(snap.regions, fn {coord, bytes} ->
+            {coord, MmoContracts.Voxel.Codec.stamp_payload_seq(bytes, seq)}
+          end)
+    }
   end
 
   defp log_input(started, pulls, seq) do

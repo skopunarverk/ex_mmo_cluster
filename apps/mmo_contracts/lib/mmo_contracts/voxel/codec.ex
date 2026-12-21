@@ -74,32 +74,34 @@ defmodule MmoContracts.Voxel.Codec do
   预编码 `PropertyBatch` 中与会话 `identity` 无关的尾段，用于后台进程（如 `CanonicalFeed`）一次性编码与压缩。
   小于 #{@property_batch_compress_min_bytes} B 或压缩无收益时返回 `{:raw, tail}`（线上发 kind 5，保持既有冻结样本逐字节不变）；
   否则返回 `{:zlib, raw_bytes, compressed}`（线上发 kind 7，Hello 61）。
+  可选传入流式 iodata 压缩器 `(iodata, max_bytes -> binary)`（默认纯 BEAM `:zlib` level 1），避免大尾段展平拷贝。
   """
-  @spec encode_property_batch_payload(map()) ::
+  @spec encode_property_batch_payload(map(), (iodata(), non_neg_integer() -> binary())) ::
           {:raw, binary()} | {:zlib, pos_integer(), binary()}
-  def encode_property_batch_payload(batch) do
-    tail = MmoContracts.Session.Wire.encode_fields(@property_batch_tail_fields, batch)
-    raw_bytes = byte_size(tail)
+  def encode_property_batch_payload(batch, compressor \\ &zlib_compress_fast/2)
+      when is_function(compressor, 2) do
+    tail_iodata = MmoContracts.Session.Wire.encode_fields_iodata(@property_batch_tail_fields, batch)
+    raw_bytes = IO.iodata_length(tail_iodata)
 
     if raw_bytes >= @property_batch_compress_min_bytes do
-      compressed = zlib_compress_fast(tail)
+      compressed = compressor.(tail_iodata, @max_property_batch_raw_bytes)
 
       if byte_size(compressed) + 4 < raw_bytes do
         {:zlib, raw_bytes, compressed}
       else
-        {:raw, tail}
+        {:raw, IO.iodata_to_binary(tail_iodata)}
       end
     else
-      {:raw, tail}
+      {:raw, IO.iodata_to_binary(tail_iodata)}
     end
   end
 
-  defp zlib_compress_fast(binary) do
+  defp zlib_compress_fast(iodata, _max_bytes) do
     z = :zlib.open()
 
     try do
       :ok = :zlib.deflateInit(z, 1)
-      IO.iodata_to_binary(:zlib.deflate(z, binary, :finish))
+      IO.iodata_to_binary(:zlib.deflate(z, iodata, :finish))
     after
       :zlib.close(z)
     end

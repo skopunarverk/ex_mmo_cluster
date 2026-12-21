@@ -183,6 +183,7 @@ if config_path = System.get_env("VOXIM_M1_CONFIG") do
       mob_loot_tables: loot_tables,
       mob_loot_enabled: true,
       sovereignty_enabled: true,
+      max_players: MmoContracts.WorldProfile.default_mmo_max_players(),
       scene_epoch: 1,
       world_ref: {VoxelRegion.World, node()},
       party_source: WorldServer.Party.source(),

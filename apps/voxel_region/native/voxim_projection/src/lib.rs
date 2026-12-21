@@ -778,6 +778,16 @@ fn zlib_md5_iodata<'a>(
     Ok((raw_len, md5_u64, to_binary(env, &compressed)?))
 }
 
+#[rustler::nif(schedule = "DirtyCpu")]
+fn zlib_compress_iodata<'a>(
+    env: Env<'a>,
+    iodata: Term<'a>,
+    max_bytes: usize,
+) -> NifResult<Binary<'a>> {
+    let compressed = compress_fast_iodata_term(iodata, max_bytes)?;
+    to_binary(env, &compressed)
+}
+
 const CSR_ROWS: usize = REGION_EXTENT * REGION_EXTENT;
 
 enum SkinPatch<'a> {
@@ -1425,23 +1435,80 @@ impl ZlibMd5Sink {
     }
 }
 
+struct ZlibFastSink {
+    zlib: ZlibEncoder<Vec<u8>>,
+    stage: Vec<u8>,
+    total: usize,
+    max_bytes: usize,
+}
+
+impl ZlibFastSink {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            zlib: ZlibEncoder::new(Vec::with_capacity(64 * 1024), Compression::new(2)),
+            stage: Vec::with_capacity(64 * 1024),
+            total: 0,
+            max_bytes,
+        }
+    }
+
+    fn flush_stage(&mut self) -> Result<(), Error> {
+        if !self.stage.is_empty() {
+            use std::io::Write;
+            self.zlib.write_all(&self.stage).map_err(|_| Error::BadArg)?;
+            self.stage.clear();
+        }
+        Ok(())
+    }
+
+    fn push_slice(&mut self, slice: &[u8]) -> Result<(), Error> {
+        if slice.is_empty() {
+            return Ok(());
+        }
+        self.total = self.total.checked_add(slice.len()).ok_or(Error::BadArg)?;
+        if self.total > self.max_bytes || self.total > u32::MAX as usize {
+            return Err(Error::BadArg);
+        }
+        use std::io::Write;
+        let mut rest = slice;
+        if !self.stage.is_empty() {
+            let take = (64 * 1024 - self.stage.len()).min(rest.len());
+            self.stage.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            if self.stage.len() == 64 * 1024 {
+                self.flush_stage()?;
+            }
+        }
+        let mut chunks = rest.chunks_exact(64 * 1024);
+        for block in &mut chunks {
+            self.zlib.write_all(block).map_err(|_| Error::BadArg)?;
+        }
+        self.stage.extend_from_slice(chunks.remainder());
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Vec<u8>, Error> {
+        self.flush_stage()?;
+        self.zlib.finish().map_err(|_| Error::BadArg)
+    }
+}
+
 enum IodataFrame<'a> {
     Term(Term<'a>),
     Iter(ListIterator<'a>),
 }
 
-fn compress_and_md5_iodata_term<'a>(
+fn walk_iodata<'a>(
     root: Term<'a>,
-    max_bytes: usize,
-) -> Result<(u32, u64, Vec<u8>), Error> {
-    let mut sink = ZlibMd5Sink::new(max_bytes);
+    push: &mut impl FnMut(&[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
     let mut stack = vec![IodataFrame::Term(root)];
     while let Some(frame) = stack.pop() {
         match frame {
             IodataFrame::Term(t) => {
                 if t.is_binary() {
                     let b: Binary<'a> = t.decode()?;
-                    sink.push_slice(b.as_slice())?;
+                    push(b.as_slice())?;
                 } else if t.is_empty_list() {
                     continue;
                 } else if t.is_list() {
@@ -1449,7 +1516,7 @@ fn compress_and_md5_iodata_term<'a>(
                     stack.push(IodataFrame::Iter(iter));
                 } else {
                     let byte: u8 = t.decode()?;
-                    sink.push_slice(&[byte])?;
+                    push(&[byte])?;
                 }
             }
             IodataFrame::Iter(mut iter) => {
@@ -1460,6 +1527,21 @@ fn compress_and_md5_iodata_term<'a>(
             }
         }
     }
+    Ok(())
+}
+
+fn compress_and_md5_iodata_term<'a>(
+    root: Term<'a>,
+    max_bytes: usize,
+) -> Result<(u32, u64, Vec<u8>), Error> {
+    let mut sink = ZlibMd5Sink::new(max_bytes);
+    walk_iodata(root, &mut |slice| sink.push_slice(slice))?;
+    sink.finish()
+}
+
+fn compress_fast_iodata_term<'a>(root: Term<'a>, max_bytes: usize) -> Result<Vec<u8>, Error> {
+    let mut sink = ZlibFastSink::new(max_bytes);
+    walk_iodata(root, &mut |slice| sink.push_slice(slice))?;
     sink.finish()
 }
 
@@ -1585,5 +1667,29 @@ mod tests {
 
         let mut small_cap = ZlibMd5Sink::new(10);
         assert!(small_cap.push_slice(&[0u8; 11]).is_err());
+    }
+
+    #[test]
+    fn streaming_zlib_fast_sink_roundtrips_and_enforces_capacity() {
+        use flate2::read::ZlibDecoder;
+        use std::io::Read;
+
+        let mut sink = ZlibFastSink::new(300_000);
+        let big = vec![0x3cu8; 200_000];
+        sink.push_slice(b"prop-head").unwrap();
+        sink.push_slice(&big).unwrap();
+        sink.push_slice(b"prop-tail").unwrap();
+        let compressed = sink.finish().unwrap();
+        assert!(compressed.len() < 4_000);
+
+        let mut dec = ZlibDecoder::new(&compressed[..]);
+        let mut roundtrip = Vec::new();
+        dec.read_to_end(&mut roundtrip).unwrap();
+        assert_eq!(roundtrip.len(), 200_018);
+        assert_eq!(&roundtrip[..9], b"prop-head");
+        assert_eq!(&roundtrip[200_009..], b"prop-tail");
+
+        let mut cap = ZlibFastSink::new(10);
+        assert!(cap.push_slice(&[1u8; 11]).is_err());
     }
 }

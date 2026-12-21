@@ -16,6 +16,7 @@ defmodule MmoContracts.WorldProfile do
   alias MmoContracts.Session
 
   @max_world_id_bytes 64
+  @default_mmo_max_players 200
   @region_size_m 64
   @flat_min_size_m 16
   @flat_max_size_m 1024
@@ -108,6 +109,10 @@ defmodule MmoContracts.WorldProfile do
   @doc "返回 L0 区域单边尺寸（米），供模板生成、配额与场景推导唯一复用。"
   @spec region_size_m() :: pos_integer()
   def region_size_m, do: @region_size_m
+
+  @doc "返回官方 MMO 主世界单 Scene 默认并发玩家上限（与 `mmo_default/1` 同源）。"
+  @spec default_mmo_max_players() :: pos_integer()
+  def default_mmo_max_players, do: @default_mmo_max_players
 
   @doc "返回有界平地模板合法边长闭区间 `{min_m, max_m}`。"
   @spec flat_size_bounds() :: {pos_integer(), pos_integer()}
@@ -204,7 +209,7 @@ defmodule MmoContracts.WorldProfile do
         account_isolation: :shared_mmo
       },
       quota: %{
-        max_players: 200,
+        max_players: @default_mmo_max_players,
         max_resident_regions: 2048,
         sim_budget_ms_per_tick: 120,
         idle_ttl_s: :infinity

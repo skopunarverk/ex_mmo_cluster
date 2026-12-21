@@ -83,8 +83,11 @@ defmodule MmoContracts.Session.Wire do
     :crypto.hash(:sha256, ["voxim-profile-v2\n", encode_profile(profile), blocking_hash])
   end
 
+  @doc "按字段定义表编码为 iodata（免去超大尾段展平拷贝），供领域 codec 直接流式压缩。"
+  def encode_fields_iodata(fields, value), do: write_fields(fields, value)
+
   @doc "按字段定义表编码为二进制，供领域 codec 复用同一线布局（如 PropertyBatch 预编码与压缩尾段）。"
-  def encode_fields(fields, value), do: IO.iodata_to_binary(write_fields(fields, value))
+  def encode_fields(fields, value), do: IO.iodata_to_binary(encode_fields_iodata(fields, value))
 
   @doc "按单个线类型解码一个字段，返回 `{值, 剩余字节}`。"
   def decode_field(type, bytes), do: read(type, bytes)

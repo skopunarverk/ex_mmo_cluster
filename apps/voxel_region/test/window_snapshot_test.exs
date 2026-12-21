@@ -1117,6 +1117,49 @@ defmodule VoxelRegion.WindowSnapshotTest do
            "Payloads.with_refined 邻区微格归属随槽数线性暴涨: slots2=#{reds_pay_2} slots512=#{reds_pay_512}"
   end
 
+  test "ProjectionNative.zlib_compress_iodata 配合 encode_property_batch_payload/2 无损往返且拦截超限" do
+    alias MmoContracts.{Session, Voxel}
+
+    digest = :binary.copy(<<0x5A>>, 32)
+
+    epochs =
+      for i <- 0..599, into: <<>> do
+        <<60 * 64 + i::signed-32, 3 * 64 + rem(i, 4)::signed-32, div(i, 64)::signed-32, i + 1::64>>
+      end
+
+    batch = %Voxel.PropertyBatch{
+      identity: %Session.Identity{session_epoch: 11, scene_id: 2, scene_epoch: 5},
+      transaction_seq: 200,
+      l0_min: {60, 3, 0},
+      l0_max_exclusive: {63, 4, 2},
+      complete: 1,
+      hp_enabled: 1,
+      digest: digest,
+      thermal_enabled: 1,
+      ambient_kelvin: 293.15,
+      epochs: epochs,
+      states: []
+    }
+
+    payload =
+      Voxel.Codec.encode_property_batch_payload(
+        batch,
+        &VoxelRegion.ProjectionNative.zlib_compress_iodata/2
+      )
+
+    assert {:zlib, raw_bytes, compressed} = payload
+    assert raw_bytes > 4096
+    assert byte_size(compressed) + 4 < raw_bytes
+
+    preencoded = %{batch | epochs: <<>>, states: [], preencoded_payload: payload}
+    assert {:ok, wire} = Voxel.Codec.encode_m1(preencoded)
+    assert {:ok, ^batch} = Voxel.Codec.decode_m1(wire)
+
+    assert_raise ArgumentError, fn ->
+      VoxelRegion.ProjectionNative.zlib_compress_iodata(["abcdef", "ghijk"], 10)
+    end
+  end
+
   defp transfer(cursor, view \\ %{}, max_words \\ 0) do
     case WindowSnapshot.next(cursor) do
       :done ->

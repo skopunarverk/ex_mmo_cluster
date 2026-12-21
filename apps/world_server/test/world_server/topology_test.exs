@@ -93,5 +93,9 @@ defmodule WorldServer.TopologyTest do
 
     assert %{"scenes" => [%{"scene_id" => 1}, %{"scene_id" => 2}]} =
              report |> File.read!() |> Jason.decode!()
+
+    # M-RC0 回归：Scene 1 仅配 1 个出生探针，Topology 必须注入 MMO max_players 容量而非被探针数锁死为 1 人。
+    state1 = :sys.get_state({Scene, node()})
+    assert state1.max_players == MmoContracts.WorldProfile.default_mmo_max_players()
   end
 end

@@ -119,6 +119,9 @@ defmodule VoxelRegion.World.Payloads do
   defp encode_frozen_input(:missing), do: {:error, :missing}
   defp encode_frozen_input({:bytes, bytes, header}), do: {:ok, bytes, header}
 
+  defp encode_frozen_input({:coalesce, key, raw_input}),
+    do: VoxelRegion.ServeGate.coalesce(key, fn -> encode_frozen_input(raw_input) end)
+
   defp encode_frozen_input({:read_source, source, source_state, level, region}),
     do: source.read(source_state, level, region)
 
@@ -185,7 +188,13 @@ defmodule VoxelRegion.World.Payloads do
       {:miss, state} ->
         case terrain_input(state, level, region) do
           :source ->
-            {:ok, {:read_source, state.source, state.source_state, level, region}, state}
+            {:ok,
+             maybe_coalesce(
+               state,
+               level,
+               region,
+               {:read_source, state.source, state.source_state, level, region}
+             ), state}
 
           {:terrain, cells, bases} ->
             cell_overrides =
@@ -196,17 +205,37 @@ defmodule VoxelRegion.World.Payloads do
             case resident_decoded(state, {level, region}) do
               {:ok, payload, state} ->
                 {payload, state} = with_refined(state, payload)
-                {:ok, {:encode_with_bases, payload, cell_overrides, bases, state.seq, state.cv}, state}
+
+                {:ok,
+                 maybe_coalesce(
+                   state,
+                   level,
+                   region,
+                   {:encode_with_bases, payload, cell_overrides, bases, state.seq, state.cv}
+                 ), state}
 
               :miss ->
                 {details, state} = with_refined(state, %Payload{level: level, region: region, format_version: 4})
+
                 {:ok,
-                 {:decode_and_encode, state.source, state.source_state, level, region, cell_overrides, bases, details,
-                  state.seq, state.cv}, state}
+                 maybe_coalesce(
+                   state,
+                   level,
+                   region,
+                   {:decode_and_encode, state.source, state.source_state, level, region, cell_overrides, bases, details,
+                    state.seq, state.cv}
+                 ), state}
             end
         end
     end
   end
+
+  defp maybe_coalesce(%{coalesce_id: id} = state, level, region, raw_input) when id != nil do
+    epoch = Map.get(Map.get(state, :payload_epoch, %{}), {level, region}, 0)
+    {:coalesce, {:payload, id, level, region, epoch}, raw_input}
+  end
+
+  defp maybe_coalesce(_state, _level, _region, raw_input), do: raw_input
 
   defp resident_decoded(state, key) do
     case Map.fetch(state.region_bases, key) do
@@ -1003,11 +1032,18 @@ defmodule VoxelRegion.World.Payloads do
     end
   end
 
-  @doc "权威失效显式退休payload；共享缓存中的prefab不受该键删除影响。"
+  @doc "权威失效显式退休payload并递增该区域 singleflight 版本号；共享缓存中的prefab不受该键删除影响。"
   def cache_delete(state, key) do
     state = VoxelRegion.World.PageLoad.invalidate_payload(state, key)
+    state = bump_payload_epoch(state, key)
     %{state | cache: Cache.delete(state.cache, {:payload, key})}
   end
+
+  defp bump_payload_epoch(%{payload_epoch: epochs} = state, key) do
+    %{state | payload_epoch: Map.update(epochs, key, 1, &(&1 + 1))}
+  end
+
+  defp bump_payload_epoch(state, _key), do: state
 
   # serve 与副本共用物化字节；快照头只推进到当前事务前缀。
   def canonical_region_bytes(state, coord) do

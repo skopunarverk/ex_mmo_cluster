@@ -347,4 +347,180 @@ defmodule VoxelRegion.ServeOffloadTest do
     assert {:ok, ^cv, [{:payload, 0, {200, 10, 200}, _bytes}]} =
              Codec.decode_reply(IO.iodata_to_binary(reply_iodata))
   end
+
+  test "ServeGate.coalesce 合并并发同键计算并在领跑者崩溃时向等待者接棒" do
+    gate = start_supervised!({VoxelRegion.ServeGate, name: nil, limit: 1})
+    runs = :atomics.new(1, signed: false)
+    parent = self()
+
+    tasks =
+      for i <- 1..4 do
+        Task.async(fn ->
+          VoxelRegion.ServeGate.coalesce(gate, {:k, :shared}, fn ->
+            :atomics.add(runs, 1, 1)
+            send(parent, {:leader_started, i})
+            Process.sleep(80)
+            {:ok, :shared_value}
+          end)
+        end)
+      end
+
+    assert_receive {:leader_started, _}, 1_000
+    assert Enum.all?(tasks, &(Task.await(&1, 2_000) == {:ok, :shared_value}))
+    assert :atomics.get(runs, 1) == 1
+
+    # 领跑者被强杀后，等待者立即接棒执行并返回成功，不卡死且不残留脏键。
+    leader =
+      spawn(fn ->
+        VoxelRegion.ServeGate.coalesce(gate, {:k, :failover}, fn ->
+          send(parent, {:failover_leader, self()})
+          Process.sleep(:infinity)
+        end)
+      end)
+
+    assert_receive {:failover_leader, ^leader}, 1_000
+
+    follower =
+      Task.async(fn ->
+        VoxelRegion.ServeGate.coalesce(gate, {:k, :failover}, fn -> {:ok, :promoted} end)
+      end)
+
+    refute Task.yield(follower, 40)
+    Process.exit(leader, :kill)
+    assert {:ok, :promoted} == Task.await(follower, 1_000)
+  end
+
+  test "并发冷 serve 同一区域只读源一次，期间编辑递增 payload_epoch 后不复用旧在途结果" do
+    root = Path.join(System.tmp_dir!(), "serve-coalesce-#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(root) end)
+
+    if Process.whereis(VoxelRegion.ServeGate) == nil do
+      start_supervised!({VoxelRegion.ServeGate, name: VoxelRegion.ServeGate, limit: 2})
+    end
+
+    world =
+      start_supervised!(
+        {World,
+         name: nil,
+         source: TracingSource,
+         notify: self(),
+         delay_ms: 120,
+         delay_region: {0, {3, 0, 0}},
+         log: OverlayLog.Ephemeral,
+         root: root}
+      )
+
+    cv = World.content_version(world)
+    drain_reads()
+
+    req =
+      Codec.encode_request(cv, [%{level: 0, region: {3, 0, 0}, have_seq: 0, have_hash: 0}])
+      |> IO.iodata_to_binary()
+
+    # 3 个并发冷请求命中同一区域：TracingSource.read 只能被调用 1 次，3 份响应正文完全一致。
+    tasks = for _ <- 1..3, do: Task.async(fn -> World.serve(world, req) end)
+    replies = Enum.map(tasks, &Task.await(&1, 5_000))
+
+    reads = drain_reads()
+    assert Enum.count(reads, fn {_, lvl, reg} -> {lvl, reg} == {0, {3, 0, 0}} end) == 1
+
+    payloads =
+      Enum.map(replies, fn {:ok, iodata} ->
+        assert {:ok, ^cv, [{:payload, 0, {3, 0, 0}, bytes}]} =
+                 Codec.decode_reply(IO.iodata_to_binary(iodata))
+
+        bytes
+      end)
+
+    assert length(Enum.uniq(payloads)) == 1
+
+    # 清缓存后发起慢冷读，期间对该区提交编辑 -> 新请求必须走新 payload_epoch 拿到材质 4，绝不复用旧在途字节。
+    :sys.replace_state(world, fn st ->
+      %{st | cache: VoxelRegion.World.Cache.new(100_000_000), decoded: %{}, decoded_lru: VoxelRegion.World.DecodedCache.new(0)}
+    end)
+
+    drain_reads()
+    stale_task = Task.async(fn -> World.serve(world, req) end)
+    assert_receive {:source_read, _, 0, {3, 0, 0}}, 2_000
+
+    {:ok, _seq} = World.apply_edit(world, :operator, {194, 2, 2}, 4)
+    fresh_task = Task.async(fn -> World.serve(world, req) end)
+
+    assert {:ok, _} = Task.await(stale_task, 5_000)
+    assert {:ok, fresh_iodata} = Task.await(fresh_task, 5_000)
+
+    assert {:ok, ^cv, [{:payload, 0, {3, 0, 0}, fresh_bytes}]} =
+             Codec.decode_reply(IO.iodata_to_binary(fresh_iodata))
+
+    assert {:ok, decoded} = Payload.decode(fresh_bytes)
+    idx = Payload.cell_index(Payload.local({3, 0, 0}, {194, 2, 2}))
+    assert <<4::16-little>> == binary_part(decoded.cells, idx * 2, 2)
+  end
+
+  test "Pages.stage 按真实层级依赖精确失效：装入 L0 页与纯属性块不误清已缓存的 L1-L5 粗层载荷" do
+    root = Path.join(System.tmp_dir!(), "pages-invalidate-#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(root) end)
+
+    world =
+      start_supervised!(
+        {World,
+         name: nil,
+         source: TracingSource,
+         notify: self(),
+         log: OverlayLog.Ephemeral,
+         root: root}
+      )
+
+    cv = World.content_version(world)
+
+    # 先通过正常 serve 暖热 L0 {0,0,0}、L1 {0,0,0}、L2 {0,0,0} 三级缓存
+    req =
+      Codec.encode_request(cv, [
+        %{level: 0, region: {0, 0, 0}, have_seq: 0, have_hash: 0},
+        %{level: 1, region: {0, 0, 0}, have_seq: 0, have_hash: 0},
+        %{level: 2, region: {0, 0, 0}, have_seq: 0, have_hash: 0}
+      ])
+      |> IO.iodata_to_binary()
+
+    assert {:ok, _} = World.serve(world, req)
+    st0 = %{:sys.get_state(world) | resident: MapSet.new()}
+    assert VoxelRegion.World.Payloads.cached?(st0, {0, {0, 0, 0}})
+    assert VoxelRegion.World.Payloads.cached?(st0, {1, {0, 0, 0}})
+    assert VoxelRegion.World.Payloads.cached?(st0, {2, {0, 0, 0}})
+
+    # 1. 装入 L0 纯属性块 (:epochs)：不进入任何区域载荷，L0/L1/L2 缓存全部保留
+    {st1, _} =
+      VoxelRegion.World.Pages.stage(
+        st0,
+        MapSet.new([{0, {0, 0, 0}}]),
+        [{{:chunk, :epochs, {0, 0, 0}}, %VoxelRegion.EpochChunk{coord: {0, 0, 0}, count: 1, data: <<0::16-little, 1::64-little>>}}]
+      )
+
+    assert VoxelRegion.World.Payloads.cached?(st1, {0, {0, 0, 0}})
+    assert VoxelRegion.World.Payloads.cached?(st1, {1, {0, 0, 0}})
+    assert VoxelRegion.World.Payloads.cached?(st1, {2, {0, 0, 0}})
+
+    # 2. 装入 L0 地形覆写块 (:overlay)：只失效 L0，不得误清 L1 与 L2 缓存
+    {st2, _} =
+      VoxelRegion.World.Pages.stage(
+        st1,
+        MapSet.new([{0, {0, 0, 0}}]),
+        [{{:chunk, :overlay, {0, 0, 0}}, %{{1, 1, 1} => {4, nil}}}]
+      )
+
+    refute VoxelRegion.World.Payloads.cached?(st2, {0, {0, 0, 0}})
+    assert VoxelRegion.World.Payloads.cached?(st2, {1, {0, 0, 0}})
+    assert VoxelRegion.World.Payloads.cached?(st2, {2, {0, 0, 0}})
+
+    # 3. 装入 L1 结构片段 ({:fragment, :structure, {1, {0,0,0}}})：只失效 L1，不得误清 L2
+    {st3, _} =
+      VoxelRegion.World.Pages.stage(
+        st2,
+        MapSet.new([{1, {0, 0, 0}}]),
+        [{{:fragment, :structure, {1, {0, 0, 0}}}, %{{1, {0, 0, 0}} => <<1::8>>}}]
+      )
+
+    refute VoxelRegion.World.Payloads.cached?(st3, {1, {0, 0, 0}})
+    assert VoxelRegion.World.Payloads.cached?(st3, {2, {0, 0, 0}})
+  end
 end

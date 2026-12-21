@@ -197,7 +197,7 @@ defmodule VoxelRegion.World.WindowSnapshot do
 
     view =
       state
-      |> Map.take([:cv, :seq, :source, :material_units_per_micro, :properties, :food_receipts])
+      |> Map.take([:cv, :seq, :coalesce_id, :source, :material_units_per_micro, :properties, :food_receipts])
       |> Map.merge(%{
         source_state: source_view(state.source_state, keys),
         refined: Map.take(state.refined, MapSet.to_list(cells)),
@@ -363,8 +363,9 @@ defmodule VoxelRegion.World.WindowSnapshot do
 
     view =
       state
-      |> Map.take([:cv, :seq, :source, :material_units_per_micro])
+      |> Map.take([:cv, :seq, :coalesce_id, :source, :material_units_per_micro])
       |> Map.merge(%{
+        payload_epoch: Map.take(Map.get(state, :payload_epoch, %{}), keys),
         properties: nil,
         food_receipts: %{},
         source_state: source_view(state.source_state, keys),
@@ -466,12 +467,14 @@ defmodule VoxelRegion.World.WindowSnapshot do
       |> Map.take([
         :cv,
         :seq,
+        :coalesce_id,
         :source,
         :material_units_per_micro,
         :properties,
         :food_receipts
       ])
       |> Map.merge(%{
+        payload_epoch: Map.take(Map.get(state, :payload_epoch, %{}), keys),
         source_state: source_view(state.source_state, keys),
         refined: Map.take(state.refined, MapSet.to_list(cells)),
         snapshot_geometry: geometry,

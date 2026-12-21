@@ -363,9 +363,22 @@ defmodule VoxelRegion.World.Observation do
   end
 
   # CanonicalFeed 流送快照专用紧凑属性视图：在后台发送进程直接经 Rust NIF 编码排序后的 epochs、
-  # 编码 states 并完成 PropertyBatch 尾段预编码与 zlib 压缩，彻底消除 200 万条 epochs 的平铺表分配、
-  # 跨节点 50 MB Erlang 分发拷贝，以及 Scene/Player 主 tick 循环中的同步排序冻结。
-  defp compact_property_snapshot(state, {l0_min, l0_max} = box, geometry) do
+  # 编码 states 并通过 SIMD zlib-rs 流式压缩 PropertyBatch 尾段；并发同窗同态构建经 ServeGate.coalesce 复用，
+  # 彻底消除 200 万条 epochs 平铺分配、34 MiB 展平拷贝与多人重复压缩。
+  defp compact_property_snapshot(state, box, geometry) do
+    build = fn -> build_compact_property_snapshot(state, box, geometry) end
+
+    case Map.get(state, :coalesce_id) do
+      nil ->
+        build.()
+
+      id ->
+        dyn_hash = :erlang.phash2({state.damage, state.anima, state.pending_casts}, 0x1_0000_0000)
+        VoxelRegion.ServeGate.coalesce({:property_batch, id, box, state.seq, dyn_hash}, build)
+    end
+  end
+
+  defp build_compact_property_snapshot(state, {l0_min, l0_max} = box, geometry) do
     context = property_context(state)
     {states, state_count} = encode_compact_property_states(state, box, geometry)
     {epoch_count, epochs_bin} = VoxelRegion.EpochChunk.encode_wire(state.epochs, box)
@@ -381,23 +394,26 @@ defmodule VoxelRegion.World.Observation do
       )
 
     payload =
-      Codec.encode_property_batch_payload(%{
-        transaction_seq: state.seq,
-        l0_min: l0_min,
-        l0_max_exclusive: l0_max,
-        complete: 1,
-        hp_enabled: if(context.hp_enabled, do: 1, else: 0),
-        digest: context.digest,
-        thermal_enabled: if(context.thermal_enabled, do: 1, else: 0),
-        ambient_kelvin: context.ambient_kelvin,
-        epochs: epochs_bin,
-        states: states,
-        protection: Codec.encode_protection(projected.protection),
-        structures: Codec.encode_structures(projected.structures),
-        casts: Codec.encode_casts(projected.casts),
-        structure_states: <<>>,
-        bursts: <<>>
-      })
+      Codec.encode_property_batch_payload(
+        %{
+          transaction_seq: state.seq,
+          l0_min: l0_min,
+          l0_max_exclusive: l0_max,
+          complete: 1,
+          hp_enabled: if(context.hp_enabled, do: 1, else: 0),
+          digest: context.digest,
+          thermal_enabled: if(context.thermal_enabled, do: 1, else: 0),
+          ambient_kelvin: context.ambient_kelvin,
+          epochs: epochs_bin,
+          states: states,
+          protection: Codec.encode_protection(projected.protection),
+          structures: Codec.encode_structures(projected.structures),
+          casts: Codec.encode_casts(projected.casts),
+          structure_states: <<>>,
+          bursts: <<>>
+        },
+        &VoxelRegion.ProjectionNative.zlib_compress_iodata/2
+      )
 
     states_bytes = Enum.reduce(states, 0, &(byte_size(&1) + &2))
     body_bytes = byte_size(epochs_bin) + states_bytes

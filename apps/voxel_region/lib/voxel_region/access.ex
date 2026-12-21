@@ -159,6 +159,7 @@ defmodule VoxelRegion.Access do
     prefab_loaded: :simulation,
     prefab_ready: :simulation,
     prefab_known: :simulation,
+    window_payloads: :simulation,
     window_finished: :simulation,
     window_geometry: :simulation,
     simulation_windows: :simulation,

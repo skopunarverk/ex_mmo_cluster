@@ -22,6 +22,10 @@ defmodule VoxelRegion.ProjectionNative do
           {non_neg_integer(), non_neg_integer(), binary()}
   def zlib_md5_iodata(_iodata, _max_bytes), do: :erlang.nif_error(:nif_not_loaded)
 
+  @doc "单趟流式遍历 iodata，以 SIMD zlib-rs level 2（deflate_fast）压缩为 RFC-1950 二进制（无平铺拷贝、无 MD5）；超出 `max_bytes` 显式抛出 `ArgumentError`。"
+  @spec zlib_compress_iodata(iodata(), non_neg_integer()) :: binary()
+  def zlib_compress_iodata(_iodata, _max_bytes), do: :erlang.nif_error(:nif_not_loaded)
+
   @doc "对已接纳的规范 `SkinField` CSR 做稀疏增删改并按首次使用序重建贴图池，与 `Payload.terrain_raw/2` 逐字节一致。"
   def patch_skin_field(_old_ext, _rows, _xs, _faces, _masks, _bases, _fmi, _maps, _patches),
     do: :erlang.nif_error(:nif_not_loaded)

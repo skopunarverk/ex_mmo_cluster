@@ -428,4 +428,40 @@ defmodule SceneServer.Movement.WorldProfileSceneTest do
     assert :ok = Scene.leave(scene, id2)
     assert :ok = Scene.leave(scene, id3)
   end
+
+  test "无 world_profile 时显式 max_players 生效并支持超过探针数的并发入场" do
+    source = start_supervised!({TestSource, floor_snapshot()})
+    clock = :atomics.new(1, signed: true)
+
+    scene =
+      start_supervised!(
+        {Scene,
+         [
+           scene_id: 4,
+           scene_epoch: 1,
+           world_ref: source,
+           world_api: TestSource,
+           config: scene_config(),
+           clock: {TestClock, clock},
+           body_store: {EphemeralStore, []},
+           max_players: 5
+         ]}
+      )
+
+    await(fn -> Scene.observe(scene).initialized end)
+
+    # scene_config() 仅含 2 个出生探针；显式 max_players: 5 须放行 5 人（探针取模复用）并拒绝第 6 人
+    ids =
+      for n <- 1..6,
+          do: %Session.Identity{session_epoch: n, scene_id: 4, scene_epoch: 1}
+
+    for {id, idx} <- Enum.with_index(Enum.take(ids, 5), 1) do
+      assert {:ok, _} = Scene.join(scene, id, %{id: 2000 + idx, kind: "player"}, self())
+    end
+
+    assert {:error, :closed} =
+             Scene.join(scene, List.last(ids), %{id: 2006, kind: "player"}, self())
+
+    for id <- Enum.take(ids, 5), do: assert(:ok = Scene.leave(scene, id))
+  end
 end

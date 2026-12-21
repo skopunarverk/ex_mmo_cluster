@@ -1205,8 +1205,17 @@ defmodule VoxelRegion.World.Pages do
       liquid_active: for({{:chunk, :liquid_active, _}, cells} <- units, cell <- cells, into: MapSet.new(), do: cell),
       sources: for({{:chunk, :sources, _}, cells} <- units, kv <- cells, into: %{}, do: kv)}
     state = %{state | pages: remember_loaded(state.pages, loaded)}
-    # 只有真装入了内容的页才可能让此前按 baseline 物化的缓存过时（PG 无行 = 从未编辑 = baseline）；按批汇总去重后再失效。
-    filled = for {unit, _} <- units, uniq: true, do: unit_key(unit)
+    # 只有真装入了影响区域载荷字节的单元才可能让此前按缺页物化的缓存过时：
+    # L0 几何/覆写/液体/身份只失效 L0；粗层片段与覆写只失效对应单层级；纯属性/元数据块零失效。
+    filled =
+      Enum.reduce(units, MapSet.new(fine_keys), fn {unit, _}, acc ->
+        case payload_invalidation_key(unit) do
+          nil -> acc
+          key -> MapSet.put(acc, key)
+        end
+      end)
+      |> MapSet.to_list()
+
     state = invalidate_keys(state, filled)
     {Map.merge(state, %{page_dirty: dirty, owners_touched: touched, written: written}), new_instances, loaded_rows}
   end
@@ -1217,6 +1226,16 @@ defmodule VoxelRegion.World.Pages do
 
   defp adopt_unit?(_state, wanted, {:chunk, _, chunk}), do: MapSet.member?(wanted, {0, chunk_region(chunk)})
   defp adopt_unit?(_state, wanted, {:page, _, key}), do: MapSet.member?(wanted, key)
+
+  defp payload_invalidation_key({:chunk, seg, chunk})
+       when seg in [:overlay, :refined, :attachments, :liquid_units, :macro_owners],
+       do: {0, chunk_region(chunk)}
+
+  defp payload_invalidation_key({:page, :identity, {0, region}}), do: {0, region}
+  defp payload_invalidation_key({:page, :base, key}), do: key
+  defp payload_invalidation_key({:page, :coarse_overlay, key}), do: key
+  defp payload_invalidation_key({:fragment, _, {level, page}}), do: {level, coarse_region(level, page)}
+  defp payload_invalidation_key(_unit), do: nil
 
   defp unit_key({:chunk, _, chunk}), do: {0, chunk_region(chunk)}
   defp unit_key({:fragment, _, {_, page}}), do: {0, page}
@@ -1313,7 +1332,7 @@ defmodule VoxelRegion.World.Pages do
       sources: Map.merge(r.sources || %{}, loaded.sources)}}
   end
 
-  # 新驻留页及其邻页的载荷缓存可能是装页前按缺页物化的：批量展开去重后再清缓存，空缓存且无在途任务时跳过粗层展开。
+  # 新驻留页及其同层 1 格 ring 邻页的载荷缓存可能是装页前按缺页物化的：按真实层级精确失效，绝不跨层误清 L1–L5。
   defp invalidate_keys(state, []), do: state
 
   defp invalidate_keys(state, keys) do
@@ -1338,35 +1357,19 @@ defmodule VoxelRegion.World.Pages do
         end
 
       true ->
-        {cache_keys, liquid_regions} =
-          Enum.reduce(keys, {MapSet.new(), MapSet.new()}, fn
-            {0, page} = key, {ck, lr} ->
-              coarse = for level <- 1..@max_level, do: {level, coarse_region(level, page)}
-              expanded = expand([key | coarse])
-              ck = Enum.into(expanded, ck)
+        expanded = expand(keys)
+        state = Enum.reduce(expanded, state, &Payloads.cache_delete(&2, &1))
 
-              lr =
-                if has_liquid do
-                  Enum.reduce(expanded, lr, fn
-                    {0, coord}, acc -> MapSet.put(acc, coord)
-                    _, acc -> acc
-                  end)
-                else
-                  lr
-                end
+        if has_liquid do
+          liquid_regions = for {0, coord} <- expanded, do: coord
 
-              {ck, lr}
-
-            key, {ck, lr} ->
-              {Enum.into(expand([key]), ck), lr}
-          end)
-
-        state = Enum.reduce(cache_keys, state, &Payloads.cache_delete(&2, &1))
-
-        if MapSet.size(liquid_regions) == 0 do
-          state
+          if liquid_regions == [] do
+            state
+          else
+            %{state | liquid_adopted: Map.drop(state.liquid_adopted, liquid_regions)}
+          end
         else
-          %{state | liquid_adopted: Map.drop(state.liquid_adopted, MapSet.to_list(liquid_regions))}
+          state
         end
     end
   end

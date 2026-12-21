@@ -1491,6 +1491,9 @@ defmodule VoxelRegion.World do
           source: source,
           source_state: source_state,
           cv: cv,
+          # 本 World 实例的 singleflight 作用域与按区域内容失效递增的版本号（SSOT：Payloads.cache_delete/2）。
+          coalesce_id: make_ref(),
+          payload_epoch: %{},
           decoded: %{},
           decoded_lru: DecodedCache.new(decoded_limit),
           region_bases: %{},
@@ -1934,6 +1937,7 @@ defmodule VoxelRegion.World do
     :body_contact,
     :structure_contact_load,
     :interactions_since,
+    :window_payloads,
     :window_geometry,
     :window_finished,
     :simulation_windows
@@ -1946,6 +1950,7 @@ defmodule VoxelRegion.World do
     :page_stage,
     :page_commit,
     :page_yield,
+    :window_payloads,
     :window_geometry,
     :window_finished,
     :simulation_windows,
@@ -3228,7 +3233,9 @@ defmodule VoxelRegion.World do
 
     {ref, served} =
       case job.input do
-        input when is_tuple(input) and elem(input, 0) in [:encode, :encode_with_bases, :read_source, :decode_and_encode] ->
+        input
+        when is_tuple(input) and
+               elem(input, 0) in [:coalesce, :encode, :encode_with_bases, :read_source, :decode_and_encode] ->
           VoxelRegion.World.PageLoad.capture_payload(served, token, {item.level, item.region})
 
         _ ->
@@ -3376,6 +3383,16 @@ defmodule VoxelRegion.World do
     call_canonical_snapshot(box, pid, request, include_chunks, opts, MapSet.new(), from, state)
   end
 
+  defp call({:window_payloads, token, payloads}, {feed, _}, state) do
+    state =
+      case Map.get(state.canonical_snapshots, token) do
+        %{feed: ^feed} = job -> accept_window_payloads(state, job, payloads)
+        _ -> state
+      end
+
+    {:reply, :ok, state}
+  end
+
   defp call({:window_finished, token, result, payloads}, {feed, _}, state) do
     case Map.pop(state.canonical_snapshots, token) do
       {nil, _} ->
@@ -3383,32 +3400,11 @@ defmodule VoxelRegion.World do
 
       {%{feed: ^feed} = job, jobs} ->
         delete_snapshot_views(state, token)
-        # 只拒绝构建期间被原载荷失效入口撤销的区域；无关事务不能让整窗缓存永远无法回填。
-        checked_liquid = Map.get(job, :liquid_checked, MapSet.new())
 
         state =
-          if result == :ok do
-            Enum.reduce(payloads, state, fn {key, {bytes, header}}, acc ->
-              if MapSet.member?(job.payload_keys, key) and VoxelRegion.World.Pages.resident?(acc, key)
-                   and not Payloads.cached?(acc, key) do
-                acc = Payloads.cache_put(acc, key, bytes, header)
-
-                case key do
-                  {0, region} ->
-                    if MapSet.member?(checked_liquid, region) and Map.has_key?(acc.liquid_adopted, region),
-                      do: Payloads.mark_liquid_checked(acc, region),
-                      else: acc
-
-                  _ ->
-                    acc
-                end
-              else
-                acc
-              end
-            end)
-          else
-            state
-          end
+          if result == :ok,
+            do: accept_window_payloads(state, job, payloads),
+            else: state
 
         state =
           if result == :ok,
@@ -5289,6 +5285,30 @@ defmodule VoxelRegion.World do
   defp delete_snapshot_views(state, token) do
     :ets.delete(state.snapshot_ets, {token, :collision})
     :ets.delete(state.snapshot_ets, {token, :properties})
+  end
+
+  # 只拒绝构建期间被原载荷失效入口撤销的区域；无关事务不能让整窗缓存永远无法回填。
+  defp accept_window_payloads(state, job, payloads) do
+    checked_liquid = Map.get(job, :liquid_checked, MapSet.new())
+
+    Enum.reduce(payloads, state, fn {key, {bytes, header}}, acc ->
+      if MapSet.member?(job.payload_keys, key) and VoxelRegion.World.Pages.resident?(acc, key) and
+           not Payloads.cached?(acc, key) do
+        acc = Payloads.cache_put(acc, key, bytes, header)
+
+        case key do
+          {0, region} ->
+            if MapSet.member?(checked_liquid, region) and Map.has_key?(acc.liquid_adopted, region),
+              do: Payloads.mark_liquid_checked(acc, region),
+              else: acc
+
+          _ ->
+            acc
+        end
+      else
+        acc
+      end
+    end)
   end
 
   defp resident_count(%{resident: :all}), do: :all
