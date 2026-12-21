@@ -842,7 +842,7 @@ defmodule VoxelRegion.World.Thermal do
     contacts = for {_, %{body: body}} <- structures, cell <- Semblance.span(body), into: %{}, do: {cell, nil}
     contacts = for {_, b} <- state.bodies, {kind, _key, cell, _g} <- b.contacts, kind in [:node, :wet], into: contacts,
       do: {cell, nil}
-    plan = ThermalWork.plan(state.thermal_work, Map.merge(contacts, state.thermal.sources), powers, state.damage)
+    plan = ThermalWork.plan(state.thermal_work, Map.merge(contacts, state.thermal.sources), powers, state.damage, state.shard_bounds)
     neighborhood_done = System.monotonic_time(:microsecond)
 
     {geometry, state} = Enum.reduce(plan.missing, {plan.geometry, state}, &thermal_cell/2)
@@ -1394,7 +1394,15 @@ defmodule VoxelRegion.World.Thermal do
   # 计划只列出尚缺视线的格与需要核对伙伴的种子（精确域内旧种子的伙伴已在域内）。
   defp sight_domain(state, plan, geometry) do
     {state, sights} = Enum.reduce(plan.sightless, {state, state.thermal_work.sights}, &cell_sights(&1, &2, geometry))
-    extra = MapSet.difference(VoxelRegion.ThermalRadiation.partners(sights, plan.fresh), plan.cells)
+
+    extra =
+      VoxelRegion.ThermalRadiation.partners(sights, plan.fresh)
+      |> MapSet.difference(plan.cells)
+      |> then(fn cells ->
+        if state.shard_bounds == nil,
+          do: cells,
+          else: MapSet.filter(cells, &VoxelRegion.ShardBounds.owns_cell?(state.shard_bounds, &1))
+      end)
     missing = MapSet.reject(extra, &Map.has_key?(geometry, &1))
     {geometry, state} = Enum.reduce(missing, {geometry, state}, &thermal_cell/2)
     {state, sights} = Enum.reduce(extra, {state, sights}, &cell_sights(&1, &2, geometry))

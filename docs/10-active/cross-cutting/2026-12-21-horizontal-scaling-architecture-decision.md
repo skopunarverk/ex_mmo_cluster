@@ -222,8 +222,8 @@ flowchart TB
      - 全程所有 `M1 ack_applied` 非零误差帧数 **`0`**，`server_errors = 0`；
    - 东片（`青岚市集 · 东 12 · 南 32 · 516m`，`FPS 189`）与西片（`西门拓荒区 · 西 7 · 南 32 · 518m`，`FPS 135`）前后实机 D3D12 视口截图均已读图确认渲染完整、接缝无破洞，且包含真实施法扣能（`5,000 → 4,989 kJ`）闭环。
 
-### 5.5 未验证项与残余风险
+### 5.5 已收口边界项与当前残余风险
 
-1. `:operator` 运维原始单格写（`VoxelRegion.World.apply_edit/3`）当前未加 `ShardBounds` 越界拦阻（玩家交互与 HTTP `ShardRouter` 已按归属分片路由），后续如需运维直连容错可按需在写入口补单点边界断言；
+1. **已收口（SSOT 分片写边界守门）**：已在 `VoxelRegion.World.Log.append_journal/3` 唯一提交入口接入 `ShardBounds.owns_cell?/2` 写集校验（越界统一返回 `{:error, :outside_shard}`，覆盖 `apply_edit` / `apply_edits` / `place_core` / 工具挖建 / 施法等全部写路径；未分片世界零额外开销），并同步把 `Liquids.advance_liquid/4` 侧流与 `ThermalWork.plan/5` + `Thermal.sight_domain/3` 热域扩张裁切至本分片边界；`world_sharding_and_halo_test.exs` + `access_test.exs`（15/15）与全仓 `--warnings-as-errors` 全绿通过；
 2. 当前双 `WorldShard` 实机验证运行在单容器多监督树（同节点），跨物理主机多 BEAM 节点分布式互连（远端 Erlang Distribution + 跨机 Halo 延迟）及持续高并发跨缝体素改写下的 `CoarseAggregator` L4–L5 周期落盘，待上线多机演练阶段复测；
-3. 两仓成果目前完整隔离在分支 `dyzdyz010/zone-sharding`，合入主线 `master`/`main` 与构建正式上线镜像前需用户确认。
+3. 两仓成果目前完整隔离在分支 `dyzdyz010/zone-sharding`，正与本机混合部署会话协同整合分片拓扑、数据迁移与上线发版流程。

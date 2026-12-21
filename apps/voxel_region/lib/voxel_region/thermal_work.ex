@@ -117,7 +117,7 @@ defmodule VoxelRegion.ThermalWork do
   end
 
   @doc "合并活动种子，选择六邻域、已知辐射视线伙伴及缺失几何；返回值交 owner 读取本次 canonical 摘要。"
-  def plan(work, sources, powers, damage) do
+  def plan(work, sources, powers, damage, shard_bounds \\ nil) do
     electric =
       for {key, _} <- powers,
           cell <-
@@ -157,25 +157,30 @@ defmodule VoxelRegion.ThermalWork do
       complete and work.seeds != nil and MapSet.subset?(work.seeds, seeds) ->
         # 同一提交内种子只增：旧域不变，只按新增种子扩张；与整域重算得到同一集合。
         delta = MapSet.difference(seeds, work.seeds)
-        grown = MapSet.difference(expand(delta, work.sights), work.cells)
+        grown = MapSet.difference(expand(delta, work.sights, shard_bounds), work.cells)
         missing = missing(grown, work.geometry)
 
         %{seeds: seeds, cells: MapSet.union(work.cells, grown), missing: missing, grown: grown, exact: true,
           fresh: delta, sightless: grown, geometry: work.geometry, burning: burning_rows}
 
       true ->
-        cells = expand(seeds, work.sights)
+        cells = expand(seeds, work.sights, shard_bounds)
         %{seeds: seeds, cells: cells, missing: missing(cells, work.geometry), grown: nil, exact: true,
           fresh: seeds, sightless: cells, burning: burning_rows,
           geometry: work.geometry}
     end
   end
 
-  defp expand(seeds, sights) do
-    seeds
-    |> Enum.flat_map(&[&1 | Thermal.neighbors(&1)])
-    |> MapSet.new()
-    |> MapSet.union(ThermalRadiation.partners(sights, seeds))
+  defp expand(seeds, sights, shard_bounds) do
+    expanded =
+      seeds
+      |> Enum.flat_map(&[&1 | Thermal.neighbors(&1)])
+      |> MapSet.new()
+      |> MapSet.union(ThermalRadiation.partners(sights, seeds))
+
+    if shard_bounds == nil,
+      do: expanded,
+      else: MapSet.filter(expanded, &VoxelRegion.ShardBounds.owns_cell?(shard_bounds, &1))
   end
 
   defp missing(cells, geometry), do: MapSet.reject(cells, &Map.has_key?(geometry, &1))

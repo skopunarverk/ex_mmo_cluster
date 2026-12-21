@@ -50,15 +50,30 @@ defmodule VoxelRegion.World.Log do
   @doc """
   按已备好的日志表示追加；实时落体帧、待施放与操作反馈只随本次广播。
 
-  这是唯一的提交入口，也是授权的第二个执行点：先对本笔写集做 `VoxelRegion.Access.authorize_writes/3`，
-  被拒时不落库、返回 `{:error, :protected_region}`，调用方照常回复 `before`。写集 = 写入口登记的宏格（`Pages.wrote/2`）
-  加上本笔属性行作用的宏格。新的写操作只要经写入口改格、经这里提交，就自动受检查。
+  这是唯一的提交入口，也是权威写边界的统一执行点：
+  1. 若当前 `WorldShard` 启用了 `shard_bounds`，先校验本笔写集全部落在本分片内，否则拒绝并返回 `{:error, :outside_shard}`（杜绝跨片双写脑裂）；
+  2. 再做 `VoxelRegion.Access.authorize_writes/3`，被拒时不落库、返回 `{:error, :protected_region}`，调用方照常回复 `before`。
+  写集 = 写入口登记的宏格（`Pages.wrote/2`）加上本笔属性行作用的宏格。新的写操作只要经写入口改格、经这里提交，就自动受检查。
   """
   def append_journal(%{log: {backend, handle}} = state, journal, principal) do
     journal = VoxelRegion.CharacterBridge.filter_overlay_txn(state, journal)
 
-    with :ok <- VoxelRegion.Access.authorize_writes(principal, state.protection, fn -> write_set(state, journal) end),
+    with {:ok, cells_fn} <- authorize_shard_writes(state, journal),
+         :ok <- VoxelRegion.Access.authorize_writes(principal, state.protection, cells_fn),
       do: backend.append(handle, Map.drop(journal, @broadcast_only))
+  end
+
+  defp authorize_shard_writes(%{shard_bounds: nil} = state, journal),
+    do: {:ok, fn -> write_set(state, journal) end}
+
+  defp authorize_shard_writes(%{shard_bounds: bounds} = state, journal) do
+    set = write_set(state, journal)
+
+    if Enum.all?(set, &VoxelRegion.ShardBounds.owns_cell?(bounds, &1)) do
+      {:ok, fn -> set end}
+    else
+      {:error, :outside_shard}
+    end
   end
 
 

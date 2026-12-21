@@ -343,6 +343,61 @@ defmodule VoxelRegion.WorldShardingAndHaloTest do
     assert Payload.material(dec_w3, {1, 1, 1}) == 11
   end
 
+  test "SSOT 分片写边界守门：越界单格/批量/玩家落体统一在提交入口拒单且不递增 seq，热域不越缝扩张", %{
+    root: root,
+    b2: b2
+  } do
+    # 东片边界为 rx_min = 8（即 x >= 512）；x = 511 属于西片。
+    w2 =
+      start_supervised!(
+        Supervisor.child_spec(
+          {World,
+           source: TestSupport.Source,
+           root: Path.join(root, "shard2"),
+           observer: self(),
+           name: nil,
+           log: OverlayLog.File,
+           shard_id: "shard_east",
+           shard_bounds: b2},
+          id: :ssot_guard_w2
+        )
+      )
+
+    assert World.seq(w2) == 0
+
+    # 1. 越界单格写显式拒绝 :outside_shard，seq 不变。
+    assert {:error, :outside_shard} = World.apply_edit(w2, :operator, {511, 2, 2}, 11)
+    assert World.seq(w2) == 0
+
+    # 2. 跨缝批量写（含片内格 + 片外格）原子拒单，片内格 {512, 3, 3} 也不得部分提交。
+    assert {:error, :outside_shard} =
+             World.apply_edits(w2, :operator, [{{512, 3, 3}, 11}, {{511, 3, 3}, 11}])
+
+    assert World.seq(w2) == 0
+    assert decode_region_cell(w2, 0, {8, 0, 0}, {512, 3, 3}) == 0
+
+    # 3. 玩家站在东片边界伸手往西片放块（place_core）同样被同一提交入口拒绝，绝不双写脑裂。
+    assert {:error, :outside_shard} = World.place_core(w2, %{cid: 77}, {511, 4, 4}, 11)
+    assert World.seq(w2) == 0
+
+    # 4. 片内合法写照常提交。
+    assert {:ok, 1} = World.apply_edit(w2, :operator, {512, 2, 2}, 19)
+    assert decode_region_cell(w2, 0, {8, 0, 0}, {512, 2, 2}) == 19
+
+    # 5. 热域邻域扩张不跨越分片边界（避免贴缝燃烧向对片写 damage 行触发提交失败）。
+    plan =
+      VoxelRegion.ThermalWork.plan(
+        VoxelRegion.ThermalWork.new(),
+        %{{512, 2, 2} => %{power_w: 100.0, remaining_j: 1000.0}},
+        %{},
+        %{},
+        b2
+      )
+
+    assert MapSet.member?(plan.cells, {512, 2, 2})
+    refute MapSet.member?(plan.cells, {511, 2, 2})
+  end
+
   defp decode_region_cell(world, level, region, cell) do
     local = Payload.local(region, cell)
     decode_region_local(world, level, region, local)

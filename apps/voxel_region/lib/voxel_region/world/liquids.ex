@@ -769,9 +769,24 @@ defmodule VoxelRegion.World.Liquids do
     config=state.properties.liquid
     threshold=if Phase.liquid?(material),do: {:wetting,Map.get(config,"side_threshold_units",0)},
       else: {:repose,state.properties.materials[material]["loose_threshold_units"]}
-    # 下落留在同一列（同一持有者）；侧流不跨受保护区域边界。
-    connected = if not Protection.empty?(state.protection),
-      do: fn a, b -> Protection.same_holder?(state.protection, a, b) end
+    # 下落留在同一列（同一持有者）；侧流不跨受保护区域边界与分片边界（跨片水量经 Halo 守恒转移）。
+    connected =
+      case {not Protection.empty?(state.protection), state.shard_bounds} do
+        {false, nil} ->
+          nil
+
+        {true, nil} ->
+          fn a, b -> Protection.same_holder?(state.protection, a, b) end
+
+        {false, bounds} ->
+          fn _a, b -> VoxelRegion.ShardBounds.owns_cell?(bounds, b) end
+
+        {true, bounds} ->
+          fn a, b ->
+            Protection.same_holder?(state.protection, a, b) and
+              VoxelRegion.ShardBounds.owns_cell?(bounds, b)
+          end
+      end
     {changes,stages}=Liquid.step_transfers(water,state.liquid_bounds,liquid_capacity(state),
       config["gravity_units_per_step"],config["side_units_per_step"],&Map.get(open,&1,false),
       threshold,active,connected)
