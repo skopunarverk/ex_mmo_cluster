@@ -58,6 +58,8 @@ defmodule VoxelRegion.CollisionStream do
     state = %{
       authority: authority,
       active_authority: authority,
+      previous_authority: nil,
+      switching_authority: false,
       owner: owner,
       owner_monitor: owner_monitor,
       cursor: 0,
@@ -144,8 +146,14 @@ defmodule VoxelRegion.CollisionStream do
     end
   end
 
+  def handle_info({:canonical_window_properties, _ref, _properties, _box}, %{switching_authority: true} = state),
+    do: {:noreply, state}
+
   def handle_info({:canonical_window_properties, _ref, properties, box}, state),
     do: {:noreply, emit(state, {:window_properties, properties, box})}
+
+  def handle_info({:canonical_delta, _delta}, %{switching_authority: true} = state),
+    do: {:noreply, state}
 
   def handle_info({:canonical_delta, delta}, state), do: {:noreply, emit(state, delta)}
   def handle_info({:source_result, :ok}, state), do: {:noreply, state}
@@ -170,6 +178,8 @@ defmodule VoxelRegion.CollisionStream do
     nil = state.worker
     ref = make_ref()
     target_authority = resolve_window_authority(state.authority, box)
+    switching? = target_authority != state.active_authority
+    previous_authority = if switching?, do: state.active_authority, else: nil
 
     Logger.info(
       "voxel_window_stage stage=stream_request request=#{inspect(ref)} pid=#{inspect(self())} owner=#{inspect(state.owner)} box=#{inspect(box)} at_us=#{System.system_time(:microsecond)}"
@@ -177,7 +187,16 @@ defmodule VoxelRegion.CollisionStream do
 
     # 登记回执到达才启动读取，但本进程不阻塞等待 World：seal 的接纳屏障仍可及时完成。
     World.request_simulation_windows(target_authority, windows, ref)
-    %{state | box: box, active_authority: target_authority, worker: {ref, :simulation}, simulation_windows: windows}
+
+    %{
+      state
+      | box: box,
+        active_authority: target_authority,
+        previous_authority: previous_authority,
+        switching_authority: switching?,
+        worker: {ref, :simulation},
+        simulation_windows: windows
+    }
   end
 
   defp publish_windows(%{simulation_windows: windows} = state, windows), do: state
@@ -188,7 +207,8 @@ defmodule VoxelRegion.CollisionStream do
   end
 
   defp send_window(state,snapshot,ref,started) do
-    state = emit(%{state | worker: nil}, {:window, snapshot})
+    state =
+      emit(%{state | worker: nil, switching_authority: false, previous_authority: nil}, {:window, snapshot})
 
     Logger.info(
       "voxel_window_stage stage=stream_sent request=#{inspect(ref)} pid=#{inspect(self())} cursor=#{state.cursor} at_us=#{System.system_time(:microsecond)} elapsed_us=#{System.monotonic_time(:microsecond) - started}"
@@ -200,11 +220,23 @@ defmodule VoxelRegion.CollisionStream do
   defp begin_snapshot(state, ref) do
     receiver = self()
     authority = state.active_authority
+    previous_authority = state.previous_authority
     box = state.box
     deferred = state.cursor > 0
 
     {_, monitor} =
       Node.spawn_monitor(node(authority), fn ->
+        if previous_authority != nil do
+          unsub_ref = make_ref()
+          World.unsubscribe_canonical(previous_authority, receiver, self(), unsub_ref)
+
+          receive do
+            {:unsubscribed_canonical, ^unsub_ref} -> :ok
+          after
+            30_000 -> :ok
+          end
+        end
+
         result =
           World.canonical_snapshot_and_subscribe(authority, box, receiver, ref, true,
             compact_property_batch: true, defer_properties: deferred

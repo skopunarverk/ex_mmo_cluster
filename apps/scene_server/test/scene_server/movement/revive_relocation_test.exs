@@ -896,4 +896,34 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
     assert :sys.get_state(p).revive == nil
     revived(p)
   end
+
+  @tag :cross_shard_window
+  test "流送：普通入场 Player 首次收到跨分片 CollisionWindow（snap_shard != prev）不抛 KeyError，重锚 seq 并随 seal 保留 stream_shard_id" do
+    {ctx, p, start} = walk(setup_scene(1))
+    st = :sys.get_state(p)
+    {_, %{l0_box: box}} = hd(st.window_domains)
+    cross_snap = %{snapshot(box) | shard_id: 2, transaction_seq: 42}
+
+    send(p, {:collision_stream, st.stream, st.stream_cursor + 1, {:window, cross_snap}})
+
+    wait(fn ->
+      Process.alive?(p) and Player.observe(p).collision_window_build == :ready
+    end)
+
+    step(ctx, p, 13, 0)
+
+    assert_receive {:reliable, _, :voxel,
+                    %Voxel.CollisionWindow{shard_id: 2, transaction_seq: 42}},
+                   2_000
+
+    after_state = :sys.get_state(p)
+    assert after_state.stream_shard_id == 2
+    assert after_state.queued_seq == 42
+    assert after_state.updates.shard_id == 2
+
+    :sys.replace_state(p, &%{&1 | transfer: :requested})
+    assert {:ok, cut} = Player.seal(p, start.identity)
+    assert cut.stream_shard_id == 2
+    assert cut.shard_id == 2
+  end
 end

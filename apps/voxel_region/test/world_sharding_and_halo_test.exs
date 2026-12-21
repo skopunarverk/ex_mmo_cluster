@@ -490,6 +490,24 @@ defmodule VoxelRegion.WorldShardingAndHaloTest do
     assert ShardRouter.servers_overlapping_box({{0, 2900, 0}, {200, 3100, 200}}, w1) == [w1]
     assert ShardRouter.servers_overlapping_box({{1400, 2900, 1400}, {1800, 3100, 1800}}, w1) == [w2]
     assert ShardRouter.servers_overlapping_box({{450, 2900, 0}, {580, 3100, 200}}, w1) == [w1, w2]
+
+    # 5. CollisionStream 跨分片切窗（西片 -> 东片）后，旧分片写入不得再投递旧 seq delta，新分片写入正常投递。
+    west_box = {{0, 0, 0}, {1, 1, 1}}
+    east_box = {{8, 0, 0}, {9, 1, 1}}
+    {:ok, stream} = VoxelRegion.CollisionStream.start(w1, self(), self(), west_box)
+    assert_receive {:collision_stream, ^stream, c1, {:window, snap1}}, 5_000
+    assert snap1.shard_id == b1.shard_code
+    VoxelRegion.CollisionStream.acknowledge(stream, c1)
+
+    VoxelRegion.CollisionStream.window(stream, east_box, [east_box])
+    assert_receive {:collision_stream, ^stream, c2, {:window, snap2}}, 5_000
+    assert snap2.shard_id == b2.shard_code
+    VoxelRegion.CollisionStream.acknowledge(stream, c2)
+
+    assert {:ok, 4} = World.apply_edit(w1, :operator, {22, 2, 2}, 11)
+    assert {:ok, 3} = World.apply_edit(w2, :operator, {521, 2, 2}, 24)
+    assert_receive {:collision_stream, ^stream, _c3, %MmoContracts.Voxel.CanonicalDelta{transaction_seq: 3}}, 5_000
+    refute_receive {:collision_stream, ^stream, _, %MmoContracts.Voxel.CanonicalDelta{transaction_seq: 4}}, 150
   end
 
   defp decode_region_cell(world, level, region, cell) do

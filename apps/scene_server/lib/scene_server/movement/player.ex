@@ -40,6 +40,7 @@ defmodule SceneServer.Movement.Player do
   @stream_fields [
     :stream,
     :stream_cursor,
+    :stream_shard_id,
     :window_domains,
     :requested_window,
     :window_pending,
@@ -398,8 +399,10 @@ defmodule SceneServer.Movement.Player do
         private_timeline: false,
         queued_seq: 0,
         resume_pending: false,
+        shard_id: Keyword.get(opts, :shard_id, 0),
         stream: nil,
         stream_cursor: 0,
+        stream_shard_id: Keyword.get(opts, :shard_id, 0),
         window_domains: [],
         requested_window: nil,
         window_pending: false,
@@ -495,14 +498,14 @@ defmodule SceneServer.Movement.Player do
           |> InputSlots.with_ready_timeout(Map.get(cut, :transfer_ready_timeout_ms))
 
         target_shard = Keyword.get(opts, :shard_id, Map.get(cut, :shard_id, 0))
-        source_shard = Map.get(cut, :shard_id, 0)
+        source_stream_shard = Map.get(cut, :stream_shard_id, Map.get(cut, :shard_id, 0))
 
         imported =
           Map.merge(state, %{
             state: cut.state,
             baseline: {cut.transaction_seq, cut.simulation_revision},
             shard_id: target_shard,
-            stream_shard_id: source_shard,
+            stream_shard_id: source_stream_shard,
             ready: true,
             clock_ready: true,
             slots: imported_slots,
@@ -538,9 +541,9 @@ defmodule SceneServer.Movement.Player do
               do: nil,
               else: SceneServer.Movement.FloatingIslandBridge.attach(opts)
 
-          source_shard = Map.get(cut, :shard_id, 0)
+          source_stream_shard = Map.get(cut, :stream_shard_id, Map.get(cut, :shard_id, 0))
 
-          if state.shard_id != source_shard do
+          if state.shard_id != source_stream_shard do
             # 跨 WorldShard 移交：不复用旧分片的 CollisionStream，立即按当前坐标连向目标 WorldShard 拉取新窗并切换后续增量流。
             box = CollisionStream.box(cut.state.position, state.config.streaming_radius)
 
@@ -1728,10 +1731,9 @@ defmodule SceneServer.Movement.Player do
 
       {:window, snapshot} ->
         snap_shard = Map.get(snapshot, :shard_id, 0)
-        prev_stream_shard = Map.get(state, :stream_shard_id, Map.get(state, :shard_id, 0))
 
         state =
-          if snap_shard != prev_stream_shard do
+          if snap_shard != state.stream_shard_id do
             %{state | queued_seq: snapshot.transaction_seq, stream_shard_id: snap_shard}
           else
             state
@@ -1801,9 +1803,10 @@ defmodule SceneServer.Movement.Player do
               | state: spawned,
                 simulation_tick: tick,
                 simulation_revision: updates.revision,
-                baseline: {snapshot.transaction_seq, updates.revision}
+                baseline: {snapshot.transaction_seq, updates.revision},
+                shard_id: shard_id,
+                stream_shard_id: shard_id
             }
-            |> Map.put(:shard_id, shard_id)
 
             reliable(state, :control, %Session.SessionStart{
               identity: state.identity,
@@ -2173,7 +2176,7 @@ defmodule SceneServer.Movement.Player do
         transaction_seq: state.updates.transaction_seq,
         published_tick: state.tick,
         timeline_origin_us: Clock.origin_us(state),
-        shard_id: Map.get(state, :shard_id, 0),
+        shard_id: state.updates.shard_id,
         collision_checkpoint: checkpoint
       })
 
@@ -3943,7 +3946,7 @@ defmodule SceneServer.Movement.Player do
         origin_tick: origin,
         first_input_seq: 1,
         prediction_lead_ticks: lead_ticks,
-        shard_id: Map.get(state, :shard_id, 0)
+        shard_id: state.updates.shard_id
       })
 
       fence(state)
@@ -4668,7 +4671,7 @@ defmodule SceneServer.Movement.Player do
                   r,
                   chunks,
                   solid_ops,
-                  Map.get(state, :shard_id, 0)
+                  state.updates.shard_id
                 )
               )
       end
@@ -4904,7 +4907,7 @@ defmodule SceneServer.Movement.Player do
         server_tick: state.tick,
         transaction_seq: state.updates.transaction_seq,
         collision_revision: state.updates.revision,
-        shard_id: Map.get(state, :shard_id, 0)
+        shard_id: state.updates.shard_id
       })
 
   defp now(state), do: Clock.monotonic(state)

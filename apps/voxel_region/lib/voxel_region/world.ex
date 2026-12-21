@@ -133,6 +133,13 @@ defmodule VoxelRegion.World do
     :ok
   end
 
+  @doc "跨 WorldShard 切窗时摘除指定订阅者的 canonical 订阅与发送进程并清空其模拟窗口；可选携带回执目标与引用供切窗工作进程同步屏障。"
+  def unsubscribe_canonical(server, subscriber_pid, reply_to \\ nil, ref \\ nil)
+      when is_pid(subscriber_pid) do
+    send(server, {:unsubscribe_canonical, subscriber_pid, reply_to, ref})
+    :ok
+  end
+
   @doc "接缝接纳以启动时固定的内容版本为界，不能按当前驻留页猜测是否有 Fine。"
   def admit_island_seam(server), do: VoxelRegion.World.PageLoad.call(server,:admit_island_seam)
 
@@ -4915,6 +4922,29 @@ defmodule VoxelRegion.World do
     {reply, state} = accept_simulation_windows(state, source, boxes)
     send(source, {:simulation_windows_result, request, reply})
     {:noreply, state}
+  end
+
+  defp info({:unsubscribe_canonical, pid, reply_to, ref}, state) do
+    {abandoned, jobs} =
+      Enum.split_with(state.canonical_snapshots, fn {_, job} -> job.subscriber == pid end)
+
+    for {token, job} <- abandoned do
+      delete_snapshot_views(state, token)
+      GenServer.reply(job.from, {:error, :canonical_cancelled})
+    end
+
+    if feed = Map.get(state.canonical_feeds, pid), do: Process.exit(feed, :kill)
+    {_reply, state} = accept_simulation_windows(state, pid, [])
+
+    if is_pid(reply_to), do: send(reply_to, {:unsubscribed_canonical, ref})
+
+    {:noreply,
+     %{
+       state
+       | canonical_snapshots: Map.new(jobs),
+         canonical_subs: Map.delete(state.canonical_subs, pid),
+         canonical_feeds: Map.delete(state.canonical_feeds, pid)
+     }}
   end
 
   defp info(:input_continue, state),
