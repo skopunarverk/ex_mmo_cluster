@@ -134,11 +134,6 @@ defmodule NpcServer.NpcCastWorldTest do
       "profile" => profile
     }
 
-    replica =
-      start_supervised!(
-        {VoxelRegion.Replica, [authority_ref: world, l0_box: {{0, 0, 0}, {1, 1, 1}}, name: nil]}
-      )
-
     body_store = start_supervised!({MmoTest.BodyStore, []})
 
     scene =
@@ -148,8 +143,8 @@ defmodule NpcServer.NpcCastWorldTest do
            name: :npc_cast_scene,
            scene_id: 1,
            scene_epoch: 7,
-           world_ref: replica,
-           world_api: VoxelRegion.Replica,
+           world_ref: world,
+           world_api: VoxelRegion.World,
            body_store: {MmoTest.BodyStore, store: body_store},
            config: config
          ]}

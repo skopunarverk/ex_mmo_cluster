@@ -978,12 +978,12 @@ defmodule VoxelRegion.World.Observation do
   end
 
   # 提交前后状态同在时按完整变化宏格比较占用；广播后不再重新取样。
-  def canonical_changes(%{canonical_subs: subs, replica_subs: replicas}, _after, _changed)
-       when map_size(subs) == 0 and map_size(replicas) == 0, do: {:ok, []}
+  def canonical_changes(%{canonical_subs: subs}, _after, _changed)
+       when map_size(subs) == 0, do: {:ok, []}
 
   def canonical_changes(before, after_state, changed) do
     started = System.monotonic_time(:microsecond)
-    boxes = (Map.values(before.canonical_subs) ++ Map.values(before.replica_subs)) |> Enum.uniq()
+    boxes = before.canonical_subs |> Map.values() |> Enum.uniq()
 
     changes =
       changed
@@ -1072,13 +1072,13 @@ defmodule VoxelRegion.World.Observation do
   end
 
   defp publish_canonical(
-         %{canonical_subs: subs, replica_subs: replicas} = state,
+         %{canonical_subs: subs} = state,
          _txn,
          _chunks,
          _keys,
          _before
        )
-       when map_size(subs) == 0 and map_size(replicas) == 0 do
+       when map_size(subs) == 0 do
     %{state | published_contact_solids: Structures.stationary_contact_solids_map(state)}
   end
 
@@ -1095,7 +1095,7 @@ defmodule VoxelRegion.World.Observation do
     )
   end
 
-  defp publish_canonical(state, transaction, chunks, keys, before) do
+  defp publish_canonical(state, transaction, chunks, _keys, before) do
     transaction = property_transaction(before, state, transaction)
     prev_solids = Map.get(state, :published_contact_solids, %{})
     curr_solids = Structures.stationary_contact_solids_map(state)
@@ -1123,62 +1123,19 @@ defmodule VoxelRegion.World.Observation do
       send(Map.fetch!(state.canonical_feeds, pid), {:canonical_delta, delta})
     end)
 
-    # 两种提交入口都按实际变动格提供区域集合；条目的压缩形式不决定更新范围。
-    wanted =
-      state.replica_subs
-      |> Map.values()
-      |> Enum.flat_map(&CollisionSource.regions/1)
-      |> MapSet.new()
+    full_delta = %CanonicalDelta{
+      transaction_seq: state.seq,
+      transaction: transaction,
+      chunks: chunks,
+      solid_ops: all_solid_ops,
+      solid_casters: Structures.contact_solid_casters(state, all_solid_ops)
+    }
 
-    afterimages =
-      Enum.reduce(transaction.entries, %{}, fn
-        %{payload: bytes}, ready ->
-          {:ok, h} = Codec.decode_payload_header(bytes)
-          if h.level == 0, do: Map.put(ready, h.region, bytes), else: ready
-
-        %{coord: _}, ready ->
-          ready
-
-        %{structure: _}, ready ->
-          ready
-      end)
-
-    coords = for {0, region} <- keys, MapSet.member?(wanted, region), do: region
-    coords = coords |> Enum.uniq() |> Enum.sort()
-    # Replica 只消费字节；需要占用投影的快照/碰撞调用方才解码。
-    {regions, _} =
-      Enum.map_reduce(coords, state, fn coord, s ->
-        case Map.fetch(afterimages, coord) do
-          {:ok, bytes} ->
-            {{coord, bytes}, s}
-
-          :error ->
-            {:ok, bytes, s} = Payloads.canonical_region_bytes(s, coord)
-            {{coord, bytes}, s}
-        end
-      end)
-
-    Enum.each(state.replica_subs, fn {pid, box} ->
-      wanted = MapSet.new(CollisionSource.regions(box))
-
-      projected_solid_ops = project_solid_ops(all_solid_ops, prev_solids, box)
-
-      delta = %CanonicalDelta{
-        transaction_seq: state.seq,
-        transaction: VoxelRegion.PropertyObservation.project(transaction, box),
-        chunks: Enum.filter(chunks, &CollisionSource.in_box?(&1.coord, box)),
-        solid_ops: projected_solid_ops,
-        solid_casters: Structures.contact_solid_casters(state, projected_solid_ops)
-      }
-
-      send(
-        pid,
-        {:canonical_replica_delta, delta,
-         Enum.filter(regions, &MapSet.member?(wanted, elem(&1, 0)))}
-      )
-    end)
-
-    %{state | published_contact_solids: curr_solids}
+    %{
+      state
+      | published_contact_solids: curr_solids,
+        canonical_deltas: [full_delta | Map.get(state, :canonical_deltas, [])]
+    }
   end
 
   def send_filtered(pid, entry, filter) do

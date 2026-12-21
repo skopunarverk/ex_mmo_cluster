@@ -33,7 +33,6 @@ defmodule VoxelRegion.World.PageCut do
   # 后缀常态几百笔、脏单元几十；迁移切点期间尚无前缀，不计积压。
   @limits %{suffix_txns: {2_000, 10_000, 50_000}, dirty_units: {20_000, 100_000, 400_000}}
   @levels [:ok, :soft, :mid, :hard]
-  @replica_retain_s 60
 
   @doc """
   离线维护（`CoarseRebuild`）的同步切点：没有写回进程与订阅者，在调用进程里写出全部脏单元并发布当前 seq。
@@ -49,17 +48,15 @@ defmodule VoxelRegion.World.PageCut do
   end
 
   @doc """
-  World 构造时的空状态；`published` 由恢复路径给出。上限与 Replica 保留秒数可由 World 启动选项
-  `persist_backlog`（同 `@limits` 形状，可只给部分键）与 `replica_retain_s` 覆盖，缺省读应用环境。
+  World 构造时的空状态；`published` 由恢复路径给出。上限可由 World 启动选项
+  `persist_backlog`（同 `@limits` 形状，可只给部分键）覆盖，缺省读应用环境。
   """
   def new(published, opts \\ []) do
     limits = Map.merge(@limits, Keyword.get(opts, :persist_backlog, Application.get_env(:voxel_region, :persist_backlog, %{})))
-    retain_s = Keyword.get(opts, :replica_retain_s, Application.get_env(:voxel_region, :replica_retain_s, @replica_retain_s))
     budget = write_budget(Keyword.get(opts, :page_write_budget, Application.get_env(:voxel_region, :page_write_budget)))
 
     %{writer: nil, published: published, cut: nil, waiters: [], timer: nil, wanted: false,
-      limits: limits, level: :ok, paused: false, dirty_since: nil, write_budget: budget,
-      replica_retain_ms: round(retain_s * 1000), replica_pending: [], replica_sent: nil, replica_timer: nil}
+      limits: limits, level: :ok, paused: false, dirty_since: nil, write_budget: budget}
   end
 
   # 现格式尚有未划分的大自然单元；没有已批准的生产字节默认，不能暗设会拒绝合法旧内容的数值。
@@ -348,8 +345,9 @@ defmodule VoxelRegion.World.PageCut do
     store = state.page_store
     {done, waiting} = Enum.split_with(store.waiters, fn {_, s} -> s <= seq end)
 
-    # 已发布前缀之前的历史退休（订阅补发与分区增量只读其后的后缀）；Replica 等保留窗口满后再退休（`retire_replicas/1`）。
+    # 已发布前缀之前的历史退休（订阅补发与分区增量只读其后的后缀）。
     entries = Map.filter(state.entries, fn {s, _} -> s > seq end)
+    canonical_deltas = Enum.filter(Map.get(state, :canonical_deltas, []), &(&1.transaction_seq > seq))
 
     Logger.info(
       "voxel_page_cut seq=#{seq} current_seq=#{state.seq} units=#{length(cut.units)} retained=#{map_size(entries)} " <>
@@ -362,13 +360,11 @@ defmodule VoxelRegion.World.PageCut do
         else: nil
 
     state = %{state | entries: entries, entry_regions: Enum.reduce(entries, %{}, fn {_, txn}, acc -> LogProjection.index(acc, txn) end),
+      canonical_deltas: canonical_deltas,
       checkpoints: state.checkpoints + 1,
       persisted_pages: persisted_pages,
-      page_store: %{store | published: seq, cut: nil, waiters: waiting, wanted: waiting != [],
-        replica_pending: store.replica_pending ++ [{seq, System.monotonic_time(:millisecond)}]}}
+      page_store: %{store | published: seq, cut: nil, waiters: waiting, wanted: waiting != []}}
 
-    # 到期的 Replica 通知先于 compact 回复发出：调用方收到回复时，同节点 Replica 的邮箱里已排着它。
-    state = retire_replicas(state)
     Enum.each(done, fn {from, _} -> GenServer.reply(from, :ok) end)
     state = assess(state)
     # 按区压实是非必要的后台维护：超软上限或有在途装页任务时不做（§5.3），且每次最多压实 1 个区防止阻塞 World。
@@ -379,33 +375,5 @@ defmodule VoxelRegion.World.PageCut do
     state = maybe_open(state)
     state = if state.seq > seq, do: schedule(state), else: state
     VoxelRegion.World.Residency.request(state)
-  end
-
-  @doc """
-  Replica 退休通知（§6.3）：在已确认的前缀里取确认时间距今满保留窗口的最新一个，只在它高于上次通知时发
-  `{:canonical_replica_checkpoint, P}`；其余等窗口满，由定时器 `:replica_retire` 收尾（无新切点也会发出）。
-  Replica 按“上一次通知的前缀”裁剪自己的增量，所以任何保留窗口内曾是当前的 seq 之后的增量都还在。
-  """
-  def retire_replicas(%{page_store: store} = state) do
-    now = System.monotonic_time(:millisecond)
-    {due, waiting} = Enum.split_with(store.replica_pending, fn {_, at} -> now - at >= store.replica_retain_ms end)
-
-    sent =
-      case List.last(due) do
-        {prefix, _} when store.replica_sent == nil or prefix > store.replica_sent ->
-          Enum.each(Map.keys(state.replica_subs), &send(&1, {:canonical_replica_checkpoint, prefix}))
-          prefix
-
-        _ ->
-          store.replica_sent
-      end
-
-    timer =
-      case {store.replica_timer, waiting} do
-        {nil, [{_, at} | _]} -> :erlang.start_timer(at + store.replica_retain_ms - now, self(), :replica_retire)
-        {timer, _} -> timer
-      end
-
-    %{state | page_store: %{store | replica_pending: waiting, replica_sent: sent, replica_timer: timer}}
   end
 end

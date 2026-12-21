@@ -297,23 +297,14 @@ defmodule NpcServer.NpcBodyWorldTest do
 
         scenes =
           for {id, {min_x, max_x}} <- [{1, {-60.0, 20.0}}, {2, {20.0, 60.0}}] do
-            replica =
-              start_supervised!(
-                Supervisor.child_spec(
-                  {VoxelRegion.Replica,
-                   [authority_ref: world, l0_box: {{-1, 0, -1}, {2, 2, 2}}, name: nil]},
-                  id: {:replica, id}
-                )
-              )
-
             start_supervised!(
               Supervisor.child_spec(
                 {Scene,
                  [
                    scene_id: id,
                    scene_epoch: 7,
-                   world_ref: replica,
-                   world_api: VoxelRegion.Replica,
+                   world_ref: world,
+                   world_api: VoxelRegion.World,
                    body_store: {MmoTest.BodyStore, store: body_store},
                    config: config.(min_x, max_x),
                    timeline_origin_us: anchor

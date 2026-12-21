@@ -145,13 +145,6 @@ defmodule VoxelRegion.World do
     end
   end
 
-  @doc "区域物化服务启动入口：在本节点预备源，再原子返回快照并订阅完整区域更新。"
-  def replica_snapshot_and_subscribe(server, box, pid) do
-    prepare(server, Enum.map(CollisionSource.regions(box), &{0, &1}), fn ->
-      VoxelRegion.World.PageLoad.call(server, {:replica_snapshot, box, pid}, 300_000)
-    end)
-  end
-
   @doc "载荷缓存与生成统计，以及区域基底、稀疏增量、refined 宏格和 instance 数量；entries 指缓存条目数。"
   def stats(server \\ @name, timeout \\ 5_000),
     do: VoxelRegion.World.PageLoad.call(server, :stats, timeout)
@@ -1481,6 +1474,10 @@ defmodule VoxelRegion.World do
   def entries_after(server \\ @name, seq),
     do: VoxelRegion.World.PageLoad.call(server, {:entries_after, seq})
 
+  @doc "返回 `seq` 之后仍保留在当前活跃前缀尾部的有序不可变 `CanonicalDelta`（供非流送 Scene 跨区移交补尾）。"
+  def canonical_deltas_after(server \\ @name, seq) when is_integer(seq) and seq >= 0,
+    do: VoxelRegion.World.PageLoad.call(server, {:canonical_deltas_after, seq})
+
   @doc "预备 canonical L0 来源，在同一 World 回合冻结观察切点并订阅后续全部事务；快照由发送进程组装。"
   def canonical_snapshot_and_subscribe(
         world_ref,
@@ -1916,6 +1913,7 @@ defmodule VoxelRegion.World do
           canonical_subs: %{},
           canonical_feeds: %{},
           canonical_snapshots: %{},
+          canonical_deltas: [],
           # 仅 World 可写的受保护 ETS 表：一次性交接窗口冻结视图给 CanonicalFeed，消除多轮 GenServer.call 邮箱排队。
           snapshot_ets: :ets.new(:voxel_world_snapshots, [:set, :protected, read_concurrency: true]),
           simulation_windows: %{},
@@ -1923,7 +1921,6 @@ defmodule VoxelRegion.World do
           input_ready: :queue.new(),
           input_current: nil,
           input_scheduled: false,
-          replica_subs: %{},
           log: {log, log.open(world_dir, cv)}
         }
 
@@ -3611,6 +3608,26 @@ defmodule VoxelRegion.World do
   end
 
   # 供测试与诊断读历史：纯属性事务与检查点在内存只留投影字段，正文从持久日志补回。
+  defp call({:canonical_deltas_after, since}, _from, state) do
+    published = state.page_store.published || 0
+
+    reply =
+      cond do
+        since >= state.seq ->
+          []
+
+        since < published ->
+          {:error, :before_world_prefix}
+
+        true ->
+          state.canonical_deltas
+          |> Enum.take_while(&(&1.transaction_seq > since))
+          |> Enum.reverse()
+      end
+
+    {:reply, reply, state}
+  end
+
   defp call({:entries_after, seq}, _from, state)
        when state.page_store.published != nil and seq < state.page_store.published,
        do: {:reply, {:error, :cursor_expired}, state}
@@ -3699,24 +3716,6 @@ defmodule VoxelRegion.World do
       end
 
     {:reply, :ok, state}
-  end
-
-  defp call({:replica_snapshot, box, pid}, _from, state) do
-    case Observation.capture_canonical_snapshot(state, box) do
-      {:ok, snapshot, state} ->
-        unless Map.has_key?(state.replica_subs, pid), do: Process.monitor(pid)
-
-        snapshot = %{
-          snapshot
-          | chunks:
-              CollisionSource.snapshot_chunks(snapshot.regions, Canonical.liquid_capacity(state))
-        }
-
-        {:reply, {:ok, snapshot}, %{state | replica_subs: Map.put(state.replica_subs, pid, box)}}
-
-      {:error, reason} ->
-        {:reply, {:error, reason}, state}
-    end
   end
 
   defp call({:apply_edits, principal, edits}, from, state) do
@@ -4186,11 +4185,6 @@ defmodule VoxelRegion.World do
 
   # 工作集窗口到期（`Residency` τ）：只请求一次维护，退休与否仍由当前需求闭包决定。
   defp info({:timeout, ref, :residency_idle}, state), do: {:noreply, Residency.wake(state, ref)}
-
-  defp info({:timeout, ref, :replica_retire}, %{page_store: %{replica_timer: ref}} = state),
-    do:
-      {:noreply,
-       VoxelRegion.World.PageCut.retire_replicas(put_in(state.page_store.replica_timer, nil))}
 
   # 积压中上限（m2a §5.3）：不开始新的投射物 / 液体 / 热步进（进行中的已走到提交边界）；`PageCut.assess/1` 回落时恢复调度。
   defp info(:projectile_tick, state) when state.page_store.level in [:mid, :hard],
@@ -4747,7 +4741,6 @@ defmodule VoxelRegion.World do
         service_anchor_subs: Map.delete(state.service_anchor_subs,pid),
         canonical_subs: Map.delete(state.canonical_subs, pid),
         canonical_feeds: Map.delete(state.canonical_feeds, pid),
-        replica_subs: Map.delete(state.replica_subs, pid),
         tool_sessions: Map.delete(state.tool_sessions, pid),
         spell_sessions: Map.delete(state.spell_sessions, pid),
         claim_corners: Map.delete(state.claim_corners, pid),

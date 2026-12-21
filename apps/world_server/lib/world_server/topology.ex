@@ -20,7 +20,6 @@ defmodule WorldServer.Topology do
   require Logger
 
   alias SceneServer.Movement.Scene
-  alias VoxelRegion.Replica
 
   @ready_attempts 3000
   @peer_call_timeout 60_000
@@ -96,8 +95,6 @@ defmodule WorldServer.Topology do
   end
 
   defp start_local(scene, world, weather_ref, index, origin_us) do
-    config = Scene.load_config!(scene["config"])
-    {world_ref, world_api} = region(scene, world, config)
     name = if index == 0, do: Scene, else: :"voxim_scene#{scene["scene_id"]}"
 
     {:ok, _} =
@@ -114,8 +111,8 @@ defmodule WorldServer.Topology do
            sovereignty_enabled: true,
            max_players: MmoContracts.WorldProfile.default_mmo_max_players(),
            scene_epoch: 1,
-           world_ref: world_ref,
-           world_api: world_api,
+           world_ref: world,
+           world_api: VoxelRegion.World,
            party_source: WorldServer.Party.source(),
            weather_ref: weather_ref,
            timeline_origin_us: origin_us,
@@ -127,28 +124,8 @@ defmodule WorldServer.Topology do
     {scene["scene_id"], route({name, node()}, world), %{os_pid: System.pid()}}
   end
 
-  # 本地只读区域：Scene 从本节点 Replica 读取碰撞与增量，编辑与权威仍在 World。
-  defp region(%{"replica" => true, "scene_id" => scene_id}, world, config) do
-    {:ok, replica} =
-      Supervisor.start_child(
-        VoxelRegion.Supervisor,
-        Supervisor.child_spec(
-          {Replica,
-           authority_ref: world,
-           l0_box: config.l0,
-           name: :"voxim_replica_#{scene_id}_#{System.unique_integer([:positive])}"},
-          id: {:voxim_replica, scene_id}
-        )
-      )
-
-    {replica, Replica}
-  end
-
-  defp region(_scene, world, _config), do: {world, VoxelRegion.World}
-
-  # 另一个 BEAM 节点：同一份代码路径与应用配置，本地 Replica 消费 World；时间线原点与本地 Scene 对齐。
+  # 另一个 BEAM 节点：直连权威 World（不再启动 VoxelRegion.Replica 只读中间层）；时间线原点与本地 Scene 对齐。
   defp start_peer(scene, world, weather_ref, origin_us) do
-    config = Scene.load_config!(scene["config"])
     [_, host] = node() |> Atom.to_string() |> String.split("@")
 
     {:ok, peer, peer_node} =
@@ -204,22 +181,8 @@ defmodule WorldServer.Topology do
         )
     end
 
-    :ok =
-      :peer.call(
-        peer,
-        Application,
-        :put_env,
-        [
-          :voxel_region,
-          :replica,
-          [authority_ref: world, l0_box: config.l0]
-        ],
-        @peer_call_timeout
-      )
-
     {:ok, _} = :peer.call(peer, Application, :ensure_all_started, [:voxel_region], 300_000)
     true = Node.connect(peer_node)
-    replica = :peer.call(peer, Process, :whereis, [Replica], @peer_call_timeout)
 
     :ok =
       :peer.call(
@@ -239,8 +202,8 @@ defmodule WorldServer.Topology do
             sovereignty_enabled: true,
             max_players: MmoContracts.WorldProfile.default_mmo_max_players(),
             scene_epoch: 1,
-            world_ref: replica,
-            world_api: Replica,
+            world_ref: world,
+            world_api: VoxelRegion.World,
             party_source: WorldServer.Party.source(),
             weather_ref: weather_ref,
             timeline_origin_us: origin_us,

@@ -59,24 +59,14 @@ defmodule WorldServer.Movement.VoximTransferTest do
               fn [_, y, z] -> [41, y, z] end
             )
 
-          box = {List.to_tuple(raw["l0_min"]), List.to_tuple(raw["l0_max_exclusive"])}
-
-          replica =
-            start_supervised!(
-              Supervisor.child_spec(
-                {VoxelRegion.Replica, [authority_ref: world, l0_box: box, name: nil]},
-                id: {:replica, id}
-              )
-            )
-
           start_supervised!(
             Supervisor.child_spec(
               {Scene,
                [
                  scene_id: id,
                  scene_epoch: 1,
-                 world_ref: replica,
-                 world_api: VoxelRegion.Replica,
+                 world_ref: world,
+                 world_api: VoxelRegion.World,
                  body_store: {MmoTest.BodyStore, store: body_store},
                  config: config,
                  timeline_origin_us: anchor

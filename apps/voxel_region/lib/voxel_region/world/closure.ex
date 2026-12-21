@@ -65,7 +65,6 @@ defmodule VoxelRegion.World.Closure do
       {:canonical_snapshot, 5},
       {:canonical_snapshot, 6},
       {:canonical_snapshot, 7},
-      {:replica_snapshot, 3},
       {:apply_edits, 3},
       {:reference, 2},
       {:body_contact, 4},
@@ -151,6 +150,7 @@ defmodule VoxelRegion.World.Closure do
       {:maintain_residency, 0},
       {:subscribe, 5},
       {:entries_after, 2},
+      {:canonical_deltas_after, 2},
       {:window_payloads, 3},
       {:window_finished, 4},
       {:window_geometry, 3},
@@ -234,8 +234,6 @@ defmodule VoxelRegion.World.Closure do
 
   defp seeds(_state, {:canonical_snapshot, box, _pid, _request, _chunks, _opts, _token}),
     do: box(box)
-
-  defp seeds(_state, {:replica_snapshot, box, _pid}), do: box(box)
 
   defp seeds(state, {:place_core, principal, coord, material}),
     do: seeds(state, {:apply_edit, principal, coord, material})

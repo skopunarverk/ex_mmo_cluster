@@ -136,14 +136,6 @@ defmodule WorldServer.Movement.P0BodyWorldTest do
           ctx.config
         end
 
-      replica =
-        start_supervised!(
-          Supervisor.child_spec(
-            {VoxelRegion.Replica, [authority_ref: ctx.world, l0_box: @box, name: nil]},
-            id: {:replica, id}
-          )
-        )
-
       scene =
         start_supervised!(
           Supervisor.child_spec(
@@ -151,8 +143,8 @@ defmodule WorldServer.Movement.P0BodyWorldTest do
              [
                scene_id: id,
                scene_epoch: 1,
-               world_ref: replica,
-               world_api: VoxelRegion.Replica,
+               world_ref: ctx.world,
+               world_api: VoxelRegion.World,
                config: config,
                timeline_origin_us: origin
              ]},

@@ -8,7 +8,6 @@ defmodule VoxelRegion.Application do
   truth = 显式生成 manifest ⊕ overlay 日志。auth_server 的 `POST /ingame/voxel/regions` 与 gate_server 的
   `0x76 OverlaySubscribe` / `0x70 VoxelEditIntent`（Voxim 会话）/ `0x77 VoxelLogEntry` 都打到它。
 
-  显式配置 `:replica` 时改为启动本地只读区域服务，优先于 root；该节点不启动第二个 World。
   主节点的 `:pg` scope 与 `VoxelRegion.Weather` 挂在独立的 `:rest_for_one` 子监督树下：
   `:pg` 重启时自动带动 `Weather` 重启、重新 `:pg.monitor` 并广播，不波及 `VoxelRegion.World`。
   """
@@ -22,7 +21,7 @@ defmodule VoxelRegion.Application do
     :ok = VoxelRegion.OverlayLog.File.ensure_cache_table()
     :ok = VoxelRegion.CharacterBridge.ensure_table()
 
-    # 主节点与 M4a peer（:replica）节点均启动同名 :pg scope，保障跨节点天气订阅活性由 OTP 原生维护（决策稿 D3）。
+    # 同名 :pg scope 保障天气订阅活性由 OTP 原生维护（决策稿 D3）。
     pg_scope = VoxelRegion.Weather.default_pg_scope()
     pg_child = %{id: :voxim_weather_pg, start: {:pg, :start_link, [pg_scope]}}
 
@@ -34,26 +33,18 @@ defmodule VoxelRegion.Application do
       VoxelRegion.ServeGate
     ]
 
-    children =
-      case Application.get_env(:voxel_region, :replica) do
-        nil ->
-          weather_sup = %{
-            id: VoxelRegion.WeatherSupervisor,
-            type: :supervisor,
-            start:
-              {Supervisor, :start_link,
-               [
-                 [pg_child | weather_children()],
-                 [strategy: :rest_for_one, name: VoxelRegion.WeatherSupervisor]
-               ]}
-          }
+    weather_sup = %{
+      id: VoxelRegion.WeatherSupervisor,
+      type: :supervisor,
+      start:
+        {Supervisor, :start_link,
+         [
+           [pg_child | weather_children()],
+           [strategy: :rest_for_one, name: VoxelRegion.WeatherSupervisor]
+         ]}
+    }
 
-          registry_children ++ [weather_sup | authority_children()]
-
-        opts ->
-          registry_children ++ [pg_child, {VoxelRegion.Replica, opts}]
-      end
-
+    children = registry_children ++ [weather_sup | authority_children()]
     Supervisor.start_link(children, strategy: :one_for_one, name: VoxelRegion.Supervisor)
   end
 

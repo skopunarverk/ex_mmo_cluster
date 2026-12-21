@@ -85,11 +85,8 @@ defmodule WorldServer.TopologyTest do
     {:ok, b} = Scene.neighbour_endpoint({:voxim_scene2, node()})
     assert a.origin_us == b.origin_us
 
-    # Scene 1 消费本地 Replica：它的权威上游是同一个 World。
-    assert [{_, replica, _, [VoxelRegion.Replica]}] =
-             Supervisor.which_children(VoxelRegion.Supervisor)
-
-    assert VoxelRegion.Replica.authority_ref(replica) == world
+    # Replica 已彻底移除：所有 Scene 均直连权威 World，VoxelRegion.Supervisor 中无 Replica 子进程。
+    assert Supervisor.which_children(VoxelRegion.Supervisor) == []
 
     assert %{"scenes" => [%{"scene_id" => 1}, %{"scene_id" => 2}]} =
              report |> File.read!() |> Jason.decode!()

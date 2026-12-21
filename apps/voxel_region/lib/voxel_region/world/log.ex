@@ -467,8 +467,6 @@ defmodule VoxelRegion.World.Log do
     suffix = for {seq, entry} <- state.entries, seq > txn.seq, do: entry
     state = Enum.reduce([txn | suffix], %{state | entries: %{}, entry_regions: %{},
       checkpoint_timer: nil, checkpoints: state.checkpoints + 1}, &retain_entry(&2, &1))
-    # 只退休已落盘前缀；当前World还可能已经向Replica发出更晚的后缀。
-    Enum.each(Map.keys(state.replica_subs), &send(&1, {:canonical_replica_checkpoint, txn.seq}))
     now = System.monotonic_time(:microsecond)
 
     Logger.info(

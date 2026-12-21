@@ -10,6 +10,8 @@ defmodule SceneServer.Native.VoximMovement do
 
   @doc "创建空的派生碰撞世界。"
   def new_world(), do: :erlang.nif_error(:nif_not_loaded)
+  @doc "只读查询跨玩家弱引用几何缓存统计 `{hits, misses, live_entries}`。"
+  def chunk_cache_stats(), do: :erlang.nif_error(:nif_not_loaded)
   @doc "Read resident native {collider_count, compound_count, compound_child_count}; no rebuild."
   def world_stats(_world), do: :erlang.nif_error(:nif_not_loaded)
   @doc "按唯一 coord 升序构建新只读版本，返回新句柄；原句柄不变，BVH 仅刷新一次。"

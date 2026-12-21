@@ -1,12 +1,19 @@
-//! 已发布碰撞版本的只读 BEAM 边界；事务在私有副本中构建完成后发布。
+//! 已发布碰撞版本的只读 BEAM 边界；事务在私有副本中构建完成后发布，跨玩家共享弱引用编译块几何缓存。
+use std::sync::OnceLock;
 use rustler::{Atom, Binary, Encoder, Env, Error, NifResult, ResourceArc, Term};
 use voxim_movement::{
     movement::{
         ContactFact, ImpulseInput, Input, Profile, RecoveryStatus, ServerStepOutput, State,
         MANTLE_MAX_TICKS, MOTION_LINEAR, MOTION_REVOLUTE,
     },
-    online::{self, ChunkCoord, KinematicSpec, Vec3, World},
+    online::{self, ChunkCoord, ChunkGeometryCache, KinematicSpec, Vec3, World},
 };
+
+static SHARED_CHUNK_CACHE: OnceLock<ChunkGeometryCache> = OnceLock::new();
+
+fn shared_chunk_cache() -> &'static ChunkGeometryCache {
+    SHARED_CHUNK_CACHE.get_or_init(ChunkGeometryCache::new)
+}
 
 #[cfg(feature = "concurrency-test")]
 #[path = "../test-support/concurrency.rs"]
@@ -342,6 +349,12 @@ fn decode_solid_operations(operations:Vec<Term<'_>>)->NifResult<Vec<SolidOperati
 #[rustler::nif]
 fn new_world(env:Env<'_>)->Term<'_> { ResourceArc::new(WorldResource(World::new())).encode(env) }
 
+#[rustler::nif]
+fn chunk_cache_stats()->(u64,u64,u64) {
+    let (hits, misses, live) = shared_chunk_cache().stats();
+    (hits, misses, live as u64)
+}
+
 #[rustler::nif(schedule = "DirtyCpu")]
 fn world_stats(resource:ResourceArc<WorldResource>)->(u64,u64,u64) {
     let stats=resource.0.stats();
@@ -351,14 +364,15 @@ fn world_stats(resource:ResourceArc<WorldResource>)->(u64,u64,u64) {
 #[rustler::nif(schedule = "DirtyCpu")]
 fn set_chunks<'a>(env:Env<'a>, resource:ResourceArc<WorldResource>, operations:Vec<Term<'a>>)->NifResult<Term<'a>> {
     let operations=decode_chunk_operations(operations)?;
-    // Rapier 克隆 collider/BVH 索引，SharedShape 继续引用未修改的几何。
+    // Rapier 克隆 collider/BVH 索引，跨玩家通过 SHARED_CHUNK_CACHE 复用同一份 Arc<CompiledChunk>（SharedShape + ChunkCells）。
+    let cache = shared_chunk_cache();
     let mut world=resource.0.clone();
     let mut scratch = Vec::new();
     for operation in operations {
         match operation {
-            Operation::Set(c,n,scale,origin,cells)=>world.set_chunk(c,cells.as_slice(),n,scale,origin),
+            Operation::Set(c,n,scale,origin,cells)=>world.set_chunk_cached(cache,c,cells.as_slice(),n,scale,origin),
             Operation::SetVxsc(c,scale,origin,cells)=>{
-                world.set_chunk_vxsc(c,cells.as_slice(),scale,origin,&mut scratch).map_err(|_| Error::BadArg)?;
+                world.set_chunk_vxsc_cached(cache,c,cells.as_slice(),scale,origin,&mut scratch).map_err(|_| Error::BadArg)?;
             }
             Operation::Remove(c)=>world.remove_chunk(c),
         }
@@ -387,13 +401,14 @@ fn apply_updates<'a>(
 )->NifResult<Term<'a>> {
     let chunk_operations=decode_chunk_operations(chunk_operations)?;
     let solid_operations=decode_solid_operations(solid_operations)?;
+    let cache = shared_chunk_cache();
     let mut world=resource.0.clone();
     let mut scratch = Vec::new();
     for operation in chunk_operations {
         match operation {
-            Operation::Set(c,n,scale,origin,cells)=>world.set_chunk(c,cells.as_slice(),n,scale,origin),
+            Operation::Set(c,n,scale,origin,cells)=>world.set_chunk_cached(cache,c,cells.as_slice(),n,scale,origin),
             Operation::SetVxsc(c,scale,origin,cells)=>{
-                world.set_chunk_vxsc(c,cells.as_slice(),scale,origin,&mut scratch).map_err(|_| Error::BadArg)?;
+                world.set_chunk_vxsc_cached(cache,c,cells.as_slice(),scale,origin,&mut scratch).map_err(|_| Error::BadArg)?;
             }
             Operation::Remove(c)=>world.remove_chunk(c),
         }

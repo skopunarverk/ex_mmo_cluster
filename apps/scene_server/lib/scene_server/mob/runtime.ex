@@ -1226,9 +1226,6 @@ defmodule SceneServer.Mob.Runtime do
     end
   end
 
-  defp authority(VoxelRegion.Replica, ref),
-    do: {VoxelRegion.World, VoxelRegion.Replica.authority_ref(ref)}
-
   defp authority(api, ref), do: {api, ref}
 
   defp economy_grant(api, ref) do

@@ -163,7 +163,7 @@ defmodule VoxelRegion.World.Residency do
          {:liquid, {:ok, liquid}} <- {:liquid, Liquids.residency_dependencies(state)},
          {:projectiles, {:ok, projectiles}} <- {:projectiles, Projectiles.residency_dependencies(state)},
          {:casting, {:ok, casting}} <- {:casting, Casting.residency_dependencies(state)} do
-      boxes = Map.values(state.canonical_subs) ++ Map.values(state.replica_subs)
+      boxes = Map.values(state.canonical_subs)
       observations = {Enum.flat_map(boxes, fn box -> Enum.map(CollisionSource.regions(box), &{0, &1}) end),
         Enum.map(SimulationWindows.pages(state.simulation_windows), &{0, &1}), []}
       inputs = :queue.to_list(state.input_ready) ++ if(state.input_current, do: [state.input_current], else: [])

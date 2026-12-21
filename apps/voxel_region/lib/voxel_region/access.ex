@@ -223,12 +223,12 @@ defmodule VoxelRegion.Access do
     material_snapshot: :read,
     simulation_snapshot: :read,
     canonical_snapshot: :read,
-    replica_snapshot: :read,
     serve_cached: :read,
     serve_item: :read,
     serve_result: :read,
     subscribe: :read,
     entries_after: :read,
+    canonical_deltas_after: :read,
     city_unit_receipts: :read
   }
 
