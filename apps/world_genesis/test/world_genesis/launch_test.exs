@@ -26,12 +26,13 @@ defmodule WorldGenesis.LaunchTest do
     Reputation
   }
 
+  alias CharacterServer.Assets
+  alias CharacterServer.Contracts, as: HubContracts
+  alias CharacterServer.Market, as: HubMarket
   alias DataService.Schema.Character
   alias VoxelRegion.{OverlayLog, ParcelCodec, World}
   alias WorldGenesis.Release
-  alias WorldServer.Contracts, as: HubContracts
-  alias WorldServer.Market, as: HubMarket
-  alias WorldServer.{Party, Sovereignty}
+  alias WorldServer.{Party, ServiceDirectory, Sovereignty}
 
   @qinglan_genesis_path Path.expand("../../../../deploy/genesis/qinglan/genesis.json", __DIR__)
   @launch_production_materials [
@@ -75,23 +76,24 @@ defmodule WorldGenesis.LaunchTest do
   setup do
     previous = WorldServer.ServiceDirectory.npc_bindings()
     on_exit(fn -> WorldServer.ServiceDirectory.put_npc_bindings(previous) end)
-    prev_hubs = Application.get_env(:world_server, :market_hubs)
-    prev_contracts = Application.get_env(:world_server, :market_seed_contracts)
+    prev_hubs = Application.get_env(:character_server, :market_hubs)
+    prev_contracts = Application.get_env(:character_server, :market_seed_contracts)
 
     on_exit(fn ->
       if prev_hubs == nil,
-        do: Application.delete_env(:world_server, :market_hubs),
-        else: Application.put_env(:world_server, :market_hubs, prev_hubs)
+        do: Application.delete_env(:character_server, :market_hubs),
+        else: Application.put_env(:character_server, :market_hubs, prev_hubs)
 
       if prev_contracts == nil,
-        do: Application.delete_env(:world_server, :market_seed_contracts),
-        else: Application.put_env(:world_server, :market_seed_contracts, prev_contracts)
+        do: Application.delete_env(:character_server, :market_seed_contracts),
+        else: Application.put_env(:character_server, :market_seed_contracts, prev_contracts)
     end)
 
     Ecto.Adapters.SQL.query!(
       Repo,
       """
-      TRUNCATE TABLE party_members, parties, npc_specs,
+      TRUNCATE TABLE character_asset_receipts, character_materials,
+                     party_members, parties, npc_specs,
                      sovereignty_zone_cells, sovereignty_zones,
                      order_memberships,
                      auth_invite_uses, auth_invites, auth_audit,
@@ -288,8 +290,7 @@ defmodule WorldGenesis.LaunchTest do
     artisan_cid = report.residents.cids["青岚锻冶匠·陈石"]
     assert Economy.balance({:character, artisan_cid}) == 1500
 
-    assert Map.new(World.material_balances(world, artisan_cid), &{&1.material, &1.balance})[24] ==
-             65_536
+    assert Assets.material_balance(artisan_cid, 24) == 65_536
 
     assert {:ok, team} = Party.party_by_slug(party, "qinglan_market_artisans")
     assert team.leader_cid == artisan_cid
@@ -330,20 +331,21 @@ defmodule WorldGenesis.LaunchTest do
     assert Economy.balance({:character, player_cid}) == 0
 
     {:ok, _} =
-      World.material_supply(world, player_cid, "day0_mining_harvest", %{
+      Assets.supply_materials(player_cid, "day0_mining_harvest", %{
         15 => 40_960,
         16 => 40_960
       })
 
-    near_qinglan = [
-      world_ref: world,
-      scene_id: 1,
-      # 本测试不启动 Scene，位置替身只提供已登记的执事身份与出生点。
-      npc_positions: [
-        %{entity_id: report.stewards.cids["qinglan_quartermaster"], position: {16.0, 518.0, 32.0}}
-      ],
-      position: {16.0, 517.0, 32.0}
-    ]
+    near_qinglan =
+      ServiceDirectory.proximity_opts(
+        world_ref: world,
+        scene_id: 1,
+        # 本测试不启动 Scene，位置替身只提供已登记的执事身份与出生点。
+        npc_positions: [
+          %{entity_id: report.stewards.cids["qinglan_quartermaster"], position: {16.0, 518.0, 32.0}}
+        ],
+        position: {16.0, 517.0, 32.0}
+      )
 
     # 2a. 在青岚市集即时卖出 5 组铜矿（25 维尔/组 = 125 维尔毛额）
     assert {:ok, sell_res} =
@@ -394,8 +396,7 @@ defmodule WorldGenesis.LaunchTest do
                near_qinglan
              )
 
-    assert Map.new(World.material_balances(world, player_cid), &{&1.material, &1.balance})[44] ==
-             8192
+    assert Assets.material_balance(player_cid, 44) == 8192
 
     # 2c. 承接青岚执事发布的「青岚开荒采矿补给包」公开合约（交 5 组煤 + 5 组铜矿换 380 维尔）
     assert {:ok, contract_view} = HubContracts.query("qinglan_market", player_cid, near_qinglan)

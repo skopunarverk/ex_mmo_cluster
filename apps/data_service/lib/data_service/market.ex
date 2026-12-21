@@ -6,12 +6,13 @@ defmodule DataService.Market do
   - 同一 `(hub_id, asset_kind, asset_id)` 按价格优先、时间优先撮合（买单高价优先、卖单低价优先，同价先挂先成交）；
   - 全部涉及货币的挂单托管、成交结算、中介费（Broker Fee）、交易税（Sales Tax）与撤单退款均与订单行更新在同一
     PostgreSQL 事务内经 `DataService.Economy.post_in_tx/4` 提交，严格维持全库零和不变量；
-  - 全局锁序固定为 `market_orders` -> `market_deliveries` -> `economy_accounts (id ASC)`，杜绝多事务死锁；
-  - `market_deliveries` 采用 `pending -> claiming -> claimed` 与幂等 `claim_settlement_id` 领取，崩溃重放不刷料。
+  - 全局锁序固定为 `market_orders` -> `market_deliveries` -> `character_materials (cid, material ASC)` -> `economy_accounts (id ASC)`，杜绝多事务死锁；
+  - 挂卖单扣料、即时卖单撮合扣料与 `market_deliveries` 领取入包均与货币账本在同一 PostgreSQL 事务内经
+    `DataService.CharacterAssets.apply_transfers_in_tx/1` 原子提交或整笔回滚，零跨进程 Saga、零刷料窗口。
   """
   use MmoContracts.StateClassed, class: :durable_authoritative
 
-  alias DataService.{Economy, Repo, Reputation}
+  alias DataService.{CharacterAssets, Economy, Repo, Reputation}
   alias MmoContracts.Economy, as: Contract
   alias MmoContracts.Reputation, as: RepContract
 
@@ -188,11 +189,11 @@ defmodule DataService.Market do
   end
 
   @doc """
-  激活限价卖单（在 World 已原子扣料入市场托管后调用）：扣 Broker Fee 进 `:sink` 并落盘开单；
-  若此时余额因并发不足以支付 Broker Fee，则自动写入 `sell_refund` 待领交付箱退还材料并返回 `:insufficient_funds`。
+  挂限价卖单（单 PG 事务）：原子扣减卖家材料、扣 Broker Fee（分流枢纽组织与 `:sink`）并落盘开单；
+  材料或手续费不足时整笔事务自动回滚，零中间态、零吞料。
   """
-  @spec activate_sell_order(map()) :: {:ok, map()} | {:error, term()}
-  def activate_sell_order(attrs) when is_map(attrs) do
+  @spec place_sell_order(map()) :: {:ok, map()} | {:error, term()}
+  def place_sell_order(attrs) when is_map(attrs) do
     hub_id = Map.fetch!(attrs, :hub_id)
     cid = Map.fetch!(attrs, :cid)
     asset_kind = Map.get(attrs, :asset_kind, 1)
@@ -213,76 +214,60 @@ defmodule DataService.Market do
          {:ok, %{fee: broker_fee}} <- Contract.fee_and_net(gross, broker_fee_bps) do
       expires_at = DateTime.add(now, ttl_s, :second)
 
-      case Repo.transaction(fn ->
-             fee_result =
-               if broker_fee > 0 do
-                 entries =
-                   [{{:character, cid}, -broker_fee}] ++
-                     fee_entries(broker_fee, hub_org_id, org_fee_share_bps)
+      Repo.transaction(fn ->
+        transfers = [
+          %{from: cid, to: :system, asset: {:material, asset_id, quantity * unit_pack}}
+        ]
 
-                 with {:ok, normalized} <- Contract.validate_entries(entries) do
-                   Economy.post_in_tx(
-                     "market:sell_fee:#{settlement_id}",
-                     "market_broker_fee",
-                     normalized,
-                     %{hub_id: hub_id, settlement_id: settlement_id}
-                   )
-                 end
-               else
-                 {:ok, :zero_fee}
-               end
+        case CharacterAssets.apply_transfers_in_tx(transfers) do
+          {:ok, _} -> :ok
+          {:error, reason} -> Repo.rollback(reason)
+        end
 
-             case fee_result do
-               {:ok, _} ->
-                 [[order_id]] =
-                   Ecto.Adapters.SQL.query!(
-                     Repo,
-                     """
-                     INSERT INTO market_orders
-                       (hub_id, side, asset_kind, asset_id, unit_pack, unit_price, qty_total, qty_remaining,
-                        owner_kind, owner_cid, status, expires_at, inserted_at, updated_at)
-                     VALUES ($1, 'sell', $2, $3, $4, $5, $6, $6, 'character', $7, 'open', $8, $9, $9)
-                     RETURNING id
-                     """,
-                     [
-                       hub_id,
-                       asset_kind,
-                       asset_id,
-                       unit_pack,
-                       unit_price,
-                       quantity,
-                       cid,
-                       expires_at,
-                       now
-                     ]
-                   ).rows
+        if broker_fee > 0 do
+          entries =
+            [{{:character, cid}, -broker_fee}] ++
+              fee_entries(broker_fee, hub_org_id, org_fee_share_bps)
 
-                 {:ok,
-                  %{order_id: order_id, broker_fee: broker_fee, balance: read_balance_in_tx(cid)}}
+          with {:ok, normalized} <- Contract.validate_entries(entries),
+               {:ok, _} <-
+                 Economy.post_in_tx(
+                   "market:sell_fee:#{settlement_id}",
+                   "market_broker_fee",
+                   normalized,
+                   %{hub_id: hub_id, settlement_id: settlement_id}
+                 ) do
+            :ok
+          else
+            {:error, reason} -> Repo.rollback(reason)
+          end
+        end
 
-               {:error, :insufficient_funds} ->
-                 # 并发导致 Broker Fee 不足时绝不吞料：直接落入待领交付箱退还。
-                 insert_delivery_in_tx(
-                   hub_id,
-                   cid,
-                   asset_kind,
-                   asset_id,
-                   quantity * unit_pack,
-                   "sell_refund",
-                   nil,
-                   now
-                 )
+        [[order_id]] =
+          Ecto.Adapters.SQL.query!(
+            Repo,
+            """
+            INSERT INTO market_orders
+              (hub_id, side, asset_kind, asset_id, unit_pack, unit_price, qty_total, qty_remaining,
+               owner_kind, owner_cid, status, expires_at, inserted_at, updated_at)
+            VALUES ($1, 'sell', $2, $3, $4, $5, $6, $6, 'character', $7, 'open', $8, $9, $9)
+            RETURNING id
+            """,
+            [
+              hub_id,
+              asset_kind,
+              asset_id,
+              unit_pack,
+              unit_price,
+              quantity,
+              cid,
+              expires_at,
+              now
+            ]
+          ).rows
 
-                 {:error, :insufficient_funds}
-
-               {:error, reason} ->
-                 Repo.rollback(reason)
-             end
-           end) do
-        {:ok, {:ok, result}} -> {:ok, result}
-        {:ok, {:error, reason}} -> {:error, reason}
-        {:error, reason} -> {:error, reason}
-      end
+        %{order_id: order_id, broker_fee: broker_fee, balance: read_balance_in_tx(cid)}
+      end)
     else
       false -> {:error, :invalid_order}
       {:error, _} = err -> err
@@ -429,41 +414,13 @@ defmodule DataService.Market do
     end
   end
 
-  @doc "预检当前盘口可立即吃单的买盘总量（在动 World 扣料前快速拦截无流动性）。"
-  @spec preview_instant_sell(String.t(), pos_integer(), pos_integer(), keyword()) ::
-          {:ok, pos_integer()} | {:error, :no_matching_orders}
-  def preview_instant_sell(hub_id, seller_cid, asset_id, opts \\ []) do
-    asset_kind = Keyword.get(opts, :asset_kind, 1)
-    min_price = Keyword.get(opts, :min_price, 0)
-    now = Keyword.get(opts, :now, DateTime.utc_now())
-
-    {price_sql, price_params} =
-      if min_price > 0, do: {" AND unit_price >= $6", [min_price]}, else: {"", []}
-
-    [[avail]] =
-      Ecto.Adapters.SQL.query!(
-        Repo,
-        """
-        SELECT COALESCE(SUM(qty_remaining), 0)::bigint
-        FROM market_orders
-        WHERE hub_id = $1 AND side = 'buy' AND asset_kind = $2 AND asset_id = $3
-          AND status = 'open' AND expires_at > $4
-          AND (owner_cid IS NULL OR owner_cid <> $5)
-          #{price_sql}
-        """,
-        [hub_id, asset_kind, asset_id, now, seller_cid] ++ price_params
-      ).rows
-
-    if avail > 0, do: {:ok, avail}, else: {:error, :no_matching_orders}
-  end
-
   @doc """
-  执行即时卖出（在 World 已原子扣走 `quantity * unit_pack` 后调用，单 PG 事务）：
-  按买单价格降序、时间升序撮合；玩家买单从其 Escrow 放款并给买方写入 `market_deliveries`，
-  NPC 种子买单由 `:faucet` 出资，Sales Tax 入 `:sink`；若有并发余量未成交，自动退回卖方 `market_deliveries`。
+  即时卖出（单 PG 事务）：按买单价格降序、时间升序锁行撮合；无匹配买单直接回滚 `:no_matching_orders`，
+  仅按实际成交量 `filled * unit_pack` 在同事务扣减卖家材料（不足则整笔回滚），从玩家 Escrow 或 `:faucet`
+  放款、Sales Tax 入枢纽/回收口，并向玩家买方写入 `market_deliveries`。
   """
-  @spec execute_instant_sell(map()) :: {:ok, map()} | {:error, term()}
-  def execute_instant_sell(attrs) when is_map(attrs) do
+  @spec instant_sell(map()) :: {:ok, map()} | {:error, term()}
+  def instant_sell(attrs) when is_map(attrs) do
     hub_id = Map.fetch!(attrs, :hub_id)
     seller_cid = Map.fetch!(attrs, :cid)
     asset_kind = Map.get(attrs, :asset_kind, 1)
@@ -477,68 +434,84 @@ defmodule DataService.Market do
     idempotency_key = Map.fetch!(attrs, :idempotency_key)
     now = Map.get(attrs, :now, DateTime.utc_now())
 
-    Repo.transaction(fn ->
-      {price_sql, price_params} =
-        if min_price > 0, do: {" AND unit_price >= $6", [min_price]}, else: {"", []}
+    with true <-
+           is_binary(hub_id) and is_integer(seller_cid) and seller_cid > 0 and asset_kind == 1 and
+             is_integer(asset_id) and asset_id > 0 and is_integer(unit_pack) and unit_pack > 0 and
+             is_integer(quantity) and quantity > 0 and is_integer(min_price) and min_price >= 0 do
+      Repo.transaction(fn ->
+        {price_sql, price_params} =
+          if min_price > 0, do: {" AND unit_price >= $6", [min_price]}, else: {"", []}
 
-      rows =
-        Ecto.Adapters.SQL.query!(
-          Repo,
-          """
-          SELECT id, unit_pack, unit_price, qty_remaining, owner_kind, owner_cid, escrow_id
-          FROM market_orders
-          WHERE hub_id = $1 AND side = 'buy' AND asset_kind = $2 AND asset_id = $3
-            AND status = 'open' AND expires_at > $4
-            AND (owner_cid IS NULL OR owner_cid <> $5)
-            #{price_sql}
-          ORDER BY unit_price DESC, inserted_at ASC, id ASC
-          FOR UPDATE
-          """,
-          [hub_id, asset_kind, asset_id, now, seller_cid] ++ price_params
-        ).rows
+        rows =
+          Ecto.Adapters.SQL.query!(
+            Repo,
+            """
+            SELECT id, unit_pack, unit_price, qty_remaining, owner_kind, owner_cid, escrow_id
+            FROM market_orders
+            WHERE hub_id = $1 AND side = 'buy' AND asset_kind = $2 AND asset_id = $3
+              AND status = 'open' AND expires_at > $4
+              AND (owner_cid IS NULL OR owner_cid <> $5)
+              #{price_sql}
+            ORDER BY unit_price DESC, inserted_at ASC, id ASC
+            FOR UPDATE
+            """,
+            [hub_id, asset_kind, asset_id, now, seller_cid] ++ price_params
+          ).rows
 
-      {filled, total_net, entries, buyer_deliveries} =
-        Enum.reduce_while(rows, {0, 0, [], []}, fn
-          [id, pack, price, rem_qty, owner_kind, owner_cid, escrow_id],
-          {acc_qty, acc_net, acc_entries, acc_deliv} ->
-            need = quantity - acc_qty
+        {filled, total_net, entries, buyer_deliveries} =
+          Enum.reduce_while(rows, {0, 0, [], []}, fn
+            [id, pack, price, rem_qty, owner_kind, owner_cid, escrow_id],
+            {acc_qty, acc_net, acc_entries, acc_deliv} ->
+              need = quantity - acc_qty
 
-            if need <= 0 do
-              {:halt, {acc_qty, acc_net, acc_entries, acc_deliv}}
-            else
-              take = min(need, rem_qty)
-              new_rem = rem_qty - take
-              new_status = if new_rem == 0, do: "filled", else: "open"
-              fill_gross = take * price
-              {:ok, %{fee: tax, net: net}} = Contract.fee_and_net(fill_gross, sales_tax_bps)
+              if need <= 0 do
+                {:halt, {acc_qty, acc_net, acc_entries, acc_deliv}}
+              else
+                take = min(need, rem_qty)
+                new_rem = rem_qty - take
+                new_status = if new_rem == 0, do: "filled", else: "open"
+                fill_gross = take * price
+                {:ok, %{fee: tax, net: net}} = Contract.fee_and_net(fill_gross, sales_tax_bps)
 
-              Ecto.Adapters.SQL.query!(
-                Repo,
-                "UPDATE market_orders SET qty_remaining = $2, status = $3, updated_at = $4 WHERE id = $1",
-                [id, new_rem, new_status, now]
-              )
+                Ecto.Adapters.SQL.query!(
+                  Repo,
+                  "UPDATE market_orders SET qty_remaining = $2, status = $3, updated_at = $4 WHERE id = $1",
+                  [id, new_rem, new_status, now]
+                )
 
-              source_account =
-                case owner_kind do
-                  "character" -> {:escrow, escrow_id}
-                  "npc_seed" -> {:system, :faucet}
-                end
+                source_account =
+                  case owner_kind do
+                    "character" -> {:escrow, escrow_id}
+                    "npc_seed" -> {:system, :faucet}
+                  end
 
-              new_entries =
-                [{source_account, -fill_gross}] ++
-                  payout_entries_in_tx(seller_cid, net) ++
-                  fee_entries(tax, hub_org_id, org_fee_share_bps)
+                new_entries =
+                  [{source_account, -fill_gross}] ++
+                    payout_entries_in_tx(seller_cid, net) ++
+                    fee_entries(tax, hub_org_id, org_fee_share_bps)
 
-              new_deliv =
-                if owner_kind == "character",
-                  do: [{owner_cid, take * pack, id} | acc_deliv],
-                  else: acc_deliv
+                new_deliv =
+                  if owner_kind == "character",
+                    do: [{owner_cid, take * pack, id} | acc_deliv],
+                    else: acc_deliv
 
-              {:cont, {acc_qty + take, acc_net + net, new_entries ++ acc_entries, new_deliv}}
-            end
-        end)
+                {:cont, {acc_qty + take, acc_net + net, new_entries ++ acc_entries, new_deliv}}
+              end
+          end)
 
-      if filled > 0 do
+        if filled == 0 do
+          Repo.rollback(:no_matching_orders)
+        end
+
+        transfers = [
+          %{from: seller_cid, to: :system, asset: {:material, asset_id, filled * unit_pack}}
+        ]
+
+        case CharacterAssets.apply_transfers_in_tx(transfers) do
+          {:ok, _} -> :ok
+          {:error, reason} -> Repo.rollback(reason)
+        end
+
         with {:ok, normalized} <- Contract.validate_entries(entries),
              {:ok, _tx} <-
                Economy.post_in_tx(
@@ -571,34 +544,17 @@ defmodule DataService.Market do
         else
           {:error, reason} -> Repo.rollback(reason)
         end
-      end
 
-      unfilled = quantity - filled
-
-      refund_delivery_id =
-        if unfilled > 0 do
-          insert_delivery_in_tx(
-            hub_id,
-            seller_cid,
-            asset_kind,
-            asset_id,
-            unfilled * unit_pack,
-            "sell_refund",
-            nil,
-            now
-          )
-        else
-          nil
-        end
-
-      %{
-        filled_qty: filled,
-        unfilled_qty: unfilled,
-        total_net: total_net,
-        refund_delivery_id: refund_delivery_id,
-        balance: read_balance_in_tx(seller_cid)
-      }
-    end)
+        %{
+          filled_qty: filled,
+          unfilled_qty: quantity - filled,
+          total_net: total_net,
+          balance: read_balance_in_tx(seller_cid)
+        }
+      end)
+    else
+      _ -> {:error, :invalid_order}
+    end
   end
 
   @doc "撤单（单 PG 事务）：买单退剩余 Escrow（不退 Broker Fee），卖单余货进入卖方待领交付箱。"
@@ -672,10 +628,10 @@ defmodule DataService.Market do
     end)
   end
 
-  @doc "领取待领交付箱 Step 1：锁定行并生成稳定幂等 `claim_settlement_id`（支持崩溃重试）。"
-  @spec begin_claim_delivery(String.t(), pos_integer(), pos_integer()) ::
+  @doc "领取待领交付箱（单 PG 事务）：锁行校验归属、同事务入账角色材料库并标记 `claimed`，严防并发双领。"
+  @spec claim_delivery(String.t(), pos_integer(), pos_integer()) ::
           {:ok, map()} | {:error, term()}
-  def begin_claim_delivery(hub_id, cid, delivery_id)
+  def claim_delivery(hub_id, cid, delivery_id)
       when is_binary(hub_id) and is_integer(cid) and cid > 0 and is_integer(delivery_id) and
              delivery_id > 0 do
     now = DateTime.utc_now()
@@ -721,11 +677,20 @@ defmodule DataService.Market do
             status in ["pending", "claiming"] ->
               sid = existing_sid || "market_claim:#{id}"
 
+              transfers = [
+                %{from: :system, to: cid, asset: {:material, asset_id, amount}}
+              ]
+
+              case CharacterAssets.apply_transfers_in_tx(transfers) do
+                {:ok, _} -> :ok
+                {:error, reason} -> Repo.rollback(reason)
+              end
+
               Ecto.Adapters.SQL.query!(
                 Repo,
                 """
                 UPDATE market_deliveries
-                SET status = 'claiming', claim_settlement_id = $2, updated_at = $3
+                SET status = 'claimed', claim_settlement_id = $2, updated_at = $3
                 WHERE id = $1
                 """,
                 [id, sid, now]
@@ -740,23 +705,12 @@ defmodule DataService.Market do
                 amount: amount,
                 source_kind: source_kind,
                 source_order_id: source_order_id,
-                claim_settlement_id: sid
+                claim_settlement_id: sid,
+                balance: read_balance_in_tx(cid)
               }
           end
       end
     end)
-  end
-
-  @doc "领取待领交付箱 Step 3：World 确认入包后将交付行标为 `claimed`。"
-  @spec finish_claim_delivery(pos_integer()) :: :ok
-  def finish_claim_delivery(delivery_id) when is_integer(delivery_id) and delivery_id > 0 do
-    Ecto.Adapters.SQL.query!(
-      Repo,
-      "UPDATE market_deliveries SET status = 'claimed', updated_at = $2 WHERE id = $1",
-      [delivery_id, DateTime.utc_now()]
-    )
-
-    :ok
   end
 
   @doc "清扫到期挂单：角色买单退剩余 Escrow，角色卖单退剩余货物至待领箱，NPC 种子单直接过期。"

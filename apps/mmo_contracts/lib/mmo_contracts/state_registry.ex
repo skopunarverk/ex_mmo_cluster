@@ -52,6 +52,13 @@ defmodule MmoContracts.StateRegistry do
       note: "统一基础货币的 PostgreSQL 不可变复式记账账本与托管结算单真值"
     },
     %{
+      holder: DataService.CharacterAssets,
+      state_class: :durable_authoritative,
+      app: :data_service,
+      spec: "水平扩展架构决策稿 D1",
+      note: "场景无关角色资产真值（材料/相态库存、物品堆叠、装备栏、施法能量账、信标调谐、食物回执、蓝图授权与幂等凭证，PostgreSQL 单库 ACID）"
+    },
+    %{
       holder: DataService.Market,
       state_class: :durable_authoritative,
       app: :data_service,

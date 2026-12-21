@@ -20,6 +20,7 @@ defmodule VoxelRegion.Application do
     # 常驻只读天气帧 ETS 表由本应用持有（与 GeneratedStore.ensure_tables/0 同惯例），Weather 短暂重启不闪断读。
     :ok = VoxelRegion.Weather.ensure_table()
     :ok = VoxelRegion.OverlayLog.File.ensure_cache_table()
+    :ok = VoxelRegion.CharacterBridge.ensure_table()
 
     # 主节点与 M4a peer（:replica）节点均启动同名 :pg scope，保障跨节点天气订阅活性由 OTP 原生维护（决策稿 D3）。
     pg_scope = VoxelRegion.Weather.default_pg_scope()

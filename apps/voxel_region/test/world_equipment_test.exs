@@ -3,6 +3,25 @@ Code.require_file("item_case.exs", __DIR__)
 defmodule VoxelRegion.WorldEquipmentTest do
   use VoxelRegion.ItemCase, async: false
 
+  setup_all do
+    MmoTest.Database.start!()
+    :ok
+  end
+
+  setup do
+    Ecto.Adapters.SQL.query!(
+      DataService.Repo,
+      """
+      TRUNCATE TABLE character_asset_receipts, character_materials, character_items,
+                     character_loadouts, prefab_license_holders, prefab_licenses
+      RESTART IDENTITY CASCADE
+      """,
+      []
+    )
+
+    :ok
+  end
+
   test "锻造八槽、归零、日志与页恢复", %{root: root, catalog: catalog, env: env} do
     # 发布目录缺少 items 键时走正式默认目录。
     data = catalog |> File.read!() |> Jason.decode!()
@@ -65,12 +84,12 @@ defmodule VoxelRegion.WorldEquipmentTest do
     assert World.equipment_state(w, 1001) == sheet
 
     {:ok, _} =
-      World.settle_trade(
-        w,
-        "last",
-        [%{from: 1001, to: 1002, asset: {:item, 1, [{"head", 11}], 1}}],
-        %{}
-      )
+      CharacterServer.Economy.settle(%{
+        settlement_id: "last",
+        kind: "p2p_trade",
+        scene_id: 1,
+        transfers: [%{from: 1001, to: 1002, asset: {:item, 1, [{"head", 11}], 1}}]
+      })
 
     after_trade = World.equipment_state(w, 1001)
     assert after_trade.mining_power == bag.mining_power

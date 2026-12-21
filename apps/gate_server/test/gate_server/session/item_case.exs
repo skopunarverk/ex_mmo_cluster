@@ -84,6 +84,19 @@ defmodule GateServer.Session.ItemCase do
 
     cid = if context[:trade], do: 71001, else: 1001
 
+    if Process.whereis(DataService.Repo) do
+      Ecto.Adapters.SQL.query!(
+        DataService.Repo,
+        """
+        TRUNCATE TABLE character_asset_receipts, character_materials, character_items,
+                       character_loadouts, character_caster_state, character_beacon_attunements,
+                       character_food_receipts, prefab_license_holders, prefab_licenses
+        RESTART IDENTITY CASCADE
+        """,
+        []
+      )
+    end
+
     {:ok, _} =
       World.material_supply(w, cid, "seed-gate", %{
         11 => 100 * @micro,

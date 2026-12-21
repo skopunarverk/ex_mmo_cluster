@@ -1,20 +1,22 @@
-defmodule WorldServer.CreativeTrade do
-  @moduledoc "蓝图授权由经济编排器跨 World 结算，法术抄本由法术书在同一数据库事务内交割。"
+defmodule CharacterServer.CreativeTrade do
+  @moduledoc """
+  场景无关的蓝图授权与法术抄本商业交割入口（单库 PostgreSQL ACID，零跨 World Saga）。
+  """
 
-  alias WorldServer.Economy
-
+  alias CharacterServer.Economy
   alias DataService.CharacterSpells
 
-  @doc "同一场景和买方的购买号只能绑定一份报价。已预留或已提交的重放沿用原单。"
-  def buy_prefab_license(buyer, definition_id, opts) do
-    world = opts[:world_ref]
+  @doc "同一场景和买方的购买号只能绑定一份报价；单库 ACID 完成授权写入与记账，重放沿用原单。"
+  @spec buy_prefab_license(pos_integer(), binary(), keyword()) :: {:ok, map()} | {:error, term()}
+  def buy_prefab_license(buyer, definition_id, opts) when is_list(opts) do
     scene = opts[:scene_id]
     price = opts[:expected_price]
     key = opts[:purchase_id]
 
     cond do
-      is_nil(world) ->
-        {:error, :world_unavailable}
+      not is_integer(buyer) or buyer <= 0 or not is_binary(definition_id) or
+          byte_size(definition_id) == 0 ->
+        {:error, :invalid_purchase}
 
       not is_integer(price) or price < 0 ->
         {:error, :price_required}
@@ -26,7 +28,6 @@ defmodule WorldServer.CreativeTrade do
         sid = "prefab:#{scene}:#{buyer}:#{key}"
 
         request = %{
-          world_ref: world,
           scene_id: scene,
           settlement_id: sid,
           definition_id: definition_id,
@@ -36,18 +37,16 @@ defmodule WorldServer.CreativeTrade do
         }
 
         with {:ok, receipt} <- Economy.settle_prefab_license(request) do
-          %{"payee_cid" => owner, "tax_currency" => fee} = receipt.payload
-
           {:ok,
            %{
              purchase_id: sid,
              definition_id: definition_id,
              buyer_cid: buyer,
-             owner_cid: owner,
-             price: price,
-             fee: fee,
-             net: price - fee,
-             world_seq: receipt.world_seq
+             owner_cid: receipt.owner_cid,
+             price: receipt.price,
+             fee: receipt.fee,
+             net: receipt.net,
+             world_seq: receipt.revision
            }}
         end
     end

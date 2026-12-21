@@ -12,10 +12,7 @@ defmodule VoxelRegion.World.ProfileGate do
   alias MmoContracts.WorldProfile
 
   @economy_messages [
-    :settle_trade,
-    :cancel_trade_receipt,
-    :set_prefab_license,
-    :grant_prefab_license
+    :set_prefab_license
   ]
 
   @sovereignty_messages [
@@ -97,6 +94,7 @@ defmodule VoxelRegion.World.ProfileGate do
 
   defp unwrap({:prepare_intent, inner}), do: unwrap(inner)
   defp unwrap({:prepared_intent, _keys, inner, _decoded}), do: unwrap(inner)
+  defp unwrap({:with_character_ctx, _cid, _ctx, inner}), do: unwrap(inner)
   defp unwrap(message), do: message
 
   defp message_tag(msg) when is_tuple(msg) and tuple_size(msg) > 0, do: elem(msg, 0)

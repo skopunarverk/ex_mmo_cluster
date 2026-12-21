@@ -8,6 +8,11 @@ defmodule GateServer.Session.EquipmentDispatchTest do
   alias SceneServer.Movement.Player
   import MmoTest.SceneFixture
 
+  setup_all do
+    MmoTest.Database.start!()
+    :ok
+  end
+
   test "51 查询与 52 操作发布 53 并刷新在线身体", %{state: state, world: world} do
     ctx = start_scene(%{})
     id = identity(1)
@@ -86,12 +91,12 @@ defmodule GateServer.Session.EquipmentDispatchTest do
                     %Session.EquipmentState{ok: 1, request_id: 0, slots: [%{slot: 5}]}}
 
     {:ok, _} =
-      VoxelRegion.World.settle_trade(
-        world,
-        "give",
-        [%{from: 1001, to: 1002, asset: {:item, 10, [{"lining", 19}], 1}}],
-        %{}
-      )
+      CharacterServer.Economy.settle(%{
+        settlement_id: "give",
+        kind: "p2p_trade",
+        scene_id: 1,
+        transfers: [%{from: 1001, to: 1002, asset: {:item, 10, [{"lining", 19}], 1}}]
+      })
 
     assert_receive {:equipment_invalidated, 1001} = event
     {:noreply, conn} = QuicConnection.handle_info(event, conn)

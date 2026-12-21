@@ -176,10 +176,6 @@ defmodule VoxelRegion.Access do
     timeout: :simulation,
     reference: :simulation,
     DOWN: :simulation,
-    # 跨 World 经济结算（主体 :system，由编排层/恢复器调用；不开放给玩家意图直接触发）
-    settle_trade: :simulation,
-    cancel_trade_receipt: :simulation,
-    grant_prefab_license: :simulation,
 
     # 只读查询与订阅
     content_version: :read,
@@ -202,6 +198,9 @@ defmodule VoxelRegion.Access do
     enclave_truce?: :read,
     protection_holder: :read,
     item_balances: :read,
+    check_craft_station: :read,
+    prefab_license_owner: :read,
+    prefab_closure: :read,
     inspect_consumable: :read,
     consume_item: :character_intent,
     equipment_state: :read,
@@ -247,7 +246,7 @@ defmodule VoxelRegion.Access do
   def requirements, do: @requirements
 
   # 准备包装本身不是动作，按里面的原消息判定（见 `admit/1`）。
-  @wrappers [:prepare_intent, :prepared_intent]
+  @wrappers [:prepare_intent, :prepared_intent, :with_character_ctx]
 
   @doc "准备包装的消息标签（测试用）。"
   def wrappers, do: @wrappers
@@ -283,6 +282,7 @@ defmodule VoxelRegion.Access do
   @spec admit(term()) :: :ok | {:error, :forbidden | :unregistered_message}
   def admit({:prepare_intent, message}), do: admit(message)
   def admit({:prepared_intent, _keys, message, _decoded}), do: admit(message)
+  def admit({:with_character_ctx, _cid, _ctx, message}), do: admit(message)
 
   def admit(message) do
     tag = tag(message)

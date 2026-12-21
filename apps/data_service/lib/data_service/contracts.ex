@@ -5,15 +5,13 @@ defmodule DataService.Contracts do
   不变量：
   - 单张合约支持最多 16 项 `offer_assets` 与 16 项 `ask_assets`（严格递增去重正整数）及双向货币报价，
     自然覆盖打包出售、打包求购/委托、打包以物易物与定向私密交付；
-  - 锁序固定为 `economy_contracts -> market_deliveries -> economy_accounts (id ASC)`，杜绝死锁；
-  - 所有托管、交割、税费、枢纽组织分润与公会交易税均在同一 PG 事务内经 `DataService.Economy.post_in_tx/4`
-    零和记账；
-  - 资产离线交割与并发失败退货统一复用 `market_deliveries` 待领交付箱（`contract_offer` / `contract_ask` /
-    `contract_refund`），零吞料、零双花。
+  - 锁序固定为 `economy_contracts -> market_deliveries -> character_materials (cid, material ASC) -> economy_accounts (id ASC)`，杜绝死锁；
+  - 所有材料扣除、货币托管、交割、税费、枢纽组织分润与公会交易税均在同一 PG 事务内原子提交或整笔回滚；
+  - 资产离线交割统一复用 `market_deliveries` 待领交付箱（`contract_offer` / `contract_ask` / `contract_refund`），零吞料、零双花。
   """
   use MmoContracts.StateClassed, class: :durable_authoritative
 
-  alias DataService.{Economy, Market, Orgs, Repo}
+  alias DataService.{CharacterAssets, Economy, Market, Orgs, Repo}
   alias MmoContracts.Economy, as: Contract
 
   @max_assets 16
@@ -146,11 +144,10 @@ defmodule DataService.Contracts do
   end
 
   @doc """
-  创建合约（在 World 已原子扣走 `offer_assets` 后调用，或纯货币/纯求购合约直接调用）：
-  - 单 PG 事务写入 `economy_contracts`、托管 `offer_currency` 入 `{:escrow, "contract:<id>"}`、
-    扣 `broker_fee` 分流至 `{:org, hub_org_id}` 与 `:sink`；
-  - 若并发导致资金不足且 `assets_held_by_world == true`，同事务将 `offer_assets` 退入发起人
-    `market_deliveries`（`contract_refund`），绝不吞料。
+  创建合约（单 PG 事务）：
+  - 在同一 PostgreSQL 事务内原子扣减发起人 `offer_assets`、写入 `economy_contracts`、托管 `offer_currency`
+    入 `{:escrow, "contract:<id>"}` 并扣 `broker_fee` 分流至 `{:org, hub_org_id}` 与 `:sink`；
+  - 材料或资金不足时整笔事务自动回滚，零跨进程 Saga、零吞料。
   """
   @spec create_contract(map()) :: {:ok, map()} | {:error, term()}
   def create_contract(attrs) when is_map(attrs) do
@@ -158,7 +155,6 @@ defmodule DataService.Contracts do
     hub_org_id = Map.get(attrs, :hub_org_id)
     org_fee_share_bps = Map.get(attrs, :org_fee_share_bps, 0)
     settlement_id = Map.fetch!(attrs, :settlement_id)
-    assets_held? = Map.get(attrs, :assets_held_by_world, false)
     now = Map.get(attrs, :now, DateTime.utc_now())
 
     with {:ok, spec} <- validate_create_attrs(attrs),
@@ -166,119 +162,94 @@ defmodule DataService.Contracts do
            calc_broker_fee(spec.offer_currency, spec.ask_currency, broker_fee_bps) do
       expires_at = DateTime.add(now, spec.ttl_hours * 3600, :second)
 
-      case Repo.transaction(fn ->
-             [[contract_id]] =
-               Ecto.Adapters.SQL.query!(
-                 Repo,
-                 """
-                 INSERT INTO economy_contracts
-                   (hub_id, issuer_cid, assignee_cid, status, offer_currency, ask_currency,
-                    offer_assets, ask_assets, broker_fee, expires_at, inserted_at, updated_at)
-                 VALUES ($1, $2, $3, 'open', $4, $5, $6, $7, $8, $9, $10, $10)
-                 RETURNING id
-                 """,
-                 [
-                   spec.hub_id,
-                   spec.issuer_cid,
-                   spec.assignee_cid,
-                   spec.offer_currency,
-                   spec.ask_currency,
-                   encode_assets_json(spec.offer_assets),
-                   encode_assets_json(spec.ask_assets),
-                   broker_fee,
-                   expires_at,
-                   now
-                 ]
-               ).rows
+      Repo.transaction(fn ->
+        if spec.offer_assets != [] do
+          case CharacterAssets.apply_transfers_in_tx(
+                 assets_to_transfers(spec.issuer_cid, :system, spec.offer_assets)
+               ) do
+            {:ok, _} -> :ok
+            {:error, reason} -> Repo.rollback(reason)
+          end
+        end
 
-             escrow_id = if spec.offer_currency > 0, do: "contract:#{contract_id}", else: nil
+        [[contract_id]] =
+          Ecto.Adapters.SQL.query!(
+            Repo,
+            """
+            INSERT INTO economy_contracts
+              (hub_id, issuer_cid, assignee_cid, status, offer_currency, ask_currency,
+               offer_assets, ask_assets, broker_fee, expires_at, inserted_at, updated_at)
+            VALUES ($1, $2, $3, 'open', $4, $5, $6, $7, $8, $9, $10, $10)
+            RETURNING id
+            """,
+            [
+              spec.hub_id,
+              spec.issuer_cid,
+              spec.assignee_cid,
+              spec.offer_currency,
+              spec.ask_currency,
+              encode_assets_json(spec.offer_assets),
+              encode_assets_json(spec.ask_assets),
+              broker_fee,
+              expires_at,
+              now
+            ]
+          ).rows
 
-             if escrow_id do
-               Ecto.Adapters.SQL.query!(
-                 Repo,
-                 "UPDATE economy_contracts SET escrow_id = $2, updated_at = $3 WHERE id = $1",
-                 [contract_id, escrow_id, now]
-               )
-             end
+        escrow_id = if spec.offer_currency > 0, do: "contract:#{contract_id}", else: nil
 
-             total_debit = spec.offer_currency + broker_fee
+        if escrow_id do
+          Ecto.Adapters.SQL.query!(
+            Repo,
+            "UPDATE economy_contracts SET escrow_id = $2, updated_at = $3 WHERE id = $1",
+            [contract_id, escrow_id, now]
+          )
+        end
 
-             money_result =
-               if total_debit > 0 do
-                 entries =
-                   [{{:character, spec.issuer_cid}, -total_debit}] ++
-                     if(spec.offer_currency > 0,
-                       do: [{{:escrow, escrow_id}, spec.offer_currency}],
-                       else: []
-                     ) ++
-                     Market.fee_entries(broker_fee, hub_org_id, org_fee_share_bps)
+        total_debit = spec.offer_currency + broker_fee
 
-                 with {:ok, normalized} <- Contract.validate_entries(entries) do
-                   Economy.post_in_tx(
-                     "contract:create:#{settlement_id}",
-                     "contract_create",
-                     normalized,
-                     %{
-                       hub_id: spec.hub_id,
-                       contract_id: contract_id,
-                       broker_fee: broker_fee
-                     }
-                   )
-                 end
-               else
-                 {:ok, :zero_currency}
-               end
+        if total_debit > 0 do
+          entries =
+            [{{:character, spec.issuer_cid}, -total_debit}] ++
+              if(spec.offer_currency > 0,
+                do: [{{:escrow, escrow_id}, spec.offer_currency}],
+                else: []
+              ) ++
+              Market.fee_entries(broker_fee, hub_org_id, org_fee_share_bps)
 
-             case money_result do
-               {:ok, _} ->
-                 {:ok,
-                  %{
-                    contract_id: contract_id,
-                    broker_fee: broker_fee,
-                    balance: read_balance_in_tx(spec.issuer_cid)
-                  }}
+          with {:ok, normalized} <- Contract.validate_entries(entries),
+               {:ok, _} <-
+                 Economy.post_in_tx(
+                   "contract:create:#{settlement_id}",
+                   "contract_create",
+                   normalized,
+                   %{
+                     hub_id: spec.hub_id,
+                     contract_id: contract_id,
+                     broker_fee: broker_fee
+                   }
+                 ) do
+            :ok
+          else
+            {:error, reason} -> Repo.rollback(reason)
+          end
+        end
 
-               {:error, :insufficient_funds} ->
-                 if assets_held? and spec.offer_assets != [] do
-                   # 并发导致余额不足时绝不吞料：撤销刚建合约行并退料入待领交付箱。
-                   Ecto.Adapters.SQL.query!(
-                     Repo,
-                     "UPDATE economy_contracts SET status = 'cancelled', updated_at = $2 WHERE id = $1",
-                     [contract_id, now]
-                   )
-
-                   refund_assets_to_deliveries_in_tx(
-                     spec.hub_id,
-                     spec.issuer_cid,
-                     spec.offer_assets,
-                     "contract_refund",
-                     contract_id,
-                     now
-                   )
-
-                   {:error, :insufficient_funds}
-                 else
-                   Repo.rollback(:insufficient_funds)
-                 end
-
-               {:error, reason} ->
-                 Repo.rollback(reason)
-             end
-           end) do
-        {:ok, {:ok, res}} -> {:ok, res}
-        {:ok, {:error, reason}} -> {:error, reason}
-        {:error, reason} -> {:error, reason}
-      end
+        %{
+          contract_id: contract_id,
+          broker_fee: broker_fee,
+          balance: read_balance_in_tx(spec.issuer_cid)
+        }
+      end)
     end
   end
 
   @doc """
-  承接合约（在 World 已原子扣走 `ask_assets` 后调用，或无 `ask_assets` 时直接调用）：
+  承接合约（单 PG 事务）：
   - 锁行 `economy_contracts FOR UPDATE` 严防并发双承接；
-  - 若此时合约已被抢先承接/取消/过期或余额不足，且 `assets_held_by_world == true`，同事务把已扣的
-    `ask_assets` 退入承接人 `market_deliveries`（`contract_refund`），绝不吞料；
-  - 正常成交：双边货币零和结算（含 Sales Tax、枢纽分润与双方公会税）、双边多物料分别写入对方
-    `market_deliveries`（`contract_offer` / `contract_ask`）、给双方在枢纽组织记小额正声望。
+  - 同事务校验合约状态/权限、原子扣减承接人 `ask_assets` 与货币、完成双边零和结算（含 Sales Tax、
+    枢纽分润与双方公会税）、双边多物料分别写入对方 `market_deliveries`（`contract_offer` / `contract_ask`）；
+  - 任意条件不满足时整笔事务干净回滚，绝不吞料、零竞态窗口。
   """
   @spec accept_contract(map()) :: {:ok, map()} | {:error, term()}
   def accept_contract(attrs) when is_map(attrs) do
@@ -289,104 +260,56 @@ defmodule DataService.Contracts do
     hub_org_id = Map.get(attrs, :hub_org_id)
     org_fee_share_bps = Map.get(attrs, :org_fee_share_bps, 0)
     settlement_id = Map.fetch!(attrs, :settlement_id)
-    held_ask_assets = Map.get(attrs, :held_ask_assets, [])
     now = Map.get(attrs, :now, DateTime.utc_now())
 
-    case Repo.transaction(fn ->
-           case Ecto.Adapters.SQL.query!(
-                  Repo,
-                  """
-                  SELECT id, hub_id, issuer_cid, assignee_cid, acceptor_cid, status,
-                         offer_currency, ask_currency, offer_assets, ask_assets,
-                         escrow_id, broker_fee, expires_at, completed_at, inserted_at
-                  FROM economy_contracts
-                  WHERE id = $1
-                  FOR UPDATE
-                  """,
-                  [contract_id]
-                ).rows do
-             [] ->
-               fail_accept_with_refund(
-                 hub_id,
-                 acceptor_cid,
-                 held_ask_assets,
-                 nil,
-                 :contract_not_found,
-                 now
-               )
+    Repo.transaction(fn ->
+      case Ecto.Adapters.SQL.query!(
+             Repo,
+             """
+             SELECT id, hub_id, issuer_cid, assignee_cid, acceptor_cid, status,
+                    offer_currency, ask_currency, offer_assets, ask_assets,
+                    escrow_id, broker_fee, expires_at, completed_at, inserted_at
+             FROM economy_contracts
+             WHERE id = $1
+             FOR UPDATE
+             """,
+             [contract_id]
+           ).rows do
+        [] ->
+          Repo.rollback(:contract_not_found)
 
-             [row] ->
-               c = decode_contract(row)
+        [row] ->
+          c = decode_contract(row)
 
-               cond do
-                 c.hub_id != hub_id ->
-                   fail_accept_with_refund(
-                     hub_id,
-                     acceptor_cid,
-                     held_ask_assets,
-                     c.contract_id,
-                     :wrong_hub,
-                     now
-                   )
+          cond do
+            c.hub_id != hub_id ->
+              Repo.rollback(:wrong_hub)
 
-                 c.status != "open" ->
-                   fail_accept_with_refund(
-                     hub_id,
-                     acceptor_cid,
-                     held_ask_assets,
-                     c.contract_id,
-                     :contract_not_open,
-                     now
-                   )
+            c.status != "open" ->
+              Repo.rollback(:contract_not_open)
 
-                 DateTime.compare(c.expires_at, now) != :gt ->
-                   fail_accept_with_refund(
-                     hub_id,
-                     acceptor_cid,
-                     held_ask_assets,
-                     c.contract_id,
-                     :contract_expired,
-                     now
-                   )
+            DateTime.compare(c.expires_at, now) != :gt ->
+              Repo.rollback(:contract_expired)
 
-                 c.issuer_cid == acceptor_cid ->
-                   fail_accept_with_refund(
-                     hub_id,
-                     acceptor_cid,
-                     held_ask_assets,
-                     c.contract_id,
-                     :cannot_accept_own_contract,
-                     now
-                   )
+            c.issuer_cid == acceptor_cid ->
+              Repo.rollback(:cannot_accept_own_contract)
 
-                 not is_nil(c.assignee_cid) and c.assignee_cid != acceptor_cid ->
-                   fail_accept_with_refund(
-                     hub_id,
-                     acceptor_cid,
-                     held_ask_assets,
-                     c.contract_id,
-                     :not_contract_assignee,
-                     now
-                   )
+            not is_nil(c.assignee_cid) and c.assignee_cid != acceptor_cid ->
+              Repo.rollback(:not_contract_assignee)
 
-                 true ->
-                   settle_open_contract_in_tx(
-                     c,
-                     acceptor_cid,
-                     sales_tax_bps,
-                     hub_org_id,
-                     org_fee_share_bps,
-                     settlement_id,
-                     held_ask_assets,
-                     now
-                   )
-               end
-           end
-         end) do
-      {:ok, {:ok, res}} -> {:ok, res}
-      {:ok, {:error, reason}} -> {:error, reason}
-      {:error, reason} -> {:error, reason}
-    end
+            true ->
+              settle_open_contract_in_tx(
+                c,
+                acceptor_cid,
+                sales_tax_bps,
+                hub_org_id,
+                org_fee_share_bps,
+                settlement_id,
+                now
+              )
+          end
+      end
+    end)
   end
 
   @doc "发起人撤销尚未成交的合约：退还 `offer_currency` Escrow（不退挂单费）与 `offer_assets` 至待领交付箱。"
@@ -635,9 +558,17 @@ defmodule DataService.Contracts do
          hub_org_id,
          org_fee_share_bps,
          settlement_id,
-         held_ask_assets,
          now
        ) do
+    if c.ask_assets != [] do
+      case CharacterAssets.apply_transfers_in_tx(
+             assets_to_transfers(acceptor_cid, :system, c.ask_assets)
+           ) do
+        {:ok, _} -> :ok
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end
+
     entries =
       build_contract_currency_entries_in_tx(
         c,
@@ -647,99 +578,89 @@ defmodule DataService.Contracts do
         org_fee_share_bps
       )
 
-    money_res =
-      if entries == [] do
-        {:ok, :barter_only}
+    if entries != [] do
+      with {:ok, normalized} <- Contract.validate_entries(entries),
+           {:ok, _} <-
+             Economy.post_in_tx(
+               "contract:accept:#{c.contract_id}:#{settlement_id}",
+               "contract_accept",
+               normalized,
+               %{
+                 hub_id: c.hub_id,
+                 contract_id: c.contract_id,
+                 issuer_cid: c.issuer_cid,
+                 acceptor_cid: acceptor_cid
+               }
+             ) do
+        :ok
       else
-        with {:ok, normalized} <- Contract.validate_entries(entries) do
-          Economy.post_in_tx(
-            "contract:accept:#{c.contract_id}:#{settlement_id}",
-            "contract_accept",
-            normalized,
-            %{
-              hub_id: c.hub_id,
-              contract_id: c.contract_id,
-              issuer_cid: c.issuer_cid,
-              acceptor_cid: acceptor_cid
-            }
-          )
-        end
+        {:error, reason} -> Repo.rollback(reason)
       end
-
-    case money_res do
-      {:ok, _} ->
-        Ecto.Adapters.SQL.query!(
-          Repo,
-          """
-          UPDATE economy_contracts
-          SET status = 'completed', acceptor_cid = $2, completed_at = $3, updated_at = $3
-          WHERE id = $1
-          """,
-          [c.contract_id, acceptor_cid, now]
-        )
-
-        # 双方多物料写入各自在枢纽的统一待领交付箱，支持完全离线交割。
-        refund_assets_to_deliveries_in_tx(
-          c.hub_id,
-          acceptor_cid,
-          c.offer_assets,
-          "contract_offer",
-          c.contract_id,
-          now
-        )
-
-        refund_assets_to_deliveries_in_tx(
-          c.hub_id,
-          c.issuer_cid,
-          c.ask_assets,
-          "contract_ask",
-          c.contract_id,
-          now
-        )
-
-        gross_total = c.offer_currency + c.ask_currency
-
-        if gross_total > 0 do
-          Market.maybe_award_rep_in_tx(
-            "rep:contract_issuer:#{c.contract_id}",
-            c.issuer_cid,
-            hub_org_id,
-            gross_total,
-            "contract_completed",
-            %{hub_id: c.hub_id, contract_id: c.contract_id}
-          )
-
-          Market.maybe_award_rep_in_tx(
-            "rep:contract_acceptor:#{c.contract_id}",
-            acceptor_cid,
-            hub_org_id,
-            gross_total,
-            "contract_completed",
-            %{hub_id: c.hub_id, contract_id: c.contract_id}
-          )
-        end
-
-        {:ok,
-         %{
-           contract_id: c.contract_id,
-           issuer_cid: c.issuer_cid,
-           acceptor_cid: acceptor_cid,
-           balance: read_balance_in_tx(acceptor_cid)
-         }}
-
-      {:error, :insufficient_funds} ->
-        fail_accept_with_refund(
-          c.hub_id,
-          acceptor_cid,
-          held_ask_assets,
-          c.contract_id,
-          :insufficient_funds,
-          now
-        )
-
-      {:error, reason} ->
-        Repo.rollback(reason)
     end
+
+    Ecto.Adapters.SQL.query!(
+      Repo,
+      """
+      UPDATE economy_contracts
+      SET status = 'completed', acceptor_cid = $2, completed_at = $3, updated_at = $3
+      WHERE id = $1
+      """,
+      [c.contract_id, acceptor_cid, now]
+    )
+
+    # 双方多物料写入各自在枢纽的统一待领交付箱，支持完全离线交割。
+    refund_assets_to_deliveries_in_tx(
+      c.hub_id,
+      acceptor_cid,
+      c.offer_assets,
+      "contract_offer",
+      c.contract_id,
+      now
+    )
+
+    refund_assets_to_deliveries_in_tx(
+      c.hub_id,
+      c.issuer_cid,
+      c.ask_assets,
+      "contract_ask",
+      c.contract_id,
+      now
+    )
+
+    gross_total = c.offer_currency + c.ask_currency
+
+    if gross_total > 0 do
+      Market.maybe_award_rep_in_tx(
+        "rep:contract_issuer:#{c.contract_id}",
+        c.issuer_cid,
+        hub_org_id,
+        gross_total,
+        "contract_completed",
+        %{hub_id: c.hub_id, contract_id: c.contract_id}
+      )
+
+      Market.maybe_award_rep_in_tx(
+        "rep:contract_acceptor:#{c.contract_id}",
+        acceptor_cid,
+        hub_org_id,
+        gross_total,
+        "contract_completed",
+        %{hub_id: c.hub_id, contract_id: c.contract_id}
+      )
+    end
+
+    %{
+      contract_id: c.contract_id,
+      issuer_cid: c.issuer_cid,
+      acceptor_cid: acceptor_cid,
+      balance: read_balance_in_tx(acceptor_cid)
+    }
+  end
+
+  defp assets_to_transfers(from, to, assets) do
+    Enum.map(assets, fn %{kind: 1, id: id, amount: amount} ->
+      %{from: from, to: to, asset: {:material, id, amount}}
+    end)
   end
 
   defp build_contract_currency_entries_in_tx(
@@ -772,23 +693,6 @@ defmodule DataService.Contracts do
       end
 
     offer_entries ++ ask_entries
-  end
-
-  defp fail_accept_with_refund(hub_id, acceptor_cid, held_ask_assets, contract_id, reason, now) do
-    if held_ask_assets != [] do
-      refund_assets_to_deliveries_in_tx(
-        hub_id,
-        acceptor_cid,
-        held_ask_assets,
-        "contract_refund",
-        contract_id,
-        now
-      )
-
-      {:error, reason}
-    else
-      Repo.rollback(reason)
-    end
   end
 
   defp refund_closed_contract_in_tx(c, reason_tag, now) do

@@ -117,7 +117,6 @@ defmodule VoxelRegion.StorageS1CompactCodecTest do
       caster_energy: %{},
       anima_ledger: %{},
       material_supplies: %{},
-      trade_receipts: %{},
       craft_ledger: %{},
       food_ledger: %{},
       food_receipts: %{},

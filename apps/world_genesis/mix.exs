@@ -34,6 +34,7 @@ defmodule WorldGenesis.MixProject do
     [
       {:mmo_contracts, in_umbrella: true},
       {:data_service, in_umbrella: true},
+      {:character_server, in_umbrella: true},
       {:voxel_region, in_umbrella: true},
       {:scene_server, in_umbrella: true},
       {:world_server, in_umbrella: true, runtime: false}

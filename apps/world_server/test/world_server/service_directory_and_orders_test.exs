@@ -2,8 +2,8 @@ defmodule WorldServer.ServiceDirectoryAndOrdersTest do
   @moduledoc "Hello 69 统一服务入口目录（物理锚点 + NPC 双载体距离裁决）、HubPolicy 多载体校验单测。"
   use ExUnit.Case, async: true
 
+  alias CharacterServer.Economy.HubPolicy
   alias MmoContracts.Session.ServiceEndpointEntry
-  alias WorldServer.Economy.HubPolicy
   alias WorldServer.ServiceDirectory
 
   test "ServiceDirectory 合并同一 Scene 内的物理锚点与在线功能 NPC 并按双载体裁决距离" do
@@ -159,26 +159,35 @@ defmodule WorldServer.ServiceDirectoryAndOrdersTest do
                opts
              )
 
-    # HubPolicy 同步走双载体距离校验（即使远超 hub.position，只要靠近周衡也放行）
+    # HubPolicy 通过注入 ServiceDirectory.proximity_opts 同步走双载体距离校验（即使远超 hub.position，只要靠近周衡也放行）
     hub = %{hub_id: "qinglan_market", scene_id: 1, position: {0.0, 517.0, 0.0}, radius_m: 6.0}
 
     assert :ok ==
-             HubPolicy.check_proximity(hub, [
-               {:scene_id, 1},
-               {:position, {32.0, 517.0, 32.0}} | opts
-             ])
+             HubPolicy.check_proximity(
+               hub,
+               ServiceDirectory.proximity_opts([
+                 {:scene_id, 1},
+                 {:position, {32.0, 517.0, 32.0}} | opts
+               ])
+             )
 
     assert {:error, :hub_out_of_range} ==
-             HubPolicy.check_proximity(hub, [
-               {:scene_id, 1},
-               {:position, {0.0, 517.0, 0.0}} | opts
-             ])
+             HubPolicy.check_proximity(
+               hub,
+               ServiceDirectory.proximity_opts([
+                 {:scene_id, 1},
+                 {:position, {0.0, 517.0, 0.0}} | opts
+               ])
+             )
 
     assert {:error, :service_unavailable} =
-             HubPolicy.check_proximity(hub,
-               scene_id: 1,
-               position: hub.position,
-               npc_positions: []
+             HubPolicy.check_proximity(
+               hub,
+               ServiceDirectory.proximity_opts(
+                 scene_id: 1,
+                 position: hub.position,
+                 npc_positions: []
+               )
              )
 
     assert {:error, :position_unavailable} = HubPolicy.check_proximity(hub, scene_ref: self())

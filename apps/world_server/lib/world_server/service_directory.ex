@@ -6,7 +6,7 @@ defmodule WorldServer.ServiceDirectory do
   - 汇总指定 Scene 内所有完好的物理服务锚点（`VoxelRegion.World.service_anchor_directory/1`）
     与在线功能 NPC 载体（`SceneServer.Movement.Scene.npc_positions/1` + 服务绑定配置）；
   - 向 Gate / 客户端输出统一的 `MmoContracts.Session.ServiceEndpointEntry` 列表；
-  - 为 `WorldServer.Economy.HubPolicy`（市集/合约）与 `WorldServer.Orders`（冒险者公会委托板）
+  - 为 `CharacterServer.Economy.HubPolicy`（市集/合约）与 `WorldServer.Orders`（冒险者公会委托板）
     提供唯一 proximity 裁决：只要同 Scene 内存在至少一个存活物理锚点或在线绑定 NPC 位于 `reach_m` 内即放行。
   """
 
@@ -60,6 +60,14 @@ defmodule WorldServer.ServiceDirectory do
         not Keyword.has_key?(opts, :physical_anchors) and
         not Keyword.has_key?(opts, :npc_positions)
 
+  @doc "为 `CharacterServer.Economy.HubPolicy` 注入本服存活载体距离校验函数。"
+  @spec proximity_opts(keyword()) :: keyword()
+  def proximity_opts(opts) when is_list(opts) do
+    Keyword.put_new(opts, :proximity_check_fn, fn kind, target, sid, pos ->
+      check_proximity(kind, target, sid, pos, opts)
+    end)
+  end
+
   @doc "以同场景存活载体的权威位置裁决交互距离。"
   def check_proximity(kind, target, scene_id, {x, y, z}, opts \\ []) do
     with {:ok, all} <- carriers(scene_id, opts) do
@@ -100,7 +108,11 @@ defmodule WorldServer.ServiceDirectory do
       ids =
         Keyword.get_lazy(opts, :scene_ids, fn ->
           routes = Application.get_env(:world_server, :movement_routes, %{})
-          hubs = Application.get_env(:world_server, :market_hubs, %{})
+
+          hubs =
+            Application.get_env(:character_server, :market_hubs) ||
+              Application.get_env(:world_server, :market_hubs, %{})
+
           Map.keys(routes) ++ Enum.map(Map.values(hubs), & &1.scene_id)
         end)
 

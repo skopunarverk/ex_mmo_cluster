@@ -31,6 +31,7 @@ defmodule SceneServer.MixProject do
       {:observer_cli, "~> 1.7"},
       {:benchee, "~> 1.0", only: :dev},
       {:mmo_contracts, in_umbrella: true},
+      {:character_server, in_umbrella: true},
       {:voxel_region, in_umbrella: true, runtime: false},
       {:data_service, in_umbrella: true}
       # {:dep_from_hexpm, "~> 0.3.0"},

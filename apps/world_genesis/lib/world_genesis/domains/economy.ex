@@ -207,10 +207,10 @@ defmodule WorldGenesis.Domains.Economy do
         {Map.put(hub_acc, hub.hub_id, resolved_hub), next_contracts}
       end)
 
-    Application.put_env(:world_server, :market_hubs, resolved_hubs)
-    Application.put_env(:world_server, :market_seed_contracts, resolved_contracts)
+    Application.put_env(:character_server, :market_hubs, resolved_hubs)
+    Application.put_env(:character_server, :market_seed_contracts, resolved_contracts)
 
-    seed_report = WorldServer.Market.seed_all_hubs_with_report(now: now)
+    seed_report = CharacterServer.Market.seed_all_hubs_with_report(now: now)
     %{hubs_configured: map_size(resolved_hubs), market_seed: seed_report}
   end
 
@@ -218,7 +218,7 @@ defmodule WorldGenesis.Domains.Economy do
   @spec audit(MapSet.t(), MapSet.t() | nil) :: %{hubs: [map()], economy_audit: map()}
   def audit(org_id_set, prod_set) do
     hub_stats =
-      Enum.map(WorldServer.Market.hubs(), fn {hub_id, hub} ->
+      Enum.map(CharacterServer.Market.hubs(), fn {hub_id, hub} ->
         [[open_seed_orders]] =
           Ecto.Adapters.SQL.query!(
             Repo,

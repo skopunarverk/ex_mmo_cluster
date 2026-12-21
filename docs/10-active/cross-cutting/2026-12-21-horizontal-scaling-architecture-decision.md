@@ -1,0 +1,172 @@
+---
+status: active
+date: 2026-12-21
+scope: cross-cutting
+branch: dyzdyz010/zone-sharding
+server_worktree: C:/Users/DYZ/orca/workspaces/ex_mmo_cluster/zone-sharding
+client_worktree: C:/Users/DYZ/orca/workspaces/Voxim/zone-sharding
+---
+
+# 水平扩展架构改造决策稿：`character_server` 独立域 + 无缝大陆多 `WorldShard` 分片 + 共享碰撞
+
+> 本决策稿承接 [区域分片与场景无关服务边界演进蓝图](2026-12-21-zone-sharding-and-scene-agnostic-services-design.md)，作为 `dyzdyz010/zone-sharding` 双仓独立分支的正式可执行设计与验收基线。
+> 遵循 `AGENTS.md` §2（极简 / DRY / SSOT / 高内聚低耦合 / 功能模块正交 / 迁移一步到位删旧不留双源 / 证据优先）与 `../Voxim/Docs/Testing.md`（先写最小红测反例，同一事实只在权威层测一次）。
+
+---
+
+## 1. 目标与非目标
+
+### 目标
+1. **彻底消除全图单点与依赖倒置**：新建场景无关 OTP App **`character_server`**，位于 `data_service` 之上、`voxel_region`/`scene_server`/`world_server` 之下；将 8 类角色/全局非空间状态从 `VoxelRegion.World` 迁出到 PostgreSQL，消除跨系统交易 Saga，使经济/市集/合约/背包全部收口为单库 ACID 事务。
+2. **根治 `M-RC3` 并删除 `VoxelRegion.Replica`**：在 `VoximMovement` Rust 内核引入跨玩家共享碰撞几何/Zone 级共享碰撞世界；以 `ZoneSupervisor`（`:rest_for_one`）同节点共置 `{WorldShard, Scene}`，删除整层只读 `Replica`。
+3. **单一无缝大陆多 `WorldShard` 真分片**：
+   - 数据库体素表按 `shard_id` 分区，每片拥有独立单调 `shard_seq`；
+   - 分片网格按 **`512 m`（8×8 L0 = 1×1 L3）对齐**，每片同步自持 `L0..L3`，`L4–L5` 由异步 `VoxelRegion.CoarseAggregator` 聚合；
+   - 相邻 `WorldShard` 之间维护 **1-region（64 m）只读 Halo**，支撑 payload `66³` 边界环、热传导/辐射、液体跨缝流动与投射物跨片移交；
+   - HTTP `/game/regions` 按 `{level, rx, ry, rz}` 路由分片并拼回原二进制载荷；
+   - 升级双端线协议至 **Hello 73**（保留 G0 冻结 31 份样本不改写），为体素流与跨 Zone `Transfer` 引入显式 `shard_id`（`u32`）与每片独立 `(shard_id, seq)`。
+
+4. **压低百人同屏 AOI $O(N^2)$ UDP 出站带宽与发包开销**（承接 2026-12-21 本地 `i7-13700F` 8C/16G 同构压测 handoff `msg_1e11cea1fc93`）：
+   - 在 `SceneServer.Movement.AOI` / `ReplicationWorker` 引入距离与密度分级降频（Interest LOD）、静止/微动抑制与带饥饿累加器的单观察者每帧实体预算调度；
+   - 在 `GateServer.Session.QuicConnection` 消除 `pack_datagram` 的 $O(k^2)$ 重复二进制编码（并在 Hello 73 评估是否补充轻量多 tick 批包头）；
+   - 将 **100 人全员同屏 60 Hz 连续移动** 的服务端 UDP TX 带宽从 **`260.3 Mbps` 压低至 `≤ 30–50 Mbps`**，同步显著降低 `100–130` 人场景的 CPU 与 `p95` 延迟。
+
+### 非目标（本分支不做）
+- 不修改 G0 冻结的 31 份二进制 fixture 及两份 manifest。
+- 不触碰 `master` / `main` 主工作区及线上 `192.144.200.208`。
+
+---
+
+## 2. 核心架构决策与证据依据
+
+### D1：新建独立 OTP App `character_server`（解决 DAG 倒置 + 消灭交易 Saga）
+
+**现状痛点（源码实证）**：
+- 当前 Umbrella 依赖树中，`world_server` 位于 `scene_server` 与 `voxel_region` 之上（`apps/world_server/mix.exs:27-36`）：
+  - `voxel_region` 无法调用 `world_server`（会成环），被迫把 `material_balances`、`phase_inventory`、`item_balances`、`equipped_loadouts`、`caster_energy`、`food_ledger`/`food_receipts`、`beacon_attunements`、`prefab_licenses`、`trade_receipts` 全部留在 `VoxelRegion.World` 内；
+  - `gate_server`、`scene_server/mob/runtime.ex`、`npc_server` 被迫绕过 `world_server` 直接调用 `DataService.{Economy,CharacterSpells,Orgs,BodyStore}`；
+  - 货币在 PG、材料/物品在 `World`，导致 P2P 交易、市集与合约必须维护复杂的 PG Escrow + World 幂等收据 + `Economy.Reconciler` 分布式 Saga。
+
+**目标 Umbrella DAG（严格单向无环）**：
+
+```mermaid
+flowchart TB
+  C[mmo_contracts\n纯线协议与契约]
+  DS[data_service\nPG Repo 与底表]
+  CS["character_server（新增 OTP App）\n场景无关唯一权威：背包/装备/相态/施法账/信标调谐\n货币/市集/合约/订单/公会/声望/组队/预制件许可"]
+  VR["voxel_region\n纯空间体素：WorldShard / Halo / CoarseAggregator / Weather"]
+  SS["scene_server\n纯空间 60Hz：Scene / Player / AOI / 共享碰撞 / Mob / Trade握手"]
+  WS["world_server（瘦身为纯协调层）\nSession / Topology / ZoneSupervisor / 跨Zone移交 / WorldManager / Sovereignty空间领地"]
+  AG["auth_server / gate_server / npc_server / world_genesis"]
+
+  C --> DS --> CS
+  CS --> VR
+  CS --> SS
+  CS --> WS
+  VR --> WS
+  SS --> WS
+  WS --> AG
+  CS --> AG
+```
+
+**工程原则**：
+- `character_server` **零依赖 `scene_server` 与 `voxel_region`**，对坐标与 Scene 完全无状态（location-independent），可水平部署多节点；
+- **玩家与 NPC 资产统一归属 `character_server`，但 `npc_server` 不并入**：玩家与 NPC 共用 `cid` 与同一套背包/装备/货币/施法账/调谐真值，全部由 `character_server` 统一拥有；`npc_server` 仍是与 `gate_server` 平级的“常驻自治代理驱动（LLM/记忆/感知/日程）”，只消费 `character_server` 与 `Zone`，保持单向无环与崩溃域隔离。
+- 强一致状态由 PostgreSQL 行锁（按主键升序 `SELECT ... FOR UPDATE`）+ 唯一 `idempotency_key` 保证单库 ACID，**不为无状态事务套冗余 GenServer 瓶颈**；仅保留确需定时/活性维护的监督子进程（`Market.Maintainer`、`Party` 成员活性）。
+- 一步到位删除 `WorldServer.Economy.Reconciler`、PG Escrow 中间状态与 `VoxelRegion.World` 内 `trade_receipts` 及 8 类已迁出角色资产字段（同切片“建新 → 迁移 → 切换 → 删旧”）。
+- **地形↔背包跨边界交互（仅 2 类）**：
+  - 采集/挖矿/进食产生资产：`WorldShard` 提交地形后生成确定性 `op_id = {content_version, shard_id, seq, ordinal}`，幂等入账 `character_server`（持久化 `character_asset_receipts` 防重放，失败由 `WorldShard` 持久 outbox 重试直至确认）；
+  - 建造/制作/施法消耗资产：`character_server` 先带 `op_id` 预扣或直接校验，地形提交失败时按 `op_id` 幂等退还（有界补偿，绝不双花或吞料）。
+
+### D2：共享原生碰撞世界（根治 `M-RC3`）+ `ZoneSupervisor` 共置 + 删除 `Replica`
+
+- **Rust 核共享几何（`../Voxim/Plugins/VoximMovement/Native` + `apps/scene_server/native/voxim_movement_nif`）**：
+  - `online::World` 当前对每次 `set_chunks` 执行 `resource.0.clone()`，不同玩家各自独立编译并持有相同 chunk 的 `SharedShape` 与 `Arc<ChunkMeta>`。
+  - 新增线程安全共享缓存资源 `ResourceArc<ChunkCacheResource>`（或 Zone 级共享 `WorldResource` 出版）：同 Zone 内按 `{chunk_coord, cell_hash}` 复用同一份 `Arc<CompiledChunk>`（含 `SharedShape` + `Arc<ChunkMeta>`），并由 Zone 碰撞 owner 统一维护本 Zone 活跃碰撞世界（`Player` 在本 Zone 内直接共享引用，仅在跨缝 1-region Halo 边界合入邻区只读 chunk）。
+- **`ZoneSupervisor`（`:rest_for_one`）**：
+  - 子树 A：`VoxelRegion.WorldShard`（本 Zone 体素真值、装页写盘、热/液/电路/魔法演化、本 Zone 共享碰撞源）；
+  - 子树 B：`SceneServer.Movement.Scene`（本 Zone 60Hz 时钟、`Player` 池、`Replication`、`Mob`、`Trade` 距离握手）；
+  - `:rest_for_one` 保证 B 重启不波及 A，A 重启自动刷新依赖其本机碰撞表的 B。
+- **彻底删除 `VoxelRegion.Replica`**：全仓仅 4 处调用点（`topology.ex`、`voxel_region/application.ex`、`mob/runtime.ex`、`world.ex`/`observation.ex`/`log.ex`），同切片删净。
+
+### D3：`512 m`（`L3` 对齐）单大陆多 `WorldShard` 分片 + 1-region Halo + 异步 `L4–L5`
+
+- **分片几何（为什么选 `512 m = 8×8` L0 对齐）**：
+  - `L0 = 64 m`、`L1 = 128 m`、`L2 = 256 m`、`L3 = 512 m`、`L4 = 1024 m`、`L5 = 2048 m`（`VoxelRegion.Spatial`）。
+  - 当每个 `WorldShard` 覆盖 `L3`（`512 m`）整数倍的完整 XYZ 柱域（如青岚 `zone_1` 覆盖 `rx < 8`、奥尔图托尔 `zone_2` 覆盖 `rx >= 8`，或标准 `512 m × 512 m` 规则网格，完整 XYZ 无 Y 截断，遵守架构铁律 11）：
+    - **`L0..L3` 永不跨分片**，每个 `WorldShard` 同步自持 100% 的 `L0..L3` 规约、结构与树冠，零跨片同步锁；
+    - 仅 **`L4` 与 `L5`** 跨越多个分片，剥离给独立的异步 `VoxelRegion.CoarseAggregator`（消费各 `WorldShard` 发布的 `L3` 脏通知，异步规约更新 `L4–L5` 写库并对外提供 HTTP 服务）。
+- **数据库按 `shard_id` 分区**：
+  - `voxel_overlay_log`、`voxel_safe_prefix`、`voxel_world_globals` 增加 `shard_id :: text`（旧数据默认迁移到对应分片，消除多片共用同一 `content_version` 的主键冲突）；
+  - `voxel_page_segment` 已按 `(content_version, level, rx, ry, rz, ...)` 天然按空间坐标正交，`L0..L3` 由所属 `WorldShard` 独占写，`L4..L5` 由 `CoarseAggregator` 独占写；
+  - `voxel_world_state` 中 `domain=1`（物品/装备）与 `domain=2`（预制件许可）在 Slice 1 迁入独立关系表后清空退场。
+- **1-region（64 m）Halo 与跨缝物理边界裁决**：
+  - 每片 `WorldShard` 订阅相邻分片边界 1 层 L0 region 的只读快照与增量，维护本片 Halo 缓存（含对方编好的 `66³` VXR4 payload 与核心体素格）：
+    1. **Payload 66³ 邻环 & 玩家近缝 `3×3×3` 碰撞窗**：玩家贴近接缝时，`R ± 1` 深入邻片恰好 1 个 L0 region（64 m），1-region Halo 100% 覆盖；
+    2. **热传导（±1 格）与热辐射（≤32 格，当前 8 格）**：1-region Halo 完全覆盖，跨缝边界节点产生热通量后发异步 `{:halo_heat_flux, ...}` 给邻片提交；
+    3. **液体（±1 格/步）**：流出边界格时，源片扣量并携带幂等 `flux_id` 发 `{:halo_liquid_transfer, ...}` 给邻片加量（邻片拒收则退回，严格质量与焓守恒）；
+    4. **投射物**：跨越分片边界时，直接移交飞行体状态给邻片 `WorldShard`（无邻片则消散）；
+    5. **预制件 / 机关 / 电路**：锚定于根 `home` 所属分片，跨分片接缝放置显式返回 `{:error, :cross_shard_placement_unsupported}`；电路在分片边界截断（与现有 `Protection.same_holder?` 一致）。
+- **HTTP `/game/regions` 透明路由**：
+  - `AuthServer` / `VoxelRegion.Router` 按请求内每条 `{level, rx, ry, rz}` 拆分到所属 `WorldShard`（`L0..L3`）或 `CoarseAggregator`（`L4..L5`），并发拉取后按原顺序组装同一二进制回复（零 HTTP 线格式变更）。
+
+### D4：双端协议 Hello 73 — 显式 `shard_id` 与每片独立 `(shard_id, seq)`
+
+- `MmoContracts.Session.Codec.protocol_version()` 升级至 **`73`**，双端同步更新黄金字节测试（不改写 G0 冻结 31 份样本）。
+- 新增字段（大端/小端分别严格遵循各域既有字节序）：
+  1. M1 Session `SessionStart`、`Ready`、`InputStart`、`Transfer` 增加 `shard_id :: u32`（`Transfer` 携带目标分片的 `next_shard_id` 与 `next_transaction_seq`，客户端收到 `Transfer` 时按目标 `(shard_id, seq)` 重新锚定事务序号，彻底解除全图单一 `seq` 假设）；
+  2. M1 Voxel `CanonicalBootstrap`、`CollisionWindow`、`CollisionApplied`、`TimelineFence`、`PropertyBatch` 增加 `shard_id :: u32`；
+  3. `0x79 VoxelLogTransaction`（及 `0x77` 如保留）增加 `shard_id :: u32`（与 `seq :: u64` 组成联合键 `(shard_id, seq)`）；
+  4. UE 5.8 客户端（`VoxelGateCodec`、`MmoSessionCodec`、`VoxelM1Client`、`MmoPrediction`、`MmoCollisionHistory`、`FVoxelLodWorld`）按 `shard_id` 校验帧归属并在跨 Zone `Transfer` 时无缝切换当前分片游标（支持边界 1-region Halo 区域正常落盘与渲染，不丢帧、不触发 stale 误判）。
+
+### D5：百人同屏 AOI $O(N^2)$ UDP 广播带宽与发包优化（证据驱动）
+
+**实测基准（2026-12-21 `i7-13700F` 8C/16G `r8` + 生产库快照 + 双 Scene `[1, 2]`，全员同屏出生广场 60 Hz 连续移动）**：
+
+| 同屏并发 `N` | 进服成功 | 服务端 CPU（满 800%） | 内存占用 | `TimeProbe` RTT (`p50 / p95`) | `OwnerAck` 完整度 | 服务端实测 UDP TX 带宽 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 10 人 | 10/10 | 均 55.5% / 峰 68.2% | 713 MiB | 16.9 / 17.1 ms | 94.5% | **1.9 Mbps** |
+| 25 人 | 25/25 | 均 116.5% / 峰 151.8% | 745 MiB | 1.1 / 17.1 ms | 94.5% | **11.8 Mbps** |
+| 50 人 | 50/50 | 均 187.0% / 峰 234.2% | 829 MiB | 17.2 / 18.1 ms | 94.5% | **47.6 Mbps** |
+| 75 人 | 74/75 | 均 336.2% / 峰 448.4% | 893 MiB | 17.2 / 21.9 ms | 94.2% | **113.3 Mbps** |
+| 100 人 | 100/100 | 均 521.9% / 峰 742.2% | 870 MiB | 12.5 / 19.8 ms | 94.8% | **260.3 Mbps** |
+| 130 人（拐点） | 130/130 | 均 592.0% / 峰 **805.5%** | 1.18 GiB | 21.8 / **888.5 ms** | 72.8% | 拥塞跌至 160.7 Mbps |
+
+**次要观测点（待并列观察）**：单人进服 `Join → Ready` 约 `806 ms`（含 `962.5 KiB` `CanonicalBootstrap`），但 100 人 25 ms 错峰集中进服时 `join p50` 升至 `6.8 s`（`p95 7.38 s`），130 人升至 `8.86 s`，说明集中进服链路存在串行排队点，后续在分片与压测时一并定位。
+
+**源码级根因定位**：
+1. `apps/scene_server/lib/scene_server/movement/aoi.ex:102-127`：每个 publish tick（20 Hz）对每个观察者的全部可见实体无差别全量下发 `Movement.SnapshotRecord`（单条记录经 `MmoContracts.Movement.Codec` 编码约 `119 B`，100 人同屏每人可见 99 人 × 20 Hz × 119 B ≈ `1.88 Mbps` 纯记录载荷 → 100 人合计 `188.5 Mbps` + QUIC/UDP 头 + 60 Hz `OwnerAck` ≈ **`260.3 Mbps`**）；
+2. `apps/gate_server/lib/gate_server/session/quic_connection.ex:771-790`：`pack_datagram/5` 已支持同 `server_tick` 的多记录 MTU 合包，但每合入 1 条记录都全量排序并重新调用 `Movement.Codec.encode`（$O(k^2)$ 重复编码开销），且 `server_tick` 稍有相位差即拆散为独立小包，导致 100 人同屏时每人每秒约 `300` 个 DATAGRAM，在 130 人时打满 8 核触发 `p95` 延迟悬崖。
+
+**工业最佳实践依据与设计（参考 Glenn Fiedler *Networked Physics*、Valve Source Engine *Snapshot Rate*、Overwatch GDC *Gameplay Architecture and Netcode*）**：
+1. **距离与密度分级降频（Interest LOD / Adaptive Replication Rate）**：在 `SceneServer.Movement.AOI` 内按观察者到目标的 3D 距离与当前视野密度确定目标最小刷新周期（publish 基准 20 Hz）：
+   - 低密度（可见 `≤ 24`）：近距（`≤ 12 m`）20 Hz，中距（`12–22 m`）10 Hz，远距（`22–34 m`）5 Hz；
+   - 高密度（可见 `> 24`）：近距（`≤ 8 m`）20 Hz，中距（`8–16 m`）5 Hz，远距（`16–34 m`）2 Hz；
+   - **静止/微动抑制**：目标位置变化 `< 0.01 m`、速度 `< 0.05 m/s` 且姿态/碰撞版本/生命态/动作标志未变时，仅按保活周期（2 Hz）发送，状态突变（起动、跳跃、翻越、碰撞版号或生命态变化）立即绕过抑制优先发送。
+2. **单观察者每帧实体预算 + 饥饿累加器（Dynamic Priority Scheduler）**：
+   - 每个观察者每 publish tick 设发送上限 `max_records_per_tick`（默认 `18`，约 2 个 MTU DATAGRAM）；
+   - 当到期候选超过预算时，按优先级 `score = distance_weight * motion_weight * (1 + starvation_ticks / period_ticks)` 选取 Top-`B`，未选中实体累加 `starvation_ticks` 并在下轮显著提权，保证远端实体永不饿死且高优先级近距目标不掉帧。
+   - **理论带宽核算**：100 人同屏最坏 60 Hz 全员移动时，单观察者每秒发送 `≤ 18 × 20 = 360 records/s`（实测按近 20 Hz + 中 5 Hz + 远 2 Hz 约 `250–320 records/s`），100 人合计纯记录载荷 `~24–30 Mbps`，叠加 QUIC/UDP 帧头与 60 Hz `OwnerAck` 预计 **`32–45 Mbps`**（从 `260.3 Mbps` 压低 `> 82%`），单观察者 DATAGRAM 包率从 `~300/s` 压低至 `≤ 40/s`。
+3. **Gate `pack_datagram` 线性化（$O(k)$ 一次编码）与 Hello 73 评估**：
+   - 将 `QuicConnection.pack_datagram` 改为基于单条 `SnapshotRecord` 固定线长计算包内剩余字节预算，装满上限后仅执行 **1 次** `Enum.sort_by` 与 **1 次** `Movement.Codec.encode`，彻底消除 $O(k^2)$ 重复编码；
+   - 保持 `MmoContracts.Movement.Snapshot` 线格式向前兼容（上述三项零协议改动即可达成 `≤ 30–50 Mbps` 目标）；在 Slice 4（Hello 73）同步评估是否需支持单 DATAGRAM 跨 tick 批包（仅当实测多 tick 拆包仍占比显著时引入，遵循极简哲学）。
+
+---
+
+## 3. 分切片执行计划与最小充分测试矩阵
+
+| 切片 | 范围与核心交付 | 必写红测反例（改前红、改后绿）与权威层验证 | 状态 |
+| --- | --- | --- | --- |
+| **Slice 0** | 隔离双仓工作区 + 本决策稿落盘 + 新工作区 WSL 编译基线验证 | `mix compile --warnings-as-errors` 0 警告 | 已完成 |
+| **Slice 1** | 新建 `apps/character_server`；PG 角色资产表 + 迁移；8 类资产迁出 `VoxelRegion.World`；`Economy/Market/Contracts/Orders/Orgs/Party/CreativeTrade` 收口至 `character_server`；删 Escrow/Reconciler Saga；采集/建造幂等凭证 | 1) `character_server` 脱离 `scene_server`/`voxel_region` 独立启动与并发 P2P/Market 单库 ACID 零和审计（`3/3` + `data_service 25/25`）；<br/>2) `world_server` / `gate_server` / `world_genesis` 经济与玩法闭环验证（`10/10` + `18/18` + `2/2`）；<br/>3) 双 `WorldShard` 共享 PG 资产 + `World` 零滞留外迁字段 + `Migration` 幂等回填 + `voxel_region` 65/65 全绿；<br/>4) 全仓 `--warnings-as-errors` 0 警告 | 已完成 |
+| **Slice 2** | `VoximMovement` Rust 共享碰撞缓存/Zone 共享 `WorldResource`；`ZoneSupervisor`（`:rest_for_one`）共置 `{WorldShard, Scene}`；彻底删除 `VoxelRegion.Replica` | 1) Rust 并发共享 `ChunkCache` / `WorldResource` 单测；<br/>2) `ZoneSupervisor` 杀死 `Scene` 不重启 `WorldShard`、杀死 `WorldShard` 连带重建 `Scene` 单测；<br/>3) 本地 `2 vCPU / 4.6 GiB` 16p 奥尔图托尔步行零 OOM 压测对比（证明 `M-RC3` 根治） | 待启动 |
+| **Slice 3** | DB 按 `shard_id` 分区；`512 m`（`L3`）对齐双 `WorldShard` 分片；1-region Halo（payload 环/热/液/投射物/跨缝预制件拒单）；异步 `CoarseAggregator`（`L4–L5`）；HTTP `/game/regions` 跨片路由 | 1) 双 `WorldShard` 同 `content_version` 独立 `shard_seq` 写库与冷恢复无冲突测试；<br/>2) 跨缝热传导、液体质量/焓守恒转移、投射物移交、跨缝预制件拒单测试；<br/>3) 异步 `L4–L5` 收敛与 HTTP 混批跨片路由测试 | 待启动 |
+| **Slice 4** | 双端升级 Hello 73（`shard_id` + per-shard `seq`）；`ex_mmo_cluster` + `../Voxim` 黄金字节测试；UE 5.8 编译；双 Zone 无缝跨界步行/传送/挖建/水流/交易 + 16p 全量验收 | 1) 双端 Hello 73 golden 字节测试（G0 31 份冻结样本保持不变）；<br/>2) UE 5.8 编译与 `VoximTestOnly` 协议/预测单测；<br/>3) 本地 `2 vCPU / 4.6 GiB` 复刻双真实 UE + 16p 跨 Zone 无缝移交 + 经济零和审计验收 | 待启动 |
+| **Slice 5** | 百人同屏 AOI $O(N^2)$ UDP 广播优化：`AOI` 距离/密度分级降频 + 静止抑制 + 饥饿累加器实体预算调度；`QuicConnection.pack_datagram` $O(k)$ 线性化合包 | 1) 红测反例：100 实体同屏连续移动时单观察者每帧记录数封顶、近距维持 20 Hz、远距按档降频且零饿死、静止实体降频且状态突变即时穿透；<br/>2) `QuicConnection` 线性合包字节边界与顺序单测；<br/>3) 同构 100p/130p 全员同屏 60 Hz 移动压测验收：UDP TX `260.3 Mbps → ≤ 30–50 Mbps`，CPU 与 `p95` 延迟显著下降 | 待启动 |
+
+---
+
+## 4. 风险与隔离约束
+
+1. **双仓路径隔离**：`C:/Users/DYZ/orca/workspaces/ex_mmo_cluster/Voxim` 当前为指向 `D:/hemifuture/Voxim` 的共享 junction；从 Slice 2 起修改 `Voxim` Rust 核与 C++ 时，将在 `zone-sharding` 工作区内显式指向 `C:/Users/DYZ/orca/workspaces/Voxim/zone-sharding`（绝不修改共享 junction 影响主工作区，也绝不触碰 `D:/hemifuture/Voxim` 中用户的未提交改动）。
+2. **数据迁移可验证**：Slice 1（`voxel_world_globals` / `voxel_world_state` → PG 角色资产表）与 Slice 3（旧单世界体素表 → 带 `shard_id` 分片表）均提供可重复、幂等、可审计的一次性迁移任务，并在本地生产库快照复刻上跑通验证。

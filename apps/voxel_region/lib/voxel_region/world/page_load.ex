@@ -294,6 +294,7 @@ defmodule VoxelRegion.World.PageLoad do
   必须按到达顺序处理。前一条因装页挂起时，后到的排在它后面（`hold/2` 起排、`enqueue/3` 排队、`release/2` 取下）；其他消息 nil。
   """
   def order_key({:input, _context, entry}), do: order_key(message(entry))
+  def order_key({:with_character_ctx, _cid, _ctx, inner}), do: order_key(inner)
   def order_key({tag, key, _, _, _}) when tag == :prepare_cast, do: {:action, key}
   def order_key({tag, key, _, _}) when tag in [:authorize_cast, :prepare_beacon, :commit_beacon, :prepare_sort, :commit_sort],
     do: {:action, key}

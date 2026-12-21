@@ -235,9 +235,6 @@ defmodule SceneServer.Movement.Player do
       interrupt_m: @channel_interrupt_m
     }
 
-  # 读条动作种类 → World 的开始 / 结束消息（传送不经 World，不在表里）。
-  @channel_prepare %{beacon: :prepare_beacon, sort: :prepare_sort, craft: :prepare_craft}
-  @channel_commit %{beacon: :commit_beacon, sort: :commit_sort, craft: :commit_craft}
   # 读条中走开即打断时回的原因。
   @channel_moved %{beacon: :beacon_moved, sort: :cast_cancelled, craft: :cast_cancelled, teleport: :teleport_moved}
 
@@ -1126,7 +1123,7 @@ defmodule SceneServer.Movement.Player do
             request
           )
         else
-          send(state.authority_ref, {@channel_prepare[kind], key, actor_context(state), request})
+          dispatch_channel_prepare(state.authority_ref, kind, key, actor_context(state), request)
         end
 
         action = %{
@@ -1533,10 +1530,7 @@ defmodule SceneServer.Movement.Player do
           action.request
         )
       else
-        send(
-          state.authority_ref,
-          {@channel_commit[kind], key, actor_context(state), action.request}
-        )
+        dispatch_channel_commit(state.authority_ref, kind, key, actor_context(state), action.request)
       end
 
       {:noreply, %{state | action: %{action | phase: :committing, timer: nil}}}
@@ -5422,6 +5416,14 @@ defmodule SceneServer.Movement.Player do
     do:
       {state.position, state.velocity, state.grounded, state.wall_kick_used, state.mantle_phase,
        state.mantle_ticks_left, state.mantle_target}
+
+  defp dispatch_channel_prepare(world, kind, key, actor, request) do
+    VoxelRegion.World.prepare_channel(world, kind, key, actor, request)
+  end
+
+  defp dispatch_channel_commit(world, kind, key, actor, request) do
+    VoxelRegion.World.commit_channel(world, kind, key, actor, request)
+  end
 
   defp from_pod(
          {position, velocity, grounded, wall_kick_used, mantle_phase, mantle_ticks_left,

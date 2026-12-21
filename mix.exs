@@ -28,6 +28,7 @@ defmodule Cluster.MixProject do
         include_erts: true,
         applications: [
           data_service: :permanent,
+          character_server: :permanent,
           voxel_region: :permanent,
           scene_server: :permanent,
           auth_server: :permanent,

@@ -68,7 +68,7 @@ defmodule NpcServer.Skills.MarketTrade do
       %{scene_id: scene, position: {x, y, z}}
       when is_integer(scene) and scene > 0 and
              is_number(x) and is_number(y) and is_number(z) ->
-        {execute, context} = Keyword.pop(opts, :market_exec, &WorldServer.Market.execute/2)
+        {execute, context} = Keyword.pop(opts, :market_exec, &CharacterServer.Market.execute/2)
         execute.(Map.merge(plan, %{cid: cid, hub_id: hub_id}), context)
 
       _ ->

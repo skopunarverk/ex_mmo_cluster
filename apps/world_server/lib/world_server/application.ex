@@ -20,9 +20,7 @@ defmodule WorldServer.Application do
         {WorldServer.WorldManager, name: WorldServer.WorldManager},
         {WorldServer.Party, name: WorldServer.Party},
         {WorldServer.CityProject, name: WorldServer.CityProject},
-        WorldServer.Sovereignty.Supervisor,
-        {WorldServer.Economy.Reconciler, name: WorldServer.Economy.Reconciler},
-        {WorldServer.Market.Maintainer, name: WorldServer.Market.Maintainer}
+        WorldServer.Sovereignty.Supervisor
       ] ++
         children ++
         WorldServer.FloatingIsland.Boot.child_specs()

@@ -32,6 +32,7 @@ defmodule VoxelRegion.World do
   alias VoxelRegion.{OverlayLog, Damage}
   alias VoxelRegion.{CollisionSource, FileStore, Prefab}
   alias VoxelRegion.{Access, Phase, Protection}
+  alias VoxelRegion.CharacterBridge
   alias VoxelRegion.World.Mechanisms
   alias MmoContracts.WorldProfile
   alias MmoContracts.Voxel.{Codec, Payload}
@@ -44,7 +45,6 @@ defmodule VoxelRegion.World do
     Volley,
     Catalogs,
     Claims,
-    Economy,
     Edits,
     HeatCommit,
     Items,
@@ -277,9 +277,30 @@ defmodule VoxelRegion.World do
 
   # 刷新姿态可能带来新的来源键。下一轮令牌已在 World 登记后才释放上一轮。
   defp prepared_intent(server, message) do
-    result = VoxelRegion.World.PageLoad.call(server, {:prepare_intent, message}, 300_000)
-    finish_preparation(server, message, result)
+    case intent_actor_cid(message) do
+      cid when is_integer(cid) and cid > 0 ->
+        CharacterBridge.call_with_ctx(server, cid, fn
+          {:with_character_ctx, ^cid, ctx} ->
+            wrapped = {:with_character_ctx, cid, ctx, message}
+            result = VoxelRegion.World.PageLoad.call(server, {:prepare_intent, wrapped}, 300_000)
+            finish_preparation(server, wrapped, result)
+
+          :local ->
+            result = VoxelRegion.World.PageLoad.call(server, {:prepare_intent, message}, 300_000)
+            finish_preparation(server, message, result)
+        end)
+
+      _ ->
+        result = VoxelRegion.World.PageLoad.call(server, {:prepare_intent, message}, 300_000)
+        finish_preparation(server, message, result)
+    end
   end
+
+  defp intent_actor_cid({tag, actor, _req})
+       when tag in [:tool_intent, :production_intent, :blueprint_action_intent],
+       do: CharacterBridge.extract_cid(actor)
+
+  defp intent_actor_cid(_), do: nil
 
   defp finish_preparation(
          server,
@@ -365,17 +386,26 @@ defmodule VoxelRegion.World do
   end
 
   # 读整张属性表的维护入口：有前缀时先装全部有行的页（M2b），等装页而不用 5 s 默认超时。
-  def publish_properties(server, path),
-    do: VoxelRegion.World.PageLoad.call(server, {:publish_properties, Damage.load(path)}, 300_000)
+  def publish_properties(server, path) do
+    catalog = Damage.load(path)
+
+    with :ok <- CharacterBridge.check_catalog_items_compatible(server, catalog) do
+      VoxelRegion.World.PageLoad.call(server, {:publish_properties, catalog}, 300_000)
+    end
+  end
 
   @doc "全局系统作者入口：从明确的旧目录升级可玩参数，保留实例存量并记录热参考重标。"
-  def publish_parameters(server, path, expected_digest),
-    do:
+  def publish_parameters(server, path, expected_digest) do
+    catalog = Damage.load(path)
+
+    with :ok <- CharacterBridge.check_catalog_items_compatible(server, catalog) do
       VoxelRegion.World.PageLoad.call(
         server,
-        {:publish_parameters, Damage.load(path), expected_digest},
+        {:publish_parameters, catalog, expected_digest},
         300_000
       )
+    end
+  end
 
   @doc "只测试作者入口：从资产导出的实验参数启动有限供能热源；不开放给 Gate 玩家意图。"
   def thermal_experiment(server, path) do
@@ -540,9 +570,13 @@ defmodule VoxelRegion.World do
 
   defp valid_author_regions?(_), do: false
 
-  @doc "角色确认余额；单位为一个 canonical 微格体积。"
-  def material_balances(server, cid),
-    do: VoxelRegion.World.PageLoad.call(server, {:material_balances, cid}, 300_000)
+  @doc "角色确认余额；单位为一个 canonical 微格体积（PG 模式下直读 `character_server`）。"
+  def material_balances(server, cid) do
+    case CharacterBridge.mode(server) do
+      {:pg, meta} -> CharacterBridge.material_balances(meta, server, cid)
+      :local -> VoxelRegion.World.PageLoad.call(server, {:material_balances, cid}, 300_000)
+    end
+  end
 
   @doc """
   全局系统功能（只读）：角色此刻能吃一份、能合成一次的材料——进食（action 5）与合成（action 4）的可行性门槛由 World
@@ -552,8 +586,18 @@ defmodule VoxelRegion.World do
   只读内存里的余额与目录，不装页；等待时限同本模块其它只读目录入口（`PageLoad.call/3` 的缺省）。
   执行时 World 仍按提交那一刻重新裁决。
   """
-  def production_options(server, cid),
-    do: VoxelRegion.World.PageLoad.call(server, {:production_options, cid})
+  def production_options(server, cid) do
+    CharacterBridge.call_with_ctx(server, cid, fn
+      {:with_character_ctx, ^cid, ctx} ->
+        VoxelRegion.World.PageLoad.call(
+          server,
+          {:with_character_ctx, cid, ctx, {:production_options, cid}}
+        )
+
+      :local ->
+        VoxelRegion.World.PageLoad.call(server, {:production_options, cid})
+    end)
+  end
 
   @doc """
   全局系统功能（只读）：`cells` 里角色 `cid` 不能改的宏格（在保护区内、区域不归它持有），保持输入顺序。判定与写意图提交时
@@ -563,27 +607,20 @@ defmodule VoxelRegion.World do
   def protected_cells(server, cid, cells),
     do: VoxelRegion.World.PageLoad.call(server, {:protected_cells, cid, cells})
 
-  @doc "全局系统功能：服务端授权供给材料，同角色/来源只记账一次；不经 Gate 暴露。"
-  def material_supply(server, cid, supply_id, quantities),
-    do:
-      VoxelRegion.World.PageLoad.call(
-        server,
-        {:material_supply, cid, supply_id, quantities},
-        300_000
-      )
+  @doc "全局系统功能：服务端授权供给材料，同角色/来源只记账一次；不经 Gate 暴露（PG 模式下直写 `character_server`）。"
+  def material_supply(server, cid, supply_id, quantities) do
+    case CharacterBridge.mode(server) do
+      {:pg, meta} ->
+        CharacterBridge.material_supply(meta, server, cid, supply_id, quantities)
 
-  @doc "全局系统功能：跨 World 交易结算的材料侧原子原语；同 settlement_id 幂等，已取消墓碑显式拒绝。"
-  def settle_trade(server \\ @name, settlement_id, transfers, audit_meta \\ %{}),
-    do:
-      VoxelRegion.World.PageLoad.call(
-        server,
-        {:settle_trade, settlement_id, transfers, audit_meta},
-        300_000
-      )
-
-  @doc "全局系统功能：为超时恢复器持久化 :cancelled 墓碑；若已提交则返回 {:already_committed, seq}。"
-  def cancel_trade_receipt(server \\ @name, settlement_id),
-    do: VoxelRegion.World.PageLoad.call(server, {:cancel_trade_receipt, settlement_id}, 300_000)
+      :local ->
+        VoxelRegion.World.PageLoad.call(
+          server,
+          {:material_supply, cid, supply_id, quantities},
+          300_000
+        )
+    end
+  end
 
   @doc "返回当前已接纳属性目录的发布原文。"
   def property_catalog_bytes(server \\ @name),
@@ -594,24 +631,44 @@ defmodule VoxelRegion.World do
     do: VoxelRegion.World.PageLoad.call(server, {:inspect_consumable, item_id, slots})
 
   @doc "原子消费一件物品并生成身体收据；提供预检规格时拒绝已换版的设计。"
-  def consume_item(server, cid, item_id, slots, expected \\ nil),
-    do: VoxelRegion.World.PageLoad.call(server, {:consume_item, cid, item_id, slots, expected})
+  def consume_item(server, cid, item_id, slots, expected \\ nil) do
+    case CharacterBridge.mode(server) do
+      {:pg, meta} -> CharacterBridge.consume_item(meta, cid, item_id, slots, expected)
+      :local -> VoxelRegion.World.PageLoad.call(server, {:consume_item, cid, item_id, slots, expected})
+    end
+  end
 
   @doc "读取权威装备面板；在线 Gate 可随查询订阅库存失效。"
-  def equipment_state(server, cid, gate \\ nil),
-    do: VoxelRegion.World.PageLoad.call(server, {:equipment_state, cid, gate})
+  def equipment_state(server, cid, gate \\ nil) do
+    case CharacterBridge.mode(server) do
+      {:pg, meta} -> CharacterBridge.equipment_state(meta, cid, gate)
+      :local -> VoxelRegion.World.PageLoad.call(server, {:equipment_state, cid, gate})
+    end
+  end
 
   @doc "装备已持有的规范堆叠，不扣库。"
-  def equip_item(server, cid, slot, item_id, slots),
-    do: VoxelRegion.World.PageLoad.call(server, {:equipment_change, cid, {:equip, slot, item_id, slots}})
+  def equip_item(server, cid, slot, item_id, slots) do
+    case CharacterBridge.mode(server) do
+      {:pg, meta} -> CharacterBridge.equipment_change(meta, cid, {:equip, slot, item_id, slots})
+      :local -> VoxelRegion.World.PageLoad.call(server, {:equipment_change, cid, {:equip, slot, item_id, slots}})
+    end
+  end
 
   @doc "卸下指定槽位。"
-  def unequip_item(server, cid, slot),
-    do: VoxelRegion.World.PageLoad.call(server, {:equipment_change, cid, {:unequip, slot}})
+  def unequip_item(server, cid, slot) do
+    case CharacterBridge.mode(server) do
+      {:pg, meta} -> CharacterBridge.equipment_change(meta, cid, {:unequip, slot})
+      :local -> VoxelRegion.World.PageLoad.call(server, {:equipment_change, cid, {:unequip, slot}})
+    end
+  end
 
   @doc "清空角色装备。"
-  def unequip_all(server, cid),
-    do: VoxelRegion.World.PageLoad.call(server, {:equipment_change, cid, :clear})
+  def unequip_all(server, cid) do
+    case CharacterBridge.mode(server) do
+      {:pg, meta} -> CharacterBridge.equipment_change(meta, cid, :clear)
+      :local -> VoxelRegion.World.PageLoad.call(server, {:equipment_change, cid, :clear})
+    end
+  end
 
   @doc "读取指定宏格的权威保护区持有者，野外返回 nil。"
   def protection_holder(server, cell),
@@ -622,12 +679,36 @@ defmodule VoxelRegion.World do
     do: VoxelRegion.World.PageLoad.call(server, {:enclave_truce?, from, to})
 
   @doc "全局系统功能（玩法闭环 P2）：查询角色当前持有的全部物品堆叠（含派生名与物性统计）。"
-  def item_balances(server \\ @name, cid),
-    do: VoxelRegion.World.PageLoad.call(server, {:item_balances, cid})
+  def item_balances(server \\ @name, cid) do
+    case CharacterBridge.mode(server) do
+      {:pg, meta} -> CharacterBridge.item_balances(meta, cid)
+      :local -> VoxelRegion.World.PageLoad.call(server, {:item_balances, cid})
+    end
+  end
 
   @doc "全局系统功能（玩法闭环 P2）：制作物品（校验槽选材、热锻台确认温度与材料余额，原子扣料加件）。"
-  def craft_item(server \\ @name, actor, request),
-    do: VoxelRegion.World.PageLoad.call(server, {:craft_item, actor, request}, 300_000)
+  def craft_item(server \\ @name, actor, request) do
+    case CharacterBridge.mode(server) do
+      {:pg, meta} -> CharacterBridge.craft_item(meta, server, actor, request)
+      :local -> VoxelRegion.World.PageLoad.call(server, {:craft_item, actor, request}, 300_000)
+    end
+  end
+
+  @doc "全局系统功能（玩法闭环 P2）：异步读条制作预检（Player 与测试统一入口）。"
+  def prepare_craft(server \\ @name, key, actor, request),
+    do: CharacterBridge.prepare_channel(server, :craft, key, actor, request)
+
+  @doc "全局系统功能（玩法闭环 P2）：异步读条制作提交（Player 与测试统一入口）。"
+  def commit_craft(server \\ @name, key, actor, request),
+    do: CharacterBridge.commit_channel(server, :craft, key, actor, request)
+
+  @doc "异步读条开始统一入口（`:craft` / `:sort` / `:beacon`）。"
+  def prepare_channel(server \\ @name, kind, key, actor, request),
+    do: CharacterBridge.prepare_channel(server, kind, key, actor, request)
+
+  @doc "异步读条提交统一入口（`:craft` / `:sort` / `:beacon`）。"
+  def commit_channel(server \\ @name, kind, key, actor, request),
+    do: CharacterBridge.commit_channel(server, kind, key, actor, request)
 
   @doc "地脉透视按权威脚点扫描基础矿格，忽略客户端传入的中心。"
   def prospect(server, actor, _client_origin \\ nil) do
@@ -640,20 +721,26 @@ defmodule VoxelRegion.World do
   end
 
   @doc "全局系统功能（玩法闭环 P3）：由蓝图原发布者设置免费公开或维尔收费授权策略。"
-  def set_prefab_license(server \\ @name, actor, prefab_id, mode, price),
-    do:
-      VoxelRegion.World.PageLoad.call(
-        server,
-        {:set_prefab_license, actor, prefab_id, mode, price}
-      )
+  def set_prefab_license(server \\ @name, actor, prefab_id, mode, price) do
+    case CharacterBridge.mode(server) do
+      {:pg, meta} ->
+        CharacterBridge.set_prefab_license(meta, server, actor, prefab_id, mode, price)
 
-  @doc "全局系统功能（玩法闭环 P3）：由经济编排层在资金预留后为买方幂等授予蓝图使用权。"
-  def grant_prefab_license(server \\ @name, definition_id, purchase),
-    do: VoxelRegion.World.PageLoad.call(server, {:grant_prefab_license, definition_id, purchase})
+      :local ->
+        VoxelRegion.World.PageLoad.call(
+          server,
+          {:set_prefab_license, actor, prefab_id, mode, price}
+        )
+    end
+  end
 
   @doc "全局系统功能（玩法闭环 P3）：只读查询某蓝图的授权模式、价格及角色是否已获授权。"
-  def prefab_license_status(server \\ @name, prefab_id, cid),
-    do: VoxelRegion.World.PageLoad.call(server, {:prefab_license_status, prefab_id, cid})
+  def prefab_license_status(server \\ @name, prefab_id, cid) do
+    case CharacterBridge.mode(server) do
+      {:pg, _meta} -> CharacterBridge.prefab_license_status(server, prefab_id, cid)
+      :local -> VoxelRegion.World.PageLoad.call(server, {:prefab_license_status, prefab_id, cid})
+    end
+  end
 
   @doc """
   全局系统作者入口：按显式宏格列表以 `:operator` 身份批量设置有限液体（满容量或排干归零），
@@ -686,11 +773,20 @@ defmodule VoxelRegion.World do
   """
   def liquid_fill(server, cid, key, material, seed, level_y, opts \\ []) do
     prepare(server, Edits.edit_keys([seed]), fn ->
-      VoxelRegion.World.PageLoad.call(
-        server,
-        {:liquid_fill, cid, key, material, seed, level_y, Keyword.get(opts, :max_cells, 4096)},
-        Keyword.get(opts, :timeout, 300_000)
-      )
+      msg = {:liquid_fill, cid, key, material, seed, level_y, Keyword.get(opts, :max_cells, 4096)}
+      timeout = Keyword.get(opts, :timeout, 300_000)
+
+      if is_integer(cid) and cid > 0 do
+        CharacterBridge.call_with_ctx(server, cid, fn
+          {:with_character_ctx, ^cid, ctx} ->
+            VoxelRegion.World.PageLoad.call(server, {:with_character_ctx, cid, ctx, msg}, timeout)
+
+          :local ->
+            VoxelRegion.World.PageLoad.call(server, msg, timeout)
+        end)
+      else
+        VoxelRegion.World.PageLoad.call(server, msg, timeout)
+      end
     end)
   end
 
@@ -808,8 +904,19 @@ defmodule VoxelRegion.World do
     do: VoxelRegion.World.PageLoad.call(server, {:beacon_install, key, record}, 300_000)
 
   @doc "全局系统功能：角色的信标目录（全部信标，各带是否已调谐），供 Gate 下发 0x87。"
-  def beacon_directory(server \\ @name, cid),
-    do: VoxelRegion.World.PageLoad.call(server, {:beacon_directory, cid}, 300_000)
+  def beacon_directory(server \\ @name, cid) do
+    CharacterBridge.call_with_ctx(server, cid, fn
+      {:with_character_ctx, ^cid, ctx} ->
+        VoxelRegion.World.PageLoad.call(
+          server,
+          {:with_character_ctx, cid, ctx, {:beacon_directory, cid}},
+          300_000
+        )
+
+      :local ->
+        VoxelRegion.World.PageLoad.call(server, {:beacon_directory, cid}, 300_000)
+    end)
+  end
 
   @doc "全局系统维护（Hello 69）：按 key 幂等安装物理服务锚点（核心格须为实心非空气体素）。"
   def service_anchor_install(server \\ @name, key, record),
@@ -828,13 +935,23 @@ defmodule VoxelRegion.World do
     do: VoxelRegion.World.PageLoad.call(server, {:beacon_check_source, actor, beacon_id}, 300_000)
 
   @doc "全局系统功能（F4）：校验本世界目的信标完好及调谐态，供跨世界信标编排复用。"
-  def beacon_check_destination(server \\ @name, cid, beacon_id, opts \\ []),
-    do:
-      VoxelRegion.World.PageLoad.call(
-        server,
-        {:beacon_check_destination, cid, beacon_id, opts},
-        300_000
-      )
+  def beacon_check_destination(server \\ @name, cid, beacon_id, opts \\ []) do
+    CharacterBridge.call_with_ctx(server, cid, fn
+      {:with_character_ctx, ^cid, ctx} ->
+        VoxelRegion.World.PageLoad.call(
+          server,
+          {:with_character_ctx, cid, ctx, {:beacon_check_destination, cid, beacon_id, opts}},
+          300_000
+        )
+
+      :local ->
+        VoxelRegion.World.PageLoad.call(
+          server,
+          {:beacon_check_destination, cid, beacon_id, opts},
+          300_000
+        )
+    end)
+  end
 
   @doc """
   只读查询指定局部脚下坐标是否为有热容的未细分整宏格，并按本世界保护区判定角色写权；
@@ -895,7 +1012,23 @@ defmodule VoxelRegion.World do
 
         range ->
           prepare(server, Tools.tool_regions(actor, range) ++ Edits.edit_keys(cells), fn ->
-            VoxelRegion.World.PageLoad.call(server, {:attachment_intent, actor, request}, 300_000)
+            cid = CharacterBridge.extract_cid(actor)
+
+            if is_integer(cid) and cid > 0 do
+              CharacterBridge.call_with_ctx(server, cid, fn
+                {:with_character_ctx, ^cid, ctx} ->
+                  VoxelRegion.World.PageLoad.call(
+                    server,
+                    {:with_character_ctx, cid, ctx, {:attachment_intent, actor, request}},
+                    300_000
+                  )
+
+                :local ->
+                  VoxelRegion.World.PageLoad.call(server, {:attachment_intent, actor, request}, 300_000)
+              end)
+            else
+              VoxelRegion.World.PageLoad.call(server, {:attachment_intent, actor, request}, 300_000)
+            end
           end)
       end
     else
@@ -928,7 +1061,23 @@ defmodule VoxelRegion.World do
   @doc "人物工具作用的世界授权：复核遮挡与频率，同次返回装备倍率，探测返回中性倍率。"
   def body_tool(server, actor, request, distance) do
     prepare(server, Tools.tool_regions(actor, distance), fn ->
-      VoxelRegion.World.PageLoad.call(server, {:body_tool, actor, request, distance}, 300_000)
+      cid = CharacterBridge.extract_cid(actor)
+
+      if is_integer(cid) and cid > 0 do
+        CharacterBridge.call_with_ctx(server, cid, fn
+          {:with_character_ctx, ^cid, ctx} ->
+            VoxelRegion.World.PageLoad.call(
+              server,
+              {:with_character_ctx, cid, ctx, {:body_tool, actor, request, distance}},
+              300_000
+            )
+
+          :local ->
+            VoxelRegion.World.PageLoad.call(server, {:body_tool, actor, request, distance}, 300_000)
+        end)
+      else
+        VoxelRegion.World.PageLoad.call(server, {:body_tool, actor, request, distance}, 300_000)
+      end
     end)
   end
 
@@ -953,7 +1102,23 @@ defmodule VoxelRegion.World do
       end
 
     prepare(server, keys, fn ->
-      VoxelRegion.World.PageLoad.call(server, {:spell_intent, actor, request}, 300_000)
+      cid = CharacterBridge.extract_cid(actor)
+
+      if is_integer(cid) and cid > 0 do
+        CharacterBridge.call_with_ctx(server, cid, fn
+          {:with_character_ctx, ^cid, ctx} ->
+            VoxelRegion.World.PageLoad.call(
+              server,
+              {:with_character_ctx, cid, ctx, {:spell_intent, actor, request}},
+              300_000
+            )
+
+          :local ->
+            VoxelRegion.World.PageLoad.call(server, {:spell_intent, actor, request}, 300_000)
+        end)
+      else
+        VoxelRegion.World.PageLoad.call(server, {:spell_intent, actor, request}, 300_000)
+      end
     end)
   end
 
@@ -970,12 +1135,27 @@ defmodule VoxelRegion.World do
   避免长期运行中 `food_receipts` 只增不减。异步、幂等。
   """
   def ack_food_receipts(server, cid, cursor_seq)
-      when is_integer(cursor_seq) and cursor_seq > 0,
-      do: send(server, {:food_receipt_ack, cid, cursor_seq})
+      when is_integer(cursor_seq) and cursor_seq > 0 do
+    case CharacterBridge.mode(server) do
+      {:pg, _meta} -> CharacterBridge.ack_food_receipts(cid, cursor_seq)
+      :local -> send(server, {:food_receipt_ack, cid, cursor_seq})
+    end
+  end
 
   @doc "全局系统功能（魔法增量 1）：施法者状态（登录时下发一次）；世界未配置魔法目录时 `{:error, :magic_unavailable}`。"
-  def caster_state(server, cid),
-    do: VoxelRegion.World.PageLoad.call(server, {:caster_state, cid}, 300_000)
+  def caster_state(server, cid) do
+    CharacterBridge.call_with_ctx(server, cid, fn
+      {:with_character_ctx, ^cid, ctx} ->
+        VoxelRegion.World.PageLoad.call(
+          server,
+          {:with_character_ctx, cid, ctx, {:caster_state, cid}},
+          300_000
+        )
+
+      :local ->
+        VoxelRegion.World.PageLoad.call(server, {:caster_state, cid}, 300_000)
+    end)
+  end
 
   @doc """
   全局系统功能：已加载魔法目录的 digest（目录文件字节的 sha256，0x82 请求的 catalog_digest 与它比对）；未配置魔法目录时
@@ -1091,11 +1271,41 @@ defmodule VoxelRegion.World do
         end
 
       commit = fn ->
-        VoxelRegion.World.PageLoad.call(
-          server,
-          {:prefab_intent, actor, kind, request, geometry},
-          300_000
-        )
+        cid = CharacterBridge.extract_cid(actor)
+
+        auth_res =
+          if kind in [:voxel_prefab_place_v1, :voxel_prefab_replace_v1] and
+               match?({:pg, _}, CharacterBridge.mode(server)) do
+            CharacterBridge.authorize_prefab_placement(server, actor, request.definition_id)
+          else
+            :ok
+          end
+
+        with :ok <- auth_res do
+          if is_integer(cid) and cid > 0 do
+            CharacterBridge.call_with_ctx(server, cid, fn
+              {:with_character_ctx, ^cid, ctx} ->
+                VoxelRegion.World.PageLoad.call(
+                  server,
+                  {:with_character_ctx, cid, ctx, {:prefab_intent, actor, kind, request, geometry}},
+                  300_000
+                )
+
+              :local ->
+                VoxelRegion.World.PageLoad.call(
+                  server,
+                  {:prefab_intent, actor, kind, request, geometry},
+                  300_000
+                )
+            end)
+          else
+            VoxelRegion.World.PageLoad.call(
+              server,
+              {:prefab_intent, actor, kind, request, geometry},
+              300_000
+            )
+          end
+        end
       end
 
       case cells do
@@ -1168,12 +1378,15 @@ defmodule VoxelRegion.World do
   def publish_prefab(server, actor, bytes, name \\ "") do
     with :ok <- Prefab.check_name(name),
          {:ok, id, geometry} <- compile_prefab(server, bytes),
-         do:
+         {:ok, ^id} = ok <-
            VoxelRegion.World.PageLoad.call(
              server,
              {:publish_prefab, actor, {id, bytes, geometry}, name},
              300_000
-           )
+           ) do
+      CharacterBridge.on_prefab_published(server, actor, id)
+      ok
+    end
   end
 
   def prefab_catalog(server \\ @name),
@@ -1608,10 +1821,10 @@ defmodule VoxelRegion.World do
           equipment_gates: %{},
           # 角色施法冷却只在当前 World 的单调时钟内有效。
           prospect_ready_at: %{},
-          # 蓝图商业授权表（prefab_id => %{owner, mode, price, holders}）；随蓝图实体行持久化。
+          # 蓝图商业授权表（prefab_id => %{owner, mode, price, holders}）；离线沙盒本地状态。
           prefab_licenses: %{},
-          # 跨 World 交易结算的幂等收据（settlement_id => {:committed, seq} | :cancelled）；随日志/页表 globals 持久化。
-          trade_receipts: %{},
+          # PG 桥接回合标志：为 true 时不向 voxel_overlay_log 落盘已外迁角色资产字段。
+          external_character_assets: false,
           # 只测试 GM 工具开关（World.Gm）：部署显式开启才为 true；不持久化。
           gm_tools: Keyword.get(opts, :gm_tools, VoxelRegion.World.Gm.enabled?()),
           # 合成账（R8-04）：材料 => 合成造成的累计净单位变化；随日志／检查点持久化。
@@ -1853,6 +2066,7 @@ defmodule VoxelRegion.World do
               VoxelRegion.World.Structures.stationary_contact_solids_map(state)
         }
 
+        CharacterBridge.register(self(), state)
         {:ok, state}
 
       error ->
@@ -1879,13 +2093,10 @@ defmodule VoxelRegion.World do
     :replace_prefab,
     :spell_intent,
     :material_supply,
-    :settle_trade,
     :craft_item,
     :set_prefab_license,
-    :grant_prefab_license,
     :consume_item,
     :equipment_change,
-    :cancel_trade_receipt,
     :liquid_fill,
     :apply_liquid_cells,
     :gm,
@@ -2005,6 +2216,9 @@ defmodule VoxelRegion.World do
   end
 
   # Access 已鉴权。重放不进入装页、来源准备或液体事务；真正提交仍由生产会话复核。
+  defp blueprint_replay(state, {:with_character_ctx, _cid, _ctx, message}),
+    do: blueprint_replay(state, message)
+
   defp blueprint_replay(state, {:prepare_intent, message}), do: blueprint_replay(state, message)
 
   defp blueprint_replay(state, {:prepared_intent, _, message, _}),
@@ -2066,6 +2280,20 @@ defmodule VoxelRegion.World do
            from,
            Thermal.flush(state, if(is_tuple(message), do: elem(message, 0), else: message))
          )
+
+  defp call({:with_character_ctx, cid, ctx, inner}, from, state) do
+    hydrated = CharacterBridge.hydrate_state(state, cid, ctx)
+
+    case call(inner, from, hydrated) do
+      {:reply, reply, next} ->
+        deltas = CharacterBridge.extract_deltas(hydrated, next, cid)
+        stripped = CharacterBridge.strip_character(next, cid)
+        {:reply, {:character_ctx_reply, reply, stripped.seq, deltas}, stripped}
+
+      {:noreply, next} ->
+        {:noreply, CharacterBridge.strip_character(next, cid)}
+    end
+  end
 
   defp call({:page_need, keys, exact, ids}, _from, state) do
     {reply, state} = VoxelRegion.World.PageLoad.resolve_need(state, keys, exact, ids)
@@ -2227,6 +2455,22 @@ defmodule VoxelRegion.World do
     end
   end
 
+  defp call({:prepare_intent, {:with_character_ctx, _cid, _ctx, inner} = wrapped}, from, state) do
+    case Tools.intent_keys(state, inner) do
+      {:ok, keys} ->
+        prepare_intent(
+          state,
+          from,
+          wrapped,
+          {[], [], VoxelRegion.World.Closure.intent_ids(inner)},
+          Enum.uniq(keys)
+        )
+
+      error ->
+        {:reply, error, state}
+    end
+  end
+
   defp call({:prepare_intent, message}, from, state) do
     case Tools.intent_keys(state, message) do
       {:ok, keys} ->
@@ -2265,11 +2509,15 @@ defmodule VoxelRegion.World do
 
   defp call({:publish_properties, catalog}, _, state) do
     if Catalogs.publish_compatible?(state, catalog) do
-      Catalogs.publish_property_catalog(state, catalog, state.thermal, state.damage, %{
-        attachments: state.attachments,
-        slots: [],
-        tombstones: []
-      })
+      case Catalogs.publish_property_catalog(state, catalog, state.thermal, state.damage, %{
+             attachments: state.attachments,
+             slots: [],
+             tombstones: []
+           }) do
+        {:reply, reply, next} ->
+          CharacterBridge.register(self(), next)
+          {:reply, reply, next}
+      end
     else
       {:reply, {:error, :property_version_in_use}, state}
     end
@@ -2755,12 +3003,6 @@ defmodule VoxelRegion.World do
     end
   end
 
-  defp call({:settle_trade, settlement_id, transfers, audit_meta}, _, state),
-    do: Economy.settle_trade(state, settlement_id, transfers, audit_meta)
-
-  defp call({:cancel_trade_receipt, settlement_id}, _, state),
-    do: Economy.cancel_trade_receipt(state, settlement_id)
-
   defp call({:protection_holder, cell}, _, state),
     do: {:reply, {:ok, Protection.holder(state.protection, cell)}, state}
 
@@ -2779,6 +3021,35 @@ defmodule VoxelRegion.World do
   defp call({:item_balances, cid}, _, state),
     do: {:reply, Items.list_for_character(state, cid), state}
 
+  defp call({:check_craft_station, actor, request}, _, state),
+    do: Items.check_craft_station(state, actor, request)
+
+  defp call({:channel_prepare, :sort, actor, request}, _, state),
+    do: {:reply, VoxelRegion.World.Production.sort_windup(state, actor, request), state}
+
+  defp call({:channel_prepare, :beacon, actor, request}, _, state) do
+    {result, next} = VoxelRegion.World.Beacons.prepare(state, actor, request)
+    {:reply, result, next}
+  end
+
+  defp call({:channel_commit, :sort, actor, request}, _, state) do
+    case VoxelRegion.World.Production.sort(state, actor, request) do
+      {:ok, next} -> {:reply, {:ok, next.seq}, next}
+      error -> {:reply, error, state}
+    end
+  end
+
+  defp call({:channel_commit, :beacon, actor, request}, _, state) do
+    {result, next} = VoxelRegion.World.Beacons.commit_travel(state, actor, request)
+    {:reply, result, next}
+  end
+
+  defp call({:prefab_license_owner, prefab_id}, _, state),
+    do: {:reply, Items.prefab_license_owner(state, prefab_id), state}
+
+  defp call({:prefab_closure, prefab_id}, _, state),
+    do: {:reply, Items.prefab_closure(state, prefab_id), state}
+
   defp call({:craft_item, actor, request}, _, state) do
     case Tools.current_actor(actor) do
       {:ok, actor} -> Items.craft_item(state, actor, request)
@@ -2794,9 +3065,6 @@ defmodule VoxelRegion.World do
       error -> {:reply, error, state}
     end
   end
-
-  defp call({:grant_prefab_license, definition_id, purchase}, _, state),
-    do: Items.grant_prefab_license(state, definition_id, purchase)
 
   defp call({:prefab_license_status, prefab_id, cid}, _, state),
     do: {:reply, Items.prefab_license_status(state, prefab_id, cid), state}
@@ -3729,6 +3997,20 @@ defmodule VoxelRegion.World do
   end
 
   # 准备中角色可移动。每轮只追加新键，已发现的动态页随原意图重放。
+  defp prepared_action(state, from, {:with_character_ctx, cid, ctx, inner}, needs) do
+    hydrated = CharacterBridge.hydrate_state(state, cid, ctx)
+
+    case prepared_action(hydrated, from, inner, needs) do
+      {:reply, reply, next} ->
+        deltas = CharacterBridge.extract_deltas(hydrated, next, cid)
+        stripped = CharacterBridge.strip_character(next, cid)
+        {:reply, {:character_ctx_reply, reply, stripped.seq, deltas}, stripped}
+
+      {:noreply, next} ->
+        {:noreply, CharacterBridge.strip_character(next, cid)}
+    end
+  end
+
   defp prepared_action(
          state,
          from,
@@ -5366,6 +5648,7 @@ defmodule VoxelRegion.World do
 
   @impl true
   def terminate(_reason, state) do
+    CharacterBridge.unregister(self())
     VoxelRegion.World.Definitions.stop(state)
     VoxelRegion.World.PageCut.stop_writer(state)
   end

@@ -156,8 +156,10 @@ defmodule VoxelRegion.WorldProfileGateTest do
         rules: %{terrain_edit: :disabled}
       })
 
-    assert :ok = ProfileGate.admit(nil, {:settle_trade, "s1", [], %{}})
-    assert {:error, :module_disabled} = ProfileGate.admit(profile, {:settle_trade, "s1", [], %{}})
+    assert :ok = ProfileGate.admit(nil, {:set_prefab_license, %{}, <<0::256>>, :public_free, 0})
+
+    assert {:error, :module_disabled} =
+             ProfileGate.admit(profile, {:set_prefab_license, %{}, <<0::256>>, :public_free, 0})
     assert {:error, :module_disabled} = ProfileGate.admit(profile, {:claim_units, 1, [], %{}, 1})
 
     assert {:error, :module_disabled} =
@@ -243,9 +245,7 @@ defmodule VoxelRegion.WorldProfileGateTest do
 
     # 经济与主权模块关闭时在统一入口拒绝
     assert {:error, :module_disabled} =
-             World.settle_trade(w, "sbx-trade", [
-               %{from: 1001, to: 1002, asset: {:material, 11, 1}}
-             ])
+             World.set_prefab_license(w, %{cid: 1001}, <<0::256>>, :public_free, 0)
 
     assert {:error, :module_disabled} =
              World.claim_units(w, 1001, {0, 0}, {4, 4})

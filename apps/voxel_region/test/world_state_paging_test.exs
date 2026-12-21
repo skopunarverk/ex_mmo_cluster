@@ -41,12 +41,18 @@ defmodule VoxelRegion.WorldStatePagingTest do
 
     File.write!(catalog, Jason.encode!(data))
 
+    {:ok, isolated_profile} =
+      MmoContracts.WorldProfile.sandbox_default("voxel_state_paging", %{
+        modules: %{economy: true, thermal: false, circuit: false, magic: false, mechanisms: false}
+      })
+
     opts = [
       source: TestSupport.Source,
       root: root,
       observer: self(),
       name: nil,
       log: c.backend,
+      world_profile: isolated_profile,
       property_catalog_path: catalog,
       prefab_catalog_path: Path.join(root, "author"),
       production_materials: [11, 19, 24]
@@ -130,29 +136,25 @@ defmodule VoxelRegion.WorldStatePagingTest do
         assert written(c, seq) == []
       end
 
-      test "交易清空、授权删除后保留最新墓碑，回收旧版本后两次重启不复活", c do
+      test "清空装备、授权删除后保留最新墓碑，回收旧版本后两次重启不复活", c do
         w = world(c)
         craft(w, 1)
         id = license(w, 1)
         :ok = World.compact(w)
         old = World.seq(w)
 
-        assert {:ok, seq} =
-                 World.settle_trade(
-                   w,
-                   "transfer",
-                   [%{from: 1, to: 2, asset: {:item, 1, @slots, 1}}],
-                   %{}
-                 )
+        assert {:ok, %{slots: []}} = World.unequip_item(w, 1, :main_hand)
+        seq = World.seq(w)
 
         stop_supervised!(World)
 
-        # 玩法只提供改价，停服后从日志边界输入删除增量，验证同一后缀的回放与判脏。
+        # 玩法只提供改价，停服后从日志边界输入物品清空与授权删除增量，验证同一后缀的回放与判脏。
         :ok =
           c.backend.append(c.handle, %{
             seq: seq + 1,
             entries: [],
             coarse: [],
+            item_balances: %{{1, {1, @slots}} => 0, {2, {1, @slots}} => 1},
             prefab_licenses: %{id => nil}
           })
 
@@ -286,28 +288,11 @@ defmodule VoxelRegion.WorldStatePagingTest do
 
         ids = Enum.map(1..10, &license(w, &1))
 
-        for {id, owner} <- Enum.with_index(ids, 1) do
-          assert {:ok, _} =
-                   World.grant_prefab_license(w, id, %{
-                     purchase_id: "p2-license-#{owner}",
-                     buyer_cid: owner + 10,
-                     owner_cid: owner,
-                     expected_price: 500
-                   })
-        end
-
         :ok = World.compact(w)
         cut = World.seq(w)
         assert length(written(c, cut)) == 30
 
-        assert {:ok, _} =
-                 World.settle_trade(
-                   w,
-                   "suffix",
-                   [%{from: 3, to: 4, asset: {:item, 5, [], 1}}],
-                   %{}
-                 )
-
+        assert {:ok, _} = World.craft_item(w, actor(3), %{item_id: 5, slots: []})
         assert {:ok, %{slots: []}} = World.unequip_item(w, 2, :main_hand)
         assert {:ok, _} = World.set_prefab_license(w, actor(1), hd(ids), :licensed_royalty, 888)
         expected = truth(w, 1..20, ids)
@@ -459,16 +444,12 @@ defmodule VoxelRegion.WorldStatePagingTest do
     bytes = VoxelRegion.Prefab.encode(%{cells: [{{2, 0, 0}, 11}], children: []})
     key = :crypto.hash(:sha256, bytes)
     stem = Path.join([c.opts[:root], "prefabs", Base.encode16(key, case: :lower)])
-    buyer = %{purchase_id: "overflow", buyer_cid: @bad_cid, owner_cid: 1, expected_price: 500}
-
     results = [
       World.publish_prefab(w, actor(@bad_cid), bytes, "越界发布"),
-      World.set_prefab_license(w, actor(@bad_cid), key, :licensed_royalty, 500),
-      World.grant_prefab_license(w, id, buyer),
-      World.grant_prefab_license(w, id, %{buyer | buyer_cid: 2, owner_cid: @bad_cid})
+      World.set_prefab_license(w, actor(@bad_cid), key, :licensed_royalty, 500)
     ]
 
-    assert results == List.duplicate({:error, :invalid_character_id}, 4)
+    assert results == List.duplicate({:error, :invalid_character_id}, 2)
     refute File.exists?(stem <> ".pub")
     refute File.exists?(stem <> ".vxpd")
     assert World.seq(w) == before.prefix

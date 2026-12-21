@@ -69,6 +69,7 @@ defmodule AuthServer.MixProject do
       {:argon2_elixir, "~> 4.0"},
       {:gen_smtp, "~> 1.3"},
       {:mmo_contracts, in_umbrella: true},
+      {:character_server, in_umbrella: true},
       {:voxel_region, in_umbrella: true},
       {:data_service, in_umbrella: true},
       # Dev voxel endpoints are auth routes backed by co-located world/scene apps

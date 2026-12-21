@@ -30,6 +30,7 @@ defmodule GateServer.MixProject do
     [
       {:observer_cli, "~> 1.7"},
       {:mmo_contracts, in_umbrella: true},
+      {:character_server, in_umbrella: true},
       {:voxel_region, in_umbrella: true},
       {:scene_server, in_umbrella: true, runtime: false},
       {:world_server, in_umbrella: true},

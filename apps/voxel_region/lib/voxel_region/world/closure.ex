@@ -85,7 +85,10 @@ defmodule VoxelRegion.World.Closure do
       {:commit_sort, 4},
       {:prepare_craft, 4},
       {:commit_craft, 4},
-      {:craft_item, 3}
+      {:craft_item, 3},
+      {:check_craft_station, 3},
+      {:channel_prepare, 4},
+      {:channel_commit, 4}
     ]
 
     none = [
@@ -173,18 +176,17 @@ defmodule VoxelRegion.World.Closure do
       {:thermal_step, 2},
       {:DOWN, 5},
       {:simulation_windows, 4},
-      {:settle_trade, 4},
-      {:cancel_trade_receipt, 2},
       {:city_unit_receipts, 3},
       {:enclave_truce?, 3},
       {:protection_holder, 2},
       {:item_balances, 2},
+      {:prefab_license_owner, 2},
+      {:prefab_closure, 2},
       {:inspect_consumable, 3},
       {:consume_item, 5},
       {:equipment_state, 3},
       {:equipment_change, 3},
       {:set_prefab_license, 5},
-      {:grant_prefab_license, 3},
       {:prefab_license_status, 3}
     ]
 
@@ -218,6 +220,9 @@ defmodule VoxelRegion.World.Closure do
        else: :none
   end
 
+  defp seeds(state, {:with_character_ctx, _cid, _ctx, inner}), do: seeds(state, inner)
+  defp seeds(state, {:prepare_intent, {:with_character_ctx, _cid, _ctx, inner}}),
+    do: intent(state, inner)
   defp seeds(state, {:prepare_intent, message}), do: intent(state, message)
   defp seeds(_state, {:prepared_intent, needs, _message, _decoded}), do: needs
 
@@ -338,6 +343,19 @@ defmodule VoxelRegion.World.Closure do
 
   defp seeds(_, {:prepare_sort, _, _, req}), do: sort_seeds(req)
   defp seeds(_, {:commit_sort, _, _, req}), do: sort_seeds(req)
+  defp seeds(state, {:channel_prepare, :sort, actor, req}),
+    do: seeds(state, {:prepare_sort, nil, actor, req})
+  defp seeds(state, {:channel_commit, :sort, actor, req}),
+    do: seeds(state, {:commit_sort, nil, actor, req})
+  defp seeds(state, {:channel_prepare, :beacon, actor, req}),
+    do: seeds(state, {:prepare_beacon, nil, actor, req})
+  defp seeds(state, {:channel_commit, :beacon, actor, req}),
+    do: seeds(state, {:commit_beacon, nil, actor, req})
+
+  defp seeds(_state, {:check_craft_station, _actor, %{station_coord: {_, _, _} = coord}}),
+    do: {[{0, region_of(coord)}], []}
+
+  defp seeds(_state, {:check_craft_station, _actor, _request}), do: :none
 
   defp seeds(_state, {:craft_item, _actor, %{station_coord: {_, _, _} = coord}}),
     do: {[{0, region_of(coord)}], []}

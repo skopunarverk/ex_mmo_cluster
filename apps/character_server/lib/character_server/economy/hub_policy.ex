@@ -1,9 +1,10 @@
-defmodule WorldServer.Economy.HubPolicy do
+defmodule CharacterServer.Economy.HubPolicy do
   @moduledoc """
-  全局系统功能（经济切片 E4a）：区域枢纽准入、声望阶梯费率与组织分润的唯一信任边界裁决器。
+  全局系统功能（经济切片 E4a / 水平扩展 D1）：区域枢纽准入、声望阶梯费率与组织分润裁决器。
 
-  同时服务 `WorldServer.Market`（订单簿）与 `WorldServer.Contracts`（多物料打包合约），
-  消除距离、声望敌对拒入、组织外交折扣与分润配置的重复校验（DRY / SSOT）。
+  场景无关边界：空间载体距离校验由调用方通过 `opts[:proximity_check_fn]` 注入（如
+  `WorldServer.ServiceDirectory`），本模块仅做纯三维坐标几何校验、声望准入与组织费率计算，
+  零依赖 `scene_server`、`voxel_region` 与 `world_server`。
   """
 
   alias DataService.{Economy, Orgs, Reputation}
@@ -27,8 +28,11 @@ defmodule WorldServer.Economy.HubPolicy do
           guild_tax_bps: non_neg_integer()
         }
 
-  @doc "完整 XYZ 距离与同 Scene 校验（权威位置来自 Movement.Scene）。"
-  @spec check_proximity(map(), keyword()) :: :ok | {:error, :wrong_hub_scene | :hub_out_of_range | :service_unavailable | :position_unavailable}
+  @doc "完整 XYZ 距离与同 Scene 校验；若调用方注入 `:proximity_check_fn` 则优先按存活载体裁决。"
+  @spec check_proximity(map(), keyword()) ::
+          :ok
+          | {:error,
+             :wrong_hub_scene | :hub_out_of_range | :service_unavailable | :position_unavailable}
   def check_proximity(hub, opts) when is_map(hub) and is_list(opts) do
     case Keyword.fetch(opts, :scene_id) do
       {:ok, sid} when sid != hub.scene_id ->
@@ -37,46 +41,40 @@ defmodule WorldServer.Economy.HubPolicy do
       _ ->
         case Keyword.get(opts, :position) do
           nil ->
-            if WorldServer.ServiceDirectory.offline?(opts), do: :ok, else: {:error, :position_unavailable}
+            if Keyword.get(opts, :skip_proximity, false),
+              do: :ok,
+              else: {:error, :position_unavailable}
 
           {px, py, pz} ->
-            case WorldServer.ServiceDirectory.check_proximity(
-                   :market,
-                   hub.hub_id,
-                   hub.scene_id,
-                   {px, py, pz},
-                   opts
-                 ) do
-              :ok ->
-                :ok
+            case Keyword.get(opts, :proximity_check_fn) do
+              fun when is_function(fun, 4) ->
+                case fun.(:market, hub.hub_id, hub.scene_id, {px, py, pz}) do
+                  :ok -> :ok
+                  {:error, :service_out_of_range} -> {:error, :hub_out_of_range}
+                  {:error, _} = err -> err
+                  :no_carriers -> check_static_radius(hub, {px, py, pz})
+                end
 
-              {:error, :service_out_of_range} ->
-                {:error, :hub_out_of_range}
-
-              {:error, _} = error -> error
-
-              :no_carriers ->
-                {hx, hy, hz} = hub.position
-                dx = px - hx
-                dy = py - hy
-                dz = pz - hz
-                dist = :math.sqrt(dx * dx + dy * dy + dz * dz)
-
-                if dist <= Map.get(hub, :radius_m, @default_radius_m),
-                  do: :ok,
-                  else: {:error, :hub_out_of_range}
+              _ ->
+                check_static_radius(hub, {px, py, pz})
             end
         end
     end
   end
 
-  @doc """
-  在枢纽信任边界执行一次完整裁决：
-  1. 同 Scene 与完整 XYZ 距离校验；
-  2. 读取个人声望（`DataService.Reputation`）与组织上下文（`DataService.Orgs`）；
-  3. 敌对声望显式拒绝 `{:error, :hub_hostile_access_denied}`；
-  4. 计算有效 Broker Fee / Sales Tax 及枢纽分润与公会税参数。
-  """
+  defp check_static_radius(hub, {px, py, pz}) do
+    {hx, hy, hz} = hub.position
+    dx = px - hx
+    dy = py - hy
+    dz = pz - hz
+    dist = :math.sqrt(dx * dx + dy * dy + dz * dz)
+
+    if dist <= Map.get(hub, :radius_m, @default_radius_m),
+      do: :ok,
+      else: {:error, :hub_out_of_range}
+  end
+
+  @doc "执行枢纽准入、声望阶梯费率、组织折扣与金库分润裁决。"
   @spec authorize_and_quote(map(), pos_integer(), keyword()) :: {:ok, quote()} | {:error, term()}
   def authorize_and_quote(hub, cid, opts \\ [])
       when is_map(hub) and is_integer(cid) and cid > 0 and is_list(opts) do
@@ -96,8 +94,12 @@ defmodule WorldServer.Economy.HubPolicy do
                rep_score,
                org_ctx.org_relation
              ) do
+        resolver =
+          Application.get_env(:character_server, :market_fee_resolver) ||
+            Application.get_env(:world_server, :market_fee_resolver)
+
         {broker_bps, tax_bps} =
-          case Application.get_env(:world_server, :market_fee_resolver) do
+          case resolver do
             fun when is_function(fun, 2) -> fun.(hub_org_id, cid)
             _ -> {rates.broker_fee_bps, rates.sales_tax_bps}
           end
@@ -119,12 +121,7 @@ defmodule WorldServer.Economy.HubPolicy do
     end
   end
 
-  @doc """
-  只读读取枢纽金库与角色所属公会金库余额。
-
-  防经济侦察边界：`hub_org_balance` 仅在角色属于该枢纽所属组织（`org_relation == :own`）时返回真实余额，
-  对所有外部访客脱敏为 0；`guild_org_balance` 仅返回角色本人所属公会的金库余额。
-  """
+  @doc "只读读取枢纽金库与角色所属公会金库余额（外部访客脱敏为 0）。"
   @spec treasury_balances(quote()) :: %{
           hub_org_balance: non_neg_integer(),
           guild_org_balance: non_neg_integer()

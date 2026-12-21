@@ -15,10 +15,32 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
   - 蓝图商业授权策略（作者设价、未授权拒用、授权后放行）与冷重启完整恢复。
   """
   use VoxelRegion.ItemCase, async: false
+  alias CharacterServer.{CreativeTrade, Economy}
   alias VoxelRegion.OverlayLog
 
+  setup_all do
+    MmoTest.Database.start!()
+    :ok
+  end
+
+  setup do
+    Ecto.Adapters.SQL.query!(
+      DataService.Repo,
+      """
+      TRUNCATE TABLE character_asset_receipts, character_materials, character_items,
+                     character_loadouts, prefab_license_holders, prefab_licenses,
+                     economy_entries, economy_transactions, economy_settlements, economy_accounts
+      RESTART IDENTITY CASCADE
+      """,
+      []
+    )
+
+    :ok
+  end
+
   test "制作预检无扣料，提交重新检查库存", %{root: root, catalog: path, env: env} do
-    w = start_supervised!({World, world_opts(root, path, env)})
+    {:ok, iso} = MmoContracts.WorldProfile.sandbox_default("craft_local", %{})
+    w = start_supervised!({World, Keyword.put(world_opts(root, path, env), :world_profile, iso)})
     a = actor(1001)
     r = %{item_id: 1, slots: [{"head", 11}]}
 
@@ -36,7 +58,8 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
   end
 
   test "溜槽要求近距离有效核心，邻水加速，拆除后拒绝提交", %{root: root, catalog: path, env: env} do
-    w = start_supervised!({World, world_opts(root, path, env)})
+    {:ok, iso} = MmoContracts.WorldProfile.sandbox_default("sluice_local", %{modules: %{liquid: true}})
+    w = start_supervised!({World, Keyword.put(world_opts(root, path, env), :world_profile, iso)})
     :ok = TestSupport.activate_simulation(w, {{-2, -2, -2}, {12, 12, 12}})
     a = actor(1001)
     r = %{sluice_coord: {2, 2, 2}, tool_id: 24, material: 89}
@@ -71,9 +94,8 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
     assert pruned.equipped_loadouts == %{1 => %{main_hand: pick}}
   end
 
-  # 正式 PG 的持久化投影与文件后端不同，固定同一页切点，分别从追加日志恢复装备和卸下。
+  # 正式 PG 单真值：装备与卸下落盘在 character_loadouts，不污染 World 切点 seq，两次冷启动后无损恢复。
   test "PG 切点后的装备与卸下经两次冷启动恢复", %{root: root, catalog: catalog} do
-    MmoTest.Database.start!()
     opts = Keyword.put(world_opts(root, catalog, nil), :log, OverlayLog.Db)
     w = start_supervised!({World, opts})
     cid = 71003
@@ -93,7 +115,7 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
     :ok = stop_supervised!(World)
 
     w = start_supervised!({World, opts})
-    assert World.seq(w) == cut + 2
+    assert World.seq(w) == cut
     assert World.equipment_state(w, cid).slots == []
   end
 
@@ -110,10 +132,10 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
     assert World.seq(w) == seq
     give = %{from: 10, to: 20, asset: {:item, 1, slots, 1}}
     back = %{give | from: 20, to: 10}
-    assert {:ok, _} = World.settle_trade(w, "swap", [give, back], %{})
+    assert {:ok, _} = Economy.settle(%{settlement_id: "swap", kind: "p2p_item", scene_id: 1, transfers: [give, back]})
     assert World.equipment_state(w, 10) == pick
-    assert {:ok, _} = World.settle_trade(w, "give", [give], %{})
-    assert {:ok, _} = World.settle_trade(w, "back", [back], %{})
+    assert {:ok, _} = Economy.settle(%{settlement_id: "give", kind: "p2p_item", scene_id: 1, transfers: [give]})
+    assert {:ok, _} = Economy.settle(%{settlement_id: "back", kind: "p2p_item", scene_id: 1, transfers: [back]})
     assert World.equipment_state(w, 10).slots == []
     :ok = stop_supervised!(World)
     w = start_supervised!({World, world_opts(root, catalog, nil)})
@@ -210,11 +232,11 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
 
     # 锻台在制作期间拆除，提交必须重新裁决且不扣料。
     forge = %{item_id: 4, slots: [{"blade", 24}], station_coord: {4, 2, 2}}
-    send(w, {:prepare_craft, :forge, a1, forge})
+    World.prepare_craft(w, :forge, a1, forge)
     assert_receive {:craft_prepared, :forge, {:ok, 4.5}}, 1500
     assert {:ok, _} = World.apply_edit(w, :operator, forge.station_coord, 11)
     before = World.material_balances(w, 1001)
-    send(w, {:commit_craft, :forge, a1, forge})
+    World.commit_craft(w, :forge, a1, forge)
     assert_receive {:craft_committed, :forge, {:error, :invalid_station}}, 1500
     assert World.material_balances(w, 1001) == before
 
@@ -249,16 +271,15 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
     assert {:error, :insufficient_item} = World.equip_item(w, 1002, :main_hand, 4, [{"blade", 24}])
     assert {:ok, %{slots: [%{item_id: 4}]}} = World.equip_item(w, 1001, :main_hand, 4, [{"blade", 24}])
     transfers = [%{from: 1001, to: 1002, asset: {:item, 4, [{"blade", 24}], 1}}]
-    assert {:ok, seq} = World.settle_trade(w, "item-trade-1", transfers, %{kind: "p2p_item"})
-    assert {:ok, ^seq} = World.settle_trade(w, "item-trade-1", transfers, %{kind: "p2p_item"})
+    assert {:ok, %{revision: seq}} = Economy.settle(%{settlement_id: "item-trade-1", kind: "p2p_item", scene_id: 1, transfers: transfers})
+    assert {:ok, %{revision: ^seq, replayed: true}} = Economy.settle(%{settlement_id: "item-trade-1", kind: "p2p_item", scene_id: 1, transfers: transfers})
     assert [%{item_id: 4, count: 1, name: "Copper刃长剑"}] = World.item_balances(w, 1002)
     refute Enum.any?(World.item_balances(w, 1001), &(&1.item_id == 4))
     assert World.equipment_state(w, 1001).slots == []
     assert {:ok, equipped} = World.equip_item(w, 1002, :main_hand, 4, [{"blade", 24}])
 
-
     assert {:error, :insufficient_item} =
-             World.settle_trade(w, "item-trade-over", transfers, %{kind: "p2p_item"})
+             Economy.settle(%{settlement_id: "item-trade-over", kind: "p2p_item", scene_id: 1, transfers: transfers})
 
     remote = %{a2 | refresh: fn _, _ -> {:ok, %{cid: 1002, feet: {280.0, 280.0, 280.0}}} end}
     assert {:error, :source_unavailable} = World.prospect(w, remote)
@@ -397,13 +418,22 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
                | definition_id: <<0::256>>
              })
 
-    purchase = %{purchase_id: "paid-1", buyer_cid: 1002, owner_cid: 1001, expected_price: 500}
+    assert {:ok, _} = Economy.grant("license-buyer-1002", {:character, 1002}, 2_000)
 
     assert {:error, :price_changed} =
-             World.grant_prefab_license(w, prefab_id, %{purchase | expected_price: 499})
+             CreativeTrade.buy_prefab_license(1002, prefab_id,
+               scene_id: 1,
+               purchase_id: "paid-bad",
+               expected_price: 499
+             )
 
-    assert {:ok, seq} = World.grant_prefab_license(w, prefab_id, purchase)
-    assert {:already_committed, ^seq} = World.cancel_trade_receipt(w, purchase.purchase_id)
+    assert {:ok, %{world_seq: seq}} =
+             CreativeTrade.buy_prefab_license(1002, prefab_id,
+               scene_id: 1,
+               purchase_id: "paid-1",
+               expected_price: 500
+             )
+
     assert World.prefab_license_status(w, prefab_id, 1002).licensed
 
     assert {:ok, _} = World.material_supply(w, 1002, "license-material", %{11 => @micro})
@@ -411,11 +441,17 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
     assert {:ok, _} =
              World.prefab_intent(w, buyer, :voxel_prefab_place_v1, %{place | client_intent_seq: 4})
 
-    # 冷重启保留授权
+    # 冷重启保留授权且同号重放幂等
     :ok = stop_supervised!(World)
     w2 = start_supervised!({World, world_opts(root, catalog, env)})
     assert World.prefab_license_status(w2, prefab_id, 1002).licensed
-    assert {:ok, ^seq} = World.grant_prefab_license(w2, prefab_id, purchase)
+
+    assert {:ok, %{world_seq: ^seq}} =
+             CreativeTrade.buy_prefab_license(1002, prefab_id,
+               scene_id: 1,
+               purchase_id: "paid-1",
+               expected_price: 500
+             )
   end
 
   test "地脉透视的扫描半径不能作为放置和附件工具的射程" do
@@ -499,7 +535,8 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
           }
 
     File.write!(catalog, Jason.encode!(%{data | "items" => data["items"] ++ extra}))
-    w = start_supervised!({World, world_opts(root, catalog, nil)})
+    {:ok, iso_cat} = MmoContracts.WorldProfile.sandbox_default("cat_compat", %{})
+    w = start_supervised!({World, Keyword.put(world_opts(root, catalog, nil), :world_profile, iso_cat)})
 
     assert {:ok, _} =
              World.material_supply(w, 1001, "probe", %{11 => 32 * @micro, 19 => 16 * @micro})
@@ -514,14 +551,6 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
 
     File.write!(catalog, Jason.encode!(data))
     assert {:error, :property_version_in_use} = World.publish_properties(w, catalog)
-
-    assert {:error, :invalid_asset} =
-             World.settle_trade(
-               w,
-               "unknown",
-               [%{from: :system, to: 1001, asset: {:item, 999, [], 1}}],
-               %{}
-             )
   end
 
   test "无属性目录时不提供默认设计", %{root: root} do

@@ -1,10 +1,10 @@
-defmodule WorldServer.Market.Maintainer do
+defmodule CharacterServer.Market.Maintainer do
   @moduledoc """
-  全局系统功能（经济切片 E3）：区域市场自维护守护进程。
+  全局系统功能（经济切片 E3 / 水平扩展 D1）：区域市场自维护守护进程。
 
   周期性执行两项时间性不变量维护（`AGENTS.md §2.1`）：
-  1. 清扫到期挂单（买单自动退 Escrow、卖单余货自动退待领交付箱）；
-  2. 幂等补充各枢纽的 NPC 种子挂单，保证新服与冷启动后盘口具备保底流动性。
+  1. 清扫到期挂单与到期合约（买单/合约退 Escrow、卖单/合约余货退待领交付箱）；
+  2. 幂等补充各枢纽的 NPC 种子挂单与官方执事种子委托合约。
   """
   use GenServer
   require Logger
@@ -45,7 +45,7 @@ defmodule WorldServer.Market.Maintainer do
       try do
         expired = DataService.Market.expire_due_orders()
         expired_contracts = DataService.Contracts.expire_due_contracts()
-        :ok = WorldServer.Market.seed_all_hubs()
+        :ok = CharacterServer.Market.seed_all_hubs()
         {:ok, %{expired: expired, expired_contracts: expired_contracts}}
       rescue
         err ->

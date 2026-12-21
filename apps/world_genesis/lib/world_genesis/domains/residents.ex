@@ -164,24 +164,28 @@ defmodule WorldGenesis.Domains.Residents do
           end
 
         supplied_inc =
-          case {r.genesis_supply, world} do
-            {%{supply_id: sid, materials: %{} = mats}, w}
-            when not is_nil(w) and map_size(mats) > 0 ->
-              {:ok, _} = VoxelRegion.World.material_supply(w, char.id, sid, mats)
+          case r.genesis_supply do
+            %{supply_id: sid, materials: %{} = mats} when map_size(mats) > 0 ->
+              {:ok, _} = CharacterServer.Assets.supply_materials(char.id, sid, mats)
               1
 
-            {%{supply_id: sid, units_per_material: units}, w}
-            when not is_nil(w) and is_integer(units) and units > 0 ->
+            %{supply_id: sid, units_per_material: units}
+            when is_integer(units) and units > 0 ->
               mat_ids =
-                if prod_set != nil do
-                  MapSet.to_list(prod_set)
-                else
-                  VoxelRegion.World.material_balances(w, char.id) |> Enum.map(& &1.material)
+                cond do
+                  prod_set != nil ->
+                    MapSet.to_list(prod_set)
+
+                  not is_nil(world) ->
+                    VoxelRegion.World.material_balances(world, char.id) |> Enum.map(& &1.material)
+
+                  true ->
+                    []
                 end
 
               if mat_ids != [] do
                 grants = Map.new(mat_ids, &{&1, units})
-                {:ok, _} = VoxelRegion.World.material_supply(w, char.id, sid, grants)
+                {:ok, _} = CharacterServer.Assets.supply_materials(char.id, sid, grants)
                 1
               else
                 0

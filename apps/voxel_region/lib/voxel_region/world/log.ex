@@ -55,6 +55,8 @@ defmodule VoxelRegion.World.Log do
   加上本笔属性行作用的宏格。新的写操作只要经写入口改格、经这里提交，就自动受检查。
   """
   def append_journal(%{log: {backend, handle}} = state, journal, principal) do
+    journal = VoxelRegion.CharacterBridge.filter_overlay_txn(state, journal)
+
     with :ok <- VoxelRegion.Access.authorize_writes(principal, state.protection, fn -> write_set(state, journal) end),
       do: backend.append(handle, Map.drop(journal, @broadcast_only))
   end
@@ -375,7 +377,7 @@ defmodule VoxelRegion.World.Log do
     state
     |> Map.take([:log, :seq, :cv, :source, :source_state, :region_bases, :overlay, :overlay_regions,
       :mechanisms, :mechanism_ledger, :snapshots, :refined, :refined_owners, :refined_regions, :refined_region_owners, :instances, :structure, :macro_owners, :macro_owner_regions, :macro_region_owners, :macro_owner_cells, :attachments, :attachment_regions, :attachment_region_aids, :liquid_units, :liquid_regions, :structure_pages, :canopy,
-      :properties, :damage, :epochs, :material_balances, :item_balances, :equipped_loadouts, :prefab_licenses, :caster_energy, :anima, :anima_ledger, :material_supplies, :trade_receipts, :craft_ledger,
+      :properties, :damage, :epochs, :material_balances, :item_balances, :equipped_loadouts, :prefab_licenses, :caster_energy, :anima, :anima_ledger, :material_supplies, :craft_ledger,
       :food_ledger, :food_receipts, :placed_by, :protection, :beacons, :beacon_attunements, :service_anchors, :phase_inventory, :thermal,
       :attachment_serial, :attachment_owners, :material_units_per_micro, :liquid_active,
       :cache, :decoded])
@@ -420,7 +422,6 @@ defmodule VoxelRegion.World.Log do
         anima: state.anima,
         anima_ledger: state.anima_ledger,
         material_supplies: state.material_supplies,
-        trade_receipts: state.trade_receipts,
         craft_ledger: state.craft_ledger,
         food_ledger: state.food_ledger,
         food_receipts: state.food_receipts,
@@ -519,7 +520,6 @@ defmodule VoxelRegion.World.Log do
         thermal: if(is_map_key(txn, :thermal), do: Structures.replay_thermal(state.thermal, txn.thermal), else: state.thermal),
         phase_inventory: Map.merge(state.phase_inventory, Map.get(txn, :phase_inventory, %{})),
         material_supplies: Map.merge(state.material_supplies, Map.get(txn, :material_supplies, %{})),
-        trade_receipts: VoxelRegion.World.Economy.merge_trade_receipts(state.trade_receipts, Map.get(txn, :trade_receipts, %{})),
         craft_ledger: Map.get(txn, :craft_ledger, state.craft_ledger),
         food_ledger: Map.get(txn, :food_ledger, state.food_ledger),
         food_receipts: Production.merge_food_receipts(state.food_receipts, Map.get(txn, :food_receipts, %{})),

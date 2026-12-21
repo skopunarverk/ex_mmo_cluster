@@ -746,7 +746,7 @@ defmodule GateServer.Session.Dispatch do
   end
 
   # 经济 E2：面对面交易复用串行动作 worker；Scene 维护会话状态与距离防骗，双方确认后由
-  # WorldServer.Economy 执行跨 World 幂等结算，并向双端同步推送最新钱包与材料余额。
+  # CharacterServer.Economy 执行单库 PG ACID 幂等结算，并向双端同步推送最新钱包与材料余额。
   def handle({:trade_action, request}, %{status: :in_scene} = state) do
     scene_outcome =
       try do
@@ -1126,7 +1126,7 @@ defmodule GateServer.Session.Dispatch do
 
   # 经济 E3：EVE 式区域订单簿市场查询（校验同 Scene 与权威位置后返回盘口与个人待领交付箱）。
   def handle({:market_query, request}, %{status: :in_scene, cid: cid} = state) do
-    market_mod = Map.get(state, :market_mod, WorldServer.Market)
+    market_mod = Map.get(state, :market_mod, CharacterServer.Market)
     {gate, _} = state.sink.ref
 
     with {:ok, opts} <- service_context_opts(state),
@@ -1156,7 +1156,7 @@ defmodule GateServer.Session.Dispatch do
 
   # 经济 E3：区域市场动作（挂限价买/卖单、即时吃买/卖单、撤单、领取待领交付箱）。
   def handle({:market_action, request}, %{status: :in_scene, cid: cid} = state) do
-    market_mod = Map.get(state, :market_mod, WorldServer.Market)
+    market_mod = Map.get(state, :market_mod, CharacterServer.Market)
     {gate, _} = state.sink.ref
 
     req_map = %{
@@ -1194,7 +1194,8 @@ defmodule GateServer.Session.Dispatch do
         revision: rev
       })
 
-      if res.world_seq > 0 and Map.get(state, :world_ref) != nil do
+      if (Map.get(res, :assets_changed, false) or res.world_seq > 0) and
+           Map.get(state, :world_ref) != nil do
         world_mod = Map.get(state, :world_mod, VoxelRegion.World)
 
         for row <- world_mod.material_balances(state.world_ref, cid) do
@@ -1233,7 +1234,7 @@ defmodule GateServer.Session.Dispatch do
 
   # 经济 E4（Hello 56）：阵营声望/费率/金库摘要与多物料打包合约查询。
   def handle({:contract_query, request}, %{status: :in_scene, cid: cid} = state) do
-    contracts_mod = Map.get(state, :contracts_mod, WorldServer.Contracts)
+    contracts_mod = Map.get(state, :contracts_mod, CharacterServer.Contracts)
     {gate, _} = state.sink.ref
 
     with {:ok, opts} <- service_context_opts(state),
@@ -1258,7 +1259,7 @@ defmodule GateServer.Session.Dispatch do
 
   # 经济 E4（Hello 56）：多物料打包合约动作（创建 / 承接 / 撤销）。
   def handle({:contract_action, request}, %{status: :in_scene, cid: cid} = state) do
-    contracts_mod = Map.get(state, :contracts_mod, WorldServer.Contracts)
+    contracts_mod = Map.get(state, :contracts_mod, CharacterServer.Contracts)
     {gate, _} = state.sink.ref
 
     req_map = %{
@@ -1298,7 +1299,8 @@ defmodule GateServer.Session.Dispatch do
         revision: rev
       })
 
-      if res.world_seq > 0 and Map.get(state, :world_ref) != nil do
+      if (Map.get(res, :assets_changed, false) or res.world_seq > 0) and
+           Map.get(state, :world_ref) != nil do
         world_mod = Map.get(state, :world_mod, VoxelRegion.World)
 
         for row <- world_mod.material_balances(state.world_ref, cid) do
@@ -1957,7 +1959,7 @@ defmodule GateServer.Session.Dispatch do
       case state do
         %{economy_settler: settler} when is_function(settler, 1) -> settler.(request)
         %{economy_settler: mod} when is_atom(mod) and not is_nil(mod) -> mod.settle(request)
-        _ -> WorldServer.Economy.settle(request)
+        _ -> CharacterServer.Economy.settle(request)
       end
     catch
       :exit, reason ->
@@ -2209,13 +2211,13 @@ defmodule GateServer.Session.Dispatch do
 
   defp spell_action(state, %{action: 5, target_cid: 0, spell_name: ""} = r, id) do
     with {:ok, row} <-
-           WorldServer.CreativeTrade.set_spell_listing(state.cid, id, r.mode == 1, r.price) do
+           CharacterServer.CreativeTrade.set_spell_listing(state.cid, id, r.mode == 1, r.price) do
       {:ok, r.mode, row.sale_price, false, 0}
     end
   end
 
   defp spell_action(_, %{action: 6, mode: 0, price: 0, spell_name: "", target_cid: seller}, id) do
-    with {:ok, row} <- WorldServer.CreativeTrade.spell_listing(seller, id) do
+    with {:ok, row} <- CharacterServer.CreativeTrade.spell_listing(seller, id) do
       {:ok, if(row.listed_for_sale, do: 1, else: 0), row.sale_price, false, 0}
     end
   end
@@ -2225,7 +2227,7 @@ defmodule GateServer.Session.Dispatch do
     key = "spell:#{identity.scene_id}:#{state.cid}:#{identity.session_epoch}:#{identity.scene_epoch}:#{r.request_id}"
 
     with {:ok, row} <-
-           WorldServer.CreativeTrade.buy_spell_recipe(state.cid, r.target_cid, id, r.price,
+           CharacterServer.CreativeTrade.buy_spell_recipe(state.cid, r.target_cid, id, r.price,
              purchase_id: key,
              spell_name: r.spell_name
            ) do
@@ -2250,8 +2252,7 @@ defmodule GateServer.Session.Dispatch do
     key = "#{identity.session_epoch}:#{identity.scene_epoch}:#{request.request_id}"
 
     with {:ok, result} <-
-           WorldServer.CreativeTrade.buy_prefab_license(state.cid, id,
-             world_ref: state.world_ref,
+           CharacterServer.CreativeTrade.buy_prefab_license(state.cid, id,
              scene_id: identity.scene_id,
              purchase_id: key,
              expected_price: request.price
@@ -2298,11 +2299,14 @@ defmodule GateServer.Session.Dispatch do
     ref = opts[:scene_ref]
 
     if is_nil(ref) do
-      {:ok, opts}
+      {:ok, WorldServer.ServiceDirectory.proximity_opts(opts)}
     else
       case scene.player_position(ref, state.identity) do
-        {:ok, {_, _, _} = pos} -> {:ok, [position: pos] ++ opts}
-        reason -> position_failed(state, reason)
+        {:ok, {_, _, _} = pos} ->
+          {:ok, WorldServer.ServiceDirectory.proximity_opts([position: pos] ++ opts)}
+
+        reason ->
+          position_failed(state, reason)
       end
     end
   catch

@@ -402,6 +402,63 @@ defmodule VoxelRegion.World.Items do
     end
   end
 
+  @doc "只读校验物品制作槽选材与工作台/热锻台空间条件（不扣料、不写日志，供 PG 桥接器使用）。"
+  def check_craft_station(before, actor, request) do
+    item_id = Map.get(request, :item_id)
+    raw_slots = Map.get(request, :slots)
+    count = Map.get(request, :count, 1)
+    station_coord = Map.get(request, :station_coord)
+
+    with {:ok, current} <- VoxelRegion.World.Tools.current_actor(actor),
+         true <- is_character_id(current.cid) || {:error, :invalid_character_id},
+         true <- before.properties != nil || {:error, :property_catalog_unavailable},
+         true <- (is_integer(count) and count > 0 and count <= 64) || {:error, :invalid_count},
+         {:ok, %{design: design, slots: slots, inputs: unit_inputs}} <-
+           Contract.craft_requirements(before.properties.items, item_id, raw_slots),
+         {:ok, state} <- check_station(before, current, design.station, station_coord) do
+      {:reply,
+       {:ok,
+        %{
+          cid: current.cid,
+          design: design,
+          slots: slots,
+          count: count,
+          unit_inputs: unit_inputs,
+          seq: state.seq
+        }}, state}
+    else
+      {:error, reason} -> {:reply, {:error, reason}, before}
+    end
+  end
+
+  @doc "只读查询蓝图原发布者（系统蓝图返回 `:system_prefab_immutable`，未知蓝图返回 `:unknown_prefab`）。"
+  def prefab_license_owner(state, id) do
+    cond do
+      MapSet.member?(state.system_prefab_ids, id) ->
+        {:error, :system_prefab_immutable}
+
+      is_map_key(state.prefabs, id) ->
+        owner =
+          case Map.fetch(state.prefab_licenses, id) do
+            {:ok, %{owner: owner}} -> owner
+            :error -> Enum.find_value(state.published, fn row -> if row.id == id, do: row.publisher end)
+          end
+
+        {:ok, owner}
+
+      true ->
+        {:error, :unknown_prefab}
+    end
+  end
+
+  @doc "只读查询蓝图完整定义闭包 ID 列表（供 PG 商业授权校验）。"
+  def prefab_closure(state, id) do
+    case VoxelRegion.Prefab.Catalog.closure(state.prefabs, [id]) do
+      {:ok, ids} -> {:ok, ids}
+      {:error, :definition_not_found} -> {:error, :unknown_prefab}
+    end
+  end
+
   @doc "只校验制作条件并返回读条秒数，不预扣材料。"
   def craft_windup(state, actor, request) do
     with {:ok, _, design, _, _, _} <- craft_plan(state, actor, request), do: {:ok, design.craft_s}
@@ -609,46 +666,14 @@ defmodule VoxelRegion.World.Items do
 
   defp license_price(_, _), do: {:error, :invalid_license_price}
 
-  @doc "预留后核对作者和报价，在同一日志中写入授权和交易收据。"
-  def grant_prefab_license(before, _, %{buyer_cid: cid, owner_cid: owner})
-      when not is_character_id(cid) or not is_character_id(owner),
-      do: {:reply, {:error, :invalid_character_id}, before}
-
-  def grant_prefab_license(before, id, %{
-        purchase_id: sid,
-        buyer_cid: cid,
-        owner_cid: owner,
-        expected_price: price
-      })
-      when is_binary(sid) and byte_size(sid) > 0 do
-    case Map.get(before.trade_receipts, sid) do
-      {:committed, seq} ->
-        {:reply, {:ok, seq}, before}
-
-      :cancelled ->
-        {:reply, {:error, :settlement_cancelled}, before}
-
-      nil ->
-        with {:ok, entry} <- license(before, id),
-             true <-
-               (entry.owner == owner and entry.price == price and entry.mode == :licensed_royalty) or
-                 {:error, :price_changed},
-             false <- licensed?(entry, cid) do
-          updated = %{entry | holders: MapSet.put(entry.holders, cid)}
-
-          persist_license_change(before, id, updated, :system, %{
-            sid => {:committed, before.seq + 1}
-          })
-        else
-          true -> {:reply, {:error, :already_licensed}, before}
-          error -> {:reply, error, before}
-        end
+  @doc "按完整定义闭包检查使用权，收费子件不能通过免费父件绕过（PG 外迁回合已在调用方完成授权校验）。"
+  def authorize_prefab_use(%{external_character_assets: true} = state, _cid, id) do
+    case VoxelRegion.Prefab.Catalog.closure(state.prefabs, [id]) do
+      {:ok, _ids} -> :ok
+      {:error, :definition_not_found} -> {:error, :unknown_prefab}
     end
   end
 
-  def grant_prefab_license(before, _, _), do: {:reply, {:error, :invalid_purchase}, before}
-
-  @doc "按完整定义闭包检查使用权，收费子件不能通过免费父件绕过。"
   def authorize_prefab_use(state, cid, id) do
     case VoxelRegion.Prefab.Catalog.closure(state.prefabs, [id]) do
       {:ok, ids} ->
@@ -687,22 +712,20 @@ defmodule VoxelRegion.World.Items do
     end
   end
 
-  defp persist_license_change(before, id, entry, principal, receipts) do
+  defp persist_license_change(before, id, entry, principal, _receipts) do
     seq = before.seq + 1
 
     next = %{
       before
       | seq: seq,
-        prefab_licenses: Map.put(before.prefab_licenses, id, entry),
-        trade_receipts: Map.merge(before.trade_receipts, receipts)
+        prefab_licenses: Map.put(before.prefab_licenses, id, entry)
     }
 
     txn = %{
       seq: seq,
       entries: [],
       coarse: [],
-      prefab_licenses: %{id => entry},
-      trade_receipts: receipts
+      prefab_licenses: %{id => entry}
     }
 
     commit(before, next, txn, principal, seq)
