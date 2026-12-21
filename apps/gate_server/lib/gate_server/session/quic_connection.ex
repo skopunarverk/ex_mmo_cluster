@@ -61,6 +61,7 @@ defmodule GateServer.Session.QuicConnection do
             transfer_ready_timeout_ms: 30_000,
             shutdown_timer: nil,
             quicer_send: nil,
+            quicer_send_dgram: nil,
             quicer_shutdown: nil,
             busy: nil,
             queue_age_us: 0,
@@ -133,6 +134,7 @@ defmodule GateServer.Session.QuicConnection do
            )
          ),
        quicer_send: Keyword.get(opts, :quicer_send, &:quicer.async_send/3),
+       quicer_send_dgram: Keyword.get(opts, :quicer_send_dgram, &:quicer.async_send_dgram/2),
        quicer_shutdown: Keyword.get(opts, :quicer_shutdown, &:quicer.async_shutdown_connection/3),
        busy: MapSet.new(),
        pending_datagrams: :gb_trees.empty()
@@ -603,39 +605,34 @@ defmodule GateServer.Session.QuicConnection do
         {:noreply, state}
 
       {key, {message, queued_at}, iterator} ->
-        bytes = datagram_bytes(message)
+        case prepare_datagram(state, key, message, queued_at, iterator) do
+          {:ok, state, bytes, queued_at, records} ->
+            case state.quicer_send_dgram.(state.conn, bytes) do
+              {:ok, count} ->
+                {:noreply,
+                 %{
+                   state
+                   | datagram_busy: true,
+                     datagrams_sent: state.datagrams_sent + 1,
+                     bytes_out: state.bytes_out + count,
+                     snapshot_records_sent: state.snapshot_records_sent + records,
+                     snapshot_datagrams_sent:
+                       state.snapshot_datagrams_sent + if(records > 0, do: 1, else: 0),
+                     snapshot_bytes_sent:
+                       state.snapshot_bytes_sent + if(records > 0, do: count, else: 0),
+                     queue_age_us:
+                       max(state.queue_age_us, System.monotonic_time(:microsecond) - queued_at)
+                 }}
 
-        if byte_size(bytes) <= state.max_datagram do
-          state = delete_datagram(state, key)
+              {:error, :closed} ->
+                {:noreply, %{state | closing: true}}
 
-          {state, bytes, queued_at, records} =
-            pack_datagram(state, message, bytes, queued_at, iterator)
+              error ->
+                {:noreply, close(state, :transport_closed, "dgram_send_error " <> inspect(error))}
+            end
 
-          case :quicer.async_send_dgram(state.conn, bytes) do
-            {:ok, count} ->
-              {:noreply,
-               %{
-                 state
-                 | datagram_busy: true,
-                   datagrams_sent: state.datagrams_sent + 1,
-                   bytes_out: state.bytes_out + count,
-                   snapshot_records_sent: state.snapshot_records_sent + records,
-                   snapshot_datagrams_sent:
-                     state.snapshot_datagrams_sent + if(records > 0, do: 1, else: 0),
-                   snapshot_bytes_sent:
-                     state.snapshot_bytes_sent + if(records > 0, do: count, else: 0),
-                   queue_age_us:
-                     max(state.queue_age_us, System.monotonic_time(:microsecond) - queued_at)
-               }}
-
-            {:error, :closed} ->
-              {:noreply, %{state | closing: true}}
-
-            error ->
-              {:noreply, close(state, :transport_closed, "dgram_send_error " <> inspect(error))}
-          end
-        else
-          {:noreply, close(state, :protocol_violation, "snapshot_exceeds_datagram_limit")}
+          :too_large ->
+            {:noreply, close(state, :protocol_violation, "snapshot_exceeds_datagram_limit")}
         end
     end
   end
@@ -765,27 +762,112 @@ defmodule GateServer.Session.QuicConnection do
     }
   end
 
-  defp pack_datagram(state, %Movement.OwnerAck{}, bytes, queued_at, _iterator),
-    do: {state, bytes, queued_at, 0}
+  # 跨 tick 交错队列时的有界前瞻窗口，保证每包合并开销严格 O(1) 且不打乱非同 tick 记录的 FIFO 顺序。
+  @pack_scan_limit 32
 
-  defp pack_datagram(state, %Movement.Snapshot{} = message, bytes, queued_at, iterator) do
+  defp prepare_datagram(state, key, %Movement.OwnerAck{} = message, queued_at, _iterator) do
+    bytes = datagram_bytes(message)
+
+    if byte_size(bytes) <= state.max_datagram do
+      {:ok, delete_datagram(state, key), bytes, queued_at, 0}
+    else
+      :too_large
+    end
+  end
+
+  defp prepare_datagram(
+         state,
+         key,
+         %Movement.Snapshot{records: records} = message,
+         queued_at,
+         iterator
+       ) do
+    header_bytes = Movement.Codec.snapshot_header_bytes()
+    record_bytes = Movement.Codec.snapshot_record_bytes()
+    initial_count = length(records)
+
+    if header_bytes + initial_count * record_bytes <= state.max_datagram do
+      max_records = div(state.max_datagram - header_bytes, record_bytes)
+      state = delete_datagram(state, key)
+
+      {state, collected, min_queued_at, total_records} =
+        collect_same_tick_records(
+          state,
+          message.identity,
+          message.server_tick,
+          records,
+          queued_at,
+          initial_count,
+          max_records,
+          iterator,
+          @pack_scan_limit
+        )
+
+      # 线性化合包：整包只执行 1 次排序与 1 次 Movement.Codec.encode，彻底消除 O(k²) 重复编码。
+      packed = %{message | records: Enum.sort_by(collected, & &1.entity_id)}
+      {:ok, state, datagram_bytes(packed), min_queued_at, total_records}
+    else
+      :too_large
+    end
+  end
+
+  defp collect_same_tick_records(
+         state,
+         _identity,
+         _tick,
+         records,
+         queued_at,
+         count,
+         max_records,
+         _iterator,
+         scan_left
+       )
+       when count >= max_records or scan_left <= 0 do
+    {state, records, queued_at, count}
+  end
+
+  defp collect_same_tick_records(
+         state,
+         identity,
+         tick,
+         records,
+         queued_at,
+         count,
+         max_records,
+         iterator,
+         scan_left
+       ) do
     case :gb_trees.next(iterator) do
-      {key, {%Movement.Snapshot{identity: identity, server_tick: tick, records: [record]}, at},
-       next}
-      when identity == message.identity and tick == message.server_tick ->
-        # Service order is FIFO; codec order applies only inside the bounded packet.
-        candidate = %{message | records: Enum.sort_by([record | message.records], & &1.entity_id)}
-        encoded = datagram_bytes(candidate)
+      {key, {%Movement.Snapshot{identity: ^identity, server_tick: ^tick, records: [record]}, at},
+       next} ->
+        collect_same_tick_records(
+          delete_datagram(state, key),
+          identity,
+          tick,
+          [record | records],
+          min(queued_at, at),
+          count + 1,
+          max_records,
+          next,
+          scan_left - 1
+        )
 
-        # 上限按 codec 完整 envelope 字节计算；放不下的记录仍留在原队列，不改时间或代际。
-        if byte_size(encoded) <= state.max_datagram do
-          pack_datagram(delete_datagram(state, key), candidate, encoded, min(queued_at, at), next)
-        else
-          {state, bytes, queued_at, length(message.records)}
-        end
+      {_key, {%Movement.Snapshot{}, _at}, next} ->
+        # 跳过不同 server_tick 的条目而不改动其排队位置与时间戳，继续向前收集同 tick 记录以满载 MTU。
+        collect_same_tick_records(
+          state,
+          identity,
+          tick,
+          records,
+          queued_at,
+          count,
+          max_records,
+          next,
+          scan_left - 1
+        )
 
       _ ->
-        {state, bytes, queued_at, length(message.records)}
+        {state, records, queued_at, count}
     end
   end
 

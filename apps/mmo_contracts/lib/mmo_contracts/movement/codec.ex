@@ -73,6 +73,17 @@ defmodule MmoContracts.Movement.Codec do
   @doc "M1 Movement 消息编码。"
   def encode(message), do: Wire.encode(2, @m1_messages, message)
 
+  @doc "Movement.Snapshot 固定帧头字节数（M1 9 B 信封 + identity + server_tick + records u16 计数，SSOT）。"
+  def snapshot_header_bytes,
+    do: 9 + Wire.fixed_bytes(:identity) + Wire.fixed_bytes(:u64) + Wire.fixed_bytes(:u16)
+
+  @doc "单条 Movement.SnapshotRecord 固定线字节数（SSOT，供 Gate 线性 MTU 合包）。"
+  def snapshot_record_bytes, do: Wire.fixed_fields_bytes(@record)
+
+  @doc "给定记录条数的 Movement.Snapshot 精确线字节数。"
+  def snapshot_wire_size(record_count) when is_integer(record_count) and record_count >= 0,
+    do: snapshot_header_bytes() + record_count * snapshot_record_bytes()
+
   @doc "在网络边界一次解码/拒绝不合法帧。"
   def decode(bytes), do: Wire.decode(2, bytes, @m1_messages, &accept_m1/1)
 

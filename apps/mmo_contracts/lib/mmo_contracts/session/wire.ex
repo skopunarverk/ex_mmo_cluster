@@ -27,6 +27,30 @@ defmodule MmoContracts.Session.Wire do
   @doc "Profile 浮点区字节数（不含末尾 2 字节 fixed_hz），供配置加载与测试推导，不写死数字。"
   def profile_float_bytes, do: length(@profile_fields) * 8
 
+  @doc "定长线类型（含 `:identity` / `:state` / 固定结构体）精确字节数（SSOT，供线性合包直接算预算）。"
+  def fixed_bytes(:u8), do: 1
+  def fixed_bytes(:bool), do: 1
+  def fixed_bytes(:u16), do: 2
+  def fixed_bytes(:i16), do: 2
+  def fixed_bytes(:axis), do: 2
+  def fixed_bytes(:reason), do: 2
+  def fixed_bytes(:u32), do: 4
+  def fixed_bytes(:i32), do: 4
+  def fixed_bytes(:seq), do: 4
+  def fixed_bytes(:u64), do: 8
+  def fixed_bytes(:i64), do: 8
+  def fixed_bytes(:f64), do: 8
+  def fixed_bytes(:vec3), do: 24
+  def fixed_bytes(:coord), do: 12
+  def fixed_bytes(:hash), do: 32
+  def fixed_bytes(:identity), do: fixed_fields_bytes(@identity)
+  def fixed_bytes(:state), do: fixed_fields_bytes(@state)
+  def fixed_bytes({:struct, _module, fields}), do: fixed_fields_bytes(fields)
+
+  @doc "按字段列表求和计算定长线字节数。"
+  def fixed_fields_bytes(fields),
+    do: Enum.reduce(fields, 0, fn {_key, type}, acc -> acc + fixed_bytes(type) end)
+
   @doc "Profile 声明顺序的浮点字段名列表。"
   def profile_fields, do: @profile_fields
 

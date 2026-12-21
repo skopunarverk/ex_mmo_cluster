@@ -305,7 +305,7 @@ defmodule SceneServer.Movement.M4aReplicationTransferTest do
     sample(source, 60)
     discard_outputs()
     observer = Replication.take_observer(source, a.identity)
-    assert observer == {1, %{{2, 2} => 1}, [{2, 2}]}
+    assert {1, %{{2, 2} => %{generation: 1}}, [{2, 2}]} = observer
     assert Replication.take_observer(source, a.identity) == nil
     assert [%{identity: identity}] = Replication.observe(source)
     assert identity == b.identity
