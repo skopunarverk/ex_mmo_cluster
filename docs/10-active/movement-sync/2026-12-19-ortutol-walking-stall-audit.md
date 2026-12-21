@@ -502,16 +502,52 @@ python .demo/observe/ortutol-walk-fix-20261220/audit_handoff_inputs.py .demo/obs
     - `public-city-access-10`：**19/19**、`285.400 m`、`37.824 s`（均速 `7.545 m/s`），`2,264` 持键样本 **`0` 停顿（`max_zero_disp_dur_ms = 0.0 ms`）、`0` `predicted=0`、`698` 条 ACK 误差恒 `0`、`0` 帧 `>100 ms`**；
     - `public-city-route-10`：**88/88**、`1,845.923 m`、`234.069 s`（均速 **`7.886 m/s`**，最长单段 `5.077 s`），`14,035` 持键样本（合计 `16,299` 样本 / `2,131.323 m`）实现 **`0` 停顿（`stalls_ge_150ms = 0`、`max_zero_disp_dur_ms = 0.0 ms`）、`0` `predicted=0`、`4,129` 条 ACK 误差恒 `0`**；帧间隔 `p50 = 7.56 ms`（~132 FPS）、`p95 = 13.67 ms`、`p99 = 30.98 ms`；`0` 崩溃/断言/ensure；终点 `东 1196 · 北 1298 · 319m`（FPS 149），正常退出且 0 残留 `Voxim.exe`。
 
+### `r8` 多人并发压测、根因治理与上线切换（提交 `b695f4e7`）
+
+在本地 1:1 生产复刻环境（`2 vCPU / 4,600 MiB` cgroup、`protocol 72`、生产库快照）上按三层方案（Tier 1 双真实打包 UE 5.8 客户端、Tier 2 `4p → 8p → 16p` 完整 QUIC+HTTP 并发、Tier 3 `8p` 协作经济/聊天/施法/权限）对线上基线 `r7` 压测，暴露并按极简/DRY/SSOT 根除了三项多人根因（零线协议/kernel 变更，客户端保持 `r2`）：
+
+1. **`M-RC0` 线上硬 4 人容量上限（`r7` `tier2-8p-base-01` 第 5–8 人被 `spawn_unavailable` 踢断）**：
+   - 根因：`WorldServer.Topology` 与单场景 `config/runtime.exs` 未向 `SceneServer.Movement.Scene` 传 `world_profile` 或显式人数上限，`Scene` 以 `length(spawn_probes_m) == 4` 作为 `max_players`。
+   - 根治：`MmoContracts.WorldProfile` 提取 SSOT `default_mmo_max_players/0`（`@default_mmo_max_players 200`，与 `mmo_default/1` 共用）；`Scene.init_with_profile/2` 接受可选校验项 `max_players`，容量按 `world_profile.quota.max_players -> max_players -> length(probes)` 裁决；`Topology`（`start_local/5`、`start_peer/4`）与 `config/runtime.exs` 显式接入 `200`。
+2. **`M-RC1` + `M-RC1b` + `M-RC1c` 并发单飞合并与按层精确失活（`r7` 双真实 UE 冷传双双 60s 超时、4p 重复编码浪费 `8,221 ms` CPU）**：
+   - 根因：并发 `World.serve`（HTTP + `CanonicalFeed`）缺少按 `(coalesce_id, level, region, epoch)` 单飞合并；并发错峰 `CanonicalFeed` 碰撞滑窗重复构建同盒；`World.Pages.install/3` 中 `unit_key` 丢弃 `level` 并在装入 `L0`/纯属性页时扩散失活 `L1..L5 × 27` 邻区缓存。
+   - 根治：`ServeGate.coalesce/3`（`Process.monitor` + O(1) 队列与 leader 崩溃自动交接，严格无环外层于 `ServeGate.run/2`）；`World` 引入每实例 `coalesce_id` 与单一写入口 `Payloads.cache_delete/2` 递增的 `payload_epoch`；`CanonicalFeed` 在纯碰撞窗构建完成后立即经 `:window_payloads` 落缓存并对并发同盒碰撞窗做单飞合并（follower 按自身 `view.seq` 经 `Codec.stamp_payload_seq/2` 覆写序号）；`Pages.payload_invalidation_key/1` 按层精确失活（纯属性/元数据 chunk 零失活，L0 仅失活 L0+1-ring，粗层片段仅失活对应单 `level`+1-ring）。
+3. **`M-RC2` `PropertyBatch` SIMD `zlib-rs` Level-2 流式压缩与同盒单飞合并**：
+   - 根因：`Observation.compact_property_snapshot/3` 每次换窗将 ~33 MiB 属性快照展平后走 Erlang `:zlib` level 1（33.3 MiB 实测 `119.2 ms`、`4.76 MiB`），且同盒并发换窗重复压缩。
+   - 根治：`voxim_projection` 复用共享 `walk_iodata/2` 新增 DirtyCpu NIF `ProjectionNative.zlib_compress_iodata/2`（`flate2` `zlib-rs` `Compression::new(2)` `deflate_fast`，64 KiB 暂存，零 33 MiB 展平拷贝；实测 `67.1 ms`、`1.78×` 提速，且线长反降至 `3.49 MiB` / `-26.6%`；已验证 level 1 `deflate_quick` 会膨胀至 `8.71 MiB` 故否决）；`Wire.encode_fields_iodata/2` + `Codec.encode_property_batch_payload/2` 支持流式压缩；`Observation.compact_property_snapshot/3` 按 `{:property_batch, coalesce_id, box, seq, hash}` 单飞合并。
+
+- **最小红绿验证**：先写 4 组改前红测反例（`M-RC0` `world_profile_scene_test.exs`、`M-RC1` + `M-RC1c` `serve_offload_test.exs`、`M-RC2` `window_snapshot_test.exs`，均确认改前红、改后绿）；验证 `voxim_projection` `cargo test --lib --offline` **9/9**、`mix compile --warnings-as-errors` **0 警告**、`mmo_contracts` `property_batch_zlib_wire_test.exs` **4/4**、`scene_server` `world_profile_scene_test.exs` **5/5**、`voxel_region` `serve_offload_test` + `window_snapshot_test` + `lazy_payload_cache_test` **40/40**、`world_server` `topology_test.exs` **1/1** 全绿。
+- **本地 `2 vCPU / 4,600 MiB` 复刻三层多人复测结果（镜像 `voxim-server:20261220-qinglan-r8-mp`）**：
+
+| 压测层级与场景 | `r7` 复刻基线 | `r8` 复刻实测 | 关键变化 |
+| --- | --- | --- | --- |
+| **Tier 1 双真实打包 UE 5.8**（冷登录 + 同步冷传奥尔图托尔 + 步行互看） | 登录 `29.83s / 31.04s`；冷传 `relocated 17.56s / 17.69s`、**`60.66s / 60.61s` 双双超时** | 登录 **`21.06s / 19.13s`**；冷传 `relocated` **`4.29s / 2.93s`**、**`done 26.28s / 24.16s`（`0` 超时）**；`0` `[error]`/`[warning]`；`window_p95 1,855 ms`；实机 DWM 截图确认双人雪地广场同框与 `[F] 交易` 铭牌 | 登录 `-34%`；`relocated` **`4.7×`**；彻底消除双人冷传 60s 超时 |
+| **Tier 2 `4p` 冷启动全流程**（青岚登录 → 跨 Scene `1↔2` → 冷传奥尔图托尔 1,071 区 → 步行 → 幽灵检查） | 登录 `10.56s`；冷传 `22.78s`；重复编码 `508` 次 / 浪费 **`8,221 ms`** CPU；`window_p95 5,732 ms`；内存峰值 `3,085 MiB` | `4/4` 登录 **`9.36s`**；冷传 **`17.73s`**；重复编码 **`36` 次（`-92.9%`）** / 浪费 **`330 ms`（`-96.0%`）**；`window_p95` **`2,266 ms`（`-60.5%`）**；`0` 幽灵/`0` 错误/`0` 警告；内存 `2,818 / 3,126 MiB` | 重复编码浪费降 **`96%`**；滑窗 p95 降 **`60.5%`** |
+| **Tier 2 `8p` 冷启动全流程** | **4/8 被 `spawn_unavailable` 踢断（`M-RC0`）**；重复编码 `694` 次 / 浪费 `9,972 ms` | **`8/8` 登录 `11.69s`**；AOI `[7×8]`；跨 Scene `[2×8]`；**`8/8` 冷传 `25.26s`（`0` 超时）**；步行 `272–299 m`；`0` 幽灵/`0` 异常断连/`0` OOM；内存 **`3,616 / 3,655 MiB`**（余量 `~945 MiB`）；浪费 CPU `986 ms`（较 `r7` 4p 仍低 `8.3×`）；峰值冷传期出现 3 次有界 `500 ms` `mob_world_unavailable` 跳过并自动恢复 | 突破 4 人硬上限；`8p` 全程零断连零 OOM |
+| **Tier 2 `16p` 冷启动容量探测** | 未通过 `4p` 以上 | **`16/16` 登录 `16.67s`**、AOI `[15×16]`、**`16/16` 冷传 `40.1–41.0s`（`0` 超时）**；Phase D 16 人同步奥尔图托尔步行 3 窗期间容器内存升至 `4,328 / peak 4,476 MiB` 后触发 **cgroup `4,600 MiB` OOM Kill（`oom: true`）** | 定位容量天花板 **`M-RC3`** |
+| **Tier 3 `8p` 协作玩法与经济零和审计** | — | 4 组并发 P2P 交易 × 5 轮 **`20/20` 结算**，Vael 守恒 `80,000 → 80,000`；超额 `999,999,999` 拒单 `insufficient_funds`；`Economy.audit_zero_sum()` `ok: true, tx_imbalanced_count: 0, orphan_escrows: 0`；公聊全收、私聊零泄露（`p3_leaked_whisper: false`）；保护区施法拒绝 `protected_region` 且能量零扣除（`5.0e6 → 5.0e6`）；野外并发 `lamp` 施法服务端正常 `prepare → release`；`0` `[error]` | 并发交易/聊密/权限/零和账本全部通过 |
+
+- **已识别残余容量瓶颈（`M-RC3`，非本次回归，为当前 2 vCPU / 4,600 MiB 宿主机实测边界）**：
+  - 实测安全容量：当前 `2 vCPU / 4,600 MiB` 生产机在奥尔图托尔密集城区的安全并发上限为 **8–10 人**（8p 峰值 `3,655 / 4,600 MiB`，留 `~945 MiB` 余量）。
+  - `16p` OOM 根因：即便 `World` 已退休至 `642` 页，16 名位于同一奥尔图托尔街区的玩家仍在 `voxim_scene2` 各持有一份独立 `VoximMovement` 原生 `128³` 碰撞世界（单人约 `150–200 MiB`），叠加跨节点 `16 × 1,728` chunk 拷贝与并发 `snapshot_ets` 快照，突破 `4,600 MiB` 上限。若需在同等 4.6 GiB 内存下支撑 16+ 同城玩家，后续需单独做 Scene 共享/引用计数碰撞世界或扩容宿主机内存。
+- **上线与切换证据（`.demo/observe/ortutol-release-20261220-r8/`）**：
+  - 镜像 `voxim-server:20261220-qinglan-r8`（本地 `sha256:21497973…`、远端 OCI `sha256:f5ea427f6a059fbc894d43438fbe7d4f013f90fbf7336850cf9c237a7228caba`；`image.tgz` `109,363,106 B`），于 **`2026-12-21T04:58:11Z` 无回滚切换成功**（耗时 `81.02 s`，容器 `c417137bc182…`，`restarts=0`、`oom=false`、`[error]=0`，内存 `656.6 MiB / 4.492 GiB`，Hello 72 / `kernel_id` / `profile_id` 不变，DB 与 Hindsight 未受影响，4 份停机校验备份位于 `/data/voxim_qinglan/releases/20261220-qinglan-r8/backup-20261221T045655Z/`）；线上只读 RPC 实证确认 `Scene 1` 与 `Scene 2` 均为 `initialized: true, max_players: 200`，`ServeGate.coalesce/3` 与 `ProjectionNative.zlib_compress_iodata/2` 已在线生效。
+- **未验证项**：
+  1. 公网真实 WAN 多客户端实机联机（当前多人全三层复测在本地 `2 vCPU / 4,600 MiB` 1:1 生产复刻完成，线上已验证容器健康、5 项就绪探针、双 Scene `max_players: 200` 与零错误）；
+  2. Tier 3 `mp_harness.exs` 中 `0x7A` 预制件放置/跨人拆除用例因脚本侧预制件 `definition_id` 哈希未匹配返回 `:unknown_prefab`（属压测脚本构造参数问题，服务端跨玩家所有权隔离由既有服务端单测覆盖）；脚本侧 `0x68` 施法结果帧未捕获（服务端日志已确认 6–8 路野外并发 `lamp` 正常 `prepare → release`）。
+
 ### 复现与产物位置
 
-- 服务端 `r3`..`r7` 最小单元测试（WSL）：
+- 服务端 `r3`..`r8` 最小单元测试（WSL）：
   ```bash
   cd /mnt/d/hemifuture/ex_mmo_cluster/apps/voxel_region/native/voxim_thermal && cargo test --lib --offline
   cd /mnt/d/hemifuture/ex_mmo_cluster/apps/voxel_region/native/voxim_projection && cargo test --lib --offline
-  cd /mnt/d/hemifuture/ex_mmo_cluster/apps/mmo_contracts && mix test --no-start test/mmo_contracts/payload_test.exs test/mmo_contracts/payload_reuse_test.exs
-  cd /mnt/d/hemifuture/ex_mmo_cluster/apps/scene_server && mix test test/scene_server/movement/beacon_travel_test.exs test/scene_server/mob/territories_test.exs
+  cd /mnt/d/hemifuture/ex_mmo_cluster/apps/mmo_contracts && mix test --no-start test/mmo_contracts/payload_test.exs test/mmo_contracts/payload_reuse_test.exs test/mmo_contracts/property_batch_zlib_wire_test.exs
+  cd /mnt/d/hemifuture/ex_mmo_cluster/apps/scene_server && mix test --no-start test/scene_server/movement/beacon_travel_test.exs test/scene_server/mob/territories_test.exs test/scene_server/movement/world_profile_scene_test.exs
   cd /mnt/d/hemifuture/ex_mmo_cluster/apps/voxel_region && mix test --no-start test/page_stage_bulk_test.exs test/serve_offload_test.exs test/lazy_payload_cache_test.exs test/window_snapshot_test.exs test/thermal_domain_test.exs test/thermal_domain_equivalence_test.exs test/floating_island_f2_f3_test.exs test/generated_store_test.exs test/residency_logging_test.exs
+  cd /mnt/d/hemifuture/ex_mmo_cluster/apps/world_server && mix test --no-start test/world_server/topology_test.exs
   ```
 - 产物位置：
-  - 服务端 `r3`..`r7` 构建、预传与切换证据：`.demo/observe/ortutol-release-20261220-{r3,r4,r5,r6,r7}/`
+  - 服务端 `r3`..`r8` 构建、预传、切换与健康核验证据：`.demo/observe/ortutol-release-20261220-{r3,r4,r5,r6,r7,r8}/`
   - 客户端 `public-city-long-05`（`r3` 88/88）、`long-06`/`long-07`（`r4`）、`long-08`（`r5` 88/88 零停顿）、`long-09`（`r6` 冷信标 `57.231 s` 零超时 + 88/88 零停顿）与 `long-10`（`r7` 冷信标 `33.652 s` + 零 `[error]` + 88/88 零停顿）汇总、日志、采样与截图：`../Voxim/Saved/Playtest/release-20261220-qinglan/public-city-long-{05,06,07,08,09,10}/`、`../Voxim/Captures/Playtest/release-20261220-qinglan/public-city-long-{05,06,07,08,09,10}-*.png`
+  - 多人并发复刻基线与 `r8` 全三层验收证据（`tier1-dual-ue-r8-03`、`tier2-{4p-r8-v2,8p-r8,16p-r8}`、`tier3-8p-r8-v2`）：`.demo/observe/ortutol-multiplayer-20261221/`
