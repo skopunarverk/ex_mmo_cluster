@@ -19,6 +19,111 @@ defmodule VoxelRegion.ShardRouter do
           optional(:coarse) => GenServer.server() | nil
         }
 
+  @doc "读取当前节点配置的多 `WorldShard` 路由表（未启用分片时返回 `nil`）。"
+  @spec configured() :: routes() | nil
+  def configured do
+    case Application.get_env(:voxel_region, :shard_router) do
+      %{shards: [_ | _]} = routes -> routes
+      _ -> nil
+    end
+  end
+
+  @doc "返回主世界全部 `WorldShard` 引用；若给定 `server` 不在路由表内（如独立浮空岛世界），原样返回 `[server]`。"
+  @spec all_shard_servers(GenServer.server()) :: [GenServer.server()]
+  def all_shard_servers(default_server) do
+    case configured() do
+      %{shards: shards} ->
+        if member_server?(default_server, shards) do
+          Enum.map(shards, & &1.server)
+        else
+          [default_server]
+        end
+
+      nil ->
+        [default_server]
+    end
+  end
+
+  @doc "按 L0 region 坐标解析所属 `WorldShard` 引用；仅当 `default_server` 属于当前分片路由表时生效。"
+  @spec server_for_l0_region({integer(), integer(), integer()}, GenServer.server()) ::
+          GenServer.server()
+  def server_for_l0_region(region, default_server) do
+    case configured() do
+      %{shards: shards} ->
+        if member_server?(default_server, shards) do
+          case Enum.find(shards, &ShardBounds.owns_l0_region?(&1.bounds, region)) do
+            %{server: server} -> server
+            nil -> default_server
+          end
+        else
+          default_server
+        end
+
+      nil ->
+        default_server
+    end
+  end
+
+  @doc "返回与给定宏格三维包围盒 `{{x0, y0, z0}, {x1, y1, z1}}`（半开区间）相交的全部主世界分片引用。"
+  @spec servers_overlapping_box(
+          {{integer(), integer(), integer()}, {integer(), integer(), integer()}},
+          GenServer.server()
+        ) :: [GenServer.server()]
+  def servers_overlapping_box({{x0, _y0, z0}, {x1, _y1, z1}}, default_server) do
+    case configured() do
+      %{shards: shards} ->
+        if member_server?(default_server, shards) do
+          rx0 = Integer.floor_div(x0, 64)
+          rx1 = Integer.floor_div(max(x1 - 1, x0), 64)
+          rz0 = Integer.floor_div(z0, 64)
+          rz1 = Integer.floor_div(max(z1 - 1, z0), 64)
+
+          matched =
+            for %{bounds: b, server: srv} <- shards,
+                axis_overlaps?(rx0, rx1, b.rx_min, b.rx_max) and
+                  axis_overlaps?(rz0, rz1, b.rz_min, b.rz_max),
+                do: srv
+
+          if matched == [], do: [default_server], else: matched
+        else
+          [default_server]
+        end
+
+      nil ->
+        [default_server]
+    end
+  end
+
+  defp axis_overlaps?(_lo, _hi, :neg_inf, :pos_inf), do: true
+  defp axis_overlaps?(_lo, hi, min_b, :pos_inf), do: hi >= min_b
+  defp axis_overlaps?(lo, _hi, :neg_inf, max_b), do: lo < max_b
+  defp axis_overlaps?(lo, hi, min_b, max_b), do: hi >= min_b and lo < max_b
+
+  defp member_server?(server, shards) do
+    target_pid = resolve_server_pid(server)
+
+    Enum.any?(shards, fn %{server: s} ->
+      s == server or (target_pid != nil and resolve_server_pid(s) == target_pid)
+    end)
+  end
+
+  defp resolve_server_pid(pid) when is_pid(pid), do: pid
+  defp resolve_server_pid(name) when is_atom(name), do: Process.whereis(name)
+
+  defp resolve_server_pid({name, remote}) when is_atom(name) and is_atom(remote) do
+    if remote == node() do
+      Process.whereis(name)
+    else
+      try do
+        :erpc.call(remote, Process, :whereis, [name], 5_000)
+      catch
+        _, _ -> nil
+      end
+    end
+  end
+
+  defp resolve_server_pid(_), do: nil
+
   @doc "按路由表将单次二进制批量区域请求并发分流至各 `WorldShard` 与 `CoarseAggregator`，拼回同一线格式回复。"
   @spec serve(routes(), binary()) :: {:ok, iodata()} | {:error, term()}
   def serve(%{shards: shards} = routes, request) when is_list(shards) and is_binary(request) do

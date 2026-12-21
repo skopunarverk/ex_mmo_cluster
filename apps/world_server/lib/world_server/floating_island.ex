@@ -113,12 +113,20 @@ defmodule WorldServer.FloatingIsland do
     end
   end
 
-  # 只有绑定独立岛世界时才启用跨域拼接。两边须在广播首个锚点前完成接纳。
+  # 只有绑定独立岛世界时才启用跨域拼接。两边须在广播首个锚点前完成接纳（多 WorldShard 时接纳全部主世界分片）。
   defp admit_seam(opts) do
     case Keyword.get(opts,:island_world) do
       nil -> :ok
       island ->
-        with :ok <- VoxelRegion.World.admit_island_seam(Keyword.fetch!(opts,:main_world)),
+        main_worlds = VoxelRegion.ShardRouter.all_shard_servers(Keyword.fetch!(opts, :main_world))
+
+        with :ok <-
+               Enum.reduce_while(main_worlds, :ok, fn w, :ok ->
+                 case VoxelRegion.World.admit_island_seam(w) do
+                   :ok -> {:cont, :ok}
+                   error -> {:halt, error}
+                 end
+               end),
           do: VoxelRegion.World.admit_island_seam(island)
     end
   end
@@ -207,11 +215,9 @@ defmodule WorldServer.FloatingIsland do
     check_attuned? = not public_beacon?(info, to_w, to_id)
 
     with :ok <- if(from_w == to_w and from_id == to_id, do: {:error, :same_beacon}, else: :ok),
-         {:ok, src_pid} <- resolve_world_ref(info, from_w),
-         {:ok, dst_pid} <- resolve_world_ref(info, to_w),
-         {:ok, source} <- VoxelRegion.World.beacon_check_source(src_pid, actor, from_id),
+         {:ok, source} <- check_world_beacon_source(info, from_w, actor, from_id),
          {:ok, dest} <-
-           VoxelRegion.World.beacon_check_destination(dst_pid, actor.cid, to_id,
+           check_world_beacon_destination(info, to_w, actor.cid, to_id,
              check_attuned: check_attuned?
            ),
          {:ok, dist_m} <-
@@ -246,11 +252,8 @@ defmodule WorldServer.FloatingIsland do
   def commit_cross_world_beacon(server, actor, %{to_world: to_w, to: to_id}) do
     info = GenServer.call(server, :routing_info)
 
-    with {:ok, dst_pid} <- resolve_world_ref(info, to_w),
-         {:ok, %{landing: landing}} <-
-           VoxelRegion.World.beacon_check_destination(dst_pid, actor.cid, to_id,
-             check_attuned: false
-           ) do
+    with {:ok, %{landing: landing}} <-
+           check_world_beacon_destination(info, to_w, actor.cid, to_id, check_attuned: false) do
       {:ok, %{world_id: to_w, landing: landing, anchor: info.active_anchor}}
     end
   end
@@ -266,6 +269,38 @@ defmodule WorldServer.FloatingIsland do
   def evaluate_transition(server, current_world, pos, vel, opts \\ []) do
     %{island: island, active_anchor: anchor} = GenServer.call(server, :routing_info)
     FloatingIsland.domain_transition(current_world, pos, vel, island, anchor, opts)
+  end
+
+  defp check_world_beacon_source(info, "main", actor, beacon_id) when info.main_world != nil do
+    find_across_shards(VoxelRegion.ShardRouter.all_shard_servers(info.main_world), fn srv ->
+      VoxelRegion.World.beacon_check_source(srv, actor, beacon_id)
+    end)
+  end
+
+  defp check_world_beacon_source(info, world_id, actor, beacon_id) do
+    with {:ok, pid} <- resolve_world_ref(info, world_id),
+         do: VoxelRegion.World.beacon_check_source(pid, actor, beacon_id)
+  end
+
+  defp check_world_beacon_destination(info, "main", cid, beacon_id, opts)
+       when info.main_world != nil do
+    find_across_shards(VoxelRegion.ShardRouter.all_shard_servers(info.main_world), fn srv ->
+      VoxelRegion.World.beacon_check_destination(srv, cid, beacon_id, opts)
+    end)
+  end
+
+  defp check_world_beacon_destination(info, world_id, cid, beacon_id, opts) do
+    with {:ok, pid} <- resolve_world_ref(info, world_id),
+         do: VoxelRegion.World.beacon_check_destination(pid, cid, beacon_id, opts)
+  end
+
+  defp find_across_shards(servers, fun) do
+    Enum.reduce_while(servers, {:error, :unknown_beacon}, fn srv, _acc ->
+      case fun.(srv) do
+        {:error, :unknown_beacon} -> {:cont, {:error, :unknown_beacon}}
+        other -> {:halt, other}
+      end
+    end)
   end
 
   defp resolve_world_ref(%{main_world: main_w}, "main") when main_w != nil, do: {:ok, main_w}
@@ -478,16 +513,35 @@ defmodule WorldServer.FloatingIsland do
   end
 
   defp safe_clear(state, key, target_step) do
-    state.clear_fn.(
-      state.main_world,
-      key,
-      state.island,
-      target_step,
-      margin_m: state.margin_m
-    )
+    anchor = FloatingIsland.anchor_at_step(state.island, target_step)
+    box = FloatingIsland.clearance_bounds(state.island, anchor, state.margin_m)
+    targets = VoxelRegion.ShardRouter.servers_overlapping_box(box, state.main_world)
+
+    Enum.reduce_while(targets, {:ok, nil}, fn world_ref, {:ok, acc} ->
+      case state.clear_fn.(world_ref, key, state.island, target_step, margin_m: state.margin_m) do
+        {:ok, receipt} -> {:cont, {:ok, merge_clearance_receipts(acc, receipt)}}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
   catch
     :exit, reason -> {:error, {:main_world_exit, reason}}
   end
+
+  defp merge_clearance_receipts(nil, receipt), do: receipt
+
+  defp merge_clearance_receipts(a, b) when is_map(a) and is_map(b) do
+    %{
+      b
+      | cleared_cells: Map.get(a, :cleared_cells, 0) + Map.get(b, :cleared_cells, 0),
+        cleared_instances: Map.get(a, :cleared_instances, 0) + Map.get(b, :cleared_instances, 0),
+        cleared_attachments:
+          Map.get(a, :cleared_attachments, 0) + Map.get(b, :cleared_attachments, 0),
+        cleared_liquid_cells:
+          Map.get(a, :cleared_liquid_cells, 0) + Map.get(b, :cleared_liquid_cells, 0)
+    }
+  end
+
+  defp merge_clearance_receipts(_a, b), do: b
 
   defp schedule_next(%{auto_schedule: false} = state), do: state
 

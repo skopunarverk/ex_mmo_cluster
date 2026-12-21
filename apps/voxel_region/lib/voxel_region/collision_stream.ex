@@ -2,7 +2,7 @@ defmodule VoxelRegion.CollisionStream do
   @moduledoc "角色连接的有序 canonical 来源；跨 Scene 移交只切换接收者，不重建订阅。"
   use GenServer
   require Logger
-  alias VoxelRegion.{FloatingIslandSeam, World}
+  alias VoxelRegion.{FloatingIslandSeam, ShardRouter, World}
 
   @doc "建立随 Gate 存活的 canonical 来源，异步准备首次窗口；可选携带活跃浮空岛只读碰撞叠加源。"
   def start(authority, gate, owner, box, floating_island \\ nil),
@@ -57,6 +57,7 @@ defmodule VoxelRegion.CollisionStream do
 
     state = %{
       authority: authority,
+      active_authority: authority,
       owner: owner,
       owner_monitor: owner_monitor,
       cursor: 0,
@@ -168,20 +169,21 @@ defmodule VoxelRegion.CollisionStream do
   defp request(state, box, windows) do
     nil = state.worker
     ref = make_ref()
+    target_authority = resolve_window_authority(state.authority, box)
 
     Logger.info(
       "voxel_window_stage stage=stream_request request=#{inspect(ref)} pid=#{inspect(self())} owner=#{inspect(state.owner)} box=#{inspect(box)} at_us=#{System.system_time(:microsecond)}"
     )
 
     # 登记回执到达才启动读取，但本进程不阻塞等待 World：seal 的接纳屏障仍可及时完成。
-    World.request_simulation_windows(state.authority, windows, ref)
-    %{state | box: box, worker: {ref, :simulation}, simulation_windows: windows}
+    World.request_simulation_windows(target_authority, windows, ref)
+    %{state | box: box, active_authority: target_authority, worker: {ref, :simulation}, simulation_windows: windows}
   end
 
   defp publish_windows(%{simulation_windows: windows} = state, windows), do: state
 
   defp publish_windows(state, windows) do
-    World.request_simulation_windows(state.authority, windows, make_ref())
+    World.request_simulation_windows(state.active_authority, windows, make_ref())
     %{state | simulation_windows: windows}
   end
 
@@ -197,7 +199,7 @@ defmodule VoxelRegion.CollisionStream do
 
   defp begin_snapshot(state, ref) do
     receiver = self()
-    authority = state.authority
+    authority = state.active_authority
     box = state.box
     deferred = state.cursor > 0
 
@@ -212,6 +214,22 @@ defmodule VoxelRegion.CollisionStream do
       end)
 
     %{state | worker: {ref, monitor}}
+  end
+
+  # 跨分片信标传送等远程拉窗场景：按目标窗口中心 L0 region 解析归属 WorldShard，避免在旧片拉出空地形。
+  defp resolve_window_authority(default_authority, {{lx, ly, lz}, {hx, hy, hz}}) do
+    center = {Integer.floor_div(lx + hx, 2), Integer.floor_div(ly + hy, 2), Integer.floor_div(lz + hz, 2)}
+
+    case ShardRouter.server_for_l0_region(center, default_authority) do
+      ^default_authority ->
+        default_authority
+
+      other ->
+        case World.authority_ref(other) do
+          pid when is_pid(pid) -> pid
+          _ -> default_authority
+        end
+    end
   end
 
   defp emit(state, event) do

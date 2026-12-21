@@ -200,6 +200,7 @@ defmodule VoxelRegion.World.AirwayClearance do
 
     hit? = fn {x, y, z} = cell ->
       x >= bx0 and x < bx1 and y >= by0 and y < by1 and z >= bz0 and z < bz1 and
+        VoxelRegion.ShardBounds.owns_cell?(state.shard_bounds, cell) and
         FloatingIsland.obstructs_at?(island, cell, anchor, margin_m)
     end
 

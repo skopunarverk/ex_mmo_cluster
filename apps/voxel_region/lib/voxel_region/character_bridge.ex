@@ -373,7 +373,25 @@ defmodule VoxelRegion.CharacterBridge do
     end
   end
 
-  def prepare_channel(world, kind, key, actor, request) when kind in [:sort, :beacon] do
+  def prepare_channel(world, :beacon, key, actor, request) do
+    shards = VoxelRegion.ShardRouter.all_shard_servers(world)
+
+    if length(shards) > 1 do
+      Task.start(fn ->
+        result = prepare_sharded_beacon(world, shards, actor, request)
+        send(actor.player, {:beacon_prepared, key, result})
+      end)
+
+      :ok
+    else
+      do_prepare_channel(world, :beacon, key, actor, request)
+    end
+  end
+
+  def prepare_channel(world, :sort, key, actor, request),
+    do: do_prepare_channel(world, :sort, key, actor, request)
+
+  defp do_prepare_channel(world, kind, key, actor, request) do
     reply_tag = if kind == :sort, do: :sort_prepared, else: :beacon_prepared
     local_tag = if kind == :sort, do: :prepare_sort, else: :prepare_beacon
 
@@ -427,7 +445,25 @@ defmodule VoxelRegion.CharacterBridge do
     end
   end
 
-  def commit_channel(world, kind, key, actor, request) when kind in [:sort, :beacon] do
+  def commit_channel(world, :beacon, key, actor, request) do
+    shards = VoxelRegion.ShardRouter.all_shard_servers(world)
+
+    if length(shards) > 1 do
+      Task.start(fn ->
+        result = commit_sharded_beacon(shards, actor, request)
+        send(actor.player, {:beacon_committed, key, result})
+      end)
+
+      :ok
+    else
+      do_commit_channel(world, :beacon, key, actor, request)
+    end
+  end
+
+  def commit_channel(world, :sort, key, actor, request),
+    do: do_commit_channel(world, :sort, key, actor, request)
+
+  defp do_commit_channel(world, kind, key, actor, request) do
     reply_tag = if kind == :sort, do: :sort_committed, else: :beacon_committed
     local_tag = if kind == :sort, do: :commit_sort, else: :commit_beacon
 
@@ -463,6 +499,41 @@ defmodule VoxelRegion.CharacterBridge do
         :ok
     end
   end
+
+  defp prepare_sharded_beacon(_world, shards, actor, %{from: "", to: to}) do
+    with {:ok, dest} <- find_sharded_beacon_destination(shards, extract_cid(actor), to, check_attuned: true) do
+      km = distance_m(actor.position, dest.core_m) / 1000.0
+      {:ok, dest.windup_base_s + dest.windup_per_km_s * km}
+    end
+  end
+
+  defp prepare_sharded_beacon(world, shards, actor, %{from: from, to: to}) do
+    with {:ok, source} <- VoxelRegion.World.beacon_check_source(world, actor, from),
+         {:ok, dest} <- find_sharded_beacon_destination(shards, extract_cid(actor), to, check_attuned: true),
+         true <- from != to || {:error, :same_beacon} do
+      km = distance_m(source.core_m, dest.core_m) / 1000.0
+      {:ok, source.windup_base_s + source.windup_per_km_s * km}
+    end
+  end
+
+  defp commit_sharded_beacon(shards, actor, %{to: to}) do
+    with {:ok, %{landing: landing}} <-
+           find_sharded_beacon_destination(shards, extract_cid(actor), to, check_attuned: false) do
+      {:ok, landing}
+    end
+  end
+
+  defp find_sharded_beacon_destination(shards, cid, beacon_id, opts) do
+    Enum.reduce_while(shards, {:error, :unknown_beacon}, fn srv, _acc ->
+      case VoxelRegion.World.beacon_check_destination(srv, cid, beacon_id, opts) do
+        {:error, :unknown_beacon} -> {:cont, {:error, :unknown_beacon}}
+        other -> {:halt, other}
+      end
+    end)
+  end
+
+  defp distance_m({ax, ay, az}, {bx, by, bz}),
+    do: :math.sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by) + (az - bz) * (az - bz))
 
   @doc "只读查询蓝图商业授权状态与角色使用权（PG 优先，未定价系统/已发布蓝图回落只读目录检查）。"
   def prefab_license_status(server, prefab_id, cid) when is_integer(cid) and cid > 0 do

@@ -398,6 +398,100 @@ defmodule VoxelRegion.WorldShardingAndHaloTest do
     refute MapSet.member?(plan.cells, {511, 2, 2})
   end
 
+  test "ShardMigration 幂等拆分存量 default 单世界为双分片并完整保留两侧页段、信标路由与浮空岛分片清障", %{
+    root: root,
+    b1: b1,
+    b2: b2
+  } do
+    # 1. 启动旧式单分片（shard_id="default"）世界，分别在西侧（x=20）与东侧（x=520）写入建筑体素并做一次 compact + 后缀日志。
+    w_single =
+      start_supervised!(
+        Supervisor.child_spec(
+          {World,
+           source: TestSupport.Source,
+           root: Path.join(root, "shard1"),
+           observer: self(),
+           name: nil,
+           log: OverlayLog.Db},
+          id: :legacy_default_world
+        )
+      )
+
+    assert {:ok, 1} = World.apply_edit(w_single, :operator, {20, 2, 2}, 11)
+    assert {:ok, 2} = World.apply_edit(w_single, :operator, {520, 2, 2}, 24)
+    assert :ok = World.compact(w_single)
+    # compact 后再写一笔西侧日志后缀（模拟现网青岚 4,766 行 overlay_log）。
+    assert {:ok, 3} = World.apply_edit(w_single, :operator, {21, 2, 2}, 19)
+    :ok = stop_supervised!(:legacy_default_world)
+
+    # 2. 执行幂等单事务拆分：'default' -> shard_west (rx < 8) + shard_east (rx >= 8)。
+    assert {:ok, %{status: :split, prefix: 2, overlay_rows_moved: moved}} =
+             VoxelRegion.ShardMigration.split_default_shard!(@cv, [b1, b2])
+
+    assert moved >= 1
+
+    # 二次重复执行完全幂等，不报错不破坏数据。
+    assert {:ok, %{status: :already_split}} =
+             VoxelRegion.ShardMigration.split_default_shard!(@cv, [b1, b2])
+
+    # 3. 冷启双分片，验证两侧均继承 prefix=2（绝不触发 clear_unpublished 清空建筑段！）并各自完整恢复。
+    w1 =
+      start_supervised!(
+        Supervisor.child_spec(
+          {World,
+           source: TestSupport.Source,
+           root: Path.join(root, "shard1"),
+           observer: self(),
+           name: nil,
+           log: OverlayLog.Db,
+           shard_id: "shard_west",
+           shard_bounds: b1},
+          id: :split_west
+        )
+      )
+
+    w2 =
+      start_supervised!(
+        Supervisor.child_spec(
+          {World,
+           source: TestSupport.Source,
+           root: Path.join(root, "shard2"),
+           observer: self(),
+           name: nil,
+           log: OverlayLog.Db,
+           shard_id: "shard_east",
+           shard_bounds: b2},
+          id: :split_east
+        )
+      )
+
+    assert World.seq(w1) == 3
+    assert World.seq(w2) == 2
+    assert decode_region_cell(w1, 0, {0, 0, 0}, {20, 2, 2}) == 11
+    assert decode_region_cell(w1, 0, {0, 0, 0}, {21, 2, 2}) == 19
+    assert decode_region_cell(w2, 0, {8, 0, 0}, {520, 2, 2}) == 24
+
+    # 4. 挂载 ShardRouter 后验证跨分片范围检索（用于 Galaxia 换泊 clear_airway 与 CollisionStream 跨片拉窗）。
+    prev_router = Application.get_env(:voxel_region, :shard_router)
+
+    on_exit(fn ->
+      if prev_router == nil,
+        do: Application.delete_env(:voxel_region, :shard_router),
+        else: Application.put_env(:voxel_region, :shard_router, prev_router)
+    end)
+
+    Application.put_env(:voxel_region, :shard_router, %{
+      shards: [%{bounds: b1, server: w1}, %{bounds: b2, server: w2}],
+      coarse: nil
+    })
+
+    assert ShardRouter.server_for_l0_region({0, 8, 0}, w1) == w1
+    assert ShardRouter.server_for_l0_region({21, 8, -20}, w1) == w2
+    assert ShardRouter.servers_overlapping_box({{0, 2900, 0}, {200, 3100, 200}}, w1) == [w1]
+    assert ShardRouter.servers_overlapping_box({{1400, 2900, 1400}, {1800, 3100, 1800}}, w1) == [w2]
+    assert ShardRouter.servers_overlapping_box({{450, 2900, 0}, {580, 3100, 200}}, w1) == [w1, w2]
+  end
+
   defp decode_region_cell(world, level, region, cell) do
     local = Payload.local(region, cell)
     decode_region_local(world, level, region, local)

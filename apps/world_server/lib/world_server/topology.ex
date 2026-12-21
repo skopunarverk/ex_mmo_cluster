@@ -152,7 +152,21 @@ defmodule WorldServer.Topology do
         %{bounds: Map.fetch!(parsed_bounds, id), server: route.world_ref}
       end
 
-    Application.put_env(:voxel_region, :shard_router, %{shards: shard_entries, coarse: agg_ref})
+    router_cfg = %{shards: shard_entries, coarse: agg_ref}
+    Application.put_env(:voxel_region, :shard_router, router_cfg)
+
+    # 同步向全部 :peer 节点注入同一分片路由表，保证远端分片上的跨片信标与 CollisionStream 拉窗一致路由。
+    for {_, _, %{peer: peer}} <- started do
+      :ok =
+        :peer.call(
+          peer,
+          Application,
+          :put_env,
+          [:voxel_region, :shard_router, router_cfg],
+          @peer_call_timeout
+        )
+    end
+
     finalize_topology(topology, started)
   end
 

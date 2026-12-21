@@ -931,8 +931,21 @@ defmodule VoxelRegion.World do
   def beacon_install(server \\ @name, key, record),
     do: VoxelRegion.World.PageLoad.call(server, {:beacon_install, key, record}, 300_000)
 
-  @doc "全局系统功能：角色的信标目录（全部信标，各带是否已调谐），供 Gate 下发 0x87。"
+  @doc "全局系统功能：角色的信标目录（全部信标，各带是否已调谐），供 Gate 下发 0x87。多 WorldShard 时自动聚合主世界全部分片信标。"
   def beacon_directory(server \\ @name, cid) do
+    servers = VoxelRegion.ShardRouter.all_shard_servers(server)
+
+    if length(servers) <= 1 do
+      single_shard_beacon_directory(server, cid)
+    else
+      servers
+      |> Enum.flat_map(&single_shard_beacon_directory(&1, cid))
+      |> Enum.uniq_by(& &1.id)
+      |> Enum.sort_by(& &1.id)
+    end
+  end
+
+  defp single_shard_beacon_directory(server, cid) do
     CharacterBridge.call_with_ctx(server, cid, fn
       {:with_character_ctx, ^cid, ctx} ->
         VoxelRegion.World.PageLoad.call(
