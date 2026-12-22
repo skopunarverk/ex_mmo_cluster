@@ -56,12 +56,17 @@ defmodule VoxelRegion.World.Log do
   2. 再做 `VoxelRegion.Access.authorize_writes/3`，被拒时不落库、返回 `{:error, :protected_region}`，调用方照常回复 `before`。
   写集 = 写入口登记的宏格（`Pages.wrote/2`）加上本笔属性行作用的宏格。新的写操作只要经写入口改格、经这里提交，就自动受检查。
   """
-  def append_journal(state, journal, principal) do
+  def append_journal(%{log: {backend, handle}} = state, journal, principal) do
     journal = VoxelRegion.CharacterBridge.filter_overlay_txn(state, journal)
 
     with {:ok, cells_fn} <- authorize_shard_writes(state, journal),
          :ok <- VoxelRegion.Access.authorize_writes(principal, state.protection, cells_fn),
-      do: CasterAccount.append(state, Map.drop(journal, @broadcast_only))
+         {:ok, record, caster_op} <- CasterAccount.prepare_append(state, Map.drop(journal, @broadcast_only)) do
+      case caster_op do
+        nil -> backend.append(handle, record)
+        op -> backend.append(handle, record, op)
+      end
+    end
   end
 
   defp authorize_shard_writes(%{shard_bounds: nil} = state, journal),

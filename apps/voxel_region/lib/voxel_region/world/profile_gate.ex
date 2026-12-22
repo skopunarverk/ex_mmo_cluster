@@ -33,7 +33,8 @@ defmodule VoxelRegion.World.ProfileGate do
     :authorize_cast,
     :check_cast,
     :cancel_cast,
-    :send_caster_state
+    :send_caster_state,
+    :caster_map_entry
   ]
 
   @mechanism_messages [

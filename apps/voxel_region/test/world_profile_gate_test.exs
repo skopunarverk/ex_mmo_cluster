@@ -182,6 +182,21 @@ defmodule VoxelRegion.WorldProfileGateTest do
     assert :ok = ProfileGate.admit(profile, :world_profile)
   end
 
+  test "关闭魔法时拒绝进图补满，异步投递不提交也不推送余额", c do
+    {:ok, profile} = WorldProfile.sandbox_default("sbx_no_magic", %{modules: %{magic: false}})
+    world = start_supervised!({World, base_opts(c, world_profile: profile)})
+    identity = %{session_epoch: 1, scene_id: 1, scene_epoch: 1}
+    episode = "map_entry:join:1001:1"
+    seq = World.seq(world)
+
+    assert {:error, :module_disabled} =
+             ProfileGate.admit(profile, {:caster_map_entry, 1001, episode, self(), identity})
+
+    World.caster_map_entry(world, 1001, episode, self(), identity)
+    assert World.seq(world) == seq
+    refute_receive {:mmo_voxel_bytes, ^identity, <<0x83, _::binary>>}, 0
+  end
+
   test "启动拒绝非法 WorldProfile", c do
     Process.flag(:trap_exit, true)
 

@@ -4452,9 +4452,13 @@ defmodule VoxelRegion.World do
   end
 
   defp info({:caster_map_entry, cid, episode, gate, identity}, state) do
-    case state.caster_coherence[cid] do
-      {%{session_epoch: epoch}, _} when epoch > identity.session_epoch -> {:noreply, state}
-      _ -> {:noreply, Casting.map_entry(state, cid, episode, {gate, identity})}
+    if ProfileGate.module_disabled?(state, :magic) do
+      {:noreply, state}
+    else
+      case state.caster_coherence[cid] do
+        {%{session_epoch: epoch}, _} when epoch > identity.session_epoch -> {:noreply, state}
+        _ -> {:noreply, Casting.map_entry(state, cid, episode, {gate, identity})}
+      end
     end
   end
 

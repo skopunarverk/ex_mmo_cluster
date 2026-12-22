@@ -68,8 +68,8 @@ defmodule VoxelRegion.World.CasterAccount do
     end
   end
 
-  @doc "授权通过后由日志唯一入口同时提交空间写集与角色差额。"
-  def append(%{caster_mode: :pg} = state, %{caster_energy: balances} = txn)
+  @doc "授权通过后准备日志与同库结算参数。文件测试后端先结算角色账，拒绝时不追加。"
+  def prepare_append(%{caster_mode: :pg} = state, %{caster_energy: balances} = txn)
       when map_size(balances) > 0 do
     changes =
       Map.new(balances, fn {cid, after_mj} ->
@@ -91,15 +91,13 @@ defmodule VoxelRegion.World.CasterAccount do
     record = Map.drop(txn, [:caster_energy, :caster_grant_mj])
 
     case state.log do
-      {OverlayLog.Db, handle} ->
-        OverlayLog.Db.append(handle, record, {key, changes})
+      {OverlayLog.Db, _} ->
+        {:ok, record, {key, changes}}
 
-      {backend, handle} ->
-        with {:ok, _} <- Assets.apply_caster_changes(key, changes),
-             do: backend.append(handle, record)
+      _ ->
+        with {:ok, _} <- Assets.apply_caster_changes(key, changes), do: {:ok, record, nil}
     end
   end
 
-  def append(%{log: {backend, handle}} = state, txn),
-    do: backend.append(handle, strip(txn, state))
+  def prepare_append(state, txn), do: {:ok, strip(txn, state), nil}
 end

@@ -42,6 +42,7 @@ defmodule NpcServer.NpcWorldCoverageTest do
     body_death: "Player ↔ World 内部角色死亡结算与掉落同步，由权威自动触发",
     body_detach: "Player ↔ World 内部角色离场/会话解绑同步，由权威自动触发",
     body_coherence: "Player ↔ World 内部身体状态到施法相干度同步，由权威自动触发",
+    caster_map_entry: "仅真实玩家新入场或跨地图落地时由 Player 自动投递，NPC 不补满施法能量",
     caster_presence: "Player ↔ World 内部施法者存在性同步，由权威自动触发",
     check_cast: "Player ↔ World 内部魔法 v2 分步检查点同步，由权威自动触发",
     send_caster_state: "Player ↔ World 内部施法者状态 0x83 推送同步，由权威自动触发",

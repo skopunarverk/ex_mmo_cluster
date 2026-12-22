@@ -71,6 +71,7 @@ defmodule VoxelRegion.Access do
     cancel_cast: :character_intent,
     # 发施法者状态时可能开户（一次性充能事务），以角色身份提交
     send_caster_state: :character_intent,
+    caster_map_entry: :character_intent,
     blueprint_action_intent: :character_intent,
     production_intent: :character_intent,
     attachment_intent: :character_intent,
@@ -239,6 +240,7 @@ defmodule VoxelRegion.Access do
     serve_item: :read,
     serve_result: :read,
     subscribe: :read,
+    unsubscribe_canonical: :read,
     entries_after: :read,
     canonical_deltas_after: :read,
     shard_info: :read,
