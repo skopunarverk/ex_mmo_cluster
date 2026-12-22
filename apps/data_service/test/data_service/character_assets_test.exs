@@ -136,7 +136,10 @@ defmodule DataService.CharacterAssetsTest do
 
   test "物品转出归零自动吊销装备槽，蓝图授权单库 ACID 成交" do
     slots = [{"head", 11}]
-    assert {:ok, _} = CharacterAssets.credit_from_terrain(201, "craft:201:1", %{items: [{{1, slots}, 1}]})
+
+    assert {:ok, _} =
+             CharacterAssets.credit_from_terrain(201, "craft:201:1", %{items: [{{1, slots}, 1}]})
+
     assert {:ok, _} = CharacterAssets.set_loadout_slot(201, :main_hand, 1, slots)
     assert %{main_hand: {1, ^slots}} = CharacterAssets.loadout(201)
 
@@ -185,9 +188,20 @@ defmodule DataService.CharacterAssetsTest do
     assert {:ok, _} = CharacterAssets.ensure_caster_state(301, 5_000_000)
 
     # 预扣幂等 + 地形失败幂等退还
-    assert {:ok, d1} = CharacterAssets.debit_for_terrain(301, "build:1", %{materials: %{11 => 120}, energy_mj: 250_000})
+    assert {:ok, d1} =
+             CharacterAssets.debit_for_terrain(301, "build:1", %{
+               materials: %{11 => 120},
+               energy_mj: 250_000
+             })
+
     assert d1.replayed == false
-    assert {:ok, d2} = CharacterAssets.debit_for_terrain(301, "build:1", %{materials: %{11 => 120}, energy_mj: 250_000})
+
+    assert {:ok, d2} =
+             CharacterAssets.debit_for_terrain(301, "build:1", %{
+               materials: %{11 => 120},
+               energy_mj: 250_000
+             })
+
     assert d2.replayed == true
     assert CharacterAssets.material_balance(301, 11) == 380
     assert CharacterAssets.caster_state(301).energy_mj == 4_750_000
@@ -204,8 +218,12 @@ defmodule DataService.CharacterAssetsTest do
     assert CharacterAssets.beacon_attuned?(301, "ortutol_plaza")
     assert CharacterAssets.beacon_attunements(301) == ["ortutol_plaza"]
 
-    assert {:ok, seq} = CharacterAssets.record_food_receipt(301, "eat:301:1", %{material: 41, units: 100})
-    assert [%{seq: ^seq, receipt: %{material: 41, units: 100}}] = CharacterAssets.food_receipts(301)
+    assert {:ok, seq} =
+             CharacterAssets.record_food_receipt(301, "eat:301:1", %{material: 41, units: 100})
+
+    assert [%{seq: ^seq, receipt: %{material: 41, units: 100}}] =
+             CharacterAssets.food_receipts(301)
+
     assert :ok = CharacterAssets.ack_food_receipts(301, seq)
     assert CharacterAssets.food_receipts(301) == []
   end

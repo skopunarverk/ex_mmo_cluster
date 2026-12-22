@@ -181,7 +181,9 @@ defmodule AuthServerWeb.CityPlanSandboxControllerTest do
       |> post("/ingame/voxel/regions?world_id=#{world_id}", req_body)
 
     assert reg_conn.status == 200
-    assert {:ok, @content_version, [{:payload, 0, {0, 0, 0}, _bin}]} = RegionCodec.decode_reply(reg_conn.resp_body)
+
+    assert {:ok, @content_version, [{:payload, 0, {0, 0, 0}, _bin}]} =
+             RegionCodec.decode_reply(reg_conn.resp_body)
 
     # 3. 增量抬升台地至 y=8（必须携带 session_nonce 与 expected_revision）
     nonce = opened["session_nonce"]
@@ -347,6 +349,7 @@ defmodule AuthServerWeb.CityPlanSandboxControllerTest do
         "expected_revision" => r2["revision"],
         "expected_session_nonce" => nonce
       })
+
     assert bad_conn.status == 422
 
     # 4f. R6 §4.3 + P1-6 HTTP 闭环：外部在台地上方放障碍 H=(5,10,5) -> 连续刷新两次 409（第 2 次为 full refresh），
@@ -360,7 +363,9 @@ defmodule AuthServerWeb.CityPlanSandboxControllerTest do
 
     val_conflict =
       json_response(
-        post(conn, "/ingame/city_plan/sandbox/#{sandbox_id}/validate", %{"plan" => plan_payload(8)}),
+        post(conn, "/ingame/city_plan/sandbox/#{sandbox_id}/validate", %{
+          "plan" => plan_payload(8)
+        }),
         409
       )
 

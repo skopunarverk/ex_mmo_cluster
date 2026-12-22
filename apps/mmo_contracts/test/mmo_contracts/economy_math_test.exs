@@ -14,7 +14,8 @@ defmodule MmoContracts.EconomyMathTest do
     assert :ok = Economy.validate_transfers([transfer])
 
     for cid <- [0, max + 1, max + 2], field <- [:from, :to] do
-      assert {:error, :invalid_transfer} = Economy.validate_transfers([Map.put(transfer, field, cid)])
+      assert {:error, :invalid_transfer} =
+               Economy.validate_transfers([Map.put(transfer, field, cid)])
     end
   end
 

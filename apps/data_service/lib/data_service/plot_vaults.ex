@@ -120,7 +120,11 @@ defmodule DataService.PlotVaults do
   end
 
   @doc "将冻结宽限记录标记为已解冻续租 / 原主撤离 / 到期自动封存。"
-  @spec mark_grace_resolved(pos_integer(), :renewed | :evacuated | :auto_vaulted, pos_integer() | nil) ::
+  @spec mark_grace_resolved(
+          pos_integer(),
+          :renewed | :evacuated | :auto_vaulted,
+          pos_integer() | nil
+        ) ::
           :ok
   def mark_grace_resolved(id, status, vault_id \\ nil)
       when is_integer(id) and id > 0 and status in [:renewed, :evacuated, :auto_vaulted] do

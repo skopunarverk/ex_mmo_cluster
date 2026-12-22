@@ -550,7 +550,13 @@ defmodule SceneServer.Mob.Field do
       end)
 
     {grants, cursors, pack_attack_at} =
-      Tactics.assign_slots_and_tokens(frames, f.token_cursors, f.tick_count, now, f.pack_attack_at)
+      Tactics.assign_slots_and_tokens(
+        frames,
+        f.token_cursors,
+        f.tick_count,
+        now,
+        f.pack_attack_at
+      )
 
     f = %{f | token_cursors: cursors, pack_attack_at: pack_attack_at}
 
@@ -846,6 +852,7 @@ defmodule SceneServer.Mob.Field do
         else: {m, events}
 
     origin_pos = f.mobs[m.id].pos
+
     # 实际推进或发起有效招式时清除阻断计时；无槽轮休停步只暂停累计，不归零。
     progressed? =
       pos != origin_pos or match?(%{phase: :windup}, m.attack)

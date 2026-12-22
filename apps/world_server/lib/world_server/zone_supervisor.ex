@@ -32,8 +32,19 @@ defmodule WorldServer.ZoneSupervisor do
   @spec children_pids(Supervisor.supervisor()) :: {pid() | nil, pid() | nil}
   def children_pids(sup) do
     children = Supervisor.which_children(sup)
-    world = Enum.find_value(children, fn {{:zone_world, _}, pid, _, _} when is_pid(pid) -> pid; _ -> nil end)
-    scene = Enum.find_value(children, fn {{:zone_scene, _}, pid, _, _} when is_pid(pid) -> pid; _ -> nil end)
+
+    world =
+      Enum.find_value(children, fn
+        {{:zone_world, _}, pid, _, _} when is_pid(pid) -> pid
+        _ -> nil
+      end)
+
+    scene =
+      Enum.find_value(children, fn
+        {{:zone_scene, _}, pid, _, _} when is_pid(pid) -> pid
+        _ -> nil
+      end)
+
     {world, scene}
   end
 

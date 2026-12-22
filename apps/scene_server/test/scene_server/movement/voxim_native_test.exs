@@ -205,7 +205,10 @@ defmodule SceneServer.Movement.VoximNativeTest do
 
     stand = {{4.0, 5.15 + 0.9 + 0.01, 4.0}, {0.0, 0.0, 0.0}, 1, 0, 0, 0, {0.0, 0.0, 0.0}}
 
-    assert [{1, {_, _, 1, _, _, _, _}, _contacts, {_v_pre, _, _, _, _, 9001, 7, _, _, 1, _, _, _}}] =
+    assert [
+             {1, {_, _, 1, _, _, _, _}, _contacts,
+              {_v_pre, _, _, _, _, 9001, 7, _, _, 1, _, _, _}}
+           ] =
              Native.step_characters(bridge_world, p, [{1, stand, {0.0, 0.0, 0}, 1.0, 1.0, []}])
 
     # 在桥上再加一堵竖直薄盾，角色朝 +X 撞上后 ContactTuple 必须带出 surface_class=1 与 (9002, 1)。

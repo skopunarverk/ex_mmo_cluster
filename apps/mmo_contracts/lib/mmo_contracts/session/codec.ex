@@ -236,38 +236,38 @@ defmodule MmoContracts.Session.Codec do
   def max_actor_chain_bytes, do: @max_actor_chain_bytes
 
   @org_member_entry {:struct, Session.OrgMemberEntry,
-       [
-         cid: :u64,
-         name: :utf8,
-         role_id: :u64,
-         role_name: :utf8,
-         priority: :u16,
-         is_leader: :u8
-       ]}
+                     [
+                       cid: :u64,
+                       name: :utf8,
+                       role_id: :u64,
+                       role_name: :utf8,
+                       priority: :u16,
+                       is_leader: :u8
+                     ]}
   @org_role_entry {:struct, Session.OrgRoleEntry,
-       [
-         role_id: :u64,
-         system_key: :utf8,
-         name: :utf8,
-         priority: :u16,
-         is_default: :u8,
-         permissions_mask: :u32
-       ]}
+                   [
+                     role_id: :u64,
+                     system_key: :utf8,
+                     name: :utf8,
+                     priority: :u16,
+                     is_default: :u8,
+                     permissions_mask: :u32
+                   ]}
   @org_standing_entry {:struct, Session.OrgStandingEntry,
-       [
-         target_org_id: :u64,
-         target_name: :utf8,
-         target_kind: :u8,
-         relation: :u8,
-         locked: :u8
-       ]}
+                       [
+                         target_org_id: :u64,
+                         target_name: :utf8,
+                         target_kind: :u8,
+                         relation: :u8,
+                         locked: :u8
+                       ]}
   @org_directory_entry {:struct, Session.OrgDirectoryEntry,
-       [
-         org_id: :u64,
-         name: :utf8,
-         kind: :u8,
-         sovereign_id: :u64
-       ]}
+                        [
+                          org_id: :u64,
+                          name: :utf8,
+                          kind: :u8,
+                          sovereign_id: :u64
+                        ]}
 
   @service_endpoint_entry {:struct, Session.ServiceEndpointEntry,
                            [
@@ -327,7 +327,12 @@ defmodule MmoContracts.Session.Codec do
        ]},
     4 =>
       {Session.Ready,
-       [identity: :identity, baseline_transaction_seq: :u64, collision_revision: :u64, shard_id: :u32]},
+       [
+         identity: :identity,
+         baseline_transaction_seq: :u64,
+         collision_revision: :u64,
+         shard_id: :u32
+       ]},
     5 =>
       {Session.InputStart,
        [
@@ -902,8 +907,7 @@ defmodule MmoContracts.Session.Codec do
          request_id: :u64,
          endpoints: {:array, :u16, @service_endpoint_entry}
        ]},
-    58 =>
-      {Session.OrderBoardQuery, [identity: :identity, request_id: :u64, target_id: :utf8]},
+    58 => {Session.OrderBoardQuery, [identity: :identity, request_id: :u64, target_id: :utf8]},
     59 =>
       {Session.OrderBoardView,
        [
@@ -1109,7 +1113,8 @@ defmodule MmoContracts.Session.Codec do
     accept_m1(message)
     MmoContracts.Session.Wire.encode(1, @m1_messages, message)
   rescue
-    _ in [MatchError, FunctionClauseError, ArgumentError, KeyError] -> {:error, :invalid_m1_message}
+    _ in [MatchError, FunctionClauseError, ArgumentError, KeyError] ->
+      {:error, :invalid_m1_message}
   end
 
   def encode(%mod{} = message)
@@ -1626,7 +1631,7 @@ defmodule MmoContracts.Session.Codec do
     true =
       r.ok in 0..1 and byte_size(r.reason) in 1..128 and
         MmoContracts.Consumables.valid_text?(r.reason) and
-        (r.ok == 1) == (r.reason == "ok")
+        r.ok == 1 == (r.reason == "ok")
 
     true = r.ok == 1 or r.world_seq === 0
 
@@ -1809,28 +1814,40 @@ defmodule MmoContracts.Session.Codec do
 
   defp accept_m1(%Session.OrgResult{} = r) do
     true = r.ok in 0..1 and r.action in 0..11 and byte_size(r.reason) in 1..128
-    true = String.valid?(r.reason) and (r.ok == 1) == (r.reason == "ok")
+    true = String.valid?(r.reason) and r.ok == 1 == (r.reason == "ok")
     :ok
   end
 
   defp accept_m1(%Session.OrgView{} = v) do
-    true = v.alliance_kind in 0..2 and v.is_alliance_executor in 0..1 and v.guild_tax_bps in 0..2000
+    true =
+      v.alliance_kind in 0..2 and v.is_alliance_executor in 0..1 and v.guild_tax_bps in 0..2000
+
     {:ok, _} = MmoContracts.OrgPermissions.from_mask(v.my_permissions_mask)
-    true = length(v.members) <= @max_org_members and length(v.roles) <= 16 and
-             length(v.standings) <= 64 and length(v.known_orgs) <= 64
+
+    true =
+      length(v.members) <= @max_org_members and length(v.roles) <= 16 and
+        length(v.standings) <= 64 and length(v.known_orgs) <= 64
+
     true = Enum.all?([v.guild_name, v.alliance_name, v.my_role_name], &org_text?/1)
 
     Enum.each(v.members, fn %Session.OrgMemberEntry{} = m ->
-      true = m.is_leader in 0..1 and m.priority in 0..65535 and org_text?(m.name) and org_text?(m.role_name)
+      true =
+        m.is_leader in 0..1 and m.priority in 0..65535 and org_text?(m.name) and
+          org_text?(m.role_name)
     end)
 
     Enum.each(v.roles, fn %Session.OrgRoleEntry{} = r ->
       {:ok, _} = MmoContracts.OrgPermissions.from_mask(r.permissions_mask)
-      true = r.is_default in 0..1 and r.priority in 0..65535 and org_text?(r.name) and org_text?(r.system_key)
+
+      true =
+        r.is_default in 0..1 and r.priority in 0..65535 and org_text?(r.name) and
+          org_text?(r.system_key)
     end)
 
     Enum.each(v.standings, fn %Session.OrgStandingEntry{} = s ->
-      true = s.target_kind in 1..3 and s.relation in 1..4 and s.locked in 0..1 and org_text?(s.target_name)
+      true =
+        s.target_kind in 1..3 and s.relation in 1..4 and s.locked in 0..1 and
+          org_text?(s.target_name)
     end)
 
     Enum.each(v.known_orgs, fn %Session.OrgDirectoryEntry{} = o ->
@@ -1839,6 +1856,7 @@ defmodule MmoContracts.Session.Codec do
 
     :ok
   end
+
   defp accept_m1(_), do: :ok
 
   defp org_text?(text), do: byte_size(text) <= 65535 and String.valid?(text)

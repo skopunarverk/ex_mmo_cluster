@@ -9,6 +9,7 @@ defmodule SceneServer.Movement.Phase4CombatLegalityAndLingerTest do
 
   defp start_sovereignty_scene do
     ctx = start_scene(%{})
+
     # 重启一个带正式 combat_policy="sovereignty"（无 test_combat_bounds_m）的 Scene 验证正式分区范围。
     config =
       ctx.config
@@ -82,7 +83,11 @@ defmodule SceneServer.Movement.Phase4CombatLegalityAndLingerTest do
       actor: %{
         cid: 2002,
         controller: :player,
-        identity: %MmoContracts.Session.Identity{session_epoch: 2002, scene_id: 41, scene_epoch: 1},
+        identity: %MmoContracts.Session.Identity{
+          session_epoch: 2002,
+          scene_id: 41,
+          scene_epoch: 1
+        },
         life_generation: 1,
         position: hctx.position
       },
@@ -132,7 +137,14 @@ defmodule SceneServer.Movement.Phase4CombatLegalityAndLingerTest do
     send(
       player,
       {:body_heat,
-       %{seq: 99, q_j: 25_000.0, tissue_j: 25_000.0, max_contact_k: 900.0, sole_k: 900.0, immersed: 0.0}}
+       %{
+         seq: 99,
+         q_j: 25_000.0,
+         tissue_j: 25_000.0,
+         max_contact_k: 900.0,
+         sole_k: 900.0,
+         immersed: 0.0
+       }}
     )
 
     _ = Player.observe(player)
@@ -177,7 +189,11 @@ defmodule SceneServer.Movement.Phase4CombatLegalityAndLingerTest do
       actor: %{
         cid: 4001,
         controller: :player,
-        identity: %MmoContracts.Session.Identity{session_epoch: 4001, scene_id: 41, scene_epoch: 1},
+        identity: %MmoContracts.Session.Identity{
+          session_epoch: 4001,
+          scene_id: 41,
+          scene_epoch: 1
+        },
         life_generation: 1,
         position: hctx.position
       },

@@ -328,6 +328,7 @@ defmodule WorldServer.Org.Wire do
 
   defp apply_action(:set_tax_bps, a, p) do
     saved(Orgs.set_tax_bps(a.gid, p.value))
+
     # 税率变更同步推送给全公会在线成员，确保保持面板开启的成员立即刷新税率展示。
     {a.gid, Orgs.member_cids(a.gid)}
   end

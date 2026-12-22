@@ -409,6 +409,7 @@ defmodule MmoContracts.GameplayLoopWireTest do
 
   test "协商槽材料只接纳正 u16" do
     assert {:ok, [{"blade", 65535}]} = Items.decode_slots("blade=65535")
+
     for text <- ["blade=65536", "blade=" <> String.duplicate("9", 100)] do
       assert {:error, :invalid_item_slots} = Items.decode_slots(text)
     end

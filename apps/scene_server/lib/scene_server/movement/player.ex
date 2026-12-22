@@ -146,8 +146,8 @@ defmodule SceneServer.Movement.Player do
     do: target_call(player, {:can_use_consumable, identity, effect_id})
 
   @doc "按会话、生命代次、效果组和请求号串行预留一笔使用。"
-  def reserve_consumable(player,identity,request_id,spec),
-    do: target_call(player,{:reserve_consumable,identity,request_id,spec})
+  def reserve_consumable(player, identity, request_id, spec),
+    do: target_call(player, {:reserve_consumable, identity, request_id, spec})
 
   @doc "扣件失败、取消或超时后只释放本笔预留。"
   def release_consumable_reservation(player, token),
@@ -174,6 +174,7 @@ defmodule SceneServer.Movement.Player do
   @doc "Gate 按会话身份更新在场或待激活的角色，迟到请求不能覆盖已封存身体。"
   def set_equipment_mods(player, identity, mods),
     do: target_call(player, {:set_equipment_mods, identity, mods})
+
   @doc "角色owner排序施法请求；默认等待300秒，超时显式取消本请求，已接纳结果仍未知且不回滚。"
   def spell(player, identity, request, ingress, timeout \\ 300_000) do
     ref = make_ref()
@@ -237,7 +238,12 @@ defmodule SceneServer.Movement.Player do
     }
 
   # 读条中走开即打断时回的原因。
-  @channel_moved %{beacon: :beacon_moved, sort: :cast_cancelled, craft: :cast_cancelled, teleport: :teleport_moved}
+  @channel_moved %{
+    beacon: :beacon_moved,
+    sort: :cast_cancelled,
+    craft: :cast_cancelled,
+    teleport: :teleport_moved
+  }
 
   @doc """
   施放（0x82 action 1）的角色 owner 入口：异步排进与 `spell/4` 同一处理，调用方不等前摇。前摇与授权由本进程推进，
@@ -895,20 +901,26 @@ defmodule SceneServer.Movement.Player do
   def handle_call({:set_equipment_mods, identity, mods}, from, %{identity: identity} = state),
     do: handle_call({:set_equipment_mods, mods}, from, state)
 
-  def handle_call({:set_equipment_mods, _, _}, _, state), do: {:reply, {:error, :stale_owner}, state}
+  def handle_call({:set_equipment_mods, _, _}, _, state),
+    do: {:reply, {:error, :stale_owner}, state}
 
   def handle_call({:set_equipment_mods, _}, _, %{transfer: phase} = state)
       when phase in [:sealed, :stopping], do: {:reply, {:error, :stale_owner}, state}
 
   def handle_call({:set_equipment_mods, mods}, _, state) do
     next = %{state | equipment_mods: mods}
-    next = if state.transfer == nil and state[:climate] != nil and mods != state.equipment_mods,
-      do: register_body_contact(next), else: next
+
+    next =
+      if state.transfer == nil and state[:climate] != nil and mods != state.equipment_mods,
+        do: register_body_contact(next),
+        else: next
+
     {:reply, :ok, publish_movement_scale(next, next.body)}
   end
 
   def handle_call({:refresh_org_profile, profile}, _, state) when is_map(profile) do
-    if state.world_profile != nil and MmoContracts.WorldProfile.isolated_account?(state.world_profile) do
+    if state.world_profile != nil and
+         MmoContracts.WorldProfile.isolated_account?(state.world_profile) do
       {:reply, :ok, state}
     else
       {:reply, :ok, %{state | profile: profile}}
@@ -938,7 +950,11 @@ defmodule SceneServer.Movement.Player do
     end
   end
 
-  def handle_call({:reattach_linger, new_gate}, _, %{detached_linger_until_tick: until_tick} = state)
+  def handle_call(
+        {:reattach_linger, new_gate},
+        _,
+        %{detached_linger_until_tick: until_tick} = state
+      )
       when is_integer(until_tick) do
     next = %{state | gate: new_gate, detached_linger_until_tick: nil}
 
@@ -987,7 +1003,8 @@ defmodule SceneServer.Movement.Player do
             else
               state =
                 if not bypass_harm?,
-                  do: Map.put(state, :last_hostile_combat_tick, Map.get(state, :simulation_tick, 0)),
+                  do:
+                    Map.put(state, :last_hostile_combat_tick, Map.get(state, :simulation_tick, 0)),
                   else: state
 
               commit_permitted_effect(state, effect, verdict, from, receipts)
@@ -1063,8 +1080,11 @@ defmodule SceneServer.Movement.Player do
   def handle_call({:seal, identity}, from, %{identity: identity, transfer: :requested} = state),
     do: begin_body_detach(state, :seal, from)
 
-  def handle_call({:activate, identity}, from,
-        %{identity: identity, transfer: :prepared, body_owned: true} = state) do
+  def handle_call(
+        {:activate, identity},
+        from,
+        %{identity: identity, transfer: :prepared, body_owned: true} = state
+      ) do
     # 重复激活只等待同一个邮箱切点，不重复 claim、保存或积分。
     send(self(), {:finish_activation, identity, from})
     {:noreply, state}
@@ -1095,9 +1115,12 @@ defmodule SceneServer.Movement.Player do
     end
   end
 
-  def handle_call({:activate, identity}, _,
-        %{identity: identity, transfer: nil, body_owned: true} = state),
-    do: {:reply, :ok, state}
+  def handle_call(
+        {:activate, identity},
+        _,
+        %{identity: identity, transfer: nil, body_owned: true} = state
+      ),
+      do: {:reply, :ok, state}
 
   def handle_call({:activate, _identity}, _, state),
     do: {:reply, {:error, :stale_owner}, state}
@@ -1142,7 +1165,8 @@ defmodule SceneServer.Movement.Player do
           if kind == :craft do
             {make_ref(), state.action_seq}
           else
-            {MmoContracts.Action.key(identity, request.client_intent_seq), request.client_intent_seq}
+            {MmoContracts.Action.key(identity, request.client_intent_seq),
+             request.client_intent_seq}
           end
 
         if kind == :beacon and
@@ -1564,7 +1588,13 @@ defmodule SceneServer.Movement.Player do
           action.request
         )
       else
-        dispatch_channel_commit(state.authority_ref, kind, key, actor_context(state), action.request)
+        dispatch_channel_commit(
+          state.authority_ref,
+          kind,
+          key,
+          actor_context(state),
+          action.request
+        )
       end
 
       {:noreply, %{state | action: %{action | phase: :committing, timer: nil}}}
@@ -1667,8 +1697,10 @@ defmodule SceneServer.Movement.Player do
 
   def handle_info({:clock_origin, origin}, state), do: {:noreply, %{state | mono_origin: origin}}
 
-  def handle_info({:finish_activation, identity, from},
-        %{identity: identity, transfer: :prepared, body_owned: true} = state) do
+  def handle_info(
+        {:finish_activation, identity, from},
+        %{identity: identity, transfer: :prepared, body_owned: true} = state
+      ) do
     state = maybe_ack_pending_food(state)
 
     for {tick, events} <- Enum.reverse(state.deferred),
@@ -1691,8 +1723,10 @@ defmodule SceneServer.Movement.Player do
     {:noreply, state}
   end
 
-  def handle_info({:finish_activation, identity, from},
-        %{identity: identity, transfer: nil, body_owned: true} = state) do
+  def handle_info(
+        {:finish_activation, identity, from},
+        %{identity: identity, transfer: nil, body_owned: true} = state
+      ) do
     GenServer.reply(from, :ok)
     {:noreply, state}
   end
@@ -2163,6 +2197,7 @@ defmodule SceneServer.Movement.Player do
       %{state | pending_impulses: carried_impulses}
       |> flush_structure_loads()
       |> persist_body()
+
     fence(state)
 
     checkpoint =
@@ -2301,7 +2336,12 @@ defmodule SceneServer.Movement.Player do
 
   defp city_safe?(state) do
     world = Map.get(state, :authority_ref) || Map.get(state, :food_receipt_ref)
-    CombatAccess.city_safe?(world, combat_target(state), Map.get(state.config, :legality_resolver))
+
+    CombatAccess.city_safe?(
+      world,
+      combat_target(state),
+      Map.get(state.config, :legality_resolver)
+    )
   end
 
   defp apply_legality_consequence(_state, _effect, nil), do: :ok
@@ -2571,84 +2611,85 @@ defmodule SceneServer.Movement.Player do
 
       {item, slot}, acc ->
         effect = item.effect
-      {receipt, next} = apply_effect(acc, effect)
-      effective_pusher? = slot == effective_pusher_slot
+        {receipt, next} = apply_effect(acc, effect)
+        effective_pusher? = slot == effective_pusher_slot
 
-      # 多冲量同拍时 impulse_dk 为整步净动能变化，不得逐笔复制到 delta_k_j 冒充单笔增量；单笔时保持原字段兼容。
-      receipt =
-        if is_map(receipt) do
-          Map.merge(receipt, %{
-            apply_tick: tick,
-            impulse_seq: item.impulse_seq,
-            impulse_ns: item.impulse_ns,
-            delta_k_j: if(batch_size == 1, do: impulse_dk, else: nil),
-            step_delta_k_j: impulse_dk,
-            step_impulse_count: batch_size
-          })
-        else
-          receipt
-        end
-
-      next =
-        %{next | effect_receipts: Map.put(next.effect_receipts, effect.key, receipt)}
-        |> persist_body()
-
-      next =
-        if next.body.traumas != acc.body.traumas do
-          report = report(next)
-
-          next =
-            next
-            |> interrupt_spell(:interrupted_wounded)
-            |> publish_movement_scale(next.body)
-
-          if report.key != next.body_sent, do: publish_body(next, report), else: next
-        else
-          next
-        end
-
-      next = publish_effect(next, effect, receipt)
-
-      # F2：仅当内核判定本槽位为当拍主导有效外源推力（未被抓地/翻越完全吸收，且为非本人真实角色 cid > 0）时写推落归因。
-      next =
-        if effective_pusher? do
-          case effect do
-            %{actor: %{cid: cid, identity: actor_identity}}
-            when is_integer(cid) and cid > 0 and cid != next.id and item.source_kind in [0, 1, 2] ->
-              %{
-                next
-                | push_attribution: %{
-                    actor_cid: cid,
-                    actor_identity: actor_identity,
-                    expires_tick: tick + @push_attribution_ttl_ticks,
-                    grounded_since_tick: nil
-                  }
-              }
-
-            _ ->
-              next
+        # 多冲量同拍时 impulse_dk 为整步净动能变化，不得逐笔复制到 delta_k_j 冒充单笔增量；单笔时保持原字段兼容。
+        receipt =
+          if is_map(receipt) do
+            Map.merge(receipt, %{
+              apply_tick: tick,
+              impulse_seq: item.impulse_seq,
+              impulse_ns: item.impulse_ns,
+              delta_k_j: if(batch_size == 1, do: impulse_dk, else: nil),
+              step_delta_k_j: impulse_dk,
+              step_impulse_count: batch_size
+            })
+          else
+            receipt
           end
-        else
-          next
-        end
 
-      character_event(next, next, :movement_impulse, %{
-        effect_key: inspect(effect.key),
-        source_kind: item.source_kind,
-        apply_tick: tick,
-        impulse_seq: item.impulse_seq,
-        impulse_ns: Tuple.to_list(item.impulse_ns),
-        v_before: Tuple.to_list(v_before),
-        v_after: Tuple.to_list(v_after),
-        delta_k_j: if(batch_size == 1, do: impulse_dk, else: nil),
-        step_delta_k_j: impulse_dk,
-        step_impulse_count: batch_size,
-        effective_pusher: effective_pusher?,
-        disposition: :applied
-      })
+        next =
+          %{next | effect_receipts: Map.put(next.effect_receipts, effect.key, receipt)}
+          |> persist_body()
 
-      if item.reply_to, do: GenServer.reply(item.reply_to, {:ok, receipt})
-      next
+        next =
+          if next.body.traumas != acc.body.traumas do
+            report = report(next)
+
+            next =
+              next
+              |> interrupt_spell(:interrupted_wounded)
+              |> publish_movement_scale(next.body)
+
+            if report.key != next.body_sent, do: publish_body(next, report), else: next
+          else
+            next
+          end
+
+        next = publish_effect(next, effect, receipt)
+
+        # F2：仅当内核判定本槽位为当拍主导有效外源推力（未被抓地/翻越完全吸收，且为非本人真实角色 cid > 0）时写推落归因。
+        next =
+          if effective_pusher? do
+            case effect do
+              %{actor: %{cid: cid, identity: actor_identity}}
+              when is_integer(cid) and cid > 0 and cid != next.id and
+                     item.source_kind in [0, 1, 2] ->
+                %{
+                  next
+                  | push_attribution: %{
+                      actor_cid: cid,
+                      actor_identity: actor_identity,
+                      expires_tick: tick + @push_attribution_ttl_ticks,
+                      grounded_since_tick: nil
+                    }
+                }
+
+              _ ->
+                next
+            end
+          else
+            next
+          end
+
+        character_event(next, next, :movement_impulse, %{
+          effect_key: inspect(effect.key),
+          source_kind: item.source_kind,
+          apply_tick: tick,
+          impulse_seq: item.impulse_seq,
+          impulse_ns: Tuple.to_list(item.impulse_ns),
+          v_before: Tuple.to_list(v_before),
+          v_after: Tuple.to_list(v_after),
+          delta_k_j: if(batch_size == 1, do: impulse_dk, else: nil),
+          step_delta_k_j: impulse_dk,
+          step_impulse_count: batch_size,
+          effective_pusher: effective_pusher?,
+          disposition: :applied
+        })
+
+        if item.reply_to, do: GenServer.reply(item.reply_to, {:ok, receipt})
+        next
     end)
   end
 
@@ -3799,7 +3840,11 @@ defmodule SceneServer.Movement.Player do
       {:ok, native} ->
         tick = state.simulation_tick + 1
         spawned = from_pod(native, state.state.yaw)
-        state = state |> flush_structure_loads() |> cancel_pending_impulses(:target_relocated, :target_relocated)
+
+        state =
+          state
+          |> flush_structure_loads()
+          |> cancel_pending_impulses(:target_relocated, :target_relocated)
 
         reliable(state, :voxel, PlayerWire.relocate(state.identity, tick, spawned, 1))
 
@@ -3911,8 +3956,7 @@ defmodule SceneServer.Movement.Player do
 
       send(
         authority,
-        {:body_coherence, state.id, self(), coherence(state), state.gate,
-         state.identity}
+        {:body_coherence, state.id, self(), coherence(state), state.gate, state.identity}
       )
 
       %{state | condensation_ref: ref}
@@ -4589,7 +4633,9 @@ defmodule SceneServer.Movement.Player do
           case state.action do
             %{kind: :craft, phase: phase} when phase in [:preparing, :windup] ->
               cancel_cast(state, :cast_cancelled)
-            _ -> state
+
+            _ ->
+              state
           end
 
         %{state | transfer: :requested, boundary_miss_logged: false} |> publish()
@@ -5270,7 +5316,9 @@ defmodule SceneServer.Movement.Player do
 
   defp set_local_fog(state, fog) do
     if fog == 0.0 or state.local_fog == 0.0 do
-      Logger.info("voxel_local_fog cid=#{state.id} contribution=#{fog} background=#{state.last_weather_frame.to.fog}")
+      Logger.info(
+        "voxel_local_fog cid=#{state.id} contribution=#{fog} background=#{state.last_weather_frame.to.fog}"
+      )
     end
 
     next = %{state | local_fog: fog}

@@ -107,9 +107,7 @@ defmodule DataService.OrgsTest do
 
     # 创建自定义职位并动态修改权限
     {:ok, custom} =
-      Orgs.create_role(anvil.id, "大工匠", [:build_on_guild_plot, :claim_guild_plot],
-        priority: 30
-      )
+      Orgs.create_role(anvil.id, "大工匠", [:build_on_guild_plot, :claim_guild_plot], priority: 30)
 
     {:ok, _} = Orgs.join(2, anvil.id, role: custom.id)
     assert Orgs.member_permissions(2, anvil.id) == [:build_on_guild_plot, :claim_guild_plot]

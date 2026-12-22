@@ -56,8 +56,11 @@ defmodule DataService.Voxel.OverlayLogStore do
 
     {predicate, params} =
       case Keyword.fetch(opts, :through_seq) do
-        {:ok, seq} -> {"content_version = $1 AND shard_id = $2 AND seq <= $3", [cv, shard_id, seq]}
-        :error -> {"content_version = $1 AND shard_id = $2", [cv, shard_id]}
+        {:ok, seq} ->
+          {"content_version = $1 AND shard_id = $2 AND seq <= $3", [cv, shard_id, seq]}
+
+        :error ->
+          {"content_version = $1 AND shard_id = $2", [cv, shard_id]}
       end
 
     {:ok, :ok} =

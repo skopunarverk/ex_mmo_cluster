@@ -172,7 +172,9 @@ defmodule SceneServer.VehiclesSceneTest do
              config: ctx.config,
              clock: {MmoTest.SceneFixture.Clock, :atomics.new(1, [])},
              body_store: {MmoTest.BodyStore, store: ctx.store}
-           ]}, id: :target)
+           ]},
+          id: :target
+        )
       )
 
     await(fn -> Scene.observe(target).initialized end)

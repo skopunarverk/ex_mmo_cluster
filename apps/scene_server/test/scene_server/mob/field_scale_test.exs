@@ -210,6 +210,7 @@ defmodule SceneServer.Mob.FieldTest do
     p = player({2, 0, 0})
     {:ok, f, _} = hit(field(wolf: @origin), 1, p)
     f = run(f, [p], 1..1, env())
+
     # 灰狼 E50=1200、硬直阈值 0.20：420 J 仅约 0.167 不打断，600 J 约 0.256（乘剩余）> 0.20 触发硬直。
     {:ok, light, _} = hit(f, 1, p, 420, 2, 200)
     assert mob(light).has_attack_token?

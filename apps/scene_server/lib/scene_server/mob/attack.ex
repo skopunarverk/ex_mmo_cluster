@@ -116,7 +116,9 @@ defmodule SceneServer.Mob.Attack do
             heavy_charge? = spec.anim_key == "charge" or Map.get(spec, :wall_impact, false)
 
             rec_ms =
-              if heavy_charge?, do: max(spec.recovery_ms, @wall_stagger_ms), else: spec.recovery_ms
+              if heavy_charge?,
+                do: max(spec.recovery_ms, @wall_stagger_ms),
+                else: spec.recovery_ms
 
             recovery = %{
               phase: :recovery,
@@ -222,7 +224,13 @@ defmodule SceneServer.Mob.Attack do
 
   def resolve_lunge(origin, _, _, _, _, _), do: {:clear, origin}
 
-  defp step_lunge_diagonal(grid, {prev_cx, _base_y, prev_cz} = from, {cx, cz}, step_height, height) do
+  defp step_lunge_diagonal(
+         grid,
+         {prev_cx, _base_y, prev_cz} = from,
+         {cx, cz},
+         step_height,
+         height
+       ) do
     bridges = [{cx, prev_cz}, {prev_cx, cz}]
 
     results =

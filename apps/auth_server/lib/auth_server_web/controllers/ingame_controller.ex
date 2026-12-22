@@ -111,7 +111,8 @@ defmodule AuthServerWeb.IngameController do
   def game_properties(%{assigns: %{account_context: _}} = conn, _), do: do_voxel_properties(conn)
 
   @doc "邀请测试玩家的世界属性目录。"
-  def playtest_properties(%{assigns: %{playtest_username: _}} = conn, _), do: do_voxel_properties(conn)
+  def playtest_properties(%{assigns: %{playtest_username: _}} = conn, _),
+    do: do_voxel_properties(conn)
 
   @doc "仅开发自动登录开启时提供世界属性目录。"
   def voxel_properties(conn, _) do
@@ -124,6 +125,7 @@ defmodule AuthServerWeb.IngameController do
     with {:ok, world_ref} <- resolve_world_ref(conn),
          {:ok, bytes} <- VoxelRegion.World.property_catalog_bytes(world_ref) do
       digest = Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
+
       conn
       |> put_resp_content_type("application/octet-stream", nil)
       |> put_resp_header("x-property-catalog-sha256", digest)
@@ -140,7 +142,12 @@ defmodule AuthServerWeb.IngameController do
   end
 
   defp properties_unavailable(conn, reason) do
-    Logger.warning(%{event: :voxel_properties_unavailable, world_id: conn.query_params["world_id"], reason: reason})
+    Logger.warning(%{
+      event: :voxel_properties_unavailable,
+      world_id: conn.query_params["world_id"],
+      reason: reason
+    })
+
     conn |> put_status(:service_unavailable) |> json(%{error: "voxel_properties_unavailable"})
   end
 

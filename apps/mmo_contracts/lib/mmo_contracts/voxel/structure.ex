@@ -62,6 +62,7 @@ defmodule MmoContracts.Voxel.Structure do
   defp valid_faces?(<<v::16-little, rest::binary>>) do
     if v <= 255, do: valid_faces?(rest), else: false
   end
+
   defp records_v2(<<>>, 0, _, grids), do: {:ok, grids}
 
   defp records_v2(<<i::32-little, count::32-little, rest::binary>>, n, previous, grids)

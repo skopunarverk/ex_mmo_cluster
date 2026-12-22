@@ -44,8 +44,16 @@ defmodule SceneServer.Mob.NavigationTest do
     env = %{grid_fn: step, revision: 1, max_nodes: 128}
     assert {{:ok, {0.5, 2.0, 0.5} = up}, cache} = route(nil, goal, 0, env)
     assert {{:ok, ^goal}, _} = Navigation.next(cache, up, goal, Species.fetch!(:wolf), env, 100)
+
     assert {:no_path, _} =
-             Navigation.next(nil, @from, goal, %{Species.fetch!(:boar) | step_height_m: 0.8}, env, 0)
+             Navigation.next(
+               nil,
+               @from,
+               goal,
+               %{Species.fetch!(:boar) | step_height_m: 0.8},
+               env,
+               0
+             )
   end
 
   test "四足按整体响应，直立者区分高度，锐击放大" do

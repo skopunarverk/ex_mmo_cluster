@@ -68,16 +68,29 @@ defmodule MmoContracts.Sovereignty do
   计算一组 32 m 归属单位拼接后的纯外轮廓边集合（单位格顶点坐标对，自动消除内部共享接缝）。
   用于验证 L 形、T 形、带飞地空洞等非方形拼接领地的外边界完整性。
   """
-  @spec exterior_edges([{integer(), integer()}]) :: [{{integer(), integer()}, {integer(), integer()}}]
+  @spec exterior_edges([{integer(), integer()}]) :: [
+          {{integer(), integer()}, {integer(), integer()}}
+        ]
   def exterior_edges(units) when is_list(units) do
     set = MapSet.new(units)
 
     Enum.flat_map(set, fn {ux, uz} ->
       edges = []
-      edges = if MapSet.member?(set, {ux, uz - 1}), do: edges, else: [{{ux, uz}, {ux + 1, uz}} | edges]
-      edges = if MapSet.member?(set, {ux, uz + 1}), do: edges, else: [{{ux, uz + 1}, {ux + 1, uz + 1}} | edges]
-      edges = if MapSet.member?(set, {ux - 1, uz}), do: edges, else: [{{ux, uz}, {ux, uz + 1}} | edges]
-      if MapSet.member?(set, {ux + 1, uz}), do: edges, else: [{{ux + 1, uz}, {ux + 1, uz + 1}} | edges]
+
+      edges =
+        if MapSet.member?(set, {ux, uz - 1}), do: edges, else: [{{ux, uz}, {ux + 1, uz}} | edges]
+
+      edges =
+        if MapSet.member?(set, {ux, uz + 1}),
+          do: edges,
+          else: [{{ux, uz + 1}, {ux + 1, uz + 1}} | edges]
+
+      edges =
+        if MapSet.member?(set, {ux - 1, uz}), do: edges, else: [{{ux, uz}, {ux, uz + 1}} | edges]
+
+      if MapSet.member?(set, {ux + 1, uz}),
+        do: edges,
+        else: [{{ux + 1, uz}, {ux + 1, uz + 1}} | edges]
     end)
     |> Enum.sort()
   end

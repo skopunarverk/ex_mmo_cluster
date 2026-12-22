@@ -148,7 +148,8 @@ defmodule AuthServerWeb.CityPlanSandboxController do
     cond do
       Map.has_key?(params, "plan") or Map.has_key?(params, "plan_json") ->
         with {:ok, plan} <- parse_plan_param(params),
-             {:ok, box_opt} <- parse_optional_enclosing_box(params["bounds_macro_xyz"], plan.bounds_macro_xyz) do
+             {:ok, box_opt} <-
+               parse_optional_enclosing_box(params["bounds_macro_xyz"], plan.bounds_macro_xyz) do
           opts = Keyword.put(base_opts, :plan, plan)
           opts = if box_opt, do: Keyword.put(opts, :box, box_opt), else: opts
           {:ok, opts}
@@ -169,7 +170,9 @@ defmodule AuthServerWeb.CityPlanSandboxController do
 
   defp parse_optional_enclosing_box(raw_box, {{px0, py0, pz0}, {px1, py1, pz1}}) do
     with {:ok, {{bx0, by0, bz0}, {bx1, by1, bz1}}} <- parse_box(raw_box) do
-      {:ok, {{min(bx0, px0), min(by0, py0), min(bz0, pz0)}, {max(bx1, px1), max(by1, py1), max(bz1, pz1)}}}
+      {:ok,
+       {{min(bx0, px0), min(by0, py0), min(bz0, pz0)},
+        {max(bx1, px1), max(by1, py1), max(bz1, pz1)}}}
     end
   end
 
@@ -198,8 +201,9 @@ defmodule AuthServerWeb.CityPlanSandboxController do
     end
   end
 
-  defp parse_expected_revision_opt(%{"expected_revision" => rev}) when is_integer(rev) and rev >= 0,
-    do: {:ok, [expected_revision: rev]}
+  defp parse_expected_revision_opt(%{"expected_revision" => rev})
+       when is_integer(rev) and rev >= 0,
+       do: {:ok, [expected_revision: rev]}
 
   defp parse_expected_revision_opt(_),
     do: {:error, :invalid_expected_revision}

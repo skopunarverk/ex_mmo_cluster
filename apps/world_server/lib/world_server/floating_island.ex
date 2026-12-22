@@ -108,6 +108,7 @@ defmodule WorldServer.FloatingIsland do
   """
   def start_link(opts) when is_list(opts) do
     name = Keyword.get(opts, :name)
+
     with :ok <- admit_seam(opts) do
       GenServer.start_link(__MODULE__, opts, if(name, do: [name: name], else: []))
     end
@@ -115,8 +116,10 @@ defmodule WorldServer.FloatingIsland do
 
   # 只有绑定独立岛世界时才启用跨域拼接。两边须在广播首个锚点前完成接纳（多 WorldShard 时接纳全部主世界分片）。
   defp admit_seam(opts) do
-    case Keyword.get(opts,:island_world) do
-      nil -> :ok
+    case Keyword.get(opts, :island_world) do
+      nil ->
+        :ok
+
       island ->
         main_worlds = VoxelRegion.ShardRouter.all_shard_servers(Keyword.fetch!(opts, :main_world))
 
@@ -127,7 +130,7 @@ defmodule WorldServer.FloatingIsland do
                    error -> {:halt, error}
                  end
                end),
-          do: VoxelRegion.World.admit_island_seam(island)
+             do: VoxelRegion.World.admit_island_seam(island)
     end
   end
 

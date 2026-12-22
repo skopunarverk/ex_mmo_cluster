@@ -318,7 +318,12 @@ defmodule AuthServerWeb.WorldInstanceController do
       {:error, :world_manager_timeout}
 
     :exit, reason ->
-      Logger.warning(%{event: :world_manager_unavailable, action: action, reason: inspect(reason)})
+      Logger.warning(%{
+        event: :world_manager_unavailable,
+        action: action,
+        reason: inspect(reason)
+      })
+
       {:error, :world_manager_unavailable}
   end
 
@@ -334,7 +339,10 @@ defmodule AuthServerWeb.WorldInstanceController do
 
   defp format_reason(reason) when is_atom(reason), do: Atom.to_string(reason)
   defp format_reason({tag, detail}) when is_atom(tag) and is_atom(detail), do: "#{tag}:#{detail}"
-  defp format_reason({tag, detail}) when is_atom(tag) and is_binary(detail), do: "#{tag}:#{detail}"
+
+  defp format_reason({tag, detail}) when is_atom(tag) and is_binary(detail),
+    do: "#{tag}:#{detail}"
+
   defp format_reason({tag, _}) when is_atom(tag), do: Atom.to_string(tag)
   defp format_reason({tag, _, _}) when is_atom(tag), do: Atom.to_string(tag)
   defp format_reason(_), do: "invalid_request"

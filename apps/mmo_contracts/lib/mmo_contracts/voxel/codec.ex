@@ -91,7 +91,9 @@ defmodule MmoContracts.Voxel.Codec do
           {:raw, binary()} | {:zlib, pos_integer(), binary()}
   def encode_property_batch_payload(batch, compressor \\ &zlib_compress_fast/2)
       when is_function(compressor, 2) do
-    tail_iodata = MmoContracts.Session.Wire.encode_fields_iodata(@property_batch_tail_fields, batch)
+    tail_iodata =
+      MmoContracts.Session.Wire.encode_fields_iodata(@property_batch_tail_fields, batch)
+
     raw_bytes = IO.iodata_length(tail_iodata)
 
     if raw_bytes >= @property_batch_compress_min_bytes do
@@ -201,7 +203,9 @@ defmodule MmoContracts.Voxel.Codec do
     end
   end
 
-  def decode_m1(<<255, 1::16, 3, 8, size::32, body::binary-size(size)>>), do: Voxel.MechanismSnapshot.decode(body)
+  def decode_m1(<<255, 1::16, 3, 8, size::32, body::binary-size(size)>>),
+    do: Voxel.MechanismSnapshot.decode(body)
+
   def decode_m1(bytes), do: MmoContracts.Session.Wire.decode(3, bytes, @m1_messages, &accept_m1/1)
 
   @moduledoc "现行体素编辑/订阅/结果帧与小端 region、日志字节的唯一 owner。"
@@ -264,9 +268,15 @@ defmodule MmoContracts.Voxel.Codec do
   end
 
   # 只有普通格和预制件的只读射线查询可以要求供料预览。旧工具请求不带此键。
-  defp valid_preview_request?(%{reaction_preview: true, request_id: id, action: 0,
-                               granularity: g, beacon_id: ""})
+  defp valid_preview_request?(%{
+         reaction_preview: true,
+         request_id: id,
+         action: 0,
+         granularity: g,
+         beacon_id: ""
+       })
        when is_integer(id) and id > 0 and g in [0, 2], do: true
+
   defp valid_preview_request?(request), do: not Map.has_key?(request, :reaction_preview)
 
   @doc "生产意图（0 余额、1 放置、2 盛取、3 倾倒、4 按目录配方合成 material 一次、5 吃一株可食材料 material（Hello 29）、6 徒手分选一份混合矿 material（tool = ore.sort，coord 忽略）、7 取消当前分选（Hello 44））的合法性，线解码与进程内调用方（`NpcServer.WorldRequest`，经 `intent?/1`）共用。"
@@ -540,7 +550,8 @@ defmodule MmoContracts.Voxel.Codec do
             granularity: granularity
           }
 
-        {6, <<1>>} -> :sluice
+        {6, <<1>>} ->
+          :sluice
 
         {a, <<>>} when a != 2 ->
           nil
@@ -578,7 +589,8 @@ defmodule MmoContracts.Voxel.Codec do
           x::signed-64, y::signed-64, z::signed-64, incarnation::64, birth::64, occurrence::32,
           material::16, tool::16, granularity::8, id_size::8, beacon_id::binary-size(id_size),
           suffix::binary>>
-      ) when suffix in [<<>>, <<1>>] do
+      )
+      when suffix in [<<>>, <<1>>] do
     request = %{
       request_id: rid,
       client_intent_seq: seq,
@@ -897,21 +909,31 @@ defmodule MmoContracts.Voxel.Codec do
   end
 
   def encode({:voxel_mechanism_intent, r}), do: Voxel.MechanismSnapshot.encode_intent(r)
-  def encode({:voxel_blueprint_action_intent, r}), do: MmoContracts.BlueprintActions.encode_intent(r)
+
+  def encode({:voxel_blueprint_action_intent, r}),
+    do: MmoContracts.BlueprintActions.encode_intent(r)
+
   def encode(_), do: {:error, :unknown_message}
 
   # flags 位 5 指示 17 字节的只读预览。定长尾部与既有温度、燃烧字段的长度判定相互独立。
-  defp encode_reaction_preview(row) when not is_map_key(row, :reaction_preview), do: {:ok, 0, <<>>}
+  defp encode_reaction_preview(row) when not is_map_key(row, :reaction_preview),
+    do: {:ok, 0, <<>>}
 
   defp encode_reaction_preview(%{
          request_id: id,
          flags: 0,
          granularity: g,
-         reaction_preview: %{status: status, temperature_kelvin: kelvin, extra_bp: extra, steps: steps}
+         reaction_preview: %{
+           status: status,
+           temperature_kelvin: kelvin,
+           extra_bp: extra,
+           steps: steps
+         }
        })
        when is_integer(id) and id > 0 and g in [0, 2] and status in 0..9 and
               is_number(kelvin) and kelvin >= 0 and is_integer(extra) and is_list(steps) do
     n = length(steps)
+
     valid =
       case status do
         2 -> n in 2..5 and extra in 500..2000
@@ -920,8 +942,9 @@ defmodule MmoContracts.Voxel.Codec do
       end
 
     if valid and Enum.all?(steps, &(&1 in 1..6)) do
-      {:ok, 32, <<status, kelvin::float-64, extra::16, n, :erlang.list_to_binary(steps)::binary,
-                  0::size(8 * (5 - n))>>}
+      {:ok, 32,
+       <<status, kelvin::float-64, extra::16, n, :erlang.list_to_binary(steps)::binary,
+         0::size(8 * (5 - n))>>}
     else
       {:error, :invalid_message}
     end
@@ -1185,7 +1208,8 @@ defmodule MmoContracts.Voxel.Codec do
              (magic == "VXR6" and version == 6) or (magic == "VXR7" and version == 7) or
              (magic == "VXR8" and version == 8) or (magic == "VXR9" and version == 9) or
              (magic == "VXRA" and version == 10) or (magic == "VXRB" and version == 11) or
-             (magic == "VXRC" and version == 12) or (magic == "VXRD" and version == 13) or (magic == "VXRF" and version == 15) do
+             (magic == "VXRC" and version == 12) or (magic == "VXRD" and version == 13) or
+             (magic == "VXRF" and version == 15) do
     {:ok,
      %{
        version: version,
@@ -1225,8 +1249,11 @@ defmodule MmoContracts.Voxel.Codec do
       nz::32-little-signed, seq::64-little, cv::64-little, tail::binary>>
   end
 
-  def restamp_payload(<<"VXRE", _::binary>>, _, _, _), do: raise(ArgumentError, "fine_unsupported")
-  def restamp_payload(<<"VXRF", _::binary>>, _, _, _), do: raise(ArgumentError, "fine_unsupported")
+  def restamp_payload(<<"VXRE", _::binary>>, _, _, _),
+    do: raise(ArgumentError, "fine_unsupported")
+
+  def restamp_payload(<<"VXRF", _::binary>>, _, _, _),
+    do: raise(ArgumentError, "fine_unsupported")
 
   def restamp_payload(bytes, {nx, ny, nz} = new_region, seq, cv) when is_binary(bytes) do
     alias MmoContracts.Voxel.Payload
@@ -1473,8 +1500,9 @@ defmodule MmoContracts.Voxel.Codec do
   defp encode_shard_id(nil), do: []
   defp encode_shard_id(0), do: []
 
-  defp encode_shard_id(shard_id) when is_integer(shard_id) and shard_id > 0 and shard_id <= 0xFFFF_FFFF,
-    do: <<4, shard_id::little-32>>
+  defp encode_shard_id(shard_id)
+       when is_integer(shard_id) and shard_id > 0 and shard_id <= 0xFFFF_FFFF,
+       do: <<4, shard_id::little-32>>
 
   defp decode_transaction_metadata(<<>>, metadata), do: {:ok, metadata}
 
@@ -1996,7 +2024,8 @@ defmodule MmoContracts.Voxel.Codec do
          glow in 0..0xFFFF and color in 0..4095) ||
         raise ArgumentError, "结构状态增量 #{inspect(id)} 超出字段宽度：#{inspect(state)}"
 
-      <<seq::64, n::32, load::8, coherence::8, status::8, failed::8, temperature::16, glow::16, color::16>>
+      <<seq::64, n::32, load::8, coherence::8, status::8, failed::8, temperature::16, glow::16,
+        color::16>>
     end
   end
 
@@ -2006,8 +2035,8 @@ defmodule MmoContracts.Voxel.Codec do
   defp decode_structure_states(<<>>, _, acc), do: {:ok, acc}
 
   defp decode_structure_states(
-         <<seq::64, n::32, load::8, coherence::8, status::8, failed::8, temperature::16, glow::16, color::16,
-           rest::binary>>,
+         <<seq::64, n::32, load::8, coherence::8, status::8, failed::8, temperature::16, glow::16,
+           color::16, rest::binary>>,
          previous,
          acc
        )

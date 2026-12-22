@@ -20,6 +20,7 @@ defmodule GateServer.Session.ContractDispatchTest do
 
     def query("qinglan_market", 101, opts) do
       send(self(), {:contract_context, opts})
+
       {:ok,
        %{
          hub_id: "qinglan_market",
@@ -92,6 +93,7 @@ defmodule GateServer.Session.ContractDispatchTest do
     assert_receive {:contract_context, opts}
     assert opts[:world_ref] == :fake_world and opts[:scene_ref] == :test_scene
     assert opts[:position] == {1.0, 2.0, 3.0}
+
     assert_receive {:mmo_reliable, ^identity, 1,
                     %Session.ContractView{
                       request_id: 11,

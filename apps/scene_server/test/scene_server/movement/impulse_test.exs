@@ -306,7 +306,13 @@ defmodule SceneServer.Movement.ImpulseTest do
 
     # 挂起一笔待报结构载荷后触发死亡：死亡处理前必须顺手向 authority_ref 刷新待报载荷
     pending_load = %{
-      {99, 0} => %{impulse_ns: 25.0, support_ticks: 2, max_approach_mps: 2.0, hit_count: 1, work_mj: 1500}
+      {99, 0} => %{
+        impulse_ns: 25.0,
+        support_ticks: 2,
+        max_approach_mps: 2.0,
+        hit_count: 1,
+        work_mj: 1500
+      }
     }
 
     dead_state =

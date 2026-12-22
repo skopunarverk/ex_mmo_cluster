@@ -10,7 +10,8 @@ defmodule MmoContracts.Voxel.Fine do
 
   @doc "掩码依次对应 X 最快的局部微格，低位在先。"
   def bricks(<<bits::little-512>>) do
-    for {bit, i} <- Enum.with_index(Integer.digits(bits, 2) |> Enum.reverse()), bit == 1,
+    for {bit, i} <- Enum.with_index(Integer.digits(bits, 2) |> Enum.reverse()),
+        bit == 1,
         do: {rem(i, 8), rem(div(i, 8), 8), div(i, 64)}
   end
 
@@ -38,7 +39,8 @@ defmodule MmoContracts.Voxel.Fine do
   end
 
   @doc "完整三轴的微格分桶，负坐标向下取整。"
-  def bucket({x, y, z}, s), do: {Integer.floor_div(x, s), Integer.floor_div(y, s), Integer.floor_div(z, s)}
+  def bucket({x, y, z}, s),
+    do: {Integer.floor_div(x, s), Integer.floor_div(y, s), Integer.floor_div(z, s)}
 
   @doc "类别标志：0=Solid，1=Decor（缺省兼容 Phase 1 测试按 Decor）。"
   def flags(%{fine: fine}), do: Map.get(fine, :flags, 1)
@@ -54,7 +56,12 @@ defmodule MmoContracts.Voxel.Fine do
     if map_size(rows) == 0 do
       [bitmask, <<2, 0::16-little, 0::16-little>>]
     else
-      defs = rows |> Map.values() |> Enum.uniq_by(& &1.definition_id) |> Enum.sort_by(& &1.definition_id)
+      defs =
+        rows
+        |> Map.values()
+        |> Enum.uniq_by(& &1.definition_id)
+        |> Enum.sort_by(& &1.definition_id)
+
       indices = Map.new(Enum.with_index(defs), fn {r, i} -> {r.definition_id, i} end)
 
       [
@@ -69,6 +76,7 @@ defmodule MmoContracts.Voxel.Fine do
         <<map_size(rows)::16-little>>,
         for {{b, i}, r} <- Enum.sort(rows) do
           {x, y, z} = r.anchor
+
           base_row =
             <<b::64-little, i::32-little, Map.fetch!(indices, r.definition_id)::16-little,
               x::signed-little-64, y::signed-little-64, z::signed-little-64, r.orientation>>
@@ -76,13 +84,16 @@ defmodule MmoContracts.Voxel.Fine do
           {pb, po} = Map.get(r, :parent_id, {0, 0})
           has_dm? = match?(<<dm::little-512>> when dm != 0, Map.get(r, :fine_damaged_mask))
           has_parent? = {pb, po} != {0, 0}
-          inst_flags = (if has_dm?, do: 1, else: 0) ||| (if has_parent?, do: 2, else: 0)
+          inst_flags = if(has_dm?, do: 1, else: 0) ||| if has_parent?, do: 2, else: 0
 
           [
             base_row,
             <<inst_flags>>,
             if(has_dm?, do: live_mask(r), else: []),
-            if(has_parent?, do: <<pb::64-little, po::32-little, Map.get(r, :component_slot, 0)::32-little>>, else: [])
+            if(has_parent?,
+              do: <<pb::64-little, po::32-little, Map.get(r, :component_slot, 0)::32-little>>,
+              else: []
+            )
           ]
         end
       ]
@@ -119,7 +130,8 @@ defmodule MmoContracts.Voxel.Fine do
     end
   end
 
-  defp encode_local_damage_bitmask(base_refined_instances) when map_size(base_refined_instances) == 0, do: <<>>
+  defp encode_local_damage_bitmask(base_refined_instances)
+       when map_size(base_refined_instances) == 0, do: <<>>
 
   defp encode_local_damage_bitmask(base_refined_instances) do
     keys = base_refined_instances |> Map.keys() |> Enum.sort()
@@ -130,7 +142,9 @@ defmodule MmoContracts.Voxel.Fine do
       chunk
       |> Enum.with_index()
       |> Enum.reduce(0, fn {id, bit}, acc ->
-        if Map.get(base_refined_instances[id], :local_damage, false), do: bor(acc, bsl(1, bit)), else: acc
+        if Map.get(base_refined_instances[id], :local_damage, false),
+          do: bor(acc, bsl(1, bit)),
+          else: acc
       end)
     end)
     |> :binary.list_to_bin()
@@ -159,7 +173,8 @@ defmodule MmoContracts.Voxel.Fine do
     end
   end
 
-  defp definitions(<<i::16-little, rows::binary>>, 0, _, defs, base_refined, all_base) when i in 1..1024 do
+  defp definitions(<<i::16-little, rows::binary>>, 0, _, defs, base_refined, all_base)
+       when i in 1..1024 do
     table = List.to_tuple(Enum.reverse(defs))
 
     used_slots =
@@ -172,7 +187,14 @@ defmodule MmoContracts.Voxel.Fine do
     instances(rows, i, table, base_refined, all_base, {0, 0}, MapSet.new(), used_slots, %{})
   end
 
-  defp definitions(<<id::binary-size(32), f, mask::binary-size(64), tail::binary>>, n, prev, defs, base_refined, all_base)
+  defp definitions(
+         <<id::binary-size(32), f, mask::binary-size(64), tail::binary>>,
+         n,
+         prev,
+         defs,
+         base_refined,
+         all_base
+       )
        when n > 0 and f in 0..1 and (is_nil(prev) or id > prev) do
     count = length(bricks(mask))
 
@@ -185,7 +207,14 @@ defmodule MmoContracts.Voxel.Fine do
                not MmoContracts.VoxelMaterialCatalog.transparent?(m) and
                (f == 1 or MmoContracts.VoxelMaterialCatalog.blocks_movement?(m))
            end) do
-      definitions(rest, n - 1, id, [{id, %{flags: f, mask: mask, representatives: mats}} | defs], base_refined, all_base)
+      definitions(
+        rest,
+        n - 1,
+        id,
+        [{id, %{flags: f, mask: mask, representatives: mats}} | defs],
+        base_refined,
+        all_base
+      )
     else
       _ -> :error
     end
@@ -198,8 +227,8 @@ defmodule MmoContracts.Voxel.Fine do
   end
 
   defp instances(
-         <<b::64-little, i::32-little, index::16-little, x::signed-little-64,
-           y::signed-little-64, z::signed-little-64, o, inst_flags, rest::binary>>,
+         <<b::64-little, i::32-little, index::16-little, x::signed-little-64, y::signed-little-64,
+           z::signed-little-64, o, inst_flags, rest::binary>>,
          rem_count,
          defs,
          base_refined,
@@ -238,7 +267,8 @@ defmodule MmoContracts.Voxel.Fine do
       end
 
     with {:ok, damaged, rest2} <- dm_res,
-         {:ok, parent_id, slot, used_slots2, tail} <- decode_parent(band(inst_flags, 2) != 0, rest2, {b, i}, base_refined, used_slots) do
+         {:ok, parent_id, slot, used_slots2, tail} <-
+           decode_parent(band(inst_flags, 2) != 0, rest2, {b, i}, base_refined, used_slots) do
       row = %{
         definition_id: id,
         anchor: {x, y, z},
@@ -249,7 +279,18 @@ defmodule MmoContracts.Voxel.Fine do
       }
 
       row = if damaged != nil, do: Map.put(row, :fine_damaged_mask, damaged), else: row
-      instances(tail, rem_count - 1, defs, base_refined, all_base, {b, i}, MapSet.put(used, index), used_slots2, Map.put(acc, {b, i}, row))
+
+      instances(
+        tail,
+        rem_count - 1,
+        defs,
+        base_refined,
+        all_base,
+        {b, i},
+        MapSet.put(used, index),
+        used_slots2,
+        Map.put(acc, {b, i}, row)
+      )
     else
       _ -> :error
     end
@@ -259,10 +300,17 @@ defmodule MmoContracts.Voxel.Fine do
 
   defp decode_parent(false, rest, _key, _base, used_slots), do: {:ok, {0, 0}, 0, used_slots, rest}
 
-  defp decode_parent(true, <<pb::64-little, po::32-little, slot::32-little, tail::binary>>, key, base, used_slots) do
+  defp decode_parent(
+         true,
+         <<pb::64-little, po::32-little, slot::32-little, tail::binary>>,
+         key,
+         base,
+         used_slots
+       ) do
     parent = {pb, po}
 
-    if pb > 0 and parent < key and is_map_key(base, parent) and not MapSet.member?(used_slots, {parent, slot}) do
+    if pb > 0 and parent < key and is_map_key(base, parent) and
+         not MapSet.member?(used_slots, {parent, slot}) do
       {:ok, parent, slot, MapSet.put(used_slots, {parent, slot}), tail}
     else
       :error
@@ -301,12 +349,14 @@ defmodule MmoContracts.Voxel.Fine do
           solid?(r) ->
             if Enum.any?(in_region, &MapSet.member?(solid_seen, &1)),
               do: {:halt, false},
-              else: {:cont, {next_total, decor_seen, Enum.into(in_region, solid_seen), next_usage}}
+              else:
+                {:cont, {next_total, decor_seen, Enum.into(in_region, solid_seen), next_usage}}
 
           true ->
             if Enum.any?(in_region, &MapSet.member?(decor_seen, &1)),
               do: {:halt, false},
-              else: {:cont, {next_total, Enum.into(in_region, decor_seen), solid_seen, next_usage}}
+              else:
+                {:cont, {next_total, Enum.into(in_region, decor_seen), solid_seen, next_usage}}
         end
 
       _, acc ->

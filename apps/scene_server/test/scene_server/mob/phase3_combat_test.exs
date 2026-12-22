@@ -194,6 +194,7 @@ defmodule SceneServer.Mob.Phase3CombatTest do
 
       # 真实向前冲刺至少 5m，停在目标身前接触位，且释放事件使用近身接触射程（不再是 10.5m）
       assert land_x >= 5.5
+
       assert {:mob_attack_release, ^boar_id, _, release_spec, ^key, {rx, _, _}, _} =
                Enum.find(events, &match?({:mob_attack_release, _, _, _, _, _, _}, &1))
 
@@ -290,6 +291,7 @@ defmodule SceneServer.Mob.Phase3CombatTest do
 
       {:ok, boar_id} = Runtime.spawn(rt, :boar, {0.0, 1.0, 0.0}, yaw: 0.0)
       key = {303, 1, 1}
+
       player = %{
         key: key,
         controller: "player",
@@ -460,6 +462,7 @@ defmodule SceneServer.Mob.Phase3CombatTest do
       :ok = Runtime.apply_heal_event(rt, healer_key, tank_key, 200.0, healer.pos)
       GenServer.cast(rt, {:scene_tick, 240, 4_000, 1, [tank, healer]})
       assert_receive {:mob_tick_done, ^rt}, 1_000
+
       assert {:ok, %{current_target: ^healer_key, threat_top: [{^healer_key, _} | _]}} =
                Runtime.observe_mob(rt, wolf_id)
     end
@@ -836,7 +839,8 @@ defmodule SceneServer.Mob.Phase3CombatTest do
         casting?: false
       }
 
-      {:ok, field, _} = Field.apply_effect(field, id, hit_effect({706, 1, 1}, {0.5, 3.0, 0.5}), 50)
+      {:ok, field, _} =
+        Field.apply_effect(field, id, hit_effect({706, 1, 1}, {0.5, 3.0, 0.5}), 50)
 
       {after_climb, attacked?} =
         Enum.reduce(1..60, {field, false}, fn i, {acc, hit?} ->
@@ -854,7 +858,9 @@ defmodule SceneServer.Mob.Phase3CombatTest do
     test "resolve_lunge：顶棚净空不足阻停、单侧通桥对角通过、不同身高门楣按 height 裁决" do
       # 1) 上 1 格台阶但起步列头顶 (0, 3, 0) 为实心（height=2 需要 y=3 净空）-> 撞墙停步
       headroom_blocked = fn
-        {0, 3, 0} -> :solid
+        {0, 3, 0} ->
+          :solid
+
         {x, y, z} when x in 0..3 and z in -1..1 and y in 0..5 ->
           floor_y = if x >= 1, do: 2, else: 1
           if y < floor_y, do: :solid, else: :open
@@ -877,7 +883,9 @@ defmodule SceneServer.Mob.Phase3CombatTest do
 
       # 2) 对角步进：仅 (1, 0) 一侧为墙、(0, 1) 正交桥可通 -> 允许绕桥通过而非误判撞墙
       one_open_bridge = fn
-        {1, y, 0} when y in 1..2 -> :solid
+        {1, y, 0} when y in 1..2 ->
+          :solid
+
         {x, y, z} when x in 0..2 and z in 0..2 and y in 0..4 ->
           if y == 0, do: :solid, else: :open
 
@@ -899,7 +907,9 @@ defmodule SceneServer.Mob.Phase3CombatTest do
 
       # 3) 低门楣（y=2 实心）：height=1 可钻过，height=2 撞上门楣 {1, 2, 0}
       low_lintel = fn
-        {1, 2, 0} -> :solid
+        {1, 2, 0} ->
+          :solid
+
         {x, y, z} when x in 0..3 and z in -1..1 and y in 0..4 ->
           if y == 0, do: :solid, else: :open
 

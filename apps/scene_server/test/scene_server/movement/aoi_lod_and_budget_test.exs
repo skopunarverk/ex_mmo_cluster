@@ -62,7 +62,8 @@ defmodule SceneServer.Movement.AoiLodAndBudgetTest do
     obs1 = %Session.Identity{session_epoch: 1, scene_id: 1, scene_epoch: 7}
 
     {_aoi, max_records_per_obs_tick, obs1_counts, total_wire_bytes, total_dgrams} =
-      Enum.reduce(1..40, {aoi, 0, %{}, 0, 0}, fn step, {acc_aoi, max_rec, counts, bytes, dgrams} ->
+      Enum.reduce(1..40, {aoi, 0, %{}, 0, 0}, fn step,
+                                                 {acc_aoi, max_rec, counts, bytes, dgrams} ->
         tick = step * 3
         {next_aoi, _life, snaps} = AOI.update(acc_aoi, square_entities(tick), tick)
 
@@ -107,8 +108,10 @@ defmodule SceneServer.Movement.AoiLodAndBudgetTest do
     min_far = Enum.min(for id <- 46..100, do: Map.get(obs1_counts, id, 0))
 
     assert near_avg >= 30.0, "近距目标应保持接近 20 Hz，实际 2s 均值=#{near_avg}"
+
     assert near_avg > mid_avg and mid_avg > far_avg,
            "距离降频应严格单调: near=#{near_avg}, mid=#{mid_avg}, far=#{far_avg}"
+
     assert min_far >= 2, "远端实体 2 秒内不得饿死，实际最小下发次数=#{min_far}"
 
     # 3. 100 人聚合总 UDP TX（AOI 快照 + 100 人 60 Hz OwnerAck ~9.6 Mbps）必须 ≤ 45 Mbps。
@@ -153,6 +156,7 @@ defmodule SceneServer.Movement.AoiLodAndBudgetTest do
       for id <- 1..30 do
         pos = if id == 1, do: {0.0, 500.0, 0.0}, else: {5.0 + rem(id, 15) * 1.0, 500.0, 0.0}
         override = Map.get(overrides, id, %{})
+
         make_entity(
           id,
           Map.get(override, :position, pos),

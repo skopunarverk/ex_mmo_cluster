@@ -28,7 +28,9 @@ defmodule DataService.CharacterAssets do
   # ---- 只读查询 ----
 
   @doc "查询角色全部正余额材料列表（按 material 升序）。"
-  @spec material_balances(pos_integer()) :: [%{material: pos_integer(), balance: non_neg_integer()}]
+  @spec material_balances(pos_integer()) :: [
+          %{material: pos_integer(), balance: non_neg_integer()}
+        ]
   def material_balances(cid) when is_integer(cid) and cid > 0 do
     SQL.query!(
       Repo,
@@ -234,7 +236,9 @@ defmodule DataService.CharacterAssets do
         Enum.map(materials, fn {m, u} -> %{from: :system, to: cid, asset: {:material, m, u}} end)
 
       Repo.transaction(fn ->
-        case claim_receipt_in_tx(idempotency_key, kind, cid, %{"materials" => encode_int_map(materials)}) do
+        case claim_receipt_in_tx(idempotency_key, kind, cid, %{
+               "materials" => encode_int_map(materials)
+             }) do
           {:replayed, existing} ->
             %{status: existing.status, revision: existing.revision, replayed: true}
 
@@ -520,7 +524,9 @@ defmodule DataService.CharacterAssets do
 
         :claimed ->
           transfers =
-            Enum.map(materials, fn {m, u} -> %{from: cid, to: :system, asset: {:material, m, u}} end) ++
+            Enum.map(materials, fn {m, u} ->
+              %{from: cid, to: :system, asset: {:material, m, u}}
+            end) ++
               Enum.map(items, fn {{id, slots}, c} ->
                 %{from: cid, to: :system, asset: {:item, id, slots, c}}
               end)
@@ -568,7 +574,9 @@ defmodule DataService.CharacterAssets do
 
         :claimed ->
           transfers =
-            Enum.map(materials, fn {m, u} -> %{from: :system, to: cid, asset: {:material, m, u}} end) ++
+            Enum.map(materials, fn {m, u} ->
+              %{from: :system, to: cid, asset: {:material, m, u}}
+            end) ++
               Enum.map(items, fn {{id, slots}, c} ->
                 %{from: :system, to: cid, asset: {:item, id, slots, c}}
               end)
@@ -612,7 +620,9 @@ defmodule DataService.CharacterAssets do
           energy_mj = Map.get(payload, "energy_mj", 0)
 
           transfers =
-            Enum.map(materials, fn {m, u} -> %{from: :system, to: cid, asset: {:material, m, u}} end) ++
+            Enum.map(materials, fn {m, u} ->
+              %{from: :system, to: cid, asset: {:material, m, u}}
+            end) ++
               Enum.map(items, fn {{id, slots}, c} ->
                 %{from: :system, to: cid, asset: {:item, id, slots, c}}
               end)
@@ -837,7 +847,13 @@ defmodule DataService.CharacterAssets do
   end
 
   @doc "单库 PG ACID 制作物品：同事务扣减配方材料并增加目标堆叠数量，返回最新堆叠数量。"
-  @spec craft_item_atomic(pos_integer(), %{pos_integer() => pos_integer()}, pos_integer(), list(), pos_integer()) ::
+  @spec craft_item_atomic(
+          pos_integer(),
+          %{pos_integer() => pos_integer()},
+          pos_integer(),
+          list(),
+          pos_integer()
+        ) ::
           {:ok, pos_integer()} | {:error, term()}
   def craft_item_atomic(cid, material_costs, item_id, slots, count)
       when is_integer(cid) and cid > 0 and is_map(material_costs) and is_integer(item_id) and
@@ -869,7 +885,12 @@ defmodule DataService.CharacterAssets do
 
   @doc "单库 PG ACID 消费一件消耗品并落盘待身体吸收回执（返回 seq、余量与因归零吊销的角色列表）。"
   @spec consume_item_atomic(pos_integer(), pos_integer(), list(), String.t(), term()) ::
-          {:ok, %{seq: pos_integer(), remaining_count: non_neg_integer(), revoked_cids: [pos_integer()]}}
+          {:ok,
+           %{
+             seq: pos_integer(),
+             remaining_count: non_neg_integer(),
+             revoked_cids: [pos_integer()]
+           }}
           | {:error, term()}
   def consume_item_atomic(cid, item_id, slots, idempotency_key, pending_receipt)
       when is_integer(cid) and cid > 0 and is_integer(item_id) and item_id > 0 and
@@ -1269,7 +1290,8 @@ defmodule DataService.CharacterAssets do
       |> Enum.reject(fn {_k, {_norm, delta}} -> delta == 0 end)
       |> Enum.sort_by(fn {k, _} -> k end)
 
-    Enum.reduce_while(sorted, {:ok, []}, fn {{cid, item_id, skey}, {norm, delta}}, {:ok, zeroed} ->
+    Enum.reduce_while(sorted, {:ok, []}, fn {{cid, item_id, skey}, {norm, delta}},
+                                            {:ok, zeroed} ->
       SQL.query!(
         Repo,
         """

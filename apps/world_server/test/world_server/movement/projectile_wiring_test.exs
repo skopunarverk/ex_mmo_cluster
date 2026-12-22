@@ -27,7 +27,8 @@ defmodule WorldServer.Movement.ProjectileWiringTest do
   defmodule FakeScene do
     use GenServer
 
-    def start_link({players, notify_to}), do: GenServer.start_link(__MODULE__, {players, notify_to})
+    def start_link({players, notify_to}),
+      do: GenServer.start_link(__MODULE__, {players, notify_to})
 
     @impl true
     def init(state), do: {:ok, state}
@@ -43,7 +44,10 @@ defmodule WorldServer.Movement.ProjectileWiringTest do
     end
 
     @impl true
-    def handle_info({:projectile_receipt, id, _identity, _life, _hit, seq}, {_, notify_to} = state) do
+    def handle_info(
+          {:projectile_receipt, id, _identity, _life, _hit, seq},
+          {_, notify_to} = state
+        ) do
       send(notify_to, {:receipt_forwarded, id, seq})
       {:noreply, state}
     end
@@ -137,7 +141,8 @@ defmodule WorldServer.Movement.ProjectileWiringTest do
         id: :combat_target
       )
 
-    {:ok, scene1} = start_supervised({FakeScene, {[safe_target, combat_target], self()}}, id: :scene1_w)
+    {:ok, scene1} =
+      start_supervised({FakeScene, {[safe_target, combat_target], self()}}, id: :scene1_w)
 
     Application.put_env(:world_server, :movement_routes, %{
       1 => %{scene_ref: scene1, world_ref: self(), scene_epoch: 1}
@@ -189,7 +194,11 @@ defmodule WorldServer.Movement.ProjectileWiringTest do
     {:ok, scene2} = start_supervised({FakeScene, {[live_target], self()}}, id: :scene2_burst)
 
     Application.put_env(:world_server, :movement_routes, %{
-      1 => %{scene_ref: {:voxim_scene_not_started_burst, node()}, world_ref: self(), scene_epoch: 1},
+      1 => %{
+        scene_ref: {:voxim_scene_not_started_burst, node()},
+        world_ref: self(),
+        scene_epoch: 1
+      },
       2 => %{scene_ref: scene2, world_ref: self(), scene_epoch: 1}
     })
 

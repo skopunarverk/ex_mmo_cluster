@@ -227,7 +227,10 @@ defmodule SceneServer.Movement.BeaconTravelTest do
 
   test "制作占用动作槽，走开取消且不扣料，静止才提交" do
     alias VoxelRegion.World
-    root = Path.join(System.tmp_dir!(), "craft_#{System.pid()}_#{System.unique_integer([:positive])}")
+
+    root =
+      Path.join(System.tmp_dir!(), "craft_#{System.pid()}_#{System.unique_integer([:positive])}")
+
     File.mkdir_p!(root)
     on_exit(fn -> File.rm_rf!(root) end)
 

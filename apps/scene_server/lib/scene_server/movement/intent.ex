@@ -78,7 +78,8 @@ defmodule SceneServer.Movement.Intent do
           |> Map.merge(ingress)
           |> maybe_attach_body_capsules(kind, request)
 
-        {world_call(session.world_ref, actor, kind, request), kind not in [:voxel_prefab_publish_v1, :voxel_mechanism_intent]}
+        {world_call(session.world_ref, actor, kind, request),
+         kind not in [:voxel_prefab_publish_v1, :voxel_mechanism_intent]}
 
       error ->
         {error, false}

@@ -12,7 +12,8 @@ defmodule MmoContracts.FineWireTest do
     assert Session.Codec.protocol_version() == 73
 
     for v <- [70, 71, 72, 74] do
-      assert {:error, :invalid_m1_message} = Session.Codec.decode(<<255, 1::16, 1, 1, 66::32, v::16, 0::512>>)
+      assert {:error, :invalid_m1_message} =
+               Session.Codec.decode(<<255, 1::16, 1, 1, 66::32, v::16, 0::512>>)
     end
   end
 
@@ -45,20 +46,25 @@ defmodule MmoContracts.FineWireTest do
     assert encoded == bytes(@segment)
     assert {:ok, decoded} = Payload.decode(encoded)
     assert decoded.instances == payload.instances
-    assert Payload.encode(%{decoded | instances: %{}}, %{}, 2, 2) == Payload.encode(base(), %{}, 2, 2)
+
+    assert Payload.encode(%{decoded | instances: %{}}, %{}, 2, 2) ==
+             Payload.encode(base(), %{}, 2, 2)
   end
 
   test "拒绝缺项、重复、坏引用、非法位置、非规范尾段与旧 VXRE/14" do
     old_v14 =
       Codec.encode_payload(0, {0, 0, 0}, 1, 2, [Payload.encode_terrain_body(base())], 4)
-      |> then(fn <<"VXR4", 4::32-little, rest::binary>> -> <<"VXRE", 14::32-little, rest::binary>> end)
+      |> then(fn <<"VXR4", 4::32-little, rest::binary>> ->
+        <<"VXRE", 14::32-little, rest::binary>>
+      end)
 
     assert {:error, :invalid_payload} = Payload.decode(old_v14)
 
     for bad <- [
           binary_part(@segment, 0, byte_size(@segment) - 1),
           @segment <> <<0>>,
-          <<2, 2::16-little, @definition::binary, @definition::binary, 1::16-little, @row::binary>>,
+          <<2, 2::16-little, @definition::binary, @definition::binary, 1::16-little,
+            @row::binary>>,
           <<2, 1::16-little, @definition::binary, 2::16-little, @row::binary, @row::binary>>,
           # D=0, I=0 但无任何 local_damage 位图置位必须拒收
           <<2, 0::16-little, 0::16-little>>
@@ -66,15 +72,29 @@ defmodule MmoContracts.FineWireTest do
       assert {:error, :invalid_payload} = Payload.decode(bytes(bad))
     end
 
-    for {at, value} <- [{35, 2}, {36, 0}, {100, 0}, {104, 2}, {116, 1}, {125, 255}, {119, 2}, {142, 24}, {143, 1}, {143, 2}] do
+    for {at, value} <- [
+          {35, 2},
+          {36, 0},
+          {100, 0},
+          {104, 2},
+          {116, 1},
+          {125, 255},
+          {119, 2},
+          {142, 24},
+          {143, 1},
+          {143, 2}
+        ] do
       <<head::binary-size(^at), _, tail::binary>> = @segment
-      assert {:error, :invalid_payload} = Payload.decode(bytes(<<head::binary, value, tail::binary>>))
+
+      assert {:error, :invalid_payload} =
+               Payload.decode(bytes(<<head::binary, value, tail::binary>>))
     end
   end
 
   test "C6: 受损 Fine64 Solid 携 64 B live_mask 并严格按 def_mask 秩还原材质，拒绝畸形掩码" do
     # 三砖定义：bit0=(0,0,0) mat 11, bit1=(1,0,0) mat 12, bit2=(2,0,0) mat 19
     def_mask = <<0b111, 0::504>>
+
     # 打掉 bit0 与 bit1，仅剩 bit2=(2,0,0)，按 def_mask 秩其代表材质必须为 19（若错 zip live_mask 会误取 11！）
     damaged_mask = <<0b011, 0::504>>
 
@@ -116,23 +136,60 @@ defmodule MmoContracts.FineWireTest do
         fine_damaged_mask: <<0b10, 0::504>>
     }
 
-    assert {:ok, _} = Payload.decode(Payload.encode(%{base() | region: {-1, 0, 0}, instances: %{{1, 0} => cross_solid}}, %{}, 1, 2))
-    assert {:error, :invalid_payload} = Payload.decode(Payload.encode(%{base() | region: {0, 0, 0}, instances: %{{1, 0} => cross_solid}}, %{}, 1, 2))
+    assert {:ok, _} =
+             Payload.decode(
+               Payload.encode(
+                 %{base() | region: {-1, 0, 0}, instances: %{{1, 0} => cross_solid}},
+                 %{},
+                 1,
+                 2
+               )
+             )
+
+    assert {:error, :invalid_payload} =
+             Payload.decode(
+               Payload.encode(
+                 %{base() | region: {0, 0, 0}, instances: %{{1, 0} => cross_solid}},
+                 %{},
+                 1,
+                 2
+               )
+             )
   end
 
   test "C6: 无 Fine64 但含 local_damage 普通微格且带 VXR13 Canopy 发出 D=0,I=0 的 VXRF/15 并排除 Canopy" do
     # 2 件 base_refined_instances（{1,0} local_damage=true，{2,0} local_damage=false）+ 1 件独立 canopy_instance（{3,0}）
     base_insts = %{
-      {1, 0} => %{definition_id: <<1::256>>, anchor: {0, 0, 0}, orientation: 0, parent_id: {0, 0}, component_slot: 0, local_damage: true},
-      {2, 0} => %{definition_id: <<2::256>>, anchor: {8, 0, 0}, orientation: 0, parent_id: {0, 0}, component_slot: 0}
+      {1, 0} => %{
+        definition_id: <<1::256>>,
+        anchor: {0, 0, 0},
+        orientation: 0,
+        parent_id: {0, 0},
+        component_slot: 0,
+        local_damage: true
+      },
+      {2, 0} => %{
+        definition_id: <<2::256>>,
+        anchor: {8, 0, 0},
+        orientation: 0,
+        parent_id: {0, 0},
+        component_slot: 0
+      }
     }
 
     canopy_insts = %{
-      {3, 0} => %{definition_id: <<3::256>>, anchor: {16, 0, 0}, orientation: 0, parent_id: {0, 0}, component_slot: 0}
+      {3, 0} => %{
+        definition_id: <<3::256>>,
+        anchor: {16, 0, 0},
+        orientation: 0,
+        parent_id: {0, 0},
+        component_slot: 0
+      }
     }
 
     cell_idx = Payload.cell_index({1, 1, 1})
     canopy_idx = Payload.cell_index({3, 1, 1})
+
     cells =
       :binary.copy(<<0, 0>>, 66 * 66 * 66)
       |> then(fn bin ->
@@ -216,7 +273,12 @@ defmodule MmoContracts.FineWireTest do
 
     assert {:ok, dec_coexist} =
              Payload.decode(
-               Payload.encode(%{base() | instances: %{{1, 0} => solid, {2, 0} => solid_disjoint}}, %{}, 2, 2)
+               Payload.encode(
+                 %{base() | instances: %{{1, 0} => solid, {2, 0} => solid_disjoint}},
+                 %{},
+                 2,
+                 2
+               )
              )
 
     assert map_size(dec_coexist.instances) == 2
@@ -225,7 +287,12 @@ defmodule MmoContracts.FineWireTest do
 
     assert {:error, :invalid_payload} =
              Payload.decode(
-               Payload.encode(%{base() | instances: %{{1, 0} => solid, {2, 0} => solid_overlap}}, %{}, 2, 2)
+               Payload.encode(
+                 %{base() | instances: %{{1, 0} => solid, {2, 0} => solid_overlap}},
+                 %{},
+                 2,
+                 2
+               )
              )
 
     # 复合树父祖先关联（inst_flags bit 1）往返一致
@@ -241,7 +308,12 @@ defmodule MmoContracts.FineWireTest do
 
     assert {:ok, dec_tree} =
              Payload.decode(
-               Payload.encode(%{base() | instances: %{{1, 0} => parent_row, {1, 1} => child_fine}}, %{}, 2, 2)
+               Payload.encode(
+                 %{base() | instances: %{{1, 0} => parent_row, {1, 1} => child_fine}},
+                 %{},
+                 2,
+                 2
+               )
              )
 
     assert dec_tree.instances[{1, 1}].parent_id == {1, 0}
@@ -278,7 +350,12 @@ defmodule MmoContracts.FineWireTest do
 
     assert {:ok, dec} =
              Payload.decode(
-               Payload.encode(%{base() | instances: %{{1, 0} => solid, {2, 0} => decor_same_macro}}, %{}, 2, 2)
+               Payload.encode(
+                 %{base() | instances: %{{1, 0} => solid, {2, 0} => decor_same_macro}},
+                 %{},
+                 2,
+                 2
+               )
              )
 
     assert map_size(dec.instances) == 2

@@ -23,6 +23,7 @@ defmodule SceneServer.Movement.Scene do
   @doc "Phase 4 断线重连接管：绑定新 gate 到留场中的同一 Player 进程与同一生命。"
   def reattach_linger(scene, identity, gate),
     do: GenServer.call(scene, {:reattach_linger, identity, gate})
+
   @doc "只读标量统计与角色状态，不暴露可变 NIF resource。"
   def observe(scene, timeout \\ 5_000), do: GenServer.call(scene, :observe, timeout)
   @doc "只读查询本 Scene 绑定的 `MmoContracts.WorldProfile`（未显式配置时返回 nil）。"
@@ -321,11 +322,15 @@ defmodule SceneServer.Movement.Scene do
 
           nil ->
             cond do
-              raw["combat_policy"] == "sovereignty" -> travel
+              raw["combat_policy"] == "sovereignty" ->
+                travel
+
               is_list(raw["test_combat_bounds_m"]) ->
                 [low, high] = raw["test_combat_bounds_m"]
                 {float_tuple(low), float_tuple(high)}
-              true -> nil
+
+              true ->
+                nil
             end
         end
     }
@@ -394,7 +399,9 @@ defmodule SceneServer.Movement.Scene do
             world_api: Keyword.get(opts, :world_api, VoxelRegion.World),
             initial_weather_source: mob_weather(%{weather_ref: weather_ref, weather: nil}),
             weather_ets_table:
-              if(weather_enabled? and (weather_ref != nil or Keyword.has_key?(opts, :weather_ets_table)),
+              if(
+                weather_enabled? and
+                  (weather_ref != nil or Keyword.has_key?(opts, :weather_ets_table)),
                 do: weather_ets_table
               ),
             field_opts: Keyword.take(opts, [:corpse_retain_ms]),
@@ -564,6 +571,7 @@ defmodule SceneServer.Movement.Scene do
       true -> {:reply, {:error, :invalid_state}, state}
     end
   end
+
   def handle_call(:world_profile, _, state), do: {:reply, state.world_profile, state}
 
   def handle_call(request, _, state) when request in [:tool_candidates, :combat_targets] do

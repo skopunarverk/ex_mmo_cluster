@@ -20,7 +20,14 @@ defmodule WorldServer.ZoneSupervisorTest do
     use GenServer
     def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
     @impl true
-    def init(opts), do: {:ok, %{world_ref: Keyword.fetch!(opts, :world_ref), world_api: Keyword.fetch!(opts, :world_api), world_pid: GenServer.whereis(Keyword.fetch!(opts, :world_ref))}}
+    def init(opts),
+      do:
+        {:ok,
+         %{
+           world_ref: Keyword.fetch!(opts, :world_ref),
+           world_api: Keyword.fetch!(opts, :world_api),
+           world_pid: GenServer.whereis(Keyword.fetch!(opts, :world_ref))
+         }}
   end
 
   defp await_change(sup, pred, deadline \\ System.monotonic_time(:millisecond) + 3_000) do
@@ -29,7 +36,9 @@ defmodule WorldServer.ZoneSupervisorTest do
     if is_pid(w) and is_pid(s) and pred.({w, s}) do
       {w, s}
     else
-      if System.monotonic_time(:millisecond) > deadline, do: flunk("timeout waiting for zone supervisor restart")
+      if System.monotonic_time(:millisecond) > deadline,
+        do: flunk("timeout waiting for zone supervisor restart")
+
       Process.sleep(10)
       await_change(sup, pred, deadline)
     end

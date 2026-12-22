@@ -199,15 +199,26 @@ defmodule WorldServer.Sov6WarAndCityPermitTest do
 
     # 4. 在边境落一座冒险者公会中立分会飞地：即使双方处于正式宣战期，飞地内依然强制停火！
     {:ok, _} = Orders.bootstrap_enclave(ctx.world_pid, ctx.adv_order.id, {{72, 4}, {76, 8}})
+
     attacker = %{
-      cid: 301, controller: :player, position: {71.5, 1, 6},
-      nation_id: ctx.qinglan.id, guild_id: ctx.guild_a.id
+      cid: 301,
+      controller: :player,
+      position: {71.5, 1, 6},
+      nation_id: ctx.qinglan.id,
+      guild_id: ctx.guild_a.id
     }
+
     victim = %{
-      id: 302, position: {77.0, 1, 6}, scope: {{0, 0, 0}, {96, 10, 32}},
-      nation_id: ctx.beiyuan.id, guild_id: ctx.guild_b.id
+      id: 302,
+      position: {77.0, 1, 6},
+      scope: {{0, 0, 0}, {96, 10, 32}},
+      nation_id: ctx.beiyuan.id,
+      guild_id: ctx.guild_b.id
     }
-    resolve = fn a, b -> Sovereignty.combat_context(ctx.sov_pid, ctx.world_pid, "qinglan", a, b) end
+
+    resolve = fn a, b ->
+      Sovereignty.combat_context(ctx.sov_pid, ctx.world_pid, "qinglan", a, b)
+    end
 
     assert {:legal, :formal_war, _} = CombatLegality.evaluate(resolve.(attacker, victim))
     permit = fn a, b -> SceneServer.Movement.CombatAccess.permitted?(ctx.world_pid, a, b, nil) end
@@ -227,7 +238,10 @@ defmodule WorldServer.Sov6WarAndCityPermitTest do
 
     # 5. 战争总部被毁：立即停战、解锁敌对立场，且 7 天内不能重宣
     t_end = DateTime.add(t_active, 3600, :second)
-    {:ok, ended} = WorldServer.GuildWars.report_war_hq_destroyed(ctx.war_pid, war.id, now_utc: t_end)
+
+    {:ok, ended} =
+      WorldServer.GuildWars.report_war_hq_destroyed(ctx.war_pid, war.id, now_utc: t_end)
+
     assert ended.state == :ended
     refute WorldServer.GuildWars.active_war?(ctx.guild_a.id, ctx.guild_b.id)
 
@@ -254,37 +268,33 @@ defmodule WorldServer.Sov6WarAndCityPermitTest do
   test "城区地块审批流（声望门禁 + 租金入国库 + 保护区落盘）与边境战区据点占领", ctx do
     # 1. 市民 303 初始声望 0，申请青岚主城地块（要求声望 >= 500）被拒
     assert {:error, :insufficient_city_reputation} =
-             CityPermits.approve_plot(
-               %{
-                 world_id: "qinglan",
-                 world_server: ctx.world_pid,
-                 sovereignty_server: ctx.sov_pid,
-                 permit_key: "permit:qinglan:303:01",
-                 applicant_cid: 303,
-                 holder: {:character, 303},
-                 rect: {{4, 4}, {8, 8}},
-                 min_reputation: 500,
-                 lease_fee: 5_000
-               }
-             )
+             CityPermits.approve_plot(%{
+               world_id: "qinglan",
+               world_server: ctx.world_pid,
+               sovereignty_server: ctx.sov_pid,
+               permit_key: "permit:qinglan:303:01",
+               applicant_cid: 303,
+               holder: {:character, 303},
+               rect: {{4, 4}, {8, 8}},
+               min_reputation: 500,
+               lease_fee: 5_000
+             })
 
     # 2. 提升市民 303 在青岚国的声望到 600，审批通过：5,000 租金入青岚国库并落盘保护区
     {:ok, _} = Reputation.adjust("rep:sov6:303", 303, ctx.qinglan.id, 600, "city_service")
 
     {:ok, permit} =
-      CityPermits.approve_plot(
-        %{
-          world_id: "qinglan",
-          world_server: ctx.world_pid,
-          sovereignty_server: ctx.sov_pid,
-          permit_key: "permit:qinglan:303:01",
-          applicant_cid: 303,
-          holder: {:character, 303},
-          rect: {{4, 4}, {8, 8}},
-          min_reputation: 500,
-          lease_fee: 5_000
-        }
-      )
+      CityPermits.approve_plot(%{
+        world_id: "qinglan",
+        world_server: ctx.world_pid,
+        sovereignty_server: ctx.sov_pid,
+        permit_key: "permit:qinglan:303:01",
+        applicant_cid: 303,
+        holder: {:character, 303},
+        rect: {{4, 4}, {8, 8}},
+        min_reputation: 500,
+        lease_fee: 5_000
+      })
 
     assert permit.sovereign_id == ctx.qinglan.id
     assert Economy.balance({:character, 303}) == 15_000
@@ -316,7 +326,10 @@ defmodule WorldServer.Sov6WarAndCityPermitTest do
       })
 
     assert cap.zone.sovereign_id == ctx.beiyuan.id
-    assert Sovereignty.inspect_zone(ctx.sov_pid, "qinglan", {70, 10}).sovereign_id == ctx.beiyuan.id
+
+    assert Sovereignty.inspect_zone(ctx.sov_pid, "qinglan", {70, 10}).sovereign_id ==
+             ctx.beiyuan.id
+
     assert Reputation.score(302, ctx.beiyuan.id) == 300
     assert %{ok: true, total_balance: 0} = Economy.audit_zero_sum()
   end

@@ -84,24 +84,53 @@ defmodule WorldServer.SovereigntyWireTest do
     sup_name = :"sov_wire_sup_#{suffix}"
 
     bridge = [sovereignty_hub_name: hub_name, guild_wars_name: war_name]
-    catalog = Path.expand("../../../voxel_region/test/fixtures/combustion/b1aca50376c972b4d40b75f19bc6fb36a535e897e0ae73223e8b0e52235aa3ec.json", __DIR__)
-    owner = self()
-    observer = if test_opts[:drop_notice], do: nil, else: Supervisor.voxel_commit_observer_fn(bridge)
-    world_pid = start_supervised!({World, [
-      name: nil, world_id: "qinglan", source: EmptySource, log: VoxelRegion.OverlayLog.File, root: tmp_root,
-      property_catalog_path: catalog, voxel_edit_guard_fn: Supervisor.voxel_guard_fn(bridge),
-      on_voxels_committed_fn: observer
-    ]})
 
-    island = if test_opts[:multi] do
-      root = Path.join(tmp_root, "other")
-      File.mkdir_p!(root)
-      start_supervised!({World, name: nil, world_id: "other", source: EmptySource, root: root,
-        log: VoxelRegion.OverlayLog.File, voxel_edit_guard_fn: Supervisor.voxel_guard_fn(bridge),
-        on_voxels_committed_fn: observer}, id: :other)
-    end
+    catalog =
+      Path.expand(
+        "../../../voxel_region/test/fixtures/combustion/b1aca50376c972b4d40b75f19bc6fb36a535e897e0ae73223e8b0e52235aa3ec.json",
+        __DIR__
+      )
+
+    owner = self()
+
+    observer =
+      if test_opts[:drop_notice], do: nil, else: Supervisor.voxel_commit_observer_fn(bridge)
+
+    world_pid =
+      start_supervised!(
+        {World,
+         [
+           name: nil,
+           world_id: "qinglan",
+           source: EmptySource,
+           log: VoxelRegion.OverlayLog.File,
+           root: tmp_root,
+           property_catalog_path: catalog,
+           voxel_edit_guard_fn: Supervisor.voxel_guard_fn(bridge),
+           on_voxels_committed_fn: observer
+         ]}
+      )
+
+    island =
+      if test_opts[:multi] do
+        root = Path.join(tmp_root, "other")
+        File.mkdir_p!(root)
+
+        start_supervised!(
+          {World,
+           name: nil,
+           world_id: "other",
+           source: EmptySource,
+           root: root,
+           log: VoxelRegion.OverlayLog.File,
+           voxel_edit_guard_fn: Supervisor.voxel_guard_fn(bridge),
+           on_voxels_committed_fn: observer},
+          id: :other
+        )
+      end
 
     unavailable = :atomics.new(1, [])
+
     _sup_pid =
       start_supervised!(
         {Supervisor,
@@ -115,15 +144,23 @@ defmodule WorldServer.SovereigntyWireTest do
              "qinglan" ->
                if test_opts[:pause_placement] && self() == Process.whereis(hub_name) do
                  send(owner, {:pending, self()})
+
                  receive do
                    :continue -> :ok
                  after
                    5000 -> raise "等待交错写超时"
                  end
                end
-               if :atomics.get(unavailable, 1) == 1, do: {:error, :world_unavailable}, else: {:ok, world_pid}
-             "other" when is_pid(island) -> {:ok, island}
-             _ -> {:error, :world_not_found}
+
+               if :atomics.get(unavailable, 1) == 1,
+                 do: {:error, :world_unavailable},
+                 else: {:ok, world_pid}
+
+             "other" when is_pid(island) ->
+               {:ok, island}
+
+             _ ->
+               {:error, :world_not_found}
            end,
            auto_tick_ms: :disabled
          ]}
@@ -149,12 +186,22 @@ defmodule WorldServer.SovereigntyWireTest do
     cid = 7722
     Repo.insert!(%Character{id: cid, name: "远山", kind: "player", account: cid})
     opts = [session_server: start_supervised!({WorldServer.Session, []})]
+
     for {action, char} <- [{1, "雪"}, {2, "星"}] do
-      assert {:ok, _} = WorldServer.Org.Wire.execute_action(cid, action, %{text_param: String.duplicate(char, 21)}, opts)
+      assert {:ok, _} =
+               WorldServer.Org.Wire.execute_action(
+                 cid,
+                 action,
+                 %{text_param: String.duplicate(char, 21)},
+                 opts
+               )
     end
 
     {:ok, view} = Wire.query_snapshot(cid, "qinglan", hub_server: ctx.hub_name)
-    assert view.actor_chain_text == String.duplicate("星", 21) <> " · " <> String.duplicate("雪", 19) <> "…"
+
+    assert view.actor_chain_text ==
+             String.duplicate("星", 21) <> " · " <> String.duplicate("雪", 19) <> "…"
+
     id = %Session.Identity{session_epoch: 1, scene_id: 2, scene_epoch: 3}
     msg = struct!(Session.SovereigntyView, Map.merge(view, %{identity: id, request_id: 3}))
     assert {:ok, <<255, 1::16, 1, 68, _::binary>> = bytes} = Session.Codec.encode(msg)
@@ -292,10 +339,15 @@ defmodule WorldServer.SovereigntyWireTest do
     owner = self()
 
     resolver = fn "qinglan" ->
-      assert :ok = SovereigntyHub.guard_voxel_edits(self(), "qinglan", [{{1, 0, 1}, 0}], :operator)
+      assert :ok =
+               SovereigntyHub.guard_voxel_edits(self(), "qinglan", [{{1, 0, 1}, 0}], :operator)
 
       assert :ok =
-               SovereigntyHub.handle_voxels_committed(self(), "qinglan", [{{1, 0, 1}, 0}], :system,
+               SovereigntyHub.handle_voxels_committed(
+                 self(),
+                 "qinglan",
+                 [{{1, 0, 1}, 0}],
+                 :system,
                  event_seq: 0
                )
 
@@ -313,7 +365,9 @@ defmodule WorldServer.SovereigntyWireTest do
       )
 
     assert {:ok, _} =
-             Wire.execute_action(701, 9, %{target_id: 90, param_a: 1, param_b: 1}, hub_server: pid)
+             Wire.execute_action(701, 9, %{target_id: 90, param_a: 1, param_b: 1},
+               hub_server: pid
+             )
 
     assert_received :checked
     assert [%{state: :anchoring}] = SovereigntyHub.list_hubs(pid, "qinglan")
@@ -420,7 +474,9 @@ defmodule WorldServer.SovereigntyWireTest do
     {:ok, _} =
       Sovereignty.transfer_zone(ctx.sov_name, "qinglan", 90, ctx.alliance_b.id, "hub_anchored")
 
-    {:ok, _} = World.author_regions(w, [%{holder: {:character, 703}, min: {10, 10}, max: {11, 11}}])
+    {:ok, _} =
+      World.author_regions(w, [%{holder: {:character, 703}, min: {10, 10}, max: {11, 11}}])
+
     new_region = {World.seq(w), 1}
     :atomics.put(ctx.unavailable, 1, 0)
     :ok = SovereigntyHub.tick(ctx.hub_name, DateTime.utc_now())
@@ -473,7 +529,9 @@ defmodule WorldServer.SovereigntyWireTest do
     {:ok, _} =
       Sovereignty.transfer_zone(ctx.sov_name, "qinglan", 90, ctx.alliance_b.id, "hub_anchored")
 
-    {:ok, _} = World.author_regions(w, [%{holder: {:character, 703}, min: {10, 10}, max: {11, 11}}])
+    {:ok, _} =
+      World.author_regions(w, [%{holder: {:character, 703}, min: {10, 10}, max: {11, 11}}])
+
     seq = World.seq(w)
     :ok = Elixir.Supervisor.terminate_child(ctx.sup, SovereigntyHub)
     {:ok, _} = Elixir.Supervisor.restart_child(ctx.sup, SovereigntyHub)
@@ -559,7 +617,7 @@ defmodule WorldServer.SovereigntyWireTest do
 
     t1 = DateTime.add(t0, 86400)
     :ok = SovereigntyHub.tick(ctx.hub_name, t1)
-    assert {:error, :hub_invulnerable} = World.apply_edit(world, :operator, {8,9,8}, 0)
+    assert {:error, :hub_invulnerable} = World.apply_edit(world, :operator, {8, 9, 8}, 0)
     assert {:error, :hub_invulnerable} = mine(world, {8, 9, 8})
     assert material(world, {8, 9, 8}) == 11
 
@@ -662,10 +720,18 @@ defmodule WorldServer.SovereigntyWireTest do
   end
 
   test "城区拒绝圈地，高安三格成 L 后仅退指定格", ctx do
-    for {id, tier, rect} <- [{71, :city, {{0, 0}, {31, 31}}}, {72, :high_sec, {{32, 0}, {95, 63}}}] do
-      {:ok, _} = Sovereignty.define_zone(ctx.sov_name, %{
-        world_id: "qinglan", zone_id: id, name: Atom.to_string(tier), sovereign_id: nil, security_tier: tier
-      })
+    for {id, tier, rect} <- [
+          {71, :city, {{0, 0}, {31, 31}}},
+          {72, :high_sec, {{32, 0}, {95, 63}}}
+        ] do
+      {:ok, _} =
+        Sovereignty.define_zone(ctx.sov_name, %{
+          world_id: "qinglan",
+          zone_id: id,
+          name: Atom.to_string(tier),
+          sovereign_id: nil,
+          security_tier: tier
+        })
 
       {:ok, _} = Sovereignty.assign_zone_rect(ctx.sov_name, "qinglan", id, rect)
     end
@@ -673,8 +739,10 @@ defmodule WorldServer.SovereigntyWireTest do
     opts = [world_ref: ctx.world_pid, sovereignty_server: ctx.sov_name, world_id: "qinglan"]
     unit = fn x, z -> %{target_id: 0, param_a: x, param_b: z} end
     assert {:error, :invalid_holder_kind} = Wire.execute_action(701, 8, %{target_id: 2}, opts)
+
     assert {:error, :world_mismatch} =
              Wire.execute_action(701, 7, Map.put(unit.(0, 0), :world_id, "other"), opts)
+
     assert {:error, :claim_policy_denied} = Wire.execute_action(701, 7, unit.(0, 0), opts)
 
     for {x, z} <- [{1, 0}, {2, 0}, {1, 1}] do
@@ -687,17 +755,29 @@ defmodule WorldServer.SovereigntyWireTest do
     assert {:ok, {:character, 701}} = World.protection_holder(ctx.world_pid, {32, 0, 32})
 
     # 与格子起点重合的旧矩形不能整块被单格退地删除。
-    {:ok, _} = World.author_regions(ctx.world_pid, [%{holder: {:character, 701}, min: {96, 0}, max: {159, 31}}])
+    {:ok, _} =
+      World.author_regions(ctx.world_pid, [
+        %{holder: {:character, 701}, min: {96, 0}, max: {159, 31}}
+      ])
+
     assert {:error, :unit_not_owned} = Wire.execute_action(701, 8, unit.(3, 0), opts)
   end
 
   test "视图从查询中心向外裁剪，保留最近的 1024 格", ctx do
-    {:ok, _} = Sovereignty.define_zone(ctx.sov_name, %{
-      world_id: "qinglan", zone_id: 70, name: "边境", sovereign_id: nil, security_tier: :null_sec
-    })
+    {:ok, _} =
+      Sovereignty.define_zone(ctx.sov_name, %{
+        world_id: "qinglan",
+        zone_id: 70,
+        name: "边境",
+        sovereign_id: nil,
+        security_tier: :null_sec
+      })
 
     {:ok, _} = Sovereignty.assign_zone_rect(ctx.sov_name, "qinglan", 70, {{0, 0}, {1055, 1055}})
-    {:ok, view} = Wire.query_snapshot(701, "qinglan", hub_server: ctx.hub_name, zone_x: 32, zone_z: 32)
+
+    {:ok, view} =
+      Wire.query_snapshot(701, "qinglan", hub_server: ctx.hub_name, zone_x: 32, zone_z: 32)
+
     assert length(view.zones) == 1024
     assert %{zx: 32, zz: 32} = hd(view.zones)
     assert Enum.all?(view.zones, &(&1.zx >= 1 and &1.zz >= 1))
@@ -717,7 +797,9 @@ defmodule WorldServer.SovereigntyWireTest do
       })
 
     {:ok, _} = Sovereignty.assign_zone_rect(ctx.sov_name, "qinglan", 60, {{0, 0}, {31, 31}})
-    {:ok, _} = World.author_regions(ctx.world_pid, [%{holder: {:character, 701}, min: {2, 2}, max: {4, 4}}])
+
+    {:ok, _} =
+      World.author_regions(ctx.world_pid, [%{holder: {:character, 701}, min: {2, 2}, max: {4, 4}}])
 
     leader_actor = %{
       cid: 701,
@@ -772,7 +854,13 @@ defmodule WorldServer.SovereigntyWireTest do
              Wire.execute_action(
                701,
                3,
-               %{target_id: ctx.guild_b.id, amount: 5_000, text_param: "qinglan", param_a: 10, param_b: 10},
+               %{
+                 target_id: ctx.guild_b.id,
+                 amount: 5_000,
+                 text_param: "qinglan",
+                 param_a: 10,
+                 param_b: 10
+               },
                wire_opts
              )
 
@@ -792,7 +880,10 @@ defmodule WorldServer.SovereigntyWireTest do
     assert %{ok: true, total_balance: 0} = Economy.audit_zero_sum()
 
     # 4. 敌对核心被摧毁 → 触发 PlotProtection 自动冻结，再用 Wire.execute_action 一键撤离入库
-    assert {:ok, _} = SovereigntyHub.report_core_destroyed(ctx.hub_name, hub.id, ctx.alliance_b.id, now_utc: t1)
+    assert {:ok, _} =
+             SovereigntyHub.report_core_destroyed(ctx.hub_name, hub.id, ctx.alliance_b.id,
+               now_utc: t1
+             )
 
     {:ok, snap_before} = Wire.query_snapshot(701, "qinglan", wire_opts)
     assert length(snap_before.zones) == 1

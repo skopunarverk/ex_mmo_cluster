@@ -213,7 +213,8 @@ defmodule MmoContracts.Voxel.Payload do
          true <- byte_size(terrain) + size <= max_body_bytes(base),
          {:ok, %{format_version: ^base} = p} <- decode_body(terrain <> original, base),
          base_refined = p.base_instances || p.instances,
-         {:ok, rows, local_damage_ids} <- MmoContracts.Voxel.Fine.decode(fine, base_refined, p.instances) do
+         {:ok, rows, local_damage_ids} <-
+           MmoContracts.Voxel.Fine.decode(fine, base_refined, p.instances) do
       mark_local = fn map ->
         Enum.reduce(local_damage_ids, map, fn id, acc ->
           Map.update!(acc, id, &Map.put(&1, :local_damage, true))

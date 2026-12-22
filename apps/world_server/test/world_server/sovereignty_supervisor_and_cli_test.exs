@@ -115,7 +115,9 @@ defmodule WorldServer.SovereigntySupervisorAndCliTest do
       })
 
     {:ok, _} = Sovereignty.assign_zone_rect(ctx.sov_name, "qinglan", 50, {{0, 0}, {31, 31}})
-    {:ok, _} = World.author_regions(ctx.world_pid, [%{holder: {:character, 501}, min: {4, 4}, max: {6, 6}}])
+
+    {:ok, _} =
+      World.author_regions(ctx.world_pid, [%{holder: {:character, 501}, min: {4, 4}, max: {6, 6}}])
 
     actor = %{
       cid: 501,

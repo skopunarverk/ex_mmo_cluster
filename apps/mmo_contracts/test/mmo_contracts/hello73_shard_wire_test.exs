@@ -15,7 +15,12 @@ defmodule MmoContracts.Hello73ShardWireTest do
 
   @id %Session.Identity{session_epoch: 1, scene_id: 2, scene_epoch: 3}
   @next_id %Session.Identity{session_epoch: 2, scene_id: 4, scene_epoch: 5}
-  @state %Session.State{position: {1.5, 500.0, -2.5}, velocity: {0.0, 0.0, 0.0}, grounded: 1, yaw: 0}
+  @state %Session.State{
+    position: {1.5, 500.0, -2.5},
+    velocity: {0.0, 0.0, 0.0},
+    grounded: 1,
+    yaw: 0
+  }
   @profile Session.Profile.default()
   @hash :binary.copy(<<0x2A>>, 32)
   @shard 0x0A0B_0C0D
@@ -27,7 +32,9 @@ defmodule MmoContracts.Hello73ShardWireTest do
     assert {:ok, ^hello} = Session.Codec.decode(bytes)
 
     <<prefix::binary-size(9), 73::16, rest::binary>> = bytes
-    assert {:error, :invalid_m1_message} = Session.Codec.decode(<<prefix::binary, 72::16, rest::binary>>)
+
+    assert {:error, :invalid_m1_message} =
+             Session.Codec.decode(<<prefix::binary, 72::16, rest::binary>>)
   end
 
   test "M1 Session 四条边界帧尾部携带 shard_id:u32 BE，精确往返且拒绝 Hello 72 截断帧" do
@@ -90,7 +97,9 @@ defmodule MmoContracts.Hello73ShardWireTest do
       <<head::binary-size(5), size::32, body::binary>> = bytes
       old_size = size - 4
       old_body = binary_part(body, 0, old_size)
-      assert {:error, :invalid_m1_message} = Session.Codec.decode(<<head::binary, old_size::32, old_body::binary>>)
+
+      assert {:error, :invalid_m1_message} =
+               Session.Codec.decode(<<head::binary, old_size::32, old_body::binary>>)
     end
   end
 
@@ -173,7 +182,9 @@ defmodule MmoContracts.Hello73ShardWireTest do
       <<head::binary-size(5), size::32, body::binary>> = bytes
       old_size = size - 4
       old_body = binary_part(body, 0, old_size)
-      assert {:error, :invalid_m1_message} = Voxel.Codec.decode_m1(<<head::binary, old_size::32, old_body::binary>>)
+
+      assert {:error, :invalid_m1_message} =
+               Voxel.Codec.decode_m1(<<head::binary, old_size::32, old_body::binary>>)
     end
 
     # 大窗口 PropertyBatch（kind 7 zlib 压缩尾段）同样保留并还原 shard_id。
@@ -181,14 +192,20 @@ defmodule MmoContracts.Hello73ShardWireTest do
       for x <- 0..300, into: <<>>, do: <<x::signed-32, 0::signed-32, 0::signed-32, x::64>>
 
     big_batch = %{small_batch | epochs: big_epochs}
-    assert {:ok, <<255, 1::16, 3, 7, _::binary>> = compressed_bytes} = Voxel.Codec.encode_m1(big_batch)
+
+    assert {:ok, <<255, 1::16, 3, 7, _::binary>> = compressed_bytes} =
+             Voxel.Codec.encode_m1(big_batch)
+
     assert {:ok, ^big_batch} = Voxel.Codec.decode_m1(compressed_bytes)
   end
 
   test "0x79 VoxelLogTransaction 可选 tag 4 承载非零 shard_id，零分片保持零字节兼容 G0" do
     base_txn = %{seq: 42, entries: [], coarse: []}
     zero_bytes = IO.iodata_to_binary(Voxel.Codec.encode_transaction(base_txn))
-    zero_explicit = IO.iodata_to_binary(Voxel.Codec.encode_transaction(Map.put(base_txn, :shard_id, 0)))
+
+    zero_explicit =
+      IO.iodata_to_binary(Voxel.Codec.encode_transaction(Map.put(base_txn, :shard_id, 0)))
+
     assert zero_bytes == zero_explicit
     assert {:ok, ^base_txn} = Voxel.Codec.decode_transaction(zero_bytes)
 
@@ -198,7 +215,10 @@ defmodule MmoContracts.Hello73ShardWireTest do
     assert {:ok, ^sharded_txn} = Voxel.Codec.decode_transaction(sharded_bytes)
 
     # 非法 tag 4（零值或重复）必须显式拒绝。
-    assert {:error, :invalid_transaction} = Voxel.Codec.decode_transaction(zero_bytes <> <<4, 0::little-32>>)
-    assert {:error, :invalid_transaction} = Voxel.Codec.decode_transaction(sharded_bytes <> <<4, 2::little-32>>)
+    assert {:error, :invalid_transaction} =
+             Voxel.Codec.decode_transaction(zero_bytes <> <<4, 0::little-32>>)
+
+    assert {:error, :invalid_transaction} =
+             Voxel.Codec.decode_transaction(sharded_bytes <> <<4, 2::little-32>>)
   end
 end

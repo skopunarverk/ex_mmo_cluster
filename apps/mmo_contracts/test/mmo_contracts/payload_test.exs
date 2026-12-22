@@ -230,7 +230,10 @@ defmodule MmoContracts.PayloadCanonicalEncodingTest do
     refute Structure.valid?(<<256::16-little>> <> :binary.copy(<<257::16-little>>, 4095))
     refute Structure.valid?(<<512::16-little>> <> :binary.copy(<<257::16-little>>, 4095))
     refute Structure.valid?(:binary.copy(<<1::16-little>>, 4096))
-    refute Structure.valid?(occ_ok <> <<256::16-little>> <> :binary.copy(<<0::16-little>>, 4096 * 6 - 1))
+
+    refute Structure.valid?(
+             occ_ok <> <<256::16-little>> <> :binary.copy(<<0::16-little>>, 4096 * 6 - 1)
+           )
 
     grids = %{42 => dir_grid, 3 => occ_ok}
     io = Structure.encode_iodata(grids)
@@ -242,6 +245,7 @@ defmodule MmoContracts.PayloadCanonicalEncodingTest do
     {raw_io, version} = Payload.encode_iodata(p, overrides, 99, 77)
     assert version == 6
     raw_bin = IO.iodata_to_binary(raw_io)
+
     packed =
       Codec.pack_encoded_payload(
         1,

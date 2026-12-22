@@ -90,7 +90,10 @@ end
 if config_env() != :test do
   config :voxel_region, :projectile_backend, WorldServer.Movement.Projectile
   config :voxel_region, :voxel_edit_guard_fn, &WorldServer.SovereigntyHub.guard_voxel_edits/3
-  config :voxel_region, :on_voxels_committed_fn, &WorldServer.Sovereignty.Supervisor.voxels_committed/4
+
+  config :voxel_region,
+         :on_voxels_committed_fn,
+         &WorldServer.Sovereignty.Supervisor.voxels_committed/4
 end
 
 # One explicitly deployed Voxim scene. Gate caches its World route at subscription/join;

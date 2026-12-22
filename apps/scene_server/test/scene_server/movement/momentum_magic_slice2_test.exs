@@ -226,8 +226,8 @@ defmodule SceneServer.Movement.MomentumMagicSlice2Test do
 
     # 线性运动块：t=0 时在 x=4，t=1s 时移动到 x=8（覆盖角色位置 x=8.0, y=1.91, z=8.0）。
     mover =
-      {:set, 501, 0, :linear, {4.0, 1.91, 8.0}, {0.4, 1.0, 0.4}, {4.0, 0.0, 0.0},
-       {0.0, 1.0, 0.0}, 0.0, 0.0, 0, 1_000_000}
+      {:set, 501, 0, :linear, {4.0, 1.91, 8.0}, {0.4, 1.0, 0.4}, {4.0, 0.0, 0.0}, {0.0, 1.0, 0.0},
+       0.0, 0.0, 0, 1_000_000}
 
     world = Physics.set_structures(base, [mover])
     travel = {{-100.0, -100.0, -100.0}, {100.0, 100.0, 100.0}}
@@ -246,8 +246,8 @@ defmodule SceneServer.Movement.MomentumMagicSlice2Test do
 
     # 巨型运动学块完全罩住角色且无静态地形重叠 -> 必须返回 :clear 而非 :embedded
     huge_mover =
-      {:set, 502, 0, :linear, {8.0, 2.0, 8.0}, {3.0, 3.0, 3.0}, {1.0, 0.0, 0.0},
-       {0.0, 1.0, 0.0}, 0.0, 0.0, 0, 1_000_000}
+      {:set, 502, 0, :linear, {8.0, 2.0, 8.0}, {3.0, 3.0, 3.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0},
+       0.0, 0.0, 0, 1_000_000}
 
     boxed_kin_world = Physics.set_structures(base, [huge_mover])
 
@@ -338,6 +338,7 @@ defmodule SceneServer.Movement.MomentumMagicSlice2Test do
         state = step_player(state, 1..1)
         assert_received {^ref_weak, {:ok, weak_receipt}}
         assert weak_receipt.step_impulse_count == 1
+
         # 150 N·s 经抗推余量仅 ~0.017 m/s < 3 m/s 失控门槛（effective_pusher_slot == 0）：既有 901 归因不被 902 覆写！
         assert state.push_attribution.actor_cid == 901
 
@@ -548,6 +549,7 @@ defmodule SceneServer.Movement.MomentumMagicSlice2Test do
     after_walk = step_player(state_walk, 1..1)
     assert after_walk.state.grounded == 0
     assert after_walk.push_attribution == nil
+
     # 确认平台 711 确实收到了抬升机械功（不是因为没站上平台才空归因）。
     assert get_in(after_walk.pending_structure_loads, [{711, 0}, :work_mj]) > 0
   end

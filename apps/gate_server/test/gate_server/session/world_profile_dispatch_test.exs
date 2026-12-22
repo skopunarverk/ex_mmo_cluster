@@ -18,7 +18,10 @@ defmodule GateServer.Session.WorldProfileDispatchTest do
     def equipment_state(_ref, _cid), do: flunk("must not read main-world equipment")
     def equipment_state(_ref, _cid, _gate), do: flunk("must not read main-world equipment")
     def inspect_consumable(_ref, _id, _slots), do: flunk("must not read main-world consumables")
-    def item_balances(_ref, _cid), do: flunk("must not read world item balances in isolated sandbox")
+
+    def item_balances(_ref, _cid),
+      do: flunk("must not read world item balances in isolated sandbox")
+
     def craft_item(_ref, _actor, _craft), do: flunk("must not craft items in isolated sandbox")
   end
 
@@ -52,16 +55,24 @@ defmodule GateServer.Session.WorldProfileDispatchTest do
   } do
     # 1. wallet_query -> 0/0，绝不调 economy_wallet_reader
     assert {:ok, _} =
-             Dispatch.handle({:wallet_query, %Session.WalletQuery{identity: identity, request_id: 1}}, state)
+             Dispatch.handle(
+               {:wallet_query, %Session.WalletQuery{identity: identity, request_id: 1}},
+               state
+             )
 
-    assert_receive {:mmo_reliable, ^identity, 1,
-                    %Session.WalletState{balance: 0, revision: 0}}
+    assert_receive {:mmo_reliable, ^identity, 1, %Session.WalletState{balance: 0, revision: 0}}
 
     # 2. market_query / market_action -> module_disabled
     assert {:ok, _} =
              Dispatch.handle(
                {:market_query,
-                %Session.MarketQuery{identity: identity, request_id: 2, hub_id: 1, asset_kind: 1, asset_id: 1}},
+                %Session.MarketQuery{
+                  identity: identity,
+                  request_id: 2,
+                  hub_id: 1,
+                  asset_kind: 1,
+                  asset_id: 1
+                }},
                state
              )
 
@@ -128,7 +139,11 @@ defmodule GateServer.Session.WorldProfileDispatchTest do
              )
 
     assert_receive {:mmo_reliable, ^identity, 1,
-                    %Session.CreativeLicenseResult{request_id: 6, ok: 0, reason: "module_disabled"}}
+                    %Session.CreativeLicenseResult{
+                      request_id: 6,
+                      ok: 0,
+                      reason: "module_disabled"
+                    }}
 
     # 6. sovereignty_query / sovereignty_action / org_query / org_action -> module_disabled
     assert {:ok, _} =
@@ -180,7 +195,11 @@ defmodule GateServer.Session.WorldProfileDispatchTest do
              )
 
     assert_receive {:mmo_reliable, ^identity, 1,
-                    %Session.SpellBookResult{request_id: 10, status: 1, reason: "account_isolated"}}
+                    %Session.SpellBookResult{
+                      request_id: 10,
+                      status: 1,
+                      reason: "account_isolated"
+                    }}
 
     # 8. 即使隔离沙盒启用 modules.economy=true，trade_action 也必须被硬截断，绝不结算主世界 PG 钱包
     {:ok, isolated_with_econ} =

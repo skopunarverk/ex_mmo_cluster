@@ -72,7 +72,8 @@ defmodule WorldServer.CityPermits do
 
     with [{min_xz, _} | _] <- boxes,
          zone = Sovereignty.inspect_zone(sov_server, world_id, min_xz),
-         true <- zone.zone_id == zone_id && zone.security_tier == :warzone || {:error, :not_warzone},
+         true <-
+           (zone.zone_id == zone_id && zone.security_tier == :warzone) || {:error, :not_warzone},
          {:ok, updated_zone} <-
            Sovereignty.transfer_zone(
              sov_server,

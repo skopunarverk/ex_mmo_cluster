@@ -159,14 +159,15 @@ defmodule SceneServer.Movement.PlayerWire do
         identity,
         %{
           property_context: context,
-          preencoded_property_batch: %{
-            transaction_seq: seq,
-            l0_min: low,
-            l0_max_exclusive: high,
-            complete: 1,
-            payload: payload,
-            stats: stats
-          } = pre
+          preencoded_property_batch:
+            %{
+              transaction_seq: seq,
+              l0_min: low,
+              l0_max_exclusive: high,
+              complete: 1,
+              payload: payload,
+              stats: stats
+            } = pre
         },
         true,
         {low, high}

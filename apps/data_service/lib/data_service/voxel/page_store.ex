@@ -633,7 +633,13 @@ defmodule DataService.Voxel.PageStore do
     for batch <- Enum.chunk_every(entities, @batch) do
       entries =
         Enum.map(batch, fn %{world_state: {domain, key}, payload: payload} ->
-          %{content_version: cv, domain: domain, entity_key: key, cut_seq: cut_seq, payload: payload}
+          %{
+            content_version: cv,
+            domain: domain,
+            entity_key: key,
+            cut_seq: cut_seq,
+            payload: payload
+          }
         end)
 
       repo.insert_all("voxel_world_state", entries)
@@ -719,8 +725,11 @@ defmodule DataService.Voxel.PageStore do
           ]
           |> Enum.reject(&is_nil/1)
           |> Enum.reduce({[], [], start_idx}, fn
-            {sql, nil}, {cs, ps, idx} -> {cs ++ [sql], ps, idx}
-            {sql, val}, {cs, ps, idx} -> {cs ++ [sql <> Integer.to_string(idx)], ps ++ [val], idx + 1}
+            {sql, nil}, {cs, ps, idx} ->
+              {cs ++ [sql], ps, idx}
+
+            {sql, val}, {cs, ps, idx} ->
+              {cs ++ [sql <> Integer.to_string(idx)], ps ++ [val], idx + 1}
           end)
 
         {" AND " <> Enum.join(clauses, " AND "), params}

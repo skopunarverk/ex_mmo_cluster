@@ -15,7 +15,8 @@ defmodule MmoContracts.GuildWar do
   @default_cooldown_seconds 7 * 86_400
 
   @type war_state :: :announced | :active | :ended
-  @type end_reason :: :upkeep_expired | :war_hq_destroyed | :surrendered | :retracted | :ineligible
+  @type end_reason ::
+          :upkeep_expired | :war_hq_destroyed | :surrendered | :retracted | :ineligible
 
   @doc "默认预告期（24 h）、单周期时长（7 天）与停战冷却（7 天）。"
   def defaults do
@@ -40,7 +41,9 @@ defmodule MmoContracts.GuildWar do
          true <- (is_integer(defender) and defender > 0) || {:error, :invalid_defender},
          true <- attacker != defender || {:error, :cannot_war_self},
          true <- (is_binary(world_id) and byte_size(world_id) > 0) || {:error, :invalid_war_hq},
-         true <- match?({x, y, z} when is_integer(x) and is_integer(y) and is_integer(z), anchor) || {:error, :invalid_war_hq},
+         true <-
+           match?({x, y, z} when is_integer(x) and is_integer(y) and is_integer(z), anchor) ||
+             {:error, :invalid_war_hq},
          true <- (is_integer(weekly_fee) and weekly_fee >= 0) || {:error, :invalid_fee} do
       starts_at = DateTime.add(now_utc, notice_s, :second)
 

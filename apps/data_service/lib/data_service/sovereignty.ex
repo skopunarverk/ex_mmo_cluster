@@ -306,8 +306,11 @@ defmodule DataService.Sovereignty do
   end
 
   @doc "查询指定世界与分区占用的全部 32 m 行政格，返回闭区间宏格矩形列表 `[{{x0, z0}, {x1, z1}}]`（供 Sov-5 冻结区域匹配）。"
-  @spec zone_boxes(String.t(), pos_integer()) :: [{{integer(), integer()}, {integer(), integer()}}]
-  def zone_boxes(world_id, zone_id) when is_binary(world_id) and is_integer(zone_id) and zone_id > 0 do
+  @spec zone_boxes(String.t(), pos_integer()) :: [
+          {{integer(), integer()}, {integer(), integer()}}
+        ]
+  def zone_boxes(world_id, zone_id)
+      when is_binary(world_id) and is_integer(zone_id) and zone_id > 0 do
     size = Contract.cell_size_m()
 
     Ecto.Adapters.SQL.query!(

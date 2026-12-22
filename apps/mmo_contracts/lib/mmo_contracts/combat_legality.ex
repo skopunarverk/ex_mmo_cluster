@@ -42,7 +42,8 @@ defmodule MmoContracts.CombatLegality do
       Map.get(ctx, :in_order_enclave?, false) ->
         {:blocked, :order_enclave_truce}
 
-      tier == :city and Map.get(attacker, :kind) == :npc and Map.get(ctx, :guard_enforcing?, false) ->
+      tier == :city and Map.get(attacker, :kind) == :npc and
+          Map.get(ctx, :guard_enforcing?, false) ->
         {:legal, :npc_enforcement, %{reputation_delta: 0, victim_nation_rep_delta: 0}}
 
       tier == :city ->

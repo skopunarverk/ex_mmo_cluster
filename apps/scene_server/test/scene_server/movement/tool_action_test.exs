@@ -34,7 +34,8 @@ defmodule SceneServer.Movement.ToolActionTest do
     def init(players), do: {:ok, players}
     def handle_call({:players, players}, _, _), do: {:reply, :ok, players}
 
-    def handle_call(:combat_targets, from, players), do: handle_call(:tool_candidates, from, players)
+    def handle_call(:combat_targets, from, players),
+      do: handle_call(:tool_candidates, from, players)
 
     def handle_call(:tool_candidates, _, :closed),
       do: {:reply, {:error, :combat_not_permitted}, :closed}

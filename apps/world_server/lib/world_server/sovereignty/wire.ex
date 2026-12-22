@@ -152,7 +152,11 @@ defmodule WorldServer.Sovereignty.Wire do
         win = h.vulnerability_window || SovereigntyHub.default_window()
         start_h = Map.get(win, :start_hour_utc, 12)
         end_h = rem(start_h + Map.get(win, :duration_hours, 2), 24)
-        can_manage = actor.nation_id == h.alliance_id and OrgPermissions.has?(actor.permissions, :manage_sov_hub)
+
+        can_manage =
+          actor.nation_id == h.alliance_id and
+            OrgPermissions.has?(actor.permissions, :manage_sov_hub)
+
         can_contest =
           actor.nation_id != nil and actor.nation_id != h.alliance_id and
             h.state in [:active, :low_fuel] and
@@ -277,14 +281,26 @@ defmodule WorldServer.Sovereignty.Wire do
             zone_id = Map.get(params, :target_id)
             {x, z} = coordinates(params)
 
-            with true <- Map.get(params, :world_id, world_id) == world_id || {:error, :world_mismatch},
+            with true <-
+                   Map.get(params, :world_id, world_id) == world_id || {:error, :world_mismatch},
                  true <- zone_id in 1..65_535 || {:error, :invalid_zone_id},
                  {:ok, y} <- anchor_y(Map.get(params, :text_param, "")),
-                 {:ok, hub} <- HubServer.anchor_hub(hub_server, actor, %{
-                   world_id: world_id, zone_id: zone_id, anchor: {x, y, z},
-                   initial_fuel: Map.get(params, :amount, 0)
-                 }, now_utc: now_utc, charge_initial_fuel: true, require_world: true) do
-              {:ok, %{action: norm, target_id: hub.id, balance: Economy.balance({:character, cid})}}
+                 {:ok, hub} <-
+                   HubServer.anchor_hub(
+                     hub_server,
+                     actor,
+                     %{
+                       world_id: world_id,
+                       zone_id: zone_id,
+                       anchor: {x, y, z},
+                       initial_fuel: Map.get(params, :amount, 0)
+                     },
+                     now_utc: now_utc,
+                     charge_initial_fuel: true,
+                     require_world: true
+                   ) do
+              {:ok,
+               %{action: norm, target_id: hub.id, balance: Economy.balance({:character, cid})}}
             end
 
           :refuel_hub ->
@@ -292,8 +308,10 @@ defmodule WorldServer.Sovereignty.Wire do
             amount = Map.get(params, :amount, 0)
 
             if hub_id > 0 and amount > 0 do
-              with {:ok, hub} <- HubServer.refuel_hub(hub_server, actor, hub_id, amount, now_utc: now_utc) do
-                {:ok, %{action: norm, target_id: hub.id, balance: Economy.balance({:character, cid})}}
+              with {:ok, hub} <-
+                     HubServer.refuel_hub(hub_server, actor, hub_id, amount, now_utc: now_utc) do
+                {:ok,
+                 %{action: norm, target_id: hub.id, balance: Economy.balance({:character, cid})}}
               end
             else
               {:error, :invalid_refuel_params}
@@ -311,8 +329,11 @@ defmodule WorldServer.Sovereignty.Wire do
 
               true ->
                 with {:ok, hub} <-
-                       HubServer.contest_hub(hub_server, actor.nation_id, hub_id, now_utc: now_utc) do
-                  {:ok, %{action: norm, target_id: hub.id, balance: Economy.balance({:character, cid})}}
+                       HubServer.contest_hub(hub_server, actor.nation_id, hub_id,
+                         now_utc: now_utc
+                       ) do
+                  {:ok,
+                   %{action: norm, target_id: hub.id, balance: Economy.balance({:character, cid})}}
                 end
             end
 
@@ -323,8 +344,10 @@ defmodule WorldServer.Sovereignty.Wire do
             hx = Map.get(params, :param_a, 0)
             hz = Map.get(params, :param_b, 0)
 
-            with true <- Map.get(params, :world_id, world_id) == world_id || {:error, :world_mismatch},
-                 true <- Map.get(params, :text_param, "") in ["", world_id] || {:error, :world_mismatch},
+            with true <-
+                   Map.get(params, :world_id, world_id) == world_id || {:error, :world_mismatch},
+                 true <-
+                   Map.get(params, :text_param, "") in ["", world_id] || {:error, :world_mismatch},
                  true <- defender_org_id > 0 || {:error, :invalid_defender_org} do
               war_params = %{
                 attacker_org_id: actor.guild_id,
@@ -334,8 +357,10 @@ defmodule WorldServer.Sovereignty.Wire do
                 war_hq_anchor: {hx, 0, hz}
               }
 
-              with {:ok, war} <- GuildWars.declare_war(war_server, actor, war_params, now_utc: now_utc) do
-                {:ok, %{action: norm, target_id: war.id, balance: Economy.balance({:character, cid})}}
+              with {:ok, war} <-
+                     GuildWars.declare_war(war_server, actor, war_params, now_utc: now_utc) do
+                {:ok,
+                 %{action: norm, target_id: war.id, balance: Economy.balance({:character, cid})}}
               end
             end
 
@@ -344,7 +369,8 @@ defmodule WorldServer.Sovereignty.Wire do
 
             if war_id > 0 do
               with {:ok, war} <- GuildWars.renew_war(war_server, actor, war_id, now_utc: now_utc) do
-                {:ok, %{action: norm, target_id: war.id, balance: Economy.balance({:character, cid})}}
+                {:ok,
+                 %{action: norm, target_id: war.id, balance: Economy.balance({:character, cid})}}
               end
             else
               {:error, :invalid_war_id}
@@ -355,9 +381,11 @@ defmodule WorldServer.Sovereignty.Wire do
             target = Map.get(params, :target_id, 0)
             opts = Keyword.merge(opts, world_id: world_id, plot_protection_server: pp_server)
 
-            with true <- Map.get(params, :world_id, world_id) == world_id || {:error, :world_mismatch},
+            with true <-
+                   Map.get(params, :world_id, world_id) == world_id || {:error, :world_mismatch},
                  {:ok, _} <- plot_action(action, actor, target, params, opts) do
-              {:ok, %{action: action, target_id: target, balance: Economy.balance({:character, cid})}}
+              {:ok,
+               %{action: action, target_id: target, balance: Economy.balance({:character, cid})}}
             end
 
           :evacuate_plot ->
@@ -365,7 +393,12 @@ defmodule WorldServer.Sovereignty.Wire do
 
             if grace_id > 0 do
               with {:ok, vault} <- PlotProtection.evacuate_plot(pp_server, grace_id, actor) do
-                {:ok, %{action: norm, target_id: vault.vault_id, balance: Economy.balance({:character, cid})}}
+                {:ok,
+                 %{
+                   action: norm,
+                   target_id: vault.vault_id,
+                   balance: Economy.balance({:character, cid})
+                 }}
               end
             else
               {:error, :invalid_grace_id}

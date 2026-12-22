@@ -12,6 +12,7 @@ defmodule SceneServer.Movement.SharedChunkCacheTest do
   test "16 个独立碰撞世界并发加载同块时命中共享几何缓存并零重复编译" do
     # 构造唯一内容的 16³ 块，避免与同 VM 历史测试冲突。
     salt = rem(System.unique_integer([:positive]), 100) + 1
+
     cells =
       for z <- 0..15, y <- 0..15, x <- 0..15, into: <<>> do
         cond do
@@ -32,6 +33,7 @@ defmodule SceneServer.Movement.SharedChunkCacheTest do
           |> Task.async_stream(
             fn i ->
               w = VoximMovement.new_world()
+
               # 同一内容块放在不同坐标亦共享编译几何（16 个世界 × 2 块 = 32 次加载 → 仅 1 次 miss + 31 次 hit）。
               VoximMovement.set_chunks(w, [
                 {:set, {0, 0, 0}, 16, 1.0, {0.0, 0.0, 0.0}, cells},

@@ -530,7 +530,7 @@ defmodule SceneServer.Trade do
 
   defp normalized_slots(%{kind: 2, slots_text: text}) do
     with {:ok, slots} <- MmoContracts.Items.decode_slots(text),
-      do: {:ok, slots, MmoContracts.Items.encode_slots(slots)}
+         do: {:ok, slots, MmoContracts.Items.encode_slots(slots)}
   end
 
   defp previous_amount(nil), do: 0

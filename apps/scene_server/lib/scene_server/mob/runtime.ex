@@ -86,6 +86,7 @@ defmodule SceneServer.Mob.Runtime do
   @doc "将队友或自身的有效促愈治疗量分摊为交战野怪的治疗威胁（Phase 3）。"
   def apply_heal_event(pid, healer_key, patient_key, amount, pos),
     do: call(pid, {:heal_event, healer_key, patient_key, amount, pos})
+
   @doc "只在工具请求时取存活靶标。"
   def candidates(pid), do: call(pid, :candidates)
   @doc "同 Player 的胶囊中心和身体查询口径。"

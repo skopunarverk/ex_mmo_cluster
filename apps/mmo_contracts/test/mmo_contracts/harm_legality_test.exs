@@ -28,6 +28,7 @@ defmodule MmoContracts.HarmLegalityTest do
     assert {:error, :order_enclave_truce} = Harm.evaluate_harm(@scope, @a, @b, enclave)
     city = %{@war | zone: %{security_tier: :city}}
     assert {:error, :city_no_damage} = Harm.evaluate_harm(@scope, @a, @b, city)
+
     # Phase 4：城区不再放行所有非玩家（野兽与非执法 NPC 一律禁伤），仅持真实执法案件的卫兵 NPC 获放行。
     assert {:error, :city_no_damage} =
              Harm.evaluate_harm(@scope, @a, @b, Map.put(city, :attacker, %{kind: :beast}))

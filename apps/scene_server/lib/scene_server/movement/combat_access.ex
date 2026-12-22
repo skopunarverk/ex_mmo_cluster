@@ -95,7 +95,16 @@ defmodule SceneServer.Movement.CombatAccess do
         ])
 
       victim =
-        Map.take(target, [:id, :position, :kind, :guild_id, :nation_id, :flags, :zone_reputation, :militia?])
+        Map.take(target, [
+          :id,
+          :position,
+          :kind,
+          :guild_id,
+          :nation_id,
+          :flags,
+          :zone_reputation,
+          :militia?
+        ])
 
       args = [Sovereignty, authority, Map.get(actor, :world_id, "qinglan"), source, victim]
       :erpc.call(host, Sovereignty, :combat_context, args, 5_000)

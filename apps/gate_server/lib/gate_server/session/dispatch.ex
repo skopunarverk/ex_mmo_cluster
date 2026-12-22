@@ -228,7 +228,15 @@ defmodule GateServer.Session.Dispatch do
         } = state
       )
       when iso == :isolated or not sov do
-    send_org_result(state, request.request_id, request.action, :module_disabled, request.target_id, 0)
+    send_org_result(
+      state,
+      request.request_id,
+      request.action,
+      :module_disabled,
+      request.target_id,
+      0
+    )
+
     {:ok, state}
   end
 
@@ -1005,7 +1013,15 @@ defmodule GateServer.Session.Dispatch do
 
     case OrgWire.execute_action(cid, request.action, params, []) do
       {:ok, receipt} ->
-        send_org_result(state, request.request_id, request.action, :ok, receipt.target_id, receipt.balance)
+        send_org_result(
+          state,
+          request.request_id,
+          request.action,
+          :ok,
+          receipt.target_id,
+          receipt.balance
+        )
+
         send_org_view(state, request.request_id)
 
       {:error, reason} ->
@@ -1063,7 +1079,12 @@ defmodule GateServer.Session.Dispatch do
     # 写入只使用会话绑定的世界，不能让客户端另选一套分区政策。
     result =
       with {:ok, opts} <- sovereignty_route(state, request.action) do
-        sov_wire_mod.execute_action(cid, request.action, Map.put(params, :world_id, world_id), opts)
+        sov_wire_mod.execute_action(
+          cid,
+          request.action,
+          Map.put(params, :world_id, world_id),
+          opts
+        )
       end
 
     case result do
@@ -1614,7 +1635,11 @@ defmodule GateServer.Session.Dispatch do
   end
 
   def handle({kind, request}, state)
-      when kind in [:voxel_production_intent, :voxel_attachment_intent, :voxel_blueprint_action_intent] do
+      when kind in [
+             :voxel_production_intent,
+             :voxel_attachment_intent,
+             :voxel_blueprint_action_intent
+           ] do
     send_encoded(state, ResultFrame.error(request, :invalid_state))
     {:ok, state}
   end
@@ -2024,7 +2049,15 @@ defmodule GateServer.Session.Dispatch do
 
   defp push_item_inventory(state, gate, identity, cid, request_id) do
     world = Map.get(state, :world_mod, VoxelRegion.World)
-    push_item_inventory(state, gate, identity, cid, request_id, world.item_balances(state.world_ref, cid))
+
+    push_item_inventory(
+      state,
+      gate,
+      identity,
+      cid,
+      request_id,
+      world.item_balances(state.world_ref, cid)
+    )
   end
 
   defp push_item_inventory(state, gate, identity, cid, request_id, result) do
@@ -2112,7 +2145,8 @@ defmodule GateServer.Session.Dispatch do
     :exit, _ -> {:error, :world_not_running}
   end
 
-  defp sovereignty_view_opts(%{action: code, param_a: x, param_b: z}, res) when code in [3, 6, 9] do
+  defp sovereignty_view_opts(%{action: code, param_a: x, param_b: z}, res)
+       when code in [3, 6, 9] do
     {zx, zz} = MmoContracts.Sovereignty.cell_of(x, z)
     opts = [zone_x: zx, zone_z: zz]
     if code == 9, do: Keyword.put(opts, :focus_hub_id, res.target_id), else: opts
@@ -2224,7 +2258,9 @@ defmodule GateServer.Session.Dispatch do
 
   defp spell_action(state, %{action: 4} = r, id) do
     identity = state.identity
-    key = "spell:#{identity.scene_id}:#{state.cid}:#{identity.session_epoch}:#{identity.scene_epoch}:#{r.request_id}"
+
+    key =
+      "spell:#{identity.scene_id}:#{state.cid}:#{identity.session_epoch}:#{identity.scene_epoch}:#{r.request_id}"
 
     with {:ok, row} <-
            CharacterServer.CreativeTrade.buy_spell_recipe(state.cid, r.target_cid, id, r.price,
@@ -2544,7 +2580,10 @@ defmodule GateServer.Session.Dispatch do
     case OrgWire.query_snapshot(state.cid) do
       {:ok, view} ->
         {gate, _} = state.sink.ref
-        message = struct!(OrgView, Map.merge(view, %{identity: state.identity, request_id: request_id}))
+
+        message =
+          struct!(OrgView, Map.merge(view, %{identity: state.identity, request_id: request_id}))
+
         Sink.reliable(gate, state.identity, :control, message)
 
       {:error, reason} ->

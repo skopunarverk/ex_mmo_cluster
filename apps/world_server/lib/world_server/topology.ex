@@ -121,7 +121,15 @@ defmodule WorldServer.Topology do
         bounds = Map.fetch!(parsed_bounds, scene["scene_id"])
 
         {id, route, info} =
-          start_local_sharded(scene, bounds, base_world_opts, agg_ref, weather_ref, index, origin_us)
+          start_local_sharded(
+            scene,
+            bounds,
+            base_world_opts,
+            agg_ref,
+            weather_ref,
+            index,
+            origin_us
+          )
 
         {acc ++ [{id, route, info}], origin_us || ready!(route.scene_ref).origin_us}
       end)
@@ -257,9 +265,16 @@ defmodule WorldServer.Topology do
     {peer, peer_node} = start_peer_node(scene)
 
     :ok =
-      :peer.call(peer, Application, :put_env, [:voxel_region, :topology_sharded, true], @peer_call_timeout)
+      :peer.call(
+        peer,
+        Application,
+        :put_env,
+        [:voxel_region, :topology_sharded, true],
+        @peer_call_timeout
+      )
 
-    :ok = :peer.call(peer, Application, :delete_env, [:voxel_region, :weather], @peer_call_timeout)
+    :ok =
+      :peer.call(peer, Application, :delete_env, [:voxel_region, :weather], @peer_call_timeout)
 
     {:ok, _} = :peer.call(peer, Application, :ensure_all_started, [:data_service], 300_000)
     {:ok, _} = :peer.call(peer, Application, :ensure_all_started, [:voxel_region], 300_000)
@@ -365,7 +380,10 @@ defmodule WorldServer.Topology do
 
     # 非分片 peer 节点只运行该 Scene，严禁启动第二份权威 VoxelRegion.World 或 Weather 争写同一数据库。
     :ok = :peer.call(peer, Application, :delete_env, [:voxel_region, :root], @peer_call_timeout)
-    :ok = :peer.call(peer, Application, :delete_env, [:voxel_region, :weather], @peer_call_timeout)
+
+    :ok =
+      :peer.call(peer, Application, :delete_env, [:voxel_region, :weather], @peer_call_timeout)
+
     {:ok, _} = :peer.call(peer, Application, :ensure_all_started, [:voxel_region], 300_000)
     true = Node.connect(peer_node)
 

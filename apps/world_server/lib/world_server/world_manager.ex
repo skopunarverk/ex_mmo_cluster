@@ -109,7 +109,8 @@ defmodule WorldServer.WorldManager do
 
   @doc "停止并回收指定 `world_id` 的动态世界实例；停机前驱逐在线玩家并清理路由，`:ephemeral` 模式同步清理临时目录。"
   @spec stop_instance(String.t()) :: :ok | {:error, term()}
-  def stop_instance(world_id) when is_binary(world_id), do: stop_instance(__MODULE__, world_id, [])
+  def stop_instance(world_id) when is_binary(world_id),
+    do: stop_instance(__MODULE__, world_id, [])
 
   @spec stop_instance(String.t(), keyword()) :: :ok | {:error, term()}
   @spec stop_instance(GenServer.server(), String.t()) :: :ok | {:error, term()}
@@ -162,7 +163,10 @@ defmodule WorldServer.WorldManager do
   end
 
   @doc "CLI 可观测面：列出所有运行中的动态世界实例摘要。"
-  @spec observe(GenServer.server()) :: %{instances: [instance_summary()], count: non_neg_integer()}
+  @spec observe(GenServer.server()) :: %{
+          instances: [instance_summary()],
+          count: non_neg_integer()
+        }
   def observe(server \\ __MODULE__) do
     GenServer.call(server, :observe, 10_000)
   end
@@ -223,6 +227,7 @@ defmodule WorldServer.WorldManager do
              rem(size_m, 2) == 0 and is_integer(floor_depth_m) and
              floor_depth_m >= @flat_min_depth_m and floor_depth_m <= @flat_max_depth_m do
     half = div(size_m, 2)
+
     {{rx_min, l0_min_y, rz_min}, {rx_max, l0_max_y, rz_max}} =
       WorldProfile.flat_l0_box(size_m, floor_depth_m)
 
@@ -230,6 +235,7 @@ defmodule WorldServer.WorldManager do
     travel_min_y = -(floor_depth_m + 4.0)
     margin = 2.0
     travel_xz = half - margin
+
     # 出生探针严格落在 travel 内（距边界至少 1 m，size_m=16 时 travel_xz=6.0, offset=2.5）
     probe_offset = min(2.5, max(travel_xz - 1.0, 0.5))
     spawn_min_y = -(floor_depth_m * 0.5)

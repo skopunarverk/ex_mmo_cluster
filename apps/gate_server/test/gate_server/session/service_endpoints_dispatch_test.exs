@@ -143,9 +143,17 @@ defmodule GateServer.Session.ServiceEndpointsDispatchTest do
 
     for {kind, request} <- [
           service_directory_query: %Session.ServiceDirectoryQuery{identity: id, request_id: 1},
-          order_board_query: %Session.OrderBoardQuery{identity: id, request_id: 2, target_id: "冒险者公会"},
+          order_board_query: %Session.OrderBoardQuery{
+            identity: id,
+            request_id: 2,
+            target_id: "冒险者公会"
+          },
           order_board_action: %Session.OrderBoardAction{
-            identity: id, request_id: 3, target_id: "冒险者公会", action: 1, commission_key: ""
+            identity: id,
+            request_id: 3,
+            target_id: "冒险者公会",
+            action: 1,
+            commission_key: ""
           }
         ] do
       assert {:noreply, %{edit_pending: 1, closing: false}} = receive_frame.(request)

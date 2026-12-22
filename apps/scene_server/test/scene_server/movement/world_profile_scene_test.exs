@@ -288,7 +288,14 @@ defmodule SceneServer.Movement.WorldProfileSceneTest do
     send(
       player,
       {:body_heat,
-       %{seq: 1, q_j: 99_999.0, tissue_j: 99_999.0, max_contact_k: 900.0, sole_k: 900.0, immersed: 1.0}}
+       %{
+         seq: 1,
+         q_j: 99_999.0,
+         tissue_j: 99_999.0,
+         max_contact_k: 900.0,
+         sole_k: 900.0,
+         immersed: 1.0
+       }}
     )
 
     assert :sys.get_state(player).body_exchange_j == 0.0

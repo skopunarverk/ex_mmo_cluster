@@ -190,22 +190,38 @@ defmodule SceneServer.Movement.VoximPlayerTest do
     {p, q, start}
   end
 
-  test "两个静止 Player 各收到同一 VXRE 事务，不伪造 CollisionApplied",ctx do
-    {p,q,_}=activate(ctx)
-    row=%{definition_id: <<1::256>>,anchor: {0,4096,0},orientation: 0,fine: %{mask: <<1,0::504>>,representatives: [11]}}
-    region=%Voxel.Payload{region: {0,8,0},cells: :binary.copy(<<0,0>>,66*66*66),instances: %{{1,0}=>row}}
-    data=Voxel.Payload.encode(region,%{},1,9)
-    tx=%{seq: 1,entries: [%{seq: 1,payload: data}],coarse: []}
-    delta=%Voxel.CanonicalDelta{transaction_seq: 1,transaction: tx,chunks: []}
-    :ok=GenServer.call(ctx.source,{:delta,delta})
-    wait(fn -> Scene.observe(ctx.scene).queue_length==1 end)
-    tick(ctx,33)
-    for {player,epoch}<-[{p,1},{q,2}] do
-      session=identity(epoch)
-      assert_receive {:reliable,^session,:voxel,{:voxel_log_transaction_payload,bytes}},1000
-      assert {:ok,%{seq: 1,entries: [%{payload: ^data}]}}=Voxel.Codec.decode_transaction(IO.iodata_to_binary(bytes))
-      assert Player.observe(player).collision_revision==1
-      refute_received {:reliable,^session,:voxel,%Voxel.CollisionApplied{transaction_seq: 1}}
+  test "两个静止 Player 各收到同一 VXRE 事务，不伪造 CollisionApplied", ctx do
+    {p, q, _} = activate(ctx)
+
+    row = %{
+      definition_id: <<1::256>>,
+      anchor: {0, 4096, 0},
+      orientation: 0,
+      fine: %{mask: <<1, 0::504>>, representatives: [11]}
+    }
+
+    region = %Voxel.Payload{
+      region: {0, 8, 0},
+      cells: :binary.copy(<<0, 0>>, 66 * 66 * 66),
+      instances: %{{1, 0} => row}
+    }
+
+    data = Voxel.Payload.encode(region, %{}, 1, 9)
+    tx = %{seq: 1, entries: [%{seq: 1, payload: data}], coarse: []}
+    delta = %Voxel.CanonicalDelta{transaction_seq: 1, transaction: tx, chunks: []}
+    :ok = GenServer.call(ctx.source, {:delta, delta})
+    wait(fn -> Scene.observe(ctx.scene).queue_length == 1 end)
+    tick(ctx, 33)
+
+    for {player, epoch} <- [{p, 1}, {q, 2}] do
+      session = identity(epoch)
+      assert_receive {:reliable, ^session, :voxel, {:voxel_log_transaction_payload, bytes}}, 1000
+
+      assert {:ok, %{seq: 1, entries: [%{payload: ^data}]}} =
+               Voxel.Codec.decode_transaction(IO.iodata_to_binary(bytes))
+
+      assert Player.observe(player).collision_revision == 1
+      refute_received {:reliable, ^session, :voxel, %Voxel.CollisionApplied{transaction_seq: 1}}
     end
   end
 

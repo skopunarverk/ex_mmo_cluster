@@ -28,7 +28,9 @@ defmodule WorldServer.WorldManagerTest do
     end
 
     if Process.whereis(VoxelRegion.WorldSupervisor) == nil do
-      start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: VoxelRegion.WorldSupervisor})
+      start_supervised!(
+        {DynamicSupervisor, strategy: :one_for_one, name: VoxelRegion.WorldSupervisor}
+      )
     end
 
     tmp_dir =
@@ -272,7 +274,10 @@ defmodule WorldServer.WorldManagerTest do
 
     assert {:ok, info} = WorldManager.start_instance(manager, persist_profile)
     assert info.scene_id == 20_001
-    assert {:error, :reset_forbidden_for_persistent_world} = WorldManager.reset_instance(manager, world_id)
+
+    assert {:error, :reset_forbidden_for_persistent_world} =
+             WorldManager.reset_instance(manager, world_id)
+
     assert :ok = WorldManager.stop_instance(manager, world_id)
   end
 
@@ -385,6 +390,7 @@ defmodule WorldServer.WorldManagerTest do
       })
 
     assert {:ok, started} = WorldManager.start_instance(inf_manager, profile)
+
     # 主动触发并等待多轮 :sweep_idle，验证 :infinity 不会引发 ArithmeticError 崩溃
     send(inf_manager, :sweep_idle)
     Process.sleep(150)

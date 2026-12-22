@@ -12,7 +12,14 @@ defmodule DataService.CityProjects do
 
   @doc "按 `project_id` 幂等写入（覆盖）一份已批准的城建项目定义。"
   @spec put(map()) :: :ok
-  def put(%{project_id: project_id, plan_rev: plan_rev, plan_id: plan_id, display_name: display_name} = project)
+  def put(
+        %{
+          project_id: project_id,
+          plan_rev: plan_rev,
+          plan_id: plan_id,
+          display_name: display_name
+        } = project
+      )
       when is_binary(project_id) and is_integer(plan_rev) and plan_rev > 0 do
     now = DateTime.utc_now()
     payload = :erlang.term_to_binary(project, [:compressed])

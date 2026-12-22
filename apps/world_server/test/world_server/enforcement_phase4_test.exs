@@ -36,7 +36,11 @@ defmodule WorldServer.EnforcementPhase4Test do
              CombatLegality.evaluate(%{
                zone: %{security_tier: :city, sovereign_id: 10},
                attacker: %{kind: :npc, cid: 9001},
-               victim: %{kind: :player, id: 42, flags: Enforcement.criminal_flags(enf, 42, t0 + 2_000)},
+               victim: %{
+                 kind: :player,
+                 id: 42,
+                 flags: Enforcement.criminal_flags(enf, 42, t0 + 2_000)
+               },
                guard_enforcing?: Enforcement.enforcing?(enf, 9001, 42)
              })
 

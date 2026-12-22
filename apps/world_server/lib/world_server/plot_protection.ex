@@ -172,7 +172,8 @@ defmodule WorldServer.PlotProtection do
 
   def handle_call({:evacuate_plot, grace_record_id, actor}, _from, state) do
     reply =
-      with %{} = record <- PlotVaults.get_grace_record(grace_record_id) || {:error, :grace_record_not_found},
+      with %{} = record <-
+             PlotVaults.get_grace_record(grace_record_id) || {:error, :grace_record_not_found},
            true <- record.status == :frozen || {:error, :grace_record_not_frozen},
            :ok <- authorize_plot_owner(record.holder, actor) do
         evacuate_and_release(state, record, "owner_evacuated", :evacuated)
@@ -190,10 +191,14 @@ defmodule WorldServer.PlotProtection do
 
     case result do
       {:ok, receipt} ->
-        Logger.info("plot_vault_restored vault_id=#{id} seq=#{receipt.seq} box=#{inspect(receipt.box)}")
+        Logger.info(
+          "plot_vault_restored vault_id=#{id} seq=#{receipt.seq} box=#{inspect(receipt.box)}"
+        )
 
       {:error, reason} ->
-        Logger.warning("plot_vault_restore_failed vault_id=#{id} origin=#{inspect(origin)} reason=#{inspect(reason)}")
+        Logger.warning(
+          "plot_vault_restore_failed vault_id=#{id} origin=#{inspect(origin)} reason=#{inspect(reason)}"
+        )
     end
 
     {:reply, result, state}
@@ -201,7 +206,8 @@ defmodule WorldServer.PlotProtection do
 
   def handle_call({:renew_lease, grace_record_id}, _from, state) do
     reply =
-      with %{} = record <- PlotVaults.get_grace_record(grace_record_id) || {:error, :grace_record_not_found},
+      with %{} = record <-
+             PlotVaults.get_grace_record(grace_record_id) || {:error, :grace_record_not_found},
            true <- record.status == :frozen || {:error, :grace_record_not_frozen},
            {:ok, world_ref} <- state.world_resolver.(record.world_id),
            {:ok, result} <- World.unfreeze_protection_region(world_ref, record.region_id) do
@@ -223,20 +229,25 @@ defmodule WorldServer.PlotProtection do
   end
 
   defp restore(state, id, actor, origin, opts) do
-    with true <- (is_integer(id) and id in 1..9_223_372_036_854_775_807) || {:error, :vault_not_found},
+    with true <-
+           (is_integer(id) and id in 1..9_223_372_036_854_775_807) || {:error, :vault_not_found},
          %{} = vault <- PlotVaults.get_vault(id) || {:error, :vault_not_found},
          true <- vault.status == :stored || {:error, :vault_already_restored},
          :ok <- authorize_plot_owner(vault.holder, actor),
-         true <- Keyword.get(opts, :world_id, vault.world_id) == vault.world_id || {:error, :world_mismatch},
+         true <-
+           Keyword.get(opts, :world_id, vault.world_id) == vault.world_id ||
+             {:error, :world_mismatch},
          {:ok, world} <- restore_world(state, vault.world_id, opts[:world_ref]),
          {:ok, parcel} <- ParcelCodec.decode(vault.vxpl_bytes),
          true <- parcel.box == vault.box || {:error, :vault_box_mismatch},
          {:ok, delta, rect} <- translation(parcel.box, origin),
          zones = Sovereignty.zones_for_rect(state.sovereignty_server, vault.world_id, rect),
-         :ok <- MmoContracts.Sovereignty.evaluate_restore(zones, actor, rect, elem(vault.holder, 0)),
+         :ok <-
+           MmoContracts.Sovereignty.evaluate_restore(zones, actor, rect, elem(vault.holder, 0)),
          # 日志提交与数据库更新之间若中断，换落点重试也只能读回首次安装回执。
          key = "plot_vault:#{vault.world_id}:#{id}",
-         {:ok, receipt} <- World.parcel_install(world, key, parcel, delta, vault_holder: vault.holder),
+         {:ok, receipt} <-
+           World.parcel_install(world, key, parcel, delta, vault_holder: vault.holder),
          {:ok, _} <- PlotVaults.mark_vault_restored(id),
          true <- receipt.delta == delta || {:error, :vault_already_restored} do
       {:ok, Map.put(receipt, :vault_id, id)}

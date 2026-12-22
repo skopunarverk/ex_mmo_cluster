@@ -70,7 +70,10 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
 
     assert copy2 != copy
     assert_receive {:mmo_reliable, ^id2, 1, %Session.WalletState{balance: 50}}
-    assert_receive {:mmo_reliable, ^id2, 1, %Session.SpellBookState{request_id: 83, spells: spells2}}
+
+    assert_receive {:mmo_reliable, ^id2, 1,
+                    %Session.SpellBookState{request_id: 83, spells: spells2}}
+
     assert length(spells2) == 2
   end
 
@@ -209,7 +212,6 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
                       ]
                     }}
 
-
     # 3. 放置冷铜块锻台 (4, 2, 2)，锻造铜刃长剑被显式拒绝且带温度诊断文案
     {:ok, _} = World.apply_edit(w, :operator, {4, 2, 2}, 24)
 
@@ -305,7 +307,7 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
     assert %{ok: 0, reason: "unknown_prefab"} =
              license(state, 3, String.duplicate("00", 32), 0, 13)
 
-    assert %{ok: 0, reason: "not_found"} = license(state,6,"17",0,14,999)
+    assert %{ok: 0, reason: "not_found"} = license(state, 6, "17", 0, 14, 999)
   end
 
   defmodule TradeScene do

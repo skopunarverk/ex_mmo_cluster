@@ -634,7 +634,8 @@ defmodule MmoContracts.WorldProfile do
       isolation.storage_mode != :persistent and isolation.account_isolation == :shared_mmo ->
         {:error, :non_persistent_requires_isolated_account}
 
-      match?({:flat, %{size_m: _}}, template) and flat_l0_region_count(template) > quota.max_resident_regions ->
+      match?({:flat, %{size_m: _}}, template) and
+          flat_l0_region_count(template) > quota.max_resident_regions ->
         {:error, :flat_exceeds_resident_quota}
 
       true ->

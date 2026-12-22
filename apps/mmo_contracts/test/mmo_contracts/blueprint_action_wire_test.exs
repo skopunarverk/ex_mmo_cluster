@@ -63,16 +63,17 @@ defmodule MmoContracts.BlueprintActionWireTest do
              Codec.decode(<<prefix::binary, 0x81, 15::16-big>>)
 
     # 编码侧越界同样拒绝
-    bad_idx = {:voxel_blueprint_action_intent,
-               %{
-                 request_id: 1,
-                 client_intent_seq: 1,
-                 logical_scene_id: 1,
-                 instance_id: {1, 0},
-                 action_index: 8,
-                 extinguish: false,
-                 material: 15
-               }}
+    bad_idx =
+      {:voxel_blueprint_action_intent,
+       %{
+         request_id: 1,
+         client_intent_seq: 1,
+         logical_scene_id: 1,
+         instance_id: {1, 0},
+         action_index: 8,
+         extinguish: false,
+         material: 15
+       }}
 
     refute Codec.intent?(bad_idx)
     assert {:error, :invalid_message} == Codec.encode(bad_idx)

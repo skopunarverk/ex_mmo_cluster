@@ -133,33 +133,61 @@ defmodule WorldServer.PlotProtectionTest do
 
   @tag :restore
   test "整格撤离后只能在本人完整持有的目标范围重摆一次", ctx do
-    opts = [plot_protection_server: ctx.pp_pid, hub_server: ctx.hub_pid,
-            sovereignty_server: ctx.sov_pid, world_id: "qinglan", world_ref: ctx.world_pid]
+    opts = [
+      plot_protection_server: ctx.pp_pid,
+      hub_server: ctx.hub_pid,
+      sovereignty_server: ctx.sov_pid,
+      world_id: "qinglan",
+      world_ref: ctx.world_pid
+    ]
+
     unit = %{target_id: 0, param_a: 0, param_b: 0}
     assert {:ok, _} = Wire.execute_action(101, 7, unit, opts)
     assert {:ok, _} = World.apply_edit(ctx.world_pid, {0, 2, 0}, 1)
     assert {:ok, _} = World.apply_edit(ctx.world_pid, {31, 3, 31}, 2)
-    assert {:ok, [record]} = PlotProtection.handle_sovereignty_lost(ctx.pp_pid, "qinglan", 40, nil, :expired)
+
+    assert {:ok, [record]} =
+             PlotProtection.handle_sovereignty_lost(ctx.pp_pid, "qinglan", 40, nil, :expired)
+
     assert {:ok, %{target_id: id}} = Wire.execute_action(101, 5, %{target_id: record.id}, opts)
     assert {:ok, %{vaults: [%{vault_id: ^id}]}} = Wire.query_snapshot(101, "qinglan", opts)
 
     assert {:ok, _} = Wire.execute_action(101, 7, %{unit | param_a: -1}, opts)
     target = %{target_id: id, param_a: -32, param_b: 0, text_param: "-5"}
-    assert {:error, :invalid_target_y} = Wire.execute_action(101, 6, %{target | text_param: "5x"}, opts)
+
+    assert {:error, :invalid_target_y} =
+             Wire.execute_action(101, 6, %{target | text_param: "5x"}, opts)
+
     assert {:error, :not_plot_owner} = Wire.execute_action(202, 6, target, opts)
     assert {:error, :unit_not_owned} = Wire.execute_action(101, 6, %{target | param_a: -31}, opts)
-    assert {:ok, _} = Sovereignty.define_zone(ctx.sov_pid, %{
-      world_id: "qinglan", zone_id: 41, name: "新区", security_tier: :city, sovereign_id: nil
-    })
-    assert {:ok, _} = Sovereignty.assign_zone_rect(ctx.sov_pid, "qinglan", 41, {{-32, 0}, {-1, 31}})
+
+    assert {:ok, _} =
+             Sovereignty.define_zone(ctx.sov_pid, %{
+               world_id: "qinglan",
+               zone_id: 41,
+               name: "新区",
+               security_tier: :city,
+               sovereign_id: nil
+             })
+
+    assert {:ok, _} =
+             Sovereignty.assign_zone_rect(ctx.sov_pid, "qinglan", 41, {{-32, 0}, {-1, 31}})
+
     assert {:error, :claim_policy_denied} = Wire.execute_action(101, 6, target, opts)
-    assert {:ok, _} = Sovereignty.assign_zone_rect(ctx.sov_pid, "qinglan", 40, {{-32, 0}, {-1, 31}})
+
+    assert {:ok, _} =
+             Sovereignty.assign_zone_rect(ctx.sov_pid, "qinglan", 40, {{-32, 0}, {-1, 31}})
+
     assert PlotVaults.get_vault(id).status == :stored
 
-    assert {:ok, %{action: :restore_vault, target_id: ^id}} = Wire.execute_action(101, 6, target, opts)
+    assert {:ok, %{action: :restore_vault, target_id: ^id}} =
+             Wire.execute_action(101, 6, target, opts)
+
     assert {:ok, parcel} = World.parcel_export(ctx.world_pid, {{-32, -5, 0}, {0, -3, 32}})
+
     assert for({pos, {m, _}} <- parcel.cells, m != 0, into: %{}, do: {pos, m}) ==
              %{{-32, -5, 0} => 1, {-1, -4, 31} => 2}
+
     assert {:ok, %{vaults: []}} = Wire.query_snapshot(101, "qinglan", opts)
     assert %{status: :restored, restored_at: %DateTime{}} = PlotVaults.get_vault(id)
     assert {:error, :vault_already_restored} = Wire.execute_action(101, 6, target, opts)
@@ -176,7 +204,10 @@ defmodule WorldServer.PlotProtectionTest do
     assert {:error, :guild_claim_permission_required} = Wire.execute_action(102, 7, unit, opts)
     assert {:ok, _} = Wire.execute_action(103, 7, unit, opts)
     assert {:ok, _} = World.apply_edit(ctx.world_pid, {3, 7, 1}, 1)
-    assert {:ok, [record]} = PlotProtection.handle_sovereignty_lost(ctx.pp_pid, "qinglan", 40, nil, :expired)
+
+    assert {:ok, [record]} =
+             PlotProtection.handle_sovereignty_lost(ctx.pp_pid, "qinglan", 40, nil, :expired)
+
     assert {:ok, %{target_id: id}} = Wire.execute_action(102, 5, %{target_id: record.id}, opts)
     assert {:ok, _} = Wire.execute_action(103, 7, %{unit | param_b: 1}, opts)
     target = %{target_id: id, param_a: 0, param_b: 32, text_param: ""}
@@ -213,7 +244,9 @@ defmodule WorldServer.PlotProtectionTest do
 
     t_active = DateTime.add(t0, 24 * 3600, :second)
     :ok = SovereigntyHub.tick(ctx.hub_pid, t_active)
-    assert Sovereignty.inspect_zone(ctx.sov_pid, "qinglan", {16, 16}).sovereign_id == ctx.alliance_a.id
+
+    assert Sovereignty.inspect_zone(ctx.sov_pid, "qinglan", {16, 16}).sovereign_id ==
+             ctx.alliance_a.id
 
     # 2. 区内落三块保护区：个人地块、公会地块、冒险者公会中立飞地；并在个人地块与离线玩家地块放上实体建筑格
     {:ok, _} =
@@ -294,8 +327,12 @@ defmodule WorldServer.PlotProtectionTest do
     # 验证世界中原地块已还原自然基线（0）且保护区已释放
     world_after_evac = :sys.get_state(ctx.world_pid)
     assert Protection.region_at(world_after_evac.protection, {3, 1, 3}) == nil
-    assert {:ok, {0, _}, _} = VoxelRegion.World.Canonical.cell_value(world_after_evac, 0, {3, 1, 3})
-    assert {:ok, {0, _}, _} = VoxelRegion.World.Canonical.cell_value(world_after_evac, 0, {4, 2, 4})
+
+    assert {:ok, {0, _}, _} =
+             VoxelRegion.World.Canonical.cell_value(world_after_evac, 0, {3, 1, 3})
+
+    assert {:ok, {0, _}, _} =
+             VoxelRegion.World.Canonical.cell_value(world_after_evac, 0, {4, 2, 4})
 
     # 6. 新主权方为公会地块续租解冻 → 恢复活跃、工匠 B 重新可写
     {:ok, _} = PlotProtection.renew_lease(ctx.pp_pid, rec_guild.id)

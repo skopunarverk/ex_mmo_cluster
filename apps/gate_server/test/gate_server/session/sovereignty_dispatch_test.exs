@@ -8,6 +8,7 @@ defmodule GateServer.Session.SovereigntyDispatchTest do
   defmodule FakeSovWire do
     def query_snapshot(_cid, world_id, opts) do
       send(self(), {:view_opts, opts})
+
       {:ok,
        %{
          world_id: world_id,
@@ -57,7 +58,12 @@ defmodule GateServer.Session.SovereigntyDispatchTest do
       {:ok, %{action: :refuel_hub, target_id: 101, balance: 12000}}
     end
 
-    def execute_action(701, action, %{target_id: id, param_a: -2, param_b: 3, text_param: y}, opts)
+    def execute_action(
+          701,
+          action,
+          %{target_id: id, param_a: -2, param_b: 3, text_param: y},
+          opts
+        )
         when action in 6..9 do
       send(self(), {:dispatched, action, id, y, opts[:world_ref], opts[:world_id]})
       {:ok, %{target_id: id}}
@@ -76,8 +82,15 @@ defmodule GateServer.Session.SovereigntyDispatchTest do
 
     for {action, id, y} <- [{6, 81, "-4"}, {7, 0, ""}, {8, 1, ""}, {9, 40, "12"}] do
       request = %Session.SovereigntyAction{
-        identity: state.identity, request_id: action, world_id: "qinglan", action: action,
-        target_id: id, param_a: -2, param_b: 3, amount: 0, text_param: y
+        identity: state.identity,
+        request_id: action,
+        world_id: "qinglan",
+        action: action,
+        target_id: id,
+        param_a: -2,
+        param_b: 3,
+        amount: 0,
+        text_param: y
       }
 
       assert {:ok, _} = Dispatch.handle({:sovereignty_action, request}, state)
@@ -85,7 +98,10 @@ defmodule GateServer.Session.SovereigntyDispatchTest do
       assert_receive {:view_opts, view}
       if action in [7, 8], do: assert({view[:zone_x], view[:zone_z]} == {-2, 3})
       if action == 9, do: assert({view[:zone_x], view[:zone_z]} == {-1, 0})
-      assert_receive {:mmo_reliable, _, 1, %Session.SovereigntyResult{action: ^action, ok: 1, target_id: ^id}}
+
+      assert_receive {:mmo_reliable, _, 1,
+                      %Session.SovereigntyResult{action: ^action, ok: 1, target_id: ^id}}
+
       assert_receive {:mmo_reliable, _, 1, %Session.SovereigntyView{request_id: ^action}}
     end
   end
@@ -244,8 +260,7 @@ defmodule GateServer.Session.SovereigntyAnchorTest do
       )
 
     start_supervised!(
-      {Sovereignty.Supervisor,
-       auto_tick_ms: :disabled, world_resolver: fn "qinglan" -> world end}
+      {Sovereignty.Supervisor, auto_tick_ms: :disabled, world_resolver: fn "qinglan" -> world end}
     )
 
     {:ok, _} =

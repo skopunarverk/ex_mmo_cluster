@@ -97,9 +97,10 @@ defmodule WorldServer.TopologyTest do
   end
 
   @tag timeout: 120_000
-  test "sharded topology boots per-zone ZoneSupervisors, Halo peers, CoarseAggregator and ShardRouter", %{
-    base: base
-  } do
+  test "sharded topology boots per-zone ZoneSupervisors, Halo peers, CoarseAggregator and ShardRouter",
+       %{
+         base: base
+       } do
     # 停掉 setup 中默认的单 World，改由 sharded Topology 通过 ZoneSupervisor 拉起双 WorldShard。
     :ok = stop_supervised!(VoxelRegion.World)
 
@@ -116,12 +117,12 @@ defmodule WorldServer.TopologyTest do
         else: Application.delete_env(:voxel_region, :shard_router)
     end)
 
-    Application.put_env(:voxel_region, :world_base_opts, [
+    Application.put_env(:voxel_region, :world_base_opts,
       source: VoxelRegion.GeneratedStore,
       root: base <> "/world",
       manifest_path: base <> "/Voxim/Docs/R6/runtime/s4_worldgen_manifest.json",
       log: VoxelRegion.OverlayLog.File
-    ])
+    )
 
     raw = File.read!(base <> "/Voxim/Docs/M1/fixtures/demo-config.json") |> Jason.decode!()
     [_, py, pz] = hd(raw["spawn_probes_m"])
@@ -188,6 +189,8 @@ defmodule WorldServer.TopologyTest do
       |> IO.iodata_to_binary()
 
     assert {:ok, reply} = VoxelRegion.ShardRouter.serve(router, req)
-    assert {:ok, _cv, [_, _, _]} = MmoContracts.Voxel.Codec.decode_reply(IO.iodata_to_binary(reply))
+
+    assert {:ok, _cv, [_, _, _]} =
+             MmoContracts.Voxel.Codec.decode_reply(IO.iodata_to_binary(reply))
   end
 end

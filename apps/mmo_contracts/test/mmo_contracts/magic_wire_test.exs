@@ -619,7 +619,8 @@ defmodule MmoContracts.MagicWireTest do
 
       <<0x82, 42::64, 7::32, 1::64, action::8, digest::binary-size(32), dx::float-64,
         dy::float-64, dz::float-64, x::signed-64, y::signed-64, z::signed-64, incarnation::64,
-        birth::64, occ::32, material::16, granularity::8, byte_size(program)::16, program::binary>>
+        birth::64, occ::32, material::16, granularity::8, byte_size(program)::16,
+        program::binary>>
     end
 
     # action == 1 施放：target_id > 0 且 incarnation > 0 通过。

@@ -51,16 +51,35 @@ defmodule WorldServer.FloatingIslandTest do
 
   @tag :tmp_dir
   test "主域已有官方装饰根时，接缝与换泊都在清场前失败", %{tmp_dir: root} do
-    pack=Path.expand("../../../../deploy/gameplay/qinglan", __DIR__)
-    main=start_supervised!({VoxelRegion.World,name: nil,source: EmptySource,cv: 103,root: root,
-      prefab_catalog_path: Path.join(pack,"prefabs"),property_catalog_path: Path.join(pack,"properties.json")})
-    id=VoxelRegion.Prefab.Fine.id()
-    assert {:ok,n}=VoxelRegion.World.place_prefab(main,id,{8,8,8},0)
-    assert {:error,:fine_unsupported}=WorldServer.FloatingIsland.start_link(
-      main_world: main,island_world: main,island: test_island(),auto_schedule: false)
-    assert {:error,:fine_unsupported}=VoxelRegion.World.clear_airway(main,"step",test_island(),1,[])
-    assert VoxelRegion.World.seq(main)==n
-    assert {:ok,_}=VoxelRegion.World.instance_cells(main,{n,0})
+    pack = Path.expand("../../../../deploy/gameplay/qinglan", __DIR__)
+
+    main =
+      start_supervised!(
+        {VoxelRegion.World,
+         name: nil,
+         source: EmptySource,
+         cv: 103,
+         root: root,
+         prefab_catalog_path: Path.join(pack, "prefabs"),
+         property_catalog_path: Path.join(pack, "properties.json")}
+      )
+
+    id = VoxelRegion.Prefab.Fine.id()
+    assert {:ok, n} = VoxelRegion.World.place_prefab(main, id, {8, 8, 8}, 0)
+
+    assert {:error, :fine_unsupported} =
+             WorldServer.FloatingIsland.start_link(
+               main_world: main,
+               island_world: main,
+               island: test_island(),
+               auto_schedule: false
+             )
+
+    assert {:error, :fine_unsupported} =
+             VoxelRegion.World.clear_airway(main, "step", test_island(), 1, [])
+
+    assert VoxelRegion.World.seq(main) == n
+    assert {:ok, _} = VoxelRegion.World.instance_cells(main, {n, 0})
   end
 
   test "按世界钟推进换泊：先清障后切锚点并广播给订阅者，订阅者退出后自动清理" do

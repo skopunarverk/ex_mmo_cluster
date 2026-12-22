@@ -96,7 +96,8 @@ defmodule SceneServer.Mob.Tactics do
       frames
       |> Enum.filter(&(&1.reason == :ready or &1.mob.attack.phase == :windup))
       |> Enum.group_by(& &1.target.key)
-      |> Enum.reduce({%{}, cursors, pack_attack_at}, fn {key, group}, {assignments, cursors, packs} ->
+      |> Enum.reduce({%{}, cursors, pack_attack_at}, fn {key, group},
+                                                        {assignments, cursors, packs} ->
         cursor = Map.get(cursors, key, 0)
 
         # 出手按实际获证者轮转。剩余走位者独立轮用侧槽，即使无人能出手也要让远处同伴接近。
@@ -104,10 +105,15 @@ defmodule SceneServer.Mob.Tactics do
           group
           |> Enum.sort_by(& &1.mob.id)
           |> Enum.map(&{&1, candidates(&1, now)})
-          |> Enum.split_with(fn {f, attacks} -> f.mob.attack.phase == :windup or attacks != [] end)
+          |> Enum.split_with(fn {f, attacks} ->
+            f.mob.attack.phase == :windup or attacks != []
+          end)
 
         {busy, ready} = Enum.split_with(fighters, fn {f, _} -> f.mob.attack.phase == :windup end)
-        {before_cursor, after_cursor} = Enum.split_while(ready, fn {f, _} -> f.mob.id <= cursor end)
+
+        {before_cursor, after_cursor} =
+          Enum.split_while(ready, fn {f, _} -> f.mob.id <= cursor end)
+
         ordered = busy ++ after_cursor ++ before_cursor ++ rotate_movers(movers, tick)
 
         initial = {assignments, Enum.to_list(0..(@slots - 1)), @tokens, nil, packs}
@@ -141,7 +147,12 @@ defmodule SceneServer.Mob.Tactics do
 
   defp candidates(_, _), do: []
 
-  defp assign({%{mob: %{attack: %{phase: :windup}} = m}, _}, {map, slots, left, last, packs}, _, _) do
+  defp assign(
+         {%{mob: %{attack: %{phase: :windup}} = m}, _},
+         {map, slots, left, last, packs},
+         _,
+         _
+       ) do
     {Map.put(map, m.id, %{slot_index: m.slot_index}), List.delete(slots, m.slot_index), left - 1,
      last, packs}
   end

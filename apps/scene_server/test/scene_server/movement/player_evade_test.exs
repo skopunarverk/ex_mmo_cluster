@@ -181,7 +181,12 @@ defmodule SceneServer.Movement.PlayerEvadeTest do
       request_id: 501,
       part: :torso,
       impact: %{energy_j: 1614.43, impulse_ns: 0.0, contact_kind: :blunt},
-      actor: %{cid: 99, life_generation: 1, position: target.position, identity: %{session_epoch: 1}}
+      actor: %{
+        cid: 99,
+        life_generation: 1,
+        position: target.position,
+        identity: %{session_epoch: 1}
+      }
     }
 
     assert {:ok, _} = Player.receive_effect(pid, hit)

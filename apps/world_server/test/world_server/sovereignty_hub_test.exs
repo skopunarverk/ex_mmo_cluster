@@ -68,7 +68,9 @@ defmodule WorldServer.SovereigntyHubTest do
               anchor: {zone * 32, 1, 1},
               initial_fuel: fuel,
               base_hourly_fuel: 78
-            }, now_utc: DateTime.add(t, delay))
+            },
+            now_utc: DateTime.add(t, delay)
+          )
 
         saved.id
       end
@@ -218,6 +220,7 @@ defmodule WorldServer.SovereigntyHubTest do
     treasury = {:org, alliance.id}
     before = SovereigntyHubs.get_hub(hub10.id).fuel_units
     opts = [fuel_unit_price: 3, idempotency_key: "refuel-#{hub10.id}"]
+
     assert {:error, :insufficient_funds} =
              SovereigntyHub.refuel_hub(hub_srv, leader, hub10.id, 2, opts)
 

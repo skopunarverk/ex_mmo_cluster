@@ -85,7 +85,9 @@ defmodule MmoContracts.ProtectionWireTest do
     <<head::binary-size(5), size0::32, rest0::binary>> = empty
     <<^head::binary-size(5), size1::32, rest1::binary>> = frame
     assert size1 == size0 + 111
-    assert binary_part(rest0, byte_size(rest0) - 24, 24) == <<0::32, 0::32, 0::32, 0::32, 0::32, 0::32>>
+
+    assert binary_part(rest0, byte_size(rest0) - 24, 24) ==
+             <<0::32, 0::32, 0::32, 0::32, 0::32, 0::32>>
 
     assert rest1 ==
              binary_part(rest0, 0, byte_size(rest0) - 24) <>

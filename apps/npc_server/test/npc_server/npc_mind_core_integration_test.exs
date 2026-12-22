@@ -1171,7 +1171,9 @@ defmodule NpcServer.NpcMindCoreIntegrationTest do
         )
 
       # 3. 第一次 idle_gap Jev 返回 {:error, {429, ...}}：绝不能置 idle_gap_suppressed? = true，而应进入退避
-      assert_receive {:mind_core, _, {:jev, :idle_gap, _, {:error, {429, _}}}} = jev_err_msg, 2_000
+      assert_receive {:mind_core, _, {:jev, :idle_gap, _, {:error, {429, _}}}} = jev_err_msg,
+                     2_000
+
       {[], state} = Brain.MindCore.handle_event(jev_err_msg, state)
 
       observed_after_429 = Brain.MindCore.observe(state)
@@ -1225,7 +1227,8 @@ defmodule NpcServer.NpcMindCoreIntegrationTest do
         })
         |> Store.commit!(:importance, :set_tier, %{node_id: "s1", tier: 4})
 
-      mem_agent = start_supervised!({Agent, fn -> %{cid => Store.to_map(initial_store)} end}, id: :rev_mem)
+      mem_agent =
+        start_supervised!({Agent, fn -> %{cid => Store.to_map(initial_store)} end}, id: :rev_mem)
 
       profile = %{
         cid: cid,

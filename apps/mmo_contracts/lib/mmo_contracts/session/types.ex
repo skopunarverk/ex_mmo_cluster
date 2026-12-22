@@ -821,7 +821,16 @@ end
 
 defmodule MmoContracts.Session.ProspectResult do
   @moduledoc "Hello 70 地脉透视单播回执，world_seq 为扫描时的权威事务序号，拒绝时为零。"
-  @enforce_keys [:identity, :request_id, :ok, :reason, :world_seq, :duration_ms, :radius_m, :cells]
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :ok,
+    :reason,
+    :world_seq,
+    :duration_ms,
+    :radius_m,
+    :cells
+  ]
   defstruct @enforce_keys
 end
 
