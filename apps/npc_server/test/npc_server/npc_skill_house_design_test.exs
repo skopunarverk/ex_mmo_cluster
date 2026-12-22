@@ -96,6 +96,7 @@ defmodule NpcServer.NpcSkillDesignTest do
         {World,
          [
            source: Source,
+           world_profile: VoxelRegion.TestSupport.isolated_profile(),
            root: root,
            observer: self(),
            name: nil,

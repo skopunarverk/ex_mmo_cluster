@@ -239,6 +239,7 @@ defmodule NpcServer.NpcBodyWorldTest do
       start_supervised!(
         {World,
          root: root,
+         world_profile: VoxelRegion.TestSupport.isolated_profile(),
          name: :npc_world,
          property_catalog_path: catalog,
          prefab_catalog_path: Path.join(root, "prefabs"),
@@ -1033,8 +1034,8 @@ defmodule NpcServer.NpcBodyWorldTest do
              owner: {id, 1}
            } = thing
 
-    # 所有角色都能进入 prefab 裁决；未发布的定义由 World 拒绝。
-    assert %{verb: :prefab_place, status: :rejected, reason: :definition_not_found} = prefab
+    # World.prefab_intent 将缺失定义映射为 unknown_prefab；只读目录仍回 definition_not_found。
+    assert %{verb: :prefab_place, status: :rejected, reason: :unknown_prefab} = prefab
 
     # 用挖到的材料把上格放回去：世界格恢复，余额 1024 − 1 − 512，Observation 里的余额随事务刷新。
     assert %{verb: :place, status: :done, data: %{seq: seq}} = placed
@@ -1761,6 +1762,20 @@ defmodule NpcServer.NpcBodyWorldTest do
   end
 
   # 排队中的调用遇到 Player 已结束：调用尚未进 World，如实拒绝为 session_lost；Body 不崩溃，并以新会话重新入场。
+  @tag :idle
+  test "a live Player rejecting a stale identity preserves invalid_state", %{body: body} do
+    ready(body)
+    %{player: player, identity: identity} = state = :sys.get_state(body)
+
+    # 回调反例：只让这一条命令携带错误的 epoch，真实执行进程仍向原 Player 请求上下文。
+    stale = %{identity | session_epoch: identity.session_epoch - 1}
+    command = %{id: :stale, verb: :place, coord: {6, 64, 10}, material: @stone, tool_id: 1}
+    {:noreply, _} = Body.handle_cast({:command, command}, %{state | identity: stale})
+
+    assert_receive {:npc_world_result, :stale, {:error, :invalid_state}, nil}
+    assert {:ok, _} = Player.tool_context(player, identity)
+  end
+
   @tag :idle
   @tag supply: %{11 => 1024}
   test "a World call queued when the session's Player ends is rejected and the Body claims again",

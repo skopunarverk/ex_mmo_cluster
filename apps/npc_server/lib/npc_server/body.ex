@@ -25,7 +25,8 @@ defmodule NpcServer.Body do
   经 `start/2` 起的 Body 以 cid 登记在 `NpcServer.Names`（重复键 Registry，崩溃重启后在 init 里重新登记），
   注册表 `NpcServer.Registry` 据此找到在跑的 Body。
   调用可能长时间阻塞，由本进程旁的 FIFO 执行进程承担，Body 继续送帧；意图的到达时刻（`received_us`）在受理命令时冻结。
-  执行进程对世界调用的退出只判一件事：会话的 Player 已退出 → `:session_lost`；否则照常退出，由监督者重启 Body。
+  执行进程遇到调用退出或意图上下文拒绝 `:invalid_state` 时，只有原 Player 已退出才报 `:session_lost`；
+  否则保留领域拒因，调用超时报 `:world_timeout`，其余退出由监督者重启 Body。
   余额的真值在 World，这里按 Intent 的补发规则（与 Gate 给玩家补发余额同一条）在世界事务之后重取一份。
 
   施法（`cast_spell` / `cancel_cast`）与玩家同一个角色 owner 入口 `Player.cast_spell/5`，不经 Intent（前摇是 Player 的
@@ -2069,10 +2070,16 @@ defmodule NpcServer.Body do
   defp execute(session, {kind, request} = intent, ingress) do
     case prefab_gate(session, intent) do
       :ok ->
-        {result, refresh} = Intent.run(session, intent, ingress)
+        case Intent.run(session, intent, ingress) do
+          # tool_context 对已退休的 owner 也回 invalid_state。只判这次排队时的 Player，
+          # 当前会话由 Body 的 DOWN 监视独立维护，不能因旧请求失败而重置新会话。
+          {{:error, :invalid_state} = error, false} ->
+            {if(player_running?(session.player), do: error, else: {:error, :session_lost}), nil}
 
-        {outcome(intent, result),
-         if(refresh, do: World.material_balances(session.world_ref, session.cid))}
+          {result, refresh} ->
+            {outcome(intent, result),
+             if(refresh, do: World.material_balances(session.world_ref, session.cid))}
+        end
 
       {:error, reason} = error ->
         log_rejected(session.cid, request.request_id, "kind=#{kind}", reason)

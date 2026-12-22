@@ -172,6 +172,7 @@ defmodule NpcServer.NpcCastWorldTest do
       start_supervised!(
         {World,
          source: VoxelRegion.TestSupport.Source,
+         world_profile: VoxelRegion.TestSupport.isolated_profile(),
          root: root,
          observer: self(),
          name: :npc_cast_world,

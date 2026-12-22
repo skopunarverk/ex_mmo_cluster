@@ -5,7 +5,8 @@ defmodule NpcServer.NpcWorld do
   @moduledoc """
   只测试：build、gather 与 Settler 的集成 / 浸泡用例共用的真实世界夹具（npc_build_test、npc_gather_test、npc_settler_test、
   npc_settler_soak_test）。真实 `VoxelRegion.World`（文件世界 + 属性目录 + prefab 结构 LOD）、真实 Scene / Player /
-  P1 NIF、真实 `Session.Claims`；NPC 的 Body 起在测试自己的 DynamicSupervisor 下（崩溃即按 transient 重启）。
+  P1 NIF、真实 `Session.Claims`；每个文件世界独占角色账本，启动记忆用的 Repo 不改变材料与施法结算。
+  NPC 的 Body 起在测试自己的 DynamicSupervisor 下（崩溃即按 transient 重启）。
 
   世界是作者写入的平地（世界 y ≤ 63 实心，石料 11），x、z 各 −64..127。属性目录：材料 0..23 同一组基础属性
   （HP 100、防御 2），一把镐（tool 1：伤害 30 − 2 = 28，一格石料 4 击；射程 6 米、间隔 0.5 秒）；生产材料缺省只有石料
@@ -97,6 +98,7 @@ defmodule NpcServer.NpcWorld do
       start_supervised!(
         {World,
          root: root,
+         world_profile: VoxelRegion.TestSupport.isolated_profile(),
          name: :npc_fixture_world,
          property_catalog_path: catalog,
          prefab_catalog_path: Path.join(root, "prefabs"),

@@ -939,8 +939,10 @@ defmodule NpcServer.NpcLifeTest do
     {fixture, _body, cid} =
       start(DataService.NpcMemory, %{clock: fn -> Agent.get(clock, & &1) end})
 
-    damage(fixture.world, cid, 1, {4, 64, 8})
-    damage(fixture.world, cid, 2, {5, 64, 8})
+    # 本地账本每次各有供料、放置、受损三笔。按真实受损回执逐条核对记忆。
+    {:ok, first_seq} = damage(fixture.world, cid, 1, {4, 64, 8})
+    {:ok, second_seq} = damage(fixture.world, cid, 2, {5, 64, 8})
+    assert {first_seq, second_seq} == {3, 6}
 
     NpcWorld.await(fn ->
       {:ok, s} = Life.observe(cid)
@@ -952,8 +954,12 @@ defmodule NpcServer.NpcLifeTest do
 
     # 两条经历封在一个片段里，retain 时各成一份文档，正文各带时刻前缀。
     assert_receive {:retain_started, worker, [first, second]}, 5000
-    assert first["text"] =~ ~r/^At \S+ \(UTC\), .*transaction 3/
-    assert second["text"] =~ ~r/^At \S+ \(UTC\), .*transaction 6/
+
+    assert first["text"] =~
+             ~r/^At \S+ \(UTC\), .*damaged .* at \(4, 64, 8\), material 11, .* \(transaction #{first_seq}\)/
+
+    assert second["text"] =~
+             ~r/^At \S+ \(UTC\), .*damaged .* at \(5, 64, 8\), material 11, .* \(transaction #{second_seq}\)/
 
     assert [%{"episodes" => [_, _]}] =
              DataService.NpcMemory.get(cid, "life", "state")["fragments"]

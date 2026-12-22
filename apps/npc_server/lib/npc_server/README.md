@@ -8,6 +8,10 @@
 ## 模块
 
 - `Body` 接正式 Session/Player，产生观察并把动作交给 authority；自己维护会话（丢失后重新 claim）。
+  排队意图收到 `invalid_state` 时按受理时的 Player 判活。仅确认该进程已退出才报 `session_lost`，
+  存活或判活不明时保留原拒因。重新 claim 仍由当前 Player 的监视器驱动，旧请求不重投。
+  [Process.alive?/1](https://hexdocs.pm/elixir/Process.html#alive?/1) 只适用于本地进程，跨节点沿用
+  `Player.running?/1`。回归见 `npc_body_world_test` 的旧身份与排队期间退出两例。
   正式生成入口 `Body.start/2`：名字即永久身份（`CharacterStore.ensure_npc/1`），阵营档案取 `Orgs.profile/1`，
   按 cid 登记在 `NpcServer.Names`。
 - `Registry` 是 NPC 注册表：运维登记一次（`npc_specs` 表，`DataService.NpcSpecs`），节点重启后由 NPC 正式监督树的常驻

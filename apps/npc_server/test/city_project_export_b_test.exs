@@ -24,6 +24,12 @@ defmodule NpcServer.CityProjectExportBTest do
 
   @voxim_cv "4e3884197a1eb247"
 
+  # 单跑也必须经共享角色账本扣料，冷重启只从 World 恢复空间状态与完工回执。
+  setup_all do
+    MmoTest.Database.start!()
+    :ok
+  end
+
   setup do
     catalog_source =
       Path.expand(
