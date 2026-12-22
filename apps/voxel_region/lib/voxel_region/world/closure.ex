@@ -75,7 +75,6 @@ defmodule VoxelRegion.World.Closure do
       {:volley_step, 3},
       {:authorize_cast, 4},
       {:check_cast, 4},
-      {:aim_cast, 4},
       {:prepare_beacon, 4},
       {:commit_beacon, 4},
       {:burst_shockwave_candidates, 8},
@@ -482,16 +481,6 @@ defmodule VoxelRegion.World.Closure do
   defp seeds(state, {:authorize_cast, key, actor, request}),
     do: pending_cast(state, key, actor, request)
 
-  # 第 k 步检查（设计 v2.11 W1）同出手：按当时射线重判，读同一施法域与飞行走廊。
-  # 仅贴面需要重新求交。转向不读飞行走廊或感知场。
-  defp seeds(state, {:aim_cast, key, actor, _request}) do
-    case Casting.authorized_pending(state, key, actor) do
-      %{checked: %{effect: %{aim_eye: _, kind: :structure} = effect}} when not is_map_key(effect, :index) ->
-        magic(state, actor)
-      _ -> :none
-    end
-  end
-
   defp seeds(state, {:check_cast, key, actor, request}),
     do: pending_cast(state, key, actor, request)
 
@@ -534,7 +523,7 @@ defmodule VoxelRegion.World.Closure do
   defp pending_cast(state, key, actor, request) do
     with %{} = pending <- Casting.authorized_pending(state, key, actor),
          {[], magic_keys, ids} <- magic(state, actor) do
-      # 与结算同一份当前 actor / 方向（`refresh_pending/3`），走廊与出手时的预测同源。
+      # 与结算同一份当前 actor 和起手方向，走廊与出手时的预测同源。
       pending = Casting.refresh_pending(pending, actor, request)
 
       exact =

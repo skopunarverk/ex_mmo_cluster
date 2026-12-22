@@ -175,7 +175,7 @@ defmodule SceneServer.Movement.CastActionTest do
     refute_received {:player_spell_request, _, _, {:prepare_cast, _, _, _, _}}
   end
 
-  test "授权冻结当前位置和瞄准；重复到期不重复释放，之后取消返回已释放", c do
+  test "旧改向包幂等，授权刷新位置并保留起手瞄准；重复到期不重复释放，之后取消返回已释放", c do
     {:noreply, s} = Player.handle_call({:spell, c.id, c.request, %{}}, c.from, c.state)
     assert_receive {:player_spell_request, _, _, {:prepare_cast, key, _, _, _}}
 
@@ -188,15 +188,14 @@ defmodule SceneServer.Movement.CastActionTest do
 
     aim = %{c.request | action: 3, program: <<>>, direction: {0.0, 1.0, 0.0}}
     {:reply, {:ok, :controlled}, s} = Player.handle_call({:spell, c.id, aim, %{}}, c.from, s)
-    assert_receive {:aim_cast, ^key, %{cid: 10}, update}
-    assert update.direction == aim.direction
-    assert update.program == c.request.program
+    refute_received {:aim_cast, _, _, _}
+    assert s.action.request == c.request
     s = %{s | state: %{position: {4.0, 5.0, 6.0}, yaw: 0, grounded: 1}}
     {:noreply, s} = Player.handle_info({:release_cast, key}, s)
     assert_receive {:authorize_cast, ^key, actor, request}
     assert actor.eye == {4.0, 5.6, 6.0}
     assert actor.coherence_factor == 1.0
-    assert request.direction == {0.0, 1.0, 0.0}
+    assert request.direction == c.request.direction
 
     assert {:reply, {:error, :already_released}, _} =
              Player.handle_call({:spell, c.id, %{c.request | action: 2}, %{}}, c.from, s)

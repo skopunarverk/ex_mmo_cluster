@@ -358,7 +358,8 @@ defmodule VoxelRegion.MagicWindupWorldTest do
   # 冷页施放夹具：角色站在 x = -40（位于非活动页 {-1, 0, 0}），射程 30 m 真实伸入冷页 {-2, 0, 0}，
   # 验证精确 L0 施法闭包在真正触达冷页时会先挂起装页，再开始前摇或按失败收尾。
   defp cold_cast_actor_and_request(c) do
-    {:ok, _} = World.apply_edits(c.w, [{{-40, 0, 0}, @stone}])
+    # -40 在已驻留的 -1 页。-66 使射程内的 -2 页确有持久行，避免已知空页直接标记驻留。
+    {:ok, _} = World.apply_edits(c.w, [{{-40, 0, 0}, @stone}, {{-66, 0, 0}, @stone}])
     _ = funded(c)
 
     actor =

@@ -193,6 +193,21 @@ defmodule VoxelRegion.WorldThermalMountTest do
     assert Map.keys(observe(c.w).structures) == [{birth, 0}]
   end
 
+  test "无脚下热沉也可安装，废热记账不写入空气", c do
+    id = publish(c, true)
+    granted = charge(c)
+    assert {:ok, _} = World.apply_edit(c.w, {1, 0, 0}, 0)
+    assert {:ok, _} = place(c, id, @plate, 1)
+    thermal = observe(c.w).thermal
+    assert thermal.cast_waste_j > 0
+
+    assert_in_delta granted - balance(c.w),
+                    thermal.structure_created_mj + thermal.cast_waste_j * 1000,
+                    1.0e-6
+
+    refute Map.has_key?(thermal.sources, {1, 0, 0})
+  end
+
   test "角色和热术覆盖范围都须准入，拒绝不留材料或能量变化", c do
     id = publish(c, true)
     granted = charge(c)

@@ -3687,13 +3687,9 @@ defmodule SceneServer.Movement.Player do
       {2, %{key: ^key}} ->
         {:reply, {:ok, :controlled}, interrupt_spell(state, :interrupted_cancelled)}
 
-      {3, %{key: ^key} = action} ->
-        # 控制请求只更新当前动作的方向，不替换程序和目标。
-        next = %{action | request: %{action.request | direction: request.direction}}
-        with {:ok, actor} <- spell_context(state) do
-          send(state.authority_ref, {:aim_cast, key, actor, next.request})
-        end
-        {:reply, {:ok, :controlled}, %{state | action: next}}
+      {3, %{key: ^key}} ->
+        # 兼容旧客户端的前摇改向包，起手后瞄准已冻结。
+        {:reply, {:ok, :controlled}, state}
 
       {_, _} ->
         {:reply, {:error, :already_released}, state}

@@ -473,6 +473,36 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     end
   end
 
+  test "前摇中天顶新增屋檐，出手拒绝且不扣能", c do
+    fund(c, 1_000_000, 1_000_000)
+    before = energy(c)
+    rain = Enum.find(Catalog.load(@catalog).presets, &(&1.id == "fire_rain"))
+    request = request(c, @ground_micro, rain.program, [])
+    actor = Map.merge(c.a, %{received_us: 2_000_000, clock_node: node()})
+    task = Task.async(fn -> World.spell_intent(c.w, actor, request) end)
+    await(fn -> Map.has_key?(observe(c.w).casts, @cid) end)
+    {:ok, _} = World.apply_edits(c.w, [{{1, 3, 1}, @stone}])
+    {:ok, current} = Actor.tool_context(actor.player, actor.identity)
+    send(c.w, {:authorize_cast, {actor.identity, request.client_intent_seq}, current, request})
+    assert {:error, :cast_obstructed} = Task.await(task)
+    assert energy(c) == before
+    assert observe(c.w).casts == %{}
+  end
+
+  test "天顶通路受阻仍可报价，施放在起手拒绝且不进入前摇", c do
+    fund(c, 1_000_000, 1_000_000)
+    {:ok, _} = World.apply_edits(c.w, [{{1, 3, 1}, @stone}])
+    rain = Enum.find(Catalog.load(@catalog).presets, &(&1.id == "fire_rain"))
+    seq = World.seq(c.w)
+
+    assert {:ok, %{caster: quote}} =
+             spell(c, @ground_micro, rain.program, action: 0, at: 1_500_000)
+
+    assert quote.quote_j > 0 and quote.rejects == []
+    assert {:error, :cast_obstructed} = spell(c, @ground_micro, rain.program, at: 2_000_000)
+    assert World.seq(c.w) == seq
+  end
+
   test "连施锚复用无质量光弹：两次独立提交，余次不重开读条，重复定时消息无效", c do
     c = restart(c, timer_observer: self())
     fund(c, 1_000_000, 1_000_000)
@@ -872,7 +902,9 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     request = request(c, micro, bytes, [])
     request = if direction, do: %{request | direction: direction}, else: request
     actor = Map.merge(c.a, %{received_us: at, clock_node: node()})
-    assert {:ok, %{outcome: nil}} = VoxelRegion.TestSupport.spell(c.w, actor, request)
+
+    assert {:ok, %{outcome: nil}} =
+             VoxelRegion.TestSupport.spell(c.w, actor, request, {-1.0, 0.0, 0.0})
 
     assert_receive {:canonical_delta,
                     %{transaction: %{casts: %{@cid => %{live: 0, outcome: 0}}} = txn}},
@@ -1640,6 +1672,29 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     head <> <<2, 400::16, 600::16, 50::16>> <> tail
   end
 
+  for {view, eye} <- [贴面: {2.5, 1.0001, 2.5}, 斜向掠过地面: {0.5, 1.4, 0.5}, 远距俯瞰: {0.5, 5.5, 0.5}] do
+    test "〈附〉#{view}时前摇微移不误判自遮挡，落点与起手一致", c do
+      fund(c, 1_000_000, 1_000_000)
+      subscribe(c)
+      eye = unquote(Macro.escape(eye))
+      request = request(c, @ground_micro, legal!(plate()), [])
+      actor = Map.merge(c.a, %{eye: eye, received_us: 2_000_000, clock_node: node()})
+      request = %{request | direction: aim(actor, @ground_micro)}
+      :ok = GenServer.call(c.a.player, {:eye, put_elem(eye, 0, elem(eye, 0) + 0.001)})
+
+      assert {:ok, %{outcome: nil}} =
+               VoxelRegion.TestSupport.spell(c.w, actor, request, {0.0, 1.0, 0.0})
+
+      assert_receive {:canonical_delta,
+                      %{transaction: %{casts: %{@cid => %{site_kind: 1, site_pos: {x, y, z}}}}}},
+                     5000
+
+      assert_receive {:canonical_delta, %{transaction: %{structures: entries}}}, 5000
+      assert [%{rest: {^x, y1, ^z}}] = Map.values(entries)
+      assert_in_delta y1, y + 0.05, 1.0e-9
+    end
+  end
+
   test "§11.3 #7 板的半厚在世界 y 轴：〈附〉贴地面顶面时中心高出顶面 size3（50 mm），贴墙的 z 面时离墙 size2（600 mm）", c do
     fund(c, 1_000_000, 1_000_000)
     subscribe(c)
@@ -1872,11 +1927,6 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     original = observe(c.w).casts[@cid]
     assert original.aim == {-1.0, 0.0, 0.0}
     assert original.site_kind == 0
-    aim = {0.0, 0.0, 1.0}
-    send(c.w, {:aim_cast, key, a, %{request | direction: aim}})
-    await(fn -> observe(c.w).casts[@cid].aim == aim end)
-    assert observe(c.w).casts[@cid] == %{original | aim: aim}
-
     log = info_log(fn -> commit(c) end)
     assert_receive {:windup_disrupted, ^key, first}, 1_000
     # 第 1 拍：0.02 × 100 × (1 − 1/3)² × 0.5 s = 0.4444。

@@ -38,6 +38,16 @@ defmodule VoxelRegion.MagicP2CWorldTest do
              MmoContracts.ServerTime.server_us({Clock, c.clock}) + 600_000_000
   end
 
+  test "离地后继续供能，落在细化地板上仍保持同一条链", c do
+    build(c, c.a, "sustained_lamp", @forward)
+    :ok = GenServer.call(c.a.player, {:pose, {0.5, 3.5, 0.5}, {0.5, 2.0, 0.5}})
+    assert tick(c).structure_feed_mj == 500_000
+    floor = VoxelRegion.Prefab.encode(%{cells: for(y <- 0..7, do: {{4, y, 4}, 15}), children: []})
+    assert {:ok, definition} = World.publish_prefab(c.w, c.a, floor)
+    assert {:ok, _} = World.place_prefab(c.w, definition, {0, 8, 0}, 0)
+    assert tick(c).structure_feed_mj == 1_000_000
+  end
+
   test "灯持续供能，冷恢复续扣，超距永久断链并自然衰竭", c do
     id = build(c, c.a, "sustained_lamp", @forward)
     initial = balance(c, c.a)
@@ -128,6 +138,8 @@ defmodule VoxelRegion.MagicP2CWorldTest do
                protection: <<>>,
                structures: Codec.encode_structures(snap.structures),
                casts: <<>>,
+               volleys: <<>>,
+               shard_id: 0,
                structure_states: <<>>,
                bursts: <<>>
              })

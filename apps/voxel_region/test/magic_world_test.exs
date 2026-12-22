@@ -109,7 +109,7 @@ defmodule VoxelRegion.MagicWorldTest do
         start(c.root)
       )
 
-  defp actor(cid \\ @cid, eye \\ {0.5, 2.5, 0.5}, feet \\ {0.5, 1.0, 0.5}) do
+  defp actor(cid \\ @cid, eye \\ {0.5, 2.5, 0.5}, feet \\ {0.5, 1.0, 0.5}, extra \\ %{}) do
     a = %{
       cid: cid,
       gate: self(),
@@ -121,6 +121,7 @@ defmodule VoxelRegion.MagicWorldTest do
       controller: :player
     }
 
+    a = Map.merge(a, extra)
     Map.put(a, :player, start_supervised!({Actor, a}, id: make_ref()))
   end
 
@@ -429,7 +430,7 @@ defmodule VoxelRegion.MagicWorldTest do
     assert_in_delta cast.plan.checkpoint_s, hd(sample("draw_1mj")["steps"])["adjust_s"], 1.0e-6
 
     :ok = GenServer.call(c.a.player, {:coherence, 1.0})
-    check(c, cast, 1_000_000)
+    check(c, %{cast | request: %{cast.request | direction: {0.0, 1.0, 0.0}}}, 1_000_000)
     key = cast.key
     assert_receive {:cast_checked, ^key, :continue}
     refute_received {_, {:ok, _}}
@@ -592,13 +593,24 @@ defmodule VoxelRegion.MagicWorldTest do
     assert {:ok, %{outcome: nil, fail_step: 0}} = spell(c, @leaf_micro, program("lamp"), at: 2_000_000)
   end
 
-  # 回归（2026-12-19 浮空岛 Galaxia 施法全部被拒 :no_footing）：
-  # 站在浮空岛高空（主世界 Y ≈ 3029 m 为纯空气）时：
-  # 1. 悬空未带外部实体域落脚点 -> 仍拒 :no_footing（保持腾空禁施法规则）；
-  # 2. 浮空岛实体块且岛内无保护区（World.footing_at 返回 writable: true）-> 施法成功、建出结构、废热精确记入 cast_waste_j 且不向主世界空气格写空热源；
-  # 3. 浮空岛实体块但位于岛内 :reserved 保护区（writable: false）-> 精确拒 :protected_region（而非误报 :no_footing）；
-  # 4. 主世界 3 km 正下方地面保护区绝不向上穿透至浮空岛。
-  test "浮空岛高空施法：腾空拒 :no_footing，踏实非保护块成功且总账闭合，岛内保护区拒 :protected_region", c do
+  test "取能锁定表面，轻微位移和授权包转向不改目标", c do
+    cast = prepare(c, @stone_micro, program("draw_1mj"), 1_000_000)
+    :ok = GenServer.call(c.a.player, {:pose, {0.501, 2.5, 0.5}, c.a.feet})
+    authorize(c, cast, 1_000_000, %{cast.request | direction: {-1.0, 0.0, 0.0}})
+    assert {:ok, %{outcome: nil}} = reply(cast)
+  end
+
+  for {cell, reason} <- [{{1, 2, 0}, :cast_obstructed}, {{2, 1, 0}, :stale_target}] do
+    test "前摇中改动 #{inspect(cell)} 精确拒绝 #{reason}", c do
+      cast = prepare(c, @stone_micro, program("draw_1mj"), 1_000_000)
+      {:ok, _} = World.apply_edits(c.w, [{unquote(Macro.escape(cell)), @stone}])
+      authorize(c, cast, 1_000_000)
+      assert {:error, unquote(reason)} = reply(cast)
+      assert energy(c) == 0.0
+    end
+  end
+
+  test "浮空岛开放广场不受地面投影限制，大教堂保护区仍拒绝施法", c do
     fund(c, 1_000_000, 1_000_000)
 
     island_root = Path.join(c.root, "galaxia")
@@ -626,7 +638,6 @@ defmodule VoxelRegion.MagicWorldTest do
     # 主世界正下方地面 (0, 0, 0) 设为 :reserved，验证主世界 2D 保护区不向上穿透到 3008 m 高空浮空岛
     {:ok, _} = World.author_regions(c.w, [%{holder: :reserved, min: {-1, -1}, max: {1, 1}}])
 
-    anchor = {0, 3008, 0}
     open_local_feet = {0.5, 21.0, 0.5}
     open_main_feet = {0.5, 3029.0, 0.5}
     open_main_eye = {0.5, 3030.5, 0.5}
@@ -644,20 +655,17 @@ defmodule VoxelRegion.MagicWorldTest do
     assert {:error, :no_footing} =
              World.footing_at(island, %{cid: @cid}, {0.5, 25.0, 0.5})
 
-    # 2. 高空腾空（无 floating_island_foot）仍被拒绝为 :no_footing
-    air_actor = actor(@cid, open_main_eye, open_main_feet)
+    # 岛上可写不授权主世界的受保护目标。
+    island_actor = actor(@cid, c.a.eye, c.a.feet, %{floating_island_foot: %{writable: true}})
 
-    assert {:error, :no_footing} =
-             spell(%{c | a: air_actor}, @leaf_micro, program("lamp"),
-               scout: c.a,
-               direction: {0.0, 0.0, 1.0},
-               at: 3_000_000
-             )
+    assert {:error, :protected_region} =
+             spell(%{c | a: island_actor}, {4, 7, 4}, program("draw_1mj"), at: 3_000_000)
 
     # 3. 浮空岛大教堂 :reserved 保护区拒绝为 :protected_region（而非 :no_footing）
     reserved_actor =
-      actor(@cid, reserved_main_eye, reserved_main_feet)
-      |> Map.put(:floating_island_foot, %{material: @stone, main_cell: {10, 3028, 0}, writable: false})
+      actor(@cid, reserved_main_eye, reserved_main_feet, %{
+        floating_island_foot: %{material: @stone, main_cell: {10, 3028, 0}, writable: false}
+      })
 
     assert {:error, :protected_region} =
              spell(%{c | a: reserved_actor}, @leaf_micro, program("lamp"),
@@ -672,8 +680,9 @@ defmodule VoxelRegion.MagicWorldTest do
     before_created_mj = Map.get(before.thermal, :structure_created_mj, 0)
 
     open_actor =
-      actor(@cid, open_main_eye, open_main_feet)
-      |> Map.put(:floating_island_foot, %{material: @stone, main_cell: {0, 3028, 0}, writable: true})
+      actor(@cid, open_main_eye, open_main_feet, %{
+        floating_island_foot: %{material: @stone, main_cell: {0, 3028, 0}, writable: true}
+      })
 
     assert {:ok, %{outcome: nil, fail_step: 0, caster: caster}} =
              spell(%{c | a: open_actor}, @leaf_micro, program("lamp"),
@@ -690,6 +699,21 @@ defmodule VoxelRegion.MagicWorldTest do
     assert created_delta_mj > 0
     assert_in_delta created_delta_mj / 1000.0 + waste_delta_j, caster.spent_j, 1.0e-3
     refute Map.has_key?(after_state.thermal.sources, {0, 3028, 0})
-    _ = anchor
+
+    # 〈聚〉的手边点和〈探〉的脚点同属岛上自身空域。
+    catalog = VoxelRegion.Magic.Catalog.load(@catalog)
+
+    results =
+      for {id, at} <- [{"gather_50kj", 6_000_000}, {"sense_heavy_ore", 7_000_000}] do
+        preset = Enum.find(catalog.presets, &(&1.id == id))
+
+        spell(%{c | a: open_actor}, @leaf_micro, preset.program,
+          scout: c.a,
+          direction: {0.0, 0.0, 1.0},
+          at: at
+        )
+      end
+
+    assert [{:ok, %{outcome: nil}}, {:ok, %{outcome: nil, prospect: _}}] = results
   end
 end

@@ -11,7 +11,7 @@ defmodule VoxelRegion.World.Casting do
   1. **入口**（`prepare_spell/4`）：目录 digest → `Program.diagnose_ir/2`（字节层与签名层，唯一信任边界）→ 作用面
      （眼睛射线、形成位置、形成距离）→ 按当时的施放处读数 `Cost.quote_structure/3`。
      - action 0 报价：限频（`quotas.quotes_per_caster_per_s`），回 0x83 v2 全字段；数值检查违规只置 `rejects`。
-     - action 1 施放：再校验间隔、脚下、作用对象与地块权限；数值检查违规即拒绝 `{:rejects, [检查名]}`，不进前摇。
+     - action 1 施放：再校验间隔、作用对象与地块权限；数值检查违规即拒绝 `{:rejects, [检查名]}`，不进前摇。
   2. **前摇开始**（`begin_cast/7`）：广播 live = 1 的施放记录（每步带 `part_index`），按当时的 Ω_eff 与可用资金预判
      中断步 k，把 `{:cast_prepared, key, %{windup_s, checkpoint_s}}` 发给 Player。Player 是前摇计时器的唯一 owner
      （落地稿 D7）：有 k 时计时器设在 t_k = Σ_{i≤k}(T_adj + T_inj)，否则设在前摇终点。
@@ -46,11 +46,11 @@ defmodule VoxelRegion.World.Casting do
   - 中断（outcome 1，`:interrupted_omega` / `:interrupted_energy`）：扣第 1..k 步累计支出（付到耗尽为止），全部支出落在
     形成位置（〈握〉〈取〉为手边点所在格，〈附〉为目标格），按 `release_heat_fraction` 一份作为有限热源、其余计入辐射账；
     该格不是未细分热节点或施法者不可写（他人保护区）时全部计入辐射账（W7）。
-  - 〈取〉建成（outcome 0）：石储能减少、施法者得 η·ΔE、构型损耗作为有限热源留在脚下（`cast_waste_j`，W7 末句）。
+  - 〈取〉建成（outcome 0）：石储能减少、施法者得 η·ΔE、构型损耗记入 `cast_waste_j`。
   - 结构建成（outcome 0，切片 4c，决策稿 `2026-11-26-p1-closure-slices4-8.md` §4.1）：扣报价 `total_mj`；按形成锚与〈投〉
     求物理体（`World.Structures.launch/7`，弹道预测到报价推导的预计飞行时长为止、`body/5`），`Structure.new({seq, 0}, 组, 报价, commit_tick)` 放进
-    `thermal.structures`；物理能量（E_op + E_th0 + 动能）记 `structure_created_mj`，构型损耗（总价 − 物理能量）作为有限热源
-    留在脚下（`cast_waste_j`）。施放记录 live 0 与结构记录 live 1 在**同一笔**事务里。
+    `thermal.structures`；物理能量（E_op + E_th0 + 动能）记 `structure_created_mj`，构型损耗记入 `cast_waste_j`，制冷排热记入 `cast_cold_reject_j`。
+    仅脚下有可写热宏格时才沉积这两笔热量。施放记录 live 0 与结构记录 live 1 在**同一笔**事务里。
   - 准入（切片 7，决策稿 §7）：前摇开始、第 k 步检查与出手各经 `World.MagicAdmission.admit/3` 判一次（每施法者结构与飞行
     上限、醒着的热节点上限、分区飞行名额、分区预算与 NPC 配额），拒绝为 `:structure_quota`、`:flight_quota`、
     `:region_budget`，不扣能。施法快照必须带 `controller`（`:player | :npc`，由 Player 按入场时声明的角色 kind 给出）。
@@ -66,7 +66,7 @@ defmodule VoxelRegion.World.Casting do
   施法者状态（QUIC 接纳与显式状态请求）时提交一次性开户充能。
   """
   require Logger
-  alias VoxelRegion.{Access, AnimaField, Damage}
+  alias VoxelRegion.{Access, AnimaField, Damage, MechanismVector}
   alias VoxelRegion.Magic.{Cost, Momentum, Program, Structure}
 
   alias VoxelRegion.World.{
@@ -661,7 +661,8 @@ defmodule VoxelRegion.World.Casting do
     with false <- Map.has_key?(state.pending_casts, actor.cid),
          {:ok, checked, next} <- check_cast(state, actor, request, program),
          quote = spell_quote(next, actor, program, checked.effect),
-         :ok <- numeric_checks(quote) do
+         :ok <- numeric_checks(quote),
+         true <- clear_path?(next, actor, checked.effect, :prepare) || {:error, :cast_obstructed} do
       begin_cast(next, from, actor, request, program, checked, quote)
     else
       true -> reject(state, actor, request, :prepare, :cast_too_soon)
@@ -714,7 +715,7 @@ defmodule VoxelRegion.World.Casting do
       origin: hand_point(actor, request)
     }
 
-    {record, state} = cast_pose(record, state, effect, request)
+    record = cast_pose(record, effect, request)
     state = if record.site_kind == 2, do: Volley.cancel(state, actor.cid, :replaced), else: state
     case commit_casts(state, {:character, actor.cid}, %{actor.cid => record}) do
       {:ok, next} ->
@@ -729,7 +730,7 @@ defmodule VoxelRegion.World.Casting do
             "steps=#{inspect(Enum.map(record.steps, &{&1.part_index, &1.adjust_s, &1.inject_s}))}"
         )
 
-        # `checked`：前摇开始时的作用面、脚下与施法间隔准入，取消结账（`cancel_pending_cast/4`）沿用它，不再求射线。
+        # `checked`：前摇开始时的作用面与施法间隔准入，取消结账（`cancel_pending_cast/4`）沿用它，不再求射线。
         # `windup_dose` / `disrupted`：施法者处累计的干预扰乱量与是否已通知 Player（`World.Structures` 在热提交拍写入）。
         pending = %{
           record: record,
@@ -753,42 +754,16 @@ defmodule VoxelRegion.World.Casting do
   end
 
   @no_site {0.0, 0.0, 0.0}
-  defp cast_pose(record, state, effect, request) do
-    {kind, site, normal, state} =
+  defp cast_pose(record, effect, request) do
+    {kind, site, normal} =
       case effect do
-        %{target_cell: _, center: _} -> {2, Volley.target(effect), {0.0, 1.0, 0.0}, state}
-        %{kind: :structure, aim_eye: eye, target: target} ->
-          case Structures.surface_hit(state, eye, request, state.magic) do
-            {{point, normal, hit}, next} ->
-              if Damage.key(hit) == Damage.key(target),
-                do: {1, point, normal, next}, else: {0, @no_site, @no_site, next}
-            {nil, next} -> {0, @no_site, @no_site, next}
-          end
-        _ -> {0, @no_site, @no_site, state}
+        %{target_cell: _} -> {2, Volley.target(effect), {0.0, 1.0, 0.0}}
+        %{kind: :structure, site: site, normal: normal} -> {1, site, normal}
+        _ -> {0, @no_site, @no_site}
       end
 
-    aim = VoxelRegion.MechanismVector.scale(request.direction, 1.0 / VoxelRegion.MechanismVector.norm(request.direction))
-    {Map.merge(record, %{aim: aim, site_kind: kind, site_pos: site, site_normal: normal}), state}
-  end
-
-  def update_aim(state, key, actor, request) do
-    case authorized_pending(state, key, actor) do
-      nil -> state
-      pending ->
-        pending = refresh_pending(pending, actor, request)
-        effect = pending.checked.effect
-        effect = case effect do
-          %{kind: :structure, aim_eye: _} when not is_map_key(effect, :index) -> %{effect | aim_eye: actor.eye}
-          _ -> effect
-        end
-        {record, state} = cast_pose(pending.record, state, effect, pending.request)
-        if record == pending.record do
-          state
-        else
-          {:ok, next} = commit_casts(state, {:character, actor.cid}, %{actor.cid => record})
-          put_in(next.pending_casts[actor.cid], %{pending | record: record})
-        end
-    end
+    aim = MechanismVector.scale(request.direction, 1.0 / MechanismVector.norm(request.direction))
+    Map.merge(record, %{aim: aim, site_kind: kind, site_pos: site, site_normal: normal})
   end
 
   defp elapsed_through(quote, k),
@@ -805,13 +780,11 @@ defmodule VoxelRegion.World.Casting do
     end
   end
 
-  @doc "检查或出手时以 Player 送来的当前 actor 与方向更新待施放（射线、施法域与 Ω_eff 都按这一刻求）。"
-  def refresh_pending(pending, actor, request),
-    do: %{
-      pending
-      | actor: Map.merge(pending.actor, actor),
-        request: %{pending.request | direction: request.direction}
-    }
+  @doc "只刷新角色权威状态。离岛后清除可选落脚信息，授权消息不再改变起手请求。"
+  def refresh_pending(pending, actor, _request) do
+    current = pending.actor |> Map.delete(:floating_island_foot) |> Map.merge(actor)
+    %{pending | actor: current}
+  end
 
   @doc """
   取消或打断待施放（设计 §5.5 打断行、§14.0 Q6；决策稿 §6.1、Q6-1、Q6-4）。`k` 是 Player 按前摇已流逝时间与已广播步长
@@ -890,11 +863,13 @@ defmodule VoxelRegion.World.Casting do
     %{actor: actor, request: request, program: program} = pending
     phase = if through, do: :checkpoint, else: :release
 
-    case check_cast(state, actor, request, program) do
+    case check_cast(state, actor, request, program, pending.checked.effect) do
       {:error, reason} ->
         settle_rejected(state, pending, phase, reason)
 
       {:ok, checked, next} ->
+        {foot, next} = optional_foot_sink(next, actor)
+        checked = %{checked | foot: foot}
         quote = spell_quote(next, actor, program, checked.effect)
         funding = cast_funding(next, actor.cid, checked.effect)
         steps = if through, do: Enum.take(quote.steps, through), else: quote.steps
@@ -911,6 +886,9 @@ defmodule VoxelRegion.World.Casting do
         cond do
           quote.rejects != [] ->
             settle_rejected(next, pending, phase, {:rejects, reject_names(quote)}, checked.effect)
+
+          not clear_path?(next, actor, checked.effect, phase) ->
+            settle_rejected(next, pending, phase, :cast_obstructed, checked.effect)
 
           failure != nil ->
             settle_interrupted(next, pending, checked, quote, funding, failure)
@@ -953,7 +931,7 @@ defmodule VoxelRegion.World.Casting do
     end
   end
 
-  # 〈取〉建成：石减少 taken = 施法者取得 gained + 取能损耗（落在石格）；构型损耗作为有限热源留在脚下（cast_waste_j）。
+  # 〈取〉建成：石减少 taken = 施法者取得 gained + 取能损耗（落在石格）；构型损耗按可选热沉结算（cast_waste_j）。
   defp settle_draw(state, pending, checked, quote, funding) do
     %{draw: draw, balance_mj: balance_mj} = funding
     total_mj = quote.total_mj
@@ -983,7 +961,7 @@ defmodule VoxelRegion.World.Casting do
   end
 
   # 灵炁取用建成（〈聚〉球内按比例取，或〈取〉非蓄能石整宏格单格取）：取走 `draw.taken_mj`，施法者得
-  # `draw.gained_mj`（计入热账 `caster_anima_j`）、构型损耗作为有限热源留在脚下（`cast_waste_j`）；取用损耗回到
+  # `draw.gained_mj`（计入热账 `caster_anima_j`）、构型损耗按可选热沉结算（`cast_waste_j`）；取用损耗回到
   # 背景（场账整数 mJ `field_loss_radiated_mj`，与结构账 `anima_radiated_mj` 区分），写回时把回补兑现进
   # `field_background_j`。
   defp settle_anima_take(state, pending, checked, quote, funding) do
@@ -1059,7 +1037,7 @@ defmodule VoxelRegion.World.Casting do
   end
 
   # 〈改〉与独立〈链〉共用目标动作结算，提交前不改变原状态。
-  # 构型损耗与调整耗散合计扣施法者余额并计入脚下排热（`cast_waste_j`），目标结构不扣自身 E_op。
+  # 构型损耗与调整耗散合计扣施法者余额并计入废热（`cast_waste_j`），目标结构不扣自身 E_op。
   defp settle_adjust(before, pending, checked, quote, funding) do
     %{actor: actor, program: %Program{action: action}} = pending
     sid = checked.effect.target_structure_id
@@ -1108,7 +1086,7 @@ defmodule VoxelRegion.World.Casting do
     end
   end
 
-  # 〈探〉物理场感知结算：按权威脚点与半径扫描完整 XYZ 球域，全额扣减角色灵能并落脚下废热闭账，结果附于回复单播 48 帧。
+  # 〈探〉物理场感知结算：按权威脚点与半径扫描完整 XYZ 球域，全额扣减角色灵能并记废热闭账，结果附于回复单播 48 帧。
   defp settle_sense(before, pending, checked, quote, funding) do
     %{origin: origin, radius_m: radius, query: query} = checked.effect
 
@@ -1161,8 +1139,8 @@ defmodule VoxelRegion.World.Casting do
              true <- factor * state.magic.caster.resolution_omega >= sp(quote) || {:error, :omega},
              true <- funding.balance_mj >= quote.total_mj || {:error, :energy},
              :ok <- MagicAdmission.admit(state, actor, pending.program),
-             {:ok, foot, next} <- foot_target(state, actor),
-             :ok <- authorize_formation(next, actor, foot, effect) do
+             :ok <- authorize_formation(state, actor, effect) do
+          {foot, next} = optional_foot_sink(state, actor)
           checked = %{previous: session, session: session, foot: foot, effect: effect}
 
           case settle_structure(next, pending, checked, quote, funding) do
@@ -1198,8 +1176,9 @@ defmodule VoxelRegion.World.Casting do
          true <- kind == :indicator or quote.e_th0_mj > 0 or {:error, :invalid_thermal_host},
          nil <- Cost.staged_failure(quote, balance, resolution_eff(state, actor)),
          :ok <- MagicAdmission.admit(state, actor, program),
-         {:ok, foot, state} <- foot_target(state, actor),
-         :ok <- authorize_formation(state, actor, foot, %{cells: VoxelRegion.Magic.Semblance.span(body)}) do
+         :ok <-
+           authorize_formation(state, actor, %{cells: VoxelRegion.Magic.Semblance.span(body)}) do
+      {foot, state} = optional_foot_sink(state, actor)
       s = Structure.new(id, group, quote, Structures.commit_tick(state))
       entry = Structures.entry(s, body, quote)
       {thermal, _, _} = create_structure(state.thermal, foot, s, entry, quote)
@@ -1237,21 +1216,7 @@ defmodule VoxelRegion.World.Casting do
     %{actor: actor, request: request, program: %Program{groups: [group]} = program} = pending
     seq = state.seq + 1
 
-    launch_actor =
-      case Map.get(checked.effect, :aim_eye) do
-        nil -> actor
-        aim_eye -> %{actor | eye: aim_eye}
-      end
-
-    case Structures.launch(
-           state,
-           launch_actor,
-           request,
-           group,
-           checked.effect.target,
-           quote,
-           state.magic
-         ) do
+    case Structures.launch(state, actor, request, group, checked.effect, quote, state.magic) do
       {:ok, launch, state} ->
         body =
           Structures.body(
@@ -1479,7 +1444,7 @@ defmodule VoxelRegion.World.Casting do
           "voxel_spell seq=#{seq} cid=#{cid} request_id=#{request.request_id} kind=#{program.kind} " <>
             "program_sha=#{sha(program.bytes)} #{settlement.log} spent_mj=#{settlement.spent_mj} " <>
             "balance_before_mj=#{settlement.balance_mj} energy_mj=#{settlement.left_mj} energy_j=#{settlement.left_mj / 1000} " <>
-            "resolution_eff=#{resolution_eff(before, actor)} foot=#{inspect(Damage.macro(checked.foot))}"
+            "resolution_eff=#{resolution_eff(before, actor)} foot=#{if checked.foot, do: inspect(Damage.macro(checked.foot)), else: "none"}"
         )
 
         # fail_step（决策稿 §3.4、切片 3 残余 R2）：建成为 0，中断为第 k 步；与施放记录同一个值，回复的读者（Player 转给
@@ -1498,6 +1463,7 @@ defmodule VoxelRegion.World.Casting do
   end
 
   # 只带施放记录的事务（同只带落体帧的事务）：日志里是空事务，保持 seq 连续；记录只随本次广播。
+  @doc "广播连施结束并移除该角色的剩余计划。"
   def end_volley(state, cid) do
     {:ok, next} = commit_casts(state, :system, %{}, %{cid => %{live: 0}})
     %{next | volleys: Map.delete(next.volleys, cid)}
@@ -1515,61 +1481,144 @@ defmodule VoxelRegion.World.Casting do
     end
   end
 
-  @doc "在已授权的脚下宏格结算施法或供能溢出废热（J）；外部实体域（如浮空岛）脚格不在主世界热网格中，仅记入总账保持守恒、不向空气格写入空热源。"
-  def cast_waste(thermal, %{external_domain: true}, energy) when energy > 0,
-    do: Thermal.ledger(thermal, :cast_waste_j, energy)
-
-  def cast_waste(thermal, %{external_domain: true}, _energy), do: thermal
-
-  def cast_waste(thermal, foot, energy),
-    do: thermal |> Thermal.deposit_heat(foot, energy) |> Thermal.ledger(:cast_waste_j, energy)
-
-  # Q8 冷端口排热：把 |E_th0| + W_cold 排到施法者脚下格（施法者/环境/结构三方严格零和）。
-  defp cast_cold_reject(thermal, _foot, energy) when energy <= 0, do: thermal
-
-  defp cast_cold_reject(thermal, %{external_domain: true}, energy),
-    do: Thermal.ledger(thermal, :cast_cold_reject_j, energy)
+  @doc "施法与供能余热统一记账，仅有可写热沉时同步建立有限热源。"
+  def cast_waste(thermal, foot, energy), do: cast_heat(thermal, foot, :cast_waste_j, energy)
 
   defp cast_cold_reject(thermal, foot, energy),
-    do:
-      thermal |> Thermal.deposit_heat(foot, energy) |> Thermal.ledger(:cast_cold_reject_j, energy)
+    do: cast_heat(thermal, foot, :cast_cold_reject_j, energy)
 
-  # ---------------------------------------------------------------------------
-  # 校验、作用面与施放处读数
-  # ---------------------------------------------------------------------------
+  defp cast_heat(thermal, _, _, energy) when energy <= 0, do: thermal
 
-  # 施放（前摇开始、第 k 步检查与出手共用）：间隔、作用面（射线）、脚下、作用对象与地块权限。数值检查在报价里。
-  defp check_cast(state, actor, request, program) do
+  defp cast_heat(thermal, foot, account, energy) do
+    thermal =
+      case foot do
+        nil -> thermal
+        %{external_domain: true} -> thermal
+        _ -> Thermal.deposit_heat(thermal, foot, energy)
+      end
+
+    Thermal.ledger(thermal, account, energy)
+  end
+
+  defp check_cast(state, actor, request, program, frozen \\ nil) do
     previous = Map.get(state.spell_sessions, actor.player)
 
     with {:ok, session} <- admit_cast(previous, request, actor, state.magic),
          :ok <- available_anchor(state, actor.cid, program),
          :ok <- MagicAdmission.admit(state, actor, program),
-         {:ok, effect, state} <- spell_effect(state, actor, request, program),
+         {:ok, effect, state} <- resolve_effect(state, actor, request, program, frozen),
          :ok <- repairable_wound(effect, actor),
-         {:ok, foot, state} <- foot_target(state, actor),
          :ok <- spell_subject(state, effect),
          # 作用格不全是本笔写集（〈附〉的结构到切片 4 才落地），提交入口查不到，所以在意图处按作用格判定。
-         :ok <- authorize_formation(state, actor, foot, effect) do
-      {:ok, %{session: session, previous: previous, effect: effect, foot: foot}, state}
+         :ok <- authorize_formation(state, actor, effect) do
+      {:ok, %{session: session, previous: previous, effect: effect, foot: nil}, state}
     else
       {:error, reason} -> {:error, reason}
       {:error, reason, _} -> {:error, reason}
     end
   end
 
-  defp authorize_formation(_state, _actor, %{external_domain: true, external_writable: writable?}, _effect) do
-    if writable?, do: :ok, else: {:error, :protected_region}
-  end
+  defp authorize_formation(_, %{floating_island_foot: %{writable: false}}, _),
+    do: {:error, :protected_region}
 
-  defp authorize_formation(state, actor, foot, effect) do
+  defp authorize_formation(state, actor, effect) do
     Access.authorize_cells(
       {:character, actor.cid},
       state.protection,
-      effect.cells ++ [Damage.macro(foot)],
+      effect.cells,
       :character_intent
     )
   end
+
+  # 远端目标只在起手选择。随身作用域随施法者刷新，始终使用起手请求。
+  defp resolve_effect(state, actor, request, _, %{ground: ground} = effect) do
+    with {:ok, state} <- verify_target(state, ground, request) do
+      {:ok, Volley.measure(effect, formation_distance(actor, ground), actor.eye), state}
+    end
+  end
+
+  defp resolve_effect(state, actor, request, _, %{site: _, target: target} = effect) do
+    with {:ok, state} <- verify_target(state, target, request) do
+      {:ok, %{effect | formation_distance_m: formation_distance(actor, target)}, state}
+    end
+  end
+
+  defp resolve_effect(state, actor, _, program, %{target_structure_id: sid} = effect) do
+    case state.thermal.structures[sid] do
+      %{structure: %{status: :running}} = entry ->
+        center = Structures.position(entry, MmoContracts.ServerTime.server_us(state.server_clock))
+        distance = MechanismVector.norm(MechanismVector.sub(center, actor.eye))
+
+        authorize_structure(
+          state,
+          actor,
+          program.action,
+          %{effect | formation_distance_m: distance},
+          center
+        )
+
+      _ ->
+        {:error, :no_target, state}
+    end
+  end
+
+  defp resolve_effect(state, actor, request, program, _),
+    do: spell_effect(state, actor, request, program)
+
+  defp verify_target(state, target, request) do
+    {current, state} = target_at(target.micro, state)
+
+    if current && current.granularity == target.granularity && same_target?(current, target) &&
+         Tools.same_tool_target?(current, request),
+       do: {:ok, state},
+       else: {:error, :stale_target, state}
+  end
+
+  defp authorize_structure(state, actor, glyph, effect, center) do
+    sid = effect.target_structure_id
+
+    result =
+      case effect.action do
+        :chain ->
+          Supply.authorize(state, sid, actor, glyph.params, center)
+
+        :adjust ->
+          MagicAdmission.admit_adjust(
+            state,
+            actor.cid,
+            state.thermal.structures[sid].structure,
+            glyph
+          )
+      end
+
+    case result do
+      :ok -> {:ok, effect, state}
+      {:error, reason} -> {:error, reason, state}
+    end
+  end
+
+  # 先过 T6 再查有限视线，避免越域遍历。终点向命中面外偏移，避开闭区间端点自交。
+  defp clear_path?(state, actor, %{site: site, normal: normal}, phase)
+       when phase in [:checkpoint, :release] do
+    endpoint = MechanismVector.add(site, MechanismVector.scale(normal, 1.0e-6))
+    delta = MechanismVector.sub(endpoint, actor.eye)
+    length = MechanismVector.norm(delta)
+
+    if length <= 1.0e-6 do
+      true
+    else
+      direction = MechanismVector.scale(delta, 1 / length)
+      {blocked, _} = Tools.body_occluded?(state, actor.eye, direction, length)
+      not blocked
+    end
+  end
+
+  # 报价只计算锁定几何与成本，起手和检查点才查天顶段，出手由 launch 同步检查。
+  defp clear_path?(state, actor, %{ground: _, target: point}, phase)
+       when phase in [:prepare, :checkpoint],
+    do: match?({:ok, _}, Structures.volley_path(state, actor.eye, point))
+
+  defp clear_path?(_, _, _, _), do: true
 
   defp repairable_wound(%{kind: :structure, anchor: :body}, actor) do
     if Map.get(actor, :body_repair_ready) == true, do: :ok, else: {:error, :no_repairable_wound}
@@ -1625,13 +1674,14 @@ defmodule VoxelRegion.World.Casting do
          kind: :caster_action,
          action: %{id: "energy.draw", params: %{"energy_mj" => requested_mj}}
        }) do
-    with {:ok, target, distance, aim_eye, state} <- spell_target(state, actor, request) do
+    with {:ok, target, distance, {site, normal}, state} <- spell_target(state, actor, request) do
       {:ok,
        %{
          kind: :caster_action,
          action: :draw,
          target: target,
-         aim_eye: aim_eye,
+         site: site,
+         normal: normal,
          requested_mj: requested_mj,
          formation: hand_cell(actor, request),
          formation_distance_m: distance,
@@ -1647,7 +1697,7 @@ defmodule VoxelRegion.World.Casting do
     {cx, cy, cz} = center = hand_point(actor, request)
     cell = {floor(cx), floor(cy), floor(cz)}
 
-    # A3：手边格与脚下格仍由 Access.authorize_cells 判权；球内边缘扫进他人保护区的格自动跳过，既不报错也不动他人灵炁格。
+    # 球内采样格仍独立判权，跳过他人保护区内的灵炁格。
     field_cells =
       center
       |> AnimaField.sphere(state.magic.anima.gather_radius_m)
@@ -1663,7 +1713,7 @@ defmodule VoxelRegion.World.Casting do
        field_cells: field_cells,
        formation: cell,
        formation_distance_m: 0.0,
-       cells: [cell]
+       cells: self_airspace_cells(actor, cell)
      }, state}
   end
 
@@ -1692,13 +1742,13 @@ defmodule VoxelRegion.World.Casting do
        query: {axis, op, threshold},
        formation: origin,
        formation_distance_m: 0.0,
-       cells: [origin]
+       cells: self_airspace_cells(actor, origin)
      }, state}
   end
 
   defp spell_effect(state, actor, request, %Program{
          kind: :caster_action,
-         action: %{id: action, params: params} = glyph
+         action: %{id: action} = glyph
        })
        when action in ["act.adjust", "feed.chain"] do
     chain = action == "feed.chain"
@@ -1711,30 +1761,17 @@ defmodule VoxelRegion.World.Casting do
            state.magic.limits.range_m
          ) do
       {:ok, sid, distance, center} ->
-        with :ok <-
-               if(chain,
-                 do: Supply.authorize(state, sid, actor, params, center),
-                 else:
-                   MagicAdmission.admit_adjust(
-                     state,
-                     actor.cid,
-                     state.thermal.structures[sid].structure,
-                     glyph
-                   )
-               ) do
-          {:ok,
-           %{
-             kind: :caster_action,
-             action: if(chain, do: :chain, else: :adjust),
-             target_structure_id: sid,
-             target: nil,
-             formation: hand_cell(actor, request),
-             formation_distance_m: distance,
-             cells: []
-           }, state}
-        else
-          {:error, reason} -> {:error, reason, state}
-        end
+        effect = %{
+          kind: :caster_action,
+          action: if(chain, do: :chain, else: :adjust),
+          target_structure_id: sid,
+          target: nil,
+          formation: hand_cell(actor, request),
+          formation_distance_m: distance,
+          cells: []
+        }
+
+        authorize_structure(state, actor, glyph, effect, center)
 
       :none ->
         {:error, :no_target, state}
@@ -1745,8 +1782,8 @@ defmodule VoxelRegion.World.Casting do
          kind: :structure,
          groups: [%{form_anchor: %{id: "anchor.volley", params: params}}]
        }) do
-    with {:ok, target, distance, eye, next} <- spell_target(state, actor, request) do
-      {:ok, Volley.lock(target, distance, eye, params), next}
+    with {:ok, target, distance, _, next} <- spell_target(state, actor, request) do
+      {:ok, Volley.lock(target, distance, actor.eye, params), next}
     end
   end
 
@@ -1757,8 +1794,13 @@ defmodule VoxelRegion.World.Casting do
     cell = hand_cell(actor, request)
 
     {:ok,
-     %{kind: :structure, target: nil, formation: cell, formation_distance_m: 0.0, cells: [cell]},
-     state}
+     %{
+       kind: :structure,
+       target: nil,
+       formation: cell,
+       formation_distance_m: 0.0,
+       cells: self_airspace_cells(actor, cell)
+     }, state}
   end
 
   defp spell_effect(state, actor, _request, %Program{
@@ -1788,14 +1830,15 @@ defmodule VoxelRegion.World.Casting do
          kind: :structure,
          groups: [%{form_anchor: %{id: "anchor.surface"}}]
        }) do
-    with {:ok, target, distance, aim_eye, state} <- spell_target(state, actor, request) do
+    with {:ok, target, distance, {site, normal}, state} <- spell_target(state, actor, request) do
       cell = Damage.macro(target)
 
       {:ok,
        %{
          kind: :structure,
          target: target,
-         aim_eye: aim_eye,
+         site: site,
+         normal: normal,
          formation: cell,
          formation_distance_m: distance,
          cells: [cell]
@@ -1804,7 +1847,7 @@ defmodule VoxelRegion.World.Casting do
   end
 
   # 施法者眼睛射线（与工具同一权威射线，射程目录 `limits.range_m`）：射程内没命中为 :no_target（决策稿 P13），首个命中
-  # 必须是请求的目标。支持服务端权威预测眼点序列（消除移动超前导致的平行射线偏移）。返回目标、形成距离与命中眼点。
+  # 必须是请求的目标。支持服务端权威预测眼点序列（消除移动超前导致的平行射线偏移）。返回目标、形成距离与精确命中面。
   # 施法域只在报价的 T6 判一次（决策稿 §3.5），这里不判距离。
   defp spell_target(state, actor, request) do
     tool = %{"range_macro" => state.magic.limits.range_m, "action" => "magic"}
@@ -1817,7 +1860,9 @@ defmodule VoxelRegion.World.Casting do
            &Tools.same_tool_target?(&1, request)
          ) do
       {:ok, target, matched_eye, state} ->
-        {:ok, target, formation_distance(%{actor | eye: matched_eye}, target), matched_eye, state}
+        {micro, target} = Map.pop!(target, :hit_micro)
+        face = VoxelRegion.Magic.Semblance.face_hit(matched_eye, request.direction, micro)
+        {:ok, target, formation_distance(%{actor | eye: matched_eye}, target), face, state}
 
       {:ok, _other, state} ->
         {:error, :stale_target, state}
@@ -1831,6 +1876,10 @@ defmodule VoxelRegion.World.Casting do
     {x, y, z} = Damage.macro(target)
     :math.sqrt((x + 0.5 - ex) ** 2 + (y + 0.5 - ey) ** 2 + (z + 0.5 - ez) ** 2)
   end
+
+  # 岛上自身空域由岛域裁决，不套用地面保护区投影。主世界目标、连施和挂载仍逐格判权。
+  defp self_airspace_cells(%{floating_island_foot: %{writable: true}}, _cell), do: []
+  defp self_airspace_cells(_actor, cell), do: [cell]
 
   defp hand_point(%{eye: {ex, ey, ez}}, %{direction: {dx, dy, dz}}),
     do: {ex + dx * @hand_reach, ey + dy * @hand_reach, ez + dz * @hand_reach}

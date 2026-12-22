@@ -67,7 +67,6 @@ defmodule VoxelRegion.Access do
     volley_step: :character_intent,
     volley_moved: :character_intent,
     authorize_cast: :character_intent,
-    aim_cast: :character_intent,
     check_cast: :character_intent,
     cancel_cast: :character_intent,
     # 发施法者状态时可能开户（一次性充能事务），以角色身份提交

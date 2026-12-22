@@ -212,7 +212,8 @@ defmodule VoxelRegion.MagicP2bWorldTest do
     VoxelRegion.TestSupport.spell(
       c.w,
       Map.merge(c.a, %{received_us: at, clock_node: node()}),
-      req
+      req,
+      {0.0, 0.0, -1.0}
     )
   end
 

@@ -9,7 +9,6 @@ defmodule VoxelRegion.World.Supply do
   """
   require Logger
   alias MmoContracts.ServerTime
-  alias VoxelRegion.{Access, Damage}
   alias VoxelRegion.Magic.{Semblance, Structure}
   alias VoxelRegion.World.{Canonical, Casting, Structures}
 
@@ -212,15 +211,8 @@ defmodule VoxelRegion.World.Supply do
                   actor[:life_generation] == l.life and actor[:status] != :dead) or
                  {:error, :life_changed},
              :ok <- check(st, target, actor, l.length_m, l.token, center, now),
-             left when left >= 0 <- Casting.balance_mj(st, cid) - paid,
-             {:ok, foot, st} <- Canonical.foot_target(st, actor),
-             :ok <-
-               Access.authorize_cells(
-                 {:character, cid},
-                 st.protection,
-                 [Damage.macro(foot)],
-                 :character_intent
-               ) do
+             left when left >= 0 <- Casting.balance_mj(st, cid) - paid do
+          {foot, st} = Canonical.optional_foot_sink(st, actor)
           st = put_in(st.caster_energy[cid], left) |> add(:chain_paid_mj, paid)
           sample = if l.token == nil, do: cid
 
@@ -241,7 +233,6 @@ defmodule VoxelRegion.World.Supply do
           end
         else
           n when is_integer(n) -> {cut(st, id, cid, :depleted), inputs, balances}
-          {:error, why, st} -> {cut(st, id, cid, why), inputs, balances}
           {:error, why} -> {cut(st, id, cid, why), inputs, balances}
         end
       end)
@@ -311,7 +302,7 @@ defmodule VoxelRegion.World.Supply do
   end
 
   # 输入按逆序存放，先消耗的链最后才退回废热。早于供能步终止的目标全额退热。
-  @doc "将已付而未接收的余量写入对应供能者脚下的有限热源。"
+  @doc "已付而未接收的余量记废热，有可写热沉时同步退热。"
   def settle(state, [], _), do: state
 
   def settle(state, items, accepted) do

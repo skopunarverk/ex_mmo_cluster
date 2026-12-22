@@ -13,23 +13,28 @@ defmodule VoxelRegion.World.Volley do
   def direction(_, direction), do: direction
 
   @doc "锁定权威目标宏格的顶面中心；整个生成圆盘及目标均须落在施法域内。"
-  def lock(target, distance, {ex, ey, ez} = eye, params) do
+  def lock(target, distance, eye, params) do
     {x, y, z} = cell = Damage.macro(target)
-    center = {cx, cy, cz} = {x + 0.5, y + 1 + params["height_mm"] / 1000, z + 0.5}
+    center = {x + 0.5, y + 1 + params["height_mm"] / 1000, z + 0.5}
     radius = params["radius_mm"] / 1000
-    far = :math.sqrt((ex - cx) ** 2 + (ez - cz) ** 2) + radius
 
     %{
       kind: :structure,
-      aim_eye: eye,
+      ground: target,
       center: center,
       target_cell: cell,
       radius: radius,
       interval_ms: params["interval_cs"] * 10,
-      count: params["count"],
-      formation_distance_m: max(distance, :math.sqrt(far ** 2 + (ey - cy) ** 2))
+      count: params["count"]
     }
+    |> measure(distance, eye)
     |> position(0)
+  end
+
+  @doc "从当前眼点复核锁定目标和圆盘的最远距离。"
+  def measure(%{center: {cx, cy, cz}, radius: radius} = effect, distance, {ex, ey, ez}) do
+    far = :math.sqrt((ex - cx) ** 2 + (ez - cz) ** 2) + radius
+    Map.put(effect, :formation_distance_m, max(distance, :math.sqrt(far ** 2 + (ey - cy) ** 2)))
   end
 
   # 首发在中心，后续按等面积半径和黄金角分布。无需维护另一份点表。
@@ -47,9 +52,10 @@ defmodule VoxelRegion.World.Volley do
     })
   end
 
+  @doc "连施锁定地面格的顶面中心。"
   def target(%{target_cell: {x, y, z}}), do: {x + 0.5, y + 1.0, z + 0.5}
 
-  # 首发和后继的结构与驻留变化属于同一笔提交；普通施法不影响连施。
+  @doc "首发和后继的结构与驻留变化属于同一笔提交，普通施法不影响连施。"
   def delta(%{index: i, count: n} = effect, pending) when i + 1 < n do
     %{live: 1, t0_us: pending.record.t0_us, target: target(effect), sky: effect.center,
       radius_m: effect.radius, emitted: i + 1, count: n, windup_s: pending.windup_s, program: pending.request.program}

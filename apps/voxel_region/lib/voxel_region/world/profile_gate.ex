@@ -31,7 +31,6 @@ defmodule VoxelRegion.World.ProfileGate do
     :volley_step,
     :volley_moved,
     :authorize_cast,
-    :aim_cast,
     :check_cast,
     :cancel_cast,
     :send_caster_state

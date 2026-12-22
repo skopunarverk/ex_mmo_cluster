@@ -174,9 +174,10 @@ defmodule VoxelRegion.TestSupport do
   只测试：施放意图的正式入口。施放（action 1）通过立即校验后进入前摇，调用在结算后才返回；测试不等墙钟——
   待施放记录出现在观察快照后，直接投递它的到期消息（同直接投递 `:thermal_commit`），立即拒绝与报价直接返回。
   """
-  def spell(world, actor, request) do
+  def spell(world, actor, request, release_direction \\ nil) do
     task = Task.async(fn -> VoxelRegion.World.spell_intent(world, actor, request) end)
-    settle(world, actor, request, task)
+    release = if release_direction, do: %{request | direction: release_direction}, else: request
+    settle(world, actor, release, task)
   end
 
   defp settle(world, actor, request, task) do

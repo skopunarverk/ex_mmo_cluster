@@ -70,6 +70,8 @@ defmodule VoxelRegion.MagicP2aWorldTest do
 
     File.cp!(@catalog, Path.join(root, "magic.json"))
 
+    File.mkdir_p!(Path.join(root, "prefabs"))
+    File.write!(Path.join(root, "prefabs/floor.vxpd"), floor_bytes())
     clock = start_supervised!({Agent, fn -> 1_000_000_000 end}, id: make_ref())
     w = start_world(root, clock)
     {:ok, _} = World.apply_edits(w, edits ++ [{{2, 1, 0}, @battery}])
@@ -116,6 +118,7 @@ defmodule VoxelRegion.MagicP2aWorldTest do
        root: root,
        observer: self(),
        name: nil,
+       prefab_catalog_path: Path.join(root, "prefabs"),
        clock: {ManualClock, nil},
        server_clock: {FlightClock, clock},
        property_catalog_path: Path.join(root, "properties.json"),
@@ -301,6 +304,57 @@ defmodule VoxelRegion.MagicP2aWorldTest do
     assert sample.(4.0) == []
   end
 
+  # 冷阱：〈附 255〉〈形 块 300mm m=3kg〉〈热 T0=200K〉〈蓄 50kJ〉｜规则0：〈时 100cs(1s)〉则〈散〉
+  defp cold_trap do
+    <<2, 1, 1, 8::16, 255, 0, 1, 2::16, 1, 300::16, 300::16, 300::16, dec(3_000)::binary, 1,
+      15::16, 2000::16, 1, 1, 27::16, dec(50_000)::binary, 0, 1, 0, 1, 35::16, 100::16, 255, 1,
+      44::16, 0>>
+  end
+
+  defp floor_bytes do
+    cells = for y <- 0..7, do: {{4, y, 4}, @stone}
+    VoxelRegion.Prefab.encode(%{cells: cells, children: [], attachments: [], macro_cells: []})
+  end
+
+  defp install_floor(_, :air), do: :ok
+
+  defp install_floor(c, :refined) do
+    {:ok, _} = World.place_prefab(c.w, :crypto.hash(:sha256, floor_bytes()), {0, 0, 0}, 0)
+  end
+
+  defp install_floor(c, :protected) do
+    {:ok, _} = World.apply_edits(c.w, [{{0, 0, 0}, @stone}])
+
+    {:ok, _} =
+      World.author_regions(c.w, [%{holder: {:character, @other_cid}, min: {0, 0}, max: {0, 0}}])
+  end
+
+  for floor <- [:air, :refined, :protected] do
+    test "#{floor} 脚下无热沉，取能与制冷成功且只记总账" do
+      floor = unquote(floor)
+      c = setup_world([{{2, 1, 2}, @stone}], [])
+      install_floor(c, floor)
+      fund(c, 2)
+      before = observe(c.w).thermal
+      assert before.cast_waste_j > 0
+
+      assert {:ok, %{outcome: nil, caster: caster}} =
+               spell(c, {20, 12, 20}, cold_trap(), at: 5_000_000)
+
+      after_cast = observe(c.w).thermal
+      assert after_cast.cast_cold_reject_j > 0
+
+      assert_in_delta caster.spent_j,
+                      after_cast.structure_created_mj / 1000 +
+                        after_cast.cast_waste_j - before.cast_waste_j +
+                        after_cast.cast_cold_reject_j,
+                      1.0e-6
+
+      refute Map.has_key?(:sys.get_state(c.w).thermal.sources, {0, 0, 0})
+      assert_accounts_closed(after_cast)
+    end
+  end
+
   test "Q8 冷阱施放：脚下格排热升温，目标高温石格被持续吸热降温，终止释放负热份额后热账严格闭合" do
     ground = for x <- -2..4, z <- -2..4, do: {{x, 0, z}, @stone}
     c = setup_world(ground ++ [{{2, 1, 2}, @stone}], [{{2, 1, 2}, 600.0}])
@@ -310,13 +364,7 @@ defmodule VoxelRegion.MagicP2aWorldTest do
     hot_before = cell_temp(c, {2, 1, 2})
     assert hot_before > 590.0
 
-    # 冷阱：〈附 255〉〈形 块 300mm m=3kg〉〈热 T0=200K〉〈蓄 50kJ〉｜规则0：〈时 100cs(1s)〉则〈散〉
-    cold_trap =
-      <<2, 1, 1, 8::16, 255, 0, 1, 2::16, 1, 300::16, 300::16, 300::16, dec(3_000)::binary, 1,
-        15::16, 2000::16, 1, 1, 27::16, dec(50_000)::binary, 0, 1, 0, 1, 35::16, 100::16, 255, 1,
-        44::16, 0>>
-
-    assert {:ok, %{outcome: nil}} = spell(c, {20, 12, 20}, cold_trap, at: 5_000_000)
+    assert {:ok, %{outcome: nil}} = spell(c, {20, 12, 20}, cold_trap(), at: 5_000_000)
 
     # 推进 2 拍（1 s 后终止释放剩余负热份额）+ 1 拍纯热提交消化负功率吸热源
     commit(c)

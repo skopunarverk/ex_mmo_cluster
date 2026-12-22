@@ -4225,7 +4225,6 @@ defmodule VoxelRegion.World do
     :prepare_cast,
     :quote_cast,
     :authorize_cast,
-    :aim_cast,
     :check_cast,
     :prepare_beacon,
     :commit_beacon,
@@ -4663,9 +4662,6 @@ defmodule VoxelRegion.World do
         {:noreply, next}
     end
   end
-
-  defp info({:aim_cast, key, actor, request}, state),
-    do: {:noreply, Casting.update_aim(state, key, actor, request)}
 
   defp info({:volley_moved, cid, pid, key}, state) do
     case state.volleys[cid] do
@@ -5321,7 +5317,6 @@ defmodule VoxelRegion.World do
                 :prepare_cast,
                 :volley_step,
                 :authorize_cast,
-                :aim_cast,
                 :check_cast,
                 :prepare_beacon,
                 :commit_beacon,

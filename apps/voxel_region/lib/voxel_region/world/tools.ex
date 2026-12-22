@@ -70,7 +70,10 @@ defmodule VoxelRegion.World.Tools do
           {nil, s}
 
         true ->
-          {target, s}
+          # 宏格身份使用格原点，施法另需保留实际进入的微格以求命中面。
+          if tool["action"] == "magic",
+            do: {Map.put(target, :hit_micro, micro), s},
+            else: {target, s}
       end
     end
 

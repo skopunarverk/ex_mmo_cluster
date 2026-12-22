@@ -138,7 +138,7 @@ defmodule VoxelRegion.World.Structures do
   """
   require Logger
   alias MmoContracts.Voxel.{Codec, SolidCollider}
-  alias VoxelRegion.{Access, Damage, Phase}
+  alias VoxelRegion.{Access, Damage}
   alias VoxelRegion.Magic.{Catalog, CouplingProgram, Momentum, Semblance, Structure}
   alias VoxelRegion.Magic.Program.Group
   alias VoxelRegion.World.{Bursts, MagicAdmission, Supply, Thermal, Tools, Volley}
@@ -191,53 +191,18 @@ defmodule VoxelRegion.World.Structures do
   # 物理体（施放时求出）
   # ---------------------------------------------------------------------------
 
-  @doc "〈附〉前摇和实体生成共享同一次序的射线、进入面及精确交点。"
-  def surface_hit(state, eye, request, catalog) do
-    origin = eye
-    dir = request.direction
-    length = catalog.limits.range_m
-    at = fn micro, acc ->
-      {hit, acc} = target_at(micro, acc)
+  @doc "连施生成通路与出手共用眼点至天顶的预测段，遇阻或不可读均拒绝。"
+  def volley_path(state, eye, origin) do
+    zero = {0.0, 0.0, 0.0}
 
-      cond do
-        hit == nil ->
-          {nil, acc}
-
-        Phase.liquid?(hit.material) and request.material != hit.material ->
-          {nil, acc}
-
-        finite_target?(acc, hit) and Map.has_key?(acc.liquid_units, Damage.macro(hit)) and
-            not Tools.finite_phase_ray?(
-              origin,
-              dir,
-              length,
-              Damage.macro(hit),
-              acc.liquid_units[Damage.macro(hit)] / liquid_capacity(acc)
-            ) ->
-          {nil, acc}
-
-        true ->
-          {{hit, micro}, acc}
-      end
-    end
-
-    case Damage.raycast(origin, dir, length, state, at) do
-      {:ok, {hit, micro}, state} ->
-        {site, normal} = Semblance.face_hit(eye, dir, micro)
-        {{site, normal, hit}, state}
-
-      {:error, :no_target, state} -> {nil, state}
+    case Semblance.trace(eye, origin, zero, zero, 0.0, state, &predict_cast/4) do
+      {{:free, _}, next} -> {:ok, next}
+      {_, next} -> {:error, :cast_obstructed, next}
     end
   end
 
-  @doc """
-  施放时的发射：按形成锚求出发点并按〈投〉初速求弹道（`Magic.Semblance.trace/8`，对当时世界求交）。
-  〈握〉自手边出发；〈附〉沿眼睛射线在施法域（目录 `limits.range_m`）内命中 `target` 的格面，中心外移该轴半尺寸。
-  弹道预测到报价推导的预计飞行时长为止（`flight_horizon_s/4`，与读取闭包 `flight_plan/5` 同一上界），读不出 canonical
-  的弦段处提前结束（`predict_cast/4`）；它只是线上记录的预测，不截断真实飞行。返回 `{:ok, launch, state}`，〈附〉的射线
-  已不再命中 `target` 时 `{:error, :stale_target, state}`。
-  """
-  def launch(state, actor, request, %Group{} = group, target, quote, %Catalog{} = catalog) do
+  @doc "按起手锁定的方向与锚点生成结构。〈附〉直接沿冻结命中面的法线外移半尺寸，弹道按当前世界预测。"
+  def launch(state, actor, request, %Group{} = group, effect, quote, %Catalog{}) do
     direction = Volley.direction(group, request.direction)
     eye = actor.eye
     shape = oriented_shape(shape_params(group), direction, has_contact_coupling?(group))
@@ -249,13 +214,15 @@ defmodule VoxelRegion.World.Structures do
 
     case group.form_anchor.id do
       "anchor.volley" ->
+        target = effect.target
+
         # 生成点来自 World 锁定的圆盘，眼点至该点不可穿墙。后续飞行走普通结构的首碰路径。
         {trace, state} =
           Semblance.trace(eye, target, velocity, half, horizon.(target), state, &predict_cast/4, massless)
 
         case trace do
-          {:hit, t, _, _} when t == 0 -> {:error, :stale_target, state}
-          {:miss, t} when t == 0 -> {:error, :stale_target, state}
+          {:hit, t, _, _} when t == 0 -> {:error, :cast_obstructed, state}
+          {:miss, t} when t == 0 -> {:error, :cast_obstructed, state}
           _ -> {:ok, launch(trace, target, velocity, massless), state}
         end
 
@@ -285,46 +252,38 @@ defmodule VoxelRegion.World.Structures do
         {:ok, launch(trace, hand, velocity, massless), state}
 
       "anchor.surface" ->
-        case surface_hit(state, eye, request, catalog) do
-          {{site, normal, hit}, state} ->
-            point = Semblance.rest_on_face(site, normal, half)
-            if Damage.key(hit) == Damage.key(target) do
-              # 〈附〉上的〈投〉自格面点抛出（已定：实现决策，见决策稿 §11.3 #8）；无〈投〉时静止在格面上，接触即目标格。
-              {trace, state} =
-                Semblance.trace(
-                  point,
-                  point,
-                  velocity,
-                  half,
-                  horizon.(point),
-                  state,
-                  &predict_cast/4,
-                  massless
-                )
+        %{site: site, normal: normal, target: hit} = effect
+        point = Semblance.rest_on_face(site, normal, half)
 
-              launch =
-                case trace do
-                  {:free, _} ->
-                    %{
-                      origin: point,
-                      velocity: velocity,
-                      flight_s: 0.0,
-                      rest: point,
-                      contact: contact(hit)
-                    }
+        # 〈附〉上的〈投〉自格面点抛出（已定：实现决策，见决策稿 §11.3 #8）；无〈投〉时静止在格面上，接触即目标格。
+        {trace, state} =
+          Semblance.trace(
+            point,
+            point,
+            velocity,
+            half,
+            horizon.(point),
+            state,
+            &predict_cast/4,
+            massless
+          )
 
-                  trace ->
-                    launch(trace, point, velocity, massless)
-                end
+        launch =
+          case trace do
+            {:free, _} ->
+              %{
+                origin: point,
+                velocity: velocity,
+                flight_s: 0.0,
+                rest: point,
+                contact: contact(hit)
+              }
 
-              {:ok, launch, state}
-            else
-              {:error, :stale_target, state}
-            end
+            trace ->
+              launch(trace, point, velocity, massless)
+          end
 
-          {nil, state} ->
-            {:error, :stale_target, state}
-        end
+        {:ok, launch, state}
     end
     |> then(fn
       {:ok, launch, state} ->
