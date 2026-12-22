@@ -47,9 +47,13 @@ defmodule DataService.Voxel.OverlayLogStore do
         case repo.transaction(fn ->
                if op do
                  {key, changes} = op
-                 {:ok, result} = DataService.CharacterAssets.apply_caster_changes_in_tx(key, changes)
+
+                 {:ok, result} =
+                   DataService.CharacterAssets.apply_caster_changes_in_tx(key, changes)
+
                  if result.replayed, do: repo.rollback(:caster_already_committed)
                end
+
                insert_rows(repo, cv, shard_id, rows)
              end) do
           {:ok, :ok} -> :ok

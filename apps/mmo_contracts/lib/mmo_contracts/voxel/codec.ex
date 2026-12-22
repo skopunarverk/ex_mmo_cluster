@@ -2229,10 +2229,10 @@ defmodule MmoContracts.Voxel.Codec do
           {ax, ay, az} = c.aim
           {sx, sy, sz} = c.site_pos
           {nx, ny, nz} = c.site_normal
+
           <<caster::64, 1::8, 0::8, 0::8, t0::64, x::float-64, y::float-64, z::float-64,
-            ax::float-64, ay::float-64, az::float-64, c.site_kind::8,
-            sx::float-64, sy::float-64, sz::float-64, nx::float-64, ny::float-64, nz::float-64,
-            length(steps)::8,
+            ax::float-64, ay::float-64, az::float-64, c.site_kind::8, sx::float-64, sy::float-64,
+            sz::float-64, nx::float-64, ny::float-64, nz::float-64, length(steps)::8,
             for(
               %{part_index: p, adjust_s: a, inject_s: i} <- steps,
               into: <<>>,
@@ -2254,10 +2254,9 @@ defmodule MmoContracts.Voxel.Codec do
 
   defp decode_casts(
          <<caster::64, live::8, outcome::8, fail_step::8, t0::64, x::float-64, y::float-64,
-           z::float-64, ax::float-64, ay::float-64, az::float-64, kind::8,
-           sx::float-64, sy::float-64, sz::float-64, nx::float-64, ny::float-64, nz::float-64,
-           n::8, steps::binary-size(n * 17), size::16, program::binary-size(size),
-           rest::binary>>,
+           z::float-64, ax::float-64, ay::float-64, az::float-64, kind::8, sx::float-64,
+           sy::float-64, sz::float-64, nx::float-64, ny::float-64, nz::float-64, n::8,
+           steps::binary-size(n * 17), size::16, program::binary-size(size), rest::binary>>,
          previous,
          acc
        )
@@ -2276,8 +2275,17 @@ defmodule MmoContracts.Voxel.Codec do
 
         live == 1 and outcome == 0 and fail_step == 0 and n > 0 and size > 0 and
             Enum.all?(steps, &(&1.adjust_s >= 0 and &1.inject_s >= 0)) ->
-          %{live: 1, t0_us: t0, origin: {x, y, z}, aim: {ax, ay, az}, site_kind: kind,
-            site_pos: {sx, sy, sz}, site_normal: {nx, ny, nz}, steps: steps, program: program}
+          %{
+            live: 1,
+            t0_us: t0,
+            origin: {x, y, z},
+            aim: {ax, ay, az},
+            site_kind: kind,
+            site_pos: {sx, sy, sz},
+            site_normal: {nx, ny, nz},
+            steps: steps,
+            program: program
+          }
 
         true ->
           :invalid
@@ -2294,11 +2302,13 @@ defmodule MmoContracts.Voxel.Codec do
   def encode_volleys(delta) do
     for {cid, v} <- Enum.sort(delta), into: <<>> do
       case v do
-        %{live: 0} -> <<cid::64, 0::632>>
-        %{live: 1, target: {x,y,z}, sky: {a,b,c}, program: program} ->
-          <<cid::64, 1, v.t0_us::64, x::float-64, y::float-64, z::float-64,
-            a::float-64, b::float-64, c::float-64, v.radius_m::float-64,
-            v.emitted::16, v.count::16, v.windup_s::float-64, byte_size(program)::16, program::binary>>
+        %{live: 0} ->
+          <<cid::64, 0::632>>
+
+        %{live: 1, target: {x, y, z}, sky: {a, b, c}, program: program} ->
+          <<cid::64, 1, v.t0_us::64, x::float-64, y::float-64, z::float-64, a::float-64,
+            b::float-64, c::float-64, v.radius_m::float-64, v.emitted::16, v.count::16,
+            v.windup_s::float-64, byte_size(program)::16, program::binary>>
       end
     end
   end
@@ -2309,12 +2319,26 @@ defmodule MmoContracts.Voxel.Codec do
   defp decode_volleys(<<cid::64, 0::632, tail::binary>>, prev, acc) when cid > prev,
     do: decode_volleys(tail, cid, Map.put(acc, cid, %{live: 0}))
 
-  defp decode_volleys(<<cid::64, 1, t::64, x::float-64, y::float-64, z::float-64,
-        a::float-64, b::float-64, c::float-64, r::float-64, i::16, n::16, windup::float-64, size::16,
-        program::binary-size(size), tail::binary>>, prev, acc)
-      when cid > prev and r >= 0 and i > 0 and i < n and windup >= 0 and size > 0 do
-    v = %{live: 1, t0_us: t, target: {x,y,z}, sky: {a,b,c}, radius_m: r,
-          emitted: i, count: n, windup_s: windup, program: program}
+  defp decode_volleys(
+         <<cid::64, 1, t::64, x::float-64, y::float-64, z::float-64, a::float-64, b::float-64,
+           c::float-64, r::float-64, i::16, n::16, windup::float-64, size::16,
+           program::binary-size(size), tail::binary>>,
+         prev,
+         acc
+       )
+       when cid > prev and r >= 0 and i > 0 and i < n and windup >= 0 and size > 0 do
+    v = %{
+      live: 1,
+      t0_us: t,
+      target: {x, y, z},
+      sky: {a, b, c},
+      radius_m: r,
+      emitted: i,
+      count: n,
+      windup_s: windup,
+      program: program
+    }
+
     decode_volleys(tail, cid, Map.put(acc, cid, v))
   end
 

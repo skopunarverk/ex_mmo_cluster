@@ -1583,6 +1583,7 @@ defmodule SceneServer.Movement.Player do
   end
 
   def handle_info({:volley_origin, _, nil}, state), do: {:noreply, %{state | volley_origin: nil}}
+
   def handle_info({:volley_origin, key, point}, state),
     do: {:noreply, interrupt_volley(%{state | volley_origin: {key, point}})}
 
@@ -3816,7 +3817,9 @@ defmodule SceneServer.Movement.Player do
     end
   end
 
-  defp interrupt_volley(%{volley_origin: {key, {ox, oy, oz}}, state: %{position: {x, y, z}}} = state) do
+  defp interrupt_volley(
+         %{volley_origin: {key, {ox, oy, oz}}, state: %{position: {x, y, z}}} = state
+       ) do
     if (x - ox) ** 2 + (y - oy) ** 2 + (z - oz) ** 2 > @channel_interrupt_m ** 2 do
       send(state.authority_ref, {:volley_moved, state.id, self(), key})
       %{state | volley_origin: nil}
@@ -3824,6 +3827,7 @@ defmodule SceneServer.Movement.Player do
       state
     end
   end
+
   defp interrupt_volley(state), do: state
 
   # 传送信标、分选与传送回出生点读条中离开起点超过 @channel_interrupt_m 即打断（Voxim Docs/Gameplay/Beacon.md §3；
@@ -4065,7 +4069,11 @@ defmodule SceneServer.Movement.Player do
     })
 
     if state.relocate_reason == :beacon and
-         SceneServer.Movement.FloatingIslandBridge.crossed?(state.floating_island, state.state.position, spawned.position) do
+         SceneServer.Movement.FloatingIslandBridge.crossed?(
+           state.floating_island,
+           state.state.position,
+           spawned.position
+         ) do
       caster_entry(state, {:beacon, state.action_seq})
     end
 

@@ -340,9 +340,11 @@ defmodule SceneServer.Movement.BeaconTravelTest do
   test "浮空岛无源信标出发（Hello 63，from: \"\" → galaxia:skybridge_gate）：真实 Scene + Player 远程登岛且非公共信标拒未调谐" do
     test_pid = self()
     # 落点在岛域内，出生点在外，沿用真实岛域判定。
-    {:ok, island} = MmoContracts.FloatingIsland.galaxia_default(%{
-      envelope: %{shape: :cylinder, radius_m: 16, min_y: -32, max_y: 64}
-    })
+    {:ok, island} =
+      MmoContracts.FloatingIsland.galaxia_default(%{
+        envelope: %{shape: :cylinder, radius_m: 16, min_y: -32, max_y: 64}
+      })
+
     anchor = {64, 496, 32}
 
     # 轻量岛域 World 替身：只响应 beacon_check_destination（校验绝不调用 beacon_check_source）。
@@ -359,7 +361,8 @@ defmodule SceneServer.Movement.BeaconTravelTest do
                      GenServer.reply(from, {make_ref(), Source, nil, []})
                      loop.(loop)
 
-                   {:"$gen_call", from, {:page_request, _, {:canonical_snapshot, box, pid, ref, _, _, _}}} ->
+                   {:"$gen_call", from,
+                    {:page_request, _, {:canonical_snapshot, box, pid, ref, _, _, _}}} ->
                      send(pid, {:canonical_snapshot, ref, snapshot(box)})
                      GenServer.reply(from, :ok)
                      loop.(loop)
@@ -376,7 +379,8 @@ defmodule SceneServer.Movement.BeaconTravelTest do
                             %{
                               id: "skybridge_gate",
                               core_m: {74.0625, -35.9375, -1859.9375},
-                              landing: MmoContracts.FloatingIsland.main_to_local(@landing, anchor),
+                              landing:
+                                MmoContracts.FloatingIsland.main_to_local(@landing, anchor),
                               windup_base_s: 0.02,
                               windup_per_km_s: 0.01
                             }}
@@ -471,6 +475,7 @@ defmodule SceneServer.Movement.BeaconTravelTest do
     refute_receive :unexpected_source_check, 50
 
     refute_receive {:authority, {:caster_map_entry, _, _, _, _}}, 0
+
     # 2. 公共登岛信标 galaxia:skybridge_gate：from: "" 跳过源信标、免调谐通过读条并完成 Relocate 落地
     ok_ref = make_ref()
 

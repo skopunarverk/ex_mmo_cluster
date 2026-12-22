@@ -13,6 +13,7 @@ defmodule GateServer.BlueprintDispatchTest do
       |> Map.put(:world_opts, world_profile: VoxelRegion.TestSupport.isolated_profile())
       |> setup_world()
       |> install([{:fill, 19, [{0, 1, 0}]}], %{19 => 2_097_152})
+
     {birth, occ} = c.id
 
     state = %{

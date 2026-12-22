@@ -85,6 +85,7 @@ defmodule SceneServer.Movement.FloatingIslandBridge do
 
   @doc "按落地时同一个权威锚点判断实际位置是否跨越岛域。"
   def crossed?(nil, _, _), do: false
+
   def crossed?(%{routing: %{island: island}, snap: %{active_anchor: anchor}}, from, to) do
     FloatingIsland.contains_main_point?(from, island, anchor) !=
       FloatingIsland.contains_main_point?(to, island, anchor)

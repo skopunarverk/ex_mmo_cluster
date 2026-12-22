@@ -24,7 +24,10 @@ defmodule SceneServer.Movement.CastWaitLifecycleTest do
       |> Jason.decode!()
   @external_resource @catalog
   # 生产射程 30 m 覆盖的页全部在 bootstrap 已驻留窗口内。仅扩展夹具射程以触及 x=128 的冷页。
-  @cold_catalog File.read!(@catalog) |> Jason.decode!() |> put_in(["limits", "range_m"], 90) |> Jason.encode!()
+  @cold_catalog File.read!(@catalog)
+                |> Jason.decode!()
+                |> put_in(["limits", "range_m"], 90)
+                |> Jason.encode!()
   @battery {40, 8, 8}
   @cold {0, {2, 0, 0}}
   Code.require_file("../../support/cast_player.exs", __DIR__)

@@ -726,21 +726,40 @@ defmodule MmoContracts.MagicWireTest do
     case bytes(sample) do
       <<head::binary-size(43), 0::24, next::binary-size(43), rest::binary>> ->
         <<head::binary, 0::584, 0::24, next::binary, 0::128, 1.0::float-64, 0::392, rest::binary>>
+
       <<head::binary-size(43), rest::binary>> ->
         <<head::binary, 0::128, 1.0::float-64, 0::392, rest::binary>>
     end
   end
 
   test "Hello 74 齐射独立字节、排序、计数、非有限值" do
-    v = %{live: 1, t0_us: 99, target: {-0.5, 1.0, 2.5}, sky: {-0.5, 6.0, 2.5},
-          radius_m: 3.0, emitted: 1, count: 4, windup_s: 1.5, program: <<42>>}
+    v = %{
+      live: 1,
+      t0_us: 99,
+      target: {-0.5, 1.0, 2.5},
+      sky: {-0.5, 6.0, 2.5},
+      radius_m: 3.0,
+      emitted: 1,
+      count: 4,
+      windup_s: 1.5,
+      program: <<42>>
+    }
+
     delta = %{3 => %{live: 0}, 9 => v}
-    bytes = <<3::64, 0::632, 9::64, 1, 99::64, -0.5::float-64, 1.0::float-64,
-              2.5::float-64, -0.5::float-64, 6.0::float-64, 2.5::float-64,
-              3.0::float-64, 1::16, 4::16, 1.5::float-64, 1::16, 42>>
+
+    bytes =
+      <<3::64, 0::632, 9::64, 1, 99::64, -0.5::float-64, 1.0::float-64, 2.5::float-64,
+        -0.5::float-64, 6.0::float-64, 2.5::float-64, 3.0::float-64, 1::16, 4::16, 1.5::float-64,
+        1::16, 42>>
+
     assert Codec.encode_volleys(delta) == bytes
     assert Codec.decode_volleys(bytes) == {:ok, delta}
-    for bad <- [bytes <> bytes, put(bytes, 87 + 74, 4), put(put(bytes, 87 + 17, 127), 87 + 18, 240)] do
+
+    for bad <- [
+          bytes <> bytes,
+          put(bytes, 87 + 74, 4),
+          put(put(bytes, 87 + 17, 127), 87 + 18, 240)
+        ] do
       assert {:error, :invalid_volley} = Codec.decode_volleys(bad)
     end
   end
@@ -757,8 +776,10 @@ defmodule MmoContracts.MagicWireTest do
               live: 1,
               t0_us: record["t0_us"],
               origin: List.to_tuple(record["origin"]),
-              aim: {0.0, 0.0, 1.0}, site_kind: 0,
-              site_pos: {0.0, 0.0, 0.0}, site_normal: {0.0, 0.0, 0.0},
+              aim: {0.0, 0.0, 1.0},
+              site_kind: 0,
+              site_pos: {0.0, 0.0, 0.0},
+              site_normal: {0.0, 0.0, 0.0},
               steps:
                 for(
                   st <- record["steps"],
