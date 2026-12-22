@@ -1062,6 +1062,12 @@ defmodule M4aGateTransferTest do
   # 角色 owner 替身：只给出接纳用的角色上下文（死亡门、施法互斥等不属于本传输用例）。
   defmodule EquipmentWorld do
     def equipment_state(:shared_world, 101, _gate), do: MmoContracts.Equipment.empty_sheet()
+
+    def send_caster_state(:shared_world, 101, 0, {gate, fresh}) when is_pid(gate) do
+      send(gate, {:caster_refresh, fresh})
+      {:ok, %{}}
+    end
+
     def service_anchor_directory(_world, _subscriber), do: []
   end
 
@@ -1114,14 +1120,30 @@ defmodule M4aGateTransferTest do
         send(owner, {:gate_state, state})
         edit_gate(state, owner)
 
+      {:caster_refresh, fresh} ->
+        send(owner, {:caster_refresh, self(), fresh, state.edit_completed})
+        edit_gate(state, owner)
+
       event ->
         {:noreply, state} = QuicConnection.handle_info(event, state)
+
+        if match?({:mmo_reliable, _, 1, %Session.ServiceDirectory{request_id: 0}}, event),
+          do: send(owner, {:directory_refresh, elem(event, 1), state.edit_completed})
 
         if match?({:mmo_edit_finished, _, _, _}, event),
           do: send(owner, {:gate_edit_completed, state.edit_completed, state})
 
         edit_gate(state, owner)
     end
+  end
+
+  defp completed_transfer_edits(gate, fresh) do
+    # 同一 worker 先完成两笔作者请求，再刷新目录和施法状态。拒绝也必须恰好完成一次。
+    assert_receive {:directory_refresh, ^fresh, 2}, 2_000
+    assert_receive {:caster_refresh, ^gate, ^fresh, 3}, 2_000
+    assert_receive {:gate_edit_completed, 4, completed}, 2_000
+    assert completed.identity == fresh and completed.edit_pending == 0
+    completed
   end
 
   defp batch_event(scene, request, x) do
@@ -1207,10 +1229,7 @@ defmodule M4aGateTransferTest do
     send(second, :continue)
     assert_receive {:world_edit, {2, 1, 1}}, 2_000
 
-    # 来自worker的结果与完成事件保持同一发送者顺序，取到两次完成再观察队列。
-    # 两笔作者意图之后还有移交成功触发的只读服务目录刷新。
-    assert_receive {:gate_edit_completed, 3, completed}, 2_000
-    assert completed.identity == fresh and completed.edit_pending == 0
+    completed = completed_transfer_edits(gate, fresh)
     assert completed.edit_worker_us > 0 and completed.edit_queue_wait_us > 0
 
     results =
@@ -1347,7 +1366,7 @@ defmodule M4aGateTransferTest do
     GenServer.stop(player, :normal)
     send(first, :continue)
     assert_receive {:world_edit, {1, 1, 1}}, 2_000
-    assert_receive {:gate_edit_completed, 3, completed}, 2_000
+    completed = completed_transfer_edits(gate, fresh)
     refute completed.closing
     refute_receive {:edit_preparing, _}, 50
     refute_receive {:world_edit, {2, 2, 2}}, 50
@@ -1680,6 +1699,7 @@ defmodule M4aGateTransferTest do
       end)
 
     {:ok, initial} = QuicConnection.init(conn: :connection, listener: listener, hello: nil)
+
     initial = %{
       initial
       | identity: old,
@@ -1767,6 +1787,7 @@ defmodule M4aGateTransferTest do
     state = ready(state, fresh)
     old = initial.identity
     assert_receive {:commit_transfer, ^old, ^fresh, 101}
+    assert_receive {:caster_refresh, ^fresh}
 
     assert_receive {:mmo_reliable, ^fresh, 1,
                     %Session.ActiveEffectsState{request_id: 0, effects: []}}

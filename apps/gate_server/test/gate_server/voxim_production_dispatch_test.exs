@@ -1,3 +1,5 @@
+Code.require_file("../../../voxel_region/test/support/world_fixtures.exs", __DIR__)
+
 defmodule GateServer.VoximProductionDispatchTest do
   @moduledoc "只测试：B2 会话派发与 Ready 前按鉴权身份查询库存。"
   use ExUnit.Case, async: false
@@ -20,6 +22,7 @@ defmodule GateServer.VoximProductionDispatchTest do
       start_supervised!(
         {World,
          source: Source,
+         world_profile: VoxelRegion.TestSupport.isolated_profile(),
          root: root,
          name: nil,
          property_catalog_path: nil,

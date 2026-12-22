@@ -147,12 +147,24 @@ defmodule SceneServer.Movement.FrostMovementTest do
     assert target.body_heat == source.body_heat
     assert {:noreply, ^target} = Player.handle_info(:body_tick, target)
     refute_receive {:reliable, _, :voxel, %Movement.SpeedScale{}}, 0
-    {:reply, :ok, active} = Player.handle_call({:activate, target.identity}, nil, target)
+    activation = make_ref()
+    from = {self(), activation}
+    identity = target.identity
+    assert {:noreply, prepared} = Player.handle_call({:activate, identity}, from, target)
+    assert prepared.transfer == :prepared
+    refute_received {^activation, _}
+    assert_receive {:finish_activation, ^identity, ^from} = finish
+    assert {:noreply, active} = Player.handle_info(finish, prepared)
+    assert_receive {^activation, :ok}
+    assert active.transfer == nil
     assert active.movement_scales == cut.movement_scales
     active = input(active, [9, 10])
     {:noreply, active} = Player.handle_info({:timeline, 11, 0, 1, [], []}, active)
     active = input(active, [11])
     assert active.movement_scales == [{11, 0.65, 1.0}]
+    for _ <- 1..2, do: assert_receive({:stepped, _, [{20, _, _, 1.0, 1.0, [], _}]})
+    assert_receive {:stepped, _, [{20, _, _, 0.65, 1.0, [], _}]}
+    refute_received {:stepped, _, _}
   end
 
   test "真实 Native 固定步同时消费冻伤和前摇限制，原始跑跳输入不能越过约束", ctx do

@@ -1689,8 +1689,10 @@ defmodule GateServer.Session.Dispatch do
         {:voxel_caster_state_request, request},
         %{status: :in_scene, voxim_overlay: true} = state
       ) do
-    send_caster_state(state, request.request_id)
-    {:ok, state}
+    case send_caster_state(state, request.request_id) do
+      {:ok, _caster} -> {:ok, state}
+      {:error, _reason} = error -> error
+    end
   end
 
   def handle({:voxel_prefab_publish_v1, _}, state) do
@@ -1919,12 +1921,16 @@ defmodule GateServer.Session.Dispatch do
   defp send_caster_state(state, request_id) do
     {gate, _edit_ref} = state.sink.ref
 
-    VoxelRegion.World.send_caster_state(
-      state.world_ref,
-      state.cid,
-      request_id,
-      {gate, state.identity}
-    )
+    world = Map.get(state, :world_mod, VoxelRegion.World)
+
+    # 刷新可能开户，超时不能推断未提交，也不能换身份重投。
+    try do
+      world.send_caster_state(state.world_ref, state.cid, request_id, {gate, state.identity})
+    catch
+      :exit, {:timeout, _} -> {:error, :world_timeout}
+      :exit, {reason, {GenServer, :call, _}} -> {:error, {:world_unavailable, reason}}
+      :exit, reason -> {:error, {:world_unavailable, reason}}
+    end
   end
 
   defp spell_ingress(state),

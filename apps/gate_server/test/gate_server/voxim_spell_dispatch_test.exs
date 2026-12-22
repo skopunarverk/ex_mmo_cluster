@@ -574,7 +574,7 @@ defmodule GateServer.VoximSpellDispatchTest do
 
     state = %{c.state | identity: old, sink: Sink.quic(c.actor.gate, make_ref())}
     request = {:voxel_caster_state_request, %{request_id: 99, logical_scene_id: 1}}
-    assert {:ok, ^state} = Dispatch.handle(request, state)
+    assert {:error, :stale_owner} = Dispatch.handle(request, state)
     assert :sys.get_state(c.world).caster_recipients[cid] == {self(), fresh}
     send(c.world, {:body_coherence, cid, c.actor.player, 0.5, self(), fresh})
     assert_receive {:mmo_voxel_bytes, ^fresh, <<0x83, 0::64, _::binary>>}

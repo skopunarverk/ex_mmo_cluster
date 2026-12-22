@@ -41,7 +41,21 @@ defmodule GateServer.Session.AsyncTransferIngressTest do
         {:reply,
          {:ok, %{cid: 101, identity: identity, player: self(), position: {0.0, 1.0, 0.0}}}, s}
 
-    def handle_call({:page_request, _, {:mechanism_intent, actor, request}}, _, s) do
+    def handle_call(
+          {:page_request, ref, {:send_caster_state, 101, 0, {gate, fresh}}},
+          _,
+          %{gate: gate, fresh: fresh} = s
+        )
+        when is_reference(ref) do
+      send(s.owner, {:caster_refresh, gate, fresh})
+      {:reply, {:ok, %{}}, Map.put(s, :caster_refreshed, true)}
+    end
+
+    def handle_call(
+          {:page_request, _, {:mechanism_intent, actor, request}},
+          _,
+          %{caster_refreshed: true} = s
+        ) do
       send(s.owner, {:mechanism_called, actor.player, actor.identity, request.request_id})
       {:reply, {:ok, 7}, s}
     end
@@ -96,6 +110,7 @@ defmodule GateServer.Session.AsyncTransferIngressTest do
       MmoContracts.Equipment.empty_sheet()
     end
 
+    defdelegate send_caster_state(world, cid, request, recipient), to: VoxelRegion.World
     def item_balances(_world, _cid), do: []
     def service_anchor_directory(_world, _subscriber), do: []
   end
@@ -121,6 +136,13 @@ defmodule GateServer.Session.AsyncTransferIngressTest do
             if next.transfer_committed > state.transfer_committed,
               do: send(owner, {:gate_committed, next.identity})
 
+            if next.closing and not state.closing,
+              do:
+                send(
+                  owner,
+                  {:gate_closing, next.end_reason, next.edit_completed, next.edit_pending}
+                )
+
             loop(next, owner)
 
           {:stop, reason, next} ->
@@ -133,7 +155,7 @@ defmodule GateServer.Session.AsyncTransferIngressTest do
     {edit_worker, opts} = Keyword.pop(opts, :existing_edit_worker)
     old = id(1, 1)
     fresh = id(2, 2)
-    world = start_supervised!({Endpoint, %{owner: self()}}, id: :world)
+    world = start_supervised!({Endpoint, %{owner: self(), fresh: fresh}}, id: :world)
     target = start_supervised!({Endpoint, %{owner: self()}}, id: :target)
 
     artifact = %{
@@ -188,6 +210,7 @@ defmodule GateServer.Session.AsyncTransferIngressTest do
     owner = self()
     gate = spawn(fn -> loop(state, owner) end)
     GenServer.cast(source, {:gate, gate})
+    GenServer.cast(world, {:gate, gate})
 
     on_exit(fn ->
       send(source, :continue)
@@ -195,7 +218,15 @@ defmodule GateServer.Session.AsyncTransferIngressTest do
       Process.exit(gate, :kill)
     end)
 
-    %{gate: gate, source: source, claims: claims, target: target, old: old, fresh: fresh}
+    %{
+      gate: gate,
+      source: source,
+      claims: claims,
+      target: target,
+      old: old,
+      fresh: fresh,
+      world: world
+    }
   end
 
   defp inspect_gate(gate) do
@@ -423,6 +454,58 @@ defmodule GateServer.Session.AsyncTransferIngressTest do
     send(gate, {:quic, <<byte_size(bytes)::32, bytes::binary>>, :voxel, %{}})
   end
 
+  defmodule TimedOutWorld do
+    # 只替代调用预算，在受控的不回复端点上触发真实 GenServer 超时。
+    def send_caster_state(world, cid, request, recipient),
+      do: GenServer.call(world, {:send_caster_state, cid, request, recipient}, 0)
+  end
+
+  test "施法刷新超时显式返回未知结果，不改投、不重发" do
+    gate = self()
+    fresh = id(2, 2)
+
+    state = %{
+      status: :in_scene,
+      voxim_overlay: true,
+      identity: fresh,
+      cid: 101,
+      world_mod: TimedOutWorld,
+      world_ref: gate,
+      sink: GateServer.Session.Sink.quic(gate, make_ref())
+    }
+
+    task =
+      Task.async(fn ->
+        GateServer.Session.Dispatch.handle(
+          {:voxel_caster_state_request, %{request_id: 0}},
+          state
+        )
+      end)
+
+    assert {:error, :world_timeout} = Task.await(task)
+    assert_received {:"$gen_call", _, {:send_caster_state, 101, 0, {^gate, ^fresh}}}
+    refute_received {:"$gen_call", _, {:send_caster_state, _, _, _}}
+  end
+
+  test "装备读取后 World 退出，提交后刷新完成计数并有序关闭 fresh 会话" do
+    f = fixture()
+    {gate, claims, fresh} = held_commit(f)
+    :ok = stop_supervised(:world)
+    refute Process.alive?(f.world)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        send(claims, :continue)
+        assert_receive {:gate_committed, ^fresh}
+        assert_receive {:gate_closing, :scene_unavailable, 2, 0}
+        assert inspect_gate(gate).closing
+      end)
+
+    assert log =~ "kind=voxel_caster_state_request request_id=0"
+    assert log =~ "world_unavailable"
+    assert log =~ "noproc"
+  end
+
   @tag :post_ready_barrier
   test "Ready后的TimeProbe提交屏障不提前回复，普通帧按FIFO由fresh owner处理" do
     f = fixture()
@@ -442,6 +525,7 @@ defmodule GateServer.Session.AsyncTransferIngressTest do
     assert_receive {:target_probe, ^fresh, 31}
     assert_receive {:target_probe, ^fresh, 32}
     target = f.target
+    assert_receive {:caster_refresh, ^gate, ^fresh}
     assert_receive {:mechanism_called, ^target, ^fresh, 41}
     assert_receive {:mechanism_called, ^target, ^fresh, 42}
     refute inspect_gate(gate).closing
@@ -456,6 +540,7 @@ defmodule GateServer.Session.AsyncTransferIngressTest do
     refute_receive :equipment_refreshed, 50
     send(claims, :continue)
     assert_receive {:gate_committed, ^fresh}
+    assert_receive {:caster_refresh, ^gate, ^fresh}
     assert_receive :equipment_refreshed
   end
 

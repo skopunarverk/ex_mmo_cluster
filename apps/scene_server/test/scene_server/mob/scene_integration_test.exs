@@ -220,6 +220,7 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
     weather =
       case tags[:weather] do
         :empty -> :ok = VoxelRegion.Weather.ensure_table(:mob_weather_test)
+        :peer -> start_weather(MmoContracts.WorldTime.configured().epoch_us)
         nil -> nil
         _ -> start_weather()
       end
@@ -967,7 +968,9 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
     ToolAction.run(c.p, c.who, c.world, request, %{})
   end
 
-  defp start_weather do
+  # peer 从订阅帧的 t0 按 Scene 测试钟推进，固定起点以隔离季节、风速对降温的影响。
+  # 本地 ETS 由运行时按实际服务器时刻采样，覆写过渡须在采样前开始。
+  defp start_weather(t \\ MmoContracts.ServerTime.server_us() - 2_000_000) do
     caps =
       for name <- ~w(steering_wind eady_growth_rate relative_humidity),
           do: %{"id" => name, "availability" => "available", "reason" => nil, "substitute" => nil}
@@ -1017,7 +1020,6 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
       )
 
     start_supervised!(%{id: :mob_weather_pg, start: {:pg, :start_link, [:mob_weather_pg]}})
-    t = MmoContracts.ServerTime.server_us() - 2_000_000
 
     start_supervised!(
       {VoxelRegion.Weather,

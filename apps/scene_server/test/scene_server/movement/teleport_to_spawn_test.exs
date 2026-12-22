@@ -282,10 +282,16 @@ defmodule SceneServer.Movement.TeleportToSpawnTest do
     released_ms = System.system_time(:millisecond)
     send(p, {:release_cast, key})
 
-    # 覆盖出生柱的窗口异步到达：等它排进 Player 的 FIFO 再推进 tick（同 ReviveRelocationTest 流送用例）。
+    # 每拍最多消费一个 marker；出生窗口入队后还要等异步构建完成。
     wait(fn ->
       s = :sys.get_state(p)
-      s.revive == :window and :queue.len(s.updates.queue) > 0
+      {low, high} = s.requested_window
+
+      s.revive == :window and low == {-1, 7, -1} and match?({:ready, _}, s.window_build) and
+        match?(
+          {:value, {{:marker, :stream_window, %{l0_min: ^low, l0_max_exclusive: ^high}}, _}},
+          :queue.peek(s.updates.queue)
+        )
     end)
 
     step(ctx, p, 41, 0)

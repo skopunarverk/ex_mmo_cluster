@@ -13,7 +13,7 @@ defmodule WorldServer.Sov6WarAndCityPermitTest do
   alias MmoContracts.{CombatLegality, Relation}
   alias MmoContracts.Voxel.{Codec, Payload}
   alias VoxelRegion.{Protection, World}
-  alias WorldServer.{CityPermits, Orders, Sovereignty}
+  alias WorldServer.{CityPermits, Enforcement, Orders, Sovereignty}
 
   defmodule EmptySource do
     @moduledoc false
@@ -228,7 +228,15 @@ defmodule WorldServer.Sov6WarAndCityPermitTest do
     refute permit.(attacker, city)
     # Factions §5.4 以受害者所在行政区为准；只有中立飞地检查任一端。
     assert permit.(%{attacker | position: city.position}, victim)
-    assert permit.(%{attacker | controller: :npc}, city)
+
+    start_supervised!(Enforcement)
+    guard = %{attacker | controller: :npc}
+    refute permit.(guard, city)
+    assert :ok = Enforcement.open_guard_case(guard.cid, city.id, ctx.qinglan.id)
+    assert permit.(guard, city)
+    refute permit.(guard, %{city | id: 303})
+    assert :ok = Enforcement.close_guard_case(guard.cid)
+    refute permit.(guard, city)
 
     assert {:blocked, :order_enclave_truce} =
              CombatLegality.evaluate(resolve.(attacker, %{victim | position: {74.5, 1, 6}}))

@@ -243,11 +243,16 @@ defmodule WorldServer.Movement.P0BodyWorldTest do
       t0_us: MmoContracts.ServerTime.server_us() - 100_000
     }
 
-    [{_, _, {:sample, age, actor, {_, target}, sampled_us}}] =
+    [{_, _, {:sample, age, actor, {_, target}, sampled_us, eligible}}] =
       WorldServer.Movement.Projectile.poll([{{50, 0}, shot}], {MmoContracts.ServerTime, nil})
 
     assert age >= 0.1
     assert sampled_us >= shot.t0_us + 100_000
+    assert eligible == [target]
+    assert target.identity == bi
+    assert target.life_generation == moved.life_generation
+    assert target.scope == {{2, 2, 2}, {14, 14, 14}}
+    assert MmoContracts.Harm.in_scope?(target.scope, actor.position, target.position)
     assert target.id == ctx.cid + 1
     assert target.position != before.position
     assert elem(target.velocity, 0) > 0
@@ -277,7 +282,7 @@ defmodule WorldServer.Movement.P0BodyWorldTest do
              Map.drop(Map.from_struct(br), [:identity])
 
     :ok = Scene.leave(scene, bi)
-    {restored, _} = join(scene, ctx.cid + 1, 32)
+    {restored, current} = join(scene, ctx.cid + 1, 32)
     assert {:ok, ^receipt} = WorldServer.Movement.Projectile.deliver(hit)
     assert Player.body_snapshot(restored) == saved
     newer = %{hit | key: {123, 51, 0}}
@@ -297,16 +302,17 @@ defmodule WorldServer.Movement.P0BodyWorldTest do
       t0_us: MmoContracts.ServerTime.server_us() - 750_000
     }
 
-    [{_, _, {:sample, _, _, {frac, hit_target}, _}}] =
+    [{_, _, {:sample, _, _, {frac, hit_target}, _, [hit_target]}}] =
       WorldServer.Movement.Projectile.poll(
         [{{52, 0}, Map.put(long_shot, :massless, true)}],
         {MmoContracts.ServerTime, nil}
       )
 
     assert hit_target.id == ctx.cid + 1
+    assert hit_target.identity == current
     assert frac > 0.0 and frac < 1.0
 
-    [{_, _, {:sample, _, _, nil, _}}] =
+    [{_, _, {:sample, _, _, nil, _, _eligible}}] =
       WorldServer.Movement.Projectile.poll(
         [{{53, 0}, Map.put(long_shot, :massless, false)}],
         {MmoContracts.ServerTime, nil}

@@ -3,6 +3,12 @@
 本目录定义 Voxim QUIC 会话：`quic_connection.ex` 负责鉴权、入场、输入与出站字节，体素意图经连接懒启动的一个
 linked 编辑 worker 串行执行。
 
+移交提交后，worker 按新身份依次刷新服务目录和施法状态。后者可能开户，禁止超时重发或改投其他身份。
+按 [Elixir GenServer.call/3](https://hexdocs.pm/elixir/GenServer.html#call/3) 的退出语义，Dispatch 保留 World
+返回的业务拒绝（如 `:stale_owner`、`:invalid_session`），将调用超时与其他退出分别报告为
+`:world_timeout` 和 `{:world_unavailable, reason}`。worker 记录失败并发送完成通知，完成计数只表示出队。
+调用退出时再经原身份请求关闭，连接只关闭匹配的会话，旧代拒绝不影响新会话。
+
 Hello40 追加附近对话 `Session.Say` / `Speech` / `SayResult`，详见
 [对话契约](../../../../../docs/10-active/cross-cutting/2026-10-11-npc-dialogue.md)。
 已鉴权且未移交的 Say 复用同一串行动作 worker；Dispatch 仅调 Scene.say，结果经可靠 control 流返回。

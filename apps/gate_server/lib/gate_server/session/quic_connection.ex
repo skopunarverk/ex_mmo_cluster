@@ -1146,7 +1146,9 @@ defmodule GateServer.Session.QuicConnection do
       {{kind, request} = message, ctx, queued_at} ->
         started = System.monotonic_time(:microsecond)
 
-        case GateServer.Session.Dispatch.handle(message, ctx) do
+        result = GateServer.Session.Dispatch.handle(message, ctx)
+
+        case result do
           {:ok, _} ->
             :ok
 
@@ -1163,6 +1165,18 @@ defmodule GateServer.Session.QuicConnection do
         )
 
         send(gate, {:mmo_edit_finished, ref, started - queued_at, elapsed})
+
+        # 先结清本笔，再由连接按原身份关闭。旧代业务拒绝不影响新会话。
+        if kind == :voxel_caster_state_request and
+             (result == {:error, :world_timeout} or
+                match?({:error, {:world_unavailable, _}}, result)) do
+          GateServer.Session.Sink.close(
+            gate,
+            ctx.identity,
+            Session.Codec.end_reason(:scene_unavailable)
+          )
+        end
+
         edit_loop(gate, ref)
     end
   end
@@ -1923,8 +1937,10 @@ defmodule GateServer.Session.QuicConnection do
   defp transfer_reply(state, {:error, reason}), do: transfer_failed(state, reason)
 
   defp refresh_caster(state) do
-    enqueue_edit(state, {:voxel_caster_state_request,
-      %{request_id: 0, logical_scene_id: state.identity.scene_id}})
+    enqueue_edit(
+      state,
+      {:voxel_caster_state_request, %{request_id: 0, logical_scene_id: state.identity.scene_id}}
+    )
   end
 
   defp transfer_failed(state, reason) do

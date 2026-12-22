@@ -7,6 +7,15 @@ defmodule WorldServer.OrdersBoardIntegrationTest do
 
   setup_all do
     MmoTest.Database.start!()
+
+    # 已在独立 VM 迁移的库不会再执行迁移脚本，回填用例仍需加载同一份实现。
+    unless Code.ensure_loaded?(DataService.Repo.Migrations.CreateOrderCommissionProgress) do
+      Code.require_file(
+        "repo/migrations/20261214000008_create_order_commission_progress.exs",
+        Application.app_dir(:data_service, "priv")
+      )
+    end
+
     :ok
   end
 
