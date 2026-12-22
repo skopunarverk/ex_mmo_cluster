@@ -714,6 +714,8 @@ defmodule VoxelRegion.World.Casting do
       origin: hand_point(actor, request)
     }
 
+    {record, state} = cast_pose(record, state, effect, request)
+    state = if record.site_kind == 2, do: Volley.cancel(state, actor.cid, :replaced), else: state
     case commit_casts(state, {:character, actor.cid}, %{actor.cid => record}) do
       {:ok, next} ->
         monitor = Process.monitor(actor.player)
@@ -731,6 +733,7 @@ defmodule VoxelRegion.World.Casting do
         # `windup_dose` / `disrupted`：施法者处累计的干预扰乱量与是否已通知 Player（`World.Structures` 在热提交拍写入）。
         pending = %{
           record: record,
+          windup_s: quote.windup_s,
           from: from,
           actor: actor,
           request: request,
@@ -746,6 +749,45 @@ defmodule VoxelRegion.World.Casting do
 
       {:error, reason} ->
         {:reply, {:error, reason}, state}
+    end
+  end
+
+  @no_site {0.0, 0.0, 0.0}
+  defp cast_pose(record, state, effect, request) do
+    {kind, site, normal, state} =
+      case effect do
+        %{target_cell: _, center: _} -> {2, Volley.target(effect), {0.0, 1.0, 0.0}, state}
+        %{kind: :structure, aim_eye: eye, target: target} ->
+          case Structures.surface_hit(state, eye, request, state.magic) do
+            {{point, normal, hit}, next} ->
+              if Damage.key(hit) == Damage.key(target),
+                do: {1, point, normal, next}, else: {0, @no_site, @no_site, next}
+            {nil, next} -> {0, @no_site, @no_site, next}
+          end
+        _ -> {0, @no_site, @no_site, state}
+      end
+
+    aim = VoxelRegion.MechanismVector.scale(request.direction, 1.0 / VoxelRegion.MechanismVector.norm(request.direction))
+    {Map.merge(record, %{aim: aim, site_kind: kind, site_pos: site, site_normal: normal}), state}
+  end
+
+  def update_aim(state, key, actor, request) do
+    case authorized_pending(state, key, actor) do
+      nil -> state
+      pending ->
+        pending = refresh_pending(pending, actor, request)
+        effect = pending.checked.effect
+        effect = case effect do
+          %{kind: :structure, aim_eye: _} when not is_map_key(effect, :index) -> %{effect | aim_eye: actor.eye}
+          _ -> effect
+        end
+        {record, state} = cast_pose(pending.record, state, effect, pending.request)
+        if record == pending.record do
+          state
+        else
+          {:ok, next} = commit_casts(state, {:character, actor.cid}, %{actor.cid => record})
+          put_in(next.pending_casts[actor.cid], %{pending | record: record})
+        end
     end
   end
 
@@ -1122,7 +1164,6 @@ defmodule VoxelRegion.World.Casting do
              {:ok, foot, next} <- foot_target(state, actor),
              :ok <- authorize_formation(next, actor, foot, effect) do
           checked = %{previous: session, session: session, foot: foot, effect: effect}
-          next = %{next | volleys: Map.delete(next.volleys, cid)}
 
           case settle_structure(next, pending, checked, quote, funding) do
             {{:ok, _}, settled} ->
@@ -1134,7 +1175,7 @@ defmodule VoxelRegion.World.Casting do
 
             {{:error, reason}, failed} ->
               log_rejected(failed, actor, pending.request, :volley, reason, effect)
-              failed
+              Volley.cancel(failed, cid, reason)
           end
         else
           {:error, reason} -> Volley.cancel(state, cid, reason)
@@ -1421,6 +1462,8 @@ defmodule VoxelRegion.World.Casting do
       }
       |> Map.merge(extra)
       |> then(fn txn ->
+        txn = if settlement.record.outcome == 0 and Map.has_key?(checked.effect, :index),
+          do: Map.put(txn, :volleys, %{cid => Volley.delta(checked.effect, pending)}), else: txn
         # 余次只发布新结构，不能重复结束首发读条或覆盖后来的施法。
         if Map.get(checked.effect, :index, 0) > 0, do: Map.delete(txn, :casts), else: txn
       end)
@@ -1455,9 +1498,14 @@ defmodule VoxelRegion.World.Casting do
   end
 
   # 只带施放记录的事务（同只带落体帧的事务）：日志里是空事务，保持 seq 连续；记录只随本次广播。
-  defp commit_casts(state, principal, casts) do
+  def end_volley(state, cid) do
+    {:ok, next} = commit_casts(state, :system, %{}, %{cid => %{live: 0}})
+    %{next | volleys: Map.delete(next.volleys, cid)}
+  end
+
+  defp commit_casts(state, principal, casts, volleys \\ %{}) do
     next = %{state | seq: state.seq + 1}
-    txn = %{seq: next.seq, entries: [], coarse: [], casts: casts}
+    txn = %{seq: next.seq, entries: [], coarse: [], casts: casts, volleys: volleys}
 
     with :ok <- Log.append_log(state, next, txn, principal) do
       next = Log.remember_entry(next, txn)

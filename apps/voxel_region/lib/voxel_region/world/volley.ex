@@ -47,6 +47,16 @@ defmodule VoxelRegion.World.Volley do
     })
   end
 
+  def target(%{target_cell: {x, y, z}}), do: {x + 0.5, y + 1.0, z + 0.5}
+
+  # 首发和后继的结构与驻留变化属于同一笔提交；普通施法不影响连施。
+  def delta(%{index: i, count: n} = effect, pending) when i + 1 < n do
+    %{live: 1, t0_us: pending.record.t0_us, target: target(effect), sky: effect.center,
+      radius_m: effect.radius, emitted: i + 1, count: n, windup_s: pending.windup_s, program: pending.request.program}
+  end
+
+  def delta(%{index: _}, _), do: %{live: 0}
+
   @doc "成功提交后至多登记一个后继。定时消息不携带可执行程序。"
   def advance(state, pending, %{index: i, count: n} = effect, quote, seq) do
     cid = pending.actor.cid
@@ -56,6 +66,7 @@ defmodule VoxelRegion.World.Volley do
     )
 
     if i + 1 < n do
+      if i == 0, do: send(pending.actor.player, {:volley_origin, pending.actor.action_key, pending.actor[:position]})
       token = make_ref()
       timer = Clock.send_after(state, self(), {:volley_step, cid, token}, effect.interval_ms)
 
@@ -64,12 +75,14 @@ defmodule VoxelRegion.World.Volley do
         timer: timer,
         effect: position(effect, i + 1),
         quote: quote,
-        pending: Map.take(pending, [:actor, :request, :program])
+        record: delta(effect, pending),
+        pending: Map.take(pending, [:actor, :request, :program, :record, :windup_s])
       }
 
       put_in(state.volleys[cid], step)
     else
-      state
+      send(pending.actor.player, {:volley_origin, pending.actor.action_key, nil})
+      %{state | volleys: Map.delete(state.volleys, cid)}
     end
   end
 
@@ -94,7 +107,8 @@ defmodule VoxelRegion.World.Volley do
           "voxel_volley_end cid=#{cid} request_id=#{request.request_id} emitted=#{effect.index} count=#{effect.count} reason=#{inspect(reason)}"
         )
 
-        %{state | volleys: Map.delete(state.volleys, cid)}
+        send(actor.player, {:volley_origin, actor.action_key, nil})
+        VoxelRegion.World.Casting.end_volley(state, cid)
 
       _ ->
         state

@@ -472,6 +472,7 @@ defmodule SceneServer.Movement.Player do
         water_immersion: 0.0,
         foot_surface_class: 0,
         action: nil,
+        volley_origin: nil,
         action_seq: 0,
         # 只持有本Player转交的施法/报价等待；World接纳和支付真值仍由原owner维护。
         spell_requests: %{},
@@ -1580,6 +1581,10 @@ defmodule SceneServer.Movement.Player do
       {:error, reason} -> {:noreply, cancel_cast(state, reason)}
     end
   end
+
+  def handle_info({:volley_origin, _, nil}, state), do: {:noreply, %{state | volley_origin: nil}}
+  def handle_info({:volley_origin, key, point}, state),
+    do: {:noreply, interrupt_volley(%{state | volley_origin: {key, point}})}
 
   def handle_info({:cast_checkpoint, _}, state), do: {:noreply, state}
 
@@ -3685,6 +3690,9 @@ defmodule SceneServer.Movement.Player do
       {3, %{key: ^key} = action} ->
         # 控制请求只更新当前动作的方向，不替换程序和目标。
         next = %{action | request: %{action.request | direction: request.direction}}
+        with {:ok, actor} <- spell_context(state) do
+          send(state.authority_ref, {:aim_cast, key, actor, next.request})
+        end
         {:reply, {:ok, :controlled}, %{state | action: next}}
 
       {_, _} ->
@@ -3811,6 +3819,16 @@ defmodule SceneServer.Movement.Player do
       true -> step_in_progress(rest, elapsed_s, k + 1, start + adjust + inject)
     end
   end
+
+  defp interrupt_volley(%{volley_origin: {key, {ox, oy, oz}}, state: %{position: {x, y, z}}} = state) do
+    if (x - ox) ** 2 + (y - oy) ** 2 + (z - oz) ** 2 > @channel_interrupt_m ** 2 do
+      send(state.authority_ref, {:volley_moved, state.id, self(), key})
+      %{state | volley_origin: nil}
+    else
+      state
+    end
+  end
+  defp interrupt_volley(state), do: state
 
   # 传送信标、分选与传送回出生点读条中离开起点超过 @channel_interrupt_m 即打断（Voxim Docs/Gameplay/Beacon.md §3；
   # 分选 Docs/Items.md §3.2 回 cast_cancelled；原因按 @channel_moved）。
@@ -4170,7 +4188,7 @@ defmodule SceneServer.Movement.Player do
   defp advance(%{transfer: transfer} = state) when transfer != nil, do: state
 
   defp advance(state) do
-    state = state |> relocated() |> interrupt_channel()
+    state = state |> relocated() |> interrupt_volley() |> interrupt_channel()
 
     cond do
       state.state == nil or state.simulation_tick >= state.tick ->

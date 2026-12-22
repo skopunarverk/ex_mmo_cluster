@@ -18,6 +18,7 @@ defmodule MmoContracts.Voxel.Codec do
     structure_states: :bytes,
     # Hello 49：能量爆发记录（`encode_bursts/1`，每条 69 B），只在增量批次出现。
     bursts: :bytes,
+    volleys: :bytes,
     # Hello 73：所属 WorldShard 分片编号（0 = 单世界默认分片）。
     shard_id: :u32
   ]
@@ -1689,6 +1690,7 @@ defmodule MmoContracts.Voxel.Codec do
          protection: bytes,
          structures: structures,
          casts: casts,
+         volleys: volleys,
          structure_states: states,
          bursts: bursts,
          complete: complete
@@ -1699,6 +1701,9 @@ defmodule MmoContracts.Voxel.Codec do
     # 完整快照只列存在中的结构（live 1）；删除（0）与终止事件（2–6）只在增量批里出现。
     {:ok, records} = decode_structures(structures)
     true = complete == 0 or Enum.all?(records, fn {_, s} -> s != nil and s.live == 1 end)
+
+    {:ok, active} = decode_volleys(volleys)
+    true = complete == 0 or Enum.all?(active, fn {_, v} -> v.live == 1 end)
 
     {:ok, delta} = decode_casts(casts)
     true = complete == 0 or Enum.all?(delta, fn {_, c} -> c.live == 1 end)
@@ -2180,12 +2185,12 @@ defmodule MmoContracts.Voxel.Codec do
 
   @doc """
   施放记录 v2（Hello 46，设计 §11.4.6，决策稿 slice3-protocol §3.3）：待施放增量 `%{caster => 记录}` 的线字节，
-  放在 PropertyBatch 末尾（结构记录之后、结构状态增量之前）。大端、按 caster 升序且唯一，变长（定长部分 46 B，每步 17 B）：
+  放在 PropertyBatch 末尾（结构记录之后、结构状态增量之前）。大端、按 caster 升序且唯一，变长（定长部分 119 B，每步 17 B）：
 
       caster:u64, live:u8 (1 前摇中 / 0 已结算),
       outcome:u8 (0 建成 / 1 建构在第 k 步中断 / 2 结算时拒绝、不扣能；live = 1 时为 0),
       fail_step:u8 (outcome = 1 时为 k，1 起；其余为 0),
-      t0_us:u64, origin_x/y/z:f64,
+      t0_us:u64, origin_x/y/z:f64, aim_x/y/z:f64, site_kind:u8, site_pos_x/y/z:f64, site_normal_x/y/z:f64,
       n:u8, n × (part_index:u8, adjust_s:f64, inject_s:f64),
       program_len:u16, program bytes (IR v2)
 
@@ -2213,7 +2218,7 @@ defmodule MmoContracts.Voxel.Codec do
                   "施放记录 #{caster}：outcome #{inspect(outcome)} 与 fail_step #{inspect(fail_step)} 不符"
 
           <<caster::64, 0::8, outcome::8, fail_step::8, 0::64, 0.0::float-64, 0.0::float-64,
-            0.0::float-64, 0::8, 0::16>>
+            0.0::float-64, 0::584, 0::8, 0::16>>
 
         %{live: 1, t0_us: t0, origin: {x, y, z}, steps: steps, program: program} ->
           part_permutation?(steps) ||
@@ -2221,7 +2226,12 @@ defmodule MmoContracts.Voxel.Codec do
                   "施放记录 #{caster}：part_index #{inspect(Enum.map(steps, & &1.part_index))} " <>
                     "不是 0..n−1 的排列（n 须在 1..255）"
 
+          {ax, ay, az} = c.aim
+          {sx, sy, sz} = c.site_pos
+          {nx, ny, nz} = c.site_normal
           <<caster::64, 1::8, 0::8, 0::8, t0::64, x::float-64, y::float-64, z::float-64,
+            ax::float-64, ay::float-64, az::float-64, c.site_kind::8,
+            sx::float-64, sy::float-64, sz::float-64, nx::float-64, ny::float-64, nz::float-64,
             length(steps)::8,
             for(
               %{part_index: p, adjust_s: a, inject_s: i} <- steps,
@@ -2244,7 +2254,9 @@ defmodule MmoContracts.Voxel.Codec do
 
   defp decode_casts(
          <<caster::64, live::8, outcome::8, fail_step::8, t0::64, x::float-64, y::float-64,
-           z::float-64, n::8, steps::binary-size(n * 17), size::16, program::binary-size(size),
+           z::float-64, ax::float-64, ay::float-64, az::float-64, kind::8,
+           sx::float-64, sy::float-64, sz::float-64, nx::float-64, ny::float-64, nz::float-64,
+           n::8, steps::binary-size(n * 17), size::16, program::binary-size(size),
            rest::binary>>,
          previous,
          acc
@@ -2256,7 +2268,7 @@ defmodule MmoContracts.Voxel.Codec do
 
     record =
       cond do
-        not (n == 0 or part_permutation?(steps)) ->
+        kind > 2 or length(steps) != n or not (n == 0 or part_permutation?(steps)) ->
           :invalid
 
         live == 0 and settled_fail_step?(outcome, fail_step) ->
@@ -2264,7 +2276,8 @@ defmodule MmoContracts.Voxel.Codec do
 
         live == 1 and outcome == 0 and fail_step == 0 and n > 0 and size > 0 and
             Enum.all?(steps, &(&1.adjust_s >= 0 and &1.inject_s >= 0)) ->
-          %{live: 1, t0_us: t0, origin: {x, y, z}, steps: steps, program: program}
+          %{live: 1, t0_us: t0, origin: {x, y, z}, aim: {ax, ay, az}, site_kind: kind,
+            site_pos: {sx, sy, sz}, site_normal: {nx, ny, nz}, steps: steps, program: program}
 
         true ->
           :invalid
@@ -2276,6 +2289,36 @@ defmodule MmoContracts.Voxel.Codec do
   end
 
   defp decode_casts(_, _, _), do: {:error, :invalid_cast}
+
+  @doc "齐射驻留段，按角色升序。结束记录除角色外全部清零。"
+  def encode_volleys(delta) do
+    for {cid, v} <- Enum.sort(delta), into: <<>> do
+      case v do
+        %{live: 0} -> <<cid::64, 0::632>>
+        %{live: 1, target: {x,y,z}, sky: {a,b,c}, program: program} ->
+          <<cid::64, 1, v.t0_us::64, x::float-64, y::float-64, z::float-64,
+            a::float-64, b::float-64, c::float-64, v.radius_m::float-64,
+            v.emitted::16, v.count::16, v.windup_s::float-64, byte_size(program)::16, program::binary>>
+      end
+    end
+  end
+
+  def decode_volleys(bytes), do: decode_volleys(bytes, -1, %{})
+  defp decode_volleys(<<>>, _, acc), do: {:ok, acc}
+
+  defp decode_volleys(<<cid::64, 0::632, tail::binary>>, prev, acc) when cid > prev,
+    do: decode_volleys(tail, cid, Map.put(acc, cid, %{live: 0}))
+
+  defp decode_volleys(<<cid::64, 1, t::64, x::float-64, y::float-64, z::float-64,
+        a::float-64, b::float-64, c::float-64, r::float-64, i::16, n::16, windup::float-64, size::16,
+        program::binary-size(size), tail::binary>>, prev, acc)
+      when cid > prev and r >= 0 and i > 0 and i < n and windup >= 0 and size > 0 do
+    v = %{live: 1, t0_us: t, target: {x,y,z}, sky: {a,b,c}, radius_m: r,
+          emitted: i, count: n, windup_s: windup, program: program}
+    decode_volleys(tail, cid, Map.put(acc, cid, v))
+  end
+
+  defp decode_volleys(_, _, _), do: {:error, :invalid_volley}
 
   # 已结算记录的 outcome / fail_step 组合：只有“第 k 步中断”（outcome 1）带步号，k 从 1 起。
   defp settled_fail_step?(1, fail_step), do: fail_step in 1..255

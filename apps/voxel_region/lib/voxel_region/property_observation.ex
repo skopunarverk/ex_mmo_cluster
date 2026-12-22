@@ -74,6 +74,7 @@ defmodule VoxelRegion.PropertyObservation do
     |> project_protection(box)
     |> project_structures(box)
     |> project_casts(box)
+    |> project_volleys(box)
     |> project_bursts(box)
   end
 
@@ -99,6 +100,13 @@ defmodule VoxelRegion.PropertyObservation do
     do: %{value | casts: Map.filter(casts, fn {_, c} ->
       c.live == 0 or contains?(VoxelRegion.Magic.Semblance.macro(c.origin), box) end)}
   defp project_casts(value, _box), do: value
+  defp project_volleys(%{volleys: records} = value, box) do
+    %{value | volleys: Map.filter(records, fn {_, v} ->
+      v.live == 0 or solid_point_in_window?(v.target, box) or solid_point_in_window?(v.sky, box)
+    end)}
+  end
+  defp project_volleys(value, _), do: value
+
   # 能量爆发（Hello 49）：按爆发中心所在宏格投影，与待施放的手边出发点同一判据。
   defp project_bursts(%{bursts: bursts} = value, box),
     do: %{value | bursts: Map.filter(bursts, fn {_, b} -> contains?(VoxelRegion.Magic.Semblance.macro(b.center), box) end)}

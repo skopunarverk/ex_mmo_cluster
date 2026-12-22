@@ -42,7 +42,7 @@ defmodule VoxelRegion.World.Log do
   defp delta(old, now), do: for({id, _} <- Map.merge(old, now), Map.get(old, id) != Map.get(now, id), into: %{}, do: {id, Map.get(now, id)})
 
   # 只随本次广播、从不落盘也不进回放尾的事务字段（唯一定义）：实时落体帧、待施放记录、操作反馈与能量爆发（Hello 49）。
-  @broadcast_only [:liquid_falls, :casts, :operation, :bursts]
+  @broadcast_only [:liquid_falls, :casts, :volleys, :operation, :bursts]
 
   @doc "只随本次广播的事务字段：日志、检查点、回放尾与副本的增量历史都不保留它们。"
   def broadcast_only, do: @broadcast_only

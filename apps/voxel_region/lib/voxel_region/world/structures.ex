@@ -191,6 +191,45 @@ defmodule VoxelRegion.World.Structures do
   # 物理体（施放时求出）
   # ---------------------------------------------------------------------------
 
+  @doc "〈附〉前摇和实体生成共享同一次序的射线、进入面及精确交点。"
+  def surface_hit(state, eye, request, catalog) do
+    origin = eye
+    dir = request.direction
+    length = catalog.limits.range_m
+    at = fn micro, acc ->
+      {hit, acc} = target_at(micro, acc)
+
+      cond do
+        hit == nil ->
+          {nil, acc}
+
+        Phase.liquid?(hit.material) and request.material != hit.material ->
+          {nil, acc}
+
+        finite_target?(acc, hit) and Map.has_key?(acc.liquid_units, Damage.macro(hit)) and
+            not Tools.finite_phase_ray?(
+              origin,
+              dir,
+              length,
+              Damage.macro(hit),
+              acc.liquid_units[Damage.macro(hit)] / liquid_capacity(acc)
+            ) ->
+          {nil, acc}
+
+        true ->
+          {{hit, micro}, acc}
+      end
+    end
+
+    case Damage.raycast(origin, dir, length, state, at) do
+      {:ok, {hit, micro}, state} ->
+        {site, normal} = Semblance.face_hit(eye, dir, micro)
+        {{site, normal, hit}, state}
+
+      {:error, :no_target, state} -> {nil, state}
+    end
+  end
+
   @doc """
   施放时的发射：按形成锚求出发点并按〈投〉初速求弹道（`Magic.Semblance.trace/8`，对当时世界求交）。
   〈握〉自手边出发；〈附〉沿眼睛射线在施法域（目录 `limits.range_m`）内命中 `target` 的格面，中心外移该轴半尺寸。
@@ -199,8 +238,8 @@ defmodule VoxelRegion.World.Structures do
   已不再命中 `target` 时 `{:error, :stale_target, state}`。
   """
   def launch(state, actor, request, %Group{} = group, target, quote, %Catalog{} = catalog) do
-    {dx, dy, dz} = direction = Volley.direction(group, request.direction)
-    {ex, ey, ez} = eye = actor.eye
+    direction = Volley.direction(group, request.direction)
+    eye = actor.eye
     shape = oriented_shape(shape_params(group), direction, has_contact_coupling?(group))
     has_contact? = has_contact_coupling?(group)
     half = half(shape)
@@ -246,46 +285,9 @@ defmodule VoxelRegion.World.Structures do
         {:ok, launch(trace, hand, velocity, massless), state}
 
       "anchor.surface" ->
-        # 施法域：〈附〉的准星格面只在 `limits.range_m` 内找，求交规则与 `Tools.tool_target/4` 对齐（液体透明跳过与有限高度盒判定），
-        # 避免前摇校验通过却在释放瞬间因水层/有限高度格分叉误报 :stale_target。
-        far =
-          {ex + dx * catalog.limits.range_m, ey + dy * catalog.limits.range_m,
-           ez + dz * catalog.limits.range_m}
-
-        surface_cast = fn origin, dir, length, s ->
-          at = fn micro, acc ->
-            {hit, acc} = target_at(micro, acc)
-
-            cond do
-              hit == nil ->
-                {nil, acc}
-
-              Phase.liquid?(hit.material) and request.material != hit.material ->
-                {nil, acc}
-
-              finite_target?(acc, hit) and Map.has_key?(acc.liquid_units, Damage.macro(hit)) and
-                  not Tools.finite_phase_ray?(
-                    origin,
-                    dir,
-                    length,
-                    Damage.macro(hit),
-                    acc.liquid_units[Damage.macro(hit)] / liquid_capacity(acc)
-                  ) ->
-                {nil, acc}
-
-              true ->
-                {{hit, micro}, acc}
-            end
-          end
-
-          case Damage.raycast(origin, dir, length, s, at) do
-            {:ok, hit, acc} -> {hit, acc}
-            {:error, :no_target, acc} -> {nil, acc}
-          end
-        end
-
-        case Semblance.segment(eye, far, half, state, surface_cast) do
-          {{_fraction, point, hit}, state} ->
+        case surface_hit(state, eye, request, catalog) do
+          {{site, normal, hit}, state} ->
+            point = Semblance.rest_on_face(site, normal, half)
             if Damage.key(hit) == Damage.key(target) do
               # 〈附〉上的〈投〉自格面点抛出（已定：实现决策，见决策稿 §11.3 #8）；无〈投〉时静止在格面上，接触即目标格。
               {trace, state} =

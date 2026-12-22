@@ -257,6 +257,7 @@ defmodule MmoContracts.Voxel.PropertyBatch do
                 protection: <<>>,
                 structures: <<>>,
                 casts: <<>>,
+                volleys: <<>>,
                 structure_states: <<>>,
                 bursts: <<>>,
                 shard_id: 0,

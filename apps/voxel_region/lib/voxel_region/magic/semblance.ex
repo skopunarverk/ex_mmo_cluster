@@ -138,6 +138,15 @@ defmodule VoxelRegion.Magic.Semblance do
     min((lo - elem(a, i)) / elem(d, i), (lo + 1 / 8 - elem(a, i)) / elem(d, i))
   end
 
+  def face_hit(a, d, micro) do
+    {axis, sign, s} = entry(a, d, micro)
+    point = a |> advance(d, s) |> put_elem(axis, plane(micro, axis, sign))
+    {point, put_elem({0.0, 0.0, 0.0}, axis, -1.0 * sign)}
+  end
+
+  def rest_on_face({x, y, z}, {nx, ny, nz}, {hx, hy, hz}),
+    do: {x + nx * hx, y + ny * hy, z + nz * hz}
+
   defp plane(micro, axis, sign), do: (elem(micro, axis) + if(sign > 0, do: 0, else: 1)) / 8
 
   # 弹道穿越命中面的精确时刻：水平轴或无重力时线性（速度分量为 0 则退回弦段估计）；有重力的竖直轴取二次方程中最接近弦段估计的根。

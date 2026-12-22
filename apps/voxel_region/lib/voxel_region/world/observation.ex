@@ -357,6 +357,7 @@ defmodule VoxelRegion.World.Observation do
       epochs: VoxelRegion.EpochChunk.flat(state.epochs, box),
       protection: state.protection.regions,
       structures: VoxelRegion.World.Structures.records(state),
+      volleys: Map.new(state.volleys, fn {cid, step} -> {cid, step.record} end),
       casts: Map.new(state.pending_casts, fn {cid, pending} -> {cid, pending.record} end)
     }
     |> public_properties()
@@ -374,7 +375,7 @@ defmodule VoxelRegion.World.Observation do
         build.()
 
       id ->
-        dyn_hash = :erlang.phash2({state.damage, state.anima, state.pending_casts}, 0x1_0000_0000)
+        dyn_hash = :erlang.phash2({state.damage, state.anima, state.pending_casts, state.volleys}, 0x1_0000_0000)
         VoxelRegion.ServeGate.coalesce({:property_batch, id, box, state.seq, dyn_hash}, build)
     end
   end
@@ -389,6 +390,7 @@ defmodule VoxelRegion.World.Observation do
         %{
           protection: state.protection.regions,
           structures: VoxelRegion.World.Structures.records(state),
+          volleys: Map.new(state.volleys, fn {cid, step} -> {cid, step.record} end),
           casts: Map.new(state.pending_casts, fn {cid, pending} -> {cid, pending.record} end)
         },
         box
@@ -410,6 +412,7 @@ defmodule VoxelRegion.World.Observation do
           protection: Codec.encode_protection(projected.protection),
           structures: Codec.encode_structures(projected.structures),
           casts: Codec.encode_casts(projected.casts),
+          volleys: Codec.encode_volleys(projected.volleys),
           structure_states: <<>>,
           bursts: <<>>,
           shard_id: shard_code(state)

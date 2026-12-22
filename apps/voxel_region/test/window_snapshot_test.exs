@@ -1207,6 +1207,7 @@ defmodule VoxelRegion.WindowSnapshotTest do
       magic: nil,
       anima: %{},
       pending_casts: %{},
+      volleys: %{},
       pages: Pages.new()
     }
   end

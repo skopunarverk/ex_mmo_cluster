@@ -4225,6 +4225,7 @@ defmodule VoxelRegion.World do
     :prepare_cast,
     :quote_cast,
     :authorize_cast,
+    :aim_cast,
     :check_cast,
     :prepare_beacon,
     :commit_beacon,
@@ -4660,6 +4661,16 @@ defmodule VoxelRegion.World do
         if elem(from, 0) == actor.player, do: send(actor.player, {:cast_failed, key})
         GenServer.reply(from, result)
         {:noreply, next}
+    end
+  end
+
+  defp info({:aim_cast, key, actor, request}, state),
+    do: {:noreply, Casting.update_aim(state, key, actor, request)}
+
+  defp info({:volley_moved, cid, pid, key}, state) do
+    case state.volleys[cid] do
+      %{pending: %{actor: %{action_key: ^key}}} -> {:noreply, Volley.cancel(state, cid, :moved, pid)}
+      _ -> {:noreply, state}
     end
   end
 
@@ -5310,6 +5321,7 @@ defmodule VoxelRegion.World do
                 :prepare_cast,
                 :volley_step,
                 :authorize_cast,
+                :aim_cast,
                 :check_cast,
                 :prepare_beacon,
                 :commit_beacon,

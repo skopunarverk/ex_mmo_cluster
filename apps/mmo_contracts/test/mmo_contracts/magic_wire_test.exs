@@ -73,7 +73,7 @@ defmodule MmoContracts.MagicWireTest do
   end
 
   test "Hello 71 接纳当前握手，拒绝 Hello 68 与更早版本" do
-    assert Session.Codec.protocol_version() == 73
+    assert Session.Codec.protocol_version() == 74
 
     # 魔法 v2 冻结样本在 Hello 46 冻结，Hello 47 扩展 0x7E 灵炁后缀，Hello 48 追加经济帧 18..26、不改样本字节；
     # Hello 49 给 PropertyBatch 追加 bursts；Hello 50..53 演进动量与结构碰撞线契约；
@@ -82,12 +82,12 @@ defmodule MmoContracts.MagicWireTest do
     # Hello 60 开放身体锚，Hello 65 开放 coupling_mask 位 6（:conduct），PropertyBatch 布局保持不变。
     assert @wire["protocol_version"] == 46
     assert @wire["property_batch_protocol_version"] == 49
-    hello = %Session.Hello{protocol_version: 73, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+    hello = %Session.Hello{protocol_version: 74, kernel_id: <<1::256>>, profile_id: <<2::256>>}
     {:ok, packet} = Session.Codec.encode(hello)
-    <<prefix::binary-size(9), 73::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 74::16, tail::binary>> = IO.iodata_to_binary(packet)
 
-    assert {:ok, %Session.Hello{protocol_version: 73}} =
-             Session.Codec.decode(prefix <> <<73::16>> <> tail)
+    assert {:ok, %Session.Hello{protocol_version: 74}} =
+             Session.Codec.decode(prefix <> <<74::16>> <> tail)
 
     for old <- [
           68,
@@ -346,7 +346,7 @@ defmodule MmoContracts.MagicWireTest do
 
     body =
       <<meta::binary, byte_size(r)::32, r::binary, 0::32, byte_size(s)::32, s::binary,
-        rest::binary, 0::32>>
+        rest::binary, 0::64>>
 
     <<header::binary, byte_size(body)::32, body::binary>>
   end
@@ -721,6 +721,30 @@ defmodule MmoContracts.MagicWireTest do
 
   # ── 施放记录 v2 ──
 
+  # 历史独立样本不改写。在 origin 后插入 Hello 74 的 73 B，火球朝 +Z，无落位。
+  defp cast_bytes(sample) do
+    case bytes(sample) do
+      <<head::binary-size(43), 0::24, next::binary-size(43), rest::binary>> ->
+        <<head::binary, 0::584, 0::24, next::binary, 0::128, 1.0::float-64, 0::392, rest::binary>>
+      <<head::binary-size(43), rest::binary>> ->
+        <<head::binary, 0::128, 1.0::float-64, 0::392, rest::binary>>
+    end
+  end
+
+  test "Hello 74 齐射独立字节、排序、计数、非有限值" do
+    v = %{live: 1, t0_us: 99, target: {-0.5, 1.0, 2.5}, sky: {-0.5, 6.0, 2.5},
+          radius_m: 3.0, emitted: 1, count: 4, windup_s: 1.5, program: <<42>>}
+    delta = %{3 => %{live: 0}, 9 => v}
+    bytes = <<3::64, 0::632, 9::64, 1, 99::64, -0.5::float-64, 1.0::float-64,
+              2.5::float-64, -0.5::float-64, 6.0::float-64, 2.5::float-64,
+              3.0::float-64, 1::16, 4::16, 1.5::float-64, 1::16, 42>>
+    assert Codec.encode_volleys(delta) == bytes
+    assert Codec.decode_volleys(bytes) == {:ok, delta}
+    for bad <- [bytes <> bytes, put(bytes, 87 + 74, 4), put(put(bytes, 87 + 17, 127), 87 + 18, 240)] do
+      assert {:error, :invalid_volley} = Codec.decode_volleys(bad)
+    end
+  end
+
   defp cast_fields(fields) do
     Map.new(fields, fn {caster, record} ->
       record =
@@ -733,6 +757,8 @@ defmodule MmoContracts.MagicWireTest do
               live: 1,
               t0_us: record["t0_us"],
               origin: List.to_tuple(record["origin"]),
+              aim: {0.0, 0.0, 1.0}, site_kind: 0,
+              site_pos: {0.0, 0.0, 0.0}, site_normal: {0.0, 0.0, 0.0},
               steps:
                 for(
                   st <- record["steps"],
@@ -750,14 +776,14 @@ defmodule MmoContracts.MagicWireTest do
     end)
   end
 
-  test "施放记录 v2 golden：已结算（第 2 步中断）46 B + 火球前摇 46 + 7 × 17 + n B，编解码逐字节一致" do
+  test "施放记录 v2 golden：已结算（第 2 步中断）119 B + 火球前摇 119 + 7 × 17 + n B，编解码逐字节一致" do
     s = sample("casts_fireball")
-    casts = bytes(s)
+    casts = cast_bytes(s)
     delta = cast_fields(s["fields"])
     program = ir_program("fireball")
 
     assert delta[1002].program == program
-    assert byte_size(casts) == 46 + 46 + 7 * 17 + byte_size(program)
+    assert byte_size(casts) == 119 + 119 + 7 * 17 + byte_size(program)
     assert Codec.encode_casts(delta) == casts
     assert Codec.decode_casts(casts) == {:ok, delta}
     assert Codec.encode_casts(%{}) == <<>>
@@ -775,8 +801,8 @@ defmodule MmoContracts.MagicWireTest do
   end
 
   test "施放记录 v2 随 PropertyBatch 末尾携带；完整批次不能含已结算记录" do
-    casts = bytes(sample("casts_fireball"))
-    <<settled::binary-size(46), pending::binary>> = casts
+    casts = cast_bytes(sample("casts_fireball"))
+    <<settled::binary-size(119), pending::binary>> = casts
 
     batch = fn complete, casts ->
       %MmoContracts.Voxel.PropertyBatch{
@@ -799,8 +825,8 @@ defmodule MmoContracts.MagicWireTest do
     size = byte_size(casts)
 
     # 帧尾：区域段、结构段各 0 长度，随后施放段 u32 长度与样本，最后是 0 长度的结构状态增量段、爆发段（Hello 49）与 shard_id:u32（Hello 73）。
-    assert binary_part(frame, byte_size(frame) - size - 24, size + 24) ==
-             <<0::32, 0::32, size::32>> <> casts <> <<0::32, 0::32, 0::32>>
+    assert binary_part(frame, byte_size(frame) - size - 28, size + 28) ==
+             <<0::32, 0::32, size::32>> <> casts <> <<0::32, 0::32, 0::32, 0::32>>
 
     assert {:ok, %{casts: ^casts}} = Codec.decode_m1(frame)
 
@@ -816,11 +842,11 @@ defmodule MmoContracts.MagicWireTest do
   test "施放记录 v2 反例：part_index 非排列（解码拒绝、编码显式失败）、fail_step 与 outcome 不符、截断与乱序" do
     bad = sample("casts_part_index_not_permutation")
     assert bad["expect"] == "invalid_cast"
-    assert {:error, :invalid_cast} = Codec.decode_casts(bytes(bad))
+    assert {:error, :invalid_cast} = Codec.decode_casts(cast_bytes(bad))
     assert_raise ArgumentError, fn -> Codec.encode_casts(cast_fields(bad["fields"])) end
 
-    casts = bytes(sample("casts_fireball"))
-    <<settled::binary-size(46), pending::binary>> = casts
+    casts = cast_bytes(sample("casts_fireball"))
+    <<settled::binary-size(119), pending::binary>> = casts
 
     # 记录内偏移 9 = outcome，10 = fail_step。outcome 1 必须带步号，0 / 2 必须不带；outcome 3 未定义。
     for {outcome, fail_step} <- [{1, 0}, {0, 1}, {2, 3}, {3, 0}] do
@@ -839,11 +865,11 @@ defmodule MmoContracts.MagicWireTest do
                {:ok, %{1001 => %{live: 0, outcome: outcome, fail_step: 0}}}
     end
 
-    # 前摇中记录的步数（偏移 43）改为 0，并去掉 7 步。
-    tail_at = 44 + 7 * 17
+    # 前摇中记录的步数（偏移 116）改为 0，并去掉 7 步。
+    tail_at = 117 + 7 * 17
 
     no_steps =
-      binary_part(pending, 0, 43) <>
+      binary_part(pending, 0, 116) <>
         <<0>> <> binary_part(pending, tail_at, byte_size(pending) - tail_at)
 
     for invalid <- [
@@ -851,8 +877,10 @@ defmodule MmoContracts.MagicWireTest do
           put(pending, 10, 1),
           put(pending, 8, 2),
           no_steps,
-          # 第 1 步调整时长（偏移 45，紧跟 part_index）的符号位置 1。
-          put(pending, 45, 0xBF),
+          # 第 1 步调整时长（偏移 118，紧跟 part_index）的符号位置 1。
+          put(pending, 118, 0xBF),
+          put(pending, 67, 3),
+          put(put(pending, 43, 127), 44, 240),
           pending <> settled,
           pending <> pending,
           binary_part(pending, 0, byte_size(pending) - 1),

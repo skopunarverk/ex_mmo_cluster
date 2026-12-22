@@ -33,7 +33,7 @@ defmodule SceneServer.Movement.CastActionTest do
       ready: true,
       transfer: nil,
       failure: nil,
-      state: %{position: {1.0, 2.0, 3.0}, yaw: 0},
+      state: %{position: {1.0, 2.0, 3.0}, yaw: 0, grounded: 1},
       # 真实 Player 状态恒有该字段；actor_context 把它作为确认位置的 tick 交给观察日志。
       simulation_tick: 0,
       config: %{profile: %{half_height: 0.9}},
@@ -47,6 +47,8 @@ defmodule SceneServer.Movement.CastActionTest do
       tick: 40,
       movement_scales: [{0, 1.0, 1.0}],
       action: nil,
+      volley_origin: nil,
+      floating_island: nil,
       action_seq: 0,
       # Scene 启动 Player 时恒给 scene，Player.init 恒设 embedded/stream（actor_context 与 domain_at 读之）；夹具补上同一字段。
       scene: self(),
@@ -66,7 +68,7 @@ defmodule SceneServer.Movement.CastActionTest do
       updates: %{transaction_seq: 0, revision: 1}
     }
 
-    request = %{action: 1, client_intent_seq: 11, request_id: 15, direction: {1.0, 0.0, 0.0}}
+    request = %{action: 1, client_intent_seq: 11, request_id: 15, program: <<2, 1>>, direction: {1.0, 0.0, 0.0}}
     %{state: state, request: request, id: id, from: {self(), make_ref()}}
   end
 
@@ -184,9 +186,12 @@ defmodule SceneServer.Movement.CastActionTest do
         s
       )
 
-    aim = %{c.request | action: 3, direction: {0.0, 1.0, 0.0}}
+    aim = %{c.request | action: 3, program: <<>>, direction: {0.0, 1.0, 0.0}}
     {:reply, {:ok, :controlled}, s} = Player.handle_call({:spell, c.id, aim, %{}}, c.from, s)
-    s = %{s | state: %{position: {4.0, 5.0, 6.0}, yaw: 0}}
+    assert_receive {:aim_cast, ^key, %{cid: 10}, update}
+    assert update.direction == aim.direction
+    assert update.program == c.request.program
+    s = %{s | state: %{position: {4.0, 5.0, 6.0}, yaw: 0, grounded: 1}}
     {:noreply, s} = Player.handle_info({:release_cast, key}, s)
     assert_receive {:authorize_cast, ^key, actor, request}
     assert actor.eye == {4.0, 5.6, 6.0}
@@ -216,7 +221,7 @@ defmodule SceneServer.Movement.CastActionTest do
     assert_receive {:cast_checkpoint, ^key}, 1_000
     refute_received {:release_cast, ^key}
 
-    s = %{s | state: %{position: {4.0, 5.0, 6.0}, yaw: 0}}
+    s = %{s | state: %{position: {4.0, 5.0, 6.0}, yaw: 0, grounded: 1}}
     {:noreply, s} = Player.handle_info({:cast_checkpoint, key}, s)
     assert_receive {:check_cast, ^key, actor, request}
     assert {actor.eye, actor.coherence_factor, request} == {{4.0, 5.6, 6.0}, 1.0, c.request}
@@ -485,7 +490,7 @@ defmodule SceneServer.Movement.CastActionTest do
     }
 
     {:noreply, s} = Player.handle_info({:cast_prepared, key, plan_allow}, s)
-    moved = %{s | state: %{position: {1.5, 2.0, 3.0}, yaw: 0}}
+    moved = %{s | state: %{position: {1.5, 2.0, 3.0}, yaw: 0, grounded: 1}}
     {:noreply, after_move} = Player.handle_info({:timeline, 40, 0, 1, [], []}, moved)
 
     refute_received {:cancel_cast, _, _, _}
@@ -509,7 +514,7 @@ defmodule SceneServer.Movement.CastActionTest do
         )
 
       {:noreply, s0} = Player.handle_info({:cast_prepared, k0, plan_block}, s0)
-      moved0 = %{s0 | state: %{position: {1.5, 2.0, 3.0}, yaw: 0}}
+      moved0 = %{s0 | state: %{position: {1.5, 2.0, 3.0}, yaw: 0, grounded: 1}}
       {:noreply, interrupted} = Player.handle_info({:timeline, 40, 0, 1, [], []}, moved0)
 
       assert_receive {:cancel_cast, ^k0, :interrupted_moved, _k}

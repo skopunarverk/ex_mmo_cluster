@@ -136,17 +136,17 @@ defmodule MmoContracts.BlueprintActionWireTest do
 
   test "Hello 72 接纳当前握手，拒绝旧版 Hello 70 与 69" do
     alias MmoContracts.Session
-    assert Session.Codec.protocol_version() == 73
+    assert Session.Codec.protocol_version() == 74
 
     hello = %Session.Hello{
-      protocol_version: 73,
+      protocol_version: 74,
       kernel_id: <<1::256>>,
       profile_id: <<2::256>>
     }
 
     assert {:ok, packet} = Session.Codec.encode(hello)
-    <<prefix::binary-size(9), 73::16, tail::binary>> = IO.iodata_to_binary(packet)
-    assert {:ok, ^hello} = Session.Codec.decode(prefix <> <<73::16>> <> tail)
+    <<prefix::binary-size(9), 74::16, tail::binary>> = IO.iodata_to_binary(packet)
+    assert {:ok, ^hello} = Session.Codec.decode(prefix <> <<74::16>> <> tail)
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<70::16>> <> tail)
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<69::16>> <> tail)
   end

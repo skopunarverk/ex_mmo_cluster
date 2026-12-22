@@ -218,8 +218,15 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     {clock, opts} = Keyword.pop(opts, :clock)
     {observer, opts} = Keyword.pop(opts, :timer_observer)
 
+    # 本组用各自文件日志验证余额和冷恢复。其他套件启动 Repo 后也必须沿用同一份隔离账，
+    # 保留 MMO 库存扣费与模块配置，避免切到共享 PG 角色。
+    {:ok, profile} = MmoContracts.WorldProfile.mmo_default(%{
+      world_id: "magic_structure", isolation: %{account_isolation: :isolated}
+    })
+
     world_opts =
       [
+        world_profile: profile,
         source: Source,
         log: Log,
         root: root,
@@ -476,6 +483,11 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     assert {:ok, %{caster: quote}} = spell(c, @ground_micro, bytes, action: 0, at: 1_500_000)
     assert quote.rejects == []
     {first, record} = build_program(c, @ground_micro, bytes, 2_000_000)
+    assert %{live: 1, target: {2.5, 1.0, 2.5}, sky: {2.5, 4.0, 2.5}, emitted: 1,
+             count: 2, program: ^bytes} = World.simulation_snapshot(c.w, [@cid], @box).volleys[@cid]
+    assert_receive {:canonical_delta, %{transaction: %{casts: %{@cid => %{live: 1,
+      site_kind: 2, site_pos: {2.5, 1.0, 2.5}, site_normal: normal}}}}}, 5_000
+    assert normal == {0.0, 1.0, 0.0}
     assert record.origin == {2.5, 4.0, 2.5}
     assert record.velocity == {0.0, -30.0, 0.0}
     assert_in_delta before - energy(c), quote.quote_j / 2, 1.0e-6
@@ -485,6 +497,8 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     assert [{second, %{origin: origin, live: 1}}] = Map.to_list(entries)
     assert origin == record.origin and second != first
     refute Map.has_key?(txn, :casts)
+    assert txn.volleys == %{@cid => %{live: 0}}
+    assert World.simulation_snapshot(c.w, [@cid], @box).volleys == %{}
     assert_in_delta before - energy(c), quote.quote_j, 1.0e-6
     seq = World.seq(c.w)
     send(c.w, msg)
@@ -510,6 +524,7 @@ defmodule VoxelRegion.MagicStructureWorldTest do
       assert_receive {:scheduled, msg, 500}
       send(c.w, msg)
       assert_receive {:canonical_delta, %{transaction: %{structures: entries}}}, 5_000
+      assert World.simulation_snapshot(c.w, [@cid], @box).volleys[@cid].emitted == count
       assert [%{origin: {x, 5.5, z}, velocity: {_, vy, _}, live: 1}] = Map.values(entries)
       radius2 = (x - 2.5) ** 2 + (z - 2.5) ** 2
       assert vy == -1.5 and radius2 > 0 and radius2 <= 1.4 * 1.4
@@ -522,7 +537,29 @@ defmodule VoxelRegion.MagicStructureWorldTest do
       assert_in_delta before - energy(c), 3 * quote.quote_j / 16, 1.0e-6
     end)
     assert log =~ "reason=:flight_quota"
+    assert_receive {:canonical_delta, %{transaction: %{volleys: %{@cid => %{live: 0}}}}}, 5_000
     refute_received {:scheduled, _, _}
+  end
+
+  test "齐射保留独立读条，移动只终止匹配动作且旧定时消息失效", c do
+    c = restart(c, timer_observer: self())
+    fund(c, 2_000_000, 1_000_000)
+    subscribe(c)
+    rain = Enum.find(Catalog.load(@catalog).presets, &(&1.id == "fire_rain"))
+    r = request(c, @ground_micro, rain.program, [])
+    actor = Map.merge(c.a, %{received_us: 2_000_000, clock_node: node()})
+    assert {:ok, %{outcome: nil}} = VoxelRegion.TestSupport.spell(c.w, actor, r)
+    assert_receive {:scheduled, timer, 500}
+    key = {actor.identity, r.client_intent_seq}
+    send(c.w, {:volley_moved, @cid, actor.player, {actor.identity, 0}})
+    assert {:ok, %{outcome: nil}} = spell(c, @ground_micro, program("lamp"), at: 4_000_000)
+    assert World.simulation_snapshot(c.w, [@cid], @box).volleys[@cid].emitted == 1
+    send(c.w, {:volley_moved, @cid, actor.player, key})
+    assert_receive {:canonical_delta, %{transaction: %{volleys: %{@cid => %{live: 0}}}}}, 5_000
+    seq = World.seq(c.w)
+    send(c.w, timer)
+    assert World.seq(c.w) == seq
+    assert World.simulation_snapshot(c.w, [@cid], @box).volleys == %{}
   end
 
   test "角色离场后已经投递的余次失效", c do
@@ -536,6 +573,7 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     send(c.w, {:caster_presence, @cid, c.a.player, :absent})
     send(c.w, msg)
     assert energy(c) == after_first
+    assert_receive {:canonical_delta, %{transaction: %{volleys: %{@cid => %{live: 0}}}}}, 5_000
     refute_received {:scheduled, _, _}
   end
 
@@ -1610,6 +1648,13 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     # 地面石 (2, 0, 2) 的顶面 y = 1：〈附〉的中心沿进入面法线外移该轴半尺寸（`Semblance` 落点规则）；板面法线为世界 +Y、
     # 半厚 = size3（设计 §11.4.2），所以中心 y = 1 + 0.05。
     {_, flat} = build_program(c, @ground_micro, bytes, 2_000_000)
+    assert_receive {:canonical_delta, %{transaction: %{casts: %{@cid => %{live: 1, site_kind: 1,
+      site_pos: {px, py, pz}, site_normal: normal}}}}}, 5_000
+    assert normal == {0.0, 1.0, 0.0}
+    # 从 (0.5,2.5,0.5) 瞄准 (20.5,7.5,20.5)/8，落到 y=1 的比例为 24/25。
+    assert_in_delta px, 2.48, 1.0e-9
+    assert_in_delta py, 1.0, 1.0e-9
+    assert_in_delta pz, 2.48, 1.0e-9
 
     # 线上字段照旧是 size1–3 原值（字节不变）；客户端 `HalfExtentsM` 自己按 (size1, size3, size2) 取三轴半尺寸。
     assert %{shape: 2, size1_m: 0.4, size2_mm: 600, size3_mm: 50, anchor_type: 1} = flat
@@ -1824,6 +1869,13 @@ defmodule VoxelRegion.MagicStructureWorldTest do
 
     await(fn -> Map.has_key?(observe(c.w).casts, @cid) end)
     key = {a.identity, seq}
+    original = observe(c.w).casts[@cid]
+    assert original.aim == {-1.0, 0.0, 0.0}
+    assert original.site_kind == 0
+    aim = {0.0, 0.0, 1.0}
+    send(c.w, {:aim_cast, key, a, %{request | direction: aim}})
+    await(fn -> observe(c.w).casts[@cid].aim == aim end)
+    assert observe(c.w).casts[@cid] == %{original | aim: aim}
 
     log = info_log(fn -> commit(c) end)
     assert_receive {:windup_disrupted, ^key, first}, 1_000

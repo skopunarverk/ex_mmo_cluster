@@ -222,6 +222,7 @@ defmodule VoxelRegion.World.WindowSnapshot do
         thermal: state.thermal && Map.take(state.thermal, [:config, :structures]),
         magic: state.magic && Map.take(state.magic, [:anima]),
         anima: anima,
+        volleys: Map.new(state.volleys, fn {cid, step} -> {cid, %{record: step.record}} end),
         pending_casts: pending_casts
       })
 
@@ -390,6 +391,7 @@ defmodule VoxelRegion.World.WindowSnapshot do
         thermal: state.thermal && Map.take(state.thermal, [:config, :structures]),
         magic: state.magic && Map.take(state.magic, [:anima]),
         anima: %{},
+        volleys: %{},
         pending_casts: %{}
       })
 
@@ -500,6 +502,7 @@ defmodule VoxelRegion.World.WindowSnapshot do
         thermal: state.thermal && Map.take(state.thermal, [:config, :structures]),
         magic: state.magic && Map.take(state.magic, [:anima]),
         anima: anima,
+        volleys: Map.new(state.volleys, fn {cid, step} -> {cid, %{record: step.record}} end),
         pending_casts: pending_casts
       })
 
