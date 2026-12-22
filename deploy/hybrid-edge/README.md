@@ -90,6 +90,9 @@ flowchart LR
    sudo install -m 0755 wsl2/voxim-llm-proxy.py /usr/local/sbin/voxim-llm-proxy.py
    ```
    创建 `/etc/systemd/system/voxim-local-wg-bridge.service`（`Type=oneshot`，`RemainAfterExit=yes`，`Environment=LOCAL_LAN_IP=<本机物理网卡IP>`，`ExecStart=/usr/local/sbin/voxim-local-wg-bridge.sh`）和 `voxim-llm-proxy.service`（`ExecStart=/usr/bin/python3 /usr/local/sbin/voxim-llm-proxy.py`，`Restart=always`），执行 `systemctl daemon-reload && systemctl enable --now voxim-local-wg-bridge.service voxim-llm-proxy.service`。
+3. **WSL2 永久防空闲休眠（必配，否则无终端打开约 8 秒后 `Ubuntu-22.04` 自动 `Stopped` 导致 `wg0` 与 `:24655` 断联）**：
+   - 在 `%USERPROFILE%\.wslconfig` 顶层加入 `[wsl2]` `vmIdleTimeout=-1`；
+   - 在 Windows 用户开机启动目录 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\voxim-wsl-keepalive.vbs` 放置后台保活句柄（`CreateObject("WScript.Shell").Run "wsl.exe -d Ubuntu-22.04 -u root -- sleep infinity", 0, False`），确保 `wslservice.exe` 始终持有 `Ubuntu-22.04` 活跃会话。
 
 ### 3.3 本机生产容器栈
 1. 在外置生产目录（如 `D:\voxim_qinglan_prod\`）拷贝 `docker-compose.local.yml.example` 为 `docker-compose.yml`、拷贝 `http_bridge.conf`，准备 `.env`（`VOXIM_HOST_IP`、`VOXIM_VERSION`、`MMO_DB_*`）与 `data/` 目录（**严禁将 `.env` 与私钥提交入库**）。

@@ -997,5 +997,314 @@ defmodule NpcServer.NpcMindCoreIntegrationTest do
       {[], state} = Brain.MindCore.handle_event(:observation_lost, state)
       assert Brain.MindCore.observe(state).paused_observation_lost == true
     end
+
+    test "idle_gap Jev 返回 {:error, reason}（如 HTTP 429）时绝不伪装成 :wait 静默冻结全天，进入退避后重试恢复" do
+      cid = 9404
+      jev_calls = start_supervised!({Agent, fn -> 0 end})
+
+      profile = %{
+        cid: cid,
+        outer_retry_base_ms: 15,
+        groups: [:move, :sense, :act, :build, :inventory, :dialogue, :skill],
+        tools: %{1 => "镐"},
+        skills: %{build: %{}, gather: %{}, travel: %{}, dig_cell: %{}},
+        jev: %{
+          api: :gemini_decisions,
+          url: "http://127.0.0.1:9/v1beta/decisions",
+          key: fn -> "test-key" end,
+          model: "gemini-decision-2",
+          timeout_ms: 5_000,
+          lane: :interactive
+        },
+        request: fn _ep, payload ->
+          criteria = get_in(payload, [:questions, :activity, :criteria]) || %{}
+
+          cond do
+            Map.has_key?(criteria, "use_the_time") ->
+              n = Agent.get_and_update(jev_calls, &{&1 + 1, &1 + 1})
+
+              if n == 1 do
+                {:error, {429, ~s({"error":{"code":429,"message":"temporarily rate-limited"}})}}
+              else
+                {:ok,
+                 %{
+                   "answers" => %{
+                     "activity" => %{
+                       "type" => "choice",
+                       "choice" => "use_the_time",
+                       "confidence" => 0.92
+                     }
+                   },
+                   "usage" => %{
+                     "total_tokens" => 100,
+                     "total_input_tokens" => 100,
+                     "total_output_tokens" => 0
+                   }
+                 }}
+              end
+
+            Map.has_key?(criteria, "1") ->
+              {:ok,
+               %{
+                 "answers" => %{
+                   "activity" => %{"type" => "choice", "choice" => "2", "confidence" => 0.90}
+                 },
+                 "usage" => %{
+                   "total_tokens" => 80,
+                   "total_input_tokens" => 80,
+                   "total_output_tokens" => 0
+                 }
+               }}
+
+            true ->
+              {:ok,
+               %{
+                 "answers" => %{
+                   "activity" => %{
+                     "type" => "choice",
+                     "choice" => "carry_on",
+                     "confidence" => 0.95
+                   }
+                 },
+                 "usage" => %{
+                   "total_tokens" => 80,
+                   "total_input_tokens" => 80,
+                   "total_output_tokens" => 0
+                 }
+               }}
+          end
+        end,
+        outer_fn: fn store, reason, _meta, ctx ->
+          case reason do
+            :review ->
+              {:ok, s1, _} =
+                Accept.accept(
+                  store,
+                  :outer,
+                  "add_command",
+                  %{
+                    "what" => "quick balance check",
+                    "why" => "start morning",
+                    "calls" => [%{"atom" => "query_balances", "args" => %{}}],
+                    "parent" => nil,
+                    "after" => []
+                  },
+                  ctx.now,
+                  ctx.profile
+                )
+
+              {:ok, s2, _} =
+                Accept.accept(
+                  s1,
+                  :outer,
+                  "add_plan_item",
+                  %{
+                    "what" => "sleep tonight",
+                    "why" => "rest shift",
+                    "how" => %{"sleep_until" => %{"day" => 2, "time" => "04:30"}},
+                    "bindings" => [],
+                    "window" => %{"day" => 1, "from" => "22:30", "to" => "23:59"},
+                    "not_before" => nil,
+                    "parent" => nil,
+                    "after" => []
+                  },
+                  ctx.now,
+                  ctx.profile
+                )
+
+              {:ok, s2}
+
+            :idle_gap ->
+              {:ok, s1, _} =
+                Accept.accept(
+                  store,
+                  :outer,
+                  "add_command",
+                  %{
+                    "what" => "next daytime patrol",
+                    "why" => "use daytime gap actively",
+                    "calls" => [%{"atom" => "query_balances", "args" => %{}}],
+                    "parent" => nil,
+                    "after" => []
+                  },
+                  ctx.now,
+                  ctx.profile
+                )
+
+              {:ok, s1}
+          end
+        end
+      }
+
+      state = Brain.MindCore.init(profile)
+
+      obs = %{
+        self: %{entity_id: cid, position: {0.0, 64.0, 0.0}},
+        entities: [],
+        balances: [],
+        world_time: %{day: 1, minute_of_day: 420}
+      }
+
+      # 1. 冷启动 review 建好短任务 c1 + 夜间睡眠 s1
+      {[], state} = Brain.MindCore.handle_event({:observation, obs}, state)
+      assert_receive {:mind_core, _, {:outer_done, _}} = review_msg, 2_000
+      {cmds, state} = Brain.MindCore.handle_event(review_msg, state)
+
+      {cmds, state} =
+        Enum.reduce(1..2, {cmds, state}, fn _, {acc_cmds, acc_state} ->
+          receive do
+            {:mind_core, _, {:tier, _, _}} = tier_msg ->
+              {more, s} = Brain.MindCore.handle_event(tier_msg, acc_state)
+              {acc_cmds ++ more, s}
+          after
+            200 -> {acc_cmds, acc_state}
+          end
+        end)
+
+      assert [%{id: cmd_id, verb: :query_balances}] = cmds
+
+      # 2. 完成早间短任务 c1 -> 进入白天空档 idle_gap（距 22:30 还有 930 分钟）
+      {[], state} =
+        Brain.MindCore.handle_event(
+          {:outcome, %{id: cmd_id, verb: :query_balances, status: :done, data: %{}}},
+          state
+        )
+
+      # 3. 第一次 idle_gap Jev 返回 {:error, {429, ...}}：绝不能置 idle_gap_suppressed? = true，而应进入退避
+      assert_receive {:mind_core, _, {:jev, :idle_gap, _, {:error, {429, _}}}} = jev_err_msg, 2_000
+      {[], state} = Brain.MindCore.handle_event(jev_err_msg, state)
+
+      observed_after_429 = Brain.MindCore.observe(state)
+      assert observed_after_429.idle_gap_suppressed? == false
+      assert observed_after_429.outer_failures == 1
+
+      # 4. 退避定时器到期后自动重问 idle_gap Jev -> :use_the_time -> 触发 :idle_gap 表思考排入下一项白天任务
+      assert_receive {:mind_core_timer, {:outer_retry, _}} = retry_timer, 1_000
+      {[], state} = Brain.MindCore.handle_event(retry_timer, state)
+
+      assert_receive {:mind_core, _, {:jev, :idle_gap, _, :use_the_time}} = jev_ok_msg, 2_000
+      {[], state} = Brain.MindCore.handle_event(jev_ok_msg, state)
+
+      assert_receive {:mind_core, _, {:outer_done, _}} = gap_outer_msg, 2_000
+      {next_cmds, state} = Brain.MindCore.handle_event(gap_outer_msg, state)
+
+      {next_cmds, state} =
+        receive do
+          {:mind_core, _, {:tier, _, _}} = tier_msg ->
+            {more, s} = Brain.MindCore.handle_event(tier_msg, state)
+            {next_cmds ++ more, s}
+        after
+          500 -> {next_cmds, state}
+        end
+
+      assert [%{verb: :query_balances}] = next_cmds
+      assert Brain.MindCore.observe(state).outer_failures == 0
+    end
+
+    test "自然回顾 (:review) 遇 HTTP 429 失败且树中有未来睡眠日程时，回滚未完成 review 事实并在退避后重试而非整日冻结" do
+      cid = 9308
+      review_calls = start_supervised!({Agent, fn -> 0 end})
+
+      initial_store =
+        Store.new(experiences: G0.experiences())
+        |> Store.commit!(:decide, :append_fact, %{
+          kind: :review,
+          text: "Day 1 review.",
+          at: %{day: 1, minute: 480},
+          judged: true,
+          data: %{"cause" => "cold_start", "day" => 1}
+        })
+        |> Store.commit!(:accept, :add_node, %{
+          id: "s1",
+          kind: :schedule,
+          what: "Sleep after night watch shift",
+          why: "rest",
+          how: %{sleep_until: %{day: 2, minute: 630}},
+          window: %{day: 2, from: 270, to: 630},
+          created_at: %{day: 1, minute: 1200}
+        })
+        |> Store.commit!(:importance, :set_tier, %{node_id: "s1", tier: 4})
+
+      mem_agent = start_supervised!({Agent, fn -> %{cid => Store.to_map(initial_store)} end}, id: :rev_mem)
+
+      profile = %{
+        cid: cid,
+        who: "Lin Tiao, night watch scout",
+        groups: [:move, :sense, :act, :build, :inventory, :dialogue, :skill],
+        tools: %{1 => "镐"},
+        skills: %{build: %{}, gather: %{}, travel: %{}, dig_cell: %{}},
+        memory_store: mem_agent,
+        outer_retry_base_ms: 30,
+        unattended_outer_cooldown_ms: 60_000,
+        human_online_fn: fn -> 0 end,
+        tier_fn: fn _root_id, _ctx -> 3 end,
+        jev_fn: fn _kind, _ctx -> :carry_on end,
+        outer_fn: fn store, :review, _meta, ctx ->
+          attempt = Agent.get_and_update(review_calls, fn n -> {n + 1, n + 1} end)
+
+          if attempt == 1 do
+            {:error, {429, "rate_limited"}}
+          else
+            {:ok, s1, _} =
+              Accept.accept(
+                store,
+                :outer,
+                "add_command",
+                %{
+                  "what" => "night watch patrol check",
+                  "why" => "patrol camp perimeter",
+                  "calls" => [%{"atom" => "query_balances", "args" => %{}}],
+                  "window" => nil,
+                  "not_before" => nil,
+                  "after" => []
+                },
+                ctx.now,
+                ctx.profile
+              )
+
+            {:ok, s1}
+          end
+        end
+      }
+
+      state = Brain.MindCore.init(profile)
+
+      obs_day2 = %{
+        self: %{entity_id: cid, position: {-8.5, 516.91, 26.5}},
+        entities: [],
+        balances: [],
+        world_time: %{day: 2, minute_of_day: 5}
+      }
+
+      # 1. 跨入 Day 2 触发 :day_rollover review，首次返回 {:error, {429, ...}, _, _}
+      {[], state} = Brain.MindCore.handle_event({:observation, obs_day2}, state)
+      assert_receive {:mind_core, _, {:outer_done, {:error, {429, _}, _, _}}} = err_msg, 2_000
+      {[], state} = Brain.MindCore.handle_event(err_msg, state)
+
+      obs_after_err = Brain.MindCore.observe(state)
+      assert obs_after_err.outer_failures == 1
+      # 失败的 outer 不得附加 60s 无人在线冷却压制退避重试
+      assert obs_after_err.unattended_pace_ms == nil
+
+      # 2. 退避定时器到期后必须重新触发 :review 并成功派发夜哨动作
+      assert_receive {:mind_core_timer, {:outer_retry, _}} = retry_timer, 1_000
+      {[], state} = Brain.MindCore.handle_event(retry_timer, state)
+
+      assert_receive {:mind_core, _, {:outer_done, {:ok, _, _}}} = ok_msg, 2_000
+      {cmds, state} = Brain.MindCore.handle_event(ok_msg, state)
+
+      {cmds, state} =
+        receive do
+          {:mind_core, _, {:tier, _, _}} = tier_msg ->
+            {more, s} = Brain.MindCore.handle_event(tier_msg, state)
+            {cmds ++ more, s}
+        after
+          300 -> {cmds, state}
+        end
+
+      assert [%{verb: :query_balances}] = cmds
+      assert Agent.get(review_calls, & &1) == 2
+      assert Brain.MindCore.observe(state).outer_failures == 0
+    end
   end
 end

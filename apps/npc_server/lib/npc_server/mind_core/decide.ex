@@ -238,9 +238,19 @@ defmodule NpcServer.MindCore.Decide do
   否则恢复为 `:binding`（`:resume_frame_binding`）。
   """
   @spec apply_outer_finished(Store.t(), term(), map()) :: {Store.t(), [action()]}
-  def apply_outer_finished(%Store{} = store, _result, now) do
+  def apply_outer_finished(%Store{} = store, result, now) do
     norm_now = Store.normalize_time(now)
-    store1 = Store.commit!(store, :decide, :clear_awaiting_thought, %{})
+
+    store0 =
+      case {store.awaiting_thought, outer_failed_result?(result)} do
+        {%{reason: :review, requested_at: req_at}, true} when is_map(req_at) ->
+          Store.commit!(store, :decide, :rollback_review_fact, %{requested_at: req_at})
+
+        _ ->
+          store
+      end
+
+    store1 = Store.commit!(store0, :decide, :clear_awaiting_thought, %{})
 
     store2 =
       store1.frame_binding
@@ -263,6 +273,11 @@ defmodule NpcServer.MindCore.Decide do
 
     {store2, []}
   end
+
+  # 仅对正常返回的表思考传输/HTTP 失败（4 元组 {:error, reason, partial_store, stats}，如 HTTP 429 / 超时）回滚占位 review 事实；
+  # worker 进程崩溃（{:DOWN, ...} 传入的 2 元组 {:error, exit_reason}）保留已写事实以防确定性代码崩溃陷入 :review 死循环。
+  defp outer_failed_result?({:error, _reason, %Store{}, _stats}), do: true
+  defp outer_failed_result?(_), do: false
 
   @doc "判定计划表此刻是否真为空（直接委托 `QueueView.compute/2` 的 `plan_empty?`，修 P2-1）。"
   @spec still_empty?(Store.t(), map()) :: boolean()

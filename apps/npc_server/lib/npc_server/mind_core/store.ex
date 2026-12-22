@@ -116,6 +116,7 @@ defmodule NpcServer.MindCore.Store do
     advance_retain_diary_cursor: :retain_diary_cursor,
     set_awaiting_thought: :awaiting_thought,
     clear_awaiting_thought: :awaiting_thought,
+    rollback_review_fact: :review_facts,
     put_slot_answer: :slot_answers,
     set_boot: :boot
   }
@@ -141,6 +142,7 @@ defmodule NpcServer.MindCore.Store do
     retain_cursor: :memory,
     retain_diary_cursor: :memory,
     awaiting_thought: :decide,
+    review_facts: :decide,
     slot_answers: :accept,
     boot: :boot
   }
@@ -1728,6 +1730,22 @@ defmodule NpcServer.MindCore.Store do
 
   defp apply_op(store, :clear_awaiting_thought, _payload) do
     {:ok, %{store | version: store.version + 1, awaiting_thought: nil}}
+  end
+
+  # 表思考 :review 请求因 HTTP 429 / 网络故障或冷重启中断未完成时，撤回本次尚未完成的 :review 占位事实，
+  # 保持 seq.fact 单调不退以兼容各游标不变量，确保退避到期后自然回顾能按既有判据重试而非整日冻结。
+  defp apply_op(store, :rollback_review_fact, %{requested_at: raw_at}) when is_map(raw_at) do
+    req_at = normalize_time(raw_at)
+
+    case Enum.reverse(store.facts)
+         |> Enum.find(fn f -> f.kind == :review and f.at == req_at end) do
+      nil ->
+        {:ok, store}
+
+      target ->
+        updated_facts = Enum.reject(store.facts, &(&1.id == target.id))
+        {:ok, %{store | version: store.version + 1, facts: updated_facts}}
+    end
   end
 
   defp apply_op(

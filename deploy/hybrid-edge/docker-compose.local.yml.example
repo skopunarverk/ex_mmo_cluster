@@ -38,15 +38,18 @@ services:
     env_file:
       - ./data/hindsight.env
     environment:
-      # 通过 WSL2 voxim-llm-proxy.py -> wg0 -> 云端本地 LLM 网关
+      # 通过 WSL2 voxim-llm-proxy.py -> wg0 -> 云端本地 LLM 网关；本机多核宿主机放开 ORT 8 线程与 32 批大小，将重排压到 ~1s 内
       HINDSIGHT_API_LLM_BASE_URL: http://host.docker.internal:24655/v1beta/openai
+      OMP_NUM_THREADS: "8"
+      HINDSIGHT_API_EMBEDDINGS_ONNX_BATCH_SIZE: "32"
+      HINDSIGHT_API_RERANKER_FLASHRANK_BATCH_SIZE: "32"
     ports:
       - "127.0.0.1:24650:8888"
     volumes:
       - hindsight_data:/home/hindsight/.pg0
     mem_limit: 4096m
     memswap_limit: 4096m
-    cpus: 2.0
+    cpus: 8.0
     stop_grace_period: 45s
 
   app:

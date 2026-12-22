@@ -64,7 +64,10 @@ defmodule NpcServer.QinglanMindCorePackageTest do
                "id" => "324e53ee00459b0c78a9383f9161e0574512244c5c5506a4391972668adbf6dc",
                "name" => "stone steps"
              }
+             | _rest_designs
            ] = raw["designs"]
+
+    assert length(raw["designs"]) >= 4
 
     party_obs = %{
       id: 1,
@@ -101,7 +104,7 @@ defmodule NpcServer.QinglanMindCorePackageTest do
         assert {MindCore, profile} = NpcRegistry.brain("mind_core", params)
         assert profile.check_spend == true
         assert profile.hindsight == %{url: "http://127.0.0.1:9"}
-        assert length(profile.designs) == 1
+        assert length(profile.designs) == length(raw["designs"])
         assert profile.genesis == Map.get(resident, "genesis", false)
 
         state = MindCore.init(Map.put(profile, :memory_store, nil))

@@ -454,6 +454,30 @@ defmodule NpcServer.Brain.MindCore do
   end
 
   def handle_event(
+        {:mind_core, tag, {:jev, :idle_gap, %{gap: gap, sig: _sig}, {:error, reason}}},
+        %__MODULE__{} = state
+      ) do
+    case state.workers.jev do
+      %{tag: ^tag, ref: ref} ->
+        Process.demonitor(ref, [:flush])
+
+        Logger.warning(
+          "npc_mind_core_idle_gap_jev_backoff cid=#{inspect(state.cid)} next=#{gap.node_id} gap_min=#{gap.gap_minutes} reason=#{inspect(reason)}"
+        )
+
+        state =
+          state
+          |> put_worker(:jev, nil)
+          |> enter_outer_backoff(reason)
+
+        pump(state)
+
+      _ ->
+        {[], state}
+    end
+  end
+
+  def handle_event(
         {:mind_core, tag, {:jev, :idle_gap, %{gap: gap, sig: sig}, verdict}},
         %__MODULE__{} = state
       ) do
@@ -484,6 +508,7 @@ defmodule NpcServer.Brain.MindCore do
 
           state =
             %{state | store: store1, idle_gap_settled_sig: next_sig}
+            |> then(fn s -> if decision == :wait, do: clear_outer_backoff(s), else: s end)
             |> persist_if_changed()
 
           dispatch_and_pump(state, actions)
@@ -664,7 +689,9 @@ defmodule NpcServer.Brain.MindCore do
           }
           |> maybe_clear_stuck_gate_on_review(trigger_reason)
           |> maybe_record_stuck_blocking_key(record_stuck_key?, blocking_key)
-          |> maybe_enter_unattended_pace(trigger_reason)
+          |> then(fn s ->
+            if clean_outer_ok?, do: maybe_enter_unattended_pace(s, trigger_reason), else: s
+          end)
           |> persist_if_changed()
 
         dispatch_and_pump(state, actions)
@@ -1889,6 +1916,7 @@ defmodule NpcServer.Brain.MindCore do
       {:ok, "use_the_time"} -> :use_the_time
       {:ok, "wait"} -> :wait
       {:fallback, default} -> default
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -1991,6 +2019,7 @@ defmodule NpcServer.Brain.MindCore do
              ) do
           {:ok, choice} -> choice
           {:fallback, default} -> default
+          {:error, _reason} -> "none_fits"
         end
     end
   end
@@ -2016,6 +2045,7 @@ defmodule NpcServer.Brain.MindCore do
     case ask_real_jev_choice(profile, cid, :mind_core_tier, jev_profile, situation, 2) do
       {:ok, choice} -> String.to_integer(choice)
       {:fallback, default} -> default
+      {:error, _reason} -> 2
     end
   end
 
@@ -2058,7 +2088,7 @@ defmodule NpcServer.Brain.MindCore do
               "npc_mind_core_jev_failed cid=#{inspect(cid)} op=#{operation} reason=#{inspect(reason)}"
             )
 
-            {:fallback, fallback}
+            {:error, reason}
         end
     end
   end
