@@ -1,7 +1,7 @@
 defmodule NpcServer.MemoryLimiterTest do
   @moduledoc """
   测试节点级 Hindsight 并发限流器（`NpcServer.MindCore.MemoryLimiter`）的自维护不变量：
-  - `LIM-1`：并发执行严格不超过 `max_inflight`（多余调用按 FIFO 排队放行）；
+  - `LIM-1`：并发执行严格不超过 `max_inflight`（同车道按 FIFO 排队放行）；
   - `LIM-2`：持证进程异常崩溃被杀后 `:DOWN` 立即释放许可，绝不泄漏；
   - `LIM-3`：等待超时返回 `{:error, :limiter_timeout}` 并清理排队项，不阻滞后续调用。
   """
@@ -110,5 +110,72 @@ defmodule NpcServer.MemoryLimiterTest do
     elapsed = System.monotonic_time(:millisecond) - t0
     assert elapsed >= 90
     assert %{inflight: 0, cooldowns: 0, queued: 0} = MemoryLimiter.observe(limiter)
+  end
+
+  test "后台不能占满双槽，交互在后台排队期间可立即执行" do
+    limiter = start_supervised!({MemoryLimiter, name: nil, max_inflight: 2})
+    first = hold(limiter, :background)
+    assert_receive {:holding, :background}
+    second = hold(limiter, :background)
+    await_queued(limiter, 1)
+    assert %{background_inflight: 1, background_queued: 1} = MemoryLimiter.observe(limiter)
+    assert :ok = MemoryLimiter.with_permit(limiter, 500, fn -> :ok end)
+    finish(first)
+    assert_receive {:holding, :background}
+    finish(second)
+  end
+
+  test "满槽时后到的交互先于后台获证" do
+    limiter = start_supervised!({MemoryLimiter, name: nil, max_inflight: 2})
+    a = hold(limiter, :interactive)
+    b = hold(limiter, :interactive)
+    assert_receive {:holding, :interactive}
+    assert_receive {:holding, :interactive}
+    bg = hold(limiter, :background)
+    await_queued(limiter, 1)
+    next = hold(limiter, :interactive)
+    await_queued(limiter, 2)
+    finish(a)
+    assert_receive {:holding, lane}
+    assert lane == :interactive
+    finish(next)
+    assert_receive {:holding, :background}
+    finish(bg)
+    finish(b)
+  end
+
+  defp hold(limiter, lane) do
+    parent = self()
+
+    Task.async(fn ->
+      MemoryLimiter.with_permit(
+        limiter,
+        2000,
+        fn ->
+          send(parent, {:holding, lane})
+
+          receive do
+            :finish -> :ok
+          end
+        end,
+        lane: lane
+      )
+    end)
+  end
+
+  defp finish(task) do
+    send(task.pid, :finish)
+    assert :ok = Task.await(task)
+  end
+
+  defp await_queued(limiter, n) do
+    assert Enum.any?(1..100, fn _ ->
+             if MemoryLimiter.observe(limiter).queued == n do
+               true
+             else
+               Process.sleep(5)
+               false
+             end
+           end)
   end
 end

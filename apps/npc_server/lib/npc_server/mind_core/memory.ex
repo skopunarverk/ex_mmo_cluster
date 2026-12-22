@@ -228,9 +228,11 @@ defmodule NpcServer.MindCore.Memory do
       started = System.monotonic_time(:millisecond)
 
       result =
-        MemoryLimiter.with_permit(cfg.recall_timeout_ms, fn ->
-          adapter.recall(base_cfg, desc, now_ms)
-        end)
+        MemoryLimiter.with_permit(
+          cfg.recall_timeout_ms,
+          fn -> adapter.recall(base_cfg, desc, now_ms) end,
+          lane: lane
+        )
 
       case result do
         {:ok, %{results: results}} when is_list(results) ->
@@ -307,9 +309,11 @@ defmodule NpcServer.MindCore.Memory do
           Hindsight.for_background_recall(Map.put(base, :timeout_ms, cfg.recall_timeout_ms))
 
         fn desc ->
-          MemoryLimiter.with_permit(cfg.recall_timeout_ms, fn ->
-            adapter.recall(background, desc, now_ms)
-          end)
+          MemoryLimiter.with_permit(
+            cfg.recall_timeout_ms,
+            fn -> adapter.recall(background, desc, now_ms) end,
+            lane: :background
+          )
         end
       else
         deadline = started + Map.get(cfg, :interactive_recall_timeout_ms, cfg.recall_timeout_ms)
@@ -398,9 +402,11 @@ defmodule NpcServer.MindCore.Memory do
 
     with {:ok, ensured_now?} <- ensure_if_needed(adapter, hcfg, cfg.who, ensured?) do
       retain_res =
-        MemoryLimiter.with_permit(min(cfg.timeout_ms, 30_000), fn ->
-          adapter.retain(hcfg, episodes)
-        end)
+        MemoryLimiter.with_permit(
+          min(cfg.timeout_ms, 30_000),
+          fn -> adapter.retain(hcfg, episodes) end,
+          lane: :background
+        )
 
       case retain_res do
         {:ok, %{retained: retained, facts: facts}} ->
@@ -428,23 +434,27 @@ defmodule NpcServer.MindCore.Memory do
     wait = deadline - System.monotonic_time(:millisecond)
 
     if wait > 0 do
-      MemoryLimiter.with_permit(wait, fn ->
-        remaining = deadline - System.monotonic_time(:millisecond)
+      MemoryLimiter.with_permit(
+        wait,
+        fn ->
+          remaining = deadline - System.monotonic_time(:millisecond)
 
-        if remaining > 0 do
-          task =
-            Task.async(fn ->
-              adapter.recall(Map.put(base, :timeout_ms, remaining), desc, now_ms)
-            end)
+          if remaining > 0 do
+            task =
+              Task.async(fn ->
+                adapter.recall(Map.put(base, :timeout_ms, remaining), desc, now_ms)
+              end)
 
-          case Task.yield(task, remaining) || Task.shutdown(task, :brutal_kill) do
-            {:ok, result} -> result
-            nil -> {:error, :timeout}
+            case Task.yield(task, remaining) || Task.shutdown(task, :brutal_kill) do
+              {:ok, result} -> result
+              nil -> {:error, :timeout}
+            end
+          else
+            {:error, :limiter_timeout}
           end
-        else
-          {:error, :limiter_timeout}
-        end
-      end)
+        end,
+        lane: :interactive
+      )
     else
       {:error, :recall_batch_short_circuited}
     end

@@ -1067,6 +1067,14 @@ defmodule NpcServer.MindCoreMemoryTest do
   end
 
   defmodule Barrier do
+    def retain(cfg, _) do
+      send(cfg.url, {:started, self(), :retain})
+
+      receive do
+        :finish -> {:ok, %{retained: 1, facts: 1}}
+      end
+    end
+
     def recall(cfg, desc, _) do
       key = desc[:tags] || :topic
       send(cfg.url, {:started, self(), key})
@@ -1077,6 +1085,25 @@ defmodule NpcServer.MindCoreMemoryTest do
            %{results: [%{"id" => inspect(key), "text" => inspect(key), "type" => "experience"}]}}
       end
     end
+  end
+
+  test "写入和后台召回共享后台配额，交互在写入完成前返回" do
+    start_supervised!({MemoryLimiter, max_inflight: 2})
+    cfg = %{Memory.config(%{hindsight: %{adapter: Barrier}}, 101) | url: self()}
+    write = Task.async(fn -> Memory.retain_batch(cfg, true, [%{}]) end)
+    assert_receive {:started, writer, :retain}, 500
+    bg = Task.async(fn -> Memory.recall(cfg, Store.new(), %{}, lane: :background) end)
+    fg = Task.async(fn -> Memory.recall(cfg, Store.new(), %{}, lane: :interactive) end)
+    assert_receive {:started, reader, :topic}, 500
+    assert %{background_inflight: 1, interactive_inflight: 1} = MemoryLimiter.observe()
+    send(reader, :finish)
+    assert {:ok, %{failed_routes: 0}} = Task.await(fg, 1000)
+    send(writer, :finish)
+    assert {:ok, %{retained: 1}} = Task.await(write)
+    assert_receive {:started, other, :topic}, 500
+    assert %{background_inflight: 1} = MemoryLimiter.observe()
+    send(other, :finish)
+    assert {:ok, %{failed_routes: 0}} = Task.await(bg)
   end
 
   test "交互首发焦点人物和主题，合并仍按语义顺序" do

@@ -457,3 +457,11 @@ flowchart LR
   经历保存失败立即 rejected（B）；未放行的旧项被新 `choose_activity` 覆盖时显式 raise（C，正常路径不可达，只加断言）；钟回退按剩余等待重算（E）；
   回合在途时活动失败、回合决定停下后按 `ask_when_addressed?/1` 判是否放行（F）；补用例：保存失败立即 rejected、回退后仍等满剩余、
   回合停下作废时放行、直呼时经历尚未存完仍先存后问、“活动失败 → 发问失败 → 重问”后该活动的经历恰好一条（G）。测试结果见汇报。
+
+## 2026-12-22 青岚 r8 交互召回隔离
+
+r7 实跑中后台占槽令交互排队 1046 ms，另有双路重排跨批超过 2000 ms。依据 [Dean 与 Barroso 的延迟分级思路](https://research.google/pubs/the-tail-at-scale/) 和 [OTP queue](https://www.erlang.org/doc/apps/stdlib/queue.html)，Memory 只声明车道，MemoryLimiter 独占许可、监视、取消与冷却。各车道 FIFO，交互先发，不抢占运行中的请求。后台写入与召回共享最多 max(1, 总槽数 − 1) 个槽，冷却占用原车道。单槽时只保留优先级。持续交互饱和时后台可能等到显式超时。
+
+验证用独立限流器及阻塞适配器观察分车道在途、队列和放行顺序，覆盖两槽预留、满槽优先、写入与后台召回争用，复用超时取消、冷却与进程退出测试。共享截止时间和语义合并不变。真实 HTTP 质量与时延单独比较，命令与结果见 `.demo/observe/r8/report.md`。
+
+同版 Hindsight 的 `memory_engine.py::_resolve_reranker_max_candidates` 优先读取分档配置。保留人物和地点 MID 的检索广度，只限制重排。实库副本中 30/30 保留 27/35 条 Top-5，优于 24/24 的 18/35 与 16/24 的 17/35，双路最慢 1100.2 ms。32/32 保留 29/35，但 4/30 次超过 1200 ms。故选 30，单条 token 与语义开关不变。

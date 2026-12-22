@@ -41,9 +41,9 @@ services:
       # 通过 WSL2 voxim-llm-proxy.py -> wg0 -> 云端本地 LLM 网关
       HINDSIGHT_API_LLM_BASE_URL: http://host.docker.internal:24655/v1beta/openai
       OMP_NUM_THREADS: "4"
-      HINDSIGHT_API_RERANKER_MAX_CANDIDATES: "96"
-      HINDSIGHT_API_RERANKER_MAX_CANDIDATES_LOW: "48"
-      HINDSIGHT_API_RERANKER_MAX_CANDIDATES_MID: "64"
+      HINDSIGHT_API_RERANKER_MAX_CANDIDATES: "30"
+      HINDSIGHT_API_RERANKER_MAX_CANDIDATES_LOW: "30"
+      HINDSIGHT_API_RERANKER_MAX_CANDIDATES_MID: "30"
       HINDSIGHT_API_RERANKER_MAX_TOKENS_PER_CANDIDATE: "192"
       HINDSIGHT_API_EMBEDDINGS_ONNX_BATCH_SIZE: "32"
       HINDSIGHT_API_RERANKER_FLASHRANK_BATCH_SIZE: "32"
@@ -57,7 +57,7 @@ services:
     stop_grace_period: 45s
 
   app:
-    image: voxim-server:${VOXIM_VERSION:-20261221-qinglan-sharded-r2}
+    image: voxim-server:${VOXIM_VERSION:-20261221-qinglan-sharded-r8}
     restart: unless-stopped
     logging:
       driver: json-file
