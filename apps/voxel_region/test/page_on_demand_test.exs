@@ -148,6 +148,12 @@ defmodule VoxelRegion.PageOnDemandTest do
       residency_idle_s: 0
     ]
 
+    # 文件世界各自持有角色账本，避免 PG 用例启动 Repo 后不同世界的供料回执互相冲突。
+    opts =
+      if context[:database],
+        do: opts,
+        else: Keyword.put(opts, :world_profile, VoxelRegion.TestSupport.isolated_profile())
+
     # 液体用例：已发布目录 + 液体步进参数（步长 1 小时，步进由用例手动投递，同 `liquid_world_test`）。
     opts =
       if context[:liquid] do

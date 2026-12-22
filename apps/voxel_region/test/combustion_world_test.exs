@@ -488,6 +488,7 @@ defmodule VoxelRegion.CombustionWorldTest do
     end
   end
 
+  @tag :local_assets
   test "木面槽按实际体积点燃与耗尽，删除附件而不删除宿主", c do
     short_fuel(c)
     {:ok, _} = World.apply_edit(c.w, {1, 1, 2}, 11)
