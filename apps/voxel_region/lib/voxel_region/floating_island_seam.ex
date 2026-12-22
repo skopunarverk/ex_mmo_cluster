@@ -35,7 +35,8 @@ defmodule VoxelRegion.FloatingIslandSeam do
   """
   @spec merge_chunk_cells(binary(), binary()) :: binary()
   def merge_chunk_cells(primary, secondary)
-      when is_binary(primary) and is_binary(secondary) and byte_size(primary) == byte_size(secondary) do
+      when is_binary(primary) and is_binary(secondary) and
+             byte_size(primary) == byte_size(secondary) do
     cond do
       ChunkOccupancy.all_zero?(secondary) -> primary
       ChunkOccupancy.all_zero?(primary) -> secondary
@@ -132,26 +133,26 @@ defmodule VoxelRegion.FloatingIslandSeam do
           CanonicalSnapshot.t(),
           CanonicalSnapshot.t(),
           {integer(), integer(), integer()}
-        ) :: CanonicalSnapshot.t() | {:error,:fine_unsupported}
-  def merge_with_island_snapshot(main,island,anchor) do
+        ) :: CanonicalSnapshot.t() | {:error, :fine_unsupported}
+  def merge_with_island_snapshot(main, island, anchor) do
     # 域重标只适用于旧载荷。绝不覆盖主域 Fine 或复用岛域的 birth_seq。
-    if Enum.any?([main,island],fn snap ->
-         Enum.any?(snap.regions,&match?({_,<<"VXR",v,_::binary>>} when v in [?E,?F],&1))
-       end), do: {:error,:fine_unsupported}, else: merge_ordinary(main,island,anchor)
+    if Enum.any?([main, island], fn snap ->
+         Enum.any?(snap.regions, &match?({_, <<"VXR", v, _::binary>>} when v in [?E, ?F], &1))
+       end), do: {:error, :fine_unsupported}, else: merge_ordinary(main, island, anchor)
   end
 
   defp merge_ordinary(
-        %CanonicalSnapshot{
-          l0_min: {tx0, ty0, tz0},
-          l0_max_exclusive: {tx1, ty1, tz1},
-          transaction_seq: seq,
-          content_version: cv,
-          regions: main_regions
-        } = main_snap,
-        %CanonicalSnapshot{chunks: island_chunks, regions: island_regions},
-        {ax, ay, az}
-      )
-      when rem(ax, 16) == 0 and rem(ay, 16) == 0 and rem(az, 16) == 0 do
+         %CanonicalSnapshot{
+           l0_min: {tx0, ty0, tz0},
+           l0_max_exclusive: {tx1, ty1, tz1},
+           transaction_seq: seq,
+           content_version: cv,
+           regions: main_regions
+         } = main_snap,
+         %CanonicalSnapshot{chunks: island_chunks, regions: island_regions},
+         {ax, ay, az}
+       )
+       when rem(ax, 16) == 0 and rem(ay, 16) == 0 and rem(az, 16) == 0 do
     chunk_offset = {div(ax, 16), div(ay, 16), div(az, 16)}
     {cdx, cdy, cdz} = chunk_offset
     {cmin_x, cmin_y, cmin_z} = {tx0 * 4, ty0 * 4, tz0 * 4}
@@ -193,7 +194,10 @@ defmodule VoxelRegion.FloatingIslandSeam do
     %{merged_chunks_snap | regions: merged_regions}
   end
 
-  defp merge_two_chunks(%ChunkOccupancy{cells: a} = primary, %ChunkOccupancy{cells: b} = secondary) do
+  defp merge_two_chunks(
+         %ChunkOccupancy{cells: a} = primary,
+         %ChunkOccupancy{cells: b} = secondary
+       ) do
     cond do
       ChunkOccupancy.all_zero?(b) ->
         primary

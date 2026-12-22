@@ -219,7 +219,9 @@ defmodule VoxelRegion.World.Tools do
 
   # 权威射线决定实际微格和材料；g=1 局部格须精确命中同一微格，g=2 整件按实例归属与代次校验。
   def same_tool_target?(%{granularity: 1} = hit, %{granularity: 1} = request),
-    do: hit.micro == request.micro and hit.owner == request.owner and hit.incarnation == request.incarnation
+    do:
+      hit.micro == request.micro and hit.owner == request.owner and
+        hit.incarnation == request.incarnation
 
   def same_tool_target?(%{granularity: 2} = hit, %{granularity: 2} = request),
     do: hit.owner == request.owner and hit.incarnation == request.incarnation
@@ -266,7 +268,9 @@ defmodule VoxelRegion.World.Tools do
         )
 
         with {:ok, next} <- commit.() do
-          unless Map.has_key?(state.tool_sessions, actor.player), do: Process.monitor(actor.player)
+          unless Map.has_key?(state.tool_sessions, actor.player),
+            do: Process.monitor(actor.player)
+
           {:ok, put_tool_session(next, actor.player, id, session)}
         end
     end
@@ -502,6 +506,7 @@ defmodule VoxelRegion.World.Tools do
               |> VoxelRegion.World.Interactions.settle(state)
 
             principal = VoxelRegion.Access.character_principal(actor)
+
             result =
               with :ok <- Edits.guard_damage(state, Damage.macro(target), principal),
                    do: Log.append_log(before, state, txn, principal)
@@ -589,7 +594,15 @@ defmodule VoxelRegion.World.Tools do
           property_state(
             state,
             %{target | granularity: granularity}
-            |> Map.take([:micro, :granularity, :incarnation, :owner, :material, :fine_brick, :mass_fraction])
+            |> Map.take([
+              :micro,
+              :granularity,
+              :incarnation,
+              :owner,
+              :material,
+              :fine_brick,
+              :mass_fraction
+            ])
           )
 
         row = Map.put(row, :request_id, request.request_id)
@@ -802,7 +815,7 @@ defmodule VoxelRegion.World.Tools do
             end
 
           settlement =
-            (if map_size(balances) == 0, do: %{}, else: %{material_balances: balances})
+            if(map_size(balances) == 0, do: %{}, else: %{material_balances: balances})
             |> Map.put(:recovery_cid, actor.cid)
             |> Map.merge(Observation.operation_metadata(before, actor, request, 1, target))
 
@@ -863,7 +876,12 @@ defmodule VoxelRegion.World.Tools do
       {:ok, %{rows: rows, dead_micros: dead_micros, dead_fine_bricks: dead_fine_bricks}} ->
         # 构造主破坏后的候选状态，运行有界微渣清理（K_max=16，四柱吊脚楼/桥梁/浮空岛早停保护）
         {pruned_micros, pruned_fine} =
-          VoxelRegion.World.DebrisPruner.prune_after_removals(state, principal, dead_micros, dead_fine_bricks)
+          VoxelRegion.World.DebrisPruner.prune_after_removals(
+            state,
+            principal,
+            dead_micros,
+            dead_fine_bricks
+          )
 
         all_micros = dead_micros ++ pruned_micros
         all_fine = dead_fine_bricks ++ pruned_fine
@@ -875,11 +893,14 @@ defmodule VoxelRegion.World.Tools do
           Enum.reduce(rows, state.damage, fn r, acc -> Map.put(acc, Damage.key(r), r) end)
 
         settlement =
-          (if map_size(balances) == 0, do: %{}, else: %{material_balances: balances})
+          if(map_size(balances) == 0, do: %{}, else: %{material_balances: balances})
           |> Map.put(:recovery_cid, actor.cid)
           |> Map.put(:property_states, rows)
           |> then(fn s ->
-            if(all_micros != [], do: Map.put(s, :removed_micros, Enum.map(all_micros, & &1.micro)), else: s)
+            if(all_micros != [],
+              do: Map.put(s, :removed_micros, Enum.map(all_micros, & &1.micro)),
+              else: s
+            )
           end)
           |> then(fn s ->
             if(all_fine != [], do: Map.put(s, :fine_removed_bricks, all_fine), else: s)
@@ -909,7 +930,14 @@ defmodule VoxelRegion.World.Tools do
             Map.get(Map.get(state.instances, owner, %{}), :placed_by) == nil
 
         if mat in state.production_materials and not free_author_local? do
-          row = %{micro: micro, granularity: 1, incarnation: elem(owner, 0), owner: owner, material: mat}
+          row = %{
+            micro: micro,
+            granularity: 1,
+            incarnation: elem(owner, 0),
+            owner: owner,
+            material: mat
+          }
+
           units = recover_units(state, row, state.material_units_per_micro)
           if units > 0, do: Map.update(acc, mat, units, &(&1 + units)), else: acc
         else
@@ -918,7 +946,12 @@ defmodule VoxelRegion.World.Tools do
       end)
 
     all_amounts =
-      Enum.reduce(fine_bricks, micro_amounts, fn %{micro: micro, owner: owner, fine_brick: bit_idx}, acc ->
+      Enum.reduce(fine_bricks, micro_amounts, fn %{
+                                                   micro: micro,
+                                                   owner: owner,
+                                                   fine_brick: bit_idx
+                                                 },
+                                                 acc ->
         case Map.get(state.instances, owner) do
           %{fine: _, placed_by: paid_cid} = row when paid_cid != nil ->
             case VoxelRegion.World.Fine.brick_units(state, row, owner, micro, bit_idx) do
@@ -1072,7 +1105,13 @@ defmodule VoxelRegion.World.Tools do
         {:ok,
          Map.merge(
            current,
-           Map.take(actor, [:received_us, :clock_node, :area_targets, :body_capsules, :floating_island_foot])
+           Map.take(actor, [
+             :received_us,
+             :clock_node,
+             :area_targets,
+             :body_capsules,
+             :floating_island_foot
+           ])
          )}
       end
     catch

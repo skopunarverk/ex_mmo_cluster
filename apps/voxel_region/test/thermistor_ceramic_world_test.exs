@@ -40,7 +40,12 @@ defmodule VoxelRegion.ThermistorCeramicWorldTest do
   @box {{-1, -1, -1}, {10, 10, 10}}
 
   setup do
-    root = Path.join(System.tmp_dir!(), "thermistor_#{System.pid()}_#{System.unique_integer([:positive])}")
+    root =
+      Path.join(
+        System.tmp_dir!(),
+        "thermistor_#{System.pid()}_#{System.unique_integer([:positive])}"
+      )
+
     File.mkdir_p!(Path.join(root, "prefabs"))
     on_exit(fn -> File.rm_rf!(root) end)
     data = Jason.decode!(File.read!(Path.join(@fixtures, @catalog <> ".json")))
@@ -49,19 +54,44 @@ defmodule VoxelRegion.ThermistorCeramicWorldTest do
     File.write!(catalog, Jason.encode!(data))
     env = Path.join(root, "environment.json")
     File.cp!(Path.join(@fixtures, "environment.json"), env)
-    opts = [source: Source, log: Log, root: root, observer: self(), name: nil,
-      property_catalog_path: catalog, thermal_environment_path: env, prefab_catalog_path: Path.join(root, "prefabs"),
-      production_materials: [@stone, @marble, @coal, @thermistor], liquid_bounds: {{0, 0, 0}, {8, 8, 8}}]
+
+    opts = [
+      source: Source,
+      log: Log,
+      root: root,
+      observer: self(),
+      name: nil,
+      property_catalog_path: catalog,
+      thermal_environment_path: env,
+      prefab_catalog_path: Path.join(root, "prefabs"),
+      production_materials: [@stone, @marble, @coal, @thermistor],
+      liquid_bounds: {{0, 0, 0}, {8, 8, 8}}
+    ]
+
     %{opts: opts, root: root, materials: Map.new(data["materials"], &{&1["material_id"], &1})}
   end
 
   defp start(c) do
     w = start_supervised!({World, c.opts})
     :ok = VoxelRegion.TestSupport.activate_simulation(w, Keyword.fetch!(c.opts, :liquid_bounds))
-    actor = %{cid: 1001, gate: self(), identity: :thermistor, refresh: &Actor.tool_context/2,
-      eye: {4.5, 6.5, 4.5}, tick_us: 16_667}
+
+    actor = %{
+      cid: 1001,
+      gate: self(),
+      identity: :thermistor,
+      refresh: &Actor.tool_context/2,
+      eye: {4.5, 6.5, 4.5},
+      tick_us: 16_667
+    }
+
     actor = Map.put(actor, :player, start_supervised!({Actor, actor}))
-    {:ok, _} = World.material_supply(w, 1001, "thermistor-scenario", %{@marble => 4 * @cap, @coal => 4 * @cap})
+
+    {:ok, _} =
+      World.material_supply(w, 1001, "thermistor-scenario", %{
+        @marble => 4 * @cap,
+        @coal => 4 * @cap
+      })
+
     Map.merge(c, %{w: w, actor: actor})
   end
 
@@ -69,9 +99,20 @@ defmodule VoxelRegion.ThermistorCeramicWorldTest do
 
   defp intent(c, action, material, coord, tool) do
     seq = next()
-    VoxelRegion.TestSupport.confirmed_production_intent(c.w, Map.merge(c.actor, %{received_us: seq * 1_000_000, clock_node: node()}),
-      %{request_id: seq, client_intent_seq: seq, logical_scene_id: 1, action: action, material: material,
-        tool_id: tool, coord: coord})
+
+    VoxelRegion.TestSupport.confirmed_production_intent(
+      c.w,
+      Map.merge(c.actor, %{received_us: seq * 1_000_000, clock_node: node()}),
+      %{
+        request_id: seq,
+        client_intent_seq: seq,
+        logical_scene_id: 1,
+        action: action,
+        material: material,
+        tool_id: tool,
+        coord: coord
+      }
+    )
   end
 
   defp pour(c, coord), do: intent(c, 3, @marble, coord, 12)
@@ -80,6 +121,7 @@ defmodule VoxelRegion.ThermistorCeramicWorldTest do
 
   defp settle(w, left \\ 2000) do
     send(w, :liquid_commit)
+
     cond do
       World.liquid_activity(w).active_cells == 0 -> :ok
       left == 0 -> flunk("loose cells did not come to rest")
@@ -89,15 +131,29 @@ defmodule VoxelRegion.ThermistorCeramicWorldTest do
 
   defp heat(c, cell, power, energy) do
     path = Path.join(c.root, "thermal.json")
-    File.write!(path, Jason.encode!(%{classification: "Test-only", source_macro: Tuple.to_list(cell),
-      ambient_kelvin: @ambient, environment_w_per_m2_k: 10.0, tolerance_kelvin: 1.0, emissivity: 0.0,
-      view_range_cells: 8, power_w: power, energy_j: energy}))
+
+    File.write!(
+      path,
+      Jason.encode!(%{
+        classification: "Test-only",
+        source_macro: Tuple.to_list(cell),
+        ambient_kelvin: @ambient,
+        environment_w_per_m2_k: 10.0,
+        tolerance_kelvin: 1.0,
+        emissivity: 0.0,
+        view_range_cells: 8,
+        power_w: power,
+        energy_j: energy
+      })
+    )
+
     :ok = World.thermal_experiment(c.w, path)
   end
 
   defp thermal(w, stop?, left \\ 8000) do
     send(w, :thermal_commit)
     s = observe(w)
+
     cond do
       stop?.(s) -> s
       left == 0 -> flunk("thermal condition not reached; elapsed #{s.thermal.elapsed_s}")
@@ -106,37 +162,64 @@ defmodule VoxelRegion.ThermistorCeramicWorldTest do
   end
 
   # @box 以宏格计；观察快照的 box 以 tile 计，取覆盖 @box 的 tile 范围。
-  defp observe(w), do: VoxelRegion.TestSupport.observe(w, [1001], VoxelRegion.TestSupport.tiles(@box))
+  defp observe(w),
+    do: VoxelRegion.TestSupport.observe(w, [1001], VoxelRegion.TestSupport.tiles(@box))
+
   defp micro({x, y, z}), do: {x * 8, y * 8, z * 8}
-  defp row(s, cell), do: Enum.find(Map.values(s.damage), &(&1.granularity == 0 and &1.micro == micro(cell)))
+
+  defp row(s, cell),
+    do: Enum.find(Map.values(s.damage), &(&1.granularity == 0 and &1.micro == micro(cell)))
+
   defp material_of(s, cell), do: (r = row(s, cell)) && r.material
   defp balance(w, m), do: Enum.find(World.material_balances(w, 1001), &(&1.material == m)).balance
   defp ledger(s, key), do: Map.get(s.thermal, key, 0.0)
 
-  defp product_txn(w, from), do: Enum.find(World.entries_after(w, from),
-    &Enum.any?(Map.get(&1, :property_states, []), fn t -> t.material == @thermistor and t.flags == 0 end))
+  defp product_txn(w, from),
+    do:
+      Enum.find(
+        World.entries_after(w, from),
+        &Enum.any?(Map.get(&1, :property_states, []), fn t ->
+          t.material == @thermistor and t.flags == 0
+        end)
+      )
 
   # 转化前最后一笔提交里的大理石温度 T（转化在同一次热回调里紧随其后）。
   defp marble_before(w, txn, cell) do
     [previous] = World.entries_after(w, txn.seq - 2) |> Enum.take(1)
+
     Enum.find(previous.property_states, &(&1.material == @marble and &1.micro == micro(cell))).temperature_kelvin
   end
 
   # 显热账：全部带温度宏格 C·V·(T−Ta)（散体 V = q / 容量）= 供热 + 环境 − 移除 − 转化吸热。
   defp assert_energy_closes(c, s) do
-    sensible = for {_, r} <- s.damage, r.granularity == 0, Map.has_key?(r, :temperature_kelvin), reduce: 0.0 do
-      sum -> sum + c.materials[r.material]["heat_capacity_per_macro"] *
-        Map.get(s.liquid_units, Damage.macro(r), @cap) / @cap * (r.temperature_kelvin - @ambient)
-    end
-    book = ledger(s, :supplied_j) + ledger(s, :environment_j) - ledger(s, :removed_j) - ledger(s, :transform_j)
+    sensible =
+      for {_, r} <- s.damage,
+          r.granularity == 0,
+          Map.has_key?(r, :temperature_kelvin),
+          reduce: 0.0 do
+        sum ->
+          sum +
+            c.materials[r.material]["heat_capacity_per_macro"] *
+              Map.get(s.liquid_units, Damage.macro(r), @cap) / @cap *
+              (r.temperature_kelvin - @ambient)
+      end
+
+    book =
+      ledger(s, :supplied_j) + ledger(s, :environment_j) - ledger(s, :removed_j) -
+        ledger(s, :transform_j)
+
     assert_in_delta sensible, book, 1.0e-6 * max(1.0, ledger(s, :supplied_j))
   end
 
   # 燃料账：初始化 = 燃烧 + 弃置 + 还原剂消耗 + 行上余量。
   defp assert_fuel_closes(s) do
-    left = for {_, r} <- s.damage, reduce: 0.0, do: (sum -> sum + Map.get(r, :remaining_fuel_j, 0.0))
+    left =
+      for {_, r} <- s.damage, reduce: 0.0, do: (sum -> sum + Map.get(r, :remaining_fuel_j, 0.0))
+
     assert_in_delta ledger(s, :fuel_initialized_j),
-      ledger(s, :combustion_j) + ledger(s, :discarded_fuel_j) + ledger(s, :transform_reductant_fuel_j) + left, 1.0e-3
+                    ledger(s, :combustion_j) + ledger(s, :discarded_fuel_j) +
+                      ledger(s, :transform_reductant_fuel_j) + left,
+                    1.0e-3
   end
 
   test "目录：45 行与大理石转化按方案取值；其余字节与 b88329ab 相同；b88329ab 与青岚 249f2442 都可在线升级" do
@@ -144,15 +227,33 @@ defmodule VoxelRegion.ThermistorCeramicWorldTest do
     assert new.digest == :crypto.hash(:sha256, new.raw_bytes)
     assert Base.encode16(new.source_digest, case: :lower) == @catalog
     marble = new.materials[@marble]
-    assert new.materials[@thermistor] == Map.merge(Map.take(marble, ~w(tags max_hp_per_macro defense responses)), %{
-      "material_id" => 45, "display_name" => "Thermistor Ceramic", "loose_threshold_units" => div(@cap * 6, 8),
-      "density_kg_m3" => 5700, "heat_capacity_per_macro" => @c_thermistor, "thermal_conductivity" => 25,
-      "heat_resistance_kelvin" => 1600, "electrical_conductivity" => 10, "electrical_cutoff_kelvin" => @cutoff})
-    assert Map.take(marble, ~w(loose_threshold_units transform_material_id transform_kelvin transform_heat_per_macro_j
-      transform_reductant_material_id transform_reductant_units_per_unit)) ==
-      %{"loose_threshold_units" => div(@cap * 6, 8), "transform_material_id" => @thermistor, "transform_kelvin" => @x,
-        "transform_heat_per_macro_j" => @heat, "transform_reductant_material_id" => @coal,
-        "transform_reductant_units_per_unit" => @ratio}
+
+    assert new.materials[@thermistor] ==
+             Map.merge(Map.take(marble, ~w(tags max_hp_per_macro defense responses)), %{
+               "material_id" => 45,
+               "display_name" => "Thermistor Ceramic",
+               "loose_threshold_units" => div(@cap * 6, 8),
+               "density_kg_m3" => 5700,
+               "heat_capacity_per_macro" => @c_thermistor,
+               "thermal_conductivity" => 25,
+               "heat_resistance_kelvin" => 1600,
+               "electrical_conductivity" => 10,
+               "electrical_cutoff_kelvin" => @cutoff
+             })
+
+    assert Map.take(
+             marble,
+             ~w(loose_threshold_units transform_material_id transform_kelvin transform_heat_per_macro_j
+      transform_reductant_material_id transform_reductant_units_per_unit)
+           ) ==
+             %{
+               "loose_threshold_units" => div(@cap * 6, 8),
+               "transform_material_id" => @thermistor,
+               "transform_kelvin" => @x,
+               "transform_heat_per_macro_j" => @heat,
+               "transform_reductant_material_id" => @coal,
+               "transform_reductant_units_per_unit" => @ratio
+             }
 
     # 只多这两处：其余材料行、工具、附件、液体、标签逐项与上一份目录相同。
     old_raw = Jason.decode!(File.read!(Path.join(@fixtures, @previous <> ".json")))
@@ -161,8 +262,13 @@ defmodule VoxelRegion.ThermistorCeramicWorldTest do
     strip = fn rows -> Enum.reject(rows, &(&1["material_id"] in [@marble, @thermistor])) end
     assert strip.(new_raw["materials"]) == strip.(old_raw["materials"])
     old_marble = Enum.find(old_raw["materials"], &(&1["material_id"] == @marble))
-    assert Map.drop(marble, ~w(loose_threshold_units) ++ Enum.filter(Map.keys(marble), &String.starts_with?(&1, "transform_"))) ==
-      old_marble
+
+    assert Map.drop(
+             marble,
+             ~w(loose_threshold_units) ++
+               Enum.filter(Map.keys(marble), &String.starts_with?(&1, "transform_"))
+           ) ==
+             old_marble
 
     # 新增行与散体／转化字段都在可在线调整范围内：两份在用目录都可在线升级到它，反向不行（45 行不能撤下）。
     for digest <- [@previous, @qinglan] do
@@ -178,6 +284,7 @@ defmodule VoxelRegion.ThermistorCeramicWorldTest do
     settle(c.w)
     assert {:ok, _} = build(c, {3, 0, 2}, @coal)
     assert observe(c.w).liquid_units == %{{2, 0, 2} => @quarter}
+
     # 热源 8 MJ：0.25 m³ 产物全部吸收也只到 Ta + (8 MJ − 0.25 MJ)/(25000 × 0.25) = 1533.15 K < 耐热 1600 K；
     # 大理石到 X 需 23430 × 0.25 × 1080 = 6.33 MJ。
     heat(c, {2, 0, 2}, 200_000.0, 8.0e6)
@@ -204,8 +311,13 @@ defmodule VoxelRegion.ThermistorCeramicWorldTest do
     assert t >= @x
     product = Enum.find(txn.property_states, &(&1.material == @thermistor))
     assert Enum.any?(txn.property_states, &(&1.material == @marble and &1.flags == 1))
-    assert_in_delta product.temperature_kelvin, @ambient + (@c_marble * (t - @ambient) - @heat) / @c_thermistor, 1.0e-9
+
+    assert_in_delta product.temperature_kelvin,
+                    @ambient + (@c_marble * (t - @ambient) - @heat) / @c_thermistor,
+                    1.0e-9
+
     assert product.temperature_kelvin >= 1265.326 - 1.0e-9
+
     # 完整度：未受损的 0.25 m³ 大理石 → 产物 HP 满（最大 HP 按体积 100 × 0.25）。
     assert product.max_hp == 25.0 and product.hp == product.max_hp
 
@@ -218,9 +330,12 @@ defmodule VoxelRegion.ThermistorCeramicWorldTest do
     assert ledger(settled, :combustion_j) == 0.0
     assert_energy_closes(c, settled)
     assert_fuel_closes(settled)
-    IO.puts("THERMISTOR_TRANSFORM marble_k=#{t} product_k=#{product.temperature_kelvin} converted_s=#{s.thermal.elapsed_s} " <>
-      "coal_k_at_convert=#{Map.get(row(s, {3, 0, 2}), :temperature_kelvin)} settled_s=#{settled.thermal.elapsed_s} " <>
-      "product_k_settled=#{row(settled, {2, 0, 2}).temperature_kelvin} coal_k_settled=#{Map.get(row(settled, {3, 0, 2}), :temperature_kelvin)}")
+
+    IO.puts(
+      "THERMISTOR_TRANSFORM marble_k=#{t} product_k=#{product.temperature_kelvin} converted_s=#{s.thermal.elapsed_s} " <>
+        "coal_k_at_convert=#{Map.get(row(s, {3, 0, 2}), :temperature_kelvin)} settled_s=#{settled.thermal.elapsed_s} " <>
+        "product_k_settled=#{row(settled, {2, 0, 2}).temperature_kelvin} coal_k_settled=#{Map.get(row(settled, {3, 0, 2}), :temperature_kelvin)}"
+    )
 
     # 冷恢复：同一根目录重启 World，属性行、热账与数量逐项相同。
     stop_supervised!(World)
@@ -244,7 +359,13 @@ defmodule VoxelRegion.ThermistorCeramicWorldTest do
     assert {:ok, _} = pour(c, {2, 0, 2})
     settle(c.w)
     heat(c, {2, 0, 2}, 200_000.0, 8.0e6)
-    hot = thermal(c.w, &(Map.get(row(&1, {2, 0, 2}) || %{}, :temperature_kelvin, @ambient) >= @x + 20))
+
+    hot =
+      thermal(
+        c.w,
+        &(Map.get(row(&1, {2, 0, 2}) || %{}, :temperature_kelvin, @ambient) >= @x + 20)
+      )
+
     assert material_of(hot, {2, 0, 2}) == @marble
     refute Map.has_key?(hot.thermal, :transform_units)
     assert ledger(hot, :fuel_initialized_j) == 0.0
@@ -264,26 +385,50 @@ defmodule VoxelRegion.ThermistorCeramicWorldTest do
     @i 59.99998189655719
 
     defp macro({x, y, z}, material),
-      do: %{micro: {x * 8, y * 8, z * 8}, granularity: 0, material: material, owner: {0, 0}, incarnation: 1}
+      do: %{
+        micro: {x * 8, y * 8, z * 8},
+        granularity: 0,
+        material: material,
+        owner: {0, 0},
+        incarnation: 1
+      }
 
     defp cells do
-      [macro({0, 0, 0}, @copper), macro({0, 1, 0}, @battery), macro({0, 2, 0}, @copper), macro({1, 2, 0}, @thermistor),
-       macro({2, 2, 0}, @alloy), macro({3, 2, 0}, @copper), macro({3, 1, 0}, @copper), macro({3, 0, 0}, @copper),
-       macro({2, 0, 0}, @copper), macro({1, 0, 0}, @copper)]
+      [
+        macro({0, 0, 0}, @copper),
+        macro({0, 1, 0}, @battery),
+        macro({0, 2, 0}, @copper),
+        macro({1, 2, 0}, @thermistor),
+        macro({2, 2, 0}, @alloy),
+        macro({3, 2, 0}, @copper),
+        macro({3, 1, 0}, @copper),
+        macro({3, 0, 0}, @copper),
+        macro({2, 0, 0}, @copper),
+        macro({1, 0, 0}, @copper)
+      ]
     end
 
     defp contacts(cells) do
-      for {a, i} <- Enum.with_index(cells), {b, j} <- Enum.with_index(cells), i < j, adjacent?(a, b), do: {a, b, 1.0}
+      for {a, i} <- Enum.with_index(cells),
+          {b, j} <- Enum.with_index(cells),
+          i < j,
+          adjacent?(a, b),
+          do: {a, b, 1.0}
     end
 
     defp adjacent?(a, b) do
-      d = Enum.zip(Tuple.to_list(a.micro), Tuple.to_list(b.micro)) |> Enum.map(fn {p, q} -> abs(p - q) end)
+      d =
+        Enum.zip(Tuple.to_list(a.micro), Tuple.to_list(b.micro))
+        |> Enum.map(fn {p, q} -> abs(p - q) end)
+
       Enum.sort(d) == [0, 0, 8]
     end
 
     # World 的接触摘要只收此刻导电的导体（solid_contacts 按 sigma）；用同一产品函数筛格后按相邻关系成边。
     defp solve(catalog, damage) do
-      live = Enum.filter(cells(), &(Circuit.solid_contacts([{&1, 64}], catalog, damage, @env) != %{}))
+      live =
+        Enum.filter(cells(), &(Circuit.solid_contacts([{&1, 64}], catalog, damage, @env) != %{}))
+
       Circuit.plan(Circuit.prepare(%{}, damage, catalog, 0.5, @env), %{}, contacts(live))
     end
 
@@ -293,10 +438,18 @@ defmodule VoxelRegion.ThermistorCeramicWorldTest do
     test "低于截止 I = 24/ΣR；达到截止（373.15 K、900 K）下一次求解严格 0 A、储能不降、电动势仍 24 V；冷却回到截止以下恢复同一电流" do
       catalog = Damage.load(Path.join(@fixtures, @catalog <> ".json"))
       [_, b, _, r, alloy | _] = cells()
-      at = fn kelvin -> Map.new([state(b, %{stored_j: 1.0e6}), state(r, %{temperature_kelvin: kelvin})]) end
+
+      at = fn kelvin ->
+        Map.new([state(b, %{stored_j: 1.0e6}), state(r, %{temperature_kelvin: kelvin})])
+      end
+
       # 手算数字与目录算术一致（σ 取自夹具行）。
       sigma = &catalog.materials[&1]["electrical_conductivity"]
-      r_sum = 2 * 0.5 / sigma.(@battery) + 2 * 0.5 / sigma.(@thermistor) + 2 * 0.5 / sigma.(@alloy) + 14 * 0.5 / sigma.(@copper)
+
+      r_sum =
+        2 * 0.5 / sigma.(@battery) + 2 * 0.5 / sigma.(@thermistor) + 2 * 0.5 / sigma.(@alloy) +
+          14 * 0.5 / sigma.(@copper)
+
       assert_in_delta r_sum, 0.40000012068965517, 1.0e-15
       assert_in_delta 24.0 / r_sum, @i, 1.0e-9
 
@@ -308,8 +461,12 @@ defmodule VoxelRegion.ThermistorCeramicWorldTest do
         # 放电 ε·I·Δt = 1439.9996 W × 0.5 s；储能按同一速率下降。
         assert_in_delta plan.supplied_j, 24.0 * @i * 0.5, 24.0 * @i * 0.5 * @rel
         assert_in_delta source.stored_j, 1.0e6 - 24.0 * @i * 0.5, 24.0 * @i * 0.5 * @rel
+
         # 合金 I² × 0.25 Ω = 899.9995 W，其中 0.2 成为光（179.9999 W）；温敏格自身 I² × 0.1 Ω = 359.9998 W。
-        assert_in_delta plan.light_j, 0.2 * @i * @i * 0.25 * 0.5, 0.2 * @i * @i * 0.25 * 0.5 * 3 * @rel
+        assert_in_delta plan.light_j,
+                        0.2 * @i * @i * 0.25 * 0.5,
+                        0.2 * @i * @i * 0.25 * 0.5 * 3 * @rel
+
         assert_in_delta plan.powers[key(r)], @i * @i * 0.1, @i * @i * 0.1 * @rel
         assert Map.has_key?(plan.powers, key(alloy))
       end

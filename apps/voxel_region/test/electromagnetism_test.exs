@@ -97,7 +97,11 @@ defmodule VoxelRegion.ElectromagnetismTest do
       %{
         materials: %{
           @copper => %{"electrical_conductivity" => 5.8e7, "thermal_conductivity" => 4000},
-          @switch => %{"electrical_conductivity" => 5.8e7, "circuit_switch" => true, "thermal_conductivity" => 4000},
+          @switch => %{
+            "electrical_conductivity" => 5.8e7,
+            "circuit_switch" => true,
+            "thermal_conductivity" => 4000
+          },
           @battery => %{
             "electrical_conductivity" => 20.0,
             "battery_volts_per_m" => 24.0,
@@ -114,14 +118,37 @@ defmodule VoxelRegion.ElectromagnetismTest do
 
     defp u_loop_contacts(rail_micros, opts) do
       block_muzzle? = Keyword.get(opts, :block_muzzle, false)
+
       # 平行铜微格导轨沿 +X（x = 0..rail_micros），分别在 z = 0 与 z = 2，电枢在 {rail_micros, 0, 1}
       rail_neg = for x <- 0..rail_micros, do: micro_target({x, 0, 0})
       rail_pos = for x <- 0..rail_micros, do: micro_target({x, 0, 2})
       armature = micro_target({rail_micros, 0, 1})
+
       # 在电源端 x = 0 下方放置足够强蓄能石（用宏格 42 提供高电压低内阻）
-      b_neg = %{micro: {-8, 0, 0}, granularity: 0, material: @battery, owner: {0, 0}, incarnation: 1}
-      c_top = %{micro: {-8, 8, 0}, granularity: 0, material: @copper, owner: {0, 0}, incarnation: 1}
-      c_bot = %{micro: {-8, -8, 0}, granularity: 0, material: @copper, owner: {0, 0}, incarnation: 1}
+      b_neg = %{
+        micro: {-8, 0, 0},
+        granularity: 0,
+        material: @battery,
+        owner: {0, 0},
+        incarnation: 1
+      }
+
+      c_top = %{
+        micro: {-8, 8, 0},
+        granularity: 0,
+        material: @copper,
+        owner: {0, 0},
+        incarnation: 1
+      }
+
+      c_bot = %{
+        micro: {-8, -8, 0},
+        granularity: 0,
+        material: @copper,
+        owner: {0, 0},
+        incarnation: 1
+      }
+
       _ = {b_neg, c_top, c_bot}
 
       # 直接用实测支路电流表构造 plan，独立验证 detect_launches 几何与能量规则
@@ -150,20 +177,54 @@ defmodule VoxelRegion.ElectromagnetismTest do
       {rp_end, rp_end_k} = List.last(r_pos_keys)
 
       arm_edges = [
-        %{a: rn_end, b: armature, a_key: rn_end_k, b_key: arm_key, axis: 2, side: 1, current_a: i_val},
-        %{a: armature, b: rp_end, a_key: arm_key, b_key: rp_end_k, axis: 2, side: 1, current_a: i_val}
+        %{
+          a: rn_end,
+          b: armature,
+          a_key: rn_end_k,
+          b_key: arm_key,
+          axis: 2,
+          side: 1,
+          current_a: i_val
+        },
+        %{
+          a: armature,
+          b: rp_end,
+          a_key: arm_key,
+          b_key: rp_end_k,
+          axis: 2,
+          side: 1,
+          current_a: i_val
+        }
       ]
 
       blocker_edges =
         if block_muzzle? do
           blocker = micro_target({rail_micros + 1, 0, 1})
           bk = VoxelRegion.ThermalGeometry.key(blocker)
-          [%{a: armature, b: blocker, a_key: arm_key, b_key: bk, axis: 0, side: 1, current_a: 0.0}]
+
+          [
+            %{
+              a: armature,
+              b: blocker,
+              a_key: arm_key,
+              b_key: bk,
+              axis: 0,
+              side: 1,
+              current_a: 0.0
+            }
+          ]
         else
           []
         end
 
-      bat_target = %{micro: {0, -8, 0}, granularity: 0, material: @battery, owner: {0, 0}, incarnation: 1}
+      bat_target = %{
+        micro: {0, -8, 0},
+        granularity: 0,
+        material: @battery,
+        owner: {0, 0},
+        incarnation: 1
+      }
+
       bat_key = VoxelRegion.ThermalGeometry.key(bat_target)
       all_edges = neg_chain ++ pos_chain ++ arm_edges ++ blocker_edges
 
@@ -332,7 +393,9 @@ defmodule VoxelRegion.ElectromagnetismTest do
 
     damage
     |> Map.values()
-    |> Enum.filter(&(&1.granularity == 0 and &1.material == @battery and MapSet.member?(micros, &1.micro)))
+    |> Enum.filter(
+      &(&1.granularity == 0 and &1.material == @battery and MapSet.member?(micros, &1.micro))
+    )
     |> Enum.reduce(0.0, fn row, sum -> sum + Map.get(row, :stored_j, 0.0) end)
   end
 
@@ -431,6 +494,7 @@ defmodule VoxelRegion.ElectromagnetismTest do
 
     # 2. 发布并放置两条 25 微格（3.125 m）平行铜导轨、1 个独立铜微格电枢、以及两道薄石板靶墙
     rail_neg_cells = for x <- 0..24, do: {{x, 0, 0}, @copper}
+
     # Rail+ 在 z_micro=10，后段跳线 z_micro=11..15 紧贴 (0,1,2) 的 z_micro=16 而不重叠
     rail_pos_cells =
       for(x <- 0..24, do: {{x, 0, 0}, @copper}) ++
@@ -449,11 +513,17 @@ defmodule VoxelRegion.ElectromagnetismTest do
     assert :ok = World.publish_prefabs(c.w, c.prefabs)
 
     # Rail- 在 x_micro=7..31, y_micro=12, z_micro=8（与 (0,1,0) 的 z=7 接触）
-    assert {:ok, _} = World.place_prefab(c.w, :crypto.hash(:sha256, rail_neg_bytes), {7, 12, 8}, 0)
+    assert {:ok, _} =
+             World.place_prefab(c.w, :crypto.hash(:sha256, rail_neg_bytes), {7, 12, 8}, 0)
+
     # Rail+ 在 x_micro=7..31, y_micro=12, z_micro=10（经 z=11..15 跳线与 (0,1,2) 的 z=16 接触）
-    assert {:ok, _} = World.place_prefab(c.w, :crypto.hash(:sha256, rail_pos_bytes), {7, 12, 10}, 0)
+    assert {:ok, _} =
+             World.place_prefab(c.w, :crypto.hash(:sha256, rail_pos_bytes), {7, 12, 10}, 0)
+
     # 独立铜微格电枢在炮口 {31, 12, 9}
-    assert {:ok, _} = World.place_prefab(c.w, :crypto.hash(:sha256, armature_bytes), {31, 12, 9}, 0)
+    assert {:ok, _} =
+             World.place_prefab(c.w, :crypto.hash(:sha256, armature_bytes), {31, 12, 9}, 0)
+
     # 两道薄石板靶墙挡在炮口前方 x_micro = 48（x=6）与 x_micro = 64（x=8），中心对准 y_micro=12, z_micro=9
     assert {:ok, _} = World.place_prefab(c.w, :crypto.hash(:sha256, slab_bytes), {48, 12, 9}, 0)
     assert {:ok, _} = World.place_prefab(c.w, :crypto.hash(:sha256, slab_bytes), {64, 12, 9}, 0)
@@ -474,6 +544,7 @@ defmodule VoxelRegion.ElectromagnetismTest do
 
     # 5. 通过正式工具（tool 7）闭合位于 (0, 2, 2) 的开关
     a = actor(%{eye: {0.5, 2.5, 3.5}, feet: {0.5, 1.0, 3.5}})
+
     q_sw = %{
       request_id: next(),
       client_intent_seq: next(),
@@ -497,7 +568,9 @@ defmodule VoxelRegion.ElectromagnetismTest do
                c.w,
                Map.merge(a, %{received_us: seq_sw * 1_000_000, clock_node: node()}),
                q_sw
-               |> Map.merge(Map.take(hit_sw, [:micro, :granularity, :incarnation, :owner, :material]))
+               |> Map.merge(
+                 Map.take(hit_sw, [:micro, :granularity, :incarnation, :owner, :material])
+               )
                |> Map.merge(%{action: 1, request_id: seq_sw, client_intent_seq: seq_sw})
              )
 
@@ -522,12 +595,20 @@ defmodule VoxelRegion.ElectromagnetismTest do
 
     # 6b. 炮口事务下发了 live 1 结构记录与机械撞击爆发，且可经 Hello 65 Codec 往返编码
     assert Enum.any?(launch_txns, fn txn ->
-             match?(%{^sid => %{caster: 0, live: 1, proto_id: @copper}}, Map.get(txn, :structures)) and
-               Enum.any?(Map.get(txn, :bursts, %{}), fn {{src, _}, _} -> src == :mechanical_impact end)
+             match?(
+               %{^sid => %{caster: 0, live: 1, proto_id: @copper}},
+               Map.get(txn, :structures)
+             ) and
+               Enum.any?(Map.get(txn, :bursts, %{}), fn {{src, _}, _} ->
+                 src == :mechanical_impact
+               end)
            end)
 
     wire_rec = Structures.record(entry.body, entry.wire, 1)
-    assert {:ok, %{^sid => decoded}} = Codec.decode_structures(Codec.encode_structures(%{sid => wire_rec}))
+
+    assert {:ok, %{^sid => decoded}} =
+             Codec.decode_structures(Codec.encode_structures(%{sid => wire_rec}))
+
     assert decoded.caster == 0
     assert :conduct in decoded.coupling
 
@@ -619,9 +700,14 @@ defmodule VoxelRegion.ElectromagnetismTest do
     File.write!(Path.join(c.prefabs, "armature.vxpd"), armature_bytes)
     assert :ok = World.publish_prefabs(c.w, c.prefabs)
 
-    assert {:ok, _} = World.place_prefab(c.w, :crypto.hash(:sha256, rail_neg_bytes), {7, 12, 8}, 0)
-    assert {:ok, _} = World.place_prefab(c.w, :crypto.hash(:sha256, rail_pos_bytes), {7, 12, 10}, 0)
-    assert {:ok, _} = World.place_prefab(c.w, :crypto.hash(:sha256, armature_bytes), {31, 12, 9}, 0)
+    assert {:ok, _} =
+             World.place_prefab(c.w, :crypto.hash(:sha256, rail_neg_bytes), {7, 12, 8}, 0)
+
+    assert {:ok, _} =
+             World.place_prefab(c.w, :crypto.hash(:sha256, rail_pos_bytes), {7, 12, 10}, 0)
+
+    assert {:ok, _} =
+             World.place_prefab(c.w, :crypto.hash(:sha256, armature_bytes), {31, 12, 9}, 0)
 
     c = seed_batteries(c, Enum.map(batteries, &elem(&1, 0)), 1.0e7)
     thermal_commit(c.w)
@@ -650,7 +736,14 @@ defmodule VoxelRegion.ElectromagnetismTest do
     assert preset != nil and preset.name == "超电磁炮"
 
     {:ok, prog} = Program.diagnose_ir(preset.program, catalog)
-    site = %{ambient_k: 293.15, formation_distance_m: 0.0, emissivity: 0.9, exchange_w_per_m2_k: 10.0}
+
+    site = %{
+      ambient_k: 293.15,
+      formation_distance_m: 0.0,
+      emissivity: 0.9,
+      exchange_w_per_m2_k: 10.0
+    }
+
     pure_quote = Cost.quote_structure(prog, catalog, site)
     assert pure_quote.rejects == []
     assert Cost.staged_failure(pure_quote, 5_000_000_000, 16.0) == nil
@@ -680,7 +773,11 @@ defmodule VoxelRegion.ElectromagnetismTest do
     draw_1mj = <<2, 0, 1, 0::16, 3::4, 1000::12>>
     bat_micro = {4, 12, 20}
     {ex, ey, ez} = a.eye
-    {bx, by, bz} = {(elem(bat_micro, 0) + 0.5) / 8 - ex, (elem(bat_micro, 1) + 0.5) / 8 - ey, (elem(bat_micro, 2) + 0.5) / 8 - ez}
+
+    {bx, by, bz} =
+      {(elem(bat_micro, 0) + 0.5) / 8 - ex, (elem(bat_micro, 1) + 0.5) / 8 - ey,
+       (elem(bat_micro, 2) + 0.5) / 8 - ez}
+
     blen = :math.sqrt(bx * bx + by * by + bz * bz)
     bat_dir = {bx / blen, by / blen, bz / blen}
 
@@ -715,7 +812,9 @@ defmodule VoxelRegion.ElectromagnetismTest do
                    direction: bat_dir,
                    program: draw_1mj
                  }
-                 |> Map.merge(Map.take(bat_hit, [:micro, :granularity, :incarnation, :owner, :material]))
+                 |> Map.merge(
+                   Map.take(bat_hit, [:micro, :granularity, :incarnation, :owner, :material])
+                 )
                )
     end
 
@@ -798,7 +897,10 @@ defmodule VoxelRegion.ElectromagnetismTest do
     assert macro_material(c.w, {5, 2, 0}) == 0
     assert macro_material(c.w, {7, 2, 0}) == 0
     assert macro_material(c.w, {9, 2, 0}) == @stone
-    wall3_row = Enum.find(Map.values(final.damage), &(&1.granularity == 0 and &1.micro == {72, 16, 0}))
+
+    wall3_row =
+      Enum.find(Map.values(final.damage), &(&1.granularity == 0 and &1.micro == {72, 16, 0}))
+
     assert wall3_row != nil and wall3_row.hp < wall3_row.max_hp
 
     # 投射物已于第 3 层阻停终结，纯动能超电磁炮不产生夸大的火球爆发（无 {:structure, sid} 大爆），

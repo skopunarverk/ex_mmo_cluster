@@ -30,11 +30,37 @@ defmodule VoxelRegion.World.AttachmentOps do
                :ok <- Claims.attachment_protection(before, actor, request),
                :ok <- attachment_reach(before, actor, request, tool),
                {:ok, state, slots, settlement} <- attachment_change(before, actor, request),
-               {:ok, state} <- VoxelRegion.World.CircuitAdmission.check(before, state, [], slots,
-                 state.circuit_component_limit) do
-            target = %{material: request.material, micro: request.anchor, granularity: 3, incarnation: request.id}
-            metadata = Observation.operation_metadata(before,actor,request,if(request.action == 0,do: 2,else: 1),target)
-            commit_attachment(before, state, VoxelRegion.Access.character_principal(actor), slots, Map.merge(settlement,metadata))
+               {:ok, state} <-
+                 VoxelRegion.World.CircuitAdmission.check(
+                   before,
+                   state,
+                   [],
+                   slots,
+                   state.circuit_component_limit
+                 ) do
+            target = %{
+              material: request.material,
+              micro: request.anchor,
+              granularity: 3,
+              incarnation: request.id
+            }
+
+            metadata =
+              Observation.operation_metadata(
+                before,
+                actor,
+                request,
+                if(request.action == 0, do: 2, else: 1),
+                target
+              )
+
+            commit_attachment(
+              before,
+              state,
+              VoxelRegion.Access.character_principal(actor),
+              slots,
+              Map.merge(settlement, metadata)
+            )
           else
             :error -> {:error, :invalid_tool}
             error -> error
@@ -82,7 +108,9 @@ defmodule VoxelRegion.World.AttachmentOps do
            state,
            VoxelRegion.Access.character_principal(actor),
            slots,
-           settlement |> Map.put(:property_states, [tombstone]) |> Map.merge(Observation.operation_metadata(before,actor,request,1,target))
+           settlement
+           |> Map.put(:property_states, [tombstone])
+           |> Map.merge(Observation.operation_metadata(before, actor, request, 1, target))
          ) do
       {:ok, next} -> {:reply, {:ok, next.seq}, next}
       {:error, reason} -> {:reply, {:error, reason}, before}
@@ -126,19 +154,35 @@ defmodule VoxelRegion.World.AttachmentOps do
   def attachment_geometry(before, state, slots) do
     dirty = Enum.map(Attachments.macros(slots), &{0, &1})
     {:ok, coarse, state, _} = Edits.reduce_batch(state, dirty, 1, [], 0)
-    canopy_keys = VoxelRegion.World.Canopy.affected_keys(before, state, Enum.map(dirty, &elem(&1, 1)))
+
+    canopy_keys =
+      VoxelRegion.World.Canopy.affected_keys(before, state, Enum.map(dirty, &elem(&1, 1)))
+
     covered = MapSet.new(canopy_keys)
-    {coarse_txn, state} = Log.select_transaction(state,
-      Enum.reject(coarse, fn {level, cell} -> MapSet.member?(covered, {level, region_of(cell)}) end))
+
+    {coarse_txn, state} =
+      Log.select_transaction(
+        state,
+        Enum.reject(coarse, fn {level, cell} ->
+          MapSet.member?(covered, {level, region_of(cell)})
+        end)
+      )
+
     keys = Enum.uniq(Payloads.region_keys(dirty) ++ canopy_keys)
 
     {state, structure_keys, structure_cells} =
       Payloads.refresh_structure(state, Enum.map(dirty, &elem(&1, 1)))
 
-    state = VoxelRegion.World.Canopy.refresh(before, state, Enum.map(dirty, &elem(&1, 1)), canopy_keys)
-    {entries, state} = Payloads.region_afterimages(state, keys, Payloads.export_cached(before), coarse)
+    state =
+      VoxelRegion.World.Canopy.refresh(before, state, Enum.map(dirty, &elem(&1, 1)), canopy_keys)
+
+    {entries, state} =
+      Payloads.region_afterimages(state, keys, Payloads.export_cached(before), coarse)
+
     entries = entries ++ Payloads.structure_entries(state, structure_cells)
-    {%{coarse_txn | entries: entries ++ coarse_txn.entries}, Enum.uniq(keys ++ structure_keys), state}
+
+    {%{coarse_txn | entries: entries ++ coarse_txn.entries}, Enum.uniq(keys ++ structure_keys),
+     state}
   end
 
   def attachment_reach(state, actor, r, tool) do
@@ -209,12 +253,11 @@ defmodule VoxelRegion.World.AttachmentOps do
           else
             Production.settle_material(state, actor.cid, r.material, -cost)
           end
+
         id = max(state.attachment_serial, state.seq) + 1
         slots_map = Map.new(slots, &{&1, {id, r.material}})
 
-        {:ok,
-         put_attachments(%{state | attachment_serial: id}, slots_map),
-         slots, settlement}
+        {:ok, put_attachments(%{state | attachment_serial: id}, slots_map), slots, settlement}
     end
   end
 
@@ -224,7 +267,12 @@ defmodule VoxelRegion.World.AttachmentOps do
         slots = for {s, {^id, _}} <- state.attachments, do: s
 
         {state, settlement} =
-          Production.settle_material(state, actor.cid, material, Tools.attachment_recovery(state,slots))
+          Production.settle_material(
+            state,
+            actor.cid,
+            material,
+            Tools.attachment_recovery(state, slots)
+          )
 
         {:ok, drop_attachments(state, slots), slots, settlement}
 
@@ -258,7 +306,14 @@ defmodule VoxelRegion.World.AttachmentOps do
         {_, material} = Map.get(s.attachments, slot) || Map.fetch!(before.attachments, slot)
 
         if cid && material in s.production_materials do
-          {s, paid} = Production.settle_material(s, cid, material, Tools.attachment_recovery(before,[slot]))
+          {s, paid} =
+            Production.settle_material(
+              s,
+              cid,
+              material,
+              Tools.attachment_recovery(before, [slot])
+            )
+
           {s, Map.merge(b, paid.material_balances)}
         else
           {s, b}
@@ -280,7 +335,13 @@ defmodule VoxelRegion.World.AttachmentOps do
   # 只取这些宏格所在 L0 区域的附件（派生索引）再按原判定筛，结果与整表筛选相同（按槽排序）。
   def affected_attachments(state, cells) do
     touched = MapSet.new(cells)
-    regions = for {x, y, z} <- cells, dx <- 0..1, dy <- 0..1, dz <- 0..1, do: region_of({x + dx, y + dy, z + dz})
+
+    regions =
+      for {x, y, z} <- cells,
+          dx <- 0..1,
+          dy <- 0..1,
+          dz <- 0..1,
+          do: region_of({x + dx, y + dy, z + dz})
 
     attachments_in_regions(state, regions, &Attachments.touches_macros?(&1, touched))
   end

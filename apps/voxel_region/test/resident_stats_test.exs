@@ -8,23 +8,60 @@ defmodule VoxelRegion.ResidentStatsTest do
   alias VoxelRegion.TestSupport.Source
 
   test "载荷缓存预算不改变World的二进制GC下限" do
-    root = Path.join(System.tmp_dir!(), "resident_gc_#{System.pid()}_#{System.unique_integer([:positive])}")
+    root =
+      Path.join(
+        System.tmp_dir!(),
+        "resident_gc_#{System.pid()}_#{System.unique_integer([:positive])}"
+      )
+
     File.mkdir_p!(root)
     on_exit(fn -> File.rm_rf!(root) end)
-    world = start_supervised!({World, source: Source, root: root, observer: self(),
-      name: nil, log: OverlayLog.File, payload_cache_bytes: 64 * 1024 * 1024})
+
+    world =
+      start_supervised!(
+        {World,
+         source: Source,
+         root: root,
+         observer: self(),
+         name: nil,
+         log: OverlayLog.File,
+         payload_cache_bytes: 64 * 1024 * 1024}
+      )
+
     assert {:min_bin_vheap_size, words} = Process.info(world, :min_bin_vheap_size)
     parent = self()
-    ref = :erlang.spawn_opt(fn -> send(parent, {self(), Process.info(self(), :min_bin_vheap_size)}) end, min_heap_size: 4_194_304, min_bin_vheap_size: 2_097_152)
+
+    ref =
+      :erlang.spawn_opt(
+        fn -> send(parent, {self(), Process.info(self(), :min_bin_vheap_size)}) end,
+        min_heap_size: 4_194_304,
+        min_bin_vheap_size: 2_097_152
+      )
+
     assert_receive {^ref, {:min_bin_vheap_size, ^words}}
     stop_supervised!(World)
-    small = start_supervised!({World, source: Source, root: root, observer: self(),
-      name: nil, log: OverlayLog.File, payload_cache_bytes: 1})
+
+    small =
+      start_supervised!(
+        {World,
+         source: Source,
+         root: root,
+         observer: self(),
+         name: nil,
+         log: OverlayLog.File,
+         payload_cache_bytes: 1}
+      )
+
     assert {:min_bin_vheap_size, ^words} = Process.info(small, :min_bin_vheap_size)
   end
 
   test "冷页统计明确局部覆盖且不装页，正常读入才改变驻留内容" do
-    root = Path.join(System.tmp_dir!(), "resident_stats_#{System.pid()}_#{System.unique_integer([:positive])}")
+    root =
+      Path.join(
+        System.tmp_dir!(),
+        "resident_stats_#{System.pid()}_#{System.unique_integer([:positive])}"
+      )
+
     File.mkdir_p!(root)
     on_exit(fn -> File.rm_rf!(root) end)
     opts = [source: Source, root: root, observer: self(), name: nil, log: OverlayLog.File]
@@ -38,7 +75,14 @@ defmodule VoxelRegion.ResidentStatsTest do
 
     before = :sys.get_state(world).resident
     cold = World.stats(world)
-    assert cold.scope == %{canonical_data: "resident_pages", cache: "process_local", runtime: "world", disk: "not_counted"}
+
+    assert cold.scope == %{
+             canonical_data: "resident_pages",
+             cache: "process_local",
+             runtime: "world",
+             disk: "not_counted"
+           }
+
     assert initial.scope.canonical_data == "loaded_persistent_state"
     assert cold.overlay_cells == 0
     assert cold.region_bases == 0
@@ -65,8 +109,15 @@ defmodule VoxelRegion.ResidentStatsTest do
 
     if out = System.get_env("RESIDENT_STATS_OBSERVE_DIR") do
       File.mkdir_p!(out)
-      File.write!(Path.join(out, "stats.json"), Jason.encode!(%{cold: cold, warm: warm,
-        stats_preserved_resident: stats_preserved_resident}))
+
+      File.write!(
+        Path.join(out, "stats.json"),
+        Jason.encode!(%{
+          cold: cold,
+          warm: warm,
+          stats_preserved_resident: stats_preserved_resident
+        })
+      )
     end
   end
 end

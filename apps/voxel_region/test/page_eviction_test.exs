@@ -16,12 +16,14 @@ defmodule VoxelRegion.PageEvictionTest do
     defdelegate world_dir(state), to: VoxelRegion.TestSupport.Source
     defdelegate generated(state), to: VoxelRegion.TestSupport.Source
     defdelegate read(state, level, region), to: VoxelRegion.TestSupport.Source
+
     def ensure(state, level, region) do
       if owner = :persistent_term.get({__MODULE__, state.root}, nil) do
         :persistent_term.erase({__MODULE__, state.root})
         send(owner, {:ensure_held, self()})
         receive do: (:ensure_continue -> :ok)
       end
+
       VoxelRegion.TestSupport.Source.ensure(state, level, region)
     end
   end
@@ -33,19 +35,24 @@ defmodule VoxelRegion.PageEvictionTest do
     defdelegate world_dir(state), to: VoxelRegion.TestSupport.Source
     defdelegate generated(state), to: VoxelRegion.TestSupport.Source
     defdelegate ensure(state, level, region), to: VoxelRegion.TestSupport.Source
+
     def read(state, level, region) do
       case :persistent_term.get({__MODULE__, state.root}, nil) do
-        {owner, world, gate} when world != self() and level == 0 and region == {4,0,0} ->
-          if :atomics.compare_exchange(gate,1,0,1) == :ok do
+        {owner, world, gate} when world != self() and level == 0 and region == {4, 0, 0} ->
+          if :atomics.compare_exchange(gate, 1, 0, 1) == :ok do
             send(owner, {:feed_source_held, self()})
+
             receive do
               :feed_source_continue -> :ok
             after
               15_000 -> raise "旧窗口读源未释放"
             end
           end
-        _ -> :ok
+
+        _ ->
+          :ok
       end
+
       VoxelRegion.TestSupport.Source.read(state, level, region)
     end
   end
@@ -74,8 +81,11 @@ defmodule VoxelRegion.PageEvictionTest do
             send(owner, {:read_held, self()})
             receive do: (:read_continue -> :ok)
           end
-        nil -> :ok
+
+        nil ->
+          :ok
       end
+
       Log.read_pages(path, keys, fragments)
     end
 
@@ -85,47 +95,131 @@ defmodule VoxelRegion.PageEvictionTest do
         send(owner, {:publish_held, self(), cut})
         receive do: (:publish_continue -> :ok)
       end
+
       Log.publish(path, cut, rows, globals)
     end
   end
 
   setup context do
-    root = Path.join(System.tmp_dir!(), "page_eviction_#{System.pid()}_#{System.unique_integer([:positive])}")
+    root =
+      Path.join(
+        System.tmp_dir!(),
+        "page_eviction_#{System.pid()}_#{System.unique_integer([:positive])}"
+      )
+
     File.mkdir_p!(Path.join(root, "prefabs"))
     on_exit(fn -> File.rm_rf!(root) end)
+
     # 本文件其余用例验证“最后需求释放 → 退休”本身：工作集窗口 τ 取 0；τ 自身的保留与到期只由带 `idle_s` 的用例验证。
-    opts = [source: context[:source] || Source, root: root, observer: self(), name: nil,
-      prefab_catalog_path: Path.join(root, "prefabs"), production_materials: [11, 19],
-      log: context[:log] || OverlayLog.File, residency_idle_s: context[:idle_s] || 0]
-    opts = if context[:max_idle_pages], do: Keyword.put(opts, :residency_max_idle_pages, context[:max_idle_pages]), else: opts
-    opts = if context[:pressure_bytes], do: Keyword.put(opts, :residency_pressure_bytes, context[:pressure_bytes]), else: opts
-    opts = if context[:idle_s], do: Keyword.put(opts, :clock, {WorldClock, start_supervised!({WorldClock, 0})}), else: opts
-    opts = if context[:properties], do: Keyword.put(opts, :property_catalog_path, VoxelRegion.TestSupport.catalog()), else: opts
-    opts = if context[:thermal] do
-      materials = for id <- 0..23 do
-        material = %{material_id: id, max_hp_per_macro: if(id == 0, do: 0.0, else: 100.0), defense: 2.0,
-          tags: [], responses: [%{action: "damage", multiplier: 1.0}]}
-        if id == 19, do: Map.merge(material, %{heat_capacity_per_macro: 1000.0, thermal_conductivity: 10.0,
-          heat_resistance_kelvin: 1.0e5}), else: material
+    opts = [
+      source: context[:source] || Source,
+      root: root,
+      observer: self(),
+      name: nil,
+      prefab_catalog_path: Path.join(root, "prefabs"),
+      production_materials: [11, 19],
+      log: context[:log] || OverlayLog.File,
+      residency_idle_s: context[:idle_s] || 0
+    ]
+
+    opts =
+      if context[:max_idle_pages],
+        do: Keyword.put(opts, :residency_max_idle_pages, context[:max_idle_pages]),
+        else: opts
+
+    opts =
+      if context[:pressure_bytes],
+        do: Keyword.put(opts, :residency_pressure_bytes, context[:pressure_bytes]),
+        else: opts
+
+    opts =
+      if context[:idle_s],
+        do: Keyword.put(opts, :clock, {WorldClock, start_supervised!({WorldClock, 0})}),
+        else: opts
+
+    opts =
+      if context[:properties],
+        do: Keyword.put(opts, :property_catalog_path, VoxelRegion.TestSupport.catalog()),
+        else: opts
+
+    opts =
+      if context[:thermal] do
+        materials =
+          for id <- 0..23 do
+            material = %{
+              material_id: id,
+              max_hp_per_macro: if(id == 0, do: 0.0, else: 100.0),
+              defense: 2.0,
+              tags: [],
+              responses: [%{action: "damage", multiplier: 1.0}]
+            }
+
+            if id == 19,
+              do:
+                Map.merge(material, %{
+                  heat_capacity_per_macro: 1000.0,
+                  thermal_conductivity: 10.0,
+                  heat_resistance_kelvin: 1.0e5
+                }),
+              else: material
+          end
+
+        catalog = Path.join(root, "thermal-properties.json")
+
+        File.write!(
+          catalog,
+          Jason.encode!(%{
+            schema_version: 1,
+            tags: [%{id: "damage"}],
+            materials: materials,
+            tools: [],
+            definitions: []
+          })
+        )
+
+        environment = Path.join(root, "environment.json")
+
+        File.write!(
+          environment,
+          Jason.encode!(%{
+            ambient_kelvin: 293.15,
+            environment_w_per_m2_k: 10.0,
+            tolerance_kelvin: 1.0,
+            emissivity: 0.0,
+            view_range_cells: 8,
+            circuit_min_power_w: 1.0
+          })
+        )
+
+        Keyword.merge(opts, property_catalog_path: catalog, thermal_environment_path: environment)
+      else
+        opts
       end
-      catalog = Path.join(root, "thermal-properties.json")
-      File.write!(catalog, Jason.encode!(%{schema_version: 1, tags: [%{id: "damage"}], materials: materials, tools: [], definitions: []}))
-      environment = Path.join(root, "environment.json")
-      File.write!(environment, Jason.encode!(%{ambient_kelvin: 293.15, environment_w_per_m2_k: 10.0,
-        tolerance_kelvin: 1.0, emissivity: 0.0, view_range_cells: 8, circuit_min_power_w: 1.0}))
-      Keyword.merge(opts, property_catalog_path: catalog, thermal_environment_path: environment)
-    else
-      opts
-    end
-    opts = if context[:liquid] do
-      catalog = Path.join(root, "liquid-properties.json")
-      data = Jason.decode!(File.read!(VoxelRegion.TestSupport.catalog())) |> Map.put("liquid", %{
-        "step_seconds" => 3600, "gravity_units_per_step" => 524_288, "side_units_per_step" => 131_072, "side_threshold_units" => 0})
-      File.write!(catalog, Jason.encode!(data))
-      Keyword.merge(opts, property_catalog_path: catalog, production_materials: [19, 21], liquid_bounds: {{1, 0, 1}, {2, 4, 2}})
-    else
-      opts
-    end
+
+    opts =
+      if context[:liquid] do
+        catalog = Path.join(root, "liquid-properties.json")
+
+        data =
+          Jason.decode!(File.read!(VoxelRegion.TestSupport.catalog()))
+          |> Map.put("liquid", %{
+            "step_seconds" => 3600,
+            "gravity_units_per_step" => 524_288,
+            "side_units_per_step" => 131_072,
+            "side_threshold_units" => 0
+          })
+
+        File.write!(catalog, Jason.encode!(data))
+
+        Keyword.merge(opts,
+          property_catalog_path: catalog,
+          production_materials: [19, 21],
+          liquid_bounds: {{1, 0, 1}, {2, 4, 2}}
+        )
+      else
+        opts
+      end
+
     world = start_supervised!({World, opts})
     %{world: world, root: root, opts: opts}
   end
@@ -163,13 +257,24 @@ defmodule VoxelRegion.PageEvictionTest do
     assert retired.retire_epoch > old_generation
 
     # 接纳信任边界反例：真实已发布行携带退休前token，不得使旧页重新驻留。
-    %{rows: old_rows} = OverlayLog.File.read_pages(Path.join(c.root, "overlay.log"), [a_key], Pages.fragment_codes())
-    assert {_, _} = GenServer.call(c.world, {:page_adopt, [{a_key, old_generation}], old_rows, %{}})
+    %{rows: old_rows} =
+      OverlayLog.File.read_pages(
+        Path.join(c.root, "overlay.log"),
+        [a_key],
+        Pages.fragment_codes()
+      )
+
+    assert {_, _} =
+             GenServer.call(c.world, {:page_adopt, [{a_key, old_generation}], old_rows, %{}})
+
     refute Pages.resident?(:sys.get_state(c.world), a_key)
     refute Map.has_key?(:sys.get_state(c.world).region_bases, a_key)
 
     assert :ok = World.set_simulation_windows(c.world, [a_box, b_box])
-    assert [%{material: 19}, %{material: 11}] = World.material_snapshot(c.world, [], [a, b]).probe_occupancy
+
+    assert [%{material: 19}, %{material: 11}] =
+             World.material_snapshot(c.world, [], [a, b]).probe_occupancy
+
     assert VoxelRegion.TestSupport.payload(c.world, 0, {0, 0, 0}) == before
     parent = self()
     collision_reader = spawn_link(fn -> relay(parent) end)
@@ -255,7 +360,10 @@ defmodule VoxelRegion.PageEvictionTest do
   test "采样工作集：Δ内的维护请求合并为一次求值；短serve按释放时刻重新计时", c do
     key = {0, {3, 0, 0}}
     clock = elem(Keyword.fetch!(c.opts, :clock), 1)
-    serve = fn -> assert %{region: {3, 0, 0}} = VoxelRegion.TestSupport.payload(c.world, 0, {3, 0, 0}) end
+
+    serve = fn ->
+      assert %{region: {3, 0, 0}} = VoxelRegion.TestSupport.payload(c.world, 0, {3, 0, 0})
+    end
 
     # t = 0：冷装并完成首次采样；同一时刻再做十次 serve，释放请求在 Δ（1 s）内合并，不逐次求值。
     serve.()
@@ -276,6 +384,7 @@ defmodule VoxelRegion.PageEvictionTest do
     sampled = World.residency_status(c.world).evaluations
     serve.()
     assert World.residency_status(c.world).evaluations == sampled
+
     # 下一次采样（t = 45 s 才送达）计入该引用：空闲计时从 20 s 重新开始，此刻仍驻留。
     WorldClock.advance(clock, 25_000)
     await(fn -> World.residency_status(c.world).evaluations > sampled end)
@@ -295,6 +404,7 @@ defmodule VoxelRegion.PageEvictionTest do
     mem = :atomics.new(1, signed: false)
     :atomics.put(mem, 1, 500_000_000)
     clock = elem(Keyword.fetch!(c.opts, :clock), 1)
+
     world =
       start_supervised!(
         {World,
@@ -307,9 +417,14 @@ defmodule VoxelRegion.PageEvictionTest do
 
     idle_key = {0, {0, 0, 0}}
     active_key = {0, {4, 0, 0}}
-    assert :ok = World.set_simulation_windows(world, [{{0, 0, 0}, {1, 1, 1}}, {{4, 0, 0}, {5, 1, 1}}])
+
+    assert :ok =
+             World.set_simulation_windows(world, [{{0, 0, 0}, {1, 1, 1}}, {{4, 0, 0}, {5, 1, 1}}])
+
     assert [%{material: 0}] = World.material_snapshot(world, [], [{2, 1, 2}]).probe_occupancy
-    assert [%{material: 0}] = World.material_snapshot(world, [], [{4 * 64 + 2, 1, 2}]).probe_occupancy
+
+    assert [%{material: 0}] =
+             World.material_snapshot(world, [], [{4 * 64 + 2, 1, 2}]).probe_occupancy
 
     # 离开第一城，仅保留第二城；低水位（500 MB < 1000 MB）下第一城留在 τ 空闲窗口内。
     assert :ok = World.set_simulation_windows(world, [{{4, 0, 0}, {5, 1, 1}}])
@@ -324,7 +439,10 @@ defmodule VoxelRegion.PageEvictionTest do
     WorldClock.advance(clock, 2_000)
     third_key = {0, {8, 0, 0}}
     assert :ok = World.set_simulation_windows(world, [{{8, 0, 0}, {9, 1, 1}}])
-    assert [%{material: 0}] = World.material_snapshot(world, [], [{8 * 64 + 2, 1, 2}]).probe_occupancy
+
+    assert [%{material: 0}] =
+             World.material_snapshot(world, [], [{8 * 64 + 2, 1, 2}]).probe_occupancy
+
     await(fn -> not Pages.resident?(:sys.get_state(world), idle_key) end)
     assert not Pages.resident?(:sys.get_state(world), active_key)
     assert Pages.resident?(:sys.get_state(world), third_key)
@@ -352,7 +470,10 @@ defmodule VoxelRegion.PageEvictionTest do
     # t = 5 s：装入并释放第二城；两城均未满 τ（30 s），总空闲页超过 27 → 更旧的第一城（t=0）被提前退休，较新的第二城保留。
     WorldClock.advance(clock, 4_000)
     assert :ok = World.set_simulation_windows(c.world, [{{5, 0, 0}, {6, 1, 1}}])
-    assert [%{material: 0}] = World.material_snapshot(c.world, [], [{5 * 64 + 2, 1, 2}]).probe_occupancy
+
+    assert [%{material: 0}] =
+             World.material_snapshot(c.world, [], [{5 * 64 + 2, 1, 2}]).probe_occupancy
+
     assert :ok = World.set_simulation_windows(c.world, [])
     WorldClock.advance(clock, 1_000)
     await(fn -> not Pages.resident?(:sys.get_state(c.world), old_key) end)
@@ -374,6 +495,7 @@ defmodule VoxelRegion.PageEvictionTest do
     assert Pages.resident?(:sys.get_state(c.world), key)
     send(worker, :ensure_continue)
     assert %{region: {3, 0, 0}} = Task.await(read, 10_000)
+
     # 公共作用域的释放cast在同一caller完成；显式维护也走同一required资格。
     await(fn -> World.residency_status(c.world).preparations == 0 end)
     assert World.maintain_residency(c.world).status == :ready
@@ -383,8 +505,14 @@ defmodule VoxelRegion.PageEvictionTest do
 
   @tag properties: true
   test "观察跨页树的一端保留整树，最后需求释放后身份及几何索引一起退休", c do
-    definition = VoxelRegion.Prefab.encode(%{cells: [{{0, 0, 0}, 11}, {{560, 0, 0}, 11}],
-      children: [], attachments: [], macro_cells: []})
+    definition =
+      VoxelRegion.Prefab.encode(%{
+        cells: [{{0, 0, 0}, 11}, {{560, 0, 0}, 11}],
+        children: [],
+        attachments: [],
+        macro_cells: []
+      })
+
     id = :crypto.hash(:sha256, definition)
     File.write!(Path.join([c.root, "prefabs", Base.encode16(id) <> ".vxpd"]), definition)
     assert :ok = World.publish_prefabs(c.world, Path.join(c.root, "prefabs"))
@@ -415,8 +543,14 @@ defmodule VoxelRegion.PageEvictionTest do
   @tag properties: true
   @tag log: HeldPublish
   test "唯一caller取消后，未闭合树的暂存canonical及页索引一并退休", c do
-    definition = VoxelRegion.Prefab.encode(%{cells: [{{0, 0, 0}, 11}, {{560, 0, 0}, 11}],
-      children: [], attachments: [], macro_cells: []})
+    definition =
+      VoxelRegion.Prefab.encode(%{
+        cells: [{{0, 0, 0}, 11}, {{560, 0, 0}, 11}],
+        children: [],
+        attachments: [],
+        macro_cells: []
+      })
+
     id = :crypto.hash(:sha256, definition)
     File.write!(Path.join([c.root, "prefabs", Base.encode16(id) <> ".vxpd"]), definition)
     assert :ok = World.publish_prefabs(c.world, Path.join(c.root, "prefabs"))
@@ -450,6 +584,7 @@ defmodule VoxelRegion.PageEvictionTest do
 
   test "prepare初始回复超时且caller继续存活时，原request取消精确释放准备owner", c do
     parent = self()
+
     hook = fn debug, event, _ ->
       case event do
         {:in, {:"$gen_call", _, {:page_request, _, {:prepare, _}}}} ->
@@ -458,20 +593,32 @@ defmodule VoxelRegion.PageEvictionTest do
             send(parent, :prepare_reply_held)
             receive do: (:prepare_reply_continue -> :ok)
           end
-        _ -> :ok
+
+        _ ->
+          :ok
       end
+
       debug
     end
+
     assert :ok = :sys.install(c.world, {hook, nil})
-    caller = spawn(fn ->
-      try do
-        VoxelRegion.World.PageLoad.call(c.world, {:prepare, [{0, {3, 0, 0}}]}, 20)
-      catch
-        :exit, {:timeout, _} -> send(parent, {:prepare_timed_out, self()})
-      end
-      receive do: (:stop -> :ok)
+
+    caller =
+      spawn(fn ->
+        try do
+          VoxelRegion.World.PageLoad.call(c.world, {:prepare, [{0, {3, 0, 0}}]}, 20)
+        catch
+          :exit, {:timeout, _} -> send(parent, {:prepare_timed_out, self()})
+        end
+
+        receive do: (:stop -> :ok)
+      end)
+
+    on_exit(fn ->
+      send(c.world, :prepare_reply_continue)
+      Process.exit(caller, :kill)
     end)
-    on_exit(fn -> send(c.world, :prepare_reply_continue); Process.exit(caller, :kill) end)
+
     assert_receive :prepare_reply_held, 1_000
     assert_receive {:prepare_timed_out, ^caller}, 1_000
     assert Process.alive?(caller)
@@ -485,7 +632,14 @@ defmodule VoxelRegion.PageEvictionTest do
   @tag properties: true
   @tag source: HeldFeedSource
   test "同seq换窗退休后，冻结旧window的迟到geometry和payload不回灌当前页", c do
-    definition = VoxelRegion.Prefab.encode(%{cells: [{{0, 0, 0}, 11}], children: [], attachments: [], macro_cells: []})
+    definition =
+      VoxelRegion.Prefab.encode(%{
+        cells: [{{0, 0, 0}, 11}],
+        children: [],
+        attachments: [],
+        macro_cells: []
+      })
+
     id = :crypto.hash(:sha256, definition)
     File.write!(Path.join([c.root, "prefabs", Base.encode16(id) <> ".vxpd"]), definition)
     assert :ok = World.publish_prefabs(c.world, Path.join(c.root, "prefabs"))
@@ -495,17 +649,33 @@ defmodule VoxelRegion.PageEvictionTest do
     assert {:ok, _} = World.place_prefab(c.world, id, {16, 8, 16}, 0)
     [instance] = Map.keys(:sys.get_state(c.world).instances)
     assert :ok = World.compact(c.world)
-    assert :miss = VoxelRegion.World.Cache.peek(:sys.get_state(c.world).cache, {:payload, {0, {0, 0, 0}}})
+
+    assert :miss =
+             VoxelRegion.World.Cache.peek(
+               :sys.get_state(c.world).cache,
+               {:payload, {0, {0, 0, 0}}}
+             )
+
     parent = self()
     subscriber = spawn(fn -> relay(parent) end)
     on_exit(fn -> Process.exit(subscriber, :kill) end)
-    :persistent_term.put({HeldFeedSource, c.root}, {self(), c.world, :atomics.new(1,[])})
+    :persistent_term.put({HeldFeedSource, c.root}, {self(), c.world, :atomics.new(1, [])})
     on_exit(fn -> :persistent_term.erase({HeldFeedSource, c.root}) end)
-    first = Task.async(fn -> World.canonical_snapshot_and_subscribe(c.world, a_box, subscriber, :old, false) end)
+
+    first =
+      Task.async(fn ->
+        World.canonical_snapshot_and_subscribe(c.world, a_box, subscriber, :old, false)
+      end)
+
     assert_receive {:feed_source_held, source_reader}, 10_000
     on_exit(fn -> send(source_reader, :feed_source_continue) end)
     assert World.residency_status(c.world).preparations == 0
-    second = Task.async(fn -> World.canonical_snapshot_and_subscribe(c.world, b_box, subscriber, :new, false) end)
+
+    second =
+      Task.async(fn ->
+        World.canonical_snapshot_and_subscribe(c.world, b_box, subscriber, :new, false)
+      end)
+
     await(fn -> :sys.get_state(c.world).canonical_subs[subscriber] == b_box end)
     assert :ok = World.set_simulation_windows(c.world, [])
     retired = :sys.get_state(c.world)
@@ -528,9 +698,22 @@ defmodule VoxelRegion.PageEvictionTest do
   test "无人有限热源在持久发布后仍拥有页，释放观察不抹热源或未来due", c do
     assert {:ok, _} = World.apply_edits(c.world, [{{2, 1, 2}, 19}])
     experiment = Path.join(c.root, "thermal.json")
-    File.write!(experiment, Jason.encode!(%{classification: "Test-only", source_macro: [2, 1, 2],
-      ambient_kelvin: 293.15, environment_w_per_m2_k: 10.0, tolerance_kelvin: 1.0,
-      emissivity: 0.0, view_range_cells: 8, power_w: 20_000.0, energy_j: 1.0e9}))
+
+    File.write!(
+      experiment,
+      Jason.encode!(%{
+        classification: "Test-only",
+        source_macro: [2, 1, 2],
+        ambient_kelvin: 293.15,
+        environment_w_per_m2_k: 10.0,
+        tolerance_kelvin: 1.0,
+        emissivity: 0.0,
+        view_range_cells: 8,
+        power_w: 20_000.0,
+        energy_j: 1.0e9
+      })
+    )
+
     assert :ok = World.thermal_experiment(c.world, experiment)
     assert :ok = World.compact(c.world)
     due = :sys.get_state(c.world).thermal_due
@@ -545,14 +728,23 @@ defmodule VoxelRegion.PageEvictionTest do
   @tag :liquid
   test "无人活动液体在持久发布后仍拥有下一步页，释放观察不抹活动或due", c do
     source = Path.join(c.root, "water.json")
-    File.write!(source, Jason.encode!(%{classification: "Test-only", deposits: [%{macro: [1, 3, 1], material: 21}]}))
+
+    File.write!(
+      source,
+      Jason.encode!(%{classification: "Test-only", deposits: [%{macro: [1, 3, 1], material: 21}]})
+    )
+
     assert {:ok, _} = World.liquid_experiment(c.world, source)
-    assert :ok = World.set_simulation_windows(c.world, [{{0,0,0},{1,1,1}}])
-    quantities = fn -> World.simulation_snapshot(c.world, [], {{0,0,0},{1,1,1}}).liquid_quantities end
-    assert quantities.() == %{{1,3,1} => 2_097_152}
+    assert :ok = World.set_simulation_windows(c.world, [{{0, 0, 0}, {1, 1, 1}}])
+
+    quantities = fn ->
+      World.simulation_snapshot(c.world, [], {{0, 0, 0}, {1, 1, 1}}).liquid_quantities
+    end
+
+    assert quantities.() == %{{1, 3, 1} => 2_097_152}
     send(c.world, :liquid_commit)
     moved = quantities.()
-    assert moved[{1,2,1}] == 524_288
+    assert moved[{1, 2, 1}] == 524_288
     assert Enum.sum(Map.values(moved)) == 2_097_152
     assert :ok = World.compact(c.world)
     before = :sys.get_state(c.world)
@@ -572,7 +764,14 @@ defmodule VoxelRegion.PageEvictionTest do
 
   @tag properties: true
   test "粗层fragment由L0和L1共享，最后一个驻留owner释放才删除", c do
-    definition = VoxelRegion.Prefab.encode(%{cells: [{{0, 0, 0}, 11}], children: [], attachments: [], macro_cells: []})
+    definition =
+      VoxelRegion.Prefab.encode(%{
+        cells: [{{0, 0, 0}, 11}],
+        children: [],
+        attachments: [],
+        macro_cells: []
+      })
+
     id = :crypto.hash(:sha256, definition)
     File.write!(Path.join([c.root, "prefabs", Base.encode16(id) <> ".vxpd"]), definition)
     assert :ok = World.publish_prefabs(c.world, Path.join(c.root, "prefabs"))
@@ -581,7 +780,10 @@ defmodule VoxelRegion.PageEvictionTest do
     assert :ok = World.compact(c.world)
     fragment = {1, {0, 0, 0}}
     assert Map.has_key?(:sys.get_state(c.world).structure_pages, fragment)
-    assert {token, _, _, _} = VoxelRegion.World.PageLoad.call(c.world, {:prepare, [{1, {0, 0, 0}}]})
+
+    assert {token, _, _, _} =
+             VoxelRegion.World.PageLoad.call(c.world, {:prepare, [{1, {0, 0, 0}}]})
+
     before = VoxelRegion.TestSupport.payload(c.world, 1, {0, 0, 0})
     assert :ok = World.set_simulation_windows(c.world, [])
     state = :sys.get_state(c.world)
@@ -600,11 +802,16 @@ defmodule VoxelRegion.PageEvictionTest do
   # 回归（2026-12-19 线上 cgroup memory.current 计入 ~1.2 GiB 可回收文件缓存导致永久压力抖动）：
   # 工作集口径必须扣减 cgroup v2 inactive_file / cgroup v1 total_inactive_file。
   test "cgroup 工作集内存解析扣减可回收 inactive_file 页缓存（v2 与 v1）" do
-    v2_stat = "anon 2315558912\nfile 1200000000\ninactive_file 1100000000\nactive_file 100000000\n"
-    assert VoxelRegion.World.Residency.parse_cgroup_working_set(3_515_558_912, v2_stat) == 2_415_558_912
+    v2_stat =
+      "anon 2315558912\nfile 1200000000\ninactive_file 1100000000\nactive_file 100000000\n"
+
+    assert VoxelRegion.World.Residency.parse_cgroup_working_set(3_515_558_912, v2_stat) ==
+             2_415_558_912
 
     v1_stat = "cache 1200000000\nrss 2315558912\ntotal_inactive_file 1150000000\n"
-    assert VoxelRegion.World.Residency.parse_cgroup_working_set(3_515_558_912, v1_stat) == 2_365_558_912
+
+    assert VoxelRegion.World.Residency.parse_cgroup_working_set(3_515_558_912, v1_stat) ==
+             2_365_558_912
 
     # 极端情况下 inactive_file 大于 current 不得下溢为负。
     assert VoxelRegion.World.Residency.parse_cgroup_working_set(100, "inactive_file 500\n") == 0
@@ -615,6 +822,7 @@ defmodule VoxelRegion.PageEvictionTest do
   @tag idle_s: 30
   test "relieve_pressure 在 sample_ms 冷却期内节流，不因高频 page_stage 反复全量求值", c do
     clock = elem(Keyword.fetch!(c.opts, :clock), 1)
+
     world =
       start_supervised!(
         {World,
@@ -671,6 +879,7 @@ defmodule VoxelRegion.PageEvictionTest do
     # 在两个不同 L0 区域各写入 1 格稀疏编辑。
     assert {:ok, _} = World.apply_edits(world, [{{1, 1, 1}, 11}, {{129, 1, 1}, 11}])
     st = :sys.get_state(world)
+
     l0_before =
       for {{0, r} = k, cells} <- st.overlay_regions,
           Enum.any?(cells, &(VoxelRegion.World.Canonical.region_of(&1) == r)),
@@ -680,6 +889,7 @@ defmodule VoxelRegion.PageEvictionTest do
 
     # 限制 max_regions = 1：只压实 1 个区，其余留待下一周期。
     st_one = VoxelRegion.World.Log.rebase_overlay(st, 1, 1)
+
     rebased_count =
       Enum.count(l0_before, &Map.has_key?(st_one.region_bases, &1))
 
@@ -692,14 +902,26 @@ defmodule VoxelRegion.PageEvictionTest do
 
   defp relay(parent) do
     receive do
-      :stop -> :ok
-      message -> send(parent, message); relay(parent)
+      :stop ->
+        :ok
+
+      message ->
+        send(parent, message)
+        relay(parent)
     end
   end
 
   defp await(condition, remaining \\ 200)
+
   defp await(condition, remaining) when remaining > 0 do
-    if condition.(), do: :ok, else: (Process.sleep(5); await(condition, remaining - 1))
+    if condition.(),
+      do: :ok,
+      else:
+        (
+          Process.sleep(5)
+          await(condition, remaining - 1)
+        )
   end
+
   defp await(_condition, 0), do: flunk("驻留生命周期未在限定时间内完成")
 end

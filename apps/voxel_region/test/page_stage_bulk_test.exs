@@ -102,11 +102,23 @@ defmodule VoxelRegion.PageStageBulkTest do
 
     s_inc =
       base_state()
-      |> then(fn s -> Enum.reduce(macro_chunk0, s, fn {c, o}, acc -> Canonical.put_macro_owner(acc, c, o) end) end)
-      |> then(fn s -> Enum.reduce(macro_chunk1, s, fn {c, o}, acc -> Canonical.put_macro_owner(acc, c, o) end) end)
-      |> then(fn s -> Enum.reduce(macro_chunk1, s, fn {c, o}, acc -> Canonical.put_macro_owner(acc, c, o) end) end)
-      |> then(fn s -> Enum.reduce(macro_overwrite, s, fn {c, o}, acc -> Canonical.put_macro_owner(acc, c, o) end) end)
-      |> Map.merge(%{page_dirty: MapSet.new(), owners_touched: MapSet.new(), written: MapSet.new()})
+      |> then(fn s ->
+        Enum.reduce(macro_chunk0, s, fn {c, o}, acc -> Canonical.put_macro_owner(acc, c, o) end)
+      end)
+      |> then(fn s ->
+        Enum.reduce(macro_chunk1, s, fn {c, o}, acc -> Canonical.put_macro_owner(acc, c, o) end)
+      end)
+      |> then(fn s ->
+        Enum.reduce(macro_chunk1, s, fn {c, o}, acc -> Canonical.put_macro_owner(acc, c, o) end)
+      end)
+      |> then(fn s ->
+        Enum.reduce(macro_overwrite, s, fn {c, o}, acc -> Canonical.put_macro_owner(acc, c, o) end)
+      end)
+      |> Map.merge(%{
+        page_dirty: MapSet.new(),
+        owners_touched: MapSet.new(),
+        written: MapSet.new()
+      })
 
     s_bulk =
       base_state()
@@ -127,9 +139,17 @@ defmodule VoxelRegion.PageStageBulkTest do
 
     r_inc =
       r_base
-      |> then(fn s -> Enum.reduce(ref_chunk, s, fn {c, sl}, acc -> Canonical.put_refined(acc, c, sl) end) end)
-      |> then(fn s -> Enum.reduce(ref_update, s, fn {c, sl}, acc -> Canonical.put_refined(acc, c, sl) end) end)
-      |> Map.merge(%{page_dirty: MapSet.new(), owners_touched: MapSet.new(), written: MapSet.new()})
+      |> then(fn s ->
+        Enum.reduce(ref_chunk, s, fn {c, sl}, acc -> Canonical.put_refined(acc, c, sl) end)
+      end)
+      |> then(fn s ->
+        Enum.reduce(ref_update, s, fn {c, sl}, acc -> Canonical.put_refined(acc, c, sl) end)
+      end)
+      |> Map.merge(%{
+        page_dirty: MapSet.new(),
+        owners_touched: MapSet.new(),
+        written: MapSet.new()
+      })
 
     r_bulk =
       r_base
@@ -148,7 +168,11 @@ defmodule VoxelRegion.PageStageBulkTest do
       base_state()
       |> Canonical.put_liquid(liq_chunk)
       |> Canonical.put_liquid(liq_update)
-      |> Map.merge(%{page_dirty: MapSet.new(), owners_touched: MapSet.new(), written: MapSet.new()})
+      |> Map.merge(%{
+        page_dirty: MapSet.new(),
+        owners_touched: MapSet.new(),
+        written: MapSet.new()
+      })
 
     l_bulk =
       base_state()
@@ -164,7 +188,11 @@ defmodule VoxelRegion.PageStageBulkTest do
       base_state()
       |> Canonical.put_attachments(att1)
       |> Canonical.put_attachments(att2)
-      |> Map.merge(%{page_dirty: MapSet.new(), owners_touched: MapSet.new(), written: MapSet.new()})
+      |> Map.merge(%{
+        page_dirty: MapSet.new(),
+        owners_touched: MapSet.new(),
+        written: MapSet.new()
+      })
 
     a_bulk =
       base_state()
@@ -183,9 +211,15 @@ defmodule VoxelRegion.PageStageBulkTest do
     }
 
     o_inc =
-      Enum.reduce(ov_cells, base_state(), fn {cell, val}, acc -> Edits.put_overlay(acc, 0, cell, val) end)
+      Enum.reduce(ov_cells, base_state(), fn {cell, val}, acc ->
+        Edits.put_overlay(acc, 0, cell, val)
+      end)
       |> then(fn s -> Edits.put_overlay(s, 1, {-1, 0, 63}, {11, skin}) end)
-      |> Map.merge(%{page_dirty: MapSet.new(), owners_touched: MapSet.new(), written: MapSet.new()})
+      |> Map.merge(%{
+        page_dirty: MapSet.new(),
+        owners_touched: MapSet.new(),
+        written: MapSet.new()
+      })
 
     o_bulk =
       base_state()
@@ -195,7 +229,12 @@ defmodule VoxelRegion.PageStageBulkTest do
     assert canonical_fields(o_bulk) == canonical_fields(o_inc)
 
     # 新区首块含 nil 与清空整区归属宏格时，macro_owner_regions / macro_region_owners / macro_owner_cells 保持零残留键。
-    fresh_nil = Canonical.put_macro_owners_loaded(base_state(), {0, 0, 0}, %{{1, 1, 1} => nil, {2, 2, 2} => o1})
+    fresh_nil =
+      Canonical.put_macro_owners_loaded(base_state(), {0, 0, 0}, %{
+        {1, 1, 1} => nil,
+        {2, 2, 2} => o1
+      })
+
     cleared = Canonical.put_macro_owners_loaded(fresh_nil, {0, 0, 0}, %{{2, 2, 2} => nil})
     assert cleared.macro_owners == %{}
     assert cleared.macro_owner_regions == %{}
@@ -205,21 +244,32 @@ defmodule VoxelRegion.PageStageBulkTest do
 
   test "Pages.stage 对内部块与边界块（含负坐标）生成完全等价的 snapshots 集合且无逐格判脏拷贝开销" do
     owner = {1, 1}
+
     # 内部子块 {1,1,1}（16..31）只触及 {0,{0,0,0}}；边界子块 {0,0,0} 与负坐标边界子块 {-1,-1,-1} 触及精确邻区
     interior = for x <- 16..31, y <- 16..31, z <- 16..31, into: %{}, do: {{x, y, z}, owner}
     border = %{{0, 0, 0} => owner, {15, 15, 15} => owner}
     neg_border = %{{-1, -1, -1} => owner, {-16, -16, -16} => owner}
     wanted = MapSet.new([{0, {0, 0, 0}}, {0, {-1, -1, -1}}])
 
-    {st_int, _} = Pages.stage(base_state(), wanted, [{{:chunk, :macro_owners, {1, 1, 1}}, interior}])
+    {st_int, _} =
+      Pages.stage(base_state(), wanted, [{{:chunk, :macro_owners, {1, 1, 1}}, interior}])
+
     assert st_int.snapshots == MapSet.new([{0, {0, 0, 0}}])
 
-    {st_bor, _} = Pages.stage(base_state(), wanted, [{{:chunk, :macro_owners, {0, 0, 0}}, border}])
-    expected_bor = MapSet.new(VoxelRegion.LogProjection.region_keys(Enum.map(Map.keys(border), &{0, &1})))
+    {st_bor, _} =
+      Pages.stage(base_state(), wanted, [{{:chunk, :macro_owners, {0, 0, 0}}, border}])
+
+    expected_bor =
+      MapSet.new(VoxelRegion.LogProjection.region_keys(Enum.map(Map.keys(border), &{0, &1})))
+
     assert st_bor.snapshots == expected_bor
 
-    {st_neg, _} = Pages.stage(base_state(), wanted, [{{:chunk, :macro_owners, {-1, -1, -1}}, neg_border}])
-    expected_neg = MapSet.new(VoxelRegion.LogProjection.region_keys(Enum.map(Map.keys(neg_border), &{0, &1})))
+    {st_neg, _} =
+      Pages.stage(base_state(), wanted, [{{:chunk, :macro_owners, {-1, -1, -1}}, neg_border}])
+
+    expected_neg =
+      MapSet.new(VoxelRegion.LogProjection.region_keys(Enum.map(Map.keys(neg_border), &{0, &1})))
+
     assert st_neg.snapshots == expected_neg
   end
 
@@ -232,9 +282,15 @@ defmodule VoxelRegion.PageStageBulkTest do
 
     s_inc =
       base_state()
-      |> then(fn s -> Enum.reduce(entries_pos, s, fn {k, g}, acc -> Canonical.put_structure(acc, k, g) end) end)
-      |> then(fn s -> Enum.reduce(entries_neg, s, fn {k, g}, acc -> Canonical.put_structure(acc, k, g) end) end)
-      |> then(fn s -> Enum.reduce(overwrite_pos, s, fn {k, g}, acc -> Canonical.put_structure(acc, k, g) end) end)
+      |> then(fn s ->
+        Enum.reduce(entries_pos, s, fn {k, g}, acc -> Canonical.put_structure(acc, k, g) end)
+      end)
+      |> then(fn s ->
+        Enum.reduce(entries_neg, s, fn {k, g}, acc -> Canonical.put_structure(acc, k, g) end)
+      end)
+      |> then(fn s ->
+        Enum.reduce(overwrite_pos, s, fn {k, g}, acc -> Canonical.put_structure(acc, k, g) end)
+      end)
       |> Map.put(:page_dirty, MapSet.new())
 
     s_bulk =
@@ -248,12 +304,44 @@ defmodule VoxelRegion.PageStageBulkTest do
     assert s_bulk.page_dirty == MapSet.new()
 
     # Pages.stage 装入粗层 structure 片段：零判脏、正确记入 snapshots，并精确失效缓存/液体/在途准备
-    encoded = MmoContracts.Voxel.Payload.encode(%MmoContracts.Voxel.Payload{level: 0, region: {-1, 0, -1}}, %{}, 10, 1)
+    encoded =
+      MmoContracts.Voxel.Payload.encode(
+        %MmoContracts.Voxel.Payload{level: 0, region: {-1, 0, -1}},
+        %{},
+        10,
+        1
+      )
+
     {:ok, header} = MmoContracts.Voxel.Codec.decode_payload_header(encoded)
-    {:ok, cache} = Cache.put(Cache.new(1_048_576), {:payload, {0, {-1, 0, -1}}}, encoded, {header.content_version, header.seq, header.hash}, %Cache.PayloadMetadata{header: header})
-    coarse = MmoContracts.Voxel.Payload.encode(%MmoContracts.Voxel.Payload{level: 1, region: {-1, 0, -1}}, %{}, 10, 1)
+
+    {:ok, cache} =
+      Cache.put(
+        Cache.new(1_048_576),
+        {:payload, {0, {-1, 0, -1}}},
+        encoded,
+        {header.content_version, header.seq, header.hash},
+        %Cache.PayloadMetadata{header: header}
+      )
+
+    coarse =
+      MmoContracts.Voxel.Payload.encode(
+        %MmoContracts.Voxel.Payload{level: 1, region: {-1, 0, -1}},
+        %{},
+        10,
+        1
+      )
+
     {:ok, h} = MmoContracts.Voxel.Codec.decode_payload_header(coarse)
-    {:ok, cache} = Cache.put(cache, {:payload, frag_neg}, coarse, {h.content_version,h.seq,h.hash}, %Cache.PayloadMetadata{header: h})
+
+    {:ok, cache} =
+      Cache.put(
+        cache,
+        {:payload, frag_neg},
+        coarse,
+        {h.content_version, h.seq, h.hash},
+        %Cache.PayloadMetadata{header: h}
+      )
+
     prep_ref = make_ref()
 
     st0 =
@@ -263,9 +351,19 @@ defmodule VoxelRegion.PageStageBulkTest do
         liquid_adopted: %{{-1, 0, -1} => true, {9, 9, 9} => true},
         page_load: %{
           VoxelRegion.World.PageLoad.new()
-          | preparations: %{:t1 => %{payloads: %{{0, {-1, 0, -1}} => prep_ref}, liquid_checked: MapSet.new([{-1, 0, -1}])}}
+          | preparations: %{
+              :t1 => %{
+                payloads: %{{0, {-1, 0, -1}} => prep_ref},
+                liquid_checked: MapSet.new([{-1, 0, -1}])
+              }
+            }
         },
-        canonical_snapshots: %{:s1 => %{payload_keys: MapSet.new([{0, {-1, 0, -1}}]), liquid_checked: MapSet.new([{-1, 0, -1}])}}
+        canonical_snapshots: %{
+          :s1 => %{
+            payload_keys: MapSet.new([{0, {-1, 0, -1}}]),
+            liquid_checked: MapSet.new([{-1, 0, -1}])
+          }
+        }
       })
 
     wanted = MapSet.new([{0, {-1, 0, -1}}])
@@ -279,7 +377,10 @@ defmodule VoxelRegion.PageStageBulkTest do
     assert st1.liquid_adopted == st0.liquid_adopted
     assert st1.page_load.preparations == st0.page_load.preparations
     assert st1.canonical_snapshots == st0.canonical_snapshots
-    {st1,_} = Pages.stage(st1, wanted, [{{:chunk,:liquid_units,{-1,0,-1}}, %{{-1,0,-1} => 1}}])
+
+    {st1, _} =
+      Pages.stage(st1, wanted, [{{:chunk, :liquid_units, {-1, 0, -1}}, %{{-1, 0, -1} => 1}}])
+
     assert Cache.peek(st1.cache, {:payload, {0, {-1, 0, -1}}}) == :miss
     refute Map.has_key?(st1.liquid_adopted, {-1, 0, -1})
     assert Map.has_key?(st1.liquid_adopted, {9, 9, 9})
@@ -305,10 +406,16 @@ defmodule VoxelRegion.PageStageBulkTest do
     assert decoded == RefinedSlots.from_map(%{0 => {11, o1}, 7 => {12, o2}, 511 => {11, o1}})
 
     packed_unsorted = <<7::16-little, 0::8, 0::8, 7::16-little, 0::8, 0::8>>
-    assert_raise ArgumentError, fn -> RefinedSlots.from_vxp3_packed(packed_unsorted, owners_t, mats_t, 1, 1) end
+
+    assert_raise ArgumentError, fn ->
+      RefinedSlots.from_vxp3_packed(packed_unsorted, owners_t, mats_t, 1, 1)
+    end
 
     packed_oob = <<0::16-little, 2::8, 0::8>>
-    assert_raise ArgumentError, fn -> RefinedSlots.from_vxp3_packed(packed_oob, owners_t, mats_t, 1, 1) end
+
+    assert_raise ArgumentError, fn ->
+      RefinedSlots.from_vxp3_packed(packed_oob, owners_t, mats_t, 1, 1)
+    end
 
     # 附件内部块与边界块（含负坐标）快照范围与逐槽路径完全一致
     att_int = %{{0, 0, {128, 128, 128}} => {10, 11}, {1, 2, {255, 255, 255}} => {10, 12}}
@@ -316,24 +423,58 @@ defmodule VoxelRegion.PageStageBulkTest do
     att_neg = %{{0, 0, {-8, -8, -8}} => {13, 11}}
     wanted = MapSet.new([{0, {0, 0, 0}}, {0, {-1, -1, -1}}])
 
-    {st_int, _} = Pages.stage(base_state(), wanted, [{{:chunk, :attachments, {1, 1, 1}}, att_int}])
+    {st_int, _} =
+      Pages.stage(base_state(), wanted, [{{:chunk, :attachments, {1, 1, 1}}, att_int}])
+
     assert st_int.snapshots == MapSet.new([{0, {0, 0, 0}}])
 
-    {st_bor, _} = Pages.stage(base_state(), wanted, [{{:chunk, :attachments, {0, 0, 0}}, att_bor}])
-    expected_bor = MapSet.new(VoxelRegion.LogProjection.region_keys(Enum.map(VoxelRegion.Attachments.macros(Map.keys(att_bor)), &{0, &1})))
+    {st_bor, _} =
+      Pages.stage(base_state(), wanted, [{{:chunk, :attachments, {0, 0, 0}}, att_bor}])
+
+    expected_bor =
+      MapSet.new(
+        VoxelRegion.LogProjection.region_keys(
+          Enum.map(VoxelRegion.Attachments.macros(Map.keys(att_bor)), &{0, &1})
+        )
+      )
+
     assert st_bor.snapshots == expected_bor
 
-    {st_neg, _} = Pages.stage(base_state(), wanted, [{{:chunk, :attachments, {-1, -1, -1}}, att_neg}])
-    expected_neg = MapSet.new(VoxelRegion.LogProjection.region_keys(Enum.map(VoxelRegion.Attachments.macros(Map.keys(att_neg)), &{0, &1})))
+    {st_neg, _} =
+      Pages.stage(base_state(), wanted, [{{:chunk, :attachments, {-1, -1, -1}}, att_neg}])
+
+    expected_neg =
+      MapSet.new(
+        VoxelRegion.LogProjection.region_keys(
+          Enum.map(VoxelRegion.Attachments.macros(Map.keys(att_neg)), &{0, &1})
+        )
+      )
+
     assert st_neg.snapshots == expected_neg
 
     # 批量 damage 索引与覆盖更新（g=0/1/4 静态归子块，不写入 damage_home；g=2 仍追踪 damage_home）
-    d1 = %{granularity: 0, micro: {8, 8, 8}, incarnation: 0, owner: {0, 0}, material: 11, hp: 50.0, max_hp: 100.0, defense: 1.0, digest: <<1::256>>, seq: 1, request_id: 0}
+    d1 = %{
+      granularity: 0,
+      micro: {8, 8, 8},
+      incarnation: 0,
+      owner: {0, 0},
+      material: 11,
+      hp: 50.0,
+      max_hp: 100.0,
+      defense: 1.0,
+      digest: <<1::256>>,
+      seq: 1,
+      request_id: 0
+    }
+
     d2 = %{d1 | micro: {16, 8, 8}, hp: 40.0}
     d1_upd = %{d1 | hp: 20.0}
     k1 = VoxelRegion.Damage.key(d1)
     k2 = VoxelRegion.Damage.key(d2)
-    {st_dmg, _} = Pages.stage(base_state(), wanted, [{{:chunk, :damage, {0, 0, 0}}, %{k1 => d1, k2 => d2}}])
+
+    {st_dmg, _} =
+      Pages.stage(base_state(), wanted, [{{:chunk, :damage, {0, 0, 0}}, %{k1 => d1, k2 => d2}}])
+
     assert st_dmg.pages.damage_home == %{}
     assert st_dmg.pages.unit_damage == %{{:chunk, :damage, {0, 0, 0}} => MapSet.new([k1, k2])}
 
@@ -343,13 +484,33 @@ defmodule VoxelRegion.PageStageBulkTest do
     assert st_dmg2.pages.unit_damage == %{{:chunk, :damage, {0, 0, 0}} => MapSet.new([k1, k2])}
 
     inst_id = {1, 7}
-    d_part = %{granularity: 2, micro: {8, 8, 8}, incarnation: 0, owner: inst_id, material: 11, hp: 30.0, max_hp: 100.0, defense: 1.0, digest: <<1::256>>, seq: 1, request_id: 0}
+
+    d_part = %{
+      granularity: 2,
+      micro: {8, 8, 8},
+      incarnation: 0,
+      owner: inst_id,
+      material: 11,
+      hp: 30.0,
+      max_hp: 100.0,
+      defense: 1.0,
+      digest: <<1::256>>,
+      seq: 1,
+      request_id: 0
+    }
+
     k_part = VoxelRegion.Damage.key(d_part)
+
     {st_id, _} =
       Pages.stage(st_dmg2, wanted, [
         {{:page, :identity, {0, {0, 0, 0}}},
-         %{instances: %{inst_id => %{anchor: {1, 1, 1}}}, attachment_owners: %{}, damage: %{k_part => d_part}}}
+         %{
+           instances: %{inst_id => %{anchor: {1, 1, 1}}},
+           attachment_owners: %{},
+           damage: %{k_part => d_part}
+         }}
       ])
+
     assert st_id.pages.damage_home == %{k_part => {:page, :identity, {0, {0, 0, 0}}}}
     assert MapSet.member?(st_id.pages.unit_damage[{:page, :identity, {0, {0, 0, 0}}}], k_part)
   end
@@ -365,7 +526,9 @@ defmodule VoxelRegion.PageStageBulkTest do
     nested_io = [<<>>, [65, <<1, 2, 3>>], [Structure.encode_iodata(%{1 => grid, 9 => occ})]]
     expected_raw = IO.iodata_to_binary(nested_io)
 
-    {raw_len, md5_u64, z_bin} = ProjectionNative.zlib_md5_iodata(nested_io, byte_size(expected_raw))
+    {raw_len, md5_u64, z_bin} =
+      ProjectionNative.zlib_md5_iodata(nested_io, byte_size(expected_raw))
+
     assert raw_len == byte_size(expected_raw)
     assert md5_u64 == Codec.body_hash(expected_raw)
 
@@ -376,7 +539,12 @@ defmodule VoxelRegion.PageStageBulkTest do
 
     # Payloads.encode_reply 对带 structure 的粗层载荷走流式压缩后与 Payload.decode 完整往返一致
     coarse_p =
-      %Payload{level: 2, region: {5, 1, -5}, cells: :binary.copy(<<0, 0>>, 66 * 66 * 66), structure: %{7 => grid}}
+      %Payload{
+        level: 2,
+        region: {5, 1, -5},
+        cells: :binary.copy(<<0, 0>>, 66 * 66 * 66),
+        structure: %{7 => grid}
+      }
       |> Payload.admit()
 
     job = %{
@@ -413,11 +581,41 @@ defmodule VoxelRegion.PageStageBulkTest do
     assert s_liq_bulk.page_dirty == MapSet.new()
 
     # 3) Thermal.touch_loaded：静息被动行不唤醒、覆盖已记录旧热键时精确移除，真实热/燃/电行精确激活
-    props = VoxelRegion.World.Catalogs.load_properties(property_catalog_path: Path.expand("../../../deploy/gameplay/qinglan/properties.json", __DIR__))
-    passive_stale = %{granularity: 0, micro: {8, 8, 8}, incarnation: 0, owner: {0, 0}, material: 1, hp: 100.0}
+    props =
+      VoxelRegion.World.Catalogs.load_properties(
+        property_catalog_path:
+          Path.expand("../../../deploy/gameplay/qinglan/properties.json", __DIR__)
+      )
+
+    passive_stale = %{
+      granularity: 0,
+      micro: {8, 8, 8},
+      incarnation: 0,
+      owner: {0, 0},
+      material: 1,
+      hp: 100.0
+    }
+
     k_stale = VoxelRegion.Damage.key(passive_stale)
-    passive_other = %{granularity: 0, micro: {24, 8, 8}, incarnation: 0, owner: {0, 0}, material: 1, hp: 100.0}
-    hot_row = %{granularity: 0, micro: {40, 8, 8}, incarnation: 0, owner: {0, 0}, material: 1, hp: 100.0, temperature_kelvin: 600.0}
+
+    passive_other = %{
+      granularity: 0,
+      micro: {24, 8, 8},
+      incarnation: 0,
+      owner: {0, 0},
+      material: 1,
+      hp: 100.0
+    }
+
+    hot_row = %{
+      granularity: 0,
+      micro: {40, 8, 8},
+      incarnation: 0,
+      owner: {0, 0},
+      material: 1,
+      hp: 100.0,
+      temperature_kelvin: 600.0
+    }
 
     th_state =
       base_state()
@@ -426,7 +624,11 @@ defmodule VoxelRegion.PageStageBulkTest do
         properties: props,
         thermal_timer: :existing_timer,
         thermal_run: nil,
-        thermal: %{active: false, sources: %{}, config: %{"ambient_kelvin" => 293.15, "tolerance_kelvin" => 0.5}},
+        thermal: %{
+          active: false,
+          sources: %{},
+          config: %{"ambient_kelvin" => 293.15, "tolerance_kelvin" => 0.5}
+        },
         thermal_work: %{
           hot_rows: %{k_stale => [{1, 1, 1}]},
           hot: MapSet.new([{1, 1, 1}]),
@@ -454,7 +656,21 @@ defmodule VoxelRegion.PageStageBulkTest do
 
     # 1) RC3: g=0/1/4 批量装页与在线更新不膨胀 damage_home，g=2 仍维护 damage_home 且可精确退休
     wanted = MapSet.new([{0, {0, 0, 0}}])
-    d0 = %{granularity: 0, micro: {8, 8, 8}, incarnation: 0, owner: {0, 0}, material: 11, hp: 50.0, max_hp: 100.0, defense: 1.0, digest: <<1::256>>, seq: 1, request_id: 0}
+
+    d0 = %{
+      granularity: 0,
+      micro: {8, 8, 8},
+      incarnation: 0,
+      owner: {0, 0},
+      material: 11,
+      hp: 50.0,
+      max_hp: 100.0,
+      defense: 1.0,
+      digest: <<1::256>>,
+      seq: 1,
+      request_id: 0
+    }
+
     k0 = VoxelRegion.Damage.key(d0)
     {st0, _} = Pages.stage(base_state(), wanted, [{{:chunk, :damage, {0, 0, 0}}, %{k0 => d0}}])
     assert st0.pages.damage_home == %{}
@@ -469,10 +685,15 @@ defmodule VoxelRegion.PageStageBulkTest do
     assert function_exported?(ProjectionNative, :patch_skin_field, 9)
     tex_a = :binary.copy(<<11, 12>>, 8)
     tex_b = :binary.copy(<<13, 14>>, 8)
-    skin_a = Skins.canonical({4, {{11, tex_a}, {11, nil}, {11, nil}, {11, nil}, {11, nil}, {11, nil}}})
-    skin_b = Skins.canonical({4, {{12, nil}, {13, tex_b}, {11, nil}, {11, nil}, {11, nil}, {11, nil}}})
+
+    skin_a =
+      Skins.canonical({4, {{11, tex_a}, {11, nil}, {11, nil}, {11, nil}, {11, nil}, {11, nil}}})
+
+    skin_b =
+      Skins.canonical({4, {{12, nil}, {13, tex_b}, {11, nil}, {11, nil}, {11, nil}, {11, nil}}})
 
     base_cells = :binary.copy(<<11::16-little>>, 66 * 66 * 66)
+
     base_bytes =
       Payload.encode(
         %Payload{level: 1, region: {10, 2, -13}, cells: base_cells},
@@ -503,7 +724,9 @@ defmodule VoxelRegion.PageStageBulkTest do
       transactions: :region
     }
 
-    assert {{:payload, 1, {10, 2, -13}, fast_bytes}, _} = VoxelRegion.World.Payloads.encode_reply(job)
+    assert {{:payload, 1, {10, 2, -13}, fast_bytes}, _} =
+             VoxelRegion.World.Payloads.encode_reply(job)
+
     assert {:ok, hdr, fast_raw} = MmoContracts.Voxel.Codec.decode_payload_body(fast_bytes)
     assert hdr.version == expected_v
     assert fast_raw == expected_bin

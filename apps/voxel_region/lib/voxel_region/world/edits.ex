@@ -12,7 +12,19 @@ defmodule VoxelRegion.World.Edits do
   alias MmoContracts.Voxel.Codec
   alias VoxelRegion.World.Thermal
   import VoxelRegion.World.Canonical
-  alias VoxelRegion.World.{Pages, Payloads, Observation, Log, Prefabs, Tools, Production, Phases, Liquids, AttachmentOps}
+
+  alias VoxelRegion.World.{
+    Pages,
+    Payloads,
+    Observation,
+    Log,
+    Prefabs,
+    Tools,
+    Production,
+    Phases,
+    Liquids,
+    AttachmentOps
+  }
 
   @max_level VoxelRegion.Spatial.max_level()
   @region VoxelRegion.Spatial.region_size()
@@ -67,7 +79,10 @@ defmodule VoxelRegion.World.Edits do
 
       Enum.reduce(
         regions,
-        %{written(Pages.mark(state, Pages.overlay_unit(level, cell)), level, cell) | overlay: Map.put(state.overlay, {level, cell}, value)},
+        %{
+          written(Pages.mark(state, Pages.overlay_unit(level, cell)), level, cell)
+          | overlay: Map.put(state.overlay, {level, cell}, value)
+        },
         fn key, state ->
           %{
             Payloads.cache_delete(state, key)
@@ -140,14 +155,14 @@ defmodule VoxelRegion.World.Edits do
   # `principal` 是这笔提交的主体，提交入口按它检查写集（`Log.append_journal/3`）。
   @doc "提交主体的逐格写集，统一经几何守卫与日志写集授权后发布。"
   def apply_batch(
-         state,
-         principal,
-         edits,
-         legacy \\ false,
-         settlement \\ %{},
-         removed_owners \\ MapSet.new(),
-         removed_attachments \\ MapSet.new()
-       ) do
+        state,
+        principal,
+        edits,
+        legacy \\ false,
+        settlement \\ %{},
+        removed_owners \\ MapSet.new(),
+        removed_attachments \\ MapSet.new()
+      ) do
     before = state
     started = System.monotonic_time(:microsecond)
     {phase_values, settlement} = Map.pop(settlement, :phase_values, %{})
@@ -157,13 +172,19 @@ defmodule VoxelRegion.World.Edits do
     {removed_micros, settlement} = Map.pop(settlement, :removed_micros, [])
     {fine_removed_bricks, settlement} = Map.pop(settlement, :fine_removed_bricks, [])
 
-    liquid_dirty = Enum.map(Map.keys(liquid_changes), &{0,&1})
+    liquid_dirty = Enum.map(Map.keys(liquid_changes), &{0, &1})
     state = put_liquid(state, liquid_changes)
 
     # 只在本笔确实移除了附件身份时才按身份扫附件表（单格编辑通常没有）。
     removed_slots =
-      if MapSet.size(removed_attachments) == 0, do: [],
-        else: for({slot, {id, _}} <- state.attachments, MapSet.member?(removed_attachments, id), do: slot)
+      if MapSet.size(removed_attachments) == 0,
+        do: [],
+        else:
+          for(
+            {slot, {id, _}} <- state.attachments,
+            MapSet.member?(removed_attachments, id),
+            do: slot
+          )
 
     state = drop_attachments(state, removed_slots)
 
@@ -226,7 +247,8 @@ defmodule VoxelRegion.World.Edits do
     emptied_sub_macros =
       Enum.filter(
         Enum.uniq(micro_removed_cells ++ fine_solid_cells),
-        &(not is_map_key(state.refined, &1) and not VoxelRegion.World.Fine.solid_reserved?(state, &1))
+        &(not is_map_key(state.refined, &1) and
+            not VoxelRegion.World.Fine.solid_reserved?(state, &1))
       )
 
     flora_checks = edits ++ Enum.map(Enum.uniq(emptied_sub_macros), &{&1, 0})
@@ -236,268 +258,394 @@ defmodule VoxelRegion.World.Edits do
            Enum.reduce_while(flora_checks, {:ok, [], state}, fn {{x, y, z}, m}, {:ok, found, s} ->
              above = {x, y + 1, z}
 
-             if MmoContracts.VoxelMaterialCatalog.blocks_movement?(m) or MapSet.member?(edited, above) or
+             if MmoContracts.VoxelMaterialCatalog.blocks_movement?(m) or
+                  MapSet.member?(edited, above) or
                   is_map_key(s.refined, above) or VoxelRegion.World.Fine.solid_reserved?(s, above) do
                {:cont, {:ok, found, s}}
              else
                case cell_value(s, 0, above) do
                  {:ok, {top, _}, s} ->
-                   {:cont, {:ok, if(MmoContracts.VoxelMaterialCatalog.flora?(top), do: [{above, 0} | found], else: found), s}}
+                   {:cont,
+                    {:ok,
+                     if(MmoContracts.VoxelMaterialCatalog.flora?(top),
+                       do: [{above, 0} | found],
+                       else: found
+                     ), s}}
 
                  {:error, :missing, _} ->
                    {:halt, {:error, :missing_region}}
                end
              end
            end) do
+      edits = edits ++ unsupported
+      legacy = legacy and unsupported == []
 
-    edits = edits ++ unsupported
-    legacy = legacy and unsupported == []
+      # 概率掉落：这一笔里被销毁 / 替换 / 失去支撑的、带掉落表的格，按表发给造成它的人（攻击者或放置者）；
+      # 没有操作者（作者入口、液体、热）就直接消失。骰子由 (世界, 事务序号, 格, 表项) 决定，重放同一笔结果相同。
+      drop_cid = settlement[:recovery_cid] || placed |> Map.values() |> List.first()
 
-    # 概率掉落：这一笔里被销毁 / 替换 / 失去支撑的、带掉落表的格，按表发给造成它的人（攻击者或放置者）；
-    # 没有操作者（作者入口、液体、热）就直接消失。骰子由 (世界, 事务序号, 格, 表项) 决定，重放同一笔结果相同。
-    drop_cid = settlement[:recovery_cid] || (placed |> Map.values() |> List.first())
+      {state, settlement} =
+        if drop_cid == nil do
+          {state, settlement}
+        else
+          Enum.reduce(edits, {state, settlement}, fn {cell, m}, {s, paid} ->
+            with false <- is_map_key(s.refined, cell),
+                 {:ok, {old, _}, s} when old != m <- cell_value(s, 0, cell),
+                 [_ | _] = table <- Production.drop_table(s, old) do
+              table
+              |> Enum.with_index()
+              |> Enum.filter(fn {d, i} -> Production.drop_roll(s, cell, i) < d["probability"] end)
+              |> Enum.reduce({s, paid}, fn {d, _}, {s, paid} ->
+                {s, granted} =
+                  Production.settle_material(s, drop_cid, d["material_id"], d["units"])
 
-    {state, settlement} =
-      if drop_cid == nil do
-        {state, settlement}
-      else
-        Enum.reduce(edits, {state, settlement}, fn {cell, m}, {s, paid} ->
-          with false <- is_map_key(s.refined, cell),
-               {:ok, {old, _}, s} when old != m <- cell_value(s, 0, cell),
-               [_ | _] = table <- Production.drop_table(s, old) do
-            table
-            |> Enum.with_index()
-            |> Enum.filter(fn {d, i} -> Production.drop_roll(s, cell, i) < d["probability"] end)
-            |> Enum.reduce({s, paid}, fn {d, _}, {s, paid} ->
-              {s, granted} = Production.settle_material(s, drop_cid, d["material_id"], d["units"])
-              {s, Map.update(paid, :material_balances, granted.material_balances, &Map.merge(&1, granted.material_balances))}
-            end)
-          else
-            {:ok, _, s} -> {s, paid}
-            _ -> {s, paid}
+                {s,
+                 Map.update(
+                   paid,
+                   :material_balances,
+                   granted.material_balances,
+                   &Map.merge(&1, granted.material_balances)
+                 )}
+              end)
+            else
+              {:ok, _, s} -> {s, paid}
+              _ -> {s, paid}
+            end
+          end)
+        end
+
+      result =
+        Enum.reduce_while(Map.new(edits), {Enum.map(removed_cells, &{0, &1}), state}, fn {cell, m},
+                                                                                         {changed,
+                                                                                          s} ->
+          check =
+            cond do
+              Map.has_key?(s.refined, cell) -> {:error, :refined_cell, s}
+              VoxelRegion.World.Fine.solid_reserved?(s, cell) -> {:error, :occupied, s}
+              true -> cell_value(s, 0, cell)
+            end
+
+          case check do
+            {:ok, {old, _}, s} when old == m ->
+              {:cont, {changed, s}}
+
+            {:ok, _, s} ->
+              s = %{
+                put_macro_owner(s, cell, nil)
+                | placed_by:
+                    Production.merge_placed(s.placed_by, %{cell => Map.get(placed, cell)})
+              }
+
+              {:cont,
+               {[{0, cell} | changed],
+                put_overlay(s, 0, cell, {m, MmoContracts.Voxel.Skins.uniform(m)})}}
+
+            {:error, :missing, _} ->
+              {:halt, {:error, :missing_region}}
+
+            {:error, reason, _} ->
+              {:halt, {:error, reason}}
           end
         end)
-      end
 
-    result =
-      Enum.reduce_while(Map.new(edits), {Enum.map(removed_cells, &{0, &1}), state}, fn {cell, m},
-                                                                                       {changed,
-                                                                                        s} ->
-        check =
+      case result do
+        {:error, reason} ->
+          {:error, reason}
+
+        {[], state} when map_size(liquid_changes) == 0 and fine_solid_cells == [] ->
           cond do
-            Map.has_key?(s.refined, cell) -> {:error, :refined_cell, s}
-            VoxelRegion.World.Fine.solid_reserved?(s, cell) -> {:error, :occupied, s}
-            true -> cell_value(s, 0, cell)
+            removed_slots != [] ->
+              AttachmentOps.commit_attachment(before, state, principal, removed_slots, settlement)
+
+            Map.has_key?(settlement, :liquid_falls) ->
+              next = %{state | seq: state.seq + 1}
+
+              txn = %{
+                seq: next.seq,
+                entries: [],
+                coarse: [],
+                liquid_falls: settlement.liquid_falls
+              }
+
+              with :ok <- Log.append_log(before, next, txn, principal) do
+                next = Log.remember_entry(next, txn)
+                Observation.fanout(next, txn)
+                next = Observation.fanout_canonical(next, txn, [], [], before)
+                {:ok, next}
+              end
+
+            true ->
+              {:ok, state}
           end
 
-        case check do
-          {:ok, {old, _}, s} when old == m ->
-            {:cont, {changed, s}}
+        {terrain_changed, state} ->
+          geometry_changed = Enum.uniq(terrain_changed ++ Enum.map(fine_solid_cells, &{0, &1}))
+          state = Payloads.drop_instances(state, Payloads.dead_instances(state))
 
-          {:ok, _, s} ->
-            s = %{put_macro_owner(s, cell, nil) |
-              placed_by: Production.merge_placed(s.placed_by,%{cell => Map.get(placed,cell)})}
-            {:cont,
-             {[{0, cell} | changed],
-              put_overlay(s, 0, cell, {m, MmoContracts.Voxel.Skins.uniform(m)})}}
+          # 换了材料却没有随笔数量的格（挖掉、热毁、作者覆盖）不再是那份有限量：删除其数量记录（R8-07）。
+          stale =
+            for {0, cell} <- geometry_changed,
+                not Map.has_key?(liquid_changes, cell),
+                Map.has_key?(state.liquid_units, cell),
+                do: cell
 
-          {:error, :missing, _} ->
-            {:halt, {:error, :missing_region}}
+          state = put_liquid(state, Map.new(stale, &{&1, 0}))
+          liquid_dirty = liquid_dirty ++ Enum.map(stale, &{0, &1})
+          changed = Enum.uniq(geometry_changed ++ liquid_dirty)
 
-          {:error, reason, _} ->
-            {:halt, {:error, reason}}
-        end
-      end)
+          state =
+            if liquid_wake,
+              do: Liquids.wake_liquid(state, Enum.map(changed, &elem(&1, 1))),
+              else: state
 
-    case result do
-      {:error, reason} ->
-        {:error, reason}
-
-      {[], state} when map_size(liquid_changes) == 0 and fine_solid_cells == [] ->
-        cond do
-          removed_slots != [] -> AttachmentOps.commit_attachment(before, state, principal, removed_slots, settlement)
-          Map.has_key?(settlement, :liquid_falls) ->
-            next = %{state | seq: state.seq + 1}
-            txn = %{seq: next.seq, entries: [], coarse: [], liquid_falls: settlement.liquid_falls}
-            with :ok <- Log.append_log(before, next, txn, principal) do
-              next = Log.remember_entry(next, txn)
-              Observation.fanout(next, txn)
-              next = Observation.fanout_canonical(next, txn, [], [], before)
-              {:ok, next}
-            end
-          true -> {:ok, state}
-        end
-
-      {terrain_changed, state} ->
-        geometry_changed = Enum.uniq(terrain_changed ++ Enum.map(fine_solid_cells, &{0, &1}))
-        state = Payloads.drop_instances(state, Payloads.dead_instances(state))
-        # 换了材料却没有随笔数量的格（挖掉、热毁、作者覆盖）不再是那份有限量：删除其数量记录（R8-07）。
-        stale = for {0, cell} <- geometry_changed, not Map.has_key?(liquid_changes, cell),
-          Map.has_key?(state.liquid_units, cell), do: cell
-        state = put_liquid(state, Map.new(stale, &{&1, 0}))
-        liquid_dirty = liquid_dirty ++ Enum.map(stale, &{0, &1})
-        changed = Enum.uniq(geometry_changed ++ liquid_dirty)
-        state = if liquid_wake, do: Liquids.wake_liquid(state, Enum.map(changed, &elem(&1,1))), else: state
-        # Quantity-only changes require a new seq and full owner/ring afterimages,
-        # but never a fresh solid identity, HP invalidation or collision edit.
-        # 注意：Fine64 Solid 活砖存于 state.instances 而非 state.overlay，仅 terrain_changed 参与 reduce_batch 写 overlay。
-        case reduce_batch(
-               state,
-               AttachmentOps.attachment_dirty(
+          # Quantity-only changes require a new seq and full owner/ring afterimages,
+          # but never a fresh solid identity, HP invalidation or collision edit.
+          # 注意：Fine64 Solid 活砖存于 state.instances 而非 state.overlay，仅 terrain_changed 参与 reduce_batch 写 overlay。
+          case reduce_batch(
                  state,
-                 Enum.map(terrain_changed, &elem(&1, 1)) ++ Attachments.macros(removed_slots)
-               ),
-               1,
-               terrain_changed,
-               0
-             ) do
-          {:error, reason} ->
-            {:error, reason}
+                 AttachmentOps.attachment_dirty(
+                   state,
+                   Enum.map(terrain_changed, &elem(&1, 1)) ++ Attachments.macros(removed_slots)
+                 ),
+                 1,
+                 terrain_changed,
+                 0
+               ) do
+            {:error, reason} ->
+              {:error, reason}
 
-          {:ok, all, state, visits} ->
-            reduced = System.monotonic_time(:microsecond)
+            {:ok, all, state, visits} ->
+              reduced = System.monotonic_time(:microsecond)
 
-            {state, attachment_keys, settlement} =
-              AttachmentOps.prune_attachments(before, state, Enum.map(geometry_changed, &elem(&1, 1)), settlement)
+              {state, attachment_keys, settlement} =
+                AttachmentOps.prune_attachments(
+                  before,
+                  state,
+                  Enum.map(geometry_changed, &elem(&1, 1)),
+                  settlement
+                )
 
-            canopy_keys = VoxelRegion.World.Canopy.affected_keys(before,state,Enum.map(geometry_changed,&elem(&1,1)))
-            afterimage_keys =
-              Enum.uniq(
-                fine_keys ++ canopy_keys ++ attachment_keys ++
-                  Payloads.region_keys(Enum.map(removed_cells, &{0, &1})) ++ Payloads.region_keys(liquid_dirty)
-              )
+              canopy_keys =
+                VoxelRegion.World.Canopy.affected_keys(
+                  before,
+                  state,
+                  Enum.map(geometry_changed, &elem(&1, 1))
+                )
 
-            state = %{state | seq: state.seq + 1}
-            # put_overlay 已失效完整 XYZ core/ring 载荷；完整读取沿 payload_bytes 按需重建。
-            cached = System.monotonic_time(:microsecond)
-            terrain_payloads = Map.merge(Payloads.export_cached(before), Payloads.export_cached(state))
+              afterimage_keys =
+                Enum.uniq(
+                  fine_keys ++
+                    canopy_keys ++
+                    attachment_keys ++
+                    Payloads.region_keys(Enum.map(removed_cells, &{0, &1})) ++
+                    Payloads.region_keys(liquid_dirty)
+                )
 
-            {state, _structure_keys, structure_cells} =
-              Payloads.refresh_structure(
-                state,
-                Enum.uniq(Enum.map(geometry_changed, &elem(&1, 1)) ++ Attachments.macros(removed_slots))
-              )
+              state = %{state | seq: state.seq + 1}
 
-            # 树冠片段读本笔之后的 structure 与粗层值：在结构刷新之后、后像之前同笔重算（M2b）。
-            state = VoxelRegion.World.Canopy.refresh(before, state, Enum.map(geometry_changed, &elem(&1, 1)), canopy_keys)
+              # put_overlay 已失效完整 XYZ core/ring 载荷；完整读取沿 payload_bytes 按需重建。
+              cached = System.monotonic_time(:microsecond)
 
-            structured = System.monotonic_time(:microsecond)
-            legacy = legacy and afterimage_keys == [] and structure_cells == []
+              terrain_payloads =
+                Map.merge(Payloads.export_cached(before), Payloads.export_cached(state))
 
-            {txn, state} =
-              if legacy do
-                [{coord, material}] = edits
+              {state, _structure_keys, structure_cells} =
+                Payloads.refresh_structure(
+                  state,
+                  Enum.uniq(
+                    Enum.map(geometry_changed, &elem(&1, 1)) ++ Attachments.macros(removed_slots)
+                  )
+                )
 
-                coarse =
-                  for {level, cell} <- Enum.sort(all), level > 0 do
-                    {m, skins} = Map.fetch!(state.overlay, {level, cell})
-                    %{level: level, cell: cell, material: m, skins: skins}
-                  end
+              # 树冠片段读本笔之后的 structure 与粗层值：在结构刷新之后、后像之前同笔重算（M2b）。
+              state =
+                VoxelRegion.World.Canopy.refresh(
+                  before,
+                  state,
+                  Enum.map(geometry_changed, &elem(&1, 1)),
+                  canopy_keys
+                )
 
-                {%{seq: state.seq, coord: coord, material: material, coarse: coarse}, state}
-              else
-                # afterimage 已包含该 core 的地形与结构；选择前排除，避免完整编码两次。
-                covered = MapSet.new(afterimage_keys)
+              structured = System.monotonic_time(:microsecond)
+              legacy = legacy and afterimage_keys == [] and structure_cells == []
 
-                sparse =
-                  Enum.reject(all, fn {level, cell} ->
-                    MapSet.member?(covered, {level, region_of(cell)})
-                  end)
+              {txn, state} =
+                if legacy do
+                  [{coord, material}] = edits
 
-                Log.select_transaction(state, sparse)
-              end
+                  coarse =
+                    for {level, cell} <- Enum.sort(all), level > 0 do
+                      {m, skins} = Map.fetch!(state.overlay, {level, cell})
+                      %{level: level, cell: cell, material: m, skins: skins}
+                    end
 
-            {txn, state, afterimages} =
-              if legacy do
-                {txn, state, []}
-              else
-                {afterimages, state} =
-                  Payloads.region_afterimages(state, afterimage_keys, terrain_payloads, all)
+                  {%{seq: state.seq, coord: coord, material: material, coarse: coarse}, state}
+                else
+                  # afterimage 已包含该 core 的地形与结构；选择前排除，避免完整编码两次。
+                  covered = MapSet.new(afterimage_keys)
 
-                {%{txn | entries: txn.entries ++ afterimages ++ Payloads.structure_entries(state, structure_cells)}, state, afterimages}
-              end
+                  sparse =
+                    Enum.reject(all, fn {level, cell} ->
+                      MapSet.member?(covered, {level, region_of(cell)})
+                    end)
 
-            # 随笔搬运值覆盖的有限宏格：其热与燃料已随数量搬走或结算，清空时不再记为移除。
-            # 新材料携带相态值时，被覆盖的旧花草仍需结算显热。
-            carried = for(%{granularity: 0} = t <- damage_rows_in(before, state, MapSet.new(Map.keys(phase_values))),
-              finite_target?(before, t), into: MapSet.new(), do: Damage.key(t))
+                  Log.select_transaction(state, sparse)
+                end
 
-            {state, metadata} =
-              Tools.damage_geometry(before, state, Enum.map(geometry_changed, &elem(&1, 1)), Enum.map(geometry_changed, &elem(&1, 1)), carried)
+              {txn, state, afterimages} =
+                if legacy do
+                  {txn, state, []}
+                else
+                  {afterimages, state} =
+                    Payloads.region_afterimages(state, afterimage_keys, terrain_payloads, all)
 
-            {state, phase_rows} = Phases.put_phase_values(state, phase_values)
-            metadata = Map.update!(metadata, :property_states, &(&1 ++ phase_rows))
+                  {%{
+                     txn
+                     | entries:
+                         txn.entries ++
+                           afterimages ++ Payloads.structure_entries(state, structure_cells)
+                   }, state, afterimages}
+                end
+
+              # 随笔搬运值覆盖的有限宏格：其热与燃料已随数量搬走或结算，清空时不再记为移除。
+              # 新材料携带相态值时，被覆盖的旧花草仍需结算显热。
+              carried =
+                for(
+                  %{granularity: 0} = t <-
+                    damage_rows_in(before, state, MapSet.new(Map.keys(phase_values))),
+                  finite_target?(before, t),
+                  into: MapSet.new(),
+                  do: Damage.key(t)
+                )
+
+              {state, metadata} =
+                Tools.damage_geometry(
+                  before,
+                  state,
+                  Enum.map(geometry_changed, &elem(&1, 1)),
+                  Enum.map(geometry_changed, &elem(&1, 1)),
+                  carried
+                )
+
+              {state, phase_rows} = Phases.put_phase_values(state, phase_values)
+              metadata = Map.update!(metadata, :property_states, &(&1 ++ phase_rows))
+
               # 通量中转格可净数量不变：温度/焓由原生域 reload，同材质同数量不改变接触几何。
               # 首次相态记录也须失效（未记录的非环境平衡相态可能原本不在热节点域内）。
-              phase_dirty = for {cell, _} <- phase_values,
-                Map.get(before.liquid_units, cell) != Map.get(state.liquid_units, cell), do: cell
-              fresh_phase = for row <- phase_rows, not Map.has_key?(before.damage, Damage.key(row)), do: Damage.macro(row)
-              if_phase_dirty = (phase_dirty ++ fresh_phase) |> Enum.flat_map(&[&1 | VoxelRegion.Thermal.neighbors(&1)])
-            state = Thermal.drop_geometry(state, if_phase_dirty)
-            metadata = if state.thermal, do: Map.put(metadata,:thermal,state.thermal), else: metadata
-            {state, anima_extra} = apply_anima_rest_shifts(before, state, Enum.map(geometry_changed, &elem(&1, 1)))
-            imaged = System.monotonic_time(:microsecond)
-            txn = Map.merge(txn, metadata) |> Map.merge(settlement) |> Map.merge(anima_extra)
-              |> Production.ownership_metadata(before,state,Enum.map(geometry_changed,&elem(&1,1)))
+              phase_dirty =
+                for {cell, _} <- phase_values,
+                    Map.get(before.liquid_units, cell) != Map.get(state.liquid_units, cell),
+                    do: cell
 
-            txn =
-              if Map.has_key?(settlement, :property_states),
-                do:
-                  Map.put(
+              fresh_phase =
+                for row <- phase_rows,
+                    not Map.has_key?(before.damage, Damage.key(row)),
+                    do: Damage.macro(row)
+
+              if_phase_dirty =
+                (phase_dirty ++ fresh_phase)
+                |> Enum.flat_map(&[&1 | VoxelRegion.Thermal.neighbors(&1)])
+
+              state = Thermal.drop_geometry(state, if_phase_dirty)
+
+              metadata =
+                if state.thermal, do: Map.put(metadata, :thermal, state.thermal), else: metadata
+
+              {state, anima_extra} =
+                apply_anima_rest_shifts(before, state, Enum.map(geometry_changed, &elem(&1, 1)))
+
+              imaged = System.monotonic_time(:microsecond)
+
+              txn =
+                Map.merge(txn, metadata)
+                |> Map.merge(settlement)
+                |> Map.merge(anima_extra)
+                |> Production.ownership_metadata(
+                  before,
+                  state,
+                  Enum.map(geometry_changed, &elem(&1, 1))
+                )
+
+              txn =
+                if Map.has_key?(settlement, :property_states),
+                  do:
+                    Map.put(
+                      txn,
+                      :property_states,
+                      Map.new(
+                        settlement.property_states ++ metadata.property_states,
+                        &{Damage.key(&1), &1}
+                      )
+                      |> Map.values()
+                    ),
+                  else: txn
+
+              txn = VoxelRegion.World.Interactions.settle(txn, state)
+
+              with {:ok, collision_chunks} <-
+                     Observation.canonical_changes(
+                       before,
+                       state,
+                       Enum.uniq(
+                         geometry_changed ++
+                           Enum.filter(liquid_dirty, fn {0, c} ->
+                             {:ok, {m, _}, _} = cell_value(state, 0, c)
+                             MmoContracts.VoxelMaterialCatalog.cell_code(m) != 0
+                           end)
+                       )
+                     ),
+                   collided = System.monotonic_time(:microsecond),
+                   :ok <-
+                     commit_geometry(state, principal, geometry_changed, fn ->
+                       append_journal(
+                         before,
+                         state,
+                         principal,
+                         txn,
+                         afterimages,
+                         all,
+                         liquid_dirty,
+                         attachment_keys,
+                         removed_cells,
+                         canopy_keys
+                       )
+                     end) do
+                appended = System.monotonic_time(:microsecond)
+                state = Log.remember_entry(state, txn)
+                Observation.fanout(state, txn)
+
+                state =
+                  Observation.fanout_canonical(
+                    state,
                     txn,
-                    :property_states,
-                    Map.new(
-                      settlement.property_states ++ metadata.property_states,
-                      &{Damage.key(&1), &1}
-                    )
-                    |> Map.values()
-                  ),
-                else: txn
+                    collision_chunks,
+                    Enum.uniq(Payloads.region_keys(changed) ++ attachment_keys ++ fine_keys),
+                    before
+                  )
 
-            txn = VoxelRegion.World.Interactions.settle(txn, state)
+                Logger.info(
+                  "voxel_macro_stages seq=#{state.seq} reduce_us=#{reduced - started} l0_cache_us=#{cached - reduced} structure_us=#{structured - cached} regions_us=#{imaged - structured} collision_us=#{collided - imaged} log_us=#{appended - collided} fanout_us=#{System.monotonic_time(:microsecond) - appended}"
+                )
 
-            with {:ok, collision_chunks} <- Observation.canonical_changes(before, state, Enum.uniq(geometry_changed ++
-                   Enum.filter(liquid_dirty,fn {0,c}->
-                     {:ok,{m,_},_}=cell_value(state,0,c); MmoContracts.VoxelMaterialCatalog.cell_code(m) != 0
-                   end))),
-                 collided = System.monotonic_time(:microsecond),
-                 :ok <- commit_geometry(state, principal, geometry_changed, fn ->
-                   append_journal(before, state, principal, txn, afterimages, all, liquid_dirty, attachment_keys, removed_cells, canopy_keys)
-                 end) do
-              appended = System.monotonic_time(:microsecond)
-              state = Log.remember_entry(state, txn)
-              Observation.fanout(state, txn)
+                region_count = Enum.count(Map.get(txn, :entries, []), &Map.has_key?(&1, :payload))
 
-              state = Observation.fanout_canonical(
-                state,
-                txn,
-                collision_chunks,
-                Enum.uniq(Payloads.region_keys(changed) ++ attachment_keys ++ fine_keys),
-                before
-              )
+                Logger.info(
+                  "voxel_region transaction seq=#{state.seq} canonical=#{length(changed)} reduced=#{visits} changed=#{length(all)} regions=#{region_count} structure_cells=#{length(structure_cells)} bytes=#{IO.iodata_length(if legacy, do: Codec.encode_entry(txn), else: Codec.encode_transaction(txn))} elapsed_us=#{System.monotonic_time(:microsecond) - started}"
+                )
 
-              Logger.info(
-                "voxel_macro_stages seq=#{state.seq} reduce_us=#{reduced - started} l0_cache_us=#{cached - reduced} structure_us=#{structured - cached} regions_us=#{imaged - structured} collision_us=#{collided - imaged} log_us=#{appended - collided} fanout_us=#{System.monotonic_time(:microsecond) - appended}"
-              )
-
-              region_count = Enum.count(Map.get(txn, :entries, []), &Map.has_key?(&1, :payload))
-
-              Logger.info(
-                "voxel_region transaction seq=#{state.seq} canonical=#{length(changed)} reduced=#{visits} changed=#{length(all)} regions=#{region_count} structure_cells=#{length(structure_cells)} bytes=#{IO.iodata_length(if legacy, do: Codec.encode_entry(txn), else: Codec.encode_transaction(txn))} elapsed_us=#{System.monotonic_time(:microsecond) - started}"
-              )
-
-              state = VoxelRegion.World.Mechanisms.committed(before, state)
-              notify_shard_observers(state, all, geometry_changed)
-              {:ok, Liquids.schedule_liquid(state)}
-            end
-        end
-    end
+                state = VoxelRegion.World.Mechanisms.committed(before, state)
+                notify_shard_observers(state, all, geometry_changed)
+                {:ok, Liquids.schedule_liquid(state)}
+              end
+          end
+      end
     end
   end
 
   @doc "宏格批次与整区后像共用的 L0 提交边界，成功追加日志后才发布该序号。"
   def commit_geometry(state, principal, changed, append) do
     modified = modified_edits(state, changed)
+
     with :ok <- guard_edits(state, modified, principal),
          :ok <- append.() do
       notify_edits(state, modified, principal)
@@ -527,7 +675,11 @@ defmodule VoxelRegion.World.Edits do
             do: {cell, val}
 
       if l3_entries != [] do
-        VoxelRegion.CoarseAggregator.notify_l3(agg, Map.get(state, :shard_id, "default"), l3_entries)
+        VoxelRegion.CoarseAggregator.notify_l3(
+          agg,
+          Map.get(state, :shard_id, "default"),
+          l3_entries
+        )
       end
     end
 
@@ -556,6 +708,7 @@ defmodule VoxelRegion.World.Edits do
 
   defp notify_edits(state, edits, principal) do
     observer = state.on_voxels_committed_fn
+
     if is_function(observer, 4),
       do: :ok = observer.(state.world_id, edits, principal, state.seq),
       else: :ok = observer.(state.world_id, edits, principal)
@@ -569,16 +722,42 @@ defmodule VoxelRegion.World.Edits do
   # 持久日志的表示：区域后像只因液体数量变化而产生（无附件、实例、细化、移除）时，日志改记变化格——
   # 材料用既有 0x77 kind0 格条目，数量用 `liquid_units` 增量（0 = 删除），回放标记同一批区域为完整快照。
   # 日志体积随变化格数增长，不随区域大小；在线广播、订阅与 Replica 仍消费含后像的原事务。
-  defp append_journal(before, state, principal, txn, afterimages, all, liquid_dirty, attachment_keys, removed_cells, canopy_keys) do
-    if canopy_keys == [] and afterimages != [] and attachment_keys == [] and removed_cells == [] and state.instances == before.instances and
+  defp append_journal(
+         before,
+         state,
+         principal,
+         txn,
+         afterimages,
+         all,
+         liquid_dirty,
+         attachment_keys,
+         removed_cells,
+         canopy_keys
+       ) do
+    if canopy_keys == [] and afterimages != [] and attachment_keys == [] and removed_cells == [] and
+         state.instances == before.instances and
          state.attachment_owners == before.attachment_owners and state.refined == before.refined do
       covered = MapSet.new(Payloads.region_keys(liquid_dirty))
+
       cells =
-        for {0, cell} <- Enum.sort(all), MapSet.member?(covered, {0, region_of(cell)}),
-          do: %{seq: state.seq, coord: cell, material: elem(Map.fetch!(state.overlay, {0, cell}), 0), coarse: []}
-      units = Map.new(liquid_dirty, fn {0, cell} -> {cell, Map.get(state.liquid_units, cell, 0)} end)
-      Log.append_journal(state, %{Log.liquid_journal(state, txn) | entries: (txn.entries -- afterimages) ++ cells}
-        |> Map.put(:liquid_units, units), principal)
+        for {0, cell} <- Enum.sort(all),
+            MapSet.member?(covered, {0, region_of(cell)}),
+            do: %{
+              seq: state.seq,
+              coord: cell,
+              material: elem(Map.fetch!(state.overlay, {0, cell}), 0),
+              coarse: []
+            }
+
+      units =
+        Map.new(liquid_dirty, fn {0, cell} -> {cell, Map.get(state.liquid_units, cell, 0)} end)
+
+      Log.append_journal(
+        state,
+        %{Log.liquid_journal(state, txn) | entries: (txn.entries -- afterimages) ++ cells}
+        |> Map.put(:liquid_units, units),
+        principal
+      )
     else
       Log.append_log(before, state, txn, principal)
     end
@@ -589,8 +768,10 @@ defmodule VoxelRegion.World.Edits do
 
   @doc "在 owner 回合里物化这些宏格所在的冷 L0 区域（GM 与地块维护的大批量读写用）。"
   def ensure_sources(state, cells) do
-    for key <- Enum.uniq(Enum.map(cells, &{0, region_of(&1)})), needs_source?(state, key),
-      do: :ok = state.source.ensure(state.source_state, 0, elem(key, 1))
+    for key <- Enum.uniq(Enum.map(cells, &{0, region_of(&1)})),
+        needs_source?(state, key),
+        do: :ok = state.source.ensure(state.source_state, 0, elem(key, 1))
+
     state
   end
 
@@ -605,7 +786,11 @@ defmodule VoxelRegion.World.Edits do
 
   def reduce_batch(state, dirty, level, all, visits) do
     parents = dirty |> Enum.map(fn {_, c} -> parent_of(c) end) |> Enum.uniq()
-    faces = if level == 1, do: Attachments.l1_faces(attachments_near_parents(state, parents), parents), else: %{}
+
+    faces =
+      if level == 1,
+        do: Attachments.l1_faces(attachments_near_parents(state, parents), parents),
+        else: %{}
 
     result =
       Enum.reduce_while(parents, {[], state}, fn parent, {changed, s} ->

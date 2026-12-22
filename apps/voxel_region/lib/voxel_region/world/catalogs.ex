@@ -41,9 +41,26 @@ defmodule VoxelRegion.World.Catalogs do
   # 回放的热账（环境温度、换热系数、能量账）保持存档值。
   # 气候区同理以资产为准：资产没有该字段时回放后也没有（与引入前的配置逐字节相同）。
   def environment_tolerance(%{thermal: %{config: config} = thermal} = state, %{config: asset}),
-    do: %{state | thermal: %{thermal | config: config
-      |> Map.merge(Map.take(asset, ~w(tolerance_kelvin emissivity view_range_cells circuit_min_power_w climate_zones)))
-      |> then(&if(Map.has_key?(asset, "climate_zones"), do: &1, else: Map.delete(&1, "climate_zones")))}}
+    do: %{
+      state
+      | thermal: %{
+          thermal
+          | config:
+              config
+              |> Map.merge(
+                Map.take(
+                  asset,
+                  ~w(tolerance_kelvin emissivity view_range_cells circuit_min_power_w climate_zones)
+                )
+              )
+              |> then(
+                &if(Map.has_key?(asset, "climate_zones"),
+                  do: &1,
+                  else: Map.delete(&1, "climate_zones")
+                )
+              )
+        }
+    }
 
   def environment_tolerance(state, _), do: state
 
@@ -69,8 +86,10 @@ defmodule VoxelRegion.World.Catalogs do
         path ->
           config =
             Jason.decode!(File.read!(path))
-            |> Map.take(~w(ambient_kelvin environment_w_per_m2_k tolerance_kelvin emissivity view_range_cells
-              circuit_min_power_w climate_zones))
+            |> Map.take(
+              ~w(ambient_kelvin environment_w_per_m2_k tolerance_kelvin emissivity view_range_cells
+              circuit_min_power_w climate_zones)
+            )
 
           # circuit_min_power_w：电路零功率判据（W），电源输出功率低于它的连通网络视为断流（`VoxelRegion.Circuit`）。
           true =
@@ -96,8 +115,16 @@ defmodule VoxelRegion.World.Catalogs do
 
   @doc "空热账：环境配置、无热源、时钟与各账为 0、静止。环境资产加载与无热环境时的 Test-only 实验共用。"
   def empty_thermal(config),
-    do: %{config: config, sources: %{}, elapsed_s: 0.0, supplied_j: 0.0, environment_j: 0.0, combustion_j: 0.0,
-      combustion_removed_j: 0.0, active: false}
+    do: %{
+      config: config,
+      sources: %{},
+      elapsed_s: 0.0,
+      supplied_j: 0.0,
+      environment_j: 0.0,
+      combustion_j: 0.0,
+      combustion_removed_j: 0.0,
+      active: false
+    }
 
   # 参数只改变下一次计算；实例温度、HP、源预算与相变焓不改写；
   # 已点燃行的余燃料与功率由调用方按新目录保比例重标后传入。
@@ -105,38 +132,78 @@ defmodule VoxelRegion.World.Catalogs do
   # migration：退役设备迁移后的附件槽、改了材料的槽（其区域 afterimage 同笔写出）与旧槽热行的删除记录。
   def publish_property_catalog(state, catalog, thermal, damage, migration) do
     if state.properties.digest == catalog.digest do
-      {:reply, :ok, Liquids.enable_liquid(state, Thermal.rebuild_work(%{state | properties: catalog}))}
+      {:reply, :ok,
+       Liquids.enable_liquid(state, Thermal.rebuild_work(%{state | properties: catalog}))}
     else
-      rows = for {_, t} <- damage,
-        do: %{t | digest: catalog.digest, seq: state.seq + 1, request_id: 0}
-      tombstones = for t <- migration.tombstones,
-        do: %{t | digest: catalog.digest, seq: state.seq + 1, request_id: 0, flags: 1}
-      next = %{state | properties: catalog, thermal: thermal, seq: state.seq + 1, attachments: migration.attachments,
-        damage: Map.new(rows, &{Damage.key(&1), &1})} |> VoxelRegion.World.Canonical.index_attachments() |> Thermal.rebuild_work()
+      rows =
+        for {_, t} <- damage,
+            do: %{t | digest: catalog.digest, seq: state.seq + 1, request_id: 0}
+
+      tombstones =
+        for t <- migration.tombstones,
+            do: %{t | digest: catalog.digest, seq: state.seq + 1, request_id: 0, flags: 1}
+
+      next =
+        %{
+          state
+          | properties: catalog,
+            thermal: thermal,
+            seq: state.seq + 1,
+            attachments: migration.attachments,
+            damage: Map.new(rows, &{Damage.key(&1), &1})
+        }
+        |> VoxelRegion.World.Canonical.index_attachments()
+        |> Thermal.rebuild_work()
+
       # 步进参数或散体休止阈值改变：全部有限格重新接受新参数的平衡（只改下一步，不改已提交数量）。
-      next = if state.properties.liquid != catalog.liquid or loose_thresholds(state.properties) != loose_thresholds(catalog),
-        do: Liquids.wake_liquid(next, Map.keys(next.liquid_units)), else: next
-      {txn, keys, next} = if migration.slots == [],
-        do: {%{seq: next.seq, entries: [], coarse: []}, [], next},
-        else: AttachmentOps.attachment_geometry(state, next, migration.slots)
+      next =
+        if state.properties.liquid != catalog.liquid or
+             loose_thresholds(state.properties) != loose_thresholds(catalog),
+           do: Liquids.wake_liquid(next, Map.keys(next.liquid_units)),
+           else: next
+
+      {txn, keys, next} =
+        if migration.slots == [],
+          do: {%{seq: next.seq, entries: [], coarse: []}, [], next},
+          else: AttachmentOps.attachment_geometry(state, next, migration.slots)
+
       carriers = Map.keys(state.equipped_loadouts)
       {next, revoked} = VoxelRegion.World.Items.prune(next, carriers)
-      txn = Map.merge(txn, %{property_states: tombstones ++ rows, thermal: thermal, equipped_loadouts: revoked})
+
+      txn =
+        Map.merge(txn, %{
+          property_states: tombstones ++ rows,
+          thermal: thermal,
+          equipped_loadouts: revoked
+        })
+
       case Log.append_log(state, next, txn, :operator) do
         :ok ->
           next = Log.remember_entry(next, txn)
           Observation.fanout(next, txn)
           next = Observation.fanout_canonical(next, txn, [], keys, state)
           VoxelRegion.World.Items.notify(next, carriers)
-          Logger.info("voxel_parameter_publication seq=#{next.seq} retired_slots=#{length(migration.slots)} old=#{Base.encode16(state.properties.digest, case: :lower)} new=#{Base.encode16(catalog.digest, case: :lower)} rebase_j=#{if thermal, do: Map.get(thermal, :parameter_rebase_j, 0.0), else: 0.0} fuel_rebase_j=#{if thermal, do: Map.get(thermal, :fuel_rebase_j, 0.0), else: 0.0}")
+
+          Logger.info(
+            "voxel_parameter_publication seq=#{next.seq} retired_slots=#{length(migration.slots)} old=#{Base.encode16(state.properties.digest, case: :lower)} new=#{Base.encode16(catalog.digest, case: :lower)} rebase_j=#{if thermal, do: Map.get(thermal, :parameter_rebase_j, 0.0), else: 0.0} fuel_rebase_j=#{if thermal, do: Map.get(thermal, :fuel_rebase_j, 0.0), else: 0.0}"
+          )
+
           {:reply, :ok, Liquids.schedule_liquid(Liquids.enable_liquid(state, next))}
-        {:error, reason} -> {:reply, {:error, reason}, state}
+
+        {:error, reason} ->
+          {:reply, {:error, reason}, state}
       end
     end
   end
 
   def loose_thresholds(catalog),
-    do: for({id, m} <- catalog.materials, Map.has_key?(m, "loose_threshold_units"), into: %{}, do: {id, m["loose_threshold_units"]})
+    do:
+      for(
+        {id, m} <- catalog.materials,
+        Map.has_key?(m, "loose_threshold_units"),
+        into: %{},
+        do: {id, m["loose_threshold_units"]}
+      )
 
   @phase_inventory_fields ~w(
     phase_peer_material_id
@@ -176,10 +243,10 @@ defmodule VoxelRegion.World.Catalogs do
     old = Map.fetch!(old_materials, row.material)
     new = Map.fetch!(new_materials, row.material)
 
+    # 燃烧与相变字段在旧存档行尚未携带对应状态时允许增量补齐；
+    # 一旦实例行已持有燃料或相变焓，再改动其材料语义仍按热属性语义拒绝。
     ignored =
       if(Map.has_key?(row, :temperature_kelvin), do: [], else: @thermal_fields) ++
-        # 燃烧与相变字段在旧存档行尚未携带对应状态时允许增量补齐；
-        # 一旦实例行已持有燃料或相变焓，再改动其材料语义仍按热属性语义拒绝。
         Enum.filter(@combustion_fields, fn key ->
           not Map.has_key?(old, key) and not Map.has_key?(row, :remaining_fuel_j)
         end) ++

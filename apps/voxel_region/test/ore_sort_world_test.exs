@@ -66,7 +66,13 @@ defmodule VoxelRegion.OreSortWorldTest do
                 %{"material_id" => 6, "units" => 2867}
               ]
             })
-  @tool %{"tool_id" => @sort, "id" => "ore.sort", "display_name" => "徒手分选", "action" => "ore.sort", "windup_base_s" => 3}
+  @tool %{
+    "tool_id" => @sort,
+    "id" => "ore.sort",
+    "display_name" => "徒手分选",
+    "action" => "ore.sort",
+    "windup_base_s" => 3
+  }
 
   setup do
     root = Path.join(System.tmp_dir!(), "ore_sort_#{System.unique_integer([:positive])}")
@@ -100,7 +106,8 @@ defmodule VoxelRegion.OreSortWorldTest do
 
   defp start(c) do
     opts = [
-      world_profile: VoxelRegion.TestSupport.isolated_profile(), source: Source,
+      world_profile: VoxelRegion.TestSupport.isolated_profile(),
+      source: Source,
       log: Log,
       clock: {WorldClock, c.clock},
       root: c.root,
@@ -140,10 +147,12 @@ defmodule VoxelRegion.OreSortWorldTest do
     }
 
     actor = %{cid: cid, player: self()}
+
     case message do
       :prepare_sort -> World.prepare_channel(w, :sort, key, actor, request)
       :commit_sort -> World.commit_channel(w, :sort, key, actor, request)
     end
+
     reply = if message == :prepare_sort, do: :sort_prepared, else: :sort_committed
     assert_receive {^reply, ^key, result}, 5_000
     result
@@ -371,7 +380,8 @@ defmodule VoxelRegion.OreSortWorldTest do
     }
 
     for granularity <- [0, 6] do
-      assert {:error, :invalid_tool} = World.tool_intent(w, actor, %{dig | granularity: granularity})
+      assert {:error, :invalid_tool} =
+               World.tool_intent(w, actor, %{dig | granularity: granularity})
     end
 
     assert Process.alive?(w) and World.seq(w) == seq

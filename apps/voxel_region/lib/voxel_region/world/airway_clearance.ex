@@ -38,8 +38,8 @@ defmodule VoxelRegion.World.AirwayClearance do
 
         :error ->
           case VoxelRegion.World.Fine.seam(state) do
-            :ok -> do_clear(state,rkey,key,island,step,margin_m)
-            error -> {:reply,error,state}
+            :ok -> do_clear(state, rkey, key, island, step, margin_m)
+            error -> {:reply, error, state}
           end
       end
     else

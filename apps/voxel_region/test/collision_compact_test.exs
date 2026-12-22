@@ -260,7 +260,8 @@ defmodule VoxelRegion.CollisionCompactTest do
       overlay: %{},
       decoded: %{{0, region} => payload},
       region_bases: %{},
-      instances: %{}, refined: %{},
+      instances: %{},
+      refined: %{},
       refined_owners: %{},
       refined_regions: %{},
       liquid_units: %{},
@@ -311,10 +312,11 @@ defmodule VoxelRegion.CollisionCompactTest do
     after
       assert :trace.session_destroy(session)
       assert :trace.session_info(:all) == sessions
+
       if Process.alive?(worker) do
-      assert :trace.session_info(worker) == []
-      send(worker, :stop)
-      assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}
+        assert :trace.session_info(worker) == []
+        send(worker, :stop)
+        assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}
       end
     end
   end

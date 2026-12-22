@@ -36,7 +36,10 @@ defmodule VoxelRegion.PageOnDemandTest do
     def hold(owner, key), do: :persistent_term.put(__MODULE__, {:hold, owner, key})
     def shared(owner, key), do: :persistent_term.put(__MODULE__, {:shared, owner, key})
     def watch(owner), do: :persistent_term.put(__MODULE__, {:watch, owner})
-    def fail(owner, times \\ :infinity), do: :persistent_term.put(__MODULE__, {:fail, owner, times})
+
+    def fail(owner, times \\ :infinity),
+      do: :persistent_term.put(__MODULE__, {:fail, owner, times})
+
     def clear, do: :persistent_term.erase(__MODULE__)
 
     def read_pages(path, keys, fragments) do
@@ -47,6 +50,7 @@ defmodule VoxelRegion.PageOnDemandTest do
         {:shared, owner, key} ->
           if key in keys do
             send(owner, {:shared_read, self(), key})
+
             receive do
               :continue -> :ok
             end
@@ -56,6 +60,7 @@ defmodule VoxelRegion.PageOnDemandTest do
           if key in keys do
             :persistent_term.erase(__MODULE__)
             send(owner, {:holding_read, self(), key})
+
             receive do
               :continue -> :ok
             end
@@ -63,7 +68,10 @@ defmodule VoxelRegion.PageOnDemandTest do
 
         {:fail, owner, times} ->
           if times == 1, do: :persistent_term.erase(__MODULE__)
-          if is_integer(times) and times > 1, do: :persistent_term.put(__MODULE__, {:fail, owner, times - 1})
+
+          if is_integer(times) and times > 1,
+            do: :persistent_term.put(__MODULE__, {:fail, owner, times - 1})
+
           send(owner, {:read_failed, keys})
           raise "test-only page read failure"
 
@@ -87,22 +95,31 @@ defmodule VoxelRegion.PageOnDemandTest do
 
     def read(state, level, region) do
       case :persistent_term.get(__MODULE__, nil) do
-        {observer, world} when world != self() and level == 0 and region == {1,0,0} ->
+        {observer, world} when world != self() and level == 0 and region == {1, 0, 0} ->
           :persistent_term.erase(__MODULE__)
           send(observer, {:holding_source, self()})
+
           receive do
             :continue -> :ok
           after
             10_000 -> raise "快照读源未释放"
           end
-        _ -> :ok
+
+        _ ->
+          :ok
       end
+
       VoxelRegion.TestSupport.Source.read(state, level, region)
     end
   end
 
   setup context do
-    root = Path.join(System.tmp_dir!(), "page_on_demand_#{System.pid()}_#{System.unique_integer([:positive])}")
+    root =
+      Path.join(
+        System.tmp_dir!(),
+        "page_on_demand_#{System.pid()}_#{System.unique_integer([:positive])}"
+      )
+
     File.mkdir_p!(Path.join(root, "prefabs"))
     on_exit(fn -> File.rm_rf!(root) end)
 
@@ -120,18 +137,38 @@ defmodule VoxelRegion.PageOnDemandTest do
     on_exit(fn -> GateSource.clear() end)
 
     # 本文件的 P1 用例验证“最后需求释放 → 退休”本身：工作集窗口 τ 取 0（τ 的保留与到期见 `page_eviction_test.exs`）。
-    opts = [source: Source, root: root, observer: self(), name: nil, log: log, production_materials: [11, 19],
-      prefab_catalog_path: Path.join(root, "prefabs"), residency_idle_s: 0]
+    opts = [
+      source: Source,
+      root: root,
+      observer: self(),
+      name: nil,
+      log: log,
+      production_materials: [11, 19],
+      prefab_catalog_path: Path.join(root, "prefabs"),
+      residency_idle_s: 0
+    ]
 
     # 液体用例：已发布目录 + 液体步进参数（步长 1 小时，步进由用例手动投递，同 `liquid_world_test`）。
     opts =
       if context[:liquid] do
         catalog = Path.join(root, "catalog.json")
-        data = Jason.decode!(File.read!(VoxelRegion.TestSupport.catalog()))
-          |> Map.put("liquid", %{"step_seconds" => 3600, "gravity_units_per_step" => 524_288, "side_units_per_step" => 131_072,
-            "side_threshold_units" => 0})
+
+        data =
+          Jason.decode!(File.read!(VoxelRegion.TestSupport.catalog()))
+          |> Map.put("liquid", %{
+            "step_seconds" => 3600,
+            "gravity_units_per_step" => 524_288,
+            "side_units_per_step" => 131_072,
+            "side_threshold_units" => 0
+          })
+
         File.write!(catalog, Jason.encode!(data))
-        Keyword.merge(opts, property_catalog_path: catalog, production_materials: [19, 21], liquid_bounds: {{62, 0, 1}, {66, 4, 4}})
+
+        Keyword.merge(opts,
+          property_catalog_path: catalog,
+          production_materials: [19, 21],
+          liquid_bounds: {{62, 0, 1}, {66, 4, 4}}
+        )
       else
         opts
       end
@@ -140,22 +177,71 @@ defmodule VoxelRegion.PageOnDemandTest do
     opts =
       if context[:thermal] do
         catalog = Path.join(root, "thermal-properties.json")
-        materials = for id <- 0..23 do
-          base = %{material_id: id, max_hp_per_macro: if(id == 0, do: 0.0, else: 100.0), defense: 2.0, tags: [],
-            responses: [%{action: "damage", multiplier: 1.0}]}
-          if id == 19, do: Map.merge(base, %{heat_capacity_per_macro: 1000.0, thermal_conductivity: 10.0,
-            heat_resistance_kelvin: 1.0e5}), else: base
-        end
-        File.write!(catalog, Jason.encode!(%{schema_version: 1, tags: [%{id: "damage"}], materials: materials, tools: [], definitions: []}))
+
+        materials =
+          for id <- 0..23 do
+            base = %{
+              material_id: id,
+              max_hp_per_macro: if(id == 0, do: 0.0, else: 100.0),
+              defense: 2.0,
+              tags: [],
+              responses: [%{action: "damage", multiplier: 1.0}]
+            }
+
+            if id == 19,
+              do:
+                Map.merge(base, %{
+                  heat_capacity_per_macro: 1000.0,
+                  thermal_conductivity: 10.0,
+                  heat_resistance_kelvin: 1.0e5
+                }),
+              else: base
+          end
+
+        File.write!(
+          catalog,
+          Jason.encode!(%{
+            schema_version: 1,
+            tags: [%{id: "damage"}],
+            materials: materials,
+            tools: [],
+            definitions: []
+          })
+        )
+
         environment = Path.join(root, "environment.json")
-        File.write!(environment, Jason.encode!(%{ambient_kelvin: 293.15, environment_w_per_m2_k: 10.0, tolerance_kelvin: 1.0,
-          emissivity: 0.0, view_range_cells: 8, circuit_min_power_w: 1.0}))
-        Keyword.merge(opts, property_catalog_path: catalog, thermal_environment_path: environment, production_materials: [19])
+
+        File.write!(
+          environment,
+          Jason.encode!(%{
+            ambient_kelvin: 293.15,
+            environment_w_per_m2_k: 10.0,
+            tolerance_kelvin: 1.0,
+            emissivity: 0.0,
+            view_range_cells: 8,
+            circuit_min_power_w: 1.0
+          })
+        )
+
+        Keyword.merge(opts,
+          property_catalog_path: catalog,
+          thermal_environment_path: environment,
+          production_materials: [19]
+        )
       else
         opts
       end
-    opts=if context[:fine],do: Keyword.merge(opts,prefab_catalog_path: Path.expand("../../../deploy/gameplay/qinglan/prefabs",__DIR__),
-      property_catalog_path: Path.expand("../../../deploy/gameplay/qinglan/properties.json",__DIR__)),else: opts
+
+    opts =
+      if context[:fine],
+        do:
+          Keyword.merge(opts,
+            prefab_catalog_path: Path.expand("../../../deploy/gameplay/qinglan/prefabs", __DIR__),
+            property_catalog_path:
+              Path.expand("../../../deploy/gameplay/qinglan/properties.json", __DIR__)
+          ),
+        else: opts
+
     world = start_supervised!({World, opts})
     %{root: root, opts: opts, world: world}
   end
@@ -196,9 +282,17 @@ defmodule VoxelRegion.PageOnDemandTest do
     a = spawn(fn -> World.material_snapshot(w, [], [{2, 1, 2}]) end)
     assert_receive {:shared_read, reader, ^key}, 5_000
     b = Task.async(fn -> World.material_snapshot(w, [], [{2, 1, 2}]) end)
-    await(fn -> Enum.sum(for {_, t} <- :sys.get_state(w).page_load.tasks, do: length(t.entries)) == 2 end)
+
+    await(fn ->
+      Enum.sum(for {_, t} <- :sys.get_state(w).page_load.tasks, do: length(t.entries)) == 2
+    end)
+
     Process.exit(a, :kill)
-    await(fn -> Enum.sum(for {_, t} <- :sys.get_state(w).page_load.tasks, do: length(t.entries)) == 1 end)
+
+    await(fn ->
+      Enum.sum(for {_, t} <- :sys.get_state(w).page_load.tasks, do: length(t.entries)) == 1
+    end)
+
     refute_receive {:shared_read, _, ^key}, 100
     send(reader, :continue)
     assert [%{material: 19}] = Task.await(b, 5_000).probe_occupancy
@@ -217,7 +311,8 @@ defmodule VoxelRegion.PageOnDemandTest do
     assert materials(w, [{2, 1, 2}]) == [19]
   end
 
-  defp materials(w, cells), do: Enum.map(World.material_snapshot(w, [], cells).probe_occupancy, & &1.material)
+  defp materials(w, cells),
+    do: Enum.map(World.material_snapshot(w, [], cells).probe_occupancy, & &1.material)
 
   @tag log: GateRead
   test "冷世界维护all与普通调用共享读取，完整装齐才接纳且不授予永久驻留", c do
@@ -232,8 +327,14 @@ defmodule VoxelRegion.PageOnDemandTest do
     GateRead.shared(self(), key)
     ordinary = Task.async(fn -> World.material_snapshot(w, [], [{2, 1, 2}]) end)
     assert_receive {:shared_read, reader, ^key}, 5_000
-    maintenance = Task.async(fn -> World.publish_properties(w, VoxelRegion.TestSupport.catalog()) end)
-    await(fn -> Enum.sum(for {_, t} <- :sys.get_state(w).page_load.tasks, do: length(t.entries)) == 2 end)
+
+    maintenance =
+      Task.async(fn -> World.publish_properties(w, VoxelRegion.TestSupport.catalog()) end)
+
+    await(fn ->
+      Enum.sum(for {_, t} <- :sys.get_state(w).page_load.tasks, do: length(t.entries)) == 2
+    end)
+
     refute :sys.get_state(w).resident == :all
     refute_receive {:shared_read, _, ^key}, 100
     send(reader, :continue)
@@ -265,11 +366,16 @@ defmodule VoxelRegion.PageOnDemandTest do
     key = {0, {5, 0, 0}}
     GateRead.shared(self(), key)
     parent = self()
-    caller = spawn(fn ->
-      result = catch_exit(World.liquid_fill(w, 1001, "timed-fill", 21, {0, 0, 0}, 0, timeout: 1_000))
-      send(parent, {:defer_timeout, self(), result})
-      receive do: (:stop -> :ok)
-    end)
+
+    caller =
+      spawn(fn ->
+        result =
+          catch_exit(World.liquid_fill(w, 1001, "timed-fill", 21, {0, 0, 0}, 0, timeout: 1_000))
+
+        send(parent, {:defer_timeout, self(), result})
+        receive do: (:stop -> :ok)
+      end)
+
     on_exit(fn -> Process.exit(caller, :kill) end)
     assert_receive {:shared_read, reader, ^key}, 5_000
     assert resident?(w, {0, {2, 0, 0}})
@@ -283,7 +389,10 @@ defmodule VoxelRegion.PageOnDemandTest do
     assert load.tasks == %{} and load.pending == %{} and load.callers == %{}
     assert World.seq(w) == seq
     GateRead.clear()
-    assert Enum.find(World.material_balances(w, 1001), &(&1.material == 21)).balance == 384 * capacity
+
+    assert Enum.find(World.material_balances(w, 1001), &(&1.material == 21)).balance ==
+             384 * capacity
+
     assert materials(w, [{0, 0, 0}, {128, 0, 0}, {320, 0, 0}]) == [0, 0, 19]
     send(caller, :stop)
   end
@@ -303,26 +412,44 @@ defmodule VoxelRegion.PageOnDemandTest do
       request = make_ref()
       key = {0, {0, 0, 0}}
       GateRead.shared(self(), key)
-      subscriber = spawn(fn ->
-        receive do
-          {:canonical_snapshot, ^request, snapshot} ->
-            send(parent, {:received_snapshot, request, snapshot})
-            receive do: (:stop -> :ok)
-        end
+
+      subscriber =
+        spawn(fn ->
+          receive do
+            {:canonical_snapshot, ^request, snapshot} ->
+              send(parent, {:received_snapshot, request, snapshot})
+              receive do: (:stop -> :ok)
+          end
+        end)
+
+      caller =
+        spawn(fn ->
+          result =
+            World.canonical_snapshot_and_subscribe(
+              w,
+              {{0, 0, 0}, {2, 1, 1}},
+              subscriber,
+              request,
+              false
+            )
+
+          send(parent, {:snapshot_reply, request, result})
+          receive do: (:stop -> :ok)
+        end)
+
+      on_exit(fn ->
+        Process.exit(caller, :kill)
+        Process.exit(subscriber, :kill)
       end)
-      caller = spawn(fn ->
-        result = World.canonical_snapshot_and_subscribe(w, {{0, 0, 0}, {2, 1, 1}}, subscriber, request, false)
-        send(parent, {:snapshot_reply, request, result})
-        receive do: (:stop -> :ok)
-      end)
-      on_exit(fn -> Process.exit(caller, :kill); Process.exit(subscriber, :kill) end)
+
       assert_receive {:shared_read, reader, ^key}, 5_000
       assert Enum.any?(:sys.get_state(w).page_load.callers, fn {{pid, _}, _} -> pid == caller end)
+
       # 首页读取闸确保请求尚未接纳；source 闸随后只阻塞指定区域的读者。
       GateSource.hold(self(), w)
       send(reader, :continue)
       assert_receive {:holding_source, source_reader}, 5_000
-      on_exit(fn -> send(source_reader,:continue) end)
+      on_exit(fn -> send(source_reader, :continue) end)
       state = :sys.get_state(w)
       assert state.page_load.tasks == %{} and state.page_load.callers == %{}
       assert map_size(state.canonical_snapshots) == 1
@@ -333,10 +460,12 @@ defmodule VoxelRegion.PageOnDemandTest do
       send(source_reader, :continue)
       assert_receive {:received_snapshot, ^request, snapshot}, 5_000
       assert snapshot.transaction_seq == World.seq(w)
+
       if mode == :reply do
         assert_receive {:snapshot_reply, ^request, :ok}, 5_000
         Process.exit(caller, :kill)
       end
+
       await(fn -> :sys.get_state(w).canonical_snapshots == %{} end)
       assert Map.has_key?(:sys.get_state(w).canonical_subs, subscriber)
       assert Process.alive?(feed)
@@ -356,12 +485,15 @@ defmodule VoxelRegion.PageOnDemandTest do
     key = {0, {0, 0, 0}}
     GateRead.shared(self(), key)
     parent = self()
-    caller = spawn(fn ->
-      # 正常 World 公共入口只缩短本次等待时限；caller 捕获超时后继续存活。
-      result = catch_exit(World.simulation_snapshot(w, [], {{0, 0, 0}, {1, 1, 1}}, 150))
-      send(parent, {:call_timeout, self(), result})
-      receive do: (:stop -> :ok)
-    end)
+
+    caller =
+      spawn(fn ->
+        # 正常 World 公共入口只缩短本次等待时限；caller 捕获超时后继续存活。
+        result = catch_exit(World.simulation_snapshot(w, [], {{0, 0, 0}, {1, 1, 1}}, 150))
+        send(parent, {:call_timeout, self(), result})
+        receive do: (:stop -> :ok)
+      end)
+
     on_exit(fn -> Process.exit(caller, :kill) end)
     assert_receive {:shared_read, reader, ^key}, 5_000
     monitor = Process.monitor(reader)
@@ -375,10 +507,12 @@ defmodule VoxelRegion.PageOnDemandTest do
     assert materials(w, [{2, 1, 2}]) == [19]
     send(caller, :stop)
 
-    accepted = spawn(fn ->
-      send(parent, {:accepted_edit, World.apply_edits(w, [{{2, 1, 2}, 11}])})
-      receive do: (:stop -> :ok)
-    end)
+    accepted =
+      spawn(fn ->
+        send(parent, {:accepted_edit, World.apply_edits(w, [{{2, 1, 2}, 11}])})
+        receive do: (:stop -> :ok)
+      end)
+
     assert_receive {:accepted_edit, {:ok, _}}, 5_000
     Process.exit(accepted, :kill)
     assert materials(w, [{2, 1, 2}]) == [11]
@@ -392,8 +526,17 @@ defmodule VoxelRegion.PageOnDemandTest do
     w = start_supervised!({World, opts})
     c = %{c | opts: opts}
     supply = Path.join(c.root, "high-water.json")
-    File.write!(supply, Jason.encode!(%{classification: "Test-only", deposits: [%{macro: [64, 193, 2], material: 21}]}))
+
+    File.write!(
+      supply,
+      Jason.encode!(%{
+        classification: "Test-only",
+        deposits: [%{macro: [64, 193, 2], material: 21}]
+      })
+    )
+
     assert {:ok, _} = World.liquid_experiment(w, supply)
+
     # 持久化目标冷邻页 {0,{1,1,0}} 的一颗界外惰性石格，使该冷页真实触发共享磁盘读页。
     assert {:ok, _} = World.apply_edits(w, [{{120, 65, 60}, 19}])
     assert :ok = World.compact(w)
@@ -401,6 +544,7 @@ defmodule VoxelRegion.PageOnDemandTest do
     key = {0, {1, 1, 0}}
     refute resident?(w, key)
     assert World.simulation_windows(w).source_count == 0
+
     # 初始活动页Y=3只载入邻页2..4；落水进入Y=2后，模拟自然需要仍冷的Y=1。
     send(w, :liquid_commit)
     _ = World.seq(w)
@@ -408,9 +552,13 @@ defmodule VoxelRegion.PageOnDemandTest do
     caller = spawn(fn -> World.material_snapshot(w, [], [{63, 128, 2}, {64, 128, 2}]) end)
     assert_receive {:shared_read, reader, ^key}, 5_000
     send(w, :liquid_commit)
-    await(fn -> Enum.any?(:sys.get_state(w).page_load.tasks, fn {_, task} ->
-      Enum.any?(task.entries, &match?({:input, _, {:info, :liquid_commit}}, &1))
-    end) end)
+
+    await(fn ->
+      Enum.any?(:sys.get_state(w).page_load.tasks, fn {_, task} ->
+        Enum.any?(task.entries, &match?({:input, _, {:info, :liquid_commit}}, &1))
+      end)
+    end)
+
     Process.exit(caller, :kill)
     await(fn -> :sys.get_state(w).page_load.callers == %{} end)
     assert Process.alive?(reader)
@@ -419,6 +567,7 @@ defmodule VoxelRegion.PageOnDemandTest do
     GateRead.clear()
     send(reader, :continue)
     await(fn -> :sys.get_state(w).page_load.tasks == %{} end)
+
     # 测试调度正式液体消息，不等待生产1小时间隔；实际内核与提交路径不替换。
     send(w, :liquid_commit)
     assert World.seq(w) > seq
@@ -428,16 +577,26 @@ defmodule VoxelRegion.PageOnDemandTest do
   end
 
   defp fetch(w, level, region) do
-    request = Codec.encode_request(@cv, [%{level: level, region: region, have_seq: 0, have_hash: 0}]) |> IO.iodata_to_binary()
+    request =
+      Codec.encode_request(@cv, [%{level: level, region: region, have_seq: 0, have_hash: 0}])
+      |> IO.iodata_to_binary()
+
     {:ok, reply} = World.serve(w, request)
-    {:ok, _, [{:payload, ^level, ^region, bytes}]} = Codec.decode_reply(IO.iodata_to_binary(reply))
+
+    {:ok, _, [{:payload, ^level, ^region, bytes}]} =
+      Codec.decode_reply(IO.iodata_to_binary(reply))
+
     {:ok, p} = Payload.decode(bytes)
     %{p | seq: 0}
   end
 
   # 作者目录里的 prefab（经正式目录发布入口；重启时由同一目录装回）。
   defp define(c, definition) do
-    bytes = Prefab.encode(Map.merge(%{cells: [], children: [], attachments: [], macro_cells: []}, definition))
+    bytes =
+      Prefab.encode(
+        Map.merge(%{cells: [], children: [], attachments: [], macro_cells: []}, definition)
+      )
+
     id = :crypto.hash(:sha256, bytes)
     File.write!(Path.join([c.root, "prefabs", Base.encode16(id) <> ".vxpd"]), bytes)
     :ok = World.publish_prefabs(c.world, Path.join(c.root, "prefabs"))
@@ -460,6 +619,7 @@ defmodule VoxelRegion.PageOnDemandTest do
     assert resident?(w, {0, {0, 0, 0}}) and resident?(w, {0, {1, 1, 1}})
     refute resident?(w, {0, {0, 0, 5}})
     assert materials(w, [a, {11, 2, 10}]) == [11, 19]
+
     # 冷页经正式读取装入：载荷（去 seq）与发布前相同，b 仍是 19 而不是 baseline。
     assert fetch(w, 0, {0, 0, 5}) == cold
     assert materials(w, [b]) == [19]
@@ -474,27 +634,36 @@ defmodule VoxelRegion.PageOnDemandTest do
     assert :ok = World.compact(c.world)
 
     w = restart(c)
-    {token, _, _, _} = VoxelRegion.World.PageLoad.call(w, {:prepare, for(level <- 1..5, do: {level, {0, 0, 0}})})
-    assert (for level <- 1..5, do: fetch(w, level, {0, 0, 0})) == before
+
+    {token, _, _, _} =
+      VoxelRegion.World.PageLoad.call(w, {:prepare, for(level <- 1..5, do: {level, {0, 0, 0}})})
+
+    assert for(level <- 1..5, do: fetch(w, level, {0, 0, 0})) == before
     refute resident?(w, {0, {0, 0, 0}})
     assert resident?(w, {5, {0, 0, 0}})
     GenServer.cast(w, {:release_preparation, token, self()})
   end
 
   @tag database: true, fine: true
-  test "只含独立装饰根的 PG 页在 VXAR 离线复制后仍能冷读",c do
-    id=Prefab.Fine.id()
-    assert {:ok,n}=World.place_prefab(c.world,id,{14,8,16},0)
-    assert :ok=World.compact(c.world)
-    file=Path.join(c.root,"fine.vxarchive")
-    assert {:ok,%{deleted_rows: 0,archived_rows: rows}}=VoxelRegion.PageArchive.archive_cold_pages(@cv,n,file)
-    assert rows>0
-    assert <<"VXAR",2,_::binary>>=File.read!(file)
-    w=restart(c)
-    assert {:ok,_}=World.instance_cells(w,{n,0})
-    :ok=World.canonical_snapshot_and_subscribe(w,{{0,0,0},{1,1,1}},self(),:cold,false)
-    assert_receive {:canonical_snapshot,:cold,%{regions: [{{0,0,0},<<"VXRF",_::binary>>}]}},5000
-    assert {:error,:fine_unsupported}=VoxelRegion.PageArchive.restore_archive(@cv,file)
+  test "只含独立装饰根的 PG 页在 VXAR 离线复制后仍能冷读", c do
+    id = Prefab.Fine.id()
+    assert {:ok, n} = World.place_prefab(c.world, id, {14, 8, 16}, 0)
+    assert :ok = World.compact(c.world)
+    file = Path.join(c.root, "fine.vxarchive")
+
+    assert {:ok, %{deleted_rows: 0, archived_rows: rows}} =
+             VoxelRegion.PageArchive.archive_cold_pages(@cv, n, file)
+
+    assert rows > 0
+    assert <<"VXAR", 2, _::binary>> = File.read!(file)
+    w = restart(c)
+    assert {:ok, _} = World.instance_cells(w, {n, 0})
+    :ok = World.canonical_snapshot_and_subscribe(w, {{0, 0, 0}, {1, 1, 1}}, self(), :cold, false)
+
+    assert_receive {:canonical_snapshot, :cold, %{regions: [{{0, 0, 0}, <<"VXRF", _::binary>>}]}},
+                   5000
+
+    assert {:error, :fine_unsupported} = VoxelRegion.PageArchive.restore_archive(@cv, file)
   end
 
   for backend <- [:file, :database] do
@@ -512,6 +681,7 @@ defmodule VoxelRegion.PageOnDemandTest do
 
       w = restart(c)
       assert World.stats(w).resident_pages == 0
+
       # 只带 id 的入口：内存里没有这个实例，经定位表找到根 home，再按根记录的覆盖页装入另一页。
       assert {:ok, _} = World.remove_prefab(w, instance)
       assert resident?(w, {0, {0, 0, 0}}) and resident?(w, {0, {2, 0, 0}})
@@ -531,6 +701,7 @@ defmodule VoxelRegion.PageOnDemandTest do
     [instance] = Map.keys(:sys.get_state(c.world).instances)
 
     w = restart(c)
+
     # 后缀写到的页（及其邻页）启动即装入并重放，身份在内存，拆除不查定位表。
     assert Map.has_key?(:sys.get_state(w).instances, instance)
     assert {:ok, _} = World.remove_prefab(w, instance)
@@ -546,7 +717,10 @@ defmodule VoxelRegion.PageOnDemandTest do
 
     w = restart(c)
     key = {0, {0, 0, 0}}
-    %{rows: stale} = OverlayLog.File.read_pages(Path.join(c.root, "overlay.log"), [key], Pages.fragment_codes())
+
+    %{rows: stale} =
+      OverlayLog.File.read_pages(Path.join(c.root, "overlay.log"), [key], Pages.fragment_codes())
+
     # 第一个结果正常接纳；之后同页被改写（拆掉细化格）；同一令牌的第二个（迟到）结果到达。
     assert {_, _} = GenServer.call(w, {:page_adopt, [{key, 0}], stale, %{}})
     assert Map.has_key?(:sys.get_state(w).refined, {2, 1, 2})
@@ -562,7 +736,15 @@ defmodule VoxelRegion.PageOnDemandTest do
   test "活动索引：液体流动中发布并重启，零窗口且不触碰该区仍继续推进", c do
     # 全空气 baseline 上 y = 3 的一格水：每步下落，至少两步仍在流动。
     supply = Path.join(c.root, "water.json")
-    File.write!(supply, Jason.encode!(%{classification: "Test-only", deposits: [%{macro: [64, 3, 2], material: 21}]}))
+
+    File.write!(
+      supply,
+      Jason.encode!(%{
+        classification: "Test-only",
+        deposits: [%{macro: [64, 3, 2], material: 21}]
+      })
+    )
+
     assert {:ok, _} = World.liquid_experiment(c.world, supply)
     seq = World.seq(c.world)
     send(c.world, :liquid_commit)
@@ -571,6 +753,7 @@ defmodule VoxelRegion.PageOnDemandTest do
     assert :ok = World.compact(c.world)
 
     w = restart(c)
+
     # 启动只按活动索引装入水所在页（扩 26 邻页），活动集随页恢复；不经任何读写请求。
     assert World.liquid_activity(w).active_cells > 0
     assert resident?(w, {0, {1, 0, 0}})
@@ -610,22 +793,40 @@ defmodule VoxelRegion.PageOnDemandTest do
     # 手算：热源格 (63,1,10) 在页 {0,0,0} 的 +x 边上，六邻 (64,1,10) 在页 {1,0,0}，同在计算域里。
     assert {:ok, _} = World.apply_edits(c.world, [{{63, 1, 10}, 19}, {{64, 1, 10}, 19}])
     experiment = Path.join(c.root, "thermal.json")
-    File.write!(experiment, Jason.encode!(%{classification: "Test-only", source_macro: [63, 1, 10], ambient_kelvin: 293.15,
-      environment_w_per_m2_k: 10.0, tolerance_kelvin: 1.0, emissivity: 0.0, view_range_cells: 8, power_w: 20_000.0, energy_j: 1.0e9}))
+
+    File.write!(
+      experiment,
+      Jason.encode!(%{
+        classification: "Test-only",
+        source_macro: [63, 1, 10],
+        ambient_kelvin: 293.15,
+        environment_w_per_m2_k: 10.0,
+        tolerance_kelvin: 1.0,
+        emissivity: 0.0,
+        view_range_cells: 8,
+        power_w: 20_000.0,
+        energy_j: 1.0e9
+      })
+    )
+
     :ok = World.thermal_experiment(c.world, experiment)
     assert :ok = World.compact(c.world)
 
     w = restart(c)
+
     # 活动索引装入热源页及其 26 邻页；只测试夹具：停掉墙钟节拍，并把邻页 {1,0,0} 记为未驻留（它从未在启动后改过，
     # 重装与内存一致），模拟热域伸进尚未装入的页。
     assert resident?(w, {0, {1, 0, 0}})
+
     :sys.replace_state(w, fn s ->
       if s.thermal_timer, do: Process.cancel_timer(s.thermal_timer)
       %{s | thermal_timer: nil, resident: MapSet.delete(s.resident, {0, {1, 0, 0}})}
     end)
+
     elapsed = :sys.get_state(w).thermal.elapsed_s
     seq = World.seq(w)
     send(w, :thermal_tick)
+
     # 这一拍：未开提交、未推进模拟时间、无新事务，已起装页；World 照常响应。
     s = :sys.get_state(w)
     assert s.thermal_run == nil and s.thermal.elapsed_s == elapsed and World.seq(w) == seq
@@ -637,9 +838,15 @@ defmodule VoxelRegion.PageOnDemandTest do
 
   defp await(fun, n \\ 200) do
     cond do
-      fun.() -> :ok
-      n == 0 -> flunk("condition not reached")
-      true -> Process.sleep(25); await(fun, n - 1)
+      fun.() ->
+        :ok
+
+      n == 0 ->
+        flunk("condition not reached")
+
+      true ->
+        Process.sleep(25)
+        await(fun, n - 1)
     end
   end
 
@@ -651,7 +858,14 @@ defmodule VoxelRegion.PageOnDemandTest do
   test "重启后一步液体提交 → 切点 → 再重启：L1–L5 载荷与不重启的同序操作逐字节相等", c do
     # 水格 (64,3,2) 在页 {1,0,0}；石格 (66,2,2) 与水在同一 L2 父格 (16,0,0)（L1 兄弟 (32,1,1) / (33,1,1)）。
     supply = Path.join(c.root, "water.json")
-    File.write!(supply, Jason.encode!(%{classification: "Test-only", deposits: [%{macro: [64, 3, 2], material: 21}]}))
+
+    File.write!(
+      supply,
+      Jason.encode!(%{
+        classification: "Test-only",
+        deposits: [%{macro: [64, 3, 2], material: 21}]
+      })
+    )
 
     setup_world = fn w ->
       assert {:ok, _} = World.apply_edits(w, [{{66, 2, 2}, 19}])
@@ -695,16 +909,28 @@ defmodule VoxelRegion.PageOnDemandTest do
 
     data =
       Jason.decode!(File.read!(VoxelRegion.TestSupport.catalog()))
-      |> Map.put("liquid", %{"step_seconds" => 3600, "gravity_units_per_step" => 524_288, "side_units_per_step" => 131_072,
-        "side_threshold_units" => 0})
+      |> Map.put("liquid", %{
+        "step_seconds" => 3600,
+        "gravity_units_per_step" => 524_288,
+        "side_units_per_step" => 131_072,
+        "side_threshold_units" => 0
+      })
 
     File.write!(catalog, Jason.encode!(data))
-    opts = Keyword.merge(c.opts, property_catalog_path: catalog, production_materials: [19, 21], liquid_bounds: {{0, 0, 0}, {192, 1, 1}})
+
+    opts =
+      Keyword.merge(c.opts,
+        property_catalog_path: catalog,
+        production_materials: [19, 21],
+        liquid_bounds: {{0, 0, 0}, {192, 1, 1}}
+      )
+
     c = %{c | opts: opts}
     w = start_supervised!({World, opts})
     :ok = VoxelRegion.TestSupport.activate_simulation(w, opts[:liquid_bounds])
     assert {:ok, _} = World.apply_edits(w, [{{128, 0, 0}, 19}])
     assert {:ok, _} = World.material_supply(w, 1001, "water", %{21 => 192 * 2_097_152})
+
     # 编辑唤醒的液体活动集（墙周围，此时还没有水）走一步即趋静，墙页不会作为活动页在启动时装入。
     send(w, :liquid_commit)
     await(fn -> World.liquid_activity(w).active_cells == 0 end)
@@ -728,15 +954,18 @@ defmodule VoxelRegion.PageOnDemandTest do
 
     w = restart(c)
     assert :ok = World.set_simulation_windows(w, [{{0, 0, 0}, {1, 1, 1}}])
+
     # 只触及 home 页 {0,0,0} 的一格（只装本页）；树的另一部分在页 {2,0,0}，读它时卡住。
     GateRead.hold(self(), {0, {2, 0, 0}})
     reader = Task.async(fn -> World.material_snapshot(w, [], [{60, 2, 10}]) end)
     assert_receive {:holding_read, task, {0, {2, 0, 0}}}, 10_000
     # 闭合前：home 页已分批暂存（数据进了 World）但不驻留。
     refute resident?(w, {0, {0, 0, 0}})
+
     # 分批接纳途中另一请求触及这棵树（按 id 取整树的格）：必须挂起到闭合，不能按半棵树（只有 home 页上的 4 格）回答。
     cells_task = Task.async(fn -> World.instance_cells(w, instance) end)
     assert Task.yield(cells_task, 300) == nil
+
     # 此时远处一笔正常编辑提交（与这棵树的页、各级粗层祖页都不重叠：x = 8000 在 L5 页 3，暂存的在 L5 页 −1..1）：
     # 不把暂存中的实例当死实例删除。
     assert {:ok, _} = World.apply_edits(w, [{{8000, 2, 10}, 19}])
@@ -764,13 +993,18 @@ defmodule VoxelRegion.PageOnDemandTest do
     assert :ok = World.compact(c.world)
 
     w = restart(c)
+
     # 编辑 A 在树的 home 页 {0,0,0}（带 L1–L5 祖页）：读完首轮页后要补覆盖页 {2,0,0}，读它时卡住（整树未闭合）。
     GateRead.hold(self(), {0, {2, 0, 0}})
     a = Task.async(fn -> World.apply_edits(w, [{{61, 3, 10}, 19}]) end)
     assert_receive {:holding_read, task, {0, {2, 0, 0}}}, 10_000
+
     # 首轮已暂存：粗层祖页（L5 页 {0,0,0}）与不含树的邻页 {0,1,0} 已驻留；home 页带树身份，未驻留。
-    assert resident?(w, {5, {0, 0, 0}}) and resident?(w, {1, {0, 0, 0}}) and resident?(w, {0, {0, 1, 0}})
+    assert resident?(w, {5, {0, 0, 0}}) and resident?(w, {1, {0, 0, 0}}) and
+             resident?(w, {0, {0, 1, 0}})
+
     refute resident?(w, {0, {0, 0, 0}})
+
     # 同一 L5 页（{0,0,0}，z = 330 在 L0 页 {0,0,5}）内与该树无关的编辑：共用 L1–L5 祖页，在树仍卡住时就完成。
     started = System.monotonic_time(:millisecond)
     assert {:ok, _} = World.apply_edits(w, [{{10, 2, 330}, 19}])
@@ -779,6 +1013,7 @@ defmodule VoxelRegion.PageOnDemandTest do
     send(task, :continue)
     assert {:ok, _} = Task.await(a, 10_000)
     assert materials(w, cells ++ [{61, 3, 10}, {10, 2, 330}]) == List.duplicate(11, 8) ++ [19, 19]
+
     # 量级记录（文件后端，本机）：无关编辑耗时与一次装页批次同量级，不是“等到整树闭合”（树此刻仍卡在读页上，永不自行闭合）。
     assert elapsed < 5_000
 
@@ -797,17 +1032,31 @@ defmodule VoxelRegion.PageOnDemandTest do
     assert :ok = World.compact(c.world)
 
     w = restart(c)
+
     # 装页边界的故障注入：任务暂存了 home 页 H={0,0,0}（实例记录进内存）后、读覆盖页 Q={2,0,0} 时被杀——暂存撤销，H 不驻留。
     GateRead.hold(self(), {0, {2, 0, 0}})
     killed = Task.async(fn -> World.instance_cells(w, instance) end)
     assert_receive {:holding_read, task, {0, {2, 0, 0}}}, 10_000
+
     # 只测试callback运输：合法且仍有原任务需求的半树副本，以attempt1过同一gate；不回填运行authority。
     # 删除gate对“已知但未闭合身份”的定位例外，会错误返回:ready，不能拿退休后的attempt0恢复替代这一合同。
     partial = :sys.get_state(w)
     probe_from = {self(), make_ref()}
-    assert {:deferred, probe} = VoxelRegion.World.PageLoad.gate(partial, {:call, {:instance_cells, instance}, probe_from}, 1)
-    assert_receive {:"$gen_call", {probe_pid, _} = reply_to, {:page_need, [], [], [^instance], probe_pid}}, 1_000
-    probe_ref = Enum.find_value(probe.page_load.tasks, fn {ref, entry} -> entry.pid == probe_pid and ref end)
+
+    assert {:deferred, probe} =
+             VoxelRegion.World.PageLoad.gate(
+               partial,
+               {:call, {:instance_cells, instance}, probe_from},
+               1
+             )
+
+    assert_receive {:"$gen_call", {probe_pid, _} = reply_to,
+                    {:page_need, [], [], [^instance], probe_pid}},
+                   1_000
+
+    probe_ref =
+      Enum.find_value(probe.page_load.tasks, fn {ref, entry} -> entry.pid == probe_pid and ref end)
+
     GenServer.reply(reply_to, :ready)
     assert_receive {:DOWN, ^probe_ref, :process, ^probe_pid, :normal}, 1_000
     _ = VoxelRegion.World.PageLoad.accepted(probe, probe_from)
@@ -836,7 +1085,10 @@ defmodule VoxelRegion.PageOnDemandTest do
     w = restart(c)
     # 只接纳 home 页（直接经 World 的接纳调用，模拟只到一半的闭包）。
     key = {0, {0, 0, 0}}
-    %{rows: rows} = OverlayLog.File.read_pages(Path.join(c.root, "overlay.log"), [key], Pages.fragment_codes())
+
+    %{rows: rows} =
+      OverlayLog.File.read_pages(Path.join(c.root, "overlay.log"), [key], Pages.fragment_codes())
+
     assert {_, _} = GenServer.call(w, {:page_adopt, [{key, 0}], rows, %{}})
     assert Map.has_key?(:sys.get_state(w).instances, instance)
     assert {:ok, _} = World.apply_edits(w, [{{10, 2, 330}, 19}])
@@ -849,13 +1101,26 @@ defmodule VoxelRegion.PageOnDemandTest do
   @tag :liquid
   test "后缀回放不以区域后像覆盖未改动实例的完整记录（placed_by 保留）", c do
     id = define(c, %{cells: [{{0, 0, 0}, 19}]})
-    actor = %{cid: 1001, gate: self(), identity: :placer, refresh: &VoxelRegion.TestSupport.Actor.tool_context/2,
-      eye: {2.0, 2.0, 2.0}, tick_us: 16_667}
+
+    actor = %{
+      cid: 1001,
+      gate: self(),
+      identity: :placer,
+      refresh: &VoxelRegion.TestSupport.Actor.tool_context/2,
+      eye: {2.0, 2.0, 2.0},
+      tick_us: 16_667
+    }
+
     actor = Map.put(actor, :player, start_supervised!({VoxelRegion.TestSupport.Actor, actor}))
     assert {:ok, _} = World.material_supply(c.world, 1001, "placing", %{19 => 1_000_000})
 
     place = fn anchor, seq ->
-      World.prefab_intent(c.world, actor, :voxel_prefab_place_v1, %{definition_id: id, anchor: anchor, orientation: 0, client_intent_seq: seq})
+      World.prefab_intent(c.world, actor, :voxel_prefab_place_v1, %{
+        definition_id: id,
+        anchor: anchor,
+        orientation: 0,
+        client_intent_seq: seq
+      })
     end
 
     assert {:ok, _} = place.({16, 8, 16}, 1)
@@ -875,19 +1140,42 @@ defmodule VoxelRegion.PageOnDemandTest do
   test "装页不重置他页未提交的热源差异（热步间判脏）", c do
     assert {:ok, _} = World.apply_edits(c.world, [{{10, 1, 10}, 19}])
     experiment = Path.join(c.root, "thermal.json")
-    File.write!(experiment, Jason.encode!(%{classification: "Test-only", source_macro: [10, 1, 10], ambient_kelvin: 293.15,
-      environment_w_per_m2_k: 10.0, tolerance_kelvin: 1.0, emissivity: 0.0, view_range_cells: 8, power_w: 20_000.0, energy_j: 1.0e9}))
+
+    File.write!(
+      experiment,
+      Jason.encode!(%{
+        classification: "Test-only",
+        source_macro: [10, 1, 10],
+        ambient_kelvin: 293.15,
+        environment_w_per_m2_k: 10.0,
+        tolerance_kelvin: 1.0,
+        emissivity: 0.0,
+        view_range_cells: 8,
+        power_w: 20_000.0,
+        energy_j: 1.0e9
+      })
+    )
+
     :ok = World.thermal_experiment(c.world, experiment)
     assert {:ok, _} = World.apply_edits(c.world, [{{10, 2, 330}, 19}])
     assert :ok = World.compact(c.world)
     w = restart(c)
-    :sys.replace_state(w, fn s -> if s.thermal_timer, do: Process.cancel_timer(s.thermal_timer); %{s | thermal_timer: nil} end)
+
+    :sys.replace_state(w, fn s ->
+      if s.thermal_timer, do: Process.cancel_timer(s.thermal_timer)
+      %{s | thermal_timer: nil}
+    end)
+
     state = :sys.get_state(w)
     assert Map.has_key?(state.thermal.sources, {10, 1, 10})
+
     # 热步中途热源耗尽（内核改写 sources，提交尚未结束）：在 World 状态副本上走同一组纯函数（接纳无关页 → 提交收尾的判脏）。
     exhausted = put_in(state.thermal.sources, %{})
     key = {0, {0, 0, 5}}
-    %{rows: rows} = OverlayLog.File.read_pages(Path.join(c.root, "overlay.log"), [key], Pages.fragment_codes())
+
+    %{rows: rows} =
+      OverlayLog.File.read_pages(Path.join(c.root, "overlay.log"), [key], Pages.fragment_codes())
+
     assert rows != []
     {adopted, _, _} = Pages.adopt(exhausted, [{key, 0}], rows, %{})
     committed = Pages.remember(adopted, %{})
@@ -900,8 +1188,22 @@ defmodule VoxelRegion.PageOnDemandTest do
 
     for {macro, name} <- [{[10, 1, 10], "a"}, {[10, 1, 330], "b"}] do
       experiment = Path.join(c.root, "thermal-#{name}.json")
-      File.write!(experiment, Jason.encode!(%{classification: "Test-only", source_macro: macro, ambient_kelvin: 293.15,
-        environment_w_per_m2_k: 10.0, tolerance_kelvin: 1.0, emissivity: 0.0, view_range_cells: 8, power_w: 20_000.0, energy_j: 1.0e9}))
+
+      File.write!(
+        experiment,
+        Jason.encode!(%{
+          classification: "Test-only",
+          source_macro: macro,
+          ambient_kelvin: 293.15,
+          environment_w_per_m2_k: 10.0,
+          tolerance_kelvin: 1.0,
+          emissivity: 0.0,
+          view_range_cells: 8,
+          power_w: 20_000.0,
+          energy_j: 1.0e9
+        })
+      )
+
       :ok = World.thermal_experiment(c.world, experiment)
     end
 
@@ -925,16 +1227,32 @@ defmodule VoxelRegion.PageOnDemandTest do
   test "热步前装页失败：原due显式等待，强制步不绕过，一次恢复后继续", c do
     assert {:ok, _} = World.apply_edits(c.world, [{{63, 1, 10}, 19}, {{64, 1, 10}, 19}])
     experiment = Path.join(c.root, "thermal.json")
-    File.write!(experiment, Jason.encode!(%{classification: "Test-only", source_macro: [63, 1, 10], ambient_kelvin: 293.15,
-      environment_w_per_m2_k: 10.0, tolerance_kelvin: 1.0, emissivity: 0.0, view_range_cells: 8, power_w: 20_000.0, energy_j: 1.0e9}))
+
+    File.write!(
+      experiment,
+      Jason.encode!(%{
+        classification: "Test-only",
+        source_macro: [63, 1, 10],
+        ambient_kelvin: 293.15,
+        environment_w_per_m2_k: 10.0,
+        tolerance_kelvin: 1.0,
+        emissivity: 0.0,
+        view_range_cells: 8,
+        power_w: 20_000.0,
+        energy_j: 1.0e9
+      })
+    )
+
     :ok = World.thermal_experiment(c.world, experiment)
     assert :ok = World.compact(c.world)
     w = restart(c)
     :ok = VoxelRegion.TestSupport.activate_simulation(w, {{63, 1, 10}, {65, 2, 11}})
+
     # 只测试夹具：把热源邻页 {1,0,0} 记为未驻留，并让读页失败；到期自然步在步前读取。
     :sys.replace_state(w, fn s -> %{s | resident: MapSet.delete(s.resident, {0, {1, 0, 0}})} end)
     GateRead.fail(self())
     assert_receive {:read_failed, _}, 1_000
+
     try do
       await(fn -> World.stats(w).simulation_io.status == :failed end)
       failed = World.stats(w).simulation_progress.thermal
@@ -948,10 +1266,14 @@ defmodule VoxelRegion.PageOnDemandTest do
       assert World.stats(w).simulation_progress.thermal.model_elapsed_s == failed.model_elapsed_s
       GateRead.clear()
       assert {:loading, _attempt} = World.retry_simulation_io(w)
-      await(fn -> World.stats(w).simulation_progress.thermal.model_elapsed_s > failed.model_elapsed_s end)
+
+      await(fn ->
+        World.stats(w).simulation_progress.thermal.model_elapsed_s > failed.model_elapsed_s
+      end)
     after
       GateRead.clear()
     end
+
     assert Process.alive?(w)
   end
 
@@ -960,27 +1282,71 @@ defmodule VoxelRegion.PageOnDemandTest do
   @tag database: true
   test "粗层页按级合并读取：选行与逐页规则相同，查询数 ≤ 级数 + 固定开销", _c do
     alias DataService.Voxel.PageStore
-    row = fn level, region, segment -> %{level: level, region: region, segment: segment, chunk: {0, 0, 0}, payload: <<level, segment>>} end
+
+    row = fn level, region, segment ->
+      %{
+        level: level,
+        region: region,
+        segment: segment,
+        chunk: {0, 0, 0},
+        payload: <<level, segment>>
+      }
+    end
+
     [structure, canopy] = Pages.fragment_codes()
+
     rows = [
-      row.(1, {1, 0, 0}, structure),   # L1 页 {0,0,0} 的片段（1 >>> 1 = 0）
-      row.(1, {5, 0, 0}, structure),   # L1 页 {2,0,0}，不在请求里
-      row.(2, {0, 0, 0}, 20),          # L2 页 {0,0,0} 的 base
-      row.(3, {-1, 0, 0}, 21),         # L3 页 {-1,0,0} 的稀疏格
-      row.(5, {-33, 0, 0}, canopy),    # L5 页 {-2,0,0} 的片段（-33 >>> 5 = -2）
-      row.(5, {-2, 0, 0}, 20)          # L5 页 {-2,0,0} 的 base
+      # L1 页 {0,0,0} 的片段（1 >>> 1 = 0）
+      row.(1, {1, 0, 0}, structure),
+      # L1 页 {2,0,0}，不在请求里
+      row.(1, {5, 0, 0}, structure),
+      # L2 页 {0,0,0} 的 base
+      row.(2, {0, 0, 0}, 20),
+      # L3 页 {-1,0,0} 的稀疏格
+      row.(3, {-1, 0, 0}, 21),
+      # L5 页 {-2,0,0} 的片段（-33 >>> 5 = -2）
+      row.(5, {-33, 0, 0}, canopy),
+      # L5 页 {-2,0,0} 的 base
+      row.(5, {-2, 0, 0}, 20)
     ]
-    :ok = PageStore.publish(@cv, 1, rows, Pages.globals(%{seq: 1, protection: %{regions: %{}}, thermal: nil}))
-    keys = [{1, {0, 0, 0}}, {2, {0, 0, 0}}, {3, {-1, 0, 0}}, {5, {-2, 0, 0}}] ++ for(x <- 0..9, level <- [1, 4], do: {level, {x + 10, 0, 0}})
+
+    :ok =
+      PageStore.publish(
+        @cv,
+        1,
+        rows,
+        Pages.globals(%{seq: 1, protection: %{regions: %{}}, thermal: nil})
+      )
+
+    keys =
+      [{1, {0, 0, 0}}, {2, {0, 0, 0}}, {3, {-1, 0, 0}}, {5, {-2, 0, 0}}] ++
+        for(x <- 0..9, level <- [1, 4], do: {level, {x + 10, 0, 0}})
 
     me = self()
     handler = "page-read-count-#{System.unique_integer([:positive])}"
-    :telemetry.attach(handler, [:data_service, :repo, :query], fn _, _, meta, _ -> if self() == me and String.starts_with?(meta.query, "SELECT DISTINCT ON"), do: send(me, :query) end, nil)
+
+    :telemetry.attach(
+      handler,
+      [:data_service, :repo, :query],
+      fn _, _, meta, _ ->
+        if self() == me and String.starts_with?(meta.query, "SELECT DISTINCT ON"),
+          do: send(me, :query)
+      end,
+      nil
+    )
+
     %{rows: got} = PageStore.read_pages(@cv, keys, Pages.fragment_codes())
     :telemetry.detach(handler)
 
     assert MapSet.new(got, &{&1.level, &1.region, &1.segment}) ==
-             MapSet.new([{1, {1, 0, 0}, structure}, {2, {0, 0, 0}, 20}, {3, {-1, 0, 0}, 21}, {5, {-33, 0, 0}, canopy}, {5, {-2, 0, 0}, 20}])
+             MapSet.new([
+               {1, {1, 0, 0}, structure},
+               {2, {0, 0, 0}, 20},
+               {3, {-1, 0, 0}, 21},
+               {5, {-33, 0, 0}, canopy},
+               {5, {-2, 0, 0}, 20}
+             ])
+
     # 24 个粗层页键分属 5 级（1–5）：只数本进程（读页调用方）读段的查询——每级一条（无 L0 键时不查 L0）；逐页查询时是 24 条。
     assert count_queries(0) == 5
   end
@@ -1001,12 +1367,27 @@ defmodule VoxelRegion.PageOnDemandTest do
     sand = 5
     capacity = 2_097_152
     eighth = div(capacity, 8)
-    data = Path.expand("fixtures/combustion/7b69b79f1786756e857fb8cc0c855e911ce1d015ca2a5efdb25fc76f2a52b45e.json", __DIR__)
-      |> File.read!() |> Jason.decode!() |> put_in(["liquid", "step_seconds"], 3600)
+
+    data =
+      Path.expand(
+        "fixtures/combustion/7b69b79f1786756e857fb8cc0c855e911ce1d015ca2a5efdb25fc76f2a52b45e.json",
+        __DIR__
+      )
+      |> File.read!()
+      |> Jason.decode!()
+      |> put_in(["liquid", "step_seconds"], 3600)
+
     catalog = Path.join(c.root, "loose.json")
     File.write!(catalog, Jason.encode!(data))
-    opts = Keyword.merge(c.opts, property_catalog_path: catalog, production_materials: [sand],
-      liquid_bounds: {{0, 0, 0}, {8, 8, 8}}, death_drop_probability: 1.0)
+
+    opts =
+      Keyword.merge(c.opts,
+        property_catalog_path: catalog,
+        production_materials: [sand],
+        liquid_bounds: {{0, 0, 0}, {8, 8, 8}},
+        death_drop_probability: 1.0
+      )
+
     c = %{c | opts: opts}
     w = start_supervised!({World, opts})
     :ok = VoxelRegion.TestSupport.activate_simulation(w, opts[:liquid_bounds])
@@ -1036,6 +1417,7 @@ defmodule VoxelRegion.PageOnDemandTest do
     assert_raise RuntimeError, ~r/whole-table instance/, fn ->
       Pages.txn_needs(%{seq: 3, entries: [], coarse: [], prefab_instances: %{}})
     end
+
     # M2a 可以只改附件归属、不改实例表：整表归属单独出现也要拒绝（评审 A4）。
     assert_raise RuntimeError, ~r/whole-table instance/, fn ->
       Pages.txn_needs(%{seq: 4, entries: [], coarse: [], attachment_owners: %{}})
@@ -1046,6 +1428,7 @@ defmodule VoxelRegion.PageOnDemandTest do
     stop_supervised!(World)
     qinglan = Path.expand("../../../deploy/gameplay/qinglan", __DIR__)
     solid_id = VoxelRegion.Prefab.Fine.solid_id()
+
     opts =
       Keyword.merge(c.opts,
         property_catalog_path: Path.join(qinglan, "properties.json"),
@@ -1064,8 +1447,19 @@ defmodule VoxelRegion.PageOnDemandTest do
     refute resident?(w, {0, {0, 0, 0}})
 
     # 只请求非 home 区 {0,0,0}：必须经 fine_refs -> locator -> home({-1,0,0}) -> covers 装齐两页后才发快照
-    assert :ok = World.canonical_snapshot_and_subscribe(w, {{0, 0, 0}, {1, 1, 1}}, self(), :cold_non_home, false)
-    assert_receive {:canonical_snapshot, :cold_non_home, %{regions: [{{0, 0, 0}, <<"VXRF", _::binary>> = bytes}]}}, 5_000
+    assert :ok =
+             World.canonical_snapshot_and_subscribe(
+               w,
+               {{0, 0, 0}, {1, 1, 1}},
+               self(),
+               :cold_non_home,
+               false
+             )
+
+    assert_receive {:canonical_snapshot, :cold_non_home,
+                    %{regions: [{{0, 0, 0}, <<"VXRF", _::binary>> = bytes}]}},
+                   5_000
+
     assert resident?(w, {0, {-1, 0, 0}})
     assert resident?(w, {0, {0, 0, 0}})
     assert {:ok, cells} = World.instance_cells(w, {n, 0})
@@ -1090,11 +1484,14 @@ defmodule VoxelRegion.PageOnDemandTest do
     w = start_supervised!({World, opts})
     assert {:ok, n} = World.place_prefab(w, solid_id, {-4, 8, 8}, 0)
     assert :ok = World.compact(w)
+
     # 区域 {1,0,0} 的后缀重放 27 邻域包含非归属页 {0,0,0}，但不直接包含归属页 {-1,0,0}
     assert {:ok, _} = World.apply_edits(w, [{{96, 32, 32}, 11}])
 
     look = fn pid ->
-      %{hits: [hit]} = World.sight_snapshot(pid, {0.4375, 1.0625, 0.8125}, [{{0.0, 0.0, 1.0}, 0.375}])
+      %{hits: [hit]} =
+        World.sight_snapshot(pid, {0.4375, 1.0625, 0.8125}, [{{0.0, 0.0, 1.0}, 0.375}])
+
       hit && hit.target.owner
     end
 

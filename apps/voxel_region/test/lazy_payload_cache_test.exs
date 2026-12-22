@@ -11,26 +11,64 @@ defmodule VoxelRegion.LazyPayloadCacheTest do
 
   # 只测试：每例独占小 World；来源是全空气，持久化保留真实文件日志，不启动数据库或物理演化。
   setup do
-    root = Path.join(System.tmp_dir!(), "lazy_payload_#{System.pid()}_#{System.unique_integer([:positive])}")
+    root =
+      Path.join(
+        System.tmp_dir!(),
+        "lazy_payload_#{System.pid()}_#{System.unique_integer([:positive])}"
+      )
+
     File.mkdir_p!(root)
     catalog = Path.join(root, "properties.json")
-    File.write!(catalog, Jason.encode!(%{schema_version: 1, tags: [%{id: "damage"}], tools: [], definitions: [],
-      materials: for(id <- 0..23, do: %{material_id: id, max_hp_per_macro: if(id == 0, do: 0, else: 100),
-        defense: 0, tags: [], responses: [%{action: "damage", multiplier: 1}]})}))
+
+    File.write!(
+      catalog,
+      Jason.encode!(%{
+        schema_version: 1,
+        tags: [%{id: "damage"}],
+        tools: [],
+        definitions: [],
+        materials:
+          for(
+            id <- 0..23,
+            do: %{
+              material_id: id,
+              max_hp_per_macro: if(id == 0, do: 0, else: 100),
+              defense: 0,
+              tags: [],
+              responses: [%{action: "damage", multiplier: 1}]
+            }
+          )
+      })
+    )
+
     prefabs = Path.join(root, "prefabs")
     File.mkdir_p!(prefabs)
-    bytes = <<"VXPD", 1::32-little, 2::32-little,
-      0::signed-little-32, 0::signed-little-32, 0::signed-little-32, 11::16-little,
-      1::signed-little-32, 0::signed-little-32, 0::signed-little-32, 19::16-little, 0::32-little>>
+
+    bytes =
+      <<"VXPD", 1::32-little, 2::32-little, 0::signed-little-32, 0::signed-little-32,
+        0::signed-little-32, 11::16-little, 1::signed-little-32, 0::signed-little-32,
+        0::signed-little-32, 19::16-little, 0::32-little>>
+
     File.write!(Path.join(prefabs, "test.vxpd"), bytes)
-    opts = [source: Source, log: Log, root: root, observer: self(), name: nil,
-      property_catalog_path: catalog, prefab_catalog_path: prefabs]
+
+    opts = [
+      source: Source,
+      log: Log,
+      root: root,
+      observer: self(),
+      name: nil,
+      property_catalog_path: catalog,
+      prefab_catalog_path: prefabs
+    ]
+
     world = start_supervised!({World, opts})
     on_exit(fn -> File.rm_rf!(root) end)
     %{world: world, id: :crypto.hash(:sha256, bytes), opts: opts}
   end
 
-  test "a warmed sparse macro commit invalidates payload without eagerly rewriting it", %{world: world} do
+  test "a warmed sparse macro commit invalidates payload without eagerly rewriting it", %{
+    world: world
+  } do
     prior = serve(world, 0, {0, 0, 0})
     assert World.stats(world).shared_cache.namespaces.payload.entries > 0
     hits = World.stats(world).shared_cache.hits
@@ -38,17 +76,25 @@ defmodule VoxelRegion.LazyPayloadCacheTest do
     assert World.stats(world).shared_cache.hits == hits + 1
     assert World.seq(world) == 0
 
-    {{:ok, 1}, calls} = count_rewrites(world, fn -> World.apply_edits(world, [{{2, 2, 2}, 11}]) end)
+    {{:ok, 1}, calls} =
+      count_rewrites(world, fn -> World.apply_edits(world, [{{2, 2, 2}, 11}]) end)
+
     assert World.seq(world) == 1
     assert [%{seq: 1, entries: entries}] = World.entries_after(world, 0)
-    assert Enum.any?(entries, &(Map.get(&1, :coord) == {2, 2, 2} and Map.get(&1, :material) == 11))
+
+    assert Enum.any?(
+             entries,
+             &(Map.get(&1, :coord) == {2, 2, 2} and Map.get(&1, :material) == 11)
+           )
+
     refute Enum.any?(entries, &Map.has_key?(&1, :payload))
     assert calls == 0
     assert {:ok, current} = Payload.decode(serve(world, 0, {0, 0, 0}))
     assert Payload.material(current, Payload.local(current.region, {2, 2, 2})) == 11
   end
 
-  test "canonical feed receives the current full region and unchanged prefab suffix at the commit sequence", c do
+  test "canonical feed receives the current full region and unchanged prefab suffix at the commit sequence",
+       c do
     assert {:ok, 1} = World.place_prefab(c.world, c.id, {8, 8, 16}, 0)
     assert {:ok, before} = Payload.decode(serve(c.world, 0, {0, 0, 0}))
     assert map_size(before.refined) == 1
@@ -61,7 +107,10 @@ defmodule VoxelRegion.LazyPayloadCacheTest do
     assert_receive {:canonical_delta, %{transaction_seq: 2, transaction: txn}}
     assert Enum.any?(txn.entries, &Map.has_key?(&1, :structure))
     assert :ok = World.canonical_snapshot_and_subscribe(c.world, box, self(), :after, false)
-    assert_receive {:canonical_snapshot, :after, %{transaction_seq: 2, regions: [{{0, 0, 0}, bytes}]}}
+
+    assert_receive {:canonical_snapshot, :after,
+                    %{transaction_seq: 2, regions: [{{0, 0, 0}, bytes}]}}
+
     assert {:ok, %{seq: 2}} = Codec.decode_payload_header(bytes)
     assert bytes == serve(c.world, 0, {0, 0, 0})
     assert {:ok, current} = Payload.decode(bytes)
@@ -97,51 +146,94 @@ defmodule VoxelRegion.LazyPayloadCacheTest do
     assert Payload.material(payload, Payload.local(payload.region, {-63, 65, 131})) == 11
     # 改前有效 miss 的完整字节摘要；只测试取证，不在生产路径重新 hash。
     assert Base.encode16(:crypto.hash(:sha256, bytes), case: :lower) ==
-      "8036ab306af370a1cec2ec20496322e1fe7d382f6eb9c365c85cd738f47a1d73"
+             "8036ab306af370a1cec2ec20496322e1fe7d382f6eb9c365c85cd738f47a1d73"
+
     assert log =~ ~r/voxel_serve_prepare .*hit=false/
 
     # 编码事件的 pid 是发起请求的本测试进程（不是 World），seq／区域／字节数与实际返回一致。
     encode_pid = Regex.escape(inspect(self()))
-    assert log =~ ~r/voxel_payload_encode pid=#{encode_pid} seq=2 level=0 region=\{-1, 1, 2\} encode_us=\d+ payload_bytes=#{byte_size(bytes)}(\s|$)/
+
+    assert log =~
+             ~r/voxel_payload_encode pid=#{encode_pid} seq=2 level=0 region=\{-1, 1, 2\} encode_us=\d+ payload_bytes=#{byte_size(bytes)}(\s|$)/
+
     assert length(Regex.scan(~r/voxel_payload_encode /, log)) == 1
 
     [details] = scalar_events(log, "voxel_payload_details")
+
     assert Map.take(details, ~w(seq cv level x y z)) == %{
-      "seq" => "2", "cv" => "123", "level" => "0", "x" => "-1", "y" => "1", "z" => "2"}
+             "seq" => "2",
+             "cv" => "123",
+             "level" => "0",
+             "x" => "-1",
+             "y" => "1",
+             "z" => "2"
+           }
+
     assert details["pid"] == List.to_string(:erlang.pid_to_list(c.world))
     assert details["source"] == "with_refined"
-    times = [details["details_start_us"], details["details_end_us"], details["canopy_end_us"]]
+
+    times =
+      [details["details_start_us"], details["details_end_us"], details["canopy_end_us"]]
       |> Enum.map(&String.to_integer/1)
+
     assert times == Enum.sort(times)
+
     for {duration, from, to} <- [
-      {"details_us", "details_start_us", "details_end_us"},
-      {"canopy_us", "details_end_us", "canopy_end_us"}] do
-      assert String.to_integer(details[duration]) == String.to_integer(details[to]) - String.to_integer(details[from])
+          {"details_us", "details_start_us", "details_end_us"},
+          {"canopy_us", "details_end_us", "canopy_end_us"}
+        ] do
+      assert String.to_integer(details[duration]) ==
+               String.to_integer(details[to]) - String.to_integer(details[from])
     end
-    for {field, expected} <- [cells_bytes: 574_992, fmi_bytes: 0, maps_bytes: 0,
-      records_entries: 0, refined_entries: 1, refined_records_entries: 1, instances_entries: 1,
-      structure_entries: 0, attachments_entries: 0, liquid_units_entries: 0, canopy_entries: 0,
-      canopy_instances_entries: 0, canopy_residual_entries: 0, canopy_residual_structure_entries: 0] do
+
+    for {field, expected} <- [
+          cells_bytes: 574_992,
+          fmi_bytes: 0,
+          maps_bytes: 0,
+          records_entries: 0,
+          refined_entries: 1,
+          refined_records_entries: 1,
+          instances_entries: 1,
+          structure_entries: 0,
+          attachments_entries: 0,
+          liquid_units_entries: 0,
+          canopy_entries: 0,
+          canopy_instances_entries: 0,
+          canopy_residual_entries: 0,
+          canopy_residual_structure_entries: 0
+        ] do
       assert details[Atom.to_string(field)] == Integer.to_string(expected)
     end
+
     {^bytes, warmed_log} = ExUnit.CaptureLog.with_log(fn -> serve(c.world, 0, region) end)
     refute warmed_log =~ "voxel_payload_encode "
     refute warmed_log =~ "voxel_payload_details "
 
     # 只测试：离线来源失败接缝；不回填运行中的 authority，也不把失败写成物化成功。
     for snapshots <- [MapSet.new(), MapSet.new([{0, {0, 1, -1}}])] do
-      probe = %{cache: VoxelRegion.World.Cache.new(1_000_000), overlay_regions: %{}, decoded: %{},
-        region_bases: %{}, snapshots: snapshots, source: FailingSource, source_state: nil}
-      {failure, failure_log} = ExUnit.CaptureLog.with_log(fn ->
-        VoxelRegion.World.Payloads.payload_bytes(probe, 0, {0, 1, -1})
-      end)
+      probe = %{
+        cache: VoxelRegion.World.Cache.new(1_000_000),
+        overlay_regions: %{},
+        decoded: %{},
+        region_bases: %{},
+        snapshots: snapshots,
+        source: FailingSource,
+        source_state: nil
+      }
+
+      {failure, failure_log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          VoxelRegion.World.Payloads.payload_bytes(probe, 0, {0, 1, -1})
+        end)
+
       assert {:error, :test_unavailable, _} = failure
       refute failure_log =~ "voxel_payload_encode "
       refute failure_log =~ "voxel_payload_details "
     end
   end
 
-  test "record observations preserve cold replay and unchanged slots after payload invalidation", c do
+  test "record observations preserve cold replay and unchanged slots after payload invalidation",
+       c do
     previous_level = Logger.level()
     Logger.configure(level: :info)
     on_exit(fn -> Logger.configure(level: previous_level) end)
@@ -173,7 +265,10 @@ defmodule VoxelRegion.LazyPayloadCacheTest do
 
   defp assert_record_observation(records, log, world, seq) do
     [details] = scalar_events(log, "voxel_payload_details")
-    assert Map.take(records, ~w(pid seq cv level x y z)) == Map.take(details, ~w(pid seq cv level x y z))
+
+    assert Map.take(records, ~w(pid seq cv level x y z)) ==
+             Map.take(details, ~w(pid seq cv level x y z))
+
     assert records["pid"] == List.to_string(:erlang.pid_to_list(world))
     assert records["seq"] == Integer.to_string(seq)
     assert records["source"] == "with_existing_details"
@@ -183,28 +278,47 @@ defmodule VoxelRegion.LazyPayloadCacheTest do
     # VXPD 夹具同一宏格有两个槽，每槽 u16+u16+u64+u32，共 16B。
     assert records["slots"] == "2"
     assert records["record_bytes"] == "32"
-    times = [details["details_start_us"], records["record_start_us"], records["record_end_us"],
-      records["owners_start_us"], records["owners_end_us"], details["details_end_us"]]
+
+    times =
+      [
+        details["details_start_us"],
+        records["record_start_us"],
+        records["record_end_us"],
+        records["owners_start_us"],
+        records["owners_end_us"],
+        details["details_end_us"]
+      ]
       |> Enum.map(&String.to_integer/1)
+
     assert times == Enum.sort(times)
+
     assert String.to_integer(records["record_loop_us"]) ==
-      String.to_integer(records["record_end_us"]) - String.to_integer(records["record_start_us"])
+             String.to_integer(records["record_end_us"]) -
+               String.to_integer(records["record_start_us"])
+
     assert String.to_integer(records["owners_us"]) ==
-      String.to_integer(records["owners_end_us"]) - String.to_integer(records["owners_start_us"])
+             String.to_integer(records["owners_end_us"]) -
+               String.to_integer(records["owners_start_us"])
   end
 
   defp scalar_events(log, name) do
     for [fields] <- Regex.scan(~r/#{name} ([^\r\n]+)/, log, capture: :all_but_first) do
-      for [key, value] <- Regex.scan(~r/(\w+)=([^ ]+)/, fields, capture: :all_but_first), into: %{},
-        do: {key, value}
+      for [key, value] <- Regex.scan(~r/(\w+)=([^ ]+)/, fields, capture: :all_but_first),
+          into: %{},
+          do: {key, value}
     end
   end
 
   defp serve(world, level, region) do
-    request = Codec.encode_request(0, [%{level: level, region: region, have_seq: 0, have_hash: 0}])
+    request =
+      Codec.encode_request(0, [%{level: level, region: region, have_seq: 0, have_hash: 0}])
       |> IO.iodata_to_binary()
+
     assert {:ok, reply} = World.serve(world, request)
-    assert {:ok, 123, [{:payload, ^level, ^region, bytes}]} = Codec.decode_reply(IO.iodata_to_binary(reply))
+
+    assert {:ok, 123, [{:payload, ^level, ^region, bytes}]} =
+             Codec.decode_reply(IO.iodata_to_binary(reply))
+
     bytes
   end
 

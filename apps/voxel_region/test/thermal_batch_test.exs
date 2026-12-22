@@ -115,12 +115,12 @@ defmodule VoxelRegion.ThermalBatchTest do
 
   defp tick(w) do
     send(w, :thermal_commit)
-    VoxelRegion.TestSupport.observe(w,[1001],{{-1,-1,-1},{1,1,1}})
+    VoxelRegion.TestSupport.observe(w, [1001], {{-1, -1, -1}, {1, 1, 1}})
   end
 
   # 只测试白盒：下面具名缓存/NIF 接触图回归需要工作集，不用于普通燃料/属性行为观察。
   defp cache_tick(w) do
-    send(w,:thermal_commit)
+    send(w, :thermal_commit)
     :sys.get_state(w)
   end
 
@@ -211,7 +211,7 @@ defmodule VoxelRegion.ThermalBatchTest do
       {:call_count, calls} = :erlang.trace_info(mfa, :call_count)
       {:call_count, fast_calls} = :erlang.trace_info(fast, :call_count)
       assert fast_calls > 0
-      assert calls + fast_calls in 1..2
+      assert (calls + fast_calls) in 1..2
       current = Map.fetch!(next.damage, Damage.key(row))
       assert current.temperature_kelvin == 273.15 and current.material == 20
 
@@ -268,7 +268,7 @@ defmodule VoxelRegion.ThermalBatchTest do
       {:call_count, calls} = :erlang.trace_info(mfa, :call_count)
       {:call_count, fast_calls} = :erlang.trace_info(fast, :call_count)
       assert fast_calls > 0
-      assert calls + fast_calls in 1..2
+      assert (calls + fast_calls) in 1..2
       assert Map.fetch!(next.thermal_work.geometry, {1, 0, 0}) == []
 
       assert Enum.any?(next.thermal_work.ordered, fn {key, _} ->
@@ -277,9 +277,13 @@ defmodule VoxelRegion.ThermalBatchTest do
 
       # 对正常派生的实际节点，比较旧十个 50ms 步与整批结果；不构造第二份 World。
       ordered = next.thermal_work.ordered
+
       # 参考接触按 ThermalGeometry.contacts/1 与节点次序独立编号，不读取被测的原生热域。
       indices = ordered |> Enum.with_index() |> Map.new(fn {{key, _}, i} -> {key, i} end)
-      edges = for {a, b, g} <- ThermalGeometry.contacts(Map.new(ordered)), do: {indices[a], indices[b], g}
+
+      edges =
+        for {a, b, g} <- ThermalGeometry.contacts(Map.new(ordered)),
+            do: {indices[a], indices[b], g}
 
       input =
         Enum.map(ordered, fn {_, n} ->
@@ -298,7 +302,8 @@ defmodule VoxelRegion.ThermalBatchTest do
               293.15,
               0.1,
               0.00001,
-              0.05, {[], []}
+              0.05,
+              {[], []}
             )
 
           nodes =
@@ -381,7 +386,15 @@ defmodule VoxelRegion.ThermalBatchTest do
       phase = {energy, 1.0, 273.15, 1000.0, 100.0, Phase.liquid?(material)}
 
       {_, [{temperature, hp, _, enthalpy}], _, _} =
-        ThermalNative.advance([{node, {nil, phase, false}}], [], ambient, 10.0, 0.01, 0.5, {[], []})
+        ThermalNative.advance(
+          [{node, {nil, phase, false}}],
+          [],
+          ambient,
+          10.0,
+          0.01,
+          0.5,
+          {[], []}
+        )
 
       current = Phase.material(material, enthalpy, 1.0, properties)
       assert current == expected_material
@@ -435,8 +448,12 @@ defmodule VoxelRegion.ThermalBatchTest do
     node = {400.0, 100.0, 100.0, 1000.0, 1.0, 310.0, 0.0, 0.0, 0.0, true}
 
     for control <- [{399.0, nil, false}, {nil, nil, true}] do
-      {done, result, _, _} = ThermalNative.advance([{node, control}], [], 293.15, 0.0, 0.01, 0.5, {[], []})
-      {old_done, old_result, _, _} = ThermalNative.advance([node], [], 293.15, 0.0, 0.01, 0.05, {[], []})
+      {done, result, _, _} =
+        ThermalNative.advance([{node, control}], [], 293.15, 0.0, 0.01, 0.5, {[], []})
+
+      {old_done, old_result, _, _} =
+        ThermalNative.advance([node], [], 293.15, 0.0, 0.01, 0.05, {[], []})
+
       assert done == old_done
       assert result == old_result
     end
@@ -444,7 +461,15 @@ defmodule VoxelRegion.ThermalBatchTest do
     dying = put_elem(node, 1, 0.001)
 
     assert {0.05, [{400.0, 0.0, 0.0}], 0.0, 0.0} =
-             ThermalNative.advance([{dying, {nil, nil, false}}], [], 293.15, 0.0, 0.01, 0.5, {[], []})
+             ThermalNative.advance(
+               [{dying, {nil, nil, false}}],
+               [],
+               293.15,
+               0.0,
+               0.01,
+               0.5,
+               {[], []}
+             )
   end
 
   test "未到点燃或损伤阈值的共享节点不打断批次" do
@@ -462,7 +487,15 @@ defmodule VoxelRegion.ThermalBatchTest do
     phase = {2000.0, 1.0, 273.15, 1000.0, 100.0, false}
 
     assert {0.05, [{273.15, 100.0, 0.0, 2000.0}], 0.0, 0.0} =
-             ThermalNative.advance([{node, {nil, phase, false}}], [], 293.15, 0.0, 0.01, 0.5, {[], []})
+             ThermalNative.advance(
+               [{node, {nil, phase, false}}],
+               [],
+               293.15,
+               0.0,
+               0.01,
+               0.5,
+               {[], []}
+             )
   end
 
   test "融冻显热、潜热与完成事件按有限源解析热量守恒" do
@@ -492,6 +525,7 @@ defmodule VoxelRegion.ThermalBatchTest do
       # 只测试：无接触/环境，半秒有限供热为P×t；固/液身份由World在事件后替换。
       expected_q = power * 0.5
       expected_energy = energy + expected_q
+
       expected_temperature =
         if liquid,
           do: 273.15 + max(0.0, expected_energy - 100.0) / 5.0,
@@ -524,7 +558,15 @@ defmodule VoxelRegion.ThermalBatchTest do
     phase = {energy, 0.5, 273.15, 100.0, 10.0, liquid}
 
     {done, [{t, hp, left, next_energy}], dq, da} =
-      ThermalNative.advance([{node, {nil, phase, false}}], [], 293.15, 0.0, 0.01, remaining, {[], []})
+      ThermalNative.advance(
+        [{node, {nil, phase, false}}],
+        [],
+        293.15,
+        0.0,
+        0.01,
+        remaining,
+        {[], []}
+      )
 
     next = node |> put_elem(0, t) |> put_elem(1, hp) |> put_elem(8, left)
     phase_batch(next, next_energy, liquid, remaining - done, q + dq, air + da, calls + 1)

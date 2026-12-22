@@ -40,8 +40,11 @@ defmodule VoxelRegion.ClimateZoneWorldTest do
 
       cells =
         if level == 0 and region == {0, 0, 0} do
-          for lz <- 0..(@extent - 1), ly <- 0..(@extent - 1), lx <- 0..(@extent - 1), into: <<>>,
-            do: <<Map.get(natural, {lx - 1, ly - 1, lz - 1}, 0)::16-little>>
+          for lz <- 0..(@extent - 1),
+              ly <- 0..(@extent - 1),
+              lx <- 0..(@extent - 1),
+              into: <<>>,
+              do: <<Map.get(natural, {lx - 1, ly - 1, lz - 1}, 0)::16-little>>
         else
           :binary.copy(<<0, 0>>, @extent * @extent * @extent)
         end
@@ -56,7 +59,12 @@ defmodule VoxelRegion.ClimateZoneWorldTest do
     root = Path.join(System.tmp_dir!(), "climate_#{System.unique_integer([:positive])}")
     File.mkdir_p!(root)
     on_exit(fn -> File.rm_rf!(root) end)
-    File.cp!(Path.join([@fixtures, "combustion", @catalog <> ".json"]), Path.join(root, "properties.json"))
+
+    File.cp!(
+      Path.join([@fixtures, "combustion", @catalog <> ".json"]),
+      Path.join(root, "properties.json")
+    )
+
     %{root: root}
   end
 
@@ -64,20 +72,50 @@ defmodule VoxelRegion.ClimateZoneWorldTest do
     dir = Path.join(c.root, "#{name}")
     File.mkdir_p!(dir)
     File.write!(Path.join(dir, "natural.term"), :erlang.term_to_binary(Map.new(natural)))
-    opts = Keyword.merge([world_profile: VoxelRegion.TestSupport.isolated_profile(), source: NaturalSource, log: Log, root: dir, observer: self(), name: nil,
-      property_catalog_path: Path.join(c.root, "properties.json")], opts)
+
+    opts =
+      Keyword.merge(
+        [
+          world_profile: VoxelRegion.TestSupport.isolated_profile(),
+          source: NaturalSource,
+          log: Log,
+          root: dir,
+          observer: self(),
+          name: nil,
+          property_catalog_path: Path.join(c.root, "properties.json")
+        ],
+        opts
+      )
+
     start_supervised!({World, opts}, id: name)
   end
 
   # Test-only 热脉冲环境：有限源 power_w × energy_j 装在 source_macro 宏格。
   defp pulse(c, name, env) do
     path = Path.join(c.root, "#{name}-pulse.json")
-    File.write!(path, Jason.encode!(Map.merge(%{classification: "Test-only", environment_w_per_m2_k: 10.0,
-      ambient_kelvin: @warm, tolerance_kelvin: 1.0, emissivity: 0.9, view_range_cells: 8}, env)))
+
+    File.write!(
+      path,
+      Jason.encode!(
+        Map.merge(
+          %{
+            classification: "Test-only",
+            environment_w_per_m2_k: 10.0,
+            ambient_kelvin: @warm,
+            tolerance_kelvin: 1.0,
+            emissivity: 0.9,
+            view_range_cells: 8
+          },
+          env
+        )
+      )
+    )
+
     path
   end
 
   defp zone({x0, z0}, {x1, z1}, k), do: %{min: [x0, z0], max: [x1, z1], ambient_kelvin: k}
+
   # @box 以宏格计（模拟窗口）；观察快照的 box 以 tile 计，取覆盖 @box 的 tile 范围。
   defp tiles, do: VoxelRegion.TestSupport.tiles(@box)
   defp observe(w), do: VoxelRegion.TestSupport.observe(w, [], tiles())
@@ -99,28 +137,66 @@ defmodule VoxelRegion.ClimateZoneWorldTest do
   # 冻结样本：去掉事务序号，按键排序的属性行 + 热账（不含配置）。
   defp digest(s) do
     path = Path.join([@fixtures, "combustion", @catalog <> ".json"])
-    identity = {VoxelRegion.TestSupport.catalog_digest(path), Base.decode16!(@catalog, case: :lower)}
-    assert VoxelRegion.Damage.load(path).source_digest == elem(identity,1)
-    rows = s.damage |> Enum.sort() |> Enum.map(fn {k, r} -> {k, Map.drop(VoxelRegion.TestSupport.historical_row(r, identity), [:seq, :request_id])} end)
+
+    identity =
+      {VoxelRegion.TestSupport.catalog_digest(path), Base.decode16!(@catalog, case: :lower)}
+
+    assert VoxelRegion.Damage.load(path).source_digest == elem(identity, 1)
+
+    rows =
+      s.damage
+      |> Enum.sort()
+      |> Enum.map(fn {k, r} ->
+        {k, Map.drop(VoxelRegion.TestSupport.historical_row(r, identity), [:seq, :request_id])}
+      end)
+
     ledger = Map.drop(s.thermal, [:sources])
-    Base.encode16(:crypto.hash(:sha256, :erlang.term_to_binary({rows, ledger}, [:deterministic])), case: :lower)
+
+    Base.encode16(:crypto.hash(:sha256, :erlang.term_to_binary({rows, ledger}, [:deterministic])),
+      case: :lower
+    )
   end
 
   # 眼睛射线查询一格的属性行（正式 tool_intent 只读查询），眼睛在格正上方 2.5 m。
   defp query(w, {x, y, z}) do
     eye = {x + 0.5, y + 2.5, z + 0.5}
-    a = %{cid: 1001, gate: self(), identity: make_ref(), refresh: &Actor.tool_context/2, eye: eye, tick_us: 16_667}
+
+    a = %{
+      cid: 1001,
+      gate: self(),
+      identity: make_ref(),
+      refresh: &Actor.tool_context/2,
+      eye: eye,
+      tick_us: 16_667
+    }
+
     a = Map.put(a, :player, start_supervised!({Actor, a}, id: make_ref()))
     seq = System.unique_integer([:positive, :monotonic])
-    {:ok, row} = World.tool_intent(w, a, %{request_id: seq, client_intent_seq: seq, logical_scene_id: 1, action: 0,
-      tool_id: 1, direction: {0.0, -1.0, 0.0}, micro: {0, 0, 0}, granularity: 0, incarnation: 0, owner: {0, 0},
-      material: 0})
+
+    {:ok, row} =
+      World.tool_intent(w, a, %{
+        request_id: seq,
+        client_intent_seq: seq,
+        logical_scene_id: 1,
+        action: 0,
+        tool_id: 1,
+        direction: {0.0, -1.0, 0.0},
+        micro: {0, 0, 0},
+        granularity: 0,
+        incarnation: 0,
+        owner: {0, 0},
+        material: 0
+      })
+
     row
   end
 
   # 场景 A：石板 y=4（x,z ∈ 5..11），源格 (8,4,8)，其上木 (7,5,8)、冰 (9,5,8)；ε 0.9、容差 1 K、20 kW × 200 kJ。
   defp slab_pulse(c, name, extra) do
-    natural = (for x <- 5..11, z <- 5..11, do: {{x, 4, z}, @stone}) ++ [{{7, 5, 8}, @wood}, {{9, 5, 8}, @ice}]
+    natural =
+      for(x <- 5..11, z <- 5..11, do: {{x, 4, z}, @stone}) ++
+        [{{7, 5, 8}, @wood}, {{9, 5, 8}, @ice}]
+
     w = start(c, name, natural)
     :ok = VoxelRegion.TestSupport.activate_simulation(w, @box)
     env = Map.merge(%{source_macro: [8, 4, 8], power_w: 20_000.0, energy_j: 200_000.0}, extra)
@@ -137,6 +213,7 @@ defmodule VoxelRegion.ClimateZoneWorldTest do
     assert digest(plain) == @master_digest
     far = slab_pulse(c, :far, %{climate_zones: [zone({100, 100}, {120, 120}, @cold)]})
     assert digest(far) == @master_digest
+
     # 样本非平凡：源格与邻格有温度行、木格被辐射/导热触及；暖环境下天然冰（273.15 K ≠ 293.15 K）保持静止、无行。
     assert at(plain, {8, 4, 8}) && at(plain, {7, 5, 8})
     assert at(plain, {9, 5, 8}) == nil
@@ -148,8 +225,16 @@ defmodule VoxelRegion.ClimateZoneWorldTest do
   test "寒区孤立石格：从区温 248.15 K 起热，按手算指数律回落到区温并在 t* 落定；热账相对区温闭合", c do
     w = start(c, :lumped, [{{8, 8, 8}, @stone}])
     :ok = VoxelRegion.TestSupport.activate_simulation(w, @box)
-    env = %{tolerance_kelvin: 0.01, emissivity: 0.0, source_macro: [8, 8, 8], power_w: 1000.0, energy_j: 10_000.0,
-      climate_zones: [zone({0, 0}, {63, 63}, @cold)]}
+
+    env = %{
+      tolerance_kelvin: 0.01,
+      emissivity: 0.0,
+      source_macro: [8, 8, 8],
+      power_w: 1000.0,
+      energy_j: 10_000.0,
+      climate_zones: [zone({0, 0}, {63, 63}, @cold)]
+    }
+
     :ok = World.thermal_experiment(w, pulse(c, :lumped, env))
     tau = @stone_c / 60.0
     peak = 1000.0 / 60.0 * (1 - :math.exp(-10.0 / tau))
@@ -168,19 +253,29 @@ defmodule VoxelRegion.ClimateZoneWorldTest do
     stone = at(settled, {8, 8, 8})
     assert stone.temperature_kelvin - @cold <= 0.01 and stone.temperature_kelvin > @cold
     assert_in_delta settled.thermal.supplied_j, 10_000.0, 1.0e-6
+
     assert_in_delta settled.thermal.supplied_j + settled.thermal.environment_j,
-      @stone_c * (stone.temperature_kelvin - @cold), 1.0e-3
+                    @stone_c * (stone.temperature_kelvin - @cold),
+                    1.0e-3
   end
 
   # 寒区天然冰默认焓 = C·(248.15 − 273.15) = −48 250 000 J/格 → 温度 248.15 K = 区温：静止，可作邻居入域（暖区同一块冰
   # 会被排除，见 thermal_static_phase_test）。脉冲 200 kJ 远小于把冰升到 273.15 K 所需 48.25 MJ，冰保持固态。
   test "寒区天然冰：默认在区温、作为邻居入域吸热、始终是冰，落定后回到区温 ±1 K；热账（显热 + 相态焓）闭合", c do
-    natural = (for x <- 5..11, z <- 5..11, do: {{x, 4, z}, @stone}) ++
-      [{{8, 5, 8}, @ice}, {{9, 5, 8}, @ice}, {{11, 5, 11}, @ice}]
+    natural =
+      for(x <- 5..11, z <- 5..11, do: {{x, 4, z}, @stone}) ++
+        [{{8, 5, 8}, @ice}, {{9, 5, 8}, @ice}, {{11, 5, 11}, @ice}]
+
     w = start(c, :ice, natural)
     :ok = VoxelRegion.TestSupport.activate_simulation(w, @box)
-    env = %{source_macro: [8, 4, 8], power_w: 20_000.0, energy_j: 200_000.0,
-      climate_zones: [zone({0, 0}, {63, 63}, @cold)]}
+
+    env = %{
+      source_macro: [8, 4, 8],
+      power_w: 20_000.0,
+      energy_j: 200_000.0,
+      climate_zones: [zone({0, 0}, {63, 63}, @cold)]
+    }
+
     :ok = World.thermal_experiment(w, pulse(c, :ice, env))
 
     untouched = query(w, {11, 5, 11})
@@ -191,7 +286,11 @@ defmodule VoxelRegion.ClimateZoneWorldTest do
     {settled, trail} = run_until(w, 20_000.0)
     refute settled.thermal.active
 
-    for s <- trail, cell <- [{8, 5, 8}, {9, 5, 8}], row = at(s, cell), do: assert(row.material == @ice)
+    for s <- trail,
+        cell <- [{8, 5, 8}, {9, 5, 8}],
+        row = at(s, cell),
+        do: assert(row.material == @ice)
+
     ice = at(settled, {8, 5, 8})
     assert ice.phase_energy_j > -48_250_000.0
     assert ice.temperature_kelvin < 273.15 and abs(ice.temperature_kelvin - @cold) <= 1.0
@@ -215,14 +314,25 @@ defmodule VoxelRegion.ClimateZoneWorldTest do
     natural = for x <- 4..12, do: {{x, 4, 8}, @stone}
     w = start(c, :boundary, natural)
     :ok = VoxelRegion.TestSupport.activate_simulation(w, @box)
-    env = %{source_macro: [8, 4, 8], power_w: 20_000.0, energy_j: 200_000.0,
-      climate_zones: [zone({0, 0}, {7, 63}, @cold)]}
+
+    env = %{
+      source_macro: [8, 4, 8],
+      power_w: 20_000.0,
+      energy_j: 200_000.0,
+      climate_zones: [zone({0, 0}, {7, 63}, @cold)]
+    }
+
     :ok = World.thermal_experiment(w, pulse(c, :boundary, env))
     {settled, trail} = run_until(w, 20_000.0)
 
     refute settled.thermal.active
     for s <- trail, row <- rows(s), do: assert(elem(Damage.macro(row), 0) >= 8)
-    assert Enum.any?(trail, &(at(&1, {9, 4, 8}) && at(&1, {9, 4, 8}).temperature_kelvin > @warm + 1.0))
+
+    assert Enum.any?(
+             trail,
+             &(at(&1, {9, 4, 8}) && at(&1, {9, 4, 8}).temperature_kelvin > @warm + 1.0)
+           )
+
     for row <- rows(settled), do: assert(abs(row.temperature_kelvin - @warm) <= 1.0)
   end
 
@@ -230,22 +340,45 @@ defmodule VoxelRegion.ClimateZoneWorldTest do
     natural = [{{6, 8, 8}, @stone}, {{8, 8, 8}, @stone}, {{10, 8, 8}, @stone}]
     w = start(c, :radiation, natural)
     :ok = VoxelRegion.TestSupport.activate_simulation(w, @box)
-    env = %{source_macro: [8, 8, 8], power_w: 50_000.0, energy_j: 1_000_000.0,
-      climate_zones: [zone({0, 0}, {7, 63}, @cold)]}
+
+    env = %{
+      source_macro: [8, 8, 8],
+      power_w: 50_000.0,
+      energy_j: 1_000_000.0,
+      climate_zones: [zone({0, 0}, {7, 63}, @cold)]
+    }
+
     :ok = World.thermal_experiment(w, pulse(c, :radiation, env))
     {settled, trail} = run_until(w, 20_000.0)
 
     refute settled.thermal.active
     for s <- trail, do: assert(at(s, {6, 8, 8}) == nil)
-    assert Enum.any?(trail, &(at(&1, {10, 8, 8}) && at(&1, {10, 8, 8}).temperature_kelvin > @warm))
+
+    assert Enum.any?(
+             trail,
+             &(at(&1, {10, 8, 8}) && at(&1, {10, 8, 8}).temperature_kelvin > @warm)
+           )
   end
 
   # 生产热环境资产形态：气候区写在 environment.json（DA_ThermalEnvironment 发布）；资产是唯一来源，冷重启以资产为准。
   test "资产气候区：未记录格按所在区取默认温度，快照带同一份区表；站在区温地面无鞋底接触；资产去掉气候区后冷重启即恢复", c do
     zones = [%{"min" => [0, 0], "max" => [7, 63], "ambient_kelvin" => @cold, "wind_mps" => 5.0}]
     env = Path.join(c.root, "environment.json")
-    File.write!(env, Jason.encode!(%{classification: "Global system", ambient_kelvin: @warm, environment_w_per_m2_k: 10,
-      tolerance_kelvin: 1, emissivity: 0.9, view_range_cells: 8, circuit_min_power_w: 1.0, climate_zones: zones}))
+
+    File.write!(
+      env,
+      Jason.encode!(%{
+        classification: "Global system",
+        ambient_kelvin: @warm,
+        environment_w_per_m2_k: 10,
+        tolerance_kelvin: 1,
+        emissivity: 0.9,
+        view_range_cells: 8,
+        circuit_min_power_w: 1.0,
+        climate_zones: zones
+      })
+    )
+
     natural = for x <- 4..12, z <- 6..10, do: {{x, 4, z}, @stone}
     w = start(c, :asset, natural, thermal_environment_path: env)
     :ok = VoxelRegion.TestSupport.activate_simulation(w, @box)
@@ -255,18 +388,48 @@ defmodule VoxelRegion.ClimateZoneWorldTest do
     assert World.simulation_snapshot(w, [], tiles()).property_context.climate_zones == zones
 
     # 身体脚踩寒区石（区温 248.15 K）：与环境无温差，不进内核；若按全局 293.15 K 判据会是 45 K 温差的接触。
-    send(w, {:body_contact, 1001, self(), %{feet: {6.5, 5.0, 8.5}, height: 1.8, radius: 0.3, skin_k: 307.15,
-      capacity: 24_430.0, area: 1.8, tissue_k: 307.15, tissue_capacity: 209.4, tissue_g: 0.378207}})
+    send(
+      w,
+      {:body_contact, 1001, self(),
+       %{
+         feet: {6.5, 5.0, 8.5},
+         height: 1.8,
+         radius: 0.3,
+         skin_k: 307.15,
+         capacity: 24_430.0,
+         area: 1.8,
+         tissue_k: 307.15,
+         tissue_capacity: 209.4,
+         tissue_g: 0.378207
+       }}
+    )
+
     send(w, :thermal_commit)
     _ = observe(w)
     refute_received {:body_heat, _}
 
     :ok = stop_supervised(:asset)
-    File.write!(env, Jason.encode!(%{classification: "Global system", ambient_kelvin: @warm, environment_w_per_m2_k: 10,
-      tolerance_kelvin: 1, emissivity: 0.9, view_range_cells: 8, circuit_min_power_w: 1.0}))
+
+    File.write!(
+      env,
+      Jason.encode!(%{
+        classification: "Global system",
+        ambient_kelvin: @warm,
+        environment_w_per_m2_k: 10,
+        tolerance_kelvin: 1,
+        emissivity: 0.9,
+        view_range_cells: 8,
+        circuit_min_power_w: 1.0
+      })
+    )
+
     w = start(c, :asset, natural, thermal_environment_path: env)
     assert_in_delta query(w, {6, 4, 8}).temperature_kelvin, @warm, 1.0e-9
-    refute Map.has_key?(World.simulation_snapshot(w, [], tiles()).property_context, :climate_zones)
+
+    refute Map.has_key?(
+             World.simulation_snapshot(w, [], tiles()).property_context,
+             :climate_zones
+           )
   end
 
   # 气候变化通知（VoxelRegion.Climate 契约 2 / 4）：暖世界里热脉冲落定后，石板留下在 293.15 K ± 1 K 的温度行、热模拟静止；
@@ -274,14 +437,28 @@ defmodule VoxelRegion.ClimateZoneWorldTest do
   # 若重启只沿用存档的“静止”标志，热提交不运行，行永远停在旧温度。
   test "冷重启新加寒区：旧温度行重新入活动集合、回落到区温 ±1 K 后落定", c do
     env = Path.join(c.root, "environment-restart.json")
-    base = %{classification: "Global system", ambient_kelvin: @warm, environment_w_per_m2_k: 10, tolerance_kelvin: 1,
-      emissivity: 0.9, view_range_cells: 8, circuit_min_power_w: 1.0}
+
+    base = %{
+      classification: "Global system",
+      ambient_kelvin: @warm,
+      environment_w_per_m2_k: 10,
+      tolerance_kelvin: 1,
+      emissivity: 0.9,
+      view_range_cells: 8,
+      circuit_min_power_w: 1.0
+    }
+
     File.write!(env, Jason.encode!(base))
     natural = for x <- 5..11, z <- 5..11, do: {{x, 4, z}, @stone}
     w = start(c, :restart, natural, thermal_environment_path: env)
     :ok = VoxelRegion.TestSupport.activate_simulation(w, @box)
-    :ok = World.thermal_experiment(w, pulse(c, :restart, %{source_macro: [8, 4, 8], power_w: 20_000.0,
-      energy_j: 200_000.0}))
+
+    :ok =
+      World.thermal_experiment(
+        w,
+        pulse(c, :restart, %{source_macro: [8, 4, 8], power_w: 20_000.0, energy_j: 200_000.0})
+      )
+
     {warm, _} = run_until(w, 20_000.0)
     refute warm.thermal.active
     warm_rows = for row <- rows(warm), do: row
@@ -289,7 +466,12 @@ defmodule VoxelRegion.ClimateZoneWorldTest do
     for row <- warm_rows, do: assert(abs(row.temperature_kelvin - @warm) <= 1.0)
 
     :ok = stop_supervised(:restart)
-    File.write!(env, Jason.encode!(Map.put(base, :climate_zones, [zone({0, 0}, {63, 63}, @cold)])))
+
+    File.write!(
+      env,
+      Jason.encode!(Map.put(base, :climate_zones, [zone({0, 0}, {63, 63}, @cold)]))
+    )
+
     w = start(c, :restart, natural, thermal_environment_path: env)
     restarted = observe(w)
     assert restarted.thermal.active

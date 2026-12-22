@@ -88,7 +88,7 @@ defmodule VoxelRegion.PhaseWorldTest do
     @tag :empty_inventory
     @tag :database_metadata
     @tag :checkpoint_thermal
-  @tag :local_assets
+    @tag :local_assets
     test "#{trigger} checkpoint waits for natural thermal commit and preserves property suffix",
          c do
       assert {:ok, _} = World.apply_edit(c.w, {63, 1, 2}, 16)
@@ -367,7 +367,11 @@ defmodule VoxelRegion.PhaseWorldTest do
       liquid_bounds: {{62, 0, 1}, {66, 4, 4}}
     ]
 
-    opts = if context[:local_assets], do: Keyword.put(opts, :world_profile, VoxelRegion.TestSupport.isolated_profile()), else: opts
+    opts =
+      if context[:local_assets],
+        do: Keyword.put(opts, :world_profile, VoxelRegion.TestSupport.isolated_profile()),
+        else: opts
+
     w = start_supervised!({World, opts})
     :ok = VoxelRegion.TestSupport.activate_simulation(w, opts[:liquid_bounds])
 
@@ -1160,6 +1164,7 @@ defmodule VoxelRegion.PhaseWorldTest do
        c do
     micro_id = macro_prefab(c, 20, :micro)
     macro_id = macro_prefab(c, 20)
+
     # Phase 3：512 颗相变微格启用局部破坏（g=1）；先敲损 1 颗宏格至 78 HP，替换成 512 颗微格再换回宏格，验证总血量与焓严守不修血不造热。
     assert {:ok, macro_birth_0} = World.place_prefab(c.w, macro_id, {63 * 8, 8, 16}, 0)
     assert {:ok, _} = operate(c, 19, 1)

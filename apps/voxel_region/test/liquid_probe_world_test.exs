@@ -49,7 +49,8 @@ defmodule VoxelRegion.LiquidProbeWorldTest do
     File.mkdir_p!(prefab)
 
     opts = [
-      world_profile: VoxelRegion.TestSupport.isolated_profile(), source: Source,
+      world_profile: VoxelRegion.TestSupport.isolated_profile(),
+      source: Source,
       log: Log,
       root: root,
       observer: self(),

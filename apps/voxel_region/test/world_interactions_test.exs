@@ -5,7 +5,12 @@ defmodule VoxelRegion.WorldInteractionsTest do
   alias VoxelRegion.TestSupport.{Source, Actor, Log}
 
   setup context do
-    if context[:database], do: (MmoTest.Database.start!(); DataService.Voxel.OverlayLogStore.reset())
+    if context[:database],
+      do:
+        (
+          MmoTest.Database.start!()
+          DataService.Voxel.OverlayLogStore.reset()
+        )
 
     root =
       Path.join(
@@ -47,7 +52,8 @@ defmodule VoxelRegion.WorldInteractionsTest do
     )
 
     opts = [
-      world_profile: VoxelRegion.TestSupport.isolated_profile(), source: Source,
+      world_profile: VoxelRegion.TestSupport.isolated_profile(),
+      source: Source,
       log: Log,
       root: root,
       observer: self(),
@@ -141,10 +147,30 @@ defmodule VoxelRegion.WorldInteractionsTest do
 
     # 散格：没有所属实例（instance / anchor 为 nil，也就谈不上“整座被移除”）。
     assert [
-             %{seq: 2, actor: 1001, kind: :build, cell: {1, 1, 2}, material: 19, placed_by: nil, prefab: nil,
-               instance: nil, anchor: nil, instance_removed: false},
-             %{seq: 3, actor: 2002, kind: :damage, cell: {1, 1, 2}, material: 19, placed_by: 1001, prefab: nil,
-               instance: nil, anchor: nil, instance_removed: false}
+             %{
+               seq: 2,
+               actor: 1001,
+               kind: :build,
+               cell: {1, 1, 2},
+               material: 19,
+               placed_by: nil,
+               prefab: nil,
+               instance: nil,
+               anchor: nil,
+               instance_removed: false
+             },
+             %{
+               seq: 3,
+               actor: 2002,
+               kind: :damage,
+               cell: {1, 1, 2},
+               material: 19,
+               placed_by: 1001,
+               prefab: nil,
+               instance: nil,
+               anchor: nil,
+               instance_removed: false
+             }
            ] = result.events
 
     assert Enum.all?(result.events, &is_integer(&1.at_ms))
@@ -159,8 +185,16 @@ defmodule VoxelRegion.WorldInteractionsTest do
   # 事件记的是整体放下的根实例（小屋）的定义与身份，不是子实例（门）的。实例身份 = {放下它的事务序号, 节点序}，根是 0
   # （同 prefab_macro_world_test）。锚点微格 (8, 8, 16) / 8 = 宏格 (1, 1, 2)。
   # 打一下没毁 → :damage，小屋还在；再拆掉门这个叶子构件 → :destroy，门没了但根（小屋）还有自己那一格，仍在。
-  test "damage and dismantling a leaf of a placed prefab record the root instance, which remains", c do
-    door = VoxelRegion.Prefab.encode(%{cells: [], macro_cells: [{{0, 0, 0}, 19}], children: [], attachments: []})
+  test "damage and dismantling a leaf of a placed prefab record the root instance, which remains",
+       c do
+    door =
+      VoxelRegion.Prefab.encode(%{
+        cells: [],
+        macro_cells: [{{0, 0, 0}, 19}],
+        children: [],
+        attachments: []
+      })
+
     assert {:ok, door_id} = World.publish_prefab(c.world, c.actor, door, "door")
 
     hut =
@@ -190,11 +224,29 @@ defmodule VoxelRegion.WorldInteractionsTest do
 
     assert {:ok, %{events: [damage, destroy]}} = World.interactions_since(c.world, placed)
 
-    assert %{actor: 2002, kind: :damage, cell: {1, 1, 2}, material: 19, placed_by: 1001, prefab: ^hut_id,
-             instance: {^placed, 0}, anchor: {1, 1, 2}, instance_removed: false} = damage
+    assert %{
+             actor: 2002,
+             kind: :damage,
+             cell: {1, 1, 2},
+             material: 19,
+             placed_by: 1001,
+             prefab: ^hut_id,
+             instance: {^placed, 0},
+             anchor: {1, 1, 2},
+             instance_removed: false
+           } = damage
 
-    assert %{actor: 2002, kind: :destroy, cell: {1, 1, 2}, material: 19, placed_by: 1001, prefab: ^hut_id,
-             instance: {^placed, 0}, anchor: {1, 1, 2}, instance_removed: false} = destroy
+    assert %{
+             actor: 2002,
+             kind: :destroy,
+             cell: {1, 1, 2},
+             material: 19,
+             placed_by: 1001,
+             prefab: ^hut_id,
+             instance: {^placed, 0},
+             anchor: {1, 1, 2},
+             instance_removed: false
+           } = destroy
 
     # 与事件同一判据的现查：小屋只剩自己那一格。
     assert {:ok, [{1, 2, 2}]} = World.instance_cells(c.world, {placed, 0})
@@ -208,7 +260,14 @@ defmodule VoxelRegion.WorldInteractionsTest do
   # （所属建筑按提交后取；placed_by 仍是提交前的空槽 nil）；另一角色对它拆卸（action 2，拆下整个叶子构件，
   # S1-C 实跑走的就是这条）→ 根实例没了。
   test "dismantling the only component of a placed prefab removes the whole building", c do
-    hut = VoxelRegion.Prefab.encode(%{cells: [{{0, 0, 0}, 19}], macro_cells: [], children: [], attachments: []})
+    hut =
+      VoxelRegion.Prefab.encode(%{
+        cells: [{{0, 0, 0}, 19}],
+        macro_cells: [],
+        children: [],
+        attachments: []
+      })
+
     assert {:ok, hut_id} = World.publish_prefab(c.world, c.actor, hut, "small hut")
     assert {:ok, _} = World.material_supply(c.world, 1001, "finite-author-sample", %{19 => 1024})
     assert {:ok, %{cursor: before}} = World.interactions_since(c.world, nil)
@@ -224,11 +283,30 @@ defmodule VoxelRegion.WorldInteractionsTest do
     assert {:ok, _} = hit(%{c | actor: other_actor(c)}, 2, 2)
     assert {:ok, %{events: [build, destroy]}} = World.interactions_since(c.world, before)
 
-    assert %{seq: ^placed, actor: 1001, kind: :build, cell: {1, 1, 2}, material: 19, placed_by: nil, prefab: ^hut_id,
-             instance: {^placed, 0}, anchor: {1, 1, 2}, instance_removed: false} = build
+    assert %{
+             seq: ^placed,
+             actor: 1001,
+             kind: :build,
+             cell: {1, 1, 2},
+             material: 19,
+             placed_by: nil,
+             prefab: ^hut_id,
+             instance: {^placed, 0},
+             anchor: {1, 1, 2},
+             instance_removed: false
+           } = build
 
-    assert %{actor: 2002, kind: :destroy, cell: {1, 1, 2}, material: 19, placed_by: 1001, prefab: ^hut_id,
-             instance: {^placed, 0}, anchor: {1, 1, 2}, instance_removed: true} = destroy
+    assert %{
+             actor: 2002,
+             kind: :destroy,
+             cell: {1, 1, 2},
+             material: 19,
+             placed_by: 1001,
+             prefab: ^hut_id,
+             instance: {^placed, 0},
+             anchor: {1, 1, 2},
+             instance_removed: true
+           } = destroy
 
     assert {:error, :instance_not_found} = World.instance_cells(c.world, {placed, 0})
   end
@@ -274,6 +352,7 @@ defmodule VoxelRegion.WorldInteractionsTest do
     assert {:ok, _} = World.apply_edit(c.world, {1, 1, 2}, 19)
     for n <- 1..513, do: assert({:ok, _} = hit(c, n))
     assert {:error, {:interaction_gap, 3}} = World.interactions_since(c.world, 0)
+
     assert {:ok, %{events: events, cursor: 514, world_id: world_id} = batch} =
              World.interactions_since(c.world, 2)
 
@@ -282,7 +361,13 @@ defmodule VoxelRegion.WorldInteractionsTest do
     assert List.last(events).seq == 514
     assert {:ok, ^batch} = World.interactions_since(c.world, 2, world_id)
 
-    assert {:ok, %{events: ^events, cursor: 514, world_id: ^world_id, gap: %{from_cursor: 0, oldest_seq: 3}}} =
+    assert {:ok,
+            %{
+              events: ^events,
+              cursor: 514,
+              world_id: ^world_id,
+              gap: %{from_cursor: 0, oldest_seq: 3}
+            }} =
              World.interactions_since(c.world, 0, world_id)
 
     assert {:error, :interaction_world_identity_mismatch} =
@@ -302,7 +387,13 @@ defmodule VoxelRegion.WorldInteractionsTest do
     assert {:error, {:interaction_gap, 3}} = World.interactions_since(world, 1)
     assert {:ok, %{events: ^events}} = World.interactions_since(world, 2)
 
-    assert {:ok, %{events: ^events, cursor: 514, world_id: ^world_id, gap: %{from_cursor: 1, oldest_seq: 3}}} =
+    assert {:ok,
+            %{
+              events: ^events,
+              cursor: 514,
+              world_id: ^world_id,
+              gap: %{from_cursor: 1, oldest_seq: 3}
+            }} =
              World.interactions_since(world, 1, world_id)
   end
 

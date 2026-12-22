@@ -21,7 +21,10 @@ defmodule VoxelRegion.World.Claims do
   # 工具意图作用的全部宏格：宏格本身、叶子构件的全部占用格、附件整件的足迹。
   def target_cells(state, %{granularity: 3} = t),
     do: Attachments.macros(attachment_slots(state, t.incarnation))
-  def target_cells(state, %{granularity: 2} = t), do: micro_owner_cells(state, MapSet.new([t.owner]))
+
+  def target_cells(state, %{granularity: 2} = t),
+    do: micro_owner_cells(state, MapSet.new([t.owner]))
+
   def target_cells(_state, t), do: [Damage.macro(t)]
 
   # 附件放置的足迹必须落在同一持有者内（玩法规则：不跨区域边界）；拆除只看现有整件足迹。能否写这些格由 Access 判定。
@@ -30,8 +33,10 @@ defmodule VoxelRegion.World.Claims do
       if r.action == 0,
         do: Attachments.macros(Attachments.footprint(r.kind, r.axis, r.anchor, r.size)),
         else: Attachments.macros(attachment_slots(state, r.id))
-    single = r.action != 0 or Protection.empty?(state.protection) or
-      length(Enum.uniq_by(cells, &Protection.holder(state.protection, &1))) <= 1
+
+    single =
+      r.action != 0 or Protection.empty?(state.protection) or
+        length(Enum.uniq_by(cells, &Protection.holder(state.protection, &1))) <= 1
 
     if single,
       do:
@@ -66,7 +71,15 @@ defmodule VoxelRegion.World.Claims do
         {x1, _, z1} = cell
         min = {min(x0, x1), min(z0, z1)}
         max = {max(x0, x1), max(z0, z1)}
-        region = %{holder: holder, min: min, max: max, created_seq: state.seq + 1, created_by: actor.cid}
+
+        region = %{
+          holder: holder,
+          min: min,
+          max: max,
+          created_seq: state.seq + 1,
+          created_by: actor.cid
+        }
+
         state = %{state | claim_corners: corners}
 
         cond do
@@ -88,12 +101,17 @@ defmodule VoxelRegion.World.Claims do
             {:reply, {:error, :region_occupied}, state}
 
           true ->
-            commit_protection(state, state, {:character, actor.cid}, %{{state.seq + 1, 1} => region})
+            commit_protection(state, state, {:character, actor.cid}, %{
+              {state.seq + 1, 1} => region
+            })
         end
 
       match?({_, %{holder: ^holder}}, Protection.region_at(p, cell)) ->
         {id, _} = Protection.region_at(p, cell)
-        commit_protection(state, %{state | claim_corners: corners}, {:character, actor.cid}, %{id => nil})
+
+        commit_protection(state, %{state | claim_corners: corners}, {:character, actor.cid}, %{
+          id => nil
+        })
 
       Protection.holder(p, cell) != nil ->
         {:reply, {:error, :region_overlap}, state}
@@ -103,7 +121,8 @@ defmodule VoxelRegion.World.Claims do
         {:reply, policy_error, state}
 
       true ->
-        {:reply, {:ok, state.seq}, %{state | claim_corners: Map.put(state.claim_corners, actor.player, cell)}}
+        {:reply, {:ok, state.seq},
+         %{state | claim_corners: Map.put(state.claim_corners, actor.player, cell)}}
     end
   end
 
@@ -122,7 +141,8 @@ defmodule VoxelRegion.World.Claims do
     with :ok <- validate_unit_list(units),
          {:ok, holder} <- resolve_unit_holder(actor, holder_kind),
          :ok <- check_unit_quota(state.protection, holder, holder_kind, length(units), opts),
-         {:ok, delta} <- build_unit_regions_delta(state, actor, holder, holder_kind, units, opts[:authorizer]) do
+         {:ok, delta} <-
+           build_unit_regions_delta(state, actor, holder, holder_kind, units, opts[:authorizer]) do
       commit_protection(before, state, Access.character_principal(actor), delta)
     else
       {:error, reason} -> {:reply, {:error, reason}, state}
@@ -259,7 +279,10 @@ defmodule VoxelRegion.World.Claims do
   defp check_unit_quota(protection, holder, holder_kind, add_count, opts) do
     existing = Protection.held(protection, holder)
     existing_count = length(existing)
-    existing_area = Enum.reduce(existing, 0, fn id, acc -> acc + Protection.area(protection.regions[id]) end)
+
+    existing_area =
+      Enum.reduce(existing, 0, fn id, acc -> acc + Protection.area(protection.regions[id]) end)
+
     add_area = add_count * SovereigntyContract.unit_area_m2()
 
     default_max_count =
@@ -370,9 +393,14 @@ defmodule VoxelRegion.World.Claims do
     foreign = &(&1 != nil and &1 != cid)
     placer = fn id -> state.instances |> Map.get(id, %{}) |> Map.get(:placed_by) end
 
-    Enum.any?(state.placed_by, fn {_, cells} -> Enum.any?(cells, fn {cell, by} -> foreign.(by) and inside.(cell) end) end) or
+    Enum.any?(state.placed_by, fn {_, cells} ->
+      Enum.any?(cells, fn {cell, by} -> foreign.(by) and inside.(cell) end)
+    end) or
       Enum.any?(state.macro_owners, fn {cell, id} -> inside.(cell) and foreign.(placer.(id)) end) or
-      Enum.any?(state.instances,fn {_,r}->Map.has_key?(r,:fine) and foreign.(r.placed_by) and Enum.any?(VoxelRegion.World.Fine.macros(r),inside) end) or
+      Enum.any?(state.instances, fn {_, r} ->
+        Map.has_key?(r, :fine) and foreign.(r.placed_by) and
+          Enum.any?(VoxelRegion.World.Fine.macros(r), inside)
+      end) or
       Enum.any?(state.refined, fn {cell, slots} ->
         inside.(cell) and Enum.any?(slots, fn {_, {_, id}} -> foreign.(placer.(id)) end)
       end)
@@ -382,7 +410,12 @@ defmodule VoxelRegion.World.Claims do
   def commit_protection(before, state, principal, delta) do
     next = %{state | seq: state.seq + 1, protection: Protection.apply(state.protection, delta)}
     rects = for {id, r} <- delta, r = r || before.protection.regions[id], do: r
-    wet = for {cell, _} <- next.liquid_units, Enum.any?(rects, &Protection.contains?(&1, cell, 1)), do: cell
+
+    wet =
+      for {cell, _} <- next.liquid_units,
+          Enum.any?(rects, &Protection.contains?(&1, cell, 1)),
+          do: cell
+
     next = next |> Thermal.rebuild_work() |> Liquids.wake_liquid(wet)
     txn = %{seq: next.seq, entries: [], coarse: [], protection: delta}
 
@@ -392,7 +425,11 @@ defmodule VoxelRegion.World.Claims do
         next = Log.remember_entry(next, txn)
         Observation.fanout(next, txn)
         next = Observation.fanout_canonical(next, txn, [], [], before)
-        Logger.info("voxel_protection seq=#{next.seq} changes=#{inspect(delta)} regions=#{map_size(next.protection.regions)}")
+
+        Logger.info(
+          "voxel_protection seq=#{next.seq} changes=#{inspect(delta)} regions=#{map_size(next.protection.regions)}"
+        )
+
         {:reply, {:ok, next.seq}, Liquids.schedule_liquid(next)}
 
       {:error, reason} ->
@@ -600,14 +637,16 @@ defmodule VoxelRegion.World.Claims do
   defp maybe_clear_box_to_baseline(state, {{x0, y0, z0}, {x1, y1, z1}}, true) do
     inside? = fn {x, y, z} -> x >= x0 and x < x1 and y >= y0 and y < y1 and z >= z0 and z < z1 end
 
-    if Enum.any?(state.instances,fn {_,r}-> Map.has_key?(r,:fine) and Enum.any?(VoxelRegion.World.Fine.macros(r),inside?) end) do
-      {:error,:fine_unsupported}
+    if Enum.any?(state.instances, fn {_, r} ->
+         Map.has_key?(r, :fine) and Enum.any?(VoxelRegion.World.Fine.macros(r), inside?)
+       end) do
+      {:error, :fine_unsupported}
     else
-      clear_ordinary_box(state,inside?)
+      clear_ordinary_box(state, inside?)
     end
   end
 
-  defp clear_ordinary_box(state,inside?) do
+  defp clear_ordinary_box(state, inside?) do
     # 收集盒内所有存在非基线改动的宏格与整棵实例树
     refined_cells = for {cell, _} <- state.refined, inside?.(cell), do: cell
     owner_cells = for {cell, _} <- state.macro_owners, inside?.(cell), do: cell
@@ -628,7 +667,11 @@ defmodule VoxelRegion.World.Claims do
     attach_cells = Attachments.macros(attach_slots)
 
     instance_owners =
-      for(cell <- refined_cells, {_, {_, owner}} <- RefinedSlots.to_map(state.refined[cell]), do: owner) ++
+      for(
+        cell <- refined_cells,
+        {_, {_, owner}} <- RefinedSlots.to_map(state.refined[cell]),
+        do: owner
+      ) ++
         for(cell <- owner_cells, do: state.macro_owners[cell])
 
     roots =
@@ -690,8 +733,10 @@ defmodule VoxelRegion.World.Claims do
 
     case decoded(state, 0, region) do
       {:ok, payload, next_state} ->
-        {MmoContracts.Voxel.Payload.value(payload, MmoContracts.Voxel.Payload.local(region, cell)),
-         next_state}
+        {MmoContracts.Voxel.Payload.value(
+           payload,
+           MmoContracts.Voxel.Payload.local(region, cell)
+         ), next_state}
 
       {:error, :missing, next_state} ->
         {{0, MmoContracts.Voxel.Skins.uniform(0)}, next_state}

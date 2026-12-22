@@ -24,7 +24,9 @@ defmodule VoxelRegion.World.Items do
 
   @doc "旧全局行和日志增量在装入时拒绝无法编码的角色键。"
   def stored_character_id!(cid) when is_character_id(cid), do: cid
-  def stored_character_id!(cid), do: raise(ArgumentError, "角色实体键超出范围 domain=1 cid=#{inspect(cid)}")
+
+  def stored_character_id!(cid),
+    do: raise(ArgumentError, "角色实体键超出范围 domain=1 cid=#{inspect(cid)}")
 
   @doc "合并物品堆叠增量（数量为 0 自动删键，供事务提交与日志重放共用）。"
   def merge_item_balances(balances, delta) do
@@ -122,7 +124,8 @@ defmodule VoxelRegion.World.Items do
   end
 
   @doc "提交装备事务，拒绝时保留旧真值。"
-  def change(s, cid, _) when not is_character_id(cid), do: {:reply, {:error, :invalid_character_id}, s}
+  def change(s, cid, _) when not is_character_id(cid),
+    do: {:reply, {:error, :invalid_character_id}, s}
 
   def change(%{properties: nil} = s, _, _),
     do: {:reply, {:error, :property_catalog_unavailable}, s}
@@ -179,7 +182,12 @@ defmodule VoxelRegion.World.Items do
   defp update_slots(_, _, _, :clear), do: {:ok, %{}}
 
   @doc "接纳持久化授权记录，存档价格必须已经按设价规则规范化。"
-  def valid_license_record?(%{owner: owner, mode: mode, price: price, holders: %MapSet{} = holders}) do
+  def valid_license_record?(%{
+        owner: owner,
+        mode: mode,
+        price: price,
+        holders: %MapSet{} = holders
+      }) do
     is_character_id(owner) and license_price(mode, price) === {:ok, price} and
       Enum.all?(holders, &is_character_id(&1))
   end
@@ -440,8 +448,11 @@ defmodule VoxelRegion.World.Items do
       is_map_key(state.prefabs, id) ->
         owner =
           case Map.fetch(state.prefab_licenses, id) do
-            {:ok, %{owner: owner}} -> owner
-            :error -> Enum.find_value(state.published, fn row -> if row.id == id, do: row.publisher end)
+            {:ok, %{owner: owner}} ->
+              owner
+
+            :error ->
+              Enum.find_value(state.published, fn row -> if row.id == id, do: row.publisher end)
           end
 
         {:ok, owner}
@@ -464,7 +475,9 @@ defmodule VoxelRegion.World.Items do
     with {:ok, _, design, _, _, _} <- craft_plan(state, actor, request), do: {:ok, design.craft_s}
   end
 
-  defp craft_plan(_, %{cid: cid}, _) when not is_character_id(cid), do: {:error, :invalid_character_id}
+  defp craft_plan(_, %{cid: cid}, _) when not is_character_id(cid),
+    do: {:error, :invalid_character_id}
+
   defp craft_plan(%{properties: nil}, _, _), do: {:error, :property_catalog_unavailable}
 
   defp craft_plan(before, actor, request) do
@@ -616,7 +629,10 @@ defmodule VoxelRegion.World.Items do
 
   defp material_axis_value(props, "density"), do: Map.get(props, "density_kg_m3")
   defp material_axis_value(props, "thermal_cond"), do: Map.get(props, "thermal_conductivity")
-  defp material_axis_value(props, "electrical"), do: Map.get(props, "electrical_conductivity", 0.0)
+
+  defp material_axis_value(props, "electrical"),
+    do: Map.get(props, "electrical_conductivity", 0.0)
+
   defp material_axis_value(props, "anima_cap"), do: Map.get(props, "anima_capacity", 1.0)
   defp material_axis_value(_props, _axis), do: nil
 
@@ -643,7 +659,8 @@ defmodule VoxelRegion.World.Items do
   @doc "只有原发布者可以设价，作者身份不重复写入持有人集合。"
   def set_prefab_license(before, cid, id, mode, price) do
     with true <- is_character_id(cid) or {:error, :invalid_character_id},
-         true <- not MapSet.member?(before.system_prefab_ids, id) or {:error, :system_prefab_immutable},
+         true <-
+           not MapSet.member?(before.system_prefab_ids, id) or {:error, :system_prefab_immutable},
          {:ok, entry} <- license(before, id),
          true <- entry.owner == cid or {:error, :not_prefab_owner},
          {:ok, amount} <- license_price(mode, price) do

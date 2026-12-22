@@ -4,7 +4,13 @@ defmodule VoxelRegion.WorldConsumablesTest do
   use VoxelRegion.ItemCase, async: false
 
   test "制作、拒绝、只扣一件，日志恢复库存和未交付收据", ctx do
-    opts = Keyword.put(world_opts(ctx.root, ctx.catalog, ctx.env), :world_profile, VoxelRegion.TestSupport.isolated_profile())
+    opts =
+      Keyword.put(
+        world_opts(ctx.root, ctx.catalog, ctx.env),
+        :world_profile,
+        VoxelRegion.TestSupport.isolated_profile()
+      )
+
     w = start_supervised!({World, opts})
     assert {:error, :not_consumable} = World.consume_item(w, 1001, 1, [{"head", 11}])
     assert {:error, :invalid_item_slots} = World.consume_item(w, 1001, 14, [{"head", 11}])

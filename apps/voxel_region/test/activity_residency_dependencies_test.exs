@@ -5,12 +5,33 @@ defmodule VoxelRegion.ActivityResidencyDependenciesTest do
   alias VoxelRegion.World.{Casting, Liquids, Thermal}
 
   defp thermal_state do
-    %{thermal: %{active: false, sources: %{}, config: %{"view_range_cells" => 0}},
-      thermal_work: %{hot: MapSet.new(), hot_rows: %{}, touched: MapSet.new(), pending: MapSet.new(),
-        due: MapSet.new(), electric: MapSet.new(), burning: %{}, cells: MapSet.new(), geometry: %{},
-        sights: %{}, exact: false, domain: %{pending: false, table: %{}, finite: MapSet.new(), seen: nil}},
-      thermal_run: nil, bodies: %{}, damage: %{}, attachments: %{}, server_clock: {MmoContracts.ServerTime, nil},
-      properties: %{materials: %{}}, source: __MODULE__, liquid_units: %{}, seq: 0, thermal_quiet_seq: 0}
+    %{
+      thermal: %{active: false, sources: %{}, config: %{"view_range_cells" => 0}},
+      thermal_work: %{
+        hot: MapSet.new(),
+        hot_rows: %{},
+        touched: MapSet.new(),
+        pending: MapSet.new(),
+        due: MapSet.new(),
+        electric: MapSet.new(),
+        burning: %{},
+        cells: MapSet.new(),
+        geometry: %{},
+        sights: %{},
+        exact: false,
+        domain: %{pending: false, table: %{}, finite: MapSet.new(), seen: nil}
+      },
+      thermal_run: nil,
+      bodies: %{},
+      damage: %{},
+      attachments: %{},
+      server_clock: {MmoContracts.ServerTime, nil},
+      properties: %{materials: %{}},
+      source: __MODULE__,
+      liquid_units: %{},
+      seq: 0,
+      thermal_quiet_seq: 0
+    }
   end
 
   test "休眠后的历史计算域不永久保留，无窗有限热源仍保留完整XYZ与祖页" do
@@ -24,6 +45,7 @@ defmodule VoxelRegion.ActivityResidencyDependenciesTest do
     assert {5, {-1, 0, -1}} in keys
     refute {0, {64, -64, 64}} in keys
     assert Thermal.seed_keys(state) == keys
+
     # 热活动未自然结束：下一提交续行检查仍读的当前计算域由热 owner 保有，提交间不退休；步前准备不因此提前读取。
     state = put_in(state.thermal.active, true)
     assert {:ok, {keys, [], []}} = Thermal.residency_dependencies(state)
@@ -33,31 +55,80 @@ defmodule VoxelRegion.ActivityResidencyDependenciesTest do
 
   test "静止的达温受料仍给通路查询准备所在页，冷却后不再额外装页" do
     state = thermal_state()
-    row = %{micro: {5120, -5120, 1024}, granularity: 0, owner: {0, 0}, incarnation: 0,
-      material: 11, hp: 1.0, temperature_kelvin: 400.0}
+
+    row = %{
+      micro: {5120, -5120, 1024},
+      granularity: 0,
+      owner: {0, 0},
+      incarnation: 0,
+      material: 11,
+      hp: 1.0,
+      temperature_kelvin: 400.0
+    }
+
     key = VoxelRegion.Damage.key(row)
-    rule = %{"transform_material_id" => 12, "transform_reductant_material_id" => 13,
-      "transform_kelvin" => 400.0}
-    state = %{state | damage: %{key => row}, properties: %{materials: %{11 => rule}},
-      thermal_work: %{state.thermal_work | due: MapSet.new([key])}}
+
+    rule = %{
+      "transform_material_id" => 12,
+      "transform_reductant_material_id" => 13,
+      "transform_kelvin" => 400.0
+    }
+
+    state = %{
+      state
+      | damage: %{key => row},
+        properties: %{materials: %{11 => rule}},
+        thermal_work: %{state.thermal_work | due: MapSet.new([key])}
+    }
+
     assert {0, {10, -10, 2}} in Thermal.seed_keys(state)
     assert Thermal.seed_keys(put_in(state.damage[key].temperature_kelvin, 399.0)) == []
   end
 
   test "进行中的热步保持计算域，未结算行与未来转化保留原身份" do
     state = thermal_state()
-    row = %{micro: {5120, -5120, 1024}, granularity: 2, owner: {71, 2}, incarnation: 0, material: 11}
+
+    row = %{
+      micro: {5120, -5120, 1024},
+      granularity: 2,
+      owner: {71, 2},
+      incarnation: 0,
+      material: 11
+    }
+
     key = VoxelRegion.Damage.key(row)
-    state = %{state | damage: %{key => row}, thermal_run: %{visited: MapSet.new()},
-      thermal_work: %{state.thermal_work | cells: MapSet.new([{192, -192, 320}]), due: MapSet.new([key])}}
+
+    state = %{
+      state
+      | damage: %{key => row},
+        thermal_run: %{visited: MapSet.new()},
+        thermal_work: %{
+          state.thermal_work
+          | cells: MapSet.new([{192, -192, 320}]),
+            due: MapSet.new([key])
+        }
+    }
+
     assert {:ok, {keys, [], ids}} = Thermal.residency_dependencies(state)
     assert {0, {3, -3, 5}} in keys
     assert {71, 2} in ids
     assert {0, {3, -3, 5}} in Thermal.seed_keys(state)
-    state = %{state | thermal_run: nil,
-      thermal_work: %{state.thermal_work | domain: Map.merge(state.thermal_work.domain,
-        %{pending: true, cells: %{{-320, 192, -192} => 0}})}}
+
+    state = %{
+      state
+      | thermal_run: nil,
+        thermal_work: %{
+          state.thermal_work
+          | domain:
+              Map.merge(
+                state.thermal_work.domain,
+                %{pending: true, cells: %{{-320, 192, -192} => 0}}
+              )
+        }
+    }
+
     assert {:ok, {pending_keys, [], _}} = Thermal.residency_dependencies(state)
+
     for key <- [{0, {3, -3, 5}}, {0, {-5, 3, -3}}] do
       assert key in pending_keys
       assert key in Thermal.seed_keys(state)
@@ -66,9 +137,23 @@ defmodule VoxelRegion.ActivityResidencyDependenciesTest do
 
   test "运行中的结构（含尚在飞行的）保有落点包围盒与接触格，不能因当前无热格而退休" do
     state = thermal_state()
-    contact = %{target: %{granularity: 0, micro: {1040, -528, 1536}, owner: {0, 0}}, key: nil, cell: {130, -66, 192}}
-    body = %{origin: {0.5, 0.5, 0.5}, velocity: {1.0, 0.0, 0.0}, flight_s: 3.0, rest: {130.5, -65.5, 192.5},
-      half: {0.1, 0.1, 0.1}, shape: 0, contact: contact}
+
+    contact = %{
+      target: %{granularity: 0, micro: {1040, -528, 1536}, owner: {0, 0}},
+      key: nil,
+      cell: {130, -66, 192}
+    }
+
+    body = %{
+      origin: {0.5, 0.5, 0.5},
+      velocity: {1.0, 0.0, 0.0},
+      flight_s: 3.0,
+      rest: {130.5, -65.5, 192.5},
+      half: {0.1, 0.1, 0.1},
+      shape: 0,
+      contact: contact
+    }
+
     state = put_in(state.thermal[:structures], %{{12, 0} => %{body: body}})
     assert {:ok, {keys, [], _ids}} = Thermal.residency_dependencies(state)
     assert {0, {2, -2, 3}} in keys
@@ -76,16 +161,34 @@ defmodule VoxelRegion.ActivityResidencyDependenciesTest do
 
   test "方案 A：GeneratedStore 静息时按真实活动集返回空依赖，不再全局阻退" do
     assert {:ok, {[], [], []}} =
-      Thermal.residency_dependencies(%{thermal_state() | source: VoxelRegion.GeneratedStore})
+             Thermal.residency_dependencies(%{
+               thermal_state()
+               | source: VoxelRegion.GeneratedStore
+             })
   end
 
   test "真实电动势种子保留页，图准备owner维护实际跨页依赖，附件存在本身不阻塞" do
     state = thermal_state()
-    row = %{micro: {0, 0, 0}, granularity: 0, owner: {0, 0}, incarnation: 0, material: 42, stored_j: 3.0}
+
+    row = %{
+      micro: {0, 0, 0},
+      granularity: 0,
+      owner: {0, 0},
+      incarnation: 0,
+      material: 42,
+      stored_j: 3.0
+    }
+
     key = VoxelRegion.Damage.key(row)
-    state = %{state | properties: %{materials: %{42 => %{"battery_volts_per_m" => 24}}},
-      attachments: %{{1, 0, {512, 0, 0}} => {2, 19}}, damage: %{key => row},
-      thermal_work: %{state.thermal_work | electric: MapSet.new([key])}}
+
+    state = %{
+      state
+      | properties: %{materials: %{42 => %{"battery_volts_per_m" => 24}}},
+        attachments: %{{1, 0, {512, 0, 0}} => {2, 19}},
+        damage: %{key => row},
+        thermal_work: %{state.thermal_work | electric: MapSet.new([key])}
+    }
+
     assert {:ok, {keys, [], []}} = Thermal.residency_dependencies(state)
     assert {0, {0, 0, 0}} in keys
     state = %{state | damage: %{}, thermal_work: %{state.thermal_work | electric: MapSet.new()}}
@@ -94,15 +197,37 @@ defmodule VoxelRegion.ActivityResidencyDependenciesTest do
 
   test "退休历史页只裁剪seen无关记录，保留活域的旧比较值与待转化集合" do
     state = thermal_state()
-    live = %{micro: {0, 0, 0}, granularity: 0, owner: {0, 0}, incarnation: 0, material: 11, temperature_kelvin: 310.0}
+
+    live = %{
+      micro: {0, 0, 0},
+      granularity: 0,
+      owner: {0, 0},
+      incarnation: 0,
+      material: 11,
+      temperature_kelvin: 310.0
+    }
+
     old_key = VoxelRegion.Damage.key(live)
     gone_key = {:retired, 1}
     old = %{old_key => live, gone_key => %{data: :old_page}}
-    state = %{state | damage: %{old_key => %{live | temperature_kelvin: 350.0}},
-      thermal_work: %{state.thermal_work | cells: MapSet.new([{0, 0, 0}]),
-        geometry: %{{256, 0, 0} => []}, due: MapSet.new([old_key]),
-        domain: %{state.thermal_work.domain | table: %{{0, {0, 0, 0}} => %{damage_key: old_key, cell: {0, 0, 0}}},
-          finite: MapSet.new([{0, {0, 0, 0}}]), seen: {old, %{{0, 0, 0} => 7, {256, 0, 0} => 9}}}}}
+
+    state = %{
+      state
+      | damage: %{old_key => %{live | temperature_kelvin: 350.0}},
+        thermal_work: %{
+          state.thermal_work
+          | cells: MapSet.new([{0, 0, 0}]),
+            geometry: %{{256, 0, 0} => []},
+            due: MapSet.new([old_key]),
+            domain: %{
+              state.thermal_work.domain
+              | table: %{{0, {0, 0, 0}} => %{damage_key: old_key, cell: {0, 0, 0}}},
+                finite: MapSet.new([{0, {0, 0, 0}}]),
+                seen: {old, %{{0, 0, 0} => 7, {256, 0, 0} => 9}}
+            }
+        }
+    }
+
     next = Thermal.release_residency(state, [{0, {4, 0, 0}}])
     assert next.thermal_work.domain.seen == {%{old_key => live}, %{{0, 0, 0} => 7}}
     assert next.thermal_work.geometry == %{}
@@ -112,8 +237,12 @@ defmodule VoxelRegion.ActivityResidencyDependenciesTest do
 
   test "电动势源耗尽后，别处仍有余热也不永久保留已消费旧图" do
     state = thermal_state()
-    work = state.thermal_work |> Map.put(:circuit, %{status: :complete, seq: 3, keys: MapSet.new([{0, {64, 64, 64}}])})
+
+    work =
+      state.thermal_work
+      |> Map.put(:circuit, %{status: :complete, seq: 3, keys: MapSet.new([{0, {64, 64, 64}}])})
       |> Map.put(:hot, MapSet.new([{0, 0, 0}]))
+
     assert {:ok, {keys, [], []}} = Thermal.residency_dependencies(%{state | thermal_work: work})
     assert {0, {0, 0, 0}} in keys
     refute {0, {64, 64, 64}} in keys
@@ -124,14 +253,25 @@ defmodule VoxelRegion.ActivityResidencyDependenciesTest do
     row = %{micro: {1040, 16, 16}, granularity: 3, owner: {3, 4}, incarnation: 3, material: 24}
     key = VoxelRegion.Damage.key(row)
     work = %{state.thermal_work | pending: MapSet.new([key])}
-    state = state |> Map.put(:attachment_owners, %{}) |> Map.put(:damage, %{key => row}) |> Map.put(:thermal_work, work)
+
+    state =
+      state
+      |> Map.put(:attachment_owners, %{})
+      |> Map.put(:damage, %{key => row})
+      |> Map.put(:thermal_work, work)
+
     assert {:ok, {keys, [], []}} = Thermal.residency_dependencies(state)
     assert {0, {2, 0, 0}} in keys
   end
 
   test "液体活动在边界两层邻域仍保留，失败或due不改变原需求" do
-    state = %{liquid_active: MapSet.new([{64, 64, -64}]), liquid_bounds: {{-256, -256, -256}, {256, 256, 256}},
-      liquid_due: 1, page_load: %{sim: %{status: :failed}}}
+    state = %{
+      liquid_active: MapSet.new([{64, 64, -64}]),
+      liquid_bounds: {{-256, -256, -256}, {256, 256, 256}},
+      liquid_due: 1,
+      page_load: %{sim: %{status: :failed}}
+    }
+
     assert {:ok, {keys, [], []}} = Liquids.residency_dependencies(state)
     assert {0, {0, 1, -1}} in keys
     assert {0, {1, 0, -1}} in keys
@@ -139,8 +279,11 @@ defmodule VoxelRegion.ActivityResidencyDependenciesTest do
   end
 
   test "液体域外唤醒格的步前准备只保留实际域内读取页" do
-    state = %{liquid_active: MapSet.new([{63, 193, 2}, {64, 192, 2}]),
-      liquid_bounds: {{64, 0, 2}, {65, 196, 3}}}
+    state = %{
+      liquid_active: MapSet.new([{63, 193, 2}, {64, 192, 2}]),
+      liquid_bounds: {{64, 0, 2}, {65, 196, 3}}
+    }
+
     assert {:ok, {keys, [], []}} = Liquids.residency_dependencies(state)
     assert Liquids.seed_keys(state) == keys
     refute {0, {0, 3, 0}} in keys
@@ -151,9 +294,14 @@ defmodule VoxelRegion.ActivityResidencyDependenciesTest do
   test "前摇保留脚下与重新裁决射程，不依赖玩家窗口或定时租约" do
     actor = %{eye: {128.0, 65.0, -64.0}, feet: {128.0, 1.0, -64.0}}
     # 射程取目录 v5 的 `limits.range_m`（魔法 v2 切片 3）。
-    state = %{magic: %{limits: %{range_m: 2.0}}, pending_casts: %{1 => %{actor: actor, request: %{action: 1}}}, thermal: nil}
+    state = %{
+      magic: %{limits: %{range_m: 2.0}},
+      pending_casts: %{1 => %{actor: actor, request: %{action: 1}}},
+      thermal: nil
+    }
+
     assert {:ok, {[], keys, []}} = Casting.residency_dependencies(state)
-    assert Enum.sort(keys) == for x <- 1..2, y <- 0..1, z <- -2..-1, do: {0, {x,y,z}}
+    assert Enum.sort(keys) == for(x <- 1..2, y <- 0..1, z <- -2..-1, do: {0, {x, y, z}})
     assert {0, {2, 0, -1}} in keys
     assert {0, {1, 1, -2}} in keys
   end

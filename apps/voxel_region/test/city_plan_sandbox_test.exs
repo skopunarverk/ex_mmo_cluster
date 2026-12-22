@@ -22,8 +22,16 @@ defmodule VoxelRegion.CityPlanSandboxTest do
   setup do
     start_supervised!({Registry, keys: :unique, name: VoxelRegion.WorldRegistry.Registry})
     start_supervised!({Registry, keys: :unique, name: VoxelRegion.CityPlan.Sandbox.Registry})
-    start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: VoxelRegion.WorldSupervisor}, id: VoxelRegion.WorldSupervisor)
-    start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: VoxelRegion.CityPlan.SandboxSupervisor})
+
+    start_supervised!(
+      {DynamicSupervisor, strategy: :one_for_one, name: VoxelRegion.WorldSupervisor},
+      id: VoxelRegion.WorldSupervisor
+    )
+
+    start_supervised!(
+      {DynamicSupervisor, strategy: :one_for_one, name: VoxelRegion.CityPlan.SandboxSupervisor}
+    )
+
     catalog_source =
       Path.expand(
         "../Playable/Published/7175e287796154282593c925ee8b787c5d0ddce50ceba41925973d3612543d20.json",
@@ -314,7 +322,10 @@ defmodule VoxelRegion.CityPlanSandboxTest do
 
     # 3. 盒内活世界被外部修改后，未刷新直接发布必须被原子 CAS 拦截，且外部修改完好保留！
     assert {:ok, _} = World.apply_edit(live_world, {26, 7, 26}, 14)
-    assert {:error, {:stale_live_parcel, info}} = Sandbox.publish_to_live(sandbox_id, "pub-cas-v3")
+
+    assert {:error, {:stale_live_parcel, info}} =
+             Sandbox.publish_to_live(sandbox_id, "pub-cas-v3")
+
     assert info.expected != info.actual
     assert mat_at(live_world, {26, 7, 26}) == 14
 
@@ -326,15 +337,28 @@ defmodule VoxelRegion.CityPlanSandboxTest do
 
     # 5. 外部在 required 建筑 {4, 8..10, 4} 位置放实体制造冲突 -> refresh 报错并置冲突态 -> 禁止 publish！
     assert {:ok, _} = World.apply_edit(live_world, {4, 9, 4}, 10)
+
     assert {:error, {:external_conflict, {:placement_conflict, "pl_house", _}}} =
              Sandbox.refresh_from_live(sandbox_id)
-    assert {:error, {:sandbox_in_conflict, _}} = Sandbox.publish_to_live(sandbox_id, "pub-cas-blocked")
+
+    assert {:error, {:sandbox_in_conflict, _}} =
+             Sandbox.publish_to_live(sandbox_id, "pub-cas-blocked")
 
     # 6. 非法 sandbox_id（路径穿越）与超限盒显式拒绝
     assert {:error, :invalid_sandbox_id} =
-             Sandbox.open(source_world: live_world, box: @box, sandbox_id: "../escape", world_opts: shared_world_opts)
+             Sandbox.open(
+               source_world: live_world,
+               box: @box,
+               sandbox_id: "../escape",
+               world_opts: shared_world_opts
+             )
+
     assert {:error, :box_too_large} =
-             Sandbox.open(source_world: live_world, box: {{0, 0, 0}, {600, 64, 600}}, world_opts: shared_world_opts)
+             Sandbox.open(
+               source_world: live_world,
+               box: {{0, 0, 0}, {600, 64, 600}},
+               world_opts: shared_world_opts
+             )
 
     assert :ok = Sandbox.close(sandbox_id)
   end
@@ -419,7 +443,10 @@ defmodule VoxelRegion.CityPlanSandboxTest do
     # 1. 无关编辑不得排干重灌既有渠水（把一格水减半后再在远处加台地，该格半满水量必须原样保留）
     # 模拟自然流淌半量（half_q）后，静置 changes_since 必须按序回传脏区与真实水尺液量读数（Top 4）
     {:ok, pre_half_status} = Sandbox.status(opened.sandbox_id)
-    assert {:ok, idle_same} = Sandbox.changes_since(opened.sandbox_id, pre_half_status.sandbox_seq)
+
+    assert {:ok, idle_same} =
+             Sandbox.changes_since(opened.sandbox_id, pre_half_status.sandbox_seq)
+
     assert idle_same.dirty_regions == []
     assert idle_same.reset_required == false
 
@@ -468,12 +495,23 @@ defmodule VoxelRegion.CityPlanSandboxTest do
     on_exit(fn -> File.rm_rf!(target_liq_root) end)
 
     start_supervised!(
-      {World, liq_world_opts |> Keyword.put(:root, target_liq_root) |> Keyword.put(:name, target_liq_name)},
+      {World,
+       liq_world_opts
+       |> Keyword.put(:root, target_liq_root)
+       |> Keyword.put(:name, target_liq_name)},
       id: target_liq_name
     )
 
     assert {:ok, vxpl} = VoxelRegion.CityPlan.Author.export_vxpl(sb_world, @box)
-    assert {:ok, _} = VoxelRegion.CityPlan.Author.install_vxpl(target_liq_name, "canal-vxpl-v1", vxpl, {0, 0, 0})
+
+    assert {:ok, _} =
+             VoxelRegion.CityPlan.Author.install_vxpl(
+               target_liq_name,
+               "canal-vxpl-v1",
+               vxpl,
+               {0, 0, 0}
+             )
+
     q_target = World.simulation_snapshot(target_liq_name, [], @box).liquid_quantities
     assert Map.get(q_target, {12, 4, 16}, 0) == full_q
     assert Map.get(q_target, {12, 5, 16}, 0) == half_q
@@ -508,7 +546,8 @@ defmodule VoxelRegion.CityPlanSandboxTest do
     File.write!(Path.join([liq_live_root, "prefabs", "stone_pillar.vxpd"]), ext_bytes)
 
     start_supervised!(
-      {World, liq_world_opts |> Keyword.put(:root, liq_live_root) |> Keyword.put(:name, liq_live_name)},
+      {World,
+       liq_world_opts |> Keyword.put(:root, liq_live_root) |> Keyword.put(:name, liq_live_name)},
       id: liq_live_name
     )
 
@@ -533,7 +572,10 @@ defmodule VoxelRegion.CityPlanSandboxTest do
 
     assert {:ok, %{changed: true}} = Sandbox.refresh_from_live(sb_c1.sandbox_id)
     assert {:ok, _} = Sandbox.apply_plan(sb_c1.sandbox_id, dry_plan)
-    assert {:ok, %{replayed: false}} = Sandbox.publish_to_live(sb_c1.sandbox_id, "r4-p02-pub2-dry")
+
+    assert {:ok, %{replayed: false}} =
+             Sandbox.publish_to_live(sb_c1.sandbox_id, "r4-p02-pub2-dry")
+
     assert mat_at(liq_live_name, {12, 4, 16}) == 11
     assert mat_at(liq_live_name, {12, 5, 16}) == 1
     assert :ok = Sandbox.close(sb_c1.sandbox_id)
@@ -547,17 +589,25 @@ defmodule VoxelRegion.CityPlanSandboxTest do
                world_opts: liq_world_opts
              )
 
-    assert {:ok, %{replayed: false}} = Sandbox.publish_to_live(sb_c2.sandbox_id, "r4-p02-half-pub1")
+    assert {:ok, %{replayed: false}} =
+             Sandbox.publish_to_live(sb_c2.sandbox_id, "r4-p02-half-pub1")
+
     assert {:ok, _} = World.apply_liquid_cells(liq_live_name, [{{12, 5, 16}, half_q}], 21)
     assert {:ok, %{changed: true}} = Sandbox.refresh_from_live(sb_c2.sandbox_id)
-    assert {:ok, %{replayed: false}} = Sandbox.publish_to_live(sb_c2.sandbox_id, "r4-p02-half-pub2")
+
+    assert {:ok, %{replayed: false}} =
+             Sandbox.publish_to_live(sb_c2.sandbox_id, "r4-p02-half-pub2")
+
     q_live_half = World.simulation_snapshot(liq_live_name, [], @box).liquid_quantities
     assert Map.get(q_live_half, {12, 5, 16}, 0) == half_q
 
     # 反例 R5 P0-2：再放第二根独立石柱触发第二次 full refresh 并再发布，外部半量水绝不被重新灌满！
     assert {:ok, _} = World.place_prefab(liq_live_name, house_def_id, {28 * 8, 6 * 8, 24 * 8}, 0)
     assert {:ok, %{changed: true}} = Sandbox.refresh_from_live(sb_c2.sandbox_id)
-    assert {:ok, %{replayed: false}} = Sandbox.publish_to_live(sb_c2.sandbox_id, "r5-p02-half-pub3")
+
+    assert {:ok, %{replayed: false}} =
+             Sandbox.publish_to_live(sb_c2.sandbox_id, "r5-p02-half-pub3")
+
     q_live_half2 = World.simulation_snapshot(liq_live_name, [], @box).liquid_quantities
     assert Map.get(q_live_half2, {12, 5, 16}, 0) == half_q
 
@@ -575,7 +625,10 @@ defmodule VoxelRegion.CityPlanSandboxTest do
     }
 
     assert {:ok, _} = Sandbox.apply_plan(sb_c2.sandbox_id, lower_canal)
-    assert {:ok, %{replayed: false}} = Sandbox.publish_to_live(sb_c2.sandbox_id, "r5-p02-half-pub4-lower")
+
+    assert {:ok, %{replayed: false}} =
+             Sandbox.publish_to_live(sb_c2.sandbox_id, "r5-p02-half-pub4-lower")
+
     q_live_half3 = World.simulation_snapshot(liq_live_name, [], @box).liquid_quantities
     assert Map.get(q_live_half3, {12, 5, 16}, 0) == half_q
 
@@ -586,11 +639,22 @@ defmodule VoxelRegion.CityPlanSandboxTest do
     assert {:ok, _} = Sandbox.apply_plan(sb_c2.sandbox_id, %{canal_plan | earthworks: []})
     {:ok, cell_parcel} = World.parcel_export(liq_live_name, {{13, 4, 16}, {14, 5, 17}})
     frozen_entry = put_elem(Map.fetch!(cell_parcel.cells, {13, 4, 16}), 0, 20)
-    ice_parcel = %{cell_parcel | cells: Map.put(cell_parcel.cells, {13, 4, 16}, frozen_entry), property_rows: []}
-    assert {:ok, _} = World.parcel_install(liq_live_name, "r6-s41-freeze-ice", ice_parcel, {0, 0, 0})
+
+    ice_parcel = %{
+      cell_parcel
+      | cells: Map.put(cell_parcel.cells, {13, 4, 16}, frozen_entry),
+        property_rows: []
+    }
+
+    assert {:ok, _} =
+             World.parcel_install(liq_live_name, "r6-s41-freeze-ice", ice_parcel, {0, 0, 0})
+
     assert mat_at(liq_live_name, {13, 4, 16}) == 20
     assert {:ok, %{changed: true}} = Sandbox.refresh_from_live(sb_c2.sandbox_id)
-    assert {:ok, %{replayed: false}} = Sandbox.publish_to_live(sb_c2.sandbox_id, "r6-s41-ice-preserve")
+
+    assert {:ok, %{replayed: false}} =
+             Sandbox.publish_to_live(sb_c2.sandbox_id, "r6-s41-ice-preserve")
+
     assert mat_at(liq_live_name, {13, 4, 16}) == 20
     q_live_ice = World.simulation_snapshot(liq_live_name, [], @box).liquid_quantities
     assert Map.get(q_live_ice, {13, 4, 16}, 0) == ice_q
@@ -632,7 +696,9 @@ defmodule VoxelRegion.CityPlanSandboxTest do
     # 改稿（移房 A -> B），复用旧 key K1 必被显式拒绝；用新 key K2 必撞 stale_live_parcel，且传 nil 也不能绕过 CAS
     plan_b = make_plan(with_wall: true, house_anchor: {10, 8, 4}, house_hex: house_hex)
     assert {:ok, _} = Sandbox.apply_plan(sb_id, plan_b)
-    assert {:error, {:publish_key_already_used, "repro-k1"}} = Sandbox.publish_to_live(sb_id, "repro-k1")
+
+    assert {:error, {:publish_key_already_used, "repro-k1"}} =
+             Sandbox.publish_to_live(sb_id, "repro-k1")
 
     assert {:error, {:stale_live_parcel, _}} =
              Sandbox.publish_to_live(sb_id, "repro-k2", expected_base_fingerprint: nil)
@@ -641,9 +707,13 @@ defmodule VoxelRegion.CityPlanSandboxTest do
 
     # --- 反例 B（P0-3）：已发布 A、沙盒已移到 B，此时活世界新增外部建筑触发 full refresh，再发布后活世界绝不能残留 A ---
     {:ok, house_def_id} = Base.decode16(house_hex, case: :lower)
-    assert {:ok, _ext_birth} = World.place_prefab(live_world, house_def_id, {24 * 8, 6 * 8, 24 * 8}, 0)
+
+    assert {:ok, _ext_birth} =
+             World.place_prefab(live_world, house_def_id, {24 * 8, 6 * 8, 24 * 8}, 0)
+
     assert {:ok, %{changed: true}} = Sandbox.refresh_from_live(sb_id)
     assert {:ok, %{replayed: false}} = Sandbox.publish_to_live(sb_id, "repro-k2")
+
     # 外部建筑（dy=0 为 46 砌石、dy=1 为 23 荧光石）与远处 X 完整保留；新房 B 在 {10,8..9,4}；旧房 A 在 {4,8..9,4} 已彻底消失！
     assert mat_at(live_world, {28, 7, 28}) == 14
     assert mat_at(live_world, {24, 6, 24}) == 46
@@ -689,13 +759,16 @@ defmodule VoxelRegion.CityPlanSandboxTest do
         ]
     }
 
-    assert {:error, {:place_prefab_failed, "pl_z_collide", _}} = Sandbox.apply_plan(sb_id, bad_second_plan)
+    assert {:error, {:place_prefab_failed, "pl_z_collide", _}} =
+             Sandbox.apply_plan(sb_id, bad_second_plan)
+
     {:ok, sb_world} = WorldRegistry.fetch(opened.world_id)
     # 回滚后旧房仍在 {4,8..9,4}，首栋曾成功放置的 {8,8..9,4} 已被彻底清理
     assert mat_at(sb_world, {4, 8, 4}) == 46
     assert mat_at(sb_world, {4, 9, 4}) == 23
     assert mat_at(sb_world, {8, 8, 4}) == 0
     assert mat_at(sb_world, {8, 9, 4}) == 0
+
     # 用回滚刷新后的新 birth_seq 再次合法移房到 {8,8,4}：必须成功（不会因旧 instance_id 报 instance_not_found）
     plan_d = make_plan(with_wall: true, house_anchor: {8, 8, 4}, house_hex: house_hex)
     assert {:ok, _} = Sandbox.apply_plan(sb_id, plan_d)
@@ -771,7 +844,9 @@ defmodule VoxelRegion.CityPlanSandboxTest do
                world_opts: shared_world_opts
              )
 
-    assert {:ok, %{replayed: false}} = Sandbox.publish_to_live(sb_reopen1.sandbox_id, "reopen-same-k")
+    assert {:ok, %{replayed: false}} =
+             Sandbox.publish_to_live(sb_reopen1.sandbox_id, "reopen-same-k")
+
     assert :ok = Sandbox.close(sb_reopen1.sandbox_id)
 
     assert {:ok, sb_reopen2} =
@@ -874,7 +949,9 @@ defmodule VoxelRegion.CityPlanSandboxTest do
     assert mat_at(live_world, {10, 8, 4}) == 46
 
     # --- 反例 R4 P0-1：同格先切土再盖房（锚点 y=5 与原地表草格 1 重叠）-> 发布 -> full 刷新 -> 拆房发布，原草格 1 必须 100% 恢复 ---
-    plan_flush_ground = make_plan(with_wall: false, house_anchor: {14, 5, 14}, house_hex: house_hex)
+    plan_flush_ground =
+      make_plan(with_wall: false, house_anchor: {14, 5, 14}, house_hex: house_hex)
+
     assert mat_at(live_world, {14, 5, 14}) == 1
 
     assert {:ok, sb_p01} =
@@ -893,12 +970,17 @@ defmodule VoxelRegion.CityPlanSandboxTest do
 
     assert {:ok, %{changed: true}} = Sandbox.refresh_from_live(sb_p01.sandbox_id)
     assert {:ok, _} = Sandbox.apply_plan(sb_p01.sandbox_id, plan_no_house)
-    assert {:ok, %{replayed: false}} = Sandbox.publish_to_live(sb_p01.sandbox_id, "r4-p01-pub2-rm")
+
+    assert {:ok, %{replayed: false}} =
+             Sandbox.publish_to_live(sb_p01.sandbox_id, "r4-p01-pub2-rm")
+
     assert mat_at(live_world, {14, 5, 14}) == 1
     assert :ok = Sandbox.close(sb_p01.sandbox_id)
 
     # --- 反例 R5 P0-1：纯微格房脚（macro_cells: []，仅 cells 微格）贴地 y=5 发布 -> full 刷新 -> 拆房，原草格 1 必须 100% 恢复 ---
-    plan_micro_foot = make_plan(with_wall: false, house_anchor: {16, 5, 14}, house_hex: micro_foot_hex)
+    plan_micro_foot =
+      make_plan(with_wall: false, house_anchor: {16, 5, 14}, house_hex: micro_foot_hex)
+
     assert mat_at(live_world, {16, 5, 14}) == 1
 
     assert {:ok, sb_micro} =
@@ -909,13 +991,18 @@ defmodule VoxelRegion.CityPlanSandboxTest do
                world_opts: shared_world_opts
              )
 
-    assert {:ok, %{replayed: false}} = Sandbox.publish_to_live(sb_micro.sandbox_id, "r5-p01-micro-pub1")
+    assert {:ok, %{replayed: false}} =
+             Sandbox.publish_to_live(sb_micro.sandbox_id, "r5-p01-micro-pub1")
+
     {:ok, live_micro_snap} = World.parcel_export(live_world, @box)
     assert Map.has_key?(live_micro_snap.refined, {16, 5, 14})
     assert {:ok, _} = World.place_prefab(live_world, p01_house_def_id, {22 * 8, 6 * 8, 20 * 8}, 0)
     assert {:ok, %{changed: true}} = Sandbox.refresh_from_live(sb_micro.sandbox_id)
     assert {:ok, _} = Sandbox.apply_plan(sb_micro.sandbox_id, plan_no_house)
-    assert {:ok, %{replayed: false}} = Sandbox.publish_to_live(sb_micro.sandbox_id, "r5-p01-micro-pub2-rm")
+
+    assert {:ok, %{replayed: false}} =
+             Sandbox.publish_to_live(sb_micro.sandbox_id, "r5-p01-micro-pub2-rm")
+
     assert mat_at(live_world, {16, 5, 14}) == 1
     assert :ok = Sandbox.close(sb_micro.sandbox_id)
 
@@ -926,7 +1013,11 @@ defmodule VoxelRegion.CityPlanSandboxTest do
              Sandbox.refresh_from_live(sb_obs.sandbox_id)
 
     plan_terrace_cut = make_plan(with_wall: false, house_anchor: {6, 8, 6}, house_hex: house_hex)
-    plan_terrace_opt = %{plan_terrace_cut | placements: Enum.map(plan_terrace_cut.placements, &%{&1 | required: false})}
+
+    plan_terrace_opt = %{
+      plan_terrace_cut
+      | placements: Enum.map(plan_terrace_cut.placements, &%{&1 | required: false})
+    }
 
     assert {:error, {:placement_conflict, "earthwork", [{6, 10, 6}]}} =
              Sandbox.validate_plan(sb_obs.sandbox_id, plan_terrace_opt)
@@ -962,13 +1053,16 @@ defmodule VoxelRegion.CityPlanSandboxTest do
       %{st | conflict_reason: {:sandbox_corrupted, :injected_failure, :rollback_failed}}
     end)
 
-    assert {:error, {:sandbox_in_conflict, {:sandbox_corrupted, :injected_failure, :rollback_failed}}} =
+    assert {:error,
+            {:sandbox_in_conflict, {:sandbox_corrupted, :injected_failure, :rollback_failed}}} =
              Sandbox.apply_plan(sb_obs.sandbox_id, plan_unpub)
 
-    assert {:error, {:sandbox_in_conflict, {:sandbox_corrupted, :injected_failure, :rollback_failed}}} =
+    assert {:error,
+            {:sandbox_in_conflict, {:sandbox_corrupted, :injected_failure, :rollback_failed}}} =
              Sandbox.validate_plan(sb_obs.sandbox_id, plan_unpub)
 
-    assert {:error, {:sandbox_in_conflict, {:sandbox_corrupted, :injected_failure, :rollback_failed}}} =
+    assert {:error,
+            {:sandbox_in_conflict, {:sandbox_corrupted, :injected_failure, :rollback_failed}}} =
              Sandbox.publish_to_live(sb_obs.sandbox_id, "p0c-corrupt-blocked")
 
     assert {:ok, %{changed: true}} = Sandbox.refresh_from_live(sb_obs.sandbox_id)

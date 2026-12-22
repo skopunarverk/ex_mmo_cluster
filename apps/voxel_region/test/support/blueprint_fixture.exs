@@ -29,7 +29,8 @@ defmodule VoxelRegion.TestSupport.Blueprint do
     )
 
     opts = [
-      world_profile: VoxelRegion.TestSupport.isolated_profile(), source: TestSupport.Source,
+      world_profile: VoxelRegion.TestSupport.isolated_profile(),
+      source: TestSupport.Source,
       observer: self(),
       name: nil,
       root: root,

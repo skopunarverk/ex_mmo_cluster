@@ -141,7 +141,9 @@ defmodule VoxelRegion.MomentumMagicWiringBatch1cTest do
       anima: %{},
       pending_casts: %{},
       climate_zones: [],
-      shard_bounds: nil, canonical_deltas: [], canonical_subs: %{},
+      shard_bounds: nil,
+      canonical_deltas: [],
+      canonical_subs: %{},
       canonical_feeds: %{},
       published_contact_solids: %{},
       source: VoxelRegion.FileStore,
@@ -235,7 +237,14 @@ defmodule VoxelRegion.MomentumMagicWiringBatch1cTest do
     assert_ledger_closed(ended.thermal)
 
     # 2. 冷端负热结构（e_op=10 kJ, e_th=-40 kJ）：正释放能 10 kJ < 25 kJ 门槛，不得用 abs(e_th) 虚构 7.5 kJ 正机械功！
-    cold_s = %{fb_entry.structure | e_op_mj: 10_000_000, e_th_mj: -40_000_000, kinetic_mj: 0, pending_leak_mj: 0}
+    cold_s = %{
+      fb_entry.structure
+      | e_op_mj: 10_000_000,
+        e_th_mj: -40_000_000,
+        kinetic_mj: 0,
+        pending_leak_mj: 0
+    }
+
     cold_entry = %{fb_entry | structure: cold_s}
     cold_state = minimal_world(catalog, %{{11, 0} => put_in(cold_entry.structure.id, {11, 0})})
     {cold_ended, _} = Structures.dissipate(cold_state, {11, 0}, :cold_burst)
@@ -244,9 +253,18 @@ defmodule VoxelRegion.MomentumMagicWiringBatch1cTest do
     assert_ledger_closed(cold_ended.thermal)
 
     # 3. C5 (#02): 人物直接命中（hit_body + deliver）不得吞掉 E3 预算，且负热份额下整账严格闭合！
-    direct_s = %{fb_entry.structure | e_op_mj: 40_000_000, e_th_mj: 0, kinetic_mj: 0, pending_leak_mj: 0}
+    direct_s = %{
+      fb_entry.structure
+      | e_op_mj: 40_000_000,
+        e_th_mj: 0,
+        kinetic_mj: 0,
+        pending_leak_mj: 0
+    }
+
     direct_entry = %{fb_entry | structure: direct_s}
-    direct_state = minimal_world(catalog, %{{12, 0} => put_in(direct_entry.structure.id, {12, 0})})
+
+    direct_state =
+      minimal_world(catalog, %{{12, 0} => put_in(direct_entry.structure.id, {12, 0})})
 
     body_hit = %{
       actor: %{cid: 10, identity: nil, life_generation: 1, position: {9.5, 5.0, 5.0}},
@@ -269,7 +287,14 @@ defmodule VoxelRegion.MomentumMagicWiringBatch1cTest do
     assert_ledger_closed(deliv_pos.thermal)
 
     # 负热份额（e_op=40 kJ, e_th=-10 kJ，总存量 30 kJ）：接纳后仍保留 6 kJ 冲击波且整账严格闭合（不凭空多 10 kJ）
-    neg_s = %{fb_entry.structure | e_op_mj: 40_000_000, e_th_mj: -10_000_000, kinetic_mj: 0, pending_leak_mj: 0}
+    neg_s = %{
+      fb_entry.structure
+      | e_op_mj: 40_000_000,
+        e_th_mj: -10_000_000,
+        kinetic_mj: 0,
+        pending_leak_mj: 0
+    }
+
     neg_entry = %{fb_entry | structure: neg_s}
     neg_state = minimal_world(catalog, %{{13, 0} => put_in(neg_entry.structure.id, {13, 0})})
     {frozen_neg, _} = Structures.hit_body(neg_state, {13, 0}, 0.0, {9.5, 5.0, 5.0}, body_hit)
@@ -407,19 +432,39 @@ defmodule VoxelRegion.MomentumMagicWiringBatch1cTest do
     # 1. C8 (#11): 已有待结算做功 work_mj 超过结构全部 e_op_mj，调用 apply_caster_adjust("release")
     #    必须先消费待结算载荷并直接产出终止结果（不返回 {:error, :not_running} 且账目闭合）
     {_p, sh_group, sh_quote} = preset!(catalog, "contact_shield")
-    sh_launch = %{origin: {5.0, 5.0, 5.0}, velocity: {0.0, 0.0, 0.0}, flight_s: 0.0, rest: {5.0, 5.0, 5.0}, contact: nil, direction: {1.0, 0.0, 0.0}}
+
+    sh_launch = %{
+      origin: {5.0, 5.0, 5.0},
+      velocity: {0.0, 0.0, 0.0},
+      flight_s: 0.0,
+      rest: {5.0, 5.0, 5.0},
+      contact: nil,
+      direction: {1.0, 0.0, 0.0}
+    }
+
     sh_entry = make_entry(catalog, sh_group, sh_quote, {40, 0}, sh_launch, 10)
     sh_entry = put_in(sh_entry.structure.e_op_mj, 50_000)
     state = minimal_world(catalog, %{{40, 0} => sh_entry})
 
     {state, true} =
       Structures.record_contact_load(state, 99, %{
-        {40, 0} => %{impulse_ns: 0.0, support_ticks: 0, max_approach_mps: 0.0, hit_count: 0, weight_n: 0.0, work_mj: 50_000}
+        {40, 0} => %{
+          impulse_ns: 0.0,
+          support_ticks: 0,
+          max_approach_mps: 0.0,
+          hit_count: 0,
+          weight_n: 0.0,
+          work_mj: 50_000
+        }
       })
 
     release_glyph = %Glyph{index: 0, id: "act.adjust", params: %{"target_op" => "release"}}
+
     assert {:ok, after_rel, rel_extra, e3_job} =
-             Structures.apply_caster_adjust(state, {40, 0}, 10, release_glyph, catalog, defer_e3: true)
+             Structures.apply_caster_adjust(state, {40, 0}, 10, release_glyph, catalog,
+               defer_e3: true
+             )
+
     assert is_function(e3_job, 0)
     refute Map.has_key?(after_rel.thermal.structures, {40, 0})
     assert Map.has_key?(rel_extra.structures, {40, 0})
@@ -429,10 +474,24 @@ defmodule VoxelRegion.MomentumMagicWiringBatch1cTest do
     rot_45 = {{0.0, 1.0, 0.0}, :math.pi() / 4.0}
     center = {10.0, 5.0, 5.0}
     half = {0.03, 1.0, 1.0}
+
     # 穿过世界 AABB 角点 (10.5, 5.0, 4.5) 但远离旋转 45° 后沿 (1,0,1) 延展的门板平面
-    assert VoxelRegion.Magic.Semblance.segment_obb_interval({10.5, 5.0, 3.5}, {10.5, 5.0, 4.5}, center, half, rot_45) == nil
+    assert VoxelRegion.Magic.Semblance.segment_obb_interval(
+             {10.5, 5.0, 3.5},
+             {10.5, 5.0, 4.5},
+             center,
+             half,
+             rot_45
+           ) == nil
+
     # 直接横穿旋转 45° 门板中心则必须命中
-    assert VoxelRegion.Magic.Semblance.segment_obb_interval({9.0, 5.0, 5.0}, {11.0, 5.0, 5.0}, center, half, rot_45) != nil
+    assert VoxelRegion.Magic.Semblance.segment_obb_interval(
+             {9.0, 5.0, 5.0},
+             {11.0, 5.0, 5.0},
+             center,
+             half,
+             rot_45
+           ) != nil
   end
 
   test "C5a: apply_caster_adjust 远程释放支持延迟派发 E3，避免在 commit_settlement 落盘前提前派发", %{

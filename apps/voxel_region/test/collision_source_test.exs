@@ -103,11 +103,19 @@ defmodule VoxelRegion.CollisionSourceTest do
       end)
 
     assert_receive {:reading, prop_worker}, 10_000
+
     # prop_worker 已停在 receive :continue_read，立即撤销读源闸避免后续 World.apply_edits 的 prepare 也被拦截。
     Application.delete_env(:voxel_region, :w1_read_barrier)
 
     try do
-      assert_receive event when elem(event, 0) in [:canonical_snapshot, :canonical_window_properties, :canonical_delta], 10_000
+      assert_receive event
+                     when elem(event, 0) in [
+                            :canonical_snapshot,
+                            :canonical_window_properties,
+                            :canonical_delta
+                          ],
+                     10_000
+
       assert {:canonical_snapshot, :split_window, snapshot} = event
       refute Map.has_key?(snapshot, :property_context)
       assert snapshot.transaction_seq == base_seq
@@ -121,11 +129,27 @@ defmodule VoxelRegion.CollisionSourceTest do
     end
 
     assert :ok = Task.await(join, 300_000)
-    assert_receive event when elem(event, 0) in [:canonical_snapshot, :canonical_window_properties, :canonical_delta], 10_000
+
+    assert_receive event
+                   when elem(event, 0) in [
+                          :canonical_snapshot,
+                          :canonical_window_properties,
+                          :canonical_delta
+                        ],
+                   10_000
+
     assert {:canonical_window_properties, :split_window, properties, @box} = event
     assert properties.transaction_seq == base_seq
     assert Map.has_key?(properties, :property_context)
-    assert_receive event when elem(event, 0) in [:canonical_snapshot, :canonical_window_properties, :canonical_delta], 10_000
+
+    assert_receive event
+                   when elem(event, 0) in [
+                          :canonical_snapshot,
+                          :canonical_window_properties,
+                          :canonical_delta
+                        ],
+                   10_000
+
     assert {:canonical_delta, %CanonicalDelta{transaction_seq: seq}} = event
     assert seq == base_seq + 1
   end
@@ -150,6 +174,7 @@ defmodule VoxelRegion.CollisionSourceTest do
       end)
 
     assert_receive {:reading, prop_worker}, 10_000
+
     # prop_worker 已停在 receive :continue_read，立即撤销读源闸避免后续 World.apply_edits 的 prepare 也被拦截。
     Application.delete_env(:voxel_region, :w1_read_barrier)
 
@@ -168,18 +193,33 @@ defmodule VoxelRegion.CollisionSourceTest do
         end)
 
       # 不放行 prop_worker：第二窗必须立即抢占旧属性构建，严禁死等旧窗口属性完成。
-      assert_receive event when elem(event, 0) in [:canonical_snapshot, :canonical_window_properties, :canonical_delta],
+      assert_receive event
+                     when elem(event, 0) in [
+                            :canonical_snapshot,
+                            :canonical_window_properties,
+                            :canonical_delta
+                          ],
                      3_000
 
       assert {:canonical_delta, %CanonicalDelta{transaction_seq: ^seq1}} = event
 
-      assert_receive event when elem(event, 0) in [:canonical_snapshot, :canonical_window_properties, :canonical_delta],
+      assert_receive event
+                     when elem(event, 0) in [
+                            :canonical_snapshot,
+                            :canonical_window_properties,
+                            :canonical_delta
+                          ],
                      3_000
 
       assert {:canonical_snapshot, :window_2, snap2} = event
       assert snap2.transaction_seq == seq1
 
-      assert_receive event when elem(event, 0) in [:canonical_snapshot, :canonical_window_properties, :canonical_delta],
+      assert_receive event
+                     when elem(event, 0) in [
+                            :canonical_snapshot,
+                            :canonical_window_properties,
+                            :canonical_delta
+                          ],
                      5_000
 
       assert {:canonical_window_properties, :window_2, props2, ^box2} = event
@@ -208,15 +248,24 @@ defmodule VoxelRegion.CollisionSourceTest do
   defp start_deferred_property_world(root) do
     stop_supervised!(World)
     fixtures = Path.expand("fixtures", __DIR__)
-    magic_path = Path.join([fixtures, "magic", "1338b18efa9c1499667f84a648c4758eabb3df2fdf1f74d89317336330fa2dd5.json"])
+
+    magic_path =
+      Path.join([
+        fixtures,
+        "magic",
+        "1338b18efa9c1499667f84a648c4758eabb3df2fdf1f74d89317336330fa2dd5.json"
+      ])
+
     prop_path = Path.join(root, "w1_deferred_props.json")
     File.cp!(VoxelRegion.TestSupport.catalog(), prop_path)
     env_path = Path.join([fixtures, "combustion", "environment-radiation.json"])
 
     clock = start_supervised!({VoxelRegion.TestSupport.WorldClock, 0})
+
     opts = [
       clock: {VoxelRegion.TestSupport.WorldClock, clock},
-      world_profile: VoxelRegion.TestSupport.isolated_profile(), source: PreparingStore,
+      world_profile: VoxelRegion.TestSupport.isolated_profile(),
+      source: PreparingStore,
       log: VoxelRegion.OverlayLog.File,
       root: root,
       manifest_path: Path.join(root, "manifest.json"),
@@ -227,6 +276,7 @@ defmodule VoxelRegion.CollisionSourceTest do
     ]
 
     w1 = start_supervised!({World, opts}, id: :deferred_prop_world)
+
     # 在相邻区 {-1,8,0} 放一块垫脚石，施法者站在其上做〈聚〉，使 4 m 球跨入未改写区域 {0,8,0} 写入灵炁偏离记录而不改 {0,8,0} 地形。
     assert {:ok, _} = World.apply_edits(w1, [{{-1, 557, 40}, 11}])
 
@@ -241,7 +291,12 @@ defmodule VoxelRegion.CollisionSourceTest do
       controller: :player
     }
 
-    actor = Map.put(actor_cfg, :player, start_supervised!({VoxelRegion.TestSupport.Actor, actor_cfg}, id: make_ref()))
+    actor =
+      Map.put(
+        actor_cfg,
+        :player,
+        start_supervised!({VoxelRegion.TestSupport.Actor, actor_cfg}, id: make_ref())
+      )
 
     req = %{
       request_id: 1,
@@ -258,7 +313,13 @@ defmodule VoxelRegion.CollisionSourceTest do
       material: 0
     }
 
-    assert {:ok, _} = VoxelRegion.TestSupport.spell(w1, Map.merge(actor, %{received_us: 1_000_000, clock_node: node()}), req)
+    assert {:ok, _} =
+             VoxelRegion.TestSupport.spell(
+               w1,
+               Map.merge(actor, %{received_us: 1_000_000, clock_node: node()}),
+               req
+             )
+
     assert :ok = World.compact(w1)
     :ok = stop_supervised!(:deferred_prop_world)
 
@@ -274,7 +335,12 @@ defmodule VoxelRegion.CollisionSourceTest do
     subscriber = self()
     Application.put_env(:voxel_region, :w1_prepare_observer, self())
     Application.put_env(:voxel_region, :w1_read_barrier, {0, {-1, 7, -1}})
-    join = Task.async(fn -> World.canonical_snapshot_and_subscribe(world, @box, subscriber, :cache_window) end)
+
+    join =
+      Task.async(fn ->
+        World.canonical_snapshot_and_subscribe(world, @box, subscriber, :cache_window)
+      end)
+
     assert_receive {:reading, reader}, 10_000
     Application.delete_env(:voxel_region, :w1_read_barrier)
     assert {:ok, 1} = World.apply_edits(world, [{{400, 558, 40}, 11}])
@@ -389,7 +455,8 @@ defmodule VoxelRegion.CollisionSourceTest do
       join =
         Task.async(fn ->
           World.canonical_snapshot_and_subscribe(world, @box, subscriber, make_ref(), true,
-            defer_properties: unquote(deferred))
+            defer_properties: unquote(deferred)
+          )
         end)
 
       assert_receive {:reading, reader}, 10_000
@@ -680,7 +747,8 @@ defmodule VoxelRegion.CollisionSourceTest do
       :sys.install(
         world,
         {fn
-           acc, {:in, {:"$gen_call", _, msg}}, _ when is_tuple(msg) and elem(msg, 0) == :window_input ->
+           acc, {:in, {:"$gen_call", _, msg}}, _
+           when is_tuple(msg) and elem(msg, 0) == :window_input ->
              send(parent, {:unexpected_window_input, msg})
              acc
 
@@ -693,7 +761,12 @@ defmodule VoxelRegion.CollisionSourceTest do
     sub = spawn(fn -> receive do: (:stop -> :ok) end)
     Application.put_env(:voxel_region, :w1_prepare_observer, self())
     Application.put_env(:voxel_region, :w1_read_barrier, {0, {0, 8, 0}})
-    join = Task.async(fn -> World.canonical_snapshot_and_subscribe(world, @box, sub, :ets_down, false) end)
+
+    join =
+      Task.async(fn ->
+        World.canonical_snapshot_and_subscribe(world, @box, sub, :ets_down, false)
+      end)
+
     assert_receive {:reading, _feed}, 10_000
     Process.exit(sub, :kill)
     assert {:error, :canonical_feed_down} = Task.await(join, 10_000)

@@ -6,10 +6,26 @@ defmodule VoxelRegion.RegionServeSnapshotTest do
   alias MmoContracts.Voxel.{Codec, Payload}
 
   setup do
-    root = Path.join(System.tmp_dir!(), "serve_snapshot_#{System.pid()}_#{System.unique_integer([:positive])}")
+    root =
+      Path.join(
+        System.tmp_dir!(),
+        "serve_snapshot_#{System.pid()}_#{System.unique_integer([:positive])}"
+      )
+
     File.mkdir_p!(root)
-    world = start_supervised!({World, source: TestSupport.Source, log: TestSupport.Log,
-      root: root, observer: self(), name: nil, property_catalog_path: nil, prefab_catalog_path: nil})
+
+    world =
+      start_supervised!(
+        {World,
+         source: TestSupport.Source,
+         log: TestSupport.Log,
+         root: root,
+         observer: self(),
+         name: nil,
+         property_catalog_path: nil,
+         prefab_catalog_path: nil}
+      )
+
     on_exit(fn -> File.rm_rf!(root) end)
     %{world: world}
   end
@@ -27,8 +43,12 @@ defmodule VoxelRegion.RegionServeSnapshotTest do
     assert binary_part(old_payload.cells, Payload.cell_index({2, 2, 2}) * 2, 2) == <<11, 0>>
     finish(world, token, job, item, cache, :payload)
 
-    assert {:ok, response} = World.serve(world, IO.iodata_to_binary(Codec.encode_request(123, [item])))
-    assert {:ok, 123, [{:payload, 0, {0, 0, 0}, bytes}]} = Codec.decode_reply(IO.iodata_to_binary(response))
+    assert {:ok, response} =
+             World.serve(world, IO.iodata_to_binary(Codec.encode_request(123, [item])))
+
+    assert {:ok, 123, [{:payload, 0, {0, 0, 0}, bytes}]} =
+             Codec.decode_reply(IO.iodata_to_binary(response))
+
     assert {:ok, current} = Payload.decode(bytes)
     assert current.seq == 2
     assert binary_part(current.cells, Payload.cell_index({2, 2, 2}) * 2, 2) == <<19, 0>>
@@ -85,7 +105,11 @@ defmodule VoxelRegion.RegionServeSnapshotTest do
 
   defp frozen(world, item, job) do
     state = :sys.get_state(world)
-    key = {:payload, state.coalesce_id, item.level, item.region, Map.get(state.payload_epoch, {item.level,item.region},0)}
+
+    key =
+      {:payload, state.coalesce_id, item.level, item.region,
+       Map.get(state.payload_epoch, {item.level, item.region}, 0)}
+
     assert {:coalesce, ^key, input} = job.input
     input
   end

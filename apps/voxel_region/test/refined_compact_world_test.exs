@@ -15,22 +15,76 @@ defmodule VoxelRegion.RefinedCompactWorldTest do
   @anchor {-504, 520, 1040}
 
   setup do
-    root = Path.join(System.tmp_dir!(), "refined_compact_#{System.pid()}_#{System.unique_integer([:positive])}")
+    root =
+      Path.join(
+        System.tmp_dir!(),
+        "refined_compact_#{System.pid()}_#{System.unique_integer([:positive])}"
+      )
+
     prefabs = Path.join(root, "prefabs")
     File.mkdir_p!(prefabs)
     catalog = Path.join(root, "properties.json")
-    File.write!(catalog, Jason.encode!(%{schema_version: 1, tags: [%{id: "damage"}],
-      tools: [%{id: "pick", tool_id: 1, action: "damage", power: 30, range_macro: 6, interval_seconds: 0.5}], definitions: [],
-      materials: for(id <- 0..23, do: %{material_id: id, max_hp_per_macro: if(id == 0, do: 0, else: 100),
-        defense: 0, tags: [], responses: [%{action: "damage", multiplier: 1}]})}))
-    cells = for slot <- 0..32, do: {Prefab.micro_coord({0, 0, 0}, slot), if(rem(slot, 2) == 0, do: 11, else: 19)}
+
+    File.write!(
+      catalog,
+      Jason.encode!(%{
+        schema_version: 1,
+        tags: [%{id: "damage"}],
+        tools: [
+          %{
+            id: "pick",
+            tool_id: 1,
+            action: "damage",
+            power: 30,
+            range_macro: 6,
+            interval_seconds: 0.5
+          }
+        ],
+        definitions: [],
+        materials:
+          for(
+            id <- 0..23,
+            do: %{
+              material_id: id,
+              max_hp_per_macro: if(id == 0, do: 0, else: 100),
+              defense: 0,
+              tags: [],
+              responses: [%{action: "damage", multiplier: 1}]
+            }
+          )
+      })
+    )
+
+    cells =
+      for slot <- 0..32,
+          do: {Prefab.micro_coord({0, 0, 0}, slot), if(rem(slot, 2) == 0, do: 11, else: 19)}
+
     bytes = Prefab.encode(%{cells: cells, children: [], attachments: [], macro_cells: []})
     File.write!(Path.join(prefabs, "sample.vxpd"), bytes)
-    opts = [world_profile: VoxelRegion.TestSupport.isolated_profile(), source: Source, log: OverlayLog.File, root: root, observer: self(), name: nil,
-      property_catalog_path: catalog, prefab_catalog_path: prefabs, production_materials: [11, 19]]
+
+    opts = [
+      world_profile: VoxelRegion.TestSupport.isolated_profile(),
+      source: Source,
+      log: OverlayLog.File,
+      root: root,
+      observer: self(),
+      name: nil,
+      property_catalog_path: catalog,
+      prefab_catalog_path: prefabs,
+      production_materials: [11, 19]
+    ]
+
     world = start_supervised!({World, opts})
-    actor = %{cid: 1001, gate: self(), identity: :compact_reader,
-      refresh: &Actor.tool_context/2, eye: {-63.0, 65.0, 129.0}, tick_us: 16_667}
+
+    actor = %{
+      cid: 1001,
+      gate: self(),
+      identity: :compact_reader,
+      refresh: &Actor.tool_context/2,
+      eye: {-63.0, 65.0, 129.0},
+      tick_us: 16_667
+    }
+
     actor = Map.put(actor, :player, start_supervised!({Actor, actor}))
     on_exit(fn -> File.rm_rf!(root) end)
     %{world: world, opts: opts, root: root, actor: actor, id: :crypto.hash(:sha256, bytes)}
@@ -38,14 +92,24 @@ defmodule VoxelRegion.RefinedCompactWorldTest do
 
   test "format2 冷恢复的 HTTP、碰撞窗口、Feed 首读相同；换身份无碰撞差额，正常移除准确回收", c do
     # 作者免费放置的局部损伤件不退料。用真实角色付款，重启后按实际槽数结算。
-    assert {:ok, 1} = World.material_supply(c.world,1001,"slots",%{11 => 17,19 => 16})
-    assert {:ok, 2} = World.prefab_intent(c.world,c.actor,:voxel_prefab_place_v1,%{definition_id: c.id, anchor: @anchor, orientation: 0, client_intent_seq: 1})
-    assert Enum.all?(World.material_balances(c.world,1001), &(&1.balance == 0))
+    assert {:ok, 1} = World.material_supply(c.world, 1001, "slots", %{11 => 17, 19 => 16})
+
+    assert {:ok, 2} =
+             World.prefab_intent(c.world, c.actor, :voxel_prefab_place_v1, %{
+               definition_id: c.id,
+               anchor: @anchor,
+               orientation: 0,
+               client_intent_seq: 1
+             })
+
+    assert Enum.all?(World.material_balances(c.world, 1001), &(&1.balance == 0))
     before = serve(c.world)
     assert {:ok, old_payload} = Payload.decode(before)
     assert :ok = World.compact(c.world)
 
-    %{rows: rows} = OverlayLog.File.read_pages(Path.join(c.root, "overlay.log"), [{0, @region}], [])
+    %{rows: rows} =
+      OverlayLog.File.read_pages(Path.join(c.root, "overlay.log"), [{0, @region}], [])
+
     stored =
       for %{segment: 2, payload: bytes} = row <- rows,
           assert(match?(<<"VXP3", 1::8, _::binary>>, bytes)),
@@ -53,41 +117,59 @@ defmodule VoxelRegion.RefinedCompactWorldTest do
           {cell, slots} <- cell_map,
           into: %{},
           do: {cell, slots}
+
     assert is_struct(stored[@cell], VoxelRegion.RefinedSlots)
     assert VoxelRegion.RefinedSlots.size(stored[@cell]) == 33
 
-    world = Enum.reduce([:http, :collision_reader, :feed], c.world, fn reader, _world ->
-      stop_supervised!(World)
-      world = start_supervised!({World, c.opts})
-      assert World.stats(world).resident_pages == 0
-      assert read_first(world, reader) == before
-      world
-    end)
+    world =
+      Enum.reduce([:http, :collision_reader, :feed], c.world, fn reader, _world ->
+        stop_supervised!(World)
+        world = start_supervised!({World, c.opts})
+        assert World.stats(world).resident_pages == 0
+        assert read_first(world, reader) == before
+        world
+      end)
 
     assert :ok = World.canonical_snapshot_and_subscribe(world, @box, self(), :collision, true)
-    assert_receive {:canonical_snapshot, :collision, %{transaction_seq: 2, chunks: chunks}}, 30_000
+
+    assert_receive {:canonical_snapshot, :collision, %{transaction_seq: 2, chunks: chunks}},
+                   30_000
+
     coord = CollisionSource.chunk_coord(@cell)
     old_chunk = Enum.find(chunks, &(&1.coord == coord))
     assert old_chunk == CollisionSource.capture(old_payload, coord)
     assert old_chunk.n == 128
 
-    assert {:ok, 3} = World.prefab_intent(world,c.actor,:voxel_prefab_replace_v1,%{instance_id: {2,0}, definition_id: c.id, client_intent_seq: 2})
+    assert {:ok, 3} =
+             World.prefab_intent(world, c.actor, :voxel_prefab_replace_v1, %{
+               instance_id: {2, 0},
+               definition_id: c.id,
+               client_intent_seq: 2
+             })
+
     assert_receive {:canonical_delta, %{transaction_seq: 3, chunks: []}}, 30_000
     assert [%{slots: slots}] = World.material_snapshot(world, [], [@cell]).probe_occupancy
-    assert Enum.sort(Enum.map(slots, &{&1.material, &1.count, &1.instance})) ==
-      [{11, 17, [3, 0]}, {19, 16, [3, 0]}]
 
-    assert {:ok, 4} = World.prefab_intent(world, c.actor, :voxel_prefab_remove_v1,
-      %{instance_id: {3, 0}, client_intent_seq: 3})
+    assert Enum.sort(Enum.map(slots, &{&1.material, &1.count, &1.instance})) ==
+             [{11, 17, [3, 0]}, {19, 16, [3, 0]}]
+
+    assert {:ok, 4} =
+             World.prefab_intent(world, c.actor, :voxel_prefab_remove_v1, %{
+               instance_id: {3, 0},
+               client_intent_seq: 3
+             })
+
     assert_receive {:canonical_delta, %{transaction_seq: 4, chunks: [new_chunk]}}, 30_000
     assert new_chunk.coord == coord
     assert new_chunk.n == 16
     assert new_chunk.cells == :binary.copy(<<0>>, 16 * 16 * 16)
     assert old_chunk.cells != new_chunk.cells
+
     assert Enum.sort(Enum.map(World.material_balances(world, 1001), &{&1.material, &1.balance})) ==
-      [{11, 17}, {19, 16}]
+             [{11, 17}, {19, 16}]
+
     assert [%{refined: false, material: 0, slots: []}] =
-      World.material_snapshot(world, [], [@cell]).probe_occupancy
+             World.material_snapshot(world, [], [@cell]).probe_occupancy
   end
 
   test "33 槽地块导出仍是 format1 map，序列化后安装到独立世界并从 format2 冷恢复", c do
@@ -102,8 +184,10 @@ defmodule VoxelRegion.RefinedCompactWorldTest do
     File.mkdir_p!(prefabs)
     opts = Keyword.merge(c.opts, root: root, prefab_catalog_path: prefabs)
     target = start_supervised!({World, opts}, id: :parcel_target)
+
     assert {:ok, %{seq: 1, cells: 1, instances: 1, units: %{11 => 17, 19 => 16}}} =
-      World.parcel_install(target, "compact-format1", copied, {63, -65, -130})
+             World.parcel_install(target, "compact-format1", copied, {63, -65, -130})
+
     payload = VoxelRegion.TestSupport.payload(target, 0, {0, 0, 0})
     assert payload.refined[4423] == copied.refined[@cell]
     assert :ok = World.compact(target)
@@ -116,24 +200,43 @@ defmodule VoxelRegion.RefinedCompactWorldTest do
   end
 
   defp read_first(world, :http), do: serve(world)
+
   defp read_first(world, :collision_reader) do
     reader = VoxelRegion.TestSupport.reader()
-    assert :ok = World.canonical_snapshot_and_subscribe(world, @box, reader, :collision_reader, true)
-    assert_receive {^reader, {:canonical_snapshot, :collision_reader, %{transaction_seq: 2, regions: [{@region, bytes}],chunks: chunks}}}, 30_000
+
+    assert :ok =
+             World.canonical_snapshot_and_subscribe(world, @box, reader, :collision_reader, true)
+
+    assert_receive {^reader,
+                    {:canonical_snapshot, :collision_reader,
+                     %{transaction_seq: 2, regions: [{@region, bytes}], chunks: chunks}}},
+                   30_000
+
     assert chunks != []
-    VoxelRegion.TestSupport.stop_reader(world,reader)
+    VoxelRegion.TestSupport.stop_reader(world, reader)
     bytes
   end
+
   defp read_first(world, :feed) do
     assert :ok = World.canonical_snapshot_and_subscribe(world, @box, self(), :feed, false)
-    assert_receive {:canonical_snapshot, :feed, %{transaction_seq: 2, regions: [{@region, bytes}]}}, 30_000
+
+    assert_receive {:canonical_snapshot, :feed,
+                    %{transaction_seq: 2, regions: [{@region, bytes}]}},
+                   30_000
+
     bytes
   end
+
   defp serve(world) do
-    request = Codec.encode_request(123, [%{level: 0, region: @region, have_seq: 0, have_hash: 0}])
+    request =
+      Codec.encode_request(123, [%{level: 0, region: @region, have_seq: 0, have_hash: 0}])
       |> IO.iodata_to_binary()
+
     assert {:ok, reply} = World.serve(world, request)
-    assert {:ok, _, [{:payload, 0, @region, bytes}]} = Codec.decode_reply(IO.iodata_to_binary(reply))
+
+    assert {:ok, _, [{:payload, 0, @region, bytes}]} =
+             Codec.decode_reply(IO.iodata_to_binary(reply))
+
     bytes
   end
 end

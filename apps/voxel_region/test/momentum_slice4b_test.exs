@@ -120,7 +120,8 @@ defmodule VoxelRegion.MomentumSlice4bTest do
       anima: %{},
       pending_casts: %{},
       climate_zones: [],
-      canonical_deltas: [], canonical_subs: Keyword.get(opts, :canonical_subs, %{}),
+      canonical_deltas: [],
+      canonical_subs: Keyword.get(opts, :canonical_subs, %{}),
       canonical_feeds: Keyword.get(opts, :canonical_feeds, %{}),
       published_contact_solids: Keyword.get(opts, :published_contact_solids, %{}),
       source: VoxelRegion.FileStore,
@@ -362,7 +363,9 @@ defmodule VoxelRegion.MomentumSlice4bTest do
 
     assert world2.published_contact_solids[lift_id].motion_kind == :linear
     assert world2.published_contact_solids[lift_id].vel_mps == rise_op.vel_mps
-    assert world2.published_contact_solids[lift_id].t1_us - world2.published_contact_solids[lift_id].t0_us == 2_000_000
+
+    assert world2.published_contact_solids[lift_id].t1_us -
+             world2.published_contact_solids[lift_id].t0_us == 2_000_000
 
     # Tick 3..5 停留 1.5 s 跨越冷却；Tick 6 离板（pressure 跌落至 0 < 100）→ 触发降回 target 0（vel={0, -3, 0}）
     world5 =

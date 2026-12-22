@@ -20,8 +20,14 @@ defmodule VoxelRegion.World.Beacons do
   @micro VoxelRegion.Spatial.micro_resolution()
 
   @doc "维护入口：同 key 只装一次；回执记在 `material_supplies[{0, {:beacon, key}}]`。返回 GenServer reply 三元组。"
-  def install(state, key, %{id: id, name: name, core: {_, _, _} = core, landing: {_, _, _} = landing})
-      when is_binary(key) and byte_size(key) > 0 and is_binary(id) and byte_size(id) > 0 and is_binary(name) do
+  def install(state, key, %{
+        id: id,
+        name: name,
+        core: {_, _, _} = core,
+        landing: {_, _, _} = landing
+      })
+      when is_binary(key) and byte_size(key) > 0 and is_binary(id) and byte_size(id) > 0 and
+             is_binary(name) do
     rkey = {0, {:beacon, key}}
 
     case Map.fetch(state.material_supplies, rkey) do
@@ -34,9 +40,20 @@ defmodule VoxelRegion.World.Beacons do
         if anchor? do
           record = %{id: id, name: name, core: core, landing: landing}
           receipt = %{seq: state.seq + 1, beacon: id}
-          next = %{state | beacons: Map.put(state.beacons, id, record),
-            material_supplies: Map.put(state.material_supplies, rkey, receipt)}
-          commit(state, next, :operator, %{beacons: %{id => record}, material_supplies: %{rkey => receipt}}, receipt)
+
+          next = %{
+            state
+            | beacons: Map.put(state.beacons, id, record),
+              material_supplies: Map.put(state.material_supplies, rkey, receipt)
+          }
+
+          commit(
+            state,
+            next,
+            :operator,
+            %{beacons: %{id => record}, material_supplies: %{rkey => receipt}},
+            receipt
+          )
         else
           {:reply, {:error, :not_an_anchor}, state}
         end
@@ -49,16 +66,23 @@ defmodule VoxelRegion.World.Beacons do
   def use_tool(before, state, actor, request, target, tool) do
     cond do
       # 不属于任何 prefab 的命中只可能是旧式单格信标的核心格，须是锚心材料。
-      request.action != 1 or (target.owner == {0, 0} and not anchor_material?(state, target.material)) ->
+      request.action != 1 or
+          (target.owner == {0, 0} and not anchor_material?(state, target.material)) ->
         {:reply, {:error, :not_an_anchor}, before}
 
       true ->
         # 先按记录核可达距离，再读核心格：远处信标不为一次拒绝装页。
         beacon = Map.get(state.beacons, Map.get(request, :beacon_id))
+
         cond do
-          beacon == nil -> {:reply, {:error, :unknown_beacon}, before}
-          distance(actor.position, core_m(beacon)) > tool["reach_m"] -> {:reply, {:error, :too_far}, before}
-          true -> attune(before, state, actor, target, beacon)
+          beacon == nil ->
+            {:reply, {:error, :unknown_beacon}, before}
+
+          distance(actor.position, core_m(beacon)) > tool["reach_m"] ->
+            {:reply, {:error, :too_far}, before}
+
+          true ->
+            attune(before, state, actor, target, beacon)
         end
     end
   end
@@ -66,7 +90,10 @@ defmodule VoxelRegion.World.Beacons do
   defp attune(before, state, actor, target, beacon) do
     case core_target(state, beacon, target) do
       {false, _state} ->
-        {:reply, {:error, if(anchor_material?(state, target.material), do: :unknown_beacon, else: :not_an_anchor)}, before}
+        {:reply,
+         {:error,
+          if(anchor_material?(state, target.material), do: :unknown_beacon, else: :not_an_anchor)},
+         before}
 
       {true, state} ->
         attuned = Map.get(state.beacon_attunements, actor.cid, [])
@@ -76,7 +103,14 @@ defmodule VoxelRegion.World.Beacons do
         else
           list = attuned ++ [beacon.id]
           next = %{state | beacon_attunements: Map.put(state.beacon_attunements, actor.cid, list)}
-          commit(before, next, {:character, actor.cid}, %{beacon_attunements: %{actor.cid => list}}, nil)
+
+          commit(
+            before,
+            next,
+            {:character, actor.cid},
+            %{beacon_attunements: %{actor.cid => list}},
+            nil
+          )
         end
     end
   end
@@ -98,7 +132,15 @@ defmodule VoxelRegion.World.Beacons do
     state.beacons
     |> Map.values()
     |> Enum.sort_by(& &1.id)
-    |> Enum.map(&%{id: &1.id, name: &1.name, core: core_m(&1), landing: &1.landing, attuned: attuned?(state, cid, &1.id)})
+    |> Enum.map(
+      &%{
+        id: &1.id,
+        name: &1.name,
+        core: core_m(&1),
+        landing: &1.landing,
+        attuned: attuned?(state, cid, &1.id)
+      }
+    )
   end
 
   @doc "校验源信标完好且在角色交互距离内，返回 `{:ok, %{id, core_m, windup_base_s, windup_per_km_s}}` 供单域与跨世界传送复用（DRY）。"
@@ -126,7 +168,7 @@ defmodule VoxelRegion.World.Beacons do
     tool = tool(state)
 
     with {:ok, dest, state} <- intact(state, id),
-         true <- not check_attuned? or attuned?(state, cid, id) || {:error, :not_attuned} do
+         true <- (not check_attuned? or attuned?(state, cid, id)) || {:error, :not_attuned} do
       {{:ok,
         %{
           id: dest.id,
@@ -180,7 +222,8 @@ defmodule VoxelRegion.World.Beacons do
   end
 
   @doc "目录里唯一的 `beacon.use` 工具行。"
-  def tool(state), do: Enum.find_value(state.properties.tools, fn {_, t} -> t["action"] == "beacon.use" && t end)
+  def tool(state),
+    do: Enum.find_value(state.properties.tools, fn {_, t} -> t["action"] == "beacon.use" && t end)
 
   def anchor_material?(state, material),
     do: Map.get(state.properties.materials[material] || %{}, "beacon_anchor", false) == true
@@ -224,7 +267,8 @@ defmodule VoxelRegion.World.Beacons do
     {hit?, state}
   end
 
-  defp core_m(%{core: {x, y, z}}), do: {(x + 0.5) / @micro, (y + 0.5) / @micro, (z + 0.5) / @micro}
+  defp core_m(%{core: {x, y, z}}),
+    do: {(x + 0.5) / @micro, (y + 0.5) / @micro, (z + 0.5) / @micro}
 
   defp distance({ax, ay, az}, {bx, by, bz}),
     do: :math.sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by) + (az - bz) * (az - bz))

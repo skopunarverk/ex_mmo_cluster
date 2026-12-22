@@ -39,16 +39,32 @@ defmodule VoxelRegion.CombustionProductionTest do
     File.cp!(Path.join(@fixtures, "environment.json"), env)
     prefabs = Path.join(root, "prefabs")
     File.mkdir_p!(prefabs)
-    opts = [world_profile: VoxelRegion.TestSupport.isolated_profile(), source: Source, log: Log, root: root, observer: self(), name: nil,
-      property_catalog_path: catalog, thermal_environment_path: env, prefab_catalog_path: prefabs,
-      production_materials: [@clay, @stone, @coal, @wood]]
+
+    opts = [
+      world_profile: VoxelRegion.TestSupport.isolated_profile(),
+      source: Source,
+      log: Log,
+      root: root,
+      observer: self(),
+      name: nil,
+      property_catalog_path: catalog,
+      thermal_environment_path: env,
+      prefab_catalog_path: prefabs,
+      production_materials: [@clay, @stone, @coal, @wood]
+    ]
+
     w = start_supervised!({World, opts})
     :ok = VoxelRegion.TestSupport.activate_simulation(w, {{0, 0, 0}, {4, 3, 3}})
     {w, prefabs}
   end
 
   setup do
-    root = Path.join(System.tmp_dir!(), "combustion_production_#{System.pid()}_#{System.unique_integer([:positive])}")
+    root =
+      Path.join(
+        System.tmp_dir!(),
+        "combustion_production_#{System.pid()}_#{System.unique_integer([:positive])}"
+      )
+
     File.mkdir_p!(root)
     on_exit(fn -> File.rm_rf!(root) end)
     path = Path.join(@fixtures, @digest <> ".json")
@@ -58,35 +74,78 @@ defmodule VoxelRegion.CombustionProductionTest do
     env = Jason.decode!(File.read!(Path.join(@fixtures, "environment.json")))
     # 一宏格 = 512 微格；余额单位为 material_units_per_micro 量子。
     macro_units = data["attachments"]["material_units_per_micro"] * 512
-    %{root: root, path: path, data: data, materials: materials, tools: tools,
-      ambient: env["ambient_kelvin"], macro_units: macro_units}
+
+    %{
+      root: root,
+      path: path,
+      data: data,
+      materials: materials,
+      tools: tools,
+      ambient: env["ambient_kelvin"],
+      macro_units: macro_units
+    }
   end
 
   defp actor(eye) do
-    actor = %{cid: 1001, gate: self(), identity: make_ref(), refresh: &Actor.tool_context/2,
-      eye: eye, tick_us: 16_667}
+    actor = %{
+      cid: 1001,
+      gate: self(),
+      identity: make_ref(),
+      refresh: &Actor.tool_context/2,
+      eye: eye,
+      tick_us: 16_667
+    }
+
     Map.put(actor, :player, start_supervised!({Actor, actor}, id: make_ref()))
   end
 
   defp build(w, prefabs, actor, macros, anchor, seq) do
-    cells = for {{x, y, z}, m} <- Enum.sort(macros), into: <<>>,
-      do: <<x::signed-little-32, y::signed-little-32, z::signed-little-32, m::16-little>>
-    bytes = <<"VXPD", 3::32-little, 0::32-little, 0::32-little, 0::32-little,
-      map_size(macros)::32-little, cells::binary>>
+    cells =
+      for {{x, y, z}, m} <- Enum.sort(macros),
+          into: <<>>,
+          do: <<x::signed-little-32, y::signed-little-32, z::signed-little-32, m::16-little>>
+
+    bytes =
+      <<"VXPD", 3::32-little, 0::32-little, 0::32-little, 0::32-little,
+        map_size(macros)::32-little, cells::binary>>
+
     id = :crypto.hash(:sha256, bytes)
     File.write!(Path.join(prefabs, Base.encode16(id) <> ".vxpd"), bytes)
     :ok = World.publish_prefabs(w, prefabs)
-    {:ok, _} = World.prefab_intent(w, actor, :voxel_prefab_place_v1,
-      %{definition_id: id, anchor: anchor, orientation: 0, client_intent_seq: seq})
+
+    {:ok, _} =
+      World.prefab_intent(w, actor, :voxel_prefab_place_v1, %{
+        definition_id: id,
+        anchor: anchor,
+        orientation: 0,
+        client_intent_seq: seq
+      })
   end
 
   defp operate(w, actor, direction, tool, seq) do
-    query = %{request_id: seq, client_intent_seq: seq, logical_scene_id: 1, action: 0, tool_id: tool,
-      direction: direction, micro: {0, 0, 0}, granularity: 0, incarnation: 0, owner: {0, 0}, material: 0}
+    query = %{
+      request_id: seq,
+      client_intent_seq: seq,
+      logical_scene_id: 1,
+      action: 0,
+      tool_id: tool,
+      direction: direction,
+      micro: {0, 0, 0},
+      granularity: 0,
+      incarnation: 0,
+      owner: {0, 0},
+      material: 0
+    }
+
     {:ok, target} = World.tool_intent(w, actor, query)
-    request = Map.merge(query, Map.take(target, [:micro, :granularity, :incarnation, :owner, :material]))
-    World.tool_intent(w, Map.merge(actor, %{received_us: seq * 1_000_000, clock_node: node()}),
-      %{request | action: 1})
+
+    request =
+      Map.merge(query, Map.take(target, [:micro, :granularity, :incarnation, :owner, :material]))
+
+    World.tool_intent(w, Map.merge(actor, %{received_us: seq * 1_000_000, clock_node: node()}), %{
+      request
+      | action: 1
+    })
   end
 
   defp micro({x, y, z}), do: {x * 8, y * 8, z * 8}
@@ -105,9 +164,13 @@ defmodule VoxelRegion.CombustionProductionTest do
   defp history(w, from_seq, rows, elapsed) do
     World.entries_after(w, from_seq)
     |> Enum.map_reduce({rows, elapsed}, fn txn, {rows, elapsed} ->
-      rows = Enum.reduce(Map.get(txn, :property_states, []), rows, fn t, rows ->
-        if t.flags == 1, do: Map.delete(rows, Damage.key(t)), else: Map.put(rows, Damage.key(t), t)
-      end)
+      rows =
+        Enum.reduce(Map.get(txn, :property_states, []), rows, fn t, rows ->
+          if t.flags == 1,
+            do: Map.delete(rows, Damage.key(t)),
+            else: Map.put(rows, Damage.key(t), t)
+        end)
+
       elapsed = if txn[:thermal], do: txn.thermal.elapsed_s, else: elapsed
       {{elapsed, rows}, {rows, elapsed}}
     end)
@@ -120,8 +183,14 @@ defmodule VoxelRegion.CombustionProductionTest do
     stone_count = map_size(@furnace) - 2
     ignite = c.tools[9]
     ignite_units = ignite["fuel_units"] * c.data["attachments"]["material_units_per_micro"]
-    assert {:ok, _} = World.material_supply(w, 1001, "furnace",
-      %{@stone => stone_count * c.macro_units, @wood => 2 * c.macro_units, @coal => ignite_units})
+
+    assert {:ok, _} =
+             World.material_supply(w, 1001, "furnace", %{
+               @stone => stone_count * c.macro_units,
+               @wood => 2 * c.macro_units,
+               @coal => ignite_units
+             })
+
     builder = actor({-3.0, 1.5, 1.5})
     build(w, prefabs, builder, @furnace, {0, 0, 0}, 1)
     assert balance(w, @stone) == 0 and balance(w, @wood) == 0
@@ -148,8 +217,9 @@ defmodule VoxelRegion.CombustionProductionTest do
     t_res = fn row -> c.materials[row.material]["heat_resistance_kelvin"] end
 
     for {elapsed, rows} <- timeline do
-      for {_, row} <- rows, Map.has_key?(row, :temperature_kelvin),
-        do: assert(row.temperature_kelvin < t_res.(row), "#{inspect(row.micro)} at #{elapsed}")
+      for {_, row} <- rows,
+          Map.has_key?(row, :temperature_kelvin),
+          do: assert(row.temperature_kelvin < t_res.(row), "#{inspect(row.micro)} at #{elapsed}")
 
       case at(rows, @front) do
         %{} = row ->
@@ -168,60 +238,111 @@ defmodule VoxelRegion.CombustionProductionTest do
     assert removed_at - e0 == burn_s
 
     # 后芯只受传导加热（设计 §3：峰值约 475 K < 573.15 K 点火），全程只烧前芯一格燃料。
-    refute Enum.any?(timeline, fn {_, rows} -> Map.get(at(rows, @rear) || %{}, :burning, false) end)
+    refute Enum.any?(timeline, fn {_, rows} ->
+             Map.get(at(rows, @rear) || %{}, :burning, false)
+           end)
+
     assert_in_delta final.thermal.fuel_initialized_j, fuel, 1.0e-6
     assert_in_delta final.thermal.combustion_j, fuel, 1.0e-3
     assert Map.get(final.thermal, :discarded_fuel_j, 0.0) == 0.0
 
     # 邻接前芯的四块石头在 120 s 前至少一块 ≥ 343.15 K（设计阈值 +50 K）。
-    neighbours = for {dx, dy, dz} <- [{0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}],
-      do: {elem(@front, 0) + dx, elem(@front, 1) + dy, elem(@front, 2) + dz}
-    hottest = for {elapsed, rows} <- timeline, elapsed - e0 <= burn_s, k <- neighbours,
-      row = at(rows, k), row != nil, do: row.temperature_kelvin
+    neighbours =
+      for {dx, dy, dz} <- [{0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}],
+          do: {elem(@front, 0) + dx, elem(@front, 1) + dy, elem(@front, 2) + dz}
+
+    hottest =
+      for {elapsed, rows} <- timeline,
+          elapsed - e0 <= burn_s,
+          k <- neighbours,
+          row = at(rows, k),
+          row != nil,
+          do: row.temperature_kelvin
+
     assert Enum.max(hottest) >= 343.15
 
     # 供热账 = 点火热 + 燃烧放热（燃烧是供热的子账）；
     # 显热账：世界所有带温度宏格的 C·(T − 环境) = 供热 + 环境交换（负为散失）+ 重标 − 移除。
-    assert_in_delta final.thermal.supplied_j, ignite["heat_energy_j"] + final.thermal.combustion_j, 1.0e-3
-    sensible = for {_, row} <- final.damage, Map.has_key?(row, :temperature_kelvin), reduce: 0.0 do
-      sum -> sum + c.materials[row.material]["heat_capacity_per_macro"] * (row.temperature_kelvin - c.ambient)
-    end
-    ledger = final.thermal.supplied_j + final.thermal.environment_j +
-      Map.get(final.thermal, :parameter_rebase_j, 0.0) - final.thermal.removed_j
+    assert_in_delta final.thermal.supplied_j,
+                    ignite["heat_energy_j"] + final.thermal.combustion_j,
+                    1.0e-3
+
+    sensible =
+      for {_, row} <- final.damage, Map.has_key?(row, :temperature_kelvin), reduce: 0.0 do
+        sum ->
+          sum +
+            c.materials[row.material]["heat_capacity_per_macro"] *
+              (row.temperature_kelvin - c.ambient)
+      end
+
+    ledger =
+      final.thermal.supplied_j + final.thermal.environment_j +
+        Map.get(final.thermal, :parameter_rebase_j, 0.0) - final.thermal.removed_j
+
     assert_in_delta sensible, ledger, 1.0e-6 * final.thermal.supplied_j
   end
 
   test "露天相邻两块木头：点燃一块，另一块 60 s 内被引燃", c do
     {w, prefabs} = start(c.root, c.path)
     ignite_units = c.tools[9]["fuel_units"] * c.data["attachments"]["material_units_per_micro"]
-    assert {:ok, _} = World.material_supply(w, 1001, "pair", %{@wood => 2 * c.macro_units, @coal => ignite_units})
+
+    assert {:ok, _} =
+             World.material_supply(w, 1001, "pair", %{
+               @wood => 2 * c.macro_units,
+               @coal => ignite_units
+             })
+
     player = actor({-3.0, 0.5, 0.5})
     build(w, prefabs, player, %{{0, 0, 0} => @wood, {1, 0, 0} => @wood}, {0, 0, 0}, 1)
     assert {:ok, _} = operate(w, player, {1.0, 0.0, 0.0}, 9, 1)
     lit = observe(w)
     assert at(lit.damage, {0, 0, 0}).burning
     run_until(w, &(&1.thermal.elapsed_s - lit.thermal.elapsed_s >= 60.0))
-    ignited = World.entries_after(w, lit.seq)
-      |> Enum.find(fn txn -> Enum.any?(Map.get(txn, :property_states, []), &(macro_row?(&1, {1, 0, 0}) and Map.get(&1, :burning, false))) end)
+
+    ignited =
+      World.entries_after(w, lit.seq)
+      |> Enum.find(fn txn ->
+        Enum.any?(
+          Map.get(txn, :property_states, []),
+          &(macro_row?(&1, {1, 0, 0}) and Map.get(&1, :burning, false))
+        )
+      end)
+
     assert ignited != nil
     assert ignited.thermal.elapsed_s - lit.thermal.elapsed_s <= 60.0
   end
 
   test "旧目录下部分燃烧的木块经参数发布重标，拆回不超过原料量", c do
     # 旧目录 = 本次调参前的木材行（k 12、热阻 873.15、100 MJ、300 kW），其余字节同新目录。
-    old_data = Map.update!(c.data, "materials", &Enum.map(&1, fn m ->
-      if m["material_id"] == @wood,
-        do: Map.merge(m, %{"thermal_conductivity" => 12.0, "heat_resistance_kelvin" => 873.15,
-          "fuel_energy_per_macro_j" => 1.0e8, "burn_power_per_macro_w" => 3.0e5}),
-        else: m
-    end))
+    old_data =
+      Map.update!(
+        c.data,
+        "materials",
+        &Enum.map(&1, fn m ->
+          if m["material_id"] == @wood,
+            do:
+              Map.merge(m, %{
+                "thermal_conductivity" => 12.0,
+                "heat_resistance_kelvin" => 873.15,
+                "fuel_energy_per_macro_j" => 1.0e8,
+                "burn_power_per_macro_w" => 3.0e5
+              }),
+            else: m
+        end)
+      )
+
     old_path = Path.join(c.root, "old.json")
     File.write!(old_path, Jason.encode!(old_data))
     {w, prefabs} = start(c.root, old_path)
     per_use = c.data["attachments"]["material_units_per_micro"]
-    assert {:ok, _} = World.material_supply(w, 1001, "partial",
-      %{@wood => c.macro_units, @coal => c.tools[9]["fuel_units"] * per_use,
-        @clay => c.tools[10]["fuel_units"] * per_use})
+
+    assert {:ok, _} =
+             World.material_supply(w, 1001, "partial", %{
+               @wood => c.macro_units,
+               @coal => c.tools[9]["fuel_units"] * per_use,
+               @clay => c.tools[10]["fuel_units"] * per_use
+             })
+
     player = actor({-3.0, 0.5, 0.5})
     build(w, prefabs, player, %{{0, 0, 0} => @wood}, {0, 0, 0}, 1)
     assert balance(w, @wood) == 0
@@ -231,28 +352,34 @@ defmodule VoxelRegion.CombustionProductionTest do
 
     assert :ok = World.publish_parameters(w, c.path, burnt.property_digest)
     new_digest = VoxelRegion.TestSupport.catalog_digest(c.path)
+
     # 发布事务之前的最后一行与发布事务中的同一行对照（后台定时提交不影响这一对）。
     {previous, published} =
       World.entries_after(w, lit.seq)
       |> Enum.reduce_while(at(lit.damage, {0, 0, 0}), fn txn, row ->
-        case Enum.find(txn.property_states, &(macro_row?(&1, {0, 0, 0}))) do
+        case Enum.find(txn.property_states, &macro_row?(&1, {0, 0, 0})) do
           nil -> {:cont, row}
           %{digest: ^new_digest} = next -> {:halt, {row, next}}
           next -> {:cont, next}
         end
       end)
+
     assert previous.burning and previous.remaining_fuel_j < 1.0e8 and previous.power_w == 3.0e5
     # 已烧比例不变：余量 × 12 MJ / 100 MJ；燃烧中功率取新目录 100 kW。
     assert_in_delta published.remaining_fuel_j, previous.remaining_fuel_j * 0.12, 1.0e-6
     assert published.power_w == 1.0e5 and published.burning
+
     assert_in_delta observe(w).thermal.fuel_rebase_j,
-      published.remaining_fuel_j - previous.remaining_fuel_j, 1.0e-6
+                    published.remaining_fuel_j - previous.remaining_fuel_j,
+                    1.0e-6
 
     assert {:ok, _} = operate(w, player, {1.0, 0.0, 0.0}, 10, 2)
     cooled = at(observe(w).damage, {0, 0, 0})
     refute cooled.burning
+
     Enum.reduce_while(3..40, nil, fn seq, _ ->
       [%{material: material}] = World.material_snapshot(w, [1001], [{0, 0, 0}]).probe_occupancy
+
       if material == 0 do
         {:halt, nil}
       else
@@ -260,8 +387,15 @@ defmodule VoxelRegion.CombustionProductionTest do
         {:cont, nil}
       end
     end)
+
     recovered = balance(w, @wood)
-    assert recovered == floor(c.macro_units * cooled.remaining_fuel_j / c.materials[@wood]["fuel_energy_per_macro_j"])
+
+    assert recovered ==
+             floor(
+               c.macro_units * cooled.remaining_fuel_j /
+                 c.materials[@wood]["fuel_energy_per_macro_j"]
+             )
+
     assert recovered <= c.macro_units
   end
 

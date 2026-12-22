@@ -87,9 +87,11 @@ defmodule VoxelRegion.MomentumSlice3cTest do
       epochs: %{},
       food_receipts: %{},
       anima: %{},
-      pending_casts: %{}, volleys: %{},
+      pending_casts: %{},
+      volleys: %{},
       climate_zones: [],
-      canonical_deltas: [], canonical_subs: Keyword.get(opts, :canonical_subs, %{}),
+      canonical_deltas: [],
+      canonical_subs: Keyword.get(opts, :canonical_subs, %{}),
       canonical_feeds: Keyword.get(opts, :canonical_feeds, %{}),
       published_contact_solids: Keyword.get(opts, :published_contact_solids, %{}),
       source: VoxelRegion.FileStore,
@@ -280,7 +282,12 @@ defmodule VoxelRegion.MomentumSlice3cTest do
       |> Enum.filter(&VoxelRegion.PropertyObservation.solid_in_window?(&1, far_box))
 
     assert far_solids == [
-             %SolidCollider{seq: 301, n: 0, center_m: {340.0, 5.0, 340.0}, half_m: {0.03, 1.1, 0.8}}
+             %SolidCollider{
+               seq: 301,
+               n: 0,
+               center_m: {340.0, 5.0, 340.0},
+               half_m: {0.03, 1.1, 0.8}
+             }
            ]
 
     # 3. 通过 resp.adjust 关闭 contact.enabled → 下一次 fanout_canonical 产出 :remove
@@ -306,11 +313,10 @@ defmodule VoxelRegion.MomentumSlice3cTest do
     assert_receive {:canonical_delta, %CanonicalDelta{transaction_seq: 302, solid_ops: ops_off}}
     assert ops_off == [%SolidOp{op: :remove, seq: 300, n: 0}]
 
-    assert [%CanonicalDelta{transaction_seq: 302, solid_ops: ^ops_off} | _] = world2.canonical_deltas
+    assert [%CanonicalDelta{transaction_seq: 302, solid_ops: ^ops_off} | _] =
+             world2.canonical_deltas
 
     refute Map.has_key?(world2.published_contact_solids, shield_id)
-
-
 
     # 5. 重新启用后再崩解删除，同样产出 :remove
     world3_pre = %{
@@ -328,10 +334,13 @@ defmodule VoxelRegion.MomentumSlice3cTest do
         world3_pre
       )
 
-    assert_receive {:canonical_delta, %CanonicalDelta{transaction_seq: 303, solid_ops: ops_collapse}}
+    assert_receive {:canonical_delta,
+                    %CanonicalDelta{transaction_seq: 303, solid_ops: ops_collapse}}
+
     assert ops_collapse == [%SolidOp{op: :remove, seq: 300, n: 0}]
 
-    assert [%CanonicalDelta{transaction_seq: 303, solid_ops: ^ops_collapse} | _] = world3.canonical_deltas
+    assert [%CanonicalDelta{transaction_seq: 303, solid_ops: ^ops_collapse} | _] =
+             world3.canonical_deltas
 
     refute Map.has_key?(world3.published_contact_solids, shield_id)
   end

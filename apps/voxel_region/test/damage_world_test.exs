@@ -87,7 +87,8 @@ defmodule VoxelRegion.DamageWorldTest do
       end
 
     data = %{
-      schema_version: 1, items: [],
+      schema_version: 1,
+      items: [],
       tags: [%{id: "damage"}],
       materials: materials,
       tools: [
@@ -172,8 +173,14 @@ defmodule VoxelRegion.DamageWorldTest do
         opts
       end
 
-    opts = if context[:frozen_read], do: Keyword.put(opts, :read_gate, :atomics.new(1, [])), else: opts
-    opts = unless context[:shared_assets], do: Keyword.put(opts, :world_profile, VoxelRegion.TestSupport.isolated_profile()), else: opts
+    opts =
+      if context[:frozen_read], do: Keyword.put(opts, :read_gate, :atomics.new(1, [])), else: opts
+
+    opts =
+      unless context[:shared_assets],
+        do: Keyword.put(opts, :world_profile, VoxelRegion.TestSupport.isolated_profile()),
+        else: opts
+
     w = start_supervised!({World, opts})
 
     actor = %{
@@ -228,9 +235,9 @@ defmodule VoxelRegion.DamageWorldTest do
   test "canonical feed forwards operation live but never replays it to a late subscriber", c do
     assert {:ok, _} = World.apply_edit(c.w, {1, 1, 2}, 19)
 
-
     assert :ok =
-             World.canonical_snapshot_and_subscribe(c.w,
+             World.canonical_snapshot_and_subscribe(
+               c.w,
                {{0, 0, 0}, {1, 1, 1}},
                self(),
                :audio,
@@ -262,11 +269,11 @@ defmodule VoxelRegion.DamageWorldTest do
              World.canonical_deltas_after(c.w, snapshot.transaction_seq)
 
     late = VoxelRegion.TestSupport.reader()
-    :ok = World.canonical_snapshot_and_subscribe(c.w, {{0,0,0},{1,1,1}}, late, :late, false)
+    :ok = World.canonical_snapshot_and_subscribe(c.w, {{0, 0, 0}, {1, 1, 1}}, late, :late, false)
     assert_receive {^late, {:canonical_snapshot, :late, %{transaction_seq: ^seq}}}
     refute_received {^late, {:canonical_delta, _}}
-    VoxelRegion.TestSupport.stop_reader(c.w,late)
-    assert {:ok,_} = World.apply_edit(c.w, {2,2,2}, 11)
+    VoxelRegion.TestSupport.stop_reader(c.w, late)
+    assert {:ok, _} = World.apply_edit(c.w, {2, 2, 2}, 11)
     assert_receive {:canonical_delta, _}
     refute_received {^late, {:canonical_delta, _}}
     refute Map.has_key?(retained.transaction, :operation)
@@ -594,7 +601,9 @@ defmodule VoxelRegion.DamageWorldTest do
     assert_receive {:trace, _, :receive,
                     {:"$gen_call", _, {:page_request, _, {:prepare_intent, {:tool_intent, _, _}}}}}
 
-    refute_received {:trace, _, :receive, {:"$gen_call", _, {:page_request, _, {:prepare_intent, _}}}}
+    refute_received {:trace, _, :receive,
+                     {:"$gen_call", _, {:page_request, _, {:prepare_intent, _}}}}
+
     refute_received {:trace, _, :receive, {:"$gen_call", _, {:page_request, _, {:prepare, _}}}}
     refute_received {:trace, _, :receive, {:"$gen_call", _, {:page_request, _, {:tool_range, _}}}}
 
@@ -985,9 +994,9 @@ defmodule VoxelRegion.DamageWorldTest do
 
     assert {:ok, first} = World.production_intent(c.w, c.actor, eat)
 
-
     :ok =
-      World.canonical_snapshot_and_subscribe(c.w,
+      World.canonical_snapshot_and_subscribe(
+        c.w,
         {{0, 0, 0}, {1, 1, 1}},
         self(),
         :food_join,
@@ -1005,7 +1014,15 @@ defmodule VoxelRegion.DamageWorldTest do
     assert txn.food_receipts == %{1001 => %{second => food}}
 
     late = VoxelRegion.TestSupport.reader()
-    assert :ok = World.canonical_snapshot_and_subscribe(c.w, {{0,0,0},{1,1,1}}, late, :food_rejoin, false)
+
+    assert :ok =
+             World.canonical_snapshot_and_subscribe(
+               c.w,
+               {{0, 0, 0}, {1, 1, 1}},
+               late,
+               :food_rejoin,
+               false
+             )
 
     assert_receive {^late, {:canonical_snapshot, :food_rejoin, snapshot}}
     VoxelRegion.TestSupport.stop_reader(c.w, late)
@@ -2583,7 +2600,8 @@ defmodule VoxelRegion.DamageWorldTest do
     assert {:ok, 2} = attack(c.w, c.actor, c.request, t, 1)
 
     assert :ok =
-             World.canonical_snapshot_and_subscribe(c.w,
+             World.canonical_snapshot_and_subscribe(
+               c.w,
                {{0, 0, 0}, {1, 1, 1}},
                self(),
                :join,
@@ -2598,7 +2616,8 @@ defmodule VoxelRegion.DamageWorldTest do
     assert_receive {:canonical_delta, %{transaction_seq: 3}}
 
     assert :ok =
-             World.canonical_snapshot_and_subscribe(c.w,
+             World.canonical_snapshot_and_subscribe(
+               c.w,
                {{0, 0, 0}, {1, 1, 1}},
                self(),
                :again,
@@ -2927,6 +2946,7 @@ defmodule VoxelRegion.DamageWorldTest do
     parent = self()
     spawn_link(fn -> send(parent, {:regions_result, World.serve(c.w, request)}) end)
     assert_receive {:frozen_read, reader, {10, 0, 0}}, 5_000
+
     try do
       assert {:ok, 1} = World.apply_edits(c.w, [{{703, 1, 1}, 11}, {{704, 1, 1}, 19}])
       world = c.w
@@ -2934,6 +2954,7 @@ defmodule VoxelRegion.DamageWorldTest do
     after
       send(reader, :continue_region_read)
     end
+
     assert_receive {:regions_result, {:ok, bytes}}, 5_000
 
     assert {:ok, 123, [{:payload, 0, {10, 0, 0}, left}, {:payload, 0, {11, 0, 0}, right}]} =

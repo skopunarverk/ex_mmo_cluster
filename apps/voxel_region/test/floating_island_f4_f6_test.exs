@@ -51,16 +51,37 @@ defmodule VoxelRegion.FloatingIslandF4F6Test do
   end
 
   test "禁止将岛上未来 birth 或同号 Fine 身份重标为主域整区" do
-    for birth <- [20,101] do
-      row=%{definition_id: <<1::256>>,anchor: {0,0,0},orientation: 0,fine: %{mask: <<1,0::504>>,representatives: [11]}}
-      p=%MmoContracts.Voxel.Payload{cells: :binary.copy(<<0,0>>,66*66*66),instances: %{{birth,0}=>row}}
-      bytes=MmoContracts.Voxel.Payload.encode(p,%{},101,2)
+    for birth <- [20, 101] do
+      row = %{
+        definition_id: <<1::256>>,
+        anchor: {0, 0, 0},
+        orientation: 0,
+        fine: %{mask: <<1, 0::504>>, representatives: [11]}
+      }
+
+      p = %MmoContracts.Voxel.Payload{
+        cells: :binary.copy(<<0, 0>>, 66 * 66 * 66),
+        instances: %{{birth, 0} => row}
+      }
+
+      bytes = MmoContracts.Voxel.Payload.encode(p, %{}, 101, 2)
       assert <<"VXRF", _::binary>> = bytes
-      plain = MmoContracts.Voxel.Payload.encode(%{p | instances: %{}},%{},40,1)
-      for {main, island} <- [{plain,bytes},{bytes,plain},{bytes,bytes}] do
-        assert {:error,:fine_unsupported}=FloatingIslandSeam.merge_with_island_snapshot(
-          struct(CanonicalSnapshot,l0_min: {0,0,0},l0_max_exclusive: {1,1,1},transaction_seq: 40,content_version: 1,regions: [{{0,0,0},main}],chunks: []),
-          struct(CanonicalSnapshot,regions: [{{0,0,0},island}],chunks: []),{0,0,0})
+      plain = MmoContracts.Voxel.Payload.encode(%{p | instances: %{}}, %{}, 40, 1)
+
+      for {main, island} <- [{plain, bytes}, {bytes, plain}, {bytes, bytes}] do
+        assert {:error, :fine_unsupported} =
+                 FloatingIslandSeam.merge_with_island_snapshot(
+                   struct(CanonicalSnapshot,
+                     l0_min: {0, 0, 0},
+                     l0_max_exclusive: {1, 1, 1},
+                     transaction_seq: 40,
+                     content_version: 1,
+                     regions: [{{0, 0, 0}, main}],
+                     chunks: []
+                   ),
+                   struct(CanonicalSnapshot, regions: [{{0, 0, 0}, island}], chunks: []),
+                   {0, 0, 0}
+                 )
       end
     end
   end
@@ -92,14 +113,32 @@ defmodule VoxelRegion.FloatingIslandF4F6Test do
       p =
         Protection.new()
         |> Protection.apply(%{
-          {1, 1} => %{holder: :reserved, min: {-10, -10}, max: {10, 10}, created_seq: 1, created_by: 0},
-          {1, 2} => %{holder: {:guild, 42}, min: {20, -10}, max: {40, 10}, created_seq: 1, created_by: 0}
+          {1, 1} => %{
+            holder: :reserved,
+            min: {-10, -10},
+            max: {10, 10},
+            created_seq: 1,
+            created_by: 0
+          },
+          {1, 2} => %{
+            holder: {:guild, 42},
+            min: {20, -10},
+            max: {40, 10},
+            created_seq: 1,
+            created_by: 0
+          }
         })
 
       assert :ok = Access.authorize_cells(guild_member, p, [{25, 0, 0}], :character_intent)
-      assert {:error, :protected_region} = Access.authorize_cells(guild_member, p, [{0, 0, 0}], :character_intent)
-      assert {:error, :protected_region} = Access.authorize_cells(outsider, p, [{25, 0, 0}], :character_intent)
-      assert {:error, :protected_region} = Access.authorize_cells(solo, p, [{25, 0, 0}], :character_intent)
+
+      assert {:error, :protected_region} =
+               Access.authorize_cells(guild_member, p, [{0, 0, 0}], :character_intent)
+
+      assert {:error, :protected_region} =
+               Access.authorize_cells(outsider, p, [{25, 0, 0}], :character_intent)
+
+      assert {:error, :protected_region} =
+               Access.authorize_cells(solo, p, [{25, 0, 0}], :character_intent)
 
       # 非法 guild_id（<= 0）被 author_regions 边界拒绝
       assert {:error, :invalid_region} =
@@ -121,12 +160,28 @@ defmodule VoxelRegion.FloatingIslandF4F6Test do
       players = %{
         101 =>
           start_supervised!(
-            {Actor, %{cid: 101, gate: self(), identity: make_ref(), eye: {0.0, 0.0, 0.0}, position: {0.0, 0.0, 0.0}, tick_us: 16_667}},
+            {Actor,
+             %{
+               cid: 101,
+               gate: self(),
+               identity: make_ref(),
+               eye: {0.0, 0.0, 0.0},
+               position: {0.0, 0.0, 0.0},
+               tick_us: 16_667
+             }},
             id: :actor_101
           ),
         202 =>
           start_supervised!(
-            {Actor, %{cid: 202, gate: self(), identity: make_ref(), eye: {0.0, 0.0, 0.0}, position: {0.0, 0.0, 0.0}, tick_us: 16_667}},
+            {Actor,
+             %{
+               cid: 202,
+               gate: self(),
+               identity: make_ref(),
+               eye: {0.0, 0.0, 0.0},
+               position: {0.0, 0.0, 0.0},
+               tick_us: 16_667
+             }},
             id: :actor_202
           )
       }
@@ -179,7 +234,12 @@ defmodule VoxelRegion.FloatingIslandF4F6Test do
         }
 
         {:ok, hit} = World.tool_intent(world, actor, query)
-        exec = query |> Map.merge(Map.take(hit, [:micro, :granularity, :incarnation, :owner, :material])) |> Map.put(:action, 1)
+
+        exec =
+          query
+          |> Map.merge(Map.take(hit, [:micro, :granularity, :incarnation, :owner, :material]))
+          |> Map.put(:action, 1)
+
         World.tool_intent(world, actor, exec)
       end
 
@@ -228,6 +288,7 @@ defmodule VoxelRegion.FloatingIslandF4F6Test do
 
       # 主世界桥面位于 chunk {156, 188, 0} 的 (0,0,0) 格（材质表面类 1）
       bridge_chunk = chunk_with_cells({156, 188, 0}, [{{0, 0, 0}, 1}])
+
       # 浮空岛边缘悬崖位于岛局部 chunk {156, 0, 0} 的 (1,0,0) 格（材质表面类 2）以及相邻 chunk {155, 0, 0}
       island_edge = chunk_with_cells({156, 0, 0}, [{{1, 0, 0}, 2}])
       island_inner = chunk_with_cells({155, 0, 0}, [{{15, 0, 0}, 3}])
@@ -241,7 +302,8 @@ defmodule VoxelRegion.FloatingIslandF4F6Test do
         chunks: [bridge_chunk]
       }
 
-      merged_snap = FloatingIslandSeam.inject_into_snapshot(snap, [island_edge, island_inner], offset)
+      merged_snap =
+        FloatingIslandSeam.inject_into_snapshot(snap, [island_edge, island_inner], offset)
 
       # 严格按 coord 升序排列
       assert Enum.map(merged_snap.chunks, & &1.coord) == [{155, 188, 0}, {156, 188, 0}]

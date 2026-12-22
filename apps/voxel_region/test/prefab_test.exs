@@ -216,10 +216,10 @@ defmodule VoxelRegion.PrefabTest do
     {:ok, w} = World.start_link(opts)
     on_exit(fn -> if Process.alive?(w), do: GenServer.stop(w) end)
     assert {:ok, 1} = World.place_prefab(w, id, {127, 8, 8}, 0)
-    box = {{-1,0,0},{1,1,1}}
-    assert :ok = World.canonical_snapshot_and_subscribe(w,box,self(),:before,false)
-    assert_receive {:canonical_snapshot,:before,%{regions: before}}
-    unchanged = Map.fetch!(Map.new(before),{-1,0,0})
+    box = {{-1, 0, 0}, {1, 1, 1}}
+    assert :ok = World.canonical_snapshot_and_subscribe(w, box, self(), :before, false)
+    assert_receive {:canonical_snapshot, :before, %{regions: before}}
+    unchanged = Map.fetch!(Map.new(before), {-1, 0, 0})
     mfa = {Payload, :decode, 1}
     session = :trace.session_create(:prefab_replica_decode, self(), [])
 
@@ -228,16 +228,19 @@ defmodule VoxelRegion.PrefabTest do
       :trace.function(session, {Payload, :encode, 4}, true, [:call_time])
       :trace.process(session, w, true, [:call])
       assert {:ok, 2} = World.replace_prefab(w, {1, 0}, id)
-      assert_receive {:canonical_delta, %{transaction_seq: 2}=delta}
+      assert_receive {:canonical_delta, %{transaction_seq: 2} = delta}
       assert delta.chunks == []
-      assert :ok = World.canonical_snapshot_and_subscribe(w,box,self(),:updated,false)
-      assert_receive {:canonical_snapshot,:updated,%{regions: regions}}
-      assert Map.fetch!(Map.new(regions),{-1,0,0}) == Codec.restamp_payload(unchanged, {-1,0,0}, 2, 123)
+      assert :ok = World.canonical_snapshot_and_subscribe(w, box, self(), :updated, false)
+      assert_receive {:canonical_snapshot, :updated, %{regions: regions}}
+
+      assert Map.fetch!(Map.new(regions), {-1, 0, 0}) ==
+               Codec.restamp_payload(unchanged, {-1, 0, 0}, 2, 123)
+
       {:call_time, counters} = :trace.info(session, mfa, :call_time)
       assert Enum.sum(for {^w, n, _, _} <- counters, do: n) == 0
       {:call_time, encodes} = :trace.info(session, {Payload, :encode, 4}, :call_time)
       assert Enum.sum(for {^w, n, _, _} <- encodes, do: n) == 0
-      bytes = Map.fetch!(Map.new(regions),{0,0,0})
+      bytes = Map.fetch!(Map.new(regions), {0, 0, 0})
       assert {:ok, p} = Payload.decode(bytes)
       assert Map.keys(p.instances) == [{2, 0}]
     after
@@ -247,8 +250,8 @@ defmodule VoxelRegion.PrefabTest do
     # 稀疏宏格边界编辑仍必须更新左邻 ring。
     assert {:ok, 3} = World.apply_edit(w, {0, 1, 1}, 19)
     assert_receive {:canonical_delta, %{transaction_seq: 3}}
-    assert :ok = World.canonical_snapshot_and_subscribe(w,box,self(),:ring,false)
-    assert_receive {:canonical_snapshot,:ring,%{regions: regions}}
+    assert :ok = World.canonical_snapshot_and_subscribe(w, box, self(), :ring, false)
+    assert_receive {:canonical_snapshot, :ring, %{regions: regions}}
     assert Enum.map(regions, &elem(&1, 0)) == [{-1, 0, 0}, {0, 0, 0}]
     {:ok, left} = Payload.decode(regions |> List.first() |> elem(1))
     assert Payload.material(left, {65, 2, 2}) == 19
