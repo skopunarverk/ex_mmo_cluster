@@ -112,7 +112,7 @@ flowchart LR
 1. 在外置生产目录（如 `D:\voxim_qinglan_prod\`）拷贝 `docker-compose.local.yml.example` 为 `docker-compose.yml`、拷贝 `http_bridge.conf`，准备 `.env`（`VOXIM_HOST_IP`、`VOXIM_VERSION`、`MMO_DB_*`）与 `data/` 目录（**严禁将 `.env` 与私钥提交入库**）。
 2. 首次或升级协议/分片前，务必先用最新 `pg_dump` 在隔离库与隔离端口做一次完整预演，确认零报错与零 `clear_unpublished`。
 
-青岚 r8 的 FlashRank 每批 32 条，LOW、MID 和默认候选上限均为 30，保持每条 192 tokens。交互人物和地点仍用 MID 检索，主题与后台自动召回用 LOW，单批重排。节点总并发 2，后台写入与召回合计最多占 1 槽，交互优先且整批截止仍为 2000 ms。用 `NpcServer.MindCore.MemoryLimiter.observe()` 分车道查看在途和等待数。变更候选上限时应在相同库和问句下复核事实重合率及双路耗时。
+青岚 r8 的 FlashRank 每批 32 条，LOW、MID 和默认候选上限均为 30，保持每条 192 tokens。交互人物和地点仍用 MID 检索，主题与后台自动召回用 LOW，单批重排。节点总并发 2，后台写入与召回合计最多占 1 槽，交互优先且整批截止仍为 2000 ms；单批重排尾延下 `NPC_HINDSIGHT_TIMEOUT_COOLDOWN_MS` 收紧为 `500` ms，避免多 NPC 突发时旧 5 秒冷却锁死双槽。用 `NpcServer.MindCore.MemoryLimiter.observe()` 分车道查看在途和等待数。变更候选上限时应在相同库和问句下复核事实重合率及双路耗时。
 
 ## 4. 多 WorldShard 版本切流与回滚 SOP
 

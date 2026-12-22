@@ -74,6 +74,7 @@ services:
       MMO_DB_PORT: "5432"
       NPC_UNATTENDED_OUTER_COOLDOWN_MS: "300000"
       NPC_SPEND_LIMIT_CNY: "150"
+      NPC_HINDSIGHT_TIMEOUT_COOLDOWN_MS: "500"
       NPC_LIFE_HINDSIGHT_URL: http://hindsight:8888
       NPC_JEV_URL: http://host.docker.internal:24655/v1beta/decisions
       NPC_REFLECT_URL: http://host.docker.internal:24655/v1beta/openai/chat/completions
