@@ -13,7 +13,7 @@ defmodule VoxelRegion.CombustionWorldTest do
   # 只测试：每例独占 World；窗口覆盖作者样本与热/液体传播区，角色仅 1001。
   defp observe(w), do: VoxelRegion.TestSupport.observe(w, [1001], @observe_tiles)
 
-  setup context do
+  setup do
     root =
       Path.join(System.tmp_dir!(), "b6_#{System.pid()}_#{System.unique_integer([:positive])}")
 
@@ -47,6 +47,7 @@ defmodule VoxelRegion.CombustionWorldTest do
     opts = [
       source: Source,
       log: Log,
+      world_profile: VoxelRegion.TestSupport.isolated_profile(),
       root: root,
       observer: self(),
       property_catalog_path: catalog,
@@ -55,11 +56,6 @@ defmodule VoxelRegion.CombustionWorldTest do
       name: nil,
       production_materials: [8, 15, 19, 11]
     ]
-
-    opts =
-      if context[:local_assets],
-        do: Keyword.put(opts, :world_profile, VoxelRegion.TestSupport.isolated_profile()),
-        else: opts
 
     w = start_supervised!({World, opts})
     :ok = VoxelRegion.TestSupport.activate_simulation(w, @simulation_box)
@@ -378,7 +374,6 @@ defmodule VoxelRegion.CombustionWorldTest do
     assert [%{material: 0}] = World.material_snapshot(w, [1001], [{1, 1, 2}]).probe_occupancy
   end
 
-  @tag :local_assets
   test "部分燃料宏格采掘只回收余量，不能原价重建补满燃料", c do
     short_fuel(c)
     {:ok, _} = World.apply_edit(c.w, {1, 1, 2}, 19)
@@ -415,7 +410,6 @@ defmodule VoxelRegion.CombustionWorldTest do
 
   for x <- [8, 512, 1024] do
     @tag :tail_structure
-    @tag :local_assets
     test "精确微格燃尽删除所属叶子且不产生材料奖励 x=#{x}", c do
       x = unquote(x)
       micro = {x, 8, 16}
@@ -488,7 +482,6 @@ defmodule VoxelRegion.CombustionWorldTest do
     end
   end
 
-  @tag :local_assets
   test "木面槽按实际体积点燃与耗尽，删除附件而不删除宿主", c do
     short_fuel(c)
     {:ok, _} = World.apply_edit(c.w, {1, 1, 2}, 11)
@@ -538,7 +531,6 @@ defmodule VoxelRegion.CombustionWorldTest do
     assert World.stats(w).attachment_slots == 0
   end
 
-  @tag :local_assets
   test "旧版已耗尽但保留占用的冷存档醒来结算，不虚构初始化燃料", c do
     {:ok, _} = World.apply_edit(c.w, {1, 1, 2}, 19)
     assert {:ok, _} = operate(c, 9, 1)
@@ -605,7 +597,6 @@ defmodule VoxelRegion.CombustionWorldTest do
     assert observe(c.w).thermal.combustion_j > 0
   end
 
-  @tag :local_assets
   test "熄灭微格后拆卸叶子只回收剩余化学燃料比例", c do
     short_fuel(c)
     {:ok, _} = World.place_prefab(c.w, c.id, {8, 8, 16}, 0)
@@ -618,7 +609,6 @@ defmodule VoxelRegion.CombustionWorldTest do
     assert wood_balance(c.w) == floor(4096 * fuel / (900.0 / 512))
   end
 
-  @tag :local_assets
   test "熄灭附件后拆卸只回收槽余料且保留宿主", c do
     short_fuel(c)
     {:ok, _} = World.apply_edit(c.w, {1, 1, 2}, 11)

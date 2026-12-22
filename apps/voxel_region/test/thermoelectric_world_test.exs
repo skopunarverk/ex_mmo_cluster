@@ -45,7 +45,8 @@ defmodule VoxelRegion.ThermoelectricWorldTest do
     File.write!(catalog, Jason.encode!(data))
     env = Path.join(root, "environment.json")
     File.cp!(Path.join(@fixtures, "environment-radiation.json"), env)
-    opts = [source: Source, log: Log, root: root, observer: self(), name: nil,
+    opts = [source: Source,
+      world_profile: VoxelRegion.TestSupport.isolated_profile(), log: Log, root: root, observer: self(), name: nil,
       property_catalog_path: catalog, thermal_environment_path: env, prefab_catalog_path: Path.join(root, "prefabs"),
       production_materials: [@stone, @coal, @ice, @copper, @alloy, @te], liquid_bounds: @bounds]
     w = start_supervised!({World, opts}, id: :world)
@@ -433,7 +434,8 @@ defmodule VoxelRegion.ThermoelectricWorldTest do
     File.cp!(Path.expand("fixtures/energy_migration/overlay.log", __DIR__), Path.join(root, "overlay.log"))
     File.cp!(Path.join(@fixtures, @oldest <> ".json"), Path.join(root, "properties.json"))
     File.cp!(Path.join(@fixtures, "environment-radiation.json"), Path.join(root, "environment.json"))
-    opts = [source: Source, log: Log, root: root, observer: self(), name: nil,
+    opts = [source: Source,
+      world_profile: VoxelRegion.TestSupport.isolated_profile(), log: Log, root: root, observer: self(), name: nil,
       property_catalog_path: Path.join(root, "properties.json"), thermal_environment_path: Path.join(root, "environment.json"),
       production_materials: [9, @stone, @coal, 23, @copper, @alloy, 41, 42, @te]]
     c = %{c | w: start_supervised!({World, opts}, id: :old), opts: opts}
@@ -495,7 +497,8 @@ defmodule VoxelRegion.ThermoelectricWorldTest do
     File.cp!(Path.join(@master_fixture, "overlay.log"), Path.join(root, "overlay.log"))
     File.cp!(Path.join(@fixtures, @catalog <> ".json"), Path.join(root, "properties.json"))
     File.cp!(Path.join(@fixtures, "environment-radiation.json"), Path.join(root, "environment.json"))
-    opts = [source: Source, log: Log, root: root, observer: self(), name: nil,
+    opts = [source: Source,
+      world_profile: VoxelRegion.TestSupport.isolated_profile(), log: Log, root: root, observer: self(), name: nil,
       property_catalog_path: Path.join(root, "properties.json"), thermal_environment_path: Path.join(root, "environment.json"),
       prefab_catalog_path: Path.join(root, "prefabs"), production_materials: [@stone, @coal, @copper, @alloy, @te]]
     w = start_supervised!({World, opts}, id: :master)

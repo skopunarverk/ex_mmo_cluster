@@ -177,9 +177,12 @@ defmodule VoxelRegion.DamageWorldTest do
       if context[:frozen_read], do: Keyword.put(opts, :read_gate, :atomics.new(1, [])), else: opts
 
     opts =
-      unless context[:shared_assets],
-        do: Keyword.put(opts, :world_profile, VoxelRegion.TestSupport.isolated_profile()),
-        else: opts
+      if context[:shared_assets] do
+        MmoTest.Database.with_fresh_materials!([1001, 1002])
+        opts
+      else
+        Keyword.put(opts, :world_profile, VoxelRegion.TestSupport.isolated_profile())
+      end
 
     w = start_supervised!({World, opts})
 
@@ -866,7 +869,7 @@ defmodule VoxelRegion.DamageWorldTest do
   # 只测试：食物扣料与营养收据同一事务；Scene 消费 canonical 数据，重连按身体游标去重。
   @tag :flora
   @tag :body_continuity
-  @tag :shared_assets
+  # 本例验证文件日志的余额与食物回执。共享 PG 游标由 CharacterBridgeTest 验证。
   test "进食：扣料与营养收据同笔持久化，重发幂等，未吸收收据经重启和压实仍可读取", c do
     me = self()
 

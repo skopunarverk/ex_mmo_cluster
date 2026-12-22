@@ -47,7 +47,8 @@ defmodule VoxelRegion.FireFurnaceProductionTest do
     File.cp!(c.path, catalog)
     env = Path.join(root, "environment.json")
     File.cp!(Path.join(@fixtures, "environment-radiation.json"), env)
-    w = start_supervised!({World, [source: VoxelRegion.TestSupport.Source, log: VoxelRegion.TestSupport.NullLog, root: root, observer: self(),
+    w = start_supervised!({World, [source: VoxelRegion.TestSupport.Source,
+      world_profile: VoxelRegion.TestSupport.isolated_profile(), log: VoxelRegion.TestSupport.NullLog, root: root, observer: self(),
       name: nil, property_catalog_path: catalog, thermal_environment_path: env,
       production_materials: Enum.uniq([@coal | production])]}, id: name)
     :ok = VoxelRegion.TestSupport.activate_simulation(w, @box)

@@ -9,7 +9,8 @@ defmodule VoxelRegion.CanopyWorldTest do
     File.write!(properties,Jason.encode!(%{schema_version: 1,tags: [%{id: "damage"}],
       materials: for(m<-Enum.to_list(0..23)++[58],do: %{material_id: m,max_hp_per_macro: if(m==0,do: 0,else: 100),defense: 0,tags: [],responses: [%{action: "damage",multiplier: 1}]}),
       tools: [%{id: "pick",tool_id: 1,action: "damage",power: 200,range_macro: 10,interval_seconds: 0.1}],definitions: []}))
-    opts=[source: Source,root: root,observer: self(),name: nil,property_catalog_path: properties,prefab_catalog_path: nil,production_materials: [11,19,58]]
+    opts=[source: Source,
+      world_profile: VoxelRegion.TestSupport.isolated_profile(),root: root,observer: self(),name: nil,property_catalog_path: properties,prefab_catalog_path: nil,production_materials: [11,19,58]]
     world=start_supervised!({World,opts})
     actor=%{cid: 1001,gate: self(),identity: :canopy,refresh: &Actor.tool_context/2,eye: {1.0625,1.0625,0.0625},tick_us: 16667}
     actor=Map.put(actor,:player,start_supervised!({Actor,actor}))

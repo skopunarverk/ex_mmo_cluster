@@ -68,6 +68,7 @@ defmodule VoxelRegion.TransformWorldTest do
 
     opts = [
       source: VoxelRegion.TestSupport.Source,
+      world_profile: VoxelRegion.TestSupport.isolated_profile(),
       log: VoxelRegion.TestSupport.Log,
       root: root,
       observer: self(),

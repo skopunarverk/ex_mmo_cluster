@@ -30,7 +30,8 @@ defmodule VoxelRegion.ThermalDomainEquivalenceTest do
     File.cp!(Path.join(@fixtures, digest <> ".json"), catalog)
     env = Path.join(c.root, "environment.json")
     File.cp!(Path.join(@fixtures, environment), env)
-    w = start_supervised!({World, [source: VoxelRegion.TestSupport.Source, log: VoxelRegion.TestSupport.NullLog, root: c.root, observer: self(),
+    w = start_supervised!({World, [source: VoxelRegion.TestSupport.Source,
+      world_profile: VoxelRegion.TestSupport.isolated_profile(), log: VoxelRegion.TestSupport.NullLog, root: c.root, observer: self(),
       name: nil, property_catalog_path: catalog, thermal_environment_path: env, production_materials: [15, @wood],
       clock: {WorldClock, c.clock}]})
     {:ok, _} = World.material_supply(w, 1001, "fixture", %{15 => 10_000_000})

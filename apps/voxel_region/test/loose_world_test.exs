@@ -59,6 +59,7 @@ defmodule VoxelRegion.LooseWorldTest do
     opts = [
       source: Source,
       log: Log,
+      world_profile: VoxelRegion.TestSupport.isolated_profile(),
       root: root,
       observer: self(),
       name: nil,
@@ -68,11 +69,6 @@ defmodule VoxelRegion.LooseWorldTest do
       production_materials: [@sand, @stone, @coal, @ore, @copper, @water],
       liquid_bounds: context[:bounds] || {{0, 0, 0}, {8, 8, 8}}
     ]
-
-    opts =
-      if context[:local_assets],
-        do: Keyword.put(opts, :world_profile, VoxelRegion.TestSupport.isolated_profile()),
-        else: opts
 
     w = start_supervised!({World, opts})
     :ok = VoxelRegion.TestSupport.activate_simulation(w, opts[:liquid_bounds])
@@ -354,7 +350,6 @@ defmodule VoxelRegion.LooseWorldTest do
   end
 
   @tag bounds: {{0, 0, 0}, {9, 5, 9}}
-  @tag :local_assets
   test "a column poured at one cell spreads to the rest criterion, conserves quantity and survives a cold restart",
        c do
     for _ <- 1..12 do

@@ -84,6 +84,7 @@ defmodule VoxelRegion.CatalogMiningHardnessEvolutionTest do
         {World,
          [
            source: Source,
+           world_profile: VoxelRegion.TestSupport.isolated_profile(),
            log: Log,
            clock: {WorldClock, clock},
            root: dir,
@@ -141,6 +142,7 @@ defmodule VoxelRegion.CatalogMiningHardnessEvolutionTest do
         {World,
          [
            source: Source,
+           world_profile: VoxelRegion.TestSupport.isolated_profile(),
            log: Log,
            clock: {WorldClock, clock},
            root: dir,

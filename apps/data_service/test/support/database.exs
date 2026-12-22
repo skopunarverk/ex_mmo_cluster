@@ -1,6 +1,21 @@
 defmodule MmoTest.Database do
   @moduledoc "只测试：按需启动本次测试 VM 独占的数据库；纯测试不调用。"
 
+  @doc "串行共享账本用例独占指定角色的材料与幂等回执，保留用例内跨连接与冷重启的提交。"
+  def with_fresh_materials!(cids) do
+    start!()
+
+    clear = fn ->
+      repo = DataService.Repo
+      repo.query!("DELETE FROM character_asset_receipts WHERE cid = ANY($1)", [cids])
+      repo.query!("DELETE FROM character_materials WHERE cid = ANY($1)", [cids])
+      :ok
+    end
+
+    clear.()
+    ExUnit.Callbacks.on_exit(clear)
+  end
+
   @doc "首次使用时建库迁移，随后由 DataService 应用持有 Repo。"
   def start! do
     :global.trans({__MODULE__, self()}, fn ->

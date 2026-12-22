@@ -29,6 +29,7 @@ defmodule VoxelRegion.DeathDropWorldTest do
   @box {{-9, -1, -9}, {17, 8, 17}}
 
   setup context do
+    MmoTest.Database.with_fresh_materials!([1001, 2002, 3003])
     root = Path.join(System.tmp_dir!(), "death_drop_#{System.unique_integer([:positive])}")
     File.mkdir_p!(root)
     on_exit(fn -> File.rm_rf!(root) end)

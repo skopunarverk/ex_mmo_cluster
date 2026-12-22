@@ -50,7 +50,8 @@ defmodule VoxelRegion.EnergyMaterialTest do
     unless File.exists?(catalog), do: File.cp!(Path.join(@fixtures, digest <> ".json"), catalog)
     env = Path.join(root, "environment.json")
     File.cp!(Path.join(@fixtures, "environment-radiation.json"), env)
-    w = start_supervised!({World, [source: Source, log: Log, clock: {WorldClock, c.clock}, root: root, observer: self(), name: nil,
+    w = start_supervised!({World, [source: Source,
+      world_profile: VoxelRegion.TestSupport.isolated_profile(), log: Log, clock: {WorldClock, c.clock}, root: root, observer: self(), name: nil,
       property_catalog_path: catalog, thermal_environment_path: env, production_materials: @materials]}, id: name)
     :ok = VoxelRegion.TestSupport.activate_simulation(w, {{-1, 0, 0}, {7, 4, 5}})
     {w, root}

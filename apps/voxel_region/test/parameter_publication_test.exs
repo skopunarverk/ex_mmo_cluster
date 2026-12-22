@@ -16,6 +16,7 @@ defmodule VoxelRegion.ParameterPublicationTest do
     env = Path.join(root, "environment.json")
     File.write!(env, Jason.encode!(%{ambient_kelvin: 293.15, environment_w_per_m2_k: 0.0, tolerance_kelvin: 0.01, emissivity: 0.0, view_range_cells: 8, circuit_min_power_w: 1.0}))
     opts = [source: Source, log: Log, root: root, observer: self(), name: nil,
+      world_profile: VoxelRegion.TestSupport.isolated_profile(),
       property_catalog_path: path, thermal_environment_path: env]
     # 只测试旧存档升级：在 owner 启动前生成历史日志，所有状态均经正式 replay 接纳。
     # 本用例只证明参数升级与持久化，不声称这些旧值来自玩家操作。

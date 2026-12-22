@@ -225,17 +225,17 @@ defmodule VoxelRegion.StorageS5SekaiAtlasSynthTest do
     assert header_pos_again.hash == header_pos.hash
 
     # 6. 真实 VoxelRegion.World 进程以 SekaiStore 作为权威基底启动并响应材质查询。
-    {:ok, world} =
-      World.start_link(
-        source: SekaiStore,
-        log: Log,
-        root: store_root,
-        atlas_dir: atlas_dir,
-        extent: 128,
-        bake_min_level: 3
+    world =
+      start_link_supervised!(
+        {World,
+         source: SekaiStore,
+         log: Log,
+         root: store_root,
+         atlas_dir: atlas_dir,
+         extent: 128,
+         bake_min_level: 3},
+        restart: :temporary
       )
-
-    on_exit(fn -> if Process.alive?(world), do: GenServer.stop(world) end)
 
     probes =
       world

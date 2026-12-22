@@ -88,7 +88,6 @@ defmodule VoxelRegion.PhaseWorldTest do
     @tag :empty_inventory
     @tag :database_metadata
     @tag :checkpoint_thermal
-    @tag :local_assets
     test "#{trigger} checkpoint waits for natural thermal commit and preserves property suffix",
          c do
       assert {:ok, _} = World.apply_edit(c.w, {63, 1, 2}, 16)
@@ -355,6 +354,7 @@ defmodule VoxelRegion.PhaseWorldTest do
 
     opts = [
       source: Source,
+      world_profile: VoxelRegion.TestSupport.isolated_profile(),
       log: if(context[:database_metadata], do: DatabaseMetadataLog, else: Log),
       root: root,
       observer: self(),
@@ -366,11 +366,6 @@ defmodule VoxelRegion.PhaseWorldTest do
       production_materials: [4, 13, 15, 16, 20, 21, 22],
       liquid_bounds: {{62, 0, 1}, {66, 4, 4}}
     ]
-
-    opts =
-      if context[:local_assets],
-        do: Keyword.put(opts, :world_profile, VoxelRegion.TestSupport.isolated_profile()),
-        else: opts
 
     w = start_supervised!({World, opts})
     :ok = VoxelRegion.TestSupport.activate_simulation(w, opts[:liquid_bounds])
@@ -600,7 +595,6 @@ defmodule VoxelRegion.PhaseWorldTest do
   end
 
   @tag :empty_inventory
-  @tag :local_assets
   test "invalid author quantities and rejected persistence do not grant or consume a supply ID",
        c do
     before = observe(c.w)

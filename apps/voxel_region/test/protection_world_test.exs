@@ -60,7 +60,8 @@ defmodule VoxelRegion.ProtectionWorldTest do
     File.cp!(Path.join(@fixtures, "combustion/environment-radiation.json"), env)
     prefabs = Path.join(root, "prefabs")
     File.mkdir_p!(prefabs)
-    opts = Keyword.merge([source: Source, log: Log, root: root, observer: self(), name: nil,
+    opts = Keyword.merge([source: Source,
+      world_profile: VoxelRegion.TestSupport.isolated_profile(), log: Log, root: root, observer: self(), name: nil,
       property_catalog_path: catalog, thermal_environment_path: env, prefab_catalog_path: prefabs,
       production_materials: @materials], opts)
     w = start_supervised!({World, opts}, id: name)
