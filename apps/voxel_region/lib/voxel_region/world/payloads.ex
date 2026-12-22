@@ -389,9 +389,6 @@ defmodule VoxelRegion.World.Payloads do
       end
 
     case encoded do
-      {:ok, bytes} when is_integer(limit) and byte_size(bytes) >= limit ->
-        :not_smaller
-
       {:ok, bytes} ->
         {:ok, header} = Codec.decode_payload_header(bytes)
 
