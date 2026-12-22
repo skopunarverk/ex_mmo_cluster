@@ -1674,12 +1674,18 @@ defmodule M4aGateTransferTest do
         receive do
           {:"$gen_call", from, {:prepare_transfer, ^old, 2, ^artifact}} ->
             send(owner, :target_prepared)
-            GenServer.reply(from, {:ok, fresh, %{scene_ref: :target_scene}, owner})
+            route = %{scene_ref: :target_scene, world_ref: :shared_world}
+            GenServer.reply(from, {:ok, fresh, route, owner})
         end
       end)
 
     {:ok, initial} = QuicConnection.init(conn: :connection, listener: listener, hello: nil)
-    initial = %{initial | identity: old, player: source, route: %{scene_ref: :source_scene}}
+    initial = %{
+      initial
+      | identity: old,
+        player: source,
+        route: %{scene_ref: :source_scene, world_ref: :shared_world}
+    }
 
     {:noreply, state} =
       QuicConnection.handle_info({:mmo_transfer_request, old, source, 2}, initial)

@@ -258,6 +258,9 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
 
     assert {:mmo_reliable, _, 1, %Session.WorldClock{}} = next_output(epoch)
 
+    assert {:mmo_reliable, _, 1, %Session.ToolState{source_id: 0, target_id: ^cid, life: 100}} =
+             next_output(epoch)
+
     assert start.identity == identity(epoch) and bootstrap.identity == identity(epoch)
 
     assert {start.baseline_transaction_seq, start.collision_revision, start.server_tick} ==
@@ -492,6 +495,9 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
 
       assert {:mmo_reliable, ^who, 1, %Session.WorldClock{}} = next_output()
 
+      assert {:mmo_reliable, ^who, 1, %Session.ToolState{source_id: 0, target_id: 20, life: 100}} =
+               next_output()
+
       # 首个角色在本 tick 的步进阶段之后才锚定；空角色列表不产生虚构物理步。
       assert [{:p1_install, ops1}] = native_events()
       assert ops1 == CollisionUpdates.operations(d1.chunks)
@@ -518,6 +524,9 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
                next_output()
 
       assert {:mmo_reliable, ^who, 1, %Session.WorldClock{}} = next_output()
+
+      assert {:mmo_reliable, ^who, 1, %Session.ToolState{source_id: 0, target_id: 10, life: 100}} =
+               next_output()
 
       assert [{:p1_step, [{20, _, _, _, _, _, _}], _, [{:ok, _}, :not_found]}] = native_events()
       advance(ctx, 3)
@@ -576,6 +585,9 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
              next_output()
 
     assert {:mmo_reliable, _, 1, %Session.WorldClock{}} = next_output()
+
+    assert {:mmo_reliable, _, 1, %Session.ToolState{source_id: 0, target_id: 20, life: 100}} =
+             next_output()
 
     Player.time_probe(player(ctx.scene, start.identity), start.identity, %Session.TimeProbe{
       request_id: 1,

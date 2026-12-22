@@ -69,6 +69,7 @@ defmodule GateServer.MovementRouteTest do
 
     conn =
       Plug.Test.conn(:post, "/ingame/voxel/regions", request)
+      |> Plug.Conn.fetch_query_params()
       |> AuthServerWeb.IngameController.voxel_regions(%{})
 
     assert conn.status == 200

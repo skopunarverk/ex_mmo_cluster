@@ -82,6 +82,7 @@ defmodule SceneServer.Movement.EquipmentPhysicsTest do
       hit = %{
         key: {1, 1},
         bypass_harm: true,
+        actor: %{cid: 10, identity: st.identity, life_generation: 1},
         target: %{life_generation: st.life_generation, identity: st.identity, id: st.id},
         q_j: 0.0,
         mechanical: %{energy_j: 4000.0, part: part}

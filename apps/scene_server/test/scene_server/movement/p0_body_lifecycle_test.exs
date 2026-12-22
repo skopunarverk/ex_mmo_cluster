@@ -290,9 +290,12 @@ defmodule SceneServer.Movement.P0BodyLifecycleTest do
     receiver = self()
     gate = spawn(fn -> forward_gate(receiver) end)
     on_exit(fn -> if Process.alive?(gate), do: Process.exit(gate, :kill) end)
-    {player, _} = open(ctx |> Map.put(:gate, gate) |> Map.put(:authority_ref, self()), 1)
+    {player, identity} = open(ctx |> Map.put(:gate, gate) |> Map.put(:authority_ref, self()), 1)
     monitor = Process.monitor(player)
     send(gate, :shutdown)
+    assert_receive {:gate_down, ^identity}
+    assert {:ok, :not_in_combat} = Player.begin_disconnect_linger(player)
+    stopping = Task.async(fn -> Player.stop(player) end)
     assert_receive {:body_detach, ^cid, ^player, fence}
 
     waiter = :gen_server.send_request(player, :stop)
@@ -300,6 +303,7 @@ defmodule SceneServer.Movement.P0BodyLifecycleTest do
     assert :timeout = :gen_server.wait_response(waiter, 0)
     refute_receive {:body_detach, ^cid, ^player, _}, 0
     send(player, {:body_detached, fence})
+    assert :ok = Task.await(stopping)
     assert {:reply, :ok} = :gen_server.wait_response(waiter, 1000)
     assert_receive {:DOWN, ^monitor, :process, ^player, :normal}
   end

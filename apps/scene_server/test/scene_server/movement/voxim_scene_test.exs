@@ -340,6 +340,9 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
     # Hello 56：登录即下发世界钟（与是否启用天气正交）。
     assert {:reliable, _, :control, %Session.WorldClock{}} = next_reliable()
 
+    assert {:reliable, _, :control, %Session.ToolState{source_id: 0, target_id: ^cid, life: 100}} =
+             next_reliable()
+
     start
   end
 
@@ -658,6 +661,9 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
              next_reliable()
 
     assert {:reliable, _, :control, %Session.WorldClock{}} = next_reliable()
+
+    assert {:reliable, _, :control, %Session.ToolState{source_id: 0, target_id: 10, life: 100}} =
+             next_reliable()
 
     assert observe(ctx.scene).physics_steps == 2
   end
@@ -1051,6 +1057,9 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
 
     assert {:reliable, _, :control, %Session.WorldClock{}} = next_reliable()
 
+    assert {:reliable, _, :control, %Session.ToolState{source_id: 0, target_id: 10, life: 100}} =
+             next_reliable()
+
     assert observe(ctx.scene).transaction_seq == 2
     refute_receive {:reliable, _, :voxel, %Voxel.CollisionApplied{}}
     advance(ctx, 3)
@@ -1314,6 +1323,10 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
 
     assert {:reliable, _, :control, %Session.BodyState{}} = next_reliable()
     assert {:reliable, _, :control, %Session.WorldClock{}} = next_reliable()
+
+    assert {:reliable, _, :control, %Session.ToolState{source_id: 0, target_id: 1, life: 100}} =
+             next_reliable()
+
     # seq 1 已含在 bootstrap 内，不再另发日志或 CollisionApplied；会话未关闭。
     refute_received {:reliable, _, :voxel, _}
     refute_received {:closed, _, _}
@@ -1567,7 +1580,7 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
     assert length(snapshot.regions) == 8 and length(snapshot.chunks) == 512
 
     # 当前自然资源 kernel 的完整 body 金样（含 cells、CSR、面贴图）；旧 S1 快照保留给历史 FileStore 测试。
-    # 这些几何 body 金样继续保留；当前 kernel 源码身份为 eb726b12…6ce07
+    # 这些几何 body 金样继续保留；当前 kernel 源码身份为 204a652d…6f78f
     # （native/voxim_worldgen 六个源文件的 SHA256，见其 build.rs），新世界 content_version 由该身份与
     # manifest 八项生成参数按 MD5-64 v3 决定（generated_store.ex 文档），不沿用旧源码的 header 身份。
     # 期望值由独立 Python（hashlib/struct）按上述两处规格重算，不调用本实现；kernel 源码一变，此值必须随之更换。
@@ -1588,7 +1601,7 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
       assert Base.encode16(:crypto.hash(:sha256, body), case: :lower) ==
                Map.fetch!(expected, coord)
 
-      assert header.content_version == 0x4E3884197A1EB247
+      assert header.content_version == 0x10166F672C53FEE9
       assert header.seq == 0
     end
 

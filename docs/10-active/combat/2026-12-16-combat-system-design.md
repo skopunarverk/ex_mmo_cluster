@@ -490,6 +490,8 @@ python -B Docs/R5/tools/run_tests.py filter=Voxim.Mob.ActionCue+Voxim.Mob.SkillP
 
 ### 2026-12-21 终审修订，替代上述同项生命周期约定
 
+- 施法快照可能先写相干度，首次登记 0x83 接收方仍应成功。依据 [Elixir Map.fetch/2](https://hexdocs.pm/elixir/Map.html#fetch/2)，World 用原接收表的缺键表示尚未登记，显式 nil 表示留场期间撤销接收方，同代迟到请求不得重新绑定。新会话接管时替换，身体退休时删除。用空账光弹与留场回蓝用例分别验证。
+
 - 每次已接纳的敌对作用从最后一击续满 720 模拟拍，包括留场中再次受击。第 719 拍仍可接管，第 720 拍退休。世界源不触发战斗记账，野兽和世界源仍受飞地、城区约束，均不进入玩家犯罪账。死亡和新生命分属不同留场窗口。
 - 离线时 Player 取消待授权请求和输入，保留碰撞、相干度和能量推进。World 只对当前代次的有效 Gate 发布 0x83。换代保留 PID 对应工具和施法冷却的 next_us，序号只在同一会话内比较。建造与附件的回放状态按连接分组。
 - 重接只重发客户端基线。服务器照常逐拍消费碰撞 FIFO、冲量及原等待者。已结算项由 SessionStart 和身体报告体现，未来项按有效拍发到新身份。基线 fence 后重新发布 SpeedScale，包含 factor、input_limit。首次基线、重接和复活时给本人发送 request_id=0、source_id=0、target_id=自身的 ToolState，target_life 为本人代次锚。

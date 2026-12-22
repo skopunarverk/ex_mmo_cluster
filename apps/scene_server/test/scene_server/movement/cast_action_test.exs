@@ -464,7 +464,13 @@ defmodule SceneServer.Movement.CastActionTest do
   # 对照 `allow_move: false`（或省略）同样移动超过 0.25 m 即以 `:interrupted_moved` 打断；
   # `allow_move: true` 收到 `:windup_disrupted` 或主动取消时照样打断。
   test "U4 移动打断豁免：allow_move: true 移动超过 0.25 m 不打断；对照 allow_move: false / 缺省即打断", c do
-    base = Map.merge(c.state, %{baseline: nil, simulation_tick: 40})
+    # 基线安装前只更新公共 tick，不推进动作。这里模拟已安装且无新碰撞事务的同一拍。
+    base = Map.merge(c.state, %{
+      baseline: {0, 1},
+      private_timeline: false,
+      updates: %SceneServer.Movement.CollisionUpdates{revision: 1},
+      simulation_tick: 40
+    })
 
     # 1. allow_move: true（非持物普攻，如〈聚〉）：移出 0.5 m (> 0.25 m) 经 timeline 推进不打断、保持 :windup。
     {:noreply, s} = Player.handle_call({:spell, c.id, c.request, %{}}, c.from, base)

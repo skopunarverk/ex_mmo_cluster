@@ -3,6 +3,14 @@ defmodule VoxelRegion.TestSupport do
   alias MmoContracts.Voxel.{Payload, Codec}
   alias VoxelRegion.OverlayLog
 
+  @doc "文件世界独占角色账本，避免其他用例启动 Repo 后把施法收支转到共享 PG 角色。"
+  def isolated_profile do
+    {:ok, profile} =
+      MmoContracts.WorldProfile.mmo_default(%{isolation: %{account_isolation: :isolated}})
+
+    profile
+  end
+
   @doc "只测试：以调用进程为来源，把宏格半开 XYZ 范围登记为覆盖它的 L0 模拟窗口；World 重启后须重新登记。"
   def activate_simulation(world, macro_box),
     do: VoxelRegion.World.set_simulation_windows(world, [tiles(macro_box)])

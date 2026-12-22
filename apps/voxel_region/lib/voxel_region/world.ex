@@ -3052,11 +3052,12 @@ defmodule VoxelRegion.World do
 
   # 玩家施法者状态出口（QUIC 接纳与显式请求）：先开户（无键时一次性充能并提交），再按开户后的账发状态。
   defp call({:send_caster_state, cid, request_id, {gate, identity} = recipient}, from, state) do
-    case state.caster_coherence[cid] do
-      {%{session_epoch: epoch}, _} when epoch > identity.session_epoch ->
+    # 施法快照可先于首次登记写入相干度。只有留场明确撤销了接收方，才拒绝同代迟到请求。
+    case {state.caster_coherence[cid], Map.fetch(state.caster_recipients, cid)} do
+      {{%{session_epoch: epoch}, _}, _} when epoch > identity.session_epoch ->
         {:reply, {:error, :stale_owner}, state}
 
-      {^identity, _} when not is_map_key(state.caster_recipients, cid) ->
+      {{^identity, _}, {:ok, nil}} ->
         {:reply, {:error, :invalid_session}, state}
 
       _ when is_pid(gate) ->
@@ -4500,10 +4501,7 @@ defmodule VoxelRegion.World do
         state
         | caster_coherence: Map.put(state.caster_coherence, cid, value),
           caster_recipients:
-            if(is_pid(gate),
-              do: Map.put(state.caster_recipients, cid, {gate, identity}),
-              else: Map.delete(state.caster_recipients, cid)
-            ),
+            Map.put(state.caster_recipients, cid, if(is_pid(gate), do: {gate, identity})),
           caster_monitors: monitors
       }
 

@@ -58,6 +58,7 @@ defmodule VoxelRegion.PlaytestFixesTest do
         {World,
          [
            source: Source,
+           world_profile: VoxelRegion.TestSupport.isolated_profile(),
            log: Log,
            root: root,
            observer: self(),
@@ -393,6 +394,7 @@ defmodule VoxelRegion.PlaytestFixesTest do
     {:ok, %{energy_j: after_j}} = World.caster_state(c.w, @cid)
     send(c.w, {:body_coherence, @cid, a.player, 1.0, nil, id})
     send(c.w, {:body_coherence, @cid, a.player, 0.75, nil, id})
+    assert {:error, :invalid_session} = World.send_caster_state(c.w, @cid, 0, {self(), id})
     send(c.w, {:body_contact, @cid, a.player, body_contact_msg(a.feet)})
     seq = World.seq(c.w)
     Clock.advance(c.clock, 5_000_000)

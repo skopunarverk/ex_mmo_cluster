@@ -71,11 +71,13 @@ defmodule VoxelRegion.SimulationWindowsTest do
   test "ACK 不退休旧窗；移交屏障只等接纳，旧 owner 的迟到发布不能覆盖新 owner", %{world: world} do
     gate = spawn(fn -> receive do: (:stop -> :ok) end)
     on_exit(fn -> send(gate, :stop) end)
-    {:ok, stream} = CollisionStream.start(world, gate, self(), @a)
-    monitor = Process.monitor(stream)
-    assert_receive {:collision_stream, ^stream, 1, {:window, _}}, 10_000
-    assert World.simulation_windows(world).window_page_count == 27
     parent = self()
+    source = spawn(fn -> owner_loop(parent) end)
+    on_exit(fn -> send(source, :stop) end)
+    {:ok, stream} = CollisionStream.start(world, gate, source, @a)
+    monitor = Process.monitor(stream)
+    assert_receive {:forwarded, {:collision_stream, ^stream, 1, {:window, _}}}, 10_000
+    assert World.simulation_windows(world).window_page_count == 27
     owner = spawn(fn -> owner_loop(parent) end)
     on_exit(fn -> send(owner, :stop) end)
 
@@ -83,25 +85,29 @@ defmodule VoxelRegion.SimulationWindowsTest do
     :sys.suspend(world)
 
     try do
-      CollisionStream.window(stream, @b, [@a, @b])
-      assert :ok = CollisionStream.synchronize(stream)
-      assert :ok = CollisionStream.attach(stream, owner, 1, [@a, @b])
-      CollisionStream.set_simulation_windows(stream, [@a])
-      assert :ok = CollisionStream.synchronize(stream)
+      send(source, {:handoff, stream, owner})
+      assert_receive {:sealed, ^stream}, 1_000
     after
       :sys.resume(world)
     end
 
     assert_receive {:forwarded, {:collision_stream, ^stream, cursor, {:window, snapshot}}}, 10_000
     assert snapshot.l0_min == {4, 0, 0}
-    CollisionStream.acknowledge(stream, cursor)
-    assert :ok = CollisionStream.synchronize(stream)
+    send(owner, {:ack, stream, cursor})
+    assert_receive {:acked, ^cursor}, 1_000
     assert World.simulation_windows(world).window_page_count == 54
+    # 源退出提交移交。连接断开后新身体仍能更新窗口，身体退出才释放订阅。
+    source_monitor = Process.monitor(source)
+    send(source, :stop)
+    assert_receive {:DOWN, ^source_monitor, :process, ^source, :normal}
+    gate_monitor = Process.monitor(gate)
+    send(gate, :stop)
+    assert_receive {:DOWN, ^gate_monitor, :process, ^gate, :normal}
     send(owner, {:windows, stream, [@b]})
     await(fn -> World.simulation_windows(world).window_page_count == 27 end)
     assert [5, 1, 1] in World.simulation_windows(world).window_pages
     refute [-1, 0, 0] in World.simulation_windows(world).window_pages
-    send(gate, :stop)
+    send(owner, :stop)
     assert_receive {:DOWN, ^monitor, :process, ^stream, :normal}, 10_000
     await(fn -> World.simulation_windows(world).source_count == 0 end)
   end
@@ -161,6 +167,21 @@ defmodule VoxelRegion.SimulationWindowsTest do
     receive do
       :stop ->
         :ok
+
+      {:handoff, stream, owner} ->
+        CollisionStream.window(stream, @b, [@a, @b])
+        :ok = CollisionStream.synchronize(stream)
+        :ok = CollisionStream.attach(stream, owner, 1, [@a, @b])
+        CollisionStream.set_simulation_windows(stream, [@a])
+        :ok = CollisionStream.synchronize(stream)
+        send(parent, {:sealed, stream})
+        owner_loop(parent)
+
+      {:ack, stream, cursor} ->
+        CollisionStream.acknowledge(stream, cursor)
+        :ok = CollisionStream.synchronize(stream)
+        send(parent, {:acked, cursor})
+        owner_loop(parent)
 
       {:windows, stream, boxes} ->
         CollisionStream.set_simulation_windows(stream, boxes)

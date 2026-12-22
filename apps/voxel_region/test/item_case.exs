@@ -104,6 +104,7 @@ defmodule VoxelRegion.ItemCase do
   def actor(cid, eye \\ {2.5, 2.5, 2.5}) do
     base = %{
       cid: cid,
+      identity: {cid, 1},
       player: self(),
       gate: self(),
       eye: eye,
@@ -112,7 +113,6 @@ defmodule VoxelRegion.ItemCase do
     }
 
     Map.merge(base, %{
-      identity: {cid, 1},
       received_us: 100_000,
       clock_node: node(),
       refresh: fn _player, _id -> {:ok, base} end

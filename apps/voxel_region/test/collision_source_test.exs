@@ -189,7 +189,7 @@ defmodule VoxelRegion.CollisionSourceTest do
       assert :ok = Task.await(join2, 5_000)
       st = :sys.get_state(world)
       assert st.canonical_snapshots == %{}
-      assert :ets.tab2list(st.snapshot_ets) == []
+      assert :ets.tab2list(st.snapshot_ets) == [combat_protection: st.protection]
 
       # 即使已抢占的旧属性工作进程在 kill 竞态后迟到发出 {:property_worker, stale_tag, ...}，
       # CanonicalFeed 也必须立即丢弃，不得滞留在信箱里拖住大内存。
@@ -699,9 +699,9 @@ defmodule VoxelRegion.CollisionSourceTest do
 
     st_after = :sys.get_state(world)
     assert st_after.canonical_snapshots == %{}
-    assert :ets.tab2list(st_after.snapshot_ets) == []
+    assert :ets.tab2list(st_after.snapshot_ets) == [combat_protection: st_after.protection]
 
-    # 2. 正常与延迟属性路径均零 window_input 同步调用，完成后 ETS 零残留。
+    # 2. 正常与延迟属性路径均零 window_input 同步调用，完成后只保留常驻战斗保护索引。
     assert :ok =
              World.canonical_snapshot_and_subscribe(world, @box, self(), :ets_normal, true,
                defer_properties: true,
@@ -715,7 +715,7 @@ defmodule VoxelRegion.CollisionSourceTest do
 
     st = :sys.get_state(world)
     assert st.canonical_snapshots == %{}
-    assert :ets.tab2list(st.snapshot_ets) == []
+    assert :ets.tab2list(st.snapshot_ets) == [combat_protection: st.protection]
   end
 
   defp queued(world, n),
