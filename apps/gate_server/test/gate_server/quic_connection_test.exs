@@ -1031,7 +1031,15 @@ defmodule M4aGateTransferTest do
   defmodule EditWorld do
     use GenServer
     def start_link(owner), do: GenServer.start_link(__MODULE__, owner)
-    def init(owner), do: {:ok, {owner, 0}}
+
+    # 本替身仅模拟本地账本的准备与提交，遵守 World 调用方的元数据契约。
+    def init(owner) do
+      Process.flag(:trap_exit, true)
+      :ok = VoxelRegion.CharacterBridge.register(self(), %{character_mode: :local})
+      {:ok, {owner, 0}}
+    end
+
+    def terminate(_, _), do: VoxelRegion.CharacterBridge.unregister(self())
 
     # 公共调用经 `World.PageLoad.call/3` 包成 `{:page_request, ref, message}`；ref 只在调用方超时时用于取消，本替身立即回复。
     def handle_call({:page_request, _ref, message}, from, state),
