@@ -1637,4 +1637,31 @@ defmodule NpcServer.MindCoreStoreQueueTest do
       assert legacy.diary_dropped == 0
     end
   end
+
+  test "F-H-3 保留最近十项和活后继引用的前驱" do
+    s =
+      Enum.reduce(1..12, Store.new(), fn i, acc ->
+        id = "done#{i}"
+
+        acc
+        |> add_todo(%{id: id})
+        |> rate(id, 2)
+        |> Store.commit!(:slot, :set_last_run, %{
+          node_id: id,
+          frame_id: "f#{i}",
+          status: :completed,
+          reason: nil,
+          at: @day1_0900
+        })
+      end)
+      |> add_todo(%{id: "live", after: ["done1"]})
+      |> rate("live", 2)
+
+    text = NpcServer.MindCore.Render.mind(s, %{}, @day1_1000, [])
+
+    assert Regex.scan(~r/- done(\d+) \(/, text, capture: :all_but_first) |> List.flatten() ==
+             Enum.map([1 | Enum.to_list(3..12)], &to_string/1)
+
+    assert map_size(s.tree) == 13
+  end
 end

@@ -1065,4 +1065,71 @@ defmodule NpcServer.MindCoreMemoryTest do
       assert Enum.any?(default_state.store.diary, &(&1.text == "Persisted diary in PG."))
     end
   end
+
+  defmodule Barrier do
+    def recall(cfg, desc, _) do
+      key = desc[:tags] || :topic
+      send(cfg.url, {:started, self(), key})
+
+      receive do
+        :finish ->
+          {:ok,
+           %{results: [%{"id" => inspect(key), "text" => inspect(key), "type" => "experience"}]}}
+      end
+    end
+  end
+
+  test "交互首发焦点人物和主题，合并仍按语义顺序" do
+    start_supervised!({MemoryLimiter, max_inflight: 2})
+    cfg = %{Memory.config(%{hindsight: %{adapter: Barrier}}, 101) | url: self()}
+
+    task =
+      Task.async(fn ->
+        Memory.recall(cfg, Store.new(), %{entities: [%{entity_id: 502}]}, focus_actor: 501)
+      end)
+
+    assert_receive {:started, a, ["actor:501"]}, 500
+    assert_receive {:started, b, :topic}, 500
+    send(b, :finish)
+    assert_receive {:started, c, ["actor:502"]}, 500
+    send(c, :finish)
+    send(a, :finish)
+    assert {:ok, %{failed_routes: 0, raw: raw, latency_ms: ms}} = Task.await(task, 2000)
+    assert ms < 2000
+
+    assert Enum.map(raw, & &1["id"]) ==
+             Enum.map([["actor:501"], ["actor:502"], :topic], &inspect/1)
+  end
+
+  test "触发事实优先于旧对话" do
+    at = %{day: 1, minute: 480}
+
+    s =
+      Store.new()
+      |> Store.commit!(:body, :append_fact, %{
+        kind: :heard,
+        text: "old",
+        at: at,
+        data: %{"speaker_id" => 91, "speaker_name" => "Al", "text" => "old"}
+      })
+
+    heard = s.seq.fact
+
+    s =
+      Store.commit!(s, :slot, :append_fact, %{
+        kind: :world_event,
+        text: "entered",
+        at: at,
+        data: %{"event" => "person_entered", "entity_id" => 92, "name" => "Jo"}
+      })
+
+    assert [person, topic] = Memory.build_recall_queries(s, %{}, fact_id: s.seq.fact)
+    assert person.tags == ["actor:92"]
+    assert person.query =~ "Jo"
+    refute topic.query =~ "old"
+    assert [person, topic] = Memory.build_recall_queries(s, %{}, fact_id: heard)
+    assert person.tags == ["actor:91"]
+    assert person.query =~ "Al"
+    assert topic.query =~ "old"
+  end
 end

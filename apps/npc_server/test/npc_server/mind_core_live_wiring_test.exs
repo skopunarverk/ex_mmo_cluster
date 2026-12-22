@@ -748,7 +748,8 @@ defmodule NpcServer.MindCoreLiveWiringTest do
       # 3. 退避定时器到期后才发起第 2 次重试
       assert_receive {:mind_core_timer, {:outer_retry, _}} = retry_msg, 500
       {_cmds, state} = Brain.MindCore.handle_event(retry_msg, state)
-      assert_receive {:outer_attempt, 2, :plan_empty}, 1_000
+      # 四元组传输失败会回滚占位回顾，退避后重试本次回顾。
+      assert_receive {:outer_attempt, 2, :review}, 1_000
 
       assert_receive {:mind_core, _, {:outer_done, {:error, :malformed_response, _, _}}} = err2,
                      1_000

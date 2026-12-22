@@ -2,6 +2,7 @@
 """本机 WSL2 侧轻量 TCP 转发：让容器经 host.docker.internal:24655 访问云端 wg0 对端 LLM 网关。"""
 import asyncio
 import os
+import sys
 
 LISTEN_HOST = os.environ.get("LLM_PROXY_LISTEN_HOST", "0.0.0.0")
 LISTEN_PORT = int(os.environ.get("LLM_PROXY_LISTEN_PORT", "24655"))
@@ -10,29 +11,35 @@ UPSTREAM_PORT = int(os.environ.get("LLM_PROXY_UPSTREAM_PORT", "24655"))
 
 
 async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-    try:
-        while True:
-            data = await reader.read(65536)
-            if not data:
-                break
-            writer.write(data)
-            await writer.drain()
-    except Exception:
-        pass
-    finally:
-        try:
-            writer.close()
-        except Exception:
-            pass
+    while data := await reader.read(65536):
+        writer.write(data)
+        await writer.drain()
+    writer.write_eof()
 
 
 async def handle(cr: asyncio.StreamReader, cw: asyncio.StreamWriter) -> None:
+    writers = [cw]
+    tasks = []
     try:
-        ur, uw = await asyncio.open_connection(UPSTREAM_HOST, UPSTREAM_PORT)
-    except Exception:
-        cw.close()
-        return
-    await asyncio.gather(pipe(cr, uw), pipe(ur, cw))
+        ur, uw = await asyncio.wait_for(
+            asyncio.open_connection(UPSTREAM_HOST, UPSTREAM_PORT), timeout=10
+        )
+        writers.append(uw)
+        tasks = [asyncio.create_task(pipe(cr, uw)), asyncio.create_task(pipe(ur, cw))]
+        await asyncio.gather(*tasks)
+    except (OSError, asyncio.TimeoutError, RuntimeError) as exc:
+        print(f"llm_proxy warning error={type(exc).__name__}", file=sys.stderr)
+    finally:
+        for task in tasks:
+            task.cancel()
+        for writer in writers:
+            writer.close()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for writer in writers:
+            try:
+                await writer.wait_closed()
+            except OSError as exc:
+                print(f"llm_proxy close error={type(exc).__name__}", file=sys.stderr)
 
 
 async def main() -> None:

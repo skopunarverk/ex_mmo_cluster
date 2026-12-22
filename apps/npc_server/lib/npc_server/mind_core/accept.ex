@@ -1629,13 +1629,16 @@ defmodule NpcServer.MindCore.Accept do
           :error ->
             {defined, given, acc}
 
+          {:ok, _} when map_size(atom_spec.result_schema) == 0 ->
+            {defined, given, add_err(acc, {:as_without_result_schema, atom_name})}
+
+          {:ok, nil} ->
+            {defined, given, acc}
+
           {:ok, as_name} ->
             cond do
               not is_binary(as_name) or not Regex.match?(@name_regex, as_name) ->
                 {defined, given, add_err(acc, {:invalid_as_name, as_name})}
-
-              map_size(atom_spec.result_schema) == 0 ->
-                {defined, given, add_err(acc, {:as_without_result_schema, atom_name})}
 
               MapSet.member?(given, as_name) ->
                 {defined, given, add_err(acc, {:duplicate_as, as_name})}

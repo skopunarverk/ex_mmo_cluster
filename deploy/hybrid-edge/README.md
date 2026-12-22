@@ -66,8 +66,9 @@ flowchart LR
    sudo tee /etc/systemd/system/voxim-edge-nft.service >/dev/null <<'UNIT'
    [Unit]
    Description=Voxim Cloud Edge nftables Forwarder
-   After=network-online.target wg-quick@wg0.service
+   After=network-online.target docker.service wg-quick@wg0.service
    Wants=network-online.target wg-quick@wg0.service
+   PartOf=wg-quick@wg0.service
 
    [Service]
    Type=oneshot
@@ -82,6 +83,8 @@ flowchart LR
    sudo systemctl enable --now voxim-edge-nft.service
    ```
 
+   依据 [nft 原子替换](https://wiki.nftables.org/wiki-nftables/index.php/Atomic_rule_replacement) 和 [Docker 转发规则](https://docs.docker.com/engine/network/firewall-iptables/)，一次提交业务 NAT 表，只向已有 DOCKER-USER 链补精确规则。连续重启入口两次比对链输出，历史宽规则保留并记录到 journal，单独评估清理。Docker 重建链后重启入口重新核对。
+
 ### 3.2 本机 WSL2（Ubuntu-22.04，开启 systemd 与 mirrored 网络）
 1. 配置 `/etc/wireguard/wg0.conf`（`Address = 10.99.0.2/24`，`MTU = 1380`，`Endpoint = <CLOUD_PUBLIC_IP>:51820`，`AllowedIPs = 10.99.0.1/32`，`PersistentKeepalive = 25`）。
 2. 安装桥接脚本与 LLM 代理为 systemd 常驻服务：
@@ -91,7 +94,18 @@ flowchart LR
    ```
    创建 `/etc/systemd/system/voxim-local-wg-bridge.service`（`Type=oneshot`，`RemainAfterExit=yes`，`Environment=LOCAL_LAN_IP=<本机物理网卡IP>`，`ExecStart=/usr/local/sbin/voxim-local-wg-bridge.sh`）和 `voxim-llm-proxy.service`（`ExecStart=/usr/bin/python3 /usr/local/sbin/voxim-llm-proxy.py`，`Restart=always`），执行 `systemctl daemon-reload && systemctl enable --now voxim-local-wg-bridge.service voxim-llm-proxy.service`。
 3. **WSL2 永久防空闲休眠（必配，否则无终端打开约 8 秒后 `Ubuntu-22.04` 自动 `Stopped` 导致 `wg0` 与 `:24655` 断联）**：
-   - 在 `%USERPROFILE%\.wslconfig` 顶层加入 `[wsl2]` `vmIdleTimeout=-1`；
+   - 按 [WSL 全局配置](https://learn.microsoft.com/windows/wsl/wsl-config) 编辑 `%USERPROFILE%\.wslconfig`，下次计划重启 WSL 后核验。代理按 [asyncio streams](https://docs.python.org/3.10/library/asyncio-stream.html) 转发 EOF，回环测试应能在客户端半关闭后读完响应。上游建连限时 10 秒，异常只记类型。
+     ```ini
+     [wsl2]
+     networkingMode=mirrored
+     dnsTunneling=true
+     firewall=true
+     autoProxy=true
+     vmIdleTimeout=-1
+
+     [experimental]
+     autoMemoryReclaim=gradual
+     ```
    - 在 Windows 用户开机启动目录 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\voxim-wsl-keepalive.vbs` 放置后台保活句柄（`CreateObject("WScript.Shell").Run "wsl.exe -d Ubuntu-22.04 -u root -- sleep infinity", 0, False`），确保 `wslservice.exe` 始终持有 `Ubuntu-22.04` 活跃会话。
 
 ### 3.3 本机生产容器栈

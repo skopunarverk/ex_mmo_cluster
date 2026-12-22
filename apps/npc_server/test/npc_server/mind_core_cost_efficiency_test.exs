@@ -573,4 +573,85 @@ defmodule NpcServer.MindCoreCostEfficiencyTest do
 
   defp restore_env(name, nil), do: System.delete_env(name)
   defp restore_env(name, val), do: System.put_env(name, val)
+
+  test "连续进场合并为一次复检，保留在途 worker 和全部新事实" do
+    owner = self()
+
+    profile =
+      base_profile(%{
+        cid: 987_612,
+        jev_fn: fn :fact_stop, _ -> :stop_and_think end,
+        outer_fn: fn store, reason, meta, _ ->
+          send(owner, {:started, self(), reason, meta, store.facts})
+
+          receive do
+            :finish -> {:ok, store}
+          after
+            3000 -> {:ok, store}
+          end
+        end
+      })
+
+    state = MindCore.init(profile)
+
+    obs = %{
+      self: %{entity_id: profile.cid, position: {0.0, 518.0, 0.0}},
+      entities: [],
+      balances: [],
+      world_time: %{day: 1, minute_of_day: 480}
+    }
+
+    {_, state} = MindCore.handle_event({:observation, obs}, state)
+    assert_receive {:started, pid, _, _, _}
+
+    state =
+      Enum.reduce(1..3, state, fn i, st ->
+        people =
+          for n <- 1..i,
+              do: %{entity_id: n, kind: 0, name: "player#{n}", position: {2.0, 518.0, 2.0}}
+
+        {_, st} = MindCore.handle_event({:observation, %{obs | entities: people}}, st)
+        assert_receive {:mind_core, _, {:jev, :fact_stop, _, _}} = event
+        {_, st} = MindCore.handle_event(event, st)
+        assert st.workers.outer.pid == pid
+        st
+      end)
+
+    send(pid, :finish)
+    assert_receive {:mind_core, _, {:outer_done, _}} = done
+    MindCore.handle_event(done, state)
+    assert_receive {:started, next, :stop_and_think, %{fact_id: id}, facts}
+
+    assert Enum.filter(facts, &(&1.data["event"] == "person_entered"))
+           |> Enum.map(& &1.data["entity_id"]) == [1, 2, 3]
+
+    assert Enum.find(facts, &(&1.id == id)).data["entity_id"] == 3
+    send(next, :finish)
+  end
+
+  test "统计变化不破坏原子能力前缀" do
+    store = Store.new(experiences: NpcServer.MindCore.G0.experiences())
+
+    render = fn s ->
+      Render.mind(s, %{}, @day1_0800, profile: base_profile(), with_atoms: true)
+      |> String.split("# Ways of doing things")
+    end
+
+    [prefix, ways] = render.(store)
+    assert prefix =~ "# Basic actions the world provides"
+
+    assert [^prefix, changed] =
+             render.(%{
+               store
+               | experience_stats: %{
+                   {"go_and_look", store.experiences["go_and_look"].version} => %{
+                     completed: 1,
+                     failed: 0,
+                     interrupted: 0
+                   }
+                 }
+             })
+
+    refute changed == ways
+  end
 end

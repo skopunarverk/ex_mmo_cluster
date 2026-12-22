@@ -16,7 +16,7 @@ defmodule NpcServer.MindCoreFormatsAcceptTest do
   @moduletag :t0
 
   alias NpcServer.Abilities
-  alias NpcServer.MindCore.{Accept, Formats, G0, Store}
+  alias NpcServer.MindCore.{Accept, Executor, Formats, G0, Render, Store}
 
   @day1_0800 %{day: 1, minute: 8 * 60}
   @day1_1000 %{day: 1, minute: 10 * 60}
@@ -1043,6 +1043,131 @@ defmodule NpcServer.MindCoreFormatsAcceptTest do
         })
 
       {store, node_id, "f_#{node_id}"}
+    end
+
+    test "G0 槽显示真实键，巡逻预绑和补槽共用参数" do
+      s = base_store()
+      text = Render.mind(s, %{}, @day1_1000, profile: @full_profile)
+      assert map_size(s.experiences) == 17
+
+      for {name, _} <- s.experiences do
+        line = Enum.find(String.split(text, "\n"), &String.starts_with?(&1, "- #{name} v"))
+        assert line
+
+        for slot <- Formats.way_slots(s, name, @full_profile),
+            not slot.synthetic?,
+            slot.sem not in Abilities.forbidden_binding_sems(),
+            slot.params != [slot.slot] do
+          assert line =~ "#{slot.slot} (#{slot.sem}: #{Enum.join(slot.params, ", ")})"
+        end
+      end
+
+      values = [%{"param" => "ax", "value" => 1.5}, %{"param" => "az", "value" => 2.5}]
+
+      args = %{
+        "what" => "walk",
+        "why" => "test",
+        "how" => %{"way" => "patrol_two_points"},
+        "bindings" => values,
+        "window" => nil,
+        "not_before" => nil,
+        "parent" => nil,
+        "after" => []
+      }
+
+      assert {:ok, _, _} =
+               Accept.accept(s, :outer, "add_plan_item", args, @day1_1000, @full_profile)
+
+      {s, id, fid} =
+        open_pending_frame(s, "patrol_two_points", ["place_a"], %{
+          "slot" => "place_a",
+          "sem" => "place"
+        })
+
+      assert Render.slot_facts(s, fid) =~ "ax, az"
+
+      assert {:ok, _, _} =
+               Accept.accept(
+                 s,
+                 :outer,
+                 "fill_slot",
+                 %{"item" => id, "slot" => "place_a", "values" => values, "pick" => nil},
+                 @day1_1000,
+                 @full_profile
+               )
+    end
+
+    test "产出原子仅一支，as 可空" do
+      tools = Formats.outer_tools(@full_profile)
+
+      for {list, defs} <- [{tools, "$def"}, {Formats.for_gemini_api(tools), "$defs"}] do
+        tool = Enum.find(list, &(&1["function"]["name"] == "write_experience"))
+        branches = tool["function"]["parameters"][defs]["node"]["anyOf"]
+
+        assert [branch] =
+                 Enum.filter(branches, &(&1["properties"]["atom"]["enum"] == ["inspect"]))
+
+        assert %{"anyOf" => [%{"type" => "string"}, %{"type" => "null"}]} =
+                 branch["properties"]["as"]
+      end
+    end
+
+    test "空 as 往返存储后执行不绑定结果，无产出原子拒绝 as" do
+      args = %{
+        "name" => "see_here",
+        "intent" => "Observe nearby.",
+        "params" => [],
+        "steps" => %{"atom" => "inspect", "as" => nil},
+        "based_on" => nil,
+        "note" => "test"
+      }
+
+      assert {:ok, s, _} =
+               Accept.accept(
+                 base_store(),
+                 :outer,
+                 "write_experience",
+                 args,
+                 @day1_1000,
+                 @full_profile
+               )
+
+      assert {:ok, s} =
+               s |> Store.to_map() |> Jason.encode!() |> Jason.decode!() |> Store.from_map()
+
+      frame = %{id: "f1", node: "t1", way: "see_here", bound: %{}}
+
+      exec =
+        Executor.start(frame, {:experience, s.experiences["see_here"].steps},
+          profile: @full_profile
+        )
+
+      assert {:command, cmd, exec} = Executor.next_command(exec)
+      assert cmd.verb == :inspect
+
+      assert {:done, :completed, _, exec} =
+               Executor.apply_outcome(exec, %{status: :done, data: %{value: 1}})
+
+      assert exec.results == %{}
+
+      for value <- [nil, "capture"] do
+        bad = %{
+          args
+          | "steps" => %{"atom" => "travel", "args" => %{"x" => 1, "z" => 2}, "as" => value}
+        }
+
+        assert {:error, errors} =
+                 Accept.accept(
+                   base_store(),
+                   :outer,
+                   "write_experience",
+                   bad,
+                   @day1_1000,
+                   @full_profile
+                 )
+
+        assert has_code?(errors, :as_without_result_schema)
+      end
     end
 
     test "pick 在 :site 与 :target_handle 上合法通过，values 在 :site 上被拒" do

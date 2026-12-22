@@ -128,6 +128,7 @@ defmodule NpcServer.MindCore.Memory do
   按当前处境构造至多 5 路 Hindsight 召回描述（供 `Hindsight.recall/3` 并行调用）。
 
   优先级（模拟人类情景记忆的线索联想：眼前之人/思考之人 + 身处之地/计划之地 + 当下话题/任务）：
+  如提供 fact_id，从该次进场或来话取人物和话题。
   - R1（至多 2 路）：优先 `focus_actor`（刚搭话者或当前待办绑定的人物），其次观察中最近的附近人物；按 `tags: ["actor:<cid>"]` 严格过滤；
   - R2（至多 2 路）：角色当前所在或 16m 内最近的已知区域，加上当前思考/待办指向的不同已知区域（`focus_place` 或文本提及的已标注区域）；按 `tags: ["place:<name>"]` 严格过滤；
   - R3（1 路，不限 tags 语义召回）：有 `focus_text`（来话内容或当前活跃/卡住待办的 `what + why`）时查相关记忆，否则查未了约定/关切。
@@ -136,6 +137,7 @@ defmodule NpcServer.MindCore.Memory do
   def build_recall_queries(%Store{} = store, observe, opts \\ []) when is_map(observe) do
     self_cid = get_field(observe, :cid) || get_in(observe, [:self, :entity_id])
     self_pos = extract_position(observe)
+    opts = trigger_focus(store, opts)
     focus_actor = Keyword.get(opts, :focus_actor)
     focus_actor_name = Keyword.get(opts, :focus_actor_name)
     focus_place = Keyword.get(opts, :focus_place)
@@ -148,6 +150,23 @@ defmodule NpcServer.MindCore.Memory do
     topic_route = build_topic_route(focus_text)
 
     people_routes ++ place_routes ++ [topic_route]
+  end
+
+  defp trigger_focus(store, opts) do
+    case opts[:fact_id] && Enum.find(store.facts, &(&1.id == opts[:fact_id])) do
+      %{kind: :heard, data: data} ->
+        [
+          focus_actor: data["speaker_id"],
+          focus_actor_name: data["speaker_name"],
+          focus_text: data["text"]
+        ]
+
+      %{kind: :world_event, data: %{"event" => "person_entered"} = data} ->
+        [focus_actor: data["entity_id"], focus_actor_name: data["name"]]
+
+      _ ->
+        opts
+    end
   end
 
   @doc """
@@ -220,7 +239,7 @@ defmodule NpcServer.MindCore.Memory do
           latency_ms = System.monotonic_time(:millisecond) - started
 
           Logger.info(
-            "npc_mind_core_memory_tool_recalled cid=#{inspect(cid)} bank=#{cfg.bank} tags=#{inspect(tags)} items=#{length(items)} latency_ms=#{latency_ms}"
+            "npc_mind_core_memory_tool_recalled cid=#{inspect(cid)} bank=#{cfg.bank} tags=#{inspect(tags)} items=#{length(items)} latency_ms=#{latency_ms} lane=#{lane}"
           )
 
           {:ok, %{recalled: items, count: length(items), bank: cfg.bank}}
@@ -299,14 +318,26 @@ defmodule NpcServer.MindCore.Memory do
 
     max_concurrency = recall_concurrency(lane, length(queries))
 
+    # 先固定语义路号，再把最耗时的主题路提到首个人物之后，共享整批截止时间。
+    indexed = Enum.with_index(queries, 1)
+
+    scheduled =
+      case indexed do
+        [{%{tags: ["actor:" <> _]}, _} = actor | rest] when lane != :background ->
+          {topic, others} = List.pop_at(rest, -1)
+          [actor, topic | others]
+
+        _ ->
+          indexed
+      end
+
     outcomes =
       if max_concurrency == 1 do
         # 串行召回（后台车道或单并发限流）一旦命中 :timeout / :limiter_timeout 立即熔断本批剩余路由，
         # 防止继续向已过载的 Hindsight 灌入必超时的 ONNX 请求。
-        run_sequential_recall(queries, recall)
+        run_sequential_recall(scheduled, recall)
       else
-        queries
-        |> Enum.with_index(1)
+        scheduled
         |> Task.async_stream(
           fn {desc, idx} -> {idx, desc, recall.(desc)} end,
           max_concurrency: max_concurrency,
@@ -316,6 +347,12 @@ defmodule NpcServer.MindCore.Memory do
         |> Enum.to_list()
       end
 
+    outcomes =
+      Enum.sort_by(outcomes, fn
+        {:ok, {idx, _, _}} -> idx
+        {:exit, _} -> :exit
+      end)
+
     {routes, failed} =
       Enum.reduce(outcomes, {[], 0}, fn
         {:ok, {_idx, _desc, {:ok, %{results: results}}}}, {acc, fail} when is_list(results) ->
@@ -323,14 +360,14 @@ defmodule NpcServer.MindCore.Memory do
 
         {:ok, {idx, _desc, {:error, reason}}}, {acc, fail} ->
           Logger.warning(
-            "npc_mind_core_memory_recall_failed cid=#{inspect(cid)} bank=#{cfg.bank} route=#{idx} reason=#{inspect(reason)}"
+            "npc_mind_core_memory_recall_failed cid=#{inspect(cid)} bank=#{cfg.bank} route=#{idx} reason=#{inspect(reason)} lane=#{lane}"
           )
 
           {acc, fail + 1}
 
         {:exit, reason}, {acc, fail} ->
           Logger.warning(
-            "npc_mind_core_memory_recall_failed cid=#{inspect(cid)} bank=#{cfg.bank} route=timeout reason=#{inspect(reason)}"
+            "npc_mind_core_memory_recall_failed cid=#{inspect(cid)} bank=#{cfg.bank} route=timeout reason=#{inspect(reason)} lane=#{lane}"
           )
 
           {acc, fail + 1}
@@ -413,10 +450,9 @@ defmodule NpcServer.MindCore.Memory do
     end
   end
 
-  defp run_sequential_recall(queries, recall) do
+  defp run_sequential_recall(indexed, recall) do
     {outcomes, _halted?} =
-      queries
-      |> Enum.with_index(1)
+      indexed
       |> Enum.reduce({[], false}, fn {desc, idx}, {acc, halted?} ->
         if halted? do
           {[{:ok, {idx, desc, {:error, :recall_batch_short_circuited}}} | acc], true}

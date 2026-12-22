@@ -624,7 +624,7 @@ defmodule NpcServer.Brain.MindCore do
               {state.store, enter_outer_backoff(state, other), :none, false}
           end
 
-        {final_store, actions} = Decide.apply_outer_finished(merged_store, result, state.now)
+        {final_store, actions} = finish_outer(outer_worker, merged_store, result, state.now)
         final_qv = QueueView.compute(final_store, state.now)
 
         settle_plan_empty? =
@@ -852,13 +852,15 @@ defmodule NpcServer.Brain.MindCore do
           "npc_mind_core_outer_crashed cid=#{inspect(state.cid)} reason=#{inspect(reason)}"
         )
 
+        outer_worker = state.workers.outer
+
         state =
           state
           |> put_worker(:outer, nil)
           |> enter_outer_backoff({:crashed, reason})
 
         {store1, actions} =
-          Decide.apply_outer_finished(state.store, {:error, reason}, state.now)
+          finish_outer(outer_worker, state.store, {:error, reason}, state.now)
 
         state = %{state | store: store1} |> persist_if_changed()
         dispatch_and_pump(state, actions)
@@ -962,6 +964,13 @@ defmodule NpcServer.Brain.MindCore do
   defp project_body_outcome(outcome), do: outcome
 
   # ---------------------------------------------------------------- 决策推进与动作分发
+
+  # 复检期间保留最新 awaiting_thought 和挂起帧，直到最后一次回交才恢复执行。
+  defp finish_outer(%{recheck: {reason, meta}}, store, _result, _now),
+    do: {store, [{:request_outer, reason, meta}]}
+
+  defp finish_outer(_worker, store, result, now),
+    do: Decide.apply_outer_finished(store, result, now)
 
   defp pump(state), do: do_pump(state, [], 0)
 
@@ -1154,18 +1163,14 @@ defmodule NpcServer.Brain.MindCore do
   end
 
   defp dispatch_action(state, {:request_outer, reason, meta}) do
-    state =
-      case state.workers.outer do
-        %{pid: pid, ref: ref} ->
-          Process.demonitor(ref, [:flush])
-          Process.exit(pid, :kill)
-          put_worker(state, :outer, nil)
+    case state.workers.outer do
+      nil ->
+        {[], spawn_outer_worker(state, reason, meta)}
 
-        nil ->
-          state
-      end
-
-    {[], spawn_outer_worker(state, reason, meta)}
+      worker ->
+        # 紧急事实已由 Decide 先发 cancel_outer。其余请求只保留最新线索，事实全部留在 Store。
+        {[], put_worker(state, :outer, Map.put(worker, :recheck, {reason, meta}))}
+    end
   end
 
   defp dispatch_action(state, {:request_inner, reason}) do
@@ -2139,7 +2144,7 @@ defmodule NpcServer.Brain.MindCore do
             user_prompt =
               cond do
                 reason == :slot_open and is_binary(meta[:frame_id]) ->
-                  mind_text <> "\n\n" <> Render.slot_facts(store, meta[:frame_id])
+                  mind_text <> "\n\n" <> Render.slot_facts(store, meta[:frame_id], profile)
 
                 reason == :review ->
                   mind_text <> "\n\n" <> format_review_trigger(meta)
@@ -2199,9 +2204,9 @@ defmodule NpcServer.Brain.MindCore do
     - party_say: when you belong to a Party (shown under # Right now), use party_say to coordinate with teammates at any distance without walking over; leave target_id null for a quiet status broadcast, or set target_id to a teammate's cid when you need a direct reply.
     - recall_memory: actively search your long-term episodic memory when something you see, hear, or think reminds you of past people, places, or promises (pass null for actor_id or place when not filtering).
     - add_concern / update_concern: maintain your self-chosen long-term directions, promises, or ongoing concerns (title and brief phase/context only — never steps, windows, or how). Fixed [duty: ...] items from boot cannot be modified or closed.
-    - add_plan_item: create a todo (window: null), a schedule item (use window only for time-bound activities; use after for ordering dependencies), or a subgoal (parent). Every leaf item needs how (or subgoals added under it) to run; leaving a leaf with how: null only creates an unexecutable no_way placeholder. At night or after a long day awake, you can rest overnight by setting how: {"sleep_until": {"day": "tomorrow", "time": "06:00"}} (or {"day": "today", "time": "06:00"} after midnight); if you plan tonight's sleep earlier in the day (>12 game hours before wake-up), attach an evening window (e.g. 20:00-23:59) or not_before so it does not start immediately in daytime. Optionally pass for: "<duty_id or concern_id>" to link the item to a duty or active concern. Pass bindings: [] to let the runtime bind parameters, or [{"param": ..., "value": ...}] to pre-bind non-handle slots.
+    - add_plan_item: create a todo (window: null), a schedule item (use window only for time-bound activities; use after for ordering dependencies), or a subgoal (parent). Every leaf item needs how (or subgoals added under it) to run; leaving a leaf with how: null only creates an unexecutable no_way placeholder. At night or after a long day awake, you can rest overnight by setting how: {"sleep_until": {"day": "tomorrow", "time": "06:00"}} (or {"day": "today", "time": "06:00"} after midnight); if you plan tonight's sleep earlier in the day (>12 game hours before wake-up), attach an evening window (e.g. 20:00-23:59) or not_before so it does not start immediately in daytime. Optionally pass for: "<duty_id or concern_id>" to link the item to a duty or active concern. Pass bindings: [] to let the runtime bind parameters, or [{"param": ..., "value": ...}] to pre-bind non-handle slots. Use every listed field in a group (place_a needs ax and az). For a named source use its slot name alone. Do not combine a slot with its area hint.
     - close_plan_item: close an item as done or given_up with a short note.
-    - fill_slot: answer an open slot on a waiting plan item using pick ("v1".."vN") or direct values (never both). Runtime handle slots (target_handle, instance) are pick-only.
+    - fill_slot: answer an open slot on a waiting plan item using pick ("v1".."vN") or direct values (never both). Use the slot name for slot and its field keys for values[].param. Runtime handles are pick-only.
     - write_experience / retire_experience: author or retire reusable ways built from basic world actions, using {"$param": name} for parameters and {"$result": ref, "path": [...]} to pass step outputs.
     - add_command: queue a one-time ordered list of literal atomic calls without saving a way.
     - say: speak one line aloud right now. When replying to someone in an existing conversation, reuse their conversation_id and set target_id.
@@ -3185,6 +3190,8 @@ defmodule NpcServer.Brain.MindCore do
   end
 
   # 按当下触发源与在途任务提取情景回忆线索（说话者 / 绑定人物、目标区域、来话或当前待办主题）。
+  defp outer_recall_focus(_store, :stop_and_think, %{fact_id: id}), do: [fact_id: id]
+
   defp outer_recall_focus(store, reason, meta) do
     recent_heard =
       store.facts

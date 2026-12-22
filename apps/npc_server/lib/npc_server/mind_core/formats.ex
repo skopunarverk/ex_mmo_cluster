@@ -896,7 +896,7 @@ defmodule NpcServer.MindCore.Formats do
   end
 
   defp atom_step_branches(atoms, in_tree?, allow_params?) do
-    Enum.flat_map(atoms, fn atom ->
+    Enum.map(atoms, fn atom ->
       name_schema = %{"type" => "string", "enum" => [atom.name]}
 
       base_props =
@@ -919,15 +919,11 @@ defmodule NpcServer.MindCore.Formats do
           %{"atom" => name_schema}
         end
 
-      base_branch = strict_obj(base_props)
-
       if in_tree? and map_size(atom.result_schema) > 0 do
-        as_branch =
-          strict_obj(Map.put(base_props, "as", %{"type" => "string", "pattern" => @name_pattern}))
-
-        [base_branch, as_branch]
+        name = %{"type" => "string", "pattern" => @name_pattern}
+        strict_obj(Map.put(base_props, "as", %{"anyOf" => [name, %{"type" => "null"}]}))
       else
-        [base_branch]
+        strict_obj(base_props)
       end
     end)
   end

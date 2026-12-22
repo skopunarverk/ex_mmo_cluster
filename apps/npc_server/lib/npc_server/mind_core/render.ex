@@ -18,6 +18,7 @@ defmodule NpcServer.MindCore.Render do
   @max_facts 20
   @max_jev_facts 8
   @max_diary 24
+  @max_terminal_plan_items 10
   @terminal_display_window_minutes 12 * 60
   @natural_terminal_states [:done, :failed, :expired, :upstream_failed]
   @kelvin_offset 273.15
@@ -44,8 +45,8 @@ defmodule NpcServer.MindCore.Render do
       [
         # 几乎不变：身份、方式（只有用过后的统计会变）、原子能力。
         render_who_i_am(store, observe, opts),
-        render_ways(store, profile),
         if(Keyword.get(opts, :with_atoms, false), do: render_atoms(profile), else: nil),
+        render_ways(store, profile),
         # 偶尔变：地志、区域、材料来源、设计、认识、日记。
         render_known_place(store),
         render_regions(store),
@@ -124,8 +125,8 @@ defmodule NpcServer.MindCore.Render do
   渲染等待表思考补槽的帧上下文（`pending_slot`），包括 `[v1..vN]` 候选、B-7 区域收窄目标与已试区域，
   以及按 `Abilities.forbidden_binding_sems/0` 精确生成的 `fill_slot` 填写指引。
   """
-  @spec slot_facts(Store.t(), String.t()) :: String.t()
-  def slot_facts(%Store{} = store, frame_id) when is_binary(frame_id) do
+  @spec slot_facts(Store.t(), String.t(), map()) :: String.t()
+  def slot_facts(%Store{} = store, frame_id, profile \\ %{}) when is_binary(frame_id) do
     case Map.get(store.frame_binding, frame_id) do
       nil ->
         "No frame #{frame_id}."
@@ -207,6 +208,10 @@ defmodule NpcServer.MindCore.Render do
 
         note_lines = if is_binary(note) and note != "", do: ["- Note: #{note}"], else: []
 
+        target = narrowed || slot
+        spec = Enum.find(Formats.way_slots(store, frame.way, profile), &(&1.slot == target))
+        pick_only? = spec != nil and spec.sem in Abilities.forbidden_binding_sems()
+
         instruction =
           cond do
             forbidden? ->
@@ -216,7 +221,11 @@ defmodule NpcServer.MindCore.Render do
             is_binary(narrowed) ->
               "- How to answer: call fill_slot(item: \"#{frame.node}\", slot: \"#{slot}\", pick: \"vK\", values: null) " <>
                 "or values: [{\"param\": \"#{slot}\", \"value\": \"<region_name>\"}]; " <>
-                "or bypass the area slot directly by answering slot: \"#{narrowed}\" with values."
+                if(pick_only?,
+                  do: "",
+                  else:
+                    "or bypass the area slot directly by answering slot: \"#{narrowed}\" with values."
+                )
 
             listed != [] ->
               "- How to answer: call fill_slot(item: \"#{frame.node}\", slot: \"#{slot}\", pick: \"vK\", values: null) " <>
@@ -226,7 +235,26 @@ defmodule NpcServer.MindCore.Render do
               "- How to answer: call fill_slot(item: \"#{frame.node}\", slot: \"#{slot}\", pick: null, values: [...])."
           end
 
-        (header ++ narrow_lines ++ bound_lines ++ option_lines ++ note_lines ++ [instruction])
+        fields =
+          cond do
+            spec == nil ->
+              []
+
+            pick_only? ->
+              ["- #{target} is pick-only."]
+
+            true ->
+              [
+                "- For #{target}, use all values[].param keys: #{Enum.join(spec.params, ", ")}." <>
+                  if(spec.sem == :source,
+                    do: " Or use #{target} alone for a named source.",
+                    else: ""
+                  )
+              ]
+          end
+
+        (header ++
+           fields ++ narrow_lines ++ bound_lines ++ option_lines ++ note_lines ++ [instruction])
         |> Enum.join("\n")
     end
   end
@@ -700,17 +728,30 @@ defmodule NpcServer.MindCore.Render do
     "# My schedule for today\n" <> body
   end
 
-  # F-H-3：终态节点在终态后 12 游戏小时内照旧显示并附终态时刻，超过 12 游戏小时后不再渲染进推送心智（底层 Store 数据照留）。
+  # F-H-3：仅裁剪推送视图，保留窗口内活计划依赖的终态前驱。
   defp render_plan_items(store, qv, norm_now) do
     now_abs = Store.to_game_minute(norm_now)
 
-    open_nodes =
+    {terminal, live} =
       store.tree
       |> Map.values()
-      |> Enum.filter(fn n ->
-        Store.closed_by(store, n.id) == nil and
-          within_terminal_display_window?(Map.get(qv.statuses, n.id), now_abs)
-      end)
+      |> Enum.reject(&(Store.closed_by(store, &1.id) != nil))
+      |> Enum.split_with(&(qv.statuses[&1.id].state in @natural_terminal_states))
+
+    required = live |> Enum.flat_map(& &1.after) |> MapSet.new()
+
+    recent =
+      terminal
+      |> Enum.filter(
+        &(now_abs - Store.to_game_minute(qv.statuses[&1.id].at) <=
+            @terminal_display_window_minutes)
+      )
+      |> Enum.sort_by(&{Store.to_game_minute(qv.statuses[&1.id].at), &1.order}, :desc)
+
+    {latest, older} = Enum.split(recent, @max_terminal_plan_items)
+
+    open_nodes =
+      (live ++ latest ++ Enum.filter(older, &MapSet.member?(required, &1.id)))
       |> Enum.sort_by(& &1.order)
 
     body =
@@ -751,13 +792,6 @@ defmodule NpcServer.MindCore.Render do
 
     "# Things I mean to do\n" <> body
   end
-
-  defp within_terminal_display_window?(%{state: state, at: %{day: _, minute: _} = at}, now_abs)
-       when state in @natural_terminal_states do
-    now_abs - Store.to_game_minute(at) <= @terminal_display_window_minutes
-  end
-
-  defp within_terminal_display_window?(_st, _now_abs), do: true
 
   defp format_node_state(%{state: state, at: %{day: _, minute: _} = at})
        when state in @natural_terminal_states do
@@ -830,7 +864,12 @@ defmodule NpcServer.MindCore.Render do
 
             slot_desc =
               Enum.map_join(slots, ", ", fn s ->
-                base = "#{s.slot} (#{s.sem})"
+                fields =
+                  if s.sem not in forbidden and s.params != [s.slot],
+                    do: ": " <> Enum.join(s.params, ", "),
+                    else: ""
+
+                base = "#{s.slot} (#{s.sem}#{fields})"
                 rt_note = if s.sem in forbidden, do: ", picked at run time", else: ""
 
                 area_note =
