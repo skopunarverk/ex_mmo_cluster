@@ -1917,7 +1917,14 @@ defmodule GateServer.Session.Dispatch do
   end
 
   defp send_caster_state(state, request_id) do
-    VoxelRegion.World.send_caster_state(state.world_ref, state.cid, request_id, state.sink.ref)
+    {gate, _edit_ref} = state.sink.ref
+
+    VoxelRegion.World.send_caster_state(
+      state.world_ref,
+      state.cid,
+      request_id,
+      {gate, state.identity}
+    )
   end
 
   defp spell_ingress(state),

@@ -694,7 +694,6 @@ defmodule VoxelRegion.World.Structures do
                   :identity,
                   :life_generation,
                   :position,
-                  :combat_scope,
                   :controller,
                   :guild_id,
                   :nation_id

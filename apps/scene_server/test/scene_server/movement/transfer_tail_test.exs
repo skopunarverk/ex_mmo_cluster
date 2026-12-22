@@ -203,7 +203,15 @@ defmodule SceneServer.Movement.TransferTailTest do
         do: Player.input(player, who, %Movement.InputBatch{identity: who, frames: batch})
 
     Player.observe(player)
-    for _ <- 1..60, do: tick(ctx)
+
+    Enum.reduce_while(1..60, :ok, fn _, _ ->
+      tick(ctx)
+
+      if combat == :request_tick and :sys.get_state(player).transfer == :requested,
+        do: {:halt, :ok},
+        else: {:cont, :ok}
+    end)
+
     assert_receive {:mmo_transfer_request, ^who, ^player, 2}, 2000
     {who, player}
   end
@@ -248,5 +256,22 @@ defmodule SceneServer.Movement.TransferTailTest do
     before_tick = Player.observe(owner).simulation_tick
     for _ <- Scene.observe(scene).tick..before_tick, do: tick(%{ctx | scene: scene})
     assert Player.observe(owner).simulation_tick > before_tick
+  end
+
+  @tag combat: true
+  test "移交提交后首拍前断开，留场身体仍按中性输入推进", ctx do
+    {old, player} = crossing(ctx, :request_tick)
+    assert {:ok, cut} = Player.seal(player, old)
+    assert cut.simulation_tick == cut.published_tick
+    for _ <- 1..cut.published_tick, do: send(ctx.other, :tick)
+    assert Scene.observe(ctx.other).tick == cut.published_tick
+    fresh = %{old | scene_id: 2, session_epoch: 2}
+    assert {:ok, target} = Scene.prepare_transfer(ctx.other, fresh, cut, self())
+    assert {:ok, observer} = Scene.detach_transfer(ctx.scene, old, fresh)
+    assert :ok = Scene.activate_transfer(ctx.other, fresh, observer)
+    assert {:ok, :lingering, _} = Scene.disconnect(ctx.other, fresh)
+    tick(%{ctx | scene: ctx.other})
+    assert Player.observe(target).simulation_tick == cut.published_tick + 1
+    assert {:ok, %{id: 10}} = Player.hit_context(target)
   end
 end

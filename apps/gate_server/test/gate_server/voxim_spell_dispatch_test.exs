@@ -563,4 +563,19 @@ defmodule GateServer.VoximSpellDispatchTest do
                IO.iodata_to_binary(frame)
     end
   end
+
+  test "旧代显式查询不能把新会话的施法者状态改投旧 Gate", c do
+    old = %MmoContracts.Session.Identity{session_epoch: 1, scene_id: 1, scene_epoch: 1}
+    fresh = %{old | session_epoch: 2}
+    cid = c.state.cid
+    send(c.world, {:body_coherence, cid, c.actor.player, 1.0, self(), fresh})
+    assert_receive {:mmo_voxel_bytes, ^fresh, <<0x83, 0::64, _::binary>>}
+
+    state = %{c.state | identity: old, sink: Sink.quic(c.actor.gate, make_ref())}
+    request = {:voxel_caster_state_request, %{request_id: 99, logical_scene_id: 1}}
+    assert {:ok, ^state} = Dispatch.handle(request, state)
+    assert :sys.get_state(c.world).caster_recipients[cid] == {self(), fresh}
+    send(c.world, {:body_coherence, cid, c.actor.player, 0.5, self(), fresh})
+    assert_receive {:mmo_voxel_bytes, ^fresh, <<0x83, 0::64, _::binary>>}
+  end
 end

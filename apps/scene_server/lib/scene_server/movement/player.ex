@@ -60,7 +60,6 @@ defmodule SceneServer.Movement.Player do
     :body_exchange_j,
     :climate,
     :probe,
-    :authority_ref,
     :food_receipt_ref,
     :revive,
     :movement_scales,
@@ -987,6 +986,7 @@ defmodule SceneServer.Movement.Player do
           transfer: nil,
           slots: nil,
           origin: nil,
+          resume_pending: false,
           clock_ready: false
       }
 
@@ -1079,9 +1079,6 @@ defmodule SceneServer.Movement.Player do
     {:reply, {:ok, %{life_generation: next.life_generation, position: next.state.position}},
      sync_caster(next)}
   end
-
-  def handle_call({:reattach_linger, _}, _, state),
-    do: {:reply, {:error, :not_lingering}, state}
 
   def handle_call({:receive_effect, effect}, from, state) do
     receipts = state.effect_receipts
@@ -4074,8 +4071,11 @@ defmodule SceneServer.Movement.Player do
 
   defp relocated(state), do: state
 
-  defp sync_caster(state) do
-    if authority = state[:authority_ref] || state[:food_receipt_ref] do
+  defp sync_caster(state),
+    do: sync_caster(state, state[:authority_ref] || state[:food_receipt_ref])
+
+  defp sync_caster(state, authority) do
+    if authority do
       send(
         authority,
         {:body_coherence, state.id, self(), coherence(state), state.gate, state.identity}
@@ -4089,16 +4089,8 @@ defmodule SceneServer.Movement.Player do
   defp register_body_contact(%{state: nil} = state), do: state
 
   # 非 :full_sim 身体模式不向热求解器注册身体导热接触（避免冻结皮肤充当无限热源/冷源），但仍同步施法相干度。
-  defp register_body_contact(%{body_mode: mode} = state) when mode != :full_sim do
-    if authority = Map.get(state, :authority_ref) do
-      send(
-        authority,
-        {:body_coherence, state.id, self(), coherence(state), state.gate, state.identity}
-      )
-    end
-
-    state
-  end
+  defp register_body_contact(%{body_mode: mode} = state) when mode != :full_sim,
+    do: sync_caster(state, state[:authority_ref])
 
   defp register_body_contact(state) do
     if authority = Map.get(state, :authority_ref) do
@@ -4120,12 +4112,7 @@ defmodule SceneServer.Movement.Player do
       contact = Map.put(contact, :contact_heat_factor, mods(state).contact_heat_factor)
       send(authority, {:body_contact, state.id, self(), contact})
 
-      send(
-        authority,
-        {:body_coherence, state.id, self(), coherence(state), state.gate, state.identity}
-      )
-
-      %{state | condensation_ref: ref}
+      sync_caster(%{state | condensation_ref: ref}, authority)
     else
       state
     end
