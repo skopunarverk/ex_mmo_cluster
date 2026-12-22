@@ -50,10 +50,10 @@ defmodule VoxelRegion.CollisionStream do
   end
 
   @impl true
-  def init({authority, gate, owner, box, floating_island}) do
-    gate_monitor = Process.monitor(gate)
+  def init({authority, _gate, owner, box, floating_island}) do
+    # 战斗留场时旧连接已经退出，流随当前身体 owner 和权威源结束。
     owner_monitor = Process.monitor(owner)
-    lifetime = [gate_monitor, Process.monitor(authority)]
+    lifetime = [Process.monitor(authority)]
 
     state = %{
       authority: authority,
@@ -68,7 +68,6 @@ defmodule VoxelRegion.CollisionStream do
       floating_island: floating_island,
       worker: nil,
       lifetime: lifetime,
-      gate_monitor: gate_monitor,
       simulation_windows: []
     }
 
@@ -161,9 +160,6 @@ defmodule VoxelRegion.CollisionStream do
 
   def handle_info({:canonical_source_error, error}, state),
     do: {:stop, {:canonical_source, error}, state}
-
-  def handle_info({:DOWN, monitor, :process, _, _}, %{gate_monitor: monitor} = state),
-    do: {:stop, :normal, state}
 
   def handle_info({:DOWN, monitor, :process, _, _}, %{owner_monitor: monitor} = state),
     do: {:stop, :normal, state}

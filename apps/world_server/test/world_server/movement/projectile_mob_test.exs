@@ -144,6 +144,13 @@ defmodule WorldServer.Movement.ProjectileMobTest do
     for _ <- 1..6, do: tick(c)
     await(fn -> Scene.observe_mobs(c.scene).server_tick == 48 end)
     assert {:ok, %{body_status: :dead, died_at_ms: 800}} = Scene.observe_mob(c.scene, 1)
+
+    assert_receive {:mmo_reliable, _, _,
+                    %MmoContracts.Session.ToolState{target_id: ^id, source_id: 0, life: 0}}
+
+    assert {:error, :no_target} =
+             Projectile.track_target(nil, c.actor, id, h.target.life_generation)
+
     assert {:error, :dead} = Projectile.deliver(%{lethal | key: {7, 14, 0}})
     assert {:ok, ^r} = Projectile.deliver(lethal)
     for _ <- 1..6, do: tick(c)
@@ -153,11 +160,13 @@ defmodule WorldServer.Movement.ProjectileMobTest do
 
   test "世界源热和机械作用同键生效，爆发消耗物种质量，均不伪造玩家", c do
     h = hit(@world, 10_000)
-    h = Map.put(h, :mechanical, %{energy_j: 60.0, part: :torso, contact_kind: :blunt})
+    # 狼的 E50 对应 49% 损伤，原 60 J 在 Hill 最低伤害阈值以下。
+    e50 = SceneServer.Mob.Species.fetch!(:wolf).toughness_j
+    h = Map.put(h, :mechanical, %{energy_j: e50, part: :torso, contact_kind: :blunt})
     assert {:ok, r} = Projectile.deliver(h)
     assert {:ok, ^r} = Projectile.deliver(h)
     assert :ok = Projectile.notify(h, 9)
-    assert {:ok, %{life: 90, threat_top: [], skin_k: k}} = Scene.observe_mob(c.scene, 1)
+    assert {:ok, %{life: 51, threat_top: [], skin_k: k}} = Scene.observe_mob(c.scene, 1)
     assert_in_delta k, 309.5, 0.001
     candidates = Projectile.burst_candidates()
 
@@ -186,8 +195,10 @@ defmodule WorldServer.Movement.ProjectileMobTest do
     assert {:ok, _} = Projectile.deliver(burst)
     assert {:ok, %{life: life, threat_top: []}} = Scene.observe_mob(c.scene, 1)
 
-    assert life ==
-             90 - round(100 * d.energy_j / SceneServer.Mob.Species.fetch!(:wolf).toughness_j)
+    assert d.energy_j > 0
+    # 该预算给狼的冲击低于最小创伤深度，热与机械同键已各结算一次。
+    assert d.energy_j < e50 / 14
+    assert life == 51
   end
 
   @tag rear: true
@@ -322,5 +333,176 @@ defmodule WorldServer.Movement.ProjectileMobTest do
 
     assert {:error, :combat_not_permitted} =
              Projectile.deliver(%{key: {7, 12, 0}, target: target, actor: @world, q_j: 500.0})
+  end
+
+  test "野兽快照与投射物采样、最终接纳共同遵守城区和飞地停火", c do
+    assert {:sample, _, _, {_, target}, _, _} = sample(c.actor)
+    assert target.kind == :beast
+    assert :ok = Projectile.track_target(nil, c.actor, target.id, target.life_generation)
+
+    assert {:error, :stale_life} =
+             Projectile.track_target(nil, c.actor, target.id, target.life_generation + 1)
+
+    h = hit(c.actor, 500)
+
+    for {tier, enclave} <- [{:city, false}, {:null_sec, true}] do
+      resolver = fn _, t ->
+        %{
+          zone: %{security_tier: tier},
+          in_order_enclave?: enclave,
+          attacker: %{},
+          victim: %{kind: t.kind}
+        }
+      end
+
+      actor = Map.put(c.actor, :legality_resolver, resolver)
+
+      assert {:error, :combat_not_permitted} =
+               Projectile.track_target(nil, actor, target.id, target.life_generation)
+
+      assert {:sample, _, _, nil, _, []} = sample(actor)
+      assert {:error, :combat_not_permitted} = Projectile.deliver(%{h | actor: actor})
+
+      tool = %{
+        key: {actor.identity, 9},
+        actor: Map.put(actor, :entity_epoch, c.epoch),
+        target: target,
+        part: :torso,
+        impact: %{energy_j: 200.0, impulse_ns: 0.0, contact_kind: :blunt}
+      }
+
+      assert {:error, :combat_not_permitted} = Scene.receive_mob_effect(c.scene, 1, tool)
+    end
+
+    assert {:ok, _} = Projectile.deliver(h)
+  end
+
+  test "旁观者收到野兽投射物命中和生命，攻击者只收到一次并进入战斗", c do
+    h = hit(c.actor, 150_000)
+    who = %{identity(78) | scene_id: 2}
+    {p, start} = join(c, who, 21, "乙", "player", {9.0, 3.0, 2.0})
+    ready(c, who, p, start)
+    assert {:ok, _} = Projectile.deliver(h)
+    Projectile.notify(h, 103)
+    id = h.target.id
+
+    for recipient <- [c.actor.identity, who] do
+      assert_receive {:mmo_reliable, ^recipient, _,
+                      %MmoContracts.Session.ProjectileHit{world_seq: 103}}
+
+      assert_receive {:mmo_reliable, ^recipient, _,
+                      %MmoContracts.Session.ToolState{target_id: ^id, source_id: 0, life: life} =
+                        hp}
+
+      assert life in 0..100
+      assert {:ok, bytes} = MmoContracts.Session.Codec.encode(hp)
+      assert {:ok, ^hp} = MmoContracts.Session.Codec.decode(IO.iodata_to_binary(bytes))
+    end
+
+    refute_received {:mmo_reliable, _, _, %MmoContracts.Session.ProjectileHit{world_seq: 103}}
+    for _ <- 1..6, do: tick(c)
+    assert {:ok, :lingering, _} = Scene.disconnect(c.scene, c.actor.identity)
+  end
+
+  test "Session 断开战斗双方保留身体，同生命重新握手，闲置立即离场", c do
+    srv = start_supervised!({WorldServer.Session, []})
+    route = %{scene_id: 2, scene_epoch: 7, scene_ref: c.scene}
+
+    claim = fn cid ->
+      WorldServer.Session.claim(srv, Scene, route, %{id: cid, spawn: {8.0, 3.0, 2.0}})
+    end
+
+    connect = fn cid ->
+      parent = self()
+
+      gate =
+        spawn_link(fn ->
+          send(parent, {:joined, claim.(cid)})
+          relay(parent)
+        end)
+
+      assert_receive {:joined, {who, {:ok, player}}}
+      await(fn -> Scene.observe(c.scene).queue_length > 0 end)
+      tick(c)
+      assert_receive {:mmo_reliable, ^who, 1, %MmoContracts.Session.SessionStart{} = start}
+      ready(c, who, player, start)
+      {gate, who, player}
+    end
+
+    {idle, _, p0} = connect.(40)
+    send(idle, :stop)
+    await(fn -> not Process.alive?(p0) end)
+    {gate, who, p} = connect.(41)
+    {source_gate, source_id, source} = connect.(42)
+
+    {:ok, actor} =
+      Player.authorize_tool(source, source_id, %{client_intent_seq: 123, action: 1}, %{})
+
+    {:ok, ctx} = Player.hit_context(p)
+
+    attack = %{
+      key: actor.action_key,
+      actor: actor,
+      target: ctx,
+      part: :torso,
+      request_id: 45,
+      impact: %{energy_j: 400.0, impulse_ns: 0.0, contact_kind: :blunt}
+    }
+
+    assert {:ok, r} = Player.receive_effect(p, attack)
+    assert {:body, ^r} = Player.finish_tool(source, actor.action_key, {:body, r})
+    observer = c.actor.identity
+
+    assert_receive {:mmo_reliable, ^observer, _,
+                    %MmoContracts.Session.ToolState{source_id: 42, target_id: 41}}
+
+    send(source_gate, :stop)
+    await(fn -> :sys.get_state(source).gate == nil end)
+    send(gate, :stop)
+    await(fn -> WorldServer.Session.lookup_owners(srv, [41]) == %{} end)
+    await(fn -> :sys.get_state(p).gate == nil end)
+    {again, fresh, ^p} = connect.(41)
+    assert fresh != who
+    assert {:ok, current} = Player.hit_context(p, 41)
+    assert current.life_generation == r.target_life
+    assert current.body.life == r.body.life
+    send(again, :stop)
+    await(fn -> :sys.get_state(p).gate == nil end)
+
+    assert {:ok, lethal} =
+             Player.receive_effect(p, %{
+               attack
+               | key: {c.actor.identity, 124},
+                 actor: c.actor,
+                 target: current,
+                 impact: %{attack.impact | energy_j: 1.0e7}
+             })
+
+    assert lethal.body.life < 10
+
+    # 热生理契约有 130 秒抢救期，推进到最后一秒，再由身体时钟完成死亡结算。
+    :sys.replace_state(p, fn s ->
+      %{
+        s
+        | body: %{s.body | lethal_s: 129.0},
+          climate: %{"ambient_kelvin" => 293.15, "climate_zones" => []}
+      }
+    end)
+
+    send(p, :body_tick)
+    assert :sys.get_state(p).body.status == :dead
+    tick(c)
+    await(fn -> not Process.alive?(p) end)
+  end
+
+  defp relay(parent) do
+    receive do
+      :stop ->
+        :ok
+
+      msg ->
+        send(parent, msg)
+        relay(parent)
+    end
   end
 end

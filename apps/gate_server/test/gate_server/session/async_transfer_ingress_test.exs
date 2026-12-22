@@ -96,6 +96,7 @@ defmodule GateServer.Session.AsyncTransferIngressTest do
       MmoContracts.Equipment.empty_sheet()
     end
 
+    def item_balances(_world, _cid), do: []
     def service_anchor_directory(_world, _subscriber), do: []
   end
 
@@ -478,6 +479,17 @@ defmodule GateServer.Session.AsyncTransferIngressTest do
     assert inspect_gate(gate).transfer_frame_bytes > 0
     {:ok, bytes} = Session.Codec.encode(%Session.SessionEnd{identity: fresh, reason: 1})
     bytes = IO.iodata_to_binary(bytes)
+
+    # 主动退出记录为 info，测试默认 warning。只在本例开启 Gate 的离场日志。
+    previous = :logger.get_module_level(QuicConnection)
+    :ok = :logger.set_module_level(QuicConnection, :info)
+
+    on_exit(fn ->
+      case previous do
+        [] -> :logger.unset_module_level(QuicConnection)
+        [{_, level}] -> :logger.set_module_level(QuicConnection, level)
+      end
+    end)
 
     log =
       ExUnit.CaptureLog.capture_log(fn ->

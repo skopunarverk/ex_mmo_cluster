@@ -695,7 +695,7 @@ defmodule WorldServer.Session do
               {:error, :claim_expired}
             else
               try do
-                req.scene.join(req.route.scene_ref, identity, req.character, req.pid)
+                join_or_resume(req, identity)
               catch
                 :exit, reason ->
                   safe_leave_scene(req.route.scene_ref, identity, 2)
@@ -710,6 +710,25 @@ defmodule WorldServer.Session do
   end
 
   # ---- 统一归属与监视辅助 ----
+
+  defp join_or_resume(%{scene: SceneServer.Movement.Scene} = req, identity) do
+    case WorldServer.Movement.character_owner(req.character.id) do
+      %{identity: old} when old.scene_id != identity.scene_id ->
+        {:error, {:linger_scene, old.scene_id}}
+
+      _ ->
+        case req.scene.reattach_linger(req.route.scene_ref, {req.character.id, identity}, req.pid) do
+          {:error, :not_lingering} ->
+            req.scene.join(req.route.scene_ref, identity, req.character, req.pid)
+
+          result ->
+            result
+        end
+    end
+  end
+
+  defp join_or_resume(req, identity),
+    do: req.scene.join(req.route.scene_ref, identity, req.character, req.pid)
 
   defp build_owner(claim, player) do
     %{
@@ -923,7 +942,10 @@ defmodule WorldServer.Session do
   defp evict_one_durable(target, timeout_ms) do
     result =
       if target.scene == SceneServer.Movement.Scene do
-        GenServer.call(target.scene_ref, {:leave, target.identity, 2}, max(timeout_ms, 1))
+        case target.scene.disconnect(target.scene_ref, target.identity, max(timeout_ms, 1)) do
+          {:ok, :lingering, _} -> :ok
+          other -> other
+        end
       else
         target.scene.leave(target.scene_ref, target.identity, 2)
       end

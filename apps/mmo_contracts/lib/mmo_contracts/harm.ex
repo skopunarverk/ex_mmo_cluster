@@ -14,8 +14,9 @@ defmodule MmoContracts.Harm do
   放在三个 app 都依赖的纯模块里：Scene 配置给出范围值，施法快照把它带进 World，判定规则只有这一份。
   """
 
-  @typedoc "显式战斗范围：`{下界, 上界)` 半开三维盒（m）；`nil` 表示本场不允许任何角色来源的作用。"
-  @type scope :: {{number(), number(), number()}, {number(), number(), number()}} | nil
+  @typedoc "主权模式不按分片裁剪。显式战斗范围：`{下界, 上界)` 半开三维盒（m）；`nil` 表示本场不允许任何角色来源的作用。"
+  @type scope ::
+          {{number(), number(), number()}, {number(), number(), number()}} | :sovereignty | nil
 
   @doc "本场是否允许任何角色来源的作用；未配置战斗范围的正式世界不允许。"
   @spec open?(scope()) :: boolean()
@@ -24,6 +25,7 @@ defmodule MmoContracts.Harm do
   @doc "一次角色来源作用：来源与目标中心均在显式战斗范围内才允许。"
   @spec permitted?(scope(), {number(), number(), number()}, {number(), number(), number()}) ::
           boolean()
+  def permitted?(:sovereignty, _, _), do: true
   def permitted?(nil, _, _), do: false
 
   def permitted?({low, high}, source, target),
@@ -41,6 +43,9 @@ defmodule MmoContracts.Harm do
     cond do
       not permitted?(scope, source, target) ->
         {:error, :outside_scope}
+
+      scope == :sovereignty and (is_nil(ctx) or ctx == %{}) ->
+        {:error, :combat_lookup_failed}
 
       is_nil(ctx) or ctx == %{} ->
         allowed(:in_scope, %{})

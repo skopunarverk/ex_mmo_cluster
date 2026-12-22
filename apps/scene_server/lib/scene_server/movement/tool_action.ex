@@ -40,7 +40,7 @@ defmodule SceneServer.Movement.ToolAction do
          {:ok, impact} <- parse_body_impact(tool["body_impact"]),
          # World 目录已保证判定区偏移加半径不超过射程，朝向仍由 World 裁决。
          {:ok, players} <-
-           Scene.combat_targets(actor.scene, actor.eye, tool["range_macro"]) do
+           combat_targets(actor, tool["range_macro"], nil) do
       # Harm 许可随候选交 World（同投射物采样的判断）：禁伤人物不参与单体选择，但“区内有人”仍可区分于打空。
       targets =
         for player <- players,
@@ -97,6 +97,17 @@ defmodule SceneServer.Movement.ToolAction do
     end
   end
 
+  # 调用者按一跳拓扑取候选，避免相邻 Scene 互相同步调用。
+  defp combat_targets(actor, radius, body_for) do
+    Enum.reduce_while([actor.scene | actor.combat_peers], {:ok, []}, fn scene, {:ok, acc} ->
+      case Scene.combat_targets(scene, actor.eye, radius, body_for) do
+        {:ok, targets} -> {:cont, {:ok, acc ++ targets}}
+        {:error, :combat_not_permitted} when scene != actor.scene -> {:cont, {:ok, acc}}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
   defp body_tool(world, actor, request) do
     {target_id, 0} = request.owner
 
@@ -106,7 +117,7 @@ defmodule SceneServer.Movement.ToolAction do
          {:ok, impact} <- parse_body_impact(tool["body_impact"]),
          body_for = if(request.action == 0, do: target_id),
          {:ok, players} <-
-           Scene.combat_targets(actor.scene, actor.eye, tool["range_macro"], body_for),
+           combat_targets(actor, tool["range_macro"], body_for),
          {:ok, target, distance, part} <-
            nearest(
              players,
@@ -221,6 +232,24 @@ defmodule SceneServer.Movement.ToolAction do
       life: receipt.body.life,
       recoverable: receipt.body.recoverable
     })
+  end
+
+  @doc "沿用人物探测的零来源回执，生命代次与生命值均由目标 owner 提供。"
+  def life_message(id, life_generation, body) do
+    message(
+      %{
+        source_id: 0,
+        source_session: 0,
+        source_life: 0,
+        action_seq: 0,
+        target_id: id,
+        target_life: life_generation,
+        part: :torso,
+        body: body
+      },
+      nil,
+      0
+    )
   end
 
   @doc "把同一 Body 提交回执编码给双方；identity 仅决定接收会话，来源身份字段保持一致。"

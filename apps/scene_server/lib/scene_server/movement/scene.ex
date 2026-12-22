@@ -19,7 +19,9 @@ defmodule SceneServer.Movement.Scene do
     do: GenServer.call(scene, {:leave, identity, reason}, timeout)
 
   @doc "Phase 4 断线留场：若角色处于 12s 有效敌对战斗窗口内则保留唯一可受击/可被救身体，否则正常离场。"
-  def disconnect(scene, identity), do: GenServer.call(scene, {:disconnect, identity})
+  def disconnect(scene, identity, timeout \\ 5_000),
+    do: GenServer.call(scene, {:disconnect, identity}, timeout)
+
   @doc "Phase 4 断线重连接管：绑定新 gate 到留场中的同一 Player 进程与同一生命。"
   def reattach_linger(scene, identity, gate),
     do: GenServer.call(scene, {:reattach_linger, identity, gate})
@@ -323,7 +325,7 @@ defmodule SceneServer.Movement.Scene do
           nil ->
             cond do
               raw["combat_policy"] == "sovereignty" ->
-                travel
+                :sovereignty
 
               is_list(raw["test_combat_bounds_m"]) ->
                 [low, high] = raw["test_combat_bounds_m"]
@@ -544,6 +546,7 @@ defmodule SceneServer.Movement.Scene do
      {:ok,
       %{
         pid: state.replication,
+        combat_scene: self(),
         scene_id: state.scene_id,
         scene_epoch: state.scene_epoch,
         origin_us: Clock.origin_us(state),
@@ -836,7 +839,11 @@ defmodule SceneServer.Movement.Scene do
     neighbours =
       if state.config.streaming_radius > 0 or endpoint.l0 == state.config.l0 do
         [
-          %{scene_id: endpoint.scene_id, authority: peer_authority}
+          %{
+            scene_id: endpoint.scene_id,
+            authority: peer_authority,
+            combat_scene: endpoint[:combat_scene]
+          }
           | Enum.reject(state.config.neighbours, &(&1.scene_id == endpoint.scene_id))
         ]
         |> Enum.sort_by(& &1.scene_id)
@@ -1107,23 +1114,50 @@ defmodule SceneServer.Movement.Scene do
     end
   end
 
-  def handle_call({:disconnect, identity}, _, state) do
-    case Map.get(state.characters, identity) do
+  def handle_call({:disconnect, identity}, _, state), do: disconnect_member(state, identity)
+
+  def handle_call({:reattach_linger, {cid, fresh}, gate}, _, state) do
+    case Enum.find(state.characters, fn {_, c} -> c.id == cid and c[:lingering] == true end) do
       nil ->
-        {:reply, :ok, state}
+        {:reply, {:error, :not_lingering}, state}
 
-      c ->
-        case Player.begin_disconnect_linger(c.player) do
-          {:ok, :lingering, remaining_ticks} ->
-            updated = put_in(state.characters[identity], Map.put(c, :lingering, true))
-            {:reply, {:ok, :lingering, remaining_ticks}, updated}
+      {old, c}
+      when fresh.scene_epoch == state.scene_epoch and fresh.scene_id == state.scene_id and
+             state.failure == nil ->
+        case Player.reattach_linger(c.player, {fresh, gate}) do
+          {:ok, _} ->
+            next = finish_drop(state, old, c, 2)
 
-          {:ok, :not_in_combat} ->
-            case drop_durable(state, identity, 1) do
-              {:ok, next} -> {:reply, :ok, next}
-              {:error, stop_reason, unchanged} -> {:reply, {:error, stop_reason}, unchanged}
-            end
+            member =
+              %{
+                c
+                | gate: gate,
+                  identity: fresh,
+                  epoch: fresh.session_epoch,
+                  monitor: Process.monitor(c.player),
+                  observation: nil
+              }
+              |> Map.delete(:lingering)
+
+            Replication.join(state.replication, fresh, cid, member.epoch, c.player, gate)
+            next = put_in(next.characters[fresh], member)
+
+            next =
+              if state.config.streaming_radius > 0 do
+                next
+              else
+                ref = make_ref()
+                request_snapshot(put_in(next.requests[ref], fresh), ref)
+              end
+
+            {:reply, {:ok, c.player}, next}
+
+          error ->
+            {:reply, error, state}
         end
+
+      _ ->
+        {:reply, {:error, :stale_owner}, state}
     end
   end
 
@@ -1575,6 +1609,37 @@ defmodule SceneServer.Movement.Scene do
 
   def handle_info(:rejoin_weather_pg, state), do: {:noreply, state}
 
+  def handle_info({:projectile_life, identity, frame}, state) do
+    case state.characters[identity] do
+      %{kind: 0, gate: gate} ->
+        state.sink.reliable(gate, identity, :control, %{frame | identity: identity})
+
+      _ ->
+        :ok
+    end
+
+    {:noreply, state}
+  end
+
+  def handle_info({:combat_event, position, excluded, frame}, state) do
+    for %{combat_scene: peer} <- state.config.neighbours,
+        is_pid(peer),
+        do: send(peer, {:peer_combat_event, position, excluded, frame})
+
+    handle_info({:peer_combat_event, position, excluded, frame}, state)
+  end
+
+  def handle_info({:peer_combat_event, position, excluded, frame}, state) do
+    for {identity, %{kind: 0, observation: %{state: %{position: eye}}} = c} <- state.characters,
+        !c[:lingering],
+        c.id not in excluded,
+        AOI.visible?(eye, position, false) do
+      state.sink.reliable(c.gate, identity, :control, %{frame | identity: identity})
+    end
+
+    {:noreply, state}
+  end
+
   def handle_info({:projectile_receipt, id, identity, life, hit, seq}, state) do
     case Map.get(state.characters, identity) do
       %{id: ^id, player: player} -> send(player, {:projectile_receipt, identity, life, hit, seq})
@@ -1720,6 +1785,11 @@ defmodule SceneServer.Movement.Scene do
       %{player: ^pid} -> {:noreply, drop(state, identity, reason)}
       _ -> {:noreply, state}
     end
+  end
+
+  def handle_info({:gate_down, identity}, state) do
+    {:reply, _, next} = disconnect_member(state, identity)
+    {:noreply, next}
   end
 
   def handle_info({:linger_expired, identity, pid}, state) do
@@ -2549,4 +2619,59 @@ defmodule SceneServer.Movement.Scene do
 
   defp float_tuple(values), do: values |> Enum.map(&(&1 / 1)) |> List.to_tuple()
   defp map_tuple(tuple, fun), do: tuple |> Tuple.to_list() |> Enum.map(fun) |> List.to_tuple()
+  @doc "命中确认共用同一载荷，按接收者替换会话身份。"
+  def projectile_message(identity, hit, seq) do
+    {_, projectile_seq, projectile_n} = hit.key
+
+    %Session.ProjectileHit{
+      identity: identity,
+      world_seq: seq,
+      projectile_seq: projectile_seq,
+      projectile_n: projectile_n,
+      source_id: hit.actor.cid,
+      source_life: hit.actor.life_generation,
+      target_id: hit.target.id,
+      target_life: hit.target.life_generation,
+      q_j: hit.q_j,
+      position: hit.position
+    }
+  end
+
+  @doc "接纳弹丸时向原会话直投目标生命，远距离不依赖 AOI。邻区仅转发一跳并排除双方。"
+  def projectile_life(scene, position, hit, body) do
+    frame =
+      SceneServer.Movement.ToolAction.life_message(
+        hit.target.id,
+        hit.target.life_generation,
+        body
+      )
+
+    if source = hit[:source_scene],
+      do: send(source, {:projectile_life, hit.actor.identity, frame})
+
+    send(scene, {:combat_event, position, [hit.actor.cid, hit.target.id], frame})
+  end
+
+  defp disconnect_member(state, identity) do
+    case Map.get(state.characters, identity) do
+      nil ->
+        {:reply, :ok, state}
+
+      %{lingering: true} ->
+        {:reply, :ok, state}
+
+      c ->
+        case Player.begin_disconnect_linger(c.player) do
+          {:ok, :lingering, remaining_ticks} ->
+            updated = put_in(state.characters[identity], Map.put(c, :lingering, true))
+            {:reply, {:ok, :lingering, remaining_ticks}, updated}
+
+          {:ok, :not_in_combat} ->
+            case drop_durable(state, identity, 1) do
+              {:ok, next} -> {:reply, :ok, next}
+              {:error, stop_reason, unchanged} -> {:reply, {:error, stop_reason}, unchanged}
+            end
+        end
+    end
+  end
 end

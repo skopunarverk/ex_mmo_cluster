@@ -641,7 +641,7 @@ defmodule SceneServer.Movement.Player do
     end
 
     Process.monitor(state.scene)
-    Process.monitor(state.gate)
+    state = Map.put(state, :gate_monitor, Process.monitor(state.gate))
 
     # cut与tail已分别导入碰撞/输入及有序队列；不再保留交接前的完整副本。
     Map.drop(state, [:import, :tail])
@@ -741,6 +741,13 @@ defmodule SceneServer.Movement.Player do
           |> Map.merge(ingress)
           |> Map.merge(%{
             action_key: key,
+            combat_peers:
+              for(
+                %{combat_scene: pid} <- Map.get(state.config, :neighbours, []),
+                is_pid(pid),
+                state.config.combat_scope == :sovereignty,
+                do: pid
+              ),
             legality_resolver: Map.get(state.config, :legality_resolver),
             life_generation: state.life_generation,
             scene: state.scene,
@@ -760,15 +767,17 @@ defmodule SceneServer.Movement.Player do
     do: {:reply, {:error, :invalid_state}, state}
 
   def handle_call({:finish_tool, key, result}, _, %{tool_action: %{key: key} = action} = state),
-    do: {:reply, result, %{state | tool_action: %{action | result: result}}}
+    do:
+      {:reply, result, %{mark_tool_hit(state, result) | tool_action: %{action | result: result}}}
 
   def handle_call({:finish_tool, _, result}, _, state), do: {:reply, result, state}
 
   def handle_call(
         {:hit_context, body_for},
         _,
-        %{ready: true, transfer: nil, failure: nil} = state
-      ) do
+        %{transfer: nil, failure: nil} = state
+      )
+      when state.ready or is_integer(state.last_hostile_combat_tick) do
     {:reply,
      {:ok,
       Map.merge(combat_target(state), %{
@@ -934,8 +943,10 @@ defmodule SceneServer.Movement.Player do
   def handle_call(:begin_disconnect_linger, _, state) do
     remaining = combat_linger_remaining_ticks(state)
 
-    if remaining > 0 and state.ready and state.transfer == nil and state.failure == nil do
+    if remaining > 0 and state.kind == 0 and state.state != nil and state.transfer == nil and
+         state.failure == nil do
       until_tick = state.simulation_tick + remaining
+      Process.demonitor(state.gate_monitor, [:flush])
       next = %{state | gate: nil, detached_linger_until_tick: until_tick}
 
       character_event(next, next, :combat_linger_started, %{
@@ -951,12 +962,56 @@ defmodule SceneServer.Movement.Player do
   end
 
   def handle_call(
+        {:reattach_linger, {fresh, gate}},
+        _,
+        %{detached_linger_until_tick: until_tick} = state
+      )
+      when is_integer(until_tick) do
+    {store, opts} = state.body_store
+
+    case store.claim(state.id, fresh.session_epoch, opts) do
+      {:ok, _} ->
+        next = %{
+          state
+          | identity: fresh,
+            epoch: fresh.session_epoch,
+            gate: gate,
+            gate_monitor: Process.monitor(gate),
+            detached_linger_until_tick: nil,
+            ready: false,
+            clock_ready: false,
+            slots: nil,
+            origin: nil,
+            baseline: nil,
+            action_seq: 0,
+            tool_action: nil
+        }
+
+        next = resume_window(next)
+
+        character_event(next, next, :combat_linger_reattached, %{
+          life_generation: next.life_generation
+        })
+
+        {:reply, {:ok, %{life_generation: next.life_generation}}, persist_body(next)}
+
+      error ->
+        {:reply, error, state}
+    end
+  end
+
+  def handle_call(
         {:reattach_linger, new_gate},
         _,
         %{detached_linger_until_tick: until_tick} = state
       )
       when is_integer(until_tick) do
-    next = %{state | gate: new_gate, detached_linger_until_tick: nil}
+    next = %{
+      state
+      | gate: new_gate,
+        gate_monitor: Process.monitor(new_gate),
+        detached_linger_until_tick: nil
+    }
 
     character_event(next, next, :combat_linger_reattached, %{
       life_generation: next.life_generation
@@ -988,7 +1043,9 @@ defmodule SceneServer.Movement.Player do
       state.identity != effect.target.identity or state.id != effect.target.id ->
         {:reply, {:error, :stale_owner}, state}
 
-      not state.ready or state.transfer != nil or state.failure != nil ->
+      # 同生命重连重新握手期间仍可受击。
+      (not state.ready and is_nil(state.last_hostile_combat_tick)) or state.transfer != nil or
+          state.failure != nil ->
         {:reply, {:error, :invalid_state}, state}
 
       true ->
@@ -1003,8 +1060,7 @@ defmodule SceneServer.Movement.Player do
             else
               state =
                 if not bypass_harm?,
-                  do:
-                    Map.put(state, :last_hostile_combat_tick, Map.get(state, :simulation_tick, 0)),
+                  do: mark_hostile(state),
                   else: state
 
               commit_permitted_effect(state, effect, verdict, from, receipts)
@@ -1345,6 +1401,16 @@ defmodule SceneServer.Movement.Player do
   def handle_cast(_, state), do: {:noreply, %{state | old_identity: state.old_identity + 1}}
 
   @impl true
+  # 目标查询期间请求可能取消。仅活跃请求可以再次进入 World 接纳。
+  def handle_info({:track_checked, ref, {:prepare_cast, key, _, _, from} = message}, state) do
+    if match?(%{key: ^key}, state.spell_requests[ref]) and
+         match?(%{key: ^key, phase: :preparing}, state.action) do
+      send(state.authority_ref, {:player_spell_request, ref, from, message})
+    end
+
+    {:noreply, state}
+  end
+
   def handle_info({{:spell_reply, ref}, reply}, state) do
     case Map.pop(state.spell_requests, ref) do
       {nil, _} ->
@@ -1396,6 +1462,7 @@ defmodule SceneServer.Movement.Player do
         started_ms: System.monotonic_time(:millisecond)
       })
 
+    state = if plan[:hostile_target], do: mark_hostile(state), else: state
     {:noreply, %{state | action: action}}
   end
 
@@ -1751,7 +1818,9 @@ defmodule SceneServer.Movement.Player do
     case event do
       {:window, snapshot} when state.baseline == nil ->
         domain = window_domain(snapshot)
-        updates = CollisionUpdates.initialize_stream(state.updates, snapshot)
+
+        updates =
+          CollisionUpdates.initialize_stream(%{state.updates | queue: :queue.new()}, snapshot)
 
         state = %{
           state
@@ -1814,10 +1883,12 @@ defmodule SceneServer.Movement.Player do
       %{state | tick: tick, updates: updates, content_version: content_version}
       |> consume_food(snapshot)
 
-    probe = state.probe
+    # 重连重新发布权威基线，位置与速度沿用原身体。
+    resume = state.state != nil
+    placement = if resume, do: {:ok, nil}, else: find_spawn(state, state.probe)
 
     state =
-      case find_spawn(state, probe) do
+      case placement do
         :outside ->
           fail(state, 4)
 
@@ -1825,7 +1896,7 @@ defmodule SceneServer.Movement.Player do
           fail(state, 10)
 
         {:ok, native_state} ->
-          spawned = from_pod(native_state, 0)
+          spawned = state.state || from_pod(native_state, 0)
 
           if query_allowed?(state, spawned) do
             state = mechanism_window(state, snapshot)
@@ -1880,7 +1951,7 @@ defmodule SceneServer.Movement.Player do
               |> send_weather(true)
               |> send_floating_island()
 
-            schedule_body()
+            unless resume, do: schedule_body()
 
             state =
               case Map.get(snapshot, :property_context) do
@@ -2056,21 +2127,12 @@ defmodule SceneServer.Movement.Player do
         {:projectile_receipt, identity, life, hit, seq},
         %{identity: identity, life_generation: life} = state
       ) do
-    {_, projectile_seq, projectile_n} = hit.key
+    state =
+      if state.id == hit.actor.cid and state.id != hit.target.id,
+        do: mark_hostile(state),
+        else: state
 
-    receipt = %Session.ProjectileHit{
-      identity: identity,
-      world_seq: seq,
-      projectile_seq: projectile_seq,
-      projectile_n: projectile_n,
-      source_id: hit.actor.cid,
-      source_life: hit.actor.life_generation,
-      target_id: hit.target.id,
-      target_life: hit.target.life_generation,
-      q_j: hit.q_j,
-      position: hit.position
-    }
-
+    receipt = SceneServer.Movement.Scene.projectile_message(identity, hit, seq)
     reliable(state, :control, receipt)
 
     character_event(
@@ -2125,6 +2187,11 @@ defmodule SceneServer.Movement.Player do
 
   def handle_info({:DOWN, _, :process, _, _}, %{body_fence: fence} = state) when fence != nil,
     do: {:noreply, state}
+
+  def handle_info({:DOWN, ref, :process, _, _}, %{gate_monitor: ref} = state) do
+    send(state.scene, {:gate_down, state.identity})
+    {:noreply, state}
+  end
 
   def handle_info({:DOWN, monitor, :process, _, _}, state) do
     case Enum.find(state.spell_requests, fn {_, request} -> request.monitor == monitor end) do
@@ -2306,6 +2373,11 @@ defmodule SceneServer.Movement.Player do
     end
   end
 
+  defp mark_tool_hit(state, {:body, _}), do: mark_hostile(state)
+  defp mark_tool_hit(state, {:area, _, [_ | _]}), do: mark_hostile(state)
+  defp mark_tool_hit(state, _), do: state
+  defp mark_hostile(state), do: Map.put(state, :last_hostile_combat_tick, state.simulation_tick)
+
   defp maybe_expire_combat_linger(%{detached_linger_until_tick: until_tick} = state)
        when is_integer(until_tick) do
     if state.simulation_tick >= until_tick or state.body.status == :dead do
@@ -2471,7 +2543,15 @@ defmodule SceneServer.Movement.Player do
       SceneServer.Movement.ToolAction.message(receipt, state.identity, hit.request_id)
     )
 
+    frame = SceneServer.Movement.ToolAction.message(receipt, nil, 0)
+    send(state.scene, {:combat_event, state.state.position, [hit.actor.cid, state.id], frame})
     publish_body(state, receipt.body)
+  end
+
+  defp publish_effect(state, %{q_j: _} = hit, _) do
+    body = report(state)
+    SceneServer.Movement.Scene.projectile_life(state.scene, state.state.position, hit, body)
+    state
   end
 
   defp publish_effect(state, _, _), do: state
@@ -3179,6 +3259,12 @@ defmodule SceneServer.Movement.Player do
 
     if report.key != state.body_sent, do: publish_body(state, report)
 
+    case state.body_sent do
+      key when elem(key, 0) == report.life and elem(key, 1) == report.recoverable -> :ok
+      nil -> :ok
+      _ -> broadcast_life(state, report)
+    end
+
     character_event(state, state, :body_state, %{
       life: report.life,
       recoverable: report.recoverable,
@@ -3242,6 +3328,11 @@ defmodule SceneServer.Movement.Player do
       end
 
     register_body_contact(state)
+  end
+
+  defp broadcast_life(state, body) do
+    frame = SceneServer.Movement.ToolAction.life_message(state.id, state.life_generation, body)
+    send(state.scene, {:combat_event, state.state.position, [state.id], frame})
   end
 
   # 与 fence 共用可靠时间线，生效点在已发布世界之后；同 tick 后到的值覆盖先到值。
@@ -4012,6 +4103,7 @@ defmodule SceneServer.Movement.Player do
 
   defp input_start(state), do: state
 
+  defp advance(%{baseline: nil} = state), do: state
   defp advance(%{failure: reason} = state) when reason != nil, do: state
   defp advance(%{transfer: transfer} = state) when transfer != nil, do: state
 
@@ -4607,6 +4699,8 @@ defmodule SceneServer.Movement.Player do
   defp active?(state),
     do: state.transfer != :prepared and state.origin != nil and state.tick >= state.origin
 
+  defp boundary(%{gate: nil} = state), do: state
+
   defp boundary(state) do
     outside? = state.origin != nil and not inside?(state.state.position, state.config.authority)
 
@@ -5155,7 +5249,7 @@ defmodule SceneServer.Movement.Player do
   end
 
   defp notify_mechanism_window(state, box) do
-    if state.kind == 0 and state.authority_ref != nil and box != nil do
+    if state.kind == 0 and state.gate != nil and state.authority_ref != nil and box != nil do
       VoxelRegion.World.update_mechanism_window(
         state.authority_ref,
         state.gate,
@@ -5229,6 +5323,15 @@ defmodule SceneServer.Movement.Player do
     end
   end
 
+  # 连接切换发生在窗口请求途中时沿用尚未收到的快照；已经进入构建的旧窗口由新基线取代。
+  defp resume_window(%{stream: nil} = state), do: state
+  defp resume_window(%{window_pending: true, window_build: nil} = state), do: state
+
+  defp resume_window(state) do
+    if match?(%Task{}, state.window_build), do: Task.shutdown(state.window_build, :brutal_kill)
+    request_window(%{state | window_build: nil}, state.requested_window)
+  end
+
   defp request_window(state, box) do
     character_event(state, state, :collision_window_request, %{
       l0_min: Tuple.to_list(elem(box, 0)),
@@ -5277,7 +5380,7 @@ defmodule SceneServer.Movement.Player do
   end
 
   defp sync_embedded_to_controller(%{kind: 1} = state) do
-    send(state.gate, {:mmo_embedded, state.identity, state.embedded})
+    if state.gate, do: send(state.gate, {:mmo_embedded, state.identity, state.embedded})
     state
   end
 

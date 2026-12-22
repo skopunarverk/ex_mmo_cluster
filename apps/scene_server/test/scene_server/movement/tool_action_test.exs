@@ -41,6 +41,7 @@ defmodule SceneServer.Movement.ToolActionTest do
       do: {:reply, {:error, :combat_not_permitted}, :closed}
 
     def handle_call(:tool_candidates, _, players), do: {:reply, {:ok, players}, players}
+    def handle_info({:combat_event, _, _, _}, players), do: {:noreply, players}
   end
 
   # Test-only：受控 owner 回调，不冒充真实网络／World 集成。
@@ -611,5 +612,22 @@ defmodule SceneServer.Movement.ToolActionTest do
                     }}
 
     assert_in_delta factor, Body.movement_factor(after_legs.body), 1.0e-12
+  end
+
+  test "主权场近战纳入相邻分片的贴边玩家，命中才为攻击方记账", c do
+    w = area_world(c)
+    peer = start_supervised!({Members, []}, id: :peer)
+
+    law = fn _, _ ->
+      %{zone: %{security_tier: :null_sec}, attacker: %{}, victim: %{kind: :player}}
+    end
+
+    cfg = %{combat_scope: :sovereignty, legality_resolver: law}
+    attacker = owner(w, 10, {0.0, 0.0, 0.0}, Map.put(cfg, :neighbours, [%{combat_scene: peer}]))
+    target = owner(w, 20, {2.0, 0.0, 0.0}, cfg)
+    :ok = GenServer.call(w.scene, {:players, [attacker]})
+    :ok = GenServer.call(peer, {:players, [target]})
+    assert {:area, _, [%{target_id: 20}]} = swing(w, attacker, c, 1, 1_000_000)
+    assert :sys.get_state(attacker).last_hostile_combat_tick == 0
   end
 end

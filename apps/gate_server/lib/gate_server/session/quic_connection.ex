@@ -710,7 +710,10 @@ defmodule GateServer.Session.QuicConnection do
     cancel_transfer(state)
 
     if state.shutdown_timer, do: Process.cancel_timer(state.shutdown_timer)
-    if state.identity, do: state.scene.leave(state.route.scene_ref, state.identity)
+    # 正式角色的离线由 Session 串行驱逐，不能先行 leave 销毁战斗身体。
+    if state.identity && state.scene != SceneServer.Movement.Scene,
+      do: state.scene.leave(state.route.scene_ref, state.identity)
+
     do_transport_shutdown(state)
   end
 

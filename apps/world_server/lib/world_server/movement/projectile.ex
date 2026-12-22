@@ -2,11 +2,11 @@ defmodule WorldServer.Movement.Projectile do
   @moduledoc """
   全局系统功能：投射物查询/身体交付的组合边界，经显式 Scene 路由访问当前 Player 和野怪 Runtime；不持有结构或身体真值。
 
-  设计 §12.1 的两个 Harm 判定点：World 异步采样任务调 `poll/2`（本模块按 `Harm.permitted?/3` 只取施法者可伤的人物），
+  设计 §12.1 的两个 Harm 判定点：World 异步采样任务调 `poll/2`（本模块按 `CombatAccess` 只取施法者可伤的人物），
   目标 owner 接纳交付时 `receive_effect` 再复核一次；不另设第三处。
   """
   require Logger
-  alias MmoContracts.Harm
+  alias SceneServer.Movement.CombatAccess
   alias SceneServer.Movement.{Player, Scene}
   alias VoxelRegion.Magic.Semblance
 
@@ -30,6 +30,24 @@ defmodule WorldServer.Movement.Projectile do
 
       {id, s.age_s, result}
     end)
+  end
+
+  @doc "在 World 之外读取存活目标和当前许可，起手失败不产生前摇或扣费。"
+  def track_target(world, actor, id, life) do
+    {targets, _} = all_contexts()
+
+    case Enum.find(targets, &(&1.id == id)) do
+      nil ->
+        {:error, :no_target}
+
+      %{life_generation: ^life} = target ->
+        if CombatAccess.permitted?(world, actor, target, actor[:legality_resolver]),
+          do: :ok,
+          else: {:error, :combat_not_permitted}
+
+      _ ->
+        {:error, :stale_life}
+    end
   end
 
   defp all_contexts do
@@ -101,7 +119,12 @@ defmodule WorldServer.Movement.Projectile do
       eligible =
         for target <- targets,
             world_source? or target.id != actor.cid,
-            Harm.permitted?(target.scope, actor.position, target.position),
+            CombatAccess.permitted?(
+              target_world(target),
+              actor,
+              target,
+              actor[:legality_resolver]
+            ),
             do: target
 
       hits =
@@ -115,6 +138,11 @@ defmodule WorldServer.Movement.Projectile do
       hit = Enum.min_by(hits, fn {t, target} -> {t, target.id} end, fn -> nil end)
       {:sample, age, actor, hit, now, eligible}
     end
+  end
+
+  defp target_world(target) do
+    routes = Application.get_env(:world_server, :movement_routes, %{})
+    get_in(routes, [target.identity.scene_id, :world_ref])
   end
 
   defp live_source(%{kind: :world} = source, _), do: source
@@ -132,6 +160,8 @@ defmodule WorldServer.Movement.Projectile do
 
       %{position: {x, y, z}} ->
         source
+        |> Map.merge(Map.take(live, [:guild_id, :nation_id]))
+        |> Map.put(:controller, Map.get(live, :kind, :player))
         |> Map.put_new(:entity_epoch, live.entity_epoch)
         |> Map.merge(%{
           identity: live.identity,
@@ -145,7 +175,20 @@ defmodule WorldServer.Movement.Projectile do
   def burst_candidates, do: elem(all_contexts(), 0)
 
   @doc "冻结交付仅保留目标身份。野怪按身份内 Scene 与本地号路由，交同代 Runtime 接纳。"
-  def deliver(%{target: %{identity: %{mob: true, scene_id: scene_id, mob_id: id}}} = hit) do
+  def deliver(hit) do
+    case hit[:actor] do
+      %{identity: %{scene_id: id}} when is_map_key(hit, :q_j) ->
+        case WorldServer.Movement.route(id) do
+          {:ok, route} -> deliver_target(Map.put(hit, :source_scene, route.scene_ref))
+          {:error, _} -> deliver_target(hit)
+        end
+
+      _ ->
+        deliver_target(hit)
+    end
+  end
+
+  defp deliver_target(%{target: %{identity: %{mob: true, scene_id: scene_id, mob_id: id}}} = hit) do
     with {:ok, route} <- WorldServer.Movement.route(scene_id) do
       safe_scene_call({scene_id, fn -> Scene.receive_mob_effect(route.scene_ref, id, hit) end})
     end
@@ -168,7 +211,7 @@ defmodule WorldServer.Movement.Projectile do
     end
   end
 
-  def deliver(hit) do
+  defp deliver_target(hit) do
     target_scene =
       case hit.target.identity do
         %{scene_id: id} -> id
@@ -198,6 +241,15 @@ defmodule WorldServer.Movement.Projectile do
 
   @doc "最终 World 事务之后向双方当前匹配生命/会话发送相同收据（跳过无玩家身份的世界源）。"
   def notify(hit, seq) do
+    with %{scene_id: id} <- hit.target.identity,
+         {:ok, route} <- WorldServer.Movement.route(id) do
+      send(
+        route.scene_ref,
+        {:combat_event, hit.position, [hit.actor.cid, hit.target.id],
+         Scene.projectile_message(nil, hit, seq)}
+      )
+    end
+
     for {id, %{scene_id: scene_id} = identity, life} <- [
           {hit.actor.cid, hit.actor.identity, hit.actor.life_generation},
           {hit.target.id, hit.target.identity, hit.target.life_generation}

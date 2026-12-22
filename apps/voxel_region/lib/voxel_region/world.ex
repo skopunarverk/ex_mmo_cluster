@@ -4644,7 +4644,8 @@ defmodule VoxelRegion.World do
         {:noreply, next}
 
       {:reply, result, next} ->
-        send(actor.player, {:cast_failed, key})
+        # 直接 spell_intent 调用没有 Player 前摇，只有异步角色入口需清理准备态。
+        if elem(from, 0) == actor.player, do: send(actor.player, {:cast_failed, key})
         GenServer.reply(from, result)
         {:noreply, next}
     end

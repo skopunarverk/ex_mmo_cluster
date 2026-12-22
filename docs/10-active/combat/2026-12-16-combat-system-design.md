@@ -478,3 +478,12 @@ python -B Docs/R5/tools/run_tests.py filter=Voxim.Mob.ActionCue+Voxim.Mob.SkillP
 ```
 
 - **CLI 与日志观测**：服务端通过 `SceneServer.Movement.Scene.observe_mobs/1`、`observe_mob/2`、`observe_loot_rolls/1` 及 JSON 事件（`action_key` / `effect_id` / `server_tick` / `world_seq` / `reason`）逐笔对账；产物落盘 `.demo/observe/<run>/` 与 `Voxim/Captures/`；视觉看原速动作与遮挡，音频须经 Automation、DSP 零削波与打包客户端 WASAPI 真声核验。
+
+## 2026-12-21 服务端战斗闭环（Hello 73）
+
+- P0-03。Gate 正常退出和异常 DOWN 统一经 Session 与 Scene 串行解绑。Player 在战斗中继续持有身体、模拟时钟和碰撞流，超时或死亡由 Scene 执行持久化离场。命中工具、合法追踪起手和投射物确认刷新攻击者记账，探测、挖矿和打空不计。重连按角色匹配原 Scene，续用 Player、位置与生命，换发会话代次并重新完成 SessionStart、体素基线与 Ready。请求错误分片时显式拒绝，避免复制身体。
+- P1-04、P1-05。显式盒保持半开边界，无配置关闭。主权模式在持久化结构中也使用 `:sovereignty`，不按单片 travel 截断。相邻 Scene 仅提供一跳候选，野兽快照带 `:beast`。候选和目标提交均经 CombatAccess、Harm、CombatLegality。青岚模板 `deploy/genesis/qinglan/genesis.json` 定义主城 1 区 X、Z 各 [-128,128) 米，城区保留执法例外。启用前核实实际世界已初始化主权格，两个分片顶层均设 `"combat_policy": "sovereignty"`，移除显式战斗盒。模板不能证明存量世界已写入分区。
+- P1-07。追踪目标由独立任务通过现有投射物后端采样。World 保持可响应飞地查询，Player 只让仍在准备中的请求继续。失效、旧生命、无许可在扣费前拒绝。发射后沿用飞行采样与失锁直飞。
+- P1-10、P1-11。Hello 73 字节布局不变。旁观者用 `ToolState.source_id/source_life/source_session/action_seq` 识别攻击，`target_id/target_life` 限定目标生命代次，读取 `life/recoverable`。命中观察帧 request_id 为 0。投射物确认用 `ProjectileHit.world_seq/projectile_seq/projectile_n` 去重，`position/q_j` 呈现命中。生命独立下发，沿用探测语义的零来源 ToolState（source_id、source_session、source_life、action_seq、request_id 均为 0），只更新血条，不触发受击，不依赖投射物消息先到。持续热伤由身体 owner 在生命改变时推送。玩家自己的身体仍读 BodyState。
+- 依据为 [OTP 进程监视与信号顺序](https://www.erlang.org/doc/system/ref_man_processes.html) 和 [GenServer 异步回复](https://hexdocs.pm/elixir/GenServer.html#reply/2)。不同发送者之间无全局顺序，断连按身份去重，流随当前身体 owner 生命周期释放。采样不能在 World 内同步等待会回查 World 的主权解析。场景、玩家与 World 不增设第二份战斗账本。
+- 验证入口为 WorldServer.Movement.ProjectileMobTest、SceneServer.Movement.Phase4CombatLegalityAndLingerTest、ToolActionTest 和 VoxelRegion.MagicHomingWorldTest。覆盖双端断线、受击和同生命重接、主权接缝、禁伤、扣费、冷恢复及旁观者回执。客户端表现和真实部署数据另验。

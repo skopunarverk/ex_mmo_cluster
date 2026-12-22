@@ -37,6 +37,8 @@ defmodule SceneServer.Movement.CombatLegalityIntegrationTest do
       scene_id: 1,
       scene_epoch: 2,
       tick: 40,
+      simulation_tick: 40,
+      scene: self(),
       updates: %{transaction_seq: 0, revision: 1},
       clock: {SceneServer.Movement.Clock, nil},
       time_origin: 0,

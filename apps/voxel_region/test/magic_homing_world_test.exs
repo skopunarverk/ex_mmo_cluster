@@ -48,6 +48,16 @@ defmodule VoxelRegion.MagicHomingWorldTest do
     只测试：按真实 `Semblance.flight_segments/2` 与 `Semblance.segment_capsule/5` 扫掠目标并随 `eligible`
     返回当前存活且在 `Harm` 范围内的候选列表，与 `WorldServer.Movement.Projectile.sample/2` 同口径。
     """
+    def track_target(_world, _actor, id, life) do
+      targets = Agent.get(:persistent_term.get(__MODULE__).targets_agent, & &1)
+
+      case Enum.find(targets, &(&1.id == id)) do
+        nil -> {:error, :no_target}
+        %{life_generation: ^life} -> :ok
+        _ -> {:error, :stale_life}
+      end
+    end
+
     def poll(shots, clock) do
       %{test: test, targets_agent: agent} = :persistent_term.get(__MODULE__)
       now = MmoContracts.ServerTime.server_us(clock)
@@ -109,7 +119,7 @@ defmodule VoxelRegion.MagicHomingWorldTest do
     w = start_world(root, clock)
     ground = for x <- -2..20, z <- -4..10, do: {{x, 0, z}, @stone}
     {:ok, _} = World.apply_edits(w, ground ++ [{{2, 1, 0}, @battery}])
-    a = make_actor()
+    a = make_actor(%{combat_scope: :sovereignty})
 
     {:ok, row} = World.tool_intent(w, a, query(a, @stone_micro))
     seq = World.seq(w)
@@ -164,7 +174,7 @@ defmodule VoxelRegion.MagicHomingWorldTest do
     )
   end
 
-  defp make_actor(extra \\ %{}) do
+  defp make_actor(extra) do
     a =
       %{
         cid: @cid,
@@ -515,5 +525,25 @@ defmodule VoxelRegion.MagicHomingWorldTest do
     w2 = start_world(c.root, c.clock)
     assert observe(w2).structures == %{}
     assert_accounts_closed(observe(w2).thermal)
+  end
+
+  test "追踪起手拒绝已消失和旧生命目标且不扣费", c do
+    before_j = energy(c)
+
+    for {targets, reason} <- [
+          {[], :no_target},
+          {[make_target({7.0, 2.5, 2.5}, {0, 0, 0}, @target_id, 4)], :stale_life}
+        ] do
+      Agent.update(c.targets_agent, fn _ -> targets end)
+
+      assert {:error, ^reason} =
+               VoxelRegion.TestSupport.spell(
+                 c.w,
+                 Map.merge(c.a, %{received_us: 2_000_000, clock_node: node()}),
+                 homing_req(c, [])
+               )
+
+      assert energy(c) == before_j
+    end
   end
 end

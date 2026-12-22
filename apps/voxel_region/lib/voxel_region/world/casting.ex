@@ -445,11 +445,51 @@ defmodule VoxelRegion.World.Casting do
     with :ok <- current_catalog(state, request),
          {:ok, program} <- decode_program(state, actor, request) do
       case request.action do
-        0 -> quote_spell(state, actor, request, program)
-        _ -> cast_spell(state, from, actor, request, program)
+        0 ->
+          quote_spell(state, actor, request, program)
+
+        _ ->
+          case require_track_target(actor, request, program) do
+            :ok -> cast_spell(state, from, actor, request, program)
+            {:error, reason} -> reject(state, actor, request, :prepare, reason)
+            {:lookup, id, life} -> lookup_track_target(state, from, actor, request, id, life)
+          end
       end
     else
       {:error, reason} -> reject(state, actor, request, :prepare, reason)
+    end
+  end
+
+  # 主权查询会回到 World 读取飞地，必须在独立进程采样。只在起手查询，飞行中失锁由弹道处理。
+  defp lookup_track_target(state, from, actor, request, id, life) do
+    world = self()
+    backend = state.projectile_backend
+
+    if backend do
+      {:ok, _} =
+        Task.start(fn ->
+          result =
+            try do
+              backend.track_target(world, actor, id, life)
+            catch
+              kind, reason ->
+                Logger.error("track_lookup_failed target=#{id} reason=#{inspect({kind, reason})}")
+                {:error, :combat_lookup_failed}
+            end
+
+          message =
+            {:prepare_cast, actor.action_key, Map.put(actor, :track_admission, result), request,
+             from}
+
+          case from do
+            {player, {:spell_reply, ref}} -> send(player, {:track_checked, ref, message})
+            _ -> send(world, message)
+          end
+        end)
+
+      {:noreply, state}
+    else
+      reject(state, actor, request, :prepare, :no_target)
     end
   end
 
@@ -651,6 +691,7 @@ defmodule VoxelRegion.World.Casting do
       checkpoint_s: checkpoint && elapsed_through(quote, checkpoint),
       steps: Enum.map(quote.steps, &Map.take(&1, [:adjust_s, :inject_s])),
       basic_attack: basic_attack,
+      hostile_target: Structures.has_track?(program),
       allow_move:
         basic_attack or
           match?(
@@ -1449,7 +1490,6 @@ defmodule VoxelRegion.World.Casting do
     previous = Map.get(state.spell_sessions, actor.player)
 
     with {:ok, session} <- admit_cast(previous, request, actor, state.magic),
-         :ok <- require_track_target(actor, request, program),
          :ok <- available_anchor(state, actor.cid, program),
          :ok <- MagicAdmission.admit(state, actor, program),
          {:ok, effect, state} <- spell_effect(state, actor, request, program),
@@ -1499,7 +1539,7 @@ defmodule VoxelRegion.World.Casting do
         when is_integer(target_id) and target_id > 0 and
                is_integer(target_life) and target_life > 0 and
                target_id != actor.cid ->
-          :ok
+          Map.get(actor, :track_admission, {:lookup, target_id, target_life})
 
         _ ->
           {:error, :no_target}

@@ -40,10 +40,12 @@ defmodule WorldServer.Movement.ProjectileWiringTest do
 
     @impl true
     def handle_call(:burst_candidates, _from, {players, _} = state) do
-      {:reply, {:ok, players}, state}
+      {:reply, {:members, Enum.map(players, &{&1, 1}), nil}, state}
     end
 
     @impl true
+    def handle_info({:combat_event, _, _, _}, state), do: {:noreply, state}
+
     def handle_info(
           {:projectile_receipt, id, _identity, _life, _hit, seq},
           {_, notify_to} = state
@@ -123,6 +125,27 @@ defmodule WorldServer.Movement.ProjectileWiringTest do
              Projectile.poll([{{1, 0}, shot}], {FixedClock, 1_500_000})
 
     assert hit_target.id == 20
+    assert {:error, :no_target} = Projectile.track_target(nil, %{cid: 20}, 10, 1)
+
+    for {tier, enclave} <- [{:city, false}, {:null_sec, true}] do
+      resolver = fn _, _ ->
+        %{
+          zone: %{security_tier: tier},
+          in_order_enclave?: enclave,
+          attacker: %{},
+          victim: %{kind: :player}
+        }
+      end
+
+      blocked = put_in(shot, [:projectile_source, :legality_resolver], resolver)
+
+      assert {:error, :combat_not_permitted} =
+               Projectile.track_target(nil, blocked.projectile_source, 20, 1)
+
+      assert [{_, _, {:sample, _, _, nil, _, []}}] =
+               Projectile.poll([{{1, 0}, blocked}], {FixedClock, 1_500_000})
+    end
+
     assert frac > 0.0 and frac < 1.0
     assert Enum.map(candidates, & &1.id) == [20]
   end
@@ -176,6 +199,9 @@ defmodule WorldServer.Movement.ProjectileWiringTest do
 
     # notify 对 actor.identity == nil 不崩溃，并正常通知目标
     hit = %{
+      key: {:projectile, 2, 0},
+      position: hit_target.position,
+      q_j: 1.0,
       actor: actor,
       target: %{id: 21, identity: %{scene_id: 1, session_epoch: 1}, life_generation: 1}
     }

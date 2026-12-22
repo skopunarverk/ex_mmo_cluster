@@ -49,12 +49,37 @@ defmodule SceneServer.Movement.Phase4CombatLegalityAndLingerTest do
     {who, player}
   end
 
-  test "正式 combat_policy=sovereignty 自动以 travel 为战斗范围（不再依赖 test_combat_bounds_m）" do
+  test "正式 combat_policy=sovereignty 跨 512 米接缝仍服从主权" do
     ctx = start_sovereignty_scene()
     {_who, player} = join_ready_player(ctx, 1, 1000)
     state = :sys.get_state(player)
-    assert state.config.combat_scope == state.config.travel
-    assert state.config.combat_scope != nil
+    scope = state.config.combat_scope
+    assert scope == :sovereignty
+    a = {511.8, 2, 0}
+    b = {512.2, 2, 0}
+    law = %{zone: %{security_tier: :null_sec}, attacker: %{}, victim: %{kind: :beast}}
+    assert {:ok, %{reason: :wildlife}} = MmoContracts.Harm.evaluate_harm(scope, a, b, law)
+    refute MmoContracts.Harm.permitted?({{0, 0, -1}, {512, 5, 1}}, a, b)
+    refute MmoContracts.Harm.permitted?(nil, a, b)
+    refute MmoContracts.Harm.permitted?(scope, a, b, nil)
+    raw = ctx.config |> Map.drop(["combat_policy", "test_combat_bounds_m", "combat_bounds_m"])
+
+    closed =
+      start_supervised!(
+        {Scene,
+         [
+           scene_id: 42,
+           scene_epoch: 1,
+           world_ref: ctx.source,
+           world_api: Source,
+           config: raw,
+           clock: {Clock, ctx.clock},
+           body_store: {MmoTest.BodyStore, store: ctx.store}
+         ]},
+        id: :closed
+      )
+
+    assert :sys.get_state(closed).config.combat_scope == nil
   end
 
   test "CombatAccess.evaluate 保留完整犯罪判词并通过 enforcement_sink 通知执法，城区阻断外源热且仅放行持案卫兵" do

@@ -19,7 +19,8 @@ defmodule SceneServer.Mob.Runtime do
 
   alias SceneServer.Movement.Replication
   alias WorldServer.Sovereignty
-  alias MmoContracts.{Harm, Relation, Session}
+  alias MmoContracts.{Relation, Session}
+  alias SceneServer.Movement.{CombatAccess, ToolAction}
 
   @doc "与 Scene 互相监视，野怪故障不传播到玩家。"
   def start(opts), do: GenServer.start(__MODULE__, Map.put(opts, :owner, self()))
@@ -335,6 +336,15 @@ defmodule SceneServer.Mob.Runtime do
 
     next = expire_rolls(%{next | loot_players: loot_players})
     next = dispatch_events(next, spawns ++ events, players, s.field.mobs)
+
+    for id <- s.field.active_ids,
+        old = s.field.mobs[id],
+        m = next.field.mobs[id],
+        old.body != m.body do
+      spec = Species.fetch!(s.field.species_catalog, m.species_id)
+      if Body.life(old.body, spec) != Body.life(m.body, spec), do: broadcast_life(next, m, spec)
+    end
+
     publish(next)
     send(s.owner, {:mob_tick_done, self()})
     {:noreply, next}
@@ -572,7 +582,27 @@ defmodule SceneServer.Mob.Runtime do
         if Delivery.now_ms(caller) >= deadline_ms do
           {:reply, {:error, :request_expired}, s}
         else
-          {:reply, {:ok, receipt(s, id, r)}, %{s | field: field},
+          response = receipt(s, id, r)
+          mob = field.mobs[id]
+          spec = Species.fetch!(s.field.species_catalog, mob.species_id)
+
+          cond do
+            is_map_key(h, :impact) and is_map_key(response, :body) ->
+              send(
+                s.owner,
+                {:combat_event, center(mob, spec), [actor.cid],
+                 ToolAction.message(response, nil, 0)}
+              )
+
+            is_map_key(h, :q_j) ->
+              body = report(r.life_after, r.status_after)
+              SceneServer.Movement.Scene.projectile_life(s.owner, center(mob, spec), h, body)
+
+            true ->
+              :ok
+          end
+
+          {:reply, {:ok, response}, %{s | field: field},
            {:continue, {:mob_hit, id, actor.cid, r, s.field.mobs}}}
         end
 
@@ -617,6 +647,7 @@ defmodule SceneServer.Mob.Runtime do
 
     %{
       player: {:mob, self(), id},
+      kind: :beast,
       id: eid,
       identity: identity(s, id),
       life_generation: m.body.life_generation,
@@ -637,10 +668,11 @@ defmodule SceneServer.Mob.Runtime do
       h.target.id != entity_id(s, m.id) or h.target.identity != identity(s, m.id) ->
         {:error, :stale_owner}
 
-      not Harm.permitted?(
-        s.combat_scope,
-        h.actor.position,
-        center(m, Species.fetch!(s.field.species_catalog, m.species_id))
+      not CombatAccess.permitted?(
+        s.world_ref,
+        h.actor,
+        context(s, m, nil),
+        h.actor[:legality_resolver]
       ) ->
         {:error, :combat_not_permitted}
 
@@ -706,6 +738,12 @@ defmodule SceneServer.Mob.Runtime do
   end
 
   defp receipt(_, _, r), do: Map.delete(r, :events)
+
+  defp broadcast_life(s, mob, spec) do
+    body = report(Body.life(mob.body, spec), mob.body.status)
+    frame = ToolAction.life_message(entity_id(s, mob.id), mob.body.life_generation, body)
+    send(s.owner, {:combat_event, center(mob, spec), [], frame})
+  end
 
   defp report(life, status),
     do: %{life: life, recoverable: if(status == :dead, do: 0, else: 100 - life)}

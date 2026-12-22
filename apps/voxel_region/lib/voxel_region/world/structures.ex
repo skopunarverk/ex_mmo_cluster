@@ -1385,6 +1385,7 @@ defmodule VoxelRegion.World.Structures do
   defp body_rate?(%{anchor_type: anchor}, mods),
     do: anchor in [0, 1] and not Map.has_key?(mods, :bio_metabolism)
 
+  defp scope?(:sovereignty), do: true
   defp scope?(nil), do: true
   defp scope?({low, high}), do: vector?(low) and vector?(high)
   defp scope?(_), do: false
