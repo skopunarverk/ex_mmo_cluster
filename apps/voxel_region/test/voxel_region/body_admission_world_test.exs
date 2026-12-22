@@ -66,6 +66,7 @@ defmodule VoxelRegion.BodyAdmissionWorldTest do
       start_supervised!(
         {World,
          source: VoxelRegion.TestSupport.Source,
+         world_profile: VoxelRegion.TestSupport.isolated_profile(),
          root: root,
          observer: self(),
          name: nil,

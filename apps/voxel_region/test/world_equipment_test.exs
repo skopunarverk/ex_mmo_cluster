@@ -5,10 +5,12 @@ defmodule VoxelRegion.WorldEquipmentTest do
 
   setup_all do
     MmoTest.Database.start!()
-    :ok
+    on_exit(&reset_assets/0)
   end
 
-  setup do
+  setup do: reset_assets()
+
+  defp reset_assets do
     Ecto.Adapters.SQL.query!(
       DataService.Repo,
       """
