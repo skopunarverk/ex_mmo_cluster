@@ -322,7 +322,7 @@ defmodule VoxelRegion.World.Edits do
             with :ok <- Log.append_log(before, next, txn, principal) do
               next = Log.remember_entry(next, txn)
               Observation.fanout(next, txn)
-              Observation.fanout_canonical(next, txn, [], [], before)
+              next = Observation.fanout_canonical(next, txn, [], [], before)
               {:ok, next}
             end
           true -> {:ok, state}
@@ -468,7 +468,7 @@ defmodule VoxelRegion.World.Edits do
               state = Log.remember_entry(state, txn)
               Observation.fanout(state, txn)
 
-              Observation.fanout_canonical(
+              state = Observation.fanout_canonical(
                 state,
                 txn,
                 collision_chunks,

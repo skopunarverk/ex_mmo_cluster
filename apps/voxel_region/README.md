@@ -24,20 +24,21 @@ flowchart LR
     WSup --> PG[":pg :voxim_weather_pg"]
     WSup --> Weather[VoxelRegion.Weather]
     Weather -->|原子写| ETS[":voxim_weather_state ETS"]
+    World -->|冻结窗口和有序增量| Feed[CanonicalFeed]
     World --- DB[(PostgreSQL：overlay 日志与页表)]
   end
   subgraph scene[Scene 节点]
-    Replica[VoxelRegion.Replica：只读区域视图]
+    Stream[CollisionStream：每个角色一条]
     PG2[":pg :voxim_weather_pg"]
   end
-  World -->|事务与区域快照| Replica
-  World -->|有序 canonical 增量| Stream[CollisionStream：每个角色连接一条]
+  Feed --> Stream
   PG <-->|分布式同步| PG2
 ```
 
 - 配置了 `:root` 的节点是**权威节点**：先跑完 `Bake`（基底未齐全前应用不完成启动，依赖它的 Gate 不开始监听），
   再启动 `World`。
-- 配置了 `:replica` 的节点只启动 `Replica`，不启动第二个 `World`。
+- Scene 通过 `World.canonical_snapshot_and_subscribe/5` 接收指定 XYZ 盒的冻结快照及后续事务。换窗可能单独交付属性，流的游标和事务序号分别计数。退订可等待 `World.unsubscribe_canonical/4` 的回执。区域字节走 `World.serve/2`。
+- `2e7a68ed` 已退役独立区域副本及其私有保留定时器。`World.canonical_deltas_after/2` 和 `World.entries_after/2` 分别以 `:before_world_prefix`、`:cursor_expired` 拒绝早于已发布前缀的游标。发布期间新接纳的提交仍在后缀内。
 
 ## 模块地图
 
@@ -47,7 +48,7 @@ flowchart LR
 | 授权 | `Access`、`Protection` | `Access` 定义谁能做哪类动作、能改哪些格；`Protection` 只回答“这格归谁” |
 | 基底来源 | `GeneratedStore`、`SekaiStore`、`SekaiAtlas`、`SekaiNative`、`ColumnBoundsIndex`、`BaselineShard`、`BaselineCacheLru`、`FileStore`、`Native`、`Bake`、`AssetPack` | 读取离线烘焙的 L3–L5 线性分片（`.vxshard`）与 `col_bounds.vxb` 紧凑列边界索引，L0–L2 按需在线生成并落有界磁盘 LRU；支持 Sekai `.vxatlas` 宏观图集（有界内存 LRU）+ 局部合成；`Bake` 是启动就绪门 |
 | 持久化 | `OverlayLog`、`LogProjection`、`ParcelCodec`、`PageArchive` | 事务日志的追加、回放与空间投影；静态城市/POI 地块 `.vxparcel` 紧凑编码与 PG 冷页 `.vxarchive` 两阶段归档/回迁 |
-| 派生视图 | `Replica`、`CollisionStream`、`CollisionSource`、`CanonicalFeed`、`PropertyObservation` | 给 Scene 与客户端的只读投影；不持有世界真值 |
+| 派生视图 | `CollisionStream`、`CollisionSource`、`CanonicalFeed`、`PropertyObservation` | 给 Scene 与客户端的只读投影；不持有世界真值 |
 | 几何与内容 | `Prefab`、`Attachments`、`RefinedSlots`、`Structure`、`Reducer`、`EpochChunk`、`Blueprint`、`EditBounds` | 预制件、附件、细化格与粗层规约等纯计算 |
 | 物理 | `Thermal*`、`Liquid`、`Phase`、`Combustion`、`Transform`、`Circuit`、`DCNetwork`、`Climate`、`BodyContact`、`Damage`、`ParameterEvolution` | 热、液体、相变、燃烧、电路与损伤规则；纯函数或可丢弃的派生缓存，结果由 World 提交 |
 | 坐标 | `Spatial` | 宏格 / 微格 / region 尺寸、最大层级与 `region_of/1` 的唯一定义 |
@@ -114,3 +115,12 @@ World 在 `handle_call` 入口对每个请求调用 `Access.admit/1`：消息未
 ## 已知限制
 
 - 正式世界（`GeneratedStore`）页退休不再由全局哨兵阻断：仅由真实活跃物理域（热域节点、通电/带源电路、进行中相变/燃烧/产物等）决定页驻留；纯自然基准页无玩家或物理活动覆盖时可正常退休。
+
+
+## 回归验证
+
+在 Linux 的本目录执行 `mix test --no-start --max-cases 1 --seed 892877`。使用独占的 PostgreSQL 测试库和 CI 锁定的 Voxim 样本。文件日志测试在世界参数中显式选用独立角色账，重启复用同一组参数。R5 测试仍以 PostgreSQL 保存空间日志和页表。注册表、动态监督树和读者随 [ExUnit 用例](https://hexdocs.pm/ex_unit/ExUnit.Callbacks.html#start_supervised!/2) 清理。
+
+- `floating_island_f4_f6_test` 以协议 `Codec.restamp_payload/4` 的 VXRE、VXRF 边界拒绝跨域重标。`prefab_test` 通过 [Enum.uniq/1](https://hexdocs.pm/elixir/Enum.html#uniq/1) 保留首次出现顺序，根锚、Fine 锚和实际占用合并后每个宏格只校验一次。混合件按裁决范围拆卸，付费回收用真实角色放置。
+- `protection_identity_test` 与 `climate_zone_world_test` 保留 1b2a10c8、d6695e86 的原始散列。d3452ed0 开始，旧目录补齐默认物品后用有效字节标识属性行。先校验源 SHA、有效字节和每行身份，再仅还原行的源摘要。原来的温度、燃料、液量和热账投影逐位比较。
+- `world_test` 保留压实及重启前后的整包字节判定。L1 样本的两条路径曾把相同的 593854 字节正文压成 1322 和 2287 字节。[zlib 压缩参数](https://www.erlang.org/doc/apps/erts/zlib.html#deflateInit/6) 会影响输出。粗层统一用原生编码后比较预算，L0 与细节替换共用协议编码器，压缩流前缀只能为同一编码器提供预算下界。

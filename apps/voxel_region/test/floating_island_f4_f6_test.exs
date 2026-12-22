@@ -55,9 +55,13 @@ defmodule VoxelRegion.FloatingIslandF4F6Test do
       row=%{definition_id: <<1::256>>,anchor: {0,0,0},orientation: 0,fine: %{mask: <<1,0::504>>,representatives: [11]}}
       p=%MmoContracts.Voxel.Payload{cells: :binary.copy(<<0,0>>,66*66*66),instances: %{{birth,0}=>row}}
       bytes=MmoContracts.Voxel.Payload.encode(p,%{},101,2)
-      assert {:error,:fine_unsupported}=FloatingIslandSeam.merge_with_island_snapshot(
-        struct(CanonicalSnapshot,l0_min: {0,0,0},l0_max_exclusive: {1,1,1},transaction_seq: 40,content_version: 1,regions: [{{0,0,0},bytes}],chunks: []),
-        struct(CanonicalSnapshot,regions: [{{0,0,0},bytes}],chunks: []),{0,0,0})
+      assert <<"VXRF", _::binary>> = bytes
+      plain = MmoContracts.Voxel.Payload.encode(%{p | instances: %{}},%{},40,1)
+      for {main, island} <- [{plain,bytes},{bytes,plain},{bytes,bytes}] do
+        assert {:error,:fine_unsupported}=FloatingIslandSeam.merge_with_island_snapshot(
+          struct(CanonicalSnapshot,l0_min: {0,0,0},l0_max_exclusive: {1,1,1},transaction_seq: 40,content_version: 1,regions: [{{0,0,0},main}],chunks: []),
+          struct(CanonicalSnapshot,regions: [{{0,0,0},island}],chunks: []),{0,0,0})
+      end
     end
   end
 

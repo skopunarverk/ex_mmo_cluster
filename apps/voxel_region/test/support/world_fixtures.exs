@@ -40,6 +40,49 @@ defmodule VoxelRegion.TestSupport do
   def confirmed_production_intent(world, actor, request),
     do: VoxelRegion.World.production_intent(world, actor, request)
 
+  @doc "验证发布源文件与补齐默认物品后的有效字节，返回运行时 CAS 摘要。"
+  def catalog_digest(path) do
+    catalog = VoxelRegion.Damage.load(path)
+    source = File.read!(path)
+    true = catalog.source_digest == :crypto.hash(:sha256, source)
+    true = catalog.digest == :crypto.hash(:sha256, catalog.raw_bytes)
+    data = Jason.decode!(source)
+    effective = Jason.decode!(catalog.raw_bytes)
+    true = is_list(effective["items"])
+    true = Map.delete(effective, "items") == Map.delete(data, "items")
+    if Map.has_key?(data, "items"), do: true = source == catalog.raw_bytes
+    catalog.digest
+  end
+
+  @doc "物理基准按旧版源身份记录。先逐行验证现行目录身份，再仅还原该字段。"
+  def historical_row(%{digest: digest} = row, {digest, source}), do: %{row | digest: source}
+
+  @doc "独立订阅者只转发带进程身份的原消息，不复制 World 状态。"
+  def reader do
+    parent = self()
+    pid = spawn_link(fn -> forward(parent) end)
+    ExUnit.Callbacks.on_exit(fn -> send(pid, :stop) end)
+    pid
+  end
+
+  defp forward(parent) do
+    receive do
+      :stop -> :ok
+      msg -> send(parent, {self(), msg}); forward(parent)
+    end
+  end
+
+  @doc "等待 World 确认退订，再结束测试读者。"
+  def stop_reader(world, reader) do
+    ref = make_ref()
+    :ok = VoxelRegion.World.unsubscribe_canonical(world, reader, self(), ref)
+    receive do
+      {:unsubscribed_canonical, ^ref} -> send(reader, :stop)
+    after
+      5000 -> raise "退订超时"
+    end
+  end
+
   defmodule LegacySave do
     @moduledoc """
     只测试：制造 M2a 之前的旧格式存档（单笔整世界检查点、无页表），验证冷启动经迁移路径识别旧格式。
@@ -60,7 +103,7 @@ defmodule VoxelRegion.TestSupport do
   end
 
   defmodule Source do
-    def open(opts), do: {:ok,%{root: Keyword.fetch!(opts,:root),observer: Keyword.fetch!(opts,:observer)}}
+    def open(opts), do: {:ok,%{root: Keyword.fetch!(opts,:root),observer: Keyword.fetch!(opts,:observer), read_gate: opts[:read_gate]}}
     def content_version(_), do: 123
     def world_dir(s), do: s.root
     def generated(_), do: 0
@@ -69,9 +112,21 @@ defmodule VoxelRegion.TestSupport do
       :ok
     end
     def read(s,level,region) do
+      if gate = Map.get(s, :read_gate) do
+        if level == 0 and region == {10,0,0} and :atomics.compare_exchange(gate,1,0,1) == :ok do
+          send(s.observer,{:frozen_read,self(),region})
+          receive do
+            :continue_region_read -> :ok
+          after
+            10_000 -> raise "冻结读未释放"
+          end
+        end
+        send(s.observer, {:source_read, self(), region})
+      else
       if level==0 and region in [{10,0,0},{11,0,0}] do
         send(s.observer,{:region_read_started,self(),region})
         receive do :continue_region_read -> :ok after 1_000 -> :ok end
+      end
       end
       p=%Payload{level: level,region: region,cells: :binary.copy(<<0,0>>,66*66*66)}
       bytes=Payload.encode(p,%{},0,123)

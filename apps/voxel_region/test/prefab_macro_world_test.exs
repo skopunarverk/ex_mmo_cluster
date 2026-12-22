@@ -47,7 +47,7 @@ defmodule VoxelRegion.PrefabMacroWorldTest do
     )
 
     opts = [
-      source: Source,
+      world_profile: VoxelRegion.TestSupport.isolated_profile(), source: Source,
       root: root,
       observer: self(),
       name: nil,

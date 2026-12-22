@@ -100,7 +100,7 @@ defmodule VoxelRegion.OreSortWorldTest do
 
   defp start(c) do
     opts = [
-      source: Source,
+      world_profile: VoxelRegion.TestSupport.isolated_profile(), source: Source,
       log: Log,
       clock: {WorldClock, c.clock},
       root: c.root,
@@ -139,7 +139,11 @@ defmodule VoxelRegion.OreSortWorldTest do
       material: material
     }
 
-    send(w, {message, key, %{cid: cid, player: self()}, request})
+    actor = %{cid: cid, player: self()}
+    case message do
+      :prepare_sort -> World.prepare_channel(w, :sort, key, actor, request)
+      :commit_sort -> World.commit_channel(w, :sort, key, actor, request)
+    end
     reply = if message == :prepare_sort, do: :sort_prepared, else: :sort_committed
     assert_receive {^reply, ^key, result}, 5_000
     result

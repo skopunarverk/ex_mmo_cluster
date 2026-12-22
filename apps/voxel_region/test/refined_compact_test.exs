@@ -15,7 +15,7 @@ defmodule VoxelRegion.RefinedCompactTest do
   alias VoxelRegion.TestSupport.BinaryRetention
 
   defp empty do
-    %{refined: %{}, refined_owners: %{}, refined_regions: %{}}
+    %{instances: %{}, refined: %{}, refined_owners: %{}, refined_regions: %{}}
   end
 
   test "canonical 接纳后只保存独立宏格紧凑值，保留完整字段，按 slot 升序枚举" do

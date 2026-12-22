@@ -391,7 +391,7 @@ defmodule VoxelRegion.World.Claims do
         :ets.insert(next.snapshot_ets, {:combat_protection, next.protection})
         next = Log.remember_entry(next, txn)
         Observation.fanout(next, txn)
-        Observation.fanout_canonical(next, txn, [], [], before)
+        next = Observation.fanout_canonical(next, txn, [], [], before)
         Logger.info("voxel_protection seq=#{next.seq} changes=#{inspect(delta)} regions=#{map_size(next.protection.regions)}")
         {:reply, {:ok, next.seq}, Liquids.schedule_liquid(next)}
 

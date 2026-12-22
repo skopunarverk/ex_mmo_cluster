@@ -46,7 +46,7 @@ defmodule VoxelRegion.BeaconWorldTest do
   end
 
   defp start(c, extra \\ []) do
-    opts = [source: Source, log: Log, clock: {WorldClock, c.clock}, root: c.root, observer: self(), name: nil, property_catalog_path: c.catalog,
+    opts = [world_profile: VoxelRegion.TestSupport.isolated_profile(), source: Source, log: Log, clock: {WorldClock, c.clock}, root: c.root, observer: self(), name: nil, property_catalog_path: c.catalog,
       thermal_environment_path: Path.join(c.root, "environment.json"), prefab_catalog_path: Path.join(c.root, "prefabs"),
       production_materials: [@stone]] ++ extra
     start_supervised!({World, opts}, id: :world)
@@ -140,7 +140,11 @@ defmodule VoxelRegion.BeaconWorldTest do
 
   defp travel(w, message, position, request) do
     key = make_ref()
-    send(w, {message, key, %{cid: @a, player: self(), position: position}, request})
+    actor = %{cid: @a, player: self(), position: position}
+    case message do
+      :prepare_beacon -> World.prepare_channel(w, :beacon, key, actor, request)
+      :commit_beacon -> World.commit_channel(w, :beacon, key, actor, request)
+    end
     reply = if message == :prepare_beacon, do: :beacon_prepared, else: :beacon_committed
     assert_receive {^reply, ^key, result}, 5_000
     result

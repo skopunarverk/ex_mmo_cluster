@@ -52,7 +52,7 @@ defmodule VoxelRegion.PersistBacklogTest do
       |> Map.put("liquid", %{"step_seconds" => 0.05, "gravity_units_per_step" => div(@capacity, 4),
         "side_units_per_step" => div(@capacity, 16), "side_threshold_units" => 0})
     File.write!(catalog, Jason.encode!(data))
-    opts = [source: Source, log: HoldLog, root: root, observer: self(), name: nil, property_catalog_path: catalog,
+    opts = [world_profile: VoxelRegion.TestSupport.isolated_profile(), source: Source, log: HoldLog, root: root, observer: self(), name: nil, property_catalog_path: catalog,
       prefab_catalog_path: Path.join(root, "prefabs"), production_materials: [19, 21], liquid_bounds: {{62, 0, 1}, {66, 4, 4}},
       persist_backlog: %{suffix_txns: {3, 6, 9}}]
     %{root: root, opts: opts}

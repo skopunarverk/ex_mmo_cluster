@@ -141,9 +141,8 @@ defmodule VoxelRegion.MomentumMagicWiringBatch1cTest do
       anima: %{},
       pending_casts: %{},
       climate_zones: [],
-      canonical_subs: %{},
+      shard_bounds: nil, canonical_deltas: [], canonical_subs: %{},
       canonical_feeds: %{},
-      replica_subs: %{},
       published_contact_solids: %{},
       source: VoxelRegion.FileStore,
       source_state: %{},
@@ -339,7 +338,7 @@ defmodule VoxelRegion.MomentumMagicWiringBatch1cTest do
     {ended, _extra} = Structures.dissipate(state, {20, 0}, :shield_occlude)
 
     # 收到包含存活护盾快照的 E3 候选消息
-    assert_receive {:burst_shockwave_candidates, {20, 0}, burst, 10, _scope, mech_budget_mj,
+    assert_receive {:burst_shockwave_candidates, {20, 0}, burst, 10, scope, mech_budget_mj,
                     shield_obstacles, candidates},
                    500
 
@@ -349,7 +348,7 @@ defmodule VoxelRegion.MomentumMagicWiringBatch1cTest do
     # 交由 World.handle_info 同一裁决逻辑处理
     {:noreply, after_e3} =
       VoxelRegion.World.handle_info(
-        {:burst_shockwave_candidates, {20, 0}, burst, 10, nil, mech_budget_mj, shield_obstacles,
+        {:burst_shockwave_candidates, {20, 0}, burst, 10, scope, mech_budget_mj, shield_obstacles,
          candidates},
         ended
       )

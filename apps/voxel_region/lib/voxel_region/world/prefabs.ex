@@ -53,7 +53,7 @@ defmodule VoxelRegion.World.Prefabs do
       macros = footprint_macros(cells)
       anchors_to_check = [elem(Prefab.macro_slot(anchor), 0) | fine_anchors]
 
-      if Enum.all?(anchors_to_check ++ macros, &Edits.valid_edit_coord?/1),
+      if Enum.all?(Enum.uniq(anchors_to_check ++ macros), &Edits.valid_edit_coord?/1),
         do: {:ok, cells, macros},
         else: {:error, :invalid_coordinate}
     else
@@ -121,14 +121,15 @@ defmodule VoxelRegion.World.Prefabs do
     Enum.uniq(micro_owner_cells(state, ids) ++ macro)
   end
 
-  def clear_subtree(state, ids, _cells \\ nil) do
-    {next, _settlement} = clear_subtree_with_fine(state, ids)
+  def clear_subtree(state, ids, cells \\ nil) do
+    {next, _settlement} = clear_subtree_with_fine(state, ids, cells)
     next
   end
 
-  def clear_subtree_with_fine(state, ids, _cells \\ nil) do
-    ordinary_cells = ordinary_subtree_cells(state, ids)
+  def clear_subtree_with_fine(state, ids, cells \\ nil) do
     removed_fine = for id <- ids, %{fine: _} = row <- [Map.get(state.instances, id)], do: {id, row}
+    # 局部拆卸只清调用方已经裁决并计价的微格范围。含 Fine 时单独推导普通格，避免把 Fine 投影当成地形。
+    ordinary_cells = if cells != nil and removed_fine == [], do: cells, else: ordinary_subtree_cells(state, ids)
 
     next =
       Enum.reduce(ordinary_cells, state, fn cell, s ->

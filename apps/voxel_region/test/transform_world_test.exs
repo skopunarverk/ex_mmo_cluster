@@ -362,7 +362,8 @@ defmodule VoxelRegion.TransformWorldTest do
     heat(c, w, @ore_cell, 20_000.0, 4.0e6)
     run_until(w, &(node(&1, micro(@ore_cell)).temperature_kelvin >= @x + 5))
     assert occupancy(w, @ore_cell).material == @ore
-    :ok = World.publish_parameters(w, c.opts[:property_catalog_path], :crypto.hash(:sha256, File.read!(plain)))
+    assert Base.encode16(:crypto.hash(:sha256, File.read!(plain)), case: :lower) == @digest
+    :ok = World.publish_parameters(w, c.opts[:property_catalog_path], VoxelRegion.TestSupport.catalog_digest(plain))
     run_until(w, &copper?(&1, micro(@ore_cell)), 4)
   end
 end

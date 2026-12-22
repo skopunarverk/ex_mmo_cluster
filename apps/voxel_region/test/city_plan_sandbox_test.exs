@@ -20,6 +20,10 @@ defmodule VoxelRegion.CityPlanSandboxTest do
   @voxim_cv "4e3884197a1eb247"
 
   setup do
+    start_supervised!({Registry, keys: :unique, name: VoxelRegion.WorldRegistry.Registry})
+    start_supervised!({Registry, keys: :unique, name: VoxelRegion.CityPlan.Sandbox.Registry})
+    start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: VoxelRegion.WorldSupervisor}, id: VoxelRegion.WorldSupervisor)
+    start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: VoxelRegion.CityPlan.SandboxSupervisor})
     catalog_source =
       Path.expand(
         "../Playable/Published/7175e287796154282593c925ee8b787c5d0ddce50ceba41925973d3612543d20.json",

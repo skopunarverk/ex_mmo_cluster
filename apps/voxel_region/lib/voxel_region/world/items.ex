@@ -150,7 +150,7 @@ defmodule VoxelRegion.World.Items do
       :ok ->
         next = Log.remember_entry(next, txn)
         Observation.fanout(next, txn)
-        Observation.fanout_canonical(next, txn, [], [], s)
+        next = Observation.fanout_canonical(next, txn, [], [], s)
         notify(next, [cid])
         {:reply, {:ok, snapshot}, next}
 
@@ -339,7 +339,7 @@ defmodule VoxelRegion.World.Items do
         :ok ->
           next = Log.remember_entry(next, txn)
           Observation.fanout(next, txn)
-          Observation.fanout_canonical(next, txn, [], [], s)
+          next = Observation.fanout_canonical(next, txn, [], [], s)
 
           {:reply,
            {:ok,
@@ -736,7 +736,7 @@ defmodule VoxelRegion.World.Items do
       :ok ->
         next = Log.remember_entry(next, txn)
         Observation.fanout(next, txn)
-        Observation.fanout_canonical(next, txn, [], [], before)
+        next = Observation.fanout_canonical(next, txn, [], [], before)
         {:reply, {:ok, result}, next}
 
       {:error, reason} ->

@@ -7,8 +7,8 @@
 ### 组合根与权威边界
 
 - 唯一服务端 release 是 `voxim_server`，由根 `config/runtime.exs` 与各 app 的 `Application` 组合。专用 probe 与作者工具不成为第二条生产路径。
-- `VoxelRegion.Application` 在配置 root / manifest 后先完成 Bake，再启动唯一 `VoxelRegion.World`。显式生成基底与持久化 overlay 构成 canonical 真值；World 拥有体素、材料、库存、损伤、热、燃烧、相变、电路与魔法世界效果的接纳和提交。只读 `Replica` 消费权威结果，不能补造缺失真值。
-- `WorldServer` 负责路由与受控移交，同时拥有跨 World 货币/材料幂等结算编排与超时恢复（`WorldServer.Economy` / `Reconciler`）及区域订单簿市集枢纽与种子补货（`WorldServer.Market` / `Maintainer`）；`SceneServer.Movement.Scene`、`Player`、`Replication` 与 `SceneServer.Trade` 分别负责场景成员、每玩家移动／身体／动作与碰撞历史、AOI 与面对面交易会话。货币复式账本与订单簿/待领箱真值由 `DataService.{Economy,Market}` 在 PostgreSQL 拥有，材料余额与幂等交易收据仍由 `VoxelRegion.World` 拥有（详见 [流通与经济系统设计](../../../10-active/economy/2026-11-26-circulation-and-economy-design.md)）。碰撞派生物从 canonical World 或本地只读副本建立，不拥有第二份可写体素世界。
+- `VoxelRegion.Application` 在配置 root / manifest 后先完成 Bake，再启动唯一 `VoxelRegion.World`。显式生成基底与持久化 overlay 构成 canonical 真值；World 拥有体素、材料、库存、损伤、热、燃烧、相变、电路与魔法世界效果的接纳和提交。`CanonicalFeed` 按订阅窗口发送冻结快照和有序增量，`CollisionStream` 负责角色端交付。
+- `WorldServer` 负责路由与受控移交，同时拥有跨 World 货币/材料幂等结算编排与超时恢复（`WorldServer.Economy` / `Reconciler`）及区域订单簿市集枢纽与种子补货（`WorldServer.Market` / `Maintainer`）；`SceneServer.Movement.Scene`、`Player`、`Replication` 与 `SceneServer.Trade` 分别负责场景成员、每玩家移动／身体／动作与碰撞历史、AOI 与面对面交易会话。货币复式账本与订单簿/待领箱真值由 `DataService.{Economy,Market}` 在 PostgreSQL 拥有，材料余额与幂等交易收据仍由 `VoxelRegion.World` 拥有（详见 [流通与经济系统设计](../../../10-active/economy/2026-11-26-circulation-and-economy-design.md)）。碰撞派生物从 canonical World 的窗口快照与增量建立，不拥有第二份可写体素世界。
 - `NpcServer.Application` 是与 Gate 平级的常驻自治行为组合根，随 release 启停。玩家与 NPC 共用 `WorldServer.Session` 会话占用与移交，编辑边界共用 `VoxelRegion.EditBounds`；NPC 不依赖 Gate 生命周期。详见 [NPC 应用](../../../../apps/npc_server/README.md)。
 - `GateServer.Transport.QuicListener` 与 `Session.QuicConnection` 是正式网络入口。Hello / Join、鉴权、身份 epoch、Ready、可靠流与 DATAGRAM 已实现。TCP / WS 与 `VOXIM_TRANSPORT` / `legacy_reference` 选择已删除。
 - 跨 Scene 时 Gate 以原调用者身份异步请求 seal / prepare / commit，持续采集输入到达戳；目标未创建前只运输有界原始批次，随后按 FIFO 转交目标。装备准备由连接拥有的单个任务完成，避免等候无关体素编辑；失败明确关闭。目标 Player 在身体接管后先消费已排队输入，再完成激活，不改变输入截止与固定步长。
@@ -26,7 +26,7 @@ flowchart LR
   Route --> Authority[VoxelRegion.World]
   Movement -->|权威意图 / 只读碰撞与历史| Authority
   Authority --> Log[OverlayLog / DataService]
-  Authority --> Replica[只读 Replica]
+  Authority --> Feed[CanonicalFeed] --> Stream[CollisionStream] --> Movement
 ```
 
 ### World 的读取、提交与持续演化
@@ -82,7 +82,7 @@ sequenceDiagram
 
 - **已实现**以当前源码、目录契约与正式组合根接线为准；实现存在不证明当前部署已更新。
 - **已实跑**须保留当次源码／协议／资产身份、日志与实际覆盖范围。局部 World、wire 或传输测试不代替真实双客户端。
-- **已验收**：[M1 路线与验收入口](../../../../../Voxim/Docs/M1/plan.md)覆盖 bootstrap / Ready、移动与真实双客户端；[M4a 验收](../../../../../Voxim/Docs/M4a/acceptance.md)覆盖两 Scene、本地 Replica 与受控移交。同主机多 VM 不扩为跨主机时钟或故障接管验收。
+- **已验收**：[M1 路线与验收入口](../../../../../Voxim/Docs/M1/plan.md)覆盖 bootstrap / Ready、移动与真实双客户端；[M4a 验收](../../../../../Voxim/Docs/M4a/acceptance.md)记录当时的两 Scene、旧版只读副本与受控移交（副本已于 `2e7a68ed` 退役）。同主机多 VM 不扩为跨主机时钟或故障接管验收。
 - 魔法与身体的历史双端场景、目录身份及剩余视觉／性能边界见 [Magic](../../../../../Voxim/Docs/Magic.md) 与 [施法动作](../../../../../Voxim/Docs/Gameplay/CastActions.md)，各记录只证明其声明的版本、输入与窗口。
 - [R7 工程审计](../../../../../Voxim/Docs/R7/Engineering-audit-2026-09-19.md)保存 Linux / CI / cook 的当次证据。本地单测、cook、远端 CI、同版本镜像加打包客户端冒烟和最终分发各证明不同事实。
 - [迁出的 runtime 历史证据](../../../20-archive/cross-cutting/2026-11-03-voxim-runtime-historical-evidence.md)完整保存本页旧日志，包括早期散体／魔法分支、P0 下落展示、Hello14 / Hello15 与同步历史维护的命令、测试数、产物位置和限制。该快照不是当前运行指南。

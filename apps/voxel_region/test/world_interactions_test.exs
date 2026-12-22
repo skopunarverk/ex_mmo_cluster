@@ -47,7 +47,7 @@ defmodule VoxelRegion.WorldInteractionsTest do
     )
 
     opts = [
-      source: Source,
+      world_profile: VoxelRegion.TestSupport.isolated_profile(), source: Source,
       log: Log,
       root: root,
       observer: self(),

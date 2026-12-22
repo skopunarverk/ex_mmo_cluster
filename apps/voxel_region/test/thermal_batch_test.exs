@@ -202,12 +202,16 @@ defmodule VoxelRegion.ThermalBatchTest do
     {c, before, row} = latent_world()
     # World 的半秒批经常驻热域进入内核。
     mfa = {ThermalNative, :domain_step, 12}
+    fast = {ThermalNative, :domain_step_fast, 12}
+    :erlang.trace_pattern(fast, true, [:call_count])
     :erlang.trace_pattern(mfa, true, [:call_count])
 
     try do
       next = tick(c.w)
       {:call_count, calls} = :erlang.trace_info(mfa, :call_count)
-      assert calls in 1..2
+      {:call_count, fast_calls} = :erlang.trace_info(fast, :call_count)
+      assert fast_calls > 0
+      assert calls + fast_calls in 1..2
       current = Map.fetch!(next.damage, Damage.key(row))
       assert current.temperature_kelvin == 273.15 and current.material == 20
 
@@ -218,6 +222,7 @@ defmodule VoxelRegion.ThermalBatchTest do
       assert next.thermal.supplied_j == before.thermal.supplied_j
     after
       :erlang.trace_pattern(mfa, false, [:call_count])
+      :erlang.trace_pattern(fast, false, [:call_count])
     end
   end
 
@@ -254,12 +259,16 @@ defmodule VoxelRegion.ThermalBatchTest do
     assert before.thermal.sources == %{}
     # World 的半秒批经常驻热域进入内核。
     mfa = {ThermalNative, :domain_step, 12}
+    fast = {ThermalNative, :domain_step_fast, 12}
+    :erlang.trace_pattern(fast, true, [:call_count])
     :erlang.trace_pattern(mfa, true, [:call_count])
 
     try do
       next = cache_tick(c.w)
       {:call_count, calls} = :erlang.trace_info(mfa, :call_count)
-      assert calls in 1..2
+      {:call_count, fast_calls} = :erlang.trace_info(fast, :call_count)
+      assert fast_calls > 0
+      assert calls + fast_calls in 1..2
       assert Map.fetch!(next.thermal_work.geometry, {1, 0, 0}) == []
 
       assert Enum.any?(next.thermal_work.ordered, fn {key, _} ->
@@ -313,6 +322,7 @@ defmodule VoxelRegion.ThermalBatchTest do
                       1.0e-9
     after
       :erlang.trace_pattern(mfa, false, [:call_count])
+      :erlang.trace_pattern(fast, false, [:call_count])
     end
   end
 

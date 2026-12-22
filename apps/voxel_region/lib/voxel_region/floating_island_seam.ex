@@ -136,7 +136,7 @@ defmodule VoxelRegion.FloatingIslandSeam do
   def merge_with_island_snapshot(main,island,anchor) do
     # 域重标只适用于旧载荷。绝不覆盖主域 Fine 或复用岛域的 birth_seq。
     if Enum.any?([main,island],fn snap ->
-         Enum.any?(snap.regions,&match?({_,<<"VXRE",_::binary>>},&1))
+         Enum.any?(snap.regions,&match?({_,<<"VXR",v,_::binary>>} when v in [?E,?F],&1))
        end), do: {:error,:fine_unsupported}, else: merge_ordinary(main,island,anchor)
   end
 

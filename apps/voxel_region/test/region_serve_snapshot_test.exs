@@ -18,7 +18,7 @@ defmodule VoxelRegion.RegionServeSnapshotTest do
     assert {:ok, 1} = World.apply_edit(world, {1, 1, 1}, 11)
     item = %{level: 0, region: {0, 0, 0}, have_seq: 0, have_hash: 0}
     {token, job} = freeze(world, item)
-    assert {:encode, _, _, 1, 123} = job.input
+    assert {:encode_with_bases, _, _, _, 1, 123} = frozen(world, item, job)
 
     assert {:ok, 2} = World.apply_edit(world, {1, 1, 1}, 19)
     {{:payload, 0, {0, 0, 0}, old}, cache} = Payloads.encode_reply(job)
@@ -53,7 +53,7 @@ defmodule VoxelRegion.RegionServeSnapshotTest do
     assert {:ok, 1} = World.apply_edit(world, {1, 1, 1}, 11)
     item = %{level: 0, region: {0, 0, 0}, have_seq: 0, have_hash: 0}
     {token, job} = freeze(world, item)
-    assert {:encode, _, _, 1, 123} = job.input
+    assert {:encode_with_bases, _, _, _, 1, 123} = frozen(world, item, job)
     assert {:ok, 2} = World.apply_edit(world, {1024, 1, 1}, 19)
     {reply, cache} = Payloads.encode_reply(job)
     finish(world, token, job, item, cache, elem(reply, 0))
@@ -70,7 +70,7 @@ defmodule VoxelRegion.RegionServeSnapshotTest do
     {reply, cache} = Payloads.encode_reply(job)
     finish(world, token, job, item, cache, elem(reply, 0))
     {next_token, next_job} = freeze(world, item)
-    assert {:encode, _, _, 2, 123} = next_job.input
+    assert {:encode_with_bases, _, _, _, 2, 123} = frozen(world, item, next_job)
     {_, {bytes, _}} = Payloads.encode_reply(next_job)
     {:ok, p} = Payload.decode(bytes)
     assert binary_part(p.cells, Payload.cell_index({65, 2, 2}) * 2, 2) == <<19, 0>>
@@ -78,9 +78,16 @@ defmodule VoxelRegion.RegionServeSnapshotTest do
     {reply, cache} = Payloads.encode_reply(next_job)
     finish(world, next_token, next_job, item, cache, elem(reply, 0))
     {last_token, last_job} = freeze(world, item)
-    assert {:encode, _, _, 2, 123} = last_job.input
+    assert {:encode_with_bases, _, _, _, 2, 123} = frozen(world, item, last_job)
     GenServer.cast(world, {:release_preparation, last_token, self()})
     assert World.residency_status(world).preparations == 0
+  end
+
+  defp frozen(world, item, job) do
+    state = :sys.get_state(world)
+    key = {:payload, state.coalesce_id, item.level, item.region, Map.get(state.payload_epoch, {item.level,item.region},0)}
+    assert {:coalesce, ^key, input} = job.input
+    input
   end
 
   defp freeze(world, item) do

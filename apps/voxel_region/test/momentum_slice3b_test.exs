@@ -314,7 +314,7 @@ defmodule VoxelRegion.MomentumSlice3bTest do
       protection: VoxelRegion.Protection.new(),
       properties: nil,
       damage: %{},
-      refined: %{
+      instances: %{}, refined: %{
         {8, 5, 0} => VoxelRegion.RefinedSlots.empty(),
         {8, 4, 0} => VoxelRegion.RefinedSlots.empty(),
         {9, 5, 0} => VoxelRegion.RefinedSlots.empty(),
@@ -413,7 +413,7 @@ defmodule VoxelRegion.MomentumSlice3bTest do
       protection: VoxelRegion.Protection.new(),
       properties: nil,
       damage: %{},
-      refined: %{{5, 5, 0} => VoxelRegion.RefinedSlots.empty()},
+      instances: %{}, refined: %{{5, 5, 0} => VoxelRegion.RefinedSlots.empty()},
       overlay: %{},
       climate_zones: [],
       thermal: %{
@@ -483,7 +483,7 @@ defmodule VoxelRegion.MomentumSlice3bTest do
         }
       },
       damage: %{},
-      refined: %{{26, 5, 0} => VoxelRegion.RefinedSlots.empty()},
+      instances: %{}, refined: %{{26, 5, 0} => VoxelRegion.RefinedSlots.empty()},
       overlay: %{{26, 5, 0} => 19},
       liquid_units: %{},
       material_units_per_micro: 4096,

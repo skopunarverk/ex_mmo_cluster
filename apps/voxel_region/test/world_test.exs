@@ -89,7 +89,7 @@ defmodule VoxelRegion.WorldTest do
   @tag :replica
   @tag :checkpoint_async
   test "a cut in progress does not block commits; each compact caller waits for a published cut covering its seq", %{root: root} do
-    opts = [root: root, name: nil, payload_cache_bytes: 1, production_materials: [19], log: HoldPublish]
+    opts = [world_profile: VoxelRegion.TestSupport.isolated_profile(), root: root, name: nil, payload_cache_bytes: 1, production_materials: [19], log: HoldPublish]
     world = start_supervised!({World, opts})
     edits = for x <- 0..10, y <- 53..63, z <- 0..10, do: {{x, y, z}, 0}
     assert {:ok, 1} = World.apply_edits(world, edits)
@@ -238,15 +238,23 @@ defmodule VoxelRegion.WorldTest do
     assert_receive {:forwarded, {:collision_stream, ^stream, 3, {:window, next}}}, 10_000
     assert next.l0_min == {1,0,0} and next.transaction_seq == 1
     CollisionStream.acknowledge(stream, 3)
+    assert_receive {:forwarded, {:collision_stream, ^stream, 4, {:window_properties, properties, {{1,0,0},{2,1,1}}}}}, 10_000
+    assert properties.transaction_seq == next.transaction_seq
     assert {:ok, 2} = World.apply_edit(world, {68,4,4}, 0)
-    assert_receive {:forwarded, {:collision_stream, ^stream, 4, delta}}, 10_000
+    assert_receive {:forwarded, {:collision_stream, ^stream, 5, delta}}, 10_000
     assert delta.transaction_seq == 2 and delta.chunks != []
     assert {:ok, 3} = World.apply_edit(world, {5,4,4}, 0)
-    assert_receive {:forwarded, {:collision_stream, ^stream, 5, outside}}, 10_000
+    assert_receive {:forwarded, {:collision_stream, ^stream, 6, outside}}, 10_000
     assert outside.transaction_seq == 3 and outside.chunks == []
     send(gate, :done)
-    assert_receive {:DOWN, ^monitor, :process, ^stream, :normal}
+    assert :ok = CollisionStream.synchronize(stream)
+    # 显式回滚到原 owner 后再释放预备接管者；旧连接退出本身不清除留场身体。
+    assert :ok = CollisionStream.attach(stream,self(),6,[{{1,0,0},{2,1,1}}])
     send(owner, :done)
+    assert {:ok,4} = World.apply_edit(world,{69,4,4},0)
+    assert_receive {:collision_stream,^stream,7,%{transaction_seq: 4}},5000
+    assert :ok = GenServer.stop(stream)
+    assert_receive {:DOWN, ^monitor, :process, ^stream, :normal}
   end
 
   @tag :replica
@@ -306,12 +314,10 @@ defmodule VoxelRegion.WorldTest do
   end
 
   @tag :replica
-  test "dense and sparse edits update adjacent replica rings in the same transaction", %{root: root} do
-    alias VoxelRegion.Replica
+  test "dense and sparse edits update adjacent rings in the same transaction", %{root: root} do
     world = start_supervised!({World,root: root,name: :dense_replica_authority})
     box = {{0,0,0},{2,2,1}}
-    replica = start_supervised!({Replica,authority_ref: world,l0_box: box,name: :dense_region_replica})
-    assert :ok = Replica.canonical_snapshot_and_subscribe(replica,box,self(),:before,false)
+    assert :ok = World.canonical_snapshot_and_subscribe(world,box,self(),:before,false)
     assert_receive {:canonical_snapshot,:before,_}
     edits = for x <- 0..10,y <- 55..63,z <- 0..10,do: {{x,y,z},0}
     assert {:ok,1} = World.apply_edits(world,[{{70,55,5},0}|edits])
@@ -319,7 +325,7 @@ defmodule VoxelRegion.WorldTest do
     # 明确覆盖同一事务中的密集 region 条目和稀疏 cell 条目。
     assert Enum.any?(delta.transaction.entries,&Map.has_key?(&1,:payload))
     assert Enum.any?(delta.transaction.entries,&(Map.get(&1,:coord)=={70,55,5}))
-    assert :ok = Replica.canonical_snapshot_and_subscribe(replica,box,self(),:after,false)
+    assert :ok = World.canonical_snapshot_and_subscribe(world,box,self(),:after,false)
     assert_receive {:canonical_snapshot,:after,snapshot}
     assert snapshot.transaction_seq == 1
     {:ok,upper} = snapshot.regions |> Map.new() |> Map.fetch!({0,1,0}) |> Payload.decode()
@@ -330,14 +336,11 @@ defmodule VoxelRegion.WorldTest do
 
   @tag :replica
   @tag :checkpoint_async
-  test "replica delta history follows the World checkpoint horizon one checkpoint behind", %{root: root} do
-    alias VoxelRegion.Replica
-    # 本例只测通知顺序与 Replica 裁剪：保留窗口配 0，前缀一确认就通知（m2a §6.3）；时间窗见下一例。
-    world = start_supervised!({World, root: root, name: :replica_horizon_authority, log: HoldPublish, replica_retain_s: 0})
+  test "canonical history expires exactly at the published cut", %{root: root} do
+    world = start_supervised!({World, root: root, name: :replica_horizon_authority, log: HoldPublish})
     box = {{0, 0, 0}, {1, 2, 1}}
-    replica = start_supervised!({Replica, authority_ref: world, l0_box: box, name: :replica_horizon})
     request = make_ref()
-    assert :ok = Replica.canonical_snapshot_and_subscribe(replica, box, self(), request)
+    assert :ok = World.canonical_snapshot_and_subscribe(world, box, self(), request)
     assert_receive {:canonical_snapshot, ^request, %{transaction_seq: 0}}
     edit = fn x, seq ->
       assert {:ok, ^seq} = World.apply_edit(world, {x, 63, 5}, 0)
@@ -345,78 +348,58 @@ defmodule VoxelRegion.WorldTest do
       delta
     end
     for x <- 1..3, do: edit.(x, x)
-    # 只测试：切点3停在发布点时，Replica已经收到4/5；发布通知只能退休到3，不能冒用当前5。
+    # 只测试：切点3停在发布点时，订阅者已经收到4/5；发布通知只能退休到3，不能冒用当前5。
     HoldPublish.hold(root, @cv, 3)
     compact = Task.async(fn -> World.compact(world) end)
     assert_receive {:holding_publish, writer, 3}, 5_000
     later = try do
       refute writer == world
-      for x <- 4..5, do: edit.(x, x)
+      tail = for x <- 4..5, do: edit.(x, x)
+      assert length(World.canonical_deltas_after(world,0)) == 5
+      tail
     after
       send(writer, :continue)
     end
     :persistent_term.erase({HoldPublish, Path.join([root, FileStore.hex(@cv), "overlay.log"])})
     assert Task.await(compact, 5_000) == :ok
-    assert Replica.stats(replica).retained_deltas == 5
-    # Second checkpoint at seq 5 releases the history covered by the first one (seq <= 3).
+    assert World.canonical_deltas_after(world, 3) == later
+    assert World.canonical_deltas_after(world, 4) == tl(later)
+    assert World.canonical_deltas_after(world, 2) == {:error, :before_world_prefix}
     assert :ok = World.compact(world)
-    assert Replica.stats(replica).retained_deltas == 2
-    assert Replica.canonical_deltas_after(replica, 3) == later
-    assert Replica.canonical_deltas_after(replica, 4) == tl(later)
-    assert Replica.canonical_deltas_after(replica, 2) == {:error, :before_replica_snapshot}
+    assert World.canonical_deltas_after(world, 4) == {:error, :before_world_prefix}
+    assert World.canonical_deltas_after(world, 5) == []
   end
 
   @tag :replica
-  test "replica retirement waits out the retention window after each publish and stays monotonic", %{root: root} do
-    alias VoxelRegion.Replica
-    # m2a §6.3：只通知确认已满 replica_retain_s 的最新前缀；无新切点时由定时器收尾。保留 2 s 只为测试时长。
-    world = start_supervised!({World, root: root, name: :replica_window_authority, replica_retain_s: 2})
-    box = {{0, 0, 0}, {1, 2, 1}}
-    replica = start_supervised!({Replica, authority_ref: world, l0_box: box, name: :replica_window})
-    request = make_ref()
-    assert :ok = Replica.canonical_snapshot_and_subscribe(replica, box, self(), request)
-    assert_receive {:canonical_snapshot, ^request, %{transaction_seq: 0}}
-    # 追踪时间戳是纳秒单位的 Erlang 单调时间。
-    :erlang.trace(replica, true, [:receive, :monotonic_timestamp])
-    on_exit(fn -> if Process.alive?(replica), do: :erlang.trace(replica, false, [:receive]) end)
-    edit = fn x, seq ->
-      assert {:ok, ^seq} = World.apply_edit(world, {x, 63, 5}, 0)
-      assert_receive {:canonical_delta, %{transaction_seq: ^seq} = delta}, 5_000
-      delta
+  test "successive publications retire log and canonical cursors monotonically", %{root: root} do
+    world = start_supervised!({World, root: root, name: nil})
+    box = {{0,0,0},{1,2,1}}
+    assert :ok = World.canonical_snapshot_and_subscribe(world,box,self(),:start)
+    assert_receive {:canonical_snapshot,:start,%{transaction_seq: 0}}, 5000
+    for {base,cut} <- [{0,3},{3,5}] do
+      seqs = Enum.to_list((base+1)..cut)
+      for seq <- seqs do
+        assert {:ok, ^seq} = World.apply_edit(world, {seq,63,5},0)
+        assert_receive {:canonical_delta,%{transaction_seq: ^seq}}, 5000
+      end
+      assert Enum.map(World.entries_after(world,base),& &1.seq) == seqs
+      assert Enum.map(World.canonical_deltas_after(world,base),& &1.transaction_seq) == seqs
+      assert :ok = World.compact(world)
+      for expired <- 0..(cut-1) do
+        assert World.entries_after(world,expired) == {:error,:cursor_expired}
+        assert World.canonical_deltas_after(world,expired) == {:error,:before_world_prefix}
+      end
+      assert World.entries_after(world,cut) == []
+      assert World.canonical_deltas_after(world,cut) == []
     end
-    for x <- 1..3, do: edit.(x, x)
-    assert :ok = World.compact(world)
-    first = System.monotonic_time(:millisecond)
-    later = for x <- 4..5, do: edit.(x, x)
-    assert :ok = World.compact(world)
-    second = System.monotonic_time(:millisecond)
-    # 两次发布都在窗口内：Replica 还没收到退休通知，全部增量都在。
-    assert Replica.stats(replica).retained_deltas == 5
-    # 全新世界启动时发布的 P = 0 也按同一窗口通知。
-    notices = for _ <- 1..3 do
-      assert_receive {:trace_ts, ^replica, :receive, {:canonical_replica_checkpoint, prefix}, at}, 5_000
-      {prefix, :erlang.convert_time_unit(at, :nanosecond, :millisecond)}
-    end
-    # 单调：0、3、5；3 与 5 各在“确认之后 ≥ 2 s”才发（compact 返回晚于确认，以返回时刻为起点量出的间隔只会偏小）。
-    assert Enum.map(notices, &elem(&1, 0)) == [0, 3, 5]
-    [_, {3, at3}, {5, at5}] = notices
-    assert at3 - first >= 2_000 - 50 and at5 - second >= 2_000 - 50
-    refute_receive {:trace_ts, ^replica, :receive, {:canonical_replica_checkpoint, _}, _}, 100
-    # Replica 按上一次通知（3）裁剪：3 之后的增量还在，更早的显式拒绝。
-    assert Replica.stats(replica).retained_deltas == 2
-    assert Replica.canonical_deltas_after(replica, 3) == later
-    assert Replica.canonical_deltas_after(replica, 2) == {:error, :before_replica_snapshot}
   end
 
   @tag :replica
-  test "region replica serves local snapshots and ordered canonical updates without a writer", %{root: root} do
-    alias VoxelRegion.Replica
-    world = start_supervised!({World, root: root, name: :replica_authority})
-    box = {{0, 0, 0}, {1, 2, 1}}
-    replica = start_supervised!({Replica, authority_ref: world, l0_box: box, name: :region_replica})
-    assert Replica.authority_ref(replica) == World.authority_ref(world)
+  test "independent readers freeze bounded snapshots and follow ordered updates", %{root: root} do
+    world = start_supervised!({World, root: root, name: nil})
+    box = {{0,0,0},{1,2,1}}
     request = make_ref()
-    assert :ok = Replica.canonical_snapshot_and_subscribe(replica, box, self(), request)
+    assert :ok = World.canonical_snapshot_and_subscribe(world, box, self(), request)
     assert_receive {:canonical_snapshot, ^request, snapshot}
     assert snapshot.transaction_seq == 0
     assert length(snapshot.regions) == 2
@@ -430,21 +413,17 @@ defmodule VoxelRegion.WorldTest do
     assert_receive {:canonical_delta, material_delta}, 5_000
     assert material_delta.transaction_seq == 2
     assert material_delta.chunks == []
-    assert Replica.canonical_deltas_after(replica, 0) == [delta, material_delta]
-    assert Replica.canonical_deltas_after(replica, 1) == [material_delta]
-    assert Replica.canonical_deltas_after(replica, 2) == []
-    later = start_supervised!(Supervisor.child_spec(
-      {Replica, authority_ref: world, l0_box: box, name: :later_replica}, id: :later_replica))
-    assert Replica.authority_ref(later) == world
-    assert Replica.canonical_deltas_after(later, 1) == {:error, :before_replica_snapshot}
-    assert Replica.canonical_deltas_after(later, 2) == []
-
-    # 暂停上游后仍可读取最新区域，证明这里确实提供本地数据服务。
+    assert World.canonical_deltas_after(world, 0) == [delta, material_delta]
+    assert World.canonical_deltas_after(world, 1) == [material_delta]
+    assert World.canonical_deltas_after(world, 2) == []
+    late = VoxelRegion.TestSupport.reader()
+    assert :ok = World.canonical_snapshot_and_subscribe(world, box, late, :late, false)
+    assert_receive {^late, {:canonical_snapshot, :late, current}}, 5000
+    refute_received {^late, {:canonical_delta, _}}
+    assert Enum.sort(Map.keys(Map.new(current.regions))) == [{0,0,0},{0,1,0}]
+    for {region,bytes} <- current.regions, do: assert(bytes == fetch_payload(world,0,region))
     :ok = :sys.suspend(world)
     try do
-      marker = make_ref()
-      assert :ok = Replica.canonical_snapshot_and_subscribe(replica, box, self(), marker, false)
-      assert_receive {:canonical_snapshot, ^marker, current}
       assert current.transaction_seq == 2
       assert current.chunks == []
       for {region, bytes} <- current.regions do
@@ -453,17 +432,18 @@ defmodule VoxelRegion.WorldTest do
         assert Payload.material(payload, Payload.local(region, {5, 63, 5})) == 0
         assert Payload.material(payload, Payload.local(region, {6, 63, 5})) == 12
       end
-      assert %{regions: 2, chunks: 128, transaction_seq: 2, authority_ref: ^world} = Replica.stats(replica)
-      assert {:error, :read_only_replica} = GenServer.call(replica, {:apply_edits, :operator, [{{5, 63, 5}, 11}]})
-      assert {:error, :outside_replica_region} =
-        Replica.canonical_snapshot_and_subscribe(replica, {{-1, 0, 0}, {1, 2, 1}}, self(), make_ref())
     after
       :sys.resume(world)
     end
-
-    monitor = Process.monitor(replica)
+    VoxelRegion.TestSupport.stop_reader(world, late)
+    assert {:ok,3} = World.apply_edit(world,{5,63,5},11)
+    assert_receive {:canonical_delta,%{transaction_seq: 3}}, 5000
+    refute_received {^late,_}
+    assert {:ok,stream} = VoxelRegion.CollisionStream.start(world,self(),self(),box)
+    monitor = Process.monitor(stream)
+    assert_receive {:collision_stream,^stream,1,{:window,%{transaction_seq: 3}}},5000
     :ok = stop_supervised(World)
-    assert_receive {:DOWN, ^monitor, :process, ^replica, {:authority_down, :shutdown}}, 5_000
+    assert_receive {:DOWN,^monitor,:process,^stream,{:canonical_source,:shutdown}},5000
   end
 
   test "join barrier returns the same canonical regions without rebuilding scene collision", %{root: root} do

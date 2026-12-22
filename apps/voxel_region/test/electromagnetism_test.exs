@@ -644,7 +644,8 @@ defmodule VoxelRegion.ElectromagnetismTest do
     assert catalog.version == 6
     assert catalog.symbols[25].id == "cpl.conduct"
     assert catalog.symbols[25].property_class == "electromagnetic"
-    assert length(catalog.presets) == 38
+    assert length(catalog.presets) == 39
+    assert Enum.count(catalog.presets, &(&1.id == "homing_bolt")) == 1
     preset = Enum.find(catalog.presets, &(&1.id == "railgun_coin"))
     assert preset != nil and preset.name == "超电磁炮"
 

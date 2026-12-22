@@ -5,7 +5,7 @@ defmodule VoxelRegion.WorldRefinedIndexTest do
   alias VoxelRegion.World.Canonical
 
   # 只测试：refined 派生索引的增量维护。期望是手算的部件／区域 => 宏格集合，并与按整表重建的结果相同。
-  defp empty, do: %{refined: %{}, refined_owners: %{}, refined_regions: %{}}
+  defp empty, do: %{instances: %{}, refined: %{}, refined_owners: %{}, refined_regions: %{}}
 
   test "put_refined keeps owner and region indexes equal to a full rebuild" do
     a = {1, 1, 1}

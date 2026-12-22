@@ -59,7 +59,7 @@ defmodule VoxelRegion.QinglanMigrationTest do
     # 只测试：世界持续演化，墙钟定时提交会插进两次取样之间，使"本笔电动势 = 上笔末温度"的逐笔断言取错样本。
     # 测试时钟不前进，热只经显式提交推进；不改物理、步长与调度规则。
     clock = start_supervised!({WorldClock, 0}, id: make_ref())
-    w = start_supervised!({World, [source: Source, log: Log, root: root, observer: self(), name: nil,
+    w = start_supervised!({World, [world_profile: VoxelRegion.TestSupport.isolated_profile(), source: Source, log: Log, root: root, observer: self(), name: nil,
       property_catalog_path: Path.join(root, "properties.json"), thermal_environment_path: env, production_materials: @materials,
       clock: {WorldClock, clock}]}, id: name)
     :ok = VoxelRegion.TestSupport.activate_simulation(w, {{0, 0, 0}, {7, 5, 5}})
@@ -130,7 +130,8 @@ defmodule VoxelRegion.QinglanMigrationTest do
     src = c.meta["source"]
     feed = rows(@qinglan, "tools", "tool_id")[8]
     # 旧世界日志回放：工具 19 电源在用、投料两次（2 × 6.25 MJ），煤余额 = 3 次份额 − 2 次（每次 4 微格 × 4096 单位）。
-    assert hex(before.property_digest) == @qinglan
+    assert hex(Damage.load(catalog_path(@qinglan)).source_digest) == @qinglan
+    assert before.property_digest == VoxelRegion.TestSupport.catalog_digest(catalog_path(@qinglan))
     source = before.damage[{3, src["id"]}]
     assert {source.material, source.circuit.tool_id, source.circuit.kind} == {@copper, 19, 1}
     assert source.circuit.remaining_j == 2 * feed["circuit_energy_j"]
@@ -146,7 +147,8 @@ defmodule VoxelRegion.QinglanMigrationTest do
     assert :ok = World.publish_parameters(w, catalog_path(target), before.property_digest)
     after_state = observe(w)
     assert after_state.seq == idle.seq + 1
-    assert hex(after_state.property_digest) == target
+    assert hex(Damage.load(catalog_path(target)).source_digest) == target
+    assert after_state.property_digest == VoxelRegion.TestSupport.catalog_digest(catalog_path(target))
     # D8：电源面 → 铜面（铜→铜，HP 比 1），不再带设备记录；附件槽同时换成铜。
     row = after_state.damage[{3, src["id"]}]
     assert {row.material, Map.has_key?(row, :circuit), row.hp, row.max_hp} == {@copper, false, source.hp, source.max_hp}

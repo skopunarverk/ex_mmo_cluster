@@ -99,7 +99,7 @@ defmodule VoxelRegion.PrefabRuntimePublishTest do
     bytes=<<"VXPD",1::32-little,1::32-little,0::96,19::16-little,0::32-little>>
     id=:crypto.hash(:sha256,bytes)
     File.write!(Path.join(static,"leaf.vxpd"),bytes)
-    opts=[source: Source,root: root,observer: self(),name: nil,prefab_catalog_path: static,
+    opts=[world_profile: VoxelRegion.TestSupport.isolated_profile(), source: Source,root: root,observer: self(),name: nil,prefab_catalog_path: static,
       property_catalog_path: VoxelRegion.TestSupport.catalog(),production_materials: [11,19]]
     world=start_supervised!({World,opts})
     actor=%{cid: 1001,gate: self(),identity: make_ref(),refresh: &Actor.tool_context/2,

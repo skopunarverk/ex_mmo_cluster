@@ -251,6 +251,9 @@ defmodule VoxelRegion.PageStageBulkTest do
     encoded = MmoContracts.Voxel.Payload.encode(%MmoContracts.Voxel.Payload{level: 0, region: {-1, 0, -1}}, %{}, 10, 1)
     {:ok, header} = MmoContracts.Voxel.Codec.decode_payload_header(encoded)
     {:ok, cache} = Cache.put(Cache.new(1_048_576), {:payload, {0, {-1, 0, -1}}}, encoded, {header.content_version, header.seq, header.hash}, %Cache.PayloadMetadata{header: header})
+    coarse = MmoContracts.Voxel.Payload.encode(%MmoContracts.Voxel.Payload{level: 1, region: {-1, 0, -1}}, %{}, 10, 1)
+    {:ok, h} = MmoContracts.Voxel.Codec.decode_payload_header(coarse)
+    {:ok, cache} = Cache.put(cache, {:payload, frag_neg}, coarse, {h.content_version,h.seq,h.hash}, %Cache.PayloadMetadata{header: h})
     prep_ref = make_ref()
 
     st0 =
@@ -271,6 +274,12 @@ defmodule VoxelRegion.PageStageBulkTest do
     assert st1.structure == entries_neg
     assert st1.structure_pages == %{frag_neg => MapSet.new([{-1, 0, -1}, {-32, 31, -32}])}
     assert st1.page_dirty == MapSet.new()
+    assert Cache.peek(st1.cache, {:payload, frag_neg}) == :miss
+    refute Cache.peek(st1.cache, {:payload, {0, {-1, 0, -1}}}) == :miss
+    assert st1.liquid_adopted == st0.liquid_adopted
+    assert st1.page_load.preparations == st0.page_load.preparations
+    assert st1.canonical_snapshots == st0.canonical_snapshots
+    {st1,_} = Pages.stage(st1, wanted, [{{:chunk,:liquid_units,{-1,0,-1}}, %{{-1,0,-1} => 1}}])
     assert Cache.peek(st1.cache, {:payload, {0, {-1, 0, -1}}}) == :miss
     refute Map.has_key?(st1.liquid_adopted, {-1, 0, -1})
     assert Map.has_key?(st1.liquid_adopted, {9, 9, 9})

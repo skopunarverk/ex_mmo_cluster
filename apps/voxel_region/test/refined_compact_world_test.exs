@@ -1,12 +1,12 @@
 defmodule VoxelRegion.RefinedCompactWorldTest do
   @moduledoc """
   只测试：作者发布并放置有限混合微格，经真实 File 页发布和三个独立冷读取恢复。
-  Source 仅提供空气基底；World、页读写、Feed、Replica、碰撞和材料结算均使用真实模块。
+  Source 仅提供空气基底；World、页读写、Feed、碰撞窗口、碰撞和材料结算均使用真实模块。
   玩家不补余额：先由作者建立样本，再经正常移除回收其实际材料。此例不证明 Gate 或 UE。
   """
   use ExUnit.Case, async: false
   alias MmoContracts.Voxel.{Codec, Payload}
-  alias VoxelRegion.{CollisionSource, OverlayLog, Prefab, Replica, World}
+  alias VoxelRegion.{CollisionSource, OverlayLog, Prefab, World}
   alias VoxelRegion.TestSupport.{Actor, Source}
 
   @region {-1, 1, 2}
@@ -26,7 +26,7 @@ defmodule VoxelRegion.RefinedCompactWorldTest do
     cells = for slot <- 0..32, do: {Prefab.micro_coord({0, 0, 0}, slot), if(rem(slot, 2) == 0, do: 11, else: 19)}
     bytes = Prefab.encode(%{cells: cells, children: [], attachments: [], macro_cells: []})
     File.write!(Path.join(prefabs, "sample.vxpd"), bytes)
-    opts = [source: Source, log: OverlayLog.File, root: root, observer: self(), name: nil,
+    opts = [world_profile: VoxelRegion.TestSupport.isolated_profile(), source: Source, log: OverlayLog.File, root: root, observer: self(), name: nil,
       property_catalog_path: catalog, prefab_catalog_path: prefabs, production_materials: [11, 19]]
     world = start_supervised!({World, opts})
     actor = %{cid: 1001, gate: self(), identity: :compact_reader,
@@ -36,8 +36,11 @@ defmodule VoxelRegion.RefinedCompactWorldTest do
     %{world: world, opts: opts, root: root, actor: actor, id: :crypto.hash(:sha256, bytes)}
   end
 
-  test "format2 冷恢复的 HTTP、Replica、Feed 首读相同；换身份无碰撞差额，正常移除准确回收", c do
-    assert {:ok, 1} = World.place_prefab(c.world, c.id, @anchor, 0)
+  test "format2 冷恢复的 HTTP、碰撞窗口、Feed 首读相同；换身份无碰撞差额，正常移除准确回收", c do
+    # 作者免费放置的局部损伤件不退料。用真实角色付款，重启后按实际槽数结算。
+    assert {:ok, 1} = World.material_supply(c.world,1001,"slots",%{11 => 17,19 => 16})
+    assert {:ok, 2} = World.prefab_intent(c.world,c.actor,:voxel_prefab_place_v1,%{definition_id: c.id, anchor: @anchor, orientation: 0, client_intent_seq: 1})
+    assert Enum.all?(World.material_balances(c.world,1001), &(&1.balance == 0))
     before = serve(c.world)
     assert {:ok, old_payload} = Payload.decode(before)
     assert :ok = World.compact(c.world)
@@ -53,7 +56,7 @@ defmodule VoxelRegion.RefinedCompactWorldTest do
     assert is_struct(stored[@cell], VoxelRegion.RefinedSlots)
     assert VoxelRegion.RefinedSlots.size(stored[@cell]) == 33
 
-    world = Enum.reduce([:http, :replica, :feed], c.world, fn reader, _world ->
+    world = Enum.reduce([:http, :collision_reader, :feed], c.world, fn reader, _world ->
       stop_supervised!(World)
       world = start_supervised!({World, c.opts})
       assert World.stats(world).resident_pages == 0
@@ -62,21 +65,21 @@ defmodule VoxelRegion.RefinedCompactWorldTest do
     end)
 
     assert :ok = World.canonical_snapshot_and_subscribe(world, @box, self(), :collision, true)
-    assert_receive {:canonical_snapshot, :collision, %{transaction_seq: 1, chunks: chunks}}, 30_000
+    assert_receive {:canonical_snapshot, :collision, %{transaction_seq: 2, chunks: chunks}}, 30_000
     coord = CollisionSource.chunk_coord(@cell)
     old_chunk = Enum.find(chunks, &(&1.coord == coord))
     assert old_chunk == CollisionSource.capture(old_payload, coord)
     assert old_chunk.n == 128
 
-    assert {:ok, 2} = World.replace_prefab(world, {1, 0}, c.id)
-    assert_receive {:canonical_delta, %{transaction_seq: 2, chunks: []}}, 30_000
+    assert {:ok, 3} = World.prefab_intent(world,c.actor,:voxel_prefab_replace_v1,%{instance_id: {2,0}, definition_id: c.id, client_intent_seq: 2})
+    assert_receive {:canonical_delta, %{transaction_seq: 3, chunks: []}}, 30_000
     assert [%{slots: slots}] = World.material_snapshot(world, [], [@cell]).probe_occupancy
     assert Enum.sort(Enum.map(slots, &{&1.material, &1.count, &1.instance})) ==
-      [{11, 17, [2, 0]}, {19, 16, [2, 0]}]
+      [{11, 17, [3, 0]}, {19, 16, [3, 0]}]
 
-    assert {:ok, 3} = World.prefab_intent(world, c.actor, :voxel_prefab_remove_v1,
-      %{instance_id: {2, 0}, client_intent_seq: 1})
-    assert_receive {:canonical_delta, %{transaction_seq: 3, chunks: [new_chunk]}}, 30_000
+    assert {:ok, 4} = World.prefab_intent(world, c.actor, :voxel_prefab_remove_v1,
+      %{instance_id: {3, 0}, client_intent_seq: 3})
+    assert_receive {:canonical_delta, %{transaction_seq: 4, chunks: [new_chunk]}}, 30_000
     assert new_chunk.coord == coord
     assert new_chunk.n == 16
     assert new_chunk.cells == :binary.copy(<<0>>, 16 * 16 * 16)
@@ -113,16 +116,17 @@ defmodule VoxelRegion.RefinedCompactWorldTest do
   end
 
   defp read_first(world, :http), do: serve(world)
-  defp read_first(world, :replica) do
-    replica = start_supervised!({Replica, authority_ref: world, l0_box: @box, name: nil})
-    assert :ok = Replica.canonical_snapshot_and_subscribe(replica, @box, self(), :replica, false)
-    assert_receive {:canonical_snapshot, :replica, %{transaction_seq: 1, regions: [{@region, bytes}]}}, 30_000
-    stop_supervised!(Replica)
+  defp read_first(world, :collision_reader) do
+    reader = VoxelRegion.TestSupport.reader()
+    assert :ok = World.canonical_snapshot_and_subscribe(world, @box, reader, :collision_reader, true)
+    assert_receive {^reader, {:canonical_snapshot, :collision_reader, %{transaction_seq: 2, regions: [{@region, bytes}],chunks: chunks}}}, 30_000
+    assert chunks != []
+    VoxelRegion.TestSupport.stop_reader(world,reader)
     bytes
   end
   defp read_first(world, :feed) do
     assert :ok = World.canonical_snapshot_and_subscribe(world, @box, self(), :feed, false)
-    assert_receive {:canonical_snapshot, :feed, %{transaction_seq: 1, regions: [{@region, bytes}]}}, 30_000
+    assert_receive {:canonical_snapshot, :feed, %{transaction_seq: 2, regions: [{@region, bytes}]}}, 30_000
     bytes
   end
   defp serve(world) do

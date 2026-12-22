@@ -1,7 +1,7 @@
 defmodule VoxelRegion.LazyPayloadCacheTest do
   use ExUnit.Case, async: false
   alias MmoContracts.Voxel.{Codec, Payload}
-  alias VoxelRegion.{Replica, World}
+  alias VoxelRegion.World
   alias VoxelRegion.TestSupport.{Log, Source}
 
   defmodule FailingSource do
@@ -48,20 +48,19 @@ defmodule VoxelRegion.LazyPayloadCacheTest do
     assert Payload.material(current, Payload.local(current.region, {2, 2, 2})) == 11
   end
 
-  test "Replica receives the current full region and unchanged prefab suffix at the commit sequence", c do
+  test "canonical feed receives the current full region and unchanged prefab suffix at the commit sequence", c do
     assert {:ok, 1} = World.place_prefab(c.world, c.id, {8, 8, 16}, 0)
     assert {:ok, before} = Payload.decode(serve(c.world, 0, {0, 0, 0}))
     assert map_size(before.refined) == 1
     assert Map.keys(before.instances) == [{1, 0}]
     box = {{0, 0, 0}, {1, 1, 1}}
-    replica = start_supervised!({Replica, authority_ref: c.world, l0_box: box, name: nil})
-    assert :ok = Replica.canonical_snapshot_and_subscribe(replica, box, self(), :before, false)
+    assert :ok = World.canonical_snapshot_and_subscribe(c.world, box, self(), :before, false)
     assert_receive {:canonical_snapshot, :before, %{transaction_seq: 1}}
 
     assert {:ok, 2} = World.apply_edits(c.world, [{{1, 1, 3}, 11}])
     assert_receive {:canonical_delta, %{transaction_seq: 2, transaction: txn}}
     assert Enum.any?(txn.entries, &Map.has_key?(&1, :structure))
-    assert :ok = Replica.canonical_snapshot_and_subscribe(replica, box, self(), :after, false)
+    assert :ok = World.canonical_snapshot_and_subscribe(c.world, box, self(), :after, false)
     assert_receive {:canonical_snapshot, :after, %{transaction_seq: 2, regions: [{{0, 0, 0}, bytes}]}}
     assert {:ok, %{seq: 2}} = Codec.decode_payload_header(bytes)
     assert bytes == serve(c.world, 0, {0, 0, 0})

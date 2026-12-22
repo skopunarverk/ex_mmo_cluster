@@ -64,7 +64,7 @@ defmodule VoxelRegion.ClimateZoneWorldTest do
     dir = Path.join(c.root, "#{name}")
     File.mkdir_p!(dir)
     File.write!(Path.join(dir, "natural.term"), :erlang.term_to_binary(Map.new(natural)))
-    opts = Keyword.merge([source: NaturalSource, log: Log, root: dir, observer: self(), name: nil,
+    opts = Keyword.merge([world_profile: VoxelRegion.TestSupport.isolated_profile(), source: NaturalSource, log: Log, root: dir, observer: self(), name: nil,
       property_catalog_path: Path.join(c.root, "properties.json")], opts)
     start_supervised!({World, opts}, id: name)
   end
@@ -98,7 +98,10 @@ defmodule VoxelRegion.ClimateZoneWorldTest do
 
   # 冻结样本：去掉事务序号，按键排序的属性行 + 热账（不含配置）。
   defp digest(s) do
-    rows = s.damage |> Enum.sort() |> Enum.map(fn {k, r} -> {k, Map.drop(r, [:seq, :request_id])} end)
+    path = Path.join([@fixtures, "combustion", @catalog <> ".json"])
+    identity = {VoxelRegion.TestSupport.catalog_digest(path), Base.decode16!(@catalog, case: :lower)}
+    assert VoxelRegion.Damage.load(path).source_digest == elem(identity,1)
+    rows = s.damage |> Enum.sort() |> Enum.map(fn {k, r} -> {k, Map.drop(VoxelRegion.TestSupport.historical_row(r, identity), [:seq, :request_id])} end)
     ledger = Map.drop(s.thermal, [:sources])
     Base.encode16(:crypto.hash(:sha256, :erlang.term_to_binary({rows, ledger}, [:deterministic])), case: :lower)
   end

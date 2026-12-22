@@ -109,7 +109,7 @@ defmodule VoxelRegion.World.AttachmentOps do
       :ok ->
         state = Log.remember_entry(state, txn)
         Observation.fanout(state, txn)
-        Observation.fanout_canonical(state, txn, [], keys, before)
+        state = Observation.fanout_canonical(state, txn, [], keys, before)
 
         Logger.info(
           "voxel_attachment seq=#{state.seq} changed_slots=#{length(slots)} total=#{map_size(state.attachments)}"

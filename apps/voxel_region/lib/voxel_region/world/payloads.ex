@@ -324,12 +324,14 @@ defmodule VoxelRegion.World.Payloads do
   defp encode_input({:encode, payload, overrides, seq, cv}, limit) do
     started = System.monotonic_time(:microsecond)
 
+    # 同一缓存键只用一种编码器。Codec 的前缀预算仅适用于它自己的压缩流。
+    native = payload.level > 0
     encoded =
-      if limit == :infinity do
+      if native or limit == :infinity do
         {payload, overrides} = patch_terrain_fast(payload, overrides)
         {raw_iodata, version} = Payload.encode_iodata(payload, overrides, seq, cv)
 
-        if payload.level > 0 or map_size(payload.structure) > 0 or map_size(payload.liquid_units) > 0 do
+        if native do
           {raw_bytes, hash, compressed} =
             VoxelRegion.ProjectionNative.zlib_md5_iodata(
               raw_iodata,
@@ -355,6 +357,7 @@ defmodule VoxelRegion.World.Payloads do
       end
 
     case encoded do
+      {:ok, bytes} when is_integer(limit) and byte_size(bytes) >= limit -> :not_smaller
       {:ok, bytes} ->
         {:ok, header} = Codec.decode_payload_header(bytes)
         Logger.info("voxel_payload_encode pid=#{inspect(self())} seq=#{seq} level=#{payload.level} region=#{inspect(payload.region)} " <>

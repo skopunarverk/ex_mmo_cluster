@@ -238,7 +238,7 @@ defmodule VoxelRegion.World.Beacons do
       :ok ->
         next = Log.remember_entry(next, txn)
         Observation.fanout(next, txn)
-        Observation.fanout_canonical(next, txn, [], [], before)
+        next = Observation.fanout_canonical(next, txn, [], [], before)
         {:reply, {:ok, receipt || next.seq}, next}
 
       {:error, reason} ->

@@ -44,7 +44,7 @@ defmodule VoxelRegion.LiquidWorldTest do
       |> Map.put("liquid",%{"step_seconds"=>context[:cadence] || 3600,"gravity_units_per_step"=>@transfer,"side_units_per_step"=>div(@capacity,16),"side_threshold_units"=>context[:head] || 0})
     File.write!(catalog,Jason.encode!(data))
     prefab=Path.join(root,"prefabs"); File.mkdir_p!(prefab)
-    opts=[source: if(context[:legacy_water],do: LegacySource,else: Source),missing: context[:missing] || false,log: if(context[:database], do: VoxelRegion.OverlayLog.Db, else: Log),root: root,observer: self(),property_catalog_path: catalog,
+    opts=[world_profile: VoxelRegion.TestSupport.isolated_profile(), source: if(context[:legacy_water],do: LegacySource,else: Source),missing: context[:missing] || false,log: if(context[:database], do: VoxelRegion.OverlayLog.Db, else: Log),root: root,observer: self(),property_catalog_path: catalog,
       prefab_catalog_path: prefab,name: nil,production_materials: [19,21],liquid_bounds: context[:bounds] || {{62,0,1},{66,4,4}}]
     w=start_supervised!({World,opts})
     if context[:simulation] do
@@ -118,16 +118,16 @@ defmodule VoxelRegion.LiquidWorldTest do
     assert {:ok, _} = World.liquid_experiment(c.w, supply)
     assert :ok = World.canonical_snapshot_and_subscribe(c.w, {{0,0,0},{2,1,1}}, self(), :fall, false)
     assert_receive {:canonical_snapshot, :fall, snapshot}
-    replica = start_supervised!({VoxelRegion.Replica, authority_ref: c.w, l0_box: {{0,0,0},{2,1,1}}, name: nil})
-    assert :ok = VoxelRegion.Replica.canonical_snapshot_and_subscribe(replica, {{0,0,0},{1,1,1}}, self(), :replica_fall, false)
-    assert_receive {:canonical_snapshot, :replica_fall, _}
+    reader = VoxelRegion.TestSupport.reader()
+    assert :ok = World.canonical_snapshot_and_subscribe(c.w, {{0,0,0},{1,1,1}}, reader, :reader_fall, false)
+    assert_receive {^reader, {:canonical_snapshot, :reader_fall, _}}
     for _ <- 1..4 do
       tick(c.w)
       assert_receive {:canonical_delta, delta}
       assert delta.transaction.liquid_falls == %{material: 21, transfers: [{{63,0,2},@transfer}]}
-      assert_receive {:canonical_delta, replica_delta}
-      assert replica_delta.transaction_seq == delta.transaction_seq
-      assert replica_delta.transaction.liquid_falls == delta.transaction.liquid_falls
+      assert_receive {^reader, {:canonical_delta, reader_delta}}
+      assert reader_delta.transaction_seq == delta.transaction_seq
+      assert reader_delta.transaction.liquid_falls == delta.transaction.liquid_falls
       assert Enum.sum(Map.values(quantities(c.w))) == @capacity
     end
     before = World.seq(c.w)
@@ -137,16 +137,18 @@ defmodule VoxelRegion.LiquidWorldTest do
     assert clear.transaction.entries == []
     assert clear.chunks == []
     assert clear.transaction.liquid_falls == %{material: 21, transfers: []}
-    assert_receive {:canonical_delta, replica_clear}
-    assert replica_clear.transaction.liquid_falls == clear.transaction.liquid_falls
-    assert Enum.all?(VoxelRegion.Replica.canonical_deltas_after(replica, snapshot.transaction_seq),
-      &(not Map.has_key?(&1.transaction, :liquid_falls)))
+    assert_receive {^reader, {:canonical_delta, reader_clear}}
+    assert reader_clear.transaction.liquid_falls == clear.transaction.liquid_falls
+    history = World.canonical_deltas_after(c.w, snapshot.transaction_seq)
+    assert Enum.map(history, & &1.transaction_seq) == Enum.to_list((snapshot.transaction_seq+1)..clear.transaction_seq)
     assert World.liquid_activity(c.w) == %{active_cells: 0, scheduled: false}
     tick(c.w)
     assert World.seq(c.w) == before + 1
     refute_receive {:canonical_delta, _}
+    refute_received {^reader, {:canonical_delta, _}}
     assert Enum.all?(World.entries_after(c.w, 0), &(not Map.has_key?(&1, :liquid_falls)))
-    stop_supervised!(VoxelRegion.Replica)
+    VoxelRegion.TestSupport.stop_reader(c.w, reader)
+    assert Enum.all?(history, &(not Map.has_key?(&1.transaction, :liquid_falls)))
     stop_supervised!(World)
     w = start_supervised!({World, c.opts})
     assert World.seq(w) == before + 1

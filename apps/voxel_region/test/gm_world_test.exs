@@ -21,7 +21,7 @@ defmodule VoxelRegion.GmWorldTest do
       |> Map.put("liquid", %{"step_seconds" => 3600, "gravity_units_per_step" => div(@cap, 4),
         "side_units_per_step" => div(@cap, 16), "side_threshold_units" => div(@cap, 8)})
     File.write!(catalog, Jason.encode!(data))
-    opts = [source: Source, log: Log, root: root, observer: self(), name: nil, property_catalog_path: catalog,
+    opts = [world_profile: VoxelRegion.TestSupport.isolated_profile(), source: Source, log: Log, root: root, observer: self(), name: nil, property_catalog_path: catalog,
       prefab_catalog_path: Path.join(root, "prefabs"), production_materials: [11, 19, 21],
       liquid_bounds: Map.get(context, :bounds, {{0, 0, 0}, {8, 8, 8}}), gm_tools: Map.get(context, :gm, true)]
     opts = if context[:recolor] do

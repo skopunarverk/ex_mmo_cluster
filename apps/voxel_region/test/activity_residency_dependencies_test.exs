@@ -152,7 +152,8 @@ defmodule VoxelRegion.ActivityResidencyDependenciesTest do
     actor = %{eye: {128.0, 65.0, -64.0}, feet: {128.0, 1.0, -64.0}}
     # 射程取目录 v5 的 `limits.range_m`（魔法 v2 切片 3）。
     state = %{magic: %{limits: %{range_m: 2.0}}, pending_casts: %{1 => %{actor: actor, request: %{action: 1}}}, thermal: nil}
-    assert {:ok, {keys, [], []}} = Casting.residency_dependencies(state)
+    assert {:ok, {[], keys, []}} = Casting.residency_dependencies(state)
+    assert Enum.sort(keys) == for x <- 1..2, y <- 0..1, z <- -2..-1, do: {0, {x,y,z}}
     assert {0, {2, 0, -1}} in keys
     assert {0, {1, 1, -2}} in keys
   end

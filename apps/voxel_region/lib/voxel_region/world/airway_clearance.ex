@@ -179,7 +179,7 @@ defmodule VoxelRegion.World.AirwayClearance do
         :ok ->
           next = Log.remember_entry(next, txn)
           Observation.fanout(next, txn)
-          Observation.fanout_canonical(next, txn, [], [], before)
+          next = Observation.fanout_canonical(next, txn, [], [], before)
 
           Logger.info(
             "floating_island_airway_cleared island=#{island.id} step=#{step} anchor=#{inspect(anchor)} " <>

@@ -42,7 +42,7 @@ defmodule VoxelRegion.SwitchMaterialTest do
     unless File.exists?(catalog), do: File.cp!(Path.join(@fixtures, digest <> ".json"), catalog)
     env = Path.join(root, "environment.json")
     File.cp!(Path.join(@fixtures, "environment-radiation.json"), env)
-    w = start_supervised!({World, [source: Source, log: Log, root: root, observer: self(), name: nil,
+    w = start_supervised!({World, [world_profile: VoxelRegion.TestSupport.isolated_profile(), source: Source, log: Log, root: root, observer: self(), name: nil,
       property_catalog_path: catalog, thermal_environment_path: env, production_materials: @materials]}, id: name)
     {w, root}
   end

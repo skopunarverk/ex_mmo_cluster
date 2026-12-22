@@ -1,12 +1,12 @@
 defmodule VoxelRegion.R5RecoveryPgTest do
   @moduledoc """
-  只测试：R5 的隔离 PostgreSQL 联合恢复与真实 60 秒 Replica 历史窗口。
-  空气 Source 只替换不可变基底；World、页存储、Replica、物理内核和发布/回放走正式实现。
-  WorldClock 只控制物理 timer 运输，便于在同一完成前沿精确比较；Replica 保留仍使用默认真实 60 秒。
+  只测试：R5 的隔离 PostgreSQL 联合恢复与canonical 发布前缀。
+  空气 Source 只替换不可变基底；World、页存储、订阅、物理内核和发布/回放走正式实现。
+  WorldClock 只控制物理 timer 运输，便于在同一完成前沿精确比较。
   """
   use ExUnit.Case, async: false
   alias DataService.Voxel.{OverlayLogStore, PageStore}
-  alias VoxelRegion.{Damage, OverlayLog, Prefab, Replica, TestSupport, World}
+  alias VoxelRegion.{Damage, OverlayLog, Prefab, TestSupport, World}
   alias VoxelRegion.TestSupport.{Source, WorldClock}
   alias VoxelRegion.World.Pages
 
@@ -90,7 +90,7 @@ defmodule VoxelRegion.R5RecoveryPgTest do
         "side_units_per_step" => div(@cap, 16), "side_threshold_units" => div(@cap, 8)})
     File.write!(catalog, Jason.encode!(data))
     clock = start_supervised!({WorldClock, 0})
-    opts = [source: Source, log: MeasuredDb, root: root, observer: self(), name: nil,
+    opts = [world_profile: VoxelRegion.TestSupport.isolated_profile(), source: Source, log: MeasuredDb, root: root, observer: self(), name: nil,
       clock: {WorldClock, clock}, property_catalog_path: catalog, prefab_catalog_path: prefabs,
       production_materials: [11, 19, 21], liquid_bounds: {{62, 0, 0}, {68, 16, 5}},
       page_write_budget: @budget]
@@ -132,7 +132,7 @@ defmodule VoxelRegion.R5RecoveryPgTest do
     assert PageStore.prefix(@cv) == prefix
 
     # 正式后缀查询按seq/ordinal一次读取，无64笔或256笔边界。
-    # 四笔分别覆盖全局账、同格两次有序覆盖、仅在后缀创建的新身份；不借后缀补写已发布旧整件。
+    # 本场景角色账随本地 World 提交，空间日志仍走真实 PG。四笔分别覆盖全局账、同格两次有序覆盖、仅在后缀创建的新身份；不借后缀补写已发布旧整件。
     assert {:ok, _} = World.material_supply(world, 1001, "r5-suffix", %{11 => 1})
     assert {:ok, _} = World.apply_edit(world, {4, 2, 4}, 11)
     assert {:ok, _} = World.apply_edit(world, {4, 2, 4}, 19)
@@ -184,18 +184,19 @@ defmodule VoxelRegion.R5RecoveryPgTest do
       activity_advanced: true, database: database_counts()})
   end
 
-  # 慢层（单项 ≥ 45 s）：实测约 62 s（等满默认 60 s Replica 保留）（WSL +S 2:2）。
+  # 慢层：保留真实 PG 写锁与连续一分钟的发布后内存观测。
   @tag :slow
   @tag :r5_retention
   @tag timeout: 110_000
-  test "真实 PG 发布锁阻塞、接纳恢复与默认 60 秒 Replica 保留内存", c do
+  test "真实 PG 发布锁阻塞、接纳恢复、canonical 发布后缀与读者内存", c do
     opts = Keyword.put(c.opts, :persist_backlog, %{suffix_txns: {3, 6, 9}})
     world = start_world(opts, "slow_writer_initial")
     install_activity(world, c)
     assert :ok = World.compact(world)
     baseline = World.seq(world)
-    replica = start_supervised!({Replica, authority_ref: world, l0_box: {{0, 0, 0}, {2, 1, 1}}, name: nil})
-    assert Replica.seq(replica) == baseline
+    reader = TestSupport.reader()
+    assert :ok = World.canonical_snapshot_and_subscribe(world, {{0,0,0},{2,1,1}},reader,:baseline,false)
+    assert_receive {^reader,{:canonical_snapshot,:baseline,%{transaction_seq: ^baseline}}},5000
     drain_publish_notifications()
     owner = self()
     blocker = Task.async(fn ->
@@ -229,7 +230,7 @@ defmodule VoxelRegion.R5RecoveryPgTest do
       assert observe(world) == before
       stats = World.stats(world)
       assert stats.inflight_bytes > 0 and stats.inflight_bytes <= @budget.inflight_bytes
-      record(%{event: "pg_writeback_blocked", stats: stat_fields(stats), memory: memory(world, replica, writer)})
+      record(%{event: "pg_writeback_blocked", stats: stat_fields(stats), memory: memory(world, reader, writer)})
       compact
     after
       send(lock_owner, :release_pg)
@@ -245,40 +246,24 @@ defmodule VoxelRegion.R5RecoveryPgTest do
     end)
     assert :ok = World.compact(world)
     retention_baseline = World.seq(world)
-    await(fn -> Replica.seq(replica) == retention_baseline end)
-    # 先等慢写回及其欠账全部发布；随后独立核对两个明确切点之间的尾段，旧通知不能被误当作提前退休。
-    for x <- [14, 15], do: assert({:ok, _} = World.apply_edit(world, {x, 2, 4}, 19))
-    assert :ok = World.compact(world)
-    first = World.seq(world)
-    first_at = System.monotonic_time(:millisecond)
-    await(fn -> Replica.seq(replica) == first end)
-    earlier = Replica.canonical_deltas_after(replica, retention_baseline)
-    assert length(earlier) == 2
-    # 两个发布确认至少隔一秒，确保观察默认窗口对两个切点的自然退休，而非同毫秒合并。
-    Process.send_after(self(), :r5_second_cut_due, max(first_at + 1_000 - System.monotonic_time(:millisecond), 0))
-    assert_receive :r5_second_cut_due, 2_000
-    assert {:ok, later_seq} = World.apply_edit(world, {13, 2, 4}, 19)
-    assert :ok = World.compact(world)
-    second_at = System.monotonic_time(:millisecond)
-    await(fn -> Replica.seq(replica) == later_seq end)
-    all = Replica.canonical_deltas_after(replica, retention_baseline)
-    later = Replica.canonical_deltas_after(replica, first)
-    assert Enum.map(later, & &1.transaction_seq) == [later_seq]
-    assert length(all) == length(earlier) + 1
-    retained_before = Replica.stats(replica).retained_deltas
-    record(%{event: "replica_retention_begin", baseline: retention_baseline, first: first, last: later_seq,
-      first_at_ms: first_at, second_at_ms: second_at, checked_tail_deltas: length(all),
-      retained_deltas: retained_before, memory: memory(world, replica)})
-    sample_retention(world, replica, first_at + 59_000)
-    assert Replica.canonical_deltas_after(replica, retention_baseline) == all
-    await(fn -> Replica.stats(replica).baseline_seq >= first end, 8_000)
-    elapsed = System.monotonic_time(:millisecond) - second_at
-    assert elapsed >= 60_000 - 100
-    assert Replica.canonical_deltas_after(replica, first) == later
-    assert Replica.canonical_deltas_after(replica, first - 1) == {:error, :before_replica_snapshot}
-    assert Replica.stats(replica).retained_deltas == 1
-    record(%{event: "replica_retention_pass", elapsed_since_second_ms: elapsed,
-      retained_before: retained_before, retained_after: 1, memory: memory(world, replica), database: database_counts()})
+    assert_receive {^reader,{:canonical_delta,%{transaction_seq: ^retention_baseline}}},5000
+    for {base,xs} <- [{retention_baseline,[14,15]},{retention_baseline+2,[13]}] do
+      seqs = for x <- xs do
+        assert {:ok, seq} = World.apply_edit(world,{x,2,4},19)
+        assert_receive {^reader,{:canonical_delta,%{transaction_seq: ^seq}}},5000
+        seq
+      end
+      assert Enum.map(World.canonical_deltas_after(world,base), & &1.transaction_seq) == seqs
+      assert :ok = World.compact(world)
+      assert World.canonical_deltas_after(world,base) == {:error,:before_world_prefix}
+      assert World.entries_after(world,base) == {:error,:cursor_expired}
+      assert World.canonical_deltas_after(world,List.last(seqs)) == []
+      assert World.entries_after(world,List.last(seqs)) == []
+    end
+    sample_retention(world,reader,System.monotonic_time(:millisecond)+60_000)
+    assert World.canonical_deltas_after(world,retention_baseline) == {:error,:before_world_prefix}
+    record(%{event: "canonical_retention_pass", memory: memory(world, reader), database: database_counts()})
+    TestSupport.stop_reader(world,reader)
   end
 
   defp install_activity(world, c) do
@@ -313,17 +298,17 @@ defmodule VoxelRegion.R5RecoveryPgTest do
     :persist_level, :persist_paused, :frozen_ms, :inflight_bytes, :inflight_batches, :pending_unit_bytes,
     :write_batch_limit_bytes, :write_inflight_limit_bytes, :retained_transactions])
   defp process_memory(pid), do: Process.info(pid, [:memory, :heap_size, :total_heap_size, :message_queue_len, :reductions]) |> Map.new()
-  defp memory(world, replica, writer \\ nil) do
-    %{world: process_memory(world), replica: process_memory(replica),
-      writer: if(writer, do: process_memory(writer), else: nil), replica_stats: Map.delete(Replica.stats(replica), :authority_ref)}
+  defp memory(world, reader, writer \\ nil) do
+    %{world: process_memory(world), reader: process_memory(reader),
+      writer: if(writer, do: process_memory(writer), else: nil), published_seq: World.stats(world).published_seq}
   end
 
-  defp sample_retention(world, replica, deadline) do
-    record(%{event: "replica_retention_sample", memory: memory(world, replica)})
+  defp sample_retention(world, reader, deadline) do
+    record(%{event: "reader_retention_sample", memory: memory(world, reader)})
     now = System.monotonic_time(:millisecond)
     if now < deadline do
       receive do after min(1_000, deadline - now) -> :ok end
-      sample_retention(world, replica, deadline)
+      sample_retention(world, reader, deadline)
     end
   end
 

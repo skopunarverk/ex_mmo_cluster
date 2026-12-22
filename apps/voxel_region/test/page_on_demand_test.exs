@@ -87,10 +87,14 @@ defmodule VoxelRegion.PageOnDemandTest do
 
     def read(state, level, region) do
       case :persistent_term.get(__MODULE__, nil) do
-        {observer, world} when world != self() ->
+        {observer, world} when world != self() and level == 0 and region == {1,0,0} ->
           :persistent_term.erase(__MODULE__)
           send(observer, {:holding_source, self()})
-          receive do: (:continue -> :ok)
+          receive do
+            :continue -> :ok
+          after
+            10_000 -> raise "快照读源未释放"
+          end
         _ -> :ok
       end
       VoxelRegion.TestSupport.Source.read(state, level, region)
@@ -314,16 +318,19 @@ defmodule VoxelRegion.PageOnDemandTest do
       on_exit(fn -> Process.exit(caller, :kill); Process.exit(subscriber, :kill) end)
       assert_receive {:shared_read, reader, ^key}, 5_000
       assert Enum.any?(:sys.get_state(w).page_load.callers, fn {{pid, _}, _} -> pid == caller end)
-      # 首页读取闸确保请求尚未接纳；source闸随后只阻塞真正发送进程。
+      # 首页读取闸确保请求尚未接纳；source 闸随后只阻塞指定区域的读者。
       GateSource.hold(self(), w)
       send(reader, :continue)
-      assert_receive {:holding_source, feed}, 5_000
+      assert_receive {:holding_source, source_reader}, 5_000
+      on_exit(fn -> send(source_reader,:continue) end)
       state = :sys.get_state(w)
       assert state.page_load.tasks == %{} and state.page_load.callers == %{}
       assert map_size(state.canonical_snapshots) == 1
-      assert state.canonical_feeds[subscriber] == feed
+      feed = Map.fetch!(state.canonical_feeds, subscriber)
+      assert Process.alive?(feed)
+      assert [%{subscriber: ^subscriber, feed: ^feed}] = Map.values(state.canonical_snapshots)
       if mode == :caller_exit, do: Process.exit(caller, :kill)
-      send(feed, :continue)
+      send(source_reader, :continue)
       assert_receive {:received_snapshot, ^request, snapshot}, 5_000
       assert snapshot.transaction_seq == World.seq(w)
       if mode == :reply do

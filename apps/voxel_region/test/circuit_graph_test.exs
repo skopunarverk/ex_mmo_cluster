@@ -14,7 +14,7 @@ defmodule VoxelRegion.CircuitGraphTest do
     empty = for x <- 60..66, y <- -2..2, z <- -2..2, into: %{}, do: {{0, {x, y, z}}, {0, 0}}
     %{seq: 1, resident: MapSet.new([{0, {0, 0, 0}}]),
       overlay: empty |> Map.put({0, {63, 0, 0}}, {43, 0}) |> Map.put({0, {64, 0, 0}}, {24, 0}),
-      refined: %{}, epochs: %{}, macro_owners: %{}, liquid_units: %{}, attachments: %{slot => {7, 24}},
+      instances: %{}, refined: %{}, epochs: %{}, macro_owners: %{}, liquid_units: %{}, attachments: %{slot => {7, 24}},
       protection: Protection.new(), damage: %{Damage.key(seed) => Map.put(seed, :temperature_kelvin, 310.0)},
       properties: %{materials: %{0 => %{}, 24 => %{"electrical_conductivity" => 10.0},
         43 => %{"electrical_conductivity" => 2.0, "seebeck_v_per_k" => 0.05}}},

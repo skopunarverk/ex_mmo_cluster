@@ -257,11 +257,10 @@ defmodule VoxelRegion.CollisionCompactTest do
     %{
       seq: 0,
       canonical_subs: %{self() => {{-1, 0, -1}, {0, 1, 0}}},
-      replica_subs: %{},
       overlay: %{},
       decoded: %{{0, region} => payload},
       region_bases: %{},
-      refined: %{},
+      instances: %{}, refined: %{},
       refined_owners: %{},
       refined_regions: %{},
       liquid_units: %{},
@@ -295,24 +294,28 @@ defmodule VoxelRegion.CollisionCompactTest do
       result =
         receive do
           {:result, ^worker, result} -> result
+          {:DOWN, ^monitor, :process, ^worker, reason} -> flunk("碰撞投影失败 #{inspect(reason)}")
         after
           5_000 -> flunk("碰撞纯投影没有完成")
         end
 
       marker = :trace.delivered(session, worker)
-      {result, drain_reads(worker, mfa, marker, 0)}
-    after
+      output = {result, drain_reads(worker, mfa, marker, 0)}
       :trace.process(session, worker, false, [:call, :arity])
       assert :trace.function(session, mfa, false, [:local]) == 1
       assert :trace.info(session, worker, :flags) == {:flags, []}
       assert :trace.info(session, mfa, :traced) == {:traced, false}
       marker = :trace.delivered(session, worker)
       assert drain_reads(worker, mfa, marker, 0) == 0
+      output
+    after
       assert :trace.session_destroy(session)
-      assert :trace.session_info(worker) == []
       assert :trace.session_info(:all) == sessions
+      if Process.alive?(worker) do
+      assert :trace.session_info(worker) == []
       send(worker, :stop)
       assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}
+      end
     end
   end
 

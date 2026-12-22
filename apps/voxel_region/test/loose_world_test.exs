@@ -45,6 +45,7 @@ defmodule VoxelRegion.LooseWorldTest do
       property_catalog_path: catalog, thermal_environment_path: env, prefab_catalog_path: Path.join(root, "prefabs"),
       production_materials: [@sand, @stone, @coal, @ore, @copper, @water],
       liquid_bounds: context[:bounds] || {{0, 0, 0}, {8, 8, 8}}]
+    opts = if context[:local_assets], do: Keyword.put(opts, :world_profile, VoxelRegion.TestSupport.isolated_profile()), else: opts
     w = start_supervised!({World, opts})
     :ok = VoxelRegion.TestSupport.activate_simulation(w, opts[:liquid_bounds])
     actor = %{cid: 1001, gate: self(), identity: :loose, refresh: &Actor.tool_context/2,
@@ -163,7 +164,8 @@ defmodule VoxelRegion.LooseWorldTest do
   test "catalog: loose threshold is validated, may be added or tuned online, never withdrawn" do
     old = Damage.load(Path.join(@fixtures, @published <> ".json"))
     loose = Damage.load(Path.join(@fixtures, @loose <> ".json"))
-    assert Base.encode16(loose.digest, case: :lower) == @loose
+    assert loose.digest == :crypto.hash(:sha256, loose.raw_bytes)
+    assert Base.encode16(loose.source_digest, case: :lower) == @loose
     assert loose.materials[@sand]["loose_threshold_units"] == div(@cap * 5, 8)
     assert loose.materials[@ore]["loose_threshold_units"] == div(@cap * 6, 8)
     assert ParameterEvolution.compatible?(old, loose)
@@ -211,6 +213,7 @@ defmodule VoxelRegion.LooseWorldTest do
   end
 
   @tag bounds: {{0, 0, 0}, {9, 5, 9}}
+  @tag :local_assets
   test "a column poured at one cell spreads to the rest criterion, conserves quantity and survives a cold restart", c do
     for _ <- 1..12 do
       assert {:ok, _} = pour(c, {4, 3, 4})

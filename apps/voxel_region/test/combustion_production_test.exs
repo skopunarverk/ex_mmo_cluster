@@ -39,7 +39,7 @@ defmodule VoxelRegion.CombustionProductionTest do
     File.cp!(Path.join(@fixtures, "environment.json"), env)
     prefabs = Path.join(root, "prefabs")
     File.mkdir_p!(prefabs)
-    opts = [source: Source, log: Log, root: root, observer: self(), name: nil,
+    opts = [world_profile: VoxelRegion.TestSupport.isolated_profile(), source: Source, log: Log, root: root, observer: self(), name: nil,
       property_catalog_path: catalog, thermal_environment_path: env, prefab_catalog_path: prefabs,
       production_materials: [@clay, @stone, @coal, @wood]]
     w = start_supervised!({World, opts})
@@ -230,7 +230,7 @@ defmodule VoxelRegion.CombustionProductionTest do
     burnt = run_until(w, &(&1.thermal.elapsed_s - lit.thermal.elapsed_s >= 1.0))
 
     assert :ok = World.publish_parameters(w, c.path, burnt.property_digest)
-    new_digest = Base.decode16!(@digest, case: :lower)
+    new_digest = VoxelRegion.TestSupport.catalog_digest(c.path)
     # 发布事务之前的最后一行与发布事务中的同一行对照（后台定时提交不影响这一对）。
     {previous, published} =
       World.entries_after(w, lit.seq)
@@ -267,6 +267,7 @@ defmodule VoxelRegion.CombustionProductionTest do
 
   test "夹具即 UE 发布字节：文件名等于内容 sha256", c do
     assert Base.encode16(:crypto.hash(:sha256, File.read!(c.path)), case: :lower) == @digest
-    assert Damage.load(c.path).digest == Base.decode16!(@digest, case: :lower)
+    assert Damage.load(c.path).digest == VoxelRegion.TestSupport.catalog_digest(c.path)
+    assert Damage.load(c.path).source_digest == Base.decode16!(@digest, case: :lower)
   end
 end

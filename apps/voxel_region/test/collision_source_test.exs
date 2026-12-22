@@ -213,8 +213,10 @@ defmodule VoxelRegion.CollisionSourceTest do
     File.cp!(VoxelRegion.TestSupport.catalog(), prop_path)
     env_path = Path.join([fixtures, "combustion", "environment-radiation.json"])
 
+    clock = start_supervised!({VoxelRegion.TestSupport.WorldClock, 0})
     opts = [
-      source: PreparingStore,
+      clock: {VoxelRegion.TestSupport.WorldClock, clock},
+      world_profile: VoxelRegion.TestSupport.isolated_profile(), source: PreparingStore,
       log: VoxelRegion.OverlayLog.File,
       root: root,
       manifest_path: Path.join(root, "manifest.json"),

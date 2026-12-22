@@ -5,7 +5,7 @@ defmodule VoxelRegion.MomentumSlice4bTest do
 
   - 契约：`docs/10-active/movement-sync/2026-12-03-momentum-slice4b-implementation.md`。
   - 层次：目录真值 / `Program` / `Cost` / `Structure` / `Structures` / `Observation` /
-    `PropertyObservation` / `Replica` / `MmoContracts.Voxel.Codec` 端到端状态流转验证。
+    `PropertyObservation` / `canonical 历史` / `MmoContracts.Voxel.Codec` 端到端状态流转验证。
   """
   use ExUnit.Case, async: true
   @moduletag :t0
@@ -120,9 +120,8 @@ defmodule VoxelRegion.MomentumSlice4bTest do
       anima: %{},
       pending_casts: %{},
       climate_zones: [],
-      canonical_subs: Keyword.get(opts, :canonical_subs, %{}),
+      canonical_deltas: [], canonical_subs: Keyword.get(opts, :canonical_subs, %{}),
       canonical_feeds: Keyword.get(opts, :canonical_feeds, %{}),
-      replica_subs: Keyword.get(opts, :replica_subs, %{}),
       published_contact_solids: Keyword.get(opts, :published_contact_solids, %{}),
       source: VoxelRegion.FileStore,
       source_state: %{},
@@ -259,7 +258,7 @@ defmodule VoxelRegion.MomentumSlice4bTest do
     end
   end
 
-  test "sky_lift_plate：初始静止 → 踩上 contact.pressure > 500 触发上升 SolidOp(:set)（vel={0,3,0}, Δt=2s）→ 离板降回并经 Replica 完整镜像",
+  test "sky_lift_plate：初始静止 → 踩上 contact.pressure > 500 触发上升 SolidOp(:set)（vel={0,3,0}, Δt=2s）→ 离板降回并经 canonical 历史 完整镜像",
        %{catalog: catalog} do
     clock_ref = FakeClock.new(10_000_000)
     clock = {FakeClock, clock_ref}
@@ -283,7 +282,6 @@ defmodule VoxelRegion.MomentumSlice4bTest do
         server_clock: clock,
         canonical_subs: %{self() => box},
         canonical_feeds: %{self() => self()},
-        replica_subs: %{self() => box},
         published_contact_solids: %{}
       )
 
@@ -293,8 +291,7 @@ defmodule VoxelRegion.MomentumSlice4bTest do
 
     assert_receive {:canonical_delta, %CanonicalDelta{solid_ops: [init_op]}}
 
-    assert_receive {:canonical_replica_delta, %CanonicalDelta{solid_ops: [^init_op]} = rep_init,
-                    []}
+    assert [%CanonicalDelta{solid_ops: [^init_op]} | _] = world0.canonical_deltas
 
     assert init_op.op == :set
     assert init_op.motion_kind == :linear
@@ -335,8 +332,7 @@ defmodule VoxelRegion.MomentumSlice4bTest do
 
     assert_receive {:canonical_delta, %CanonicalDelta{solid_ops: [rise_op]}}
 
-    assert_receive {:canonical_replica_delta, %CanonicalDelta{solid_ops: [^rise_op]} = rep_rise,
-                    []}
+    assert [%CanonicalDelta{solid_ops: [^rise_op]} | _] = world2.canonical_deltas
 
     assert rise_op.op == :set
     assert rise_op.seq == 600
@@ -364,39 +360,9 @@ defmodule VoxelRegion.MomentumSlice4bTest do
     assert {:ok, %CollisionApplied{solid_ops: [decoded_op]}} = Codec.decode_m1(wire_bin)
     assert decoded_op == rise_op
 
-    # Replica 镜像完整保留运动学字段
-    replica_state = %{
-      authority: self(),
-      monitor: make_ref(),
-      box: box,
-      cv: 1,
-      seq: 599,
-      baseline_seq: 599,
-      regions: %{{0, 0, 0} => <<>>},
-      chunks: %{},
-      solids: %{},
-      damage: %{},
-      property_context: nil,
-      epochs: %{},
-      food_receipts: %{},
-      protection: %{},
-      structures: %{},
-      casts: %{},
-      subscribers: %{self() => box},
-      deltas: [],
-      checkpoint_seq: 599,
-      update_payload_bytes: 0
-    }
-
-    {:noreply, rep1} =
-      VoxelRegion.Replica.handle_info({:canonical_replica_delta, rep_init, []}, replica_state)
-
-    {:noreply, rep2} =
-      VoxelRegion.Replica.handle_info({:canonical_replica_delta, rep_rise, []}, rep1)
-
-    assert rep2.solids[lift_id].motion_kind == :linear
-    assert rep2.solids[lift_id].vel_mps == rise_op.vel_mps
-    assert rep2.solids[lift_id].t1_us - rep2.solids[lift_id].t0_us == 2_000_000
+    assert world2.published_contact_solids[lift_id].motion_kind == :linear
+    assert world2.published_contact_solids[lift_id].vel_mps == rise_op.vel_mps
+    assert world2.published_contact_solids[lift_id].t1_us - world2.published_contact_solids[lift_id].t0_us == 2_000_000
 
     # Tick 3..5 停留 1.5 s 跨越冷却；Tick 6 离板（pressure 跌落至 0 < 100）→ 触发降回 target 0（vel={0, -3, 0}）
     world5 =

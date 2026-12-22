@@ -24,7 +24,7 @@ defmodule VoxelRegion.World.PassageGeometryTest do
       resident: :all,
       protection: Protection.new(),
       thermal: %{config: %{}},
-      refined: %{},
+      instances: %{}, refined: %{},
       overlay: %{},
       epochs: %{},
       macro_owners: %{},

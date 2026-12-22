@@ -13,7 +13,7 @@ defmodule VoxelRegion.FinePrefabWorldTest do
     root=Path.join(System.tmp_dir!(),"fine64-#{System.pid()}-#{System.unique_integer([:positive])}")
     File.mkdir_p!(root)
     on_exit(fn -> File.rm_rf!(root) end)
-    opts=[source: Source,log: VoxelRegion.TestSupport.Log,root: root,name: nil,observer: self(),property_catalog_path: Path.join(@path,"properties.json"),
+    opts=[world_profile: VoxelRegion.TestSupport.isolated_profile(), source: Source,log: VoxelRegion.TestSupport.Log,root: root,name: nil,observer: self(),property_catalog_path: Path.join(@path,"properties.json"),
       prefab_catalog_path: Path.join(@path,"prefabs"),gm_tools: true,production_materials: [11,19,21]]
     actor=%{cid: 1001,gate: self(),identity: :fine,eye: {2.0625,1.0625,0.0625},tick_us: 16667,refresh: &Actor.tool_context/2}
     %{w: start_supervised!({World,opts}),opts: opts,actor: Map.put(actor,:player,start_supervised!({Actor,actor}))}
@@ -77,16 +77,15 @@ defmodule VoxelRegion.FinePrefabWorldTest do
     assert {:ok,_}=World.place_prefab(c.w,@id,{0,128,2},0)
   end
 
-  test "只读 Replica 安装后像，末件墓碑清空", c do
+  test "只读 canonical feed 安装后像，末件墓碑清空", c do
     box={{0,0,0},{1,1,1}}
-    replica=start_supervised!({VoxelRegion.Replica,[name: nil,authority_ref: c.w,l0_box: box]})
     assert {:ok,_}=World.material_supply(c.w,1001,"replica",%{11=>20000})
     assert {:ok,n}=intent(c,1)
-    assert :ok=VoxelRegion.Replica.canonical_snapshot_and_subscribe(replica,box,self(),:rep,false)
+    assert :ok=World.canonical_snapshot_and_subscribe(c.w,box,self(),:rep,false)
     assert_receive {:canonical_snapshot,:rep,%{transaction_seq: ^n,regions: [{{0,0,0},<<"VXRF",_::binary>>}]}},5000
     assert {:ok,m}=remove(c,2,{n,0})
     assert_receive {:canonical_delta,%{transaction_seq: ^m,chunks: []}},5000
-    assert :ok=VoxelRegion.Replica.canonical_snapshot_and_subscribe(replica,box,self(),:clear,false)
+    assert :ok=World.canonical_snapshot_and_subscribe(c.w,box,self(),:clear,false)
     assert_receive {:canonical_snapshot,:clear,%{regions: [{{0,0,0},<<"VXR4",_::binary>>}]}},5000
   end
 

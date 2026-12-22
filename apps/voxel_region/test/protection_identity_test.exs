@@ -32,10 +32,12 @@ defmodule VoxelRegion.ProtectionIdentityTest do
     File.cp!(Path.join(@fixtures, @base <> ".json"), catalog)
     env = Path.join(root, "environment.json")
     File.cp!(Path.join(@fixtures, "environment-radiation.json"), env)
-    w = start_supervised!({World, Keyword.merge([source: Source, log: Log, root: root, observer: self(), name: nil,
+    identity = {VoxelRegion.TestSupport.catalog_digest(catalog), Base.decode16!(@base, case: :lower)}
+    assert VoxelRegion.Damage.load(catalog).source_digest == elem(identity,1)
+    w = start_supervised!({World, Keyword.merge([world_profile: VoxelRegion.TestSupport.isolated_profile(), source: Source, log: Log, root: root, observer: self(), name: nil,
       property_catalog_path: catalog, thermal_environment_path: env, production_materials: @materials], opts)}, id: name)
     {:ok, _} = World.material_supply(w, 1001, "fixture", Map.new(@materials, &{&1, 60_000_000}))
-    w
+    {w, identity}
   end
 
   defp next, do: System.unique_integer([:positive, :monotonic])
@@ -48,9 +50,9 @@ defmodule VoxelRegion.ProtectionIdentityTest do
   defp stamp(a, seq), do: Map.merge(a, %{received_us: seq * 1_000_000, clock_node: node()})
   defp observe(w), do: World.simulation_snapshot(w, [1001], {{-1, -1, -1}, {1, 1, 1}})
 
-  defp digest(s, base) do
+  defp digest(s, base, identity) do
     # 身份字段（纪元、附件 id、构件 owner）取自事务序号，随定时提交与额外作者事务平移；只比物理值与位置。
-    rows = s.property_states |> Enum.map(&Map.drop(&1, [:seq, :request_id, :incarnation, :owner])) |> Enum.sort()
+    rows = s.property_states |> Enum.map(&VoxelRegion.TestSupport.historical_row(&1, identity)) |> Enum.map(&Map.drop(&1, [:seq, :request_id, :incarnation, :owner])) |> Enum.sort()
     # 冷板撤下（R8-04 增量 2）后电路不再维护冷板的制冷／排热两本账（新世界里不出现这两个键）；比较不含它们。
     ledger = Map.drop(s.thermal_accounting, [:elapsed_s, :active, :circuit_cooling_j, :circuit_rejected_j])
     # R8-04 增量 3：格被移除时按移除格上的储能记移除账；没有蓄能石时该键为 0.0（主线里不出现），不属于物理值。
@@ -72,12 +74,12 @@ defmodule VoxelRegion.ProtectionIdentityTest do
   end
 
   # 每次手动提交后按相对模拟时刻记录摘要，直到 until 秒。
-  defp trace(w, t0, until, base \\ %{}, acc \\ %{}) do
+  defp trace(w, identity, t0, until, base \\ %{}, acc \\ %{}) do
     send(w, :thermal_commit)
     s = observe(w)
     t = s.thermal_accounting.elapsed_s - t0
-    acc = Map.put(acc, t, digest(s, base))
-    if t >= until, do: acc, else: trace(w, t0, until, base, acc)
+    acc = Map.put(acc, t, digest(s, base, identity))
+    if t >= until, do: acc, else: trace(w, identity, t0, until, base, acc)
   end
 
   # 时间原点取动作事务自身记录的模拟时刻，不受其前后插入的定时提交影响。
@@ -87,7 +89,7 @@ defmodule VoxelRegion.ProtectionIdentityTest do
   defp far(_w, false), do: :ok
 
   defp fire(c, name, far?) do
-    w = start(c, name)
+    {w, identity} = start(c, name)
     :ok = VoxelRegion.TestSupport.activate_simulation(w, {{0, 0, 0}, {6, 2, 5}})
     far(w, far?)
     {:ok, _} = World.apply_edits(w, (for x <- 0..5, z <- 0..4, do: {{x, 0, z}, 1}) ++ [{{2, 1, 2}, 19}, {{3, 1, 2}, 19}])
@@ -98,12 +100,12 @@ defmodule VoxelRegion.ProtectionIdentityTest do
     {:ok, t} = World.tool_intent(w, a, q)
     r = Map.merge(q, Map.take(t, [:micro, :granularity, :incarnation, :owner, :material]))
     {:ok, lit} = World.tool_intent(w, stamp(a, seq), %{r | action: 1})
-    trace(w, elapsed_at(w, lit), 80.0)
+    trace(w, identity, elapsed_at(w, lit), 80.0)
   end
 
   defp liquid(c, name, far?) do
     bounds = {{14, 0, -2}, {28, 4, 3}}
-    w = start(c, name, liquid_bounds: bounds)
+    {w, _} = start(c, name, liquid_bounds: bounds)
     :ok = VoxelRegion.TestSupport.activate_simulation(w, bounds)
     far(w, far?)
     channel = for x <- 16..26, do: [{{x, 0, 0}, 11}, {{x, 1, -1}, 11}, {{x, 1, 1}, 11}]
@@ -120,7 +122,7 @@ defmodule VoxelRegion.ProtectionIdentityTest do
   end
 
   defp ore(c, name, far?) do
-    w = start(c, name)
+    {w, identity} = start(c, name)
     :ok = VoxelRegion.TestSupport.activate_simulation(w, {{20, 5, 0}, {22, 6, 1}})
     far(w, far?)
     {:ok, _} = World.apply_edits(w, [{{20, 5, 0}, 16}, {{21, 5, 0}, 15}])
@@ -131,7 +133,7 @@ defmodule VoxelRegion.ProtectionIdentityTest do
     base = observe(w).thermal_accounting
     :ok = World.thermal_experiment(w, path)
     # 实验入口在原热账上累加（D3）：模拟时刻从装源前的时钟起算，账比增量（digest/2）。
-    trace(w, base.elapsed_s, 40.0, base)
+    trace(w, identity, base.elapsed_s, 40.0, base)
   end
 
   # 主线 1b2a10c8 上以本文件场景运行两次得到的同一记录（记录用的临时测试随后删除）。

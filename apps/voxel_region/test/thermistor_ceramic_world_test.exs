@@ -141,7 +141,8 @@ defmodule VoxelRegion.ThermistorCeramicWorldTest do
 
   test "目录：45 行与大理石转化按方案取值；其余字节与 b88329ab 相同；b88329ab 与青岚 249f2442 都可在线升级" do
     new = Damage.load(Path.join(@fixtures, @catalog <> ".json"))
-    assert Base.encode16(new.digest, case: :lower) == @catalog
+    assert new.digest == :crypto.hash(:sha256, new.raw_bytes)
+    assert Base.encode16(new.source_digest, case: :lower) == @catalog
     marble = new.materials[@marble]
     assert new.materials[@thermistor] == Map.merge(Map.take(marble, ~w(tags max_hp_per_macro defense responses)), %{
       "material_id" => 45, "display_name" => "Thermistor Ceramic", "loose_threshold_units" => div(@cap * 6, 8),

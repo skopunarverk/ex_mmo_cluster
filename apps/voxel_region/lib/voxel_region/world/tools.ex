@@ -365,7 +365,7 @@ defmodule VoxelRegion.World.Tools do
                 :ok ->
                   next = Log.remember_entry(next, txn)
                   Observation.fanout(next, txn)
-                  Observation.fanout_canonical(next, txn, [], [], before)
+                  next = Observation.fanout_canonical(next, txn, [], [], before)
                   {:reply, {:ok, %{seq: next.seq, destroyed: false, hp: updated.hp}}, next}
 
                 {:error, reason} ->
@@ -510,7 +510,7 @@ defmodule VoxelRegion.World.Tools do
               :ok ->
                 state = Log.remember_entry(state, txn)
                 Observation.fanout(state, txn)
-                Observation.fanout_canonical(state, txn, [], [], state)
+                state = Observation.fanout_canonical(state, txn, [], [], state)
 
                 Logger.info(
                   "voxel_damage seq=#{state.seq} target=#{inspect(target.micro)} material=#{target.material} hp=#{target.hp} max_hp=#{target.max_hp} geometry=false"
@@ -549,7 +549,7 @@ defmodule VoxelRegion.World.Tools do
         :ok ->
           next = Log.remember_entry(next, txn)
           Observation.fanout(next, txn)
-          Observation.fanout_canonical(next, txn, [], [], before)
+          next = Observation.fanout_canonical(next, txn, [], [], before)
 
           Logger.info(
             "voxel_switch seq=#{next.seq} cid=#{actor.cid} granularity=#{row.granularity} micro=#{inspect(row.micro)} incarnation=#{row.incarnation} closed=#{row.closed}"
@@ -704,7 +704,7 @@ defmodule VoxelRegion.World.Tools do
       :ok ->
         next = Log.remember_entry(next, txn)
         Observation.fanout(next, txn)
-        Observation.fanout_canonical(next, txn, [], [], before)
+        next = Observation.fanout_canonical(next, txn, [], [], before)
 
         Logger.info(
           "voxel_combustion_input seq=#{next.seq} target=#{inspect(row.micro)} granularity=#{row.granularity} burning=#{Map.get(row, :burning, false)} remaining_fuel_j=#{Map.get(row, :remaining_fuel_j, 0.0)} power_w=#{Map.get(row, :power_w, 0.0)}"
@@ -853,7 +853,7 @@ defmodule VoxelRegion.World.Tools do
           :ok ->
             next = Log.remember_entry(next, txn)
             Observation.fanout(next, txn)
-            Observation.fanout_canonical(next, txn, [], [], next)
+            next = Observation.fanout_canonical(next, txn, [], [], next)
             {:reply, {:ok, next.seq}, next}
 
           {:error, reason} ->

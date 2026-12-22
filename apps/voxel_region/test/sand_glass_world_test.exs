@@ -131,7 +131,8 @@ defmodule VoxelRegion.SandGlassWorldTest do
   test "catalog: sand melts to glass without a reductant; the reductant pair stays grouped; old worlds upgrade online", c do
     old = Damage.load(Path.join(@fixtures, @published <> ".json"))
     new = Damage.load(Path.join(@fixtures, @catalog <> ".json"))
-    assert Base.encode16(new.digest, case: :lower) == @catalog
+    assert new.digest == :crypto.hash(:sha256, new.raw_bytes)
+    assert Base.encode16(new.source_digest, case: :lower) == @catalog
     assert Map.take(new.materials[@sand], ~w(transform_material_id transform_kelvin transform_heat_per_macro_j heat_resistance_kelvin)) ==
       %{"transform_material_id" => @glass, "transform_kelvin" => @x, "transform_heat_per_macro_j" => @heat,
         "heat_resistance_kelvin" => 1600}

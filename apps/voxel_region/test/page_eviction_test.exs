@@ -35,10 +35,15 @@ defmodule VoxelRegion.PageEvictionTest do
     defdelegate ensure(state, level, region), to: VoxelRegion.TestSupport.Source
     def read(state, level, region) do
       case :persistent_term.get({__MODULE__, state.root}, nil) do
-        {owner, world} when world != self() ->
-          :persistent_term.erase({__MODULE__, state.root})
-          send(owner, {:feed_source_held, self()})
-          receive do: (:feed_source_continue -> :ok)
+        {owner, world, gate} when world != self() and level == 0 and region == {4,0,0} ->
+          if :atomics.compare_exchange(gate,1,0,1) == :ok do
+            send(owner, {:feed_source_held, self()})
+            receive do
+              :feed_source_continue -> :ok
+            after
+              15_000 -> raise "旧窗口读源未释放"
+            end
+          end
         _ -> :ok
       end
       VoxelRegion.TestSupport.Source.read(state, level, region)
@@ -117,7 +122,7 @@ defmodule VoxelRegion.PageEvictionTest do
       data = Jason.decode!(File.read!(VoxelRegion.TestSupport.catalog())) |> Map.put("liquid", %{
         "step_seconds" => 3600, "gravity_units_per_step" => 524_288, "side_units_per_step" => 131_072, "side_threshold_units" => 0})
       File.write!(catalog, Jason.encode!(data))
-      Keyword.merge(opts, property_catalog_path: catalog, production_materials: [19, 21], liquid_bounds: {{0, 0, 0}, {4, 4, 4}})
+      Keyword.merge(opts, property_catalog_path: catalog, production_materials: [19, 21], liquid_bounds: {{1, 0, 1}, {2, 4, 2}})
     else
       opts
     end
@@ -136,10 +141,12 @@ defmodule VoxelRegion.PageEvictionTest do
     assert {:ok, _} = World.apply_edits(c.world, [{a, 19}, {b, 11}])
     assert :ok = World.compact(c.world)
     before = VoxelRegion.TestSupport.payload(c.world, 0, {0, 0, 0})
-    collision_reader = spawn(fn -> receive do: (:stop -> :ok) end)
-    assert {:ok, collision_before} = World.replica_snapshot_and_subscribe(c.world, a_box, collision_reader)
-    Process.exit(collision_reader, :kill)
-    await(fn -> :sys.get_state(c.world).replica_subs == %{} end)
+    parent = self()
+    collision_reader = spawn_link(fn -> relay(parent) end)
+    assert :ok = World.canonical_snapshot_and_subscribe(c.world, a_box, collision_reader, :before)
+    assert_receive {:canonical_snapshot, :before, collision_before}, 5000
+    send(collision_reader, :stop)
+    await(fn -> :sys.get_state(c.world).canonical_subs == %{} end)
     old_generation = :sys.get_state(c.world).retire_epoch
     assert Pages.resident?(:sys.get_state(c.world), a_key)
     assert Pages.resident?(:sys.get_state(c.world), b_key)
@@ -164,9 +171,11 @@ defmodule VoxelRegion.PageEvictionTest do
     assert :ok = World.set_simulation_windows(c.world, [a_box, b_box])
     assert [%{material: 19}, %{material: 11}] = World.material_snapshot(c.world, [], [a, b]).probe_occupancy
     assert VoxelRegion.TestSupport.payload(c.world, 0, {0, 0, 0}) == before
-    collision_reader = spawn(fn -> receive do: (:stop -> :ok) end)
+    parent = self()
+    collision_reader = spawn_link(fn -> relay(parent) end)
     on_exit(fn -> Process.exit(collision_reader, :kill) end)
-    assert {:ok, collision_after} = World.replica_snapshot_and_subscribe(c.world, a_box, collision_reader)
+    assert :ok = World.canonical_snapshot_and_subscribe(c.world, a_box, collision_reader, :after)
+    assert_receive {:canonical_snapshot, :after, collision_after}, 5000
     assert collision_after.chunks == collision_before.chunks
     assert OverlayLog.File.prefix(Path.join(c.root, "overlay.log")) == World.seq(c.world)
   end
@@ -490,10 +499,11 @@ defmodule VoxelRegion.PageEvictionTest do
     parent = self()
     subscriber = spawn(fn -> relay(parent) end)
     on_exit(fn -> Process.exit(subscriber, :kill) end)
-    :persistent_term.put({HeldFeedSource, c.root}, {self(), c.world})
+    :persistent_term.put({HeldFeedSource, c.root}, {self(), c.world, :atomics.new(1,[])})
     on_exit(fn -> :persistent_term.erase({HeldFeedSource, c.root}) end)
     first = Task.async(fn -> World.canonical_snapshot_and_subscribe(c.world, a_box, subscriber, :old, false) end)
-    assert_receive {:feed_source_held, feed}, 10_000
+    assert_receive {:feed_source_held, source_reader}, 10_000
+    on_exit(fn -> send(source_reader, :feed_source_continue) end)
     assert World.residency_status(c.world).preparations == 0
     second = Task.async(fn -> World.canonical_snapshot_and_subscribe(c.world, b_box, subscriber, :new, false) end)
     await(fn -> :sys.get_state(c.world).canonical_subs[subscriber] == b_box end)
@@ -502,7 +512,7 @@ defmodule VoxelRegion.PageEvictionTest do
     refute Pages.resident?(retired, {0, {0, 0, 0}})
     refute Map.has_key?(retired.instances, instance)
     assert map_size(retired.canonical_snapshots) == 2
-    send(feed, :feed_source_continue)
+    send(source_reader, :feed_source_continue)
     assert_receive {:canonical_snapshot, :old, old}, 10_000
     assert_receive {:canonical_snapshot, :new, new}, 10_000
     assert Task.await(first, 10_000) == :ok
@@ -534,8 +544,16 @@ defmodule VoxelRegion.PageEvictionTest do
 
   @tag :liquid
   test "无人活动液体在持久发布后仍拥有下一步页，释放观察不抹活动或due", c do
-    assert {:ok, _} = World.material_supply(c.world, 1001, "water", %{21 => 128 * 2_097_152})
-    assert {:ok, _} = World.liquid_fill(c.world, 1001, "fill", 21, {1, 1, 1}, 1)
+    source = Path.join(c.root, "water.json")
+    File.write!(source, Jason.encode!(%{classification: "Test-only", deposits: [%{macro: [1, 3, 1], material: 21}]}))
+    assert {:ok, _} = World.liquid_experiment(c.world, source)
+    assert :ok = World.set_simulation_windows(c.world, [{{0,0,0},{1,1,1}}])
+    quantities = fn -> World.simulation_snapshot(c.world, [], {{0,0,0},{1,1,1}}).liquid_quantities end
+    assert quantities.() == %{{1,3,1} => 2_097_152}
+    send(c.world, :liquid_commit)
+    moved = quantities.()
+    assert moved[{1,2,1}] == 524_288
+    assert Enum.sum(Map.values(moved)) == 2_097_152
     assert :ok = World.compact(c.world)
     before = :sys.get_state(c.world)
     assert MapSet.size(before.liquid_active) > 0
@@ -545,6 +563,11 @@ defmodule VoxelRegion.PageEvictionTest do
     assert Pages.resident?(state, {0, {0, 0, 0}})
     assert state.liquid_active == before.liquid_active
     assert state.liquid_due == before.liquid_due
+    assert World.liquid_activity(c.world).scheduled
+    send(c.world, :liquid_commit)
+    next = quantities.()
+    assert next != moved
+    assert Enum.sum(Map.values(next)) == 2_097_152
   end
 
   @tag properties: true
@@ -669,6 +692,7 @@ defmodule VoxelRegion.PageEvictionTest do
 
   defp relay(parent) do
     receive do
+      :stop -> :ok
       message -> send(parent, message); relay(parent)
     end
   end

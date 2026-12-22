@@ -5,7 +5,7 @@ defmodule VoxelRegion.MomentumSlice3cTest do
 
   - 契约：`docs/10-active/movement-sync/2026-12-01-momentum-slice3c-implementation.md`。
   - 层次：目录真值 / `Structures` / `Structure` / `Observation` / `WindowSnapshot` /
-    `Replica` 端到端状态流转验证（无数据库、无网络）。
+    `canonical 历史` 端到端状态流转验证（无数据库、无网络）。
   """
   use ExUnit.Case, async: true
   @moduletag :t0
@@ -87,11 +87,10 @@ defmodule VoxelRegion.MomentumSlice3cTest do
       epochs: %{},
       food_receipts: %{},
       anima: %{},
-      pending_casts: %{},
+      pending_casts: %{}, volleys: %{},
       climate_zones: [],
-      canonical_subs: Keyword.get(opts, :canonical_subs, %{}),
+      canonical_deltas: [], canonical_subs: Keyword.get(opts, :canonical_subs, %{}),
       canonical_feeds: Keyword.get(opts, :canonical_feeds, %{}),
-      replica_subs: Keyword.get(opts, :replica_subs, %{}),
       published_contact_solids: Keyword.get(opts, :published_contact_solids, %{}),
       source: VoxelRegion.FileStore,
       source_state: %{},
@@ -220,7 +219,7 @@ defmodule VoxelRegion.MomentumSlice3cTest do
            ]
   end
 
-  test "生成 contact_shield、关闭 contact.enabled、崩解全链路：CanonicalDelta.solid_ops、WindowSnapshot 与 Replica 精确镜像",
+  test "生成 contact_shield、关闭 contact.enabled、崩解全链路：CanonicalDelta.solid_ops、WindowSnapshot 与 canonical 历史 精确镜像",
        %{catalog: catalog} do
     box = {{0, 0, 0}, {1, 1, 1}}
     far_box = {{5, 0, 5}, {6, 1, 6}}
@@ -234,7 +233,6 @@ defmodule VoxelRegion.MomentumSlice3cTest do
         seq: 301,
         canonical_subs: %{self() => box},
         canonical_feeds: %{self() => self()},
-        replica_subs: %{self() => box},
         published_contact_solids: %{}
       )
 
@@ -254,10 +252,11 @@ defmodule VoxelRegion.MomentumSlice3cTest do
              }
            ]
 
-    assert_receive {:canonical_replica_delta,
-                    %CanonicalDelta{transaction_seq: 301, solid_ops: ops_rep} = rep_delta_set, []}
+    assert [%CanonicalDelta{transaction_seq: 301, solid_ops: all} | _] = world1.canonical_deltas
 
-    assert ops_rep == ops_sub
+    assert length(all) == 2
+    assert Observation.project_solid_ops(all, %{}, box) == ops_sub
+    assert [%SolidOp{seq: 301}] = Observation.project_solid_ops(all, %{}, far_box)
     assert Map.has_key?(world1.published_contact_solids, shield_id)
     assert Map.has_key?(world1.published_contact_solids, {301, 0})
 
@@ -284,37 +283,7 @@ defmodule VoxelRegion.MomentumSlice3cTest do
              %SolidCollider{seq: 301, n: 0, center_m: {340.0, 5.0, 340.0}, half_m: {0.03, 1.1, 0.8}}
            ]
 
-    # 3. Replica 镜像 :set → 镜像 :remove
-    replica_state = %{
-      authority: self(),
-      monitor: make_ref(),
-      box: box,
-      cv: 1,
-      seq: 300,
-      baseline_seq: 300,
-      regions: %{{0, 0, 0} => <<>>},
-      chunks: %{},
-      solids: %{},
-      damage: %{},
-      property_context: nil,
-      epochs: %{},
-      food_receipts: %{},
-      protection: %{},
-      structures: %{},
-      casts: %{},
-      subscribers: %{self() => box},
-      deltas: [],
-      checkpoint_seq: 300,
-      update_payload_bytes: 0
-    }
-
-    {:noreply, replica_after_set} =
-      VoxelRegion.Replica.handle_info({:canonical_replica_delta, rep_delta_set, []}, replica_state)
-
-    assert Map.has_key?(replica_after_set.solids, shield_id)
-    assert_receive {:canonical_delta, %CanonicalDelta{solid_ops: ^ops_sub}}
-
-    # 4. 通过 resp.adjust 关闭 contact.enabled → 下一次 fanout_canonical 产出 :remove
+    # 3. 通过 resp.adjust 关闭 contact.enabled → 下一次 fanout_canonical 产出 :remove
     toggle_off = %Program.Glyph{
       index: 64,
       id: "resp.adjust",
@@ -337,19 +306,11 @@ defmodule VoxelRegion.MomentumSlice3cTest do
     assert_receive {:canonical_delta, %CanonicalDelta{transaction_seq: 302, solid_ops: ops_off}}
     assert ops_off == [%SolidOp{op: :remove, seq: 300, n: 0}]
 
-    assert_receive {:canonical_replica_delta,
-                    %CanonicalDelta{transaction_seq: 302, solid_ops: ^ops_off} = rep_delta_off, []}
+    assert [%CanonicalDelta{transaction_seq: 302, solid_ops: ^ops_off} | _] = world2.canonical_deltas
 
     refute Map.has_key?(world2.published_contact_solids, shield_id)
 
-    {:noreply, replica_after_off} =
-      VoxelRegion.Replica.handle_info(
-        {:canonical_replica_delta, rep_delta_off, []},
-        replica_after_set
-      )
 
-    refute Map.has_key?(replica_after_off.solids, shield_id)
-    assert_receive {:canonical_delta, %CanonicalDelta{solid_ops: ^ops_off}}
 
     # 5. 重新启用后再崩解删除，同样产出 :remove
     world3_pre = %{
@@ -370,8 +331,7 @@ defmodule VoxelRegion.MomentumSlice3cTest do
     assert_receive {:canonical_delta, %CanonicalDelta{transaction_seq: 303, solid_ops: ops_collapse}}
     assert ops_collapse == [%SolidOp{op: :remove, seq: 300, n: 0}]
 
-    assert_receive {:canonical_replica_delta,
-                    %CanonicalDelta{transaction_seq: 303, solid_ops: ^ops_collapse}, []}
+    assert [%CanonicalDelta{transaction_seq: 303, solid_ops: ^ops_collapse} | _] = world3.canonical_deltas
 
     refute Map.has_key?(world3.published_contact_solids, shield_id)
   end

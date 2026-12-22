@@ -172,6 +172,8 @@ defmodule VoxelRegion.DamageWorldTest do
         opts
       end
 
+    opts = if context[:frozen_read], do: Keyword.put(opts, :read_gate, :atomics.new(1, [])), else: opts
+    opts = unless context[:shared_assets], do: Keyword.put(opts, :world_profile, VoxelRegion.TestSupport.isolated_profile()), else: opts
     w = start_supervised!({World, opts})
 
     actor = %{
@@ -223,17 +225,12 @@ defmodule VoxelRegion.DamageWorldTest do
 
   # 首次放置：编辑链上未解码的 L1+ 来源由调用方解码后随 prepared_intent 交给 World，World 归约时不再读来源。
   @tag :operation_replica
-  test "replica forwards operation live but never replays it to a late subscriber", c do
+  test "canonical feed forwards operation live but never replays it to a late subscriber", c do
     assert {:ok, _} = World.apply_edit(c.w, {1, 1, 2}, 19)
 
-    replica =
-      start_supervised!(
-        {VoxelRegion.Replica, authority_ref: c.w, l0_box: {{0, 0, 0}, {1, 1, 1}}, name: nil}
-      )
 
     assert :ok =
-             VoxelRegion.Replica.canonical_snapshot_and_subscribe(
-               replica,
+             World.canonical_snapshot_and_subscribe(c.w,
                {{0, 0, 0}, {1, 1, 1}},
                self(),
                :audio,
@@ -262,8 +259,16 @@ defmodule VoxelRegion.DamageWorldTest do
     refute Map.has_key?(delta.transaction, :interaction)
 
     assert [retained] =
-             VoxelRegion.Replica.canonical_deltas_after(replica, snapshot.transaction_seq)
+             World.canonical_deltas_after(c.w, snapshot.transaction_seq)
 
+    late = VoxelRegion.TestSupport.reader()
+    :ok = World.canonical_snapshot_and_subscribe(c.w, {{0,0,0},{1,1,1}}, late, :late, false)
+    assert_receive {^late, {:canonical_snapshot, :late, %{transaction_seq: ^seq}}}
+    refute_received {^late, {:canonical_delta, _}}
+    VoxelRegion.TestSupport.stop_reader(c.w,late)
+    assert {:ok,_} = World.apply_edit(c.w, {2,2,2}, 11)
+    assert_receive {:canonical_delta, _}
+    refute_received {^late, {:canonical_delta, _}}
     refute Map.has_key?(retained.transaction, :operation)
   end
 
@@ -589,6 +594,7 @@ defmodule VoxelRegion.DamageWorldTest do
     assert_receive {:trace, _, :receive,
                     {:"$gen_call", _, {:page_request, _, {:prepare_intent, {:tool_intent, _, _}}}}}
 
+    refute_received {:trace, _, :receive, {:"$gen_call", _, {:page_request, _, {:prepare_intent, _}}}}
     refute_received {:trace, _, :receive, {:"$gen_call", _, {:page_request, _, {:prepare, _}}}}
     refute_received {:trace, _, :receive, {:"$gen_call", _, {:page_request, _, {:tool_range, _}}}}
 
@@ -851,6 +857,7 @@ defmodule VoxelRegion.DamageWorldTest do
   # 只测试：食物扣料与营养收据同一事务；Scene 消费 canonical 数据，重连按身体游标去重。
   @tag :flora
   @tag :body_continuity
+  @tag :shared_assets
   test "进食：扣料与营养收据同笔持久化，重发幂等，未吸收收据经重启和压实仍可读取", c do
     me = self()
 
@@ -963,7 +970,7 @@ defmodule VoxelRegion.DamageWorldTest do
 
   @tag :flora
   @tag :body_continuity
-  test "Replica 的初始快照与后续收据合并，后入场者读到全部已扣料食物", c do
+  test "canonical 的初始快照与后续收据合并，后入场者读到全部已扣料食物", c do
     assert {:ok, _} = World.material_supply(c.w, 1001, "food-replica", %{36 => 128})
 
     eat = %{
@@ -978,14 +985,9 @@ defmodule VoxelRegion.DamageWorldTest do
 
     assert {:ok, first} = World.production_intent(c.w, c.actor, eat)
 
-    replica =
-      start_supervised!(
-        {VoxelRegion.Replica, [authority_ref: c.w, l0_box: {{0, 0, 0}, {1, 1, 1}}, name: nil]}
-      )
 
     :ok =
-      VoxelRegion.Replica.canonical_snapshot_and_subscribe(
-        replica,
+      World.canonical_snapshot_and_subscribe(c.w,
         {{0, 0, 0}, {1, 1, 1}},
         self(),
         :food_join,
@@ -1002,16 +1004,11 @@ defmodule VoxelRegion.DamageWorldTest do
     assert_receive {:canonical_delta, %{transaction_seq: ^second, transaction: txn}}
     assert txn.food_receipts == %{1001 => %{second => food}}
 
-    :ok =
-      VoxelRegion.Replica.canonical_snapshot_and_subscribe(
-        replica,
-        {{0, 0, 0}, {1, 1, 1}},
-        self(),
-        :food_rejoin,
-        false
-      )
+    late = VoxelRegion.TestSupport.reader()
+    assert :ok = World.canonical_snapshot_and_subscribe(c.w, {{0,0,0},{1,1,1}}, late, :food_rejoin, false)
 
-    assert_receive {:canonical_snapshot, :food_rejoin, snapshot}
+    assert_receive {^late, {:canonical_snapshot, :food_rejoin, snapshot}}
+    VoxelRegion.TestSupport.stop_reader(c.w, late)
     assert snapshot.food_receipts == %{1001 => %{first => food, second => food}}
   end
 
@@ -1184,6 +1181,7 @@ defmodule VoxelRegion.DamageWorldTest do
   end
 
   @tag :observation
+  @tag :shared_assets
   test "限定模拟观察不启动空子系统，不泄漏窗口外目标或其他角色", c do
     initial = World.simulation_snapshot(c.w, [1001], {{0, 0, 0}, {1, 1, 1}})
     assert initial.seq == 0 and initial.thermal_accounting == nil
@@ -1214,6 +1212,7 @@ defmodule VoxelRegion.DamageWorldTest do
 
     # 施放前摇（协议 27）：窗口内待施放同为属性观察的一部分；本场景没有施法。
     assert snapshot.casts == %{}
+    assert snapshot.volleys == %{}
 
     # 灵炁场：场读数同为观察契约的一部分；本场景没有魔法目录（无灵炁场参数），与无热环境的 thermal_accounting 同为 nil。
     assert snapshot.anima_accounting == nil
@@ -1231,7 +1230,8 @@ defmodule VoxelRegion.DamageWorldTest do
                :anima_accounting,
                :protection,
                :structures,
-               :casts
+               :casts,
+               :volleys
              ])
 
     assert [_] = World.simulation_snapshot(c.w, [], {{1, 0, 0}, {2, 1, 1}}).property_states
@@ -2577,19 +2577,13 @@ defmodule VoxelRegion.DamageWorldTest do
     assert balance(c.w, 1001).balance == 0 and balance(c.w, 1001, 11).balance == 0
   end
 
-  test "replica retains sparse live changes in the next join baseline", c do
+  test "canonical feed retains sparse live changes in the next join baseline", c do
     assert {:ok, 1} = World.apply_edit(c.w, {1, 1, 2}, 11)
     assert {:ok, t} = World.tool_intent(c.w, c.actor, c.request)
     assert {:ok, 2} = attack(c.w, c.actor, c.request, t, 1)
-    # Minimal region box uses the actual Replica upstream snapshot/subscription.
-    replica =
-      start_supervised!(
-        {VoxelRegion.Replica, [authority_ref: c.w, l0_box: {{0, 0, 0}, {1, 1, 1}}, name: nil]}
-      )
 
     assert :ok =
-             VoxelRegion.Replica.canonical_snapshot_and_subscribe(
-               replica,
+             World.canonical_snapshot_and_subscribe(c.w,
                {{0, 0, 0}, {1, 1, 1}},
                self(),
                :join,
@@ -2604,8 +2598,7 @@ defmodule VoxelRegion.DamageWorldTest do
     assert_receive {:canonical_delta, %{transaction_seq: 3}}
 
     assert :ok =
-             VoxelRegion.Replica.canonical_snapshot_and_subscribe(
-               replica,
+             World.canonical_snapshot_and_subscribe(c.w,
                {{0, 0, 0}, {1, 1, 1}},
                self(),
                :again,
@@ -2617,6 +2610,7 @@ defmodule VoxelRegion.DamageWorldTest do
   end
 
   @tag :owner_queue
+  @tag :shared_assets
   test "tool admission survives an existing World callback queued longer than five seconds", c do
     assert {:ok, 1} = World.apply_edit(c.w, {1, 1, 2}, 11)
     :ok = :sys.suspend(c.w)
@@ -2818,7 +2812,7 @@ defmodule VoxelRegion.DamageWorldTest do
       assert {p.refined, p.instances} == Map.fetch!(details, region)
     end
 
-    # 包含选择器/Replica共用的热L0缓存，而不只检查事务中的粗层afterimage。
+    # 包含选择器和窗口共用的热L0缓存，而不只检查事务中的粗层afterimage。
     expected =
       Map.new(Payloads.export_cached(:sys.get_state(c.w)), fn {key, {bytes, _header}} ->
         {key, Codec.stamp_payload_seq(bytes, 4)}
@@ -2924,6 +2918,7 @@ defmodule VoxelRegion.DamageWorldTest do
   end
 
   @tag :interaction_latency
+  @tag :frozen_read
   test "interleaved edits keep each region core and ring at its own payload sequence", c do
     items =
       for r <- [{10, 0, 0}, {11, 0, 0}], do: %{level: 0, region: r, have_seq: 0, have_hash: 0}
@@ -2931,18 +2926,14 @@ defmodule VoxelRegion.DamageWorldTest do
     request = Codec.encode_request(0, items) |> IO.iodata_to_binary()
     parent = self()
     spawn_link(fn -> send(parent, {:regions_result, World.serve(c.w, request)}) end)
-    assert_receive {:region_read_started, owner, {10, 0, 0}}, 5_000
-
-    mutation =
-      :gen_server.send_request(
-        c.w,
-        {:apply_edits, :operator, [{{703, 1, 1}, 11}, {{704, 1, 1}, 19}]}
-      )
-
-    send(owner, :continue_region_read)
-    assert_receive {:region_read_started, ^owner, {11, 0, 0}}, 5_000
-    send(owner, :continue_region_read)
-    assert {:reply, {:ok, 1}} = :gen_server.receive_response(mutation, 5_000)
+    assert_receive {:frozen_read, reader, {10, 0, 0}}, 5_000
+    try do
+      assert {:ok, 1} = World.apply_edits(c.w, [{{703, 1, 1}, 11}, {{704, 1, 1}, 19}])
+      world = c.w
+      assert_received {:source_read, ^world, {11, 0, 0}}
+    after
+      send(reader, :continue_region_read)
+    end
     assert_receive {:regions_result, {:ok, bytes}}, 5_000
 
     assert {:ok, 123, [{:payload, 0, {10, 0, 0}, left}, {:payload, 0, {11, 0, 0}, right}]} =
@@ -3213,6 +3204,7 @@ defmodule VoxelRegion.DamageWorldTest do
   end
 
   @tag :b4
+  @tag :shared_assets
   test "B4 oblique view of a shared boundary uses the attachment plane, not a support center",
        c do
     r = b4_funded(c)
@@ -3261,6 +3253,7 @@ defmodule VoxelRegion.DamageWorldTest do
   end
 
   @tag :b4
+  @tag :shared_assets
   test "B4 boundary rings, concurrent slot ownership, stale session and host replacement", c do
     r = b4_funded(c)
     {:ok, _} = World.apply_edits(c.w, [{{63, 1, 2}, 11}, {{64, 1, 2}, 11}])

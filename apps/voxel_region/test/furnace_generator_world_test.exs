@@ -724,9 +724,9 @@ defmodule VoxelRegion.FurnaceGeneratorWorldTest do
     assert old_cutoff == 373.15
     i_of = fn s -> field(s, @t_cell, :source_current_a) end
     e_of = fn s -> field(s, @t_cell, :source_emf_v) end
-    # 目录 id = 目录文件字节的 sha256（与 UE 发布同法）。
+    # 目录 id = 有效目录字节的 sha256（与 UE 发布同法）。
     old_digest = observe(f.w).property_digest
-    assert old_digest == :crypto.hash(:sha256, File.read!(f.opts[:property_catalog_path]))
+    assert old_digest == VoxelRegion.TestSupport.catalog_digest(f.opts[:property_catalog_path])
 
     # 1. 旧目录（373.15 K）：R 已到 353.15 K 以上、仍低于 373.15 K 时按 ε/ΣR 导通。
     {lit, before_lit} = run(f, observe(f.w), nil, 40_000, fn prev, s, single, _ ->
@@ -736,9 +736,9 @@ defmodule VoxelRegion.FurnaceGeneratorWorldTest do
     assert lit_k < old_cutoff
     assert_in_delta i_of.(lit), e_of.(lit) / r, i_of.(lit) * 1.0e-8
 
-    # 2. 在线发布 353.15 K：目录 id 变为新文件的 sha256；以旧 id 再发布按现有语义 property_version_mismatch、权威目录不变。
+    # 2. 在线发布 353.15 K：目录 id 变为新有效目录的 sha256；以旧 id 再发布按现有语义 property_version_mismatch、权威目录不变。
     lowered = cutoff_catalog(c, f, low)
-    low_digest = :crypto.hash(:sha256, File.read!(lowered))
+    low_digest = VoxelRegion.TestSupport.catalog_digest(lowered)
     assert low_digest != old_digest
     assert :ok = World.publish_parameters(f.w, lowered, old_digest)
     assert observe(f.w).property_digest == low_digest
@@ -772,7 +772,7 @@ defmodule VoxelRegion.FurnaceGeneratorWorldTest do
 
     # 4. 反向：在线发布 393.15 K（期望旧 id = 353.15 K 目录），R 仍在 353.15 K 以上，下一笔恢复 ε/ΣR。
     assert {:error, :property_version_mismatch} = World.publish_parameters(f.w, raised, old_digest)
-    high_digest = :crypto.hash(:sha256, File.read!(raised))
+    high_digest = VoxelRegion.TestSupport.catalog_digest(raised)
     assert :ok = World.publish_parameters(f.w, raised, low_digest)
     assert observe(f.w).property_digest == high_digest
     pub2 = publication(f, restored.seq, high_digest)

@@ -126,7 +126,7 @@ defmodule VoxelRegion.World.Catalogs do
         :ok ->
           next = Log.remember_entry(next, txn)
           Observation.fanout(next, txn)
-          Observation.fanout_canonical(next, txn, [], keys, state)
+          next = Observation.fanout_canonical(next, txn, [], keys, state)
           VoxelRegion.World.Items.notify(next, carriers)
           Logger.info("voxel_parameter_publication seq=#{next.seq} retired_slots=#{length(migration.slots)} old=#{Base.encode16(state.properties.digest, case: :lower)} new=#{Base.encode16(catalog.digest, case: :lower)} rebase_j=#{if thermal, do: Map.get(thermal, :parameter_rebase_j, 0.0), else: 0.0} fuel_rebase_j=#{if thermal, do: Map.get(thermal, :fuel_rebase_j, 0.0), else: 0.0}")
           {:reply, :ok, Liquids.schedule_liquid(Liquids.enable_liquid(state, next))}
