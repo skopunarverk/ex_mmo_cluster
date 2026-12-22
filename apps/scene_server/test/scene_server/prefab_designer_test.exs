@@ -42,6 +42,8 @@ defmodule SceneServer.PrefabDesignerTest do
   end
 
   setup do
+    MmoTest.Database.with_fresh_materials!([1001])
+
     root =
       Path.join(
         System.tmp_dir!(),

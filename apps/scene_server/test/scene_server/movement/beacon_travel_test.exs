@@ -174,6 +174,7 @@ defmodule SceneServer.Movement.BeaconTravelTest do
   defp enter(bottom \\ 7, extra \\ %{}) do
     clock = :atomics.new(1, signed: true)
     source = start_supervised!({Source, %{owner: self()}})
+    MmoTest.WorldAuthorityDouble.register_local(source)
     body_store = start_supervised!({MmoTest.BodyStore, []})
 
     scene =
@@ -407,6 +408,7 @@ defmodule SceneServer.Movement.BeaconTravelTest do
            ]}
       })
 
+    MmoTest.WorldAuthorityDouble.register_local(island_world)
     coord_name = :"Elixir.WorldServer.FloatingIsland.Galaxia"
 
     _coord =

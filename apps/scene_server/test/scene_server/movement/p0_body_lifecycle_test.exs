@@ -8,6 +8,9 @@ defmodule SceneServer.Movement.P0BodyLifecycleTest do
   setup do
     MmoTest.Database.start!()
 
+    # 本测试进程扮演本地 World，食物回执按世界游标直接发回该进程。
+    MmoTest.WorldAuthorityDouble.register_local(self())
+
     # 身体经 DataService.BodyStore 落到 character_bodies（主键 cid，bigint）。测试库可由 MMO_TEST_DB_NAME 显式跨次共用，
     # 而 System.unique_integer 每个 VM 从头计数，跨次会撞上上一轮留下的行（:stale_owner 或读到旧身体）。
     # 取微秒系统时间（同 config/test.exs 默认测试库名的跨次唯一做法）：每次运行、每个用例各有自己的角色，

@@ -376,6 +376,7 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
     await(fn -> Scene.observe(scene).initialized end)
     who = %{identity(2) | scene_id: 2}
     c = %{scene: scene, clock: clock, who: who, base: base, world: start_supervised!(Tools)}
+    MmoTest.WorldAuthorityDouble.register_local(c.world)
     {p, start} = join(c, who, 20, "甲", "player")
     ready(c, who, p, start)
     advance(c, 32)

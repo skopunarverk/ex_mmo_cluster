@@ -12,6 +12,12 @@ defmodule MmoTest.WorldAuthorityDouble do
   使用方以 `world_call/3` 定义各自的场景数据（canonical 快照等）；信封与准备协议只在本模块维护。
   """
 
+  @doc "登记本地角色账本替身，测试结束时注销。共享 PG 账本由真实 World 验证。"
+  def register_local(pid) do
+    :ok = VoxelRegion.CharacterBridge.register(pid, %{character_mode: :local})
+    ExUnit.Callbacks.on_exit(fn -> VoxelRegion.CharacterBridge.unregister(pid) end)
+  end
+
   defmacro __using__(_opts) do
     quote do
       use GenServer
