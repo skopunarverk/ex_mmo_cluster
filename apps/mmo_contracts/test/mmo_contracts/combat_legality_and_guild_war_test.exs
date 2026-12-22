@@ -185,4 +185,22 @@ defmodule MmoContracts.CombatLegalityAndGuildWarTest do
       assert {:unlock_hostile_standings, 101, 201} in events
     end
   end
+
+  test "野兽和世界源受城区、飞地保护限制且不记玩家犯罪" do
+    for tier <- [:high_sec, :warzone], kind <- [:beast, :world] do
+      ctx = %{
+        zone: %{security_tier: tier},
+        attacker: %{kind: kind, cid: 0},
+        victim: %{kind: :player}
+      }
+
+      assert {:legal, _, %{reputation_delta: 0}} = MmoContracts.CombatLegality.evaluate(ctx)
+
+      assert {:blocked, :order_enclave_truce} =
+               MmoContracts.CombatLegality.evaluate(Map.put(ctx, :in_order_enclave?, true))
+
+      assert {:blocked, :city_no_damage} =
+               MmoContracts.CombatLegality.evaluate(put_in(ctx.zone.security_tier, :city))
+    end
+  end
 end

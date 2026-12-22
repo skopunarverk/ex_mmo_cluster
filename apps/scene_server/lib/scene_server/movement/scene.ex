@@ -357,6 +357,14 @@ defmodule SceneServer.Movement.Scene do
       end
       |> apply_movement_profile(world_profile)
 
+    view =
+      if config.combat_scope != nil and
+           Keyword.get(opts, :world_api, VoxelRegion.World) == VoxelRegion.World do
+        VoxelRegion.World.combat_view(Keyword.fetch!(opts, :world_ref))
+      end
+
+    config = Map.put(config, :combat_view, view)
+
     clock = Keyword.get(opts, :clock, {Clock, nil})
     {clock_module, clock_ref} = clock
 
@@ -397,6 +405,7 @@ defmodule SceneServer.Movement.Scene do
             scene_epoch: Keyword.fetch!(opts, :scene_epoch),
             replication: replication,
             combat_scope: config.combat_scope,
+            combat_view: view,
             world_ref: Keyword.fetch!(opts, :world_ref),
             world_api: Keyword.get(opts, :world_api, VoxelRegion.World),
             initial_weather_source: mob_weather(%{weather_ref: weather_ref, weather: nil}),
@@ -977,7 +986,7 @@ defmodule SceneServer.Movement.Scene do
         updates: updates,
         content_version: state.content_version,
         shard_id: Map.get(state, :shard_id, 0),
-        authority_ref: state.world_api.authority_ref(state.world_ref),
+        authority_ref: if(cut.stream, do: state.world_api.authority_ref(state.world_ref)),
         scene_id: state.scene_id,
         scene_epoch: state.scene_epoch,
         party_source: state.party_source,
@@ -1126,21 +1135,7 @@ defmodule SceneServer.Movement.Scene do
              state.failure == nil ->
         case Player.reattach_linger(c.player, {fresh, gate}) do
           {:ok, _} ->
-            next = finish_drop(state, old, c, 2)
-
-            member =
-              %{
-                c
-                | gate: gate,
-                  identity: fresh,
-                  epoch: fresh.session_epoch,
-                  monitor: Process.monitor(c.player),
-                  observation: nil
-              }
-              |> Map.delete(:lingering)
-
-            Replication.join(state.replication, fresh, cid, member.epoch, c.player, gate)
-            next = put_in(next.characters[fresh], member)
+            next = bind_member(state, old, c, fresh, gate)
 
             next =
               if state.config.streaming_radius > 0 do
@@ -1151,6 +1146,12 @@ defmodule SceneServer.Movement.Scene do
               end
 
             {:reply, {:ok, c.player}, next}
+
+          {:error, :not_lingering} ->
+            case drop_durable(state, old, 1) do
+              {:ok, next} -> {:reply, {:error, :not_lingering}, next}
+              {:error, reason, next} -> {:reply, {:error, reason}, next}
+            end
 
           error ->
             {:reply, error, state}
@@ -1611,7 +1612,7 @@ defmodule SceneServer.Movement.Scene do
 
   def handle_info({:projectile_life, identity, frame}, state) do
     case state.characters[identity] do
-      %{kind: 0, gate: gate} ->
+      %{kind: 0, gate: gate} = c when not is_map_key(c, :lingering) ->
         state.sink.reliable(gate, identity, :control, %{frame | identity: identity})
 
       _ ->
@@ -1629,14 +1630,17 @@ defmodule SceneServer.Movement.Scene do
     handle_info({:peer_combat_event, position, excluded, frame}, state)
   end
 
-  def handle_info({:peer_combat_event, position, excluded, frame}, state) do
-    for {identity, %{kind: 0, observation: %{state: %{position: eye}}} = c} <- state.characters,
-        !c[:lingering],
-        c.id not in excluded,
-        AOI.visible?(eye, position, false) do
-      state.sink.reliable(c.gate, identity, :control, %{frame | identity: identity})
-    end
+  def handle_info({:peer_combat_event, _position, excluded, frame}, state) do
+    recipients =
+      for {identity, %{kind: 0, observation: %{active: true, body_status: status}} = c} <-
+            state.characters,
+          !c[:lingering],
+          status != 2,
+          c.id not in excluded,
+          into: MapSet.new(),
+          do: identity
 
+    Replication.combat_event(state.replication, recipients, frame)
     {:noreply, state}
   end
 
@@ -1787,6 +1791,22 @@ defmodule SceneServer.Movement.Scene do
     end
   end
 
+  def handle_info({:linger_confirmed, player, identity, gate}, state) do
+    case Enum.find(state.characters, fn {_, c} -> c.player == player end) do
+      {^identity, c} when is_nil(gate) ->
+        {:noreply, put_in(state.characters[identity], Map.put(c, :lingering, true))}
+
+      {old, %{lingering: true} = c} when old != identity and is_pid(gate) ->
+        # 重接已向 Session 报超时。写代次不可回滚，保留同一身体继续留场。
+        next = bind_member(state, old, c, identity, gate)
+        {:reply, _, next} = disconnect_member(next, identity)
+        {:noreply, next}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:gate_down, identity}, state) do
     {:reply, _, next} = disconnect_member(state, identity)
     {:noreply, next}
@@ -1794,7 +1814,7 @@ defmodule SceneServer.Movement.Scene do
 
   def handle_info({:linger_expired, identity, pid}, state) do
     case Map.get(state.characters, identity) do
-      %{player: ^pid} ->
+      %{player: ^pid, lingering: true} ->
         case drop_durable(state, identity, 1) do
           {:ok, next} -> {:noreply, next}
           {:error, _, unchanged} -> {:noreply, unchanged}
@@ -2666,6 +2686,9 @@ defmodule SceneServer.Movement.Scene do
             updated = put_in(state.characters[identity], Map.put(c, :lingering, true))
             {:reply, {:ok, :lingering, remaining_ticks}, updated}
 
+          {:error, reason} ->
+            {:reply, {:error, reason}, state}
+
           {:ok, :not_in_combat} ->
             case drop_durable(state, identity, 1) do
               {:ok, next} -> {:reply, :ok, next}
@@ -2673,5 +2696,23 @@ defmodule SceneServer.Movement.Scene do
             end
         end
     end
+  end
+
+  defp bind_member(state, old, c, fresh, gate) do
+    next = finish_drop(state, old, c, 2)
+
+    member =
+      %{
+        c
+        | gate: gate,
+          identity: fresh,
+          epoch: fresh.session_epoch,
+          monitor: Process.monitor(c.player),
+          observation: nil
+      }
+      |> Map.delete(:lingering)
+
+    Replication.join(state.replication, fresh, c.id, member.epoch, c.player, gate)
+    put_in(next.characters[fresh], member)
   end
 end

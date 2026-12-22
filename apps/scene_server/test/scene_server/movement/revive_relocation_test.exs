@@ -556,63 +556,7 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
   @tag :simulation_windows
   @tag :simulation_handoff
   test "真实 seal/import 保留已接纳请求，prepared Player 提前安装也不退休未消费的旧域" do
-    combat = [[-48.0, 464.0, -48.0], [240.0, 624.0, 112.0]]
-
-    ctx =
-      setup_scene(1, %{
-        "travel_max_exclusive_m" => [80.0, 624.0, 112.0],
-        "test_combat_bounds_m" => combat
-      })
-
-    target_config =
-      Map.merge(config(1), %{
-        "travel_min_m" => [80.0, 464.0, -48.0],
-        "travel_max_exclusive_m" => [240.0, 624.0, 112.0],
-        "spawn_probes_m" => [[100.0, 558.0, 40.0]],
-        "test_combat_bounds_m" => combat
-      })
-
-    target =
-      start_supervised!(
-        Supervisor.child_spec(
-          {Scene,
-           [
-             scene_id: 2,
-             scene_epoch: 7,
-             world_ref: ctx.source,
-             config: target_config,
-             clock: {Clock, ctx.clock},
-             sink: Sink,
-             body_store: {MmoTest.BodyStore, store: ctx.body_store},
-             world_api: Source
-           ]},
-          id: :scope_target_scene
-        )
-      )
-
-    wait(fn -> Scene.observe(target).initialized end)
-    {:ok, endpoint} = Scene.neighbour_endpoint(target)
-    :ok = Scene.connect_neighbour(ctx.scene, endpoint.pid, 0, endpoint)
-    {ctx, player, _} = walk(ctx)
-
-    # 只测试作用接缝：经真实目标 owner 接纳工具伤害，World 授权/几何不在本例验证范围。
-    {:ok, target_context} = Player.hit_context(player)
-
-    hit = %{
-      key: {identity(), 11},
-      target: target_context,
-      request_id: 42,
-      part: :torso,
-      impact: %{energy_j: 1614.43, impulse_ns: 0.0, contact_kind: :blunt},
-      actor: %{
-        identity: identity(),
-        position: target_context.position,
-        cid: 999,
-        life_generation: 1
-      }
-    }
-
-    assert {:ok, receipt} = Player.receive_effect(player, hit)
+    {ctx, player, target, hit, receipt} = streaming_combat()
     old = {{-1, 7, -1}, {2, 10, 2}}
     next_box = {{0, 6, -1}, {3, 9, 2}}
     [stream] = Map.keys(GenServer.call(ctx.source, :window_contributions))
@@ -925,5 +869,151 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
     assert {:ok, cut} = Player.seal(p, start.identity)
     assert cut.stream_shard_id == 2
     assert cut.shard_id == 2
+  end
+
+  defp streaming_combat() do
+    combat = [[-48.0, 464.0, -48.0], [240.0, 624.0, 112.0]]
+
+    ctx =
+      setup_scene(1, %{
+        "travel_max_exclusive_m" => [80.0, 624.0, 112.0],
+        "test_combat_bounds_m" => combat
+      })
+
+    target_config =
+      Map.merge(config(1), %{
+        "travel_min_m" => [80.0, 464.0, -48.0],
+        "travel_max_exclusive_m" => [240.0, 624.0, 112.0],
+        "spawn_probes_m" => [[100.0, 558.0, 40.0]],
+        "test_combat_bounds_m" => combat
+      })
+
+    target =
+      start_supervised!(
+        Supervisor.child_spec(
+          {Scene,
+           [
+             scene_id: 2,
+             scene_epoch: 7,
+             world_ref: ctx.source,
+             config: target_config,
+             clock: {Clock, ctx.clock},
+             sink: Sink,
+             body_store: {MmoTest.BodyStore, store: ctx.body_store},
+             world_api: Source
+           ]},
+          id: :scope_target_scene
+        )
+      )
+
+    wait(fn -> Scene.observe(target).initialized end)
+    {:ok, endpoint} = Scene.neighbour_endpoint(target)
+    :ok = Scene.connect_neighbour(ctx.scene, endpoint.pid, 0, endpoint)
+    {ctx, player, _} = walk(ctx)
+
+    # 只测试作用接缝：经真实目标 owner 接纳工具伤害，World 授权/几何不在本例验证范围。
+    {:ok, target_context} = Player.hit_context(player)
+
+    hit = %{
+      key: {identity(), 11},
+      target: target_context,
+      request_id: 42,
+      part: :torso,
+      impact: %{energy_j: 1614.43, impulse_ns: 0.0, contact_kind: :blunt},
+      actor: %{
+        identity: identity(),
+        position: target_context.position,
+        cid: 999,
+        life_generation: 1
+      }
+    }
+
+    assert {:ok, receipt} = Player.receive_effect(player, hit)
+    {ctx, player, target, hit, receipt}
+  end
+
+  test "同流预备方退出后封口源恢复窗口、接纳冲量并重发基线", _ do
+    {ctx, player, target, hit, _} = streaming_combat()
+    who = identity()
+    :ok = GenServer.call(ctx.source, :hold_windows)
+
+    last =
+      Enum.reduce_while(13..1500, nil, fn seq, _ ->
+        step(ctx, player, seq, 32767)
+
+        if elem(Player.observe(player).state.position, 0) >= 80.0,
+          do: {:halt, seq},
+          else: {:cont, nil}
+      end)
+
+    assert is_integer(last)
+    assert_receive {:mmo_transfer_request, ^who, ^player, 2}
+    assert {:ok, cut} = Player.seal(player, who)
+    next = %{who | scene_id: 2, session_epoch: 2}
+    assert {:ok, imported} = Scene.prepare_transfer(target, next, cut, self())
+    assert :ok = Scene.leave(target, next)
+    refute Process.alive?(imported)
+    assert {:ok, :lingering, _} = Scene.disconnect(ctx.scene, who)
+    assert Process.alive?(cut.stream)
+    assert :sys.get_state(cut.stream).owner == player
+    fresh = %{who | session_epoch: 3}
+    assert {:ok, ^player} = Scene.reattach_linger(ctx.scene, {20, fresh}, self())
+    {:ok, current} = Player.hit_context(player)
+    push = %{hit | key: {who, 12}, target: current, impact: %{hit.impact | impulse_ns: 10.0}}
+    task = Task.async(fn -> Player.receive_effect(player, push) end)
+    wait(fn -> Player.observe(player).pending_impulses == 1 end)
+    tick(ctx, cut.published_tick + 3)
+    assert {:ok, receipt} = Task.await(task, 2000)
+    assert receipt.apply_tick == cut.published_tick + 1
+    assert receipt.body.life == 64
+    assert Player.observe(player).pending_impulses == 0
+    :ok = GenServer.call(ctx.source, :release_windows)
+    wait(fn -> Player.observe(player).collision_window_build == :ready end)
+    tick(ctx, cut.published_tick + 4)
+    assert_receive {:reliable, ^fresh, :control, %Session.SessionStart{}}
+
+    assert_receive {:reliable, ^fresh, :control,
+                    %Session.ToolState{source_id: 0, target_id: 20, life: 64}}
+
+    assert {:ok, ^receipt} = Player.receive_effect(player, push)
+  end
+
+  test "断开清旧输入与追踪 waiter，换代拒绝回投并重发腿伤倍率" do
+    {ctx, p, _, hit, _} = streaming_combat()
+    who = identity()
+    assert {:ok, _} = Player.receive_effect(p, %{hit | key: {who, 15}, part: :legs})
+    step(ctx, p, 13, 0)
+    factor = Player.observe(p).movement_factor
+    assert factor < 1
+    req = %{action: 1, client_intent_seq: 20, request_id: 20}
+    ingress = %{caster_recipient: {self(), who}, received_us: 1_000_000, clock_node: node()}
+    tag = make_ref()
+    Player.cast_spell(p, who, req, ingress, {self(), tag})
+
+    assert_receive {:authority,
+                    {:player_spell_request, ref, from, {:prepare_cast, key, actor, ^req, _}}}
+
+    late =
+      {:track_checked, ref,
+       {:prepare_cast, key, Map.put(actor, :track_admission, :ok), req, from}}
+
+    Player.input(p, who, %Movement.InputBatch{identity: who, frames: [frame(14, 32767)]})
+    assert Player.observe(p).pending_inputs > 0
+    assert {:ok, :lingering, _} = Scene.disconnect(ctx.scene, who)
+    assert_receive {^tag, {:error, :cast_cancelled}}
+    send(p, late)
+    assert %{pending_inputs: 0, pending_spell_requests: 0} = Player.observe(p)
+    fresh = %{who | session_epoch: 4}
+    assert {:ok, ^p} = Scene.reattach_linger(ctx.scene, {20, fresh}, self())
+    send(p, late)
+    wait(fn -> Player.observe(p).collision_window_build == :ready end)
+    tick(ctx, ctx.origin + 14)
+    assert_receive {:reliable, ^fresh, :control, %Session.SessionStart{} = baseline}
+
+    assert_receive {:reliable, ^fresh, :voxel,
+                    %Movement.SpeedScale{factor: ^factor, input_limit: 1.0, apply_tick: apply}}
+
+    assert apply > baseline.server_tick
+    refute_received {:authority, {:player_spell_request, ^ref, _, _}}
   end
 end

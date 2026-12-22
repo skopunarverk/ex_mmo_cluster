@@ -630,4 +630,47 @@ defmodule SceneServer.Movement.ToolActionTest do
     assert {:area, _, [%{target_id: 20}]} = swing(w, attacker, c, 1, 1_000_000)
     assert :sys.get_state(attacker).last_hostile_combat_tick == 0
   end
+
+  test "同一 Player 换代重置每工具序号，保留冷却并拒绝旧代迟到", c do
+    w = area_world(c)
+    player = owner(w, 10, {0.0, 0.0, 0.0})
+    {:ok, actor} = Player.tool_context(player, c.identity)
+
+    apply_hit = fn epoch, seq, at ->
+      a =
+        Map.merge(actor, %{
+          identity: %{c.identity | session_epoch: epoch},
+          received_us: at,
+          clock_node: node()
+        })
+
+      VoxelRegion.World.body_tool(
+        w.world,
+        a,
+        %{action: 1, tool_id: 22, client_intent_seq: seq, direction: {1.0, 0.0, 0.0}},
+        1.0
+      )
+    end
+
+    assert {:ok, _} = apply_hit.(7, 100, 1_000_000)
+    assert {:error, :tool_cooldown} = apply_hit.(8, 1, 1_000_001)
+    assert {:ok, _} = apply_hit.(8, 1, 5_000_000)
+    assert {:error, :replayed_attack} = apply_hit.(8, 1, 8_000_000)
+    assert {:error, :stale_owner} = apply_hit.(7, 101, 9_000_000)
+  end
+
+  test "贴边邻片退出时工具明确失败", c do
+    w = area_world(c)
+    peer = spawn(fn -> :ok end)
+    ref = Process.monitor(peer)
+    assert_receive {:DOWN, ^ref, _, _, _}
+
+    attacker =
+      owner(w, 10, {0.0, 0.0, 0.0}, %{
+        combat_scope: :sovereignty,
+        neighbours: [%{combat_scene: peer}]
+      })
+
+    assert {:error, :scene_unavailable} = swing(w, attacker, c, 1, 1_000_000)
+  end
 end

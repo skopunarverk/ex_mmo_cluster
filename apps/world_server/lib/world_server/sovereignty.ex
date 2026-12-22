@@ -100,7 +100,12 @@ defmodule WorldServer.Sovereignty do
   def combat_context(server, world, world_id, actor, target) do
     source = cell(actor.position)
     {tx, _, tz} = dest = cell(target.position)
-    attacker_kind = Map.get(actor, :controller, :player)
+
+    attacker_kind =
+      if actor[:cid] == 0,
+        do: :world,
+        else: Map.get(actor, :controller, Map.get(actor, :kind, :player))
+
     attacker_cid = Map.get(actor, :cid)
     victim_id = Map.get(target, :id)
 

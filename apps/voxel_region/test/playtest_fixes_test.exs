@@ -362,4 +362,89 @@ defmodule VoxelRegion.PlaytestFixesTest do
     assert elapsed_us < 1_500_000
     IO.puts("[playtest_fixes_test] 27 regions (1728 chunks) snapshot_chunks elapsed_us=#{elapsed_us}")
   end
+
+  test "留场保留相干度和五秒回蓝，换代仅新连接收取状态", c do
+    id = %{session_epoch: 10}
+    a = make_actor(@cid, {0.5, 2.5, 0.5}, {0.5, 1.0, 0.5}, %{identity: id})
+    {:ok, _} = World.send_caster_state(c.w, @cid, 0, {self(), id})
+    assert_receive {:mmo_voxel_bytes, ^id, _}
+
+    req = %{
+      action: 1,
+      request_id: 1,
+      client_intent_seq: 1,
+      catalog_digest: c.digest,
+      direction: {0.0, 0.0, 1.0},
+      micro: {0, 0, 0},
+      granularity: 0,
+      incarnation: 0,
+      owner: {0, 0},
+      material: 0,
+      program: @bolt_bytes
+    }
+
+    assert {:ok, _} =
+             VoxelRegion.TestSupport.spell(
+               c.w,
+               Map.merge(a, %{received_us: 1_000_000, clock_node: node()}),
+               req
+             )
+
+    {:ok, %{energy_j: after_j}} = World.caster_state(c.w, @cid)
+    send(c.w, {:body_coherence, @cid, a.player, 1.0, nil, id})
+    send(c.w, {:body_coherence, @cid, a.player, 0.75, nil, id})
+    send(c.w, {:body_contact, @cid, a.player, body_contact_msg(a.feet)})
+    seq = World.seq(c.w)
+    Clock.advance(c.clock, 5_000_000)
+    send(c.w, {:body_contact, @cid, a.player, body_contact_msg(a.feet)})
+    assert World.seq(c.w) > seq
+    assert {:ok, %{energy_j: gained}} = World.caster_state(c.w, @cid)
+
+    assert_in_delta gained,
+                    after_j +
+                      round(0.9 * min(25_000_000, 5_000_000_000 - round(after_j * 1000))) / 1000,
+                    0.001
+
+    fresh = %{session_epoch: 11}
+    send(c.w, {:body_coherence, @cid, a.player, 0.75, self(), fresh})
+
+    assert_receive {:mmo_voxel_bytes, ^fresh,
+                    <<0x83, 0::64, _::64, ^gained::float-64, _::binary>>}
+
+    refute_received {:mmo_voxel_bytes, ^id, _}
+    assert Process.alive?(c.w)
+  end
+
+  test "换代沿用施法冷却，新序号一次生效，旧代拒绝", c do
+    old = %{session_epoch: 7}
+    fresh = %{session_epoch: 8}
+    a = make_actor(@cid, {0.5, 2.5, 0.5}, {0.5, 1.0, 0.5}, %{identity: old})
+    {:ok, _} = World.send_caster_state(c.w, @cid, 0, {self(), old})
+
+    req = %{
+      action: 1,
+      request_id: 1,
+      client_intent_seq: 1,
+      catalog_digest: c.digest,
+      direction: {0.0, 0.0, 1.0},
+      micro: {0, 0, 0},
+      granularity: 0,
+      incarnation: 0,
+      owner: {0, 0},
+      material: 0,
+      program: @bolt_bytes
+    }
+
+    cast = fn identity, seq, at ->
+      actor = Map.merge(a, %{identity: identity, received_us: at, clock_node: node()})
+      VoxelRegion.TestSupport.spell(c.w, actor, %{req | client_intent_seq: seq, request_id: seq})
+    end
+
+    assert {:ok, _} = cast.(old, 99, 1_000_000)
+    assert :ok = GenServer.call(a.player, {:reconnect, fresh})
+    assert {:error, :cast_too_soon} = cast.(fresh, 1, 1_000_001)
+    assert {:ok, _} = cast.(fresh, 1, 10_000_000)
+    assert {:error, :replayed_attack} = cast.(fresh, 1, 20_000_000)
+    assert {:error, :invalid_state} = cast.(old, 100, 21_000_000)
+  end
 end

@@ -688,7 +688,17 @@ defmodule VoxelRegion.World.Structures do
         body
         | flight: %{
             flight
-            | source: Map.take(actor, [:cid, :identity, :life_generation, :position])
+            | source:
+                Map.take(actor, [
+                  :cid,
+                  :identity,
+                  :life_generation,
+                  :position,
+                  :combat_scope,
+                  :controller,
+                  :guild_id,
+                  :nation_id
+                ])
           }
       }
 
@@ -1717,13 +1727,13 @@ defmodule VoxelRegion.World.Structures do
 
       # 第 0′ 步（设计 §5.3、§7.3）：任何结构步进之前，用拍首状态为全部目标取齐干预场，并给前摇中的施法者累计扰乱量。
       emitters = emitters(ordered, neighbors, tick, catalog)
-      fields = fields(emitters, ordered, neighbors, tick, catalog)
+      fields = fields(state, emitters, ordered, neighbors, tick, catalog)
       state = windup_doses(state, emitters, tick, catalog)
 
       # 第 6 步的邻近终止释放剂量（设计 §5.5；决策稿 §11.3 #6）：上一热拍以来的全部释放按拍首位置取齐、用完清空；
       # 本拍的终止追加进新的队列，下一热拍生效。
       {releases, state} = take_releases(state)
-      doses = release_doses(releases, ordered, neighbors, tick, catalog)
+      doses = release_doses(state, releases, ordered, neighbors, tick, catalog)
 
       # 动量切片 3c（C4）：拍首取走本拍累计的角色单向接触载荷并清空待结算表。
       {contact_loads, state} = take_contact_loads(state)
@@ -5185,7 +5195,7 @@ defmodule VoxelRegion.World.Structures do
   # 不含发出者自身（v2.7 R2）。作用于他人结构先过 `MmoContracts.Harm`（发出者施放时的战斗范围、发出者位置、目标位置；
   # 设计 §14.0 Q7、决策稿 Q6-3）；同一施法者的结构不是“他人”，不判。每个发出者记一行 `voxel_structure_field`，`doses` 的
   # 剂量是“单位精度、零装载”的扰乱量 D0·env·t_eff（与施法者处同一口径，目标的实际欠账取决于它自己的精度与装载）。
-  defp fields(emitters, ordered, neighbors, tick, catalog) do
+  defp fields(state, emitters, ordered, neighbors, tick, catalog) do
     Enum.reduce(emitters, %{}, fn e, acc ->
       hits =
         for {id, %{body: body}} <- ordered,
@@ -5198,7 +5208,7 @@ defmodule VoxelRegion.World.Structures do
             do:
               {id, field,
                body.caster == e.caster or
-                 MmoContracts.Harm.permitted?(e.scope, e.position, n.position)}
+                 VoxelRegion.World.structure_permitted?(state, e.scope, e.position, n.position)}
 
       Logger.info(
         "voxel_structure_field emitter=#{inspect(e.id)} cid=#{e.caster} tick=#{tick} t_eff_s=#{e.t_eff_s} radius_m=#{e.radius_m} " <>
@@ -5232,7 +5242,8 @@ defmodule VoxelRegion.World.Structures do
         dose =
           Enum.sum(
             for e <- emitters,
-                e.caster == cid or MmoContracts.Harm.permitted?(e.scope, e.position, at),
+                e.caster == cid or
+                  VoxelRegion.World.structure_permitted?(state, e.scope, e.position, at),
                 field =
                   Structure.disruption_field(e.structure, distance(e.position, at), tick, catalog),
                 field != nil,
@@ -5567,9 +5578,9 @@ defmodule VoxelRegion.World.Structures do
   # 目标位置），同一施法者的结构不判——与干预场 `fields/5` 同一条判定。每个事件记一行 `voxel_structure_release`
   # （`doses=[{目标 id, 距离 m, 是否准许}]`）。返回 %{目标 id => [%{energy_mj, distance_m}]}；每个目标的剂量按（距离, 能量）
   # 排序，使 `Structure.step/4` 里的浮点求和与释放的先后无关。
-  defp release_doses([], _ordered, _neighbors, _tick, _catalog), do: %{}
+  defp release_doses(_state, [], _ordered, _neighbors, _tick, _catalog), do: %{}
 
-  defp release_doses(releases, ordered, neighbors, tick, %Catalog{runtime: rt}) do
+  defp release_doses(state, releases, ordered, neighbors, tick, %Catalog{runtime: rt}) do
     radius = rt.release_dose_radius_m
     reach = max(1, ceil(radius / @grid_m))
     casters = Map.new(ordered, fn {id, %{body: body}} -> {id, body.caster} end)
@@ -5591,7 +5602,7 @@ defmodule VoxelRegion.World.Structures do
           do:
             {id, d,
              casters[id] == r.caster or
-               MmoContracts.Harm.permitted?(r.scope, r.position, at)}
+               VoxelRegion.World.structure_permitted?(state, r.scope, r.position, at)}
         )
         |> Enum.sort()
 

@@ -8,6 +8,16 @@ defmodule SceneServer.Movement.CombatAccess do
   @spec evaluate(term(), map(), map(), (map(), map() -> map()) | nil) ::
           {:ok, map()} | {:error, atom()}
   def evaluate(world, actor, target, resolver) do
+    if Harm.in_scope?(target.scope, actor.position, target.position) and
+         (actor.cid == 0 or not is_map_key(actor, :combat_scope) or
+            Harm.in_scope?(actor.combat_scope, actor.position, target.position)) do
+      evaluate_context(world, actor, target, resolver)
+    else
+      {:error, :outside_scope}
+    end
+  end
+
+  defp evaluate_context(world, actor, target, resolver) do
     ctx =
       if resolver do
         resolver.(actor, target)
@@ -85,6 +95,7 @@ defmodule SceneServer.Movement.CombatAccess do
       source =
         Map.take(actor, [
           :cid,
+          :kind,
           :position,
           :controller,
           :guild_id,
@@ -106,7 +117,14 @@ defmodule SceneServer.Movement.CombatAccess do
           :militia?
         ])
 
-      args = [Sovereignty, authority, Map.get(actor, :world_id, "qinglan"), source, victim]
+      args = [
+        Sovereignty,
+        target[:combat_view] || authority,
+        Map.get(actor, :world_id, "qinglan"),
+        source,
+        victim
+      ]
+
       :erpc.call(host, Sovereignty, :combat_context, args, 5_000)
     end
   end

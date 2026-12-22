@@ -338,7 +338,24 @@ defmodule WorldServer.Movement.ProjectileMobTest do
   test "野兽快照与投射物采样、最终接纳共同遵守城区和飞地停火", c do
     assert {:sample, _, _, {_, target}, _, _} = sample(c.actor)
     assert target.kind == :beast
+
+    assert {:error, :combat_not_permitted} =
+             Projectile.track_target(
+               nil,
+               Map.put(c.actor, :combat_scope, nil),
+               target.id,
+               target.life_generation
+             )
+
     assert :ok = Projectile.track_target(nil, c.actor, target.id, target.life_generation)
+    :sys.suspend(c.p)
+
+    try do
+      assert {:error, :target_unavailable} =
+               Projectile.track_target(nil, c.actor, target.id, target.life_generation)
+    after
+      :sys.resume(c.p)
+    end
 
     assert {:error, :stale_life} =
              Projectile.track_target(nil, c.actor, target.id, target.life_generation + 1)
@@ -382,9 +399,18 @@ defmodule WorldServer.Movement.ProjectileMobTest do
     who = %{identity(78) | scene_id: 2}
     {p, start} = join(c, who, 21, "乙", "player", {9.0, 3.0, 2.0})
     ready(c, who, p, start)
+    for _ <- 1..36, do: tick(c)
+
+    await(fn ->
+      Enum.any?(Scene.observe(c.scene).characters, &(&1.identity == who and &1.active))
+    end)
+
+    rep = Scene.observe(c.scene).replication_pid
+    SceneServer.Movement.Replication.flush(rep)
+    id = h.target.id
+    assert_receive {:mmo_reliable, ^who, _, %MmoContracts.Session.EntityEnter{entity_id: ^id}}
     assert {:ok, _} = Projectile.deliver(h)
     Projectile.notify(h, 103)
-    id = h.target.id
 
     for recipient <- [c.actor.identity, who] do
       assert_receive {:mmo_reliable, ^recipient, _,
@@ -394,11 +420,27 @@ defmodule WorldServer.Movement.ProjectileMobTest do
                       %MmoContracts.Session.ToolState{target_id: ^id, source_id: 0, life: life} =
                         hp}
 
-      assert life in 0..100
+      assert life == 100
+
+      assert %{
+               identity: ^recipient,
+               source_life: 0,
+               source_session: 0,
+               action_seq: 0,
+               request_id: 0,
+               target_life: generation,
+               recoverable: 0
+             } = hp
+
+      assert generation == h.target.life_generation
       assert {:ok, bytes} = MmoContracts.Session.Codec.encode(hp)
       assert {:ok, ^hp} = MmoContracts.Session.Codec.decode(IO.iodata_to_binary(bytes))
     end
 
+    Player.observe(c.p)
+    Scene.observe(c.scene)
+    SceneServer.Movement.Replication.observe(Scene.observe(c.scene).replication_pid)
+    refute_received {:mmo_reliable, _, _, %MmoContracts.Session.ToolState{target_id: ^id}}
     refute_received {:mmo_reliable, _, _, %MmoContracts.Session.ProjectileHit{world_seq: 103}}
     for _ <- 1..6, do: tick(c)
     assert {:ok, :lingering, _} = Scene.disconnect(c.scene, c.actor.identity)
@@ -434,6 +476,15 @@ defmodule WorldServer.Movement.ProjectileMobTest do
     await(fn -> not Process.alive?(p0) end)
     {gate, who, p} = connect.(41)
     {source_gate, source_id, source} = connect.(42)
+    for _ <- 1..36, do: tick(c)
+
+    await(fn ->
+      Enum.any?(Scene.observe(c.scene).characters, &(&1.identity == who and &1.active))
+    end)
+
+    SceneServer.Movement.Replication.flush(Scene.observe(c.scene).replication_pid)
+    observer = c.actor.identity
+    assert_receive {:mmo_reliable, ^observer, _, %MmoContracts.Session.EntityEnter{entity_id: 41}}
 
     {:ok, actor} =
       Player.authorize_tool(source, source_id, %{client_intent_seq: 123, action: 1}, %{})
@@ -451,10 +502,17 @@ defmodule WorldServer.Movement.ProjectileMobTest do
 
     assert {:ok, r} = Player.receive_effect(p, attack)
     assert {:body, ^r} = Player.finish_tool(source, actor.action_key, {:body, r})
-    observer = c.actor.identity
 
     assert_receive {:mmo_reliable, ^observer, _,
                     %MmoContracts.Session.ToolState{source_id: 42, target_id: 41}}
+
+    assert_receive {:mmo_reliable, ^who, _,
+                    %MmoContracts.Session.ToolState{source_id: 42, target_id: 41, request_id: 45}}
+
+    SceneServer.Movement.Replication.observe(Scene.observe(c.scene).replication_pid)
+
+    refute_received {:mmo_reliable, _, _,
+                     %MmoContracts.Session.ToolState{source_id: 42, target_id: 41}}
 
     send(source_gate, :stop)
     await(fn -> :sys.get_state(source).gate == nil end)
@@ -480,19 +538,11 @@ defmodule WorldServer.Movement.ProjectileMobTest do
 
     assert lethal.body.life < 10
 
-    # 热生理契约有 130 秒抢救期，推进到最后一秒，再由身体时钟完成死亡结算。
-    :sys.replace_state(p, fn s ->
-      %{
-        s
-        | body: %{s.body | lethal_s: 129.0},
-          climate: %{"ambient_kelvin" => 293.15, "climate_zones" => []}
-      }
-    end)
-
-    send(p, :body_tick)
-    assert :sys.get_state(p).body.status == :dead
-    tick(c)
-    await(fn -> not Process.alive?(p) end)
+    # 身体已真实重伤，独立在纯生理接口核对完整抢救窗，不写在线状态。
+    body = :sys.get_state(p).body
+    dying = SceneServer.Body.progress(body, 129.0)
+    assert dying.status == :dying
+    assert SceneServer.Body.progress(dying, 1.0).status == :dead
   end
 
   defp relay(parent) do
@@ -504,5 +554,90 @@ defmodule WorldServer.Movement.ProjectileMobTest do
         send(parent, msg)
         relay(parent)
     end
+  end
+
+  test "重连窗口延迟跨过冲量拍仍只命中一次，等待者收到原拍结算", c do
+    old = c.actor.identity
+    {:ok, target} = Player.hit_context(c.p, 20)
+    actor = %{c.actor | cid: 33, identity: identity(333), position: {3.0, 1.5, 2.0}}
+
+    hit = %{
+      actor: actor,
+      target: target,
+      request_id: 11,
+      key: {actor.identity, 11},
+      part: :torso,
+      impact: %{energy_j: 1614.43, impulse_ns: 12.0, contact_kind: :blunt}
+    }
+
+    task = Task.async(fn -> Player.receive_effect(c.p, hit) end)
+    await(fn -> :sys.get_state(c.p).pending_impulses != [] end)
+    [item] = :sys.get_state(c.p).pending_impulses
+    assert {:ok, :lingering, _} = Scene.disconnect(c.scene, old)
+    fresh = %{old | session_epoch: 99}
+    :sys.suspend(c.base.source)
+
+    try do
+      assert {:ok, _} = Scene.reattach_linger(c.scene, {20, fresh}, self())
+      for _ <- 1..3, do: tick(c)
+      assert {:ok, r} = Task.await(task, 1500)
+      assert r.apply_tick == item.apply_tick
+      assert r.impulse_seq == item.impulse_seq
+      assert r.body.life == 80
+      assert {:ok, ^r} = Player.receive_effect(c.p, hit)
+      assert :sys.get_state(c.p).pending_impulses == []
+    after
+      :sys.resume(c.base.source)
+    end
+
+    await(fn -> Scene.observe(c.scene).queue_length > 0 end)
+    tick(c)
+    assert_receive {:mmo_reliable, ^fresh, _, %MmoContracts.Session.SessionStart{} = start}
+
+    assert_receive {:mmo_reliable, ^fresh, _,
+                    %MmoContracts.Movement.SpeedScale{apply_tick: apply_tick}}
+
+    assert apply_tick > start.server_tick
+
+    assert_receive {:mmo_reliable, ^fresh, _,
+                    %MmoContracts.Session.ToolState{
+                      source_id: 0,
+                      request_id: 0,
+                      target_id: 20,
+                      life: 80
+                    }}
+  end
+
+  @tag timeout: 12_000
+  test "重接慢于 Player 生命周期调用上限，Scene 保留迟到的新写代次", c do
+    {:ok, target} = Player.hit_context(c.p)
+
+    hit = %{
+      actor: %{c.actor | cid: 33},
+      target: target,
+      request_id: 12,
+      key: {identity(33), 12},
+      part: :torso,
+      impact: %{energy_j: 400.0, impulse_ns: 0.0, contact_kind: :blunt}
+    }
+
+    assert {:ok, _} = Player.receive_effect(c.p, hit)
+    assert {:ok, :lingering, _} = Scene.disconnect(c.scene, c.actor.identity)
+    fresh = %{c.actor.identity | session_epoch: 102}
+    :sys.suspend(c.p)
+
+    try do
+      assert {:error, {:stop_timeout, _}} =
+               GenServer.call(c.scene, {:reattach_linger, {20, fresh}, self()}, 6500)
+
+      assert Process.alive?(c.scene)
+    after
+      :sys.resume(c.p)
+    end
+
+    await(fn -> match?(%{identity: ^fresh}, Scene.character_owner(c.scene, 20)) end)
+    assert {:ok, %{identity: ^fresh}} = Player.hit_context(c.p)
+    assert :sys.get_state(c.p).gate == nil
+    assert Process.alive?(c.scene)
   end
 end

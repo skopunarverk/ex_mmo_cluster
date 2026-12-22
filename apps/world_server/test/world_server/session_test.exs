@@ -35,6 +35,8 @@ defmodule WorldServer.SessionTest do
     def start_link(owner), do: GenServer.start_link(__MODULE__, owner, name: __MODULE__)
     def init(owner), do: {:ok, owner}
 
+    def handle_info({:left, _, _} = message, owner), do: handle_cast(message, owner)
+
     def handle_cast(message, owner) do
       send(owner, {:target_message, message})
       {:noreply, owner}

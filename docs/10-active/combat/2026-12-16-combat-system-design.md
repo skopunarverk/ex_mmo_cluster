@@ -487,3 +487,12 @@ python -B Docs/R5/tools/run_tests.py filter=Voxim.Mob.ActionCue+Voxim.Mob.SkillP
 - P1-10、P1-11。Hello 73 字节布局不变。旁观者用 `ToolState.source_id/source_life/source_session/action_seq` 识别攻击，`target_id/target_life` 限定目标生命代次，读取 `life/recoverable`。命中观察帧 request_id 为 0。投射物确认用 `ProjectileHit.world_seq/projectile_seq/projectile_n` 去重，`position/q_j` 呈现命中。生命独立下发，沿用探测语义的零来源 ToolState（source_id、source_session、source_life、action_seq、request_id 均为 0），只更新血条，不触发受击，不依赖投射物消息先到。持续热伤由身体 owner 在生命改变时推送。玩家自己的身体仍读 BodyState。
 - 依据为 [OTP 进程监视与信号顺序](https://www.erlang.org/doc/system/ref_man_processes.html) 和 [GenServer 异步回复](https://hexdocs.pm/elixir/GenServer.html#reply/2)。不同发送者之间无全局顺序，断连按身份去重，流随当前身体 owner 生命周期释放。采样不能在 World 内同步等待会回查 World 的主权解析。场景、玩家与 World 不增设第二份战斗账本。
 - 验证入口为 WorldServer.Movement.ProjectileMobTest、SceneServer.Movement.Phase4CombatLegalityAndLingerTest、ToolActionTest 和 VoxelRegion.MagicHomingWorldTest。覆盖双端断线、受击和同生命重接、主权接缝、禁伤、扣费、冷恢复及旁观者回执。客户端表现和真实部署数据另验。
+
+### 2026-12-21 终审修订，替代上述同项生命周期约定
+
+- 每次已接纳的敌对作用从最后一击续满 720 模拟拍，包括留场中再次受击。第 719 拍仍可接管，第 720 拍退休。世界源不触发战斗记账，野兽和世界源仍受飞地、城区约束，均不进入玩家犯罪账。死亡和新生命分属不同留场窗口。
+- 离线时 Player 取消待授权请求和输入，保留碰撞、相干度和能量推进。World 只对当前代次的有效 Gate 发布 0x83。换代保留 PID 对应工具和施法冷却的 next_us，序号只在同一会话内比较。建造与附件的回放状态按连接分组。
+- 重接只重发客户端基线。服务器照常逐拍消费碰撞 FIFO、冲量及原等待者。已结算项由 SessionStart 和身体报告体现，未来项按有效拍发到新身份。基线 fence 后重新发布 SpeedScale，包含 factor、input_limit。首次基线、重接和复活时给本人发送 request_id=0、source_id=0、target_id=自身的 ToolState，target_life 为本人代次锚。
+- 移交未提交由源恢复中性模拟，预备方退出不关闭共用流。CollisionStream 在源退出前保留封口后的增量，撤销时按游标重放，提交后按新 owner 确认退休。提交中的 Gate DOWN 和后续 claim 由 Session 排在提交判定之后。慢调用超时保留当前归属，按同发送者顺序确认迟到结果。依据见 [OTP 进程与消息顺序](https://www.erlang.org/doc/system/ref_man_processes.html) 和 [GenServer.call](https://hexdocs.pm/elixir/GenServer.html#call/3)，超时不等于对端没有执行。
+- World 在保护提交和初始化时更新其现有只读 ETS 投影，战斗读取不再依赖反向同步等待 World 的邮箱。结构干预、供能与释放剂量直接使用提交版本的保护数据。依据见 [OTP ETS 单对象原子读写](https://www.erlang.org/doc/apps/stdlib/ets.html)。Harm.in_scope?/3 仅作几何判断，主权模式最终许可需要完整判词。飞行物保留来源域，扫掠前先做保守空间筛选并在本轮内复用同对判词。跟踪预检区分回巢免疫、缺样和不存在，回投必须仍为同身份同生命的准备态。
+- 旁观事件按复制 worker 已发布的观察关系投递，沿用三维 30 m 进入、34 m 退出滞回。身体报告负责生命变化投影，已有工具或投射物回执时不重复投影。Hello 73 保持字节兼容，旧 r7 客户端不能正确解释旁观语义，须与客户端修订协调发布。

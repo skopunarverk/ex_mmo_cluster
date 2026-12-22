@@ -598,6 +598,9 @@ defmodule SceneServer.Mob.Runtime do
               body = report(r.life_after, r.status_after)
               SceneServer.Movement.Scene.projectile_life(s.owner, center(mob, spec), h, body)
 
+            r.life_after != Body.life(s.field.mobs[id].body, spec) ->
+              broadcast_life(s, mob, spec)
+
             true ->
               :ok
           end
@@ -648,6 +651,7 @@ defmodule SceneServer.Mob.Runtime do
     %{
       player: {:mob, self(), id},
       kind: :beast,
+      admission: Field.admission(m),
       id: eid,
       identity: identity(s, id),
       life_generation: m.body.life_generation,
@@ -656,6 +660,7 @@ defmodule SceneServer.Mob.Runtime do
       velocity: m.velocity,
       profile: Field.profile(spec),
       scope: s.combat_scope,
+      combat_view: s[:combat_view],
       status: m.body.status,
       tissue_k: Body.skin_k(m.body, spec),
       tissue_c_j_per_k: spec.skin_heat_cap_j_k,
@@ -939,6 +944,7 @@ defmodule SceneServer.Mob.Runtime do
           cid: entity_id(acc, id),
           identity: identity(acc, id),
           kind: :beast,
+          combat_scope: acc[:combat_scope],
           controller: :beast,
           life_generation: m.body.life_generation,
           entity_epoch: acc.runtime_epoch,

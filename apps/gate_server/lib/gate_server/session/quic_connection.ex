@@ -1942,7 +1942,10 @@ defmodule GateServer.Session.QuicConnection do
     if request = Map.get(pending, :request), do: :gen_server.receive_response(request, 0)
     if timer = Map.get(pending, :ready_timer), do: Process.cancel_timer(timer)
     WorldServer.Session.cancel_transfer(state.listener, state.identity, pending.cid)
-    if pending.route != nil, do: state.scene.leave(pending.route.scene_ref, pending.identity)
+
+    if pending.route != nil and state.scene != SceneServer.Movement.Scene,
+      do: state.scene.leave(pending.route.scene_ref, pending.identity)
+
     clear_transfer_frames(%{state | pending_transfer: nil})
   end
 

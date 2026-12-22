@@ -242,7 +242,14 @@ defmodule VoxelRegion.World.Tools do
     previous = tool_session(state, actor.player, id)
     interval = ceil(tool["interval_seconds"] * 1_000_000)
 
-    case Damage.admit_attack(previous, request.client_intent_seq, now, interval, actor.tick_us) do
+    case Damage.admit_attack(
+           previous,
+           request.client_intent_seq,
+           now,
+           interval,
+           actor.tick_us,
+           actor.identity
+         ) do
       {:error, reason} ->
         Logger.info(
           "voxel_tool_rate request_id=#{request.request_id} client_seq=#{request.client_intent_seq} result=#{reason} clock_node=#{Map.get(actor, :clock_node)} received_us=#{now} tat_us=#{previous.next_us} tick_us=#{actor.tick_us}"

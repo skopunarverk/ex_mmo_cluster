@@ -284,19 +284,25 @@ defmodule WorldServer.Session do
             }
 
             GenServer.reply(commit.from, :ok)
-            {:noreply, put_character(state, commit.cid, owner)}
+
+            if commit[:disconnected] do
+              {:noreply,
+               start_down_eviction(delete_character(state, commit.cid), commit.cid, owner)}
+            else
+              {:noreply, maybe_drain_next(put_character(state, commit.cid, owner), commit.cid)}
+            end
 
           {:ok, _} ->
             # 提交期间原 owner 已变更：目标已激活 Player，纳入 draining 等待确认退场。
             state = add_draining(state, commit.cid, commit_target(commit))
             safe_leave_scene(commit.route.scene_ref, commit.fresh, 2)
             GenServer.reply(commit.from, {:error, :stale_owner})
-            {:noreply, state}
+            {:noreply, maybe_drain_next(state, commit.cid)}
 
           {other, _} ->
             state = add_draining(state, commit.cid, commit_target(commit))
             GenServer.reply(commit.from, other)
-            {:noreply, state}
+            {:noreply, disconnect_failed_commit(state, commit)}
         end
     end
   end
@@ -416,7 +422,7 @@ defmodule WorldServer.Session do
         deadline_ms: deadline_ms
       }
 
-      if Map.has_key?(state.active_claims, cid) do
+      if busy?(state, cid) do
         queues =
           Map.update(state.claim_queues, cid, :queue.in(req, :queue.new()), &:queue.in(req, &1))
 
@@ -544,9 +550,10 @@ defmodule WorldServer.Session do
           {:owner, cid, identity} ->
             case Map.get(state.characters, cid) do
               %{identity: ^identity, pid: gate_pid} ->
-                if Process.alive?(gate_pid),
-                  do: {cid, state},
-                  else: {cid, delete_character(state, cid)}
+                if Process.alive?(gate_pid) or
+                     Enum.any?(state.pending_commits, fn {_, job} -> job.old == identity end),
+                   do: {cid, state},
+                   else: {cid, delete_character(state, cid)}
 
               _ ->
                 {cid, state}
@@ -577,10 +584,26 @@ defmodule WorldServer.Session do
       |> add_draining(commit.cid, commit_target(commit))
 
     GenServer.reply(commit.from, {:error, {:commit_crashed, reason}})
-    {:noreply, state}
+    {:noreply, disconnect_failed_commit(state, commit)}
+  end
+
+  defp disconnect_failed_commit(state, commit) do
+    if commit[:disconnected] && state.characters[commit.cid] do
+      start_down_eviction(
+        delete_character(state, commit.cid),
+        commit.cid,
+        state.characters[commit.cid]
+      )
+    else
+      maybe_drain_next(state, commit.cid)
+    end
   end
 
   defp handle_controller_down(state, ref, pid) do
+    for {fresh, entry} <- state.prepared_players,
+        entry.pid == pid,
+        do: safe_leave_scene(entry.scene_ref, fresh, 1)
+
     prepared_players = Map.reject(state.prepared_players, fn {_k, e} -> e.pid == pid end)
     state = %{state | prepared_players: prepared_players}
 
@@ -591,8 +614,12 @@ defmodule WorldServer.Session do
 
     state =
       Enum.reduce(down_owners, state, fn {cid, owner}, acc ->
-        acc = delete_character(acc, cid)
-        start_down_eviction(acc, cid, owner)
+        case Enum.find(acc.pending_commits, fn {_, job} ->
+               job.cid == cid && job.old == owner.identity
+             end) do
+          {ref, job} -> put_in(acc.pending_commits[ref], Map.put(job, :disconnected, true))
+          nil -> start_down_eviction(delete_character(acc, cid), cid, owner)
+        end
       end)
 
     {:noreply, state}
@@ -698,7 +725,9 @@ defmodule WorldServer.Session do
                 join_or_resume(req, identity)
               catch
                 :exit, reason ->
-                  safe_leave_scene(req.route.scene_ref, identity, 2)
+                  if req.scene != SceneServer.Movement.Scene,
+                    do: safe_leave_scene(req.route.scene_ref, identity, 2)
+
                   {:error, {:join_failed, reason}}
               end
             end
@@ -862,8 +891,13 @@ defmodule WorldServer.Session do
   defp tag_active?(state, {:draining, cid, identity}),
     do: state.draining |> Map.get(cid, []) |> Enum.any?(&(&1.identity == identity))
 
+  defp busy?(state, cid),
+    do:
+      Map.has_key?(state.active_claims, cid) or
+        Enum.any?(state.pending_commits, fn {_, job} -> job.cid == cid end)
+
   defp maybe_drain_next(state, cid) do
-    if Map.has_key?(state.active_claims, cid), do: state, else: drain_next_claim(state, cid)
+    if busy?(state, cid), do: state, else: drain_next_claim(state, cid)
   end
 
   defp drain_next_claim(state, cid) do
@@ -955,7 +989,9 @@ defmodule WorldServer.Session do
         :ok
 
       {:error, reason} ->
-        safe_leave_scene(target.scene_ref, target.identity, 2)
+        if target.scene != SceneServer.Movement.Scene,
+          do: safe_leave_scene(target.scene_ref, target.identity, 2)
+
         {:error, {:eviction_failed, reason}}
     end
   catch
@@ -970,7 +1006,9 @@ defmodule WorldServer.Session do
       {:error, {:eviction_failed, reason}}
 
     :exit, reason ->
-      safe_leave_scene(target.scene_ref, target.identity, 2)
+      if target.scene != SceneServer.Movement.Scene,
+        do: safe_leave_scene(target.scene_ref, target.identity, 2)
+
       {:error, {:eviction_failed, reason}}
   end
 

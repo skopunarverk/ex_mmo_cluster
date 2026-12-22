@@ -235,21 +235,38 @@ defmodule SceneServer.Movement.Phase4CombatLegalityAndLingerTest do
     assert remaining == 720
     assert Process.alive?(player)
 
+    for _ <- 1..5, do: tick(ctx)
+    expiry = :sys.get_state(player).detached_linger_until_tick
     # 留场期间仍可被二次命中且不因 gate=nil 崩溃
     assert {:ok, r2} = GenServer.call(player, {:receive_effect, %{hit | key: {:p4_linger, 2}}})
     assert r2.target_life == orig_life_gen
+    assert :sys.get_state(player).detached_linger_until_tick == expiry + 5
 
     # 重连接管同一生命
+    assert {:error, :stale_owner} = Scene.reattach_linger(ctx.scene, {3002, combat_who}, self())
+
     assert {:ok, %{life_generation: ^orig_life_gen}} =
              Scene.reattach_linger(ctx.scene, combat_who, self())
 
     # 再次断线并推进满 720 拍 -> 自动过期离场
     assert {:ok, :lingering, _} = Scene.disconnect(ctx.scene, combat_who)
 
-    for _ <- 1..725 do
+    for _ <- 1..719 do
       tick(ctx)
     end
 
+    assert :sys.get_state(player).simulation_tick ==
+             :sys.get_state(player).detached_linger_until_tick - 1
+
+    tick(ctx)
     await(fn -> not Process.alive?(player) end)
+  end
+
+  test "已退出的 Player 不能击穿场景的断开与重接", _ do
+    pid = spawn(fn -> :ok end)
+    ref = Process.monitor(pid)
+    assert_receive {:DOWN, ^ref, _, _, _}
+    assert {:ok, :not_in_combat} = Player.begin_disconnect_linger(pid)
+    assert {:error, :not_lingering} = Player.reattach_linger(pid, self())
   end
 end

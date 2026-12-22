@@ -710,8 +710,14 @@ defmodule VoxelRegion.World do
     do: VoxelRegion.World.PageLoad.call(server, {:protection_holder, cell})
 
   @doc "查询攻守双方所在格是否受秩序飞地停战保护。"
+  def enclave_truce?({:enclaves, tid}, from, to),
+    do: Protection.enclave_truce?(:ets.lookup_element(tid, :combat_protection, 2), from, to)
+
   def enclave_truce?(server, from, to),
     do: VoxelRegion.World.PageLoad.call(server, {:enclave_truce?, from, to})
+
+  @doc "Scene 装配时取得只读飞地索引，提交时不回调等待 Player 的 World 邮箱。"
+  def combat_view(server), do: GenServer.call(server, :combat_view)
 
   @doc "全局系统功能（玩法闭环 P2）：查询角色当前持有的全部物品堆叠（含派生名与物性统计）。"
   def item_balances(server \\ @name, cid) do
@@ -2081,6 +2087,7 @@ defmodule VoxelRegion.World do
 
         # 持久化的结构记录一次校验换回运行值（魔法 v2 切片 4c，Q4-7）；须先于本回合任何写日志的事务。
         state = VoxelRegion.World.Structures.restore(state)
+        :ets.insert(state.snapshot_ets, {:combat_protection, state.protection})
 
         state =
           if state.world_profile != nil and
@@ -2274,6 +2281,8 @@ defmodule VoxelRegion.World do
 
   # 统一授权的执行点：每个请求先经 `VoxelRegion.Access.admit/1` 与 `World.ProfileGate.admit/2`，再进入接纳与装页。
   @impl true
+  def handle_call(:combat_view, _, state), do: {:reply, {:enclaves, state.snapshot_ets}, state}
+
   def handle_call({:page_request, request, message}, from, state) do
     with :ok <- Access.admit(message),
          :ok <- ProfileGate.admit(state.world_profile, message) do
@@ -3042,22 +3051,16 @@ defmodule VoxelRegion.World do
   end
 
   # 玩家施法者状态出口（QUIC 接纳与显式请求）：先开户（无键时一次性充能并提交），再按开户后的账发状态。
-  defp call({:send_caster_state, cid, request_id, recipient}, from, state) do
-    state = %{state | caster_recipients: Map.put(state.caster_recipients, cid, recipient)}
+  defp call({:send_caster_state, cid, request_id, {gate, identity} = recipient}, from, state) do
+    case state.caster_coherence[cid] do
+      {%{session_epoch: epoch}, _} when epoch > identity.session_epoch ->
+        {:reply, {:error, :stale_owner}, state}
 
-    case Casting.open_account(state, cid) do
-      {:ok, state} ->
-        {:reply, result, state} = call({:caster_state, cid}, from, state)
+      {^identity, _} when not is_map_key(state.caster_recipients, cid) ->
+        {:reply, {:error, :invalid_session}, state}
 
-        case result do
-          {:ok, caster} -> Casting.publish_caster_state(recipient, request_id, caster)
-          {:error, _} -> :ok
-        end
-
-        {:reply, result, state}
-
-      {:error, reason} ->
-        {:reply, {:error, reason}, state}
+      _ when is_pid(gate) ->
+        open_caster(state, cid, request_id, recipient, from)
     end
   end
 
@@ -3099,7 +3102,8 @@ defmodule VoxelRegion.World do
                  request.client_intent_seq,
                  actor.received_us,
                  interval,
-                 actor.tick_us
+                 actor.tick_us,
+                 actor.identity
                )
            ) do
       if session == nil do
@@ -4475,7 +4479,11 @@ defmodule VoxelRegion.World do
     do: info({:body_coherence, cid, nil, factor, gate, identity}, state)
 
   defp info({:body_coherence, cid, pid, factor, gate, identity}, state) do
-    stale? =
+    stale_recipient? = case state.caster_recipients[cid] do
+      {_, %{session_epoch: epoch}} when epoch > identity.session_epoch -> true
+      _ -> false
+    end
+    stale? = stale_recipient? or
       case Map.get(state.caster_coherence, cid) do
         {%{session_epoch: existing_epoch}, _} when existing_epoch > identity.session_epoch -> true
         _ -> false
@@ -4491,11 +4499,15 @@ defmodule VoxelRegion.World do
       state = %{
         state
         | caster_coherence: Map.put(state.caster_coherence, cid, value),
-          caster_recipients: Map.put(state.caster_recipients, cid, {gate, identity}),
+          caster_recipients:
+            if(is_pid(gate),
+              do: Map.put(state.caster_recipients, cid, {gate, identity}),
+              else: Map.delete(state.caster_recipients, cid)
+            ),
           caster_monitors: monitors
       }
 
-      if changed and state.magic != nil do
+      if changed and is_pid(gate) and state.magic != nil do
         Casting.publish_caster_state({gate, identity}, 0, Casting.caster_status(state, cid))
       end
 
@@ -4535,7 +4547,7 @@ defmodule VoxelRegion.World do
   end
 
   defp info(
-         {:burst_shockwave_candidates, id, burst, caster_cid, _scope, mech_budget_mj,
+         {:burst_shockwave_candidates, id, burst, caster_cid, scope, mech_budget_mj,
           shield_obstacles, candidates},
          state
        ) do
@@ -4544,7 +4556,8 @@ defmodule VoxelRegion.World do
     eligible =
       Enum.filter(candidates, fn target ->
         target.id == caster_cid or
-          MmoContracts.Harm.permitted?(target.scope, burst.center, target.position)
+          ((caster_cid == 0 or scope != nil) and
+             MmoContracts.Harm.in_scope?(target.scope, burst.center, target.position))
       end)
 
     occluded_fn = fn origin, dir, dist, st ->
@@ -4591,6 +4604,7 @@ defmodule VoxelRegion.World do
           key: {:burst_shockwave, state.cv, id, d.target.id},
           actor: %{
             cid: caster_cid,
+            combat_scope: scope,
             controller: burst.controller,
             position: burst.center,
             identity: nil
@@ -5867,4 +5881,38 @@ defmodule VoxelRegion.World do
 
   @impl true
   def code_change(:region_bases, state, _extra), do: {:ok, Map.put_new(state, :region_bases, %{})}
+
+  defp open_caster(state, cid, request_id, recipient, from) do
+    state = %{state | caster_recipients: Map.put(state.caster_recipients, cid, recipient)}
+
+    case Casting.open_account(state, cid) do
+      {:ok, state} ->
+        {:reply, result, state} = call({:caster_state, cid}, from, state)
+
+        case result do
+          {:ok, caster} -> Casting.publish_caster_state(recipient, request_id, caster)
+          {:error, _} -> :ok
+        end
+
+        {:reply, result, state}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
+  end
+
+  @doc "结构干预、供能与释放剂量在当前 World 的保护版本上裁决，不回调本进程。"
+  def structure_permitted?(state, :sovereignty, from, to) do
+    with backend when not is_nil(backend) <- state.projectile_backend,
+         {x, _, z} = dest <- combat_cell(to),
+         false <- Protection.enclave_truce?(state.protection, combat_cell(from), dest) do
+      backend.structure_permitted?(state.world_id, {x, z})
+    else
+      _ -> false
+    end
+  end
+
+  def structure_permitted?(_, scope, from, to), do: MmoContracts.Harm.permitted?(scope, from, to)
+
+  defp combat_cell({x, y, z}), do: {floor(x), floor(y), floor(z)}
 end

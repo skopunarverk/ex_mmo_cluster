@@ -16,6 +16,7 @@ defmodule SceneServer.Movement.TransferTailTest do
     @moduledoc "只测试：固定快照；cut 之后的增量已被退休（同 `Replica.canonical_deltas_after/2` 的显式拒绝）。"
     use GenServer
     def start_link(snapshot), do: GenServer.start_link(__MODULE__, snapshot)
+    def authority_ref(_), do: nil
     def init(snapshot), do: {:ok, snapshot}
 
     def canonical_snapshot_and_subscribe(pid, _, subscriber, ref, _),
@@ -28,11 +29,14 @@ defmodule SceneServer.Movement.TransferTailTest do
       {:reply, :ok, snapshot}
     end
 
+    def handle_call({:deltas_after, _seq}, _, %{transaction_seq: 1} = snapshot),
+      do: {:reply, [], snapshot}
+
     def handle_call({:deltas_after, _seq}, _, snapshot),
       do: {:reply, {:error, :before_replica_snapshot}, snapshot}
   end
 
-  setup do
+  setup tags do
     profile =
       Path.expand("../../../../../../Voxim/Docs/M0/fixtures/suite.json", __DIR__)
       |> File.read!()
@@ -41,6 +45,7 @@ defmodule SceneServer.Movement.TransferTailTest do
       |> Map.put("fixed_hz", 60)
 
     base = %{
+      "combat_bounds_m" => [[-30, -30, -30], [30, 30, 30]],
       "schema" => "voxim-m1-demo-v1",
       "l0_min" => [-1, -1, -1],
       "l0_max_exclusive" => [1, 1, 1],
@@ -50,7 +55,7 @@ defmodule SceneServer.Movement.TransferTailTest do
 
     snapshot = %Voxel.CanonicalSnapshot{
       content_version: 9,
-      transaction_seq: 0,
+      transaction_seq: if(tags[:combat], do: 1, else: 0),
       l0_min: {-1, -1, -1},
       l0_max_exclusive: {1, 1, 1},
       chunks:
@@ -115,38 +120,7 @@ defmodule SceneServer.Movement.TransferTailTest do
   end
 
   test "无 stream 移交遇到已退休的增量历史：目标 Scene 显式拒绝、不建 Player、自身照常运行", ctx do
-    who = %Session.Identity{session_epoch: 1, scene_id: 1, scene_epoch: 7}
-    profile = %{MmoContracts.Relation.blank() | name: "移交玩家"}
-
-    {:ok, player} =
-      Scene.join(ctx.scene, who, %{id: 10, kind: "player", profile: profile}, self())
-
-    await(fn -> Scene.observe(ctx.scene).queue_length > 0 end)
-    tick(ctx)
-    assert_receive {:mmo_reliable, ^who, 1, %Session.SessionStart{} = start}, 2000
-    Player.time_probe(player, who, %Session.TimeProbe{request_id: 1, client_send_us: 0})
-    Player.ready(player, who, start.baseline_transaction_seq, start.collision_revision)
-    Player.observe(player)
-    tick(ctx)
-    info = Player.observe(player)
-    for _ <- (Scene.observe(ctx.scene).tick + 1)..(info.origin_tick - 1), do: tick(ctx)
-
-    frames =
-      for seq <- 1..60,
-          do: %Movement.InputFrame{
-            input_seq: seq,
-            axis_x: 32767,
-            axis_z: 0,
-            yaw: 0,
-            action_flags: 0
-          }
-
-    for batch <- Enum.chunk_every(frames, 6),
-        do: Player.input(player, who, %Movement.InputBatch{identity: who, frames: batch})
-
-    Player.observe(player)
-    for _ <- 1..60, do: tick(ctx)
-    assert_receive {:mmo_transfer_request, ^who, ^player, 2}, 2000
+    {who, player} = crossing(ctx, false)
     assert {:ok, cut} = Player.seal(player, who)
     assert cut.stream == nil
 
@@ -174,5 +148,105 @@ defmodule SceneServer.Movement.TransferTailTest do
       Process.sleep(1)
       await(predicate, attempts - 1)
     end
+  end
+
+  defp crossing(ctx, combat) do
+    who = %Session.Identity{session_epoch: 1, scene_id: 1, scene_epoch: 7}
+    profile = %{MmoContracts.Relation.blank() | name: "移交玩家"}
+
+    {:ok, player} =
+      Scene.join(ctx.scene, who, %{id: 10, kind: "player", profile: profile}, self())
+
+    await(fn -> Scene.observe(ctx.scene).queue_length > 0 end)
+    tick(ctx)
+    assert_receive {:mmo_reliable, ^who, 1, %Session.SessionStart{} = start}, 2000
+    Player.time_probe(player, who, %Session.TimeProbe{request_id: 1, client_send_us: 0})
+    Player.ready(player, who, start.baseline_transaction_seq, start.collision_revision)
+    Player.observe(player)
+    tick(ctx)
+    info = Player.observe(player)
+    for _ <- (Scene.observe(ctx.scene).tick + 1)..(info.origin_tick - 1), do: tick(ctx)
+
+    if combat do
+      {:ok, target} = Player.hit_context(player)
+
+      actor = %{
+        cid: 99,
+        identity: %{who | session_epoch: 55},
+        position: target.position,
+        life_generation: 1
+      }
+
+      hit = %{
+        key: {actor.identity, 1},
+        actor: actor,
+        target: target,
+        request_id: 1,
+        part: :torso,
+        impact: %{energy_j: 400.0, impulse_ns: 0.0, contact_kind: :blunt}
+      }
+
+      assert {:ok, _} = Player.receive_effect(player, hit)
+    end
+
+    frames =
+      for seq <- 1..60,
+          do: %Movement.InputFrame{
+            input_seq: seq,
+            axis_x: 32767,
+            axis_z: 0,
+            yaw: 0,
+            action_flags: 0
+          }
+
+    for batch <- Enum.chunk_every(frames, 6),
+        do: Player.input(player, who, %Movement.InputBatch{identity: who, frames: batch})
+
+    Player.observe(player)
+    for _ <- 1..60, do: tick(ctx)
+    assert_receive {:mmo_transfer_request, ^who, ^player, 2}, 2000
+    {who, player}
+  end
+
+  for phase <- [:requested, :sealed, :prepared, :committed] do
+    @tag combat: true
+    test "移交 #{phase} 断开仅唯一身体持有存档与碰撞时间线", ctx do
+      check_disconnect(ctx, unquote(phase))
+    end
+  end
+
+  defp check_disconnect(ctx, phase) do
+    {old, player} = crossing(ctx, true)
+    fresh = %{old | scene_id: 2, session_epoch: 2}
+    cut = if phase != :requested, do: elem(Player.seal(player, old), 1)
+
+    prepared =
+      if phase in [:prepared, :committed] do
+        assert {:ok, target} = Scene.prepare_transfer(ctx.other, fresh, cut, self())
+        target
+      end
+
+    {scene, who, owner, other} =
+      if phase == :committed do
+        assert {:ok, observer} = Scene.detach_transfer(ctx.scene, old, fresh)
+        assert :ok = Scene.activate_transfer(ctx.other, fresh, observer)
+        {ctx.other, fresh, prepared, ctx.scene}
+      else
+        if prepared, do: Scene.leave(ctx.other, fresh)
+        {ctx.scene, old, player, ctx.other}
+      end
+
+    assert {:ok, :lingering, _} = Scene.disconnect(scene, who)
+    assert Scene.observe(other).characters == []
+    assert {:ok, %{id: 10}} = Player.hit_context(owner)
+
+    assert %{body_owned: true, transfer: nil, gate: nil, updates: %{world: world}} =
+             :sys.get_state(owner)
+
+    refute is_nil(world)
+    assert :sys.get_state(owner).slots == nil
+    before_tick = Player.observe(owner).simulation_tick
+    for _ <- Scene.observe(scene).tick..before_tick, do: tick(%{ctx | scene: scene})
+    assert Player.observe(owner).simulation_tick > before_tick
   end
 end

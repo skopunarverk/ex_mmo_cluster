@@ -430,6 +430,9 @@ defmodule VoxelRegion.MagicWindupWorldTest do
   # 同序队列释放；不能只记日志丢弃，让调用方等满超时。
   test "冷页上前摇准备装页失败：调用方收到错误、Player 收到 cast_failed，同序队列释放", c do
     {actor, request} = cold_cast_actor_and_request(c)
+
+    # 空页直接标驻留，不执行 read_pages。为目标冷页写入可见行后再注入真实读失败。
+    {:ok, _} = World.apply_edits(c.w, [{{-65, 0, 0}, @stone}])
     :ok = World.compact(c.w)
     :ok = stop_supervised(:world)
     w = start(c.root, FailLog)

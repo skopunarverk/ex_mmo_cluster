@@ -261,8 +261,9 @@ defmodule SceneServer.Mob.Field do
 
   defp source(_), do: {:error, :invalid_source}
 
-  defp admission(%{state: :evade}), do: {:error, :evading}
-  defp admission(_), do: :accept
+  @doc "回巢免疫同时约束追踪预检和最终接纳。"
+  def admission(%{state: :evade}), do: {:error, :evading}
+  def admission(_), do: :accept
 
   defp fetch_mob(f, id) do
     case f.mobs[id] do

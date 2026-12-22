@@ -21,7 +21,7 @@ defmodule VoxelRegion.CollisionStream do
   @doc "移交 cut 导出前排空同一 Player 已发送的请求；只等流接纳，不等待 World 或快照。"
   def synchronize(stream), do: GenServer.call(stream, :synchronize, 300_000)
   @doc "接收者接纳事件后释放已交付的消息缓冲。"
-  def acknowledge(stream, cursor), do: GenServer.cast(stream, {:ack, cursor})
+  def acknowledge(stream, cursor), do: GenServer.cast(stream, {:ack, self(), cursor})
   @doc "切换角色 owner，由同一来源按序重放切点后的事件。"
   def attach(stream, owner, cursor, windows),
     do: GenServer.call(stream, {:attach, owner, cursor, windows})
@@ -62,6 +62,7 @@ defmodule VoxelRegion.CollisionStream do
       switching_authority: false,
       owner: owner,
       owner_monitor: owner_monitor,
+      sealed: nil,
       cursor: 0,
       pending: :queue.new(),
       box: box,
@@ -78,17 +79,41 @@ defmodule VoxelRegion.CollisionStream do
   def handle_call(:synchronize, _, state), do: {:reply, :ok, state}
 
   def handle_call({:attach, owner, cursor, windows}, _, state) do
-    # 跨 Scene 移交切换 owner 时原子替换监视器，避免旧 Player 退出误杀在途流，
-    # 同时确保会话真正结束（无新 owner 接管）时流随 owner 退出而释放 World 模拟窗与订阅。
-    Process.demonitor(state.owner_monitor, [:flush])
+    # 预备方先接收增量。源退出才提交，之前保留封口游标后的事件以供撤销。
+    sealed =
+      case state.sealed do
+        nil when owner != state.owner ->
+          {state.owner, state.owner_monitor, cursor}
+
+        nil ->
+          Process.demonitor(state.owner_monitor, [:flush])
+          nil
+
+        {^owner, monitor, _} ->
+          Process.demonitor(state.owner_monitor, [:flush])
+          Process.demonitor(monitor, [:flush])
+          nil
+      end
+
     owner_monitor = Process.monitor(owner)
     pending = :queue.to_list(state.pending) |> Enum.filter(fn {id, _} -> id > cursor end)
     for {id, event} <- pending, do: send(owner, {:collision_stream, self(), id, event})
-    {:reply, :ok, publish_windows(%{state | owner: owner, owner_monitor: owner_monitor}, windows)}
+
+    {:reply, :ok,
+     publish_windows(
+       %{state | owner: owner, owner_monitor: owner_monitor, sealed: sealed},
+       windows
+     )}
   end
 
   @impl true
-  def handle_cast({:ack, cursor}, state) do
+  def handle_cast({:ack, owner, _}, %{owner: current} = state) when owner != current,
+    do: {:noreply, state}
+
+  def handle_cast({:ack, _, cursor}, %{sealed: {source, ref, _}} = state),
+    do: {:noreply, %{state | sealed: {source, ref, cursor}}}
+
+  def handle_cast({:ack, _, cursor}, state) do
     pending =
       state.pending
       |> :queue.to_list()
@@ -160,6 +185,15 @@ defmodule VoxelRegion.CollisionStream do
 
   def handle_info({:canonical_source_error, error}, state),
     do: {:stop, {:canonical_source, error}, state}
+
+  def handle_info({:DOWN, ref, :process, _, _}, %{sealed: {_, ref, cursor}} = state),
+    do: handle_cast({:ack, state.owner, cursor}, %{state | sealed: nil})
+
+  def handle_info(
+        {:DOWN, ref, :process, _, _},
+        %{owner_monitor: ref, sealed: {old, monitor, _}} = state
+      ),
+      do: {:noreply, %{state | owner: old, owner_monitor: monitor, sealed: nil}}
 
   def handle_info({:DOWN, monitor, :process, _, _}, %{owner_monitor: monitor} = state),
     do: {:stop, :normal, state}

@@ -468,6 +468,11 @@ defmodule VoxelRegion.World.Casting do
     if backend do
       {:ok, _} =
         Task.start(fn ->
+          case from do
+            {player, {:spell_reply, ref}} -> send(player, {:track_lookup, ref, self()})
+            _ -> :ok
+          end
+
           result =
             try do
               backend.track_target(world, actor, id, life)
@@ -1556,7 +1561,8 @@ defmodule VoxelRegion.World.Casting do
            request.client_intent_seq,
            actor.received_us,
            magic.limits.cast_interval_us,
-           actor.tick_us
+           actor.tick_us,
+           actor.identity
          ) do
       {:error, :tool_cooldown} -> {:error, :cast_too_soon}
       result -> result

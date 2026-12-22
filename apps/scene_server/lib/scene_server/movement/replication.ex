@@ -27,6 +27,10 @@ defmodule SceneServer.Movement.Replication do
   @doc "按本地观察者队列顺序投递动作提示，由关系持有者填入收件身份。"
   def broadcast_action_cue(pid, cue), do: GenServer.cast(pid, {:action_cue, cue})
 
+  @doc "按复制器已发布的 Enter/Leave 关系投递确认态，不重新计算观察半径。"
+  def combat_event(pid, recipients, frame),
+    do: GenServer.cast(pid, {:combat_event, recipients, frame})
+
   @doc "替换本场只作目标的实体，不分配观察者。"
   def put_targets(pid, targets), do: GenServer.cast(pid, {:targets, targets})
 
@@ -273,6 +277,13 @@ defmodule SceneServer.Movement.Replication do
       _ ->
         {:noreply, state}
     end
+  end
+
+  def handle_cast({:combat_event, recipients, frame}, state) do
+    for worker <- Tuple.to_list(state.workers),
+        do: GenServer.cast(worker, {:combat_event, recipients, frame})
+
+    {:noreply, state}
   end
 
   def handle_cast({:action_cue, cue}, state) do

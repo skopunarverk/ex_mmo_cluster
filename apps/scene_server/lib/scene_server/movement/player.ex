@@ -116,10 +116,13 @@ defmodule SceneServer.Movement.Player do
   def combat_linger_remaining_ticks(_), do: 0
 
   @doc "断线时尝试进入 12s 战斗留场：停收客户端输入并断开 gate，但保留唯一存活身体供受击/救援/重连接管。"
-  def begin_disconnect_linger(player), do: GenServer.call(player, :begin_disconnect_linger)
+  def begin_disconnect_linger(player),
+    do: lifecycle_call(player, :begin_disconnect_linger, {:ok, :not_in_combat})
 
   @doc "断线留场期内重连接管同一 Player 进程与同一生命。"
-  def reattach_linger(player, gate), do: GenServer.call(player, {:reattach_linger, gate})
+  def reattach_linger(player, gate),
+    do: lifecycle_call(player, {:reattach_linger, gate}, {:error, :not_lingering})
+
   @doc "Gate 直接转发已鉴权输入并冻结服务端接收时刻；测试时钟通过同一参数传入。"
   def input(
         player,
@@ -332,14 +335,31 @@ defmodule SceneServer.Movement.Player do
   def body_snapshot(player), do: GenServer.call(player, :body_snapshot)
   @doc "停止接收身体作用并完成存档后退出；供重连交接同步等待。仅进程已退出或确认落盘停机才返回 :ok，超时显式返回错误。"
   def stop(player) do
-    GenServer.call(player, :stop)
+    lifecycle_call(player, :stop, :ok)
+  end
+
+  defp lifecycle_call(player, message, exited) do
+    GenServer.call(player, message)
   catch
-    :exit, {:noproc, _} -> :ok
-    :exit, {:normal, _} -> :ok
-    :exit, {:shutdown, _} -> :ok
-    :exit, {{:shutdown, _}, _} -> :ok
-    :exit, {:timeout, _} = reason -> {:error, {:stop_timeout, reason}}
-    :exit, reason -> {:error, {:stop_failed, reason}}
+    :exit, {:noproc, _} ->
+      exited
+
+    :exit, {:normal, _} ->
+      exited
+
+    :exit, {:shutdown, _} ->
+      exited
+
+    :exit, {{:shutdown, _}, _} ->
+      exited
+
+    :exit, {:timeout, _} = reason ->
+      # 原调用若已进入慢持久化，按同发送者 FIFO 仅确认实际完成的归属，不重复提交或强制离场。
+      if message != :stop, do: GenServer.cast(player, :confirm_linger)
+      {:error, {:stop_timeout, reason}}
+
+    :exit, reason ->
+      {:error, {:stop_failed, reason}}
   end
 
   @doc """
@@ -943,11 +963,35 @@ defmodule SceneServer.Movement.Player do
   def handle_call(:begin_disconnect_linger, _, state) do
     remaining = combat_linger_remaining_ticks(state)
 
-    if remaining > 0 and state.kind == 0 and state.state != nil and state.transfer == nil and
+    if remaining > 0 and state.kind == 0 and state.state != nil and
+         state.transfer in [nil, :requested, :sealed] and
          state.failure == nil do
       until_tick = state.simulation_tick + remaining
       Process.demonitor(state.gate_monitor, [:flush])
-      next = %{state | gate: nil, detached_linger_until_tick: until_tick}
+
+      if state.transfer == :sealed && state.stream do
+        :ok =
+          CollisionStream.attach(
+            state.stream,
+            self(),
+            state.stream_cursor,
+            simulation_windows(state)
+          )
+      end
+
+      next = %{
+        state
+        | gate: nil,
+          ready: false,
+          detached_linger_until_tick: until_tick,
+          transfer: nil,
+          slots: nil,
+          origin: nil,
+          clock_ready: false
+      }
+
+      next =
+        next |> cancel_requests() |> sync_caster() |> advance() |> maybe_expire_combat_linger()
 
       character_event(next, next, :combat_linger_started, %{
         remaining_ticks: remaining,
@@ -960,6 +1004,16 @@ defmodule SceneServer.Movement.Player do
       {:reply, {:ok, :not_in_combat}, state}
     end
   end
+
+  def handle_call({:reattach_linger, _}, _, state)
+      when state.body.status == :dead or
+             not is_integer(state.detached_linger_until_tick) or
+             state.simulation_tick >= state.detached_linger_until_tick,
+      do: {:reply, {:error, :not_lingering}, state}
+
+  def handle_call({:reattach_linger, {fresh, _}}, _, state)
+      when fresh.session_epoch <= state.identity.session_epoch,
+      do: {:reply, {:error, :stale_owner}, state}
 
   def handle_call(
         {:reattach_linger, {fresh, gate}},
@@ -982,18 +1036,22 @@ defmodule SceneServer.Movement.Player do
             clock_ready: false,
             slots: nil,
             origin: nil,
-            baseline: nil,
+            baseline: :resuming,
             action_seq: 0,
             tool_action: nil
         }
 
-        next = resume_window(next)
+        next = next |> persist_body() |> resume_window()
 
         character_event(next, next, :combat_linger_reattached, %{
           life_generation: next.life_generation
         })
 
-        {:reply, {:ok, %{life_generation: next.life_generation}}, persist_body(next)}
+        if next.body_owned do
+          {:reply, {:ok, %{life_generation: next.life_generation}}, sync_caster(next)}
+        else
+          {:stop, :normal, {:error, :stale_owner}, next}
+        end
 
       error ->
         {:reply, error, state}
@@ -1010,6 +1068,7 @@ defmodule SceneServer.Movement.Player do
       state
       | gate: new_gate,
         gate_monitor: Process.monitor(new_gate),
+        ready: true,
         detached_linger_until_tick: nil
     }
 
@@ -1017,7 +1076,8 @@ defmodule SceneServer.Movement.Player do
       life_generation: next.life_generation
     })
 
-    {:reply, {:ok, %{life_generation: next.life_generation, position: next.state.position}}, next}
+    {:reply, {:ok, %{life_generation: next.life_generation, position: next.state.position}},
+     sync_caster(next)}
   end
 
   def handle_call({:reattach_linger, _}, _, state),
@@ -1059,7 +1119,7 @@ defmodule SceneServer.Movement.Player do
               {:reply, {:error, :request_expired}, state}
             else
               state =
-                if not bypass_harm?,
+                if not bypass_harm? and effect.actor.cid != 0,
                   do: mark_hostile(state),
                   else: state
 
@@ -1323,8 +1383,13 @@ defmodule SceneServer.Movement.Player do
     {:noreply, state}
   end
 
+  def handle_cast({:input, _, _, _}, %{gate: nil} = state), do: {:noreply, state}
+
   def handle_cast({:input, _, _, _}, %{transfer: :sealed} = state),
     do: {:noreply, %{state | old_identity: state.old_identity + 1}}
+
+  def handle_cast({:ready, _, _, _}, %{gate: nil} = state), do: {:noreply, state}
+  def handle_cast({:time_probe, _, _}, %{gate: nil} = state), do: {:noreply, state}
 
   def handle_cast({:ready, identity, seq, revision}, %{identity: identity} = state) do
     if state.baseline == {seq, revision},
@@ -1397,19 +1462,50 @@ defmodule SceneServer.Movement.Player do
     {:noreply, %{state | config: config, boundary_miss_logged: false}}
   end
 
+  def handle_cast(:confirm_linger, state) do
+    send(state.scene, {:linger_confirmed, self(), state.identity, state.gate})
+    {:noreply, state}
+  end
+
   def handle_cast(:stop, state), do: begin_body_detach(state, :stop, nil)
   def handle_cast(_, state), do: {:noreply, %{state | old_identity: state.old_identity + 1}}
 
   @impl true
+  # 异步查询与既有请求共用生命周期，断开或超时立即结束剩余的分区采样。
+  def handle_info({:track_lookup, ref, pid}, state) do
+    case state.spell_requests[ref] do
+      nil ->
+        Process.exit(pid, :kill)
+        {:noreply, state}
+
+      request ->
+        timer = Process.send_after(self(), {:track_timeout, ref, pid}, 5000)
+        {:noreply, put_in(state.spell_requests[ref], Map.put(request, :lookup, {pid, timer}))}
+    end
+  end
+
+  def handle_info({:track_timeout, ref, pid}, state) do
+    if match?(%{lookup: {^pid, _}}, state.spell_requests[ref]),
+      do: {:noreply, cancel_spell_request(state, ref, :target_unavailable)},
+      else: {:noreply, state}
+  end
+
   # 目标查询期间请求可能取消。仅活跃请求可以再次进入 World 接纳。
-  def handle_info({:track_checked, ref, {:prepare_cast, key, _, _, from} = message}, state) do
+  def handle_info({:track_checked, ref, {:prepare_cast, key, actor, _, from} = message}, state)
+      when actor.identity == state.identity and actor.life_generation == state.life_generation and
+             is_pid(state.gate) do
     if match?(%{key: ^key}, state.spell_requests[ref]) and
          match?(%{key: ^key, phase: :preparing}, state.action) do
+      request = state.spell_requests[ref]
+      if request[:lookup], do: Process.cancel_timer(elem(request.lookup, 1))
       send(state.authority_ref, {:player_spell_request, ref, from, message})
+      {:noreply, put_in(state.spell_requests[ref], Map.delete(request, :lookup))}
+    else
+      {:noreply, state}
     end
-
-    {:noreply, state}
   end
+
+  def handle_info({:track_checked, _, _}, state), do: {:noreply, state}
 
   def handle_info({{:spell_reply, ref}, reply}, state) do
     case Map.pop(state.spell_requests, ref) do
@@ -1879,104 +1975,7 @@ defmodule SceneServer.Movement.Player do
   end
 
   def handle_info({:anchor, tick, updates, content_version, snapshot}, state) do
-    state =
-      %{state | tick: tick, updates: updates, content_version: content_version}
-      |> consume_food(snapshot)
-
-    # 重连重新发布权威基线，位置与速度沿用原身体。
-    resume = state.state != nil
-    placement = if resume, do: {:ok, nil}, else: find_spawn(state, state.probe)
-
-    state =
-      case placement do
-        :outside ->
-          fail(state, 4)
-
-        :not_found ->
-          fail(state, 10)
-
-        {:ok, native_state} ->
-          spawned = state.state || from_pod(native_state, 0)
-
-          if query_allowed?(state, spawned) do
-            state = mechanism_window(state, snapshot)
-
-            shard_id = Map.get(snapshot, :shard_id, 0)
-
-            state = %{
-              state
-              | state: spawned,
-                simulation_tick: tick,
-                simulation_revision: updates.revision,
-                baseline: {snapshot.transaction_seq, updates.revision},
-                shard_id: shard_id,
-                stream_shard_id: shard_id
-            }
-
-            reliable(state, :control, %Session.SessionStart{
-              identity: state.identity,
-              entity_id: state.id,
-              entity_epoch: state.epoch,
-              server_tick: tick,
-              server_time_us: server_time(state),
-              content_version: content_version,
-              collision_revision: updates.revision,
-              baseline_transaction_seq: snapshot.transaction_seq,
-              state: spawned,
-              profile: state.config.profile,
-              timeline_origin_us: Clock.origin_us(state),
-              shard_id: shard_id
-            })
-
-            reliable(
-              state,
-              :voxel,
-              PlayerWire.canonical_bootstrap(
-                state.identity,
-                content_version,
-                updates.revision,
-                snapshot,
-                state.config.travel
-              )
-            )
-
-            property_batch(state, snapshot, true, {snapshot.l0_min, snapshot.l0_max_exclusive})
-            fence(state)
-            character_event(state, state, :session_start, %{content_version: content_version})
-
-            state =
-              state
-              |> publish_movement_scale(state.body)
-              |> publish_body(report(state))
-              |> send_weather(true)
-              |> send_floating_island()
-
-            unless resume, do: schedule_body()
-
-            state =
-              case Map.get(snapshot, :property_context) do
-                %{thermal_enabled: true, ambient_kelvin: ambient} = context ->
-                  %{
-                    state
-                    | climate: %{
-                        "ambient_kelvin" => ambient,
-                        "climate_zones" => Map.get(context, :climate_zones, [])
-                      }
-                  }
-
-                _ ->
-                  state
-              end
-
-            state |> register_body_contact() |> publish()
-          else
-            fail(state, 4)
-          end
-      end
-
-    # 流送首窗的 27 区 VXR4 载荷已发出且不留存 state，立即回收旧堆二进制引用。
-    if state.stream != nil, do: :erlang.garbage_collect(self())
-    finish(state)
+    finish(bootstrap(state, tick, updates, content_version, snapshot))
   end
 
   # 乘员位姿与公共时间线由同一 Scene 有序投递。输入槽等待时，不能拿未来拍覆盖旧拍。
@@ -1989,7 +1988,8 @@ defmodule SceneServer.Movement.Player do
     end
   end
 
-  def handle_info({:timeline, _, _, _, _, _}, %{transfer: :sealed} = state), do: {:noreply, state}
+  def handle_info({:timeline, _, _, _, _, _}, %{transfer: :sealed, stream: stream} = state)
+      when stream != nil, do: {:noreply, state}
 
   def handle_info({:timeline, tick, seq, revision, versions, events}, state) do
     state =
@@ -2153,6 +2153,11 @@ defmodule SceneServer.Movement.Player do
   def handle_info({:resume_consumable_seal, from}, %{transfer: :requested} = s),
     do: begin_body_detach(s, :seal, from)
 
+  def handle_info({:resume_consumable_seal, from}, s) do
+    GenServer.reply(from, {:error, :closed})
+    {:noreply, s}
+  end
+
   def handle_info({:consume_expired, ref}, %{consumable_reservation: %{token: %{ref: ref}}} = s) do
     Logger.warning("consumable_reservation_expired cid=#{s.id}")
     {:noreply, clear_reservation(s)}
@@ -2169,17 +2174,18 @@ defmodule SceneServer.Movement.Player do
   end
 
   def handle_info(:body_tick, %{transfer: transfer} = state)
-      when transfer in [:requested, :sealed, :stopping],
+      when transfer == :stopping,
       do: {:noreply, state}
 
-  def handle_info(:body_tick, %{transfer: :prepared} = state) do
+  def handle_info(:body_tick, %{transfer: phase} = state)
+      when phase in [:requested, :sealed, :prepared] do
     schedule_body()
     {:noreply, state}
   end
 
   def handle_info(:body_tick, state) do
     schedule_body()
-    finish(body_tick(state))
+    finish(body_tick(state) |> maybe_expire_combat_linger())
   end
 
   def handle_info({:DOWN, monitor, :process, _, _}, %{body_fence: {_, monitor, _, from}} = state),
@@ -2187,6 +2193,10 @@ defmodule SceneServer.Movement.Player do
 
   def handle_info({:DOWN, _, :process, _, _}, %{body_fence: fence} = state) when fence != nil,
     do: {:noreply, state}
+
+  # 封口或预备期间由 Session 的提交结果决定哪一侧解绑。
+  def handle_info({:DOWN, ref, :process, _, _}, %{gate_monitor: ref, transfer: phase} = state)
+      when phase in [:sealed, :prepared], do: {:noreply, state}
 
   def handle_info({:DOWN, ref, :process, _, _}, %{gate_monitor: ref} = state) do
     send(state.scene, {:gate_down, state.identity})
@@ -2213,6 +2223,11 @@ defmodule SceneServer.Movement.Player do
   defp begin_body_detach(state, action, from) do
     state = state |> flush_structure_loads() |> push_presence(:absent)
 
+    state = cancel_requests(state)
+    finish_detach(state, action, from)
+  end
+
+  defp cancel_requests(state) do
     state =
       Enum.reduce(
         Map.keys(state.spell_requests),
@@ -2220,7 +2235,10 @@ defmodule SceneServer.Movement.Player do
         &cancel_spell_request(&2, &1, :cast_cancelled)
       )
 
-    state = cancel_cast(state, :cast_cancelled)
+    cancel_cast(state, :cast_cancelled)
+  end
+
+  defp finish_detach(state, action, from) do
     state = if action == :stop, do: %{state | transfer: :stopping}, else: state
 
     if authority = Map.get(state, :authority_ref) do
@@ -2231,6 +2249,11 @@ defmodule SceneServer.Movement.Player do
     else
       complete_body_detach(state, action, [{action, from}])
     end
+  end
+
+  defp complete_body_detach(%{transfer: nil} = state, :seal, waiters) do
+    for {:seal, from} <- waiters, from != nil, do: GenServer.reply(from, {:error, :closed})
+    {:noreply, register_body_contact(state)}
   end
 
   defp complete_body_detach(state, :seal, waiters) do
@@ -2296,6 +2319,7 @@ defmodule SceneServer.Movement.Player do
       id: state.id,
       position: state.state.position,
       scope: Map.get(state.config, :combat_scope),
+      combat_view: state.config[:combat_view],
       kind: controller(state),
       guild_id: get_in(state, [:profile, :guild, :id]),
       nation_id: get_in(state, [:profile, :nation, :id])
@@ -2376,7 +2400,14 @@ defmodule SceneServer.Movement.Player do
   defp mark_tool_hit(state, {:body, _}), do: mark_hostile(state)
   defp mark_tool_hit(state, {:area, _, [_ | _]}), do: mark_hostile(state)
   defp mark_tool_hit(state, _), do: state
-  defp mark_hostile(state), do: Map.put(state, :last_hostile_combat_tick, state.simulation_tick)
+
+  defp mark_hostile(state) do
+    next = Map.put(state, :last_hostile_combat_tick, state.simulation_tick)
+
+    if state[:detached_linger_until_tick],
+      do: %{next | detached_linger_until_tick: state.simulation_tick + @combat_linger_ticks},
+      else: next
+  end
 
   defp maybe_expire_combat_linger(%{detached_linger_until_tick: until_tick} = state)
        when is_integer(until_tick) do
@@ -2417,6 +2448,10 @@ defmodule SceneServer.Movement.Player do
   end
 
   defp apply_legality_consequence(_state, _effect, nil), do: :ok
+  defp apply_legality_consequence(_, %{actor: %{cid: 0}}, _), do: :ok
+
+  defp apply_legality_consequence(_, %{actor: %{kind: kind}}, _) when kind in [:beast, :world],
+    do: :ok
 
   defp apply_legality_consequence(state, effect, %{reason: reason, effects: effects}) do
     consequence? =
@@ -2545,13 +2580,16 @@ defmodule SceneServer.Movement.Player do
 
     frame = SceneServer.Movement.ToolAction.message(receipt, nil, 0)
     send(state.scene, {:combat_event, state.state.position, [hit.actor.cid, state.id], frame})
-    publish_body(state, receipt.body)
+    publish_body(state, receipt.body, false)
   end
 
   defp publish_effect(state, %{q_j: _} = hit, _) do
     body = report(state)
     SceneServer.Movement.Scene.projectile_life(state.scene, state.state.position, hit, body)
-    state
+
+    if hit[:mechanical] && body.key != state.body_sent,
+      do: publish_body(state, body, false),
+      else: state
   end
 
   defp publish_effect(state, _, _), do: state
@@ -2722,7 +2760,9 @@ defmodule SceneServer.Movement.Player do
               |> interrupt_spell(:interrupted_wounded)
               |> publish_movement_scale(next.body)
 
-            if report.key != next.body_sent, do: publish_body(next, report), else: next
+            if report.key != next.body_sent and not is_map_key(effect, :impact),
+              do: publish_body(next, report, not is_map_key(effect, :q_j)),
+              else: next
           else
             next
           end
@@ -3259,12 +3299,6 @@ defmodule SceneServer.Movement.Player do
 
     if report.key != state.body_sent, do: publish_body(state, report)
 
-    case state.body_sent do
-      key when elem(key, 0) == report.life and elem(key, 1) == report.recoverable -> :ok
-      nil -> :ok
-      _ -> broadcast_life(state, report)
-    end
-
     character_event(state, state, :body_state, %{
       life: report.life,
       recoverable: report.recoverable,
@@ -3330,13 +3364,33 @@ defmodule SceneServer.Movement.Player do
     register_body_contact(state)
   end
 
+  defp send_life_anchor(state) do
+    if state.kind == 0 do
+      frame =
+        SceneServer.Movement.ToolAction.life_message(
+          state.id,
+          state.life_generation,
+          report(state)
+        )
+
+      reliable(state, :control, %{frame | identity: state.identity})
+    end
+
+    state
+  end
+
   defp broadcast_life(state, body) do
     frame = SceneServer.Movement.ToolAction.life_message(state.id, state.life_generation, body)
     send(state.scene, {:combat_event, state.state.position, [state.id], frame})
   end
 
   # 与 fence 共用可靠时间线，生效点在已发布世界之后；同 tick 后到的值覆盖先到值。
-  defp publish_body(state, report) do
+  defp publish_body(state, report, project \\ true) do
+    if project and state.body_sent != nil and
+         {elem(state.body_sent, 0), elem(state.body_sent, 1)} != {report.life, report.recoverable} do
+      broadcast_life(state, report)
+    end
+
     reliable(state, :control, PlayerWire.body_state(state.identity, report))
     %{state | body_sent: report.key}
   end
@@ -3663,6 +3717,13 @@ defmodule SceneServer.Movement.Player do
 
       {request, pending} ->
         Process.demonitor(request.monitor, [:flush])
+
+        if request[:lookup] do
+          {pid, timer} = request.lookup
+          Process.cancel_timer(timer)
+          Process.exit(pid, :kill)
+        end
+
         GenServer.cast(state.authority_ref, {:page_cancel, ref})
         if request.key, do: send(state.authority_ref, {:cancel_cast, request.key, reason, 0})
         GenServer.reply(request.from, {:error, reason})
@@ -3824,13 +3885,13 @@ defmodule SceneServer.Movement.Player do
   defp coherence(state),
     do: min(1.0, Body.coherence_factor(state.body) + mods(state).coherence_bonus)
 
-  defp publish_movement_scale(state, body) do
+  defp publish_movement_scale(state, body, force \\ false) do
     factor = Body.movement_factor(body) * state.equipment_mods.move_speed_factor
     {_, previous, previous_limit} = hd(state.movement_scales)
     tick = state.tick + 1
     limit = if state.action != nil or brace_recovering?(state, tick), do: 0.35, else: 1.0
 
-    if factor == previous and limit == previous_limit do
+    if not force and factor == previous and limit == previous_limit do
       state
     else
       reliable(state, :voxel, %Movement.SpeedScale{
@@ -3897,10 +3958,13 @@ defmodule SceneServer.Movement.Player do
     %{
       state
       | body: Body.revive(),
+        last_hostile_combat_tick: nil,
+        detached_linger_until_tick: nil,
         body_repair: {0.0, 0.0},
         brace_recover_until_tick: nil,
         life_generation: state.life_generation + 1
     }
+    |> send_life_anchor()
   end
 
   # 瞬移到探针柱：复活与传送回出生点回会话出生柱（`state.probe`），传送信标到落点；reason（:death | :beacon | :teleport）进瞬移事件。
@@ -4009,6 +4073,17 @@ defmodule SceneServer.Movement.Player do
   end
 
   defp relocated(state), do: state
+
+  defp sync_caster(state) do
+    if authority = state[:authority_ref] || state[:food_receipt_ref] do
+      send(
+        authority,
+        {:body_coherence, state.id, self(), coherence(state), state.gate, state.identity}
+      )
+    end
+
+    state
+  end
 
   defp register_body_contact(%{climate: nil} = state), do: state
   defp register_body_contact(%{state: nil} = state), do: state
@@ -4697,7 +4772,10 @@ defmodule SceneServer.Movement.Player do
   end
 
   defp active?(state),
-    do: state.transfer != :prepared and state.origin != nil and state.tick >= state.origin
+    do:
+      state.transfer != :prepared and
+        (state[:detached_linger_until_tick] != nil or
+           (state.origin != nil and state.tick >= state.origin))
 
   defp boundary(%{gate: nil} = state), do: state
 
@@ -4920,8 +4998,21 @@ defmodule SceneServer.Movement.Player do
     %{state | tick: next}
     |> deliver_transactions(next, transactions)
     |> advance()
+    |> resume_baseline(transactions)
     |> private_ticks(tick)
   end
+
+  defp resume_baseline(%{baseline: :resuming} = state, transactions) do
+    case List.last(transactions) do
+      {:window, snapshot, _} ->
+        bootstrap(state, state.tick, state.updates, snapshot.content_version, snapshot)
+
+      _ ->
+        state
+    end
+  end
+
+  defp resume_baseline(state, _), do: state
 
   # 只在碰撞基线装好之后调用（基线前的 timeline 在入口只推进 tick，见 handle_info({:timeline, ...})）。
   defp deliver_transactions(state, tick, events) do
@@ -5035,6 +5126,7 @@ defmodule SceneServer.Movement.Player do
     state
   end
 
+  defp reliable(%{baseline: :resuming}, _, _), do: :ok
   defp reliable(%{gate: nil}, _purpose, _event), do: :ok
 
   defp reliable(state, purpose, event),
@@ -5323,14 +5415,10 @@ defmodule SceneServer.Movement.Player do
     end
   end
 
-  # 连接切换发生在窗口请求途中时沿用尚未收到的快照；已经进入构建的旧窗口由新基线取代。
+  # 重接复用同一 FIFO 内正在等待的窗口，上一窗口仍逐拍参与模拟。
   defp resume_window(%{stream: nil} = state), do: state
-  defp resume_window(%{window_pending: true, window_build: nil} = state), do: state
-
-  defp resume_window(state) do
-    if match?(%Task{}, state.window_build), do: Task.shutdown(state.window_build, :brutal_kill)
-    request_window(%{state | window_build: nil}, state.requested_window)
-  end
+  defp resume_window(%{window_pending: true} = state), do: state
+  defp resume_window(state), do: request_window(state, state.requested_window)
 
   defp request_window(state, box) do
     character_event(state, state, :collision_window_request, %{
@@ -5650,4 +5738,117 @@ defmodule SceneServer.Movement.Player do
          mantle_ticks_left: mantle_ticks_left,
          mantle_target: mantle_target
        }
+
+  defp bootstrap(state, tick, updates, content_version, snapshot) do
+    state =
+      %{state | tick: tick, updates: updates, content_version: content_version}
+      |> consume_food(snapshot)
+
+    # 重连重新发布权威基线，位置与速度沿用原身体。
+    resume = state.state != nil
+    placement = if resume, do: {:ok, nil}, else: find_spawn(state, state.probe)
+
+    state =
+      case placement do
+        :outside ->
+          fail(state, 4)
+
+        :not_found ->
+          fail(state, 10)
+
+        {:ok, native_state} ->
+          spawned = state.state || from_pod(native_state, 0)
+
+          if query_allowed?(state, spawned) do
+            state = mechanism_window(state, snapshot)
+
+            shard_id = Map.get(snapshot, :shard_id, 0)
+
+            state = %{
+              state
+              | state: spawned,
+                simulation_tick: if(resume, do: state.simulation_tick, else: tick),
+                simulation_revision: updates.revision,
+                baseline: {snapshot.transaction_seq, updates.revision},
+                shard_id: shard_id,
+                stream_shard_id: shard_id
+            }
+
+            reliable(state, :control, %Session.SessionStart{
+              identity: state.identity,
+              entity_id: state.id,
+              entity_epoch: state.epoch,
+              server_tick: tick,
+              server_time_us: server_time(state),
+              content_version: content_version,
+              collision_revision: updates.revision,
+              baseline_transaction_seq: snapshot.transaction_seq,
+              state: spawned,
+              profile: state.config.profile,
+              timeline_origin_us: Clock.origin_us(state),
+              shard_id: shard_id
+            })
+
+            reliable(
+              state,
+              :voxel,
+              PlayerWire.canonical_bootstrap(
+                state.identity,
+                content_version,
+                updates.revision,
+                snapshot,
+                state.config.travel
+              )
+            )
+
+            property_batch(state, snapshot, true, {snapshot.l0_min, snapshot.l0_max_exclusive})
+            fence(state)
+            character_event(state, state, :session_start, %{content_version: content_version})
+
+            state =
+              state
+              |> publish_movement_scale(state.body, resume)
+              |> publish_body(report(state))
+              |> send_weather(true)
+              |> send_floating_island()
+
+            send_life_anchor(state)
+
+            for item <- state.pending_impulses, item.apply_tick > tick do
+              reliable(state, :voxel, %Movement.Impulse{
+                identity: state.identity,
+                apply_tick: item.apply_tick,
+                impulse_seq: item.impulse_seq,
+                impulse_ns: item.impulse_ns,
+                source_kind: item.source_kind
+              })
+            end
+
+            unless resume, do: schedule_body()
+
+            state =
+              case Map.get(snapshot, :property_context) do
+                %{thermal_enabled: true, ambient_kelvin: ambient} = context ->
+                  %{
+                    state
+                    | climate: %{
+                        "ambient_kelvin" => ambient,
+                        "climate_zones" => Map.get(context, :climate_zones, [])
+                      }
+                  }
+
+                _ ->
+                  state
+              end
+
+            state |> register_body_contact() |> publish()
+          else
+            fail(state, 4)
+          end
+      end
+
+    # 流送首窗的 27 区 VXR4 载荷已发出且不留存 state，立即回收旧堆二进制引用。
+    if state.stream != nil, do: :erlang.garbage_collect(self())
+    state
+  end
 end

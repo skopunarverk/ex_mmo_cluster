@@ -43,6 +43,19 @@ defmodule SceneServer.Movement.ReplicationWorker do
     {:noreply, %{state | aoi: aoi, gates: Map.put(state.gates, identity, gate)}}
   end
 
+  def handle_cast({:combat_event, recipients, frame}, state) do
+    for {identity, {_, visible, _}} <- state.aoi,
+        MapSet.member?(recipients, identity),
+        Enum.any?(visible, fn {{id, _}, _} -> id == frame.target_id end) do
+      state.sink.reliable(Map.fetch!(state.gates, identity), identity, :control, %{
+        frame
+        | identity: identity
+      })
+    end
+
+    {:noreply, state}
+  end
+
   def handle_cast({:action_cue, cue}, state) do
     target = {cue.entity_id, cue.entity_epoch}
 

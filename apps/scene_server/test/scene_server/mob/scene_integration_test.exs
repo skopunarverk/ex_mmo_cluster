@@ -17,16 +17,8 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
     def init(_), do: {:ok, nil}
     def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
-    # 只提供真实 Replica 启动需要的空快照。地块读到达时挂起副本，模拟权威解析后副本阻塞。
-    def handle_call({:page_request, _, {:replica_snapshot, _, replica}}, _, _) do
-      snapshot = %{content_version: 1, transaction_seq: 0, regions: [], chunks: []}
-      {:reply, {:ok, snapshot}, replica}
-    end
-
-    def handle_call({:page_request, _, {:protection_holder, _}}, _, replica) do
-      :ok = :sys.suspend(replica)
-      {:reply, {:ok, nil}, replica}
-    end
+    def handle_call({:page_request, _, {:protection_holder, _}}, _, state),
+      do: {:reply, {:ok, nil}, state}
 
     def handle_call({:page_request, _, msg}, _, s), do: {:reply, reply(msg), s}
     def handle_cast({:release_preparation, _, _}, s), do: {:noreply, s}
@@ -1709,6 +1701,7 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
     assert :ok = Scene.taunt_mob(c.scene, 1, key, actor.position, 6000)
     advance(c, 326)
     assert {:ok, %{state: :evade}} = Scene.observe_mob(c.scene, 1)
+    assert {:ok, %{admission: {:error, :evading}}} = Runtime.hit_context(pid, 1, nil)
 
     effect = %{
       actor: actor,
@@ -1857,20 +1850,21 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
   end
 
   @tag :mob_protection
-  test "地块返回时真实 Replica 已阻塞，保护检查共用一次权威解析和 500 ms 预算", c do
-    replica =
-      start_supervised!(
-        {VoxelRegion.Replica, name: nil, authority_ref: c.world, l0_box: {{0, 0, 0}, {1, 1, 1}}}
-      )
+  test "地块读取与主权共用 500 ms 预算，权威进程阻塞时及时退出", c do
+    # 现役入口直连 World。第一笔读地块成功后暂停同一权威，下一笔必须在期限内明确失败。
+    zone = fn world, _ ->
+      :ok = :sys.suspend(world)
+      {:error, :unavailable}
+    end
 
     {:ok, runtime} =
       Runtime.start(%{
         scene_id: 2,
         scene_epoch: 7,
-        world_api: VoxelRegion.Replica,
-        world_ref: replica,
+        world_api: VoxelRegion.World,
+        world_ref: c.world,
         sovereignty_enabled: true,
-        mob_env: %{}
+        mob_env: %{zone_fn: zone}
       })
 
     try do
@@ -1885,7 +1879,7 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
       assert {:unavailable, {:world_error, :timeout}} = result
       assert Runtime.observe(runtime).total_mobs == 0
     after
-      :sys.resume(replica)
+      :sys.resume(c.world)
       GenServer.stop(runtime)
     end
   end
@@ -2156,10 +2150,15 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
     {:ok, after_hit} = Player.hit_context(c.p, 20)
     assert after_hit.tissue_k > before_hit.tissue_k
 
-    assert_receive {:mmo_reliable, ^who, 1, %Session.BodyState{injuries: injuries}}
-                   when injuries != [],
-                   1000
+    # 机械伤在接纳当拍推送，烧伤在热积分后另发。按权威身体步匹配，不能把第一条非空伤表当烧伤。
+    assert_burn(who, System.monotonic_time(:millisecond) + 1000)
+  end
 
-    assert Enum.any?(injuries, &(&1.tag == "trauma.thermal.burn" and &1.severity > 0))
+  defp assert_burn(who, deadline) do
+    remaining = max(0, deadline - System.monotonic_time(:millisecond))
+    assert_receive {:mmo_reliable, ^who, 1, %Session.BodyState{injuries: injuries}}, remaining
+
+    unless Enum.any?(injuries, &(&1.tag == "trauma.thermal.burn" and &1.severity > 0)),
+      do: assert_burn(who, deadline)
   end
 end

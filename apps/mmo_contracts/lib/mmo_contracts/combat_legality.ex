@@ -49,7 +49,10 @@ defmodule MmoContracts.CombatLegality do
       tier == :city ->
         {:blocked, :city_no_damage}
 
-      Map.get(victim, :kind) == :beast ->
+      attacker[:kind] == :world ->
+        {:legal, :world, %{reputation_delta: 0, victim_nation_rep_delta: 0}}
+
+      attacker[:kind] == :beast or Map.get(victim, :kind) == :beast ->
         {:legal, :wildlife, %{reputation_delta: 0, victim_nation_rep_delta: 0}}
 
       tier == :null_sec ->

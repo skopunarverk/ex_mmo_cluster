@@ -8,7 +8,7 @@ defmodule VoxelRegion.World.Supply do
   （可带 party_id）或 `{:error, reason}`。施法中的角色照常供能。
   """
   require Logger
-  alias MmoContracts.{Harm, ServerTime}
+  alias MmoContracts.ServerTime
   alias VoxelRegion.{Access, Damage}
   alias VoxelRegion.Magic.{Semblance, Structure}
   alias VoxelRegion.World.{Canonical, Casting, Structures}
@@ -108,7 +108,13 @@ defmodule VoxelRegion.World.Supply do
       distance(actor.eye, center) > min(length, state.magic.limits.local_domain_m) ->
         {:error, :chain_out_of_range}
 
-      actor.cid != owner and not Harm.permitted?(actor[:combat_scope], actor.eye, center) ->
+      actor.cid != owner and
+          not VoxelRegion.World.structure_permitted?(
+            state,
+            actor[:combat_scope],
+            actor.eye,
+            center
+          ) ->
         {:error, :harm_forbidden}
 
       Structure.folded?(s) or s.receive_enabled != true ->
@@ -272,7 +278,13 @@ defmodule VoxelRegion.World.Supply do
 
       {st, taken} =
         cond do
-          actor.cid != e.body.caster and not Harm.permitted?(e.body.combat_scope, pos, actor.eye) ->
+          actor.cid != e.body.caster and
+              not VoxelRegion.World.structure_permitted?(
+                state,
+                e.body.combat_scope,
+                pos,
+                actor.eye
+              ) ->
             {st, 0}
 
           e.structure.absorber != nil and d <= e.structure.absorber.radius_m and
@@ -365,7 +377,10 @@ defmodule VoxelRegion.World.Supply do
           hit =
             Enum.find_value(paths, fn {t0, a, b} ->
               {t, d} = closest(a, b, center)
-              if d <= r and Harm.permitted?(e.body.combat_scope, center, a), do: {t0, t}
+
+              if d <= r and
+                   VoxelRegion.World.structure_permitted?(state, e.body.combat_scope, center, a),
+                 do: {t0, t}
             end),
           do: {hit, sid}
 

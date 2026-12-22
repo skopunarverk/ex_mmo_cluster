@@ -487,11 +487,15 @@ defmodule VoxelRegion.Damage do
   晚于此（如空闲后）从到达时刻重新起算，不累积空闲额度。
   两次接纳的最小间隔为 interval − late_credit − tolerance；长期速率仍不超过每 interval 一次。
   """
-  def admit_attack(previous, seq, now, interval, tolerance) do
+  def admit_attack(previous, seq, now, interval, tolerance, identity \\ nil) do
     late_credit = 2 * tolerance
 
     cond do
-      previous != nil and seq <= previous.seq ->
+      previous != nil and is_map(identity) and is_map(previous.identity) and
+          identity.session_epoch < previous.identity.session_epoch ->
+        {:error, :stale_owner}
+
+      previous != nil and identity == previous.identity and seq <= previous.seq ->
         {:error, :replayed_attack}
 
       previous != nil and now < previous.next_us - tolerance ->
@@ -499,7 +503,7 @@ defmodule VoxelRegion.Damage do
 
       true ->
         next = if previous != nil and now - previous.next_us <= late_credit, do: previous.next_us, else: now
-        {:ok, %{seq: seq, next_us: next + interval}}
+        {:ok, %{identity: identity, seq: seq, next_us: next + interval}}
     end
   end
 

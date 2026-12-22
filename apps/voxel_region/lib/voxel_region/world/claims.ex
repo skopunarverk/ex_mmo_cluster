@@ -388,6 +388,7 @@ defmodule VoxelRegion.World.Claims do
 
     case Log.append_log(before, next, txn, principal) do
       :ok ->
+        :ets.insert(next.snapshot_ets, {:combat_protection, next.protection})
         next = Log.remember_entry(next, txn)
         Observation.fanout(next, txn)
         Observation.fanout_canonical(next, txn, [], [], before)

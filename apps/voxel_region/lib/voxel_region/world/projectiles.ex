@@ -111,7 +111,9 @@ defmodule VoxelRegion.World.Projectiles do
   # 交给后端的飞行体：v2 结构形状（施法者身份、弹道、已推进时长、无质量位、扫掠半径取包围盒最大半尺寸）。
   defp shot(body) do
     %{
-      projectile_source: body.flight.source,
+      projectile_source:
+        body.flight.source && Map.put(body.flight.source, :combat_scope, body.combat_scope),
+      track_target: Map.get(body.flight, :track_target),
       origin: body.origin,
       velocity: body.velocity,
       t0_us: body.t0_us,

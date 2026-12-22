@@ -119,4 +119,32 @@ defmodule SceneServer.Movement.VoximNeighbourTest do
         await_empty(rep, tick + 3, attempts - 1)
     end
   end
+
+  test "生命回执沿用三维观察关系的 29→32→35 米滞回" do
+    rep = start_supervised!({Replication, sink: MmoContracts.Session.Outbound})
+    observer = value(1, 1, 1)
+    who = observer.identity
+    target = value(2, 1, 1)
+    join(rep, observer)
+    join(rep, target)
+    frame = SceneServer.Movement.ToolAction.life_message(2, 1, %{life: 71, recoverable: 29})
+
+    for distance <- [29, 32, 35] do
+      Replication.result(rep, %{
+        target
+        | simulation_tick: distance,
+          state: %{target.state | position: {1.0, 500.0 + distance, 0.0}}
+      })
+
+      Replication.publish(rep, distance)
+      Replication.combat_event(rep, MapSet.new([who]), frame)
+      Replication.observe(rep)
+
+      if distance < 35 do
+        assert_receive {:mmo_reliable, ^who, 1, %Session.ToolState{life: 71, target_id: 2}}
+      end
+
+      refute_received {:mmo_reliable, ^who, 1, %Session.ToolState{}}
+    end
+  end
 end

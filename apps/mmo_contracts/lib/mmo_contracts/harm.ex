@@ -25,10 +25,14 @@ defmodule MmoContracts.Harm do
   @doc "一次角色来源作用：来源与目标中心均在显式战斗范围内才允许。"
   @spec permitted?(scope(), {number(), number(), number()}, {number(), number(), number()}) ::
           boolean()
-  def permitted?(:sovereignty, _, _), do: true
-  def permitted?(nil, _, _), do: false
+  def permitted?(scope, source, target),
+    do: scope != :sovereignty and in_scope?(scope, source, target)
 
-  def permitted?({low, high}, source, target),
+  @doc "仅作空间粗筛，主权模式仍须提供接纳时判词。"
+  def in_scope?(:sovereignty, _, _), do: true
+  def in_scope?(nil, _, _), do: false
+
+  def in_scope?({low, high}, source, target),
     do:
       Enum.all?([source, target], fn p ->
         Enum.all?(0..2, &(elem(p, &1) >= elem(low, &1) and elem(p, &1) < elem(high, &1)))
@@ -41,7 +45,7 @@ defmodule MmoContracts.Harm do
   @doc "返回可结算的裁决及其后果，或首个禁伤原因。犯罪可造成伤害，保留处罚信息。"
   def evaluate_harm(scope, source, target, ctx) do
     cond do
-      not permitted?(scope, source, target) ->
+      not in_scope?(scope, source, target) ->
         {:error, :outside_scope}
 
       scope == :sovereignty and (is_nil(ctx) or ctx == %{}) ->

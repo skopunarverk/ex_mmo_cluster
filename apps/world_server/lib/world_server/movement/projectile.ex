@@ -21,24 +21,33 @@ defmodule WorldServer.Movement.Projectile do
         {targets, gaps, MmoContracts.ServerTime.server_us(clock)}
       end
 
-    Enum.map(shots, fn {id, s} ->
-      result =
-        case s do
-          %{impact_delivery: hit} -> {:delivered, deliver(hit)}
-          _ -> sample(s, snapshot)
-        end
+    {results, _} =
+      Enum.map_reduce(shots, %{}, fn {id, s}, cache ->
+        {result, cache} =
+          case s do
+            %{impact_delivery: hit} -> {{:delivered, deliver(hit)}, cache}
+            _ -> sample(s, snapshot, cache)
+          end
 
-      {id, s.age_s, result}
-    end)
+        {{id, s.age_s, result}, cache}
+      end)
+
+    results
   end
 
   @doc "在 World 之外读取存活目标和当前许可，起手失败不产生前摇或扣费。"
   def track_target(world, actor, id, life) do
-    {targets, _} = all_contexts()
+    {targets, gaps} = all_contexts()
 
     case Enum.find(targets, &(&1.id == id)) do
+      nil when gaps != [] ->
+        {:error, :target_unavailable}
+
       nil ->
         {:error, :no_target}
+
+      %{life_generation: ^life, admission: {:error, _} = error} ->
+        error
 
       %{life_generation: ^life} = target ->
         if CombatAccess.permitted?(world, actor, target, actor[:legality_resolver]),
@@ -105,27 +114,52 @@ defmodule WorldServer.Movement.Projectile do
   # 规则口径：
   # - 已离膛的玩家物理弹丸不受施法者随后死亡或切区影响：施法者仍存活时刷新其当前位置，否则沿用发射时冻结的 `source.position`。
   # - 工坊轨道炮等世界源（`kind: :world, cid: 0, identity: nil`）按发射位置与目标 `Harm` 战斗域判定命中，不虚构玩家身份。
-  defp sample(s, {targets, gaps, now}) do
+  defp sample(s, {targets, gaps, now}, cache) do
     # 缺少边界时不构造随暂停时长增长的弦段列表。
     age = if nil in gaps, do: s.age_s, else: max(s.age_s, (now - s.t0_us) / 1.0e6)
     segments = Semblance.flight_segments(s, age)
 
     if Enum.any?(gaps, &intersects?(&1, segments, s.radius_m)) do
-      {:sample, s.age_s, s.projectile_source, nil, now, []}
+      {{:sample, s.age_s, s.projectile_source, nil, now, []}, cache}
     else
       actor = live_source(s.projectile_source, targets)
       world_source? = Map.get(actor, :kind) == :world
 
-      eligible =
+      # 先判弦段包围与追踪绑定，再按同轮、同一来源和目标快照复用判词。最终接纳仍重新查询。
+      candidates =
         for target <- targets,
             world_source? or target.id != actor.cid,
-            CombatAccess.permitted?(
-              target_world(target),
-              actor,
-              target,
-              actor[:legality_resolver]
-            ),
+            Map.get(target, :admission, :accept) == :accept,
+            get_in(s, [:track_target, :id]) == target.id or
+              intersects?(
+                {target.position, target.position},
+                segments,
+                s.radius_m + target.profile.half_height
+              ),
             do: target
+
+      {eligible, cache} =
+        Enum.map_reduce(candidates, cache, fn target, cache ->
+          key = {actor, target.identity, target.id, target.life_generation}
+
+          case cache do
+            %{^key => allowed} ->
+              {if(allowed, do: target), cache}
+
+            _ ->
+              allowed =
+                CombatAccess.permitted?(
+                  target_world(target),
+                  actor,
+                  target,
+                  actor[:legality_resolver]
+                )
+
+              {if(allowed, do: target), Map.put(cache, key, allowed)}
+          end
+        end)
+
+      eligible = Enum.reject(eligible, &is_nil/1)
 
       hits =
         for {t0, t1, a, b} <- segments,
@@ -136,7 +170,7 @@ defmodule WorldServer.Movement.Projectile do
             do: {(t0 + (t1 - t0) * t - s.age_s) / (age - s.age_s), target}
 
       hit = Enum.min_by(hits, fn {t, target} -> {t, target.id} end, fn -> nil end)
-      {:sample, age, actor, hit, now, eligible}
+      {{:sample, age, actor, hit, now, eligible}, cache}
     end
   end
 
@@ -261,5 +295,19 @@ defmodule WorldServer.Movement.Projectile do
     end
 
     :ok
+  end
+
+  @doc "结构间无角色受害者，按所在区停火规则裁决，飞地由调用方在保护提交版本核对。"
+  def structure_permitted?(world_id, xz) do
+    zone = WorldServer.Sovereignty.inspect_zone(world_id, xz)
+
+    not match?(
+      {:blocked, _},
+      MmoContracts.CombatLegality.evaluate(%{zone: zone, attacker: %{kind: :world}})
+    )
+  catch
+    :exit, reason ->
+      Logger.error("structure_zone_unavailable reason=#{inspect(reason)}")
+      false
   end
 end

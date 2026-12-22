@@ -47,6 +47,7 @@ defmodule SceneServer.Movement.ToolAction do
             player != actor.player,
             {:ok, target} <- [target_hit_context(player, nil)],
             target.status != :dead,
+            VoxelRegion.World.AreaTool.body_in_range?(actor.eye, tool["range_macro"], target),
             do:
               Map.put(
                 target,
@@ -106,6 +107,10 @@ defmodule SceneServer.Movement.ToolAction do
         error -> {:halt, error}
       end
     end)
+  catch
+    :exit, reason ->
+      Logger.warning("combat_scene_unavailable cid=#{actor.cid} reason=#{inspect(reason)}")
+      {:error, :scene_unavailable}
   end
 
   defp body_tool(world, actor, request) do

@@ -596,34 +596,58 @@ defmodule VoxelRegion.ProtectionWorldTest do
     assert {:ok, _} = use_tool(w, b, {5, 0, 0}, 1)
   end
 
-  # 协议 19：窗口快照与事务增量经真实 canonical 订阅（World 直连与 Replica 转发）携带区域，按窗口投影，
+  # 协议 19：窗口快照与事务增量经真实 canonical 订阅（World 直连与 CollisionStream 转发）携带区域，按窗口投影，
   # 线字节（MmoContracts.Voxel.Codec.encode_protection）还原出同一持有者与矩形；删除总是送达。
-  test "区域经真实 canonical 订阅与副本到达窗口：快照带窗口内区域，认领/释放事务带增量，窗口外新建不送", c do
+  test "区域经真实 canonical 订阅与流送到达窗口：快照带窗口内区域，认领/释放事务带增量，窗口外新建不送", c do
     w = start(c, :wire)
     {:ok, _} = World.apply_edits(w, for(x <- 0..12, do: {{x, 0, 0}, @stone}))
     a = actor(@a)
     assert {:ok, _} = claim(w, a, {0, 0}, {9, 0})
-    replica = start_supervised!({VoxelRegion.Replica, authority_ref: w, l0_box: {{-1, -1, -1}, {1, 1, 1}}, name: nil})
     box = {{0, -1, 0}, {1, 1, 1}}
     :ok = World.canonical_snapshot_and_subscribe(w, box, self(), :direct, false)
-    :ok = VoxelRegion.Replica.canonical_snapshot_and_subscribe(replica, box, self(), :replica, false)
+    {:ok, stream} = VoxelRegion.CollisionStream.start(w,self(),self(),box)
     wire = fn map -> MmoContracts.Voxel.Codec.decode_protection(MmoContracts.Voxel.Codec.encode_protection(map)) end
     [{id, _}] = Map.to_list(regions(w))
     held = %{id => %{holder: {:character, @a}, min: {0, 0}, max: {9, 0}}}
-    for ref <- [:direct, :replica] do
-      assert_receive {:canonical_snapshot, ^ref, snapshot}, 5_000
-      assert wire.(snapshot.protection) == {:ok, held}
-    end
+    assert_receive {:canonical_snapshot, :direct, direct}, 5_000
+    assert_receive {:collision_stream, ^stream, _, {:window, snapshot}}, 5_000
+    assert wire.(direct.protection) == {:ok, held}
+    batch = snapshot.preencoded_property_batch
+
+    msg = %MmoContracts.Voxel.PropertyBatch{
+      identity: %{session_epoch: 1, scene_id: 2, scene_epoch: 3},
+      transaction_seq: batch.transaction_seq,
+      l0_min: batch.l0_min,
+      l0_max_exclusive: batch.l0_max_exclusive,
+      complete: 1,
+      hp_enabled: 0,
+      digest: <<0::256>>,
+      thermal_enabled: 0,
+      ambient_kelvin: 0.0,
+      epochs: <<>>,
+      states: [],
+      preencoded_payload: batch.payload
+    }
+
+    assert {:ok, bytes} = MmoContracts.Voxel.Codec.encode_m1(msg)
+    assert {:ok, decoded} = MmoContracts.Voxel.Codec.decode_m1(bytes)
+    assert MmoContracts.Voxel.Codec.decode_protection(decoded.protection) == {:ok, held}
     # 窗口外（x 1000）的新区域：事务照常推进，投影后增量为空。
     {:ok, far} = World.author_regions(w, [%{holder: :reserved, min: {1000, 1000}, max: {1010, 1010}}])
-    for _ <- 1..2 do
-      assert_receive {:canonical_delta, %{transaction_seq: ^far} = delta}, 5_000
+    assert_receive {:canonical_delta, %{transaction_seq: ^far} = direct_delta}, 5_000
+    assert_receive {:collision_stream, ^stream, _, %{transaction_seq: ^far} = stream_delta}, 5_000
+
+    for delta <- [direct_delta, stream_delta] do
       assert delta.transaction.protection == %{}
     end
     # 释放（区域内再点）：删除记录到达两条路径，线上为 holder 0。
     {:ok, released} = use_tool(w, a, {5, 0, 0}, @claim)
-    for _ <- 1..2 do
-      assert_receive {:canonical_delta, %{transaction_seq: ^released} = delta}, 5_000
+    assert_receive {:canonical_delta, %{transaction_seq: ^released} = direct_delta}, 5_000
+
+    assert_receive {:collision_stream, ^stream, _, %{transaction_seq: ^released} = stream_delta},
+                   5_000
+
+    for delta <- [direct_delta, stream_delta] do
       assert wire.(delta.transaction.protection) == {:ok, %{id => nil}}
     end
   end
@@ -664,5 +688,23 @@ defmodule VoxelRegion.ProtectionWorldTest do
              World.author_regions(w, [%{holder: {:character, 0}, min: {0, 0}, max: {1, 1}}])
 
     assert Process.alive?(w)
+  end
+
+  test "飞地只读视图跟随保护提交，World 忙时双向停火无需同步回调", c do
+    w = start(c, :combat_view)
+    view = World.combat_view(w)
+    inside = {3, 4, 5}
+    outside = {60, 4, 60}
+    refute World.enclave_truce?(view, inside, outside)
+    assert {:ok, _} = World.author_regions(w, [%{holder: {:order, 1}, min: {0, 0}, max: {9, 9}}])
+    :sys.suspend(w)
+
+    try do
+      assert World.enclave_truce?(view, inside, outside)
+      assert World.enclave_truce?(view, outside, inside)
+      refute World.enclave_truce?(view, outside, outside)
+    after
+      :sys.resume(w)
+    end
   end
 end
