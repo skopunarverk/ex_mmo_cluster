@@ -459,7 +459,7 @@ defmodule VoxelRegion.PhaseWorldTest do
   # 只测试契约：真实 World 供给、消费、日志与重启接缝；隔离空世界，
   # 文件存储使用生产数据库元数据编码，仅基底/玩家使用替身。
   # 不证明 Gate、UE 或数据库可用性。
-  # 只测试：实际 60 秒维护计时器、公开供给/舀倒/观察；不注入 owner 状态。
+  # 只测试：等待新世界首次发布空前缀，再验证真实页切点计时器、公开供给/舀倒/观察。
   @tag :empty_inventory
   @tag :database_metadata
   @tag :realtime
@@ -467,6 +467,8 @@ defmodule VoxelRegion.PhaseWorldTest do
   @tag timeout: 75_000
   test "scheduled checkpoint retains phase truth and session receipt, sleeps, and cold recovers",
        c do
+    initial = await_checkpoint(c.w, 1, System.monotonic_time(:millisecond) + 5_000)
+    assert initial.published_seq == 0
     refute World.stats(c.w).checkpoint_scheduled
 
     assert {:ok, supply_seq} =
@@ -480,11 +482,12 @@ defmodule VoxelRegion.PhaseWorldTest do
     assert World.stats(c.w).retained_transactions > 1
     :erlang.trace(c.w, true, [:receive])
     pid = c.w
-    assert_receive {:trace, ^pid, :receive, {:timeout, _, :checkpoint}}, 65_000
+    assert_receive {:trace, ^pid, :receive, {:timeout, _, :page_cut}}, 35_000
     :erlang.trace(c.w, false, [:receive])
-    stats = await_checkpoint(c.w, 1, System.monotonic_time(:millisecond) + 5_000)
-    assert stats.checkpoints == 1
-    assert stats.retained_transactions == 1
+    stats = await_checkpoint(c.w, 2, System.monotonic_time(:millisecond) + 5_000)
+    assert stats.checkpoints == 2
+    assert stats.published_seq == before.seq
+    assert stats.retained_transactions == 0
     refute stats.checkpoint_scheduled
     assert World.seq(c.w) == before.seq
     after_checkpoint = observe(c.w)
@@ -502,7 +505,7 @@ defmodule VoxelRegion.PhaseWorldTest do
     assert World.stats(c.w).checkpoint_scheduled
     saved = observe(c.w)
     assert :ok = World.compact(c.w)
-    assert World.stats(c.w).checkpoints == 2
+    assert World.stats(c.w).checkpoints == 3
     refute World.stats(c.w).checkpoint_scheduled
     stop_supervised!(World)
     w = start_supervised!({World, c.opts})
