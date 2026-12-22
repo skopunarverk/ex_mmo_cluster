@@ -26,6 +26,12 @@ defmodule VoxelRegion.CharacterBridgeTest do
   end
 
   setup context do
+    # 同时重置空间日志、页与前缀，避免只清 globals 留下不可恢复的旧切点。
+    :ok =
+      DataService.Voxel.OverlayLogStore.reset_world(
+        VoxelRegion.TestSupport.Source.content_version(nil)
+      )
+
     Ecto.Adapters.SQL.query!(
       Repo,
       """
@@ -74,6 +80,7 @@ defmodule VoxelRegion.CharacterBridgeTest do
     File.write!(catalog, Jason.encode!(data))
     on_exit(fn -> File.rm_rf!(root) end)
 
+    VoxelRegion.CharacterBridge.ensure_table()
     clock = start_supervised!({WorldClock, 0})
     server_clock = start_supervised!({Agent, fn -> 1_000_000_000 end})
     log = if context[:magic] && context[:magic] != :file, do: OverlayLog.Db, else: OverlayLog.File
@@ -92,7 +99,7 @@ defmodule VoxelRegion.CharacterBridgeTest do
           server_clock: {MagicWorld.Clock, server_clock},
           property_catalog_path: catalog,
           prefab_catalog_path: Path.join(root, "#{zone}/prefabs"),
-          production_materials: [11, 16, 19, 24]
+          production_materials: [11, 16, 19, 24, 36]
         ]
 
         opts =
@@ -105,6 +112,18 @@ defmodule VoxelRegion.CharacterBridgeTest do
             opts
           end
 
+        opts =
+          if context[:water] do
+            Keyword.merge(opts,
+              log: VoxelRegion.TestSupport.HeldPageLog,
+              production_materials: [19, 21],
+              thermal_environment_path: "test/fixtures/combustion/environment-radiation.json",
+              liquid_bounds: {{0, 0, 0}, {192, 1, 1}}
+            )
+          else
+            opts
+          end
+
         {start_supervised!({World, opts}, id: zone), opts}
       end
 
@@ -112,8 +131,21 @@ defmodule VoxelRegion.CharacterBridgeTest do
   end
 
   defp actor(cid) do
-    base = %{cid: cid, player: self(), gate: self(), eye: {2.5, 2.5, 2.5}, feet: {2.5, 1.0, 2.5}, tick_us: 16_667}
-    Map.merge(base, %{identity: {cid, 1}, received_us: 100_000, clock_node: node(), refresh: fn _, _ -> {:ok, base} end})
+    base = %{
+      cid: cid,
+      player: self(),
+      gate: self(),
+      eye: {2.5, 2.5, 2.5},
+      feet: {2.5, 1.0, 2.5},
+      tick_us: 16_667
+    }
+
+    Map.merge(base, %{
+      identity: {cid, 1},
+      received_us: 100_000,
+      clock_node: node(),
+      refresh: fn _, _ -> {:ok, base} end
+    })
   end
 
   test "双独立 WorldShard 共享 PG 角色资产真值，且 World 内部不持有外迁角色账本", %{w1: w1, w2: w2} do
@@ -121,7 +153,13 @@ defmodule VoxelRegion.CharacterBridgeTest do
     cid_b = 9002
 
     # 1. 在 Zone 1 补给材料并制作、装备石镐 → Zone 2 立即看到一致的材料余额与装备面板
-    assert {:ok, _} = World.material_supply(w1, cid_a, "z1-kit", %{11 => 32 * @micro, 19 => 16 * @micro, 16 => 8 * @micro})
+    assert {:ok, _} =
+             World.material_supply(w1, cid_a, "z1-kit", %{
+               11 => 32 * @micro,
+               19 => 16 * @micro,
+               16 => 8 * @micro
+             })
+
     assert {:ok, _} = World.craft_item(w1, actor(cid_a), %{item_id: 1, slots: [{"head", 11}]})
     assert {:ok, sheet1} = World.equip_item(w1, cid_a, :main_hand, 1, [{"head", 11}])
 
@@ -130,6 +168,20 @@ defmodule VoxelRegion.CharacterBridgeTest do
 
     z2_mats = Map.new(World.material_balances(w2, cid_a), &{&1.material, &1.balance})
     assert z2_mats[16] == 8 * @micro
+    seq = World.seq(w2)
+    assert {:ok, grant} = World.material_supply(w1, cid_b, "other", %{16 => 5})
+    assert {:ok, ^grant} = World.material_supply(w2, cid_b, "other", %{16 => 5})
+
+    assert {:error, :material_supply_conflict} =
+             World.material_supply(w2, cid_b, "other", %{16 => 6})
+
+    expected = [%{character: cid_b, material: 16, units: 5}]
+    assert World.material_snapshot(w2, [cid_b], []).material_balances == expected
+
+    assert World.simulation_snapshot(w2, [cid_b], {{0, 0, 0}, {1, 1, 1}}).material_balances ==
+             expected
+
+    assert World.seq(w2) == seq
 
     # 2. 在市集直接卖出 Zone 1 获得的材料 → Zone 1 与 Zone 2 同步看到扣减后余额
     assert {:ok, _} = Economy.grant("bridge-9001", {:character, cid_a}, 500)
@@ -150,8 +202,11 @@ defmodule VoxelRegion.CharacterBridgeTest do
                position: {16.0, 517.0, 32.0}
              )
 
-    assert Map.new(World.material_balances(w1, cid_a), &{&1.material, &1.balance})[16] == 6 * @micro
-    assert Map.new(World.material_balances(w2, cid_a), &{&1.material, &1.balance})[16] == 6 * @micro
+    assert Map.new(World.material_balances(w1, cid_a), &{&1.material, &1.balance})[16] ==
+             6 * @micro
+
+    assert Map.new(World.material_balances(w2, cid_a), &{&1.material, &1.balance})[16] ==
+             6 * @micro
 
     # 3. Zone 1 发布蓝图并设价 → CharacterServer.CreativeTrade 购买 → Zone 1 与 Zone 2 均认账
     bytes = VoxelRegion.Prefab.encode(%{cells: [{{0, 0, 0}, 11}], children: []})
@@ -182,13 +237,115 @@ defmodule VoxelRegion.CharacterBridgeTest do
     end
   end
 
+  test "隔离服与共享服同角色同来源互不串账", %{w1: west, west_opts: opts} do
+    profile = VoxelRegion.TestSupport.isolated_profile()
+    root = Path.join(opts[:root], "isolated")
+    File.mkdir_p!(root)
+
+    isolated =
+      start_supervised!(
+        {World,
+         Keyword.merge(opts, root: root, world_profile: profile, world_id: profile.world_id)},
+        id: :isolated
+      )
+
+    assert {:ok, _} = World.material_supply(west, 9090, "kit", %{16 => 5})
+    assert {:ok, _} = World.material_supply(isolated, 9090, "kit", %{16 => 2})
+    assert [%{units: 2}] = World.material_snapshot(isolated, [9090], []).material_balances
+    assert [%{units: 5}] = World.material_snapshot(west, [9090], []).material_balances
+  end
+
+  test "共享进食实时投递与冷重登使用同一 PG 游标，确认不波及他人", %{w1: w, west_opts: opts} do
+    cid = 9003
+
+    assert {:ok, other} =
+             Assets.record_food_receipt(9004, "other-food", %{protein_g: 1, energy_j: 1})
+
+    assert {:ok, _} = World.material_supply(w, cid, "food", %{36 => 262_144})
+    assert {:ok, _} = World.apply_edit(w, {1, 1, 1}, 11)
+
+    snapshot = fn world ->
+      ref = make_ref()
+
+      :ok =
+        World.canonical_snapshot_and_subscribe(world, {{0, 0, 0}, {1, 1, 1}}, self(), ref, false)
+
+      assert_receive {:canonical_snapshot, ^ref, view}, 5_000
+      view.food_receipts
+    end
+
+    refute snapshot.(w)[cid]
+    before = World.seq(w)
+
+    eat = %{
+      request_id: 1,
+      client_intent_seq: 1,
+      logical_scene_id: 1,
+      action: 5,
+      coord: {0, 0, 0},
+      tool_id: 1,
+      material: 36
+    }
+
+    assert {:ok, id} = World.production_intent(w, actor(cid), eat)
+    refute id == World.seq(w)
+    assert_receive {:canonical_delta, %{transaction: %{food_receipts: receipts}}}, 5_000
+    assert [%{transaction: %{food_receipts: ^receipts}}] = World.canonical_deltas_after(w, before)
+    assert receipts == %{cid => %{id => %{protein_g: 1.08, energy_j: 75_362.4}}}
+    assert {:ok, ^id} = World.production_intent(w, actor(cid), eat)
+    assert Assets.material_balance(cid, 36) == 0
+    stop_supervised!("zone1")
+    restarted = start_supervised!({World, opts}, id: "zone1")
+    assert snapshot.(restarted)[cid] == receipts[cid]
+    assert :ok = World.ack_food_receipts(restarted, cid, id)
+    assert :ok = World.ack_food_receipts(restarted, cid, id)
+    refute snapshot.(restarted)[cid]
+    assert [%{seq: ^other}] = Assets.food_receipts(9004)
+  end
+
+  @tag :water
+  test "跨冷页延期释放视图，重入读取另一片新增的水且仅扣一次", %{west_opts: opts, w2: east, w1: w} do
+    alias VoxelRegion.TestSupport.HeldPageLog
+
+    cid = 9005
+    capacity = 2_097_152
+    assert {:ok, _} = World.apply_edit(w, {128, 0, 0}, 19)
+    assert {:ok, _} = World.material_supply(w, cid, "water", %{21 => 127 * capacity})
+    assert {266_338_304, energy, 266_338_304.0} = Assets.material_phase(cid, 21)
+    assert_in_delta energy, 127 * (334_000_000 + 4_180_000 * 20), 0.0001
+
+    assert World.simulation_snapshot(east, [cid], {{0, 0, 0}, {1, 1, 1}}).phase_inventory == %{
+             {cid, 21} => {energy, 266_338_304.0}
+           }
+
+    send(w, :liquid_commit)
+    assert :ok = World.compact(w)
+    stop_supervised!("zone1")
+    w = start_supervised!({World, opts}, id: "zone1")
+    path = HeldPageLog.open(opts[:root], World.content_version(w))
+    :persistent_term.put({HeldPageLog, path}, self())
+    on_exit(fn -> :persistent_term.erase({HeldPageLog, path}) end)
+    fill = fn -> World.liquid_fill(w, cid, "fill", 21, {0, 0, 0}, 0) end
+    task = Task.async(fill)
+    assert_receive {:holding_read, reader}, 5_000
+    assert :sys.get_state(w).character_ctx == nil
+    assert {:ok, _} = World.material_supply(east, cid, "extra", %{21 => capacity})
+    send(reader, :continue_read)
+    assert {:ok, %{cells: 128} = receipt} = Task.await(task, 15_000)
+    assert {:ok, ^receipt} = fill.()
+    assert Assets.material_phase(cid, 21) === {0, 0.0, 0.0}
+    emptied = World.material_snapshot(east, [cid], [])
+    assert emptied.material_balances == [%{character: cid, material: 21, units: 0}]
+    assert emptied.phase_inventory == %{{cid, 21} => {0.0, 0.0}}
+  end
+
   test "Migration.backfill_from_voxel_tables/1 幂等回填旧版全局表与实体表，重复执行零覆盖" do
     cv = 77
     def_id = :crypto.hash(:sha256, "legacy-prefab-1")
 
     legacy_globals = %{
       material_balances: %{{501, 16} => 12_288},
-      phase_inventory: %{{501, 16} => {42.5, 12_288}},
+      phase_inventory: %{{501, 16} => {42.5, 12_287.625}},
       caster_energy: %{501 => 950_000},
       beacon_attunements: %{501 => ["qinglan_square"]}
     }
@@ -199,7 +356,10 @@ defmodule VoxelRegion.CharacterBridgeTest do
       [cv, VoxelRegion.World.PageCodec.encode_term(legacy_globals)]
     )
 
-    legacy_items = %{items: %{{1, [{"head", 11}]} => 2}, loadout: %{main_hand: {1, [{"head", 11}]}}}
+    legacy_items = %{
+      items: %{{1, [{"head", 11}]} => 2},
+      loadout: %{main_hand: {1, [{"head", 11}]}}
+    }
 
     Ecto.Adapters.SQL.query!(
       Repo,
@@ -207,7 +367,12 @@ defmodule VoxelRegion.CharacterBridgeTest do
       [cv, <<501::unsigned-64>>, VoxelRegion.World.PageCodec.encode_term(legacy_items)]
     )
 
-    legacy_license = %{owner: 501, mode: :licensed_royalty, price: 400, holders: MapSet.new([502])}
+    legacy_license = %{
+      owner: 501,
+      mode: :licensed_royalty,
+      price: 400,
+      holders: MapSet.new([502])
+    }
 
     Ecto.Adapters.SQL.query!(
       Repo,
@@ -219,6 +384,7 @@ defmodule VoxelRegion.CharacterBridgeTest do
     assert report1.materials_backfilled == 1
     assert report1.items_backfilled == 1
     assert report1.licenses_backfilled == 1
+    assert {12_288, 42.5, 12_287.625} = Assets.material_phase(501, 16)
     assert Assets.material_balance(501, 16) == 12_288
     assert Assets.item_count(501, 1, [{"head", 11}]) == 2
     assert Assets.loadout(501) == %{main_hand: {1, [{"head", 11}]}}
@@ -230,6 +396,7 @@ defmodule VoxelRegion.CharacterBridgeTest do
     assert {:ok, _} = Assets.supply_materials(501, "post-migration-add", %{16 => 1_000})
     assert {:ok, _} = Migration.backfill_from_voxel_tables(cv)
     assert Assets.material_balance(501, 16) == 13_288
+    assert {13_288, 42.5, 12_287.625} = Assets.material_phase(501, 16)
   end
 
   @tag :magic
@@ -300,7 +467,7 @@ defmodule VoxelRegion.CharacterBridgeTest do
   end
 
   @tag magic: :legacy
-  test "共享服冷恢复丢弃旧切点和日志尾的施法账", %{w1: west, west_opts: opts} do
+  test "共享服冷恢复丢弃旧切点和日志尾的施法账及材料副本", %{w1: west, west_opts: opts} do
     {:ok, _} = Assets.ensure_caster_state(101, 7000)
     assert :ok = World.compact(west)
     {OverlayLog.Db, handle} = :sys.get_state(west).log
@@ -309,7 +476,14 @@ defmodule VoxelRegion.CharacterBridgeTest do
     globals = World.Pages.decode(bytes)
     refute Map.has_key?(globals, :caster_energy)
     # 注入旧版持久化格式，分别让切点和尾日志污染不同角色。
-    old = Map.merge(globals, %{seq: seq + 1, caster_energy: %{101 => 1}})
+    old =
+      Map.merge(globals, %{
+        seq: seq + 1,
+        caster_energy: %{101 => 1},
+        material_balances: %{{101, 16} => 10},
+        phase_inventory: %{{101, 16} => {42.0, 0.5}}
+      })
+
     :ok = OverlayLog.Db.publish(handle, seq + 1, [], World.PageCodec.encode_term(old))
 
     :ok =
@@ -317,11 +491,14 @@ defmodule VoxelRegion.CharacterBridgeTest do
         seq: seq + 2,
         entries: [],
         coarse: [],
-        caster_energy: %{102 => 2}
+        caster_energy: %{102 => 2},
+        material_balances: %{{102, 16} => 9}
       })
 
     restarted = start_supervised!({World, opts}, id: "zone1")
     assert :sys.get_state(restarted).caster_energy == %{}
+    assert :sys.get_state(restarted).material_balances == %{}
+    assert :sys.get_state(restarted).phase_inventory == %{}
     assert {:ok, %{energy_j: 7.0}} = World.caster_state(restarted, 101)
   end
 
@@ -373,9 +550,24 @@ defmodule VoxelRegion.CharacterBridgeTest do
     :ok = GenServer.call(a.player, {:eye, {1.0, 2.25, 2.0}})
     {:ok, _} = World.apply_edit(west, :operator, {1, 0, 2}, 11)
     {:ok, id} = World.publish_prefab(west, a, VoxelRegion.PrefabFixture.bytes("chandelier"))
-    {:ok, _} = World.material_supply(west, a.cid, "mech", %{11 => 4096, 19 => 4096 * 6})
+    ref = make_ref()
+    :ok = World.canonical_snapshot_and_subscribe(west, {{0, 0, 0}, {1, 1, 1}}, self(), ref, false)
+    assert_receive {:canonical_snapshot, ^ref, view}, 5_000
+    {:ok, supply} = World.material_supply(west, a.cid, "mech", %{11 => 4096, 19 => 4096 * 6})
     r = %{definition_id: id, anchor: {8, 8, 16}, orientation: 0, client_intent_seq: 1}
     assert {:ok, birth} = World.prefab_intent(west, a, :voxel_prefab_place_v1, r)
+
+    assert_receive {:canonical_delta,
+                    %{
+                      transaction_seq: ^birth,
+                      transaction: %{operation: %{character: 101, kind: 2}}
+                    }},
+                   5_000
+
+    assert [%{transaction_seq: ^supply}, %{transaction_seq: ^birth} = retained] =
+             World.canonical_deltas_after(west, view.transaction_seq)
+
+    refute Map.has_key?(retained.transaction, :operation)
     initial = Assets.caster_state(a.cid).energy_mj
     assert initial < 5_000_000_000
     assert :ok = World.mechanism_supply_link(west, a.cid, {birth, 0}, 100_000)

@@ -34,7 +34,7 @@ defmodule VoxelRegion.World.CityConstruction do
 
   @doc "在 World 进程内执行单个规范城市施工单元；返回 GenServer reply 三元组。"
   def execute(state, _actor, _key, _unit, %{summary: %{fine: _}}),
-    do: {:reply,{:error,:fine_unsupported},state}
+    do: {:reply, {:error, :fine_unsupported}, state}
 
   def execute(
         state,
@@ -53,10 +53,12 @@ defmodule VoxelRegion.World.CityConstruction do
 
       :error ->
         with {:ok, actor} <- resolve_actor(actor) do
-          case kind do
-            :prefab -> execute_prefab(state, actor, key, rkey, unit, geometry)
-            :edits -> execute_edits(state, actor, key, rkey, unit)
-          end
+          VoxelRegion.CharacterBridge.run(state, actor.cid, fn current ->
+            case kind do
+              :prefab -> execute_prefab(current, actor, key, rkey, unit, geometry)
+              :edits -> execute_edits(current, actor, key, rkey, unit)
+            end
+          end)
         else
           {:error, reason} -> {:reply, {:error, reason}, state}
         end

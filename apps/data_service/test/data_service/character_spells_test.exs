@@ -40,6 +40,14 @@ defmodule DataService.CharacterSpellsTest do
 
   test "抄本上架、报价、事务交付、重放与内容变更撤单" do
     alias DataService.{CharacterSpells, Economy}
+
+    # 此例断言全局回收账户与购买凭证，必须独占与角色资产测试共用的经济账。
+    Ecto.Adapters.SQL.query!(
+      Repo,
+      "TRUNCATE TABLE spell_recipe_purchases, economy_entries, economy_transactions, economy_settlements, economy_accounts RESTART IDENTITY CASCADE",
+      []
+    )
+
     {:ok, %{spell_id: id}} = CharacterSpells.create(501, "风", @prog, @digest)
     assert {:error, :not_found} = CharacterSpells.set_listing(502, id, true, 400)
 

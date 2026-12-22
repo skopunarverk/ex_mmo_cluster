@@ -41,6 +41,66 @@ defmodule DataService.CharacterAssetsTest do
     :ok
   end
 
+  test "并发使用同一版最后一份材料只能成功一次，拒写不留扣款或凭证" do
+    assert {:ok, _} = CharacterAssets.supply_materials(101, "last", %{11 => 1})
+    versions = CharacterAssets.character_snapshot(101).material_versions
+    deltas = %{material_deltas: %{11 => -1}, phase_updates: %{}}
+
+    assert {:error, :refused} =
+             CharacterAssets.commit_terrain(101, "a", deltas, versions, fn ->
+               {:error, :refused}
+             end)
+
+    assert CharacterAssets.material_balance(101, 11) == 1
+
+    results =
+      for key <- ["a", "b"] do
+        Task.async(fn ->
+          CharacterAssets.commit_terrain(101, key, deltas, versions, fn -> :ok end)
+        end)
+      end
+      |> Task.await_many()
+
+    assert Enum.count(results, &match?({:ok, %{replayed: false}}, &1)) == 1
+    assert {:error, :stale_character_material} in results
+    assert CharacterAssets.material_balance(101, 11) == 0
+  end
+
+  test "相态库存保留非整数完整度，负量整笔回滚，清空不残留" do
+    for {units, idx} <- Enum.with_index([2_621_440.0, 17.125, 0.0]) do
+      assert {:ok, _} =
+               CharacterAssets.apply_terrain_deltas(101, "phase-#{idx}", %{
+                 phase_updates: %{21 => {4.5, units}}
+               })
+
+      assert {0, 4.5, ^units} = CharacterAssets.material_phase(101, 21)
+      assert CharacterAssets.character_snapshot(101).phase_inventory[{101, 21}] == {4.5, units}
+    end
+
+    assert {:error, :invalid_phase_inventory} =
+             CharacterAssets.apply_terrain_deltas(101, "bad", %{
+               material_deltas: %{21 => 2},
+               phase_updates: %{21 => {1.0, -0.1}}
+             })
+
+    assert CharacterAssets.material_phase(101, 21) === {0, 4.5, 0.0}
+
+    assert {:ok, _} =
+             CharacterAssets.apply_terrain_deltas(101, "empty", %{
+               phase_updates: %{21 => {0.0, 0.0}}
+             })
+
+    assert CharacterAssets.character_snapshot(101).phase_inventory == %{}
+
+    assert {:ok, _} =
+             CharacterAssets.apply_terrain_deltas(101, "broken", %{
+               material_deltas: %{20 => 1},
+               phase_updates: %{20 => {0.0, 0.0}}
+             })
+
+    assert CharacterAssets.character_snapshot(101).phase_inventory == %{{101, 20} => {0.0, 0.0}}
+  end
+
   test "单库 ACID 钱↔料双边结算守恒、含税、幂等重放，余额不足时整笔回滚" do
     assert {:ok, _} = Economy.grant("seed:cur:1001", {:character, 1001}, 5_000)
     assert {:ok, _} = CharacterAssets.supply_materials(1002, "seed:mat:1002", %{11 => 100})

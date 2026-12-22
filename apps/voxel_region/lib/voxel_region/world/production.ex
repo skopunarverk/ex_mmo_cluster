@@ -205,8 +205,11 @@ defmodule VoxelRegion.World.Production do
       :ok ->
         next = Log.remember_entry(next, txn)
         Observation.fanout(next, txn)
-        Observation.fanout_canonical(next, txn, [], [], before)
+        next = Observation.fanout_canonical(next, txn, [], [], before)
         {:reply, {:ok, next.seq}, next}
+
+      {:supply_replayed, seq} ->
+        {:reply, {:ok, seq || before.seq}, before}
 
       {:error, reason} ->
         {:reply, {:error, reason}, before}
@@ -265,6 +268,7 @@ defmodule VoxelRegion.World.Production do
         else
           {reply, state} =
             case result do
+              {:ok, state, cursor} -> {{:ok, cursor}, state}
               {:ok, state} -> {{:ok, state.seq}, state}
               {:error, _} = error -> {error, before}
             end
@@ -367,7 +371,7 @@ defmodule VoxelRegion.World.Production do
 
   # 全局系统功能（身体闭环 H1）：进食 = 生产意图 action 5，material = 可食材料（目录“可食”轴 food），一次吃一株 = place_units。
   # 余额足额才扣一株（`consumable/3`）；food_ledger 记累计吃掉的单位，营养收据与扣料同笔持久化。
-  # Scene 从 canonical snapshot/delta 按本角色的 World 游标吸收收据，身体真值仍在 Scene。
+  # Scene 从窗口与实时增量按同一游标吸收，PG 用回执 id，隔离服用空间 seq。
   def consume(before, actor, request) do
     case consumable(before, actor.cid, request.material) do
       {:error, _} = refused ->
@@ -399,16 +403,19 @@ defmodule VoxelRegion.World.Production do
         }
 
         case Log.append_log(before, next, txn, {:character, actor.cid}) do
-          :ok ->
+          result
+          when result == :ok or (is_tuple(result) and elem(result, 0) == :food_committed) ->
+            cursor = if result == :ok, do: seq, else: elem(result, 1)
+            txn = %{txn | food_receipts: %{actor.cid => %{cursor => receipts[actor.cid][seq]}}}
             next = Log.remember_entry(next, txn)
             Observation.fanout(next, txn)
-            Observation.fanout_canonical(next, txn, [], [], before)
+            next = Observation.fanout_canonical(next, txn, [], [], before)
 
             Logger.info(
               "voxel_consume seq=#{next.seq} cid=#{actor.cid} material=#{request.material} units=#{units} protein_g=#{food["protein_g"]} energy_j=#{food["energy_j"]}"
             )
 
-            {:ok, next}
+            {:ok, next, cursor}
 
           error ->
             error
@@ -437,6 +444,7 @@ defmodule VoxelRegion.World.Production do
   def sort_windup(state, actor, request) do
     with {:ok, tool, _ore} <- sortable(state, actor, request) do
       base = tool["windup_base_s"]
+
       # 溜槽核心邻水加速（Docs/Items.md §5.1）：对着邻近有水（材料 21）的溜槽分选时读条减半，无水维持徒手时长。
       duration =
         case Map.get(request, :sluice_coord) do
@@ -534,7 +542,7 @@ defmodule VoxelRegion.World.Production do
       :ok ->
         next = Log.remember_entry(next, txn)
         Observation.fanout(next, txn)
-        Observation.fanout_canonical(next, txn, [], [], before)
+        next = Observation.fanout_canonical(next, txn, [], [], before)
         if output != nil, do: VoxelRegion.World.Items.notify(next, [actor.cid])
         Logger.info("#{event} seq=#{next.seq} cid=#{actor.cid} #{detail} delta=#{inspect(delta)}")
         {:ok, next}
@@ -688,7 +696,7 @@ defmodule VoxelRegion.World.Production do
     cost = build_cost(before, request.material)
     balance = balance_state(before, actor.cid, request.material).balance
 
-    with true <- creative? or balance >= cost || {:error, :insufficient_material},
+    with true <- (creative? or balance >= cost) || {:error, :insufficient_material},
          carried =
            if(not creative? and phase_material?(before, request.material),
              do: Phases.inventory_phase(before, actor.cid, request.material, balance)

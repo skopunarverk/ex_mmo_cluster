@@ -245,3 +245,9 @@ flowchart TB
 共享服由 PG 角色行持有余额。World 在回合内按参与 cid 读取余额与版本，付款顺序由领域层保持，存储层按 cid 升序加锁，日志与扣款在同库提交后才发布。无 Repo 或隔离账户保留本地日志。按 [PostgreSQL 行锁与一致锁序](https://www.postgresql.org/docs/14/explicit-locking.html) 和 [INSERT ON CONFLICT](https://www.postgresql.org/docs/14/sql-insert.html) 处理并发开户与回执竞争，用 [Ecto 事务](https://hexdocs.pm/ecto/Ecto.Repo.html#c:transaction/2) 回滚版本冲突。同步读限单回合单批，沿用同步空间提交边界。File + PG 仅供测试，文件失败不能撤销已提交的 PG。
 
 验收以独立测试库、真实 Player 和两个独立 World 分别验证目录后报价、入场差额、重连与跨片扣后余额，以并发事务验证冲突和重复回执。观察 PG 行、热账、0x83 和 World 稳态空表。命令与日志见工作树 .demo/observe/caster-energy-fix/report.md，双端线上验收另计。
+
+### 共享角色与空间提交切点（2026-12-22）
+
+按 [PostgreSQL 数值类型](https://www.postgresql.org/docs/16/datatype-numeric.html) 与 Postgrex Float8 编码，库存完整度随比例转移使用双精度，数量仍为 bigint。迁移拒绝不可精确往返的旧值。损毁冰实测可以同时零焓和零完整度（phase_world 的 fully broken Ice），用 phase_present 区分有库存的零值与没有相态的普通材料。已回填的历史零值需另行核账，禁止覆盖在线交易。
+沿用上述行锁和 Ecto 事务。World 每次接纳或冷页重入重新读取角色，延期释放视图。日志授权后在同库事务中校验受影响材料版本、结算并追加 Db 日志，拒写整体回滚，成功后才发布。File 仅供隔离验证，无法保证跨文件与 PG 崩溃原子性。只读快照在 World 回调内一次查询指定角色，seq 标识空间切点，角色投影取该查询时刻。共享食物回执使用 PG 身份，隔离服沿用空间序号。
+以独立 PG16 库运行 data_service 的 character_assets 与 voxel_region 的 character_bridge，验证精度、负量拒绝、版本冲突、拒写、双片观察、重放及恢复。复用跨页、死亡、城市、Player 重登用例验证接缝；不覆盖分布式故障切换或 UE。

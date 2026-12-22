@@ -11,6 +11,15 @@ defmodule CharacterServer.Assets do
   @doc "查询角色全部正余额材料列表。"
   defdelegate material_balances(cid), to: CharacterAssets
 
+  @doc "换版核对每种在持相态材料的语义。"
+  defdelegate held_phase_materials(), to: CharacterAssets
+
+  @doc "按角色集合批量投影材料与相态。"
+  defdelegate material_snapshot(cids), to: CharacterAssets
+
+  @doc "在同一事务内提交角色增量与空间日志。"
+  defdelegate commit_terrain(cid, key, deltas, versions, append), to: CharacterAssets
+
   @doc "查询角色单一材料余额。"
   defdelegate material_balance(cid, material), to: CharacterAssets
 
@@ -50,6 +59,9 @@ defmodule CharacterServer.Assets do
   @doc "查询角色待 Body 吸收的食物回执。"
   defdelegate food_receipts(cid), to: CharacterAssets
 
+  @doc "读取待投递窗口回执。"
+  defdelegate pending_food_receipts(), to: CharacterAssets
+
   @doc "查询蓝图授权状态。"
   defdelegate prefab_license_status(definition_id, cid), to: CharacterAssets
 
@@ -87,7 +99,7 @@ defmodule CharacterServer.Assets do
   @doc "只读加载单一角色的紧凑资产快照。"
   defdelegate character_snapshot(cid), to: CharacterAssets
 
-  @doc "地形回合提交后幂等落盘角色资产增量。"
+  @doc "按交易身份幂等写入角色资产增量。"
   defdelegate apply_terrain_deltas(cid, idempotency_key, deltas), to: CharacterAssets
 
   @doc "幂等登记新发布蓝图归属。"

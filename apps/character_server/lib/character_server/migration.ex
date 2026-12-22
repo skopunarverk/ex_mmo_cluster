@@ -45,20 +45,26 @@ defmodule CharacterServer.Migration do
             {{cid, mat}, bal}
             when is_integer(cid) and cid > 0 and is_integer(mat) and mat > 0 and
                    is_integer(bal) and bal > 0 ->
-              {pe, pu} =
-                case Map.get(phase_map, {cid, mat}) do
-                  {e, u} when is_number(e) and is_integer(u) and u >= 0 -> {e * 1.0, u}
-                  _ -> {0.0, 0}
+              {pe, pu, present} =
+                case Map.fetch(phase_map, {cid, mat}) do
+                  :error ->
+                    {0.0, 0.0, false}
+
+                  {:ok, {e, u}} when is_number(e) and is_number(u) and u >= 0 and u == u * 1.0 ->
+                    {e * 1.0, u * 1.0, true}
+
+                  _ ->
+                    Repo.rollback({:invalid_phase_inventory, cid, mat})
                 end
 
               SQL.query!(
                 Repo,
                 """
-                INSERT INTO character_materials (cid, material, balance, phase_energy, phase_units, revision, updated_at)
-                VALUES ($1, $2, $3, $4, $5, 1, $6)
+                INSERT INTO character_materials (cid, material, balance, phase_energy, phase_units, revision, updated_at, phase_present)
+                VALUES ($1, $2, $3, $4, $5, 1, $6, $7)
                 ON CONFLICT (cid, material) DO NOTHING
                 """,
-                [cid, mat, bal, pe, pu, now]
+                [cid, mat, bal, pe, pu, now, present]
               )
 
               true
@@ -72,7 +78,8 @@ defmodule CharacterServer.Migration do
           |> Map.get(:caster_energy, %{})
           |> Enum.count(fn
             {cid, energy} when is_integer(cid) and cid > 0 and is_number(energy) ->
-              energy_mj = if is_integer(energy), do: max(energy, 0), else: max(round(energy * 1000), 0)
+              energy_mj =
+                if is_integer(energy), do: max(energy, 0), else: max(round(energy * 1000), 0)
 
               SQL.query!(
                 Repo,

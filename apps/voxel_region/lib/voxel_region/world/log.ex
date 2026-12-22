@@ -22,6 +22,7 @@ defmodule VoxelRegion.World.Log do
   """
   def append_log(before, state, txn, principal) do
     metadata = journal(state, txn)
+
     metadata =
       if before.mechanisms == state.mechanisms do
         metadata
@@ -34,13 +35,32 @@ defmodule VoxelRegion.World.Log do
         Map.merge(metadata, %{mechanisms_delta: changes, mechanism_ledger: state.mechanism_ledger})
       end
 
-    metadata = if state.instances == before.instances, do: metadata, else: Map.put(metadata, :instances_delta, delta(before.instances, state.instances))
-    metadata = if state.attachment_owners == before.attachment_owners, do: metadata,
-      else: Map.put(metadata, :attachment_owners_delta, delta(before.attachment_owners, state.attachment_owners))
+    metadata =
+      if state.instances == before.instances,
+        do: metadata,
+        else: Map.put(metadata, :instances_delta, delta(before.instances, state.instances))
+
+    metadata =
+      if state.attachment_owners == before.attachment_owners,
+        do: metadata,
+        else:
+          Map.put(
+            metadata,
+            :attachment_owners_delta,
+            delta(before.attachment_owners, state.attachment_owners)
+          )
+
     append_journal(state, metadata, principal)
   end
 
-  defp delta(old, now), do: for({id, _} <- Map.merge(old, now), Map.get(old, id) != Map.get(now, id), into: %{}, do: {id, Map.get(now, id)})
+  defp delta(old, now),
+    do:
+      for(
+        {id, _} <- Map.merge(old, now),
+        Map.get(old, id) != Map.get(now, id),
+        into: %{},
+        do: {id, Map.get(now, id)}
+      )
 
   # 只随本次广播、从不落盘也不进回放尾的事务字段（唯一定义）：实时落体帧、待施放记录、操作反馈与能量爆发（Hello 49）。
   @broadcast_only [:liquid_falls, :casts, :volleys, :operation, :bursts]
@@ -61,11 +81,14 @@ defmodule VoxelRegion.World.Log do
 
     with {:ok, cells_fn} <- authorize_shard_writes(state, journal),
          :ok <- VoxelRegion.Access.authorize_writes(principal, state.protection, cells_fn),
-         {:ok, record, caster_op} <- CasterAccount.prepare_append(state, Map.drop(journal, @broadcast_only)) do
-      case caster_op do
-        nil -> backend.append(handle, record)
-        op -> backend.append(handle, record, op)
-      end
+         {:ok, record, caster_op} <-
+           CasterAccount.prepare_append(state, Map.drop(journal, @broadcast_only)) do
+      VoxelRegion.CharacterBridge.commit(state, journal, fn ->
+        case caster_op do
+          nil -> backend.append(handle, record)
+          op -> backend.append(handle, record, op)
+        end
+      end)
     end
   end
 
@@ -82,7 +105,6 @@ defmodule VoxelRegion.World.Log do
     end
   end
 
-
   defp write_set(state, journal) do
     rows = Map.get(journal, :property_states, [])
     cells = Enum.flat_map(rows, &VoxelRegion.World.Claims.target_cells(state, &1))
@@ -94,7 +116,11 @@ defmodule VoxelRegion.World.Log do
 
   @doc "旧格式整世界检查点的整表元数据（只供 `build_checkpoint/1`：检查点正文是整份世界，整表即完整真值）。"
   def attachment_metadata(state, txn),
-    do: Map.merge(journal_metadata(state, txn) |> persist_thermal(:checkpoint), %{attachment_owners: state.attachment_owners, prefab_instances: state.instances})
+    do:
+      Map.merge(journal_metadata(state, txn) |> persist_thermal(:checkpoint), %{
+        attachment_owners: state.attachment_owners,
+        prefab_instances: state.instances
+      })
 
   # 附件 ID 分配水位与活动液体集随同一日志持久化；网络槽副本仍只需要全局ID。
   # 运行中结构以显式字段 map 落盘（魔法 v2 切片 4c，决策稿 Q4-7；恢复时 `World.Structures.restore/1` 一次校验）。
@@ -119,7 +145,8 @@ defmodule VoxelRegion.World.Log do
 
   # 事务正文唯一持有；区域索引只由成功提交、重放或压实的同一条目派生。
   def remember_entry(state, full) do
-    full = CasterAccount.strip(full, state)
+    full = VoxelRegion.CharacterBridge.filter_overlay_txn(state, CasterAccount.strip(full, state))
+
     # 热提交的 before 已含步进结果，飞行还可能只推进了内存进度。仅在热事务成功后
     # 记住同一张不可变表的引用供下笔日志比较，仿真和页切点始终只读当前 thermal。
     state =
@@ -132,6 +159,7 @@ defmodule VoxelRegion.World.Log do
     state = VoxelRegion.World.Pages.remember(state, full)
     state = VoxelRegion.World.Interactions.apply(state, full)
     state = retain_entry(state, full)
+
     # 每笔事务都是热提交的唤醒事件（R8-05）：记下改写的属性行供热行增量重判，休眠中的热模拟排一拍。
     state = VoxelRegion.World.Thermal.touch(state, Map.get(full, :property_states, []))
     VoxelRegion.World.PageCut.schedule(state)
@@ -149,19 +177,30 @@ defmodule VoxelRegion.World.Log do
     # 实时落体帧与待施放记录只随本次广播，不进日志、检查点与回放尾。
     # 没有格条目的事务（热提交、镐击等纯属性变化）与检查点（唯一带交互历史的事务，`Interactions.apply/2` 同一判据）只留投影；
     # 正文在持久日志里。检查点正文是整份世界（全部世代、属性行与账本），线上检查点经任务消息复制回来、不与 World 状态共享。
-    txn = if match?(%{entries: [], coarse: []}, full) or Map.has_key?(full, :interaction_history),
-      do: projection(full),
-      else: Map.drop(full, @broadcast_only ++ [:interaction, :interaction_floor])
-    %{state | entries: Map.put(state.entries, txn.seq, txn),
-      entry_regions: LogProjection.index(state.entry_regions, txn)}
+    txn =
+      if match?(%{entries: [], coarse: []}, full) or Map.has_key?(full, :interaction_history),
+        do: projection(full),
+        else: Map.drop(full, @broadcast_only ++ [:interaction, :interaction_floor])
+
+    %{
+      state
+      | entries: Map.put(state.entries, txn.seq, txn),
+        entry_regions: LogProjection.index(state.entry_regions, txn)
+    }
   end
 
-  def replay_log(%{log: {backend, handle}} = state), do: replay_txns(state, backend.replay(handle))
+  def replay_log(%{log: {backend, handle}} = state),
+    do: replay_txns(state, backend.replay(handle))
 
   @doc "按 seq 重放事务（全量日志或页表前缀之后的后缀）；经 `remember_entry` 重建保留历史与脏单元。"
   def replay_txns(state, txns) do
     Enum.reduce(txns, state, fn txn, s ->
-      txn = VoxelRegion.World.Items.upgrade_equipment(txn)
+      txn =
+        VoxelRegion.CharacterBridge.filter_overlay_txn(
+          s,
+          VoxelRegion.World.Items.upgrade_equipment(txn)
+        )
+
       s = replay_entry(s, txn) |> replay_liquid(txn) |> replay_damage(txn)
       remember_entry(%{s | seq: max(s.seq, txn.seq)}, txn)
     end)
@@ -197,20 +236,33 @@ defmodule VoxelRegion.World.Log do
 
         # 区域后像里的实例是网络投影（不带 placed_by 等），只补内存里没有的；完整记录的唯一来源是页 / 日志增量（评审 A4）。
         # Fine 只有日志或页里的完整结算记录可创建，网络后像不得复活墓碑。
-        instances = Map.merge(Map.reject(p.instances,fn {_,i}->Map.has_key?(i,:fine) end), state.instances)
+        instances =
+          Map.merge(
+            Map.reject(p.instances, fn {_, i} -> Map.has_key?(i, :fine) end),
+            state.instances
+          )
 
         state =
           state
           |> drop_attachments(attachments_in_regions(state, [p.region]))
-          |> put_attachments(Map.filter(p.attachments, fn {slot, _} -> Attachments.region(slot) == p.region end))
+          |> put_attachments(
+            Map.filter(p.attachments, fn {slot, _} -> Attachments.region(slot) == p.region end)
+          )
 
-        liquid_core = for {index, units} <- p.liquid_units,
-          x = rem(index,66), y = rem(div(index,66),66), z = div(index,66*66),
-          x in 1..64 and y in 1..64 and z in 1..64, into: %{},
-          do: {{ox+x,oy+y,oz+z}, units}
-        state = state
+        liquid_core =
+          for {index, units} <- p.liquid_units,
+              x = rem(index, 66),
+              y = rem(div(index, 66), 66),
+              z = div(index, 66 * 66),
+              x in 1..64 and y in 1..64 and z in 1..64,
+              into: %{},
+              do: {{ox + x, oy + y, oz + z}, units}
+
+        state =
+          state
           |> put_liquid(for({cell, _} <- liquid_in_regions(state, [p.region]), do: {cell, 0}))
           |> put_liquid(liquid_core)
+
         state = %{state | instances: instances}
         %{state | instances: Payloads.prune_instances(state)}
       else
@@ -223,9 +275,13 @@ defmodule VoxelRegion.World.Log do
   def replay_entry(state, %{structure: grid, level: level, cell: cell}) do
     key = {level, cell}
 
-    Enum.reduce(Payloads.region_keys([key]), put_structure(state, key, if(grid == <<>>, do: nil, else: grid)), fn region, s ->
-      %{Payloads.cache_delete(s, region) | snapshots: MapSet.put(s.snapshots, region)}
-    end)
+    Enum.reduce(
+      Payloads.region_keys([key]),
+      put_structure(state, key, if(grid == <<>>, do: nil, else: grid)),
+      fn region, s ->
+        %{Payloads.cache_delete(s, region) | snapshots: MapSet.put(s.snapshots, region)}
+      end
+    )
   end
 
   def replay_entry(state, entry) do
@@ -245,6 +301,7 @@ defmodule VoxelRegion.World.Log do
   @doc "液体数量增量（`Edits` 的日志表示）：写入数量，并像在线后像一样把覆盖区域记为完整快照、丢弃缓存。"
   def replay_liquid(state, %{liquid_units: units}) do
     keys = Enum.uniq(Payloads.region_keys(Enum.map(Map.keys(units), &{0, &1})))
+
     Enum.reduce(keys, put_liquid(state, units), fn key, s ->
       %{Payloads.cache_delete(s, key) | snapshots: MapSet.put(s.snapshots, key)}
     end)
@@ -267,12 +324,15 @@ defmodule VoxelRegion.World.Log do
   def rebase_overlay(state, min_cells, max_regions \\ :infinity) do
     keys =
       for {{level, region} = key, cells} <- state.overlay_regions,
-          Enum.count(cells, &(region_of(&1) == region)) >= min_cells, do: {level, key}
+          Enum.count(cells, &(region_of(&1) == region)) >= min_cells,
+          do: {level, key}
 
     keys =
       keys
       |> Enum.sort()
-      |> then(fn list -> if max_regions == :infinity, do: list, else: Enum.take(list, max_regions) end)
+      |> then(fn list ->
+        if max_regions == :infinity, do: list, else: Enum.take(list, max_regions)
+      end)
 
     Enum.reduce(keys, state, fn {level, {_, region}}, s ->
       {:ok, bytes, _, s} = Payloads.payload_bytes(s, level, region)
@@ -303,13 +363,29 @@ defmodule VoxelRegion.World.Log do
       end)
 
     # 当前后缀由世界的 refined/instances/structure 唯一持有，基底只保留地形。
-    p = %{p | refined: %{}, instances: %{}, structure: %{}, attachments: %{}, liquid_units: %{},
-      canopy: %{}, canopy_instances: %{}, canopy_residual: %{}, canopy_residual_structure: %{},
-      base_instances: nil, base_format_version: nil}
+    p = %{
+      p
+      | refined: %{},
+        instances: %{},
+        structure: %{},
+        attachments: %{},
+        liquid_units: %{},
+        canopy: %{},
+        canopy_instances: %{},
+        canopy_residual: %{},
+        canopy_residual_structure: %{},
+        base_instances: nil,
+        base_format_version: nil
+    }
 
     # 换基底只改变真值的表示（稀疏编辑并入基底），不改变任何区域物化出的字节：只丢弃本区域的缓存与源解码，
     # 其余区域（含以本区域为 ring 的邻区）缓存照旧有效。
-    state = Enum.reduce(core_cells, Pages.mark(state, {:page, :base, key}), &Pages.mark(&2, Pages.overlay_unit(p.level, &1)))
+    state =
+      Enum.reduce(
+        core_cells,
+        Pages.mark(state, {:page, :base, key}),
+        &Pages.mark(&2, Pages.overlay_unit(p.level, &1))
+      )
 
     state =
       state
@@ -391,21 +467,79 @@ defmodule VoxelRegion.World.Log do
   def persist_checkpoint(%{log: {backend, handle}}, %{transaction: txn} = checkpoint) do
     started = System.monotonic_time(:microsecond)
     :ok = backend.checkpoint(handle, txn)
-    %{checkpoint | transaction: projection(txn)} |> Map.put(:persist_us, System.monotonic_time(:microsecond) - started)
+
+    %{checkpoint | transaction: projection(txn)}
+    |> Map.put(:persist_us, System.monotonic_time(:microsecond) - started)
   end
 
   @doc "冻结检查点所需的不可变值；不携带订阅、热域资源、在线任务或历史正文。"
   def checkpoint_input(state) do
     state
-    |> Map.take([:caster_mode, :log, :seq, :cv, :source, :source_state, :region_bases, :overlay, :overlay_regions,
-      :mechanisms, :mechanism_ledger, :snapshots, :refined, :refined_owners, :refined_regions, :refined_region_owners, :instances, :structure, :macro_owners, :macro_owner_regions, :macro_region_owners, :macro_owner_cells, :attachments, :attachment_regions, :attachment_region_aids, :liquid_units, :liquid_regions, :structure_pages, :canopy,
-      :properties, :damage, :epochs, :material_balances, :item_balances, :equipped_loadouts, :prefab_licenses, :caster_energy, :anima, :anima_ledger, :material_supplies, :craft_ledger,
-      :food_ledger, :food_receipts, :placed_by, :protection, :beacons, :beacon_attunements, :service_anchors, :phase_inventory, :thermal,
-      :attachment_serial, :attachment_owners, :material_units_per_micro, :liquid_active,
-      :cache, :decoded])
+    |> Map.take([
+      :caster_mode,
+      :log,
+      :seq,
+      :cv,
+      :source,
+      :source_state,
+      :region_bases,
+      :overlay,
+      :overlay_regions,
+      :mechanisms,
+      :mechanism_ledger,
+      :snapshots,
+      :refined,
+      :refined_owners,
+      :refined_regions,
+      :refined_region_owners,
+      :instances,
+      :structure,
+      :macro_owners,
+      :macro_owner_regions,
+      :macro_region_owners,
+      :macro_owner_cells,
+      :attachments,
+      :attachment_regions,
+      :attachment_region_aids,
+      :liquid_units,
+      :liquid_regions,
+      :structure_pages,
+      :canopy,
+      :properties,
+      :damage,
+      :epochs,
+      :material_balances,
+      :item_balances,
+      :equipped_loadouts,
+      :prefab_licenses,
+      :caster_energy,
+      :anima,
+      :anima_ledger,
+      :material_supplies,
+      :craft_ledger,
+      :food_ledger,
+      :food_receipts,
+      :placed_by,
+      :protection,
+      :beacons,
+      :beacon_attunements,
+      :service_anchors,
+      :phase_inventory,
+      :thermal,
+      :attachment_serial,
+      :attachment_owners,
+      :material_units_per_micro,
+      :liquid_active,
+      :cache,
+      :decoded
+    ])
     |> Map.merge(Map.take(state, [:interaction_history, :interaction_floor]))
-    |> Map.put(:prefabs, Map.new(state.prefabs, fn {id,compiled} ->
-      {id,Map.take(compiled,[:presentation_bindings])} end))
+    |> Map.put(
+      :prefabs,
+      Map.new(state.prefabs, fn {id, compiled} ->
+        {id, Map.take(compiled, [:presentation_bindings])}
+      end)
+    )
     |> Map.put(:retained_before, map_size(state.entries))
   end
 
@@ -458,8 +592,13 @@ defmodule VoxelRegion.World.Log do
       })
       |> Map.merge(Map.take(state, [:interaction_history, :interaction_floor]))
 
-    %{transaction: attachment_metadata(state, CasterAccount.strip(txn, state)), retained_before: state.retained_before, regions: length(extra),
-      select_us: selected - started, image_us: imaged - selected}
+    %{
+      transaction: attachment_metadata(state, CasterAccount.strip(txn, state)),
+      retained_before: state.retained_before,
+      regions: length(extra),
+      select_us: selected - started,
+      image_us: imaged - selected
+    }
   end
 
   @doc "World唯一持久出口：替换已算好的前缀，保留期间提交的后缀与当前真值。"
@@ -468,13 +607,15 @@ defmodule VoxelRegion.World.Log do
 
     # 有并行后缀时保留当前canonical表示，绝不把冻结前缀覆盖到新overlay或缓存。
     entries_to_rebase = if state.seq == txn.seq, do: txn.entries, else: []
+
     # 上次检查点后 core 没有编辑的完整区域，基底就是它自己：跳过换基底，保留载荷缓存与解码。
     {state, rebased} =
       Enum.reduce(entries_to_rebase, {state, 0}, fn
         %{payload: bytes}, {s, n} ->
           {:ok, h} = Codec.decode_payload_header(bytes)
 
-          if MapSet.member?(s.snapshots, {h.level, h.region}) and core_cells(s, {h.level, h.region}) == [] do
+          if MapSet.member?(s.snapshots, {h.level, h.region}) and
+               core_cells(s, {h.level, h.region}) == [] do
             {s, n}
           else
             {:ok, p} = Payload.decode(bytes)
@@ -487,8 +628,20 @@ defmodule VoxelRegion.World.Log do
 
     if state.checkpoint_timer, do: Process.cancel_timer(state.checkpoint_timer)
     suffix = for {seq, entry} <- state.entries, seq > txn.seq, do: entry
-    state = Enum.reduce([txn | suffix], %{state | entries: %{}, entry_regions: %{},
-      checkpoint_timer: nil, checkpoints: state.checkpoints + 1}, &retain_entry(&2, &1))
+
+    state =
+      Enum.reduce(
+        [txn | suffix],
+        %{
+          state
+          | entries: %{},
+            entry_regions: %{},
+            checkpoint_timer: nil,
+            checkpoints: state.checkpoints + 1
+        },
+        &retain_entry(&2, &1)
+      )
+
     now = System.monotonic_time(:microsecond)
 
     Logger.info(
@@ -515,14 +668,22 @@ defmodule VoxelRegion.World.Log do
   # 增量（M2b）按键合并；整表（M2a 之前的日志）只在全量回放（迁移，内存即全部真值）里出现，分页重放由 `Pages.txn_needs/1` 显式拒绝。
   defp instances_after(state, %{instances_delta: delta}), do: merge_delta(state.instances, delta)
   defp instances_after(state, txn), do: Map.get(txn, :prefab_instances, state.instances)
-  defp owners_after(state, %{attachment_owners_delta: delta}), do: merge_delta(state.attachment_owners, delta)
+
+  defp owners_after(state, %{attachment_owners_delta: delta}),
+    do: merge_delta(state.attachment_owners, delta)
+
   defp owners_after(state, txn), do: Map.get(txn, :attachment_owners, state.attachment_owners)
 
   defp merge_delta(map, delta),
-    do: Enum.reduce(delta, map, fn {id, nil}, acc -> Map.delete(acc, id); {id, value}, acc -> Map.put(acc, id, value) end)
+    do:
+      Enum.reduce(delta, map, fn
+        {id, nil}, acc -> Map.delete(acc, id)
+        {id, value}, acc -> Map.put(acc, id, value)
+      end)
 
   def replay_damage(state, txn) do
     txn = CasterAccount.strip(txn, state)
+
     damage =
       Enum.reduce(Map.get(txn, :property_states, []), state.damage, fn t, acc ->
         if t.flags == 1, do: Map.delete(acc, Damage.key(t)), else: Map.put(acc, Damage.key(t), t)
@@ -537,35 +698,66 @@ defmodule VoxelRegion.World.Log do
         attachment_owners: owners_after(state, txn),
         material_units_per_micro:
           Map.get(txn, :material_units_per_micro, state.material_units_per_micro),
-        liquid_active: MapSet.new(Map.get(txn, :liquid_active, Liquid.neighborhood(Map.keys(state.liquid_units)))),
-        thermal: if(is_map_key(txn, :thermal), do: Structures.replay_thermal(state.thermal, txn.thermal), else: state.thermal),
+        liquid_active:
+          MapSet.new(
+            Map.get(txn, :liquid_active, Liquid.neighborhood(Map.keys(state.liquid_units)))
+          ),
+        thermal:
+          if(is_map_key(txn, :thermal),
+            do: Structures.replay_thermal(state.thermal, txn.thermal),
+            else: state.thermal
+          ),
         phase_inventory: Map.merge(state.phase_inventory, Map.get(txn, :phase_inventory, %{})),
-        material_supplies: Map.merge(state.material_supplies, Map.get(txn, :material_supplies, %{})),
+        material_supplies:
+          Map.merge(state.material_supplies, Map.get(txn, :material_supplies, %{})),
         craft_ledger: Map.get(txn, :craft_ledger, state.craft_ledger),
         food_ledger: Map.get(txn, :food_ledger, state.food_ledger),
-        food_receipts: Production.merge_food_receipts(state.food_receipts, Map.get(txn, :food_receipts, %{})),
+        food_receipts:
+          Production.merge_food_receipts(state.food_receipts, Map.get(txn, :food_receipts, %{})),
         placed_by: Production.merge_placed(state.placed_by, Map.get(txn, :placed_by, %{})),
         protection: Protection.apply(state.protection, Map.get(txn, :protection, %{})),
         beacons: Map.merge(state.beacons, Map.get(txn, :beacons, %{})),
-        beacon_attunements: Map.merge(state.beacon_attunements, Map.get(txn, :beacon_attunements, %{})),
+        beacon_attunements:
+          Map.merge(state.beacon_attunements, Map.get(txn, :beacon_attunements, %{})),
         service_anchors:
-          VoxelRegion.World.ServiceAnchors.merge(state.service_anchors, Map.get(txn, :service_anchors, %{})),
+          VoxelRegion.World.ServiceAnchors.merge(
+            state.service_anchors,
+            Map.get(txn, :service_anchors, %{})
+          ),
         instances: instances_after(state, txn),
-        mechanisms: merge_delta(Map.get(txn, :mechanisms, state.mechanisms), Map.get(txn, :mechanisms_delta, %{})),
+        mechanisms:
+          merge_delta(
+            Map.get(txn, :mechanisms, state.mechanisms),
+            Map.get(txn, :mechanisms_delta, %{})
+          ),
         mechanism_ledger: Map.get(txn, :mechanism_ledger, state.mechanism_ledger),
         material_balances:
           Map.merge(state.material_balances, Map.get(txn, :material_balances, %{})),
-        equipped_loadouts: VoxelRegion.World.Items.merge_loadouts(state.equipped_loadouts, Map.get(txn, :equipped_loadouts, %{})),
+        equipped_loadouts:
+          VoxelRegion.World.Items.merge_loadouts(
+            state.equipped_loadouts,
+            Map.get(txn, :equipped_loadouts, %{})
+          ),
         item_balances:
-          VoxelRegion.World.Items.merge_item_balances(state.item_balances, Map.get(txn, :item_balances, %{})),
+          VoxelRegion.World.Items.merge_item_balances(
+            state.item_balances,
+            Map.get(txn, :item_balances, %{})
+          ),
         prefab_licenses:
-          VoxelRegion.World.Items.merge_prefab_licenses(state.prefab_licenses, Map.get(txn, :prefab_licenses, %{})),
+          VoxelRegion.World.Items.merge_prefab_licenses(
+            state.prefab_licenses,
+            Map.get(txn, :prefab_licenses, %{})
+          ),
         caster_energy: Map.merge(state.caster_energy, Map.get(txn, :caster_energy, %{})),
         # 灵炁场：按格增量（nil = 删除，与在线提交同一 `AnimaField.apply_delta/2`）；场账整值替换。
         anima: VoxelRegion.AnimaField.apply_delta(state.anima, Map.get(txn, :anima, %{})),
         anima_ledger: Map.get(txn, :anima_ledger, state.anima_ledger)
     }
     # 归属增量（nil = 删除，与 Production.merge_placed 同义）经 put_macro_owner 同步维护派生索引。
-    |> then(&Enum.reduce(Map.get(txn, :macro_owners, %{}), &1, fn {cell, owner}, s -> put_macro_owner(s, cell, owner) end))
+    |> then(
+      &Enum.reduce(Map.get(txn, :macro_owners, %{}), &1, fn {cell, owner}, s ->
+        put_macro_owner(s, cell, owner)
+      end)
+    )
   end
 end

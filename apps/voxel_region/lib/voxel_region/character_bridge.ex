@@ -3,8 +3,7 @@ defmodule VoxelRegion.CharacterBridge do
   全局系统功能（水平扩展决策稿 D1）：`VoxelRegion.World` 与 `character_server` 的调用方侧正交桥接器。
 
   职责与不变量：
-  - **通用角色快照**：本桥的 PostgreSQL 读写均在调用方进程（`GateServer` worker、`NpcServer.Body`、
-    `WorldGenesis` 或测试调用方）执行，施法能量由 World.CasterAccount 在付款回合独立读取与提交；
+  - **通用角色快照**：World 每次接纳时加载角色视图，日志授权后同库提交，延期和回合结束即释放。
   - **单真值边界**：当 `DataService.Repo` 已启动且当前世界未开启 `account_isolation: :isolated` 时，
     7 类角色资产（材料、相态库存、物品、装备、信标调谐、食物回执、蓝图商业授权）
     唯一权威真值在 `CharacterServer.Assets`（PG），`World` 状态与 `voxel_overlay_log` 均不保留角色账本副本；
@@ -12,6 +11,7 @@ defmodule VoxelRegion.CharacterBridge do
     由 `World` 内存沙盒接管，保持纯几何/物理单测零外部依赖。
   """
 
+  require Logger
   import MmoContracts.Economy, only: [is_character_id: 1]
 
   alias CharacterServer.{Assets, EquipmentNotifier}
@@ -19,7 +19,6 @@ defmodule VoxelRegion.CharacterBridge do
   alias VoxelRegion.World.{PageLoad, Tools}
 
   @meta_table :voxel_world_character_meta
-  @micro 8
 
   # ---- 轻量只读元数据 ETS（World 启动/更新目录时登记，退出时清理） ----
 
@@ -48,20 +47,21 @@ defmodule VoxelRegion.CharacterBridge do
 
     profile = Map.get(state, :world_profile)
 
-    isolated? = profile != nil and MmoContracts.WorldProfile.isolated_account?(profile)
+    isolated? = state.character_mode == :local
 
     economy_enabled? =
       case profile do
-        %MmoContracts.WorldProfile{} -> MmoContracts.WorldProfile.module_enabled?(profile, :economy)
-        _ -> true
+        %MmoContracts.WorldProfile{} ->
+          MmoContracts.WorldProfile.module_enabled?(profile, :economy)
+
+        _ ->
+          true
       end
 
     meta = %{
       world_id: Map.get(state, :world_id) || "default",
       isolated?: isolated?,
       economy_enabled?: economy_enabled?,
-      production_materials: Map.get(state, :production_materials, []),
-      material_units_per_micro: Map.get(state, :material_units_per_micro, 8),
       properties: Map.get(state, :properties)
     }
 
@@ -82,11 +82,10 @@ defmodule VoxelRegion.CharacterBridge do
   @doc "无锁判断目标 `World` 是否启用 `character_server`（PG 单真值）模式；支持本节点及跨节点 `{name, node}`。"
   @spec mode(GenServer.server()) :: {:pg, map()} | :local
   def mode(server) do
-    with true <- Process.whereis(DataService.Repo) != nil,
-         {:ok, %{isolated?: false} = meta} <- fetch_meta(server) do
-      {:pg, meta}
-    else
-      _ -> :local
+    case fetch_meta(server) do
+      {:ok, %{isolated?: false} = meta} -> {:pg, meta}
+      {:ok, %{isolated?: true}} -> :local
+      :error -> raise "World 角色账本元数据不可用 #{inspect(server)}"
     end
   end
 
@@ -110,48 +109,6 @@ defmodule VoxelRegion.CharacterBridge do
   end
 
   # ---- 纯角色资产读写（完全绕过 World 事务日志） ----
-
-  @doc "只读查询角色在当前世界生产材料集合下的余额列表（PG 真值）。"
-  def material_balances(meta, server, cid) when is_integer(cid) and cid > 0 do
-    balances =
-      cid
-      |> Assets.material_balances()
-      |> Map.new(&{&1.material, &1.balance})
-
-    seq = VoxelRegion.World.seq(server)
-
-    Enum.map(meta.production_materials, fn mat ->
-      %{
-        seq: seq,
-        material: mat,
-        balance: Map.get(balances, mat, 0),
-        cost: build_cost(meta, mat)
-      }
-    end)
-  end
-
-  @doc "服务端授权供给材料（PG 幂等入账，同 `{cid, supply_id}` 重放幂等）。"
-  def material_supply(_meta, _server, cid, _supply_id, _quantities)
-      when not is_character_id(cid),
-      do: {:error, :invalid_character_id}
-
-  def material_supply(meta, server, cid, supply_id, quantities) do
-    valid =
-      is_binary(supply_id) and byte_size(supply_id) > 0 and
-        is_map(quantities) and map_size(quantities) > 0 and
-        Enum.all?(quantities, fn {material, units} ->
-          material in meta.production_materials and is_integer(units) and units > 0
-        end)
-
-    if valid do
-      case Assets.supply_materials(cid, "supply:#{cid}:#{supply_id}", quantities) do
-        {:ok, _} -> {:ok, VoxelRegion.World.seq(server)}
-        {:error, _} = err -> err
-      end
-    else
-      {:error, :invalid_material_supply}
-    end
-  end
 
   @doc "只读查询角色物品堆叠（PG 真值 + 目录派生物性）。"
   def item_balances(%{properties: nil}, _cid), do: {:error, :property_catalog_unavailable}
@@ -286,7 +243,7 @@ defmodule VoxelRegion.CharacterBridge do
           do: %{consumable: spec, life_generation: token.life_generation},
           else: %{consumable: spec}
 
-      key = "consume:#{cid}:#{id}:#{System.unique_integer([:positive, :monotonic])}"
+      key = "consume:#{cid}:#{id}:#{Base.url_encode64(:crypto.strong_rand_bytes(16))}"
 
       with {:ok, res} <- Assets.consume_item_atomic(cid, id, norm_slots, key, pending) do
         if res.revoked_cids != [], do: EquipmentNotifier.notify(res.revoked_cids)
@@ -341,7 +298,7 @@ defmodule VoxelRegion.CharacterBridge do
     end
   end
 
-  @doc "异步读条开始校验（`:craft` / `:sort` / `:beacon` 统一入口；PG 模式在调用方任务侧水合，零阻塞 World）。"
+  @doc "异步读条开始校验（`:craft` / `:sort` / `:beacon` 统一入口；共享资产按实际执行回合加载）。"
   def prepare_channel(world, :craft, key, actor, request) do
     case mode(world) do
       {:pg, _meta} ->
@@ -424,7 +381,7 @@ defmodule VoxelRegion.CharacterBridge do
     end
   end
 
-  @doc "异步读条提交（`:craft` / `:sort` / `:beacon` 统一入口；PG 模式在调用方任务侧落盘 PG）。"
+  @doc "异步读条提交（`:craft` / `:sort` / `:beacon` 统一入口；按所属结算路径提交资产）。"
   def commit_channel(world, :craft, key, actor, request) do
     case mode(world) do
       {:pg, _meta} ->
@@ -497,7 +454,8 @@ defmodule VoxelRegion.CharacterBridge do
   end
 
   defp prepare_sharded_beacon(_world, shards, actor, %{from: "", to: to}) do
-    with {:ok, dest} <- find_sharded_beacon_destination(shards, extract_cid(actor), to, check_attuned: true) do
+    with {:ok, dest} <-
+           find_sharded_beacon_destination(shards, extract_cid(actor), to, check_attuned: true) do
       km = distance_m(actor.position, dest.core_m) / 1000.0
       {:ok, dest.windup_base_s + dest.windup_per_km_s * km}
     end
@@ -505,7 +463,8 @@ defmodule VoxelRegion.CharacterBridge do
 
   defp prepare_sharded_beacon(world, shards, actor, %{from: from, to: to}) do
     with {:ok, source} <- VoxelRegion.World.beacon_check_source(world, actor, from),
-         {:ok, dest} <- find_sharded_beacon_destination(shards, extract_cid(actor), to, check_attuned: true),
+         {:ok, dest} <-
+           find_sharded_beacon_destination(shards, extract_cid(actor), to, check_attuned: true),
          true <- from != to || {:error, :same_beacon} do
       km = distance_m(source.core_m, dest.core_m) / 1000.0
       {:ok, source.windup_base_s + source.windup_per_km_s * km}
@@ -583,75 +542,117 @@ defmodule VoxelRegion.CharacterBridge do
     end
   end
 
-  # ---- 地形↔角色资产回合桥接（调用方加载快照 → World 纯内存执行并剥离 → 调用方幂等落盘） ----
-
-  @doc """
-  调用方进程包裹器：进入 `World` 回合前从 PG 加载角色紧凑快照，待 `World` 无阻塞纯内存提交并返回增量后，
-  由调用方进程按确定性 `op_id` 幂等落盘到 PG `character_*` 表。
-  """
+  @doc "跨页只携带角色身份，快照由 World 在实际执行时取得。"
   def call_with_ctx(server, cid, inner_fn)
       when is_integer(cid) and cid > 0 and is_function(inner_fn, 1) do
     case mode(server) do
-      {:pg, meta} ->
-        snapshot = Assets.character_snapshot(cid)
-
-        case inner_fn.({:with_character_ctx, cid, snapshot}) do
-          {:character_ctx_reply, reply, seq, deltas} ->
-            op_id =
-              "terrain:#{meta.world_id}:#{seq}:#{cid}:#{System.unique_integer([:positive, :monotonic])}"
-
-            case Assets.apply_terrain_deltas(cid, op_id, deltas) do
-              {:ok, %{revoked_cids: revoked}} ->
-                if revoked != [] or map_size(Map.get(deltas, :item_deltas, %{})) > 0 do
-                  EquipmentNotifier.notify([cid | revoked])
-                end
-
-                reply
-
-              {:error, reason} ->
-                {:error, reason}
-            end
-
-          other ->
-            other
-        end
-
-      :local ->
-        inner_fn.(:local)
+      {:pg, _} -> inner_fn.({:with_character_ctx, cid, :current})
+      :local -> inner_fn.(:local)
     end
   end
 
-  @doc "为多角色只读快照（`material_snapshot` / `simulation_snapshot`）合并 PG 快照。"
-  def snapshots_for_cids(cids) when is_list(cids) do
-    Enum.reduce(Enum.uniq(cids), %{material_balances: %{}, phase_inventory: %{}, item_balances: %{}, equipped_loadouts: %{}, beacon_attunements: %{}}, fn
-      cid, acc when is_integer(cid) and cid > 0 ->
-        s = Assets.character_snapshot(cid)
+  @doc "只在换版检查期间投影在持相态材料，复用本地兼容规则。"
+  def catalog_view(%{character_mode: :pg} = state),
+    do:
+      Map.merge(
+        state,
+        Map.take(Assets.held_phase_materials(), [:material_balances, :phase_inventory])
+      )
 
-        %{
-          material_balances: Map.merge(acc.material_balances, s.material_balances),
-          phase_inventory: Map.merge(acc.phase_inventory, s.phase_inventory),
-          item_balances: Map.merge(acc.item_balances, s.item_balances),
-          equipped_loadouts: Map.merge(acc.equipped_loadouts, s.equipped_loadouts),
-          beacon_attunements: Map.merge(acc.beacon_attunements, s.beacon_attunements)
-        }
+  def catalog_view(state), do: state
 
-      _, acc ->
-        acc
-    end)
+  @doc "同一条查询投影请求的角色，隔离服由调用方继续按角色筛选。"
+  def snapshots_for_cids(%{character_mode: :pg}, cids), do: Assets.material_snapshot(cids)
+  def snapshots_for_cids(state, _), do: state
+
+  @doc "冻结窗口时读取未确认的回执，保留隔离日志的原游标。"
+  def pending_food(%{character_mode: :pg}), do: Assets.pending_food_receipts()
+  def pending_food(state), do: state.food_receipts
+
+  @doc "重入时重新裁决，不把临时角色视图带入等待队列。"
+  def run(%{character_mode: :pg} = state, cid, fun) do
+    ctx = Assets.character_snapshot(cid)
+
+    case fun.(hydrate_state(state, ctx)) do
+      {:reply, reply, next} -> {:reply, reply, strip_character(next)}
+      {tag, next} when tag in [:noreply, :deferred] -> {tag, strip_character(next)}
+    end
   end
 
-  # ---- World 回合内纯内存水合、差分与剥离（零 DB I/O） ----
+  def run(state, _, fun), do: fun.(state)
 
-  @doc "World 回合入口：将调用方传入的 PG 角色快照临时水合到纯内存 `state`，并标记 `external_character_assets: true`。"
-  def hydrate_state(state, cid, ctx) when is_integer(cid) and is_map(ctx) do
-    state
-    |> strip_character(cid)
-    |> Map.merge(%{
-      material_balances: Map.merge(state.material_balances, ctx.material_balances),
-      phase_inventory: Map.merge(state.phase_inventory, ctx.phase_inventory),
-      item_balances: Map.merge(state.item_balances, ctx.item_balances),
-      equipped_loadouts: Map.merge(state.equipped_loadouts, ctx.equipped_loadouts),
-      beacon_attunements: Map.merge(state.beacon_attunements, ctx.beacon_attunements),
+  @doc "日志授权后按本轮快照校验材料版本，同库结算后才允许发布。"
+  def commit(%{character_ctx: %{cid: cid} = ctx} = state, journal, append) do
+    deltas = extract_deltas(ctx, state, cid)
+    {key, deltas} = transaction(state, journal, cid, deltas)
+
+    case Assets.commit_terrain(cid, key, deltas, ctx.material_versions, append) do
+      {:ok, %{replayed: true, supply_seq: seq}} ->
+        {:supply_replayed, seq}
+
+      {:ok, %{revoked_cids: revoked} = result} ->
+        if revoked != [] or map_size(deltas.item_deltas) > 0,
+          do: EquipmentNotifier.notify([cid | revoked])
+
+        case Map.get(result, :food_ids, []) do
+          [] -> :ok
+          [id] -> {:food_committed, id}
+        end
+
+      {:error, reason} = error ->
+        Logger.warning(
+          "voxel_character_commit_rejected cid=#{cid} seq=#{journal.seq} reason=#{inspect(reason)}"
+        )
+
+        error
+    end
+  end
+
+  def commit(_, _, append), do: append.()
+
+  defp transaction(state, journal, cid, deltas) do
+    case Map.to_list(Map.get(journal, :material_supplies, %{})) do
+      [{{^cid, supply}, %{quantities: _}}] when is_binary(supply) ->
+        # 兼容已发放的 supply 凭证，跨片重放也不得重复发料。
+        {"supply:#{cid}:#{supply}", Map.put(deltas, :supply_seq, journal.seq)}
+
+      [{{0, {:city_unit, key}}, _}] ->
+        {operation_id({:city_unit, state.world_id, key, cid}), deltas}
+
+      _ ->
+        identity =
+          case state.input_current do
+            {:input, %{id: id}, {:info, {:body_death, ^cid, _}}} ->
+              {:death, cid, id}
+
+            _ ->
+              # Db 的稳定分片身份不包含可变边界；各独立文件日志另以自身路径区分。
+              log =
+                case state.log do
+                  {VoxelRegion.OverlayLog.Db, _} -> :db
+                  {_, path} -> path
+                end
+
+              {:terrain, state.world_id, state.shard_id, state.cv, log, journal.seq, cid}
+          end
+
+        {operation_id(identity), deltas}
+    end
+  end
+
+  defp operation_id(identity),
+    do:
+      "terrain:" <>
+        Base.encode16(:crypto.hash(:sha256, :erlang.term_to_binary(identity, [:deterministic])))
+
+  defp hydrate_state(state, ctx) do
+    Map.merge(state, %{
+      material_balances: ctx.material_balances,
+      phase_inventory: ctx.phase_inventory,
+      item_balances: ctx.item_balances,
+      equipped_loadouts: ctx.equipped_loadouts,
+      beacon_attunements: ctx.beacon_attunements,
+      character_ctx: ctx,
       external_character_assets: true
     })
   end
@@ -679,7 +680,10 @@ defmodule VoxelRegion.CharacterBridge do
       Enum.reduce(phase_keys, %{}, fn m, acc ->
         b = Map.get(before.phase_inventory, {cid, m})
         a = Map.get(after_state.phase_inventory, {cid, m})
-        if a != b and match?({_, _}, a), do: Map.put(acc, m, a), else: acc
+
+        if a != b,
+          do: Map.put(acc, m, Map.get(after_state.phase_inventory, {cid, m}, {0.0, 0.0})),
+          else: acc
       end)
 
     item_keys =
@@ -698,12 +702,11 @@ defmodule VoxelRegion.CharacterBridge do
     after_beacons = Map.get(after_state.beacon_attunements, cid, [])
     attuned_beacons = Enum.reject(after_beacons, &(&1 in before_beacons))
 
-    before_food = Map.get(before.food_receipts, cid, %{})
+    # 临时视图不携带历史回执，本回合仅可能新增一笔。
     after_food = Map.get(after_state.food_receipts, cid, %{})
 
     new_food =
       after_food
-      |> Enum.reject(fn {seq, _} -> Map.has_key?(before_food, seq) end)
       |> Enum.sort_by(&elem(&1, 0))
       |> Enum.map(&elem(&1, 1))
 
@@ -716,47 +719,36 @@ defmodule VoxelRegion.CharacterBridge do
     }
   end
 
-  @doc "World 回合出口：彻底剥离已外迁角色的临时内存副本，防止 `World` 状态或切点膨胀。"
-  def strip_character(state, cid) when is_integer(cid) do
-    %{
-      state
-      | material_balances:
-          Map.reject(state.material_balances, fn {{c, _}, _} -> c == cid end),
-        phase_inventory:
-          Map.reject(state.phase_inventory, fn {{c, _}, _} -> c == cid end),
-        item_balances:
-          Map.reject(state.item_balances, fn {{c, _}, _} -> c == cid end),
-        equipped_loadouts: Map.delete(state.equipped_loadouts, cid),
-        beacon_attunements: Map.delete(state.beacon_attunements, cid),
-        food_receipts: Map.delete(state.food_receipts, cid),
-        external_character_assets: false
-    }
+  defp strip_character(state) do
+    %{clear_assets(state) | character_ctx: nil, external_character_assets: false}
   end
 
-  @doc "当 `World` 处于外迁角色资产回合时，过滤掉角色资产键，避免写入 `voxel_overlay_log`。"
-  def filter_overlay_txn(%{external_character_assets: true}, txn) do
-    Map.drop(txn, [
-      :material_balances,
-      :phase_inventory,
-      :item_balances,
-      :equipped_loadouts,
-      :prefab_licenses,
-      :beacon_attunements,
-      :food_receipts
-    ])
-  end
+  @asset_fields [
+    :material_balances,
+    :phase_inventory,
+    :item_balances,
+    :equipped_loadouts,
+    :prefab_licenses,
+    :beacon_attunements,
+    :food_receipts
+  ]
 
+  @empty_assets Map.new(@asset_fields, &{&1, %{}})
+
+  @doc "共享服结束回合及恢复旧切点后清除资产副本；升级时由 Migration 独立回填。"
+  def clear_assets(%{character_mode: :pg} = state),
+    do: Map.merge(state, @empty_assets)
+
+  def clear_assets(state), do: state
+
+  @doc "共享服空间日志和重放历史均不保留角色账本。"
+  def filter_overlay_txn(%{character_mode: :pg}, txn), do: Map.drop(txn, @asset_fields)
   def filter_overlay_txn(_state, txn), do: txn
 
   # ---- 内部辅助 ----
 
   def extract_cid(%{cid: cid}) when is_integer(cid) and cid > 0, do: cid
   def extract_cid(_), do: nil
-
-  defp build_cost(meta, material) do
-    get_in(meta, [:properties, Access.key(:materials, %{}), material, "place_units"]) ||
-      @micro * @micro * @micro * meta.material_units_per_micro
-  end
 
   defp derive_equipment_sheet(catalog, loadout, items) do
     derived = Equipment.derive_sheet(catalog, loadout)
@@ -814,5 +806,4 @@ defmodule VoxelRegion.CharacterBridge do
        do: {:ok, price}
 
   defp normalize_license_price(_, _), do: {:error, :invalid_license_price}
-
 end

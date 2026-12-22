@@ -3,7 +3,7 @@ defmodule DataService.CharacterAssets do
   全局系统功能（水平扩展决策稿 D1）：场景无关角色资产的 PostgreSQL 单库 ACID 唯一真值。
 
   统一承载玩家与 NPC 共用的角色资产（按 `cid` 归属，与所在 `Scene`/`WorldShard` 无关）：
-  - `character_materials`（材料余额 + 可选相态能量与份数）；
+  - `character_materials`（材料余额 + 可选相态焓与浮点完整度）；
   - `character_items` 与 `character_loadouts`（物品堆叠与装备槽，转出归零同事务自动吊销）；
   - `character_caster_state`（整数 mJ 施法能量账）；
   - `character_beacon_attunements`（个人信标调谐）；
@@ -57,7 +57,7 @@ defmodule DataService.CharacterAssets do
 
   @doc "查询角色单一材料余额及相态库存 `{balance, phase_energy, phase_units}`。"
   @spec material_phase(pos_integer(), pos_integer()) ::
-          {non_neg_integer(), float(), non_neg_integer()}
+          {non_neg_integer(), float(), float()}
   def material_phase(cid, material)
       when is_integer(cid) and cid > 0 and is_integer(material) and material > 0 do
     case SQL.query!(
@@ -66,7 +66,7 @@ defmodule DataService.CharacterAssets do
            [cid, material]
          ).rows do
       [[bal, pe, pu]] -> {bal, pe, pu}
-      [] -> {0, 0.0, 0}
+      [] -> {0, 0.0, 0.0}
     end
   end
 
@@ -277,6 +277,18 @@ defmodule DataService.CharacterAssets do
       "SELECT 1 FROM character_beacon_attunements WHERE cid = $1 AND beacon_id = $2",
       [cid, beacon_id]
     ).rows != []
+  end
+
+  @doc "按角色与 PG 游标构造尚未确认的窗口回执。"
+  def pending_food_receipts do
+    SQL.query!(
+      Repo,
+      "SELECT cid,id,receipt FROM character_food_receipts WHERE consumed=FALSE",
+      []
+    ).rows
+    |> Enum.reduce(%{}, fn [cid, id, bin], acc ->
+      put_in(acc, [Access.key(cid, %{}), id], :erlang.binary_to_term(bin, [:safe]))
+    end)
   end
 
   @doc "查询角色尚未被 Body 确认吸收的食物回执（按 seq 升序）。"
@@ -878,31 +890,34 @@ defmodule DataService.CharacterAssets do
   def record_food_receipt(cid, idempotency_key, receipt)
       when is_integer(cid) and cid > 0 and is_binary(idempotency_key) and
              byte_size(idempotency_key) > 0 do
-    bin = :erlang.term_to_binary(receipt)
-    now = DateTime.utc_now()
+    Repo.transaction(fn -> insert_food(cid, idempotency_key, receipt) end)
+  end
+
+  # 同一角色的回执按提交顺序分配游标，避免晚提交的小 id 被更大的确认游标越过。
+  defp insert_food(cid, key, receipt) do
+    SQL.query!(Repo, "SELECT pg_advisory_xact_lock($1::bigint)", [cid])
 
     case SQL.query!(
            Repo,
            """
            INSERT INTO character_food_receipts (cid, idempotency_key, receipt, consumed, inserted_at)
-           VALUES ($1, $2, $3, FALSE, $4)
-           ON CONFLICT (idempotency_key) DO NOTHING
-           RETURNING id
+           VALUES ($1, $2, $3, FALSE, now())
+           ON CONFLICT (idempotency_key) DO NOTHING RETURNING id
            """,
-           [cid, idempotency_key, bin, now]
+           [cid, key, :erlang.term_to_binary(receipt)]
          ).rows do
-      [[seq]] ->
-        {:ok, seq}
+      [[id]] ->
+        id
 
       [] ->
-        [[seq]] =
+        [[id]] =
           SQL.query!(
             Repo,
-            "SELECT id FROM character_food_receipts WHERE idempotency_key = $1",
-            [idempotency_key]
+            "SELECT id FROM character_food_receipts WHERE cid=$1 AND idempotency_key=$2",
+            [cid, key]
           ).rows
 
-        {:ok, seq}
+        id
     end
   end
 
@@ -1014,8 +1029,6 @@ defmodule DataService.CharacterAssets do
       when is_integer(cid) and cid > 0 and is_integer(item_id) and item_id > 0 and
              is_list(slots) and is_binary(idempotency_key) and byte_size(idempotency_key) > 0 do
     {skey, _norm} = slots_key(slots)
-    bin = :erlang.term_to_binary(pending_receipt)
-    now = DateTime.utc_now()
 
     Repo.transaction(fn ->
       revoked =
@@ -1031,37 +1044,52 @@ defmodule DataService.CharacterAssets do
           [cid, item_id, skey]
         ).rows
 
-      [[seq]] =
-        SQL.query!(
-          Repo,
-          """
-          INSERT INTO character_food_receipts (cid, idempotency_key, receipt, consumed, inserted_at)
-          VALUES ($1, $2, $3, FALSE, $4)
-          RETURNING id
-          """,
-          [cid, idempotency_key, bin, now]
-        ).rows
-
+      seq = insert_food(cid, idempotency_key, pending_receipt)
       %{seq: seq, remaining_count: remaining, revoked_cids: revoked}
     end)
   end
 
-  @doc "只读加载单一角色的紧凑资产快照，供调用方在进入地形回合前无阻塞水合。"
+  @doc "换版时每种在持相态材料只取一行，用于核对材料定义。"
+  def held_phase_materials do
+    SQL.query!(
+      Repo,
+      """
+      SELECT DISTINCT ON (material) cid, material, balance, phase_energy, phase_units, revision, phase_present
+      FROM character_materials WHERE balance > 0 AND phase_present
+      ORDER BY material, cid
+      """,
+      []
+    ).rows
+    |> material_projection()
+  end
+
+  @doc "一次读取指定角色的材料与相态，版本供日志提交时核对。"
+  def material_snapshot(cids) do
+    SQL.query!(
+      Repo,
+      "SELECT cid, material, balance, phase_energy, phase_units, revision, phase_present FROM character_materials WHERE cid = ANY($1::bigint[])",
+      [cids]
+    ).rows
+    |> material_projection()
+  end
+
+  defp material_projection(rows) do
+    %{
+      material_balances: Map.new(rows, fn [cid, mat, bal, _, _, _, _] -> {{cid, mat}, bal} end),
+      phase_inventory:
+        for(
+          [cid, mat, _, pe, pu, _, true] <- rows,
+          into: %{},
+          do: {{cid, mat}, {pe, pu}}
+        ),
+      material_versions: Map.new(rows, fn [cid, mat, _, _, _, rev, _] -> {{cid, mat}, rev} end)
+    }
+  end
+
+  @doc "加载单角色本轮资产快照。"
   @spec character_snapshot(pos_integer()) :: map()
   def character_snapshot(cid) when is_integer(cid) and cid > 0 do
-    mat_rows =
-      SQL.query!(
-        Repo,
-        "SELECT material, balance, phase_energy, phase_units FROM character_materials WHERE cid = $1 AND (balance > 0 OR phase_units > 0)",
-        [cid]
-      ).rows
-
-    {materials, phase_inventory} =
-      Enum.reduce(mat_rows, {%{}, %{}}, fn [mat, bal, pe, pu], {m_acc, p_acc} ->
-        m_acc = if bal > 0, do: Map.put(m_acc, {cid, mat}, bal), else: m_acc
-        p_acc = if pu > 0 or pe != 0.0, do: Map.put(p_acc, {cid, mat}, {pe, pu}), else: p_acc
-        {m_acc, p_acc}
-      end)
+    snapshot = material_snapshot([cid])
 
     items =
       SQL.query!(
@@ -1078,19 +1106,66 @@ defmodule DataService.CharacterAssets do
 
     %{
       cid: cid,
-      material_balances: materials,
-      phase_inventory: phase_inventory,
+      material_balances: snapshot.material_balances,
+      phase_inventory: snapshot.phase_inventory,
+      material_versions: snapshot.material_versions,
       item_balances: items,
       equipped_loadouts: if(map_size(loadout) > 0, do: %{cid => loadout}, else: %{}),
       beacon_attunements: if(beacons != [], do: %{cid => beacons}, else: %{})
     }
   end
 
-  @doc "地形回合提交后，在调用方进程按确定性 `idempotency_key` 幂等落盘全部角色资产增量。"
+  @doc "在同一连接内锁定受影响的材料行，结算并追加日志；版本冲突和日志拒绝均撤销整笔。"
+  def commit_terrain(cid, key, deltas, versions, append) do
+    Repo.transaction(fn ->
+      case settle_terrain(cid, key, deltas, versions) do
+        %{replayed: true, supply_seq: _} = replay ->
+          replay
+
+        %{replayed: true} ->
+          Repo.rollback(:terrain_already_committed)
+
+        result ->
+          case append.() do
+            :ok -> result
+            {:error, reason} -> Repo.rollback(reason)
+          end
+      end
+    end)
+  end
+
+  defp lock_materials(_, _, nil), do: :ok
+
+  defp lock_materials(cid, deltas, versions) do
+    mats = Map.keys(deltas.material_deltas) ++ Map.keys(deltas.phase_updates)
+
+    for mat <- Enum.sort(Enum.uniq(mats)) do
+      SQL.query!(
+        Repo,
+        "INSERT INTO character_materials (cid, material, updated_at) VALUES ($1,$2,now()) ON CONFLICT DO NOTHING",
+        [cid, mat]
+      )
+
+      [[rev]] =
+        SQL.query!(
+          Repo,
+          "SELECT revision FROM character_materials WHERE cid=$1 AND material=$2 FOR UPDATE",
+          [cid, mat]
+        ).rows
+
+      if rev != Map.get(versions, {cid, mat}, 0), do: Repo.rollback(:stale_character_material)
+    end
+  end
+
+  @doc "按确定性交易身份幂等落盘角色资产增量。"
   @spec apply_terrain_deltas(pos_integer(), String.t(), map()) :: {:ok, map()} | {:error, term()}
   def apply_terrain_deltas(cid, idempotency_key, deltas)
       when is_integer(cid) and cid > 0 and is_binary(idempotency_key) and
              byte_size(idempotency_key) > 0 and is_map(deltas) do
+    Repo.transaction(fn -> settle_terrain(cid, idempotency_key, deltas, nil) end)
+  end
+
+  defp settle_terrain(cid, idempotency_key, deltas, versions) do
     mat_deltas = Map.get(deltas, :material_deltas, %{})
     phase_updates = Map.get(deltas, :phase_updates, %{})
     item_deltas = Map.get(deltas, :item_deltas, %{})
@@ -1100,90 +1175,110 @@ defmodule DataService.CharacterAssets do
     if mat_deltas == %{} and phase_updates == %{} and item_deltas == %{} and
          attuned_beacons == [] and
          food_receipts == [] do
-      {:ok, %{replayed: false, revoked_cids: []}}
+      %{replayed: false, revoked_cids: []}
     else
       now = DateTime.utc_now()
 
-      Repo.transaction(fn ->
-        case claim_receipt_in_tx(idempotency_key, "terrain_sync", cid, %{"cid" => cid}) do
-          {:replayed, _} ->
-            %{replayed: true, revoked_cids: []}
+      {kind, payload} =
+        case deltas do
+          %{supply_seq: seq} ->
+            {"material_supply", %{"materials" => encode_int_map(mat_deltas), "seq" => seq}}
 
-          :claimed ->
-            mat_transfers =
-              Enum.flat_map(mat_deltas, fn
-                {mat, delta} when delta > 0 ->
-                  [%{from: :system, to: cid, asset: {:material, mat, delta}}]
-
-                {mat, delta} when delta < 0 ->
-                  [%{from: cid, to: :system, asset: {:material, mat, -delta}}]
-
-                _ ->
-                  []
-              end)
-
-            item_transfers =
-              Enum.flat_map(item_deltas, fn
-                {{item_id, slots}, delta} when delta > 0 ->
-                  [%{from: :system, to: cid, asset: {:item, item_id, slots, delta}}]
-
-                {{item_id, slots}, delta} when delta < 0 ->
-                  [%{from: cid, to: :system, asset: {:item, item_id, slots, -delta}}]
-
-                _ ->
-                  []
-              end)
-
-            revoked =
-              case apply_transfers_in_tx(mat_transfers ++ item_transfers) do
-                {:ok, r} -> r
-                {:error, reason} -> Repo.rollback(reason)
-              end
-
-            Enum.each(phase_updates, fn {mat, {pe, pu}} ->
-              SQL.query!(
-                Repo,
-                """
-                INSERT INTO character_materials (cid, material, balance, phase_energy, phase_units, revision, updated_at)
-                VALUES ($1, $2, 0, $3, $4, 1, $5)
-                ON CONFLICT (cid, material) DO UPDATE
-                  SET phase_energy = EXCLUDED.phase_energy,
-                      phase_units = EXCLUDED.phase_units,
-                      updated_at = EXCLUDED.updated_at
-                """,
-                [cid, mat, pe * 1.0, max(pu, 0), now]
-              )
-            end)
-
-            Enum.each(attuned_beacons, fn beacon_id ->
-              SQL.query!(
-                Repo,
-                """
-                INSERT INTO character_beacon_attunements (cid, beacon_id, attuned_at)
-                VALUES ($1, $2, $3)
-                ON CONFLICT (cid, beacon_id) DO NOTHING
-                """,
-                [cid, beacon_id, now]
-              )
-            end)
-
-            food_receipts
-            |> Enum.with_index(1)
-            |> Enum.each(fn {receipt, idx} ->
-              SQL.query!(
-                Repo,
-                """
-                INSERT INTO character_food_receipts (cid, idempotency_key, receipt, consumed, inserted_at)
-                VALUES ($1, $2, $3, FALSE, $4)
-                ON CONFLICT (idempotency_key) DO NOTHING
-                """,
-                [cid, "#{idempotency_key}:food:#{idx}", :erlang.term_to_binary(receipt), now]
-              )
-            end)
-
-            %{replayed: false, revoked_cids: revoked}
+          _ ->
+            {"terrain_sync", %{"cid" => cid}}
         end
-      end)
+
+      case claim_receipt_in_tx(idempotency_key, kind, cid, payload) do
+        {:replayed, %{payload: existing}} when kind == "material_supply" ->
+          if existing["materials"] != payload["materials"],
+            do: Repo.rollback(:material_supply_conflict)
+
+          %{replayed: true, supply_seq: existing["seq"]}
+
+        {:replayed, _} ->
+          %{replayed: true, revoked_cids: []}
+
+        :claimed ->
+          lock_materials(cid, deltas, versions)
+
+          unless Enum.all?(phase_updates, fn
+                   {_, {e, u}} when is_number(e) and is_number(u) and u >= 0 and u == u * 1.0 ->
+                     true
+
+                   _ ->
+                     false
+                 end),
+                 do: Repo.rollback(:invalid_phase_inventory)
+
+          mat_transfers =
+            Enum.flat_map(mat_deltas, fn
+              {mat, delta} when delta > 0 ->
+                [%{from: :system, to: cid, asset: {:material, mat, delta}}]
+
+              {mat, delta} when delta < 0 ->
+                [%{from: cid, to: :system, asset: {:material, mat, -delta}}]
+
+              _ ->
+                []
+            end)
+
+          item_transfers =
+            Enum.flat_map(item_deltas, fn
+              {{item_id, slots}, delta} when delta > 0 ->
+                [%{from: :system, to: cid, asset: {:item, item_id, slots, delta}}]
+
+              {{item_id, slots}, delta} when delta < 0 ->
+                [%{from: cid, to: :system, asset: {:item, item_id, slots, -delta}}]
+
+              _ ->
+                []
+            end)
+
+          revoked =
+            case apply_transfers_in_tx(mat_transfers ++ item_transfers) do
+              {:ok, r} -> r
+              {:error, reason} -> Repo.rollback(reason)
+            end
+
+          Enum.each(phase_updates, fn {mat, {pe, pu}} ->
+            # 结清最后一份时保留交易产生的零行，独立清空无余额的相态元数据时才删除投影。
+            present = Map.has_key?(mat_deltas, mat) or pe != 0 or pu != 0
+
+            SQL.query!(
+              Repo,
+              """
+              INSERT INTO character_materials (cid, material, balance, phase_energy, phase_units, revision, updated_at, phase_present)
+              VALUES ($1, $2, 0, $3, $4, 1, $5, $6)
+              ON CONFLICT (cid, material) DO UPDATE
+                SET phase_present = character_materials.balance > 0 OR EXCLUDED.phase_present,
+                    phase_energy = EXCLUDED.phase_energy,
+                    phase_units = EXCLUDED.phase_units, revision = character_materials.revision + 1,
+                    updated_at = EXCLUDED.updated_at
+              """,
+              [cid, mat, pe * 1.0, pu * 1.0, now, present]
+            )
+          end)
+
+          Enum.each(attuned_beacons, fn beacon_id ->
+            SQL.query!(
+              Repo,
+              """
+              INSERT INTO character_beacon_attunements (cid, beacon_id, attuned_at)
+              VALUES ($1, $2, $3)
+              ON CONFLICT (cid, beacon_id) DO NOTHING
+              """,
+              [cid, beacon_id, now]
+            )
+          end)
+
+          ids =
+            Enum.with_index(food_receipts, 1)
+            |> Enum.map(fn {receipt, idx} ->
+              insert_food(cid, "#{idempotency_key}:food:#{idx}", receipt)
+            end)
+
+          %{replayed: false, revoked_cids: revoked, food_ids: ids}
+      end
     end
   end
 
@@ -1233,6 +1328,7 @@ defmodule DataService.CharacterAssets do
   @doc false
   def adjust_caster_energy_in_tx(cid, delta_mj) when is_integer(cid) and is_integer(delta_mj) do
     next = lock_caster(cid, :current) + delta_mj
+
     if next < 0 do
       {:error, :insufficient_energy}
     else
@@ -1321,7 +1417,7 @@ defmodule DataService.CharacterAssets do
         Repo,
         """
         INSERT INTO character_materials (cid, material, balance, phase_energy, phase_units, revision, updated_at)
-        VALUES ($1, $2, 0, 0.0, 0, 0, $3)
+        VALUES ($1, $2, 0, 0.0, 0.0, 0, $3)
         ON CONFLICT (cid, material) DO NOTHING
         """,
         [cid, mat, now]

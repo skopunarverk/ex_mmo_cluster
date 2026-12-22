@@ -141,7 +141,7 @@ defmodule VoxelRegion.World do
   end
 
   @doc "接缝接纳以启动时固定的内容版本为界，不能按当前驻留页猜测是否有 Fine。"
-  def admit_island_seam(server), do: VoxelRegion.World.PageLoad.call(server,:admit_island_seam)
+  def admit_island_seam(server), do: VoxelRegion.World.PageLoad.call(server, :admit_island_seam)
 
   @doc "唯一 canonical authority 的 PID，供区域视图共享世界身份。"
   def authority_ref(server \\ @name) do
@@ -197,14 +197,19 @@ defmodule VoxelRegion.World do
       {:ok, client_version, items} ->
         if Enum.all?(items, &valid_request_item?/1) do
           {cv, hits, misses} =
-            VoxelRegion.World.PageLoad.call(server, {:serve_cached, client_version, items}, 60_000)
+            VoxelRegion.World.PageLoad.call(
+              server,
+              {:serve_cached, client_version, items},
+              60_000
+            )
 
           if misses == [] do
             replies = for {_, idx} <- Enum.with_index(items), do: Map.fetch!(hits, idx)
             {:ok, Codec.encode_reply(cv, replies)}
           else
             # 浏览批量请求按小批准备页与来源，避免单次 32 区 HTTP 浏览拼出 170+ 页巨型装页任务长期阻塞同区玩家滑窗。
-            case Enum.reduce_while(Enum.chunk_every(misses, 8), {:ok, hits}, fn batch, {:ok, acc} ->
+            case Enum.reduce_while(Enum.chunk_every(misses, 8), {:ok, hits}, fn batch,
+                                                                                {:ok, acc} ->
                    batch_keys = Enum.map(batch, fn {_, item} -> {item.level, item.region} end)
 
                    case prepare(server, batch_keys, fn token ->
@@ -223,7 +228,8 @@ defmodule VoxelRegion.World do
                                     :ok =
                                       VoxelRegion.World.PageLoad.call(
                                         server,
-                                        {:serve_result, token, job.cache_ref, item, cache, elem(reply, 0)},
+                                        {:serve_result, token, job.cache_ref, item, cache,
+                                         elem(reply, 0)},
                                         60_000
                                       )
 
@@ -303,7 +309,8 @@ defmodule VoxelRegion.World do
         # 重计算世界生成由各 Store 在 generate_locked 内经 ServeGate 限流；均匀区与命中磁盘缓存的检查直接放行。
         source.ensure(source_state, level, region)
       end,
-      max_concurrency: Application.get_env(:voxel_region, :generation_concurrency, default_concurrency),
+      max_concurrency:
+        Application.get_env(:voxel_region, :generation_concurrency, default_concurrency),
       ordered: false,
       timeout: :infinity
     )
@@ -412,6 +419,7 @@ defmodule VoxelRegion.World do
   def place_core(server, actor, coord, material) do
     if Edits.valid_edit_coord?(coord) do
       principal = Access.character_principal(actor)
+
       prepare(server, Edits.edit_keys([coord]), fn ->
         VoxelRegion.World.PageLoad.call(server, {:place_core, principal, coord, material}, 60_000)
       end)
@@ -605,13 +613,9 @@ defmodule VoxelRegion.World do
 
   defp valid_author_regions?(_), do: false
 
-  @doc "角色确认余额；单位为一个 canonical 微格体积（PG 模式下直读 `character_server`）。"
-  def material_balances(server, cid) do
-    case CharacterBridge.mode(server) do
-      {:pg, meta} -> CharacterBridge.material_balances(meta, server, cid)
-      :local -> VoxelRegion.World.PageLoad.call(server, {:material_balances, cid}, 300_000)
-    end
-  end
+  @doc "角色余额与空间序号在同一次 World 调用中读取。"
+  def material_balances(server, cid),
+    do: VoxelRegion.World.PageLoad.call(server, {:material_balances, cid}, 300_000)
 
   @doc """
   全局系统功能（只读）：角色此刻能吃一份、能合成一次的材料——进食（action 5）与合成（action 4）的可行性门槛由 World
@@ -642,19 +646,13 @@ defmodule VoxelRegion.World do
   def protected_cells(server, cid, cells),
     do: VoxelRegion.World.PageLoad.call(server, {:protected_cells, cid, cells})
 
-  @doc "全局系统功能：服务端授权供给材料，同角色/来源只记账一次；不经 Gate 暴露（PG 模式下直写 `character_server`）。"
+  @doc "授权供料经同一领域计算初始化焓与完整度，按角色及来源幂等。"
   def material_supply(server, cid, supply_id, quantities) do
-    case CharacterBridge.mode(server) do
-      {:pg, meta} ->
-        CharacterBridge.material_supply(meta, server, cid, supply_id, quantities)
-
-      :local ->
-        VoxelRegion.World.PageLoad.call(
-          server,
-          {:material_supply, cid, supply_id, quantities},
-          300_000
-        )
-    end
+    VoxelRegion.World.PageLoad.call(
+      server,
+      {:material_supply, cid, supply_id, quantities},
+      300_000
+    )
   end
 
   @doc "返回当前已接纳属性目录的发布原文。"
@@ -668,8 +666,11 @@ defmodule VoxelRegion.World do
   @doc "原子消费一件物品并生成身体收据；提供预检规格时拒绝已换版的设计。"
   def consume_item(server, cid, item_id, slots, expected \\ nil) do
     case CharacterBridge.mode(server) do
-      {:pg, meta} -> CharacterBridge.consume_item(meta, cid, item_id, slots, expected)
-      :local -> VoxelRegion.World.PageLoad.call(server, {:consume_item, cid, item_id, slots, expected})
+      {:pg, meta} ->
+        CharacterBridge.consume_item(meta, cid, item_id, slots, expected)
+
+      :local ->
+        VoxelRegion.World.PageLoad.call(server, {:consume_item, cid, item_id, slots, expected})
     end
   end
 
@@ -684,16 +685,25 @@ defmodule VoxelRegion.World do
   @doc "装备已持有的规范堆叠，不扣库。"
   def equip_item(server, cid, slot, item_id, slots) do
     case CharacterBridge.mode(server) do
-      {:pg, meta} -> CharacterBridge.equipment_change(meta, cid, {:equip, slot, item_id, slots})
-      :local -> VoxelRegion.World.PageLoad.call(server, {:equipment_change, cid, {:equip, slot, item_id, slots}})
+      {:pg, meta} ->
+        CharacterBridge.equipment_change(meta, cid, {:equip, slot, item_id, slots})
+
+      :local ->
+        VoxelRegion.World.PageLoad.call(
+          server,
+          {:equipment_change, cid, {:equip, slot, item_id, slots}}
+        )
     end
   end
 
   @doc "卸下指定槽位。"
   def unequip_item(server, cid, slot) do
     case CharacterBridge.mode(server) do
-      {:pg, meta} -> CharacterBridge.equipment_change(meta, cid, {:unequip, slot})
-      :local -> VoxelRegion.World.PageLoad.call(server, {:equipment_change, cid, {:unequip, slot}})
+      {:pg, meta} ->
+        CharacterBridge.equipment_change(meta, cid, {:unequip, slot})
+
+      :local ->
+        VoxelRegion.World.PageLoad.call(server, {:equipment_change, cid, {:unequip, slot}})
     end
   end
 
@@ -1014,7 +1024,7 @@ defmodule VoxelRegion.World do
   def footing_at(server, actor, {_, _, _} = local_feet),
     do: VoxelRegion.World.PageLoad.call(server, {:footing_at, actor, local_feet}, 60_000)
 
-  @doc "全局系统功能：同一事务位置下的指定角色余额与格占用投影；detail=:micro 增加细化格精确坐标，不读取热/液体模拟状态。"
+  @doc "全局系统功能：本次 World 回调内的指定角色余额与格占用投影；detail=:micro 增加细化格精确坐标，不读取热/液体模拟状态。"
   def material_snapshot(server, characters, cells, detail \\ :summary)
       when detail in [:summary, :micro] do
     prepare(server, Enum.uniq(Enum.map(cells, &{0, Canonical.region_of(&1)})), fn ->
@@ -1028,7 +1038,7 @@ defmodule VoxelRegion.World do
   end
 
   @doc """
-  全局系统功能：同一提交点的角色材料/相态库存、指定范围属性和有限液体数量。
+  全局系统功能：指定范围属性和有限液体数量取空间 seq，角色材料与相态在本回调内一次读取。
   box 沿既有 canonical 的 region 半开范围；不生成区域、不初始化模拟、不返回配置或缓存。
   thermal_accounting 是整个世界累计结算账；做守恒比较的调用方必须独占该世界。
   `timeout` 是本次调用的等待时限；超时只取消未接纳的装页等待，保持结果未知语义。
@@ -1078,10 +1088,18 @@ defmodule VoxelRegion.World do
                   )
 
                 :local ->
-                  VoxelRegion.World.PageLoad.call(server, {:attachment_intent, actor, request}, 300_000)
+                  VoxelRegion.World.PageLoad.call(
+                    server,
+                    {:attachment_intent, actor, request},
+                    300_000
+                  )
               end)
             else
-              VoxelRegion.World.PageLoad.call(server, {:attachment_intent, actor, request}, 300_000)
+              VoxelRegion.World.PageLoad.call(
+                server,
+                {:attachment_intent, actor, request},
+                300_000
+              )
             end
           end)
       end
@@ -1127,7 +1145,11 @@ defmodule VoxelRegion.World do
             )
 
           :local ->
-            VoxelRegion.World.PageLoad.call(server, {:body_tool, actor, request, distance}, 300_000)
+            VoxelRegion.World.PageLoad.call(
+              server,
+              {:body_tool, actor, request, distance},
+              300_000
+            )
         end)
       else
         VoxelRegion.World.PageLoad.call(server, {:body_tool, actor, request, distance}, 300_000)
@@ -1263,6 +1285,7 @@ defmodule VoxelRegion.World do
          {:ok, _, macros} <-
            VoxelRegion.World.Prefabs.definition_cells(geometry, anchor, orientation) do
       keys = Payloads.region_keys(Enum.map(Mechanisms.preparation(geometry, macros), &{0, &1}))
+
       prepare(server, keys, fn ->
         VoxelRegion.World.PageLoad.call(
           server,
@@ -1319,7 +1342,8 @@ defmodule VoxelRegion.World do
               {:with_character_ctx, ^cid, ctx} ->
                 VoxelRegion.World.PageLoad.call(
                   server,
-                  {:with_character_ctx, cid, ctx, {:prefab_intent, actor, kind, request, geometry}},
+                  {:with_character_ctx, cid, ctx,
+                   {:prefab_intent, actor, kind, request, geometry}},
                   300_000
                 )
 
@@ -1362,7 +1386,11 @@ defmodule VoxelRegion.World do
   def city_unit_intent(server, actor, key, %{kind: :prefab} = unit) do
     with {:ok, geometry} <- prefab_geometry(server, unit.definition_id),
          {:ok, cells, _} <-
-           VoxelRegion.World.Prefabs.definition_cells(geometry, unit.anchor_micro, unit.orientation) do
+           VoxelRegion.World.Prefabs.definition_cells(
+             geometry,
+             unit.anchor_micro,
+             unit.orientation
+           ) do
       prepare(server, prefab_keys(cells), fn ->
         VoxelRegion.World.PageLoad.call(
           server,
@@ -1471,6 +1499,7 @@ defmodule VoxelRegion.World do
              300_000
            ) do
       cells = Mechanisms.preparation(geometry, cells)
+
       prepare(server, Payloads.region_keys(Enum.map(cells, &{0, &1})), fn ->
         VoxelRegion.World.PageLoad.call(server, {:replace_prefab, instance_id, geometry}, 300_000)
       end)
@@ -1700,284 +1729,297 @@ defmodule VoxelRegion.World do
               )
             )
 
-        # 缓存容量由Cache维护；二进制GC阈值沿用VM策略，不由缓存预算抬高回收下限。
-        state = %{
-          clock: Keyword.get(opts, :clock, {Clock, nil}),
-          # 发给客户端的施放／拟态时刻与 Scene 移动时间回复同一条线（MmoContracts.ServerTime）；测试可注入单调时钟。
-          server_clock: Keyword.get(opts, :server_clock, {MmoContracts.ServerTime, nil}),
-          circuit_component_limit: VoxelRegion.World.CircuitAdmission.configure(opts),
-          world_profile: world_profile,
-          world_id:
-            if(world_profile != nil,
-              do: world_profile.world_id,
-              else: Keyword.get(opts, :world_id, "qinglan")
-            ),
-          voxel_edit_guard_fn:
-            if(
-              world_profile != nil and
-                not WorldProfile.module_enabled?(world_profile, :sovereignty),
-              do: nil,
-              else:
-                Keyword.get(
-                  opts,
-                  :voxel_edit_guard_fn,
-                  Application.get_env(:voxel_region, :voxel_edit_guard_fn)
-                )
-            ),
-          on_voxels_committed_fn:
-            if(
-              world_profile != nil and
-                not WorldProfile.module_enabled?(world_profile, :sovereignty),
-              do: nil,
-              else:
-                Keyword.get(
-                  opts,
-                  :on_voxels_committed_fn,
-                  Application.get_env(:voxel_region, :on_voxels_committed_fn)
-                )
-            ),
-          source: source,
-          source_state: source_state,
-          cv: cv,
-          # 本 World 实例的 singleflight 作用域与按区域内容失效递增的版本号（SSOT：Payloads.cache_delete/2）。
-          coalesce_id: make_ref(),
-          payload_epoch: %{},
-          decoded: %{},
-          decoded_lru: DecodedCache.new(decoded_limit),
-          region_bases: %{},
-          snapshots: MapSet.new(),
-          cache: Cache.new(cache_limit),
-          served_headers: %{},
-          overlay: %{},
-          refined: %{},
-          # refined 的派生索引（部件 => 宏格、L0 区域 => 该区 refined 子表），由 Canonical.put_refined/3 随 refined 维护，不持久化。
-          refined_owners: %{},
-          refined_regions: %{},
-          refined_region_owners: %{},
-          attachments: %{},
-          # attachments 的派生索引（L0 区域 => 锚点在该区的槽 / 附件 id 计数），由 Canonical.put_attachments/drop_attachments 维护，不持久化。
-          attachment_regions: %{},
-          attachment_region_aids: %{},
-          attachment_serial: 0,
-          attachment_owners: %{},
-          # Global system: finite quantity is canonical state, never reconstructed from rendering.
-          liquid_units: %{},
-          # liquid_units 的派生索引（L0 区域 => 该区数量子表），由 Canonical.put_liquid/2 维护，不持久化。
-          liquid_regions: %{},
-          liquid_active: MapSet.new(),
-          # 已核对过没有待接纳液体格的区域载荷字节（Liquids.adopt_liquid_sources/2 的派生备忘，不持久化）。
-          liquid_adopted: %{},
-          liquid_falls: %{},
-          liquid_timer: nil,
-          # 下一未完成液体自然步的单调到期毫秒；等待装页/写回不清除。
-          liquid_due: nil,
-          # Test-only first-slice domain; the demo supplies its closed experimental bounds.
-          liquid_bounds:
-            if(world_profile != nil and not WorldProfile.module_enabled?(world_profile, :liquid),
-              do: nil,
-              else:
-                Keyword.get(
-                  opts,
-                  :liquid_bounds,
-                  Application.get_env(:voxel_region, :liquid_bounds)
-                )
-            ),
-          damage: %{},
-          epochs: %{},
-          tool_sessions: %{},
-          thermal: Catalogs.load_thermal_environment(opts),
-          thermal_work: ThermalWork.new(),
-          # 下一未完成热自然步的单调到期毫秒；只有自然稳态才清除，等待不重置。
-          thermal_due: nil,
-          # 待到期节拍的定时器；nil 表示没有（休眠，或进行中的提交完成时再排）。
-          thermal_timer: nil,
-          # 最近一次零功率热提交之后的事务号：此后没有新事务时，电路种子本身不再推进热提交。
-          thermal_quiet_seq: nil,
-          # 进行中的分步热提交；nil 表示两次提交之间。
-          thermal_run: nil,
-          # 飞行中结构的墙钟飞行驱动（魔法 v2 切片 5，`World.Projectiles`）：人物采样后端（生产为
-          # `WorldServer.Movement.Projectile`；nil 时只求地形、不采样人物）、50 ms 投射物拍的定时器与在途采样任务。
-          projectile_backend:
-            cond do
-              world_profile != nil and not WorldProfile.module_enabled?(world_profile, :magic) ->
-                nil
+          # 缓存容量由Cache维护；二进制GC阈值沿用VM策略，不由缓存预算抬高回收下限。
+          account_mode = CasterAccount.mode(world_profile)
 
-              world_profile != nil and world_profile.kind != :mmo ->
-                Keyword.get(opts, :projectile_backend)
+          state = %{
+            clock: Keyword.get(opts, :clock, {Clock, nil}),
+            # 发给客户端的施放／拟态时刻与 Scene 移动时间回复同一条线（MmoContracts.ServerTime）；测试可注入单调时钟。
+            server_clock: Keyword.get(opts, :server_clock, {MmoContracts.ServerTime, nil}),
+            circuit_component_limit: VoxelRegion.World.CircuitAdmission.configure(opts),
+            world_profile: world_profile,
+            world_id:
+              if(world_profile != nil,
+                do: world_profile.world_id,
+                else: Keyword.get(opts, :world_id, "qinglan")
+              ),
+            voxel_edit_guard_fn:
+              if(
+                world_profile != nil and
+                  not WorldProfile.module_enabled?(world_profile, :sovereignty),
+                do: nil,
+                else:
+                  Keyword.get(
+                    opts,
+                    :voxel_edit_guard_fn,
+                    Application.get_env(:voxel_region, :voxel_edit_guard_fn)
+                  )
+              ),
+            on_voxels_committed_fn:
+              if(
+                world_profile != nil and
+                  not WorldProfile.module_enabled?(world_profile, :sovereignty),
+                do: nil,
+                else:
+                  Keyword.get(
+                    opts,
+                    :on_voxels_committed_fn,
+                    Application.get_env(:voxel_region, :on_voxels_committed_fn)
+                  )
+              ),
+            source: source,
+            source_state: source_state,
+            cv: cv,
+            # 本 World 实例的 singleflight 作用域与按区域内容失效递增的版本号（SSOT：Payloads.cache_delete/2）。
+            coalesce_id: make_ref(),
+            payload_epoch: %{},
+            decoded: %{},
+            decoded_lru: DecodedCache.new(decoded_limit),
+            region_bases: %{},
+            snapshots: MapSet.new(),
+            cache: Cache.new(cache_limit),
+            served_headers: %{},
+            overlay: %{},
+            refined: %{},
+            # refined 的派生索引（部件 => 宏格、L0 区域 => 该区 refined 子表），由 Canonical.put_refined/3 随 refined 维护，不持久化。
+            refined_owners: %{},
+            refined_regions: %{},
+            refined_region_owners: %{},
+            attachments: %{},
+            # attachments 的派生索引（L0 区域 => 锚点在该区的槽 / 附件 id 计数），由 Canonical.put_attachments/drop_attachments 维护，不持久化。
+            attachment_regions: %{},
+            attachment_region_aids: %{},
+            attachment_serial: 0,
+            attachment_owners: %{},
+            # Global system: finite quantity is canonical state, never reconstructed from rendering.
+            liquid_units: %{},
+            # liquid_units 的派生索引（L0 区域 => 该区数量子表），由 Canonical.put_liquid/2 维护，不持久化。
+            liquid_regions: %{},
+            liquid_active: MapSet.new(),
+            # 已核对过没有待接纳液体格的区域载荷字节（Liquids.adopt_liquid_sources/2 的派生备忘，不持久化）。
+            liquid_adopted: %{},
+            liquid_falls: %{},
+            liquid_timer: nil,
+            # 下一未完成液体自然步的单调到期毫秒；等待装页/写回不清除。
+            liquid_due: nil,
+            # Test-only first-slice domain; the demo supplies its closed experimental bounds.
+            liquid_bounds:
+              if(
+                world_profile != nil and not WorldProfile.module_enabled?(world_profile, :liquid),
+                do: nil,
+                else:
+                  Keyword.get(
+                    opts,
+                    :liquid_bounds,
+                    Application.get_env(:voxel_region, :liquid_bounds)
+                  )
+              ),
+            damage: %{},
+            epochs: %{},
+            tool_sessions: %{},
+            thermal: Catalogs.load_thermal_environment(opts),
+            thermal_work: ThermalWork.new(),
+            # 下一未完成热自然步的单调到期毫秒；只有自然稳态才清除，等待不重置。
+            thermal_due: nil,
+            # 待到期节拍的定时器；nil 表示没有（休眠，或进行中的提交完成时再排）。
+            thermal_timer: nil,
+            # 最近一次零功率热提交之后的事务号：此后没有新事务时，电路种子本身不再推进热提交。
+            thermal_quiet_seq: nil,
+            # 进行中的分步热提交；nil 表示两次提交之间。
+            thermal_run: nil,
+            # 飞行中结构的墙钟飞行驱动（魔法 v2 切片 5，`World.Projectiles`）：人物采样后端（生产为
+            # `WorldServer.Movement.Projectile`；nil 时只求地形、不采样人物）、50 ms 投射物拍的定时器与在途采样任务。
+            projectile_backend:
+              cond do
+                world_profile != nil and not WorldProfile.module_enabled?(world_profile, :magic) ->
+                  nil
 
-              true ->
-                Keyword.get(
-                  opts,
-                  :projectile_backend,
-                  Application.get_env(:voxel_region, :projectile_backend)
-                )
-            end,
-          projectile_timer: nil,
-          projectile_task: nil,
-          material_balances: %{},
-          # 余额单位为 mJ。共享账户只在回合内展开，本地账户随日志和检查点持久化。
-          caster_mode: CasterAccount.mode(world_profile),
-          caster_snapshot: %{},
-          caster_energy: %{},
-          caster_entries: %{},
-          # 灵炁场 S1（`VoxelRegion.AnimaField`）：偏离静息的宏格记录（cell => %{a_j, at_us}）是权威真值，按 16³ 子块进页、随日志／检查点持久化；
-          # 场账（field_taken_mj / field_loss_radiated_mj / field_background_j）进全局行。没有记录的格即静息量。
-          anima: %{},
-          anima_ledger: %{},
-          # Scene 每秒报来的施法者相干度系数（cid => {identity, factor}）；identity 只界定派生状态推送的去重范围。
-          # 相干度 = 目录相干度 × 它（`coherence/2`）；派生、不持久化，未报过按 1.0。
-          caster_coherence: %{},
-          # 在线施法者的最新 0x83 推送目标（cid => {gate, identity}），供灵炁场自然吐纳及时推送客户端；派生、不持久化。
-          caster_recipients: %{},
-          # 上报 body_coherence 的 Player 进程监视器（cid => {pid, monitor}），保证平衡态 NPC / Ready 前崩溃也能清理且不误伤新会话。
-          caster_monitors: %{},
-          # 灵炁场自然吐纳上次结算时刻（cid => server_us），控制 5 s 提交节流；派生、不持久化。
-          passive_anima_at: %{},
-          # 身体闭环 H2：死亡掉落概率（用户 2026-09-27 定：先留接口、不掉任何东西，默认 0；`death_drop/3`）。
-          death_drop_probability: Keyword.get(opts, :death_drop_probability, 0.0),
-          # 施法间隔会话（按 Player 进程，断开即忘，不持久化），与工具会话同一 GCRA。
-          spell_sessions: %{},
-          # 施放前摇（Voxim Docs/Magic.md §13.6）：待施放（cid => 广播记录、调用方与开始时捕获的施法者、
-          # 意图、程序、报价），每施法者至多一条；不持久化，冷重启即丢（未扣能）。
-          pending_casts: %{},
-          volleys: %{},
-          # 报价限频（决策稿 P7）：cid => 最近 1 s 内已接纳报价的 World 单调时刻（ms），每施法者至多目录限额个；不持久化。
-          quote_admissions: %{},
-          # 魔法 v2 切片 7：在场的玩家施法者（cid => %{pid, monitor}），只由 Scene 推送（`caster_presence/3`），World 监视推送者，
-          # 进程退出即移出；派生、不持久化（`World.MagicAdmission`）。
-          magic_presence: %{},
-          # 魔法增量 4：Scene 每秒报来的身体接触（cid => 几何、皮肤温度与本次接触边），派生、不持久化；
-          # 过期（2.5 s 未续报）即丢。身体真值在 Scene（SceneServer.Body）。
-          bodies: %{},
-          # 动量切片 3c（C4）：已向 canonical 订阅者与 Replica 发布的静止接触结构碰撞体快照，派生、不持久化。
-          published_contact_solids: %{},
-          magic: Catalogs.load_magic(opts),
-          material_supplies: %{},
-          # 物品堆叠余额（{cid, {item_id, normalized_slots}} => count）；随角色实体行持久化。
-          item_balances: %{},
-          equipped_loadouts: %{},
-          equipment_gates: %{},
-          # 角色施法冷却只在当前 World 的单调时钟内有效。
-          prospect_ready_at: %{},
-          # 蓝图商业授权表（prefab_id => %{owner, mode, price, holders}）；离线沙盒本地状态。
-          prefab_licenses: %{},
-          # PG 桥接回合标志：为 true 时不向 voxel_overlay_log 落盘已外迁角色资产字段。
-          external_character_assets: false,
-          # 只测试 GM 工具开关（World.Gm）：部署显式开启才为 true；不持久化。
-          gm_tools: Keyword.get(opts, :gm_tools, VoxelRegion.World.Gm.enabled?()),
-          # 合成账（R8-04）：材料 => 合成造成的累计净单位变化；随日志／检查点持久化。
-          craft_ledger: %{},
-          # 食物账（身体闭环 H1）：材料 => 被吃掉的累计单位（物质离开世界进入身体）；随日志／检查点持久化。
-          food_ledger: %{},
-          food_receipts: %{},
-          # 溯源：花材料放下的 macro 格 => 放置者 cid。作者入口写的格、天然地形、液体流动改的格都无主；格一被别的编辑改动就清掉。
-          placed_by: %{},
-          macro_owners: %{},
-          # macro_owners 的派生索引（L0 区域 => 该区子表 / 归属计数、归属 => 宏格），由 Canonical.put_macro_owner/3 维护，不持久化。
-          macro_owner_regions: %{},
-          macro_region_owners: %{},
-          macro_owner_cells: %{},
-          # 受保护区域（全局系统）：唯一真值，随日志/检查点持久化；物理边界与意图许可都只读它。
-          protection: Protection.new(),
-          # 可选世界级认领准入策略（F4 浮空岛主城禁认领半径 / 限公会成员认领；主世界默认 nil 不限制）。
-          claim_policy:
-            if(
-              world_profile != nil and
-                not WorldProfile.module_enabled?(world_profile, :sovereignty),
-              do: nil,
-              else: Keyword.get(opts, :claim_policy)
-            ),
-          # 传送信标（全局系统）：信标记录与角色调谐，随日志/检查点持久化（World.Beacons）。
-          beacons: %{},
-          beacon_attunements: %{},
-          # 物理服务锚点（全局系统 Hello 69）：市集行情台、冒险者委托板等物理载体记录，随日志/检查点持久化。
-          service_anchors: %{},
-          service_anchor_subs: %{},
-          # 开发期部署开关：全员视为已调谐全部信标；不持久化。
-          beacons_all_attuned:
-            Keyword.get(opts, :beacons_all_attuned, VoxelRegion.World.Beacons.all_attuned?()),
-          # 认领工具的待定第一角（玩家适配）：按 Player 进程保存，断开即忘，不持久化。
-          claim_corners: %{},
-          phase_inventory: %{},
-          material_units_per_micro: 1,
-          build_sessions: %{},
-          production_materials:
-            Keyword.get(
-              opts,
-              :production_materials,
-              Application.get_env(:voxel_region, :production_materials, [])
-            ),
-          properties: Catalogs.load_properties(opts),
-          structure: %{},
-          instances: %{},
-          prefab_dir: Path.join(world_dir, "prefabs"),
-          published: published,
-          system_prefab_ids: system_ids,
-          system_prefab_roots: system_roots,
-          prefabs: prefabs,
-          fine_source: if(source != VoxelRegion.FloatingIslandStore and Enum.any?(Prefab.Fine.ids(), &MapSet.member?(system_ids, &1)), do: Prefab.Fine.source_digest()),
-          mechanisms: %{},
-          mechanism_ledger: %{},
-          mechanism_subs: %{},
-          mechanism_sessions: %{},
-          mechanism_frame: 0,
-          mechanism_due: nil,
-          prefab_requests: %{},
-          prefab_source_bytes: 0,
-          overlay_regions: %{},
-          # 页索引与攒下的脏单元（M2a，`World.Pages`），派生、不持久化。
-          pages: VoxelRegion.World.Pages.new(),
-          page_dirty: MapSet.new(),
-          # 本笔写入口碰过的身份（覆盖页集合按根重算，`Pages.remember/2` 取走）。
-          owners_touched: MapSet.new(),
-          # 驻留集（`:all`为全量迁移哨兵）、持久页索引（唯一写者维护）、P1退休推进的页代数及装页任务；有限观察不改变活动资格。
-          resident: :all,
-          persisted_pages: nil,
-          retire_epoch: 0,
-          page_load: VoxelRegion.World.PageLoad.new(),
-          residency: Residency.new(opts),
-          # structure 的 `(level, L0 页)` 片段索引、L1–L5 树冠片段与附件 id 的区域计数（M2b 派生，可由驻留真值重算）。
-          structure_pages: %{},
-          canopy: %{},
-          aid_regions: %{},
-          seq: 0,
-          interaction_history: [],
-          interaction_floor: 0,
-          entries: %{},
-          # 只供离线粗层重建（`CoarseRebuild`）沿用旧检查点函数；在线持久化走页表切点（`page_store`）。
-          checkpoint_timer: nil,
-          checkpoints: 0,
-          # M2a 页表切点与写回进程（`World.PageCut`）；`published` 由恢复路径填。
-          page_store: VoxelRegion.World.PageCut.new(nil, opts),
-          entry_regions: %{},
-          subs: %{},
-          canonical_subs: %{},
-          canonical_feeds: %{},
-          canonical_snapshots: %{},
-          canonical_deltas: [],
-          # 仅 World 可写的受保护 ETS 表：一次性交接窗口冻结视图给 CanonicalFeed，消除多轮 GenServer.call 邮箱排队。
-          snapshot_ets: :ets.new(:voxel_world_snapshots, [:set, :protected, read_concurrency: true]),
-          simulation_windows: %{},
-          # 只存本轮依赖ready的不可变输入；冷请求仍在PageLoad，不阻塞无关ready输入。
-          input_ready: :queue.new(),
-          input_current: nil,
-          input_scheduled: false,
-          shard_id: shard_id,
-          shard_bounds: shard_bounds,
-          max_sync_level:
-            Keyword.get(opts, :max_sync_level, if(shard_bounds != nil, do: 3, else: @max_level)),
-          coarse_aggregator: Keyword.get(opts, :coarse_aggregator),
-          halo: VoxelRegion.World.Halo.new(opts),
-          log: {log, open_log_handle(log, world_dir, cv, shard_id, shard_bounds)}
-        }
+                world_profile != nil and world_profile.kind != :mmo ->
+                  Keyword.get(opts, :projectile_backend)
 
-        {:ok, state |> restore_pages() |> enforce_profile_modules()}
+                true ->
+                  Keyword.get(
+                    opts,
+                    :projectile_backend,
+                    Application.get_env(:voxel_region, :projectile_backend)
+                  )
+              end,
+            projectile_timer: nil,
+            projectile_task: nil,
+            material_balances: %{},
+            # 余额单位为 mJ。共享账户只在回合内展开，本地账户随日志和检查点持久化。
+            caster_mode: account_mode,
+            caster_snapshot: %{},
+            caster_energy: %{},
+            caster_entries: %{},
+            # 灵炁场 S1（`VoxelRegion.AnimaField`）：偏离静息的宏格记录（cell => %{a_j, at_us}）是权威真值，按 16³ 子块进页、随日志／检查点持久化；
+            # 场账（field_taken_mj / field_loss_radiated_mj / field_background_j）进全局行。没有记录的格即静息量。
+            anima: %{},
+            anima_ledger: %{},
+            # Scene 每秒报来的施法者相干度系数（cid => {identity, factor}）；identity 只界定派生状态推送的去重范围。
+            # 相干度 = 目录相干度 × 它（`coherence/2`）；派生、不持久化，未报过按 1.0。
+            caster_coherence: %{},
+            # 在线施法者的最新 0x83 推送目标（cid => {gate, identity}），供灵炁场自然吐纳及时推送客户端；派生、不持久化。
+            caster_recipients: %{},
+            # 上报 body_coherence 的 Player 进程监视器（cid => {pid, monitor}），保证平衡态 NPC / Ready 前崩溃也能清理且不误伤新会话。
+            caster_monitors: %{},
+            # 灵炁场自然吐纳上次结算时刻（cid => server_us），控制 5 s 提交节流；派生、不持久化。
+            passive_anima_at: %{},
+            # 身体闭环 H2：死亡掉落概率（用户 2026-09-27 定：先留接口、不掉任何东西，默认 0；`death_drop/3`）。
+            death_drop_probability: Keyword.get(opts, :death_drop_probability, 0.0),
+            # 施法间隔会话（按 Player 进程，断开即忘，不持久化），与工具会话同一 GCRA。
+            spell_sessions: %{},
+            # 施放前摇（Voxim Docs/Magic.md §13.6）：待施放（cid => 广播记录、调用方与开始时捕获的施法者、
+            # 意图、程序、报价），每施法者至多一条；不持久化，冷重启即丢（未扣能）。
+            pending_casts: %{},
+            volleys: %{},
+            # 报价限频（决策稿 P7）：cid => 最近 1 s 内已接纳报价的 World 单调时刻（ms），每施法者至多目录限额个；不持久化。
+            quote_admissions: %{},
+            # 魔法 v2 切片 7：在场的玩家施法者（cid => %{pid, monitor}），只由 Scene 推送（`caster_presence/3`），World 监视推送者，
+            # 进程退出即移出；派生、不持久化（`World.MagicAdmission`）。
+            magic_presence: %{},
+            # 魔法增量 4：Scene 每秒报来的身体接触（cid => 几何、皮肤温度与本次接触边），派生、不持久化；
+            # 过期（2.5 s 未续报）即丢。身体真值在 Scene（SceneServer.Body）。
+            bodies: %{},
+            # 动量切片 3c（C4）：已向 canonical 订阅者与 Replica 发布的静止接触结构碰撞体快照，派生、不持久化。
+            published_contact_solids: %{},
+            magic: Catalogs.load_magic(opts),
+            material_supplies: %{},
+            # 物品堆叠余额（{cid, {item_id, normalized_slots}} => count）；随角色实体行持久化。
+            item_balances: %{},
+            equipped_loadouts: %{},
+            equipment_gates: %{},
+            # 角色施法冷却只在当前 World 的单调时钟内有效。
+            prospect_ready_at: %{},
+            # 蓝图商业授权表（prefab_id => %{owner, mode, price, holders}）；离线沙盒本地状态。
+            prefab_licenses: %{},
+            # PG 桥接回合标志：为 true 时不向 voxel_overlay_log 落盘已外迁角色资产字段。
+            # 模式在启动时固定，连接退出时禁止切换到本地空账。
+            character_mode: account_mode,
+            character_ctx: nil,
+            external_character_assets: false,
+            # 只测试 GM 工具开关（World.Gm）：部署显式开启才为 true；不持久化。
+            gm_tools: Keyword.get(opts, :gm_tools, VoxelRegion.World.Gm.enabled?()),
+            # 合成账（R8-04）：材料 => 合成造成的累计净单位变化；随日志／检查点持久化。
+            craft_ledger: %{},
+            # 食物账（身体闭环 H1）：材料 => 被吃掉的累计单位（物质离开世界进入身体）；随日志／检查点持久化。
+            food_ledger: %{},
+            food_receipts: %{},
+            # 溯源：花材料放下的 macro 格 => 放置者 cid。作者入口写的格、天然地形、液体流动改的格都无主；格一被别的编辑改动就清掉。
+            placed_by: %{},
+            macro_owners: %{},
+            # macro_owners 的派生索引（L0 区域 => 该区子表 / 归属计数、归属 => 宏格），由 Canonical.put_macro_owner/3 维护，不持久化。
+            macro_owner_regions: %{},
+            macro_region_owners: %{},
+            macro_owner_cells: %{},
+            # 受保护区域（全局系统）：唯一真值，随日志/检查点持久化；物理边界与意图许可都只读它。
+            protection: Protection.new(),
+            # 可选世界级认领准入策略（F4 浮空岛主城禁认领半径 / 限公会成员认领；主世界默认 nil 不限制）。
+            claim_policy:
+              if(
+                world_profile != nil and
+                  not WorldProfile.module_enabled?(world_profile, :sovereignty),
+                do: nil,
+                else: Keyword.get(opts, :claim_policy)
+              ),
+            # 传送信标（全局系统）：信标记录与角色调谐，随日志/检查点持久化（World.Beacons）。
+            beacons: %{},
+            beacon_attunements: %{},
+            # 物理服务锚点（全局系统 Hello 69）：市集行情台、冒险者委托板等物理载体记录，随日志/检查点持久化。
+            service_anchors: %{},
+            service_anchor_subs: %{},
+            # 开发期部署开关：全员视为已调谐全部信标；不持久化。
+            beacons_all_attuned:
+              Keyword.get(opts, :beacons_all_attuned, VoxelRegion.World.Beacons.all_attuned?()),
+            # 认领工具的待定第一角（玩家适配）：按 Player 进程保存，断开即忘，不持久化。
+            claim_corners: %{},
+            phase_inventory: %{},
+            material_units_per_micro: 1,
+            build_sessions: %{},
+            production_materials:
+              Keyword.get(
+                opts,
+                :production_materials,
+                Application.get_env(:voxel_region, :production_materials, [])
+              ),
+            properties: Catalogs.load_properties(opts),
+            structure: %{},
+            instances: %{},
+            prefab_dir: Path.join(world_dir, "prefabs"),
+            published: published,
+            system_prefab_ids: system_ids,
+            system_prefab_roots: system_roots,
+            prefabs: prefabs,
+            fine_source:
+              if(
+                source != VoxelRegion.FloatingIslandStore and
+                  Enum.any?(Prefab.Fine.ids(), &MapSet.member?(system_ids, &1)),
+                do: Prefab.Fine.source_digest()
+              ),
+            mechanisms: %{},
+            mechanism_ledger: %{},
+            mechanism_subs: %{},
+            mechanism_sessions: %{},
+            mechanism_frame: 0,
+            mechanism_due: nil,
+            prefab_requests: %{},
+            prefab_source_bytes: 0,
+            overlay_regions: %{},
+            # 页索引与攒下的脏单元（M2a，`World.Pages`），派生、不持久化。
+            pages: VoxelRegion.World.Pages.new(),
+            page_dirty: MapSet.new(),
+            # 本笔写入口碰过的身份（覆盖页集合按根重算，`Pages.remember/2` 取走）。
+            owners_touched: MapSet.new(),
+            # 驻留集（`:all`为全量迁移哨兵）、持久页索引（唯一写者维护）、P1退休推进的页代数及装页任务；有限观察不改变活动资格。
+            resident: :all,
+            persisted_pages: nil,
+            retire_epoch: 0,
+            page_load: VoxelRegion.World.PageLoad.new(),
+            residency: Residency.new(opts),
+            # structure 的 `(level, L0 页)` 片段索引、L1–L5 树冠片段与附件 id 的区域计数（M2b 派生，可由驻留真值重算）。
+            structure_pages: %{},
+            canopy: %{},
+            aid_regions: %{},
+            seq: 0,
+            interaction_history: [],
+            interaction_floor: 0,
+            entries: %{},
+            # 只供离线粗层重建（`CoarseRebuild`）沿用旧检查点函数；在线持久化走页表切点（`page_store`）。
+            checkpoint_timer: nil,
+            checkpoints: 0,
+            # M2a 页表切点与写回进程（`World.PageCut`）；`published` 由恢复路径填。
+            page_store: VoxelRegion.World.PageCut.new(nil, opts),
+            entry_regions: %{},
+            subs: %{},
+            canonical_subs: %{},
+            canonical_feeds: %{},
+            canonical_snapshots: %{},
+            canonical_deltas: [],
+            # 仅 World 可写的受保护 ETS 表：一次性交接窗口冻结视图给 CanonicalFeed，消除多轮 GenServer.call 邮箱排队。
+            snapshot_ets:
+              :ets.new(:voxel_world_snapshots, [:set, :protected, read_concurrency: true]),
+            simulation_windows: %{},
+            # 只存本轮依赖ready的不可变输入；冷请求仍在PageLoad，不阻塞无关ready输入。
+            input_ready: :queue.new(),
+            input_current: nil,
+            input_scheduled: false,
+            shard_id: shard_id,
+            shard_bounds: shard_bounds,
+            max_sync_level:
+              Keyword.get(opts, :max_sync_level, if(shard_bounds != nil, do: 3, else: @max_level)),
+            coarse_aggregator: Keyword.get(opts, :coarse_aggregator),
+            halo: VoxelRegion.World.Halo.new(opts),
+            log: {log, open_log_handle(log, world_dir, cv, shard_id, shard_bounds)}
+          }
 
-      {:error, :no_world} ->
-        {:stop, {:no_world, Keyword.get(opts, :root)}}
+          {:ok,
+           state |> restore_pages() |> CharacterBridge.clear_assets() |> enforce_profile_modules()}
 
-      {:error, reason} ->
-        {:stop, {:source_open_failed, reason}}
+        {:error, :no_world} ->
+          {:stop, {:no_world, Keyword.get(opts, :root)}}
+
+        {:error, reason} ->
+          {:stop, {:source_open_failed, reason}}
       end
     else
       {:error, {:invalid_shard_bounds, reason}} ->
@@ -2073,8 +2115,8 @@ defmodule VoxelRegion.World do
         state =
           if state.world_profile != nil and
                not WorldProfile.module_enabled?(state.world_profile, :mechanisms),
-            do: state,
-            else: Mechanisms.restore(state)
+             do: state,
+             else: Mechanisms.restore(state)
 
         state =
           if state.seq == 0,
@@ -2083,11 +2125,17 @@ defmodule VoxelRegion.World do
 
         # 已有余额必须显式迁移，不能把旧整数静默解释成新量子。
         true = state.material_units_per_micro == Damage.material_units(state.properties)
+
         if state.fine_source do
           for id <- Prefab.Fine.ids(), Map.has_key?(state.prefabs, id) do
-            {:ok, _} = VoxelRegion.World.Fine.quantities(state.prefabs[id].summary.fine, state.material_units_per_micro)
+            {:ok, _} =
+              VoxelRegion.World.Fine.quantities(
+                state.prefabs[id].summary.fine,
+                state.material_units_per_micro
+              )
           end
         end
+
         state = Catalogs.restore_damage_catalog(state)
 
         unless Catalogs.items_compatible?(state.item_balances, state.properties),
@@ -2115,11 +2163,20 @@ defmodule VoxelRegion.World do
 
         # 首次 Fine 写入前发布格式门，旧程序即使只见日志后缀也无法打开此世界。
         state =
-          if state.fine_source && is_nil(state.page_store.published) && elem(state.log, 0) != OverlayLog.Ephemeral do
+          if state.fine_source && is_nil(state.page_store.published) &&
+               elem(state.log, 0) != OverlayLog.Ephemeral do
             units = VoxelRegion.World.Pages.with_activity(MapSet.to_list(state.page_dirty))
             VoxelRegion.World.PageCut.publish_now(state)
-            persisted = Enum.into(VoxelRegion.World.Pages.units_pages(state, units), state.persisted_pages)
-            %{state | page_dirty: MapSet.new(), persisted_pages: persisted, page_store: %{state.page_store | published: state.seq, wanted: false}}
+
+            persisted =
+              Enum.into(VoxelRegion.World.Pages.units_pages(state, units), state.persisted_pages)
+
+            %{
+              state
+              | page_dirty: MapSet.new(),
+                persisted_pages: persisted,
+                page_store: %{state.page_store | published: state.seq, wanted: false}
+            }
           else
             state
           end
@@ -2373,19 +2430,8 @@ defmodule VoxelRegion.World do
            Thermal.flush(state, if(is_tuple(message), do: elem(message, 0), else: message))
          )
 
-  defp call({:with_character_ctx, cid, ctx, inner}, from, state) do
-    hydrated = CharacterBridge.hydrate_state(state, cid, ctx)
-
-    case call(inner, from, hydrated) do
-      {:reply, reply, next} ->
-        deltas = CharacterBridge.extract_deltas(hydrated, next, cid)
-        stripped = CharacterBridge.strip_character(next, cid)
-        {:reply, {:character_ctx_reply, reply, stripped.seq, deltas}, stripped}
-
-      {:noreply, next} ->
-        {:noreply, CharacterBridge.strip_character(next, cid)}
-    end
-  end
+  defp call({:with_character_ctx, cid, :current, inner}, from, state),
+    do: CharacterBridge.run(state, cid, &call(inner, from, &1))
 
   defp call({:page_need, keys, exact, ids}, _from, state) do
     {reply, state} = VoxelRegion.World.PageLoad.resolve_need(state, keys, exact, ids)
@@ -2471,7 +2517,11 @@ defmodule VoxelRegion.World do
     {:reply, reply, next}
   end
 
-  defp call({:halo_liquid_transfer_send, peer, flux_id, from_cell, to_cell, material, units}, _from, state) do
+  defp call(
+         {:halo_liquid_transfer_send, peer, flux_id, from_cell, to_cell, material, units},
+         _from,
+         state
+       ) do
     {reply, next} =
       VoxelRegion.World.Halo.send_liquid_transfer(
         state,
@@ -2496,6 +2546,7 @@ defmodule VoxelRegion.World do
 
     {:reply, reply, next}
   end
+
   defp call(:residency_status, _from, state), do: {:reply, Residency.observe(state), state}
 
   defp call(:maintain_residency, _from, state) do
@@ -2641,7 +2692,11 @@ defmodule VoxelRegion.World do
 
     case Liquids.adopt_liquid_regions(state, liquid_regions(keys)) do
       {:pages_missing, missing_coarse, committed} ->
-        defer_input(committed, {:call, {:prepared_intent, needs, message, decoded}, from}, missing_coarse)
+        defer_input(
+          committed,
+          {:call, {:prepared_intent, needs, message, decoded}, from},
+          missing_coarse
+        )
 
       {:error, reason, committed} ->
         {:reply, {:error, reason}, committed}
@@ -2652,7 +2707,12 @@ defmodule VoxelRegion.World do
   end
 
   defp call({:publish_properties, catalog}, _, state) do
-    if Catalogs.publish_compatible?(state, catalog) do
+    view = CharacterBridge.catalog_view(state)
+
+    if Enum.all?(view.phase_inventory, fn {{_, m}, _} ->
+         state.properties != nil and Map.has_key?(state.properties.materials, m) and
+           Map.has_key?(catalog.materials, m)
+       end) and Catalogs.publish_compatible?(view, catalog) do
       case Catalogs.publish_property_catalog(state, catalog, state.thermal, state.damage, %{
              attachments: state.attachments,
              slots: [],
@@ -2851,7 +2911,8 @@ defmodule VoxelRegion.World do
         {row, s}
       end)
 
-    balances = Observation.balance_projection(state.material_balances, characters)
+    assets = CharacterBridge.snapshots_for_cids(state, characters)
+    balances = Observation.balance_projection(assets.material_balances, characters)
 
     snapshot = %{
       seq: state.seq,
@@ -2859,6 +2920,8 @@ defmodule VoxelRegion.World do
         if(state.properties, do: Base.encode16(state.properties.digest, case: :lower), else: nil),
       capacity_units: Canonical.liquid_capacity(state),
       material_balances: balances,
+      phase_inventory:
+        Map.filter(assets.phase_inventory, fn {{cid, _}, _} -> cid in characters end),
       craft_ledger: state.craft_ledger,
       food_ledger: state.food_ledger,
       probe_occupancy: occupancy
@@ -2871,14 +2934,15 @@ defmodule VoxelRegion.World do
     in_box = &VoxelRegion.PropertyObservation.contains?(&1, box)
     state = Observation.prepare_component_cache(state, box)
     properties = Observation.property_snapshot(state, box)
+    assets = CharacterBridge.snapshots_for_cids(state, characters)
 
     snapshot =
       Map.merge(properties, %{
         seq: state.seq,
-        material_balances: Observation.balance_projection(state.material_balances, characters),
+        material_balances: Observation.balance_projection(assets.material_balances, characters),
         liquid_quantities: Map.filter(state.liquid_units, fn {cell, _} -> in_box.(cell) end),
         phase_inventory:
-          Map.filter(state.phase_inventory, fn {{cid, _}, _} -> cid in characters end),
+          Map.filter(assets.phase_inventory, fn {{cid, _}, _} -> cid in characters end),
         thermal_accounting: Observation.thermal_accounting(state.thermal, in_box),
         anima_accounting: Observation.anima_accounting(state, in_box)
       })
@@ -3066,7 +3130,11 @@ defmodule VoxelRegion.World do
     previous = VoxelRegion.World.Tools.tool_session(state, actor.player, request.tool_id)
     interval = ceil(tool["interval_seconds"] * 1_000_000)
     # 同一工具和地形攻击共用 GCRA，不能交替打人／挖地规避频率。
-    with {:ok, scale} <- if(request.action == 0, do: {:ok, 1.0}, else: Items.combat_impact_scale(state, actor, request.tool_id)),
+    with {:ok, scale} <-
+           if(request.action == 0,
+             do: {:ok, 1.0},
+             else: Items.combat_impact_scale(state, actor, request.tool_id)
+           ),
          true <- distance <= tool["range_macro"],
          {false, _} <-
            VoxelRegion.World.Tools.body_occluded?(state, actor.eye, request.direction, distance),
@@ -3098,10 +3166,13 @@ defmodule VoxelRegion.World do
     end
   end
 
-  defp call({:material_balances, cid}, _, state),
-    do:
-      {:reply, Enum.map(state.production_materials, &Production.balance_state(state, cid, &1)),
-       state}
+  defp call({:material_balances, cid}, _, state) do
+    assets = CharacterBridge.snapshots_for_cids(state, [cid])
+    view = %{state | material_balances: assets.material_balances}
+
+    {:reply, Enum.map(state.production_materials, &Production.balance_state(view, cid, &1)),
+     state}
+  end
 
   defp call({:production_options, cid}, _, state),
     do: {:reply, Production.feasible(state, cid), state}
@@ -3118,8 +3189,11 @@ defmodule VoxelRegion.World do
     key = {cid, supply_id}
 
     case Map.fetch(state.material_supplies, key) do
-      {:ok, receipt} ->
+      {:ok, %{quantities: ^quantities} = receipt} ->
         {:reply, {:ok, receipt.seq}, state}
+
+      {:ok, _} ->
+        {:reply, {:error, :material_supply_conflict}, state}
 
       :error ->
         valid =
@@ -3131,7 +3205,7 @@ defmodule VoxelRegion.World do
             end)
 
         if valid do
-          Production.supply_materials(state, key, quantities)
+          CharacterBridge.run(state, cid, &Production.supply_materials(&1, key, quantities))
         else
           {:reply, {:error, :invalid_material_supply}, state}
         end
@@ -3267,7 +3341,9 @@ defmodule VoxelRegion.World do
     case Canonical.foot_target(state, %{feet: local_feet}) do
       {:ok, foot, state} ->
         writable =
-          Access.writable?(Access.character_principal(actor), state.protection, [Damage.macro(foot)])
+          Access.writable?(Access.character_principal(actor), state.protection, [
+            Damage.macro(foot)
+          ])
 
         {:reply, {:ok, %{material: foot.material, writable: writable}}, state}
 
@@ -3349,13 +3425,20 @@ defmodule VoxelRegion.World do
 
   defp call({:publish_prefabs, {catalog, ids, roots}}, _from, state) do
     cond do
-      Enum.any?(Map.keys(catalog), &Prefab.Fine.official?/1) -> {:reply,{:error,:fine_unsupported},state}
+      Enum.any?(Map.keys(catalog), &Prefab.Fine.official?/1) ->
+        {:reply, {:error, :fine_unsupported}, state}
+
       Enum.any?(state.published, &MapSet.member?(ids, &1.id)) ->
-      {:reply, {:error, :prefab_source_conflict}, state}
-      true -> {:reply, :ok,
-       %{state | prefabs: Map.merge(state.prefabs, catalog),
-         system_prefab_ids: MapSet.union(state.system_prefab_ids, ids),
-         system_prefab_roots: roots}}
+        {:reply, {:error, :prefab_source_conflict}, state}
+
+      true ->
+        {:reply, :ok,
+         %{
+           state
+           | prefabs: Map.merge(state.prefabs, catalog),
+             system_prefab_ids: MapSet.union(state.system_prefab_ids, ids),
+             system_prefab_roots: roots
+         }}
     end
   end
 
@@ -3397,13 +3480,15 @@ defmodule VoxelRegion.World do
   defp call(:property_catalog_bytes, _, %{properties: nil} = state),
     do: {:reply, {:error, :property_catalog_unavailable}, state}
 
-  defp call(:property_catalog_bytes, _, state), do: {:reply, {:ok, state.properties.raw_bytes}, state}
+  defp call(:property_catalog_bytes, _, state),
+    do: {:reply, {:ok, state.properties.raw_bytes}, state}
 
   defp call(:material_catalog, _, state), do: {:reply, state.properties, state}
 
   defp call({:publish_prefab, actor, {id, bytes, geometry}, name}, _, state) do
     with {:ok, actor} <- Tools.current_actor(actor),
-         true <- not MapSet.member?(state.system_prefab_ids, id) or {:error, :system_prefab_immutable},
+         true <-
+           not MapSet.member?(state.system_prefab_ids, id) or {:error, :system_prefab_immutable},
          :ok <- Mechanisms.validate(state, geometry),
          {:ok, cache} <- Cache.put(state.cache, {:prefab, id}, bytes, id),
          {:ok, published} <- Prefabs.persist_prefab(state, actor.cid, name, id, bytes) do
@@ -3444,8 +3529,12 @@ defmodule VoxelRegion.World do
     {:reply, result, state}
   end
 
-  defp call({:place_prefab, _id, anchor, orientation, %{summary: %{fine: _}}=geometry}, _from,state),
-    do: VoxelRegion.World.Fine.place(state,geometry,anchor,orientation,:author)
+  defp call(
+         {:place_prefab, _id, anchor, orientation, %{summary: %{fine: _}} = geometry},
+         _from,
+         state
+       ),
+       do: VoxelRegion.World.Fine.place(state, geometry, anchor, orientation, :author)
 
   defp call({:place_prefab, _id, anchor, orientation, geometry}, _from, state) do
     Prefabs.place_tree(state, state, geometry, anchor, orientation, {0, 0}, 0, [])
@@ -3477,8 +3566,16 @@ defmodule VoxelRegion.World do
                      Prefabs.prefab_intent_cells(state, kind, request, geometry),
                      :character_intent
                    ) do
-              payers = if match?(%{definition: %{mechanism: m}} when is_map(m), geometry), do: [actor.cid], else: []
-              CasterAccount.run(state, payers, &Prefabs.player_prefab(&1, actor, kind, request, geometry))
+              payers =
+                if match?(%{definition: %{mechanism: m}} when is_map(m), geometry),
+                  do: [actor.cid],
+                  else: []
+
+              CasterAccount.run(
+                state,
+                payers,
+                &Prefabs.player_prefab(&1, actor, kind, request, geometry)
+              )
             else
               error -> {:reply, error, state}
             end
@@ -3528,7 +3625,9 @@ defmodule VoxelRegion.World do
 
   defp call({:replace_prefab, target, definition}, _from, state) do
     with {:ok, instance} <- Prefabs.fetch_instance(state, target),
-         true <- not (Map.has_key?(instance, :fine) or Map.has_key?(definition.summary, :fine)) || {:error, :fine_unsupported} do
+         true <-
+           not (Map.has_key?(instance, :fine) or Map.has_key?(definition.summary, :fine)) ||
+             {:error, :fine_unsupported} do
       ids = Prefabs.subtree_ids(state, target)
       cells = Prefabs.subtree_cells(state, ids)
       {next, settlement} = Prefabs.clear_subtree_with_fine(state, ids, cells)
@@ -3639,7 +3738,13 @@ defmodule VoxelRegion.World do
       case job.input do
         input
         when is_tuple(input) and
-               elem(input, 0) in [:coalesce, :encode, :encode_with_bases, :read_source, :decode_and_encode] ->
+               elem(input, 0) in [
+                 :coalesce,
+                 :encode,
+                 :encode_with_bases,
+                 :read_source,
+                 :decode_and_encode
+               ] ->
           VoxelRegion.World.PageLoad.capture_payload(served, token, {item.level, item.region})
 
         _ ->
@@ -3671,9 +3776,10 @@ defmodule VoxelRegion.World do
 
         case key do
           {0, region} ->
-            if MapSet.member?(checked_liquid, region) and Map.has_key?(state.liquid_adopted, region),
-              do: Payloads.mark_liquid_checked(state, region),
-              else: state
+            if MapSet.member?(checked_liquid, region) and
+                 Map.has_key?(state.liquid_adopted, region),
+               do: Payloads.mark_liquid_checked(state, region),
+               else: state
 
           _ ->
             state
@@ -3696,8 +3802,10 @@ defmodule VoxelRegion.World do
 
   defp call({:place_core, principal, coord, material}, _from, state) do
     with :ok <- Access.authorize(principal, :character_intent),
-         true <- (MmoContracts.VoxelMaterialCatalog.valid_id?(material) and
-                   MmoContracts.VoxelMaterialCatalog.blocks_movement?(material)) || {:error, :invalid_material},
+         true <-
+           (MmoContracts.VoxelMaterialCatalog.valid_id?(material) and
+              MmoContracts.VoxelMaterialCatalog.blocks_movement?(material)) ||
+             {:error, :invalid_material},
          :ok <- Access.authorize_cells(principal, state.protection, [coord], :character_intent),
          {:ok, {0, _}, read} <- Canonical.cell_value(state, 0, coord),
          false <- Map.has_key?(read.refined, coord),
@@ -3957,7 +4065,16 @@ defmodule VoxelRegion.World do
     end
   end
 
-  defp call_canonical_snapshot(box, pid, request, include_chunks, opts, checked_liquid, from, state) do
+  defp call_canonical_snapshot(
+         box,
+         pid,
+         request,
+         include_chunks,
+         opts,
+         checked_liquid,
+         from,
+         state
+       ) do
     started = System.monotonic_time(:microsecond)
 
     Logger.info(
@@ -3988,9 +4105,14 @@ defmodule VoxelRegion.World do
           {nil, %{}}
       end
 
-    collision_view = VoxelRegion.World.WindowSnapshot.freeze_view(state, box, collision_opts)
+    collision_view =
+      VoxelRegion.World.WindowSnapshot.freeze_view(state, box, collision_opts)
+      |> Map.put(:food_receipts, CharacterBridge.pending_food(state))
+
     :ets.insert(state.snapshot_ets, {{token, :collision}, collision_view})
-    if property_view != nil, do: :ets.insert(state.snapshot_ets, {{token, :properties}, property_view})
+
+    if property_view != nil,
+      do: :ets.insert(state.snapshot_ets, {{token, :properties}, property_view})
 
     job = %{
       subscriber: pid,
@@ -4003,7 +4125,8 @@ defmodule VoxelRegion.World do
 
     send(
       feed,
-      {:snapshot, token, state.snapshot_ets, request, box, include_chunks, Canonical.liquid_capacity(state), opts}
+      {:snapshot, token, state.snapshot_ets, request, box, include_chunks,
+       Canonical.liquid_capacity(state), opts}
     )
 
     Logger.info(
@@ -4135,19 +4258,8 @@ defmodule VoxelRegion.World do
   end
 
   # 准备中角色可移动。每轮只追加新键，已发现的动态页随原意图重放。
-  defp prepared_action(state, from, {:with_character_ctx, cid, ctx, inner}, needs) do
-    hydrated = CharacterBridge.hydrate_state(state, cid, ctx)
-
-    case prepared_action(hydrated, from, inner, needs) do
-      {:reply, reply, next} ->
-        deltas = CharacterBridge.extract_deltas(hydrated, next, cid)
-        stripped = CharacterBridge.strip_character(next, cid)
-        {:reply, {:character_ctx_reply, reply, stripped.seq, deltas}, stripped}
-
-      {:noreply, next} ->
-        {:noreply, CharacterBridge.strip_character(next, cid)}
-    end
-  end
+  defp prepared_action(state, from, {:with_character_ctx, cid, :current, inner}, needs),
+    do: CharacterBridge.run(state, cid, &prepared_action(&1, from, inner, needs))
 
   defp prepared_action(
          state,
@@ -4287,7 +4399,10 @@ defmodule VoxelRegion.World do
     if state.page_store.level in [:mid, :hard] do
       {:noreply, VoxelRegion.World.PageCut.pause(waiting)}
     else
-      case VoxelRegion.World.PageLoad.request(state, VoxelRegion.World.Closure.needs(state, message)) do
+      case VoxelRegion.World.PageLoad.request(
+             state,
+             VoxelRegion.World.Closure.needs(state, message)
+           ) do
         {:ready, state} -> {:noreply, Mechanisms.tick(state, due)}
         {:loading, next} -> {:noreply, %{next | mechanism_due: nil}}
         {:failed, _, _} -> {:noreply, halt_simulation_io(waiting)}
@@ -4438,6 +4553,7 @@ defmodule VoxelRegion.World do
   # 热内核每步同步回传；后续步从当前 bodies 取节点。迟到的旧 PID 不得摘掉新 Scene 的接触或新会话的施法缓存。
   defp info({:body_detach, cid, pid, ref}, state) do
     state = Volley.cancel(state, cid, :body_detach, pid)
+
     {bodies, detached?} =
       case Map.get(state.bodies, cid) do
         %{pid: ^pid} -> {Thermal.detach_body(state.bodies, cid), true}
@@ -4468,15 +4584,21 @@ defmodule VoxelRegion.World do
     do: info({:body_coherence, cid, nil, factor, gate, identity}, state)
 
   defp info({:body_coherence, cid, pid, factor, gate, identity}, state) do
-    stale_recipient? = case state.caster_recipients[cid] do
-      {_, %{session_epoch: epoch}} when epoch > identity.session_epoch -> true
-      _ -> false
-    end
-    stale? = stale_recipient? or
-      case Map.get(state.caster_coherence, cid) do
-        {%{session_epoch: existing_epoch}, _} when existing_epoch > identity.session_epoch -> true
+    stale_recipient? =
+      case state.caster_recipients[cid] do
+        {_, %{session_epoch: epoch}} when epoch > identity.session_epoch -> true
         _ -> false
       end
+
+    stale? =
+      stale_recipient? or
+        case Map.get(state.caster_coherence, cid) do
+          {%{session_epoch: existing_epoch}, _} when existing_epoch > identity.session_epoch ->
+            true
+
+          _ ->
+            false
+        end
 
     if stale? do
       {:noreply, state}
@@ -4494,7 +4616,11 @@ defmodule VoxelRegion.World do
       }
 
       if changed and is_pid(gate) and state.magic != nil do
-        Casting.publish_caster_state({gate, identity}, 0, Casting.caster_status(CasterAccount.load(state, [cid]), cid))
+        Casting.publish_caster_state(
+          {gate, identity},
+          0,
+          Casting.caster_status(CasterAccount.load(state, [cid]), cid)
+        )
       end
 
       {:noreply, state}
@@ -4514,14 +4640,17 @@ defmodule VoxelRegion.World do
   # 身体闭环 H2：角色死亡（Scene 送来脚位），按 `death_drop/3` 裁决掉落并记账。
   defp info({:body_death, cid, feet}, state) do
     state = Volley.cancel(state, cid, :body_death)
-    {result, state} = Production.death_drop(state, cid, feet)
 
-    Logger.info(
-      "voxel_death_drop " <>
-        Enum.map_join(Map.put(result, :cid, cid), " ", fn {k, v} -> "#{k}=#{inspect(v)}" end)
-    )
+    CharacterBridge.run(state, cid, fn current ->
+      {result, next} = Production.death_drop(current, cid, feet)
 
-    {:noreply, Liquids.schedule_liquid(state)}
+      Logger.info(
+        "voxel_death_drop " <>
+          Enum.map_join(Map.put(result, :cid, cid), " ", fn {k, v} -> "#{k}=#{inspect(v)}" end)
+      )
+
+      {:noreply, Liquids.schedule_liquid(next)}
+    end)
   end
 
   # 全局系统：Player 是唯一前摇/授权 owner，World 仅保存待支付的领域负载。
@@ -4615,13 +4744,17 @@ defmodule VoxelRegion.World do
 
   defp info({:burst_shockwave_result, _id, _target_id, energy_mj, result}, state) do
     accepted? = match?({:ok, receipt} when is_map(receipt), result)
+
     # 显式拒绝（非 map 回执且非瞬态 retry）把对应预留机械能退回环境辐射账并落盘；瞬态 retry 不退款。
     refund? = not accepted? and result != {:retry, :target_unavailable}
 
     state =
       cond do
         accepted? and energy_mj > 0 and state.thermal != nil ->
-          %{state | thermal: Thermal.ledger(state.thermal, :burst_mech_delivered_j, energy_mj / 1000)}
+          %{
+            state
+            | thermal: Thermal.ledger(state.thermal, :burst_mech_delivered_j, energy_mj / 1000)
+          }
 
         refund? and energy_mj > 0 and state.thermal != nil ->
           thermal =
@@ -4653,8 +4786,11 @@ defmodule VoxelRegion.World do
 
   defp info({:volley_moved, cid, pid, key}, state) do
     case state.volleys[cid] do
-      %{pending: %{actor: %{action_key: ^key}}} -> {:noreply, Volley.cancel(state, cid, :moved, pid)}
-      _ -> {:noreply, state}
+      %{pending: %{actor: %{action_key: ^key}}} ->
+        {:noreply, Volley.cancel(state, cid, :moved, pid)}
+
+      _ ->
+        {:noreply, state}
     end
   end
 
@@ -4837,7 +4973,11 @@ defmodule VoxelRegion.World do
   end
 
   defp info({:DOWN, _ref, :process, pid, _reason}, state) do
-    state = %{state | equipment_gates: Map.reject(state.equipment_gates, fn {_, {gate, _}} -> gate == pid end)}
+    state = %{
+      state
+      | equipment_gates: Map.reject(state.equipment_gates, fn {_, {gate, _}} -> gate == pid end)
+    }
+
     state =
       state
       |> Residency.referenced(VoxelRegion.World.PageLoad.preparation_needs(state, pid))
@@ -4845,10 +4985,12 @@ defmodule VoxelRegion.World do
       |> Residency.request()
 
     state = VoxelRegion.World.MagicAdmission.down(state, pid)
+
     state =
       Enum.reduce(state.volleys, state, fn {cid, _}, acc ->
         Volley.cancel(acc, cid, :player_down, pid)
       end)
+
     {windows, changed} = VoxelRegion.World.SimulationWindows.remove(state.simulation_windows, pid)
 
     if changed,
@@ -4872,6 +5014,7 @@ defmodule VoxelRegion.World do
       delete_snapshot_views(state, token)
       GenServer.reply(job.from, {:error, :canonical_feed_down})
     end
+
     if feed = Map.get(state.canonical_feeds, pid), do: Process.exit(feed, :shutdown)
     failed = for {subscriber, feed} <- state.canonical_feeds, feed == pid, do: subscriber
 
@@ -4903,7 +5046,7 @@ defmodule VoxelRegion.World do
     state = %{
       state
       | subs: Map.delete(state.subs, pid),
-        service_anchor_subs: Map.delete(state.service_anchor_subs,pid),
+        service_anchor_subs: Map.delete(state.service_anchor_subs, pid),
         canonical_subs: Map.delete(state.canonical_subs, pid),
         canonical_feeds: Map.delete(state.canonical_feeds, pid),
         tool_sessions: Map.delete(state.tool_sessions, pid),
@@ -4959,7 +5102,8 @@ defmodule VoxelRegion.World do
     do: {:noreply, drive_inputs(%{state | input_scheduled: false})}
 
   defp info({:halo_region_update, from_shard_id, l0_region, cells_map}, state) do
-    {:noreply, VoxelRegion.World.Halo.apply_region_update(state, from_shard_id, l0_region, cells_map)}
+    {:noreply,
+     VoxelRegion.World.Halo.apply_region_update(state, from_shard_id, l0_region, cells_map)}
   end
 
   defp info({:halo_heat_flux, flux_id, target_cell, delta_j, source_temp_k}, state) do
@@ -4970,7 +5114,8 @@ defmodule VoxelRegion.World do
   end
 
   defp info(
-         {:halo_liquid_transfer, flux_id, from_pid, from_cell, to_cell, material, units, enthalpy_j},
+         {:halo_liquid_transfer, flux_id, from_pid, from_cell, to_cell, material, units,
+          enthalpy_j},
          state
        ) do
     next =
@@ -5000,7 +5145,12 @@ defmodule VoxelRegion.World do
 
   defp info(_msg, state), do: {:noreply, state}
 
-  defp apply_burst_voxel_fracture_and_refund(%{properties: nil} = state, _burst, _caster_cid, fallback_mj) do
+  defp apply_burst_voxel_fracture_and_refund(
+         %{properties: nil} = state,
+         _burst,
+         _caster_cid,
+         fallback_mj
+       ) do
     thermal =
       state.thermal
       |> refund_burst_mech_to_radiation(fallback_mj)
@@ -5043,7 +5193,9 @@ defmodule VoxelRegion.World do
         state.thermal
         |> refund_burst_mech_to_radiation(unspent_mj)
         |> then(fn th ->
-          if unspent_mj > 0, do: Thermal.ledger(th, :burst_mech_fallback_j, unspent_mj / 1000), else: th
+          if unspent_mj > 0,
+            do: Thermal.ledger(th, :burst_mech_fallback_j, unspent_mj / 1000),
+            else: th
         end)
 
       {pruned_micros, pruned_fine} =
@@ -5054,12 +5206,16 @@ defmodule VoxelRegion.World do
           blast.dead_fine_bricks
         )
 
-      all_micros = Enum.uniq(Enum.map(blast.dead_micros, & &1.micro) ++ Enum.map(pruned_micros, & &1.micro))
+      all_micros =
+        Enum.uniq(Enum.map(blast.dead_micros, & &1.micro) ++ Enum.map(pruned_micros, & &1.micro))
+
       all_fine = blast.dead_fine_bricks ++ pruned_fine
       macros = Enum.map(blast.dead_macros, &{&1, 0})
 
       next_damage =
-        Enum.reduce(blast.rows, state.damage, fn r, acc -> Map.put(acc, VoxelRegion.Damage.key(r), r) end)
+        Enum.reduce(blast.rows, state.damage, fn r, acc ->
+          Map.put(acc, VoxelRegion.Damage.key(r), r)
+        end)
 
       next_state = %{state | damage: next_damage, thermal: thermal}
 
@@ -5077,7 +5233,10 @@ defmodule VoxelRegion.World do
             committed
 
           {:error, reason} ->
-            Logger.error("voxel_burst_fracture_rejected seq=#{state.seq} reason=#{inspect(reason)}")
+            Logger.error(
+              "voxel_burst_fracture_rejected seq=#{state.seq} reason=#{inspect(reason)}"
+            )
+
             refund_thermal =
               state.thermal
               |> refund_burst_mech_to_radiation(fallback_mj)
@@ -5169,7 +5328,12 @@ defmodule VoxelRegion.World do
     if reason == :normal do
       state = put_in(state.page_load.paused, nil)
       if state.thermal_run, do: send(self(), {:thermal_step, state.thermal_run.ref})
-      state |> Thermal.wake() |> Liquids.schedule_liquid() |> VoxelRegion.World.Projectiles.wake() |> Mechanisms.wake()
+
+      state
+      |> Thermal.wake()
+      |> Liquids.schedule_liquid()
+      |> VoxelRegion.World.Projectiles.wake()
+      |> Mechanisms.wake()
     else
       state |> halt_simulation_io() |> reject_waiting_simulation_inputs(reason)
     end
@@ -5281,6 +5445,8 @@ defmodule VoxelRegion.World do
 
   # 输入分类以实际副作用为准：prepare可能接纳来源液体；余额供给不改变当前物理输入。
   # 显式液体／热步也是到达的输入；缺页时运输原输入，不能只唤醒尚未到期的自然due。
+  defp physical_input?({:with_character_ctx, _, _, inner}), do: physical_input?(inner)
+
   defp physical_input?(message) when message in [:liquid_commit, :thermal_commit], do: true
 
   defp physical_input?({tag, _, %{action: 0}}) when tag in [:tool_intent, :spell_intent],
@@ -5292,7 +5458,13 @@ defmodule VoxelRegion.World do
     tag = elem(message, 0)
 
     tag in ((@commit_calls --
-               [:material_supply, :equipment_change, :consume_item, :set_prefab_license, :grant_prefab_license]) ++
+               [
+                 :material_supply,
+                 :equipment_change,
+                 :consume_item,
+                 :set_prefab_license,
+                 :grant_prefab_license
+               ]) ++
               [
                 :prepare,
                 :adopt_liquid,
@@ -5479,7 +5651,21 @@ defmodule VoxelRegion.World do
 
   defp deliver_result(_input, {:noreply, state}), do: state
 
-  defp defer_input(%{input_current: {:input, context, _}} = state, entry, keys) do
+  defp defer_input(%{input_current: {:input, context, original}} = state, entry, keys) do
+    # 动态缺页由内层发现，重新接纳必须保留角色身份与已准备的来源，不能重放裸消息。
+    entry =
+      case {state.character_ctx, entry} do
+        {%{cid: cid}, {:call, {:prepared_intent, needs, inner, decoded}, from}} ->
+          {:call, {:prepared_intent, needs, {:with_character_ctx, cid, :current, inner}, decoded},
+           from}
+
+        {%{}, _} ->
+          original
+
+        _ ->
+          entry
+      end
+
     input = {:input, %{context | ready_cutoff_ms: nil}, entry}
     {:deferred, VoxelRegion.World.PageLoad.defer(%{state | input_current: nil}, input, keys)}
   end
@@ -5719,7 +5905,11 @@ defmodule VoxelRegion.World do
       end
 
     if legacy do
-      %{state | pages: %{state.pages | legacy_world_state: false}, page_store: %{state.page_store | wanted: true}}
+      %{
+        state
+        | pages: %{state.pages | legacy_world_state: false},
+          page_store: %{state.page_store | wanted: true}
+      }
     else
       state
     end
@@ -5747,6 +5937,7 @@ defmodule VoxelRegion.World do
       head ->
         started = System.monotonic_time(:microsecond)
         persisted = Pages.persisted_keys(backend.page_keys(handle))
+
         state =
           %{state | resident: MapSet.new(), persisted_pages: persisted}
           |> Pages.install_globals(head.globals)
