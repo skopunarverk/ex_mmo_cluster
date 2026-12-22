@@ -171,6 +171,8 @@ defmodule VoxelRegion.World.Closure do
       {:body_coherence, 5},
       {:body_coherence, 6},
       {:caster_presence, 4},
+      {:caster_map_entry, 5},
+      {:unsubscribe_canonical, 4},
       {:food_receipt_ack, 3},
       {:structure_contact_load, 4},
       {:cancel_cast, 4},

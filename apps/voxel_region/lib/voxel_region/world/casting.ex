@@ -70,6 +70,7 @@ defmodule VoxelRegion.World.Casting do
   alias VoxelRegion.Magic.{Cost, Momentum, Program, Structure}
 
   alias VoxelRegion.World.{
+    CasterAccount,
     Clock,
     Items,
     Log,
@@ -120,12 +121,12 @@ defmodule VoxelRegion.World.Casting do
   def initial_charge_mj, do: @initial_charge_mj
 
   @doc """
-  施法者能量余额（整数 mJ）：`state.caster_energy` 是施法者唯一能量账，值为整数毫焦（守恒量按整数最小单位结算）。
+  施法者能量余额（整数 mJ）：`state.caster_energy` 为当回合余额，值为整数毫焦（守恒量按整数最小单位结算）。
   没有键 = 0（尚未开户；开户见 `open_account/2`）。
   """
   def balance_mj(state, cid) do
     if VoxelRegion.World.ProfileGate.creative_supply?(state) and state.magic != nil do
-      round(state.magic.caster.capacity_j * 1000)
+      capacity_mj(state)
     else
       case Map.get(state.caster_energy, cid, 0) do
         mj when is_integer(mj) ->
@@ -153,97 +154,171 @@ defmodule VoxelRegion.World.Casting do
     if Map.has_key?(state.caster_energy, cid), do: {:ok, state}, else: grant(state, cid)
   end
 
-  defp grant(state, cid) do
-    granted_mj = min(@initial_charge_mj, trunc(state.magic.caster.capacity_j * 1000))
+  defp capacity_mj(state), do: trunc(state.magic.caster.capacity_j * 1000)
 
+  defp grant(state, cid) do
+    amount = min(@initial_charge_mj, capacity_mj(state))
+    {next, txn} = grant_txn(state, cid, amount, amount)
+    record = if state.caster_mode == :pg, do: Map.put(txn, :caster_grant_mj, amount), else: txn
+
+    case Log.append_log(state, next, record, {:character, cid}) do
+      :ok ->
+        {:ok, granted(state, next, txn, cid, amount)}
+
+      {:error, reason} = error ->
+        Logger.warning("voxel_caster_grant_failed cid=#{cid} reason=#{inspect(reason)}")
+        error
+    end
+  end
+
+  @doc "新入场与成功跨图落地的差额补满。重复事件只同步当前余额。"
+  def map_entry(%{magic: nil} = state, _, _, _), do: state
+
+  def map_entry(state, cid, episode, recipient) do
+    case refill(state, cid, episode) do
+      {:ok, next} ->
+        publish_caster_state(recipient, 0, caster_status(next, cid))
+        CasterAccount.clear(next)
+
+      {:error, reason} ->
+        Logger.error(
+          "voxel_caster_entry_failed cid=#{cid} episode=#{inspect(episode)} reason=#{inspect(reason)}"
+        )
+
+        state
+    end
+  end
+
+  defp refill(%{caster_mode: :pg} = state, cid, episode) do
+    append = fn result ->
+      {next, txn} = grant_txn(state, cid, result.after_mj, result.granted_mj)
+      Log.append_log(state, next, Map.delete(txn, :caster_energy), {:character, cid})
+    end
+
+    case CasterAccount.refill(state, cid, episode, capacity_mj(state), append) do
+      {:ok, %{replayed: true, after_mj: balance}} ->
+        {:ok, put_in(state.caster_energy[cid], balance)}
+
+      {:ok, result} ->
+        {next, txn} = grant_txn(state, cid, result.after_mj, result.granted_mj)
+        {:ok, granted(state, next, txn, cid, result.granted_mj)}
+
+      error ->
+        error
+    end
+  end
+
+  defp refill(state, cid, episode) do
+    if state.caster_entries[cid] == episode do
+      {:ok, state}
+    else
+      balance = balance_mj(state, cid)
+
+      if balance > capacity_mj(state) do
+        Logger.warning(
+          "caster_over_capacity cid=#{cid} balance_mj=#{balance} capacity_mj=#{capacity_mj(state)}"
+        )
+      end
+
+      amount = MmoContracts.CasterEnergy.refill_mj(balance, capacity_mj(state))
+      {next, txn} = grant_txn(state, cid, balance + amount, amount)
+
+      with :ok <- Log.append_log(state, next, txn, {:character, cid}) do
+        {:ok, put_in(granted(state, next, txn, cid, amount).caster_entries[cid], episode)}
+      end
+    end
+  end
+
+  defp grant_txn(state, cid, balance, amount) do
     next = %{
       state
       | seq: state.seq + 1,
-        caster_energy: Map.put(state.caster_energy, cid, granted_mj),
-        thermal: Thermal.ledger(state.thermal, :caster_granted_j, granted_mj / 1000)
+        caster_energy: Map.put(state.caster_energy, cid, balance),
+        thermal: Thermal.ledger(state.thermal, :caster_granted_j, amount / 1000)
     }
 
-    txn = %{
-      seq: next.seq,
-      entries: [],
-      coarse: [],
-      caster_energy: %{cid => granted_mj},
-      thermal: next.thermal
-    }
+    {next,
+     %{
+       seq: next.seq,
+       entries: [],
+       coarse: [],
+       caster_energy: %{cid => balance},
+       thermal: next.thermal
+     }}
+  end
 
-    case Log.append_log(state, next, txn, {:character, cid}) do
-      :ok ->
-        next = Log.remember_entry(next, txn)
-        Observation.fanout(next, txn)
-        next = Observation.fanout_canonical(next, txn, [], [], state)
-        Logger.info("voxel_caster_grant seq=#{next.seq} cid=#{cid} granted_mj=#{granted_mj}")
-        {:ok, next}
-
-      {:error, reason} ->
-        Logger.warning("voxel_caster_grant_failed cid=#{cid} reason=#{inspect(reason)}")
-        {:error, reason}
-    end
+  defp granted(state, next, txn, cid, amount) do
+    txn = CasterAccount.strip(txn, next)
+    next = Log.remember_entry(next, txn)
+    Observation.fanout(next, txn)
+    next = Observation.fanout_canonical(next, txn, [], [], state)
+    Logger.info("voxel_caster_grant seq=#{next.seq} cid=#{cid} granted_mj=#{amount}")
+    next
   end
 
   @doc """
   灵炁场自然吐纳回蓝：在线已开户且未满槽、存活且未在读条的角色，每 `5 s` 从周围 `gather_radius_m` 球内
   真实灵炁场按 `5 kW` 温和吸纳（跳过他人保护区格），经同一 `AnimaField.take/7` 与 `anima_ledger` 闭合记账，
-  并立刻向客户端推送 `0x83` 刷新灵能环。满槽、未开户、死亡或无灵炁目录时零开销直返。
+  并立刻向客户端推送 `0x83` 刷新灵能环。死亡、读条和节流期不读取角色账。
   """
   def passive_anima_absorb(%{magic: nil} = state, _cid, _feet), do: state
   def passive_anima_absorb(%{magic: %{anima: nil}} = state, _cid, _feet), do: state
 
-  def passive_anima_absorb(state, cid, {fx, fy, fz}) do
-    capacity_mj = trunc(state.magic.caster.capacity_j * 1000)
-    balance_mj = balance_mj(state, cid)
+  def passive_anima_absorb(state, cid, feet) do
     {_identity, factor} = Map.get(state.caster_coherence, cid, {nil, 1.0})
+    now_us = MmoContracts.ServerTime.server_us(state.server_clock)
+    last = state.passive_anima_at[cid]
 
     cond do
-      not Map.has_key?(state.caster_energy, cid) ->
+      state.caster_mode == :local and not Map.has_key?(state.caster_energy, cid) ->
         state
 
-      balance_mj >= capacity_mj ->
+      state.caster_mode == :local and balance_mj(state, cid) >= capacity_mj(state) ->
         %{state | passive_anima_at: Map.delete(state.passive_anima_at, cid)}
 
       factor <= 0.0 or Map.has_key?(state.pending_casts, cid) ->
         state
 
+      last == nil ->
+        put_in(state.passive_anima_at[cid], now_us)
+
+      now_us - last < @passive_anima_interval_us ->
+        state
+
       true ->
-        now_us = MmoContracts.ServerTime.server_us(state.server_clock)
+        state = put_in(state.passive_anima_at[cid], now_us)
+        CasterAccount.run(state, [cid], &absorb_due(&1, cid, feet, now_us))
+    end
+  end
 
-        case Map.get(state.passive_anima_at, cid) do
-          nil ->
-            %{state | passive_anima_at: Map.put(state.passive_anima_at, cid, now_us)}
+  defp absorb_due(state, cid, {fx, fy, fz}, now_us) do
+    balance_mj = balance_mj(state, cid)
 
-          last_us when now_us - last_us < @passive_anima_interval_us ->
-            state
+    if Map.has_key?(state.caster_energy, cid) and balance_mj < capacity_mj(state) do
+      requested_mj = trunc(@passive_anima_power_w * @passive_anima_interval_us / 1000)
+      center = {fx, fy + 1.0, fz}
 
-          last_us ->
-            dt_s = min((now_us - last_us) / 1.0e6, @passive_anima_interval_us / 1.0e6)
-            requested_mj = trunc(@passive_anima_power_w * dt_s * 1000)
-            center = {fx, fy + 1.0, fz}
+      field_cells =
+        center
+        |> AnimaField.sphere(state.magic.anima.gather_radius_m)
+        |> Enum.filter(&Access.writable?({:character, cid}, state.protection, [&1]))
 
-            field_cells =
-              center
-              |> AnimaField.sphere(state.magic.anima.gather_radius_m)
-              |> Enum.filter(&Access.writable?({:character, cid}, state.protection, [&1]))
+      {mu_map, state} = anima_mu_map(state, field_cells)
+      mu_fn = &Map.fetch!(mu_map, &1)
 
-            {mu_map, state} = anima_mu_map(state, field_cells)
-            mu_fn = &Map.fetch!(mu_map, &1)
+      {values, total_j} =
+        AnimaField.available(state.anima, field_cells, state.magic.anima, now_us, mu_fn)
 
-            {values, total_j} =
-              AnimaField.available(state.anima, field_cells, state.magic.anima, now_us, mu_fn)
+      available_field_mj = trunc(total_j * 1000)
+      draw = Cost.draw(requested_mj, available_field_mj, balance_mj, state.magic, :anima)
 
-            available_field_mj = trunc(total_j * 1000)
-            draw = Cost.draw(requested_mj, available_field_mj, balance_mj, state.magic, :anima)
-            state = %{state | passive_anima_at: Map.put(state.passive_anima_at, cid, now_us)}
-
-            if draw.gained_mj <= 0 or draw.taken_mj <= 0 do
-              state
-            else
-              commit_passive_anima(state, cid, center, values, total_j, draw, now_us, mu_fn)
-            end
-        end
+      if draw.gained_mj <= 0 or draw.taken_mj <= 0 do
+        state
+      else
+        commit_passive_anima(state, cid, center, values, total_j, draw, now_us, mu_fn)
+      end
+    else
+      state
     end
   end
 
@@ -442,6 +517,10 @@ defmodule VoxelRegion.World.Casting do
   `{:rejects, [检查名]}`、`:no_target`、`:quote_rate`、`:cast_too_soon` 等。
   """
   def prepare_spell(state, from, actor, request) do
+    CasterAccount.run(state, [actor.cid], &do_prepare_spell(&1, from, actor, request))
+  end
+
+  defp do_prepare_spell(state, from, actor, request) do
     with :ok <- current_catalog(state, request),
          {:ok, program} <- decode_program(state, actor, request) do
       case request.action do
@@ -817,7 +896,7 @@ defmodule VoxelRegion.World.Casting do
           GenServer.reply(pending.from, {:error, reason})
           next
         else
-          {reply, next} = settle_cancelled(state, pending, reason, k)
+          {reply, next} = CasterAccount.run(state, [cid], &settle_cancelled(&1, pending, reason, k))
           publish_cast_reply(pending.actor, pending.request, reply)
           GenServer.reply(pending.from, reply)
           next
@@ -860,6 +939,10 @@ defmodule VoxelRegion.World.Casting do
   其余返回 `{reply, state}`，reply 由调用方转给施法请求的等待方。待施放的移除与监视由调用方负责。
   """
   def settle_cast(state, pending, through) do
+    CasterAccount.run(state, [pending.actor.cid], &do_settle_cast(&1, pending, through))
+  end
+
+  defp do_settle_cast(state, pending, through) do
     %{actor: actor, request: request, program: program} = pending
     phase = if through, do: :checkpoint, else: :release
 
@@ -1124,6 +1207,10 @@ defmodule VoxelRegion.World.Casting do
 
   @doc "读取闭包已就绪，消费当前连施消息。各次独立准入和结算，不再创建新的施法请求。"
   def volley_step(state, cid, token) do
+    CasterAccount.run(state, [cid], &do_volley_step(&1, cid, token))
+  end
+
+  defp do_volley_step(state, cid, token) do
     case Volley.next(state, cid, token) do
       nil ->
         state

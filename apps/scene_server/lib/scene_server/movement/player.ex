@@ -4064,6 +4064,11 @@ defmodule SceneServer.Movement.Player do
       reason: state.relocate_reason
     })
 
+    if state.relocate_reason == :beacon and
+         SceneServer.Movement.FloatingIslandBridge.crossed?(state.floating_island, state.state.position, spawned.position) do
+      caster_entry(state, {:beacon, state.action_seq})
+    end
+
     if state.teleport_reply,
       do:
         GenServer.reply(
@@ -4084,6 +4089,20 @@ defmodule SceneServer.Movement.Player do
   end
 
   defp relocated(state), do: state
+
+  defp caster_entry(%{kind: 0, authority_ref: world, gate: gate} = state, event)
+       when world != nil and is_pid(gate) do
+    suffix =
+      case event do
+        :join -> "join"
+        {:beacon, seq} -> "beacon:#{seq}"
+      end
+
+    episode = "map_entry:#{suffix}:#{state.id}:#{state.identity.session_epoch}"
+    VoxelRegion.World.caster_map_entry(world, state.id, episode, gate, state.identity)
+  end
+
+  defp caster_entry(_, _), do: :ok
 
   defp sync_caster(state),
     do: sync_caster(state, state[:authority_ref] || state[:food_receipt_ref])
@@ -5774,6 +5793,8 @@ defmodule SceneServer.Movement.Player do
                 shard_id: shard_id,
                 stream_shard_id: shard_id
             }
+
+            unless resume, do: caster_entry(state, :join)
 
             reliable(state, :control, %Session.SessionStart{
               identity: state.identity,

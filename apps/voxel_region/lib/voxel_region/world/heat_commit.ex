@@ -50,7 +50,7 @@ defmodule VoxelRegion.World.HeatCommit do
           Liquids.commit_liquid(state, :system, phase_changes, Map.merge(%{property_states: rows}, extra))
 
         dead == [] and removed_micros == [] and fine_removed_bricks == [] ->
-          {:ok, thermal_commit(state, rows, extra)}
+          append_thermal(state, rows, extra)
 
         true ->
           # 归零与占用删除（含工坊轨道炮出膛电枢微格、燃烧烧空的结构微格与 Fine64 Solid 砖）在同笔事务持久化。
@@ -81,6 +81,7 @@ defmodule VoxelRegion.World.HeatCommit do
         |> VoxelRegion.World.Pages.index_live_damage(keys)
         |> VoxelRegion.World.Thermal.rebuild_work()
     end
+    |> VoxelRegion.World.CasterAccount.clear()
   end
 
   defp protect_damage(%{voxel_edit_guard_fn: nil} = state, rows, _), do: {rows, state}
@@ -133,6 +134,11 @@ defmodule VoxelRegion.World.HeatCommit do
   end
 
   def thermal_commit(state, rows, extra \\ %{}) do
+    {:ok, next} = append_thermal(state, rows, extra)
+    next
+  end
+
+  defp append_thermal(state, rows, extra) do
     before = state
     state = %{
       state
@@ -149,7 +155,12 @@ defmodule VoxelRegion.World.HeatCommit do
     } |> Map.merge(extra)
 
     start = System.monotonic_time(:microsecond)
-    :ok = Log.append_log(before, state, txn, :system)
+    with :ok <- Log.append_log(before, state, txn, :system) do
+      {:ok, publish_thermal(state, txn, rows, start)}
+    end
+  end
+
+  defp publish_thermal(state, txn, rows, start) do
     persisted = System.monotonic_time(:microsecond)
     state = Log.remember_entry(state, txn)
     remembered = System.monotonic_time(:microsecond)

@@ -29,7 +29,7 @@ defmodule DataService.Voxel.OverlayLogStore do
   @default_shard "default"
   @world_tables ~w(voxel_overlay_log voxel_page_segment voxel_world_globals voxel_safe_prefix voxel_identity_locator voxel_world_state)
 
-  @spec append(non_neg_integer(), [row()], keyword()) :: :ok
+  @spec append(non_neg_integer(), [row()], keyword()) :: :ok | {:error, term()}
   def append(content_version, rows, opts \\ [])
   def append(_content_version, [], _opts), do: :ok
 
@@ -39,13 +39,23 @@ defmodule DataService.Voxel.OverlayLogStore do
     shard_id = shard_id(opts)
 
     # 单批 INSERT 在 PostgreSQL 中本身是原子单语句事务；直接执行可省去每笔事务的 BEGIN/COMMIT 两次往返。
-    if length(rows) <= @batch do
-      insert_chunk(repo, cv, shard_id, rows)
-    else
-      {:ok, :ok} = repo.transaction(fn -> insert_rows(repo, cv, shard_id, rows) end)
-    end
+    case opts[:caster_op] do
+      nil when length(rows) <= @batch ->
+        insert_chunk(repo, cv, shard_id, rows)
 
-    :ok
+      op ->
+        case repo.transaction(fn ->
+               if op do
+                 {key, changes} = op
+                 {:ok, result} = DataService.CharacterAssets.apply_caster_changes_in_tx(key, changes)
+                 if result.replayed, do: repo.rollback(:caster_already_committed)
+               end
+               insert_rows(repo, cv, shard_id, rows)
+             end) do
+          {:ok, :ok} -> :ok
+          {:error, _} = error -> error
+        end
+    end
   end
 
   @spec replace(non_neg_integer(), [row()], keyword()) :: :ok

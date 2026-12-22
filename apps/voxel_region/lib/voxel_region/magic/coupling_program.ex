@@ -249,7 +249,7 @@ defmodule VoxelRegion.Magic.CouplingProgram do
          nil <-
            Cost.staged_failure(
              quote,
-             round(catalog.caster.capacity_j * 1000),
+             trunc(catalog.caster.capacity_j * 1000),
              catalog.caster.resolution_omega
            ) do
       {:ok, program, unit, quote}

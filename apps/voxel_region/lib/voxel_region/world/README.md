@@ -66,6 +66,10 @@ sequenceDiagram
 
 ## 施法（魔法 v2，切片 3–4）
 
+共享角色服的 CasterAccount 每回合批量读取参与者的 PG 余额与版本。只有扣款提交后才发布实付状态，
+回合结束清空临时余额。供能与施法经过同一个日志入口，进图补满按锁内差额提交热账。
+无 Repo 和隔离账号仍用本地日志。参见[分片施法账决策](../../../../../docs/10-active/cross-cutting/2026-12-21-horizontal-scaling-architecture-decision.md)。
+
 `Casting` 只吃 IR v2 程序与目录 v5（v1 JSON 与 v4 目录已删，决策稿
 [`2026-11-19-slice3-protocol.md`](../../../../../docs/10-active/magic/2026-11-19-slice3-protocol.md)）。前摇计时器只归
 Scene 的 Player（落地稿 D7）；World 在前摇开始、第 k 步检查与出手三处各按当时的施放处读数重新报价（`Magic.Cost`），

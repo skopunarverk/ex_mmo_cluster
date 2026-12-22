@@ -100,6 +100,7 @@ defmodule VoxelRegion.AnimaWorldTest do
     start_supervised!(
       {World,
        [
+         world_profile: VoxelRegion.TestSupport.isolated_profile(),
          source: Source,
          log: Log,
          root: root,
@@ -218,7 +219,7 @@ defmodule VoxelRegion.AnimaWorldTest do
     }
   end
 
-  defp spell(c, caster, bytes, opts \\ []) do
+  defp spell(c, caster, bytes, opts) do
     req = request(c, bytes, opts)
     at = Keyword.get(opts, :at, req.client_intent_seq * 1_000_000)
     ingress = Map.merge(caster, %{received_us: at, clock_node: node()})

@@ -1,6 +1,7 @@
 defmodule VoxelRegion.WorldMechanismsTest do
   use ExUnit.Case, async: false
   alias VoxelRegion.{World, Prefab, TestSupport}
+  import VoxelRegion.PrefabFixture, only: [bytes: 1, bytes: 2, bytes: 3]
   alias VoxelRegion.Magic.Catalog
   alias VoxelRegion.TestSupport.{Actor, Source, WorldClock}
   alias MmoContracts.Voxel.{MechanismSnapshot, Codec, Payload}
@@ -23,6 +24,7 @@ defmodule VoxelRegion.WorldMechanismsTest do
       )
 
     opts = [
+      world_profile: VoxelRegion.TestSupport.isolated_profile(),
       source: context[:source] || Source,
       log: TestSupport.Log,
       root: root,
@@ -60,43 +62,6 @@ defmodule VoxelRegion.WorldMechanismsTest do
 
     a = Map.put(actor, :player, start_supervised!({Actor, actor}))
     %{w: w, a: a, clock: clock, root: root, opts: opts}
-  end
-
-  defp bytes(name, light_face \\ 0, source \\ nil) do
-    json = Jason.decode!(File.read!("bench/workshop_#{name}.json"))
-    cells = for p <- json["parts"], [x, y, z, m] <- p["cells"], do: {{x, y, z}, m}
-
-    parts =
-      for p <- json["parts"] do
-        keys = for [x, y, z, _] <- p["cells"], do: {:micro, {x, y, z}}
-        %{id: p["id"], role: if(p["role"] == "fixed", do: :fixed, else: :dynamic), cells: keys}
-      end
-
-    mounts =
-      for m <- json["mounts"] do
-        j = m["energy_j"]
-
-        program =
-          case m["coupling"] do
-            [q, b, r] -> {:coupling, [q_j_kg: q, b_per_s: b, radius_m: r, energy_j: j]}
-            nil -> {:glow, m["glow_w"], j}
-          end
-
-        mount = %{
-          id: m["id"],
-          part: m["part"],
-          cell: {:micro, List.to_tuple(m["cell"])},
-          program: program,
-          face: if(m["id"] == "light", do: light_face, else: 0),
-          auto_trimmed: true
-        }
-
-        if m["id"] == "light" and source != nil,
-          do: Map.merge(mount, %{program: {:glow, 100, 50_000}, source: source}),
-          else: mount
-      end
-
-    Prefab.encode(%{children: [], cells: cells, mechanism: %{parts: parts, mounts: mounts}})
   end
 
   defp act(c, id, seq, action) do

@@ -6,6 +6,7 @@ defmodule VoxelRegion.World.Log do
   """
   alias VoxelRegion.{Attachments, LogProjection}
   require Logger
+  alias VoxelRegion.World.CasterAccount
   alias VoxelRegion.Damage
   alias VoxelRegion.{Liquid, Protection}
   alias MmoContracts.Voxel.{Codec, Payload}
@@ -55,12 +56,12 @@ defmodule VoxelRegion.World.Log do
   2. 再做 `VoxelRegion.Access.authorize_writes/3`，被拒时不落库、返回 `{:error, :protected_region}`，调用方照常回复 `before`。
   写集 = 写入口登记的宏格（`Pages.wrote/2`）加上本笔属性行作用的宏格。新的写操作只要经写入口改格、经这里提交，就自动受检查。
   """
-  def append_journal(%{log: {backend, handle}} = state, journal, principal) do
+  def append_journal(state, journal, principal) do
     journal = VoxelRegion.CharacterBridge.filter_overlay_txn(state, journal)
 
     with {:ok, cells_fn} <- authorize_shard_writes(state, journal),
          :ok <- VoxelRegion.Access.authorize_writes(principal, state.protection, cells_fn),
-      do: backend.append(handle, Map.drop(journal, @broadcast_only))
+      do: CasterAccount.append(state, Map.drop(journal, @broadcast_only))
   end
 
   defp authorize_shard_writes(%{shard_bounds: nil} = state, journal),
@@ -113,6 +114,7 @@ defmodule VoxelRegion.World.Log do
 
   # 事务正文唯一持有；区域索引只由成功提交、重放或压实的同一条目派生。
   def remember_entry(state, full) do
+    full = CasterAccount.strip(full, state)
     # 热提交的 before 已含步进结果，飞行还可能只推进了内存进度。仅在热事务成功后
     # 记住同一张不可变表的引用供下笔日志比较，仿真和页切点始终只读当前 thermal。
     state =
@@ -390,7 +392,7 @@ defmodule VoxelRegion.World.Log do
   @doc "冻结检查点所需的不可变值；不携带订阅、热域资源、在线任务或历史正文。"
   def checkpoint_input(state) do
     state
-    |> Map.take([:log, :seq, :cv, :source, :source_state, :region_bases, :overlay, :overlay_regions,
+    |> Map.take([:caster_mode, :log, :seq, :cv, :source, :source_state, :region_bases, :overlay, :overlay_regions,
       :mechanisms, :mechanism_ledger, :snapshots, :refined, :refined_owners, :refined_regions, :refined_region_owners, :instances, :structure, :macro_owners, :macro_owner_regions, :macro_region_owners, :macro_owner_cells, :attachments, :attachment_regions, :attachment_region_aids, :liquid_units, :liquid_regions, :structure_pages, :canopy,
       :properties, :damage, :epochs, :material_balances, :item_balances, :equipped_loadouts, :prefab_licenses, :caster_energy, :anima, :anima_ledger, :material_supplies, :craft_ledger,
       :food_ledger, :food_receipts, :placed_by, :protection, :beacons, :beacon_attunements, :service_anchors, :phase_inventory, :thermal,
@@ -451,7 +453,7 @@ defmodule VoxelRegion.World.Log do
       })
       |> Map.merge(Map.take(state, [:interaction_history, :interaction_floor]))
 
-    %{transaction: attachment_metadata(state, txn), retained_before: state.retained_before, regions: length(extra),
+    %{transaction: attachment_metadata(state, CasterAccount.strip(txn, state)), retained_before: state.retained_before, regions: length(extra),
       select_us: selected - started, image_us: imaged - selected}
   end
 
@@ -515,6 +517,7 @@ defmodule VoxelRegion.World.Log do
     do: Enum.reduce(delta, map, fn {id, nil}, acc -> Map.delete(acc, id); {id, value}, acc -> Map.put(acc, id, value) end)
 
   def replay_damage(state, txn) do
+    txn = CasterAccount.strip(txn, state)
     damage =
       Enum.reduce(Map.get(txn, :property_states, []), state.damage, fn t, acc ->
         if t.flags == 1, do: Map.delete(acc, Damage.key(t)), else: Map.put(acc, Damage.key(t), t)

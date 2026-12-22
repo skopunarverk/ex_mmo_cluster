@@ -227,4 +227,76 @@ defmodule DataService.CharacterAssetsTest do
     assert :ok = CharacterAssets.ack_food_receipts(301, seq)
     assert CharacterAssets.food_receipts(301) == []
   end
+
+  test "施法并发只接受同一版本一次，日志与扣款同成同败，重放不再扣款" do
+    alias DataService.Voxel.OverlayLogStore
+    {:ok, _} = CharacterAssets.ensure_caster_state(501, 100)
+    changes = %{501 => %{expected_rev: 1, delta_mj: -20}}
+    cv = System.unique_integer([:positive])
+    row = %{seq: 1, ordinal: 0, kind: 0, level: 0, region: {0, 0, 0}, payload: <<1>>}
+
+    results =
+      for i <- 1..2 do
+        Task.async(fn ->
+          key = "caster:#{i}"
+          {OverlayLogStore.append(cv, [%{row | seq: i}], caster_op: {key, changes}), key}
+        end)
+      end
+      |> Task.await_many()
+
+    assert [{:ok, key}] = Enum.filter(results, &(elem(&1, 0) == :ok))
+
+    assert {{:error, :caster_revision_conflict}, _} =
+             List.keyfind(results, {:error, :caster_revision_conflict}, 0)
+
+    assert [logged] = OverlayLogStore.read_all(cv)
+    assert {:ok, %{replayed: true}} = CharacterAssets.apply_caster_changes(key, changes)
+
+    assert_raise Postgrex.Error, fn ->
+      OverlayLogStore.append(cv, [logged],
+        caster_op: {"dup", %{501 => %{expected_rev: 2, delta_mj: -5}}}
+      )
+    end
+
+    assert %{501 => %{energy_mj: 80, revision: 2}} = CharacterAssets.caster_states([501])
+  end
+
+  test "开户冲突与多人透支整笔回滚，拒绝后回执可用" do
+    open = %{501 => %{expected_rev: :unopened, delta_mj: 300}}
+    assert {:ok, _} = CharacterAssets.apply_caster_changes("open", open)
+
+    assert {:error, :caster_revision_conflict} =
+             CharacterAssets.apply_caster_changes("other", open)
+
+    {:ok, _} = CharacterAssets.ensure_caster_state(502, 50)
+
+    changes = %{
+      501 => %{expected_rev: 1, delta_mj: -50},
+      502 => %{expected_rev: 1, delta_mj: -51}
+    }
+
+    assert {:error, :insufficient_caster_energy} =
+             CharacterAssets.apply_caster_changes("pair", changes)
+
+    assert %{energy_mj: 300, revision: 1} = CharacterAssets.caster_state(501)
+
+    assert {:ok, %{replayed: false}} =
+             CharacterAssets.apply_caster_changes("pair", put_in(changes[502].delta_mj, -50))
+  end
+
+  test "超容量进图不销毁余额，同回合重放不补发" do
+    {:ok, _} = CharacterAssets.ensure_caster_state(502, 101)
+    op = {:refill_to_capacity, 502, 100}
+
+    assert {:ok, %{before_mj: 101, after_mj: 101, granted_mj: 0, replayed: false}} =
+             CharacterAssets.apply_caster_changes("episode", op)
+
+    assert {:ok, _} =
+             CharacterAssets.apply_caster_changes("spent", %{
+               502 => %{expected_rev: 2, delta_mj: -80}
+             })
+
+    assert {:ok, %{after_mj: 21, granted_mj: 0, replayed: true}} =
+             CharacterAssets.apply_caster_changes("episode", op)
+  end
 end

@@ -3,10 +3,10 @@ defmodule VoxelRegion.CharacterBridge do
   全局系统功能（水平扩展决策稿 D1）：`VoxelRegion.World` 与 `character_server` 的调用方侧正交桥接器。
 
   职责与不变量：
-  - **World 回合内零读库**：所有 PostgreSQL 读写均在调用方进程（`GateServer` worker、`NpcServer.Body`、
-    `WorldGenesis` 或测试调用方）执行，绝不阻塞 `VoxelRegion.World` GenServer 主循环；
+  - **通用角色快照**：本桥的 PostgreSQL 读写均在调用方进程（`GateServer` worker、`NpcServer.Body`、
+    `WorldGenesis` 或测试调用方）执行，施法能量由 World.CasterAccount 在付款回合独立读取与提交；
   - **单真值边界**：当 `DataService.Repo` 已启动且当前世界未开启 `account_isolation: :isolated` 时，
-    8 类角色资产（材料、相态库存、物品、装备、施法能量账、信标调谐、食物回执、蓝图商业授权）
+    7 类角色资产（材料、相态库存、物品、装备、信标调谐、食物回执、蓝图商业授权）
     唯一权威真值在 `CharacterServer.Assets`（PG），`World` 状态与 `voxel_overlay_log` 均不保留角色账本副本；
   - **离线单测与隔离沙盒兼容**：未启动 PG 或 `account_isolation: :isolated` 时返回 `:local`，
     由 `World` 内存沙盒接管，保持纯几何/物理单测零外部依赖。
@@ -48,11 +48,7 @@ defmodule VoxelRegion.CharacterBridge do
 
     profile = Map.get(state, :world_profile)
 
-    isolated? =
-      case profile do
-        %{isolation: %{account_isolation: :isolated}} -> true
-        _ -> false
-      end
+    isolated? = profile != nil and MmoContracts.WorldProfile.isolated_account?(profile)
 
     economy_enabled? =
       case profile do
@@ -627,7 +623,7 @@ defmodule VoxelRegion.CharacterBridge do
 
   @doc "为多角色只读快照（`material_snapshot` / `simulation_snapshot`）合并 PG 快照。"
   def snapshots_for_cids(cids) when is_list(cids) do
-    Enum.reduce(Enum.uniq(cids), %{material_balances: %{}, phase_inventory: %{}, item_balances: %{}, equipped_loadouts: %{}, caster_energy: %{}, beacon_attunements: %{}}, fn
+    Enum.reduce(Enum.uniq(cids), %{material_balances: %{}, phase_inventory: %{}, item_balances: %{}, equipped_loadouts: %{}, beacon_attunements: %{}}, fn
       cid, acc when is_integer(cid) and cid > 0 ->
         s = Assets.character_snapshot(cid)
 
@@ -636,7 +632,6 @@ defmodule VoxelRegion.CharacterBridge do
           phase_inventory: Map.merge(acc.phase_inventory, s.phase_inventory),
           item_balances: Map.merge(acc.item_balances, s.item_balances),
           equipped_loadouts: Map.merge(acc.equipped_loadouts, s.equipped_loadouts),
-          caster_energy: Map.merge(acc.caster_energy, s.caster_energy),
           beacon_attunements: Map.merge(acc.beacon_attunements, s.beacon_attunements)
         }
 
@@ -656,7 +651,6 @@ defmodule VoxelRegion.CharacterBridge do
       phase_inventory: Map.merge(state.phase_inventory, ctx.phase_inventory),
       item_balances: Map.merge(state.item_balances, ctx.item_balances),
       equipped_loadouts: Map.merge(state.equipped_loadouts, ctx.equipped_loadouts),
-      caster_energy: Map.merge(state.caster_energy, ctx.caster_energy),
       beacon_attunements: Map.merge(state.beacon_attunements, ctx.beacon_attunements),
       external_character_assets: true
     })
@@ -700,14 +694,6 @@ defmodule VoxelRegion.CharacterBridge do
         if a != b, do: Map.put(acc, stack, a - b), else: acc
       end)
 
-    {caster_init_mj, caster_delta_mj} =
-      case {Map.fetch(before.caster_energy, cid), Map.fetch(after_state.caster_energy, cid)} do
-        {:error, {:ok, next_val}} -> {to_mj(next_val), nil}
-        {{:ok, prev_val}, {:ok, next_val}} when prev_val != next_val ->
-          {nil, to_mj(next_val) - to_mj(prev_val)}
-        _ -> {nil, nil}
-      end
-
     before_beacons = Map.get(before.beacon_attunements, cid, [])
     after_beacons = Map.get(after_state.beacon_attunements, cid, [])
     attuned_beacons = Enum.reject(after_beacons, &(&1 in before_beacons))
@@ -725,8 +711,6 @@ defmodule VoxelRegion.CharacterBridge do
       material_deltas: material_deltas,
       phase_updates: phase_updates,
       item_deltas: item_deltas,
-      caster_init_mj: caster_init_mj,
-      caster_delta_mj: caster_delta_mj,
       attuned_beacons: attuned_beacons,
       food_receipts: new_food
     }
@@ -743,7 +727,6 @@ defmodule VoxelRegion.CharacterBridge do
         item_balances:
           Map.reject(state.item_balances, fn {{c, _}, _} -> c == cid end),
         equipped_loadouts: Map.delete(state.equipped_loadouts, cid),
-        caster_energy: Map.delete(state.caster_energy, cid),
         beacon_attunements: Map.delete(state.beacon_attunements, cid),
         food_receipts: Map.delete(state.food_receipts, cid),
         external_character_assets: false
@@ -758,7 +741,6 @@ defmodule VoxelRegion.CharacterBridge do
       :item_balances,
       :equipped_loadouts,
       :prefab_licenses,
-      :caster_energy,
       :beacon_attunements,
       :food_receipts
     ])
@@ -833,6 +815,4 @@ defmodule VoxelRegion.CharacterBridge do
 
   defp normalize_license_price(_, _), do: {:error, :invalid_license_price}
 
-  defp to_mj(v) when is_integer(v), do: v
-  defp to_mj(v) when is_float(v), do: round(v * 1000.0)
 end

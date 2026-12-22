@@ -13,6 +13,7 @@ defmodule VoxelRegion.CharacterBridgeTest do
   alias DataService.Repo
   alias VoxelRegion.{OverlayLog, World}
 
+  alias VoxelRegion.TestSupport.{MagicWorld, WorldClock}
   @micro 4_096
   @catalog Path.expand(
              "../../../../Voxim/Content/Voxel/Properties/Playable/Published/d895178a66784aba51c15da909ad6d6c0a546d1488f5923f6fb054318ad08199.json",
@@ -24,7 +25,7 @@ defmodule VoxelRegion.CharacterBridgeTest do
     :ok
   end
 
-  setup do
+  setup context do
     Ecto.Adapters.SQL.query!(
       Repo,
       """
@@ -73,41 +74,41 @@ defmodule VoxelRegion.CharacterBridgeTest do
     File.write!(catalog, Jason.encode!(data))
     on_exit(fn -> File.rm_rf!(root) end)
 
-    w1 =
-      start_supervised!(
-        Supervisor.child_spec(
-          {World,
-           source: VoxelRegion.TestSupport.Source,
-           root: Path.join(root, "zone1"),
-           observer: self(),
-           name: nil,
-           log: OverlayLog.File,
-           world_id: "zone1",
-           property_catalog_path: catalog,
-           prefab_catalog_path: Path.join(root, "zone1/prefabs"),
-           production_materials: [11, 16, 19, 24]},
-          id: :world_zone1
-        )
-      )
+    clock = start_supervised!({WorldClock, 0})
+    server_clock = start_supervised!({Agent, fn -> 1_000_000_000 end})
+    log = if context[:magic] && context[:magic] != :file, do: OverlayLog.Db, else: OverlayLog.File
 
-    w2 =
-      start_supervised!(
-        Supervisor.child_spec(
-          {World,
-           source: VoxelRegion.TestSupport.Source,
-           root: Path.join(root, "zone2"),
-           observer: self(),
-           name: nil,
-           log: OverlayLog.File,
-           world_id: "zone2",
-           property_catalog_path: catalog,
-           prefab_catalog_path: Path.join(root, "zone2/prefabs"),
-           production_materials: [11, 16, 19, 24]},
-          id: :world_zone2
-        )
-      )
+    [{w1, opts}, {w2, _}] =
+      for zone <- ["zone1", "zone2"] do
+        opts = [
+          source: VoxelRegion.TestSupport.Source,
+          root: Path.join(root, zone),
+          observer: self(),
+          name: nil,
+          log: log,
+          world_id: zone,
+          shard_id: "caster_#{context[:magic]}_#{zone}",
+          clock: {WorldClock, clock},
+          server_clock: {MagicWorld.Clock, server_clock},
+          property_catalog_path: catalog,
+          prefab_catalog_path: Path.join(root, "#{zone}/prefabs"),
+          production_materials: [11, 16, 19, 24]
+        ]
 
-    %{w1: w1, w2: w2}
+        opts =
+          if context[:magic] do
+            Keyword.merge(opts,
+              magic_catalog_path: VoxelRegion.Magic.Catalog.published_path(),
+              thermal_environment_path: "test/fixtures/combustion/environment-radiation.json"
+            )
+          else
+            opts
+          end
+
+        {start_supervised!({World, opts}, id: zone), opts}
+      end
+
+    %{w1: w1, w2: w2, clock: clock, server_clock: server_clock, west_opts: opts}
   end
 
   defp actor(cid) do
@@ -229,5 +230,164 @@ defmodule VoxelRegion.CharacterBridgeTest do
     assert {:ok, _} = Assets.supply_materials(501, "post-migration-add", %{16 => 1_000})
     assert {:ok, _} = Migration.backfill_from_voxel_tables(cv)
     assert Assets.material_balance(501, 16) == 13_288
+  end
+
+  @tag :magic
+  test "西片施法后东片立即按扣后余额报价，两片均不驻留角色账", %{w1: west, w2: east} do
+    alias VoxelRegion.TestSupport
+    World.caster_map_entry(west, 101, "map_entry:join:101:1", self(), make_ref())
+    a = MagicWorld.player(west, 101, 0.5, 1)
+    a = Map.merge(a, %{received_us: 1_000_000, clock_node: node()})
+    catalog = VoxelRegion.Magic.Catalog.load(VoxelRegion.Magic.Catalog.published_path())
+    {:ok, _} = World.apply_edits(west, [{{0, 0, 0}, 11}])
+    {:ok, _} = World.apply_edits(east, [{{0, 0, 0}, 11}])
+
+    request = %{
+      request_id: 1,
+      client_intent_seq: 1,
+      logical_scene_id: 1,
+      action: 1,
+      catalog_digest: catalog.digest,
+      direction: {0.0, -1.0, 0.0},
+      micro: {0, 0, 0},
+      granularity: 0,
+      incarnation: 0,
+      owner: {0, 0},
+      material: 0,
+      program:
+        Base.decode16!(
+          "020101000700010002000032000000000000010010006401001b06ce01001e7530010001002201002c00",
+          case: :lower
+        )
+    }
+
+    assert {:ok, %{outcome: nil, caster: %{energy_j: left}}} = TestSupport.spell(west, a, request)
+    assert left < 5_000_000.0
+
+    assert {:ok, %{caster: %{energy_j: ^left}}} =
+             World.spell_intent(east, a, %{request | action: 0})
+
+    assert {:ok, %{energy_j: ^left}} = World.caster_state(east, a.cid)
+    assert Assets.caster_state(a.cid).energy_mj == round(left * 1000)
+    World.caster_map_entry(east, a.cid, "map_entry:beacon:2:101:1", self(), a.identity)
+    assert {:ok, %{energy_j: 5.0e6}} = World.caster_state(east, a.cid)
+
+    for w <- [west, east] do
+      st = :sys.get_state(w)
+      assert st.caster_energy == %{}
+      refute Enum.any?(OverlayLog.Db.replay(elem(st.log, 1)), &Map.has_key?(&1, :caster_energy))
+    end
+  end
+
+  @tag magic: :file
+  test "文件日志配共享角色时，PG 拒绝开户不能追加文件", %{w1: west} do
+    st = :sys.get_state(west)
+    {OverlayLog.File, handle} = st.log
+    assert {:ok, _} = Assets.ensure_caster_state(101, 123)
+    # 故障注入只在日志边界模拟读后被另一片抢先开户。
+    stale = %{st | caster_snapshot: %{101 => :unopened}}
+    txn = %{seq: st.seq + 1, entries: [], coarse: [], caster_energy: %{101 => 9000}}
+
+    assert {:error, :caster_revision_conflict} =
+             World.Log.append_log(st, stale, txn, {:character, 101})
+
+    assert OverlayLog.File.replay(handle) == []
+    assert {:ok, %{energy_j: 0.123}} = World.send_caster_state(west, 101, 0, {self(), make_ref()})
+    assert {:ok, %{energy_j: 5.0e6}} = World.send_caster_state(west, 102, 0, {self(), make_ref()})
+    assert Assets.caster_state(102).granted_j == 5.0e6
+    assert [record] = OverlayLog.File.replay(handle)
+    refute Map.has_key?(record, :caster_energy)
+  end
+
+  @tag magic: :legacy
+  test "共享服冷恢复丢弃旧切点和日志尾的施法账", %{w1: west, west_opts: opts} do
+    {:ok, _} = Assets.ensure_caster_state(101, 7000)
+    assert :ok = World.compact(west)
+    {OverlayLog.Db, handle} = :sys.get_state(west).log
+    stop_supervised!("zone1")
+    %{prefix: seq, globals: bytes} = OverlayLog.Db.load(handle)
+    globals = World.Pages.decode(bytes)
+    refute Map.has_key?(globals, :caster_energy)
+    # 注入旧版持久化格式，分别让切点和尾日志污染不同角色。
+    old = Map.merge(globals, %{seq: seq + 1, caster_energy: %{101 => 1}})
+    :ok = OverlayLog.Db.publish(handle, seq + 1, [], World.PageCodec.encode_term(old))
+
+    :ok =
+      OverlayLog.Db.append(handle, %{
+        seq: seq + 2,
+        entries: [],
+        coarse: [],
+        caster_energy: %{102 => 2}
+      })
+
+    restarted = start_supervised!({World, opts}, id: "zone1")
+    assert :sys.get_state(restarted).caster_energy == %{}
+    assert {:ok, %{energy_j: 7.0}} = World.caster_state(restarted, 101)
+  end
+
+  @tag magic: :supply
+  test "热拍持续供能与自然吐纳按付款人结算，东片立即可见", %{w1: west, w2: east, server_clock: clock} do
+    {:ok, _} = World.apply_edits(west, for(x <- -1..2, z <- -2..6, do: {{x, 0, z}, 11}))
+    :ok = VoxelRegion.TestSupport.activate_simulation(west, {{-8, 0, -4}, {12, 6, 10}})
+    a = MagicWorld.player(west, 101, 0.5, 1)
+
+    c = %{
+      w: west,
+      clock: clock,
+      catalog: VoxelRegion.Magic.Catalog.load(VoxelRegion.Magic.Catalog.published_path())
+    }
+
+    MagicWorld.build(c, a, "sustained_lamp", {0.0, 0.0, 1.0})
+    before = Assets.caster_state(a.cid).energy_mj
+    assert MagicWorld.tick(c).structure_feed_mj == 500_000
+    assert Assets.caster_state(a.cid).energy_mj == before - 500_000
+
+    contact =
+      {:body_contact, a.cid, a.player,
+       %{
+         feet: a.feet,
+         height: 1.8,
+         radius: 0.35,
+         skin_k: 306.15,
+         capacity: 15_000.0,
+         area: 1.8,
+         tissue_k: 306.15,
+         tissue_capacity: 20_000.0,
+         tissue_g: 15.0
+       }}
+
+    send(west, contact)
+    World.seq(west)
+    Agent.update(clock, &(&1 + 5_000_000))
+    send(west, contact)
+    World.seq(west)
+    after_mj = Assets.caster_state(a.cid).energy_mj
+    assert after_mj > before - 500_000
+    assert MagicWorld.balance(%{w: east}, a) == after_mj
+    for w <- [west, east], do: assert(:sys.get_state(w).caster_energy == %{})
+  end
+
+  @tag magic: :mechanism
+  test "安装吊灯及机构持续供能均从共享余额扣除", %{w1: west, w2: east, clock: clock} do
+    a = MagicWorld.player(west, 101, 0.5, 1)
+    :ok = GenServer.call(a.player, {:eye, {1.0, 2.25, 2.0}})
+    {:ok, _} = World.apply_edit(west, :operator, {1, 0, 2}, 11)
+    {:ok, id} = World.publish_prefab(west, a, VoxelRegion.PrefabFixture.bytes("chandelier"))
+    {:ok, _} = World.material_supply(west, a.cid, "mech", %{11 => 4096, 19 => 4096 * 6})
+    r = %{definition_id: id, anchor: {8, 8, 16}, orientation: 0, client_intent_seq: 1}
+    assert {:ok, birth} = World.prefab_intent(west, a, :voxel_prefab_place_v1, r)
+    initial = Assets.caster_state(a.cid).energy_mj
+    assert initial < 5_000_000_000
+    assert :ok = World.mechanism_supply_link(west, a.cid, {birth, 0}, 100_000)
+
+    for _ <- 1..20 do
+      WorldClock.advance(clock, 50)
+      World.mechanism_snapshot(west)
+    end
+
+    assert %{sources: %{caster_supplied_mj: paid}} = World.mechanism_accounting(west)
+    assert paid > 0
+    assert MagicWorld.balance(%{w: east}, a) == initial - paid
+    for w <- [west, east], do: assert(:sys.get_state(w).caster_energy == %{})
   end
 end

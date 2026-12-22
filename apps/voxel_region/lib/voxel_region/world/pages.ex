@@ -974,7 +974,7 @@ defmodule VoxelRegion.World.Pages do
 
   @doc "切点冻结的持久字段引用（同进程零拷贝；不钉住订阅、保留历史与任务，评审 A4.1）。"
   def frozen(state),
-    do: Map.take(state, [:fine_source, :overlay, :overlay_regions, :refined_regions, :liquid_regions, :macro_owner_regions, :attachment_regions,
+    do: Map.take(state, [:caster_mode, :fine_source, :overlay, :overlay_regions, :refined_regions, :liquid_regions, :macro_owner_regions, :attachment_regions,
       :liquid_active, :thermal, :anima, :epochs, :placed_by, :damage, :pages, :region_bases, :instances, :attachment_owners, :protection,
       :structure, :structure_pages, :canopy, :properties | @entity_fields ++ @globals])
 
@@ -983,6 +983,7 @@ defmodule VoxelRegion.World.Pages do
     VoxelRegion.World.PageCodec.encode_term(
       state
       |> Map.take(@globals)
+      |> VoxelRegion.World.CasterAccount.strip(state)
       |> Map.put(:mechanisms, VoxelRegion.World.Mechanisms.persisted(Map.get(state, :mechanisms, %{})))
       |> Map.put(:protection, state.protection.regions)
       |> Map.put(:thermal, state.thermal && VoxelRegion.World.Structures.persisted_thermal(Map.delete(state.thermal, :sources)))
@@ -995,7 +996,7 @@ defmodule VoxelRegion.World.Pages do
 
   @doc "全局行装入（启动读头部之后）：接受 format 2/3/4/5/6（前向兼容升级），M2a（format 1）或未知版本显式失败。"
   def install_globals(state, globals) do
-    g = globals |> decode() |> Items.upgrade_equipment()
+    g = globals |> decode() |> Items.upgrade_equipment() |> VoxelRegion.World.CasterAccount.strip(state)
     format = Map.get(g, :page_format)
 
     if (format in [6, 7] and (is_nil(state[:fine_source]) or state.fine_source != g[:fine_source])) or

@@ -83,6 +83,13 @@ defmodule SceneServer.Movement.FloatingIslandBridge do
     {updated, ride}
   end
 
+  @doc "按落地时同一个权威锚点判断实际位置是否跨越岛域。"
+  def crossed?(nil, _, _), do: false
+  def crossed?(%{routing: %{island: island}, snap: %{active_anchor: anchor}}, from, to) do
+    FloatingIsland.contains_main_point?(from, island, anchor) !=
+      FloatingIsland.contains_main_point?(to, island, anchor)
+  end
+
   @doc "判断信标传送请求是否涉及浮空岛跨世界路由。"
   @spec cross_world_beacon?(map() | nil, map()) :: boolean()
   def cross_world_beacon?(nil, _request), do: false

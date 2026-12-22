@@ -116,8 +116,11 @@ defmodule VoxelRegion.PageStoreMatrixTest do
     %{root: root, other: other_world()}
   end
 
-  defp opts(c, log, extra \\ []),
-    do: [source: TestSupport.Source, root: c.root, observer: self(), name: nil, log: log, production_materials: [11, 19]] ++ extra
+  defp opts(c, log, extra \\ []) do
+    # 这里验证本地账随页表切点迁移，显式隔离角色，避免建库后转入共享资产服务。
+    [source: TestSupport.Source, root: c.root, observer: self(), name: nil, log: log,
+     world_profile: VoxelRegion.TestSupport.isolated_profile(), production_materials: [11, 19]] ++ extra
+  end
 
   # ---- 写回尝试（§8 第 4 项）
 

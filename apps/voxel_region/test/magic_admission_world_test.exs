@@ -111,6 +111,7 @@ defmodule VoxelRegion.MagicAdmissionWorldTest do
   defp start(root, clock \\ nil) do
     opts =
       [
+        world_profile: VoxelRegion.TestSupport.isolated_profile(),
         source: Source,
         log: Log,
         root: root,

@@ -191,6 +191,7 @@ defmodule VoxelRegion.World.Supply do
   defp prepare_links([], state, _, _, _, _, _), do: {state, %{}, %{}}
 
   defp prepare_links(links, state, ordered, sites, heat, tick, now) do
+    state = VoxelRegion.World.CasterAccount.load(state, Enum.map(links, &elem(&1, 1)))
     contexts = sources(links)
 
     fields =

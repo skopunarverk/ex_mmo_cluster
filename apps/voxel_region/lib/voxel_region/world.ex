@@ -33,7 +33,7 @@ defmodule VoxelRegion.World do
   alias VoxelRegion.{CollisionSource, FileStore, Prefab}
   alias VoxelRegion.{Access, Phase, Protection}
   alias VoxelRegion.CharacterBridge
-  alias VoxelRegion.World.Mechanisms
+  alias VoxelRegion.World.{CasterAccount, Mechanisms}
   alias MmoContracts.WorldProfile
   alias MmoContracts.Voxel.{Codec, Payload}
   alias VoxelRegion.World.{Admission, Cache, Clock, DecodedCache, ProfileGate, Residency, Thermal}
@@ -1156,23 +1156,7 @@ defmodule VoxelRegion.World do
       end
 
     prepare(server, keys, fn ->
-      cid = CharacterBridge.extract_cid(actor)
-
-      if is_integer(cid) and cid > 0 do
-        CharacterBridge.call_with_ctx(server, cid, fn
-          {:with_character_ctx, ^cid, ctx} ->
-            VoxelRegion.World.PageLoad.call(
-              server,
-              {:with_character_ctx, cid, ctx, {:spell_intent, actor, request}},
-              300_000
-            )
-
-          :local ->
-            VoxelRegion.World.PageLoad.call(server, {:spell_intent, actor, request}, 300_000)
-        end)
-      else
-        VoxelRegion.World.PageLoad.call(server, {:spell_intent, actor, request}, 300_000)
-      end
+      VoxelRegion.World.PageLoad.call(server, {:spell_intent, actor, request}, 300_000)
     end)
   end
 
@@ -1197,18 +1181,12 @@ defmodule VoxelRegion.World do
   end
 
   @doc "全局系统功能（魔法增量 1）：施法者状态（登录时下发一次）；世界未配置魔法目录时 `{:error, :magic_unavailable}`。"
-  def caster_state(server, cid) do
-    CharacterBridge.call_with_ctx(server, cid, fn
-      {:with_character_ctx, ^cid, ctx} ->
-        VoxelRegion.World.PageLoad.call(
-          server,
-          {:with_character_ctx, cid, ctx, {:caster_state, cid}},
-          300_000
-        )
+  def caster_state(server, cid),
+    do: VoxelRegion.World.PageLoad.call(server, {:caster_state, cid}, 300_000)
 
-      :local ->
-        VoxelRegion.World.PageLoad.call(server, {:caster_state, cid}, 300_000)
-    end)
+  @doc "仅供服务端 Player 在权威入场或跨图落地时投递。与身体同步保持同一发送方顺序。"
+  def caster_map_entry(server, cid, episode_id, gate, identity) when is_pid(gate) do
+    send(server, {:caster_map_entry, cid, episode_id, gate, identity})
   end
 
   @doc """
@@ -1837,8 +1815,11 @@ defmodule VoxelRegion.World do
           projectile_timer: nil,
           projectile_task: nil,
           material_balances: %{},
-          # 魔法增量 1：施法者能量（cid => J）是权威真值，随日志／检查点持久化；不自动回复。
+          # 余额单位为 mJ。共享账户只在回合内展开，本地账户随日志和检查点持久化。
+          caster_mode: CasterAccount.mode(world_profile),
+          caster_snapshot: %{},
           caster_energy: %{},
+          caster_entries: %{},
           # 灵炁场 S1（`VoxelRegion.AnimaField`）：偏离静息的宏格记录（cell => %{a_j, at_us}）是权威真值，按 16³ 子块进页、随日志／检查点持久化；
           # 场账（field_taken_mj / field_loss_radiated_mj / field_background_j）进全局行。没有记录的格即静息量。
           anima: %{},
@@ -3042,16 +3023,11 @@ defmodule VoxelRegion.World do
   end
 
   defp call({:caster_state, cid}, _, state) do
-    reply =
-      if state.magic,
-        do: {:ok, Casting.caster_status(state, cid)},
-        else: {:error, :magic_unavailable}
-
-    {:reply, reply, state}
+    {:reply, caster_view(CasterAccount.load(state, [cid]), cid), state}
   end
 
   # 玩家施法者状态出口（QUIC 接纳与显式请求）：先开户（无键时一次性充能并提交），再按开户后的账发状态。
-  defp call({:send_caster_state, cid, request_id, {gate, identity} = recipient}, from, state) do
+  defp call({:send_caster_state, cid, request_id, {gate, identity} = recipient}, _from, state) do
     # 施法快照可先于首次登记写入相干度。只有留场明确撤销了接收方，才拒绝同代迟到请求。
     case {state.caster_coherence[cid], Map.fetch(state.caster_recipients, cid)} do
       {{%{session_epoch: epoch}, _}, _} when epoch > identity.session_epoch ->
@@ -3061,7 +3037,7 @@ defmodule VoxelRegion.World do
         {:reply, {:error, :invalid_session}, state}
 
       _ when is_pid(gate) ->
-        open_caster(state, cid, request_id, recipient, from)
+        CasterAccount.run(state, [cid], &open_caster(&1, cid, request_id, recipient))
     end
   end
 
@@ -3501,7 +3477,8 @@ defmodule VoxelRegion.World do
                      Prefabs.prefab_intent_cells(state, kind, request, geometry),
                      :character_intent
                    ) do
-              Prefabs.player_prefab(state, actor, kind, request, geometry)
+              payers = if match?(%{definition: %{mechanism: m}} when is_map(m), geometry), do: [actor.cid], else: []
+              CasterAccount.run(state, payers, &Prefabs.player_prefab(&1, actor, kind, request, geometry))
             else
               error -> {:reply, error, state}
             end
@@ -4474,6 +4451,13 @@ defmodule VoxelRegion.World do
     {:noreply, state}
   end
 
+  defp info({:caster_map_entry, cid, episode, gate, identity}, state) do
+    case state.caster_coherence[cid] do
+      {%{session_epoch: epoch}, _} when epoch > identity.session_epoch -> {:noreply, state}
+      _ -> {:noreply, Casting.map_entry(state, cid, episode, {gate, identity})}
+    end
+  end
+
   # 身体系数变化沿既有 0x83 推送本人；request 0 只刷新状态，报价与支出仍属于各自请求。
   # 拒绝旧 session_epoch 覆盖新会话缓存，并监视上报者 pid 以确保平衡态 NPC 或 Ready 前崩溃亦能自动清理。
   defp info({:body_coherence, cid, factor, gate, identity}, state),
@@ -4506,7 +4490,7 @@ defmodule VoxelRegion.World do
       }
 
       if changed and is_pid(gate) and state.magic != nil do
-        Casting.publish_caster_state({gate, identity}, 0, Casting.caster_status(state, cid))
+        Casting.publish_caster_state({gate, identity}, 0, Casting.caster_status(CasterAccount.load(state, [cid]), cid))
       end
 
       {:noreply, state}
@@ -5887,12 +5871,15 @@ defmodule VoxelRegion.World do
   @impl true
   def code_change(:region_bases, state, _extra), do: {:ok, Map.put_new(state, :region_bases, %{})}
 
-  defp open_caster(state, cid, request_id, recipient, from) do
+  defp caster_view(%{magic: nil}, _), do: {:error, :magic_unavailable}
+  defp caster_view(state, cid), do: {:ok, Casting.caster_status(state, cid)}
+
+  defp open_caster(state, cid, request_id, recipient) do
     state = %{state | caster_recipients: Map.put(state.caster_recipients, cid, recipient)}
 
     case Casting.open_account(state, cid) do
       {:ok, state} ->
-        {:reply, result, state} = call({:caster_state, cid}, from, state)
+        result = caster_view(state, cid)
 
         case result do
           {:ok, caster} -> Casting.publish_caster_state(recipient, request_id, caster)

@@ -32,6 +32,15 @@ defmodule CharacterServer.Assets do
   @doc "查询角色施法能量账。"
   defdelegate caster_state(cid), to: CharacterAssets
 
+  @doc "批量读取本次施法参与人的余额与版本。"
+  defdelegate caster_states(cids), to: CharacterAssets
+
+  @doc "提交施法账，按锁内实发额追加同库日志。"
+  defdelegate apply_caster_changes(key, changes, append \\ fn _ -> :ok end), to: CharacterAssets
+
+  @doc "在已有事务内原子结算施法账。"
+  defdelegate apply_caster_changes_in_tx(key, changes), to: CharacterAssets
+
   @doc "查询角色全部已调谐信标 ID。"
   defdelegate beacon_attunements(cid), to: CharacterAssets
 

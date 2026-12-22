@@ -239,3 +239,9 @@ flowchart TB
   - 青岚（`zone_west, scene_id=1`）：QUIC `41 ms`、`InputStart 904 ms`、行走 `40.95 m`（`0` 停顿、`0` 代填、`OwnerAck max_gap 52 ms`、双跳 RTT p50 `26.89 ms`）；
   - 跨分片信标传奥尔图托尔（`zone_east, scene_id=2, shard_id=2`）：**`relocated 6.72 s`**、`1,071` 区 HTTP（`16.82 MB`）`0` 错误；
   - 奥尔图托尔 `290.4 m` 密集城建连续行走（20/20 路点，连跨 3 窗）：**`0` 停顿（`max_zero 50 ms`）、`0` 代填、`0` 反向拉回、`0` 异常跳变（`max_step 0.40 m`）**、`OwnerAck p50=50 ms / p95=54 ms / max=124 ms`（`>150 ms` 为 `0`）、双跳 RTT `p50=26.90 ms / p95=35.11 ms`。
+
+### 2026-12-21 施法账户与进图回合
+
+共享服由 PG 角色行持有余额。World 在回合内按参与 cid 读取余额与版本，付款顺序由领域层保持，存储层按 cid 升序加锁，日志与扣款在同库提交后才发布。无 Repo 或隔离账户保留本地日志。按 [PostgreSQL 行锁与一致锁序](https://www.postgresql.org/docs/14/explicit-locking.html) 和 [INSERT ON CONFLICT](https://www.postgresql.org/docs/14/sql-insert.html) 处理并发开户与回执竞争，用 [Ecto 事务](https://hexdocs.pm/ecto/Ecto.Repo.html#c:transaction/2) 回滚版本冲突。同步读限单回合单批，沿用同步空间提交边界。File + PG 仅供测试，文件失败不能撤销已提交的 PG。
+
+验收以独立测试库、真实 Player 和两个独立 World 分别验证目录后报价、入场差额、重连与跨片扣后余额，以并发事务验证冲突和重复回执。观察 PG 行、热账、0x83 和 World 稳态空表。命令与日志见工作树 .demo/observe/caster-energy-fix/report.md，双端线上验收另计。

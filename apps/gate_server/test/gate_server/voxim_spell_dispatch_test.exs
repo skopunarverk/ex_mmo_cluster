@@ -178,6 +178,7 @@ defmodule GateServer.VoximSpellDispatchTest do
 
     world_spec =
       {World,
+       world_profile: VoxelRegion.TestSupport.isolated_profile(),
        source: Source,
        root: root,
        observer: self(),

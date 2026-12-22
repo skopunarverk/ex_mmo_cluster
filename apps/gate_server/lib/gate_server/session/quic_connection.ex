@@ -938,10 +938,7 @@ defmodule GateServer.Session.QuicConnection do
         # 魔法增量 1：接纳时经编辑 worker 下发一次施法者状态（request_id 0）。
         # 传送信标：同时下发一次信标目录（request_id 0）。
         %{state | voxim_overlay: true}
-        |> enqueue_edit(
-          {:voxel_caster_state_request,
-           %{request_id: 0, logical_scene_id: state.identity.scene_id}}
-        )
+        |> refresh_caster()
         |> enqueue_edit(
           {:voxel_beacon_directory_request,
            %{request_id: 0, logical_scene_id: state.identity.scene_id}}
@@ -1919,10 +1916,16 @@ defmodule GateServer.Session.QuicConnection do
     }
     |> reset_directory_retry()
     |> refresh_directory()
+    |> refresh_caster()
     |> drain_transfer_frames()
   end
 
   defp transfer_reply(state, {:error, reason}), do: transfer_failed(state, reason)
+
+  defp refresh_caster(state) do
+    enqueue_edit(state, {:voxel_caster_state_request,
+      %{request_id: 0, logical_scene_id: state.identity.scene_id}})
+  end
 
   defp transfer_failed(state, reason) do
     Logger.warning(

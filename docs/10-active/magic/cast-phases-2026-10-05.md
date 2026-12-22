@@ -118,3 +118,7 @@ flowchart LR
 ```
 
 Test-only 验证：`apps/voxel_region/test/magic_staff_bolt_test.exs`（目录 `fixtures/magic/71ca543b…` 为 UE 发布原字节）覆盖报价、开户一次与冷恢复、光弹扣款与热账同额、空账/不足走火、旧浮点余额、取能整数分账、瞄空光弹接纳与散解（运动学与实时采样两路）、加热／取能无效目标仍拒；`magic_semblance_world_test` 覆盖重启时在飞投射物散解记账且 World 存活；`apps/scene_server/test/scene_server/movement/cast_wait_lifecycle_test.exs` 用真实 Player（combat_scope nil）证明光弹照常结算；gate 的接纳 0x83 用例改为开户后余额。既有用例按整数规则改的期望见提交说明。客户端法杖、真实双端与分发未验证。
+
+### 2026-12-21 进图补满与施法账户
+
+真实玩家新入场、信标跨逻辑地图实际落地才按服务端事件编号补差，超容量保留原值。留场恢复、同大陆分片切换、同图传送、复活和状态刷新不补差。订阅只允许首次开户。共享服每个准备、检查、取消结账、出手或供能回合独立读取 PG，待施放记录不保留余额。参考 [分片决策](../cross-cutting/2026-12-21-horizontal-scaling-architecture-decision.md)。

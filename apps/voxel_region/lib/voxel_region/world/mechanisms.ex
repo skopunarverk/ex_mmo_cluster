@@ -592,6 +592,16 @@ defmodule VoxelRegion.World.Mechanisms do
 
   @doc "同一时间最多一条定时消息，每十帧结算一次驱动。"
   def tick(%{mechanism_due: due} = state, due) do
+    payers = for {_, %{mode: :restore} = m} <- state.mechanisms,
+                 payment_due?(m), cid <- Map.keys(m.supply_links), do: cid
+    VoxelRegion.World.CasterAccount.run(state, payers, &advance_all(&1, due))
+  end
+
+  def tick(state, _), do: state
+
+  defp payment_due?(m), do: m.error == nil and rem(m.age + @ms, Structure.tick_ms()) == 0
+
+  defp advance_all(state, due) do
     state =
       case Enum.reduce_while(
              Enum.sort(state.mechanisms),
@@ -631,12 +641,10 @@ defmodule VoxelRegion.World.Mechanisms do
     end
   end
 
-  def tick(state, _), do: state
-
   defp advance({id, m}, {world, txn, dirty}) do
     {m, world} = refresh(world, id, m)
 
-    if m.error == nil and rem(m.age + @ms, Structure.tick_ms()) == 0 do
+    if payment_due?(m) do
       case MechanismEnergy.supply(world, m, txn) do
         {:error, reason} -> {:halt, {:error, id, reason}}
         {world, m, txn} -> {:cont, {put_in(world.mechanisms[id], step(id, power(m))), txn, true}}

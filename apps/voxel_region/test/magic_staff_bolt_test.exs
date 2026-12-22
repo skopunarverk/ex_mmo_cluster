@@ -21,7 +21,6 @@ defmodule VoxelRegion.MagicStaffBoltTest do
   （物品目录夹具 `fixtures/items/c9aa29e6…` 是客户端真实发布物，与此程序一致；`catalog_holdables_test.exs` 读它。本文件用测试内持物表。）
   """
   use ExUnit.Case, async: false
-  require Logger
   alias VoxelRegion.{World, OverlayLog}
   alias VoxelRegion.Magic.{Catalog, Cost, Program, Structure}
   alias VoxelRegion.World.{Admission, Casting}
@@ -110,6 +109,7 @@ defmodule VoxelRegion.MagicStaffBoltTest do
     start_supervised!(
       {World,
        [
+         world_profile: VoxelRegion.TestSupport.isolated_profile(),
          source: Source,
          log: Log,
          root: root,

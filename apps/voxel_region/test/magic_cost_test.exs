@@ -417,6 +417,10 @@ defmodule VoxelRegion.MagicCostTest do
     assert %{taken_mj: 100_000_000, gained_mj: 95_000_000, loss_mj: 5_000_000} =
              Cost.draw(2_000_000_000, 10_000_000_000, 4_900_000_000, c.catalog)
 
+    # 进图不销毁历史超容量余额，取能也不能倒流。
+    assert %{taken_mj: 0, gained_mj: 0, loss_mj: 0} =
+             Cost.draw(1_000, 1_000, 5_000_000_001, c.catalog)
+
     # 受石储能限制。
     assert %{taken_mj: 500_000, gained_mj: 475_000, loss_mj: 25_000} =
              Cost.draw(2_000_000, 500_000, 0, c.catalog)

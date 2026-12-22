@@ -157,9 +157,12 @@ defmodule VoxelRegion.OverlayLog do
     defp unpack(cv), do: {cv, []}
 
     @impl true
-    def append(handle, txn) do
+    def append(handle, txn), do: append(handle, txn, nil)
+
+    @doc "将可选角色扣款与本笔日志交给同一个数据库事务。"
+    def append(handle, txn, caster_op) do
       {cv, opts} = unpack(handle)
-      OverlayLogStore.append(cv, OverlayLog.rows(txn), opts)
+      OverlayLogStore.append(cv, OverlayLog.rows(txn), [caster_op: caster_op] ++ opts)
     end
 
     @impl true

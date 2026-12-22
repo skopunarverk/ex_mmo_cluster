@@ -33,6 +33,7 @@ defmodule VoxelRegion.WorldThermalMountTest do
       name: nil,
       root: root,
       observer: self(),
+      world_profile: VoxelRegion.TestSupport.isolated_profile(),
       source: Source,
       log: Log,
       clock: {WorldClock, clock},

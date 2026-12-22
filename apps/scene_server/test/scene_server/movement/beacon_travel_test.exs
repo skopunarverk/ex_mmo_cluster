@@ -246,6 +246,7 @@ defmodule SceneServer.Movement.BeaconTravelTest do
     world =
       start_supervised!(
         {World,
+         world_profile: VoxelRegion.TestSupport.isolated_profile(),
          source: VoxelRegion.TestSupport.Source,
          root: root,
          name: nil,
@@ -338,8 +339,11 @@ defmodule SceneServer.Movement.BeaconTravelTest do
   # 远离任何信标直接发 from: "" → to: "galaxia:skybridge_gate"，经桥接跳过源信标、免调谐校验公共信标并完成 Relocate 落地。
   test "浮空岛无源信标出发（Hello 63，from: \"\" → galaxia:skybridge_gate）：真实 Scene + Player 远程登岛且非公共信标拒未调谐" do
     test_pid = self()
-    {:ok, island} = MmoContracts.FloatingIsland.galaxia_default()
-    anchor = {0, 3008, 0}
+    # 落点在岛域内，出生点在外，沿用真实岛域判定。
+    {:ok, island} = MmoContracts.FloatingIsland.galaxia_default(%{
+      envelope: %{shape: :cylinder, radius_m: 16, min_y: -32, max_y: 64}
+    })
+    anchor = {64, 496, 32}
 
     # 轻量岛域 World 替身：只响应 beacon_check_destination（校验绝不调用 beacon_check_source）。
     island_world =
@@ -351,6 +355,15 @@ defmodule SceneServer.Movement.BeaconTravelTest do
              fn ->
                loop = fn loop ->
                  receive do
+                   {:"$gen_call", from, {:page_request, _, {:prepare, _}}} ->
+                     GenServer.reply(from, {make_ref(), Source, nil, []})
+                     loop.(loop)
+
+                   {:"$gen_call", from, {:page_request, _, {:canonical_snapshot, box, pid, ref, _, _, _}}} ->
+                     send(pid, {:canonical_snapshot, ref, snapshot(box)})
+                     GenServer.reply(from, :ok)
+                     loop.(loop)
+
                    {:"$gen_call", from,
                     {:page_request, _req, {:beacon_check_destination, cid, id, opts}}} ->
                      send(test_pid, {:island_dest_check, cid, id, opts})
@@ -363,7 +376,7 @@ defmodule SceneServer.Movement.BeaconTravelTest do
                             %{
                               id: "skybridge_gate",
                               core_m: {74.0625, -35.9375, -1859.9375},
-                              landing: {70.5, 558.0 - 3008.0, 40.5},
+                              landing: MmoContracts.FloatingIsland.main_to_local(@landing, anchor),
                               windup_base_s: 0.02,
                               windup_per_km_s: 0.01
                             }}
@@ -436,6 +449,7 @@ defmodule SceneServer.Movement.BeaconTravelTest do
     wait(fn -> Process.whereis(coord_name) != nil end)
     {ctx, p, start} = enter()
 
+    assert_receive {:authority, {:caster_map_entry, 20, "map_entry:join:20:1", _, _}}
     # 1. 非公共浮空岛信标：未调谐显式拒绝，且绝不触发源信标校验
     deny_ref = make_ref()
 
@@ -456,6 +470,7 @@ defmodule SceneServer.Movement.BeaconTravelTest do
     assert_receive {^deny_ref, {:error, :not_attuned}}, 2000
     refute_receive :unexpected_source_check, 50
 
+    refute_receive {:authority, {:caster_map_entry, _, _, _, _}}, 0
     # 2. 公共登岛信标 galaxia:skybridge_gate：from: "" 跳过源信标、免调谐通过读条并完成 Relocate 落地
     ok_ref = make_ref()
 
@@ -486,6 +501,7 @@ defmodule SceneServer.Movement.BeaconTravelTest do
     step(ctx, p, 5, 0)
     {x, _, z} = Player.observe(p).state.position
     assert {x, z} == {lx, lz}
+    assert_receive {:authority, {:caster_map_entry, 20, "map_entry:beacon:53:20:1", _, _}}
   end
 
   # 青岚驿 → 如园（出生窗口 y≈518，如园 y≈306）：落点在更低的窗口里。落脚点按新窗口的移动域向下找，不沿用首个窗口的下沿
@@ -525,6 +541,7 @@ defmodule SceneServer.Movement.BeaconTravelTest do
   end
 
   defp released({ctx, p, start}, from \\ "qinglan") do
+    assert_receive {:authority, {:caster_map_entry, 20, "map_entry:join:20:1", _, _}}
     {ref, key, request} = depart(p, from)
     assert {:error, :casting} = Player.tool_context(p, identity())
 
@@ -549,6 +566,7 @@ defmodule SceneServer.Movement.BeaconTravelTest do
     {x, _, z} = Player.observe(p).state.position
     assert {x, z} == {lx, lz}
     assert {:ok, _} = Player.tool_context(p, identity())
+    refute_receive {:authority, {:caster_map_entry, _, _, _, _}}, 50
     refute_receive {^ref, _}, 50
   end
 

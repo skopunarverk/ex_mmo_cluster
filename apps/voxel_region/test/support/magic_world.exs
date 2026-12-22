@@ -41,6 +41,7 @@ defmodule VoxelRegion.TestSupport.MagicWorld do
   def start_world(c) do
     start_supervised!(
       {World,
+       world_profile: VoxelRegion.TestSupport.isolated_profile(),
        source: Source,
        production_materials: [15],
        log: Log,

@@ -9,8 +9,8 @@ defmodule SceneServer.Movement.CastWaitLifecycleTest do
   使〈取〉的前摇没有预判中断（否则 World 会让 Player 在第 1 步时刻检查并结算，抢在取消之前）。
   """
   use ExUnit.Case, async: false
-  alias SceneServer.Movement.{Player, Scene, CollisionUpdates, Replication}
-  alias MmoContracts.Session
+  alias SceneServer.Movement.Player
+  @box {{0, 0, 0}, {1, 1, 1}}
   alias VoxelRegion.World
   alias VoxelRegion.TestSupport.{Source, SimulationIoLog}
   Code.require_file("../../../../voxel_region/test/support/world_fixtures.exs", __DIR__)
@@ -23,20 +23,11 @@ defmodule SceneServer.Movement.CastWaitLifecycleTest do
       |> File.read!()
       |> Jason.decode!()
   @external_resource @catalog
+  # 生产射程 30 m 覆盖的页全部在 bootstrap 已驻留窗口内。仅扩展夹具射程以触及 x=128 的冷页。
+  @cold_catalog File.read!(@catalog) |> Jason.decode!() |> put_in(["limits", "range_m"], 90) |> Jason.encode!()
   @battery {40, 8, 8}
   @cold {0, {2, 0, 0}}
-  @box {{0, 0, 0}, {1, 1, 1}}
-
-  defmodule Clock do
-    def now(_), do: 0
-    def schedule(_, _, _), do: :ok
-  end
-
-  defmodule Sink do
-    def reliable(pid, _, _, event), do: send(pid, {:wire, event})
-    def datagram(_, _, _), do: :ok
-    def close(_, _, _), do: :ok
-  end
+  Code.require_file("../../support/cast_player.exs", __DIR__)
 
   setup context do
     root =
@@ -64,9 +55,10 @@ defmodule SceneServer.Movement.CastWaitLifecycleTest do
       Path.join(root, "environment.json")
     )
 
-    File.cp!(@catalog, Path.join(root, "magic.json"))
+    File.write!(Path.join(root, "magic.json"), @cold_catalog)
 
     opts = [
+      world_profile: VoxelRegion.TestSupport.isolated_profile(),
       name: nil,
       root: root,
       observer: self(),
@@ -83,7 +75,8 @@ defmodule SceneServer.Movement.CastWaitLifecycleTest do
     floor =
       for x <- 38..42, z <- 6..10, do: {{x, 8, z}, if({x, 8, z} == @battery, do: 42, else: 11)}
 
-    assert {:ok, _} = World.apply_edits(world, floor)
+    # 已知空页不会触发读取，先通过作者入口给目标冷页写入实体。
+    assert {:ok, _} = World.apply_edits(world, [{{130, 8, 8}, 11} | floor])
     stored = battery_row(world)
     assert :ok = World.compact(world)
     seq = World.seq(world)
@@ -97,83 +90,7 @@ defmodule SceneServer.Movement.CastWaitLifecycleTest do
     })
 
     world = start_supervised!({World, opts})
-    parent = self()
-
-    spawn(fn ->
-      ref = make_ref()
-      :ok = World.canonical_snapshot_and_subscribe(world, @box, self(), ref)
-
-      receive do
-        {:canonical_snapshot, ^ref, snapshot} -> send(parent, {:fixture_snapshot, snapshot})
-      end
-    end)
-
-    assert_receive {:fixture_snapshot, snapshot}, 10_000
-
-    profile =
-      File.read!(Path.expand("../../../../../../Voxim/Docs/M0/fixtures/suite.json", __DIR__))
-      |> Jason.decode!()
-      |> Map.fetch!("profile")
-      |> Map.put("fixed_hz", 60)
-
-    config_path = Path.join(root, "movement.json")
-
-    File.write!(
-      config_path,
-      Jason.encode!(%{
-        schema: "voxim-m1-demo-v1",
-        l0_min: [0, 0, 0],
-        l0_max_exclusive: [1, 1, 1],
-        travel_min_m: [1, 1, 1],
-        travel_max_exclusive_m: [63, 20, 20],
-        spawn_probes_m: [[40.5, 12, 8.5]],
-        spawn_min_y_m: 6,
-        profile: profile
-      })
-    )
-
-    config = Scene.load_config!(config_path)
-
-    updates =
-      CollisionUpdates.new(SceneServer.Native.VoximMovement)
-      |> CollisionUpdates.initialize(snapshot)
-
-    store = start_supervised!({MmoTest.BodyStore, []})
-    replication = start_supervised!({Replication, [sink: Sink]})
-    identity = %Session.Identity{session_epoch: 1, scene_id: 1, scene_epoch: 1}
-
-    player =
-      start_supervised!(
-        {Player,
-         [
-           scene: self(),
-           gate: self(),
-           replication: replication,
-           identity: identity,
-           id: 1001,
-           epoch: 1,
-           kind: 0,
-           slot: 0,
-           probe: hd(config.probes),
-           config: config,
-           updates: updates,
-           clock: {Clock, nil},
-           time_origin: 0,
-           time_mono_origin: 0,
-           mono_origin: 0,
-           sink: Sink,
-           body_store: {MmoTest.BodyStore, store: store},
-           scene_id: 1,
-           scene_epoch: 1,
-           content_version: snapshot.content_version,
-           authority_ref: world
-         ]}
-      )
-
-    send(player, {:anchor, 0, updates, snapshot.content_version, snapshot})
-    assert_receive {:wire, %Session.SessionStart{} = session}, 2_000
-    Player.ready(player, identity, session.baseline_transaction_seq, session.collision_revision)
-    assert {:ok, _} = Player.tool_context(player, identity)
+    c = MmoTest.CastPlayer.join(world, root)
     refute VoxelRegion.World.Pages.resident?(:sys.get_state(world), @cold)
 
     on_exit(fn ->
@@ -181,7 +98,7 @@ defmodule SceneServer.Movement.CastWaitLifecycleTest do
       File.rm_rf!(root)
     end)
 
-    %{world: world, player: player, identity: identity, root: root, config: config}
+    c
   end
 
   # 作者初态用的蓄能石属性行：经正式工具查询取得（查询者在石上方 1.5 m 向下看）。
@@ -247,7 +164,7 @@ defmodule SceneServer.Movement.CastWaitLifecycleTest do
       request_id: 1,
       logical_scene_id: 1,
       direction: {1.0, 0.0, 0.0},
-      catalog_digest: :crypto.hash(:sha256, File.read!(@catalog)),
+      catalog_digest: :crypto.hash(:sha256, @cold_catalog),
       micro: {0, 0, 0},
       granularity: 0,
       incarnation: 0,

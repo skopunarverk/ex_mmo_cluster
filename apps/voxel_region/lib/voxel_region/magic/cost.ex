@@ -907,7 +907,8 @@ defmodule VoxelRegion.Magic.Cost do
         :anima -> catalog.anima.draw_efficiency
       end
 
-    taken = min(requested_mj, min(available_mj, round(caster.capacity_j * 1000) - balance_mj))
+    room_mj = MmoContracts.CasterEnergy.refill_mj(balance_mj, trunc(caster.capacity_j * 1000))
+    taken = min(requested_mj, min(available_mj, room_mj))
     gained = round(efficiency * taken)
     %{taken_mj: taken, gained_mj: gained, loss_mj: taken - gained}
   end

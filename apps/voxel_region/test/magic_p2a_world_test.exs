@@ -113,6 +113,7 @@ defmodule VoxelRegion.MagicP2aWorldTest do
   defp start_world(root, clock) do
     start_supervised!(
       {World,
+       world_profile: VoxelRegion.TestSupport.isolated_profile(),
        source: Source,
        log: Log,
        root: root,

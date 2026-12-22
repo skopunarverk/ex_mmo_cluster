@@ -89,6 +89,7 @@ defmodule VoxelRegion.MagicWorldTest do
     start_supervised!(
       {World,
        [
+         world_profile: VoxelRegion.TestSupport.isolated_profile(),
          source: Source,
          log: Log,
          root: root,
@@ -621,6 +622,7 @@ defmodule VoxelRegion.MagicWorldTest do
       start_supervised!(
         {World,
          [
+           world_profile: VoxelRegion.TestSupport.isolated_profile(),
            source: Source,
            log: Log,
            root: island_root,

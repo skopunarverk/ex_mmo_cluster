@@ -19,6 +19,7 @@ defmodule DataService.CharacterAssets do
   """
   use MmoContracts.StateClassed, class: :durable_authoritative
 
+  require Logger
   alias DataService.{Economy, Repo}
   alias Ecto.Adapters.SQL
   alias MmoContracts.Economy, as: Contract
@@ -126,17 +127,134 @@ defmodule DataService.CharacterAssets do
   @spec caster_state(pos_integer()) ::
           %{energy_mj: non_neg_integer(), granted_j: float(), revision: non_neg_integer()} | nil
   def caster_state(cid) when is_integer(cid) and cid > 0 do
+    caster_states([cid])[cid]
+  end
+
+  @doc "一次读取本回合所有参与人的余额与版本。未开户的角色不出现在结果中。"
+  def caster_states([]), do: %{}
+
+  def caster_states(cids) do
+    SQL.query!(
+      Repo,
+      """
+      SELECT cid, energy_mj, granted_j, revision FROM character_caster_state WHERE cid = ANY($1)
+      """,
+      [cids]
+    ).rows
+    |> Map.new(fn [cid, energy, granted, rev] ->
+      {cid, %{energy_mj: energy, granted_j: granted, revision: rev}}
+    end)
+  end
+
+  @doc "独立结算。进图时允许按锁内实发额在同一事务追加热账，回调不得对外发布。"
+  def apply_caster_changes(key, changes, append \\ fn _ -> :ok end) do
+    Repo.transaction(fn ->
+      {:ok, result} = apply_caster_changes_in_tx(key, changes)
+
+      unless result.replayed do
+        case append.(result) do
+          :ok -> :ok
+          {:error, reason} -> Repo.rollback(reason)
+        end
+      end
+
+      result
+    end)
+  end
+
+  @doc "在调用方 Repo 事务中按 cid 升序结算。版本冲突、重复开户或透支回滚整笔事务。"
+  def apply_caster_changes_in_tx(key, changes) do
+    true = Repo.in_transaction?()
+
+    {kind, cid, payload} =
+      case changes do
+        {:refill_to_capacity, cid, _} ->
+          # 同一次入场跨目录更新重放也只同步余额。
+          {"caster_entry", cid, %{"caster_entry" => cid}}
+
+        accounts when map_size(accounts) > 0 ->
+          digest = :crypto.hash(:sha256, :erlang.term_to_binary(accounts, [:deterministic]))
+          {"caster", Enum.min(Map.keys(accounts)), %{"caster_changes" => Base.encode64(digest)}}
+      end
+
+    case claim_receipt_in_tx(key, kind, cid, payload) do
+      :claimed ->
+        {:ok, settle_caster(changes)}
+
+      {:replayed, %{payload: ^payload}} ->
+        case changes do
+          {:refill_to_capacity, ^cid, _} ->
+            balance = caster_state(cid).energy_mj
+            {:ok, %{before_mj: balance, after_mj: balance, granted_mj: 0, replayed: true}}
+
+          _ ->
+            {:ok, %{replayed: true}}
+        end
+
+      {:replayed, _} ->
+        Repo.rollback(:caster_key_conflict)
+    end
+  end
+
+  defp settle_caster({:refill_to_capacity, cid, capacity}) do
+    balance = lock_caster(cid, :current)
+    grant = MmoContracts.CasterEnergy.refill_mj(balance, capacity)
+
+    if balance > capacity do
+      Logger.warning(
+        "caster_over_capacity cid=#{cid} balance_mj=#{balance} capacity_mj=#{capacity}"
+      )
+    end
+
+    write_caster(cid, balance + grant, grant)
+    %{before_mj: balance, after_mj: balance + grant, granted_mj: grant, replayed: false}
+  end
+
+  defp settle_caster(changes) do
+    Enum.each(Enum.sort(changes), fn {cid, %{expected_rev: expected, delta_mj: delta} = change} ->
+      balance = lock_caster(cid, expected)
+      if balance + delta < 0, do: Repo.rollback(:insufficient_caster_energy)
+      write_caster(cid, balance + delta, Map.get(change, :granted_mj, 0))
+    end)
+
+    %{replayed: false}
+  end
+
+  defp lock_caster(cid, expected) do
+    if expected in [:unopened, :current] do
+      inserted =
+        SQL.query!(
+          Repo,
+          """
+          INSERT INTO character_caster_state (cid, updated_at) VALUES ($1, $2)
+          ON CONFLICT (cid) DO NOTHING
+          """,
+          [cid, DateTime.utc_now()]
+        )
+
+      if expected == :unopened and inserted.num_rows == 0,
+        do: Repo.rollback(:caster_revision_conflict)
+    end
+
     case SQL.query!(
            Repo,
-           "SELECT energy_mj, granted_j, revision FROM character_caster_state WHERE cid = $1",
+           "SELECT energy_mj, revision FROM character_caster_state WHERE cid = $1 FOR UPDATE",
            [cid]
          ).rows do
-      [[energy_mj, granted_j, rev]] ->
-        %{energy_mj: energy_mj, granted_j: granted_j, revision: rev}
-
-      [] ->
-        nil
+      [[balance, rev]] when expected in [:unopened, :current] or rev == expected -> balance
+      _ -> Repo.rollback(:caster_revision_conflict)
     end
+  end
+
+  defp write_caster(cid, balance, grant) do
+    SQL.query!(
+      Repo,
+      """
+      UPDATE character_caster_state SET energy_mj = $2, granted_j = granted_j + $3,
+        revision = revision + 1, updated_at = $4 WHERE cid = $1
+      """,
+      [cid, balance, grant / 1000, DateTime.utc_now()]
+    )
   end
 
   @doc "查询角色全部已调谐信标 ID（按字典序）。"
@@ -956,7 +1074,6 @@ defmodule DataService.CharacterAssets do
       end)
 
     loadout = loadout(cid)
-    caster = caster_state(cid)
     beacons = beacon_attunements(cid)
 
     %{
@@ -965,7 +1082,6 @@ defmodule DataService.CharacterAssets do
       phase_inventory: phase_inventory,
       item_balances: items,
       equipped_loadouts: if(map_size(loadout) > 0, do: %{cid => loadout}, else: %{}),
-      caster_energy: if(caster, do: %{cid => caster.energy_mj}, else: %{}),
       beacon_attunements: if(beacons != [], do: %{cid => beacons}, else: %{})
     }
   end
@@ -978,13 +1094,11 @@ defmodule DataService.CharacterAssets do
     mat_deltas = Map.get(deltas, :material_deltas, %{})
     phase_updates = Map.get(deltas, :phase_updates, %{})
     item_deltas = Map.get(deltas, :item_deltas, %{})
-    caster_delta_mj = Map.get(deltas, :caster_delta_mj)
-    caster_init_mj = Map.get(deltas, :caster_init_mj)
     attuned_beacons = Map.get(deltas, :attuned_beacons, [])
     food_receipts = Map.get(deltas, :food_receipts, [])
 
     if mat_deltas == %{} and phase_updates == %{} and item_deltas == %{} and
-         is_nil(caster_delta_mj) and is_nil(caster_init_mj) and attuned_beacons == [] and
+         attuned_beacons == [] and
          food_receipts == [] do
       {:ok, %{replayed: false, revoked_cids: []}}
     else
@@ -1040,25 +1154,6 @@ defmodule DataService.CharacterAssets do
                 [cid, mat, pe * 1.0, max(pu, 0), now]
               )
             end)
-
-            if is_integer(caster_init_mj) and caster_init_mj >= 0 do
-              SQL.query!(
-                Repo,
-                """
-                INSERT INTO character_caster_state (cid, energy_mj, granted_j, revision, updated_at)
-                VALUES ($1, $2, 0.0, 1, $3)
-                ON CONFLICT (cid) DO NOTHING
-                """,
-                [cid, caster_init_mj, now]
-              )
-            end
-
-            if is_integer(caster_delta_mj) and caster_delta_mj != 0 do
-              case adjust_caster_energy_in_tx(cid, caster_delta_mj) do
-                {:ok, _} -> :ok
-                {:error, reason} -> Repo.rollback(reason)
-              end
-            end
 
             Enum.each(attuned_beacons, fn beacon_id ->
               SQL.query!(
@@ -1137,36 +1232,11 @@ defmodule DataService.CharacterAssets do
 
   @doc false
   def adjust_caster_energy_in_tx(cid, delta_mj) when is_integer(cid) and is_integer(delta_mj) do
-    now = DateTime.utc_now()
-
-    SQL.query!(
-      Repo,
-      """
-      INSERT INTO character_caster_state (cid, energy_mj, granted_j, revision, updated_at)
-      VALUES ($1, 0, 0.0, 0, $2)
-      ON CONFLICT (cid) DO NOTHING
-      """,
-      [cid, now]
-    )
-
-    [[cur]] =
-      SQL.query!(
-        Repo,
-        "SELECT energy_mj FROM character_caster_state WHERE cid = $1 FOR UPDATE",
-        [cid]
-      ).rows
-
-    next = cur + delta_mj
-
+    next = lock_caster(cid, :current) + delta_mj
     if next < 0 do
       {:error, :insufficient_energy}
     else
-      SQL.query!(
-        Repo,
-        "UPDATE character_caster_state SET energy_mj = $2, revision = revision + 1, updated_at = $3 WHERE cid = $1",
-        [cid, next, now]
-      )
-
+      write_caster(cid, next, 0)
       {:ok, next}
     end
   end
