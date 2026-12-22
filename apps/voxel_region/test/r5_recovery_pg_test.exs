@@ -166,6 +166,7 @@ defmodule VoxelRegion.R5RecoveryPgTest do
 
     on_exit(fn ->
       :persistent_term.erase({MeasuredDb, :observer})
+      :ok = OverlayLogStore.reset_world(@cv)
       File.rm_rf!(root)
     end)
 

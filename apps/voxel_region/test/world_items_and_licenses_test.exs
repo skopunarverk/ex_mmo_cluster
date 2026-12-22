@@ -96,6 +96,11 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
 
   # 正式 PG 单真值：装备与卸下落盘在 character_loadouts，不污染 World 切点 seq，两次冷启动后无损恢复。
   test "PG 切点后的装备与卸下经两次冷启动恢复", %{root: root, catalog: catalog} do
+    # 只在用例边界清空同版本的空间日志与页，保留两次冷启动之间的真实切点。
+    cv = VoxelRegion.ItemCase.Source.content_version(nil)
+    :ok = DataService.Voxel.OverlayLogStore.reset_world(cv)
+    on_exit(fn -> DataService.Voxel.OverlayLogStore.reset_world(cv) end)
+
     opts = Keyword.put(world_opts(root, catalog, nil), :log, OverlayLog.Db)
     w = start_supervised!({World, opts})
     cid = 71003
