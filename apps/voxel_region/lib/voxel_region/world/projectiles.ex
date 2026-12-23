@@ -48,7 +48,8 @@ defmodule VoxelRegion.World.Projectiles do
   恢复时 Scene 也未接入（沿 v1 `settle_restored`）。已冻结的人物命中交付照常重投同一目标（不可变收据，Player 去重）。
   """
   require Logger
-  alias VoxelRegion.Damage
+  alias VoxelRegion.{Damage,ShardBounds}
+  alias VoxelRegion.World.{Halo,Meteor}
   alias VoxelRegion.Magic.Semblance
   alias VoxelRegion.World.{Clock, HeatCommit, Mechanisms, PageLoad, Pages, Structures, Supply}
   import VoxelRegion.World.Canonical, only: [decoded: 3, region_of: 1]
@@ -82,8 +83,10 @@ defmodule VoxelRegion.World.Projectiles do
     backend = state.projectile_backend
     clock = state.server_clock
 
+    flights = Structures.flights(state)
+
     {sampled, local} =
-      Enum.split_with(Structures.flights(state), fn {_, e} ->
+      Enum.split_with(flights, fn {_, e} ->
         backend != nil and not is_map_key(e.body, :infowave)
       end)
 
@@ -100,9 +103,30 @@ defmodule VoxelRegion.World.Projectiles do
 
       local = for {id, e} <- local, do: {id, shot(state, e.body, now)}
 
+      bounds = state[:shard_bounds]
+      peers = %{halo: %{peers: get_in(state, [:halo, :peers])}}
+
+      spheres =
+        for {id, %{body: %{shape: 0} = b}} <- flights,
+            bounds != nil,
+            terrain_radius(b) > 0,
+            not is_map_key(b, :infowave),
+            into: %{},
+            do: {id, b}
+
       task =
         Task.async(fn ->
-          if(shots == [], do: [], else: backend.poll(shots, clock)) ++ local_results(local, clock)
+          results = if(shots == [], do: [], else: backend.poll(shots, clock)) ++ local_results(local, clock)
+
+          fronts =
+            for {id, _, result} <- results,
+                body = spheres[id],
+                {:ok, age} <- [sample_age(result)],
+                {segments, _} = trajectory(body, age, bounds),
+                into: %{},
+                do: {id, Halo.frontier(bounds, segments, terrain_radius(body))}
+
+          {results, {fronts, Halo.sample_borders(peers, fronts)}}
         end)
 
       %{state | projectile_task: task}
@@ -176,7 +200,9 @@ defmodule VoxelRegion.World.Projectiles do
   投射物提交点（任务结果过页闸后）：只接纳仍存在、且飞行进度与发出时相同的结果（期间已终止或已推进的旧结果丢弃）。
   每个飞行体逐弦段求地形，与人物命中比先后，取最早的接触结算；无接触只推进飞行进度。
   """
-  def accept(state, results) do
+  def accept(state, results) when is_list(results), do: accept(state, {results, {%{}, %{}}})
+
+  def accept(state, {results, {fronts, occupancy}}) do
     entries = Structures.all(state)
 
     {waves, ordinary} =
@@ -201,7 +227,7 @@ defmodule VoxelRegion.World.Projectiles do
         entry = Map.get(Structures.all(state), id)
 
         cond do
-          entry == nil ->
+          entry == nil or is_map_key(entry, :handoff) ->
             state
 
           Map.has_key?(entry, :delivery) and match?({:delivered, _}, result) ->
@@ -212,11 +238,12 @@ defmodule VoxelRegion.World.Projectiles do
 
           match?(%{flight: %{age_s: ^from}}, entry.body) ->
             # 任务过页闸期间机构历史可能已退休。此时整段停裁，不复用旧命中比例。
-            {:ok,age} = sample_age(result)
+            {:ok, age} = sample_age(result)
             start = entry.body.t0_us + round(from * 1.0e6)
             stop = entry.body.t0_us + round(age * 1.0e6)
-            if stop > start and Mechanisms.projectile_limit(state,start,stop) == stop,
-              do: flown(state,id,entry.body,result,absorbers),
+
+            if stop > start and Mechanisms.projectile_limit(state, start, stop) == stop,
+              do: flown(state, id, entry.body, result, absorbers, {fronts[id], occupancy}),
               else: state
 
           true ->
@@ -268,20 +295,23 @@ defmodule VoxelRegion.World.Projectiles do
     end
   end
 
-  defp flown(state, id, body, {:sample, age, actor, hit, sampled_us}, absorbers),
-    do: flown(state, id, body, {:sample, age, actor, hit, sampled_us, nil}, absorbers)
+  defp flown(state, id, body, {:sample, age, actor, hit, sampled_us}, absorbers, proof),
+    do: flown(state, id, body, {:sample, age, actor, hit, sampled_us, nil}, absorbers, proof)
 
-  defp flown(state, id, body, {:sample, age, actor, hit, sampled_us, candidates}, absorbers) do
+  defp flown(
+         state,
+         id,
+         body,
+         {:sample, age, actor, hit, sampled_us, candidates},
+         absorbers,
+         {front, occupancy}
+       ) do
     from = body.flight.age_s
-    through_us = body.t0_us + round(age * 1.0e6)
     # 受击规则和释放共用提交时刻，几何只读各弦自己的时间窗。
     pose_now_us = MmoContracts.ServerTime.server_us(state.server_clock)
 
-    segments =
-      Semblance.flight_segments(
-        %{origin: body.origin, velocity: body.velocity, age_s: from, massless: body.massless},
-        age
-      )
+    {segments, cut} = trajectory(body, age, state.shard_bounds)
+    until_s = if cut, do: elem(cut, 0), else: age
 
     {terrain, state} = walk(segments, body, state)
 
@@ -297,11 +327,23 @@ defmodule VoxelRegion.World.Projectiles do
     person =
       case hit do
         {fraction, target} when age > from ->
-          {from + (age - from) * fraction, target}
+          t = from + (age - from) * fraction
+          if t <= until_s, do: {t, target}
 
         _ ->
           nil
       end
+
+    # 只有无本地接触且可完整移交的弦段，才能冻结等待目标准备时核实超时的前缘。
+    {border, verify} =
+      case front && Halo.border_hit(state, front, occupancy, cut) do
+        {:verify, _, prefix} when terrain == nil and shield_hit == nil and person == nil -> {nil, prefix}
+        {:verify, t, _} -> {{:domain, t, :missing_halo}, []}
+        hit -> {hit, []}
+      end
+
+    terrain =
+      if border != nil and (terrain == nil or elem(border, 1) < elem(terrain, 1)), do: border, else: terrain
 
     earliest = select_earliest_contact(shield_hit, terrain, person)
 
@@ -309,14 +351,24 @@ defmodule VoxelRegion.World.Projectiles do
     stop =
       case earliest do
         {:person, {t, _}} -> t
-        nil -> age
+        nil -> until_s
         hit -> elem(hit, 1)
       end
 
     {state, absorbed?} =
       Supply.projectile(state, id, segments, stop, sampled_us, absorbers)
 
+    age = until_s
+    through_us = body.t0_us + round(age * 1.0e6)
+
     case earliest do
+      nil when cut != nil ->
+        {t, cell} = cut
+        {state, t_eff, _, extra} = pre_contact_viscous(state, id, from, t, age, through_us, pose_now_us)
+        state = Structures.advance(state, id, t_eff)
+        state = if absorbed? or map_size(extra) > 0, do: commit({state, extra}), else: state
+        Halo.transfer(state, id, cell, verify)
+
       {:person, {t, %{kind: :vehicle} = hull}} ->
         {state, t_eff, _, damp_extra} = pre_contact_viscous(state, id, from, t, age, through_us, pose_now_us)
         {state, extra} = Structures.land(state, id, t_eff, hull.impact_point, :vehicle, pose_now_us)
@@ -364,7 +416,7 @@ defmodule VoxelRegion.World.Projectiles do
           pre_contact_viscous(state, id, from, t, age, through_us, pose_now_us)
 
         {state, hit_extra} =
-          if target != :mechanism and piercing?(body) do
+          if target not in [:mechanism, :halo] and piercing?(body) do
             Structures.pierce_terrain(state, id, t_eff, point, target, rem_age, %{
               actor: actor,
               hit: hit,
@@ -377,12 +429,16 @@ defmodule VoxelRegion.World.Projectiles do
             Structures.land(state, id, t_eff, point, target, pose_now_us)
           end
 
-        commit({state, merge_viscous_extra(damp_extra, hit_extra)})
+        extra = merge_viscous_extra(damp_extra, hit_extra)
+
+        if is_map_key(body, :meteor) and target not in [:mechanism, :halo] do
+          Meteor.impact(state, id, point, body.meteor, extra)
+        else
+          commit({state, extra})
+        end
 
       {:domain, t, reason} ->
-        Logger.warning(
-          "voxel_structure_out_of_domain sid=#{inspect(id)} t_s=#{t} reason=#{inspect(reason)}"
-        )
+        Logger.warning("voxel_structure_out_of_domain sid=#{inspect(id)} t_s=#{t} reason=#{inspect(reason)}")
 
         state |> Structures.advance(id, t) |> Structures.dissipate(id, :out_of_domain) |> commit()
 
@@ -539,7 +595,7 @@ defmodule VoxelRegion.World.Projectiles do
   def walk([{t0, t1, a, b} | rest], body, state, broken) do
     radius = terrain_radius(body)
 
-    case readable_regions(state, Semblance.sphere_regions(a, b, radius)) do
+    case readable_regions(state, owned_regions(state[:shard_bounds],a,b,radius)) do
       {:error, reason, state} ->
         {{:domain, t0, reason}, state}
 
@@ -611,6 +667,8 @@ defmodule VoxelRegion.World.Projectiles do
   end
 
   @doc "分别返回可能破坏地形的实体弦段页、只读的波包与追踪视线页。"
+  def result_pages(state, {results, _evidence}), do: result_pages(state, results)
+
   def result_pages(state, results) do
     all = Structures.all(state)
 
@@ -620,7 +678,7 @@ defmodule VoxelRegion.World.Projectiles do
           %{body: %{flight: %{age_s: ^from}} = body} <- [all[id]],
           do: {body, age}
 
-    {impact, waves} = flight_pages(flights)
+    {impact, waves} = flight_pages(flights, state[:shard_bounds])
 
     homing =
       for {id, from, {:sample, age, _, _, _, eligible}} <- results,
@@ -648,10 +706,10 @@ defmodule VoxelRegion.World.Projectiles do
 
   defp landing?(_, _, _), do: false
 
-  defp flight_pages(flights) do
+  defp flight_pages(flights, bounds) do
     {waves, shots} = Enum.split_with(flights, fn {body, _} -> is_map_key(body, :infowave) end)
     keys = for {body, age} <- waves, page <- wave_regions(body, age), uniq: true, do: {0, page}
-    {chord_keys(shots), keys}
+    {chord_keys(shots, bounds), keys}
   end
 
   defp wave_regions(body, age) do
@@ -667,16 +725,36 @@ defmodule VoxelRegion.World.Projectiles do
     end
   end
 
-  defp chord_keys(flights) do
+  defp trajectory(body, age, bounds) do
+    shot = %{origin: body.origin, velocity: body.velocity, age_s: body.flight.age_s, massless: body.massless}
+    ShardBounds.cut(bounds, Semblance.flight_segments(shot, age))
+  end
+
+  defp owned_regions(bounds, a, b, radius) do
+    Enum.filter(Semblance.sphere_regions(a, b, radius), &ShardBounds.owns_l0_region?(bounds, &1))
+  end
+
+  @doc "发射只预热未来一个驻留窗口的 L0 走廊，不做命中预测。"
+  def preheat(bounds, launch) do
+    {segments, _} =
+      ShardBounds.cut(bounds, Semblance.flight_segments(Map.put(launch, :age_s, 0.0), @lookahead_s))
+
+    for {_, _, a, b} <- segments,
+        page <- owned_regions(bounds, a, b, launch.radius_m),
+        uniq: true,
+        do: {0, page}
+  end
+
+  defp chord_keys(flights, bounds) do
     for {body, age} <- flights,
-        shot = %{
-          origin: body.origin,
-          velocity: body.velocity,
-          age_s: body.flight.age_s,
-          massless: body.massless
-        },
-        {_, _, a, b} <- Semblance.flight_segments(shot, age),
-        region <- Semblance.sphere_regions(a, b, terrain_radius(body)),
+        {segments, _} = trajectory(body, age, bounds),
+        radius =
+          if(is_map_key(body, :meteor),
+            do: max(body.meteor.radius, terrain_radius(body)),
+            else: terrain_radius(body)
+          ),
+        {_, _, a, b} <- segments,
+        region <- owned_regions(bounds, a, b, radius),
         uniq: true,
         do: {0, region}
   end
@@ -691,7 +769,7 @@ defmodule VoxelRegion.World.Projectiles do
       for {_, %{body: %{flight: %{age_s: age}} = body}} <- Structures.flights(state),
           do: {body, age + @lookahead_s}
 
-    {impact, waves} = flight_pages(flights)
+    {impact, waves} = flight_pages(flights,state[:shard_bounds])
     {:ok, {Pages.with_ancestors(impact), waves, []}}
   end
 

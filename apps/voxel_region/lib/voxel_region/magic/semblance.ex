@@ -554,6 +554,22 @@ defmodule VoxelRegion.Magic.Semblance do
     |> Enum.reverse()
   end
 
+  @doc "用同一个球盒求交器枚举真正触及的片外宏格，剔除仅包围盒相交的角格。"
+  def border_cells(bounds, a, b, r) do
+    delta = vec_sub(b, a)
+
+    cells(a, b, r, 1, [], fn cell, acc ->
+      if VoxelRegion.ShardBounds.owns_cell?(bounds, cell) do
+        acc
+      else
+        case sphere_box(a, delta, r, cell, 1) do
+          nil -> acc
+          f -> [{f, cell} | acc]
+        end
+      end
+    end)
+  end
+
   @doc "球心沿弦段扫过实占微格的首触，返回比例、球心和占用目标。零半径沿用中心线 DDA。"
   def segment_sphere(a, b, shape, state, _at, cast) when is_tuple(shape) or shape == 0 do
     half = if is_tuple(shape), do: shape, else: {0, 0, 0}

@@ -197,7 +197,9 @@ defmodule VoxelRegion.World.MagicAdmission do
     quotas = state.magic.quotas
     zero = %{units: 0.0, npc_units: 0.0, flights: 0, awake_nodes: 0, casters: %{}}
 
-    Enum.reduce(VoxelRegion.World.Structures.all(state), zero, fn {_, entry}, u ->
+    reserved = for {key, p} <- get_in(state, [:halo, :prepared_projectiles]) || %{}, do: {key, p.entry}
+
+    Enum.reduce(Stream.concat(VoxelRegion.World.Structures.all(state), reserved), zero, fn {_, entry}, u ->
       body = entry.body
 
       # 世界物理轨道炮弹丸（controller == :world）不占用玩家/NPC/分区魔法结构配额。
@@ -270,8 +272,37 @@ defmodule VoxelRegion.World.MagicAdmission do
         }
       )
       when controller in @controllers do
+    admit_candidate(state, cid, controller, candidate(group, quotas))
+  end
+
+  @doc "已在飞的弹体复用本片飞行配额。世界物理弹独占世界源名额，不占玩家保底。"
+  def admit_flight(state, %{body: %{controller: :world}}), do: world_flight_slot(state)
+  def admit_flight(%{magic: nil}, _), do: {:error, :magic_disabled}
+
+  def admit_flight(state, entry) do
+    thermal = awake_thermal?(entry)
+
+    candidate = %{
+      units: weight(state.magic.quotas, thermal, length(entry.structure.rules)),
+      thermal: thermal,
+      flight: true,
+      folded: Structure.folded?(entry.structure)
+    }
+
+    admit_candidate(state, entry.body.caster, entry.body.controller, candidate)
+  end
+
+  @doc "世界物理弹按分区基础飞行槽独立限额。"
+  def world_flight_slot(state) do
+    live = Enum.count(VoxelRegion.World.Structures.all(state), fn {_, e} -> e.body.controller == :world end)
+    held = Enum.count(state.halo.prepared_projectiles, fn {_, p} -> p.entry.body.controller == :world end)
+    quotas = VoxelRegion.World.Structures.catalog_for(state).quotas
+    below(live + held, quotas.region_flight_slots_base, :flight_quota)
+  end
+
+  defp admit_candidate(state, cid, controller, candidate) do
+    quotas = state.magic.quotas
     usage = usage(state)
-    candidate = candidate(group, quotas)
     present = present(state)
     mine = Map.get(usage.casters, cid, %{units: 0.0, structures: 0, flights: 0})
 

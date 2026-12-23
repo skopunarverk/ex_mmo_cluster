@@ -78,7 +78,7 @@ defmodule VoxelRegion.World do
   def content_version(server \\ @name),
     do: VoxelRegion.World.PageLoad.call(server, :content_version)
 
-  @file_snapshot_entries ["overlay.log", "overlay.log.checkpoint", "pages.etf", "prefabs"]
+  @file_snapshot_entries ["overlay.log.projectiles.checkpoint", "overlay.log", "overlay.log.checkpoint", "pages.etf", "prefabs"]
 
   def seq(server \\ @name, timeout \\ 5_000),
     do: VoxelRegion.World.PageLoad.call(server, :seq, timeout)
@@ -179,13 +179,8 @@ defmodule VoxelRegion.World do
   def halo_liquid_state(server, cell),
     do: VoxelRegion.World.PageLoad.call(server, {:halo_liquid_state, cell})
 
-  @doc "将本片中指定飞行投射物移交至邻片继续飞行。"
-  def handoff_halo_projectile(server, handoff_id, structure_id, peer),
-    do:
-      VoxelRegion.World.PageLoad.call(
-        server,
-        {:halo_projectile_handoff_send, handoff_id, structure_id, peer}
-      )
+  @doc "发射单个有界陨石；返回结构身份，实际命中由投射物拍裁决。"
+  def launch_meteor(server, spec), do: VoxelRegion.World.PageLoad.call(server, {:launch_meteor, spec})
 
   @doc "载荷缓存与生成统计，以及区域基底、稀疏增量、refined 宏格和 instance 数量；entries 指缓存条目数。"
   def stats(server \\ @name, timeout \\ 5_000),
@@ -2126,7 +2121,7 @@ defmodule VoxelRegion.World do
         true = state.magic == nil or state.thermal != nil
 
         # 持久化的结构记录一次校验换回运行值（魔法 v2 切片 4c，Q4-7）；须先于本回合任何写日志的事务。
-        state = VoxelRegion.World.Structures.restore(state)
+        state = state |> VoxelRegion.World.Structures.restore() |> VoxelRegion.World.Halo.restore()
         :ets.insert(state.snapshot_ets, {:combat_protection, state.protection})
 
         state =
@@ -2242,6 +2237,7 @@ defmodule VoxelRegion.World do
   # `{:error, reason}` 回执（客户端为 `ResultFrame.error`）。工具 / 施法的 action 0 只查询、不提交，照常服务。
   # 进行中的动作（已接纳的施法、信标读条、热 / 液体步进）走到自己的提交边界；回落由写回确认恢复（`PageCut.assess/1`）。
   @commit_calls [
+    :launch_meteor,
     :place_core,
     :mechanism_intent,
     :mechanism_supply,
@@ -2344,9 +2340,16 @@ defmodule VoxelRegion.World do
 
   def handle_call(message, from, state), do: admit_call(state, message, from, nil)
 
+  defp prepare_call(state, {:launch_meteor, spec}) do
+    with {:ok, launch} <- VoxelRegion.World.Meteor.prepare(state, spec), do: {:ok, {:launch_meteor, launch}}
+  end
+
+  defp prepare_call(_, message), do: {:ok, message}
+
   defp admit_call(state, message, from, request) do
     with :ok <- Access.admit(message),
          :ok <- ProfileGate.admit(state.world_profile, message),
+         {:ok, message} <- prepare_call(state, message),
          {:ok, state} <- admit_query(state, message) do
       input = Admission.input({:call, message, from}, Clock.monotonic(state), request)
       gate_input(input, state, 0) |> continue_callback()
@@ -2523,6 +2526,9 @@ defmodule VoxelRegion.World do
       max_sync_level: state.max_sync_level,
       seq: state.seq,
       halo_heat_ledger: state.halo.heat_ledger,
+      committed_handoffs: VoxelRegion.World.Halo.commits(state),
+      pending_projectiles: Map.keys(state.halo.pending_projectiles),
+      prepared_projectiles: Map.keys(state.halo.prepared_projectiles),
       halo_pending_liquid: state.halo.pending_liquid,
       structures_count: map_size(VoxelRegion.World.Structures.all(state))
     }
@@ -2531,7 +2537,7 @@ defmodule VoxelRegion.World do
   end
 
   defp call({:register_halo_peer, peer_id, peer_spec}, _from, state) do
-    {:reply, :ok, put_in(state.halo.peers[peer_id], peer_spec)}
+    {:reply, :ok, VoxelRegion.World.Halo.register(state, peer_id, peer_spec)}
   end
 
   defp call({:halo_heat_flux, flux_id, target_cell, delta_j, source_temp_k}, _from, state) do
@@ -2564,11 +2570,13 @@ defmodule VoxelRegion.World do
     {:reply, VoxelRegion.World.Halo.liquid_cell_state(state, cell), state}
   end
 
-  defp call({:halo_projectile_handoff_send, handoff_id, structure_id, peer}, _from, state) do
-    {reply, next} =
-      VoxelRegion.World.Halo.handoff_projectile(state, handoff_id, structure_id, peer)
+  defp call({:halo_projectile_border, cells}, _from, state) do
+    {occupancy, state} = VoxelRegion.World.Halo.read_border(state, cells)
+    {:reply, {:ok, occupancy}, state}
+  end
 
-    {:reply, reply, next}
+  defp call({:launch_meteor, launch}, _from, state) do
+    VoxelRegion.World.Meteor.launch(state, launch)
   end
 
   defp call(:residency_status, _from, state), do: {:reply, Residency.observe(state), state}
@@ -4339,6 +4347,7 @@ defmodule VoxelRegion.World do
   # Player / Scene 发来、要读页的异步消息（M2b）：过读取闭包的闸，缺页即挂起、装完重放。
   # 施法授权带最终姿态，结算重新求射线：同样过闸（评审 A2）。
   @paged_infos [
+    :halo_projectile_prepare,
     :prepare_cast,
     :quote_cast,
     :authorize_cast,
@@ -5182,8 +5191,34 @@ defmodule VoxelRegion.World do
     {:noreply, VoxelRegion.World.Halo.ack_liquid_transfer(state, flux_id, result)}
   end
 
-  defp info({:halo_projectile_handoff, handoff_id, structure_id, entry}, state) do
-    {:noreply, VoxelRegion.World.Halo.receive_projectile(state, handoff_id, structure_id, entry)}
+  defp info({:halo_projectile_down, ref, :process, _, reason}, state) do
+    {:noreply, VoxelRegion.World.Halo.down(state, ref, reason)}
+  end
+
+  defp info({:halo_projectile_query, key}, state), do: {:noreply, VoxelRegion.World.Halo.query(state, key)}
+
+  defp info({:halo_projectile_decision, key, target}, state),
+    do: {:noreply, VoxelRegion.World.Halo.decision(state, key, target)}
+
+  defp info({:halo_projectile_abort, key}, state),
+    do: {:noreply, VoxelRegion.World.Halo.finish(state, key, :abort)}
+
+  defp info({:halo_projectile_confirm, key, target}, state),
+    do: {:noreply, VoxelRegion.World.Halo.confirm(state, key, target)}
+
+  defp info({:halo_projectile_retire, src, through}, state),
+    do: {:noreply, VoxelRegion.World.Halo.retire(state, src, through)}
+
+  defp info({:halo_projectile_prepare, key, source, cell, entry}, state) do
+    {:noreply, VoxelRegion.World.Halo.prepare(state, key, source, cell, entry)}
+  end
+
+  defp info({:halo_projectile_ack, key, result}, state) do
+    {:noreply, VoxelRegion.World.Halo.decide(state, key, result)}
+  end
+
+  defp info({:halo_projectile_commit, key}, state) do
+    {:noreply, VoxelRegion.World.Halo.finish(state, key, :commit)}
   end
 
   defp info({:retry_death_drop, input}, state), do: {:noreply, replay(input, state, 1)}
@@ -5415,6 +5450,10 @@ defmodule VoxelRegion.World do
   defp redo(entry, attempt, reason, state),
     do: redo(Admission.input(entry, Clock.monotonic(state)), attempt, reason, state)
 
+  defp page_failed({:halo_projectile_prepare, key, source, _, _}, error, state) do
+    VoxelRegion.World.Halo.reject(state, key, source, error)
+  end
+
   defp page_failed({:volley_step, cid, token}, error, state) do
     if Volley.next(state, cid, token), do: Volley.cancel(state, cid, error), else: state
   end
@@ -5520,6 +5559,7 @@ defmodule VoxelRegion.World do
                 :adopt_liquid,
                 :prepare_intent,
                 :prepared_intent,
+                :halo_projectile_prepare,
                 :body_tool,
                 :body_contact,
                 :body_detach,

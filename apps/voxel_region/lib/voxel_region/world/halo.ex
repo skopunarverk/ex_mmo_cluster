@@ -8,9 +8,11 @@ defmodule VoxelRegion.World.Halo do
   2. **跨缝热传导/热辐射通量**：以唯一 `flux_id` 幂等注入目标格热能，重放零双算；
   3. **跨缝液体质量与相态焓守恒转移**：源片先扣减 `units` 与对应 `enthalpy_j` 并登记挂账，邻片按 `flux_id` 幂等接纳；
      目标格阻挡或满容时显式拒收，源片收到拒收回执后全额退回质量与焓，严格零损耗；
-  4. **跨缝投射物移交**：飞行体越出本片 `shard_bounds` 且命中邻片时，源片摘除并异步移交完整飞行记录，邻片按 `handoff_id` 幂等接管。
+  4. **跨缝投射物移交**：源片冻结，邻片准备，源片提交移出，邻片按 `handoff_id` 幂等接管。
   """
 
+  require Logger
+  alias VoxelRegion.World.{HeatCommit, MagicAdmission, ProfileGate, Structures}
   import Bitwise
   import VoxelRegion.World.Canonical
 
@@ -27,6 +29,8 @@ defmodule VoxelRegion.World.Halo do
       ring_index: %{},
       # %{ {kind, flux_id} => true } 幂等去重表
       receipts: %{},
+      pending_projectiles: %{},
+      prepared_projectiles: %{},
       # %{flux_id => %{from_cell, material, units, enthalpy_j}} 在途液体转移挂账
       pending_liquid: %{},
       # %{cell => total_joules} 跨缝热通量累计观测账（无热环境或测试核对能量守恒）
@@ -300,40 +304,434 @@ defmodule VoxelRegion.World.Halo do
     end
   end
 
-  @doc "跨缝投射物移交：源片从 `thermal.structures` 摘除飞行体并异步交给邻片继续飞行。"
-  @spec handoff_projectile(map(), term(), term(), pid() | atom()) ::
-          {{:ok, :handed_off} | {:error, atom()}, map()}
-  def handoff_projectile(%{thermal: nil} = state, _handoff_id, _structure_id, _peer),
-    do: {{:error, :unknown_projectile}, state}
+  @prepare_ms 3000
+  @query_ms 500
 
-  def handoff_projectile(state, handoff_id, structure_id, peer) do
-    structures = Map.get(state.thermal, :structures, %{})
+  # 预备项不是可见出生，不消耗世界 seq。复用 OverlayLog 的单份原子检查点。
+  # 先写预备再 ACK，先写接纳事务再删预备。两写之间退出时以热事务收据裁决。
+  @doc "恢复预备项，旧进程及定时器身份不落盘。"
+  def restore(%{shard_bounds: nil} = state), do: state
+  def restore(%{thermal: nil} = state), do: state
 
-    case Map.pop(structures, structure_id) do
-      {nil, _} ->
-        {{:error, :unknown_projectile}, state}
+  def restore(%{log: {backend, handle}} = state) do
+    case backend.replay(VoxelRegion.OverlayLog.projectile_handle(handle)) do
+      [] ->
+        state
 
-      {entry, rest} ->
-        send(peer, {:halo_projectile_handoff, handoff_id, structure_id, entry})
-        {{:ok, :handed_off}, put_in(state.thermal[:structures], rest)}
+      [%{prepared_projectiles: saved}] ->
+        Enum.reduce(saved, state, fn {key, entry}, s ->
+          if received?(s, key) do
+            s
+          else
+            stage(s, key, nil, Structures.restore_prepared(entry, s))
+          end
+        end)
     end
   end
 
-  @doc "目标分片按 `handoff_id` 幂等接管邻片移交的飞行投射物，并唤醒投射物驱动拍。"
-  @spec receive_projectile(map(), term(), term(), map()) :: map()
-  def receive_projectile(%{thermal: nil} = state, _handoff_id, _structure_id, _entry), do: state
+  defp checkpoint(%{log: {backend, handle}}, items) do
+    records = Map.new(items, fn {key, p} -> {key, Structures.to_record(p.entry)} end)
 
-  def receive_projectile(state, handoff_id, structure_id, entry) do
-    if Map.has_key?(state.halo.receipts, {:projectile, handoff_id}) do
+    backend.checkpoint(VoxelRegion.OverlayLog.projectile_handle(handle), %{
+      seq: 0,
+      entries: [],
+      coarse: [],
+      prepared_projectiles: records
+    })
+  rescue
+    e in File.Error ->
+      Logger.error("voxel_projectile_checkpoint_failed reason=#{Exception.message(e)}")
+      {:error, :projectile_checkpoint_failed}
+  end
+
+  defp stage(state, {src, _, _} = key, source, entry) do
+    item = %{source: source, entry: entry, timer: schedule_query(key)}
+
+    if source == nil and is_map_key(state.halo.peers, src) do
+      send(state.halo.peers[src].pid, {:halo_projectile_decision, key, self()})
+    end
+
+    put_in(state.halo.prepared_projectiles[key], item)
+  end
+
+  defp schedule_query(key), do: Process.send_after(self(), {:halo_projectile_query, key}, @query_ms)
+
+  @doc "已提交的源决定投影，未确认项和最近一次确认可查。"
+  def commits(state) do
+    for {key, {peer, :committed, _}} <- decisions(state), into: %{}, do: {key, peer}
+  end
+
+  defp decisions(%{thermal: nil}), do: %{}
+  defp decisions(state), do: Map.get(state.thermal, :projectile_decisions, %{})
+
+  @doc "只在源段无接触后冻结。移交期间保留原结构，飞行和热拍不再消费它。"
+  def transfer(state, id, cell, front) do
+    entry = state.thermal.structures[id]
+
+    case peer_for_cell(state, cell) do
+      {:ok, peer_id, peer} ->
+        key = {state.shard_id, id, state.seq + 1}
+        ref = :erlang.monitor(:process, peer, [{:tag, :halo_projectile_down}])
+
+        timer =
+          Process.send_after(self(), {:halo_projectile_ack, key, {:rejected, :prepare_timeout}}, @prepare_ms)
+
+        pending = %{peer: peer, peer_id: peer_id, entry: entry, monitor: ref, timer: timer}
+        request = Map.put(entry, :border, {state.shard_bounds, front})
+        send(peer, {:halo_projectile_prepare, key, self(), cell, request})
+
+        state
+        |> put_in([:halo, :pending_projectiles, key], pending)
+        |> put_in([:thermal, :structures, id, :handoff], key)
+
+      :none ->
+        stop(state, id, :no_peer)
+    end
+  end
+
+  @doc "准备中的邻片退出时由源片终止；提交后监视器已撤销。"
+  def down(state, ref, reason) do
+    case Enum.find(state.halo.pending_projectiles, fn {_, p} -> p.monitor == ref end) do
+      {key, _} -> decide(state, key, {:rejected, reason})
+      nil -> state
+    end
+  end
+
+  @doc "重复准备不再依赖入口页驻留。"
+  def prepared?(state, key), do: is_map_key(state.halo.prepared_projectiles, key) or received?(state, key)
+
+  defp received?(state, {src, _, cut} = key) do
+    cut <= (get_in(state, [:thermal, :projectile_floor, src]) || 0) or
+      get_in(state, [:thermal, :projectile_receipts, key]) == true
+  end
+
+  @doc "准备仅预留飞行名额，不产生结构出生或能量入账。"
+  def prepare(state, {src, id, _} = key, source, cell, request) do
+    if prepared?(state, key) do
+      send(source, {:halo_projectile_ack, key, {:ok, :prepared}})
       state
     else
-      structures = Map.put(Map.get(state.thermal, :structures, %{}), structure_id, entry)
+      {{bounds, front}, entry} = Map.pop(request, :border, {nil, []})
 
-      state
-      |> put_in([:halo, :receipts, {:projectile, handoff_id}], true)
-      |> put_in([:thermal, :structures], structures)
-      |> Projectiles.wake()
+      with :ok <- ProfileGate.admit(state.world_profile, {:halo_projectile_prepare, key, source, cell, entry}),
+           true <- ShardBounds.owns_cell?(state.shard_bounds, cell) or {:error, :outside_shard},
+           true <- state.thermal != nil or {:error, :thermal_disabled},
+           true <- transferable?(entry, id) or {:error, :invalid_projectile},
+           {:ok, state} <- Projectiles.readable_regions(state, [Spatial.region_of(cell)]),
+           {:clear, state} <- inspect_border(state, front),
+           :ok <- MagicAdmission.admit_flight(state, entry),
+           :ok <- checkpoint(state, Map.put(state.halo.prepared_projectiles, key, %{entry: entry})) do
+        state = if bounds, do: put_in(state.halo.peers[src], %{pid: source, bounds: bounds}), else: state
+        state = stage(state, key, source, entry)
+        send(source, {:halo_projectile_ack, key, {:ok, :prepared}})
+        state
+      else
+        {:error, reason} -> reject(state, key, source, reason)
+        {:error, reason, state} -> reject(state, key, source, reason)
+        {:hit, t, point, state} -> reject(state, key, source, {:border_hit, t, point})
+      end
     end
+  end
+
+  defp transferable?(%{body: %{flight: %{age_s: _}} = body, structure: %{id: id}} = entry, id),
+    do:
+      not is_map_key(body, :infowave) and not is_map_key(entry, :delivery) and
+        Map.get(entry, :feeds, %{}) == %{}
+
+  defp transferable?(_, _), do: false
+
+  @doc "准备或装页失败显式回拒。"
+  def reject(state, key, source, reason) do
+    send(source, {:halo_projectile_ack, key, {:rejected, reason}})
+    state
+  end
+
+  @doc "源片唯一决定点。先持久化移出或中止，随后才能投递决定。"
+  def decide(state, {_, id, _} = key, result) do
+    case Map.pop(state.halo.pending_projectiles, key) do
+      {nil, _} ->
+        state
+
+      {p, rest} ->
+        Process.demonitor(p.monitor, [:flush])
+        Process.cancel_timer(p.timer)
+        state = put_in(state.halo.pending_projectiles, rest)
+        decision = if result == {:ok, :prepared}, do: :committed, else: :aborted
+
+        # 无在途项且无提交决定始终解释为中止，因此旧中止只需保留最近一笔诊断。
+        history =
+          Map.reject(decisions(state), fn {_, {peer, status, _}} ->
+            peer == p.peer_id and status == :aborted
+          end)
+
+        state =
+          put_in(
+            state.thermal[:projectile_decisions],
+            Map.put(history, key, {p.peer_id, decision, decision == :aborted})
+          )
+
+        next =
+          case result do
+            {:ok, :prepared} ->
+              energy = Structures.stored_mj(%{id => p.entry})
+
+              state
+              |> update_in([:thermal, :structure_transfer_out_mj], &((&1 || 0) + energy))
+              |> update_in([:thermal, :structures], &Map.delete(&1, id))
+              |> HeatCommit.thermal_commit([], %{structures: %{id => nil}})
+
+            {:rejected, {:border_hit, t, point}} ->
+              {state, extra} = Structures.land(state, id, t, point, :halo)
+              HeatCommit.thermal_commit(state, [], extra)
+
+            {:rejected, reason} ->
+              stop(state, id, reason)
+          end
+
+        Logger.info(
+          "voxel_projectile_decision key=#{inspect(key)} target=#{p.peer_id} decision=#{decision} seq=#{next.seq}"
+        )
+
+        decision(next, key, p.peer)
+    end
+  end
+
+  defp stop(state, id, reason) do
+    Logger.warning("voxel_structure_out_of_domain sid=#{inspect(id)} reason=#{inspect(reason)}")
+    {state, extra} = Structures.dissipate(state, id, :out_of_domain)
+    HeatCommit.thermal_commit(state, [], extra)
+  end
+
+  @doc "重新注册后向恢复的源片查询决定。"
+  def register(state, peer_id, peer) do
+    for {{^peer_id, _, _} = key, _} <- state.halo.prepared_projectiles do
+      send(peer.pid, {:halo_projectile_decision, key, self()})
+    end
+
+    # 若确认发出前任一端重启，重新登记时补交尚未被水位覆盖的接收确认。
+    if through = get_in(state, [:thermal, :projectile_floor, peer_id]) do
+      send(peer.pid, {:halo_projectile_confirm, {:through, state.shard_id, through}, self()})
+    end
+
+    for {{^peer_id, _, _} = key, true} <- get_in(state, [:thermal, :projectile_receipts]) || %{} do
+      send(peer.pid, {:halo_projectile_confirm, key, self()})
+    end
+
+    put_in(state.halo.peers[peer_id], peer)
+  end
+
+  @doc "预备期间只查决定。源处于 pending 时继续等下一次查询，不重发预备。"
+  def query(state, {src, _, _} = key) do
+    case state.halo.prepared_projectiles[key] do
+      nil ->
+        state
+
+      p ->
+        source = get_in(state, [:halo, :peers, src, :pid]) || p.source
+        if source, do: send(source, {:halo_projectile_decision, key, self()})
+        put_in(state.halo.prepared_projectiles[key].timer, schedule_query(key))
+    end
+  end
+
+  @doc "仅重放既有决定。源冷启不恢复冻结，因此无决定且无挂账即中止。"
+  def decision(state, key, target) do
+    cond do
+      match?({_, :committed, _}, decisions(state)[key]) -> send(target, {:halo_projectile_commit, key})
+      not is_map_key(state.halo.pending_projectiles, key) -> send(target, {:halo_projectile_abort, key})
+      true -> :ok
+    end
+
+    state
+  end
+
+  @doc "只消费一次预备，等待中的预备不占本地结构身份。"
+  def finish(state, {src, _, _} = key, decision) do
+    {p, rest} = Map.pop(state.halo.prepared_projectiles, key)
+
+    state =
+      if p do
+        Process.cancel_timer(p.timer)
+        state = if decision == :commit, do: arrive(state, key, p.entry), else: state
+        :ok = checkpoint(state, rest)
+        put_in(state.halo.prepared_projectiles, rest)
+      else
+        state
+      end
+
+    source = get_in(state, [:halo, :peers, src, :pid]) || (p && p.source)
+
+    if source && state.thermal != nil && (decision == :abort or received?(state, key)),
+      do: send(source, {:halo_projectile_confirm, key, self()})
+
+    state
+  end
+
+  defp arrive(state, key, entry) do
+    tick = Structures.commit_tick(state)
+    id = {state.seq + 1, 0}
+    entry = update_in(entry.structure, &%{&1 | id: id, born_tick: min(tick, &1.born_tick), last_tick: tick})
+    energy = Structures.stored_mj(%{id => entry})
+    record = Structures.record(entry.body, entry.wire, 1)
+
+    state
+    |> update_in([:thermal, :projectile_receipts], &Map.put(&1 || %{}, key, true))
+    |> update_in([:thermal, :structure_transfer_in_mj], &((&1 || 0) + energy))
+    |> put_in([:thermal, :active], true)
+    |> update_in([:thermal, :structures], &Map.put(&1 || %{}, id, entry))
+    |> HeatCommit.thermal_commit([], %{structures: %{id => record}})
+    |> Projectiles.wake()
+  end
+
+  @doc "对端已落盘才推进回收水位；同 cut 尚有缺口时不能越过。保留每个邻片最近的可查决定。"
+  def confirm(state, {:through, peer, through}, target) do
+    # 源在收到确认后、下一笔热事务前退出时，目标可能已经压缩了对应收据。
+    for {{_, _, cut} = key, {^peer, _, false}} <- decisions(state), cut <= through, reduce: state do
+      s -> confirm(s, key, target)
+    end
+  end
+
+  def confirm(state, key, target) do
+    case decisions(state)[key] do
+      nil ->
+        state
+
+      {peer, result, _} ->
+        all = Map.put(decisions(state), key, {peer, result, true})
+        open = for {{_, _, cut}, p} <- state.halo.pending_projectiles, p.peer_id == peer, do: cut
+        waiting = for {{_, _, cut}, {^peer, _, false}} <- all, do: cut
+        through = Enum.min(open ++ waiting, fn -> state.seq + 1 end) - 1
+        done = for {k, {^peer, _, true}} <- all, do: k
+        latest = Enum.max_by(done, &elem(&1, 2), fn -> nil end)
+        send(target, {:halo_projectile_retire, state.shard_id, through})
+        put_in(state.thermal[:projectile_decisions], Map.drop(all, done -- [latest]))
+    end
+  end
+
+  @doc "已确认前缀仅留一个单调水位，迟到的旧 prepare 或 commit 不能再次接管。"
+  def retire(state, src, through) do
+    state
+    |> update_in(
+      [:thermal, :projectile_floor],
+      &Map.update(&1 || %{}, src, through, fn prev -> max(prev, through) end)
+    )
+    |> update_in(
+      [:thermal, :projectile_receipts],
+      &Map.reject(&1 || %{}, fn
+        {{^src, _, cut}, _} -> cut <= through
+        _ -> false
+      end)
+    )
+  end
+
+  @doc "逐弹保留单格邻环的接触序列和首个环外时刻。中心是否越缝不改变可查询前缀。"
+  def frontier(bounds, segments, radius) do
+    contacts =
+      for {t0, t1, a, b} <- segments,
+          not ShardBounds.contains_sweep?(bounds, a, b, radius),
+          {f, cell} <- VoxelRegion.Magic.Semblance.border_cells(bounds, a, b, radius) do
+        {t0 + (t1 - t0) * f, VoxelRegion.Magic.Semblance.interpolate(a, b, f), cell}
+      end
+
+    {prefix, rest} =
+      contacts
+      |> Enum.sort()
+      |> Enum.uniq_by(&elem(&1, 2))
+      |> Enum.split_while(fn {_, _, {x, _, z} = cell} ->
+        {i, _, k} = ShardBounds.nearest_cell(bounds, cell)
+        max(abs(x - i), abs(z - k)) <= 1
+      end)
+
+    case rest do
+      [] -> {prefix, nil}
+      [{t, _, _} | _] -> {prefix, {:domain, t, :outside_halo}}
+    end
+  end
+
+  @doc "整个投射物采样任务按目标进程合并只读请求。跨片只传去重后的 XYZ 格，不传弹体时序。"
+  def sample_borders(state, fronts) do
+    cells = for {_, {prefix, _}} <- fronts, {_, _, cell} <- prefix, uniq: true, do: cell
+    routes = for cell <- cells, {:ok, _, peer} <- [peer_for_cell(state, cell)], do: {peer, cell}
+
+    routes
+    |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+    |> Enum.reduce(%{}, fn {peer, cells}, acc ->
+      Map.merge(acc, sample_peer(peer, cells))
+    end)
+  end
+
+  defp sample_peer(peer, cells) do
+    case VoxelRegion.World.PageLoad.call(peer, {:halo_projectile_border, cells}, @prepare_ms) do
+      {:ok, occupancy} -> occupancy
+      {:error, _} = error -> Map.new(cells, &{&1, error})
+    end
+  catch
+    :exit, {:timeout, _} -> Map.new(cells, &{&1, :timeout})
+    :exit, reason -> Map.new(cells, &{&1, {:error, {:halo_unavailable, reason}}})
+  end
+
+  @doc "逐格返回权威占用或明确的不可读原因，单格未知不改变同批其他格的语义。"
+  def read_border(state, cells) do
+    Enum.reduce(cells, {%{}, state}, fn cell, {occupancy, s} ->
+      {value, s} = border_cell(s, cell)
+      {Map.put(occupancy, cell, value), s}
+    end)
+  end
+
+  defp border_cell(state, cell) do
+    cond do
+      not ShardBounds.owns_cell?(state.shard_bounds, cell) ->
+        {{:error, :outside_shard}, state}
+
+      is_map_key(state.refined, cell) or VoxelRegion.World.Fine.solid_reserved?(state, cell) ->
+        {{:error, :refined_halo}, state}
+
+      true ->
+        case cell_value(state, 0, cell) do
+          {:ok, {m, _}, s} -> {MmoContracts.VoxelMaterialCatalog.blocks_movement?(m), s}
+          {:error, reason, s} -> {{:error, reason}, s}
+        end
+    end
+  end
+
+  defp inspect_border(state, front) do
+    Enum.reduce_while(front, {:clear, state}, fn {t, point, cell}, {:clear, s} ->
+      case border_cell(s, cell) do
+        {false, s} -> {:cont, {:clear, s}}
+        {true, s} -> {:halt, {:hit, t, point, s}}
+        {{:error, reason}, s} -> {:halt, {:error, reason, s}}
+      end
+    end)
+  end
+
+  @doc "按每枚弹自身的首触时序取第一个实体或未知，前缀全空才考虑环外事件。"
+  def border_hit(state, {prefix, edge}, occupancy, cut) do
+    Enum.find_value(prefix, edge, fn {t, point, cell} ->
+      case Map.get(occupancy, cell) do
+        true ->
+          {:terrain, t, point, :halo}
+
+        false ->
+          nil
+
+        {:error, reason} ->
+          {:domain, t, reason}
+
+        missing ->
+          region = state.shard_bounds |> ShardBounds.nearest_cell(cell) |> Spatial.region_of()
+          cached = ring_overrides(state, 0, region)[Payload.local(region, cell)]
+
+          cond do
+            cached != nil and MmoContracts.VoxelMaterialCatalog.blocks_movement?(elem(cached, 0)) ->
+              {:terrain, t, point, :halo}
+
+            missing == :timeout and cut != nil and edge == nil ->
+              {:verify, t, prefix}
+
+            true ->
+              {:domain, t, :missing_halo}
+          end
+      end
+    end)
   end
 
   @doc "判断坐标是否落入某个邻片，若是则返回对应邻片 `{peer_id, peer_pid}`。"
@@ -341,7 +739,12 @@ defmodule VoxelRegion.World.Halo do
           {:ok, String.t(), pid() | atom()} | :none
   def peer_for_cell(%{halo: %{peers: peers}}, cell) when map_size(peers) > 0 do
     case Enum.find(peers, fn {_id, %{bounds: b}} -> ShardBounds.owns_cell?(b, cell) end) do
-      {peer_id, %{pid: pid}} -> {:ok, peer_id, pid}
+      {peer_id, %{pid: name}} ->
+        case GenServer.whereis(name) do
+          nil -> :none
+          pid -> {:ok, peer_id, pid}
+        end
+
       nil -> :none
     end
   end

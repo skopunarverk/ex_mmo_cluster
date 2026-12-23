@@ -152,6 +152,8 @@ defmodule VoxelRegion.World.Structures do
   # 切片 5 加 `structure_body_mj`：人物命中时进入目标组织的能量（Q5-2），按去向与进格的释放分列。
   @accounts [
     :structure_created_mj,
+    :structure_transfer_in_mj,
+    :structure_transfer_out_mj,
     :structure_heat_in_mj,
     :structure_gravity_work_mj,
     :structure_light_mj,
@@ -508,7 +510,7 @@ defmodule VoxelRegion.World.Structures do
   defp heat_target(%{granularity: 2} = target), do: %{target | granularity: 1}
   defp heat_target(target), do: target
 
-  defp contact(kind) when kind in [:vehicle,:mechanism], do: nil
+  defp contact(kind) when kind in [:vehicle,:mechanism,:halo], do: nil
   defp contact(target) do
     node = heat_target(target)
     %{target: target, key: VoxelRegion.ThermalGeometry.key(node), cell: Damage.macro(target)}
@@ -835,7 +837,10 @@ defmodule VoxelRegion.World.Structures do
   def flights(state),
     do:
       all(state)
-      |> Enum.filter(fn {_, e} -> (e.body.flight != nil or Map.has_key?(e.body, :infowave)) and not Map.has_key?(e, :delivery) end)
+      |> Enum.filter(fn {_, e} ->
+        (e.body.flight != nil or Map.has_key?(e.body, :infowave)) and not Map.has_key?(e, :delivery) and
+          not is_map_key(e, :handoff)
+      end)
       |> Enum.sort()
 
   @doc "已冻结、等待目标 Player 接纳的人物命中交付，按 id 升序。"
@@ -1215,7 +1220,9 @@ defmodule VoxelRegion.World.Structures do
   def replay_thermal(_, %{structures_delta: _}), do: raise("voxel_structure_delta_invalid reason=shape")
   def replay_thermal(_, thermal), do: thermal
 
-  defp to_record(%{structure: s} = entry), do: %{entry | structure: Structure.to_record(s)}
+  @doc "日志和未决移交检查点共用同一结构记录。"
+  def to_record(%{structure: s} = entry),
+    do: Map.delete(%{entry | structure: Structure.to_record(s)}, :handoff)
 
   @doc """
   World 恢复后一次校验持久化的结构记录并换成运行值（持久化加载是信任边界，AGENTS.md §2.2「极简哲学·信任边界校验一次」）。记录损坏、物理体或动态字段
@@ -1297,6 +1304,12 @@ defmodule VoxelRegion.World.Structures do
   # #16；只在为 true 时出现，冷重启后不再把仍在的边当作首次）。
   @optional_keys [:feeds, :delivery, :deferred, :calm, :conducted]
 
+  @doc "未决弹在源片拍号上冻结，接纳时才切换到本地拍号。"
+  def restore_prepared(%{structure: s} = record, state) do
+    {:ok, entry} = from_record(s.id, record, catalog_for(state), s.last_tick)
+    entry
+  end
+
   defp from_record(id, %{structure: s, body: body, wire: wire} = record, magic, commit_tick) do
     # 旧存档只冻结了采样时刻，兼容仅限载入边界。
     record = case record do
@@ -1352,6 +1365,7 @@ defmodule VoxelRegion.World.Structures do
     keys = if Map.has_key?(body, :infowave), do: [:infowave | keys], else: keys
     keys = if anchor == @body_anchor, do: [:target_life_generation | keys], else: keys
     keys = if Map.has_key?(body, :proto_id), do: [:proto_id | keys], else: keys
+    keys = if Map.has_key?(body, :meteor), do: [:meteor | keys], else: keys
     keys = if Map.has_key?(body, :launch_origin), do: [:launch_origin | keys], else: keys
 
     restorable_wave?(body) and Enum.sort(Map.keys(body)) == Enum.sort(keys) and shape in 0..2 and
@@ -1732,6 +1746,12 @@ defmodule VoxelRegion.World.Structures do
 
       # 已冻结人物命中交付的结构不步进（不出账、不计时、不触发），等目标接纳结果在投射物提交点终止（沿 v1 合同）；
       # 它们也不是干预场的目标（设计 §7.3 末条“冻结期不可驱散”）。
+      # 移交冻结时不结算热耗，源片持久化拍号仍须可恢复。
+      state =
+        Enum.reduce(state.halo.pending_projectiles, state, fn {{_, sid, _}, _}, acc ->
+          put_in(acc.thermal.structures[sid].structure.last_tick, tick)
+        end)
+
       indexed = indexed_structures(structures)
       {waves, ordered} = Enum.split_with(indexed, fn {_, e} -> Map.has_key?(e.body, :infowave) end)
       state = Enum.reduce(waves, state, fn {id, _}, acc ->
@@ -2321,7 +2341,7 @@ defmodule VoxelRegion.World.Structures do
     {s, kinetic} = Structure.settle_kinetic(s)
 
     {site, state} = site_at(state, body)
-    {s, triggered} = evaluate_hit(s, site, true, now_us, catalog)
+    {s, triggered} = evaluate_hit(s, site, body, now_us, catalog)
     {state, extra} = finish_contact(state, id, %{entry | body: body}, s, [kinetic], triggered, site, if(target in [:vehicle,:mechanism], do: target, else: :terrain), now_us)
     extra = merge_bursts(extra, impact_burst)
 
@@ -2829,13 +2849,17 @@ defmodule VoxelRegion.World.Structures do
   @doc "读取尚未击穿的实占用，球体取真实半径，其他形状保留中心线及贴面偏移。"
   def sweep(a, b, shape, state, broken) do
     at = fn micro, s ->
-      {target, s} = target_at(micro, s)
+      {target, s} =
+        if VoxelRegion.ShardBounds.owns_cell?(s[:shard_bounds], elem(VoxelRegion.Prefab.macro_slot(micro), 0)),
+           do: target_at(micro, s),
+           else: {nil, s}
+
       if target && MapSet.member?(broken, Damage.key(target)), do: {nil, s}, else: {target, s}
     end
 
     cast = fn origin, dir, len, s -> cast(origin, dir, len, s, at) end
 
-    Semblance.segment_sphere(a,b,shape,state,at,cast)
+    Semblance.segment_sphere(a, b, shape, state, at, cast)
   end
 
   defp pierce_break_mj(%{properties: nil}, _body, _target, _count), do: :stop
@@ -2920,17 +2944,6 @@ defmodule VoxelRegion.World.Structures do
     catalog = catalog_for(state)
     now_us = MmoContracts.ServerTime.server_us(state.server_clock)
     next_seq = state.seq + 1
-    {release_index, _} = Enum.find(catalog.symbols, fn {_, sym} -> sym.id == "resp.release" end)
-
-    release_rule = %{
-      priority: 0,
-      readings: [%{kind: :contact, pending: false}],
-      responses: [%VoxelRegion.Magic.Program.Glyph{index: release_index, id: "resp.release", params: %{}}],
-      backup: :none,
-      backup_response: nil,
-      fired_tick: nil
-    }
-
     {state, records, bursts} =
       launches
       |> Enum.with_index()
@@ -2938,86 +2951,7 @@ defmodule VoxelRegion.World.Structures do
         id = {next_seq, idx}
         {dx, dy, dz} = launch.direction
         velocity = {dx * launch.speed_mps, dy * launch.speed_mps, dz * launch.speed_mps}
-        # 纯物理金属电枢只携带电磁加速转化出的真实动能 `kinetic_mj`，不虚构额外魔法储能 `e_op_mj`，
-        # 撞停时仅按真实剩余动能结算机械破损、碎石撞击与局部热沉积，不凭空引爆大火球。
-        e_cap_mj = max(1_000_000, launch.kinetic_mj * 2)
-
-        struct_val = %Structure{
-          id: id,
-          born_tick: tick,
-          last_tick: tick,
-          units: 2.0,
-          precision: 1.0,
-          volume_m3: 0.125 * 0.125 * 0.125,
-          e_cap_mj: e_cap_mj,
-          e_min_mj: 1,
-          phi_cap_w: 500_000.0,
-          r_base_per_s: 0.0,
-          t_ref_k: 293.15,
-          c_th_j_per_k: nil,
-          e_op_mj: 1,
-          e_th_mj: 0,
-          kinetic_mj: launch.kinetic_mj,
-          pending_leak_mj: 0,
-          glow_w: 0,
-          glow_capable: false,
-          contact_layer: %{
-            load_cap_mj: max(200_000_000, launch.kinetic_mj * 4),
-            thickness_mm: 50,
-            enabled: true,
-            absorbed_mj: 0
-          },
-          rules: [release_rule],
-          status: :running
-        }
-
-        body = %{
-          caster: 0,
-          controller: :world,
-          combat_scope: nil,
-          shape: 1,
-          half: {0.0625, 0.0625, 0.0625},
-          size1_m: 0.0625,
-          size2_mm: 63,
-          size3_mm: 63,
-          proto_id: launch.armature.material,
-          mass_g: launch.mass_g,
-          massless: false,
-          ends_on_contact: true,
-          coupling: [:conduct, :contact],
-          anchor_type: 0,
-          origin: launch.origin,
-          velocity: velocity,
-          t0_us: now_us,
-          flight_s: 1.0,
-          rest: launch.origin,
-          contact: nil,
-          # D1-A①：工坊轨道炮走世界源人物采样（遵循目标 Harm，不虚构玩家反冲与 F2）。
-          flight: %{
-            age_s: 0.0,
-            source: %{kind: :world, cid: 0, identity: nil, life_generation: 0, position: launch.origin}
-          }
-        }
-
-        wire = %{
-          load: 0,
-          coherence: 255,
-          status: [:flying],
-          failed_segments: 0,
-          temperature_k: 950.0,
-          glow_color: 0,
-          glow_w: 0.0
-        }
-
-        entry = %{structure: struct_val, body: body, wire: wire}
-        created_mj = stored_mj(%{id => entry})
-
-        thermal =
-          s_acc.thermal
-          |> Map.put(:active, true)
-          |> Map.put(:commit_tick, tick)
-          |> Map.update(:structures, %{id => entry}, &Map.put(&1, id, entry))
-          |> Map.update(:structure_created_mj, created_mj, &(&1 + created_mj))
+        {s_acc, entry} = physical_launch(s_acc, id, tick, now_us, velocity, launch, catalog)
 
         muzzle_burst =
           Bursts.mechanical_impact(
@@ -3036,7 +2970,7 @@ defmodule VoxelRegion.World.Structures do
             "kinetic_mj=#{launch.kinetic_mj} total_cost_mj=#{launch.total_cost_mj} arc_loss_mj=#{launch.arc_loss_mj}"
         )
 
-        {%{s_acc | thermal: thermal}, Map.put(recs, id, record(body, wire, 1)), Map.merge(b_acc, muzzle_burst)}
+        {s_acc, Map.put(recs, id, record(entry.body, entry.wire, 1)), Map.merge(b_acc, muzzle_burst)}
       end)
 
     extra =
@@ -3047,9 +2981,138 @@ defmodule VoxelRegion.World.Structures do
     {state, extra}
   end
 
-  defp catalog_for(%{magic: %Catalog{} = catalog}), do: catalog
+  @doc "生成世界源球形弹，和电枢共用接触释放、人物采样与初始能量入账。"
+  def launch_meteor(state, id, launch) do
+    now = MmoContracts.ServerTime.server_us(state.server_clock)
+    physical_launch(state, id, commit_tick(state), now, launch.velocity, launch, catalog_for(state))
+  end
 
-  defp catalog_for(_state) do
+  defp physical_launch(state, id, tick, now_us, velocity, launch, catalog) do
+    {release_index, _} = Enum.find(catalog.symbols, fn {_, sym} -> sym.id == "resp.release" end)
+
+    release_rule = %{
+      priority: 0,
+      readings: [%{kind: :contact, pending: false}],
+      responses: [%VoxelRegion.Magic.Program.Glyph{index: release_index, id: "resp.release", params: %{}}],
+      backup: :none,
+      backup_response: nil,
+      fired_tick: nil
+    }
+
+    # 世界弹只带实际初动能和显式热额，保留接触释放规则所需的最小运行能量。
+    e_cap_mj = max(1_000_000, launch.kinetic_mj * 2)
+
+    struct_val = %Structure{
+      id: id,
+      born_tick: tick,
+      last_tick: tick,
+      units: 2.0,
+      precision: 1.0,
+      volume_m3: 0.125 * 0.125 * 0.125,
+      e_cap_mj: e_cap_mj,
+      e_min_mj: 1,
+      phi_cap_w: 500_000.0,
+      r_base_per_s: 0.0,
+      t_ref_k: 293.15,
+      c_th_j_per_k: nil,
+      e_op_mj: 1,
+      e_th_mj: 0,
+      kinetic_mj: launch.kinetic_mj,
+      pending_leak_mj: 0,
+      glow_w: 0,
+      glow_capable: false,
+      contact_layer: %{
+        load_cap_mj: max(200_000_000, launch.kinetic_mj * 4),
+        thickness_mm: 50,
+        enabled: true,
+        absorbed_mj: 0
+      },
+      rules: [release_rule],
+      status: :running
+    }
+
+    body = %{
+      caster: 0,
+      controller: :world,
+      combat_scope: nil,
+      shape: 1,
+      half: {0.0625, 0.0625, 0.0625},
+      size1_m: 0.0625,
+      size2_mm: 63,
+      size3_mm: 63,
+      mass_g: launch.mass_g,
+      massless: false,
+      ends_on_contact: true,
+      coupling: [:conduct, :contact],
+      anchor_type: 0,
+      origin: launch.origin,
+      velocity: velocity,
+      t0_us: now_us,
+      flight_s: 1.0,
+      rest: launch.origin,
+      contact: nil,
+      # 世界源人物采样遵循目标 Harm，不虚构玩家反冲。
+      flight: %{
+        age_s: 0.0,
+        source: %{kind: :world, cid: 0, identity: nil, life_generation: 0, position: launch.origin}
+      }
+    }
+
+    wire = %{
+      load: 0,
+      coherence: 255,
+      status: [:flying],
+      failed_segments: 0,
+      temperature_k: 950.0,
+      glow_color: 0,
+      glow_w: 0.0
+    }
+
+    entry =
+      case launch do
+        %{meteor: m, radius_m: r} ->
+          body =
+            Map.merge(body, %{
+              shape: 0,
+              half: {r, r, r},
+              size1_m: r,
+              size2_mm: 0,
+              size3_mm: 0,
+              coupling: [],
+              massless: launch.massless,
+              meteor: m
+            })
+
+          s = %{
+            struct_val
+            | volume_m3: 4 * :math.pi() * r * r * r / 3,
+              contact_layer: nil,
+              e_op_mj: 1 + launch.heat_mj,
+              e_cap_mj: e_cap_mj + launch.heat_mj
+          }
+
+          %{structure: s, body: body, wire: wire}
+
+        %{armature: armature} ->
+          %{structure: struct_val, body: Map.put(body, :proto_id, armature.material), wire: wire}
+      end
+
+    created_mj = stored_mj(%{id => entry})
+
+    thermal =
+      state.thermal
+      |> Map.put(:active, true)
+      |> Map.put(:commit_tick, tick)
+      |> Map.update(:structures, %{id => entry}, &Map.put(&1, id, entry))
+      |> Map.update(:structure_created_mj, created_mj, &(&1 + created_mj))
+
+    {%{state | thermal: thermal}, entry}
+  end
+
+  @doc "世界物理弹的规则与配额使用同一份目录。"
+  def catalog_for(%{magic: %Catalog{} = catalog}), do: catalog
+
+  def catalog_for(_state) do
     case :persistent_term.get({__MODULE__, :default_catalog}, nil) do
       %Catalog{} = catalog ->
         catalog
@@ -3108,7 +3171,7 @@ defmodule VoxelRegion.World.Structures do
     {s, kinetic} = Structure.settle_kinetic(s)
 
     {site, state} = site_at(state, body)
-    {s, triggered} = evaluate_hit(s, site, true, now_us, catalog)
+    {s, triggered} = evaluate_hit(s, site, body, now_us, catalog)
     {state, proj_extra} =
       finish_contact(state, id, %{entry | body: body}, s, [kinetic], triggered, site, :structure, now_us)
 
@@ -3160,7 +3223,7 @@ defmodule VoxelRegion.World.Structures do
       extra = with_bursts(%{structures: %{target_id => record(shield_entry.body, wire, Codec.structure_end_live(ending))}}, bursts)
       {state, extra, true, shield_s.failed_segments}
     else
-      {shield_s, triggered} = evaluate_hit(shield_s, shield_site, false, now_us, catalog)
+      {shield_s, triggered} = evaluate_hit(shield_s, shield_site, :shield, now_us, catalog)
 
       {final_s, resp_outs, ending} =
         apply_contact_triggers(state, shield_entry.body.caster, shield_s, triggered, now_us)
@@ -3604,8 +3667,8 @@ defmodule VoxelRegion.World.Structures do
           start = max(t0, (body.t0_us - origin_us) / 1.0e6),
           start <= t1,
           {lo, hi, c0, c1, size} <- motion_spans(body, origin_us, start, t1),
-          p = Semblance.interpolate(a, b, (lo - t0) / (t1 - t0)),
-          q = Semblance.interpolate(a, b, (hi - t0) / (t1 - t0)),
+          p = if(t0 == t1,do: a,else: Semblance.interpolate(a, b, (lo - t0) / (t1 - t0))),
+          q = if(t0 == t1,do: b,else: Semblance.interpolate(a, b, (hi - t0) / (t1 - t0))),
           {f, _, normal} <- [Semblance.segment_aabb(vec_sub(p, c0), vec_sub(q, c1), half, {0, 0, 0}, size)] do
         {:structure, lo + (hi - lo) * f, id, Semblance.interpolate(p, q, f), normal}
       end
@@ -3658,7 +3721,7 @@ defmodule VoxelRegion.World.Structures do
   end
 
   # C3-A 石弹砸体素机械扣血：仅对可写、非保护、非液体的实占用格按防御扣血；HP 归零标记销毁。
-  defp apply_voxel_mechanical_hit(state, _body, kind, _impact_mj) when kind in [:vehicle,:mechanism], do: {state, [], []}
+  defp apply_voxel_mechanical_hit(state, _body, kind, _impact_mj) when kind in [:vehicle,:mechanism,:halo], do: {state, [], []}
   defp apply_voxel_mechanical_hit(%{properties: nil} = state, _body, _target, _impact_mj),
     do: {state, [], []}
 
@@ -3734,7 +3797,7 @@ defmodule VoxelRegion.World.Structures do
     {state, s} = settle_gravity(state, entry.structure, body, traj_pos)
 
     {site, state} = site_at(state, body)
-    {s, triggered} = evaluate_hit(s, site, true, pose_now_us, catalog)
+    {s, triggered} = evaluate_hit(s, site, body, pose_now_us, catalog)
 
     case release_plan(triggered) do
       {pre_resps, trigger, release} ->
@@ -3802,9 +3865,15 @@ defmodule VoxelRegion.World.Structures do
   end
 
   # 命中事件沿用同一现场读数和热拍的量化。护盾受击只产生 hit，不伪造首次导热接触。
-  defp evaluate_hit(s, site, contact, now_us, catalog) do
+  # 陨石的机械碰撞必然结束飞行，不能因魔法读数丢失而在坑内留下静止体。
+  defp evaluate_hit(s, _site, %{meteor: _}, _now_us, _catalog) do
+    responses = Structure.trigger_responses(s, 0, :met)
+    {s, [%{rule: 0, outcome: :met, contact: true, responses: responses}]}
+  end
+
+  defp evaluate_hit(s, site, body, now_us, catalog) do
     obs = %{
-      contact: contact,
+      contact: body != :shield,
       contact_hit: true,
       now_us: now_us,
       env_temperature_dk: Structure.temperature_dk(site.measured_k)
@@ -4432,7 +4501,10 @@ defmodule VoxelRegion.World.Structures do
   defp passage_items(by_id), do: for({id, w} <- by_id, do: {-w, id, w, 0.0})
 
   defp indexed_structures(entries),
-    do: entries |> Enum.reject(fn {_, e} -> is_map_key(e, :delivery) end) |> Enum.sort()
+    do:
+      entries
+      |> Enum.reject(fn {_, e} -> is_map_key(e, :delivery) or is_map_key(e, :handoff) end)
+      |> Enum.sort()
 
   # 拍末出生也支付完整时长。同一发出者沿已付场尾续接，批首预览和热提交共用时间轴。
   defp timed_fields(state, emitters, tick) do
@@ -5098,6 +5170,9 @@ defmodule VoxelRegion.World.Structures do
   释放格（设计 §5.5、§12.1 更正 3）：物理体的接触格仍是同一未细分热节点、且施法者此刻对它可写时返回该格目标；
   否则 `nil`。返回 `{目标 | nil, 是否因他人保护区被拒, state}`。
   """
+  # 砸坑整体拒绝时也不能留下单格热写。动能和热量沿既有无沉积出口入账。
+  def release_cell(state, %{meteor: _}), do: {nil, false, state}
+
   def release_cell(state, %{contact: %{target: %{granularity: 0} = target}, caster: caster}) do
     {current, state} = target_at(target.micro, state)
 

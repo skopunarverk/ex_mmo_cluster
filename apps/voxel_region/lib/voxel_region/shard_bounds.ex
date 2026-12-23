@@ -131,6 +131,70 @@ defmodule VoxelRegion.ShardBounds do
   def to_store_bounds(%__MODULE__{} = b),
     do: %{rx_min: b.rx_min, rx_max: b.rx_max, rz_min: b.rz_min, rz_max: b.rz_max}
 
+  @doc "完整 XYZ 坐标在本片最近的宏格，确定单格邻环归属。"
+  def nearest_cell(b, {x, y, z}),
+    do: {clamp_cell(x, b.rx_min, b.rx_max), y, clamp_cell(z, b.rz_min, b.rz_max)}
+
+  defp clamp_cell(x, lo, hi) do
+    n = Spatial.region_size()
+
+    cond do
+      is_integer(lo) and x < lo * n -> lo * n
+      is_integer(hi) and x >= hi * n -> hi * n - 1
+      true -> x
+    end
+  end
+
+  @doc "闭球走廊完全位于本片内部时无需枚举边界格。"
+  def contains_sweep?(b, {x, y, z}, {u, _, w}, r) do
+    owns_cell?(b, {ceil(min(x, u) - r) - 1, floor(y), ceil(min(z, w) - r) - 1}) and
+      owns_cell?(b, {floor(max(x, u) + r), floor(y), floor(max(z, w) + r)})
+  end
+
+  @doc "将飞行弦段裁至首个出口。半开边界按运动方向取越缝入口格。"
+  def cut(nil, segments), do: {segments, nil}
+
+  def cut(bounds, segments) do
+    {prefix, tail} =
+      Enum.split_while(segments, fn {_, _, _, b} ->
+        owns_cell?(bounds, VoxelRegion.Magic.Semblance.macro(b))
+      end)
+
+    case tail do
+      [] ->
+        {prefix, nil}
+
+      [{t0, t1, a, b} | _] ->
+        planes = [{0, bounds.rx_min, bounds.rx_max}, {2, bounds.rz_min, bounds.rz_max}]
+
+        exits =
+          for {i, lo, hi} <- planes,
+              x = elem(a, i),
+              y = elem(b, i),
+              {bound, dir} <- [{lo, -1}, {hi, 1}],
+              is_integer(bound),
+              face = bound * Spatial.region_size(),
+              (dir == 1 and y >= face and y > x) or (dir == -1 and y < face and y < x),
+              do: {max(0.0, (face - x) / (y - x)), i, face, dir}
+
+        {f, _, _, _} = Enum.min(exits)
+        t = t0 + (t1 - t0) * f
+        alias VoxelRegion.MechanismVector, as: V
+        p = V.add(a, V.scale(V.sub(b, a), f))
+
+        {point, cell} =
+          Enum.reduce(exits, {p, VoxelRegion.Magic.Semblance.macro(p)}, fn
+            {^f, i, face, dir}, {p, cell} ->
+              {put_elem(p, i, face), put_elem(cell, i, if(dir < 0, do: face - 1, else: face))}
+
+            _, acc ->
+              acc
+          end)
+
+        {prefix ++ [{t0, t, a, point}], {t, cell}}
+    end
+  end
+
   defp valid_axis?(lo, hi) do
     lo_ok = lo == :neg_inf or (is_integer(lo) and rem(lo, @l3_span) == 0)
     hi_ok = hi == :pos_inf or (is_integer(hi) and rem(hi, @l3_span) == 0)

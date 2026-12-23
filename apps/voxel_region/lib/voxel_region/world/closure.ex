@@ -14,6 +14,9 @@ defmodule VoxelRegion.World.Closure do
   @doc "开发期登记的 World 消息形状，区分页需求与显式无页；原子长度为 0，任务引用为 `:reference`。"
   def registered_entries do
     page = [
+      {:launch_meteor, 2},
+      {:halo_projectile_prepare, 5},
+      {:halo_projectile_border, 2},
       {:mechanism_tick, 2},
       {:prepare, 2},
       {:adopt_liquid, 2},
@@ -199,12 +202,18 @@ defmodule VoxelRegion.World.Closure do
       {:register_halo_peer, 3},
       {:halo_heat_flux, 5},
       {:halo_liquid_transfer_send, 7},
-      {:halo_projectile_handoff_send, 4},
+      {:halo_projectile_down, 5},
+      {:halo_projectile_query, 2},
+      {:halo_projectile_decision, 3},
+      {:halo_projectile_abort, 2},
+      {:halo_projectile_ack, 3},
+      {:halo_projectile_confirm, 3},
+      {:halo_projectile_retire, 3},
       {:halo_liquid_state, 2},
       {:halo_region_update, 4},
       {:halo_liquid_transfer, 8},
       {:halo_liquid_ack, 3},
-      {:halo_projectile_handoff, 4}
+      {:halo_projectile_commit, 2}
     ]
 
     %{page: page, none: none}
@@ -495,6 +504,25 @@ defmodule VoxelRegion.World.Closure do
 
   defp seeds(state, {:check_cast, key, actor, request}),
     do: pending_cast(state, key, actor, request)
+
+  defp seeds(state, {:launch_meteor, launch}),
+    do: {[], VoxelRegion.World.Projectiles.preheat(state.shard_bounds, launch), []}
+
+  defp seeds(state, {:halo_projectile_border, cells}) do
+    keys =
+      for c <- cells, ShardBounds.owns_cell?(state.shard_bounds, c), uniq: true, do: {0, region_of(c)}
+
+    {[], keys, []}
+  end
+
+  defp seeds(state, {:halo_projectile_prepare, key, _, cell, entry}) do
+    if ShardBounds.owns_cell?(state.shard_bounds, cell) and not VoxelRegion.World.Halo.prepared?(state, key) do
+      {_, front} = Map.get(entry, :border, {nil, []})
+      seeds(state, {:halo_projectile_border, [cell | Enum.map(front, &elem(&1, 2))]})
+    else
+      :none
+    end
+  end
 
   # 只有可能破坏地形的实体弦段需要扩邻页和祖页。
   defp seeds(%{projectile_task: %Task{ref: ref}} = state, {ref, results}) do

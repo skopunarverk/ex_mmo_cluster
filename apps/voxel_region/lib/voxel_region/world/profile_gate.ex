@@ -44,6 +44,7 @@ defmodule VoxelRegion.World.ProfileGate do
   ]
 
   @terrain_edit_messages [
+    :launch_meteor,
     :attachment_intent,
     :blueprint_action_intent,
     :prefab_intent,
@@ -61,6 +62,9 @@ defmodule VoxelRegion.World.ProfileGate do
     tag = message_tag(inner)
 
     cond do
+      tag in [:launch_meteor, :halo_projectile_prepare] and not WorldProfile.module_enabled?(profile, :thermal) ->
+        {:error, :module_disabled}
+
       tag in @economy_messages and not WorldProfile.module_enabled?(profile, :economy) ->
         {:error, :module_disabled}
 
@@ -105,6 +109,9 @@ defmodule VoxelRegion.World.ProfileGate do
   defp message_tag(_), do: nil
 
   # `tool_intent` action 0 为只读探测；`production_intent` action 4/5 为合成/进食，不改地形。
+  defp terrain_mutating_intent?(:halo_projectile_prepare, {:halo_projectile_prepare, _, _, _, %{body: body}}),
+    do: is_map_key(body, :meteor)
+
   defp terrain_mutating_intent?(:tool_intent, {:tool_intent, _actor, %{action: 0}}), do: false
   defp terrain_mutating_intent?(:tool_intent, _), do: true
 

@@ -372,6 +372,7 @@ defmodule VoxelRegion.World.Supply do
            body: body
          } = e} <- entries,
         not is_map_key(e, :delivery),
+        not is_map_key(e, :handoff),
         not is_map_key(body, :infowave) do
       %{
         id: id,

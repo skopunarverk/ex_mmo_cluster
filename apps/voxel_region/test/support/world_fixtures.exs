@@ -445,3 +445,69 @@ defmodule VoxelRegion.TestSupport do
     end
   end
 end
+
+defmodule VoxelRegion.TestSupport.FlightWorld do
+  @moduledoc "只测试：独立文件分片共享服务器时间线，手动投递投射物拍。"
+  import ExUnit.Callbacks
+  import ExUnit.Assertions
+  alias VoxelRegion.{World, TestSupport}
+  alias TestSupport.MagicWorld.Clock
+  @fixtures Path.expand("../fixtures/combustion", __DIR__)
+
+  def start(root, clock, bounds \\ nil, opts \\ []) do
+    id = if bounds, do: bounds.shard_id, else: "local"
+    dir = Path.join(root, id)
+    File.mkdir_p!(dir)
+
+    defaults = [
+      source: TestSupport.Source,
+      name: nil,
+      root: dir,
+      observer: self(),
+      log: VoxelRegion.OverlayLog.File,
+      shard_bounds: bounds,
+      clock: {Clock, nil},
+      server_clock: {Clock, clock},
+      property_catalog_path:
+        Path.join(@fixtures, "b1aca50376c972b4d40b75f19bc6fb36a535e897e0ae73223e8b0e52235aa3ec.json"),
+      thermal_environment_path: Path.join(@fixtures, "environment-radiation.json"),
+      magic_catalog_path: VoxelRegion.Magic.Catalog.published_path()
+    ]
+
+    start_supervised!({World, Keyword.merge(defaults, opts)}, id: id)
+  end
+
+  def spec(x),
+    do: %{
+      origin: {x, 4.5, 4.5},
+      velocity: {160.0, 0.0, 0.0},
+      massless: true,
+      radius_m: 0.125,
+      crater_radius_m: 1.75,
+      max_crater_cells: 64
+    }
+
+  def fly(w, clock, us) do
+    Agent.update(clock, &(&1 + us))
+    send(w, :projectile_tick)
+    await(fn -> TestSupport.projectiles_settled?(w) end)
+  end
+
+  def await(fun) do
+    assert Enum.any?(1..500, fn _ ->
+             if fun.(),
+               do: true,
+               else:
+                 (
+                   Process.sleep(10)
+                   false
+                 )
+           end)
+  end
+
+  def material(w, cell, level \\ 0) do
+    region = VoxelRegion.Spatial.region_of(cell)
+    p = TestSupport.payload(w, level, region)
+    MmoContracts.Voxel.Payload.material(p, MmoContracts.Voxel.Payload.local(region, cell))
+  end
+end

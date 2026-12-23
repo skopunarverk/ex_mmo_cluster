@@ -21,14 +21,14 @@ defmodule VoxelRegion.WorldShardingAndHaloTest do
 
   @cv 123
 
-  setup_all do
-    MmoTest.Database.start!()
-    :ok
-  end
+  import TestSupport.FlightWorld
 
-  setup do
-    :ok = OverlayLogStore.reset_world(@cv)
-
+  setup context do
+    if context[:pg] do
+      MmoTest.Database.start!()
+      :ok = OverlayLogStore.reset_world(@cv)
+      on_exit(fn -> OverlayLogStore.reset_world(@cv) end)
+    end
     root =
       Path.join(
         System.tmp_dir!(),
@@ -40,7 +40,6 @@ defmodule VoxelRegion.WorldShardingAndHaloTest do
     File.mkdir_p!(Path.join(root, "agg"))
 
     on_exit(fn ->
-      OverlayLogStore.reset_world(@cv)
       File.rm_rf!(root)
     end)
 
@@ -49,6 +48,7 @@ defmodule VoxelRegion.WorldShardingAndHaloTest do
     %{root: root, b1: b1, b2: b2}
   end
 
+  @tag :pg
   test "L3 未对齐分片拒绝启动；双 WorldShard 同 content_version 独立 shard_seq 写库与冷恢复无冲突", %{
     root: root,
     b1: b1,
@@ -113,7 +113,7 @@ defmodule VoxelRegion.WorldShardingAndHaloTest do
     assert decode_region_cell(w2_re, 0, {8, 0, 0}, {513, 2, 2}) == 11
   end
 
-  test "1-region Halo 66³ 邻环、跨缝热通量幂等、液体质量/焓守恒与拒收退回、投射物移交与跨缝预制件拒单", %{
+  test "1-region Halo 66³ 邻环、跨缝热通量幂等、液体质量/焓守恒与拒收退回与跨缝预制件拒单", %{
     root: root,
     b1: b1,
     b2: b2
@@ -210,32 +210,7 @@ defmodule VoxelRegion.WorldShardingAndHaloTest do
     assert_in_delta e1_after, 30_000.0, 1.0e-6
     assert World.shard_info(w1).halo_pending_liquid == %{}
 
-    # 4. 跨缝投射物移交：源片摘除飞行结构，邻片按 handoff_id 幂等接管。
-    proj_id = {99, 1}
-    fake_proj = %{
-      id: proj_id,
-      kind: :flight,
-      body: %{
-        flight: %{source: nil, age_s: 0.1},
-        origin: {511.5, 5.0, 5.0},
-        velocity: {20.0, 0.0, 0.0},
-        t0_us: 1000,
-        massless: true,
-        half: {0.2, 0.2, 0.2}
-      }
-    }
-
-    :sys.replace_state(w1, &Map.put(&1, :thermal, %{structures: %{proj_id => fake_proj}}))
-    :sys.replace_state(w2, &Map.put(&1, :thermal, %{structures: %{}}))
-    assert World.shard_info(w1).structures_count == 1
-    assert World.shard_info(w2).structures_count == 0
-
-    assert {:ok, :handed_off} = World.handoff_halo_projectile(w1, "proj-1", proj_id, w2)
-    _ = World.shard_info(w2)
-    assert World.shard_info(w1).structures_count == 0
-    assert World.shard_info(w2).structures_count == 1
-
-    # 5. 跨分片接缝放置预制件（跨越 x=511 与 x=512）必须显式拒绝 :cross_shard_placement_unsupported。
+    # 4. 跨分片接缝放置预制件（跨越 x=511 与 x=512）必须显式拒绝 :cross_shard_placement_unsupported。
     prefab_dir = Path.join(root, "prefabs")
     File.mkdir_p!(prefab_dir)
 
@@ -398,6 +373,7 @@ defmodule VoxelRegion.WorldShardingAndHaloTest do
     refute MapSet.member?(plan.cells, {511, 2, 2})
   end
 
+  @tag :pg
   test "ShardMigration 幂等拆分存量 default 单世界为双分片并完整保留两侧页段、信标路由与浮空岛分片清障", %{
     root: root,
     b1: b1,
@@ -508,6 +484,330 @@ defmodule VoxelRegion.WorldShardingAndHaloTest do
     assert {:ok, 3} = World.apply_edit(w2, :operator, {521, 2, 2}, 24)
     assert_receive {:collision_stream, ^stream, _c3, %MmoContracts.Voxel.CanonicalDelta{transaction_seq: 3}}, 5_000
     refute_receive {:collision_stream, ^stream, _, %MmoContracts.Voxel.CanonicalDelta{transaction_seq: 4}}, 150
+  end
+
+  describe "物理弹自动移交" do
+    setup c do
+      clock = start_supervised!({Agent, fn -> 1_000_000_000 end})
+      %{clock: clock, west: start(c.root, clock, c.b1), east: start(c.root, clock, c.b2)}
+    end
+
+    for {mode, steps} <- [cold: [50_000], hot: [33_000, 17_000], published: [50_000]] do
+      @tag mode: mode, steps: steps
+      test "厚弹应在越出邻环前先撞东墙 #{mode}", c do
+        if c.mode == :published do
+          :ok = World.register_halo_peer(c.east, c.b1.shard_id, %{pid: c.west, bounds: c.b1})
+        end
+
+        {:ok, _} = World.apply_edit(c.east, :operator, {512, 4, 4}, 11)
+
+        if c.mode == :published do
+          await(fn -> :sys.get_state(c.west).halo.ring_index != %{} end)
+        end
+
+        east =
+          if c.mode == :cold do
+            :ok = World.compact(c.east)
+            stop_supervised!(c.b2.shard_id)
+            start(c.root, c.clock, c.b2)
+          else
+            c.east
+          end
+
+        :ok = World.register_halo_peer(c.west, c.b2.shard_id, %{pid: east, bounds: c.b2})
+        {:ok, id} = World.launch_meteor(c.west, %{spec(506) | radius_m: 1.0})
+        for dt <- c.steps, do: fly(c.west, c.clock, dt)
+
+        assert [%{structures: %{^id => %{live: 2, rest: {511.0, 4.5, 4.5}, flight_s: t}}}] =
+                 World.entries_after(c.west, 1)
+
+        assert_in_delta t, 0.03125, 1.0e-10
+        assert %{seq: 1, structures_count: 0} = World.shard_info(east)
+      end
+    end
+
+    test "同批三枚厚弹合并去重邻环读取，按各自首触时刻裁决", c do
+      east = c.east
+      {:ok, _} = World.apply_edit(east, :operator, {512, 4, 4}, 11)
+      :ok = World.register_halo_peer(c.west, c.b2.shard_id, %{pid: east, bounds: c.b2})
+      ball = %{spec(506) | radius_m: 1.0}
+      {:ok, fast} = World.launch_meteor(c.west, ball)
+      {:ok, slow} = World.launch_meteor(c.west, %{ball | velocity: {110.0, 0, 0}})
+      {:ok, _} = World.launch_meteor(c.west, %{ball | origin: {506, 4.5, 8.5}, velocity: {110.0, 0, 0}})
+      seq = World.seq(c.west)
+
+      # 追踪真实邻片收到的页闸调用，投递屏障后再断言没有第二笔。
+      :erlang.trace(east, true, [:receive])
+
+      try do
+        fly(c.west, c.clock, 50_000)
+      after
+        :erlang.trace(east, false, [:receive])
+      end
+
+      ref = :erlang.trace_delivered(east)
+      assert_receive {:trace_delivered, ^east, ^ref}, 1000
+
+      assert_receive {:trace, ^east, :receive,
+                      {:"$gen_call", _, {:page_request, _, {:halo_projectile_border, cells}}}}
+
+      refute_received {:trace, ^east, :receive,
+                       {:"$gen_call", _, {:page_request, _, {:halo_projectile_border, _}}}}
+
+      assert cells == Enum.uniq(cells)
+      assert {512, 4, 4} in cells and {512, 4, 8} in cells
+      assert Enum.all?(cells, fn {x, _, _} -> x == 512 end)
+
+      records = Map.new(World.entries_after(c.west, seq), fn txn -> hd(Map.to_list(txn.structures)) end)
+
+      for {id, time} <- [{fast, 0.03125}, {slow, 5 / 110}] do
+        assert %{live: 2, rest: {511.0, 4.5, 4.5}, flight_s: t} = records[id]
+        assert_in_delta t, time, 1.0e-10
+      end
+
+      assert World.shard_info(c.west).structures_count == 1
+      assert World.seq(east) == 1
+    end
+
+    defp intercept(c) do
+      :ok = World.register_halo_peer(c.west, c.b2.shard_id, %{pid: self(), bounds: c.b2})
+      {:ok, _} = World.launch_meteor(c.west, Map.put(spec(506), :impact_heat_j, 1234))
+      fly(c.west, c.clock, 50_000)
+      assert_receive {:halo_projectile_prepare, key, _, cell, entry}
+      {key, cell, entry}
+    end
+
+    test "预备后目标重启，通过决定恢复并以本地事务身份移入一次", c do
+      {key, cell, entry} = intercept(c)
+      send(c.east, {:halo_projectile_prepare, key, c.west, cell, entry})
+      assert_receive {:halo_projectile_commit, ^key}, 2000
+      :ok = World.compact(c.east)
+      stop_supervised!(c.b2.shard_id)
+      east = start(c.root, c.clock, c.b2)
+      assert World.shard_info(east).prepared_projectiles == [key]
+      {:ok, other} = World.launch_meteor(east, spec(550))
+      :ok = World.register_halo_peer(east, c.b1.shard_id, %{pid: c.west, bounds: c.b1})
+      await(fn -> World.shard_info(east).structures_count == 2 end)
+      send(east, {:halo_projectile_commit, key})
+      assert %{seq: 2, structures_count: 2} = World.shard_info(east)
+      assert Map.keys(:sys.get_state(east).thermal.structures) |> Enum.sort() == [other, {2, 0}]
+
+      assert TestSupport.observe(east, [], {{8, 0, 0}, {9, 1, 1}}).thermal.structure_transfer_in_mj ==
+               14_034_001
+    end
+
+    test "预备后源片先退出，重启查不到提交则清除预备项", c do
+      {key, cell, entry} = intercept(c)
+      send(c.east, {:halo_projectile_prepare, key, self(), cell, entry})
+      assert_receive {:halo_projectile_ack, ^key, {:ok, :prepared}}, 2000
+      stop_supervised!(c.b1.shard_id)
+      west = start(c.root, c.clock, c.b1)
+      :ok = World.register_halo_peer(c.east, c.b1.shard_id, %{pid: west, bounds: c.b1})
+      await(fn -> World.shard_info(c.east).prepared_projectiles == [] end)
+      send(c.east, {:halo_projectile_commit, key})
+      assert World.shard_info(c.east).structures_count == 0
+      assert World.shard_info(west).structures_count == 0
+    end
+
+    test "无回复超时中止，迟到 prepared 不复活", c do
+      {key, _, _} = intercept(c)
+      assert_receive {:halo_projectile_abort, ^key}, 6000
+      send(c.west, {:halo_projectile_ack, key, {:ok, :prepared}})
+      assert %{pending_projectiles: [], structures_count: 0} = World.shard_info(c.west)
+      assert [%{structures: records}] = World.entries_after(c.west, 1)
+      assert records[elem(key, 1)].live == 3
+    end
+
+    test "同拍中心也会跨片时，核对邻格占用后在墙前终止不移入", c do
+      {:ok, _} = World.apply_edit(c.east, :operator, {512, 4, 4}, 11)
+      :ok = World.register_halo_peer(c.west, c.b2.shard_id, %{pid: c.east, bounds: c.b2})
+      {:ok, id} = World.launch_meteor(c.west, spec(506))
+      fly(c.west, c.clock, 50_000)
+      await(fn -> World.shard_info(c.west).structures_count == 0 end)
+      assert [%{structures: %{^id => %{live: 2, rest: {511.875, _, _}}}}] = World.entries_after(c.west, 1)
+      assert %{seq: 1, structures_count: 0, prepared_projectiles: []} = World.shard_info(c.east)
+      assert material(c.east, {512, 4, 4}) == 11
+    end
+
+    test "预备持续查决，收到中止后停止并清除检查点", c do
+      {key, cell, entry} = intercept(c)
+      send(c.east, {:halo_projectile_prepare, key, self(), cell, entry})
+      assert_receive {:halo_projectile_ack, ^key, {:ok, :prepared}}, 2000
+      assert_receive {:halo_projectile_decision, ^key, _}, 1500
+      assert_receive {:halo_projectile_decision, ^key, _}, 1500
+      send(c.east, {:halo_projectile_abort, key})
+      assert World.shard_info(c.east).prepared_projectiles == []
+      stop_supervised!(c.b2.shard_id)
+      east = start(c.root, c.clock, c.b2)
+      assert World.shard_info(east).prepared_projectiles == []
+    end
+
+    test "球心仍在片内但扫体超出单格邻环，按域外终止", c do
+      :ok = World.register_halo_peer(c.west, c.b2.shard_id, %{pid: c.east, bounds: c.b2})
+      {:ok, id} = World.launch_meteor(c.west, %{spec(510) | radius_m: 1.75, velocity: {30.0, 0, 0}})
+      fly(c.west, c.clock, 50_000)
+      assert [%{structures: %{^id => %{live: 3}}}] = World.entries_after(c.west, 1)
+      assert World.seq(c.east) == 0
+    end
+
+    test "连续交接确认后仅保留最新决定，旧包重放不能重新入账", c do
+      :ok = World.register_halo_peer(c.west, c.b2.shard_id, %{pid: c.east, bounds: c.b2})
+
+      keys =
+        for i <- 1..3 do
+          {:ok, id} = World.launch_meteor(c.west, spec(506))
+          entry = :sys.get_state(c.west).thermal.structures[id]
+          fly(c.west, c.clock, 50_000)
+          await(fn -> World.shard_info(c.east).structures_count == i end)
+          {{c.b1.shard_id, id, i * 2}, entry}
+        end
+
+      {last, _} = List.last(keys)
+      await(fn -> Map.keys(World.shard_info(c.west).committed_handoffs) == [last] end)
+      {first, entry} = hd(keys)
+      send(c.east, {:halo_projectile_prepare, first, self(), {512, 4, 4}, entry})
+      assert_receive {:halo_projectile_ack, ^first, {:ok, :prepared}}, 2000
+      send(c.east, {:halo_projectile_commit, first})
+      assert World.seq(c.east) == 3
+      assert :sys.get_state(c.east).thermal.projectile_receipts == %{}
+    end
+
+    test "缝前命中不移交", c do
+      :ok = World.register_halo_peer(c.west, c.b2.shard_id, %{pid: c.east, bounds: c.b2})
+      {:ok, _} = World.apply_edit(c.west, :operator, {510, 4, 4}, 11)
+      assert {:ok, id} = World.launch_meteor(c.west, spec(506))
+      fly(c.west, c.clock, 50_000)
+      assert material(c.west, {510, 4, 4}) == 0
+      assert World.seq(c.east) == 0
+      assert World.shard_info(c.west).committed_handoffs == %{}
+      assert World.shard_info(c.west).structures_count == 0
+      assert [%{structures: %{^id => %{live: 2}}}] = World.entries_after(c.west, 2)
+    end
+
+    for mode <- [:cold, :hot] do
+      @tag mode: mode
+      test "切缝冻结、幂等接管并击中东墙 #{mode}", c do
+        {:ok, _} = World.apply_edit(c.east, :operator, {520, 4, 4}, 11)
+
+        east =
+          if c.mode == :cold do
+            :ok = World.compact(c.east)
+            stop_supervised!(c.b2.shard_id)
+            w = start(c.root, c.clock, c.b2)
+            refute World.Pages.resident?(:sys.get_state(w), {0, {8, 0, 0}})
+            w
+          else
+            c.east
+          end
+
+        :ok = World.register_halo_peer(c.west, c.b2.shard_id, %{pid: east, bounds: c.b2})
+        assert {:ok, id} = World.launch_meteor(c.west, spec(506))
+        :sys.suspend(east)
+
+        {key, entry} =
+          try do
+            fly(c.west, c.clock, 50_000)
+            fly(c.west, c.clock, 50_000)
+            [{key, %{entry: entry}}] = Map.to_list(:sys.get_state(c.west).halo.pending_projectiles)
+            assert {c.b1.shard_id, id, 2} == key
+            assert_in_delta entry.body.flight.age_s, 0.0375, 1.0e-10
+            {key, entry}
+          after
+            :sys.resume(east)
+          end
+
+        await(fn -> World.shard_info(east).structures_count == 1 end)
+        assert World.shard_info(c.west).structures_count == 0
+        assert World.shard_info(c.west).committed_handoffs[key] == c.b2.shard_id
+        assert World.Pages.resident?(:sys.get_state(east), {0, {8, 0, 0}})
+        seq = World.seq(east)
+        send(east, {:halo_projectile_prepare, key, self(), {512, 4, 4}, entry})
+        assert_receive {:halo_projectile_ack, ^key, {:ok, :prepared}}, 5000
+        send(east, {:halo_projectile_commit, key})
+        assert World.seq(east) == seq
+        outgoing = TestSupport.observe(c.west, [], {{7, 0, 0}, {8, 1, 1}}).thermal
+        incoming = TestSupport.observe(east, [], {{8, 0, 0}, {9, 1, 1}}).thermal
+        assert outgoing.structure_created_mj == outgoing.structure_transfer_out_mj
+        assert incoming.structure_stored_mj == outgoing.structure_transfer_out_mj
+        assert incoming.structure_transfer_in_mj == incoming.structure_stored_mj
+        fly(east, c.clock, 0)
+        assert material(east, {520, 4, 4}) == 0
+        assert World.shard_info(east).structures_count == 0
+        assert World.seq(east) == seq + 1
+        assert [%{structures: %{^id => nil}}] = World.entries_after(c.west, 1)
+
+        if c.mode == :cold do
+          :ok = World.compact(east)
+          :ok = World.compact(c.west)
+          stop_supervised!(c.b2.shard_id)
+          stop_supervised!(c.b1.shard_id)
+          west = start(c.root, c.clock, c.b1)
+          east = start(c.root, c.clock, c.b2)
+          send(west, {:halo_projectile_decision, key, self()})
+          assert_receive {:halo_projectile_commit, ^key}, 5000
+          send(east, {:halo_projectile_prepare, key, self(), {512, 4, 4}, entry})
+          assert_receive {:halo_projectile_ack, ^key, {:ok, :prepared}}, 5000
+          send(east, {:halo_projectile_commit, key})
+          assert World.shard_info(east).structures_count == 0
+          assert World.seq(east) == seq + 1
+          assert material(east, {520, 4, 4}) == 0
+        end
+      end
+    end
+
+    test "负向恰在接缝起飞，目标从同一时刻接手", c do
+      {:ok, _} = World.apply_edit(c.west, :operator, {505, 4, 4}, 11)
+      :ok = World.register_halo_peer(c.east, c.b1.shard_id, %{pid: c.west, bounds: c.b1})
+      assert {:ok, _} = World.launch_meteor(c.east, %{spec(512) | velocity: {-160.0, 0.0, 0.0}})
+      fly(c.east, c.clock, 50_000)
+      await(fn -> World.shard_info(c.west).structures_count == 1 end)
+      fly(c.west, c.clock, 0)
+      assert material(c.west, {505, 4, 4}) == 0
+      assert World.shard_info(c.east).structures_count == 0
+    end
+
+    test "入口冷页读失败显式回拒，源片只终止一次", c do
+      alias TestSupport.SimulationIoLog
+      on_exit(&SimulationIoLog.clear/0)
+      {:ok, _} = World.apply_edit(c.east, :operator, {520, 4, 4}, 11)
+      :ok = World.compact(c.east)
+      stop_supervised!(c.b2.shard_id)
+      east = start(c.root, c.clock, c.b2, log: SimulationIoLog)
+      SimulationIoLog.mode(:fail, self(), {0, {8, 0, 0}})
+      :ok = World.register_halo_peer(c.west, c.b2.shard_id, %{pid: east, bounds: c.b2})
+      assert {:ok, id} = World.launch_meteor(c.west, spec(506))
+      fly(c.west, c.clock, 50_000)
+      assert_receive {:simulation_io_read, _, {0, {8, 0, 0}}}, 5000
+      await(fn -> World.shard_info(c.west).structures_count == 0 end)
+      assert [%{structures: %{^id => %{live: 3}}}] = World.entries_after(c.west, 1)
+      assert %{seq: 1, structures_count: 0, prepared_projectiles: []} = World.shard_info(east)
+    end
+
+    test "无邻片域外终止；越界入口拒单，无目标残留", c do
+      assert {:ok, id} = World.launch_meteor(c.west, spec(506))
+      fly(c.west, c.clock, 50_000)
+      assert [%{structures: %{^id => %{live: 3}}}] = World.entries_after(c.west, 1)
+      # 注册过时的边界，实际目标拒收。
+      wrong = start(c.root, c.clock, ShardBounds.new!(shard_id: "wrong", rx_min: 16))
+      :ok = World.register_halo_peer(c.west, "wrong", %{pid: wrong, bounds: c.b2})
+      assert {:ok, id} = World.launch_meteor(c.west, spec(506))
+      fly(c.west, c.clock, 50_000)
+      await(fn -> World.shard_info(c.west).structures_count == 0 end)
+      assert [%{structures: %{^id => %{live: 3}}}] = World.entries_after(c.west, 3)
+      assert %{pending_projectiles: [], committed_handoffs: commits} = World.shard_info(c.west)
+      assert commits == %{}
+      assert %{seq: 0, prepared_projectiles: [], structures_count: 0} = World.shard_info(wrong)
+    end
+
+    test "贴缝地形先命中，坑跨边界则一格不动", c do
+      :ok = World.register_halo_peer(c.west, c.b2.shard_id, %{pid: c.east, bounds: c.b2})
+      {:ok, _} = World.apply_edit(c.west, :operator, {511, 4, 4}, 11)
+      assert {:ok, id} = World.launch_meteor(c.west, spec(506))
+      fly(c.west, c.clock, 50_000)
+      assert [%{structures: %{^id => %{live: 2}}, entries: []}] = World.entries_after(c.west, 2)
+      assert material(c.west, {511, 4, 4}) == 11
+      assert World.seq(c.east) == 0
+    end
   end
 
   defp decode_region_cell(world, level, region, cell) do

@@ -201,8 +201,8 @@ flowchart LR
 | **切片 3A** | **已验收（双仓 `xhigh ACCEPT`）** | 目录 v7 `879e4f6d`（`speed_mps = 600`、去速度槽）、`Structure` 衰减耦合时长与区间分摊、多格主权、首次越线终止、同批飞行/解码/转运行尾段互扰、冷启旧包散解、抄本拒旧摘要与 v6→v7 离线迁移、Voxim 目录/工坊同步 | 服务端 536 项核心 + 19 项独立复审 + 36 排列全绿，独立终审 132/132 `ACCEPT`；Voxim Win64 Editor/Game 双目标构建成功，UE Automation 90/90 全绿，双端 v7 JSON `61,130 B` 逐字节一致（保持 Hello 76 与 30 m / `0.008`） | 不改线协议、不做百米远距首面查询、不做反射/备锚/波包流 |
 | **切片 3B** | **已验收（双仓 `xhigh ACCEPT`）** | Hello 76→77 控制流只读首面查询 `72/73`、目录 `f49caac7`（`air_atten_per_m = 0.006`、`infowave.max_range_m = 300.0`）、仅 `move.transmit` 开放 300 m 与单分片 `outside_shard` 守卫、World 入口单位归一与异步 I/O 失败分流、Voxim 远距取点与工坊计时器收口 | 服务端独立复审 1,115/1,115 全绿（含 21 项对抗探针 + 真实 Player 异步故障复验，300 m `remote_lamp` 600 m/s 飞 `0.499 s` + `1.514 s` 展开转 `:running`，0 mJ 账差，单次施法 `diagnose_ir` 1 次，G0 31+2 未变）；Voxim Win64 双目标构建成功，单批 UE Automation 238/238 全绿，双端 `f49caac7`（`61,156 B`）与 3 组黄金字节（66/157/164 B）逐字节一致 | 不改 6 m 本地形成与 8 m 作业距离、不开放跨分片远距锁定 |
 | **切片 4** | **已验收（`xhigh ACCEPT`）** | `CollisionUpdates` 同拍 FIFO 多事务与逐版本句柄、`Player.private_ticks` 线性构建、`Player`/`Mob`/`Vehicles` 统一 `K→K+1` 步首相位短轨迹、`Semblance` 相对扫掠与真球擦壁、机构暂停恢复静止段、移动吸收双轨迹切点、穿甲减速候选与船体阻挡 | 独立三轮只读终审 `ACCEPT`：无 PG 正式回归 1,289/1,289 + 全部 29+4 项对抗探针全绿，横移首触 25 ms、船球 20 ms、滑轨 22.5 ms、活动格 23.4375 ms，5,000 组球盒对照 0 差异（最大误差 `1.89e-15`），同拍多版本 NIF 回读独立，`mmo_contracts`/G0/`Voxim` 零修改 | 不改客户端命中权、不做任意旋转精确刚体、不改传输通道 |
-| **切片 5** | **待启动（下一步）** | `World.Halo` 幂等准备/移交、`World.Edits` 陨石单笔聚合提交 | `world_sharding_and_halo_test` 真实弦段跨缝（缝前挡住不移交、跨缝单次接纳、拒绝/重启不双扣）；有界陨石预热后中途加墙改落点、砸坑与终态同 `seq`、保护区整笔拒无半坑 | 不跨片开坑、不做碎块刚体引擎、不混用点弹与厚弹跨片语义 |
-| **切片 6** | **待启动** | 载具 3D 球组 canonical 扫掠 + 独立窗口、速度前瞻换窗、整船单 cut 跨区、`kind 41` 同帧乘员姿态 | `vehicles_scene_test` 前拍改洞顶验证船体撞停（旧版穿顶）；`collision_stream_box_test` 提早请求且未就绪不越界；双乘员同 cut 跨区；双端错开角色包与船包验证甲板零撕裂 | 严禁未实测开放 100–300+ m/s；不建多窗并发或粗 LOD 框架 |
+| **切片 5** | **已验收（`xhigh ACCEPT`）** | `World.Halo` 跨片续飞幂等预备检查点/单次提交/本地出生身份/邻片批读与同拍厚弹首触、`World.Meteor` 边界校验/轨道预热/整球授权单笔同 `seq` 砸坑 | 独立三轮只读终审 `ACCEPT`：指定套件 171/171 + 全部 23 项对抗探针全绿，P0 目标重启闭账 14.03 MJ / 轨道炮本地同号不覆盖 256 MJ、六种冷热拆拍组合均 `x=511 live 2`、四弹双邻片每片仅 1 次批读、保护空地与细分 VXPD 零半坑、`mmo_contracts`/G0/`Voxim` 零修改 | 不跨片开坑、不做碎块刚体引擎、不混用点弹与厚弹跨片语义 |
+| **切片 6** | **待启动（下一步）** | 载具 3D 球组 canonical 扫掠 + 独立窗口、速度前瞻换窗、整船单 cut 跨区、`kind 41` 同帧乘员姿态（Hello 77→78） | `vehicles_scene_test` 前拍改洞顶验证船体撞停（旧版穿顶）；`collision_stream_box_test` 提早请求且未就绪不越界；双乘员同 cut 跨区；双端错开角色包与船包验证甲板零撕裂 | 严禁未实测开放 100–300+ m/s；不建多窗并发或粗 LOD 框架 |
 
 ### 关键可观测面（先定义后动手）
 - InfoWave：沿用 `voxel_infowave_{launch,decode_start,decoded,end,read}`，增计划/实付区间、总价 $K$、介质、场时窗与终止原因，联合 `Thermal.accounting` 整数守恒与 `Projectiles.progress` 核验。
@@ -225,3 +225,22 @@ Test-only 在 WSL 以 `mix test --no-start --seed 0` 运行。Scene 假钟、Pla
 - 登船首步由 Scene 传递登船切点的座位坐标，后继实步沿甲板连续推进。玩家和普通野怪仅以各自运动规则给出的位移上界证明未确认尾段暂不可达，不能证明时停在实步末端。过期或内部缺口按 `projectile_history_gap` 记录，不跨过缺口。上界的适用条件见 Voxim Native/src/movement.rs 的速度裁剪与位移约束用例、Mob.Field 的移动倍率。突进可跨高差，不采用普通移动界。
 - 活动机构以 World 唯一调度钟对服务器微秒的固定偏移确定已完成步末。实体弹先取共同截止，再在该时间范围内装页、求交和结算。穿甲保留降速可达的合法候选。接触取当步速度，追踪取实际推进终点，g5 只提供编号与生命时要求唯一身份，禁止裸编号替换候选。
 - 实占活动格在局部相对弦上复用真球盒根。启停、显现和相对位移也用于滑轨吸收体与盾。所有实体弹参与船体阻挡，无伤害来源时不查询人物伤害许可。InfoWave 保持独立传播。旧冻结记录缺接触时间时只在存储读取处按历史采样时间归一。
+
+### 切片 5 服务端实施与验证约定
+
+- 依据 [PBRT 区间裁剪](https://www.pbr-book.org/4ed/Shapes/Basic_Shape_Interface)，弦段按 ShardBounds 有限平面中最早出口切分。先裁决源片闭端，再按过缝方向确定入口格。单写主按中心归属，扫体只裁决本片实占，禁止多片联合写入。InfoWave 保持原路径。
+- 依据 [Gray / Lamport 的事务提交模型](https://www.microsoft.com/en-us/research/publication/consensus-on-transaction-commit/) 与 [OTP 信号顺序](https://www.erlang.org/doc/system/ref_man_processes.html)，只在弹体移交中由源片决定一次，目标预留不能提前激活，已决定后只能查决定和幂等提交。沿用文件日志、World 单写者与冷启在飞结构终止语义，不承诺分区期间非阻塞或跨停机补飞。
+- 陨石复用 World 物理弹、真球扫掠、只读预热与 Edits 批次。以命中球心为原点，格心在闭球内才参与，预算取逐轴最多 floor(2r)+1 个格心的包围盒与外扩半个格子体对角线的球体积两个上界的较小值，最多 512 格。系统自然灾害按 Access 野外重击权限，普通主体沿用其保护区策略。命中事务通过 entries_after、shard_info 和结构化日志观察。
+- 真实模块反例使用隔离文件 World、可控服务器时钟、正常编辑与发射入口。压实重启后核对入口与坑区冷热结果、同序终态、缝前墙、拒收与消息重放、途中加墙及保护区零半坑。WSL 在 voxel_region 运行 mix test --no-start --seed 0，明确排除 PG 依赖。共享页闸、活性和结构结算变更联跑既有用例，命令与日志放 .demo/observe/slice5/。
+
+
+#### 切片 5 复审修正与反例
+
+- 复现路径为 WSL /tmp/s5r 三个探针，原始日志见 .demo/observe/slice5-fix/red.log。补入仓内的反例使用文件 World、正式发射和编辑入口。只在传输边界截留投递，覆盖预备后任一端重启、源超时、重放及身份碰撞，核对接纳一次、存量与能量。复跑既有十文件（排除 pg），验证闭包、授权、几何通知与热账不回归。
+- 参照 [事务预备记录](https://www.postgresql.org/docs/current/two-phase.html) 与 [OTP 定时消息](https://www.erlang.org/doc/apps/erts/erlang.html#send_after/3)，预备完成先写独立的 OverlayLog 预备检查点再回复，预备不占用可见事务序号。提交事务的到达收据优先于残留预备记录；目标以本地提交序号出生。只在决定之前允许超时中止，目标等待期仅重复查决定。对端确认后的历史用单调水位压缩，保留有未决缺口的部分，禁止以时间清除重放依据。
+- 球体用真实球盒首触筛选单格邻环，缺少证据时向唯一邻片请求实际冷/热占有，无法覆盖须明确拒绝。完整坑球授权含空气、细分占用和守卫，实际修改与通知只指向实心子集。验收覆盖跨缝擦墙、他人空地和单微格 VXPD。
+
+
+#### 切片 5 第二轮复审
+
+按 §5 第 11 项，投射物采样任务只合并邻片只读请求。沿用 [PBRT 裁剪](https://www.pbr-book.org/4ed/Shapes/Basic_Shape_Interface) 与现有球盒求交的时间顺序，每枚弹先保留单格邻环内的可查前缀和首个环外时刻，按目标进程合并去重 XYZ 宏格。邻片只回答逐格占有，源片按各弹原时刻与本地接触比较。同拍越缝也要读前缘。接收进程消息跟踪验证每批每邻片一次请求。真实文件 World 测半径 1 m、初速 160 m/s 在 31.25 ms 球心 x=511 撞东墙，比较 50 ms 与 33+17 ms、热页、压实冷启及已推送邻环。WSL 日志见 .demo/observe/slice5-border/。

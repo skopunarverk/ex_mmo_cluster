@@ -165,6 +165,7 @@ defmodule VoxelRegion.World.Edits do
       ) do
     before = state
     started = System.monotonic_time(:microsecond)
+    {guarded_cells, settlement} = Map.pop(settlement, :guarded_cells)
     {phase_values, settlement} = Map.pop(settlement, :phase_values, %{})
     {liquid_changes, settlement} = Map.pop(settlement, :liquid_changes, %{})
     {liquid_wake, settlement} = Map.pop(settlement, :liquid_wake, true)
@@ -596,7 +597,7 @@ defmodule VoxelRegion.World.Edits do
                      ),
                    collided = System.monotonic_time(:microsecond),
                    :ok <-
-                     commit_geometry(state, principal, geometry_changed, fn ->
+                     commit_geometry(state, principal, geometry_changed, guarded_cells, fn ->
                        append_journal(
                          before,
                          state,
@@ -643,19 +644,20 @@ defmodule VoxelRegion.World.Edits do
   end
 
   @doc "宏格批次与整区后像共用的 L0 提交边界，成功追加日志后才发布该序号。"
-  def commit_geometry(state, principal, changed, append) do
-    modified = modified_edits(state, changed)
+  def commit_geometry(state, principal, changed, append),
+    do: commit_geometry(state, principal, changed, nil, append)
 
-    with :ok <- guard_edits(state, modified, principal),
+  defp commit_geometry(state, principal, changed, guarded_cells, append) do
+    modified = modified_edits(state, changed)
+    # 整球已经过守卫，只补查失去支撑的植物等由批次派生的球外变化。通知仍只含实际变化。
+    unchecked = if guarded_cells, do: Enum.reject(modified, &MapSet.member?(guarded_cells, elem(&1, 0))), else: modified
+
+    with :ok <- guard_damage(state, unchecked, principal),
          :ok <- append.() do
       notify_edits(state, modified, principal)
       :ok
     end
   end
-
-  @doc "损伤在尚未删格时也遵守同一格的破坏权限。"
-  def guard_damage(state, _, _) when not is_map_key(state, :voxel_edit_guard_fn), do: :ok
-  def guard_damage(state, cell, principal), do: guard_edits(state, [{cell, 0}], principal)
 
   # 只传实际改变的宏格，过滤无效写入和仅液量变化；未配置时不构造列表。
   defp modified_edits(%{voxel_edit_guard_fn: nil, on_voxels_committed_fn: nil}, _), do: []
@@ -686,10 +688,13 @@ defmodule VoxelRegion.World.Edits do
     VoxelRegion.World.Halo.publish_border_updates(state, geometry_changed)
   end
 
-  defp guard_edits(_, [], _), do: :ok
-  defp guard_edits(%{voxel_edit_guard_fn: nil}, _, _), do: :ok
+  @doc "提交前一次检查实际几何变化，尚未删格的损伤也按同一守卫检查。"
+  def guard_damage(state, _, _) when not is_map_key(state, :voxel_edit_guard_fn), do: :ok
+  def guard_damage(_, [], _), do: :ok
+  def guard_damage(state, {_, _, _} = cell, principal), do: guard_damage(state, [{cell, 0}], principal)
+  def guard_damage(%{voxel_edit_guard_fn: nil}, _, _), do: :ok
 
-  defp guard_edits(state, edits, principal) do
+  def guard_damage(state, edits, principal) do
     case state.voxel_edit_guard_fn.(state.world_id, edits, principal) do
       :ok -> :ok
       {:error, _} = error -> error

@@ -109,7 +109,7 @@ defmodule VoxelRegion.OverlayLog do
         %{seq: seq, kind: 2, level: c.level, region: region_of(c.cell), payload: IO.iodata_to_binary(Codec.encode_coarse(c))}
       end)
 
-    metadata = Map.take(txn,[:property_states,:epochs,:material_balances,:item_balances,:equipped_loadouts,:prefab_licenses,:caster_energy,:anima,:anima_ledger,:material_supplies,:craft_ledger,:food_ledger,:food_receipts,:placed_by,:macro_owners,:protection,:beacons,:beacon_attunements,:service_anchors,:prefab_instances,:instances_delta,:mechanisms,:mechanisms_delta,:mechanism_ledger,:phase_inventory,:thermal,:attachment_serial,:attachment_owners,:attachment_owners_delta,:material_units_per_micro,:liquid_active,:liquid_units,:interaction,:interaction_history,:interaction_floor])
+    metadata = Map.take(txn,[:prepared_projectiles,:property_states,:epochs,:material_balances,:item_balances,:equipped_loadouts,:prefab_licenses,:caster_energy,:anima,:anima_ledger,:material_supplies,:craft_ledger,:food_ledger,:food_receipts,:placed_by,:macro_owners,:protection,:beacons,:beacon_attunements,:service_anchors,:prefab_instances,:instances_delta,:mechanisms,:mechanisms_delta,:mechanism_ledger,:phase_inventory,:thermal,:attachment_serial,:attachment_owners,:attachment_owners_delta,:material_units_per_micro,:liquid_active,:liquid_units,:interaction,:interaction_history,:interaction_floor])
     state_rows = if map_size(metadata)>0, do: [%{seq: seq,kind: 3,level: 0,region: {0,0,0},
       # ETF 自带压缩标记，旧 binary_to_term 读方直接恢复同一元数据。
       payload: :erlang.term_to_binary(metadata,[{:compressed,1}])}],else: []
@@ -133,6 +133,11 @@ defmodule VoxelRegion.OverlayLog do
   end
 
   defp region_of(cell), do: VoxelRegion.Spatial.region_of(cell)
+
+  @doc "仅保存本片未决弹体预备项的检查点。复用同一后端原子替换语义，不占用世界发布序号。"
+  def projectile_handle(path) when is_binary(path), do: path <> ".projectiles"
+  def projectile_handle({cv, shard_id, _}), do: {cv, "halo.projectiles/" <> shard_id, nil}
+  def projectile_handle(:ephemeral), do: :ephemeral
 
   defmodule Db do
     @moduledoc "DataService `voxel_overlay_log` 表后端（正式，支持按 `shard_id` / `shard_bounds` 分片隔离）。"

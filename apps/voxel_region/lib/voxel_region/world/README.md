@@ -257,6 +257,21 @@ flowchart LR
 - 人物命中（只对 `ends_on_contact`，Q5-4）：进入组织 `q = E_op 热半 + 热份额（至多到 T_port）+ 动能`（Q5-2），辐射半只记账；
   冻结交付随 `thermal` 持久化，Player 接纳后终止并记 `structure_body_mj`（分项 `projectile_body_j`、`body_exchange_j`），
   未接纳散入空气记 `projectile_rejected_j`。kind14 回执照旧由后端在终止事务之后下发。
+- 跨片弹道由中心确定唯一写主。每枚球弹按原首触时序截取单格邻环内的前缀，即使中心同拍越缝也参与采样。
+  采样任务按邻片进程去重 XYZ 宏格，经 PageLoad 每邻片一笔只读查询。源片按各弹接触时刻比较邻片实体、环外事件与本地接触。
+  只读超时时，仅当整段前缘尚在单格邻环内且无本地接触、中心确需移交，才冻结等待目标准备阶段核实前缘。
+  邻环外、细分占用无法确认或邻页不可读时显式终止，禁止把未知宏格视为空气。持续供能链与 InfoWave 不移交。
+- 目标在回复 prepared 前将未决结构写入 OverlayLog 独立检查点，预备不占可见 seq。文件快照包含 `overlay.log.projectiles.checkpoint`。
+  源在 3 秒内未收到准备成功则中止并结清，迟到回复无效。目标每 500 ms 只查询决定，冷启后重新注册源分片可接续。
+  接纳以本片 `{seq + 1, 0}` 出生，先提交收据、结构和能量，再清预备检查点。恢复遇到重叠以收据为准。
+  决定和收据的唯一写主是热事务。对端确认后按无缺口的 cut 前缀压缩，保留待确认决定与每邻片最近的确认。
+  `World.shard_info/1` 投影 pending_projectiles、prepared_projectiles、committed_handoffs。每片闭账输入和输出分别计
+  `structure_transfer_in_mj` 和 `structure_transfer_out_mj`。
+- `World.launch_meteor(world, %{origin: {50,4.5,4.5}, velocity: {160,0,0}, radius_m: 0.125, crater_radius_m: 1.75, max_crater_cells: 64})`
+  返回 `{:ok, sid}` 或显式错误。需要热环境。默认质量 1000 g、重力开启、额外热额 0 J，支持 mass_g、massless、impact_heat_j，
+  系统源使用野外冲击权限，可指定角色主体。球半径和坑半径最大 4 m，速度每轴至多 10000 m/s，质量至多 10⁹ g，热额至多 10¹² J。
+  起飞只读预热未来一秒 L0 走廊。实际命中时按格心取完整闭球（上限 512），含空地检查权限、细分格和守卫，通过后只写实心子集。
+  整坑与接触终态同序，越界、保护或几何守卫拒绝只发布终态。通过 `entries_after/2` 和 `voxel_meteor_impact`、`voxel_meteor_rejected` 核对。
 - 恢复：冷重启时仍在飞行的结构以 live 3 散解（`voxel_projectile_restored_dissipated`），冻结交付照常重投。
 - 积压 mid/hard 或模拟装页失败时不开始新的投射物拍（与热、液体同一冻结语义）。
 - 账目闭合式加一项：`… + structure_released_mj + structure_body_mj + Δstored`。
