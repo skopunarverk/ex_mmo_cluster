@@ -105,10 +105,15 @@ stateDiagram-v2
 - [x] 2026-12-23：完成主控与 Astra（`xhigh`）独立评审收口，确立本决策稿。
 - [x] 2026-12-23：完成服务端实现、目录 v6 冻结（`b5e443d0017cc20216fc5b585e8ae32c69389f24a946f804ce27707f52bded05`）与三轮审计收口；WSL 全量回归 **842 通过、0 失败、0 跳过**（Gate 另排除 108 项，含真实 QUIC 拒绝 Hello 74），G0 31 份冻结样本及清单零改动，报告见 `.demo/observe/iw_fix_srv_r3/report.md`。
 - [x] 2026-12-23：完成 Voxim 客户端实现（Step 1 取点解耦 + Step 2 Hello 75 / 目录同步 / 波包与解码前兆呈现 / 挂点白名单与引信因果门控）与 Win64 Development 双目标干净重编（Editor 83/83、Game 55/55）；UE Automation **221/221 通过**（0 失败、0 未跑）、Python `test_runtime_catalog.py` **10/10 通过**，报告见 `../Voxim/Saved/Tests/iw75_fix_r3/report.md`。
-- [x] 2026-12-23：Astra（`xhigh`）独立只读复审最终签收 **ACCEPT**（零新增 P0/P1）。
-- **未验证项与已知残余边界**：
-  - 尚未执行真实双客户端联机实跑、实机键鼠 `H` 键安装与施法、生产主权服务实连、真实云端法术书落盘、以及 RHI 画面观感与扬声器听感验收（UE Automation 为 NullRHI / NoSound）。
-  - 提交 `Voxim` 仓库时请确保纳入新增未跟踪文件 `Source/Voxim/VoxelRender/VoxelBlastFuse.h`。
+- [x] 2026-12-23：Astra（`xhigh`）独立只读复审最终签收 **ACCEPT**（零新增 P0/P1）；双仓分别提交 `ex_mmo_cluster@1bf81757` 与 `Voxim@b0e85a67`。
+- [x] 2026-12-23：完成全量跨 app 服务端、真实 PostgreSQL、生产主权与双客户端实机联调收口（证据位于 `.demo/observe/iw_live_verify/` 与 `../Voxim/Saved/Tests/iw75_prefab_h_fix/`）：
+  - **跨 app 与全量 QUIC 传输**：WSL 下 `data_service` **7/7**、`world_server` **10/10**、`scene_server` **30/30**、`gate_server --include quic_transport` **124/124** 全通过。
+  - **真实 PostgreSQL + 生产 `WorldServer.Sovereignty` + `WorldServer.Orders.bootstrap_enclave` 联调**：真实 PG `character_spells` 与 `CouplingProgram` v6（`b5e443d0...`）读写验证通过；主权城区（City Zone）拦截无爆发、0 mJ 账差，战区（Warzone）`remote_explosion` 显现后第二拍 `live 6` 爆发 2.96 GJ / 2500 K 且 0 mJ 账差（含 `:structure_mech_work_mj = 444,272,034 mJ`），中立飞地（Neutral Enclave）拦截无爆发、0 mJ 账差。
+  - **本机 WSL Hello 75 原生服务端 + 双真实 D3D12 RHI + 真实 WASAPI 音频 UE 5.8 客户端实跑**：双端 `replay: success`、0 崩溃 / 0 ensure、`server_logger_drop_or_sync = 0`；Step 1 作业态 `G` 保持 ≤ 8 m（22.5 m 墙不锁、5 m 柱命中）与战斗态 22.5 m 跨 L0 页 `x=64` 锁定及侧墙贴合预览目视确认；Step 2 `remote_lamp`、`remote_viscous_field`、`remote_explosion` 均以 40 m/s 飞行 0.54–0.55 s、解码 0.25 s 闪光并跨页显现复制，爆裂触发 1.75 GJ / 1514.8 K 火球与墙体裂纹，双端均记录到真实 WASAPI MetaSound 音频（含 `fire.blast.implosion`、`fire.blast`、`form.semblance`、`rate.viscous`、`structure.end.exhausted`）；实机工坊（`T`）经 QUIC 将 `灯 改`（30 B）与 `灼点 改`（32 B）落盘至真实 PG `character_spells`（摘要 `b5e443d0...`）。
+  - **实机抓出并修复的客户端交互缺陷**：真机验证预制件编辑器（`P → I → V → H` 与 Win32 `keybd_event('H')`）时发现 `AVoximPlayerController::InputKey` 因 `HasModalInput()` 包含 `bEditingPrefab` 而误将 `EKeys::H` 吞进 `TogglePinInspect()`；已以龙猫模式（`gpt-6.3-astra` `high`）修复 [VoximPlayerController.cpp](../../../Voxim/Source/Voxim/VoximPlayerController.cpp) 并补充红转绿控制器回归测试（双目标重编、UE 170/170 通过，提交 `Voxim@a47a29b6`），复跑真机后实拍确认 `「灯 改」 · 100 W · 50000 J`、`「灼点 改」 · 热端初温 1226.8 °C · 660 g` 与 Win32 `keybd_event('H')` 切换 `已返回普通选面`。
+- **已知残余边界与非本片事项**：
+  - RHI 目视观察：解码前兆暖光闪光（`0.16 m` / `0xFC6` / `flash_w`）、显现光球、1.75 GJ 爆炸火球与裂纹均清晰可辨；在途冷色传输核（`0.08 m` / `0x6DF` / `Flux 48` / 无点光）按设计保持极低视觉噪声，在 10–22 m 第三人称正对施法视角下较为克制，若后续希望强化飞行轨迹辨识度可单独微调半径或加轻拖尾。
+  - 登录初期预存顺序观察（非本片改动）：`GateServer.Session.Dispatch` 在 `session_start` 之前先发 `request_id=0` 同步，本机客户端需首次进入工坊/请求列表才刷新云端 9 格技能栏，留作既有流程记录。
   - 30 m 以上取点、AOI 远景层、天气/导灵中继与远距刚性接触护盾留待后续独立切片。
 
 ### Hello 75 服务端复核
