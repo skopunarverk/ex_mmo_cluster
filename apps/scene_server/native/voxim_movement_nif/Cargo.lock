@@ -903,6 +903,7 @@ dependencies = [
 name = "voxim_movement_nif"
 version = "0.1.0"
 dependencies = [
+ "parry3d-f64",
  "rustler",
  "voxim_movement",
 ]

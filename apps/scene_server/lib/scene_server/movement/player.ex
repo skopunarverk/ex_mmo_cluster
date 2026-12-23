@@ -32,6 +32,7 @@ defmodule SceneServer.Movement.Player do
     :slots,
     :origin,
     :simulation_tick,
+    :vehicle_cut,
     :simulation_revision,
     :config,
     :content_version
@@ -385,6 +386,9 @@ defmodule SceneServer.Movement.Player do
   @doc "接纳身体写权后，在既有邮箱切点消费已排队输入再激活；同身份重复调用不重复推进。"
   def activate(player, identity), do: GenServer.call(player, {:activate, identity})
 
+  @doc "整船先统一领取身体写权，成功前保持预备态。"
+  def claim_rider(player, identity), do: GenServer.call(player, {:claim_rider, identity})
+
   @impl true
   def init(opts) do
     world_profile = Keyword.get(opts, :world_profile)
@@ -469,6 +473,7 @@ defmodule SceneServer.Movement.Player do
         push_attribution: nil,
         # 仅保存输入槽尚未消费的甲板位姿。
         vehicle_poses: %{},
+        vehicle_cut: nil,
         # 动量切片 3c（C4）：静止结构单向载荷聚合器（%{{seq, n} => %{impulse_ns, support_ticks, max_approach_mps, hit_count}}）与上次刷新拍号。
         pending_structure_loads: %{},
         structure_load_flush_tick: 0,
@@ -533,6 +538,7 @@ defmodule SceneServer.Movement.Player do
         imported =
           Map.merge(state, %{
             state: cut.state,
+            vehicle_cut: Map.get(cut, :vehicle_cut),
             baseline: {cut.transaction_seq, cut.simulation_revision},
             shard_id: target_shard,
             stream_shard_id: source_stream_shard,
@@ -976,15 +982,7 @@ defmodule SceneServer.Movement.Player do
       until_tick = state.simulation_tick + remaining
       Process.demonitor(state.gate_monitor, [:flush])
 
-      if state.transfer == :sealed && state.stream do
-        :ok =
-          CollisionStream.attach(
-            state.stream,
-            self(),
-            state.stream_cursor,
-            simulation_windows(state)
-          )
-      end
+      restore_stream(state)
 
       next = %{
         state
@@ -1203,6 +1201,8 @@ defmodule SceneServer.Movement.Player do
   def handle_call({:seal, identity}, from, %{identity: identity, transfer: :requested} = state),
     do: begin_body_detach(state, :seal, from)
 
+  def handle_call({:seal, _}, _, state), do: {:reply, {:error, :ship_cancelled}, state}
+
   def handle_call(
         {:activate, identity},
         from,
@@ -1213,7 +1213,8 @@ defmodule SceneServer.Movement.Player do
     {:noreply, state}
   end
 
-  def handle_call({:activate, identity}, from, %{identity: identity, transfer: :prepared} = state) do
+  def handle_call({action, identity}, from, %{identity: identity, transfer: :prepared} = state)
+      when action in [:activate, :claim_rider] do
     {store, opts} = state.body_store
 
     case store.claim(state.id, state.identity.session_epoch, opts) do
@@ -1223,8 +1224,12 @@ defmodule SceneServer.Movement.Player do
         if state.body_owned do
           # claim/persist 期间已有 timeline 和合法输入排队。保留 prepared 到此邮箱切点，
           # 先按各自原到达戳接纳已排队输入，再推进；不等待邮箱清空或改变输入截止时间。
-          send(self(), {:finish_activation, identity, from})
-          {:noreply, state}
+          if action == :claim_rider do
+            {:reply, :ok, state}
+          else
+            send(self(), {:finish_activation, identity, from})
+            {:noreply, state}
+          end
         else
           {:stop, :normal, {:error, :stale_owner}, state}
         end
@@ -1244,6 +1249,8 @@ defmodule SceneServer.Movement.Player do
         %{identity: identity, transfer: nil, body_owned: true} = state
       ),
       do: {:reply, :ok, state}
+
+  def handle_call({:claim_rider, _}, _, state), do: {:reply, {:error, :stale_owner}, state}
 
   def handle_call({:activate, _identity}, _, state),
     do: {:reply, {:error, :stale_owner}, state}
@@ -1920,6 +1927,7 @@ defmodule SceneServer.Movement.Player do
       |> send_weather(true)
       |> send_floating_island()
       |> advance()
+      |> Map.put(:vehicle_cut, nil)
       |> publish()
       |> sync_embedded_to_controller()
       # 目标在实际激活时接替在场；旧 owner 的 absent 已由封口保证。
@@ -2022,6 +2030,43 @@ defmodule SceneServer.Movement.Player do
   def handle_info({:anchor, tick, updates, content_version, snapshot}, state) do
     finish(bootstrap(state, tick, updates, content_version, snapshot))
   end
+
+  def handle_info(
+        {:vehicle_cut, %{cut_tick: tick} = g, {pos, vel}},
+        %{simulation_tick: tick, transfer: nil, failure: nil} = s
+      ) do
+    send(s.gate, {:mmo_transfer_request, s.identity, self(), g.scene_id})
+
+    {:noreply,
+     publish(
+       %{s | transfer: :requested, vehicle_cut: g}
+       |> Map.put(:arrival_pose, {pos, vel})
+     )}
+  end
+
+  def handle_info({:vehicle_cut, g, _}, s) do
+    send(g.source, {:abort_ship, g})
+    {:noreply, s}
+  end
+
+  def handle_info({:ship_cancelled, ref, tick}, %{vehicle_cut: %{ref: ref}, transfer: phase} = s)
+      when phase in [:requested, :sealed] do
+    restore_stream(s)
+
+    # 封口时已经撤销接触与在场，原身体写权尚未切换。缺席的输入步只维持停船姿态。
+    s =
+      %{s | transfer: nil, vehicle_cut: nil}
+      |> Map.delete(:arrival_pose)
+      |> Map.put(:deck_hold_until, tick)
+      |> register_body_contact()
+      |> push_presence(:present)
+      |> advance()
+      |> publish()
+
+    {:noreply, s}
+  end
+
+  def handle_info({:ship_cancelled, _, _}, s), do: {:noreply, s}
 
   # 乘员位姿与公共时间线由同一 Scene 有序投递。输入槽等待时，不能拿未来拍覆盖旧拍。
   def handle_info({:vehicle_pose, tick, seat, pos, vel, grounded}, state) do
@@ -2317,6 +2362,12 @@ defmodule SceneServer.Movement.Player do
     {:stop, :normal, state}
   end
 
+  defp restore_stream(%{transfer: :sealed, stream: stream} = state) when stream != nil do
+    :ok = CollisionStream.attach(stream, self(), state.stream_cursor, simulation_windows(state))
+  end
+
+  defp restore_stream(_), do: :ok
+
   defp seal_body(state) do
     # 同一发送者到流的屏障：cut 中的在途窗口请求必须已经被流接纳；不等待 World 或快照完成。
     if state.stream, do: :ok = CollisionStream.synchronize(state.stream)
@@ -2349,6 +2400,12 @@ defmodule SceneServer.Movement.Player do
         shard_id: state.updates.shard_id,
         collision_checkpoint: checkpoint
       })
+
+    cut =
+      case state[:arrival_pose] do
+        nil -> cut
+        {pos, vel} -> %{cut | state: %{cut.state | position: pos, velocity: vel}}
+      end
 
     character_event(state, state, :transfer_sealed, %{
       cut_tick: state.simulation_tick,
@@ -4339,7 +4396,13 @@ defmodule SceneServer.Movement.Player do
           })
 
           step_time_us = Clock.step_time_us(state, tick)
-          {{seat, vehicle_pose}, vehicle_poses} = Map.pop(state.vehicle_poses, tick, {nil, nil})
+
+          # 整船 Ready 等待期只消费输入和时间线，不能在甲板上补跑步行物理。
+          hold =
+            if state.vehicle_cut || tick <= Map.get(state, :deck_hold_until, -1),
+              do: pod(state.state)
+
+          {{seat, vehicle_pose}, vehicle_poses} = Map.pop(state.vehicle_poses, tick, {nil, hold})
 
           # 1b/K1：仅在角色首次跨入新碰撞版本（revision != prev_revision）时执行共享核纯几何有界恢复
           # （一并检查当前步 t0 时刻的运动学结构，仅静态无解才锁 Embedded）；
@@ -4501,7 +4564,7 @@ defmodule SceneServer.Movement.Player do
 
           state
           |> stream_window()
-          |> boundary()
+          |> then(fn s -> if vehicle_pose, do: s, else: boundary(s) end)
           |> advance()
         end
     end
@@ -5491,8 +5554,11 @@ defmodule SceneServer.Movement.Player do
     box =
       CollisionStream.box(
         state.state.position,
+        state.state.velocity,
         state.config.streaming_radius,
-        state.requested_window
+        state.requested_window,
+        envelope_m: state.config.profile.half_height,
+        decel_mps2: state.config.profile.air_braking
       )
 
     cond do

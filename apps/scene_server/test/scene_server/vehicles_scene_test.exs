@@ -103,7 +103,7 @@ defmodule SceneServer.VehiclesSceneTest do
                       vehicle_id: ^id,
                       server_tick: ^due,
                       helm_holder_cid: 10,
-                      rider_cids: [10, 20],
+                      riders: [%{cid: 10}, %{cid: 20}],
                       flags: 2
                     }}
 
@@ -113,7 +113,7 @@ defmodule SceneServer.VehiclesSceneTest do
                     %Session.VehicleState{
                       vehicle_id: ^id,
                       helm_holder_cid: 0,
-                      rider_cids: [20],
+                      riders: [%{cid: 20}],
                       flags: 2
                     }}
 
@@ -227,7 +227,7 @@ defmodule SceneServer.VehiclesSceneTest do
     end
   end
 
-  test "单人移交摘除旧席并立即推给留在场景的队友", ctx do
+  test "拒绝从整船中独立移交舵手", ctx do
     a = identity(1)
     b = identity(2)
     player(ctx, a, 10)
@@ -236,12 +236,12 @@ defmodule SceneServer.VehiclesSceneTest do
     {:ok, ^id} = act(ctx, a, id, 1)
     {:ok, ^id} = act(ctx, a, id, 3, "helm")
     {:ok, ^id} = act(ctx, b, id, 1)
-    assert {:ok, _} = Scene.detach_transfer(ctx.scene, a, %{a | scene_id: 2})
 
-    assert_receive {:mmo_reliable, ^b, 1,
-                    %Session.VehicleState{vehicle_id: ^id, helm_holder_cid: 0, rider_cids: [20]}}
+    assert {:error, :vehicle_group_required} =
+             Scene.detach_transfer(ctx.scene, a, %{a | scene_id: 2})
 
-    assert {:error, :invalid_session} = act(ctx, a, id, 3, "helm")
+    assert Scene.observe_vehicles(ctx.scene).rider_index == %{10 => id, 20 => id}
+    assert {:error, :station_occupied} = act(ctx, b, id, 3, "helm")
   end
 
   @tag :pure
@@ -258,6 +258,130 @@ defmodule SceneServer.VehiclesSceneTest do
 
     assert {:ok, %{position_m: {0.5, 3.0, 0.5}, velocity_m_s: {+0.0, 2.0, 4.0}}, _} =
              Vehicles.disembark(v, 10, entry.id)
+  end
+
+  for {axis, direction} <- [{1, :roof}, {0, :wall}] do
+    @tag :slice6a
+    test "前拍新增 #{direction}，首触即截断且同帧乘员一致", ctx do
+      axis = unquote(axis)
+      who = identity(1)
+      player = player(ctx, who, 10)
+
+      {:ok, entry, _} =
+        Vehicles.spawn(Vehicles.new(), 10, "ironclad_rover_v1", {2.0, 4.0, 2.0}, [])
+
+      edge =
+        Enum.max(
+          for b <- entry.vehicle.spec.collision_spheres, do: elem(b.center, axis) + b.radius_m
+        )
+
+      pos = put_elem({5.0, 5.0, 5.0}, axis, 11.6 - edge)
+
+      st = %{
+        entry.vehicle.sim.state
+        | pos: pos,
+          vel: put_elem({0.0, 0.0, 0.0}, axis, 60.0),
+          grounded: false
+      }
+
+      assert {:ok, id} = Scene.import_vehicle(ctx.scene, put_in(entry.vehicle.sim.state, st))
+      assert {:ok, ^id} = act(ctx, who, id, 1)
+      assert {:ok, ^id} = act(ctx, who, id, 3, "helm")
+
+      cells =
+        for z <- 0..15,
+            y <- 0..15,
+            x <- 0..15,
+            into: <<>>,
+            do: <<if(y == 0 or elem({x, y, z}, axis) == 12, do: 1, else: 0)>>
+
+      chunk = %MmoContracts.Voxel.ChunkOccupancy{
+        coord: {0, 0, 0},
+        n: 16,
+        scale_m: 1.0,
+        origin_m: {0.0, 0.0, 0.0},
+        cells: cells
+      }
+
+      send(
+        ctx.scene,
+        {:canonical_delta,
+         %MmoContracts.Voxel.CanonicalDelta{
+           transaction_seq: 1,
+           chunks: [chunk],
+           transaction: %{seq: 1, entries: [], coarse: []}
+         }}
+      )
+
+      tick(ctx)
+      after_hit = Scene.observe_vehicles(ctx.scene).entries[id].vehicle.sim.state
+      assert_in_delta elem(after_hit.pos, axis) - elem(pos, axis), 0.4, 0.02
+      assert abs(elem(after_hit.vel, axis)) < 0.01
+      for _ <- 1..2, do: tick(ctx)
+      due = Scene.observe(ctx.scene).tick
+      [p] = Scene.observe_vehicles(ctx.scene).entries[id].vehicle.sim.state.passengers
+      assert_receive {:mmo_reliable, ^who, 1, %Session.VehicleState{server_tick: ^due} = msg}
+      assert [%{cid: 10, local_pos: local, local_yaw_rad: yaw}] = Map.fetch!(msg, :riders)
+      assert {local, yaw} == {p.local_pos, p.local_yaw_rad}
+      assert Player.observe(player).state.position == p.world_pos
+    end
+  end
+
+  @tag :pure
+  @tag :slice6a_fix
+  test "切向剩余行程在二扫前受原 travel 限制" do
+    alias VoxelRegion.Vehicle.Hull
+    alias VoxelRegion.CollisionStream
+
+    st = %{
+      pos: {0.0, 111.49, 0.0},
+      vel: {60.0, 0.0, 0.0},
+      yaw_rad: 0.0,
+      pitch_rad: 0.0,
+      roll_rad: 0.0,
+      yaw_rate: 0.0,
+      pitch_rate: 0.0,
+      roll_rate: 0.0,
+      grounded: false
+    }
+
+    travel = {{-48.0, -48.0, -48.0}, {112.0, 112.0, 112.0}}
+
+    sweep = fn [{from, to, r}] ->
+      assert CollisionStream.covers?(to, travel, r)
+      if from == st.pos, do: {0.3, {-0.8, 0.6, 0.0}}
+    end
+
+    result =
+      Hull.resolve(%{collision_spheres: [%{center: {0.0, 0.0, 0.0}, radius_m: 0.5}]}, st, st, %{
+        travel: travel,
+        sweep: sweep,
+        envelope_m: 0.5
+      })
+
+    assert CollisionStream.covers?(result.pos, travel, 0.5)
+  end
+
+  @tag :pure
+  @tag :slice6a_fix
+  test "固定域只容得下原点时直接拒绝预留" do
+    alias SceneServer.Movement.VehicleTransfer
+    {:ok, e, _} = Vehicles.spawn(Vehicles.new(), 100, "airship", {41.2, 500.0, 40.0}, [])
+    group = %{ref: make_ref(), id: 1, source: self(), target: self(), cids: [], phase: :reserving}
+    box = {{41.0, 464.0, -48.0}, {48.0, 560.0, 48.0}}
+
+    s = %{
+      config: %{authority: box, travel: box, streaming_radius: 0},
+      failure: nil,
+      initialized: true,
+      characters: %{},
+      vehicles: Vehicles.new(),
+      vehicle_windows: %{},
+      vehicle_reservations: %{}
+    }
+
+    assert VehicleTransfer.reserve(s, group, e) == s
+    assert_receive {:abort_ship, ^group}
   end
 
   @tag :slice4
@@ -283,5 +407,4 @@ defmodule SceneServer.VehiclesSceneTest do
     assert {:ok, _} = Player.gm_teleport(p, {24.0, 10.0, 2.0})
     assert {:ok, %{trajectory: []}} = Player.hit_context(p)
   end
-
 end

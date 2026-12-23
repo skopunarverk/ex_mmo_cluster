@@ -2,7 +2,7 @@
 
 > **日期**：2026-12-23
 > **分类**：跨子系统全局架构统筹决策稿（`ex_mmo_cluster` + 同级 `../Voxim`）
-> **状态**：**顶层方向已获批，待伴随并发会话（InfoWave Hello 75 首片终审提交）合流后按六片接力实施**。
+> **状态**：**全部 6 个垂直切片（切片 1、2、3A、3B、4、5、6）均已通过双仓独立 `xhigh` 深度审校签收（`ACCEPT`）并干净提交**。
 > **基线**：`ex_mmo_cluster`（`HEAD 3ae19223` + 在途 Hello 75 InfoWave 首片）、`../Voxim`（`46cf8999`）、`../TheWorldBook`（`8624302`）。
 > **上游依据**：
 > - `TheWorldBook` 卷一第 4 章（`../TheWorldBook/src/Volume1_WorldBasics/chapters/Chapter4_ObservableLaws/chapter4.typ`）
@@ -202,7 +202,7 @@ flowchart LR
 | **切片 3B** | **已验收（双仓 `xhigh ACCEPT`）** | Hello 76→77 控制流只读首面查询 `72/73`、目录 `f49caac7`（`air_atten_per_m = 0.006`、`infowave.max_range_m = 300.0`）、仅 `move.transmit` 开放 300 m 与单分片 `outside_shard` 守卫、World 入口单位归一与异步 I/O 失败分流、Voxim 远距取点与工坊计时器收口 | 服务端独立复审 1,115/1,115 全绿（含 21 项对抗探针 + 真实 Player 异步故障复验，300 m `remote_lamp` 600 m/s 飞 `0.499 s` + `1.514 s` 展开转 `:running`，0 mJ 账差，单次施法 `diagnose_ir` 1 次，G0 31+2 未变）；Voxim Win64 双目标构建成功，单批 UE Automation 238/238 全绿，双端 `f49caac7`（`61,156 B`）与 3 组黄金字节（66/157/164 B）逐字节一致 | 不改 6 m 本地形成与 8 m 作业距离、不开放跨分片远距锁定 |
 | **切片 4** | **已验收（`xhigh ACCEPT`）** | `CollisionUpdates` 同拍 FIFO 多事务与逐版本句柄、`Player.private_ticks` 线性构建、`Player`/`Mob`/`Vehicles` 统一 `K→K+1` 步首相位短轨迹、`Semblance` 相对扫掠与真球擦壁、机构暂停恢复静止段、移动吸收双轨迹切点、穿甲减速候选与船体阻挡 | 独立三轮只读终审 `ACCEPT`：无 PG 正式回归 1,289/1,289 + 全部 29+4 项对抗探针全绿，横移首触 25 ms、船球 20 ms、滑轨 22.5 ms、活动格 23.4375 ms，5,000 组球盒对照 0 差异（最大误差 `1.89e-15`），同拍多版本 NIF 回读独立，`mmo_contracts`/G0/`Voxim` 零修改 | 不改客户端命中权、不做任意旋转精确刚体、不改传输通道 |
 | **切片 5** | **已验收（`xhigh ACCEPT`）** | `World.Halo` 跨片续飞幂等预备检查点/单次提交/本地出生身份/邻片批读与同拍厚弹首触、`World.Meteor` 边界校验/轨道预热/整球授权单笔同 `seq` 砸坑 | 独立三轮只读终审 `ACCEPT`：指定套件 171/171 + 全部 23 项对抗探针全绿，P0 目标重启闭账 14.03 MJ / 轨道炮本地同号不覆盖 256 MJ、六种冷热拆拍组合均 `x=511 live 2`、四弹双邻片每片仅 1 次批读、保护空地与细分 VXPD 零半坑、`mmo_contracts`/G0/`Voxim` 零修改 | 不跨片开坑、不做碎块刚体引擎、不混用点弹与厚弹跨片语义 |
-| **切片 6** | **待启动（下一步）** | 载具 3D 球组 canonical 扫掠 + 独立窗口、速度前瞻换窗、整船单 cut 跨区、`kind 41` 同帧乘员姿态（Hello 77→78） | `vehicles_scene_test` 前拍改洞顶验证船体撞停（旧版穿顶）；`collision_stream_box_test` 提早请求且未就绪不越界；双乘员同 cut 跨区；双端错开角色包与船包验证甲板零撕裂 | 严禁未实测开放 100–300+ m/s；不建多窗并发或粗 LOD 框架 |
+| **切片 6** | **已验收（双仓 `xhigh ACCEPT`）** | Hello 77→78 可靠 `41 VehicleState` 同帧乘员 `riders`、30–60 m/s 载具 3D 球组 canonical 扫掠（含切向二扫 `travel` 约束与 `Scene.tick` 顺序修正）、速度前瞻单窗预取与未就绪制动、整船单 `cut` 原子跨区（含全组取消/断线/目标流故障恢复与异步提交）、Voxim 单通道连续追帧与 `T+1` 离船门槛 | 独立二轮只读终审 `ACCEPT`：服务端 528/528 + 9 项对抗探针全绿（洞顶 `TOI=0.556`、侧墙 `TOI=0.530`、双人第 25 拍单 cut、空船第 33 拍、三人双等待撤销）；Voxim Win64 Editor/Game 双目标通过，UE Automation 153/153 零排除全绿，双端 `yaw/pitch/roll` 手性一致（误差 `2e-13 cm`），181/261 B 黄金帧与 G0 31+2 零偏差 | 严禁未实测开放 100–300+ m/s；不建多窗并发或粗 LOD 框架 |
 
 ### 关键可观测面（先定义后动手）
 - InfoWave：沿用 `voxel_infowave_{launch,decode_start,decoded,end,read}`，增计划/实付区间、总价 $K$、介质、场时窗与终止原因，联合 `Thermal.accounting` 整数守恒与 `Projectiles.progress` 核验。
@@ -244,3 +244,14 @@ Test-only 在 WSL 以 `mix test --no-start --seed 0` 运行。Scene 假钟、Pla
 #### 切片 5 第二轮复审
 
 按 §5 第 11 项，投射物采样任务只合并邻片只读请求。沿用 [PBRT 裁剪](https://www.pbr-book.org/4ed/Shapes/Basic_Shape_Interface) 与现有球盒求交的时间顺序，每枚弹先保留单格邻环内的可查前缀和首个环外时刻，按目标进程合并去重 XYZ 宏格。邻片只回答逐格占有，源片按各弹原时刻与本地接触比较。同拍越缝也要读前缘。接收进程消息跟踪验证每批每邻片一次请求。真实文件 World 测半径 1 m、初速 160 m/s 在 31.25 ms 球心 x=511 撞东墙，比较 50 ms 与 33+17 ms、热页、压实冷启及已推送邻环。WSL 日志见 .demo/observe/slice5-border/。
+
+### 切片 6A 服务端实施与验证约定
+
+仅升级 Hello 78 控制帧 41。Scene 在公共 tick 安装版本后，固定域复用该版本，流送船独占 CollisionStream 与 FIFO，生命周期随船。按 PlayerWire 的 1/4 tile 安全边距、速度和制动距离选相邻窗。用同一版本的 online::World::compiled_chunk（Voxim Native/src/online.rs）与 Parry 0.30.2 query::cast_shapes（本机 Cargo 源码 shape_cast.rs，单位时段平移、接触法向、允许脱离初始接触）对球心弦段求 TOI，旋转用二阶导数界补弦差。复用 Simulator.rigid_frame 的三轴角速度。沿用 OTP GenServer 串行所有权及切片 1 Gate 准备/Ready 顺序，Session 收齐同一 cut 才一次发布全员，预留船不可见。观察 Scene.observe_vehicles、Session.lookup_owners、可靠 Enter/State/Leave 与 Player.simulation_tick。
+在 WSL 独占 ExUnit 世界、时钟和身体存储，mix test --no-start --seed 0 对照协议黄金、速度窗与制动、实核前拍加顶/侧墙、双人延迟 Ready、目标编号冲突和已有 Gate 链。证据存 .demo/observe/slice6a，UE 与吞吐验收另行执行。
+
+前瞻默认 1 s、船体制动 60 m/s²，按每轴单步位移加匀减速距离倒推合法余速。该时间为可调设计预算，用于 30 m/s 在静态滞回带之前触发，尚无公网尾延迟验收。Player 使用自身 air_braking 与共享运动核 online.rs 的 constrain_travel。Parry 直接依赖沿用 Rapier 已锁定版本 0.30.2，查询 online::World 的共享几何；[OTP ETS insert/2](https://www.erlang.org/doc/apps/stdlib/ets.html#insert/2) 的列表插入提供整批可见性。测试用例由真实 Scene、GeneratedStore 和身体存储替身驱动，人工延后第二个 Gate 的 Ready。未对跨节点宕机恢复作出保证。
+
+#### 6A 复审修正
+
+依据 OTP 29 stdlib 的 gen_server.erl（handle_continue 在下一次收件前执行）及 Session 既有 spawn_monitor / pending_commits，在决定前由 Session 按整组绑定全员，在决定后把两次 Scene 操作交给一名受监视的提交进程。撤销先关闭目标预备成员与窗口，再由源恢复身体接触和 CollisionStream.attach 的游标重放。沿用 Gate 已发 Transfer 后失败关闭语义，不回滚客户端身份。预留阶段有界，固定域先验包络，目标流故障撤销。沿用 Hull 的确认域和分段剩余步长约束二次查询。以真实双 Scene、独立 Gate 替身和身体存储代次冲突验证取消、断线、部分激活不可见，检查源拍号、目标人数、窗口与可靠帧。命令及反例见 .demo/observe/slice6a-fix。

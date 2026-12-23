@@ -247,6 +247,268 @@ defmodule WorldServer.Movement.MultiSceneClusterTest do
              WorldServer.Session.lookup_owners(claims, [100])
   end
 
+  defp ship_fixture(mode) do
+    alias SceneServer.Vehicles
+    base = WorldServer.MovementFixture.prepare()
+    store = start_supervised!({MmoTest.BodyStore, []})
+    claims = start_supervised!({WorldServer.Session, []})
+
+    world =
+      start_supervised!(
+        {VoxelRegion.World,
+         [
+           name: :vehicle_transfer_world,
+           source: VoxelRegion.GeneratedStore,
+           root: base <> "/world",
+           manifest_path: base <> "/Voxim/Docs/R6/runtime/s4_worldgen_manifest.json"
+         ]}
+      )
+
+    raw = File.read!(base <> "/Voxim/Docs/M1/fixtures/demo-config.json") |> Jason.decode!()
+
+    specs =
+      for {id, x0, x1} <- [{1, -48, 41}, {2, 41, 48}] do
+        config =
+          raw
+          |> Map.put("travel_min_m", [x0, 464, -48])
+          |> Map.put("travel_max_exclusive_m", [x1, 560, 48])
+          |> Map.put("spawn_probes_m", [[39 + id, 558, 40], [39 + id, 558, 41]])
+          |> Map.put("collision_window_radius_tiles", 1)
+
+        {id, config}
+      end
+
+    {_, scenes} =
+      start_scenes(specs, world,
+        world_api: VoxelRegion.World,
+        body_store: {MmoTest.BodyStore, store: store},
+        timeline_origin_us: System.system_time(:microsecond)
+      )
+
+    :ok = WorldServer.Movement.connect_neighbours(1, 2)
+    {:ok, route} = WorldServer.Movement.route(1)
+
+    join = fn cid ->
+      {old, {:ok, p}} =
+        WorldServer.Session.claim(claims, Scene, Map.put(route, :scene_id, 1), %{id: cid})
+
+      assert_receive {:mmo_reliable, ^old, 1, %Session.SessionStart{} = start}, 10000
+      Player.time_probe(p, old, %Session.TimeProbe{request_id: 1, client_send_us: 1})
+      Player.ready(p, old, start.baseline_transaction_seq, start.collision_revision)
+      assert_receive {:mmo_reliable, ^old, 1, %Session.InputStart{}}, 5000
+      {cid, old, p}
+    end
+
+    {_, _, pa} = a = join.(100)
+    parent = self()
+
+    b =
+      if mode == :disconnect do
+        Task.async(fn ->
+          {_, who, player} = join.(101)
+          send(parent, :guest_ready)
+          assert_receive {:mmo_transfer_request, ^who, ^player, 2}, 10000
+          send(parent, :guest_cut)
+          assert_receive :disconnect, 10000
+        end)
+      else
+        join.(101)
+      end
+
+    if mode == :disconnect, do: assert_receive(:guest_ready, 15000)
+    {_, y, z} = Player.observe(pa).state.position
+    pos = {40.5, y + 7.0, z}
+    {:ok, empty, v} = Vehicles.spawn(Vehicles.new(), 100, "airship", pos, [])
+
+    {:ok, 1} =
+      Scene.import_vehicle(scenes[2], put_in(empty.vehicle.sim.state.pos, {45.0, y + 7.0, z}))
+
+    {:ok, _, v} = Vehicles.board(v, 100, 1, pos)
+    {:ok, _, v} = Vehicles.board(v, 101, 1, pos)
+    {:ok, e, _} = Vehicles.claim_station(v, 100, 1, "helm")
+    {:ok, 1} = Scene.import_vehicle(scenes[1], put_in(e.vehicle.sim.state.vel, {55.0, 0.0, 0.0}))
+
+    {claims, scenes, [a, b], empty, store}
+  end
+
+  defp prepare_rider(claims, {cid, old, p}) do
+    assert_receive {:mmo_transfer_request, ^old, ^p, 2}, 10000
+    {:ok, cut} = Player.seal(p, old)
+    {:ok, fresh, _, target} = WorldServer.Session.prepare_transfer(claims, old, 2, cut)
+    {cid, old, fresh, target, cut.simulation_tick}
+  end
+
+  for mode <- [:cancel, :disconnect] do
+    @tag :slice6a_fix
+    test "决定前 #{mode} 撤销整船并解封存活乘员" do
+      check_ship_cancel(unquote(mode))
+    end
+  end
+
+  defp check_ship_cancel(mode) do
+    {claims, scenes, [{_, _, pa} = pilot, guest], _, _} = ship_fixture(mode)
+    {100, a, b, target, tick} = prepare_rider(claims, pilot)
+    if mode == :cancel, do: prepare_rider(claims, guest), else: assert_receive(:guest_cut, 10000)
+    ref = WorldServer.Session.commit_transfer_request(claims, a, b, 100)
+    assert %{100 => %{identity: ^a}} = WorldServer.Session.lookup_owners(claims, [100])
+    mon = Process.monitor(target)
+
+    case mode do
+      :cancel ->
+        WorldServer.Session.cancel_transfer(claims, elem(guest, 1), 101)
+
+      :disconnect ->
+        send(guest.pid, :disconnect)
+        Task.await(guest)
+    end
+
+    assert {:reply, {:error, :ship_cancelled}} = :gen_server.receive_response(ref, 2000)
+    assert_receive {:DOWN, ^mon, :process, ^target, _}
+    assert Scene.observe(scenes[2]).character_count == 0
+    refute Map.has_key?(Scene.observe(scenes[2]).vehicle_windows, 2)
+
+    await(fn ->
+      Player.observe(pa).simulation_tick > tick and Player.observe(pa).dialogue_available
+    end)
+
+    assert Scene.observe_vehicles(scenes[1]).entries[1].transfer == nil
+    if mode == :cancel, do: assert(Player.observe(elem(guest, 2)).dialogue_available)
+  end
+
+  @tag :slice6a_fix
+  test "目标预留流失效时撤销全组并唤醒已提交舵手" do
+    {claims, scenes, [{_, _, pa} = pilot, guest], _, _} = ship_fixture(:stream)
+    {100, a, b, _, tick} = prepare_rider(claims, pilot)
+    prepare_rider(claims, guest)
+    request = WorldServer.Session.commit_transfer_request(claims, a, b, 100)
+    assert %{100 => %{identity: ^a}} = WorldServer.Session.lookup_owners(claims, [100])
+    stream = :sys.get_state(scenes[2]).vehicle_windows[2].stream
+    Process.exit(stream, :kill)
+    assert {:reply, {:error, :ship_cancelled}} = :gen_server.receive_response(request, 2000)
+    assert Scene.observe(scenes[2]).vehicle_windows == %{}
+    assert Scene.observe(scenes[2]).character_count == 0
+    await(fn -> Player.observe(pa).simulation_tick > tick end)
+  end
+
+  @tag :slice6a_fix
+  test "决定后第二名乘员失去身体写权，不发布残缺船帧，统一撤销新归属" do
+    {claims, scenes, crew, _, store} = ship_fixture(:activate)
+    [{100, a, b, _, _}, {101, c, d, second, _}] = Enum.map(crew, &prepare_rider(claims, &1))
+    {:ok, _} = MmoTest.BodyStore.claim(101, d.session_epoch + 1, store: store)
+    request = WorldServer.Session.commit_transfer_request(claims, a, b, 100)
+
+    # 在第二名领取身体写权前止住目标，确认源退场后 Session 仍可读，且目标未发布。
+    :ok = :sys.suspend(second)
+    second_request = WorldServer.Session.commit_transfer_request(claims, c, d, 101)
+
+    try do
+      await(fn -> Scene.observe(scenes[1]).character_count == 0 end)
+
+      assert %{100 => %{identity: ^b}, 101 => %{identity: ^d}} =
+               GenServer.call(claims, {:lookup_owners, [100, 101]}, 1000)
+
+      refute_received {:mmo_reliable, ^b, 1, %Session.VehicleEnter{vehicle_id: 2}}
+    after
+      :sys.resume(second)
+    end
+
+    assert {:reply, {:error, _}} = :gen_server.receive_response(second_request, 2000)
+    assert {:reply, {:error, _}} = :gen_server.receive_response(request, 2000)
+    refute_received {:mmo_reliable, ^b, 1, %Session.VehicleState{vehicle_id: 2}}
+    assert Scene.observe(scenes[2]).character_count == 0
+    assert WorldServer.Session.lookup_owners(claims, [100, 101]) == %{}
+  end
+
+  @tag :slice6a
+  test "整船在双 Ready 前停留，第二个 Ready 一次决定两名乘员与冲突船号" do
+    alias SceneServer.Vehicles
+    {claims, scenes, crew, empty, _} = ship_fixture(:commit)
+    prepared = Enum.map(crew, &prepare_rider(claims, &1))
+    {_, a, _} = hd(crew)
+
+    [{100, ^a, b, _, tick}, {101, c, d, _, other_tick}] = prepared
+    assert tick == other_tick
+
+    for k <- [1, 2, 3] do
+      req = %Session.VehicleAction{
+        identity: a,
+        request_id: k,
+        vehicle_id: 1,
+        action_kind: k,
+        target_id: "helm",
+        flags: 0,
+        surge: 0.0,
+        heave: 0.0,
+        yaw: 0.0,
+        value: 0.0
+      }
+
+      assert {:error, :transferring} = Scene.vehicle_action(scenes[1], a, req)
+    end
+
+    ref = WorldServer.Session.commit_transfer_request(claims, a, b, 100)
+
+    assert Enum.all?(WorldServer.Session.lookup_owners(claims, [100, 101]), fn {_, o} ->
+             o.scene_id == 1
+           end)
+
+    locked = Scene.observe_vehicles(scenes[1]).entries[1]
+    assert elem(locked.vehicle.sim.state.pos, 0) < 41
+    assert locked.vehicle.sim.state.vel == {0.0, 0.0, 0.0}
+    assert :ok = WorldServer.Session.commit_transfer(claims, c, d, 101)
+    assert {:reply, :ok} = :gen_server.receive_response(ref, 5000)
+
+    assert %{100 => %{identity: ^b}, 101 => %{identity: ^d}} =
+             WorldServer.Session.lookup_owners(claims, [100, 101])
+
+    assert Scene.observe(scenes[1]).character_count == 0
+    assert Scene.observe_vehicles(scenes[1]).entries == %{}
+    assert Scene.observe_vehicles(scenes[2]).rider_index == %{100 => 2, 101 => 2}
+    assert_receive {:mmo_reliable, ^a, 1, %Session.VehicleLeave{vehicle_id: 1, reason: 1}}
+
+    for who <- [b, d] do
+      assert_receive {:mmo_reliable, ^who, 1,
+                      %Session.VehicleEnter{server_tick: ^tick, vehicle_id: 2}}
+
+      assert_receive {:mmo_reliable, ^who, 1,
+                      %Session.VehicleState{
+                        server_tick: ^tick,
+                        vehicle_id: 2,
+                        helm_holder_cid: 100
+                      } = msg}
+
+      assert Enum.map(Map.fetch!(msg, :riders), &{&1.cid, &1.local_pos}) ==
+               Enum.map(
+                 locked.vehicle.sim.state.passengers,
+                 &{Vehicles.rider_cid(&1), &1.local_pos}
+               )
+    end
+
+    # 空船沿同一双端预留路径，无 Gate 需要等待。
+    assert {:ok, 1} =
+             Scene.import_vehicle(
+               scenes[1],
+               put_in(empty.vehicle.sim.state.vel, {55.0, 0.0, 0.0})
+             )
+
+    await(fn -> Map.has_key?(Scene.observe_vehicles(scenes[2]).entries, 3) end, 500)
+    assert Scene.observe_vehicles(scenes[1]).entries == %{}
+    assert Scene.observe(scenes[1]).vehicle_windows == %{}
+
+    # 目标已接管两艘高速船，等实际前瞻窗安装完成再关闭本用例的生成世界。
+    await(
+      fn ->
+        windows = Scene.observe(scenes[2]).vehicle_windows
+
+        Enum.all?([2, 3], fn id ->
+          w = windows[id]
+          w.pending == nil and elem(elem(w.installed, 0), 0) >= 0
+        end)
+      end,
+      500
+    )
+  end
+
   defp await_catch_up(middle, input) do
     # 在 B 被动等待时积累足够的真实输入槽，保证激活一次就能跨过 42 m。
     await(fn -> Player.observe(middle).published_tick >= input.origin_tick + 44 end)

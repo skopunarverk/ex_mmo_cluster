@@ -19,6 +19,8 @@ fn shared_chunk_cache() -> &'static ChunkGeometryCache {
 #[path = "../test-support/concurrency.rs"]
 mod concurrency;
 
+mod hull;
+
 mod atoms {
     rustler::atoms! {
         ok,

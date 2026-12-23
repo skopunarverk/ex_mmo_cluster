@@ -733,8 +733,14 @@ defmodule MmoContracts.Session.VehicleEnter do
   defstruct @enforce_keys
 end
 
+defmodule MmoContracts.Session.VehicleRider do
+  @moduledoc "与船体同拍的甲板局部姿态。"
+  @enforce_keys [:cid, :local_pos, :local_yaw_rad]
+  defstruct @enforce_keys
+end
+
 defmodule MmoContracts.Session.VehicleState do
-  @moduledoc "Hello 66 载具绝对状态、能量遥测与乘员。"
+  @moduledoc "Hello 78 载具绝对状态、能量遥测与乘员。"
   @enforce_keys [
     :identity,
     :vehicle_id,
@@ -754,7 +760,7 @@ defmodule MmoContracts.Session.VehicleState do
     :repulsor_potential_j,
     :attraction_reserve_j,
     :substrate_kind,
-    :rider_cids
+    :riders
   ]
   defstruct @enforce_keys
 

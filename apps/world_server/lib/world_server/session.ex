@@ -22,6 +22,7 @@ defmodule WorldServer.Session do
             claim_queues: %{},
             pending_commits: %{},
             prepared_players: %{},
+            ship_groups: %{},
             player_monitors: %{},
             disconnected: %{}
 
@@ -34,7 +35,8 @@ defmodule WorldServer.Session do
           draining: %{optional(integer()) => [map()]},
           active_claims: %{optional(integer()) => map()},
           claim_queues: %{optional(integer()) => :queue.queue()},
-          pending_commits: %{optional(reference()) => map()},
+          pending_commits: %{optional(reference() | Identity.t()) => map()},
+          ship_groups: %{optional(integer()) => map()},
           prepared_players: %{optional(Identity.t()) => map()},
           player_monitors: %{optional(reference()) => owner_tag()},
           disconnected: %{optional(node()) => [{owner_tag(), pid()}]}
@@ -264,6 +266,28 @@ defmodule WorldServer.Session do
     end
   end
 
+  def handle_info({:register_ship, g, riders}, s) do
+    if Enum.all?(g.identities, fn {cid, old} ->
+         match?(%{identity: ^old}, s.characters[cid]) and not Map.has_key?(s.ship_groups, cid)
+       end) do
+      groups = Enum.reduce(g.cids, s.ship_groups, &Map.put(&2, &1, g))
+      send(g.source, {:ship_registered, g, riders})
+      {:noreply, %{s | ship_groups: groups}}
+    else
+      send(g.source, {:abort_ship, g})
+      {:noreply, s}
+    end
+  end
+
+  def handle_info({:abort_ship, g}, s) do
+    case s.ship_groups[hd(g.cids)] do
+      %{ref: ref} when ref == g.ref -> {:noreply, abort_ship(s, g)}
+      _ -> {:noreply, s}
+    end
+  end
+
+  def handle_info({:ship_committed, g, result}, s), do: finish_ship(s, g, result)
+
   def handle_info({:commit_transfer_done, commit_ref, result}, state) do
     case Map.pop(state.pending_commits, commit_ref) do
       {nil, _} ->
@@ -364,6 +388,8 @@ defmodule WorldServer.Session do
   def handle_cast({:cancel_transfer, gate, old, cid}, state) do
     case state.characters[cid] do
       %{pid: ^gate, identity: ^old} ->
+        state = cancel_rider(state, cid)
+
         {cancelled, kept} =
           Enum.split_with(state.prepared_players, fn {_, entry} ->
             entry.pid == gate and entry.cid == cid
@@ -438,7 +464,12 @@ defmodule WorldServer.Session do
       %{pid: ^pid, identity: ^old} ->
         router = Keyword.get(state.opts, :route_module, WorldServer.Movement)
 
-        with {:ok, route} <- router.route(target_scene_id) do
+        group = artifact[:vehicle_cut]
+
+        with true <-
+               is_nil(group) or
+                 match?(%{ref: ref} when ref == group.ref, state.ship_groups[artifact.id]),
+             {:ok, route} <- router.route(target_scene_id) do
           fresh = %Identity{
             session_epoch: state.next_epoch,
             scene_id: target_scene_id,
@@ -447,11 +478,14 @@ defmodule WorldServer.Session do
 
           state = %{state | next_epoch: state.next_epoch + 1}
 
-          case router.prepare_transfer(old, fresh, artifact, pid) do
+          case router.prepare_transfer(old, fresh, Map.put(artifact, :session, self()), pid) do
             {:ok, player} ->
               prepared =
                 Map.put(state.prepared_players, fresh, %{
                   cid: artifact.id,
+                  group: Map.get(artifact, :vehicle_cut),
+                  old: old,
+                  from: nil,
                   pid: pid,
                   player: player,
                   scene_ref: route.scene_ref
@@ -460,10 +494,11 @@ defmodule WorldServer.Session do
               {:reply, {:ok, fresh, route, player}, %{state | prepared_players: prepared}}
 
             {:error, reason} ->
-              {:reply, {:error, reason}, state}
+              {:reply, {:error, reason}, cancel_rider(state, artifact.id)}
           end
         else
-          {:error, reason} -> {:reply, {:error, reason}, state}
+          false -> {:reply, {:error, :ship_cancelled}, state}
+          {:error, reason} -> {:reply, {:error, reason}, cancel_rider(state, artifact.id)}
         end
 
       _ ->
@@ -472,8 +507,15 @@ defmodule WorldServer.Session do
   end
 
   def handle_call({:commit_transfer, old, fresh, cid}, {pid, _} = from, state) do
-    case state.characters[cid] do
-      %{pid: ^pid, identity: ^old} = owner ->
+    case {state.characters[cid], state.prepared_players[fresh]} do
+      {%{pid: ^pid, identity: ^old}, %{cid: ^cid, pid: ^pid, old: ^old, group: g, from: nil}}
+      when g != nil ->
+        commit_rider(put_in(state.prepared_players[fresh].from, from), g)
+
+      {%{pid: ^pid, identity: ^old} = owner, prepared}
+      when is_nil(prepared) or
+             (prepared.group == nil and prepared.pid == pid and prepared.cid == cid and
+                prepared.old == old) ->
         if Enum.any?(state.pending_commits, fn {_, c} -> c.cid == cid and c.old == old end) do
           {:reply, {:error, :transfer_in_progress}, state}
         else
@@ -527,6 +569,110 @@ defmodule WorldServer.Session do
     end
   end
 
+  # 全员 Gate 的 Ready 只填充现有预备记录，最后一个回执才触发一次决定。
+  defp commit_rider(s, g) do
+    ready =
+      for {fresh, %{group: ^g, from: from} = p} <- s.prepared_players,
+          from != nil,
+          into: %{},
+          do: {p.cid, {fresh, p}}
+
+    if map_size(ready) == length(g.cids) do
+      crew = Enum.map(g.cids, &Map.fetch!(ready, &1))
+      pairs = Enum.map(crew, fn {fresh, p} -> {p.old, fresh} end)
+
+      valid =
+        Enum.all?(crew, fn {_, p} ->
+          match?(
+            %{identity: old, pid: gate} when old == p.old and gate == p.pid,
+            s.characters[p.cid]
+          ) and Process.alive?(p.pid)
+        end)
+
+      with true <- valid, :ok <- WorldServer.Movement.ship_ready(g, pairs) do
+        owners =
+          Map.new(crew, fn {fresh, p} ->
+            {p.cid,
+             %{s.characters[p.cid] | identity: fresh, scene_ref: p.scene_ref, player: p.player}}
+          end)
+
+        # ETS 列表插入与 Session 状态均以整组为发布单元。
+        s =
+          put_characters(
+            %{s | prepared_players: Map.drop(s.prepared_players, Enum.map(crew, &elem(&1, 0)))},
+            owners
+          )
+
+        # 决定后只保留一个受监视的提交进程。各成员沿用现有断线与顶号互斥。
+        session = self()
+
+        {_, monitor} =
+          spawn_monitor(fn ->
+            result = WorldServer.Movement.commit_ship(g, pairs)
+            send(session, {:ship_committed, g, result})
+          end)
+
+        pending =
+          Enum.reduce(crew, s.pending_commits, fn {fresh, p}, jobs ->
+            job =
+              Map.merge(p, %{
+                monitor: monitor,
+                old: fresh,
+                fresh: fresh,
+                scene: owners[p.cid].scene,
+                route: %{scene_ref: p.scene_ref}
+              })
+
+            Map.put(jobs, fresh, job)
+          end)
+
+        {:noreply, %{s | pending_commits: pending, ship_groups: Map.drop(s.ship_groups, g.cids)}}
+      else
+        _ -> {:noreply, abort_ship(s, g)}
+      end
+    else
+      {:noreply, s}
+    end
+  end
+
+  defp finish_ship(s, g, result) do
+    {jobs, rest} = Enum.split_with(s.pending_commits, fn {_, job} -> job[:group] == g end)
+    s = %{s | pending_commits: Map.new(rest)}
+
+    s =
+      Enum.reduce(jobs, s, fn {_, p}, acc ->
+        Process.demonitor(p.monitor, [:flush])
+        GenServer.reply(p.from, result)
+
+        if result == :ok do
+          disconnect_failed_commit(acc, p)
+        else
+          send(p.pid, {:mmo_close, p.fresh, 5})
+          acc |> delete_character(p.cid) |> maybe_drain_next(p.cid)
+        end
+      end)
+
+    {:noreply, s}
+  end
+
+  defp cancel_rider(s, cid) do
+    case s.ship_groups[cid] do
+      nil -> s
+      group -> abort_ship(s, group)
+    end
+  end
+
+  defp abort_ship(s, g) do
+    {drop, keep} =
+      Enum.split_with(s.prepared_players, fn {_, p} ->
+        match?(%{ref: ref} when ref == g.ref, p.group)
+      end)
+
+    WorldServer.Movement.cancel_ship(g)
+    for {_, p} <- drop, p.from != nil, do: GenServer.reply(p.from, {:error, :ship_cancelled})
+    %{s | prepared_players: Map.new(keep), ship_groups: Map.drop(s.ship_groups, g.cids)}
+  end
+
   # ---- 进程 :DOWN 细分处理 ----
 
   defp handle_player_down(state, ref, pid, reason) do
@@ -578,6 +724,12 @@ defmodule WorldServer.Session do
     {:noreply, maybe_drain_next(state, cid)}
   end
 
+  defp handle_commit_worker_down(state, {_, %{group: g}}, reason) do
+    send(g.target, {:abort_ship, g})
+    send(g.source, {:abort_ship, g})
+    finish_ship(state, g, {:error, {:commit_crashed, reason}})
+  end
+
   defp handle_commit_worker_down(state, {commit_ref, commit}, reason) do
     state =
       %{state | pending_commits: Map.delete(state.pending_commits, commit_ref)}
@@ -600,17 +752,19 @@ defmodule WorldServer.Session do
   end
 
   defp handle_controller_down(state, ref, pid) do
+    down_owners =
+      for {cid, owner} <- state.characters,
+          owner.pid == pid and owner.monitor == ref,
+          do: {cid, owner}
+
+    state = Enum.reduce(down_owners, state, fn {cid, _}, acc -> cancel_rider(acc, cid) end)
+
     for {fresh, entry} <- state.prepared_players,
         entry.pid == pid,
         do: safe_leave_scene(entry.scene_ref, fresh, 1)
 
     prepared_players = Map.reject(state.prepared_players, fn {_k, e} -> e.pid == pid end)
     state = %{state | prepared_players: prepared_players}
-
-    down_owners =
-      for {cid, owner} <- state.characters,
-          owner.pid == pid and owner.monitor == ref,
-          do: {cid, owner}
 
     state =
       Enum.reduce(down_owners, state, fn {cid, owner}, acc ->
@@ -662,6 +816,7 @@ defmodule WorldServer.Session do
       if Process.alive?(req.pid), do: GenServer.reply(req.from, {nil, {:error, :claim_expired}})
       drain_next_claim(state, cid)
     else
+      state = cancel_rider(state, cid)
       previous = Map.get(state.characters, cid)
       state = delete_character(state, cid)
       if previous != nil, do: send(previous.pid, {:mmo_close, previous.identity, 2})
@@ -679,6 +834,11 @@ defmodule WorldServer.Session do
 
       {_worker, mon_ref} =
         spawn_monitor(fn ->
+          req =
+            if req.scene == SceneServer.Movement.Scene,
+              do: update_in(req.character, &Map.put(&1, :session, session_pid)),
+              else: req
+
           result = run_claim_worker(req, identity, evict_list)
           send(session_pid, {:claim_done, cid, claim_ref, result})
         end)
@@ -1020,21 +1180,25 @@ defmodule WorldServer.Session do
     :exit, _ -> :ok
   end
 
-  defp put_character(state, cid, owner) do
-    if state.online_table != nil do
-      :ets.insert(
-        state.online_table,
-        {cid,
-         %{
-           pid: owner.pid,
-           identity: owner.identity,
-           scene: owner.scene,
-           kind: Map.get(owner, :character_kind, :player)
-         }}
-      )
+  defp put_character(s, cid, owner), do: put_characters(s, %{cid => owner})
+
+  defp put_characters(s, owners) do
+    if s.online_table != nil do
+      rows =
+        for {cid, owner} <- owners do
+          {cid,
+           %{
+             pid: owner.pid,
+             identity: owner.identity,
+             scene: owner.scene,
+             kind: Map.get(owner, :character_kind, :player)
+           }}
+        end
+
+      :ets.insert(s.online_table, rows)
     end
 
-    %{state | characters: Map.put(state.characters, cid, owner)}
+    %{s | characters: Map.merge(s.characters, owners)}
   end
 
   defp delete_character(state, cid) do

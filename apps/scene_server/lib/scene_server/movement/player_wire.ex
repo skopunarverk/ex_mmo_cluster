@@ -59,10 +59,7 @@ defmodule SceneServer.Movement.PlayerWire do
     %{
       l0_box: {snapshot.l0_min, snapshot.l0_max_exclusive},
       bounds: {min, max},
-      travel: {
-        min |> Tuple.to_list() |> Enum.map(&(&1 + extent / 4)) |> List.to_tuple(),
-        max |> Tuple.to_list() |> Enum.map(&(&1 - extent / 4)) |> List.to_tuple()
-      }
+      travel: VoxelRegion.CollisionStream.travel({snapshot.l0_min,snapshot.l0_max_exclusive})
     }
   end
 

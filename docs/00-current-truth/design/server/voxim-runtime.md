@@ -76,6 +76,14 @@ sequenceDiagram
 
 `SceneServer.Voxel.ChunkProcess`、`ChunkDirectory`、`FieldRuntime`、`FieldTickWorker` 及服务归档客户端的旧 TCP / WS / chunk / field 链路已在 `af180c98` 删除。它们不是活跃兼容 owner，不应恢复为 Voxim 缺失数据的兜底。旧设计与操作日志只能作为归档证据。
 
+## Hello 78 载具与乘员（服务端 6A）
+
+Scene 启动选项 `vehicle_max_speed_mps` 允许 30–60，默认 60。公共 60 Hz 步首先安装碰撞前缀。固定场景共享版本，流送船按独立生命周期维护一条 CollisionStream，换窗时以旧域和待装域的重叠范围约束运动。用 `Scene.observe/1` 的 `vehicle_windows` 查在途盒、已装盒与序号，用 `Scene.observe_vehicles/1` 查船体、乘员、舵锁和移交。接触日志 `vehicle_contact` 提供版本、TOI 与法线。
+
+载具原点越区时，Scene 保留域内停靠姿态，邻区预留不可见本地编号与初始窗口，准备完成后整船冻结。乘员沿 Gate 既有 Transfer/Ready 各自确认，Session 收齐同一 cut 后一次替换全体 owner 并批量发布 ETS，WorldServer.Movement 协调整组退休和激活。空船直接由 Movement 决定。旧区发 Leave 1，目标以 cut 拍发 Enter 和带甲板局部姿态的 State。观察 `vehicle_transfer_cut`、`vehicle_transfer_commit` 和 `WorldServer.Session.lookup_owners/2`。UE 对接属于 6B。
+
+整船移交在通知 Gate 前向 Session 登记全部身份。固定目标先核对完整包络，窗口预留沿用 25 秒准备时限。决定前断线、取消或目标源失败均撤回全组预备成员及窗口，源身体恢复接触和原碰撞流游标，已收到 Transfer 的 Gate 仍按失败关闭协议处理。决定后由受监视的提交进程运行 Scene 调用，目标先为全体领取身体写权，再统一发布船帧。激活失败整组退出，不把旧源重新当成权威。碰撞后切向扫掠继续使用同一确认域，按本步剩余时间限制行程。
+
 ## Hello 77 远程显现
 
 客户端在可靠控制流发送 72 `RemoteSurfaceQuery`，只提交身份、请求号、用途 1 和方向。Ready 后装备与提交期间，Gate 把查询放入既有可靠移交队列，提交成功后按新身份依序分发。Gate 编辑队列从 Player 取当前眼点，World 按每角色报价滑窗接纳查询，73 `RemoteSurfaceResult` 回传当前序号、首面身份与几何，失败时观测字段归零。查询不锁定或扣费。客户端沿用 0x82 施法，World 再次求交并在前摇结束前复核冻结面。仅合法 `move.transmit` 程序使用 300 m 射程，其他法术保留 30 m，形成域 6 m，工具 8 m。射线先命中本片表面即返回，先出片则返回 `:outside_shard`。

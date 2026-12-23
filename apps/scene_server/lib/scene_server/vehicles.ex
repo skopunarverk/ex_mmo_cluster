@@ -11,7 +11,15 @@ defmodule SceneServer.Vehicles do
   defmodule Entry do
     @moduledoc "一艘船的完整运行态，亦为可信 Scene 间移交单元。"
     @enforce_keys [:id, :owner_cid, :vehicle]
-    defstruct @enforce_keys ++ [last_broadcast_tick: nil, trajectories: %{}, valid_from_us: nil, boarding: %{}]
+    defstruct @enforce_keys ++
+                [
+                  last_broadcast_tick: nil,
+                  trajectories: %{},
+                  valid_from_us: nil,
+                  boarding: %{},
+                  envelope_m: nil,
+                  transfer: nil
+                ]
   end
 
   @kinds %{airship: 0, quad_rotor: 1, ground_vehicle: 2, mass_repulsor: 3}
@@ -23,10 +31,20 @@ defmodule SceneServer.Vehicles do
   @doc "由权威位置生成空船，不加载演示乘员。"
   def spawn(v, cid, spec_id, pos, opts, valid_from_us \\ 0) do
     with {:ok, spec} <- Vehicle.spec(spec_id) do
+      # 由玩家落脚面部署时令最下缘不低于部署点，避免新船代理初始插入脚下地面。
+      pos =
+        if opts[:canonical] do
+          bottom = Enum.min(for b <- spec.collision_spheres, do: elem(b.center, 1) - b.radius_m)
+          put_elem(pos, 1, elem(pos, 1) - min(bottom, 0.0))
+        else
+          pos
+        end
+
       opts = Keyword.merge(opts, origin: pos, ground_y_m: elem(pos, 1), passengers: [])
 
       entry = %Entry{
         id: v.next_id,
+        envelope_m: Vehicle.Hull.envelope(spec),
         owner_cid: cid,
         vehicle: Vehicle.new(spec, opts),
         valid_from_us: valid_from_us
@@ -166,6 +184,7 @@ defmodule SceneServer.Vehicles do
   defp fetch(v, id) do
     case v.entries[id] do
       nil -> {:error, :unknown_vehicle}
+      %{transfer: transfer} when transfer != nil -> {:error, :transferring}
       e -> {:ok, e}
     end
   end
@@ -215,10 +234,11 @@ defmodule SceneServer.Vehicles do
   def import_vehicle(_, _, _), do: {:error, :invalid_snapshot}
 
   @doc "按公共时间线推进一拍。"
-  def step(v, u0, u1) do
+  def step(v, u0, u1, advance) do
     entries =
       Map.new(v.entries, fn {id, e} ->
-        vehicle = Vehicle.step(e.vehicle)
+        next = advance.(e)
+        vehicle = next.vehicle
 
         tracks =
           Map.new(vehicle.spec.collision_spheres, fn sphere ->
@@ -228,7 +248,7 @@ defmodule SceneServer.Vehicles do
             {sphere, [{u0, u1, p0, p1} | Enum.take(history, 11)]}
           end)
 
-        {id, %{e | vehicle: vehicle, trajectories: tracks, boarding: %{}}}
+        {id, %{next | trajectories: tracks, boarding: %{}}}
       end)
 
     %{v | entries: entries}
@@ -259,7 +279,8 @@ defmodule SceneServer.Vehicles do
 
   @doc "从船员身份读出角色编号。"
   def rider_cid(%Passenger{id: id}), do: cid(id)
-  defp riders(e), do: Enum.map(e.vehicle.sim.state.passengers, &rider_cid/1)
+  @doc "整船成员按甲板次序冻结。"
+  def riders(e), do: Enum.map(e.vehicle.sim.state.passengers, &rider_cid/1)
   defp actor(cid), do: "cid:#{cid}"
   defp cid(nil), do: 0
   defp cid("cid:" <> id), do: String.to_integer(id)
@@ -336,7 +357,14 @@ defmodule SceneServer.Vehicles do
           repulsor_potential_j: env.repulsor_potential_j,
           attraction_reserve_j: env.attraction_reserve_j,
           substrate_kind: Map.fetch!(@substrates, env.substrate_kind),
-          rider_cids: riders(e)
+          riders:
+            Enum.map(e.vehicle.sim.state.passengers, fn p ->
+              %Session.VehicleRider{
+                cid: rider_cid(p),
+                local_pos: p.local_pos,
+                local_yaw_rad: p.local_yaw_rad
+              }
+            end)
         ]
     )
   end

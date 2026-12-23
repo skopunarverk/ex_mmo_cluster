@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 concurrency-test = []
 
 [dependencies]
+parry3d-f64 = "=0.30.2"
 rustler = "=0.37.3"
 voxim_movement = { path = "../../../../../Voxim/Plugins/VoximMovement/Native" }
 

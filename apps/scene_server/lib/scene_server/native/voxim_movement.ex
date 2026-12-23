@@ -8,6 +8,8 @@ defmodule SceneServer.Native.VoximMovement do
   """
   use Rustler, otp_app: :scene_server, crate: "voxim_movement_nif"
 
+  @doc "对已安装的 canonical 几何扫掠船体球，返回最早接触比例及外法线。"
+  def sweep_hull(_world, _spheres, _solids, _chunk_m), do: :erlang.nif_error(:nif_not_loaded)
   @doc "创建空的派生碰撞世界。"
   def new_world(), do: :erlang.nif_error(:nif_not_loaded)
   @doc "只读查询跨玩家弱引用几何缓存统计 `{hits, misses, live_entries}`。"

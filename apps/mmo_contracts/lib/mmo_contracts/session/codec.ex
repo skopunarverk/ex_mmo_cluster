@@ -45,7 +45,8 @@ defmodule MmoContracts.Session.Codec do
   # Hello 75：显式单包 InfoWave 状态位 transmitting / decoding。
   # Hello 76：可靠控制流新增 71 ForgeProgress，制作请求号从 1 起。
   # Hello 77：可靠控制流新增 72 远距首面查询、73 首面观察结果。
-  @protocol_version 77
+  # Hello 78：可靠控制流 41 的每名乘员追加甲板局部位置和偏航。
+  @protocol_version 78
   @max_weather_frame_span_us 86_400_000_000
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
@@ -127,6 +128,8 @@ defmodule MmoContracts.Session.Codec do
                    ]}
   @world_clock_day_us 86_400_000_000
 
+  @vehicle_rider {:struct, Session.VehicleRider,
+                  [cid: :u64, local_pos: :vec3, local_yaw_rad: :f64]}
   @vehicle_cell {:struct, Session.VehicleCell,
                  [x: :i16, y: :i16, z: :i16, material: :u16, role: :u8]}
   @effects {:array, {:bounded_count, :u16, MmoContracts.Consumables.limit()},
@@ -766,7 +769,7 @@ defmodule MmoContracts.Session.Codec do
          repulsor_potential_j: :f64,
          attraction_reserve_j: :f64,
          substrate_kind: :u8,
-         rider_cids: {:array, :u8, :u64}
+         riders: {:array, :u8, @vehicle_rider}
        ]},
     42 => {Session.VehicleLeave, [identity: :identity, vehicle_id: :u64, reason: :u8]},
     # Hello 67：物品库存、锻台制作、权威探矿、蓝图授权与法术抄本交易（43..50）。
@@ -1147,6 +1150,7 @@ defmodule MmoContracts.Session.Codec do
   @spec encode(struct() | tuple()) :: {:ok, iodata()} | {:error, term()}
   def encode(%{__struct__: module} = message)
       when module in [
+             Session.VehicleState,
              Session.OrgQuery,
              Session.OrgView,
              Session.OrgAction,
@@ -1568,11 +1572,24 @@ defmodule MmoContracts.Session.Codec do
     true =
       s.vehicle_id > 0 and s.grounded in 0..1 and s.flags in 0..31 and s.substrate_kind in 0..2
 
-    true =
-      length(s.rider_cids) <= Session.VehicleState.max_riders() and 0 not in s.rider_cids and
-        Enum.uniq(s.rider_cids) == s.rider_cids
+    true = length(s.riders) <= Session.VehicleState.max_riders()
 
-    true = s.helm_holder_cid == 0 or s.helm_holder_cid in s.rider_cids
+    # BEAM 浮点值均有限，wire 读浮点时已拒绝 Inf / NaN。
+    ids =
+      Enum.map(s.riders, fn %Session.VehicleRider{
+                              cid: cid,
+                              local_pos: {x, y, z},
+                              local_yaw_rad: yaw
+                            } ->
+        true =
+          is_integer(cid) and cid > 0 and is_float(x) and is_float(y) and is_float(z) and
+            is_float(yaw)
+
+        cid
+      end)
+
+    true = Enum.uniq(ids) == ids
+    true = s.helm_holder_cid == 0 or s.helm_holder_cid in ids
     :ok
   end
 

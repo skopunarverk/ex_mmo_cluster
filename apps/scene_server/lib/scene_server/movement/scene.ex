@@ -6,6 +6,7 @@ defmodule SceneServer.Movement.Scene do
   alias SceneServer.Body.EphemeralStore
   alias SceneServer.Mob.Runtime, as: Mobs
   alias SceneServer.{Dialogue, Trade, Vehicles}
+  alias SceneServer.Movement.{VehicleWindow, VehicleTransfer}
   alias SceneServer.Movement.{AOI, Player, CollisionUpdates, Replication, Clock}
 
   @doc "从明确的 route 和资产导出启动唯一 writer。"
@@ -232,6 +233,19 @@ defmodule SceneServer.Movement.Scene do
   @doc "在目标 Scene 预创建移交 Player 并导入碰撞 checkpoint（高精微格城镇 checkpoint 体积较大，显式放宽至 25 s）。"
   def prepare_transfer(scene, identity, cut, gate),
     do: GenServer.call(scene, {:prepare_transfer, identity, cut, gate}, 25_000)
+
+  @doc "撤销预备船与其对应的全组预备角色，返回时本端已释放。"
+  def cancel_ship(scene, g), do: GenServer.call(scene, {:cancel_ship, g})
+
+  @doc "整组决定前核对预留号、全员和已安装窗口。"
+  def ship_ready(scene, g, pairs), do: GenServer.call(scene, {:ship_ready, g, pairs})
+
+  @doc "整组决定后在同一条 Scene 消息内退休旧船和所有旧成员。"
+  def retire_ship(scene, g, pairs), do: GenServer.call(scene, {:retire_ship, g, pairs}, 30000)
+
+  @doc "在一个 Scene 调用内激活目标船、乘员和观察者。"
+  def activate_ship(scene, g, observers),
+    do: GenServer.call(scene, {:activate_ship, g, observers}, 30000)
 
   def detach_transfer(scene, old, next), do: GenServer.call(scene, {:detach_transfer, old, next})
 
@@ -502,7 +516,12 @@ defmodule SceneServer.Movement.Scene do
       characters: %{},
       vehicles: Vehicles.new(),
       vehicle_views: %{},
-      vehicle_opts: Keyword.take(opts, [:world_bridge]),
+      vehicle_windows: %{},
+      vehicle_streams: %{},
+      character_ids: %{},
+      vehicle_speed: vehicle_speed(Keyword.get(opts, :vehicle_max_speed_mps, 60.0)),
+      vehicle_reservations: %{},
+      vehicle_commit: nil,
       dialogue: Dialogue.new(),
       dialogue_timer: nil,
       trade:
@@ -535,6 +554,7 @@ defmodule SceneServer.Movement.Scene do
 
   @impl true
   def terminate(_, state) do
+    for id <- Map.keys(state.vehicle_windows), do: VehicleWindow.close(state, id)
     if Process.alive?(state.players), do: Supervisor.stop(state.players)
     if state.mob_runtime, do: Process.exit(state.mob_runtime, :shutdown)
     if Process.alive?(state.replication), do: GenServer.stop(state.replication)
@@ -735,10 +755,15 @@ defmodule SceneServer.Movement.Scene do
     else
       case state.characters[identity] do
         %{kind: 0} = c when request.identity == identity ->
-          if vehicle_ready?(c) and state.failure == nil do
-            vehicle_action_reply(state, c, request)
-          else
-            {:reply, {:error, :not_ready}, state}
+          cond do
+            match?(%{transfer: t} when t != nil, state.vehicles.entries[request.vehicle_id]) ->
+              {:reply, {:error, :transferring}, state}
+
+            vehicle_ready?(c) and state.failure == nil ->
+              vehicle_action_reply(state, c, request)
+
+            true ->
+              {:reply, {:error, :not_ready}, state}
           end
 
         _ ->
@@ -762,16 +787,30 @@ defmodule SceneServer.Movement.Scene do
   end
 
   def handle_call({:import_vehicle, snapshot}, _, state) do
-    if module_disabled?(state, :vehicles) do
-      {:reply, {:error, :module_disabled}, state}
-    else
-      case Vehicles.import_vehicle(state.vehicles, snapshot, Clock.step_time_us(state, state.tick+1)) do
-        {:ok, entry, vehicles} ->
-          {:reply, {:ok, entry.id}, broadcast_vehicle(%{state | vehicles: vehicles}, entry.id)}
+    cond do
+      module_disabled?(state, :vehicles) ->
+        {:reply, {:error, :module_disabled}, state}
 
-        error ->
-          {:reply, error, state}
-      end
+      match?(%Vehicles.Entry{}, snapshot) and
+          Enum.any?(state.vehicle_reservations, fn {_, r} ->
+            r.entry.id == snapshot.id or
+                Enum.any?(Vehicles.riders(snapshot), &(&1 in r.group.cids))
+          end) ->
+        {:reply, {:error, :vehicle_exists}, state}
+
+      true ->
+        case Vehicles.import_vehicle(
+               state.vehicles,
+               snapshot,
+               Clock.step_time_us(state, state.tick + 1)
+             ) do
+          {:ok, entry, vehicles} ->
+            {:reply, {:ok, entry.id},
+             broadcast_vehicle(VehicleWindow.open(%{state | vehicles: vehicles}, entry), entry.id)}
+
+          error ->
+            {:reply, error, state}
+        end
     end
   end
 
@@ -883,6 +922,7 @@ defmodule SceneServer.Movement.Scene do
      %{
        state
        | config: config,
+         vehicle_commit: endpoint[:vehicle_commit],
          authority_version: state.authority_version + 1,
          neighbour_authority_versions: versions
      }}
@@ -933,8 +973,8 @@ defmodule SceneServer.Movement.Scene do
            (cut.config.l0 == state.config.l0 and
               cut.collision_checkpoint.baseline_transaction_seq ==
                 state.updates.baseline_transaction_seq)) and
-        inside?(cut.state.position, state.config.authority) and
-        not Enum.any?(state.characters, fn {_, c} -> c.id == cut.id end)
+        valid_arrival?(state, cut) and
+        not Map.has_key?(state.character_ids, cut.id)
 
     # 无 stream 移交要补 cut 之后的有序增量；副本已按 World 发布前缀退休了那段历史时显式拒绝本次准备
     # （m2a §6.3），不建目标 Player：源侧按既有失败路径关闭连接，客户端重连走快照入口。
@@ -1001,6 +1041,8 @@ defmodule SceneServer.Movement.Scene do
         {:ok, player} ->
           character = %{
             id: cut.id,
+            session: cut[:session],
+            ship_ref: cut[:vehicle_cut] && cut.vehicle_cut.ref,
             identity: identity,
             epoch: cut.epoch,
             kind: cut.kind,
@@ -1017,8 +1059,7 @@ defmodule SceneServer.Movement.Scene do
           # 移交封口携带的大块碰撞 checkpoint 已导入并转交 Player，回收 Scene 旧堆二进制引用避免长驻。
           :erlang.garbage_collect(self())
 
-          {:reply, {:ok, player},
-           %{state | characters: Map.put(state.characters, identity, character)}}
+          {:reply, {:ok, player}, put_member(state, character)}
 
         {:error, reason} ->
           # 移交期间源流或连接提前退出导致目标 Player 启动失败时，显式返回错误并立即回收大块 checkpoint 二进制，避免崩溃 Scene。
@@ -1055,66 +1096,100 @@ defmodule SceneServer.Movement.Scene do
     end
   end
 
-  def handle_call({:detach_transfer, old, next}, _, state) do
-    case Map.pop(state.characters, old) do
-      {nil, _} ->
-        {:reply, {:error, :stale_transfer}, state}
+  def handle_call({:cancel_ship, g}, _, s) when g.source == self(),
+    do: {:reply, :ok, VehicleTransfer.release(s, g)}
 
-      {c, characters} ->
-        observer = Replication.take_observer(state.replication, old)
-        :ok = Replication.handoff(state.replication, old, next, next.scene_id)
-        Process.demonitor(c.monitor, [:flush])
-        :ok = DynamicSupervisor.terminate_child(state.players, c.player)
+  def handle_call({:cancel_ship, g}, _, s), do: {:reply, :ok, cancel_ship_state(s, g)}
 
-        {trade, trade_updates} = Trade.leave(state.trade, old)
+  def handle_call({:ship_ready, g, pairs}, _, s) do
+    source = self() == g.source
 
-        state = %{
-          state
-          | characters: characters,
-            dialogue: Dialogue.leave(state.dialogue, old),
-            trade: trade
-        }
-
-        state = revoke_mob_player(state, c)
-        state = remove_vehicle_member(state, old, c.id)
-        push_trade_updates(state, trade_updates)
-
-        {:reply, {:ok, observer}, schedule_trade(state)}
-    end
-  end
-
-  def handle_call({:activate_transfer, identity, observer}, _, state) do
-    case state.characters[identity] do
-      nil ->
-        {:reply, {:error, :stale_transfer}, state}
-
-      c ->
-        case activate_player_safe(c.player, identity) do
-          :ok ->
-            Replication.join(state.replication, identity, c.id, c.epoch, c.player, c.gate)
-
-            :ok = Replication.put_observer(state.replication, identity, c.gate, observer)
-
-            # Player 的异步 result 与本调用不同发送者，显式屏障保证首帧已安装。
-            result = Player.observe(c.player)
-            Replication.result(state.replication, result)
-            :ok = Replication.flush(state.replication)
-            {:reply, :ok, state}
-
-          {:error, :stale_owner} ->
-            # 预备态已被更高 epoch 取代并自行正常退出：仅清理本成员，绝不击穿目标 Scene 与其他无关玩家。
-            next = drop_without_stop(state, identity, 2)
-            {:reply, {:error, :stale_owner}, next}
-
-          {:error, reason} ->
-            # 激活超时或异常时，预备 Player 可能仍在邮箱中排队并随后抢占 BodyStore 所有权；
-            # 必须在返回失败前同步彻底终止该预备 Player，杜绝迟到激活窃取持久身体所有权。
-            terminate_prepared_player_sync(state.players, c.player)
-            next = drop_without_stop(state, identity, 2)
-            {:reply, {:error, reason}, next}
+    ready =
+      if source do
+        match?(%{transfer: ^g}, s.vehicles.entries[g.id])
+      else
+        case s.vehicle_reservations[g.ref] do
+          %{ready: true, entry: e} -> inside?(e.vehicle.sim.state.pos, s.config.authority)
+          _ -> false
         end
+      end
+
+    members = Enum.map(pairs, fn {old, new} -> s.characters[if(source, do: old, else: new)] end)
+    ok = ready and s.failure == nil and Enum.map(members, &(&1 && &1.id)) == g.cids
+    {:reply, if(ok, do: :ok, else: {:error, :ship_not_ready}), s}
+  end
+
+  def handle_call({:retire_ship, g, pairs}, _, s) do
+    Process.demonitor(g.monitor, [:flush])
+
+    {:ok, _, vehicles} =
+      Vehicles.export_vehicle(put_in(s.vehicles.entries[g.id].transfer, nil).vehicles, g.id)
+
+    s = retire_vehicle(%{s | vehicles: vehicles}, g.id, 1)
+
+    {observers, s} =
+      Enum.map_reduce(pairs, s, fn {old, new}, acc ->
+        {:reply, {:ok, observer}, acc} = detach_member(acc, old, new)
+        {{new, observer}, acc}
+      end)
+
+    {:reply, {:ok, observers}, s}
+  end
+
+  def handle_call({:activate_ship, g, observers}, _, s) do
+    with %{ready: true} = r <- s.vehicle_reservations[g.ref],
+         :ok <- claim_riders(s, observers),
+         {:ok, e, vehicles} <-
+           Vehicles.import_vehicle(s.vehicles, r.entry, Clock.step_time_us(s, g.cut_tick + 1)) do
+      # 完成全组激活前船仍只存在于预留表，任何离场逻辑都不能广播残缺船帧。
+      Enum.reduce_while(observers, {:ok, s}, fn {identity, observer}, {:ok, acc} ->
+        case activate_member(acc, identity, observer) do
+          {:reply, :ok, next} -> {:cont, {:ok, next}}
+          {:reply, error, next} -> {:halt, {error, next}}
+        end
+      end)
+      |> case do
+        {:ok, next} ->
+          Process.demonitor(r.monitor, [:flush])
+
+          next =
+            Enum.reduce(observers, next, fn {id, _}, acc ->
+              put_in(acc.characters[id].ship_ref, nil)
+            end)
+
+          next = %{
+            next
+            | vehicles: vehicles,
+              vehicle_reservations: Map.delete(next.vehicle_reservations, g.ref)
+          }
+
+          published = broadcast_vehicle(%{next | tick: g.cut_tick}, e.id)
+          {:reply, :ok, %{published | tick: s.tick}}
+
+        {error, next} ->
+          {:reply, error, cancel_ship_state(next, g)}
+      end
+    else
+      {:error, reason} ->
+        {:reply, {:error, {:ship_activation_failed, reason}}, cancel_ship_state(s, g)}
+
+      nil ->
+        {:reply, {:error, :ship_cancelled}, s}
     end
   end
+
+  def handle_call({:detach_transfer, old, next}, _, state) do
+    case state.characters[old] do
+      %{id: cid} when is_map_key(state.vehicles.rider_index, cid) ->
+        {:reply, {:error, :vehicle_group_required}, state}
+
+      _ ->
+        detach_member(state, old, next)
+    end
+  end
+
+  def handle_call({:activate_transfer, identity, observer}, _, state),
+    do: activate_member(state, identity, observer)
 
   def handle_call({:leave, identity, reason}, _, state) do
     case drop_durable(state, identity, reason) do
@@ -1200,7 +1275,7 @@ defmodule SceneServer.Movement.Scene do
       Map.has_key?(state.characters, identity) ->
         {:reply, {:ok, state.characters[identity].player}, state}
 
-      Enum.any?(state.characters, fn {_, c} -> c.id == cid end) ->
+      Map.has_key?(state.character_ids, cid) ->
         close_sink(state, gate, identity, 2)
         {:reply, {:error, :closed}, state}
 
@@ -1266,6 +1341,7 @@ defmodule SceneServer.Movement.Scene do
           {:ok, player} ->
             character = %{
               id: cid,
+              session: Map.get(character, :session),
               identity: identity,
               epoch: identity.session_epoch,
               kind: Keyword.fetch!(opts, :kind),
@@ -1280,11 +1356,11 @@ defmodule SceneServer.Movement.Scene do
 
             Replication.join(state.replication, identity, cid, character.epoch, player, gate)
 
-            state = %{
-              state
-              | characters: Map.put(state.characters, identity, character),
-                requests: Map.put(state.requests, request, identity)
-            }
+            state =
+              put_member(
+                %{state | requests: Map.put(state.requests, request, identity)},
+                character
+              )
 
             if state.config.streaming_radius > 0 do
               {:reply, {:ok, player}, %{state | requests: Map.delete(state.requests, request)}}
@@ -1328,6 +1404,16 @@ defmodule SceneServer.Movement.Scene do
 
     info =
       Map.merge(info, %{
+        vehicle_windows:
+          Map.new(state.vehicle_windows, fn {id, w} ->
+            {id,
+             %{
+               installed: w.box,
+               pending: w.pending,
+               transaction_seq: w.updates.transaction_seq,
+               revision: w.updates.revision
+             }}
+          end),
         character_count: map_size(state.characters),
         dialogue: Dialogue.observe(state.dialogue),
         trade: Trade.observe(state.trade),
@@ -1656,6 +1742,31 @@ defmodule SceneServer.Movement.Scene do
   def handle_info({:canonical_snapshot, _, _}, %{failure: reason} = state) when reason != nil,
     do: {:noreply, state}
 
+  def handle_info({:reserve_ship, g, e}, s), do: {:noreply, VehicleTransfer.reserve(s, g, e)}
+  def handle_info({:ship_ready, g, riders}, s), do: {:noreply, VehicleTransfer.seal(s, g, riders)}
+
+  def handle_info({:ship_registered, g, riders}, s),
+    do: {:noreply, VehicleTransfer.registered(s, g, riders)}
+
+  def handle_info({:abort_ship, g}, s), do: {:noreply, cancel_ship_state(s, g)}
+
+  def handle_info({:ship_reservation_timeout, id, ref}, s) do
+    case s.vehicles.entries[id] do
+      %{transfer: %{ref: ^ref, phase: :reserving} = g} -> {:noreply, VehicleTransfer.abort(s, g)}
+      _ -> {:noreply, s}
+    end
+  end
+
+  def handle_info({:collision_stream, pid, cursor, event}, state) do
+    {:noreply, VehicleWindow.receive_event(state, pid, cursor, event, now(state))}
+  end
+
+  def handle_info({ref, {:vehicle_window, pid, built}}, state) when is_reference(ref) do
+    id = Map.fetch!(state.vehicle_streams, pid)
+    Process.demonitor(ref, [:flush])
+    {:noreply, put_in(state.vehicle_windows[id].build, {:ready, built})}
+  end
+
   def handle_info({:canonical_delta, _}, %{failure: reason} = state) when reason != nil,
     do: {:noreply, state}
 
@@ -1860,9 +1971,22 @@ defmodule SceneServer.Movement.Scene do
     {:noreply, %{state | mob_runtime: nil, mob_monitor: nil, mob_busy: false, mob_pending: nil}}
   end
 
-  def handle_info({:DOWN, ref, :process, _, reason}, state) do
+  def handle_info({:DOWN, ref, :process, pid, reason}, state) do
     cond do
-      ref == state.world_monitor ->
+      pending =
+          Enum.find_value(state.vehicles.entries, fn {_, e} ->
+            if e.transfer && e.transfer.monitor == ref, do: e.transfer
+          end) ->
+        {:noreply, VehicleTransfer.abort(state, pending)}
+
+      reservation =
+          Enum.find_value(state.vehicle_reservations, fn {_, r} ->
+            if r.monitor == ref, do: r.group
+          end) ->
+        {:noreply, cancel_ship_state(state, reservation)}
+
+      ref == state.world_monitor or
+          Map.has_key?(state.vehicle_streams, pid) ->
         {:noreply, fail_source(state)}
 
       Map.has_key?(state.workers, ref) ->
@@ -1939,6 +2063,9 @@ defmodule SceneServer.Movement.Scene do
         {Voxel.Codec.encode_transaction(delta.transaction) |> IO.iodata_to_binary(),
          delta.transaction_seq, revision, delta.chunks, delta}
       end
+
+    state =
+      VehicleWindow.install(%{state | updates: updates}, now(state)) |> VehicleTransfer.ready()
 
     state = if map_size(state.vehicles.entries) > 0, do: step_vehicles(state), else: state
 
@@ -2080,7 +2207,36 @@ defmodule SceneServer.Movement.Scene do
     %{state | workers: Map.put(state.workers, monitor, pid)}
   end
 
+  defp cancel_ship_state(s, g) when g.source == self(), do: VehicleTransfer.abort(s, g)
+  defp cancel_ship_state(s, g) when not is_map_key(s.vehicle_reservations, g.ref), do: s
+
+  defp cancel_ship_state(s, g) do
+    s =
+      Enum.reduce(g.cids, s, fn cid, acc ->
+        identity = acc.character_ids[cid]
+
+        case acc.characters[identity] do
+          %{ship_ref: ref} when ref == g.ref -> drop(acc, identity, 5)
+          _ -> acc
+        end
+      end)
+
+    VehicleTransfer.release(s, g)
+  end
+
   defp fail_source(state) do
+    state =
+      Enum.reduce(state.vehicle_reservations, state, fn {_, r}, acc ->
+        send(r.group.source, {:abort_ship, r.group})
+        cancel_ship_state(acc, r.group)
+      end)
+
+    state =
+      Enum.reduce(state.vehicles.entries, state, fn {id, e}, acc ->
+        acc = if e.transfer, do: VehicleTransfer.abort(acc, e.transfer), else: acc
+        VehicleWindow.close(acc, id)
+      end)
+
     Logger.error("voxim_scene canonical_incomplete scene_id=#{state.scene_id} tick=#{state.tick}")
     state = Enum.reduce(Map.keys(state.characters), state, &drop(&2, &1, 5))
     Replication.close_neighbours(state.replication)
@@ -2092,6 +2248,88 @@ defmodule SceneServer.Movement.Scene do
         requests: %{},
         updates: %{state.updates | queue: :queue.new()}
     }
+  end
+
+  defp detach_member(state, old, next) do
+    case Map.pop(state.characters, old) do
+      {nil, _} ->
+        {:reply, {:error, :stale_transfer}, state}
+
+      {c, characters} ->
+        observer = Replication.take_observer(state.replication, old)
+        :ok = Replication.handoff(state.replication, old, next, next.scene_id)
+        Process.demonitor(c.monitor, [:flush])
+        :ok = DynamicSupervisor.terminate_child(state.players, c.player)
+
+        {trade, trade_updates} = Trade.leave(state.trade, old)
+
+        state = %{
+          state
+          | characters: characters,
+            character_ids: Map.delete(state.character_ids, c.id),
+            dialogue: Dialogue.leave(state.dialogue, old),
+            trade: trade
+        }
+
+        state = revoke_mob_player(state, c)
+        state = remove_vehicle_member(state, old, c.id)
+        push_trade_updates(state, trade_updates)
+
+        {:reply, {:ok, observer}, schedule_trade(state)}
+    end
+  end
+
+  defp claim_riders(s, observers) do
+    Enum.reduce_while(observers, :ok, fn {identity, _}, _ ->
+      with %{player: player} <- s.characters[identity],
+           :ok <- Player.claim_rider(player, identity) do
+        {:cont, :ok}
+      else
+        nil -> {:halt, {:error, :stale_owner}}
+        error -> {:halt, error}
+      end
+    end)
+  catch
+    :exit, reason -> {:error, {:claim_exit, reason}}
+  end
+
+  defp activate_member(state, identity, observer) do
+    case state.characters[identity] do
+      nil ->
+        {:reply, {:error, :stale_transfer}, state}
+
+      c ->
+        case activate_player_safe(c.player, identity) do
+          :ok ->
+            Replication.join(state.replication, identity, c.id, c.epoch, c.player, c.gate)
+
+            :ok = Replication.put_observer(state.replication, identity, c.gate, observer)
+
+            # Player 的异步 result 与本调用不同发送者，显式屏障保证首帧已安装。
+            result = Player.observe(c.player)
+            Replication.result(state.replication, result)
+            :ok = Replication.flush(state.replication)
+
+            state =
+              if c[:ship_ref],
+                do: put_in(state.characters[identity].observation, result),
+                else: state
+
+            {:reply, :ok, state}
+
+          {:error, :stale_owner} ->
+            # 预备态已被更高 epoch 取代并自行正常退出：仅清理本成员，绝不击穿目标 Scene 与其他无关玩家。
+            next = drop_without_stop(state, identity, 2)
+            {:reply, {:error, :stale_owner}, next}
+
+          {:error, reason} ->
+            # 激活超时或异常时，预备 Player 可能仍在邮箱中排队并随后抢占 BodyStore 所有权；
+            # 必须在返回失败前同步彻底终止该预备 Player，杜绝迟到激活窃取持久身体所有权。
+            terminate_prepared_player_sync(state.players, c.player)
+            next = drop_without_stop(state, identity, 2)
+            {:reply, {:error, reason}, next}
+        end
+    end
   end
 
   defp activate_player_safe(player, identity) do
@@ -2173,6 +2411,7 @@ defmodule SceneServer.Movement.Scene do
     next = %{
       state
       | characters: Map.delete(state.characters, identity),
+        character_ids: Map.delete(state.character_ids, c.id),
         dialogue: Dialogue.leave(state.dialogue, identity),
         trade: trade
     }
@@ -2199,6 +2438,22 @@ defmodule SceneServer.Movement.Scene do
 
   defp revoke_mob_player(state, _), do: state
 
+  defp valid_arrival?(s, %{
+         vehicle_cut: %{ref: ref, cut_tick: tick},
+         simulation_tick: tick,
+         id: id
+       }) do
+    case s.vehicle_reservations[ref] do
+      %{ready: true, group: group} -> id in group.cids
+      _ -> false
+    end
+  end
+
+  defp valid_arrival?(_, %{vehicle_cut: g}) when g != nil, do: false
+  defp valid_arrival?(s, cut), do: inside?(cut.state.position, s.config.authority)
+
+  defp vehicle_speed(speed) when is_number(speed) and speed >= 30 and speed <= 60, do: speed / 1
+
   defp vehicle_ready?(%{kind: 0, observation: %{dialogue_available: true}}), do: true
   defp vehicle_ready?(_), do: false
 
@@ -2211,12 +2466,22 @@ defmodule SceneServer.Movement.Scene do
     result =
       case request.action_kind do
         0 ->
+          # 使用落脚面部署，中心点到脚底之间的高度不应造成首拍自由落体。
+          profile = state.config.profile
+
+          origin =
+            if c.observation.state.grounded == 1 do
+              put_elem(pos, 1, elem(pos, 1) - profile.half_height - profile.skin)
+            else
+              pos
+            end
+
           Vehicles.spawn(
             v,
             cid,
             request.target_id,
-            pos,
-            state.vehicle_opts,
+            origin,
+            [canonical: true],
             Clock.step_time_us(state, state.tick + 1)
           )
 
@@ -2256,6 +2521,7 @@ defmodule SceneServer.Movement.Scene do
         {:reply, {:ok, id}, retire_vehicle(%{state | vehicles: vehicles}, id, 0)}
 
       {:ok, entry, vehicles} ->
+        state = if request.action_kind == 0, do: VehicleWindow.open(state, entry), else: state
         {:reply, {:ok, entry.id}, broadcast_vehicle(%{state | vehicles: vehicles}, entry.id)}
 
       {:error, reason, vehicles} ->
@@ -2275,8 +2541,23 @@ defmodule SceneServer.Movement.Scene do
         state
 
       id ->
+        state =
+          case state.vehicles.entries[id].transfer do
+            nil -> state
+            g -> VehicleTransfer.abort(state, g)
+          end
+
         vehicles = Vehicles.on_player_leave(state.vehicles, cid)
         broadcast_vehicle(%{state | vehicles: vehicles}, id)
+    end
+  end
+
+  defp advance_vehicle(_, %{transfer: t} = e) when t != nil, do: e
+
+  defp advance_vehicle(state, e) do
+    case VehicleWindow.environment(state, e) do
+      :waiting -> e
+      env -> VehicleTransfer.advance(state, e, VoxelRegion.Vehicle.step(e.vehicle, env))
     end
   end
 
@@ -2285,22 +2566,25 @@ defmodule SceneServer.Movement.Scene do
       Vehicles.step(
         state.vehicles,
         Clock.step_time_us(state, state.tick),
-        Clock.step_time_us(state, state.tick + 1)
+        Clock.step_time_us(state, state.tick + 1),
+        fn e -> advance_vehicle(state, e) end
       )
 
-    players = Map.new(state.characters, fn {_, c} -> {c.id, c.player} end)
-
     Enum.reduce(vehicles.entries, %{state | vehicles: vehicles}, fn {id, entry}, acc ->
+      acc = VehicleWindow.follow(acc, entry)
+
       # 同一 Scene 先发送乘员步后值，再发送公共时间线。移交中的乘员可能尚未到达目标场景。
-      for p <- entry.vehicle.sim.state.passengers, player = players[Vehicles.rider_cid(p)] do
+      for p <- entry.vehicle.sim.state.passengers,
+          identity = state.character_ids[Vehicles.rider_cid(p)] do
         send(
-          player,
+          state.characters[identity].player,
           {:vehicle_pose, state.tick, state.vehicles.entries[id].boarding[p.id], p.world_pos,
            p.world_vel, if(p.grounded, do: 1, else: 0)}
         )
       end
 
-      if state.tick - entry.last_broadcast_tick >= 3, do: broadcast_vehicle(acc, id), else: acc
+      if not match?(%{phase: :transferring}, entry.transfer) and
+           state.tick - entry.last_broadcast_tick >= 3, do: broadcast_vehicle(acc, id), else: acc
     end)
   end
 
@@ -2361,7 +2645,7 @@ defmodule SceneServer.Movement.Scene do
       )
     end
 
-    %{state | vehicle_views: Map.delete(state.vehicle_views, id)}
+    VehicleWindow.close(%{state | vehicle_views: Map.delete(state.vehicle_views, id)}, id)
   end
 
   defp dialogue_roster(state) do
@@ -2747,6 +3031,14 @@ defmodule SceneServer.Movement.Scene do
       |> Map.delete(:lingering)
 
     Replication.join(state.replication, fresh, c.id, member.epoch, c.player, gate)
-    put_in(next.characters[fresh], member)
+    put_member(next, member)
+  end
+
+  defp put_member(s, c) do
+    %{
+      s
+      | characters: Map.put(s.characters, c.identity, c),
+        character_ids: Map.put(s.character_ids, c.id, c.identity)
+    }
   end
 end

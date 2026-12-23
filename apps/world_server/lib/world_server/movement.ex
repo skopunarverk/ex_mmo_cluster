@@ -159,7 +159,12 @@ defmodule WorldServer.Movement do
   end
 
   defp safe_connect_neighbour(id, scene_ref, peer_pid, offset, endpoint) do
-    SceneServer.Movement.Scene.connect_neighbour(scene_ref, peer_pid, offset, endpoint)
+    SceneServer.Movement.Scene.connect_neighbour(
+      scene_ref,
+      peer_pid,
+      offset,
+      Map.put(endpoint, :vehicle_commit, &__MODULE__.empty_ship/1)
+    )
   catch
     :exit, reason -> {:error, {:scene_not_ready, id, reason}}
   end
@@ -335,7 +340,11 @@ defmodule WorldServer.Movement do
         targets =
           for {other_id, _or, other_ep} <- streaming,
               other_id != scene_id,
-              do: %{scene_id: other_id, authority: other_ep.authority}
+              do: %{
+                scene_id: other_id,
+                authority: other_ep.authority,
+                combat_scene: other_ep.combat_scene
+              }
 
         try do
           :ok = Scene.set_transfer_targets(r.scene_ref, targets, publish_gen)
@@ -421,6 +430,64 @@ defmodule WorldServer.Movement do
 
   defp normalize_partition_result({:error, {:missing_touching_neighbours, _, _}}),
     do: {:error, :missing_touching_neighbours}
+
+  @doc "空船没有 Gate 回执，双端预留完成即由路由层决定。"
+  def empty_ship(g) do
+    Task.start(fn ->
+      with :ok <- ship_ready(g, []) do
+        commit_ship(g, [])
+      else
+        {:error, _} -> send(g.source, {:abort_ship, g})
+      end
+    end)
+  end
+
+  @doc "所有成员 Gate 就绪后，在决定前核对两端的同一预留。"
+  def ship_ready(g, pairs) do
+    alias SceneServer.Movement.Scene
+    with :ok <- Scene.ship_ready(g.source, g, pairs), do: Scene.ship_ready(g.target, g, pairs)
+  catch
+    :exit, reason -> {:error, {:ship_not_ready, reason}}
+  end
+
+  @doc "先同步撤回目标预备角色和碰撞流，再恢复源游标。"
+  def cancel_ship(g) do
+    require Logger
+
+    for scene <- [g.target, g.source] do
+      try do
+        SceneServer.Movement.Scene.cancel_ship(scene, g)
+      catch
+        :exit, reason ->
+          Logger.error("vehicle_cancel_failed scene=#{inspect(scene)} reason=#{inspect(reason)}")
+      end
+    end
+
+    :ok
+  end
+
+  @doc "整组已决定，只对源、目标各提交一次 Scene 调用。"
+  def commit_ship(g, pairs) do
+    alias SceneServer.Movement.Scene
+    require Logger
+
+    result =
+      try do
+        with {:ok, observers} <- Scene.retire_ship(g.source, g, pairs),
+             do: Scene.activate_ship(g.target, g, observers)
+      catch
+        :exit, reason -> {:error, {:ship_commit_failed, reason}}
+      end
+
+    if result != :ok, do: cancel_ship(g)
+
+    Logger.log(
+      if(result == :ok, do: :info, else: :error),
+      "vehicle_transfer_commit vehicle_id=#{g.id} target=#{g.scene_id} cut_tick=#{g.cut_tick} riders=#{length(pairs)} result=#{inspect(result)}"
+    )
+
+    result
+  end
 
   def commit_transfer(old, next) do
     alias SceneServer.Movement.Scene

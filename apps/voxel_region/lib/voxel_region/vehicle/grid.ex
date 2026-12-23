@@ -741,42 +741,20 @@ defmodule VoxelRegion.Vehicle.Grid do
     {front, lateral, vertical}
   end
 
-  defp derive_collision_spheres(cells, {{x0, y0, _z0}, {x1, y1, _z1}}) do
-    mid_y = (y0 + y1) / 2.0
-    gondola = Enum.filter(cells, fn %Cell{pos: {_, y, _}} -> y < mid_y end)
-    upper = Enum.filter(cells, fn %Cell{pos: {_, y, _}} -> y >= mid_y end)
-
-    spheres_for_band(gondola, :gondola, 2.2) ++
-      spheres_for_band(upper, :envelope, max(2.8, (x1 - x0) / 5.5))
-  end
-
-  defp spheres_for_band([], _zone, _radius), do: []
-
-  defp spheres_for_band(band_cells, zone, radius) do
-    xs = Enum.map(band_cells, fn %Cell{pos: {x, _, _}} -> x end)
-    {min_x, max_x} = {Enum.min(xs), Enum.max(xs)}
-    span = max(max_x - min_x, 1)
-    count = max(2, min(4, ceil(span / (radius * 1.4))))
-
-    for i <- 0..(count - 1) do
-      lo = min_x + span * i / count
-      hi = min_x + span * (i + 1) / count
-
-      bucket =
-        Enum.filter(band_cells, fn %Cell{pos: {x, _, _}} ->
-          x >= lo and (i == count - 1 or x < hi)
-        end)
-
-      bucket = if bucket == [], do: band_cells, else: bucket
-      n = length(bucket)
-
-      {sx, sy, sz} =
-        Enum.reduce(bucket, {0.0, 0.0, 0.0}, fn %Cell{pos: {x, y, z}}, {ax, ay, az} ->
-          {ax + x + 0.5, ay + y + 0.5, az + z + 0.5}
-        end)
-
-      %CollisionSphere{center: {sx / n, sy / n, sz / n}, radius_m: radius, zone: zone}
-    end
+  # 按 XYZ 分桶，球覆盖桶内全部实占格的八个角。固定排序保持弹道代理编号确定。
+  defp derive_collision_spheres(cells, {{_, y0, _}, {_, y1, _}}) do
+    cells
+    |> Enum.group_by(fn %Cell{pos: {x, y, z}} ->
+      {Integer.floor_div(x, 3), Integer.floor_div(y, 3), Integer.floor_div(z, 3)}
+    end)
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.map(fn {_, bucket} ->
+      {{x, y, z}, {a, b, c}} = compute_bounds(bucket)
+      center = {(x + a + 1) / 2, (y + b + 1) / 2, (z + c + 1) / 2}
+      radius = :math.sqrt((a - x + 1) ** 2 + (b - y + 1) ** 2 + (c - z + 1) ** 2) / 2
+      zone = if elem(center, 1) <= (y0 + y1 + 1) / 2, do: :gondola, else: :envelope
+      %CollisionSphere{center: center, radius_m: radius, zone: zone}
+    end)
   end
 
   defp average_pos(cells, role, fallback) do

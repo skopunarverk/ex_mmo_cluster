@@ -35,18 +35,73 @@ defmodule VoxelRegion.CollisionStream do
      List.to_tuple(Enum.map(center, &(&1 + radius + 1)))}
   end
 
-  @doc "沿用当前中心 tile 外扩四分之一 tile 的滞回带，避免边界往返触发全量快照。"
-  def box(position, radius, {min, _max} = current) do
+  @decel_mps2 60.0
+
+  @doc "低速沿用四分之一 tile 的滞回带。"
+  def box(position, radius, current), do: box(position, {0.0, 0.0, 0.0}, radius, current, [])
+
+  @doc "以制动后剩余时间选择最紧迫的一轴，只提交完整包络可进入的相邻窗。"
+  def box(position, velocity, radius, {lo, hi} = current, opts) do
     extent = MmoContracts.Voxel.Payload.extent() - 2
+    envelope = Keyword.get(opts, :envelope_m, 0.0)
+    lookahead = Keyword.get(opts, :lookahead_s, 1.0)
+    decel = Keyword.get(opts, :decel_mps2, @decel_mps2)
+    {low, high} = travel(current)
 
-    inside =
-      Enum.all?(0..2, fn axis ->
-        center_min = (elem(min, axis) + radius) * extent
-        value = elem(position, axis)
-        value >= center_min - extent / 4 and value < center_min + extent * 5 / 4
-      end)
+    candidates =
+      for i <- 0..2,
+          direction <- [-1, 1],
+          x = elem(position, i),
+          speed = direction * elem(velocity, i),
+          base = (elem(lo, i) + radius) * extent,
+          margin = if(direction > 0, do: elem(high, i) - x, else: x - elem(low, i)) - envelope,
+          due = if(speed > 0, do: margin / speed - speed / (2 * decel), else: :infinity),
+          (if(direction > 0, do: x >= base + 1.25 * extent, else: x < base - extent / 4) and
+             speed >= 0) or due <= lookahead + 1 / 60,
+          next =
+            {put_elem(lo, i, elem(lo, i) + direction), put_elem(hi, i, elem(hi, i) + direction)},
+          covers?(position, travel(next), envelope),
+          do: {due, i, next}
 
-    if inside, do: current, else: box(position, radius)
+    case Enum.min(candidates, fn -> nil end) do
+      nil -> current
+      {_, _, next} -> next
+    end
+  end
+
+  @doc "完整窗口内缩四分之一 tile 的合法运动域。"
+  def travel({lo, hi}) do
+    size = MmoContracts.Voxel.Payload.extent() - 2
+
+    {List.to_tuple(for i <- 0..2, do: (elem(lo, i) + 0.25) * size),
+     List.to_tuple(for i <- 0..2, do: (elem(hi, i) - 0.25) * size)}
+  end
+
+  @doc "确认完整查询包络仍在半开域内。"
+  def covers?(position, {lo, hi}, envelope) do
+    Enum.all?(0..2, fn i ->
+      elem(position, i) - envelope >= elem(lo, i) and elem(position, i) + envelope < elem(hi, i)
+    end)
+  end
+
+  @doc "新窗未安装时按剩余距离保留下一步和完整制动距离。"
+  def speed_limit(position, velocity, {lo, hi}, envelope, dt) do
+    factors =
+      for i <- 0..2, v = elem(velocity, i), v != 0 do
+        x = elem(position, i)
+        margin = if(v > 0, do: elem(hi, i) - x, else: x - elem(lo, i)) - envelope
+        # v·dt + v²/(2a) <= margin。
+        dv = @decel_mps2 * dt
+        (:math.sqrt(dv * dv + 2 * @decel_mps2 * max(0.0, margin)) - dv) / abs(v)
+      end
+
+    Enum.min([1.0 | factors])
+  end
+
+  @doc "候选速度下一步可能越出旧域时紧急停驶。"
+  def brake?(position, velocity, travel, envelope, dt) do
+    next = List.to_tuple(for i <- 0..2, do: elem(position, i) + elem(velocity, i) * dt)
+    not covers?(next, travel, envelope)
   end
 
   @impl true

@@ -5,6 +5,8 @@ Hemifuture 体素 MMO 服务端**承重契约的单一来源**(纯库,无监督�
 `MmoContracts.Session.Outbound` 定义 Scene 发给连接 owner 的三个 OTP 消息，
 不依赖 Gate，不拥有队列、网络或世界状态；Gate 的 Sink 复用该契约并持有传输实现。
 
+Hello 78 仅改变可靠控制流 41 的尾部乘员数组。u8 数量后每名乘员按大端排列 u64 角色号、三个 f64 甲板局部坐标和一个 f64 局部偏航（弧度）。舵手为零或本船成员。完整 M1 信封黄金见 [vehicle_wire_test.exs](test/mmo_contracts/vehicle_wire_test.exs)。旧 Hello 77 客户端须同步升级。
+
 Hello 77 在可靠 `:control` 流新增 kind 72 `Session.RemoteSurfaceQuery` 和 73 `Session.RemoteSurfaceResult`。查询携带身份、非零请求号、用途 1（远程显现）和单位方向。回复命中时携带世界序号、可供 0x82 复验的目标身份、米制面点、单位法线和距离，未命中或拒绝时只保留身份、请求号和不超过 64 字节的非空原因。大端 M1 样本见 [remote_surface_wire_test.exs](test/mmo_contracts/remote_surface_wire_test.exs)，不含 QUIC 流前缀和外层长度。拒绝载荷的七个浮点位均为正零，原因按 Voxim `MmoWire::ValidText` 排除 U+FFFE 和 U+FFFF。1–71、0x82/0x83 和 G0 冻结样本不变。
 
 [铜镐热锻 B2](../../docs/10-active/cross-cutting/2026-12-23-copper-pick-forging.md) 新增 `Session.ForgeProgress` 可靠控制流单播（kind 71，含信封 95 B）。
