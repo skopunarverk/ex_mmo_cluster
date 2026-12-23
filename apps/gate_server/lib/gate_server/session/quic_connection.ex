@@ -359,31 +359,24 @@ defmodule GateServer.Session.QuicConnection do
         {:mmo_transfer_request, identity, player, target_scene_id},
         %{identity: identity, player: player, pending_transfer: nil, closing: false} = state
       ) do
-    token = make_ref()
+    {:noreply, start_transfer(state, target_scene_id)}
+  end
 
-    pending = %{
-      phase: :sealing,
-      token: token,
-      target_scene_id: target_scene_id,
-      request: SceneServer.Movement.Player.seal_request(player, identity),
-      equipment_task: nil,
-      identity: nil,
-      route: nil,
-      player: nil,
-      cid: state.cid,
-      started_us: System.monotonic_time(:microsecond),
-      input_batches: 0,
-      input_queue: :queue.new(),
-      input_bytes: 0,
-      ready_timer:
-        Process.send_after(
-          self(),
-          {:transfer_ready_timeout, token},
-          state.transfer_ready_timeout_ms
-        )
-    }
-
-    {:noreply, %{state | pending_transfer: pending}}
+  # 目标激活补步可能先越界、后回复提交。只保留该目标的首个后继。
+  def handle_info(
+        {:mmo_transfer_request, identity, player, target_scene_id},
+        %{
+          pending_transfer:
+            %{
+              phase: :committing,
+              identity: identity,
+              player: player,
+              next_target_scene_id: nil
+            } = pending,
+          closing: false
+        } = state
+      ) do
+    {:noreply, %{state | pending_transfer: %{pending | next_target_scene_id: target_scene_id}}}
   end
 
   def handle_info({:mmo_transfer_request, _, _, _}, state), do: {:noreply, state}
@@ -412,7 +405,12 @@ defmodule GateServer.Session.QuicConnection do
         {:noreply,
          %{
            state
-           | pending_transfer: %{pending | phase: :committing, request: request},
+           | pending_transfer:
+               Map.merge(pending, %{
+                 phase: :committing,
+                 request: request,
+                 next_target_scene_id: nil
+               }),
              pending_datagrams: :gb_trees.empty(),
              snapshot_keys: %{},
              snapshot_order: 0
@@ -1833,6 +1831,40 @@ defmodule GateServer.Session.QuicConnection do
     end
   end
 
+  defp start_transfer(state, target_scene_id) do
+    token = make_ref()
+
+    pending = %{
+      phase: :sealing,
+      token: token,
+      target_scene_id: target_scene_id,
+      request: SceneServer.Movement.Player.seal_request(state.player, state.identity),
+      equipment_task: nil,
+      identity: nil,
+      route: nil,
+      player: nil,
+      cid: state.cid,
+      started_us: System.monotonic_time(:microsecond),
+      input_batches: 0,
+      input_queue: :queue.new(),
+      input_bytes: 0,
+      ready_timer:
+        Process.send_after(
+          self(),
+          {:transfer_ready_timeout, token},
+          state.transfer_ready_timeout_ms
+        )
+    }
+
+    %{state | pending_transfer: pending}
+  end
+
+  defp continue_transfer(%{closing: false} = state, target)
+       when target != nil and target != state.identity.scene_id,
+       do: start_transfer(state, target)
+
+  defp continue_transfer(state, _target), do: state
+
   defp transfer_reply(%{pending_transfer: %{phase: :sealing} = pending} = state, {:ok, artifact}) do
     prepared =
       if state.transfer_ready_timeout_ms != @default_transfer_ready_timeout_ms,
@@ -1932,6 +1964,7 @@ defmodule GateServer.Session.QuicConnection do
     |> refresh_directory()
     |> refresh_caster()
     |> drain_transfer_frames()
+    |> continue_transfer(pending.next_target_scene_id)
   end
 
   defp transfer_reply(state, {:error, reason}), do: transfer_failed(state, reason)

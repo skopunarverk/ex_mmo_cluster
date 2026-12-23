@@ -13,6 +13,11 @@ defmodule GateServer.Session.AsyncTransferIngressTest do
     def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
     def init(opts), do: {:ok, opts}
 
+    def handle_call({:seal, identity}, _from, %{fresh: identity} = s) do
+      send(s.owner, {:next_seal, identity, self()})
+      {:noreply, s}
+    end
+
     def handle_call({:seal, _}, _from, s) do
       send(s.owner, {:held, :seal, self()})
       receive do: (:continue -> :ok)
@@ -28,8 +33,11 @@ defmodule GateServer.Session.AsyncTransferIngressTest do
 
     def handle_call({:commit_transfer, _, _, _}, {gate, _}, s) do
       send(s.owner, {:held, :commit, self(), gate})
-      receive do: (:continue -> :ok)
-      {:reply, :ok, s}
+
+      receive do
+        :continue -> {:reply, :ok, s}
+        :fail -> {:reply, {:error, :activation_failed}, s}
+      end
     end
 
     def handle_call({:set_equipment_mods, _, _}, _, s), do: {:reply, :ok, s}
@@ -133,8 +141,11 @@ defmodule GateServer.Session.AsyncTransferIngressTest do
       message ->
         case QuicConnection.handle_info(message, state) do
           {:noreply, next} ->
-            if next.transfer_committed > state.transfer_committed,
-              do: send(owner, {:gate_committed, next.identity})
+            if next.transfer_committed > state.transfer_committed do
+              # 直接观察本次回调的返回值，下一轮邮箱里的消息不能冒充同步接续。
+              send(owner, {:gate_committed, next.identity})
+              send(owner, {:after_commit, next.pending_transfer})
+            end
 
             if next.closing and not state.closing,
               do:
@@ -156,7 +167,7 @@ defmodule GateServer.Session.AsyncTransferIngressTest do
     old = id(1, 1)
     fresh = id(2, 2)
     world = start_supervised!({Endpoint, %{owner: self(), fresh: fresh}}, id: :world)
-    target = start_supervised!({Endpoint, %{owner: self()}}, id: :target)
+    target = start_supervised!({Endpoint, %{owner: self(), fresh: fresh}}, id: :target)
 
     artifact = %{
       id: 101,
@@ -412,7 +423,7 @@ defmodule GateServer.Session.AsyncTransferIngressTest do
     end
   end
 
-  defp held_commit(f) do
+  defp held_ready(f) do
     send(f.gate, {:mmo_transfer_request, f.old, f.source, 2})
     assert_receive {:held, :seal, source}
     send(source, :continue)
@@ -421,6 +432,11 @@ defmodule GateServer.Session.AsyncTransferIngressTest do
     input(gate, f.old, 100)
     fresh = f.fresh
     assert_receive {:target_input, ^fresh, _, _}
+    {gate, claims, fresh}
+  end
+
+  defp held_commit(f) do
+    {gate, claims, fresh} = held_ready(f)
     ready(gate, fresh)
     assert_receive {:held, :equipment, equipment, ^gate}
     send(equipment, :continue)
@@ -434,6 +450,60 @@ defmodule GateServer.Session.AsyncTransferIngressTest do
 
     bytes = IO.iodata_to_binary(bytes)
     send(gate, {:quic, <<byte_size(bytes)::32, bytes::binary>>, :control, %{}})
+  end
+
+  test "提交期间仅接纳新玩家的首个后继，排空可靠帧后同回合封口" do
+    f = fixture()
+    {gate, claims, fresh} = held_commit(f)
+    target = f.target
+    probe(gate, 31)
+    send(gate, {:mmo_transfer_request, fresh, target, 3})
+    send(gate, {:mmo_transfer_request, fresh, target, 4})
+    probe(gate, 32)
+    assert inspect_gate(gate).transfer_frame_bytes > 0
+    send(claims, :continue)
+
+    assert_receive {:after_commit, %{phase: :sealing, target_scene_id: 3}}
+    assert inspect_gate(gate).transfer_frame_bytes == 0
+
+    for expected <- [
+          {:target_probe, fresh, 31},
+          {:target_probe, fresh, 32},
+          {:next_seal, fresh, target}
+        ] do
+      assert_receive actual when elem(actual, 0) in [:target_probe, :next_seal]
+      assert actual == expected
+    end
+
+    refute_receive {:next_seal, _, _}, 50
+  end
+
+  test "Ready 前的目标、提交中的旧身份与陌生进程均不能发起后继" do
+    f = fixture()
+    {gate, claims, fresh} = held_ready(f)
+    send(gate, {:mmo_transfer_request, fresh, f.target, 3})
+    ready(gate, fresh)
+    assert_receive {:held, :equipment, equipment, ^gate}
+    send(equipment, :continue)
+    assert_receive {:held, :commit, ^claims, ^gate}
+    send(gate, {:mmo_transfer_request, f.old, f.target, 3})
+    send(gate, {:mmo_transfer_request, fresh, self(), 3})
+    send(gate, {:mmo_transfer_request, f.old, f.source, 3})
+    assert inspect_gate(gate).pending_transfer.phase == :committing
+    send(claims, :continue)
+    assert_receive {:after_commit, nil}
+    refute_receive {:next_seal, _, _}, 50
+  end
+
+  test "提交失败清理后继与目标" do
+    f = fixture()
+    {gate, claims, fresh} = held_commit(f)
+    send(gate, {:mmo_transfer_request, fresh, f.target, 3})
+    assert inspect_gate(gate).pending_transfer.phase == :committing
+    send(claims, :fail)
+    assert_receive {:scene_leave, ^fresh}
+    assert %{closing: true, pending_transfer: nil, transfer_committed: 0} = inspect_gate(gate)
+    refute_receive {:next_seal, _, _}, 50
   end
 
   defp mechanism(gate, scene, request_id) do
@@ -547,6 +617,7 @@ defmodule GateServer.Session.AsyncTransferIngressTest do
   test "暂存首帧正式解码拒绝后停止drain，不派发后续机构请求" do
     f = fixture()
     {gate, claims, fresh} = held_commit(f)
+    send(gate, {:mmo_transfer_request, fresh, f.target, 3})
     send(gate, {:quic, <<1::32, 255>>, :voxel, %{}})
     mechanism(gate, 2, 51)
     refute inspect_gate(gate).closing
@@ -554,6 +625,8 @@ defmodule GateServer.Session.AsyncTransferIngressTest do
     assert_receive {:gate_committed, ^fresh}
     closed = inspect_gate(gate)
     assert closed.closing and closed.transfer_frame_bytes == 0
+    assert closed.pending_transfer == nil
+    refute_receive {:next_seal, _, _}, 50
     refute_receive {:mechanism_called, _, _, 51}, 50
   end
 

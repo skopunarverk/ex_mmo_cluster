@@ -1,3 +1,5 @@
+Code.require_file("../../support/movement_fixture.exs", __DIR__)
+
 defmodule WorldServer.Movement.MultiSceneClusterTest do
   @moduledoc """
   只测试 N 区流送 Scene 集群的跨边界协作不变量（真实 Scene + WorldServer.Movement）：
@@ -9,8 +11,9 @@ defmodule WorldServer.Movement.MultiSceneClusterTest do
   use ExUnit.Case, async: false
   @moduletag :t1
 
-  alias MmoContracts.Session
-  alias SceneServer.Movement.{Authority, Scene}
+  alias GateServer.Session.QuicConnection
+  alias MmoContracts.{Movement, Session}
+  alias SceneServer.Movement.{Authority, Player, Scene}
 
   # 只测试最小只读世界替身：Scene 初始化与流送模式下仅需 authority_ref/1 与快照接口。
   defmodule FakeWorld do
@@ -37,6 +40,7 @@ defmodule WorldServer.Movement.MultiSceneClusterTest do
     end
 
     def canonical_deltas_after(_pid, _seq), do: []
+    def equipment_state(_world, _cid, _gate), do: MmoContracts.Equipment.empty_sheet()
   end
 
   defmodule FakeClock do
@@ -109,6 +113,14 @@ defmodule WorldServer.Movement.MultiSceneClusterTest do
     world = start_supervised!(FakeWorld, id: make_ref())
     origin = 1_000_000
 
+    start_scenes(specs, world,
+      world_api: FakeWorld,
+      clock: {FakeClock, origin},
+      timeline_origin_us: origin
+    )
+  end
+
+  defp start_scenes(specs, world, opts) do
     scenes =
       for {id, cfg} <- specs, into: %{} do
         pid =
@@ -119,11 +131,8 @@ defmodule WorldServer.Movement.MultiSceneClusterTest do
                  scene_id: id,
                  scene_epoch: 1,
                  world_ref: world,
-                 world_api: FakeWorld,
-                 config: cfg,
-                 clock: {FakeClock, origin},
-                 timeline_origin_us: origin
-               ]},
+                 config: cfg
+               ] ++ opts},
               id: {:multi_scene, id, make_ref()}
             )
           )
@@ -157,6 +166,190 @@ defmodule WorldServer.Movement.MultiSceneClusterTest do
       assert attempts > 0
       Process.sleep(10)
       await(fun, attempts - 1)
+    end
+  end
+
+  # 单应用 CI 的依赖图只到 World；在 umbrella 根目录运行本文件时由真实 Gate 回调驱动。
+  @with_gate Code.ensure_loaded?(QuicConnection)
+  @driver if @with_gate, do: "Gate", else: "Session"
+  test "A → B → C（#{@driver}）：B 在激活补步中越界，C 接续模拟且全局唯一在场" do
+    base = WorldServer.MovementFixture.prepare()
+    store = start_supervised!({MmoTest.BodyStore, []})
+    claims = start_supervised!({WorldServer.Session, []})
+
+    world =
+      start_supervised!(
+        {VoxelRegion.World,
+         [
+           name: :multi_scene_transfer_world,
+           source: VoxelRegion.GeneratedStore,
+           root: base <> "/world",
+           manifest_path: base <> "/Voxim/Docs/R6/runtime/s4_worldgen_manifest.json"
+         ]}
+      )
+
+    raw = File.read!(base <> "/Voxim/Docs/M1/fixtures/demo-config.json") |> Jason.decode!()
+
+    specs =
+      for {id, x0, x1} <- [{1, -48, 41}, {2, 41, 42}, {3, 42, 48}] do
+        config =
+          raw
+          |> Map.update!("travel_min_m", fn [_, y, z] -> [x0, y, z] end)
+          |> Map.update!("travel_max_exclusive_m", fn [_, y, z] -> [x1, y, z] end)
+          |> Map.put("spawn_probes_m", [[39 + id, 558, 40]])
+
+        {id, config}
+      end
+
+    {_, scenes} =
+      start_scenes(specs, world,
+        world_api: VoxelRegion.World,
+        body_store: {MmoTest.BodyStore, store: store},
+        timeline_origin_us: System.system_time(:microsecond)
+      )
+
+    :ok = WorldServer.Movement.connect_neighbours(1, 2)
+    :ok = WorldServer.Movement.connect_neighbours(2, 3)
+    {:ok, route} = WorldServer.Movement.route(1)
+
+    {old, {:ok, source}} =
+      WorldServer.Session.claim(claims, Scene, Map.put(route, :scene_id, 1), %{id: 100})
+
+    assert_receive {:mmo_reliable, ^old, 1, %Session.SessionStart{} = start}, 5_000
+    Player.time_probe(source, old, %Session.TimeProbe{request_id: 1, client_send_us: 1})
+    Player.ready(source, old, start.baseline_transaction_seq, start.collision_revision)
+    assert_receive {:mmo_reliable, ^old, 1, %Session.InputStart{} = input}, 2_000
+
+    frames =
+      for seq <- 1..60 do
+        %Movement.InputFrame{
+          input_seq: seq,
+          axis_x: if(seq <= 45, do: 32767, else: 0),
+          axis_z: 0,
+          yaw: 0,
+          action_flags: 0
+        }
+      end
+
+    for chunk <- Enum.chunk_every(frames, 6) do
+      {:ok, bytes} = Movement.Codec.encode(%Movement.InputBatch{identity: old, frames: chunk})
+      assert {:ok, batch} = Movement.Codec.decode(bytes)
+      Player.input(source, old, batch)
+    end
+
+    assert_receive {:mmo_transfer_request, ^old, ^source, 2} = first, 5_000
+    {identity, player, cut} = cross_scenes(claims, route, first, input)
+    assert identity.scene_id == 3
+    await(fn -> Player.observe(player).simulation_tick > cut end)
+    assert Enum.map(1..3, &Scene.observe(scenes[&1]).character_count) == [0, 0, 1]
+
+    assert %{100 => %{identity: ^identity, player: ^player}} =
+             WorldServer.Session.lookup_owners(claims, [100])
+  end
+
+  defp await_catch_up(middle, input) do
+    # 在 B 被动等待时积累足够的真实输入槽，保证激活一次就能跨过 42 m。
+    await(fn -> Player.observe(middle).published_tick >= input.origin_tick + 44 end)
+  end
+
+  # 越界与提交回执必须在同一次接收中竞争，不能跳过已经到达的回执。
+  defp first_commit_event(b, middle, request) do
+    receive do
+      {:mmo_transfer_request, ^b, ^middle, _} = boundary ->
+        assert :sys.get_state(middle).transfer == :requested
+        boundary
+
+      {[:alias | ^request], _} = reply ->
+        reply
+    after
+      5_000 -> flunk("未收到 B 的越界请求或提交回执")
+    end
+  end
+
+  if @with_gate do
+    # 测试进程逐条放行回调，替代网络、登录、装备读取与编辑出站。
+    defp cross_scenes(claims, route, {:mmo_transfer_request, old, source, 2} = first, input) do
+      {:ok, gate} =
+        QuicConnection.init(
+          conn: :connection,
+          listener: claims,
+          hello: :unused,
+          world_mod: FakeWorld
+        )
+
+      gate = %{
+        gate
+        | identity: old,
+          player: source,
+          route: route,
+          cid: 100,
+          hello_seen: true,
+          edit_worker: self(),
+          purposes: %{1 => :control},
+          streams: %{control: %{purpose: 1, buffer: <<>>, started: true}}
+      }
+
+      gate = gate |> dispatch(first) |> transfer_reply() |> transfer_reply()
+      %{identity: b, player: middle} = gate.pending_transfer
+
+      await_catch_up(middle, input)
+      gate = commit_request(gate)
+      assert %{phase: :committing, request: request} = gate.pending_transfer
+      event = first_commit_event(b, middle, request)
+      gate = dispatch(gate, event)
+      assert {:mmo_transfer_request, ^b, ^middle, 3} = event
+      gate = transfer_reply(gate)
+      assert %{phase: :sealing, target_scene_id: 3} = gate.pending_transfer
+
+      gate = gate |> transfer_reply() |> transfer_reply()
+      cut = gate.pending_transfer.cut_tick
+      gate = gate |> commit_request() |> transfer_reply()
+      assert gate.transfer_committed == 2
+      {gate.identity, gate.player, cut}
+    end
+
+    defp dispatch(gate, message) do
+      {:noreply, next} = QuicConnection.handle_info(message, gate)
+      next
+    end
+
+    defp transfer_reply(gate) do
+      request = gate.pending_transfer.request
+      assert_receive {[:alias | ^request], _} = reply, 5_000
+      dispatch(gate, reply)
+    end
+
+    defp commit_request(%{pending_transfer: pending} = gate) do
+      {:ok, bytes} =
+        Session.Codec.encode(%Session.Ready{
+          identity: pending.identity,
+          baseline_transaction_seq: pending.transaction_seq,
+          collision_revision: pending.collision_revision,
+          shard_id: pending.shard_id
+        })
+
+      bytes = IO.iodata_to_binary(bytes)
+      gate = dispatch(gate, {:quic, <<byte_size(bytes)::32, bytes::binary>>, :control, %{}})
+      ref = gate.pending_transfer.equipment_task.ref
+      assert_receive {^ref, _} = result, 5_000
+      assert {^ref, :ok} = result
+      %{identity: fresh, player: target} = pending
+      refute_received {:mmo_transfer_request, ^fresh, ^target, _}
+      dispatch(gate, result)
+    end
+  else
+    defp cross_scenes(claims, _route, {:mmo_transfer_request, old, source, 2}, input) do
+      {:ok, cut} = Player.seal(source, old)
+      {:ok, b, _, middle} = WorldServer.Session.prepare_transfer(claims, old, 2, cut)
+      await_catch_up(middle, input)
+      refute_received {:mmo_transfer_request, ^b, ^middle, _}
+      request = WorldServer.Session.commit_transfer_request(claims, old, b, cut.id)
+      assert {:mmo_transfer_request, ^b, ^middle, 3} = first_commit_event(b, middle, request)
+      assert {:reply, :ok} = :gen_server.receive_response(request, 5_000)
+      {:ok, next} = Player.seal(middle, b)
+      {:ok, c, _, player} = WorldServer.Session.prepare_transfer(claims, b, 3, next)
+      :ok = WorldServer.Session.commit_transfer(claims, b, c, next.id)
+      {c, player, next.simulation_tick}
     end
   end
 
