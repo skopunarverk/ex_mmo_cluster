@@ -7,6 +7,9 @@ defmodule VoxelRegion.WorldMechanismsTest do
   alias MmoContracts.Voxel.{MechanismSnapshot, Codec, Payload}
   @v7_catalog "7903d8e8dd88e03cb874ea419f4c0aadcec02090ae97f8cafa0de161932dc4b8"
 
+  @doc false
+  def now(clock), do: WorldClock.now(clock) * 1000
+
   setup context do
     root =
       Path.join(
@@ -31,6 +34,7 @@ defmodule VoxelRegion.WorldMechanismsTest do
       observer: self(),
       name: nil,
       clock: {WorldClock, clock},
+      server_clock: {__MODULE__, clock},
       property_catalog_path: props,
       magic_catalog_path:
         if(context[:magic],
@@ -594,8 +598,11 @@ defmodule VoxelRegion.WorldMechanismsTest do
   end
 
   @tag options: [persist_backlog: %{suffix_txns: {3, 5, 7}}]
+  @tag :slice4_resume
   test "写回积压暂停时钟，硬上限只拒绝写，发布后自动恢复", c do
     id = authored(c)
+    steps(c, 3)
+    [{_, first, _, _} | _] = :sys.get_state(c.w).mechanisms[id].motion_frames
     :ok = World.compact(c.w)
     writer = :sys.get_state(c.w).page_store.writer
     :ok = :sys.suspend(writer)
@@ -626,7 +633,31 @@ defmodule VoxelRegion.WorldMechanismsTest do
 
     # 发布先回复 compact 再唤醒时钟，读回同一 World 已完成积压重估后再拨时钟。
     assert %{persist_paused: false, persist_level: :ok} = World.stats(c.w)
-    assert [%{parts: [%{light_w: 100.0}]}] = steps(c, 10)
+    steps(c, 2)
+    resumed = :sys.get_state(c.w)
+    limit = World.Mechanisms.projectile_limit(resumed, first, first + 1_100_000)
+    assert [%{parts: [%{light_w: 100.0}]}] = steps(c, 5)
+    later = :sys.get_state(c.w)
+    assert limit == first + 1_100_000
+    assert World.Mechanisms.projectile_limit(later, limit, first + 1_350_000) == first + 1_350_000
+
+    # 只在脱离 World 的快照中采样同一枚远处物理弹，保留真实写回暂停期间的机构历史。
+    shot = %{
+      origin: {200, 5, 5},
+      velocity: {40, 0, 0},
+      t0_us: first - 50_000,
+      flight: %{source: nil, age_s: 0.05},
+      massless: true,
+      mass_g: nil,
+      coupling: [],
+      half: {0.1, 0.1, 0.1}
+    }
+
+    for mechanisms <- [%{}, later.mechanisms] do
+      sample = %{later | mechanisms: mechanisms, thermal: %{structures: %{{71, 0} => %{body: shot}}}}
+      task = World.Projectiles.poll(sample).projectile_task
+      assert [{{71, 0}, 0.05, {:sample, 1.4, nil, nil, _}}] = Task.await(task)
+    end
   end
 
   test "机构依赖共享装页失败进入模拟故障，显式重试再唤醒", c do

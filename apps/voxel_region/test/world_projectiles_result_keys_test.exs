@@ -116,6 +116,23 @@ defmodule VoxelRegion.World.ProjectilesResultKeysTest do
     assert keys_six == keys_five
     assert Projectiles.result_keys(state, stale_from) == []
   end
+
+  @tag :slice4
+  test "有体积弹丸擦过相邻页，预装同一半径走廊" do
+    body = %{
+      shape: 0,
+      half: {0.25, 0.25, 0.25},
+      origin: {1.0, 2.0, 63.9},
+      velocity: {40, 0, 0},
+      massless: true,
+      flight: %{age_s: 0.0}
+    }
+
+    state = %{magic: nil, thermal: %{structures: %{42 => %{body: body}}}}
+    results = [{42, 0.0, {:sample, 0.05, nil, nil, 50_000}}]
+    assert {0, {0, 0, 1}} in Projectiles.result_keys(state, results)
+  end
+
 end
 
 defmodule VoxelRegion.WaveReleasePagesTest do

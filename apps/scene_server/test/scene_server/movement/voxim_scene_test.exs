@@ -603,7 +603,8 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
     assert observe(ctx.scene).physics_steps == 41
   end
 
-  test "two immutable versions get separate ticks; marker fences the join prefix", ctx do
+  @tag :slice4
+  test "two immutable versions share one tick; marker fences the join prefix", ctx do
     join(ctx)
     chunk = Enum.find(snapshot().chunks, &(&1.coord == {2, 31, 2}))
 
@@ -633,28 +634,25 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
               collision_revision: 2
             }} = next_reliable()
 
-    refute_receive {:reliable, _, :control, %Session.SessionStart{}}
-    advance(ctx, 3)
-
     next_log(2)
 
     assert {:reliable, _, :voxel,
             %Voxel.CollisionApplied{
               transaction_seq: 2,
-              apply_tick: 3,
+              apply_tick: 2,
               collision_revision: 3
             }} = next_reliable()
 
     assert {:reliable, _, :control,
             %Session.SessionStart{
-              server_tick: 3,
+              server_tick: 2,
               baseline_transaction_seq: 2,
               collision_revision: 3
             }} = next_reliable()
 
     assert {:reliable, _, :voxel, %Voxel.CanonicalBootstrap{transaction_seq: 2}} = next_reliable()
 
-    assert {:reliable, _, :voxel, %Voxel.TimelineFence{server_tick: 3, transaction_seq: 2}} =
+    assert {:reliable, _, :voxel, %Voxel.TimelineFence{server_tick: 2, transaction_seq: 2}} =
              next_reliable()
 
     assert {:reliable, _, :control, %Session.BodyState{status: 0, life: 100, protein_g: 100.0}} =
@@ -665,7 +663,7 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
     assert {:reliable, _, :control, %Session.ToolState{source_id: 0, target_id: 10, life: 100}} =
              next_reliable()
 
-    assert observe(ctx.scene).physics_steps == 2
+    assert observe(ctx.scene).physics_steps == 1
   end
 
   test "old epochs cannot remove new character; duplicate cid and invalid Ready close exactly their identity",

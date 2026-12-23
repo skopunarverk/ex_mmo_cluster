@@ -338,6 +338,7 @@ defmodule SceneServer.Movement.KinematicStructureTest do
     assert vy_j > 6.5
   end
 
+  @tag :fix4
   test "旋转推门：高速扫掠推出静止角色不穿模，触发 NewImpact 机械外伤并回报正冲量与正机械功", %{
     body_store: body_store
   } do
@@ -362,7 +363,10 @@ defmodule SceneServer.Movement.KinematicStructureTest do
     assert Physics.kinematic_dv_bound(state.updates.world) > 15.0
     life_before = Body.life(state.body)
 
-    after_push = step_player(state, 1..20)
+    first = step_player(state,[1])
+    assert [{u0,u1,_,_}] = first.trajectory
+    assert {u0,u1} == {Clock.step_time_us(state,1),Clock.step_time_us(state,2)}
+    after_push = step_player(first, 2..20)
     {_x_end, _y_end, z_end} = after_push.state.position
 
     # 角色必须被沿 +Z 推出扫掠区（未穿模停在原地）。

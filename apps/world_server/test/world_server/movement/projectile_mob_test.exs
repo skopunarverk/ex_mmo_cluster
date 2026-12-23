@@ -80,28 +80,30 @@ defmodule WorldServer.Movement.ProjectileMobTest do
       base: base,
       env: env,
       actor: actor,
+      # 第 36 拍步末为第 37 拍步首，采样最后 12 个实步。
+      t0_us: start.timeline_origin_us + div(25 * 1_000_000, 60),
       epoch: start.entity_epoch,
       p: p
     })
   end
 
-  defp sample(actor) do
+  defp sample(c, actor) do
     shot = %{
       projectile_source: actor,
       origin: {3.0, 1.5, 2.0},
       velocity: {20.0, 0.0, 0.0},
-      t0_us: MmoContracts.ServerTime.server_us({Fixed, 1_000_000}),
+      t0_us: c.t0_us,
       age_s: 0.0,
       massless: true,
       radius_m: 0.1
     }
 
-    [{_, _, result}] = Projectile.poll([{{12, 0}, shot}], {Fixed, 1_200_000})
+    [{_, _, result}] = Projectile.poll([{{12, 0}, shot}], {Fixed, c.t0_us + 200_000 - MmoContracts.ServerTime.server_us({Fixed, 0})})
     result
   end
 
-  defp hit(actor, q) do
-    assert {:sample, _, actor, {frac, target}, _, _} = sample(actor)
+  defp hit(c, actor, q) do
+    assert {:sample, _, actor, {frac, target}, _, _} = sample(c, actor)
     assert frac > 0 and frac < 1 and target.identity.mob
     frozen = Map.take(target, [:id, :identity, :life_generation, :position, :velocity])
 
@@ -118,7 +120,7 @@ defmodule WorldServer.Movement.ProjectileMobTest do
   test "火球扫掠、冻结重投、真实实体威胁与玩家收据", c do
     assert {:ok, [p]} = Scene.tool_candidates(c.scene)
     assert p == c.p
-    h = hit(c.actor, 150_000)
+    h = hit(c, c.actor, 150_000)
     assert h.actor.entity_epoch == c.epoch
     {:ok, before} = Scene.observe_mob(c.scene, 1)
     assert {:ok, r} = Projectile.deliver(h)
@@ -159,7 +161,7 @@ defmodule WorldServer.Movement.ProjectileMobTest do
   end
 
   test "世界源热和机械作用同键生效，爆发消耗物种质量，均不伪造玩家", c do
-    h = hit(@world, 10_000)
+    h = hit(c, @world, 10_000)
     # 狼的 E50 对应 49% 损伤，原 60 J 在 Hill 最低伤害阈值以下。
     e50 = SceneServer.Mob.Species.fetch!(:wolf).toughness_j
     h = Map.put(h, :mechanical, %{energy_j: e50, part: :torso, contact_kind: :blunt})
@@ -203,6 +205,8 @@ defmodule WorldServer.Movement.ProjectileMobTest do
 
   @tag rear: true
   test "同轮前区缺样不会穿透狼命中后方玩家，独立弹道照常结算", c do
+    front_clock = :atomics.new(1, [])
+
     front =
       start_supervised!(
         {Scene,
@@ -211,7 +215,7 @@ defmodule WorldServer.Movement.ProjectileMobTest do
            scene_epoch: 7,
            world_api: Source,
            world_ref: c.base.source,
-           clock: {Clock, :atomics.new(1, [])},
+           clock: {Clock, front_clock},
            config: c.config,
            mob_env: c.env,
            body_store: {MmoTest.BodyStore, store: c.base.store}
@@ -221,7 +225,16 @@ defmodule WorldServer.Movement.ProjectileMobTest do
 
     await(fn -> Scene.observe(front).initialized end)
     {:ok, 1} = Scene.spawn_mob(front, :wolf, {5, 1, 2})
-    :ok = Scene.taunt_mob(front, 1, {20, c.epoch, c.actor.life_generation}, {8, 1, 2}, 500)
+    # 前区无本地玩家，逐个 AI 步用公开嘲讽入口让狼参与真实步进。
+    for i <- 1..36 do
+      if rem(i, 6) == 0,
+        do:
+          :ok = Scene.taunt_mob(front, 1, {20, c.epoch, c.actor.life_generation}, {8, 1, 2}, 500)
+
+      tick(%{scene: front, clock: front_clock})
+      if rem(i, 6) == 0, do: await(fn -> Scene.observe_mobs(front).server_tick == i end)
+    end
+
     {:ok, [{:mob, pid, 1}]} = Scene.combat_targets(front)
 
     Application.put_env(:world_server, :movement_routes, %{
@@ -234,12 +247,12 @@ defmodule WorldServer.Movement.ProjectileMobTest do
       origin: {3, 1.5, 2},
       velocity: {30, 0, 0},
       age_s: 0.0,
-      t0_us: MmoContracts.ServerTime.server_us({Fixed, 1_000_000}),
+      t0_us: c.t0_us,
       radius_m: 0.1,
       massless: true
     }
 
-    clock = {Fixed, 1_200_000}
+    clock = {Fixed, c.t0_us + 200_000 - MmoContracts.ServerTime.server_us({Fixed, 0})}
 
     assert [{_, _, {:sample, _, _, {_, %{identity: %{mob: true}}}, _, _}}] =
              Projectile.poll([{1, shot}], clock)
@@ -274,7 +287,7 @@ defmodule WorldServer.Movement.ProjectileMobTest do
   end
 
   test "冻结命中超时与 owner 退出均要求重投，恢复时排队请求已失效", c do
-    h = hit(@world, 100_000)
+    h = hit(c, @world, 100_000)
     stale = update_in(h.target.life_generation, &(&1 + 1))
     assert {:error, :stale_life_generation} = Projectile.deliver(stale)
     {:ok, [_, {:mob, pid, 1}]} = Scene.combat_targets(c.scene)
@@ -303,13 +316,13 @@ defmodule WorldServer.Movement.ProjectileMobTest do
     assert {:retry, :target_unavailable} = Projectile.deliver(h)
     assert {:error, :target_unavailable} = Projectile.deliver(burst)
     await(fn -> Scene.combat_targets(c.scene) == {:ok, [c.p]} end)
-    assert {:sample, age, _, nil, _, [%{id: 20}]} = sample(@world)
+    assert {:sample, age, _, nil, _, [%{id: 20}]} = sample(c, @world)
     assert age > 0
   end
 
   test "同一生命发射后跨区换会话，按实体纪元拉仇恨并通知当前会话", c do
     old = %{c.actor.identity | scene_id: 1, session_epoch: 11}
-    h = hit(%{c.actor | identity: old}, 150_000)
+    h = hit(c, %{c.actor | identity: old}, 150_000)
     assert {:ok, _} = Projectile.deliver(h)
     assert {:ok, %{threat_top: [{key, _}]}} = Scene.observe_mob(c.scene, 1)
     assert key == {20, c.epoch, c.actor.life_generation}
@@ -317,7 +330,7 @@ defmodule WorldServer.Movement.ProjectileMobTest do
     assert_receive {:mmo_reliable, who, _, %MmoContracts.Session.ProjectileHit{world_seq: 102}}
     assert who == c.actor.identity
 
-    assert hit(Map.merge(c.actor, %{identity: old, entity_epoch: 99}), 50).actor.entity_epoch ==
+    assert hit(c, Map.merge(c.actor, %{identity: old, entity_epoch: 99}), 50).actor.entity_epoch ==
              99
   end
 
@@ -327,8 +340,8 @@ defmodule WorldServer.Movement.ProjectileMobTest do
   end
 
   @tag closed: true
-  test "禁伤场域在采样和提交均拒绝", _ do
-    assert {:sample, _, _, nil, _, []} = sample(@world)
+  test "禁伤场域在采样和提交均拒绝", c do
+    assert {:sample, _, _, nil, _, []} = sample(c, @world)
     target = Enum.find(Projectile.burst_candidates(), &match?(%{identity: %{mob: true}}, &1))
 
     assert {:error, :combat_not_permitted} =
@@ -336,7 +349,7 @@ defmodule WorldServer.Movement.ProjectileMobTest do
   end
 
   test "野兽快照与投射物采样、最终接纳共同遵守城区和飞地停火", c do
-    assert {:sample, _, _, {_, target}, _, _} = sample(c.actor)
+    assert {:sample, _, _, {_, target}, _, _} = sample(c, c.actor)
     assert target.kind == :beast
 
     assert {:error, :combat_not_permitted} =
@@ -360,7 +373,7 @@ defmodule WorldServer.Movement.ProjectileMobTest do
     assert {:error, :stale_life} =
              Projectile.track_target(nil, c.actor, target.id, target.life_generation + 1)
 
-    h = hit(c.actor, 500)
+    h = hit(c, c.actor, 500)
 
     for {tier, enclave} <- [{:city, false}, {:null_sec, true}] do
       resolver = fn _, t ->
@@ -377,7 +390,7 @@ defmodule WorldServer.Movement.ProjectileMobTest do
       assert {:error, :combat_not_permitted} =
                Projectile.track_target(nil, actor, target.id, target.life_generation)
 
-      assert {:sample, _, _, nil, _, []} = sample(actor)
+      assert {:sample, _, _, nil, _, []} = sample(c, actor)
       assert {:error, :combat_not_permitted} = Projectile.deliver(%{h | actor: actor})
 
       tool = %{
@@ -395,7 +408,7 @@ defmodule WorldServer.Movement.ProjectileMobTest do
   end
 
   test "旁观者收到野兽投射物命中和生命，攻击者只收到一次并进入战斗", c do
-    h = hit(c.actor, 150_000)
+    h = hit(c, c.actor, 150_000)
     who = %{identity(78) | scene_id: 2}
     {p, start} = join(c, who, 21, "乙", "player", {9.0, 3.0, 2.0})
     ready(c, who, p, start)

@@ -78,20 +78,12 @@ defmodule SceneServer.Movement.Scene do
   def tool_candidates(scene), do: GenServer.call(scene, :tool_candidates)
 
   @player_sample_ms 100
-  @doc "一次读取本场成员与非休眠野怪。局部缺样不能声明整区可见。"
+  @doc "一次读取本场成员、非休眠野怪和船体球的生效时刻与倒序实步。局部缺样不能声明整区可见。"
   def projectile_targets(scene) do
-    case GenServer.call(scene, :burst_candidates) do
-      {:members, members, nil} ->
-        sample_players(members, [], [])
-
-      {:members, members, runtime} ->
-        case Mobs.projectile_contexts(runtime) do
-          {:ok, mobs} -> sample_players(members, [], mobs)
-          {:error, reason} -> {:unavailable, reason}
-        end
-
-      {:error, reason} ->
-        {:unavailable, reason}
+    {:members, members, runtime, hulls} = GenServer.call(scene, :projectile_targets)
+    case Mobs.projectile_contexts(runtime) do
+      {:ok, mobs} -> sample_players(members, [], mobs ++ hulls)
+      {:error, reason} -> {:unavailable, reason}
     end
   end
 
@@ -177,7 +169,7 @@ defmodule SceneServer.Movement.Scene do
 
   @doc "在本场生成一只野怪，坐标为脚点。"
   def spawn_mob(scene, species_id, pos, opts \\ []),
-    do: with_mobs(scene, &Mobs.spawn(&1, species_id, pos, opts))
+    do: with({:ok, pid, us} <- GenServer.call(scene, :mob_spawn_owner), do: Mobs.spawn(pid,species_id,pos,Keyword.put(opts,:valid_from_us,us)))
 
   @doc "查看本场野怪调度概况。"
   def observe_mobs(scene), do: with_mobs(scene, &Mobs.observe/1)
@@ -576,8 +568,10 @@ defmodule SceneServer.Movement.Scene do
 
   def handle_call(:neighbour_endpoint, _, state), do: {:reply, {:error, :scene_not_ready}, state}
 
-  def handle_call(:mobs, _, state) do
+  def handle_call(request, _, state) when request in [:mobs, :mob_spawn_owner] do
     cond do
+      is_pid(state.mob_runtime) and request == :mob_spawn_owner ->
+        {:reply, {:ok, state.mob_runtime, Clock.step_time_us(state,state.tick+1)}, state}
       is_pid(state.mob_runtime) -> {:reply, {:ok, state.mob_runtime}, state}
       module_disabled?(state, :mobs) -> {:reply, {:error, :module_disabled}, state}
       true -> {:reply, {:error, :invalid_state}, state}
@@ -598,14 +592,20 @@ defmodule SceneServer.Movement.Scene do
     end
   end
 
-  def handle_call(:burst_candidates, _, state) do
+  def handle_call(request, _, state) when request in [:burst_candidates, :projectile_targets] do
     members =
       state.characters
       |> Map.values()
       |> Enum.sort_by(& &1.id)
       |> Enum.map(&{&1.player, &1.epoch})
 
-    {:reply, {:members, members, state.mob_runtime}, state}
+    if request == :projectile_targets do
+      {:reply,
+       {:members, members, state.mob_runtime,
+        Vehicles.projectile_targets(state.vehicles, state.scene_id)}, state}
+    else
+      {:reply, {:members, members, state.mob_runtime}, state}
+    end
   end
 
   def handle_call({:character_owner, cid}, _, state) do
@@ -765,7 +765,7 @@ defmodule SceneServer.Movement.Scene do
     if module_disabled?(state, :vehicles) do
       {:reply, {:error, :module_disabled}, state}
     else
-      case Vehicles.import_vehicle(state.vehicles, snapshot) do
+      case Vehicles.import_vehicle(state.vehicles, snapshot, Clock.step_time_us(state, state.tick+1)) do
         {:ok, entry, vehicles} ->
           {:reply, {:ok, entry.id}, broadcast_vehicle(%{state | vehicles: vehicles}, entry.id)}
 
@@ -1982,7 +1982,7 @@ defmodule SceneServer.Movement.Scene do
         # 一个在途步和一个最新待处理步。慢查询不向 Runtime 邮箱累积快照。
         step =
           {:scene_tick, state.tick, div(state.tick * 1000, 60), updates.revision, players,
-           mob_weather(state)}
+           mob_weather(state), Clock.step_time_us(state, state.tick + 1)}
 
         if state.mob_busy do
           %{state | mob_pending: step}
@@ -2191,9 +2191,9 @@ defmodule SceneServer.Movement.Scene do
       nil ->
         state
 
-      {:scene_tick, tick, now, revision, players, weather} ->
+      {:scene_tick, tick, now, revision, players, weather, us} ->
         remaining = Enum.reject(players, &(&1.player_pid == c.player))
-        %{state | mob_pending: {:scene_tick, tick, now, revision, remaining, weather}}
+        %{state | mob_pending: {:scene_tick, tick, now, revision, remaining, weather, us}}
     end
   end
 
@@ -2210,19 +2210,46 @@ defmodule SceneServer.Movement.Scene do
 
     result =
       case request.action_kind do
-        0 -> Vehicles.spawn(v, cid, request.target_id, pos, state.vehicle_opts)
-        1 -> Vehicles.board(v, cid, id, pos)
-        2 -> Vehicles.disembark(v, cid, id)
-        3 -> Vehicles.claim_station(v, cid, id, request.target_id)
-        4 -> Vehicles.release_station(v, cid, id, request.target_id)
-        5 -> Vehicles.helm_intent(v, cid, id, request)
-        6 -> Vehicles.set_channel(v, cid, id, request)
-        7 -> Vehicles.despawn(v, cid, id)
+        0 ->
+          Vehicles.spawn(
+            v,
+            cid,
+            request.target_id,
+            pos,
+            state.vehicle_opts,
+            Clock.step_time_us(state, state.tick + 1)
+          )
+
+        1 ->
+          Vehicles.board(v, cid, id, pos)
+
+        2 ->
+          Vehicles.disembark(v, cid, id)
+
+        3 ->
+          Vehicles.claim_station(v, cid, id, request.target_id)
+
+        4 ->
+          Vehicles.release_station(v, cid, id, request.target_id)
+
+        5 ->
+          Vehicles.helm_intent(v, cid, id, request)
+
+        6 ->
+          Vehicles.set_channel(v, cid, id, request)
+
+        7 ->
+          Vehicles.despawn(v, cid, id)
       end
 
     case result do
       {:ok, point, vehicles} when request.action_kind == 2 ->
-        send(c.player, {:vehicle_pose, state.tick + 1, point.position_m, point.velocity_m_s, 0})
+        send(
+          c.player,
+          {:vehicle_pose, state.tick + 1, point.position_m, point.position_m, point.velocity_m_s,
+           0}
+        )
+
         {:reply, {:ok, id}, broadcast_vehicle(%{state | vehicles: vehicles}, id)}
 
       {:ok, _, vehicles} when request.action_kind == 7 ->
@@ -2254,7 +2281,13 @@ defmodule SceneServer.Movement.Scene do
   end
 
   defp step_vehicles(state) do
-    vehicles = Vehicles.step(state.vehicles, %{})
+    vehicles =
+      Vehicles.step(
+        state.vehicles,
+        Clock.step_time_us(state, state.tick),
+        Clock.step_time_us(state, state.tick + 1)
+      )
+
     players = Map.new(state.characters, fn {_, c} -> {c.id, c.player} end)
 
     Enum.reduce(vehicles.entries, %{state | vehicles: vehicles}, fn {id, entry}, acc ->
@@ -2262,7 +2295,8 @@ defmodule SceneServer.Movement.Scene do
       for p <- entry.vehicle.sim.state.passengers, player = players[Vehicles.rider_cid(p)] do
         send(
           player,
-          {:vehicle_pose, state.tick, p.world_pos, p.world_vel, if(p.grounded, do: 1, else: 0)}
+          {:vehicle_pose, state.tick, state.vehicles.entries[id].boarding[p.id], p.world_pos,
+           p.world_vel, if(p.grounded, do: 1, else: 0)}
         )
       end
 

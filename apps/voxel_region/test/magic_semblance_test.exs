@@ -178,4 +178,33 @@ defmodule VoxelRegion.MagicSemblanceTest do
     assert_in_delta ball_area, 0.09 * :math.pi() / 4, 1.0e-15
     assert_in_delta Semblance.surface(ball), 4 * :math.pi() * 0.0225, 1.0e-15
   end
+
+  @tag :slice4
+  test "横移胶囊相对首触、迟到与球体下半球" do
+    a = {0, 0, 0}
+    b = {2, 0, 0}
+    p = %{radius: 0.0, half_height: 0.4}
+    assert {:ok, t} = Semblance.segment_moving_capsule(a, b, 0.0, {1, 0, -0.75}, {1, 0, 0.75}, p)
+    assert_in_delta t, 0.5, 1.0e-8
+    assert :miss = Semblance.segment_moving_capsule(a, b, 0.0, {1, 0, -1.5}, {1, 0, 0}, p)
+
+    assert {:ok, t} =
+             Semblance.segment_moving_sphere(a, b, 0.1, {1, 0.15, -0.75}, {1, 0.15, 0.75}, 0.15)
+
+    assert_in_delta t, 0.42, 1.0e-9
+  end
+
+  @tag :slice4
+  test "球心擦过石柱棱与空角，点弹沿中心线" do
+    at = fn {x, y, z}, s -> {if(x in 0..7 and y in 0..7 and z in 0..7, do: :stone), s} end
+    cast = fn _, _, _, s -> {nil, s} end
+    sweep = fn y, z, r -> Semblance.segment_sphere({-1, y, z}, {1, y, z}, r, nil, at, cast) end
+    assert {{t, {x, _, _}, :stone}, nil} = sweep.(0.5, -0.1, 0.25)
+    assert_in_delta x, -:math.sqrt(0.25 * 0.25 - 0.01), 1.0e-9
+    assert_in_delta t, (1 + x) / 2, 1.0e-9
+    assert {nil, nil} = sweep.(0.5, -0.30, 0.25)
+    assert {nil, nil} = sweep.(-0.156, -0.208, 0.25)
+    assert {nil, nil} = sweep.(0.5, -0.1, 0.0)
+  end
+
 end

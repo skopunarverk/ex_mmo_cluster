@@ -1744,10 +1744,13 @@ defmodule VoxelRegion.World do
           # 缓存容量由Cache维护；二进制GC阈值沿用VM策略，不由缓存预算抬高回收下限。
           account_mode = CasterAccount.mode(world_profile)
 
+          clock = Keyword.get(opts, :clock, {Clock, nil})
+          server_clock = Keyword.get(opts, :server_clock, {MmoContracts.ServerTime, nil})
           state = %{
-            clock: Keyword.get(opts, :clock, {Clock, nil}),
+            clock: clock,
             # 发给客户端的施放／拟态时刻与 Scene 移动时间回复同一条线（MmoContracts.ServerTime）；测试可注入单调时钟。
-            server_clock: Keyword.get(opts, :server_clock, {MmoContracts.ServerTime, nil}),
+            server_clock: server_clock,
+            mechanism_epoch_us: MmoContracts.ServerTime.server_us(server_clock) - 1000 * Clock.monotonic(%{clock: clock}),
             circuit_component_limit: VoxelRegion.World.CircuitAdmission.configure(opts),
             world_profile: world_profile,
             world_id:

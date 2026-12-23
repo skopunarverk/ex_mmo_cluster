@@ -279,6 +279,7 @@ defmodule VoxelRegion.MomentumMagicWiringBatch1cTest do
         tissue_c_j_per_k: 2000.0,
         profile: %{mass_kg: 74.4, radius: 0.35, half_height: 0.9}
       },
+      impact_time_us: 1_100_000,
       sampled_us: 1_100_000
     }
 

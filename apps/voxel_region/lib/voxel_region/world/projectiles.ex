@@ -23,14 +23,14 @@ defmodule VoxelRegion.World.Projectiles do
     participant T as 异步采样任务
     participant B as 采样后端（WorldServer.Movement.Projectile）
     W->>T: poll：飞行体（t0、已推进时长、弹道）与冻结交付
-    T->>B: ends_on_contact 且施法者是 Player：采当前人物（Harm 判定点 1）
+    T->>B: 物理弹采样船体，有伤害来源才采人物（Harm 判定点 1）
     B-->>T: {:sample, 墙钟时长, 施法者, 命中人物 | nil, 采样时刻}；冻结交付 → Player 接纳（判定点 2）
     T-->>W: {任务引用, 结果}（过页闸：弦段两端的页先驻留）
     W->>W: accept：逐弦段求地形（含可读范围检查）→ 最早的 人物 / 地形 / 越界
     W->>W: Structures.land / hit_body / dissipate / deliver（投射物提交点，一笔事务）
   ```
 
-  - 同一时刻只有一个任务；没有后端或不需要采样的飞行体在任务里只读服务器时间线求墙钟时长。地形与人物沿同一组 0.05 s
+  - 同一时刻只有一个任务；没有后端的飞行体或波包在任务里只读服务器时间线求墙钟时长。地形与人物沿同一组 0.05 s
     弦段（`Magic.Semblance.flight_segments/2`）。没有接触的拍只改内存里的飞行进度（随下一笔带 `thermal` 的事务落盘），
     不发事务：客户端在飞行位置位时按 t0、初速自行外推。
   - 积压达 mid/hard 或模拟装页失败时不开始新的拍（与热、液体同一冻结语义）。
@@ -50,7 +50,7 @@ defmodule VoxelRegion.World.Projectiles do
   require Logger
   alias VoxelRegion.Damage
   alias VoxelRegion.Magic.Semblance
-  alias VoxelRegion.World.{Clock, HeatCommit, PageLoad, Pages, Structures, Supply}
+  alias VoxelRegion.World.{Clock, HeatCommit, Mechanisms, PageLoad, Pages, Structures, Supply}
   import VoxelRegion.World.Canonical, only: [decoded: 3, region_of: 1]
 
   # 投射物拍（ms）：设计 §5.4“投射物拍（50 ms）”。
@@ -75,7 +75,7 @@ defmodule VoxelRegion.World.Projectiles do
         (state.projectile_backend != nil and Structures.deliveries(state) != [])
 
   @doc """
-  开始一轮采样（异步任务）：需要人物采样的飞行体与冻结交付交给后端，其余飞行体只读服务器时间线。任务结果经页闸回到
+  开始一轮采样（异步任务）：物理飞行体由后端统一采样船体，有来源才采人物。波包独立读取服务器时间线。任务结果经页闸回到
   `accept/2`。已有任务在途时不重叠。
   """
   def poll(%{projectile_task: nil} = state) do
@@ -84,7 +84,7 @@ defmodule VoxelRegion.World.Projectiles do
 
     {sampled, local} =
       Enum.split_with(Structures.flights(state), fn {_, e} ->
-        backend != nil and e.body.flight != nil and e.body.flight.source != nil
+        backend != nil and not is_map_key(e.body, :infowave)
       end)
 
     delivered = if backend, do: Structures.deliveries(state), else: []
@@ -92,11 +92,13 @@ defmodule VoxelRegion.World.Projectiles do
     if sampled == [] and local == [] and delivered == [] do
       state
     else
+      now = MmoContracts.ServerTime.server_us(clock)
+
       shots =
-        for({id, e} <- sampled, do: {id, shot(e.body)}) ++
+        for({id, e} <- sampled, do: {id, shot(state, e.body, now)}) ++
           for({id, e} <- delivered, do: {id, delivery_shot(e)})
 
-      local = for {id, e} <- local, do: {id, shot(e.body)}
+      local = for {id, e} <- local, do: {id, shot(state, e.body, now)}
 
       task =
         Task.async(fn ->
@@ -110,12 +112,18 @@ defmodule VoxelRegion.World.Projectiles do
   def poll(state), do: state
 
   # 交给后端的飞行体：v2 结构形状（施法者身份、弹道、已推进时长、无质量位、扫掠半径取包围盒最大半尺寸）。
-  defp shot(%{flight: nil, infowave: _}), do: %{age_s: :decoding}
+  defp shot(_state, %{flight: nil, infowave: _}, _now), do: %{age_s: :decoding}
 
-  defp shot(body) do
+  defp shot(_state, %{flight: f, infowave: _, t0_us: t}, _now),
+    do: %{age_s: f.age_s, t0_us: t, mech_end_us: :infinity}
+
+  defp shot(state, body, now) do
+    from = body.t0_us + round(body.flight.age_s * 1.0e6)
+
     %{
-      projectile_source:
-        body.flight.source && Map.put(body.flight.source, :combat_scope, body.combat_scope),
+      mech_end_us: Mechanisms.projectile_limit(state, from, now),
+      piercing: piercing?(body),
+      projectile_source: body.flight.source && Map.put(body.flight.source, :combat_scope, body.combat_scope),
       track_target: Map.get(body.flight, :track_target),
       origin: body.origin,
       velocity: body.velocity,
@@ -125,6 +133,8 @@ defmodule VoxelRegion.World.Projectiles do
       radius_m: body.half |> Tuple.to_list() |> Enum.max()
     }
   end
+
+  defp piercing?(body), do: :conduct in body.coupling and is_number(body.mass_g) and body.mass_g > 0
 
   defp delivery_shot(%{body: body, delivery: d}),
     do: %{age_s: body.flight_s, impact_delivery: receipt(d)}
@@ -138,7 +148,7 @@ defmodule VoxelRegion.World.Projectiles do
         mech_j = Map.get(d, :mech_loss_j, 0.0)
 
         base
-        |> Map.merge(%{impulse_ns: j, source_kind: 2, impact_time_us: d.sampled_us})
+        |> Map.merge(%{impulse_ns: j, source_kind: 2, impact_time_us: d.impact_time_us})
         |> then(fn m ->
           if mech_j > 0.0,
             do: Map.put(m, :mechanical, %{energy_j: mech_j, contact_kind: :blunt, part: :torso}),
@@ -150,14 +160,14 @@ defmodule VoxelRegion.World.Projectiles do
     end
   end
 
-  # 不采样人物的飞行体：只求墙钟时长（服务器时间线，`MmoContracts.ServerTime`），不早于已推进的时长。
+  # 无后端的物理弹受机构实步限制，波包只求墙钟时长（服务器时间线，`MmoContracts.ServerTime`），不早于已推进的时长。
   defp local_results(shots, clock) do
     now = MmoContracts.ServerTime.server_us(clock)
 
     for {id, s} <- shots do
       case s.age_s do
         :decoding -> {id, :decoding, {:decode, now}}
-        age -> {id, age, {:sample, max(age, (now - s.t0_us) / 1.0e6), nil, nil, now}}
+        age -> {id, age, {:sample, max(age, (min(now, s.mech_end_us) - s.t0_us) / 1.0e6), nil, nil, now}}
       end
     end
   end
@@ -201,7 +211,13 @@ defmodule VoxelRegion.World.Projectiles do
             state
 
           match?(%{flight: %{age_s: ^from}}, entry.body) ->
-            flown(state, id, entry.body, result, absorbers)
+            # 任务过页闸期间机构历史可能已退休。此时整段停裁，不复用旧命中比例。
+            {:ok,age} = sample_age(result)
+            start = entry.body.t0_us + round(from * 1.0e6)
+            stop = entry.body.t0_us + round(age * 1.0e6)
+            if stop > start and Mechanisms.projectile_limit(state,start,stop) == stop,
+              do: flown(state,id,entry.body,result,absorbers),
+              else: state
 
           true ->
             state
@@ -257,7 +273,8 @@ defmodule VoxelRegion.World.Projectiles do
 
   defp flown(state, id, body, {:sample, age, actor, hit, sampled_us, candidates}, absorbers) do
     from = body.flight.age_s
-    # C7 (#16)：一次裁决开始统一取一次位姿时间，贯穿初段、余程候选几何、受击规则、释放爆心与护盾遮挡快照。
+    through_us = body.t0_us + round(age * 1.0e6)
+    # 受击规则和释放共用提交时刻，几何只读各弦自己的时间窗。
     pose_now_us = MmoContracts.ServerTime.server_us(state.server_clock)
 
     segments =
@@ -266,14 +283,15 @@ defmodule VoxelRegion.World.Projectiles do
         age
       )
 
-    {terrain, state} = walk(segments, body.half, state)
+    {terrain, state} = walk(segments, body, state)
 
     # 动量切片 3b（C3 结构 ↔ 结构）：沿同一组弦段求与开启 `cpl.contact` 运行中结构的最早接触。
     shield_hit =
       Structures.walk_structures(
         segments,
         body.half,
-        Structures.contact_targets(state, id, MapSet.new(), pose_now_us)
+        Structures.contact_targets(state, id, MapSet.new(), pose_now_us),
+        body.t0_us
       )
 
     person =
@@ -299,16 +317,22 @@ defmodule VoxelRegion.World.Projectiles do
       Supply.projectile(state, id, segments, stop, sampled_us, absorbers)
 
     case earliest do
+      {:person, {t, %{kind: :vehicle} = hull}} ->
+        {state, t_eff, _, damp_extra} = pre_contact_viscous(state, id, from, t, age, through_us, pose_now_us)
+        {state, extra} = Structures.land(state, id, t_eff, hull.impact_point, :vehicle, pose_now_us)
+        commit({state, merge_viscous_extra(damp_extra, extra)})
+
       {:person, {t, target}} ->
         {state, t_eff, _rem_age, damp_extra} =
-          pre_contact_viscous(state, id, from, t, age, sampled_us, pose_now_us)
+          pre_contact_viscous(state, id, from, t, age, through_us, pose_now_us)
 
-        point = Semblance.position(body.origin, body.velocity, t, body.massless)
+        point = target.impact_point
 
         {state, hit_extra} =
           Structures.hit_body(state, id, t_eff, point, %{
             actor: actor,
             target: target,
+            impact_time_us: target.impact_time_us,
             sampled_us: sampled_us,
             pose_now_us: pose_now_us
           })
@@ -317,14 +341,15 @@ defmodule VoxelRegion.World.Projectiles do
 
       {:structure, t, target_id, point, normal} ->
         {state, t_eff, rem_age, damp_extra} =
-          pre_contact_viscous(state, id, from, t, age, sampled_us, pose_now_us)
+          pre_contact_viscous(state, id, from, t, age, through_us, pose_now_us)
 
         {state, hit_extra} =
-          if :conduct in body.coupling and is_number(body.mass_g) and body.mass_g > 0 do
+          if piercing?(body) do
             Structures.pierce_structure(state, id, target_id, t_eff, point, normal, rem_age, %{
               actor: actor,
               hit: hit,
               candidates: candidates,
+              through_us: through_us,
               sampled_us: sampled_us,
               pose_now_us: pose_now_us
             })
@@ -336,14 +361,15 @@ defmodule VoxelRegion.World.Projectiles do
 
       {:terrain, t, point, target} ->
         {state, t_eff, rem_age, damp_extra} =
-          pre_contact_viscous(state, id, from, t, age, sampled_us, pose_now_us)
+          pre_contact_viscous(state, id, from, t, age, through_us, pose_now_us)
 
         {state, hit_extra} =
-          if :conduct in body.coupling and is_number(body.mass_g) and body.mass_g > 0 do
+          if target != :mechanism and piercing?(body) do
             Structures.pierce_terrain(state, id, t_eff, point, target, rem_age, %{
               actor: actor,
               hit: hit,
               candidates: candidates,
+              through_us: through_us,
               sampled_us: sampled_us,
               pose_now_us: pose_now_us
             })
@@ -369,11 +395,11 @@ defmodule VoxelRegion.World.Projectiles do
                id,
                age,
                dt,
-               sampled_us,
+               through_us,
                pose_now_us
              ) do
           {next_state, damp_extra, true} ->
-            case Structures.apply_homing_steering(next_state, id, 0.0, dt, sampled_us, candidates) do
+            case Structures.apply_homing_steering(next_state, id, 0.0, dt, through_us, candidates) do
               {steered_state, steer_extra, true} ->
                 commit({steered_state, merge_viscous_extra(damp_extra, steer_extra)})
 
@@ -382,7 +408,7 @@ defmodule VoxelRegion.World.Projectiles do
             end
 
           {next_state, _extra, false} ->
-            case Structures.apply_homing_steering(next_state, id, age, dt, sampled_us, candidates) do
+            case Structures.apply_homing_steering(next_state, id, age, dt, through_us, candidates) do
               {steered_state, steer_extra, true} ->
                 commit({steered_state, steer_extra})
 
@@ -429,7 +455,7 @@ defmodule VoxelRegion.World.Projectiles do
     body = entry.body
     now_us = MmoContracts.ServerTime.server_us(state.server_clock)
 
-    if :conduct in body.coupling and is_number(body.mass_g) and body.mass_g > 0 do
+    if piercing?(body) do
       sampled_body = Structures.sampled(%{body | contact: nil, flight: %{age_s: 0.0, source: nil}}, actor)
 
       state =
@@ -506,30 +532,33 @@ defmodule VoxelRegion.World.Projectiles do
     end
   end
 
-  # 逐弦段：先确认可读，再求 canonical 首接触。返回 {{:terrain, t, 中心落点, 目标} | {:domain, t, 原因} | nil, state}。
-  defp walk([], _half, state), do: {nil, state}
+  @doc "初段和穿甲余程共用可读域及实占用扫掠；余程排除本次已击穿格。"
+  def walk(segments, body, state, broken \\ MapSet.new())
+  def walk([], _body, state, _broken), do: {nil, state}
 
-  defp walk([{t0, t1, a, b} | rest], half, state) do
-    case readable(state, a, b) do
+  def walk([{t0, t1, a, b} | rest], body, state, broken) do
+    radius = terrain_radius(body)
+
+    case readable_regions(state, Semblance.sphere_regions(a, b, radius)) do
       {:error, reason, state} ->
         {{:domain, t0, reason}, state}
 
       {:ok, state} ->
-        case Semblance.segment(a, b, half, state, &Structures.cast/4) do
-          {nil, state} ->
-            walk(rest, half, state)
+        shape = if body.shape == 0, do: radius, else: body.half
+        mechanism = Mechanisms.projectile_contact(state,{t0,t1,a,b},shape,body.t0_us)
+        {hit, state} = Structures.sweep(a,b,shape,state,broken)
 
-          {{fraction, point, target}, state} ->
-            {{:terrain, t0 + (t1 - t0) * fraction, point, target}, state}
+        case hit do
+          nil when mechanism == nil -> walk(rest, body, state, broken)
+          nil -> {mechanism, state}
+          {f, _, _} when mechanism != nil and elem(mechanism, 1) < t0 + (t1 - t0) * f -> {mechanism, state}
+          {f, point, target} -> {{:terrain, t0 + (t1 - t0) * f, point, target}, state}
         end
     end
   end
 
-  @doc """
-  一段弦 a → b 穿过的 L0 页都能读出 canonical（区域基底或 baseline 源）：`{:ok, state}` 或
-  `{:error, {region, 原因}, state}`。飞行驱动每段求交前与施放时的弹道预测（`Structures.predict_cast/5`）共用这一判定。
-  """
-  def readable(state, a, b), do: readable_regions(state, Damage.segment_regions(a, b))
+  defp terrain_radius(%{shape: 0, half: {r, _, _}}), do: r
+  defp terrain_radius(_), do: 0
 
   @doc "按走廊顺序读取 L0 页，遇到不可读页立即返回区域与原因。"
   def readable_regions(state, regions) do
@@ -557,7 +586,7 @@ defmodule VoxelRegion.World.Projectiles do
   @doc """
   读取闭包的飞行走廊（魔法 v2 切片 5b）：`Structures.flight_plan/5` 的计划 → 精确 L0 页键。对每个出发点按
   `Magic.Semblance.flight_segments/2` 切出 0 … 预计飞行时长 T 的弦段，单起点沿弦枚举，多起点取同一时段的局部包围范围，
-  全部合并。弹道预测（`readable/3`）只读 L0 canonical，不写粗层也不读邻页 ring，因此不附带 L1–L5 粗层祖页。
+  全部合并。弹道预测（`readable_regions/2`）只读 L0 canonical，不写粗层也不读邻页 ring，因此不附带 L1–L5 粗层祖页。
   T 由报价推导（`Structures.flight_horizon_s/4`），与施放时预测同一上界；T 之后的飞行由本模块的页闸按段装入，
   读不出 canonical 时按显式规则散解，所以走廊不必覆盖整个飞行。
   """
@@ -647,7 +676,7 @@ defmodule VoxelRegion.World.Projectiles do
           massless: body.massless
         },
         {_, _, a, b} <- Semblance.flight_segments(shot, age),
-        region <- Damage.segment_regions(a, b),
+        region <- Semblance.sphere_regions(a, b, terrain_radius(body)),
         uniq: true,
         do: {0, region}
   end
@@ -701,7 +730,7 @@ defmodule VoxelRegion.World.Projectiles do
           target_through_s: target,
           lag_s: target - elapsed,
           wait_reason: reason,
-          sampled: body.flight != nil and body.flight.source != nil
+          sampled: body.flight != nil and not is_map_key(body,:infowave) and state.projectile_backend != nil
         }
       end
 

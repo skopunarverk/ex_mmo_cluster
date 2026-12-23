@@ -39,8 +39,8 @@ defmodule WorldServer.Movement.ProjectileWiringTest do
     end
 
     @impl true
-    def handle_call(:burst_candidates, _from, {players, _} = state) do
-      {:reply, {:members, Enum.map(players, &{&1, 1}), nil}, state}
+    def handle_call(:projectile_targets, _from, {players, _} = state) do
+      {:reply, {:members, Enum.map(players, &{&1, 1}), nil, []}, state}
     end
 
     @impl true
@@ -60,7 +60,12 @@ defmodule WorldServer.Movement.ProjectileWiringTest do
   end
 
   defp player_ctx(id, scene_id, pos, opts \\ []) do
+    start = MmoContracts.ServerTime.server_us({FixedClock, 1_000_000})
+
     %{
+      valid_from_us: start,
+      reach_mps: 60.0,
+      trajectory: [{start, start + 500_000, pos, pos}],
       id: id,
       identity: %{scene_id: scene_id, session_epoch: 1},
       life_generation: Keyword.get(opts, :life_generation, 1),
@@ -230,5 +235,177 @@ defmodule WorldServer.Movement.ProjectileWiringTest do
 
     candidates = Projectile.burst_candidates()
     assert Enum.map(candidates, & &1.id) == [31]
+  end
+
+  defp crossing(contexts, attrs \\ %{}) do
+    players = for c <- contexts, do: start_supervised!({FakePlayer, c}, id: c.id)
+    scene = start_supervised!({FakeScene, {players, self()}})
+
+    Application.put_env(:world_server, :movement_routes, %{
+      1 => %{scene_ref: scene, world_ref: self()}
+    })
+
+    shot = %{
+      projectile_source: %{kind: :world, cid: 0, identity: nil, position: {2, 5, 5}},
+      origin: {2, 5, 5},
+      velocity: {40, 0, 0},
+      t0_us: MmoContracts.ServerTime.server_us({FixedClock, 1_000_000}),
+      age_s: 0.0,
+      massless: true,
+      radius_m: 0.0
+    }
+
+    {duration, attrs} = Map.pop(attrs, :duration_us, 50_000)
+
+    [{_, _, sample}] =
+      Projectile.poll([{1, Map.merge(shot, attrs)}], {FixedClock, 1_000_000 + duration})
+
+    sample
+  end
+
+  defp transverse(z0, z1) do
+    t = MmoContracts.ServerTime.server_us({FixedClock, 1_000_000})
+
+    player_ctx(21, 1, {3, 5, z1})
+    |> Map.merge(%{
+      profile: %{radius: 0.0, half_height: 0.4},
+      trajectory: [{t, t + 50_000, {3, 5, z0}, {3, 5, z1}}]
+    })
+  end
+
+  @tag :slice4
+  test "30 m/s 横移目标两端均错过，在 25 ms 相遇" do
+    assert {:sample, _, _, {frac, target}, sampled, _} = crossing([transverse(4.25, 5.75)])
+    assert_in_delta frac, 0.5, 1.0e-8
+    assert target.impact_time_us == sampled - 25_000
+  end
+
+  @tag :slice4
+  test "目标 50 ms 才到达弹丸已经飞过的位置" do
+    assert {:sample, _, _, nil, _, _} = crossing([transverse(3.5, 5.0)])
+  end
+
+  @tag :slice4
+  test "移动船体先于人物拦截" do
+    hull =
+      Map.merge(transverse(4.25, 5.75), %{
+        kind: :vehicle,
+        id: {:vehicle, 1, 1, 0},
+        radius_m: 0.25
+      })
+
+    assert {:sample, _, _, {frac, %{kind: :vehicle}}, _, _} =
+             crossing([hull, player_ctx(20, 1, {3.6, 5, 5})])
+
+    assert_in_delta frac, 0.4, 1.0e-8
+  end
+
+  @tag :slice4
+  test "目标实步只覆盖前半段时不消费尚未确认的尾段" do
+    target = transverse(4.25, 4.625)
+    [{t, _, a, b}] = target.trajectory
+    target = %{target | trajectory: [{t, t + 25_000, a, b}]}
+    assert {:sample, age, _, nil, _, _} = crossing([target])
+    assert_in_delta age, 0.025, 1.0e-9
+  end
+
+  @tag :slice4
+  test "瞬移越过弹道后，清空的历史不会留下百米连线" do
+    c = transverse(-45, 55)
+    target = %{c | trajectory: [], valid_from_us: c.valid_from_us + 25_000}
+    assert {:sample, _, _, nil, _, _} = crossing([target])
+  end
+
+  @tag :fix4
+  test "首次生效在弹道结束，禁止回填旧弦" do
+    c = transverse(5, 5)
+
+    assert {:sample, 0.05, _, nil, _, []} =
+             crossing([%{c | valid_from_us: c.valid_from_us + 50_000, trajectory: []}])
+  end
+
+  @tag :fix4
+  test "跨步缺口只能推进到前一实步末端" do
+    c = transverse(5, 5)
+    t = c.valid_from_us
+    p = c.position
+    c = %{c | trajectory: [{t + 40_000, t + 50_000, p, p}, {t, t + 10_000, p, p}]}
+    assert {:sample, 0.01, _, nil, _, _} = crossing([c])
+  end
+
+  @tag :fix4
+  test "有界可达域排除远处滞后的目标" do
+    c = player_ctx(22, 1, {90, 5, 90})
+    t = c.valid_from_us
+
+    assert {:sample, 0.05, _, nil, _, []} =
+             crossing([
+               %{
+                 c
+                 | valid_from_us: t - 10_000,
+                   trajectory: [{t - 10_000, t, c.position, c.position}]
+               }
+             ])
+  end
+
+  @tag :fix4
+  test "穿甲降速后才相交的候选仍在" do
+    c = player_ctx(22, 1, {2.85, 5, 5})
+    t = c.valid_from_us
+
+    c = %{
+      c
+      | profile: %{half_height: 0.1, radius: 0.1},
+        trajectory: [
+          {t + 33_333, t + 50_000, {2.85, 5, 4.5}, c.position},
+          {t, t + 33_333, {2.85, 5, 3.5}, {2.85, 5, 4.5}}
+        ]
+    }
+
+    assert {:sample, 0.05, _, nil, _, [%{id: 22}]} = crossing([c], %{piercing: true})
+  end
+
+  @tag :fix4
+  test "接触速度取自相交实步" do
+    assert {:sample, _, _, {_, hit}, _, _} = crossing([transverse(4.25, 5.75)])
+    assert_in_delta elem(hit.velocity, 2), 30, 1.0e-8
+  end
+
+  @tag :fix4
+  test "无人物伤害来源的普通弹仍受船体阻挡" do
+    hull =
+      Map.merge(transverse(4.25, 5.75), %{
+        kind: :vehicle,
+        id: {:vehicle, 1, 1, 0},
+        radius_m: 0.25
+      })
+
+    assert {:sample, _, nil, {_, %{kind: :vehicle}}, _, [_]} =
+             crossing([hull, player_ctx(20, 1, {2.6, 5, 5})], %{projectile_source: nil})
+  end
+
+  @tag :fix4
+  test "追踪取共同截止位置，不替换同号异代目标" do
+    c = transverse(4, 6)
+    t = c.valid_from_us
+    c = %{c | position: {10, 5, 6}, trajectory: [{t, t + 50_000, {10, 5, 4}, {10, 5, 6}}]}
+    # 第二个目标位于尾段终点，已确认的前半段与它不相交，下一步无法排除。
+    limit = player_ctx(20, 1, {4, 5, 5})
+    limit = %{limit | trajectory: [{t, t + 25_000, limit.position, limit.position}]}
+    track = Map.take(c, [:id, :identity, :life_generation])
+    assert {:sample, 0.025, _, nil, _, eligible} = crossing([limit, c], %{track_target: track})
+    assert [%{id: 21, position: {_, _, z}}] = eligible
+    assert_in_delta z, 5.0, 1.0e-9
+    refute VoxelRegion.Magic.Semblance.tracked?(track, %{c | identity: %{scene_id: 2}})
+    refute VoxelRegion.Magic.Semblance.tracked?(track, %{c | life_generation: 2})
+  end
+
+  @tag :fix4
+  test "两秒积压依然保留远端目标在最大速度下到达前的安全前缀" do
+    c = player_ctx(22, 1, {90, 5, 90})
+    t = c.valid_from_us
+    c = %{c | valid_from_us: t - 10_000, trajectory: [{t - 10_000, t, c.position, c.position}]}
+    assert {:sample, age, _, nil, _, []} = crossing([c], %{duration_us: 2_000_000})
+    assert age > 1.0 and age < 2.0
   end
 end

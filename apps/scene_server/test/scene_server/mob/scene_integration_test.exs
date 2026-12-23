@@ -1101,7 +1101,7 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
 
         GenServer.cast(
           pid,
-          {:scene_tick, step * 6, step * 100, 1, [%{key: {20, 2, 1}, pos: {32.0, 1.0, 2.0}}]}
+          {:scene_tick, step * 6, step * 100, 1, [%{key: {20, 2, 1}, pos: {32.0, 1.0, 2.0}}], :local, div((step * 6) * 1_000_000, 60)}
         )
       end
 
@@ -1114,7 +1114,7 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
 
     GenServer.cast(
       pid,
-      {:scene_tick, 15007 * 6, 1_500_700, 1, [%{key: {20, 2, 1}, pos: {2.0, 1.0, 2.0}}]}
+      {:scene_tick, 15007 * 6, 1_500_700, 1, [%{key: {20, 2, 1}, pos: {2.0, 1.0, 2.0}}], :local, div((15007 * 6) * 1_000_000, 60)}
     )
 
     {:ok, v} = Runtime.observe_mob(pid, 1)
@@ -1765,7 +1765,7 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
     for tick <- [36, 42, 48] do
       GenServer.cast(
         pid,
-        {:scene_tick, tick, div(tick * 1000, 60), 1, [%{key: {20, 9, 1}, pos: actor.feet}]}
+        {:scene_tick, tick, div(tick * 1000, 60), 1, [%{key: {20, 9, 1}, pos: actor.feet}], :local, div((tick) * 1_000_000, 60)}
       )
 
       assert {:ok, %{current_target: {20, 9, 1}}} = Runtime.observe_mob(pid, 1)
@@ -1968,7 +1968,7 @@ defmodule SceneServer.Mob.SceneIntegrationTest do
         GenServer.cast(
           fresh,
           {:scene_tick, tick, div(tick * 1000, 60), 1,
-           [%{key: key, pos: foot, player_pid: player}]}
+           [%{key: key, pos: foot, player_pid: player}], :local, div((tick) * 1_000_000, 60)}
         )
       end
 

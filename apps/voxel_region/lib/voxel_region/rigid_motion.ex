@@ -43,6 +43,9 @@ defmodule VoxelRegion.RigidMotion do
 
   def point(_, _), do: raise(ArgumentError, "本地偏移必须是三维数值向量")
 
+  @doc "将世界点反变换为相对质心的本地坐标。"
+  def local_point(s, point), do: rotate(conjugate(orientation!(s)), sub(point,s.position_m))
+
   @doc "按已含重力的世界系载荷推进 dt_s。中点迭代未收敛时抛出 ArithmeticError。"
   @spec step(t(), props(), load(), number()) :: t()
   def step(s, props, %{force_n: force, torque_nm: torque}, dt_s)

@@ -17,7 +17,7 @@ defmodule VoxelRegion.World.Mechanisms do
     RefinedSlots
   }
 
-  alias VoxelRegion.Magic.{CouplingProgram, Structure}
+  alias VoxelRegion.Magic.{CouplingProgram, Structure, Semblance}
   alias VoxelRegion.World.{BodyAdmission, Canonical, Casting, Clock, Prefabs, Structures, Tools}
   alias MmoContracts.WorldProfile
   alias MmoContracts.Voxel.MechanismSnapshot
@@ -184,6 +184,12 @@ defmodule VoxelRegion.World.Mechanisms do
       orientation: o,
       order: order,
       descriptors: descriptors,
+      valid_from_us: MmoContracts.ServerTime.server_us(state.server_clock),
+      motion_frames: [],
+      extents: Map.new(descriptors,fn d ->
+        size = Enum.reduce(d.cells,0.0,fn c,b -> max(b,norm(sub(c.position_m,d.center_m))+c.size_m/2) end)
+        {Enum.at(order,d.part_index),{size,size,size}}
+      end),
       bill: bill,
       static: sim.fixed,
       revision: state.seq + 1,
@@ -583,9 +589,13 @@ defmodule VoxelRegion.World.Mechanisms do
 
   @doc "启动、写回或模拟装页恢复后重排唯一机构时钟。"
   def wake(%{mechanism_due: nil, mechanisms: live} = state) when map_size(live) > 0 do
-    due = Clock.monotonic(state) + @ms
+    now = Clock.monotonic(state)
+    # 无调度期间机构明确冻结。重启时即发布静止段，旧弹无需等待下一次积分。
+    start_us = state.mechanism_epoch_us + now * 1000
+    live = Map.new(live, fn {id, m} -> {id, still_until(m, start_us)} end)
+    due = now + @ms
     Clock.send_after(state, self(), {:mechanism_tick, due}, @ms)
-    %{state | mechanism_due: due}
+    %{state | mechanisms: live, mechanism_due: due}
   end
 
   def wake(state), do: state
@@ -602,11 +612,12 @@ defmodule VoxelRegion.World.Mechanisms do
   defp payment_due?(m), do: m.error == nil and rem(m.age + @ms, Structure.tick_ms()) == 0
 
   defp advance_all(state, due) do
+    through = state.mechanism_epoch_us + due * 1000
     state =
       case Enum.reduce_while(
              Enum.sort(state.mechanisms),
              {state, %{caster_energy: %{}}, false},
-             &advance/2
+             &advance(&1,&2,through)
            ) do
         {:error, id, reason} ->
           Logger.error("mechanism_supply_failed id=#{inspect(id)} reason=#{inspect(reason)}")
@@ -641,16 +652,16 @@ defmodule VoxelRegion.World.Mechanisms do
     end
   end
 
-  defp advance({id, m}, {world, txn, dirty}) do
+  defp advance({id, m}, {world, txn, dirty}, through) do
     {m, world} = refresh(world, id, m)
 
     if payment_due?(m) do
       case MechanismEnergy.supply(world, m, txn) do
         {:error, reason} -> {:halt, {:error, id, reason}}
-        {world, m, txn} -> {:cont, {put_in(world.mechanisms[id], step(id, power(m))), txn, true}}
+        {world, m, txn} -> {:cont, {put_in(world.mechanisms[id], step(id, power(m),through)), txn, true}}
       end
     else
-      {:cont, {put_in(world.mechanisms[id], step(id, m)), txn, dirty}}
+      {:cont, {put_in(world.mechanisms[id], step(id, m,through)), txn, dirty}}
     end
   end
 
@@ -701,17 +712,44 @@ defmodule VoxelRegion.World.Mechanisms do
     end
   end
 
-  defp step(_, %{error: error} = m) when error != nil, do: m
+  # 保留一个驱动结算周期的积分步及其前一段，让恢复后的旧弹能消费冻结区间。
+  defp history_size, do: div(Structure.tick_ms(), @ms) * @steps + 1
 
-  defp step(id, m) do
-    age = m.age + @ms
+  # 锚定后尚未到首步或停机冻结时，机构只在明确的静止区间内保持原位。
+  defp still_until(m, stop) do
+    start =
+      case m.motion_frames do
+        [] -> m.valid_from_us
+        [{_, last, _, _} | _] -> last
+      end
 
-    sim =
-      Enum.reduce(1..@steps, m.sim, fn _, s ->
-        CoupledMechanism.advance(s, @ms / 1000 / @steps, 0.8)
+    if start < stop do
+      %{
+        m
+        | motion_frames: [
+            {start, stop, m.sim.motions, m.sim.motions}
+            | Enum.take(m.motion_frames, history_size() - 1)
+          ]
+      }
+    else
+      m
+    end
+  end
+
+  defp step(_, %{error: error} = m, through) when error != nil, do: still_until(m, through)
+
+  defp step(id, m, through) do
+    dt = div(@ms * 1000, @steps)
+    m = if m.motion_frames == [], do: still_until(m, through - @ms * 1000), else: m
+
+    {sim, frames} =
+      Enum.reduce(1..@steps, {m.sim, Enum.take(m.motion_frames, history_size() - @steps)}, fn i, {s, frames} ->
+        next = CoupledMechanism.advance(s, @ms / 1000 / @steps, 0.8)
+        stop = through - (@steps - i) * dt
+        {next, [{stop - dt, stop, s.motions, next.motions} | frames]}
       end)
 
-    %{m | sim: sim, age: age}
+    %{m | sim: sim, age: m.age + @ms, motion_frames: frames}
   rescue
     e in [ArithmeticError, ArgumentError] ->
       Logger.error("mechanism_fault id=#{inspect(id)} reason=#{inspect(e)}")
@@ -1091,4 +1129,78 @@ defmodule VoxelRegion.World.Mechanisms do
       }
     end
   end
+
+  @doc "机构实步的共同截止点，出生前没有实体，过期历史显式停裁。"
+  def projectile_limit(state, from, stop) do
+    Enum.reduce(state.mechanisms, stop, fn {id, m}, limit ->
+      case Semblance.coverage(m.motion_frames, m.valid_from_us, from, limit) do
+        {:ok, t} ->
+          t
+
+        {:gap, t, next} ->
+          Logger.warning(
+            "projectile_history_gap mechanism=#{inspect(id)} from_us=#{t} next_us=#{next}"
+          )
+
+          t
+      end
+    end)
+  end
+
+  @doc "沿弹弦在活动件的局部系扫过实体格。固定格仍走 canonical。"
+  def projectile_contact(state, {t0, t1, a, b}, shape, origin_us) do
+    alias VoxelRegion.RigidMotion
+
+    hits =
+      for {_, m} <- state.mechanisms,
+          anchor = scale(m.anchor, 1 / @micro),
+          {start_us, stop_us, prev, next} <- m.motion_frames,
+          u0 = (start_us - origin_us) / 1.0e6,
+          u1 = (stop_us - origin_us) / 1.0e6,
+          lo = max(max(t0, u0), (m.valid_from_us - origin_us) / 1.0e6),
+          hi = min(t1, u1),
+          lo < hi,
+          id <- m.sim.dynamic,
+          body = m.sim.parts[id].body,
+          # 在每个 2.5 ms 刚体步内以相对弦近似旋转。先变换弹心，再裁到共同时间窗。
+          p =
+            RigidMotion.local_point(
+              prev[id],
+              sub(Semblance.interpolate(a, b, (u0 - t0) / (t1 - t0)), anchor)
+            ),
+          q =
+            RigidMotion.local_point(
+              next[id],
+              sub(Semblance.interpolate(a, b, (u1 - t0) / (t1 - t0)), anchor)
+            ),
+          start = Semblance.interpolate(p, q, (lo - u0) / (u1 - u0)),
+          stop = Semblance.interpolate(p, q, (hi - u0) / (u1 - u0)),
+          extent = m.extents[id],
+          Semblance.intersects?(
+            {start, stop},
+            {scale(extent, -1), extent},
+            if(is_number(shape), do: shape, else: norm(shape))
+          ),
+          cell <- body.cells,
+          cell.size_m > 0,
+          f = cell_contact(start, stop, shape, sub(cell.position_m, body.center_m), cell.size_m) do
+        t = lo + (hi - lo) * f
+        {:terrain, t, Semblance.interpolate(a, b, (t - t0) / (t1 - t0)), :mechanism}
+      end
+
+    Enum.min_by(hits, &elem(&1, 1), fn -> nil end)
+  end
+
+  defp cell_contact(a, b, r, center, w) when is_number(r),
+    do: Semblance.sphere_cell(a, b, r, center, w)
+
+  defp cell_contact(a, b, half, center, w) do
+    h = w / 2
+
+    case Semblance.segment_aabb(a, b, half, center, {h, h, h}) do
+      {f, _, _} -> f
+      nil -> nil
+    end
+  end
+
 end

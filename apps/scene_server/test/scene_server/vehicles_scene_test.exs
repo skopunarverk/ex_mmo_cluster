@@ -259,4 +259,29 @@ defmodule SceneServer.VehiclesSceneTest do
     assert {:ok, %{position_m: {0.5, 3.0, 0.5}, velocity_m_s: {+0.0, 2.0, 4.0}}, _} =
              Vehicles.disembark(v, 10, entry.id)
   end
+
+  @tag :slice4
+  test "真实步进发布船体球，瞬移后清空人物轨迹", ctx do
+    old = Application.get_env(:voxel_region, :gm_tools, false)
+    on_exit(fn -> Application.put_env(:voxel_region, :gm_tools, old) end)
+    Application.put_env(:voxel_region, :gm_tools, true)
+    who = identity(1)
+    p = player(ctx, who, 10)
+    assert {:ok, id} = act(ctx, who, 0, 0, "airship")
+    tick(ctx)
+    assert {:ok, targets} = Scene.projectile_targets(ctx.scene)
+
+    assert Enum.any?(targets, fn
+             %{kind: :vehicle, vehicle_id: ^id, trajectory: [{a, b, _, _}]} ->
+               (b - a) in 16666..16667
+
+             _ ->
+               false
+           end)
+
+    assert {:ok, %{trajectory: [_ | _]}} = Player.hit_context(p)
+    assert {:ok, _} = Player.gm_teleport(p, {24.0, 10.0, 2.0})
+    assert {:ok, %{trajectory: []}} = Player.hit_context(p)
+  end
+
 end

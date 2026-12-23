@@ -97,7 +97,7 @@ defmodule SceneServer.Mob.Phase3CombatTest do
       }
 
       for i <- 1..10 do
-        GenServer.cast(rt, {:scene_tick, i * 6, i * 100, 1, [quiet_player]})
+        GenServer.cast(rt, {:scene_tick, i * 6, i * 100, 1, [quiet_player], :local, div((i * 6) * 1_000_000, 60)})
         assert_receive {:mob_tick_done, ^rt}, 1_000
       end
 
@@ -107,7 +107,7 @@ defmodule SceneServer.Mob.Phase3CombatTest do
       running_player = %{quiet_player | noise_level: 1.0}
 
       for i <- 11..30 do
-        GenServer.cast(rt, {:scene_tick, i * 6, i * 100, 1, [running_player]})
+        GenServer.cast(rt, {:scene_tick, i * 6, i * 100, 1, [running_player], :local, div((i * 6) * 1_000_000, 60)})
         assert_receive {:mob_tick_done, ^rt}, 1_000
       end
 
@@ -305,13 +305,13 @@ defmodule SceneServer.Mob.Phase3CombatTest do
       :ok = Runtime.taunt(rt, boar_id, key, player.pos, 5_000)
 
       # 1) 起手前摇（开阔路径）
-      GenServer.cast(rt, {:scene_tick, 6, 100, 1, [player]})
+      GenServer.cast(rt, {:scene_tick, 6, 100, 1, [player], :local, div((6) * 1_000_000, 60)})
       assert_receive {:mob_tick_done, ^rt}, 1_000
       assert {:ok, %{attack: %{phase: :windup, name: :charge}}} = Runtime.observe_mob(rt, boar_id)
 
       # 2) 在释放拍前插入 x=4 的实心墙，触发撞墙 wild_impact_fn
       :sys.replace_state(rt, fn s -> put_in(s.env.grid_fn, wall_grid) end)
-      GenServer.cast(rt, {:scene_tick, 42, 700, 2, [player]})
+      GenServer.cast(rt, {:scene_tick, 42, 700, 2, [player], :local, div((42) * 1_000_000, 60)})
       assert_receive {:mob_tick_done, ^rt}, 1_000
 
       assert_receive {:wild_impact_called, ^boar_id, {4, 1, 0},
@@ -454,13 +454,13 @@ defmodule SceneServer.Mob.Phase3CombatTest do
 
       # 坦克先轻嘲拉怪（锁定 100ms），建立初始仇恨
       :ok = Runtime.taunt(rt, wolf_id, tank_key, tank.pos, 100)
-      GenServer.cast(rt, {:scene_tick, 6, 100, 1, [tank, healer]})
+      GenServer.cast(rt, {:scene_tick, 6, 100, 1, [tank, healer], :local, div((6) * 1_000_000, 60)})
       assert_receive {:mob_tick_done, ^rt}, 1_000
       assert {:ok, %{current_target: ^tank_key}} = Runtime.observe_mob(rt, wolf_id)
 
       # 队友对坦克施放高额有效救援促愈：治疗威胁立刻登顶，越过切换滞回窗后狼转向队友
       :ok = Runtime.apply_heal_event(rt, healer_key, tank_key, 200.0, healer.pos)
-      GenServer.cast(rt, {:scene_tick, 240, 4_000, 1, [tank, healer]})
+      GenServer.cast(rt, {:scene_tick, 240, 4_000, 1, [tank, healer], :local, div((240) * 1_000_000, 60)})
       assert_receive {:mob_tick_done, ^rt}, 1_000
 
       assert {:ok, %{current_target: ^healer_key, threat_top: [{^healer_key, _} | _]}} =

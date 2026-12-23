@@ -48,6 +48,8 @@ defmodule SceneServer.Movement.Player do
   ]
   # 随角色走、原样带到新 Player 的状态。加一个跨 Scene 保留的字段只改这里。
   @carried_fields [
+    :trajectory,
+    :valid_from_us,
     :pending_food,
     :active_buffs,
     :consumable_cooldowns,
@@ -406,6 +408,8 @@ defmodule SceneServer.Movement.Player do
         slots: nil,
         origin: nil,
         simulation_tick: 0,
+        trajectory: [],
+        valid_from_us: 0,
         simulation_revision: 0,
         tick: 0,
         physics_steps: 0,
@@ -806,6 +810,9 @@ defmodule SceneServer.Movement.Player do
         life_generation: state.life_generation,
         # 该确认位置对应的模拟 tick；只进 voxel_area_tool 观察日志。
         sim_tick: state.simulation_tick,
+        trajectory: state.trajectory,
+        valid_from_us: state.valid_from_us,
+        reach_mps: motion_bound(state.config.profile),
         velocity: state.state.velocity,
         profile: state.config.profile,
         status: state.body.status,
@@ -1149,6 +1156,8 @@ defmodule SceneServer.Movement.Player do
               %{
                 state
                 | state: spawned,
+                  trajectory: [],
+                  valid_from_us: Clock.step_time_us(state, state.tick + 1),
                   embedded: false
               }
               |> maybe_notify_embedded(state.embedded, :gm_teleport)
@@ -2015,10 +2024,10 @@ defmodule SceneServer.Movement.Player do
   end
 
   # 乘员位姿与公共时间线由同一 Scene 有序投递。输入槽等待时，不能拿未来拍覆盖旧拍。
-  def handle_info({:vehicle_pose, tick, pos, vel, grounded}, state) do
+  def handle_info({:vehicle_pose, tick, seat, pos, vel, grounded}, state) do
     if state.transfer == nil and state.failure == nil and tick > state.simulation_tick do
       pose = {pos, vel, grounded, 0, 0, 0, {0.0, 0.0, 0.0}}
-      {:noreply, put_in(state.vehicle_poses[tick], pose)}
+      {:noreply, put_in(state.vehicle_poses[tick], {seat, pose})}
     else
       {:noreply, state}
     end
@@ -2349,6 +2358,11 @@ defmodule SceneServer.Movement.Player do
 
     {{:ok, cut}, %{state | transfer: :sealed}}
   end
+
+  # 原生运动核每步位移上界含跨阶、吸附与皮肤余量。几何恢复与登船另起连续区间。
+  defp motion_bound(%{max_speed_mps: v,step_height: h,snap_distance: snap,skin: skin}),
+    do: v + 60 * (h + snap + 4 * skin)
+  defp motion_bound(_),do: nil
 
   defp combat_target(state) do
     %{
@@ -4009,6 +4023,8 @@ defmodule SceneServer.Movement.Player do
     %{
       state
       | body: Body.revive(),
+        valid_from_us: Clock.step_time_us(state, state.tick + 1),
+        trajectory: [],
         last_hostile_combat_tick: nil,
         detached_linger_until_tick: nil,
         body_repair: {0.0, 0.0},
@@ -4123,6 +4139,8 @@ defmodule SceneServer.Movement.Player do
     %{
       state
       | state: spawned,
+        valid_from_us: Clock.step_time_us(state, tick),
+        trajectory: [],
         embedded: false,
         revive: nil,
         relocate_to: nil,
@@ -4321,7 +4339,7 @@ defmodule SceneServer.Movement.Player do
           })
 
           step_time_us = Clock.step_time_us(state, tick)
-          {vehicle_pose, vehicle_poses} = Map.pop(state.vehicle_poses, tick)
+          {{seat, vehicle_pose}, vehicle_poses} = Map.pop(state.vehicle_poses, tick, {nil, nil})
 
           # 1b/K1：仅在角色首次跨入新碰撞版本（revision != prev_revision）时执行共享核纯几何有界恢复
           # （一并检查当前步 t0 时刻的运动学结构，仅静态无解才锁 Embedded）；
@@ -4406,9 +4424,17 @@ defmodule SceneServer.Movement.Player do
            _support_work_j, water_immersion, foot_surface_class, _structure_works,
            effective_pusher_slot, kinematic_pusher} = energy
 
+          # Native 和 UE 都以 tick 为步首。登船切点与几何推出只从新位置起步。
+          reset = recovered? or seat != nil
+          start = seat || if(recovered?, do: elem(pre_step_pod, 0), else: state.state.position)
+          segment = {step_time_us, Clock.step_time_us(state, tick + 1), start, next.position}
+          trajectory = if reset, do: [segment], else: [segment | Enum.take(state.trajectory, 11)]
+
           state = %{
             state
             | state: next,
+              trajectory: trajectory,
+              valid_from_us: if(reset, do: step_time_us, else: state.valid_from_us),
               embedded: next_embedded,
               vehicle_poses: vehicle_poses,
               recovery_checks: state.recovery_checks + if(recovery_checked?, do: 1, else: 0),
@@ -5005,6 +5031,14 @@ defmodule SceneServer.Movement.Player do
   defp private_ticks(state, tick) do
     next = state.tick + 1
 
+    state
+    |> install_prefix(next)
+    |> advance()
+    |> private_ticks(tick)
+  end
+
+  # 就绪的窗口和属性按 FIFO 立即交付，在同一模拟步继续消费已到尾段。
+  defp install_prefix(state, next) do
     {updates, events} =
       CollisionUpdates.consume(
         state.updates,
@@ -5017,12 +5051,8 @@ defmodule SceneServer.Movement.Player do
     {state, transactions} =
       Enum.reduce(events, {%{state | updates: updates}, []}, fn
         {:delta, delta, revision, _}, {s, output} ->
-          {s,
-           output ++
-             [
-               {Voxel.Codec.encode_transaction(delta.transaction) |> IO.iodata_to_binary(),
-                delta.transaction_seq, revision, delta.chunks, delta}
-             ]}
+          payload = Voxel.Codec.encode_transaction(delta.transaction) |> IO.iodata_to_binary()
+          {s, [{payload, delta.transaction_seq, revision, delta.chunks, delta} | output]}
 
         {:marker, :stream_window, snapshot}, {s, output} ->
           started = System.monotonic_time(:microsecond)
@@ -5053,17 +5083,22 @@ defmodule SceneServer.Movement.Player do
           })
 
           {s, relocation} = revive_spawn(s, window_domain(snapshot), next)
-          {s, output ++ relocation ++ [{:window, snapshot, updates.revision}]}
+          {s, [{:window, snapshot, updates.revision} | Enum.reverse(relocation, output)]}
 
         {:marker, :stream_properties, {projection, box}}, {s, output} ->
-          {s, output ++ [{:window_properties, projection, box}]}
+          {s, [{:window_properties, projection, box} | output]}
       end)
 
-    %{state | tick: next}
-    |> deliver_transactions(next, transactions)
-    |> advance()
-    |> resume_baseline(transactions)
-    |> private_ticks(tick)
+    transactions = Enum.reverse(transactions)
+
+    state =
+      %{state | tick: next}
+      |> deliver_transactions(next, transactions)
+      |> resume_baseline(transactions)
+
+    if transactions != [] and not :queue.is_empty(state.updates.queue),
+      do: install_prefix(state, next),
+      else: state
   end
 
   defp resume_baseline(%{baseline: :resuming} = state, transactions) do
@@ -5856,6 +5891,8 @@ defmodule SceneServer.Movement.Player do
             state = %{
               state
               | state: spawned,
+                trajectory: [],
+                valid_from_us: Clock.step_time_us(state, tick + 1),
                 simulation_tick: if(resume, do: state.simulation_tick, else: tick),
                 simulation_revision: updates.revision,
                 baseline: {snapshot.transaction_seq, updates.revision},

@@ -459,6 +459,7 @@ defmodule SceneServer.Mob.Field do
         do: {n, src, d}
   end
 
+  @escape_boost 1.25
   defp advance(f, players, env, now, dt) do
     # 纯值调用可传原始列表。Runtime 在接纳热源时已经建好索引。
     sources =
@@ -811,7 +812,7 @@ defmodule SceneServer.Mob.Field do
         goal != nil ->
           boost =
             cond do
-              action in [:return_home, :flee_threat, :flee_heat] -> 1.25
+              action in [:return_home, :flee_threat, :flee_heat] -> @escape_boost
               action == :idle_wander -> 0.38
               true -> 1.0
             end
@@ -1196,6 +1197,12 @@ defmodule SceneServer.Mob.Field do
 
   @doc "球检与工具命中共用同一物种胶囊。"
   def profile(s), do: %{mass_kg: s.mass_kg, radius: s.radius_m, half_height: s.height_m / 2}
+
+  @doc "普通移动的最高追逃速度。突进可跨高差，不能以普通速度排除其相关性。"
+  def reach_mps(s) do
+    unless Enum.any?(s.attacks,fn {_,attack} -> attack.pattern == :gap_closer end),
+      do: s.move_speed_mps * @escape_boost
+  end
 
   @doc "返回与查询球相交的活体，包含相切。"
   def in_range(f, {x, y, z} = point, radius) do

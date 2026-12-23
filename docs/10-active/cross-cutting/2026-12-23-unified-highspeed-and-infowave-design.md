@@ -200,10 +200,28 @@ flowchart LR
 | **切片 2** | **已验收（`xhigh ACCEPT`）** | `Damage` 页/微格统一 DDA + 精确终点闭端、`Closure`、`Projectiles`、`Structures`、`Semblance`（10 文件） | 300 m 视线 1000 页→5 页、>256 m 追踪冷热态同判、冻结面复验 LOS、跨页解码多格热分摊（1.30 MJ 齐平）、混向过棱附件页、28,672 对闭端样本与 54,500 个页投影 0 误差、312/312 全绿 | 不改液面语义、不开放跨片远距锁、不改作业距离 |
 | **切片 3A** | **已验收（双仓 `xhigh ACCEPT`）** | 目录 v7 `879e4f6d`（`speed_mps = 600`、去速度槽）、`Structure` 衰减耦合时长与区间分摊、多格主权、首次越线终止、同批飞行/解码/转运行尾段互扰、冷启旧包散解、抄本拒旧摘要与 v6→v7 离线迁移、Voxim 目录/工坊同步 | 服务端 536 项核心 + 19 项独立复审 + 36 排列全绿，独立终审 132/132 `ACCEPT`；Voxim Win64 Editor/Game 双目标构建成功，UE Automation 90/90 全绿，双端 v7 JSON `61,130 B` 逐字节一致（保持 Hello 76 与 30 m / `0.008`） | 不改线协议、不做百米远距首面查询、不做反射/备锚/波包流 |
 | **切片 3B** | **已验收（双仓 `xhigh ACCEPT`）** | Hello 76→77 控制流只读首面查询 `72/73`、目录 `f49caac7`（`air_atten_per_m = 0.006`、`infowave.max_range_m = 300.0`）、仅 `move.transmit` 开放 300 m 与单分片 `outside_shard` 守卫、World 入口单位归一与异步 I/O 失败分流、Voxim 远距取点与工坊计时器收口 | 服务端独立复审 1,115/1,115 全绿（含 21 项对抗探针 + 真实 Player 异步故障复验，300 m `remote_lamp` 600 m/s 飞 `0.499 s` + `1.514 s` 展开转 `:running`，0 mJ 账差，单次施法 `diagnose_ir` 1 次，G0 31+2 未变）；Voxim Win64 双目标构建成功，单批 UE Automation 238/238 全绿，双端 `f49caac7`（`61,156 B`）与 3 组黄金字节（66/157/164 B）逐字节一致 | 不改 6 m 本地形成与 8 m 作业距离、不开放跨分片远距锁定 |
-| **切片 4** | **待启动（下一步）** | `Scene` 短时轨迹段、`Movement.Projectile`、`Semblance` 体积扫掠、`CollisionUpdates` 同拍多版本句柄 | `magic_semblance_test` 50 ms 横移目标相对扫掠解析解（旧版静采漏判）+ 半径擦壁单格；`voxim_scene_test` 同拍两笔非空变更与独立历史版本回读 | 不改客户端命中权、不做任意旋转精确刚体、不改传输通道 |
-| **切片 5** | **待启动** | `World.Halo` 幂等准备/移交、`World.Edits` 陨石单笔聚合提交 | `world_sharding_and_halo_test` 真实弦段跨缝（缝前挡住不移交、跨缝单次接纳、拒绝/重启不双扣）；有界陨石预热后中途加墙改落点、砸坑与终态同 `seq`、保护区整笔拒无半坑 | 不跨片开坑、不做碎块刚体引擎、不混用点弹与厚弹跨片语义 |
+| **切片 4** | **已验收（`xhigh ACCEPT`）** | `CollisionUpdates` 同拍 FIFO 多事务与逐版本句柄、`Player.private_ticks` 线性构建、`Player`/`Mob`/`Vehicles` 统一 `K→K+1` 步首相位短轨迹、`Semblance` 相对扫掠与真球擦壁、机构暂停恢复静止段、移动吸收双轨迹切点、穿甲减速候选与船体阻挡 | 独立三轮只读终审 `ACCEPT`：无 PG 正式回归 1,289/1,289 + 全部 29+4 项对抗探针全绿，横移首触 25 ms、船球 20 ms、滑轨 22.5 ms、活动格 23.4375 ms，5,000 组球盒对照 0 差异（最大误差 `1.89e-15`），同拍多版本 NIF 回读独立，`mmo_contracts`/G0/`Voxim` 零修改 | 不改客户端命中权、不做任意旋转精确刚体、不改传输通道 |
+| **切片 5** | **待启动（下一步）** | `World.Halo` 幂等准备/移交、`World.Edits` 陨石单笔聚合提交 | `world_sharding_and_halo_test` 真实弦段跨缝（缝前挡住不移交、跨缝单次接纳、拒绝/重启不双扣）；有界陨石预热后中途加墙改落点、砸坑与终态同 `seq`、保护区整笔拒无半坑 | 不跨片开坑、不做碎块刚体引擎、不混用点弹与厚弹跨片语义 |
 | **切片 6** | **待启动** | 载具 3D 球组 canonical 扫掠 + 独立窗口、速度前瞻换窗、整船单 cut 跨区、`kind 41` 同帧乘员姿态 | `vehicles_scene_test` 前拍改洞顶验证船体撞停（旧版穿顶）；`collision_stream_box_test` 提早请求且未就绪不越界；双乘员同 cut 跨区；双端错开角色包与船包验证甲板零撕裂 | 严禁未实测开放 100–300+ m/s；不建多窗并发或粗 LOD 框架 |
 
 ### 关键可观测面（先定义后动手）
 - InfoWave：沿用 `voxel_infowave_{launch,decode_start,decoded,end,read}`，增计划/实付区间、总价 $K$、介质、场时窗与终止原因，联合 `Thermal.accounting` 整数守恒与 `Projectiles.progress` 核验。
 - 高速移动/载具/移交：沿用 `transfer_cut`、`transfer_commit`、`collision_window_request`、`collision_window`、`queue_oldest_age_us`，补来源/目标 `cut`、`N/R`、TOI、最小 `travel` 余量与船/乘员 tick 对齐诊断。
+
+### 切片 4 服务端验证约定
+
+依据 [OTP queue](https://www.erlang.org/doc/apps/stdlib/queue.html) 的持久 FIFO、[Box2D TOI](https://box2d.org/documentation/md_collision.html) 的双端扫掠与 [Eberly 球盒相交](https://www.geometrictools.com/Documentation/IntersectionMovingSphereBox.pdf) 的相对平移及面棱角分区。每笔非空变更随事件传递独立句柄，同拍历史按版本倒序，模拟读取末版。实步由运动 owner 在服务端微秒线上记录，重定位断开；同窗插值后只解相对直线，转动机构保留姿态代理近似。沿用批采样、World 落地和收据，分别观察接触与采样时间。
+
+Test-only 在 WSL 以 `mix test --no-start --seed 0` 运行。Scene 假钟、Player 时间线回调与真实 NIF 核对同拍双事务、窗口截断和交接回读，实场验证船体与瞬移。固定目标替身经 Projectile.poll 验证 25 ms 横穿、迟到及船体优先。纯几何与结构预设验证球距、跨页和滑轨。命令、排除项与红绿日志在 `.demo/observe/slice4/`，不含 PG、UE 和压力验收。
+
+- `CollisionUpdates` 在安装点把不可变 world 放入对应 delta 事件。保留锚点所在拍的所有版本，上一拍以前只需末版。Scene 入场 marker 截断发布，Player 在同一拍按序处理已就绪的窗口、属性及后续事务。
+- Player 和船体保留最近 12 个 60 Hz 实步，野怪保留最近 3 个 100 ms 实步，均为新到旧的 `{u0_us, u1_us, pos0, pos1}`。按 `valid_from_us` 排除生效前时间，静止也要发布零位移实步。禁止用空历史回填刚出生或重定位前的旧弦。采样时刻独立。身份与许可沿用原采样和接纳边界。船体仅提供蓝图球组，命中按实体阻挡结算。
+- 球弹用同一扩展走廊覆盖 L0 装页与微格求交，按投影穿越盒面的时刻切段，分区求点盒距离平方首根。滑轨在启停点切段，转铰按外缘每微格弧长细分并沿用旋转外包盒。预制件保留一个驱动结算周期的积分步与前一段，写回或装页暂停后在唤醒时记录已冻结的静止区间。在 2.5 ms 小步的局部系内扫掠实体格，固定件仍归 canonical。运动快照不落盘。
+
+#### 切片 4 复审修正
+
+依据 Voxim Movement/MmoPrediction.h 的 StepTimeUsForTick、MmoPrediction.cpp 的恢复和预测调用、VoxelM1Client.cpp 的步首说明，以及 Native/src/movement.rs 的 step_server，tick K 是物理步首，发布 [K,K+1] 整数边界。沿用上文 TOI 与扫掠依据。连续覆盖不足时区分等待与历史缺失，只消费共同前缀。使用真实门、登船切点、合成历史缺口、机构尾段及穿甲余程作红绿对照。证据见 `.demo/observe/slice4-fix/`。
+
+- 登船首步由 Scene 传递登船切点的座位坐标，后继实步沿甲板连续推进。玩家和普通野怪仅以各自运动规则给出的位移上界证明未确认尾段暂不可达，不能证明时停在实步末端。过期或内部缺口按 `projectile_history_gap` 记录，不跨过缺口。上界的适用条件见 Voxim Native/src/movement.rs 的速度裁剪与位移约束用例、Mob.Field 的移动倍率。突进可跨高差，不采用普通移动界。
+- 活动机构以 World 唯一调度钟对服务器微秒的固定偏移确定已完成步末。实体弹先取共同截止，再在该时间范围内装页、求交和结算。穿甲保留降速可达的合法候选。接触取当步速度，追踪取实际推进终点，g5 只提供编号与生命时要求唯一身份，禁止裸编号替换候选。
+- 实占活动格在局部相对弦上复用真球盒根。启停、显现和相对位移也用于滑轨吸收体与盾。所有实体弹参与船体阻挡，无伤害来源时不查询人物伤害许可。InfoWave 保持独立传播。旧冻结记录缺接触时间时只在存储读取处按历史采样时间归一。

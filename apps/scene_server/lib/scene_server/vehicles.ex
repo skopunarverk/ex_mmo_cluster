@@ -11,7 +11,7 @@ defmodule SceneServer.Vehicles do
   defmodule Entry do
     @moduledoc "一艘船的完整运行态，亦为可信 Scene 间移交单元。"
     @enforce_keys [:id, :owner_cid, :vehicle]
-    defstruct @enforce_keys ++ [last_broadcast_tick: nil]
+    defstruct @enforce_keys ++ [last_broadcast_tick: nil, trajectories: %{}, valid_from_us: nil, boarding: %{}]
   end
 
   @kinds %{airship: 0, quad_rotor: 1, ground_vehicle: 2, mass_repulsor: 3}
@@ -21,10 +21,17 @@ defmodule SceneServer.Vehicles do
   def new, do: %{next_id: 1, entries: %{}, rider_index: %{}}
 
   @doc "由权威位置生成空船，不加载演示乘员。"
-  def spawn(v, cid, spec_id, pos, opts) do
+  def spawn(v, cid, spec_id, pos, opts, valid_from_us \\ 0) do
     with {:ok, spec} <- Vehicle.spec(spec_id) do
       opts = Keyword.merge(opts, origin: pos, ground_y_m: elem(pos, 1), passengers: [])
-      entry = %Entry{id: v.next_id, owner_cid: cid, vehicle: Vehicle.new(spec, opts)}
+
+      entry = %Entry{
+        id: v.next_id,
+        owner_cid: cid,
+        vehicle: Vehicle.new(spec, opts),
+        valid_from_us: valid_from_us
+      }
+
       {:ok, entry, put_entry(%{v | next_id: entry.id + 1}, entry)}
     end
   end
@@ -56,7 +63,9 @@ defmodule SceneServer.Vehicles do
             local_pos: boarding_point(e.vehicle.spec, passengers)
           }
 
-          save(put_in(v.rider_index[cid], id), e, Vehicle.board(e.vehicle, p))
+          vehicle = Vehicle.board(e.vehicle, p)
+          seat = List.last(vehicle.sim.state.passengers)
+          save(put_in(v.rider_index[cid], id), put_in(e.boarding[actor], seat.world_pos), vehicle)
       end
     end
   end
@@ -73,7 +82,9 @@ defmodule SceneServer.Vehicles do
     with {:ok, e} <- aboard(v, cid, id) do
       {point, vehicle} = Vehicle.disembark(e.vehicle, actor(cid))
       next = %{v | rider_index: Map.delete(v.rider_index, cid)}
-      {:ok, point, put_entry(next, %{e | vehicle: vehicle})}
+
+      {:ok, point,
+       put_entry(next, %{e | vehicle: vehicle, boarding: Map.delete(e.boarding, actor(cid))})}
     end
   end
 
@@ -183,7 +194,8 @@ defmodule SceneServer.Vehicles do
   end
 
   @doc "接收另一 Scene 导出的整船，冲突时拒绝覆盖；公共拍号归新场景。"
-  def import_vehicle(v, %Entry{id: id, vehicle: %Vehicle{}} = e) when is_integer(id) and id > 0 do
+  def import_vehicle(v, %Entry{id: id, vehicle: %Vehicle{}} = e, valid_from_us)
+      when is_integer(id) and id > 0 do
     cids = riders(e)
 
     cond do
@@ -195,20 +207,55 @@ defmodule SceneServer.Vehicles do
 
       true ->
         index = Enum.reduce(cids, v.rider_index, &Map.put(&2, &1, id))
-        e = %{e | last_broadcast_tick: nil}
+        e = %{e | last_broadcast_tick: nil, trajectories: %{}, valid_from_us: valid_from_us}
         {:ok, e, put_entry(%{v | next_id: max(v.next_id, id + 1), rider_index: index}, e)}
     end
   end
 
-  def import_vehicle(_, _), do: {:error, :invalid_snapshot}
+  def import_vehicle(_, _, _), do: {:error, :invalid_snapshot}
 
   @doc "按公共时间线推进一拍。"
-  def step(v, env) do
+  def step(v, u0, u1) do
     entries =
-      Map.new(v.entries, fn {id, e} -> {id, %{e | vehicle: Vehicle.step(e.vehicle, env)}} end)
+      Map.new(v.entries, fn {id, e} ->
+        vehicle = Vehicle.step(e.vehicle)
+
+        tracks =
+          Map.new(vehicle.spec.collision_spheres, fn sphere ->
+            history = Map.get(e.trajectories, sphere, [])
+            p0 = center(e.vehicle, sphere, history)
+            p1 = center(vehicle, sphere)
+            {sphere, [{u0, u1, p0, p1} | Enum.take(history, 11)]}
+          end)
+
+        {id, %{e | vehicle: vehicle, trajectories: tracks, boarding: %{}}}
+      end)
 
     %{v | entries: entries}
   end
+
+  @doc "将蓝图碰撞球按甲板同一刚体变换投影，仅参与弹道阻挡。"
+  def projectile_targets(v, scene_id) do
+    for {id, e} <- v.entries, {sphere, i} <- Enum.with_index(e.vehicle.spec.collision_spheres) do
+      history = Map.get(e.trajectories, sphere, [])
+
+      %{
+        kind: :vehicle,
+        valid_from_us: e.valid_from_us,
+        id: {:vehicle, scene_id, id, i},
+        vehicle_id: id,
+        position: center(e.vehicle, sphere, history),
+        radius_m: sphere.radius_m,
+        trajectory: history
+      }
+    end
+  end
+
+  defp center(_, _, [{_, _, _, p} | _]), do: p
+  defp center(vehicle, sphere, []), do: center(vehicle, sphere)
+
+  defp center(vehicle, sphere),
+    do: Vehicle.Simulator.deck_point(vehicle.sim, sphere.center).position_m
 
   @doc "从船员身份读出角色编号。"
   def rider_cid(%Passenger{id: id}), do: cid(id)

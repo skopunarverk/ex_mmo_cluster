@@ -63,6 +63,7 @@ defmodule VoxelRegion.MomentumMagicWiringBatch1bTest do
     overlay = Keyword.get(opts, :overlay, %{})
 
     %{
+      mechanisms: %{},
       seq: Keyword.get(opts, :seq, 500),
       cv: Keyword.get(opts, :cv, 1),
       magic: catalog,
@@ -351,6 +352,7 @@ defmodule VoxelRegion.MomentumMagicWiringBatch1bTest do
       profile: %{mass_kg: 74.4, radius: 0.35, half_height: 0.9}
     }
 
+    low_target = Map.merge(low_target,%{valid_from_us: 1_000_000,trajectory: [{1_000_000,1_060_000,low_target.position,low_target.position}]})
     state = minimal_world(catalog, %{{22, 0} => rg_entry, {23, 0} => sh_entry}, properties: props)
 
     {after_pierce, _extra} =
@@ -445,6 +447,7 @@ defmodule VoxelRegion.MomentumMagicWiringBatch1bTest do
         tissue_c_j_per_k: 2000.0,
         profile: %{mass_kg: 74.4, radius: 0.35, half_height: 0.9}
       },
+      impact_time_us: 1_200_000,
       sampled_us: 1_200_000
     }
 
@@ -511,6 +514,7 @@ defmodule VoxelRegion.MomentumMagicWiringBatch1bTest do
         tissue_c_j_per_k: 2000.0,
         profile: %{mass_kg: 74.4, radius: 0.35, half_height: 0.9}
       },
+      impact_time_us: 1_200_000,
       sampled_us: 1_200_000
     }
 

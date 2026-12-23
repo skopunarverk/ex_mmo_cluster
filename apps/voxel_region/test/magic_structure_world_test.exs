@@ -87,7 +87,10 @@ defmodule VoxelRegion.MagicStructureWorldTest do
 
             hit =
               if age > shot.age_s and t > shot.age_s and t <= age,
-                do: {(t - shot.age_s) / (age - shot.age_s), target}
+                do: {(t - shot.age_s) / (age - shot.age_s), Map.merge(target,%{
+                  impact_time_us: shot.t0_us+round(t*1.0e6),
+                  impact_point: VoxelRegion.Magic.Semblance.position(shot.origin,shot.velocity,t,shot.massless)
+                })}
 
             {id, shot.age_s, {:sample, age, shot.projectile_source, hit, now}}
         end
@@ -1102,6 +1105,24 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     # 悬空终止：释放落不进格，全部计入灵炁辐射账。
     assert Map.get(s.thermal, :structure_released_mj, 0) == 0
     assert_accounts_closed(s.thermal)
+  end
+
+  @tag :slice4
+  test "船体阻挡光弹仅触发落地结算，不交付身体伤害", c do
+    register_backend(1.5)
+    c = restart(c, projectile_backend: BodyBackend)
+    c = %{c | a: actor(%{life_generation: 3, position: {0.5, 1.0, 0.5}})}
+    fund(c, 1_000_000, 1_000_000)
+    subscribe(c)
+    {id, record} = build_program(c, @leaf_micro, bolt(), 2_000_000, {1.0, 0.0, 0.0})
+    {x, y, z} = record.origin
+    point = {x + 1.5, y, z}
+    hull = %{kind: :vehicle, impact_point: point}
+    :persistent_term.put(BodyBackend, %{test: self(), target: hull, at_m: 1.5})
+    assert info_log(fn -> fly(c, 0.1) end) =~ "target=vehicle"
+    assert %{rest: ^point, live: 2} = ended_record(id)
+    refute_received {:backend_delivered, ^id, _}
+    assert_accounts_closed(observe(c.w).thermal)
   end
 
   test "W5-3 光弹命中人物（采样后端替身）：冻结交付、Player 接纳后 live 2；组织得 E_op 热半 871 J，辐射半只记账", c do

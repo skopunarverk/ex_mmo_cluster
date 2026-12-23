@@ -15,7 +15,7 @@ defmodule VoxelRegion.Magic.Semblance do
     弦段求交；命中面精确解出穿越时刻（x/z 面线性、y 面二次），物理体中心停在命中点沿面法线外移该轴半尺寸处。`trace/8` 是
     施放时对当时世界的预测，长度到报价推导的预计飞行时长为止（不是射程终点）；切片 5 起真实飞行由 `World.Projectiles`
     按墙钟沿 `flight_segments/2` 的弦段逐段用 `segment/5` 求交（命中点在弦上，与抛物线差不超过拱高 g·Δt²/8 ≈ 3 mm）。
-    已知偏差：运动学、无冲量与反冲、中心点求交而非扫掠体。
+    已知偏差：运动学、无冲量与反冲、预测沿中心线，实际球形弹丸按体积扫掠。
   - 接触（落地后每段按当前世界重算，不绑定命中格）：物理体的包围盒（中心 rest、半尺寸 half）与每个热节点的实占用盒
     （`ThermalGeometry.bounds/2`）贴面或重叠即接触；接触法向取重叠最小的轴，接触面积 = 其余两轴重叠
     （`ThermalGeometry.overlap/3`）× 形状系数（球 π/4 = 内切圆占外切正方形投影，块与板 1）。每条边导热
@@ -27,6 +27,7 @@ defmodule VoxelRegion.Magic.Semblance do
   """
 
   alias VoxelRegion.Damage
+  alias VoxelRegion.MechanismVector, as: V
 
   @gravity 9.81
   @step_s 0.05
@@ -414,6 +415,233 @@ defmodule VoxelRegion.Magic.Semblance do
           hits -> {:ok, Enum.min(hits) / len}
         end
     end
+  end
+
+  @doc "同一时间窗内，两端分别扣除胶囊中心，返回相对直线的首次接触比例。"
+  def segment_moving_capsule(a, b, r, c0, c1, profile),
+    do: segment_capsule(vec_sub(a, c0), vec_sub(b, c1), r, {0, 0, 0}, profile)
+
+  @doc "球与球按相对位移和半径和求首触，包含起点重叠。"
+  def segment_moving_sphere(a, b, r, c0, c1, r2) do
+    start = vec_sub(a, c0)
+    delta = vec_sub(vec_sub(b, c1), start)
+    c = V.dot(start, start) - (r + r2) * (r + r2)
+
+    if c <= 0 do
+      {:ok, 0.0}
+    else
+      case quad_roots(V.dot(delta, delta), V.dot(start, delta), c) do
+        [t | _] when t >= 0 and t <= 1 -> {:ok, t}
+        _ -> :miss
+      end
+    end
+  end
+
+  @doc "线性插值两端位置。"
+  def interpolate(a, b, k), do: advance(a, vec_sub(b, a), k)
+
+  @doc "自已提交时刻起按实步推导连续覆盖前缀；出生前无实体，缺失历史不能跨越。"
+  def coverage(steps, valid, from, until_us) do
+    cursor = min(until_us, max(from, valid))
+
+    Enum.reduce_while(Enum.reverse(steps), {:ok, cursor}, fn {a, b, _, _}, {:ok, c} ->
+      cond do
+        c >= until_us -> {:halt, {:ok, until_us}}
+        a > c -> {:halt, {:gap, c, a}}
+        true -> {:cont, {:ok, min(until_us, max(c, b))}}
+      end
+    end)
+  end
+
+  @doc "弹道完整空间包络。穿甲时任一速度分量可随耗能衰减至零，重力仍向下。"
+  def flight_box(s, ending) do
+    p = position(s.origin, s.velocity, s.age_s, s.massless)
+    {vx, vy, vz} = velocity(s.velocity, s.age_s, s.massless)
+    dt = ending - s.age_s
+    g = if s.massless, do: 0.0, else: @gravity
+    peak = if g > 0, do: min(dt, max(0, vy / g)), else: dt
+    dy = if s[:piercing], do: min(0, vy) * dt, else: vy * dt
+
+    {V.add(p, {min(0, vx * dt), min(0, dy - g * dt * dt / 2), min(0, vz * dt)}),
+     V.add(p, {max(0, vx * dt), max(0, vy * peak - g * peak * peak / 2), max(0, vz * dt)})}
+  end
+
+  @doc "比较两个世界轴空间包络，包含代理半径。"
+  def intersects?({a, b}, {c, d}, r), do: overlaps?(a, b, c, d, r)
+
+  @doc "追踪目标按同一生命与已绑定身份匹配。g5 只携带生命时由调用方要求唯一在场身份。"
+  def tracked?(%{id: id, life_generation: life} = track, %{id: id, life_generation: life} = target),
+    do: not is_map_key(track, :identity) or track.identity == target.identity
+
+  def tracked?(_, _), do: false
+
+  @doc "目标宽相包络半径。"
+  def extent(%{kind: :vehicle, radius_m: r}), do: r
+  def extent(target), do: target.profile.half_height
+
+  @doc "将目标投影到已确认的指定时刻，零步和历史缺口不产生姿态。"
+  def at_time(target, us) do
+    Enum.find_value(target.trajectory, fn {u, v, a, b} ->
+      if u <= us and us <= v do
+        Map.merge(target, %{
+          position: interpolate(a, b, (us - u) / (v - u)),
+          velocity: V.scale(vec_sub(b, a), 1.0e6 / (v - u))
+        })
+      end
+    end)
+  end
+
+  @doc "实步和弦段只在共同时间窗求交；穿甲候选另按整段空间筛选。"
+  def target_windows(segments, origin_us, r, target) do
+    radius = r + extent(target)
+    valid = (target.valid_from_us - origin_us) / 1.0e6
+
+    for {start, stop, c, d} <- target.trajectory,
+        u0 = (start - origin_us) / 1.0e6,
+        u1 = (stop - origin_us) / 1.0e6,
+        {t0, t1, a, b} <- segments,
+        lo = max(valid, max(t0, u0)),
+        hi = min(t1, u1),
+        lo < hi,
+        p0 = interpolate(a, b, (lo - t0) / (t1 - t0)),
+        p1 = interpolate(a, b, (hi - t0) / (t1 - t0)),
+        c0 = interpolate(c, d, (lo - u0) / (u1 - u0)),
+        c1 = interpolate(c, d, (hi - u0) / (u1 - u0)),
+        overlaps?(p0, p1, c0, c1, radius),
+        do: {lo, hi, p0, p1, c0, c1, V.scale(vec_sub(d, c), 1.0e6 / (stop - start))}
+  end
+
+  defp overlaps?(a, b, c, d, r) do
+    Enum.all?(0..2, fn i ->
+      min(elem(a, i), elem(b, i)) - r <= max(elem(c, i), elem(d, i)) and
+        max(elem(a, i), elem(b, i)) + r >= min(elem(c, i), elem(d, i))
+    end)
+  end
+
+  @doc "初段与穿甲余程共用同窗窄相，返回首触时长、弹心与目标接触时位置。"
+  def target_hit(windows, r, target) do
+    hits =
+      for {lo, hi, a, b, c, d, velocity} <- windows,
+          {:ok, f} <- [
+            case target do
+              %{kind: :vehicle, radius_m: radius} -> segment_moving_sphere(a, b, r, c, d, radius)
+              _ -> segment_moving_capsule(a, b, r, c, d, target.profile)
+            end
+          ],
+          do:
+            {lo + (hi - lo) * f, interpolate(a, b, f),
+             Map.merge(target, %{position: interpolate(c, d, f), velocity: velocity})}
+
+    Enum.min(hits, fn -> nil end)
+  end
+
+  @doc "初段与穿甲余程的统一代理比较；同时接触优先船体阻挡。"
+  def first_target(candidates, radius, origin_us) do
+    hits =
+      for {target, windows} <- candidates,
+          {t, point, contact} <- [target_hit(windows, radius, target)] do
+        {t, Map.merge(contact, %{impact_time_us: origin_us + round(t * 1.0e6), impact_point: point})}
+      end
+
+    Enum.min_by(hits, fn {t, target} -> {t, target[:kind] != :vehicle, target.id} end, fn -> nil end)
+  end
+
+  @doc "球体弦段需要的完整三维 L0 走廊，点弹保持原闭端 DDA。"
+  def sphere_regions(a, b, r) when r == 0, do: Damage.segment_regions(a, b)
+
+  def sphere_regions(a, b, r) do
+    cells(a, b, r, VoxelRegion.Spatial.region_size(), [], fn cell, acc -> [cell | acc] end)
+    |> Enum.reverse()
+  end
+
+  @doc "球心沿弦段扫过实占微格的首触，返回比例、球心和占用目标。零半径沿用中心线 DDA。"
+  def segment_sphere(a, b, shape, state, _at, cast) when is_tuple(shape) or shape == 0 do
+    half = if is_tuple(shape), do: shape, else: {0, 0, 0}
+    segment(a, b, half, state, cast)
+  end
+
+  def segment_sphere(a, b, r, state, at, _cast) do
+    width = 1 / VoxelRegion.Spatial.micro_resolution()
+    delta = vec_sub(b, a)
+
+    cells(a, b, r, width, {nil, state}, fn cell, {best, s} ->
+      {target, s} = at.(cell, s)
+
+      if target do
+        case sphere_box(a, delta, r, V.scale(cell, width), width) do
+          t when is_number(t) and (best == nil or t < elem(best, 0)) -> {{t, advance(a, delta, t), target}, s}
+          _ -> {best, s}
+        end
+      else
+        {best, s}
+      end
+    end)
+  end
+
+  # 逐主轴格层裁剪弦段，再扩展其余两轴；每个 XYZ 只访问一次，长斜线不枚举全包围盒。
+  defp cells(a, b, r, w, acc, visit) do
+    delta = vec_sub(b, a)
+    i = Enum.max_by(0..2, &abs(elem(delta, &1)))
+    j = rem(i + 1, 3)
+    k = rem(i + 2, 3)
+    x = elem(a, i)
+    v = elem(delta, i)
+    range = fn x, y -> (ceil((min(x, y) - r) / w) - 1)..floor((max(x, y) + r) / w) end
+
+    for slab <- range.(x, elem(b, i)), reduce: acc do
+      acc ->
+        {lo, hi} =
+          if v == 0 do
+            {a, b}
+          else
+            t = (slab * w - r - x) / v
+            u = ((slab + 1) * w + r - x) / v
+            {advance(a, delta, max(0, min(t, u))), advance(a, delta, min(1, max(t, u)))}
+          end
+
+        for y <- range.(elem(lo, j), elem(hi, j)), z <- range.(elem(lo, k), elem(hi, k)), reduce: acc do
+          acc -> visit.({0, 0, 0} |> put_elem(i, slab) |> put_elem(j, y) |> put_elem(k, z), acc)
+        end
+    end
+  end
+
+  # 穿越任一盒面时最近点的分区才会改变。分区内只累加落在盒外的轴，
+  # 一、二、三轴分别对应面、棱、顶点，距离平方为 A t² + 2B t + C。
+  @doc "局部球心相对弦扫过立方格，返回首触比例或 nil。"
+  def sphere_cell(a, b, r, center, width) do
+    h = width / 2
+    sphere_box(a, vec_sub(b, a), r, vec_sub(center, {h, h, h}), width)
+  end
+
+  defp sphere_box(a, d, r, low, w) do
+    axes = for i <- 0..2, do: {elem(a, i) - elem(low, i), elem(d, i)}
+    cuts = for {x, v} <- axes, v != 0, face <- [0, w], t = (face - x) / v, t > 0 and t < 1, do: t
+
+    [0.0, 1.0 | cuts]
+    |> Enum.sort()
+    |> Enum.chunk_every(2, 1, :discard)
+    |> Enum.find_value(fn [lo, hi] ->
+      {aa, bb, cc} =
+        Enum.reduce(axes, {0.0, 0.0, -r * r}, fn {x, v}, {aa, bb, cc} = acc ->
+          mid = x + v * (lo + hi) / 2
+
+          if mid < 0 or mid > w do
+            e = x + v * lo - if(mid < 0, do: 0, else: w)
+            {aa + v * v, bb + e * v, cc + e * e}
+          else
+            acc
+          end
+        end)
+
+      if cc <= 0 do
+        lo
+      else
+        case quad_roots(aa, bb, cc) do
+          [t | _] when t >= 0 and t <= hi - lo -> lo + t
+          _ -> nil
+        end
+      end
+    end)
   end
 
   defp quad_roots(a, b, c) do

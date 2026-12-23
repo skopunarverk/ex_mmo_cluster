@@ -508,6 +508,7 @@ defmodule VoxelRegion.World.Structures do
   defp heat_target(%{granularity: 2} = target), do: %{target | granularity: 1}
   defp heat_target(target), do: target
 
+  defp contact(kind) when kind in [:vehicle,:mechanism], do: nil
   defp contact(target) do
     node = heat_target(target)
     %{target: target, key: VoxelRegion.ThermalGeometry.key(node), cell: Damage.macro(target)}
@@ -1297,6 +1298,11 @@ defmodule VoxelRegion.World.Structures do
   @optional_keys [:feeds, :delivery, :deferred, :calm, :conducted]
 
   defp from_record(id, %{structure: s, body: body, wire: wire} = record, magic, commit_tick) do
+    # 旧存档只冻结了采样时刻，兼容仅限载入边界。
+    record = case record do
+      %{delivery: %{sampled_us: sampled}=d} -> %{record|delivery: Map.put_new(d,:impact_time_us,sampled)}
+      _ -> record
+    end
     delivery = Map.get(record, :delivery)
 
     with true <-
@@ -1431,7 +1437,7 @@ defmodule VoxelRegion.World.Structures do
 
   defp track_target?(_), do: false
 
-  @delivery_required_keys [:key, :actor, :target, :q_mj, :tick, :live, :position, :sampled_us]
+  @delivery_required_keys [:key, :actor, :target, :q_mj, :tick, :live, :position, :sampled_us, :impact_time_us]
   @delivery_optional_keys [:impulse_ns, :mech_loss_j, :target_dk_mj, :release_rule, :release_outcome]
 
   defp delivery?(
@@ -1440,6 +1446,7 @@ defmodule VoxelRegion.World.Structures do
            actor: %{},
            target: %{id: _, life_generation: _},
            q_mj: q,
+           impact_time_us: impact,
            tick: tick,
            live: live
          } = d
@@ -1447,7 +1454,7 @@ defmodule VoxelRegion.World.Structures do
     extra = Map.keys(d) -- (@delivery_required_keys ++ @delivery_optional_keys)
 
     extra == [] and is_integer(q) and q >= 0 and is_integer(tick) and live in [2, 6] and
-      vector?(d.position) and is_integer(d.sampled_us) and
+      vector?(d.position) and is_integer(d.sampled_us) and is_integer(impact) and
       (not Map.has_key?(d, :release_rule) or is_integer(d.release_rule)) and
       (not Map.has_key?(d, :release_outcome) or d.release_outcome in [:met, :unmet, :undecidable])
   end
@@ -2315,7 +2322,7 @@ defmodule VoxelRegion.World.Structures do
 
     {site, state} = site_at(state, body)
     {s, triggered} = evaluate_hit(s, site, true, now_us, catalog)
-    {state, extra} = finish_contact(state, id, %{entry | body: body}, s, [kinetic], triggered, site, :terrain, now_us)
+    {state, extra} = finish_contact(state, id, %{entry | body: body}, s, [kinetic], triggered, site, if(target in [:vehicle,:mechanism], do: target, else: :terrain), now_us)
     extra = merge_bursts(extra, impact_burst)
 
     extra =
@@ -2362,7 +2369,7 @@ defmodule VoxelRegion.World.Structures do
       target,
       v_hit,
       rem_dt,
-      ctx.sampled_us,
+      ctx.through_us,
       ctx.pose_now_us,
       acc
     )
@@ -2393,7 +2400,7 @@ defmodule VoxelRegion.World.Structures do
       normal,
       v_hit,
       rem_dt,
-      ctx.sampled_us,
+      ctx.through_us,
       ctx.pose_now_us,
       acc
     )
@@ -2415,6 +2422,7 @@ defmodule VoxelRegion.World.Structures do
     now = MmoContracts.ServerTime.server_us(state.server_clock)
 
     %{
+      through_us: Map.get(ctx,:through_us,sampled_us || now),
       sampled_us: sampled_us || now,
       pose_now_us: Map.get(ctx, :pose_now_us) || now,
       actor: Map.get(ctx, :actor),
@@ -2426,6 +2434,7 @@ defmodule VoxelRegion.World.Structures do
     now = MmoContracts.ServerTime.server_us(state.server_clock)
 
     %{
+      through_us: sampled_us || now,
       sampled_us: sampled_us || now,
       pose_now_us: sampled_us || now,
       actor: nil,
@@ -2444,6 +2453,7 @@ defmodule VoxelRegion.World.Structures do
       count: 0,
       launch_origin: Map.get(body, :launch_origin, body.origin),
       actor: ctx.actor,
+      sampled_us: ctx.sampled_us,
       candidates: ctx.candidates
     }
   end
@@ -2640,44 +2650,40 @@ defmodule VoxelRegion.World.Structures do
           rem_dt
         )
 
-      {terrain, state} = walk_piercing(segments, body.half, state, acc.broken_keys)
-      terrain_limit = if terrain, do: elem(terrain, 1), else: :infinity
+      origin_us = sampled_us - round(rem_dt * 1.0e6)
+      {terrain, state} = VoxelRegion.World.Projectiles.walk(segments, %{body | t0_us: origin_us}, state, acc.broken_keys)
+
 
       shield_hit =
-        walk_structures(segments, body.half, contact_targets(state, id, acc.broken_shields, pose_now_us))
+        walk_structures(segments, body.half, contact_targets(state, id, acc.broken_shields, pose_now_us), origin_us)
 
-      shield_limit = if shield_hit, do: elem(shield_hit, 1), else: :infinity
-
-      person_hit = walk_person(segments, body.half, acc.candidates)
-      person_limit = if person_hit, do: elem(person_hit, 1), else: :infinity
-
-      earliest =
-        cond do
-          person_hit != nil and person_limit < terrain_limit and person_limit < shield_limit ->
-            person_hit
-
-          shield_hit != nil and shield_limit <= terrain_limit ->
-            shield_hit
-
-          terrain != nil ->
-            terrain
-
-          true ->
-            nil
-        end
+      person_hit = walk_person(segments, body.half, acc.candidates, origin_us)
+      earliest = VoxelRegion.World.Projectiles.select_earliest_contact(shield_hit,terrain,person_hit)
+      earliest = case earliest do
+        {:person,{t,%{kind: :vehicle,impact_point: point}}} -> {:terrain,t,point,:vehicle}
+        other -> other
+      end
 
       case earliest do
-        {:person, dt_used, p_point, target} ->
+        {:terrain, dt_used, point, kind} when kind in [:mechanism,:vehicle] ->
+          {state, s, step_body, t_eff, _} =
+            damp_pierce_subsegment(state, id, entry, s, body, from_point, next_v, dt_used, sampled_us, pose_now_us)
+          state = put_entry(state, id, %{entry | structure: s, body: step_body})
+          {state, extra} = land(state, id, t_eff, point, kind, pose_now_us)
+          {state, merge_pierce_extra(preserve_launch_origin(extra, id, acc.launch_origin), acc)}
+
+        {:person, {dt_used, target}} ->
           {state, s, body_after, t_eff, _v_eff} =
             damp_pierce_subsegment(state, id, entry, s, body, from_point, next_v, dt_used, sampled_us, pose_now_us)
 
           state = put_entry(state, id, %{entry | structure: s, body: body_after})
 
           {state, hit_extra} =
-            hit_body(state, id, t_eff, p_point, %{
+            hit_body(state, id, t_eff, target.impact_point, %{
               actor: acc.actor,
               target: target,
-              sampled_us: sampled_us,
+              impact_time_us: target.impact_time_us,
+              sampled_us: acc.sampled_us,
               pose_now_us: pose_now_us
             })
 
@@ -2802,27 +2808,11 @@ defmodule VoxelRegion.World.Structures do
     {state, merge_pierce_extra(base_extra, acc)}
   end
 
-  defp walk_person(_segments, _half, []), do: nil
-  defp walk_person([], _half, _candidates), do: nil
+  defp walk_person(segments, half, candidates, origin_us) do
+    r = half |> Tuple.to_list() |> Enum.max()
 
-  defp walk_person(segments, half, candidates) do
-    radius = half |> Tuple.to_list() |> Enum.max()
-
-    Enum.reduce_while(segments, nil, fn {t0, t1, a, b}, nil ->
-      hits =
-        for %{position: pos, profile: profile} = target <- candidates,
-            {:ok, frac} <- [Semblance.segment_capsule(a, b, radius, pos, profile)] do
-          {ax, ay, az} = a
-          {bx, by, bz} = b
-          pt = {ax + (bx - ax) * frac, ay + (by - ay) * frac, az + (bz - az) * frac}
-          {t0 + (t1 - t0) * frac, target.id, pt, target}
-        end
-
-      case Enum.min_by(hits, fn {t, tid, _, _} -> {t, tid} end, fn -> nil end) do
-        {t, _tid, pt, target} -> {:halt, {:person, t, pt, target}}
-        nil -> {:cont, nil}
-      end
-    end)
+    windows = for target <- candidates, do: {target, Semblance.target_windows(segments, origin_us, r, target)}
+    Semblance.first_target(windows, r, origin_us)
   end
 
   # 穿甲终态线记录保留最初出膛点作为 `origin`，确保客户端电离光柱完整覆盖炮口到末次落点全段。
@@ -2836,41 +2826,16 @@ defmodule VoxelRegion.World.Structures do
     end
   end
 
-  defp walk_piercing([], _half, state, _broken_keys), do: {nil, state}
-
-  defp walk_piercing([{t0, t1, a, b} | rest], half, state, broken_keys) do
-    case VoxelRegion.World.Projectiles.readable(state, a, b) do
-      {:error, reason, state} ->
-        {{:domain, t0, reason}, state}
-
-      {:ok, state} ->
-        cast_fn = fn orig, dir, len, s -> cast_skipping(orig, dir, len, s, broken_keys) end
-
-        case Semblance.segment(a, b, half, state, cast_fn) do
-          {nil, state} ->
-            walk_piercing(rest, half, state, broken_keys)
-
-          {{fraction, point, target}, state} ->
-            {{:terrain, t0 + (t1 - t0) * fraction, point, target}, state}
-        end
-    end
-  end
-
-  defp cast_skipping(origin, direction, length, state, broken_keys) do
+  @doc "读取尚未击穿的实占用，球体取真实半径，其他形状保留中心线及贴面偏移。"
+  def sweep(a, b, shape, state, broken) do
     at = fn micro, s ->
       {target, s} = target_at(micro, s)
-
-      if target != nil and not MapSet.member?(broken_keys, Damage.key(target)) do
-        {{target, micro}, s}
-      else
-        {nil, s}
-      end
+      if target && MapSet.member?(broken, Damage.key(target)), do: {nil, s}, else: {target, s}
     end
 
-    case Damage.raycast(origin, direction, length, state, at) do
-      {:ok, hit, state} -> {hit, state}
-      {:error, :no_target, state} -> {nil, state}
-    end
+    cast = fn origin, dir, len, s -> cast(origin, dir, len, s, at) end
+
+    Semblance.segment_sphere(a,b,shape,state,at,cast)
   end
 
   defp pierce_break_mj(%{properties: nil}, _body, _target, _count), do: :stop
@@ -3419,11 +3384,8 @@ defmodule VoxelRegion.World.Structures do
   @doc "装页和追踪裁决共用的视线，从本拍弹体位置到同代目标表面。"
   def homing_ray(body, age_s, eligible) do
     with %{track_target: %{} = track} <- body.flight,
-         %{position: target, profile: %{radius: radius}} <-
-           Enum.find(
-             eligible,
-             &(&1.id == track.id and &1.life_generation == track.life_generation)
-           ) do
+         [%{position: target, profile: %{radius: radius}}] <-
+           Enum.filter(eligible, &Semblance.tracked?(track,&1)) do
       pos = Semblance.position(body.origin, body.velocity, age_s, body.massless)
       {x, y, z} = delta = vec_sub(target, pos)
       dist = vec_norm(delta)
@@ -3625,42 +3587,78 @@ defmodule VoxelRegion.World.Structures do
           {id, body}
 
         %{motion_kind: :slider} ->
-          {id, %{body | rest: hinge_center(s, now_us)}}
+          {id, Map.put(%{body | rest: hinge_center(s, now_us)}, :motion, {s, body.half})}
 
         %{motion_kind: :revolute} = h ->
           theta = Structure.hinge_angle_cdeg(s, now_us) * :math.pi() / 18_000.0
-          {id, %{body | rest: hinge_center(s, now_us), half: rotated_half(body.half, h.axis_vec, theta)}}
+          pose = %{body | rest: hinge_center(s, now_us), half: rotated_half(body.half, h.axis_vec, theta)}
+          {id, Map.put(pose, :motion, {s, body.half})}
       end
     end
   end
 
-  @doc "沿一组弦段求与 `contact_targets` 的最早接触，返回 `{:structure, t, target_id, point, normal}` 或 `nil`。"
-  def walk_structures(segments, _half, targets) when targets == [] or segments == [], do: nil
-
-  def walk_structures(segments, half, targets) do
-    Enum.reduce_while(segments, nil, fn {t0, t1, a, b}, nil ->
-      best =
-        Enum.reduce(targets, nil, fn {tid, tbody}, acc ->
-          case Semblance.segment_aabb(a, b, half, tbody.rest, tbody.half) do
-            {frac, point, normal} ->
-              t = t0 + (t1 - t0) * frac
-
-              case acc do
-                nil -> {:structure, t, tid, point, normal}
-                {:structure, prev_t, _, _, _} when t < prev_t -> {:structure, t, tid, point, normal}
-                _ -> acc
-              end
-
-            nil ->
-              acc
-          end
-        end)
-
-      if best != nil, do: {:halt, best}, else: {:cont, nil}
+  @doc "以服务器微秒 origin_us 为弹道零点，沿一组弦段求与 `contact_targets` 的最早接触，返回 `{:structure, t, target_id, point, normal}` 或 `nil`。"
+  def walk_structures(segments, half, targets, origin_us) do
+    Enum.find_value(segments, fn {t0, t1, a, b} ->
+      for {id, body} <- targets,
+          start = max(t0, (body.t0_us - origin_us) / 1.0e6),
+          start <= t1,
+          {lo, hi, c0, c1, size} <- motion_spans(body, origin_us, start, t1),
+          p = Semblance.interpolate(a, b, (lo - t0) / (t1 - t0)),
+          q = Semblance.interpolate(a, b, (hi - t0) / (t1 - t0)),
+          {f, _, normal} <- [Semblance.segment_aabb(vec_sub(p, c0), vec_sub(q, c1), half, {0, 0, 0}, size)] do
+        {:structure, lo + (hi - lo) * f, id, Semblance.interpolate(p, q, f), normal}
+      end
+      |> Enum.min_by(fn {_, t, id, _, _} -> {t, id} end, fn -> nil end)
     end)
   end
 
+  # 在铰链启动、停止时刻切开。滑轨逐段精确平移；旋转沿弧细分为中心弦与中点姿态外包盒。
+  defp motion_spans(%{motion: {s, size}}, origin, t0, t1) do
+    for {u, v, p, q} <- hinge_spans(s, size, origin, t0, t1) do
+      half =
+        case s.hinge do
+          %{motion_kind: :slider} ->
+            size
+
+          h ->
+            angle = Structure.hinge_angle_cdeg(s, origin + round((u + v) * 5.0e5)) * :math.pi() / 18_000
+            rotated_half(size, h.axis_vec, angle)
+        end
+
+      {u, v, p, q, half}
+    end
+  end
+
+  defp motion_spans(body, _, lo, hi), do: [{lo, hi, body.rest, body.rest, body.half}]
+
+  @doc "滑轨和转铰按统一的启停切点与弧长划分，供接触和吸收共用。"
+  def hinge_spans(s, size, origin, t0, t1) do
+    h = s.hinge
+    cuts = for us <- [h.t0_us, h.t1_us], t = (us - origin) / 1.0e6, t > t0 and t < t1, uniq: true, do: t
+
+    for [lo, hi] <- Enum.chunk_every([t0 | cuts] ++ [t1], 2, 1, :discard),
+        start = origin + round(lo * 1.0e6),
+        stop = origin + round(hi * 1.0e6),
+        n = motion_steps(s, size, start, stop),
+        i <- 0..(n - 1) do
+      u = lo + (hi - lo) * i / n
+      v = lo + (hi - lo) * (i + 1) / n
+
+      {u, v, hinge_center(s, origin + round(u * 1.0e6)), hinge_center(s, origin + round(v * 1.0e6))}
+    end
+  end
+
+  defp motion_steps(%{hinge: %{motion_kind: :slider}}, _, _, _), do: 1
+
+  defp motion_steps(s, size, start, stop) do
+    radians = abs(Structure.hinge_angle_cdeg(s, stop) - Structure.hinge_angle_cdeg(s, start)) * :math.pi() / 18_000
+    travel = radians * (vec_norm(s.hinge.arm_m) + vec_norm(size))
+    max(1, ceil(travel * VoxelRegion.Spatial.micro_resolution()))
+  end
+
   # C3-A 石弹砸体素机械扣血：仅对可写、非保护、非液体的实占用格按防御扣血；HP 归零标记销毁。
+  defp apply_voxel_mechanical_hit(state, _body, kind, _impact_mj) when kind in [:vehicle,:mechanism], do: {state, [], []}
   defp apply_voxel_mechanical_hit(%{properties: nil} = state, _body, _target, _impact_mj),
     do: {state, [], []}
 
@@ -3777,6 +3775,7 @@ defmodule VoxelRegion.World.Structures do
           live: Codec.structure_end_live(ending),
           position: point,
           sampled_us: hit.sampled_us,
+          impact_time_us: hit.impact_time_us,
           impulse_ns: contact.impulse_ns,
           mech_loss_j: contact.mech_loss_j,
           target_dk_mj: target_dk_mj,
@@ -3787,7 +3786,7 @@ defmodule VoxelRegion.World.Structures do
         Logger.info(
           "voxel_structure_flight sid=#{inspect(id)} cid=#{body.caster} phase=contact target=body t_s=#{age_s} path_m=#{path_m(body)} " <>
             "reading_lost=false target_id=#{delivery.target.id} target_life=#{delivery.target.life_generation} q_mj=#{q_mj} " <>
-            "tissue_k=#{hit.target.tissue_k} sampled_us=#{hit.sampled_us}"
+            "tissue_k=#{hit.target.tissue_k} sampled_us=#{hit.sampled_us} impact_time_us=#{delivery.impact_time_us}"
         )
 
         wire = Structure.refresh_wire(s, entry.wire, catalog)
@@ -6418,9 +6417,11 @@ defmodule VoxelRegion.World.Structures do
   物理体弹道的 canonical 求交（`Magic.Semblance.trace/8`、`segment/5` 的 `cast` 回调；施放时的预测与飞行驱动共用）：
   与工具同一 Amanatides–Woo 射线，命中返回 `{{目标, 进入的微格}, state}`，否则 `{nil, state}`。
   """
-  def cast(origin, direction, length, state) do
+  def cast(origin, direction, length, state), do: cast(origin, direction, length, state, &target_at/2)
+
+  defp cast(origin, direction, length, state, lookup) do
     at = fn micro, s ->
-      {target, s} = target_at(micro, s)
+      {target, s} = lookup.(micro, s)
       {target && {target, micro}, s}
     end
 

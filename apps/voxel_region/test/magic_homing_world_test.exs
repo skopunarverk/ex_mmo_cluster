@@ -80,7 +80,10 @@ defmodule VoxelRegion.MagicHomingWorldTest do
                     Semblance.segment_capsule(a, b, shot.radius_m, target.position, target.profile)
                   ],
                   age > shot.age_s,
-                  do: {(t0 + (t1 - t0) * frac - shot.age_s) / (age - shot.age_s), target}
+                  do: {(t0 + (t1 - t0) * frac - shot.age_s) / (age - shot.age_s), Map.merge(target,%{
+                    impact_time_us: shot.t0_us+round((t0+(t1-t0)*frac)*1.0e6),
+                    impact_point: Semblance.interpolate(a,b,frac)
+                  })}
 
             hit = Enum.min_by(hits, fn {t, target} -> {t, target.id} end, fn -> nil end)
             {id, shot.age_s, {:sample, age, shot.projectile_source, hit, now, targets}}

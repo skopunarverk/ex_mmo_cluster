@@ -11,7 +11,7 @@ defmodule WorldServer.Movement.Projectile do
   alias VoxelRegion.Magic.Semblance
 
   @doc """
-  同轮所有飞行体共享一次候选快照与采样时刻。缺样区可能遮挡时返回原年龄，
+  同轮物理弹共享候选快照。沿有效期和实步确认连续前缀，缺样区可能遮挡时返回原年龄，
   不消费本段。已冻结交付不依赖本轮候选，单独提交。
   """
   def poll(shots, clock) do
@@ -39,23 +39,26 @@ defmodule WorldServer.Movement.Projectile do
   def track_target(world, actor, id, life) do
     {targets, gaps} = all_contexts()
 
-    case Enum.find(targets, &(&1.id == id)) do
-      nil when gaps != [] ->
-        {:error, :target_unavailable}
+    matching = Enum.filter(targets, &Semblance.tracked?(%{id: id, life_generation: life}, &1))
 
-      nil ->
-        {:error, :no_target}
+    case matching do
+      [] ->
+        cond do
+          Enum.any?(targets, &(&1.id == id)) -> {:error, :stale_life}
+          gaps != [] -> {:error, :target_unavailable}
+          true -> {:error, :no_target}
+        end
 
-      %{life_generation: ^life, admission: {:error, _} = error} ->
+      [%{admission: {:error, _} = error}] ->
         error
 
-      %{life_generation: ^life} = target ->
+      [target] ->
         if CombatAccess.permitted?(world, actor, target, actor[:legality_resolver]),
           do: :ok,
           else: {:error, :combat_not_permitted}
 
       _ ->
-        {:error, :stale_life}
+        {:error, :target_unavailable}
     end
   end
 
@@ -67,7 +70,12 @@ defmodule WorldServer.Movement.Projectile do
         {id, safe_scene_call({id, fn -> Scene.projectile_targets(route.scene_ref) end})}
       end)
 
-    targets = for {_, {:ok, ts}} <- Enum.sort(samples), t <- ts, t.status != :dead, do: t
+    targets =
+      for {id, {:ok, ts}} <- Enum.sort(samples),
+          t <- ts,
+          t[:status] != :dead,
+          do: Map.put(t, :scene_bounds, routes[id][:bounds])
+
     gaps = for {id, {:unavailable, _}} <- samples, do: routes[id][:bounds]
     {targets, gaps}
   end
@@ -94,91 +102,136 @@ defmodule WorldServer.Movement.Projectile do
     {:unavailable, reason}
   end
 
-  # bounds 必须覆盖全区可命中体积。无界信息时不能排除任何弦段。
+  # 缺样的 Scene 只能按权威域排除。已发布目标可进一步按 owner 的最大位移排除。
   defp intersects?(nil, _, _), do: true
+  defp intersects?(bounds, box, r), do: Semblance.intersects?(bounds, box, r)
 
-  defp intersects?({lo, hi}, segments, radius) do
-    Enum.any?(segments, fn {_, _, a, b} ->
-      Enum.all?(0..2, fn axis ->
-        x = elem(a, axis)
-        y = elem(b, axis)
-        min(x, y) - radius <= elem(hi, axis) and max(x, y) + radius >= elem(lo, axis)
-      end)
-    end)
-  end
-
-  # 飞行体是 World 的结构形状（魔法 v2 切片 5，`VoxelRegion.World.Projectiles`）：施法者身份、弹道（origin、velocity、
-  # massless）、t0、已推进时长与扫掠半径。没有寿命上限：飞行的终止（接触、衰竭、离开可读范围）都由 World 判定，
-  # 这里只把墙钟时长推进到当前采样时刻。
-  #
-  # 规则口径：
-  # - 已离膛的玩家物理弹丸不受施法者随后死亡或切区影响：施法者仍存活时刷新其当前位置，否则沿用发射时冻结的 `source.position`。
-  # - 工坊轨道炮等世界源（`kind: :world, cid: 0, identity: nil`）按发射位置与目标 `Harm` 战斗域判定命中，不虚构玩家身份。
   defp sample(s, {targets, gaps, now}, cache) do
-    # 缺少边界时不构造随暂停时长增长的弦段列表。
-    age = if nil in gaps, do: s.age_s, else: max(s.age_s, (now - s.t0_us) / 1.0e6)
-    segments = Semblance.flight_segments(s, age)
+    from = s.t0_us + round(s.age_s * 1.0e6)
+    stop = max(from, min(now, Map.get(s, :mech_end_us, now)))
+    box = Semblance.flight_box(s, (stop - s.t0_us) / 1.0e6)
 
-    if Enum.any?(gaps, &intersects?(&1, segments, s.radius_m)) do
+    if Enum.any?(gaps, &intersects?(&1, box, s.radius_m)) do
       {{:sample, s.age_s, s.projectile_source, nil, now, []}, cache}
     else
       actor = live_source(s.projectile_source, targets)
-      world_source? = Map.get(actor, :kind) == :world
 
-      # 先判弦段包围与追踪绑定，再按同轮、同一来源和目标快照复用判词。最终接纳仍重新查询。
-      candidates =
+      possible =
         for target <- targets,
-            world_source? or target.id != actor.cid,
-            Map.get(target, :admission, :accept) == :accept,
-            get_in(s, [:track_target, :id]) == target.id or
-              intersects?(
-                {target.position, target.position},
-                segments,
-                s.radius_m + target.profile.half_height
-              ),
+            target.valid_from_us < stop,
+            target[:kind] == :vehicle or
+              (actor != nil and target.id != actor.cid and
+                 Map.get(target, :admission, :accept) == :accept),
+            tracked?(s, target) or intersects?(target.scene_bounds, box, s.radius_m),
             do: target
 
+      through =
+        Enum.reduce(possible, stop, fn target, limit ->
+          case Semblance.coverage(target.trajectory, target.valid_from_us, from, limit) do
+            {:gap, cut, resume} ->
+              Logger.warning(fn ->
+                Jason.encode!(%{
+                  event: :projectile_history_gap,
+                  target: inspect(target.id),
+                  from_us: cut,
+                  next_us: resume
+                })
+              end)
+
+              cut
+
+            {:ok, cut} when cut < limit ->
+              if tracked?(s, target),
+                do: cut,
+                else: safe_until(target, box, s.radius_m, cut, limit)
+
+            {:ok, cut} ->
+              cut
+          end
+        end)
+
+      age = max(s.age_s, (through - s.t0_us) / 1.0e6)
+      segments = Semblance.flight_segments(s, age)
+
+      candidates =
+        for target <- possible,
+            target.valid_from_us < through,
+            windows = Semblance.target_windows(segments, s.t0_us, s.radius_m, target),
+            windows != [] or tracked?(s, target) or
+              (s[:piercing] == true and along_path?(target, box, s.radius_m, from, through)),
+            do: {target, windows}
+
       {eligible, cache} =
-        Enum.map_reduce(candidates, cache, fn target, cache ->
-          key = {actor, target.identity, target.id, target.life_generation}
+        Enum.map_reduce(candidates, cache, fn
+          {%{kind: :vehicle}, _} = hull, cache ->
+            {hull, cache}
 
-          case cache do
-            %{^key => allowed} ->
-              {if(allowed, do: target), cache}
+          {target, _} = candidate, cache ->
+            key = {actor, target.identity, target.id, target.life_generation}
 
-            _ ->
-              allowed =
+            allowed =
+              Map.get_lazy(cache, key, fn ->
                 CombatAccess.permitted?(
                   target_world(target),
                   actor,
                   target,
                   actor[:legality_resolver]
                 )
+              end)
 
-              {if(allowed, do: target), Map.put(cache, key, allowed)}
-          end
+            {if(allowed, do: candidate), Map.put(cache, key, allowed)}
         end)
 
       eligible = Enum.reject(eligible, &is_nil/1)
 
-      hits =
-        for {t0, t1, a, b} <- segments,
-            target <- eligible,
-            {:ok, t} <- [
-              Semblance.segment_capsule(a, b, s.radius_m, target.position, target.profile)
-            ],
-            do: {(t0 + (t1 - t0) * t - s.age_s) / (age - s.age_s), target}
+      hit =
+        case Semblance.first_target(eligible, s.radius_m, s.t0_us) do
+          nil -> nil
+          {t, target} -> {(t - s.age_s) / (age - s.age_s), target}
+        end
 
-      hit = Enum.min_by(hits, fn {t, target} -> {t, target.id} end, fn -> nil end)
-      {{:sample, age, actor, hit, now, eligible}, cache}
+      # 首触单独携带接触步，追踪和余程只拿截止姿态与原始轨迹，绝不按裸 id 替换。
+      projected =
+        for {target, _} <- eligible,
+            do: if(tracked?(s, target), do: Semblance.at_time(target, through), else: target)
+
+      {{:sample, age, actor, hit, now, projected}, cache}
     end
   end
+
+  # 每轴距离给出最早可能进入包络的时刻。只证明此前不相交，不预测任何未来位置。
+  defp safe_until(
+         %{reach_mps: speed, trajectory: [{_, stop, _, p} | _]} = target,
+         {lo, hi},
+         r,
+         cut,
+         limit
+       )
+       when speed > 0 and is_number(speed) do
+    distance =
+      Enum.max(for i <- 0..2, do: max(elem(lo, i) - elem(p, i), elem(p, i) - elem(hi, i)))
+
+    clearance = distance - r - Semblance.extent(target)
+    first = stop + floor(clearance * 1.0e6 / speed)
+    min(limit, max(cut, first))
+  end
+
+  defp safe_until(_, _, _, cut, _), do: cut
+
+  defp along_path?(target, box, r, from, through) do
+    Enum.any?(target.trajectory, fn {a, b, p, q} ->
+      a < through and b > from and intersects?({p, q}, box, r + Semblance.extent(target))
+    end)
+  end
+
+  defp tracked?(s, target), do: Semblance.tracked?(s[:track_target], target)
 
   defp target_world(target) do
     routes = Application.get_env(:world_server, :movement_routes, %{})
     get_in(routes, [target.identity.scene_id, :world_ref])
   end
 
+  defp live_source(nil, _), do: nil
   defp live_source(%{kind: :world} = source, _), do: source
 
   defp live_source(source, targets) do
@@ -206,7 +259,7 @@ defmodule WorldServer.Movement.Projectile do
   end
 
   @doc "动量切片 3（E3）：异步收集全集群当前存活角色的实时上下文（位置、速度、质量、胶囊），供 World 裁决爆发冲击波。"
-  def burst_candidates, do: elem(all_contexts(), 0)
+  def burst_candidates, do: Enum.reject(elem(all_contexts(), 0), &(&1[:kind] == :vehicle))
 
   @doc "冻结交付仅保留目标身份。野怪按身份内 Scene 与本地号路由，交同代 Runtime 接纳。"
   def deliver(hit) do
@@ -222,7 +275,9 @@ defmodule WorldServer.Movement.Projectile do
     end
   end
 
-  defp deliver_target(%{target: %{identity: %{mob: true, scene_id: scene_id, mob_id: id}}} = hit) do
+  defp deliver_target(
+         %{target: %{identity: %{mob: true, scene_id: scene_id, mob_id: id}}} = hit
+       ) do
     with {:ok, route} <- WorldServer.Movement.route(scene_id) do
       safe_scene_call({scene_id, fn -> Scene.receive_mob_effect(route.scene_ref, id, hit) end})
     end

@@ -376,6 +376,7 @@ defmodule VoxelRegion.World.Supply do
       %{
         id: id,
         center: Structures.position(e, now),
+        moving: if(s.hinge != nil and body.flight == nil,do: s),
         radius_m: r,
         born_us: body.t0_us,
         caster: body.caster,
@@ -398,46 +399,71 @@ defmodule VoxelRegion.World.Supply do
     Enum.sort(receivers)
   end
 
-  # 先以球面两根裁出弦段，再以盾的显现时刻裁掉已经飞过的部分。用相对时间避免大墙钟相减丢精度。
-  defp overlap(state, e, origin_us, {t0, t1, a, b}) do
-    delta = Vec.sub(b, a)
-    offset = Vec.sub(e.center, a)
-    len2 = Vec.dot(delta, delta)
-    projection = Vec.dot(offset, delta)
-    disc = projection * projection - len2 * (Vec.dot(offset, offset) - e.radius_m * e.radius_m)
+  # 运动吸收体沿铰链实段求相对进入和离开比例，仍返回原始弦段的比例。
+  defp overlap(state, %{moving: s} = e, origin, {t0, t1, a, b}) when s != nil and t1 > t0 do
+    Structures.hinge_spans(s, {0, 0, 0}, origin, t0, t1)
+    |> Enum.find_value(fn {u, v, p, q} ->
+      lo = (u - t0) / (t1 - t0)
+      hi = (v - t0) / (t1 - t0)
+      x = Semblance.interpolate(a, b, lo)
+      y = Semblance.interpolate(a, b, hi)
 
-    if len2 > 0 and disc >= 0 do
-      root = :math.sqrt(disc)
-      enter = max(0.0, (projection - root) / len2)
-      leave = min(1.0, (projection + root) / len2)
+      with {_, f} <- sphere_overlap(state, e, origin, {u, v, x, y}, p, q) do
+        {t0, lo + (hi - lo) * f}
+      end
+    end)
+  end
+
+  defp overlap(state, e, origin, path),
+    do: sphere_overlap(state, e, origin, path, e.center, e.center)
+
+  defp sphere_overlap(state, e, origin_us, {t0, t1, a, b}, c0, c1) do
+    delta = Vec.sub(b, a)
+    relative = Vec.sub(delta, Vec.sub(c1, c0))
+    offset = Vec.sub(c0, a)
+    len2 = Vec.dot(relative, relative)
+    projection = Vec.dot(offset, relative)
+    dist = Vec.dot(offset, offset) - e.radius_m * e.radius_m
+    disc = projection * projection - len2 * dist
+
+    if disc >= 0 and (len2 > 0 or dist <= 0) do
+      {enter, leave} =
+        if len2 == 0 do
+          {0.0, 1.0}
+        else
+          root = :math.sqrt(disc)
+          {max(0.0, (projection - root) / len2), min(1.0, (projection + root) / len2)}
+        end
+
       born = (e.born_us - origin_us) / 1.0e6
 
       start = if t1 > t0, do: max(enter, (born - t0) / (t1 - t0)), else: enter
 
       if start <= leave and born <= t1 do
-        if hit = permitted_hit(state, e, a, delta, start, leave), do: {t0, hit}
+        if hit = permitted_hit(state, e, a, delta, start, leave, c0, c1), do: {t0, hit}
       end
     end
   end
 
-  # 主权逐宏格变化，显式战斗盒可在非整数坐标切换。
-  defp permitted_hit(state, e, a, delta, start, leave) do
+  # 弹体或吸收体任一方越界都可能改变许可，按两条轨迹的切点并集分段。
+  defp permitted_hit(state, e, a, delta, start, leave, c0, c1) do
     point = fn t -> Vec.add(a, Vec.scale(delta, t)) end
+    center = fn t -> Semblance.interpolate(c0, c1, t) end
 
     allowed = fn t ->
-      VoxelRegion.World.structure_permitted?(state, e.combat_scope, e.center, point.(t))
+      VoxelRegion.World.structure_permitted?(state, e.combat_scope, center.(t), point.(t))
     end
 
-    p0 = point.(start)
-    p1 = point.(leave)
-
     crossings =
-      for axis <- 0..2,
-          d = elem(delta, axis),
+      for {origin, travel} <- [{a, delta}, {c0, Vec.sub(c1, c0)}],
+          axis <- 0..2,
+          d = elem(travel, axis),
           d != 0,
-          plane <- planes(e.combat_scope, axis, elem(p0, axis), elem(p1, axis)),
-          t = (plane - elem(a, axis)) / d,
+          x = elem(origin, axis),
+          plane <- planes(e.combat_scope, axis, x + start * d, x + leave * d),
+          t = (plane - x) / d,
           start < t and t < leave,
+          uniq: true,
           do: t
 
     ([start | Enum.sort(crossings)] ++ [leave])
@@ -454,8 +480,9 @@ defmodule VoxelRegion.World.Supply do
             # 反向进入时边界本身可能无权，找许可侧首个浮点参数。主权只比较已授权宏格，不重复查询后端。
             inside =
               if e.combat_scope == :sovereignty do
-                cell = Semblance.macro(point.(mid))
-                fn u -> Semblance.macro(point.(u)) == cell end
+                cells = fn u -> {Semblance.macro(center.(u)), Semblance.macro(point.(u))} end
+                pair = cells.(mid)
+                fn u -> cells.(u) == pair end
               else
                 allowed
               end

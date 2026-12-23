@@ -475,4 +475,129 @@ defmodule VoxelRegion.MomentumSlice3cTest do
       {items, next} -> drain_cursor(next, WindowSnapshot.accept(acc, items))
     end
   end
+
+  @tag :slice4
+  test "滑轨盾在弦段中间切过弹道，末帧已移开", %{catalog: catalog} do
+    e = make_entry(catalog, "contact_shield", {1, 0}, {1.0, 0.0, -1.0})
+
+    h = %{
+      motion_kind: :slider,
+      axis_vec: {0, 0, 1},
+      pivot_m: e.body.rest,
+      angle0_cdeg: 0,
+      target_cdeg: 2000,
+      t0_us: 1_000_000,
+      t1_us: 1_050_000
+    }
+
+    e = %{e | structure: %{e.structure | hinge: h}, body: %{e.body | half: {0.1, 0.1, 0.1}}}
+    state = %{thermal: %{structures: %{{1, 0} => e}}}
+    targets = Structures.contact_targets(state, {2, 0}, MapSet.new(), 1_050_000)
+
+    assert {:structure, t, {1, 0}, _, _} =
+             Structures.walk_structures(
+               [{0.0, 0.05, {0, 0, 0}, {2, 0, 0}}],
+               {0, 0, 0},
+               targets,
+               1_000_000
+             )
+
+    assert_in_delta t, 0.0225, 1.0e-9
+  end
+
+  @tag :slice4
+  test "预制件活动实体格横穿，末帧已离开弹道" do
+    alias VoxelRegion.RigidMotion
+    a = %RigidMotion{position_m: {1, 0, -1}}
+    b = %RigidMotion{position_m: {1, 0, 1}}
+    cell = %{position_m: {0, 0, 0}, size_m: 0.125}
+    part = %{body: %{center_m: {0, 0, 0}, cells: [cell]}}
+    sim = %{parts: %{1 => part}, dynamic: [1], motions: %{1 => b}}
+
+    live = %{
+      anchor: {8, 0, 0},
+      sim: sim,
+      valid_from_us: 0,
+      extents: %{1 => {0.0625, 0.0625, 0.0625}},
+      motion_frames: [{0, 50_000, %{1 => a}, %{1 => b}}]
+    }
+
+    state = %{mechanisms: %{{7, 0} => live}}
+
+    assert {:terrain, t, _, :mechanism} =
+             VoxelRegion.World.Mechanisms.projectile_contact(
+               state,
+               {0.0, 0.05, {1, 0, 0}, {3, 0, 0}},
+               {0, 0, 0},
+               0
+             )
+
+    assert_in_delta t, 0.0234375, 1.0e-9
+  end
+
+  @tag :fix4
+  @tag :slice4_resume
+  test "移动吸收体短暂进入战斗盒，整弦与分弦均在第 5 ms 首次获准" do
+    alias VoxelRegion.World.Supply
+
+    hinge = %{
+      motion_kind: :slider,
+      axis_vec: {0, 0, 1},
+      pivot_m: {1, 0, -0.2},
+      angle0_cdeg: 0,
+      target_cdeg: 1000,
+      t0_us: 0,
+      t1_us: 50_000
+    }
+
+    shield =
+      struct(Structure,
+        hinge: hinge,
+        fold_state: :unfolded,
+        status: :running,
+        anima_enabled: true,
+        absorber: %{radius_m: 1.0},
+        receive_policy: :owner_only
+      )
+
+    body = %{caster: 1, combat_scope: {{0, -1, -0.1}, {2, 1, 0.1}}, flight: nil, t0_us: 0}
+    absorbers = Supply.absorbers(%{7 => %{structure: shield, body: body}}, 50_000)
+    source = %{structure: %{id: 9, caster_party_id: nil}, body: %{caster: 2, t0_us: 0}}
+    a = {0.99, 0, 0}
+    mid = {0.994, 0, 0}
+    b = {1.01, 0, 0}
+
+    for path <- [[{0.0, 0.05, a, b}], [{0.0, 0.01, a, mid}, {0.01, 0.05, mid, b}]] do
+      assert [{{start, fraction}, 7}] = Supply.projectile_receivers(%{}, source, path, absorbers)
+      assert_in_delta start + fraction * elem(hd(path), 1), 0.005, 1.0e-12
+    end
+  end
+
+  @tag :fix4
+  test "机构末帧只到 25 ms，球体掠过局部格空角不触壁" do
+    alias VoxelRegion.World.Mechanisms
+    motion = %VoxelRegion.RigidMotion{position_m: {1, 0, 0}}
+    cell = %{position_m: {0, 0, 0}, size_m: 0.125}
+    part = %{body: %{center_m: {0, 0, 0}, cells: [cell]}}
+    sim = %{parts: %{1 => part}, dynamic: [1], motions: %{1 => motion}}
+
+    live = %{
+      anchor: {0, 0, 0},
+      sim: sim,
+      valid_from_us: 0,
+      extents: %{1 => {0.0625, 0.0625, 0.0625}},
+      motion_frames: [{0, 25_000, sim.motions, sim.motions}]
+    }
+
+    state = %{mechanisms: %{7 => live}}
+    a = {0, -0.2185, -0.2705}
+    b = {2, -0.2185, -0.2705}
+    assert nil == Mechanisms.projectile_contact(state, {0.0, 0.025, a, b}, 0.25, 0)
+
+    assert {:terrain, _, _, :mechanism} =
+             Mechanisms.projectile_contact(state, {0.0, 0.025, {0, 0, 0}, {2, 0, 0}}, 0.25, 0)
+
+    assert Mechanisms.projectile_limit(state, 0, 50_000) == 25_000
+  end
+
 end

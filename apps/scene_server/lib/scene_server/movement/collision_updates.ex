@@ -289,14 +289,14 @@ defmodule SceneServer.Movement.CollisionUpdates do
   @doc "以 World 的消息顺序接纳 immutable delta/marker。"
   def enqueue(updates, item, now), do: %{updates | queue: :queue.in({item, now}, updates.queue)}
 
-  @doc "每步至多安装一个非空事务；空事务可跟随，marker 后留到下步。"
+  @doc "线性消费本步已到的事务前缀，未就绪窗口留在队首，已到 marker 交还 owner 安装。"
   def consume(updates, now, window_ready \\ true),
-    do: consume(updates, now, false, [], window_ready)
+    do: consume(updates, now, [], window_ready)
 
   @doc "提交本世界 tick 的派生碰撞版本；不可变 binary 与旧版本共享。"
   def record_tick(updates, tick, events) do
     Enum.reduce(events, updates, fn
-      {:delta, %{chunks: chunks} = delta, revision, _}, u ->
+      {:delta, %{chunks: chunks} = delta, revision, world}, u ->
         solid_ops = Map.get(delta, :solid_ops, [])
         delta_casters = Map.get(delta, :solid_casters, %{})
 
@@ -315,7 +315,7 @@ defmodule SceneServer.Movement.CollisionUpdates do
               u.seed_chunks
             end
 
-          %{u | revisions: [{tick, revision, u.world} | u.revisions], seed_chunks: seed_chunks}
+          %{u | revisions: [{tick, revision, world} | u.revisions], seed_chunks: seed_chunks}
         else
           u
         end
@@ -467,7 +467,11 @@ defmodule SceneServer.Movement.CollisionUpdates do
 
   defp retained_revisions(revisions, tick) do
     {newer, older} = Enum.split_while(revisions, fn {t, _, _} -> t > tick end)
-    newer ++ Enum.take(older, 1)
+
+    case older do
+      [{^tick, _, _} | _] -> newer ++ Enum.take_while(older, fn {t, _, _} -> t == tick end)
+      _ -> newer ++ Enum.take(older, 1)
+    end
   end
 
   defp record_artifact(updates, revision, chunks) do
@@ -507,7 +511,7 @@ defmodule SceneServer.Movement.CollisionUpdates do
     end)
   end
 
-  defp consume(updates, now, changed, events, window_ready) do
+  defp consume(updates, now, events, window_ready) do
     case :queue.peek(updates.queue) do
       :empty ->
         {updates, Enum.reverse(events)}
@@ -518,10 +522,6 @@ defmodule SceneServer.Movement.CollisionUpdates do
       {:value, {{:marker, ref, snapshot}, _}} ->
         {{:value, _}, queue} = :queue.out(updates.queue)
         {%{updates | queue: queue}, Enum.reverse([{:marker, ref, snapshot} | events])}
-
-      {:value, {%CanonicalDelta{chunks: chunks, solid_ops: solid_ops}, _}}
-      when changed and (chunks != [] or solid_ops != []) ->
-        {updates, Enum.reverse(events)}
 
       {:value, {%CanonicalDelta{} = delta, received}} ->
         {{:value, _}, queue} = :queue.out(updates.queue)
@@ -551,15 +551,7 @@ defmodule SceneServer.Movement.CollisionUpdates do
             queue_wait_us: max(updates.queue_wait_us, now - received)
         }
 
-        consume(
-          updates,
-          now,
-          changed or has_collision,
-          [
-            {:delta, delta, revision, us} | events
-          ],
-          window_ready
-        )
+        consume(updates, now, [{:delta, delta, revision, world} | events], window_ready)
     end
   end
 

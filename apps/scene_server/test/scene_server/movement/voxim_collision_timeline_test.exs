@@ -307,7 +307,7 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
   end
 
   @tag e1_case: :atomic
-  test "two-core transaction installs once at K and consecutive same-core versions each serve a P1 tick",
+  test "two-core and same-core transactions install separately before the same P1 step",
        ctx do
     join(ctx)
     advance(ctx, 2)
@@ -321,33 +321,26 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
     assert observe(ctx.scene).collision_revision == 1
     assert [] == native_events()
 
-    for {d, tick, revision, occupied} <- [
-          {d1, 3, 2, [true, true]},
-          {d2, 4, 3, [false, true]},
-          {d3, 5, 4, [true, true]}
-        ] do
-      info = advance(ctx, tick)
+    info = advance(ctx, 3)
 
-      assert [
-               {:p1_install, operations},
-               {:p1_step, [{10, _, _, _, _, _, _}], [{10, _, _, _}], probes}
-             ] =
-               native_events()
+    assert [
+             {:p1_install, ops1},
+             {:p1_install, ops2},
+             {:p1_install, ops3},
+             {:p1_step, [{10, _, _, _, _, _, _}], [{10, _, _, _}], [{:ok, _}, {:ok, _}]}
+           ] = native_events()
 
-      assert operations == CollisionUpdates.operations(d.chunks)
-      assert Enum.map(probes, &match?({:ok, _}, &1)) == occupied
-      assert {info.transaction_seq, info.collision_revision} == {d.transaction_seq, revision}
-      applied(d, tick, revision)
-      assert [] == outputs()
+    assert {info.transaction_seq, info.collision_revision} == {3, 4}
+
+    for {d, ops, revision} <- [{d1, ops1, 2}, {d2, ops2, 3}, {d3, ops3, 4}] do
+      assert ops == CollisionUpdates.operations(d.chunks)
+      applied(d, 3, revision)
     end
 
-    advance(ctx, 6)
+    assert [] == outputs()
+    advance(ctx, 4)
     assert [{:p1_step, _, _, _}] = native_events()
     assert [] == outputs()
-
-    IO.puts(
-      "E1_CROSS_CORE K=3 seq/revision/tick=1/2/3,2/3/4,3/4/5; two real P1 support probes old/new and one install per transaction"
-    )
   end
 
   test "real World commits and captures later immutable delta while Scene install is deliberately blocked",

@@ -69,6 +69,10 @@ defmodule SceneServer.Movement.PlayerEvadeTest do
     %{cid: cid, store: store, replication: replication, config: config, snapshot: snapshot}
   end
 
+  # 测试手动发布公共 tick，启动耗时不能让墙钟先行越过 InputStart 的接纳窗口。
+  @doc false
+  def now(origin), do: origin
+
   defp start_player(ctx, epoch) do
     identity = %Session.Identity{session_epoch: epoch, scene_id: 1, scene_epoch: 1}
 
@@ -76,7 +80,7 @@ defmodule SceneServer.Movement.PlayerEvadeTest do
       CollisionUpdates.new(SceneServer.Native.VoximMovement)
       |> CollisionUpdates.initialize(ctx.snapshot)
 
-    now = System.monotonic_time(:microsecond)
+    now = 0
 
     opts = [
       id: ctx.cid,
@@ -94,7 +98,7 @@ defmodule SceneServer.Movement.PlayerEvadeTest do
       scene_id: 1,
       scene_epoch: 1,
       sink: MmoContracts.Session.Outbound,
-      clock: {SceneServer.Movement.Clock, nil},
+      clock: {__MODULE__, now},
       mono_origin: now,
       time_mono_origin: now,
       time_origin: System.system_time(:microsecond),
@@ -121,7 +125,7 @@ defmodule SceneServer.Movement.PlayerEvadeTest do
   defp step_frames(pid, id, frames, start_tick) do
     Enum.reduce(frames, start_tick, fn frame, tick ->
       batch = %Movement.InputBatch{identity: id, frames: [frame]}
-      Player.input(pid, id, batch)
+      Player.input(pid, id, batch, div(tick * 1_000_000 + 59, 60))
       next_tick = tick + 1
       send(pid, {:timeline, next_tick, 0, 1, [], []})
       _ = Player.observe(pid)

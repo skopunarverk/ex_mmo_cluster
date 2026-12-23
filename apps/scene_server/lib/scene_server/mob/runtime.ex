@@ -222,6 +222,8 @@ defmodule SceneServer.Mob.Runtime do
        roll_timeout_ms: timeout,
        delivery_sup: delivery_sup,
        deliveries: %{},
+       trajectories: %{},
+       step_us: 0,
        dropped_ticks: 0
      })}
   end
@@ -265,10 +267,7 @@ defmodule SceneServer.Mob.Runtime do
     end
   end
 
-  def handle_cast({:scene_tick, tick, now, revision, players}, s),
-    do: handle_cast({:scene_tick, tick, now, revision, players, :local}, s)
-
-  def handle_cast({:scene_tick, tick, now, revision, players, source}, s) do
+  def handle_cast({:scene_tick, tick, now, revision, players, source, step_us}, s) do
     us = MmoContracts.ServerTime.server_us()
     {mode, sampler, source_error} = weather_source(s[:weather_ets_table], source, us)
     env = Map.merge(s.env, %{revision: revision, weather_fn: sampler})
@@ -291,7 +290,28 @@ defmodule SceneServer.Mob.Runtime do
     {field, spawns} =
       Spawner.step(s.field, now, us, env.protected_fn, s.runtime_epoch, env.ground_fn)
 
-    {field, events} = Field.step(field, sensed, env, now, 0.1)
+    {next_field, events} = Field.step(field, sensed, env, now, 0.1)
+
+    # 只记录实际积分的 100 ms；未调度的时段是缺口，出生和休眠再激活均从当前实步开始。
+    trajectories =
+      for id <- next_field.active_ids, into: %{} do
+        old = field.mobs[id]
+        current = next_field.mobs[id]
+        spec = Species.fetch!(field.species_catalog, current.species_id)
+        {valid, history} = Map.get(s.trajectories, id, {step_us - 100_000, []})
+        start = max(valid, step_us - 100_000)
+
+        steps =
+          if start < step_us do
+            [{start, step_us, center(old, spec), center(current, spec)} | Enum.take(history, 2)]
+          else
+            []
+          end
+
+        {id, {valid, steps}}
+      end
+
+    field = next_field
 
     # 空步没有恢复证据。同拍任一脚点缺样时，其他成功样本不能掩盖失败。
     {events, result} =
@@ -326,6 +346,8 @@ defmodule SceneServer.Mob.Runtime do
     next = %{
       s
       | field: field,
+        trajectories: trajectories,
+        step_us: step_us,
         weather_mode: mode,
         weather_error: error,
         tick: tick,
@@ -520,7 +542,8 @@ defmodule SceneServer.Mob.Runtime do
       case Field.spawn(s.field, species, resolved_pos, spawn_opts) do
         {:ok, field, id} ->
           log(s, :mob_spawn, id, %{species: species, pos: Tuple.to_list(resolved_pos)})
-          {:reply, {:ok, id}, %{s | field: field}}
+          valid = Keyword.get(opts,:valid_from_us,s.step_us)
+          {:reply, {:ok, id}, %{s | field: field,trajectories: Map.put(s.trajectories,id,{valid,[]})}}
 
         error ->
           {:reply, error, s}
@@ -647,6 +670,7 @@ defmodule SceneServer.Mob.Runtime do
   defp context(s, %{id: id} = m, body_for) do
     spec = Species.fetch!(s.field.species_catalog, m.species_id)
     eid = entity_id(s, id)
+    {valid,steps} = Map.get(s.trajectories,id,{s.step_us,[]})
 
     %{
       player: {:mob, self(), id},
@@ -657,6 +681,9 @@ defmodule SceneServer.Mob.Runtime do
       life_generation: m.body.life_generation,
       position: center(m, spec),
       sim_tick: s.tick,
+      valid_from_us: valid,
+      reach_mps: Field.reach_mps(spec),
+      trajectory: steps,
       velocity: m.velocity,
       profile: Field.profile(spec),
       scope: s.combat_scope,
