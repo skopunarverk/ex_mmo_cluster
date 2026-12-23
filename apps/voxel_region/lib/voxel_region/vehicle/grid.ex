@@ -18,6 +18,8 @@ defmodule VoxelRegion.Vehicle.Grid do
 
   # 现有真实材料 ID（来自 MmoContracts.VoxelMaterialCatalog / voxim_materials.json）
   @mat_stone 11
+  @mat_basalt 13
+  @mat_marble 14
   @mat_coal_ore 15
   @mat_glowstone 23
   @mat_copper 24
@@ -231,8 +233,73 @@ defmodule VoxelRegion.Vehicle.Grid do
     })
   end
 
+  @doc "银翼·星穹魔导截击机（西幻魔导高速截击机，60 Hz 连续三维球簇扫掠与双矢量推进）。"
+  @spec aether_interceptor() :: {:ok, Spec.t()} | {:error, term()}
+  def aether_interceptor do
+    fuselage =
+      for x <- -6..7, z <- -1..1, abs(z) == 0 or x in -5..4 do
+        cond do
+          x == 3 and z == 0 -> cell({x, 0, z}, @mat_marble, :helm)
+          abs(z) == 1 and x in -3..2 -> cell({x, 0, z}, @mat_energy_stone, :battery)
+          x in [-2, -1] and z == 0 -> cell({x, 0, z}, @mat_anima_stone, :anima)
+          z == 0 -> cell({x, 0, z}, @mat_marble, :keel)
+          true -> cell({x, 0, z}, @mat_basalt, :hull)
+        end
+      end
+
+    canopy = [
+      cell({4, 1, 0}, @mat_glass, :glass),
+      cell({3, 1, 0}, @mat_glass, :glass),
+      cell({2, 1, 0}, @mat_gilded_stone, :ornament)
+    ]
+
+    ducts =
+      for {id, x, z} <- [
+            {:rotor_fl, 2, -4},
+            {:rotor_fr, 2, 4},
+            {:rotor_rl, -3, -4},
+            {:rotor_rr, -3, 4}
+          ] do
+        ring =
+          for dx <- -2..2, dz <- -2..2, max(abs(dx), abs(dz)) == 2 do
+            cell({x + dx, 0, z + dz}, @mat_copper, :duct)
+          end
+
+        arms =
+          for {dx, dz} <- [{1, 0}, {-1, 0}, {0, 1}, {0, -1}],
+              do: cell({x + dx, 0, z + dz}, @mat_gilded_stone, :rigging)
+
+        [cell({x, 0, z}, @mat_copper, id) | ring ++ arms]
+      end
+
+    propulsion = [
+      cell({-4, 1, -1}, @mat_switch, :switch_port),
+      cell({-4, 1, 1}, @mat_switch, :switch_starboard),
+      cell({-6, 1, -1}, @mat_copper, :thruster_port),
+      cell({-6, 1, 1}, @mat_copper, :thruster_starboard),
+      cell({-6, 2, -2}, @mat_marble, :fin),
+      cell({-6, 2, 2}, @mat_marble, :fin)
+    ]
+
+    compile(%{
+      id: "aether_interceptor_v1",
+      name: "银翼·星穹魔导截击机",
+      kind: :quad_rotor,
+      powertrain_summary: "Twin Ducted Arcane Turbines + Dual Vector Thrusters",
+      deck_bounds: {{-1.5, -0.6}, {4.0, 0.6}},
+      helm_pos: {3.0, 1.0, 0.0},
+      max_pitch_rad: 0.55,
+      max_roll_rad: 0.85,
+      cells: dedup_cells(fuselage ++ canopy ++ propulsion ++ List.flatten(ducts))
+    })
+  end
+
   @doc "按载具 ID 查找并编译内置多动力载具目录。"
   @spec by_id(String.t() | atom()) :: {:ok, Spec.t()} | {:error, :unknown_vehicle}
+  def by_id(id)
+      when id in ["aether_interceptor_v1", "aether_interceptor", "interceptor", :interceptor],
+      do: aether_interceptor()
+
   def by_id(id) when id in ["qinglan_airship_v2", "qinglan_airship", "airship", :airship],
     do: qinglan_airship()
 
