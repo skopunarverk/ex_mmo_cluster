@@ -1,3 +1,7 @@
+> [!IMPORTANT]
+> **停更说明**：本公开仓库已停止维护与更新，后续开发已迁移至私有仓库。此仓库仅保留作为历史公开快照，不再接受新的代码提交或功能更新。
+>
+> *Notice: This public repository is no longer maintained or updated. Ongoing development has moved to a private repository; this repository remains available as a historical public snapshot.*
 <div align="center">
 
 # The Genesis Initiative · `ex_mmo_cluster`
