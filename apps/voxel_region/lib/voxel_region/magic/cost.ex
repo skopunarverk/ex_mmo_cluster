@@ -470,11 +470,7 @@ defmodule VoxelRegion.Magic.Cost do
          placed,
          physical,
          volume,
-         %Catalog{
-           runtime: rt,
-           construction: c,
-           caster: caster
-         },
+         %Catalog{construction: c, caster: caster} = catalog,
          extra_inject_s \\ %{}
        ) do
     start = %{units: 0, precision: 1, volume: 0.0, physical_mj: 0, loss_j: 0.0, b_w: nil}
@@ -487,16 +483,7 @@ defmodule VoxelRegion.Magic.Cost do
         volume_term = if part.symbol == "form.semblance", do: volume, else: acc.volume
         physical_mj = acc.physical_mj + energy_mj
 
-        b =
-          c.b0_w *
-            :math.pow(
-              max(
-                c.b_floor,
-                units * precision + volume_term / rt.reference_volume_m3 +
-                  physical_mj / 1000 / c.e_ref_j
-              ),
-              c.alpha
-            )
+        b = Structure.maintenance_power_w(units * precision, volume_term, physical_mj, catalog)
 
         inject_s = Map.get(extra_inject_s, part.symbol, energy_mj / 1000 / caster.max_power_w)
 

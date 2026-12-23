@@ -524,6 +524,11 @@ defmodule VoxelRegion.Damage do
 
   @doc "共用微格射线遍历，额外返回首次进入实占用微格的距离（米）。"
   def trace(origin, direction, range, state, at) do
+    trace_intervals(origin, direction, range, state, fn cell, _, _, acc -> at.(cell, acc) end)
+  end
+
+  @doc "沿同一微格射线按序回调格坐标和进入、离开距离（米），返回非空命中即可停止。"
+  def trace_intervals(origin, direction, range, state, at) do
     cell = origin |> Tuple.to_list() |> Enum.map(&floor(&1 * @micro)) |> List.to_tuple()
 
     axes =
@@ -543,9 +548,9 @@ defmodule VoxelRegion.Damage do
   end
 
   defp walk(cell, axes, range, state, at, entered) do
-    case at.(cell, state) do
+    {_, distance, _} = Enum.min_by(axes, &elem(&1, 1))
+    case at.(cell, entered, min(distance, range), state) do
       {nil, state} ->
-        {_, distance, _} = Enum.min_by(axes, &elem(&1, 1))
 
         if distance > range do
           {:error, :no_target, state}

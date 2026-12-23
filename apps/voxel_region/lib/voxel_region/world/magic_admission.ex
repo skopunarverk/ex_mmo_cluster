@@ -241,7 +241,7 @@ defmodule VoxelRegion.World.MagicAdmission do
   # 候选（待施放程序）的权重与类别：P1 一次施放一个组（决策稿 §3.1 `id_n` 恒为 0）。
   defp candidate(%Group{} = group, quotas) do
     thermal = Enum.any?(group.quality, &(&1.id == "cpl.thermal"))
-    flight = Enum.any?(group.motion, &(&1.id == "act.throw"))
+    flight = Enum.any?(group.motion, &(&1.id in ["act.throw", "move.transmit"]))
 
     %{
       units: weight(quotas, thermal, length(group.rules)),

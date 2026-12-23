@@ -12,7 +12,7 @@ defmodule VoxelRegion.MagicCouplingProgramTest do
     %{published: Catalog.load(Catalog.published_path()), catalog: CouplingProgram.catalog()}
   end
 
-  test "发布目录依次新增机械响应、测温与调色，保留全部原定义与预设", %{published: published, catalog: c} do
+  test "发布目录依次新增机械响应、测温与调色，除〈遇〉前提外保留原定义与预设", %{published: published, catalog: c} do
     previous = "000dd48c1c0bd6001d4fe0d93803020783c2e3422b9f8045d988716d200b44d2"
     base = Catalog.load(Application.app_dir(:voxel_region, "priv/magic/#{previous}.json"))
 
@@ -26,13 +26,14 @@ defmodule VoxelRegion.MagicCouplingProgramTest do
     assert %{mechanical | symbols: base.symbols, digest: base.digest} == base
     assert Map.drop(c.signals, [16, "env.temperature"]) == mechanical.signals
     assert Map.drop(c.knobs, [12, "glow.color"]) == mechanical.knobs
-    assert Map.drop(c.symbols, [33, 68]) == mechanical.symbols
+    assert Map.drop(c.symbols, [11, 31, 33, 68]) == VoxelRegion.TestSupport.MagicCatalog.expected_symbols(mechanical)
     assert Enum.take(c.presets, 35) == mechanical.presets
 
     assert %{
              c
              | symbols: mechanical.symbols,
                reserved: mechanical.reserved,
+               infowave: nil,
                limits: mechanical.limits,
                presets: mechanical.presets,
                signals: mechanical.signals,
@@ -48,7 +49,7 @@ defmodule VoxelRegion.MagicCouplingProgramTest do
     assert c.symbols[66].id == "cpl.mass_coupling"
     assert c.symbols[67].id == "cpl.radial_damping"
     assert c.symbols[68].id == "sense.field"
-    assert length(c.presets) == 39
+    assert length(c.presets) == 45
     for preset <- c.presets, do: assert({:ok, _} = Program.decode_ir(preset.program, c))
   end
 

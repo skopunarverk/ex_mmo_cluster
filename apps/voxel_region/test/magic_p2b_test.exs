@@ -61,9 +61,9 @@ defmodule VoxelRegion.MagicP2BTest do
            "结构账不闭合: before=#{l.stored_before_mj} in=#{inspect(l.in)} after=#{l.stored_after_mj} out=#{inspect(l.out)}"
   end
 
-  test "目录 P2-B 结构完整：39 已发布 / 12 预留 / 18 封存、backup_modes=[0,1,2]、2 个新预设零 rejects", %{v6: v6} do
-    assert map_size(v6.symbols) == 39
-    assert map_size(v6.reserved) == 12
+  test "目录 P2-B 结构完整：41 已发布 / 10 预留 / 18 封存、backup_modes=[0,1,2]、2 个新预设零 rejects", %{v6: v6} do
+    assert map_size(v6.symbols) == 41
+    assert map_size(v6.reserved) == 10
     assert map_size(v6.retired) == 18
     assert v6.limits.backup_modes == [0, 1, 2]
 

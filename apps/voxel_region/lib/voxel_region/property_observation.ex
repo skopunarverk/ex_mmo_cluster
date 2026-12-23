@@ -84,16 +84,33 @@ defmodule VoxelRegion.PropertyObservation do
   defp project_protection(value, _box), do: value
 
   # 结构记录与状态增量（魔法 v2 切片 4c）：出发点或落点宏格在窗口内的保留；删除（nil）不知旧位置，总是保留。
-  # 状态增量随完整记录一起运输（`World.Structures`），按同一位置筛选，编码时才投影成 20 B 增量。
+  # 状态增量随完整记录一起运输（`World.Structures`），按同一位置筛选，编码时才投影成 22 B 增量。
   defp project_structures(value, box) do
-    keep = fn records -> Map.filter(records, fn {_, r} -> r == nil or in_window?(r, box) end) end
+    keep = fn records ->
+      Enum.reduce(records, %{}, fn
+        {id, nil}, acc ->
+          Map.put(acc, id, nil)
+
+        {id, r}, acc ->
+          cond do
+            in_window?(r, box) -> Map.put(acc, id, Map.delete(r, :prev_window_cells))
+            Enum.any?(Map.get(r, :prev_window_cells, []), &contains?(&1, box)) -> Map.put(acc, id, nil)
+            true -> acc
+          end
+      end)
+    end
 
     value
     |> then(&if(Map.has_key?(&1, :structures), do: Map.update!(&1, :structures, keep), else: &1))
-    |> then(&if(Map.has_key?(&1, :structure_states), do: Map.update!(&1, :structure_states, keep), else: &1))
+    |> then(
+      &if(Map.has_key?(&1, :structure_states), do: Map.update!(&1, :structure_states, keep), else: &1)
+    )
   end
 
-  defp in_window?(record, box), do: Enum.any?(VoxelRegion.Magic.Semblance.cells(record), &contains?(&1, box))
+  defp in_window?(record, box) do
+    Enum.any?(VoxelRegion.Magic.Semblance.cells(record), &contains?(&1, box)) or
+      (is_map_key(record, :position) and solid_point_in_window?(record.position, box))
+  end
 
   # 待施放（施放前摇）：前摇中的记录按手边出发点宏格投影；已结算记录不带位置，总是保留。
   defp project_casts(%{casts: casts} = value, box),

@@ -121,9 +121,9 @@ defmodule VoxelRegion.Magic.Structure do
 
   @typedoc """
   一个干预场在本拍对某个目标的作用（`disruption_field/4` 的结果）：`env` 是环境因子增量，`seconds` 是本拍内
-  从拍首起的存续时长，即发出者拍首预付的 t_eff（0 < seconds ≤ 0.5）。
+  从拍首起的存续时长，即发出者拍首预付的 t_eff（0 < seconds ≤ 0.5）。波包以相对区间 start_s、end_s 表示场与采样段的交集。
   """
-  @type field :: %{env: float(), seconds: float()}
+  @type field :: %{optional(:start_s) => number(), optional(:end_s) => number(), env: float(), seconds: float()}
 
   @typedoc """
   `step/4` 的显式读数，全部由 World 提供：
@@ -1214,7 +1214,8 @@ defmodule VoxelRegion.Magic.Structure do
     local_k = Map.get(inputs, :local_temperature_k, temperature_k)
     env = environment(local_k, neighbors, embedded, catalog) + Map.get(inputs, :rate_env, 0.0)
     x = load_ratio(s)
-    line = line(s, x, env, fields, feed_w, catalog)
+    fields = intervals(fields, @tick_s)
+    line = line(s, x, env, fields, feed_w, catalog, @tick_s)
     debt = line.debt + release_debt(s, x, release_doses, catalog)
 
     # 第 7 步：出账。运行损耗按本拍装载计；泄漏部分（运行、修复、越线、偿还）进 pending_leak。
@@ -1241,7 +1242,7 @@ defmodule VoxelRegion.Magic.Structure do
     {s, deposit_requests, deposit_out} = deposit_leak(s, cell_c, rt)
 
     # 第 9 步：自动过载泄放（P2-A，设计 §5.5）：有〈泄〉且剩余次数 > 0，当 x ≥ 0.95 或欠账 ≥ 0.4 时沿泄放方向卸荷到 0.9·x*。
-    effective_env = env + Enum.sum(Enum.map(fields, &(&1.env * &1.seconds / @tick_s)))
+    effective_env = env + field_average(fields,@tick_s)
     # 本拍修复上限只取决于额定参数及供能功率，不随第 7、8 步的支出改变。
     x_star = steady_load_at_cap(s, effective_env, line.repair_cap, rt)
     {s, auto_vent_requests, auto_vent_out} = auto_vent(s, x_star, rt)
@@ -1339,7 +1340,7 @@ defmodule VoxelRegion.Magic.Structure do
   #   计入泄漏。干预剂量 = (有场时的越线量 − 无场时的越线量)·t，累加进 debt_int（§5.1）。
   # - 线内段：修复按 D 付；偿还 min(debt, (R_max − D)·t)，偿还耗能 e_r·偿还量计入泄漏；debt_int 按偿还比例同步减少。
   # 调用方再把 debt_int 截到不超过 debt（§5.1“始终 ≤ debt”）。
-  defp line(s, x, env, fields, feed_w, %Catalog{runtime: rt} = catalog) do
+  defp line(s, x, env, fields, feed_w, %Catalog{runtime: rt} = catalog, dt) do
     unit_rate = disruption_rate(s, x, 1, catalog)
     unit_cost = repair_unit_cost_j(s, catalog)
     repair_cap = repair_cap_at_cost(s, feed_w, unit_cost)
@@ -1357,7 +1358,7 @@ defmodule VoxelRegion.Magic.Structure do
       repair_cap: repair_cap
     }
 
-    Enum.reduce(pieces(fields), start, fn {t, extra_env}, acc ->
+    Enum.reduce(pieces(fields, dt), start, fn {t, extra_env}, acc ->
       rate = unit_rate * (env + extra_env)
 
       if rate > repair_cap do
@@ -1387,20 +1388,30 @@ defmodule VoxelRegion.Magic.Structure do
     end)
   end
 
-  # 每个场从拍首起存续 seconds；按各场结束时刻切段，返回 [{段长, 段内活动场的 env 增量之和}]，覆盖整拍。
-  defp pieces([]), do: [{@tick_s, 0}]
+  # 将场的真实起止时刻裁到本段，普通热拍默认从零开始。
+  defp pieces([], dt), do: [{dt, 0}]
 
-  defp pieces(fields) do
+  defp pieces(fields, dt) do
     bounds =
-      fields |> Enum.map(& &1.seconds) |> Enum.concat([@tick_s]) |> Enum.uniq() |> Enum.sort()
+      fields
+      |> Enum.flat_map(&[&1.start_s, &1.end_s])
+      |> Enum.concat([0.0, dt])
+      |> Enum.uniq()
+      |> Enum.sort()
 
-    {pieces, _} =
-      Enum.map_reduce(bounds, 0.0, fn bound, from ->
-        extra = fields |> Enum.filter(&(&1.seconds >= bound)) |> Enum.map(& &1.env) |> Enum.sum()
-        {{bound - from, extra}, bound}
-      end)
+    for [a, b] <- Enum.chunk_every(bounds, 2, 1, :discard), b > a do
+      {b - a, Enum.sum(for f <- fields, f.start_s <= a and f.end_s >= b, do: f.env)}
+    end
+  end
 
-    Enum.filter(pieces, fn {t, _} -> t > 0 end)
+  defp field_average(fields, dt), do: Enum.sum(for f <- fields, do: f.env * (f.end_s - f.start_s) / dt)
+
+  defp intervals(fields, dt) do
+    for f <- fields,
+        a = max(0.0, Map.get(f, :start_s, 0.0)),
+        b = min(dt, Map.get(f, :end_s, f.seconds)),
+        b > a,
+        do: %{start_s: a, end_s: b, env: f.env}
   end
 
   # §5.5：Δdebt = D0·P·(1 + κx²)·a_X·k_rel·(E_释放 / 1 kJ)·(1 − d / release_dose_radius_m)²。
@@ -2508,14 +2519,19 @@ defmodule VoxelRegion.Magic.Structure do
   `load_mj` 是总装载 E = E_op + |E_th|（整数 mJ）。
   """
   @spec running_loss_w(upkeep_params(), integer(), Catalog.t()) :: float()
-  def running_loss_w(params, load_mj, %Catalog{runtime: rt, construction: c}) do
+  def running_loss_w(params, load_mj, %Catalog{runtime: rt} = catalog) do
     factor = if match?(%{fold_state: :folded}, params), do: 0.1, else: 1.0
 
-    factor * rt.run_loss_ratio * c.b0_w *
+    factor * rt.run_loss_ratio * maintenance_power_w(params.units * params.precision, params.volume_m3, load_mj, catalog)
+  end
+
+  @doc "建构、维持与解码共用的基准维护功率 b（W）。"
+  def maintenance_power_w(complexity, volume_m3, load_mj, %Catalog{runtime: rt, construction: c}) do
+    c.b0_w *
       :math.pow(
         max(
           c.b_floor,
-          params.units * params.precision + params.volume_m3 / rt.reference_volume_m3 +
+          complexity + volume_m3 / rt.reference_volume_m3 +
             load_mj / 1000 / c.e_ref_j
         ),
         c.alpha
@@ -3001,6 +3017,141 @@ defmodule VoxelRegion.Magic.Structure do
 
   # 相干度 C = 1 − c_d·debt（§4.3）。
   defp coherence(s, rt), do: 1 - rt.coherence_loss_per_debt * s.debt_micro / @micro
+
+  @doc "按目录紧凑度确定解码期（秒）。"
+  def decode_duration_s(mode, catalog), do: elem(catalog.infowave.decode_duration_s, mode_index(mode))
+
+  defp mode_index("standard"), do: 0
+  defp mode_index("compact"), do: 1
+
+  @doc "按当前装载计算解码构型调整与维护耗散（整数 mJ）。"
+  def decode_cost_mj(s, mode, catalog) do
+    dt = decode_duration_s(mode, catalog)
+    rad = elem(catalog.infowave.decode_rad, mode_index(mode))
+    c = catalog.construction
+    b = maintenance_power_w(s.units * s.precision, s.volume_m3, load_mj(s), catalog)
+    round(1000 * (c.eta_j_s_per_rad2 * rad * rad / dt + b * dt))
+  end
+
+  @doc "未显现的单包只支付紧凑维持、修复与介质传播。时长为秒，路程为米。"
+  def step_transmit(s, inputs, dt, ds, catalog) when dt > 0 and ds >= 0 do
+    wave = catalog.infowave
+
+    alpha =
+      case inputs.medium do
+        :air -> wave.air_atten_per_m
+        :liquid -> wave.liquid_atten_per_m
+        :solid -> wave.solid_atten_per_m
+      end
+
+    prop = round(load_mj(s) * (1 - :math.exp(-alpha * ds)))
+    factor = compact_factor(inputs.compactness, catalog)
+    wave_step(s, inputs, dt, factor, prop, 0, catalog)
+  end
+
+  defp compact_factor(mode, catalog), do: elem(catalog.infowave.compact_run_factor, mode_index(mode))
+
+  @doc "邻域使用拍首运行功率，未显现的波包按紧凑度折算。"
+  def neighbor_leak_w(s, body, catalog) do
+    factor =
+      case body do
+        %{infowave: %{mode: mode}} -> compact_factor(mode, catalog)
+        _ -> 1.0
+      end
+
+    factor * running_loss_w(s, load_mj(s), catalog)
+  end
+
+  @doc "解码维护已计入构型费，区间只支付干预与修复。"
+  def step_decode_interval(s, inputs, dt, catalog), do: wave_step(s, inputs, dt, 0.0, 0, 0, catalog)
+
+  @doc "一次结清完整解码期，用于纯值推演。"
+  def settle_decode(s, inputs, mode, catalog),
+    do:
+      settle_decode(s, inputs, decode_duration_s(mode, catalog), decode_cost_mj(s, mode, catalog), catalog)
+
+  @doc "只结清尚未采样的末段与解码开始时确定的构型耗散，显现时重置计时。"
+  def settle_decode(s, inputs, dt, cost, catalog) do
+    {final, out} = wave_step(s, inputs, dt, 0.0, 0, cost, catalog)
+
+    # 〈乱〉寿命和从出生计时的〈时〉从首次显现起算，传输和解码不消耗活动期。
+    if final.status == :running do
+      elapsed = final.last_tick - final.born_tick
+
+      rules =
+        for rule <- final.rules do
+          readings =
+            Enum.map(rule.readings, fn
+              %{kind: :timer} = timer -> %{timer | due_tick: timer.due_tick + elapsed}
+              reading -> reading
+            end)
+
+          %{rule | readings: readings}
+        end
+
+      {%{final | born_tick: final.last_tick, rules: rules}, out}
+    else
+      {final, out}
+    end
+  end
+
+  defp wave_step(s, inputs, dt, factor, prop, decode, catalog) do
+    rt = catalog.runtime
+
+    env =
+      environment(inputs.temperature_k, Map.get(inputs, :neighbors, []), inputs.medium == :solid, catalog)
+
+    fields = intervals(Map.get(inputs, :fields, []), dt)
+    line = line(s, load_ratio(s), env, fields, 0, catalog, dt)
+    run = factor * running_loss_w(s, load_mj(s), catalog) * dt
+    prop = min(prop, s.e_op_mj)
+    upkeep = min(s.e_op_mj - prop, round((run + line.repair_j + line.overline_j + line.repay_j) * 1000))
+    paid = min(s.e_op_mj - prop - upkeep, decode)
+    debt = round(line.debt * @micro)
+
+    next = %{
+      s
+      | e_op_mj: s.e_op_mj - prop - upkeep - paid,
+        debt_micro: debt,
+        debt_int_micro: min(debt, round(line.debt_int * @micro))
+    }
+
+    {heat, rad} = split(paid, rt.leak_heat_fraction)
+    {leak, radiation} = split(upkeep, rt.leak_heat_fraction)
+    requests = deposit(leak, :leak) ++ deposit(heat, :decode)
+
+    out = %{
+      prop_radiation_mj: prop,
+      decode_heat_mj: heat,
+      decode_radiation_mj: rad,
+      leak_heat_mj: leak,
+      leak_radiation_mj: radiation
+    }
+
+    effective = env + field_average(fields, dt)
+    x_star = steady_load_at_cap(next, effective, line.repair_cap, rt)
+    x = load_ratio(next)
+    metrics = %{load: x, steady_load: x_star, coherence: coherence(next, rt)}
+
+    {final, requests, out, events} =
+      case termination(next, x, x_star, rt) do
+        nil ->
+          {next, requests, out, []}
+
+        reason ->
+          {ended, release, released, event} = terminate(next, reason, rt)
+          {ended, requests ++ release, add_out(out, released), [event]}
+      end
+
+    {final,
+     %{
+       requests: requests,
+       events: events,
+       triggered: [],
+       metrics: metrics,
+       ledger: ledger(stored_mj(s), final, %{}, out)
+     }}
+  end
 
   defp stored_mj(s), do: s.e_op_mj + s.e_th_mj + s.kinetic_mj + s.pending_leak_mj
 

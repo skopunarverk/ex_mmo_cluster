@@ -60,7 +60,7 @@ defmodule VoxelRegion.MagicP2DTest do
       d39a545d70621e3d6940e31c7f3e2d1f35e5d5ac410506362b4a7817f3eb104e
     )
 
-    assert length(c.presets) == 39
+    assert length(c.presets) == 45
     assert c.limits.counts.n_energy == 2
     assert c.limits.counts.n_motion == 2
     assert c.knobs["glow.power"].min == 0
@@ -69,7 +69,7 @@ defmodule VoxelRegion.MagicP2DTest do
     for digest <- parents do
       old = Catalog.load(Application.app_dir(:voxel_region, "priv/magic/#{digest}.json"))
       assert Base.encode16(old.digest, case: :lower) == digest
-      assert Map.take(c.symbols, Map.keys(old.symbols)) === old.symbols
+      assert Map.take(c.symbols, Map.keys(old.symbols)) === VoxelRegion.TestSupport.MagicCatalog.expected_symbols(old)
       assert c.retired === old.retired
       assert Map.take(c.signals, Map.keys(old.signals)) === old.signals
 
@@ -85,12 +85,12 @@ defmodule VoxelRegion.MagicP2DTest do
 
   test "连续发布，保留原符号和旧预设原始字节，追加光感、折叠与连施构型", %{c: c} do
     old = Catalog.load(Application.app_dir(:voxel_region, "priv/magic/#{@old}.json"))
-    assert {map_size(c.symbols), map_size(c.reserved), map_size(c.retired)} == {39, 12, 18}
+    assert {map_size(c.symbols), map_size(c.reserved), map_size(c.retired)} == {41, 10, 18}
 
     assert Enum.sort(Map.keys(c.symbols) ++ Map.keys(c.reserved) ++ Map.keys(c.retired)) ==
              Enum.to_list(0..68)
 
-    assert Map.take(c.symbols, Map.keys(old.symbols)) == old.symbols
+    assert Map.take(c.symbols, Map.keys(old.symbols)) == VoxelRegion.TestSupport.MagicCatalog.expected_symbols(old)
     assert Enum.take(c.presets, 29) == old.presets
     raw = Jason.decode!(File.read!(Catalog.published_path()))
     poses = for k <- ~w(symbols signals knobs), item <- raw[k], do: item["pose"]

@@ -72,8 +72,8 @@ defmodule MmoContracts.MagicWireTest do
              {:error, :invalid_structure_state}
   end
 
-  test "Hello 71 接纳当前握手，拒绝 Hello 68 与更早版本" do
-    assert Session.Codec.protocol_version() == 74
+  test "Hello 75 接纳当前握手，拒绝 Hello 74 与更早版本" do
+    assert Session.Codec.protocol_version() == 75
 
     # 魔法 v2 冻结样本在 Hello 46 冻结，Hello 47 扩展 0x7E 灵炁后缀，Hello 48 追加经济帧 18..26、不改样本字节；
     # Hello 49 给 PropertyBatch 追加 bursts；Hello 50..53 演进动量与结构碰撞线契约；
@@ -82,14 +82,15 @@ defmodule MmoContracts.MagicWireTest do
     # Hello 60 开放身体锚，Hello 65 开放 coupling_mask 位 6（:conduct），PropertyBatch 布局保持不变。
     assert @wire["protocol_version"] == 46
     assert @wire["property_batch_protocol_version"] == 49
-    hello = %Session.Hello{protocol_version: 74, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+    hello = %Session.Hello{protocol_version: 75, kernel_id: <<1::256>>, profile_id: <<2::256>>}
     {:ok, packet} = Session.Codec.encode(hello)
-    <<prefix::binary-size(9), 74::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 75::16, tail::binary>> = IO.iodata_to_binary(packet)
 
-    assert {:ok, %Session.Hello{protocol_version: 74}} =
-             Session.Codec.decode(prefix <> <<74::16>> <> tail)
+    assert {:ok, %Session.Hello{protocol_version: 75}} =
+             Session.Codec.decode(prefix <> <<75::16>> <> tail)
 
     for old <- [
+          74,
           68,
           67,
           66,
@@ -229,7 +230,43 @@ defmodule MmoContracts.MagicWireTest do
            ]
 
     assert Enum.map(Codec.structure_status_bits(), &Atom.to_string/1) ==
-             @wire["structure_status_bits"]
+             @wire["structure_status_bits"] ++ ~w(transmitting decoding)
+  end
+
+  test "Hello 75 单包的两个阶段在完整记录与增量共用同一位序" do
+    {:ok, records} =
+      Codec.decode_structures(bytes(sample("structure_record_v2_fireball_flight")) <> <<0::24>>)
+
+    [{id, record}] = Map.to_list(records)
+
+    for {phase, mask} <- [transmitting: 0x40, decoding: 0x80] do
+      full = %{id => %{record | status: [phase]}}
+
+      assert <<_::binary-size(145), ^mask, _::binary-size(17)>> =
+               wire = Codec.encode_structures(full)
+
+      assert {:ok, ^full} = Codec.decode_structures(wire)
+
+      delta = %{
+        id => %{
+          load: 1,
+          coherence: 2,
+          status: [phase],
+          failed_segments: 0,
+          temperature_dk: 0,
+          glow_w: 3,
+          glow_color: 0
+        }
+      }
+
+      assert <<_::binary-size(14), ^mask, _::binary-size(7)>> =
+               wire = Codec.encode_structure_states(delta)
+
+      assert {:ok, ^delta} = Codec.decode_structure_states(wire)
+
+      assert {:error, :invalid_structure_state} =
+               Codec.decode_structure_states(binary_part(wire, 0, 21))
+    end
   end
 
   test "结构记录 v2：灯为无质量静止（flags 0x02）、火球有质量飞行（flags 0x01、status 位 4），无〈热〉温度为 0" do
@@ -417,11 +454,16 @@ defmodule MmoContracts.MagicWireTest do
 
           # Hello 58/64 的冻结反例分别由 Hello 60（身体锚）与 Hello 65（:conduct 位 6）正例覆盖。
           String.starts_with?(id, ["structure", "property_batch"]) and
-            id not in ["structure_anchor_type_2", "structure_coupling_reserved"]
+            id not in [
+              "structure_anchor_type_2",
+              "structure_coupling_reserved",
+              "structure_status_reserved",
+              "structure_states_status_reserved"
+            ]
         end
       )
 
-    assert length(negatives) == 18
+    assert length(negatives) == 16
 
     for n <- negatives do
       result =

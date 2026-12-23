@@ -1539,7 +1539,20 @@ defmodule VoxelRegion.World.Thermal do
   @doc "热账累加一项。"
   def ledger(thermal, key, value), do: Map.update(thermal, key, value, &(&1 + value))
 
+  @doc "单包辐射归入结构总账，解码热已由沉积路径记入释放或无热沉辐射。三项明细只用于观察。"
+  def account_infowave(t, out, sink?) do
+    heat = if sink?, do: out.decode_heat_mj, else: 0
+    radiation = out.decode_radiation_mj + out.decode_heat_mj - heat
+
+    t
+    |> ledger(:anima_radiated_mj, out.prop_radiation_mj + out.decode_radiation_mj)
+    |> ledger(:infowave_prop_radiation_mj, out.prop_radiation_mj)
+    |> ledger(:infowave_decode_heat_mj, heat)
+    |> ledger(:infowave_decode_radiation_mj, radiation)
+  end
+
   # 同格已有热源（同一施法的脚下与目标、连续施法或冷热叠加）时合并净余量：正值加热、负值吸热，均在一个热提交内放完。
+
   @doc "把能量作为 0.5 s 放完的有限热源落到目标宏格。"
   def deposit_heat(thermal, _target, energy) when energy <= 0, do: thermal
   def deposit_heat(thermal, target, energy), do: apply_finite_heat(thermal, target, energy * 1.0)

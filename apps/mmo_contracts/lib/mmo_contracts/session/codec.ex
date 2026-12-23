@@ -42,7 +42,8 @@ defmodule MmoContracts.Session.Codec do
   #           （CanonicalBootstrap/CollisionWindow/CollisionApplied/TimelineFence/PropertyBatch）尾部追加 shard_id:u32 BE；
   #           0x79 VoxelLogTransaction 增加可选小端元数据 tag 4（shard_id:u32 LE，零分片零字节保持 G0 冻结样本不变）。
   # Hello 74：施放方向、落位与齐射驻留。
-  @protocol_version 74
+  # Hello 75：显式单包 InfoWave 状态位 transmitting / decoding。
+  @protocol_version 75
   @max_weather_frame_span_us 86_400_000_000
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()

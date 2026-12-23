@@ -9,19 +9,19 @@ defmodule MmoContracts.ServiceEndpointsWireTest do
   @id_bytes <<1::64, 2::64, 3::64>>
 
   test "Hello 71 协商并拒绝旧版 Hello 68" do
-    assert Codec.protocol_version() == 74
+    assert Codec.protocol_version() == 75
 
     {:ok, packet} =
       Codec.encode(%Session.Hello{
-        protocol_version: 74,
+        protocol_version: 75,
         kernel_id: <<1::256>>,
         profile_id: <<2::256>>
       })
 
-    <<prefix::binary-size(9), 74::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 75::16, tail::binary>> = IO.iodata_to_binary(packet)
 
-    assert {:ok, %Session.Hello{protocol_version: 74}} =
-             Codec.decode(prefix <> <<74::16>> <> tail)
+    assert {:ok, %Session.Hello{protocol_version: 75}} =
+             Codec.decode(prefix <> <<75::16>> <> tail)
 
     assert {:error, :invalid_m1_message} = Codec.decode(prefix <> <<68::16>> <> tail)
   end

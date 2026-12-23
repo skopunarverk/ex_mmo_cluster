@@ -1,6 +1,6 @@
 defmodule VoxelRegion.Magic.Catalog do
   @moduledoc """
-  全局系统功能（魔法）：魔法目录 v5——施法者常数、上限、构造与运行期参数、配额与符号清单的唯一服务端读取入口。
+  全局系统功能（魔法）：魔法目录 v5/v6——施法者常数、上限、构造与运行期参数、配额与符号清单的唯一服务端读取入口。
 
   schema 见 `docs/10-active/magic/2026-11-19-catalog-v5-schema.md`（符号组合魔法 v2，切片 0a）。
   唯一作者源是本仓 `apps/voxel_region/priv/magic/<sha256>.json`（不可变、按内容寻址，切片 3 决策 P9）：
@@ -11,8 +11,8 @@ defmodule VoxelRegion.Magic.Catalog do
   解码为 `%VoxelRegion.Magic.Catalog{}`：符号表按 u16 下标索引（`Catalog.Symbol` / `Catalog.Slot`）、预留下标表
   （`reserved`，设计 v2.4 K3：未开放阶段的下标只占位，解码层按未知下标拒绝）、计数上限、`backup_modes`、配额、
   运行期常数、可选的灵炁场段（`anima`，仅在符号表发布 `energy.gather` 时必填且须含 5 个正浮点常数与
-  `draw_efficiency ∈ (0, 1]`，未发布时不得提供）
-  与预设字节；任何不符都抛出带字段路径的 `ArgumentError`。
+  `draw_efficiency ∈ (0, 1]`，未发布时不得提供）、
+  随 `move.transmit` 发布的单包传播与解码参数（`infowave`）与预设字节；任何不符都抛出带字段路径的 `ArgumentError`。
   预设逐个经 `Program.diagnose_ir/2` 解码，保证发布的预设都是合法程序。
 
   版本 4（v1 JSON 程序的旧目录）已随切片 3 删除（决策稿 `2026-11-19-slice3-protocol.md` §6）：部署 v4 文件时
@@ -168,6 +168,7 @@ defmodule VoxelRegion.Magic.Catalog do
     :presets,
     version: 5,
     anima: nil,
+    infowave: nil,
     retired: %{},
     signals: %{},
     knobs: %{},
@@ -217,7 +218,7 @@ defmodule VoxelRegion.Magic.Catalog do
   # 读数来源（设计 v2.10 E2、魔法 v3）：读数段符号必填；v6 的通用〈读〉由所引信号决定来源，写 dynamic。
   @reading_sources %{"external" => :external, "self" => :self}
   @reading_sources_v6 Map.put(@reading_sources, "dynamic", :dynamic)
-  @top_fields ~w(version caster construction limits quotas runtime semblance anima group_signature symbols
+  @top_fields ~w(version caster construction limits quotas runtime semblance anima infowave group_signature symbols
     reserved_symbols presets)
   @top_fields_v6 @top_fields ++ ~w(retired_symbols signals knobs rate_modulation)
   @signal_fields ~w(code id provider_tags reading_source class unit min max ops units precision pose enum timer)
@@ -250,7 +251,7 @@ defmodule VoxelRegion.Magic.Catalog do
     leak_heat_fraction release_heat_fraction thermal_sleep_delta_k thermal_sleep_power_w quote_life_slices
     scratch_unit_step scratch_precision_step)a
 
-  @published_digest "5d170f2b6bb43c36d1f7514fc39cef419943e91551b3e446dd2fe0b1a8797605"
+  @published_digest "b5e443d0017cc20216fc5b585e8ae32c69389f24a946f804ce27707f52bded05"
 
   @doc "当前正式发布目录（v6）的 sha256 十六进制摘要。"
   def published_digest, do: @published_digest
@@ -370,6 +371,7 @@ defmodule VoxelRegion.Magic.Catalog do
           positive!(semblance, "thermal_conductivity_w_per_m_k", "semblance")
       },
       anima: anima!(data, symbols),
+      infowave: infowave!(data, symbols, version),
       group_requires_all:
         tags!(object!(data, "group_signature")["requires_all"], "group_signature.requires_all"),
       symbols: symbols,
@@ -456,6 +458,38 @@ defmodule VoxelRegion.Magic.Catalog do
       |> Map.new(fn {key, value} -> {key, value * 1.0} end)
     else
       check!(not Map.has_key?(data, "anima"), "anima", "未发布 energy.gather 时不得提供 anima 段")
+      nil
+    end
+  end
+
+  defp infowave!(data, symbols, version) do
+    if Enum.any?(symbols, fn {_, s} -> s.id == "move.transmit" end) do
+      check!(version == 6, "infowave", "传输须使用目录 v6")
+      wave = object!(data, "infowave")
+      pairs = ~w(compact_run_factor decode_duration_s decode_rad)a
+
+      attenuation =
+        numbers!(
+          wave,
+          ~w(air_atten_per_m liquid_atten_per_m solid_atten_per_m)a,
+          "infowave",
+          Enum.map(pairs, &Atom.to_string/1)
+        )
+
+      Enum.reduce(pairs, attenuation, fn key, acc ->
+        values = wave[Atom.to_string(key)]
+
+        check!(
+          is_list(values) and length(values) == 2 and
+            Enum.all?(values, &(is_number(&1) and &1 > 0 and (key != :compact_run_factor or &1 <= 1))),
+          "infowave.#{key}",
+          "须为两个正数，运行系数不得超过 1"
+        )
+
+        Map.put(acc, key, List.to_tuple(values))
+      end)
+    else
+      check!(not Map.has_key?(data, "infowave"), "infowave", "未发布 move.transmit 时不得提供 infowave 段")
       nil
     end
   end

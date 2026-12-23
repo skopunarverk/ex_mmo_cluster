@@ -278,8 +278,12 @@ defmodule VoxelRegion.MagicAdmissionWorldTest do
     assert admission(c).casters[1001].flights == 3
     assert_rejected(c, a, :flight_quota, fn -> bolt(c, a, 3_500_000) end)
 
+    # 单包同样占用在飞名额，手边普通灯不占。
+    remote = Enum.find(VoxelRegion.Magic.Catalog.load(@catalog).presets, &(&1.id == "remote_lamp"))
+    assert_rejected(c, a, :flight_quota, fn -> spell(c, a, @leaf_micro, remote.program, 4_000_000) end)
+
     # 飞行名额只数飞行中的：同一施法者此刻仍能放不飞的灯（6 个结构上限未到）。
-    assert {:ok, %{outcome: nil}} = lamp(c, a, 4_000_000)
+    assert {:ok, %{outcome: nil}} = lamp(c, a, 4_500_000)
   end
 
   @tag quotas: %{"region_budget_units" => 8, "region_reserve_units" => 2}

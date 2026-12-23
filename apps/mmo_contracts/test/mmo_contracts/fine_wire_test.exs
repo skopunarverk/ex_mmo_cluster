@@ -9,9 +9,9 @@ defmodule MmoContracts.FineWireTest do
   @segment <<2, 1::16-little, @definition::binary, 1::16-little, @row::binary>>
 
   test "Hello 72 保留多格探矿且拒绝同号旧布局与旧 Hello" do
-    assert Session.Codec.protocol_version() == 74
+    assert Session.Codec.protocol_version() == 75
 
-    for v <- [70, 71, 72, 73, 75] do
+    for v <- [70, 71, 72, 73, 74, 76] do
       assert {:error, :invalid_m1_message} =
                Session.Codec.decode(<<255, 1::16, 1, 1, 66::32, v::16, 0::512>>)
     end

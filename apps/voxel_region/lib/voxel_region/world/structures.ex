@@ -127,7 +127,9 @@ defmodule VoxelRegion.World.Structures do
     （设计 §5.8）；施放时的弹道求交只作线上记录里的预测，长度到报价推导的预计飞行时长为止（`flight_horizon_s/4`）。
     所有投掷结构都没有射程终点（用户 2026-11-26 批准）：无质量者直线匀速、有质量者按弹道，直到接触、落地或飞行中衰竭；
     射程与距离衰减都由能量账推导，目录 `limits.range_m` 只作施法域（形成位置、准星、〈附〉格面）。
-  - 飞行中照常在热拍步进（不进热内核），位置取已推进到的飞行时长；在飞行中终止（衰竭、〈满〉〈时〉触发等）就地释放，
+  - 显式传输单包由投射物时钟按微格内实距和实际时长结算，不采样人物、不参与机械碰撞。
+    传输与解码时仅同步热拍号，显现后从当前拍开始计时。
+  - 普通投掷飞行中照常在热拍步进（不进热内核），位置取已推进到的飞行时长；在飞行中终止（衰竭、〈满〉〈时〉触发等）就地释放，
     终态快照的落点即该位置，释放落不进格、计入辐射账。
   - 投射物提交点（`land/5`、`hit_body/5`、`deliver/3`、`dissipate/3`）：动能经 `settle_kinetic/1` 在命中格沉积，〈遇〉按
     `last_tick + 1` 求值（含读数丢失），〈散〉在同一提交点 `respond/3` 结算；人物命中冻结交付，等 Player 接纳后终止。
@@ -228,6 +230,17 @@ defmodule VoxelRegion.World.Structures do
 
       "anchor.body" ->
         {:ok, launch({:free, actor.position}, eye, velocity, massless), state}
+
+      "anchor.hand" when is_map_key(effect, :transmit) ->
+        origin = hand_point(actor, direction)
+        rest = Semblance.rest_on_face(effect.site, effect.normal, half)
+        delta = vec_sub(rest, origin)
+        speed = effect.transmit["speed_mmps"] / 1000
+        velocity = VoxelRegion.MechanismVector.scale(unit_velocity(delta, direction), speed)
+        wave = %{target: effect.target, speed: speed, mode: effect.transmit["compactness"],
+                 anchor_lost: false, prop_mj: 0, maint_mj: 0}
+        {:ok, %{origin: origin, rest: rest, velocity: velocity, flight_s: vec_norm(delta) / speed,
+                contact: nil, infowave: wave}, state}
 
       "anchor.hand" ->
         # 静止承力结构（如随身护盾）沿施法者水平面朝方向在正前方展开并贴齐脚下地面，
@@ -626,6 +639,7 @@ defmodule VoxelRegion.World.Structures do
           end
         end
     }
+    |> Map.merge(Map.take(launch, [:infowave]))
     |> Map.merge(Map.get(launch, :mount, %{}))
     |> bind_body_life(anchor_type, actor)
   end
@@ -640,6 +654,8 @@ defmodule VoxelRegion.World.Structures do
   NPC 与测试施法者不采样）：飞行中的物理体记下施法者的 cid、会话身份、生命代次与施放时位置，采样后端据此找施法者的当前
   owner 并判战斗范围（`Harm`，设计 §12.1 的 World 侧判定点）。
   """
+  def sampled(%{infowave: _} = body, _actor), do: body
+
   def sampled(
         %{flight: %{} = flight, ends_on_contact: ends} = body,
         %{life_generation: _} = actor
@@ -758,6 +774,9 @@ defmodule VoxelRegion.World.Structures do
 
   def position(%{body: body}), do: position(body)
 
+  def position(%{infowave: _, flight: %{age_s: age}} = body),
+    do: Semblance.position(body.origin, body.velocity, age, true)
+
   def position(%{flight: %{age_s: age}} = body),
     do: Semblance.position(body.origin, body.velocity, age, body.massless)
 
@@ -813,11 +832,11 @@ defmodule VoxelRegion.World.Structures do
     }
   end
 
-  @doc "飞行中的结构（不含已冻结人物命中交付的），按 id 升序。"
+  @doc "投射物时钟驱动的结构（含单包解码，不含已冻结人物命中交付），按 id 升序。"
   def flights(state),
     do:
       all(state)
-      |> Enum.filter(fn {_, e} -> e.body.flight != nil and not Map.has_key?(e, :delivery) end)
+      |> Enum.filter(fn {_, e} -> (e.body.flight != nil or Map.has_key?(e.body, :infowave)) and not Map.has_key?(e, :delivery) end)
       |> Enum.sort()
 
   @doc "已冻结、等待目标 Player 接纳的人物命中交付，按 id 升序。"
@@ -851,7 +870,9 @@ defmodule VoxelRegion.World.Structures do
 
   @doc "新结构的条目：结构值、物理体与出生时的动态字段（`Structure.wire/1` 的出生子句，加飞行位）。"
   def entry(%Structure{} = s, body, quote) do
-    %{structure: s, body: body, wire: with_flight(Structure.wire({s, quote}), body.flight != nil)}
+    wire = with_flight(Structure.wire({s, quote}), body.flight != nil)
+    wire = if Map.has_key?(body, :infowave), do: wave_wire(wire, :transmitting, 0.0), else: wire
+    %{structure: s, body: body, wire: wire}
   end
 
   defp with_flight(wire, true), do: %{wire | status: Enum.uniq(wire.status ++ [:flying])}
@@ -893,6 +914,7 @@ defmodule VoxelRegion.World.Structures do
       glow_color: wire.glow_color,
       mount_face: Map.get(body, :mount_face, 0)
     }
+    |> then(fn r -> if Map.has_key?(body, :infowave), do: Map.put(r, :position, position(body)), else: r end)
   end
 
   @doc "全部运行中结构的存在记录（live 1），观察快照用。"
@@ -913,7 +935,7 @@ defmodule VoxelRegion.World.Structures do
         is_integer(seq) and seq >= 1 and is_integer(n) and n >= 0,
         not Map.has_key?(entry, :delivery),
         Structure.contact_enabled?(s),
-        body.flight == nil,
+        body.flight == nil, not Map.has_key?(body, :infowave),
         {hx, hy, hz} = body.half,
         hx > 0 and hy > 0 and hz > 0 do
       build_solid_collider(seq, n, s, body)
@@ -1317,11 +1339,12 @@ defmodule VoxelRegion.World.Structures do
         _ -> @body_keys
       end
 
+    keys = if Map.has_key?(body, :infowave), do: [:infowave | keys], else: keys
     keys = if anchor == @body_anchor, do: [:target_life_generation | keys], else: keys
     keys = if Map.has_key?(body, :proto_id), do: [:proto_id | keys], else: keys
     keys = if Map.has_key?(body, :launch_origin), do: [:launch_origin | keys], else: keys
 
-    Enum.sort(Map.keys(body)) == Enum.sort(keys) and shape in 0..2 and
+    valid_wave?(body) and Enum.sort(Map.keys(body)) == Enum.sort(keys) and shape in 0..2 and
       valid_mount?(body) and
       Enum.all?([a, b, c], &(is_number(&1) and &1 > 0)) and
       is_number(flight) and flight >= 0 and is_integer(caster) and
@@ -1335,6 +1358,14 @@ defmodule VoxelRegion.World.Structures do
   end
 
   defp body?(_), do: false
+
+  # 冷启只需要散解，阶段与飞行进度必须一致。
+  defp valid_wave?(%{infowave: %{target: %{micro: {_, _, _}}, mode: mode} = wave, flight: flight}) do
+    mode in ["standard", "compact"] and is_boolean(wave[:anchor_lost]) and
+      if flight == nil, do: is_integer(wave[:decode_start_us]), else: match?(%{source: nil}, flight)
+  end
+
+  defp valid_wave?(body), do: not Map.has_key?(body, :infowave)
 
   # v8 固定热板有宿主接触但没有面灯字段。v9 的非零面号和宿主接触必须同时存在。
   defp valid_mount?(%{contact: %{mounted: true}, mount_face: face, mount_size_m: side, anchor_type: 1}),
@@ -1473,7 +1504,7 @@ defmodule VoxelRegion.World.Structures do
   defp thermal_node?(%{structure: s, body: body} = e),
     do:
       not Structure.folded?(s) and s.c_th_j_per_k != nil and s.thermal_enabled and
-        body.flight == nil and
+        body.flight == nil and not Map.has_key?(body, :infowave) and
         not Map.has_key?(e, :delivery)
 
   defp woken?(state, id, %{structure: s, body: body} = e) do
@@ -1511,7 +1542,7 @@ defmodule VoxelRegion.World.Structures do
       %{structure: s, body: body} = entry
 
       if not Structure.folded?(s) and s.status == :running and body.anchor_type != @body_anchor and
-           s.rate_mods != %{} and
+           s.rate_mods != %{} and not Map.has_key?(body, :infowave) and
            not Map.has_key?(entry, :delivery) do
         coh = Structure.coherence_value(s, catalog) |> max(0.0) |> min(1.0)
         cells = rate_cells(state, body, rm.max_cells)
@@ -1666,18 +1697,21 @@ defmodule VoxelRegion.World.Structures do
     structures = all(state)
 
     if structures == %{} do
-      {state, %{}}
+      {close_field_interval(state, [], [], tick, now_us), %{}}
     else
       started = System.monotonic_time(:microsecond)
       catalog = catalog_for(state)
 
       # 已冻结人物命中交付的结构不步进（不出账、不计时、不触发），等目标接纳结果在投射物提交点终止（沿 v1 合同）；
       # 它们也不是干预场的目标（设计 §7.3 末条“冻结期不可驱散”）。
-      ordered =
-        structures |> Enum.reject(fn {_, e} -> Map.has_key?(e, :delivery) end) |> Enum.sort()
+      indexed = indexed_structures(structures)
+      {waves, ordered} = Enum.split_with(indexed, fn {_, e} -> Map.has_key?(e.body, :infowave) end)
+      state = Enum.reduce(waves, state, fn {id, _}, acc ->
+        put_in(acc.thermal.structures[id].structure.last_tick, tick)
+      end)
 
       reserve_step_heap(length(ordered))
-      neighbors = neighbor_index(ordered, catalog, now_us)
+      neighbors = neighbor_index(indexed, catalog, now_us)
 
       {illuminance, state} =
         VoxelRegion.World.LightSample.read(state, ordered, neighbors.sites, now_us)
@@ -1687,6 +1721,7 @@ defmodule VoxelRegion.World.Structures do
 
       # 第 0′ 步（设计 §5.3、§7.3）：任何结构步进之前，用拍首状态为全部目标取齐干预场，并给前摇中的施法者累计扰乱量。
       emitters = emitters(ordered, neighbors, tick, catalog)
+      state = close_field_interval(state, waves, emitters, tick, now_us)
       fields = fields(state, emitters, ordered, neighbors, tick, catalog)
       state = windup_doses(state, emitters, tick, catalog)
 
@@ -3195,7 +3230,7 @@ defmodule VoxelRegion.World.Structures do
       case Map.get(s.rate_mods, :mech_dissipation) do
         k_bp
         when is_integer(k_bp) and s.fold_state == :unfolded and s.status == :running and
-               not is_map_key(entry, :delivery) ->
+               not is_map_key(body, :infowave) and not is_map_key(entry, :delivery) ->
           if Semblance.contains_point?(point, body.rest, body.half) do
             coh = Structure.coherence_value(s, catalog) |> max(0.0) |> min(1.0)
             k_eff = rate_multiplier(k_bp, coh, k_min, k_max)
@@ -3428,7 +3463,7 @@ defmodule VoxelRegion.World.Structures do
     fields =
       for {fid, %{structure: s, body: fbody} = entry} <- all(state) |> Enum.sort(),
           k_bp when is_integer(k_bp) <- [Map.get(s.rate_mods, :mech_dissipation)],
-          s.status == :running and fbody.flight == nil and not is_map_key(entry, :delivery) do
+          s.status == :running and fbody.flight == nil and not is_map_key(fbody, :infowave) and not is_map_key(entry, :delivery) do
         coh = Structure.coherence_value(s, catalog) |> max(0.0) |> min(1.0)
         k_field = rate_multiplier(k_bp, coh, k_min, k_max)
         {fid, k_field, position(entry, now_us), fbody.half}
@@ -3550,7 +3585,7 @@ defmodule VoxelRegion.World.Structures do
     for {id, %{structure: s, body: body} = entry} <- all(state),
         id != exclude_id,
         not MapSet.member?(skip_ids, id),
-        body.flight == nil,
+        body.flight == nil, not Map.has_key?(body, :infowave),
         not Map.has_key?(entry, :delivery),
         Structure.contact_enabled?(s) do
       case s.hinge do
@@ -4197,6 +4232,441 @@ defmodule VoxelRegion.World.Structures do
     |> Enum.reduce(0.0, fn {_, _, a, b}, sum -> sum + distance(a, b) end)
   end
 
+  # 波包一直由投射物时钟驱动。普通飞行体需要的碰撞、重力与人物采样在这里均不参与。
+  @doc "冷启动时散解尚未显现的结构。"
+  def advance_infowave(state, entry, :restored), do: stop_wave(state, entry, :restored)
+
+  @doc "按批首读数提交本轮单包的飞行或解码区间。"
+  def advance_infowave(state, entry, {:decode, now}, context),
+    do: step_decode(state, entry, now, context)
+
+  def advance_infowave(state, entry, {:sample, age, _, _, _}, context),
+    do: fly_wave(state, entry, age, context)
+
+  @doc "冻结同批投射物共享的空间读数和干预场。"
+  def wave_context(state, now, absorbers \\ nil) do
+    ordered = indexed_structures(all(state))
+    index = neighbor_index(ordered, state.magic, now)
+    active = Enum.reject(ordered, fn {_, e} -> is_map_key(e.body, :infowave) end)
+    tick = commit_tick(state) + 1
+    current = emitters(active, index, tick, state.magic)
+    %{
+      index: index,
+      now: now,
+      emitters: timed_fields(state, current, tick),
+      absorbers: absorbers || Supply.absorbers(active, now)
+    }
+  end
+
+  defp indexed_structures(entries),
+    do: entries |> Enum.reject(fn {_, e} -> is_map_key(e, :delivery) end) |> Enum.sort()
+
+  # 拍末出生也支付完整时长。同一发出者沿已付场尾续接，批首预览和热提交共用时间轴。
+  defp timed_fields(state, emitters, tick) do
+    saved = Map.get(state, :wave_fields, [])
+    ends =
+      Enum.reduce(saved, %{}, fn e, acc ->
+        Map.update(acc, e.id, e.end_us, &max(&1, e.end_us))
+      end)
+
+    current =
+      for e <- emitters,
+          born = state.thermal.structures[e.id].body.t0_us,
+          a = Map.get(ends, e.id, max(born, Map.get(state, :structure_tick_us, born))),
+          b = a + round(e.t_eff_s * 1.0e6),
+          b > a,
+          do: Map.merge(e, %{start_us: a, end_us: b, tick: tick})
+
+    saved ++ current
+  end
+
+  defp close_field_interval(state, waves, emitters, tick, now) do
+    cutoff =
+      Enum.reduce(waves, now, fn {_, %{body: body}}, earliest ->
+        sampled =
+          if body.flight,
+            do: body.t0_us + round(body.flight.age_s * 1.0e6),
+            else: body.infowave.decode_sampled_us
+
+        min(earliest, sampled)
+      end)
+
+    fields = Enum.filter(timed_fields(state, emitters, tick), &(&1.end_us > cutoff))
+    Map.merge(state, %{structure_tick_us: now, wave_fields: fields})
+  end
+
+  defp wave_inputs(state, entry, pos, site, context, start_us, dt, cache) do
+    candidates =
+      for e <- context.emitters,
+          e.end_us > start_us and e.start_us < start_us + dt * 1.0e6,
+          near_bucket?(e, bucket(pos)),
+          field = Structure.disruption_field(e.structure, distance(e.position, pos), e.tick, state.magic),
+          field != nil,
+          do: {e, field}
+
+    {fields, cache} =
+      Enum.reduce(candidates, {[], cache}, fn {e, field}, {fields, cache} ->
+        {allowed, cache} = field_allowed(state, e, entry.body.caster, pos, cache)
+
+        if allowed do
+          window = %{start_s: (e.start_us - start_us) / 1.0e6, end_s: (e.end_us - start_us) / 1.0e6}
+          {[Map.merge(field, window) | fields], cache}
+        else
+          {fields, cache}
+        end
+      end)
+
+    {%{
+       temperature_k: site.temperature_k,
+       medium: site.medium,
+       compactness: entry.body.infowave.mode,
+       neighbors: neighbors_of(context.index, entry.structure.id, pos, state.magic),
+       fields: fields
+     }, cache}
+  end
+
+  defp field_allowed(_, %{caster: cid}, cid, _, cache), do: {true, cache}
+  # 只有主权裁决按宏格查询后端，显式战斗盒仍按精确位置裁决。
+  defp field_allowed(state, %{scope: :sovereignty} = e, _, pos, cache) do
+    key = {e.scope, Semblance.macro(e.position), Semblance.macro(pos)}
+
+    case cache do
+      %{^key => allowed} ->
+        {allowed, cache}
+
+      _ ->
+        allowed = VoxelRegion.World.structure_permitted?(state, e.scope, e.position, pos)
+        {allowed, Map.put(cache, key, allowed)}
+    end
+  end
+
+  defp field_allowed(state, e, _, pos, cache),
+    do: {VoxelRegion.World.structure_permitted?(state, e.scope, e.position, pos), cache}
+
+  defp fly_wave(state, %{body: body} = entry, age, context) do
+    wave = body.infowave
+    until_s = if wave.anchor_lost, do: age, else: min(age, body.flight_s)
+    from = body.flight.age_s
+    dir = VoxelRegion.MechanismVector.scale(body.velocity, 1 / wave.speed)
+    range = (until_s - from) * wave.speed
+    endpoint = Semblance.position(body.origin, body.velocity, until_s, true)
+
+    path = [{from, until_s, position(body), endpoint}]
+
+    hits =
+      for {{_, t}, sid} <- Supply.projectile_receivers(state, entry, path, context.absorbers),
+          do: {t * range, sid}
+
+    context = Map.put(context, :from, from)
+
+    walk = fn
+      _, a, b, acc when b <= a ->
+        {nil, acc}
+
+      cell, a, b, {st, e, hits, cache} ->
+        case fetch_target_at(cell, st) do
+          {:error, reason, st} -> {{:out_of_domain, cell, reason}, {st, e}}
+          {:ok, target, st} -> wave_segment(st, e, hits, cache, target, a, b, context)
+        end
+    end
+
+    case Damage.trace_intervals(position(body), dir, range, {state, entry, hits, %{}}, walk) do
+      {:ok, {:out_of_domain, cell, reason}, _, {st, e}} ->
+        read_failed(st, e, cell, reason)
+
+      {:ok, :absorbed, _, {st, e}} ->
+        stop_wave(st, e, :absorbed)
+
+      {:ok, {:terminated, reason, events}, _, {st, e}} ->
+        end_wave(st, e, reason, events)
+
+      {:error, :no_target, {st, e, _, _}} ->
+        e = put_in(e.body.flight.age_s, until_s)
+
+        if not wave.anchor_lost and until_s == body.flight_s do
+          arrive_wave(st, e, age, context)
+        else
+          e = if wave.anchor_lost, do: %{e | body: %{e.body | rest: position(e), flight_s: age}}, else: e
+          publish_wave(st, e)
+        end
+    end
+  end
+
+  # 截流点也切分微格，只有前段仍存活才实际转账。
+  defp wave_segment(st, e, [{hit, sid} | rest], cache, target, a, b, ctx) when hit <= a do
+    {st, e, _} = Supply.intercept(st, e, sid, ctx.now)
+
+    if e.structure.e_op_mj < e.structure.e_min_mj do
+      {:absorbed, {st, e}}
+    else
+      wave_segment(st, e, rest, cache, target, a, b, ctx)
+    end
+  end
+
+  defp wave_segment(st, e, hits, cache, _, b, b, _), do: {nil, {st, e, hits, cache}}
+
+  defp wave_segment(st, e, hits, cache, target, a, b, ctx) do
+    body = e.body
+    w = body.infowave
+
+    stop =
+      case hits do
+        [{hit, _} | _] -> min(hit, b)
+        [] -> b
+      end
+
+    dt = (stop - a) / w.speed
+    start = ctx.from + a / w.speed
+    pos = Semblance.position(body.origin, body.velocity, start + dt / 2, true)
+    site = %{temperature_k: local_temperature(st, target, pos), medium: medium(target)}
+    {inputs, cache} = wave_inputs(st, e, pos, site, ctx, body.t0_us + start * 1.0e6, dt, cache)
+    {s, out} = Structure.step_transmit(e.structure, inputs, dt, stop - a, st.magic)
+    st = wave_account(st, out, %{deposit: nil})
+    loss = out.ledger.out
+
+    w = %{
+      w
+      | prop_mj: w.prop_mj + loss.prop_radiation_mj,
+        maint_mj: w.maint_mj + loss.leak_heat_mj + loss.leak_radiation_mj
+    }
+
+    body = %{body | flight: %{body.flight | age_s: ctx.from + stop / w.speed}, infowave: w}
+    e = %{e | structure: s, body: body, wire: wave_wire(Structure.wire({s, out}), :transmitting, 0.0)}
+
+    case s.status do
+      :running -> wave_segment(st, e, hits, cache, target, stop, b, ctx)
+      {:terminated, reason} -> {{:terminated, reason, out.events}, {st, e}}
+    end
+  end
+
+  defp medium(nil), do: :air
+  defp medium(target), do: if(VoxelRegion.Phase.liquid?(target.material), do: :liquid, else: :solid)
+
+  defp local_temperature(state, own, pos) do
+    if own != nil and heat_node?(state, own),
+      do: temperature(state, heat_target(own)),
+      else: ambient_at(state, Semblance.macro(pos))
+  end
+
+  defp authorize_wave_landing(state, %{body: body}) do
+    target = body.infowave.target
+
+    case fetch_target_at(target.micro, state) do
+      {:error, reason, st} ->
+        {:out_of_domain, target.micro, reason, st}
+
+      {:ok, current, st} ->
+        if current != nil and current.granularity == target.granularity and same_target?(current, target) do
+          cells = Enum.uniq([Damage.macro(current) | Semblance.span(body)])
+
+          if Access.authorize_cells({:character, body.caster}, st.protection, cells, :character_intent) ==
+               :ok and
+               (body.combat_scope != :sovereignty or
+                  Enum.all?(
+                    cells,
+                    &VoxelRegion.World.structure_permitted?(st, body.combat_scope, body.origin, &1)
+                  )) do
+            {:ok, current, st}
+          else
+            {:protected_region, st}
+          end
+        else
+          {:anchor_lost, st}
+        end
+    end
+  end
+
+  defp arrive_wave(state, %{body: body, structure: s} = entry, age, context) do
+    wave = body.infowave
+    cell = Damage.macro(wave.target)
+
+    case authorize_wave_landing(state, entry) do
+      {:anchor_lost, st} ->
+        Logger.info(
+          "voxel_infowave_anchor_lost sid=#{inspect(s.id)} cid=#{body.caster} anchor_cell=#{inspect(cell)}"
+        )
+
+        fly_wave(st, put_in(entry.body.infowave.anchor_lost, true), age, context)
+
+      {:protected_region, st} ->
+        stop_wave(st, entry, :protected_region)
+
+      {:out_of_domain, at, reason, st} ->
+        read_failed(st, entry, at, reason)
+
+      {:ok, current, state} ->
+        duration = Structure.decode_duration_s(wave.mode, state.magic)
+        cost = Structure.decode_cost_mj(s, wave.mode, state.magic)
+        flash = cost * state.magic.runtime.leak_heat_fraction / (1000 * duration)
+        start = body.t0_us + round(body.flight_s * 1.0e6)
+
+        wave =
+          Map.merge(wave, %{
+            decode_start_us: start,
+            decode_sampled_us: start,
+            decode_end_us: start + round(duration * 1.0e6),
+            decode_cost_mj: cost
+          })
+
+        body = %{body | flight: nil, anchor_type: 1, contact: contact(current), infowave: wave}
+
+        Logger.info(
+          "voxel_infowave_decode_start sid=#{inspect(s.id)} cid=#{body.caster} anchor_cell=#{inspect(cell)} distance_m=#{body.flight_s * wave.speed} flight_s=#{body.flight_s} prop_loss_mj=#{wave.prop_mj} maint_loss_mj=#{wave.maint_mj} e_op_left_mj=#{s.e_op_mj} coherence=#{Structure.coherence_value(s, state.magic)} decode_s=#{duration} flash_w=#{flash}"
+        )
+
+        publish_wave(state, %{entry | body: body, wire: wave_wire(entry.wire, :decoding, flash)})
+    end
+  end
+
+  defp step_decode(state, entry, now, ctx) do
+    wave = entry.body.infowave
+
+    if now <= wave.decode_sampled_us do
+      :waiting
+    else
+      case authorize_wave_landing(state, entry) do
+        {:ok, current, st} ->
+          entry = put_in(entry.body.contact, contact(current))
+          deposit = if now >= wave.decode_end_us, do: current
+          decode_wave(st, entry, deposit, min(now, wave.decode_end_us), ctx)
+
+        {:out_of_domain, at, reason, st} ->
+          read_failed(st, entry, at, reason)
+
+        {reason, st} ->
+          stop_wave(st, entry, reason)
+      end
+    end
+  end
+
+  defp wave_site_at(state, body, current) do
+    at = sample_micro(body, body.rest)
+
+    case fetch_target_at(at, state) do
+      {:error, reason, st} ->
+        {:out_of_domain, at, reason, st}
+
+      {:ok, own, st} ->
+        deposit = if current != nil and current.granularity == 0 and heat_node?(st, current), do: current
+        {site, st} = site_values(st, body.rest, own, deposit, false)
+        site = site_geometry(site, body, body.rest)
+        {:ok, Map.put(site, :release_target, &wave_release_target/2), st}
+    end
+  end
+
+  defp wave_release_target(at, state) do
+    case fetch_target_at(at, state) do
+      {:ok, target, st} -> {target, st}
+      {:error, reason, _} -> throw({:release_read_failed, at, reason})
+    end
+  end
+
+  defp decode_wave(state, %{body: body, structure: s} = entry, current, until_us, ctx) do
+    wave = body.infowave
+
+    with {:ok, site, state} <- wave_site_at(state, body, current) do
+      dt = (until_us - wave.decode_sampled_us) / 1.0e6
+      {inputs, _} = wave_inputs(state, entry, body.rest, site, ctx, wave.decode_sampled_us, dt, %{})
+
+      {s, out} =
+        if current do
+          Structure.settle_decode(s, inputs, dt, wave.decode_cost_mj, state.magic)
+        else
+          Structure.step_decode_interval(s, inputs, dt, state.magic)
+        end
+
+      state = wave_account(state, out, site)
+      wire = Structure.wire({s, out})
+      entry = %{entry | structure: s, wire: wave_wire(wire, :decoding, entry.wire.glow_w)}
+
+      case s.status do
+        {:terminated, reason} ->
+          end_wave(state, entry, reason, out.events)
+
+        :running when current == nil ->
+          publish_wave(state, put_in(entry.body.infowave.decode_sampled_us, until_us))
+
+        :running ->
+          Logger.info(
+            "voxel_infowave_decoded sid=#{inspect(s.id)} cid=#{body.caster} anchor_cell=#{inspect(body.contact.cell)} decode_cost_mj=#{out.ledger.out.decode_heat_mj + out.ledger.out.decode_radiation_mj} e_op_left_mj=#{s.e_op_mj} coherence=#{out.metrics.coherence}"
+          )
+
+          body = %{Map.delete(body, :infowave) | velocity: {0.0, 0.0, 0.0}, flight_s: 0.0, t0_us: until_us}
+          publish_wave(state, %{entry | body: body, wire: wire})
+      end
+    else
+      {:out_of_domain, at, reason, st} -> read_failed(st, entry, at, reason)
+    end
+  catch
+    # 多格释放的外围读失败时放弃整段未提交的扣款与沉积，从段首余额散解。
+    {:release_read_failed, at, reason} -> read_failed(state, entry, at, reason)
+  end
+
+  defp read_failed(st, entry, at, reason) do
+    Logger.warning(
+      "voxel_infowave_read sid=#{inspect(entry.structure.id)} cell=#{inspect(at)} read_error=#{inspect(reason)}"
+    )
+
+    stop_wave(st, entry, :out_of_domain)
+  end
+
+  defp wave_wire(wire, phase, glow) do
+    wire = with_flight(wire, phase == :transmitting)
+
+    %{
+      wire
+      | status: (wire.status -- [:transmitting, :decoding]) ++ [phase],
+        glow_w: glow,
+        temperature_k: 0.0
+    }
+  end
+
+  defp publish_wave(state, %{structure: %{id: id}} = entry) do
+    delta = wave_delta(state, id, entry.body, entry.wire, 1)
+    {put_entry(state, id, entry), delta}
+  end
+
+  defp wave_delta(state, id, body, wire, live) do
+    prev = state.thermal.structures[id].body
+    cells = [Semblance.macro(position(prev)) | Semblance.cells(prev)]
+    %{structures: %{id => Map.put(record(body, wire, live), :prev_window_cells, cells)}}
+  end
+
+  defp stop_wave(state, entry, reason) do
+    {s, out} = Structure.dissipate(entry.structure, state.magic)
+    {state, deposit} = execute(state, %{deposit: nil}, out.requests)
+    end_wave(account(state, [out.ledger], deposit), %{entry | structure: s}, reason, out.events)
+  end
+
+  defp end_wave(state, %{structure: s, body: body, wire: wire}, reason, [
+         {:terminated, type, %{released_mj: released}}
+       ]) do
+    phase = if body.flight, do: :transmit, else: :decode
+    {body, _} = settle_flight(body)
+
+    Logger.info(
+      "voxel_infowave_end sid=#{inspect(s.id)} cid=#{body.caster} phase=#{phase} reason=#{reason} anchor_lost=#{body.infowave.anchor_lost} pos=#{inspect(body.rest)}"
+    )
+
+    temp = Structure.port_temperature(state.thermal.structures[s.id].structure) || 0.0
+    wire = %{wire | status: wire.status -- [:flying], glow_w: 0.0, temperature_k: temp}
+    extra = wave_delta(state, s.id, body, wire, Codec.structure_end_live(type))
+    state = update_in(state.thermal.structures, &Map.delete(&1, s.id))
+    # 无权显现时只记辐射，禁止生成有能量的爆发或邻近扰乱。
+    energy = if reason in [:protected_region, :anchor_lost, :out_of_domain, :restored], do: 0, else: released
+
+    {state, bursts} =
+      if energy == 0, do: {state, %{}}, else: release(state, s.id, body.rest, energy, body, temp, [])
+
+    {state, with_bursts(extra, bursts)}
+  end
+
+  defp wave_account(state, %{ledger: ledger, requests: requests}, site) do
+    {state, deposit} = execute(state, site, requests)
+    state = account(state, [ledger], deposit)
+    %{state | thermal: Thermal.account_infowave(state.thermal, ledger.out, site.deposit != nil)}
+  end
+
   defp put_entry(state, id, entry) do
     thermal = state.thermal
     %{state | thermal: %{thermal | structures: Map.put(thermal.structures, id, entry)}}
@@ -4265,12 +4735,12 @@ defmodule VoxelRegion.World.Structures do
     {deposit, protected, state} =
       if body.flight == nil, do: release_cell(state, body), else: {nil, false, state}
 
+    site_values(state,position,own,deposit,protected)
+  end
+
+  defp site_values(state, position, own, deposit, protected) do
     temperature =
-      cond do
-        deposit -> temperature(state, deposit)
-        own != nil and heat_node?(state, own) -> temperature(state, heat_target(own))
-        true -> ambient_at(state, Semblance.macro(position))
-      end
+      if deposit, do: temperature(state, deposit), else: local_temperature(state, own, position)
 
     cell_c = if deposit, do: heat_capacity(state, deposit), else: 0.0
 
@@ -4280,7 +4750,8 @@ defmodule VoxelRegion.World.Structures do
        temperature_k: temperature * 1.0,
        measured_k: temperature * 1.0,
        cell_c: cell_c * 1.0,
-       embedded: own != nil
+       embedded: own != nil,
+       medium: medium(own)
      }, state}
   end
 
@@ -4504,10 +4975,12 @@ defmodule VoxelRegion.World.Structures do
           d <= r,
           do: {{x, y, z}, d}
 
+    read = Map.get(site, :release_target, &target_at/2)
+
     {others, state} =
       Enum.reduce(candidates, {[], state}, fn {{cx, cy, cz} = cell, d}, {acc, s} ->
         if Access.writable?({:character, caster}, s.protection, [cell]) do
-          {target, s} = target_at({cx * 8 + 4, cy * 8 + 4, cz * 8 + 4}, s)
+          {target, s} = read.({cx * 8 + 4, cy * 8 + 4, cz * 8 + 4}, s)
 
           if match?(%{granularity: 0}, target) and heat_node?(s, target) do
             {[{target, 1.0 / (1.0 + d * d)} | acc], s}
@@ -4673,7 +5146,7 @@ defmodule VoxelRegion.World.Structures do
     sites =
       for {id, %{structure: s} = entry} <- ordered, into: %{} do
         position = if now_us != nil, do: position(entry, now_us), else: position(entry)
-        leak_w = Structure.running_loss_w(s, s.e_op_mj + abs(s.e_th_mj), catalog)
+        leak_w = Structure.neighbor_leak_w(s,entry.body,catalog)
         {id, %{position: position, leak_w: leak_w, bucket: bucket(position)}}
       end
 
@@ -4867,7 +5340,7 @@ defmodule VoxelRegion.World.Structures do
             do: is_boolean(entry.structure.receive_enabled),
             else: body.caster == cid
 
-        if entry.structure.status == :running and eligible and
+        if entry.structure.status == :running and eligible and not Map.has_key?(body, :infowave) and
              body.anchor_type != @body_anchor and not is_map_key(entry, :delivery) do
           center = position(entry, now_us)
 
@@ -5424,7 +5897,7 @@ defmodule VoxelRegion.World.Structures do
     r2 = radius_m * radius_m
 
     Enum.reduce(all(state), [], fn {tid, %{structure: s, body: body} = entry}, acc ->
-      if tid != exclude_id and body.flight == nil and not Map.has_key?(entry, :delivery) and
+      if tid != exclude_id and not Map.has_key?(body, :infowave) and body.flight == nil and not Map.has_key?(entry, :delivery) and
            Structure.contact_enabled?(s) do
         pos = position(entry, now_us)
         rot = entry_rotation(s, now_us)

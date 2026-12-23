@@ -9,6 +9,7 @@ defmodule VoxelRegion.World.Supply do
   """
   require Logger
   alias MmoContracts.ServerTime
+  alias VoxelRegion.MechanismVector, as: Vec
   alias VoxelRegion.Magic.{Semblance, Structure}
   alias VoxelRegion.World.{Canonical, Casting, Structures}
 
@@ -280,7 +281,7 @@ defmodule VoxelRegion.World.Supply do
             {st, 0}
 
           e.structure.absorber != nil and d <= e.structure.absorber.radius_m and
-              absorbable?(e, actor.cid, actor[:party_id]) ->
+              absorbable?(e.structure, e.body.caster, actor.cid, actor[:party_id]) ->
             {st, n} = absorb(st, sid, sample, mj, round(Map.get(heat, sid, 0) * 1000), now)
             {st |> add(:chain_absorbed_mj, n) |> add(:structure_feed_mj, n), n}
 
@@ -328,18 +329,17 @@ defmodule VoxelRegion.World.Supply do
   def total(items), do: Enum.reduce(items, 0, fn {_, n}, sum -> sum + n end)
 
   # 无印吸收体拦截他人的灵炁；队印只接本人或同队，秘印不匹配其他施放的通路。
-  defp absorbable?(e, cid, party) do
-    case e.structure.receive_policy do
-      :owner_only -> cid != e.body.caster
-      :party -> cid == e.body.caster or (party != nil and party == e.structure.caster_party_id)
+  defp absorbable?(s, caster, cid, party) do
+    case s.receive_policy do
+      :owner_only -> cid != caster
+      :party -> cid == caster or (party != nil and party == s.caster_party_id)
       {:secret, _} -> false
     end
   end
 
   @doc "在实际飞行弦段上截取敌方投射物运转能，最早命中之后的路径不参与。"
-  def projectile(state, id, segments, limit, now) do
+  def projectile(state, id, segments, limit, now, absorbers \\ nil) do
     source = state.thermal.structures[id]
-    cid = source.body.caster
 
     paths =
       for {t0, t1, a, b} <- segments, t0 < limit do
@@ -354,48 +354,163 @@ defmodule VoxelRegion.World.Supply do
                 source.body.massless
               )
 
-        {t0, a, endpoint}
+        {t0, min(t1, limit), a, endpoint}
       end
 
-    receivers =
-      for {sid,
-           %{structure: %{fold_state: :unfolded, absorber: %{radius_m: r}, anima_enabled: true}} =
-             e} <-
-            Structures.all(state),
-          not Map.has_key?(e, :delivery),
-          sid != id,
-          absorbable?(e, cid, source.structure.caster_party_id),
-          center = Structures.position(e, now),
-          hit =
-            Enum.find_value(paths, fn {t0, a, b} ->
-              {t, d} = closest(a, b, center)
-
-              if d <= r and
-                   VoxelRegion.World.structure_permitted?(state, e.body.combat_scope, center, a),
-                 do: {t0, t}
-            end),
-          do: {hit, sid}
-
-    sample = if match?({:secret, _}, source.structure.receive_policy), do: nil, else: cid
-
-    Enum.reduce(Enum.sort(receivers), {state, false}, fn {_, sid}, {st, changed} ->
-      {st, n} = absorb(st, sid, sample, st.thermal.structures[id].structure.e_op_mj, 0, now)
-
-      if n > 0 do
-        Logger.info(
-          "voxel_anima_absorb projectile=#{inspect(id)} absorber=#{inspect(sid)} source=#{cid} absorbed_mj=#{n}"
-        )
-
-        st = update_in(st.thermal.structures[id].structure.e_op_mj, &(&1 - n))
-        {add(st, :projectile_absorbed_mj, n), true}
-      else
-        {st, changed}
-      end
+    projectile_receivers(state, source, paths, absorbers || absorbers(Structures.all(state), now))
+    |> Enum.reduce({state, false}, fn {_, sid}, {st, changed} ->
+      {st, updated, n} = intercept(st, st.thermal.structures[id], sid, now)
+      {put_in(st.thermal.structures[id], updated), changed or n > 0}
     end)
   end
 
+  @doc "冻结批首已显现吸收体的几何和接收资格，吞吐与余额仍在命中时顺序结算。"
+  def absorbers(entries, now) do
+    for {id,
+         %{
+           structure: %{fold_state: :unfolded, absorber: %{radius_m: r}, anima_enabled: true} = s,
+           body: body
+         } = e} <- entries,
+        not is_map_key(e, :delivery),
+        not is_map_key(body, :infowave) do
+      %{
+        id: id,
+        center: Structures.position(e, now),
+        radius_m: r,
+        born_us: body.t0_us,
+        caster: body.caster,
+        combat_scope: body.combat_scope,
+        receive_policy: s.receive_policy,
+        caster_party_id: s.caster_party_id
+      }
+    end
+  end
+
+  @doc "按航段、交点和结构身份排序可截流的接收者，不在查询时扣款。"
+  def projectile_receivers(state, source, paths, absorbers) do
+    receivers =
+      for e <- absorbers,
+          e.id != source.structure.id,
+          absorbable?(e, e.caster, source.body.caster, source.structure.caster_party_id),
+          hit = Enum.find_value(paths, &overlap(state, e, source.body.t0_us, &1)),
+          do: {hit, e.id}
+
+    Enum.sort(receivers)
+  end
+
+  # 先以球面两根裁出弦段，再以盾的显现时刻裁掉已经飞过的部分。用相对时间避免大墙钟相减丢精度。
+  defp overlap(state, e, origin_us, {t0, t1, a, b}) do
+    delta = Vec.sub(b, a)
+    offset = Vec.sub(e.center, a)
+    len2 = Vec.dot(delta, delta)
+    projection = Vec.dot(offset, delta)
+    disc = projection * projection - len2 * (Vec.dot(offset, offset) - e.radius_m * e.radius_m)
+
+    if len2 > 0 and disc >= 0 do
+      root = :math.sqrt(disc)
+      enter = max(0.0, (projection - root) / len2)
+      leave = min(1.0, (projection + root) / len2)
+      born = (e.born_us - origin_us) / 1.0e6
+
+      start = if t1 > t0, do: max(enter, (born - t0) / (t1 - t0)), else: enter
+
+      if start <= leave and born <= t1 do
+        if hit = permitted_hit(state, e, a, delta, start, leave), do: {t0, hit}
+      end
+    end
+  end
+
+  # 主权逐宏格变化，显式战斗盒可在非整数坐标切换。
+  defp permitted_hit(state, e, a, delta, start, leave) do
+    point = fn t -> Vec.add(a, Vec.scale(delta, t)) end
+
+    allowed = fn t ->
+      VoxelRegion.World.structure_permitted?(state, e.combat_scope, e.center, point.(t))
+    end
+
+    p0 = point.(start)
+    p1 = point.(leave)
+
+    crossings =
+      for axis <- 0..2,
+          d = elem(delta, axis),
+          d != 0,
+          plane <- planes(e.combat_scope, axis, elem(p0, axis), elem(p1, axis)),
+          t = (plane - elem(a, axis)) / d,
+          start < t and t < leave,
+          do: t
+
+    ([start | Enum.sort(crossings)] ++ [leave])
+    |> Enum.chunk_every(2, 1)
+    |> Enum.find_value(fn
+      [t, next] ->
+        mid = (t + next) / 2
+
+        cond do
+          allowed.(t) ->
+            t
+
+          allowed.(mid) ->
+            # 反向进入时边界本身可能无权，找许可侧首个浮点参数。主权只比较已授权宏格，不重复查询后端。
+            inside =
+              if e.combat_scope == :sovereignty do
+                cell = Semblance.macro(point.(mid))
+                fn u -> Semblance.macro(point.(u)) == cell end
+              else
+                allowed
+              end
+
+            first_inside(t, mid, inside)
+
+          true ->
+            nil
+        end
+
+      [t] ->
+        if allowed.(t), do: t
+    end)
+  end
+
+  defp first_inside(lo, hi, inside) do
+    mid = (lo + hi) / 2
+
+    cond do
+      mid == lo or mid == hi -> hi
+      inside.(mid) -> first_inside(lo, mid, inside)
+      true -> first_inside(mid, hi, inside)
+    end
+  end
+
+  defp planes(:sovereignty, _, a, b), do: ceil(min(a, b))..floor(max(a, b))//1
+  defp planes({low, high}, axis, _, _), do: [elem(low, axis), elem(high, axis)]
+  defp planes(nil, _, _, _), do: []
+
+  @doc "在已飞抵的交点按接收者本拍剩余吞吐转账。"
+  def intercept(st, source, sid, now) do
+    cid = source.body.caster
+    sample = if match?({:secret, _}, source.structure.receive_policy), do: nil, else: cid
+    {st, n} = absorb(st, sid, sample, source.structure.e_op_mj, 0, now)
+
+    if n > 0 do
+      Logger.info(
+        "voxel_anima_absorb projectile=#{inspect(source.structure.id)} absorber=#{inspect(sid)} source=#{cid} absorbed_mj=#{n}"
+      )
+
+      {add(st, :projectile_absorbed_mj, n), update_in(source.structure.e_op_mj, &(&1 - n)), n}
+    else
+      {st, source, 0}
+    end
+  end
+
   defp absorb(st, id, source, mj, heat, now) do
-    e = st.thermal.structures[id]
+    case Map.fetch(st.thermal.structures, id) do
+      {:ok, e} when not is_map_key(e, :delivery) -> absorb_live(st, e, source, mj, heat, now)
+      _ -> {st, 0}
+    end
+  end
+
+  defp absorb_live(st, e, source, mj, heat, now) do
+    id = e.structure.id
     {s, n, events} = Structure.absorb(e.structure, e.body.caster, source, mj, heat)
     st = if n == 0, do: st, else: put_in(st.thermal.structures[id].structure, s)
 

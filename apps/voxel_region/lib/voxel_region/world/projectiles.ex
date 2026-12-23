@@ -12,7 +12,7 @@ defmodule VoxelRegion.World.Projectiles do
   - 所有投掷结构都不设射程终点（用户 2026-11-26 批准，覆盖决策稿早先的“路程达 `limits.range_m`”）：无质量结构
     （`flags` 第 1 位）直线匀速、有质量结构按弹道，直到接触（〈遇〉→〈散〉，live 2）、落地（之后作为静止结构接入热内核）
     或在飞行中衰竭（热拍判定，live 3）。不在端点悬停。射程与距离衰减都由能量账推导；`limits.range_m` 只作施法域。
-  - 飞行中的维持照常在热提交拍步进（`World.Structures.tick/3`，跳过热内核）；位置取本驱动已推进到的墙钟飞行时长。
+  - 显式单包用墙钟推进传输与解码，免人物采样，不走机械碰撞。普通飞行中的维持照常在热提交拍步进（`World.Structures.tick/3`，跳过热内核）；位置取本驱动已推进到的墙钟飞行时长。
   - 施放时的读取闭包按报价推导的预计飞行时长预装走廊（`corridor_keys/1`）；之后的弦段由本驱动的页闸按段装入。
 
   ## 每拍（`:projectile_tick`，50 ms，经 World 的 `Clock`）
@@ -49,7 +49,7 @@ defmodule VoxelRegion.World.Projectiles do
   """
   require Logger
   alias VoxelRegion.Magic.Semblance
-  alias VoxelRegion.World.{Clock, HeatCommit, PageLoad, Pages, Structures}
+  alias VoxelRegion.World.{Clock, HeatCommit, PageLoad, Pages, Structures, Supply}
   import VoxelRegion.World.Canonical, only: [decoded: 3, region_of: 1]
 
   # 投射物拍（ms）：设计 §5.4“投射物拍（50 ms）”。
@@ -83,7 +83,7 @@ defmodule VoxelRegion.World.Projectiles do
 
     {sampled, local} =
       Enum.split_with(Structures.flights(state), fn {_, e} ->
-        backend != nil and e.body.flight.source != nil
+        backend != nil and e.body.flight != nil and e.body.flight.source != nil
       end)
 
     delivered = if backend, do: Structures.deliveries(state), else: []
@@ -109,6 +109,8 @@ defmodule VoxelRegion.World.Projectiles do
   def poll(state), do: state
 
   # 交给后端的飞行体：v2 结构形状（施法者身份、弹道、已推进时长、无质量位、扫掠半径取包围盒最大半尺寸）。
+  defp shot(%{flight: nil, infowave: _}), do: %{age_s: :decoding}
+
   defp shot(body) do
     %{
       projectile_source:
@@ -151,8 +153,12 @@ defmodule VoxelRegion.World.Projectiles do
   defp local_results(shots, clock) do
     now = MmoContracts.ServerTime.server_us(clock)
 
-    for {id, s} <- shots,
-        do: {id, s.age_s, {:sample, max(s.age_s, (now - s.t0_us) / 1.0e6), nil, nil, now}}
+    for {id, s} <- shots do
+      case s.age_s do
+        :decoding -> {id, :decoding, {:decode, now}}
+        age -> {id, age, {:sample, max(age, (now - s.t0_us) / 1.0e6), nil, nil, now}}
+      end
+    end
   end
 
   @doc """
@@ -160,6 +166,21 @@ defmodule VoxelRegion.World.Projectiles do
   每个飞行体逐弦段求地形，与人物命中比先后，取最早的接触结算；无接触只推进飞行进度。
   """
   def accept(state, results) do
+    entries = Structures.all(state)
+    wave = Enum.find(results, fn {id, _, _} -> match?(%{body: %{infowave: _}}, entries[id]) end)
+
+    # 混合批次沿用波包时刻，纯投掷取首个采样，只有交付时无需快照。
+    timestamp = fn
+      {_, _, {:decode, now}} -> now
+      {_, _, {:sample, _, _, _, now}} -> now
+      {_, _, {:sample, _, _, _, now, _}} -> now
+      {_, _, {:delivered, _}} -> nil
+    end
+
+    now = if wave, do: timestamp.(wave), else: Enum.find_value(results, timestamp)
+    absorbers = if now, do: Supply.absorbers(entries, now), else: []
+    context = if wave, do: Structures.wave_context(state, now, absorbers)
+
     Enum.reduce(results, state, fn {id, from, result}, state ->
       entry = Map.get(Structures.all(state), id)
 
@@ -173,8 +194,16 @@ defmodule VoxelRegion.World.Projectiles do
         Map.has_key?(entry, :delivery) ->
           state
 
+        is_map_key(entry.body, :infowave) and
+            (match?(%{flight: %{age_s: ^from}}, entry.body) or
+               (entry.body.flight == nil and from == :decoding)) ->
+          case Structures.advance_infowave(state, entry, result, context) do
+            {next, extra} -> commit({next, extra})
+            :waiting -> state
+          end
+
         match?(%{flight: %{age_s: ^from}}, entry.body) ->
-          flown(state, id, entry.body, result)
+          flown(state, id, entry.body, result, absorbers)
 
         true ->
           state
@@ -221,10 +250,10 @@ defmodule VoxelRegion.World.Projectiles do
     end
   end
 
-  defp flown(state, id, body, {:sample, age, actor, hit, sampled_us}),
-    do: flown(state, id, body, {:sample, age, actor, hit, sampled_us, nil})
+  defp flown(state, id, body, {:sample, age, actor, hit, sampled_us}, absorbers),
+    do: flown(state, id, body, {:sample, age, actor, hit, sampled_us, nil}, absorbers)
 
-  defp flown(state, id, body, {:sample, age, actor, hit, sampled_us, candidates}) do
+  defp flown(state, id, body, {:sample, age, actor, hit, sampled_us, candidates}, absorbers) do
     from = body.flight.age_s
     # C7 (#16)：一次裁决开始统一取一次位姿时间，贯穿初段、余程候选几何、受击规则、释放爆心与护盾遮挡快照。
     pose_now_us = MmoContracts.ServerTime.server_us(state.server_clock)
@@ -265,7 +294,7 @@ defmodule VoxelRegion.World.Projectiles do
       end
 
     {state, absorbed?} =
-      VoxelRegion.World.Supply.projectile(state, id, segments, stop, sampled_us)
+      Supply.projectile(state, id, segments, stop, sampled_us, absorbers)
 
     case earliest do
       {:person, {t, target}} ->
@@ -536,7 +565,7 @@ defmodule VoxelRegion.World.Projectiles do
 
   @doc """
   页闸种子：本轮任务结果要求交的弦段两端所在 region（带祖页）。只认当前任务的结果，其余引用消息返回 `:none`。
-  兼容本地无候选 5 元 `:sample` 与后端带候选 6 元 `:sample`（与 `flown/4` 口径一致）。
+  兼容本地无候选 5 元 `:sample` 与后端带候选 6 元 `:sample`（与 `flown/5` 口径一致）。
   """
   def result_keys(state, results) do
     all = Structures.all(state)
@@ -547,7 +576,7 @@ defmodule VoxelRegion.World.Projectiles do
           %{body: %{flight: %{age_s: ^from}} = body} <- [Map.get(all, id)],
           {_, _, a, b} <-
             Semblance.flight_segments(
-              %{origin: body.origin, velocity: body.velocity, age_s: from, massless: body.massless},
+              %{origin: body.origin, velocity: body.velocity, age_s: from, massless: body.massless or is_map_key(body, :infowave)},
               age
             ),
           region <- regions([a, b]),
@@ -565,7 +594,12 @@ defmodule VoxelRegion.World.Projectiles do
           region <- regions([pos_now, target_pos]),
           do: {0, region}
 
-    Enum.uniq(flight_regions ++ homing_regions)
+    anchors = for {id, _, _} <- results,
+                  %{body: %{infowave: wave, rest: rest}} <- [Map.get(all, id)],
+                  not wave.anchor_lost,
+                  region <- [region_of(Semblance.macro(rest)), region_of(VoxelRegion.Damage.macro(wave.target))],
+                  do: {0, region}
+    Enum.uniq(flight_regions ++ homing_regions ++ anchors)
   end
 
   defp within_los_paging?({ax, ay, az}, {bx, by, bz}) do
@@ -583,14 +617,14 @@ defmodule VoxelRegion.World.Projectiles do
   def residency_dependencies(state) do
     keys =
       for {_id, %{body: body}} <- Structures.flights(state),
-          f = body.flight,
+          f = body.flight, f != nil,
           {_, _, a, b} <-
             Semblance.flight_segments(
               %{
                 origin: body.origin,
                 velocity: body.velocity,
                 age_s: f.age_s,
-                massless: body.massless
+                massless: body.massless or is_map_key(body, :infowave)
               },
               f.age_s + @lookahead_s
             ),
@@ -614,7 +648,7 @@ defmodule VoxelRegion.World.Projectiles do
       end
 
     flights =
-      for {id, %{body: body}} <- Structures.flights(state) do
+      for {id, %{body: body}} <- Structures.flights(state), body.flight != nil do
         target = max((now - body.t0_us) / 1.0e6, body.flight.age_s)
 
         %{
@@ -644,8 +678,10 @@ defmodule VoxelRegion.World.Projectiles do
 
       flights ->
         {state, extra} =
-          Enum.reduce(flights, {state, %{}}, fn {id, _}, {state, extra} ->
-            {state, more} = Structures.dissipate(state, id, :restored)
+          Enum.reduce(flights, {state, %{}}, fn {id, entry}, {state, extra} ->
+            {state, more} = if Map.has_key?(entry.body, :infowave),
+              do: Structures.advance_infowave(state, entry, :restored),
+              else: Structures.dissipate(state, id, :restored)
             # 同名键（终止记录、能量爆发）都是按 id 的增量，逐键合并。
             {state, Map.merge(extra, more, fn _key, a, b -> Map.merge(a, b) end)}
           end)

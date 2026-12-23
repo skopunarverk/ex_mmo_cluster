@@ -435,6 +435,9 @@ defmodule VoxelRegion.MomentumSlice3bTest do
       }
     }
 
+    # 已锁定落点但还在解码的场不能提前让投射物减速。
+    pending = put_in(world.thermal.structures[{300, 0}].body[:infowave], %{decode_start_us: 1_000_000})
+    assert {1.0, []} = Structures.viscous_rate_at(pending, {5.0, 5.0, 0.0})
     assert {4.0, [{300, 0}]} = Structures.viscous_rate_at(world, {5.0, 5.0, 0.0})
 
     {next_world, extra, true} =

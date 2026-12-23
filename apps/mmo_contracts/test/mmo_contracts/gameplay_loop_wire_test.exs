@@ -296,17 +296,17 @@ defmodule MmoContracts.GameplayLoopWireTest do
   end
 
   test "Hello 71 协商通过并拒绝旧版 Hello 69" do
-    assert Codec.protocol_version() == 74
+    assert Codec.protocol_version() == 75
 
     hello = %Session.Hello{
-      protocol_version: 74,
+      protocol_version: 75,
       kernel_id: <<1::256>>,
       profile_id: <<2::256>>
     }
 
     assert {:ok, packet} = Codec.encode(hello)
     bytes = IO.iodata_to_binary(packet)
-    <<prefix::binary-size(9), 74::16, tail::binary>> = bytes
+    <<prefix::binary-size(9), 75::16, tail::binary>> = bytes
     assert {:ok, ^hello} = Codec.decode(bytes)
     assert {:error, :invalid_m1_message} = Codec.decode(prefix <> <<69::16>> <> tail)
   end

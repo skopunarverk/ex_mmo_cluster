@@ -1331,6 +1331,10 @@ defmodule VoxelRegion.World.Casting do
             "contact=#{inspect(body.contact && body.contact.cell)} flying=#{body.flight != nil} sampled=#{body.flight != nil and body.flight.source != nil}"
         )
 
+        if wave = body[:infowave] do
+          Logger.info("voxel_infowave_launch sid=#{inspect(s.id)} cid=#{actor.cid} origin=#{inspect(body.origin)} anchor_cell=#{inspect(Damage.macro(wave.target))} anchor_site=#{inspect(checked.effect.site)} speed_mps=#{wave.speed} compactness=#{wave.mode} e_op_mj=#{s.e_op_mj}")
+        end
+
         if body.flight,
           do:
             Logger.info(
@@ -1356,7 +1360,7 @@ defmodule VoxelRegion.World.Casting do
              }) do
           {{:ok, _} = reply, settled} ->
             # 只有手边发射由施法者承受反冲，贴墙零时接触也一样。
-            if group.form_anchor.id == "anchor.hand" do
+            if group.form_anchor.id == "anchor.hand" and not Map.has_key?(body, :infowave) do
               dispatch_throw_recoil(settled, seq, actor, body)
             end
 
@@ -1626,7 +1630,12 @@ defmodule VoxelRegion.World.Casting do
 
   defp resolve_effect(state, actor, request, _, %{site: _, target: target} = effect) do
     with {:ok, state} <- verify_target(state, target, request) do
-      {:ok, %{effect | formation_distance_m: formation_distance(actor, target)}, state}
+      if Map.has_key?(effect, :transmit) do
+        cell = hand_cell(actor, request)
+        {:ok, %{effect | formation: cell, cells: self_airspace_cells(actor, cell)}, state}
+      else
+        {:ok, %{effect | formation_distance_m: formation_distance(actor, target)}, state}
+      end
     end
   end
 
@@ -1876,18 +1885,20 @@ defmodule VoxelRegion.World.Casting do
 
   defp spell_effect(state, actor, request, %Program{
          kind: :structure,
-         groups: [%{form_anchor: %{id: "anchor.hand"}}]
+         groups: [%{form_anchor: %{id: "anchor.hand"}} = group]
        }) do
     cell = hand_cell(actor, request)
 
-    {:ok,
-     %{
-       kind: :structure,
-       target: nil,
-       formation: cell,
-       formation_distance_m: 0.0,
-       cells: self_airspace_cells(actor, cell)
-     }, state}
+    effect = %{kind: :structure, target: nil, formation: cell, formation_distance_m: 0.0,
+               cells: self_airspace_cells(actor, cell)}
+
+    case Enum.find(group.motion, &(&1.id == "move.transmit")) do
+      nil -> {:ok, effect, state}
+      %{params: params} ->
+        with {:ok, target, _, {site, normal}, state} <- spell_target(state, actor, request) do
+          {:ok, Map.merge(effect, %{transmit: params, target: target, site: site, normal: normal}), state}
+        end
+    end
   end
 
   defp spell_effect(state, actor, _request, %Program{
