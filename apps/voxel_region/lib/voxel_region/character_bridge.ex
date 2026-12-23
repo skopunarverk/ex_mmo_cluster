@@ -203,7 +203,7 @@ defmodule VoxelRegion.CharacterBridge do
     do: {:error, :property_catalog_unavailable}
 
   def craft_item(%{properties: %{items: catalog}}, server, actor, request) do
-    with {:ok, plan} <- PageLoad.call(server, {:check_craft_station, actor, request}, 300_000),
+    with {:ok, plan} <- PageLoad.call(server, {:claim_craft, actor, request}, 300_000),
          costs = Map.new(plan.unit_inputs, fn {mat, u} -> {mat, u * plan.count} end),
          {:ok, new_count} <-
            Assets.craft_item_atomic(plan.cid, costs, plan.design.item_id, plan.slots, plan.count) do
@@ -312,7 +312,7 @@ defmodule VoxelRegion.CharacterBridge do
                        do: {:cont, :ok},
                        else: {:halt, {:error, :insufficient_material}}
                    end) do
-              {:ok, plan.design.craft_s}
+              {:ok, VoxelRegion.World.Forge.windup(plan)}
             end
 
           send(actor.player, {:craft_prepared, key, result})
@@ -384,9 +384,9 @@ defmodule VoxelRegion.CharacterBridge do
   @doc "异步读条提交（`:craft` / `:sort` / `:beacon` 统一入口；按所属结算路径提交资产）。"
   def commit_channel(world, :craft, key, actor, request) do
     case mode(world) do
-      {:pg, _meta} ->
+      {:pg, meta} ->
         Task.start(fn ->
-          result = VoxelRegion.World.craft_item(world, actor, request)
+          result = craft_item(meta, world, actor, Map.put(request, :forge_key, key))
           send(actor.player, {:craft_committed, key, result})
         end)
 

@@ -17,6 +17,8 @@
 
 ### cross-cutting
 
+- [铜精锻镐 · 临时工件、热锻与达温提醒](cross-cutting/2026-12-23-copper-pick-forging.md)
+
 - [`_session-handoff.md`](cross-cutting/_session-handoff.md)
 - [`2026-04-14-框架底座与业务解耦架构方案.md`](cross-cutting/2026-04-14-框架底座与业务解耦架构方案.md)
 - [`2026-04-14-文档完善执行计划.md`](cross-cutting/2026-04-14-文档完善执行计划.md)

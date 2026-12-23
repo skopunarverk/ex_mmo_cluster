@@ -72,8 +72,8 @@ defmodule MmoContracts.MagicWireTest do
              {:error, :invalid_structure_state}
   end
 
-  test "Hello 75 接纳当前握手，拒绝 Hello 74 与更早版本" do
-    assert Session.Codec.protocol_version() == 75
+  test "接纳当前握手，拒绝 Hello 74 与更早版本" do
+    version = Session.Codec.protocol_version()
 
     # 魔法 v2 冻结样本在 Hello 46 冻结，Hello 47 扩展 0x7E 灵炁后缀，Hello 48 追加经济帧 18..26、不改样本字节；
     # Hello 49 给 PropertyBatch 追加 bursts；Hello 50..53 演进动量与结构碰撞线契约；
@@ -82,12 +82,12 @@ defmodule MmoContracts.MagicWireTest do
     # Hello 60 开放身体锚，Hello 65 开放 coupling_mask 位 6（:conduct），PropertyBatch 布局保持不变。
     assert @wire["protocol_version"] == 46
     assert @wire["property_batch_protocol_version"] == 49
-    hello = %Session.Hello{protocol_version: 75, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+    hello = %Session.Hello{protocol_version: version, kernel_id: <<1::256>>, profile_id: <<2::256>>}
     {:ok, packet} = Session.Codec.encode(hello)
-    <<prefix::binary-size(9), 75::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), ^version::16, tail::binary>> = IO.iodata_to_binary(packet)
 
-    assert {:ok, %Session.Hello{protocol_version: 75}} =
-             Session.Codec.decode(prefix <> <<75::16>> <> tail)
+    assert {:ok, %Session.Hello{protocol_version: ^version}} =
+             Session.Codec.decode(prefix <> <<version::16>> <> tail)
 
     for old <- [
           74,

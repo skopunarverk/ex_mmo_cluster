@@ -129,6 +129,7 @@ defmodule VoxelRegion.World.HeatCommit do
         )
 
     state
+    |> VoxelRegion.World.Forge.committed(commit.forges, VoxelRegion.Magic.Structure.tick_ms())
     |> Structures.publish_body_repair()
     |> VoxelRegion.World.Projectiles.wake()
   end

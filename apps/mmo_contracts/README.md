@@ -5,6 +5,10 @@ Hemifuture 体素 MMO 服务端**承重契约的单一来源**(纯库,无监督�
 `MmoContracts.Session.Outbound` 定义 Scene 发给连接 owner 的三个 OTP 消息，
 不依赖 Gate，不拥有队列、网络或世界状态；Gate 的 Sink 复用该契约并持有传输实现。
 
+[铜镐热锻 B2](../../docs/10-active/cross-cutting/2026-12-23-copper-pick-forging.md) 新增 `Session.ForgeProgress` 可靠控制流单播（kind 71，含信封 95 B）。
+制作请求号非零。温度和累计有效毫秒来自已提交的热拍，工时满额仍由 `ItemActionResult` 确认最终交付。
+当前握手版本只由 `Session.Codec.protocol_version/0` 提供；在本目录运行 `mix test --no-start test/mmo_contracts/forge_progress_wire_test.exs` 可检查手算样本和非法帧。
+
 承载[冻结架构规范](../../docs/30-reference/overview/HEMIFUTURE-MMO-架构设计规范-v2.0.1-冻结稿.md)（含 v2.0.2 反哺修订）中
 跨 app 共享的**信封与分类**,使 gate / world / scene / data 各层引用同一份定义。
 

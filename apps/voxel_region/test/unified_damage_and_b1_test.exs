@@ -870,6 +870,7 @@ defmodule VoxelRegion.UnifiedDamageAndB1Test do
 
     st_after_burn =
       HeatCommit.commit_thermal(st_dead_in, %{
+        forges: [],
         rows: [dead_row],
         dead: [dead_row],
         phase_changes: %{},

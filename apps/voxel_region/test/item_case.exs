@@ -1,7 +1,8 @@
 defmodule VoxelRegion.ItemCase do
   @moduledoc "只测试，独立文件日志、发布材料与热实验夹具。"
   use ExUnit.CaseTemplate
-  alias VoxelRegion.{OverlayLog, TestSupport}
+  import ExUnit.Assertions
+  alias VoxelRegion.{OverlayLog, TestSupport, World}
 
   using do
     quote do
@@ -78,6 +79,28 @@ defmodule VoxelRegion.ItemCase do
       production_materials: [11, 12, 15, 16, 19, 21, 24, 36, 37, 40, 41, 49, 89],
       liquid_bounds: {{0, 0, 0}, {16, 16, 16}}
     ]
+  end
+
+  @doc "从已热锻台经正式角色通道制作单件，按热提交推进到工件就绪。"
+  def forge_pick!(world, actor, pick) do
+    key = make_ref()
+    :ok = World.prepare_craft(world, key, actor, pick)
+    assert_receive {:craft_prepared, ^key, {:ok, :forge}}, 1500
+    :ok = World.start_forge(world, key, actor, pick)
+
+    assert Enum.any?(1..24, fn _ ->
+             send(world, :thermal_commit)
+             assert Enum.any?(1..1000, fn _ -> TestSupport.simulation_settled?(world) end)
+
+             receive do
+               {:forge_ready, ^key, result} -> assert result == :ok
+             after
+               0 -> false
+             end
+           end)
+
+    :ok = World.commit_craft(world, key, actor, pick)
+    assert_receive {:craft_committed, ^key, {:ok, %{count: 1}}}, 1500
   end
 
   def heat_fixture(root, cell, power_w, energy_j) do

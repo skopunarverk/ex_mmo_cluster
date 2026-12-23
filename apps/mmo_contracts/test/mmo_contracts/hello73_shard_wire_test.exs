@@ -1,7 +1,7 @@
 defmodule MmoContracts.Hello73ShardWireTest do
   @moduledoc """
   权威层单测（水平扩展 D4 / Slice 4 — Hello 73）：
-  1. `Session.Codec.protocol_version() == 75`，显式拒绝 Hello 72；
+  1. 现行握手通过，显式拒绝 Hello 73；
   2. M1 Session（`SessionStart`、`Ready`、`InputStart`、`Transfer`）与 M1 Voxel
      （`CanonicalBootstrap`、`CollisionWindow`、`CollisionApplied`、`TimelineFence`、`PropertyBatch`
      含 kind 5 明文与 kind 7 zlib 压缩）尾部携带 `shard_id :: u32 BE`，精确往返且显式拒绝旧 Hello 72 缺省长度；
@@ -25,13 +25,13 @@ defmodule MmoContracts.Hello73ShardWireTest do
   @hash :binary.copy(<<0x2A>>, 32)
   @shard 0x0A0B_0C0D
 
-  test "Hello 73 分片在现行门禁接受 75 并显式拒绝 73" do
-    assert Session.Codec.protocol_version() == 75
-    hello = %Session.Hello{protocol_version: 75, kernel_id: @hash, profile_id: @hash}
+  test "Hello 73 分片接纳当前握手并显式拒绝 73" do
+    version = Session.Codec.protocol_version()
+    hello = %Session.Hello{protocol_version: version, kernel_id: @hash, profile_id: @hash}
     assert {:ok, bytes} = Session.Codec.encode(hello)
     assert {:ok, ^hello} = Session.Codec.decode(bytes)
 
-    <<prefix::binary-size(9), 75::16, rest::binary>> = bytes
+    <<prefix::binary-size(9), ^version::16, rest::binary>> = bytes
 
     assert {:error, :invalid_m1_message} =
              Session.Codec.decode(<<prefix::binary, 73::16, rest::binary>>)

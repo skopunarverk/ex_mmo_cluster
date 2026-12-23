@@ -1,5 +1,7 @@
 # Movement module map
 
+铜头精锻镐占用 Player 现有制作动作槽。World 每个已提交热拍发回本件读数，Player 只给仍在等待同一动作键的操作者单播 `Session.ForgeProgress`（Hello 76，control 71）。移动取消或切场后不再转发旧键。最后一拍工时满额后才发起物品结算，结果仍走原制作回执。见[热锻与达温提醒](../../../../../docs/10-active/cross-cutting/2026-12-23-copper-pick-forging.md)。
+
 连续换窗的碰撞构建在 Player 的单个临时 `Task` 中进行，输入只含当前不可变碰撞资源与目标快照几何，仍复用未变 chunk。
 Player 保留 FIFO 中的窗口 marker；构建期间继续在原窗口、原 N/R 上接收输入、积分与发送 ACK，后续 delta 不越过 marker。
 完成后在下一个自然 tick 安装新资源、发布 CollisionWindow；安装不再执行重型 NIF。完整属性可以随后以独立 marker 发布同一切点的

@@ -84,6 +84,8 @@ defmodule VoxelRegion.World.Closure do
       {:prepare_sort, 4},
       {:commit_sort, 4},
       {:prepare_craft, 4},
+      {:start_forge, 4},
+      {:claim_craft, 3},
       {:commit_craft, 4},
       {:craft_item, 3},
       {:check_craft_station, 3},
@@ -176,6 +178,7 @@ defmodule VoxelRegion.World.Closure do
       {:food_receipt_ack, 3},
       {:structure_contact_load, 4},
       {:cancel_cast, 4},
+      {:cancel_forge, 2},
       {:volley_moved, 4},
       {:thermal_step, 2},
       {:DOWN, 5},
@@ -351,6 +354,8 @@ defmodule VoxelRegion.World.Closure do
   end
 
   defp seeds(state, {:prepare_craft, _, actor, req}), do: seeds(state, {:craft_item, actor, req})
+  defp seeds(state, {:start_forge, _, actor, req}), do: seeds(state, {:craft_item, actor, req})
+  defp seeds(state, {:claim_craft, actor, req}), do: seeds(state, {:craft_item, actor, req})
   defp seeds(state, {:commit_craft, _, actor, req}), do: seeds(state, {:craft_item, actor, req})
 
   defp seeds(_, {:prepare_sort, _, _, req}), do: sort_seeds(req)

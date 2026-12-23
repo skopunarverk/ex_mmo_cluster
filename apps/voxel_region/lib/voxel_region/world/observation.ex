@@ -179,6 +179,7 @@ defmodule VoxelRegion.World.Observation do
         :semblance_light_j,
         :semblance_released_j,
         :body_exchange_j,
+        :forge_exchange_j,
         :projectile_body_j,
         :projectile_rejected_j
       ])

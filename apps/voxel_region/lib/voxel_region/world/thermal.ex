@@ -16,7 +16,7 @@ defmodule VoxelRegion.World.Thermal do
     ThermalWork}
   import VoxelRegion.World.Canonical
   alias VoxelRegion.World.Clock
-  alias VoxelRegion.World.{CircuitGraph, Pages, Structures}
+  alias VoxelRegion.World.{CircuitGraph, Forge, Pages, Structures}
   alias VoxelRegion.Magic.Semblance
   require Logger
 
@@ -172,7 +172,8 @@ defmodule VoxelRegion.World.Thermal do
 
   def seed_keys(state) do
     work = state.thermal_work
-    contacts = for {_, b} <- state.bodies, {_, _, cell, _} <- b.contacts, do: cell
+    contacts = Enum.map(state.forges, & &1.cell) ++
+      for {_, b} <- state.bodies, {_, _, cell, _} <- b.contacts, do: cell
     # 静止但仍待反应的材料也会重查附近供料通路。只加入既定重判集合，沿用一步 26 邻页闭包。
     reactions =
       for key <- ThermalWork.transform_keys([], work.pending, work.due, state.damage),
@@ -224,7 +225,8 @@ defmodule VoxelRegion.World.Thermal do
     bodies = for {_, body} <- state.bodies, {kind, _, cell, _} <- body.contacts, kind in [:node, :wet], do: cell
     # 结构：落点包围盒覆盖的宏格（飞行中的结构也保有未来落点）与接触格；接触格按身份保有。
     fixed = for {_, %{body: body}} <- Structures.all(state), cell <- Semblance.span(body), do: cell
-    contacts = for {_, %{body: %{contact: %{target: target}}}} <- Structures.all(state), do: target
+    contacts = Enum.map(state.forges, & &1.target) ++
+      for {_, %{body: %{contact: %{target: target}}}} <- Structures.all(state), do: target
     cells = Enum.concat([work.hot, Map.keys(state.thermal.sources), bodies, fixed, held_cells(state), sensor_cells(state),
       Enum.flat_map(burning, &elem(&1, 1)), Enum.flat_map(rows ++ contacts, &ThermalWork.cells/1)])
     keys = cells |> Enum.map(&{0, region_of(&1)}) |> Enum.uniq() |> with_sight_halo(state) |> Pages.with_ancestors()
@@ -299,7 +301,7 @@ defmodule VoxelRegion.World.Thermal do
   # 下一次定时提交是否会真正开始（`begin/1` 的唯一判定）：热活动、运行中的结构、身体接触，或自上次零功率提交后有新事务的
   # 电路种子。结构存在即推进：它们按热提交拍号出账（设计 §5.8）。
   defp continues?(state) do
-    state.thermal.active or Structures.all(state) != %{} or state.bodies != %{} or
+    state.thermal.active or Structures.all(state) != %{} or state.bodies != %{} or state.forges != [] or
       (state.thermal_quiet_seq != state.seq and circuit_seeds(state, []) != [])
   end
 
@@ -433,6 +435,7 @@ defmodule VoxelRegion.World.Thermal do
 
     if continues?(state) do
       run = %{ref: make_ref(), scheduled_due: scheduled_due, damage: state.damage, thermal: state.thermal, visited: MapSet.new(),
+        forges: Enum.filter(state.forges, &(&1.work < &1.required)),
         remaining: @tick_s, segment: nil, seq: state.seq, busy_us: 0, steps: 0, structure_heat: %{}, structure_edges: %{},
         railgun_launches: [], kernel: nil, started: System.monotonic_time(:microsecond), powered: false, disturbed: false}
       # 燃烧行在提交之间可被工具、放置等事务改写（已由 touch 并入）或删除：首轮按当前记录过滤。
@@ -494,6 +497,7 @@ defmodule VoxelRegion.World.Thermal do
     state = Pages.index_live_damage(state, run.visited)
     # 结构净热、导热边与内核计数在 `thermal_step/3` 里随 state.thermal_run 累计（本函数的 run 是步前取出的副本）。
     run = %{run | seq: state.seq, steps: run.steps + 1, structure_heat: state.thermal_run.structure_heat,
+      forges: state.thermal_run.forges,
       structure_edges: state.thermal_run.structure_edges, kernel: state.thermal_run.kernel,
       busy_us: run.busy_us + System.monotonic_time(:microsecond) - started}
 
@@ -672,7 +676,7 @@ defmodule VoxelRegion.World.Thermal do
     state = if Structures.all(state) != %{} or extra != %{},
       do: %{state | thermal: Map.put(state.thermal, :commit_tick, tick)}, else: state
     {state, %{rows: rows, phase_changes: phase_changes, settled: settled,
-      prior_damage: run.damage, prior_thermal: run.thermal,
+      prior_damage: run.damage, prior_thermal: run.thermal, forges: run.forges,
       quiet: quiet,
       dead: Enum.filter(rows, &(&1.hp == 0.0 and not phase_target?(state, &1))),
       removed_micros: removed_micros,
@@ -842,6 +846,7 @@ defmodule VoxelRegion.World.Thermal do
     contacts = for {_, %{body: body}} <- structures, cell <- Semblance.span(body), into: %{}, do: {cell, nil}
     contacts = for {_, b} <- state.bodies, {kind, _key, cell, _g} <- b.contacts, kind in [:node, :wet], into: contacts,
       do: {cell, nil}
+    contacts = for j <- state.thermal_run.forges, into: contacts, do: {j.cell, nil}
     plan = ThermalWork.plan(state.thermal_work, Map.merge(contacts, state.thermal.sources), powers, state.damage, state.shard_bounds)
     neighborhood_done = System.monotonic_time(:microsecond)
 
@@ -918,6 +923,8 @@ defmodule VoxelRegion.World.Thermal do
         key != nil, do: key))
     structure_index = structures |> Enum.with_index(count) |> Map.new(fn {{id, _}, i} -> {id, i} end)
     {body_nodes, body_edges} = body_terms(bodies, positions, structure_index, count, work.domain, extra)
+    {forge_contacts, blanks, forge_edges, forge_ambient, radiation} =
+      Forge.terms(state.thermal_run.forges, work.domain, count + length(extra) + length(body_nodes), radiation)
     requested = Enum.uniq(for {j, _i, _g} <- body_edges, j < count, do: j)
     # 逐节点环境温度：结构按落点所在宏格，身体两节点（暴露面积 0、恒为种子）取全局值不影响数值。
     ambient =
@@ -937,12 +944,21 @@ defmodule VoxelRegion.World.Thermal do
       ThermalDomain.step(domain, duration, config["environment_w_per_m2_k"] * 1.0,
         config["tolerance_kelvin"] * 1.0,
         for({cell, source} <- sources, do: {cell, source.power_w * 1.0, source.remaining_j * 1.0}),
-        powers, extra ++ body_nodes, edges ++ body_edges, ambient, radiation, requested)
+        powers, extra ++ body_nodes ++ blanks, edges ++ body_edges ++ forge_edges, ambient ++ forge_ambient, radiation, requested)
 
     work = %{work | domain: domain} |> Map.put(:rate_modulated, modulated_keys)
     calculated = System.monotonic_time(:microsecond)
     done = step.elapsed
-    {structure_result, body_result} = Enum.split(step.extra, length(structures))
+    {structure_result, rest} = Enum.split(step.extra, length(structures))
+    {state, body_result} =
+      if state.thermal_run.forges == [] do
+        {state, rest}
+      else
+        {body_result, blank_result} = Enum.split(rest, length(body_nodes))
+        {jobs, exchanged} = Forge.exchange(forge_contacts, blank_result)
+        state = put_in(state.thermal_run.forges, jobs)
+        {%{state | thermal: ledger(state.thermal, :forge_exchange_j, exchanged)}, body_result}
+      end
     sources = for {cell, rest} <- step.sources, into: %{}, do: {cell, %{Map.fetch!(sources, cell) | remaining_j: rest}}
 
     # 共享血池（整件 g=2 / 附件 g=3）过热损失按原次序累计到池行；局部破坏 g=1（shared=false）与宏格 g=0 同由原生热域唯一演进并在 flush 写回。

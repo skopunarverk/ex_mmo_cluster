@@ -13,7 +13,7 @@ defmodule VoxelRegion.World.Items do
   alias MmoContracts.Equipment
   alias MmoContracts.Items, as: Contract
   alias VoxelRegion.{Circuit, Climate, Damage, Thermal}
-  alias VoxelRegion.World.{Canonical, Log, Observation, Production}
+  alias VoxelRegion.World.{Canonical, Forge, Log, Observation, Production}
 
   @starter_prospect_materials MapSet.new([15, 16, 17, 89])
   @starter_prospect_radius_m 14
@@ -384,9 +384,13 @@ defmodule VoxelRegion.World.Items do
   - 校验全部材料余额充足后，单笔事务原子扣料并加件入库持久化。
   """
   def craft_item(before, actor, request) do
-    with {:ok, state, design, slots, count, delta} <- craft_plan(before, actor, request),
+    {:reply, result, state} = claim_craft(before, actor, request)
+
+    with {:ok, %{design: design, slots: slots, count: count} = plan} <- result,
          item_id = design.item_id,
          stack = {item_id, slots},
+         delta = craft_delta(plan),
+         :ok <- check_material_inputs(state, actor.cid, delta),
          {:ok, next} <-
            Production.convert(
              state,
@@ -406,24 +410,35 @@ defmodule VoxelRegion.World.Items do
 
       {:reply, {:ok, result}, next}
     else
-      {:error, reason} -> {:reply, {:error, reason}, before}
+      {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
 
-  @doc "只读校验物品制作槽选材与工作台/热锻台空间条件（不扣料、不写日志，供 PG 桥接器使用）。"
-  def check_craft_station(before, actor, request) do
+  @doc "本地及共享账本交付前使用相同的工件身份与单次完成裁决。"
+  def claim_craft(state, actor, request) do
+    {job, state} = Forge.take_ready(state, Map.get(request, :forge_key))
+
+    with {:reply, {:ok, plan}, state} <- check_craft_station(state, actor, request) do
+      case Forge.authorize(job, plan, actor) do
+        :ok -> {:reply, {:ok, plan}, state}
+        error -> {:reply, error, state}
+      end
+    end
+  end
+
+  @doc "按角色 owner 在本阶段交付的确认姿态校验选材与锻台，不回调占用动作槽的 Player。"
+  def check_craft_station(before, current, request) do
     item_id = Map.get(request, :item_id)
     raw_slots = Map.get(request, :slots)
     count = Map.get(request, :count, 1)
     station_coord = Map.get(request, :station_coord)
 
-    with {:ok, current} <- VoxelRegion.World.Tools.current_actor(actor),
-         true <- is_character_id(current.cid) || {:error, :invalid_character_id},
+    with true <- is_character_id(current.cid) || {:error, :invalid_character_id},
          true <- before.properties != nil || {:error, :property_catalog_unavailable},
          true <- (is_integer(count) and count > 0 and count <= 64) || {:error, :invalid_count},
          {:ok, %{design: design, slots: slots, inputs: unit_inputs}} <-
            Contract.craft_requirements(before.properties.items, item_id, raw_slots),
-         {:ok, state} <- check_station(before, current, design.station, station_coord) do
+         {:ok, state, target} <- check_station(before, current, design.station, station_coord) do
       {:reply,
        {:ok,
         %{
@@ -432,6 +447,7 @@ defmodule VoxelRegion.World.Items do
           slots: slots,
           count: count,
           unit_inputs: unit_inputs,
+          target: target,
           seq: state.seq
         }}, state}
     else
@@ -470,34 +486,19 @@ defmodule VoxelRegion.World.Items do
     end
   end
 
-  @doc "只校验制作条件并返回读条秒数，不预扣材料。"
+  @doc "只校验制作条件并返回热锻或读条秒数，不预扣材料。"
   def craft_windup(state, actor, request) do
-    with {:ok, _, design, _, _, _} <- craft_plan(state, actor, request), do: {:ok, design.craft_s}
-  end
-
-  defp craft_plan(_, %{cid: cid}, _) when not is_character_id(cid),
-    do: {:error, :invalid_character_id}
-
-  defp craft_plan(%{properties: nil}, _, _), do: {:error, :property_catalog_unavailable}
-
-  defp craft_plan(before, actor, request) do
-    item_id = Map.get(request, :item_id)
-    raw_slots = Map.get(request, :slots)
-    count = Map.get(request, :count, 1)
-    station_coord = Map.get(request, :station_coord)
-
-    with true <- is_integer(count) and count > 0 and count <= 64,
-         {:ok, %{design: design, slots: slots, inputs: unit_inputs}} <-
-           Contract.craft_requirements(before.properties.items, item_id, raw_slots),
-         {:ok, state} <- check_station(before, actor, design.station, station_coord),
-         delta = Map.new(unit_inputs, fn {mat, units} -> {mat, -units * count} end),
-         :ok <- check_material_inputs(state, actor.cid, delta) do
-      {:ok, state, design, slots, count, delta}
+    with {:reply, {:ok, plan}, state} <- check_craft_station(state, actor, request),
+         :ok <- check_material_inputs(state, plan.cid, craft_delta(plan)) do
+      {:ok, Forge.windup(plan)}
     else
-      false -> {:error, :invalid_count}
+      {:reply, error, _} -> error
       error -> error
     end
   end
+
+  defp craft_delta(plan),
+    do: Map.new(plan.unit_inputs, fn {mat, units} -> {mat, -units * plan.count} end)
 
   @doc "判断溜槽格任一面相邻宏格是否含水（材料 21），用于加速混合矿分选（`Docs/Items.md §5.1`）。"
   def sluice_has_adjacent_water?(state, {x, y, z} = coord)
@@ -761,7 +762,7 @@ defmodule VoxelRegion.World.Items do
     end
   end
 
-  defp check_station(state, _actor, nil, _coord), do: {:ok, state}
+  defp check_station(state, _actor, nil, _coord), do: {:ok, state, nil}
 
   defp check_station(_state, _actor, _station, nil), do: {:error, :station_required}
 
@@ -778,7 +779,7 @@ defmodule VoxelRegion.World.Items do
       temp_k = Circuit.temperature(state.damage, env, target)
 
       if temp_k >= min_k do
-        {:ok, state}
+        {:ok, state, target}
       else
         cur = Float.round(temp_k, 2)
         {:error, {:station_too_cold, cur, min_k}}

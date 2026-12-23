@@ -1,4 +1,5 @@
 Code.require_file("../../../../voxel_region/test/support/world_fixtures.exs", __DIR__)
+Code.require_file("../../../../voxel_region/test/item_case.exs", __DIR__)
 
 defmodule SceneServer.Movement.BeaconTravelTest do
   @moduledoc """
@@ -226,7 +227,7 @@ defmodule SceneServer.Movement.BeaconTravelTest do
     {ref, key, request}
   end
 
-  test "制作占用动作槽，走开取消且不扣料，静止才提交" do
+  defp craft_world do
     alias VoxelRegion.World
 
     root =
@@ -255,9 +256,15 @@ defmodule SceneServer.Movement.BeaconTravelTest do
          log: VoxelRegion.OverlayLog.File,
          property_catalog_path: path,
          thermal_environment_path: env,
-         production_materials: [11, 19]}
+         production_materials: [11, 19, 24]}
       )
 
+    {world, root}
+  end
+
+  test "制作占用动作槽，走开取消且不扣料，静止才提交" do
+    alias VoxelRegion.World
+    {world, _} = craft_world()
     {:ok, _} = World.material_supply(world, 20, "pick", %{11 => 16 * 4096, 19 => 8 * 4096})
     initial = World.material_balances(world, 20)
     {ctx, p, _} = enter()
@@ -304,6 +311,110 @@ defmodule SceneServer.Movement.BeaconTravelTest do
     refute_receive {:authority, {:commit_sort, ^key, _, _}}, 1400
     assert_receive {:authority, {:commit_sort, ^key, _, _}}, 1000
     send(p, {:sort_committed, key, {:ok, 1}})
+  end
+
+  @tag :forge
+  test "Player 的动作姿态不回调工具入口，真实 World 热提交放行并结算" do
+    alias VoxelRegion.{ItemCase, TestSupport, World}
+    {w, root} = craft_world()
+    {_, p, _} = enter()
+    {:ok, %{eye: {x, y, z}}} = Player.tool_context(p, identity())
+    core = {floor(x), floor(y), floor(z) + 1}
+    :ok = TestSupport.activate_simulation(w, {core, {floor(x) + 1, floor(y) + 1, floor(z) + 2}})
+    {:ok, _} = World.material_supply(w, 20, "forge", %{24 => 65536, 19 => 32768})
+    {:ok, _} = World.apply_edit(w, :operator, core, 24)
+
+    :ok =
+      World.thermal_experiment(w, ItemCase.heat_fixture(root, core, 68_000_000.0, 34_000_000.0))
+
+    heat = fn ->
+      send(w, :thermal_commit)
+      wait(fn -> TestSupport.simulation_settled?(w) end)
+    end
+
+    heat.()
+    ref = make_ref()
+    req = %{request_id: 3, item_id: 2, slots: [{"head", 24}], station_coord: core}
+    Player.craft_item(p, identity(), req, {self(), ref})
+    assert_receive {:authority, {:prepare_craft, key, _, ^req} = prepare}, 2000
+    send(w, prepare)
+    assert_receive {:authority, {:start_forge, ^key, _, ^req} = mount}, 2000
+    send(w, mount)
+    for _ <- 1..16, do: heat.()
+    assert_receive {:authority, {:commit_craft, ^key, _, ^req} = finish}, 2000
+
+    # 同一 Player 在提交前已依次投递工件进度。最后一拍只是工时已满，库存还未结算。
+    owner = identity()
+    assert_receive {:reliable, ^owner, :control, %Session.ForgeProgress{} = first}
+    assert first.identity == owner and first.request_id == req.request_id and first.item_id == 2
+    assert {first.station_x, first.station_y, first.station_z} == core
+    assert first.work_ms == 0 and first.blank_kelvin < first.min_kelvin
+    assert first.station_kelvin > first.blank_kelvin
+
+    assert_receive {:reliable, ^owner, :control,
+                    %Session.ForgeProgress{work_ms: 4000, required_ms: 4000} = final}
+
+    assert final.world_seq > first.world_seq and final.blank_kelvin >= final.min_kelvin
+    assert World.item_balances(w, 20) == []
+    send(w, finish)
+    assert_receive {^ref, {:ok, %{item_id: 2, count: 1}}}, 2000
+  end
+
+  # 另外用可控的 World 回复检查乱序与中断分支。
+  defp begin_forge(player, request_id) do
+    request = %{
+      request_id: request_id,
+      item_id: 2,
+      slots: [{"head", 24}],
+      station_coord: {40, 558, 41}
+    }
+
+    waiter = make_ref()
+    Player.craft_item(player, identity(), request, {self(), waiter})
+    assert_receive {:authority, {:prepare_craft, key, _, ^request}}
+    send(player, {:craft_prepared, key, {:ok, :forge}})
+    assert_receive {:authority, {:start_forge, ^key, %{player: ^player}, ^request}}
+    {waiter, key}
+  end
+
+  @tag :forge
+  test "热锻只接受本次工件就绪，移动撤销前一件，迟到结果与墙钟不放行" do
+    {ctx, p, _} = enter()
+    {first, old} = begin_forge(p, 1)
+
+    Enum.reduce_while(5..80, nil, fn seq, _ ->
+      step(ctx, p, seq, 32767)
+      if :sys.get_state(p).action == nil, do: {:halt, seq}, else: {:cont, nil}
+    end)
+
+    assert_receive {^first, {:error, :cast_cancelled}}
+    assert_receive {:authority, {:cancel_forge, ^old}}
+    {second, key} = begin_forge(p, 2)
+    send(p, {:forge_progress, old, %{}, 1050.0, 42})
+    send(p, {:forge_ready, old, :ok})
+    send(p, {:release_cast, key})
+    assert %{key: ^key, phase: :windup, timer: nil} = :sys.get_state(p).action
+    refute_received {:reliable, _, :control, %Session.ForgeProgress{}}
+    send(p, {:forge_ready, key, :ok})
+    send(p, {:forge_ready, key, :ok})
+    assert_receive {:authority, {:commit_craft, ^key, %{player: ^p}, %{request_id: 2}}}
+    send(p, {:craft_committed, key, {:ok, %{count: 1}}})
+    assert_receive {^second, {:ok, %{count: 1}}}
+    assert :sys.get_state(p).action == nil
+    refute_receive {:authority, {:commit_craft, _, _, _}}, 0
+  end
+
+  @tag :forge
+  test "热锻失效原样拒绝并释放槽，随后 World 退出也不遗留等待者" do
+    {_, p, _} = enter()
+    {first, key} = begin_forge(p, 1)
+    send(p, {:forge_ready, key, {:error, :invalid_station}})
+    assert_receive {^first, {:error, :invalid_station}}
+    {second, _} = begin_forge(p, 2)
+    refute_receive {:authority, {:cancel_forge, ^key}}, 0
+    refute_receive {:authority, {:commit_craft, ^key, _, _}}, 0
+    assert :ok = stop_supervised(Source)
+    assert_receive {^second, {:error, :cast_cancelled}}
   end
 
   test "放行：落点在当前窗口里，下一个 tick 直接 Relocate 到落点柱上的地面、不请求新窗口，回执一次" do

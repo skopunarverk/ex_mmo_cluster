@@ -39,6 +39,7 @@ defmodule VoxelRegion.ThermalResidencyAndCompactionTest do
       },
       thermal_run: nil,
       bodies: %{},
+      forges: [],
       damage: %{},
       attachments: %{},
       properties: %{

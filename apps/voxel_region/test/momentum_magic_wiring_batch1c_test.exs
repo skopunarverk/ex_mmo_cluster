@@ -108,6 +108,7 @@ defmodule VoxelRegion.MomentumMagicWiringBatch1cTest do
       service_anchors: %{},
       beacons: %{},
       bodies: %{},
+      forges: [],
       protection: VoxelRegion.Protection.new(),
       properties: nil,
       damage: %{},

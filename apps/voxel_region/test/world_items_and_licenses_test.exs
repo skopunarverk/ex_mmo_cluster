@@ -193,7 +193,7 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
     assert :ok =
              World.thermal_experiment(
                w,
-               heat_fixture(root, {4, 2, 2}, 200_000_000.0, 400_000_000.0)
+               heat_fixture(root, {4, 2, 2}, 68_000_000.0, 34_000_000.0)
              )
 
     send(w, :thermal_commit)
@@ -230,12 +230,9 @@ defmodule VoxelRegion.WorldItemsAndLicensesTest do
 
     assert hammer.name == "Copper探矿锤"
 
-    assert {:ok, _} =
-             World.craft_item(w, a1, %{
-               item_id: 2,
-               slots: [{"head", 24}],
-               station_coord: {4, 2, 2}
-             })
+    pick = %{item_id: 2, slots: [{"head", 24}], station_coord: {4, 2, 2}}
+    assert {:error, :forge_required} = World.craft_item(w, a1, pick)
+    forge_pick!(w, a1, pick)
 
     # 锻台在制作期间拆除，提交必须重新裁决且不扣料。
     forge = %{item_id: 4, slots: [{"blade", 24}], station_coord: {4, 2, 2}}

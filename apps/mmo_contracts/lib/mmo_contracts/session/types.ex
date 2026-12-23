@@ -807,6 +807,25 @@ defmodule MmoContracts.Session.ItemActionResult do
   defstruct @enforce_keys
 end
 
+defmodule MmoContracts.Session.ForgeProgress do
+  @moduledoc "热锻提交后的单件进度。满工时仍须等待 ItemActionResult 确认入库。"
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :item_id,
+    :station_x,
+    :station_y,
+    :station_z,
+    :station_kelvin,
+    :blank_kelvin,
+    :min_kelvin,
+    :work_ms,
+    :required_ms,
+    :world_seq
+  ]
+  defstruct @enforce_keys
+end
+
 defmodule MmoContracts.Session.ProspectAction do
   @moduledoc "地脉透视施法意图，服务端采用权威脚点。"
   @enforce_keys [:identity, :request_id, :origin_x, :origin_y, :origin_z]

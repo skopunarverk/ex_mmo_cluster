@@ -23,6 +23,7 @@ defmodule VoxelRegion.ActivityResidencyDependenciesTest do
       },
       thermal_run: nil,
       bodies: %{},
+      forges: [],
       damage: %{},
       attachments: %{},
       server_clock: {MmoContracts.ServerTime, nil},

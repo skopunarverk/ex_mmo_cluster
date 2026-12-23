@@ -33,7 +33,7 @@ defmodule VoxelRegion.World do
   alias VoxelRegion.{CollisionSource, FileStore, Prefab}
   alias VoxelRegion.{Access, Phase, Protection}
   alias VoxelRegion.CharacterBridge
-  alias VoxelRegion.World.{CasterAccount, Mechanisms}
+  alias VoxelRegion.World.{CasterAccount, Forge, Mechanisms}
   alias MmoContracts.WorldProfile
   alias MmoContracts.Voxel.{Codec, Payload}
   alias VoxelRegion.World.{Admission, Cache, Clock, DecodedCache, ProfileGate, Residency, Thermal}
@@ -740,14 +740,30 @@ defmodule VoxelRegion.World do
   @doc "全局系统功能（玩法闭环 P2）：制作物品（校验槽选材、热锻台确认温度与材料余额，原子扣料加件）。"
   def craft_item(server \\ @name, actor, request) do
     case CharacterBridge.mode(server) do
-      {:pg, meta} -> CharacterBridge.craft_item(meta, server, actor, request)
-      :local -> VoxelRegion.World.PageLoad.call(server, {:craft_item, actor, request}, 300_000)
+      {:pg, meta} ->
+        with {:ok, current} <- Tools.current_actor(actor),
+             do: CharacterBridge.craft_item(meta, server, current, request)
+
+      :local ->
+        VoxelRegion.World.PageLoad.call(server, {:craft_item, actor, request}, 300_000)
     end
   end
 
   @doc "全局系统功能（玩法闭环 P2）：异步读条制作预检（Player 与测试统一入口）。"
   def prepare_craft(server \\ @name, key, actor, request),
     do: CharacterBridge.prepare_channel(server, :craft, key, actor, request)
+
+  @doc "在预检选定的锻台上接入一件冷坯，热提交完成后给角色回 forge_ready。"
+  def start_forge(server, key, actor, request) do
+    send(server, {:start_forge, key, actor, request})
+    :ok
+  end
+
+  @doc "中断本次热锻，已交换的显热留在原热账中。"
+  def cancel_forge(server, key) do
+    send(server, {:cancel_forge, key})
+    :ok
+  end
 
   @doc "全局系统功能（玩法闭环 P2）：异步读条制作提交（Player 与测试统一入口）。"
   def commit_craft(server \\ @name, key, actor, request),
@@ -1881,6 +1897,8 @@ defmodule VoxelRegion.World do
             # 魔法增量 4：Scene 每秒报来的身体接触（cid => 几何、皮肤温度与本次接触边），派生、不持久化；
             # 过期（2.5 s 未续报）即丢。身体真值在 Scene（SceneServer.Body）。
             bodies: %{},
+            # 单件热锻随角色动作存活，不把未扣料的临时工件写进存档。
+            forges: [],
             # 动量切片 3c（C4）：已向 canonical 订阅者与 Replica 发布的静止接触结构碰撞体快照，派生、不持久化。
             published_contact_solids: %{},
             magic: Catalogs.load_magic(opts),
@@ -2241,6 +2259,7 @@ defmodule VoxelRegion.World do
     :spell_intent,
     :material_supply,
     :craft_item,
+    :claim_craft,
     :set_prefab_license,
     :consume_item,
     :equipment_change,
@@ -2944,6 +2963,7 @@ defmodule VoxelRegion.World do
         phase_inventory:
           Map.filter(assets.phase_inventory, fn {{cid, _}, _} -> cid in characters end),
         thermal_accounting: Observation.thermal_accounting(state.thermal, in_box),
+        forge_workpieces: Forge.snapshot(state.forges, characters, in_box),
         anima_accounting: Observation.anima_accounting(state, in_box)
       })
 
@@ -3232,6 +3252,9 @@ defmodule VoxelRegion.World do
 
   defp call({:check_craft_station, actor, request}, _, state),
     do: Items.check_craft_station(state, actor, request)
+
+  defp call({:claim_craft, actor, request}, _, state),
+    do: Items.claim_craft(state, actor, request)
 
   defp call({:channel_prepare, :sort, actor, request}, _, state),
     do: {:reply, VoxelRegion.World.Production.sort_windup(state, actor, request), state}
@@ -4318,6 +4341,7 @@ defmodule VoxelRegion.World do
     :prepare_beacon,
     :commit_beacon,
     :prepare_craft,
+    :start_forge,
     :commit_craft,
     :prepare_sort,
     :commit_sort,
@@ -4884,8 +4908,22 @@ defmodule VoxelRegion.World do
     {:noreply, state}
   end
 
+  defp info({:start_forge, key, actor, request}, state) do
+    {:reply, result, state} = Items.check_craft_station(state, actor, request)
+
+    with {:ok, plan} <- result, {:ok, next} <- Forge.start(state, key, actor, plan) do
+      {:noreply, Thermal.wake(next)}
+    else
+      {:error, reason} ->
+        Forge.reject(actor.player, key, reason)
+        {:noreply, state}
+    end
+  end
+
+  defp info({:cancel_forge, key}, state), do: {:noreply, Forge.cancel(state, key)}
+
   defp info({:commit_craft, key, actor, request}, state) do
-    {:reply, result, next} = Items.craft_item(state, actor, request)
+    {:reply, result, next} = Items.craft_item(state, actor, Map.put(request, :forge_key, key))
     send(actor.player, {:craft_committed, key, result})
     {:noreply, next}
   end
@@ -4973,6 +5011,8 @@ defmodule VoxelRegion.World do
   end
 
   defp info({:DOWN, _ref, :process, pid, _reason}, state) do
+    state = Forge.down(state, pid)
+
     state = %{
       state
       | equipment_gates: Map.reject(state.equipment_gates, fn {_, {gate, _}} -> gate == pid end)
@@ -5411,6 +5451,11 @@ defmodule VoxelRegion.World do
     state
   end
 
+  defp page_failed({:start_forge, key, actor, _request}, error, state) do
+    Forge.reject(actor.player, key, error)
+    state
+  end
+
   defp page_failed({:commit_craft, key, actor, _request}, error, state) do
     send(actor.player, {:craft_committed, key, {:error, error}})
     state
@@ -5481,6 +5526,7 @@ defmodule VoxelRegion.World do
                 :prepare_beacon,
                 :commit_beacon,
                 :prepare_craft,
+                :start_forge,
                 :commit_craft,
                 :prepare_sort,
                 :commit_sort
@@ -5520,6 +5566,8 @@ defmodule VoxelRegion.World do
   end
 
   defp halt_simulation_io(state) do
+    state = Forge.stop_all(state, :thermal_unavailable)
+
     for timer <- [state.thermal_timer, state.liquid_timer, state.projectile_timer],
         timer != nil,
         do: Clock.cancel_timer(state, timer)

@@ -206,7 +206,7 @@ defmodule SceneServer.Movement.Player do
   def ore_sort(player, identity, request, {waiter, _} = reply_to) when is_pid(waiter),
     do: GenServer.cast(player, {:sort, identity, request, reply_to})
 
-  @doc "制作复用读条动作槽，控制流请求号不推进体素意图序号。"
+  @doc "制作复用读条动作槽。热锻由 World 确认进度，其余制作由角色计时；控制流请求号不推进体素意图序号。"
   def craft_item(player, identity, request, {waiter, _} = reply_to) when is_pid(waiter),
     do: GenServer.cast(player, {:craft, identity, request, reply_to})
 
@@ -1734,38 +1734,48 @@ defmodule SceneServer.Movement.Player do
     end
   end
 
+  # 只有当前角色的这次热锻接收已提交样本，取消和切场后迟到的进度不再下发。
   def handle_info(
-        {:release_cast, key},
-        %{action: %{key: key, kind: kind, phase: :windup} = action} = state
-      )
-      when kind in [:beacon, :craft, :sort] do
-    if state.body.status == :dead or state.failure != nil or state.transfer != nil do
-      {:noreply, cancel_cast(state, :cast_cancelled)}
-    else
-      if kind == :beacon and
-           SceneServer.Movement.FloatingIslandBridge.cross_world_beacon?(
-             state.floating_island,
-             action.request
-           ) do
-        SceneServer.Movement.FloatingIslandBridge.commit_beacon_async(
-          state.floating_island,
-          key,
-          actor_context(state),
-          action.request
-        )
-      else
-        dispatch_channel_commit(
-          state.authority_ref,
-          kind,
-          key,
-          actor_context(state),
-          action.request
-        )
-      end
+        {:forge_progress, key, reading, station, seq},
+        %{action: %{key: key, phase: :windup, wait_for: :forge, request: req}} = state
+      ) do
+    reliable(
+      state,
+      :control,
+      PlayerWire.forge_progress(state.identity, req.request_id, reading, station, seq)
+    )
 
-      {:noreply, %{state | action: %{action | phase: :committing, timer: nil}}}
+    {:noreply, state}
+  end
+
+  def handle_info({:forge_progress, _, _, _, _}, state), do: {:noreply, state}
+
+  # 热锻与普通读条共用移动打断和提交入口，只有本次工件的热提交能放行。
+  def handle_info(
+        {:forge_ready, key, result},
+        %{action: %{key: key, phase: :windup, wait_for: :forge} = action} = state
+      ) do
+    case result do
+      :ok ->
+        release_channel(state)
+
+      {:error, _} = error ->
+        GenServer.reply(action.from, error)
+        {:noreply, clear_cast(state)}
     end
   end
+
+  def handle_info({:forge_ready, _, _}, state), do: {:noreply, state}
+
+  def handle_info({:release_cast, key}, %{action: %{key: key, wait_for: :forge}} = state),
+    do: {:noreply, state}
+
+  def handle_info(
+        {:release_cast, key},
+        %{action: %{key: key, kind: kind, phase: :windup}} = state
+      )
+      when kind in [:beacon, :craft, :sort],
+      do: release_channel(state)
 
   def handle_info(
         {:beacon_committed, key, result},
@@ -1790,7 +1800,30 @@ defmodule SceneServer.Movement.Player do
 
   def handle_info({:beacon_committed, _, _}, state), do: {:noreply, state}
 
-  # 分选与制作：World 校验开始 → 读条（起点同信标记下，移动即打断）→ World 重新校验并整笔提交，回执原样转给等待方。
+  def handle_info(
+        {:craft_prepared, key, {:ok, :forge}},
+        %{action: %{key: key, kind: :craft, phase: :preparing} = action} = state
+      ) do
+    :ok =
+      VoxelRegion.World.start_forge(
+        state.authority_ref,
+        key,
+        actor_context(state),
+        action.request
+      )
+
+    character_event(state, state, :craft_channel, %{
+      request_id: action.request.request_id,
+      item_id: action.request.item_id,
+      station_coord: Tuple.to_list(action.request.station_coord),
+      mode: :forge
+    })
+
+    action = Map.merge(action, %{phase: :windup, origin: state.state.position, wait_for: :forge})
+    {:noreply, %{state | action: action}}
+  end
+
+  # 普通分选与制作：World 校验开始 → 读条（起点同信标记下，移动即打断）→ World 重新校验并整笔提交。
   def handle_info(
         {tag, key, result},
         %{action: %{key: key, kind: kind, phase: :preparing} = action} = state
@@ -3761,6 +3794,9 @@ defmodule SceneServer.Movement.Player do
 
     case state.action do
       %{kind: kind, from: from} when kind in [:beacon, :craft, :sort, :teleport] ->
+        if match?(%{phase: :windup, wait_for: :forge}, state.action),
+          do: VoxelRegion.World.cancel_forge(state.authority_ref, state.action.key)
+
         GenServer.reply(from, {:error, reason})
         clear_cast(state)
 
@@ -5747,8 +5783,33 @@ defmodule SceneServer.Movement.Player do
     VoxelRegion.World.prepare_channel(world, kind, key, actor, request)
   end
 
-  defp dispatch_channel_commit(world, kind, key, actor, request) do
-    VoxelRegion.World.commit_channel(world, kind, key, actor, request)
+  defp release_channel(%{action: action} = state) do
+    if state.body.status == :dead or state.failure != nil or state.transfer != nil do
+      {:noreply, cancel_cast(state, :cast_cancelled)}
+    else
+      if action.kind == :beacon and
+           SceneServer.Movement.FloatingIslandBridge.cross_world_beacon?(
+             state.floating_island,
+             action.request
+           ) do
+        SceneServer.Movement.FloatingIslandBridge.commit_beacon_async(
+          state.floating_island,
+          action.key,
+          actor_context(state),
+          action.request
+        )
+      else
+        VoxelRegion.World.commit_channel(
+          state.authority_ref,
+          action.kind,
+          action.key,
+          actor_context(state),
+          action.request
+        )
+      end
+
+      {:noreply, %{state | action: %{action | phase: :committing, timer: nil}}}
+    end
   end
 
   defp from_pod(

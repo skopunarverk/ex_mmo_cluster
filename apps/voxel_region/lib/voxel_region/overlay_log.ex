@@ -59,6 +59,7 @@ defmodule VoxelRegion.OverlayLog do
          :semblances, :mass_kg, :radius_m, :capacity, :temperature_k, :glow_w, :lifetime_s, :age_s, :kinetic_j,
          :origin, :velocity, :t0_us, :flight_s, :rest, :contact, :caster, :shape, :no_gravity, :break_on_hit,
          :projectile_source, :impact_delivery, :semblance_created_j, :semblance_exchanged_j, :semblance_light_j,
+         :forge_exchange_j,
          :semblance_released_j, :local_damage, :fine_damaged_mask, :fine_brick, :mass_fraction, :brick_volumes,
          :brick_counts,
          # Slice 1 迁出至 character_server 的历史角色资产原子（兼容回放旧版 r8 生产库日志与切点快照）。

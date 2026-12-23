@@ -48,7 +48,7 @@ defmodule VoxelRegion.WorldEquipmentTest do
       })
 
     {:ok, _} = World.apply_edit(w, :operator, {4, 2, 2}, 24)
-    :ok = World.thermal_experiment(w, heat_fixture(root, {4, 2, 2}, 200_000_000.0, 400_000_000.0))
+    :ok = World.thermal_experiment(w, heat_fixture(root, {4, 2, 2}, 68_000_000.0, 34_000_000.0))
     send(w, :thermal_commit)
 
     for {id, k, m, slot} <- [
@@ -71,8 +71,7 @@ defmodule VoxelRegion.WorldEquipmentTest do
     assert length(sheet.slots) == 8
     assert length(World.item_balances(w, 1001)) == 8
 
-    assert {:ok, _} =
-             craft(w, a, %{item_id: 2, slots: [{"head", 24}], station_coord: {4, 2, 2}}, 40)
+    forge_pick!(w, a, %{item_id: 2, slots: [{"head", 24}], station_coord: {4, 2, 2}})
 
     assert {:ok, _} = World.apply_edit(w, :operator, {3, 2, 4}, 11)
     assert sheet.mining_power == 36.0

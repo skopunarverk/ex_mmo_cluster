@@ -43,7 +43,8 @@ defmodule MmoContracts.Session.Codec do
   #           0x79 VoxelLogTransaction 增加可选小端元数据 tag 4（shard_id:u32 LE，零分片零字节保持 G0 冻结样本不变）。
   # Hello 74：施放方向、落位与齐射驻留。
   # Hello 75：显式单包 InfoWave 状态位 transmitting / decoding。
-  @protocol_version 75
+  # Hello 76：可靠控制流新增 71 ForgeProgress，制作请求号从 1 起。
+  @protocol_version 76
   @max_weather_frame_span_us 86_400_000_000
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
@@ -1048,6 +1049,22 @@ defmodule MmoContracts.Session.Codec do
          reason: :utf8,
          target_id: :u64,
          balance: :u64
+       ]},
+    71 =>
+      {Session.ForgeProgress,
+       [
+         identity: :identity,
+         request_id: :u64,
+         item_id: :u16,
+         station_x: :i32,
+         station_y: :i32,
+         station_z: :i32,
+         station_kelvin: :f64,
+         blank_kelvin: :f64,
+         min_kelvin: :f64,
+         work_ms: :u32,
+         required_ms: :u32,
+         world_seq: :u64
        ]}
   }
 
@@ -1110,7 +1127,8 @@ defmodule MmoContracts.Session.Codec do
              Session.OrgView,
              Session.OrgAction,
              Session.OrgResult,
-             Session.ProspectResult
+             Session.ProspectResult,
+             Session.ForgeProgress
            ] do
     accept_m1(message)
     MmoContracts.Session.Wire.encode(1, @m1_messages, message)
@@ -1611,7 +1629,17 @@ defmodule MmoContracts.Session.Codec do
   end
 
   defp accept_m1(%Session.ItemCraftAction{} = a) do
-    true = a.item_id > 0 and a.has_station in 0..1 and byte_size(a.slots_text) <= 128
+    true =
+      a.request_id > 0 and a.item_id > 0 and a.has_station in 0..1 and
+        byte_size(a.slots_text) <= 128
+
+    :ok
+  end
+
+  defp accept_m1(%Session.ForgeProgress{} = p) do
+    true = p.request_id > 0 and p.item_id > 0 and p.world_seq > 0
+    true = p.station_kelvin > 0 and p.blank_kelvin > 0 and p.min_kelvin > 0
+    true = p.required_ms > 0 and p.work_ms in 0..p.required_ms
     :ok
   end
 

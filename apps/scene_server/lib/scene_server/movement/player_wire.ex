@@ -10,6 +10,26 @@ defmodule SceneServer.Movement.PlayerWire do
   alias MmoContracts.{Session, Voxel}
   alias SceneServer.Body
 
+  @doc "将本次热提交的工件读数关联至发起制作的会话和请求。"
+  def forge_progress(identity, request_id, reading, station_kelvin, seq) do
+    {x, y, z} = reading.cell
+
+    %Session.ForgeProgress{
+      identity: identity,
+      request_id: request_id,
+      item_id: reading.item_id,
+      station_x: x,
+      station_y: y,
+      station_z: z,
+      station_kelvin: station_kelvin,
+      blank_kelvin: reading.temperature_kelvin,
+      min_kelvin: reading.min_kelvin,
+      work_ms: reading.work_ms,
+      required_ms: reading.required_ms,
+      world_seq: seq
+    }
+  end
+
   @type l0_coord :: {integer(), integer(), integer()}
   @type l0_box :: {l0_coord(), l0_coord()}
   @type vec3 :: {float(), float(), float()}
