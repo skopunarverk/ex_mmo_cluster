@@ -518,8 +518,8 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
     {ctx, player, _} = walk(setup_scene(1))
     old = {{-1, 7, -1}, {2, 10, 2}}
 
-    # X 越过滞回边界时三轴一起重新居中；站在 y≈501，故新 Y 中心是第 7 页。
-    next = {{0, 6, -1}, {3, 9, 2}}
+    # X 越过滞回边界时仅推进越界轴，Y 仍在滞回带内故保持第 7..10 页。
+    next = {{0, 7, -1}, {3, 10, 2}}
 
     contributions = fn ->
       GenServer.call(ctx.source, :window_contributions)
@@ -558,7 +558,7 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
   test "真实 seal/import 保留已接纳请求，prepared Player 提前安装也不退休未消费的旧域" do
     {ctx, player, target, hit, receipt} = streaming_combat()
     old = {{-1, 7, -1}, {2, 10, 2}}
-    next_box = {{0, 6, -1}, {3, 9, 2}}
+    next_box = {{0, 7, -1}, {3, 10, 2}}
     [stream] = Map.keys(GenServer.call(ctx.source, :window_contributions))
     :ok = GenServer.call(ctx.source, :hold_windows)
     :sys.suspend(stream)
@@ -677,7 +677,7 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
           else: {:cont, nil}
       end)
 
-    next_box = {{0, 6, -1}, {3, 9, 2}}
+    next_box = {{0, 7, -1}, {3, 10, 2}}
     assert_receive {:window_held, stream, ^next_box}, 2_000
     Application.put_env(:scene_server, :slow_window_observer, self())
     :ok = GenServer.call(ctx.source, :release_windows)

@@ -1846,7 +1846,7 @@ defmodule M4aGateTransferTest do
     assert target == self() and route.scene_ref == :target_scene
     assert prepared.next_epoch == 12
     assert prepared.characters[101] == owner
-    assert_receive {:prepared, ^old, ^fresh, ^artifact}
+    assert_receive {:prepared, ^old, ^fresh, %{id: 101, session: _}}
     refute_receive {:committed, _, _}
 
     # 提交异步执行：登记处先不回复，router 提交完成前旧 owner 仍是权威。
@@ -1879,6 +1879,7 @@ defmodule M4aGateTransferTest do
 
     state = %{
       characters: %{101 => %{identity: replacement, pid: self(), scene_ref: :replacement}},
+      prepared_players: %{},
       next_epoch: 13,
       opts: [route_module: Router]
     }
@@ -1906,6 +1907,7 @@ defmodule M4aGateTransferTest do
 
     state = %{
       characters: %{101 => %{identity: old, pid: self(), scene_ref: :source_scene}},
+      prepared_players: %{},
       next_epoch: 11,
       opts: [route_module: Router]
     }

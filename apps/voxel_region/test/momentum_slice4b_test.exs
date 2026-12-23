@@ -124,6 +124,7 @@ defmodule VoxelRegion.MomentumSlice4bTest do
       canonical_subs: Keyword.get(opts, :canonical_subs, %{}),
       canonical_feeds: Keyword.get(opts, :canonical_feeds, %{}),
       published_contact_solids: Keyword.get(opts, :published_contact_solids, %{}),
+      halo: VoxelRegion.World.Halo.new([]),
       source: VoxelRegion.FileStore,
       source_state: %{},
       material_units_per_micro: 4096,

@@ -64,6 +64,7 @@ defmodule VoxelRegion.MomentumMagicWiringBatch1bTest do
 
     %{
       mechanisms: %{},
+      halo: VoxelRegion.World.Halo.new([]),
       seq: Keyword.get(opts, :seq, 500),
       cv: Keyword.get(opts, :cv, 1),
       magic: catalog,

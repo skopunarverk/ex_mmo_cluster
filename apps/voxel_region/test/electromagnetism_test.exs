@@ -725,12 +725,12 @@ defmodule VoxelRegion.ElectromagnetismTest do
   # 3. 路线 C：魔法 cpl.conduct 硬币超电磁炮（报价 → 施放 → 连续穿甲 2 层石墙 + 第 3 层爆发）
   # ---------------------------------------------------------------------------
 
-  test "路线 C：目录 v6 开放 cpl.conduct 与 railgun_coin 预设，真实施放连续击穿 2 层满血石墙并在第 3 层终态爆发" do
+  test "路线 C：发布目录开放 cpl.conduct 与 railgun_coin 预设，真实施放连续击穿 2 层满血石墙并在第 3 层终态爆发" do
     catalog = Catalog.load(@catalog_path)
-    assert catalog.version == 6
+    assert catalog.version == 7
     assert catalog.symbols[25].id == "cpl.conduct"
     assert catalog.symbols[25].property_class == "electromagnetic"
-    assert length(catalog.presets) == 39
+    assert length(catalog.presets) == 45
     assert Enum.count(catalog.presets, &(&1.id == "homing_bolt")) == 1
     preset = Enum.find(catalog.presets, &(&1.id == "railgun_coin"))
     assert preset != nil and preset.name == "超电磁炮"

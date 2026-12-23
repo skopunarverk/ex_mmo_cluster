@@ -64,7 +64,7 @@ defmodule VoxelRegion.CollisionStream do
           do: {due, i, next}
 
     case Enum.min(candidates, fn -> nil end) do
-      nil -> current
+      nil -> if covers?(position, {low, high}, envelope), do: current, else: box(position, radius)
       {_, _, next} -> next
     end
   end

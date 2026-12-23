@@ -93,6 +93,7 @@ defmodule VoxelRegion.MomentumSlice3cTest do
       canonical_deltas: [],
       canonical_subs: Keyword.get(opts, :canonical_subs, %{}),
       canonical_feeds: Keyword.get(opts, :canonical_feeds, %{}),
+      halo: VoxelRegion.World.Halo.new([]),
       published_contact_solids: Keyword.get(opts, :published_contact_solids, %{}),
       source: VoxelRegion.FileStore,
       source_state: %{},

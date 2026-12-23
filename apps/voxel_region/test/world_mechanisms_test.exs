@@ -656,7 +656,7 @@ defmodule VoxelRegion.WorldMechanismsTest do
     for mechanisms <- [%{}, later.mechanisms] do
       sample = %{later | mechanisms: mechanisms, thermal: %{structures: %{{71, 0} => %{body: shot}}}}
       task = World.Projectiles.poll(sample).projectile_task
-      assert [{{71, 0}, 0.05, {:sample, 1.4, nil, nil, _}}] = Task.await(task)
+      assert {[{{71, 0}, 0.05, {:sample, 1.4, nil, nil, _}}], _} = Task.await(task)
     end
   end
 

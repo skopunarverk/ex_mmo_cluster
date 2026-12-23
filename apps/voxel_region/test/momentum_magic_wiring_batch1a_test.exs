@@ -86,6 +86,7 @@ defmodule VoxelRegion.MomentumMagicWiringBatch1aTest do
       canonical_feeds: %{},
       replica_subs: %{},
       published_contact_solids: %{},
+      halo: VoxelRegion.World.Halo.new([]),
       source: VoxelRegion.FileStore,
       source_state: %{},
       material_units_per_micro: 4096,

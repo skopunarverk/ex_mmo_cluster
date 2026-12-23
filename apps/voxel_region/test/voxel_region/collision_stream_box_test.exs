@@ -23,5 +23,9 @@ defmodule VoxelRegion.CollisionStreamBoxTest do
       assert CollisionStream.box(put_elem({32.0, 32.0, 32.0}, axis, 80.0), 1, window) == above
     end
     assert CollisionStream.box({-129.0, 257.0, -65.0}, 1, window) == {{-4, 3, -3}, {-1, 6, 0}}
+
+    assert CollisionStream.box({-129.0, 257.0, -65.0}, {40.0, 0.0, 0.0}, 1, window,
+             envelope_m: 1.0
+           ) == {{-4, 3, -3}, {-1, 6, 0}}
   end
 end
