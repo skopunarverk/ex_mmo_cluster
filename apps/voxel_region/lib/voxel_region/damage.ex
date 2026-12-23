@@ -2,6 +2,7 @@ defmodule VoxelRegion.Damage do
   @moduledoc "B1 immutable property lookup and exact canonical micro-grid ray traversal."
 
   @micro VoxelRegion.Spatial.micro_resolution()
+  @crossing_tolerance 1.0e-10
 
   @doc "加载并编译属性目录，保留发布原文及其摘要。"
   def load(path) do
@@ -527,52 +528,152 @@ defmodule VoxelRegion.Damage do
     trace_intervals(origin, direction, range, state, fn cell, _, _, acc -> at.(cell, acc) end)
   end
 
-  @doc "沿同一微格射线按序回调格坐标和进入、离开距离（米），返回非空命中即可停止。"
+  @doc "按序回调微格及进出距离（米）。射程为距离或弦段的 `{距离, 原始终点}`。"
   def trace_intervals(origin, direction, range, state, at) do
-    cell = origin |> Tuple.to_list() |> Enum.map(&floor(&1 * @micro)) |> List.to_tuple()
+    traverse(origin, direction, range, 1 / @micro, state, at)
+  end
+
+  @doc "按首次进入顺序列出射线闭区间穿过的 L0 页，静止时只取起点页。"
+  def ray_regions(origin, direction, range) do
+    width = VoxelRegion.Spatial.region_size()
+
+    {:error, :no_target, pages} =
+      traverse(origin, direction, range, width, [], fn page, _, _, acc ->
+        {nil, [page | acc]}
+      end)
+
+    Enum.reverse(pages)
+  end
+
+  @doc "弦段装页与求交共用的起点、单位方向和长度。静止时方向和长度均为零。"
+  def segment_ray(a, b) do
+    {x, y, z} = delta = VoxelRegion.MechanismVector.sub(b, a)
+    length = :math.sqrt(x ** 2 + y ** 2 + z ** 2)
+    direction = if length == 0, do: delta, else: {x / length, y / length, z / length}
+    {a, direction, length}
+  end
+
+  @doc "按整条弦段的方向与长度遍历 L0 页。"
+  def segment_regions(a, b) do
+    {origin, direction, length} = segment_ray(a, b)
+    ray_regions(origin, direction, {length, b})
+  end
+
+  @doc "人物遮挡射线还要读取越过的附件面槽。混向过棱时，槽锚点可能属于射线两侧以外的页。"
+  def los_regions(origin, direction, range) do
+    alias VoxelRegion.{Attachments, MechanismVector}
+    endpoint = MechanismVector.add(origin, MechanismVector.scale(direction, range))
+
+    owners =
+      for slot <- Attachments.faces_crossed(origin, endpoint),
+          uniq: true,
+          do: Attachments.region(slot)
+
+    Enum.uniq(ray_regions(origin, direction, {range, endpoint}) ++ owners)
+  end
+
+  # 先按终点判断能否越面。端外的面不能参与合轴，已到达的面才消除反除舍入。
+  defp crossing(start, d, finish, face, range) do
+    cond do
+      d > 0 and finish < face -> :infinity
+      d < 0 and finish > face -> :infinity
+      true -> min((face - start) / d, range)
+    end
+  end
+
+  # Amanatides–Woo：各轴单调前进，格子不会重复。由格面直接求交，避免微格累加漂移漏掉页界端点。
+  defp traverse(origin, direction, range, width, state, at) when is_number(range) do
+    alias VoxelRegion.MechanismVector
+    finish = MechanismVector.add(origin, MechanismVector.scale(direction, range))
+    traverse(origin, direction, {range, finish}, width, state, at)
+  end
+
+  defp traverse(origin, direction, {range, finish}, width, state, at) do
+    cell = origin |> Tuple.to_list() |> Enum.map(&floor(&1 / width)) |> List.to_tuple()
 
     axes =
       for i <- 0..2 do
         d = elem(direction, i)
-        step = if d < 0, do: -1, else: 1
 
-        if d == 0.0 do
-          {step, 1.0e100, 1.0e100}
+        if d == 0 or range == 0 do
+          {:infinity, 0, nil}
         else
-          boundary = (elem(cell, i) + if(step > 0, do: 1, else: 0)) / @micro
-          {step, (boundary - elem(origin, i)) / d, abs(1.0 / @micro / d)}
+          step = if d < 0, do: -1, else: 1
+          start = elem(origin, i)
+          stop = elem(finish, i)
+          offset = if step > 0, do: 1, else: 0
+
+          crossing = fn index -> crossing(start, d, stop, (index + offset) * width, range) end
+
+          {crossing.(elem(cell, i)), step, crossing}
         end
       end
 
-    walk(cell, axes, range, state, at, 0.0)
+    ray = if width == VoxelRegion.Spatial.region_size(), do: {origin, direction, finish}
+    walk(cell, axes, range, state, at, 0.0, ray)
   end
 
-  defp walk(cell, axes, range, state, at, entered) do
-    {_, distance, _} = Enum.min_by(axes, &elem(&1, 1))
+  # 微格合轴相对本次最早的面，不能传递。仅在页界相近时还原触发它的微格事件。
+  # 单位方向下，每轴在两倍容差内至多一个面；第三轴可能先带走其中一轴。
+  defp page_event({origin, direction, finish}, t, range) do
+    earlier =
+      for i <- 0..2,
+          d = elem(direction, i),
+          d != 0,
+          start = elem(origin, i),
+          face = round((start + d * t) * @micro) / @micro,
+          v = crossing(start, d, elem(finish, i), face, range),
+          is_number(v),
+          v > 0 or (v == 0 and d < 0),
+          v < t and t - v < 2 * @crossing_tolerance,
+          do: v
+
+    [t | earlier]
+    |> Enum.sort()
+    |> Enum.reduce(fn next, first ->
+      if next - first < @crossing_tolerance, do: first, else: next
+    end)
+  end
+
+  defp walk(cell, axes, range, state, at, entered, ray) do
+    {t, _, _} = Enum.min(axes)
+
+    distance =
+      if ray != nil and is_number(t) and
+           Enum.any?(axes, fn {v, _, _} ->
+             is_number(v) and v > t and v - t < @crossing_tolerance
+           end) do
+        page_event(ray, t, range)
+      else
+        t
+      end
+
     case at.(cell, entered, min(distance, range), state) do
       {nil, state} ->
-
         if distance > range do
           {:error, :no_target, state}
         else
-          # Simultaneous boundary crossings do not fabricate an edge-only hit.
-          {cell, axes} =
+          # 同时越过棱或角时一次推进所有相交轴。
+          {axes, cell} =
             axes
             |> Enum.with_index()
-            |> Enum.map_reduce(cell, fn {{step, t, delta}, i}, cell ->
-              if abs(t - distance) < 1.0e-10,
-                do: {{step, t + delta, delta}, put_elem(cell, i, elem(cell, i) + step)},
-                else: {{step, t, delta}, cell}
+            |> Enum.map_reduce(cell, fn {{t, step, crossing} = axis, i}, cell ->
+              if is_number(t) and abs(t - distance) < @crossing_tolerance do
+                index = elem(cell, i) + step
+                {{crossing.(index), step, crossing}, put_elem(cell, i, index)}
+              else
+                {axis, cell}
+              end
             end)
-            |> then(fn {axes, cell} -> {cell, axes} end)
 
-          walk(cell, axes, range, state, at, distance)
+          walk(cell, axes, range, state, at, distance, ray)
         end
 
       {target, state} ->
         {:ok, target, entered, state}
     end
   end
+
   @doc "实际 HP 损失同步扣除采回完整度基准；采回操作本身不免费修复。"
   def pick_baseline(target, hp) do
     case Map.fetch(target, :pick_baseline_hp) do

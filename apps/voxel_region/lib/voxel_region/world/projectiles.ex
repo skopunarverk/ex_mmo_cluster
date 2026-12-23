@@ -48,6 +48,7 @@ defmodule VoxelRegion.World.Projectiles do
   恢复时 Scene 也未接入（沿 v1 `settle_restored`）。已冻结的人物命中交付照常重投同一目标（不可变收据，Player 去重）。
   """
   require Logger
+  alias VoxelRegion.Damage
   alias VoxelRegion.Magic.Semblance
   alias VoxelRegion.World.{Clock, HeatCommit, PageLoad, Pages, Structures, Supply}
   import VoxelRegion.World.Canonical, only: [decoded: 3, region_of: 1]
@@ -524,11 +525,14 @@ defmodule VoxelRegion.World.Projectiles do
   end
 
   @doc """
-  一段弦 a → b 两端所在的 L0 region 包围范围都能读出 canonical（区域基底或 baseline 源）：`{:ok, state}` 或
-  `{:error, {region, 原因}, state}`。飞行驱动每段求交前与施放时的弹道预测（`Structures.predict_cast/4`）共用这一判定。
+  一段弦 a → b 穿过的 L0 页都能读出 canonical（区域基底或 baseline 源）：`{:ok, state}` 或
+  `{:error, {region, 原因}, state}`。飞行驱动每段求交前与施放时的弹道预测（`Structures.predict_cast/5`）共用这一判定。
   """
-  def readable(state, a, b) do
-    Enum.reduce_while(regions([a, b]), {:ok, state}, fn region, {:ok, state} ->
+  def readable(state, a, b), do: readable_regions(state, Damage.segment_regions(a, b))
+
+  @doc "按走廊顺序读取 L0 页，遇到不可读页立即返回区域与原因。"
+  def readable_regions(state, regions) do
+    Enum.reduce_while(regions, {:ok, state}, fn region, {:ok, state} ->
       case decoded(state, 0, region) do
         {:ok, _payload, state} -> {:cont, {:ok, state}}
         {:error, reason, state} -> {:halt, {:error, {region, reason}, state}}
@@ -536,9 +540,11 @@ defmodule VoxelRegion.World.Projectiles do
     end)
   end
 
-  # 一组点所在 L0 region 的包围范围（弦段两端，或闭包走廊里同一时段各出发点的弦段端点）。
-  defp regions(points) do
-    rs = Enum.map(points, &region_of(Semblance.macro(&1)))
+  defp corridor_regions({{_, _, a, b}}), do: Damage.segment_regions(a, b)
+
+  # 多个出发点界定连续的局部形成域，逐时段包住其间所有可能的平移弦段。
+  defp corridor_regions(chords) do
+    rs = for {_, _, a, b} <- Tuple.to_list(chords), page <- Damage.segment_regions(a, b), do: page
     [xs, ys, zs] = for i <- 0..2, do: Enum.map(rs, &elem(&1, i))
 
     for x <- Enum.min(xs)..Enum.max(xs),
@@ -549,90 +555,114 @@ defmodule VoxelRegion.World.Projectiles do
 
   @doc """
   读取闭包的飞行走廊（魔法 v2 切片 5b）：`Structures.flight_plan/5` 的计划 → 精确 L0 页键。对每个出发点按
-  `Magic.Semblance.flight_segments/2` 切出 0 … 预计飞行时长 T 的弦段，同一时段各出发点的弦段端点取 region 包围范围，
+  `Magic.Semblance.flight_segments/2` 切出 0 … 预计飞行时长 T 的弦段，单起点沿弦枚举，多起点取同一时段的局部包围范围，
   全部合并。弹道预测（`readable/3`）只读 L0 canonical，不写粗层也不读邻页 ring，因此不附带 L1–L5 粗层祖页。
   T 由报价推导（`Structures.flight_horizon_s/4`），与施放时预测同一上界；T 之后的飞行由本模块的页闸按段装入，
   读不出 canonical 时按显式规则散解，所以走廊不必覆盖整个飞行。
   """
   def corridor_keys(%{starts: starts, velocity: velocity, massless: massless, horizon_s: horizon}) do
     starts
-    |> Enum.map(&Semblance.flight_segments(%{origin: &1, velocity: velocity, age_s: 0.0, massless: massless}, horizon))
+    |> Enum.map(
+      &Semblance.flight_segments(
+        %{origin: &1, velocity: velocity, age_s: 0.0, massless: massless},
+        horizon
+      )
+    )
     |> Enum.zip()
-    |> Enum.flat_map(fn chords -> chords |> Tuple.to_list() |> Enum.flat_map(fn {_, _, a, b} -> [a, b] end) |> regions() end)
+    |> Enum.flat_map(&corridor_regions/1)
     |> Enum.uniq()
     |> Enum.map(&{0, &1})
   end
 
-  @doc """
-  页闸种子：本轮任务结果要求交的弦段两端所在 region（带祖页）。只认当前任务的结果，其余引用消息返回 `:none`。
-  兼容本地无候选 5 元 `:sample` 与后端带候选 6 元 `:sample`（与 `flown/5` 口径一致）。
-  """
+  @doc "本轮采样所需的全部 L0 页，兼容本地五元与带候选六元采样。"
   def result_keys(state, results) do
-    all = Structures.all(state)
-
-    flight_regions =
-      for {id, from, result} <- results,
-          {:ok, age} <- [sample_age(result)],
-          %{body: %{flight: %{age_s: ^from}} = body} <- [Map.get(all, id)],
-          {_, _, a, b} <-
-            Semblance.flight_segments(
-              %{origin: body.origin, velocity: body.velocity, age_s: from, massless: body.massless or is_map_key(body, :infowave)},
-              age
-            ),
-          region <- regions([a, b]),
-          do: {0, region}
-
-    homing_regions =
-      for {id, from, {:sample, age, _, _, _, eligible}} <- results,
-          is_list(eligible),
-          %{body: %{flight: %{age_s: ^from, track_target: track}} = body} <- [Map.get(all, id)],
-          %{position: target_pos} <- [
-            Enum.find(eligible, &(&1.id == track.id and &1.life_generation == track.life_generation))
-          ],
-          pos_now = Semblance.position(body.origin, body.velocity, age, body.massless),
-          within_los_paging?(pos_now, target_pos),
-          region <- regions([pos_now, target_pos]),
-          do: {0, region}
-
-    anchors = for {id, _, _} <- results,
-                  %{body: %{infowave: wave, rest: rest}} <- [Map.get(all, id)],
-                  not wave.anchor_lost,
-                  region <- [region_of(Semblance.macro(rest)), region_of(VoxelRegion.Damage.macro(wave.target))],
-                  do: {0, region}
-    Enum.uniq(flight_regions ++ homing_regions ++ anchors)
+    {impact, reads} = result_pages(state, results)
+    Enum.uniq(impact ++ reads)
   end
 
-  defp within_los_paging?({ax, ay, az}, {bx, by, bz}) do
-    dx = bx - ax
-    dy = by - ay
-    dz = bz - az
-    dx * dx + dy * dy + dz * dz <= 256.0 * 256.0
+  @doc "分别返回可能破坏地形的实体弦段页、只读的波包与追踪视线页。"
+  def result_pages(state, results) do
+    all = Structures.all(state)
+
+    flights =
+      for {id, from, result} <- results,
+          {:ok, age} <- [sample_age(result)],
+          %{body: %{flight: %{age_s: ^from}} = body} <- [all[id]],
+          do: {body, age}
+
+    {impact, waves} = flight_pages(flights)
+
+    homing =
+      for {id, from, {:sample, age, _, _, _, eligible}} <- results,
+          is_list(eligible),
+          %{body: %{flight: %{age_s: ^from}} = body} <- [all[id]],
+          {pos, dir, range} <- [Structures.homing_ray(body, age, eligible)],
+          region <- Damage.los_regions(pos, dir, range),
+          do: {0, region}
+
+    landing =
+      for {id, from, result} <- results,
+          %{body: %{infowave: wave} = body} = entry <- [all[id]],
+          not wave.anchor_lost,
+          landing?(body, from, result),
+          cell <- Structures.wave_landing_cells(entry, state.magic),
+          do: {0, region_of(cell)}
+
+    {impact, Enum.uniq(waves ++ homing ++ landing)}
+  end
+
+  defp landing?(%{flight: nil}, :decoding, {:decode, _}), do: true
+
+  defp landing?(%{flight: %{age_s: from}, flight_s: finish}, from, {:sample, age, _, _, _}),
+    do: age >= finish
+
+  defp landing?(_, _, _), do: false
+
+  defp flight_pages(flights) do
+    {waves, shots} = Enum.split_with(flights, fn {body, _} -> is_map_key(body, :infowave) end)
+    keys = for {body, age} <- waves, page <- wave_regions(body, age), uniq: true, do: {0, page}
+    {chord_keys(shots), keys}
+  end
+
+  defp wave_regions(body, age) do
+    {origin, dir, range, until_s} = Structures.infowave_ray(body, age)
+    pages = Damage.ray_regions(origin, dir, range)
+
+    # 落点复验可能发现失锚，同拍剩余段从实际抵达位置重新起算。
+    if until_s < age do
+      next = body |> put_in([:flight, :age_s], until_s) |> put_in([:infowave, :anchor_lost], true)
+      pages ++ wave_regions(next, age)
+    else
+      pages
+    end
+  end
+
+  defp chord_keys(flights) do
+    for {body, age} <- flights,
+        shot = %{
+          origin: body.origin,
+          velocity: body.velocity,
+          age_s: body.flight.age_s,
+          massless: body.massless
+        },
+        {_, _, a, b} <- Semblance.flight_segments(shot, age),
+        region <- Damage.segment_regions(a, b),
+        uniq: true,
+        do: {0, region}
   end
 
   defp sample_age({:sample, age, _, _, _}), do: {:ok, age}
   defp sample_age({:sample, age, _, _, _, _}), do: {:ok, age}
   defp sample_age(_), do: :none
 
-  @doc "驻留需求（`World.Residency` 的一个 owner）：每个飞行体自已推进处起 1 s 弦段所在的页（带祖页）。"
+  @doc "驻留未来一秒弦段，实体弹道保留祖页，波包只读 L0。"
   def residency_dependencies(state) do
-    keys =
-      for {_id, %{body: body}} <- Structures.flights(state),
-          f = body.flight, f != nil,
-          {_, _, a, b} <-
-            Semblance.flight_segments(
-              %{
-                origin: body.origin,
-                velocity: body.velocity,
-                age_s: f.age_s,
-                massless: body.massless or is_map_key(body, :infowave)
-              },
-              f.age_s + @lookahead_s
-            ),
-          region <- regions([a, b]),
-          uniq: true,
-          do: {0, region}
+    flights =
+      for {_, %{body: %{flight: %{age_s: age}} = body}} <- Structures.flights(state),
+          do: {body, age + @lookahead_s}
 
-    {:ok, {Pages.with_ancestors(keys), [], []}}
+    {impact, waves} = flight_pages(flights)
+    {:ok, {Pages.with_ancestors(impact), waves, []}}
   end
 
   @doc "可观测：每个飞行体已推进的飞行时长、墙钟应到时长、落后量与等待原因；冻结交付单列。"

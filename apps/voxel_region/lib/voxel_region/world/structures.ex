@@ -197,7 +197,7 @@ defmodule VoxelRegion.World.Structures do
   def volley_path(state, eye, origin) do
     zero = {0.0, 0.0, 0.0}
 
-    case Semblance.trace(eye, origin, zero, zero, 0.0, state, &predict_cast/4) do
+    case Semblance.trace(eye, origin, zero, zero, 0.0, state, &predict_cast/5) do
       {{:free, _}, next} -> {:ok, next}
       {_, next} -> {:error, :cast_obstructed, next}
     end
@@ -220,7 +220,7 @@ defmodule VoxelRegion.World.Structures do
 
         # 生成点来自 World 锁定的圆盘，眼点至该点不可穿墙。后续飞行走普通结构的首碰路径。
         {trace, state} =
-          Semblance.trace(eye, target, velocity, half, horizon.(target), state, &predict_cast/4, massless)
+          Semblance.trace(eye, target, velocity, half, horizon.(target), state, &predict_cast/5, massless)
 
         case trace do
           {:hit, t, _, _} when t == 0 -> {:error, :cast_obstructed, state}
@@ -258,7 +258,7 @@ defmodule VoxelRegion.World.Structures do
             half,
             horizon.(hand),
             state,
-            &predict_cast/4,
+            &predict_cast/5,
             massless
           )
 
@@ -277,7 +277,7 @@ defmodule VoxelRegion.World.Structures do
             half,
             horizon.(point),
             state,
-            &predict_cast/4,
+            &predict_cast/5,
             massless
           )
 
@@ -468,16 +468,14 @@ defmodule VoxelRegion.World.Structures do
   defp drop_m(%{feet: {_, fy, _}}, y), do: max(y - (floor(fy + 0.5) - 1), 1.0)
 
   @doc """
-  施放时弹道预测的求交回调：先确认这段弦两端所在 L0 region 都能读出 canonical（与飞行驱动同一判定
-  `World.Projectiles.readable/3`），读不出返回 `:unreadable`（预测在此结束，真实飞行到这里以 live 3 散解），否则同 `cast/4`。
+  施放时弹道预测的求交回调：沿求交原射线确认穿过的 L0 页都能读出 canonical，
+  读不出返回 `:unreadable`（预测在此结束，真实飞行到这里以 live 3 散解），否则同 `cast/4`。
   """
-  def predict_cast({ox, oy, oz} = origin, {dx, dy, dz} = direction, length, state) do
-    case VoxelRegion.World.Projectiles.readable(
-           state,
-           origin,
-           {ox + dx * length, oy + dy * length, oz + dz * length}
-         ) do
-      {:ok, state} -> cast(origin, direction, length, state)
+  def predict_cast(origin, direction, length, finish, state) do
+    pages = Damage.ray_regions(origin, direction, {length, finish})
+
+    case VoxelRegion.World.Projectiles.readable_regions(state, pages) do
+      {:ok, state} -> cast(origin, direction, {length, finish}, state)
       {:error, _reason, state} -> {:unreadable, state}
     end
   end
@@ -3331,75 +3329,79 @@ defmodule VoxelRegion.World.Structures do
     entry = Map.fetch!(all(state), id)
     body = entry.body
 
-    with %{track_target: %{} = track} <- body.flight,
-         true <- entry.structure.e_op_mj > 0,
-         %{position: target_pos, profile: %{radius: target_radius}} <-
-           Enum.find(eligible, &(&1.id == track.id and &1.life_generation == track.life_generation)) do
-      pos_now = Semblance.position(body.origin, body.velocity, age_s, body.massless)
+    with true <- entry.structure.e_op_mj > 0,
+         {pos_now, u_want, los_dist} <- homing_ray(body, age_s, eligible),
+         pages = Damage.ray_regions(pos_now, u_want, los_dist),
+         {:ok, state} <- VoxelRegion.World.Projectiles.readable_regions(state, pages),
+         {false, state} <- Tools.body_occluded?(state, pos_now, u_want, los_dist) do
+      track = body.flight.track_target
       v_now = Semblance.velocity(body.velocity, age_s, body.massless)
-      {dx, dy, dz} = vec_sub(target_pos, pos_now)
-      dist = :math.sqrt(dx * dx + dy * dy + dz * dz)
+      u_cur = unit_or_fallback(v_now, body.velocity)
+      cos_theta = vec_dot(u_cur, u_want) |> max(-1.0) |> min(1.0)
+      angle = :math.acos(cos_theta)
+      turn_rad = min(angle, track.turn_rad_per_s * dt_s)
 
-      if dist <= 1.0e-6 do
-        {state, %{}, false}
+      if turn_rad > 0.005 do
+        spd = max(0.1, vec_norm(body.velocity))
+        u_new = rotate_toward(u_cur, u_want, cos_theta, angle, turn_rad)
+        {nx, ny, nz} = u_new
+        new_vel = {nx * spd, ny * spd, nz * spd}
+
+        steer_mj = min(entry.structure.e_op_mj, max(1, round(40.0 * turn_rad)))
+        {state, s} = settle_gravity(state, entry.structure, body, pos_now)
+        {s, steer_out} = Structure.spend_steering(s, steer_mj)
+        state = account(state, [steer_out.ledger], zero_deposit())
+
+        next_body =
+          %{
+            body
+            | origin: pos_now,
+              velocity: new_vel,
+              t0_us: sampled_us,
+              flight_s: 0.0,
+              rest: pos_now,
+              flight: %{body.flight | age_s: 0.0}
+          }
+          |> Map.put(:launch_origin, Map.get(body, :launch_origin, body.origin))
+
+        wire = Structure.refresh_wire(s, entry.wire, catalog_for(state))
+        state = put_entry(state, id, %{entry | structure: s, body: next_body, wire: wire})
+
+        Logger.info(
+          "voxel_structure_steer sid=#{inspect(id)} target_id=#{track.id} target_life=#{track.life_generation} " <>
+            "turn_rad=#{Float.round(turn_rad, 4)} steer_mj=#{steer_mj} spd=#{Float.round(spd, 2)}"
+        )
+
+        {state, %{structures: %{id => record(next_body, wire, 1)}}, true}
       else
-        u_want = {dx / dist, dy / dist, dz / dist}
-        los_dist = max(0.0, dist - target_radius)
-
-        with {:ok, state} <- VoxelRegion.World.Projectiles.readable(state, pos_now, target_pos),
-             {false, state} <- Tools.body_occluded?(state, pos_now, u_want, los_dist) do
-          u_cur = unit_or_fallback(v_now, body.velocity)
-          cos_theta = vec_dot(u_cur, u_want) |> max(-1.0) |> min(1.0)
-          angle = :math.acos(cos_theta)
-          turn_rad = min(angle, track.turn_rad_per_s * dt_s)
-
-          if turn_rad > 0.005 do
-            spd = max(0.1, vec_norm(body.velocity))
-            u_new = rotate_toward(u_cur, u_want, cos_theta, angle, turn_rad)
-            {nx, ny, nz} = u_new
-            new_vel = {nx * spd, ny * spd, nz * spd}
-
-            steer_mj = min(entry.structure.e_op_mj, max(1, round(40.0 * turn_rad)))
-            {state, s} = settle_gravity(state, entry.structure, body, pos_now)
-            {s, steer_out} = Structure.spend_steering(s, steer_mj)
-            state = account(state, [steer_out.ledger], zero_deposit())
-
-            next_body =
-              %{
-                body
-                | origin: pos_now,
-                  velocity: new_vel,
-                  t0_us: sampled_us,
-                  flight_s: 0.0,
-                  rest: pos_now,
-                  flight: %{body.flight | age_s: 0.0}
-              }
-              |> Map.put(:launch_origin, Map.get(body, :launch_origin, body.origin))
-
-            wire = Structure.refresh_wire(s, entry.wire, catalog_for(state))
-            state = put_entry(state, id, %{entry | structure: s, body: next_body, wire: wire})
-
-            Logger.info(
-              "voxel_structure_steer sid=#{inspect(id)} target_id=#{track.id} target_life=#{track.life_generation} " <>
-                "turn_rad=#{Float.round(turn_rad, 4)} steer_mj=#{steer_mj} spd=#{Float.round(spd, 2)}"
-            )
-
-            {state, %{structures: %{id => record(next_body, wire, 1)}}, true}
-          else
-            {state, %{}, false}
-          end
-        else
-          {:error, _reason, state} -> {state, %{}, false}
-          {true, state} -> {state, %{}, false}
-        end
+        {state, %{}, false}
       end
     else
+      {:error, _reason, state} -> {state, %{}, false}
+      {true, state} -> {state, %{}, false}
       _ -> {state, %{}, false}
     end
   end
 
   def apply_homing_steering(state, _id, _age_s, _dt_s, _sampled_us, _eligible),
     do: {state, %{}, false}
+
+  @doc "装页和追踪裁决共用的视线，从本拍弹体位置到同代目标表面。"
+  def homing_ray(body, age_s, eligible) do
+    with %{track_target: %{} = track} <- body.flight,
+         %{position: target, profile: %{radius: radius}} <-
+           Enum.find(
+             eligible,
+             &(&1.id == track.id and &1.life_generation == track.life_generation)
+           ) do
+      pos = Semblance.position(body.origin, body.velocity, age_s, body.massless)
+      {x, y, z} = delta = vec_sub(target, pos)
+      dist = vec_norm(delta)
+      if dist > 1.0e-6, do: {pos, {x / dist, y / dist, z / dist}, max(0.0, dist - radius)}
+    else
+      _ -> nil
+    end
+  end
 
   defp vec_sub({ax, ay, az}, {bx, by, bz}), do: {ax - bx, ay - by, az - bz}
   defp vec_dot({ax, ay, az}, {bx, by, bz}), do: ax * bx + ay * by + az * bz
@@ -4343,15 +4345,21 @@ defmodule VoxelRegion.World.Structures do
   defp field_allowed(state, e, _, pos, cache),
     do: {VoxelRegion.World.structure_permitted?(state, e.scope, e.position, pos), cache}
 
-  defp fly_wave(state, %{body: body} = entry, age, context) do
+  @doc "波包装页与积分共用的射线和段末时刻。未失锚时先走到锚点，失锚后继续至采样时刻。"
+  def infowave_ray(body, age) do
     wave = body.infowave
     until_s = if wave.anchor_lost, do: age, else: min(age, body.flight_s)
-    from = body.flight.age_s
     dir = VoxelRegion.MechanismVector.scale(body.velocity, 1 / wave.speed)
-    range = (until_s - from) * wave.speed
+    {position(body), dir, (until_s - body.flight.age_s) * wave.speed, until_s}
+  end
+
+  defp fly_wave(state, %{body: body} = entry, age, context) do
+    wave = body.infowave
+    from = body.flight.age_s
+    {origin, dir, range, until_s} = infowave_ray(body, age)
     endpoint = Semblance.position(body.origin, body.velocity, until_s, true)
 
-    path = [{from, until_s, position(body), endpoint}]
+    path = [{from, until_s, origin, endpoint}]
 
     hits =
       for {{_, t}, sid} <- Supply.projectile_receivers(state, entry, path, context.absorbers),
@@ -4370,7 +4378,7 @@ defmodule VoxelRegion.World.Structures do
         end
     end
 
-    case Damage.trace_intervals(position(body), dir, range, {state, entry, hits, %{}}, walk) do
+    case Damage.trace_intervals(origin, dir, range, {state, entry, hits, %{}}, walk) do
       {:ok, {:out_of_domain, cell, reason}, _, {st, e}} ->
         read_failed(st, e, cell, reason)
 
@@ -4955,26 +4963,40 @@ defmodule VoxelRegion.World.Structures do
   defp multi_cell_release?(site, mj),
     do: Map.get(site, :max_half, 0.0) > 0.5 or mj > 500_000_000
 
-  # 在物理半径 r = min(4.0, max(max_half * 2.0, 0.5 * (mj / 50 MJ)^(1/3))) 内收集可写未细分热节点宏格，
-  # 主接触格 site.deposit 恒列首位，按 1/(1 + d²) 给权重。
-  defp multi_cell_targets(
-         state,
-         %{position: {px, py, pz} = pos, deposit: primary, caster: caster} = site,
-         mj
-       ) do
+  @doc "波包落点的锚格、采样格及解码终止时可能分摊释放的热节点候选格。"
+  def wave_landing_cells(%{body: body, structure: s}, catalog) do
+    target = body.infowave.target
+    cells = [Damage.macro(target), Damage.macro(%{micro: sample_micro(body, body.rest)})]
+    site = site_geometry(%{deposit: target}, body, body.rest)
+
+    # 解码只扣运转能，端口热量不变。两类释放独立分摊，取较大者的半径即可覆盖两者。
+    {heat, _} = Structure.release_split(s.e_op_mj, catalog)
+    mj = max(heat, abs(s.e_th_mj))
+
+    if target.granularity == 0 and multi_cell_release?(site, mj) do
+      cells ++ Enum.map(release_candidates(site, mj), &elem(&1, 0))
+    else
+      cells
+    end
+  end
+
+  defp release_candidates(%{position: {px, py, pz} = pos, deposit: primary} = site, mj) do
     max_half = Map.get(site, :max_half, 0.0)
     r = min(4.0, max(max_half * 2.0, 0.5 * :math.pow(mj / 50_000_000.0, 1.0 / 3.0)))
     primary_cell = Damage.macro(primary)
 
-    candidates =
-      for x <- floor(px - r)..floor(px + r)//1,
-          y <- floor(py - r)..floor(py + r)//1,
-          z <- floor(pz - r)..floor(pz + r)//1,
-          {x, y, z} != primary_cell,
-          d = distance(pos, {x + 0.5, y + 0.5, z + 0.5}),
-          d <= r,
-          do: {{x, y, z}, d}
+    for x <- floor(px - r)..floor(px + r)//1,
+        y <- floor(py - r)..floor(py + r)//1,
+        z <- floor(pz - r)..floor(pz + r)//1,
+        {x, y, z} != primary_cell,
+        d = distance(pos, {x + 0.5, y + 0.5, z + 0.5}),
+        d <= r,
+        do: {{x, y, z}, d}
+  end
 
+  # 主接触格恒列首位，半径内可写未细分热节点按 1/(1 + d²) 给权重。
+  defp multi_cell_targets(state, %{position: pos, deposit: primary, caster: caster} = site, mj) do
+    candidates = release_candidates(site, mj)
     read = Map.get(site, :release_target, &target_at/2)
 
     {others, state} =
@@ -4992,7 +5014,7 @@ defmodule VoxelRegion.World.Structures do
         end
       end)
 
-    {pcx, pcy, pcz} = primary_cell
+    {pcx, pcy, pcz} = Damage.macro(primary)
     pd = distance(pos, {pcx + 0.5, pcy + 0.5, pcz + 0.5})
     {[{primary, 1.0 / (1.0 + pd * pd)} | Enum.reverse(others)], state}
   end

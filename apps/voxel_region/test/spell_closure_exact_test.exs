@@ -9,6 +9,62 @@ defmodule VoxelRegion.SpellClosureExactTest do
 
   defp catalog, do: Catalog.load(Catalog.published_path())
 
+  @tag :corridor_review
+  test "检查点与出手按当前眼点到起手冻结面的实际视线装页" do
+    key = make_ref()
+    actor = %{cid: 1, player: self(), eye: {56.001, 56.0005, 55.999}, action_key: key}
+    current = %{actor | eye: {55.999, 56.0005, 56.001}}
+    d = 1 / :math.sqrt(3)
+    request = %{direction: {d, d, d}}
+
+    effect = %{
+      site: {72.0, 71.99950000000001, 71.998},
+      normal: {-1.0, 0.0, 0.0},
+      target: %{micro: {576, 568, 568}}
+    }
+
+    pending = %{actor: actor, request: request, checked: %{effect: effect}}
+    state = %{base_state() | pending_casts: %{1 => pending}}
+
+    for action <- [:check_cast, :authorize_cast] do
+      assert {[], keys, []} = Closure.needs(state, {action, key, current, request})
+      assert {0, {0, 1, 0}} in keys
+      assert {0, {1, 1, 1}} in keys
+    end
+  end
+
+  @tag :corridor_review
+  test "零方向不会把瞄准读取放大成全向射程盒" do
+    actor = %{eye: {12, 12, 12}}
+    msg = {:quote_cast, actor, %{direction: {0, 0, 0}}, self()}
+    assert {[], [{0, {0, 0, 0}}], []} = Closure.needs(base_state(), msg)
+  end
+
+  test "视线只取实际穿越的 L0 并集，300 米轴线恰好五页" do
+    rays = [{{1, 0, 0}, 300}, {{1, 0, 0}, 64}]
+    assert {[], exact, []} = Closure.needs(%{}, {:sight_snapshot, {0.5, 4, 4}, rays})
+    assert length(exact) == 5
+    assert Enum.sort(exact) == for(x <- 0..4, do: {0, {x, 0, 0}})
+  end
+
+  test "报价和起手保留手边、双脚与补偿眼点，排除瞄准反向冷页" do
+    state = base_state()
+    actor = %{eye: {10, 2, 33}, aim_eyes: [{10, 2, 35}], feet: {10, 64, 33}}
+    request = %{action: 1, direction: {0, 0, 1}}
+
+    for msg <- [
+          {:quote_cast, actor, %{request | action: 0}, self()},
+          {:prepare_cast, make_ref(), actor, request, self()},
+          {:spell_intent, actor, request}
+        ] do
+      assert {[], keys, []} = Closure.needs(state, msg)
+      refute {0, {-1, 0, 0}} in keys
+      assert {0, {0, -1, 0}} in keys
+      assert {0, {0, 0, 1}} in keys
+      assert {0, {0, 1, 0}} in keys
+    end
+  end
+
   defp base_state do
     c = catalog()
 

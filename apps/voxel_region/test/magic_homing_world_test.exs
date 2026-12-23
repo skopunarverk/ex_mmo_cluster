@@ -431,6 +431,44 @@ defmodule VoxelRegion.MagicHomingWorldTest do
     assert_accounts_closed(final_thermal)
   end
 
+  for {change, removed} <- [{"新增", false}, {"挖除", true}] do
+    test "跨 256 米追踪：文件页持久#{change}石墙，冷启动首拍与热页次拍转向一致", c do
+      wall = for x <- 49..56, do: {{x, 2, 260}, @stone}
+      assert {:ok, _} = World.apply_edits(c.w, wall)
+
+      if unquote(removed) do
+        assert {:ok, _} = World.apply_edits(c.w, for({cell, _} <- wall, do: {cell, 0}))
+      end
+
+      assert :ok = World.compact(c.w)
+      stop_supervised!(:world)
+      c = %{c | w: start_world(c.root, c.clock)}
+      :ok = VoxelRegion.TestSupport.activate_simulation(c.w, @simulation_box)
+      subscribe(c)
+      Agent.update(c.targets_agent, fn _ -> [make_target({60.0, 2.5, 300.0})] end)
+      actor = Map.merge(c.a, %{received_us: 2_000_000, clock_node: node()})
+
+      assert {:ok, %{seq: seq, outcome: nil}} =
+               VoxelRegion.TestSupport.spell(c.w, actor, homing_req(c, []))
+
+      id = {seq, 0}
+      drain_structures()
+
+      for hot <- [false, true] do
+        assert World.Pages.resident?(:sys.get_state(c.w), {0, {0, 0, 4}}) == hot
+        fly(c, 0.05)
+        assert Map.has_key?(observe(c.w).structures, id)
+
+        steered =
+          Enum.any?(drain_structures(), fn {_, sid, r} ->
+            sid == id and r.live == 1 and elem(r.velocity, 2) > 0.5
+          end)
+
+        assert steered == unquote(removed)
+      end
+    end
+  end
+
   test "目标在石墙后被遮挡（body_occluded?）：不穿墙转向，弹体直飞撞墙并保持 0 mJ 账目闭合", c do
     subscribe(c)
     # 在 x = 4 处筑一面横跨 z = -1..3、y = 1..3 的石墙；目标躲在墙后 (7.0, 2.5, 2.5)。

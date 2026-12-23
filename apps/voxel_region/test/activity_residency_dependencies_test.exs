@@ -296,8 +296,8 @@ defmodule VoxelRegion.ActivityResidencyDependenciesTest do
     actor = %{eye: {128.0, 65.0, -64.0}, feet: {128.0, 1.0, -64.0}}
     # 射程取目录 v5 的 `limits.range_m`（魔法 v2 切片 3）。
     state = %{
-      magic: %{limits: %{range_m: 2.0}},
-      pending_casts: %{1 => %{actor: actor, request: %{action: 1}}},
+      magic: %{limits: %{range_m: 2.0, local_domain_m: 2.0}},
+      pending_casts: %{1 => %{actor: actor, request: %{action: 1, direction: {1.0, 0.0, 0.0}}}},
       thermal: nil
     }
 

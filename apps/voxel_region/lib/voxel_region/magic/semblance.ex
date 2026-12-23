@@ -26,6 +26,8 @@ defmodule VoxelRegion.Magic.Semblance do
     飞行中或无接触时全部暴露面对天空。
   """
 
+  alias VoxelRegion.Damage
+
   @gravity 9.81
   @step_s 0.05
   # 球静置于平面上对该平面的角系数（经典解 1/2）；块与板以整面贴合导热，不计互见辐射。
@@ -55,7 +57,8 @@ defmodule VoxelRegion.Magic.Semblance do
   def macro(point), do: point |> Tuple.to_list() |> Enum.map(&floor/1) |> List.to_tuple()
 
   @doc """
-  自眼睛经手边求首个实占用命中（施放时的飞行**预测**）。`cast.(起点, 单位方向, 长度, state)` 返回
+  自眼睛经手边求首个实占用命中（施放时的飞行**预测**）。体素求交使用
+  `cast.(起点, 单位方向, 长度, 终点, state)`，解析平面求交可省去终点。返回
   `{nil | {目标, 进入微格} | :unreadable, state}`；`half` 为物理体三轴半尺寸 `{a, b, c}`（落点沿命中面法线外移该轴的半尺寸）。
   返回 `{{:hit, 落点时刻 s, 落点中心, 目标}, state}`；速度为零且眼 → 手无遮挡时 `{{:free, 手边}, state}`；
   抛出后到预计飞行时长 `horizon_s` 为止无命中 `{{:miss, horizon_s}, state}`；某段弦读不出 canonical（回调返回
@@ -65,10 +68,10 @@ defmodule VoxelRegion.Magic.Semblance do
   终点（用户 2026-11-26 批准），真实飞行由 `World.Projectiles` 逐段推进到接触、落地或衰竭。
   """
   def trace(eye, hand, velocity, half, horizon_s, state, cast, massless \\ false) do
-    length = distance(eye, hand)
+    {^eye, d, length} = Damage.segment_ray(eye, hand)
 
     {hit, state} =
-      if length > 0, do: cast.(eye, direction(eye, hand, length), length, state), else: {nil, state}
+      if length > 0, do: cast_chord(cast, eye, d, length, hand, state), else: {nil, state}
 
     cond do
       hit == :unreadable ->
@@ -76,7 +79,6 @@ defmodule VoxelRegion.Magic.Semblance do
 
       hit != nil ->
         {target, micro} = hit
-        d = direction(eye, hand, length)
         {axis, sign, s} = entry(eye, d, micro)
         point = eye |> advance(d, s) |> put_elem(axis, plane(micro, axis, sign))
         {{:hit, 0.0, rest(point, axis, sign, half), target}, state}
@@ -89,6 +91,11 @@ defmodule VoxelRegion.Magic.Semblance do
     end
   end
 
+  defp cast_chord(cast, a, d, length, b, state) when is_function(cast, 5),
+    do: cast.(a, d, length, b, state)
+
+  defp cast_chord(cast, a, d, length, _b, state), do: cast.(a, d, length, state)
+
   # 第 i 段弦 [i·Δt, min((i + 1)·Δt, horizon)]；到达预计飞行时长即结束预测。
   defp arc(_hand, _v, _half, i, horizon, state, _cast, _massless) when i * @step_s >= horizon - 1.0e-9,
     do: {{:miss, horizon}, state}
@@ -98,10 +105,9 @@ defmodule VoxelRegion.Magic.Semblance do
     t1 = min(t0 + @step_s, horizon)
     a = position(hand, v, t0, massless)
     b = position(hand, v, t1, massless)
-    length = distance(a, b)
-    d = direction(a, b, length)
+    {^a, d, length} = Damage.segment_ray(a, b)
 
-    case cast.(a, d, length, state) do
+    case cast_chord(cast, a, d, length, b, state) do
       {nil, state} ->
         arc(hand, v, half, i + 1, horizon, state, cast, massless)
 
@@ -120,12 +126,12 @@ defmodule VoxelRegion.Magic.Semblance do
   # 弦段进入命中微格的面：最大进入参数所在轴（slab 法）；起点已在格内时取 0。
   # 若射线恰好落在地面微格棱边导致 Y 轴与水平轴进入参数平票（差值 ≤ 1e-6），优先取竖直 Y 面，
   # 避免落地附着结构误按水平面推出而把下半截沉入地底。
-  defp entry(a, d, micro) do
+  defp entry(a, d, micro, scale \\ 1.0) do
     candidates = for i <- 0..2, elem(d, i) != 0.0, do: {i, near(a, d, micro, i)}
     {_, max_s} = Enum.max_by(candidates, &elem(&1, 1))
 
     {axis, s} =
-      case Enum.find(candidates, fn {i, s} -> i == 1 and abs(s - max_s) <= 1.0e-6 end) do
+      case Enum.find(candidates, fn {i, s} -> i == 1 and abs(s - max_s) * scale <= 1.0e-6 end) do
         nil -> Enum.max_by(candidates, &elem(&1, 1))
         vertical -> vertical
       end
@@ -165,24 +171,25 @@ defmodule VoxelRegion.Magic.Semblance do
 
   defp rest(point, axis, sign, half), do: put_elem(point, axis, elem(point, axis) - sign * elem(half, axis))
 
-  defp distance({ax, ay, az}, {bx, by, bz}), do: :math.sqrt((bx - ax) ** 2 + (by - ay) ** 2 + (bz - az) ** 2)
-
   @doc """
   一条弦段 a → b 的 canonical 首接触：`{{进入参数（0..1）, 物理体中心落点, 目标}, state}`，无命中为 `{nil, state}`。
+  `cast.(起点, 单位方向, {长度, 原始终点}, state)` 将闭端传给微格遍历。
   落点 = 进入面上的交点沿面法线外移该轴半尺寸（同 `trace/8`）。
   """
   def segment(a, b, half, state, cast) do
-    length = distance(a, b)
+    {^a, d, length} = Damage.segment_ray(a, b)
     if length == 0.0 do
       {nil, state}
     else
-      d = direction(a, b, length)
-      case cast.(a, d, length, state) do
+      case cast.(a, d, {length, b}, state) do
         {nil, state} -> {nil, state}
         {{target, micro}, state} ->
-          {axis, sign, s} = entry(a, d, micro)
-          point = a |> advance(d, s) |> put_elem(axis, plane(micro, axis, sign))
-          {{s / length, rest(point, axis, sign, half), target}, state}
+          # 在原始弦段上直接求比例，闭端命中时分子与分母完全相同。棱边平票仍按米判断。
+          delta = VoxelRegion.MechanismVector.sub(b, a)
+          {axis, sign, fraction} = entry(a, delta, micro, length)
+          point = if fraction == 1, do: b, else: advance(a, delta, fraction)
+          point = put_elem(point, axis, plane(micro, axis, sign))
+          {{fraction, rest(point, axis, sign, half), target}, state}
       end
     end
   end
@@ -204,7 +211,6 @@ defmodule VoxelRegion.Magic.Semblance do
     |> Enum.to_list()
   end
 
-  defp direction({ax, ay, az}, {bx, by, bz}, l), do: {(bx - ax) / l, (by - ay) / l, (bz - az) / l}
   defp advance({x, y, z}, {dx, dy, dz}, s), do: {x + dx * s, y + dy * s, z + dz * s}
 
   @doc "总表面积（m²）：球 4πr²；块与板 8(ab + bc + ca)（半尺寸 a、b、c，与报价 `Magic.Cost` 同一几何）。"

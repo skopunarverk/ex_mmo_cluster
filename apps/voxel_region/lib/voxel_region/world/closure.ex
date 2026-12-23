@@ -7,7 +7,7 @@ defmodule VoxelRegion.World.Closure do
   或 `{keys, ids}`。键沿用各入口既有的预备键（`edit_keys`、`tool_regions`、`intent_keys`、prefab 足迹、窗口盒），只是改在 World 内求，
   这样接纳时按当前状态重算即是父稿 P4 的“按依赖版本复核”；P1仅按仍有owner的需求保留驻留。
   """
-  alias VoxelRegion.{Attachments, CollisionSource}
+  alias VoxelRegion.{Attachments, CollisionSource, Damage}
   alias VoxelRegion.World.{Casting, Edits, Pages, Prefabs, Tools}
   import VoxelRegion.World.Canonical, only: [region_of: 1]
 
@@ -284,8 +284,13 @@ defmodule VoxelRegion.World.Closure do
   defp seeds(_state, {:simulation_snapshot, _characters, box}), do: exact(box(box))
 
   defp seeds(_state, {:sight_snapshot, origin, rays}) do
-    range = rays |> Enum.map(&elem(&1, 1)) |> Enum.max(fn -> 0 end)
-    {[], Tools.tool_regions(%{eye: origin}, range), []}
+    keys =
+      for {dir, range} <- rays,
+          r <- Damage.ray_regions(origin, dir, range),
+          uniq: true,
+          do: {0, r}
+
+    {[], keys, []}
   end
 
   defp seeds(state, {:tool_intent, _actor, _request} = message), do: intent(state, message)
@@ -317,7 +322,7 @@ defmodule VoxelRegion.World.Closure do
        ),
        do: {Pages.with_ancestors(Tools.tool_regions(%{eye: burst.center}, burst.radius_m)), []}
 
-  defp seeds(state, {:spell_intent, actor, _request}), do: magic(state, actor)
+  defp seeds(state, {:spell_intent, actor, request}), do: magic(state, actor, request)
 
   defp seeds(state, {:place_prefab, _id, anchor, orientation, geometry}),
     do: definition(state, geometry, anchor, orientation)
@@ -453,8 +458,10 @@ defmodule VoxelRegion.World.Closure do
     do: VoxelRegion.World.AirwayClearance.closure_seeds(state, key, island, step, opts)
 
   # 异步消息（Player / Scene 发来，经 handle_info）。
-  defp seeds(state, {:prepare_cast, _key, actor, %{action: 1}, _from}), do: magic(state, actor)
-  defp seeds(state, {:quote_cast, actor, _request, _from}), do: magic(state, actor)
+  defp seeds(state, {:prepare_cast, _key, actor, %{action: 1} = request, _from}),
+    do: magic(state, actor, request)
+
+  defp seeds(state, {:quote_cast, actor, request, _from}), do: magic(state, actor, request)
 
   defp seeds(state, {:prepare_beacon, _key, _actor, %{from: from, to: to}}),
     do: beacons(state, [from, to])
@@ -471,14 +478,8 @@ defmodule VoxelRegion.World.Closure do
   # 同序排队先于闭包（`PageLoad.held?/2`），挂起中的准备之后到达的授权仍排在其后，不会因这里返回 :none 越过它。
   defp seeds(state, {:volley_step, cid, token}) do
     case VoxelRegion.World.Volley.next(state, cid, token) do
-      %{pending: %{actor: actor, request: request} = pending} ->
-        case magic(state, actor) do
-          {[], magic_keys, ids} ->
-            {[], Enum.uniq(magic_keys ++ Casting.flight_keys(state, pending, actor, request)), ids}
-
-          :none ->
-            :none
-        end
+      %{pending: pending} ->
+        release_keys(state, pending)
 
       nil ->
         :none
@@ -491,9 +492,11 @@ defmodule VoxelRegion.World.Closure do
   defp seeds(state, {:check_cast, key, actor, request}),
     do: pending_cast(state, key, actor, request)
 
-  # 投射物采样结果（魔法 v2 切片 5）：本轮飞行弦段两端所在区域（`Projectiles.accept/2` 沿段求地形）。
-  defp seeds(%{projectile_task: %Task{ref: ref}} = state, {ref, results}),
-    do: {Pages.with_ancestors(VoxelRegion.World.Projectiles.result_keys(state, results)), []}
+  # 只有可能破坏地形的实体弦段需要扩邻页和祖页。
+  defp seeds(%{projectile_task: %Task{ref: ref}} = state, {ref, results}) do
+    {impact, reads} = VoxelRegion.World.Projectiles.result_pages(state, results)
+    {Pages.with_ancestors(impact), reads, []}
+  end
 
   defp seeds(state, {:mechanism_tick, _}) do
     {_, keys, ids} = VoxelRegion.World.Mechanisms.dependencies(state)
@@ -528,53 +531,53 @@ defmodule VoxelRegion.World.Closure do
   # 出手会建成结构并做弹道预测：施法域之外再加飞行走廊（魔法 v2 切片 5b：投掷结构没有射程终点，走廊长度由报价推导，
   # `Casting.flight_keys/4`）。走廊之后的飞行由 `World.Projectiles` 的页闸按段装入，不在这里装。
   defp pending_cast(state, key, actor, request) do
-    with %{} = pending <- Casting.authorized_pending(state, key, actor),
-         {[], magic_keys, ids} <- magic(state, actor) do
-      # 与结算同一份当前 actor 和起手方向，走廊与出手时的预测同源。
-      pending = Casting.refresh_pending(pending, actor, request)
-
-      exact =
-        Enum.uniq(
-          magic_keys ++
-            Casting.flight_keys(state, pending, pending.actor, pending.request) ++
-            Casting.sense_keys(pending, pending.actor)
-        )
-
-      {[], exact, ids}
-    else
-      _ -> :none
+    case Casting.authorized_pending(state, key, actor) do
+      nil -> :none
+      pending -> release_keys(state, Casting.refresh_pending(pending, actor, request))
     end
   end
 
-  defp magic(state, actor) do
+  # 与结算共用刷新后的角色与起手方向。
+  defp release_keys(state, %{actor: actor, request: request} = pending) do
+    with {[], keys, ids} <- magic(state, actor, request) do
+      flight = Casting.flight_keys(state, pending, actor, request)
+      reads = keys ++ Casting.frozen_keys(pending) ++ flight ++ Casting.sense_keys(pending, actor)
+      {[], Enum.uniq(reads), ids}
+    end
+  end
+
+  defp magic(state, actor, request) do
     case state.magic do
       # 施法与报价只读 L0 施法域（目录 v5 `limits.range_m`：准星射线、形成位置、脚下与〈附〉格面），
       # 不物化区域载荷（不读 ring）、不写粗层几何（`entries: [], coarse: []`），故按精确 L0 页装入，
       # 不做 27 邻页膨胀也不拉取 L1–L5 粗层祖页。
-      %{limits: %{range_m: range}} -> {[], magic_regions(actor, range), []}
+      %{limits: limits} -> {[], magic_regions(actor, request.direction, limits), []}
       _ -> :none
     end
   end
 
-  defp magic_regions(actor, range) do
+  defp magic_regions(actor, direction, limits) do
     eyes =
       case Map.get(actor, :aim_eyes) do
         list when is_list(list) and list != [] -> Enum.uniq([actor.eye | list])
         _ -> [actor.eye]
       end
 
-    ray_keys = Enum.flat_map(eyes, &Tools.tool_regions(%{eye: &1}, range))
+    rays = for eye <- eyes, r <- Damage.ray_regions(eye, direction, limits.range_m), do: {0, r}
 
     foot_keys =
       case Map.get(actor, :feet) do
         {fx, fy, fz} ->
-          [{0, region_of({floor(fx), floor(fy), floor(fz)})}, {0, region_of({floor(fx), floor(fy + 0.5) - 1, floor(fz)})}]
+          [
+            {0, region_of({floor(fx), floor(fy), floor(fz)})},
+            {0, region_of({floor(fx), floor(fy + 0.5) - 1, floor(fz)})}
+          ]
 
         _ ->
           []
       end
 
-    Enum.uniq(ray_keys ++ foot_keys)
+    Enum.uniq(Tools.tool_regions(actor, limits.local_domain_m) ++ rays ++ foot_keys)
   end
 
   defp box(box), do: {Enum.map(CollisionSource.regions(box), &{0, &1}), []}

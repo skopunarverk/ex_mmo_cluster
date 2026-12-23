@@ -1693,19 +1693,41 @@ defmodule VoxelRegion.World.Casting do
     end
   end
 
-  # 先过 T6 再查有限视线，避免越域遍历。终点向命中面外偏移，避开闭区间端点自交。
-  defp clear_path?(state, actor, %{site: site, normal: normal}, phase)
-       when phase in [:checkpoint, :release] do
-    endpoint = MechanismVector.add(site, MechanismVector.scale(normal, 1.0e-6))
-    delta = MechanismVector.sub(endpoint, actor.eye)
-    length = MechanismVector.norm(delta)
+  @doc "复验冻结效果时读取目标格及当前眼点至冻结面或连施起点的实际路径。"
+  def frozen_keys(%{checked: %{effect: %{site: _, target: target} = effect}, actor: actor}) do
+    regions =
+      case surface_ray(actor.eye, effect) do
+        nil -> []
+        {dir, range} -> Damage.los_regions(actor.eye, dir, range)
+      end
 
-    if length <= 1.0e-6 do
-      true
-    else
-      direction = MechanismVector.scale(delta, 1 / length)
-      {blocked, _} = Tools.body_occluded?(state, actor.eye, direction, length)
-      not blocked
+    [{0, region_of(Damage.macro(target))} | Enum.map(regions, &{0, &1})]
+  end
+
+  def frozen_keys(%{checked: %{effect: %{ground: ground, target: point}}, actor: actor}) do
+    regions = Damage.segment_regions(actor.eye, point)
+    [{0, region_of(Damage.macro(ground))} | Enum.map(regions, &{0, &1})]
+  end
+
+  def frozen_keys(_), do: []
+
+  # 终点向命中面外偏移，避开闭区间端点自交。
+  defp surface_ray(eye, %{site: site, normal: normal}) do
+    endpoint = MechanismVector.add(site, MechanismVector.scale(normal, 1.0e-6))
+    delta = MechanismVector.sub(endpoint, eye)
+    length = MechanismVector.norm(delta)
+    if length > 1.0e-6, do: {MechanismVector.scale(delta, 1 / length), length}
+  end
+
+  defp clear_path?(state, actor, %{site: _} = effect, phase)
+       when phase in [:checkpoint, :release] do
+    case surface_ray(actor.eye, effect) do
+      nil ->
+        true
+
+      {direction, length} ->
+        {blocked, _} = Tools.body_occluded?(state, actor.eye, direction, length)
+        not blocked
     end
   end
 
