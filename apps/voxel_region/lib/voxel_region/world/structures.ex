@@ -204,7 +204,7 @@ defmodule VoxelRegion.World.Structures do
   end
 
   @doc "按起手锁定的方向与锚点生成结构。〈附〉直接沿冻结命中面的法线外移半尺寸，弹道按当前世界预测。"
-  def launch(state, actor, request, %Group{} = group, effect, quote, %Catalog{}) do
+  def launch(state, actor, request, %Group{} = group, effect, quote, %Catalog{} = catalog) do
     direction = Volley.direction(group, request.direction)
     eye = actor.eye
     shape = oriented_shape(shape_params(group), direction, has_contact_coupling?(group))
@@ -235,7 +235,7 @@ defmodule VoxelRegion.World.Structures do
         origin = hand_point(actor, direction)
         rest = Semblance.rest_on_face(effect.site, effect.normal, half)
         delta = vec_sub(rest, origin)
-        speed = effect.transmit["speed_mmps"] / 1000
+        speed = catalog.infowave.speed_mps
         velocity = VoxelRegion.MechanismVector.scale(unit_velocity(delta, direction), speed)
         wave = %{target: effect.target, speed: speed, mode: effect.transmit["compactness"],
                  anchor_lost: false, prop_mj: 0, maint_mj: 0}
@@ -869,8 +869,14 @@ defmodule VoxelRegion.World.Structures do
   @doc "新结构的条目：结构值、物理体与出生时的动态字段（`Structure.wire/1` 的出生子句，加飞行位）。"
   def entry(%Structure{} = s, body, quote) do
     wire = with_flight(Structure.wire({s, quote}), body.flight != nil)
-    wire = if Map.has_key?(body, :infowave), do: wave_wire(wire, :transmitting, 0.0), else: wire
-    %{structure: s, body: body, wire: wire}
+    entry = %{structure: s, body: body, wire: wire}
+
+    if wave = body[:infowave] do
+      body = %{body | infowave: Map.put(wave, :launch_load_mj, Structure.load_mj(s))}
+      %{entry | body: body, wire: wave_wire(wire, :transmitting, 0.0)}
+    else
+      entry
+    end
   end
 
   defp with_flight(wire, true), do: %{wire | status: Enum.uniq(wire.status ++ [:flying])}
@@ -1342,7 +1348,7 @@ defmodule VoxelRegion.World.Structures do
     keys = if Map.has_key?(body, :proto_id), do: [:proto_id | keys], else: keys
     keys = if Map.has_key?(body, :launch_origin), do: [:launch_origin | keys], else: keys
 
-    valid_wave?(body) and Enum.sort(Map.keys(body)) == Enum.sort(keys) and shape in 0..2 and
+    restorable_wave?(body) and Enum.sort(Map.keys(body)) == Enum.sort(keys) and shape in 0..2 and
       valid_mount?(body) and
       Enum.all?([a, b, c], &(is_number(&1) and &1 > 0)) and
       is_number(flight) and flight >= 0 and is_integer(caster) and
@@ -1357,13 +1363,29 @@ defmodule VoxelRegion.World.Structures do
 
   defp body?(_), do: false
 
-  # 冷启只需要散解，阶段与飞行进度必须一致。
-  defp valid_wave?(%{infowave: %{target: %{micro: {_, _, _}}, mode: mode} = wave, flight: flight}) do
+  # 仅冷启接纳 v6 残留临时态，随后由 Projectiles.settle_restored 全额辐射，不补造发射装载。
+  defp restorable_wave?(%{infowave: wave} = body) when not is_map_key(wave, :launch_load_mj),
+    do: wave_stage?(body)
+
+  defp restorable_wave?(%{infowave: wave} = body),
+    do: is_integer(wave[:launch_load_mj]) and wave.launch_load_mj > 0 and wave_stage?(body)
+
+  defp restorable_wave?(_), do: true
+
+  defp wave_stage?(%{infowave: %{target: %{micro: {_, _, _}}, mode: mode} = wave, flight: flight}) do
     mode in ["standard", "compact"] and is_boolean(wave[:anchor_lost]) and
-      if flight == nil, do: is_integer(wave[:decode_start_us]), else: match?(%{source: nil}, flight)
+      is_number(wave[:speed]) and wave.speed > 0 and
+      if flight == nil do
+        is_integer(wave[:decode_start_us]) and is_integer(wave[:decode_sampled_us]) and
+          is_integer(wave[:decode_end_us]) and wave.decode_start_us <= wave.decode_sampled_us and
+          wave.decode_sampled_us < wave.decode_end_us and is_integer(wave[:decode_cost_mj]) and
+          wave.decode_cost_mj >= 0
+      else
+        match?(%{source: nil}, flight)
+      end
   end
 
-  defp valid_wave?(body), do: not Map.has_key?(body, :infowave)
+  defp wave_stage?(_), do: false
 
   # v8 固定热板有宿主接触但没有面灯字段。v9 的非零面号和宿主接触必须同时存在。
   defp valid_mount?(%{contact: %{mounted: true}, mount_face: face, mount_size_m: side, anchor_type: 1}),
@@ -1691,6 +1713,7 @@ defmodule VoxelRegion.World.Structures do
   """
   def tick(state, tick, heat, edges) do
     now_us = MmoContracts.ServerTime.server_us(state.server_clock)
+    {passages, state} = Map.pop(state, :wave_passages, %{})
     state = Supply.expire(state, now_us)
     structures = all(state)
 
@@ -1709,7 +1732,14 @@ defmodule VoxelRegion.World.Structures do
       end)
 
       reserve_step_heap(length(ordered))
-      neighbors = neighbor_index(indexed, catalog, now_us)
+      # 飞行波包只贡献实际经过的时窗，不能再按热拍末的位置算满一拍。
+      neighbors = neighbor_index(ordered, catalog, now_us)
+      passages = Enum.reduce(waves, passages, fn
+        {_, %{body: %{flight: nil}} = e}, acc ->
+          add_dwell(acc, state, e, neighbors, now_us)
+        _, acc -> acc
+      end)
+      neighbors = Map.put(neighbors, :passages, passages)
 
       {illuminance, state} =
         VoxelRegion.World.LightSample.read(state, ordered, neighbors.sites, now_us)
@@ -4238,27 +4268,169 @@ defmodule VoxelRegion.World.Structures do
   @doc "冷启动时散解尚未显现的结构。"
   def advance_infowave(state, entry, :restored), do: stop_wave(state, entry, :restored)
 
-  @doc "按批首读数提交本轮单包的飞行或解码区间。"
-  def advance_infowave(state, entry, {:decode, now}, context),
-    do: step_decode(state, entry, now, context)
+  @doc "同批波包按微格出口和截流时刻交错推进，按实际存活区间结算互扰后统一提交。"
+  def advance_waves(state, [], _), do: {state, %{}}
 
-  def advance_infowave(state, entry, {:sample, age, _, _, _}, context),
-    do: fly_wave(state, entry, age, context)
+  def advance_waves(state, results, ctx) do
+    entries = all(state)
+
+    {state, delta, queue, ctx} =
+      Enum.reduce(Enum.sort(results), {state, %{}, :gb_trees.empty(), ctx}, fn {id, from, result}, acc ->
+        {st, delta, queue, ctx} = acc
+
+        case {entries[id], result} do
+          {%{body: %{flight: %{age_s: ^from}}} = e, {:sample, age, _, _, _}}
+          when not is_map_key(e, :delivery) ->
+            {queue, ctx} = schedule_ray(st, e, age, {queue, ctx})
+            {st, delta, queue, ctx}
+
+          {%{body: %{flight: nil, infowave: wave}} = e, {:decode, now}}
+          when from == :decoding and not is_map_key(e, :delivery) and now > wave.decode_sampled_us ->
+            schedule_decode(st, delta, queue, ctx, e, min(now, wave.decode_end_us))
+
+          _ ->
+            acc
+        end
+      end)
+
+    fly_waves(state, delta, queue, ctx)
+  end
 
   @doc "冻结同批投射物共享的空间读数和干预场。"
   def wave_context(state, now, absorbers \\ nil) do
-    ordered = indexed_structures(all(state))
-    index = neighbor_index(ordered, state.magic, now)
-    active = Enum.reject(ordered, fn {_, e} -> is_map_key(e.body, :infowave) end)
+    {waves, active} =
+      Enum.split_with(indexed_structures(all(state)), fn {_, e} -> is_map_key(e.body, :infowave) end)
+
+    {index, _} = spatial_index(active, state.magic, now)
     tick = commit_tick(state) + 1
     current = emitters(active, index, tick, state.magic)
-    %{
+
+    ctx = %{
       index: index,
+      paths: %{},
+      ends: %{},
+      fixed: Map.new(active),
       now: now,
       emitters: timed_fields(state, current, tick),
       absorbers: absorbers || Supply.absorbers(active, now)
     }
+
+    for {_, %{body: %{flight: nil}} = e} <- waves, reduce: ctx do
+      acc -> stationary_path(acc, e, state.magic)
+    end
   end
+
+  # 仅接续邻近功率。解码和运行在同一微秒交接，吸收盾与干预场资格仍取批首。
+  defp stationary_path(ctx, %{body: body, structure: s}, catalog) do
+    {start, stop} =
+      case body do
+        %{infowave: w} -> {w.decode_start_us, w.decode_end_us}
+        _ -> {body.t0_us, ctx.now}
+      end
+
+    power = Structure.neighbor_leak_w(s, body, catalog)
+    segment = {s.id, body, power, start - ctx.now, stop - ctx.now}
+    paths = Map.update(ctx.paths, bucket(body.rest), [segment], &[segment | &1])
+    %{ctx | paths: paths}
+  end
+
+  defp path_position(%{flight: nil, rest: pos}, _), do: pos
+  defp path_position(body, t), do: Semblance.position(body.origin, body.velocity, t, true)
+
+  defp wave_neighbors(state, ctx, id, pos, start, dt) do
+    rt = state.magic.runtime
+    radius = rt.env_neighbor_radius_m
+    start = start - ctx.now
+    span = dt * 1.0e6
+    finish = start + span
+    cells = nearby_buckets(pos)
+
+    # 飞行与解码段右端开放；显现后的运行段包含批末瞬时读数。
+    timed =
+      for cell <- cells,
+          {other, body, power, a, b} <- Map.get(ctx.paths, cell, []),
+          other != id,
+          b = min(b, Map.get(ctx.ends, other, b)),
+          lo = max(a, start),
+          hi = min(b, finish),
+          hi > lo or
+            (span == 0 and a <= start and (start < b or (start == b and not is_map_key(body, :infowave)))),
+          t = (ctx.now - body.t0_us + (lo + hi) / 2) / 1.0e6,
+          d = distance(pos, path_position(body, t)),
+          d < radius,
+          reduce: %{} do
+        acc ->
+          share = if span == 0, do: 1.0, else: (hi - lo) / span
+          w = power * (1 - d / radius) * share
+          Map.update(acc, other, w, &(&1 + w))
+      end
+
+    # 两个方向共享本微格距离，静止方按真实相交秒数折算为下个热拍的平均邻近功率。
+    fixed = neighbor_candidates(ctx.index.buckets, pos, radius, cells)
+
+    items =
+      for {_, other, power, d} <- fixed do
+        offset = ctx.fixed[other].body.t0_us - ctx.now - start
+
+        share =
+          cond do
+            offset <= 0 -> 1.0
+            offset >= span -> 0.0
+            true -> 1 - offset / span
+          end
+
+        w = power * share
+        {-w * (1 - d / radius), other, w, d}
+      end
+
+    ranked = rank_items(items ++ passage_items(timed), rt)
+    {select_neighbors(ranked, id, rt.env_neighbor_max), fixed}
+  end
+
+  defp record_passage(st, _ctx, _, _, _, []), do: st
+
+  defp record_passage(st, power, id, start, elapsed, fixed) do
+    passages =
+      for {_, other, _, d} <- fixed,
+          %{body: body} <- [st.thermal.structures[other]],
+          body.flight == nil and not is_map_key(body, :infowave),
+          seconds = elapsed - max(0, body.t0_us - start) / 1.0e6,
+          seconds > 0,
+          reduce: Map.get(st, :wave_passages, %{}) do
+        acc ->
+          energy = power * (1 - d / st.magic.runtime.env_neighbor_radius_m) * seconds
+          sample = {seconds, energy}
+
+          Map.update(acc, other, %{id => sample}, fn by_id ->
+            Map.update(by_id, id, sample, fn {t, joules} -> {t + seconds, joules + energy} end)
+          end)
+      end
+
+    Map.put(st, :wave_passages, passages)
+  end
+
+  # 每次按真实时窗覆盖同一波包的停留积分。上次热提交之前的部分已经消费。
+  defp add_dwell(passages, state, %{body: body, structure: s}, index, now) do
+    wave = body.infowave
+    start = max(wave.decode_start_us, Map.get(state, :structure_tick_us, wave.decode_start_us))
+    stop = min(now, wave.decode_end_us)
+    rt = state.magic.runtime
+    power = Structure.neighbor_leak_w(s, body, state.magic)
+
+    for {_, id, _, d} <-
+          neighbor_candidates(index.buckets, body.rest, rt.env_neighbor_radius_m, nearby_buckets(body.rest)),
+        %{body: other} <- [state.thermal.structures[id]],
+        other.flight == nil and not is_map_key(other, :infowave),
+        reduce: passages do
+      acc ->
+        dt = max(0, stop - max(start, other.t0_us)) / 1.0e6
+        energy = power * (1 - d / rt.env_neighbor_radius_m) * dt
+        key = {:dwell, s.id}
+        Map.update(acc, id, %{key => {stop, energy}}, &Map.put(&1, key, {stop, energy}))
+    end
+  end
+
+  defp passage_items(by_id), do: for({id, w} <- by_id, do: {-w, id, w, 0.0})
 
   defp indexed_structures(entries),
     do: entries |> Enum.reject(fn {_, e} -> is_map_key(e, :delivery) end) |> Enum.sort()
@@ -4297,34 +4469,38 @@ defmodule VoxelRegion.World.Structures do
     Map.merge(state, %{structure_tick_us: now, wave_fields: fields})
   end
 
-  defp wave_inputs(state, entry, pos, site, context, start_us, dt, cache) do
+  defp wave_fields(state, entry, pos, context, start_us, dt, cache) do
     candidates =
       for e <- context.emitters,
-          e.end_us > start_us and e.start_us < start_us + dt * 1.0e6,
+          e.end_us > start_us and (e.start_us <= start_us or e.start_us < start_us + dt * 1.0e6),
           near_bucket?(e, bucket(pos)),
           field = Structure.disruption_field(e.structure, distance(e.position, pos), e.tick, state.magic),
           field != nil,
           do: {e, field}
 
-    {fields, cache} =
-      Enum.reduce(candidates, {[], cache}, fn {e, field}, {fields, cache} ->
-        {allowed, cache} = field_allowed(state, e, entry.body.caster, pos, cache)
+    Enum.reduce(candidates, {[], cache}, fn {e, field}, {fields, cache} ->
+      {allowed, cache} = field_allowed(state, e, entry.body.caster, pos, cache)
 
-        if allowed do
-          window = %{start_s: (e.start_us - start_us) / 1.0e6, end_s: (e.end_us - start_us) / 1.0e6}
-          {[Map.merge(field, window) | fields], cache}
-        else
-          {fields, cache}
-        end
-      end)
+      if allowed do
+        window = %{start_s: (e.start_us - start_us) / 1.0e6, end_s: (e.end_us - start_us) / 1.0e6}
+        {[Map.merge(field, window) | fields], cache}
+      else
+        {fields, cache}
+      end
+    end)
+  end
+
+  defp wave_inputs(state, entry, pos, site, context, start_us, dt, cache) do
+    {fields, cache} = wave_fields(state, entry, pos, context, start_us, dt, cache)
+    {neighbors, fixed} = wave_neighbors(state, context, entry.structure.id, pos, start_us, dt)
 
     {%{
        temperature_k: site.temperature_k,
        medium: site.medium,
        compactness: entry.body.infowave.mode,
-       neighbors: neighbors_of(context.index, entry.structure.id, pos, state.magic),
+       neighbors: neighbors,
        fields: fields
-     }, cache}
+     }, cache, fixed}
   end
 
   defp field_allowed(_, %{caster: cid}, cid, _, cache), do: {true, cache}
@@ -4353,82 +4529,181 @@ defmodule VoxelRegion.World.Structures do
     {position(body), dir, (until_s - body.flight.age_s) * wave.speed, until_s}
   end
 
-  defp fly_wave(state, %{body: body} = entry, age, context) do
-    wave = body.infowave
+  # 投射物页闸已覆盖本段。每个波包在时间队列只占一项，同刻事件按 sid 固定次序。
+  defp schedule_ray(state, %{structure: s, body: body} = entry, age, {queue, ctx}) do
     from = body.flight.age_s
     {origin, dir, range, until_s} = infowave_ray(body, age)
     endpoint = Semblance.position(body.origin, body.velocity, until_s, true)
-
     path = [{from, until_s, origin, endpoint}]
 
     hits =
-      for {{_, t}, sid} <- Supply.projectile_receivers(state, entry, path, context.absorbers),
+      for {{_, t}, sid} <- Supply.projectile_receivers(state, entry, path, ctx.absorbers),
           do: {t * range, sid}
 
-    context = Map.put(context, :from, from)
+    power = Structure.neighbor_leak_w(s, body, state.magic)
+    at = fn d -> body.t0_us - ctx.now + (from + d / body.infowave.speed) * 1.0e6 end
 
-    walk = fn
-      _, a, b, acc when b <= a ->
-        {nil, acc}
+    {:error, :no_target, paths} =
+      Damage.traverse(origin, dir, range, @grid_m, ctx.paths, fn cell, a, b, acc ->
+        finish =
+          if b == range and until_s == body.flight_s and not body.infowave.anchor_lost,
+            do: body.t0_us - ctx.now + round(until_s * 1.0e6),
+            else: at.(b)
 
-      cell, a, b, {st, e, hits, cache} ->
-        case fetch_target_at(cell, st) do
-          {:error, reason, st} -> {{:out_of_domain, cell, reason}, {st, e}}
-          {:ok, target, st} -> wave_segment(st, e, hits, cache, target, a, b, context)
-        end
-    end
+        segment = {s.id, body, power, at.(a), finish}
+        {nil, Map.update(acc, cell, [segment], &[segment | &1])}
+      end)
 
-    case Damage.trace_intervals(origin, dir, range, {state, entry, hits, %{}}, walk) do
-      {:ok, {:out_of_domain, cell, reason}, _, {st, e}} ->
-        read_failed(st, e, cell, reason)
+    {:error, :no_target, cells} =
+      Damage.trace_intervals(origin, dir, range, [], fn cell, a, b, acc ->
+        {nil, if(b > a, do: [{cell, a, b} | acc], else: acc)}
+      end)
 
-      {:ok, :absorbed, _, {st, e}} ->
-        stop_wave(st, e, :absorbed)
+    ray = %{
+      entry: entry,
+      age: age,
+      until: until_s,
+      range: range,
+      from: from,
+      at: at,
+      power: power,
+      cells: Enum.reverse(cells),
+      hits: hits,
+      cache: %{}
+    }
 
-      {:ok, {:terminated, reason, events}, _, {st, e}} ->
-        end_wave(st, e, reason, events)
-
-      {:error, :no_target, {st, e, _, _}} ->
-        e = put_in(e.body.flight.age_s, until_s)
-
-        if not wave.anchor_lost and until_s == body.flight_s do
-          arrive_wave(st, e, age, context)
-        else
-          e = if wave.anchor_lost, do: %{e | body: %{e.body | rest: position(e), flight_s: age}}, else: e
-          publish_wave(st, e)
-        end
-    end
+    {enqueue(queue, ray), %{ctx | paths: paths}}
   end
 
-  # 截流点也切分微格，只有前段仍存活才实际转账。
-  defp wave_segment(st, e, [{hit, sid} | rest], cache, target, a, b, ctx) when hit <= a do
-    {st, e, _} = Supply.intercept(st, e, sid, ctx.now)
-
-    if e.structure.e_op_mj < e.structure.e_min_mj do
-      {:absorbed, {st, e}}
-    else
-      wave_segment(st, e, rest, cache, target, a, b, ctx)
-    end
-  end
-
-  defp wave_segment(st, e, hits, cache, _, b, b, _), do: {nil, {st, e, hits, cache}}
-
-  defp wave_segment(st, e, hits, cache, target, a, b, ctx) do
-    body = e.body
-    w = body.infowave
-
+  defp enqueue(queue, ray) do
     stop =
-      case hits do
-        [{hit, _} | _] -> min(hit, b)
-        [] -> b
+      case {ray.cells, ray.hits} do
+        {[], []} -> ray.range
+        {[], [{hit, _} | _]} -> hit
+        {[{_, _, b} | _], [{hit, _} | _]} -> min(b, hit)
+        {[{_, _, b} | _], []} -> b
       end
 
+    :gb_trees.insert({ray.at.(stop), ray.entry.structure.id}, {stop, ray}, queue)
+  end
+
+  defp fly_waves(state, delta, queue, ctx) do
+    if :gb_trees.is_empty(queue) do
+      {state, delta}
+    else
+      {{_, id}, {stop, ray}, queue} = :gb_trees.take_smallest(queue)
+
+      case advance_wave_event(state, id, ray, stop, ctx) do
+        :waiting ->
+          fly_waves(state, delta, queue, ctx)
+
+        {:stationary, entry, {st, more}} ->
+          fly_waves(st, merge_extra(delta, more), queue, stationary_path(ctx, entry, st.magic))
+
+        {:next, st, ray} ->
+          fly_waves(st, delta, enqueue(queue, ray), ctx)
+
+        {:lost, st, entry} ->
+          {queue, ctx} = schedule_ray(st, entry, ray.age, {queue, ctx})
+          fly_waves(st, delta, queue, ctx)
+
+        {:stop, time, {st, more}} ->
+          fly_waves(st, merge_extra(delta, more), queue, put_in(ctx.ends[id], time))
+
+        {st, more} ->
+          fly_waves(st, merge_extra(delta, more), queue, ctx)
+      end
+    end
+  end
+
+  defp advance_wave_event(state, id, {:decode, entry, site, inputs, finish}, stop, ctx) do
+    if Map.has_key?(ctx.ends, id) do
+      :waiting
+    else
+      wave = entry.body.infowave
+      dt = (stop - wave.decode_sampled_us) / 1.0e6
+      {neighbors, _} = wave_neighbors(state, ctx, id, entry.body.rest, wave.decode_sampled_us, dt)
+
+      inputs = Map.put(inputs, :neighbors, neighbors)
+      {s, out} = Structure.step_decode_interval(entry.structure, inputs, wave, stop, state.magic)
+
+      # 场边界只裁断首次死亡。存活前缀不单独入账，也不改变本次采样的起始装载与舍入。
+      if s.status == :running and stop < finish do
+        :waiting
+      else
+        {st, more} = commit_decode(state, entry, site, inputs, s, out, ctx)
+
+        case all(st)[id] do
+          nil ->
+            through = wave.decode_sampled_us + round(out.metrics.elapsed_s * 1.0e6)
+            {:stop, through - ctx.now, {st, more}}
+
+          %{body: %{infowave: _}} ->
+            {st, more}
+
+          active ->
+            {:stationary, active, {st, more}}
+        end
+      end
+    end
+  end
+
+  defp advance_wave_event(state, _, ray, stop, ctx) do
+    case advance_ray(state, ray, stop, ctx) do
+      {:stop, entry, result} ->
+        {:stop, entry.body.t0_us - ctx.now + entry.body.flight.age_s * 1.0e6, result}
+
+      result ->
+        result
+    end
+  end
+
+  defp advance_ray(st, %{cells: [], hits: []} = ray, _, ctx) do
+    e = put_in(ray.entry, [:body, :flight, :age_s], ray.until)
+    wave = e.body.infowave
+
+    if not wave.anchor_lost and ray.until == e.body.flight_s do
+      arrive_wave(st, e, ctx)
+    else
+      e = if wave.anchor_lost, do: %{e | body: %{e.body | rest: position(e), flight_s: ray.age}}, else: e
+      publish_wave(st, e)
+    end
+  end
+
+  # 截流仅在交点之前的路程存活时结算。恰在格界的交点也由该时间队列唯一消费。
+  defp advance_ray(st, %{hits: [{hit, sid} | rest]} = ray, hit, ctx)
+       when ray.cells == [] or elem(hd(ray.cells), 1) == hit do
+    {st, e, _} = Supply.intercept(st, ray.entry, sid, ctx.now)
+
+    if e.structure.e_op_mj < e.structure.e_min_mj do
+      {:stop, e, stop_wave(st, e, :absorbed)}
+    else
+      {:next, st, %{ray | entry: e, hits: rest}}
+    end
+  end
+
+  defp advance_ray(st, %{cells: [{cell, a, b} | rest]} = ray, stop, ctx) do
+    case fetch_target_at(cell, st) do
+      {:error, reason, st} ->
+        {:stop, ray.entry, read_failed(st, ray.entry, cell, reason)}
+
+      {:ok, target, st} ->
+        cells = if stop < b, do: [{cell, stop, b} | rest], else: rest
+        wave_segment(st, %{ray | cells: cells}, target, a, stop, ctx)
+    end
+  end
+
+  defp wave_segment(st, %{entry: e} = ray, target, a, stop, ctx) do
+    body = e.body
+    w = body.infowave
     dt = (stop - a) / w.speed
-    start = ctx.from + a / w.speed
+    start = ray.from + a / w.speed
     pos = Semblance.position(body.origin, body.velocity, start + dt / 2, true)
     site = %{temperature_k: local_temperature(st, target, pos), medium: medium(target)}
-    {inputs, cache} = wave_inputs(st, e, pos, site, ctx, body.t0_us + start * 1.0e6, dt, cache)
+    start_us = body.t0_us + start * 1.0e6
+    {inputs, cache, fixed} = wave_inputs(st, e, pos, site, ctx, start_us, dt, ray.cache)
     {s, out} = Structure.step_transmit(e.structure, inputs, dt, stop - a, st.magic)
+    st = record_passage(st, ray.power, e.structure.id, start_us, out.metrics.elapsed_s, fixed)
     st = wave_account(st, out, %{deposit: nil})
     loss = out.ledger.out
 
@@ -4438,12 +4713,12 @@ defmodule VoxelRegion.World.Structures do
         maint_mj: w.maint_mj + loss.leak_heat_mj + loss.leak_radiation_mj
     }
 
-    body = %{body | flight: %{body.flight | age_s: ctx.from + stop / w.speed}, infowave: w}
+    body = %{body | flight: %{body.flight | age_s: start + out.metrics.elapsed_s}, infowave: w}
     e = %{e | structure: s, body: body, wire: wave_wire(Structure.wire({s, out}), :transmitting, 0.0)}
 
     case s.status do
-      :running -> wave_segment(st, e, hits, cache, target, stop, b, ctx)
-      {:terminated, reason} -> {{:terminated, reason, out.events}, {st, e}}
+      :running -> {:next, st, %{ray | entry: e, cache: cache}}
+      {:terminated, reason} -> {:stop, e, end_wave(st, e, reason, out.events)}
     end
   end
 
@@ -4484,7 +4759,7 @@ defmodule VoxelRegion.World.Structures do
     end
   end
 
-  defp arrive_wave(state, %{body: body, structure: s} = entry, age, context) do
+  defp arrive_wave(state, %{body: body, structure: s} = entry, context) do
     wave = body.infowave
     cell = Damage.macro(wave.target)
 
@@ -4494,7 +4769,7 @@ defmodule VoxelRegion.World.Structures do
           "voxel_infowave_anchor_lost sid=#{inspect(s.id)} cid=#{body.caster} anchor_cell=#{inspect(cell)}"
         )
 
-        fly_wave(st, put_in(entry.body.infowave.anchor_lost, true), age, context)
+        {:lost, st, put_in(entry.body.infowave.anchor_lost, true)}
 
       {:protected_region, st} ->
         stop_wave(st, entry, :protected_region)
@@ -4503,47 +4778,64 @@ defmodule VoxelRegion.World.Structures do
         read_failed(st, entry, at, reason)
 
       {:ok, current, state} ->
-        duration = Structure.decode_duration_s(wave.mode, state.magic)
-        cost = Structure.decode_cost_mj(s, wave.mode, state.magic)
-        flash = cost * state.magic.runtime.leak_heat_fraction / (1000 * duration)
         start = body.t0_us + round(body.flight_s * 1.0e6)
+        body = %{body | flight: nil, anchor_type: 1, contact: contact(current)}
 
-        wave =
-          Map.merge(wave, %{
-            decode_start_us: start,
-            decode_sampled_us: start,
-            decode_end_us: start + round(duration * 1.0e6),
-            decode_cost_mj: cost
-          })
+        with {:ok, site, st} <- wave_site_at(state, body, current),
+             {inputs, _, _} = wave_inputs(st, entry, body.rest, site, context, start, 0, %{}),
+             {:ok, plan} <- Structure.decode_plan(s, inputs, wave.launch_load_mj, start, st.magic) do
+          duration = (plan.decode_end_us - start) / 1.0e6
+          flash = plan.decode_cost_mj * st.magic.runtime.leak_heat_fraction / (1000 * duration)
+          body = %{body | infowave: Map.merge(wave, plan)}
 
-        body = %{body | flight: nil, anchor_type: 1, contact: contact(current), infowave: wave}
+          Logger.info(
+            "voxel_infowave_decode_start sid=#{inspect(s.id)} cid=#{body.caster} anchor_cell=#{inspect(cell)} distance_m=#{body.flight_s * wave.speed} flight_s=#{body.flight_s} prop_loss_mj=#{wave.prop_mj} maint_loss_mj=#{wave.maint_mj} e_op_left_mj=#{s.e_op_mj} coherence=#{Structure.coherence_value(s, st.magic)} #{decode_log(body.infowave, inputs, start, 0)} flash_w=#{flash}"
+          )
 
-        Logger.info(
-          "voxel_infowave_decode_start sid=#{inspect(s.id)} cid=#{body.caster} anchor_cell=#{inspect(cell)} distance_m=#{body.flight_s * wave.speed} flight_s=#{body.flight_s} prop_loss_mj=#{wave.prop_mj} maint_loss_mj=#{wave.maint_mj} e_op_left_mj=#{s.e_op_mj} coherence=#{Structure.coherence_value(s, state.magic)} decode_s=#{duration} flash_w=#{flash}"
-        )
-
-        publish_wave(state, %{entry | body: body, wire: wave_wire(entry.wire, :decoding, flash)})
+          entry = %{entry | body: body, wire: wave_wire(entry.wire, :decoding, flash)}
+          passages = add_dwell(Map.get(st, :wave_passages, %{}), st, entry, context.index, context.now)
+          {:stationary, entry, publish_wave(Map.put(st, :wave_passages, passages), entry)}
+        else
+          {:error, reason} -> stop_wave(state, entry, reason)
+          {:out_of_domain, at, reason, st} -> read_failed(st, entry, at, reason)
+        end
     end
   end
 
-  defp step_decode(state, entry, now, ctx) do
-    wave = entry.body.infowave
+  defp schedule_decode(state, delta, queue, ctx, %{body: body, structure: %{id: id}} = entry, finish) do
+    start = body.infowave.decode_sampled_us
 
-    if now <= wave.decode_sampled_us do
-      :waiting
+    with {:ok, current, st} <- authorize_wave_landing(state, entry),
+         {:ok, site, st} <- wave_site_at(st, body, current) do
+      entry = put_in(entry.body.contact, contact(current))
+      dt = (finish - start) / 1.0e6
+      {fields, _} = wave_fields(st, entry, body.rest, ctx, start, dt, %{})
+      # 场强分段只计算一次。邻居可能在两个边界之间抵达、显现或终止，仍逐次读取。
+      segments = Structure.field_segments(fields, dt)
+      inputs = %{
+        medium: site.medium,
+        temperature_k: site.temperature_k,
+        fields: fields,
+        field_segments: segments
+      }
+
+      item = {:decode, entry, site, inputs, finish}
+
+      queue =
+        Enum.reduce(segments, queue, fn {_, _, elapsed}, q ->
+          stop = start + round(elapsed * 1.0e6)
+          :gb_trees.insert({stop - ctx.now, id}, {stop, item}, q)
+        end)
+
+      {st, delta, queue, ctx}
     else
-      case authorize_wave_landing(state, entry) do
-        {:ok, current, st} ->
-          entry = put_in(entry.body.contact, contact(current))
-          deposit = if now >= wave.decode_end_us, do: current
-          decode_wave(st, entry, deposit, min(now, wave.decode_end_us), ctx)
+      {:out_of_domain, at, reason, st} ->
+        {st, more} = read_failed(st, entry, at, reason)
+        {st, merge_extra(delta, more), queue, put_in(ctx.ends[id], start - ctx.now)}
 
-        {:out_of_domain, at, reason, st} ->
-          read_failed(st, entry, at, reason)
-
-        {reason, st} ->
-          stop_wave(st, entry, reason)
-      end
+      {reason, st} ->
+        {st, more} = stop_wave(st, entry, reason)
+        {st, merge_extra(delta, more), queue, put_in(ctx.ends[id], start - ctx.now)}
     end
   end
 
@@ -4569,41 +4861,41 @@ defmodule VoxelRegion.World.Structures do
     end
   end
 
-  defp decode_wave(state, %{body: body, structure: s} = entry, current, until_us, ctx) do
+  defp commit_decode(state, %{body: body} = entry, site, inputs, s, out, ctx) do
     wave = body.infowave
+    state = wave_account(state, out, site)
+    through = wave.decode_sampled_us + round(out.metrics.elapsed_s * 1.0e6)
+    paid = out.ledger.out.decode_heat_mj + out.ledger.out.decode_radiation_mj
 
-    with {:ok, site, state} <- wave_site_at(state, body, current) do
-      dt = (until_us - wave.decode_sampled_us) / 1.0e6
-      {inputs, _} = wave_inputs(state, entry, body.rest, site, ctx, wave.decode_sampled_us, dt, %{})
-
-      {s, out} =
-        if current do
-          Structure.settle_decode(s, inputs, dt, wave.decode_cost_mj, state.magic)
-        else
-          Structure.step_decode_interval(s, inputs, dt, state.magic)
-        end
-
-      state = wave_account(state, out, site)
-      wire = Structure.wire({s, out})
-      entry = %{entry | structure: s, wire: wave_wire(wire, :decoding, entry.wire.glow_w)}
-
-      case s.status do
-        {:terminated, reason} ->
-          end_wave(state, entry, reason, out.events)
-
-        :running when current == nil ->
-          publish_wave(state, put_in(entry.body.infowave.decode_sampled_us, until_us))
-
-        :running ->
-          Logger.info(
-            "voxel_infowave_decoded sid=#{inspect(s.id)} cid=#{body.caster} anchor_cell=#{inspect(body.contact.cell)} decode_cost_mj=#{out.ledger.out.decode_heat_mj + out.ledger.out.decode_radiation_mj} e_op_left_mj=#{s.e_op_mj} coherence=#{out.metrics.coherence}"
-          )
-
-          body = %{Map.delete(body, :infowave) | velocity: {0.0, 0.0, 0.0}, flight_s: 0.0, t0_us: until_us}
-          publish_wave(state, %{entry | body: body, wire: wire})
+    state =
+      if s.status != :running or through == wave.decode_end_us do
+        passages = add_dwell(Map.get(state, :wave_passages, %{}), state, entry, ctx.index, through)
+        Map.put(state, :wave_passages, passages)
+      else
+        state
       end
-    else
-      {:out_of_domain, at, reason, st} -> read_failed(st, entry, at, reason)
+
+    wire = Structure.wire({s, out})
+    entry = %{entry | structure: s, wire: wave_wire(wire, :decoding, entry.wire.glow_w)}
+
+    case s.status do
+      {:terminated, reason} ->
+        end_wave(state, entry, reason, out.events, {inputs, through, paid})
+
+      :running when through < wave.decode_end_us ->
+        Logger.info(
+          "voxel_infowave_decode_step sid=#{inspect(s.id)} #{decode_log(wave, inputs, through, paid)}"
+        )
+
+        publish_wave(state, put_in(entry.body.infowave.decode_sampled_us, through))
+
+      :running ->
+        Logger.info(
+          "voxel_infowave_decoded sid=#{inspect(s.id)} cid=#{body.caster} anchor_cell=#{inspect(body.contact.cell)} #{decode_log(wave, inputs, through, paid)} e_op_left_mj=#{s.e_op_mj} coherence=#{out.metrics.coherence}"
+        )
+
+        body = %{Map.delete(body, :infowave) | velocity: {0.0, 0.0, 0.0}, flight_s: 0.0, t0_us: through}
+        publish_wave(state, %{entry | body: body, wire: wire})
     end
   catch
     # 多格释放的外围读失败时放弃整段未提交的扣款与沉积，从段首余额散解。
@@ -4646,14 +4938,45 @@ defmodule VoxelRegion.World.Structures do
     end_wave(account(state, [out.ledger], deposit), %{entry | structure: s}, reason, out.events)
   end
 
-  defp end_wave(state, %{structure: s, body: body, wire: wire}, reason, [
-         {:terminated, type, %{released_mj: released}}
-       ]) do
+  defp decode_log(w, inputs, through, delta) do
+    from = w.decode_sampled_us
+    paid = if is_map_key(w, :launch_load_mj), do: Structure.decode_due_mj(w, from) + delta, else: 0
+
+    windows =
+      for field <- inputs.fields,
+          a = max(from, from + round(field.start_s * 1.0e6)),
+          b = min(through, from + round(field.end_s * 1.0e6)),
+          b > a or (from == through and field.start_s <= 0 and field.end_s > 0),
+          do: {a, b, field.env}
+
+    "decode_s=#{(w.decode_end_us - w.decode_start_us) / 1.0e6} decode_cost_mj=#{w.decode_cost_mj} " <>
+      "from_us=#{from} through_us=#{through} interval_paid_mj=#{delta} paid_mj=#{paid} " <>
+      "medium=#{inputs.medium} field_windows_us=#{inspect(windows)}"
+  end
+
+  defp end_decode_log(%{flight: flight}, _) when flight != nil, do: ""
+
+  defp end_decode_log(%{infowave: wave}, nil),
+    do: decode_log(wave, %{fields: [], medium: :not_sampled}, wave.decode_sampled_us, 0)
+
+  defp end_decode_log(%{infowave: wave}, {inputs, through, paid}),
+    do: decode_log(wave, inputs, through, paid)
+
+  defp end_wave(
+         state,
+         %{structure: s, body: body, wire: wire},
+         reason,
+         [
+           {:terminated, type, %{released_mj: released}}
+         ],
+         sample \\ nil
+       ) do
     phase = if body.flight, do: :transmit, else: :decode
+    original = body
     {body, _} = settle_flight(body)
 
     Logger.info(
-      "voxel_infowave_end sid=#{inspect(s.id)} cid=#{body.caster} phase=#{phase} reason=#{reason} anchor_lost=#{body.infowave.anchor_lost} pos=#{inspect(body.rest)}"
+      "voxel_infowave_end sid=#{inspect(s.id)} cid=#{body.caster} phase=#{phase} reason=#{reason} anchor_lost=#{body.infowave.anchor_lost} pos=#{inspect(body.rest)} #{end_decode_log(original, sample)}"
     )
 
     temp = Structure.port_temperature(state.thermal.structures[s.id].structure) || 0.0
@@ -4661,7 +4984,8 @@ defmodule VoxelRegion.World.Structures do
     extra = wave_delta(state, s.id, body, wire, Codec.structure_end_live(type))
     state = update_in(state.thermal.structures, &Map.delete(&1, s.id))
     # 无权显现时只记辐射，禁止生成有能量的爆发或邻近扰乱。
-    energy = if reason in [:protected_region, :anchor_lost, :out_of_domain, :restored], do: 0, else: released
+    energy =
+      if reason in [:protected_region, :anchor_lost, :out_of_domain, :restored], do: 0, else: released
 
     {state, bursts} =
       if energy == 0, do: {state, %{}}, else: release(state, s.id, body.rest, energy, body, temp, [])
@@ -4711,8 +5035,14 @@ defmodule VoxelRegion.World.Structures do
     {site_geometry(reading, body, position), state}
   end
 
-  defp site_geometry(reading, %{half: {x, y, z}, caster: caster}, position) do
-    Map.merge(reading, %{position: position, max_half: max(max(x, y), z), caster: caster})
+  defp site_geometry(reading, %{half: {x, y, z}, caster: caster} = body, position) do
+    Map.merge(reading, %{
+      position: position,
+      max_half: max(max(x, y), z),
+      caster: caster,
+      combat_scope: body.combat_scope,
+      origin: body.origin
+    })
   end
 
   # 在查询缓存前选定外侧微格。负向面心取整会落回宿主格，须沿法线走一格。
@@ -4810,19 +5140,7 @@ defmodule VoxelRegion.World.Structures do
             {state, Map.update!(d, :radiation_mj, &(&1 + mj))}
 
           cause == :release and multi_cell_release?(site, mj) ->
-            {weighted, state} = multi_cell_targets(state, site, mj)
-            shares = distribute_mj(mj, weighted)
-
-            {state, cells} =
-              Enum.reduce(shares, {state, d.cells}, fn {target, share}, {s, cells} ->
-                if share > 0 do
-                  {deposit(s, target, share), MapSet.put(cells, Damage.macro(target))}
-                else
-                  {s, cells}
-                end
-              end)
-
-            {state, %{d | heat_mj: d.heat_mj + mj, cells: cells}}
+            release_shares(state, d, site, mj, :heat)
 
           true ->
             key = if cause == :leak, do: :leak_mj, else: :heat_mj
@@ -4877,74 +5195,8 @@ defmodule VoxelRegion.World.Structures do
           site.deposit == nil or mj == 0 ->
             {state, %{d | radiation_mj: d.radiation_mj + mj}}
 
-          mj < 0 ->
-            if multi_cell_release?(site, abs(mj)) do
-              {weighted, state} = multi_cell_targets(state, site, abs(mj))
-              shares = distribute_mj(abs(mj), weighted)
-              floor_k = max(100.0, port)
-
-              {state, drawn_sum, rad_sum, cells} =
-                Enum.reduce(shares, {state, 0, 0, d.cells}, fn {target, share}, {s, dr, rad, cells} ->
-                  cell_c = heat_capacity(s, target)
-                  cell_t = temperature(s, target)
-                  cap = max(0, trunc(cell_c * (cell_t - floor_k) * 1000))
-                  drawn = min(share, cap)
-                  surplus = share - drawn
-
-                  if drawn > 0 do
-                    {extract(s, target, drawn), dr + drawn, rad + surplus,
-                     MapSet.put(cells, Damage.macro(target))}
-                  else
-                    {s, dr, rad + surplus, cells}
-                  end
-                end)
-
-              {state,
-               %{
-                 d
-                 | thermal_mj: d.thermal_mj - drawn_sum,
-                   radiation_mj: d.radiation_mj - rad_sum,
-                   cells: cells
-               }}
-            else
-              apply_thermal_release_single(
-                state,
-                d,
-                site.deposit,
-                site.cell_c,
-                site.temperature_k,
-                mj,
-                port
-              )
-            end
-
-          multi_cell_release?(site, mj) ->
-            {weighted, state} = multi_cell_targets(state, site, mj)
-            shares = distribute_mj(mj, weighted)
-
-            {state, deposited_sum, rad_sum, cells} =
-              Enum.reduce(shares, {state, 0, 0, d.cells}, fn {target, share}, {s, dep, rad, cells} ->
-                cell_c = heat_capacity(s, target)
-                cell_t = temperature(s, target)
-                cap = max(0, trunc(cell_c * (port - cell_t) * 1000))
-                into = min(share, cap)
-                surplus = share - into
-
-                if into > 0 do
-                  {deposit(s, target, into), dep + into, rad + surplus,
-                   MapSet.put(cells, Damage.macro(target))}
-                else
-                  {s, dep, rad + surplus, cells}
-                end
-              end)
-
-            {state,
-             %{
-               d
-               | thermal_mj: d.thermal_mj + deposited_sum,
-                 radiation_mj: d.radiation_mj + rad_sum,
-                 cells: cells
-             }}
+          multi_cell_release?(site, abs(mj)) ->
+            release_shares(state, d, site, mj, {:thermal, port})
 
           true ->
             apply_thermal_release_single(
@@ -4994,21 +5246,55 @@ defmodule VoxelRegion.World.Structures do
         do: {{x, y, z}, d}
   end
 
-  # 主接触格恒列首位，半径内可写未细分热节点按 1/(1 + d²) 给权重。
-  defp multi_cell_targets(state, %{position: pos, deposit: primary, caster: caster} = site, mj) do
-    candidates = release_candidates(site, mj)
+  # 按热节点权重分摊，外围无权份额只辐射，避免把能量转嫁给其他格。
+  defp release_shares(state, d, site, mj, kind) do
+    {weighted, state} = multi_cell_targets(state, site, abs(mj))
+
+    Enum.reduce(distribute_mj(mj, weighted), {state, d}, fn {target, share}, {st, acc} ->
+      cell = Damage.macro(target)
+
+      cond do
+        share == 0 ->
+          {st, acc}
+
+        target != site.deposit and not release_allowed?(st, site, cell) ->
+          {st, %{acc | radiation_mj: acc.radiation_mj + share}}
+
+        kind == :heat ->
+          {deposit(st, target, share),
+           %{acc | heat_mj: acc.heat_mj + share, cells: MapSet.put(acc.cells, cell)}}
+
+        true ->
+          {:thermal, port} = kind
+
+          apply_thermal_release_single(
+            st,
+            acc,
+            target,
+            heat_capacity(st, target),
+            temperature(st, target),
+            share,
+            port
+          )
+      end
+    end)
+  end
+
+  defp release_allowed?(state, site, cell) do
+    Access.writable?({:character, site.caster}, state.protection, [cell]) and
+      (site.combat_scope != :sovereignty or
+         VoxelRegion.World.structure_permitted?(state, site.combat_scope, site.origin, cell))
+  end
+
+  defp multi_cell_targets(state, %{position: pos, deposit: primary} = site, mj) do
     read = Map.get(site, :release_target, &target_at/2)
 
     {others, state} =
-      Enum.reduce(candidates, {[], state}, fn {{cx, cy, cz} = cell, d}, {acc, s} ->
-        if Access.writable?({:character, caster}, s.protection, [cell]) do
-          {target, s} = read.({cx * 8 + 4, cy * 8 + 4, cz * 8 + 4}, s)
+      Enum.reduce(release_candidates(site, mj), {[], state}, fn {{cx, cy, cz}, d}, {acc, s} ->
+        {target, s} = read.({cx * 8 + 4, cy * 8 + 4, cz * 8 + 4}, s)
 
-          if match?(%{granularity: 0}, target) and heat_node?(s, target) do
-            {[{target, 1.0 / (1.0 + d * d)} | acc], s}
-          else
-            {acc, s}
-          end
+        if match?(%{granularity: 0}, target) and heat_node?(s, target) do
+          {[{target, 1.0 / (1.0 + d * d)} | acc], s}
         else
           {acc, s}
         end
@@ -5165,25 +5451,30 @@ defmodule VoxelRegion.World.Structures do
   `buckets` 供 `neighbors_of/4` 只看相邻 27 个桶，使每拍邻居查找的工作量与结构数成线性而不是平方。
   """
   def neighbor_index(ordered, catalog, now_us \\ nil) do
+    {index, positions} = spatial_index(ordered, catalog, now_us)
+
+    ranked =
+      Map.new(positions, fn {position, _} ->
+        {position, rank_neighbors(index.buckets, position, catalog.runtime)}
+      end)
+
+    Map.put(index, :ranked, ranked)
+  end
+
+  # 波包按途经位置查桶，不预排固定点邻居；只有热拍需要复用同位排序。
+  defp spatial_index(ordered, catalog, now_us) do
     sites =
       for {id, %{structure: s} = entry} <- ordered, into: %{} do
         position = if now_us != nil, do: position(entry, now_us), else: position(entry)
-        leak_w = Structure.neighbor_leak_w(s,entry.body,catalog)
+        leak_w = Structure.neighbor_leak_w(s, entry.body, catalog)
         {id, %{position: position, leak_w: leak_w, bucket: bucket(position)}}
       end
 
-    # 同一位置的发射者共享几何距离，但功率和身份各自参与排序。
     positions =
       Enum.group_by(sites, fn {_, site} -> site.position end, fn {id, site} -> {id, site.leak_w} end)
 
     buckets = Enum.group_by(positions, fn {position, _} -> bucket(position) end)
-
-    ranked =
-      Map.new(positions, fn {position, _} ->
-        {position, rank_neighbors(buckets, position, catalog.runtime)}
-      end)
-
-    %{sites: sites, buckets: buckets, ranked: ranked}
+    {%{sites: sites, buckets: buckets, now_us: now_us}, positions}
   end
 
   defp bucket({x, y, z}), do: {floor(x / @grid_m), floor(y / @grid_m), floor(z / @grid_m)}
@@ -5194,11 +5485,51 @@ defmodule VoxelRegion.World.Structures do
   个（设计 §5.3.2“只计贡献最大的 16 个邻居，并列按 id”）。排序键含唯一的 id，是全序，所以结果与桶内、桶间的遍历顺序无关。
   """
   def neighbors_of(index, id, position, %Catalog{runtime: rt}) do
-    # 生产步进只查拍首位置；独立空间查询可以指定索引外的任意探查点。
     ranked =
-      case index.ranked do
-        %{^position => items} -> items
-        _ -> rank_neighbors(index.buckets, position, rt)
+      case index do
+        %{passages: %{^id => by_id}} ->
+          # 同一来源途中和停留共占一个邻居名额。合并后再截前 K，避免挤掉其他来源。
+          fixed =
+            neighbor_candidates(index.buckets, position, rt.env_neighbor_radius_m, nearby_buckets(position))
+
+          tick_s = Structure.tick_ms() / 1000
+
+          weights =
+            Map.new(fixed, fn {negative, sid, _, _} ->
+              # 同一热拍已显现者只计显现后的运行时间，解码中的波包只取已记录的停留。
+              fraction =
+                case by_id[{:dwell, sid}] do
+                  nil ->
+                    1.0
+
+                  {stop, _} when is_integer(index.now_us) ->
+                    min(1.0, max(0, index.now_us - stop) / (tick_s * 1.0e6))
+
+                  _ ->
+                    0.0
+                end
+
+              {sid, -negative * fraction}
+            end)
+
+          by_id
+          |> Enum.reduce(weights, fn {key, {_, energy}}, acc ->
+            sid =
+              case key do
+                {:dwell, sid} -> sid
+                sid -> sid
+              end
+
+            Map.update(acc, sid, energy / tick_s, &(&1 + energy / tick_s))
+          end)
+          |> passage_items()
+          |> rank_items(rt)
+
+        %{ranked: %{^position => items}} ->
+          items
+
+        _ ->
+          rank_neighbors(index.buckets, position, rt)
       end
 
     select_neighbors(ranked, id, rt.env_neighbor_max)
@@ -5206,32 +5537,40 @@ defmodule VoxelRegion.World.Structures do
 
   # 同一 XYZ 共享全序，先取 K+1 再按 id 去掉自身。
   defp rank_neighbors(buckets, position, rt) do
-    {bx, by, bz} = bucket(position)
-    radius = rt.env_neighbor_radius_m
+    rank_items(
+      neighbor_candidates(buckets, position, rt.env_neighbor_radius_m, nearby_buckets(position)),
+      rt
+    )
+  end
 
-    for dx <- -1..1,
-        dy <- -1..1,
-        dz <- -1..1,
-        {at, group} <- Map.get(buckets, {bx + dx, by + dy, bz + dz}, []),
+  defp nearby_buckets(position) do
+    {bx, by, bz} = bucket(position)
+    for dx <- -1..1, dy <- -1..1, dz <- -1..1, do: {bx + dx, by + dy, bz + dz}
+  end
+
+  defp neighbor_candidates(buckets, position, radius, cells) do
+    for cell <- cells,
+        {at, group} <- Map.get(buckets, cell, []),
         d = if(at === position, do: 0.0, else: distance(position, at)),
         d < radius,
         weight = 1 - d / radius,
         {other, leak} <- group do
       {-leak * weight, other, leak, d}
     end
-    |> Enum.sort()
-    |> Enum.take(rt.env_neighbor_max + 1)
-    |> Enum.map(fn {_, other, leak, d} -> {other, %{leak_w: leak, distance_m: d}} end)
+  end
+
+  defp rank_items(items, rt) do
+    items |> Enum.sort() |> Enum.take(rt.env_neighbor_max + 1)
   end
 
   defp select_neighbors(_, _, 0), do: []
   defp select_neighbors([], _, _), do: []
 
-  defp select_neighbors([{id, _} | rest], id, n),
+  defp select_neighbors([{_, id, _, _} | rest], id, n),
     do: select_neighbors(rest, id, n)
 
-  defp select_neighbors([{_, item} | rest], id, n),
-    do: [item | select_neighbors(rest, id, n - 1)]
+  defp select_neighbors([{_, _, w, d} | rest], id, n),
+    do: [%{leak_w: w, distance_m: d} | select_neighbors(rest, id, n - 1)]
 
   # ---------------------------------------------------------------------------
   # P2-B：〈分〉碎片生成与〈改〉施法者远程调节

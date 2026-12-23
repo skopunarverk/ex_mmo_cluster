@@ -1331,8 +1331,8 @@ defmodule VoxelRegion.World.Casting do
             "contact=#{inspect(body.contact && body.contact.cell)} flying=#{body.flight != nil} sampled=#{body.flight != nil and body.flight.source != nil}"
         )
 
-        if wave = body[:infowave] do
-          Logger.info("voxel_infowave_launch sid=#{inspect(s.id)} cid=#{actor.cid} origin=#{inspect(body.origin)} anchor_cell=#{inspect(Damage.macro(wave.target))} anchor_site=#{inspect(checked.effect.site)} speed_mps=#{wave.speed} compactness=#{wave.mode} e_op_mj=#{s.e_op_mj}")
+        if wave = entry.body[:infowave] do
+          Logger.info("voxel_infowave_launch sid=#{inspect(s.id)} cid=#{actor.cid} origin=#{inspect(body.origin)} anchor_cell=#{inspect(Damage.macro(wave.target))} anchor_site=#{inspect(checked.effect.site)} speed_mps=#{wave.speed} compactness=#{wave.mode} launch_load_mj=#{wave.launch_load_mj} e_op_mj=#{s.e_op_mj}")
         end
 
         if body.flight,

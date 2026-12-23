@@ -43,6 +43,7 @@ defmodule VoxelRegion.TestSupport.MagicWorld do
       {World,
        world_profile: VoxelRegion.TestSupport.isolated_profile(),
        source: Source,
+       projectile_backend: c[:backend],
        production_materials: [15],
        log: Log,
        root: c.root,

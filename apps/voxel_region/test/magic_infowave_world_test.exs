@@ -56,7 +56,13 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
 
     w = start_world(root, clock, context[:backend])
     a = make_actor()
-    {:ok, _} = World.apply_edits(w, [{{43, 0, 0}, 11}, {@target, 11}])
+
+    {:ok, _} =
+      World.apply_edits(
+        w,
+        [{{43, 0, 0}, 11}, {@target, 11}] ++ Map.get(context, :extra_cells, [])
+      )
+
     :ok = TestSupport.activate_simulation(w, {{40, 0, -1}, {70, 5, 2}})
     {:ok, _} = World.send_caster_state(w, @cid, 0, {self(), a.identity})
     %{w: w, a: a, root: root, clock: clock, catalog: Catalog.load(@catalog)}
@@ -144,7 +150,7 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     transmit(c, program)
   end
 
-  defp transmit(c, program) do
+  defp transmit(c, program, x \\ 66) do
     seq = next()
 
     req = %{
@@ -155,7 +161,7 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
       catalog_digest: c.catalog.digest,
       direction: {1.0, 0.0, 0.0},
       program: program,
-      micro: {528, 16, 0},
+      micro: {8 * x, 16, 0},
       granularity: 0,
       incarnation: 1,
       owner: {0, 0},
@@ -186,11 +192,19 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     t
   end
 
+  test "抵达后首个 50 ms 已付构型费", c do
+    id = launch(c)
+    fly(c, World.Structures.all(:sys.get_state(c.w))[id].body.flight_s + 0.000001)
+    fly(c, 0.05)
+    closed(c.w)
+    assert Map.get(:sys.get_state(c.w).thermal, :infowave_decode_heat_mj, 0) > 0
+  end
+
   test "跨页手边出生、前兆与点亮继承同一结构，热拍不重复扣费", c do
     id = launch(c)
     assert :transmitting in observe(c.w).structures[id].status
     assert World.stats(c.w).magic_admission.flights == 1
-    fly(c, 0.1)
+    fly(c, 0.01)
     t = closed(c.w)
     assert t.infowave_prop_radiation_j > 0
     commit(c)
@@ -199,20 +213,42 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     ref = make_ref()
     :ok = World.canonical_snapshot_and_subscribe(c.w, box, self(), ref)
     assert_receive {:canonical_snapshot, ^ref, _}, 5_000
-    fly(c, 0.5)
+    fly(c, 0.04)
     flash = TestSupport.observe(c.w, [], box).structures[id]
     assert_receive {:canonical_delta, %{transaction: %{structures: %{^id => ^flash}}}}, 5_000
     assert World.stats(c.w).magic_admission.flights == 0
     assert :decoding in flash.status and flash.glow_w > 100
     refute :flying in flash.status
     commit(c)
-    fly(c, 0.25)
+    %{infowave: wave, t0_us: t0} = World.Structures.all(:sys.get_state(c.w))[id].body
+    assert wave.launch_load_mj == 100_000_000
+    assert wave.decode_cost_mj == 2_959_154
+    assert wave.decode_start_us == t0 + 36_417
+
+    assert [%{phase: :decoding, remaining_us: remaining}] =
+             World.Projectiles.progress(:sys.get_state(c.w)).flights
+
+    assert remaining == wave.decode_end_us - t0 - 50_000
+    assert_in_delta remaining, 284_000, 1_000
+    fly(c, 0.05)
+    first = closed(c.w)
+    assert first.infowave_decode_heat_mj > 0
+    fly(c, 0.05)
+    second = closed(c.w)
+
+    assert second.infowave_decode_heat_mj + second.infowave_decode_radiation_mj >
+             first.infowave_decode_heat_mj + first.infowave_decode_radiation_mj
+
+    fly(c, (remaining - 100_001) / 1.0e6)
+    assert :decoding in observe(c.w).structures[id].status
+    fly(c, 0.000001)
     lamp = TestSupport.observe(c.w, [], box).structures[id]
     assert_receive {:canonical_delta, %{transaction: %{structures: %{^id => ^lamp}}}}, 5_000
     refute :decoding in lamp.status
     assert lamp.glow_w == 100
     assert lamp.rest == flash.rest
     t = closed(c.w)
+    assert t.infowave_decode_heat_mj + t.infowave_decode_radiation_mj == wave.decode_cost_mj
     assert t.infowave_decode_heat_j > 0 and t.infowave_decode_radiation_j > 0
     commit(c)
     assert closed(c.w).structure_light_mj == 50_000
@@ -221,7 +257,7 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
   test "传输中增厚实心墙，穿入后持续损耗直至耗尽", c do
     id = launch(c)
     {:ok, _} = World.apply_edits(c.w, for(x <- 48..52, do: {{x, 2, 0}, 11}))
-    fly(c, 0.15)
+    fly(c, 0.01)
     assert :transmitting in observe(c.w).structures[id].status
     assert closed(c.w).infowave_prop_radiation_j > 90_000
     fly(c, 0.1)
@@ -232,7 +268,7 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
   test "失锚跨过原落点继续衰减", c do
     id = launch(c)
     {:ok, _} = World.apply_edits(c.w, [{@target, 0}])
-    fly(c, 0.6)
+    fly(c, 0.05)
     assert :transmitting in observe(c.w).structures[id].status
     assert elem(observe(c.w).structures[id].rest, 0) > 66
     before = closed(c.w)
@@ -245,30 +281,45 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
       World.author_regions(c.w, [%{holder: {:character, 2002}, min: {66, 0}, max: {66, 0}}])
 
     launch(c)
-    fly(c, 0.6)
+    fly(c, 0.05)
     assert observe(c.w).structures == %{}
     t = closed(c.w)
     assert t.anima_radiated_mj == t.structure_created_mj
   end
 
-  test "显式低装载在空气中途中耗尽", c do
+  test "显式低装载失锚后在空气中途中耗尽", c do
+    :ok = GenServer.call(c.a.player, {:pose, {36.0, 2.5, 0.5}, {36.0, 1.0, 0.5}})
     launch(c, 1360)
-    fly(c, 0.55)
+    {:ok, _} = World.apply_edits(c.w, [{@target, 0}])
+    fly(c, 0.1)
     assert observe(c.w).structures == %{}
     assert closed(c.w).structure_stored_mj == 0
   end
 
   test "到达后解码余量不足，释放且不点亮", c do
-    id = launch(c, 2500)
-    fly(c, 0.6)
+    id = launch(c, 1360)
+    fly(c, 0.05)
     assert :decoding in observe(c.w).structures[id].status
-    fly(c, 0.3)
+    wave = World.Structures.all(:sys.get_state(c.w))[id].body.infowave
+    previous = Logger.level()
+    Logger.configure(level: :info)
+    on_exit(fn -> Logger.configure(level: previous) end)
+    log = ExUnit.CaptureLog.capture_log([level: :info], fn -> fly(c, 0.05) end)
+
+    assert MmoContracts.ServerTime.server_us(:sys.get_state(c.w).server_clock) <
+             wave.decode_end_us
+
     assert observe(c.w).structures == %{}
     t = closed(c.w)
     assert t.structure_stored_mj == 0 and t.infowave_decode_heat_j > 0
+    paid = t.infowave_decode_heat_mj + t.infowave_decode_radiation_mj
+    assert paid < wave.decode_cost_mj
+    assert log =~ "voxel_infowave_end sid=#{inspect(id)}"
+    assert log =~ "decode_cost_mj=#{wave.decode_cost_mj}"
+    assert log =~ " paid_mj=#{paid} medium=air field_windows_us=[]"
   end
 
-  for {phase, time} <- [transmitting: 0.1, decoding: 0.6] do
+  for {phase, time} <- [transmitting: 0.01, decoding: 0.05] do
     test "冷启散解 #{phase}，只释放一次", c do
       id = launch(c)
       fly(c, unquote(time))
@@ -280,6 +331,31 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
       w = start_world(c.root, c.clock)
       assert observe(w).structures == %{}
       assert closed(w).structure_stored_mj == 0
+    end
+  end
+
+  for phase <- [:transmitting, :decoding] do
+    test "旧目录 #{phase} 临时记录冷启仅散解", c do
+      id = launch(c)
+      if unquote(phase) == :decoding, do: fly(c, 0.05)
+      st = :sys.get_state(c.w)
+      t = World.Structures.persisted_thermal(st.thermal)
+      # 只在脱机副本还原旧版字段，不写入运行中的 World。
+      legacy =
+        update_in(
+          t.structures[id].body.infowave,
+          &(&1 |> Map.delete(:launch_load_mj) |> Map.put(:speed, 40.0))
+        )
+
+      restored = World.Structures.restore(%{st | thermal: legacy})
+      entry = World.Structures.all(restored)[id]
+      refute Map.has_key?(entry.body.infowave, :launch_load_mj)
+      {next, tx} = World.Structures.advance_infowave(restored, entry, :restored)
+      assert World.Structures.all(next) == %{}
+      assert Map.get(tx, :bursts, %{}) == %{}
+
+      assert next.thermal.anima_radiated_mj ==
+               Map.get(t, :anima_radiated_mj, 0) + entry.structure.e_op_mj
     end
   end
 
@@ -296,16 +372,20 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
       subscribe(c.w, @box)
       id = launch(c)
       if unquote(cause) == :offset, do: protect(c.w, 65)
-      fly(c, 0.6)
+      fly(c, 0.05)
 
       if unquote(cause) in [:lost, :ownership] do
         assert :decoding in observe(c.w).structures[id].status
+        fly(c, 0.05)
+        before = closed(c.w)
+        assert before.infowave_decode_heat_mj > 0
 
         if unquote(cause) == :lost,
           do: World.apply_edits(c.w, [{@target, 0}]),
           else: protect(c.w, 66)
 
-        fly(c, 0.3)
+        fly(c, 0.05)
+        assert closed(c.w).infowave_decode_heat_mj == before.infowave_decode_heat_mj
       end
 
       assert_receive {:canonical_delta,
@@ -338,8 +418,8 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
         fly(c, 0.25)
       else
         World.apply_edits(c.w, [{@target, 0}])
-        fly(c, 0.6)
-        fly(c, 1.53)
+        fly(c, 0.05)
+        fly(c, 0.1)
         assert elem(observe(c.w).structures[id].rest, 0) >= 129
       end
 
@@ -354,9 +434,9 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     :ok = GenServer.call(c.a.player, {:pose, {36.0, 2.5, 0.5}, {36.0, 1.0, 0.5}})
     subscribe(c.w, @box)
     id = launch(c, nil, "remote_explosion")
-    fly(c, 0.75)
+    fly(c, 0.05)
     assert :decoding in observe(c.w).structures[id].status
-    fly(c, 0.25)
+    fly(c, 0.35)
     commit(c)
     assert observe(c.w).structures[id]
     commit(c)
@@ -415,7 +495,7 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
 
   test "解码外侧采样缺页明确散解，不写回运行中的 World", c do
     id = launch(c)
-    fly(c, 0.6)
+    fly(c, 0.05)
     state = :sys.get_state(c.w)
 
     state = %{
@@ -436,20 +516,198 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
            end) =~ "read_error=:missing"
   end
 
+  test "高速穿越两端邻域外的灯，双向互扰仅在首个热拍入账", c do
+    id = launch(c)
+    st = :sys.get_state(c.w)
+
+    baseline =
+      World.Projectiles.accept(st, [
+        {id, 0.0, {:sample, 0.05, nil, nil, st.thermal.structures[id].body.t0_us + 50_000}}
+      ])
+
+    lamp = fn cid, x ->
+      b = make_actor(cid, x)
+      {:ok, _} = World.send_caster_state(c.w, cid, 0, {self(), b.identity})
+      TestSupport.MagicWorld.build(c, b, "lamp", {1.0, 0.0, 0.0})
+    end
+
+    near = lamp.(2002, 54.0)
+    far = lamp.(3003, 31.0)
+    fly(c, 0.05)
+    assert energy(c.w)[id] < baseline.thermal.structures[id].structure.e_op_mj
+    commit(c)
+    closed(c.w)
+    first = energy(c.w)
+    assert first[near] < first[far]
+
+    for key <- [id, near],
+        do: assert(World.Structures.all(:sys.get_state(c.w))[key].structure.debt_int_micro == 0)
+
+    commit(c)
+    second = energy(c.w)
+    assert_in_delta first[near] - second[near], first[far] - second[far], 1
+  end
+
+  test "过境后在邻域内解码，同一波包只占一个邻居名额", c do
+    b = make_actor(2002, 64.0)
+    {:ok, _} = World.send_caster_state(c.w, b.cid, 0, {self(), b.identity})
+    sid = TestSupport.MagicWorld.build(c, b, "lamp", {1.0, 0.0, 0.0})
+    commit(c)
+    Agent.update(c.clock, &(&1 + 450_000))
+    launch(c)
+    fly(c, 0.05)
+    st = :sys.get_state(c.w)
+    entries = World.Structures.all(st)
+
+    index =
+      World.Structures.neighbor_index(entries, c.catalog) |> Map.put(:passages, st.wave_passages)
+
+    [neighbor] = World.Structures.neighbors_of(index, sid, entries[sid].body.rest, c.catalog)
+    # 过境 2.001775 J，解码停留 13.583 ms，等效 379.254405 W。
+    assert_in_delta neighbor.leak_w, 14.306375, 0.001
+  end
+
+  test "墙内死亡后不再干扰晚出生的同批波包，交换提交顺序仍成立", c do
+    first = launch(c)
+    {:ok, _} = World.apply_edits(c.w, for(x <- 48..52, do: {{x, 2, 0}, 11}))
+    Agent.update(c.clock, &(&1 + 20_000))
+    b = make_actor(2002, 55.5)
+    {:ok, _} = World.send_caster_state(c.w, b.cid, 0, {self(), b.identity})
+    second = launch(%{c | a: b})
+    st = :sys.get_state(c.w)
+    now = st.thermal.structures[first].body.t0_us + 50_000
+
+    batch = [
+      {first, 0.0, {:sample, 0.05, nil, nil, now}},
+      {second, 0.0, {:sample, 0.03, nil, nil, now}}
+    ]
+
+    for order <- [batch, Enum.reverse(batch)] do
+      next = World.Projectiles.accept(st, order)
+      refute next.thermal.structures[first]
+      assert next.thermal.structures[second].structure.e_op_mj == 92_416_281
+    end
+  end
+
+  @tag extra_cells: [{{94, 2, 0}, 11}]
+  test "失锚续飞段也会干扰同向晚发波包", c do
+    first = launch(c)
+    {:ok, _} = World.apply_edits(c.w, [{@target, 0}])
+    Agent.update(c.clock, &(&1 + 47_500))
+    b = make_actor(2002, 72.0)
+    {:ok, _} = World.send_caster_state(c.w, b.cid, 0, {self(), b.identity})
+
+    second =
+      transmit(%{c | a: b}, Enum.find(c.catalog.presets, &(&1.id == "remote_lamp")).program, 94)
+
+    st = :sys.get_state(c.w)
+    now = st.thermal.structures[first].body.t0_us + 80_000
+    late = {second, 0.0, {:sample, 0.0325, nil, nil, now}}
+    alone = World.Projectiles.accept(st, [late])
+    both = World.Projectiles.accept(st, [late, {first, 0.0, {:sample, 0.08, nil, nil, now}}])
+    assert both.thermal.structures[first].body.infowave.anchor_lost
+
+    assert both.thermal.structures[second].structure.e_op_mj <
+             alone.thermal.structures[second].structure.e_op_mj
+  end
+
+  test "同批先落地的爆裂以解码功率干扰晚发灯，逆序与分拍一致", c do
+    first = launch(c, nil, "remote_explosion")
+    Agent.update(c.clock, &(&1 + 40_000))
+    b = make_actor(2002, 62.0)
+    {:ok, _} = World.send_caster_state(c.w, b.cid, 0, {self(), b.identity})
+    second = launch(%{c | a: b})
+    st = :sys.get_state(c.w)
+    now = st.thermal.structures[first].body.t0_us + 50_000
+    a = {first, 0.0, {:sample, 0.05, nil, nil, now}}
+    lamp = {second, 0.0, {:sample, 0.01, nil, nil, now}}
+
+    project = fn state, results ->
+      next = World.Projectiles.accept(state, results)
+      w = next.thermal.structures[second].body.infowave
+      {w.maint_mj, w.decode_end_us - w.decode_start_us, w.decode_cost_mj}
+    end
+
+    prepared =
+      World.Projectiles.accept(st, [{first, 0.0, {:sample, 0.04, nil, nil, now - 10_000}}])
+
+    assert project.(st, [lamp]) == {2_209, 256_797, 2_634_421}
+    split = project.(prepared, [{first, :decoding, {:decode, now}}, lamp])
+    assert split == {7_833, 457_605, 4_352_179}
+    assert project.(st, [a, lamp]) == split
+    assert project.(st, [lamp, a]) == split
+  end
+
+  test "解码成功至批末的运行功率干扰晚发灯，同批正逆序与显现处分拍一致", c do
+    first = launch(c, nil, "remote_explosion")
+    for _ <- 1..6, do: fly(c, 0.05)
+    Agent.update(c.clock, &(&1 + 40_000))
+    b = make_actor(2002, 62.0)
+    {:ok, _} = World.send_caster_state(c.w, b.cid, 0, {self(), b.identity})
+    second = launch(%{c | a: b})
+    st = :sys.get_state(c.w)
+    body = st.thermal.structures[first].body
+    finish = body.t0_us + 331_967
+    now = body.t0_us + 350_000
+    assert body.infowave.decode_end_us == finish
+    assert st.thermal.structures[second].body.t0_us == body.t0_us + 340_000
+    decode = {first, :decoding, {:decode, now}}
+    lamp = {second, 0.0, {:sample, 0.01, nil, nil, now}}
+
+    project = fn state, results ->
+      next = World.Projectiles.accept(state, results)
+      assert next.thermal.structures[first].body.t0_us == finish
+      w = next.thermal.structures[second].body.infowave
+      {w.maint_mj, w.decode_end_us - w.decode_start_us, w.decode_cost_mj}
+    end
+
+    active = World.Projectiles.accept(st, [{first, :decoding, {:decode, finish}}])
+    split = project.(active, [lamp])
+    assert split == {7_813, 457_098, 4_347_707}
+    assert project.(st, [decode, lamp]) == split
+    assert project.(st, [lamp, decode]) == split
+  end
+
+  test "解码包在场边界耗尽，后发灯不再受到该包干扰", c do
+    first = launch(c, 1360)
+    fly(c, 0.05)
+    Agent.update(c.clock, &(&1 + 50_000))
+    disrupt(c, 65.35)
+    Agent.update(c.clock, &(&1 + 5_000))
+    b = make_actor(3003, 62.0)
+    {:ok, _} = World.send_caster_state(c.w, b.cid, 0, {self(), b.identity})
+    second = launch(%{c | a: b})
+    st = :sys.get_state(c.w)
+    now = st.thermal.structures[first].body.t0_us + 115_000
+    lamp = {second, 0.0, {:sample, 0.01, nil, nil, now}}
+    expired = World.Projectiles.accept(st, [{first, :decoding, {:decode, now - 15_000}}])
+    refute expired.thermal.structures[first]
+    split = World.Projectiles.accept(expired, [lamp])
+    together = World.Projectiles.accept(st, [lamp, {first, :decoding, {:decode, now}}])
+    refute together.thermal.structures[first]
+
+    assert together.thermal.structures[second].body.infowave ==
+             split.thermal.structures[second].body.infowave
+  end
+
   test "同批同位波包共享步进前邻域", c do
     id = launch(c)
+    st = :sys.get_state(c.w)
+    now = st.thermal.structures[id].body.t0_us + 50_000
+    alone = World.Projectiles.accept(st, [{id, 0.0, {:sample, 0.05, nil, nil, now}}])
     b = make_actor(2002)
     {:ok, _} = World.send_caster_state(c.w, b.cid, 0, {self(), b.identity})
     other = launch(%{c | a: b})
-    fly(c, 0.1)
+    fly(c, 0.05)
     values = energy(c.w)
     assert values[id] == values[other]
+    assert values[id] < alone.thermal.structures[id].structure.e_op_mj
   end
 
   @tag backend: Wild
   test "主权野外抵达后出发地变为飞地，停火阻止显现", c do
     id = launch(%{c | a: make_actor(@cid, 43.5, :sovereignty)})
-    fly(c, 0.6)
+    fly(c, 0.05)
     assert :decoding in observe(c.w).structures[id].status
 
     assert {:ok, _} =
@@ -463,7 +721,7 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
   test "解码中途新生的干预场仅计出生后的 50 ms", c do
     alias VoxelRegion.Magic.Structure
     id = launch(c)
-    fly(c, 0.6)
+    fly(c, 0.05)
     sid = disrupt(c, 65.35)
     all = World.Structures.all(:sys.get_state(c.w))
     s = all[id].structure
@@ -474,11 +732,24 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     inputs = %{
       medium: :air,
       temperature_k: 293.15,
-      fields: [%{env: field.env, seconds: 0.05, start_s: 0.05375, end_s: 0.10375}],
-      neighbors: [%{distance_m: 0.0, leak_w: Structure.running_loss_w(e, e.e_op_mj, c.catalog)}]
+      fields: [%{env: field.env, seconds: 0.05, start_s: 0.013583, end_s: 0.063583}],
+      neighbors: [
+        %{
+          distance_m: 0.0,
+          leak_w: Structure.running_loss_w(e, e.e_op_mj, c.catalog) * 50_000 / 63_583
+        }
+      ]
     }
 
-    {expected, _} = Structure.step_decode_interval(s, inputs, 0.10375, c.catalog)
+    {expected, _} =
+      Structure.step_decode_interval(
+        s,
+        inputs,
+        all[id].body.infowave,
+        all[id].body.t0_us + 100_000,
+        c.catalog
+      )
+
     fly(c, 0.05)
     entry = World.Structures.all(:sys.get_state(c.w))[id]
     assert expected.debt_int_micro > 0
@@ -509,7 +780,7 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
       bytes
       |> :binary.replace(<<27::16, 0x24B0::16>>, <<27::16, load::16>>)
       |> :binary.replace(<<1, 11::16>>, <<0>>)
-      |> :binary.replace(<<1, 31::16, 40000::16, 1>>, <<0>>)
+      |> :binary.replace(<<1, 31::16, 1>>, <<0>>)
 
     TestSupport.MagicWorld.build(c, b, local, {1.0, 0.0, 0.0})
   end
@@ -551,7 +822,7 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
       c = %{c | a: make_actor(@cid, 43.5, :sovereignty)}
       subscribe(c.w, @box)
       id = launch(c, nil, "remote_explosion")
-      fly(c, 0.55)
+      fly(c, 0.05)
       assert :decoding in observe(c.w).structures[id].status
 
       case unquote(cause) do
@@ -628,7 +899,7 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     batch = for key <- [sid, id], do: {key, 0.0, {:sample, 0.05, nil, nil, now}}
     next = World.Projectiles.accept(st, batch)
     refute next.thermal.structures[sid]
-    assert next.thermal.structures[id].body.flight.age_s == 0.05
+    assert next.thermal.structures[id].body.infowave.decode_start_us < now
     assert Map.get(next.thermal, :projectile_absorbed_mj, 0) == 0
   end
 
@@ -642,18 +913,18 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
       |> :binary.replace(<<7::16, 0>>, <<7::16, 1, 11::16>>)
       |> :binary.replace(
         <<27::16, 0x21F4::16, 0>>,
-        <<27::16, 0x23E8::16, 1, 31::16, 40000::16, 1>>
+        <<27::16, 0x23E8::16, 1, 31::16, 1>>
       )
 
     sid = transmit(%{c | a: b}, shield)
-    fly(c, 0.6)
+    fly(c, 0.15)
     assert :decoding in observe(c.w).structures[sid].status
     sid
   end
 
   test "同批解码盾与炽热投掷互换顺序均不截流", c do
     sid = decoding_shield(c)
-    Agent.update(c.clock, &(&1 + 150_000))
+    Agent.update(c.clock, &(&1 + 250_000))
     :ok = GenServer.call(c.a.player, {:pose, {63.5, 2.5, 0.5}, {63.5, 1.0, 0.5}})
     id = TestSupport.MagicWorld.build(c, c.a, "hot_throw", {1.0, 0.0, 0.0})
     Agent.update(c.clock, &(&1 + 100_000))
@@ -691,7 +962,7 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
   for {x, low, delay} <- [{50.1, 0, 40_000}, {52.5, 51.5, 0}] do
     test "仅在球内且盾已出生并有权时截流 x=#{x}", c do
       id = launch(c)
-      fly(c, 0.15)
+      fly(c, 0.01)
 
       wave = World.Structures.all(:sys.get_state(c.w))[id]
       assert_in_delta elem(World.Structures.position(wave), 0), 50, 0.001

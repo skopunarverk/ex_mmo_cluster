@@ -29,7 +29,7 @@ defmodule WorldServer.CreativeTradeTest do
     assert {:ok, _} = CreativeTrade.set_spell_listing(601, id, true, 0)
 
     assert {:ok, %{name: "炎"}} =
-             CreativeTrade.buy_spell_recipe(602, 601, id, 0, purchase_id: "free", spell_name: "炎")
+             CreativeTrade.buy_spell_recipe(602, 601, id, 0, purchase_id: "free", spell_name: "炎", expected_digest: <<0::256>>)
 
     {:ok, _} = CharacterSpells.update(601, id, "火", <<1>>, <<1::256>>)
     assert {:ok, %{listed_for_sale: false}} = CreativeTrade.spell_listing(601, id)

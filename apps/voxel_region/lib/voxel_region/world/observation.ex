@@ -191,8 +191,16 @@ defmodule VoxelRegion.World.Observation do
           do: {cell, Map.take(source, [:remaining_j, :power_w])}
 
     ledger = Map.put(ledger, :sources, sources)
-    ledger = for {mj, j} <- [infowave_prop_radiation_mj: :infowave_prop_radiation_j, infowave_decode_heat_mj: :infowave_decode_heat_j, infowave_decode_radiation_mj: :infowave_decode_radiation_j],
-      Map.has_key?(thermal, mj), into: ledger, do: {j, thermal[mj] / 1000}
+    ledger =
+      for {mj, j} <- [
+            infowave_prop_radiation_mj: :infowave_prop_radiation_j,
+            infowave_decode_heat_mj: :infowave_decode_heat_j,
+            infowave_decode_radiation_mj: :infowave_decode_radiation_j
+          ],
+          Map.has_key?(thermal, mj),
+          reduce: ledger do
+        acc -> acc |> Map.put(mj, thermal[mj]) |> Map.put(j, thermal[mj] / 1000)
+      end
 
     # 结构账（魔法 v2 切片 4c，决策稿 §4.2 按去向记的整数 mJ 科目）与存量快照：闭合式
     # created + heat_in + feed + gravity_work = light + anima_radiated + leak_heat + released + body + mech_work + stored（+ 内核舍入残差另列 rounding_mj）。

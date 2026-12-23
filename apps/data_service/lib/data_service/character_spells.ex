@@ -318,7 +318,49 @@ defmodule DataService.CharacterSpells do
     end
   end
 
-  @doc "按购买号重放，双方法术书、账本和收据在同一事务内交割。"
+  @doc """
+  单遍转换离线导出的抄本行（含 id、listed_for_sale 和 sale_price）。不调用 Repo。
+  仅 active 是迁移后的活动书，保留原主键。待确认与拒绝原稿单独归档，不占用活动书容量和名称。
+  内容或摘要变更沿用 update/5 的撤单语义。下架清单只记原先在售的 id，所有清单保持输入顺序。
+  """
+  def migrate_catalog_records(rows, convert) do
+    initial = %{active: [], migrated: [], review_required: [], rejected: [], delisted_ids: []}
+
+    rows
+    |> Enum.reduce(initial, fn row, acc ->
+      case convert.(row) do
+        :unchanged ->
+          %{acc | active: [row | acc.active]}
+
+        result ->
+          ids = if row.listed_for_sale, do: [row.id | acc.delisted_ids], else: acc.delisted_ids
+          acc = %{acc | delisted_ids: ids}
+          original = %{row | listed_for_sale: false, sale_price: 0}
+
+          case result do
+            {:ok, change} ->
+              migrated = %{original | program: change.program, catalog_digest: change.catalog_digest}
+              audit = Map.merge(migrated, %{action: change.action, old_digest: row.catalog_digest})
+              %{acc | active: [migrated | acc.active], migrated: [audit | acc.migrated]}
+
+            {:review_required, review} ->
+              %{acc | review_required: [Map.put(original, :review, review) | acc.review_required]}
+
+            {:reject, reason} ->
+              %{acc | rejected: [Map.put(original, :reason, reason) | acc.rejected]}
+          end
+      end
+    end)
+    |> Map.new(fn {key, entries} -> {key, Enum.reverse(entries)} end)
+  end
+
+  @doc "核对已锁定的卖方报价与当前场景目录，必须先于扣款。"
+  def check_listing(false, _, _, _, _), do: {:error, :spell_not_listed}
+  def check_listing(true, actual, _, price, _) when actual != price, do: {:error, :price_changed}
+  def check_listing(true, _, digest, _, digest), do: :ok
+  def check_listing(true, _, _, _, _), do: {:error, :obsolete_catalog}
+
+  @doc "按购买号重放，双方法术书、账本和收据在同一事务内交割。新单须提供当前 World 的 expected_digest。"
   def buy_listed_spell(buyer, seller, id, price, key, opts \\ []) do
     cond do
       buyer == seller ->
@@ -330,6 +372,9 @@ defmodule DataService.CharacterSpells do
       not is_binary(key) or key == "" or buyer not in 1..@bigint_max or
           seller not in 1..@bigint_max ->
         {:error, :invalid_purchase}
+
+      not match?(<<_::256>>, opts[:expected_digest]) ->
+        {:error, :magic_unavailable}
 
       true ->
         repo = Keyword.get(opts, :repo, Repo)
@@ -370,13 +415,12 @@ defmodule DataService.CharacterSpells do
       [] ->
         repo.rollback(:not_found)
 
-      [[_, _, _, _, false, _]] ->
-        repo.rollback(:spell_not_listed)
+      [[_, original, program, digest, listed, actual]] ->
+        case check_listing(listed, actual, digest, price, opts[:expected_digest]) do
+          :ok -> :ok
+          {:error, reason} -> repo.rollback(reason)
+        end
 
-      [[_, _, _, _, true, actual]] when actual != price ->
-        repo.rollback(:price_changed)
-
-      [[_, original, program, digest, true, ^price]] ->
         name =
           case Keyword.get(opts, :spell_name, "") do
             "" ->

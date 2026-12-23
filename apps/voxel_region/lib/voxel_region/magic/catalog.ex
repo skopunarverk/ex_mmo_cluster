@@ -1,6 +1,6 @@
 defmodule VoxelRegion.Magic.Catalog do
   @moduledoc """
-  全局系统功能（魔法）：魔法目录 v5/v6——施法者常数、上限、构造与运行期参数、配额与符号清单的唯一服务端读取入口。
+  全局系统功能（魔法）：魔法目录 v5/v6/v7——施法者常数、上限、构造与运行期参数、配额与符号清单的唯一服务端读取入口。
 
   schema 见 `docs/10-active/magic/2026-11-19-catalog-v5-schema.md`（符号组合魔法 v2，切片 0a）。
   唯一作者源是本仓 `apps/voxel_region/priv/magic/<sha256>.json`（不可变、按内容寻址，切片 3 决策 P9）：
@@ -152,7 +152,7 @@ defmodule VoxelRegion.Magic.Catalog do
     ]
   end
 
-  @typedoc "目录 v5/v6 的已校验值；字段含义见 schema 文档。"
+  @typedoc "目录 v5/v6/v7 的已校验值；字段含义见 schema 文档。"
   @type t :: %__MODULE__{}
   defstruct [
     :digest,
@@ -251,12 +251,14 @@ defmodule VoxelRegion.Magic.Catalog do
     leak_heat_fraction release_heat_fraction thermal_sleep_delta_k thermal_sleep_power_w quote_life_slices
     scratch_unit_step scratch_precision_step)a
 
-  @published_digest "b5e443d0017cc20216fc5b585e8ae32c69389f24a946f804ce27707f52bded05"
+  @v6_digest "b5e443d0017cc20216fc5b585e8ae32c69389f24a946f804ce27707f52bded05"
+  @v7_digest "879e4f6d036a5621c2e0f35138495a3dbed1295daf2557276ff589633aafa7c2"
+  @published_digest @v7_digest
 
-  @doc "当前正式发布目录（v6）的 sha256 十六进制摘要。"
+  @doc "当前正式发布目录（v7）的 sha256 十六进制摘要。"
   def published_digest, do: @published_digest
 
-  @doc "当前正式发布目录（v6）的文件路径。"
+  @doc "当前正式发布目录（v7）的文件路径。"
   def published_path do
     app_path = Application.app_dir(:voxel_region, "priv/magic/#{@published_digest}.json")
 
@@ -265,25 +267,51 @@ defmodule VoxelRegion.Magic.Catalog do
       else: Path.expand("../../../priv/magic/#{@published_digest}.json", __DIR__)
   end
 
+  @doc "离线迁移固定来源和目标，不随以后的发布版本漂移。"
+  def migration_digests, do: {@v6_digest, @v7_digest}
+
+  @doc "只提取指定旧发布物的 IR 规则，不产生可启动 World 的目录。"
+  def migration_rules_v6!(bytes) do
+    unless :crypto.hash(:sha256, bytes) == Base.decode16!(@v6_digest, case: :lower),
+      do: raise(ArgumentError, "magic catalog v6: 迁移源摘要不匹配")
+
+    data = Jason.decode!(bytes)
+
+    %{
+      limits: limits!(data["limits"]),
+      symbols: symbols!(data["symbols"], 6),
+      group_requires_all: tags!(data["group_signature"]["requires_all"], "group_signature.requires_all"),
+      signals: signals!(data["signals"]),
+      knobs: knobs!(data["knobs"])
+    }
+  end
+
   @doc "读取并校验已发布目录文件；返回带 digest 的不可变值。"
   def load(path), do: decode(File.read!(path))
 
   @doc """
-  目录字节 → `%Catalog{}`；字节即发布物，digest 取其 sha256。接受版本 5 与版本 6，其余版本与任何不合规都抛出
+  目录字节 → `%Catalog{}`；字节即发布物，digest 取其 sha256。接受版本 5 与统一端口目录，其余版本与任何不合规都抛出
   `ArgumentError`（消息带字段路径）。
   """
   def decode(bytes) do
     data = Jason.decode!(bytes)
 
+    decode_version(bytes, data)
+  end
+
+  defp decode_version(bytes, data) do
     case data["version"] do
       5 -> decode_v5(bytes, data)
-      6 -> decode_v6(bytes, data)
-      other -> fail!("version", "只接受 5 或 6，收到 #{inspect(other)}")
+      v when v in [6, 7] -> decode_ports(bytes, data, v)
+      other -> fail!("version", "只接受 5、6 或 7，收到 #{inspect(other)}")
     end
+  catch
+    {:invalid_catalog, at, reason} ->
+      raise ArgumentError, "magic catalog v#{inspect(data["version"])}: #{at}: #{reason}"
   end
 
   # ---------------------------------------------------------------------------
-  # 版本 5 与版本 6
+  # 版本 5 与统一端口目录
   # ---------------------------------------------------------------------------
 
   defp decode_v5(bytes, data) do
@@ -297,9 +325,9 @@ defmodule VoxelRegion.Magic.Catalog do
     %{catalog | presets: presets!(list!(data, "presets"), catalog)}
   end
 
-  defp decode_v6(bytes, data) do
+  defp decode_ports(bytes, data, version) do
     known!(data, @top_fields_v6, "目录")
-    symbols = symbols!(list!(data, "symbols"), 6)
+    symbols = symbols!(list!(data, "symbols"), version)
     retired = retired!(list!(data, "retired_symbols"), symbols)
     reserved = reserved!(list!(data, "reserved_symbols"), symbols, retired)
     signals = signals!(list!(data, "signals"))
@@ -307,7 +335,7 @@ defmodule VoxelRegion.Magic.Catalog do
     rate_modulation = rate_modulation!(object!(data, "rate_modulation"))
 
     catalog =
-      build_catalog(bytes, data, 6, symbols, reserved, retired, signals, knobs, rate_modulation)
+      build_catalog(bytes, data, version, symbols, reserved, retired, signals, knobs, rate_modulation)
 
     if match?(%Symbol{id: "feed.chain"}, symbols[28]) do
       length = Enum.find(symbols[28].params, &(&1.name == "length_m"))
@@ -463,15 +491,26 @@ defmodule VoxelRegion.Magic.Catalog do
   end
 
   defp infowave!(data, symbols, version) do
-    if Enum.any?(symbols, fn {_, s} -> s.id == "move.transmit" end) do
-      check!(version == 6, "infowave", "传输须使用目录 v6")
+    if transmit = Enum.find(Map.values(symbols), &(&1.id == "move.transmit")) do
+      check!(version == 7, "infowave", "传输须使用目录 v7")
+
+      check!(
+        match?(
+          %Symbol{index: 31, params: [%{name: "compactness", class: :enum8, enum: modes}]}
+          when modes == %{1 => "standard", 2 => "compact"},
+          transmit
+        ),
+        "move.transmit",
+        "下标 31 只接受标准或紧凑模式"
+      )
+
       wave = object!(data, "infowave")
       pairs = ~w(compact_run_factor decode_duration_s decode_rad)a
 
       attenuation =
         numbers!(
           wave,
-          ~w(air_atten_per_m liquid_atten_per_m solid_atten_per_m)a,
+          ~w(speed_mps air_atten_per_m liquid_atten_per_m solid_atten_per_m)a,
           "infowave",
           Enum.map(pairs, &Atom.to_string/1)
         )
@@ -489,7 +528,12 @@ defmodule VoxelRegion.Magic.Catalog do
         Map.put(acc, key, List.to_tuple(values))
       end)
     else
-      check!(not Map.has_key?(data, "infowave"), "infowave", "未发布 move.transmit 时不得提供 infowave 段")
+      check!(
+        version != 7 and not Map.has_key?(data, "infowave"),
+        "infowave",
+        "未发布 move.transmit 时不得提供 infowave 段"
+      )
+
       nil
     end
   end
@@ -1232,7 +1276,7 @@ defmodule VoxelRegion.Magic.Catalog do
   defp check!(true, _at, _reason), do: :ok
   defp check!(_, at, reason), do: fail!(at, reason)
 
-  defp fail!(at, reason), do: raise(ArgumentError, "magic catalog v5: #{at}: #{reason}")
+  defp fail!(at, reason), do: throw({:invalid_catalog, at, reason})
 
   defp pose?(p),
     do:

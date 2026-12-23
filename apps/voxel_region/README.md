@@ -124,3 +124,9 @@ World 在 `handle_call` 入口对每个请求调用 `Access.admit/1`：消息未
 - `floating_island_f4_f6_test` 以协议 `Codec.restamp_payload/4` 的 VXRE、VXRF 边界拒绝跨域重标。`prefab_test` 通过 [Enum.uniq/1](https://hexdocs.pm/elixir/Enum.html#uniq/1) 保留首次出现顺序，根锚、Fine 锚和实际占用合并后每个宏格只校验一次。混合件按裁决范围拆卸，付费回收用真实角色放置。
 - `protection_identity_test` 与 `climate_zone_world_test` 保留 1b2a10c8、d6695e86 的原始散列。d3452ed0 开始，旧目录补齐默认物品后用有效字节标识属性行。先校验源 SHA、有效字节和每行身份，再仅还原行的源摘要。原来的温度、燃料、液量和热账投影逐位比较。
 - `world_test` 保留压实及重启前后的整包字节判定。L1 样本的两条路径曾把相同的 593854 字节正文压成 1322 和 2287 字节。[zlib 压缩参数](https://www.erlang.org/doc/apps/erts/zlib.html#deflateInit/6) 会影响输出。粗层统一用原生编码后比较预算，L0 与细节替换共用协议编码器，压缩流前缀只能为同一编码器提供预算下界。
+
+### InfoWave 快传和慢展开（目录 v7）
+
+按[统筹决策 §3](../../docs/10-active/cross-cutting/2026-12-23-unified-highspeed-and-infowave-design.md)保留 30 m 取点、空气衰减 0.008/m 与现行线协议。World 在发射时记录初始装载，抵达时冻结计划，按当前锚和权限推进并沉积。累计应付额用 [Elixir 整数除法](https://hexdocs.pm/elixir/Kernel.html#div/2) 实现非负数四舍五入，区间差在任意分段下都闭合。沿用 [PBRT §11.4 的网格 DDA](https://pbr-book.org/4ed/Volume_Scattering/Media) 和 Damage 的有序微格区间，按段中点读邻域。普通过境影响由 World 交下一热拍消费，与有权干预场分账。
+
+在本目录用 WSL 执行 `mix test --no-start test/magic_infowave{,_world}_test.exs test/magic_ir_test.exs --seed 0`。ExUnit 输出目录与纯值结算结果，独立 World 由测试时钟驱动，使用发布预设施法，核对阶段投影、挖锚终止、双向过境、区间实付与整数账。百米仅作纯值对照，未开放远距查询，不涉及数据库或客户端。

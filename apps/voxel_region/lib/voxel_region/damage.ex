@@ -582,13 +582,14 @@ defmodule VoxelRegion.Damage do
   end
 
   # Amanatides–Woo：各轴单调前进，格子不会重复。由格面直接求交，避免微格累加漂移漏掉页界端点。
-  defp traverse(origin, direction, range, width, state, at) when is_number(range) do
+  @doc "按指定网格边长（米）遍历射线，回调参数同 trace_intervals/5。"
+  def traverse(origin, direction, range, width, state, at) when is_number(range) do
     alias VoxelRegion.MechanismVector
     finish = MechanismVector.add(origin, MechanismVector.scale(direction, range))
     traverse(origin, direction, {range, finish}, width, state, at)
   end
 
-  defp traverse(origin, direction, {range, finish}, width, state, at) do
+  def traverse(origin, direction, {range, finish}, width, state, at) do
     cell = origin |> Tuple.to_list() |> Enum.map(&floor(&1 / width)) |> List.to_tuple()
 
     axes =

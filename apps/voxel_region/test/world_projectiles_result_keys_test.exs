@@ -125,6 +125,11 @@ defmodule VoxelRegion.WaveReleasePagesTest do
   alias VoxelRegion.Magic.Catalog
   alias VoxelRegion.TestSupport.MagicWorld
 
+  defmodule City do
+    @moduledoc "只测试：仅拒绝跨页外围格。"
+    def structure_permitted?(_, cell), do: cell != {71, 64}
+  end
+
   @tag :corridor_review
   test "远程爆裂跨页沉积在冷热两组产生相同热源" do
     root =
@@ -159,19 +164,25 @@ defmodule VoxelRegion.WaveReleasePagesTest do
     anchor = {72, 24, 63}
     neighbor = {71, 24, 64}
 
-    [cold, hot] =
-      for warm <- [false, true] do
+    [cold, hot, denied] =
+      for warm <- [false, true, :city] do
         clock = start_supervised!({Agent, fn -> 1_000_000_000 end}, id: make_ref())
-        c = %{root: Path.join(root, to_string(warm)), clock: clock}
+
+        c = %{
+          root: Path.join(root, to_string(warm)),
+          clock: clock,
+          backend: if(warm == :city, do: City)
+        }
+
         File.mkdir!(c.root)
         w = MagicWorld.start_world(c)
         {:ok, _} = World.apply_edits(w, [{anchor, 11}, {neighbor, 11}, {{44, 22, 54}, 11}])
         :ok = World.compact(w)
         stop_supervised!(:world)
         w = MagicWorld.start_world(c)
-        if warm, do: World.material_snapshot(w, [], [neighbor])
-        release(w, request)
-        assert World.Pages.resident?(:sys.get_state(w), {0, {1, 0, 1}}) == warm
+        if warm == true, do: World.material_snapshot(w, [], [neighbor])
+        release(w, request, if(warm == :city, do: :sovereignty))
+        assert World.Pages.resident?(:sys.get_state(w), {0, {1, 0, 1}}) == (warm == true)
 
         for _ <- 1..20 do
           Agent.update(clock, &(&1 + 50_000))
@@ -179,6 +190,7 @@ defmodule VoxelRegion.WaveReleasePagesTest do
           MagicWorld.await(fn -> TestSupport.projectiles_settled?(w) end)
         end
 
+        MagicWorld.closed(%{w: w})
         sources = :sys.get_state(w).thermal.sources
         stop_supervised!(:world)
         Map.new([anchor, neighbor], &{&1, get_in(sources, [&1, :remaining_j])})
@@ -186,15 +198,17 @@ defmodule VoxelRegion.WaveReleasePagesTest do
 
     assert is_number(hot[neighbor]) and hot[neighbor] > 0
     assert cold == hot
+    refute denied[neighbor]
+    assert denied[anchor] == hot[anchor]
   end
 
-  defp release(w, request) do
+  defp release(w, request, scope) do
     identity = make_ref()
     recipient = {self(), identity}
 
     actor = %{
       cid: 1001,
-      combat_scope: nil,
+      combat_scope: scope,
       gate: self(),
       identity: identity,
       player: self(),

@@ -1,10 +1,10 @@
 defmodule VoxelRegion.MagicV3PortsTest do
   @moduledoc """
-  只测试：魔法 v3 目录 v6、统一端口（`cond.read` / `resp.adjust`）、速率耦合（`cpl.rate`）纯值内核与展示预设。
+  只测试：魔法 v3 目录 v7、统一端口（`cond.read` / `resp.adjust`）、速率耦合（`cpl.rate`）纯值内核与展示预设。
 
   - 契约：`docs/10-active/magic/2026-11-28-magic-v3-p2-decision.md`（Catalog v6、18 个 retired 下标拒绝、
     v5 向后兼容、Signal/Knob 解码与签名、端口与速率计价、Structure 冷却/耗散/整数 mJ 闭合/wire 即时反映）。
-  - 夹具：正式发布的目录 v6（`Catalog.published_path/0`）与目录 v5（`0387b4aa….json`）；程序字节经真实
+  - 夹具：正式发布的目录 v7（`Catalog.published_path/0`）与目录 v5（`0387b4aa….json`）；程序字节经真实
     `Program.diagnose_ir/2` 解码，不绕过信任边界。
   """
   use ExUnit.Case, async: true
@@ -91,12 +91,12 @@ defmodule VoxelRegion.MagicV3PortsTest do
     )
   end
 
-  test "目录 v6 加载、digest 校验、0..68 连续无空洞，且 v5 目录保持向后兼容", c do
+  test "目录 v7 加载、digest 校验、0..68 连续无空洞，且 v5 目录保持向后兼容", c do
     assert c.v5.version == 5
     assert Base.encode16(c.v5.digest, case: :lower) == @v5_digest
     assert c.v5.retired == %{}
 
-    assert c.v6.version == 6
+    assert c.v6.version == 7
     assert Base.encode16(c.v6.digest, case: :lower) == @v6_digest
     assert map_size(c.v6.symbols) == 41
     assert map_size(c.v6.reserved) == 10
@@ -171,7 +171,7 @@ defmodule VoxelRegion.MagicV3PortsTest do
     end
   end
 
-  test "目录 v6 schema 校验：拒绝下标空洞、封存与预留冲突、旋钮冷却不足 200 cs", c do
+  test "目录 v7 schema 校验：拒绝下标空洞、封存与预留冲突、旋钮冷却不足 200 cs", c do
     gap = update_in(c.v6_data, ["retired_symbols"], &tl/1)
     assert_raise ArgumentError, ~r/reserved_symbols/, fn -> Catalog.decode(Jason.encode!(gap)) end
 

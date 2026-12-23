@@ -2,6 +2,15 @@ defmodule VoxelRegion.MagicInfoWaveTest do
   use ExUnit.Case, async: true
   alias VoxelRegion.Magic.{Catalog, Cost, Program, Signature, Structure}
 
+  @air %{temperature_k: 293.15, medium: :air, compactness: "standard"}
+
+  defp plan(initial, arrived, env, c) do
+    {:ok, wave} =
+      Structure.decode_plan(arrived, env, initial.e_op_mj + abs(initial.e_th_mj), 0, c)
+
+    wave
+  end
+
   @site %{
     ambient_k: 293.15,
     formation_distance_m: 0.0,
@@ -12,8 +21,13 @@ defmodule VoxelRegion.MagicInfoWaveTest do
   test "传输段严格随符号发布，拒绝非法系数与缺项" do
     data = Jason.decode!(File.read!(Catalog.published_path()))
 
+    assert_raise ArgumentError, ~r/magic catalog v7: infowave/, fn ->
+      Catalog.decode(Jason.encode!(Map.delete(data, "infowave")))
+    end
+
     for bad <- [
           Map.delete(data, "infowave"),
+          put_in(data, ["infowave", "speed_mps"], 0),
           put_in(data, ["infowave", "solid_atten_per_m"], 0),
           put_in(data, ["infowave", "compact_run_factor"], [1, 1.1]),
           put_in(data, ["infowave", "decode_rad"], [2])
@@ -71,7 +85,7 @@ defmodule VoxelRegion.MagicInfoWaveTest do
       s = Structure.new({1, 0}, group, q, 0)
 
       # 灯的 S=4、P=1、r=0.15m、装载 100kJ，标准解码 288J 调整加 2293.819J 维护。
-      if id == "remote_lamp", do: assert(Structure.decode_cost_mj(s, "standard", c) == 2_581_819)
+      if id == "remote_lamp", do: assert(plan(s, s, @air, c).decode_cost_mj == 2_581_819)
       assert s.e_op_mj == hd(group.energy).params["energy_mj"]
       env = %{temperature_k: 293.15, medium: :air, compactness: "standard"}
       {tx, out} = Structure.step_transmit(s, env, 0.1, 4.0, c)
@@ -82,15 +96,19 @@ defmodule VoxelRegion.MagicInfoWaveTest do
       assert tx.e_op_mj < s.e_op_mj - out.ledger.out.prop_radiation_mj
       assert out.ledger.out.light_mj == 0
 
-      assert Structure.decode_cost_mj(tx, "compact", c) >
-               Structure.decode_cost_mj(tx, "standard", c)
+      assert plan(s, tx, %{env | compactness: "compact"}, c).decode_cost_mj >
+               plan(s, tx, env, c).decode_cost_mj
 
       {compact, _} = Structure.step_transmit(s, %{env | compactness: "compact"}, 0.1, 4.0, c)
       assert compact.e_op_mj > tx.e_op_mj
       {wet, _} = Structure.step_transmit(s, %{env | medium: :liquid}, 0.1, 4.0, c)
       assert wet.e_op_mj < tx.e_op_mj
       {arrived, _} = Structure.step_transmit(tx, env, 0.65, 26.0, c)
-      {live, result} = Structure.settle_decode(%{arrived | last_tick: 6}, env, "standard", c)
+      w = plan(s, arrived, env, c)
+
+      {live, result} =
+        Structure.step_decode_interval(%{arrived | last_tick: 6}, env, w, w.decode_end_us, c)
+
       assert live.status == :running
       if id == "remote_dispel", do: assert(Structure.disruption_field(live, 0, 7, c) != nil)
 
@@ -109,12 +127,12 @@ defmodule VoxelRegion.MagicInfoWaveTest do
     test "完整签名拒绝非法传输 #{name}" do
       c = Catalog.load(Catalog.published_path())
       b = Enum.find(c.presets, &(&1.id == unquote(id))).program
-      tx = <<1, 31::16, 40000::16, 1>>
+      tx = <<1, 31::16, 1>>
       target = fn b -> :binary.replace(b, <<7::16, 0>>, <<7::16, 1, 11::16>>) end
 
       bad =
         case unquote(name) do
-          :fold -> :binary.replace(b, tx, <<2, 31::16, 40000::16, 1, 32::16, 0, 100::16>>)
+          :fold -> :binary.replace(b, tx, <<2, 31::16, 1, 32::16, 0, 100::16>>)
           :orphan -> :binary.replace(b, tx, <<0>>)
           :contact -> :binary.replace(b, tx <> <<0>>, tx <> <<1, 0, 1, 34::16, 1, 44::16, 0>>)
           :shield -> binary_part(target.(b), 0, byte_size(b)) <> tx <> <<0>>
@@ -155,7 +173,7 @@ defmodule VoxelRegion.MagicInfoWaveTest do
     body = %{
       rest: pos,
       origin: pos,
-      velocity: {40.0, 0.0, 0.0},
+      velocity: {600.0, 0.0, 0.0},
       flight: %{age_s: 0.0},
       infowave: %{mode: "standard"}
     }
@@ -169,6 +187,7 @@ defmodule VoxelRegion.MagicInfoWaveTest do
     [stationary] = Structures.neighbors_of(idx, 1, pos, c)
     [wave] = Structures.neighbors_of(idx, 2, pos, c)
     assert wave.leak_w == stationary.leak_w * 0.5
+    assert Structure.neighbor_leak_w(s, %{body | flight: nil}, c) == stationary.leak_w
   end
 
   test "整段和分段解码都只支付一次构型费和实际修复费" do
@@ -176,7 +195,8 @@ defmodule VoxelRegion.MagicInfoWaveTest do
     {:ok, p} = Program.diagnose_ir(Enum.find(c.presets, &(&1.id == "remote_lamp")).program, c)
     s = Structure.new({1, 0}, hd(p.groups), Cost.quote_structure(p, c, @site), 0)
     site = %{temperature_k: 293.15, medium: :air}
-    cost = Structure.decode_cost_mj(s, "standard", c)
+    w = plan(s, s, @air, c)
+    cost = w.decode_cost_mj
     # 常温空气、无欠账、未越线，每段按该段起始装载比修复。
     repair = fn entry, dt ->
       rate = Structure.disruption_rate(entry, Structure.load_ratio(entry), 1, c)
@@ -184,11 +204,91 @@ defmodule VoxelRegion.MagicInfoWaveTest do
       round(1000 * Structure.repair_unit_cost_j(entry, c) * rate * dt)
     end
 
-    {single, _} = Structure.settle_decode(s, site, "standard", c)
-    {mid, _} = Structure.step_decode_interval(s, site, 0.1, c)
-    {split, _} = Structure.settle_decode(mid, site, 0.15, cost, c)
+    {single, _} = Structure.step_decode_interval(s, site, w, 250_000, c)
+    {mid, _} = Structure.step_decode_interval(s, site, w, 100_000, c)
+
+    {split, _} =
+      Structure.step_decode_interval(mid, site, %{w | decode_sampled_us: 100_000}, 250_000, c)
 
     assert {s.e_op_mj - single.e_op_mj, s.e_op_mj - split.e_op_mj} ==
              {cost + repair.(s, 0.25), cost + repair.(s, 0.1) + repair.(mid, 0.15)}
+  end
+
+  test "抵达时相干折半且扰乱达修复上限四倍，标准展开由 250 ms 延至 1 s" do
+    c = Catalog.load(Catalog.published_path())
+    {:ok, p} = Program.diagnose_ir(Enum.find(c.presets, &(&1.id == "remote_lamp")).program, c)
+    s = Structure.new({1, 0}, hd(p.groups), Cost.quote_structure(p, c, @site), 0)
+
+    env =
+      4 * Structure.repair_cap(s, 0, c) /
+        Structure.disruption_rate(s, Structure.load_ratio(s), 1, c)
+
+    site = Map.put(@air, :fields, [%{env: env - 1}])
+    assert_in_delta plan(s, %{s | debt_micro: 500_000}, site, c).decode_end_us, 1_000_000, 1
+
+    assert {:error, :cannot_decode} =
+             Structure.decode_plan(%{s | e_op_mj: 0}, @air, s.e_op_mj, 0, c)
+  end
+
+  test "干预首段相干越线立即终止，不得靠余下 40 ms 偿债复活" do
+    c = Catalog.load(Catalog.published_path())
+    {:ok, p} = Program.diagnose_ir(Enum.find(c.presets, &(&1.id == "remote_lamp")).program, c)
+    s = Structure.new({1, 0}, hd(p.groups), Cost.quote_structure(p, c, @site), 0)
+    w = plan(s, s, @air, c)
+    s = %{s | debt_micro: 699_900, debt_int_micro: 699_900}
+    site = Map.put(@air, :fields, [%{env: 1.0, seconds: 0.01}])
+    {early, out} = Structure.step_decode_interval(s, site, w, 10_000, c)
+    assert early.status == {:terminated, :dispelled}
+    assert {early, out} == Structure.step_decode_interval(s, site, w, 50_000, c)
+  end
+
+  test "微光灯快传后按剩余装载展开，每段守恒且总价无舍入漂移" do
+    c = Catalog.load(Catalog.published_path())
+    {:ok, p} = Program.diagnose_ir(Enum.find(c.presets, &(&1.id == "remote_lamp")).program, c)
+    s = Structure.new({1, 0}, hd(p.groups), Cost.quote_structure(p, c, @site), 0)
+
+    for {distance, alpha, seconds, success} <- [
+          {20, 0.008, 0.293, true},
+          {30, 0.008, 0.318, true},
+          {100, 0.008, 0.557, true},
+          {300, 0.008, 2.775, false},
+          {300, 0.006, 1.519, true}
+        ] do
+      c = put_in(c.infowave.air_atten_per_m, alpha)
+
+      arrived =
+        Enum.reduce(1..(distance * 8), s, fn _, acc ->
+          elem(Structure.step_transmit(acc, @air, 0.125 / c.infowave.speed_mps, 0.125, c), 0)
+        end)
+
+      w = plan(s, arrived, @air, c)
+      assert_in_delta w.decode_end_us / 1.0e6, seconds, 0.003
+
+      {last, paid, time} =
+        Enum.reduce_while(1..ceil(w.decode_end_us / 50_000), {arrived, 0, 0}, fn n,
+                                                                                 {acc, paid, t} ->
+          stop = min(n * 50_000, w.decode_end_us)
+
+          {next, %{ledger: l}} =
+            Structure.step_decode_interval(acc, @air, %{w | decode_sampled_us: t}, stop, c)
+
+          assert l.stored_before_mj == l.stored_after_mj + Enum.sum(Map.values(l.out))
+          total = paid + l.out.decode_heat_mj + l.out.decode_radiation_mj
+
+          if next.status == :running,
+            do: assert(total == round(w.decode_cost_mj * stop / w.decode_end_us))
+
+          {if(next.status == :running, do: :cont, else: :halt), {next, total, stop}}
+        end)
+
+      assert last.status == :running == success
+
+      if success do
+        assert paid == w.decode_cost_mj
+      else
+        # 0.85 s 仍存活，下一次 50 ms 结算跌破最低储能。
+        assert time == 900_000 and paid < w.decode_cost_mj
+      end
+    end
   end
 end

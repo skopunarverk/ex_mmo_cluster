@@ -2275,9 +2275,13 @@ defmodule GateServer.Session.Dispatch do
     key =
       "spell:#{identity.scene_id}:#{state.cid}:#{identity.session_epoch}:#{identity.scene_epoch}:#{r.request_id}"
 
+    world = Map.get(state, :world_mod, VoxelRegion.World)
+    digest = state.world_ref && world.magic_digest(state.world_ref)
+
     with {:ok, row} <-
            CharacterServer.CreativeTrade.buy_spell_recipe(state.cid, r.target_cid, id, r.price,
              purchase_id: key,
+             expected_digest: digest,
              spell_name: r.spell_name
            ) do
       {:ok, 1, row.price, true, row.new_spell_id}

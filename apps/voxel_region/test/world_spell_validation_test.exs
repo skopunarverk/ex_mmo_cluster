@@ -71,7 +71,7 @@ defmodule VoxelRegion.WorldSpellValidationTest do
 
     assert :ok = World.validate_spell_program(world_with_magic, digest, fireball)
 
-    wrong_digest = :binary.copy(<<0xFF>>, 32)
+    wrong_digest = Base.decode16!(TestSupport.MagicCatalog.old_wave_digest(), case: :lower)
 
     assert {:error, :stale_magic_catalog} =
              World.validate_spell_program(world_with_magic, wrong_digest, fireball)

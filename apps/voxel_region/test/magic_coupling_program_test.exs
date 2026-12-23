@@ -31,7 +31,8 @@ defmodule VoxelRegion.MagicCouplingProgramTest do
 
     assert %{
              c
-             | symbols: mechanical.symbols,
+             | version: mechanical.version,
+               symbols: mechanical.symbols,
                reserved: mechanical.reserved,
                infowave: nil,
                limits: mechanical.limits,

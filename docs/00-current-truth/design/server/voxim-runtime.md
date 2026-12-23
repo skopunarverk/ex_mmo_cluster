@@ -45,7 +45,7 @@ flowchart LR
 
 取能、远程点火、拟态、投掷、驱散、命中瓦解、前摇与符文预警均已有当前源码，不再等待 Hello 23 / 24 / 25 / 27 分支合并。规则正文见 [Voxim Magic](../../../../../Voxim/Docs/Magic.md)，本页只索引服务端边界：
 
-- [Magic.Catalog](../../../../apps/voxel_region/lib/voxel_region/magic/catalog.ex) 是发布目录的唯一服务端读取与校验入口。当前发布 **v6**，历史 v5 目录可解码。显式单包由 `World.Projectiles` 推进，热拍在目标格解码成功后接管，详见[结构运行时](../../../../apps/voxel_region/lib/voxel_region/world/README.md)。目录要求 `rest_pose`、`release_lead_s`；姿态为六关节整数角、5° 的倍数、绝对值不超过 175°。目录字节的 SHA-256 标识发布物；运行时不兼容旧 v2 四关节目录。
+- [Magic.Catalog](../../../../apps/voxel_region/lib/voxel_region/magic/catalog.ex) 是发布目录的唯一服务端读取与校验入口。当前发布 **v7**，保留历史 v5 与不含〈传〉的 v6 目录解码。显式单包由 `World.Projectiles` 推进，热拍在目标格解码成功后接管，详见[结构运行时](../../../../apps/voxel_region/lib/voxel_region/world/README.md)。目录要求 `rest_pose`、`release_lead_s`；姿态为六关节整数角、5° 的倍数、绝对值不超过 175°。目录字节的 SHA-256 标识发布物；运行时不兼容旧 v2 四关节目录。
 - `Magic.Program` 在信任边界解析程序；`Magic.Cost` 是报价、构型损耗与前摇时长的共同计算源。`World.Casting` 接纳领域目标、权限与能量账并提交效果。施法者能量、蓄能石、热源与拟态沿既有 World 日志和检查点持久化。施法者账是整数 mJ（旧浮点 J 余额按 trunc 读入，迁移兼容），玩家 `send_caster_state` 对无账角色提交一次开户充能（热账源项 `caster_granted_j`）；法杖光弹即普通 v1 施法意图，数值与规则见 [施法分段 · 法杖光弹](../../../10-active/magic/cast-phases-2026-10-05.md#法杖光弹整数-mj-施法者账与开户充能2026-11-20服务端已实现客户端与真实双端待接)。
 - **Player 拥有前摇与出手授权**：`Casting.begin_cast` 保存待支付领域负载并发送 `cast_prepared`；Player 设置 timer，到期从当前 `actor_context` 取位置、身份、身体状态与相干度，发送 `authorize_cast`。World 在 `prepare_cast` 锁定方向、体素身份与命中面、连施圆盘或远端结构编号。旧版方向控制包只幂等应答。检查点与出手仅刷新施法者快照，复核当前目标身份、权限、施法域、通视与准入。目标替换返回 `stale_target`，实墙或天顶阻挡返回 `cast_obstructed`。
 - 通视沿用工具实心遮挡判定。参考 [PBRT 第四版 §6.8](https://www.pbr-book.org/4ed/Shapes/Managing_Rounding_Error) 的表面自交处理，终点沿冻结面法线向外偏移 1 µm，远小于 125 mm 微格。偏移仅用于可见性，生成点和广播保持原始交点。
@@ -78,7 +78,9 @@ sequenceDiagram
 
 ## Hello 75 远程显现
 
-魔法目录 v6 发布摘要为 `b5e443d0017cc20216fc5b585e8ae32c69389f24a946f804ce27707f52bded05`。〈握〉〈指〉〈传〉仅成组开放，排除投掷、追踪、折叠和刚性接触。远距爆裂显式装载 1150 kJ，显现后 100 cs 触发。World 抵达与解码提交均复核锚、完整占用格、地权与主权停火。解码失锚或无权显现时只辐射，不产生爆发。
+魔法目录 v7 发布摘要为 `879e4f6d036a5621c2e0f35138495a3dbed1295daf2557276ff589633aafa7c2`。传输速度由目录固定为 600 m/s，程序仅选择紧凑度。抵达后依剩余装载、相干和修复能力冻结解码计划，构型费按微秒区间分摊。〈握〉〈指〉〈传〉仅成组开放，排除投掷、追踪、折叠和刚性接触。远距爆裂显式装载 1150 kJ，显现后 100 cs 触发。World 抵达与解码提交均复核锚、完整占用格、地权与主权停火。解码失锚或无权显现时只辐射，不产生爆发。多格释放时外围热节点另验地权与主权，无权份额转入辐射。
+
+抄本交易由 Gate 读取当前 World 的活动目录摘要，经 CharacterServer 传入 DataService。按 [PostgreSQL 行锁规则](https://www.postgresql.org/docs/current/explicit-locking.html#LOCKING-ROWS)，新单在事务内以 `FOR SHARE` 锁定卖方记录，校验挂牌、价格和摘要后才扣款。旧摘要返回 `:obsolete_catalog`，已提交的购买号沿用原收据。
 
 ## 证据源与验收边界
 

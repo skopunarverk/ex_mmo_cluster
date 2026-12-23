@@ -59,7 +59,7 @@ defmodule CharacterServer.CreativeTrade do
   @doc "读取卖方报价。"
   def spell_listing(seller, id), do: CharacterSpells.get_listing(seller, id)
 
-  @doc "按报价交割法术抄本。"
+  @doc "按报价交割法术抄本，expected_digest 由接入方从当前 World 读取。"
   def buy_spell_recipe(buyer, seller, id, price, opts),
     do: CharacterSpells.buy_listed_spell(buyer, seller, id, price, opts[:purchase_id], opts)
 

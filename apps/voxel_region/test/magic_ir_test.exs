@@ -54,6 +54,42 @@ defmodule VoxelRegion.MagicIrTest do
         %{s | "params" => Enum.map(s["params"], &if(&1["name"] == name, do: fun.(&1), else: &1))}
       end)
 
+  test "v7 快传只接受紧凑度，拒绝旧传输目录和原有双槽程序" do
+    c = Catalog.load(Catalog.published_path())
+    assert c.version == 7
+    assert c.infowave.speed_mps == 600
+
+    assert [%{name: "compactness", class: :enum8, enum: %{1 => "standard", 2 => "compact"}}] =
+             c.symbols[31].params
+
+    old =
+      Application.app_dir(
+        :voxel_region,
+        "priv/magic/#{VoxelRegion.TestSupport.MagicCatalog.old_wave_digest()}.json"
+      )
+
+    assert_raise ArgumentError, ~r/infowave/, fn -> Catalog.load(old) end
+    data = Jason.decode!(File.read!(old))
+
+    assert_raise ArgumentError, ~r/move.transmit/, fn ->
+      catalog(data |> Map.put("version", 7) |> put_in(["infowave", "speed_mps"], 600))
+    end
+
+    assert length(c.presets) == length(data["presets"])
+
+    for {p, v6} <- Enum.zip(c.presets, data["presets"]) do
+      assert p.id == v6["id"]
+      bytes = Base.decode16!(v6["program_hex"], case: :lower)
+
+      if String.starts_with?(p.id, "remote_") do
+        assert {:error, _} = Program.diagnose_ir(bytes, c)
+        assert p.program == :binary.replace(bytes, <<31::16, 40000::16, 1>>, <<31::16, 1>>)
+      else
+        assert p.program == bytes
+      end
+    end
+  end
+
   test "目录 v5：digest = 文件 sha256；常量、计数、槽表与预设字节按 schema 解码", c do
     assert Base.encode16(c.catalog.digest, case: :lower) == @digest
     assert c.samples_digest == @digest

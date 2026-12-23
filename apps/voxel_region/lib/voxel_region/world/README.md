@@ -204,12 +204,13 @@ flowchart LR
 计算每个在场生命的最大倍率，并投递这一拍的促愈输入。身体 owner 负责身份接纳与实际修复付账。结构终止时沿现有散逸账结算，
 可按 `voxel_body_repair` 的 `cid`、`life_generation`、`tick` 核对投递。见 [自身促愈首片](../../../../../docs/10-active/magic/2026-12-05-self-wound-repair.md)。
 
-## 显式单包远程显现（目录 v6，Hello 75）
+## 显式单包远程显现（目录 v7，Hello 76）
 
-- `anchor.hand + anchor.target + move.transmit` 在手边建构，以 30 m 内的首面为参考锚。6 m 本地施法域不变，`energy.load` 只取程序明写的能量。
-- `Projectiles` 按墙钟驱动传输和解码。沿用 `Damage.trace` 的微格遍历及同时跨轴约定，用每段进入与离开距离积分传播、维持和相干欠账。实心只衰减和增扰，抵达失锚继续沿原方向飞行。批首已显现的吸收盾按球内首次有权且已出生的交点顺序截流。已付干预场按发出者续接，保留未采样及未来场尾，与微段取交集。波包和运行结构共享批首邻域，传输功率按紧凑度折算。
-- 抵达及每次解码推进前复核锚身份、完整三维占用、地权与主权停火。解码失锚或保护区拒绝时余能只进辐射。通过后发 `decoding` 前兆，解码成功才启动规则和端口，热拍在此前只同步拍号，解码分段支付干预与修复，构型费已含全期维护，末段只收一次。离开旧观察窗时向旧窗发送删除记录。两个临时阶段冷启均只辐射，不产生爆发或邻近扰乱。
-- `Observation.thermal_accounting/2` 中 `infowave_prop_radiation_j`、`infowave_decode_heat_j` 和 `infowave_decode_radiation_j` 从整数 mJ 投影，已含在结构释放与辐射总账中。事件用 `voxel_infowave_` 前缀检索。
+- 目录 `879e4f6d036a5621c2e0f35138495a3dbed1295daf2557276ff589633aafa7c2` 固定传输速度 600 m/s。手边建构的 `anchor.hand + anchor.target + move.transmit` 以 30 m 内首面为锚，空气衰减 0.008/m。仅冻结初始装载，程序选择紧凑度，6 m 本地施法域不变。
+- `Projectiles` 用同一墙钟采样飞行与解码。冻结批首邻域、已付干预场与吸收盾，按 [OTP 有序树](https://www.erlang.org/doc/apps/stdlib/gb_trees.html#take_smallest/1) 逐次取最早的微格出口或截流点，等时按 sid 排序。死亡截断轨迹，失锚续飞补入剩余时窗。飞行邻近功率按紧凑度折算，抵达后同一 sid 立即进入解码停留段，按全额运行功率与其他波包的实际重叠时窗参与互扰。解码成功时以显现后的功率接续到本批末，只贡献邻近扰乱，吸收与发场资格仍按批首判定。解码的场边界和飞行共用时间队列，有权场的分段强度每次采样只计算一次。存活前缀不另收费，首次终止截断停留。静止方在热拍合并同源过境和实际解码停留的积分，只消费一次。
+- 按[统筹决策 §3](../../../../../docs/10-active/cross-cutting/2026-12-23-unified-highspeed-and-infowave-design.md)，抵达时以衰减、相干和修复余量确定展开时长，以未取整时长求构型总价，时间轴向上取整至微秒。每段支付累计应付额之差，构型费已含维护。场边界首次越线或耗尽时立即终止，余下时窗不再偿债。完成后才启动规则、计时与端口。
+- 每次解码复核锚、完整占用格、地权与主权停火。失锚、失权和冷启只辐射，v6 缺初始装载的临时态仅供恢复散解。合法多格释放按热节点分配，无权邻格的份额转辐射。离开旧观察窗时向旧窗发送删除记录。
+- `Projectiles.progress/1` 投影阶段和解码剩余时间。按 sid 查询 `voxel_infowave_decode_start`、`voxel_infowave_decode_step`、`voxel_infowave_decoded` 与 `voxel_infowave_end` 的计划、实付、介质及场时窗。`Observation.thermal_accounting/2` 中传输辐射、构型热与构型辐射的 mJ 科目已计入结构总账。
 
 ## 飞行与〈遇〉（魔法 v2，切片 5、5b）
 

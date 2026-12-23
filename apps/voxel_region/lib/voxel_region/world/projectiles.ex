@@ -168,7 +168,11 @@ defmodule VoxelRegion.World.Projectiles do
   """
   def accept(state, results) do
     entries = Structures.all(state)
-    wave = Enum.find(results, fn {id, _, _} -> match?(%{body: %{infowave: _}}, entries[id]) end)
+
+    {waves, ordinary} =
+      Enum.split_with(results, fn {id, _, _} -> match?(%{body: %{infowave: _}}, entries[id]) end)
+
+    wave = List.first(waves)
 
     # 混合批次沿用波包时刻，纯投掷取首个采样，只有交付时无需快照。
     timestamp = fn
@@ -182,35 +186,32 @@ defmodule VoxelRegion.World.Projectiles do
     absorbers = if now, do: Supply.absorbers(entries, now), else: []
     context = if wave, do: Structures.wave_context(state, now, absorbers)
 
-    Enum.reduce(results, state, fn {id, from, result}, state ->
-      entry = Map.get(Structures.all(state), id)
+    state =
+      Enum.reduce(ordinary, state, fn {id, from, result}, state ->
+        entry = Map.get(Structures.all(state), id)
 
-      cond do
-        entry == nil ->
-          state
+        cond do
+          entry == nil ->
+            state
 
-        Map.has_key?(entry, :delivery) and match?({:delivered, _}, result) ->
-          delivered(state, id, entry, result)
+          Map.has_key?(entry, :delivery) and match?({:delivered, _}, result) ->
+            delivered(state, id, entry, result)
 
-        Map.has_key?(entry, :delivery) ->
-          state
+          Map.has_key?(entry, :delivery) ->
+            state
 
-        is_map_key(entry.body, :infowave) and
-            (match?(%{flight: %{age_s: ^from}}, entry.body) or
-               (entry.body.flight == nil and from == :decoding)) ->
-          case Structures.advance_infowave(state, entry, result, context) do
-            {next, extra} -> commit({next, extra})
-            :waiting -> state
-          end
+          match?(%{flight: %{age_s: ^from}}, entry.body) ->
+            flown(state, id, entry.body, result, absorbers)
 
-        match?(%{flight: %{age_s: ^from}}, entry.body) ->
-          flown(state, id, entry.body, result, absorbers)
+          true ->
+            state
+        end
+      end)
 
-        true ->
-          state
-      end
-    end)
-    |> wake()
+    case Structures.advance_waves(state, waves, context) do
+      {st, extra} when map_size(extra) > 0 -> wake(commit({st, extra}))
+      {st, _} -> wake(st)
+    end
   end
 
   defp delivered(state, _id, _entry, {:delivered, {:retry, :target_unavailable}}), do: state
@@ -678,16 +679,29 @@ defmodule VoxelRegion.World.Projectiles do
       end
 
     flights =
-      for {id, %{body: body}} <- Structures.flights(state), body.flight != nil do
-        target = max((now - body.t0_us) / 1.0e6, body.flight.age_s)
+      for {id, %{body: body}} <- Structures.flights(state) do
+        {phase, elapsed, target, remaining} =
+          case body.flight do
+            nil ->
+              wave = body.infowave
+              elapsed = wave.decode_sampled_us - wave.decode_start_us
+              goal = min(now, wave.decode_end_us) - wave.decode_start_us
+              {:decoding, elapsed / 1.0e6, max(goal, elapsed) / 1.0e6, max(0, wave.decode_end_us - now)}
+
+            flight ->
+              phase = if is_map_key(body, :infowave), do: :transmitting, else: :flying
+              {phase, flight.age_s, max((now - body.t0_us) / 1.0e6, flight.age_s), nil}
+          end
 
         %{
           id: inspect(id),
-          simulated_through_s: body.flight.age_s,
+          phase: phase,
+          remaining_us: remaining,
+          simulated_through_s: elapsed,
           target_through_s: target,
-          lag_s: target - body.flight.age_s,
+          lag_s: target - elapsed,
           wait_reason: reason,
-          sampled: body.flight.source != nil
+          sampled: body.flight != nil and body.flight.source != nil
         }
       end
 

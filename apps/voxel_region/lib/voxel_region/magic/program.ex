@@ -432,6 +432,15 @@ defmodule VoxelRegion.Magic.Program do
   defp internal(%Slot{scale: scale}, value) when is_integer(value), do: value * scale
   defp internal(_slot, value), do: value
 
+  @doc "单组规范 IR v2 的首个运动符号偏移。供离线迁移按已解码的段宽定位，避免误改同值的参数字节。"
+  def first_motion_offset(%__MODULE__{groups: [g]}, catalog) do
+    # 版本、类别、组数各 1 字节。形成锚后至运动段共 5 个计数，各符号有 2 字节下标。
+    prefix = [g.form_anchor | g.ref_anchors ++ g.shape ++ g.quality ++ g.energy]
+    Enum.reduce(prefix, 3 + 5, fn glyph, offset ->
+      offset + 2 + slots_width(Map.fetch!(catalog.symbols, glyph.index))
+    end)
+  end
+
   defp slots_width(symbol), do: Enum.reduce(symbol.params, 0, &(width(&1.class) + &2))
 
   defp width(class) when class in [:dec, :lin16], do: 2

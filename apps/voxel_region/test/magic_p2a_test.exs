@@ -4,7 +4,7 @@ defmodule VoxelRegion.MagicP2aTest do
   定向泄放口 〈泄〉`geo.vent`、温差取能 〈汲〉`cpl.harvest`）。
 
   - 契约：`docs/10-active/magic/2026-12-06-magic-p2-ports-and-rules-decision.md` §3。
-  - 夹具：正式发布目录 v6（`Catalog.published_path/0`）与旧 v5 目录（验证旧目录仍执行 T14 `ambient_floor`）。
+  - 夹具：正式发布目录 v7（`Catalog.published_path/0`）与旧 v5 目录（验证旧目录仍执行 T14 `ambient_floor`）。
   """
   use ExUnit.Case, async: true
   @moduletag :t0
@@ -69,8 +69,8 @@ defmodule VoxelRegion.MagicP2aTest do
 
   # ---- 1. 目录与向后兼容 ----
 
-  test "目录 v6 发布 P2-A 新符号、信号、旋钮与预设，且 0..68 连续无空洞", %{v6: v6} do
-    assert v6.version == 6
+  test "目录 v7 发布 P2-A 新符号、信号、旋钮与预设，且 0..68 连续无空洞", %{v6: v6} do
+    assert v6.version == 7
     assert map_size(v6.symbols) >= 23
     assert map_size(v6.retired) == 18
 
