@@ -452,6 +452,46 @@ defmodule GateServer.Session.AsyncTransferIngressTest do
     send(gate, {:quic, <<byte_size(bytes)::32, bytes::binary>>, :control, %{}})
   end
 
+  test "Ready 后两阶段的新身份首面查询排队，提交后各分发一次" do
+    f = fixture(existing_edit_worker: self())
+    {gate, claims, fresh} = held_ready(f)
+    ready(gate, fresh)
+    assert_receive {:held, :equipment, equipment, ^gate}
+
+    for {phase, id} <- [equipping: 1, committing: 2] do
+      assert inspect_gate(gate).pending_transfer.phase == phase
+
+      {:ok, bytes} =
+        Session.Codec.encode(%Session.RemoteSurfaceQuery{
+          identity: fresh,
+          request_id: id,
+          purpose: 1,
+          direction: {1.0, 0.0, 0.0}
+        })
+
+      send(gate, {:quic, <<byte_size(bytes)::32, bytes::binary>>, :control, %{}})
+      assert inspect_gate(gate).transfer_frame_bytes == id * byte_size(bytes)
+
+      if phase == :equipping do
+        send(equipment, :continue)
+        assert_receive {:held, :commit, ^claims, ^gate}
+      end
+    end
+
+    send(claims, :continue)
+    assert_receive {:gate_committed, ^fresh}
+    assert inspect_gate(gate).transfer_frame_bytes == 0
+
+    for id <- 1..2 do
+      assert_receive {{:remote_surface_query, %{identity: ^fresh, request_id: ^id}},
+                      %{identity: ^fresh, player: player}, _}
+
+      assert player == f.target
+    end
+
+    refute_received {{:remote_surface_query, _}, _, _}
+  end
+
   test "提交期间仅接纳新玩家的首个后继，排空可靠帧后同回合封口" do
     f = fixture()
     {gate, claims, fresh} = held_commit(f)

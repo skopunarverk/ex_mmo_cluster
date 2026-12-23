@@ -44,7 +44,8 @@ defmodule MmoContracts.Session.Codec do
   # Hello 74：施放方向、落位与齐射驻留。
   # Hello 75：显式单包 InfoWave 状态位 transmitting / decoding。
   # Hello 76：可靠控制流新增 71 ForgeProgress，制作请求号从 1 起。
-  @protocol_version 76
+  # Hello 77：可靠控制流新增 72 远距首面查询、73 首面观察结果。
+  @protocol_version 77
   @max_weather_frame_span_us 86_400_000_000
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
@@ -1065,6 +1066,29 @@ defmodule MmoContracts.Session.Codec do
          work_ms: :u32,
          required_ms: :u32,
          world_seq: :u64
+       ]},
+    72 =>
+      {Session.RemoteSurfaceQuery,
+       [identity: :identity, request_id: :u64, purpose: :u8, direction: :vec3]},
+    73 =>
+      {Session.RemoteSurfaceResult,
+       [
+         identity: :identity,
+         request_id: :u64,
+         ok: :u8,
+         reason: :utf8,
+         world_seq: :u64,
+         micro_x: :i64,
+         micro_y: :i64,
+         micro_z: :i64,
+         granularity: :u8,
+         material: :u16,
+         owner_birth: :u64,
+         owner_occurrence: :u32,
+         incarnation: :u64,
+         hit_point: :vec3,
+         hit_normal: :vec3,
+         distance_m: :f64
        ]}
   }
 
@@ -1128,7 +1152,9 @@ defmodule MmoContracts.Session.Codec do
              Session.OrgAction,
              Session.OrgResult,
              Session.ProspectResult,
-             Session.ForgeProgress
+             Session.ForgeProgress,
+             Session.RemoteSurfaceQuery,
+             Session.RemoteSurfaceResult
            ] do
     accept_m1(message)
     MmoContracts.Session.Wire.encode(1, @m1_messages, message)
@@ -1246,6 +1272,16 @@ defmodule MmoContracts.Session.Codec do
     delta = Integer.mod(to - from, 65536)
     if delta > 32768, do: delta - 65536, else: delta
   end
+
+  # BEAM 浮点数均有限，先限制分量，避免极大输入平方溢出。
+  defp unit_vector?({x, y, z})
+       when is_number(x) and is_number(y) and is_number(z) and abs(x) < 1.01 and abs(y) < 1.01 and
+              abs(z) < 1.01 do
+    n = x * x + y * y + z * z
+    n > 0.99 and n < 1.01
+  end
+
+  defp unit_vector?(_), do: false
 
   defp accept_m1(%Session.SessionStart{profile: profile}),
     do: MmoContracts.Session.Wire.valid_profile!(profile)
@@ -1632,6 +1668,42 @@ defmodule MmoContracts.Session.Codec do
     true =
       a.request_id > 0 and a.item_id > 0 and a.has_station in 0..1 and
         byte_size(a.slots_text) <= 128
+
+    :ok
+  end
+
+  defp accept_m1(%Session.RemoteSurfaceQuery{} = q) do
+    true = q.request_id > 0 and q.purpose === 1 and unit_vector?(q.direction)
+    :ok
+  end
+
+  defp accept_m1(%Session.RemoteSurfaceResult{} = r) do
+    true =
+      r.request_id > 0 and byte_size(r.reason) in 1..64 and
+        MmoContracts.Consumables.valid_text?(r.reason)
+
+    true = r.ok in [0, 1]
+
+    if r.ok == 1 do
+      true = r.granularity in 0..2 and unit_vector?(r.hit_normal)
+      {x, y, z} = r.hit_point
+      true = is_number(x) and is_number(y) and is_number(z)
+      true = is_number(r.distance_m) and r.distance_m >= 0
+      true = r.material in 0..0xFFFF and r.owner_occurrence in 0..0xFFFFFFFF
+
+      true =
+        Enum.all?(
+          [r.micro_x, r.micro_y, r.micro_z],
+          &(&1 in -0x8000000000000000..0x7FFFFFFFFFFFFFFF)
+        )
+    else
+      true =
+        r === %Session.RemoteSurfaceResult{
+          identity: r.identity,
+          request_id: r.request_id,
+          reason: r.reason
+        }
+    end
 
     :ok
   end

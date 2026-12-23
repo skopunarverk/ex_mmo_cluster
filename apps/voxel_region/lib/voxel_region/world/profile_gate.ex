@@ -25,6 +25,7 @@ defmodule VoxelRegion.World.ProfileGate do
   ]
 
   @magic_messages [
+    :remote_surface_query,
     :spell_intent,
     :quote_cast,
     :prepare_cast,

@@ -1186,16 +1186,12 @@ defmodule VoxelRegion.World do
   流程与结算口径见 `VoxelRegion.World.Casting`。
   """
   def spell_intent(server, actor, request) do
-    # 冷区域生成留在调用方进程；报价与施放都要按射程求施法者射线（〈取〉〈附〉的目标与形成距离），在 owner 内对当时世界求交。
-    keys =
-      case VoxelRegion.World.PageLoad.call(server, :magic_range, 300_000) do
-        range when is_number(range) -> Tools.tool_regions(actor, range)
-        nil -> []
-      end
+    VoxelRegion.World.PageLoad.call(server, {:spell_intent, actor, request}, 300_000)
+  end
 
-    prepare(server, keys, fn ->
-      VoxelRegion.World.PageLoad.call(server, {:spell_intent, actor, request}, 300_000)
-    end)
+  @doc "只读查询当前角色眼点沿给定方向的本片首面，不锁定目标或消耗施法冷却。"
+  def remote_surface_query(server, actor, request) do
+    VoxelRegion.World.PageLoad.call(server, {:remote_surface_query, actor, request}, 300_000)
   end
 
   @doc """
@@ -2340,25 +2336,17 @@ defmodule VoxelRegion.World do
   @impl true
   def handle_call(:combat_view, _, state), do: {:reply, {:enclaves, state.snapshot_ets}, state}
 
-  def handle_call({:page_request, request, message}, from, state) do
-    with :ok <- Access.admit(message),
-         :ok <- ProfileGate.admit(state.world_profile, message) do
-      gate_input(
-        Admission.input({:call, message, from}, Clock.monotonic(state), request),
-        state,
-        0
-      )
-      |> continue_callback()
-    else
-      error -> {:reply, error, state}
-    end
-  end
+  def handle_call({:page_request, request, message}, from, state),
+    do: admit_call(state, message, from, request)
 
-  def handle_call(message, from, state) do
+  def handle_call(message, from, state), do: admit_call(state, message, from, nil)
+
+  defp admit_call(state, message, from, request) do
     with :ok <- Access.admit(message),
-         :ok <- ProfileGate.admit(state.world_profile, message) do
-      gate_input(Admission.input({:call, message, from}, Clock.monotonic(state)), state, 0)
-      |> continue_callback()
+         :ok <- ProfileGate.admit(state.world_profile, message),
+         {:ok, state} <- admit_query(state, message) do
+      input = Admission.input({:call, message, from}, Clock.monotonic(state), request)
+      gate_input(input, state, 0) |> continue_callback()
     else
       error -> {:reply, error, state}
     end
@@ -2383,6 +2371,12 @@ defmodule VoxelRegion.World do
      |> schedule_inputs()}
   end
 
+  # 只在初次进入 World 时占用查询额度，冷页重放不重复计费。
+  defp admit_query(state, {:remote_surface_query, actor, request}),
+    do: Casting.admit_surface_query(state, actor, request)
+
+  defp admit_query(state, _), do: {:ok, state}
+
   # Access 已鉴权。重放不进入装页、来源准备或液体事务；真正提交仍由生产会话复核。
   defp blueprint_replay(state, {:with_character_ctx, _cid, _ctx, message}),
     do: blueprint_replay(state, message)
@@ -2398,7 +2392,7 @@ defmodule VoxelRegion.World do
   defp blueprint_replay(_, _), do: nil
 
   # 冷准备不占ready队列；同action/body的held直到真正接纳、失败或取消才释放。
-  defp gate_input({:input, _context, entry} = input, state, attempt) do
+  defp gate_input({:input, context, entry} = input, state, attempt) do
     alias VoxelRegion.World.PageLoad
     message = Admission.message(input)
     key = PageLoad.order_key(message)
@@ -2427,6 +2421,14 @@ defmodule VoxelRegion.World do
         {:noreply, PageLoad.enqueue(state, key, input)}
 
       true ->
+        # 已拒绝或仍在等候前序动作的输入不做施法准备。冷页重放复用首次装页的有效输入。
+        input =
+          case attempt == 0 && Casting.prepare_input(state, message) do
+            false -> input
+            ^message -> input
+            prepared -> {:input, context, put_elem(entry, 1, prepared)}
+          end
+
         case PageLoad.gate(state, Admission.preparing(input), attempt) do
           {:ready, state} ->
             if physical_input?(message),
@@ -3078,8 +3080,8 @@ defmodule VoxelRegion.World do
     Claims.release_frozen_region(state, region_id, box, opts)
   end
 
-  defp call(:magic_range, _, state),
-    do: {:reply, state.magic && state.magic.limits.range_m, state}
+  defp call({:remote_surface_query, actor, request}, _, state),
+    do: Casting.remote_surface_query(state, actor, request)
 
   defp call(:magic_digest, _, state), do: {:reply, state.magic && state.magic.digest, state}
 
@@ -5539,15 +5541,15 @@ defmodule VoxelRegion.World do
   defp confirmed_input?({:body_death, _, _}), do: true
   defp confirmed_input?(_), do: false
 
-  defp reject_simulation_input(input, state, reason, release_order? \\ true) do
+  defp reject_simulation_input({:input, _, entry} = input, state, reason, release_order? \\ true) do
     message = Admission.message(input)
     error = {:simulation_input_failed, reason}
     Logger.error("voxel_input_failed kind=#{Admission.kind(message)} reason=#{inspect(error)}")
 
     result =
-      case Admission.from(input) do
-        nil -> {:noreply, page_failed(message, error, state)}
-        _from -> {:reply, {:error, error}, state}
+      case entry do
+        {:call, _, _} -> {:reply, {:error, error}, state}
+        {:info, _} -> {:noreply, page_failed(message, error, state)}
       end
 
     # 失败闸拒绝未排到同key头的新输入时，不能释放其前驱（尤其已确认死亡后果）的held。
@@ -5665,9 +5667,8 @@ defmodule VoxelRegion.World do
 
     state =
       if not keepalive? and
-           (VoxelRegion.World.PageLoad.input_dependencies(state, input) != :none or
-              physical_input?(message) or
-              VoxelRegion.World.PageLoad.order_key(message) != nil),
+           (physical_input?(message) or VoxelRegion.World.PageLoad.order_key(message) != nil or
+              VoxelRegion.World.PageLoad.input_dependencies(state, input) != :none),
          do: Residency.request(state),
          else: state
 

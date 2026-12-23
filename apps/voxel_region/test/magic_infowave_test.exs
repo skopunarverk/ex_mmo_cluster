@@ -72,6 +72,34 @@ defmodule VoxelRegion.MagicInfoWaveTest do
     end
   end
 
+  test "v7 只调整传输射程与衰减，预设字节不变" do
+    path = Catalog.published_path()
+    catalog = Catalog.load(path)
+
+    old =
+      Path.join(
+        Path.dirname(path),
+        "879e4f6d036a5621c2e0f35138495a3dbed1295daf2557276ff589633aafa7c2.json"
+      )
+      |> File.read!()
+      |> JSON.decode!()
+
+    data = File.read!(path) |> JSON.decode!()
+    assert length(catalog.presets) == 45
+    assert data["presets"] == old["presets"]
+    assert catalog.limits.range_m == 30.0 and catalog.limits.local_domain_m == 6.0
+    assert %{air_atten_per_m: 0.006, max_range_m: 300.0} = catalog.infowave
+
+    for invalid <- [
+          Map.delete(data["infowave"], "max_range_m"),
+          Map.put(data["infowave"], "max_range_m", 29)
+        ] do
+      assert_raise ArgumentError, ~r/infowave.max_range_m/, fn ->
+        Catalog.decode(JSON.encode!(Map.put(data, "infowave", invalid)))
+      end
+    end
+  end
+
   test "六个远程预设逐个通过签名与手边报价" do
     c = Catalog.load(Catalog.published_path())
 
@@ -91,7 +119,7 @@ defmodule VoxelRegion.MagicInfoWaveTest do
       {tx, out} = Structure.step_transmit(s, env, 0.1, 4.0, c)
 
       assert out.ledger.out.prop_radiation_mj ==
-               round((s.e_op_mj + abs(s.e_th_mj)) * 0.0314934179208024)
+               round((s.e_op_mj + abs(s.e_th_mj)) * (1 - :math.exp(-0.006 * 4)))
 
       assert tx.e_op_mj < s.e_op_mj - out.ledger.out.prop_radiation_mj
       assert out.ledger.out.light_mj == 0

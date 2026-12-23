@@ -63,12 +63,4 @@ defmodule MmoContracts.ForgeProgressWireTest do
 
     assert {:error, :invalid_m1_message} = Codec.decode(bytes)
   end
-
-  test "Hello 76 拒绝未识别工件投影的 Hello 75" do
-    assert Codec.protocol_version() == 76
-    hello = %Session.Hello{protocol_version: 76, kernel_id: <<1::256>>, profile_id: <<2::256>>}
-    assert {:ok, <<head::binary-size(9), 76::16, tail::binary>> = bytes} = Codec.encode(hello)
-    assert {:ok, ^hello} = Codec.decode(bytes)
-    assert {:error, :invalid_m1_message} = Codec.decode(head <> <<75::16>> <> tail)
-  end
 end

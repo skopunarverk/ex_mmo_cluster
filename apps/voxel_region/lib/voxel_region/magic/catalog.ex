@@ -252,8 +252,7 @@ defmodule VoxelRegion.Magic.Catalog do
     scratch_unit_step scratch_precision_step)a
 
   @v6_digest "b5e443d0017cc20216fc5b585e8ae32c69389f24a946f804ce27707f52bded05"
-  @v7_digest "879e4f6d036a5621c2e0f35138495a3dbed1295daf2557276ff589633aafa7c2"
-  @published_digest @v7_digest
+  @published_digest "f49caac7adb263d0cdf90870707dcb8799b25b03ecc2e0cf439ea357f79ae5e4"
 
   @doc "当前正式发布目录（v7）的 sha256 十六进制摘要。"
   def published_digest, do: @published_digest
@@ -267,8 +266,8 @@ defmodule VoxelRegion.Magic.Catalog do
       else: Path.expand("../../../priv/magic/#{@published_digest}.json", __DIR__)
   end
 
-  @doc "离线迁移固定来源和目标，不随以后的发布版本漂移。"
-  def migration_digests, do: {@v6_digest, @v7_digest}
+  @doc "离线迁移固定从 v6 直接转到当前发布目录。"
+  def migration_digests, do: {@v6_digest, @published_digest}
 
   @doc "只提取指定旧发布物的 IR 规则，不产生可启动 World 的目录。"
   def migration_rules_v6!(bytes) do
@@ -372,6 +371,8 @@ defmodule VoxelRegion.Magic.Catalog do
     known!(semblance, ~w(specific_heat_j_per_kg_k thermal_conductivity_w_per_m_k), "semblance")
     known!(object!(data, "group_signature"), ["requires_all"], "group_signature")
 
+    limits = limits!(limits)
+
     %__MODULE__{
       version: version,
       digest: :crypto.hash(:sha256, bytes),
@@ -390,7 +391,7 @@ defmodule VoxelRegion.Magic.Catalog do
         release_lead_s: non_negative!(construction, "release_lead_s", "construction"),
         rest_pose: pose!(construction["rest_pose"], "construction.rest_pose")
       },
-      limits: limits!(limits),
+      limits: limits,
       quotas: quotas!(object!(data, "quotas")),
       runtime: runtime!(object!(data, "runtime")),
       semblance: %{
@@ -399,7 +400,7 @@ defmodule VoxelRegion.Magic.Catalog do
           positive!(semblance, "thermal_conductivity_w_per_m_k", "semblance")
       },
       anima: anima!(data, symbols),
-      infowave: infowave!(data, symbols, version),
+      infowave: infowave!(data, symbols, version, limits),
       group_requires_all:
         tags!(object!(data, "group_signature")["requires_all"], "group_signature.requires_all"),
       symbols: symbols,
@@ -490,7 +491,7 @@ defmodule VoxelRegion.Magic.Catalog do
     end
   end
 
-  defp infowave!(data, symbols, version) do
+  defp infowave!(data, symbols, version, limits) do
     if transmit = Enum.find(Map.values(symbols), &(&1.id == "move.transmit")) do
       check!(version == 7, "infowave", "传输须使用目录 v7")
 
@@ -510,10 +511,12 @@ defmodule VoxelRegion.Magic.Catalog do
       attenuation =
         numbers!(
           wave,
-          ~w(speed_mps air_atten_per_m liquid_atten_per_m solid_atten_per_m)a,
+          ~w(speed_mps max_range_m air_atten_per_m liquid_atten_per_m solid_atten_per_m)a,
           "infowave",
           Enum.map(pairs, &Atom.to_string/1)
         )
+
+      check!(attenuation.max_range_m >= limits.range_m, "infowave.max_range_m", "不得小于 limits.range_m")
 
       Enum.reduce(pairs, attenuation, fn key, acc ->
         values = wave[Atom.to_string(key)]

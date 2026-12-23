@@ -1470,6 +1470,21 @@ defmodule GateServer.Session.QuicConnection do
     end
   end
 
+  defp control(%{identity: identity} = state, %Session.RemoteSurfaceQuery{} = request)
+       when identity != nil do
+    reason = gameplay_rejection(state, request) || (not state.voxim_overlay && "invalid_state")
+
+    if reason do
+      send_message(state, 1, %Session.RemoteSurfaceResult{
+        identity: identity,
+        request_id: request.request_id,
+        reason: reason
+      })
+    else
+      enqueue_edit(state, {:remote_surface_query, request})
+    end
+  end
+
   defp control(%{identity: identity} = state, %Session.ProspectAction{} = request)
        when identity != nil do
     if reason = gameplay_rejection(state, request) do

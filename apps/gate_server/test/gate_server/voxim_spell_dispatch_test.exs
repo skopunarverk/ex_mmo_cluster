@@ -171,6 +171,71 @@ defmodule GateServer.VoximSpellDispatchTest do
     do:
       Enum.find(@ir["samples"], &(&1["id"] == id))["program_hex"] |> Base.decode16!(case: :lower)
 
+  test "可靠查询先过连接状态和身份检查，再由编辑队列用角色眼点查 World", c do
+    alias MmoContracts.Session
+    alias GateServer.Session.QuicConnection
+    id = c.actor.identity
+
+    q =
+      struct!(Session.RemoteSurfaceQuery,
+        identity: id,
+        request_id: 7,
+        purpose: 1,
+        direction: {1.0, 0.0, 0.0}
+      )
+
+    {:ok, bytes} = Session.Codec.encode(q)
+    packet = {:quic, <<byte_size(bytes)::32, bytes::binary>>, :control, %{}}
+    {:ok, conn} = QuicConnection.init(conn: :test, listener: self(), hello: nil)
+
+    conn = %{
+      conn
+      | streams: %{control: %{purpose: 1, buffer: <<>>}},
+        edit_worker: self(),
+        cid: c.actor.cid,
+        route: %{world_ref: c.world, scene_ref: :test},
+        identity: id,
+        player: c.actor.player,
+        voxim_overlay: true
+    }
+
+    for {invalid, reason} <- [
+          {%{conn | voxim_overlay: false}, "invalid_state"},
+          {%{conn | identity: %{id | scene_id: 4}}, "invalid_session"}
+        ] do
+      assert {:noreply, rejected} = QuicConnection.handle_info(packet, invalid)
+      [{reply, _, _}] = :queue.to_list(rejected.reliable[1])
+
+      assert {:ok, %{ok: 0, reason: ^reason, request_id: 7, world_seq: 0}} =
+               Session.Codec.decode(reply)
+    end
+
+    assert {:noreply, %{edit_pending: 1}} =
+             QuicConnection.handle_info(packet, %{conn | player: nil})
+
+    assert_receive {{:remote_surface_query, ^q} = unavailable, missing, _}
+    assert {:ok, _} = Dispatch.handle(unavailable, missing)
+    assert_receive {:mmo_reliable, ^id, 1, %{ok: 0, reason: "player_unavailable"}}
+
+    {:ok, _} = World.apply_edits(c.world, [{{100, 2, 0}, 11}])
+    assert {:noreply, %{edit_pending: 1}} = QuicConnection.handle_info(packet, conn)
+    assert_receive {{:remote_surface_query, ^q} = msg, ctx, _}
+
+    # 用现有 CastingPlayer 提供权威眼点，测试进程截获编辑队列和下行消息。
+    assert {:ok, _} = Dispatch.handle(msg, ctx)
+
+    assert_receive {:mmo_reliable, ^id, 1,
+                    %{ok: 1, request_id: 7, distance_m: 99.5, micro_x: 800} = hit}
+
+    assert {:ok, _} = Session.Codec.encode(hit)
+
+    miss = %{q | request_id: 8, direction: {0.0, 1.0, 0.0}}
+    assert {:ok, _} = Dispatch.handle({:remote_surface_query, miss}, ctx)
+    assert_receive {:mmo_reliable, ^id, 1, %{ok: 0, request_id: 8, reason: "no_target"} = reply}
+    assert {:ok, _} = Session.Codec.encode(reply)
+    :ok = GateServer.CliObserve.flush()
+  end
+
   setup do
     root = Path.join(System.tmp_dir!(), "magic_dispatch_#{System.unique_integer([:positive])}")
     File.mkdir_p!(root)
@@ -215,7 +280,7 @@ defmodule GateServer.VoximSpellDispatchTest do
 
     world = start_supervised!(world_spec, id: :world)
 
-    identity = make_ref()
+    identity = %MmoContracts.Session.Identity{session_epoch: 1, scene_epoch: 2, scene_id: 3}
     connection = start_supervised!({Connection, %{owner: self(), identity: identity}})
 
     actor = %{

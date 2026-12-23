@@ -560,16 +560,15 @@ defmodule VoxelRegion.Damage do
   end
 
   @doc "人物遮挡射线还要读取越过的附件面槽。混向过棱时，槽锚点可能属于射线两侧以外的页。"
-  def los_regions(origin, direction, range) do
+  def los_regions(origin, direction, range), do: elem(los_path(origin, direction, range), 0)
+
+  @doc "同一视线的装页顺序与待查附件面槽，供装页和实际遮挡裁决共用。"
+  def los_path(origin, direction, range) do
     alias VoxelRegion.{Attachments, MechanismVector}
     endpoint = MechanismVector.add(origin, MechanismVector.scale(direction, range))
-
-    owners =
-      for slot <- Attachments.faces_crossed(origin, endpoint),
-          uniq: true,
-          do: Attachments.region(slot)
-
-    Enum.uniq(ray_regions(origin, direction, {range, endpoint}) ++ owners)
+    faces = Attachments.faces_crossed(origin, endpoint)
+    owners = for slot <- faces, uniq: true, do: Attachments.region(slot)
+    {Enum.uniq(ray_regions(origin, direction, {range, endpoint}) ++ owners), faces}
   end
 
   # 先按终点判断能否越面。端外的面不能参与合轴，已到达的面才消除反除舍入。

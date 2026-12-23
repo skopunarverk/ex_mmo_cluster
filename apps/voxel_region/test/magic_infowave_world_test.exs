@@ -54,8 +54,8 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     File.cp!(@catalog, Path.join(root, "magic.json"))
     clock = start_supervised!({Agent, fn -> 1_000_000_000 end}, id: :infowave_clock)
 
-    w = start_world(root, clock, context[:backend])
-    a = make_actor()
+    w = start_world(root, clock, context[:backend], context[:bounds])
+    a = make_actor(@cid, Map.get(context, :x, 43.5))
 
     {:ok, _} =
       World.apply_edits(
@@ -68,11 +68,12 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     %{w: w, a: a, root: root, clock: clock, catalog: Catalog.load(@catalog)}
   end
 
-  defp start_world(root, clock, backend \\ nil) do
+  defp start_world(root, clock, backend \\ nil, bounds \\ nil) do
     start_supervised!(
       {World,
        [
          source: Source,
+         shard_bounds: bounds,
          projectile_backend: backend,
          world_profile: VoxelRegion.TestSupport.isolated_profile(),
          log: Log,
@@ -89,7 +90,7 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     )
   end
 
-  defp make_actor(cid \\ @cid, x \\ 43.5, scope \\ nil) do
+  defp make_actor(cid, x \\ 43.5, scope \\ nil) do
     a =
       %{
         cid: cid,
@@ -192,6 +193,186 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     t
   end
 
+  defp aimed(c, id, direction, hit) do
+    program = Enum.find(c.catalog.presets, &(&1.id == id)).program
+    seq = next()
+    {dx, dy, dz} = direction
+    {x, y, z} = hit.micro
+    {birth, occ} = hit.owner
+
+    bytes =
+      <<0x82, seq::64, seq::32, 1::64, 1, c.catalog.digest::binary, dx::float-64, dy::float-64,
+        dz::float-64, x::signed-64, y::signed-64, z::signed-64, hit.incarnation::64, birth::64,
+        occ::32, hit.material::16, hit.granularity, byte_size(program)::16, program::binary>>
+
+    {:ok, {:voxel_spell_intent, req}} = MmoContracts.Voxel.Codec.decode(bytes)
+    req
+  end
+
+  @tag x: 100.0,
+       extra_cells: [{{100, 0, 0}, 11}, {{180, 0, 0}, 11}, {{260, 0, 0}, 11}, {{400, 2, 0}, 11}]
+  test "冷页首面直连 0x82，300 米手边快传并慢展开，查询限频独立于施放", c do
+    :ok = World.compact(c.w)
+    stop_supervised!(:world)
+    c = %{c | w: start_world(c.root, c.clock)}
+    {:ok, _} = World.send_caster_state(c.w, @cid, 0, {self(), c.a.identity})
+    q = %{purpose: 1, direction: {1.0, 0.0, 0.0}}
+    state = :sys.get_state(c.w)
+    assert {[], keys, []} = World.Closure.needs(state, {:remote_surface_query, c.a, q})
+    assert keys == for(x <- 1..6, do: {0, {x, 0, 0}})
+    for x <- [2, 4, 6], do: refute(World.Pages.resident?(state, {0, {x, 0, 0}}))
+
+    assert {:error, :unsupported_purpose} =
+             World.remote_surface_query(c.w, c.a, %{q | purpose: 2})
+
+    assert {:ok, hit} = World.remote_surface_query(c.w, c.a, q)
+
+    assert %{
+             micro: {3200, 16, 0},
+             granularity: 0,
+             material: 11,
+             owner: {0, 0},
+             incarnation: 1,
+             hit_point: {400.0, 2.5, 0.5},
+             hit_normal: {-1.0, +0.0, +0.0},
+             distance_m: 300.0
+           } = hit
+
+    assert hit.world_seq == state.seq
+
+    for _ <- 2..c.catalog.quotas.quotes_per_caster_per_s,
+        do: assert({:ok, ^hit} = World.remote_surface_query(c.w, c.a, q))
+
+    assert {:error, :rate_limited} = World.remote_surface_query(c.w, c.a, q)
+    assert :sys.get_state(c.w).spell_sessions == state.spell_sessions
+    actor = Map.merge(c.a, %{received_us: 2_000_000, clock_node: node()})
+
+    for {id, i} <- Enum.with_index(["scorch", "draw_1mj"]) do
+      req = aimed(c, id, q.direction, hit)
+      assert {[], near, []} = World.Closure.needs(state, {:spell_intent, c.a, req})
+      refute {0, {6, 0, 0}} in near
+
+      assert {:error, :no_target} =
+               TestSupport.spell(c.w, %{actor | received_us: i * 1_000_000}, req)
+    end
+
+    req = aimed(c, "remote_lamp", q.direction, hit)
+    assert {[], far, []} = World.Closure.needs(state, {:spell_intent, c.a, req})
+    assert {0, {6, 0, 0}} in far
+
+    assert {[], stale, []} =
+             World.Closure.needs(state, {:spell_intent, c.a, %{req | catalog_digest: <<0::256>>}})
+
+    refute {0, {6, 0, 0}} in stale
+    assert {:ok, %{seq: born, outcome: nil}} = TestSupport.spell(c.w, actor, req)
+    id = {born, 0}
+    body = World.Structures.all(:sys.get_state(c.w))[id].body
+    assert_in_delta body.flight_s, 0.5, 0.002
+    for _ <- 1..10, do: fly(c, 0.05)
+    wave = World.Structures.all(:sys.get_state(c.w))[id].body.infowave
+    assert wave.speed == 600
+    duration = wave.decode_end_us - wave.decode_start_us
+    assert_in_delta duration, 1_519_000, 10_000
+    remaining = wave.decode_end_us - body.t0_us - 500_001
+    for _ <- 1..div(remaining, 50_000), do: fly(c, 0.05)
+    fly(c, rem(remaining, 50_000) / 1.0e6)
+    assert :decoding in TestSupport.observe(c.w, [], {{6, 0, 0}, {7, 1, 1}}).structures[id].status
+    fly(c, 0.000001)
+    lamp = World.Structures.all(:sys.get_state(c.w))[id].structure
+    assert lamp.status == :running
+    assert TestSupport.observe(c.w, [], {{6, 0, 0}, {7, 1, 1}}).structures[id].glow_w == 100
+    closed(c.w)
+
+    # 眼点到首面 300 m，手边到灯心 299.35 m。按 50 ms 拍推进，末拍在完成前 1 µs 分段。
+    assert lamp.e_op_mj == 2_833_736
+  end
+
+  @tag x: 100.0, extra_cells: [{{401, 2, 0}, 11}, {{280, 2, 240}, 11}]
+  test "容差内的方向不能让首面与直发 0x82 越过 300 m，斜向闭端仍命中", c do
+    d = {1.004, 0.0, 0.0}
+    target = %{micro: {3208, 16, 0}, incarnation: 1, owner: {0, 0}, material: 11, granularity: 0}
+    actor = Map.merge(c.a, %{received_us: 2_000_000, clock_node: node()})
+    shot = TestSupport.spell(c.w, actor, aimed(c, "remote_lamp", d, target))
+
+    assert {{:error, :no_target}, {:error, :no_target}} =
+             {shot, World.remote_surface_query(c.w, c.a, %{purpose: 1, direction: d})}
+
+    assert {:ok, hit} =
+             World.remote_surface_query(c.w, c.a, %{purpose: 1, direction: {0.6, 0.0, 0.8}})
+
+    assert_in_delta hit.distance_m, 300, 1.0e-9
+  end
+
+  @tag x: 35.9
+  test "方向容差不能让普通表面报价命中 30.1 m", c do
+    d = {1.004, 0.0, 0.0}
+    {:ok, hit} = World.remote_surface_query(c.w, c.a, %{purpose: 1, direction: d})
+    req = %{aimed(c, "scorch", d, hit) | action: 0}
+
+    assert {:error, :no_target} =
+             TestSupport.spell(
+               c.w,
+               Map.merge(c.a, %{received_us: 2_000_000, clock_node: node()}),
+               req
+             )
+  end
+
+  @tag x: 167.0, bounds: %{rx_min: 0, rz_min: 0}
+  test "片内首墙优先，跨片空射线在边界终止", c do
+    q = %{purpose: 1, direction: {-1.0, 0.0, 0.0}}
+    assert {:ok, %{distance_m: 100.0} = hit} = World.remote_surface_query(c.w, c.a, q)
+
+    assert {:error, :no_target} =
+             World.remote_surface_query(c.w, c.a, %{q | direction: {0.0, 1.0, 0.0}})
+
+    miss = %{q | direction: {0.0, 0.0, -1.0}}
+    req = aimed(c, "remote_lamp", miss.direction, hit)
+
+    for msg <- [{:remote_surface_query, c.a, miss}, {:spell_intent, c.a, req}] do
+      assert {[], keys, []} = World.Closure.needs(:sys.get_state(c.w), msg)
+      assert Enum.all?(keys, fn {0, {_, _, z}} -> z >= 0 end)
+    end
+
+    assert {:error, :outside_shard} = World.remote_surface_query(c.w, c.a, miss)
+
+    assert {:error, :outside_shard} =
+             TestSupport.spell(
+               c.w,
+               Map.merge(c.a, %{received_us: 2_000_000, clock_node: node()}),
+               req
+             )
+  end
+
+  for cause <- [:wall, :shard] do
+    @tag x: 300.0, bounds: %{rz_min: 0}
+    test "前摇期间冻结面视线失效，出手拒绝 #{cause}", c do
+      direction = {-1.0, 0.0, 0.0}
+      {:ok, hit} = World.remote_surface_query(c.w, c.a, %{purpose: 1, direction: direction})
+      request = aimed(c, "remote_lamp", direction, hit)
+      {:ok, current} = Actor.tool_context(c.a.player, c.a.identity)
+      actor = Map.merge(current, %{player: self(), received_us: 2_000_000, clock_node: node()})
+      key = {actor.identity, request.client_intent_seq}
+      ref = make_ref()
+      send(c.w, {:prepare_cast, key, actor, request, {self(), ref}})
+      assert_receive {:cast_prepared, ^key, %{windup_s: windup}}, 5_000
+      assert windup > 0
+
+      current =
+        if unquote(cause) == :wall do
+          {:ok, _} = World.apply_edits(c.w, [{{200, 2, 0}, 11}])
+          actor
+        else
+          %{actor | eye: {300.0, 2.5, -0.1}}
+        end
+
+      release = {:authorize_cast, key, current, request}
+      assert {[], keys, []} = World.Closure.needs(:sys.get_state(c.w), release)
+      assert Enum.all?(keys, fn {0, {_, _, z}} -> z >= 0 end)
+      send(c.w, release)
+      assert_receive {^ref, {:error, :cast_obstructed}}, 5_000
+    end
+  end
+
   test "抵达后首个 50 ms 已付构型费", c do
     id = launch(c)
     fly(c, World.Structures.all(:sys.get_state(c.w))[id].body.flight_s + 0.000001)
@@ -222,14 +403,14 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     commit(c)
     %{infowave: wave, t0_us: t0} = World.Structures.all(:sys.get_state(c.w))[id].body
     assert wave.launch_load_mj == 100_000_000
-    assert wave.decode_cost_mj == 2_959_154
+    assert wave.decode_cost_mj == 2_857_108
     assert wave.decode_start_us == t0 + 36_417
 
     assert [%{phase: :decoding, remaining_us: remaining}] =
              World.Projectiles.progress(:sys.get_state(c.w)).flights
 
     assert remaining == wave.decode_end_us - t0 - 50_000
-    assert_in_delta remaining, 284_000, 1_000
+    assert_in_delta remaining, 271_000, 1_000
     fly(c, 0.05)
     first = closed(c.w)
     assert first.infowave_decode_heat_mj > 0
@@ -563,8 +744,8 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
       World.Structures.neighbor_index(entries, c.catalog) |> Map.put(:passages, st.wave_passages)
 
     [neighbor] = World.Structures.neighbors_of(index, sid, entries[sid].body.rest, c.catalog)
-    # 过境 2.001775 J，解码停留 13.583 ms，等效 379.254405 W。
-    assert_in_delta neighbor.leak_w, 14.306375, 0.001
+    # 过境与抵达后 13.583 ms 解码合并为同一邻居。
+    assert_in_delta neighbor.leak_w, 14.319650, 0.001
   end
 
   test "墙内死亡后不再干扰晚出生的同批波包，交换提交顺序仍成立", c do
@@ -585,7 +766,7 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     for order <- [batch, Enum.reverse(batch)] do
       next = World.Projectiles.accept(st, order)
       refute next.thermal.structures[first]
-      assert next.thermal.structures[second].structure.e_op_mj == 92_416_281
+      assert next.thermal.structures[second].structure.e_op_mj == 94_254_981
     end
   end
 
@@ -631,9 +812,9 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     prepared =
       World.Projectiles.accept(st, [{first, 0.0, {:sample, 0.04, nil, nil, now - 10_000}}])
 
-    assert project.(st, [lamp]) == {2_209, 256_797, 2_634_421}
+    assert project.(st, [lamp]) == {2_213, 255_082, 2_621_110}
     split = project.(prepared, [{first, :decoding, {:decode, now}}, lamp])
-    assert split == {7_833, 457_605, 4_352_179}
+    assert split == {7_889, 456_809, 4_346_095}
     assert project.(st, [a, lamp]) == split
     assert project.(st, [lamp, a]) == split
   end
@@ -647,7 +828,7 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     second = launch(%{c | a: b})
     st = :sys.get_state(c.w)
     body = st.thermal.structures[first].body
-    finish = body.t0_us + 331_967
+    finish = body.t0_us + 319_603
     now = body.t0_us + 350_000
     assert body.infowave.decode_end_us == finish
     assert st.thermal.structures[second].body.t0_us == body.t0_us + 340_000
@@ -663,7 +844,7 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
 
     active = World.Projectiles.accept(st, [{first, :decoding, {:decode, finish}}])
     split = project.(active, [lamp])
-    assert split == {7_813, 457_098, 4_347_707}
+    assert split == {7_867, 456_321, 4_341_790}
     assert project.(st, [decode, lamp]) == split
     assert project.(st, [lamp, decode]) == split
   end

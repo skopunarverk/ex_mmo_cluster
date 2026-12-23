@@ -12,7 +12,13 @@ defmodule VoxelRegion.SpellClosureExactTest do
   @tag :corridor_review
   test "检查点与出手按当前眼点到起手冻结面的实际视线装页" do
     key = make_ref()
-    actor = %{cid: 1, player: self(), eye: {56.001, 56.0005, 55.999}, action_key: key}
+    actor = %{
+      cid: 1,
+      player: self(),
+      eye: {56.001, 56.0005, 55.999},
+      feet: {56.001, 54.5005, 55.999},
+      action_key: key
+    }
     current = %{actor | eye: {55.999, 56.0005, 56.001}}
     d = 1 / :math.sqrt(3)
     request = %{direction: {d, d, d}}
@@ -23,7 +29,10 @@ defmodule VoxelRegion.SpellClosureExactTest do
       target: %{micro: {576, 568, 568}}
     }
 
-    pending = %{actor: actor, request: request, checked: %{effect: effect}}
+    catalog = catalog()
+    bytes = Enum.find(catalog.presets, &(&1.id == "scorch")).program
+    {:ok, program} = Program.diagnose_ir(bytes, catalog)
+    pending = %{actor: actor, request: request, program: program, checked: %{effect: effect}}
     state = %{base_state() | pending_casts: %{1 => pending}}
 
     for action <- [:check_cast, :authorize_cast] do
@@ -101,6 +110,18 @@ defmodule VoxelRegion.SpellClosureExactTest do
       assert Enum.all?(exact, &match?({0, _}, &1))
       assert {0, {0, 0, 0}} in exact
     end
+  end
+
+  test "本片裁剪不吞掉独立弹道读集" do
+    state = Map.put(base_state(), :shard_bounds, VoxelRegion.ShardBounds.new!(rx_min: 0))
+    {bytes, prog} = bolt_program(state.magic)
+    key = make_ref()
+    actor = %{cid: 1, player: self(), eye: {1.0, 1.0, 1.0}, feet: {1.0, 0.0, 1.0}, action_key: key}
+    request = %{action: 1, direction: {-1.0, 0.0, 0.0}, program: bytes}
+    pending = %{actor: actor, request: request, program: prog}
+    state = %{state | pending_casts: %{1 => pending}}
+    assert {[], keys, []} = Closure.needs(state, {:authorize_cast, key, actor, request})
+    assert {0, {-2, 0, 0}} in keys
   end
 
   test "authorize_cast / check_cast / corridor_keys / residency_dependencies 不膨胀 L1–L5 粗层祖页" do

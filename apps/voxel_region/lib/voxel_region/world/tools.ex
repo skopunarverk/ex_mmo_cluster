@@ -8,7 +8,7 @@ defmodule VoxelRegion.World.Tools do
   require Logger
   alias VoxelRegion.Damage
   alias VoxelRegion.Prefab
-  alias VoxelRegion.{Combustion, Phase}
+  alias VoxelRegion.{Combustion, MechanismVector, Phase}
   alias VoxelRegion.World.Thermal
   import VoxelRegion.World.Canonical
 
@@ -77,7 +77,23 @@ defmodule VoxelRegion.World.Tools do
       end
     end
 
-    Damage.raycast(actor.eye, r.direction, tool["range_macro"], state, at)
+    # 首次进入片外微格即终止，不能先读片外数据，也不能因远端越界而丢弃近处首面。
+    at =
+      case {tool["action"], Map.get(state, :shard_bounds)} do
+        {"magic", %VoxelRegion.ShardBounds{} = bounds} ->
+          fn micro, s ->
+            if VoxelRegion.ShardBounds.owns_cell?(bounds, Damage.macro(%{micro: micro})),
+              do: at.(micro, s),
+              else: {:outside_shard, s}
+          end
+
+        _ -> at
+      end
+
+    case Damage.raycast(actor.eye, r.direction, tool["range_macro"], state, at) do
+      {:ok, :outside_shard, next} -> {:error, :outside_shard, next}
+      result -> result
+    end
   end
 
   @doc """
@@ -1135,16 +1151,17 @@ defmodule VoxelRegion.World.Tools do
   或越过有附件的面槽即被挡（设计 §6.4）。液体对攻击透明（同 `tool_target/4` 对非相变工具的液体规则）；线槽无厚度不挡。
   没有损伤许可的阻挡物也不当空气。返回 `{occluded?, state}`。
   """
-  def body_occluded?(state, eye, direction, distance) do
+  def body_occluded?(state, eye, direction, distance, faces \\ nil) do
     case Damage.raycast(eye, direction, distance, state, &solid_at/2) do
       {:ok, _, state} ->
         {true, state}
 
       {:error, :no_target, state} ->
-        to = List.to_tuple(for i <- 0..2, do: elem(eye, i) + elem(direction, i) * distance)
+        faces =
+          faces ||
+            Attachments.faces_crossed(eye, MechanismVector.add(eye, MechanismVector.scale(direction, distance)))
 
-        {Enum.any?(Attachments.faces_crossed(eye, to), &Map.has_key?(state.attachments, &1)),
-         state}
+        {Enum.any?(faces, &Map.has_key?(state.attachments, &1)), state}
     end
   end
 

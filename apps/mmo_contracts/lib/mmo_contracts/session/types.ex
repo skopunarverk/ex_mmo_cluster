@@ -807,6 +807,33 @@ defmodule MmoContracts.Session.ItemActionResult do
   defstruct @enforce_keys
 end
 
+defmodule MmoContracts.Session.RemoteSurfaceQuery do
+  @moduledoc "沿权威眼点查询首面，唯一用途 1 为远程显现。"
+  @enforce_keys [:identity, :request_id, :purpose, :direction]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.RemoteSurfaceResult do
+  @moduledoc "首面观察结果。拒绝时只保留身份、请求号和原因。"
+  @enforce_keys [:identity, :request_id, :reason]
+  defstruct @enforce_keys ++
+              [
+                ok: 0,
+                world_seq: 0,
+                micro_x: 0,
+                micro_y: 0,
+                micro_z: 0,
+                granularity: 0,
+                material: 0,
+                owner_birth: 0,
+                owner_occurrence: 0,
+                incarnation: 0,
+                hit_point: {0.0, 0.0, 0.0},
+                hit_normal: {0.0, 0.0, 0.0},
+                distance_m: 0.0
+              ]
+end
+
 defmodule MmoContracts.Session.ForgeProgress do
   @moduledoc "热锻提交后的单件进度。满工时仍须等待 ItemActionResult 确认入库。"
   @enforce_keys [

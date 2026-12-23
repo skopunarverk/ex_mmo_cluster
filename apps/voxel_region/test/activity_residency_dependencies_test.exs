@@ -297,7 +297,10 @@ defmodule VoxelRegion.ActivityResidencyDependenciesTest do
     # 射程取目录 v5 的 `limits.range_m`（魔法 v2 切片 3）。
     state = %{
       magic: %{limits: %{range_m: 2.0, local_domain_m: 2.0}},
-      pending_casts: %{1 => %{actor: actor, request: %{action: 1, direction: {1.0, 0.0, 0.0}}}},
+      pending_casts: %{
+        1 => %{actor: actor, program: %VoxelRegion.Magic.Program{kind: :caster_action},
+               request: %{action: 1, direction: {1.0, 0.0, 0.0}}}
+      },
       thermal: nil
     }
 

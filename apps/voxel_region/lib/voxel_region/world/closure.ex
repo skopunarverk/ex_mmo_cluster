@@ -7,7 +7,7 @@ defmodule VoxelRegion.World.Closure do
   或 `{keys, ids}`。键沿用各入口既有的预备键（`edit_keys`、`tool_regions`、`intent_keys`、prefab 足迹、窗口盒），只是改在 World 内求，
   这样接纳时按当前状态重算即是父稿 P4 的“按依赖版本复核”；P1仅按仍有owner的需求保留驻留。
   """
-  alias VoxelRegion.{Attachments, CollisionSource, Damage}
+  alias VoxelRegion.{Attachments, CollisionSource, Damage, ShardBounds}
   alias VoxelRegion.World.{Casting, Edits, Pages, Prefabs, Tools}
   import VoxelRegion.World.Canonical, only: [region_of: 1]
 
@@ -29,6 +29,7 @@ defmodule VoxelRegion.World.Closure do
       {:material_snapshot, 4},
       {:simulation_snapshot, 3},
       {:liquid_experiment, 2},
+      {:remote_surface_query, 3},
       {:spell_intent, 3},
       {:body_tool, 4},
       {:gm, 4},
@@ -118,7 +119,6 @@ defmodule VoxelRegion.World.Closure do
       {:freeze_protection_regions, 3},
       {:unfreeze_protection_region, 2},
       {:inspect_frozen_box, 3},
-      {:magic_range, 0},
       {:magic_digest, 0},
       {:validate_spell_program, 3},
       {:caster_state, 2},
@@ -321,6 +321,10 @@ defmodule VoxelRegion.World.Closure do
           _shield_obstacles, _candidates}
        ),
        do: {Pages.with_ancestors(Tools.tool_regions(%{eye: burst.center}, burst.radius_m)), []}
+
+  defp seeds(state, {:remote_surface_query, actor, request}) do
+    {[], ray_keys(state, actor.eye, request.direction, state.magic.infowave.max_range_m), []}
+  end
 
   defp seeds(state, {:spell_intent, actor, request}), do: magic(state, actor, request)
 
@@ -537,33 +541,41 @@ defmodule VoxelRegion.World.Closure do
     end
   end
 
-  # 与结算共用刷新后的角色与起手方向。
+  # 与结算共用刷新后的角色与起手方向，独立弹道和感知读集保留各自的空间契约。
   defp release_keys(state, %{actor: actor, request: request} = pending) do
-    with {[], keys, ids} <- magic(state, actor, request) do
-      flight = Casting.flight_keys(state, pending, actor, request)
-      reads = keys ++ Casting.frozen_keys(pending) ++ flight ++ Casting.sense_keys(pending, actor)
-      {[], Enum.uniq(reads), ids}
-    end
+    keys = cast_keys(state, pending)
+    flight = Casting.flight_keys(state, pending, actor, request)
+    path = Map.get_lazy(actor, :cast_path, fn -> Casting.frozen_path(state, pending, actor) end)
+    reads = keys ++ path.keys ++ flight ++ Casting.sense_keys(pending, actor)
+    {[], Enum.uniq(reads), []}
   end
+
+  @doc "前摇驻留和复验复用起手已解码程序。"
+  def cast_keys(state, %{actor: actor, request: request, program: program}),
+    do: magic_regions(state, actor, request.direction, Casting.aim_range(state.magic, program))
+
+  defp magic(%{magic: nil}, _, _), do: :none
 
   defp magic(state, actor, request) do
-    case state.magic do
-      # 施法与报价只读 L0 施法域（目录 v5 `limits.range_m`：准星射线、形成位置、脚下与〈附〉格面），
-      # 不物化区域载荷（不读 ring）、不写粗层几何（`entries: [], coarse: []`），故按精确 L0 页装入，
-      # 不做 27 邻页膨胀也不拉取 L1–L5 粗层祖页。
-      %{limits: limits} -> {[], magic_regions(actor, request.direction, limits), []}
-      _ -> :none
-    end
+    range = Casting.aim_range(state.magic, request)
+    {[], Enum.uniq(magic_regions(state, actor, request.direction, range)), []}
   end
 
-  defp magic_regions(actor, direction, limits) do
+  defp ray_keys(state, eye, direction, range) do
+    bounds = Map.get(state, :shard_bounds)
+    Damage.ray_regions(eye, direction, range)
+    |> Enum.take_while(&ShardBounds.owns_l0_region?(bounds, &1))
+    |> Enum.map(&{0, &1})
+  end
+
+  defp magic_regions(state, actor, direction, range) do
     eyes =
       case Map.get(actor, :aim_eyes) do
         list when is_list(list) and list != [] -> Enum.uniq([actor.eye | list])
         _ -> [actor.eye]
       end
 
-    rays = for eye <- eyes, r <- Damage.ray_regions(eye, direction, limits.range_m), do: {0, r}
+    rays = Enum.flat_map(eyes, &ray_keys(state, &1, direction, range))
 
     foot_keys =
       case Map.get(actor, :feet) do
@@ -577,7 +589,10 @@ defmodule VoxelRegion.World.Closure do
           []
       end
 
-    Enum.uniq(Tools.tool_regions(actor, limits.local_domain_m) ++ rays ++ foot_keys)
+    bounds = Map.get(state, :shard_bounds)
+    local = Tools.tool_regions(actor, state.magic.limits.local_domain_m) ++ foot_keys
+    owned = Enum.filter(local, fn {0, r} -> ShardBounds.owns_l0_region?(bounds, r) end)
+    owned ++ rays
   end
 
   defp box(box), do: {Enum.map(CollisionSource.regions(box), &{0, &1}), []}

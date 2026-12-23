@@ -8,7 +8,7 @@ defmodule VoxelRegion.World.Casting do
 
   ## 一次施放的流程
 
-  1. **入口**（`prepare_spell/4`）：目录 digest → `Program.diagnose_ir/2`（字节层与签名层，唯一信任边界）→ 作用面
+  1. **入口**（`prepare_input/2` → `prepare_spell/4`）：目录 digest → `Program.diagnose_ir/2`（字节层与签名层，唯一信任边界）→ 作用面
      （眼睛射线、形成位置、形成距离）→ 按当时的施放处读数 `Cost.quote_structure/3`。
      - action 0 报价：限频（`quotas.quotes_per_caster_per_s`），回 0x83 v2 全字段；数值检查违规只置 `rejects`。
      - action 1 施放：再校验间隔、作用对象与地块权限；数值检查违规即拒绝 `{:rejects, [检查名]}`，不进前摇。
@@ -66,7 +66,7 @@ defmodule VoxelRegion.World.Casting do
   施法者状态（QUIC 接纳与显式状态请求）时提交一次性开户充能。
   """
   require Logger
-  alias VoxelRegion.{Access, AnimaField, Damage, MechanismVector}
+  alias VoxelRegion.{Access, AnimaField, Damage, MechanismVector, ShardBounds}
   alias VoxelRegion.Magic.{Cost, Momentum, Program, Structure}
 
   alias VoxelRegion.World.{
@@ -400,19 +400,14 @@ defmodule VoxelRegion.World.Casting do
   def residency_dependencies(%{magic: nil}), do: {:error, :pending_cast_without_magic_catalog}
 
   def residency_dependencies(state) do
-    {keys, exact, ids} =
-      Enum.reduce(state.pending_casts, {[], [], []}, fn {_cid, pending}, {keys, exact, ids} ->
-        {more, precise, identities} =
-          VoxelRegion.World.Closure.needs(state, {:spell_intent, pending.actor, pending.request})
+    exact =
+      for {_, pending} <- state.pending_casts,
+          key <- VoxelRegion.World.Closure.cast_keys(state, pending) ++
+                   flight_keys(state, pending, pending.actor, pending.request),
+          uniq: true,
+          do: key
 
-        {fx, fy, fz} = pending.actor.feet
-        foot = {floor(fx), floor(fy + 0.5) - 1, floor(fz)}
-        foot_keys = [{0, region_of(foot)}]
-        flight = flight_keys(state, pending, pending.actor, pending.request)
-        {keys ++ more, exact ++ precise ++ foot_keys ++ flight, ids ++ identities}
-      end)
-
-    {:ok, {Enum.uniq(keys), Enum.uniq(exact), Enum.uniq(ids)}}
+    {:ok, {[], exact, []}}
   end
 
   # ---------------------------------------------------------------------------
@@ -500,7 +495,7 @@ defmodule VoxelRegion.World.Casting do
   @doc "全局系统功能：成功报价/施放按 World 顺序交给连接编码，施法状态先于对应成功回执；拒绝仍由调用方返回。"
   def publish_cast_reply(actor, request, {:ok, reply}) do
     {gate, ref} = actor.caster_recipient
-    send(gate, {:mmo_spell_reply, ref, request, reply})
+    send(gate, {:mmo_spell_reply, ref, Map.delete(request, :program_result), reply})
     :ok
   end
 
@@ -509,6 +504,39 @@ defmodule VoxelRegion.World.Casting do
   # ---------------------------------------------------------------------------
   # 入口：报价与前摇开始
   # ---------------------------------------------------------------------------
+
+  @doc "World 首次接纳时冻结单位方向与程序诊断。装页重放沿用输入，检查点和出手只更新视线。"
+  def prepare_input(_, {:remote_surface_query, actor, request}),
+    do: {:remote_surface_query, actor, unit_aim(request)}
+
+  def prepare_input(state, {:spell_intent, actor, request}),
+    do: {:spell_intent, actor, spell_input(state, request)}
+
+  def prepare_input(state, {:quote_cast, actor, request, from}),
+    do: {:quote_cast, actor, spell_input(state, request), from}
+
+  # 追踪目标确认回送原起手输入，保留程序和方向。
+  def prepare_input(_, {:prepare_cast, _, %{track_admission: _}, _, _} = message), do: message
+
+  def prepare_input(state, {:prepare_cast, key, actor, request, from}),
+    do: {:prepare_cast, key, actor, spell_input(state, request), from}
+
+  def prepare_input(state, {tag, key, actor, request}) when tag in [:check_cast, :authorize_cast] do
+    path = frozen_path(state, authorized_pending(state, key, actor), actor)
+    {tag, key, Map.put(actor, :cast_path, path), request}
+  end
+
+  def prepare_input(_, message), do: message
+
+  defp unit_aim(%{direction: {x, y, z} = direction} = request) do
+    length = MechanismVector.norm(direction)
+    %{request | direction: {x / length, y / length, z / length}}
+  end
+
+  defp spell_input(state, request) do
+    result = diagnose(state.magic, request)
+    request |> unit_aim() |> Map.put(:program_result, result)
+  end
 
   @doc """
   施法意图（0x82）的 World 入口。action 0 报价：`{:reply, {:ok, %{seq, outcome: nil, caster}}, state}`，不改世界；
@@ -520,9 +548,10 @@ defmodule VoxelRegion.World.Casting do
     CasterAccount.run(state, [actor.cid], &do_prepare_spell(&1, from, actor, request))
   end
 
-  defp do_prepare_spell(state, from, actor, request) do
-    with :ok <- current_catalog(state, request),
-         {:ok, program} <- decode_program(state, actor, request) do
+  defp do_prepare_spell(state, from, actor, input) do
+    {result, request} = Map.pop!(input, :program_result)
+
+    with {:ok, program} <- result do
       case request.action do
         0 ->
           quote_spell(state, actor, request, program)
@@ -531,11 +560,19 @@ defmodule VoxelRegion.World.Casting do
           case require_track_target(actor, request, program) do
             :ok -> cast_spell(state, from, actor, request, program)
             {:error, reason} -> reject(state, actor, request, :prepare, reason)
-            {:lookup, id, life} -> lookup_track_target(state, from, actor, request, id, life)
+            {:lookup, id, life} ->
+              lookup_track_target(state, from, actor, input, id, life)
           end
       end
     else
-      {:error, reason} -> reject(state, actor, request, :prepare, reason)
+      {:error, :stale_magic_catalog} -> reject(state, actor, request, :prepare, :stale_magic_catalog)
+      {:error, reason} ->
+        Logger.warning(
+          "voxel_magic_program_rejected cid=#{actor.cid} request_id=#{request.request_id} action=#{request.action} " <>
+            "bytes=#{byte_size(request.program)} program_sha=#{sha(request.program)} reason=#{inspect(reason)}"
+        )
+
+        reject(state, actor, request, :prepare, :invalid_program)
     end
   end
 
@@ -580,21 +617,13 @@ defmodule VoxelRegion.World.Casting do
   defp current_catalog(%{magic: %{digest: digest}}, %{catalog_digest: digest}), do: :ok
   defp current_catalog(_state, _request), do: {:error, :stale_magic_catalog}
 
-  # 字节层与签名层的唯一判定；拒绝原因带上下文只在这里写一次（决策稿 §8），线上只回 :invalid_program（W8）。
-  defp decode_program(state, actor, request) do
-    with {:ok, program} <- Program.diagnose_ir(request.program, state.magic),
-         :ok <- standalone_program(program) do
-      {:ok, program}
-    else
-      {:error, reason} ->
-        Logger.warning(
-          "voxel_magic_program_rejected cid=#{actor.cid} request_id=#{request.request_id} action=#{request.action} " <>
-            "bytes=#{byte_size(request.program)} program_sha=#{sha(request.program)} reason=#{inspect(reason)}"
-        )
-
-        {:error, :invalid_program}
-    end
+  defp diagnose(%{digest: digest} = catalog, %{catalog_digest: digest, program: bytes}) do
+    with {:ok, program} <- Program.diagnose_ir(bytes, catalog),
+         :ok <- standalone_program(program),
+         do: {:ok, program}
   end
+
+  defp diagnose(_, _), do: {:error, :stale_magic_catalog}
 
   # 普通表面锚没有部件、载荷和供能总线，不能对机构专用响应报价或扣费。
   defp standalone_program(%Program{groups: groups}) do
@@ -632,6 +661,50 @@ defmodule VoxelRegion.World.Casting do
         end
     end
   end
+
+  @doc "远距首面查询复用每角色报价窗口，不触碰施法会话。"
+  def admit_surface_query(%{magic: %{infowave: %{}}} = state, actor, %{purpose: 1}) do
+    case admit_quote(state, actor) do
+      {:error, :quote_rate} -> {:error, :rate_limited}
+      admitted -> admitted
+    end
+  end
+
+  def admit_surface_query(_, _, _), do: {:error, :unsupported_purpose}
+
+  @doc "沿权威眼点只读观测首面，施放时仍按目标身份独立复验。"
+  def remote_surface_query(state, actor, request) do
+    ray = %{direction: request.direction, granularity: 0, material: 0}
+    tool = magic_tool(state.magic.infowave.max_range_m)
+
+    case Tools.tool_target(state, actor, ray, tool) do
+      {:ok, %{granularity: g} = target, next} when g in 0..2 ->
+        {point, normal} = VoxelRegion.Magic.Semblance.face_hit(actor.eye, ray.direction, target.hit_micro)
+        distance = MechanismVector.norm(MechanismVector.sub(point, actor.eye))
+        hit = Map.take(target, [:micro, :granularity, :material, :owner, :incarnation])
+        {:reply, {:ok, Map.merge(hit, %{world_seq: next.seq, hit_point: point, hit_normal: normal, distance_m: distance})}, next}
+
+      {:ok, _, next} -> {:reply, {:error, :no_target}, next}
+      {:error, reason, next} -> {:reply, {:error, reason}, next}
+    end
+  end
+
+  @doc "装页只为本目录合法的手边传输程序扩展瞄准段。"
+  def aim_range(catalog, %Program{kind: :structure, groups: [%{form_anchor: %{id: "anchor.hand"}} = group]}) do
+    if transmit_motion(group), do: catalog.infowave.max_range_m, else: catalog.limits.range_m
+  end
+
+  def aim_range(catalog, %Program{}), do: catalog.limits.range_m
+
+  def aim_range(catalog, request) do
+    case Map.get_lazy(request, :program_result, fn -> diagnose(catalog, request) end) do
+      {:ok, program} -> aim_range(catalog, program)
+      {:error, _} -> catalog.limits.range_m
+    end
+  end
+
+  defp transmit_motion(group), do: Enum.find(group.motion, &(&1.id == "move.transmit"))
+  defp magic_tool(range), do: %{"range_macro" => range, "action" => "magic"}
 
   # 报价限频（设计 §4.2 末段，决策稿 P7）：每施法者任一 1 s 滑动窗口内至多目录 `quotas.quotes_per_caster_per_s` 次，
   # 超出显式拒绝 :quote_rate；被拒的报价不计入窗口。时间取 World 自己的单调时钟：限频保护的是 World 的计算，
@@ -841,8 +914,7 @@ defmodule VoxelRegion.World.Casting do
         _ -> {0, @no_site, @no_site}
       end
 
-    aim = MechanismVector.scale(request.direction, 1.0 / MechanismVector.norm(request.direction))
-    Map.merge(record, %{aim: aim, site_kind: kind, site_pos: site, site_normal: normal})
+    Map.merge(record, %{aim: request.direction, site_kind: kind, site_pos: site, site_normal: normal})
   end
 
   defp elapsed_through(quote, k),
@@ -1693,23 +1765,30 @@ defmodule VoxelRegion.World.Casting do
     end
   end
 
-  @doc "复验冻结效果时读取目标格及当前眼点至冻结面或连施起点的实际路径。"
-  def frozen_keys(%{checked: %{effect: %{site: _, target: target} = effect}, actor: actor}) do
-    regions =
-      case surface_ray(actor.eye, effect) do
-        nil -> []
-        {dir, range} -> Damage.los_regions(actor.eye, dir, range)
-      end
+  @doc "按本次检查的权威眼点冻结读取路径，装页和遮挡共用几何，实占仍在结算时读取。"
+  def frozen_path(state, %{checked: %{effect: %{site: _, target: target} = effect}}, actor) do
+    case surface_ray(actor.eye, effect) do
+      nil ->
+        local_path(state, target, [], nil)
 
-    [{0, region_of(Damage.macro(target))} | Enum.map(regions, &{0, &1})]
+      {dir, range} ->
+        {regions, faces} = Damage.los_path(actor.eye, dir, range)
+        local_path(state, target, regions, {dir, range, faces})
+    end
   end
 
-  def frozen_keys(%{checked: %{effect: %{ground: ground, target: point}}, actor: actor}) do
-    regions = Damage.segment_regions(actor.eye, point)
-    [{0, region_of(Damage.macro(ground))} | Enum.map(regions, &{0, &1})]
+  def frozen_path(state, %{checked: %{effect: %{ground: ground, target: point}}}, actor) do
+    local_path(state, ground, Damage.segment_regions(actor.eye, point), nil)
   end
 
-  def frozen_keys(_), do: []
+  def frozen_path(_, _, _), do: %{keys: [], ray: nil}
+
+  defp local_path(state, target, regions, ray) do
+    bounds = Map.get(state, :shard_bounds)
+    pages = [region_of(Damage.macro(target)) | regions]
+    {owned, outside} = Enum.split_with(pages, &ShardBounds.owns_l0_region?(bounds, &1))
+    %{keys: Enum.map(owned, &{0, &1}), ray: if(outside == [], do: ray, else: :outside_shard)}
+  end
 
   # 终点向命中面外偏移，避开闭区间端点自交。
   defp surface_ray(eye, %{site: site, normal: normal}) do
@@ -1719,14 +1798,12 @@ defmodule VoxelRegion.World.Casting do
     if length > 1.0e-6, do: {MechanismVector.scale(delta, 1 / length), length}
   end
 
-  defp clear_path?(state, actor, %{site: _} = effect, phase)
-       when phase in [:checkpoint, :release] do
-    case surface_ray(actor.eye, effect) do
-      nil ->
-        true
-
-      {direction, length} ->
-        {blocked, _} = Tools.body_occluded?(state, actor.eye, direction, length)
+  defp clear_path?(state, actor, %{site: _}, phase) when phase in [:checkpoint, :release] do
+    case actor.cast_path.ray do
+      nil -> true
+      :outside_shard -> false
+      {direction, length, faces} ->
+        {blocked, _} = Tools.body_occluded?(state, actor.eye, direction, length, faces)
         not blocked
     end
   end
@@ -1792,7 +1869,7 @@ defmodule VoxelRegion.World.Casting do
          kind: :caster_action,
          action: %{id: "energy.draw", params: %{"energy_mj" => requested_mj}}
        }) do
-    with {:ok, target, distance, {site, normal}, state} <- spell_target(state, actor, request) do
+    with {:ok, target, distance, {site, normal}, state} <- spell_target(state, actor, request, state.magic.limits.range_m) do
       {:ok,
        %{
          kind: :caster_action,
@@ -1900,7 +1977,7 @@ defmodule VoxelRegion.World.Casting do
          kind: :structure,
          groups: [%{form_anchor: %{id: "anchor.volley", params: params}}]
        }) do
-    with {:ok, target, distance, _, next} <- spell_target(state, actor, request) do
+    with {:ok, target, distance, _, next} <- spell_target(state, actor, request, state.magic.limits.range_m) do
       {:ok, Volley.lock(target, distance, actor.eye, params), next}
     end
   end
@@ -1914,10 +1991,10 @@ defmodule VoxelRegion.World.Casting do
     effect = %{kind: :structure, target: nil, formation: cell, formation_distance_m: 0.0,
                cells: self_airspace_cells(actor, cell)}
 
-    case Enum.find(group.motion, &(&1.id == "move.transmit")) do
+    case transmit_motion(group) do
       nil -> {:ok, effect, state}
       %{params: params} ->
-        with {:ok, target, _, {site, normal}, state} <- spell_target(state, actor, request) do
+        with {:ok, target, _, {site, normal}, state} <- spell_target(state, actor, request, state.magic.infowave.max_range_m) do
           {:ok, Map.merge(effect, %{transmit: params, target: target, site: site, normal: normal}), state}
         end
     end
@@ -1950,7 +2027,7 @@ defmodule VoxelRegion.World.Casting do
          kind: :structure,
          groups: [%{form_anchor: %{id: "anchor.surface"}}]
        }) do
-    with {:ok, target, distance, {site, normal}, state} <- spell_target(state, actor, request) do
+    with {:ok, target, distance, {site, normal}, state} <- spell_target(state, actor, request, state.magic.limits.range_m) do
       cell = Damage.macro(target)
 
       {:ok,
@@ -1966,11 +2043,11 @@ defmodule VoxelRegion.World.Casting do
     end
   end
 
-  # 施法者眼睛射线（与工具同一权威射线，射程目录 `limits.range_m`）：射程内没命中为 :no_target（决策稿 P13），首个命中
+  # 施法者眼睛射线（与工具同一权威射线，仅〈传〉使用远距上限）：射程内没命中为 :no_target（决策稿 P13），首个命中
   # 必须是请求的目标。支持服务端权威预测眼点序列（消除移动超前导致的平行射线偏移）。返回目标、形成距离与精确命中面。
   # 施法域只在报价的 T6 判一次（决策稿 §3.5），这里不判距离。
-  defp spell_target(state, actor, request) do
-    tool = %{"range_macro" => state.magic.limits.range_m, "action" => "magic"}
+  defp spell_target(state, actor, request, range) do
+    tool = magic_tool(range)
 
     case Tools.resolve_tool_target(
            state,

@@ -204,7 +204,7 @@ defmodule VoxelRegion.Access do
     source: :read,
     admit_island_seam: :read,
     stats: :read,
-    magic_range: :read,
+    remote_surface_query: :read,
     magic_digest: :read,
     validate_spell_program: :read,
     caster_state: :read,

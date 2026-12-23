@@ -649,6 +649,56 @@ defmodule GateServer.Session.Dispatch do
     end
   end
 
+  def handle({:remote_surface_query, request}, %{status: :in_scene, cid: cid} = state) do
+    {gate, _} = state.sink.ref
+    world_mod = Map.get(state, :world_mod, VoxelRegion.World)
+
+    reply =
+      with {:ok, actor} <- resolve_actor_context(state),
+           {:ok, hit} <- world_mod.remote_surface_query(state.world_ref, actor, request) do
+        {x, y, z} = hit.micro
+        {birth, occurrence} = hit.owner
+        %MmoContracts.Session.RemoteSurfaceResult{
+          identity: state.identity,
+          request_id: request.request_id,
+          ok: 1,
+          reason: "ok",
+          world_seq: hit.world_seq,
+          micro_x: x,
+          micro_y: y,
+          micro_z: z,
+          granularity: hit.granularity,
+          material: hit.material,
+          owner_birth: birth,
+          owner_occurrence: occurrence,
+          incarnation: hit.incarnation,
+          hit_point: hit.hit_point,
+          hit_normal: hit.hit_normal,
+          distance_m: hit.distance_m
+        }
+      else
+        {:error, reason} ->
+          %MmoContracts.Session.RemoteSurfaceResult{
+            identity: state.identity,
+            request_id: request.request_id,
+            reason: format_gameplay_reason(reason)
+          }
+      end
+
+    Sink.reliable(gate, state.identity, :control, reply)
+    emit(state, "magic.remote_surface_query", %{
+      cid: cid,
+      request_id: request.request_id,
+      purpose: request.purpose,
+      ok: reply.ok,
+      reason: reply.reason,
+      world_seq: reply.world_seq,
+      distance_m: reply.distance_m
+    })
+
+    {:ok, state}
+  end
+
   # 地脉透视只向施法连接单播，客户端坐标不参与扫描。
   def handle({:prospect_action, request}, %{status: :in_scene, cid: cid} = state) do
     {gate, _} = state.sink.ref

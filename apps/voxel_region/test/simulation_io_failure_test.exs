@@ -175,7 +175,49 @@ defmodule VoxelRegion.SimulationIoFailureTest do
     assert World.admission_status(world).held_sequences == 0
   end
 
-  defp heat_world(power, tolerance) do
+  test "模拟 I/O 已失败时，Player 起手只回错一次并清动作槽，不再诊断程序" do
+    {world, _} = heat_world(2_000.0, 0.001, magic_catalog_path: VoxelRegion.Magic.Catalog.published_path())
+    page = {0, {4, 0, 0}}
+    refute Pages.resident?(:sys.get_state(world), page)
+    ControlledRead.mode(:fail, self(), page)
+    assert_receive {:simulation_io_read, _, ^page}, 2_500
+    await(fn -> World.stats(world).simulation_io.status == :failed end)
+
+    # 测试进程仅替代 Player 邮箱，沿用正式请求信封和回执标签。
+    magic = :sys.get_state(world).magic
+    program = Enum.find(magic.presets, &(&1.id == "remote_lamp")).program
+    id = %MmoContracts.Session.Identity{session_epoch: 1, scene_id: 2, scene_epoch: 3}
+    key = {id, 22}
+    actor = %{cid: 101, player: self(), identity: id, eye: {100.0, 2.5, 0.5}, feet: {100.0, 1.0, 0.5}}
+    request = %{
+      action: 1, catalog_digest: magic.digest, program: program, direction: {1.0, 0.0, 0.0},
+      request_id: 23, client_intent_seq: 22, logical_scene_id: 2, micro: {3200, 16, 0},
+      granularity: 0, material: 11, incarnation: 1, owner: {0, 0}
+    }
+    ref = make_ref()
+    from = {self(), {:spell_reply, ref}}
+    session = :trace.session_create(:failed_spell_input, self(), [])
+
+    try do
+      :trace.function(session, {VoxelRegion.Magic.Program, :diagnose_ir, 2}, true, [:local])
+      :trace.process(session, world, true, [:call])
+      send(world, {:player_spell_request, ref, from, {:prepare_cast, key, actor, request, from}})
+      assert_receive {:cast_failed, ^key}, 1_000
+      assert_receive {{:spell_reply, ^ref}, {:error, {:simulation_input_failed, _}}}, 1_000
+      assert World.admission_status(world).ready_count == 0
+      assert World.stats(world).page_waiters == 0
+      marker = :trace.delivered(session, world)
+      assert_receive {:trace_delivered, ^world, ^marker}, 1_000
+      refute_received {:trace, ^world, :call, {VoxelRegion.Magic.Program, :diagnose_ir, _}}
+      refute_received {{:spell_reply, ^ref}, _}
+      refute_received {:cast_failed, ^key}
+      refute_received {:simulation_io_read, _, _}
+    after
+      :trace.session_destroy(session)
+    end
+  end
+
+  defp heat_world(power, tolerance, restart_opts \\ []) do
     root = Path.join(System.tmp_dir!(), "thermal_io_#{System.unique_integer([:positive])}")
     File.mkdir_p!(Path.join(root, "prefabs"))
     on_exit(fn -> ControlledRead.clear(); File.rm_rf!(root) end)
@@ -192,7 +234,7 @@ defmodule VoxelRegion.SimulationIoFailureTest do
       emissivity: 0.0, view_range_cells: 8, power_w: power, energy_j: 100_000.0}))
     assert :ok = World.thermal_experiment(world, heat)
     stop_supervised!(World)
-    world = start_supervised!({World, opts})
+    world = start_supervised!({World, opts ++ restart_opts})
     {world, root}
   end
 

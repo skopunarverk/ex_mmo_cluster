@@ -144,7 +144,7 @@ defmodule VoxelRegion.WaveReleasePagesTest do
     preset = Enum.find(catalog.presets, &(&1.id == "remote_explosion"))
     # 调整 energy.load，使结构在解码末拍耗尽。
     program = :binary.replace(preset.program, <<27::16, 0x347E::16>>, <<27::16, 13030::16>>)
-    v = :math.sqrt(28 ** 2 + 8.65 ** 2)
+    # 按新衰减系数取约 39 m 保留原光学厚度，瞄准段平行于页界，跨页外围格只在释放时才需读取。
 
     request = %{
       request_id: 1,
@@ -152,7 +152,7 @@ defmodule VoxelRegion.WaveReleasePagesTest do
       logical_scene_id: 1,
       action: 1,
       catalog_digest: catalog.digest,
-      direction: {28 / v, 0.0, 8.65 / v},
+      direction: {1.0, 0.0, 0.0},
       program: program,
       micro: {576, 192, 504},
       granularity: 0,
@@ -176,7 +176,7 @@ defmodule VoxelRegion.WaveReleasePagesTest do
 
         File.mkdir!(c.root)
         w = MagicWorld.start_world(c)
-        {:ok, _} = World.apply_edits(w, [{anchor, 11}, {neighbor, 11}, {{44, 22, 54}, 11}])
+        {:ok, _} = World.apply_edits(w, [{anchor, 11}, {neighbor, 11}, {{33, 22, 63}, 11}])
         :ok = World.compact(w)
         stop_supervised!(:world)
         w = MagicWorld.start_world(c)
@@ -212,9 +212,9 @@ defmodule VoxelRegion.WaveReleasePagesTest do
       gate: self(),
       identity: identity,
       player: self(),
-      eye: {44.0, 24.5, 54.5},
-      feet: {44.0, 23.0, 54.5},
-      position: {44.0, 23.9, 54.5},
+      eye: {33.0, 24.5, 63.15},
+      feet: {33.0, 23.0, 63.15},
+      position: {33.0, 23.9, 63.15},
       life_generation: 1,
       tick_us: 16_667,
       controller: :player,

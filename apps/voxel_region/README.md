@@ -127,6 +127,6 @@ World 在 `handle_call` 入口对每个请求调用 `Access.admit/1`：消息未
 
 ### InfoWave 快传和慢展开（目录 v7）
 
-按[统筹决策 §3](../../docs/10-active/cross-cutting/2026-12-23-unified-highspeed-and-infowave-design.md)保留 30 m 取点、空气衰减 0.008/m 与现行线协议。World 在发射时记录初始装载，抵达时冻结计划，按当前锚和权限推进并沉积。累计应付额用 [Elixir 整数除法](https://hexdocs.pm/elixir/Kernel.html#div/2) 实现非负数四舍五入，区间差在任意分段下都闭合。沿用 [PBRT §11.4 的网格 DDA](https://pbr-book.org/4ed/Volume_Scattering/Media) 和 Damage 的有序微格区间，按段中点读邻域。普通过境影响由 World 交下一热拍消费，与有权干预场分账。
+按[统筹决策 §3](../../docs/10-active/cross-cutting/2026-12-23-unified-highspeed-and-infowave-design.md)发布目录 `f49caac7adb263d0cdf90870707dcb8799b25b03ecc2e0cf439ea357f79ae5e4`，空气衰减 0.006/m，旧 v6 离线迁移直接指向该摘要。Hello 77 的 72/73 只查本片首面，只有合法 `move.transmit` 可用 300 m 取点，普通射程 30 m、形成域 6 m 和工具距离 8 m 不变。World 在发射时记录初始装载，抵达时冻结计划，按当前锚和权限推进并沉积。累计应付额用 [Elixir 整数除法](https://hexdocs.pm/elixir/Kernel.html#div/2) 实现非负数四舍五入，区间差在任意分段下都闭合。沿用 [PBRT §11.4 的网格 DDA](https://pbr-book.org/4ed/Volume_Scattering/Media) 和 Damage 的有序微格区间，按段中点读邻域。普通过境影响由 World 交下一热拍消费，与有权干预场分账。
 
-在本目录用 WSL 执行 `mix test --no-start test/magic_infowave{,_world}_test.exs test/magic_ir_test.exs --seed 0`。ExUnit 输出目录与纯值结算结果，独立 World 由测试时钟驱动，使用发布预设施法，核对阶段投影、挖锚终止、双向过境、区间实付与整数账。百米仅作纯值对照，未开放远距查询，不涉及数据库或客户端。
+在本目录用 WSL 执行 `mix test --no-start test/magic_infowave{,_world}_test.exs test/magic_ir_test.exs --seed 0`。ExUnit 输出目录与纯值结算结果，独立 World 由测试时钟驱动，使用发布预设施法，核对阶段投影、挖锚终止、双向过境、区间实付与整数账。300 m 用例从冷文件页查询首面，复用其身份编码 0x82，按 50 ms 推进至点亮，检查账差。不涉及数据库或客户端。
