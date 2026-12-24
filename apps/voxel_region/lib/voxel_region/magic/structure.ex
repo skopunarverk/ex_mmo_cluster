@@ -2883,6 +2883,14 @@ defmodule VoxelRegion.Magic.Structure do
   def port_temperature(%__MODULE__{c_th_j_per_k: nil}), do: nil
   def port_temperature(%__MODULE__{} = s), do: s.t_ref_k + s.e_th_mj / 1000 / s.c_th_j_per_k
 
+  @doc "读取终止热释放请求记录的端口温度（无请求时回退结构当前端口温度，供 `wire/1` 与 `World.Structures.end_wave/6` 共用）。"
+  def terminal_port_temperature(%__MODULE__{} = s, requests) do
+    Enum.find_value(requests, port_temperature(s), fn
+      {:release_thermal, _mj, port} -> port / 1
+      _ -> nil
+    end)
+  end
+
   @doc "结构当前相干度 C = 1 − c_d·debt（§4.3），供速率耦合等运行期读取。"
   @spec coherence_value(t(), Catalog.t()) :: float()
   def coherence_value(%__MODULE__{} = s, %Catalog{runtime: rt}), do: coherence(s, rt)
@@ -2949,11 +2957,7 @@ defmodule VoxelRegion.Magic.Structure do
          }}
       ) do
     # 终止拍的储能池已清空，端口温度取终止释放请求里记下的值（终止前一刻）。
-    port =
-      Enum.find_value(requests, port_temperature(s), fn
-        {:release_thermal, _mj, port} -> port
-        _ -> nil
-      end)
+    port = terminal_port_temperature(s, requests)
 
     x = if s.status == :running, do: load_ratio(s), else: x
 
@@ -3148,21 +3152,23 @@ defmodule VoxelRegion.Magic.Structure do
         line = advance.(part, acc)
         dose = dose + t * extra
         {prop, decode} = charges.(elapsed)
-        prop = min(prop, s.e_op_mj)
+        {prop_op, prop_th} = split_prop_charge(s, prop)
+        prop_total = prop_op + prop_th
         cost = round((power * elapsed + line.repair_j + line.overline_j + line.repay_j) * 1000)
-        upkeep = min(s.e_op_mj - prop, cost)
-        paid = min(s.e_op_mj - prop - upkeep, decode)
+        upkeep = min(s.e_op_mj - prop_op, cost)
+        paid = min(s.e_op_mj - prop_op - upkeep, decode)
         debt = round(line.debt * @micro)
 
         next = %{
           s
-          | e_op_mj: s.e_op_mj - prop - upkeep - paid,
+          | e_op_mj: s.e_op_mj - prop_op - upkeep - paid,
+            e_th_mj: s.e_th_mj - prop_th,
             debt_micro: debt,
             debt_int_micro: min(debt, round(line.debt_int * @micro))
         }
 
         if elapsed >= dt or coherence(next, rt) < rt.coherence_min or next.e_op_mj < next.e_min_mj do
-          {:halt, {next, prop, upkeep, paid, elapsed, env + dose / elapsed, line.repair_cap}}
+          {:halt, {next, prop_total, upkeep, paid, elapsed, env + dose / elapsed, line.repair_cap}}
         else
           {:cont, {line, dose}}
         end
@@ -3203,6 +3209,20 @@ defmodule VoxelRegion.Magic.Structure do
        ledger: ledger(stored_mj(s), final, %{}, out)
      }}
   end
+
+  # 高温结构（e_th_mj > 0）的总装载同时包含操作能与正热焓，按二者占比同步承担传输传播衰减，
+  # 避免把整份热焓衰减转嫁到 e_op_mj 而导致高能热结构在百米内空中耗尽；无热或冷阱结构（e_th_mj <= 0）
+  # 仍只从 e_op_mj 扣除以保持负热焓账目闭合。
+  defp split_prop_charge(_s, 0), do: {0, 0}
+
+  defp split_prop_charge(%{e_op_mj: op, e_th_mj: th}, prop) when th > 0 do
+    total = op + th
+    clamped = min(prop, total)
+    prop_th = div(clamped * th + div(total, 2), total)
+    {clamped - prop_th, prop_th}
+  end
+
+  defp split_prop_charge(%{e_op_mj: op}, prop), do: {min(prop, op), 0}
 
   defp stored_mj(s), do: s.e_op_mj + s.e_th_mj + s.kinetic_mj + s.pending_leak_mj
 

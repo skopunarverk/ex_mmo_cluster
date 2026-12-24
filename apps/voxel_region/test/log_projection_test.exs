@@ -84,4 +84,51 @@ defmodule VoxelRegion.LogProjectionTest do
     assert LogProjection.since(index, %{5 => txn}, 2, {1, 0, 1}, 0) == []
     assert LogProjection.since(index, %{5 => txn}, 1, {-1, 0, 1}, 0) == []
   end
+
+  test "project_bursts retains remote bursts whose parent structure is visible in the same txn, respects source and parent_structure_id, and drops unrelated or nil-deleted far bursts" do
+    box = {{0, 0, 0}, {1, 1, 1}}
+    remote_id = {42, 0}
+    far_id = {99, 0}
+    deleted_id = {88, 0}
+
+    remote_burst = %{
+      t0_us: 1_000_000,
+      center: {360.0, 5.0, 5.0},
+      radius_m: 7.175,
+      energy_mj: 4_300_000_000,
+      temperature_k: 933.0
+    }
+
+    far_burst = %{remote_burst | center: {900.0, 5.0, 5.0}}
+    pierce_child = Map.put(remote_burst, :parent_structure_id, remote_id)
+    unrelated_mech_same_id = %{remote_burst | center: {900.0, 5.0, 5.0}}
+
+    txn = %{
+      seq: 43,
+      entries: [],
+      coarse: [],
+      structures: %{
+        remote_id => %{origin: {5.0, 5.0, 5.0}, rest: {360.0, 5.0, 5.0}, live: 6},
+        far_id => %{origin: {700.0, 5.0, 5.0}, rest: {900.0, 5.0, 5.0}, live: 6},
+        deleted_id => nil
+      },
+      bursts: %{
+        {:structure, remote_id} => remote_burst,
+        {:structure, far_id} => far_burst,
+        {:structure, deleted_id} => far_burst,
+        {:mechanical_impact, {999, 1}} => pierce_child,
+        {:mechanical_impact, remote_id} => unrelated_mech_same_id
+      }
+    }
+
+    projected = VoxelRegion.PropertyObservation.project(txn, box)
+    assert Map.has_key?(projected.structures, remote_id)
+
+    assert projected.bursts == %{
+             {:structure, remote_id} => remote_burst,
+             {:mechanical_impact, {999, 1}} => remote_burst
+           }
+
+    refute Map.has_key?(projected.bursts[{:mechanical_impact, {999, 1}}], :parent_structure_id)
+  end
 end

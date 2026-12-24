@@ -124,9 +124,34 @@ defmodule VoxelRegion.PropertyObservation do
   end
   defp project_volleys(value, _), do: value
 
-  # 能量爆发（Hello 49）：按爆发中心所在宏格投影，与待施放的手边出发点同一判据。
-  defp project_bursts(%{bursts: bursts} = value, box),
-    do: %{value | bursts: Map.filter(bursts, fn {_, b} -> contains?(VoxelRegion.Magic.Semblance.macro(b.center), box) end)}
+  # 能量爆发（Hello 49）：按爆发中心所在宏格投影；对 `:structure` 来源，若同一事务中已投影的可见结构
+  # 产出对应爆发则随其记录透传；对 `:mechanical_impact`，仅当携带显式内部父引用 `:parent_structure_id`
+  # 且父结构同批可见时随父透传，并在投影输出中剥离该内部键，避免无关机械事件误关联。
+  defp project_bursts(%{bursts: bursts} = value, box) do
+    visible_structures = Map.get(value, :structures, %{})
+    visible_states = Map.get(value, :structure_states, %{})
+
+    projected =
+      Enum.reduce(bursts, %{}, fn {{source, id} = key, b}, acc ->
+        parent_id =
+          case source do
+            :structure -> id
+            :mechanical_impact -> Map.get(b, :parent_structure_id)
+            _ -> nil
+          end
+
+        keep? =
+          contains?(VoxelRegion.Magic.Semblance.macro(b.center), box) or
+            (parent_id != nil and
+               (is_map(Map.get(visible_structures, parent_id)) or
+                  is_map(Map.get(visible_states, parent_id))))
+
+        if keep?, do: Map.put(acc, key, Map.delete(b, :parent_structure_id)), else: acc
+      end)
+
+    %{value | bursts: projected}
+  end
+
   defp project_bursts(value, _box), do: value
   @doc "实时整帧按接收方空间谓词投影；空帧仍表示清除。"
   def project_falls(%{liquid_falls: frame} = value, contains?) do

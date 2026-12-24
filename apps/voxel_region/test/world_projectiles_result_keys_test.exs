@@ -159,8 +159,11 @@ defmodule VoxelRegion.WaveReleasePagesTest do
     on_exit(fn -> File.rm_rf!(root) end)
     catalog = Catalog.load(Catalog.published_path())
     preset = Enum.find(catalog.presets, &(&1.id == "remote_explosion"))
-    # 调整 energy.load，使结构在解码末拍耗尽。
-    program = :binary.replace(preset.program, <<27::16, 0x347E::16>>, <<27::16, 13030::16>>)
+    # 调整为紧凑模式与 160 kJ（0x2640）操作能，通过首拍报价后在解码阶段耗尽并触发跨页多格释放。
+    program =
+      preset.program
+      |> :binary.replace(<<27::16, 0x347E::16>>, <<27::16, 0x2640::16>>)
+      |> :binary.replace(<<31::16, 1>>, <<31::16, 2>>)
     # 按新衰减系数取约 39 m 保留原光学厚度，瞄准段平行于页界，跨页外围格只在释放时才需读取。
 
     request = %{

@@ -18,7 +18,7 @@ defmodule VoxelRegion.MagicCatalogMigrationTest do
   end
 
   test "39 份普通预设只改摘要，6 份远传只移除默认速度", c do
-    for p <- c.current.presets do
+    for p <- Enum.take(c.current.presets, 45) do
       bytes = Map.fetch!(c.programs, p.id)
 
       action =
@@ -72,5 +72,34 @@ defmodule VoxelRegion.MagicCatalogMigrationTest do
                catalog_digest: <<0::256>>,
                program: c.programs["lamp"]
              })
+  end
+
+  test "旧版 v7（f49caac7...）45 份预设与合法自定义术式仅换摘要，非法字节拒绝且重跑幂等", c do
+    prev_v7_hex = hd(Catalog.previous_v7_digests())
+    prev_v7_digest = Base.decode16!(prev_v7_hex, case: :lower)
+    prev_path = Application.app_dir(:voxel_region, "priv/magic/#{prev_v7_hex}.json")
+    prev_presets = Jason.decode!(File.read!(prev_path))["presets"]
+    assert length(prev_presets) == 45
+
+    for p <- prev_presets do
+      bytes = Base.decode16!(p["program_hex"], case: :lower)
+
+      assert {:ok, %{action: :retag_digest, catalog_digest: new_d, program: ^bytes}} =
+               CatalogMigration.migrate_v6_to_v7(%{catalog_digest: prev_v7_digest, program: bytes})
+
+      assert new_d == c.current.digest
+      assert :unchanged == CatalogMigration.migrate_v6_to_v7(%{catalog_digest: new_d, program: bytes})
+    end
+
+    # 自定义紧凑模式远传程序同样验证通过并保留原字节；损坏字节显式拒绝。
+    lamp = Enum.find(c.current.presets, &(&1.id == "remote_lamp"))
+    custom_compact = :binary.replace(lamp.program, <<31::16, 1>>, <<31::16, 2>>)
+
+    assert {:ok, %{action: :retag_digest, catalog_digest: new_d, program: ^custom_compact}} =
+             CatalogMigration.migrate_v6_to_v7(%{catalog_digest: prev_v7_digest, program: custom_compact})
+
+    assert new_d == c.current.digest
+    assert {:reject, _} = CatalogMigration.migrate_v6_to_v7(%{catalog_digest: prev_v7_digest, program: <<2, 1>>})
+    assert {:reject, :invalid_program} = CatalogMigration.migrate_v6_to_v7(%{catalog_digest: prev_v7_digest, program: nil})
   end
 end

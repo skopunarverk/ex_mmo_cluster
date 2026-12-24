@@ -72,23 +72,26 @@ defmodule VoxelRegion.MagicInfoWaveTest do
     end
   end
 
-  test "v7 只调整传输射程与衰减，预设字节不变" do
+  test "v7 调整远程射程至 500 m 与空气衰减 0.0035/m，既有 45 份预设字节不变并追加两份远距预设" do
     path = Catalog.published_path()
     catalog = Catalog.load(path)
 
     old =
       Path.join(
         Path.dirname(path),
-        "879e4f6d036a5621c2e0f35138495a3dbed1295daf2557276ff589633aafa7c2.json"
+        "f49caac7adb263d0cdf90870707dcb8799b25b03ecc2e0cf439ea357f79ae5e4.json"
       )
       |> File.read!()
       |> JSON.decode!()
 
     data = File.read!(path) |> JSON.decode!()
-    assert length(catalog.presets) == 45
-    assert data["presets"] == old["presets"]
+    assert length(catalog.presets) == 47
+    assert Enum.take(data["presets"], 45) == old["presets"]
+
+    assert Enum.map(Enum.drop(catalog.presets, 45), & &1.id) ==
+             ["remote_sky_pillar", "remote_nova"]
     assert catalog.limits.range_m == 30.0 and catalog.limits.local_domain_m == 6.0
-    assert %{air_atten_per_m: 0.006, max_range_m: 300.0} = catalog.infowave
+    assert %{air_atten_per_m: 0.0035, max_range_m: 500.0} = catalog.infowave
 
     for invalid <- [
           Map.delete(data["infowave"], "max_range_m"),
@@ -100,11 +103,11 @@ defmodule VoxelRegion.MagicInfoWaveTest do
     end
   end
 
-  test "六个远程预设逐个通过签名与手边报价" do
+  test "八个远程预设逐个通过签名与手边报价" do
     c = Catalog.load(Catalog.published_path())
 
     for id <-
-          ~w(remote_lamp remote_scorch remote_explosion remote_cold_trap remote_viscous_field remote_dispel) do
+          ~w(remote_lamp remote_scorch remote_explosion remote_cold_trap remote_viscous_field remote_dispel remote_sky_pillar remote_nova) do
       assert p = Enum.find(c.presets, &(&1.id == id))
       assert {:ok, program} = Program.diagnose_ir(p.program, c)
       q = Cost.quote_structure(program, c, @site)
@@ -119,9 +122,10 @@ defmodule VoxelRegion.MagicInfoWaveTest do
       {tx, out} = Structure.step_transmit(s, env, 0.1, 4.0, c)
 
       assert out.ledger.out.prop_radiation_mj ==
-               round((s.e_op_mj + abs(s.e_th_mj)) * (1 - :math.exp(-0.006 * 4)))
+               round((s.e_op_mj + abs(s.e_th_mj)) * (1 - :math.exp(-c.infowave.air_atten_per_m * 4)))
 
-      assert tx.e_op_mj < s.e_op_mj - out.ledger.out.prop_radiation_mj
+      assert tx.e_op_mj + tx.e_th_mj < s.e_op_mj + s.e_th_mj - out.ledger.out.prop_radiation_mj
+      assert out.ledger.stored_before_mj == out.ledger.stored_after_mj + Enum.sum(Map.values(out.ledger.out))
       assert out.ledger.out.light_mj == 0
 
       assert plan(s, tx, %{env | compactness: "compact"}, c).decode_cost_mj >
@@ -318,5 +322,132 @@ defmodule VoxelRegion.MagicInfoWaveTest do
         assert time == 900_000 and paid < w.decode_cost_mj
       end
     end
+  end
+
+  test "高温远距结构按 e_op/e_th 比例承担传输衰减，远距爆裂与新战略预设在 350 m 可完整显现且严格守恒" do
+    c = Catalog.load(Catalog.published_path())
+    assert %{air_atten_per_m: 0.0035, max_range_m: 500.0} = c.infowave
+
+    for {id, mode, dist_m} <- [
+          {"remote_explosion", "standard", 350},
+          {"remote_sky_pillar", "standard", 400},
+          {"remote_nova", "compact", 400}
+        ] do
+      assert p = Enum.find(c.presets, &(&1.id == id)), "缺少预设 #{id}"
+      assert {:ok, prog} = Program.diagnose_ir(p.program, c)
+      assert :ok = Signature.check(prog.groups, c)
+      q = Cost.quote_structure(prog, c, @site)
+      assert q.rejects == [], inspect({id, q.rejects})
+      assert Cost.staged_failure(q, 5_000_000_000, c.caster.resolution_omega) == nil, id
+      s = Structure.new({1, 0}, hd(prog.groups), q, 0)
+      env = %{temperature_k: 293.15, medium: :air, compactness: mode}
+      flight_s = dist_m / c.infowave.speed_mps
+      n_tx = ceil(flight_s / 0.05)
+
+      arrived =
+        Enum.reduce(1..n_tx, {s, 0.0}, fn i, {acc, t} ->
+          t_next = min(i * 0.05, flight_s)
+          dt = t_next - t
+          {nxt, %{ledger: l}} = Structure.step_transmit(acc, env, dt, dt * c.infowave.speed_mps, c)
+          assert l.stored_before_mj == l.stored_after_mj + Enum.sum(Map.values(l.out))
+          if acc.e_th_mj > 0, do: assert(nxt.e_th_mj < acc.e_th_mj)
+          assert nxt.status == :running, "#{id} 在 #{Float.round(t_next * c.infowave.speed_mps, 1)} m 飞行中提前终止: #{inspect(nxt.status)}"
+          {nxt, t_next}
+        end)
+        |> elem(0)
+
+      w = plan(s, arrived, env, c)
+      n_dec = ceil(w.decode_end_us / 50_000)
+
+      live =
+        Enum.reduce(1..n_dec, {arrived, 0}, fn i, {acc, t_us} ->
+          stop = min(i * 50_000, w.decode_end_us)
+          {nxt, %{ledger: l}} = Structure.step_decode_interval(acc, env, %{w | decode_sampled_us: t_us}, stop, c)
+          assert l.stored_before_mj == l.stored_after_mj + Enum.sum(Map.values(l.out))
+          assert nxt.status == :running, "#{id} 在解码 #{stop} µs 处耗尽"
+          {nxt, stop}
+        end)
+        |> elem(0)
+
+      assert live.status == :running
+      if id in ["remote_explosion", "remote_nova"], do: assert(live.e_th_mj > 400_000_000)
+    end
+
+    # 极寒雪山（240 K / 258 K）下 remote_nova 与 remote_sky_pillar 均在 5 MJ 上限内合法起手，
+    # 且 remote_nova 在 480 m 仍能显形并触发定时器 resp.release（live 6）释放 >300 kJ。
+    nova = Enum.find(c.presets, &(&1.id == "remote_nova"))
+    {:ok, nova_prog} = Program.diagnose_ir(nova.program, c)
+
+    for cold_k <- [258.0, 240.0] do
+      q_cold = Cost.quote_structure(nova_prog, c, %{@site | ambient_k: cold_k})
+      assert q_cold.rejects == []
+      assert Cost.staged_failure(q_cold, 5_000_000_000, c.caster.resolution_omega) == nil
+    end
+
+    s0 = Structure.new({2, 0}, hd(nova_prog.groups), Cost.quote_structure(nova_prog, c, @site), 0)
+    env_c = %{temperature_k: 293.15, medium: :air, compactness: "compact"}
+    fl_480 = 480.0 / c.infowave.speed_mps
+    n_tx_480 = ceil(fl_480 / 0.05)
+
+    arr_480 =
+      Enum.reduce(1..n_tx_480, {s0, 0.0}, fn i, {acc, t} ->
+        tn = min(i * 0.05, fl_480)
+        {nxt, _} = Structure.step_transmit(acc, env_c, tn - t, (tn - t) * c.infowave.speed_mps, c)
+        assert nxt.status == :running
+        {nxt, tn}
+      end)
+      |> elem(0)
+
+    w480 = plan(s0, arr_480, env_c, c)
+
+    dec_480 =
+      Enum.reduce(1..ceil(w480.decode_end_us / 50_000), {arr_480, 0}, fn i, {acc, t_us} ->
+        stop = min(i * 50_000, w480.decode_end_us)
+        {nxt, _} = Structure.step_decode_interval(acc, env_c, %{w480 | decode_sampled_us: t_us}, stop, c)
+        assert nxt.status == :running
+        {nxt, stop}
+      end)
+      |> elem(0)
+
+    {after_tick1, out1} =
+      Structure.step(
+        dec_480,
+        %{
+          net_heat_j: 0.0,
+          feed_w: 0.0,
+          temperature_k: 293.15,
+          cell_heat_capacity_j_per_k: 1200.0,
+          embedded: false,
+          neighbors: [],
+          fields: [],
+          release_doses: [],
+          contact: nil
+        },
+        1,
+        c
+      )
+
+    assert after_tick1.status == :running
+    assert Enum.any?(out1.triggered, fn %{responses: rs} -> Enum.any?(rs, &(&1.id == "resp.release")) end)
+    assert after_tick1.e_op_mj + after_tick1.e_th_mj > 300_000_000
+  end
+
+  test "旧 alpha=0.006 下的高温远距爆裂不再把全部热能衰减转嫁给 e_op 而在 60 m 空中自爆" do
+    c = Catalog.load(Catalog.published_path()) |> put_in([Access.key(:infowave), Access.key(:air_atten_per_m)], 0.006)
+    p = Enum.find(c.presets, &(&1.id == "remote_explosion"))
+    {:ok, prog} = Program.diagnose_ir(p.program, c)
+    s = Structure.new({1, 0}, hd(prog.groups), Cost.quote_structure(prog, c, @site), 0)
+
+    # 飞行 120 m（0.20 s，4 拍）：旧实现在 ~58 m 就会因 e_op 耗尽而空中自爆；按比例分摊后 e_op 与 e_th 同步衰减，120 m 依然存活。
+    after_120m =
+      Enum.reduce(1..4, s, fn _, acc ->
+        {nxt, %{ledger: l}} = Structure.step_transmit(acc, @air, 0.05, 30.0, c)
+        assert l.stored_before_mj == l.stored_after_mj + Enum.sum(Map.values(l.out))
+        nxt
+      end)
+
+    assert after_120m.status == :running
+    assert after_120m.e_th_mj < s.e_th_mj
+    assert after_120m.e_op_mj > div(s.e_op_mj, 3)
   end
 end

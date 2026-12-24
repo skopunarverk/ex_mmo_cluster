@@ -2328,7 +2328,7 @@ defmodule VoxelRegion.World.Structures do
         impact_mj = Momentum.structure_contact_load_mj(body.mass_g, v_p)
         {state, rows, dead} = apply_voxel_mechanical_hit(state, body, target, impact_mj)
         rad = max(elem(body.half, 0) * 2.0, 0.5)
-        burst = Bursts.mechanical_impact(id, point, rad, impact_mj, now_us, entry.wire.temperature_k)
+        burst = tag_burst_parent(Bursts.mechanical_impact(id, point, rad, impact_mj, now_us, entry.wire.temperature_k), id)
         {state, rows, dead, burst}
       else
         {state, [], [], %{}}
@@ -2488,10 +2488,10 @@ defmodule VoxelRegion.World.Structures do
         {next_s, work_out} = Structure.consume_kinetic_work(s, break_mj)
         state = account(state, [work_out.ledger], zero_deposit())
 
-        # 每击穿一格产出唯一引用键的机械撞击事件，避免同拍多格穿甲互相覆盖。
+        # 每击穿一格按本事务有序序号编号，并携带内部父引用供视窗投影对齐。
         burst_id = {state.seq + 1, acc.count + 1}
         rad = max(elem(body.half, 0) * 2.0, 0.5)
-        impact_burst = Bursts.mechanical_impact(burst_id, target_center(target), rad, break_mj, pose_now_us, entry.wire.temperature_k)
+        impact_burst = tag_burst_parent(Bursts.mechanical_impact(burst_id, target_center(target), rad, break_mj, pose_now_us, entry.wire.temperature_k), id)
 
         m_kg = body.mass_g / 1000.0
         v_rem = :math.sqrt(2.0 * (next_s.kinetic_mj / 1000.0) / m_kg)
@@ -2609,7 +2609,7 @@ defmodule VoxelRegion.World.Structures do
             burst_id = {state.seq + 1, acc.count + 1}
             impact_radius = max(elem(se.body.half, 0), elem(body.half, 0))
             impact_temp = max(entry.wire.temperature_k, se.wire.temperature_k)
-            impact_burst = Bursts.mechanical_impact(burst_id, point, impact_radius, break_mj, pose_now_us, impact_temp)
+            impact_burst = tag_burst_parent(Bursts.mechanical_impact(burst_id, point, impact_radius, break_mj, pose_now_us, impact_temp), id)
 
             m_kg = body.mass_g / 1000.0
             v_rem = :math.sqrt(2.0 * (next_s.kinetic_mj / 1000.0) / m_kg)
@@ -2954,13 +2954,16 @@ defmodule VoxelRegion.World.Structures do
         {s_acc, entry} = physical_launch(s_acc, id, tick, now_us, velocity, launch, catalog)
 
         muzzle_burst =
-          Bursts.mechanical_impact(
-            {next_seq, idx + 1000},
-            launch.origin,
-            0.5,
-            launch.kinetic_mj,
-            now_us,
-            1600.0
+          tag_burst_parent(
+            Bursts.mechanical_impact(
+              {next_seq, idx + 1000},
+              launch.origin,
+              0.5,
+              launch.kinetic_mj,
+              now_us,
+              1600.0
+            ),
+            id
           )
 
         Logger.info(
@@ -3177,7 +3180,7 @@ defmodule VoxelRegion.World.Structures do
 
     impact_radius = max(elem(shield_entry.body.half, 0), elem(body.half, 0))
     impact_temp = max(entry.wire.temperature_k, shield_entry.wire.temperature_k)
-    impact_burst = Bursts.mechanical_impact(id, point, impact_radius, load_mj, now_us, impact_temp)
+    impact_burst = tag_burst_parent(Bursts.mechanical_impact(id, point, impact_radius, load_mj, now_us, impact_temp), id)
 
     merged =
       proj_extra
@@ -3763,6 +3766,7 @@ defmodule VoxelRegion.World.Structures do
       :structures, m1, m2 -> Map.merge(m1, m2)
       :structure_states, m1, m2 -> Map.merge(m1, m2)
       :bursts, m1, m2 -> Map.merge(m1, m2)
+      :_e3_jobs, j1, j2 -> j1 ++ j2
       _k, _v1, v2 -> v2
     end)
   end
@@ -4775,6 +4779,13 @@ defmodule VoxelRegion.World.Structures do
     {inputs, cache, fixed} = wave_inputs(st, e, pos, site, ctx, start_us, dt, ray.cache)
     {s, out} = Structure.step_transmit(e.structure, inputs, dt, stop - a, st.magic)
     st = record_passage(st, ray.power, e.structure.id, start_us, out.metrics.elapsed_s, fixed)
+
+    {out, mech_budget_mj} =
+      case s.status do
+        {:terminated, reason} -> reserve_wave_mech(st, reason, body, out)
+        _ -> {out, 0}
+      end
+
     st = wave_account(st, out, %{deposit: nil})
     loss = out.ledger.out
 
@@ -4789,7 +4800,7 @@ defmodule VoxelRegion.World.Structures do
 
     case s.status do
       :running -> {:next, st, %{ray | entry: e, cache: cache}}
-      {:terminated, reason} -> {:stop, e, end_wave(st, e, reason, out.events)}
+      {:terminated, reason} -> {:stop, e, end_wave(st, e, reason, out, nil, mech_budget_mj)}
     end
   end
 
@@ -4934,6 +4945,13 @@ defmodule VoxelRegion.World.Structures do
 
   defp commit_decode(state, %{body: body} = entry, site, inputs, s, out, ctx) do
     wave = body.infowave
+
+    {out, mech_budget_mj} =
+      case s.status do
+        {:terminated, reason} -> reserve_wave_mech(state, reason, body, out)
+        _ -> {out, 0}
+      end
+
     state = wave_account(state, out, site)
     through = wave.decode_sampled_us + round(out.metrics.elapsed_s * 1.0e6)
     paid = out.ledger.out.decode_heat_mj + out.ledger.out.decode_radiation_mj
@@ -4951,7 +4969,7 @@ defmodule VoxelRegion.World.Structures do
 
     case s.status do
       {:terminated, reason} ->
-        end_wave(state, entry, reason, out.events, {inputs, through, paid})
+        end_wave(state, entry, reason, out, {inputs, through, paid}, mech_budget_mj)
 
       :running when through < wave.decode_end_us ->
         Logger.info(
@@ -5003,10 +5021,14 @@ defmodule VoxelRegion.World.Structures do
     %{structures: %{id => Map.put(record(body, wire, live), :prev_window_cells, cells)}}
   end
 
+  # 无爆发远传终止原因的唯一清单：只记辐射，不产爆发、不预留机械功、不派发 E3。
+  @silent_wave_ends [:protected_region, :anchor_lost, :out_of_domain, :restored]
+
   defp stop_wave(state, entry, reason) do
     {s, out} = Structure.dissipate(entry.structure, state.magic)
+    {out, mech_budget_mj} = reserve_wave_mech(state, reason, entry.body, out)
     {state, deposit} = execute(state, %{deposit: nil}, out.requests)
-    end_wave(account(state, [out.ledger], deposit), %{entry | structure: s}, reason, out.events)
+    end_wave(account(state, [out.ledger], deposit), %{entry | structure: s}, reason, out, nil, mech_budget_mj)
   end
 
   defp decode_log(w, inputs, through, delta) do
@@ -5033,14 +5055,31 @@ defmodule VoxelRegion.World.Structures do
   defp end_decode_log(%{infowave: wave}, {inputs, through, paid}),
     do: decode_log(wave, inputs, through, paid)
 
+  defp reserve_wave_mech(state, reason, body, out) when reason not in @silent_wave_ends do
+    {reqs, [ledger], mech_budget_mj} =
+      reserve_burst_mech(state, out.requests, [out.ledger], out.events, body, state.magic)
+
+    {%{out | requests: reqs, ledger: ledger}, mech_budget_mj}
+  end
+
+  defp reserve_wave_mech(_state, _reason, _body, out), do: {out, 0}
+
+  defp tag_burst_parent(burst, _parent_id) when map_size(burst) == 0, do: burst
+
+  defp tag_burst_parent(burst, parent_id) do
+    Map.new(burst, fn {k, v} -> {k, Map.put(v, :parent_structure_id, parent_id)} end)
+  end
+
   defp end_wave(
          state,
          %{structure: s, body: body, wire: wire},
          reason,
-         [
-           {:terminated, type, %{released_mj: released}}
-         ],
-         sample \\ nil
+         %{
+           requests: requests,
+           events: [{:terminated, type, %{released_mj: released}}]
+         },
+         sample,
+         mech_budget_mj
        ) do
     phase = if body.flight, do: :transmit, else: :decode
     original = body
@@ -5050,18 +5089,27 @@ defmodule VoxelRegion.World.Structures do
       "voxel_infowave_end sid=#{inspect(s.id)} cid=#{body.caster} phase=#{phase} reason=#{reason} anchor_lost=#{body.infowave.anchor_lost} pos=#{inspect(body.rest)} #{end_decode_log(original, sample)}"
     )
 
-    temp = Structure.port_temperature(state.thermal.structures[s.id].structure) || 0.0
+    temp = Structure.terminal_port_temperature(s, requests) || 0.0
     wire = %{wire | status: wire.status -- [:flying], glow_w: 0.0, temperature_k: temp}
     extra = wave_delta(state, s.id, body, wire, Codec.structure_end_live(type))
     state = update_in(state.thermal.structures, &Map.delete(&1, s.id))
-    # 无权显现时只记辐射，禁止生成有能量的爆发或邻近扰乱。
-    energy =
-      if reason in [:protected_region, :anchor_lost, :out_of_domain, :restored], do: 0, else: released
+    # 无权显现时只记辐射，禁止生成有能量的爆发或邻近扰乱；仅在存在实际 E3 任务时随提交延迟派发，不运输空闭包。
+    energy = if reason in @silent_wave_ends, do: 0, else: released
 
-    {state, bursts} =
-      if energy == 0, do: {state, %{}}, else: release(state, s.id, body.rest, energy, body, temp, [])
+    release_opts =
+      if mech_budget_mj > 0, do: [mech_budget_mj: mech_budget_mj, defer_e3: true], else: [defer_e3: true]
 
-    {state, with_bursts(extra, bursts)}
+    {state, bursts, e3_jobs} =
+      if energy == 0 do
+        {state, %{}, []}
+      else
+        {st, b, job} = release(state, s.id, body.rest, energy, body, temp, release_opts)
+        {st, b, if(job, do: [job], else: [])}
+      end
+
+    extra = with_bursts(extra, bursts)
+    extra = if e3_jobs == [], do: extra, else: Map.put(extra, :_e3_jobs, e3_jobs)
+    {state, extra}
   end
 
   defp wave_account(state, %{ledger: ledger, requests: requests}, site) do
@@ -5916,6 +5964,8 @@ defmodule VoxelRegion.World.Structures do
               defer_e3: true
             )
 
+          e3_job = e3_job || fn -> :ok end
+
           {settled_body, _} = settle_flight(body)
           log_end(state, id, settled_body, ending, s.last_tick, released_mj, end_dep, site, reason_tag)
 
@@ -6012,6 +6062,8 @@ defmodule VoxelRegion.World.Structures do
                       now_us: now_us,
                       defer_e3: true
                     )
+
+                  e3_job = e3_job || fn -> :ok end
 
                   live = Codec.structure_end_live(:released)
 
@@ -6276,7 +6328,7 @@ defmodule VoxelRegion.World.Structures do
     if Keyword.get(opts, :defer_e3, false) do
       {next, bursts, job}
     else
-      job.()
+      if job, do: job.()
       {next, bursts}
     end
   end
@@ -6285,12 +6337,12 @@ defmodule VoxelRegion.World.Structures do
     {next, bursts, logs, job} =
       prepare_release(state, id, position, released_mj, body, temperature_k, logs, opts)
 
-    job.()
+    if job, do: job.()
     {next, bursts, logs}
   end
 
   defp prepare_release(state, _id, _position, _mj, %{anchor_type: @body_anchor}, _temp, logs, _opts),
-    do: {state, %{}, logs, fn -> :ok end}
+    do: {state, %{}, logs, nil}
 
   defp prepare_release(state, id, position, released_mj, body, temperature_k, logs, opts) do
     event = %{
@@ -6322,7 +6374,7 @@ defmodule VoxelRegion.World.Structures do
         obstacles = shield_obstacles_near(next_state, id, burst.center, burst.radius_m, now_us)
         fn -> dispatch_burst_shockwave(backend, id, body, burst, mech_budget_mj, obstacles) end
       else
-        fn -> :ok end
+        nil
       end
 
     {next_state, bursts, [{:burst, id, body, released_mj, bursts} | logs], e3_job}

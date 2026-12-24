@@ -535,57 +535,63 @@ defmodule VoxelRegion.World.Projectiles do
   end
 
   defp commit({state, extra}) do
-    case Map.pop(extra, :_voxel_damage) do
-      {nil, clean} ->
-        HeatCommit.thermal_commit(state, [], clean)
+    {e3_jobs, extra} = Map.pop(extra, :_e3_jobs, [])
 
-      {%{rows: rows, dead: []}, clean} ->
-        HeatCommit.thermal_commit(state, rows, clean)
+    next =
+      case Map.pop(extra, :_voxel_damage) do
+        {nil, clean} ->
+          HeatCommit.thermal_commit(state, [], clean)
 
-      {%{rows: rows, dead: dead}, clean} ->
-        rows = Enum.map(rows, fn t -> if t.hp == 0.0, do: %{t | flags: 1}, else: t end)
+        {%{rows: rows, dead: []}, clean} ->
+          HeatCommit.thermal_commit(state, rows, clean)
 
-        state = %{
-          state
-          | damage: Enum.reduce(rows, state.damage, fn t, all -> Map.put(all, VoxelRegion.Damage.key(t), t) end)
-        }
+        {%{rows: rows, dead: dead}, clean} ->
+          rows = Enum.map(rows, fn t -> if t.hp == 0.0, do: %{t | flags: 1}, else: t end)
 
-        macros = for t <- dead, t.granularity == 0, do: {VoxelRegion.Damage.macro(t), 0}
+          state = %{
+            state
+            | damage: Enum.reduce(rows, state.damage, fn t, all -> Map.put(all, VoxelRegion.Damage.key(t), t) end)
+          }
 
-        dead_g1_fine =
-          for t <- dead, t.granularity == 1, Map.has_key?(t, :fine_brick),
-              do: %{micro: t.micro, owner: t.owner, material: t.material, fine_brick: t.fine_brick}
+          macros = for t <- dead, t.granularity == 0, do: {VoxelRegion.Damage.macro(t), 0}
 
-        dead_g1_micros =
-          for t <- dead, t.granularity == 1, not Map.has_key?(t, :fine_brick), do: t.micro
+          dead_g1_fine =
+            for t <- dead, t.granularity == 1, Map.has_key?(t, :fine_brick),
+                do: %{micro: t.micro, owner: t.owner, material: t.material, fine_brick: t.fine_brick}
 
-        {pruned_micros, pruned_fine} =
-          VoxelRegion.World.DebrisPruner.prune_after_removals(state, :system, dead_g1_micros, dead_g1_fine)
+          dead_g1_micros =
+            for t <- dead, t.granularity == 1, not Map.has_key?(t, :fine_brick), do: t.micro
 
-        removed_micros = Enum.uniq(dead_g1_micros ++ Enum.map(pruned_micros, & &1.micro))
-        fine_removed_bricks = dead_g1_fine ++ pruned_fine
-        owners = MapSet.new(for t <- dead, t.granularity == 2, do: t.owner)
-        attachments = MapSet.new(for t <- dead, t.granularity == 3, do: t.incarnation)
+          {pruned_micros, pruned_fine} =
+            VoxelRegion.World.DebrisPruner.prune_after_removals(state, :system, dead_g1_micros, dead_g1_fine)
 
-        settlement =
-          %{property_states: rows}
-          |> Map.merge(clean)
-          |> then(&if(removed_micros != [], do: Map.put(&1, :removed_micros, removed_micros), else: &1))
-          |> then(&if(fine_removed_bricks != [], do: Map.put(&1, :fine_removed_bricks, fine_removed_bricks), else: &1))
+          removed_micros = Enum.uniq(dead_g1_micros ++ Enum.map(pruned_micros, & &1.micro))
+          fine_removed_bricks = dead_g1_fine ++ pruned_fine
+          owners = MapSet.new(for t <- dead, t.granularity == 2, do: t.owner)
+          attachments = MapSet.new(for t <- dead, t.granularity == 3, do: t.incarnation)
 
-        {:ok, next} =
-          VoxelRegion.World.Liquids.commit_liquid(
-            state,
-            :system,
-            %{},
-            settlement,
-            macros,
-            owners,
-            attachments
-          )
+          settlement =
+            %{property_states: rows}
+            |> Map.merge(clean)
+            |> then(&if(removed_micros != [], do: Map.put(&1, :removed_micros, removed_micros), else: &1))
+            |> then(&if(fine_removed_bricks != [], do: Map.put(&1, :fine_removed_bricks, fine_removed_bricks), else: &1))
 
-        next
-    end
+          {:ok, next} =
+            VoxelRegion.World.Liquids.commit_liquid(
+              state,
+              :system,
+              %{},
+              settlement,
+              macros,
+              owners,
+              attachments
+            )
+
+          next
+      end
+
+    Enum.each(e3_jobs, & &1.())
+    next
   end
 
   @doc "初段和穿甲余程共用可读域及实占用扫掠；余程排除本次已击穿格。"

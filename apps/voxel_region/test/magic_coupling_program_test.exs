@@ -50,7 +50,7 @@ defmodule VoxelRegion.MagicCouplingProgramTest do
     assert c.symbols[66].id == "cpl.mass_coupling"
     assert c.symbols[67].id == "cpl.radial_damping"
     assert c.symbols[68].id == "sense.field"
-    assert length(c.presets) == 45
+    assert length(c.presets) == 47
     for preset <- c.presets, do: assert({:ok, _} = Program.decode_ir(preset.program, c))
   end
 
@@ -180,5 +180,45 @@ defmodule VoxelRegion.MagicCouplingProgramTest do
       invalid = <<head::binary, value::16, tail::binary>>
       assert {:error, {:out_of_range, ^offset, ^slot, ^value}} = Program.diagnose_ir(invalid, c)
     end
+  end
+
+  test "VXPD v7 辉光挂点接受现行 5d69 与完整历史 f49c，显式拒绝缺射程的过渡目录 879e 不抛异常", %{catalog: c} do
+    # 构造一份合法 VXPD v7 辉光挂点定义，再分别替换来源摘要核对双入口行为。
+    {:ok, glow_ir} = CouplingProgram.indicator_bytes(250, 100, 100_000, <<0>>)
+    {:ok, source} = CouplingProgram.authored_glow(c, glow_ir, 100, 100_000)
+
+    def_map = %{
+      cells: [],
+      children: [],
+      macro_cells: [{{0, 0, 0}, 11}],
+      mechanism: %{
+        parts: [%{id: "hull", role: :dynamic, cells: [{:macro, {0, 0, 0}}]}],
+        mounts: [
+          %{
+            id: "m1",
+            part: "hull",
+            cell: {:macro, {0, 0, 0}},
+            face: 1,
+            program: {:glow, 100, 100_000},
+            source: source,
+            auto_trimmed: false
+          }
+        ]
+      }
+    }
+
+    vxpd_current = VoxelRegion.Prefab.encode(def_map)
+    assert {:ok, _} = VoxelRegion.Prefab.decode(vxpd_current)
+
+    prev_f49c = Base.decode16!("f49caac7adb263d0cdf90870707dcb8799b25b03ecc2e0cf439ea357f79ae5e4", case: :lower)
+    assert {:ok, cat_f49c} = CouplingProgram.authored_catalog(prev_f49c)
+    assert cat_f49c.digest == prev_f49c
+    vxpd_f49c = :binary.replace(vxpd_current, c.digest, prev_f49c)
+    assert {:ok, _} = VoxelRegion.Prefab.decode(vxpd_f49c)
+
+    legacy_879e = Base.decode16!("879e4f6d036a5621c2e0f35138495a3dbed1295daf2557276ff589633aafa7c2", case: :lower)
+    assert {:error, :unsupported_catalog} = CouplingProgram.authored_catalog(legacy_879e)
+    vxpd_879e = :binary.replace(vxpd_current, c.digest, legacy_879e)
+    assert {:error, :invalid_definition} = VoxelRegion.Prefab.decode(vxpd_879e)
   end
 end

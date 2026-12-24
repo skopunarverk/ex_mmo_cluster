@@ -60,7 +60,7 @@ defmodule VoxelRegion.MagicP2DTest do
       d39a545d70621e3d6940e31c7f3e2d1f35e5d5ac410506362b4a7817f3eb104e
     )
 
-    assert length(c.presets) == 45
+    assert length(c.presets) == 47
     assert c.limits.counts.n_energy == 2
     assert c.limits.counts.n_motion == 2
     assert c.knobs["glow.power"].min == 0

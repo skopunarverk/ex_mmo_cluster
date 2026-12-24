@@ -11,6 +11,7 @@ defmodule VoxelRegion.Magic.CatalogMigration do
   @external_resource old_path
   @external_resource new_path
   @old_digest Base.decode16!(old_hex, case: :lower)
+  @previous_v7_digests Enum.map(Catalog.previous_v7_digests(), &Base.decode16!(&1, case: :lower))
   @new_digest Base.decode16!(new_hex, case: :lower)
   @old Catalog.migration_rules_v6!(File.read!(old_path))
   current = Catalog.load(new_path)
@@ -19,6 +20,17 @@ defmodule VoxelRegion.Magic.CatalogMigration do
 
   @doc "按原始 32 字节摘要裁决。返回 :unchanged、可直接迁移的变更、待作者确认候选或明确拒绝原因。"
   def migrate_v6_to_v7(%{catalog_digest: @new_digest}), do: :unchanged
+
+  def migrate_v6_to_v7(%{catalog_digest: digest, program: bytes})
+      when digest in @previous_v7_digests and is_binary(bytes) do
+    case Program.diagnose_ir(bytes, @new) do
+      {:ok, _} -> {:ok, %{action: :retag_digest, catalog_digest: @new_digest, program: bytes}}
+      {:error, reason} -> {:reject, reason}
+    end
+  end
+
+  def migrate_v6_to_v7(%{catalog_digest: digest}) when digest in @previous_v7_digests,
+    do: {:reject, :invalid_program}
 
   def migrate_v6_to_v7(%{catalog_digest: @old_digest, program: bytes}) when is_binary(bytes) do
     with {:ok, program} <- Program.diagnose_ir(bytes, @old),

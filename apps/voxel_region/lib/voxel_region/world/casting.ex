@@ -66,7 +66,7 @@ defmodule VoxelRegion.World.Casting do
   施法者状态（QUIC 接纳与显式状态请求）时提交一次性开户充能。
   """
   require Logger
-  alias VoxelRegion.{Access, AnimaField, Damage, MechanismVector, ShardBounds}
+  alias VoxelRegion.{Access, AnimaField, Damage, MechanismVector, Phase, ShardBounds}
   alias VoxelRegion.Magic.{Cost, Momentum, Program, Structure}
 
   alias VoxelRegion.World.{
@@ -679,10 +679,15 @@ defmodule VoxelRegion.World.Casting do
 
     case Tools.tool_target(state, actor, ray, tool) do
       {:ok, %{granularity: g} = target, next} when g in 0..2 ->
-        {point, normal} = VoxelRegion.Magic.Semblance.face_hit(actor.eye, ray.direction, target.hit_micro)
-        distance = MechanismVector.norm(MechanismVector.sub(point, actor.eye))
-        hit = Map.take(target, [:micro, :granularity, :material, :owner, :incarnation])
-        {:reply, {:ok, Map.merge(hit, %{world_seq: next.seq, hit_point: point, hit_normal: normal, distance_m: distance})}, next}
+        case target_face_hit(next, actor.eye, ray.direction, target.hit_micro, g) do
+          {:ok, {point, normal}} ->
+            distance = MechanismVector.norm(MechanismVector.sub(point, actor.eye))
+            hit = Map.take(target, [:micro, :granularity, :material, :owner, :incarnation])
+            {:reply, {:ok, Map.merge(hit, %{world_seq: next.seq, hit_point: point, hit_normal: normal, distance_m: distance})}, next}
+
+          {:error, reason} ->
+            {:reply, {:error, reason}, next}
+        end
 
       {:ok, _, next} -> {:reply, {:error, :no_target}, next}
       {:error, reason, next} -> {:reply, {:error, reason}, next}
@@ -2058,8 +2063,11 @@ defmodule VoxelRegion.World.Casting do
          ) do
       {:ok, target, matched_eye, state} ->
         {micro, target} = Map.pop!(target, :hit_micro)
-        face = VoxelRegion.Magic.Semblance.face_hit(matched_eye, request.direction, micro)
-        {:ok, target, formation_distance(%{actor | eye: matched_eye}, target), face, state}
+
+        case target_face_hit(state, matched_eye, request.direction, micro, target.granularity) do
+          {:ok, face} -> {:ok, target, formation_distance(%{actor | eye: matched_eye}, target), face, state}
+          {:error, reason} -> {:error, reason, state}
+        end
 
       {:ok, _other, state} ->
         {:error, :stale_target, state}
@@ -2072,6 +2080,35 @@ defmodule VoxelRegion.World.Casting do
   defp formation_distance(%{eye: {ex, ey, ez}}, target) do
     {x, y, z} = Damage.macro(target)
     :math.sqrt((x + 0.5 - ex) ** 2 + (y + 0.5 - ey) ** 2 + (z + 0.5 - ez) ** 2)
+  end
+
+  # 查询与施法共用的首面求交：Closure 已保证片内平票邻页确定性驻留，这里严格按 Tools.tool_target 同一遮挡语义
+  # （空气与液体皆不遮挡魔法射线）判定外露性；片外返回 :outside_shard，底层读失败显式报错，绝不把未知当空气。
+  defp target_face_hit(state, eye, direction, micro, granularity) do
+    exposed? = fn axis, sign ->
+      neighbor =
+        if granularity == 0 do
+          macro_coord = Integer.floor_div(elem(micro, axis), 8)
+          put_elem(micro, axis, if(sign > 0, do: macro_coord * 8 - 1, else: (macro_coord + 1) * 8))
+        else
+          put_elem(micro, axis, elem(micro, axis) - sign)
+        end
+
+      cell = Damage.macro(%{micro: neighbor})
+      bounds = Map.get(state, :shard_bounds)
+
+      if bounds == nil or ShardBounds.owns_cell?(bounds, cell) do
+        case fetch_target_at(neighbor, state) do
+          {:ok, nil, _} -> {:ok, true}
+          {:ok, %{material: material}, _} -> {:ok, Phase.liquid?(material)}
+          {:error, reason, _} -> {:error, reason}
+        end
+      else
+        :outside_shard
+      end
+    end
+
+    VoxelRegion.Magic.Semblance.face_hit(eye, direction, micro, granularity, exposed?)
   end
 
   # 岛上自身空域由岛域裁决，不套用地面保护区投影。主世界目标、连施和挂载仍逐格判权。

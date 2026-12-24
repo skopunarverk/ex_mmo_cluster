@@ -591,8 +591,8 @@ defmodule VoxelRegion.World.Closure do
 
   defp ray_keys(state, eye, direction, range) do
     bounds = Map.get(state, :shard_bounds)
-    Damage.ray_regions(eye, direction, range)
-    |> Enum.take_while(&ShardBounds.owns_l0_region?(bounds, &1))
+
+    Damage.ray_seam_regions(eye, direction, range, &ShardBounds.owns_l0_region?(bounds, &1))
     |> Enum.map(&{0, &1})
   end
 

@@ -124,31 +124,92 @@ defmodule VoxelRegion.Magic.Semblance do
     end
   end
 
-  # 弦段进入命中微格的面：最大进入参数所在轴（slab 法）；起点已在格内时取 0。
-  # 若射线恰好落在地面微格棱边导致 Y 轴与水平轴进入参数平票（差值 ≤ 1e-6），优先取竖直 Y 面，
-  # 避免落地附着结构误按水平面推出而把下半截沉入地底。
+  # 弦段进入目标格包围盒的面：最大进入参数所在轴（slab 法）；起点已在格内时取 0。
+  # 仅在多个真实外露面平票（物理距离差 ≤ 1e-6 m）时优先取竖直 Y 面，避免完整宏格的内部微格横界面或被邻格遮蔽的接缝面抢走真实外表面。
   defp entry(a, d, micro, scale \\ 1.0) do
-    candidates = for i <- 0..2, elem(d, i) != 0.0, do: {i, near(a, d, micro, i)}
+    {mx, my, mz} = micro
+    {:ok, hit} = entry_box(a, d, {mx / 8, my / 8, mz / 8}, 1 / 8, scale, fn _, _ -> {:ok, true} end, false)
+    hit
+  end
+
+  defp entry_box(a, d, lo, size, scale, exposed?, reject_interior?) do
+    candidates = for i <- 0..2, elem(d, i) != 0.0, do: {i, near_box(a, d, lo, size, i)}
     {_, max_s} = Enum.max_by(candidates, &elem(&1, 1))
 
-    {axis, s} =
-      case Enum.find(candidates, fn {i, s} -> i == 1 and abs(s - max_s) * scale <= 1.0e-6 end) do
-        nil -> Enum.max_by(candidates, &elem(&1, 1))
-        vertical -> vertical
+    # 魔法首面禁止起射点严格位于实占包围盒内部（所有运动轴进入参数均 < 0，无正向入口）：
+    # 在任何邻格暴露性读取之前直接拒绝，既消除冷/热页读差异，又保证成功命中恒落在正向射线（s ≥ 0）上。
+    if reject_interior? and max_s < 0.0 do
+      {:error, :cast_obstructed}
+    else
+      tied =
+        Enum.filter(candidates, fn {_, s} ->
+          (not reject_interior? or s >= 0.0) and abs(s - max_s) * scale <= 1.0e-6
+        end)
+
+      with {:ok, pool} <- filter_exposed_faces(tied, d, exposed?) do
+        {axis, s} =
+          case Enum.find(pool, fn {i, _} -> i == 1 end) do
+            nil -> Enum.max_by(pool, &elem(&1, 1))
+            vertical -> vertical
+          end
+
+        {:ok, {axis, if(elem(d, axis) > 0, do: 1, else: -1), max(s, 0.0)}}
       end
-
-    {axis, if(elem(d, axis) > 0, do: 1, else: -1), max(s, 0.0)}
+    end
   end
 
-  defp near(a, d, micro, i) do
-    lo = elem(micro, i) / 8
-    min((lo - elem(a, i)) / elem(d, i), (lo + 1 / 8 - elem(a, i)) / elem(d, i))
+  # 仅单个非零入口面（光线确从外侧自由空间正向穿过该面）可免检外露性；
+  # 零距离单候选（s == 0.0，起点恰贴在公共面上）必须继续经 exposed? 核验外侧邻格，避免把两实心格间的内部接缝当成外表面。
+  defp filter_exposed_faces([{_, s}] = single, _d, _exposed?) when s != 0.0, do: {:ok, single}
+
+  defp filter_exposed_faces(tied, d, exposed?) do
+    tied
+    |> Enum.reduce_while({:ok, [], false}, fn {i, _} = cand, {:ok, open, saw_outside} ->
+      sign = if elem(d, i) > 0, do: 1, else: -1
+
+      case exposed?.(i, sign) do
+        {:ok, true} -> {:cont, {:ok, [cand | open], saw_outside}}
+        {:ok, false} -> {:cont, {:ok, open, saw_outside}}
+        :outside_shard -> {:cont, {:ok, open, true}}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+    |> case do
+      {:error, _} = error -> error
+      {:ok, [], true} -> {:error, :outside_shard}
+      {:ok, [], false} -> {:error, :cast_obstructed}
+      {:ok, open, _} -> {:ok, Enum.reverse(open)}
+    end
   end
 
-  def face_hit(a, d, micro) do
-    {axis, sign, s} = entry(a, d, micro)
-    point = a |> advance(d, s) |> put_elem(axis, plane(micro, axis, sign))
-    {point, put_elem({0.0, 0.0, 0.0}, axis, -1.0 * sign)}
+  defp near_box(a, d, lo, size, i) do
+    min_c = elem(lo, i)
+    min((min_c - elem(a, i)) / elem(d, i), (min_c + size - elem(a, i)) / elem(d, i))
+  end
+
+  # 按目标实际粒度裁定射线入口面：granularity=0 的完整宏格按 1 m 宏格包围盒求交（内部微格横面不是外表面），
+  # 其余细分粒度按 0.125 m 微格包围盒求交；起点严格在实占盒内部（无正向入口）或平票面全被实心邻格遮蔽时返回 {:error, :cast_obstructed}。
+  def face_hit(a, d, micro, granularity \\ 1, exposed? \\ fn _, _ -> {:ok, true} end)
+
+  def face_hit(a, d, {ux, uy, uz}, 0, exposed?) do
+    lo = {Integer.floor_div(ux, 8) * 1.0, Integer.floor_div(uy, 8) * 1.0, Integer.floor_div(uz, 8) * 1.0}
+    scale = VoxelRegion.MechanismVector.norm(d)
+
+    with {:ok, {axis, sign, s}} <- entry_box(a, d, lo, 1.0, max(scale, 1.0e-9), exposed?, true) do
+      plane = elem(lo, axis) + if(sign > 0, do: 0.0, else: 1.0)
+      point = a |> advance(d, s) |> put_elem(axis, plane)
+      {:ok, {point, put_elem({0.0, 0.0, 0.0}, axis, -1.0 * sign)}}
+    end
+  end
+
+  def face_hit(a, d, {mx, my, mz} = micro, _granularity, exposed?) do
+    scale = VoxelRegion.MechanismVector.norm(d)
+
+    with {:ok, {axis, sign, s}} <-
+           entry_box(a, d, {mx / 8, my / 8, mz / 8}, 1 / 8, max(scale, 1.0e-9), exposed?, true) do
+      point = a |> advance(d, s) |> put_elem(axis, plane(micro, axis, sign))
+      {:ok, {point, put_elem({0.0, 0.0, 0.0}, axis, -1.0 * sign)}}
+    end
   end
 
   def rest_on_face({x, y, z}, {nx, ny, nz}, {hx, hy, hz}),

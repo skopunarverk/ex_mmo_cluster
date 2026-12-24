@@ -545,6 +545,67 @@ defmodule VoxelRegion.Damage do
     Enum.reverse(pages)
   end
 
+  # 页棱/页角容差（须大于 Semblance.face_hit 的 1e-6 m 棱边平票容差）：
+  # 单位方向下若两面进入参数差 ≤ 1e-6 m，命中点到另一轴 64 m 页界的物理距离必 ≤ 1e-6 m < 1e-4 m。
+  @seam_page_tolerance 1.0e-4
+
+  @doc """
+  首面查询与施法共用的 L0 装页闭集：沿片内射线前缀收集全部经过的 L0 页，并在射线距 64 m 页棱/页角
+  ≤ #{@seam_page_tolerance} m 的交点处把同属本分片的邻角页一并纳入，使棱边外露性裁决严格独立于缓存热度。
+  """
+  def ray_seam_regions(origin, direction, range, owns_page? \\ fn _ -> true end) do
+    width = VoxelRegion.Spatial.region_size()
+
+    pages =
+      case traverse(origin, direction, range, width, [], fn page, a, b, acc ->
+             if owns_page?.(page) do
+               extras =
+                 for t <- [a, b],
+                     neighbor <- corner_seam_pages(origin, direction, t, width),
+                     neighbor != page and owns_page?.(neighbor),
+                     do: neighbor
+
+               {nil, Enum.reverse([page | extras], acc)}
+             else
+               {:outside_shard, acc}
+             end
+           end) do
+        {:error, :no_target, acc} -> acc
+        {:ok, :outside_shard, _entered, acc} -> acc
+      end
+
+    pages |> Enum.reverse() |> Enum.uniq()
+  end
+
+  defp corner_seam_pages({ox, oy, oz}, {dx, dy, dz}, t, width) do
+    px = ox + dx * t
+    py = oy + dy * t
+    pz = oz + dz * t
+    xs = axis_seam_pages(px, width)
+    ys = axis_seam_pages(py, width)
+    zs = axis_seam_pages(pz, width)
+
+    near_axes =
+      (if length(xs) > 1, do: 1, else: 0) +
+        (if length(ys) > 1, do: 1, else: 0) +
+        (if length(zs) > 1, do: 1, else: 0)
+
+    # 射线途中（t > 0）跨单页界时背后页已在遍历路径上，只需补两轴以上页棱/页角邻页；
+    # 起点（t == 0）若贴近单个 64 m 页界则射线从未走过背后页，须一并纳入该单页界邻页。
+    min_axes = if t == 0.0, do: 1, else: 2
+
+    if near_axes >= min_axes do
+      for x <- xs, y <- ys, z <- zs, do: {x, y, z}
+    else
+      []
+    end
+  end
+
+  defp axis_seam_pages(coord, width) do
+    nearest = round(coord / width)
+    if abs(coord - nearest * width) <= @seam_page_tolerance, do: [nearest - 1, nearest], else: [floor(coord / width)]
+  end
+
   @doc "弦段装页与求交共用的起点、单位方向和长度。静止时方向和长度均为零。"
   def segment_ray(a, b) do
     {x, y, z} = delta = VoxelRegion.MechanismVector.sub(b, a)

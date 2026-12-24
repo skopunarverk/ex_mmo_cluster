@@ -252,10 +252,17 @@ defmodule VoxelRegion.Magic.Catalog do
     scratch_unit_step scratch_precision_step)a
 
   @v6_digest "b5e443d0017cc20216fc5b585e8ae32c69389f24a946f804ce27707f52bded05"
-  @published_digest "f49caac7adb263d0cdf90870707dcb8799b25b03ecc2e0cf439ea357f79ae5e4"
+  @previous_v7_digests [
+    "f49caac7adb263d0cdf90870707dcb8799b25b03ecc2e0cf439ea357f79ae5e4",
+    "879e4f6d036a5621c2e0f35138495a3dbed1295daf2557276ff589633aafa7c2"
+  ]
+  @published_digest "5d69455fa0b8e1b1775116b7653c0856b69870fdfa885790c3ed118855295ac2"
 
   @doc "当前正式发布目录（v7）的 sha256 十六进制摘要。"
   def published_digest, do: @published_digest
+
+  @doc "历史上已发布的旧版 v7 摘要列表（供离线迁移按目标 IR 复验后仅换摘要）。"
+  def previous_v7_digests, do: @previous_v7_digests
 
   @doc "当前正式发布目录（v7）的文件路径。"
   def published_path do
