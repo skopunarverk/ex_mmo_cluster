@@ -86,9 +86,9 @@ Scene 启动选项 `vehicle_max_speed_mps` 允许 30–60，默认 60。公共 6
 
 ## Hello 77 远程显现
 
-客户端在可靠控制流发送 72 `RemoteSurfaceQuery`，只提交身份、请求号、用途 1 和方向。Ready 后装备与提交期间，Gate 把查询放入既有可靠移交队列，提交成功后按新身份依序分发。Gate 编辑队列从 Player 取当前眼点，World 按每角色报价滑窗接纳查询，73 `RemoteSurfaceResult` 回传当前序号、首面身份与几何，失败时观测字段归零。查询不锁定或扣费。客户端沿用 0x82 施法，World 再次求交并在前摇结束前复核冻结面。仅合法 `move.transmit` 程序使用 300 m 射程，其他法术保留 30 m，形成域 6 m，工具 8 m。射线先命中本片表面即返回，先出片则返回 `:outside_shard`。
+客户端在可靠控制流发送 72 `RemoteSurfaceQuery`，只提交身份、请求号、用途 1 和方向。Ready 后装备与提交期间，Gate 把查询放入既有可靠移交队列，提交成功后按新身份依序分发。Gate 编辑队列从 Player 取当前眼点，World 按每角色报价滑窗接纳查询，73 `RemoteSurfaceResult` 回传当前序号、首面身份与几何，失败时观测字段归零。查询不锁定或扣费。客户端沿用 0x82 施法，World 再次求交并在前摇结束前复核冻结面。仅合法 `move.transmit` 程序使用 500 m 射程，其他法术保留 30 m，形成域 6 m，工具 8 m。射线先命中本片表面即返回，先出片则返回 `:outside_shard`。
 
-魔法目录 v7 发布摘要为 `f49caac7adb263d0cdf90870707dcb8799b25b03ecc2e0cf439ea357f79ae5e4`。空气衰减为 0.006/m，传输速度由目录固定为 600 m/s，程序仅选择紧凑度。抵达后依剩余装载、相干和修复能力冻结解码计划，构型费按微秒区间分摊。〈握〉〈指〉〈传〉仅成组开放，排除投掷、追踪、折叠和刚性接触。远距爆裂显式装载 1150 kJ，显现后 100 cs 触发。World 抵达与解码提交均复核锚、完整占用格、地权与主权停火。解码失锚或无权显现时只辐射，不产生爆发。多格释放时外围热节点另验地权与主权，无权份额转入辐射。
+魔法目录 v7 发布摘要为 `34c6d99088d1018065dc8f26c7398c84e7453f5e5f4f00d569687ce8d3affee1`（43 符号 `0..70`、49 预设，含连施三元锚 `anchor.volley` / `anchor.halo` / `anchor.sphere`）。空气衰减为 0.0035/m，传输速度由目录固定为 600 m/s，程序仅选择紧凑度。高温结构按操作能与热焓占比同步承担传播衰减。抵达后依剩余装载、相干和修复能力冻结解码计划，构型费按微秒区间分摊。〈握〉〈指〉〈传〉仅成组开放，排除投掷、追踪、折叠和刚性接触。远距爆裂显式装载 1150 kJ，显现后 100 cs 触发；另提供远距天火柱（`remote_sky_pillar`）、远距炎阳新星（`remote_nova`）、光环齐射（`halo_barrage`）与球壳会聚（`sphere_convergence`）。World 抵达与解码提交均复核锚、完整占用格、地权与主权停火。解码失锚或无权显现时只辐射，不产生爆发。多格释放时外围热节点另验地权与主权，无权份额转入辐射。
 
 抄本交易由 Gate 读取当前 World 的活动目录摘要，经 CharacterServer 传入 DataService。按 [PostgreSQL 行锁规则](https://www.postgresql.org/docs/current/explicit-locking.html#LOCKING-ROWS)，新单在事务内以 `FOR SHARE` 锁定卖方记录，校验挂牌、价格和摘要后才扣款。旧摘要返回 `:obsolete_catalog`，已提交的购买号沿用原收据。
 

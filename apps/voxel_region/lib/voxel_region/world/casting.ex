@@ -402,8 +402,9 @@ defmodule VoxelRegion.World.Casting do
   def residency_dependencies(state) do
     exact =
       for {_, pending} <- state.pending_casts,
-          key <- VoxelRegion.World.Closure.cast_keys(state, pending) ++
-                   flight_keys(state, pending, pending.actor, pending.request),
+          key <-
+            VoxelRegion.World.Closure.cast_keys(state, pending) ++
+              flight_keys(state, pending, pending.actor, pending.request),
           uniq: true,
           do: key
 
@@ -521,7 +522,8 @@ defmodule VoxelRegion.World.Casting do
   def prepare_input(state, {:prepare_cast, key, actor, request, from}),
     do: {:prepare_cast, key, actor, spell_input(state, request), from}
 
-  def prepare_input(state, {tag, key, actor, request}) when tag in [:check_cast, :authorize_cast] do
+  def prepare_input(state, {tag, key, actor, request})
+      when tag in [:check_cast, :authorize_cast] do
     path = frozen_path(state, authorized_pending(state, key, actor), actor)
     {tag, key, Map.put(actor, :cast_path, path), request}
   end
@@ -558,14 +560,20 @@ defmodule VoxelRegion.World.Casting do
 
         _ ->
           case require_track_target(actor, request, program) do
-            :ok -> cast_spell(state, from, actor, request, program)
-            {:error, reason} -> reject(state, actor, request, :prepare, reason)
+            :ok ->
+              cast_spell(state, from, actor, request, program)
+
+            {:error, reason} ->
+              reject(state, actor, request, :prepare, reason)
+
             {:lookup, id, life} ->
               lookup_track_target(state, from, actor, input, id, life)
           end
       end
     else
-      {:error, :stale_magic_catalog} -> reject(state, actor, request, :prepare, :stale_magic_catalog)
+      {:error, :stale_magic_catalog} ->
+        reject(state, actor, request, :prepare, :stale_magic_catalog)
+
       {:error, reason} ->
         Logger.warning(
           "voxel_magic_program_rejected cid=#{actor.cid} request_id=#{request.request_id} action=#{request.action} " <>
@@ -679,18 +687,34 @@ defmodule VoxelRegion.World.Casting do
 
     case Tools.tool_target(state, actor, ray, tool) do
       {:ok, %{granularity: g} = target, next} when g in 0..2 ->
-        {point, normal} = VoxelRegion.Magic.Semblance.face_hit(actor.eye, ray.direction, target.hit_micro)
+        {point, normal} =
+          VoxelRegion.Magic.Semblance.face_hit(actor.eye, ray.direction, target.hit_micro)
+
         distance = MechanismVector.norm(MechanismVector.sub(point, actor.eye))
         hit = Map.take(target, [:micro, :granularity, :material, :owner, :incarnation])
-        {:reply, {:ok, Map.merge(hit, %{world_seq: next.seq, hit_point: point, hit_normal: normal, distance_m: distance})}, next}
 
-      {:ok, _, next} -> {:reply, {:error, :no_target}, next}
-      {:error, reason, next} -> {:reply, {:error, reason}, next}
+        {:reply,
+         {:ok,
+          Map.merge(hit, %{
+            world_seq: next.seq,
+            hit_point: point,
+            hit_normal: normal,
+            distance_m: distance
+          })}, next}
+
+      {:ok, _, next} ->
+        {:reply, {:error, :no_target}, next}
+
+      {:error, reason, next} ->
+        {:reply, {:error, reason}, next}
     end
   end
 
   @doc "装页只为本目录合法的手边传输程序扩展瞄准段。"
-  def aim_range(catalog, %Program{kind: :structure, groups: [%{form_anchor: %{id: "anchor.hand"}} = group]}) do
+  def aim_range(catalog, %Program{
+        kind: :structure,
+        groups: [%{form_anchor: %{id: "anchor.hand"}} = group]
+      }) do
     if transmit_motion(group), do: catalog.infowave.max_range_m, else: catalog.limits.range_m
   end
 
@@ -869,6 +893,7 @@ defmodule VoxelRegion.World.Casting do
 
     record = cast_pose(record, effect, request)
     state = if record.site_kind == 2, do: Volley.cancel(state, actor.cid, :replaced), else: state
+
     case commit_casts(state, {:character, actor.cid}, %{actor.cid => record}) do
       {:ok, next} ->
         monitor = Process.monitor(actor.player)
@@ -909,12 +934,18 @@ defmodule VoxelRegion.World.Casting do
   defp cast_pose(record, effect, request) do
     {kind, site, normal} =
       case effect do
+        %{pattern: :halo, center: center, normal: n} -> {2, center, n}
         %{target_cell: _} -> {2, Volley.target(effect), {0.0, 1.0, 0.0}}
         %{kind: :structure, site: site, normal: normal} -> {1, site, normal}
         _ -> {0, @no_site, @no_site}
       end
 
-    Map.merge(record, %{aim: request.direction, site_kind: kind, site_pos: site, site_normal: normal})
+    Map.merge(record, %{
+      aim: request.direction,
+      site_kind: kind,
+      site_pos: site,
+      site_normal: normal
+    })
   end
 
   defp elapsed_through(quote, k),
@@ -968,7 +999,9 @@ defmodule VoxelRegion.World.Casting do
           GenServer.reply(pending.from, {:error, reason})
           next
         else
-          {reply, next} = CasterAccount.run(state, [cid], &settle_cancelled(&1, pending, reason, k))
+          {reply, next} =
+            CasterAccount.run(state, [cid], &settle_cancelled(&1, pending, reason, k))
+
           publish_cast_reply(pending.actor, pending.request, reply)
           GenServer.reply(pending.from, reply)
           next
@@ -1323,13 +1356,29 @@ defmodule VoxelRegion.World.Casting do
   end
 
   @doc "按建造者当前能力、位置和余额逐个接纳固定术式。由放置事务统一提交扣费、结构和脚下废热。"
-  def install_mounted(state, id, %{controller: :player} = actor,
-        %Program{groups: [group]} = program, launch, kind) do
-    distance = VoxelRegion.MechanismVector.norm(VoxelRegion.MechanismVector.sub(actor.eye, launch.rest))
+  def install_mounted(
+        state,
+        id,
+        %{controller: :player} = actor,
+        %Program{groups: [group]} = program,
+        launch,
+        kind
+      ) do
+    distance =
+      VoxelRegion.MechanismVector.norm(VoxelRegion.MechanismVector.sub(actor.eye, launch.rest))
+
     quote = Cost.quote_structure(program, state.magic, site(state, actor, distance))
     balance = balance_mj(state, actor.cid)
-    body = Structures.body(group, state.magic, actor, launch,
-      MmoContracts.ServerTime.server_us(state.server_clock), Map.get(actor, :combat_scope))
+
+    body =
+      Structures.body(
+        group,
+        state.magic,
+        actor,
+        launch,
+        MmoContracts.ServerTime.server_us(state.server_clock),
+        Map.get(actor, :combat_scope)
+      )
 
     with :ok <- numeric_checks(quote),
          true <- kind == :indicator or quote.e_th0_mj > 0 or {:error, :invalid_thermal_host},
@@ -1344,7 +1393,9 @@ defmodule VoxelRegion.World.Casting do
       {thermal, next_balance, _spent} = creative_charge(state, thermal, balance, quote.total_mj)
 
       energy = Map.put(state.caster_energy, actor.cid, next_balance)
-      {:ok, %{state | thermal: thermal, caster_energy: energy}, Structures.record(body, entry.wire, 1)}
+
+      {:ok, %{state | thermal: thermal, caster_energy: energy},
+       Structures.record(body, entry.wire, 1)}
     else
       {:error, reason, _} -> {:error, reason}
       {_, _, cause} -> {:error, cause}
@@ -1356,6 +1407,7 @@ defmodule VoxelRegion.World.Casting do
 
   defp create_structure(thermal, foot, s, entry, quote) do
     created_mj = Structures.stored_mj(%{s.id => entry})
+
     # 电磁加速的电弧损耗属于建构物理支出中的耗散热，记入施法者脚下废热以保持总账精确闭合。
     waste_mj = quote.total_mj - quote.physical_mj + Map.get(quote, :em_arc_loss_mj, 0)
     cold_reject_mj = Map.get(quote, :cold_reject_mj, 0)
@@ -1393,7 +1445,9 @@ defmodule VoxelRegion.World.Casting do
           |> Structures.bind_hinge(body, launch)
 
         entry = Structures.entry(s, body, quote) |> Supply.bind(actor, group)
-        {thermal, created_mj, waste_mj} = create_structure(state.thermal, checked.foot, s, entry, quote)
+
+        {thermal, created_mj, waste_mj} =
+          create_structure(state.thermal, checked.foot, s, entry, quote)
 
         Logger.info(
           "voxel_structure_built seq=#{seq} sid=#{inspect(s.id)} cid=#{actor.cid} program_sha=#{sha(program.bytes)} " <>
@@ -1404,7 +1458,9 @@ defmodule VoxelRegion.World.Casting do
         )
 
         if wave = entry.body[:infowave] do
-          Logger.info("voxel_infowave_launch sid=#{inspect(s.id)} cid=#{actor.cid} origin=#{inspect(body.origin)} anchor_cell=#{inspect(Damage.macro(wave.target))} anchor_site=#{inspect(checked.effect.site)} speed_mps=#{wave.speed} compactness=#{wave.mode} launch_load_mj=#{wave.launch_load_mj} e_op_mj=#{s.e_op_mj}")
+          Logger.info(
+            "voxel_infowave_launch sid=#{inspect(s.id)} cid=#{actor.cid} origin=#{inspect(body.origin)} anchor_cell=#{inspect(Damage.macro(wave.target))} anchor_site=#{inspect(checked.effect.site)} speed_mps=#{wave.speed} compactness=#{wave.mode} launch_load_mj=#{wave.launch_load_mj} e_op_mj=#{s.e_op_mj}"
+          )
         end
 
         if body.flight,
@@ -1530,7 +1586,11 @@ defmodule VoxelRegion.World.Casting do
   # 创意无限供料模式下免扣施法者余额，并将本次免扣能量记入热账 `:caster_granted_j` 保持总账闭合。
   defp creative_charge(state, thermal, balance_mj, cost_mj) do
     if VoxelRegion.World.ProfileGate.creative_supply?(state) do
-      thermal = if thermal != nil, do: Thermal.ledger(thermal, :caster_granted_j, cost_mj / 1000), else: nil
+      thermal =
+        if thermal != nil,
+          do: Thermal.ledger(thermal, :caster_granted_j, cost_mj / 1000),
+          else: nil
+
       {thermal, balance_mj, 0}
     else
       {thermal, balance_mj - cost_mj, cost_mj}
@@ -1590,8 +1650,11 @@ defmodule VoxelRegion.World.Casting do
       }
       |> Map.merge(extra)
       |> then(fn txn ->
-        txn = if settlement.record.outcome == 0 and Map.has_key?(checked.effect, :index),
-          do: Map.put(txn, :volleys, %{cid => Volley.delta(checked.effect, pending)}), else: txn
+        txn =
+          if settlement.record.outcome == 0 and Map.has_key?(checked.effect, :index),
+            do: Map.put(txn, :volleys, %{cid => Volley.delta(checked.effect, pending)}),
+            else: txn
+
         # 余次只发布新结构，不能重复结束首发读条或覆盖后来的施法。
         if Map.get(checked.effect, :index, 0) > 0, do: Map.delete(txn, :casts), else: txn
       end)
@@ -1700,6 +1763,10 @@ defmodule VoxelRegion.World.Casting do
     end
   end
 
+  defp resolve_effect(state, actor, _request, _, %{pattern: :halo} = effect) do
+    {:ok, Volley.measure(effect, 0.0, actor.eye), state}
+  end
+
   defp resolve_effect(state, actor, request, _, %{site: _, target: target} = effect) do
     with {:ok, state} <- verify_target(state, target, request) do
       if Map.has_key?(effect, :transmit) do
@@ -1800,18 +1867,22 @@ defmodule VoxelRegion.World.Casting do
 
   defp clear_path?(state, actor, %{site: _}, phase) when phase in [:checkpoint, :release] do
     case actor.cast_path.ray do
-      nil -> true
-      :outside_shard -> false
+      nil ->
+        true
+
+      :outside_shard ->
+        false
+
       {direction, length, faces} ->
         {blocked, _} = Tools.body_occluded?(state, actor.eye, direction, length, faces)
         not blocked
     end
   end
 
-  # 报价只计算锁定几何与成本，起手和检查点才查天顶段，出手由 launch 同步检查。
-  defp clear_path?(state, actor, %{ground: _, target: point}, phase)
+  # 报价只计算锁定几何与成本，起手和检查点才查阵列通路段，出手由 launch 同步检查。
+  defp clear_path?(state, actor, %{pattern: _, target: point}, phase)
        when phase in [:prepare, :checkpoint],
-    do: match?({:ok, _}, Structures.volley_path(state, actor.eye, point))
+       do: match?({:ok, _}, Structures.volley_path(state, actor.eye, point))
 
   defp clear_path?(_, _, _, _), do: true
 
@@ -1821,7 +1892,8 @@ defmodule VoxelRegion.World.Casting do
 
   defp repairable_wound(_effect, _actor), do: :ok
 
-  defp available_anchor(state, cid, %Program{groups: [%{form_anchor: %{id: "anchor.volley"}}]}) do
+  defp available_anchor(state, cid, %Program{groups: [%{form_anchor: %{id: id}}]})
+       when id in ["anchor.volley", "anchor.halo", "anchor.sphere"] do
     if Map.has_key?(state.volleys, cid), do: {:error, :cast_too_soon}, else: :ok
   end
 
@@ -1869,7 +1941,8 @@ defmodule VoxelRegion.World.Casting do
          kind: :caster_action,
          action: %{id: "energy.draw", params: %{"energy_mj" => requested_mj}}
        }) do
-    with {:ok, target, distance, {site, normal}, state} <- spell_target(state, actor, request, state.magic.limits.range_m) do
+    with {:ok, target, distance, {site, normal}, state} <-
+           spell_target(state, actor, request, state.magic.limits.range_m) do
       {:ok,
        %{
          kind: :caster_action,
@@ -1977,8 +2050,26 @@ defmodule VoxelRegion.World.Casting do
          kind: :structure,
          groups: [%{form_anchor: %{id: "anchor.volley", params: params}}]
        }) do
-    with {:ok, target, distance, _, next} <- spell_target(state, actor, request, state.magic.limits.range_m) do
+    with {:ok, target, distance, _, next} <-
+           spell_target(state, actor, request, state.magic.limits.range_m) do
       {:ok, Volley.lock(target, distance, actor.eye, params), next}
+    end
+  end
+
+  defp spell_effect(state, actor, request, %Program{
+         kind: :structure,
+         groups: [%{form_anchor: %{id: "anchor.halo", params: params}}]
+       }) do
+    {:ok, Volley.lock_halo(actor.eye, request.direction, params), state}
+  end
+
+  defp spell_effect(state, actor, request, %Program{
+         kind: :structure,
+         groups: [%{form_anchor: %{id: "anchor.sphere", params: params}}]
+       }) do
+    with {:ok, target, distance, _, next} <-
+           spell_target(state, actor, request, state.magic.limits.range_m) do
+      {:ok, Volley.lock_sphere(target, distance, actor.eye, params), next}
     end
   end
 
@@ -1988,14 +2079,24 @@ defmodule VoxelRegion.World.Casting do
        }) do
     cell = hand_cell(actor, request)
 
-    effect = %{kind: :structure, target: nil, formation: cell, formation_distance_m: 0.0,
-               cells: self_airspace_cells(actor, cell)}
+    effect = %{
+      kind: :structure,
+      target: nil,
+      formation: cell,
+      formation_distance_m: 0.0,
+      cells: self_airspace_cells(actor, cell)
+    }
 
     case transmit_motion(group) do
-      nil -> {:ok, effect, state}
+      nil ->
+        {:ok, effect, state}
+
       %{params: params} ->
-        with {:ok, target, _, {site, normal}, state} <- spell_target(state, actor, request, state.magic.infowave.max_range_m) do
-          {:ok, Map.merge(effect, %{transmit: params, target: target, site: site, normal: normal}), state}
+        with {:ok, target, _, {site, normal}, state} <-
+               spell_target(state, actor, request, state.magic.infowave.max_range_m) do
+          {:ok,
+           Map.merge(effect, %{transmit: params, target: target, site: site, normal: normal}),
+           state}
         end
     end
   end
@@ -2027,7 +2128,8 @@ defmodule VoxelRegion.World.Casting do
          kind: :structure,
          groups: [%{form_anchor: %{id: "anchor.surface"}}]
        }) do
-    with {:ok, target, distance, {site, normal}, state} <- spell_target(state, actor, request, state.magic.limits.range_m) do
+    with {:ok, target, distance, {site, normal}, state} <-
+           spell_target(state, actor, request, state.magic.limits.range_m) do
       cell = Damage.macro(target)
 
       {:ok,
@@ -2154,7 +2256,12 @@ defmodule VoxelRegion.World.Casting do
 
   @doc "物理场感知〈探〉出手时的精确只读 L0 页闭包，完整覆盖扫描球域 XYZ。"
   def sense_keys(
-        %{program: %Program{kind: :caster_action, action: %{id: "sense.field", params: %{"radius_m" => r}}}},
+        %{
+          program: %Program{
+            kind: :caster_action,
+            action: %{id: "sense.field", params: %{"radius_m" => r}}
+          }
+        },
         %{feet: {x, y, z}}
       ),
       do: Items.sphere_region_keys({floor(x), floor(y), floor(z)}, r)

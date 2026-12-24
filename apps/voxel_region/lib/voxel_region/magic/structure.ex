@@ -123,7 +123,12 @@ defmodule VoxelRegion.Magic.Structure do
   一个干预场在本拍对某个目标的作用（`disruption_field/4` 的结果）：`env` 是环境因子增量，`seconds` 是本拍内
   从拍首起的存续时长，即发出者拍首预付的 t_eff（0 < seconds ≤ 0.5）。波包以相对区间 start_s、end_s 表示场与采样段的交集。
   """
-  @type field :: %{optional(:start_s) => number(), optional(:end_s) => number(), env: float(), seconds: float()}
+  @type field :: %{
+          optional(:start_s) => number(),
+          optional(:end_s) => number(),
+          env: float(),
+          seconds: float()
+        }
 
   @typedoc """
   `step/4` 的显式读数，全部由 World 提供：
@@ -479,7 +484,10 @@ defmodule VoxelRegion.Magic.Structure do
          :ok <- check(is_boolean(record.cold_port), :cold_port),
          :ok <- check(vent?(record.vent), :vent),
          :ok <-
-           check(record.harvest_enabled == nil or is_boolean(record.harvest_enabled), :harvest_enabled),
+           check(
+             record.harvest_enabled == nil or is_boolean(record.harvest_enabled),
+             :harvest_enabled
+           ),
          :ok <- check(memos?(record.memos), :memos),
          :ok <- check(is_boolean(record.glow_capable), :glow_capable),
          :ok <-
@@ -572,12 +580,14 @@ defmodule VoxelRegion.Magic.Structure do
 
   defp contact_layer?(nil), do: true
 
-  defp contact_layer?(%{
-         load_cap_mj: cap,
-         thickness_mm: thick,
-         enabled: enabled,
-         absorbed_mj: absorbed
-       } = c)
+  defp contact_layer?(
+         %{
+           load_cap_mj: cap,
+           thickness_mm: thick,
+           enabled: enabled,
+           absorbed_mj: absorbed
+         } = c
+       )
        when map_size(c) == 4 do
     is_integer(cap) and cap > 0 and is_integer(thick) and thick > 0 and is_boolean(enabled) and
       is_integer(absorbed) and absorbed >= 0
@@ -1193,6 +1203,7 @@ defmodule VoxelRegion.Magic.Structure do
 
     # 第 2 步：热份额吃进内核净热（换算 mJ 时四舍五入、半数远离零，残差单列）。
     heat_mj = round(net_heat_j * 1000)
+
     # 第 3 步：供能 min(链功率, Φ_cap, (E_cap − E)/Δt)·Δt；推不进的部分留在施法者一侧。W × ms = mJ。
     offered = Map.get(inputs, :feed_mj, round(feed_w * @tick_ms))
     closed = folded?(s) or s.receive_enabled == false
@@ -1200,6 +1211,7 @@ defmodule VoxelRegion.Magic.Structure do
     feed_w = if closed, do: 0, else: feed_w
     input_power_w = round(accepted / @tick_ms)
     absorbed_power_w = round(s.absorbed_mj / @tick_ms)
+
     s =
       if heat_mj == 0 and accepted == 0 and s.absorbed_mj == 0,
         do: s,
@@ -1243,7 +1255,8 @@ defmodule VoxelRegion.Magic.Structure do
     {s, deposit_requests, deposit_out} = deposit_leak(s, cell_c, rt)
 
     # 第 9 步：自动过载泄放（P2-A，设计 §5.5）：有〈泄〉且剩余次数 > 0，当 x ≥ 0.95 或欠账 ≥ 0.4 时沿泄放方向卸荷到 0.9·x*。
-    effective_env = env + field_average(fields,@tick_s)
+    effective_env = env + field_average(fields, @tick_s)
+
     # 本拍修复上限只取决于额定参数及供能功率，不随第 7、8 步的支出改变。
     x_star = steady_load_at_cap(s, effective_env, line.repair_cap, rt)
     {s, auto_vent_requests, auto_vent_out} = auto_vent(s, x_star, rt)
@@ -1407,7 +1420,8 @@ defmodule VoxelRegion.Magic.Structure do
     end
   end
 
-  defp field_average(fields, dt), do: Enum.sum(for f <- fields, do: f.env * (f.end_s - f.start_s) / dt)
+  defp field_average(fields, dt),
+    do: Enum.sum(for f <- fields, do: f.env * (f.end_s - f.start_s) / dt)
 
   defp intervals(fields, dt) do
     for f <- fields,
@@ -1467,7 +1481,12 @@ defmodule VoxelRegion.Magic.Structure do
   @spec respond(t(), Glyph.t(), Catalog.t(), non_neg_integer() | nil) :: {t(), outputs()}
   def respond(s, glyph, catalog, now_us \\ nil)
 
-  def respond(%__MODULE__{status: :running} = s, %Glyph{id: "resp.release"}, %Catalog{runtime: rt}, _now_us) do
+  def respond(
+        %__MODULE__{status: :running} = s,
+        %Glyph{id: "resp.release"},
+        %Catalog{runtime: rt},
+        _now_us
+      ) do
     before = stored_mj(s)
     {s, requests, out, event} = terminate(s, :released, rt)
 
@@ -1500,7 +1519,8 @@ defmodule VoxelRegion.Magic.Structure do
 
     {s, requests, out} =
       if tick < Map.get(s.knob_cooldowns, knob.id, 0) or
-           (knob.id in ["fold.state", "appearance.enabled", "glow.color"] and available < dissipation_mj) do
+           (knob.id in ["fold.state", "appearance.enabled", "glow.color"] and
+              available < dissipation_mj) do
         {s, [], %{}}
       else
         paid_mj = min(dissipation_mj, available)
@@ -1730,8 +1750,13 @@ defmodule VoxelRegion.Magic.Structure do
   defp provides?(s, "coupling:harvest"), do: is_boolean(s.harvest_enabled)
   defp provides?(s, "coupling:receive"), do: is_boolean(s.receive_enabled)
   defp provides?(s, "coupling:anima"), do: is_boolean(s.anima_enabled)
-  defp provides?(s, "coupling:anima#disrupt"), do: is_boolean(s.anima_enabled) and s.activity != nil
-  defp provides?(s, "coupling:anima#absorb"), do: is_boolean(s.anima_enabled) and s.absorber != nil
+
+  defp provides?(s, "coupling:anima#disrupt"),
+    do: is_boolean(s.anima_enabled) and s.activity != nil
+
+  defp provides?(s, "coupling:anima#absorb"),
+    do: is_boolean(s.anima_enabled) and s.absorber != nil
+
   defp provides?(_, _), do: false
 
   # 整数有符号守恒均分：保证所有份额之和精确等于 total（支持负热份额）。
@@ -1782,8 +1807,14 @@ defmodule VoxelRegion.Magic.Structure do
   defp apply_knob(s, "thermal.enabled", value, _catalog, _now_us),
     do: {%{s | thermal_enabled: value != 0}, [], %{}}
 
-  defp apply_knob(%__MODULE__{contact_layer: %{} = layer} = s, "contact.enabled", value, _catalog, _now_us),
-    do: {%{s | contact_layer: %{layer | enabled: value != 0}}, [], %{}}
+  defp apply_knob(
+         %__MODULE__{contact_layer: %{} = layer} = s,
+         "contact.enabled",
+         value,
+         _catalog,
+         _now_us
+       ),
+       do: {%{s | contact_layer: %{layer | enabled: value != 0}}, [], %{}}
 
   defp apply_knob(s, "contact.enabled", _value, _catalog, _now_us), do: {s, [], %{}}
 
@@ -1813,7 +1844,13 @@ defmodule VoxelRegion.Magic.Structure do
 
   defp apply_knob(s, "hinge.target_angle", _value, _catalog, _now_us), do: {s, [], %{}}
 
-  defp apply_knob(%__MODULE__{vent: %{remaining: rem}} = s, "vent.discharge_to", value, %Catalog{runtime: rt}, _now_us)
+  defp apply_knob(
+         %__MODULE__{vent: %{remaining: rem}} = s,
+         "vent.discharge_to",
+         value,
+         %Catalog{runtime: rt},
+         _now_us
+       )
        when rem > 0 do
     target_x = min(max(value, 0), 9500) / @basis_points
     discharge_vent(s, target_x, rt)
@@ -1821,7 +1858,13 @@ defmodule VoxelRegion.Magic.Structure do
 
   defp apply_knob(s, "vent.discharge_to", _value, _catalog, _now_us), do: {s, [], %{}}
 
-  defp apply_knob(%__MODULE__{harvest_enabled: h} = s, "harvest.enabled", value, _catalog, _now_us)
+  defp apply_knob(
+         %__MODULE__{harvest_enabled: h} = s,
+         "harvest.enabled",
+         value,
+         _catalog,
+         _now_us
+       )
        when is_boolean(h),
        do: {%{s | harvest_enabled: value != 0}, [], %{}}
 
@@ -1869,6 +1912,7 @@ defmodule VoxelRegion.Magic.Structure do
         t_port < t_env and s.e_th_mj < 0 and eta < 1.0 ->
           avail_qc = min(abs(s.e_th_mj), floor(c_th * (t_env - t_port) * 1000))
           max_by_qc = floor(avail_qc * eta / (1.0 - eta))
+
           # 装载增量 gain - q_c <= room_mj 必然对低 eta 成立，保守再钳制到 room_mj + avail_qc
           gain = Enum.min([max_gain_mj, max_by_qc, room_mj + avail_qc])
 
@@ -1929,8 +1973,8 @@ defmodule VoxelRegion.Magic.Structure do
         {vent_heat, vent_rad} = split(drop_op, rt.release_heat_fraction)
 
         reqs =
-          (if signed_th != 0, do: [{:vent_thermal, dir, signed_th, port_t}], else: []) ++
-            (if vent_heat > 0, do: [{:vent_heat, dir, vent_heat}], else: [])
+          if(signed_th != 0, do: [{:vent_thermal, dir, signed_th, port_t}], else: []) ++
+            if vent_heat > 0, do: [{:vent_heat, dir, vent_heat}], else: []
 
         out = %{
           vent_thermal_mj: signed_th,
@@ -1956,7 +2000,8 @@ defmodule VoxelRegion.Magic.Structure do
         fold_state: :unfolded,
         status: :running,
         contact_layer: %{enabled: true}
-      }), do: true
+      }),
+      do: true
 
   def contact_enabled?(_), do: false
 
@@ -2031,6 +2076,7 @@ defmodule VoxelRegion.Magic.Structure do
       when is_integer(load_mj) and load_mj > 0 do
     before = stored_mj(s)
     absorbed = layer.absorbed_mj + load_mj
+
     # 载荷折算为欠账：单次承受满额 load_cap_mj 时欠账增量为 segment_debt_limit（与最弱处失效一致）。
     delta_debt = max(1, round(load_mj / layer.load_cap_mj * rt.segment_debt_limit * @micro))
     next_failed = min(4, max(s.failed_segments, div(absorbed * 4, layer.load_cap_mj)))
@@ -2525,7 +2571,8 @@ defmodule VoxelRegion.Magic.Structure do
   def running_loss_w(params, load_mj, %Catalog{runtime: rt} = catalog) do
     factor = if match?(%{fold_state: :folded}, params), do: 0.1, else: 1.0
 
-    factor * rt.run_loss_ratio * maintenance_power_w(params.units * params.precision, params.volume_m3, load_mj, catalog)
+    factor * rt.run_loss_ratio *
+      maintenance_power_w(params.units * params.precision, params.volume_m3, load_mj, catalog)
   end
 
   @doc "建构、维持与解码共用的基准维护功率 b（W）。"
@@ -2668,7 +2715,13 @@ defmodule VoxelRegion.Magic.Structure do
 
   # 一个读数在本拍的观察：`pending` 为不消费时的新状态（吸收本拍新事件），`consumed` 为被未丢失的求值消费后的状态，
   # `dirty` 为本拍是否需要求值，`holds` 为条件是否成立。
-  defp observe(%{kind: :contact} = reading, _s, %{contact: contact, contact_hit: contact_hit}, _tick, _rt) do
+  defp observe(
+         %{kind: :contact} = reading,
+         _s,
+         %{contact: contact, contact_hit: contact_hit},
+         _tick,
+         _rt
+       ) do
     pending = reading.pending or contact or contact_hit
 
     %{
@@ -2732,7 +2785,13 @@ defmodule VoxelRegion.Magic.Structure do
   end
 
   # 通用端口读数（目录 v6 `cond.read`）：接触触发信号沿用待决语义；数值信号按算子判成立与脏标记。
-  defp observe(%{kind: :signal, signal: "thermal.contact"} = reading, _s, %{contact: contact}, _tick, _rt) do
+  defp observe(
+         %{kind: :signal, signal: "thermal.contact"} = reading,
+         _s,
+         %{contact: contact},
+         _tick,
+         _rt
+       ) do
     pending = reading.pending or contact
 
     %{
@@ -2743,7 +2802,13 @@ defmodule VoxelRegion.Magic.Structure do
     }
   end
 
-  defp observe(%{kind: :signal, signal: "contact.hit"} = reading, _s, %{contact_hit: contact_hit}, _tick, _rt) do
+  defp observe(
+         %{kind: :signal, signal: "contact.hit"} = reading,
+         _s,
+         %{contact_hit: contact_hit},
+         _tick,
+         _rt
+       ) do
     pending = reading.pending or contact_hit
 
     %{
@@ -2767,11 +2832,23 @@ defmodule VoxelRegion.Magic.Structure do
   end
 
   # 未采样的事件保留上次比较结果，不能构造零温或零压力边沿。
-  defp observe(%{kind: :signal, signal: "env.temperature"} = reading, _s, %{env_temperature_dk: :absent}, _tick, _rt) do
+  defp observe(
+         %{kind: :signal, signal: "env.temperature"} = reading,
+         _s,
+         %{env_temperature_dk: :absent},
+         _tick,
+         _rt
+       ) do
     %{pending: reading, consumed: reading, dirty: false, holds: false}
   end
 
-  defp observe(%{kind: :signal, signal: "contact.pressure"} = reading, _s, %{contact_pressure: :absent}, _tick, _rt) do
+  defp observe(
+         %{kind: :signal, signal: "contact.pressure"} = reading,
+         _s,
+         %{contact_pressure: :absent},
+         _tick,
+         _rt
+       ) do
     %{pending: reading, consumed: reading, dirty: false, holds: false}
   end
 
@@ -2838,7 +2915,10 @@ defmodule VoxelRegion.Magic.Structure do
   defp read_signal("contact.pressure", _s, obs, _rt), do: Map.get(obs, :contact_pressure, 0)
   defp read_signal("hinge.angle", s, obs, _rt), do: round(hinge_angle_cdeg(s, obs.now_us))
   defp read_signal("thermal.heat_in", _s, obs, _rt), do: min(65_535, Map.get(obs, :heat_in_w, 0))
-  defp read_signal("thermal.heat_out", _s, obs, _rt), do: min(65_535, Map.get(obs, :heat_out_w, 0))
+
+  defp read_signal("thermal.heat_out", _s, obs, _rt),
+    do: min(65_535, Map.get(obs, :heat_out_w, 0))
+
   defp read_signal("vent.remaining", %__MODULE__{vent: %{remaining: rem}}, _obs, _rt), do: rem
   defp read_signal("vent.remaining", _s, _obs, _rt), do: 0
   defp read_signal("receive.input_power", _, obs, _), do: min(65_535, obs.input_power_w)
@@ -2959,7 +3039,10 @@ defmodule VoxelRegion.Magic.Structure do
 
     # 从末位往前构造，保持线上状态顺序。
     status = if match?(%{remaining: 0}, s.vent), do: [:vent_damaged], else: []
-    status = if feed_mj > Map.get(out, :feed_rejected_mj, 0), do: [:feeding | status], else: status
+
+    status =
+      if feed_mj > Map.get(out, :feed_rejected_mj, 0), do: [:feeding | status], else: status
+
     status = if x > x_star, do: [:overline | status], else: status
 
     %{
@@ -3022,7 +3105,8 @@ defmodule VoxelRegion.Magic.Structure do
   # 相干度 C = 1 − c_d·debt（§4.3）。
   defp coherence(s, rt), do: 1 - rt.coherence_loss_per_debt * s.debt_micro / @micro
 
-  defp decode_duration_s(mode, catalog), do: elem(catalog.infowave.decode_duration_s, mode_index(mode))
+  defp decode_duration_s(mode, catalog),
+    do: elem(catalog.infowave.decode_duration_s, mode_index(mode))
 
   defp mode_index("standard"), do: 0
   defp mode_index("compact"), do: 1
@@ -3034,7 +3118,8 @@ defmodule VoxelRegion.Magic.Structure do
     coh = coherence(s, catalog.runtime)
 
     env =
-      wave_environment(inputs, catalog) + Enum.sum(for field <- Map.get(inputs, :fields, []), do: field.env)
+      wave_environment(inputs, catalog) +
+        Enum.sum(for field <- Map.get(inputs, :fields, []), do: field.env)
 
     rate = disruption_rate(s, load_ratio(s), env, catalog)
     h = min(1.0, repair_cap(s, 0, catalog) / rate)
@@ -3059,7 +3144,13 @@ defmodule VoxelRegion.Magic.Structure do
   end
 
   defp wave_environment(inputs, catalog),
-    do: environment(inputs.temperature_k, Map.get(inputs, :neighbors, []), inputs.medium == :solid, catalog)
+    do:
+      environment(
+        inputs.temperature_k,
+        Map.get(inputs, :neighbors, []),
+        inputs.medium == :solid,
+        catalog
+      )
 
   @doc "未显现的单包只支付紧凑维持、修复与介质传播。时长为秒，路程为米。"
   def step_transmit(s, inputs, dt, ds, catalog) when dt > 0 and ds >= 0 do
@@ -3079,14 +3170,18 @@ defmodule VoxelRegion.Magic.Structure do
     end)
   end
 
-  defp compact_factor(mode, catalog), do: elem(catalog.infowave.compact_run_factor, mode_index(mode))
+  defp compact_factor(mode, catalog),
+    do: elem(catalog.infowave.compact_run_factor, mode_index(mode))
 
   @doc "邻域使用拍首运行功率，只在传输飞行时按紧凑度折算。"
   def neighbor_leak_w(s, body, catalog) do
     factor =
       case body do
-        %{infowave: %{mode: mode}, flight: flight} when flight != nil -> compact_factor(mode, catalog)
-        _ -> 1.0
+        %{infowave: %{mode: mode}, flight: flight} when flight != nil ->
+          compact_factor(mode, catalog)
+
+        _ ->
+          1.0
       end
 
     factor * running_loss_w(s, load_mj(s), catalog)
@@ -3138,7 +3233,9 @@ defmodule VoxelRegion.Magic.Structure do
     env = wave_environment(inputs, catalog)
 
     segments =
-      Map.get_lazy(inputs, :field_segments, fn -> field_segments(Map.get(inputs, :fields, []), dt) end)
+      Map.get_lazy(inputs, :field_segments, fn ->
+        field_segments(Map.get(inputs, :fields, []), dt)
+      end)
 
     {initial, advance} = line(s, load_ratio(s), env, 0, catalog)
     power = factor * running_loss_w(s, load_mj(s), catalog)
@@ -3148,21 +3245,24 @@ defmodule VoxelRegion.Magic.Structure do
         line = advance.(part, acc)
         dose = dose + t * extra
         {prop, decode} = charges.(elapsed)
-        prop = min(prop, s.e_op_mj)
+        {prop_op, prop_th} = split_prop_charge(s, prop)
+        prop_total = prop_op + prop_th
         cost = round((power * elapsed + line.repair_j + line.overline_j + line.repay_j) * 1000)
-        upkeep = min(s.e_op_mj - prop, cost)
-        paid = min(s.e_op_mj - prop - upkeep, decode)
+        upkeep = min(s.e_op_mj - prop_op, cost)
+        paid = min(s.e_op_mj - prop_op - upkeep, decode)
         debt = round(line.debt * @micro)
 
         next = %{
           s
-          | e_op_mj: s.e_op_mj - prop - upkeep - paid,
+          | e_op_mj: s.e_op_mj - prop_op - upkeep - paid,
+            e_th_mj: s.e_th_mj - prop_th,
             debt_micro: debt,
             debt_int_micro: min(debt, round(line.debt_int * @micro))
         }
 
         if elapsed >= dt or coherence(next, rt) < rt.coherence_min or next.e_op_mj < next.e_min_mj do
-          {:halt, {next, prop, upkeep, paid, elapsed, env + dose / elapsed, line.repair_cap}}
+          {:halt,
+           {next, prop_total, upkeep, paid, elapsed, env + dose / elapsed, line.repair_cap}}
         else
           {:cont, {line, dose}}
         end
@@ -3203,6 +3303,22 @@ defmodule VoxelRegion.Magic.Structure do
        ledger: ledger(stored_mj(s), final, %{}, out)
      }}
   end
+
+  # 高温结构（e_th_mj > 0）的总装载同时包含操作能与正热焓，按二者占比同步承担传输传播衰减，
+  # 避免把整份热焓衰减转嫁到 e_op_mj 而导致高能热结构在百米内空中耗尽；无热或冷阱结构（e_th_mj <= 0）
+  # 仍只从 e_op_mj 扣除以保持负热焓账目闭合。
+  defp split_prop_charge(_s, 0), do: {0, 0}
+
+  defp split_prop_charge(%{e_op_mj: op, e_th_mj: th}, prop) when th > 0 do
+    total = op + th
+    clamped = min(prop, total)
+    prop_th = min(th, round(clamped * th / total))
+    prop_op = min(op, clamped - prop_th)
+    prop_th = min(th, clamped - prop_op)
+    {prop_op, prop_th}
+  end
+
+  defp split_prop_charge(%{e_op_mj: op}, prop), do: {min(prop, op), 0}
 
   defp stored_mj(s), do: s.e_op_mj + s.e_th_mj + s.kinetic_mj + s.pending_leak_mj
 

@@ -44,7 +44,9 @@ defmodule VoxelRegion.PropertyObservation do
     }
   end
 
-  def solid_swept_aabb(%{motion_kind: :revolute, center_m: {px, py, pz}, half_m: {hx, hy, hz}} = s) do
+  def solid_swept_aabb(
+        %{motion_kind: :revolute, center_m: {px, py, pz}, half_m: {hx, hy, hz}} = s
+      ) do
     {rx, ry, rz} = Map.get(s, :arm_m, {0.0, 0.0, 0.0})
     r = :math.sqrt(rx * rx + ry * ry + rz * rz) + :math.sqrt(hx * hx + hy * hy + hz * hz)
     {{px - r, py - r, pz - r}, {px + r, py + r, pz + r}}
@@ -59,8 +61,9 @@ defmodule VoxelRegion.PropertyObservation do
     do: contains?(VoxelRegion.Magic.Semblance.macro(point), box)
 
   @doc "普通格按位置、叶子按实际占用区域与删除前区域并集筛选。"
-  def relevant?(%{granularity: g, observation_cells: cells}, box) when g in [2,3],
+  def relevant?(%{granularity: g, observation_cells: cells}, box) when g in [2, 3],
     do: Enum.any?(cells, &contains?(&1, box))
+
   def relevant?(row, box), do: contains?(Damage.macro(row), box)
 
   @doc "投影属性与身份；保留事务本身及其进度，并剥离全局 `:thermal` 防止本地订阅者/Replica 携带全图热状态。"
@@ -80,7 +83,14 @@ defmodule VoxelRegion.PropertyObservation do
 
   # 受保护区域：新建/现有区域按矩形与窗口相交筛选；删除（nil）不知旧范围，总是保留。
   defp project_protection(%{protection: regions} = value, box),
-    do: %{value | protection: Map.filter(regions, fn {_, r} -> r == nil or VoxelRegion.Protection.relevant?(r, box) end)}
+    do: %{
+      value
+      | protection:
+          Map.filter(regions, fn {_, r} ->
+            r == nil or VoxelRegion.Protection.relevant?(r, box)
+          end)
+    }
+
   defp project_protection(value, _box), do: value
 
   # 结构记录与状态增量（魔法 v2 切片 4c）：出发点或落点宏格在窗口内的保留；删除（nil）不知旧位置，总是保留。
@@ -93,9 +103,14 @@ defmodule VoxelRegion.PropertyObservation do
 
         {id, r}, acc ->
           cond do
-            in_window?(r, box) -> Map.put(acc, id, Map.delete(r, :prev_window_cells))
-            Enum.any?(Map.get(r, :prev_window_cells, []), &contains?(&1, box)) -> Map.put(acc, id, nil)
-            true -> acc
+            in_window?(r, box) ->
+              Map.put(acc, id, Map.delete(r, :prev_window_cells))
+
+            Enum.any?(Map.get(r, :prev_window_cells, []), &contains?(&1, box)) ->
+              Map.put(acc, id, nil)
+
+            true ->
+              acc
           end
       end)
     end
@@ -103,7 +118,10 @@ defmodule VoxelRegion.PropertyObservation do
     value
     |> then(&if(Map.has_key?(&1, :structures), do: Map.update!(&1, :structures, keep), else: &1))
     |> then(
-      &if(Map.has_key?(&1, :structure_states), do: Map.update!(&1, :structure_states, keep), else: &1)
+      &if(Map.has_key?(&1, :structure_states),
+        do: Map.update!(&1, :structure_states, keep),
+        else: &1
+      )
     )
   end
 
@@ -114,29 +132,63 @@ defmodule VoxelRegion.PropertyObservation do
 
   # 待施放（施放前摇）：前摇中的记录按手边出发点宏格投影；已结算记录不带位置，总是保留。
   defp project_casts(%{casts: casts} = value, box),
-    do: %{value | casts: Map.filter(casts, fn {_, c} ->
-      c.live == 0 or contains?(VoxelRegion.Magic.Semblance.macro(c.origin), box) end)}
+    do: %{
+      value
+      | casts:
+          Map.filter(casts, fn {_, c} ->
+            c.live == 0 or contains?(VoxelRegion.Magic.Semblance.macro(c.origin), box)
+          end)
+    }
+
   defp project_casts(value, _box), do: value
+
   defp project_volleys(%{volleys: records} = value, box) do
-    %{value | volleys: Map.filter(records, fn {_, v} ->
-      v.live == 0 or solid_point_in_window?(v.target, box) or solid_point_in_window?(v.sky, box)
-    end)}
+    %{
+      value
+      | volleys:
+          Map.filter(records, fn {_, v} ->
+            v.live == 0 or solid_point_in_window?(v.target, box) or
+              solid_point_in_window?(v.sky, box)
+          end)
+    }
   end
+
   defp project_volleys(value, _), do: value
 
-  # 能量爆发（Hello 49）：按爆发中心所在宏格投影，与待施放的手边出发点同一判据。
-  defp project_bursts(%{bursts: bursts} = value, box),
-    do: %{value | bursts: Map.filter(bursts, fn {_, b} -> contains?(VoxelRegion.Magic.Semblance.macro(b.center), box) end)}
+  # 能量爆发（Hello 49）：按爆发中心所在宏格投影；若同一事务中已投影的可见结构（如出发点在窗口内的远传 InfoWave）
+  # 产出对应爆发，则一并随其记录透传，保持 `structures.ex` 规定的同批一致送达。
+  defp project_bursts(%{bursts: bursts} = value, box) do
+    visible_structures = Map.get(value, :structures, %{})
+    visible_states = Map.get(value, :structure_states, %{})
+
+    %{
+      value
+      | bursts:
+          Map.filter(bursts, fn {{_source, id}, b} ->
+            contains?(VoxelRegion.Magic.Semblance.macro(b.center), box) or
+              is_map(Map.get(visible_structures, id)) or
+              is_map(Map.get(visible_states, id))
+          end)
+    }
+  end
+
   defp project_bursts(value, _box), do: value
   @doc "实时整帧按接收方空间谓词投影；空帧仍表示清除。"
   def project_falls(%{liquid_falls: frame} = value, contains?) do
-    %{value | liquid_falls: %{frame | transfers: Enum.filter(frame.transfers, fn {cell, _units} -> contains?.(cell) end)}}
+    %{
+      value
+      | liquid_falls: %{
+          frame
+          | transfers: Enum.filter(frame.transfers, fn {cell, _units} -> contains?.(cell) end)
+        }
+    }
   end
+
   def project_falls(value, _contains?), do: value
   @doc "Global system: one live operation scoped by its full canonical XYZ position."
   def project_operation(%{operation: operation} = value, contains?) do
-    if contains?.(Damage.macro(operation)), do: value, else: Map.delete(value,:operation)
+    if contains?.(Damage.macro(operation)), do: value, else: Map.delete(value, :operation)
   end
-  def project_operation(value, _contains?), do: value
 
+  def project_operation(value, _contains?), do: value
 end

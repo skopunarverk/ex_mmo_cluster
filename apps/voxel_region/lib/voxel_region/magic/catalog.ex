@@ -96,7 +96,18 @@ defmodule VoxelRegion.Magic.Catalog do
     @moduledoc """
     目录 v6 的可读信号定义（统一端口接口，供 `cond.read` 查表校验、计价与运行期求值）。
     """
-    @enforce_keys [:code, :id, :reading_source, :class, :min, :max, :ops, :units, :precision, :pose]
+    @enforce_keys [
+      :code,
+      :id,
+      :reading_source,
+      :class,
+      :min,
+      :max,
+      :ops,
+      :units,
+      :precision,
+      :pose
+    ]
     defstruct [
       :code,
       :id,
@@ -252,7 +263,7 @@ defmodule VoxelRegion.Magic.Catalog do
     scratch_unit_step scratch_precision_step)a
 
   @v6_digest "b5e443d0017cc20216fc5b585e8ae32c69389f24a946f804ce27707f52bded05"
-  @published_digest "f49caac7adb263d0cdf90870707dcb8799b25b03ecc2e0cf439ea357f79ae5e4"
+  @published_digest "34c6d99088d1018065dc8f26c7398c84e7453f5e5f4f00d569687ce8d3affee1"
 
   @doc "当前正式发布目录（v7）的 sha256 十六进制摘要。"
   def published_digest, do: @published_digest
@@ -279,7 +290,8 @@ defmodule VoxelRegion.Magic.Catalog do
     %{
       limits: limits!(data["limits"]),
       symbols: symbols!(data["symbols"], 6),
-      group_requires_all: tags!(data["group_signature"]["requires_all"], "group_signature.requires_all"),
+      group_requires_all:
+        tags!(data["group_signature"]["requires_all"], "group_signature.requires_all"),
       signals: signals!(data["signals"]),
       knobs: knobs!(data["knobs"])
     }
@@ -334,7 +346,17 @@ defmodule VoxelRegion.Magic.Catalog do
     rate_modulation = rate_modulation!(object!(data, "rate_modulation"))
 
     catalog =
-      build_catalog(bytes, data, version, symbols, reserved, retired, signals, knobs, rate_modulation)
+      build_catalog(
+        bytes,
+        data,
+        version,
+        symbols,
+        reserved,
+        retired,
+        signals,
+        knobs,
+        rate_modulation
+      )
 
     if match?(%Symbol{id: "feed.chain"}, symbols[28]) do
       length = Enum.find(symbols[28].params, &(&1.name == "length_m"))
@@ -349,7 +371,17 @@ defmodule VoxelRegion.Magic.Catalog do
     %{catalog | presets: presets!(list!(data, "presets"), catalog)}
   end
 
-  defp build_catalog(bytes, data, version, symbols, reserved, retired, signals, knobs, rate_modulation) do
+  defp build_catalog(
+         bytes,
+         data,
+         version,
+         symbols,
+         reserved,
+         retired,
+         signals,
+         knobs,
+         rate_modulation
+       ) do
     caster = object!(data, "caster")
     construction = object!(data, "construction")
     limits = object!(data, "limits")
@@ -516,14 +548,21 @@ defmodule VoxelRegion.Magic.Catalog do
           Enum.map(pairs, &Atom.to_string/1)
         )
 
-      check!(attenuation.max_range_m >= limits.range_m, "infowave.max_range_m", "不得小于 limits.range_m")
+      check!(
+        attenuation.max_range_m >= limits.range_m,
+        "infowave.max_range_m",
+        "不得小于 limits.range_m"
+      )
 
       Enum.reduce(pairs, attenuation, fn key, acc ->
         values = wave[Atom.to_string(key)]
 
         check!(
           is_list(values) and length(values) == 2 and
-            Enum.all?(values, &(is_number(&1) and &1 > 0 and (key != :compact_run_factor or &1 <= 1))),
+            Enum.all?(
+              values,
+              &(is_number(&1) and &1 > 0 and (key != :compact_run_factor or &1 <= 1))
+            ),
           "infowave.#{key}",
           "须为两个正数，运行系数不得超过 1"
         )
@@ -739,6 +778,7 @@ defmodule VoxelRegion.Magic.Catalog do
     check!(value_type != :bool or (min == 0 and max == 1), "#{at}.min", "bool 旋钮区间须为 [0, 1]")
 
     cooldown_cs = integer!(entry["cooldown_cs"], "#{at}.cooldown_cs")
+
     # 调色只改变显示，允许每热拍响应一次；其余旋钮保留原防振荡下限。
     floor_cs = if id == "glow.color", do: 50, else: 200
     check!(cooldown_cs >= floor_cs, "#{at}.cooldown_cs", "防振荡冷却须 ≥ #{floor_cs} cs")
@@ -779,7 +819,13 @@ defmodule VoxelRegion.Magic.Catalog do
     max_cells = positive_integer!(data["max_cells"], "rate_modulation.max_cells")
     min_bp = positive_integer!(data["rate_k_bp_min"], "rate_modulation.rate_k_bp_min")
     max_bp = positive_integer!(data["rate_k_bp_max"], "rate_modulation.rate_k_bp_max")
-    check!(min_bp <= max_bp and max_bp <= 0xFFFF, "rate_modulation.rate_k_bp_max", "须满足 0 < min ≤ max ≤ 65535")
+
+    check!(
+      min_bp <= max_bp and max_bp <= 0xFFFF,
+      "rate_modulation.rate_k_bp_max",
+      "须满足 0 < min ≤ max ≤ 65535"
+    )
+
     cooldown_cs = integer!(data["default_cooldown_cs"], "rate_modulation.default_cooldown_cs")
     check!(cooldown_cs >= 200, "rate_modulation.default_cooldown_cs", "须 ≥ 200 cs")
 
@@ -789,7 +835,8 @@ defmodule VoxelRegion.Magic.Catalog do
       rate_k_bp_max: max_bp,
       disturbance_per_kw: non_negative!(data, "disturbance_per_kw", "rate_modulation"),
       default_cooldown_cs: cooldown_cs,
-      default_adjust_dissipation_j: non_negative!(data, "default_adjust_dissipation_j", "rate_modulation")
+      default_adjust_dissipation_j:
+        non_negative!(data, "default_adjust_dissipation_j", "rate_modulation")
     }
   end
 

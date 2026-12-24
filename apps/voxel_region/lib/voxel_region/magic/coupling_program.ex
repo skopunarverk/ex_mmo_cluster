@@ -16,6 +16,12 @@ defmodule VoxelRegion.Magic.CouplingProgram do
   # VXPD v7–v9 原始术式按冻结的生产目录读回。更新当前目录时旧蓝图仍可解码。
   @authored_digests [
     Base.decode16!(Catalog.published_digest(), case: :lower),
+    Base.decode16!("e893728a193582eb1a1073d516c34fb54e289452b264b29d47e6c85a9e9aa486",
+      case: :lower
+    ),
+    Base.decode16!("f49caac7adb263d0cdf90870707dcb8799b25b03ecc2e0cf439ea357f79ae5e4",
+      case: :lower
+    ),
     Base.decode16!("5d170f2b6bb43c36d1f7514fc39cef419943e91551b3e446dd2fe0b1a8797605",
       case: :lower
     ),

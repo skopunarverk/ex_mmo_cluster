@@ -5,30 +5,55 @@ defmodule VoxelRegion.LogProjectionTest do
   alias MmoContracts.Voxel.Codec
 
   test "operation-only commits project complete negative XYZ and never enter region history" do
-    operation = %{character: 7, client_seq: 8, kind: 0, material: 20, micro: {-9,83,-17}}
+    operation = %{character: 7, client_seq: 8, kind: 0, material: 20, micro: {-9, 83, -17}}
     txn = %{seq: 8, entries: [], coarse: [], operation: operation}
-    assert VoxelRegion.PropertyObservation.project(txn, {{-1,0,-1},{0,1,0}}).operation == operation
-    for box <- [{{0,0,-1},{1,1,0}}, {{-1,1,-1},{0,2,0}}, {{-1,0,0},{0,1,1}}] do
-      refute Map.has_key?(VoxelRegion.PropertyObservation.project(txn,box), :operation)
+
+    assert VoxelRegion.PropertyObservation.project(txn, {{-1, 0, -1}, {0, 1, 0}}).operation ==
+             operation
+
+    for box <- [{{0, 0, -1}, {1, 1, 0}}, {{-1, 1, -1}, {0, 2, 0}}, {{-1, 0, 0}, {0, 1, 1}}] do
+      refute Map.has_key?(VoxelRegion.PropertyObservation.project(txn, box), :operation)
     end
-    refute Map.has_key?(LogProjection.region(txn,0,{-1,0,-1}), :operation)
-    assert {:voxel_log_transaction_payload,bytes} = LogProjection.message(txn,{{{-1,0,-1},{-1,0,-1}},0})
-    assert {:ok,%{operation: ^operation}} = Codec.decode_transaction(bytes)
-    assert LogProjection.message(txn,{{{0,0,-1},{0,0,-1}},0}) == nil
+
+    refute Map.has_key?(LogProjection.region(txn, 0, {-1, 0, -1}), :operation)
+
+    assert {:voxel_log_transaction_payload, bytes} =
+             LogProjection.message(txn, {{{-1, 0, -1}, {-1, 0, -1}}, 0})
+
+    assert {:ok, %{operation: ^operation}} = Codec.decode_transaction(bytes)
+    assert LogProjection.message(txn, {{{0, 0, -1}, {0, 0, -1}}, 0}) == nil
   end
 
   # Test-only: pure committed-log projection. World commit/reload integration lives in damage_world_test.
   test "live full frame is scoped including empty clear; historical regions never activate transient flow" do
-    txn = %{seq: 8, entries: [], coarse: [], liquid_falls: %{material: 21, transfers: [{{-1,2,3},1},{{200,2,3},524288}]}}
-    projected = VoxelRegion.PropertyObservation.project(txn, {{-1,0,0},{0,1,1}})
-    assert projected.liquid_falls.transfers == [{{-1,2,3},1}]
-    assert VoxelRegion.PropertyObservation.project(txn, {{0,0,0},{1,1,1}}).liquid_falls.transfers == []
-    assert {:voxel_log_transaction_payload, bytes} = LogProjection.message(txn, {{{-1,0,0},{-1,0,0}}, 5})
-    assert {:ok, %{liquid_falls: %{transfers: [{{-1,2,3},1}]}}} = Codec.decode_transaction(bytes)
+    txn = %{
+      seq: 8,
+      entries: [],
+      coarse: [],
+      liquid_falls: %{material: 21, transfers: [{{-1, 2, 3}, 1}, {{200, 2, 3}, 524_288}]}
+    }
+
+    projected = VoxelRegion.PropertyObservation.project(txn, {{-1, 0, 0}, {0, 1, 1}})
+    assert projected.liquid_falls.transfers == [{{-1, 2, 3}, 1}]
+
+    assert VoxelRegion.PropertyObservation.project(txn, {{0, 0, 0}, {1, 1, 1}}).liquid_falls.transfers ==
+             []
+
+    assert {:voxel_log_transaction_payload, bytes} =
+             LogProjection.message(txn, {{{-1, 0, 0}, {-1, 0, 0}}, 5})
+
+    assert {:ok, %{liquid_falls: %{transfers: [{{-1, 2, 3}, 1}]}}} =
+             Codec.decode_transaction(bytes)
+
     clear = %{txn | liquid_falls: %{material: 21, transfers: []}}
-    assert {:voxel_log_transaction_payload, bytes} = LogProjection.message(clear, {{{0,0,0},{0,0,0}}, 5})
-    assert {:ok, %{liquid_falls: %{material: 21, transfers: []}}} = Codec.decode_transaction(bytes)
-    refute Map.has_key?(LogProjection.region(txn, 0, {-1,0,0}), :liquid_falls)
+
+    assert {:voxel_log_transaction_payload, bytes} =
+             LogProjection.message(clear, {{{0, 0, 0}, {0, 0, 0}}, 5})
+
+    assert {:ok, %{liquid_falls: %{material: 21, transfers: []}}} =
+             Codec.decode_transaction(bytes)
+
+    refute Map.has_key?(LogProjection.region(txn, 0, {-1, 0, 0}), :liquid_falls)
   end
 
   # 日志回放出的液体数量增量没有线格式：触及 core 或 ring 的区域按序号索引，并要求整区补发；其他区域不受影响。
@@ -62,13 +87,21 @@ defmodule VoxelRegion.LogProjectionTest do
   test "coarse changes and structural replacement retain their own level and ring" do
     coarse = %{level: 3, cell: {64, 2, 2}, material: 19}
     txn = %{seq: 1, entries: [], coarse: [coarse]}
-    replacement = %{seq: 2, entries: [%{structure: :removed, level: 4, cell: {64, 2, 2}}], coarse: []}
+
+    replacement = %{
+      seq: 2,
+      entries: [%{structure: :removed, level: 4, cell: {64, 2, 2}}],
+      coarse: []
+    }
+
     index = %{} |> LogProjection.index(txn) |> LogProjection.index(replacement)
     entries = %{1 => txn, 2 => replacement}
+
     for x <- 0..1 do
       assert LogProjection.since(index, entries, 3, {x, 0, 0}, 0) == [txn]
       assert LogProjection.since(index, entries, 4, {x, 0, 0}, 0) == :region
     end
+
     assert LogProjection.since(index, entries, 0, {0, 0, 0}, 0) == []
     assert LogProjection.since(index, entries, 4, {2, 0, 0}, 0) == []
   end
@@ -77,11 +110,50 @@ defmodule VoxelRegion.LogProjectionTest do
     bytes = Codec.encode_payload(2, {-1, 0, 1}, 5, 123, <<>>) |> IO.iodata_to_binary()
     txn = %{seq: 5, entries: [%{payload: bytes}], coarse: []}
     index = LogProjection.index(%{}, txn)
+
     for x <- -2..0, y <- -1..1, z <- 0..2 do
       assert LogProjection.since(index, %{5 => txn}, 2, {x, y, z}, 4) == :region
       assert LogProjection.since(index, %{5 => txn}, 2, {x, y, z}, 5) == []
     end
+
     assert LogProjection.since(index, %{5 => txn}, 2, {1, 0, 1}, 0) == []
     assert LogProjection.since(index, %{5 => txn}, 1, {-1, 0, 1}, 0) == []
+  end
+
+  test "project_bursts retains remote bursts whose parent structure is visible in the same txn, drops unrelated or nil-deleted far bursts" do
+    box = {{0, 0, 0}, {1, 1, 1}}
+    remote_id = {42, 0}
+    far_id = {99, 0}
+    deleted_id = {88, 0}
+
+    remote_burst = %{
+      t0_us: 1_000_000,
+      center: {360.0, 5.0, 5.0},
+      radius_m: 7.175,
+      energy_mj: 4_300_000_000,
+      temperature_k: 933.0
+    }
+
+    far_burst = %{remote_burst | center: {900.0, 5.0, 5.0}}
+
+    txn = %{
+      seq: 43,
+      entries: [],
+      coarse: [],
+      structures: %{
+        remote_id => %{origin: {5.0, 5.0, 5.0}, rest: {360.0, 5.0, 5.0}, live: 6},
+        far_id => %{origin: {700.0, 5.0, 5.0}, rest: {900.0, 5.0, 5.0}, live: 6},
+        deleted_id => nil
+      },
+      bursts: %{
+        {:structure, remote_id} => remote_burst,
+        {:structure, far_id} => far_burst,
+        {:structure, deleted_id} => far_burst
+      }
+    }
+
+    projected = VoxelRegion.PropertyObservation.project(txn, box)
+    assert Map.has_key?(projected.structures, remote_id)
+    assert projected.bursts == %{{:structure, remote_id} => remote_burst}
   end
 end

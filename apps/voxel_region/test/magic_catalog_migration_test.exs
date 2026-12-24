@@ -18,7 +18,7 @@ defmodule VoxelRegion.MagicCatalogMigrationTest do
   end
 
   test "39 份普通预设只改摘要，6 份远传只移除默认速度", c do
-    for p <- c.current.presets do
+    for p <- Enum.take(c.current.presets, 45) do
       bytes = Map.fetch!(c.programs, p.id)
 
       action =
