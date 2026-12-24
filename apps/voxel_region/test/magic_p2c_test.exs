@@ -10,7 +10,7 @@ defmodule VoxelRegion.MagicP2CTest do
 
   test "发布清单连续且除〈遇〉前提外保留原 28 个定义和 25 个预设字节", %{c: c} do
     old = Catalog.load(Application.app_dir(:voxel_region, "priv/magic/#{@old}.json"))
-    assert {map_size(c.symbols), map_size(c.reserved), map_size(c.retired)} == {41, 10, 18}
+    assert {map_size(c.symbols), map_size(c.reserved), map_size(c.retired)} == {43, 10, 18}
     assert Map.take(c.symbols, Map.keys(old.symbols)) == VoxelRegion.TestSupport.MagicCatalog.expected_symbols(old)
     assert length(old.presets) == 25
     assert Enum.all?([20, 21, 22, 28], &Map.has_key?(c.symbols, &1))

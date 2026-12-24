@@ -75,10 +75,10 @@ defmodule VoxelRegion.MagicIrTest do
       catalog(data |> Map.put("version", 7) |> put_in(["infowave", "speed_mps"], 600))
     end
 
-    assert length(c.presets) == length(data["presets"]) + 2
+    assert length(c.presets) == length(data["presets"]) + 4
 
     assert Enum.map(Enum.drop(c.presets, length(data["presets"])), & &1.id) ==
-             ["remote_sky_pillar", "remote_nova"]
+             ["remote_sky_pillar", "remote_nova", "halo_barrage", "sphere_convergence"]
 
     for {p, v6} <- Enum.zip(c.presets, data["presets"]) do
       assert p.id == v6["id"]

@@ -78,7 +78,7 @@ defmodule VoxelRegion.MagicP2aTest do
       (Map.keys(v6.symbols) ++ Map.keys(v6.reserved) ++ Map.keys(v6.retired))
       |> Enum.sort()
 
-    assert all_indices == Enum.to_list(0..68)
+    assert all_indices == Enum.to_list(0..70)
 
     # 新符号：geo.vent (3) 与 cpl.harvest (24)
     assert v6.symbols[3].id == "geo.vent"

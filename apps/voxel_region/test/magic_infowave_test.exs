@@ -85,11 +85,11 @@ defmodule VoxelRegion.MagicInfoWaveTest do
       |> JSON.decode!()
 
     data = File.read!(path) |> JSON.decode!()
-    assert length(catalog.presets) == 47
+    assert length(catalog.presets) == 49
     assert Enum.take(data["presets"], 45) == old["presets"]
 
     assert Enum.map(Enum.drop(catalog.presets, 45), & &1.id) ==
-             ["remote_sky_pillar", "remote_nova"]
+             ["remote_sky_pillar", "remote_nova", "halo_barrage", "sphere_convergence"]
     assert catalog.limits.range_m == 30.0 and catalog.limits.local_domain_m == 6.0
     assert %{air_atten_per_m: 0.0035, max_range_m: 500.0} = catalog.infowave
 
@@ -372,7 +372,6 @@ defmodule VoxelRegion.MagicInfoWaveTest do
       assert live.status == :running
       if id in ["remote_explosion", "remote_nova"], do: assert(live.e_th_mj > 400_000_000)
     end
-
     # 极寒雪山（240 K / 258 K）下 remote_nova 与 remote_sky_pillar 均在 5 MJ 上限内合法起手，
     # 且 remote_nova 在 480 m 仍能显形并触发定时器 resp.release（live 6）释放 >300 kJ。
     nova = Enum.find(c.presets, &(&1.id == "remote_nova"))

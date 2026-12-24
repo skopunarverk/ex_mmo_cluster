@@ -132,7 +132,6 @@ defmodule VoxelRegion.World.ProjectilesResultKeysTest do
     results = [{42, 0.0, {:sample, 0.05, nil, nil, 50_000}}]
     assert {0, {0, 0, 1}} in Projectiles.result_keys(state, results)
   end
-
 end
 
 defmodule VoxelRegion.WaveReleasePagesTest do

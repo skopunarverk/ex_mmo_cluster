@@ -98,7 +98,7 @@ defmodule VoxelRegion.MagicV3PortsTest do
 
     assert c.v6.version == 7
     assert Base.encode16(c.v6.digest, case: :lower) == @v6_digest
-    assert map_size(c.v6.symbols) == 41
+    assert map_size(c.v6.symbols) == 43
     assert map_size(c.v6.reserved) == 10
     assert map_size(c.v6.retired) == 18
     assert length(@retired_indices) == 18
@@ -122,7 +122,7 @@ defmodule VoxelRegion.MagicV3PortsTest do
       (Map.keys(c.v6.symbols) ++ Map.keys(c.v6.reserved) ++ Map.keys(c.v6.retired))
       |> Enum.sort()
 
-    assert all_indices == Enum.to_list(0..68)
+    assert all_indices == Enum.to_list(0..70)
 
     # signals 与 knobs 均同时支持 code 与 id 查找。
     assert c.v6.signals[0].id == "load.ratio"
