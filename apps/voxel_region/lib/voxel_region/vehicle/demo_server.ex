@@ -2,7 +2,7 @@ defmodule VoxelRegion.Vehicle.DemoServer do
   @moduledoc """
   方案 A 多载具实时演示桥：
   - 优先无锁读取 `VoxelRegion.Weather.sample_at/3`（若全服天气 ETS 未启动则回退为可配置风场）；
-  - 驱动热机 2 Hz、电艇与运动学 60 Hz + 乘员甲板本地附着与行走；
+  - 驱动热机 2 Hz、魔导艇与运动学 60 Hz + 乘员甲板本地附着与行走；
   - 通过轻量级本地 HTTP/JSON（默认 `127.0.0.1:18190`）向 UE 5.8 客户端同步规格、位姿与全体乘员状态。
   """
 
@@ -182,7 +182,7 @@ defmodule VoxelRegion.Vehicle.DemoServer do
     {x, _, _} = st.pos
     {vx, _, _} = st.vel
 
-    # 以剩余制动距离控制双侧电推，抵抗风漂。全程只发开关和油门，不回填位置。
+    # 以剩余制动距离控制双侧魔导推进，抵抗风漂。全程只发开关和油门，不回填位置。
     target =
       cond do
         cycle < 11.0 -> 0.0
@@ -219,7 +219,7 @@ defmodule VoxelRegion.Vehicle.DemoServer do
       cycle < 7.6 ->
         %{c | burner_open: 0.68, yaw_input: if(cycle < 6.5, do: 0.9, else: -0.9)}
 
-      # 收舵爬升后断电，跨过抛物线顶点时乘员随艇共同自由落体。
+      # 收舵爬升后切断升力，跨过抛物线顶点时乘员随艇共同自由落体。
       cycle < 9.0 ->
         %{c | burner_open: 0.92}
 
@@ -814,6 +814,7 @@ defmodule VoxelRegion.Vehicle.DemoServer do
       damping_heat_w: env.damping_heat_w,
       anima_remaining_mj_total: env.anima_remaining_j / 1_000_000.0,
       anima_capacity_mj_total: env.anima_capacity_j / 1_000_000.0,
+      anima_propulsion_kw: env.anima_propulsion_w / 1000.0,
       anima_maintenance_kw: env.anima_maintenance_w / 1000.0,
       buoyancy_n: Float.round(env.buoyancy_n, 1),
       net_vertical_n: Float.round(env.buoyancy_n - env.weight_n, 1),

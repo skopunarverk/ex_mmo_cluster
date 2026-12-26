@@ -58,7 +58,9 @@ flowchart LR
 
 [VoxelRegion.Vehicle](lib/voxel_region/vehicle.ex) 是服务端调用入口。用 `catalog/0` 和 `spec/1` 选择内置载具，也可用 `compile_grid/1` 编译本地网格，或用 `from_assembly/2` 给主线装配的实体宏格指定角色。调用者串行保存 `new/2`、`command/2` 和 `step/2` 返回的状态，拒绝时保留错误元组里的回执。用 `snapshot/1` 查看乘员、席位、控制设定、位姿、实际动力与毫焦账。
 
-传入 `world_bridge:` 可启用真实宏格地表和质量耦合。[WorldBridge](lib/voxel_region/vehicle/world_bridge.ex) 接收完整宏格映射或从 World 只读一次半开 XYZ 盒。调用方应覆盖运动路径与作用半径，空列按深谷处理。未传入桥时沿用演示地形。当前未接入线上会话、世界写回或客户端，见[分阶段设计与验证](../../docs/10-active/vehicles/2026-12-13-universal-vehicle-control-and-mainline-design.md)。
+[能源分层](../../docs/10-active/magic/2026-12-25-weak-electric-and-magic-first-tiering.md)下，飞空艇靠热浮力、履带车靠蒸汽轴功，直流支路只做低速辅助。截击机、涵道艇与浮舟共用聚灵石回补与推进结算，浮舟另锁定负势解除额度。左右频道 `port_switch` / `starboard_switch` 对应热机的电闸或魔导艇的控阵，沿用舵位和近身权限。查看 `anima_propulsion_w`、`anima_remaining_j`、`ledger_mj.anima_propulsion_mj` 和 `ledger_mj.steam_work_mj` 可区分推进来源。
+
+传入 `world_bridge:` 可启用真实宏格地表和质量耦合。[WorldBridge](lib/voxel_region/vehicle/world_bridge.ex) 接收完整宏格映射或从 World 只读一次半开 XYZ 盒。调用方应覆盖运动路径与作用半径，空列按深谷处理。未传入桥时沿用演示地形。Scene 通过载具入口驱动与复制，桥本身不写回世界，见[分阶段设计与验证](../../docs/10-active/vehicles/2026-12-13-universal-vehicle-control-and-mainline-design.md)。
 
 ## 质量耦合与径向阻尼的离线计算
 

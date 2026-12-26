@@ -5,7 +5,7 @@ defmodule MmoContracts.Vehicle do
   覆盖：
   - `Spec`：本地静态体素网格经信任边界一次编译后的物理包（含多推进器力臂、甲板可行走范围与碰撞代理球）；
   - `Passenger`：本地坐标系附着乘客（驾驶位 `:piloting`、飞行甲板自由行走 `:walking_deck`、跳船脱离 `:free_world`）；
-  - `PowerEnvelope`：热机 2 Hz、电艇 60 Hz 产出的不可变动力/力矩包（并联直流电路电流、差动偏航力矩、含乘客动态质心偏移）；
+  - `PowerEnvelope`：热机 2 Hz、魔导艇 60 Hz 产出的不可变动力/力矩包（并联直流电路电流、差动偏航力矩、含乘客动态质心偏移）；
   - `ControlInput`：驾驶与乘客步行输入；
   - `State`：60 Hz 连续位姿、有界姿态与全体乘客实时状态。
   """
@@ -132,7 +132,7 @@ defmodule MmoContracts.Vehicle do
     @type t :: %__MODULE__{
             id: atom(),
             label: String.t(),
-            domain: :thermal | :electric | :repulsor | :deck | :safety,
+            domain: :thermal | :electric | :anima | :repulsor | :deck | :safety,
             type: :toggle | :axis | :signed_axis | :momentary,
             min: value(),
             max: value(),
@@ -352,7 +352,7 @@ defmodule MmoContracts.Vehicle do
   end
 
   defmodule PowerEnvelope do
-    @moduledoc "热机每 500 ms、电艇每运动拍产出的不可变动力/力矩/环境包，是涌现与运动层之间的唯一契约。"
+    @moduledoc "热机每 500 ms、魔导艇每运动拍产出的不可变动力/力矩/环境包，是涌现与运动层之间的唯一契约。"
     @enforce_keys [
       :tick,
       :mass_kg,
@@ -399,6 +399,7 @@ defmodule MmoContracts.Vehicle do
                   damping_heat_w: 0.0,
                   anima_remaining_j: 0.0,
                   anima_capacity_j: 0.0,
+                  anima_propulsion_w: 0.0,
                   anima_maintenance_w: 0.0,
                   lift_current_a: 0.0,
                   generator_power_w: 0.0
@@ -408,7 +409,7 @@ defmodule MmoContracts.Vehicle do
   end
 
   defmodule EnergyLedger do
-    @moduledoc "整数毫焦（mJ）能量闭账，保证燃料、电池与热/机械去向逐拍精确闭合。"
+    @moduledoc "整数毫焦（mJ）能量闭账，分别记录燃料、蒸汽轴功、电池及灵炁推进和质量耦合支出。"
     defstruct fuel_spent_mj: 0,
               bag_heat_gain_mj: 0,
               cooling_loss_mj: 0,
@@ -417,6 +418,8 @@ defmodule MmoContracts.Vehicle do
               battery_spent_mj: 0,
               propulsion_work_mj: 0,
               electrical_loss_mj: 0,
+              steam_work_mj: 0,
+              anima_propulsion_mj: 0,
               anima_recovered_mj: 0,
               anima_maintenance_mj: 0,
               repulsor_parameter_work_mj: 0,
@@ -433,6 +436,9 @@ defmodule MmoContracts.Vehicle do
             battery_spent_mj: non_neg_integer(),
             propulsion_work_mj: non_neg_integer(),
             electrical_loss_mj: non_neg_integer(),
+            generator_recharge_mj: non_neg_integer(),
+            steam_work_mj: non_neg_integer(),
+            anima_propulsion_mj: non_neg_integer(),
             anima_recovered_mj: non_neg_integer(),
             anima_maintenance_mj: non_neg_integer(),
             repulsor_parameter_work_mj: integer(),

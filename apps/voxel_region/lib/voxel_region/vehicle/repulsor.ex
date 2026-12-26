@@ -62,8 +62,7 @@ defmodule VoxelRegion.Vehicle.Repulsor do
         else: 0.0
 
     damping = if c.repulsor_damping_on and not c.emergency_vent, do: b_base, else: 0.0
-    recovered = recover(bank, dt)
-    balance = bank.balance_mj + recovered
+    balance = bank.balance_mj
     old = round(bank.potential_j * 1000)
 
     # 运行与受载修复的演示标定。先扣维持预算，不可挪用上拍已冻结的储备。
@@ -106,8 +105,7 @@ defmodule VoxelRegion.Vehicle.Repulsor do
 
     ledger = %{
       ledger
-      | anima_recovered_mj: ledger.anima_recovered_mj + recovered,
-        anima_maintenance_mj: ledger.anima_maintenance_mj + paid,
+      | anima_maintenance_mj: ledger.anima_maintenance_mj + paid,
         repulsor_parameter_work_mj: ledger.repulsor_parameter_work_mj + work,
         repulsor_release_loss_mj: ledger.repulsor_release_loss_mj + loss,
         damping_heat_mj: ledger.damping_heat_mj + round(loads.heat * dt * 1000)
@@ -189,6 +187,14 @@ defmodule VoxelRegion.Vehicle.Repulsor do
         funded = if current > 0, do: max(balance + old, 0) / current, else: request
         min(request, min(capacity / peak, funded))
     end
+  end
+
+  @doc "全船每拍仅回补一次，按未冻结的余额支付涵道和左右矢量推进。"
+  def propel(bank, dt, demand_mj) do
+    recovered = recover(bank, dt)
+    balance = bank.balance_mj + recovered
+    paid = min(demand_mj, balance - reserve(bank))
+    {%{bank | balance_mj: balance - paid}, recovered, paid}
   end
 
   defp recover(%{balance_mj: balance, capacity_mj: balance}, _dt), do: 0

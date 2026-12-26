@@ -1,7 +1,7 @@
 defmodule VoxelRegion.Vehicle.ControlRouter do
   @moduledoc """
   每艘载具的控制值、席位租约和最近命令回执。调用方串行交付乘员快照和命令，
-  物理层只读 ControlInput，换人不重建能源账。
+  物理层只读 ControlInput，换人不重建能源账。左右频道只表达独立启停，电闸和魔导控阵使用相同权限。
   """
 
   alias MmoContracts.Vehicle.{ControlInput, ControlProfile, ControlStation, Passenger, Spec}

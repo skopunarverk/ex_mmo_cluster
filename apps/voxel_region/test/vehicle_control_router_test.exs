@@ -10,10 +10,11 @@ defmodule VoxelRegion.VehicleControlRouterTest do
   @rotor ~w(rotor_power rotor_collective)a
   @repulsor ~w(repulsor_enable repulsor_gain repulsor_q_scale repulsor_radius_m repulsor_damping)a
 
-  test "四款现有蓝图和临时混合艇按真实硬件生成通道、舵位与分配" do
+  test "五款现有蓝图和临时混合艇按真实硬件生成通道、舵位与分配" do
     for {{:ok, spec}, extra, heave} <- [
           {Grid.qinglan_airship(), @thermal, [:burner_open]},
           {Grid.ironclad_rover(), @thermal, [:burner_open]},
+          {Grid.aether_interceptor(), @rotor, [:rotor_collective]},
           {Grid.quad_rotor_skiff(), @rotor, [:rotor_collective]},
           {Grid.mass_repulsor_barge(), @repulsor, [:repulsor_gain]},
           {hybrid(), @thermal ++ @repulsor, [:burner_open, :repulsor_gain]}
@@ -26,6 +27,10 @@ defmodule VoxelRegion.VehicleControlRouterTest do
       assert pos == spec.helm_pos
       assert Enum.sort(axes) == [:cut, :heave, :surge, :yaw]
       assert Enum.sort(Enum.map(profile.channels, & &1.id)) == Enum.sort(@common ++ extra)
+
+      if spec.kind in [:quad_rotor, :mass_repulsor] do
+        refute Enum.any?(profile.channels, &(&1.domain == :electric))
+      end
 
       expected =
         [surge: :throttle, yaw: :yaw_input, cut: :emergency_cut] ++ Enum.map(heave, &{:heave, &1})
@@ -43,7 +48,13 @@ defmodule VoxelRegion.VehicleControlRouterTest do
   defp hybrid do
     {:ok, barge} = Grid.mass_repulsor_barge()
     furnace = %Cell{role: :fuel, material: 15, pos: {0, 1, 0}}
-    Grid.compile(%{id: "hybrid", name: "煤炉四柱混合艇", kind: :airship, cells: [furnace | barge.cells]})
+
+    Grid.compile(%{
+      id: "hybrid",
+      name: "煤炉四柱混合艇",
+      kind: :airship,
+      cells: [furnace, %Cell{role: :battery, material: 42, pos: {1, 1, 0}} | barge.cells]
+    })
   end
 
   test "混合艇升力请求同时调节两组设备，反装双推保持正偏航力矩" do

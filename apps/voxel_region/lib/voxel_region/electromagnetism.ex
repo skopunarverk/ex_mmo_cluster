@@ -2,10 +2,8 @@ defmodule VoxelRegion.Electromagnetism do
   @moduledoc """
   全局系统功能：电磁加速与轨道炮涌现判定的唯一物理事实源（SSOT）。
 
-  路线 B（体素工坊直流电路轨道炮）与路线 C（魔法 `cpl.conduct` 超电磁炮）共用本模块的加速公式与常数：
-  - 等效轨道电感梯度 `L'_eff = 5.0e-3 H/m`（增强型体素磁轨标定）；
-  - 电磁转换效率 `η_em = 0.85`（其余 `15%` 为轨道/电弧热损耗，严格满足整数 mJ 守恒 `total_cost_mj == added_kinetic_mj + arc_loss_mj`）；
-  - 安全速度上限 `v_max = 300.0 m/s`；
+  路线 B（体素工坊直流电路轨道炮）与路线 C（魔法 `cpl.conduct` 超电磁炮）共用加速公式，分档限制速度与效率。
+  总消耗严格等于新增动能和电弧损耗之和（整数 mJ）。
   - 工坊轨道炮最小出膛速度门槛 `40.0 m/s`、最小电枢横向电流门槛 `100.0 A`。
 
   本模块是纯函数模块，不读取 World 状态、不写入世界、不产生副作用。
@@ -29,11 +27,22 @@ defmodule VoxelRegion.Electromagnetism do
   # 工坊微格电枢默认质量（g，铜/合金微格标定）
   @default_armature_mass_g 500
   # 有效并行加速导轨长度上限（m）
-  @max_rail_length_m 6.0
+  @workshop_dc_max_rail_length_m 2.5
+  @workshop_dc_max_speed_mps 75.0
+  @workshop_dc_efficiency 0.55
   # 电源侧最小并行导轨延伸微格数（2 微格 = 0.25 m）
   @min_back_rail_micros 2
   # 单侧导轨跟踪步数上限，避免异常环路无界递归
   @max_rail_walk_steps 64
+
+  @doc "工坊直流轨道炮的速度上限（m/s）。"
+  def workshop_dc_max_speed_mps, do: @workshop_dc_max_speed_mps
+
+  @doc "工坊直流轨道炮的动能转换效率。"
+  def workshop_dc_efficiency, do: @workshop_dc_efficiency
+
+  @doc "工坊直流轨道炮的有效轨长上限（m）。"
+  def workshop_dc_max_rail_length_m, do: @workshop_dc_max_rail_length_m
 
   @doc "增强型体素磁轨等效电感梯度 L'_eff（H/m）。"
   @spec rail_inductance_h_per_m() :: float()
@@ -81,31 +90,54 @@ defmodule VoxelRegion.Electromagnetism do
         }
   def accelerate(mass_g, v0_mps, current_a, rail_length_m, available_energy_j \\ :infinity)
 
-  def accelerate(mass_g, v0_mps, current_a, rail_length_m, available_energy_j)
-      when is_number(mass_g) and mass_g > 0 and is_number(v0_mps) and v0_mps >= 0 and
-             is_number(current_a) and current_a > 0 and is_number(rail_length_m) and
-             rail_length_m > 0 do
-    v0 = v0_mps * 1.0
-    avail_ok? = available_energy_j == :infinity or (is_number(available_energy_j) and available_energy_j > 0.0)
+  def accelerate(mass_g, v0_mps, current_a, rail_length_m, available_energy_j) do
+    accelerate(
+      mass_g,
+      v0_mps,
+      current_a,
+      rail_length_m,
+      available_energy_j,
+      @max_speed_mps,
+      @em_efficiency
+    )
+  end
 
-    if v0 >= @max_speed_mps or not avail_ok? do
+  defp accelerate(
+         mass_g,
+         v0_mps,
+         current_a,
+         rail_length_m,
+         available_energy_j,
+         max_speed,
+         efficiency
+       )
+       when is_number(mass_g) and mass_g > 0 and is_number(v0_mps) and v0_mps >= 0 and
+              is_number(current_a) and current_a > 0 and is_number(rail_length_m) and
+              rail_length_m > 0 do
+    v0 = v0_mps * 1.0
+
+    avail_ok? =
+      available_energy_j == :infinity or
+        (is_number(available_energy_j) and available_energy_j > 0.0)
+
+    if v0 >= max_speed or not avail_ok? do
       %{v_final_mps: v0, added_kinetic_mj: 0, total_cost_mj: 0, arc_loss_mj: 0}
     else
       m_kg = mass_g / 1000.0
       e0_j = 0.5 * m_kg * v0 * v0
-      e_max_j = 0.5 * m_kg * @max_speed_mps * @max_speed_mps
+      e_max_j = 0.5 * m_kg * max_speed * max_speed
       e_cap_speed_j = max(e_max_j - e0_j, 0.0)
       e_want_j = 0.5 * @rail_inductance_h_per_m * current_a * current_a * rail_length_m
 
       e_cap_avail_j =
         case available_energy_j do
           :infinity -> e_want_j
-          avail -> max(avail * @em_efficiency, 0.0)
+          avail -> max(avail * efficiency, 0.0)
         end
 
       e_kin_add_j = min(e_want_j, min(e_cap_speed_j, e_cap_avail_j))
       raw_added_mj = max(round(e_kin_add_j * 1000.0), 0)
-      raw_total_mj = max(round(raw_added_mj / @em_efficiency), raw_added_mj)
+      raw_total_mj = max(round(raw_added_mj / efficiency), raw_added_mj)
 
       {added_kinetic_mj, total_cost_mj} =
         case available_energy_j do
@@ -121,7 +153,7 @@ defmodule VoxelRegion.Electromagnetism do
 
       arc_loss_mj = total_cost_mj - added_kinetic_mj
       e_final_j = e0_j + added_kinetic_mj / 1000.0
-      v_final_mps = min(@max_speed_mps, :math.sqrt(2.0 * e_final_j / m_kg))
+      v_final_mps = min(max_speed, :math.sqrt(2.0 * e_final_j / m_kg))
 
       %{
         v_final_mps: v_final_mps,
@@ -132,7 +164,7 @@ defmodule VoxelRegion.Electromagnetism do
     end
   end
 
-  def accelerate(_mass_g, v0_mps, _current_a, _rail_length_m, _available_energy_j) do
+  defp accelerate(_mass_g, v0_mps, _current_a, _rail_length_m, _available_energy_j, _, _) do
     v0 = if is_number(v0_mps), do: max(v0_mps * 1.0, 0.0), else: 0.0
     %{v_final_mps: v0, added_kinetic_mj: 0, total_cost_mj: 0, arc_loss_mj: 0}
   end
@@ -147,7 +179,7 @@ defmodule VoxelRegion.Electromagnetism do
      - 电枢沿 `+dir_sign` 无阻挡导体（出膛口敞开）；
      - 两侧导轨沿 `-dir_sign`（电源侧）至少并行延伸 2 个微格（`>= 0.25 m`）；
      - 两侧导轨沿 `d_axis` 流动的轴向电流方向相反（标准 U 型回路，洛伦兹力指向 `+dir_sign`）；
-  4. 按并行导轨总长（含电枢所在位，上限 6 m）与默认质量 `500 g` 调用 `accelerate/5`，满足 `v_final_mps >= 40 m/s`。
+  4. 按并行导轨总长（含电枢所在位，上限 2.5 m）与默认质量 `500 g` 按弱电档加速，满足 `v_final_mps >= 40 m/s`。
 
   返回按电枢行键确定性排序的发射记录列表；同一连通电源组内多门轨道炮共享剩余蓄能石余额、互不透支。
   """
@@ -248,7 +280,8 @@ defmodule VoxelRegion.Electromagnetism do
           Map.get(faces, {d_axis, dir_sign}, []) == [],
           r_neg = primary_edge(neg_edges),
           r_pos = primary_edge(pos_edges),
-          rail_info = evaluate_u_rails(ak, armature, r_neg, r_pos, d_axis, dir_sign, i_arm, adj, catalog),
+          rail_info =
+            evaluate_u_rails(ak, armature, r_neg, r_pos, d_axis, dir_sign, i_arm, adj, catalog),
           rail_info != nil do
         %{
           w_axis: w_axis,
@@ -271,7 +304,16 @@ defmodule VoxelRegion.Electromagnetism do
         if avail_j <= 0.0 do
           nil
         else
-          em = accelerate(@default_armature_mass_g, 0.0, cfg.i_arm, cfg.rail_length_m, avail_j)
+          em =
+            accelerate(
+              @default_armature_mass_g,
+              0.0,
+              cfg.i_arm,
+              cfg.rail_length_m,
+              avail_j,
+              @workshop_dc_max_speed_mps,
+              @workshop_dc_efficiency
+            )
 
           if em.v_final_mps >= @min_launch_speed_mps and em.total_cost_mj > 0 do
             cost_j = em.total_cost_mj / 1000.0
@@ -307,21 +349,66 @@ defmodule VoxelRegion.Electromagnetism do
     back_sign = -dir_sign
 
     {back_neg_micros, i_neg_d} =
-      walk_back_rail(r_neg.key, r_neg.target, d_axis, back_sign, arm_d, ak, r_pos.key, adj, catalog)
+      walk_back_rail(
+        r_neg.key,
+        r_neg.target,
+        d_axis,
+        back_sign,
+        arm_d,
+        ak,
+        r_pos.key,
+        adj,
+        catalog
+      )
 
     {back_pos_micros, i_pos_d} =
-      walk_back_rail(r_pos.key, r_pos.target, d_axis, back_sign, arm_d, ak, r_neg.key, adj, catalog)
+      walk_back_rail(
+        r_pos.key,
+        r_pos.target,
+        d_axis,
+        back_sign,
+        arm_d,
+        ak,
+        r_neg.key,
+        adj,
+        catalog
+      )
 
     min_axial = max(@min_armature_current_a * 0.5, i_arm * 0.5)
 
     # 两侧导轨均须沿电源侧并行延伸 >= 2 微格，且沿导轨轴电流方向相反（洛伦兹力朝 +dir_sign）。
     if back_neg_micros >= @min_back_rail_micros and back_pos_micros >= @min_back_rail_micros and
          i_neg_d * i_pos_d < 0.0 and min(abs(i_neg_d), abs(i_pos_d)) >= min_axial do
-      front_neg_micros = walk_front_rail(r_neg.key, r_neg.target, d_axis, dir_sign, arm_d, ak, r_pos.key, adj, catalog)
-      front_pos_micros = walk_front_rail(r_pos.key, r_pos.target, d_axis, dir_sign, arm_d, ak, r_neg.key, adj, catalog)
+      front_neg_micros =
+        walk_front_rail(
+          r_neg.key,
+          r_neg.target,
+          d_axis,
+          dir_sign,
+          arm_d,
+          ak,
+          r_pos.key,
+          adj,
+          catalog
+        )
 
-      parallel_micros = 1 + min(back_neg_micros, back_pos_micros) + min(front_neg_micros, front_pos_micros)
-      rail_length_m = min(parallel_micros * @micro_m, @max_rail_length_m)
+      front_pos_micros =
+        walk_front_rail(
+          r_pos.key,
+          r_pos.target,
+          d_axis,
+          dir_sign,
+          arm_d,
+          ak,
+          r_neg.key,
+          adj,
+          catalog
+        )
+
+      parallel_micros =
+        1 + min(back_neg_micros, back_pos_micros) + min(front_neg_micros, front_pos_micros)
+
+      rail_length_m = min(parallel_micros * @micro_m, @workshop_dc_max_rail_length_m)
       %{rail_length_m: rail_length_m}
     else
       nil
@@ -329,8 +416,19 @@ defmodule VoxelRegion.Electromagnetism do
   end
 
   # 沿电源侧（back_sign = -dir_sign）追踪单侧导轨，统计延伸微格数与沿 +dir_sign 方向的轴向电流。
-  defp walk_back_rail(start_key, start_target, d_axis, back_sign, arm_d, ak, other_key, adj, catalog) do
+  defp walk_back_rail(
+         start_key,
+         start_target,
+         d_axis,
+         back_sign,
+         arm_d,
+         ak,
+         other_key,
+         adj,
+         catalog
+       ) do
     own = own_span_beyond(start_target, d_axis, back_sign, arm_d)
+
     # 沿 back_sign 面流出的电流记作 out_i，因此沿 +dir_sign（朝向炮口）的轴向电流为 -out_i。
     start_back_edges =
       adj
@@ -356,7 +454,17 @@ defmodule VoxelRegion.Electromagnetism do
   end
 
   # 沿出膛口前侧（dir_sign）追踪并行炮管延长段（可选），允许把弹丸装填在导轨中段以利用全长导轨加速。
-  defp walk_front_rail(start_key, start_target, d_axis, dir_sign, arm_d, ak, other_key, adj, catalog) do
+  defp walk_front_rail(
+         start_key,
+         start_target,
+         d_axis,
+         dir_sign,
+         arm_d,
+         ak,
+         other_key,
+         adj,
+         catalog
+       ) do
     own = own_span_beyond(start_target, d_axis, dir_sign, arm_d)
 
     extra =
@@ -429,7 +537,8 @@ defmodule VoxelRegion.Electromagnetism do
     end
   end
 
-  defp connected_battery_keys(ak, adj, _networks, pool), do: connected_battery_keys_bfs(ak, adj, pool)
+  defp connected_battery_keys(ak, adj, _networks, pool),
+    do: connected_battery_keys_bfs(ak, adj, pool)
 
   defp connected_battery_keys_bfs(ak, adj, pool) do
     reached = bfs_solid_component([ak], MapSet.new([ak]), adj)

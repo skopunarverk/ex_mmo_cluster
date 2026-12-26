@@ -35,7 +35,13 @@ defmodule VoxelRegion.VehicleAirshipTest do
         %{ambient_temp_k: 293.15}
       )
 
-    assert env_straight.port_current_a > 50.0
+    assert env_straight.battery_capacity_j == 3_000_000
+
+    assert_in_delta (36.0 - env_straight.circuit_voltage_v) / env_straight.circuit_current_a,
+                    6 * 0.25 + 0.02,
+                    1.0e-6
+
+    assert 0 < env_straight.electric_power_w and env_straight.electric_power_w <= 216.0
     assert_in_delta env_straight.port_current_a, env_straight.starboard_current_a, 0.01
     assert_in_delta env_straight.yaw_torque_nm, 0.0, 50.0
 
@@ -54,8 +60,8 @@ defmodule VoxelRegion.VehicleAirshipTest do
 
     assert env_asym.starboard_current_a == 0.0
     assert env_asym.starboard_thrust_n == 0.0
-    assert env_asym.port_current_a > 50.0
-    assert env_asym.yaw_torque_nm > 3000.0
+    assert 0 < env_asym.port_current_a and env_asym.port_current_a < 24.0
+    assert env_asym.yaw_torque_nm > 0.0
 
     assert prop2.ledger.battery_spent_mj ==
              prop2.ledger.propulsion_work_mj + prop2.ledger.electrical_loss_mj
@@ -90,8 +96,8 @@ defmodule VoxelRegion.VehicleAirshipTest do
         env
       )
 
-    assert sim.state.yaw_rad > 0.25
-    assert abs(sim.state.roll_rad) > 0.03
+    assert sim.state.yaw_rad > 0.02
+    assert 0 < elem(sim.state.vel, 0) and elem(sim.state.vel, 0) < 3.0
 
     # 3. 船长离开舵位在空中倾斜甲板上向船尾+右舷走动 2 秒：本地坐标位移且真实拉动质心偏移
     captain_before = Enum.find(sim.state.passengers, &(&1.id == "captain"))
@@ -119,6 +125,22 @@ defmodule VoxelRegion.VehicleAirshipTest do
     assert elem(captain_after.local_pos, 2) > elem(captain_before.local_pos, 2) + 0.5
 
     # 4. 船长高空跳船：离船后不再计入船载乘员质量，且继承飞空艇水平速度
+    # 起跳前站稳，避免向船尾的步行速度超过低速前行的艇速。
+    sim =
+      Simulator.step_many(
+        sim,
+        60,
+        %ControlInput{
+          captain_mode: :walking_deck,
+          bracing: true,
+          burner_lit: true,
+          burner_open: 0.45,
+          switch_closed: true,
+          throttle: 0.7
+        },
+        env
+      )
+
     {ship_vx, _ship_vy, ship_vz} = sim.state.vel
 
     sim =
@@ -140,7 +162,7 @@ defmodule VoxelRegion.VehicleAirshipTest do
     assert captain_free.mode == :free_world
     assert_in_delta sim.state.envelope.passenger_mass_kg, 70.0, 0.1
     {pvx, _pvy, pvz} = captain_free.world_vel
-    assert :math.sqrt(pvx * pvx + pvz * pvz) > 2.0
+    assert :math.sqrt(pvx * pvx + pvz * pvz) > 0.1
     assert pvx * ship_vx + pvz * ship_vz > 0.0
 
     # 5. 整数 mJ 闭账全程零误差
@@ -315,7 +337,7 @@ defmodule VoxelRegion.VehicleAirshipTest do
     assert cap_carve.grounded == true
     assert elem(cap_carve.local_vel, 1) < -0.8
 
-    # 3c. 从同一起点松手不侧切：沿坡向船尾滑行至船尾栏杆，自动触发扶栏（railing_grab=true）并退出打滑（sliding=false），不再卡死！
+    # 3c. 从同一起点松手不侧切：沿坡向船尾滑行至栏杆，自动触发扶栏（railing_grab=true）并退出打滑（sliding=false），不再卡死！
     sim_ice_rail =
       Simulator.step_many(
         sim_grace,
@@ -340,9 +362,9 @@ defmodule VoxelRegion.VehicleAirshipTest do
     assert cap_rail.sliding == false
     assert cap_rail.grounded == true
 
-    # 3d. 扶栏后在冰面上仍能沿船尾栏杆向开阔侧可控移动！
-    z_at_rail = elem(cap_rail.local_pos, 2)
-    rail_dir = if z_at_rail > 0.5, do: -1.0, else: 1.0
+    # 3d. 弱电推进下先碰到左舷，在冰面扶栏向船首走。
+    {rail_x, _, rail_z} = cap_rail.local_pos
+    assert_in_delta rail_z, -0.65, 0.01
 
     sim_rail_walk =
       Simulator.step_many(
@@ -355,7 +377,7 @@ defmodule VoxelRegion.VehicleAirshipTest do
           starboard_switch_closed: true,
           throttle: 0.85,
           captain_mode: :walking_deck,
-          walk_right: rail_dir,
+          walk_forward: 1.0,
           bracing: false,
           deck_material_id: 20
         },
@@ -365,7 +387,7 @@ defmodule VoxelRegion.VehicleAirshipTest do
     cap_rail_walk = Enum.find(sim_rail_walk.state.passengers, &(&1.id == "captain"))
     assert cap_rail_walk.railing_grab == true
     assert cap_rail_walk.sliding == false
-    assert abs(elem(cap_rail_walk.local_pos, 2) - z_at_rail) > 0.35
+    assert elem(cap_rail_walk.local_pos, 0) - rail_x > 0.35
   end
 
   test "两段式失重：紧急放气急坠触发负G，稳姿船长紧贴甲板而未稳姿司炉员离地失重漂浮，松开稳姿后双人漂浮，拉平后自然落回甲板" do
@@ -380,7 +402,7 @@ defmodule VoxelRegion.VehicleAirshipTest do
         900,
         %ControlInput{
           burner_lit: true,
-          burner_open: 1.0,
+          burner_open: 0.90,
           port_switch_closed: true,
           starboard_switch_closed: true,
           throttle: 0.5,
@@ -396,7 +418,7 @@ defmodule VoxelRegion.VehicleAirshipTest do
     sim_dive_1 =
       Simulator.step_many(
         sim_high,
-        65,
+        60,
         %ControlInput{
           burner_lit: true,
           burner_open: 0.6,
@@ -469,7 +491,35 @@ defmodule VoxelRegion.VehicleAirshipTest do
     assert stk_landed.grounded == true
   end
 
-  test "星穹涵道四旋翼艇：零煤无气囊，3 支路直流旋翼瞬时起飞、0 mJ 电账误差、支持急坠失重" do
+  test "三款魔导艇只用聚灵石，双侧推进可独立切断且回补、推进和托举同账" do
+    for id <- [:quad_rotor, :interceptor, :mass_repulsor] do
+      {:ok, spec} = Grid.by_id(id)
+      assert spec.battery_cell_count == 0 and spec.anima_cell_count > 0
+      refute Enum.any?(spec.cells, &(&1.material in [41, 42]))
+      c = %ControlInput{burner_lit: true, burner_open: 1.0, throttle: 1.0, switch_closed: true}
+      sim = Simulator.step_many(Simulator.new(spec), 240, c, %{})
+      assert elem(sim.state.vel, 0) > 15.0
+      assert elem(sim.state.pos, 1) > 2.0
+      assert sim.state.ledger.battery_spent_mj == 0
+      assert sim.state.ledger.anima_propulsion_mj > 0 and sim.state.ledger.anima_recovered_mj > 0
+      assert sim.state.envelope.electric_power_w == 0
+      assert sim.state.envelope.circuit_current_a == 0
+      assert_anima(sim)
+
+      for port <- [true, false] do
+        turn =
+          Simulator.step(sim, %{c | port_switch_closed: port, starboard_switch_closed: not port})
+
+        e = turn.state.envelope
+        assert e.port_thrust_n > 0 == port
+        assert e.starboard_thrust_n == 0 == port
+        assert e.yaw_torque_nm * if(port, do: 1, else: -1) > 0
+        assert_anima(turn)
+      end
+    end
+  end
+
+  test "星穹涵道四旋翼艇：零煤无气囊，魔导旋翼瞬时起飞、0 mJ 灵炁账误差、支持急坠失重" do
     {:ok, spec} = Grid.arcane_skiff()
     assert spec.kind == :quad_rotor
     assert spec.id == "quad_rotor_skiff_v1"
@@ -487,7 +537,7 @@ defmodule VoxelRegion.VehicleAirshipTest do
 
     assert spec.fuel_cell_count == 0
     assert spec.envelope_volume_m3 == 0.0
-    assert spec.battery_cell_count == 12
+    assert spec.battery_cell_count == 0
     assert length(spec.thrusters) == 2
 
     sim = Simulator.new(spec, origin: {0.0, 2.0, 0.0}, ground_y_m: 2.0, ambient_temp_k: 293.15)
@@ -512,9 +562,10 @@ defmodule VoxelRegion.VehicleAirshipTest do
 
     assert sim_air.state.grounded == false
     assert elem(sim_air.state.pos, 1) > 22.0
-    assert sim_air.state.envelope.lift_current_a > 30.0
+    assert sim_air.state.envelope.anima_propulsion_w > 100_000.0
     assert sim_air.state.ledger.fuel_spent_mj == 0
-    assert sim_air.state.ledger.battery_spent_mj > 0
+    assert sim_air.state.ledger.battery_spent_mj == 0
+    assert_anima(sim_air)
 
     assert sim_air.state.ledger.battery_spent_mj ==
              sim_air.state.ledger.propulsion_work_mj + sim_air.state.ledger.electrical_loss_mj
@@ -565,18 +616,40 @@ defmodule VoxelRegion.VehicleAirshipTest do
       )
 
     assert sim_spin.state.grounded == true
+    assert elem(sim_spin.state.pos, 0) == 0.0
+    assert sim_spin.state.envelope.electric_power_w <= 144
+    assert sim_spin.state.envelope.battery_capacity_j == 2_000_000
+    assert sim_spin.state.ledger.steam_work_mj > 0
     assert sim_spin.state.envelope.port_rpm > 10.0
     assert sim_spin.state.envelope.starboard_rpm < -10.0
     assert abs(sim_spin.state.yaw_rate) > 0.35
 
     # 锅炉升温后，蒸汽发电机必须真实向蓄能电容充能，且热/电双账本 0 mJ 闭合！
-    assert sim_spin.state.envelope.generator_power_w > 1_000.0
+    assert 0 < sim_spin.state.envelope.generator_power_w and
+             sim_spin.state.envelope.generator_power_w <= 3000.0
+
     assert sim_spin.state.ledger.generator_recharge_mj > 0
+
+    {_, single} =
+      Propulsion.step(
+        sim_spin.propulsion,
+        %ControlInput{
+          burner_lit: true,
+          burner_open: 1.0,
+          throttle: 1.0,
+          port_switch_closed: true
+        },
+        %{}
+      )
+
+    assert single.port_current_a > 0 and single.starboard_current_a == 0.0
+    assert single.port_thrust_n > 0 and single.starboard_thrust_n == 0.0
 
     l = sim_spin.state.ledger
 
     assert l.fuel_spent_mj ==
              l.bag_heat_gain_mj + l.cooling_loss_mj + l.furnace_loss_mj + l.generator_recharge_mj +
+               l.steam_work_mj +
                l.rounding_mj
 
     assert l.battery_spent_mj == l.propulsion_work_mj + l.electrical_loss_mj
@@ -597,6 +670,13 @@ defmodule VoxelRegion.VehicleAirshipTest do
         },
         env
       )
+
+    assert 0 < elem(sim_drive.state.pos, 0) ** 2 + elem(sim_drive.state.pos, 2) ** 2
+    {vx, _, vz} = sim_drive.state.vel
+    assert :math.sqrt(vx ** 2 + vz ** 2) <= 3.3
+
+    assert round(sim_spin.state.envelope.battery_remaining_j * 1000) ==
+             2_000_000_000 + l.generator_recharge_mj - l.battery_spent_mj
 
     sim_jump =
       Simulator.step_many(
@@ -656,14 +736,15 @@ defmodule VoxelRegion.VehicleAirshipTest do
       for h <- [0.0, 20.0, 480.0] do
         sim = Simulator.new(spec, origin: {0.0, 2.0 + h, 0.0}, ground_y_m: 2.0)
         e = Simulator.step(sim, controls).state.envelope
-        assert e.battery_capacity_j == 120_000_000
-        assert e.lift_current_a > 0
+        assert e.anima_capacity_j == 12_000_000
+        assert e.anima_propulsion_w > 0
         assert_in_delta e.air_density_kg_m3, 1.204 * :math.exp(-h / 240), 1.0e-9
         assert_in_delta e.ground_effect_factor, 1 + 0.18 * :math.exp(-h / 4), 1.0e-9
 
         expected =
           :math.pow(
-            2 * e.air_density_kg_m3 * spec.rotor_swept_area_m2 * (e.electric_power_w * 0.78) ** 2,
+            2 * e.air_density_kg_m3 * spec.rotor_swept_area_m2 *
+              (e.anima_propulsion_w * 0.78) ** 2,
             1 / 3
           )
 
@@ -677,13 +758,14 @@ defmodule VoxelRegion.VehicleAirshipTest do
     hover = Simulator.step_many(Simulator.new(spec), 1200, controls, %{})
     assert_in_delta elem(hover.state.pos, 1) - 2, 6.0, 0.5
     assert abs(elem(hover.state.vel, 1)) < 0.1
-    # 同一大开度在地面有余力，超出密度升限后仍有电流但已托不住船。
+
+    # 同一大开度在地面有余力，超出密度升限后仍有轴功率但已托不住船。
     climb = %{controls | burner_open: 0.92}
 
     ceiling =
       Simulator.new(spec, origin: {0.0, 502.0, 0.0}, ground_y_m: 2.0) |> Simulator.step(climb)
 
-    assert ceiling.state.envelope.lift_current_a > 0
+    assert ceiling.state.envelope.anima_propulsion_w > 0
     assert elem(ceiling.state.vel, 1) < 0
   end
 
@@ -708,8 +790,8 @@ defmodule VoxelRegion.VehicleAirshipTest do
     {:ok, spec} = Grid.mass_repulsor_barge()
     assert length(spec.cells) in 90..120
     assert length(spec.repulsor_units) == 4
-    assert spec.anima_cell_count == 8 and Enum.count(spec.cells, &(&1.material == 91)) == 8
-    assert spec.battery_cell_count == 4 and spec.fuel_cell_count == 0
+    assert spec.anima_cell_count == 12 and Enum.count(spec.cells, &(&1.material == 91)) == 12
+    assert spec.battery_cell_count == 0 and spec.fuel_cell_count == 0
     assert spec.envelope_volume_m3 == 0.0
     start = Simulator.new(spec)
     rising = Simulator.step_many(start, 30, @hover, %{})
@@ -811,6 +893,9 @@ defmodule VoxelRegion.VehicleAirshipTest do
     assert e.attraction_reserve_j >= -e.repulsor_potential_j
     assert e.attraction_reserve_j <= e.anima_remaining_j
     assert_anima(scarce)
+    thrust = Simulator.step(scarce, %{demand | switch_closed: true, throttle: 1.0})
+    assert thrust.state.envelope.anima_remaining_j >= thrust.state.envelope.attraction_reserve_j
+    assert_anima(thrust)
   end
 
   test "演示通过驾驶输入完成跨区、四角配平、降落和锚定释放，旋翼急坠后恢复" do
@@ -829,7 +914,8 @@ defmodule VoxelRegion.VehicleAirshipTest do
     assert frames[30].grounded and frames[30].envelope.repulsor_q < 0
     assert frames[35].envelope.repulsor_q > 0
     assert frames[35].envelope.attraction_reserve_j == 0
-    assert frames[35].ledger.battery_spent_mj > 0
+    assert frames[35].ledger.anima_propulsion_mj > 0
+    assert frames[35].ledger.battery_spent_mj == 0
 
     assert frames[35].ledger.battery_spent_mj ==
              frames[35].ledger.propulsion_work_mj + frames[35].ledger.electrical_loss_mj
@@ -857,7 +943,7 @@ defmodule VoxelRegion.VehicleAirshipTest do
     server = start_supervised!({DemoServer, name: nil, port: 0, vehicle_id: "barge"})
     port = DemoServer.port(server)
     spec = http(port, "GET", "spec", %{})
-    assert spec["anima_cell_count"] == 8
+    assert spec["anima_cell_count"] == 12
     assert length(spec["repulsor_units"]) == 4
     assert %{"id" => "repulsor_fl", "pos" => [5.5, 3.5, -2.5]} = hd(spec["repulsor_units"])
 
@@ -874,7 +960,7 @@ defmodule VoxelRegion.VehicleAirshipTest do
     st = http(port, "GET", "state", %{})
     assert st["substrate_kind"] == "bedrock"
     assert st["substrate_density_kg_m3"] == 2700.0
-    assert st["anima_capacity_mj_total"] == 8.0
+    assert st["anima_capacity_mj_total"] == 12.0
 
     for key <-
           ~w(repulsor_potential_j attraction_reserve_j damping_heat_w anima_remaining_mj_total anima_maintenance_kw),
@@ -926,7 +1012,7 @@ defmodule VoxelRegion.VehicleAirshipTest do
     e = sim.state.envelope
 
     assert round(e.anima_capacity_j * 1000) + l.anima_recovered_mj ==
-             round(e.anima_remaining_j * 1000) + l.anima_maintenance_mj +
+             round(e.anima_remaining_j * 1000) + l.anima_maintenance_mj + l.anima_propulsion_mj +
                l.repulsor_parameter_work_mj + l.repulsor_release_loss_mj
 
     assert l.repulsor_parameter_work_mj ==

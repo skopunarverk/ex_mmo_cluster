@@ -17,6 +17,11 @@ defmodule VoxelRegion.Circuit do
   @micro VoxelRegion.Spatial.micro_resolution()
   @length 1.0/@micro
 
+  @doc "清岚材料包与载具共用的弱电蓄能石宏格标定。"
+  def weak_battery do
+    %{"battery_volts_per_m" => 6, "battery_energy_per_macro_j" => 500_000, "electrical_conductivity" => 4}
+  end
+
   @doc """
   目标此刻的体积电导率 S/m。开关材料（目录 `circuit_switch`）只在其属性行 `closed` 为真时按目录值导电，
   缺省（没有行或未闭合）断开、绝缘；格用自身行（微格用 granularity 1 热行），附件用整件行。

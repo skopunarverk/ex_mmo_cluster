@@ -59,26 +59,26 @@ defmodule VoxelRegion.CircuitAdmissionWorldTest do
   end
 
   @tag :default_limit
-  test "实测默认容量27的公开完整新连接通过而第28格拒绝", c do
-    assert {:ok, _} = World.material_supply(c.world, 1001, "d11-default", %{24 => 28 * @capacity})
-    cells = for x <- 0..2, y <- 0..2, z <- 0..2, {x, y, z} != {2, 2, 2}, do: {{x, y, z}, 24}
+  test "实测默认容量12的公开完整新连接通过而第13格拒绝", c do
+    assert {:ok, _} = World.material_supply(c.world, 1001, "d11-default", %{24 => 13 * @capacity})
+    cells = for x <- 0..2, y <- 0..1, z <- 0..1, {x, y, z} != {2, 1, 1}, do: {{x, y, z}, 24}
     bytes = Prefab.encode(%{cells: [], macro_cells: cells, children: [], attachments: []})
     assert {:ok, id} = World.publish_prefab(c.world, c.actor, bytes)
     assert {:ok, _} = World.prefab_intent(c.world, c.actor, :voxel_prefab_place_v1,
       %{definition_id: id, anchor: {0, 8, 8}, orientation: 0, client_intent_seq: 1})
     request = %{request_id: 2, client_intent_seq: 2, logical_scene_id: 1, action: 1,
-      tool_id: 1, material: 24, coord: {2, 3, 3}}
+      tool_id: 1, material: 24, coord: {2, 2, 2}}
     {elapsed, result} = :timer.tc(fn -> World.production_intent(c.world, c.actor, request) end)
     assert {:ok, seq} = result
-    assert World.stats(c.world).circuit_component_limit == 27
+    assert World.stats(c.world).circuit_component_limit == 12
     balance = World.material_balances(c.world, 1001)
     assert {:error, :circuit_component_limit} = World.production_intent(c.world, c.actor,
-      %{request | request_id: 3, client_intent_seq: 3, coord: {3, 3, 3}})
+      %{request | request_id: 3, client_intent_seq: 3, coord: {3, 2, 2}})
     assert World.seq(c.world) == seq
     assert World.material_balances(c.world, 1001) == balance
-    assert [%{material: 0}] = World.material_snapshot(c.world, [], [{3, 3, 3}]).probe_occupancy
-    IO.puts("D11_WORLD_BOUNDARY " <> Jason.encode!(%{limit: 27, complete_new_connection_us: elapsed,
-      accepted_seq: seq, rejected_units: 28}))
+    assert [%{material: 0}] = World.material_snapshot(c.world, [], [{3, 2, 2}]).probe_occupancy
+    IO.puts("D11_WORLD_BOUNDARY " <> Jason.encode!(%{limit: 12, complete_new_connection_us: elapsed,
+      accepted_seq: seq, rejected_units: 13}))
   end
 
   @tag :cold

@@ -50,7 +50,9 @@ defmodule SceneServer.VehiclesSceneTest do
 
     assert {:error, :unknown_vehicle} = act(ctx, a, 0, 0, "missing")
 
-    for {spec, kind} <- Enum.with_index(VoxelRegion.Vehicle.catalog()) do
+    # 截击机按 ID 单独选择，沿用四旋翼的线上枚举。
+    for {spec, kind} <-
+          Enum.with_index(VoxelRegion.Vehicle.catalog()) ++ [{"aether_interceptor_v1", 1}] do
       assert {:ok, id} = act(ctx, a, 0, 0, spec)
 
       assert_receive {:mmo_reliable, ^a, 1,
@@ -61,6 +63,11 @@ defmodule SceneServer.VehiclesSceneTest do
                         spec_id: ^spec,
                         cells: [_ | _]
                       } = enter}
+
+      if kind in [1, 3] do
+        assert Enum.any?(enter.cells, &(&1.material == 91))
+        refute Enum.any?(enter.cells, &(&1.material in [41, 42]))
+      end
 
       assert {:ok, bytes} = Session.Codec.encode(enter)
       assert {:ok, ^enter} = Session.Codec.decode(bytes)
@@ -149,6 +156,7 @@ defmodule SceneServer.VehiclesSceneTest do
     tick(ctx)
     prior = Scene.observe_vehicles(ctx.scene).entries[id].vehicle.sim.state
     assert prior.envelope.attraction_reserve_j > 0
+    assert prior.envelope.battery_capacity_j == 0
     :ok = Scene.leave(ctx.scene, a)
 
     assert Scene.observe_vehicles(ctx.scene).entries[id].vehicle.sim.state.repulsor ==

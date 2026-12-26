@@ -29,6 +29,7 @@ defmodule VoxelRegion.Vehicle.Simulator do
   @yaw_inertia_kg_m2 12_500.0
   @yaw_damping 1.15
   @max_yaw_rate 0.65
+  @track_speed_mps 3.2
 
   @pitch_stiffness 4.2
   @pitch_damping 2.8
@@ -83,21 +84,6 @@ defmodule VoxelRegion.Vehicle.Simulator do
 
     env = %{env | substrate_kind: kind, substrate_density_kg_m3: density}
 
-    {env, bank} =
-      if spec.kind == :mass_repulsor do
-        bank = Repulsor.new(spec.anima_cell_count)
-
-        env = %{
-          env
-          | anima_capacity_j: bank.capacity_mj / 1000,
-            anima_remaining_j: bank.balance_mj / 1000
-        }
-
-        {env, bank}
-      else
-        {env, nil}
-      end
-
     pos = {ox * 1.0, max(oy * 1.0, floor_y), oz * 1.0}
 
     state = %State{
@@ -111,7 +97,7 @@ defmodule VoxelRegion.Vehicle.Simulator do
       roll_rad: 0.0,
       grounded: oy <= floor_y + 0.05,
       ground_y_m: floor_y,
-      repulsor: bank,
+      repulsor: prop.bank,
       passengers:
         sync_passengers_world(passengers, pos, {0.0, 0.0, 0.0}, yaw, 0.0, 0.0, {0.0, 0.0, 0.0}),
       envelope: env,
@@ -196,7 +182,7 @@ defmodule VoxelRegion.Vehicle.Simulator do
     ]
   end
 
-  @doc "推进一个 60 Hz 固定运动拍；热机每 30 拍更新，电艇随拍响应。"
+  @doc "推进一个 60 Hz 固定运动拍；热机每 30 拍更新，魔导艇随拍响应。"
   @spec step(t(), ControlInput.t(), map()) :: t()
   def step(%__MODULE__{} = sim, %ControlInput{} = raw_controls, env \\ %{}) do
     controls = ControlInput.normalize(raw_controls)
@@ -227,7 +213,7 @@ defmodule VoxelRegion.Vehicle.Simulator do
     next_state =
       step_kinematics(
         sim.spec,
-        %{sim.state | ledger: next_prop.ledger},
+        %{sim.state | ledger: next_prop.ledger, repulsor: next_prop.bank},
         next_envelope,
         controls,
         Map.get(env, :collision, sim.world_bridge || ground_y),
@@ -237,7 +223,7 @@ defmodule VoxelRegion.Vehicle.Simulator do
 
     %{
       sim
-      | propulsion: %{next_prop | ledger: next_state.ledger},
+      | propulsion: %{next_prop | ledger: next_state.ledger, bank: next_state.repulsor},
         state: next_state,
         sim_tick: next_tick,
         ground_y_m: ground_y
@@ -328,11 +314,25 @@ defmodule VoxelRegion.Vehicle.Simulator do
           {-mass * 1.8 * vx, -mass * 1.8 * vz}
       end
 
-    f_fwd_total = env.actual_thrust_n + f_drag_fwd
+    # 低速挡限制履带自身能加出的纵向速度。外力与已有惯性仍交给碰撞扫掠。
+    thrust =
+      if spec.kind == :ground_vehicle do
+        v = vx * elem(fwd, 0) + vz * elem(fwd, 2)
+
+        clamp(
+          env.actual_thrust_n,
+          min(0.0, -@track_speed_mps - v) * mass / @dt,
+          max(0.0, @track_speed_mps - v) * mass / @dt
+        )
+      else
+        env.actual_thrust_n
+      end
+
+    f_fwd_total = thrust + f_drag_fwd
     f_lat_total = f_drag_lat
 
     # 紧急放气急坠（[V]）：
-    # - 热气艇泄压，电艇切断托力，在安全高度以上产生真实抛物线失重；
+    # - 热气艇泄压，魔导艇切断托力，在安全高度以上产生真实抛物线失重；
     # - 陆地履带战车：高速冲坡飞跃弹射（[V] Turbo Ramp Launch），产生真实坡道腾空短暂失重！
     venting_dive? =
       spec.kind == :airship and controls.emergency_vent and not st.grounded and
@@ -475,7 +475,7 @@ defmodule VoxelRegion.Vehicle.Simulator do
         {npitch, nroll, npitch_rate, nroll_rate}
       end
 
-    # 双侧独立螺旋桨积分（左右电流各自驱动各自转速）
+    # 双侧独立螺旋桨积分（左右推进器独立驱动）
     rpm_to_rad_s = 2.0 * :math.pi() / 60.0
     nport_angle = wrap_angle(st.port_prop_angle_rad + env.port_rpm * rpm_to_rad_s * @dt)
     nstbd_angle = wrap_angle(st.starboard_prop_angle_rad + env.starboard_rpm * rpm_to_rad_s * @dt)

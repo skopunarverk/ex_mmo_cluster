@@ -243,15 +243,15 @@ defmodule VoxelRegion.ElectromagnetismTest do
     end
 
     test "标准 U 型轨道炮正例涌现发射，并满足全部速度/方向/整数能量不变量" do
-      {plan, armature} = u_loop_contacts(15, current_a: 1200.0, battery_j: 5.0e6)
+      {plan, armature} = u_loop_contacts(31, current_a: 1200.0, battery_j: 5.0e6)
       [launch] = Electromagnetism.detect_launches(plan, [], %{}, circuit_catalog())
       assert launch.armature == armature
       assert launch.direction == {1.0, 0.0, 0.0}
-      assert_in_delta launch.rail_length_m, 2.0, 1.0e-6
+      assert_in_delta launch.rail_length_m, 2.5, 1.0e-6
       assert_in_delta launch.current_a, 1200.0, 1.0e-6
-      # E_want = 0.5 * 5e-3 * 1200^2 * 2.0 = 7200 J => v = sqrt(2 * 7200 / 0.5) = 169.7056 m/s
-      assert_in_delta launch.speed_mps, :math.sqrt(2.0 * 7200.0 / 0.5), 1.0e-3
-      assert launch.kinetic_mj == 7_200_000
+      assert launch.speed_mps == 75.0
+      assert launch.kinetic_mj == 1_406_250
+      assert launch.total_cost_mj == round(1_406_250 / 0.55)
       assert launch.total_cost_mj == launch.kinetic_mj + launch.arc_loss_mj
       assert length(launch.sources) == 1
     end
@@ -267,7 +267,7 @@ defmodule VoxelRegion.ElectromagnetismTest do
       {low_i, _} = u_loop_contacts(15, current_a: 80.0)
       assert Electromagnetism.detect_launches(low_i, [], %{}, cat) == []
 
-      {empty_bat, _} = u_loop_contacts(15, current_a: 1200.0, battery_j: 0.0)
+      {empty_bat, _} = u_loop_contacts(31, current_a: 1200.0, battery_j: 0.0)
       assert Electromagnetism.detect_launches(empty_bat, [], %{}, cat) == []
     end
   end
@@ -460,10 +460,10 @@ defmodule VoxelRegion.ElectromagnetismTest do
   end
 
   # ---------------------------------------------------------------------------
-  # 2. 路线 B：体素工坊直流轨道炮端到端（蓄能石 + 开关 + 铜导轨 + 铜微格 → 出膛 → 多层穿甲）
+  # 2. 路线 B：体素工坊直流轨道炮端到端（蓄能石 + 开关 + 铜导轨 + 铜微格 → 出膛 → 首层阻停）
   # ---------------------------------------------------------------------------
 
-  test "路线 B：工坊轨道炮闭合开关出膛、电枢删除、导轨完好、蓄能石扣能并连续击穿多层石墙" do
+  test "路线 B：工坊轨道炮闭合开关出膛、电枢删除、导轨完好、蓄能石扣能且无法贯穿多层石墙" do
     c = setup_world(:workshop_railgun, with_magic: false)
     on_exit(fn -> File.rm_rf!(c.root) end)
 
@@ -590,8 +590,8 @@ defmodule VoxelRegion.ElectromagnetismTest do
     assert :conduct in entry.body.coupling
     assert entry.body.mass_g == 500
     {vx, vy, vz} = entry.body.velocity
-    assert vx >= 250.0 and abs(vy) < 1.0e-6 and abs(vz) < 1.0e-6
-    assert entry.structure.kinetic_mj >= 15_000_000
+    assert vx == 75.0 and abs(vy) < 1.0e-6 and abs(vz) < 1.0e-6
+    assert entry.structure.kinetic_mj == 1_406_250
 
     # 6b. 炮口事务下发了 live 1 结构记录与机械撞击爆发，且可经 Hello 65 Codec 往返编码
     assert Enum.any?(launch_txns, fn txn ->
@@ -624,33 +624,33 @@ defmodule VoxelRegion.ElectromagnetismTest do
     # 6d. 蓄能石已扣除焦耳热与轨道炮发射电能
     bat_after_j = total_battery_j(launched_state.damage, bat_coords)
 
-    assert launched_state.thermal.circuit_em_launch_j > 15_000.0
+    assert launched_state.thermal.circuit_em_launch_j == 2556.818
     assert launched_state.thermal.circuit_em_arc_j > 0.0
     assert bat_before_j - bat_after_j > launched_state.thermal.circuit_em_launch_j
 
-    # 7. 推进投射物拍：连续击穿两道薄石板靶墙（x=6, x=8）并在背板石墙（x=10）终态爆发！
+    # 7. 推进投射物拍：在第一道薄石板靶墙阻停。
     drain_deltas()
     fly(c, 0.05)
     flight_txns = drain_deltas()
     after_hit = world_state(c.w)
 
-    # 两道薄石板靶墙已被击穿销毁，背板石墙 (10, 1, 1) 承受末次撞击（受损或被阻停）
-    refute Map.has_key?(after_hit.refined, {6, 1, 1})
-    refute Map.has_key?(after_hit.refined, {8, 1, 1})
+    # 后续靶墙保持完好
+    assert Map.has_key?(after_hit.refined, {6, 1, 1})
+    assert Map.has_key?(after_hit.refined, {8, 1, 1})
     assert after_hit.thermal.structures == %{}
 
-    # 穿甲机械做功入账，且结构能量账严格整数闭合
-    assert after_hit.thermal.structure_mech_work_mj > 0
+    # 未穿透时无穿甲功，且结构能量账严格整数闭合
+    assert after_hit.thermal.structure_mech_work_mj == 0
     assert_structure_ledger_closed(after_hit.thermal)
 
-    # 纯物理工坊轨道炮不凭空引爆大火球（struct_bursts 为空），仅下发穿甲与背板重撞 mechanical_impact
+    # 纯物理工坊轨道炮不凭空引爆大火球（struct_bursts 为空），仅下发首层撞击 mechanical_impact
     all_bursts = Enum.reduce(flight_txns, %{}, &Map.merge(&2, Map.get(&1, :bursts, %{})))
     mech_bursts = for {{:mechanical_impact, _}, b} <- all_bursts, do: b
     struct_bursts = for {{:structure, _}, b} <- all_bursts, do: b
-    assert length(mech_bursts) >= 3
+    assert length(mech_bursts) == 1
     assert struct_bursts == []
 
-    # 穿甲终态线记录仍保留最初炮口 `origin`，确保客户端电离光柱覆盖完整弹道而非末段短距
+    # 阻停终态线记录仍保留最初炮口 `origin`，确保客户端电离光柱覆盖完整弹道而非末段短距
     end_rec =
       flight_txns
       |> Enum.find_value(fn txn ->
@@ -664,7 +664,7 @@ defmodule VoxelRegion.ElectromagnetismTest do
     assert end_rec.origin == entry.body.origin
     {ox, _, _} = end_rec.origin
     {rx, _, _} = end_rec.rest
-    assert rx - ox > 5.0
+    assert 1.5 < rx - ox and rx - ox < 2.5
   end
 
   test "路线 B 冷重启安全：飞行中的世界轨道炮弹丸在冷重启恢复时安全散解并保持整数账闭合" do
@@ -747,7 +747,7 @@ defmodule VoxelRegion.ElectromagnetismTest do
     pure_quote = Cost.quote_structure(prog, catalog, site)
     assert pure_quote.rejects == []
     assert Cost.staged_failure(pure_quote, 5_000_000_000, 16.0) == nil
-    assert pure_quote.launch_speed_mps > 240.0 and pure_quote.launch_speed_mps < 250.0
+    assert pure_quote.launch_speed_mps >= 245.0 and pure_quote.launch_speed_mps < 250.0
     assert pure_quote.kinetic_mj == 60_100_000
     assert pure_quote.total_mj < 5_000_000_000
 

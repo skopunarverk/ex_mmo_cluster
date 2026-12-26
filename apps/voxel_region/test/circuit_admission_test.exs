@@ -40,7 +40,7 @@ defmodule VoxelRegion.CircuitAdmissionTest do
     assert CircuitAdmission.artificial_units(s, graph) == 3
   end
 
-  # 用户 2026-10-29 决定：一块附件（同一出生 ID 的全部槽）只计 1；宏格、微格仍各计 1，上限 27 不变。
+  # 用户 2026-10-29 决定：一块附件（同一出生 ID 的全部槽）只计 1；宏格、微格仍各计 1。
   test "整块64槽导电面与人工宏格相连按1件计，旧逐槽口径会误拒" do
     s = state([{0, 24}, {1, 24}, {2, 24}], [0, 1, 2])
     face = for u <- 0..7, v <- 0..7, into: %{}, do: {{0, 0, {24, u, v}}, {7, 24}}
@@ -48,14 +48,14 @@ defmodule VoxelRegion.CircuitAdmissionTest do
     assert {:ready, graph, _} = CircuitGraph.advance(current, CircuitGraph.potential(1, {:solid, target(0, 24)}, s.protection))
     assert map_size(graph.slots) == 64
     assert CircuitAdmission.artificial_units(current, graph) == 4
-    assert {:ok, _} = CircuitAdmission.check(s, current, [], Map.keys(face), 27)
+    assert {:ok, _} = CircuitAdmission.check(s, current, [], Map.keys(face), 4)
   end
 
-  test "28块各自独立出生的附件经共享端点连成一片时超过27拒绝" do
+  test "显式上限 11 下拒绝 12 块相连的独立附件" do
     s = state([], [])
-    slots = for u <- 0..6, v <- 0..3, into: %{}, do: {{0, 0, {24, u, v}}, {100 + u * 4 + v, 24}}
+    slots = for u <- 0..2, v <- 0..3, into: %{}, do: {{0, 0, {24, u, v}}, {100 + u * 4 + v, 24}}
     current = Canonical.index_attachments(%{s | attachments: slots})
-    assert {:error, :circuit_component_limit} = CircuitAdmission.check(s, current, [], Map.keys(slots), 27)
+    assert {:error, :circuit_component_limit} = CircuitAdmission.check(s, current, [], Map.keys(slots), CircuitAdmission.configure(circuit_component_limit: 11))
   end
 
   test "同潜在拓扑只换身份不会拒绝旧大分量，蓄能石变普通导体的新侧接触会检查" do

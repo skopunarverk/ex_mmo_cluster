@@ -1,11 +1,11 @@
 defmodule VoxelRegion.Vehicle.Propulsion do
   @moduledoc """
-  全局系统功能：热机 2 Hz、电艇 60 Hz 实时涌现动力、双侧差动推进偏航力矩与整数 mJ 能量闭账 SSOT。
+  全局系统功能：热机 2 Hz、魔导艇 60 Hz 实时涌现动力、双侧差动推进偏航力矩与整数 mJ 能量闭账 SSOT。
 
   直接复用本仓既有涌现求解器：
   - 燃烧：`VoxelRegion.Combustion`（煤矿 `800 MJ/m³`、`400 kW/m³`）；
-  - 双支路并行直流电路：`VoxelRegion.DCNetwork.solve/1`（6 格串联蓄能石总线同时并联左舷支路与右舷支路，
-    每侧各带独立开关 41；断开任一侧开关经 Tarjan 桥剪枝返回严格 `0.0 A`，形成真实不对称推力偏航！）；
+  - 双支路并行直流电路：`VoxelRegion.DCNetwork.solve/1`（热力载具串联蓄能石总线同时并联左舷支路与右舷支路，
+    每侧各带独立开关 41，断开的支路无电流）；
   - 差动转向涌现：由编译出的推进器力臂 `r_z` 按物理力矩公式 `τ_yaw = Σ(-r_z · F_x)` 直接得出偏航力矩；
   - 载人质量耦合：在船乘员质量计入总重与实时质心偏移 `com_shift_m`（人在甲板上走动真实微调俯仰/侧倾！）。
   """
@@ -19,7 +19,8 @@ defmodule VoxelRegion.Vehicle.Propulsion do
     Thruster
   }
 
-  alias VoxelRegion.{Combustion, DCNetwork}
+  alias VoxelRegion.{Circuit, Combustion, DCNetwork}
+  alias VoxelRegion.Vehicle.Repulsor
 
   @tick_ms 500
   @tick_s 0.5
@@ -36,16 +37,14 @@ defmodule VoxelRegion.Vehicle.Propulsion do
     "burn_power_per_macro_w" => 400_000.0
   }
 
-  @battery_emf_v 24.0
-  @battery_internal_r_ohm 0.05
-  @battery_energy_j 10_000_000.0
+  @battery Circuit.weak_battery()
+  @battery_emf_v @battery["battery_volts_per_m"] * 1.0
+  @battery_internal_r_ohm 1.0 / @battery["electrical_conductivity"]
+  @battery_energy_j @battery["battery_energy_per_macro_j"] * 1.0
 
   @copper_bus_r_ohm 0.04
   @switch_closed_r_ohm 0.01
-  # 双侧并行电机：单台满载等效电阻 0.85 Ω（两台并联 ≈ 0.425 Ω）
-  @motor_min_r_ohm 0.85
   @propulsion_efficiency 0.78
-  @thrust_n_per_kw 275.0
 
   @envelope_heat_capacity_j_per_k 15_000.0
   @envelope_base_cooling_w_per_k 1_650.0
@@ -60,6 +59,7 @@ defmodule VoxelRegion.Vehicle.Propulsion do
     :fuel_capacity_j,
     :battery_stored_j,
     :battery_capacity_j,
+    :bank,
     :ledger
   ]
 
@@ -73,7 +73,7 @@ defmodule VoxelRegion.Vehicle.Propulsion do
   def new(%Spec{} = spec, ambient_temp_k \\ @ref_temp_k) do
     fuel_vol = spec.fuel_cell_count * 1.0
     fuel_cap = if fuel_vol > 0.0, do: Combustion.capacity_j(@coal_material, fuel_vol), else: 0.0
-    batt_cap = max(spec.battery_cell_count, 1) * @battery_energy_j
+    batt_cap = spec.battery_cell_count * @battery_energy_j
 
     %__MODULE__{
       spec: spec,
@@ -83,6 +83,8 @@ defmodule VoxelRegion.Vehicle.Propulsion do
       fuel_capacity_j: fuel_cap,
       battery_stored_j: batt_cap,
       battery_capacity_j: batt_cap,
+      bank:
+        if(spec.kind in [:quad_rotor, :mass_repulsor], do: Repulsor.new(spec.anima_cell_count)),
       ledger: %EnergyLedger{}
     }
   end
@@ -90,8 +92,8 @@ defmodule VoxelRegion.Vehicle.Propulsion do
   @doc """
   执行一拍实时涌现步进：
   - `:airship`：煤炉燃烧 + 热气囊集总热力学 + 双支路直流差动螺旋桨；
-  - 电艇：四旋翼的升力与双侧推进器并联，浮舟仅侧推用电；
-  - `:ground_vehicle`：燃煤蒸汽锅炉 → 卡诺热机实时发电充能 → 双侧履带高扭矩直流差动驱动。
+  - 魔导艇：涵道、双侧推进与质量耦合共用聚灵石余额；
+  - `:ground_vehicle`：燃煤蒸汽锅炉 → 蒸汽机械主驱动，弱电辅助差动。
   """
   @spec step(t(), ControlInput.t(), map()) :: {t(), PowerEnvelope.t()}
   def step(%__MODULE__{} = state, %ControlInput{} = controls, env) do
@@ -110,7 +112,7 @@ defmodule VoxelRegion.Vehicle.Propulsion do
     res =
       case state.spec.kind do
         kind when kind in [:quad_rotor, :mass_repulsor] ->
-          step_electric(state, controls, ambient_k, env)
+          step_arcane(state, controls, ambient_k, env)
 
         :ground_vehicle ->
           step_ground_steam_electric_powertrain(state, controls, ambient_k, airspeed)
@@ -129,13 +131,21 @@ defmodule VoxelRegion.Vehicle.Propulsion do
         battery_spent_mj: state.ledger.battery_spent_mj + res.batt_spent_mj,
         propulsion_work_mj: state.ledger.propulsion_work_mj + res.prop_work_mj,
         electrical_loss_mj: state.ledger.electrical_loss_mj + res.elec_loss_mj,
+        anima_recovered_mj: state.ledger.anima_recovered_mj + Map.get(res, :recovered_mj, 0),
+        anima_propulsion_mj: state.ledger.anima_propulsion_mj + Map.get(res, :anima_spent_mj, 0),
+        steam_work_mj: state.ledger.steam_work_mj + Map.get(res, :steam_work_mj, 0),
         rounding_mj: state.ledger.rounding_mj + res.thermal_round_mj
     }
 
     next_tick = state.tick + 1
 
+    bank = Map.get(res, :bank)
+
     envelope = %PowerEnvelope{
       tick: next_tick,
+      anima_capacity_j: if(bank, do: bank.capacity_mj / 1000, else: 0.0),
+      anima_remaining_j: if(bank, do: bank.balance_mj / 1000, else: 0.0),
+      anima_propulsion_w: Map.get(res, :anima_power_w, 0.0),
       mass_kg: total_mass_kg,
       passenger_mass_kg: pax_mass_kg,
       com_shift_m: com_shift,
@@ -152,10 +162,9 @@ defmodule VoxelRegion.Vehicle.Propulsion do
       yaw_torque_nm: res.yaw_torque_nm,
       burner_power_w: res.burner_power_w,
       electric_power_w: res.electric_power_w,
-      circuit_current_a: res.port_current_a + res.starboard_current_a + res.lift_current_a,
+      circuit_current_a: res.port_current_a + res.starboard_current_a,
       port_current_a: res.port_current_a,
       starboard_current_a: res.starboard_current_a,
-      lift_current_a: res.lift_current_a,
       generator_power_w: res.generator_power_w,
       circuit_voltage_v: res.bus_v,
       fuel_remaining_j: Map.get(res.next_fuel_row, :remaining_fuel_j, 0.0),
@@ -176,6 +185,7 @@ defmodule VoxelRegion.Vehicle.Propulsion do
     next_state = %{
       state
       | tick: next_tick,
+        bank: bank,
         envelope_temp_k: res.next_temp_k,
         fuel_row: res.next_fuel_row,
         battery_stored_j: res.next_batt_j,
@@ -193,7 +203,7 @@ defmodule VoxelRegion.Vehicle.Propulsion do
      thermal_round_mj} =
       step_envelope_thermal(state.envelope_temp_k, ambient_k, fuel_used_j, airspeed)
 
-    dc = step_differential_dc_propulsion(state.battery_stored_j, state.spec, controls, %{})
+    dc = step_differential_dc_propulsion(state.battery_stored_j, state.spec, controls, 0.0)
     buoyancy_n = compute_buoyancy(state.spec.envelope_volume_m3, ambient_k, next_temp_k)
 
     Map.merge(dc, %{
@@ -202,7 +212,6 @@ defmodule VoxelRegion.Vehicle.Propulsion do
       buoyancy_n: buoyancy_n,
       burner_power_w: burner_power_w,
       burner_lit: Map.get(next_fuel_row, :burning, false),
-      lift_current_a: 0.0,
       generator_power_w: 0.0,
       fuel_spent_mj: fuel_spent_mj,
       bag_heat_gain_mj: bag_heat_gain_mj,
@@ -213,56 +222,57 @@ defmodule VoxelRegion.Vehicle.Propulsion do
     })
   end
 
-  # 电艇按运动拍独立供电。高倍率电池每格内阻 1 mΩ，十路铜母线并联。
-  defp step_electric(state, controls, ambient_k, env) do
-    opts =
-      case state.spec.kind do
-        :quad_rotor ->
-          # 开度控制目标转速，按风机相似律将三次方功率需求映射为支路电导。
-          speed =
-            if controls.burner_lit and not controls.emergency_vent,
-              do: controls.burner_open,
-              else: 0.0
+  # 总距控制转速，按风机相似律请求三次方功率。余额不足时所有推进器同比降额。
+  defp step_arcane(state, controls, ambient_k, env) do
+    dt = Map.get(env, :dt_s, @tick_s)
+    rotor? = state.spec.kind == :quad_rotor
 
-          %{
-            lift_duty: speed ** 3,
-            lift_min_r_ohm: 0.155,
-            motor_min_r_ohm: 2.8,
-            thrust_n_per_kw: 170.0,
-            yaw_mix_gain: 0.78
-          }
+    collective =
+      if rotor? and controls.burner_lit and not controls.emergency_vent,
+        do: controls.burner_open,
+        else: 0.0
 
-        :mass_repulsor ->
-          %{motor_min_r_ohm: 0.045, thrust_n_per_kw: 110.0}
-      end
-
-    dc =
-      step_differential_dc_propulsion(
-        state.battery_stored_j,
-        state.spec,
-        controls,
-        Map.merge(opts, %{
-          cell_r: 0.001,
-          bus_r: @copper_bus_r_ohm / 10,
-          dt_s: Map.get(env, :dt_s, @tick_s)
-        })
-      )
+    {port, stbd} = differential(controls, if(rotor?, do: 0.78, else: 0.65))
+    lift_w = 450_000.0 * collective ** 3
+    side_w = if rotor?, do: 30_000.0, else: 92_000.0
+    demand_w = lift_w + side_w * (abs(port) + abs(stbd))
+    {bank, recovered, paid} = Repulsor.propel(state.bank, dt, round(demand_w * dt * 1000))
+    power_w = paid / (dt * 1000)
+    scale = if demand_w > 0, do: power_w / demand_w, else: 0.0
+    shaft_w = lift_w * scale * @propulsion_efficiency
 
     h = max(0.0, Map.get(env, :altitude_agl_m, 0.0))
     rho = @ref_air_density * :math.exp(-h / 240.0)
-    ground = if state.spec.kind == :quad_rotor, do: 1.0 + 0.18 * :math.exp(-h / 4.0), else: 1.0
-    shaft_w = dc.lift_power_w * @propulsion_efficiency
+    ground = if rotor?, do: 1.0 + 0.18 * :math.exp(-h / 4.0), else: 1.0
     lift = :math.pow(2 * rho * state.spec.rotor_swept_area_m2 * shaft_w * shaft_w, 1 / 3) * ground
+    thrust = side_w * scale * @propulsion_efficiency / 1000 * if(rotor?, do: 170.0, else: 110.0)
 
-    Map.merge(dc, %{
+    %{
+      bank: bank,
+      recovered_mj: recovered,
+      anima_spent_mj: paid,
+      anima_power_w: power_w,
+      port_thrust_n: port * thrust,
+      starboard_thrust_n: stbd * thrust,
+      yaw_torque_nm: torque(state.spec, port * thrust, stbd * thrust),
+      max_thrust_n: 2 * thrust,
+      port_rpm: port * scale * 1250.0,
+      starboard_rpm: stbd * scale * 1250.0,
+      next_batt_j: 0.0,
+      bus_v: 0.0,
+      port_current_a: 0.0,
+      starboard_current_a: 0.0,
+      electric_power_w: 0.0,
+      batt_spent_mj: 0,
+      prop_work_mj: 0,
+      elec_loss_mj: 0,
       next_fuel_row: state.fuel_row,
       next_temp_k: ambient_k,
       buoyancy_n: lift,
       air_density_kg_m3: rho,
       ground_effect_factor: ground,
-      burner_power_w: dc.lift_power_w,
-      burner_lit:
-        if(state.spec.kind == :quad_rotor, do: dc.lift_current_a > 0.0, else: controls.burner_lit),
+      burner_power_w: 0.0,
+      burner_lit: if(rotor?, do: shaft_w > 0, else: controls.burner_lit),
       generator_power_w: 0.0,
       fuel_spent_mj: 0,
       bag_heat_gain_mj: 0,
@@ -270,34 +280,31 @@ defmodule VoxelRegion.Vehicle.Propulsion do
       furnace_loss_mj: 0,
       generator_recharge_mj: 0,
       thermal_round_mj: 0
-    })
+    }
   end
 
-  # 赤铁蒸汽履带战车：燃煤蒸汽锅炉 → 卡诺热机实时发电充入蓄能石缓冲电容 → 双侧高扭矩履带差动驱动！
   defp step_ground_steam_electric_powertrain(state, controls, ambient_k, airspeed) do
     {next_fuel_row, burner_power_w, fuel_used_j} =
       step_combustion(state.fuel_row, state.spec, controls)
 
-    # 先按蒸汽锅炉热力学演化，并按卡诺效率上限实时抽取部分热功发电充入电容
+    # 蒸汽轴功与发电共享热机预算。每侧离合器随弱电支路独立启停。
+    {port, stbd} = differential(controls, 1.0)
+    load = if state.battery_stored_j > 0, do: abs(port) + abs(stbd), else: 0.0
+
     {next_temp_k, bag_heat_gain_mj, cooling_loss_mj, furnace_loss_mj, fuel_spent_mj,
-     thermal_round_mj, gen_w, gen_recharge_mj, batt_after_charge} =
+     thermal_round_mj, gen_w, gen_recharge_mj, batt_after_charge, steam_mj} =
       step_steam_boiler_and_generator(
         state.envelope_temp_k,
         ambient_k,
         fuel_used_j,
         airspeed,
         state.battery_stored_j,
-        state.battery_capacity_j
+        state.battery_capacity_j,
+        load
       )
 
-    # 双侧高扭矩履带直流差动驱动（yaw_mix = 1.0 支持原地零半径坦克掉头！）
-    dc =
-      step_differential_dc_propulsion(batt_after_charge, state.spec, controls, %{
-        motor_min_r_ohm: 0.55,
-        thrust_n_per_kw: 720.0,
-        yaw_mix_gain: 1.0,
-        rpm_per_amp: 3.2
-      })
+    shaft_w = if load > 0, do: steam_mj / (1000 * @tick_s * load), else: 0.0
+    dc = step_differential_dc_propulsion(batt_after_charge, state.spec, controls, shaft_w)
 
     Map.merge(dc, %{
       next_fuel_row: next_fuel_row,
@@ -305,8 +312,8 @@ defmodule VoxelRegion.Vehicle.Propulsion do
       buoyancy_n: 0.0,
       burner_power_w: burner_power_w,
       burner_lit: Map.get(next_fuel_row, :burning, false),
-      lift_current_a: 0.0,
       generator_power_w: gen_w,
+      steam_work_mj: steam_mj,
       fuel_spent_mj: fuel_spent_mj,
       bag_heat_gain_mj: bag_heat_gain_mj,
       cooling_loss_mj: cooling_loss_mj,
@@ -322,30 +329,30 @@ defmodule VoxelRegion.Vehicle.Propulsion do
          fuel_used_j,
          airspeed_mps,
          batt_j,
-         batt_cap_j
+         batt_cap_j,
+         load
        ) do
     fuel_spent_mj = round(fuel_used_j * 1000.0)
     captured_j = fuel_used_j * @furnace_capture_efficiency
     furnace_loss_j = max(fuel_used_j - captured_j, 0.0)
 
-    # 当锅炉温差 > 20 K 时，蒸汽发电机按卡诺上限 0.6 * (1 - T_amb/T_boiler) 抽取热能发电充入蓄能电容
+    # 锅炉温差超过 20 K 后按卡诺效率折减，主轴优先，发电不超过电池空余容量。
     carnot_eff =
       if temp_k > ambient_k + 20.0, do: min(0.32, 0.65 * (1.0 - ambient_k / temp_k)), else: 0.0
 
-    max_gen_w = 55_000.0 * clamp((temp_k - ambient_k - 20.0) / 160.0, 0.0, 1.0)
+    budget_j = captured_j * carnot_eff
+    steam_mj = floor(min(3_200.0 * load * @tick_s, budget_j) * 1000)
+    steam_j = steam_mj / 1000
+    max_gen_w = 3_000.0 * clamp((temp_k - ambient_k - 20.0) / 160.0, 0.0, 1.0)
+    headroom_mj = round((batt_cap_j - batt_j) * 1000)
 
-    want_gen_j =
-      min(
-        max_gen_w * @tick_s,
-        captured_j * max(carnot_eff, 0.25) +
-          max(0.0, (temp_k - ambient_k - 20.0) * 900.0 * carnot_eff)
-      )
+    gen_recharge_mj =
+      min(headroom_mj, floor(min(max_gen_w * @tick_s, budget_j - steam_j) * 1000))
 
-    headroom_j = max(batt_cap_j - batt_j, 0.0)
-    gen_j = min(want_gen_j, headroom_j)
+    gen_j = gen_recharge_mj / 1000
 
     cooling_g = 1_100.0 * (1.0 + 0.03 * airspeed_mps)
-    p_net_in_w = (captured_j - gen_j) / @tick_s
+    p_net_in_w = (captured_j - steam_j - gen_j) / @tick_s
     c = 12_000.0
 
     raw_next_k =
@@ -354,18 +361,18 @@ defmodule VoxelRegion.Vehicle.Propulsion do
     next_k = min(560.0, max(ambient_k - 5.0, raw_next_k))
 
     boiler_gain_j = c * (next_k - temp_k)
-    cooling_loss_j = captured_j - gen_j - boiler_gain_j
+    cooling_loss_j = captured_j - steam_j - gen_j - boiler_gain_j
 
     bag_heat_gain_mj = round(boiler_gain_j * 1000.0)
     furnace_loss_mj = round(furnace_loss_j * 1000.0)
     cooling_loss_mj = round(cooling_loss_j * 1000.0)
-    gen_recharge_mj = round(gen_j * 1000.0)
 
     rounding_mj =
-      fuel_spent_mj - (bag_heat_gain_mj + cooling_loss_mj + furnace_loss_mj + gen_recharge_mj)
+      fuel_spent_mj -
+        (bag_heat_gain_mj + cooling_loss_mj + furnace_loss_mj + gen_recharge_mj + steam_mj)
 
     {next_k, bag_heat_gain_mj, cooling_loss_mj, furnace_loss_mj, fuel_spent_mj, rounding_mj,
-     gen_j / @tick_s, gen_recharge_mj, batt_j + gen_j}
+     gen_j / @tick_s, gen_recharge_mj, (round(batt_j * 1000) + gen_recharge_mj) / 1000, steam_mj}
   end
 
   @doc "按空气密度与温差计算气囊热浮力（N）。"
@@ -457,235 +464,95 @@ defmodule VoxelRegion.Vehicle.Propulsion do
   end
 
   # ---------------------------------------------------------------------------
-  # 双支路并行直流网络 + 差动推力偏航力矩（纯粹由力臂 r_z 与两侧真实电流涌现）
+  # 左右通道的混控与力矩共用一套公式，直流求解只供热力载具使用。
   # ---------------------------------------------------------------------------
 
-  defp step_differential_dc_propulsion(
-         battery_j,
-         %Spec{} = spec,
-         %ControlInput{} = controls,
-         opts
-       ) do
-    n_batt = max(spec.battery_cell_count, 1)
-    emf_total = if battery_j > 1.0, do: n_batt * @battery_emf_v, else: 0.0
-    r_batt = n_batt * Map.get(opts, :cell_r, @battery_internal_r_ohm)
-    bus_r = Map.get(opts, :bus_r, @copper_bus_r_ohm)
-    dt = Map.get(opts, :dt_s, @tick_s)
-
-    motor_min_r = Map.get(opts, :motor_min_r_ohm, @motor_min_r_ohm)
-    thrust_per_kw = Map.get(opts, :thrust_n_per_kw, @thrust_n_per_kw)
-    yaw_mix_gain = Map.get(opts, :yaw_mix_gain, 0.65)
-    rpm_per_amp = Map.get(opts, :rpm_per_amp, 8.5)
-    lift_duty = Map.get(opts, :lift_duty, 0.0)
-    lift_min_r = Map.get(opts, :lift_min_r_ohm, 1.55)
-
-    # 差动混控：右转 (yaw_input > 0) 增大左支路、减小/反转右支路（履带车支持零半径原地掉头！）
-    base_t = controls.throttle
-    yaw_mix = controls.yaw_input * yaw_mix_gain
-    port_cmd = clamp(base_t + yaw_mix, -1.0, 1.0)
-    stbd_cmd = clamp(base_t - yaw_mix, -1.0, 1.0)
-
-    port_duty = if controls.port_switch_closed and emf_total > 0.0, do: abs(port_cmd), else: 0.0
-
-    stbd_duty =
-      if controls.starboard_switch_closed and emf_total > 0.0, do: abs(stbd_cmd), else: 0.0
-
-    lift_duty_eff = if emf_total > 0.0, do: lift_duty, else: 0.0
-
-    # 理论双侧满推力
-    max_thrust_n =
-      if (controls.port_switch_closed or controls.starboard_switch_closed) and emf_total > 0.0 do
-        m =
-          solve_multi_branch_circuit(
-            emf_total,
-            r_batt,
-            bus_r,
-            controls.port_switch_closed,
-            1.0,
-            controls.starboard_switch_closed,
-            1.0,
-            lift_duty_eff,
-            motor_min_r,
-            lift_min_r
-          )
-
-        (m.p_port_w + m.p_stbd_w) * @propulsion_efficiency / 1000.0 * thrust_per_kw
-      else
-        0.0
-      end
-
-    solved =
-      solve_multi_branch_circuit(
-        emf_total,
-        r_batt,
-        bus_r,
-        controls.port_switch_closed,
-        port_duty,
-        controls.starboard_switch_closed,
-        stbd_duty,
-        lift_duty_eff,
-        motor_min_r,
-        lift_min_r
-      )
-
-    want_j = solved.p_total_w * dt
-    used_j = min(want_j, max(battery_j, 0.0))
-    scale = if want_j > 0.0, do: used_j / want_j, else: 0.0
-    sqrt_scale = :math.sqrt(scale)
-
-    i_port = solved.i_port * sqrt_scale
-    i_stbd = solved.i_stbd * sqrt_scale
-    i_lift = solved.i_lift * sqrt_scale
-    p_port_w = solved.p_port_w * scale
-    p_stbd_w = solved.p_stbd_w * scale
-    p_lift_w = solved.p_lift_w * scale
-
-    port_sign = if port_cmd >= 0.0, do: 1.0, else: -1.0
-    stbd_sign = if stbd_cmd >= 0.0, do: 1.0, else: -1.0
-
-    port_thrust_n =
-      if port_duty > 0.01,
-        do: port_sign * (p_port_w * @propulsion_efficiency / 1000.0 * thrust_per_kw),
-        else: 0.0
-
-    stbd_thrust_n =
-      if stbd_duty > 0.01,
-        do: stbd_sign * (p_stbd_w * @propulsion_efficiency / 1000.0 * thrust_per_kw),
-        else: 0.0
-
-    port_rz = thruster_lever_z(spec.thrusters, :port, -3.0)
-    stbd_rz = thruster_lever_z(spec.thrusters, :starboard, 3.0)
-    yaw_torque_nm = -port_rz * port_thrust_n - stbd_rz * stbd_thrust_n
-
-    port_rpm = if i_port > 0.1, do: port_sign * min(1250.0, i_port * rpm_per_amp), else: 0.0
-    stbd_rpm = if i_stbd > 0.1, do: stbd_sign * min(1250.0, i_stbd * rpm_per_amp), else: 0.0
-
-    mech_power_w = (p_port_w + p_stbd_w + p_lift_w) * @propulsion_efficiency
-    batt_spent_mj = round(used_j * 1000.0)
-    prop_work_mj = min(batt_spent_mj, round(mech_power_w * dt * 1000.0))
-    elec_loss_mj = batt_spent_mj - prop_work_mj
-
-    %{
-      next_batt_j: max(battery_j - used_j, 0.0),
-      bus_v: solved.bus_v,
-      port_current_a: i_port,
-      starboard_current_a: i_stbd,
-      lift_current_a: i_lift,
-      lift_power_w: p_lift_w,
-      electric_power_w: p_port_w + p_stbd_w + p_lift_w,
-      port_thrust_n: port_thrust_n,
-      starboard_thrust_n: stbd_thrust_n,
-      yaw_torque_nm: yaw_torque_nm,
-      max_thrust_n: max_thrust_n,
-      port_rpm: port_rpm,
-      starboard_rpm: stbd_rpm,
-      batt_spent_mj: batt_spent_mj,
-      prop_work_mj: prop_work_mj,
-      elec_loss_mj: elec_loss_mj
-    }
+  defp differential(c, gain) do
+    yaw = c.yaw_input * gain
+    port = if c.port_switch_closed, do: clamp(c.throttle + yaw, -1.0, 1.0), else: 0.0
+    stbd = if c.starboard_switch_closed, do: clamp(c.throttle - yaw, -1.0, 1.0), else: 0.0
+    {port, stbd}
   end
 
-  defp solve_multi_branch_circuit(
-         emf_total,
-         r_batt,
-         bus_r,
-         port_sw?,
-         port_duty,
-         stbd_sw?,
-         stbd_duty,
-         lift_duty,
-         motor_min_r,
-         lift_min_r
-       ) do
-    base_edges = [
-      %{a: :neg, b: :batt_pos, r: r_batt, emf: -emf_total},
-      %{a: :batt_pos, b: :bus_split, r: bus_r * 0.5, emf: 0.0}
-    ]
+  defp torque(spec, port, stbd) do
+    -thruster_lever_z(spec.thrusters, :port, -3.0) * port -
+      thruster_lever_z(spec.thrusters, :starboard, 3.0) * stbd
+  end
 
-    port_active? = port_sw? and port_duty > 0.01 and emf_total > 0.0
-    stbd_active? = stbd_sw? and stbd_duty > 0.01 and emf_total > 0.0
-    lift_active? = lift_duty > 0.0 and emf_total > 0.0
+  defp step_differential_dc_propulsion(battery_j, spec, controls, steam_w) do
+    ground? = spec.kind == :ground_vehicle
+    n = spec.battery_cell_count
+    emf = if battery_j > 0, do: n * @battery_emf_v, else: 0.0
+    {port, stbd} = differential(controls, if(ground?, do: 1.0, else: 0.65))
 
-    r_port = if port_active?, do: motor_min_r / port_duty, else: nil
-    r_stbd = if stbd_active?, do: motor_min_r / stbd_duty, else: nil
-    r_lift = if lift_active?, do: lift_min_r / lift_duty, else: nil
+    # 双侧并联负载匹配串联内阻。无电源或开路时不构造虚拟电池。
+    r = n * @battery_internal_r_ohm
+    motor_r = if ground?, do: 2.0, else: 3.0
+    bus_r = @copper_bus_r_ohm / 2
 
-    {edges, port_idx, stbd_idx, lift_idx} =
-      {base_edges, nil, nil, nil}
-      |> then(fn {es, pi, si, li} ->
-        if port_active? do
-          idx = length(es) + 2
+    branches =
+      for {side, cmd} <- [port: port, starboard: stbd],
+          emf > 0 and abs(cmd) > 0.0,
+          do: {side, motor_r / abs(cmd)}
 
-          new_es =
-            es ++
-              [
-                %{a: :bus_split, b: :port_sw_out, r: @switch_closed_r_ohm, emf: 0.0},
-                %{a: :port_sw_out, b: :port_motor_in, r: bus_r * 0.5, emf: 0.0},
-                %{a: :port_motor_in, b: :neg, r: r_port, emf: 0.0}
-              ]
+    edges =
+      for {_, load} <- branches,
+          do: %{a: :bus, b: :neg, r: load + @switch_closed_r_ohm + bus_r, emf: 0.0}
 
-          {new_es, idx, si, li}
-        else
-          {es, pi, si, li}
-        end
-      end)
-      |> then(fn {es, pi, si, li} ->
-        if stbd_active? do
-          idx = length(es) + 2
+    {current, voltage, motors} =
+      if edges == [] do
+        {0.0, emf, %{}}
+      else
+        source = %{a: :neg, b: :bus, r: r + bus_r, emf: -emf}
+        %{currents: [i | currents], volts: v} = DCNetwork.solve([source | edges])
 
-          new_es =
-            es ++
-              [
-                %{a: :bus_split, b: :stbd_sw_out, r: @switch_closed_r_ohm, emf: 0.0},
-                %{a: :stbd_sw_out, b: :stbd_motor_in, r: bus_r * 0.5, emf: 0.0},
-                %{a: :stbd_motor_in, b: :neg, r: r_stbd, emf: 0.0}
-              ]
+        motors =
+          for {{side, load}, amps} <- Enum.zip(branches, currents),
+              into: %{},
+              do: {side, {abs(amps), amps * amps * load}}
 
-          {new_es, pi, idx, li}
-        else
-          {es, pi, si, li}
-        end
-      end)
-      |> then(fn {es, pi, si, li} ->
-        if lift_active? do
-          idx = length(es) + 1
+        {abs(i), abs(v.bus - v.neg), motors}
+      end
 
-          new_es =
-            es ++
-              [
-                %{a: :bus_split, b: :rotor_in, r: bus_r * 0.5, emf: 0.0},
-                %{a: :rotor_in, b: :neg, r: r_lift, emf: 0.0}
-              ]
+    want_j = emf * current * @tick_s
+    requested = round(want_j * 1000)
+    spent = min(requested, round(battery_j * 1000))
+    scale = if requested > 0, do: spent / requested, else: 0.0
+    {ip, pp} = Map.get(motors, :port, {0.0, 0.0})
+    {is, ps} = Map.get(motors, :starboard, {0.0, 0.0})
+    electric_w = (pp + ps) * scale
+    work = min(spent, round(electric_w * @propulsion_efficiency * @tick_s * 1000))
+    thrust_per_kw = if ground?, do: 300.0, else: 550.0
 
-          {new_es, pi, si, idx}
-        else
-          {es, pi, si, li}
-        end
-      end)
+    side = fn cmd, amps, power ->
+      sign = if cmd < 0, do: -1.0, else: 1.0
 
-    %{volts: volts, currents: currents} = DCNetwork.solve(edges)
-    i_batt = abs(Enum.at(currents, 0, 0.0))
+      force =
+        (sign * power * scale * @propulsion_efficiency + cmd * steam_w) * thrust_per_kw / 1000
 
-    bus_v =
-      abs(Map.get(volts, :bus_split, Map.get(volts, :batt_pos, 0.0)) - Map.get(volts, :neg, 0.0))
+      current = amps * :math.sqrt(scale)
+      {force, current, sign * current * 30.0}
+    end
 
-    i_port = if port_idx, do: abs(Enum.at(currents, port_idx, 0.0)), else: 0.0
-    i_stbd = if stbd_idx, do: abs(Enum.at(currents, stbd_idx, 0.0)), else: 0.0
-    i_lift = if lift_idx, do: abs(Enum.at(currents, lift_idx, 0.0)), else: 0.0
-    p_port = if port_active?, do: i_port * i_port * r_port, else: 0.0
-    p_stbd = if stbd_active?, do: i_stbd * i_stbd * r_stbd, else: 0.0
-    p_lift = if lift_active?, do: i_lift * i_lift * r_lift, else: 0.0
-    p_total = emf_total * i_batt
+    {fp, ip, rp} = side.(port, ip, pp)
+    {fs, is, rs} = side.(stbd, is, ps)
+    max_w = if emf > 0, do: emf * emf / (4 * r), else: 0.0
 
     %{
-      bus_v: bus_v,
-      i_port: i_port,
-      i_stbd: i_stbd,
-      i_lift: i_lift,
-      p_port_w: p_port,
-      p_stbd_w: p_stbd,
-      p_lift_w: p_lift,
-      p_total_w: p_total
+      next_batt_j: (round(battery_j * 1000) - spent) / 1000,
+      bus_v: voltage,
+      port_current_a: ip,
+      starboard_current_a: is,
+      electric_power_w: electric_w,
+      port_thrust_n: fp,
+      starboard_thrust_n: fs,
+      yaw_torque_nm: torque(spec, fp, fs),
+      max_thrust_n: (max_w * @propulsion_efficiency + 2 * steam_w) * thrust_per_kw / 1000,
+      port_rpm: rp,
+      starboard_rpm: rs,
+      batt_spent_mj: spent,
+      prop_work_mj: work,
+      elec_loss_mj: spent - work
     }
   end
 

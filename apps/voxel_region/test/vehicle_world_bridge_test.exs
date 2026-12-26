@@ -153,9 +153,10 @@ defmodule VoxelRegion.VehicleWorldBridgeTest do
         |> command({:release_station, "captain", :helm})
         |> command({:claim_station, "stoker", :helm})
         |> command({:set_channel, "stoker", :starboard_switch, true})
-        |> command({:helm_intent, "stoker", %{surge: 0.7}})
+        |> command({:set_channel, "stoker", :burner_ignite, true})
+        |> command({:helm_intent, "stoker", %{surge: 0.7, heave: 1.0}})
 
-      v |> Vehicle.step_many(120, %{}) |> Vehicle.snapshot()
+      v |> Vehicle.step_many(210, %{}) |> Vehicle.snapshot()
     end
 
     snapshot = drive.(bridge)
@@ -170,6 +171,7 @@ defmodule VoxelRegion.VehicleWorldBridgeTest do
     {:ok, level} = WorldBridge.from_voxels(flat, props)
     assert snapshot.pitch_deg > drive.(level).pitch_deg
     assert snapshot.ledger_mj.battery_spent_mj > 0
+    assert snapshot.ledger_mj.fuel_spent_mj > 0
   end
 
   test "默认半径下四层石地起飞，径向阻尼不会把乘员偏载放大为横向限速振荡", %{properties: props} do
@@ -261,7 +263,7 @@ defmodule VoxelRegion.VehicleWorldBridgeTest do
     l = s.ledger_mj
 
     assert round(s.anima_capacity_j * 1000) + l.anima_recovered_mj ==
-             round(s.anima_remaining_j * 1000) + l.anima_maintenance_mj +
+             round(s.anima_remaining_j * 1000) + l.anima_maintenance_mj + l.anima_propulsion_mj +
                l.repulsor_parameter_work_mj + l.repulsor_release_loss_mj
 
     assert l.repulsor_parameter_work_mj ==

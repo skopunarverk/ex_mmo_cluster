@@ -101,12 +101,12 @@ defmodule VoxelRegion.Vehicle.Grid do
   @doc "兼容旧蓝图调用，始终构造涵道四旋翼艇。"
   def arcane_skiff, do: quad_rotor_skiff()
 
-  @doc "星穹涵道四旋翼艇。四个涵道围绕左右两列蓄能石，侧推器各有独立开关。"
+  @doc "星穹涵道四旋翼艇。四个涵道围绕左右两列聚灵石，两侧独立控阵。"
   def quad_rotor_skiff do
     hull =
       for x <- -4..4, z <- -2..2, abs(x) + abs(z) <= 5 do
         cond do
-          abs(z) == 2 and x in -3..2 -> cell({x, 0, z}, @mat_energy_stone, :battery)
+          abs(z) == 2 and x in -3..2 -> cell({x, 0, z}, @mat_anima_stone, :anima)
           z == 0 -> cell({x, 0, z}, @mat_gilded_stone, :keel)
           true -> cell({x, 0, z}, @mat_timber_boards, :hull)
         end
@@ -135,8 +135,8 @@ defmodule VoxelRegion.Vehicle.Grid do
     trim = [
       cell({3, 1, 0}, @mat_natural_oiled_wood, :helm),
       cell({4, 1, 0}, @mat_glass, :glass),
-      cell({-2, 1, -2}, @mat_switch, :switch_port),
-      cell({-2, 1, 2}, @mat_switch, :switch_starboard),
+      cell({-2, 1, -2}, @mat_gilded_stone, :switch_port),
+      cell({-2, 1, 2}, @mat_gilded_stone, :switch_starboard),
       cell({-3, 1, -2}, @mat_copper, :thruster_port),
       cell({-3, 1, 2}, @mat_copper, :thruster_starboard)
     ]
@@ -145,7 +145,7 @@ defmodule VoxelRegion.Vehicle.Grid do
       id: "quad_rotor_skiff_v1",
       name: "星穹涵道四旋翼艇",
       kind: :quad_rotor,
-      powertrain_summary: "Electric Ducted Quad Rotor + Dual Vector Thrusters",
+      powertrain_summary: "Arcane Ducted Quad Rotor + Dual Vector Thrusters",
       deck_bounds: {{-2.4, -1.25}, {2.2, 1.85}},
       max_pitch_rad: 0.38,
       max_roll_rad: 0.42,
@@ -153,13 +153,12 @@ defmodule VoxelRegion.Vehicle.Grid do
     })
   end
 
-  @doc "灵穹质量排斥浮舟。四根石柱向甲板传力，聚灵石和侧推电源嵌入船底。"
+  @doc "灵穹质量排斥浮舟。四根石柱向甲板传力，托举和侧推共用的聚灵石嵌入船底。"
   def mass_repulsor_barge do
     deck =
       for x <- -5..5, z <- -3..3 do
         cond do
-          abs(x) in [3, 4] and abs(z) == 2 -> cell({x, 0, z}, @mat_anima_stone, :anima)
-          abs(x) == 1 and abs(z) == 2 -> cell({x, 0, z}, @mat_energy_stone, :battery)
+          abs(x) in [1, 3, 4] and abs(z) == 2 -> cell({x, 0, z}, @mat_anima_stone, :anima)
           true -> cell({x, 0, z}, @mat_timber_boards, :hull)
         end
       end
@@ -167,8 +166,8 @@ defmodule VoxelRegion.Vehicle.Grid do
     rail =
       for x <- -4..4, z <- [-3, 3] do
         case {x, z} do
-          {-2, -3} -> cell({x, 1, z}, @mat_switch, :switch_port)
-          {-2, 3} -> cell({x, 1, z}, @mat_switch, :switch_starboard)
+          {-2, -3} -> cell({x, 1, z}, @mat_gilded_stone, :switch_port)
+          {-2, 3} -> cell({x, 1, z}, @mat_gilded_stone, :switch_starboard)
           _ -> cell({x, 1, z}, @mat_red_lacquer_wood, :railing)
         end
       end
@@ -197,7 +196,7 @@ defmodule VoxelRegion.Vehicle.Grid do
       id: "mass_repulsor_barge_v1",
       name: "灵穹质量排斥浮舟",
       kind: :mass_repulsor,
-      powertrain_summary: "Mass Coupling + Radial Damping + Twin DC Trim",
+      powertrain_summary: "Mass Coupling + Radial Damping + Twin Arcane Thrusters",
       deck_bounds: {{-4.25, -1.75}, {3.5, 2.75}},
       cells: deck ++ rail ++ trim ++ List.flatten(corners)
     })
@@ -207,7 +206,7 @@ defmodule VoxelRegion.Vehicle.Grid do
   构建并编译「赤铁蒸汽履带战车」（`ironclad_rover_v1`，`:ground_vehicle`）。
 
   动力涌现特征（完全区别于空中载具）：
-  - **燃煤蒸汽锅炉 → 卡诺热机实时发电充能 → 双侧履带直流差动驱动**（油电/煤电混动陆地装甲车）；
+  - **蒸汽主轴驱动双侧履带，锅炉余量发电补充弱电辅助电机**；
   - 双侧独立履带动力舱 + 独立开关 41，支持零半径坦克原地掉头；
   - 敞开式后部木质载人货厢，随起伏地形与急加速/制动/坡道飞跃实时传递真实表观重力与短暂飞跃失重！
   """
@@ -224,7 +223,7 @@ defmodule VoxelRegion.Vehicle.Grid do
       id: "ironclad_rover_v1",
       name: "赤铁蒸汽履带战车",
       kind: :ground_vehicle,
-      powertrain_summary: "Coal Steam-Electric Gen + Dual Tracked Drive",
+      powertrain_summary: "Steam Tracks + Low-Power DC Assist",
       deck_bounds: {{-2.6, -0.75}, {0.9, 1.75}},
       helm_pos: {0.5, 1.0, 0.5},
       max_pitch_rad: 0.32,
@@ -240,7 +239,7 @@ defmodule VoxelRegion.Vehicle.Grid do
       for x <- -6..7, z <- -1..1, abs(z) == 0 or x in -5..4 do
         cond do
           x == 3 and z == 0 -> cell({x, 0, z}, @mat_marble, :helm)
-          abs(z) == 1 and x in -3..2 -> cell({x, 0, z}, @mat_energy_stone, :battery)
+          abs(z) == 1 and x in -3..2 -> cell({x, 0, z}, @mat_anima_stone, :anima)
           x in [-2, -1] and z == 0 -> cell({x, 0, z}, @mat_anima_stone, :anima)
           z == 0 -> cell({x, 0, z}, @mat_marble, :keel)
           true -> cell({x, 0, z}, @mat_basalt, :hull)
@@ -273,8 +272,8 @@ defmodule VoxelRegion.Vehicle.Grid do
       end
 
     propulsion = [
-      cell({-4, 1, -1}, @mat_switch, :switch_port),
-      cell({-4, 1, 1}, @mat_switch, :switch_starboard),
+      cell({-4, 1, -1}, @mat_gilded_stone, :switch_port),
+      cell({-4, 1, 1}, @mat_gilded_stone, :switch_starboard),
       cell({-6, 1, -1}, @mat_copper, :thruster_port),
       cell({-6, 1, 1}, @mat_copper, :thruster_starboard),
       cell({-6, 2, -2}, @mat_marble, :fin),

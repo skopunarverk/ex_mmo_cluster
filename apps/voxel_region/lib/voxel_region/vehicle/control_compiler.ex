@@ -19,7 +19,7 @@ defmodule VoxelRegion.Vehicle.ControlCompiler do
       thermal(spec) ++
         rotor(spec) ++
         repulsor(spec) ++
-        switches(spec.cells) ++
+        switches(spec) ++
         propulsion(spec, yaw_gain) ++
         [
           channel(:emergency_cut, "紧急切断 / Cut", :safety, panel, "V", :momentary),
@@ -56,8 +56,8 @@ defmodule VoxelRegion.Vehicle.ControlCompiler do
 
   defp rotor(%{helm_pos: pos}),
     do: [
-      channel(:rotor_power, "旋翼供电 / Rotor power", :electric, pos, "F", :toggle),
-      channel(:rotor_collective, "总距 / Collective", :electric, pos, "R/T", :axis)
+      channel(:rotor_power, "旋翼控阵 / Rotor power", :anima, pos, "F", :toggle),
+      channel(:rotor_collective, "总距 / Collective", :anima, pos, "R/T", :axis)
     ]
 
   defp repulsor(%{repulsor_units: []}), do: []
@@ -85,28 +85,32 @@ defmodule VoxelRegion.Vehicle.ControlCompiler do
       )
     ]
 
-  defp switches(cells) do
+  # 频道与甲板格心保持不变，魔导艇的左右控阵只分配灵炁。
+  defp drive_domain(%{kind: kind}) when kind in [:mass_repulsor, :quad_rotor], do: :anima
+  defp drive_domain(_), do: :electric
+
+  defp switches(%{cells: cells} = spec) do
     for %{role: role, pos: {x, y, z}} <- cells, role in [:switch_port, :switch_starboard] do
       pos = {x + 0.5, y + 0.5, z + 0.5}
 
       case role do
         :switch_port ->
-          channel(:port_switch, "左闸 / Port", :electric, pos, "G", :toggle)
+          channel(:port_switch, "左舷 / Port", drive_domain(spec), pos, "G", :toggle)
 
         :switch_starboard ->
-          channel(:starboard_switch, "右闸 / Starboard", :electric, pos, "H", :toggle)
+          channel(:starboard_switch, "右舷 / Starboard", drive_domain(spec), pos, "H", :toggle)
       end
     end
   end
 
   defp propulsion(%{thrusters: []}, _gain), do: []
 
-  defp propulsion(%{helm_pos: pos}, gain) do
+  defp propulsion(%{helm_pos: pos} = spec, gain) do
     throttle =
       channel(
         :throttle,
         "推进 / Throttle",
-        :electric,
+        drive_domain(spec),
         pos,
         "W/S",
         {:signed_axis, -0.5, 1.0, 0.0},
@@ -119,7 +123,7 @@ defmodule VoxelRegion.Vehicle.ControlCompiler do
         channel(
           :yaw_input,
           "转向 / Yaw",
-          :electric,
+          drive_domain(spec),
           pos,
           "A/D",
           {:signed_axis, -1.0, 1.0, 0.0},

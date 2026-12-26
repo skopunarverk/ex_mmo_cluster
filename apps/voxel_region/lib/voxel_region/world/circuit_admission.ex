@@ -2,15 +2,16 @@ defmodule VoxelRegion.World.CircuitAdmission do
   @moduledoc """
   玩家新增潜在连接的提交前接纳。空间图只由CircuitGraph构造；宏格、微格按显式人工来源各计1，
   附件按整件（同一出生ID的全部槽，无论面或线占多少槽）计1（用户2026-10-29决定）。
+  弱电工坊按连通分量限制人工单元，避免堆叠电池阵列拼出大功率。
   候选图不持久，不决定已有过程是否运行；天然导体只提供连通，不计数量，也不推断未记录的加工因果。
   """
   require Logger
   alias VoxelRegion.{Attachments, Circuit, Prefab, RefinedSlots, ThermalGeometry}
   alias VoxelRegion.World.{Canonical, CircuitGraph, Edits}
 
-  @default_limit 27
+  @default_limit 12
 
-  @doc "World构造时一次接纳有限人工单元上限；缺省来自本模块实测默认值。"
+  @doc "World构造时一次接纳有限人工单元上限；缺省来自本模块弱电上限。"
   def configure(opts) do
     limit = Keyword.get(opts, :circuit_component_limit,
       Application.get_env(:voxel_region, :circuit_component_limit, @default_limit))

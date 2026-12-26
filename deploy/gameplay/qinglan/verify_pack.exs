@@ -67,16 +67,16 @@ density_overrides = %{
   18 => 6800
 }
 
+electrical_overrides = %{
+  42 => VoxelRegion.Circuit.weak_battery(),
+  43 => %{"seebeck_v_per_k" => 0.01}
+}
+
 if System.argv() == ["--build"] do
   digest = "d895178a66784aba51c15da909ad6d6c0a546d1488f5923f6fb054318ad08199"
 
-  raw =
-    File.read!(
-      Path.expand(
-        "../../../../Voxim/Content/Voxel/Properties/Playable/Published/#{digest}.json",
-        __DIR__
-      )
-    )
+  root = System.get_env("VOXIM_ROOT") || Path.expand("../../../../Voxim", __DIR__)
+  raw = File.read!(Path.join(root, "Content/Voxel/Properties/Playable/Published/#{digest}.json"))
 
   ^digest = sha.(raw)
 
@@ -89,6 +89,8 @@ if System.argv() == ["--build"] do
             {hp, defn} -> Map.merge(mat, %{"max_hp_per_macro" => hp, "defense" => defn})
             nil -> mat
           end
+
+        mat = Map.merge(mat, Map.get(electrical_overrides, mat["material_id"], %{}))
 
         case Map.get(density_overrides, mat["material_id"]) do
           nil -> mat
@@ -121,14 +123,10 @@ if System.argv() == ["--build"] do
       for(x <- [-1, 1], z <- -2..2, do: {{x, 1, z}, 19}) ++
       for x <- [-1, 1], z <- [-2, 2], do: {{x, 0, z}, 11}
 
-  for {{file, _, _}, macros} <- Enum.zip(roots, [forge, sluice]) do
+  for {{file, _, _, _, _}, macros} <- Enum.zip(roots, [forge, sluice]) do
     bytes = Prefab.encode(%{cells: [], macro_cells: macros, children: []})
     File.write!(Path.join(dir, file), DiskCodec.encode!(bytes))
   end
-
-  rows = for {file, name, _} <- roots, do: %{"file" => file, "name" => name}
-  fine_rows = for {file, name, _, _, _, _} <- fines, do: %{"file" => file, "name" => name}
-  File.write!(manifest, Jason.encode!(rows ++ fine_rows, pretty: true) <> "\n")
 end
 
 if System.argv() in [["--build"], ["--build-furnace"]] do
@@ -474,6 +472,10 @@ end
 
 props = VoxelRegion.Damage.load(path)
 ^ore_sense = props.tools[25]
+for {mid, expected} <- electrical_overrides do
+  ^expected = Map.take(props.materials[mid], Map.keys(expected))
+end
+
 true = Jason.decode!(props.raw_bytes)["items"] == MmoContracts.Items.default_raw_items()
 %{"action" => "ore.sort", "sluice_core_materials" => [49]} = props.tools[24]
 # 校验五档硬度与徒手→石镐→铜镐阶梯单调生效（金矿徒手 0 伤、石镐可敲、铜镐 5 击破）
@@ -498,8 +500,10 @@ true = props.materials[17]["density_kg_m3"] == 5200
 true = props.materials[18]["density_kg_m3"] == 6800
 true = props.materials[24]["density_kg_m3"] > 6800
 {:ok, catalog, system, published} = Catalog.open_with_roots(dir, nil)
-true = map_size(catalog) == length(roots) + length(fines)
-true = length(published) == length(roots) + length(fines)
+# 清单由作者维护，包含独立发布的精细叶与组合根，重建材料不重写清单。
+entries = Jason.decode!(File.read!(manifest))
+true = map_size(catalog) == length(entries)
+true = length(published) == length(entries)
 for {file, fine_name, expected_id, expected_counts, expected_bricks, expected_flags} <- fines do
   %{publisher: 0, id: ^expected_id, name: ^fine_name} = Enum.find(published, &(&1.id == expected_id))
   fine = Map.fetch!(catalog, expected_id)
@@ -532,7 +536,7 @@ end
 
 # 包摘要为按相对路径升序排列的 sha256sum 清单（含末尾 LF）的 SHA-256。
 files = [path, manifest | Path.wildcard(Path.join(dir, "*.vxpd"))]
-true = length(files) == length(roots) + length(fines) + 2
+true = length(files) == length(entries) + 2
 
 sums =
   for file <- Enum.sort(files), into: "" do
