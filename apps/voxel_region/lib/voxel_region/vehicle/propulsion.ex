@@ -258,7 +258,7 @@ defmodule VoxelRegion.Vehicle.Propulsion do
       max_thrust_n: 2 * thrust,
       port_rpm: port * scale * 1250.0,
       starboard_rpm: stbd * scale * 1250.0,
-      next_batt_j: 0.0,
+      next_batt_j: state.battery_stored_j,
       bus_v: 0.0,
       port_current_a: 0.0,
       starboard_current_a: 0.0,

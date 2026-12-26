@@ -491,6 +491,80 @@ defmodule VoxelRegion.VehicleAirshipTest do
     assert stk_landed.grounded == true
   end
 
+  test "混装魔导艇空转保留独立电池，推进也不借电" do
+    for id <- [:quad_rotor, :mass_repulsor] do
+      {:ok, spec} = Grid.by_id(id)
+      [stone | _] = Enum.filter(spec.cells, &(&1.role == :anima))
+
+      cells =
+        List.replace_at(spec.cells, Enum.find_index(spec.cells, &(&1 == stone)), %{
+          stone
+          | role: :battery,
+            material: 42
+        })
+
+      {:ok, mixed} = Grid.compile(%{spec | cells: cells})
+      state = Propulsion.new(mixed)
+
+      for controls <- [%ControlInput{}, %ControlInput{throttle: 1.0, switch_closed: true}] do
+        {next, e} = Propulsion.step(state, controls, %{})
+        assert e.battery_capacity_j == 500_000
+        assert e.battery_remaining_j == e.battery_capacity_j
+        assert next.ledger.battery_spent_mj == 0
+      end
+    end
+  end
+
+  test "单拍轻推缺少 15 J 后，亚毫焦回补逐拍累计并在目录吸附时回满" do
+    {:ok, spec} = Grid.quad_rotor_skiff()
+    sim = Simulator.step(Simulator.new(spec), %ControlInput{switch_closed: true, throttle: 0.015})
+    assert sim.state.ledger.anima_propulsion_mj == 15_000
+    partial = Simulator.step_many(sim, 300, %ControlInput{}, %{})
+    assert partial.state.ledger.anima_recovered_mj > 0
+    assert partial.state.ledger.anima_recovered_mj < 15_000
+    assert_anima(partial)
+    full = Simulator.step_many(partial, 7800, %ControlInput{}, %{})
+    assert full.state.repulsor.balance_mj == full.state.repulsor.capacity_mj
+    assert full.state.ledger.anima_recovered_mj == 15_000
+    assert_anima(full)
+  end
+
+  test "不足负势解除储备的非法银行不能负扣款" do
+    bank = Repulsor.new(1)
+
+    assert_raise ArgumentError, fn ->
+      Repulsor.propel(%{bank | reserves_mj: %{corner: bank.capacity_mj + 1}}, 1 / 60, 1)
+    end
+  end
+
+  test "双机停转即停扣，无聚灵石无升力，低余额时升力与侧推共享降额" do
+    c = %ControlInput{burner_lit: true, burner_open: 1.0, switch_closed: true, throttle: 1.0}
+
+    for id <- [:quad_rotor, :interceptor] do
+      {:ok, spec} = Grid.by_id(id)
+      {powered, e} = Propulsion.step(Propulsion.new(spec), c, %{})
+      assert e.buoyancy_n > e.weight_n
+      assert powered.ledger.anima_propulsion_mj > 0
+      {off, stopped} = Propulsion.step(powered, %ControlInput{}, %{})
+      assert stopped.buoyancy_n == 0 and stopped.anima_propulsion_w == 0
+      assert off.ledger.anima_propulsion_mj == powered.ledger.anima_propulsion_mj
+
+      cells = Enum.reject(spec.cells, &(&1.role == :anima))
+      {:ok, empty} = Grid.compile(%{spec | cells: cells})
+      {dry, idle} = Propulsion.step(Propulsion.new(empty), c, %{})
+      assert idle.buoyancy_n == 0 and idle.actual_thrust_n == 0
+      assert dry.ledger.anima_propulsion_mj == 0
+
+      stone = Enum.find(spec.cells, &(&1.role == :anima))
+      {:ok, small} = Grid.compile(%{spec | cells: [stone | cells]})
+      {spent, low} = Propulsion.step(Propulsion.new(small), c, %{dt_s: 4.0})
+      assert spent.ledger.anima_propulsion_mj == 1_000_000_000
+      assert low.anima_remaining_j == 0
+      assert_in_delta low.actual_thrust_n / e.actual_thrust_n, 250 / 510, 1.0e-8
+      assert_in_delta low.buoyancy_n / e.buoyancy_n, (250 / 510) ** (2 / 3), 1.0e-8
+    end
+  end
+
   test "三款魔导艇只用聚灵石，双侧推进可独立切断且回补、推进和托举同账" do
     for id <- [:quad_rotor, :interceptor, :mass_repulsor] do
       {:ok, spec} = Grid.by_id(id)
@@ -543,7 +617,7 @@ defmodule VoxelRegion.VehicleAirshipTest do
     sim = Simulator.new(spec, origin: {0.0, 2.0, 0.0}, ground_y_m: 2.0, ambient_temp_k: 293.15)
     env = %{ambient_temp_k: 293.15, wind_vec_mps: {0.0, 0.0, 0.0}, wind_gust_mps: 0.0}
 
-    # 1. 打开涵道旋翼（burner_lit=true, burner_open=0.9）+ 双侧推进器：零预热直接起飞，且升力电流 > 0 A
+    # 1. 打开涵道旋翼（burner_lit=true, burner_open=0.9）+ 双侧推进器：零预热直接起飞，且由灵炁供能
     sim_air =
       Simulator.step_many(
         sim,

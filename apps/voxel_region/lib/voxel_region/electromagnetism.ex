@@ -17,7 +17,7 @@ defmodule VoxelRegion.Electromagnetism do
   # 增强型体素磁轨等效电感梯度（H/m）
   @rail_inductance_h_per_m 5.0e-3
   # 电磁加速效率（动能 / 总消耗电能），余下进入电弧与轨道损耗
-  @em_efficiency 0.85
+  @em_efficiency_pct 85
   # 弹丸安全速度上限（m/s）
   @max_speed_mps 300.0
   # 工坊轨道炮最小有效出膛速度（m/s）
@@ -29,7 +29,7 @@ defmodule VoxelRegion.Electromagnetism do
   # 有效并行加速导轨长度上限（m）
   @workshop_dc_max_rail_length_m 2.5
   @workshop_dc_max_speed_mps 75.0
-  @workshop_dc_efficiency 0.55
+  @workshop_dc_efficiency_pct 55
   # 电源侧最小并行导轨延伸微格数（2 微格 = 0.25 m）
   @min_back_rail_micros 2
   # 单侧导轨跟踪步数上限，避免异常环路无界递归
@@ -39,7 +39,7 @@ defmodule VoxelRegion.Electromagnetism do
   def workshop_dc_max_speed_mps, do: @workshop_dc_max_speed_mps
 
   @doc "工坊直流轨道炮的动能转换效率。"
-  def workshop_dc_efficiency, do: @workshop_dc_efficiency
+  def workshop_dc_efficiency, do: @workshop_dc_efficiency_pct / 100
 
   @doc "工坊直流轨道炮的有效轨长上限（m）。"
   def workshop_dc_max_rail_length_m, do: @workshop_dc_max_rail_length_m
@@ -50,7 +50,7 @@ defmodule VoxelRegion.Electromagnetism do
 
   @doc "电磁加速转换效率 η_em。"
   @spec em_efficiency() :: float()
-  def em_efficiency, do: @em_efficiency
+  def em_efficiency, do: @em_efficiency_pct / 100
 
   @doc "电磁弹丸安全速度上限（m/s）。"
   @spec max_speed_mps() :: float()
@@ -96,31 +96,31 @@ defmodule VoxelRegion.Electromagnetism do
       v0_mps,
       current_a,
       rail_length_m,
-      available_energy_j,
+      budget_mj(available_energy_j),
       @max_speed_mps,
-      @em_efficiency
+      @em_efficiency_pct
     )
   end
+
+  defp budget_mj(:infinity), do: :infinity
+  defp budget_mj(j) when is_number(j) and j > 0, do: floor(j * 1000)
+  defp budget_mj(_), do: 0
 
   defp accelerate(
          mass_g,
          v0_mps,
          current_a,
          rail_length_m,
-         available_energy_j,
+         avail_mj,
          max_speed,
-         efficiency
+         pct
        )
        when is_number(mass_g) and mass_g > 0 and is_number(v0_mps) and v0_mps >= 0 and
               is_number(current_a) and current_a > 0 and is_number(rail_length_m) and
               rail_length_m > 0 do
     v0 = v0_mps * 1.0
 
-    avail_ok? =
-      available_energy_j == :infinity or
-        (is_number(available_energy_j) and available_energy_j > 0.0)
-
-    if v0 >= max_speed or not avail_ok? do
+    if v0 >= max_speed or avail_mj == 0 do
       %{v_final_mps: v0, added_kinetic_mj: 0, total_cost_mj: 0, arc_loss_mj: 0}
     else
       m_kg = mass_g / 1000.0
@@ -129,28 +129,16 @@ defmodule VoxelRegion.Electromagnetism do
       e_cap_speed_j = max(e_max_j - e0_j, 0.0)
       e_want_j = 0.5 * @rail_inductance_h_per_m * current_a * current_a * rail_length_m
 
-      e_cap_avail_j =
-        case available_energy_j do
-          :infinity -> e_want_j
-          avail -> max(avail * efficiency, 0.0)
+      wanted_mj = round(min(e_want_j, e_cap_speed_j) * 1000)
+
+      # 正数按最近整数定价，半数进位。可付条件为 200 × 动能 < (2 × 预算 + 1) × 效率百分数。
+      added_kinetic_mj =
+        case avail_mj do
+          :infinity -> wanted_mj
+          budget -> min(wanted_mj, div((2 * budget + 1) * pct - 1, 200))
         end
 
-      e_kin_add_j = min(e_want_j, min(e_cap_speed_j, e_cap_avail_j))
-      raw_added_mj = max(round(e_kin_add_j * 1000.0), 0)
-      raw_total_mj = max(round(raw_added_mj / efficiency), raw_added_mj)
-
-      {added_kinetic_mj, total_cost_mj} =
-        case available_energy_j do
-          :infinity ->
-            {raw_added_mj, raw_total_mj}
-
-          avail ->
-            avail_mj = max(floor(avail * 1000.0), 0)
-            capped_total = min(raw_total_mj, avail_mj)
-            capped_added = min(raw_added_mj, capped_total)
-            {capped_added, capped_total}
-        end
-
+      total_cost_mj = div(200 * added_kinetic_mj + pct, 2 * pct)
       arc_loss_mj = total_cost_mj - added_kinetic_mj
       e_final_j = e0_j + added_kinetic_mj / 1000.0
       v_final_mps = min(max_speed, :math.sqrt(2.0 * e_final_j / m_kg))
@@ -194,13 +182,20 @@ defmodule VoxelRegion.Electromagnetism do
       networks = Map.get(plan, :solid_networks)
       sources = Map.get(plan, :sources, %{})
 
-      # 记录每块参与供电的蓄能石当前剩余可用储能（J），多电枢共享时按确定序递减，防止透支。
+      # 记录每块参与供电的蓄能石当前剩余可用储能（整数 mJ），多电枢共享时按确定序递减，防止透支。
       battery_pool =
         for {key, view} <- sources,
             Circuit.battery?(catalog.materials[view.target.material]),
-            view.stored_j > 0.0,
+            available = budget_mj(view.stored_j),
+            available > 0,
             into: %{},
-            do: {key, %{target: view.target, stored_j: view.stored_j}}
+            do:
+              {key,
+               %{
+                 target: view.target,
+                 stored_mj: available,
+                 fraction_j: view.stored_j - available / 1000
+               }}
 
       # 候选电枢按行键序排列，保证并发多炮结算次序完全确定（AGENTS §2.2）。
       candidates =
@@ -299,9 +294,9 @@ defmodule VoxelRegion.Electromagnetism do
 
       cfg ->
         battery_keys = connected_battery_keys(ak, adj, networks, pool)
-        avail_j = Enum.reduce(battery_keys, 0.0, fn bk, sum -> sum + pool[bk].stored_j end)
+        avail_mj = Enum.sum_by(battery_keys, &pool[&1].stored_mj)
 
-        if avail_j <= 0.0 do
+        if avail_mj == 0 do
           nil
         else
           em =
@@ -310,14 +305,14 @@ defmodule VoxelRegion.Electromagnetism do
               0.0,
               cfg.i_arm,
               cfg.rail_length_m,
-              avail_j,
+              avail_mj,
               @workshop_dc_max_speed_mps,
-              @workshop_dc_efficiency
+              @workshop_dc_efficiency_pct
             )
 
           if em.v_final_mps >= @min_launch_speed_mps and em.total_cost_mj > 0 do
-            cost_j = em.total_cost_mj / 1000.0
-            {allocations, next_pool} = allocate_battery_cost(battery_keys, pool, cost_j)
+            {allocations, next_pool} =
+              allocate_battery_cost(battery_keys, pool, avail_mj, em.total_cost_mj)
 
             launch = %{
               armature: armature,
@@ -532,7 +527,7 @@ defmodule VoxelRegion.Electromagnetism do
       net_id ->
         pool
         |> Map.keys()
-        |> Enum.filter(&(Map.get(networks, &1) == net_id and pool[&1].stored_j > 0.0))
+        |> Enum.filter(&(Map.get(networks, &1) == net_id and pool[&1].stored_mj > 0))
         |> Enum.sort()
     end
   end
@@ -546,14 +541,14 @@ defmodule VoxelRegion.Electromagnetism do
     found =
       pool
       |> Map.keys()
-      |> Enum.filter(&(MapSet.member?(reached, &1) and pool[&1].stored_j > 0.0))
+      |> Enum.filter(&(MapSet.member?(reached, &1) and pool[&1].stored_mj > 0))
       |> Enum.sort()
 
     if found != [] do
       found
     else
       # 若蓄能石经附件导线接入且调用方未传 solid_networks，兜底取当前求解网络里全部有余量蓄能石。
-      pool |> Map.keys() |> Enum.filter(&(pool[&1].stored_j > 0.0)) |> Enum.sort()
+      pool |> Map.keys() |> Enum.filter(&(pool[&1].stored_mj > 0)) |> Enum.sort()
     end
   end
 
@@ -571,38 +566,29 @@ defmodule VoxelRegion.Electromagnetism do
     bfs_solid_component(rest ++ neighbors, next_visited, adj)
   end
 
-  # 按各蓄能石当前剩余储能占比扣减本次发射消耗（J），末格补齐浮点尾差以保证总额精确。
-  defp allocate_battery_cost(battery_keys, pool, cost_j) do
-    total_avail = Enum.reduce(battery_keys, 0.0, fn bk, sum -> sum + pool[bk].stored_j end)
-
-    {allocs, next_pool, _rem} =
-      battery_keys
-      |> Enum.with_index(1)
-      |> Enum.reduce({[], pool, cost_j}, fn {bk, idx}, {acc, p, remaining} ->
-        avail = p[bk].stored_j
-
-        take =
-          if idx == length(battery_keys) do
-            min(avail, max(remaining, 0.0))
-          else
-            min(avail, max(cost_j * (avail / total_avail), 0.0))
-          end
-
-        left = max(avail - take, 0.0)
-        next_p = put_in(p[bk].stored_j, left)
+  # 按累积份额取整再做差，每格都不透支，分配总额精确等于本次整数报价。
+  # 不足一毫焦的余额留在原电池，只在输出焦耳视图时合回。
+  defp allocate_battery_cost(keys, pool, total, cost) do
+    {allocs, {next_pool, _, _}} =
+      Enum.map_reduce(keys, {pool, 0, 0}, fn key, {p, prefix, assigned} ->
+        cell = p[key]
+        prefix = prefix + cell.stored_mj
+        cumulative = div(cost * prefix, total)
+        take = cumulative - assigned
+        left = cell.stored_mj - take
 
         entry = %{
-          key: bk,
-          damage_key: Damage.key(p[bk].target),
-          target: p[bk].target,
-          deducted_j: take,
-          stored_j: left
+          key: key,
+          damage_key: Damage.key(cell.target),
+          target: cell.target,
+          deducted_j: take / 1000,
+          stored_j: left / 1000 + cell.fraction_j
         }
 
-        {[entry | acc], next_p, max(remaining - take, 0.0)}
+        {entry, {put_in(p[key].stored_mj, left), prefix, cumulative}}
       end)
 
-    {Enum.reverse(allocs), next_pool}
+    {allocs, next_pool}
   end
 
   defp micro_center({mx, my, mz}),

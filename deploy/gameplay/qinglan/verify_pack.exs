@@ -10,9 +10,11 @@ sha = fn bytes -> hex.(:crypto.hash(:sha256, bytes)) end
 
 furnace = "stone_smelting_furnace.vxpd"
 
+forge_file = "stone_hearth_forge.vxpd"
+sluice_file = "ore_wash_sluice.vxpd"
 roots = [
-  {"stone_hearth_forge.vxpd", "石砌熔炼锻炉", 24, 1, 0},
-  {"ore_wash_sluice.vxpd", "简易洗矿溜槽", 49, 1, 0},
+  {forge_file, "石砌熔炼锻炉", 24, 1, 0},
+  {sluice_file, "简易洗矿溜槽", 49, 1, 0},
   {furnace, "石砌熔炼锻炉（作业版）", 24, 1, 0},
   {"dag_sub_chamfer_pillar.vxpd", "奇观构件·精琢倒角石木立柱", 49, 1, 0},
   {"dag_sub_fluted_marble_pillar.vxpd", "奇观构件·鎏金凹槽石雕立柱", 47, 1, 0},
@@ -23,7 +25,10 @@ roots = [
   {"dag_mod_grand_stairway.vxpd", "奇观模块·四级礼仪大阶梯组", 46, 2, 4},
   {"dag_mod_cloister_wing.vxpd", "奇观模块·哥特彩窗回廊翼楼", 47, 4, 4},
   {"dag_mod_spire_tower.vxpd", "奇观模块·飞扶壁彩窗钟楼高塔", 48, 3, 4},
-  {"dag_wonder_celestial_sanctum.vxpd", "星穹回廊大圣堂奇观", 51, 8, 8}
+  {"dag_wonder_celestial_sanctum.vxpd", "星穹回廊大圣堂奇观", 51, 8, 8},
+  {"dag_guild_scholar_desk_set.vxpd", "行会学者雕花书案与星晶沙漏组", 49, 2, 1},
+  {"dag_royal_griffin_statue.vxpd", "皇家狮鹫纹章守卫整像", :children_only, 3, 2},
+  {"dag_astral_belfry_shrine.vxpd", "星盘玫瑰钟亭整座圣殿", :children_only, 9, 26}
 ]
 
 fines = [
@@ -41,9 +46,25 @@ fines = [
   {"fine64_alchemist_lectern.vxpd", "炼金星象典籍台", Prefab.Fine.belfry_id("fine64_alchemist_lectern.vxpd"), %{18 => 735, 47 => 871, 48 => 882, 49 => 3020, 91 => 300}, 82, 1},
   {"fine64_equatorial_sundial.vxpd", "赤道日晷罗盘石座", Prefab.Fine.belfry_id("fine64_equatorial_sundial.vxpd"), %{10 => 3904, 12 => 1196, 18 => 1056, 47 => 8472, 48 => 10142, 91 => 88}, 138, 0},
   {"fine64_griffin_pedestal.vxpd", "狮鹫纹章守卫雕像·基座", Prefab.Fine.belfry_id("fine64_griffin_pedestal.vxpd"), %{10 => 7638, 12 => 27350, 18 => 976, 46 => 16656, 47 => 31992, 48 => 17854, 91 => 60}, 302, 0},
-  {"fine64_griffin_statue.vxpd", "狮鹫纹章守卫雕像·展翼身", Prefab.Fine.belfry_id("fine64_griffin_statue.vxpd"), %{10 => 6498, 12 => 2920, 18 => 2930, 47 => 19548, 48 => 1034, 91 => 114}, 206, 0}
+  {"fine64_griffin_statue.vxpd", "狮鹫纹章守卫雕像·展翼身", Prefab.Fine.belfry_id("fine64_griffin_statue.vxpd"), %{10 => 6498, 12 => 2920, 18 => 2930, 47 => 19548, 48 => 1034, 91 => 114}, 206, 0},
+  {"fine64_guild_astrolabe_chalice.vxpd", "行会浑天星晶沙漏爵", Prefab.Fine.belfry_id("fine64_guild_astrolabe_chalice.vxpd"), %{18 => 1825, 47 => 824, 48 => 1020, 91 => 1720}, 50, 0}
 ]
 ore_sense = VoxelRegion.World.Items.starter_prospect_tool()
+push = %{
+  "action" => "damage.impact.push",
+  "aim_max_deg" => 60,
+  "area_offset_m" => 1.1,
+  "area_radius_m" => 0.95,
+  "body_impact" => %{"contact_kind" => "blunt", "energy_j" => 380.0, "impulse_ns" => 165.0},
+  "display_name" => "空手推击",
+  "id" => "damage.impact.push",
+  "interval_seconds" => 0.45,
+  "power" => 30,
+  "range_macro" => 2.2,
+  "target_mode" => "object",
+  "tool_id" => 26
+}
+push_tag = Map.take(push, ["id", "display_name"])
 
 # 清岚五档采掘硬度与血量表（严格复用既有 max(0, power - defense) * multiplier 权威公式，不改冻结基础目录与线协议）。
 mining_tiers = %{
@@ -99,7 +120,10 @@ if System.argv() == ["--build"] do
       end)
     end)
     |> Map.put("items", MmoContracts.Items.default_raw_items())
-    |> Map.update!("tags", &(&1 ++ [Map.take(ore_sense, ["id", "display_name"])]))
+    |> Map.update!("tags", fn tags ->
+      # 基础标签按 ID 排列，保留清岚追加的地脉透视在末尾。
+      Enum.sort_by([push_tag | tags], & &1["id"]) ++ [Map.take(ore_sense, ["id", "display_name"])]
+    end)
     |> Map.update!("tools", fn tools ->
       Enum.map(tools, fn
         %{"tool_id" => 24, "action" => "ore.sort"} = tool ->
@@ -107,7 +131,7 @@ if System.argv() == ["--build"] do
 
         tool ->
           tool
-      end) ++ [ore_sense]
+      end) ++ [ore_sense, push]
     end)
 
   File.write!(path, Jason.encode!(data))
@@ -123,7 +147,7 @@ if System.argv() == ["--build"] do
       for(x <- [-1, 1], z <- -2..2, do: {{x, 1, z}, 19}) ++
       for x <- [-1, 1], z <- [-2, 2], do: {{x, 0, z}, 11}
 
-  for {{file, _, _, _, _}, macros} <- Enum.zip(roots, [forge, sluice]) do
+  for {file, macros} <- [{forge_file, forge}, {sluice_file, sluice}] do
     bytes = Prefab.encode(%{cells: [], macro_cells: macros, children: []})
     File.write!(Path.join(dir, file), DiskCodec.encode!(bytes))
   end
@@ -472,11 +496,14 @@ end
 
 props = VoxelRegion.Damage.load(path)
 ^ore_sense = props.tools[25]
+^push = props.tools[26]
+raw = Jason.decode!(props.raw_bytes)
+true = push_tag in raw["tags"]
 for {mid, expected} <- electrical_overrides do
   ^expected = Map.take(props.materials[mid], Map.keys(expected))
 end
 
-true = Jason.decode!(props.raw_bytes)["items"] == MmoContracts.Items.default_raw_items()
+true = raw["items"] == MmoContracts.Items.default_raw_items()
 %{"action" => "ore.sort", "sluice_core_materials" => [49]} = props.tools[24]
 # 校验五档硬度与徒手→石镐→铜镐阶梯单调生效（金矿徒手 0 伤、石镐可敲、铜镐 5 击破）
 for {mid, {hp, defn}} <- mining_tiers do
@@ -501,13 +528,14 @@ true = props.materials[18]["density_kg_m3"] == 6800
 true = props.materials[24]["density_kg_m3"] > 6800
 {:ok, catalog, system, published} = Catalog.open_with_roots(dir, nil)
 # 清单由作者维护，包含独立发布的精细叶与组合根，重建材料不重写清单。
-entries = Jason.decode!(File.read!(manifest))
-true = map_size(catalog) == length(entries)
-true = length(published) == length(entries)
+expected_files = Enum.sort(Enum.map(roots ++ fines, &elem(&1, 0)))
+by_file = Map.new(published, fn root -> {Path.basename(Map.fetch!(catalog, root.id).source), root} end)
+^expected_files = Enum.sort(Map.keys(by_file))
+true = map_size(catalog) == length(expected_files)
+true = length(published) == length(expected_files)
 for {file, fine_name, expected_id, expected_counts, expected_bricks, expected_flags} <- fines do
-  %{publisher: 0, id: ^expected_id, name: ^fine_name} = Enum.find(published, &(&1.id == expected_id))
+  %{publisher: 0, id: ^expected_id, name: ^fine_name} = Map.fetch!(by_file, file)
   fine = Map.fetch!(catalog, expected_id)
-  true = Path.basename(fine.source) == file
   %{flags: ^expected_flags, counts: ^expected_counts, representatives: reps} = fine.summary.fine
   ^expected_bricks = length(reps)
   {:ok, fine_bytes} = Catalog.read(fine)
@@ -520,23 +548,25 @@ for {file, fine_name, expected_id, expected_counts, expected_bricks, expected_fl
 end
 true = system == MapSet.new(published, & &1.id)
 
-for {{file, name, core, expected_closure, expected_children}, root} <- Enum.zip(roots, published) do
-  %{id: id, name: ^name, publisher: 0} = root
+for {file, name, core, expected_closure, expected_children} <- roots do
+  %{id: id, name: ^name, publisher: 0} = Map.fetch!(by_file, file)
   descriptor = Map.fetch!(catalog, id)
-  true = Path.basename(descriptor.source) == file
   {:ok, closure_ids} = Catalog.closure(catalog, [id])
   ^expected_closure = length(closure_ids)
   true = id in closure_ids
   {:ok, bytes} = Catalog.read(descriptor)
   {:ok, %{children: children, cells: micros, macro_cells: macros}} = Prefab.decode(bytes)
   ^expected_children = length(children)
-  true = Enum.any?(macros ++ micros, fn {_, m} -> m == core end)
+  case core do
+    :children_only -> [] = macros ++ micros
+    material -> true = Enum.any?(macros ++ micros, fn {_, m} -> m == material end)
+  end
   IO.puts("VXPD #{file} #{hex.(id)} closure=#{expected_closure} children=#{expected_children}")
 end
 
 # 包摘要为按相对路径升序排列的 sha256sum 清单（含末尾 LF）的 SHA-256。
 files = [path, manifest | Path.wildcard(Path.join(dir, "*.vxpd"))]
-true = length(files) == length(entries) + 2
+true = length(files) == length(expected_files) + 2
 
 sums =
   for file <- Enum.sort(files), into: "" do

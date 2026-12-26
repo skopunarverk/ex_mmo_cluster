@@ -4,16 +4,16 @@ defmodule VoxelRegion.ElectromagnetismTest do
   1. `VoxelRegion.Electromagnetism` 纯物理加速公式、速度/电池双上限截断与整数 mJ 守恒；
   2. `Circuit.plan/3` + `Electromagnetism.detect_launches/4` U 型回路涌现检测及多项负对照；
   3. 路线 B（体素工坊直流轨道炮）：真实 `VoxelRegion.World` 中蓄能石阵列 + 铜母线 + 开关 + 平行铜微格导轨 + 铜微格电枢，
-     闭合开关 → 热提交涌现发射（电枢微格出膛删除、导轨保留、蓄能石扣能、生成 `caster: 0` 世界弹丸）→ 高速连续击穿多层石墙并在阻停墙爆发，
+     闭合开关 → 热提交涌现发射（电枢微格出膛删除、导轨保留、蓄能石扣能、生成 `caster: 0` 世界弹丸）→ 首层石板阻停，
      并验证飞行中冷重启安全散解、不占用玩家魔法配额；
-  4. 路线 C（魔法 `cpl.conduct` 硬币超电磁炮）：正式发布目录 v6 开放 `cpl.conduct`（index 25）与第 25 号预设 `railgun_coin`（“超电磁炮”），
+  4. 路线 C（魔法 `cpl.conduct` 硬币超电磁炮）：正式发布目录 v7 开放 `cpl.conduct`（index 25）与第 25 号预设 `railgun_coin`（“超电磁炮”），
      经真实取能、报价、施放入口发射 ~245 m/s 超高速弹丸，连续击穿 2 层完整 1 m 满血石宏格墙并在第 3 层石墙终态爆发，全程整数 mJ 能量账精确闭合。
   """
   use ExUnit.Case, async: false
   @moduletag :t0
 
   alias MmoContracts.Voxel.Codec
-  alias VoxelRegion.{Electromagnetism, OverlayLog, Prefab, World}
+  alias VoxelRegion.{Circuit, Damage, Electromagnetism, OverlayLog, Prefab, World}
   alias VoxelRegion.Magic.{Catalog, Cost, Program}
   alias VoxelRegion.World.Structures
   alias VoxelRegion.TestSupport.{Actor, Log, Source}
@@ -120,38 +120,12 @@ defmodule VoxelRegion.ElectromagnetismTest do
       block_muzzle? = Keyword.get(opts, :block_muzzle, false)
 
       # 平行铜微格导轨沿 +X（x = 0..rail_micros），分别在 z = 0 与 z = 2，电枢在 {rail_micros, 0, 1}
-      rail_neg = for x <- 0..rail_micros, do: micro_target({x, 0, 0})
-      rail_pos = for x <- 0..rail_micros, do: micro_target({x, 0, 2})
-      armature = micro_target({rail_micros, 0, 1})
+      y = Keyword.get(opts, :y, 0)
+      rail_neg = for x <- 0..rail_micros, do: micro_target({x, y, 0})
+      rail_pos = for x <- 0..rail_micros, do: micro_target({x, y, 2})
+      armature = micro_target({rail_micros, y, 1})
 
-      # 在电源端 x = 0 下方放置足够强蓄能石（用宏格 42 提供高电压低内阻）
-      b_neg = %{
-        micro: {-8, 0, 0},
-        granularity: 0,
-        material: @battery,
-        owner: {0, 0},
-        incarnation: 1
-      }
-
-      c_top = %{
-        micro: {-8, 8, 0},
-        granularity: 0,
-        material: @copper,
-        owner: {0, 0},
-        incarnation: 1
-      }
-
-      c_bot = %{
-        micro: {-8, -8, 0},
-        granularity: 0,
-        material: @copper,
-        owner: {0, 0},
-        incarnation: 1
-      }
-
-      _ = {b_neg, c_top, c_bot}
-
-      # 直接用实测支路电流表构造 plan，独立验证 detect_launches 几何与能量规则
+      # 仅为几何和定价构造电流。分层放置可让多门炮共享同一测试电源。
       arm_key = VoxelRegion.ThermalGeometry.key(armature)
       r_neg_keys = Enum.map(rail_neg, &{&1, VoxelRegion.ThermalGeometry.key(&1)})
       r_pos_keys = Enum.map(rail_pos, &{&1, VoxelRegion.ThermalGeometry.key(&1)})
@@ -199,7 +173,7 @@ defmodule VoxelRegion.ElectromagnetismTest do
 
       blocker_edges =
         if block_muzzle? do
-          blocker = micro_target({rail_micros + 1, 0, 1})
+          blocker = micro_target({rail_micros + 1, y, 1})
           bk = VoxelRegion.ThermalGeometry.key(blocker)
 
           [
@@ -240,6 +214,88 @@ defmodule VoxelRegion.ElectromagnetismTest do
       }
 
       {plan, armature}
+    end
+
+    test "40 m/s 门槛需要完整的 727273 mJ，少一毫焦不得发射" do
+      {short, _} = u_loop_contacts(15, battery_j: 727.272)
+      assert Electromagnetism.detect_launches(short, [], %{}, circuit_catalog()) == []
+      {exact, _} = u_loop_contacts(15, battery_j: 727.273)
+
+      assert [%{speed_mps: 40.0, kinetic_mj: 400_000, total_cost_mj: 727_273}] =
+               Electromagnetism.detect_launches(exact, [], %{}, circuit_catalog())
+    end
+
+    test "两炮共用单源按整数毫焦逐次结算，第二炮不得透支" do
+      {other, _} = u_loop_contacts(15, y: 2)
+
+      for {energy, costs} <- [{3284.090, [2_556_818]}, {3284.091, [2_556_818, 727_273]}] do
+        {one, _} = u_loop_contacts(15, battery_j: energy)
+
+        plan = %{
+          one
+          | solid_currents: other.solid_currents ++ one.solid_currents,
+            solid_networks: Map.merge(one.solid_networks, other.solid_networks)
+        }
+
+        launches = Electromagnetism.detect_launches(plan, [], %{}, circuit_catalog())
+        assert Enum.map(launches, & &1.total_cost_mj) == costs
+
+        for shot <- launches do
+          assert shot.total_cost_mj == round(shot.kinetic_mj / 0.55)
+          assert shot.total_cost_mj == shot.kinetic_mj + shot.arc_loss_mj
+          assert [src] = shot.sources
+          assert src.deducted_j == shot.total_cost_mj / 1000
+        end
+      end
+    end
+
+    test "多电池按毫焦分摊，不能动用各格的小数余量" do
+      {plan, _} = u_loop_contacts(15, battery_j: 500.0005)
+      [{_, source}] = Map.to_list(plan.sources)
+      second = %{source.target | micro: {8, -8, 0}}
+      key = VoxelRegion.ThermalGeometry.key(second)
+
+      shared = %{
+        plan
+        | sources: Map.put(plan.sources, key, %{source | target: second, stored_j: 227.2735}),
+          solid_networks: Map.put(plan.solid_networks, key, 0)
+      }
+
+      assert [%{sources: [a, b], total_cost_mj: 727_273}] =
+               Electromagnetism.detect_launches(shared, [], %{}, circuit_catalog())
+
+      assert [a.deducted_j, b.deducted_j] == [500.0, 227.273]
+      assert_in_delta a.stored_j, 0.0005, 1.0e-10
+      assert_in_delta b.stored_j, 0.0005, 1.0e-10
+    end
+
+    test "清岚弱电微格 U 形闭路即使不滤除低功率，也达不到发射电流" do
+      cat = Damage.load(Path.expand("../../../deploy/gameplay/qinglan/properties.json", __DIR__))
+
+      assert %{
+               "battery_volts_per_m" => 6,
+               "electrical_conductivity" => 4,
+               "battery_energy_per_macro_j" => 500_000
+             } = cat.materials[42]
+
+      assert cat.materials[43]["seebeck_v_per_k"] == 0.01
+      battery = micro_target({0, 1, 0}, @battery)
+      arm = micro_target({3, 1, 0})
+
+      loop =
+        [battery] ++
+          Enum.map(0..3, &micro_target({&1, 2, 0})) ++
+          [arm] ++
+          Enum.map(3..0//-1, &micro_target({&1, 0, 0})) ++ [battery]
+
+      contacts = for [a, b] <- Enum.chunk_every(loop, 2, 1, :discard), do: {a, b, 1 / 64}
+      damage = %{Damage.key(battery) => Map.put(battery, :stored_j, 500_000 / 512)}
+      env = %{"ambient_kelvin" => 293.15, "circuit_min_power_w" => 0.0}
+      plan = Circuit.plan(Circuit.prepare(%{}, damage, cat, 0.5, env), %{}, contacts)
+      edge = Enum.find(plan.solid_currents, &(&1.b == arm))
+      assert_in_delta abs(edge.current_a), 0.375, 0.0001
+      assert abs(edge.current_a) < Electromagnetism.min_armature_current_a()
+      assert Electromagnetism.detect_launches(plan, contacts, damage, cat) == []
     end
 
     test "标准 U 型轨道炮正例涌现发射，并满足全部速度/方向/整数能量不变量" do
@@ -593,7 +649,7 @@ defmodule VoxelRegion.ElectromagnetismTest do
     assert vx == 75.0 and abs(vy) < 1.0e-6 and abs(vz) < 1.0e-6
     assert entry.structure.kinetic_mj == 1_406_250
 
-    # 6b. 炮口事务下发了 live 1 结构记录与机械撞击爆发，且可经 Hello 65 Codec 往返编码
+    # 6b. 炮口事务下发了 live 1 结构记录与机械撞击爆发，且可经 Hello 78 Codec 往返编码
     assert Enum.any?(launch_txns, fn txn ->
              match?(
                %{^sid => %{caster: 0, live: 1, proto_id: @copper}},

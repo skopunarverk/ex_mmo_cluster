@@ -284,7 +284,7 @@ defmodule VoxelRegion.Vehicle.Grid do
       id: "aether_interceptor_v1",
       name: "银翼·星穹魔导截击机",
       kind: :quad_rotor,
-      powertrain_summary: "Twin Ducted Arcane Turbines + Dual Vector Thrusters",
+      powertrain_summary: "Quad Ducted Arcane Turbines + Dual Vector Thrusters",
       deck_bounds: {{-1.5, -0.6}, {4.0, 0.6}},
       helm_pos: {3.0, 1.0, 0.0},
       max_pitch_rad: 0.55,

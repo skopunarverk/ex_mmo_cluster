@@ -27,7 +27,15 @@ defmodule VoxelRegion.Vehicle.Repulsor do
     potential: 0.0
   }
 
-  defstruct [:params, :capacity_mj, :balance_mj, q: 0.0, potential_j: 0.0, reserves_mj: %{}]
+  defstruct [
+    :params,
+    :capacity_mj,
+    :balance_mj,
+    recovery_fraction_mj: 0.0,
+    q: 0.0,
+    potential_j: 0.0,
+    reserves_mj: %{}
+  ]
 
   @doc "由聚灵石数量与已发布灵炁目录初始化满额阵列。"
   def new(count) do
@@ -191,21 +199,28 @@ defmodule VoxelRegion.Vehicle.Repulsor do
 
   @doc "全船每拍仅回补一次，按未冻结的余额支付涵道和左右矢量推进。"
   def propel(bank, dt, demand_mj) do
-    recovered = recover(bank, dt)
+    locked = reserve(bank)
+    if bank.balance_mj < locked, do: raise(ArgumentError, "灵炁余额不足以覆盖解除储备")
+
+    {recovered, fraction} = recover(bank, dt)
     balance = bank.balance_mj + recovered
-    paid = min(demand_mj, balance - reserve(bank))
-    {%{bank | balance_mj: balance - paid}, recovered, paid}
+    paid = min(demand_mj, balance - locked)
+    {%{bank | balance_mj: balance - paid, recovery_fraction_mj: fraction}, recovered, paid}
   end
 
-  defp recover(%{balance_mj: balance, capacity_mj: balance}, _dt), do: 0
+  defp recover(%{balance_mj: balance, capacity_mj: balance}, _dt), do: {0, 0.0}
 
   defp recover(bank, dt) do
     # 同参各格的闭式回补为线性，按平均格计算以保留单格吸附阈值。
     cell_mj = AnimaField.rest_j(bank.params, @stone_mu) * 1000
     count = bank.capacity_mj / cell_mj
-    record = %{a_j: bank.balance_mj / (count * 1000), at_us: 0}
+
+    # 未满一毫焦的回补只参与下一拍演化，不能提前支付。吸附时一次兑现全部缺额。
+    record = %{a_j: (bank.balance_mj + bank.recovery_fraction_mj) / (count * 1000), at_us: 0}
     after_j = AnimaField.value(record, bank.params, round(dt * 1.0e6), @stone_mu)
-    round(after_j * count * 1000) - bank.balance_mj
+    delta = after_j * count * 1000 - bank.balance_mj
+    whole = floor(delta)
+    {whole, delta - whole}
   end
 
   defp reserve(bank), do: Enum.sum(Map.values(bank.reserves_mj))
