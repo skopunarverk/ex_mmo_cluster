@@ -609,11 +609,8 @@ defmodule SceneServer.Movement.Player do
             :ok =
               CollisionStream.attach(stream, self(), cut.stream_cursor, simulation_windows(state))
 
-            if floating_island != nil do
-              CollisionStream.set_floating_island(
-                stream,
-                SceneServer.Movement.FloatingIslandBridge.stream_spec(floating_island)
-              )
+            if spec = SceneServer.Movement.FloatingIslandBridge.stream_spec(floating_island) do
+              CollisionStream.set_floating_island(stream, spec)
             end
 
             %{state | floating_island: floating_island}
@@ -984,10 +981,20 @@ defmodule SceneServer.Movement.Player do
 
       restore_stream(state)
 
+      if state.volley_origin do
+        {key, _} = state.volley_origin
+
+        send(
+          state.authority_ref,
+          {:volley_disconnected, state.id, self(), key, state.life_generation}
+        )
+      end
+
       next = %{
         state
         | gate: nil,
           ready: false,
+          volley_origin: nil,
           detached_linger_until_tick: until_tick,
           transfer: nil,
           slots: nil,
@@ -1630,6 +1637,15 @@ defmodule SceneServer.Movement.Player do
     {:noreply, state}
   end
 
+  def handle_info({:volley_origin, key, _}, %{ready: false} = state) do
+    send(
+      state.authority_ref,
+      {:volley_disconnected, state.id, self(), key, state.life_generation}
+    )
+
+    {:noreply, state}
+  end
+
   def handle_info({:volley_origin, key, domain}, state),
     do: {:noreply, interrupt_volley(%{state | volley_origin: {key, domain}})}
 
@@ -1689,8 +1705,10 @@ defmodule SceneServer.Movement.Player do
   def handle_info({:condensation, _, _}, state), do: {:noreply, state}
 
   # 浮空岛换泊锚点实时推送（Hello 62）：向客户端同步新锚点，更新碰撞流叠加源；岛上角色自动随岛平稳平移。
-  def handle_info({:floating_island_anchor, snap}, %{floating_island: bridge} = state)
-      when bridge != nil do
+  def handle_info(
+        {:floating_island_anchor, snap},
+        %{floating_island: %{snap: _} = bridge} = state
+      ) do
     player_pos = if state.state != nil, do: state.state.position, else: nil
 
     {next_bridge, ride} =
@@ -2428,6 +2446,7 @@ defmodule SceneServer.Movement.Player do
         published_tick: state.tick,
         timeline_origin_us: Clock.origin_us(state),
         shard_id: state.updates.shard_id,
+        had_floating_island: state.floating_island != nil,
         collision_checkpoint: checkpoint
       })
 
@@ -5788,11 +5807,9 @@ defmodule SceneServer.Movement.Player do
   defp send_floating_island(%{floating_island: nil} = state), do: state
 
   defp send_floating_island(%{floating_island: bridge} = state) do
-    reliable(
-      state,
-      :control,
-      SceneServer.Movement.FloatingIslandBridge.wire_msg(state.identity, bridge)
-    )
+    if message = SceneServer.Movement.FloatingIslandBridge.wire_msg(state.identity, bridge) do
+      reliable(state, :control, message)
+    end
 
     state
   end

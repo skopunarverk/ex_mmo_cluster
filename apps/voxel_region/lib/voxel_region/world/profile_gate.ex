@@ -34,6 +34,7 @@ defmodule VoxelRegion.World.ProfileGate do
     :volley_pose_reply,
     :volley_pose_timeout,
     :volley_dead,
+    :volley_disconnected,
     :volley_moved,
     :authorize_cast,
     :check_cast,

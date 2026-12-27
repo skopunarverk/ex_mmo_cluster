@@ -14,6 +14,9 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
     并且 World（authority）收到 `{:body_death, cid, 脚位}` 与每秒携带 gate/identity 的 `body_coherence`（死亡身体核心 20 °C 神经 0 → 系数 0）。
   """
   use ExUnit.Case, async: false
+  Code.require_file("../../../../voxel_region/test/support/world_fixtures.exs", __DIR__)
+  Code.require_file("../../../../voxel_region/test/support/magic_world.exs", __DIR__)
+  alias VoxelRegion.TestSupport.MagicWorld
   alias SceneServer.Body
   alias SceneServer.Movement.{Scene, Player, CollisionUpdates}
   alias MmoContracts.{Session, Movement, Voxel}
@@ -82,6 +85,23 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
     def canonical_deltas_after(_pid, 0), do: []
 
     def ensure(_state, _level, _region), do: :ok
+
+    def world_call({:subscribe, _}, _, state) do
+      snap = %{island_id: "test", active_anchor: {16, 0, 0}, active_step: 1, next_move_at_us: 0}
+      {:reply, {:ok, snap}, state}
+    end
+
+    def world_call(:routing_info, _, state) do
+      island =
+        struct(MmoContracts.FloatingIsland,
+          envelope: %{shape: :cylinder, radius_m: 120, min_y: 490, max_y: 520}
+        )
+
+      {:reply, %{island: island, island_world: self()}, state}
+    end
+
+    def world_call({:footing_at, _, _}, _, state),
+      do: {:reply, {:ok, %{material: 11, writable: false}}, state}
 
     def world_call(:hold_windows, _, state), do: {:reply, :ok, Map.put(state, :hold, true)}
 
@@ -196,9 +216,14 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
 
   defp identity, do: %Session.Identity{session_epoch: 1, scene_id: 1, scene_epoch: 7}
 
-  defp setup_scene(radius, overrides \\ %{}, native \\ SceneServer.Native.VoximMovement) do
+  defp setup_scene(
+         radius,
+         overrides \\ %{},
+         native \\ SceneServer.Native.VoximMovement,
+         world \\ nil
+       ) do
     clock = :atomics.new(1, signed: true)
-    source = start_supervised!({Source, %{owner: self()}})
+    source = world || start_supervised!({Source, %{owner: self()}})
     body_store = start_supervised!({MmoTest.BodyStore, []})
 
     scene =
@@ -213,7 +238,7 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
            sink: Sink,
            native: native,
            body_store: {MmoTest.BodyStore, store: body_store},
-           world_api: Source
+           world_api: if(world, do: VoxelRegion.World, else: Source)
          ]}
       )
 
@@ -878,14 +903,19 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
     assert cut.shard_id == 2
   end
 
-  defp streaming_combat() do
+  defp streaming_combat(world \\ nil) do
     combat = [[-48.0, 464.0, -48.0], [240.0, 624.0, 112.0]]
 
     ctx =
-      setup_scene(1, %{
-        "travel_max_exclusive_m" => [80.0, 624.0, 112.0],
-        "test_combat_bounds_m" => combat
-      })
+      setup_scene(
+        1,
+        %{
+          "travel_max_exclusive_m" => [80.0, 624.0, 112.0],
+          "test_combat_bounds_m" => combat
+        },
+        SceneServer.Native.VoximMovement,
+        world
+      )
 
     target_config =
       Map.merge(config(1), %{
@@ -907,7 +937,7 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
              clock: {Clock, ctx.clock},
              sink: Sink,
              body_store: {MmoTest.BodyStore, store: ctx.body_store},
-             world_api: Source
+             world_api: if(world, do: VoxelRegion.World, else: Source)
            ]},
           id: :scope_target_scene
         )
@@ -937,6 +967,118 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
 
     assert {:ok, receipt} = Player.receive_effect(player, hit)
     {ctx, player, target, hit, receipt}
+  end
+
+  test "协调器退出时拒绝着地施法，迟到锚点不恢复失效桥" do
+    alias SceneServer.Movement.FloatingIslandBridge, as: Bridge
+    {pid, monitor} = spawn_monitor(fn -> :ok end)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :normal}
+    bridge = Bridge.attach(floating_island: pid)
+    assert {:error, :island_unavailable} = Bridge.footing(bridge, %{}, true)
+    assert {:ok, nil} = Bridge.footing(bridge, %{}, false)
+    assert {^bridge, :stay} = Bridge.on_anchor_update(bridge, %{}, nil)
+    assert Bridge.stream_spec(bridge) == nil
+    assert Bridge.wire_msg(identity(), bridge) == nil
+  end
+
+  test "同片移交保留受保护岛碰撞，协调器消失时施法不得进入结算" do
+    # 主世界在此高度为空，只有叠加的岛面能提供地板。岛服替身同时返回禁止写入。
+    c = MagicWorld.setup_world(%{})
+    island = start_supervised!({Source, %{owner: self()}})
+    Process.register(island, WorldServer.FloatingIsland.Galaxia)
+    {ctx, player, target, _, _} = streaming_combat(c.w)
+    who = identity()
+
+    Enum.reduce_while(13..1500, nil, fn seq, _ ->
+      step(ctx, player, seq, 32767)
+
+      if elem(Player.observe(player).state.position, 0) >= 80.0,
+        do: {:halt, seq},
+        else: {:cont, nil}
+    end)
+
+    assert_receive {:mmo_transfer_request, ^who, ^player, 2}, 2000
+    assert {:ok, cut} = Player.seal(player, who)
+    bridge = :sys.get_state(player).floating_island
+    assert cut.state.grounded == 1
+
+    assert {:ok, %{writable: false}} =
+             SceneServer.Movement.FloatingIslandBridge.footing(
+               bridge,
+               %{feet: cut.state.position},
+               true
+             )
+
+    Process.unregister(WorldServer.FloatingIsland.Galaxia)
+    next = %{who | scene_id: 2, session_epoch: 2}
+    assert {:ok, imported} = Scene.prepare_transfer(target, next, cut, self())
+    assert {:ok, observer} = Scene.detach_transfer(ctx.scene, who, next)
+    assert :ok = Scene.activate_transfer(target, next, observer)
+
+    assert %{owner: ^imported, floating_island: %{island_world: world}} =
+             :sys.get_state(cut.stream)
+
+    assert world == island
+    {:ok, before} = VoxelRegion.World.send_caster_state(c.w, 20, 0, {self(), next})
+    program = Enum.find(c.catalog.presets, &(&1.id == "halo_barrage")).program
+
+    req = %{
+      action: 1,
+      client_intent_seq: 20,
+      request_id: 20,
+      logical_scene_id: 2,
+      catalog_digest: c.catalog.digest,
+      program: program,
+      direction: {1.0, 0.0, 0.0},
+      micro: {0, 0, 0},
+      granularity: 0,
+      incarnation: 0,
+      owner: {0, 0},
+      material: 0
+    }
+
+    tag = make_ref()
+
+    Player.cast_spell(
+      imported,
+      next,
+      req,
+      %{caster_recipient: {self(), next}, received_us: 1_000_000, clock_node: node()},
+      {self(), tag}
+    )
+
+    assert_receive {^tag, {:error, :island_unavailable}}, 3000
+
+    assert VoxelRegion.World.simulation_snapshot(c.w, [20], {{0, 7, -1}, {3, 10, 2}}).structures ==
+             %{}
+
+    assert {:ok, after_cast} = VoxelRegion.World.caster_state(c.w, 20)
+    assert after_cast.energy_j == before.energy_j
+  end
+
+  test "战斗留场向权威撤阵，迟到的登记也立即撤销，重接不恢复" do
+    {ctx, p, _, _, _} = streaming_combat()
+    who = identity()
+    key = {who, 11}
+    life = :sys.get_state(p).life_generation
+
+    shape = %{
+      pattern: :halo,
+      center: Player.eye_position(Player.observe(p).state.position),
+      radius: 1.0
+    }
+
+    send(p, {:volley_origin, key, {shape, 6}})
+    assert {^key, _} = :sys.get_state(p).volley_origin
+    assert {:ok, :lingering, _} = Scene.disconnect(ctx.scene, who)
+    assert :sys.get_state(p).volley_origin == nil
+    assert_receive {:authority, {:volley_disconnected, 20, ^p, ^key, ^life}}
+    late = {who, 12}
+    send(p, {:volley_origin, late, {shape, 6}})
+    assert_receive {:authority, {:volley_disconnected, 20, ^p, ^late, ^life}}
+    fresh = %{who | session_epoch: 4}
+    assert {:ok, ^p} = Scene.reattach_linger(ctx.scene, {20, fresh}, self())
+    assert :sys.get_state(p).volley_origin == nil
   end
 
   test "同流预备方退出后封口源恢复窗口、接纳冲量并重发基线", _ do

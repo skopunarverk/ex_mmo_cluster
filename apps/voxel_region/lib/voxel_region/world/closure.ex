@@ -184,6 +184,7 @@ defmodule VoxelRegion.World.Closure do
       {:cancel_forge, 2},
       {:volley_moved, 4},
       {:volley_dead, 5},
+      {:volley_disconnected, 5},
       {:volley_step, 3},
       {:volley_pose_reply, 4},
       {:volley_pose_timeout, 3},

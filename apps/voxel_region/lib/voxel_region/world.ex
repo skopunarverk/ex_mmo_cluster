@@ -4843,15 +4843,11 @@ defmodule VoxelRegion.World do
     end
   end
 
-  defp info({:volley_dead, cid, pid, key, life}, state) do
-    case state.volleys[cid] do
-      %{life: ^life, pending: %{actor: %{action_key: ^key}}} ->
-        {:noreply, Volley.cancel(state, cid, :body_death, pid)}
+  defp info({:volley_dead, cid, pid, key, life}, state),
+    do: cancel_volley(state, cid, pid, key, life, :body_death)
 
-      _ ->
-        {:noreply, state}
-    end
-  end
+  defp info({:volley_disconnected, cid, pid, key, life}, state),
+    do: cancel_volley(state, cid, pid, key, life, :disconnected)
 
   defp info({:volley_step, cid, token}, state), do: {:noreply, Volley.prepare(state, cid, token)}
 
@@ -5258,6 +5254,16 @@ defmodule VoxelRegion.World do
   defp info({:retry_death_drop, input}, state), do: {:noreply, replay(input, state, 1)}
 
   defp info(_msg, state), do: {:noreply, state}
+
+  defp cancel_volley(state, cid, pid, key, life, reason) do
+    case state.volleys[cid] do
+      %{life: ^life, pending: %{actor: %{action_key: ^key, player: ^pid}}} ->
+        {:noreply, Volley.cancel(state, cid, reason)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
 
   defp apply_burst_voxel_fracture_and_refund(
          %{properties: nil} = state,

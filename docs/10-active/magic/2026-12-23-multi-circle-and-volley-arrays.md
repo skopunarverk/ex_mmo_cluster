@@ -122,3 +122,10 @@ WSL 下两应用分别执行 `mix test --no-start`。cast_action_test 用真实�
 - 成本层统一裁决本地半径与供能链长的较小值。World 在首发锁定有效域、生命代次、动作键、报价和阵列，Player 持续检查包络，越界和死亡即时撤销。掉落页独立排队，迟到的旧生命消息不能撤销新阵。
 - 依照 [GenServer.handle_info/2](https://hexdocs.pm/elixir/GenServer.html#c:handle_info/2) 和 [OTP 定时器取消语义](https://www.erlang.org/doc/apps/erts/erlang.html#cancel_timer/1)，World 发出姿态请求即归还邮箱，沿用 World.Clock 的 500 ms 截止。仅当前 token 在等待阶段接收一次结果或超时，已投递的旧消息失效。通过后冻结姿态，冷页重放使用本发眼点、锁定生成点、向心方向与报价。岛服确认无脚点才清除落脚信息，读取失败终止余发，保留原因。
 - WSL 以 6631c947 和 CI 固定 Voxim 夹具为基线。两应用分别运行 `mix test --no-start`，日志在 ~/v91994-logs。真实 Player 回调覆盖旧键、岛服退出及页错，独立 World 以角色替身、可控时钟与冻结页验证短链边界、拒发日志、余额、撤阵增量、慢回复时另一角色查询低于 50 ms、超时及复活乱序。精确快照键与锻造正例验证空和非空工件。范围不含 UE。
+
+### 2026-12-27 移交、断线与分片边界复核
+
+- 同片移交复用碰撞流时，Player 随 cut 传递岛依赖。参照 [OTP GenServer.call 退出语义](https://www.erlang.org/doc/apps/stdlib/gen_server.html#call/3)，订阅或路由失败保留不可用状态，着地施法显式拒绝。未启用和正常离岛沿用原语义。
+- Player 进入战斗留场清阵并按 PID、动作键、生命代次撤销 World 余发。World 的 token 在冷页重放时仍须有效。根据 [OTP 信号顺序](https://www.erlang.org/doc/system/ref_man_processes.html#signals)，不同发送者之间没有顺序保证，迟到登记也要撤销，慢回包测试用受控放行及清阵通知。
+- 沿用 Damage 的 DDA、ShardBounds 半开片界及飞行交接规则。形成段无远端授权时拒绝，预测只读首个出口前的本片页。首发和余发使用锁定子阵的实际方向。光轮仅相对眼点定位，负 Y 与正 Y 使用同一 T6 包络。
+- WSL 下在对应应用执行 `mix test --no-start test/scene_server/movement/revive_relocation_test.exs` 和 `mix test --no-start test/magic_volley_arrays_test.exs`。真实 Scene 在主世界空域上以岛服替身提供碰撞与禁写脚点，移交后检查真实 World 的结构和余额。另用权威替身核对留场和迟到登记消息。另跑 `mix test --no-start test/scene_server/movement/caster_energy_pg_test.exs`，以真实 Player 和文件 World 冻结第二孔弹道页，核对撤阵、结构、余额与重接。独立 World 配角色替身另验迟到旧键和 token。另以同一世界只读副本对照片外墙和双轴穿页。仅验证服务端。

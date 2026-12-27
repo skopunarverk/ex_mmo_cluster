@@ -13,7 +13,7 @@ defmodule VoxelRegion.World.Projectiles do
     （`flags` 第 1 位）直线匀速、有质量结构按弹道，直到接触（〈遇〉→〈散〉，live 2）、落地（之后作为静止结构接入热内核）
     或在飞行中衰竭（热拍判定，live 3）。不在端点悬停。射程与距离衰减都由能量账推导；`limits.range_m` 只作施法域。
   - 显式单包用墙钟推进传输与解码，免人物采样，不走机械碰撞。普通飞行中的维持照常在热提交拍步进（`World.Structures.tick/3`，跳过热内核）；位置取本驱动已推进到的墙钟飞行时长。
-  - 施放时的读取闭包按报价推导的预计飞行时长预装走廊（`corridor_keys/1`）；之后的弦段由本驱动的页闸按段装入。
+  - 施放时的读取闭包按报价推导的预计飞行时长预装走廊（`corridor_keys/2`）；之后的弦段由本驱动的页闸按段装入。
 
   ## 每拍（`:projectile_tick`，50 ms，经 World 的 `Clock`）
 
@@ -48,8 +48,8 @@ defmodule VoxelRegion.World.Projectiles do
   恢复时 Scene 也未接入（沿 v1 `settle_restored`）。已冻结的人物命中交付照常重投同一目标（不可变收据，Player 去重）。
   """
   require Logger
-  alias VoxelRegion.{Damage,ShardBounds}
-  alias VoxelRegion.World.{Halo,Meteor}
+  alias VoxelRegion.{Damage, ShardBounds}
+  alias VoxelRegion.World.{Halo, Meteor}
   alias VoxelRegion.Magic.Semblance
   alias VoxelRegion.World.{Clock, HeatCommit, Mechanisms, PageLoad, Pages, Structures, Supply}
   import VoxelRegion.World.Canonical, only: [decoded: 3, region_of: 1]
@@ -116,7 +116,9 @@ defmodule VoxelRegion.World.Projectiles do
 
       task =
         Task.async(fn ->
-          results = if(shots == [], do: [], else: backend.poll(shots, clock)) ++ local_results(local, clock)
+          results =
+            if(shots == [], do: [], else: backend.poll(shots, clock)) ++
+              local_results(local, clock)
 
           fronts =
             for {id, _, result} <- results,
@@ -147,7 +149,8 @@ defmodule VoxelRegion.World.Projectiles do
     %{
       mech_end_us: Mechanisms.projectile_limit(state, from, now),
       piercing: piercing?(body),
-      projectile_source: body.flight.source && Map.put(body.flight.source, :combat_scope, body.combat_scope),
+      projectile_source:
+        body.flight.source && Map.put(body.flight.source, :combat_scope, body.combat_scope),
       track_target: Map.get(body.flight, :track_target),
       origin: body.origin,
       velocity: body.velocity,
@@ -158,14 +161,21 @@ defmodule VoxelRegion.World.Projectiles do
     }
   end
 
-  defp piercing?(body), do: :conduct in body.coupling and is_number(body.mass_g) and body.mass_g > 0
+  defp piercing?(body),
+    do: :conduct in body.coupling and is_number(body.mass_g) and body.mass_g > 0
 
   defp delivery_shot(%{body: body, delivery: d}),
     do: %{age_s: body.flight_s, impact_delivery: receipt(d)}
 
   @doc "冻结交付的收据（Player `receive_effect` 与 kind14 回执的输入，沿 v1 形状；动量切片 3 携带物理冲量与机械耗散）。"
   def receipt(d) do
-    base = %{key: d.key, actor: d.actor, target: d.target, q_j: d.q_mj / 1000, position: d.position}
+    base = %{
+      key: d.key,
+      actor: d.actor,
+      target: d.target,
+      q_j: d.q_mj / 1000,
+      position: d.position
+    }
 
     case Map.get(d, :impulse_ns) do
       {jx, jy, jz} = j when jx * jx + jy * jy + jz * jz > 0.0 ->
@@ -190,8 +200,12 @@ defmodule VoxelRegion.World.Projectiles do
 
     for {id, s} <- shots do
       case s.age_s do
-        :decoding -> {id, :decoding, {:decode, now}}
-        age -> {id, age, {:sample, max(age, (min(now, s.mech_end_us) - s.t0_us) / 1.0e6), nil, nil, now}}
+        :decoding ->
+          {id, :decoding, {:decode, now}}
+
+        age ->
+          {id, age,
+           {:sample, max(age, (min(now, s.mech_end_us) - s.t0_us) / 1.0e6), nil, nil, now}}
       end
     end
   end
@@ -337,13 +351,20 @@ defmodule VoxelRegion.World.Projectiles do
     # 只有无本地接触且可完整移交的弦段，才能冻结等待目标准备时核实超时的前缘。
     {border, verify} =
       case front && Halo.border_hit(state, front, occupancy, cut) do
-        {:verify, _, prefix} when terrain == nil and shield_hit == nil and person == nil -> {nil, prefix}
-        {:verify, t, _} -> {{:domain, t, :missing_halo}, []}
-        hit -> {hit, []}
+        {:verify, _, prefix} when terrain == nil and shield_hit == nil and person == nil ->
+          {nil, prefix}
+
+        {:verify, t, _} ->
+          {{:domain, t, :missing_halo}, []}
+
+        hit ->
+          {hit, []}
       end
 
     terrain =
-      if border != nil and (terrain == nil or elem(border, 1) < elem(terrain, 1)), do: border, else: terrain
+      if border != nil and (terrain == nil or elem(border, 1) < elem(terrain, 1)),
+        do: border,
+        else: terrain
 
     earliest = select_earliest_contact(shield_hit, terrain, person)
 
@@ -364,14 +385,21 @@ defmodule VoxelRegion.World.Projectiles do
     case earliest do
       nil when cut != nil ->
         {t, cell} = cut
-        {state, t_eff, _, extra} = pre_contact_viscous(state, id, from, t, age, through_us, pose_now_us)
+
+        {state, t_eff, _, extra} =
+          pre_contact_viscous(state, id, from, t, age, through_us, pose_now_us)
+
         state = Structures.advance(state, id, t_eff)
         state = if absorbed? or map_size(extra) > 0, do: commit({state, extra}), else: state
         Halo.transfer(state, id, cell, verify)
 
       {:person, {t, %{kind: :vehicle} = hull}} ->
-        {state, t_eff, _, damp_extra} = pre_contact_viscous(state, id, from, t, age, through_us, pose_now_us)
-        {state, extra} = Structures.land(state, id, t_eff, hull.impact_point, :vehicle, pose_now_us)
+        {state, t_eff, _, damp_extra} =
+          pre_contact_viscous(state, id, from, t, age, through_us, pose_now_us)
+
+        {state, extra} =
+          Structures.land(state, id, t_eff, hull.impact_point, :vehicle, pose_now_us)
+
         commit({state, merge_viscous_extra(damp_extra, extra)})
 
       {:person, {t, target}} ->
@@ -438,7 +466,9 @@ defmodule VoxelRegion.World.Projectiles do
         end
 
       {:domain, t, reason} ->
-        Logger.warning("voxel_structure_out_of_domain sid=#{inspect(id)} t_s=#{t} reason=#{inspect(reason)}")
+        Logger.warning(
+          "voxel_structure_out_of_domain sid=#{inspect(id)} t_s=#{t} reason=#{inspect(reason)}"
+        )
 
         state |> Structures.advance(id, t) |> Structures.dissipate(id, :out_of_domain) |> commit()
 
@@ -512,7 +542,8 @@ defmodule VoxelRegion.World.Projectiles do
     now_us = MmoContracts.ServerTime.server_us(state.server_clock)
 
     if piercing?(body) do
-      sampled_body = Structures.sampled(%{body | contact: nil, flight: %{age_s: 0.0, source: nil}}, actor)
+      sampled_body =
+        Structures.sampled(%{body | contact: nil, flight: %{age_s: 0.0, source: nil}}, actor)
 
       state =
         update_in(state.thermal.structures[id], fn e ->
@@ -550,20 +581,35 @@ defmodule VoxelRegion.World.Projectiles do
 
           state = %{
             state
-            | damage: Enum.reduce(rows, state.damage, fn t, all -> Map.put(all, VoxelRegion.Damage.key(t), t) end)
+            | damage:
+                Enum.reduce(rows, state.damage, fn t, all ->
+                  Map.put(all, VoxelRegion.Damage.key(t), t)
+                end)
           }
 
           macros = for t <- dead, t.granularity == 0, do: {VoxelRegion.Damage.macro(t), 0}
 
           dead_g1_fine =
-            for t <- dead, t.granularity == 1, Map.has_key?(t, :fine_brick),
-                do: %{micro: t.micro, owner: t.owner, material: t.material, fine_brick: t.fine_brick}
+            for t <- dead,
+                t.granularity == 1,
+                Map.has_key?(t, :fine_brick),
+                do: %{
+                  micro: t.micro,
+                  owner: t.owner,
+                  material: t.material,
+                  fine_brick: t.fine_brick
+                }
 
           dead_g1_micros =
             for t <- dead, t.granularity == 1, not Map.has_key?(t, :fine_brick), do: t.micro
 
           {pruned_micros, pruned_fine} =
-            VoxelRegion.World.DebrisPruner.prune_after_removals(state, :system, dead_g1_micros, dead_g1_fine)
+            VoxelRegion.World.DebrisPruner.prune_after_removals(
+              state,
+              :system,
+              dead_g1_micros,
+              dead_g1_fine
+            )
 
           removed_micros = Enum.uniq(dead_g1_micros ++ Enum.map(pruned_micros, & &1.micro))
           fine_removed_bricks = dead_g1_fine ++ pruned_fine
@@ -573,8 +619,18 @@ defmodule VoxelRegion.World.Projectiles do
           settlement =
             %{property_states: rows}
             |> Map.merge(clean)
-            |> then(&if(removed_micros != [], do: Map.put(&1, :removed_micros, removed_micros), else: &1))
-            |> then(&if(fine_removed_bricks != [], do: Map.put(&1, :fine_removed_bricks, fine_removed_bricks), else: &1))
+            |> then(
+              &if(removed_micros != [],
+                do: Map.put(&1, :removed_micros, removed_micros),
+                else: &1
+              )
+            )
+            |> then(
+              &if(fine_removed_bricks != [],
+                do: Map.put(&1, :fine_removed_bricks, fine_removed_bricks),
+                else: &1
+              )
+            )
 
           {:ok, next} =
             VoxelRegion.World.Liquids.commit_liquid(
@@ -601,20 +657,27 @@ defmodule VoxelRegion.World.Projectiles do
   def walk([{t0, t1, a, b} | rest], body, state, broken) do
     radius = terrain_radius(body)
 
-    case readable_regions(state, owned_regions(state[:shard_bounds],a,b,radius)) do
+    case readable_regions(state, owned_regions(state[:shard_bounds], a, b, radius)) do
       {:error, reason, state} ->
         {{:domain, t0, reason}, state}
 
       {:ok, state} ->
         shape = if body.shape == 0, do: radius, else: body.half
-        mechanism = Mechanisms.projectile_contact(state,{t0,t1,a,b},shape,body.t0_us)
-        {hit, state} = Structures.sweep(a,b,shape,state,broken)
+        mechanism = Mechanisms.projectile_contact(state, {t0, t1, a, b}, shape, body.t0_us)
+        {hit, state} = Structures.sweep(a, b, shape, state, broken)
 
         case hit do
-          nil when mechanism == nil -> walk(rest, body, state, broken)
-          nil -> {mechanism, state}
-          {f, _, _} when mechanism != nil and elem(mechanism, 1) < t0 + (t1 - t0) * f -> {mechanism, state}
-          {f, point, target} -> {{:terrain, t0 + (t1 - t0) * f, point, target}, state}
+          nil when mechanism == nil ->
+            walk(rest, body, state, broken)
+
+          nil ->
+            {mechanism, state}
+
+          {f, _, _} when mechanism != nil and elem(mechanism, 1) < t0 + (t1 - t0) * f ->
+            {mechanism, state}
+
+          {f, point, target} ->
+            {{:terrain, t0 + (t1 - t0) * f, point, target}, state}
         end
     end
   end
@@ -645,14 +708,37 @@ defmodule VoxelRegion.World.Projectiles do
         do: {x, y, z}
   end
 
+  @doc "预测止于本片首个出口。重力只改变 Y，XZ 匀速，整段裁剪与逐弦交接时刻一致。"
+  def prediction_horizon(nil, _, _, horizon), do: horizon
+
+  def prediction_horizon(bounds, start, velocity, horizon) do
+    if ShardBounds.owns_cell?(bounds, Semblance.macro(start)) do
+      finish = Semblance.position(start, velocity, horizon, true)
+      {[{_, t, _, _}], _} = ShardBounds.cut(bounds, [{0.0, horizon, start, finish}])
+      t
+    else
+      0.0
+    end
+  end
+
   @doc """
-  读取闭包的飞行走廊（魔法 v2 切片 5b）：`Structures.flight_plan/5` 的计划 → 精确 L0 页键。对每个出发点按
+  读取闭包的飞行走廊（魔法 v2 切片 5b）：`Structures.flight_plan/6` 的计划 → 精确 L0 页键。对每个出发点按
   `Magic.Semblance.flight_segments/2` 切出 0 … 预计飞行时长 T 的弦段，单起点沿弦枚举，多起点取同一时段的局部包围范围，
   全部合并。弹道预测（`readable_regions/2`）只读 L0 canonical，不写粗层也不读邻页 ring，因此不附带 L1–L5 粗层祖页。
   T 由报价推导（`Structures.flight_horizon_s/4`），与施放时预测同一上界；T 之后的飞行由本模块的页闸按段装入，
   读不出 canonical 时按显式规则散解，所以走廊不必覆盖整个飞行。
   """
-  def corridor_keys(%{starts: starts, velocity: velocity, massless: massless, horizon_s: horizon}) do
+  def corridor_keys(
+        %{starts: starts, velocity: velocity, massless: massless, horizon_s: horizon},
+        bounds \\ nil
+      ) do
+    # 多起点包围盒不能用最早出口截短所有路径，按页裁掉片外部分。
+    horizon =
+      case starts do
+        [start] -> prediction_horizon(bounds, start, velocity, horizon)
+        _ -> horizon
+      end
+
     starts
     |> Enum.map(
       &Semblance.flight_segments(
@@ -663,6 +749,7 @@ defmodule VoxelRegion.World.Projectiles do
     |> Enum.zip()
     |> Enum.flat_map(&corridor_regions/1)
     |> Enum.uniq()
+    |> Enum.filter(&ShardBounds.owns_l0_region?(bounds, &1))
     |> Enum.map(&{0, &1})
   end
 
@@ -732,7 +819,13 @@ defmodule VoxelRegion.World.Projectiles do
   end
 
   defp trajectory(body, age, bounds) do
-    shot = %{origin: body.origin, velocity: body.velocity, age_s: body.flight.age_s, massless: body.massless}
+    shot = %{
+      origin: body.origin,
+      velocity: body.velocity,
+      age_s: body.flight.age_s,
+      massless: body.massless
+    }
+
     ShardBounds.cut(bounds, Semblance.flight_segments(shot, age))
   end
 
@@ -743,7 +836,10 @@ defmodule VoxelRegion.World.Projectiles do
   @doc "发射只预热未来一个驻留窗口的 L0 走廊，不做命中预测。"
   def preheat(bounds, launch) do
     {segments, _} =
-      ShardBounds.cut(bounds, Semblance.flight_segments(Map.put(launch, :age_s, 0.0), @lookahead_s))
+      ShardBounds.cut(
+        bounds,
+        Semblance.flight_segments(Map.put(launch, :age_s, 0.0), @lookahead_s)
+      )
 
     for {_, _, a, b} <- segments,
         page <- owned_regions(bounds, a, b, launch.radius_m),
@@ -775,7 +871,7 @@ defmodule VoxelRegion.World.Projectiles do
       for {_, %{body: %{flight: %{age_s: age}} = body}} <- Structures.flights(state),
           do: {body, age + @lookahead_s}
 
-    {impact, waves} = flight_pages(flights,state[:shard_bounds])
+    {impact, waves} = flight_pages(flights, state[:shard_bounds])
     {:ok, {Pages.with_ancestors(impact), waves, []}}
   end
 
@@ -799,7 +895,9 @@ defmodule VoxelRegion.World.Projectiles do
               wave = body.infowave
               elapsed = wave.decode_sampled_us - wave.decode_start_us
               goal = min(now, wave.decode_end_us) - wave.decode_start_us
-              {:decoding, elapsed / 1.0e6, max(goal, elapsed) / 1.0e6, max(0, wave.decode_end_us - now)}
+
+              {:decoding, elapsed / 1.0e6, max(goal, elapsed) / 1.0e6,
+               max(0, wave.decode_end_us - now)}
 
             flight ->
               phase = if is_map_key(body, :infowave), do: :transmitting, else: :flying
@@ -814,7 +912,9 @@ defmodule VoxelRegion.World.Projectiles do
           target_through_s: target,
           lag_s: target - elapsed,
           wait_reason: reason,
-          sampled: body.flight != nil and not is_map_key(body,:infowave) and state.projectile_backend != nil
+          sampled:
+            body.flight != nil and not is_map_key(body, :infowave) and
+              state.projectile_backend != nil
         }
       end
 
@@ -836,9 +936,11 @@ defmodule VoxelRegion.World.Projectiles do
       flights ->
         {state, extra} =
           Enum.reduce(flights, {state, %{}}, fn {id, entry}, {state, extra} ->
-            {state, more} = if Map.has_key?(entry.body, :infowave),
-              do: Structures.advance_infowave(state, entry, :restored),
-              else: Structures.dissipate(state, id, :restored)
+            {state, more} =
+              if Map.has_key?(entry.body, :infowave),
+                do: Structures.advance_infowave(state, entry, :restored),
+                else: Structures.dissipate(state, id, :restored)
+
             # 同名键（终止记录、能量爆发）都是按 id 的增量，逐键合并。
             {state, Map.merge(extra, more, fn _key, a, b -> Map.merge(a, b) end)}
           end)

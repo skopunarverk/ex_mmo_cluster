@@ -69,6 +69,7 @@ defmodule VoxelRegion.Access do
     volley_pose_reply: :character_intent,
     volley_pose_timeout: :character_intent,
     volley_dead: :character_intent,
+    volley_disconnected: :character_intent,
     volley_moved: :character_intent,
     authorize_cast: :character_intent,
     check_cast: :character_intent,

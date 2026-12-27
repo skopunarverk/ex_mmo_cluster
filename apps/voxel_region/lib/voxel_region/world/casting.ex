@@ -2275,19 +2275,20 @@ defmodule VoxelRegion.World.Casting do
 
   @doc """
   待施放的飞行走廊页键（魔法 v2 切片 5b；`World.Closure` 的出手 / 第 k 步检查与 `residency_dependencies/1` 共用）：
-  带〈投〉的结构程序按此刻 actor 与方向求 `Structures.flight_plan/5`，走廊覆盖到报价推导的预计飞行时长
+  带〈投〉的结构程序按此刻 actor 与方向求 `Structures.flight_plan/6`，走廊覆盖到报价推导的预计飞行时长
   （`Structures.flight_horizon_s/4`，与出手时的弹道预测同一上界）；其余程序为空。预计寿命只取决于程序与施法者所在格的
   气候温度（`Cost` 的 life_s 不读形成距离），所以这里以形成距离 0 报价，与结算时的报价给出同一 life_s。
   """
   def flight_keys(
         state,
-        %{program: %Program{kind: :structure, groups: [group]} = program},
+        %{program: %Program{kind: :structure, groups: [group]} = program} = pending,
         actor,
         request
       ) do
     quote = Cost.quote_structure(program, state.magic, site(state, actor, 0.0))
 
-    corridor(Structures.flight_plan(actor, request, group, quote, state.magic))
+    effect = if Volley.volley_anchor?(group.form_anchor.id), do: pending.checked.effect, else: %{}
+    flight_corridor(state, actor, request, group, effect, quote)
   end
 
   def flight_keys(_state, _pending, _actor, _request), do: []
@@ -2299,11 +2300,15 @@ defmodule VoxelRegion.World.Casting do
         effect,
         quote
       ) do
-    corridor(Structures.flight_plan(actor, request, group, quote, state.magic, effect))
+    flight_corridor(state, actor, request, group, effect, quote)
   end
 
-  defp corridor(nil), do: []
-  defp corridor(plan), do: VoxelRegion.World.Projectiles.corridor_keys(plan)
+  defp flight_corridor(state, actor, request, group, effect, quote) do
+    case Structures.flight_plan(actor, request, group, quote, state.magic, effect) do
+      nil -> []
+      plan -> VoxelRegion.World.Projectiles.corridor_keys(plan, state[:shard_bounds])
+    end
+  end
 
   @doc "物理场感知〈探〉出手时的精确只读 L0 页闭包，完整覆盖扫描球域 XYZ。"
   def sense_keys(

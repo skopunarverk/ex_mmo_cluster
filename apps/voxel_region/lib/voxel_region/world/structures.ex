@@ -140,10 +140,10 @@ defmodule VoxelRegion.World.Structures do
   """
   require Logger
   alias MmoContracts.Voxel.{Codec, SolidCollider}
-  alias VoxelRegion.{Access, Damage}
+  alias VoxelRegion.{Access, Damage, ShardBounds}
   alias VoxelRegion.Magic.{Catalog, CouplingProgram, Momentum, Semblance, Structure}
   alias VoxelRegion.Magic.Program.Group
-  alias VoxelRegion.World.{Bursts, MagicAdmission, Supply, Thermal, Tools, Volley}
+  alias VoxelRegion.World.{Bursts, MagicAdmission, Projectiles, Supply, Thermal, Tools, Volley}
   import VoxelRegion.World.Canonical
 
   # 空间网格边长（m）：每拍开始建一次，邻居查找只看相邻 27 格（设计 §5.3 第 1 步“8 m 空间网格”）。
@@ -199,9 +199,21 @@ defmodule VoxelRegion.World.Structures do
   def volley_path(state, eye, origin) do
     zero = {0.0, 0.0, 0.0}
 
-    case Semblance.trace(eye, origin, zero, zero, 0.0, state, &predict_cast/5) do
+    case volley_trace(state, eye, origin, zero, zero, 0.0, false) do
       {{:free, _}, next} -> {:ok, next}
       {_, next} -> {:error, :cast_obstructed, next}
+    end
+  end
+
+  # 分片是 XZ 半开矩形，眼与生成格同属本片即覆盖整条线段（含零长段）。
+  defp volley_trace(state, eye, origin, velocity, half, horizon, massless) do
+    bounds = state[:shard_bounds]
+
+    if ShardBounds.owns_cell?(bounds, Semblance.macro(eye)) and
+         ShardBounds.owns_cell?(bounds, Semblance.macro(origin)) do
+      Semblance.trace(eye, origin, velocity, half, horizon, state, &predict_cast/5, massless)
+    else
+      {{:miss, 0.0}, state}
     end
   end
 
@@ -214,7 +226,11 @@ defmodule VoxelRegion.World.Structures do
     half = half(shape)
     massless = shape["mass_g"] == nil
     velocity = throw_velocity(group, quote, direction)
-    horizon = fn {_, y, _} -> flight_horizon_s(quote, velocity, massless, drop_m(actor, y)) end
+
+    horizon = fn {_, y, _} = point ->
+      duration = flight_horizon_s(quote, velocity, massless, drop_m(actor, y))
+      Projectiles.prediction_horizon(state[:shard_bounds], point, velocity, duration)
+    end
 
     case group.form_anchor.id do
       anchor when anchor in ["anchor.volley", "anchor.halo", "anchor.sphere"] ->
@@ -222,16 +238,7 @@ defmodule VoxelRegion.World.Structures do
 
         # 生成点来自 World 锁定的连施阵列（天顶圆盘 / 背后竖直阵 / 目标球壳），眼点至该点不可穿墙。后续飞行走普通结构的首碰路径。
         {trace, state} =
-          Semblance.trace(
-            eye,
-            target,
-            velocity,
-            half,
-            horizon.(target),
-            state,
-            &predict_cast/5,
-            massless
-          )
+          volley_trace(state, eye, target, velocity, half, horizon.(target), massless)
 
         case trace do
           {:hit, t, _, _} when t == 0 -> {:error, :cast_obstructed, state}
@@ -369,7 +376,7 @@ defmodule VoxelRegion.World.Structures do
   end
 
   @doc """
-  预计飞行时长 T（s，纯函数）：施放时的弹道预测（`launch/7`）与读取闭包（`flight_plan/5` → `World.Projectiles.corridor_keys/1`）
+  预计飞行时长 T（s，纯函数）：施放时的弹道预测（`launch/7`）与读取闭包（`flight_plan/6` → `World.Projectiles.corridor_keys/2`）
   共用的上界，由报价推导（用户 2026-11-26 批准：投掷结构没有射程终点，射程与距离衰减由能量账推导，`limits.range_m`
   只作施法域）。T 不是飞行终点——真实飞行到接触、落地或衰竭为止，超出 T 的弦段由飞行驱动的页闸按段装入。
 
@@ -403,7 +410,7 @@ defmodule VoxelRegion.World.Structures do
   两端弹道之间的全部（弹道对出发点是平移，中间出发点的弦段落在两端弦段的包围盒里）；预计飞行时长取两端中较高者的
   下降高度（t_fall 随 D 单调增，取上界）。与 `launch/7` 的预测同一套公式。
   """
-  def flight_plan(actor, request, %Group{} = group, quote, %Catalog{} = catalog, effect \\ %{}) do
+  def flight_plan(actor, request, %Group{} = group, quote, %Catalog{} = catalog, effect) do
     velocity = throw_velocity(group, quote, Volley.direction(group, effect, request.direction))
 
     if velocity != {0.0, 0.0, 0.0} do
@@ -414,13 +421,8 @@ defmodule VoxelRegion.World.Structures do
 
       starts =
         case group.form_anchor.id do
-          _ when is_map_key(effect, :index) ->
-            [effect.target]
-
           anchor when anchor in ["anchor.volley", "anchor.sphere", "anchor.halo"] ->
-            # 阵面锁定在世界中，移动后的眼点与任一生成点可相距整个施法域。
-            r = catalog.limits.local_domain_m
-            [{ex - r, ey - r, ez - r}, {ex + r, ey + r, ez + r}]
+            [effect.target]
 
           "anchor.hand" ->
             [hand_point(actor, request.direction)]
@@ -504,10 +506,15 @@ defmodule VoxelRegion.World.Structures do
   读不出返回 `:unreadable`（预测在此结束，真实飞行到这里以 live 3 散解），否则同 `cast/4`。
   """
   def predict_cast(origin, direction, length, finish, state) do
-    pages = Damage.ray_regions(origin, direction, {length, finish})
+    # 闭弦在正向出口恰含邻片首格。页读取和微格查询都不得越过交接面。
+    bounds = state[:shard_bounds]
 
-    case VoxelRegion.World.Projectiles.readable_regions(state, pages) do
-      {:ok, state} -> cast(origin, direction, {length, finish}, state)
+    pages =
+      Damage.ray_regions(origin, direction, {length, finish})
+      |> Enum.take_while(&ShardBounds.owns_l0_region?(bounds, &1))
+
+    case Projectiles.readable_regions(state, pages) do
+      {:ok, state} -> cast(origin, direction, {length, finish}, state, &owned_target/2)
       {:error, _reason, state} -> {:unreadable, state}
     end
   end
@@ -3213,13 +3220,7 @@ defmodule VoxelRegion.World.Structures do
   @doc "读取尚未击穿的实占用，球体取真实半径，其他形状保留中心线及贴面偏移。"
   def sweep(a, b, shape, state, broken) do
     at = fn micro, s ->
-      {target, s} =
-        if VoxelRegion.ShardBounds.owns_cell?(
-             s[:shard_bounds],
-             elem(VoxelRegion.Prefab.macro_slot(micro), 0)
-           ),
-           do: target_at(micro, s),
-           else: {nil, s}
+      {target, s} = owned_target(micro, s)
 
       if target && MapSet.member?(broken, Damage.key(target)), do: {nil, s}, else: {target, s}
     end
@@ -3227,6 +3228,13 @@ defmodule VoxelRegion.World.Structures do
     cast = fn origin, dir, len, s -> cast(origin, dir, len, s, at) end
 
     Semblance.segment_sphere(a, b, shape, state, at, cast)
+  end
+
+  defp owned_target(micro, state) do
+    if ShardBounds.owns_cell?(
+         state[:shard_bounds],
+         elem(VoxelRegion.Prefab.macro_slot(micro), 0)
+       ), do: target_at(micro, state), else: {nil, state}
   end
 
   defp pierce_break_mj(%{properties: nil}, _body, _target, _count), do: :stop

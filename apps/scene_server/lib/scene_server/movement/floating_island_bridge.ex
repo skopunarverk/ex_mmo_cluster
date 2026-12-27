@@ -9,6 +9,7 @@ defmodule SceneServer.Movement.FloatingIslandBridge do
   4. 支持主世界 ↔ 浮空岛跨世界传送信标出发校验与提交（按实时锚点动态计距与读条）。
   """
 
+  require Logger
   alias MmoContracts.FloatingIsland
 
   @default_coordinator :"Elixir.WorldServer.FloatingIsland.Galaxia"
@@ -21,17 +22,29 @@ defmodule SceneServer.Movement.FloatingIslandBridge do
         Process.whereis(@default_coordinator) ||
         global_whereis(@default_coordinator)
 
-    if reachable_pid?(coord) do
-      try do
-        {:ok, snap} = GenServer.call(coord, {:subscribe, self()}, 5_000)
-        routing = GenServer.call(coord, :routing_info, 5_000)
-        %{coordinator: coord, snap: snap, routing: routing}
-      catch
-        :exit, _ -> nil
-      end
-    else
-      nil
+    case coord do
+      nil ->
+        if get_in(opts, [:import, :had_floating_island]), do: unavailable(:missing_coordinator)
+
+      pid ->
+        try do
+          with {:ok, %{active_anchor: _} = snap} <-
+                 GenServer.call(pid, {:subscribe, self()}, 5_000),
+               %{island: _, island_world: world} = routing when not is_nil(world) <-
+                 GenServer.call(pid, :routing_info, 5_000) do
+            %{coordinator: pid, snap: snap, routing: routing}
+          else
+            error -> unavailable(error)
+          end
+        catch
+          :exit, reason -> unavailable(reason)
+        end
     end
+  end
+
+  defp unavailable(reason) do
+    Logger.warning("floating_island_attach_failed reason=#{inspect(reason)}")
+    %{unavailable: reason}
   end
 
   defp global_whereis(name) do
@@ -40,10 +53,6 @@ defmodule SceneServer.Movement.FloatingIslandBridge do
       :undefined -> nil
     end
   end
-
-  # 注意：对远端 peer 节点的 PID 调用 Process.alive?/1 会抛 ArgumentError，只对本节点 PID 检查 alive?。
-  defp reachable_pid?(pid) when is_pid(pid), do: node(pid) != node() or Process.alive?(pid)
-  defp reachable_pid?(_), do: false
 
   @doc "构建传入 `VoxelRegion.CollisionStream` 的只读浮空岛叠加参数。"
   @spec stream_spec(map() | nil) :: map() | nil
@@ -57,11 +66,14 @@ defmodule SceneServer.Movement.FloatingIslandBridge do
   def stream_spec(_), do: nil
 
   @doc "将当前浮空岛快照编码为 Hello 62 `:control` 消息。"
+  def wire_msg(_, %{unavailable: _}), do: nil
   def wire_msg(identity, %{snap: snap}), do: FloatingIsland.wire_state_msg(identity, snap)
 
   @doc "收到 `{:floating_island_anchor, new_snap}` 后更新桥接状态，并判定岛上玩家是否需随岛平移。"
   @spec on_anchor_update(map(), map(), FloatingIsland.vec3f() | nil) ::
           {map(), {:ride, FloatingIsland.vec3f()} | :stay}
+  def on_anchor_update(%{unavailable: _} = bridge, _, _), do: {bridge, :stay}
+
   def on_anchor_update(
         %{snap: %{active_anchor: old_anchor}, routing: %{island: island} = routing} = bridge,
         %{active_anchor: new_anchor} = new_snap,
@@ -84,6 +96,7 @@ defmodule SceneServer.Movement.FloatingIslandBridge do
   end
 
   @doc "按落地时同一个权威锚点判断实际位置是否跨越岛域。"
+  def crossed?(%{unavailable: _}, _, _), do: false
   def crossed?(nil, _, _), do: false
 
   def crossed?(%{routing: %{island: island}, snap: %{active_anchor: anchor}}, from, to) do
@@ -223,6 +236,7 @@ defmodule SceneServer.Movement.FloatingIslandBridge do
   @spec footing(map() | nil, map(), boolean()) :: {:ok, map() | nil} | {:error, term()}
   def footing(nil, _actor, _grounded?), do: {:ok, nil}
   def footing(_bridge, _actor, false), do: {:ok, nil}
+  def footing(%{unavailable: _}, _, true), do: {:error, :island_unavailable}
 
   def footing(
         %{

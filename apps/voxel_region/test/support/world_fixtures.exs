@@ -197,7 +197,8 @@ defmodule VoxelRegion.TestSupport do
       do: {:reply, :ok, Map.update(state, :life_generation, 1, &(&1 + 1))}
 
     def handle_call(:volley_key, _, state), do: {:reply, state.volley_key, state}
-    def handle_call({:volley_delay, ms}, _, state), do: {:reply, :ok, Map.put(state, :delay, ms)}
+    def handle_call(:watch_cast, _, state), do: {:reply, :ok, Map.put(state, :watch_cast, true)}
+    def handle_call(:hold_pose, _, state), do: {:reply, :ok, Map.put(state, :hold_pose, true)}
 
     def handle_call({:island, result}, _, state),
       do: {:reply, :ok, Map.put(state, :island, result)}
@@ -234,15 +235,37 @@ defmodule VoxelRegion.TestSupport do
     end
 
     # World 单元测试显式提供授权；不模拟角色前摇 owner。
-    def handle_info({:volley_origin, key, domain}, state),
-      do: {:noreply, Map.put(state, :volley_key, if(domain, do: key))}
+    def handle_info({:volley_origin, key, nil}, %{volley_key: key} = state) do
+      if state[:hold_pose], do: send(state.gate, {:volley_cleared, key})
+      {:noreply, %{state | volley_key: nil}}
+    end
+
+    def handle_info({:volley_origin, _, nil}, state), do: {:noreply, state}
+
+    def handle_info({:volley_origin, key, _}, state),
+      do: {:noreply, Map.put(state, :volley_key, key)}
 
     def handle_info({:volley_pose, world, cid, token, id, key}, state) do
-      send(world, {:volley_pose_reply, cid, token, pose(state, id, key)})
+      reply = pose(state, id, key)
+
+      if state[:hold_pose] do
+        send(state.gate, {:pose_started, token})
+
+        receive do
+          {:release_pose, ^token} -> :ok
+        after
+          5000 -> raise "未放行姿态回包"
+        end
+      end
+
+      send(world, {:volley_pose_reply, cid, token, reply})
       {:noreply, state}
     end
 
-    def handle_info({:cast_prepared, _, _}, state), do: {:noreply, state}
+    def handle_info({:cast_prepared, key, _}, state) do
+      if state[:watch_cast], do: send(state.gate, {:cast_ready, key})
+      {:noreply, state}
+    end
 
     # 干预剂量通知（魔法 v2 切片 6）：只转给初始状态里登记的 `observer`（测试进程），不模拟 Player 的打断。
     def handle_info({:windup_disrupted, _, _} = message, state) do
@@ -251,11 +274,6 @@ defmodule VoxelRegion.TestSupport do
     end
 
     defp pose(%{identity: id, volley_key: key} = state, id, key) do
-      if ms = state[:delay] do
-        send(state.gate, :pose_started)
-        Process.sleep(ms)
-      end
-
       actor = Map.merge(state, %{player: self(), action_key: key})
 
       case state[:island] do

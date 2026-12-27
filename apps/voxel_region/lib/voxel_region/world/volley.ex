@@ -142,7 +142,7 @@ defmodule VoxelRegion.World.Volley do
     rad = deg * :math.pi() / 180.0
     side = :math.sin(rad) * ry_r
     lift = :math.cos(rad) * rz_r
-    origin = {cx + rx * side, max(cy + lift, 0.40), cz + rz * side}
+    origin = {cx + rx * side, cy + lift, cz + rz * side}
     formation = Semblance.macro(origin)
 
     Map.merge(effect, %{
