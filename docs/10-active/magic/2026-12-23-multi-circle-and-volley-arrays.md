@@ -140,3 +140,8 @@ WSL 下两应用分别执行 `mix test --no-start`。cast_action_test 用真实�
 
 - 沿用上节射线区间与半开片界。附面结构按法线偏移后的中心判归属，远传复用眼与手点归属，不改介质衰减。独立文件 World 配角色替身，以单微格构件取面、准备并授权，片外须拒绝且无扣费、结构和飞行驻留，片内对照须成功。
 - 按上节 OTP 信号顺序保证，候选查询和增量转发来自不同进程。测试在查询入口读文件日志，按事务号与结构身份核对爆发广播，另验拒写、次数与守恒。WSL 在 voxel_region 执行 `mix test --no-start test/magic_infowave_world_test.exs --seed 160489`，两应用全量核对共享施法与驻留链路，日志在 ~/v91994-r4-logs，仅覆盖服务端。
+
+### 2026-12-27 前摇中断落热的片界复核
+
+- 按 [Sharding 范围分区](https://learn.microsoft.com/en-us/azure/architecture/patterns/sharding) 和现有 ShardBounds 契约，World 在读取形成格前判定归属。片外没有可用的本片热沉，沿 W7 全额记辐射，保留 W1 扣费与出手复核。无需跨片取数或新建热源。
+- 独立文件 World 用单微格取面，测试进程代 Player 在准备后发末步取消或余额不足检查（仅测试目录降低开户容量）。按 OTP 同发送者消息顺序，在准备与结算回复间检查 Source 读页，核对结构、热源和整数毫焦账。片内细分格也全额辐射，整格分账沿用 magic_world_test。WSL 在 voxel_region 执行 `mix test --no-start test/magic_infowave_world_test.exs --only interrupt_boundary`，两应用全量复验共享施法契约，日志在 ~/v91994-r5-logs。未覆盖真实 Player 计时或客户端。

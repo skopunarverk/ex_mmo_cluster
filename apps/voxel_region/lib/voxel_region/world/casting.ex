@@ -1606,14 +1606,15 @@ defmodule VoxelRegion.World.Casting do
   defp interrupt_outcome(:energy), do: :interrupted_energy
   defp interrupt_outcome(reason) when reason in @windup_interrupts, do: reason
 
-  # 中断支出的落点（设计 v2.11 W7、§5.5 释放形态）：形成位置所在宏格是未细分热节点才作为有限热源落入，否则（空气、
-  # 细分构件）返回 nil，全部计入辐射账。地块持有者的执行时复核（设计 §14.0 Q7）已由同一回合的 `check_cast/4` 完成：
-  # 〈握〉的手边格与〈附〉的目标格都在作用格里按施法者授权；〈取〉的手边点在眼睛射线上、位于命中之前，只可能是空气或
-  # 目标石本身（也在作用格里）。他人保护区里的形成位置因此在结算前就以 :protected_region 拒绝，不会走到这里。
-  defp release_node(state, {x, y, z}) do
-    case target_at({x * 8, y * 8, z * 8}, state) do
-      {%{granularity: 0} = target, state} -> {if(heat_node?(state, target), do: target), state}
-      {_, state} -> {nil, state}
+  # W7：前摇中断早于出手判界，手边形成格可能在片外。只读本片格，缺少未细分热节点时全额记辐射。
+  defp release_node(state, {x, y, z} = cell) do
+    if ShardBounds.owns_cell?(state[:shard_bounds], cell) do
+      case target_at({x * 8, y * 8, z * 8}, state) do
+        {%{granularity: 0} = target, state} -> {if(heat_node?(state, target), do: target), state}
+        {_, state} -> {nil, state}
+      end
+    else
+      {nil, state}
     end
   end
 

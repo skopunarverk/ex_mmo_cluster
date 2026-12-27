@@ -84,7 +84,15 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
       Path.join(root, "environment.json")
     )
 
-    File.cp!(@catalog, Path.join(root, "magic.json"))
+    catalog = Path.join(root, "magic.json")
+
+    if context[:low_capacity] do
+      data = Jason.decode!(File.read!(@catalog))
+      File.write!(catalog, Jason.encode!(put_in(data, ["caster", "capacity_j"], 50_000)))
+    else
+      File.cp!(@catalog, catalog)
+    end
+
     clock = start_supervised!({Agent, fn -> 1_000_000_000 end}, id: :infowave_clock)
 
     w =
@@ -107,7 +115,7 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
 
     :ok = TestSupport.activate_simulation(w, {{40, 0, -1}, {70, 5, 2}})
     {:ok, _} = World.send_caster_state(w, @cid, 0, {self(), a.identity})
-    %{w: w, a: a, root: root, clock: clock, catalog: Catalog.load(@catalog)}
+    %{w: w, a: a, root: root, clock: clock, catalog: Catalog.load(catalog)}
   end
 
   defp start_world(
@@ -116,12 +124,14 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
          backend \\ nil,
          bounds \\ nil,
          profile \\ nil,
-         liquid_bounds \\ nil
+         liquid_bounds \\ nil,
+         read_gate \\ nil
        ) do
     start_supervised!(
       {World,
        [
          source: Source,
+         read_gate: read_gate,
          shard_bounds: bounds,
          liquid_bounds: liquid_bounds,
          projectile_backend: backend,
@@ -427,6 +437,82 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
              )
   end
 
+  defp place_boundary_target(c, micro) do
+    bytes = VoxelRegion.Prefab.encode(%{cells: [{{0, 0, 0}, 11}], children: []})
+    dir = Path.join(c.root, "target")
+    File.mkdir!(dir)
+    File.write!(Path.join(dir, "target.vxpd"), bytes)
+    :ok = World.publish_prefabs(c.w, dir)
+    {:ok, _} = World.place_prefab(c.w, :crypto.hash(:sha256, bytes), micro, 0)
+  end
+
+  defp boundary_target(c, x, micro, direction) do
+    a = %{c.a | eye: {x, 10.5625, 8.5625}, feet: {x, 9.0, 8.5625}}
+    :ok = GenServer.call(a.player, {:pose, a.eye, a.feet})
+
+    assert {:ok, %{micro: ^micro, granularity: 2} = hit} =
+             World.remote_surface_query(c.w, a, %{purpose: 1, direction: direction})
+
+    {a, hit}
+  end
+
+  for x <- [0.49, 0.51], outcome <- [:interrupted_cancelled, :interrupted_energy] do
+    @tag bounds: %{rx_min: 0},
+         interrupt_boundary: true,
+         low_capacity: outcome == :interrupted_energy
+    test "远传前摇中断不读片外手点 #{outcome} x=#{x}", c do
+      direction = {-1.0, 0.0, 0.0}
+      place_boundary_target(c, {0, 84, 68})
+
+      # 布置构件会读邻页。落盘重启后再用 Source 的读通知观察冷页，避免命中旧缓存。
+      :ok = World.compact(c.w)
+      stop_supervised!(:world)
+      w = start_world(c.root, c.clock, nil, c.bounds, nil, nil, :atomics.new(1, []))
+      c = %{c | w: w}
+      {a, hit} = boundary_target(c, unquote(x), {0, 84, 68}, direction)
+      request = aimed(c, "remote_lamp", direction, hit)
+      {:ok, current} = a.refresh.(a.player, a.identity)
+      actor = Map.merge(current, %{received_us: 2_000_000, clock_node: node(), player: self()})
+      key = {actor.identity, request.client_intent_seq}
+      ref = make_ref()
+      before = TestSupport.MagicWorld.balance(c, a)
+      send(c.w, {:prepare_cast, key, actor, request, {self(), ref}})
+      assert_receive {:cast_prepared, ^key, plan}, 5000
+      prepared = :sys.get_state(w)
+      refute Map.has_key?(prepared.region_bases, {0, {-1, 0, 0}})
+      refute Map.has_key?(prepared.decoded, {0, {-1, 0, 0}})
+      refute_received {:source_read, _, {-1, 0, 0}}
+
+      if c.low_capacity do
+        assert is_number(plan.checkpoint_s) and plan.checkpoint_s > 0
+        send(c.w, {:check_cast, key, actor, request})
+        assert_receive {:cast_checked, ^key, :ended}, 5000
+      else
+        assert is_nil(plan.checkpoint_s)
+        send(c.w, {:cancel_cast, key, :interrupted_cancelled, length(plan.steps)})
+      end
+
+      assert_receive {^ref, {:ok, %{outcome: unquote(outcome), fail_step: k, caster: caster}}},
+                     5000
+
+      refute_received {:source_read, _, {-1, 0, 0}}
+      assert k in 1..length(plan.steps)
+      unless c.low_capacity, do: assert(k == length(plan.steps))
+      spent = round(caster.spent_j * 1000)
+
+      # 原发布目录的 remote_lamp 末步累计支出，低容量样本只扣到余额为零。
+      assert spent == if(c.low_capacity, do: before, else: 108_126_731)
+      assert TestSupport.MagicWorld.balance(c, a) == before - spent
+      state = :sys.get_state(c.w)
+      assert World.Structures.all(state) == %{}
+      # 片内对照也是细分构件，不能作为整格热沉。
+      t = observe(c.w).thermal
+      assert t.sources == %{}
+      assert Map.get(t, :cast_interrupt_heat_j, 0) == 0
+      assert round(t.cast_interrupt_radiation_j * 1000) == spent
+    end
+  end
+
   for {preset, x, micro, origin_x} <- [
         {"hot_throw", 0.37, {3, 84, 100}, -0.025},
         {"hot_throw", 0.495, {4, 84, 100}, 0.1},
@@ -436,23 +522,14 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     @tag bounds: %{rx_min: 0}, formation: true
     test "片界形成按实际中心判定 #{preset} x=#{x}", c do
       {preset, x, micro, origin_x} = unquote(Macro.escape({preset, x, micro, origin_x}))
-      bytes = VoxelRegion.Prefab.encode(%{cells: [{{0, 0, 0}, 11}], children: []})
-      dir = Path.join(c.root, "target")
-      File.mkdir!(dir)
-      File.write!(Path.join(dir, "target.vxpd"), bytes)
-      :ok = World.publish_prefabs(c.w, dir)
-      {:ok, _} = World.place_prefab(c.w, :crypto.hash(:sha256, bytes), micro, 0)
-      a = %{c.a | eye: {x, 10.5625, 8.5625}, feet: {x, 9.0, 8.5625}}
-      :ok = GenServer.call(a.player, {:pose, a.eye, a.feet})
-      :ok = GenServer.call(a.player, :watch_cast)
       norm = :math.sqrt(4 * 4 + 0.005 * 0.005)
 
       direction =
         if preset == "hot_throw", do: {0.005 / norm, 0.0, 4 / norm}, else: {-1.0, 0.0, 0.0}
 
-      assert {:ok, %{micro: ^micro, granularity: 2} = hit} =
-               World.remote_surface_query(c.w, a, %{purpose: 1, direction: direction})
-
+      place_boundary_target(c, micro)
+      {a, hit} = boundary_target(c, x, micro, direction)
+      :ok = GenServer.call(a.player, :watch_cast)
       request = aimed(c, preset, direction, hit)
 
       request =
