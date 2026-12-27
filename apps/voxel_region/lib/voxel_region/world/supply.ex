@@ -163,6 +163,25 @@ defmodule VoxelRegion.World.Supply do
 
   def detach(state, _pid), do: state
 
+  @doc "连施按动作键读取确认姿态与落脚权限，沿用供能的一拍截止时间。"
+  def volley_pose(actor) do
+    request =
+      :gen_server.send_request(
+        actor.player,
+        {VoxelRegion.World.Volley, actor.identity, actor.action_key}
+      )
+
+    response(request, Structure.tick_ms())
+  end
+
+  defp response(req, timeout) do
+    case :gen_server.receive_response(req, timeout) do
+      {:reply, reply} -> reply
+      {:error, _} -> {:error, :offline}
+      :timeout -> {:error, :context_timeout}
+    end
+  end
+
   # 按只读供能契约读取角色，每个供能会话仅发一次，整批共用一拍截止时间。
   defp sources(links) do
     deadline = System.monotonic_time(:millisecond) + Structure.tick_ms()
@@ -171,16 +190,7 @@ defmodule VoxelRegion.World.Supply do
     |> Enum.map(fn {_, _, l} -> {l.player, l.identity} end)
     |> Enum.uniq()
     |> Enum.map(fn {pid, id} = k -> {k, :gen_server.send_request(pid, {__MODULE__, id})} end)
-    |> Map.new(fn {k, req} ->
-      result =
-        case :gen_server.receive_response(req, {:abs, deadline}) do
-          {:reply, reply} -> reply
-          {:error, _} -> {:error, :offline}
-          :timeout -> {:error, :context_timeout}
-        end
-
-      {k, result}
-    end)
+    |> Map.new(fn {k, req} -> {k, response(req, {:abs, deadline})} end)
   end
 
   @doc "热提交开始时淘汰到期签名，依次扣款和截流，返回各目标的有序实付输入及账户变更。"

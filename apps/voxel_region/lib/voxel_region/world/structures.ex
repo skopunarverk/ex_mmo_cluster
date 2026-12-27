@@ -414,14 +414,10 @@ defmodule VoxelRegion.World.Structures do
 
       starts =
         case group.form_anchor.id do
-          anchor when anchor in ["anchor.volley", "anchor.sphere"] ->
-            # 施法域内的任一出发点（天顶圆盘或目标球壳），覆盖完整本地施法域平移包围盒。
+          anchor when anchor in ["anchor.volley", "anchor.sphere", "anchor.halo"] ->
+            # 阵面锁定在世界中，移动后的眼点与任一生成点可相距整个施法域。
             r = catalog.limits.local_domain_m
             [{ex - r, ey - r, ez - r}, {ex + r, ey + r, ez + r}]
-
-          "anchor.halo" ->
-            # 施法者背后竖直双圈阵面（最大翼展 ≤ 2.4 m，后移 1.05 m）。
-            [{ex - 3.5, ey - 2.5, ez - 3.5}, {ex + 3.5, ey + 3.0, ez + 3.5}]
 
           "anchor.hand" ->
             [hand_point(actor, request.direction)]

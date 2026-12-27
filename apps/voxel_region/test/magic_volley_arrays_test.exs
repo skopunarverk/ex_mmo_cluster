@@ -136,6 +136,19 @@ defmodule VoxelRegion.MagicVolleyArraysTest do
 
   test "Volley 几何分布纯值不变量：BackHalo 背后竖直共面；TargetSphere 上半球仰角 ≥ 18° 且初速直指球心" do
     eye = {0.5, 2.5, 0.5}
+
+    # 从圆盘上方看，先越界的是 y=0.5 的目标格中心。顶面中心和整个圆盘仍在域内。
+    disc =
+      Volley.lock(%{micro: {16, 7, 16}}, 0.0, eye, %{
+        "count" => 16,
+        "interval_cs" => 50,
+        "height_mm" => 4500,
+        "radius_mm" => 1400
+      })
+
+    assert Volley.in_domain?(disc, {2.5, 6.5, 2.5}, 6.0)
+    refute Volley.in_domain?(disc, {2.5, 6.51, 2.5}, 6.0)
+
     aim = {1.0, 0.0, 0.0}
     halo = Volley.lock_halo(eye, aim, %{"count" => 12, "interval_cs" => 35, "radius_mm" => 2100})
     assert halo.pattern == :halo
@@ -199,9 +212,23 @@ defmodule VoxelRegion.MagicVolleyArraysTest do
 
     # 消费第二发连施消息
     assert_receive {:scheduled, {:volley_step, 101, _} = msg, 350}, 2_000
+    :ok = GenServer.call(c.a.player, {:pose, {0.5, 2.5, 1.3}, {0.5, 1.0, 1.3}})
     send(c.w, msg)
     MagicWorld.await(fn -> volleys.()[101][:emitted] == 2 end)
     MagicWorld.closed(c)
+  end
+
+  test "光轮首发后在域内移到墙后，按当前眼点拒绝余发且不追扣", c do
+    halo = Enum.find(c.catalog.presets, &(&1.id == "halo_barrage"))
+    assert {:ok, %{seq: seq}} = do_spell(c, c.a, halo.program, {1.0, 0.0, 0.0})
+    assert_receive {:scheduled, {:volley_step, 101, _} = msg, 350}, 2_000
+    before = MagicWorld.balance(c, c.a)
+    {:ok, _} = World.apply_edits(c.w, for(y <- 1..4, z <- -2..3, do: {{1, y, z}, 11}))
+    :ok = GenServer.call(c.a.player, {:pose, {2.2, 2.5, 0.5}, {2.2, 1.0, 0.5}})
+    send(c.w, msg)
+    assert MagicWorld.balance(c, c.a) == before
+    assert Map.has_key?(MagicWorld.snapshot(c).structures, {seq, 0})
+    assert World.simulation_snapshot(c.w, [101], {{-2, -2, -2}, {2, 2, 2}}).volleys == %{}
   end
 
   test "World 集成：halo_barrage 背后有石墙阻挡生成点时起手拒绝 :cast_obstructed 且不扣能", c do
@@ -250,6 +277,7 @@ defmodule VoxelRegion.MagicVolleyArraysTest do
 
     # 第二发不同发射点同样指向球心
     assert_receive {:scheduled, {:volley_step, 101, _} = msg, 220}, 2_000
+    :ok = GenServer.call(c.a.player, {:pose, {-0.3, 2.5, 0.5}, {-0.3, 1.0, 0.5}})
     send(c.w, msg)
     MagicWorld.await(fn -> volleys.()[101][:emitted] == 2 end)
     MagicWorld.closed(c)

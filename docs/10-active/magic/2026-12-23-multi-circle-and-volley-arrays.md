@@ -108,3 +108,11 @@
 | **服务端 World 集成（`voxel_region`）** | ① `halo_barrage` 无需方块目标直接向准星连发，逐发扣费、遮挡拒发、满配额/移动终止；② `sphere_convergence` 在 3.5 m 外成功展开半径 2 m 球壳并从不同方位向球心发射（命中球心方向验证），超 6 m 域必拒；③ `PropertyBatch.volleys` 增量编解码往返一致 | 同上（World 集成用例） |
 | **客户端算法与渲染（UE Automation）** | ① 全量目录预设测试：`draw_1mj/2mj` 降回 `N=3`、`railgun_coin` 识别 `LaunchSpeedMps ≥ 200 m/s` 命中 A1a、`remote_*` 不落 `HandHorizontal`、`explosion`/`sky_pillar` 命中 A2+A4、`cold_trap` 命中 A2 冷排热、`halo_barrage` 命中 `BackHalo`、`sphere_convergence` 命中 `TargetSphere`；② 闭式急刹角 $\theta(\tau)$ 连续无跳变且终点精确对齐 `2π/N`；③ $C^1$ 停走相位连续单调零瞬移；④ `FVoxelSpellCircleDisplay` 生成对应辅助组件与 LOD 收敛；⑤ `VoxelStructureDisplay` 解码涌现环生命周期清理 | Win64: `python Docs/R5/tools/build.py` + `python Docs/R5/tools/run_tests.py filter=Voxim.Magic+Voxim.Presentation` |
 | **UE 5.8 视觉真机实拍** | 使用 `AVoxelSpellCirclePreviewActor` 离线 4K 带 Bloom + ACES + EyeAdaptation 实拍 `fireball`、`railgun_coin`、`cold_trap`、`explosion`、`fire_rain`、`halo_barrage`、`sphere_convergence`，人工肉眼核验清晰度与零糊屏 | UE 离线 Python 实拍 + 读图肉眼核对 |
+
+### 2026-12-26 连施期施法域
+
+首发后 Player 按确认眼点持续检查 World 锁定的目标宏格中心和阵列包络，复用 Volley 的 T6 几何与目录半径。前摇仍按 0.25 m 和 `allow_move` 判定。天顶圆盘取最远盘沿，球壳和光轮取中心距加半径。前两者还必须包含目标宏格中心，光轮无目标格。恰好达到上限可继续，越界立即通知 World 以 `:moved` 结束余发。
+
+World 在每发的页闭包计算前按会话和动作键读取一次确认姿态，复核施法域并用同一姿态检查通路和脚下，锁定阵列和单发报价不变。沿用 Supply 的限时读取方式与 [OTP gen_server 请求及有界应答](https://www.erlang.org/doc/apps/stdlib/gen_server.html#receive_response/2)，避免每个移动拍上报姿态。读取超时或失效停止余发，冷页重放复用本发输入。普通施法可与已有连施并行，原有替换、离场、死亡、准入与支付规则不变。
+
+WSL 下两应用分别执行 `mix test --no-start`。cast_action_test 用真实首发通知驱动 Player 回调，观察三阵域内走位、越界消息和前摇取消。magic_structure_world_test 与 magic_volley_arrays_test 由独立 World、角色替身和可控时钟核对逐发结构、遮挡、停止日志和余额。日志在 WSL 独立副本 ~/volley-domain-0c111，未覆盖 UE 操作。
