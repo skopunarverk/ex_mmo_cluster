@@ -129,3 +129,9 @@ WSL 下两应用分别执行 `mix test --no-start`。cast_action_test 用真实�
 - Player 进入战斗留场清阵并按 PID、动作键、生命代次撤销 World 余发。World 的 token 在冷页重放时仍须有效。根据 [OTP 信号顺序](https://www.erlang.org/doc/system/ref_man_processes.html#signals)，不同发送者之间没有顺序保证，迟到登记也要撤销，慢回包测试用受控放行及清阵通知。
 - 沿用 Damage 的 DDA、ShardBounds 半开片界及飞行交接规则。形成段无远端授权时拒绝，预测只读首个出口前的本片页。首发和余发使用锁定子阵的实际方向。光轮仅相对眼点定位，负 Y 与正 Y 使用同一 T6 包络。
 - WSL 下在对应应用执行 `mix test --no-start test/scene_server/movement/revive_relocation_test.exs` 和 `mix test --no-start test/magic_volley_arrays_test.exs`。真实 Scene 在主世界空域上以岛服替身提供碰撞与禁写脚点，移交后检查真实 World 的结构和余额。另用权威替身核对留场和迟到登记消息。另跑 `mix test --no-start test/scene_server/movement/caster_energy_pg_test.exs`，以真实 Player 和文件 World 冻结第二孔弹道页，核对撤阵、结构、余额与重接。独立 World 配角色替身另验迟到旧键和 token。另以同一世界只读副本对照片外墙和双轴穿页。仅验证服务端。
+
+### 2026-12-27 首发提交与片界反例
+
+- 依 [OTP 消息顺序](https://www.erlang.org/doc/system/ref_man_processes.html#signals)，World 与重挂入口之间不能假定先后。Player 在留场时按在途动作键及已登记键撤余发，重挂后仍检查断线代次。World 在首次登记前按 [OTP receive](https://www.erlang.org/doc/system/expressions.html#receive) 零等待取已到达的 PID、动作键、生命精确撤销，仅首发扫描一次邮箱。之后到达的撤销仍由常规入口处理，保留已提交首发。以真实 Player、文件 World 和手动时钟在首发写入后暂停，分别先同身份重挂和换 epoch，检查无旧阵、无续费、能再施。
+- 沿用 [PBRT 的射线与包围盒区间](https://www.pbr-book.org/4ed/Shapes/Basic_Shape_Interface) 和本项目半开片界。形成段检查两端归属，合法零时出口仍交接。锁面前只读瞄准与局部页，锁面后用实际偏移球心或朝向半尺寸推导走廊。文件 World 对照手点两侧、首孔零点与微扰、冷页与热页的附面预测。
+- WSL 各应用执行 `mix test --no-start test/scene_server/movement/caster_energy_pg_test.exs` 和 `mix test --no-start test/magic_volley_arrays_test.exs`。因涉及共享动作和弹道读集再跑两应用全量。日志在 ~/v91994-r3-logs，仅覆盖服务端。

@@ -243,7 +243,7 @@ flowchart LR
 - 预计飞行时长 T（`Structures.flight_horizon_s/4`，由报价推导）：T = (⌊life_s / 0.5 s⌋ + 1) × 0.5 s；有质量者再取
   min(T, t_fall)，t_fall = (v_y + √(v_y² + 2gD))/g，D = 出发点高出施法者脚下支撑格底面的高度（至少 1 m）。T 只限定两件事：
   施放时的弹道预测（`Semblance.trace/8`，读不出 canonical 的弦段处提前结束）与出手 / 第 k 步检查的读取闭包、前摇驻留里的
-  飞行走廊（`Structures.flight_plan/5` → `Projectiles.corridor_keys/1`）。T 之后的飞行由 `Projectiles` 的页闸按段装入。
+  飞行走廊（`Structures.flight_plan/6` → `Projectiles.corridor_keys/2`）。附面投掷从冻结命中面沿法线偏移朝向半尺寸。手点和阵列孔必须在本片形成，合法的零时出口仍按飞行交接。T 之后的飞行由 `Projectiles` 的页闸按段装入。
 - 线上记录：飞行中的记录带 `flying` 状态位，`flight_s`/`rest` 是施放时到预计飞行时长为止的预测（与 4a golden 同义）；客户端在
   `flying` 位置位时按 t0、初速（有质量者加重力）外推，**不按 `flight_s` 截断**；飞行结束由下一条记录给出真实终点
   （停住的 live 1 不带 `flying`，或 live 2–6 终态快照，`flight_s` 为真实飞行时长、`rest` 为真实落点）。

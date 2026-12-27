@@ -1,9 +1,30 @@
 defmodule VoxelRegion.TestSupport.HeldPageLog do
-  @moduledoc "只测试：真实文件后端，下一次read_pages在读取边界等显式放行；不修改返回的canonical真值。"
+  @moduledoc "只测试：真实文件后端，在指定的读页或扣费写入后等显式放行，保留原始结果。"
   alias VoxelRegion.TestSupport.Log
   defdelegate open(path, cv), to: Log
   defdelegate replay(path), to: Log
-  defdelegate append(path, txn), to: Log
+
+  def append(path, txn) do
+    result = Log.append(path, txn)
+
+    if txn[:caster_energy] && result == :ok do
+      gate = {__MODULE__, path, :commit}
+
+      if owner = :persistent_term.get(gate, nil) do
+        :persistent_term.erase(gate)
+        send(owner, {:committed, self(), txn.caster_energy})
+
+        receive do
+          :continue_commit -> :ok
+        after
+          5000 -> raise "等待放行首发超时"
+        end
+      end
+    end
+
+    result
+  end
+
   defdelegate checkpoint(path, txn), to: Log
   defdelegate prefix(path), to: Log
   defdelegate clear_unpublished(path, prefix), to: Log

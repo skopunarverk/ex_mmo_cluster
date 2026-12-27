@@ -74,7 +74,7 @@ defmodule VoxelRegion.MagicVolleyArraysTest do
     {dx / l, dy / l, dz / l}
   end
 
-  defp do_spell(c, a, program, dir, opts \\ []) do
+  defp spell_request(c, a, program, dir, opts) do
     seq = System.unique_integer([:positive, :monotonic])
 
     base = %{
@@ -104,7 +104,11 @@ defmodule VoxelRegion.MagicVolleyArraysTest do
         base
       end
 
-    actor = Map.merge(a, %{received_us: seq * 1_000_000, clock_node: node()})
+    {Map.merge(a, %{received_us: seq * 1_000_000, clock_node: node()}), request}
+  end
+
+  defp do_spell(c, a, program, dir, opts \\ []) do
+    {actor, request} = spell_request(c, a, program, dir, opts)
     # 常规授权助手观察周边 27 页，会提前加载下一发才需要的页。
     if opts[:cold] do
       :ok = GenServer.call(a.player, :watch_cast)
@@ -204,6 +208,119 @@ defmodule VoxelRegion.MagicVolleyArraysTest do
     assert {0, {0, 1, 0}} in keys
     refute {0, {3, 0, 0}} in keys
     refute {0, {2, 0, 0}} in keys
+  end
+
+  @bolt Base.decode16!(
+          "020101000700010002000032000000000000010010006401001b0fa001001e7530010001002201002c00",
+          case: :mixed
+        )
+  @tag :boundary
+  test "手点片外无论有墙与否都拒绝，片内允许发射", c do
+    {:ok, %{groups: [group]}} = Program.decode_ir(@bolt, c.catalog)
+
+    for wall <- [false, true] do
+      if wall, do: assert({:ok, _} = World.apply_edit(c.w, {-1, 10, 8}, 11))
+      local = %{:sys.get_state(c.w) | shard_bounds: VoxelRegion.ShardBounds.new!(rx_min: 0)}
+
+      fire = fn x ->
+        actor = %{c.a | eye: {x, 10.5, 8.5}, feet: {x, 9.0, 8.5}}
+
+        World.Structures.launch(
+          local,
+          actor,
+          %{direction: {-1.0, 0.0, 0.0}},
+          group,
+          %{},
+          %{life_s: 2.0},
+          c.catalog
+        )
+      end
+
+      assert {:ok, %{contact: nil, flight_s: duration}, _} = fire.(0.6)
+      assert_in_delta duration, 0.1 / 30, 1.0e-9
+      assert {:error, :cast_obstructed, ^local} = fire.(0.4)
+    end
+  end
+
+  @tag :boundary
+  test "首孔恰在半开片界下界仍能向外飞行，片外拒绝", c do
+    bytes = Enum.find(c.catalog.presets, &(&1.id == "halo_barrage")).program
+    {:ok, %{groups: [group]}} = Program.decode_ir(bytes, c.catalog)
+    state = %{:sys.get_state(c.w) | shard_bounds: VoxelRegion.ShardBounds.new!(rx_min: 0)}
+    dir = {-0.6, 0.0, 0.8}
+
+    for dx <- [-1.0e-6, 1.0e-6, 0.0] do
+      x = 0.2734479478898776 + dx
+      actor = %{c.a | eye: {x, 10.5, 8.5}, feet: {x, 9.0, 8.5}}
+      effect = Volley.lock_halo(actor.eye, dir, group.form_anchor.params) |> Volley.at(0)
+      if dx == 0, do: assert(elem(effect.target, 0) == 0)
+
+      result =
+        World.Structures.launch(
+          state,
+          actor,
+          %{direction: dir},
+          group,
+          effect,
+          %{life_s: 2.0},
+          c.catalog
+        )
+
+      if dx < 0 do
+        assert {:error, :cast_obstructed, ^state} = result
+      else
+        assert {:ok, %{contact: nil} = launch, _} = result
+        assert launch.flight_s == 0 == (dx == 0)
+        assert World.Structures.body(group, c.catalog, actor, launch, 0, nil).flight
+      end
+    end
+  end
+
+  for cold <- [true, false] do
+    @tag :boundary
+    test "附面掠射按实际球心装入墙页 cold=#{cold}", c do
+      {:ok, _} = World.apply_edit(c.w, {64, 10, 63}, 11)
+      {:ok, _} = World.apply_edit(c.w, {32, 10, 64}, 11)
+      a = %{c.a | eye: {28.5, 10.5, 63.996}, feet: {28.5, 9.0, 63.996}}
+      :ok = GenServer.call(a.player, {:pose, a.eye, a.feet})
+      <<2, 1, 1, 7::16, rest::binary>> = @bolt
+      bytes = <<2, 1, 1, 8::16, 255, rest::binary>>
+      dir = {:math.sqrt(1 - 0.001 * 0.001), 0.0, 0.001}
+      :ok = GenServer.call(a.player, :watch_cast)
+
+      {actor, request} = spell_request(c, a, bytes, dir, resolve_voxel: true)
+
+      # 用同一墙和锁面样本，冷页组在取准星后重启，避免工具预读影响断言。
+      c =
+        if unquote(cold) do
+          :ok = World.compact(c.w)
+          stop_supervised!(:world)
+          %{c | w: MagicWorld.start_world(c)}
+        else
+          c
+        end
+
+      task = Task.async(fn -> World.spell_intent(c.w, actor, request) end)
+      assert_receive {:cast_ready, key}, 3000
+      state = :sys.get_state(c.w)
+      page = {0, {1, 0, 0}}
+      assert World.Pages.resident?(state, page) == not unquote(cold)
+      assert {:ok, {[], resident, []}} = World.Casting.residency_dependencies(state)
+      assert page in resident
+
+      for tag <- [:check_cast, :authorize_cast] do
+        assert {[], keys, []} = World.Closure.needs(state, {tag, key, a, request})
+        assert page in keys
+      end
+
+      {:ok, current} = a.refresh.(a.player, a.identity)
+      send(c.w, {:authorize_cast, key, current, request})
+      assert {:ok, %{outcome: nil, seq: seq}} = Task.await(task)
+      body = :sys.get_state(c.w).thermal.structures[{seq, 0}].body
+      assert_in_delta elem(body.origin, 2), 63.95, 1.0e-9
+      assert_in_delta elem(body.rest, 0), 63.95, 1.0e-9
+      assert elem(body.rest, 2) < 64
+    end
   end
 
   test "旧键的结束通知不能清空新阵", c do

@@ -482,6 +482,7 @@ defmodule SceneServer.Movement.Player do
         foot_surface_class: 0,
         action: nil,
         volley_origin: nil,
+        disconnect_gen: 0,
         action_seq: 0,
         # 只持有本Player转交的施法/报价等待；World接纳和支付真值仍由原owner维护。
         spell_requests: %{},
@@ -981,20 +982,19 @@ defmodule SceneServer.Movement.Player do
 
       restore_stream(state)
 
-      if state.volley_origin do
-        {key, _} = state.volley_origin
-
-        send(
-          state.authority_ref,
-          {:volley_disconnected, state.id, self(), key, state.life_generation}
-        )
+      # 首发授权已清动作槽，但 World 回复前请求仍由 Player 持有。
+      for {_, %{key: key}} <- state.spell_requests, key != nil do
+        disconnect_volley(state, key)
       end
+
+      if state.volley_origin, do: disconnect_volley(state, elem(state.volley_origin, 0))
 
       next = %{
         state
         | gate: nil,
           ready: false,
           volley_origin: nil,
+          disconnect_gen: state.disconnect_gen + 1,
           detached_linger_until_tick: until_tick,
           transfer: nil,
           slots: nil,
@@ -1632,21 +1632,18 @@ defmodule SceneServer.Movement.Player do
 
   def handle_info({:volley_origin, _, nil}, state), do: {:noreply, state}
 
-  def handle_info({:volley_origin, key, _}, %{body: %{status: :dead}} = state) do
+  def handle_info({:volley_origin, key, _, _}, %{body: %{status: :dead}} = state) do
     send(state.authority_ref, {:volley_dead, state.id, self(), key, state.life_generation})
     {:noreply, state}
   end
 
-  def handle_info({:volley_origin, key, _}, %{ready: false} = state) do
-    send(
-      state.authority_ref,
-      {:volley_disconnected, state.id, self(), key, state.life_generation}
-    )
-
+  def handle_info({:volley_origin, {identity, _} = key, _, gen}, state)
+      when not state.ready or state.identity != identity or state.disconnect_gen != gen do
+    disconnect_volley(state, key)
     {:noreply, state}
   end
 
-  def handle_info({:volley_origin, key, domain}, state),
+  def handle_info({:volley_origin, key, domain, _}, state),
     do: {:noreply, interrupt_volley(%{state | volley_origin: {key, domain}})}
 
   def handle_info({:cast_checkpoint, _}, state), do: {:noreply, state}
@@ -3570,7 +3567,9 @@ defmodule SceneServer.Movement.Player do
 
   defp spell_context(state, ingress \\ %{}) do
     with {:ok, pose} <- supply_context(state) do
-      actor = Map.merge(ingress, actor_context(state, pose))
+      actor =
+        Map.merge(ingress, actor_context(state, pose))
+        |> Map.put(:disconnect_gen, state.disconnect_gen)
 
       case SceneServer.Movement.FloatingIslandBridge.footing(
              state.floating_island,
@@ -3970,6 +3969,13 @@ defmodule SceneServer.Movement.Player do
       elapsed_s < start + adjust + inject -> k
       true -> step_in_progress(rest, elapsed_s, k + 1, start + adjust + inject)
     end
+  end
+
+  defp disconnect_volley(state, key) do
+    send(
+      state.authority_ref,
+      {:volley_disconnected, state.id, self(), key, state.life_generation}
+    )
   end
 
   defp interrupt_volley(%{volley_origin: {key, {shape, limit}}} = state) do

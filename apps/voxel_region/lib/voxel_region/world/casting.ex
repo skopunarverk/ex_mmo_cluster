@@ -2287,7 +2287,11 @@ defmodule VoxelRegion.World.Casting do
       ) do
     quote = Cost.quote_structure(program, state.magic, site(state, actor, 0.0))
 
-    effect = if Volley.volley_anchor?(group.form_anchor.id), do: pending.checked.effect, else: %{}
+    effect =
+      if group.form_anchor.id == "anchor.surface" or Volley.volley_anchor?(group.form_anchor.id),
+        do: pending.checked.effect,
+        else: %{}
+
     flight_corridor(state, actor, request, group, effect, quote)
   end
 

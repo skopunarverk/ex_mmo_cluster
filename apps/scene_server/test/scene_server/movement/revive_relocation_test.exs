@@ -828,7 +828,7 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
     key = {start.identity, 11}
     life = :sys.get_state(p).life_generation
     shape = %{pattern: :halo, center: Player.eye_position(dead_at), radius: 1.0}
-    send(p, {:volley_origin, key, {shape, 6}})
+    send(p, {:volley_origin, key, {shape, 6}, 0})
     assert {^key, _} = :sys.get_state(p).volley_origin
     kill(p)
     assert_receive {:authority, {:volley_dead, 20, ^p, ^key, ^life}}, 2000
@@ -1068,13 +1068,13 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
       radius: 1.0
     }
 
-    send(p, {:volley_origin, key, {shape, 6}})
+    send(p, {:volley_origin, key, {shape, 6}, 0})
     assert {^key, _} = :sys.get_state(p).volley_origin
     assert {:ok, :lingering, _} = Scene.disconnect(ctx.scene, who)
     assert :sys.get_state(p).volley_origin == nil
     assert_receive {:authority, {:volley_disconnected, 20, ^p, ^key, ^life}}
     late = {who, 12}
-    send(p, {:volley_origin, late, {shape, 6}})
+    send(p, {:volley_origin, late, {shape, 6}, 0})
     assert_receive {:authority, {:volley_disconnected, 20, ^p, ^late, ^life}}
     fresh = %{who | session_epoch: 4}
     assert {:ok, ^p} = Scene.reattach_linger(ctx.scene, {20, fresh}, self())

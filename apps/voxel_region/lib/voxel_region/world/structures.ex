@@ -199,21 +199,21 @@ defmodule VoxelRegion.World.Structures do
   def volley_path(state, eye, origin) do
     zero = {0.0, 0.0, 0.0}
 
-    case volley_trace(state, eye, origin, zero, zero, 0.0, false) do
+    case formation_trace(state, eye, origin, zero, zero, 0.0, false) do
       {{:free, _}, next} -> {:ok, next}
       {_, next} -> {:error, :cast_obstructed, next}
     end
   end
 
   # 分片是 XZ 半开矩形，眼与生成格同属本片即覆盖整条线段（含零长段）。
-  defp volley_trace(state, eye, origin, velocity, half, horizon, massless) do
+  defp formation_trace(state, eye, origin, velocity, half, horizon, massless) do
     bounds = state[:shard_bounds]
 
     if ShardBounds.owns_cell?(bounds, Semblance.macro(eye)) and
          ShardBounds.owns_cell?(bounds, Semblance.macro(origin)) do
       Semblance.trace(eye, origin, velocity, half, horizon, state, &predict_cast/5, massless)
     else
-      {{:miss, 0.0}, state}
+      {:outside_shard, state}
     end
   end
 
@@ -221,7 +221,7 @@ defmodule VoxelRegion.World.Structures do
   def launch(state, actor, request, %Group{} = group, effect, quote, %Catalog{} = catalog) do
     direction = Volley.direction(group, effect, request.direction)
     eye = actor.eye
-    shape = oriented_shape(shape_params(group), direction, has_contact_coupling?(group))
+    shape = launch_shape(group, direction)
     has_contact? = has_contact_coupling?(group)
     half = half(shape)
     massless = shape["mass_g"] == nil
@@ -237,12 +237,16 @@ defmodule VoxelRegion.World.Structures do
         target = effect.target
 
         # 生成点来自 World 锁定的连施阵列（天顶圆盘 / 背后竖直阵 / 目标球壳），眼点至该点不可穿墙。后续飞行走普通结构的首碰路径。
+        duration = horizon.(target)
+
         {trace, state} =
-          volley_trace(state, eye, target, velocity, half, horizon.(target), massless)
+          formation_trace(state, eye, target, velocity, half, duration, massless)
 
         case trace do
           {:hit, t, _, _} when t == 0 -> {:error, :cast_obstructed, state}
-          {:miss, t} when t == 0 -> {:error, :cast_obstructed, state}
+          # 半开下界向外发射时，本片预测时长恰为零，仍须交给飞行驱动。
+          reason when reason in [:outside_shard, :unreadable] -> {:error, :cast_obstructed, state}
+          {:miss, t} when t == 0 and duration > 0 -> {:error, :cast_obstructed, state}
           _ -> {:ok, launch(trace, target, velocity, massless), state}
         end
 
@@ -283,19 +287,13 @@ defmodule VoxelRegion.World.Structures do
             do: standing_front_point(actor, direction, half),
             else: hand_point(actor, direction)
 
-        {trace, state} =
-          Semblance.trace(
-            eye,
-            hand,
-            velocity,
-            half,
-            horizon.(hand),
-            state,
-            &predict_cast/5,
-            massless
-          )
+        case formation_trace(state, eye, hand, velocity, half, horizon.(hand), massless) do
+          {reason, next} when reason in [:outside_shard, :unreadable] ->
+            {:error, :cast_obstructed, next}
 
-        {:ok, launch(trace, hand, velocity, massless), state}
+          {trace, next} ->
+            {:ok, launch(trace, hand, velocity, massless), next}
+        end
 
       "anchor.surface" ->
         %{site: site, normal: normal, target: hit} = effect
@@ -404,40 +402,31 @@ defmodule VoxelRegion.World.Structures do
         )
   end
 
-  @doc """
-  读取闭包用的飞行计划（纯函数）：没有〈投〉为 nil；否则 `%{starts, velocity, massless, horizon_s}`。〈握〉的出发点是手边；
-  〈附〉的出发点是眼睛射线在施法域 [0, `limits.range_m`] 内的某一格面点，闭包时尚未求交，所以取该线段两端，走廊覆盖
-  两端弹道之间的全部（弹道对出发点是平移，中间出发点的弦段落在两端弦段的包围盒里）；预计飞行时长取两端中较高者的
-  下降高度（t_fall 随 D 单调增，取上界）。与 `launch/7` 的预测同一套公式。
-  """
-  def flight_plan(actor, request, %Group{} = group, quote, %Catalog{} = catalog, effect) do
-    velocity = throw_velocity(group, quote, Volley.direction(group, effect, request.direction))
+  defp launch_shape(group, direction),
+    do: oriented_shape(shape_params(group), direction, has_contact_coupling?(group))
+
+  @doc "锁面后与出手共用实际起点、朝向半尺寸和预计飞行时长。未投掷时无走廊。"
+  def flight_plan(actor, request, %Group{} = group, quote, %Catalog{}, effect) do
+    direction = Volley.direction(group, effect, request.direction)
+    velocity = throw_velocity(group, quote, direction)
 
     if velocity != {0.0, 0.0, 0.0} do
-      massless = shape_params(group)["mass_g"] == nil
-      {ex, ey, ez} = eye = actor.eye
-      {dx, dy, dz} = request.direction
-      range = catalog.limits.range_m
+      shape = launch_shape(group, direction)
+      massless = shape["mass_g"] == nil
 
-      starts =
+      {_, y, _} =
+        start =
         case group.form_anchor.id do
-          anchor when anchor in ["anchor.volley", "anchor.sphere", "anchor.halo"] ->
-            [effect.target]
-
-          "anchor.hand" ->
-            [hand_point(actor, request.direction)]
-
-          "anchor.surface" ->
-            [eye, {ex + dx * range, ey + dy * range, ez + dz * range}]
+          "anchor.hand" -> hand_point(actor, direction)
+          "anchor.surface" -> Semblance.rest_on_face(effect.site, effect.normal, half(shape))
+          anchor when anchor in ["anchor.volley", "anchor.sphere", "anchor.halo"] -> effect.target
         end
 
-      top = starts |> Enum.map(&elem(&1, 1)) |> Enum.max()
-
       %{
-        starts: starts,
+        starts: [start],
         velocity: velocity,
         massless: massless,
-        horizon_s: flight_horizon_s(quote, velocity, massless, drop_m(actor, top))
+        horizon_s: flight_horizon_s(quote, velocity, massless, drop_m(actor, y))
       }
     end
   end
@@ -626,7 +615,7 @@ defmodule VoxelRegion.World.Structures do
         combat_scope
       ) do
     direction = Map.get(launch, :direction, {1.0, 0.0, 0.0})
-    shape = oriented_shape(shape_params(group), direction, has_contact_coupling?(group))
+    shape = launch_shape(group, direction)
     flying = launch.velocity != {0.0, 0.0, 0.0} and (launch.flight_s > 0 or launch.contact == nil)
 
     anchor_type =

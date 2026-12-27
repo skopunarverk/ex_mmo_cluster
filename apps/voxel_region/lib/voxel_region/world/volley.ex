@@ -219,13 +219,41 @@ defmodule VoxelRegion.World.Volley do
       "voxel_volley cid=#{cid} request_id=#{pending.request.request_id} index=#{i + 1} count=#{n} seq=#{seq} origin=#{inspect(effect.target)} spent_mj=#{quote.total_mj}"
     )
 
+    if i == 0 and n > 1 and disconnected?(pending.actor) do
+      Casting.end_volley(state, cid)
+    else
+      schedule_next(state, pending, effect, quote)
+    end
+  end
+
+  def advance(state, _, _, _, _), do: state
+
+  # 首发写入期间 World 不能处理下一条消息。只取该生命该动作已到达的撤销，
+  # 不等待角色回调。稍后才到达的撤销仍由 World 常规入口处理。
+  defp disconnected?(%{cid: cid, player: pid, action_key: key, life_generation: life}) do
+    receive do
+      {:volley_disconnected, ^cid, ^pid, ^key, ^life} -> true
+    after
+      0 -> false
+    end
+  end
+
+  defp schedule_next(state, pending, %{index: i, count: n} = effect, quote) do
+    cid = pending.actor.cid
+
     if i + 1 < n do
       domain_m =
         if i == 0 do
           [group] = pending.program.groups
           limit = Cost.domain_m(group, state.magic)
           shape = Map.take(effect, [:pattern, :center, :radius, :target_cell])
-          send(pending.actor.player, {:volley_origin, pending.actor.action_key, {shape, limit}})
+
+          send(
+            pending.actor.player,
+            {:volley_origin, pending.actor.action_key, {shape, limit},
+             pending.actor.disconnect_gen}
+          )
+
           limit
         else
           state.volleys[cid].domain_m
@@ -252,8 +280,6 @@ defmodule VoxelRegion.World.Volley do
       %{state | volleys: Map.delete(state.volleys, cid)}
     end
   end
-
-  def advance(state, _, _, _, _), do: state
 
   @doc "每个定时 token 只请求一次姿态，World 无需等待角色进程。"
   def prepare(state, cid, token) do
@@ -295,7 +321,8 @@ defmodule VoxelRegion.World.Volley do
   defp validate_pose(%{pending: %{actor: actor}} = step, {:ok, pose}) do
     cond do
       pose.player != actor.player or pose.identity != actor.identity or
-        pose.action_key != actor.action_key or pose.life_generation != step.life ->
+        pose.action_key != actor.action_key or pose.life_generation != step.life or
+          pose.disconnect_gen != actor.disconnect_gen ->
         {:error, :invalid_session}
 
       not in_domain?(step.effect, pose.eye, step.domain_m) ->

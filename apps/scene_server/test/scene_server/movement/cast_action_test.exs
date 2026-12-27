@@ -49,6 +49,7 @@ defmodule SceneServer.Movement.CastActionTest do
       movement_scales: [{0, 1.0, 1.0}],
       action: nil,
       volley_origin: nil,
+      disconnect_gen: 0,
       floating_island: nil,
       action_seq: 0,
       # Scene 启动 Player 时恒给 scene，Player.init 恒设 embedded/stream（actor_context 与 domain_at 读之）；夹具补上同一字段。
@@ -553,7 +554,7 @@ defmodule SceneServer.Movement.CastActionTest do
     chain = %{id: "feed.chain", params: %{"length_m" => 4}}
 
     pending = %{
-      actor: %{cid: 10, player: owner, action_key: key, life_generation: 1},
+      actor: %{cid: 10, player: owner, action_key: key, disconnect_gen: 0, life_generation: 1},
       program: %{groups: [%{energy: [chain]}]},
       request: c.request,
       record: %{t0_us: 0},
@@ -563,7 +564,7 @@ defmodule SceneServer.Movement.CastActionTest do
     world = %{clock: {Clock, nil}, volleys: %{}, magic: %{limits: %{local_domain_m: 6}}}
     step = Volley.advance(world, pending, effect, %{total_mj: 1}, 1).volleys[10]
     Clock.cancel_timer(world, step.timer)
-    assert_received {:volley_origin, ^key, {_, 4}} = start
+    assert_received {:volley_origin, ^key, {_, 4}, 0} = start
 
     {:noreply, s} =
       Player.handle_info(start, installed(put_in(c.state, [:state, :position], pos)))
@@ -608,6 +609,7 @@ defmodule SceneServer.Movement.CastActionTest do
           cid: 10,
           player: owner,
           action_key: key,
+          disconnect_gen: 0,
           position: pos,
           eye: eye,
           life_generation: 1
@@ -621,7 +623,7 @@ defmodule SceneServer.Movement.CastActionTest do
       world = %{clock: {Clock, nil}, volleys: %{}, magic: %{limits: %{local_domain_m: 6}}}
       step = Volley.advance(world, pending, effect, %{total_mj: 1}, 1).volleys[10]
       Clock.cancel_timer(world, step.timer)
-      assert_receive {:volley_origin, ^key, _} = start
+      assert_receive {:volley_origin, ^key, _, 0} = start
       {:noreply, state} = Player.handle_info(start, installed(c.state))
       tick = {:timeline, 40, 0, 1, [], []}
 

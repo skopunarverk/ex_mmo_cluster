@@ -109,7 +109,7 @@ defmodule SceneServer.Movement.CasterEnergyPgTest do
   Code.require_file("../../../../voxel_region/test/support/magic_world.exs", __DIR__)
   alias VoxelRegion.TestSupport.{HeldPageLog, MagicWorld}
 
-  test "真实 Player 战斗留场撤销冷页中的第二孔，重接后可以再施", %{tmp_dir: root} do
+  defp halo_world(root) do
     opts = [
       name: nil,
       world_profile: VoxelRegion.TestSupport.isolated_profile(),
@@ -141,6 +141,58 @@ defmodule SceneServer.Movement.CasterEnergyPgTest do
     # x=128 时，首孔 y≈-0.48，第二孔 y≈0.38。只有第二孔穿过含作者样本的冷页。
     dx = 1.0 / :math.sqrt(1 + 0.118 * 0.118)
     shot = %{program: program, direction: {dx, -0.118 * dx, 0.0}}
+    {w, c, shot}
+  end
+
+  for reconnect <- [:same, :fresh] do
+    @tag :registration
+    test "首发提交后先重接再登记，不恢复断线前的余发 #{reconnect}", %{tmp_dir: root} do
+      {w, c, shot} = halo_world(root)
+      gate = {HeldPageLog, HeldPageLog.open(root, World.content_version(w)), :commit}
+      :persistent_term.put(gate, self())
+      on_exit(fn -> :persistent_term.erase(gate) end)
+      first = Task.async(fn -> spell(c, 1, shot) end)
+      assert_receive {:committed, ^w, %{@cid => left}}, 5000
+
+      current =
+        try do
+          assert {:ok, :lingering, _} = Player.begin_disconnect_linger(c.player)
+          assert {:error, :cast_cancelled} = Task.await(first)
+
+          if unquote(reconnect) == :fresh do
+            fresh = rejoin(c)
+            assert :sys.get_state(c.player).ready
+            fresh
+          else
+            assert {:ok, _} = Player.reattach_linger(c.player, self())
+            c
+          end
+        after
+          send(w, :continue_commit)
+        end
+
+      snapshot = World.simulation_snapshot(w, [@cid], {{0, 0, 0}, {1, 1, 1}})
+      assert map_size(snapshot.structures) == 1
+      assert snapshot.volleys == %{}
+
+      # 另覆盖撤销到达 World 前已寄出的旧登记。即便同身份已 ready 也不能恢复。
+      shape = %{
+        pattern: :halo,
+        center: Player.eye_position(Player.observe(c.player).state.position),
+        radius: 1.0
+      }
+
+      send(c.player, {:volley_origin, {c.identity, 2}, {shape, 6}, 0})
+      assert :sys.get_state(current.player).volley_origin == nil
+      assert {:ok, %{energy_j: energy}} = World.caster_state(w, @cid)
+      assert round(energy * 1000) == left
+      assert {:ok, %{outcome: nil}} = spell(current, 1, Map.put(shot, :client_intent_seq, 3))
+      assert :sys.get_state(w).volleys[@cid].phase == :scheduled
+    end
+  end
+
+  test "真实 Player 战斗留场撤销冷页中的第二孔，重接后可以再施", %{tmp_dir: root} do
+    {w, c, shot} = halo_world(root)
     assert {:ok, %{caster: %{energy_j: left}}} = spell(c, 1, shot)
     box = {{0, 0, 0}, {1, 1, 1}}
     snapshot = fn -> World.simulation_snapshot(w, [@cid], box) end
@@ -174,12 +226,16 @@ defmodule SceneServer.Movement.CasterEnergyPgTest do
     assert snapshot.().volleys == %{}
     assert snapshot.().structures == first
     assert {:ok, %{energy_j: ^left}} = World.caster_state(w, @cid)
+    assert {:ok, _} = spell(rejoin(c), 1, shot)
+  end
+
+  defp rejoin(c) do
     fresh = %{c.identity | session_epoch: 2}
     assert {:ok, _} = Player.reattach_linger(c.player, {fresh, self()})
     send(c.player, {:anchor, 0, c.updates, c.snapshot.content_version, c.snapshot})
     assert_receive {:wire, %MmoContracts.Session.SessionStart{identity: ^fresh} = start}
     Player.ready(c.player, fresh, start.baseline_transaction_seq, start.collision_revision)
-    assert {:ok, _} = spell(%{c | identity: fresh}, 1, shot)
+    %{c | identity: fresh}
   end
 
   defp spell(c, action, extra \\ %{}) do

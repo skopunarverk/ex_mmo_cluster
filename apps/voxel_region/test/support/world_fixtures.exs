@@ -185,6 +185,7 @@ defmodule VoxelRegion.TestSupport do
         {:ok,
          state
          |> Map.put_new(:life_generation, 1)
+         |> Map.put_new(:disconnect_gen, 0)
          |> Map.put_new(:coherence_factor, 1.0)
          |> Map.put(:caster_recipient, {state.gate, state.identity})}
 
@@ -242,7 +243,7 @@ defmodule VoxelRegion.TestSupport do
 
     def handle_info({:volley_origin, _, nil}, state), do: {:noreply, state}
 
-    def handle_info({:volley_origin, key, _}, state),
+    def handle_info({:volley_origin, key, _, _}, state),
       do: {:noreply, Map.put(state, :volley_key, key)}
 
     def handle_info({:volley_pose, world, cid, token, id, key}, state) do
