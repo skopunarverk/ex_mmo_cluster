@@ -539,6 +539,30 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     refute_received {:scheduled, _, _}
   end
 
+  test "正式火雨首发后域内移动 0.6 m，推进飞行与热拍后完整发射十六次", c do
+    c = restart(c, timer_observer: self())
+    fund(c, 2_000_000, 1_000_000)
+    fund(c, 2_000_000, 2_000_000)
+    subscribe(c)
+    rain = Enum.find(Catalog.load(@catalog).presets, &(&1.id == "fire_rain"))
+    build_program(c, @ground_micro, rain.program, 3_000_000)
+    :ok = GenServer.call(c.a.player, {:pose, {1.1, 2.5, 0.5}, {1.1, 1.0, 0.5}})
+
+    for i <- 2..16 do
+      assert_receive {:scheduled, msg, 500}
+      fly(c, 0.5)
+      commit(c)
+      send(c.w, msg)
+
+      assert_receive {:canonical_delta,
+                      %{transaction: %{structures: entries, volleys: %{@cid => plan}}}},
+                     5_000
+
+      assert [%{live: 1, origin: {_, 5.5, _}}] = Map.values(entries)
+      if i < 16, do: assert(plan.emitted == i), else: assert(plan == %{live: 0})
+    end
+  end
+
   test "正式火雨预设每发占一个在飞名额，满额即停，未生成的余次不扣费", c do
     c = restart(c, timer_observer: self())
     fund(c, 2_000_000, 1_000_000)
@@ -587,11 +611,22 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     send(c.w, {:volley_moved, @cid, actor.player, {actor.identity, 0}})
     assert {:ok, %{outcome: nil}} = spell(c, @ground_micro, program("lamp"), at: 4_000_000)
     assert World.simulation_snapshot(c.w, [@cid], @box).volleys[@cid].emitted == 1
-    send(c.w, {:volley_moved, @cid, actor.player, key})
+    balance = energy(c)
+    structures = observe(c.w).structures
+
+    log =
+      capture_log(fn ->
+        send(c.w, {:volley_moved, @cid, actor.player, key})
+        assert energy(c) == balance
+      end)
+
+    assert log =~ "reason=:moved"
     assert_receive {:canonical_delta, %{transaction: %{volleys: %{@cid => %{live: 0}}}}}, 5_000
     seq = World.seq(c.w)
     send(c.w, timer)
     assert World.seq(c.w) == seq
+    assert energy(c) == balance
+    assert observe(c.w).structures == structures
     assert World.simulation_snapshot(c.w, [@cid], @box).volleys == %{}
   end
 

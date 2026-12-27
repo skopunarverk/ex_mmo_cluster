@@ -195,6 +195,9 @@ defmodule VoxelRegion.TestSupport do
     def handle_call(:next_life, _, state),
       do: {:reply, :ok, Map.update(state, :life_generation, 1, &(&1 + 1))}
 
+    def handle_call({VoxelRegion.World.Volley, id, _key}, from, state),
+      do: handle_call({VoxelRegion.World.Supply, id}, from, state)
+
     def handle_call({VoxelRegion.World.Supply, id}, _, %{identity: id} = state),
       do: {:reply, {:ok, state}, state}
 

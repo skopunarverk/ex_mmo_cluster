@@ -709,6 +709,25 @@ defmodule SceneServer.Movement.Player do
   def handle_call({VoxelRegion.World.Supply, _}, _, state),
     do: {:reply, {:error, :invalid_state}, state}
 
+  # 连施与新的前摇可以并行。只取已确认姿态，不按当前准星重选目标。
+  def handle_call(
+        {VoxelRegion.World.Volley, identity, key},
+        _,
+        %{identity: identity, ready: true, transfer: nil, failure: nil} = state
+      ) do
+    reply =
+      cond do
+        state.body.status == :dead -> {:error, :dead}
+        not match?({^key, _}, state.volley_origin) -> {:error, :moved}
+        true -> spell_context(state)
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({VoxelRegion.World.Volley, _, _}, _, state),
+    do: {:reply, {:error, :invalid_state}, state}
+
   def handle_call({:tool_context, identity}, _, %{identity: identity, action: action} = state)
       when action != nil,
       do: {:reply, {:error, :casting}, state}
@@ -1600,8 +1619,8 @@ defmodule SceneServer.Movement.Player do
 
   def handle_info({:volley_origin, _, nil}, state), do: {:noreply, %{state | volley_origin: nil}}
 
-  def handle_info({:volley_origin, key, point}, state),
-    do: {:noreply, interrupt_volley(%{state | volley_origin: {key, point}})}
+  def handle_info({:volley_origin, key, domain}, state),
+    do: {:noreply, interrupt_volley(%{state | volley_origin: {key, domain}})}
 
   def handle_info({:cast_checkpoint, _}, state), do: {:noreply, state}
 
@@ -3924,14 +3943,12 @@ defmodule SceneServer.Movement.Player do
     end
   end
 
-  defp interrupt_volley(
-         %{volley_origin: {key, {ox, oy, oz}}, state: %{position: {x, y, z}}} = state
-       ) do
-    if (x - ox) ** 2 + (y - oy) ** 2 + (z - oz) ** 2 > @channel_interrupt_m ** 2 do
+  defp interrupt_volley(%{volley_origin: {key, {shape, limit}}} = state) do
+    if VoxelRegion.World.Volley.in_domain?(shape, eye_position(state.state.position), limit) do
+      state
+    else
       send(state.authority_ref, {:volley_moved, state.id, self(), key})
       %{state | volley_origin: nil}
-    else
-      state
     end
   end
 

@@ -2,6 +2,7 @@ defmodule SceneServer.Movement.CastActionTest do
   use ExUnit.Case, async: true
   @moduletag :t0
   alias SceneServer.Movement.Player
+  alias VoxelRegion.World.{Clock, Volley}
   alias SceneServer.Body
   alias MmoContracts.{Session, Movement}
 
@@ -471,20 +472,80 @@ defmodule SceneServer.Movement.CastActionTest do
     end
   end
 
+  # 只驱动已安装碰撞基线后的确认拍，位移来源与施法判定正交。
+  defp installed(state) do
+    Map.merge(state, %{
+      baseline: {0, 1},
+      private_timeline: false,
+      updates: %SceneServer.Movement.CollisionUpdates{revision: 1},
+      simulation_tick: 40
+    })
+  end
+
+  for {pattern, inside, outside} <- [
+        {:sky_disc, {1.6, 2.0, 3.0}, {-1.5, 2.0, 3.0}},
+        {:sphere, {0.2, 2.0, 3.0}, {-1.5, 2.0, 3.0}},
+        {:halo, {1.0, 2.0, 3.8}, {4.0, 2.0, 3.0}}
+      ] do
+    test "#{pattern} 首发后允许域内走位，包络越界立即中止", c do
+      key = {c.id, 11}
+      owner = self()
+      inside = unquote(Macro.escape(inside))
+      outside = unquote(Macro.escape(outside))
+      pos = c.state.state.position
+      eye = Player.eye_position(pos)
+      target = %{micro: {20, 7, 28}}
+      params = %{"count" => 8, "interval_cs" => 35, "radius_mm" => 2000, "height_mm" => 1200}
+
+      effect =
+        case unquote(pattern) do
+          :sky_disc ->
+            Volley.lock(target, 0.0, eye, %{params | "radius_mm" => 1400, "height_mm" => 4500})
+
+          :sphere ->
+            Volley.lock_sphere(target, 0.0, eye, params)
+
+          :halo ->
+            Volley.lock_halo(eye, {1.0, 0.0, 0.0}, %{params | "radius_mm" => 2100})
+        end
+
+      pending = %{
+        actor: %{cid: 10, player: owner, action_key: key, position: pos, eye: eye},
+        request: c.request,
+        record: %{t0_us: 0},
+        windup_s: 1.0
+      }
+
+      world = %{clock: {Clock, nil}, volleys: %{}, magic: %{limits: %{local_domain_m: 6}}}
+      step = Volley.advance(world, pending, effect, %{total_mj: 1}, 1).volleys[10]
+      Clock.cancel_timer(world, step.timer)
+      assert_receive {:volley_origin, ^key, _} = start
+      {:noreply, state} = Player.handle_info(start, installed(c.state))
+      tick = {:timeline, 40, 0, 1, [], []}
+
+      {:noreply, state} = Player.handle_info(tick, put_in(state.state.position, inside))
+
+      refute_received {:volley_moved, 10, ^owner, ^key}
+      request = {Volley, c.id, key}
+      assert {:reply, {:ok, pose}, _} = Player.handle_call(request, c.from, state)
+      assert pose.eye == Player.eye_position(inside)
+
+      {:noreply, state} = Player.handle_info(tick, put_in(state.state.position, outside))
+
+      assert_received {:volley_moved, 10, ^owner, ^key}
+      assert state.volley_origin == nil
+      assert {:reply, {:error, :moved}, _} = Player.handle_call(request, c.from, state)
+    end
+  end
+
   # U4（灵炁场 S1b）：〈聚〉等 `allow_move: true` 的非普攻程序在前摇中移动超过 0.25 m 不打断；
   # 对照 `allow_move: false`（或省略）同样移动超过 0.25 m 即以 `:interrupted_moved` 打断；
   # `allow_move: true` 收到 `:windup_disrupted` 或主动取消时照样打断。
   test "U4 移动打断豁免：allow_move: true 移动超过 0.25 m 不打断；对照 allow_move: false / 缺省即打断", c do
     # 基线安装前只更新公共 tick，不推进动作。这里模拟已安装且无新碰撞事务的同一拍。
-    base =
-      Map.merge(c.state, %{
-        baseline: {0, 1},
-        private_timeline: false,
-        updates: %SceneServer.Movement.CollisionUpdates{revision: 1},
-        simulation_tick: 40
-      })
+    base = installed(c.state)
 
-    # 1. allow_move: true（非持物普攻，如〈聚〉）：移出 0.5 m (> 0.25 m) 经 timeline 推进不打断、保持 :windup。
+    # 1. allow_move: true（非持物普攻，如〈聚〉）：移出 0.3 m 经 timeline 推进不打断、保持 :windup。
     {:noreply, s} = Player.handle_call({:spell, c.id, c.request, %{}}, c.from, base)
     assert_receive {:player_spell_request, _, _, {:prepare_cast, key, _, _, _}}
 
@@ -497,13 +558,13 @@ defmodule SceneServer.Movement.CastActionTest do
     }
 
     {:noreply, s} = Player.handle_info({:cast_prepared, key, plan_allow}, s)
-    moved = %{s | state: %{position: {1.5, 2.0, 3.0}, yaw: 0, grounded: 1}}
+    moved = put_in(s.state.position, {1.3, 2.0, 3.0})
     {:noreply, after_move} = Player.handle_info({:timeline, 40, 0, 1, [], []}, moved)
 
     refute_received {:cancel_cast, _, _, _}
     assert %{phase: :windup, basic_attack: false, allow_move: true} = after_move.action
 
-    # 2. 对照反例：不传 allow_move 与显式 allow_move: false，同样移动 0.5 m 立即触发 interrupted_moved。
+    # 2. 对照反例：不传 allow_move 与显式 allow_move: false，同样移动 0.3 m 立即触发 interrupted_moved。
     for {idx, extra} <- [{1, %{}}, {2, %{allow_move: false}}] do
       req = %{c.request | client_intent_seq: c.request.client_intent_seq + idx}
       {:noreply, s0} = Player.handle_call({:spell, c.id, req, %{}}, c.from, base)
@@ -521,7 +582,7 @@ defmodule SceneServer.Movement.CastActionTest do
         )
 
       {:noreply, s0} = Player.handle_info({:cast_prepared, k0, plan_block}, s0)
-      moved0 = %{s0 | state: %{position: {1.5, 2.0, 3.0}, yaw: 0, grounded: 1}}
+      moved0 = put_in(s0.state.position, {1.3, 2.0, 3.0})
       {:noreply, interrupted} = Player.handle_info({:timeline, 40, 0, 1, [], []}, moved0)
 
       assert_receive {:cancel_cast, ^k0, :interrupted_moved, _k}

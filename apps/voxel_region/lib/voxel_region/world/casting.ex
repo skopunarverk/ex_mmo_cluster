@@ -528,6 +528,9 @@ defmodule VoxelRegion.World.Casting do
     {tag, key, Map.put(actor, :cast_path, path), request}
   end
 
+  def prepare_input(state, {:volley_step, cid, token}) when is_reference(token),
+    do: {:volley_step, cid, {token, Volley.prepare(state, cid, token)}}
+
   def prepare_input(_, message), do: message
 
   defp unit_aim(%{direction: {x, y, z} = direction} = request) do
@@ -1322,6 +1325,9 @@ defmodule VoxelRegion.World.Casting do
     case Volley.next(state, cid, token) do
       nil ->
         state
+
+      {:error, reason} ->
+        Volley.cancel(state, cid, reason)
 
       %{pending: pending, effect: effect, quote: quote} ->
         actor = pending.actor
@@ -2177,10 +2183,8 @@ defmodule VoxelRegion.World.Casting do
     end
   end
 
-  defp formation_distance(%{eye: {ex, ey, ez}}, target) do
-    {x, y, z} = Damage.macro(target)
-    :math.sqrt((x + 0.5 - ex) ** 2 + (y + 0.5 - ey) ** 2 + (z + 0.5 - ez) ** 2)
-  end
+  defp formation_distance(%{eye: eye}, target),
+    do: Volley.target_distance(Damage.macro(target), eye)
 
   # 查询与施法共用的首面求交：Closure 已保证片内平票邻页确定性驻留，这里严格按 Tools.tool_target 同一遮挡语义
   # （空气与液体皆不遮挡魔法射线）判定外露性；片外返回 :outside_shard，底层读失败显式报错，绝不把未知当空气。

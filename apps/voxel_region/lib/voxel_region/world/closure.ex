@@ -494,7 +494,7 @@ defmodule VoxelRegion.World.Closure do
       %{pending: pending} ->
         release_keys(state, pending)
 
-      nil ->
+      _ ->
         :none
     end
   end

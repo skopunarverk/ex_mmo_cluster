@@ -7,7 +7,7 @@ defmodule VoxelRegion.World.Volley do
   require Logger
   alias VoxelRegion.Damage
   alias VoxelRegion.Magic.Semblance
-  alias VoxelRegion.World.Clock
+  alias VoxelRegion.World.{Casting, Clock, Supply}
 
   @volley_anchors ["anchor.volley", "anchor.halo", "anchor.sphere"]
 
@@ -89,29 +89,36 @@ defmodule VoxelRegion.World.Volley do
     |> at(0)
   end
 
+  @doc "锁定宏格中心到眼点的距离。阵面展示用的顶面中心不参与 T6。"
+  def target_distance({x, y, z}, eye), do: distance({x + 0.5, y + 0.5, z + 0.5}, eye)
+
+  @doc "按确认眼点复核整个锁定阵列及目标是否仍在本地施法域内。"
+  def in_domain?(effect, eye, limit) do
+    target = if effect.pattern == :halo, do: 0.0, else: target_distance(effect.target_cell, eye)
+    formation_distance(effect, target, eye) <= limit
+  end
+
   @doc "从当前眼点复核锁定目标与阵列最远点的距离（T6 本地施法域裁决唯一来源）。"
-  def measure(
-        %{pattern: :sphere, center: {cx, cy, cz}, radius: radius} = effect,
-        distance,
-        {ex, ey, ez}
-      ) do
-    center_dist = :math.sqrt((ex - cx) ** 2 + (ey - cy) ** 2 + (ez - cz) ** 2)
-    Map.put(effect, :formation_distance_m, max(distance, center_dist + radius))
-  end
+  def measure(effect, target, eye),
+    do: Map.put(effect, :formation_distance_m, formation_distance(effect, target, eye))
 
-  def measure(
-        %{pattern: :halo, center: {cx, cy, cz}, radius: radius} = effect,
-        _distance,
-        {ex, ey, ez}
-      ) do
-    center_dist = :math.sqrt((ex - cx) ** 2 + (ey - cy) ** 2 + (ez - cz) ** 2)
-    Map.put(effect, :formation_distance_m, center_dist + radius)
-  end
+  defp formation_distance(%{pattern: :halo, center: center, radius: radius}, _, eye),
+    do: distance(center, eye) + radius
 
-  def measure(%{center: {cx, cy, cz}, radius: radius} = effect, distance, {ex, ey, ez}) do
+  defp formation_distance(%{pattern: :sphere, center: center, radius: radius}, target, eye),
+    do: max(target, distance(center, eye) + radius)
+
+  defp formation_distance(
+         %{pattern: :sky_disc, center: {cx, cy, cz}, radius: radius},
+         target,
+         {ex, ey, ez}
+       ) do
     far = :math.sqrt((ex - cx) ** 2 + (ez - cz) ** 2) + radius
-    Map.put(effect, :formation_distance_m, max(distance, :math.sqrt(far ** 2 + (ey - cy) ** 2)))
+    max(target, :math.sqrt(far ** 2 + (ey - cy) ** 2))
   end
+
+  defp distance({x, y, z}, {ex, ey, ez}),
+    do: :math.sqrt((x - ex) ** 2 + (y - ey) ** 2 + (z - ez) ** 2)
 
   @doc "计算第 `i` 发（0 起）的确定性生成点、投射方向与占用单元。与客户端渲染采用同一闭式公式。"
   def at(
@@ -215,12 +222,11 @@ defmodule VoxelRegion.World.Volley do
     )
 
     if i + 1 < n do
-      if i == 0,
-        do:
-          send(
-            pending.actor.player,
-            {:volley_origin, pending.actor.action_key, pending.actor[:position]}
-          )
+      if i == 0 do
+        shape = Map.take(effect, [:pattern, :center, :radius, :target_cell])
+        domain = {shape, state.magic.limits.local_domain_m}
+        send(pending.actor.player, {:volley_origin, pending.actor.action_key, domain})
+      end
 
       token = make_ref()
       timer = Clock.send_after(state, self(), {:volley_step, cid, token}, effect.interval_ms)
@@ -243,7 +249,37 @@ defmodule VoxelRegion.World.Volley do
 
   def advance(state, _, _, _, _), do: state
 
-  @doc "只接纳尚未被消费且属于本轮的消息。"
+  @doc "定时到期按角色只读契约冻结本发姿态，冷页重放不重复取样。"
+  def prepare(state, cid, token) do
+    case next(state, cid, token) do
+      nil ->
+        nil
+
+      %{pending: %{actor: actor}, effect: effect} ->
+        with {:ok, pose} <- Supply.volley_pose(actor),
+             true <- in_domain?(effect, pose.eye, state.magic.limits.local_domain_m) do
+          {:ok, pose}
+        else
+          false -> {:error, :moved}
+          {:error, _} = error -> error
+        end
+    end
+  end
+
+  @doc "只接纳尚未被消费且属于本轮的消息。页闭包与实际出手复用同一姿态。"
+  def next(state, cid, {token, pose}) do
+    case {next(state, cid, token), pose} do
+      {nil, _} ->
+        nil
+
+      {step, {:ok, actor}} ->
+        %{step | pending: Casting.refresh_pending(step.pending, actor, step.pending.request)}
+
+      {_, {:error, _} = error} ->
+        error
+    end
+  end
+
   def next(state, cid, token) do
     case state.volleys[cid] do
       %{token: ^token} = step -> step
