@@ -206,11 +206,15 @@ defmodule VoxelRegion.World.Structures do
   end
 
   # 分片是 XZ 半开矩形，眼与生成格同属本片即覆盖整条线段（含零长段）。
-  defp formation_trace(state, eye, origin, velocity, half, horizon, massless) do
+  defp owns_formation?(state, eye, origin) do
     bounds = state[:shard_bounds]
 
-    if ShardBounds.owns_cell?(bounds, Semblance.macro(eye)) and
-         ShardBounds.owns_cell?(bounds, Semblance.macro(origin)) do
+    ShardBounds.owns_cell?(bounds, Semblance.macro(eye)) and
+      ShardBounds.owns_cell?(bounds, Semblance.macro(origin))
+  end
+
+  defp formation_trace(state, eye, origin, velocity, half, horizon, massless) do
+    if owns_formation?(state, eye, origin) do
       Semblance.trace(eye, origin, velocity, half, horizon, state, &predict_cast/5, massless)
     else
       {:outside_shard, state}
@@ -255,29 +259,34 @@ defmodule VoxelRegion.World.Structures do
 
       "anchor.hand" when is_map_key(effect, :transmit) ->
         origin = hand_point(actor, direction)
-        rest = Semblance.rest_on_face(effect.site, effect.normal, half)
-        delta = vec_sub(rest, origin)
-        speed = catalog.infowave.speed_mps
-        velocity = VoxelRegion.MechanismVector.scale(unit_velocity(delta, direction), speed)
 
-        wave = %{
-          target: effect.target,
-          speed: speed,
-          mode: effect.transmit["compactness"],
-          anchor_lost: false,
-          prop_mj: 0,
-          maint_mj: 0
-        }
+        if owns_formation?(state, eye, origin) do
+          rest = Semblance.rest_on_face(effect.site, effect.normal, half)
+          delta = vec_sub(rest, origin)
+          speed = catalog.infowave.speed_mps
+          velocity = VoxelRegion.MechanismVector.scale(unit_velocity(delta, direction), speed)
 
-        {:ok,
-         %{
-           origin: origin,
-           rest: rest,
-           velocity: velocity,
-           flight_s: vec_norm(delta) / speed,
-           contact: nil,
-           infowave: wave
-         }, state}
+          wave = %{
+            target: effect.target,
+            speed: speed,
+            mode: effect.transmit["compactness"],
+            anchor_lost: false,
+            prop_mj: 0,
+            maint_mj: 0
+          }
+
+          {:ok,
+           %{
+             origin: origin,
+             rest: rest,
+             velocity: velocity,
+             flight_s: vec_norm(delta) / speed,
+             contact: nil,
+             infowave: wave
+           }, state}
+        else
+          {:error, :cast_obstructed, state}
+        end
 
       "anchor.hand" ->
         # 静止承力结构（如随身护盾）沿施法者水平面朝方向在正前方展开并贴齐脚下地面，
@@ -299,35 +308,39 @@ defmodule VoxelRegion.World.Structures do
         %{site: site, normal: normal, target: hit} = effect
         point = Semblance.rest_on_face(site, normal, half)
 
-        # 〈附〉上的〈投〉自格面点抛出（已定：实现决策，见决策稿 §11.3 #8）；无〈投〉时静止在格面上，接触即目标格。
-        {trace, state} =
-          Semblance.trace(
-            point,
-            point,
-            velocity,
-            half,
-            horizon.(point),
-            state,
-            &predict_cast/5,
-            massless
-          )
+        if ShardBounds.owns_cell?(state[:shard_bounds], Semblance.macro(point)) do
+          # 〈附〉上的〈投〉自格面点抛出（已定：实现决策，见决策稿 §11.3 #8）；无〈投〉时静止在格面上，接触即目标格。
+          {trace, state} =
+            Semblance.trace(
+              point,
+              point,
+              velocity,
+              half,
+              horizon.(point),
+              state,
+              &predict_cast/5,
+              massless
+            )
 
-        launch =
-          case trace do
-            {:free, _} ->
-              %{
-                origin: point,
-                velocity: velocity,
-                flight_s: 0.0,
-                rest: point,
-                contact: contact(hit)
-              }
+          launch =
+            case trace do
+              {:free, _} ->
+                %{
+                  origin: point,
+                  velocity: velocity,
+                  flight_s: 0.0,
+                  rest: point,
+                  contact: contact(hit)
+                }
 
-            trace ->
-              launch(trace, point, velocity, massless)
-          end
+              trace ->
+                launch(trace, point, velocity, massless)
+            end
 
-        {:ok, launch, state}
+          {:ok, launch, state}
+        else
+          {:error, :cast_obstructed, state}
+        end
     end
     |> then(fn
       {:ok, launch, state} ->

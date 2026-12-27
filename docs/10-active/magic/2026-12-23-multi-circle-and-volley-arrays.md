@@ -135,3 +135,8 @@ WSL 下两应用分别执行 `mix test --no-start`。cast_action_test 用真实�
 - 依 [OTP 消息顺序](https://www.erlang.org/doc/system/ref_man_processes.html#signals)，World 与重挂入口之间不能假定先后。Player 在留场时按在途动作键及已登记键撤余发，重挂后仍检查断线代次。World 在首次登记前按 [OTP receive](https://www.erlang.org/doc/system/expressions.html#receive) 零等待取已到达的 PID、动作键、生命精确撤销，仅首发扫描一次邮箱。之后到达的撤销仍由常规入口处理，保留已提交首发。以真实 Player、文件 World 和手动时钟在首发写入后暂停，分别先同身份重挂和换 epoch，检查无旧阵、无续费、能再施。
 - 沿用 [PBRT 的射线与包围盒区间](https://www.pbr-book.org/4ed/Shapes/Basic_Shape_Interface) 和本项目半开片界。形成段检查两端归属，合法零时出口仍交接。锁面前只读瞄准与局部页，锁面后用实际偏移球心或朝向半尺寸推导走廊。文件 World 对照手点两侧、首孔零点与微扰、冷页与热页的附面预测。
 - WSL 各应用执行 `mix test --no-start test/scene_server/movement/caster_energy_pg_test.exs` 和 `mix test --no-start test/magic_volley_arrays_test.exs`。因涉及共享动作和弹道读集再跑两应用全量。日志在 ~/v91994-r3-logs，仅覆盖服务端。
+
+### 2026-12-27 附面中心、远传手点与 E3 复核
+
+- 沿用上节射线区间与半开片界。附面结构按法线偏移后的中心判归属，远传复用眼与手点归属，不改介质衰减。独立文件 World 配角色替身，以单微格构件取面、准备并授权，片外须拒绝且无扣费、结构和飞行驻留，片内对照须成功。
+- 按上节 OTP 信号顺序保证，候选查询和增量转发来自不同进程。测试在查询入口读文件日志，按事务号与结构身份核对爆发广播，另验拒写、次数与守恒。WSL 在 voxel_region 执行 `mix test --no-start test/magic_infowave_world_test.exs --seed 160489`，两应用全量核对共享施法与驻留链路，日志在 ~/v91994-r4-logs，仅覆盖服务端。

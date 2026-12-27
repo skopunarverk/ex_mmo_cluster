@@ -38,8 +38,27 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
 
   defmodule E3ProbeBackend do
     @moduledoc "只测试：记录每次 E3 冲击波候选请求的调用，核对未落账前绝不派发、提交成功后恰好派发一次。"
+
+    @doc "登记本例独占的文件日志与观察进程，表随测试进程退出而释放。"
+    def watch(world) do
+      {Log, path} = :sys.get_state(world).log
+      :ets.new(__MODULE__, [:named_table])
+      :ets.insert(__MODULE__, {:probe, self(), path})
+    end
+
+    @doc "在候选调用处记录已落账的结构终止事务，返回空候选。"
     def burst_candidates do
-      if pid = Process.whereis(:e3_wave_probe_target), do: send(pid, :e3_candidates_called)
+      [{:probe, pid, path}] = :ets.lookup(__MODULE__, :probe)
+
+      # 在候选调用处取证，不能等 World 回应后才检查落账。
+      committed =
+        for %{seq: seq, thermal: %{structures_delta: delta, structure_mech_work_mj: work}} <-
+              Log.replay(path),
+            work > 0,
+            {id, nil} <- delta,
+            do: {id, seq}
+
+      send(pid, {:e3_candidates_called, committed})
       []
     end
   end
@@ -68,7 +87,16 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     File.cp!(@catalog, Path.join(root, "magic.json"))
     clock = start_supervised!({Agent, fn -> 1_000_000_000 end}, id: :infowave_clock)
 
-    w = start_world(root, clock, context[:backend], context[:bounds], context[:world_profile], context[:liquid_bounds])
+    w =
+      start_world(
+        root,
+        clock,
+        context[:backend],
+        context[:bounds],
+        context[:world_profile],
+        context[:liquid_bounds]
+      )
+
     a = make_actor(@cid, Map.get(context, :x, 43.5))
 
     {:ok, _} =
@@ -82,7 +110,14 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     %{w: w, a: a, root: root, clock: clock, catalog: Catalog.load(@catalog)}
   end
 
-  defp start_world(root, clock, backend \\ nil, bounds \\ nil, profile \\ nil, liquid_bounds \\ nil) do
+  defp start_world(
+         root,
+         clock,
+         backend \\ nil,
+         bounds \\ nil,
+         profile \\ nil,
+         liquid_bounds \\ nil
+       ) do
     start_supervised!(
       {World,
        [
@@ -316,7 +351,9 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
 
     id_p = {born_p, 0}
     for _ <- 1..14, do: fly(c, 0.05)
+
     assert :decoding in TestSupport.observe(c.w, [], {{7, 0, 0}, {8, 1, 1}}).structures[id_p].status
+
     for _ <- 1..24, do: fly(c, 0.05)
     pillar = World.Structures.all(:sys.get_state(c.w))[id_p].structure
     assert pillar.status == :running
@@ -350,7 +387,11 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     assert nova.status == :running and nova.e_th_mj > 400_000_000 and nova.e_op_mj > 400_000_000
     commit(c)
     commit(c)
-    assert_receive {:canonical_delta, %{transaction: %{structures: %{^id_n => %{live: 6}}, bursts: bursts}}}, 1000
+
+    assert_receive {:canonical_delta,
+                    %{transaction: %{structures: %{^id_n => %{live: 6}}, bursts: bursts}}},
+                   1000
+
     assert map_size(bursts) == 1
     assert hd(Map.values(bursts)).energy_mj > 750_000_000
     closed(c.w)
@@ -384,6 +425,73 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
                Map.merge(c.a, %{received_us: 2_000_000, clock_node: node()}),
                req
              )
+  end
+
+  for {preset, x, micro, origin_x} <- [
+        {"hot_throw", 0.37, {3, 84, 100}, -0.025},
+        {"hot_throw", 0.495, {4, 84, 100}, 0.1},
+        {"remote_lamp", 0.49, {0, 84, 68}, -0.01},
+        {"remote_lamp", 0.51, {0, 84, 68}, 0.01}
+      ] do
+    @tag bounds: %{rx_min: 0}, formation: true
+    test "片界形成按实际中心判定 #{preset} x=#{x}", c do
+      {preset, x, micro, origin_x} = unquote(Macro.escape({preset, x, micro, origin_x}))
+      bytes = VoxelRegion.Prefab.encode(%{cells: [{{0, 0, 0}, 11}], children: []})
+      dir = Path.join(c.root, "target")
+      File.mkdir!(dir)
+      File.write!(Path.join(dir, "target.vxpd"), bytes)
+      :ok = World.publish_prefabs(c.w, dir)
+      {:ok, _} = World.place_prefab(c.w, :crypto.hash(:sha256, bytes), micro, 0)
+      a = %{c.a | eye: {x, 10.5625, 8.5625}, feet: {x, 9.0, 8.5625}}
+      :ok = GenServer.call(a.player, {:pose, a.eye, a.feet})
+      :ok = GenServer.call(a.player, :watch_cast)
+      norm = :math.sqrt(4 * 4 + 0.005 * 0.005)
+
+      direction =
+        if preset == "hot_throw", do: {0.005 / norm, 0.0, 4 / norm}, else: {-1.0, 0.0, 0.0}
+
+      assert {:ok, %{micro: ^micro, granularity: 2} = hit} =
+               World.remote_surface_query(c.w, a, %{purpose: 1, direction: direction})
+
+      request = aimed(c, preset, direction, hit)
+
+      request =
+        if preset == "hot_throw" do
+          assert hit.hit_normal == {-1.0, 0.0, 0.0}
+          <<2, 1, 1, 7::16, rest::binary>> = request.program
+          %{request | program: <<2, 1, 1, 8::16, 255, rest::binary>>}
+        else
+          request
+        end
+
+      before = TestSupport.MagicWorld.balance(c, a)
+      actor = Map.merge(a, %{received_us: 2_000_000, clock_node: node()})
+      task = Task.async(fn -> World.spell_intent(c.w, actor, request) end)
+      assert_receive {:cast_ready, key}, 3000
+      assert {:ok, _} = World.Casting.residency_dependencies(:sys.get_state(c.w))
+      {:ok, current} = a.refresh.(a.player, a.identity)
+      send(c.w, {:authorize_cast, key, current, request})
+      result = Task.await(task)
+      state = :sys.get_state(c.w)
+      assert {:ok, {shots, waves, []}} = World.Projectiles.residency_dependencies(state)
+
+      if origin_x < 0 do
+        assert result == {:error, :cast_obstructed}
+        assert World.Structures.all(state) == %{}
+        assert TestSupport.MagicWorld.balance(c, a) == before
+        assert {shots, waves} == {[], []}
+      else
+        assert {:ok, %{outcome: nil, seq: seq}} = result
+        body = World.Structures.all(state)[{seq, 0}].body
+        assert_in_delta elem(body.origin, 0), origin_x, 1.0e-9
+        assert TestSupport.MagicWorld.balance(c, a) < before
+
+        if preset == "remote_lamp" do
+          assert {0, {0, 0, 0}} in waves
+          assert Enum.all?(waves, fn {0, {rx, _, _}} -> rx >= 0 end)
+        end
+      end
+    end
   end
 
   @tag x: 167.0, bounds: %{rx_min: 0, rz_min: 0}
@@ -701,6 +809,7 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
 
   test "墙内穿行按比例衰减至耗尽并保持真实端口温度与闭账，途中被截断热爆发保留传输位", c do
     subscribe(c.w, @box)
+
     # 1) 穿入厚石墙后 e_op 与 e_th 同步衰减，终止端口温度真实回落、账目闭合。
     id = launch(c, nil, "remote_explosion")
     World.apply_edits(c.w, for(x <- 48..52, do: {{x, 2, 0}, 11}))
@@ -709,7 +818,8 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     assert_receive {:canonical_delta,
                     %{
                       transaction: %{
-                        structures: %{^id => %{live: live, status: flags, temperature_k: temp}} = records
+                        structures:
+                          %{^id => %{live: live, status: flags, temperature_k: temp}} = records
                       }
                     }}
                    when live > 1,
@@ -1280,8 +1390,9 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
 
   @tag backend: E3ProbeBackend
   test "远传热结构在解码期自然耗尽时与常态热拍共用 reserve_burst_mech 机械功预留且零账差", c do
-    Process.register(self(), :e3_wave_probe_target)
+    E3ProbeBackend.watch(c.w)
     subscribe(c.w, @box)
+
     # 远程热爆结构携带较高正热焓与较小操作能（10 kJ），在紧凑解码耗尽触发 end_wave 热爆。
     bytes = Enum.find(c.catalog.presets, &(&1.id == "remote_scorch")).program
     {:ok, op_10kj} = VoxelRegion.Magic.Program.encode_dec(10_000)
@@ -1303,19 +1414,18 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     {next_st, extra} = World.Structures.advance_waves(st, batch, ctx)
     assert Map.get(next_st.thermal, :structure_mech_work_mj, 0) > 0
     assert length(Map.get(extra, :_e3_jobs, [])) == 1
-    refute_receive :e3_candidates_called, 50
+    refute_receive {:e3_candidates_called, _}, 50
 
-    # 正式推进至落账成功：单一 receive 竞争匹配证明爆发广播先于 E3 候选查询，账本闭合（空目标回流亦零账差）。
+    # 正式推进至落账成功：核对 E3 查询时的落账记录、爆发广播和账本闭合（空目标回流亦零账差）。
     Enum.each(1..18, fn _ -> fly(c, 0.05) end)
-    assert_burst_before_e3(id)
-    refute_receive :e3_candidates_called, 50
+    assert_committed_burst(id)
     refute Map.has_key?(observe(c.w).structures, id)
     closed(c.w)
   end
 
   @tag backend: E3ProbeBackend
   test "远传热结构终止的 E3 冲击波任务在日志落账前绝不派发，失败丢弃、成功恰好一次", c do
-    Process.register(self(), :e3_wave_probe_target)
+    E3ProbeBackend.watch(c.w)
 
     bytes = Enum.find(c.catalog.presets, &(&1.id == "remote_scorch")).program
     {:ok, op_10kj} = VoxelRegion.Magic.Program.encode_dec(10_000)
@@ -1339,41 +1449,38 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     # 1) 仅执行 advance_waves（未落账）：绝不调用 burst_candidates，延迟任务留在 extra._e3_jobs。
     {_next, extra} = World.Structures.advance_waves(st, batch, ctx)
     assert length(Map.get(extra, :_e3_jobs, [])) == 1
-    refute_receive :e3_candidates_called, 50
+    refute_receive {:e3_candidates_called, _}, 50
 
     # 2) 日志拒写时 Projectiles.accept 提交失败：绝不调用 burst_candidates。
     assert_raise MatchError, fn ->
       World.Projectiles.accept(%{st | log: {RejectLog, nil}}, batch)
     end
 
-    refute_receive :e3_candidates_called, 50
+    refute_receive {:e3_candidates_called, _}, 50
 
-    # 3) 正式 World 提交成功：在同一次 receive 中竞争匹配，证明爆发广播严格先于 E3 候选调用，且总账闭合。
+    # 3) 正式 World 提交成功：按事务号核对 E3 查询时的落账记录与爆发广播，且总账闭合。
     subscribe(c.w, @box)
     Enum.each(1..18, fn _ -> fly(c, 0.05) end)
-    assert_burst_before_e3(id)
-    refute_receive :e3_candidates_called, 50
+    assert_committed_burst(id)
     refute Map.has_key?(observe(c.w).structures, id)
     closed(c.w)
   end
 
-  # 单一选择性 receive 同时监听爆发增量与 E3 回调，若 E3 早于爆发广播到达则立即失败。
-  defp assert_burst_before_e3(id) do
-    receive do
-      :e3_candidates_called ->
-        flunk("E3 候选查询早于权威爆发广播到达")
+  # CanonicalFeed 和候选 Task 各自发送消息，只按同一结构的落账序号配对。
+  defp assert_committed_burst(id) do
+    assert_receive {:e3_candidates_called, committed}, 1000
+    assert [{^id, seq}] = committed
 
-      {:canonical_delta, %{transaction: %{bursts: %{{:structure, ^id} => _}}}} ->
-        assert_receive :e3_candidates_called, 500
-    after
-      1000 ->
-        flunk("等待爆发广播超时")
-    end
+    assert_receive {:canonical_delta,
+                    %{transaction: %{seq: ^seq, bursts: %{{:structure, ^id} => _}}}},
+                   1000
+
+    refute_receive {:e3_candidates_called, _}, 50
   end
 
   @tag backend: E3ProbeBackend
   test "吸收盾截断高温远传波包时同样预留机械功并在落账后派发 E3 且零账差", c do
-    Process.register(self(), :e3_wave_probe_target)
+    E3ProbeBackend.watch(c.w)
     subscribe(c.w, @box)
     b = make_actor(2002, 50.5, {{0, 0, -5}, {80, 10, 5}})
     :ok = GenServer.call(b.player, {:eye, {50.5, 2.25, 0.5}})
@@ -1399,13 +1506,12 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     {next_st, extra} = World.Structures.advance_waves(st, batch, ctx)
     assert Map.get(next_st.thermal, :structure_mech_work_mj, 0) > 0
     assert length(Map.get(extra, :_e3_jobs, [])) == 1
-    refute_receive :e3_candidates_called, 50
+    refute_receive {:e3_candidates_called, _}, 50
 
-    # 正式推进提交后，先收到爆发增量、再派发 E3，且最终吸收账与能量守恒闭合。
+    # 正式推进提交后，核对 E3 查询与爆发增量，且最终吸收账与能量守恒闭合。
     fly(c, 0.05)
     refute Map.has_key?(observe(c.w).structures, id)
-    assert_burst_before_e3(id)
-    refute_receive :e3_candidates_called, 50
+    assert_committed_burst(id)
     thermal = closed(c.w)
     assert Map.get(thermal, :projectile_absorbed_mj, 0) > 0
   end
@@ -1440,12 +1546,18 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     edge_actor = %{edge_actor | eye: {479.0, 6.0, 0.5}}
     {:ok, _} = World.send_caster_state(c.w, edge_actor.cid, 0, {self(), edge_actor.identity})
     diag = unit.({1.0, -1.0, 0.0})
-    assert {:ok, top_hit} = World.remote_surface_query(c.w, edge_actor, %{purpose: 1, direction: diag})
+
+    assert {:ok, top_hit} =
+             World.remote_surface_query(c.w, edge_actor, %{purpose: 1, direction: diag})
+
     assert top_hit.hit_normal == {0.0, 1.0, 0.0}
 
     # 3) 上方再垒一格 (480,5,0) 成两格竖墙后，同一 45° 接缝 (480,5,0.5) 的 Y 面被遮蔽，必选外露 -X。
     {:ok, _} = World.apply_edits(c.w, [{{480, 5, 0}, 11}])
-    assert {:ok, seam_hit} = World.remote_surface_query(c.w, edge_actor, %{purpose: 1, direction: diag})
+
+    assert {:ok, seam_hit} =
+             World.remote_surface_query(c.w, edge_actor, %{purpose: 1, direction: diag})
+
     assert seam_hit.hit_normal == {-1.0, 0.0, 0.0}
 
     # 4) 细分格（granularity=1）仍按 0.125 m 微格包围盒求交。
@@ -1468,12 +1580,22 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     c = %{c | w: start_world(c.root, c.clock)}
     actor = make_actor(2010, 100.0)
     :ok = GenServer.call(actor.player, {:pose, {100.0, 284.0, 0.5}, {100.0, 282.5, 0.5}})
-    actor = %{actor | eye: {100.0, 284.0, 0.5}, feet: {100.0, 282.5, 0.5}, position: {100.0, 283.4, 0.5}}
+
+    actor = %{
+      actor
+      | eye: {100.0, 284.0, 0.5},
+        feet: {100.0, 282.5, 0.5},
+        position: {100.0, 283.4, 0.5}
+    }
+
     {:ok, _} = World.send_caster_state(c.w, actor.cid, 0, {self(), actor.identity})
 
     seam_dir = unit.({1.0, -1.0, 0.0})
+
     # 冷启动直查：上邻页 (5,1,0) 未预热也由 Closure 确定性纳入，必报 -X 而非 +Y。
-    assert {:ok, cold_hit} = World.remote_surface_query(c.w, actor, %{purpose: 1, direction: seam_dir})
+    assert {:ok, cold_hit} =
+             World.remote_surface_query(c.w, actor, %{purpose: 1, direction: seam_dir})
+
     assert cold_hit.hit_normal == {-1.0, 0.0, 0.0}
     assert_in_delta elem(cold_hit.hit_point, 0), 320.0, 1.0e-5
     assert_in_delta elem(cold_hit.hit_point, 1), 64.0, 1.0e-5
@@ -1493,7 +1615,10 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     # 显式预热邻页 (5,1,0) 后再次查询，法线与命中点完全一致。
     warm_dir = unit.({220.0, -219.5, 0.0})
     assert {:ok, _} = World.remote_surface_query(c.w, actor, %{purpose: 1, direction: warm_dir})
-    assert {:ok, hot_hit} = World.remote_surface_query(c.w, actor, %{purpose: 1, direction: seam_dir})
+
+    assert {:ok, hot_hit} =
+             World.remote_surface_query(c.w, actor, %{purpose: 1, direction: seam_dir})
+
     assert hot_hit.hit_normal == cold_hit.hit_normal
     assert hot_hit.hit_point == cold_hit.hit_point
   end
@@ -1507,24 +1632,35 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
 
     # (100,2.5,0.5) 射向 (104,2,0.5) 命中 (104,1,0) 顶棱；(103,1,0) 与 (104,2,0) 皆实心，两个候选面全被遮蔽。
     dir = unit.({4.0, -0.5, 0.0})
-    assert {:error, :cast_obstructed} = World.remote_surface_query(c.w, c.a, %{purpose: 1, direction: dir})
+
+    assert {:error, :cast_obstructed} =
+             World.remote_surface_query(c.w, c.a, %{purpose: 1, direction: dir})
 
     # 1) 独立空格填入水(21)并回读确认实际材质确为 21：+Y 仍视为外露且 Y 优先选中 +Y。
     {:ok, _} = World.apply_edits(c.w, [{{103, 1, 0}, 0}, {{104, 2, 0}, 0}])
     :ok = World.compact(c.w)
     stop_supervised!(:world)
-    {:ok, liq_profile} = MmoContracts.WorldProfile.sandbox_default("infowave_liquid", %{modules: %{liquid: true}})
+
+    {:ok, liq_profile} =
+      MmoContracts.WorldProfile.sandbox_default("infowave_liquid", %{modules: %{liquid: true}})
+
     w = start_world(c.root, c.clock, nil, nil, liq_profile, {{90, -2, -2}, {120, 10, 4}})
     {:ok, _} = World.send_caster_state(w, @cid, 0, {self(), c.a.identity})
 
     {:ok, _} = World.apply_liquid_cells(w, [{{104, 2, 0}, :fill}], 21)
-    assert {:ok, %{material: 21}, _} = VoxelRegion.World.Canonical.fetch_target_at({104 * 8, 2 * 8, 0}, :sys.get_state(w))
+
+    assert {:ok, %{material: 21}, _} =
+             VoxelRegion.World.Canonical.fetch_target_at({104 * 8, 2 * 8, 0}, :sys.get_state(w))
+
     assert {:ok, hit_water} = World.remote_surface_query(w, c.a, %{purpose: 1, direction: dir})
     assert hit_water.hit_normal == {0.0, 1.0, 0.0}
 
     # 2) 清空后用官方 liquid_experiment 安装真实带潜热的液态熔岩(22)并回读确认实际材质确为 22：同样外露且选 +Y。
     {:ok, _} = World.apply_liquid_cells(w, [{{104, 2, 0}, :drain}], 21)
-    assert {:ok, nil, _} = VoxelRegion.World.Canonical.fetch_target_at({104 * 8, 2 * 8, 0}, :sys.get_state(w))
+
+    assert {:ok, nil, _} =
+             VoxelRegion.World.Canonical.fetch_target_at({104 * 8, 2 * 8, 0}, :sys.get_state(w))
+
     lava_supply = Path.join(c.root, "lava_neighbor.json")
 
     File.write!(
@@ -1536,7 +1672,10 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     )
 
     {:ok, _} = World.liquid_experiment(w, lava_supply)
-    assert {:ok, %{material: 22}, _} = VoxelRegion.World.Canonical.fetch_target_at({104 * 8, 2 * 8, 0}, :sys.get_state(w))
+
+    assert {:ok, %{material: 22}, _} =
+             VoxelRegion.World.Canonical.fetch_target_at({104 * 8, 2 * 8, 0}, :sys.get_state(w))
+
     assert {:ok, hit_lava} = World.remote_surface_query(w, c.a, %{purpose: 1, direction: dir})
     assert hit_lava.hit_normal == {0.0, 1.0, 0.0}
   end
@@ -1554,7 +1693,14 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     actor = make_actor(2011, 299.9999999)
     eye = {299.9999999, 64.0, 0.5}
     :ok = GenServer.call(actor.player, {:pose, eye, {299.9999999, 62.5, 0.5}})
-    actor = %{actor | eye: eye, feet: {299.9999999, 62.5, 0.5}, position: {299.9999999, 63.4, 0.5}}
+
+    actor = %{
+      actor
+      | eye: eye,
+        feet: {299.9999999, 62.5, 0.5},
+        position: {299.9999999, 63.4, 0.5}
+    }
+
     {:ok, _} = World.send_caster_state(c.w, actor.cid, 0, {self(), actor.identity})
 
     dir = unit.({1.0, 1.0, 0.0})
@@ -1592,9 +1738,14 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     {:ok, _} = World.send_caster_state(c.w, actor1.cid, 0, {self(), actor1.identity})
 
     dir1 = unit.({1.0, 1.0, 0.0})
-    assert {:error, :cast_obstructed} = World.remote_surface_query(c.w, actor1, %{purpose: 1, direction: dir1})
+
+    assert {:error, :cast_obstructed} =
+             World.remote_surface_query(c.w, actor1, %{purpose: 1, direction: dir1})
+
     _ = World.remote_surface_query(c.w, actor1, %{purpose: 1, direction: unit.({1.0, -1.0, 0.0})})
-    assert {:error, :cast_obstructed} = World.remote_surface_query(c.w, actor1, %{purpose: 1, direction: dir1})
+
+    assert {:error, :cast_obstructed} =
+             World.remote_surface_query(c.w, actor1, %{purpose: 1, direction: dir1})
 
     # 2) embedded 形态 (12.5,512.5101,22.5) 沿 normalize(0.5,0.5101,0)：冷热一致拒绝为 :cast_obstructed。
     actor2 = make_actor(2013, 12.5)
@@ -1604,9 +1755,14 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     {:ok, _} = World.send_caster_state(c.w, actor2.cid, 0, {self(), actor2.identity})
 
     dir2 = unit.({0.5, 0.5101, 0.0})
-    assert {:error, :cast_obstructed} = World.remote_surface_query(c.w, actor2, %{purpose: 1, direction: dir2})
+
+    assert {:error, :cast_obstructed} =
+             World.remote_surface_query(c.w, actor2, %{purpose: 1, direction: dir2})
+
     _ = World.remote_surface_query(c.w, actor2, %{purpose: 1, direction: unit.({0.0, -1.0, 0.0})})
-    assert {:error, :cast_obstructed} = World.remote_surface_query(c.w, actor2, %{purpose: 1, direction: dir2})
+
+    assert {:error, :cast_obstructed} =
+             World.remote_surface_query(c.w, actor2, %{purpose: 1, direction: dir2})
 
     # 3) 细分微格 (g=1/2) 内部起射在暴露性回调前即拒绝；合法 t=0 边界与负向平票过滤保证命中始终在正向射线上。
     for g <- [0, 1, 2] do
@@ -1616,27 +1772,44 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
                  dir1,
                  {2400, 512, 0},
                  g,
-                 fn _, _ -> flunk("strictly interior ray must reject before reading neighbor pages") end
+                 fn _, _ ->
+                   flunk("strictly interior ray must reject before reading neighbor pages")
+                 end
                )
     end
 
     # 恰在 -X 外表面朝格内射：保留合法 t=0 命中。
     assert {:ok, {pt_face, n_face}} =
-             VoxelRegion.Magic.Semblance.face_hit({300.0, 64.5, 0.5}, {1.0, 0.0, 0.0}, {2400, 516, 4}, 0)
+             VoxelRegion.Magic.Semblance.face_hit(
+               {300.0, 64.5, 0.5},
+               {1.0, 0.0, 0.0},
+               {2400, 516, 4},
+               0
+             )
 
     assert pt_face == {300.0, 64.5, 0.5}
     assert n_face == {-1.0, 0.0, 0.0}
 
     # 恰在 -X 外表面且已越过 y=64 仅 1e-7 m：排除负入口 s_y，不得回退到 y=64 背后。
     assert {:ok, {pt_edge, n_edge}} =
-             VoxelRegion.Magic.Semblance.face_hit({300.0, 64.0000001, 0.5}, dir1, {2400, 512, 4}, 0)
+             VoxelRegion.Magic.Semblance.face_hit(
+               {300.0, 64.0000001, 0.5},
+               dir1,
+               {2400, 512, 4},
+               0
+             )
 
     assert pt_edge == {300.0, 64.0000001, 0.5}
     assert n_edge == {-1.0, 0.0, 0.0}
 
     # 恰在 -X 外表面但背向格内：无正向入口，拒绝为 :cast_obstructed。
     assert {:error, :cast_obstructed} =
-             VoxelRegion.Magic.Semblance.face_hit({300.0, 64.5, 0.5}, {-1.0, 0.0, 0.0}, {2400, 516, 4}, 0)
+             VoxelRegion.Magic.Semblance.face_hit(
+               {300.0, 64.5, 0.5},
+               {-1.0, 0.0, 0.0},
+               {2400, 516, 4},
+               0
+             )
 
     # 恰在页界角点 (300.0,64.0,0.5) 朝格内射：冷热一致返回 -X 且点积 >= 0。
     actor3 = make_actor(2014, 300.0)
@@ -1645,10 +1818,16 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     actor3 = %{actor3 | eye: eye3, feet: {300.0, 62.5, 0.5}, position: {300.0, 63.4, 0.5}}
     {:ok, _} = World.send_caster_state(c.w, actor3.cid, 0, {self(), actor3.identity})
 
-    assert {:ok, corner_hit} = World.remote_surface_query(c.w, actor3, %{purpose: 1, direction: dir1})
+    assert {:ok, corner_hit} =
+             World.remote_surface_query(c.w, actor3, %{purpose: 1, direction: dir1})
+
     assert corner_hit.hit_normal == {-1.0, 0.0, 0.0}
     assert corner_hit.hit_point == {300.0, 64.0, 0.5}
-    assert VoxelRegion.MechanismVector.dot(VoxelRegion.MechanismVector.sub(corner_hit.hit_point, eye3), dir1) >= 0.0
+
+    assert VoxelRegion.MechanismVector.dot(
+             VoxelRegion.MechanismVector.sub(corner_hit.hit_point, eye3),
+             dir1
+           ) >= 0.0
   end
 
   @tag x: 100.0,
@@ -1675,27 +1854,53 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     actor_edge = make_actor(2015, 300.0)
     eye_edge = {300.0, 64.0000001, 0.5}
     :ok = GenServer.call(actor_edge.player, {:pose, eye_edge, {300.0, 62.5, 0.5}})
-    actor_edge = %{actor_edge | eye: eye_edge, feet: {300.0, 62.5, 0.5}, position: {300.0, 63.4, 0.5}}
+
+    actor_edge = %{
+      actor_edge
+      | eye: eye_edge,
+        feet: {300.0, 62.5, 0.5},
+        position: {300.0, 63.4, 0.5}
+    }
+
     {:ok, _} = World.send_caster_state(c.w, actor_edge.cid, 0, {self(), actor_edge.identity})
-    assert {:error, :cast_obstructed} = World.remote_surface_query(c.w, actor_edge, %{purpose: 1, direction: dir})
+
+    assert {:error, :cast_obstructed} =
+             World.remote_surface_query(c.w, actor_edge, %{purpose: 1, direction: dir})
 
     # 2) 全石公共面中部 Y=64.5（含 64 m 页界 x=320 冷态）：单零距离候选同样拒绝且冷热一致。
     actor_mid = make_actor(2016, 320.0)
     eye_mid = {320.0, 64.5, 0.5}
     :ok = GenServer.call(actor_mid.player, {:pose, eye_mid, {320.0, 63.0, 0.5}})
-    actor_mid = %{actor_mid | eye: eye_mid, feet: {320.0, 63.0, 0.5}, position: {320.0, 63.9, 0.5}}
+
+    actor_mid = %{
+      actor_mid
+      | eye: eye_mid,
+        feet: {320.0, 63.0, 0.5},
+        position: {320.0, 63.9, 0.5}
+    }
+
     {:ok, _} = World.send_caster_state(c.w, actor_mid.cid, 0, {self(), actor_mid.identity})
-    assert {:error, :cast_obstructed} = World.remote_surface_query(c.w, actor_mid, %{purpose: 1, direction: {1.0, 0.0, 0.0}})
+
+    assert {:error, :cast_obstructed} =
+             World.remote_surface_query(c.w, actor_mid, %{purpose: 1, direction: {1.0, 0.0, 0.0}})
+
     _ = World.remote_surface_query(c.w, actor_mid, %{purpose: 1, direction: {-1.0, 0.0, 0.0}})
-    assert {:error, :cast_obstructed} = World.remote_surface_query(c.w, actor_mid, %{purpose: 1, direction: {1.0, 0.0, 0.0}})
+
+    assert {:error, :cast_obstructed} =
+             World.remote_surface_query(c.w, actor_mid, %{purpose: 1, direction: {1.0, 0.0, 0.0}})
 
     # 3) 仅清空已越过的 -Y 邻格而 -X 仍为实心：仍必须拒绝。
     {:ok, _} = World.apply_edits(c.w, [{{300, 63, 0}, 0}])
-    assert {:error, :cast_obstructed} = World.remote_surface_query(c.w, actor_edge, %{purpose: 1, direction: dir})
+
+    assert {:error, :cast_obstructed} =
+             World.remote_surface_query(c.w, actor_edge, %{purpose: 1, direction: dir})
 
     # 4) 清空 -X 邻格 (299,64,0)：零距离唯一候选外露，立即接受并返回 -X 且命中点等于眼点。
     {:ok, _} = World.apply_edits(c.w, [{{299, 64, 0}, 0}])
-    assert {:ok, hit_open} = World.remote_surface_query(c.w, actor_edge, %{purpose: 1, direction: dir})
+
+    assert {:ok, hit_open} =
+             World.remote_surface_query(c.w, actor_edge, %{purpose: 1, direction: dir})
+
     assert hit_open.hit_normal == {-1.0, 0.0, 0.0}
     assert hit_open.hit_point == eye_edge
     assert hit_open.distance_m == 0.0
