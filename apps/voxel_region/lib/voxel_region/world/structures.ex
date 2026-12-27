@@ -140,10 +140,10 @@ defmodule VoxelRegion.World.Structures do
   """
   require Logger
   alias MmoContracts.Voxel.{Codec, SolidCollider}
-  alias VoxelRegion.{Access, Damage}
+  alias VoxelRegion.{Access, Damage, ShardBounds}
   alias VoxelRegion.Magic.{Catalog, CouplingProgram, Momentum, Semblance, Structure}
   alias VoxelRegion.Magic.Program.Group
-  alias VoxelRegion.World.{Bursts, MagicAdmission, Supply, Thermal, Tools, Volley}
+  alias VoxelRegion.World.{Bursts, MagicAdmission, Projectiles, Supply, Thermal, Tools, Volley}
   import VoxelRegion.World.Canonical
 
   # 空间网格边长（m）：每拍开始建一次，邻居查找只看相邻 27 格（设计 §5.3 第 1 步“8 m 空间网格”）。
@@ -199,9 +199,25 @@ defmodule VoxelRegion.World.Structures do
   def volley_path(state, eye, origin) do
     zero = {0.0, 0.0, 0.0}
 
-    case Semblance.trace(eye, origin, zero, zero, 0.0, state, &predict_cast/5) do
+    case formation_trace(state, eye, origin, zero, zero, 0.0, false) do
       {{:free, _}, next} -> {:ok, next}
       {_, next} -> {:error, :cast_obstructed, next}
+    end
+  end
+
+  # 分片是 XZ 半开矩形，眼与生成格同属本片即覆盖整条线段（含零长段）。
+  defp owns_formation?(state, eye, origin) do
+    bounds = state[:shard_bounds]
+
+    ShardBounds.owns_cell?(bounds, Semblance.macro(eye)) and
+      ShardBounds.owns_cell?(bounds, Semblance.macro(origin))
+  end
+
+  defp formation_trace(state, eye, origin, velocity, half, horizon, massless) do
+    if owns_formation?(state, eye, origin) do
+      Semblance.trace(eye, origin, velocity, half, horizon, state, &predict_cast/5, massless)
+    else
+      {:outside_shard, state}
     end
   end
 
@@ -209,33 +225,32 @@ defmodule VoxelRegion.World.Structures do
   def launch(state, actor, request, %Group{} = group, effect, quote, %Catalog{} = catalog) do
     direction = Volley.direction(group, effect, request.direction)
     eye = actor.eye
-    shape = oriented_shape(shape_params(group), direction, has_contact_coupling?(group))
+    shape = launch_shape(group, direction)
     has_contact? = has_contact_coupling?(group)
     half = half(shape)
     massless = shape["mass_g"] == nil
     velocity = throw_velocity(group, quote, direction)
-    horizon = fn {_, y, _} -> flight_horizon_s(quote, velocity, massless, drop_m(actor, y)) end
+
+    horizon = fn {_, y, _} = point ->
+      duration = flight_horizon_s(quote, velocity, massless, drop_m(actor, y))
+      Projectiles.prediction_horizon(state[:shard_bounds], point, velocity, duration)
+    end
 
     case group.form_anchor.id do
       anchor when anchor in ["anchor.volley", "anchor.halo", "anchor.sphere"] ->
         target = effect.target
 
         # 生成点来自 World 锁定的连施阵列（天顶圆盘 / 背后竖直阵 / 目标球壳），眼点至该点不可穿墙。后续飞行走普通结构的首碰路径。
+        duration = horizon.(target)
+
         {trace, state} =
-          Semblance.trace(
-            eye,
-            target,
-            velocity,
-            half,
-            horizon.(target),
-            state,
-            &predict_cast/5,
-            massless
-          )
+          formation_trace(state, eye, target, velocity, half, duration, massless)
 
         case trace do
           {:hit, t, _, _} when t == 0 -> {:error, :cast_obstructed, state}
-          {:miss, t} when t == 0 -> {:error, :cast_obstructed, state}
+          # 半开下界向外发射时，本片预测时长恰为零，仍须交给飞行驱动。
+          reason when reason in [:outside_shard, :unreadable] -> {:error, :cast_obstructed, state}
+          {:miss, t} when t == 0 and duration > 0 -> {:error, :cast_obstructed, state}
           _ -> {:ok, launch(trace, target, velocity, massless), state}
         end
 
@@ -244,29 +259,34 @@ defmodule VoxelRegion.World.Structures do
 
       "anchor.hand" when is_map_key(effect, :transmit) ->
         origin = hand_point(actor, direction)
-        rest = Semblance.rest_on_face(effect.site, effect.normal, half)
-        delta = vec_sub(rest, origin)
-        speed = catalog.infowave.speed_mps
-        velocity = VoxelRegion.MechanismVector.scale(unit_velocity(delta, direction), speed)
 
-        wave = %{
-          target: effect.target,
-          speed: speed,
-          mode: effect.transmit["compactness"],
-          anchor_lost: false,
-          prop_mj: 0,
-          maint_mj: 0
-        }
+        if owns_formation?(state, eye, origin) do
+          rest = Semblance.rest_on_face(effect.site, effect.normal, half)
+          delta = vec_sub(rest, origin)
+          speed = catalog.infowave.speed_mps
+          velocity = VoxelRegion.MechanismVector.scale(unit_velocity(delta, direction), speed)
 
-        {:ok,
-         %{
-           origin: origin,
-           rest: rest,
-           velocity: velocity,
-           flight_s: vec_norm(delta) / speed,
-           contact: nil,
-           infowave: wave
-         }, state}
+          wave = %{
+            target: effect.target,
+            speed: speed,
+            mode: effect.transmit["compactness"],
+            anchor_lost: false,
+            prop_mj: 0,
+            maint_mj: 0
+          }
+
+          {:ok,
+           %{
+             origin: origin,
+             rest: rest,
+             velocity: velocity,
+             flight_s: vec_norm(delta) / speed,
+             contact: nil,
+             infowave: wave
+           }, state}
+        else
+          {:error, :cast_obstructed, state}
+        end
 
       "anchor.hand" ->
         # 静止承力结构（如随身护盾）沿施法者水平面朝方向在正前方展开并贴齐脚下地面，
@@ -276,53 +296,51 @@ defmodule VoxelRegion.World.Structures do
             do: standing_front_point(actor, direction, half),
             else: hand_point(actor, direction)
 
-        {trace, state} =
-          Semblance.trace(
-            eye,
-            hand,
-            velocity,
-            half,
-            horizon.(hand),
-            state,
-            &predict_cast/5,
-            massless
-          )
+        case formation_trace(state, eye, hand, velocity, half, horizon.(hand), massless) do
+          {reason, next} when reason in [:outside_shard, :unreadable] ->
+            {:error, :cast_obstructed, next}
 
-        {:ok, launch(trace, hand, velocity, massless), state}
+          {trace, next} ->
+            {:ok, launch(trace, hand, velocity, massless), next}
+        end
 
       "anchor.surface" ->
         %{site: site, normal: normal, target: hit} = effect
         point = Semblance.rest_on_face(site, normal, half)
 
-        # 〈附〉上的〈投〉自格面点抛出（已定：实现决策，见决策稿 §11.3 #8）；无〈投〉时静止在格面上，接触即目标格。
-        {trace, state} =
-          Semblance.trace(
-            point,
-            point,
-            velocity,
-            half,
-            horizon.(point),
-            state,
-            &predict_cast/5,
-            massless
-          )
+        if ShardBounds.owns_cell?(state[:shard_bounds], Semblance.macro(point)) do
+          # 〈附〉上的〈投〉自格面点抛出（已定：实现决策，见决策稿 §11.3 #8）；无〈投〉时静止在格面上，接触即目标格。
+          {trace, state} =
+            Semblance.trace(
+              point,
+              point,
+              velocity,
+              half,
+              horizon.(point),
+              state,
+              &predict_cast/5,
+              massless
+            )
 
-        launch =
-          case trace do
-            {:free, _} ->
-              %{
-                origin: point,
-                velocity: velocity,
-                flight_s: 0.0,
-                rest: point,
-                contact: contact(hit)
-              }
+          launch =
+            case trace do
+              {:free, _} ->
+                %{
+                  origin: point,
+                  velocity: velocity,
+                  flight_s: 0.0,
+                  rest: point,
+                  contact: contact(hit)
+                }
 
-            trace ->
-              launch(trace, point, velocity, massless)
-          end
+              trace ->
+                launch(trace, point, velocity, massless)
+            end
 
-        {:ok, launch, state}
+          {:ok, launch, state}
+        else
+          {:error, :cast_obstructed, state}
+        end
     end
     |> then(fn
       {:ok, launch, state} ->
@@ -369,7 +387,7 @@ defmodule VoxelRegion.World.Structures do
   end
 
   @doc """
-  预计飞行时长 T（s，纯函数）：施放时的弹道预测（`launch/7`）与读取闭包（`flight_plan/5` → `World.Projectiles.corridor_keys/1`）
+  预计飞行时长 T（s，纯函数）：施放时的弹道预测（`launch/7`）与读取闭包（`flight_plan/6` → `World.Projectiles.corridor_keys/2`）
   共用的上界，由报价推导（用户 2026-11-26 批准：投掷结构没有射程终点，射程与距离衰减由能量账推导，`limits.range_m`
   只作施法域）。T 不是飞行终点——真实飞行到接触、落地或衰竭为止，超出 T 的弦段由飞行驱动的页闸按段装入。
 
@@ -397,42 +415,31 @@ defmodule VoxelRegion.World.Structures do
         )
   end
 
-  @doc """
-  读取闭包用的飞行计划（纯函数）：没有〈投〉为 nil；否则 `%{starts, velocity, massless, horizon_s}`。〈握〉的出发点是手边；
-  〈附〉的出发点是眼睛射线在施法域 [0, `limits.range_m`] 内的某一格面点，闭包时尚未求交，所以取该线段两端，走廊覆盖
-  两端弹道之间的全部（弹道对出发点是平移，中间出发点的弦段落在两端弦段的包围盒里）；预计飞行时长取两端中较高者的
-  下降高度（t_fall 随 D 单调增，取上界）。与 `launch/7` 的预测同一套公式。
-  """
-  def flight_plan(actor, request, %Group{} = group, quote, %Catalog{} = catalog) do
-    velocity = throw_velocity(group, quote, Volley.direction(group, request.direction))
+  defp launch_shape(group, direction),
+    do: oriented_shape(shape_params(group), direction, has_contact_coupling?(group))
+
+  @doc "锁面后与出手共用实际起点、朝向半尺寸和预计飞行时长。未投掷时无走廊。"
+  def flight_plan(actor, request, %Group{} = group, quote, %Catalog{}, effect) do
+    direction = Volley.direction(group, effect, request.direction)
+    velocity = throw_velocity(group, quote, direction)
 
     if velocity != {0.0, 0.0, 0.0} do
-      massless = shape_params(group)["mass_g"] == nil
-      {ex, ey, ez} = eye = actor.eye
-      {dx, dy, dz} = request.direction
-      range = catalog.limits.range_m
+      shape = launch_shape(group, direction)
+      massless = shape["mass_g"] == nil
 
-      starts =
+      {_, y, _} =
+        start =
         case group.form_anchor.id do
-          anchor when anchor in ["anchor.volley", "anchor.sphere", "anchor.halo"] ->
-            # 阵面锁定在世界中，移动后的眼点与任一生成点可相距整个施法域。
-            r = catalog.limits.local_domain_m
-            [{ex - r, ey - r, ez - r}, {ex + r, ey + r, ez + r}]
-
-          "anchor.hand" ->
-            [hand_point(actor, request.direction)]
-
-          "anchor.surface" ->
-            [eye, {ex + dx * range, ey + dy * range, ez + dz * range}]
+          "anchor.hand" -> hand_point(actor, direction)
+          "anchor.surface" -> Semblance.rest_on_face(effect.site, effect.normal, half(shape))
+          anchor when anchor in ["anchor.volley", "anchor.sphere", "anchor.halo"] -> effect.target
         end
 
-      top = starts |> Enum.map(&elem(&1, 1)) |> Enum.max()
-
       %{
-        starts: starts,
+        starts: [start],
         velocity: velocity,
         massless: massless,
-        horizon_s: flight_horizon_s(quote, velocity, massless, drop_m(actor, top))
+        horizon_s: flight_horizon_s(quote, velocity, massless, drop_m(actor, y))
       }
     end
   end
@@ -501,10 +508,15 @@ defmodule VoxelRegion.World.Structures do
   读不出返回 `:unreadable`（预测在此结束，真实飞行到这里以 live 3 散解），否则同 `cast/4`。
   """
   def predict_cast(origin, direction, length, finish, state) do
-    pages = Damage.ray_regions(origin, direction, {length, finish})
+    # 闭弦在正向出口恰含邻片首格。页读取和微格查询都不得越过交接面。
+    bounds = state[:shard_bounds]
 
-    case VoxelRegion.World.Projectiles.readable_regions(state, pages) do
-      {:ok, state} -> cast(origin, direction, {length, finish}, state)
+    pages =
+      Damage.ray_regions(origin, direction, {length, finish})
+      |> Enum.take_while(&ShardBounds.owns_l0_region?(bounds, &1))
+
+    case Projectiles.readable_regions(state, pages) do
+      {:ok, state} -> cast(origin, direction, {length, finish}, state, &owned_target/2)
       {:error, _reason, state} -> {:unreadable, state}
     end
   end
@@ -616,7 +628,7 @@ defmodule VoxelRegion.World.Structures do
         combat_scope
       ) do
     direction = Map.get(launch, :direction, {1.0, 0.0, 0.0})
-    shape = oriented_shape(shape_params(group), direction, has_contact_coupling?(group))
+    shape = launch_shape(group, direction)
     flying = launch.velocity != {0.0, 0.0, 0.0} and (launch.flight_s > 0 or launch.contact == nil)
 
     anchor_type =
@@ -2415,7 +2427,9 @@ defmodule VoxelRegion.World.Structures do
               released_mj,
               body,
               wire.temperature_k,
-              acc.logs, mech_budget_mj: mech_budget_mj)
+              acc.logs,
+              mech_budget_mj: mech_budget_mj
+            )
 
           {body, flight} = settle_flight(body)
 
@@ -2468,7 +2482,13 @@ defmodule VoxelRegion.World.Structures do
         impact_mj = Momentum.structure_contact_load_mj(body.mass_g, v_p)
         {state, rows, dead} = apply_voxel_mechanical_hit(state, body, target, impact_mj)
         rad = max(elem(body.half, 0) * 2.0, 0.5)
-        burst = tag_burst_parent(Bursts.mechanical_impact(id, point, rad, impact_mj, now_us, entry.wire.temperature_k), id)
+
+        burst =
+          tag_burst_parent(
+            Bursts.mechanical_impact(id, point, rad, impact_mj, now_us, entry.wire.temperature_k),
+            id
+          )
+
         {state, rows, dead, burst}
       else
         {state, [], [], %{}}
@@ -2658,7 +2678,19 @@ defmodule VoxelRegion.World.Structures do
         # 每击穿一格按本事务有序序号编号，并携带内部父引用供视窗投影对齐。
         burst_id = {state.seq + 1, acc.count + 1}
         rad = max(elem(body.half, 0) * 2.0, 0.5)
-        impact_burst = tag_burst_parent(Bursts.mechanical_impact(burst_id, target_center(target), rad, break_mj, pose_now_us, entry.wire.temperature_k), id)
+
+        impact_burst =
+          tag_burst_parent(
+            Bursts.mechanical_impact(
+              burst_id,
+              target_center(target),
+              rad,
+              break_mj,
+              pose_now_us,
+              entry.wire.temperature_k
+            ),
+            id
+          )
 
         m_kg = body.mass_g / 1000.0
         v_rem = :math.sqrt(2.0 * (next_s.kinetic_mj / 1000.0) / m_kg)
@@ -2809,7 +2841,19 @@ defmodule VoxelRegion.World.Structures do
             burst_id = {state.seq + 1, acc.count + 1}
             impact_radius = max(elem(se.body.half, 0), elem(body.half, 0))
             impact_temp = max(entry.wire.temperature_k, se.wire.temperature_k)
-            impact_burst = tag_burst_parent(Bursts.mechanical_impact(burst_id, point, impact_radius, break_mj, pose_now_us, impact_temp), id)
+
+            impact_burst =
+              tag_burst_parent(
+                Bursts.mechanical_impact(
+                  burst_id,
+                  point,
+                  impact_radius,
+                  break_mj,
+                  pose_now_us,
+                  impact_temp
+                ),
+                id
+              )
 
             m_kg = body.mass_g / 1000.0
             v_rem = :math.sqrt(2.0 * (next_s.kinetic_mj / 1000.0) / m_kg)
@@ -3178,13 +3222,7 @@ defmodule VoxelRegion.World.Structures do
   @doc "读取尚未击穿的实占用，球体取真实半径，其他形状保留中心线及贴面偏移。"
   def sweep(a, b, shape, state, broken) do
     at = fn micro, s ->
-      {target, s} =
-        if VoxelRegion.ShardBounds.owns_cell?(
-             s[:shard_bounds],
-             elem(VoxelRegion.Prefab.macro_slot(micro), 0)
-           ),
-           do: target_at(micro, s),
-           else: {nil, s}
+      {target, s} = owned_target(micro, s)
 
       if target && MapSet.member?(broken, Damage.key(target)), do: {nil, s}, else: {target, s}
     end
@@ -3192,6 +3230,13 @@ defmodule VoxelRegion.World.Structures do
     cast = fn origin, dir, len, s -> cast(origin, dir, len, s, at) end
 
     Semblance.segment_sphere(a, b, shape, state, at, cast)
+  end
+
+  defp owned_target(micro, state) do
+    if ShardBounds.owns_cell?(
+         state[:shard_bounds],
+         elem(VoxelRegion.Prefab.macro_slot(micro), 0)
+       ), do: target_at(micro, state), else: {nil, state}
   end
 
   defp pierce_break_mj(%{properties: nil}, _body, _target, _count), do: :stop
@@ -3551,7 +3596,12 @@ defmodule VoxelRegion.World.Structures do
 
     impact_radius = max(elem(shield_entry.body.half, 0), elem(body.half, 0))
     impact_temp = max(entry.wire.temperature_k, shield_entry.wire.temperature_k)
-    impact_burst = tag_burst_parent(Bursts.mechanical_impact(id, point, impact_radius, load_mj, now_us, impact_temp), id)
+
+    impact_burst =
+      tag_burst_parent(
+        Bursts.mechanical_impact(id, point, impact_radius, load_mj, now_us, impact_temp),
+        id
+      )
 
     merged =
       proj_extra
@@ -5597,7 +5647,15 @@ defmodule VoxelRegion.World.Structures do
     {s, out} = Structure.dissipate(entry.structure, state.magic)
     {out, mech_budget_mj} = reserve_wave_mech(state, reason, entry.body, out)
     {state, deposit} = execute(state, %{deposit: nil}, out.requests)
-    end_wave(account(state, [out.ledger], deposit), %{entry | structure: s}, reason, out, nil, mech_budget_mj)
+
+    end_wave(
+      account(state, [out.ledger], deposit),
+      %{entry | structure: s},
+      reason,
+      out,
+      nil,
+      mech_budget_mj
+    )
   end
 
   defp decode_log(w, inputs, through, delta) do
@@ -5664,11 +5722,14 @@ defmodule VoxelRegion.World.Structures do
     wire = %{wire | status: wire.status -- [:flying], glow_w: 0.0, temperature_k: temp}
     extra = wave_delta(state, s.id, body, wire, Codec.structure_end_live(type))
     state = update_in(state.thermal.structures, &Map.delete(&1, s.id))
+
     # 无权显现时只记辐射，禁止生成有能量的爆发或邻近扰乱；仅在存在实际 E3 任务时随提交延迟派发，不运输空闭包。
     energy = if reason in @silent_wave_ends, do: 0, else: released
 
     release_opts =
-      if mech_budget_mj > 0, do: [mech_budget_mj: mech_budget_mj, defer_e3: true], else: [defer_e3: true]
+      if mech_budget_mj > 0,
+        do: [mech_budget_mj: mech_budget_mj, defer_e3: true],
+        else: [defer_e3: true]
 
     {state, bursts, e3_jobs} =
       if energy == 0 do
@@ -7012,8 +7073,17 @@ defmodule VoxelRegion.World.Structures do
     {next, bursts, logs}
   end
 
-  defp prepare_release(state, _id, _position, _mj, %{anchor_type: @body_anchor}, _temp, logs, _opts),
-    do: {state, %{}, logs, nil}
+  defp prepare_release(
+         state,
+         _id,
+         _position,
+         _mj,
+         %{anchor_type: @body_anchor},
+         _temp,
+         logs,
+         _opts
+       ),
+       do: {state, %{}, logs, nil}
 
   defp prepare_release(state, id, position, released_mj, body, temperature_k, logs, opts) do
     event = %{

@@ -116,3 +116,32 @@
 World 在每发的页闭包计算前按会话和动作键读取一次确认姿态，复核施法域并用同一姿态检查通路和脚下，锁定阵列和单发报价不变。沿用 Supply 的限时读取方式与 [OTP gen_server 请求及有界应答](https://www.erlang.org/doc/apps/stdlib/gen_server.html#receive_response/2)，避免每个移动拍上报姿态。读取超时或失效停止余发，冷页重放复用本发输入。普通施法可与已有连施并行，原有替换、离场、死亡、准入与支付规则不变。
 
 WSL 下两应用分别执行 `mix test --no-start`。cast_action_test 用真实首发通知驱动 Player 回调，观察三阵域内走位、越界消息和前摇取消。magic_structure_world_test 与 magic_volley_arrays_test 由独立 World、角色替身和可控时钟核对逐发结构、遮挡、停止日志和余额。日志在 WSL 独立副本 ~/volley-domain-0c111，未覆盖 UE 操作。
+
+### 2026-12-27 连施余发裁决与死亡顺序
+
+- 成本层统一裁决本地半径与供能链长的较小值。World 在首发锁定有效域、生命代次、动作键、报价和阵列，Player 持续检查包络，越界和死亡即时撤销。掉落页独立排队，迟到的旧生命消息不能撤销新阵。
+- 依照 [GenServer.handle_info/2](https://hexdocs.pm/elixir/GenServer.html#c:handle_info/2) 和 [OTP 定时器取消语义](https://www.erlang.org/doc/apps/erts/erlang.html#cancel_timer/1)，World 发出姿态请求即归还邮箱，沿用 World.Clock 的 500 ms 截止。仅当前 token 在等待阶段接收一次结果或超时，已投递的旧消息失效。通过后冻结姿态，冷页重放使用本发眼点、锁定生成点、向心方向与报价。岛服确认无脚点才清除落脚信息，读取失败终止余发，保留原因。
+- WSL 以 6631c947 和 CI 固定 Voxim 夹具为基线。两应用分别运行 `mix test --no-start`，日志在 ~/v91994-logs。真实 Player 回调覆盖旧键、岛服退出及页错，独立 World 以角色替身、可控时钟与冻结页验证短链边界、拒发日志、余额、撤阵增量、慢回复时另一角色查询低于 50 ms、超时及复活乱序。精确快照键与锻造正例验证空和非空工件。范围不含 UE。
+
+### 2026-12-27 移交、断线与分片边界复核
+
+- 同片移交复用碰撞流时，Player 随 cut 传递岛依赖。参照 [OTP GenServer.call 退出语义](https://www.erlang.org/doc/apps/stdlib/gen_server.html#call/3)，订阅或路由失败保留不可用状态，着地施法显式拒绝。未启用和正常离岛沿用原语义。
+- Player 进入战斗留场清阵并按 PID、动作键、生命代次撤销 World 余发。World 的 token 在冷页重放时仍须有效。根据 [OTP 信号顺序](https://www.erlang.org/doc/system/ref_man_processes.html#signals)，不同发送者之间没有顺序保证，迟到登记也要撤销，慢回包测试用受控放行及清阵通知。
+- 沿用 Damage 的 DDA、ShardBounds 半开片界及飞行交接规则。形成段无远端授权时拒绝，预测只读首个出口前的本片页。首发和余发使用锁定子阵的实际方向。光轮仅相对眼点定位，负 Y 与正 Y 使用同一 T6 包络。
+- WSL 下在对应应用执行 `mix test --no-start test/scene_server/movement/revive_relocation_test.exs` 和 `mix test --no-start test/magic_volley_arrays_test.exs`。真实 Scene 在主世界空域上以岛服替身提供碰撞与禁写脚点，移交后检查真实 World 的结构和余额。另用权威替身核对留场和迟到登记消息。另跑 `mix test --no-start test/scene_server/movement/caster_energy_pg_test.exs`，以真实 Player 和文件 World 冻结第二孔弹道页，核对撤阵、结构、余额与重接。独立 World 配角色替身另验迟到旧键和 token。另以同一世界只读副本对照片外墙和双轴穿页。仅验证服务端。
+
+### 2026-12-27 首发提交与片界反例
+
+- 依 [OTP 消息顺序](https://www.erlang.org/doc/system/ref_man_processes.html#signals)，World 与重挂入口之间不能假定先后。Player 在留场时按在途动作键及已登记键撤余发，重挂后仍检查断线代次。World 在首次登记前按 [OTP receive](https://www.erlang.org/doc/system/expressions.html#receive) 零等待取已到达的 PID、动作键、生命精确撤销，仅首发扫描一次邮箱。之后到达的撤销仍由常规入口处理，保留已提交首发。以真实 Player、文件 World 和手动时钟在首发写入后暂停，分别先同身份重挂和换 epoch，检查无旧阵、无续费、能再施。
+- 沿用 [PBRT 的射线与包围盒区间](https://www.pbr-book.org/4ed/Shapes/Basic_Shape_Interface) 和本项目半开片界。形成段检查两端归属，合法零时出口仍交接。锁面前只读瞄准与局部页，锁面后用实际偏移球心或朝向半尺寸推导走廊。文件 World 对照手点两侧、首孔零点与微扰、冷页与热页的附面预测。
+- WSL 各应用执行 `mix test --no-start test/scene_server/movement/caster_energy_pg_test.exs` 和 `mix test --no-start test/magic_volley_arrays_test.exs`。因涉及共享动作和弹道读集再跑两应用全量。日志在 ~/v91994-r3-logs，仅覆盖服务端。
+
+### 2026-12-27 附面中心、远传手点与 E3 复核
+
+- 沿用上节射线区间与半开片界。附面结构按法线偏移后的中心判归属，远传复用眼与手点归属，不改介质衰减。独立文件 World 配角色替身，以单微格构件取面、准备并授权，片外须拒绝且无扣费、结构和飞行驻留，片内对照须成功。
+- 按上节 OTP 信号顺序保证，候选查询和增量转发来自不同进程。测试在查询入口读文件日志，按事务号与结构身份核对爆发广播，另验拒写、次数与守恒。WSL 在 voxel_region 执行 `mix test --no-start test/magic_infowave_world_test.exs --seed 160489`，两应用全量核对共享施法与驻留链路，日志在 ~/v91994-r4-logs，仅覆盖服务端。
+
+### 2026-12-27 前摇中断落热的片界复核
+
+- 按 [Sharding 范围分区](https://learn.microsoft.com/en-us/azure/architecture/patterns/sharding) 和现有 ShardBounds 契约，World 在读取形成格前判定归属。片外没有可用的本片热沉，沿 W7 全额记辐射，保留 W1 扣费与出手复核。无需跨片取数或新建热源。
+- 独立文件 World 用单微格取面，测试进程代 Player 在准备后发末步取消或余额不足检查（仅测试目录降低开户容量）。按 OTP 同发送者消息顺序，在准备与结算回复间检查 Source 读页，核对结构、热源和整数毫焦账。片内细分格也全额辐射，整格分账沿用 magic_world_test。WSL 在 voxel_region 执行 `mix test --no-start test/magic_infowave_world_test.exs --only interrupt_boundary`，两应用全量复验共享施法契约，日志在 ~/v91994-r5-logs。未覆盖真实 Player 计时或客户端。

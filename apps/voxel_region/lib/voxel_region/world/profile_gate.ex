@@ -30,6 +30,11 @@ defmodule VoxelRegion.World.ProfileGate do
     :quote_cast,
     :prepare_cast,
     :volley_step,
+    :volley_step_ready,
+    :volley_pose_reply,
+    :volley_pose_timeout,
+    :volley_dead,
+    :volley_disconnected,
     :volley_moved,
     :authorize_cast,
     :check_cast,
@@ -62,7 +67,8 @@ defmodule VoxelRegion.World.ProfileGate do
     tag = message_tag(inner)
 
     cond do
-      tag in [:launch_meteor, :halo_projectile_prepare] and not WorldProfile.module_enabled?(profile, :thermal) ->
+      tag in [:launch_meteor, :halo_projectile_prepare] and
+          not WorldProfile.module_enabled?(profile, :thermal) ->
         {:error, :module_disabled}
 
       tag in @economy_messages and not WorldProfile.module_enabled?(profile, :economy) ->
@@ -109,8 +115,11 @@ defmodule VoxelRegion.World.ProfileGate do
   defp message_tag(_), do: nil
 
   # `tool_intent` action 0 为只读探测；`production_intent` action 4/5 为合成/进食，不改地形。
-  defp terrain_mutating_intent?(:halo_projectile_prepare, {:halo_projectile_prepare, _, _, _, %{body: body}}),
-    do: is_map_key(body, :meteor)
+  defp terrain_mutating_intent?(
+         :halo_projectile_prepare,
+         {:halo_projectile_prepare, _, _, _, %{body: body}}
+       ),
+       do: is_map_key(body, :meteor)
 
   defp terrain_mutating_intent?(:tool_intent, {:tool_intent, _actor, %{action: 0}}), do: false
   defp terrain_mutating_intent?(:tool_intent, _), do: true

@@ -186,10 +186,18 @@ defmodule VoxelRegion.MagicSkyLightningTest do
     {first, _} = launch(c, preset(c, "fire_rain"))
 
     ids =
-      for _ <- 1..2 do
+      for emitted <- 2..3 do
         # 出生广播先于下一发计时器注册。同步读回 World，等本次结算结束再拨测试时钟。
         World.seq(c.w)
         WorldClock.advance(c.clock, 500)
+
+        # 首发飞行约 0.80 秒。第三发等待姿态时，首发落地与新生广播顺序不固定，分别核对两笔事务。
+        if emitted == 3 do
+          assert_receive {:canonical_delta,
+                          %{transaction: %{structures: %{^first => %{live: 2, caster: @cid}}}}},
+                         5_000
+        end
+
         {id, shot} = birth()
         assert {0.0, -1.5, 0.0} == shot.velocity
         id

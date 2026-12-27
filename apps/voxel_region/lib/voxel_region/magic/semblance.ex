@@ -44,7 +44,9 @@ defmodule VoxelRegion.Magic.Semblance do
   @doc "弹道位置 p(t) = origin + v·t − ½·g·t²·ŷ；`massless` 为 true 时 g = 0（直线飞行，设计 Q17(a)）。"
   def position(origin, velocity, t, massless \\ false)
   def position({x, y, z}, {vx, vy, vz}, t, true), do: {x + vx * t, y + vy * t, z + vz * t}
-  def position({x, y, z}, {vx, vy, vz}, t, false), do: {x + vx * t, y + vy * t - @gravity * t * t / 2, z + vz * t}
+
+  def position({x, y, z}, {vx, vy, vz}, t, false),
+    do: {x + vx * t, y + vy * t - @gravity * t * t / 2, z + vz * t}
 
   @doc "弹道瞬时速度 v(t) = v₀ − g·t·ŷ；`massless` 为 true 时保持 v₀（动量切片 3，设计 §8.2）。"
   def velocity(v0, t, massless \\ false)
@@ -62,7 +64,7 @@ defmodule VoxelRegion.Magic.Semblance do
   `cast.(起点, 单位方向, 长度, 终点, state)`，解析平面求交可省去终点。返回
   `{nil | {目标, 进入微格} | :unreadable, state}`；`half` 为物理体三轴半尺寸 `{a, b, c}`（落点沿命中面法线外移该轴的半尺寸）。
   返回 `{{:hit, 落点时刻 s, 落点中心, 目标}, state}`；速度为零且眼 → 手无遮挡时 `{{:free, 手边}, state}`；
-  抛出后到预计飞行时长 `horizon_s` 为止无命中 `{{:miss, horizon_s}, state}`；某段弦读不出 canonical（回调返回
+  眼至手不可读返回 `:unreadable`，抛出后到预计飞行时长 `horizon_s` 为止无命中 `{{:miss, horizon_s}, state}`；某段弦读不出 canonical（回调返回
   `:unreadable`）时预测在该段起点结束 `{{:miss, 该段起点时刻}, state}`。`massless` 为 true 时自手边以 g = 0 直线求交。
 
   `horizon_s` 只限定预测（与读取闭包同一上界，`World.Structures.flight_horizon_s/4`），不是飞行终点：投掷结构没有射程
@@ -76,7 +78,7 @@ defmodule VoxelRegion.Magic.Semblance do
 
     cond do
       hit == :unreadable ->
-        {{:miss, 0.0}, state}
+        {:unreadable, state}
 
       hit != nil ->
         {target, micro} = hit
@@ -98,8 +100,9 @@ defmodule VoxelRegion.Magic.Semblance do
   defp cast_chord(cast, a, d, length, _b, state), do: cast.(a, d, length, state)
 
   # 第 i 段弦 [i·Δt, min((i + 1)·Δt, horizon)]；到达预计飞行时长即结束预测。
-  defp arc(_hand, _v, _half, i, horizon, state, _cast, _massless) when i * @step_s >= horizon - 1.0e-9,
-    do: {{:miss, horizon}, state}
+  defp arc(_hand, _v, _half, i, horizon, state, _cast, _massless)
+       when i * @step_s >= horizon - 1.0e-9,
+       do: {{:miss, horizon}, state}
 
   defp arc(hand, v, half, i, horizon, state, cast, massless) do
     t0 = i * @step_s
@@ -128,7 +131,10 @@ defmodule VoxelRegion.Magic.Semblance do
   # 仅在多个真实外露面平票（物理距离差 ≤ 1e-6 m）时优先取竖直 Y 面，避免完整宏格的内部微格横界面或被邻格遮蔽的接缝面抢走真实外表面。
   defp entry(a, d, micro, scale \\ 1.0) do
     {mx, my, mz} = micro
-    {:ok, hit} = entry_box(a, d, {mx / 8, my / 8, mz / 8}, 1 / 8, scale, fn _, _ -> {:ok, true} end, false)
+
+    {:ok, hit} =
+      entry_box(a, d, {mx / 8, my / 8, mz / 8}, 1 / 8, scale, fn _, _ -> {:ok, true} end, false)
+
     hit
   end
 
@@ -192,7 +198,10 @@ defmodule VoxelRegion.Magic.Semblance do
   def face_hit(a, d, micro, granularity \\ 1, exposed? \\ fn _, _ -> {:ok, true} end)
 
   def face_hit(a, d, {ux, uy, uz}, 0, exposed?) do
-    lo = {Integer.floor_div(ux, 8) * 1.0, Integer.floor_div(uy, 8) * 1.0, Integer.floor_div(uz, 8) * 1.0}
+    lo =
+      {Integer.floor_div(ux, 8) * 1.0, Integer.floor_div(uy, 8) * 1.0,
+       Integer.floor_div(uz, 8) * 1.0}
+
     scale = VoxelRegion.MechanismVector.norm(d)
 
     with {:ok, {axis, sign, s}} <- entry_box(a, d, lo, 1.0, max(scale, 1.0e-9), exposed?, true) do
@@ -228,10 +237,15 @@ defmodule VoxelRegion.Magic.Semblance do
 
     if disc < 0,
       do: estimate,
-      else: Enum.min_by([(vy - :math.sqrt(disc)) / @gravity, (vy + :math.sqrt(disc)) / @gravity], &abs(&1 - estimate))
+      else:
+        Enum.min_by(
+          [(vy - :math.sqrt(disc)) / @gravity, (vy + :math.sqrt(disc)) / @gravity],
+          &abs(&1 - estimate)
+        )
   end
 
-  defp rest(point, axis, sign, half), do: put_elem(point, axis, elem(point, axis) - sign * elem(half, axis))
+  defp rest(point, axis, sign, half),
+    do: put_elem(point, axis, elem(point, axis) - sign * elem(half, axis))
 
   @doc """
   一条弦段 a → b 的 canonical 首接触：`{{进入参数（0..1）, 物理体中心落点, 目标}, state}`，无命中为 `{nil, state}`。
@@ -240,11 +254,14 @@ defmodule VoxelRegion.Magic.Semblance do
   """
   def segment(a, b, half, state, cast) do
     {^a, d, length} = Damage.segment_ray(a, b)
+
     if length == 0.0 do
       {nil, state}
     else
       case cast.(a, d, {length, b}, state) do
-        {nil, state} -> {nil, state}
+        {nil, state} ->
+          {nil, state}
+
         {{target, micro}, state} ->
           # 在原始弦段上直接求比例，闭端命中时分子与分母完全相同。棱边平票仍按米判断。
           delta = VoxelRegion.MechanismVector.sub(b, a)
@@ -267,7 +284,9 @@ defmodule VoxelRegion.Magic.Semblance do
         nil
       else
         next = min(t + @step_s, ending)
-        {{t, next, position(s.origin, s.velocity, t, massless), position(s.origin, s.velocity, next, massless)}, next}
+
+        {{t, next, position(s.origin, s.velocity, t, massless),
+          position(s.origin, s.velocity, next, massless)}, next}
       end
     end)
     |> Enum.to_list()
@@ -308,7 +327,8 @@ defmodule VoxelRegion.Magic.Semblance do
     ]
 
     result =
-      Enum.reduce_while(axes, {0.0, 1.0, nil}, fn {axis, o, d, lo, hi}, {t_enter, t_exit, hit_face} ->
+      Enum.reduce_while(axes, {0.0, 1.0, nil}, fn {axis, o, d, lo, hi},
+                                                  {t_enter, t_exit, hit_face} ->
         cond do
           abs(d) <= 1.0e-12 ->
             if o >= lo and o <= hi, do: {:cont, {t_enter, t_exit, hit_face}}, else: {:halt, :miss}
@@ -338,9 +358,15 @@ defmodule VoxelRegion.Magic.Semblance do
 
         normal =
           case hit_face do
-            {0, s} -> {s, 0.0, 0.0}
-            {1, s} -> {0.0, s, 0.0}
-            {2, s} -> {0.0, 0.0, s}
+            {0, s} ->
+              {s, 0.0, 0.0}
+
+            {1, s} ->
+              {0.0, s, 0.0}
+
+            {2, s} ->
+              {0.0, 0.0, s}
+
             nil ->
               # 起点已重叠在扩展盒内：取起点指向外部最浅穿透轴作为法线。
               pen = [
@@ -531,8 +557,11 @@ defmodule VoxelRegion.Magic.Semblance do
   def intersects?({a, b}, {c, d}, r), do: overlaps?(a, b, c, d, r)
 
   @doc "追踪目标按同一生命与已绑定身份匹配。g5 只携带生命时由调用方要求唯一在场身份。"
-  def tracked?(%{id: id, life_generation: life} = track, %{id: id, life_generation: life} = target),
-    do: not is_map_key(track, :identity) or track.identity == target.identity
+  def tracked?(
+        %{id: id, life_generation: life} = track,
+        %{id: id, life_generation: life} = target
+      ),
+      do: not is_map_key(track, :identity) or track.identity == target.identity
 
   def tracked?(_, _), do: false
 
@@ -601,10 +630,13 @@ defmodule VoxelRegion.Magic.Semblance do
     hits =
       for {target, windows} <- candidates,
           {t, point, contact} <- [target_hit(windows, radius, target)] do
-        {t, Map.merge(contact, %{impact_time_us: origin_us + round(t * 1.0e6), impact_point: point})}
+        {t,
+         Map.merge(contact, %{impact_time_us: origin_us + round(t * 1.0e6), impact_point: point})}
       end
 
-    Enum.min_by(hits, fn {t, target} -> {t, target[:kind] != :vehicle, target.id} end, fn -> nil end)
+    Enum.min_by(hits, fn {t, target} -> {t, target[:kind] != :vehicle, target.id} end, fn ->
+      nil
+    end)
   end
 
   @doc "球体弦段需要的完整三维 L0 走廊，点弹保持原闭端 DDA。"
@@ -646,8 +678,11 @@ defmodule VoxelRegion.Magic.Semblance do
 
       if target do
         case sphere_box(a, delta, r, V.scale(cell, width), width) do
-          t when is_number(t) and (best == nil or t < elem(best, 0)) -> {{t, advance(a, delta, t), target}, s}
-          _ -> {best, s}
+          t when is_number(t) and (best == nil or t < elem(best, 0)) ->
+            {{t, advance(a, delta, t), target}, s}
+
+          _ ->
+            {best, s}
         end
       else
         {best, s}
@@ -676,7 +711,9 @@ defmodule VoxelRegion.Magic.Semblance do
             {advance(a, delta, max(0, min(t, u))), advance(a, delta, min(1, max(t, u)))}
           end
 
-        for y <- range.(elem(lo, j), elem(hi, j)), z <- range.(elem(lo, k), elem(hi, k)), reduce: acc do
+        for y <- range.(elem(lo, j), elem(hi, j)),
+            z <- range.(elem(lo, k), elem(hi, k)),
+            reduce: acc do
           acc -> visit.({0, 0, 0} |> put_elem(i, slab) |> put_elem(j, y) |> put_elem(k, z), acc)
         end
     end
@@ -743,7 +780,12 @@ defmodule VoxelRegion.Magic.Semblance do
   def contact(body, other) do
     {lo, hi} = cube = box(body)
     {blo, bhi} = other
-    {depth, axis} = for(i <- 0..2, do: min(elem(hi, i), elem(bhi, i)) - max(elem(lo, i), elem(blo, i))) |> Enum.with_index() |> Enum.min()
+
+    {depth, axis} =
+      for(i <- 0..2, do: min(elem(hi, i), elem(bhi, i)) - max(elem(lo, i), elem(blo, i)))
+      |> Enum.with_index()
+      |> Enum.min()
+
     area = VoxelRegion.ThermalGeometry.overlap(cube, other, axis) * @footprint[body.shape]
     if depth >= -@touch and area > 0, do: {area, axis}
   end
@@ -753,7 +795,9 @@ defmodule VoxelRegion.Magic.Semblance do
   恒为活动种子）；`contact` 为本段全部接触面积之和（接触面不对流）。
   """
   def node(body, temperature, capacity, conductivity, contact),
-    do: {temperature, 1.0, 1.0, capacity, conductivity, 1.0e6, max(surface(body) - contact, 0.0), 0.0, 0.0, true}
+    do:
+      {temperature, 1.0, 1.0, capacity, conductivity, 1.0e6, max(surface(body) - contact, 0.0),
+       0.0, 0.0, true}
 
   @doc "沿法向轴 `axis` 的一条接触边导热 G = A / (h / k_s + d / k_o)（W/K）；任一导热率为 0 时不导热。"
   def conductance(body, axis, conductivity, other_k, other_half, area),

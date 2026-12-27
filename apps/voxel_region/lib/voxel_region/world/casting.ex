@@ -528,9 +528,6 @@ defmodule VoxelRegion.World.Casting do
     {tag, key, Map.put(actor, :cast_path, path), request}
   end
 
-  def prepare_input(state, {:volley_step, cid, token}) when is_reference(token),
-    do: {:volley_step, cid, {token, Volley.prepare(state, cid, token)}}
-
   def prepare_input(_, message), do: message
 
   defp unit_aim(%{direction: {x, y, z} = direction} = request) do
@@ -1326,9 +1323,6 @@ defmodule VoxelRegion.World.Casting do
       nil ->
         state
 
-      {:error, reason} ->
-        Volley.cancel(state, cid, reason)
-
       %{pending: pending, effect: effect, quote: quote} ->
         actor = pending.actor
         session = state.spell_sessions[actor.player]
@@ -1612,14 +1606,15 @@ defmodule VoxelRegion.World.Casting do
   defp interrupt_outcome(:energy), do: :interrupted_energy
   defp interrupt_outcome(reason) when reason in @windup_interrupts, do: reason
 
-  # 中断支出的落点（设计 v2.11 W7、§5.5 释放形态）：形成位置所在宏格是未细分热节点才作为有限热源落入，否则（空气、
-  # 细分构件）返回 nil，全部计入辐射账。地块持有者的执行时复核（设计 §14.0 Q7）已由同一回合的 `check_cast/4` 完成：
-  # 〈握〉的手边格与〈附〉的目标格都在作用格里按施法者授权；〈取〉的手边点在眼睛射线上、位于命中之前，只可能是空气或
-  # 目标石本身（也在作用格里）。他人保护区里的形成位置因此在结算前就以 :protected_region 拒绝，不会走到这里。
-  defp release_node(state, {x, y, z}) do
-    case target_at({x * 8, y * 8, z * 8}, state) do
-      {%{granularity: 0} = target, state} -> {if(heat_node?(state, target), do: target), state}
-      {_, state} -> {nil, state}
+  # W7：前摇中断早于出手判界，手边形成格可能在片外。只读本片格，缺少未细分热节点时全额记辐射。
+  defp release_node(state, {x, y, z} = cell) do
+    if ShardBounds.owns_cell?(state[:shard_bounds], cell) do
+      case target_at({x * 8, y * 8, z * 8}, state) do
+        {%{granularity: 0} = target, state} -> {if(heat_node?(state, target), do: target), state}
+        {_, state} -> {nil, state}
+      end
+    else
+      {nil, state}
     end
   end
 
@@ -2171,8 +2166,11 @@ defmodule VoxelRegion.World.Casting do
         {micro, target} = Map.pop!(target, :hit_micro)
 
         case target_face_hit(state, matched_eye, request.direction, micro, target.granularity) do
-          {:ok, face} -> {:ok, target, formation_distance(%{actor | eye: matched_eye}, target), face, state}
-          {:error, reason} -> {:error, reason, state}
+          {:ok, face} ->
+            {:ok, target, formation_distance(%{actor | eye: matched_eye}, target), face, state}
+
+          {:error, reason} ->
+            {:error, reason, state}
         end
 
       {:ok, _other, state} ->
@@ -2193,7 +2191,12 @@ defmodule VoxelRegion.World.Casting do
       neighbor =
         if granularity == 0 do
           macro_coord = Integer.floor_div(elem(micro, axis), 8)
-          put_elem(micro, axis, if(sign > 0, do: macro_coord * 8 - 1, else: (macro_coord + 1) * 8))
+
+          put_elem(
+            micro,
+            axis,
+            if(sign > 0, do: macro_coord * 8 - 1, else: (macro_coord + 1) * 8)
+          )
         else
           put_elem(micro, axis, elem(micro, axis) - sign)
         end
@@ -2273,25 +2276,44 @@ defmodule VoxelRegion.World.Casting do
 
   @doc """
   待施放的飞行走廊页键（魔法 v2 切片 5b；`World.Closure` 的出手 / 第 k 步检查与 `residency_dependencies/1` 共用）：
-  带〈投〉的结构程序按此刻 actor 与方向求 `Structures.flight_plan/5`，走廊覆盖到报价推导的预计飞行时长
+  带〈投〉的结构程序按此刻 actor 与方向求 `Structures.flight_plan/6`，走廊覆盖到报价推导的预计飞行时长
   （`Structures.flight_horizon_s/4`，与出手时的弹道预测同一上界）；其余程序为空。预计寿命只取决于程序与施法者所在格的
   气候温度（`Cost` 的 life_s 不读形成距离），所以这里以形成距离 0 报价，与结算时的报价给出同一 life_s。
   """
   def flight_keys(
         state,
-        %{program: %Program{kind: :structure, groups: [group]} = program},
+        %{program: %Program{kind: :structure, groups: [group]} = program} = pending,
         actor,
         request
       ) do
     quote = Cost.quote_structure(program, state.magic, site(state, actor, 0.0))
 
-    case Structures.flight_plan(actor, request, group, quote, state.magic) do
-      nil -> []
-      plan -> VoxelRegion.World.Projectiles.corridor_keys(plan)
-    end
+    effect =
+      if group.form_anchor.id == "anchor.surface" or Volley.volley_anchor?(group.form_anchor.id),
+        do: pending.checked.effect,
+        else: %{}
+
+    flight_corridor(state, actor, request, group, effect, quote)
   end
 
   def flight_keys(_state, _pending, _actor, _request), do: []
+
+  @doc "余发沿用首发报价和本发锁定的生成点、方向，绝不按移动后的气候重新估价。"
+  def volley_flight_keys(
+        state,
+        %{program: %{groups: [group]}, actor: actor, request: request},
+        effect,
+        quote
+      ) do
+    flight_corridor(state, actor, request, group, effect, quote)
+  end
+
+  defp flight_corridor(state, actor, request, group, effect, quote) do
+    case Structures.flight_plan(actor, request, group, quote, state.magic, effect) do
+      nil -> []
+      plan -> VoxelRegion.World.Projectiles.corridor_keys(plan, state[:shard_bounds])
+    end
+  end
 
   @doc "物理场感知〈探〉出手时的精确只读 L0 页闭包，完整覆盖扫描球域 XYZ。"
   def sense_keys(

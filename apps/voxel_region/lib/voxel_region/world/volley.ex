@@ -6,8 +6,8 @@ defmodule VoxelRegion.World.Volley do
   """
   require Logger
   alias VoxelRegion.Damage
-  alias VoxelRegion.Magic.Semblance
-  alias VoxelRegion.World.{Casting, Clock, Supply}
+  alias VoxelRegion.Magic.{Cost, Semblance, Structure}
+  alias VoxelRegion.World.{Casting, Clock}
 
   @volley_anchors ["anchor.volley", "anchor.halo", "anchor.sphere"]
 
@@ -15,8 +15,6 @@ defmodule VoxelRegion.World.Volley do
   def volley_anchor?(id), do: id in @volley_anchors
 
   @doc "连施方向：天顶圆盘竖直向下；目标球壳按当前子阵指向球心；背后竖直平铺与其余锚点沿原始准星方向。"
-  def direction(group, direction), do: direction(group, %{}, direction)
-
   def direction(%{form_anchor: %{id: "anchor.volley"}}, _effect, _direction), do: {0.0, -1.0, 0.0}
 
   def direction(%{form_anchor: %{id: "anchor.sphere"}}, %{direction: dir}, _direction)
@@ -144,7 +142,7 @@ defmodule VoxelRegion.World.Volley do
     rad = deg * :math.pi() / 180.0
     side = :math.sin(rad) * ry_r
     lift = :math.cos(rad) * rz_r
-    origin = {cx + rx * side, max(cy + lift, 0.40), cz + rz * side}
+    origin = {cx + rx * side, cy + lift, cz + rz * side}
     formation = Semblance.macro(origin)
 
     Map.merge(effect, %{
@@ -221,18 +219,54 @@ defmodule VoxelRegion.World.Volley do
       "voxel_volley cid=#{cid} request_id=#{pending.request.request_id} index=#{i + 1} count=#{n} seq=#{seq} origin=#{inspect(effect.target)} spent_mj=#{quote.total_mj}"
     )
 
+    if i == 0 and n > 1 and disconnected?(pending.actor) do
+      Casting.end_volley(state, cid)
+    else
+      schedule_next(state, pending, effect, quote)
+    end
+  end
+
+  def advance(state, _, _, _, _), do: state
+
+  # 首发写入期间 World 不能处理下一条消息。只取该生命该动作已到达的撤销，
+  # 不等待角色回调。稍后才到达的撤销仍由 World 常规入口处理。
+  defp disconnected?(%{cid: cid, player: pid, action_key: key, life_generation: life}) do
+    receive do
+      {:volley_disconnected, ^cid, ^pid, ^key, ^life} -> true
+    after
+      0 -> false
+    end
+  end
+
+  defp schedule_next(state, pending, %{index: i, count: n} = effect, quote) do
+    cid = pending.actor.cid
+
     if i + 1 < n do
-      if i == 0 do
-        shape = Map.take(effect, [:pattern, :center, :radius, :target_cell])
-        domain = {shape, state.magic.limits.local_domain_m}
-        send(pending.actor.player, {:volley_origin, pending.actor.action_key, domain})
-      end
+      domain_m =
+        if i == 0 do
+          [group] = pending.program.groups
+          limit = Cost.domain_m(group, state.magic)
+          shape = Map.take(effect, [:pattern, :center, :radius, :target_cell])
+
+          send(
+            pending.actor.player,
+            {:volley_origin, pending.actor.action_key, {shape, limit},
+             pending.actor.disconnect_gen}
+          )
+
+          limit
+        else
+          state.volleys[cid].domain_m
+        end
 
       token = make_ref()
       timer = Clock.send_after(state, self(), {:volley_step, cid, token}, effect.interval_ms)
 
       step = %{
         token: token,
+        phase: :scheduled,
+        domain_m: domain_m,
+        life: pending.actor.life_generation,
         timer: timer,
         effect: at(effect, i + 1),
         quote: quote,
@@ -247,43 +281,66 @@ defmodule VoxelRegion.World.Volley do
     end
   end
 
-  def advance(state, _, _, _, _), do: state
-
-  @doc "定时到期按角色只读契约冻结本发姿态，冷页重放不重复取样。"
+  @doc "每个定时 token 只请求一次姿态，World 无需等待角色进程。"
   def prepare(state, cid, token) do
-    case next(state, cid, token) do
-      nil ->
-        nil
-
-      %{pending: %{actor: actor}, effect: effect} ->
-        with {:ok, pose} <- Supply.volley_pose(actor),
-             true <- in_domain?(effect, pose.eye, state.magic.limits.local_domain_m) do
-          {:ok, pose}
-        else
-          false -> {:error, :moved}
-          {:error, _} = error -> error
-        end
-    end
-  end
-
-  @doc "只接纳尚未被消费且属于本轮的消息。页闭包与实际出手复用同一姿态。"
-  def next(state, cid, {token, pose}) do
-    case {next(state, cid, token), pose} do
-      {nil, _} ->
-        nil
-
-      {step, {:ok, actor}} ->
-        %{step | pending: Casting.refresh_pending(step.pending, actor, step.pending.request)}
-
-      {_, {:error, _} = error} ->
-        error
-    end
-  end
-
-  def next(state, cid, token) do
     case state.volleys[cid] do
-      %{token: ^token} = step -> step
-      _ -> nil
+      %{token: ^token, phase: :scheduled, pending: %{actor: actor}} = step ->
+        send(actor.player, {:volley_pose, self(), cid, token, actor.identity, actor.action_key})
+
+        timer =
+          Clock.send_after(state, self(), {:volley_pose_timeout, cid, token}, Structure.tick_ms())
+
+        put_in(state.volleys[cid], %{step | phase: :waiting, timer: timer})
+
+      _ ->
+        state
+    end
+  end
+
+  @doc "只有等待中的本发消费应答或超时，已撤销或已进入页闭包的 token 不再接收。"
+  def accept(state, cid, token, reply) do
+    case state.volleys[cid] do
+      %{token: ^token, phase: :waiting} = step ->
+        case validate_pose(step, reply) do
+          {:ok, pose} ->
+            Clock.cancel_timer(state, step.timer)
+            next = put_in(state.volleys[cid], %{step | phase: :ready, timer: nil})
+            {:ready, pose, next}
+
+          {:error, reason} ->
+            {:noreply, cancel(state, cid, reason)}
+        end
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  defp validate_pose(_, {:error, _} = error), do: error
+
+  defp validate_pose(%{pending: %{actor: actor}} = step, {:ok, pose}) do
+    cond do
+      pose.player != actor.player or pose.identity != actor.identity or
+        pose.action_key != actor.action_key or pose.life_generation != step.life or
+          pose.disconnect_gen != actor.disconnect_gen ->
+        {:error, :invalid_session}
+
+      not in_domain?(step.effect, pose.eye, step.domain_m) ->
+        {:error, :moved}
+
+      true ->
+        {:ok, pose}
+    end
+  end
+
+  @doc "页闭包与实际出手只接纳当前已冻结的姿态。"
+  def next(state, cid, {token, pose}) do
+    case state.volleys[cid] do
+      %{token: ^token, phase: :ready} = step ->
+        %{step | pending: Casting.refresh_pending(step.pending, pose, step.pending.request)}
+
+      _ ->
+        nil
     end
   end
 
@@ -292,7 +349,7 @@ defmodule VoxelRegion.World.Volley do
     case state.volleys[cid] do
       %{pending: %{actor: actor, request: request}, timer: timer, effect: effect}
       when is_nil(player) or actor.player == player ->
-        Clock.cancel_timer(state, timer)
+        if timer, do: Clock.cancel_timer(state, timer)
 
         Logger.warning(
           "voxel_volley_end cid=#{cid} request_id=#{request.request_id} emitted=#{effect.index} count=#{effect.count} reason=#{inspect(reason)}"

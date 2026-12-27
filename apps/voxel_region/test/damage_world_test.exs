@@ -1237,6 +1237,8 @@ defmodule VoxelRegion.DamageWorldTest do
     # 灵炁场：场读数同为观察契约的一部分；本场景没有魔法目录（无灵炁场参数），与无热环境的 thermal_accounting 同为 nil。
     assert snapshot.anima_accounting == nil
 
+    assert snapshot.forge_workpieces == []
+
     assert Map.keys(snapshot) |> Enum.sort() ==
              Enum.sort([
                :seq,
@@ -1246,6 +1248,7 @@ defmodule VoxelRegion.DamageWorldTest do
                :material_balances,
                :liquid_quantities,
                :phase_inventory,
+               :forge_workpieces,
                :thermal_accounting,
                :anima_accounting,
                :protection,

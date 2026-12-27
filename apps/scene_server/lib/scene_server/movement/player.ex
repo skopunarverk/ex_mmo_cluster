@@ -482,6 +482,7 @@ defmodule SceneServer.Movement.Player do
         foot_surface_class: 0,
         action: nil,
         volley_origin: nil,
+        disconnect_gen: 0,
         action_seq: 0,
         # 只持有本Player转交的施法/报价等待；World接纳和支付真值仍由原owner维护。
         spell_requests: %{},
@@ -609,11 +610,8 @@ defmodule SceneServer.Movement.Player do
             :ok =
               CollisionStream.attach(stream, self(), cut.stream_cursor, simulation_windows(state))
 
-            if floating_island != nil do
-              CollisionStream.set_floating_island(
-                stream,
-                SceneServer.Movement.FloatingIslandBridge.stream_spec(floating_island)
-              )
+            if spec = SceneServer.Movement.FloatingIslandBridge.stream_spec(floating_island) do
+              CollisionStream.set_floating_island(stream, spec)
             end
 
             %{state | floating_island: floating_island}
@@ -707,25 +705,6 @@ defmodule SceneServer.Movement.Player do
   end
 
   def handle_call({VoxelRegion.World.Supply, _}, _, state),
-    do: {:reply, {:error, :invalid_state}, state}
-
-  # 连施与新的前摇可以并行。只取已确认姿态，不按当前准星重选目标。
-  def handle_call(
-        {VoxelRegion.World.Volley, identity, key},
-        _,
-        %{identity: identity, ready: true, transfer: nil, failure: nil} = state
-      ) do
-    reply =
-      cond do
-        state.body.status == :dead -> {:error, :dead}
-        not match?({^key, _}, state.volley_origin) -> {:error, :moved}
-        true -> spell_context(state)
-      end
-
-    {:reply, reply, state}
-  end
-
-  def handle_call({VoxelRegion.World.Volley, _, _}, _, state),
     do: {:reply, {:error, :invalid_state}, state}
 
   def handle_call({:tool_context, identity}, _, %{identity: identity, action: action} = state)
@@ -1003,10 +982,19 @@ defmodule SceneServer.Movement.Player do
 
       restore_stream(state)
 
+      # 首发授权已清动作槽，但 World 回复前请求仍由 Player 持有。
+      for {_, %{key: key}} <- state.spell_requests, key != nil do
+        disconnect_volley(state, key)
+      end
+
+      if state.volley_origin, do: disconnect_volley(state, elem(state.volley_origin, 0))
+
       next = %{
         state
         | gate: nil,
           ready: false,
+          volley_origin: nil,
+          disconnect_gen: state.disconnect_gen + 1,
           detached_linger_until_tick: until_tick,
           transfer: nil,
           slots: nil,
@@ -1617,9 +1605,45 @@ defmodule SceneServer.Movement.Player do
     end
   end
 
-  def handle_info({:volley_origin, _, nil}, state), do: {:noreply, %{state | volley_origin: nil}}
+  # 连施不与新的前摇互斥，只有当前动作可取得确认姿态。
+  def handle_info({:volley_pose, world, cid, token, identity, key}, state) do
+    reply =
+      cond do
+        state.id != cid or state.identity != identity or not state.ready or state.transfer != nil or
+            state.failure != nil ->
+          {:error, :invalid_state}
 
-  def handle_info({:volley_origin, key, domain}, state),
+        state.body.status == :dead ->
+          {:error, :dead}
+
+        not match?({^key, _}, state.volley_origin) ->
+          {:error, :moved}
+
+        true ->
+          with {:ok, actor} <- spell_context(state), do: {:ok, Map.put(actor, :action_key, key)}
+      end
+
+    send(world, {:volley_pose_reply, cid, token, reply})
+    {:noreply, state}
+  end
+
+  def handle_info({:volley_origin, key, nil}, %{volley_origin: {key, _}} = state),
+    do: {:noreply, %{state | volley_origin: nil}}
+
+  def handle_info({:volley_origin, _, nil}, state), do: {:noreply, state}
+
+  def handle_info({:volley_origin, key, _, _}, %{body: %{status: :dead}} = state) do
+    send(state.authority_ref, {:volley_dead, state.id, self(), key, state.life_generation})
+    {:noreply, state}
+  end
+
+  def handle_info({:volley_origin, {identity, _} = key, _, gen}, state)
+      when not state.ready or state.identity != identity or state.disconnect_gen != gen do
+    disconnect_volley(state, key)
+    {:noreply, state}
+  end
+
+  def handle_info({:volley_origin, key, domain, _}, state),
     do: {:noreply, interrupt_volley(%{state | volley_origin: {key, domain}})}
 
   def handle_info({:cast_checkpoint, _}, state), do: {:noreply, state}
@@ -1678,8 +1702,10 @@ defmodule SceneServer.Movement.Player do
   def handle_info({:condensation, _, _}, state), do: {:noreply, state}
 
   # 浮空岛换泊锚点实时推送（Hello 62）：向客户端同步新锚点，更新碰撞流叠加源；岛上角色自动随岛平稳平移。
-  def handle_info({:floating_island_anchor, snap}, %{floating_island: bridge} = state)
-      when bridge != nil do
+  def handle_info(
+        {:floating_island_anchor, snap},
+        %{floating_island: %{snap: _} = bridge} = state
+      ) do
     player_pos = if state.state != nil, do: state.state.position, else: nil
 
     {next_bridge, ride} =
@@ -2417,6 +2443,7 @@ defmodule SceneServer.Movement.Player do
         published_tick: state.tick,
         timeline_origin_us: Clock.origin_us(state),
         shard_id: state.updates.shard_id,
+        had_floating_island: state.floating_island != nil,
         collision_checkpoint: checkpoint
       })
 
@@ -2436,9 +2463,10 @@ defmodule SceneServer.Movement.Player do
   end
 
   # 原生运动核每步位移上界含跨阶、吸附与皮肤余量。几何恢复与登船另起连续区间。
-  defp motion_bound(%{max_speed_mps: v,step_height: h,snap_distance: snap,skin: skin}),
+  defp motion_bound(%{max_speed_mps: v, step_height: h, snap_distance: snap, skin: skin}),
     do: v + 60 * (h + snap + 4 * skin)
-  defp motion_bound(_),do: nil
+
+  defp motion_bound(_), do: nil
 
   defp combat_target(state) do
     %{
@@ -3539,19 +3567,19 @@ defmodule SceneServer.Movement.Player do
 
   defp spell_context(state, ingress \\ %{}) do
     with {:ok, pose} <- supply_context(state) do
-      actor = Map.merge(ingress, actor_context(state, pose))
-
       actor =
-        case SceneServer.Movement.FloatingIslandBridge.footing(
-               state.floating_island,
-               actor,
-               state.state.grounded == 1
-             ) do
-          nil -> actor
-          foot -> Map.put(actor, :floating_island_foot, foot)
-        end
+        Map.merge(ingress, actor_context(state, pose))
+        |> Map.put(:disconnect_gen, state.disconnect_gen)
 
-      {:ok, actor}
+      case SceneServer.Movement.FloatingIslandBridge.footing(
+             state.floating_island,
+             actor,
+             state.state.grounded == 1
+           ) do
+        {:ok, nil} -> {:ok, actor}
+        {:ok, foot} -> {:ok, Map.put(actor, :floating_island_foot, foot)}
+        {:error, _} = error -> error
+      end
     end
   end
 
@@ -3943,6 +3971,13 @@ defmodule SceneServer.Movement.Player do
     end
   end
 
+  defp disconnect_volley(state, key) do
+    send(
+      state.authority_ref,
+      {:volley_disconnected, state.id, self(), key, state.life_generation}
+    )
+  end
+
   defp interrupt_volley(%{volley_origin: {key, {shape, limit}}} = state) do
     if VoxelRegion.World.Volley.in_domain?(shape, eye_position(state.state.position), limit) do
       state
@@ -4066,8 +4101,13 @@ defmodule SceneServer.Movement.Player do
   # 死亡（Magic.md §6.10）：通知 World 在死亡点附近按 5% 掷骰掉落（`{:body_death, cid, 脚位}`，World 裁决并记账），
   # 并开始回会话出生点（`relocate/2`）。
   defp died(state) do
+    if state.volley_origin do
+      {key, _} = state.volley_origin
+      send(state.authority_ref, {:volley_dead, state.id, self(), key, state.life_generation})
+    end
+
     state =
-      %{state | brace_recover_until_tick: nil}
+      %{state | brace_recover_until_tick: nil, volley_origin: nil}
       |> flush_structure_loads()
       |> cancel_pending_impulses(:target_revived, :target_dead)
       |> cancel_cast(:cast_cancelled)
@@ -5773,11 +5813,9 @@ defmodule SceneServer.Movement.Player do
   defp send_floating_island(%{floating_island: nil} = state), do: state
 
   defp send_floating_island(%{floating_island: bridge} = state) do
-    reliable(
-      state,
-      :control,
-      SceneServer.Movement.FloatingIslandBridge.wire_msg(state.identity, bridge)
-    )
+    if message = SceneServer.Movement.FloatingIslandBridge.wire_msg(state.identity, bridge) do
+      reliable(state, :control, message)
+    end
 
     state
   end

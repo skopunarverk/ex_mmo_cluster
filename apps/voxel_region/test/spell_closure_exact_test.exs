@@ -12,6 +12,7 @@ defmodule VoxelRegion.SpellClosureExactTest do
   @tag :corridor_review
   test "检查点与出手按当前眼点到起手冻结面的实际视线装页" do
     key = make_ref()
+
     actor = %{
       cid: 1,
       player: self(),
@@ -19,6 +20,7 @@ defmodule VoxelRegion.SpellClosureExactTest do
       feet: {56.001, 54.5005, 55.999},
       action_key: key
     }
+
     current = %{actor | eye: {55.999, 56.0005, 56.001}}
     d = 1 / :math.sqrt(3)
     request = %{direction: {d, d, d}}
@@ -80,7 +82,11 @@ defmodule VoxelRegion.SpellClosureExactTest do
     %{
       magic: c,
       thermal: %{
-        config: %{"ambient_kelvin" => 293.15, "emissivity" => 0.9, "environment_w_per_m2_k" => 10.0},
+        config: %{
+          "ambient_kelvin" => 293.15,
+          "emissivity" => 0.9,
+          "environment_w_per_m2_k" => 10.0
+        },
         structures: %{}
       },
       climate: nil,
@@ -96,7 +102,15 @@ defmodule VoxelRegion.SpellClosureExactTest do
 
   test "prepare_cast / quote_cast / spell_intent 只请求精确 L0 施法域页，不做 27 邻页或 L1–L5 膨胀" do
     state = base_state()
-    actor = %{cid: 1001, player: self(), eye: {0.5, 10.5, 0.5}, feet: {0.5, 9.0, 0.5}, action_key: make_ref()}
+
+    actor = %{
+      cid: 1001,
+      player: self(),
+      eye: {0.5, 10.5, 0.5},
+      feet: {0.5, 9.0, 0.5},
+      action_key: make_ref()
+    }
+
     request = %{action: 1, direction: {1.0, 0.0, 0.0}, program: <<>>}
 
     for msg <- [
@@ -112,23 +126,42 @@ defmodule VoxelRegion.SpellClosureExactTest do
     end
   end
 
-  test "本片裁剪不吞掉独立弹道读集" do
-    state = Map.put(base_state(), :shard_bounds, VoxelRegion.ShardBounds.new!(rx_min: 0))
+  test "独立弹道在无界时读远页，划片后止于交接面" do
+    state = base_state()
     {bytes, prog} = bolt_program(state.magic)
     key = make_ref()
-    actor = %{cid: 1, player: self(), eye: {1.0, 1.0, 1.0}, feet: {1.0, 0.0, 1.0}, action_key: key}
+
+    actor = %{
+      cid: 1,
+      player: self(),
+      eye: {1.0, 1.0, 1.0},
+      feet: {1.0, 0.0, 1.0},
+      action_key: key
+    }
+
     request = %{action: 1, direction: {-1.0, 0.0, 0.0}, program: bytes}
     pending = %{actor: actor, request: request, program: prog}
     state = %{state | pending_casts: %{1 => pending}}
     assert {[], keys, []} = Closure.needs(state, {:authorize_cast, key, actor, request})
     assert {0, {-2, 0, 0}} in keys
+    local = Map.put(state, :shard_bounds, VoxelRegion.ShardBounds.new!(rx_min: 0))
+    assert {[], clipped, []} = Closure.needs(local, {:authorize_cast, key, actor, request})
+    assert Enum.sort(clipped) == for(y <- -1..0, z <- -1..0, do: {0, {0, y, z}})
   end
 
   test "authorize_cast / check_cast / corridor_keys / residency_dependencies 不膨胀 L1–L5 粗层祖页" do
     state = base_state()
     {bytes, prog} = bolt_program(state.magic)
     key = make_ref()
-    actor = %{cid: 1001, player: self(), eye: {1.0, 1.0, 1.0}, feet: {1.0, 0.0, 1.0}, action_key: key}
+
+    actor = %{
+      cid: 1001,
+      player: self(),
+      eye: {1.0, 1.0, 1.0},
+      feet: {1.0, 0.0, 1.0},
+      action_key: key
+    }
+
     request = %{action: 1, direction: {1.0, 0.0, 0.0}, program: bytes}
 
     state = %{
