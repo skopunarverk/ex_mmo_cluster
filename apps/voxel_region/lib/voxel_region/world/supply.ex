@@ -163,17 +163,6 @@ defmodule VoxelRegion.World.Supply do
 
   def detach(state, _pid), do: state
 
-  @doc "连施按动作键读取确认姿态与落脚权限，沿用供能的一拍截止时间。"
-  def volley_pose(actor) do
-    request =
-      :gen_server.send_request(
-        actor.player,
-        {VoxelRegion.World.Volley, actor.identity, actor.action_key}
-      )
-
-    response(request, Structure.tick_ms())
-  end
-
   defp response(req, timeout) do
     case :gen_server.receive_response(req, timeout) do
       {:reply, reply} -> reply
@@ -387,7 +376,7 @@ defmodule VoxelRegion.World.Supply do
       %{
         id: id,
         center: Structures.position(e, now),
-        moving: if(s.hinge != nil and body.flight == nil,do: s),
+        moving: if(s.hinge != nil and body.flight == nil, do: s),
         radius_m: r,
         born_us: body.t0_us,
         caster: body.caster,

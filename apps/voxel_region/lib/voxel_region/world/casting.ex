@@ -528,9 +528,6 @@ defmodule VoxelRegion.World.Casting do
     {tag, key, Map.put(actor, :cast_path, path), request}
   end
 
-  def prepare_input(state, {:volley_step, cid, token}) when is_reference(token),
-    do: {:volley_step, cid, {token, Volley.prepare(state, cid, token)}}
-
   def prepare_input(_, message), do: message
 
   defp unit_aim(%{direction: {x, y, z} = direction} = request) do
@@ -1325,9 +1322,6 @@ defmodule VoxelRegion.World.Casting do
     case Volley.next(state, cid, token) do
       nil ->
         state
-
-      {:error, reason} ->
-        Volley.cancel(state, cid, reason)
 
       %{pending: pending, effect: effect, quote: quote} ->
         actor = pending.actor
@@ -2171,8 +2165,11 @@ defmodule VoxelRegion.World.Casting do
         {micro, target} = Map.pop!(target, :hit_micro)
 
         case target_face_hit(state, matched_eye, request.direction, micro, target.granularity) do
-          {:ok, face} -> {:ok, target, formation_distance(%{actor | eye: matched_eye}, target), face, state}
-          {:error, reason} -> {:error, reason, state}
+          {:ok, face} ->
+            {:ok, target, formation_distance(%{actor | eye: matched_eye}, target), face, state}
+
+          {:error, reason} ->
+            {:error, reason, state}
         end
 
       {:ok, _other, state} ->
@@ -2193,7 +2190,12 @@ defmodule VoxelRegion.World.Casting do
       neighbor =
         if granularity == 0 do
           macro_coord = Integer.floor_div(elem(micro, axis), 8)
-          put_elem(micro, axis, if(sign > 0, do: macro_coord * 8 - 1, else: (macro_coord + 1) * 8))
+
+          put_elem(
+            micro,
+            axis,
+            if(sign > 0, do: macro_coord * 8 - 1, else: (macro_coord + 1) * 8)
+          )
         else
           put_elem(micro, axis, elem(micro, axis) - sign)
         end
@@ -2285,13 +2287,23 @@ defmodule VoxelRegion.World.Casting do
       ) do
     quote = Cost.quote_structure(program, state.magic, site(state, actor, 0.0))
 
-    case Structures.flight_plan(actor, request, group, quote, state.magic) do
-      nil -> []
-      plan -> VoxelRegion.World.Projectiles.corridor_keys(plan)
-    end
+    corridor(Structures.flight_plan(actor, request, group, quote, state.magic))
   end
 
   def flight_keys(_state, _pending, _actor, _request), do: []
+
+  @doc "余发沿用首发报价和本发锁定的生成点、方向，绝不按移动后的气候重新估价。"
+  def volley_flight_keys(
+        state,
+        %{program: %{groups: [group]}, actor: actor, request: request},
+        effect,
+        quote
+      ) do
+    corridor(Structures.flight_plan(actor, request, group, quote, state.magic, effect))
+  end
+
+  defp corridor(nil), do: []
+  defp corridor(plan), do: VoxelRegion.World.Projectiles.corridor_keys(plan)
 
   @doc "物理场感知〈探〉出手时的精确只读 L0 页闭包，完整覆盖扫描球域 XYZ。"
   def sense_keys(

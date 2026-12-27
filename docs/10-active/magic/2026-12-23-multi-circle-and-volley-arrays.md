@@ -116,3 +116,9 @@
 World 在每发的页闭包计算前按会话和动作键读取一次确认姿态，复核施法域并用同一姿态检查通路和脚下，锁定阵列和单发报价不变。沿用 Supply 的限时读取方式与 [OTP gen_server 请求及有界应答](https://www.erlang.org/doc/apps/stdlib/gen_server.html#receive_response/2)，避免每个移动拍上报姿态。读取超时或失效停止余发，冷页重放复用本发输入。普通施法可与已有连施并行，原有替换、离场、死亡、准入与支付规则不变。
 
 WSL 下两应用分别执行 `mix test --no-start`。cast_action_test 用真实首发通知驱动 Player 回调，观察三阵域内走位、越界消息和前摇取消。magic_structure_world_test 与 magic_volley_arrays_test 由独立 World、角色替身和可控时钟核对逐发结构、遮挡、停止日志和余额。日志在 WSL 独立副本 ~/volley-domain-0c111，未覆盖 UE 操作。
+
+### 2026-12-27 连施余发裁决与死亡顺序
+
+- 成本层统一裁决本地半径与供能链长的较小值。World 在首发锁定有效域、生命代次、动作键、报价和阵列，Player 持续检查包络，越界和死亡即时撤销。掉落页独立排队，迟到的旧生命消息不能撤销新阵。
+- 依照 [GenServer.handle_info/2](https://hexdocs.pm/elixir/GenServer.html#c:handle_info/2) 和 [OTP 定时器取消语义](https://www.erlang.org/doc/apps/erts/erlang.html#cancel_timer/1)，World 发出姿态请求即归还邮箱，沿用 World.Clock 的 500 ms 截止。仅当前 token 在等待阶段接收一次结果或超时，已投递的旧消息失效。通过后冻结姿态，冷页重放使用本发眼点、锁定生成点、向心方向与报价。岛服确认无脚点才清除落脚信息，读取失败终止余发，保留原因。
+- WSL 以 6631c947 和 CI 固定 Voxim 夹具为基线。两应用分别运行 `mix test --no-start`，日志在 ~/v91994-logs。真实 Player 回调覆盖旧键、岛服退出及页错，独立 World 以角色替身、可控时钟与冻结页验证短链边界、拒发日志、余额、撤阵增量、慢回复时另一角色查询低于 50 ms、超时及复活乱序。精确快照键与锻造正例验证空和非空工件。范围不含 UE。

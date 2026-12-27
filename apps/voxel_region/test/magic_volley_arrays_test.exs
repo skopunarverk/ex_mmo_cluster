@@ -4,6 +4,7 @@ defmodule VoxelRegion.MagicVolleyArraysTest do
   复用 `VoxelRegion.TestSupport.MagicWorld` 与真实 World 公共施法入口。
   """
   use ExUnit.Case, async: false
+  import ExUnit.CaptureLog
   alias VoxelRegion.{TestSupport, World}
   alias VoxelRegion.Magic.{Catalog, Program, Signature}
   alias VoxelRegion.World.Volley
@@ -25,9 +26,14 @@ defmodule VoxelRegion.MagicVolleyArraysTest do
     def cancel(_, _), do: false
   end
 
-  defp setup_world_with_capture(_) do
+  defp setup_world_with_capture(context) do
     c = MagicWorld.setup_world(%{})
     # 用带 CaptureClock 的独立 World 替换以便捕获连施定时消息
+    if context[:freeze] do
+      {:ok, _} = World.apply_edit(c.w, {670, 0, 1}, 11)
+      :ok = World.compact(c.w)
+    end
+
     stop_supervised!(:world)
     stop_supervised!(101)
     stop_supervised!(102)
@@ -39,7 +45,7 @@ defmodule VoxelRegion.MagicVolleyArraysTest do
          world_profile: TestSupport.isolated_profile(),
          source: VoxelRegion.TestSupport.Source,
          production_materials: [15],
-         log: VoxelRegion.TestSupport.Log,
+         log: TestSupport.HeldPageLog,
          root: c.root,
          observer: self(),
          name: nil,
@@ -103,6 +109,175 @@ defmodule VoxelRegion.MagicVolleyArraysTest do
       Map.merge(a, %{received_us: seq * 1_000_000, clock_node: node()}),
       request
     )
+  end
+
+  defp volleys(c), do: World.simulation_snapshot(c.w, [101], {{-2, -2, -2}, {2, 2, 2}}).volleys
+
+  defp halo(c) do
+    assert {:ok, _} = MagicWorld.cast(c, c.a, "halo_barrage", {1.0, 0.0, 0.0})
+    assert_receive {:scheduled, {:volley_step, 101, _} = msg, 350}, 2000
+    msg
+  end
+
+  defp stop_log(c, msg) do
+    capture_log(fn ->
+      send(c.w, msg)
+      MagicWorld.await(fn -> volleys(c) == %{} end)
+    end)
+  end
+
+  test "4 m 供能链球壳边界续发，超出 1 mm 撤阵，折返重放不扣款", c do
+    # 在正式球壳的品质与能量段追加一档接收及 1000 W、4 m 链。
+    <<head::binary-size(25), 1, heat::binary-size(5), 1, energy::binary-size(4), rest::binary>> =
+      Enum.find(c.catalog.presets, &(&1.id == "sphere_convergence")).program
+
+    bytes =
+      <<head::binary, 2, heat::binary, 21::16, 1, 2, energy::binary, 28::16, 1000::16, 4,
+        rest::binary>>
+
+    ref = make_ref()
+    :ok = World.canonical_snapshot_and_subscribe(c.w, {{-2, -2, -2}, {2, 2, 2}}, self(), ref)
+    assert_receive {:canonical_snapshot, ^ref, _}, 5000
+
+    assert {:ok, %{caster: far}} =
+             do_spell(c, c.a, bytes, unit({2.0, -1.5, 0.0}), action: 0, resolve_voxel: true)
+
+    assert :domain in far.rejects
+    assert {:ok, _} = do_spell(c, c.a, bytes, unit({1.0, -1.5, 0.0}), resolve_voxel: true)
+    assert_receive {:scheduled, {:volley_step, 101, _} = msg, 220}
+    move = fn x -> GenServer.call(c.a.player, {:pose, {x, 2.2, 0.5}, {x, 0.7, 0.5}}) end
+    :ok = move.(-0.5)
+    send(c.w, msg)
+    assert_receive {:scheduled, {:volley_step, 101, _} = third, 220}, 2000
+    assert volleys(c)[101].emitted == 2
+    before = MagicWorld.balance(c, c.a)
+    :ok = move.(-0.501)
+
+    log =
+      capture_log(fn ->
+        send(c.w, third)
+        assert_receive {:canonical_delta, %{transaction: %{volleys: %{101 => %{live: 0}}}}}, 2000
+      end)
+
+    assert log =~ "reason=:moved"
+    :ok = move.(-0.5)
+    send(c.w, third)
+    assert volleys(c) == %{}
+    assert MagicWorld.balance(c, c.a) == before
+  end
+
+  test "球壳余发闭包仅按当前眼点和本发向心弹道读取，沿用冻结速度和寿命", c do
+    bytes = Enum.find(c.catalog.presets, &(&1.id == "sphere_convergence")).program
+    {:ok, program} = Program.decode_ir(bytes, c.catalog)
+    token = make_ref()
+
+    # 起手在另一页，旧射线指向 +X。当前眼点附近跨越 Y 页界，本发朝 -X 飞 100 m。
+    pending = %{
+      program: program,
+      actor: %{eye: {65.0, 55.0, 32.0}, cast_path: %{keys: [{0, {3, 0, 0}}]}},
+      request: %{direction: {1.0, 0.0, 0.0}}
+    }
+
+    step = %{
+      token: token,
+      phase: :ready,
+      pending: pending,
+      domain_m: 6,
+      quote: %{life_s: 0.4, launch_speed_mps: 200.0},
+      effect: %{index: 1, target: {60.0, 60.0, 32.0}, direction: {-1.0, 0.0, 0.0}}
+    }
+
+    pose = %{eye: {59.0, 60.0, 32.0}, feet: {59.0, 58.5, 32.0}}
+    state = %{magic: c.catalog, volleys: %{101 => step}}
+
+    assert {[], keys, []} =
+             VoxelRegion.World.Closure.needs(state, {:volley_step_ready, 101, token, pose})
+
+    assert {0, {-1, 0, 0}} in keys
+    assert {0, {0, 1, 0}} in keys
+    refute {0, {3, 0, 0}} in keys
+    refute {0, {2, 0, 0}} in keys
+  end
+
+  test "慢角色延迟 200 ms 时另一角色查询不等待，重复定时消息只采样一次", c do
+    msg = halo(c)
+    :ok = GenServer.call(c.a.player, {:volley_delay, 200})
+    assert {:ok, _} = World.caster_state(c.w, 102)
+    send(c.w, msg)
+    assert_receive :pose_started, 1000
+    send(c.w, msg)
+    {us, {:ok, _}} = :timer.tc(fn -> World.caster_state(c.w, 102) end)
+    assert us < 50_000
+    MagicWorld.await(fn -> volleys(c)[101][:emitted] == 2 end)
+    refute_received :pose_started
+  end
+
+  test "姿态截止先到，迟到成功回包不扣款", c do
+    {:volley_step, 101, token} = msg = halo(c)
+    before = MagicWorld.balance(c, c.a)
+    :ok = GenServer.call(c.a.player, {:volley_delay, 200})
+    send(c.w, msg)
+    assert_receive {:scheduled, {:volley_pose_timeout, 101, ^token} = timeout, 500}, 1000
+    assert_receive :pose_started, 1000
+    assert stop_log(c, timeout) =~ "reason=:context_timeout"
+    assert GenServer.call(c.a.player, :volley_key) == nil
+    assert MagicWorld.balance(c, c.a) == before
+    assert volleys(c) == %{}
+  end
+
+  @tag :freeze
+  test "死亡掉落冷页挂起期间撤阵，复活后旧消息不得误杀新阵", c do
+    msg = halo(c)
+    before = MagicWorld.balance(c, c.a)
+    key = GenServer.call(c.a.player, :volley_key)
+    death = {:volley_dead, 101, c.a.player, key, 1}
+    path = TestSupport.HeldPageLog.open(c.root, World.content_version(c.w))
+    gate = {TestSupport.HeldPageLog, path}
+    :persistent_term.put(gate, self())
+    on_exit(fn -> :persistent_term.erase(gate) end)
+    send(c.w, death)
+    send(c.w, {:body_death, 101, {670.5, 1.0, 1.5}})
+    assert_receive {:holding_read, reader}, 5000
+
+    try do
+      :ok = GenServer.call(c.a.player, :next_life)
+      send(c.w, msg)
+      assert volleys(c) == %{}
+      assert MagicWorld.balance(c, c.a) == before
+      halo(c)
+      send(c.w, death)
+      assert volleys(c)[101].emitted == 1
+    after
+      send(reader, :continue_read)
+    end
+
+    MagicWorld.await(fn ->
+      World.stats(c.w).page_loads == 0 and World.admission_status(c.w).ready_count == 0
+    end)
+
+    assert volleys(c)[101].emitted == 1
+  end
+
+  test "旧阵不能接纳复活后的姿态", c do
+    msg = halo(c)
+    before = MagicWorld.balance(c, c.a)
+    :ok = GenServer.call(c.a.player, :next_life)
+    assert stop_log(c, msg) =~ "reason=:invalid_session"
+    assert MagicWorld.balance(c, c.a) == before
+  end
+
+  for {foot, reason} <- [
+        {%{writable: false}, :protected_region},
+        {{:error, :island_unavailable}, :island_unavailable},
+        {{:error, :page_failed}, :page_failed}
+      ] do
+    test "浮岛脚点 #{inspect(reason)} 时停止且不扣款", c do
+      msg = halo(c)
+      before = MagicWorld.balance(c, c.a)
+      :ok = GenServer.call(c.a.player, {:island, unquote(Macro.escape(foot))})
+      assert stop_log(c, msg) =~ "reason=" <> inspect(unquote(reason))
+      assert MagicWorld.balance(c, c.a) == before
+    end
   end
 
   test "目录包含 anchor.halo(69) 与 anchor.sphere(70) 及精选预设，且签名约束正交", c do
@@ -225,7 +400,7 @@ defmodule VoxelRegion.MagicVolleyArraysTest do
     before = MagicWorld.balance(c, c.a)
     {:ok, _} = World.apply_edits(c.w, for(y <- 1..4, z <- -2..3, do: {{1, y, z}, 11}))
     :ok = GenServer.call(c.a.player, {:pose, {2.2, 2.5, 0.5}, {2.2, 1.0, 0.5}})
-    send(c.w, msg)
+    assert stop_log(c, msg) =~ "reason=:cast_obstructed"
     assert MagicWorld.balance(c, c.a) == before
     assert Map.has_key?(MagicWorld.snapshot(c).structures, {seq, 0})
     assert World.simulation_snapshot(c.w, [101], {{-2, -2, -2}, {2, 2, 2}}).volleys == %{}

@@ -403,8 +403,8 @@ defmodule VoxelRegion.World.Structures do
   两端弹道之间的全部（弹道对出发点是平移，中间出发点的弦段落在两端弦段的包围盒里）；预计飞行时长取两端中较高者的
   下降高度（t_fall 随 D 单调增，取上界）。与 `launch/7` 的预测同一套公式。
   """
-  def flight_plan(actor, request, %Group{} = group, quote, %Catalog{} = catalog) do
-    velocity = throw_velocity(group, quote, Volley.direction(group, request.direction))
+  def flight_plan(actor, request, %Group{} = group, quote, %Catalog{} = catalog, effect \\ %{}) do
+    velocity = throw_velocity(group, quote, Volley.direction(group, effect, request.direction))
 
     if velocity != {0.0, 0.0, 0.0} do
       massless = shape_params(group)["mass_g"] == nil
@@ -414,6 +414,9 @@ defmodule VoxelRegion.World.Structures do
 
       starts =
         case group.form_anchor.id do
+          _ when is_map_key(effect, :index) ->
+            [effect.target]
+
           anchor when anchor in ["anchor.volley", "anchor.sphere", "anchor.halo"] ->
             # 阵面锁定在世界中，移动后的眼点与任一生成点可相距整个施法域。
             r = catalog.limits.local_domain_m
@@ -2415,7 +2418,9 @@ defmodule VoxelRegion.World.Structures do
               released_mj,
               body,
               wire.temperature_k,
-              acc.logs, mech_budget_mj: mech_budget_mj)
+              acc.logs,
+              mech_budget_mj: mech_budget_mj
+            )
 
           {body, flight} = settle_flight(body)
 
@@ -2468,7 +2473,13 @@ defmodule VoxelRegion.World.Structures do
         impact_mj = Momentum.structure_contact_load_mj(body.mass_g, v_p)
         {state, rows, dead} = apply_voxel_mechanical_hit(state, body, target, impact_mj)
         rad = max(elem(body.half, 0) * 2.0, 0.5)
-        burst = tag_burst_parent(Bursts.mechanical_impact(id, point, rad, impact_mj, now_us, entry.wire.temperature_k), id)
+
+        burst =
+          tag_burst_parent(
+            Bursts.mechanical_impact(id, point, rad, impact_mj, now_us, entry.wire.temperature_k),
+            id
+          )
+
         {state, rows, dead, burst}
       else
         {state, [], [], %{}}
@@ -2658,7 +2669,19 @@ defmodule VoxelRegion.World.Structures do
         # 每击穿一格按本事务有序序号编号，并携带内部父引用供视窗投影对齐。
         burst_id = {state.seq + 1, acc.count + 1}
         rad = max(elem(body.half, 0) * 2.0, 0.5)
-        impact_burst = tag_burst_parent(Bursts.mechanical_impact(burst_id, target_center(target), rad, break_mj, pose_now_us, entry.wire.temperature_k), id)
+
+        impact_burst =
+          tag_burst_parent(
+            Bursts.mechanical_impact(
+              burst_id,
+              target_center(target),
+              rad,
+              break_mj,
+              pose_now_us,
+              entry.wire.temperature_k
+            ),
+            id
+          )
 
         m_kg = body.mass_g / 1000.0
         v_rem = :math.sqrt(2.0 * (next_s.kinetic_mj / 1000.0) / m_kg)
@@ -2809,7 +2832,19 @@ defmodule VoxelRegion.World.Structures do
             burst_id = {state.seq + 1, acc.count + 1}
             impact_radius = max(elem(se.body.half, 0), elem(body.half, 0))
             impact_temp = max(entry.wire.temperature_k, se.wire.temperature_k)
-            impact_burst = tag_burst_parent(Bursts.mechanical_impact(burst_id, point, impact_radius, break_mj, pose_now_us, impact_temp), id)
+
+            impact_burst =
+              tag_burst_parent(
+                Bursts.mechanical_impact(
+                  burst_id,
+                  point,
+                  impact_radius,
+                  break_mj,
+                  pose_now_us,
+                  impact_temp
+                ),
+                id
+              )
 
             m_kg = body.mass_g / 1000.0
             v_rem = :math.sqrt(2.0 * (next_s.kinetic_mj / 1000.0) / m_kg)
@@ -3551,7 +3586,12 @@ defmodule VoxelRegion.World.Structures do
 
     impact_radius = max(elem(shield_entry.body.half, 0), elem(body.half, 0))
     impact_temp = max(entry.wire.temperature_k, shield_entry.wire.temperature_k)
-    impact_burst = tag_burst_parent(Bursts.mechanical_impact(id, point, impact_radius, load_mj, now_us, impact_temp), id)
+
+    impact_burst =
+      tag_burst_parent(
+        Bursts.mechanical_impact(id, point, impact_radius, load_mj, now_us, impact_temp),
+        id
+      )
 
     merged =
       proj_extra
@@ -5597,7 +5637,15 @@ defmodule VoxelRegion.World.Structures do
     {s, out} = Structure.dissipate(entry.structure, state.magic)
     {out, mech_budget_mj} = reserve_wave_mech(state, reason, entry.body, out)
     {state, deposit} = execute(state, %{deposit: nil}, out.requests)
-    end_wave(account(state, [out.ledger], deposit), %{entry | structure: s}, reason, out, nil, mech_budget_mj)
+
+    end_wave(
+      account(state, [out.ledger], deposit),
+      %{entry | structure: s},
+      reason,
+      out,
+      nil,
+      mech_budget_mj
+    )
   end
 
   defp decode_log(w, inputs, through, delta) do
@@ -5664,11 +5712,14 @@ defmodule VoxelRegion.World.Structures do
     wire = %{wire | status: wire.status -- [:flying], glow_w: 0.0, temperature_k: temp}
     extra = wave_delta(state, s.id, body, wire, Codec.structure_end_live(type))
     state = update_in(state.thermal.structures, &Map.delete(&1, s.id))
+
     # 无权显现时只记辐射，禁止生成有能量的爆发或邻近扰乱；仅在存在实际 E3 任务时随提交延迟派发，不运输空闭包。
     energy = if reason in @silent_wave_ends, do: 0, else: released
 
     release_opts =
-      if mech_budget_mj > 0, do: [mech_budget_mj: mech_budget_mj, defer_e3: true], else: [defer_e3: true]
+      if mech_budget_mj > 0,
+        do: [mech_budget_mj: mech_budget_mj, defer_e3: true],
+        else: [defer_e3: true]
 
     {state, bursts, e3_jobs} =
       if energy == 0 do
@@ -7012,8 +7063,17 @@ defmodule VoxelRegion.World.Structures do
     {next, bursts, logs}
   end
 
-  defp prepare_release(state, _id, _position, _mj, %{anchor_type: @body_anchor}, _temp, logs, _opts),
-    do: {state, %{}, logs, nil}
+  defp prepare_release(
+         state,
+         _id,
+         _position,
+         _mj,
+         %{anchor_type: @body_anchor},
+         _temp,
+         logs,
+         _opts
+       ),
+       do: {state, %{}, logs, nil}
 
   defp prepare_release(state, id, position, released_mj, body, temperature_k, logs, opts) do
     event = %{

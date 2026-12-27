@@ -473,6 +473,60 @@ defmodule SceneServer.Movement.CastActionTest do
   end
 
   # 只驱动已安装碰撞基线后的确认拍，位移来源与施法判定正交。
+  defmodule Island do
+    use GenServer
+    def start_link(result), do: GenServer.start_link(__MODULE__, result)
+    def init(result), do: {:ok, result}
+
+    def handle_call({:page_request, _, {:footing_at, _, _}}, _, result),
+      do: {:reply, result, result}
+  end
+
+  defp pose(state, key) do
+    token = make_ref()
+
+    {:noreply, ^state} =
+      Player.handle_info({:volley_pose, self(), state.id, token, state.identity, key}, state)
+
+    assert_received {:volley_pose_reply, 10, ^token, reply}
+    reply
+  end
+
+  test "同一岛面保护、无实体与离岛可区分，旧动作键拒读", c do
+    {s, key} = island_state(c, {:ok, %{material: 11, writable: false}})
+    assert {:error, :moved} = pose(s, {c.id, 10})
+    assert {:ok, %{floating_island_foot: %{writable: false}}} = pose(s, key)
+    assert {:ok, actor} = pose(put_in(s.state.position, {100.0, 2.0, 3.0}), key)
+    refute Map.has_key?(actor, :floating_island_foot)
+    {s, key} = island_state(c, {:error, :no_footing})
+    assert {:ok, actor} = pose(s, key)
+    refute Map.has_key?(actor, :floating_island_foot)
+  end
+
+  test "岛页失败不降为主世界", c do
+    {s, key} = island_state(c, {:error, :page_failed})
+    assert {:error, :page_failed} = pose(s, key)
+  end
+
+  test "岛进程退出不降为主世界", c do
+    {s, key} = island_state(c, {:ok, %{material: 11, writable: false}})
+    stop_supervised!({:ok, %{material: 11, writable: false}})
+    assert {:error, :island_unavailable} = pose(s, key)
+  end
+
+  defp island_state(c, result) do
+    key = {c.id, 11}
+
+    island =
+      struct(MmoContracts.FloatingIsland,
+        envelope: %{shape: :box, bounds: {{0, 0, 0}, {4, 4, 4}}}
+      )
+
+    pid = start_supervised!({Island, result}, id: result)
+    bridge = %{routing: %{island: island, island_world: pid}, snap: %{active_anchor: {0, 0, 0}}}
+    {%{c.state | floating_island: bridge, volley_origin: {key, nil}}, key}
+  end
+
   defp installed(state) do
     Map.merge(state, %{
       baseline: {0, 1},
@@ -480,6 +534,46 @@ defmodule SceneServer.Movement.CastActionTest do
       updates: %SceneServer.Movement.CollisionUpdates{revision: 1},
       simulation_tick: 40
     })
+  end
+
+  test "短链球壳在 4 m 边沿可施，越界一毫米后当拍撤销，折返不恢复", c do
+    key = {c.id, 11}
+    owner = self()
+    pos = {0.5, 1.6, 3.5}
+    eye = Player.eye_position(pos)
+
+    effect =
+      Volley.lock_sphere(%{micro: {20, 7, 28}}, 0.0, eye, %{
+        "count" => 8,
+        "interval_cs" => 22,
+        "height_mm" => 1200,
+        "radius_mm" => 2000
+      })
+
+    chain = %{id: "feed.chain", params: %{"length_m" => 4}}
+
+    pending = %{
+      actor: %{cid: 10, player: owner, action_key: key, life_generation: 1},
+      program: %{groups: [%{energy: [chain]}]},
+      request: c.request,
+      record: %{t0_us: 0},
+      windup_s: 1.0
+    }
+
+    world = %{clock: {Clock, nil}, volleys: %{}, magic: %{limits: %{local_domain_m: 6}}}
+    step = Volley.advance(world, pending, effect, %{total_mj: 1}, 1).volleys[10]
+    Clock.cancel_timer(world, step.timer)
+    assert_received {:volley_origin, ^key, {_, 4}} = start
+
+    {:noreply, s} =
+      Player.handle_info(start, installed(put_in(c.state, [:state, :position], pos)))
+
+    assert {:ok, _} = pose(s, key)
+    tick = {:timeline, 40, 0, 1, [], []}
+    {:noreply, s} = Player.handle_info(tick, put_in(s.state.position, {0.499, 1.6, 3.5}))
+    assert_received {:volley_moved, 10, ^owner, ^key}
+    {:noreply, s} = Player.handle_info(tick, put_in(s.state.position, pos))
+    assert {:error, :moved} = pose(s, key)
   end
 
   for {pattern, inside, outside} <- [
@@ -510,7 +604,15 @@ defmodule SceneServer.Movement.CastActionTest do
         end
 
       pending = %{
-        actor: %{cid: 10, player: owner, action_key: key, position: pos, eye: eye},
+        actor: %{
+          cid: 10,
+          player: owner,
+          action_key: key,
+          position: pos,
+          eye: eye,
+          life_generation: 1
+        },
+        program: %{groups: [%{energy: []}]},
         request: c.request,
         record: %{t0_us: 0},
         windup_s: 1.0
@@ -526,15 +628,14 @@ defmodule SceneServer.Movement.CastActionTest do
       {:noreply, state} = Player.handle_info(tick, put_in(state.state.position, inside))
 
       refute_received {:volley_moved, 10, ^owner, ^key}
-      request = {Volley, c.id, key}
-      assert {:reply, {:ok, pose}, _} = Player.handle_call(request, c.from, state)
+      assert {:ok, pose} = pose(state, key)
       assert pose.eye == Player.eye_position(inside)
 
       {:noreply, state} = Player.handle_info(tick, put_in(state.state.position, outside))
 
       assert_received {:volley_moved, 10, ^owner, ^key}
       assert state.volley_origin == nil
-      assert {:reply, {:error, :moved}, _} = Player.handle_call(request, c.from, state)
+      assert {:error, :moved} = pose(state, key)
     end
   end
 

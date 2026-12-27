@@ -151,6 +151,7 @@ defmodule SceneServer.Movement.IntentTest do
     }
 
   test "放置经 owner 接纳进真实 World：提交并补余额，余额按目录手算少一格", c do
+    MmoTest.Database.with_fresh_materials!([@cid])
     {:ok, _} = World.material_supply(c.world, @cid, "intent-test", %{19 => 4096})
 
     place = %{
@@ -289,6 +290,7 @@ defmodule SceneServer.Movement.IntentTest do
   end
 
   test "和平区 Intent 经 Scene.burst_candidates 采集自身与他人胶囊：自埋/埋人拒绝并记 coord，邻格放行", c do
+    MmoTest.Database.with_fresh_materials!([@cid])
     {:ok, _} = World.material_supply(c.world, @cid, "body-admission-intent", %{19 => 4096})
     profile = %{radius: 0.35, half_height: 0.9, skin: 0.01}
 

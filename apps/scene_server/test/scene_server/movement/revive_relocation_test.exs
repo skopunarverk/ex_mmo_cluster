@@ -800,7 +800,14 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
     {ctx, p, start} = walk(setup_scene(1))
     dead_at = Player.observe(p).state.position
     refute same_spot?(Player.observe(p).state, start.state)
+    key = {start.identity, 11}
+    life = :sys.get_state(p).life_generation
+    shape = %{pattern: :halo, center: Player.eye_position(dead_at), radius: 1.0}
+    send(p, {:volley_origin, key, {shape, 6}})
+    assert {^key, _} = :sys.get_state(p).volley_origin
     kill(p)
+    assert_receive {:authority, {:volley_dead, 20, ^p, ^key, ^life}}, 2000
+    assert :sys.get_state(p).volley_origin == nil
     {x, y, z} = dead_at
     half = start.profile.half_height
     assert_receive {:authority, {:body_death, 20, {^x, feet_y, ^z}}}, 2000

@@ -76,7 +76,7 @@ defmodule VoxelRegion.World.Closure do
       {:body_death, 3},
       {:quote_cast, 4},
       {:prepare_cast, 5},
-      {:volley_step, 3},
+      {:volley_step_ready, 4},
       {:authorize_cast, 4},
       {:check_cast, 4},
       {:prepare_beacon, 4},
@@ -183,6 +183,10 @@ defmodule VoxelRegion.World.Closure do
       {:cancel_cast, 4},
       {:cancel_forge, 2},
       {:volley_moved, 4},
+      {:volley_dead, 5},
+      {:volley_step, 3},
+      {:volley_pose_reply, 4},
+      {:volley_pose_timeout, 3},
       {:thermal_step, 2},
       {:DOWN, 5},
       {:simulation_windows, 4},
@@ -247,8 +251,10 @@ defmodule VoxelRegion.World.Closure do
   end
 
   defp seeds(state, {:with_character_ctx, _cid, _ctx, inner}), do: seeds(state, inner)
+
   defp seeds(state, {:prepare_intent, {:with_character_ctx, _cid, _ctx, inner}}),
     do: intent(state, inner)
+
   defp seeds(state, {:prepare_intent, message}), do: intent(state, message)
   defp seeds(_state, {:prepared_intent, needs, _message, _decoded}), do: needs
 
@@ -378,12 +384,16 @@ defmodule VoxelRegion.World.Closure do
 
   defp seeds(_, {:prepare_sort, _, _, req}), do: sort_seeds(req)
   defp seeds(_, {:commit_sort, _, _, req}), do: sort_seeds(req)
+
   defp seeds(state, {:channel_prepare, :sort, actor, req}),
     do: seeds(state, {:prepare_sort, nil, actor, req})
+
   defp seeds(state, {:channel_commit, :sort, actor, req}),
     do: seeds(state, {:commit_sort, nil, actor, req})
+
   defp seeds(state, {:channel_prepare, :beacon, actor, req}),
     do: seeds(state, {:prepare_beacon, nil, actor, req})
+
   defp seeds(state, {:channel_commit, :beacon, actor, req}),
     do: seeds(state, {:commit_beacon, nil, actor, req})
 
@@ -455,8 +465,13 @@ defmodule VoxelRegion.World.Closure do
     do: box_macros({shift(lo, delta), shift(hi, delta)})
 
   defp seeds(state, {:beacon_install, _key, %{core: core}}), do: micro(state, [core])
-  defp seeds(state, {:service_anchor_directory, _pid}), do: seeds(state, :service_anchor_directory)
-  defp seeds(state, :service_anchor_directory), do: service_anchor_seeds(state, Map.keys(state.service_anchors))
+
+  defp seeds(state, {:service_anchor_directory, _pid}),
+    do: seeds(state, :service_anchor_directory)
+
+  defp seeds(state, :service_anchor_directory),
+    do: service_anchor_seeds(state, Map.keys(state.service_anchors))
+
   defp seeds(state, {:service_anchor_install, _key, %{core: {x, y, z} = core}})
        when is_integer(x) and is_integer(y) and is_integer(z), do: micro(state, [core])
 
@@ -485,14 +500,17 @@ defmodule VoxelRegion.World.Closure do
     do: {[{0, region_of(meters(feet))}], []}
 
   defp seeds(_state, {:body_death, _cid, feet}), do: {Edits.edit_keys([meters(feet)]), []}
-  defp seeds(_state, {:wild_impact, _mob_id, macro_cell, _impact}), do: {Edits.edit_keys([macro_cell]), []}
+
+  defp seeds(_state, {:wild_impact, _mob_id, macro_cell, _impact}),
+    do: {Edits.edit_keys([macro_cell]), []}
 
   # 已取消 / 已结算的旧授权在入口是空操作，不读页；否则前摇取消后施法区域已退休，旧授权会白白起一个冷装页任务。
   # 同序排队先于闭包（`PageLoad.held?/2`），挂起中的准备之后到达的授权仍排在其后，不会因这里返回 :none 越过它。
-  defp seeds(state, {:volley_step, cid, token}) do
-    case VoxelRegion.World.Volley.next(state, cid, token) do
-      %{pending: pending} ->
-        release_keys(state, pending)
+  defp seeds(state, {:volley_step_ready, cid, token, pose}) do
+    case VoxelRegion.World.Volley.next(state, cid, {token, pose}) do
+      %{pending: %{actor: actor} = pending, effect: effect, quote: quote, domain_m: domain} ->
+        flight = Casting.volley_flight_keys(state, pending, effect, quote)
+        {[], Enum.uniq(local_regions(state, actor, domain) ++ flight), []}
 
       _ ->
         :none
@@ -510,13 +528,17 @@ defmodule VoxelRegion.World.Closure do
 
   defp seeds(state, {:halo_projectile_border, cells}) do
     keys =
-      for c <- cells, ShardBounds.owns_cell?(state.shard_bounds, c), uniq: true, do: {0, region_of(c)}
+      for c <- cells,
+          ShardBounds.owns_cell?(state.shard_bounds, c),
+          uniq: true,
+          do: {0, region_of(c)}
 
     {[], keys, []}
   end
 
   defp seeds(state, {:halo_projectile_prepare, key, _, cell, entry}) do
-    if ShardBounds.owns_cell?(state.shard_bounds, cell) and not VoxelRegion.World.Halo.prepared?(state, key) do
+    if ShardBounds.owns_cell?(state.shard_bounds, cell) and
+         not VoxelRegion.World.Halo.prepared?(state, key) do
       {_, front} = Map.get(entry, :border, {nil, []})
       seeds(state, {:halo_projectile_border, [cell | Enum.map(front, &elem(&1, 2))]})
     else
@@ -550,6 +572,7 @@ defmodule VoxelRegion.World.Closure do
 
   defp intent(state, message) do
     ids = intent_ids(message)
+
     if Enum.all?(ids, &Pages.tree_complete?(state, &1)) do
       case Tools.intent_keys(state, message) do
         {:ok, keys} -> {keys, ids}
@@ -605,6 +628,10 @@ defmodule VoxelRegion.World.Closure do
 
     rays = Enum.flat_map(eyes, &ray_keys(state, &1, direction, range))
 
+    local_regions(state, actor, state.magic.limits.local_domain_m) ++ rays
+  end
+
+  defp local_regions(state, actor, domain) do
     foot_keys =
       case Map.get(actor, :feet) do
         {fx, fy, fz} ->
@@ -618,9 +645,8 @@ defmodule VoxelRegion.World.Closure do
       end
 
     bounds = Map.get(state, :shard_bounds)
-    local = Tools.tool_regions(actor, state.magic.limits.local_domain_m) ++ foot_keys
-    owned = Enum.filter(local, fn {0, r} -> ShardBounds.owns_l0_region?(bounds, r) end)
-    owned ++ rays
+    local = Tools.tool_regions(actor, domain) ++ foot_keys
+    Enum.filter(local, fn {0, r} -> ShardBounds.owns_l0_region?(bounds, r) end)
   end
 
   defp box(box), do: {Enum.map(CollisionSource.regions(box), &{0, &1}), []}
@@ -647,9 +673,12 @@ defmodule VoxelRegion.World.Closure do
   defp shift({x, y, z}, {dx, dy, dz}), do: {x + dx, y + dy, z + dz}
 
   # 固定热术的建构废热与普通施法一样落在角色脚下。
-  defp with_footing({keys, ids}, %{definition: %{mechanism: %{mounts: [%{program: {:thermal, _}}]}}},
-         %{feet: feet}),
-    do: {Edits.edit_keys([meters(feet)]) ++ keys, ids}
+  defp with_footing(
+         {keys, ids},
+         %{definition: %{mechanism: %{mounts: [%{program: {:thermal, _}}]}}},
+         %{feet: feet}
+       ),
+       do: {Edits.edit_keys([meters(feet)]) ++ keys, ids}
 
   defp with_footing(seeds, _geometry, _actor), do: seeds
 

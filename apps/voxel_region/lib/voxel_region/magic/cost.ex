@@ -759,6 +759,16 @@ defmodule VoxelRegion.Magic.Cost do
         do: %{check: check, detail: detail}
   end
 
+  @doc "T6 有效域，局部形成域同时受供能链长约束。"
+  def domain_m(group, catalog) do
+    local = catalog.limits.local_domain_m
+
+    case Enum.find(group.energy, &(&1.id == "feed.chain")) do
+      nil -> local
+      chain -> min(local, chain.params["length_m"])
+    end
+  end
+
   # T5：E₀_op + |E_th0| ≤ E_cap；〈辉〉功率 ≤ Φ_cap（〈链〉功率为 P2）。
   defp violations(:capacity, %{group: group, upkeep: upkeep, runtime: runtime}, _catalog) do
     load_mj = glyph(group.energy, "energy.load").params["energy_mj"] + abs(upkeep.e_th0_mj)
@@ -780,7 +790,7 @@ defmodule VoxelRegion.Magic.Cost do
     limit =
       case inputs do
         %{group: group} ->
-          Enum.find_value(group.energy, catalog.limits.local_domain_m, & &1.params["length_m"])
+          domain_m(group, catalog)
 
         _ ->
           catalog.limits.local_domain_m

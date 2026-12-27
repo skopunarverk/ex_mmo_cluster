@@ -184,6 +184,7 @@ defmodule VoxelRegion.TestSupport do
       do:
         {:ok,
          state
+         |> Map.put_new(:life_generation, 1)
          |> Map.put_new(:coherence_factor, 1.0)
          |> Map.put(:caster_recipient, {state.gate, state.identity})}
 
@@ -195,8 +196,11 @@ defmodule VoxelRegion.TestSupport do
     def handle_call(:next_life, _, state),
       do: {:reply, :ok, Map.update(state, :life_generation, 1, &(&1 + 1))}
 
-    def handle_call({VoxelRegion.World.Volley, id, _key}, from, state),
-      do: handle_call({VoxelRegion.World.Supply, id}, from, state)
+    def handle_call(:volley_key, _, state), do: {:reply, state.volley_key, state}
+    def handle_call({:volley_delay, ms}, _, state), do: {:reply, :ok, Map.put(state, :delay, ms)}
+
+    def handle_call({:island, result}, _, state),
+      do: {:reply, :ok, Map.put(state, :island, result)}
 
     def handle_call({VoxelRegion.World.Supply, id}, _, %{identity: id} = state),
       do: {:reply, {:ok, state}, state}
@@ -230,7 +234,14 @@ defmodule VoxelRegion.TestSupport do
     end
 
     # World 单元测试显式提供授权；不模拟角色前摇 owner。
-    def handle_info({:volley_origin, _, _}, state), do: {:noreply, state}
+    def handle_info({:volley_origin, key, domain}, state),
+      do: {:noreply, Map.put(state, :volley_key, if(domain, do: key))}
+
+    def handle_info({:volley_pose, world, cid, token, id, key}, state) do
+      send(world, {:volley_pose_reply, cid, token, pose(state, id, key)})
+      {:noreply, state}
+    end
+
     def handle_info({:cast_prepared, _, _}, state), do: {:noreply, state}
 
     # 干预剂量通知（魔法 v2 切片 6）：只转给初始状态里登记的 `observer`（测试进程），不模拟 Player 的打断。
@@ -238,6 +249,23 @@ defmodule VoxelRegion.TestSupport do
       if observer = state[:observer], do: send(observer, message)
       {:noreply, state}
     end
+
+    defp pose(%{identity: id, volley_key: key} = state, id, key) do
+      if ms = state[:delay] do
+        send(state.gate, :pose_started)
+        Process.sleep(ms)
+      end
+
+      actor = Map.merge(state, %{player: self(), action_key: key})
+
+      case state[:island] do
+        {:error, _} = error -> error
+        nil -> {:ok, actor}
+        foot -> {:ok, Map.put(actor, :floating_island_foot, foot)}
+      end
+    end
+
+    defp pose(_, _, _), do: {:error, :invalid_state}
   end
 
   defmodule Log do
@@ -472,7 +500,10 @@ defmodule VoxelRegion.TestSupport.FlightWorld do
       clock: {Clock, nil},
       server_clock: {Clock, clock},
       property_catalog_path:
-        Path.join(@fixtures, "b1aca50376c972b4d40b75f19bc6fb36a535e897e0ae73223e8b0e52235aa3ec.json"),
+        Path.join(
+          @fixtures,
+          "b1aca50376c972b4d40b75f19bc6fb36a535e897e0ae73223e8b0e52235aa3ec.json"
+        ),
       thermal_environment_path: Path.join(@fixtures, "environment-radiation.json"),
       magic_catalog_path: VoxelRegion.Magic.Catalog.published_path()
     ]

@@ -709,25 +709,6 @@ defmodule SceneServer.Movement.Player do
   def handle_call({VoxelRegion.World.Supply, _}, _, state),
     do: {:reply, {:error, :invalid_state}, state}
 
-  # 连施与新的前摇可以并行。只取已确认姿态，不按当前准星重选目标。
-  def handle_call(
-        {VoxelRegion.World.Volley, identity, key},
-        _,
-        %{identity: identity, ready: true, transfer: nil, failure: nil} = state
-      ) do
-    reply =
-      cond do
-        state.body.status == :dead -> {:error, :dead}
-        not match?({^key, _}, state.volley_origin) -> {:error, :moved}
-        true -> spell_context(state)
-      end
-
-    {:reply, reply, state}
-  end
-
-  def handle_call({VoxelRegion.World.Volley, _, _}, _, state),
-    do: {:reply, {:error, :invalid_state}, state}
-
   def handle_call({:tool_context, identity}, _, %{identity: identity, action: action} = state)
       when action != nil,
       do: {:reply, {:error, :casting}, state}
@@ -1617,7 +1598,37 @@ defmodule SceneServer.Movement.Player do
     end
   end
 
-  def handle_info({:volley_origin, _, nil}, state), do: {:noreply, %{state | volley_origin: nil}}
+  # 连施不与新的前摇互斥，只有当前动作可取得确认姿态。
+  def handle_info({:volley_pose, world, cid, token, identity, key}, state) do
+    reply =
+      cond do
+        state.id != cid or state.identity != identity or not state.ready or state.transfer != nil or
+            state.failure != nil ->
+          {:error, :invalid_state}
+
+        state.body.status == :dead ->
+          {:error, :dead}
+
+        not match?({^key, _}, state.volley_origin) ->
+          {:error, :moved}
+
+        true ->
+          with {:ok, actor} <- spell_context(state), do: {:ok, Map.put(actor, :action_key, key)}
+      end
+
+    send(world, {:volley_pose_reply, cid, token, reply})
+    {:noreply, state}
+  end
+
+  def handle_info({:volley_origin, key, nil}, %{volley_origin: {key, _}} = state),
+    do: {:noreply, %{state | volley_origin: nil}}
+
+  def handle_info({:volley_origin, _, nil}, state), do: {:noreply, state}
+
+  def handle_info({:volley_origin, key, _}, %{body: %{status: :dead}} = state) do
+    send(state.authority_ref, {:volley_dead, state.id, self(), key, state.life_generation})
+    {:noreply, state}
+  end
 
   def handle_info({:volley_origin, key, domain}, state),
     do: {:noreply, interrupt_volley(%{state | volley_origin: {key, domain}})}
@@ -2436,9 +2447,10 @@ defmodule SceneServer.Movement.Player do
   end
 
   # 原生运动核每步位移上界含跨阶、吸附与皮肤余量。几何恢复与登船另起连续区间。
-  defp motion_bound(%{max_speed_mps: v,step_height: h,snap_distance: snap,skin: skin}),
+  defp motion_bound(%{max_speed_mps: v, step_height: h, snap_distance: snap, skin: skin}),
     do: v + 60 * (h + snap + 4 * skin)
-  defp motion_bound(_),do: nil
+
+  defp motion_bound(_), do: nil
 
   defp combat_target(state) do
     %{
@@ -3541,17 +3553,15 @@ defmodule SceneServer.Movement.Player do
     with {:ok, pose} <- supply_context(state) do
       actor = Map.merge(ingress, actor_context(state, pose))
 
-      actor =
-        case SceneServer.Movement.FloatingIslandBridge.footing(
-               state.floating_island,
-               actor,
-               state.state.grounded == 1
-             ) do
-          nil -> actor
-          foot -> Map.put(actor, :floating_island_foot, foot)
-        end
-
-      {:ok, actor}
+      case SceneServer.Movement.FloatingIslandBridge.footing(
+             state.floating_island,
+             actor,
+             state.state.grounded == 1
+           ) do
+        {:ok, nil} -> {:ok, actor}
+        {:ok, foot} -> {:ok, Map.put(actor, :floating_island_foot, foot)}
+        {:error, _} = error -> error
+      end
     end
   end
 
@@ -4066,8 +4076,13 @@ defmodule SceneServer.Movement.Player do
   # 死亡（Magic.md §6.10）：通知 World 在死亡点附近按 5% 掷骰掉落（`{:body_death, cid, 脚位}`，World 裁决并记账），
   # 并开始回会话出生点（`relocate/2`）。
   defp died(state) do
+    if state.volley_origin do
+      {key, _} = state.volley_origin
+      send(state.authority_ref, {:volley_dead, state.id, self(), key, state.life_generation})
+    end
+
     state =
-      %{state | brace_recover_until_tick: nil}
+      %{state | brace_recover_until_tick: nil, volley_origin: nil}
       |> flush_structure_loads()
       |> cancel_pending_impulses(:target_revived, :target_dead)
       |> cancel_cast(:cast_cancelled)

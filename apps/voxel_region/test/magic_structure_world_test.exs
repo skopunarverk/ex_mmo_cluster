@@ -87,10 +87,18 @@ defmodule VoxelRegion.MagicStructureWorldTest do
 
             hit =
               if age > shot.age_s and t > shot.age_s and t <= age,
-                do: {(t - shot.age_s) / (age - shot.age_s), Map.merge(target,%{
-                  impact_time_us: shot.t0_us+round(t*1.0e6),
-                  impact_point: VoxelRegion.Magic.Semblance.position(shot.origin,shot.velocity,t,shot.massless)
-                })}
+                do:
+                  {(t - shot.age_s) / (age - shot.age_s),
+                   Map.merge(target, %{
+                     impact_time_us: shot.t0_us + round(t * 1.0e6),
+                     impact_point:
+                       VoxelRegion.Magic.Semblance.position(
+                         shot.origin,
+                         shot.velocity,
+                         t,
+                         shot.massless
+                       )
+                   })}
 
             {id, shot.age_s, {:sample, age, shot.projectile_source, hit, now}}
         end
@@ -223,9 +231,11 @@ defmodule VoxelRegion.MagicStructureWorldTest do
 
     # 本组用各自文件日志验证余额和冷恢复。其他套件启动 Repo 后也必须沿用同一份隔离账，
     # 保留 MMO 库存扣费与模块配置，避免切到共享 PG 角色。
-    {:ok, profile} = MmoContracts.WorldProfile.mmo_default(%{
-      world_id: "magic_structure", isolation: %{account_isolation: :isolated}
-    })
+    {:ok, profile} =
+      MmoContracts.WorldProfile.mmo_default(%{
+        world_id: "magic_structure",
+        isolation: %{account_isolation: :isolated}
+      })
 
     world_opts =
       [
@@ -516,10 +526,31 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     assert {:ok, %{caster: quote}} = spell(c, @ground_micro, bytes, action: 0, at: 1_500_000)
     assert quote.rejects == []
     {first, record} = build_program(c, @ground_micro, bytes, 2_000_000)
-    assert %{live: 1, target: {2.5, 1.0, 2.5}, sky: {2.5, 4.0, 2.5}, emitted: 1,
-             count: 2, program: ^bytes} = World.simulation_snapshot(c.w, [@cid], @box).volleys[@cid]
-    assert_receive {:canonical_delta, %{transaction: %{casts: %{@cid => %{live: 1,
-      site_kind: 2, site_pos: {2.5, 1.0, 2.5}, site_normal: normal}}}}}, 5_000
+
+    assert %{
+             live: 1,
+             target: {2.5, 1.0, 2.5},
+             sky: {2.5, 4.0, 2.5},
+             emitted: 1,
+             count: 2,
+             program: ^bytes
+           } = World.simulation_snapshot(c.w, [@cid], @box).volleys[@cid]
+
+    assert_receive {:canonical_delta,
+                    %{
+                      transaction: %{
+                        casts: %{
+                          @cid => %{
+                            live: 1,
+                            site_kind: 2,
+                            site_pos: {2.5, 1.0, 2.5},
+                            site_normal: normal
+                          }
+                        }
+                      }
+                    }},
+                   5_000
+
     assert normal == {0.0, 1.0, 0.0}
     assert record.origin == {2.5, 4.0, 2.5}
     assert record.velocity == {0.0, -30.0, 0.0}
@@ -568,10 +599,14 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     fund(c, 2_000_000, 1_000_000)
     subscribe(c)
     rain = Enum.find(Catalog.load(@catalog).presets, &(&1.id == "fire_rain"))
-    assert {:ok, %{caster: quote}} = spell(c, @ground_micro, rain.program, action: 0, at: 1_500_000)
+
+    assert {:ok, %{caster: quote}} =
+             spell(c, @ground_micro, rain.program, action: 0, at: 1_500_000)
+
     before = energy(c)
     {first, record} = build_program(c, @ground_micro, rain.program, 2_000_000)
     assert record.origin == {2.5, 5.5, 2.5}
+
     # 解 4.5 = 1.5 t + 4.905 t²。第二颗到时第一颗仍在飞，然后冻结飞行时钟以撞到三颗上限。
     assert_in_delta record.flight_s, 0.817, 0.001
     fly(c, 0.5)
@@ -585,16 +620,24 @@ defmodule VoxelRegion.MagicStructureWorldTest do
       assert [%{origin: {x, 5.5, z}, velocity: {_, vy, _}, live: 1}] = Map.values(entries)
       radius2 = (x - 2.5) ** 2 + (z - 2.5) ** 2
       assert vy == -1.5 and radius2 > 0 and radius2 <= 1.4 * 1.4
-      assert Enum.count(observe(c.w).structures, fn {_, shot} -> :flying in shot.status end) == count
+
+      assert Enum.count(observe(c.w).structures, fn {_, shot} -> :flying in shot.status end) ==
+               count
     end
 
     assert_receive {:scheduled, fourth, 500}
-    log = capture_log(fn ->
-      send(c.w, fourth)
-      assert_in_delta before - energy(c), 3 * quote.quote_j / 16, 1.0e-6
-    end)
+
+    log =
+      capture_log(fn ->
+        send(c.w, fourth)
+
+        assert_receive {:canonical_delta, %{transaction: %{volleys: %{@cid => %{live: 0}}}}},
+                       5_000
+
+        assert_in_delta before - energy(c), 3 * quote.quote_j / 16, 1.0e-6
+      end)
+
     assert log =~ "reason=:flight_quota"
-    assert_receive {:canonical_delta, %{transaction: %{volleys: %{@cid => %{live: 0}}}}}, 5_000
     refute_received {:scheduled, _, _}
   end
 
@@ -1609,11 +1652,18 @@ defmodule VoxelRegion.MagicStructureWorldTest do
 
     assert Regex.scan(~r/voxel_(burst|structure_end) .*?sid=\{(\d+), 0\}/, log,
              capture: :all_but_first
-           ) == for(seq <- [first, second], event <- ~w(burst structure_end),
-                    do: [event, to_string(seq)])
+           ) ==
+             for(
+               seq <- [first, second],
+               event <- ~w(burst structure_end),
+               do: [event, to_string(seq)]
+             )
 
     assert log =~ ~r/voxel_structure_end .*sid=\{#{first}, 0\} .*cell=nil protected=true/
-    assert log =~ ~r/voxel_structure_end .*sid=\{#{second}, 0\} .*cell=\{0, 2, 3\} protected=false/
+
+    assert log =~
+             ~r/voxel_structure_end .*sid=\{#{second}, 0\} .*cell=\{0, 2, 3\} protected=false/
+
     assert_accounts_closed(observe(c.w).thermal)
   end
 
@@ -1759,8 +1809,22 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     # 地面石 (2, 0, 2) 的顶面 y = 1：〈附〉的中心沿进入面法线外移该轴半尺寸（`Semblance` 落点规则）；板面法线为世界 +Y、
     # 半厚 = size3（设计 §11.4.2），所以中心 y = 1 + 0.05。
     {_, flat} = build_program(c, @ground_micro, bytes, 2_000_000)
-    assert_receive {:canonical_delta, %{transaction: %{casts: %{@cid => %{live: 1, site_kind: 1,
-      site_pos: {px, py, pz}, site_normal: normal}}}}}, 5_000
+
+    assert_receive {:canonical_delta,
+                    %{
+                      transaction: %{
+                        casts: %{
+                          @cid => %{
+                            live: 1,
+                            site_kind: 1,
+                            site_pos: {px, py, pz},
+                            site_normal: normal
+                          }
+                        }
+                      }
+                    }},
+                   5_000
+
     assert normal == {0.0, 1.0, 0.0}
     # 从 (0.5,2.5,0.5) 瞄准 (20.5,7.5,20.5)/8，落到 y=1 的比例为 24/25。
     assert_in_delta px, 2.48, 1.0e-9
@@ -2347,6 +2411,7 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     assert burst.center == ended.rest
     assert burst.temperature_k == ended.temperature_k and burst.temperature_k > 0
     assert burst.radius_m == Bursts.radius_m(mj)
+
     # 服务器时间线 = 注入的单调时钟 + 本 VM 的墙钟锚点（`MmoContracts.ServerTime`），与施放记录 t0 同一条线。
     assert burst.t0_us == MmoContracts.ServerTime.server_us({FlightClock, c.clock})
 
@@ -2394,6 +2459,8 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     refute Map.has_key?(txn, :bursts)
     assert released_mj(log, id) < Bursts.threshold_mj()
     sid = Regex.escape(inspect(id))
-    assert log =~ ~r/voxel_burst source=structure sid=#{sid} .*emitted=false .*threshold_mj=25000000/
+
+    assert log =~
+             ~r/voxel_burst source=structure sid=#{sid} .*emitted=false .*threshold_mj=25000000/
   end
 end

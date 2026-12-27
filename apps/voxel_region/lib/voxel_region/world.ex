@@ -78,7 +78,13 @@ defmodule VoxelRegion.World do
   def content_version(server \\ @name),
     do: VoxelRegion.World.PageLoad.call(server, :content_version)
 
-  @file_snapshot_entries ["overlay.log.projectiles.checkpoint", "overlay.log", "overlay.log.checkpoint", "pages.etf", "prefabs"]
+  @file_snapshot_entries [
+    "overlay.log.projectiles.checkpoint",
+    "overlay.log",
+    "overlay.log.checkpoint",
+    "pages.etf",
+    "prefabs"
+  ]
 
   def seq(server \\ @name, timeout \\ 5_000),
     do: VoxelRegion.World.PageLoad.call(server, :seq, timeout)
@@ -180,7 +186,8 @@ defmodule VoxelRegion.World do
     do: VoxelRegion.World.PageLoad.call(server, {:halo_liquid_state, cell})
 
   @doc "发射单个有界陨石；返回结构身份，实际命中由投射物拍裁决。"
-  def launch_meteor(server, spec), do: VoxelRegion.World.PageLoad.call(server, {:launch_meteor, spec})
+  def launch_meteor(server, spec),
+    do: VoxelRegion.World.PageLoad.call(server, {:launch_meteor, spec})
 
   @doc "载荷缓存与生成统计，以及区域基底、稀疏增量、refined 宏格和 instance 数量；entries 指缓存条目数。"
   def stats(server \\ @name, timeout \\ 5_000),
@@ -1741,11 +1748,14 @@ defmodule VoxelRegion.World do
 
           clock = Keyword.get(opts, :clock, {Clock, nil})
           server_clock = Keyword.get(opts, :server_clock, {MmoContracts.ServerTime, nil})
+
           state = %{
             clock: clock,
             # 发给客户端的施放／拟态时刻与 Scene 移动时间回复同一条线（MmoContracts.ServerTime）；测试可注入单调时钟。
             server_clock: server_clock,
-            mechanism_epoch_us: MmoContracts.ServerTime.server_us(server_clock) - 1000 * Clock.monotonic(%{clock: clock}),
+            mechanism_epoch_us:
+              MmoContracts.ServerTime.server_us(server_clock) -
+                1000 * Clock.monotonic(%{clock: clock}),
             circuit_component_limit: VoxelRegion.World.CircuitAdmission.configure(opts),
             world_profile: world_profile,
             world_id:
@@ -2121,7 +2131,9 @@ defmodule VoxelRegion.World do
         true = state.magic == nil or state.thermal != nil
 
         # 持久化的结构记录一次校验换回运行值（魔法 v2 切片 4c，Q4-7）；须先于本回合任何写日志的事务。
-        state = state |> VoxelRegion.World.Structures.restore() |> VoxelRegion.World.Halo.restore()
+        state =
+          state |> VoxelRegion.World.Structures.restore() |> VoxelRegion.World.Halo.restore()
+
         :ets.insert(state.snapshot_ets, {:combat_protection, state.protection})
 
         state =
@@ -2341,7 +2353,8 @@ defmodule VoxelRegion.World do
   def handle_call(message, from, state), do: admit_call(state, message, from, nil)
 
   defp prepare_call(state, {:launch_meteor, spec}) do
-    with {:ok, launch} <- VoxelRegion.World.Meteor.prepare(state, spec), do: {:ok, {:launch_meteor, launch}}
+    with {:ok, launch} <- VoxelRegion.World.Meteor.prepare(state, spec),
+         do: {:ok, {:launch_meteor, launch}}
   end
 
   defp prepare_call(_, message), do: {:ok, message}
@@ -4677,8 +4690,6 @@ defmodule VoxelRegion.World do
 
   # 身体闭环 H2：角色死亡（Scene 送来脚位），按 `death_drop/3` 裁决掉落并记账。
   defp info({:body_death, cid, feet}, state) do
-    state = Volley.cancel(state, cid, :body_death)
-
     CharacterBridge.run(state, cid, fn current ->
       {result, next} = Production.death_drop(current, cid, feet)
 
@@ -4832,8 +4843,30 @@ defmodule VoxelRegion.World do
     end
   end
 
-  defp info({:volley_step, cid, token}, state),
-    do: {:noreply, Casting.volley_step(state, cid, token)}
+  defp info({:volley_dead, cid, pid, key, life}, state) do
+    case state.volleys[cid] do
+      %{life: ^life, pending: %{actor: %{action_key: ^key}}} ->
+        {:noreply, Volley.cancel(state, cid, :body_death, pid)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  defp info({:volley_step, cid, token}, state), do: {:noreply, Volley.prepare(state, cid, token)}
+
+  defp info({:volley_pose_timeout, cid, token}, state),
+    do: Volley.accept(state, cid, token, {:error, :context_timeout})
+
+  defp info({:volley_pose_reply, cid, token, reply}, state) do
+    case Volley.accept(state, cid, token, reply) do
+      {:ready, pose, next} -> gated_info({:volley_step_ready, cid, token, pose}, next, 0)
+      {:noreply, _} = result -> result
+    end
+  end
+
+  defp info({:volley_step_ready, cid, token, pose}, state),
+    do: {:noreply, Casting.volley_step(state, cid, {token, pose})}
 
   defp info({:authorize_cast, key, actor, request}, state) do
     case Casting.authorized_pending(state, key, actor) do
@@ -5195,7 +5228,8 @@ defmodule VoxelRegion.World do
     {:noreply, VoxelRegion.World.Halo.down(state, ref, reason)}
   end
 
-  defp info({:halo_projectile_query, key}, state), do: {:noreply, VoxelRegion.World.Halo.query(state, key)}
+  defp info({:halo_projectile_query, key}, state),
+    do: {:noreply, VoxelRegion.World.Halo.query(state, key)}
 
   defp info({:halo_projectile_decision, key, target}, state),
     do: {:noreply, VoxelRegion.World.Halo.decision(state, key, target)}
@@ -5454,8 +5488,8 @@ defmodule VoxelRegion.World do
     VoxelRegion.World.Halo.reject(state, key, source, error)
   end
 
-  defp page_failed({:volley_step, cid, token}, error, state) do
-    if Volley.next(state, cid, token), do: Volley.cancel(state, cid, error), else: state
+  defp page_failed({:volley_step_ready, cid, token, pose}, error, state) do
+    if Volley.next(state, cid, {token, pose}), do: Volley.cancel(state, cid, error), else: state
   end
 
   defp page_failed({:prepare_cast, key, actor, _request, from}, error, state) do
@@ -5565,7 +5599,7 @@ defmodule VoxelRegion.World do
                 :body_detach,
                 :body_death,
                 :prepare_cast,
-                :volley_step,
+                :volley_step_ready,
                 :authorize_cast,
                 :check_cast,
                 :prepare_beacon,
