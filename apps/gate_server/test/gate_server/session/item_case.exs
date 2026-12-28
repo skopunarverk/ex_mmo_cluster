@@ -76,6 +76,7 @@ defmodule GateServer.Session.ItemCase do
            name: nil,
            log: OverlayLog.File,
            property_catalog_path: catalog,
+           magic_catalog_path: context[:magic_catalog_path],
            thermal_environment_path: env,
            prefab_catalog_path: Path.join(root, "prefabs"),
            production_materials: [11, 15, 16, 19, 21, 24, 36, 37]

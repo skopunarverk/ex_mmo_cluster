@@ -42,13 +42,35 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
     reply
   end
 
+  defp program(id) do
+    samples =
+      Path.expand("../../../../voxel_region/test/fixtures/magic/ir-v2-samples.json", __DIR__)
+      |> File.read!()
+      |> Jason.decode!()
+
+    Enum.find(samples["samples"], &(&1["id"] == id))["program_hex"]
+    |> Base.decode16!(case: :lower)
+  end
+
+  @tag magic_catalog_path: VoxelRegion.Magic.Catalog.published_path()
   test "抄本报价与成交刷新钱包和法术书", %{state: state, id: id} do
     buyer = %{state | cid: 712}
     {:ok, _} = DataService.Economy.grant("spell:gate", {:character, 712}, 500)
-    {:ok, spell} = DataService.CharacterSpells.create(state.cid, "风", <<1>>, <<0::256>>)
+    <<_::256>> = digest = World.magic_digest(state.world_ref)
+    {:ok, spell} = DataService.CharacterSpells.create(state.cid, "风", program("draw_1mj"), digest)
     target = Integer.to_string(spell.spell_id)
     assert %{ok: 1, licensed: 0} = license(state, 5, target, 400, 81)
     assert %{ok: 1, price: 400, mode: 1} = license(buyer, 6, target, 0, 82, state.cid)
+
+    assert %{ok: 0, reason: "magic_unavailable"} =
+             license(%{buyer | world_ref: nil}, 4, target, 400, 85, state.cid)
+
+    {:ok, stale} =
+      DataService.CharacterSpells.create(state.cid, "旧风", program("draw_1mj"), <<0::256>>)
+
+    obsolete = Integer.to_string(stale.spell_id)
+    assert %{ok: 1} = license(state, 5, obsolete, 400, 86)
+    assert %{ok: 0, reason: "obsolete_catalog"} = license(buyer, 4, obsolete, 400, 87, state.cid)
 
     assert %{ok: 1, licensed: 1, new_spell_id: copy} =
              license(buyer, 4, target, 400, 83, state.cid)
@@ -59,7 +81,9 @@ defmodule GateServer.Session.GameplayLoopDispatchTest do
                     %Session.SpellBookState{request_id: 83, spells: [%{spell_id: ^copy}]}}
 
     # 断线重连后新 session_epoch 从相同 request_id 购买另一份法术，不得与旧会话收据撞键。
-    {:ok, spell2} = DataService.CharacterSpells.create(state.cid, "火", <<2>>, <<0::256>>)
+    {:ok, spell2} =
+      DataService.CharacterSpells.create(state.cid, "火", program("fireball"), digest)
+
     target2 = Integer.to_string(spell2.spell_id)
     assert %{ok: 1} = license(state, 5, target2, 50, 84)
     id2 = %{id | session_epoch: id.session_epoch + 1}

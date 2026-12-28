@@ -224,6 +224,7 @@ defmodule WorldServer.Movement.P0BodyWorldTest do
 
     {:ok, moved} = Player.hit_context(b)
     {x, y, z} = moved.position
+    [{_, last_us, _, _} | _] = moved.trajectory
 
     source = %{
       cid: ctx.cid,
@@ -240,15 +241,51 @@ defmodule WorldServer.Movement.P0BodyWorldTest do
       age_s: 0.0,
       massless: false,
       radius_m: 0.2,
-      t0_us: MmoContracts.ServerTime.server_us() - 100_000
+      t0_us: min(last_us, MmoContracts.ServerTime.server_us()) - 100_000
     }
 
-    [{_, _, {:sample, age, actor, {_, target}, sampled_us, eligible}}] =
+    [{_, _, {:sample, age, actor, {fraction, target}, sampled_us, eligible}}] =
       WorldServer.Movement.Projectile.poll([{{50, 0}, shot}], {MmoContracts.ServerTime, nil})
 
     assert age >= 0.1
     assert sampled_us >= shot.t0_us + 100_000
-    assert eligible == [target]
+    assert [sample] = eligible
+    assert sample.id == target.id
+    assert sample.identity == target.identity
+    assert sample.life_generation == target.life_generation
+    assert sample.scope == target.scope
+    [{_, _, _, endpoint} | _] = sample.trajectory
+    assert sample.position == endpoint
+    assert elem(sample.position, 0) >= x
+    assert elem(sample.velocity, 0) > 0
+
+    # 本例同高同 Z，首段弹心位于胶囊柱身。按实步相对速度解 X 间距等于半径和的第一根。
+    radius = shot.radius_m + sample.profile.radius
+
+    {t, contact_x, speed} =
+      sample.trajectory
+      |> Enum.reverse()
+      |> Enum.find_value(fn {u, v, {a, ^y, ^z}, {b, ^y, ^z}} ->
+        start = (u - shot.t0_us) / 1.0e6
+        speed = (b - a) * 1.0e6 / (v - u)
+        t = (a - speed * start - (x - 1.0) - radius) / (20.0 - speed)
+
+        if t >= max(start, 0.0) and t <= (v - shot.t0_us) / 1.0e6,
+          do: {t, a + speed * (t - start), speed}
+      end)
+
+    assert t > 0 and t < 0.05
+    assert_in_delta fraction * age, t, 1.0e-9
+    assert target.impact_time_us == shot.t0_us + round(t * 1.0e6)
+    assert {tx, ^y, ^z} = target.position
+    assert_in_delta tx, contact_x, 1.0e-9
+    assert_in_delta elem(target.velocity, 0), speed, 1.0e-9
+    assert {px, py, ^z} = target.impact_point
+    assert_in_delta px, x - 1.0 + 20.0 * t, 1.0e-9
+    # 50 ms 弹道弦段在线性插值下的下落量。
+    assert_in_delta py, y - 9.81 * 0.05 * t / 2, 1.0e-9
+    assert abs(py - y) < sample.profile.half_height - sample.profile.radius
+    assert tx < elem(sample.position, 0)
     assert target.identity == bi
     assert target.life_generation == moved.life_generation
     assert target.scope == {{2, 2, 2}, {14, 14, 14}}
@@ -290,19 +327,27 @@ defmodule WorldServer.Movement.P0BodyWorldTest do
     assert Player.body_snapshot(restored) == saved
 
     # 20 m 水平 30 m/s 投射物身体采样——无质量（g = 0，Q17(a)）直线命中目标胶囊，有质量下坠 ½·9.81·(2/3)² = 2.18 m 脱靶。
+    # 重登开启新的有效期，必须等新身份真正覆盖飞行窗口。
+    await(fn ->
+      {:ok, ctx} = Player.hit_context(restored)
+      match?([{_, stop, _, _} | _] when stop >= ctx.valid_from_us + 750_000, ctx.trajectory)
+    end)
+
     {:ok, target_ctx} = Player.hit_context(restored)
+    [{_, stop, _, _} | _] = target_ctx.trajectory
     {tx, ty, tz} = target_ctx.position
 
+    # Player 仅保留最近 12 步，模拟已飞行 600 ms 后查询余下 150 ms。
     long_shot = %{
       projectile_source: source,
       origin: {tx - 20.0, ty, tz},
       velocity: {30.0, 0.0, 0.0},
-      age_s: 0.0,
+      age_s: 0.6,
       radius_m: 0.05,
-      t0_us: MmoContracts.ServerTime.server_us() - 750_000
+      t0_us: stop - 750_000
     }
 
-    [{_, _, {:sample, _, _, {frac, hit_target}, _, [hit_target]}}] =
+    [{_, _, {:sample, duration, _, {frac, hit_target}, _, [last]}}] =
       WorldServer.Movement.Projectile.poll(
         [{{52, 0}, Map.put(long_shot, :massless, true)}],
         {MmoContracts.ServerTime, nil}
@@ -311,6 +356,19 @@ defmodule WorldServer.Movement.P0BodyWorldTest do
     assert hit_target.id == ctx.cid + 1
     assert hit_target.identity == current
     assert frac > 0.0 and frac < 1.0
+    assert hit_target.life_generation == target_ctx.life_generation
+    assert hit_target.scope == target.scope
+    assert last.id == hit_target.id
+    assert last.identity == current
+    assert last.life_generation == hit_target.life_generation
+    assert last.scope == hit_target.scope
+    assert last.position == target_ctx.position
+    assert hit_target.position == target_ctx.position
+    distance = 20.0 - long_shot.radius_m - last.profile.radius
+    assert_in_delta long_shot.age_s + (duration - long_shot.age_s) * frac, distance / 30.0, 1.0e-9
+    assert hit_target.impact_time_us == long_shot.t0_us + round(distance / 30.0 * 1.0e6)
+    assert {ix, ^ty, ^tz} = hit_target.impact_point
+    assert_in_delta ix, tx - 20.0 + distance, 1.0e-9
 
     [{_, _, {:sample, _, _, nil, _, _eligible}}] =
       WorldServer.Movement.Projectile.poll(

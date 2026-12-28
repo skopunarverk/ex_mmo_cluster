@@ -502,6 +502,33 @@ defmodule VoxelRegion.GeneratedStoreTest do
     assert {:ok, ^cv, [{:unchanged, 0, ^region}]} = Codec.decode_reply(IO.iodata_to_binary(reply))
   end
 
+  # 只测试：在调用方已取得冷读任务、尚未回填 World 缓存时会合。
+  defmodule HeldSource do
+    def open(opts) do
+      {:ok, store} = GeneratedStore.open(opts)
+      {:ok, Map.put(store, :observer, Keyword.fetch!(opts, :observer))}
+    end
+
+    defdelegate content_version(store), to: GeneratedStore
+    defdelegate world_dir(store), to: GeneratedStore
+    defdelegate generated(store), to: GeneratedStore
+    defdelegate ensure(store, level, region), to: GeneratedStore
+
+    def read(store, level, region) do
+      if match?({0, _, 0}, region) do
+        send(store.observer, {:reading, self()})
+
+        receive do
+          :continue -> :ok
+        after
+          10_000 -> raise "等待共享区域读取超时"
+        end
+      end
+
+      GeneratedStore.read(store, level, region)
+    end
+  end
+
   test "cold L0 generation runs outside World, is shared by concurrent requesters, and warm serves hit the memory cache",
        %{
          root: root,
@@ -509,7 +536,8 @@ defmodule VoxelRegion.GeneratedStoreTest do
        } do
     {:ok, _world} =
       World.start_link(
-        source: GeneratedStore,
+        source: HeldSource,
+        observer: self(),
         root: root,
         manifest_path: manifest_path,
         name: :cold_world
@@ -530,10 +558,13 @@ defmodule VoxelRegion.GeneratedStoreTest do
       end
 
     # 生成期间 World 本身不被阻塞：seq 调用在毫秒级返回。
-    Process.sleep(10)
+    for %{pid: pid} <- tasks do
+      assert_receive {:reading, ^pid}, 30_000
+    end
     {seq_us, 0} = :timer.tc(fn -> World.seq(:cold_world) end)
     assert seq_us < 100_000
 
+    Enum.each(tasks, &send(&1.pid, :continue))
     [{:ok, reply1}, {:ok, reply2}] = Enum.map(tasks, &Task.await(&1, 120_000))
 
     {:ok, ^cv, [{:payload, 0, {0, ^ry, 0}, bytes1}, {:payload, 0, {1, ^ry, 0}, _}]} =
@@ -544,8 +575,8 @@ defmodule VoxelRegion.GeneratedStoreTest do
 
     assert bytes1 == bytes2
 
-    # 共享的那块只生成一次：三块三次 NIF 调用；World 串行应答时第二份请求的共享块已在缓存里。
-    assert %{generated: 3, misses: 3, hits: 1, evictions: 0, entries: 3} =
+    # 两个请求都在回填前查找共享块，四次未命中只生成三块。
+    assert %{generated: 3, misses: 4, hits: 0, evictions: 0, entries: 3} =
              World.stats(:cold_world)
 
     # 暖请求：不再读盘、不再生成。
@@ -559,7 +590,11 @@ defmodule VoxelRegion.GeneratedStoreTest do
      ]} =
       Codec.decode_reply(IO.iodata_to_binary(reply))
 
-    assert %{generated: 3, misses: 3, hits: 4} = World.stats(:cold_world)
+    assert %{generated: 3, misses: 4, hits: 3, evictions: 0, entries: 3} = World.stats(:cold_world)
+
+    # 回填后单独查找共享块，只多一次命中。
+    assert fetch_payload(:cold_world, cv, 0, shared.region) == bytes1
+    assert %{generated: 3, misses: 4, hits: 4, evictions: 0, entries: 3} = World.stats(:cold_world)
   end
 
   # 2026-10-06 青岚重连：索引外的列（L0、世界范围外的远景 L4/L5）每次分类都在 dirty CPU 上现算列边界，
