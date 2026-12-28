@@ -347,12 +347,20 @@ defmodule WorldServer.Movement.P0BodyWorldTest do
       t0_us: stop - 750_000
     }
 
-    [{_, _, {:sample, duration, _, {frac, hit_target}, _, [last]}}] =
+    [
+      {{52, 0}, _, {:sample, duration, shooter, {frac, hit_target}, sample_us, [last]}},
+      {{53, 0}, _, {:sample, gravity_age, shooter, gravity_hit, sample_us, _}}
+    ] =
       WorldServer.Movement.Projectile.poll(
-        [{{52, 0}, Map.put(long_shot, :massless, true)}],
+        [
+          {{52, 0}, Map.put(long_shot, :massless, true)},
+          {{53, 0}, Map.put(long_shot, :massless, false)}
+        ],
         {MmoContracts.ServerTime, nil}
       )
 
+    assert shooter.cid == source.cid
+    assert shooter.identity == source.identity
     assert hit_target.id == ctx.cid + 1
     assert hit_target.identity == current
     assert frac > 0.0 and frac < 1.0
@@ -370,11 +378,9 @@ defmodule WorldServer.Movement.P0BodyWorldTest do
     assert {ix, ^ty, ^tz} = hit_target.impact_point
     assert_in_delta ix, tx - 20.0 + distance, 1.0e-9
 
-    [{_, _, {:sample, _, _, nil, _, _eligible}}] =
-      WorldServer.Movement.Projectile.poll(
-        [{{53, 0}, Map.put(long_shot, :massless, false)}],
-        {MmoContracts.ServerTime, nil}
-      )
+    # 弹心沿 X 穿出胶囊远端后才能判定脱靶，缺样时原年龄和 nil 不构成证据。
+    assert gravity_age >= (20.0 + 0.05 + 0.35) / 30.0
+    assert gravity_hit == nil
   end
 
   @tag :thermal
