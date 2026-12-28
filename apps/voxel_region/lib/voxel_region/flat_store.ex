@@ -476,7 +476,8 @@ defmodule VoxelRegion.FlatStore do
     end
   end
 
-  defp uniform_air_payload(level, region, cv) do
+  @doc "有界存储在显式边界外共用的全空气载荷。"
+  def uniform_air_payload(level, region, cv) do
     Codec.encode_payload(level, region, 0, cv, uniform_air_body())
   end
 

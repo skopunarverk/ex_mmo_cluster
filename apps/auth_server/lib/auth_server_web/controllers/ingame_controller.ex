@@ -13,6 +13,54 @@ defmodule AuthServerWeb.IngameController do
   use AuthServerWeb, :controller
   require Logger
 
+  alias WorldServer.WorldManager
+
+  @doc "正式账号与显式开启的开发入口共享同一份在线目录。"
+  def worlds(conn, _) do
+    with :ok <- catalog_access(conn) do
+      json(conn, %{
+        default_world_id: VoxelRegion.WorldRegistry.default_world_id(),
+        worlds: WorldManager.catalog_entries()
+      })
+    end
+  end
+
+  @doc "只提供已授权路由对应的不可变视觉包。"
+  def fine32(conn, _) do
+    conn = fetch_query_params(conn)
+
+    with :ok <- catalog_access(conn),
+         id when is_binary(id) and id != "" <- conn.query_params["world_id"],
+         {:ok, ref} <- resolve_world_ref(conn),
+         {:ok, {_, %{world_ref: ^ref, fine32: %{path: path, version: version, bytes: size}}}} <-
+           WorldManager.lookup_route_by_world(id),
+         true <- File.regular?(path) do
+      tag = ~s("#{version}")
+      conn = conn |> put_resp_header("etag", tag) |> put_resp_header("x-fine32-version", version)
+
+      if Enum.any?(get_req_header(conn, "if-none-match"), &(&1 in [version, tag])) do
+        send_resp(conn, 304, "")
+      else
+        conn
+        |> put_resp_header("x-fine32-bytes", Integer.to_string(size))
+        |> put_resp_content_type("application/octet-stream", nil)
+        |> send_file(200, path)
+      end
+    else
+      %Plug.Conn{} = denied -> denied
+      {:error, :unknown_world} -> conn |> put_status(404) |> json(%{error: "unknown_world"})
+      _ -> conn |> put_status(404) |> json(%{error: "fine32_unavailable"})
+    end
+  end
+
+  defp catalog_access(%{assigns: %{account_context: _}}), do: :ok
+
+  defp catalog_access(conn) do
+    if Application.get_env(:auth_server, :dev_auto_login, false),
+      do: :ok,
+      else: conn |> put_status(403) |> json(%{error: "dev_auto_login_disabled"})
+  end
+
   @doc "账号访问凭据已由 AccountAccess 校验，资源仍来自同一世界 owner。"
   def game_regions(%{assigns: %{account_context: _}} = conn, _), do: do_voxel_regions(conn)
   @doc "已认证账号读取同一正式 prefab 列表。"
@@ -190,9 +238,12 @@ defmodule AuthServerWeb.IngameController do
   defp do_voxel_regions(conn) do
     {:ok, body, conn} = Plug.Conn.read_body(conn, length: 16_000_000, read_length: 1_000_000)
 
+    world_id = conn.query_params["world_id"]
+    main = VoxelRegion.WorldRegistry.default_world_id()
+
     result =
-      case {conn.query_params["world_id"], Application.get_env(:voxel_region, :shard_router)} do
-        {nil, %{shards: [_ | _]} = router} ->
+      case VoxelRegion.ShardRouter.configured() do
+        %{} = router when world_id in [nil, "", main] ->
           VoxelRegion.ShardRouter.serve(router, body)
 
         _ ->

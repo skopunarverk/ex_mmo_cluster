@@ -48,7 +48,7 @@ defmodule VoxelRegion.MagicHomingWorldTest do
     只测试：按真实 `Semblance.flight_segments/2` 与 `Semblance.segment_capsule/5` 扫掠目标并随 `eligible`
     返回当前存活且在 `Harm` 范围内的候选列表，与 `WorldServer.Movement.Projectile.sample/2` 同口径。
     """
-    def track_target(_world, _actor, id, life) do
+    def track_target(_world, _actor, id, life, :static) do
       targets = Agent.get(:persistent_term.get(__MODULE__).targets_agent, & &1)
 
       case Enum.find(targets, &(&1.id == id)) do
@@ -58,7 +58,7 @@ defmodule VoxelRegion.MagicHomingWorldTest do
       end
     end
 
-    def poll(shots, clock) do
+    def poll(shots, clock, :static) do
       %{test: test, targets_agent: agent} = :persistent_term.get(__MODULE__)
       now = MmoContracts.ServerTime.server_us(clock)
       targets = Agent.get(agent, & &1)

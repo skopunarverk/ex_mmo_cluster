@@ -285,4 +285,46 @@ defmodule MmoContracts.WorldProfileTest do
                })
     end
   end
+
+  @tag :tmp_dir
+  test "城市模板只接受存在的部署路径和常驻共享 MMO", %{tmp_dir: dir} do
+    params = %{
+      bundle_dir: dir,
+      fine32_path: __ENV__.file,
+      display_name: "City",
+      subtitle: "Port",
+      badge: "Fine32"
+    }
+
+    attrs = %{world_id: "city", template: {:city_bundle, params}}
+    assert {:ok, %{quota: %{idle_ttl_s: :infinity}}} = WorldProfile.mmo_default(attrs)
+
+    assert {:ok, _} =
+             WorldProfile.mmo_default(%{
+               attrs
+               | template: {:city_bundle, %{params | fine32_path: nil}}
+             })
+
+    for invalid <- [
+          %{bundle_dir: dir <> "/.."},
+          %{fine32_path: dir},
+          %{bundle_dir: dir <> "/absent"},
+          %{badge: ""},
+          %{extra: 1}
+        ] do
+      assert {:error, :invalid_template} =
+               WorldProfile.mmo_default(%{
+                 attrs
+                 | template: {:city_bundle, Map.merge(params, invalid)}
+               })
+    end
+
+    for invalid <- [
+          %{kind: :sandbox},
+          %{isolation: %{account_isolation: :isolated}},
+          %{quota: %{idle_ttl_s: 3}}
+        ] do
+      assert {:error, :invalid_city_profile} = WorldProfile.mmo_default(Map.merge(attrs, invalid))
+    end
+  end
 end

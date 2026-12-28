@@ -20,36 +20,42 @@ defmodule GateServer.Session.Auth do
   end
 
   defp authorize(join, hello) do
-    if Application.get_env(:auth_server, :dev_auto_login, false) do
-      with {:ok, claims} <- verify_token(join.token),
-           :ok <- validate_username(claims, join.username),
-           :ok <- authorize_cid(claims, join.cid),
-           {:ok, character} <- fetch_authorized_character(claims, join.cid),
-           do: {:ok, character, nil}
-    else
-      owner = Process.whereis(AuthServer.Connections)
+    # 免密令牌与正式票据可并存。只有开发环境中已验证的签名凭据走免密入口。
+    case Application.get_env(:auth_server, :dev_auto_login, false) && verify_token(join.token) do
+      {:ok, claims} ->
+        with :ok <- validate_username(claims, join.username),
+             :ok <- authorize_cid(claims, join.cid),
+             {:ok, character} <- fetch_authorized_character(claims, join.cid),
+             do: {:ok, character, nil}
 
-      if is_pid(owner) do
-        ref = Process.monitor(owner)
+      _ ->
+        consume_ticket(join, hello)
+    end
+  end
 
-        case AuthServer.Identity.consume_ticket(
-               join.token,
-               join.cid,
-               join.username,
-               join.scene_id,
-               hello,
-               self()
-             ) do
-          {:ok, %{character: character}} ->
-            {:ok, character, ref}
+  defp consume_ticket(join, hello) do
+    owner = Process.whereis(AuthServer.Connections)
 
-          error ->
-            Process.demonitor(ref, [:flush])
-            error
-        end
-      else
-        {:error, :auth_unavailable}
+    if is_pid(owner) do
+      ref = Process.monitor(owner)
+
+      case AuthServer.Identity.consume_ticket(
+             join.token,
+             join.cid,
+             join.username,
+             join.scene_id,
+             hello,
+             self()
+           ) do
+        {:ok, %{character: character}} ->
+          {:ok, character, ref}
+
+        error ->
+          Process.demonitor(ref, [:flush])
+          error
       end
+    else
+      {:error, :auth_unavailable}
     end
   end
 

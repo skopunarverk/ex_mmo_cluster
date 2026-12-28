@@ -248,7 +248,16 @@ defmodule WorldServer.Movement.P0BodyWorldTest do
 
     assert age >= 0.1
     assert sampled_us >= shot.t0_us + 100_000
-    assert eligible == [target]
+
+    # 候选保留当前姿态，首触投影在已确认轨迹内，移动时二者的位置不同。
+    assert [current] = eligible
+
+    assert Map.take(current, [:id, :identity, :life_generation, :trajectory]) ==
+             Map.take(target, [:id, :identity, :life_generation, :trajectory])
+
+    assert target.impact_time_us in shot.t0_us..sampled_us
+    projected = VoxelRegion.Magic.Semblance.at_time(current, target.impact_time_us)
+    assert_in_delta elem(target.position, 0), elem(projected.position, 0), 1.0e-5
     assert target.identity == bi
     assert target.life_generation == moved.life_generation
     assert target.scope == {{2, 2, 2}, {14, 14, 14}}
@@ -290,6 +299,12 @@ defmodule WorldServer.Movement.P0BodyWorldTest do
     assert Player.body_snapshot(restored) == saved
 
     # 20 m 水平 30 m/s 投射物身体采样——无质量（g = 0，Q17(a)）直线命中目标胶囊，有质量下坠 ½·9.81·(2/3)² = 2.18 m 脱靶。
+    # Player 只保留最近 12 个实步。前 600 ms 弹道已推进，最后 150 ms 须有重登后的连续实步。
+    await(fn ->
+      {:ok, c} = Player.hit_context(restored)
+      length(c.trajectory) >= 11
+    end)
+
     {:ok, target_ctx} = Player.hit_context(restored)
     {tx, ty, tz} = target_ctx.position
 
@@ -297,12 +312,12 @@ defmodule WorldServer.Movement.P0BodyWorldTest do
       projectile_source: source,
       origin: {tx - 20.0, ty, tz},
       velocity: {30.0, 0.0, 0.0},
-      age_s: 0.0,
+      age_s: 0.6,
       radius_m: 0.05,
-      t0_us: MmoContracts.ServerTime.server_us() - 750_000
+      t0_us: elem(hd(target_ctx.trajectory), 1) - 750_000
     }
 
-    [{_, _, {:sample, _, _, {frac, hit_target}, _, [hit_target]}}] =
+    [{_, _, {:sample, _, _, {frac, hit_target}, _, [candidate]}}] =
       WorldServer.Movement.Projectile.poll(
         [{{52, 0}, Map.put(long_shot, :massless, true)}],
         {MmoContracts.ServerTime, nil}
@@ -310,6 +325,10 @@ defmodule WorldServer.Movement.P0BodyWorldTest do
 
     assert hit_target.id == ctx.cid + 1
     assert hit_target.identity == current
+
+    assert candidate.identity == current and
+             candidate.life_generation == hit_target.life_generation
+
     assert frac > 0.0 and frac < 1.0
 
     [{_, _, {:sample, _, _, nil, _, _eligible}}] =

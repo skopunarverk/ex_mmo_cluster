@@ -234,6 +234,8 @@ defmodule WorldServer.Movement.ProjectileWiringTest do
     })
 
     candidates = Projectile.burst_candidates()
+    # 城市路由摘除后，同坐标青岚目标也不能被城市冲击波选中。
+    assert Projectile.burst_candidates({"city", self()}) == []
     assert Enum.map(candidates, & &1.id) == [31]
   end
 
@@ -389,6 +391,7 @@ defmodule WorldServer.Movement.ProjectileWiringTest do
     c = transverse(4, 6)
     t = c.valid_from_us
     c = %{c | position: {10, 5, 6}, trajectory: [{t, t + 50_000, {10, 5, 4}, {10, 5, 6}}]}
+
     # 第二个目标位于尾段终点，已确认的前半段与它不相交，下一步无法排除。
     limit = player_ctx(20, 1, {4, 5, 5})
     limit = %{limit | trajectory: [{t, t + 25_000, limit.position, limit.position}]}

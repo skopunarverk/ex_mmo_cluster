@@ -18,7 +18,7 @@ defmodule WorldServer.WorldManager do
   alias MmoContracts.Session.Profile, as: SessionProfile
   alias MmoContracts.WorldProfile
   alias SceneServer.Movement.Scene
-  alias VoxelRegion.{FlatStore, OverlayLog, World, WorldRegistry}
+  alias VoxelRegion.{CityBundleStore, FlatStore, OverlayLog, World, WorldRegistry}
 
   @route_table :world_server_dynamic_routes
   @default_scene_supervisor WorldServer.WorldInstanceSceneSupervisor
@@ -26,6 +26,7 @@ defmodule WorldServer.WorldManager do
   @default_first_scene_id 10_000
   @ready_poll_interval_ms 25
   @ready_timeout_ms 5_000
+  @city_ready_timeout_ms 30_000
   @observe_rpc_timeout_ms 500
   @leave_reason_scene_unavailable 11
   @region_size WorldProfile.region_size_m()
@@ -220,6 +221,75 @@ defmodule WorldServer.WorldManager do
     ArgumentError -> %{}
   end
 
+  @doc "按场景编号返回常驻共享世界，主世界始终在首位。"
+  def catalog_entries do
+    id = Application.fetch_env!(:auth_server, :voxel_scene_id)
+
+    routes = Application.get_env(:world_server, :movement_routes, %{})
+    primary = catalog_entry("main", id, routes, {"青岚", "星泉大陆 · 正式主世界", "主世界"}, nil)
+
+    others =
+      for {scene_id,
+           %{
+             world_profile: %{
+               isolation: %{account_isolation: :shared_mmo},
+               quota: %{idle_ttl_s: :infinity}
+             }
+           } = r} <- Enum.sort(list_routes()) do
+        labels =
+          case r.world_profile.template do
+            {:city_bundle, c} -> {c.display_name, c.subtitle, c.badge}
+            _ -> {r.world_id, "", ""}
+          end
+
+        catalog_entry(r.world_id, scene_id, %{scene_id => r}, labels, r.fine32)
+      end
+
+    [primary | others]
+  end
+
+  defp catalog_entry(world_id, scene_id, routes, {name, subtitle, badge}, file) do
+    {status, count} =
+      Enum.reduce(routes, {"offline", 0}, fn {id, route}, {status, total} = acc ->
+        case safe_scene_observe(route.scene_ref, @observe_rpc_timeout_ms) do
+          {:ok, %{initialized: ready, failure: failure, character_count: n}} ->
+            online = id == scene_id and ready and is_nil(failure)
+            {if(online, do: "online", else: status), total + n}
+
+          _ ->
+            acc
+        end
+      end)
+
+    %{
+      world_id: world_id,
+      scene_id: scene_id,
+      name: name,
+      subtitle: subtitle,
+      badge: badge,
+      status: status,
+      online_players: count,
+      fine32: file != nil,
+      fine32_version: if(file, do: file.version, else: ""),
+      fine32_bytes: if(file, do: file.bytes, else: 0)
+    }
+  end
+
+  defp fine32_metadata({:city_bundle, %{fine32_path: path}}) when is_binary(path) do
+    {ctx, bytes} =
+      Enum.reduce(File.stream!(path, 1024 * 1024), {:crypto.hash_init(:sha256), 0}, fn chunk,
+                                                                                       {ctx, n} ->
+        {:crypto.hash_update(ctx, chunk), n + byte_size(chunk)}
+      end)
+
+    version = :crypto.hash_final(ctx) |> binary_part(0, 8) |> Base.encode16(case: :lower)
+    {:ok, %{path: path, version: version, bytes: bytes}}
+  rescue
+    e in File.Error -> {:error, {:fine32_unreadable, e.reason}}
+  end
+
+  defp fine32_metadata(_), do: {:ok, nil}
+
   @doc "为有界平坦广场模板推导合法的 `Scene.config!/1` 输入 map（纯函数，与 `WorldProfile.flat_l0_box/2` 共享三维 L0 公式）。"
   @spec build_flat_scene_config(pos_integer(), pos_integer(), map()) :: map()
   def build_flat_scene_config(size_m, floor_depth_m \\ 16, movement_profile_overrides \\ %{})
@@ -306,23 +376,41 @@ defmodule WorldServer.WorldManager do
 
     sweep_timer = schedule_sweep(sweep_interval_ms)
 
-    {:ok,
-     %__MODULE__{
-       route_table: table,
-       scene_supervisor: scene_supervisor,
-       base_dir: base_dir,
-       sweep_interval_ms: sweep_interval_ms,
-       sweep_timer: sweep_timer,
-       next_scene_id: first_scene_id,
-       instances: %{},
-       monitors: %{}
-     }}
+    state = %__MODULE__{
+      route_table: table,
+      scene_supervisor: scene_supervisor,
+      base_dir: base_dir,
+      sweep_interval_ms: sweep_interval_ms,
+      sweep_timer: sweep_timer,
+      next_scene_id: first_scene_id,
+      instances: %{},
+      monitors: %{}
+    }
+
+    worlds =
+      Keyword.get(
+        opts,
+        :parallel_worlds,
+        Application.get_env(:world_server, :parallel_worlds, [])
+      )
+
+    Enum.reduce_while(worlds, {:ok, state}, fn attrs, {:ok, s} ->
+      {scene_id, profile} = Map.pop!(attrs, :scene_id)
+
+      with {:ok, valid} <- WorldProfile.mmo_default(profile),
+           {:ok, _, next} <- start_pair(s, valid, scene_id: scene_id, log: OverlayLog.Db) do
+        {:cont, {:ok, next}}
+      else
+        {:error, reason} ->
+          Logger.error("parallel_world_failed scene_id=#{scene_id} reason=#{inspect(reason)}")
+          terminate(reason, s)
+          {:halt, {:stop, {:parallel_world_failed, scene_id, reason}}}
+      end
+    end)
   end
 
-  @impl true
-  def handle_call({:start_instance, profile, opts}, _from, state) do
-    with {:ok, valid} <- WorldProfile.validate(profile),
-         :ok <- ensure_not_running(state, valid.world_id),
+  defp start_pair(state, valid, opts) do
+    with :ok <- ensure_not_running(state, valid.world_id),
          {:ok, scene_id, next_scene_id} <- allocate_scene_id(state, opts),
          :ok <- prepare_instance_dir(valid, state.base_dir, opts),
          {:ok, entry} <- boot_pair(state, valid, scene_id, 1, opts) do
@@ -332,12 +420,20 @@ defmodule WorldServer.WorldManager do
         |> register_entry(entry)
 
       Logger.info(
-        "world_instance_started world_id=#{valid.world_id} kind=#{valid.kind} " <>
-          "scene_id=#{entry.scene_id} scene_epoch=#{entry.scene_epoch} " <>
+        "world_instance_started world_id=#{valid.world_id} scene_id=#{entry.scene_id} " <>
+          "kind=#{valid.kind} scene_epoch=#{entry.scene_epoch} " <>
           "storage_mode=#{valid.isolation.storage_mode} account_isolation=#{valid.isolation.account_isolation}"
       )
 
-      {:reply, {:ok, summarize_entry(entry, now_ms())}, state}
+      {:ok, entry, state}
+    end
+  end
+
+  @impl true
+  def handle_call({:start_instance, profile, opts}, _from, state) do
+    with {:ok, valid} <- WorldProfile.validate(profile),
+         {:ok, entry, next} <- start_pair(state, valid, opts) do
+      {:reply, {:ok, summarize_entry(entry, now_ms())}, next}
     else
       {:error, _} = error ->
         {:reply, error, state}
@@ -585,11 +681,16 @@ defmodule WorldServer.WorldManager do
     snapshot_dir = Path.join(instance_root, ".snapshot")
     log_mod = Keyword.get(opts, :log, OverlayLog.File)
 
-    with {:ok, source, source_opts} <- resolve_source_opts(profile, instance_root, opts),
+    with {:ok, fine32} <- fine32_metadata(profile.template),
+         {:ok, source, source_opts} <- resolve_source_opts(profile, instance_root, opts),
          {:ok, scene_config} <- resolve_scene_config(profile, opts),
          :ok <- File.mkdir_p(instance_root),
          edit_bounds = edit_bounds_from_config(scene_config),
-         liquid_bounds = Keyword.get(opts, :liquid_bounds, edit_bounds),
+         # 与主世界相同，只有显式配置有限液体域才激活海水模拟，避免将整座港口视作沙盒水槽。
+         liquid_bounds =
+           Keyword.get_lazy(opts, :liquid_bounds, fn ->
+             if match?({:city_bundle, _}, profile.template), do: nil, else: edit_bounds
+           end),
          world_opts =
            ([
               root: instance_root,
@@ -607,7 +708,7 @@ defmodule WorldServer.WorldManager do
           scene_epoch: scene_epoch,
           world_ref: world_pid,
           world_profile: profile,
-          config: scene_config
+          config: initial_scene_config(profile.template, scene_config)
         ]
         |> maybe_put_opt(:sink, Keyword.get(opts, :sink))
 
@@ -615,7 +716,12 @@ defmodule WorldServer.WorldManager do
 
       case DynamicSupervisor.start_child(state.scene_supervisor, scene_child_spec) do
         {:ok, scene_pid} ->
-          case wait_scene_ready(scene_pid, @ready_timeout_ms) do
+          budget =
+            if match?({:city_bundle, _}, profile.template),
+              do: @city_ready_timeout_ms,
+              else: @ready_timeout_ms
+
+          case wait_scene_ready(scene_pid, now_ms() + budget) do
             :ok ->
               now = now_ms()
 
@@ -623,6 +729,7 @@ defmodule WorldServer.WorldManager do
                %{
                  world_id: world_id,
                  profile: profile,
+                 fine32: fine32,
                  scene_id: scene_id,
                  scene_epoch: scene_epoch,
                  world_pid: world_pid,
@@ -652,11 +759,28 @@ defmodule WorldServer.WorldManager do
     end
   end
 
+  # 流送城市仅用出生点的完整 XYZ 窗口初始化碰撞，世界编辑边界仍取整包。
+  defp initial_scene_config(
+         {:city_bundle, _},
+         %{"collision_window_radius_tiles" => r, "spawn_probes_m" => [pos | _]} = raw
+       )
+       when r > 0 do
+    {lo, hi} = VoxelRegion.CollisionStream.box(List.to_tuple(pos), r)
+    %{raw | "l0_min" => Tuple.to_list(lo), "l0_max_exclusive" => Tuple.to_list(hi)}
+  end
+
+  defp initial_scene_config(_, raw), do: raw
+
   defp resolve_source_opts(%WorldProfile{template: {:flat, flat_opts}}, _root, opts) do
     source = Keyword.get(opts, :source, FlatStore)
     size_m = Map.fetch!(flat_opts, :size_m)
     floor_depth_m = Map.get(flat_opts, :floor_depth_m, 16)
     {:ok, source, [size_m: size_m, floor_depth_m: floor_depth_m]}
+  end
+
+  defp resolve_source_opts(%WorldProfile{template: {:city_bundle, city}}, _root, opts) do
+    {:ok, Keyword.get(opts, :source, CityBundleStore),
+     Keyword.get(opts, :source_opts, bundle_dir: city.bundle_dir)}
   end
 
   defp resolve_source_opts(_profile, _root, opts) do
@@ -681,6 +805,13 @@ defmodule WorldServer.WorldManager do
     end
   end
 
+  defp resolve_scene_config(%WorldProfile{template: {:city_bundle, city}} = profile, opts) do
+    case Keyword.fetch(opts, :scene_config) do
+      :error -> CityBundleStore.scene(city.bundle_dir, profile.world_id)
+      result -> result
+    end
+  end
+
   defp resolve_scene_config(_profile, opts) do
     case Keyword.fetch(opts, :scene_config) do
       {:ok, config} when is_map(config) -> {:ok, config}
@@ -689,29 +820,27 @@ defmodule WorldServer.WorldManager do
     end
   end
 
-  defp wait_scene_ready(scene_pid, remaining_ms) when remaining_ms <= 0 do
-    case safe_scene_observe(scene_pid, @observe_rpc_timeout_ms) do
-      {:ok, %{initialized: true, failure: nil}} -> :ok
-      {:ok, %{failure: failure}} when failure != nil -> {:error, failure}
-      {:ok, _} -> {:error, :timeout}
-      {:error, reason} -> {:error, reason}
-    end
-  end
+  # 冷启动可能正安装首份碰撞，观察 RPC 与轮询共享同一个单调时钟期限。
+  defp wait_scene_ready(scene_pid, deadline) do
+    remaining = deadline - now_ms()
 
-  defp wait_scene_ready(scene_pid, remaining_ms) do
-    case safe_scene_observe(scene_pid, @observe_rpc_timeout_ms) do
-      {:ok, %{initialized: true, failure: nil}} ->
-        :ok
+    if remaining <= 0 do
+      {:error, :timeout}
+    else
+      case safe_scene_observe(scene_pid, remaining) do
+        {:ok, %{initialized: true, failure: nil}} ->
+          :ok
 
-      {:ok, %{failure: failure}} when failure != nil ->
-        {:error, failure}
+        {:ok, %{failure: failure}} when failure != nil ->
+          {:error, failure}
 
-      {:ok, _} ->
-        Process.sleep(@ready_poll_interval_ms)
-        wait_scene_ready(scene_pid, remaining_ms - @ready_poll_interval_ms)
+        {:ok, _} ->
+          Process.sleep(min(@ready_poll_interval_ms, remaining))
+          wait_scene_ready(scene_pid, deadline)
 
-      {:error, reason} ->
-        {:error, reason}
+        {:error, reason} ->
+          {:error, reason}
+      end
     end
   end
 
@@ -926,6 +1055,7 @@ defmodule WorldServer.WorldManager do
       world_ref: entry.world_pid,
       world_id: entry.world_id,
       world_profile: entry.profile,
+      fine32: entry.fine32,
       edit_bounds: entry.edit_bounds
     }
 

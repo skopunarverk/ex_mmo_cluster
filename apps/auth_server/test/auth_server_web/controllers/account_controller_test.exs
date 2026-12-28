@@ -154,4 +154,107 @@ defmodule AuthServerWeb.AccountControllerTest do
     assert redirected_to(conn) == "/admin/login"
     assert build_conn() |> get("/admin/login") |> html_response(200) =~ "管理员登录"
   end
+
+  @tag :tmp_dir
+  test "正式账号访问双世界目录、申请票据及下载带版本的 Fine32", c do
+    session = register(c)
+    access = session["access_token"]
+    conn = put_req_header(build_conn(), "authorization", "Bearer " <> access)
+    old = Application.get_env(:gate_server, :quic)
+    dev = Application.get_env(:auth_server, :dev_auto_login)
+    Application.put_env(:auth_server, :dev_auto_login, false)
+    Application.put_env(:gate_server, :quic, hello: :test_hello)
+
+    on_exit(fn ->
+      Application.put_env(:gate_server, :quic, old)
+      Application.put_env(:auth_server, :dev_auto_login, dev)
+    end)
+
+    assert get(build_conn(), "/game/worlds").status == 401
+    assert get(build_conn(), "/ingame/worlds_catalog").status == 404
+    assert get(build_conn(), "/ingame/voxel/fine32?world_id=ortutol").status == 404
+    path = Path.join(c.tmp_dir, "test.vxf32")
+    File.write!(path, "VXF1")
+
+    template = %{
+      bundle_dir: c.tmp_dir,
+      fine32_path: path,
+      display_name: "城",
+      subtitle: "港口",
+      badge: "Fine32"
+    }
+
+    {:ok, profile} =
+      MmoContracts.WorldProfile.mmo_default(%{
+        world_id: "ortutol",
+        template: {:city_bundle, template}
+      })
+
+    assert {:ok, _} =
+             WorldServer.WorldManager.start_instance(profile,
+               scene_id: 100,
+               root: c.tmp_dir,
+               scene_config: WorldServer.WorldManager.build_flat_scene_config(32),
+               source: VoxelRegion.FlatStore,
+               source_opts: [
+                 size_m: 32,
+                 property_catalog_path:
+                   Path.expand("../../../../../deploy/gameplay/qinglan/properties.json", __DIR__)
+               ]
+             )
+
+    on_exit(fn -> WorldServer.WorldManager.stop_instance("ortutol") end)
+
+    assert %{
+             "default_world_id" => "main",
+             "worlds" => [
+               %{"name" => "青岚"},
+               %{"scene_id" => 100, "fine32_version" => version, "fine32_bytes" => 4}
+             ]
+           } = json_response(get(conn, "/game/worlds"), 200)
+
+    assert %{"token" => token} =
+             json_response(request("/account/game-ticket", %{scene_id: 100}, access), 200)
+
+    alias MmoContracts.Voxel.Codec
+    old_router = Application.get_env(:voxel_region, :shard_router)
+    on_exit(fn -> Application.put_env(:voxel_region, :shard_router, old_router) end)
+    {:ok, city} = VoxelRegion.WorldRegistry.fetch("ortutol")
+    Application.put_env(:voxel_region, :shard_router, %{shards: [%{server: city}]})
+    binary = put_req_header(conn, "content-type", "application/octet-stream")
+    empty = IO.iodata_to_binary(Codec.encode_request(0, []))
+    version_id = VoxelRegion.World.content_version(city)
+
+    for query <- ["", "?world_id=", "?world_id=main"] do
+      reply = post(binary, "/game/regions" <> query, empty)
+      assert {:ok, ^version_id, []} = Codec.decode_reply(response(reply, 200))
+    end
+
+    # 分片的空请求和城市读取必须分开，移除可用分片后城市仍正常响应。
+    Application.put_env(:voxel_region, :shard_router, %{shards: [%{server: :absent_shard}]})
+    reply = post(binary, "/game/regions?world_id=ortutol", empty)
+    assert {:ok, ^version_id, []} = Codec.decode_reply(response(reply, 200))
+
+    for resource <- ["properties", "prefabs"] do
+      assert post(binary, "/game/#{resource}?world_id=ortutol", "").status == 200
+    end
+
+    assert is_binary(token)
+
+    assert %{"error" => "unknown_world"} =
+             json_response(get(conn, "/game/fine32?world_id=unknown"), 404)
+
+    assert get(conn, "/game/fine32?world_id=main").status == 404
+    url = "/game/fine32?world_id=ortutol"
+    response = get(conn, url)
+    assert response(response, 200) == "VXF1"
+    assert get_resp_header(response, "x-fine32-version") == [version]
+    tag = "\"" <> version <> "\""
+
+    for v <- [tag, version] do
+      cached = get(put_req_header(conn, "if-none-match", v), url)
+      assert cached.status == 304
+      assert get_resp_header(cached, "etag") == [tag]
+    end
+  end
 end
