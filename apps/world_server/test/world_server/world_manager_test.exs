@@ -497,6 +497,18 @@ defmodule WorldServer.WorldManagerTest do
          %{bundle_dir: root, fine32_path: nil, display_name: "城市", subtitle: "海港", badge: "港"}}
     }
 
+    # 主世界目录可能依赖自己的运行时定义。城市只接纳独立的官方目录。
+    original = Application.get_env(:voxel_region, :prefab_catalog_path)
+    prior = Application.get_env(:world_server, :city_prefab_catalog_path)
+    Application.put_env(:voxel_region, :prefab_catalog_path, Path.join(root, "main_only"))
+    official = Path.expand("../../../../deploy/gameplay/qinglan/prefabs", __DIR__)
+    Application.put_env(:world_server, :city_prefab_catalog_path, official)
+
+    on_exit(fn ->
+      Application.put_env(:voxel_region, :prefab_catalog_path, original)
+      Application.put_env(:world_server, :city_prefab_catalog_path, prior)
+    end)
+
     for _ <- 1..2 do
       manager =
         start_supervised!(
@@ -512,6 +524,7 @@ defmodule WorldServer.WorldManagerTest do
       assert {:ok, %{scene_id: 100, seq: 1, world_pid: world}} =
                WorldManager.observe_world(manager, "city")
 
+      assert [%{publisher: 0} | _] = World.published_prefab_metadata(world)
       assert {:ok, ^world} = WorldRegistry.fetch("city")
       assert {:ok, %{world_ref: ^world}} = WorldManager.lookup_route(100, :city_test_routes)
       assert {:ok, _} = World.instance_cells(world, owner)

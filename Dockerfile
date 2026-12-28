@@ -98,6 +98,9 @@ RUN groupadd --system --gid 1000 voxim \
 # (COPY --chown only changes the copied files).
 WORKDIR /app
 COPY --from=builder --chown=voxim:voxim /build/ex_mmo_cluster/_build/prod/rel/voxim_server ./
+# 城市作者目录与编译时官方蓝图同源，独立于青岚运行目录。
+COPY --from=builder /build/ex_mmo_cluster/deploy/gameplay/qinglan/prefabs /app/city-prefabs
+ENV VOXIM_CITY_PREFAB_CATALOG_PATH=/app/city-prefabs
 RUN chmod +x /app/bin/server /app/bin/voxim_server
 USER voxim
 

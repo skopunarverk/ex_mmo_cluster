@@ -30,3 +30,5 @@ Auth / Gate / NPC 因运行时依赖排在其后。拓扑格式与部署见仓�
 ## 并列城市
 
 可选的 `:parallel_worlds` 由 WorldManager 在启动时拉起并通过原动态表发布。共享服以 `catalog_entries/0` 观察目录。投射物、追踪和冲击波只查询同一物理域。城市使用 PG 日志，青岚保留原静态分区。参见[部署与验证](../../tools/ortutol_world/README.md)。
+
+分片部署先由 Topology 同步发布静态路由，再由 WorldManager 分配常驻城市，最后启动浮空岛。青岚人数汇总静态路由，城市只读自己的 Scene。城市系统蓝图由镜像内的 `VOXIM_CITY_PREFAB_CATALOG_PATH` 指定，不继承青岚的作者目录或玩家发布记录。

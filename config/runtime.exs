@@ -438,6 +438,8 @@ if dir = System.get_env("VOXIM_ORTUTOL_ROOT") do
     badge: "精细风格测试"
   }
 
+  config :world_server, :city_prefab_catalog_path, System.get_env("VOXIM_CITY_PREFAB_CATALOG_PATH")
+
   config :world_server, :parallel_worlds, [
     %{
       scene_id: String.to_integer(System.get_env("VOXIM_ORTUTOL_SCENE_ID", "100")),

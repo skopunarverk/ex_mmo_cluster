@@ -779,8 +779,10 @@ defmodule WorldServer.WorldManager do
   end
 
   defp resolve_source_opts(%WorldProfile{template: {:city_bundle, city}}, _root, opts) do
-    {:ok, Keyword.get(opts, :source, CityBundleStore),
-     Keyword.get(opts, :source_opts, bundle_dir: city.bundle_dir)}
+    # 青岚作者目录引用自身运行目录的子定义，城市不能继承跨世界引用。
+    catalog = Application.get_env(:world_server, :city_prefab_catalog_path)
+    source_opts = Keyword.get(opts, :source_opts, bundle_dir: city.bundle_dir)
+    {:ok, Keyword.get(opts, :source, CityBundleStore), [prefab_catalog_path: catalog] ++ source_opts}
   end
 
   defp resolve_source_opts(_profile, _root, opts) do
