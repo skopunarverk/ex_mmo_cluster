@@ -1,3 +1,5 @@
+Code.require_file("../../support/movement_fixture.exs", __DIR__)
+
 defmodule WorldServer.Movement.ProjectileSceneDownTest do
   @moduledoc """
   只测试：World 恢复先于 Scene 启动时，重投已冻结的命中交付（真实后端 `WorldServer.Movement.Projectile`）。
@@ -8,13 +10,11 @@ defmodule WorldServer.Movement.ProjectileSceneDownTest do
   @moduletag :t0
 
   setup do
-    previous = Application.get_env(:world_server, :movement_routes)
+    WorldServer.MovementFixture.restore_routes_on_exit()
 
     Application.put_env(:world_server, :movement_routes, %{
       1 => %{scene_ref: {:voxim_scene_not_started, node()}, world_ref: self(), scene_epoch: 1}
     })
-
-    on_exit(fn -> Application.put_env(:world_server, :movement_routes, previous) end)
   end
 
   test "Scene 未启动时重投冻结命中：返回 retry，不以 noproc 退出" do

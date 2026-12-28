@@ -1,3 +1,5 @@
+Code.require_file("../../support/movement_fixture.exs", __DIR__)
+
 defmodule WorldServer.Movement.ProjectileWiringTest do
   @moduledoc """
   只测试：动量 × 魔法接线切片 1B 中 `WorldServer.Movement.Projectile` 的三处接线：
@@ -82,8 +84,7 @@ defmodule WorldServer.Movement.ProjectileWiringTest do
   end
 
   setup do
-    previous = Application.get_env(:world_server, :movement_routes)
-    on_exit(fn -> Application.put_env(:world_server, :movement_routes, previous) end)
+    WorldServer.MovementFixture.restore_routes_on_exit()
     :ok
   end
 

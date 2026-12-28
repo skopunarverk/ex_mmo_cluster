@@ -193,13 +193,12 @@ defmodule WorldServer.Movement.P0BodyWorldTest do
     }
 
     [scene] = scenes(ctx, false)
-    previous = Application.get_env(:world_server, :movement_routes)
+    WorldServer.MovementFixture.restore_routes_on_exit()
 
     Application.put_env(:world_server, :movement_routes, %{
       1 => %{scene_ref: scene, world_ref: ctx.world, scene_epoch: 1}
     })
 
-    on_exit(fn -> Application.put_env(:world_server, :movement_routes, previous) end)
     {a, ai} = join(scene, ctx.cid, 30)
     {b, bi} = join(scene, ctx.cid + 1, 31)
     {:ok, ac} = Player.hit_context(a)
@@ -388,18 +387,12 @@ defmodule WorldServer.Movement.P0BodyWorldTest do
   test "真实进食与水接触后正常越界：seal/activate 原样移交身体、收据游标和待吸收热", ctx do
     ctx = %{ctx | config: Map.put(ctx.config, "test_combat_bounds_m", [[2, 2, 2], [14, 14, 14]])}
     [a, b] = scenes(ctx, true)
-    previous = Application.get_env(:world_server, :movement_routes)
+    WorldServer.MovementFixture.restore_routes_on_exit()
 
     Application.put_env(:world_server, :movement_routes, %{
       1 => %{scene_ref: a, world_ref: ctx.world, scene_epoch: 1},
       2 => %{scene_ref: b, world_ref: ctx.world, scene_epoch: 1}
     })
-
-    on_exit(fn ->
-      if previous,
-        do: Application.put_env(:world_server, :movement_routes, previous),
-        else: Application.delete_env(:world_server, :movement_routes)
-    end)
 
     :ok = WorldServer.Movement.connect_neighbours(1, 2)
     {source, old} = join(a, ctx.cid, 10)

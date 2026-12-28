@@ -1,6 +1,18 @@
 defmodule WorldServer.MovementFixture do
   @moduledoc "只测试：路由集成的独立磁盘世界与显式客户端资产依赖。"
 
+  @doc "用例结束时还原静态路由，原先缺省的键不能写成 nil，否则会覆盖 WorldManager 的空表默认值。"
+  def restore_routes_on_exit do
+    previous = Application.fetch_env(:world_server, :movement_routes)
+
+    ExUnit.Callbacks.on_exit(fn ->
+      case previous do
+        :error -> Application.delete_env(:world_server, :movement_routes)
+        {:ok, routes} -> Application.put_env(:world_server, :movement_routes, routes)
+      end
+    end)
+  end
+
   @doc "每个用例独占日志与生成缓存；复制参数后用当前 kernel 建新世界，不改发布清单。"
   def prepare do
     client = Path.expand("../../../../../Voxim", __DIR__)
