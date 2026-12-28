@@ -305,22 +305,9 @@ defmodule VoxelRegion.GeneratedStore do
   defp read_on_demand(store, level, region) do
     path = path(store, level, region)
 
-    case File.read(path) do
-      {:ok, bytes} ->
-        case read_cached(bytes, store.content_version, level, region) do
-          {:ok, bytes, header} ->
-            BaselineCacheLru.touch(store.world_dir, path, byte_size(bytes), store.cache_max_bytes)
-            {:ok, bytes, header}
-
-          {:error, reason} ->
-            {:error, reason}
-        end
-
-      {:error, :enoent} ->
-        generate(store, path, level, region)
-
-      {:error, reason} ->
-        {:error, {:cache_read_failed, reason}}
+    case read_published(store, path, level, region) do
+      {:error, {:cache_read_failed, :enoent}} -> generate(store, path, level, region)
+      result -> result
     end
   end
 
@@ -515,7 +502,11 @@ defmodule VoxelRegion.GeneratedStore do
 
     if :ets.insert_new(@lock_table, {key, self()}) do
       try do
-        generate_locked(store, path, level, region)
+        # 首次查找与取得锁之间，上一位生成者可能已经发布并释放锁。
+        case read_published(store, path, level, region) do
+          {:error, {:cache_read_failed, :enoent}} -> generate_locked(store, path, level, region)
+          result -> result
+        end
       after
         :ets.delete(@lock_table, key)
       end
@@ -590,29 +581,27 @@ defmodule VoxelRegion.GeneratedStore do
       {:error, :eexist} ->
         File.rm!(temporary)
 
-        case File.read(path) do
-          {:ok, published} ->
-            with {:ok, published, header} <-
-                   read_cached(published, store.content_version, level, region) do
-              if level < store.bake_min_level do
-                BaselineCacheLru.touch(
-                  store.world_dir,
-                  path,
-                  byte_size(published),
-                  store.cache_max_bytes
-                )
-              end
-
-              {:ok, published, header}
-            end
-
-          {:error, reason} ->
-            {:error, {:cache_read_failed, reason}}
-        end
+        read_published(store, path, level, region)
 
       {:error, reason} ->
         File.rm(temporary)
         {:error, {:cache_publish_failed, reason}}
+    end
+  end
+
+  defp read_published(store, path, level, region) do
+    case File.read(path) do
+      {:ok, bytes} ->
+        with {:ok, bytes, header} <- read_cached(bytes, store.content_version, level, region) do
+          if level < store.bake_min_level do
+            BaselineCacheLru.touch(store.world_dir, path, byte_size(bytes), store.cache_max_bytes)
+          end
+
+          {:ok, bytes, header}
+        end
+
+      {:error, reason} ->
+        {:error, {:cache_read_failed, reason}}
     end
   end
 

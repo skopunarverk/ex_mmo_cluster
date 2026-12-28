@@ -138,3 +138,9 @@ World 在 `handle_call` 入口对每个请求调用 `Access.admit/1`：消息未
 [OTP 的 binary_to_term/2 安全选项](https://www.erlang.org/doc/apps/erts/erlang.html#binary_to_term/2)要求原子已存在。
 日志和压实全局行共用 `OverlayLog.term/1`，由它预载持久字段与枚举的定义模块（服务锚点来自 `MmoContracts.Services`），
 避免依赖应用启动顺序。未知原子仍拒绝解码。回归用例见 `test/overlay_log_cold_test.exs`。
+
+### 并发冷生成
+
+[OTP ETS 的 insert_new/2](https://www.erlang.org/doc/apps/stdlib/ets.html#insert_new/2) 只原子地争用同一个表键，
+不覆盖锁外的文件查找。GeneratedStore 取得区域锁后重新读取已发布载荷，只有文件仍不存在才调用生成器。
+复用已有载荷时沿用相同的身份校验与缓存访问记录，跨进程发布冲突仍按硬链接结果处理。

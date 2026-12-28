@@ -512,7 +512,10 @@ defmodule VoxelRegion.GeneratedStoreTest do
     defdelegate content_version(store), to: GeneratedStore
     defdelegate world_dir(store), to: GeneratedStore
     defdelegate generated(store), to: GeneratedStore
-    defdelegate ensure(store, level, region), to: GeneratedStore
+    def ensure(store, level, region) do
+      if match?({0, _, 0}, region), do: send(store.observer, {:ensuring, self()})
+      GeneratedStore.ensure(store, level, region)
+    end
 
     def read(store, level, region) do
       if match?({0, _, 0}, region) do
@@ -552,17 +555,36 @@ defmodule VoxelRegion.GeneratedStoreTest do
     own = fn x -> %{level: 0, region: {x, ry, 0}, have_seq: 0, have_hash: 0} end
     assert :mixed = GeneratedStore.classify(store, 0, {0, ry, 0})
 
+    # 占住唯一生成名额，等共享块的真实 ensure 已持锁、正在申请名额时查 World。
+    gate = start_supervised!({VoxelRegion.ServeGate, limit: 1})
     tasks =
-      for x <- [1, 2] do
-        Task.async(fn -> World.serve(:cold_world, request([shared, own.(x)], cv)) end)
-      end
+      VoxelRegion.ServeGate.run(gate, fn ->
+        :erlang.trace(gate, true, [:receive])
 
-    # 生成期间 World 本身不被阻塞：seq 调用在毫秒级返回。
+        tasks =
+          for x <- [1, 2] do
+            Task.async(fn -> World.serve(:cold_world, request([shared, own.(x)], cv)) end)
+          end
+
+        assert_receive {:ensuring, first}, 10_000
+        assert_receive {:ensuring, second}, 10_000
+
+        assert_receive {:trace, ^gate, :receive, {:"$gen_call", {pid, _}, :acquire}}
+                       when pid in [first, second],
+                       10_000
+
+        refute File.exists?(GeneratedStore.path(store, 0, shared.region))
+        {seq_us, 0} = :timer.tc(fn -> World.seq(:cold_world) end)
+        assert seq_us < 100_000
+
+        # 保持 --no-start 的双读语义，避免后续编码经过同键合并。已排队的生成仍由原闸门放行。
+        Process.unregister(VoxelRegion.ServeGate)
+        tasks
+      end)
+
     for %{pid: pid} <- tasks do
       assert_receive {:reading, ^pid}, 30_000
     end
-    {seq_us, 0} = :timer.tc(fn -> World.seq(:cold_world) end)
-    assert seq_us < 100_000
 
     Enum.each(tasks, &send(&1.pid, :continue))
     [{:ok, reply1}, {:ok, reply2}] = Enum.map(tasks, &Task.await(&1, 120_000))
