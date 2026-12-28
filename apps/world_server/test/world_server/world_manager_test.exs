@@ -499,13 +499,17 @@ defmodule WorldServer.WorldManagerTest do
 
     # 主世界目录可能依赖自己的运行时定义。城市只接纳独立的官方目录。
     original = Application.get_env(:voxel_region, :prefab_catalog_path)
+    properties = Application.get_env(:voxel_region, :property_catalog_path)
     prior = Application.get_env(:world_server, :city_prefab_catalog_path)
     Application.put_env(:voxel_region, :prefab_catalog_path, Path.join(root, "main_only"))
     official = Path.expand("../../../../deploy/gameplay/qinglan/prefabs", __DIR__)
+    catalog = Path.join(Path.dirname(official), "properties.json")
+    Application.put_env(:voxel_region, :property_catalog_path, catalog)
     Application.put_env(:world_server, :city_prefab_catalog_path, official)
 
     on_exit(fn ->
       Application.put_env(:voxel_region, :prefab_catalog_path, original)
+      Application.put_env(:voxel_region, :property_catalog_path, properties)
       Application.put_env(:world_server, :city_prefab_catalog_path, prior)
     end)
 
