@@ -58,7 +58,14 @@ defmodule DataService.CharacterSpellsTest do
     assert {:ok, %{name: "风", sale_price: 400}} = CharacterSpells.get_listing(501, id)
 
     buy = fn price, opts ->
-      CharacterSpells.buy_listed_spell(502, 501, id, price, "spell:test", Keyword.put_new(opts, :expected_digest, @digest))
+      CharacterSpells.buy_listed_spell(
+        502,
+        501,
+        id,
+        price,
+        "spell:test",
+        Keyword.put_new(opts, :expected_digest, @digest)
+      )
     end
 
     assert {:error, :cannot_buy_own_spell} =
@@ -74,13 +81,17 @@ defmodule DataService.CharacterSpellsTest do
     assert [%{spell_id: ^copy, program: @prog}] = CharacterSpells.snapshot(502).spells
 
     assert {:error, :duplicate_name} =
-             CharacterSpells.buy_listed_spell(502, 501, id, 400, "duplicate", expected_digest: @digest)
+             CharacterSpells.buy_listed_spell(502, 501, id, 400, "duplicate",
+               expected_digest: @digest
+             )
 
     {:ok, _} = CharacterSpells.update(501, id, "风", @prog2, @digest)
     assert {:ok, %{listed_for_sale: false, sale_price: 0}} = CharacterSpells.get_listing(501, id)
 
     assert {:error, :spell_not_listed} =
-             CharacterSpells.buy_listed_spell(503, 501, id, 400, "later", expected_digest: @digest)
+             CharacterSpells.buy_listed_spell(503, 501, id, 400, "later",
+               expected_digest: @digest
+             )
 
     assert :ok = CharacterSpells.delete(502, copy)
     assert {:ok, ^paid} = buy.(400, [])

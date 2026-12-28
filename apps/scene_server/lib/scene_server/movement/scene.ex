@@ -82,6 +82,7 @@ defmodule SceneServer.Movement.Scene do
   @doc "一次读取本场成员、非休眠野怪和船体球的生效时刻与倒序实步。局部缺样不能声明整区可见。"
   def projectile_targets(scene) do
     {:members, members, runtime, hulls} = GenServer.call(scene, :projectile_targets)
+
     case Mobs.projectile_contexts(runtime) do
       {:ok, mobs} -> sample_players(members, [], mobs ++ hulls)
       {:error, reason} -> {:unavailable, reason}
@@ -170,7 +171,11 @@ defmodule SceneServer.Movement.Scene do
 
   @doc "在本场生成一只野怪，坐标为脚点。"
   def spawn_mob(scene, species_id, pos, opts \\ []),
-    do: with({:ok, pid, us} <- GenServer.call(scene, :mob_spawn_owner), do: Mobs.spawn(pid,species_id,pos,Keyword.put(opts,:valid_from_us,us)))
+    do:
+      with(
+        {:ok, pid, us} <- GenServer.call(scene, :mob_spawn_owner),
+        do: Mobs.spawn(pid, species_id, pos, Keyword.put(opts, :valid_from_us, us))
+      )
 
   @doc "查看本场野怪调度概况。"
   def observe_mobs(scene), do: with_mobs(scene, &Mobs.observe/1)
@@ -591,10 +596,16 @@ defmodule SceneServer.Movement.Scene do
   def handle_call(request, _, state) when request in [:mobs, :mob_spawn_owner] do
     cond do
       is_pid(state.mob_runtime) and request == :mob_spawn_owner ->
-        {:reply, {:ok, state.mob_runtime, Clock.step_time_us(state,state.tick+1)}, state}
-      is_pid(state.mob_runtime) -> {:reply, {:ok, state.mob_runtime}, state}
-      module_disabled?(state, :mobs) -> {:reply, {:error, :module_disabled}, state}
-      true -> {:reply, {:error, :invalid_state}, state}
+        {:reply, {:ok, state.mob_runtime, Clock.step_time_us(state, state.tick + 1)}, state}
+
+      is_pid(state.mob_runtime) ->
+        {:reply, {:ok, state.mob_runtime}, state}
+
+      module_disabled?(state, :mobs) ->
+        {:reply, {:error, :module_disabled}, state}
+
+      true ->
+        {:reply, {:error, :invalid_state}, state}
     end
   end
 

@@ -59,7 +59,7 @@ defmodule SceneServer.Movement.PlayerWire do
     %{
       l0_box: {snapshot.l0_min, snapshot.l0_max_exclusive},
       bounds: {min, max},
-      travel: VoxelRegion.CollisionStream.travel({snapshot.l0_min,snapshot.l0_max_exclusive})
+      travel: VoxelRegion.CollisionStream.travel({snapshot.l0_min, snapshot.l0_max_exclusive})
     }
   end
 

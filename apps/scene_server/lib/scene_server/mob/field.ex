@@ -1200,7 +1200,7 @@ defmodule SceneServer.Mob.Field do
 
   @doc "普通移动的最高追逃速度。突进可跨高差，不能以普通速度排除其相关性。"
   def reach_mps(s) do
-    unless Enum.any?(s.attacks,fn {_,attack} -> attack.pattern == :gap_closer end),
+    unless Enum.any?(s.attacks, fn {_, attack} -> attack.pattern == :gap_closer end),
       do: s.move_speed_mps * @escape_boost
   end
 

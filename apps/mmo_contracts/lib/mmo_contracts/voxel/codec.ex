@@ -1821,7 +1821,16 @@ defmodule MmoContracts.Voxel.Codec do
   # `coupling_mask` u16：第 0–6 位依次为〈热〉〈辉〉〈容〉〈乱〉〈层〉〈速〉〈导〉（Hello 52 开放位 4–5，Hello 65 开放位 6）；其余位保留为 0。
   @structure_couplings [:thermal, :glow, :capacity, :disrupt, :contact, :rate, :conduct]
   # `status` u8：Hello 75 启用全部八位。
-  @structure_status [:overline, :folded, :feeding, :vent_damaged, :flying, :asleep, :transmitting, :decoding]
+  @structure_status [
+    :overline,
+    :folded,
+    :feeding,
+    :vent_damaged,
+    :flying,
+    :asleep,
+    :transmitting,
+    :decoding
+  ]
   # 终止事件（live 2–6，用户 Q4-W3）：接触触发的〈散〉为 2；非接触读数（〈时〉〈满〉）触发的〈散〉为 6；
   # 3–5 对应 `VoxelRegion.Magic.Structure` 的终止类型。live 0 只表示无事件删除，live 1 表示存在。
   @structure_ends [contact: 2, exhausted: 3, collapsed: 4, dispelled: 5, released: 6]

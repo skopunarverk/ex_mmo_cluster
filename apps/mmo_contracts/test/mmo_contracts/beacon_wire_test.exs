@@ -11,7 +11,13 @@ defmodule MmoContracts.BeaconWireTest do
 
   test "Hello 协议版本升至 66 且拒绝旧版本 63 / 62" do
     version = Session.Codec.protocol_version()
-    hello = %Session.Hello{protocol_version: version, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+
+    hello = %Session.Hello{
+      protocol_version: version,
+      kernel_id: <<1::256>>,
+      profile_id: <<2::256>>
+    }
+
     assert {:ok, packet} = Session.Codec.encode(hello)
     bytes = IO.iodata_to_binary(packet)
     assert {:ok, ^hello} = Session.Codec.decode(bytes)

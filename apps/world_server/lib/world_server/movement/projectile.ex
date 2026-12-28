@@ -275,9 +275,7 @@ defmodule WorldServer.Movement.Projectile do
     end
   end
 
-  defp deliver_target(
-         %{target: %{identity: %{mob: true, scene_id: scene_id, mob_id: id}}} = hit
-       ) do
+  defp deliver_target(%{target: %{identity: %{mob: true, scene_id: scene_id, mob_id: id}}} = hit) do
     with {:ok, route} <- WorldServer.Movement.route(scene_id) do
       safe_scene_call({scene_id, fn -> Scene.receive_mob_effect(route.scene_ref, id, hit) end})
     end

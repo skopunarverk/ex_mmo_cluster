@@ -542,8 +542,10 @@ defmodule SceneServer.Mob.Runtime do
       case Field.spawn(s.field, species, resolved_pos, spawn_opts) do
         {:ok, field, id} ->
           log(s, :mob_spawn, id, %{species: species, pos: Tuple.to_list(resolved_pos)})
-          valid = Keyword.get(opts,:valid_from_us,s.step_us)
-          {:reply, {:ok, id}, %{s | field: field,trajectories: Map.put(s.trajectories,id,{valid,[]})}}
+          valid = Keyword.get(opts, :valid_from_us, s.step_us)
+
+          {:reply, {:ok, id},
+           %{s | field: field, trajectories: Map.put(s.trajectories, id, {valid, []})}}
 
         error ->
           {:reply, error, s}
@@ -670,7 +672,7 @@ defmodule SceneServer.Mob.Runtime do
   defp context(s, %{id: id} = m, body_for) do
     spec = Species.fetch!(s.field.species_catalog, m.species_id)
     eid = entity_id(s, id)
-    {valid,steps} = Map.get(s.trajectories,id,{s.step_us,[]})
+    {valid, steps} = Map.get(s.trajectories, id, {s.step_us, []})
 
     %{
       player: {:mob, self(), id},

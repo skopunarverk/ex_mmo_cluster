@@ -339,8 +339,15 @@ defmodule DataService.CharacterSpells do
 
           case result do
             {:ok, change} ->
-              migrated = %{original | program: change.program, catalog_digest: change.catalog_digest}
-              audit = Map.merge(migrated, %{action: change.action, old_digest: row.catalog_digest})
+              migrated = %{
+                original
+                | program: change.program,
+                  catalog_digest: change.catalog_digest
+              }
+
+              audit =
+                Map.merge(migrated, %{action: change.action, old_digest: row.catalog_digest})
+
               %{acc | active: [migrated | acc.active], migrated: [audit | acc.migrated]}
 
             {:review_required, review} ->

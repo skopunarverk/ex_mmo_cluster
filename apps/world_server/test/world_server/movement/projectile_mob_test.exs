@@ -98,7 +98,12 @@ defmodule WorldServer.Movement.ProjectileMobTest do
       radius_m: 0.1
     }
 
-    [{_, _, result}] = Projectile.poll([{{12, 0}, shot}], {Fixed, c.t0_us + 200_000 - MmoContracts.ServerTime.server_us({Fixed, 0})})
+    [{_, _, result}] =
+      Projectile.poll(
+        [{{12, 0}, shot}],
+        {Fixed, c.t0_us + 200_000 - MmoContracts.ServerTime.server_us({Fixed, 0})}
+      )
+
     result
   end
 

@@ -60,7 +60,13 @@ defmodule MmoContracts.WeatherWireTest do
 
   test "Hello 71 接纳，Hello 59 及更旧版本拒绝" do
     version = Codec.protocol_version()
-    hello = %Session.Hello{protocol_version: version, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+
+    hello = %Session.Hello{
+      protocol_version: version,
+      kernel_id: <<1::256>>,
+      profile_id: <<2::256>>
+    }
+
     packet = encode_bin(hello)
     assert {:ok, ^hello} = Codec.decode(packet)
 

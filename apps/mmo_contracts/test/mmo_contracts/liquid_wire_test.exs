@@ -19,7 +19,13 @@ defmodule MmoContracts.LiquidWireTest do
 
   test "Hello 71 and explicit scoop/pour retain the production envelope" do
     version = Session.Codec.protocol_version()
-    hello = %Session.Hello{protocol_version: version, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+
+    hello = %Session.Hello{
+      protocol_version: version,
+      kernel_id: <<1::256>>,
+      profile_id: <<2::256>>
+    }
+
     {:ok, packet} = Session.Codec.encode(hello)
     assert {:ok, ^hello} = Session.Codec.decode(packet)
     <<prefix::binary-size(9), ^version::16, tail::binary>> = packet

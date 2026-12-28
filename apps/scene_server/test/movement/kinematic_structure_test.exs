@@ -363,9 +363,9 @@ defmodule SceneServer.Movement.KinematicStructureTest do
     assert Physics.kinematic_dv_bound(state.updates.world) > 15.0
     life_before = Body.life(state.body)
 
-    first = step_player(state,[1])
-    assert [{u0,u1,_,_}] = first.trajectory
-    assert {u0,u1} == {Clock.step_time_us(state,1),Clock.step_time_us(state,2)}
+    first = step_player(state, [1])
+    assert [{u0, u1, _, _}] = first.trajectory
+    assert {u0, u1} == {Clock.step_time_us(state, 1), Clock.step_time_us(state, 2)}
     after_push = step_player(first, 2..20)
     {_x_end, _y_end, z_end} = after_push.state.position
 

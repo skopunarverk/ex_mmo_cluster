@@ -82,7 +82,13 @@ defmodule MmoContracts.MagicWireTest do
     # Hello 60 开放身体锚，Hello 65 开放 coupling_mask 位 6（:conduct），PropertyBatch 布局保持不变。
     assert @wire["protocol_version"] == 46
     assert @wire["property_batch_protocol_version"] == 49
-    hello = %Session.Hello{protocol_version: version, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+
+    hello = %Session.Hello{
+      protocol_version: version,
+      kernel_id: <<1::256>>,
+      profile_id: <<2::256>>
+    }
+
     {:ok, packet} = Session.Codec.encode(hello)
     <<prefix::binary-size(9), ^version::16, tail::binary>> = IO.iodata_to_binary(packet)
 

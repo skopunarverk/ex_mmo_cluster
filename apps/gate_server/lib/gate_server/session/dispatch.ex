@@ -658,6 +658,7 @@ defmodule GateServer.Session.Dispatch do
            {:ok, hit} <- world_mod.remote_surface_query(state.world_ref, actor, request) do
         {x, y, z} = hit.micro
         {birth, occurrence} = hit.owner
+
         %MmoContracts.Session.RemoteSurfaceResult{
           identity: state.identity,
           request_id: request.request_id,
@@ -686,6 +687,7 @@ defmodule GateServer.Session.Dispatch do
       end
 
     Sink.reliable(gate, state.identity, :control, reply)
+
     emit(state, "magic.remote_surface_query", %{
       cid: cid,
       request_id: request.request_id,

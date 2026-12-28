@@ -59,7 +59,13 @@ defmodule MmoContracts.ProtectionWireTest do
 
   test "Hello 71：旧 Hello 在线边界拒绝" do
     version = Session.Codec.protocol_version()
-    hello = %Session.Hello{protocol_version: version, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+
+    hello = %Session.Hello{
+      protocol_version: version,
+      kernel_id: <<1::256>>,
+      profile_id: <<2::256>>
+    }
+
     {:ok, packet} = Session.Codec.encode(hello)
     <<prefix::binary-size(9), ^version::16, tail::binary>> = packet
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<20::16>> <> tail)

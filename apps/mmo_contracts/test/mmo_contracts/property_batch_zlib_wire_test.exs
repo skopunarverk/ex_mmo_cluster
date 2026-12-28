@@ -73,7 +73,13 @@ defmodule MmoContracts.PropertyBatchZlibWireTest do
 
   test "Hello 71 版本号生效，旧 Hello 61 / 60 被显式拒绝" do
     version = Session.Codec.protocol_version()
-    hello = %Session.Hello{protocol_version: version, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+
+    hello = %Session.Hello{
+      protocol_version: version,
+      kernel_id: <<1::256>>,
+      profile_id: <<2::256>>
+    }
+
     assert {:ok, wire} = Session.Codec.encode(hello)
     assert {:ok, ^hello} = Session.Codec.decode(wire)
 

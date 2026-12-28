@@ -12,7 +12,13 @@ defmodule MmoContracts.FloatingIslandWireTest do
 
   test "Hello 协议版本升至 66 且严格拒绝旧版本 63 / 61" do
     version = Codec.protocol_version()
-    hello = %Session.Hello{protocol_version: version, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+
+    hello = %Session.Hello{
+      protocol_version: version,
+      kernel_id: <<1::256>>,
+      profile_id: <<2::256>>
+    }
+
     assert {:ok, packet} = Codec.encode(hello)
     bytes = IO.iodata_to_binary(packet)
     assert {:ok, ^hello} = Codec.decode(bytes)
