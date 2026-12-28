@@ -33,6 +33,9 @@ defmodule WorldServer.SovereigntySupervisorAndCliTest do
 
   setup do
     MmoTest.Database.start!()
+
+    # 组织编号可被其他场景复用，重建组织前一并隔离账本及其幂等记录。
+    Repo.query!("TRUNCATE economy_entries, economy_transactions, economy_accounts")
     Repo.query!("DELETE FROM guild_wars")
     Repo.query!("DELETE FROM plot_grace_records")
     Repo.query!("DELETE FROM plot_vaults")
