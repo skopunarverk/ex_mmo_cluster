@@ -130,6 +130,9 @@ Ready 在 control、编辑在 voxel，因此目标 Scene 编辑可能先到，�
 单 worker 的 FIFO 与回执→完成事件顺序直接使用 [OTP 同发送者顺序](https://www.erlang.org/doc/system/ref_man_processes.html#signals)。
 `M4aGateTransferTest` 在真实 Dispatch / World.prepare 入口用测试 source 栅栏阻塞编辑，验证 Gate 在其间继续处理输入与 Ready、
 批次 FIFO、移交后回执、closing / 新连接隔离，并覆盖跨流新旧标签、第三 Scene 与 bounds 拒绝。
+验证连接退出时，测试进程发给 worker 的监控信号与 Gate 发给 worker 的退出信号来自不同进程，送达顺序无保证。
+测试先从 [worker 的 monitored_by](https://www.erlang.org/doc/apps/erts/erlang.html#process_info/2)
+确认监控已登记，再杀掉 Gate，严格断言 worker 以 `:killed` 退出。
 
 ### 连接内存边界（2026-12-03）
 

@@ -1261,6 +1261,9 @@ defmodule M4aGateTransferTest do
       QuicConnection.handle_info({:mmo_voxel_bytes, initial.identity, <<1>>}, completed)
 
     monitor = Process.monitor(completed.edit_worker)
+    # 确认 worker 已登记本进程的监控，再让 Gate 通过链接触发退出。
+    {:monitored_by, monitors} = Process.info(completed.edit_worker, :monitored_by)
+    assert self() in monitors
     Process.exit(gate, :kill)
     assert_receive {:DOWN, ^monitor, :process, _, :killed}, 1_000
   end
