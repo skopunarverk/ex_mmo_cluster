@@ -48,7 +48,7 @@ defmodule VoxelRegion.MagicHomingWorldTest do
     只测试：按真实 `Semblance.flight_segments/2` 与 `Semblance.segment_capsule/5` 扫掠目标并随 `eligible`
     返回当前存活且在 `Harm` 范围内的候选列表，与 `WorldServer.Movement.Projectile.sample/2` 同口径。
     """
-    def track_target(_world, _actor, id, life) do
+    def track_target(_world, _actor, id, life, :static) do
       targets = Agent.get(:persistent_term.get(__MODULE__).targets_agent, & &1)
 
       case Enum.find(targets, &(&1.id == id)) do
@@ -58,7 +58,7 @@ defmodule VoxelRegion.MagicHomingWorldTest do
       end
     end
 
-    def poll(shots, clock) do
+    def poll(shots, clock, :static) do
       %{test: test, targets_agent: agent} = :persistent_term.get(__MODULE__)
       now = MmoContracts.ServerTime.server_us(clock)
       targets = Agent.get(agent, & &1)
@@ -77,13 +77,21 @@ defmodule VoxelRegion.MagicHomingWorldTest do
               for {t0, t1, a, b} <- segments,
                   target <- targets,
                   {:ok, frac} <- [
-                    Semblance.segment_capsule(a, b, shot.radius_m, target.position, target.profile)
+                    Semblance.segment_capsule(
+                      a,
+                      b,
+                      shot.radius_m,
+                      target.position,
+                      target.profile
+                    )
                   ],
                   age > shot.age_s,
-                  do: {(t0 + (t1 - t0) * frac - shot.age_s) / (age - shot.age_s), Map.merge(target,%{
-                    impact_time_us: shot.t0_us+round((t0+(t1-t0)*frac)*1.0e6),
-                    impact_point: Semblance.interpolate(a,b,frac)
-                  })}
+                  do:
+                    {(t0 + (t1 - t0) * frac - shot.age_s) / (age - shot.age_s),
+                     Map.merge(target, %{
+                       impact_time_us: shot.t0_us + round((t0 + (t1 - t0) * frac) * 1.0e6),
+                       impact_point: Semblance.interpolate(a, b, frac)
+                     })}
 
             hit = Enum.min_by(hits, fn {t, target} -> {t, target.id} end, fn -> nil end)
             {id, shot.age_s, {:sample, age, shot.projectile_source, hit, now, targets}}
@@ -381,6 +389,7 @@ defmodule VoxelRegion.MagicHomingWorldTest do
 
   test "侧移目标在转向速率内被物理跟踪命中；每拍发出 live=1 转向更新且总能量账 0 mJ 精确闭合", c do
     subscribe(c)
+
     # 目标在前方 12 m、侧偏 +Z 2.5 m，并以 2.0 m/s 沿 +Z 侧移（120 deg/s 转向足够追上）。
     Agent.update(c.targets_agent, fn _ -> [make_target({12.0, 2.5, 2.5}, {0.0, 0.0, 2.0})] end)
 
@@ -474,6 +483,7 @@ defmodule VoxelRegion.MagicHomingWorldTest do
 
   test "目标在石墙后被遮挡（body_occluded?）：不穿墙转向，弹体直飞撞墙并保持 0 mJ 账目闭合", c do
     subscribe(c)
+
     # 在 x = 4 处筑一面横跨 z = -1..3、y = 1..3 的石墙；目标躲在墙后 (7.0, 2.5, 2.5)。
     wall = for y <- 1..3, z <- -1..3, do: {{4, y, z}, @stone}
     {:ok, _} = World.apply_edits(c.w, wall)
@@ -514,6 +524,7 @@ defmodule VoxelRegion.MagicHomingWorldTest do
 
   test "近距急闪超出 turn_deg_per_s：转向受角速度上限约束而物理打偏，账目 0 mJ 闭合", c do
     subscribe(c)
+
     # 发射手边 (1.0, 2.5, 0.5) 沿 +X 18 m/s；目标紧贴前方 2.2 m 处立即向 +Z 急闪至 (3.2, 2.5, 2.8)（夹角 ~46°，
     # 飞越时间仅 ~0.12 s，120 deg/s 至多转 ~14.4°），必无法急转命中。
     Agent.update(c.targets_agent, fn _ -> [make_target({3.2, 2.5, 2.8})] end)
@@ -557,6 +568,7 @@ defmodule VoxelRegion.MagicHomingWorldTest do
              )
 
     id = {seq, 0}
+
     # 推进 1 拍触发转向并写入日志（thermal.structures 中带 flight.track_target）。
     fly(c, 0.05)
     assert Map.has_key?(observe(c.w).structures, id)

@@ -69,7 +69,7 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     站在飞行体出发点沿初速方向 `at_m` 米处：采样时若这段飞行越过它，返回该段内的比例与目标上下文；冻结交付一律接纳并回执，
     每次调用都报给测试进程。
     """
-    def poll(shots, clock) do
+    def poll(shots, clock, :static) do
       %{test: test, target: target, at_m: at_m} = :persistent_term.get(__MODULE__)
       now = MmoContracts.ServerTime.server_us(clock)
 

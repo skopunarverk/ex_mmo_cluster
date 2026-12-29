@@ -24,7 +24,7 @@ defmodule VoxelRegion.MomentumMagicWiringBatch1cTest do
   end
 
   defmodule FakeBurstBackend do
-    def burst_candidates do
+    def burst_candidates(:static) do
       case :persistent_term.get({__MODULE__, :config}, nil) do
         %{candidates: cands} -> cands
         _ -> []

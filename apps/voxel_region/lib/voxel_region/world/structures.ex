@@ -6959,7 +6959,7 @@ defmodule VoxelRegion.World.Structures do
   def backend_exported?(_backend, _fun, _arity), do: false
 
   defp burst_shockwave_enabled?(state),
-    do: backend_exported?(Map.get(state, :projectile_backend), :burst_candidates, 0)
+    do: backend_exported?(Map.get(state, :projectile_backend), :burst_candidates, 1)
 
   # C5：结构终止满足 E3 爆发门槛且 World 接入冲击波后端时，从正释放能（E_op + max(0, E_th)）
   # 一次性按 η_mech 预留整数机械预算记入 structure_mech_work_mj，并从热/辐射请求与账目扣减同等额度，消除双重造能。
@@ -7109,12 +7109,16 @@ defmodule VoxelRegion.World.Structures do
     backend = Map.get(next_state, :projectile_backend)
 
     e3_job =
-      if bursts != %{} and mech_budget_mj > 0 and backend_exported?(backend, :burst_candidates, 0) do
+      if bursts != %{} and mech_budget_mj > 0 and backend_exported?(backend, :burst_candidates, 1) do
         %{{:structure, ^id} => burst} = bursts
 
         # D2-A (#12)：保留存活护盾原始半尺寸与旋转姿态，按爆心到 OBB 最短距离筛选，避免漏盾角或旋转空角误挡。
         obstacles = shield_obstacles_near(next_state, id, burst.center, burst.radius_m, now_us)
-        fn -> dispatch_burst_shockwave(backend, id, body, burst, mech_budget_mj, obstacles) end
+        scope = VoxelRegion.World.Projectiles.scope(state)
+
+        fn ->
+          dispatch_burst_shockwave(backend, scope, id, body, burst, mech_budget_mj, obstacles)
+        end
       else
         nil
       end
@@ -7149,11 +7153,11 @@ defmodule VoxelRegion.World.Structures do
   defp entry_rotation(_s, _now_us), do: nil
 
   # 动量切片 3（E3 能量预算法）：异步采集存活角色上下文，回到 World 做权威体素与护盾遮挡分账。
-  defp dispatch_burst_shockwave(backend, id, body, burst, mech_budget_mj, shield_obstacles) do
+  defp dispatch_burst_shockwave(backend, scope, id, body, burst, mech_budget_mj, shield_obstacles) do
     world_pid = self()
 
     Task.start(fn ->
-      candidates = backend.burst_candidates()
+      candidates = backend.burst_candidates(scope)
       # 只给内部交付附上施法时控制者，爆发广播仍使用原始记录。
       burst = Map.put(burst, :controller, body.controller)
 

@@ -25,6 +25,8 @@ defmodule AuthServerWeb.WorldInstanceController do
       case safe_manager_call(:index, fn -> manager().observe() end) do
         {:ok, %{instances: instances, count: count}} ->
           json(conn, %{
+            default_world_id: VoxelRegion.WorldRegistry.default_world_id(),
+            worlds: WorldManager.catalog_entries(),
             main_scene_id: Application.get_env(:auth_server, :voxel_scene_id, 1),
             count: count,
             instances: Enum.map(instances, &serialize_summary/1)

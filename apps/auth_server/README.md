@@ -68,3 +68,7 @@ Ready to run in production? Please [check our deployment guides](https://hexdocs
 * Docs: https://hexdocs.pm/phoenix
 * Forum: https://elixirforum.com/c/phoenix-forum
 * Source: https://github.com/phoenixframework/phoenix
+
+## 世界目录和视觉包
+
+`GET /game/worlds` 和 `GET /game/fine32?world_id=ortutol` 使用账号 Bearer 凭据。开发免登录开启时，`GET /ingame/worlds` 在实例观测字段之外提供相同目录，也可用 `GET /ingame/worlds_catalog` 与 `GET /ingame/voxel/fine32?world_id=ortutol`。目录只公开展示信息和版本，不公开服务器路径。文件支持 If-None-Match，命中时返回 304。见[并列入口](../../tools/ortutol_world/README.md)。

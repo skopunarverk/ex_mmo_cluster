@@ -23,7 +23,7 @@ defmodule VoxelRegion.MagicSkyLightningTest do
     @moduledoc "施法者身份取每例独立的测试进程，异步交付直接发回该进程。"
     def deliver(hit), do: send(hit.actor.identity, {:delivered, hit})
 
-    def poll(shots, clock) do
+    def poll(shots, clock, :static) do
       now = MmoContracts.ServerTime.server_us(clock)
 
       for {id, shot} <- shots do

@@ -107,8 +107,43 @@
       "oneOf": [
         {
           "type": "object",
-          "properties": {"op":{"enum":["open","close","undo","redo","mechanism_auto_trim"]}},
+          "properties": {"op":{"enum":["open","close","undo","redo","mechanism_auto_trim","validate_movable_joints"]}},
           "required": ["op"]
+        },
+        {
+          "type": "object",
+          "properties": {"op":{"const":"preview_movable_open"},"open":{"type":"boolean","default":true}},
+          "required": ["op"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {"const":"clear_movable_joint"},
+            "child_slot": {"type":"integer","minimum":0,"maximum":4294967295}
+          },
+          "required": ["op","child_slot"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {"const":"set_movable_joint"},
+            "child_slot": {"type":"integer","minimum":0,"maximum":4294967295},
+            "kind": {"enum":[0,1]},
+            "pivot_or_delta": {
+              "type": "array",
+              "items": {"type":"integer","minimum":-2147483648,"maximum":2147483647},
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "trigger_mode": {"enum":[0,1]},
+            "duration_ms": {"type":"integer","minimum":250,"maximum":2000},
+            "group_id": {"type":"integer","minimum":0,"maximum":255},
+            "axis_step": {"type":"integer","minimum":0,"maximum":5},
+            "label": {"type":"string"}
+          },
+          "required": ["op","child_slot","kind","pivot_or_delta"],
+          "if": {"properties":{"kind":{"const":1}}},
+          "then": {"properties":{"axis_step":{"const":0}}}
         },
         {
           "type": "object",

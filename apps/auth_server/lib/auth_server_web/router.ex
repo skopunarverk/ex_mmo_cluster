@@ -48,6 +48,8 @@ defmodule AuthServerWeb.Router do
 
   scope "/game", AuthServerWeb do
     pipe_through :game_account
+    get "/worlds", IngameController, :worlds
+    get "/fine32", IngameController, :fine32
     post "/regions", IngameController, :game_regions
     post "/prefabs", IngameController, :game_prefabs
     post "/properties", IngameController, :game_properties
@@ -98,6 +100,8 @@ defmodule AuthServerWeb.Router do
     pipe_through :api
 
     post "/auto_login", IngameController, :auto_login
+    get "/worlds_catalog", IngameController, :worlds
+    get "/voxel/fine32", IngameController, :fine32
     post "/voxel/regions", IngameController, :voxel_regions
     post "/voxel/prefabs", IngameController, :voxel_prefabs
     post "/voxel/properties", IngameController, :voxel_properties

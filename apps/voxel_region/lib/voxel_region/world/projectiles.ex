@@ -114,10 +114,12 @@ defmodule VoxelRegion.World.Projectiles do
             into: %{},
             do: {id, b}
 
+      scope = scope(state)
+
       task =
         Task.async(fn ->
           results =
-            if(shots == [], do: [], else: backend.poll(shots, clock)) ++
+            if(shots == [], do: [], else: backend.poll(shots, clock, scope)) ++
               local_results(local, clock)
 
           fronts =
@@ -136,6 +138,10 @@ defmodule VoxelRegion.World.Projectiles do
   end
 
   def poll(state), do: state
+
+  @doc "城市弹道仅查询同一代 World 的动态路由，其余使用静态分区拓扑。"
+  def scope(%{world_profile: %{template: {:city_bundle, _}}, world_id: id}), do: {id, self()}
+  def scope(_), do: :static
 
   # 交给后端的飞行体：v2 结构形状（施法者身份、弹道、已推进时长、无质量位、扫掠半径取包围盒最大半尺寸）。
   defp shot(_state, %{flight: nil, infowave: _}, _now), do: %{age_s: :decoding}

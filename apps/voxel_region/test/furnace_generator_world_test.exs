@@ -922,7 +922,15 @@ defmodule VoxelRegion.FurnaceGeneratorWorldTest do
     open = toggle(f, @s_charge)
     refute row(open, @s_charge).closed
     held = {stored.(open, @b_top), stored.(open, @b_bot)}
-    assert elem(held, 0) > 0.0 and elem(held, 0) == stored.(charged, @b_top)
+
+    # 查目标和断开开关之间仍可推进热事务。两块串联，同一电流下各承担这段净充放电的一半。
+    net = fn s -> ledger(s, :circuit_charged_j) - ledger(s, :circuit_supplied_j) end
+    delta = (net.(open) - net.(charged)) / 2
+
+    for p <- [@b_top, @b_bot] do
+      assert stored.(open, p) > 0.0
+      assert_in_delta stored.(open, p) - stored.(charged, p), delta, 1.0e-6
+    end
 
     # 燃尽、断流、冷却，直到热调度不再活跃；储能逐笔不变（两块都只挂在断开的支路上）。
     {idle, n2} =

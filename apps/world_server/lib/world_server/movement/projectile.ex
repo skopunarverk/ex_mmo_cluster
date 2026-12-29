@@ -2,7 +2,7 @@ defmodule WorldServer.Movement.Projectile do
   @moduledoc """
   全局系统功能：投射物查询/身体交付的组合边界，经显式 Scene 路由访问当前 Player 和野怪 Runtime；不持有结构或身体真值。
 
-  设计 §12.1 的两个 Harm 判定点：World 异步采样任务调 `poll/2`（本模块按 `CombatAccess` 只取施法者可伤的人物），
+  设计 §12.1 的两个 Harm 判定点：World 异步采样任务调 `poll/3`（本模块按 `CombatAccess` 只取施法者可伤的人物），
   目标 owner 接纳交付时 `receive_effect` 再复核一次；不另设第三处。
   """
   require Logger
@@ -14,10 +14,10 @@ defmodule WorldServer.Movement.Projectile do
   同轮物理弹共享候选快照。沿有效期和实步确认连续前缀，缺样区可能遮挡时返回原年龄，
   不消费本段。已冻结交付不依赖本轮候选，单独提交。
   """
-  def poll(shots, clock) do
+  def poll(shots, clock, scope \\ :static) do
     snapshot =
       if Enum.any?(shots, fn {_, shot} -> not Map.has_key?(shot, :impact_delivery) end) do
-        {targets, gaps} = all_contexts()
+        {targets, gaps} = all_contexts(scope)
         {targets, gaps, MmoContracts.ServerTime.server_us(clock)}
       end
 
@@ -36,8 +36,8 @@ defmodule WorldServer.Movement.Projectile do
   end
 
   @doc "在 World 之外读取存活目标和当前许可，起手失败不产生前摇或扣费。"
-  def track_target(world, actor, id, life) do
-    {targets, gaps} = all_contexts()
+  def track_target(world, actor, id, life, scope \\ :static) do
+    {targets, gaps} = all_contexts(scope)
 
     matching = Enum.filter(targets, &Semblance.tracked?(%{id: id, life_generation: life}, &1))
 
@@ -62,9 +62,18 @@ defmodule WorldServer.Movement.Projectile do
     end
   end
 
-  defp all_contexts do
-    routes = Application.get_env(:world_server, :movement_routes, %{})
+  defp all_contexts(:static),
+    do: sample_routes(Application.get_env(:world_server, :movement_routes, %{}))
 
+  defp all_contexts({id, owner}) do
+    case WorldServer.WorldManager.lookup_route_by_world(id) do
+      {:ok, {scene_id, %{world_ref: ^owner} = route}} -> sample_routes(%{scene_id => route})
+      :error -> {[], [nil]}
+      {:ok, _} -> {[], [nil]}
+    end
+  end
+
+  defp sample_routes(routes) do
     samples =
       Map.new(routes, fn {id, route} ->
         {id, safe_scene_call({id, fn -> Scene.projectile_targets(route.scene_ref) end})}
@@ -227,8 +236,10 @@ defmodule WorldServer.Movement.Projectile do
   defp tracked?(s, target), do: Semblance.tracked?(s[:track_target], target)
 
   defp target_world(target) do
-    routes = Application.get_env(:world_server, :movement_routes, %{})
-    get_in(routes, [target.identity.scene_id, :world_ref])
+    case WorldServer.Movement.route(target.identity.scene_id) do
+      {:ok, route} -> route[:world_ref]
+      {:error, :scene_unavailable} -> nil
+    end
   end
 
   defp live_source(nil, _), do: nil
@@ -259,7 +270,8 @@ defmodule WorldServer.Movement.Projectile do
   end
 
   @doc "动量切片 3（E3）：异步收集全集群当前存活角色的实时上下文（位置、速度、质量、胶囊），供 World 裁决爆发冲击波。"
-  def burst_candidates, do: Enum.reject(elem(all_contexts(), 0), &(&1[:kind] == :vehicle))
+  def burst_candidates(scope \\ :static),
+    do: Enum.reject(elem(all_contexts(scope), 0), &(&1[:kind] == :vehicle))
 
   @doc "冻结交付仅保留目标身份。野怪按身份内 Scene 与本地号路由，交同代 Runtime 接纳。"
   def deliver(hit) do

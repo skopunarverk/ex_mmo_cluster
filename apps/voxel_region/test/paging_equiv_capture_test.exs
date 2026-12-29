@@ -3,6 +3,7 @@ Code.require_file("../bench/paging_m0/equiv.ex", __DIR__)
 defmodule VoxelRegion.PagingEquivCaptureTest do
   @moduledoc "只测试：有限页采集的真实 File/World 读取、退休和诊断钩子生命周期；不证明完整迁移或性能。"
   use ExUnit.Case, async: false
+
   # 采集器属 M3 迁移基准工具，不在默认回归内：`mix test --include bench` 显式运行。
   @moduletag :bench
   alias VoxelRegion.{OverlayLog, Prefab, World}
@@ -16,12 +17,14 @@ defmodule VoxelRegion.PagingEquivCaptureTest do
     defdelegate world_dir(state), to: Source
     defdelegate generated(state), to: Source
     defdelegate read(state, level, region), to: Source
+
     def ensure(state, level, region) do
       if parent = :persistent_term.get({__MODULE__, state.root}, nil) do
         :persistent_term.erase({__MODULE__, state.root})
         send(parent, {:ensure_held, self()})
         receive do: (:continue -> :ok)
       end
+
       Source.ensure(state, level, region)
     end
   end
@@ -35,26 +38,57 @@ defmodule VoxelRegion.PagingEquivCaptureTest do
   end
 
   setup context do
-    root = Path.join(System.tmp_dir!(), "paging_capture_#{System.pid()}_#{System.unique_integer([:positive])}")
+    root =
+      Path.join(
+        System.tmp_dir!(),
+        "paging_capture_#{System.pid()}_#{System.unique_integer([:positive])}"
+      )
+
     File.mkdir_p!(Path.join(root, "prefabs"))
-    bytes = Prefab.encode(%{cells: [{{-1, 0, 0}, 11}, {{0, 0, 0}, 19}],
-      macro_cells: [], children: [], attachments: []})
+
+    bytes =
+      Prefab.encode(%{
+        cells: [{{-1, 0, 0}, 11}, {{0, 0, 0}, 19}],
+        macro_cells: [],
+        children: [],
+        attachments: []
+      })
+
     File.write!(Path.join(root, "prefabs/sample.vxpd"), bytes)
-    opts = [source: HeldSource, root: root, observer: self(), name: nil,
-      prefab_catalog_path: Path.join(root, "prefabs"), property_catalog_path: VoxelRegion.TestSupport.catalog(),
-      production_materials: [11, 19], log: OverlayLog.File]
-    world = unless context[:full_audit] do
-      world = start_supervised!({World, opts})
-      assert {:ok, _} = World.apply_edits(world, [{{1, 2, 3}, 19}, {{1281, 130, -125}, 11}])
-      assert :ok = World.compact(world)
-      stop_supervised!(World)
-      start_supervised!({World, opts})
-    end
+
+    opts = [
+      source: HeldSource,
+      root: root,
+      observer: self(),
+      name: nil,
+      prefab_catalog_path: Path.join(root, "prefabs"),
+      property_catalog_path: VoxelRegion.TestSupport.catalog(),
+      production_materials: [11, 19],
+      log: OverlayLog.File,
+      residency_idle_s: 0
+    ]
+
+    world =
+      unless context[:full_audit] do
+        world = start_supervised!({World, opts})
+        assert {:ok, _} = World.apply_edits(world, [{{1, 2, 3}, 19}, {{1281, 130, -125}, 11}])
+        assert :ok = World.compact(world)
+        stop_supervised!(World)
+        start_supervised!({World, opts})
+      end
+
     on_exit(fn ->
       :persistent_term.erase({HeldSource, root})
       File.rm_rf!(root)
     end)
-    %{world: world, opts: opts, root: root, path: Path.join(root, "capture.json"), prefab_id: :crypto.hash(:sha256, bytes)}
+
+    %{
+      world: world,
+      opts: opts,
+      root: root,
+      path: Path.join(root, "capture.json"),
+      prefab_id: :crypto.hash(:sha256, bytes)
+    }
   end
 
   @tag :full_audit
@@ -63,6 +97,7 @@ defmodule VoxelRegion.PagingEquivCaptureTest do
     alias VoxelRegion.Bench.FirstPublication, as: Gate
     assert %{content_version: 123, seq: 2} = Gate.await_held(5_000)
     assert OverlayLog.File.prefix(path) == nil
+
     # 写回闸不阻塞 World，也不停止接纳；错误切点不能释放正在等待的 publish。
     assert World.seq(world) == 2
     assert_raise RuntimeError, ~r/wrong_publication_identity/, fn -> Gate.release(123, 3) end
@@ -74,7 +109,10 @@ defmodule VoxelRegion.PagingEquivCaptureTest do
     assert [%{"granularity" => 2, "owner" => [1, 0]}] = a["coverage"]["expected_identities"]
     assert length(a["q5"]["properties"]) == 1
     assert "0,20,2,-2" in a["coverage"]["expected_regions"]
-    assert %{"published_seq" => 2, "seq" => 2} = PagingEquiv.await_published(2, 5, world) |> Jason.decode!()
+
+    assert %{"published_seq" => 2, "seq" => 2} =
+             PagingEquiv.await_published(2, 5, world) |> Jason.decode!()
+
     stop_supervised!(World)
     stop_supervised!(Gate)
     cold = start_supervised!({World, Keyword.put(opts, :log, OverlayLog.File)})
@@ -96,11 +134,16 @@ defmodule VoxelRegion.PagingEquivCaptureTest do
     alias VoxelRegion.Bench.FirstPublication, as: Gate
     assert %{seq: 2} = Gate.await_held(5_000)
     assert {:ok, 3} = World.apply_edit(world, {3, 2, 3}, 11)
+
     assert_raise RuntimeError, ~r/audit_hook_projection_failed/, fn ->
       PagingEquiv.capture_full(c.path, world, "A")
     end
+
     refute File.exists?(c.path)
-    assert %{"published_seq" => prefix} = PagingEquiv.await_published(2, 5, world) |> Jason.decode!()
+
+    assert %{"published_seq" => prefix} =
+             PagingEquiv.await_published(2, 5, world) |> Jason.decode!()
+
     assert prefix >= 2
     assert OverlayLog.File.prefix(path) >= 2
   end
@@ -110,9 +153,12 @@ defmodule VoxelRegion.PagingEquivCaptureTest do
     alias VoxelRegion.Bench.FirstPublication, as: Gate
     gate = start_supervised!(Supervisor.child_spec({Gate, timeout_ms: 20}, restart: :temporary))
     monitor = Process.monitor(gate)
-    publisher = Task.async(fn ->
-      assert_raise RuntimeError, ~r/publication_timeout/, fn -> Gate.hold(123, 2) end
-    end)
+
+    publisher =
+      Task.async(fn ->
+        assert_raise RuntimeError, ~r/publication_timeout/, fn -> Gate.hold(123, 2) end
+      end)
+
     assert_receive {:DOWN, ^monitor, :process, ^gate, :publication_timeout}, 5_000
     Task.await(publisher, 5_000)
   end
@@ -123,16 +169,44 @@ defmodule VoxelRegion.PagingEquivCaptureTest do
     alias VoxelRegion.TestSupport.WorldClock
     clock = start_supervised!({WorldClock, 0})
     catalog = Path.join(c.root, "static-liquid.json")
-    data = VoxelRegion.TestSupport.catalog() |> File.read!() |> Jason.decode!()
-      |> Map.put("liquid", %{"step_seconds" => 0.2, "gravity_units_per_step" => 524_288,
-        "side_units_per_step" => 131_072, "side_threshold_units" => 0})
+
+    data =
+      VoxelRegion.TestSupport.catalog()
+      |> File.read!()
+      |> Jason.decode!()
+      |> Map.put("liquid", %{
+        "step_seconds" => 0.2,
+        "gravity_units_per_step" => 2_097_152,
+        "side_units_per_step" => 131_072,
+        "side_threshold_units" => 0
+      })
+
     File.write!(catalog, Jason.encode!(data))
-    opts = Keyword.merge(c.opts, property_catalog_path: catalog, clock: {WorldClock, clock},
-      liquid_bounds: {{0, 0, 0}, {3, 3, 3}})
+    bounds = {{1, 0, 1}, {2, 2, 2}}
+
+    opts =
+      Keyword.merge(c.opts,
+        # 这次审计采集单页回执；预算小于一份载荷，确保初始化后仍观测冷页路径。
+        payload_cache_bytes: 1,
+        property_catalog_path: catalog,
+        clock: {WorldClock, clock},
+        production_materials: [11, 19, 21],
+        liquid_bounds: bounds
+      )
+
     source = start_supervised!({World, opts})
+    :ok = VoxelRegion.TestSupport.activate_simulation(source, bounds)
     assert :ok = World.compact(source)
-    # 普通编辑会唤醒液体候选；没有水的候选在正常到期步里清空，仍是真实持久提交。
-    assert {:ok, 1} = World.apply_edit(source, {1, 1, 1}, 19)
+
+    # 干燥地形不再唤醒液体。上格放入一整格水，首个到期步落到底部后无侧向出口。
+    supply = Path.join(c.root, "water.json")
+
+    File.write!(
+      supply,
+      Jason.encode!(%{classification: "Test-only", deposits: [%{macro: [1, 1, 1], material: 21}]})
+    )
+
+    assert {:ok, 1} = World.liquid_experiment(source, supply)
     assert World.liquid_activity(source).active_cells > 0
     original_log = Path.join(c.root, "overlay.log")
     assert OverlayLog.File.prefix(original_log) == 0
@@ -141,46 +215,74 @@ defmodule VoxelRegion.PagingEquivCaptureTest do
     migrated_root = Path.join(c.root, "static-cut")
     File.mkdir!(migrated_root)
     File.cp!(original_log, Path.join(migrated_root, "overlay.log"))
-    start_supervised!({VoxelRegion.Bench.FirstPublication, backend: OverlayLog.File, timeout_ms: 30_000})
+
+    start_supervised!(
+      {VoxelRegion.Bench.FirstPublication, backend: OverlayLog.File, timeout_ms: 30_000}
+    )
+
     opts = Keyword.merge(opts, root: migrated_root, log: VoxelRegion.Bench.FirstPublicationLog)
     world = start_supervised!({World, opts})
     assert %{seq: 1} = VoxelRegion.Bench.FirstPublication.await_held(5_000)
+    :ok = VoxelRegion.TestSupport.activate_simulation(world, bounds)
     assert World.liquid_activity(world).active_cells > 0
     a_path = Path.join(c.root, "static-A.json")
+
     # 采集者自己持有待发布请求，不能再创建会提前独立超时的linked caller。
     compact_hook = make_ref()
+
     hook = fn parent, event, _name ->
       case event do
-        {:in, {:"$gen_call", {caller, _}, :compact}} -> send(parent, {:compact_caller, caller})
-        {:in, {:"$gen_call", {caller, _}, {:page_request, _, :compact}}} -> send(parent, {:compact_caller, caller})
-        _ -> :ok
+        {:in, {:"$gen_call", {caller, _}, :compact}} ->
+          send(parent, {:compact_caller, caller})
+
+        {:in, {:"$gen_call", {caller, _}, {:page_request, _, :compact}}} ->
+          send(parent, {:compact_caller, caller})
+
+        _ ->
+          :ok
       end
+
       parent
     end
+
     :ok = :sys.install(world, {compact_hook, hook, self()})
     capture = Task.async(fn -> PagingEquiv.capture_static(a_path, world, "A") end)
+
     try do
       assert WorldClock.advance(clock, 200) == 200
+      assert World.liquid_activity(world).active_cells > 0
+      assert WorldClock.advance(clock, 200) == 400
       Task.await(capture, 15_000)
       assert_receive {:compact_caller, caller}
       assert caller == capture.pid
     after
       :sys.remove(world, compact_hook)
     end
+
     a = Jason.decode!(File.read!(a_path))
-    assert a["seq"] == 2
+    assert a["seq"] == 3
     assert a["coverage"]["published_start"] == 1
-    assert %{"complete" => true, "initial_cut" => 1, "selected_cut" => 2,
-      "readiness" => %{"complete" => true, "liquid_active_cells" => 0, "liquid_due_ms" => nil}} =
-      a["coverage"]["initialization"]
-    assert OverlayLog.File.prefix(Path.join(migrated_root, "overlay.log")) == 2
+
+    assert %{
+             "complete" => true,
+             "initial_cut" => 1,
+             "selected_cut" => 3,
+             "readiness" => %{
+               "complete" => true,
+               "liquid_active_cells" => 0,
+               "liquid_due_ms" => nil
+             }
+           } =
+             a["coverage"]["initialization"]
+
+    assert OverlayLog.File.prefix(Path.join(migrated_root, "overlay.log")) == 3
     stop_supervised!(World)
     stop_supervised!(VoxelRegion.Bench.FirstPublication)
     cold = start_supervised!({World, Keyword.put(opts, :log, OverlayLog.File)})
     b_path = Path.join(c.root, "static-B.json")
     PagingEquiv.capture_static(b_path, cold, "B")
     b = Jason.decode!(File.read!(b_path))
-    assert b["seq"] == 2
+    assert b["seq"] == 3
     assert b["digests"] == a["digests"]
     assert b["reads"] == a["reads"]
     assert b["q5"] == a["q5"]
@@ -199,7 +301,11 @@ defmodule VoxelRegion.PagingEquivCaptureTest do
     File.mkdir!(migrated_root)
     path = Path.join(migrated_root, "overlay.log")
     File.cp!(original_log, path)
-    start_supervised!({VoxelRegion.Bench.FirstPublication, backend: OverlayLog.File, timeout_ms: 30_000})
+
+    start_supervised!(
+      {VoxelRegion.Bench.FirstPublication, backend: OverlayLog.File, timeout_ms: 30_000}
+    )
+
     opts = Keyword.merge(c.opts, root: migrated_root, log: VoxelRegion.Bench.FirstPublicationLog)
     {start_supervised!({World, opts}), opts, path}
   end
@@ -208,6 +314,7 @@ defmodule VoxelRegion.PagingEquivCaptureTest do
     assert_raise ArgumentError, ~r/full_world_q5_capture_unavailable/, fn ->
       PagingEquiv.capture(c.path, 30)
     end
+
     refute File.exists?(c.path)
   end
 
@@ -220,6 +327,7 @@ defmodule VoxelRegion.PagingEquivCaptureTest do
     assert Map.keys(result["pages"]) |> Enum.sort() == result["coverage"]["expected_regions"]
     assert result["coverage"]["start_seq"] == result["coverage"]["end_seq"]
     assert map_size(result["global_digests"]) == 16
+
     for page <- Map.values(result["pages"]) do
       assert map_size(page["digests"]) == 13
       assert page["digests"]["region_bases"] =~ ~r/^1:/
@@ -227,6 +335,7 @@ defmodule VoxelRegion.PagingEquivCaptureTest do
       assert page["seq"] == result["coverage"]["start_seq"]
       assert page["payload_seq"] <= page["seq"]
     end
+
     assert World.stats(c.world).resident_pages == 0
     assert World.residency_status(c.world).retired_pages > 0
     refute Map.has_key?(result, "coverage_complete_world")
@@ -235,11 +344,14 @@ defmodule VoxelRegion.PagingEquivCaptureTest do
   test "自己的钩子完成和清理后，预先安装的另一钩子继续工作", c do
     parent = self()
     other = make_ref()
+
     hook = fn state, event, _ ->
       if match?({:out, _, _, _}, event), do: send(parent, :other_hook)
       state
     end
+
     :ok = :sys.install(c.world, {other, hook, nil})
+
     try do
       PagingEquiv.capture_regions(c.path, c.world, [{0, {0, 0, 0}}])
       drain_other()
@@ -252,22 +364,27 @@ defmodule VoxelRegion.PagingEquivCaptureTest do
 
   test "hook投影异常显式失败且不输出状态或成功文件", c do
     world = start_supervised!({InvalidWorld, []})
+
     assert_raise RuntimeError, ~r/audit_hook_projection_failed: Elixir.KeyError/, fn ->
       PagingEquiv.capture_regions(c.path, world, [{0, {0, 0, 0}}])
     end
+
     assert GenServer.call(world, {:page_request, make_ref(), :seq}) == 7
     refute File.exists?(c.path)
   end
 
   test "正常prepare期间另笔公开编辑使seq变化，本轮明确失败", c do
     :persistent_term.put({HeldSource, c.root}, self())
-    capture = Task.async(fn ->
-      try do
-        PagingEquiv.capture_regions(c.path, c.world, [{0, {30, 3, -3}}])
-      rescue
-        error -> Exception.message(error)
-      end
-    end)
+
+    capture =
+      Task.async(fn ->
+        try do
+          PagingEquiv.capture_regions(c.path, c.world, [{0, {30, 3, -3}}])
+        rescue
+          error -> Exception.message(error)
+        end
+      end)
+
     assert_receive {:ensure_held, source}, 5_000
     assert {:ok, _} = World.apply_edits(c.world, [{{1282, 130, -125}, 19}])
     send(source, :continue)
@@ -279,6 +396,7 @@ defmodule VoxelRegion.PagingEquivCaptureTest do
     assert_raise ArgumentError, ~r/duplicate_audit_region/, fn ->
       PagingEquiv.capture_regions(c.path, c.world, [{0, {0, 0, 0}}, {0, {0, 0, 0}}])
     end
+
     refute File.exists?(c.path)
   end
 
@@ -291,13 +409,25 @@ defmodule VoxelRegion.PagingEquivCaptureTest do
     assert pages["0,0,0,0"]["digests"]["refined"] =~ ~r/^1:/
     assert pages["0,1,0,0"]["digests"]["refined"] =~ ~r/^1:/
     assert pages["0,0,0,0"]["q5"]["properties"] == []
-    assert [%{"identity" => %{"granularity" => 2, "owner" => owner}, "property" => property,
-      "representative_witness" => witness}] =
-      pages["0,1,0,0"]["q5"]["properties"]
+
+    assert [
+             %{
+               "identity" => %{"granularity" => 2, "owner" => owner},
+               "property" => property,
+               "representative_witness" => witness
+             }
+           ] =
+             pages["0,1,0,0"]["q5"]["properties"]
+
     assert length(property["observation_cells"]) == 2
+
     # 两格位置和材料来自setup手算样本，见证必须来自真实占用而非复制观察行。
-    assert %{"schema" => "canonical_g2_point_v1", "content_version" => 123,
-      "target" => %{"granularity" => 2, "owner" => ^owner}} = witness
+    assert %{
+             "schema" => "canonical_g2_point_v1",
+             "content_version" => 123,
+             "target" => %{"granularity" => 2, "owner" => ^owner}
+           } = witness
+
     expected_material = Map.fetch!(%{[511, 8, 8] => 11, [512, 8, 8] => 19}, property["micro"])
     assert witness["target"]["micro"] == property["micro"]
     assert witness["target"]["material"] == expected_material
@@ -313,14 +443,22 @@ defmodule VoxelRegion.PagingEquivCaptureTest do
   test "真实File冷页base摘要采用规范载荷而非内部struct字段", c do
     alias MmoContracts.Voxel.Payload
     key = {0, {0, 0, 0}}
+
     # 该独立页只有setup的单个宏格编辑，compact后的base与公共完整地形相同。
     payload = VoxelRegion.TestSupport.payload(c.world, 0, {0, 0, 0})
     bytes = Payload.encode(payload, %{}, 0, 123)
     <<hash::128>> = :crypto.hash(:md5, :erlang.term_to_binary({key, bytes}, [:deterministic]))
-    PagingEquiv.capture_regions(c.path, c.world, [key])
+
+    # 前面的公开读取已预热载荷缓存，重开文件世界让采集器取到真实冷页。
+    stop_supervised!(World)
+    cold = start_supervised!({World, c.opts})
+    PagingEquiv.capture_regions(c.path, cold, [key])
     page = Jason.decode!(File.read!(c.path))["pages"]["0,0,0,0"]
     assert page["digests"]["region_bases"] == "1:#{Integer.to_string(hash, 16)}"
-    changed = Payload.encode(payload, %{{1, 2, 3} => {11, MmoContracts.Voxel.Skins.uniform(11)}}, 0, 123)
+
+    changed =
+      Payload.encode(payload, %{{1, 2, 3} => {11, MmoContracts.Voxel.Skins.uniform(11)}}, 0, 123)
+
     refute changed == bytes
   end
 
@@ -328,18 +466,57 @@ defmodule VoxelRegion.PagingEquivCaptureTest do
     id = make_ref()
     from = {self(), make_ref()}
     debug = %{id: id, caller: self(), mode: :fence, from: nil}
-    armed = PagingEquiv.audit_hook(debug, {:in, {:"$gen_call", from, {:page_request, make_ref(), :seq}}}, :fixture)
-    state = Map.new([:material_balances, :caster_energy, :material_supplies, :craft_ledger,
-      :food_ledger, :food_receipts, :beacons, :beacon_attunements, :phase_inventory], &{&1, %{}})
-      |> Map.merge(%{seq: 7, cv: 123, page_store: %{published: 7}, thermal: nil,
-        thermal_run: nil, protection: %{regions: %{}}, attachment_serial: 0,
-        material_units_per_micro: 1, interaction_history: [], interaction_floor: 0,
-        sentinel: List.duplicate(:never_send_state, 10_000)})
-    assert PagingEquiv.audit_hook(armed, {:out, 7, {self(), make_ref()}, state}, :fixture) == armed
+
+    armed =
+      PagingEquiv.audit_hook(
+        debug,
+        {:in, {:"$gen_call", from, {:page_request, make_ref(), :seq}}},
+        :fixture
+      )
+
+    state =
+      Map.new(
+        [
+          :material_balances,
+          :caster_energy,
+          :material_supplies,
+          :craft_ledger,
+          :food_ledger,
+          :food_receipts,
+          :beacons,
+          :beacon_attunements,
+          :phase_inventory
+        ],
+        &{&1, %{}}
+      )
+      |> Map.merge(%{
+        seq: 7,
+        cv: 123,
+        page_store: %{published: 7},
+        thermal: nil,
+        thermal_run: nil,
+        protection: %{regions: %{}},
+        attachment_serial: 0,
+        material_units_per_micro: 1,
+        interaction_history: [],
+        interaction_floor: 0,
+        sentinel: List.duplicate(:never_send_state, 10_000)
+      })
+
+    assert PagingEquiv.audit_hook(armed, {:out, 7, {self(), make_ref()}, state}, :fixture) ==
+             armed
+
     refute_receive {^id, _}, 0
     assert :done = PagingEquiv.audit_hook(armed, {:out, 7, from, state}, :fixture)
     assert_receive {^id, {:ok, summary}}
-    assert Map.keys(summary) |> Enum.sort() == [:content_version, :global_digests, :published, :seq]
+
+    assert Map.keys(summary) |> Enum.sort() == [
+             :content_version,
+             :global_digests,
+             :published,
+             :seq
+           ]
+
     assert :erlang.external_size(summary) < 1_000
     refute Map.has_key?(armed, :state)
   end

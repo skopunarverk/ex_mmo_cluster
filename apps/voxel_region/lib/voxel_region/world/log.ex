@@ -199,6 +199,22 @@ defmodule VoxelRegion.World.Log do
     }
   end
 
+  # 仅首次初始化空库时写入一笔完整城市后像。后续冷启动一律走已有日志或页前缀。
+  @doc "恢复完整日志，首次开启城市时从该城市的版本化微格包初始化。"
+  def replay_log(%{source: VoxelRegion.CityBundleStore, log: {backend, handle}} = state) do
+    case backend.replay(handle) do
+      [] ->
+        {:ok, txn} = VoxelRegion.CityBundleStore.initial_transaction(state.source_state)
+        txn = Map.put(txn, :material_units_per_micro, Damage.material_units(state.properties))
+        next = replay_txns(state, [txn])
+        :ok = backend.append(handle, txn)
+        next
+
+      txns ->
+        replay_txns(state, txns)
+    end
+  end
+
   def replay_log(%{log: {backend, handle}} = state),
     do: replay_txns(state, backend.replay(handle))
 

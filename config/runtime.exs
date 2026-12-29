@@ -422,3 +422,36 @@ if config_env() == :prod do
 end
 
 config :voxel_region, :prefab_catalog_path, System.get_env("VOXIM_PREFAB_CATALOG_PATH")
+
+# 单监听共享 Hello，所有常驻城市继承部署主场景的移动参数。
+if dir = System.get_env("VOXIM_ORTUTOL_ROOT") do
+  movement =
+    System.fetch_env!("VOXIM_M1_CONFIG")
+    |> SceneServer.Movement.Scene.load_config!()
+    |> Map.fetch!(:profile)
+
+  city = %{
+    bundle_dir: dir,
+    fine32_path: System.get_env("VOXIM_ORTUTOL_FINE32_PATH", Path.join(dir, "fine32.vxf32")),
+    display_name: "奥尔图托尔",
+    subtitle: "测试更精细体素风格（1/32m）· 王都海港",
+    badge: "精细风格测试"
+  }
+
+  config :world_server,
+         :city_prefab_catalog_path,
+         System.get_env("VOXIM_CITY_PREFAB_CATALOG_PATH")
+
+  config :world_server, :parallel_worlds, [
+    %{
+      scene_id: String.to_integer(System.get_env("VOXIM_ORTUTOL_SCENE_ID", "100")),
+      world_id: "ortutol",
+      movement_profile: movement,
+      template: {:city_bundle, city}
+    }
+  ]
+end
+
+if dir = System.get_env("VOXIM_WORLD_INSTANCES_DIR") do
+  config :world_server, :world_instances_dir, dir
+end

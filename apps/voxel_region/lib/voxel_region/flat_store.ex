@@ -184,7 +184,13 @@ defmodule VoxelRegion.FlatStore do
   @doc "查询单格世界坐标 `(wx, wy, wz)` 在 L0 广场模板下的权威材质 ID（纯函数，供测试与外部检验）。"
   @spec cell_material(integer(), integer(), integer(), pos_integer(), pos_integer()) ::
           non_neg_integer()
-  def cell_material(wx, wy, wz, half_m \\ div(@default_size_m, 2), floor_depth_m \\ @default_floor_depth_m) do
+  def cell_material(
+        wx,
+        wy,
+        wz,
+        half_m \\ div(@default_size_m, 2),
+        floor_depth_m \\ @default_floor_depth_m
+      ) do
     cond do
       wy >= 0 or wy < -floor_depth_m ->
         @mat_air
@@ -224,7 +230,7 @@ defmodule VoxelRegion.FlatStore do
 
       # 2. 严格位于地表以下纯石块体内部 → 全石块
       x0 >= -half_m and x1 <= half_m and z0 >= -half_m and z1 <= half_m and
-          y0 >= -depth and y1 <= -1 ->
+        y0 >= -depth and y1 <= -1 ->
         {@mat_stone, @stone_skins}
 
       # 3. 水平方向严格落入广场内部且表面材质完全一致 → 4 条垂直柱完全相同，O(level) 精确归约
@@ -325,7 +331,8 @@ defmodule VoxelRegion.FlatStore do
           {[air_plane | planes_acc], rec_acc, ext_acc}
         else
           {rows_rev, rec_acc, ext_acc} =
-            Enum.reduce(0..(@extent - 1), {[], rec_acc, ext_acc}, fn ly, {rows_acc, r_acc, e_acc} ->
+            Enum.reduce(0..(@extent - 1), {[], rec_acc, ext_acc}, fn ly,
+                                                                     {rows_acc, r_acc, e_acc} ->
               cy = base_cy + ly
               y0 = cy * step
 
@@ -374,8 +381,8 @@ defmodule VoxelRegion.FlatStore do
     children =
       for oct <- 0..7 do
         ox = oct &&& 1
-        oy = (oct >>> 1) &&& 1
-        oz = (oct >>> 2) &&& 1
+        oy = oct >>> 1 &&& 1
+        oz = oct >>> 2 &&& 1
         reduced_cell(level - 1, cx * 2 + ox, cy * 2 + oy, cz * 2 + oz, half_m, depth)
       end
 
@@ -433,7 +440,7 @@ defmodule VoxelRegion.FlatStore do
 
       # 3. 严格避开草地边框、台基、灯柱，且不跨越任何 16m 石砖分格线（x mod 16 == 0 或 z mod 16 == 0）
       x0 >= -half + 8 and x1 <= half - 8 and z0 >= -half + 8 and z1 <= half - 8 and
-          no_grid_line?(x0, x1) and no_grid_line?(z0, z1) ->
+        no_grid_line?(x0, x1) and no_grid_line?(z0, z1) ->
         {:ok, @mat_limestone}
 
       true ->
@@ -476,7 +483,8 @@ defmodule VoxelRegion.FlatStore do
     end
   end
 
-  defp uniform_air_payload(level, region, cv) do
+  @doc "有界存储在显式边界外共用的全空气载荷。"
+  def uniform_air_payload(level, region, cv) do
     Codec.encode_payload(level, region, 0, cv, uniform_air_body())
   end
 

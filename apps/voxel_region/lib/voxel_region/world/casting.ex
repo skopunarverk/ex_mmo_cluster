@@ -588,6 +588,7 @@ defmodule VoxelRegion.World.Casting do
   defp lookup_track_target(state, from, actor, request, id, life) do
     world = self()
     backend = state.projectile_backend
+    scope = VoxelRegion.World.Projectiles.scope(state)
 
     if backend do
       {:ok, _} =
@@ -599,7 +600,7 @@ defmodule VoxelRegion.World.Casting do
 
           result =
             try do
-              backend.track_target(world, actor, id, life)
+              backend.track_target(world, actor, id, life, scope)
             catch
               kind, reason ->
                 Logger.error("track_lookup_failed target=#{id} reason=#{inspect({kind, reason})}")

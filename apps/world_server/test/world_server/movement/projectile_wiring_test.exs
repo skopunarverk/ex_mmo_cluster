@@ -235,6 +235,8 @@ defmodule WorldServer.Movement.ProjectileWiringTest do
     })
 
     candidates = Projectile.burst_candidates()
+    # 城市路由摘除后，同坐标青岚目标也不能被城市冲击波选中。
+    assert Projectile.burst_candidates({"city", self()}) == []
     assert Enum.map(candidates, & &1.id) == [31]
   end
 

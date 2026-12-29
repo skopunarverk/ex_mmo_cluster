@@ -21,6 +21,40 @@ defmodule WorldServer.WorldManagerTest do
       do: send(pid, {:sink_close, identity, reason})
   end
 
+  defmodule CatalogScene do
+    use GenServer
+
+    def start_link(count), do: GenServer.start_link(__MODULE__, count)
+    @impl true
+    def init(count), do: {:ok, count}
+    @impl true
+    def handle_call(:observe, _, count),
+      do: {:reply, %{initialized: true, failure: nil, character_count: count}, count}
+  end
+
+  test "青岚目录汇总全部静态分片，主场景决定在线状态" do
+    main = Application.fetch_env!(:auth_server, :voxel_scene_id)
+    west = start_supervised!({CatalogScene, 3})
+    east = start_supervised!({CatalogScene, 5}, id: :east)
+    routes = %{main => %{scene_ref: west}, (main + 1) => %{scene_ref: east}}
+    Application.put_env(:world_server, :movement_routes, routes)
+
+    assert [
+             %{
+               world_id: "main",
+               name: "青岚",
+               subtitle: "星泉大陆 · 正式主世界",
+               badge: "主世界",
+               online_players: 8,
+               status: "online"
+             }
+             | _
+           ] = WorldManager.catalog_entries()
+
+    Application.put_env(:world_server, :movement_routes, Map.delete(routes, main))
+    assert [%{status: "offline", online_players: 5} | _] = WorldManager.catalog_entries()
+  end
+
   setup do
     # WorldRegistry 依赖 VoxelRegion.WorldRegistry.Registry 与 VoxelRegion.WorldSupervisor
     if Process.whereis(VoxelRegion.WorldRegistry.Registry) == nil do
@@ -401,6 +435,106 @@ defmodule WorldServer.WorldManagerTest do
     assert {:ok, obs} = WorldManager.observe_world(inf_manager, world_id)
     assert obs.world_id == world_id
     assert :ok = WorldManager.stop_instance(inf_manager, world_id)
+  end
+
+  test "配置的常驻城市启动后由同一个 Registry 和路由发布，重启保持微格与提交序号", c do
+    MmoTest.Database.start!()
+    alias VoxelRegion.{FlatStore, FileStore}
+    alias MmoContracts.Voxel.Payload
+    root = c.tmp_dir
+    version = System.unique_integer([:positive])
+    hex = FileStore.hex(version)
+    for l <- 0..5, do: File.mkdir_p!(Path.join([root, hex, "L#{l}"]))
+    {:ok, store} = FlatStore.open(root: root, size_m: 32, content_version: version)
+
+    for level <- 0..5, x <- -1..0, y <- -1..0, z <- -1..0 do
+      region = {x, y, z}
+      {:ok, b, _} = FlatStore.read(store, level, region)
+      File.write!(FileStore.path(root, version, level, region), b)
+    end
+
+    {:ok, bytes, _} = FlatStore.read(store, 0, {0, 0, 0})
+    {:ok, p} = Payload.decode(bytes)
+    owner = {1, 1}
+
+    instance = %{
+      anchor: {80, 0, 80},
+      orientation: 0,
+      definition_id: :crypto.hash(:sha256, "city")
+    }
+
+    index = Payload.cell_index({11, 1, 11})
+
+    b =
+      Payload.encode(
+        %{p | refined: %{index => %{0 => {48, owner}}}, instances: %{owner => instance}},
+        %{},
+        1,
+        version
+      )
+
+    data = <<byte_size(b)::32, b::binary>>
+    File.write!(Path.join([root, hex, "initial.vxr"]), data)
+
+    File.write!(
+      Path.join(root, "bundle.json"),
+      Jason.encode!(%{
+        version: hex,
+        initial_sha256: Base.encode16(:crypto.hash(:sha256, data), case: :lower)
+      })
+    )
+
+    File.write!(
+      Path.join(root, "scene-city.json"),
+      Jason.encode!(WorldManager.build_flat_scene_config(32))
+    )
+
+    spec = %{
+      world_id: "city",
+      scene_id: 100,
+      template:
+        {:city_bundle,
+         %{bundle_dir: root, fine32_path: nil, display_name: "城市", subtitle: "海港", badge: "港"}}
+    }
+
+    # 主世界目录可能依赖自己的运行时定义。城市只接纳独立的官方目录。
+    original = Application.get_env(:voxel_region, :prefab_catalog_path)
+    properties = Application.get_env(:voxel_region, :property_catalog_path)
+    prior = Application.get_env(:world_server, :city_prefab_catalog_path)
+    Application.put_env(:voxel_region, :prefab_catalog_path, Path.join(root, "main_only"))
+    official = Path.expand("../../../../deploy/gameplay/qinglan/prefabs", __DIR__)
+    catalog = Path.join(Path.dirname(official), "properties.json")
+    Application.put_env(:voxel_region, :property_catalog_path, catalog)
+    Application.put_env(:world_server, :city_prefab_catalog_path, official)
+
+    on_exit(fn ->
+      Application.put_env(:voxel_region, :prefab_catalog_path, original)
+      Application.put_env(:voxel_region, :property_catalog_path, properties)
+      Application.put_env(:world_server, :city_prefab_catalog_path, prior)
+    end)
+
+    for _ <- 1..2 do
+      manager =
+        start_supervised!(
+          {WorldManager,
+           name: nil,
+           base_dir: root,
+           scene_supervisor: c.scene_sup,
+           parallel_worlds: [spec],
+           route_table: :city_test_routes},
+          id: :city_manager
+        )
+
+      assert {:ok, %{scene_id: 100, seq: 1, world_pid: world}} =
+               WorldManager.observe_world(manager, "city")
+
+      assert [%{publisher: 0} | _] = World.published_prefab_metadata(world)
+      assert {:ok, ^world} = WorldRegistry.fetch("city")
+      assert {:ok, %{world_ref: ^world}} = WorldManager.lookup_route(100, :city_test_routes)
+      assert {:ok, _} = World.instance_cells(world, owner)
+      assert :ok = stop_supervised(:city_manager)
+      assert :error = WorldManager.lookup_route(100, :city_test_routes)
+    end
   end
 
   defp wait_until(fun, timeout_ms \\ 1_500) do

@@ -47,7 +47,7 @@ defmodule VoxelRegion.MagicInfoWaveWorldTest do
     end
 
     @doc "在候选调用处记录已落账的结构终止事务，返回空候选。"
-    def burst_candidates do
+    def burst_candidates(:static) do
       [{:probe, pid, path}] = :ets.lookup(__MODULE__, :probe)
 
       # 在候选调用处取证，不能等 World 回应后才检查落账。

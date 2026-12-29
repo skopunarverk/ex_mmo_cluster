@@ -87,6 +87,14 @@ defmodule MmoContracts.WorldProfile do
   @type template ::
           {:generated, map()}
           | {:flat, %{size_m: pos_integer()}}
+          | {:city_bundle,
+             %{
+               bundle_dir: String.t(),
+               fine32_path: String.t() | nil,
+               display_name: String.t(),
+               subtitle: String.t(),
+               badge: String.t()
+             }}
           | {:snapshot, String.t()}
           | {:slice_from, String.t(), box3i()}
 
@@ -440,6 +448,24 @@ defmodule MmoContracts.WorldProfile do
        else: {:error, :invalid_template}
   end
 
+  defp validate_template(
+         {:city_bundle,
+          %{bundle_dir: dir, fine32_path: path, display_name: name, subtitle: sub, badge: badge} =
+            city}
+       )
+       when map_size(city) == 5 do
+    if Enum.all?(
+         [name, sub, badge],
+         &(is_binary(&1) and String.valid?(&1) and String.trim(&1) != "")
+       ) and
+         valid_path?(dir) and File.dir?(dir) and
+         (is_nil(path) or (valid_path?(path) and File.regular?(path))) do
+      :ok
+    else
+      {:error, :invalid_template}
+    end
+  end
+
   defp validate_template({:snapshot, path})
        when is_binary(path) and byte_size(path) > 0 do
     if String.valid?(path) and not String.contains?(path, "\0"),
@@ -458,6 +484,11 @@ defmodule MmoContracts.WorldProfile do
   end
 
   defp validate_template(_), do: {:error, :invalid_template}
+
+  defp valid_path?(path) do
+    is_binary(path) and String.valid?(path) and not String.contains?(path, ["\0", "\\"]) and
+      ".." not in Path.split(path)
+  end
 
   defp validate_modules(modules) when is_map(modules) do
     with :ok <- validate_keys(modules, @module_keys, :modules),
@@ -612,6 +643,7 @@ defmodule MmoContracts.WorldProfile do
   # ---- 跨段依赖与安全红线校验
 
   defp validate_cross_section_invariants(%__MODULE__{
+         kind: kind,
          template: template,
          modules: modules,
          isolation: isolation,
@@ -619,6 +651,11 @@ defmodule MmoContracts.WorldProfile do
          quota: quota
        }) do
     cond do
+      match?({:city_bundle, _}, template) and
+          (kind != :mmo or isolation.storage_mode != :persistent or
+             isolation.account_isolation != :shared_mmo or quota.idle_ttl_s != :infinity) ->
+        {:error, :invalid_city_profile}
+
       modules.magic and not modules.thermal ->
         {:error, {:missing_dependency, :magic, :thermal}}
 

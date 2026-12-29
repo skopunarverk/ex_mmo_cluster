@@ -24,7 +24,7 @@ defmodule VoxelRegion.ThermalFireBenchmarkTest do
   BENCH_PROFILE=<s> runs eprof on the World for 10 simulated seconds from that time (diagnosis only).
   BENCH_CHECKPOINT_OUT=<path> exports one immutable World checkpoint after the measured window for storage diagnosis.
   The measurement includes separate 20 ms single-in-flight World.seq latency probes and 100 ms World/worker/VM
-  memory samples. Async checkpoint work and World freeze/persist/apply/GC are reported separately.
+  memory samples. 分页存储按已发布的 voxel_page_cut 计时，端到端延迟与历史检查点各阶段工作量分开报告。
   BENCH_HEAP=0 skips the optional expensive post-window field-size breakdown; its default remains enabled.
 
   `MMO_DB_PORT=5433 mix test --no-start --only benchmark test/thermal_fire_benchmark_test.exs` in apps/voxel_region.
@@ -47,14 +47,23 @@ defmodule VoxelRegion.ThermalFireBenchmarkTest do
     @moduledoc "Test-only logger handler: forwards the World's own thermal timing lines to the benchmark."
     def log(%{msg: {:string, text}} = event, %{config: %{pid: pid} = config}) do
       text = IO.chardata_to_string(text)
-      if String.starts_with?(text, ["voxel_thermal", "voxel_macro_stages", "voxel_checkpoint", "voxel_select_region",
-          "voxel_region_afterimage"]) do
+
+      if String.starts_with?(text, [
+           "voxel_thermal",
+           "voxel_macro_stages",
+           "voxel_checkpoint",
+           "voxel_page_cut",
+           "voxel_select_region",
+           "voxel_region_afterimage"
+         ]) do
         send(pid, {:bench, text, System.monotonic_time(:microsecond)})
+
         case {config[:memory_probe], get_in(event, [:meta, :checkpoint_worker])} do
           {probe, worker} when is_pid(probe) and is_pid(worker) -> send(probe, {:worker, worker})
           _ -> :ok
         end
       end
+
       :ok
     end
 
@@ -62,14 +71,28 @@ defmodule VoxelRegion.ThermalFireBenchmarkTest do
   end
 
   # rad-loop-04 (Voxim Saved/Gameplay/emergent-loop-20260923/rad-loop-04): probe cells before -> after.
-  @gathered [{71, 419, -517}, {71, 420, -517}, {71, 421, -517}, {67, 418, -519}, {66, 418, -519}, {67, 419, -520},
-             {66, 417, -518}, {66, 419, -520}, {67, 417, -519}, {78, 413, -534}, {78, 412, -534}]
+  @gathered [
+    {71, 419, -517},
+    {71, 420, -517},
+    {71, 421, -517},
+    {67, 418, -519},
+    {66, 418, -519},
+    {67, 419, -520},
+    {66, 417, -518},
+    {66, 419, -520},
+    {67, 417, -519},
+    {78, 413, -534},
+    {78, 412, -534}
+  ]
   @base for x <- 66..67, z <- -514..-512, do: {x, 415, z}
   @host {67, 416, -514}
   @placed_wood [{67, 416, -513}, @host]
 
   defp house_cells({ox, oy, oz}) do
-    for x <- 0..6, y <- 1..4, z <- 0..6, x in [0, 6] or z in [0, 6] or y == 4,
+    for x <- 0..6,
+        y <- 1..4,
+        z <- 0..6,
+        x in [0, 6] or z in [0, 6] or y == 4,
         {x, y, z} not in [{3, 1, 0}, {3, 2, 0}, {6, 2, 3}],
         do: {ox + x, oy + y, oz + z}
   end
@@ -98,48 +121,125 @@ defmodule VoxelRegion.ThermalFireBenchmarkTest do
     File.cp!(Path.join([@fixtures, "combustion", @digest <> ".json"]), catalog)
     env = Path.join(c.root, "environment.json")
     File.cp!(Path.join([@fixtures, "combustion", "environment-radiation.json"]), env)
+
     # The world's overlay log lives in the per-VM test database; nothing is replayed from an earlier run.
     :ok = DataService.Voxel.OverlayLogStore.reset()
 
     manifest = Path.join([@fixtures, "benchmark", "worldgen-manifest.json"])
+
     # Edits reduce into L1..L5: bake (kernel output, as the server's ready gate does) the coarse regions over the scenes.
     {:ok, generated} = VoxelRegion.GeneratedStore.open(root: store, manifest_path: manifest)
+
     # The server's ready gate also writes the L1..L5 column-bounds index (`VoxelRegion.Bake`); without it every
     # coarse read recomputes column bounds (seconds at L5), which a deployed World never does.
-    generated = if generated.index, do: generated, else: VoxelRegion.GeneratedStore.write_index(%{generated | index:
-      %{extent: generated.extent, bounds: for(level <- 1..5, column <- VoxelRegion.GeneratedStore.columns(generated, level),
-        do: {level, column}) |> Task.async_stream(fn {level, {rx, rz}} -> {{level, rx, rz},
-          VoxelRegion.Native.column_bounds(level, {rx, rz}, generated.config)} end, timeout: :infinity, ordered: false)
-        |> Map.new(fn {:ok, entry} -> entry end)}})
-    for level <- 1..5, {rx, ry, rz} <- scene_regions(level), dx <- -1..1, dy <- -1..1, dz <- -1..1,
-        do: :ok = VoxelRegion.GeneratedStore.ensure(generated, level, {rx + dx, ry + dy, rz + dz}) |> baked(generated, level, {rx + dx, ry + dy, rz + dz})
+    generated =
+      if generated.index,
+        do: generated,
+        else:
+          VoxelRegion.GeneratedStore.write_index(%{
+            generated
+            | index: %{
+                extent: generated.extent,
+                bounds:
+                  for(
+                    level <- 1..5,
+                    column <- VoxelRegion.GeneratedStore.columns(generated, level),
+                    do: {level, column}
+                  )
+                  |> Task.async_stream(
+                    fn {level, {rx, rz}} ->
+                      {{level, rx, rz},
+                       VoxelRegion.Native.column_bounds(level, {rx, rz}, generated.config)}
+                    end,
+                    timeout: :infinity,
+                    ordered: false
+                  )
+                  |> Map.new(fn {:ok, entry} -> entry end)
+              }
+          })
 
-    start_supervised!({World, [source: VoxelRegion.GeneratedStore, root: store, manifest_path: manifest,
-      log: VoxelRegion.OverlayLog.Db, name: nil, property_catalog_path: catalog, thermal_environment_path: env,
-      production_materials: [@coal]]})
+    for level <- 1..5,
+        {rx, ry, rz} <- scene_regions(level),
+        dx <- -1..1,
+        dy <- -1..1,
+        dz <- -1..1,
+        do:
+          :ok =
+            VoxelRegion.GeneratedStore.ensure(generated, level, {rx + dx, ry + dy, rz + dz})
+            |> baked(generated, level, {rx + dx, ry + dy, rz + dz})
+
+    start_supervised!(
+      {World,
+       [
+         source: VoxelRegion.GeneratedStore,
+         root: store,
+         manifest_path: manifest,
+         log: VoxelRegion.OverlayLog.Db,
+         name: nil,
+         property_catalog_path: catalog,
+         thermal_environment_path: env,
+         production_materials: [@coal]
+       ]}
+    )
   end
 
-  defp baked({:error, :not_baked}, store, level, region), do: VoxelRegion.GeneratedStore.bake_region(store, level, region)
+  defp baked({:error, :not_baked}, store, level, region),
+    do: VoxelRegion.GeneratedStore.bake_region(store, level, region)
+
   defp baked(:ok, _, _, _), do: :ok
 
   defp scene_regions(level) do
-    cells = [{45, 405, -540}, {90, 430, -490}] ++ Enum.flat_map(@houses, fn {x, y, z} -> [{x - 1, y, z - 1}, {x + 7, y + 4, z + 7}] end)
-    Enum.uniq(for {x, y, z} <- cells, do: {Integer.floor_div(x >>> level, 64), Integer.floor_div(y >>> level, 64), Integer.floor_div(z >>> level, 64)})
+    cells =
+      [{45, 405, -540}, {90, 430, -490}] ++
+        Enum.flat_map(@houses, fn {x, y, z} -> [{x - 1, y, z - 1}, {x + 7, y + 4, z + 7}] end)
+
+    Enum.uniq(
+      for {x, y, z} <- cells,
+          do:
+            {Integer.floor_div(x >>> level, 64), Integer.floor_div(y >>> level, 64),
+             Integer.floor_div(z >>> level, 64)}
+    )
   end
 
   defp actor(eye) do
-    a = %{cid: 1001, gate: self(), identity: make_ref(), refresh: &Actor.tool_context/2, eye: eye, tick_us: 16_667}
+    a = %{
+      cid: 1001,
+      gate: self(),
+      identity: make_ref(),
+      refresh: &Actor.tool_context/2,
+      eye: eye,
+      tick_us: 16_667
+    }
+
     Map.put(a, :player, start_supervised!({Actor, a}, id: make_ref()))
   end
 
   defp ignite(w, eye, direction, seq, expected) do
     a = actor(eye)
-    q = %{request_id: seq, client_intent_seq: seq, logical_scene_id: 1, action: 0, tool_id: 9, direction: direction,
-      micro: {0, 0, 0}, granularity: 0, incarnation: 0, owner: {0, 0}, material: 0}
+
+    q = %{
+      request_id: seq,
+      client_intent_seq: seq,
+      logical_scene_id: 1,
+      action: 0,
+      tool_id: 9,
+      direction: direction,
+      micro: {0, 0, 0},
+      granularity: 0,
+      incarnation: 0,
+      owner: {0, 0},
+      material: 0
+    }
+
     {:ok, t} = World.tool_intent(w, a, q)
     assert t.micro == expected |> Tuple.to_list() |> Enum.map(&(&1 * 8)) |> List.to_tuple()
-    r = Map.merge(q, Map.take(t, [:micro, :granularity, :incarnation, :owner, :material])) |> Map.put(:action, 1)
-    {:ok, _} = World.tool_intent(w, Map.merge(a, %{received_us: seq * 1_000_000, clock_node: node()}), r)
+
+    r =
+      Map.merge(q, Map.take(t, [:micro, :granularity, :incarnation, :owner, :material]))
+      |> Map.put(:action, 1)
+
+    {:ok, _} =
+      World.tool_intent(w, Map.merge(a, %{received_us: seq * 1_000_000, clock_node: node()}), r)
   end
 
   defp occupancy(w, cells) do
@@ -149,23 +249,44 @@ defmodule VoxelRegion.ThermalFireBenchmarkTest do
 
   defp forest(w) do
     before = occupancy(w, @gathered ++ @base ++ @placed_wood)
-    assert Enum.map(@gathered, &before[&1]) == [@wood, @wood, @wood | List.duplicate(@stone, 7)] ++ [@coal]
+
+    assert Enum.map(@gathered, &before[&1]) ==
+             [@wood, @wood, @wood | List.duplicate(@stone, 7)] ++ [@coal]
+
     assert Enum.all?(@base ++ @placed_wood, &(before[&1] == 0))
-    {:ok, _} = World.apply_edits(w, Enum.map(@gathered, &{&1, 0}) ++ Enum.map(@base, &{&1, @stone}) ++
-      Enum.map(@placed_wood, &{&1, @wood}))
+
+    {:ok, _} =
+      World.apply_edits(
+        w,
+        Enum.map(@gathered, &{&1, 0}) ++
+          Enum.map(@base, &{&1, @stone}) ++
+          Enum.map(@placed_wood, &{&1, @wood})
+      )
+
     ignite(w, {67.5, 418.5, -513.5}, {0.0, -1.0, 0.0}, 1, @host)
   end
 
   defp house(w, {ox, oy, oz} = origin, seq) do
     cells = house_cells(origin)
     assert Enum.all?(occupancy(w, platform(origin) ++ cells), fn {_, m} -> m == 0 end)
-    {:ok, _} = World.apply_edits(w, Enum.map(platform(origin), &{&1, @grass}) ++ Enum.map(cells, &{&1, @wood}))
+
+    {:ok, _} =
+      World.apply_edits(
+        w,
+        Enum.map(platform(origin), &{&1, @grass}) ++ Enum.map(cells, &{&1, @wood})
+      )
+
     ignite(w, {ox + 6.5, oy + 1.5, oz - 4.0}, {0.0, 0.0, 1.0}, seq, {ox + 6, oy + 1, oz})
   end
 
   defp subscribe(w) do
     drain = spawn_link(fn -> drain() end)
-    for _ <- 1..2, do: :ok = World.subscribe(w, spawn_link(fn -> drain() end), 0, {{-1, 5, -10}, {2, 7, -7}}, 0)
+
+    for _ <- 1..2,
+        do:
+          :ok =
+            World.subscribe(w, spawn_link(fn -> drain() end), 0, {{-1, 5, -10}, {2, 7, -7}}, 0)
+
     :ok = World.canonical_snapshot_and_subscribe(w, {{0, 6, -9}, {2, 8, -7}}, drain, make_ref())
   end
 
@@ -177,7 +298,9 @@ defmodule VoxelRegion.ThermalFireBenchmarkTest do
 
   defp fields(text) do
     [name | pairs] = String.split(text, " ")
-    {name, Map.new(for pair <- pairs, [k, v] <- [String.split(pair, "=", parts: 2)], do: {k, number(v)})}
+
+    {name,
+     Map.new(for pair <- pairs, [k, v] <- [String.split(pair, "=", parts: 2)], do: {k, number(v)})}
   end
 
   defp number(v) do
@@ -192,26 +315,71 @@ defmodule VoxelRegion.ThermalFireBenchmarkTest do
     receive do
       {:bench, text, now} ->
         {name, f} = fields(text)
+
         acc =
           case name do
-            "voxel_thermal_kernel" -> update_in(acc.pending.kernel, &[f | &1])
-            "voxel_thermal_prepare" -> update_in(acc.pending.prepare, &[f | &1])
-            "voxel_thermal_sim" -> put_in(acc.pending.sim, f)
-            "voxel_thermal_commit" -> put_in(acc.pending.commit, f)
-            "voxel_macro_stages" -> put_in(acc.pending.geometry, f)
+            "voxel_thermal_kernel" ->
+              update_in(acc.pending.kernel, &[f | &1])
+
+            "voxel_thermal_prepare" ->
+              update_in(acc.pending.prepare, &[f | &1])
+
+            "voxel_thermal_sim" ->
+              put_in(acc.pending.sim, f)
+
+            "voxel_thermal_commit" ->
+              put_in(acc.pending.commit, f)
+
+            "voxel_macro_stages" ->
+              put_in(acc.pending.geometry, f)
+
+            "voxel_page_cut" ->
+              IO.puts(text)
+
+              record = %{
+                seq: Map.fetch!(f, "seq"),
+                current_seq: Map.fetch!(f, "current_seq"),
+                elapsed_us: Map.fetch!(f, "elapsed_us"),
+                at_us: now - started
+              }
+
+              put_in(acc.cuts[record.seq], record)
+
             checkpoint when checkpoint in ["voxel_checkpoint_start", "voxel_checkpoint"] ->
               IO.puts(text)
               record = Map.put(f, "at_us", now - started)
-              update_in(acc.checkpoints, &Map.update(&1, f["seq"], %{checkpoint => record}, fn stages -> Map.put(stages, checkpoint, record) end))
+
+              update_in(
+                acc.checkpoints,
+                &Map.update(&1, f["seq"], %{checkpoint => record}, fn stages ->
+                  Map.put(stages, checkpoint, record)
+                end)
+              )
+
             # Burn-out geometry commits: region selection / after-image encoding cost per level.
             region when region in ["voxel_select_region", "voxel_region_afterimage"] ->
               key = {region, f["level"], f["region_bytes"] != nil and f["region_bytes"] > 0}
-              update_in(acc.regions, &Map.update(&1, key, {1, f["elapsed_us"]}, fn {n, us} -> {n + 1, us + f["elapsed_us"]} end))
+
+              update_in(
+                acc.regions,
+                &Map.update(&1, key, {1, f["elapsed_us"]}, fn {n, us} ->
+                  {n + 1, us + f["elapsed_us"]}
+                end)
+              )
+
             "voxel_thermal_callback" ->
-              record = Map.merge(acc.pending, %{callback_us: f["elapsed_us"], at_us: now - started, sim_s: f["sim_s"],
-                transform_us: f["transform_us"]})
+              record =
+                Map.merge(acc.pending, %{
+                  callback_us: f["elapsed_us"],
+                  at_us: now - started,
+                  sim_s: f["sim_s"],
+                  transform_us: f["transform_us"]
+                })
+
               %{acc | commits: [record | acc.commits], pending: pending()}
-            _ -> acc
+
+            _ ->
+              acc
           end
 
         sim = acc.commits |> List.first() |> then(&(&1 && &1.sim_s))
@@ -226,31 +394,56 @@ defmodule VoxelRegion.ThermalFireBenchmarkTest do
   # BENCH_PROFILE=<sim s>: eprof on the World process for the next 20 commits (Test-only diagnosis, not a metric).
   defp profile(w, sim, acc) do
     at = System.get_env("BENCH_PROFILE")
+
     cond do
-      at == nil or not is_number(sim) -> acc
+      at == nil or not is_number(sim) ->
+        acc
+
       acc[:profiling] == nil and sim >= String.to_integer(at) ->
         Mix.ensure_application!(:tools)
         :eprof.start()
         :profiling = :eprof.start_profiling([w])
         Map.put(acc, :profiling, sim)
+
       is_number(acc[:profiling]) and sim >= acc.profiling + 10 ->
         :eprof.stop_profiling()
         File.mkdir_p!(System.get_env("BENCH_OUT", System.tmp_dir!()))
-        :eprof.log(to_charlist(Path.join(System.get_env("BENCH_OUT", System.tmp_dir!()), "eprof.txt")))
+
+        :eprof.log(
+          to_charlist(Path.join(System.get_env("BENCH_OUT", System.tmp_dir!()), "eprof.txt"))
+        )
+
         :eprof.analyze(:total, sort: :time)
         :eprof.stop()
         Map.put(acc, :profiling, :done)
-      true -> acc
+
+      true ->
+        acc
     end
   end
 
   defp memory(w, workers, at_us) do
     {:memory, memory} = Process.info(w, :memory)
     {:message_queue_len, queue} = Process.info(w, :message_queue_len)
-    live = for worker <- workers, info = Process.info(worker, [:memory, :message_queue_len]), info != nil,
-      do: %{pid: inspect(worker), memory_bytes: info[:memory], queue: info[:message_queue_len]}
-    %{at_us: at_us, world_bytes: memory, queue: queue, vm_bytes: :erlang.memory(:total), workers: live,
-      worker_bytes: Enum.reduce(live, 0, &(&1.memory_bytes + &2))}
+
+    live =
+      for worker <- workers,
+          info = Process.info(worker, [:memory, :message_queue_len]),
+          info != nil,
+          do: %{
+            pid: inspect(worker),
+            memory_bytes: info[:memory],
+            queue: info[:message_queue_len]
+          }
+
+    %{
+      at_us: at_us,
+      world_bytes: memory,
+      queue: queue,
+      vm_bytes: :erlang.memory(:total),
+      workers: live,
+      worker_bytes: Enum.reduce(live, 0, &(&1.memory_bytes + &2))
+    }
   end
 
   # 两个只测试采样进程彼此独立：World被阻塞时，读探针不能阻止内存采样。
@@ -262,7 +455,14 @@ defmodule VoxelRegion.ThermalFireBenchmarkTest do
         before = System.monotonic_time(:microsecond)
         seq = World.seq(w)
         after_call = System.monotonic_time(:microsecond)
-        sample = %{start_us: before - started, end_us: after_call - started, elapsed_us: after_call - before, seq: seq}
+
+        sample = %{
+          start_us: before - started,
+          end_us: after_call - started,
+          elapsed_us: after_call - before,
+          seq: seq
+        }
+
         read_probe(w, started, [sample | acc])
     end
   end
@@ -281,6 +481,7 @@ defmodule VoxelRegion.ThermalFireBenchmarkTest do
   defp stop_probe(pid) do
     ref = make_ref()
     send(pid, {:stop, self(), ref})
+
     receive do
       {^ref, samples} -> samples
     after
@@ -293,7 +494,10 @@ defmodule VoxelRegion.ThermalFireBenchmarkTest do
   # 后台 select/image/persist 与 World 同步阶段（freeze、rebase）必须分开；所有阶段到齐才有完整工作量，绝不把其和称为阻塞。
   # 2026-10-25 起落盘在检查点任务里、World 不再做整堆 GC，没有 gc 阶段。
   defp checkpoint_us(fields),
-    do: Enum.sum(Enum.map(~w(freeze_us select_us image_us persist_us rebase_us), &Map.fetch!(fields, &1)))
+    do:
+      Enum.sum(
+        Enum.map(~w(freeze_us select_us image_us persist_us rebase_us), &Map.fetch!(fields, &1))
+      )
 
   defp checkpoint_samples(checkpoints) do
     for {seq, stages} <- Enum.sort(checkpoints) do
@@ -301,19 +505,33 @@ defmodule VoxelRegion.ThermalFireBenchmarkTest do
       finish = Map.fetch!(stages, "voxel_checkpoint")
       fields = Map.merge(start, finish)
       total = checkpoint_us(fields)
-      %{seq: seq, current_seq: Map.fetch!(finish, "current_seq"),
-        start_at_us: Map.fetch!(start, "at_us"), finish_at_us: Map.fetch!(finish, "at_us"),
-        freeze_us: fields["freeze_us"], select_us: fields["select_us"], image_us: fields["image_us"],
-        persist_us: fields["persist_us"], apply_us: fields["rebase_us"],
+
+      %{
+        seq: seq,
+        current_seq: Map.fetch!(finish, "current_seq"),
+        start_at_us: Map.fetch!(start, "at_us"),
+        finish_at_us: Map.fetch!(finish, "at_us"),
+        freeze_us: fields["freeze_us"],
+        select_us: fields["select_us"],
+        image_us: fields["image_us"],
+        persist_us: fields["persist_us"],
+        apply_us: fields["rebase_us"],
         background_us: fields["select_us"] + fields["image_us"] + fields["persist_us"],
-        world_us: fields["freeze_us"] + fields["rebase_us"], total_work_us: total}
+        world_us: fields["freeze_us"] + fields["rebase_us"],
+        total_work_us: total
+      }
     end
   end
 
   defp validate_window!(commits, checkpoints, target) do
     assert commits != [], "no thermal commits in the requested window"
-    assert Enum.max(Enum.map(commits, & &1.sim_s)) >= target, "thermal window ended before BENCH_SECONDS"
-    assert length(checkpoints) >= floor(target / 60), "missing periodic checkpoints in the requested window"
+
+    assert Enum.max(Enum.map(commits, & &1.sim_s)) >= target,
+           "thermal window ended before BENCH_SECONDS"
+
+    assert length(checkpoints) >= floor(target / 60),
+           "missing periodic checkpoints in the requested window"
+
     :ok
   end
 
@@ -323,13 +541,18 @@ defmodule VoxelRegion.ThermalFireBenchmarkTest do
   end
 
   defp geometry_us(f),
-    do: Enum.sum(for k <- ~w(reduce_us l0_cache_us structure_us regions_us collision_us log_us fanout_us), do: f[k] || 0)
+    do:
+      Enum.sum(
+        for k <- ~w(reduce_us l0_cache_us structure_us regions_us collision_us log_us fanout_us),
+            do: f[k] || 0
+      )
 
   defp sum(list, key), do: Enum.reduce(list, 0, &(&2 + (Map.get(&1, key) || 0)))
 
-  defp summarize(scene, commits, memory, checkpoints, reads, window_us) do
+  defp summarize(scene, commits, memory, checkpoints, cuts, reads, window_us) do
     # A commit that removes burnt-out cells is a geometry transaction without a `voxel_thermal_commit` line.
     commits = Enum.reverse(commits) |> Enum.filter(& &1.sim)
+
     windows =
       commits
       |> Enum.chunk_by(&trunc(&1.sim_s / 25))
@@ -340,6 +563,7 @@ defmodule VoxelRegion.ThermalFireBenchmarkTest do
         prepare = Enum.flat_map(group, & &1.prepare)
         n = length(group)
         wall = (last.at_us - first.at_us) / 1.0e6
+
         %{
           sim_to: last.sim_s,
           ratio: if(wall > 0, do: (last.sim_s - first.sim_s) / wall, else: nil),
@@ -347,19 +571,30 @@ defmodule VoxelRegion.ThermalFireBenchmarkTest do
           callback_ms_mean: sum(group, :callback_us) / n / 1000,
           callback_ms_p95: percentile(Enum.map(group, & &1.callback_us), 0.95) / 1000,
           sim_ms: Enum.reduce(group, 0, &(&2 + &1.sim["elapsed_us"])) / n / 1000,
-          geometry_ms: Enum.reduce(group, 0, &(&2 + ((&1.geometry && geometry_us(&1.geometry)) || 0))) / n / 1000,
+          geometry_ms:
+            Enum.reduce(group, 0, &(&2 + ((&1.geometry && geometry_us(&1.geometry)) || 0))) / n /
+              1000,
           # Mean stage times of the burn-out (geometry) commits alone.
-          geometry_stages: (for c <- group, c.geometry, reduce: %{} do
-            acc -> Enum.reduce(~w(reduce_us l0_cache_us structure_us regions_us collision_us log_us fanout_us), acc,
-              fn k, acc -> Map.update(acc, k, [c.geometry[k] || 0], &[c.geometry[k] || 0 | &1]) end)
-          end) |> Map.new(fn {k, v} -> {k, Float.round(Enum.sum(v) / length(v) / 1000, 1)} end),
+          geometry_stages:
+            for c <- group, c.geometry, reduce: %{} do
+              acc ->
+                Enum.reduce(
+                  ~w(reduce_us l0_cache_us structure_us regions_us collision_us log_us fanout_us),
+                  acc,
+                  fn k, acc ->
+                    Map.update(acc, k, [c.geometry[k] || 0], &[c.geometry[k] || 0 | &1])
+                  end
+                )
+            end
+            |> Map.new(fn {k, v} -> {k, Float.round(Enum.sum(v) / length(v) / 1000, 1)} end),
           nif_calls: length(kernel) / n,
           nodes_max: kernel |> Enum.map(& &1["nodes"]) |> Enum.max(fn -> 0 end),
           edges_max: kernel |> Enum.map(& &1["edges"]) |> Enum.max(fn -> 0 end),
           pairs_max: kernel |> Enum.map(& &1["radiation_pairs"]) |> Enum.max(fn -> 0 end),
           sky_max: kernel |> Enum.map(& &1["sky_faces"]) |> Enum.max(fn -> 0 end),
           hot_max: group |> Enum.map(& &1.sim["hot"]) |> Enum.max(),
-          states_mean: Enum.reduce(group, 0, &(&2 + ((&1.commit && &1.commit["states"]) || 0))) / n,
+          states_mean:
+            Enum.reduce(group, 0, &(&2 + ((&1.commit && &1.commit["states"]) || 0))) / n,
           geometry_commits: Enum.count(group, &(&1.commit == nil)),
           ms: %{
             neighborhood: sum(prepare, "neighborhood_us") / n / 1000,
@@ -380,8 +615,12 @@ defmodule VoxelRegion.ThermalFireBenchmarkTest do
             steps: Enum.reduce(group, 0, &(&2 + (&1.sim["steps_us"] || 0))) / n / 1000,
             scan: Enum.reduce(group, 0, &(&2 + (&1.sim["scan_us"] || 0))) / n / 1000,
             transform: Enum.reduce(group, 0, &(&2 + (&1[:transform_us] || 0))) / n / 1000,
-            persist: Enum.reduce(group, 0, &(&2 + ((&1.commit && &1.commit["persist_us"]) || 0))) / n / 1000,
-            broadcast: Enum.reduce(group, 0, &(&2 + ((&1.commit && &1.commit["broadcast_us"]) || 0))) / n / 1000
+            persist:
+              Enum.reduce(group, 0, &(&2 + ((&1.commit && &1.commit["persist_us"]) || 0))) / n /
+                1000,
+            broadcast:
+              Enum.reduce(group, 0, &(&2 + ((&1.commit && &1.commit["broadcast_us"]) || 0))) / n /
+                1000
           }
         }
       end)
@@ -402,40 +641,64 @@ defmodule VoxelRegion.ThermalFireBenchmarkTest do
       callback_ms_p95: percentile(Enum.map(commits, & &1.callback_us), 0.95) / 1000,
       callback_ms_max: Enum.max(Enum.map(commits, & &1.callback_us)) / 1000,
       world_mb_max: Enum.max(Enum.map(memory, & &1.world_bytes), fn -> 0 end) / 1.0e6,
-      checkpoint_total_work_ms: Enum.map(checkpoints, fn checkpoint -> checkpoint.total_work_us / 1000 end),
+      checkpoint_total_work_ms:
+        Enum.map(checkpoints, fn checkpoint -> checkpoint.total_work_us / 1000 end),
       checkpoint_stages: checkpoints,
+      page_cuts: cuts,
       measurement_window_us: window_us,
       read_probe_interval_ms: 20,
       memory_sample_interval_ms: 100,
       memory_peak_kind: "sampled, not an exact allocation high-water mark",
-      read_latency_ms: %{count: length(reads), p50: percentile(Enum.map(reads, & &1.elapsed_us), 0.5) / 1000,
+      read_latency_ms: %{
+        count: length(reads),
+        p50: percentile(Enum.map(reads, & &1.elapsed_us), 0.5) / 1000,
         p95: percentile(Enum.map(reads, & &1.elapsed_us), 0.95) / 1000,
         p99: percentile(Enum.map(reads, & &1.elapsed_us), 0.99) / 1000,
-        max: Enum.max(Enum.map(reads, & &1.elapsed_us)) / 1000},
+        max: Enum.max(Enum.map(reads, & &1.elapsed_us)) / 1000
+      },
       reads: reads,
       worker_mb_max: Enum.max(Enum.map(memory, & &1.worker_bytes), fn -> 0 end) / 1.0e6,
-      slowest: commits |> Enum.sort_by(& &1.callback_us, :desc) |> Enum.take(5)
-        |> Enum.map(&%{sim_s: &1.sim_s, callback_ms: &1.callback_us / 1000, sim_ms: &1.sim["elapsed_us"] / 1000,
-          nif_calls: length(&1.kernel), geometry: &1.geometry}),
+      slowest:
+        commits
+        |> Enum.sort_by(& &1.callback_us, :desc)
+        |> Enum.take(5)
+        |> Enum.map(
+          &%{
+            sim_s: &1.sim_s,
+            callback_ms: &1.callback_us / 1000,
+            sim_ms: &1.sim["elapsed_us"] / 1000,
+            nif_calls: length(&1.kernel),
+            geometry: &1.geometry
+          }
+        ),
       vm_mb_max: Enum.max(Enum.map(memory, & &1.vm_bytes), fn -> 0 end) / 1.0e6,
       memory: Enum.reverse(memory),
       windows: windows
     }
 
-    IO.puts("THERMAL_BENCH scene=#{scene} commits=#{summary.commits} sim_s=#{Float.round(total_sim, 1)} " <>
-      "wall_s=#{Float.round(total_wall, 1)} ratio=#{Float.round(summary.ratio, 3)} capacity=#{Float.round(summary.capacity, 2)} " <>
-      "callback_ms p50=#{summary.callback_ms_p50} p95=#{summary.callback_ms_p95} max=#{summary.callback_ms_max} " <>
-      "world_mb_max=#{Float.round(summary.world_mb_max, 1)} vm_mb_max=#{Float.round(summary.vm_mb_max, 1)} " <>
-      "checkpoint_total_work_ms=#{inspect(summary.checkpoint_total_work_ms)} read_latency_ms=#{inspect(summary.read_latency_ms)}")
+    IO.puts(
+      "THERMAL_BENCH scene=#{scene} commits=#{summary.commits} sim_s=#{Float.round(total_sim, 1)} " <>
+        "wall_s=#{Float.round(total_wall, 1)} ratio=#{Float.round(summary.ratio, 3)} capacity=#{Float.round(summary.capacity, 2)} " <>
+        "callback_ms p50=#{summary.callback_ms_p50} p95=#{summary.callback_ms_p95} max=#{summary.callback_ms_max} " <>
+        "world_mb_max=#{Float.round(summary.world_mb_max, 1)} vm_mb_max=#{Float.round(summary.vm_mb_max, 1)} " <>
+        "checkpoint_total_work_ms=#{inspect(summary.checkpoint_total_work_ms)} read_latency_ms=#{inspect(summary.read_latency_ms)}"
+    )
+
     for c <- summary.slowest, do: IO.puts("  slow #{inspect(c)}")
 
     for w <- windows do
-      IO.puts("  sim<=#{Float.round(w.sim_to, 1)} ratio=#{w.ratio && Float.round(w.ratio, 3)} cb_ms=#{Float.round(w.callback_ms_mean, 1)}/" <>
-        "#{Float.round(w.callback_ms_p95 * 1.0, 1)} sim_ms=#{Float.round(w.sim_ms, 1)} geo_ms=#{Float.round(w.geometry_ms * 1.0, 1)} nif_calls=#{Float.round(w.nif_calls, 1)} " <>
-        "nodes=#{w.nodes_max} edges=#{w.edges_max} pairs=#{w.pairs_max} " <>
-        "sky=#{w.sky_max} hot=#{w.hot_max} rows=#{Float.round(w.states_mean * 1.0, 0)} geo=#{w.geometry_commits} ms=" <>
-        Enum.map_join(w.ms, ",", fn {k, v} -> "#{k}:#{Float.round(v * 1.0, 1)}" end) <>
-        if(w.geometry_stages == %{}, do: "", else: " geo_stages=" <> Enum.map_join(w.geometry_stages, ",", fn {k, v} -> "#{k}#{v}" end)))
+      IO.puts(
+        "  sim<=#{Float.round(w.sim_to, 1)} ratio=#{w.ratio && Float.round(w.ratio, 3)} cb_ms=#{Float.round(w.callback_ms_mean, 1)}/" <>
+          "#{Float.round(w.callback_ms_p95 * 1.0, 1)} sim_ms=#{Float.round(w.sim_ms, 1)} geo_ms=#{Float.round(w.geometry_ms * 1.0, 1)} nif_calls=#{Float.round(w.nif_calls, 1)} " <>
+          "nodes=#{w.nodes_max} edges=#{w.edges_max} pairs=#{w.pairs_max} " <>
+          "sky=#{w.sky_max} hot=#{w.hot_max} rows=#{Float.round(w.states_mean * 1.0, 0)} geo=#{w.geometry_commits} ms=" <>
+          Enum.map_join(w.ms, ",", fn {k, v} -> "#{k}:#{Float.round(v * 1.0, 1)}" end) <>
+          if(w.geometry_stages == %{},
+            do: "",
+            else:
+              " geo_stages=" <> Enum.map_join(w.geometry_stages, ",", fn {k, v} -> "#{k}#{v}" end)
+          )
+      )
     end
 
     if out = System.get_env("BENCH_OUT") do
@@ -459,8 +722,12 @@ defmodule VoxelRegion.ThermalFireBenchmarkTest do
 
     try do
       case scene do
-        "forest" -> forest(w)
-        "house" -> house(w, hd(@houses), 1)
+        "forest" ->
+          forest(w)
+
+        "house" ->
+          house(w, hd(@houses), 1)
+
         "qinglan" ->
           forest(w)
           for {origin, i} <- Enum.with_index(@houses), do: house(w, origin, i + 2)
@@ -480,14 +747,35 @@ defmodule VoxelRegion.ThermalFireBenchmarkTest do
   defp digests(w, target) do
     receive do
       {:bench, "voxel_thermal_callback" <> _, _at} ->
-        s = GenServer.call(w, {:simulation_snapshot, [], {{-100, -100, -100}, {300, 600, 100}}}, :infinity)
+        s =
+          GenServer.call(
+            w,
+            {:simulation_snapshot, [], {{-100, -100, -100}, {300, 600, 100}}},
+            :infinity
+          )
+
         elapsed = s.thermal_accounting.elapsed_s
+
         if rem(trunc(elapsed * 2), 10) == 0 do
-          rows = s.property_states |> Enum.map(fn t -> {VoxelRegion.Damage.key(t), Map.get(t, :temperature_kelvin), t.hp,
-            Map.get(t, :remaining_fuel_j), Map.get(t, :burning)} end) |> Enum.sort()
-          hash = :crypto.hash(:sha256, :erlang.term_to_binary({rows, s.thermal_accounting |> Enum.sort()}))
-          IO.puts("THERMAL_DIGEST #{inspect(elapsed)} rows=#{length(rows)} #{Base.encode16(hash, case: :lower)}")
+          rows =
+            s.property_states
+            |> Enum.map(fn t ->
+              {VoxelRegion.Damage.key(t), Map.get(t, :temperature_kelvin), t.hp,
+               Map.get(t, :remaining_fuel_j), Map.get(t, :burning)}
+            end)
+            |> Enum.sort()
+
+          hash =
+            :crypto.hash(
+              :sha256,
+              :erlang.term_to_binary({rows, s.thermal_accounting |> Enum.sort()})
+            )
+
+          IO.puts(
+            "THERMAL_DIGEST #{inspect(elapsed)} rows=#{length(rows)} #{Base.encode16(hash, case: :lower)}"
+          )
         end
+
         if elapsed < target, do: digests(w, target)
 
       {:bench, _, _at} ->
@@ -496,12 +784,27 @@ defmodule VoxelRegion.ThermalFireBenchmarkTest do
   end
 
   defp measure(w, scene, target) do
-      started = System.monotonic_time(:microsecond)
-      read_probe = spawn_link(fn -> read_probe(w, started, []) end)
-      memory_probe = spawn_link(fn -> memory_probe(w, started, [], []) end)
-      :ok = :logger.set_handler_config(:thermal_bench, :config, %{pid: self(), memory_probe: memory_probe})
-      {acc, window_us, reads, memory} = try do
-        acc = collect(w, target, started, %{commits: [], pending: pending(), checkpoints: %{}, regions: %{}})
+    started = System.monotonic_time(:microsecond)
+    read_probe = spawn_link(fn -> read_probe(w, started, []) end)
+    memory_probe = spawn_link(fn -> memory_probe(w, started, [], []) end)
+
+    :ok =
+      :logger.set_handler_config(:thermal_bench, :config, %{
+        pid: self(),
+        memory_probe: memory_probe
+      })
+
+    {acc, window_us, reads, memory} =
+      try do
+        acc =
+          collect(w, target, started, %{
+            commits: [],
+            pending: pending(),
+            checkpoints: %{},
+            cuts: %{},
+            regions: %{}
+          })
+
         reads = stop_probe(read_probe)
         memory = stop_probe(memory_probe)
         window_us = System.monotonic_time(:microsecond) - started
@@ -512,53 +815,100 @@ defmodule VoxelRegion.ThermalFireBenchmarkTest do
           Process.exit(pid, :shutdown)
         end
       end
-      checkpoints = checkpoint_samples(acc.checkpoints)
-      validate_window!(acc.commits, checkpoints, target)
-      assert reads != [] and memory != [], "latency or memory sampler produced no observations"
-      for {{name, level, encoded}, {n, us}} <- Enum.sort(acc.regions),
-        do: IO.puts("  #{name} level=#{inspect(level)} full_region=#{encoded} count=#{n} total_ms=#{Float.round(us / 1000, 1)}")
-      summary = summarize(scene, acc.commits, memory, checkpoints, reads, window_us)
-      # Live World heap by state field at the end of the window (words shared inside a field counted once).
-      state = :sys.get_state(w)
 
-      # 只测试：窗口结束后经公开入口生成检查点；从实际后端读回，包含持久化 envelope。
-      # 先导出再做昂贵的 heap 统计，避免 World 持续演化使样本远离声明窗口。
-      if path = System.get_env("BENCH_CHECKPOINT_OUT") do
-        :ok = World.compact(w)
-        {backend, handle} = state.log
-        [checkpoint | _] = backend.replay(handle)
-        File.mkdir_p!(Path.dirname(path))
-        File.write!(path, :erlang.term_to_binary(checkpoint))
-        IO.puts("CHECKPOINT_ARTIFACT path=#{path} seq=#{checkpoint.seq} entries=#{length(checkpoint.entries)} coarse=#{length(checkpoint.coarse)}")
-      end
+    checkpoints = checkpoint_samples(acc.checkpoints)
+    cuts = Enum.sort_by(Map.values(acc.cuts), & &1.seq)
+    validate_window!(acc.commits, cuts, target)
+    assert reads != [] and memory != [], "latency or memory sampler produced no observations"
 
-      if System.get_env("BENCH_HEAP", "1") != "0" do
-        words = :erlang.system_info(:wordsize)
-        breakdown = for k <- [:entries, :damage, :thermal_work, :overlay, :decoded, :payloads, :refined, :region_bases,
-            :entry_regions], into: %{}, do: {k, Float.round(:erts_debug.size(Map.fetch!(state, k)) * words / 1.0e6, 1)}
-        IO.puts("  live_mb #{inspect(breakdown)} retained_transactions=#{map_size(state.entries)} damage_rows=#{map_size(state.damage)}")
-      end
-      assert summary.commits > 0
+    for {{name, level, encoded}, {n, us}} <- Enum.sort(acc.regions),
+        do:
+          IO.puts(
+            "  #{name} level=#{inspect(level)} full_region=#{encoded} count=#{n} total_ms=#{Float.round(us / 1000, 1)}"
+          )
 
+    summary = summarize(scene, acc.commits, memory, checkpoints, cuts, reads, window_us)
+
+    # Live World heap by state field at the end of the window (words shared inside a field counted once).
+    state = :sys.get_state(w)
+
+    # 只测试：窗口结束后经公开入口生成检查点；从实际后端读回，包含持久化 envelope。
+    # 先导出再做昂贵的 heap 统计，避免 World 持续演化使样本远离声明窗口。
+    if path = System.get_env("BENCH_CHECKPOINT_OUT") do
+      :ok = World.compact(w)
+      {backend, handle} = state.log
+      [checkpoint | _] = backend.replay(handle)
+      File.mkdir_p!(Path.dirname(path))
+      File.write!(path, :erlang.term_to_binary(checkpoint))
+
+      IO.puts(
+        "CHECKPOINT_ARTIFACT path=#{path} seq=#{checkpoint.seq} entries=#{length(checkpoint.entries)} coarse=#{length(checkpoint.coarse)}"
+      )
+    end
+
+    if System.get_env("BENCH_HEAP", "1") != "0" do
+      words = :erlang.system_info(:wordsize)
+
+      breakdown =
+        for k <- [
+              :entries,
+              :damage,
+              :thermal_work,
+              :overlay,
+              :decoded,
+              :cache,
+              :refined,
+              :region_bases,
+              :entry_regions
+            ],
+            into: %{},
+            do: {k, Float.round(:erts_debug.size(Map.fetch!(state, k)) * words / 1.0e6, 1)}
+
+      IO.puts(
+        "  live_mb #{inspect(breakdown)} retained_transactions=#{map_size(state.entries)} damage_rows=#{map_size(state.damage)}"
+      )
+    end
+
+    assert summary.commits > 0
   end
 
   @tag :checkpoint_timing
   test "async checkpoint timing rejects a missing freeze or rebase stage instead of summing what arrived" do
     stages = %{"select_us" => 11, "image_us" => 20, "persist_us" => 30, "rebase_us" => 40}
     assert_raise KeyError, fn -> checkpoint_us(stages) end
-    assert_raise KeyError, fn -> checkpoint_us(stages |> Map.put("freeze_us", 7) |> Map.delete("rebase_us")) end
+
+    assert_raise KeyError, fn ->
+      checkpoint_us(stages |> Map.put("freeze_us", 7) |> Map.delete("rebase_us"))
+    end
   end
 
   @tag :checkpoint_timing
   test "checkpoint work sums five stages while background work is distinct from World blocking" do
-    fields = %{"freeze_us" => 7, "select_us" => 11, "image_us" => 20, "persist_us" => 30, "rebase_us" => 40}
+    fields = %{
+      "freeze_us" => 7,
+      "select_us" => 11,
+      "image_us" => 20,
+      "persist_us" => 30,
+      "rebase_us" => 40
+    }
+
     refute Map.has_key?(fields, "elapsed_us")
     assert checkpoint_us(fields) == 108
-    stages = %{4 => %{"voxel_checkpoint_start" => Map.merge(fields, %{"at_us" => 10}),
-      "voxel_checkpoint" => Map.merge(fields, %{"at_us" => 100, "current_seq" => 6})}}
+
+    stages = %{
+      4 => %{
+        "voxel_checkpoint_start" => Map.merge(fields, %{"at_us" => 10}),
+        "voxel_checkpoint" => Map.merge(fields, %{"at_us" => 100, "current_seq" => 6})
+      }
+    }
+
     # 后台 = select + image + persist = 61；World 同步 = freeze + rebase = 47。
-    assert [%{background_us: 61, world_us: 47, freeze_us: 7, total_work_us: 108}] = checkpoint_samples(stages)
-    assert_raise KeyError, fn -> checkpoint_samples(%{4 => Map.delete(stages[4], "voxel_checkpoint")}) end
+    assert [%{background_us: 61, world_us: 47, freeze_us: 7, total_work_us: 108}] =
+             checkpoint_samples(stages)
+
+    assert_raise KeyError, fn ->
+      checkpoint_samples(%{4 => Map.delete(stages[4], "voxel_checkpoint")})
+    end
   end
 
   @tag :checkpoint_timing

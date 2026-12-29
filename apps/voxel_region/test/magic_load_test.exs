@@ -78,7 +78,6 @@ defmodule VoxelRegion.MagicLoadTest do
   @catalog VoxelRegion.Magic.Catalog.published_path()
   @external_resource @catalog
   @ir Path.join(@fixtures, "magic/ir-v2-samples.json") |> File.read!() |> Jason.decode!()
-  @content_version 8_026_112_601
   @stone 11
   @tick_ms 500
   # 平地与站位（宏格，Y-up，1 宏格 = 1 m）。
@@ -103,8 +102,12 @@ defmodule VoxelRegion.MagicLoadTest do
 
   defmodule LoadSource do
     @moduledoc "只测试：`TestSupport.Source` 的空气世界，换一个独立的 content_version（Db 后端按它隔离本次运行的行）。"
-    defdelegate open(opts), to: VoxelRegion.TestSupport.Source
-    def content_version(_), do: 8_026_112_601
+    def open(opts) do
+      {:ok, source} = VoxelRegion.TestSupport.Source.open(opts)
+      {:ok, Map.put(source, :cv, Keyword.fetch!(opts, :content_version))}
+    end
+
+    def content_version(s), do: s.cv
     defdelegate world_dir(s), to: VoxelRegion.TestSupport.Source
     defdelegate generated(s), to: VoxelRegion.TestSupport.Source
     defdelegate ensure(s, level, region), to: VoxelRegion.TestSupport.Source
@@ -304,20 +307,23 @@ defmodule VoxelRegion.MagicLoadTest do
     root = Path.join(System.tmp_dir!(), "magic_load_#{System.unique_integer([:positive])}")
     File.mkdir_p!(root)
     sink = spawn(fn -> sink() end)
-    :ok = OverlayLogStore.reset_world(@content_version)
+
+    # 施法回执按世界、分片、内容版本和事务序号去重。每档从头记账，不能复用上一档的版本。
+    cv = 8_026_112_601 + next_id()
+    :ok = OverlayLogStore.reset_world(cv)
 
     on_exit(fn ->
       :persistent_term.erase({MeteredLog, :meter})
       Process.exit(sink, :kill)
       File.rm_rf!(root)
-      OverlayLogStore.reset_world(@content_version)
+      OverlayLogStore.reset_world(cv)
     end)
 
     out =
       System.get_env("LOAD_OUT") ||
         Path.join(System.tmp_dir!(), "magic_load_out_#{System.os_time(:second)}")
 
-    %{root: root, sink: sink, out: out}
+    %{root: root, sink: sink, out: out, cv: cv}
   end
 
   defp sink do
@@ -353,6 +359,7 @@ defmodule VoxelRegion.MagicLoadTest do
         {World,
          [
            source: LoadSource,
+           content_version: c.cv,
            log: MeteredLog,
            root: c.root,
            observer: c.sink,
@@ -396,7 +403,8 @@ defmodule VoxelRegion.MagicLoadTest do
   defp target_cell(:lamp, {x, z}), do: {x, 0, z + 1}
 
   defp new_caster(c, run, kind) do
-    cid = run.next_cid
+    # 各档共用测试库，重置世界不会清除角色的充能账和幂等回执。
+    cid = 100_000 + next_id()
     station = rem(run.station_counter, @stations)
     {x, z} = station_xz(station)
 
@@ -419,8 +427,7 @@ defmodule VoxelRegion.MagicLoadTest do
     {caster,
      %{
        run
-       | next_cid: cid + 1,
-         station_counter: run.station_counter + 1,
+       | station_counter: run.station_counter + 1,
          casters: Map.put(run.casters, cid, caster),
          pools: Map.update(run.pools, kind, [cid], &(&1 ++ [cid]))
      }}
@@ -762,7 +769,6 @@ defmodule VoxelRegion.MagicLoadTest do
 
   defp new_run,
     do: %{
-      next_cid: 100_001,
       station_counter: 0,
       casters: %{},
       pools: %{},
@@ -961,7 +967,7 @@ defmodule VoxelRegion.MagicLoadTest do
         schedulers: System.schedulers_online(),
         cpu: cpu(),
         catalog_digest: Base.encode16(c.digest, case: :lower),
-        content_version: @content_version,
+        content_version: c.cv,
         probe_mass_g: c.programs.probe_mass_g
       },
       spec: spec,
@@ -1145,7 +1151,10 @@ defmodule VoxelRegion.MagicLoadTest do
   test "L8-1 档 a（设计原数，probe B = 512）：256 结构 / 16 醒着热节点 / 64 规则，持久化开启", c do
     c = start_world(c, %{"region_budget_units" => 512})
     spec = %{scorch: 16, ember: 64, total: 256}
-    {run, warmup} = drive(c, spec, "tier_a", seconds("LOAD_WARMUP_S", 60), seconds("LOAD_WINDOW_S", 240))
+
+    {run, warmup} =
+      drive(c, spec, "tier_a", seconds("LOAD_WARMUP_S", 60), seconds("LOAD_WINDOW_S", 240))
+
     summary = summarize("tier_a", c, run, warmup, spec)
     assert_verdicts(summary)
   end
@@ -1153,7 +1162,10 @@ defmodule VoxelRegion.MagicLoadTest do
   test "L8-1 档 b（发布目录，正常准入上限）：16 醒着热节点 + 64 规则，其余灯填到准入拒绝", c do
     c = start_world(c, %{})
     spec = %{scorch: 16, ember: 64, total: :fill}
-    {run, warmup} = drive(c, spec, "tier_b", seconds("LOAD_WARMUP_S", 60), seconds("LOAD_WINDOW_S", 240))
+
+    {run, warmup} =
+      drive(c, spec, "tier_b", seconds("LOAD_WARMUP_S", 60), seconds("LOAD_WINDOW_S", 240))
+
     summary = summarize("tier_b", c, run, warmup, spec)
     assert_verdicts(summary)
   end
