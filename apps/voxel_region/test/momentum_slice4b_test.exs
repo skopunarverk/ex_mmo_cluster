@@ -120,6 +120,7 @@ defmodule VoxelRegion.MomentumSlice4bTest do
       anima: %{},
       pending_casts: %{},
       climate_zones: [],
+      movable_parts: %{},
       canonical_deltas: [],
       canonical_subs: Keyword.get(opts, :canonical_subs, %{}),
       canonical_feeds: Keyword.get(opts, :canonical_feeds, %{}),

@@ -1,3 +1,7 @@
+for file <- ~w(world_fixtures world_clock blueprint_fixture movable_fixture) do
+  Code.require_file("../../../voxel_region/test/support/#{file}.exs", __DIR__)
+end
+
 defmodule SceneServer.Movement.KinematicStructureTest do
   @moduledoc """
   分类：Test-only（真实模块集成测试，Testing.md §2.2）。
@@ -141,7 +145,9 @@ defmodule SceneServer.Movement.KinematicStructureTest do
     time_mono_origin = Keyword.get(opts, :time_mono_origin, 500_000)
     time_origin = origin_us - (mono_origin - time_mono_origin)
 
-    snapshot = make_snapshot(0, [floor_chunk()], solids)
+    snapshot =
+      Keyword.get_lazy(opts, :snapshot, fn -> make_snapshot(0, [floor_chunk()], solids) end)
+
     updates = CollisionUpdates.new(Physics) |> CollisionUpdates.initialize(snapshot)
     domain = {{-100.0, -100.0, -100.0}, {100.0, 100.0, 100.0}}
 
@@ -613,5 +619,146 @@ defmodule SceneServer.Movement.KinematicStructureTest do
     end
 
     assert_raise ArgumentError, fn -> Physics.query_bounds(@profile_tuple, s, 0.0, -1.0) end
+  end
+
+  test "World 平开门摘出与收口经真实碰撞增量驱动静止 Player", ctx do
+    alias VoxelRegion.{World, TestSupport}
+    c = TestSupport.Movable.door(ctx)
+    :ok = World.canonical_snapshot_and_subscribe(c.w, {{0, 0, 0}, {1, 1, 1}}, self(), :door, true)
+    assert_receive {:canonical_snapshot, :door, snapshot}, 5000
+
+    assert {:ok, start} =
+             World.movable_part_intent(c.w, c.actor, %{
+               parent_id: {c.b, 0},
+               child_slot: 1,
+               action: 0,
+               param: 0,
+               client_intent_seq: 1,
+               request_id: 1
+             })
+
+    assert_receive {:canonical_delta,
+                    %{
+                      solid_ops: [%{op: :set, seq: ^start, t0_us: origin, motion_kind: :revolute}]
+                    } =
+                      delta}
+
+    state =
+      spawn_player(ctx.body_store, 6004, [], c.actor.position, 1,
+        snapshot: snapshot,
+        origin_us: origin
+      )
+
+    {updates, _} = publish(state.updates, 1, delta)
+    moved = step_player(%{state | updates: updates}, 1..15)
+    assert elem(moved.state.position, 2) > 9.5
+    refute moved.embedded
+    TestSupport.WorldClock.advance(c.clock, 250)
+    assert_receive {:canonical_delta, %{solid_ops: [%{op: :remove, seq: ^start}]} = done}
+    {updates, _} = publish(moved.updates, 16, done)
+    assert CollisionUpdates.solids(updates) == %{}
+    assert {:ok, cells} = World.instance_cells(c.w, {c.b, 1})
+    assert Enum.all?(cells, &(elem(&1, 0) == 5))
+    assert Enum.max_by(cells, &elem(&1, 2)) |> elem(2) == 10
+  end
+
+  test "Player 在同一时间线事务交付 0x79 与可动起帧和落格收口", ctx do
+    alias VoxelRegion.{World, TestSupport}
+    alias MmoContracts.Voxel.Codec
+    c = TestSupport.Movable.door(ctx)
+    box = {{0, 0, 0}, {1, 1, 1}}
+    :ok = World.canonical_snapshot_and_subscribe(c.w, box, self(), :sync, true)
+    assert_receive {:canonical_snapshot, :sync, snapshot}, 5000
+
+    {:ok, start} =
+      World.movable_part_intent(c.w, c.actor, %{
+        parent_id: {c.b, 0},
+        child_slot: 1,
+        action: 0,
+        param: 0,
+        request_id: 1,
+        client_intent_seq: 1
+      })
+
+    TestSupport.WorldClock.advance(c.clock, 250)
+    assert_receive {:canonical_delta, %{transaction_seq: ^start} = first}
+    assert_receive {:canonical_delta, last}
+    state = spawn_player(ctx.body_store, c.actor.cid, [], c.actor.position, 1, snapshot: snapshot)
+
+    Enum.reduce([{1, first}, {2, last}], {state, state.updates}, fn {phase, delta},
+                                                                    {state, updates} ->
+      seq = delta.transaction_seq
+      assert delta.transaction.entries != []
+      assert Map.keys(delta.transaction.movable_sync) == [{{c.b, 0}, 1}]
+      payload = Codec.encode_transaction(delta.transaction) |> IO.iodata_to_binary()
+      {updates, _} = publish(updates, phase, delta)
+      events = [{payload, seq, updates.revision, delta.chunks, delta}]
+      versions = Enum.take_while(updates.revisions, fn {tick, _, _} -> tick == phase end)
+
+      {:noreply, state} =
+        Player.handle_info({:timeline, phase, seq, updates.revision, versions, events}, state)
+
+      assert_receive {:reliable, _, :voxel, {:voxel_log_transaction_payload, ^payload}}
+      assert_receive {:reliable, _, :voxel, %{transitions: [%{phase: ^phase} = motion]}}
+      assert (motion[:start_seq] || motion[:end_seq]) == seq
+      {state, updates}
+    end)
+  end
+
+  test "首个流窗之前刷新公会资料不读取空窗口历史", ctx do
+    state = spawn_player(ctx.body_store, 6200, [], {1.0, 1.91, 1.0}, 1)
+    state = %{state | stream: self(), baseline: nil, window_domains: []}
+
+    assert {:reply, :ok, %{profile: %{guild: %{id: 17}}}} =
+             Player.handle_call({:refresh_org_profile, %{guild: %{id: 17}}}, nil, state)
+  end
+
+  test "固定窗从同一冻结切点获得全量，在途后续按时间线交付", ctx do
+    alias VoxelRegion.{World, TestSupport}
+    c = TestSupport.Movable.door(ctx)
+
+    {:ok, start} =
+      World.movable_part_intent(c.w, c.actor, %{
+        parent_id: {c.b, 0},
+        child_slot: 1,
+        action: 0,
+        param: 0,
+        client_intent_seq: 1,
+        request_id: 1
+      })
+
+    :ok =
+      World.canonical_snapshot_and_subscribe(c.w, {{0, 0, 0}, {1, 1, 1}}, self(), :fixed, true)
+
+    assert_receive {:canonical_snapshot, :fixed, snapshot}, 5000
+    TestSupport.WorldClock.advance(c.clock, 250)
+    assert_receive {:canonical_delta, done}
+    state = spawn_player(ctx.body_store, c.actor.cid, [], c.actor.position, 1, snapshot: snapshot)
+    state = %{state | authority_ref: nil}
+
+    {:noreply, state} =
+      Player.handle_info({:anchor, 0, state.updates, snapshot.content_version, snapshot}, state)
+
+    assert_receive {:reliable, _, :voxel, %{transaction_seq: ^start, solids: [_]}}
+
+    assert_receive {:reliable, _, :voxel,
+                    %{full_replace: 1, transitions: [%{phase: 1, start_seq: ^start}]}}
+
+    {updates, _} = publish(state.updates, 1, done)
+    versions = Enum.take_while(updates.revisions, fn {tick, _, _} -> tick == 1 end)
+
+    payload =
+      MmoContracts.Voxel.Codec.encode_transaction(done.transaction) |> IO.iodata_to_binary()
+
+    Player.handle_info(
+      {:timeline, 1, done.transaction_seq, updates.revision, versions,
+       [{payload, done.transaction_seq, updates.revision, done.chunks, done}]},
+      state
+    )
+
+    assert_receive {:reliable, _, :voxel,
+                    %{full_replace: 0, transitions: [%{phase: 2, end_seq: last}]}}
+
+    assert last == start + 1
   end
 end

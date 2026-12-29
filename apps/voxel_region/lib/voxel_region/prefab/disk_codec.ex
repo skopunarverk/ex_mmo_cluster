@@ -13,12 +13,12 @@ defmodule VoxelRegion.Prefab.DiskCodec do
   @disk_version 1
   @zstd_opts %{compressionLevel: 12}
 
-  @doc "将合法 `VXPD` v1–v4 与 v10 压缩为 `VXPZ`，v5–v9（机构）与 v11（精细叶）直接写入完整原字节。"
+  @doc "将合法 `VXPD` v1–v4 与 v10、v13 压缩为 `VXPZ`，v5–v9（机构）与 v11（精细叶）直接写入完整原字节。"
   @spec encode(binary()) :: {:ok, binary()} | {:error, :invalid_prefab_disk_format}
-  def encode(<<"VXPD", version::32-little, rest::binary>>) when version in [1, 2, 3, 4, 10] do
+  def encode(<<"VXPD", version::32-little, rest::binary>>) when version in [1, 2, 3, 4, 10, 13] do
     with {:ok, parts} <- split_vxpd(version, rest) do
       action_tail =
-        if version == 10,
+        if version in [10, 13],
           do: [<<byte_size(parts.actions)::32-little>>, parts.actions],
           else: []
 
@@ -42,8 +42,9 @@ defmodule VoxelRegion.Prefab.DiskCodec do
   end
 
   # 小型机构定义（v5..v9）与独立精细叶（v11）直接保留完整原字节，读取沿用原始字节分支。
-  def encode(<<"VXPD", version::32-little, _::binary>> = bytes) when version in 5..9 or version == 11,
-    do: {:ok, bytes}
+  def encode(<<"VXPD", version::32-little, _::binary>> = bytes)
+      when version in 5..9 or version == 11,
+      do: {:ok, bytes}
 
   def encode(_), do: {:error, :invalid_prefab_disk_format}
 
@@ -149,10 +150,10 @@ defmodule VoxelRegion.Prefab.DiskCodec do
            actions: <<>>
          }}
 
-      {10,
+      {v,
        <<a::32-little, att::binary-size(a * 21), m::32-little, macros::binary-size(m * 14),
          b::32-little, bindings::binary-size(b * 4), actions::binary>>}
-      when byte_size(actions) > 0 ->
+      when v in [10, 13] and byte_size(actions) > 0 ->
         {:ok,
          %{
            cells: cells,
@@ -173,7 +174,7 @@ defmodule VoxelRegion.Prefab.DiskCodec do
 
   defp split_vxpd(_, _), do: {:error, :invalid_prefab_disk_format}
 
-  defp rebuild_vxpd(<<version::8, rest::binary>>) when version in [1, 2, 3, 4, 10] do
+  defp rebuild_vxpd(<<version::8, rest::binary>>) when version in [1, 2, 3, 4, 10, 13] do
     with {:ok, cell_count, cells_bin, rest} <- unpack_cells(rest),
          <<c::32-little, children::binary-size(c * 49), a::32-little, att::binary-size(a * 21),
            rest::binary>> <- rest,
@@ -200,7 +201,8 @@ defmodule VoxelRegion.Prefab.DiskCodec do
               bindings
             ]
 
-          {10, <<act_len::32-little, actions::binary-size(act_len)>>} when act_len > 0 ->
+          {v, <<act_len::32-little, actions::binary-size(act_len)>>}
+          when v in [10, 13] and act_len > 0 ->
             [
               <<a::32-little>>,
               att,

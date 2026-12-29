@@ -81,6 +81,9 @@ defmodule VoxelRegion.Access do
     production_intent: :character_intent,
     attachment_intent: :character_intent,
     prefab_intent: :character_intent,
+    movable_part_intent: :character_intent,
+    movable_due: :simulation,
+    movable_window: :read,
     mechanism_intent: :character_intent,
     mechanism_window: :read,
     mechanism_accounting: :read,
@@ -433,5 +436,92 @@ defmodule VoxelRegion.Access do
     )
 
     {:error, reason}
+  end
+
+  @doc "门禁动态继承地权，野外由放置人管理。"
+  def movable_holder(protection, meta) do
+    case fixed_region(protection, meta) do
+      nil -> {if(meta[:placed_by], do: {:character, meta.placed_by}), false}
+      {_, r} -> {r.holder, r[:lifecycle] == :frozen_grace}
+    end
+  end
+
+  defp fixed_region(protection, meta) do
+    Enum.find_value(Map.get(meta, :fixed_cells, []), &Protection.region_at(protection, &1))
+  end
+
+  @doc "只裁决开合与改锁，拆建仍走 authorize_cells。"
+  def authorize_movable_part(:operator, _, _, _, _), do: :ok
+
+  def authorize_movable_part(p, protection, meta, policy, action)
+      when is_tuple(p) and elem(p, 0) == :character do
+    movable_access(p, movable_holder(protection, meta), policy, action)
+  end
+
+  def authorize_movable_part(_, _, _, _, _), do: {:error, :no_permission}
+
+  @doc "已冻结权属的纯值门禁裁决，供窗口投影复用。"
+  def movable_access(p, {holder, frozen}, policy, action) do
+    manage =
+      case holder do
+        {:character, cid} ->
+          elem(p, 1) == cid
+
+        {:guild, gid} ->
+          Enum.any?([:build_on_guild_plot, :manage_roles], &allowed?(p, {:guild_perm, gid, &1}))
+
+        _ ->
+          false
+      end
+
+    cond do
+      action == :manage and frozen ->
+        {:error, :frozen_region}
+
+      manage and not frozen ->
+        :ok
+
+      action == :manage ->
+        {:error, :no_permission}
+
+      policy.mode == :public or Enum.any?(policy.allow_rules, &allowed?(p, &1)) ->
+        :ok
+
+      policy.mode == :org_members and match?({:guild, _}, holder) and allowed?(p, holder) ->
+        :ok
+
+      policy.mode == :org_permission and match?({:guild, _}, holder) and
+          allowed?(
+            p,
+            {:guild_perm, elem(holder, 1), policy.required_perm || :build_on_guild_plot}
+          ) ->
+        :ok
+
+      true ->
+        {:error, :locked}
+    end
+  end
+
+  defp allowed?(p, {:character, cid}), do: elem(p, 1) == cid
+  defp allowed?(p, {:guild, id}), do: tuple_size(p) >= 3 and elem(p, 2) == id
+
+  defp allowed?({:character, _, id, perms}, {:guild_perm, id, perm}),
+    do: OrgPermissions.has?(perms, perm)
+
+  defp allowed?(_, _), do: false
+  @doc "开合只能写入野外或与当前框架同主的未冻结区域。启动、到达与返程均按当时地权判定。"
+  def authorize_movable_cells(protection, parent, cells) do
+    # 野外放置人只有操作和改锁资格，不能由此取得跨地界的空间写权。
+    holders =
+      case fixed_region(protection, parent) do
+        nil -> []
+        {_, r} -> [r.holder]
+      end
+
+    cond do
+      Protection.permitted?(protection, holders, cells) -> :ok
+      Protection.any_frozen?(protection, cells) -> {:error, :protected_region_frozen}
+      true -> {:error, :protected_region}
+    end
   end
 end

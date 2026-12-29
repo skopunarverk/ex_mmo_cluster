@@ -90,11 +90,12 @@ defmodule MmoContracts.RemoteSurfaceWireTest do
     end
   end
 
-  test "Hello 78 拒绝旧船帧 Hello 77" do
-    assert Codec.protocol_version() == 78
-    hello = %Session.Hello{protocol_version: 78, kernel_id: <<1::256>>, profile_id: <<2::256>>}
-    assert {:ok, <<head::binary-size(9), 78::16, tail::binary>> = bytes} = Codec.encode(hello)
+  test "Hello 79 拒绝旧版 Hello 78 和 77" do
+    assert Codec.protocol_version() == 79
+    hello = %Session.Hello{protocol_version: 79, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+    assert {:ok, <<head::binary-size(9), 79::16, tail::binary>> = bytes} = Codec.encode(hello)
     assert {:ok, ^hello} = Codec.decode(bytes)
+    assert {:error, :invalid_m1_message} = Codec.decode(head <> <<78::16>> <> tail)
     assert {:error, :invalid_m1_message} = Codec.decode(head <> <<77::16>> <> tail)
   end
 end

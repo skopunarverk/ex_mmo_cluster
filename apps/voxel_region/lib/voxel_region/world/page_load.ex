@@ -21,22 +21,46 @@ defmodule VoxelRegion.World.PageLoad do
   @batch 1024
 
   @typedoc "由 World 接纳 owner 构造的不可变输入上下文；PageLoad 只负责运输。"
-  @type input_context :: %{optional(:waiter) => GenServer.from(), id: reference(), arrival_ms: integer(), request_ref: reference() | nil,
-    ready_round: non_neg_integer(), ready_cutoff_ms: integer() | nil, page_dependencies: [tuple()]}
+  @type input_context :: %{
+          optional(:waiter) => GenServer.from(),
+          id: reference(),
+          arrival_ms: integer(),
+          request_ref: reference() | nil,
+          ready_round: non_neg_integer(),
+          ready_cutoff_ms: integer() | nil,
+          page_dependencies: [tuple()]
+        }
 
   @typedoc "原同步调用或异步业务条目；包裹后仍使用原 PageLoad 闸与任务生命周期。"
-  @type input_entry :: {:input, input_context(), {:call, term(), GenServer.from()} | {:info, term()}}
+  @type input_entry ::
+          {:input, input_context(), {:call, term(), GenServer.from()} | {:info, term()}}
 
   @doc "World 构造时的空状态。"
-  def new, do: %{tasks: %{}, sim: nil, held: %{}, paused: nil, pending: %{}, staged: MapSet.new(), callers: %{}, preparations: %{}}
+  def new,
+    do: %{
+      tasks: %{},
+      sim: nil,
+      held: %{},
+      paused: nil,
+      pending: %{},
+      staged: MapSet.new(),
+      callers: %{},
+      preparations: %{}
+    }
 
   @doc "准备完成至实际使用结束的唯一owner；外部baseline生成期间仍持有当前canonical读取闭包与本次已验证的干区液体集合。"
   def prepare(state, token, caller, {keys, exact, ids}, liquid_checked \\ MapSet.new()) do
     {:input, context, _} = state.input_current
     request = context.request_ref
-    put_in(state.page_load.preparations[token], %{caller: caller, monitor: Process.monitor(caller),
-      request: request, needs: {Closure.prepare_keys(state, keys), exact, ids}, payloads: %{},
-      liquid_checked: liquid_checked})
+
+    put_in(state.page_load.preparations[token], %{
+      caller: caller,
+      monitor: Process.monitor(caller),
+      request: request,
+      needs: {Closure.prepare_keys(state, keys), exact, ids},
+      payloads: %{},
+      liquid_checked: liquid_checked
+    })
   end
 
   @doc "记录指定准备作用域在补齐来源后新确认无待接纳液体的 L0 区域。"
@@ -77,16 +101,19 @@ defmodule VoxelRegion.World.PageLoad do
       %{payloads: payloads} ->
         {is_reference(ref) and Map.get(payloads, key) == ref,
          put_in(state.page_load.preparations[token].payloads, Map.delete(payloads, key))}
-      nil -> {false, state}
+
+      nil ->
+        {false, state}
     end
   end
 
   @doc "既有载荷失效入口撤销该区域在途结果与干区液体核验标记；无关事务和缓存容量淘汰不撤销。"
   def invalidate_payload(%{page_load: %{preparations: preparations}} = state, key) do
-    l0_region = case key do
-      {0, region} -> region
-      _ -> nil
-    end
+    l0_region =
+      case key do
+        {0, region} -> region
+        _ -> nil
+      end
 
     state =
       if map_size(preparations) == 0 do
@@ -101,14 +128,21 @@ defmodule VoxelRegion.World.PageLoad do
             has_payload and has_checked ->
               put_in(
                 acc.page_load.preparations[token],
-                %{prep | payloads: Map.delete(payloads, key), liquid_checked: MapSet.delete(checked, l0_region)}
+                %{
+                  prep
+                  | payloads: Map.delete(payloads, key),
+                    liquid_checked: MapSet.delete(checked, l0_region)
+                }
               )
 
             has_payload ->
               put_in(acc.page_load.preparations[token].payloads, Map.delete(payloads, key))
 
             has_checked ->
-              put_in(acc.page_load.preparations[token].liquid_checked, MapSet.delete(checked, l0_region))
+              put_in(
+                acc.page_load.preparations[token].liquid_checked,
+                MapSet.delete(checked, l0_region)
+              )
 
             true ->
               acc
@@ -148,13 +182,17 @@ defmodule VoxelRegion.World.PageLoad do
       %{caller: ^caller, monitor: monitor} ->
         Process.demonitor(monitor, [:flush])
         update_in(state.page_load.preparations, &Map.delete(&1, token))
-      _ -> state
+
+      _ ->
+        state
     end
   end
 
   @doc "caller 名下准备作用域（`token` 限定单个）的读取需求；释放前交驻留登记引用。"
   def preparation_needs(state, caller, token \\ :any) do
-    for {t, %{caller: ^caller, needs: needs}} <- state.page_load.preparations, token in [:any, t], do: needs
+    for {t, %{caller: ^caller, needs: needs}} <- state.page_load.preparations,
+        token in [:any, t],
+        do: needs
   end
 
   @doc "调用方DOWN释放它尚未完成的所有准备作用域。"
@@ -167,21 +205,38 @@ defmodule VoxelRegion.World.PageLoad do
 
   @doc "页任务、caller输入、held序列、模拟IO和外部准备的当前读取闭包；沿用Closure的自然单元。"
   def residency_dependencies(state) do
-    tasks = for {_, task} <- state.page_load.tasks, entry <- task.entries, entry != :wake, do: input_dependencies(state, entry)
-    held = for {_, entries} <- state.page_load.held, entry <- entries, do: input_dependencies(state, entry)
+    tasks =
+      for {_, task} <- state.page_load.tasks,
+          entry <- task.entries,
+          entry != :wake,
+          do: input_dependencies(state, entry)
+
+    held =
+      for {_, entries} <- state.page_load.held,
+          entry <- entries,
+          do: input_dependencies(state, entry)
+
     requests = for {_, task} <- state.page_load.tasks, do: Map.get(task, :request, :none)
     prepare = for {_, entry} <- state.page_load.preparations, do: entry.needs
     sim = if state.page_load.sim, do: [state.page_load.sim.request], else: []
-    needs = tasks ++ held ++ requests ++ prepare ++ sim ++ [{[], Map.keys(state.page_load.pending), []}]
-    if :all in needs, do: {:ok, :all}, else: {:ok, Enum.reduce(needs, {[], [], []}, fn
-      :none, acc -> acc
-      {keys, exact, ids}, {k, e, i} -> {keys ++ k, exact ++ e, ids ++ i}
-    end)}
+
+    needs =
+      tasks ++ held ++ requests ++ prepare ++ sim ++ [{[], Map.keys(state.page_load.pending), []}]
+
+    if :all in needs,
+      do: {:ok, :all},
+      else:
+        {:ok,
+         Enum.reduce(needs, {[], [], []}, fn
+           :none, acc -> acc
+           {keys, exact, ids}, {k, e, i} -> {keys ++ k, exact ++ e, ids ++ i}
+         end)}
   end
 
   @doc "同一输入当前闭包与此前动态裁决已经发现的页；运输/重放不能丢掉下一轮仍会重读的前段。"
   def input_dependencies(state, {:input, context, _} = input) do
     exact = context.page_dependencies
+
     case Closure.needs(state, message(input)) do
       :all -> :all
       :none when exact == [] -> :none
@@ -189,6 +244,7 @@ defmodule VoxelRegion.World.PageLoad do
       {keys, precise, ids} -> {keys, Enum.uniq(precise ++ exact), ids}
     end
   end
+
   def input_dependencies(state, entry), do: Closure.needs(state, message(entry))
 
   @doc "公共调用的等待边界：超时显式取消尚未接纳的挂起请求，原超时退出（结果未知）保持。"
@@ -220,23 +276,30 @@ defmodule VoxelRegion.World.PageLoad do
   @doc "同步调用或Player受管异步输入确需等待时登记唯一owner；ready与页等待复用monitor，空身份不覆盖原请求。"
   def track(state, {pid, _} = from, request) do
     case state.page_load.callers[from] do
-      nil -> put_in(state.page_load.callers[from], %{monitor: Process.monitor(pid), request: request})
+      nil ->
+        put_in(state.page_load.callers[from], %{monitor: Process.monitor(pid), request: request})
+
       %{request: nil} = caller when request != nil ->
         put_in(state.page_load.callers[from], %{caller | request: request})
-      _caller -> state
+
+      _caller ->
+        state
     end
   end
 
   defp watch(state, {:input, %{request_ref: request}, _} = input) do
     if from = Admission.from(input), do: track(state, from, request), else: state
   end
+
   defp watch(state, {:call, _, from}), do: track(state, from, nil)
   defp watch(state, _entry), do: state
 
   @doc "World 确认输入已离开等待边界：释放唯一 caller 监控；不会撤销已接纳的事务。"
   def accepted(state, from) do
     case Map.pop(state.page_load.callers, from) do
-      {nil, _} -> state
+      {nil, _} ->
+        state
+
       {caller, callers} ->
         Process.demonitor(caller.monitor, [:flush])
         put_in(state.page_load.callers, callers)
@@ -245,32 +308,55 @@ defmodule VoxelRegion.World.PageLoad do
 
   @doc "caller DOWN 或 wrapper 超时：返回 `{取消的 from | nil, 页等待后继, state}`，World 同回合退休自己的 ready 输入。"
   def cancel(state, identity) do
-    state = Enum.reduce(state.page_load.preparations, state, fn
-      {token, %{request: ^identity, caller: caller}}, acc -> release_preparation(acc, token, caller)
-      _, acc -> acc
-    end)
-    case Enum.find(state.page_load.callers, fn {_from, c} -> c.monitor == identity or c.request == identity end) do
-      nil -> {nil, [], state}
+    state =
+      Enum.reduce(state.page_load.preparations, state, fn
+        {token, %{request: ^identity, caller: caller}}, acc ->
+          release_preparation(acc, token, caller)
+
+        _, acc ->
+          acc
+      end)
+
+    case Enum.find(state.page_load.callers, fn {_from, c} ->
+           c.monitor == identity or c.request == identity
+         end) do
+      nil ->
+        {nil, [], state}
+
       {from, _caller} ->
         state = accepted(state, from)
-        {removed, tasks} = Enum.reduce(state.page_load.tasks, {[], %{}}, fn {ref, task}, {removed, tasks} ->
-          {gone, entries} = Enum.split_with(task.entries, &caller_entry?(&1, from))
-          {gone ++ removed, Map.put(tasks, ref, %{task | entries: entries})}
-        end)
-        held = Map.new(state.page_load.held, fn {key, entries} -> {key, Enum.reject(entries, &caller_entry?(&1, from))} end)
+
+        {removed, tasks} =
+          Enum.reduce(state.page_load.tasks, {[], %{}}, fn {ref, task}, {removed, tasks} ->
+            {gone, entries} = Enum.split_with(task.entries, &caller_entry?(&1, from))
+            {gone ++ removed, Map.put(tasks, ref, %{task | entries: entries})}
+          end)
+
+        held =
+          Map.new(state.page_load.held, fn {key, entries} ->
+            {key, Enum.reject(entries, &caller_entry?(&1, from))}
+          end)
+
         state = put_in(state.page_load, %{state.page_load | tasks: tasks, held: held})
-        {queued, state} = Enum.reduce(removed, {[], state}, fn entry, {queued, state} ->
-          {next, state} = release(state, order_key(message(entry)))
-          {queued ++ next, state}
-        end)
+
+        {queued, state} =
+          Enum.reduce(removed, {[], state}, fn entry, {queued, state} ->
+            {next, state} = release(state, order_key(message(entry)))
+            {queued ++ next, state}
+          end)
+
         # 没有其他 caller / 异步业务 / 模拟需求的读任务可终止；共享任务继续，驻留页不回滚。
-        state = Enum.reduce(state.page_load.tasks, state, fn
-          {ref, %{entries: [], pid: pid}}, state ->
-            Process.exit(pid, :kill)
-            Process.demonitor(ref, [:flush])
-            drop_task(state, ref)
-          _, state -> state
-        end)
+        state =
+          Enum.reduce(state.page_load.tasks, state, fn
+            {ref, %{entries: [], pid: pid}}, state ->
+              Process.exit(pid, :kill)
+              Process.demonitor(ref, [:flush])
+              drop_task(state, ref)
+
+            _, state ->
+              state
+          end)
+
         Logger.info("voxel_page_cancel reason=caller_cancelled entries=#{length(removed)}")
         {from, queued, state}
     end
@@ -281,11 +367,16 @@ defmodule VoxelRegion.World.PageLoad do
   defp caller_entry?(_, _), do: false
 
   @doc "该 DOWN 是否属于尚在等待的 caller。"
-  def caller?(state, ref), do: Enum.any?(state.page_load.callers, fn {_, c} -> c.monitor == ref end)
+  def caller?(state, ref),
+    do: Enum.any?(state.page_load.callers, fn {_, c} -> c.monitor == ref end)
 
   defp drop_task(state, ref) do
     update_in(state.page_load, fn load ->
-      %{load | tasks: Map.delete(load.tasks, ref), pending: Map.reject(load.pending, fn {_, by} -> by == ref end)}
+      %{
+        load
+        | tasks: Map.delete(load.tasks, ref),
+          pending: Map.reject(load.pending, fn {_, by} -> by == ref end)
+      }
     end)
   end
 
@@ -296,8 +387,11 @@ defmodule VoxelRegion.World.PageLoad do
   def order_key({:input, _context, entry}), do: order_key(message(entry))
   def order_key({:with_character_ctx, _cid, _ctx, inner}), do: order_key(inner)
   def order_key({tag, key, _, _, _}) when tag == :prepare_cast, do: {:action, key}
-  def order_key({tag, key, _, _}) when tag in [:authorize_cast, :prepare_beacon, :commit_beacon, :prepare_sort, :commit_sort],
-    do: {:action, key}
+
+  def order_key({tag, key, _, _})
+      when tag in [:authorize_cast, :prepare_beacon, :commit_beacon, :prepare_sort, :commit_sort],
+      do: {:action, key}
+
   def order_key({:cancel_cast, key, _reason, _k}), do: {:action, key}
   def order_key({:start_forge, key, _, _}), do: {:action, key}
   def order_key({:cancel_forge, key}), do: {:action, key}
@@ -314,16 +408,27 @@ defmodule VoxelRegion.World.PageLoad do
   def hold(state, key), do: update_in(state.page_load.held, &Map.put_new(&1, key, []))
 
   @doc "排在挂起消息之后。"
-  def enqueue(state, key, entry), do: state |> watch(entry) |> update_in([:page_load, :held, key], &(&1 ++ [entry]))
+  def enqueue(state, key, entry),
+    do: state |> watch(entry) |> update_in([:page_load, :held, key], &(&1 ++ [entry]))
 
   @doc "World 在真实接纳、失败或取消边界取出同序后继并结束排队；页任务完成本身不释放此屏障。"
   def release(state, nil), do: {[], state}
+
   def release(state, key) do
     {queued, held} = Map.pop(state.page_load.held, key, [])
     {queued, put_in(state.page_load.held, held)}
   end
 
   @doc "入口闸：`{:ready, state}` 或 `{:deferred, state}`（已挂起）。`attempt` 为重放次数。"
+  # 已摘出的门扇必须落定。模拟装页失败保留 request，恢复后重排唯一到期消息。
+  def gate(state, {:input, _, {:info, {:movable_due, _}}} = input, _) do
+    case request(state, input_dependencies(state, input)) do
+      {:ready, state} -> {:ready, state}
+      {:loading, state} -> {:deferred, %{state | movable_timer: nil}}
+      {:failed, _, state} -> {:deferred, %{state | movable_timer: nil}}
+    end
+  end
+
   def gate(%{resident: :all} = state, _entry, _attempt), do: {:ready, state}
 
   def gate(state, entry, attempt) do
@@ -336,24 +441,39 @@ defmodule VoxelRegion.World.PageLoad do
 
       {keys, exact, ids} ->
         {pages, state} = resolve_missing(state, Enum.uniq(Pages.expand(keys) ++ exact))
+
         # 未闭合的身份要定位补根；重放（attempt > 0）时只跳过定位后内存里仍没有记录的 id（查无此身份，不无限挂起）。
         # 内存里有记录而树未闭合的（让出 / 撤销暂存留下的半棵树）继续定位（评审 Fable §2.3）。
-        ids = Enum.reject(Enum.uniq(ids), &(Pages.tree_complete?(state, &1) or (attempt > 0 and not known?(state, &1))))
-        if pages == [] and ids == [], do: {:ready, state}, else: {:deferred, start(state, [entry], {keys, exact, ids}, attempt)}
+        ids =
+          Enum.reject(
+            Enum.uniq(ids),
+            &(Pages.tree_complete?(state, &1) or (attempt > 0 and not known?(state, &1)))
+          )
+
+        if pages == [] and ids == [],
+          do: {:ready, state},
+          else: {:deferred, start(state, [entry], {keys, exact, ids}, attempt)}
     end
   end
 
   @doc "裁决中途发现的闭包（刷新姿态后的射线、动态洪泛）：未驻留的页；空即可以继续裁决。"
-  def missing_keys(state, {keys, exact, _ids}), do: missing(state, Enum.uniq(Pages.expand(keys) ++ exact))
+  def missing_keys(state, {keys, exact, _ids}),
+    do: missing(state, Enum.uniq(Pages.expand(keys) ++ exact))
+
   def missing_keys(_state, _needs), do: []
 
   @doc "把消息挂起，装 `keys`（只装这些页本身）后重放（重放时重新过闸、重新裁决）。"
   def defer(state, entry, keys) do
-    entry = case entry do
-      {:input, context, original} -> {:input, %{context | page_dependencies:
-        Enum.uniq(context.page_dependencies ++ keys)}, original}
-      original -> original
-    end
+    entry =
+      case entry do
+        {:input, context, original} ->
+          {:input, %{context | page_dependencies: Enum.uniq(context.page_dependencies ++ keys)},
+           original}
+
+        original ->
+          original
+      end
+
     hold(start(state, [entry], {[], keys, []}, 1), order_key(message(entry)))
   end
 
@@ -361,7 +481,9 @@ defmodule VoxelRegion.World.PageLoad do
   定时模拟的种子页（L0 区域键，或按 state 求键的函数——`:all` 时不求）未驻留：起一个装页任务（同一时刻至多一个），装完唤醒模拟。
   返回 `{:ready | :loading, state}` 或 `{:failed, failure, state}`；真实失败必须由显式 retry 开启下一尝试。
   """
-  def request(%{page_load: %{sim: %{status: :failed} = failure}} = state, _keys), do: {:failed, failure, state}
+  def request(%{page_load: %{sim: %{status: :failed} = failure}} = state, _keys),
+    do: {:failed, failure, state}
+
   def request(%{page_load: %{sim: %{status: :loading}}} = state, _keys), do: {:loading, state}
   def request(%{resident: :all} = state, _keys), do: {:ready, state}
 
@@ -377,11 +499,14 @@ defmodule VoxelRegion.World.PageLoad do
   end
 
   @doc "显式开始一次模拟依赖恢复；loading 重入只返回同一尝试，不新起任务，不伪称已经恢复。"
-  def retry(%{page_load: %{sim: %{status: :loading, attempt_id: id}}} = state), do: {{:loading, id}, state}
+  def retry(%{page_load: %{sim: %{status: :loading, attempt_id: id}}} = state),
+    do: {{:loading, id}, state}
+
   def retry(%{page_load: %{sim: %{status: :failed, request: request}}} = state) do
     state = start_simulation(state, request)
     {{:loading, state.page_load.sim.attempt_id}, state}
   end
+
   def retry(state), do: {{:error, :simulation_io_not_failed}, state}
 
   @doc "接纳／调度分支读取唯一失败事实，不构造CLI页诊断投影。"
@@ -390,18 +515,29 @@ defmodule VoxelRegion.World.PageLoad do
 
   @doc "模拟依赖的唯一故障／读取事实；CLI投影不复制due、run或页内容。"
   def observe(%{page_load: %{sim: nil}}), do: %{status: :idle}
+
   def observe(%{page_load: %{sim: sim}}) do
     {keys, exact, _ids} = sim.request
-    view = %{status: sim.status, attempt_id: inspect(sim.attempt_id), requested_keys: page_coordinates(Enum.uniq(keys ++ exact))}
+
+    view = %{
+      status: sim.status,
+      attempt_id: inspect(sim.attempt_id),
+      requested_keys: page_coordinates(Enum.uniq(keys ++ exact))
+    }
+
     if sim.status == :failed do
-      Map.merge(view, %{reason: inspect(sim.reason), failed_at_ms: sim.failed_at_ms,
-        required_pages: page_coordinates(sim.required_pages)})
+      Map.merge(view, %{
+        reason: inspect(sim.reason),
+        failed_at_ms: sim.failed_at_ms,
+        required_pages: page_coordinates(sim.required_pages)
+      })
     else
       view
     end
   end
 
-  defp page_coordinates(keys), do: Enum.map(keys, fn {level, {x, y, z}} -> %{level: level, x: x, y: y, z: z} end)
+  defp page_coordinates(keys),
+    do: Enum.map(keys, fn {level, {x, y, z}} -> %{level: level, x: x, y: y, z: z} end)
 
   defp start_simulation(state, request) do
     sim = %{status: :loading, attempt_id: make_ref(), request: request}
@@ -409,7 +545,15 @@ defmodule VoxelRegion.World.PageLoad do
     state |> put_in([:page_load, :sim], sim) |> start([:wake], request, 0)
   end
 
-  defp simulation_missing(state, {keys, exact, _ids}), do: missing(state, Enum.uniq(Pages.expand(keys) ++ exact))
+  @doc "模拟提交失败保留原读取闭包，经同一显式 retry 恢复；失败原因进入 admission_status。"
+  def pause_simulation(state, request, reason) do
+    sim = %{attempt_id: make_ref(), request: request, status: :loading}
+    {[], next} = finish_simulation(put_in(state.page_load.sim, sim), [], reason)
+    next
+  end
+
+  defp simulation_missing(state, {keys, exact, _ids}),
+    do: missing(state, Enum.uniq(Pages.expand(keys) ++ exact))
 
   defp message({:input, _context, entry}), do: message(entry)
   defp message({:call, message, _from}), do: message
@@ -441,10 +585,12 @@ defmodule VoxelRegion.World.PageLoad do
 
   defp start(state, entries, request, attempt) do
     state = Enum.reduce(entries, state, &watch(&2, &1))
-    other = case request do
-      {keys, exact, _ids} -> pending_owner(state, Enum.uniq(Pages.expand(keys) ++ exact), nil)
-      :all -> nil
-    end
+
+    other =
+      case request do
+        {keys, exact, _ids} -> pending_owner(state, Enum.uniq(Pages.expand(keys) ++ exact), nil)
+        :all -> nil
+      end
 
     if other do
       # 入闸时已有页读 owner 即挂到它；后续按自身闭包重放，不能让取消夹在新任务发令牌之前误杀共享读。
@@ -453,12 +599,22 @@ defmodule VoxelRegion.World.PageLoad do
       world = self()
       log = state.log
       {pid, ref} = spawn_monitor(fn -> run(world, log, request) end)
-      put_in(state.page_load.tasks[ref], %{pid: pid, entries: entries, request: request, attempt: attempt, started: System.monotonic_time(:microsecond)})
+
+      put_in(state.page_load.tasks[ref], %{
+        pid: pid,
+        entries: entries,
+        request: request,
+        attempt: attempt,
+        started: System.monotonic_time(:microsecond)
+      })
     end
   end
 
   defp pending_owner(state, pages, owner),
-    do: Enum.find_value(pages, fn key -> (by = state.page_load.pending[key]) != nil and by != owner and by end)
+    do:
+      Enum.find_value(pages, fn key ->
+        (by = state.page_load.pending[key]) != nil and by != owner and by
+      end)
 
   @doc """
   World 的 `{:page_need, keys, exact, ids}`：未驻留页的令牌与内存里没有闭合的身份；都没有即 `:ready`。
@@ -476,7 +632,12 @@ defmodule VoxelRegion.World.PageLoad do
         # 已在内存但整树未闭合的身份（孤儿）仍要定位补根。
         ids = Enum.reject(Enum.uniq(ids), &Pages.tree_complete?(state, &1))
         epoch = Map.get(state, :retire_epoch, 0)
-        reply = if pages == [] and ids == [], do: :ready, else: {:load, Enum.map(pages, &{&1, epoch}), ids}
+
+        reply =
+          if pages == [] and ids == [],
+            do: :ready,
+            else: {:load, Enum.map(pages, &{&1, epoch}), ids}
+
         {reply, state}
 
       other ->
@@ -485,13 +646,23 @@ defmodule VoxelRegion.World.PageLoad do
   end
 
   defp owner(_state, nil), do: nil
-  defp owner(state, pid), do: Enum.find_value(state.page_load.tasks, fn {ref, t} -> t.pid == pid and ref end)
+
+  defp owner(state, pid),
+    do: Enum.find_value(state.page_load.tasks, fn {ref, t} -> t.pid == pid and ref end)
 
   @doc "发出读取令牌的同一 World 回合登记唯一 owner；读取期间就共享，不等暂存后认领。"
   def reserve(state, task, {:load, tokens, _ids}) do
     case owner(state, task) do
-      nil -> state
-      ref -> update_in(state.page_load.pending, &Enum.reduce(tokens, &1, fn {key, _generation}, pending -> Map.put(pending, key, ref) end))
+      nil ->
+        state
+
+      ref ->
+        update_in(
+          state.page_load.pending,
+          &Enum.reduce(tokens, &1, fn {key, _generation}, pending ->
+            Map.put(pending, key, ref)
+          end)
+        )
     end
   end
 
@@ -507,8 +678,16 @@ defmodule VoxelRegion.World.PageLoad do
     {state, loaded} = Pages.stage(state, mine, units)
     ready = Enum.filter(ready, &MapSet.member?(mine, &1))
     staged_now = for key <- keys, MapSet.member?(mine, key), into: MapSet.new(), do: key
-    state = update_in(state.page_load.staged, &MapSet.difference(MapSet.union(&1, staged_now), MapSet.new(ready)))
-    {state |> Pages.mark_resident(ready) |> update_in([:page_load, :pending], &Map.drop(&1, ready)), loaded, ready}
+
+    state =
+      update_in(
+        state.page_load.staged,
+        &MapSet.difference(MapSet.union(&1, staged_now), MapSet.new(ready))
+      )
+
+    {state
+     |> Pages.mark_resident(ready)
+     |> update_in([:page_load, :pending], &Map.drop(&1, ready)), loaded, ready}
   end
 
   @doc "World 的 `{:page_commit, task}`：整树闭合即把该任务暂存的页一次标为驻留（回 `:ok`）；覆盖页还缺就回 `{:more, 页}`、不标驻留。"
@@ -518,8 +697,12 @@ defmodule VoxelRegion.World.PageLoad do
 
     case Pages.commit_missing(state, keys) do
       [] ->
-        state = state |> Pages.mark_resident(keys) |> update_in([:page_load, :pending], &Map.drop(&1, keys))
+        state =
+          state
+          |> Pages.mark_resident(keys)
+          |> update_in([:page_load, :pending], &Map.drop(&1, keys))
           |> update_in([:page_load, :staged], &MapSet.difference(&1, MapSet.new(keys)))
+
         {:ok, state}
 
       more ->
@@ -533,7 +716,9 @@ defmodule VoxelRegion.World.PageLoad do
 
     case {state.page_load.tasks[ref], state.page_load.tasks[other]} do
       {%{} = mine, %{} = theirs} ->
-        state = put_in(state.page_load.tasks[other], %{theirs | entries: theirs.entries ++ mine.entries})
+        state =
+          put_in(state.page_load.tasks[other], %{theirs | entries: theirs.entries ++ mine.entries})
+
         put_in(state.page_load.tasks[ref], %{mine | entries: []})
 
       _ ->
@@ -554,10 +739,17 @@ defmodule VoxelRegion.World.PageLoad do
         # 任务结束（正常提交后已清；失败 / 让出时）：它暂存而未标驻留的页撤销暂存，之后别的任务可以重新暂存（数据与 PG 相同，重装幂等）。
         pending = Map.reject(state.page_load.pending, fn {_, by} -> by == ref end)
         state = put_in(state.page_load, %{state.page_load | tasks: tasks, pending: pending})
-        {entries, state} = if :wake in task.entries,
-          do: finish_simulation(state, task.entries, reason), else: {task.entries, state}
-        Logger.info("voxel_page_load entries=#{length(task.entries)} attempt=#{task.attempt} reason=#{inspect(reason)} " <>
-          "elapsed_us=#{System.monotonic_time(:microsecond) - task.started}")
+
+        {entries, state} =
+          if :wake in task.entries,
+            do: finish_simulation(state, task.entries, reason),
+            else: {task.entries, state}
+
+        Logger.info(
+          "voxel_page_load entries=#{length(task.entries)} attempt=#{task.attempt} reason=#{inspect(reason)} " <>
+            "elapsed_us=#{System.monotonic_time(:microsecond) - task.started}"
+        )
+
         {entries, task.attempt, state}
     end
   end
@@ -579,9 +771,19 @@ defmodule VoxelRegion.World.PageLoad do
 
   defp finish_simulation(state, entries, reason) do
     sim = state.page_load.sim
-    failure = Map.merge(sim, %{status: :failed, reason: reason, failed_at_ms: System.monotonic_time(:millisecond),
-      required_pages: simulation_missing(state, sim.request)})
-    Logger.error("voxel_simulation_io_failed attempt=#{inspect(sim.attempt_id)} required_pages=#{length(failure.required_pages)} reason=#{inspect(reason)}")
+
+    failure =
+      Map.merge(sim, %{
+        status: :failed,
+        reason: reason,
+        failed_at_ms: System.monotonic_time(:millisecond),
+        required_pages: simulation_missing(state, sim.request)
+      })
+
+    Logger.error(
+      "voxel_simulation_io_failed attempt=#{inspect(sim.attempt_id)} required_pages=#{length(failure.required_pages)} reason=#{inspect(reason)}"
+    )
+
     {entries, put_in(state.page_load.sim, failure)}
   end
 
@@ -603,7 +805,8 @@ defmodule VoxelRegion.World.PageLoad do
     end
   end
 
-  def run(world, {backend, handle}, {keys, exact, ids}), do: loop(world, backend, handle, keys, exact, ids, empty())
+  def run(world, {backend, handle}, {keys, exact, ids}),
+    do: loop(world, backend, handle, keys, exact, ids, empty())
 
   # 闭包在任务里按 PG 行闭合（评审 A1 / F2）：每轮读页、在任务里解码、增量求闭包（`Pages.closure_add/2`），并把解码结果按固定规模分批
   # 交 World 暂存（`:page_stage`，每批一个 World 回合，回合有上界）；整树闭合后一次 `:page_commit` 标记驻留。暂存页在此之前不驻留，
@@ -614,7 +817,8 @@ defmodule VoxelRegion.World.PageLoad do
   # 每轮按小批流式读页、限并发解码、暂存并立即 GC，避免如园等高密度大城百页解码项同时滞留在任务堆内冲垮容器内存。
   @read_page_chunk 16
 
-  defp empty, do: %{pages: MapSet.new(), located: %{}, asked: MapSet.new(), closure: Pages.closure_new()}
+  defp empty,
+    do: %{pages: MapSet.new(), located: %{}, asked: MapSet.new(), closure: Pages.closure_new()}
 
   defp loop(world, backend, handle, keys, exact, ids, acc) do
     exact = Enum.reject(exact, &MapSet.member?(acc.pages, &1))
@@ -640,7 +844,8 @@ defmodule VoxelRegion.World.PageLoad do
           |> Enum.map(&elem(&1, 0))
           |> Enum.chunk_every(@read_page_chunk)
           |> Enum.reduce({acc.closure, 0, 0, 0, 0, 0, 0, 0}, fn chunk_keys,
-                                                                 {c, r_us, d_us, cl_us, st_us, r_cnt, b_cnt, st_cnt} ->
+                                                                {c, r_us, d_us, cl_us, st_us,
+                                                                 r_cnt, b_cnt, st_cnt} ->
             ct0 = System.monotonic_time(:microsecond)
             rows = backend.read_pages(handle, chunk_keys, Pages.fragment_codes()).rows
             ct1 = System.monotonic_time(:microsecond)
@@ -663,7 +868,8 @@ defmodule VoxelRegion.World.PageLoad do
             :erlang.garbage_collect(self())
 
             {next_closure, r_us + (ct1 - ct0), d_us + (ct2 - ct1), cl_us + (ct3 - ct2),
-             st_us + (ct4 - ct3), r_cnt + length(rows), b_cnt + chunk_bytes, st_cnt + chunk_stages}
+             st_us + (ct4 - ct3), r_cnt + length(rows), b_cnt + chunk_bytes,
+             st_cnt + chunk_stages}
           end)
 
         acc = %{
@@ -696,7 +902,12 @@ defmodule VoxelRegion.World.PageLoad do
     |> Enum.zip(Pages.ready_batches(keys, batches))
     |> Enum.with_index()
     |> Enum.each(fn {{batch, ready}, i} ->
-      {:ok, _} = GenServer.call(world, {:page_stage, self(), if(i == 0, do: keys, else: []), batch, ready}, :infinity)
+      {:ok, _} =
+        GenServer.call(
+          world,
+          {:page_stage, self(), if(i == 0, do: keys, else: []), batch, ready},
+          :infinity
+        )
     end)
 
     length(batches)
@@ -731,7 +942,10 @@ defmodule VoxelRegion.World.PageLoad do
       {{:load, tokens, ids}, state} ->
         located = backend.locate(handle, Enum.map(ids, &Pages.locator_key/1))
         {batch, rest} = Enum.split(tokens, @batch)
-        %{rows: rows} = backend.read_pages(handle, Enum.map(batch, &elem(&1, 0)), Pages.fragment_codes())
+
+        %{rows: rows} =
+          backend.read_pages(handle, Enum.map(batch, &elem(&1, 0)), Pages.fragment_codes())
+
         {state, {more, ids}, _rows} = adopt(state, batch, rows, located)
         load_sync(state, [], Enum.map(rest, &elem(&1, 0)) ++ more, ids)
     end

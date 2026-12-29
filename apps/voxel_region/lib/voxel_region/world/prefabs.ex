@@ -97,6 +97,7 @@ defmodule VoxelRegion.World.Prefabs do
 
   def owner_cells(state, id) do
     case state.instances[id] do
+      %{in_transit: true} -> []
       %{fine: _} = row -> Fine.macros(row)
       _ -> subtree_cells(state, subtree_ids(state, id))
     end
@@ -106,6 +107,7 @@ defmodule VoxelRegion.World.Prefabs do
     fine =
       for id <- ids,
           %{fine: _} = row <- [Map.get(state.instances, id)],
+          not Map.get(row, :in_transit, false),
           m <- Fine.macros(row),
           do: m
 
@@ -127,6 +129,10 @@ defmodule VoxelRegion.World.Prefabs do
   end
 
   def clear_subtree_with_fine(state, ids, cells \\ nil) do
+    # 显式拆树先退休在途身份；工具只清框架格时保留仍在世的子叶。
+    moving = Enum.filter(ids, &get_in(state.instances, [&1, :in_transit]))
+    state = VoxelRegion.World.MovableParts.drop(state, moving)
+
     removed_fine =
       for id <- ids, %{fine: _} = row <- [Map.get(state.instances, id)], do: {id, row}
 
@@ -218,7 +224,16 @@ defmodule VoxelRegion.World.Prefabs do
         operation_kind: if(kind == :voxel_prefab_remove_v1, do: 1, else: 2)
       })
 
-    case fetch_instance(state, r.instance_id) do
+    target =
+      with {:ok, instance} <- fetch_instance(state, r.instance_id),
+           :ok <-
+             if(kind == :voxel_prefab_replace_v1, do: replaceable(state, instance), else: :ok),
+           do: {:ok, instance}
+
+    case target do
+      {:ok, %{in_transit: true}} ->
+        {:reply, {:error, :busy}, state}
+
       {:ok, %{fine: _} = row} when kind == :voxel_prefab_remove_v1 ->
         Fine.remove(state, r.instance_id, row, actor)
 
@@ -299,6 +314,9 @@ defmodule VoxelRegion.World.Prefabs do
         {:reply, {:error, reason}, before}
     end
   end
+
+  def prefab_payment(_, state, _, %{movable_commit: true} = settlement),
+    do: {:ok, state, Map.delete(settlement, :movable_commit)}
 
   def prefab_payment(before, state, cells, %{prefab_actor: actor} = settlement) do
     # 支撑裁剪完成后，只按实际前后差额一次结算；可用本次回收支付替换，不从模板退款。
@@ -384,6 +402,11 @@ defmodule VoxelRegion.World.Prefabs do
       end)
 
     delta = Mechanisms.payment(delta, before, state)
+
+    delta =
+      for %{bill: bill} <- VoxelRegion.World.MovableParts.retired(before, state), reduce: delta do
+        acc -> Map.merge(acc, bill, fn _, a, b -> a + b end)
+      end
 
     with {:ok, delta} <- fine_prefab_payment(delta, before, state),
          delta = Map.reject(delta, fn {_, n} -> n == 0 end),
@@ -597,42 +620,13 @@ defmodule VoxelRegion.World.Prefabs do
     removed_micro = changed_phase_micro(before, state, cells)
     added_micro = changed_phase_micro(state, before, cells)
 
-    ratios =
-      removed_micro
-      |> Enum.uniq_by(& &1.owner)
-      |> Map.new(fn target ->
-        if local_damage_owner?(before, target.owner) do
-          {target.owner, 1.0}
-        else
-          component = property_state(before, %{target | granularity: 2})
-          {target.owner, component.hp / component.max_hp}
-        end
-      end)
-
     removed =
       Enum.map(removed, fn {cell, m} ->
         {m, Map.get(before.liquid_units, cell, liquid_capacity(before)),
          Phase.pair(Map.fetch!(old_values, cell))}
       end) ++
-        Enum.map(removed_micro, fn target ->
-          row = property_state(before, target)
-
-          energy =
-            Phase.energy(
-              row,
-              Damage.volume(1),
-              before.properties.materials[target.material],
-              ambient_at(before, Damage.macro(target))
-            )
-
-          ratio =
-            if local_damage_owner?(before, target.owner),
-              do: row.hp / row.max_hp,
-              else: ratios[target.owner]
-
-          {target.material, before.material_units_per_micro,
-           Phase.quantize({energy, before.material_units_per_micro * ratio})}
-        end)
+        phase_micro_refunds(before, removed_micro) ++
+        Enum.flat_map(VoxelRegion.World.MovableParts.retired(before, state), & &1.phase_refunds)
 
     {inventory, balances} =
       Enum.reduce(removed, {%{}, state.material_balances}, fn {m, q, value},
@@ -1008,6 +1002,12 @@ defmodule VoxelRegion.World.Prefabs do
               }
             end)
 
+          next =
+            VoxelRegion.World.MovableParts.register(
+              next,
+              Enum.map(nodes, fn {id, row, _} -> {id, row} end) ++ fine_nodes
+            )
+
           if fine_nodes == [] do
             prefab_settle(
               before,
@@ -1187,6 +1187,13 @@ defmodule VoxelRegion.World.Prefabs do
           phase_preserved
         )
 
+      state =
+        Enum.reduce(VoxelRegion.World.MovableParts.retired(before, state), state, fn tr, s ->
+          if s.thermal,
+            do: %{s | thermal: Tools.account_removal(s.thermal, tr.snapshot.removal_cost)},
+            else: s
+        end)
+
       {state, phase_rows} = Phases.put_phase_values(state, phase_values)
       {state, micro_rows} = put_prefab_phase_micro(state, phase_micro)
       {state, product_rows} = HeatCommit.put_transform_products(state, products)
@@ -1334,6 +1341,58 @@ defmodule VoxelRegion.World.Prefabs do
            do: macros,
            else: (_ -> [])
 
-    owner_cells(state, r.instance_id) ++ replacement
+    ids = subtree_ids(state, r.instance_id)
+
+    # 授权覆盖两端，实际清除与退款只看存活格和冻结包，避免清掉途中抢占者的方块。
+    moving =
+      for key <- state.movable_active,
+          p = state.movable_parts[key],
+          MapSet.member?(ids, p.leaf_id),
+          cell <- VoxelRegion.World.MovableParts.endpoints(p.transit),
+          do: cell
+
+    Enum.uniq(subtree_cells(state, ids) ++ moving ++ replacement)
+  end
+
+  @doc "替换必须重验完整关节，玩家和运维都不能直接换扇。"
+  def replaceable(state, %{parent_id: parent, component_slot: slot})
+      when is_map_key(state.movable_parts, {parent, slot}),
+      do: {:error, :invalid_definition}
+
+  def replaceable(_, _), do: :ok
+
+  @doc "逐格结算相态焓与完整度，开合前冻结和普通拆除共用。"
+  def phase_micro_refunds(before, removed_micro) do
+    ratios =
+      removed_micro
+      |> Enum.uniq_by(& &1.owner)
+      |> Map.new(fn target ->
+        if local_damage_owner?(before, target.owner) do
+          {target.owner, 1.0}
+        else
+          component = property_state(before, %{target | granularity: 2})
+          {target.owner, component.hp / component.max_hp}
+        end
+      end)
+
+    Enum.map(removed_micro, fn target ->
+      row = property_state(before, target)
+
+      energy =
+        Phase.energy(
+          row,
+          Damage.volume(1),
+          before.properties.materials[target.material],
+          ambient_at(before, Damage.macro(target))
+        )
+
+      ratio =
+        if local_damage_owner?(before, target.owner),
+          do: row.hp / row.max_hp,
+          else: ratios[target.owner]
+
+      {target.material, before.material_units_per_micro,
+       Phase.quantize({energy, before.material_units_per_micro * ratio})}
+    end)
   end
 end

@@ -9,22 +9,41 @@ defmodule VoxelRegion.World.Definitions do
   def start(state, from, request, operation) do
     world = self()
     token = make_ref()
-    {pid, monitor} = spawn_monitor(fn ->
-      result = try do
-        execute(world, token, operation)
-      rescue
-        error -> {:error, {:definition_prepare, Exception.message(error)}}
-      catch
-        :exit, reason -> {:error, {:definition_prepare_exit, reason}}
-      end
-      send(world, {:prefab_ready, token, result})
-    end)
+
+    {pid, monitor} =
+      spawn_monitor(fn ->
+        result =
+          try do
+            execute(world, token, operation)
+          rescue
+            error -> {:error, {:definition_prepare, Exception.message(error)}}
+          catch
+            :exit, reason -> {:error, {:definition_prepare_exit, reason}}
+          end
+
+        send(world, {:prefab_ready, token, result})
+      end)
+
     input_bytes = operation_bytes(operation)
-    row = %{from: from, pid: pid, monitor: monitor, ids: MapSet.new(), input_bytes: input_bytes, source_bytes: input_bytes,
-      started: System.monotonic_time(:microsecond)}
+
+    row = %{
+      from: from,
+      pid: pid,
+      monitor: monitor,
+      ids: MapSet.new(),
+      input_bytes: input_bytes,
+      source_bytes: input_bytes,
+      started: System.monotonic_time(:microsecond)
+    }
+
     state = PageLoad.track(state, from, request)
-    {:deferred, %{state | prefab_requests: Map.put(state.prefab_requests, token, row),
-      prefab_source_bytes: state.prefab_source_bytes + input_bytes}}
+
+    {:deferred,
+     %{
+       state
+       | prefab_requests: Map.put(state.prefab_requests, token, row),
+         prefab_source_bytes: state.prefab_source_bytes + input_bytes
+     }}
   end
 
   @doc "向本请求worker提供指定子闭包的轻描述及已缓存原字节；不读磁盘。"
@@ -32,18 +51,28 @@ defmodule VoxelRegion.World.Definitions do
     with %{pid: ^pid} = request <- Map.get(state.prefab_requests, token),
          {:ok, ids} <- select(state.prefabs, roots, mode) do
       descriptors = Map.take(state.prefabs, ids)
-      {cached, cache} = Enum.reduce(ids, {%{}, state.cache}, fn id, {values, cache} ->
-        case Cache.get(cache, {:prefab, id}) do
-          {:ok, entry, next} -> {Map.put(values, id, entry.bytes), next}
-          {:miss, next} -> {values, next}
-        end
-      end)
+
+      {cached, cache} =
+        Enum.reduce(ids, {%{}, state.cache}, fn id, {values, cache} ->
+          case Cache.get(cache, {:prefab, id}) do
+            {:ok, entry, next} -> {Map.put(values, id, entry.bytes), next}
+            {:miss, next} -> {values, next}
+          end
+        end)
+
       with {:ok, cache} <- Cache.pin(cache, Enum.map(Map.keys(cached), &{:prefab, &1}), token) do
-        size = request.input_bytes + Enum.sum(for {_, entry} <- descriptors, do: entry.source_bytes)
+        size =
+          request.input_bytes + Enum.sum(for {_, entry} <- descriptors, do: entry.source_bytes)
+
         row = %{request | ids: MapSet.new(ids), source_bytes: size}
-        {{:ok, descriptors, cached}, %{state | cache: cache,
-          prefab_source_bytes: state.prefab_source_bytes + size - request.source_bytes,
-          prefab_requests: Map.put(state.prefab_requests, token, row)}}
+
+        {{:ok, descriptors, cached},
+         %{
+           state
+           | cache: cache,
+             prefab_source_bytes: state.prefab_source_bytes + size - request.source_bytes,
+             prefab_requests: Map.put(state.prefab_requests, token, row)
+         }}
       else
         {:error, reason, _} -> {{:error, {:definition_cache, reason}}, state}
       end
@@ -79,10 +108,15 @@ defmodule VoxelRegion.World.Definitions do
   def finish(state, token, result) do
     case Map.fetch(state.prefab_requests, token) do
       {:ok, request} ->
-        Logger.info("voxel_prefab_prepared source_bytes=#{request.source_bytes} result_bytes=#{:erlang.external_size(result)} elapsed_us=#{System.monotonic_time(:microsecond) - request.started}")
+        Logger.info(
+          "voxel_prefab_prepared source_bytes=#{request.source_bytes} result_bytes=#{:erlang.external_size(result)} elapsed_us=#{System.monotonic_time(:microsecond) - request.started}"
+        )
+
         GenServer.reply(request.from, result)
         retire(state, token, request)
-      :error -> state
+
+      :error ->
+        state
     end
   end
 
@@ -107,34 +141,47 @@ defmodule VoxelRegion.World.Definitions do
   end
 
   @doc "owner关闭时停止尚未完成的本地准备。"
-  def stop(state), do: Enum.each(state.prefab_requests, fn {_, row} -> Process.exit(row.pid, :kill) end)
+  def stop(state),
+    do: Enum.each(state.prefab_requests, fn {_, row} -> Process.exit(row.pid, :kill) end)
 
   defp retire(state, token, row) do
     Process.demonitor(row.monitor, [:flush])
     state = PageLoad.accepted(state, row.from)
-    %{state | cache: Cache.release(state.cache, token),
-      prefab_source_bytes: state.prefab_source_bytes - row.source_bytes,
-      prefab_requests: Map.delete(state.prefab_requests, token)}
+
+    %{
+      state
+      | cache: Cache.release(state.cache, token),
+        prefab_source_bytes: state.prefab_source_bytes - row.source_bytes,
+        prefab_requests: Map.delete(state.prefab_requests, token)
+    }
   end
 
   defp execute(world, token, {:definition, id}) do
-    with {:ok, _descriptors, bytes} <- bytes(world, token, [id], :exact), do: {:ok, Map.fetch!(bytes, id)}
+    with {:ok, _descriptors, bytes} <- bytes(world, token, [id], :exact),
+         do: {:ok, Map.fetch!(bytes, id)}
   end
+
   defp execute(world, token, {:definitions, ids}) do
     with {:ok, _descriptors, bytes} <- bytes(world, token, ids, :exact), do: {:ok, bytes}
   end
+
   defp execute(world, token, {:geometry, id}) do
     with {:ok, descriptors, bytes} <- bytes(world, token, [id]) do
-      case Map.fetch!(descriptors,id) do
-        %{summary: %{fine: _}}=descriptor -> {:ok,descriptor}
-        _ -> compile_geometry(bytes,id)
+      case Map.fetch!(descriptors, id) do
+        %{summary: %{fine: _}} = descriptor -> {:ok, descriptor}
+        _ -> compile_geometry(bytes, id)
       end
     else
-      {:error, :definition_not_found}=error -> error
-      {:error, reason}=error ->
+      {:error, :definition_not_found} = error ->
+        error
+
+      {:error, reason} = error ->
         if Prefab.Fine.official?(id) do
-          Logger.error("fine_definition_unavailable id=#{Base.encode16(id)} reason=#{inspect(reason)}")
-          {:error,:definition_unavailable}
+          Logger.error(
+            "fine_definition_unavailable id=#{Base.encode16(id)} reason=#{inspect(reason)}"
+          )
+
+          {:error, :definition_unavailable}
         else
           error
         end
@@ -143,7 +190,8 @@ defmodule VoxelRegion.World.Definitions do
 
   defp execute(world, token, {kind, binary}) when kind in [:compile, :preview] do
     with {:ok, id, draft} <- Prefab.runtime_input(binary),
-         {:ok, descriptors, bytes} <- bytes(world, token, Enum.map(draft.children, & &1.definition_id)),
+         {:ok, descriptors, bytes} <-
+           bytes(world, token, Enum.map(draft.children, & &1.definition_id)),
          {:ok, definitions} <- decode(bytes) do
       case Prefab.compile_input(id, draft, descriptors, definitions, kind) do
         {:ok, id, geometry} -> {:ok, id, compact(geometry)}
@@ -154,67 +202,102 @@ defmodule VoxelRegion.World.Definitions do
   end
 
   defp execute(world, token, {:import, incoming}) when is_map(incoming) do
-    with {:ok, known} <- GenServer.call(world, {:prefab_known, token, Map.keys(incoming)}, :infinity),
-         :ok <- validate_sources(incoming,known) do
-    unknown = Map.drop(incoming, Map.keys(known))
-    decoded = Enum.reduce_while(unknown, {:ok, %{}}, fn {id, binary}, {:ok, inputs} ->
-      case Prefab.runtime_input(binary) do
-        {:ok, ^id, definition} -> {:cont, {:ok, Map.put(inputs, id, definition)}}
-        {:ok, _, _} -> {:halt, {:error, :definition_content_mismatch}}
-        error -> {:halt, error}
+    with {:ok, known} <-
+           GenServer.call(world, {:prefab_known, token, Map.keys(incoming)}, :infinity),
+         :ok <- validate_sources(incoming, known) do
+      unknown = Map.drop(incoming, Map.keys(known))
+
+      decoded =
+        Enum.reduce_while(unknown, {:ok, %{}}, fn {id, binary}, {:ok, inputs} ->
+          case Prefab.runtime_input(binary) do
+            {:ok, ^id, definition} -> {:cont, {:ok, Map.put(inputs, id, definition)}}
+            {:ok, _, _} -> {:halt, {:error, :definition_content_mismatch}}
+            error -> {:halt, error}
+          end
+        end)
+
+      with {:ok, inputs} <- decoded,
+           external =
+             for(
+               {_, definition} <- inputs,
+               child <- definition.children,
+               not Map.has_key?(inputs, child.definition_id),
+               uniq: true,
+               do: child.definition_id
+             ),
+           {:ok, descriptors, raw} <- bytes(world, token, external),
+           {:ok, definitions} <- decode(raw) do
+        compile_import(inputs, unknown, descriptors, definitions, %{})
       end
-    end)
-    with {:ok, inputs} <- decoded,
-         external = for({_, definition} <- inputs, child <- definition.children,
-           not Map.has_key?(inputs, child.definition_id), uniq: true, do: child.definition_id),
-         {:ok, descriptors, raw} <- bytes(world, token, external),
-         {:ok, definitions} <- decode(raw) do
-      compile_import(inputs, unknown, descriptors, definitions, %{})
-    end
     end
   end
 
   # 已知定义也必须核对包内原文。未知 Fine 不能走普通运行时导入。
-  defp validate_sources(incoming,known) do
-    if Enum.all?(incoming,fn
-      {key,<<"VXPD",11::32-little,_::binary>>=bytes} ->
-        Prefab.Fine.official?(key) and Map.has_key?(known,key) and :crypto.hash(:sha256,bytes)==key
-      {key,_} -> not Prefab.Fine.official?(key)
-    end),do: :ok,else: {:error,:fine_unsupported}
+  defp validate_sources(incoming, known) do
+    if Enum.all?(incoming, fn
+         {key, <<"VXPD", 11::32-little, _::binary>> = bytes} ->
+           Prefab.Fine.official?(key) and Map.has_key?(known, key) and
+             :crypto.hash(:sha256, bytes) == key
+
+         {key, _} ->
+           not Prefab.Fine.official?(key)
+       end), do: :ok, else: {:error, :fine_unsupported}
   end
 
-  defp compile_geometry(bytes,id) do
+  defp compile_geometry(bytes, id) do
     with {:ok, definitions} <- decode(bytes),
-         {:ok, geometry} <- Prefab.compile_id(definitions, id), do: {:ok, compact(geometry)}
+         {:ok, geometry} <- Prefab.compile_id(definitions, id),
+         do: {:ok, compact(geometry)}
   end
 
-  defp compile_import(pending, _incoming, _descriptors, _definitions, prepared) when map_size(pending) == 0,
-    do: {:ok, prepared}
+  defp compile_import(pending, _incoming, _descriptors, _definitions, prepared)
+       when map_size(pending) == 0,
+       do: {:ok, prepared}
+
   defp compile_import(pending, incoming, descriptors, definitions, prepared) do
-    ready = Enum.filter(pending, fn {_, definition} ->
-      Enum.all?(definition.children, &Map.has_key?(descriptors, &1.definition_id))
-    end)
+    ready =
+      Enum.filter(pending, fn {_, definition} ->
+        Enum.all?(definition.children, &Map.has_key?(descriptors, &1.definition_id))
+      end)
+
     if ready == [] do
       {:error, :definition_dependencies}
     else
-      Enum.reduce_while(ready, {:ok, descriptors, definitions, prepared}, fn {id, definition}, {:ok, desc, defs, out} ->
+      Enum.reduce_while(ready, {:ok, descriptors, definitions, prepared}, fn {id, definition},
+                                                                             {:ok, desc, defs,
+                                                                              out} ->
         case Prefab.compile_input(id, definition, desc, defs, :compile) do
           {:ok, ^id, geometry} ->
             row = Catalog.descriptor(id, nil, byte_size(incoming[id]), geometry)
-            {:cont, {:ok, Map.put(desc, id, row), Map.put(defs, id, definition), Map.put(out, id, row)}}
-          error -> {:halt, error}
+
+            {:cont,
+             {:ok, Map.put(desc, id, row), Map.put(defs, id, definition), Map.put(out, id, row)}}
+
+          error ->
+            {:halt, error}
         end
       end)
       |> case do
-        {:ok, desc, defs, out} -> compile_import(Map.drop(pending, Enum.map(ready, &elem(&1,0))), incoming, desc, defs, out)
-        error -> error
+        {:ok, desc, defs, out} ->
+          compile_import(
+            Map.drop(pending, Enum.map(ready, &elem(&1, 0))),
+            incoming,
+            desc,
+            defs,
+            out
+          )
+
+        error ->
+          error
       end
     end
   end
 
   defp bytes(world, token, roots, mode \\ :closure) do
-    with {:ok, descriptors, cached} <- GenServer.call(world, {:prefab_inputs, token, {mode, roots}}, :infinity) do
-      Enum.reduce_while(descriptors, {:ok, descriptors, cached}, fn {id, entry}, {:ok, desc, values} ->
+    with {:ok, descriptors, cached} <-
+           GenServer.call(world, {:prefab_inputs, token, {mode, roots}}, :infinity) do
+      Enum.reduce_while(descriptors, {:ok, descriptors, cached}, fn {id, entry},
+                                                                    {:ok, desc, values} ->
         if Map.has_key?(values, id) do
           {:cont, {:ok, desc, values}}
         else
@@ -230,21 +313,40 @@ defmodule VoxelRegion.World.Definitions do
   end
 
   defp select(catalog, ids, :closure), do: Catalog.closure(catalog, ids)
+
   defp select(catalog, ids, :exact) do
     if Enum.all?(ids, &Map.has_key?(catalog, &1)),
-      do: {:ok, Enum.uniq(ids)}, else: {:error, :definition_not_found}
+      do: {:ok, Enum.uniq(ids)},
+      else: {:error, :definition_not_found}
   end
 
-  defp decode(bytes), do: Enum.reduce_while(bytes, {:ok, %{}}, fn {id, binary}, {:ok, definitions} ->
-    case Prefab.decode(binary) do
-      {:ok, definition} -> {:cont, {:ok, Map.put(definitions, id, definition)}}
-      error -> {:halt, error}
-    end
-  end)
+  defp decode(bytes),
+    do:
+      Enum.reduce_while(bytes, {:ok, %{}}, fn {id, binary}, {:ok, definitions} ->
+        case Prefab.decode(binary) do
+          {:ok, definition} -> {:cont, {:ok, Map.put(definitions, id, definition)}}
+          error -> {:halt, error}
+        end
+      end)
 
-  defp compact(geometry), do: Map.put(geometry, :definition, Map.take(geometry.definition, [:presentation_bindings, :mechanism]))
+  defp compact(geometry) do
+    keys =
+      if Map.has_key?(geometry.definition, :movable_joints),
+        do: [:movable_joints, :children],
+        else: []
 
-  defp operation_bytes({kind, bytes}) when kind in [:compile, :preview] and is_binary(bytes), do: byte_size(bytes)
-  defp operation_bytes({:import, incoming}) when is_map(incoming), do: Enum.sum(for {_, bytes} <- incoming, do: byte_size(bytes))
+    Map.put(
+      geometry,
+      :definition,
+      Map.take(geometry.definition, [:presentation_bindings, :mechanism | keys])
+    )
+  end
+
+  defp operation_bytes({kind, bytes}) when kind in [:compile, :preview] and is_binary(bytes),
+    do: byte_size(bytes)
+
+  defp operation_bytes({:import, incoming}) when is_map(incoming),
+    do: Enum.sum(for {_, bytes} <- incoming, do: byte_size(bytes))
+
   defp operation_bytes(_), do: 0
 end

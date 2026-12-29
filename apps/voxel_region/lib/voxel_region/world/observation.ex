@@ -79,8 +79,10 @@ defmodule VoxelRegion.World.Observation do
 
       solids =
         state
-        |> Structures.stationary_contact_solids()
+        |> contact_solids()
+        |> Enum.map(&elem(&1, 1))
         |> Enum.filter(&VoxelRegion.PropertyObservation.solid_in_window?(&1, box))
+        |> Enum.sort_by(&{&1.seq, &1.n})
 
       properties =
         if include_properties,
@@ -108,6 +110,12 @@ defmodule VoxelRegion.World.Observation do
         }
         |> Map.merge(properties)
         |> Map.put(:food_receipts, state.food_receipts)
+        |> Map.put(
+          :movable_view,
+          Map.get_lazy(state, :movable_view, fn ->
+            VoxelRegion.World.MovableSync.freeze(state, box)
+          end)
+        )
 
       Logger.info(
         "voxel_window_prepare seq=#{state.seq} box=#{inspect(box)} regions=#{length(regions)} " <>
@@ -191,6 +199,7 @@ defmodule VoxelRegion.World.Observation do
           do: {cell, Map.take(source, [:remaining_j, :power_w])}
 
     ledger = Map.put(ledger, :sources, sources)
+
     ledger =
       for {mj, j} <- [
             infowave_prop_radiation_mj: :infowave_prop_radiation_j,
@@ -1218,21 +1227,23 @@ defmodule VoxelRegion.World.Observation do
   @doc "发布已提交的规范增量，并同步通知目录订阅者重新读取发生变化的锚点。"
   def fanout_canonical(state, txn, chunks, keys, before) do
     VoxelRegion.World.ServiceAnchors.notify_changes(state, txn, keys, before)
-    publish_canonical(state, txn, chunks, keys, before)
+    state = VoxelRegion.World.MovableParts.committed(before, state)
+    {state, sync} = VoxelRegion.World.MovableSync.publish(before, state)
+    publish_canonical(state, txn, chunks, sync, before)
   end
 
   defp publish_canonical(
          %{canonical_subs: subs} = state,
          _txn,
          _chunks,
-         _keys,
+         _sync,
          _before
        )
        when map_size(subs) == 0 do
-    %{state | published_contact_solids: Structures.stationary_contact_solids_map(state)}
+    %{state | published_contact_solids: contact_solids(state)}
   end
 
-  defp publish_canonical(state, %{coord: _} = entry, chunks, keys, before) do
+  defp publish_canonical(state, %{coord: _} = entry, chunks, sync, before) do
     publish_canonical(
       state,
       Map.merge(
@@ -1240,18 +1251,26 @@ defmodule VoxelRegion.World.Observation do
         Map.take(entry, [:property_states, :epochs, :anima])
       ),
       chunks,
-      keys,
+      sync,
       before
     )
   end
 
-  defp publish_canonical(state, transaction, chunks, _keys, before) do
+  defp publish_canonical(state, transaction, chunks, sync, before) do
     code = shard_code(state)
     transaction = property_transaction(before, state, transaction)
     transaction = if code > 0, do: Map.put(transaction, :shard_id, code), else: transaction
     prev_solids = Map.get(state, :published_contact_solids, %{})
-    curr_solids = Structures.stationary_contact_solids_map(state)
+    curr_solids = contact_solids(state)
     all_solid_ops = diff_contact_solids(prev_solids, curr_solids)
+
+    # 撤除及移出窗口的判定依赖提交前的碰撞体。每个不同的盒只投影一次，
+    # 实时发布和固定窗补尾共享该切点的操作、施法者与 chunk，不保留整份旧世界。
+    collisions =
+      for box <- Enum.uniq(Map.values(state.canonical_subs)), into: %{} do
+        ops = project_solid_ops(all_solid_ops, prev_solids, box)
+        {box, {ops, Structures.contact_solid_casters(state, ops), window_chunks(chunks, box)}}
+      end
 
     Enum.each(state.canonical_subs, fn {pid, box} ->
       # 只读验收证据：真实 canonical 订阅的投影前流动帧，保留排他上界。
@@ -1272,23 +1291,39 @@ defmodule VoxelRegion.World.Observation do
         )
       end
 
-      projected_solid_ops = project_solid_ops(all_solid_ops, prev_solids, box)
+      {ops, casters, window_chunks} = Map.fetch!(collisions, box)
+
+      # 只在该窗口的事务投影附带门禁和轨迹差异，不进入日志或 0x79 字节。
+      projected =
+        transaction |> VoxelRegion.PropertyObservation.project(box) |> project_movable(sync, box)
 
       delta = %CanonicalDelta{
         transaction_seq: state.seq,
-        transaction: VoxelRegion.PropertyObservation.project(transaction, box),
-        chunks: Enum.filter(chunks, &CollisionSource.in_box?(&1.coord, box)),
-        solid_ops: projected_solid_ops,
-        solid_casters: Structures.contact_solid_casters(state, projected_solid_ops),
+        transaction: projected,
+        chunks: window_chunks,
+        solid_ops: ops,
+        solid_casters: casters,
         shard_id: code
       }
 
       send(Map.fetch!(state.canonical_feeds, pid), {:canonical_delta, delta})
     end)
 
+    # 固定窗移交只能沿相同 L0 盒续接。保留同切点的稀疏行，绝不按当前门态重算或保留订阅 PID。
+    retained = Map.drop(transaction, VoxelRegion.World.Log.broadcast_only())
+
+    retained =
+      if map_size(sync) == 0, do: retained, else: Map.put(retained, :movable_windows, sync)
+
+    # 无实体操作时，已冻结的 chunk 坐标足以按盒筛选，无须为每笔地形编辑再存窗口表。
+    retained =
+      if all_solid_ops == [],
+        do: retained,
+        else: Map.put(retained, :collision_windows, collisions)
+
     full_delta = %CanonicalDelta{
       transaction_seq: state.seq,
-      transaction: Map.drop(transaction, VoxelRegion.World.Log.broadcast_only()),
+      transaction: retained,
       chunks: chunks,
       solid_ops: all_solid_ops,
       solid_casters: Structures.contact_solid_casters(state, all_solid_ops),
@@ -1337,5 +1372,46 @@ defmodule VoxelRegion.World.Observation do
         []
       end
     end)
+  end
+
+  @doc "冻结视图与增量共同使用的接触碰撞投影。"
+  def contact_solids(%{snapshot_solids: solids}), do: solids
+
+  def contact_solids(state) do
+    Map.merge(
+      Structures.stationary_contact_solids_map(state),
+      VoxelRegion.World.MovableParts.transit_solids_map(state)
+    )
+  end
+
+  @doc "固定窗移交按提交切点恢复与实时发布相同的关节及碰撞差异，空投影仍保留原事务序号。"
+  def window_tail(deltas, box) do
+    Enum.map(deltas, fn delta ->
+      {sync, txn} = Map.pop(delta.transaction, :movable_windows, %{})
+      {collisions, txn} = Map.pop(txn, :collision_windows)
+
+      {ops, casters, chunks} =
+        if collisions,
+          do: Map.get(collisions, box, {[], %{}, []}),
+          else: {[], %{}, window_chunks(delta.chunks, box)}
+
+      %{
+        delta
+        | transaction: project_movable(txn, sync, box),
+          solid_ops: ops,
+          solid_casters: casters,
+          chunks: chunks
+      }
+    end)
+  end
+
+  defp window_chunks(chunks, box),
+    do: Enum.filter(chunks, &CollisionSource.in_box?(&1.coord, box))
+
+  defp project_movable(txn, sync, box) do
+    case Map.fetch(sync, box) do
+      {:ok, rows} -> Map.put(txn, :movable_sync, rows)
+      :error -> txn
+    end
   end
 end

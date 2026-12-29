@@ -103,6 +103,7 @@ defmodule VoxelRegion.MomentumMagicWiringBatch1cTest do
       liquid_falls: %{},
       simulation_windows: %{},
       mechanisms: %{},
+      movable_parts: %{},
       equipped_loadouts: %{},
       prefab_licenses: %{},
       service_anchors: %{},

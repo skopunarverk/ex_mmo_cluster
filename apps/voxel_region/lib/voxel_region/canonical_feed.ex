@@ -57,7 +57,16 @@ defmodule VoxelRegion.CanonicalFeed do
     deferred = Keyword.get(opts, :defer_properties, false)
     collision_opts = if deferred, do: Keyword.put(opts, :include_properties, false), else: opts
 
-    case snapshot(world, token, snapshot_ets, box, include_chunks, capacity, chunk_cache, collision_opts) do
+    case snapshot(
+           world,
+           token,
+           snapshot_ets,
+           box,
+           include_chunks,
+           capacity,
+           chunk_cache,
+           collision_opts
+         ) do
       {:ok, snapshot, payloads, next_cache} ->
         snapshot = if deferred, do: Map.delete(snapshot, :property_context), else: snapshot
         send(subscriber, {:canonical_snapshot, request, snapshot})
@@ -271,11 +280,7 @@ defmodule VoxelRegion.CanonicalFeed do
     include_props? = Keyword.get(opts, :include_properties, true)
 
     if not include_props? and coalesce_id != nil and has_uncached_regions?(view, box) do
-      coords = CollisionSource.regions(box)
-      epochs = Map.get(view, :payload_epoch, %{})
-      box_epochs = for c <- coords, do: Map.get(epochs, {0, c}, 0)
-
-      case VoxelRegion.ServeGate.coalesce({:collision_window, coalesce_id, box, box_epochs}, fn ->
+      case VoxelRegion.ServeGate.coalesce(collision_key(view, box), fn ->
              with {:ok, snap, prepared} <- WindowSnapshot.build(view, box, opts) do
                built = VoxelRegion.World.Payloads.export_cached(prepared)
 
@@ -286,8 +291,12 @@ defmodule VoxelRegion.CanonicalFeed do
                {:ok, snap}
              end
            end) do
-        {:ok, snap} -> {:ok, restamp_snapshot(snap, view.seq), %{}}
-        error -> error
+        {:ok, snap} ->
+          # 地权和门锁变化可以不修改任何地形或碰撞。使用本次冻结的投影，不继承领跑者的锁态。
+          {:ok, Map.put(restamp_snapshot(snap, view.seq), :movable_view, view.movable_view), %{}}
+
+        error ->
+          error
       end
     else
       with {:ok, snapshot, %{cache: _cache, snapshot_geometry: geometry} = prepared} <-
@@ -317,7 +326,10 @@ defmodule VoxelRegion.CanonicalFeed do
   end
 
   defp log_input(started, pulls, seq) do
-    Logger.info("voxel_window_stage stage=feed_input seq=#{seq} pulls=#{pulls} elapsed_us=#{System.monotonic_time(:microsecond) - started} pid=#{inspect(self())}")
+    Logger.info(
+      "voxel_window_stage stage=feed_input seq=#{seq} pulls=#{pulls} elapsed_us=#{System.monotonic_time(:microsecond) - started} pid=#{inspect(self())}"
+    )
+
     :ok
   end
 
@@ -335,5 +347,12 @@ defmodule VoxelRegion.CanonicalFeed do
     rescue
       ArgumentError -> {:error, :canonical_cancelled}
     end
+  end
+
+  @doc "合窗键覆盖地形世代和运动碰撞；反弹可能只写碰撞而不写地形。"
+  def collision_key(view, box) do
+    epochs = Map.get(view, :payload_epoch, %{})
+    box_epochs = for c <- CollisionSource.regions(box), do: Map.get(epochs, {0, c}, 0)
+    {:collision_window, view.coalesce_id, box, box_epochs, view.snapshot_solids}
   end
 end

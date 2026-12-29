@@ -15,27 +15,35 @@ defmodule VoxelRegion.World.WindowSnapshot do
 
   @doc "在 World 内保留本窗口整件的原输入引用；不跨进程运输，不以世界总 seq 代替几何依赖。"
   def geometry_inputs(%{properties: nil}, _box), do: %{}
+
   def geometry_inputs(state, box) do
     for owner <- Canonical.refined_owners_in_regions(state, CollisionSource.regions(box)),
-      into: %{}, do: {owner, Observation.component_inputs(state, owner)}
+        into: %{},
+        do: {owner, Observation.component_inputs(state, owner)}
   end
 
   @doc "异步结果只在该整件几何与目录未改变时回填既有缓存；其他世界提交不废弃它。"
   def accept_geometry(state, inputs, rows) do
-    current = Enum.filter(rows, fn {owner, _} ->
-      Map.has_key?(state.refined_owners, owner) and
-        Map.get(inputs, owner) == Observation.component_inputs(state, owner)
-    end)
+    current =
+      Enum.filter(rows, fn {owner, _} ->
+        Map.has_key?(state.refined_owners, owner) and
+          Map.get(inputs, owner) == Observation.component_inputs(state, owner)
+      end)
+
     Observation.remember_component_geometry(state, current)
   end
 
   @doc "在 World 堆上冻结窗口只读输入视图；不编码，供 ETS 一次性交接或游标运输。"
   def freeze_view(state, box, opts \\ []) do
-    if Keyword.get(opts, :include_properties, true) do
-      freeze_combined_view(state, box)
-    else
-      freeze_collision_view(state, box)
-    end
+    view =
+      if Keyword.get(opts, :include_properties, true),
+        do: freeze_combined_view(state, box),
+        else: freeze_collision_view(state, box)
+
+    # 只冻结当前碰撞投影，避免运输在途属性、关节和返料账。
+    view
+    |> Map.put(:snapshot_solids, Observation.contact_solids(state))
+    |> Map.put(:movable_view, VoxelRegion.World.MovableSync.freeze(state, box))
   end
 
   @doc "在 World 堆上冻结窗口输入引用并包装成批量拉取游标；`include_properties: false` 仅冻结未缓存区 core 与 1 格 ring 所需的最小碰撞输入。"
@@ -102,8 +110,10 @@ defmodule VoxelRegion.World.WindowSnapshot do
                 if is_map_key(reg_macros, cell) do
                   case RefinedSlots.fetch(slots, 0) do
                     {:ok, {_, owner}} ->
-                      {MapSet.union(MapSet.put(cells, cell), Map.fetch!(state.refined_owners, owner)),
-                       MapSet.put(extra, owner)}
+                      {MapSet.union(
+                         MapSet.put(cells, cell),
+                         Map.fetch!(state.refined_owners, owner)
+                       ), MapSet.put(extra, owner)}
 
                     :error ->
                       {MapSet.put(cells, cell), extra}
@@ -135,7 +145,9 @@ defmodule VoxelRegion.World.WindowSnapshot do
     ids =
       MmoContracts.Voxel.Refined.ancestors(
         state.instances,
-        Enum.uniq(VoxelRegion.World.Fine.ids(state, coords) ++ MapSet.to_list(owners) ++ macro_owner_ids)
+        Enum.uniq(
+          VoxelRegion.World.Fine.ids(state, coords) ++ MapSet.to_list(owners) ++ macro_owner_ids
+        )
       )
 
     {attachments, aids} = collect_box_attachments(state, box, coords)
@@ -197,7 +209,16 @@ defmodule VoxelRegion.World.WindowSnapshot do
 
     view =
       state
-      |> Map.take([:cv, :seq, :coalesce_id, :source, :material_units_per_micro, :properties, :food_receipts, :shard_bounds])
+      |> Map.take([
+        :cv,
+        :seq,
+        :coalesce_id,
+        :source,
+        :material_units_per_micro,
+        :properties,
+        :food_receipts,
+        :shard_bounds
+      ])
       |> Map.merge(%{
         source_state: source_view(state.source_state, keys),
         refined: Map.take(state.refined, MapSet.to_list(cells)),
@@ -356,7 +377,10 @@ defmodule VoxelRegion.World.WindowSnapshot do
     ids =
       MmoContracts.Voxel.Refined.ancestors(
         state.instances,
-        Enum.uniq(VoxelRegion.World.Fine.ids(state, missing_coords) ++ MapSet.to_list(owners) ++ Map.values(macros))
+        Enum.uniq(
+          VoxelRegion.World.Fine.ids(state, missing_coords) ++
+            MapSet.to_list(owners) ++ Map.values(macros)
+        )
       )
 
     overlay_keys =
@@ -455,7 +479,10 @@ defmodule VoxelRegion.World.WindowSnapshot do
     ids =
       MmoContracts.Voxel.Refined.ancestors(
         state.instances,
-        Enum.uniq(VoxelRegion.World.Fine.ids(state, coords) ++ MapSet.to_list(owners) ++ Map.values(macros))
+        Enum.uniq(
+          VoxelRegion.World.Fine.ids(state, coords) ++
+            MapSet.to_list(owners) ++ Map.values(macros)
+        )
       )
 
     {attachments, aids} = collect_attachments(state, near)
@@ -515,7 +542,8 @@ defmodule VoxelRegion.World.WindowSnapshot do
     end)
   end
 
-  defp in_any_span?(cell, regions), do: Enum.any?(regions, &Payload.in_span?(Payload.local(&1, cell)))
+  defp in_any_span?(cell, regions),
+    do: Enum.any?(regions, &Payload.in_span?(Payload.local(&1, cell)))
 
   defp collect_attachments(state, regions),
     do: expand_attachments(state, Canonical.attachments_in_regions(state, regions))
@@ -741,7 +769,11 @@ defmodule VoxelRegion.World.WindowSnapshot do
     geometry = prepare_geometry(view, box, opts)
 
     Observation.capture_canonical_snapshot(
-      %{view | snapshot_geometry: geometry}, box, geometry, cached, opts
+      %{view | snapshot_geometry: geometry},
+      box,
+      geometry,
+      cached,
+      opts
     )
   end
 
@@ -764,7 +796,8 @@ defmodule VoxelRegion.World.WindowSnapshot do
     view =
       if map_size(view.refined) > 0,
         do: Canonical.index_refined(view),
-        else: Map.merge(view, %{refined_owners: %{}, refined_regions: %{}, refined_region_owners: %{}})
+        else:
+          Map.merge(view, %{refined_owners: %{}, refined_regions: %{}, refined_region_owners: %{}})
 
     Map.put(view, :pages, %{fine: VoxelRegion.World.Fine.index(view)})
   end
@@ -798,8 +831,10 @@ defmodule VoxelRegion.World.WindowSnapshot do
 
   defp prepare_geometry(view, box, opts) do
     if Keyword.get(opts, :include_properties, true) do
-      Map.merge(view.snapshot_geometry,
-        Observation.snapshot_component_geometry(view, box, view.snapshot_owners))
+      Map.merge(
+        view.snapshot_geometry,
+        Observation.snapshot_component_geometry(view, box, view.snapshot_owners)
+      )
     else
       %{}
     end

@@ -1978,6 +1978,11 @@ defmodule VoxelRegion.World do
                   Enum.any?(Prefab.Fine.ids(), &MapSet.member?(system_ids, &1)),
                 do: Prefab.Fine.source_digest()
               ),
+            movable_parts: %{},
+            movable_active: [],
+            movable_timer: nil,
+            movable_subs: %{},
+            movable_frame: 0,
             mechanisms: %{},
             mechanism_ledger: %{},
             mechanism_subs: %{},
@@ -2212,7 +2217,7 @@ defmodule VoxelRegion.World do
 
         # 重启时后缀可能已很长（上次写回卡住）：按恢复后的积压定级，接纳从第一条请求起生效。
         state = VoxelRegion.World.PageCut.assess(state)
-        state = Thermal.rebuild_work(state)
+        state = Thermal.rebuild_work(state) |> VoxelRegion.World.MovableParts.recover()
 
         Logger.info(
           "voxel_region world #{FileStore.hex(state.cv)} ready, seq=#{state.seq}, resident=#{resident_count(state)}, " <>
@@ -2233,8 +2238,7 @@ defmodule VoxelRegion.World do
         # 动量切片 3c（C4）：启动恢复完成后初始化已发布静止接触碰撞体表，避免首笔提交产生重复 :set。
         state = %{
           state
-          | published_contact_solids:
-              VoxelRegion.World.Structures.stationary_contact_solids_map(state)
+          | published_contact_solids: Observation.contact_solids(state)
         }
 
         CharacterBridge.register(self(), state)
@@ -2249,6 +2253,7 @@ defmodule VoxelRegion.World do
   # `{:error, reason}` 回执（客户端为 `ResultFrame.error`）。工具 / 施法的 action 0 只查询、不提交，照常服务。
   # 进行中的动作（已接纳的施法、信标读条、热 / 液体步进）走到自己的提交边界；回落由写回确认恢复（`PageCut.assess/1`）。
   @commit_calls [
+    :movable_part_intent,
     :launch_meteor,
     :place_core,
     :mechanism_intent,
@@ -3499,6 +3504,9 @@ defmodule VoxelRegion.World do
 
   defp call(:mechanism_snapshot, _, state), do: {:reply, Mechanisms.snapshot(state), state}
 
+  defp call({:movable_part_intent, actor, r, definitions}, _, state),
+    do: VoxelRegion.World.MovableParts.intent(state, actor, r, definitions)
+
   defp call({:mechanism_intent, actor, request}, _, state),
     do: Mechanisms.intent(state, actor, request)
 
@@ -3674,6 +3682,7 @@ defmodule VoxelRegion.World do
 
   defp call({:replace_prefab, target, definition}, _from, state) do
     with {:ok, instance} <- Prefabs.fetch_instance(state, target),
+         :ok <- Prefabs.replaceable(state, instance),
          true <-
            not (Map.has_key?(instance, :fine) or Map.has_key?(definition.summary, :fine)) ||
              {:error, :fine_unsupported} do
@@ -4360,6 +4369,7 @@ defmodule VoxelRegion.World do
   # Player / Scene 发来、要读页的异步消息（M2b）：过读取闭包的闸，缺页即挂起、装完重放。
   # 施法授权带最终姿态，结算重新求射线：同样过闸（评审 A2）。
   @paged_infos [
+    :movable_due,
     :halo_projectile_prepare,
     :prepare_cast,
     :quote_cast,
@@ -4440,6 +4450,9 @@ defmodule VoxelRegion.World do
        else: info(message, state)
   end
 
+  defp info({:movable_window, gate, identity, box, actor}, state),
+    do: {:noreply, VoxelRegion.World.MovableSync.window(state, gate, identity, box, actor)}
+
   defp info({:mechanism_window, gate, identity, box}, state),
     do: {:noreply, Mechanisms.update_window(state, gate, identity, box)}
 
@@ -4482,6 +4495,9 @@ defmodule VoxelRegion.World do
            message,
            Thermal.flush(state, if(is_tuple(message), do: elem(message, 0), else: message))
          )
+
+  defp info({:movable_due, seq}, state),
+    do: {:noreply, VoxelRegion.World.MovableParts.settle(state, seq)}
 
   defp info({:timeout, ref, :page_cut}, %{page_store: %{timer: ref}} = state),
     do: {:noreply, VoxelRegion.World.PageCut.want(put_in(state.page_store.timer, nil))}
@@ -5135,6 +5151,7 @@ defmodule VoxelRegion.World do
         tool_sessions: Map.delete(state.tool_sessions, pid),
         spell_sessions: Map.delete(state.spell_sessions, pid),
         claim_corners: Map.delete(state.claim_corners, pid),
+        movable_subs: Map.delete(state.movable_subs, pid),
         mechanism_subs: Map.delete(state.mechanism_subs, pid),
         mechanism_sessions: Map.delete(state.mechanism_sessions, pid),
         build_sessions: Map.delete(state.build_sessions, pid)
@@ -5454,6 +5471,7 @@ defmodule VoxelRegion.World do
       |> Liquids.schedule_liquid()
       |> VoxelRegion.World.Projectiles.wake()
       |> Mechanisms.wake()
+      |> VoxelRegion.World.MovableParts.wake()
     else
       state |> halt_simulation_io() |> reject_waiting_simulation_inputs(reason)
     end
@@ -5597,6 +5615,7 @@ defmodule VoxelRegion.World do
               [
                 :prepare,
                 :adopt_liquid,
+                :movable_due,
                 :prepare_intent,
                 :prepared_intent,
                 :halo_projectile_prepare,
@@ -5620,7 +5639,8 @@ defmodule VoxelRegion.World do
 
   defp physical_input?(_), do: false
 
-  # 上游已确认死亡后果不能因当前IO故障丢弃；保留原唯一context，不能泛化给普通新请求。
+  # 已确认的死亡后果和关节落定不能因当前 IO 故障丢弃，保留原唯一上下文。
+  defp confirmed_input?({:movable_due, _}), do: true
   defp confirmed_input?({:body_death, _, _}), do: true
   defp confirmed_input?(_), do: false
 
@@ -6234,4 +6254,43 @@ defmodule VoxelRegion.World do
   def structure_permitted?(_, scope, from, to), do: MmoContracts.Harm.permitted?(scope, from, to)
 
   defp combat_cell({x, y, z}), do: {floor(x), floor(y), floor(z)}
+
+  @doc "角色操作可动部件或更新门禁，按连接意图序号防重。"
+  def movable_part_intent(server, actor, request) do
+    alias VoxelRegion.World.PageLoad
+
+    if MmoContracts.MovableParts.intent?(request) do
+      run = fn defs -> PageLoad.call(server, {:movable_part_intent, actor, request, defs}) end
+
+      case run.(nil) do
+        {:prepare_movable, ids} ->
+          with {:ok, bytes} <-
+                 PageLoad.call(server, {:prefab_request, {:definitions, ids}}, 300_000),
+               do:
+                 run.(
+                   Map.new(bytes, fn {id, raw} ->
+                     {:ok, leaf} = Prefab.decode(raw)
+                     {id, leaf}
+                   end)
+                 )
+
+        reply ->
+          reply
+      end
+    else
+      {:error, :invalid_message}
+    end
+  end
+
+  @doc "只读探针使用的可动件观察订阅。正式 Player 通过 canonical 时间线接收。"
+  def update_movable_window(server, gate, identity, box, actor),
+    do: send(server, {:movable_window, gate, identity, box, actor})
+
+  @doc "从冻结的 canonical 切点为当前会话生成可动件提示和过渡。"
+  defdelegate movable_sync(previous, current, actor, identity, frame, seq),
+    to: VoxelRegion.World.MovableSync,
+    as: :message
+
+  @doc "固定窗跨 Scene 补尾按目标 L0 窗口选择提交时保存的可动件差异。"
+  defdelegate window_tail(deltas, box), to: VoxelRegion.World.Observation
 end

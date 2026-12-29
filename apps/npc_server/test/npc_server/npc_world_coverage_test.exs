@@ -63,6 +63,7 @@ defmodule NpcServer.NpcWorldCoverageTest do
     cancel_forge: "NPC 未持有热锻作业，未开放按作业键取消热锻",
     claim_craft: "未开放物品交付前的工件领取与锻台校验，材料合成不领取工件",
     blueprint_action_intent: "未开放预制件实例绑定的单格作业，prefab 放置与 design_house 发布均不触发该作业",
+    movable_part_intent: "NPC 的 prefab 只放置、拆除或替换实例，未开放按子槽开合可动部件或改锁的命令",
     mechanism_intent: "未开放机构操作与会话订阅，use_tool 的电路开关走工具意图",
     mechanism_supply: "未开放为机构绑定或解除指定付款人的持续供能，施法取能不建立该绑定",
     city_unit_intent: "CityBuild 经 CityProject 按项目、版本与单元键施工，未注册为内置 Abilities 动词",

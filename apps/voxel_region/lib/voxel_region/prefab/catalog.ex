@@ -16,7 +16,7 @@ defmodule VoxelRegion.Prefab.Catalog do
       :child_ids,
       :material_counts
     ]
-    defstruct @enforce_keys
+    defstruct @enforce_keys ++ [movable_joints: []]
   end
 
   @doc "沿原解析与发布算法建立轻目录；应在World启动调用方或准备进程执行。"
@@ -96,6 +96,16 @@ defmodule VoxelRegion.Prefab.Catalog do
         geometry
         |> Map.get(:action_bindings, [])
         |> Enum.map(fn b -> %{b | label: :binary.copy(b.label)} end),
+      movable_joints:
+        for j <- Map.get(geometry.definition, :movable_joints, []) do
+          ref = Enum.find(geometry.definition.children, &(&1.slot == j.child_slot))
+
+          Map.put(%{j | label: :binary.copy(j.label)}, :ref, %{
+            anchor: ref.anchor,
+            orientation: ref.orientation,
+            definition_id: :binary.copy(ref.definition_id)
+          })
+        end,
       child_ids: geometry.child_ids,
       material_counts: geometry.material_counts
     }

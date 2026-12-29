@@ -49,6 +49,8 @@ defmodule SceneServer.Movement.Player do
   ]
   # 随角色走、原样带到新 Player 的状态。加一个跨 Scene 保留的字段只改这里。
   @carried_fields [
+    :movable_view,
+    :movable_frame,
     :trajectory,
     :valid_from_us,
     :pending_food,
@@ -437,6 +439,9 @@ defmodule SceneServer.Movement.Player do
         stream_cursor: 0,
         stream_shard_id: Keyword.get(opts, :shard_id, 0),
         window_domains: [],
+        movable_view: nil,
+        movable_frame: 0,
+        movable_refresh_after: nil,
         requested_window: nil,
         window_pending: false,
         window_build: nil,
@@ -963,7 +968,8 @@ defmodule SceneServer.Movement.Player do
          MmoContracts.WorldProfile.isolated_account?(state.world_profile) do
       {:reply, :ok, state}
     else
-      {:reply, :ok, %{state | profile: profile}}
+      next = %{state | profile: profile}
+      {:reply, :ok, refresh_movable(next)}
     end
   end
 
@@ -1963,8 +1969,10 @@ defmodule SceneServer.Movement.Player do
       ) do
     state = maybe_ack_pending_food(state)
 
-    for {tick, events} <- Enum.reverse(state.deferred),
-        do: emit_transactions(state, tick, events)
+    state =
+      Enum.reduce(Enum.reverse(state.deferred), state, fn {tick, events}, s ->
+        emit_transactions(s, tick, events)
+      end)
 
     state =
       %{state | transfer: nil, deferred: [], boundary_miss_logged: false}
@@ -1979,6 +1987,7 @@ defmodule SceneServer.Movement.Player do
       |> push_presence(:present)
 
     notify_mechanism_window(state, mechanism_box(state))
+    state = refresh_movable(state)
     fence(state)
     GenServer.reply(from, :ok)
     {:noreply, state}
@@ -5048,16 +5057,18 @@ defmodule SceneServer.Movement.Player do
   end
 
   defp emit_transactions(state, tick, events) do
-    for event <- events do
+    Enum.reduce(events, state, fn event, state ->
       case event do
         {:relocate, apply_tick, spawned} ->
           reliable(state, :voxel, PlayerWire.relocate(state.identity, apply_tick, spawned))
+          state
 
         {:window_properties, projection, box} ->
           property_batch(state, projection, true, box)
+          state
 
         {:window, snapshot, revision} ->
-          mechanism_window(state, snapshot)
+          state = mechanism_window(state, snapshot)
           domain = window_domain(snapshot)
 
           reliable(
@@ -5074,9 +5085,12 @@ defmodule SceneServer.Movement.Player do
           )
 
           property_batch(state, snapshot, true, {snapshot.l0_min, snapshot.l0_max_exclusive})
+          movable_snapshot(state, snapshot)
 
         {payload, n, r, chunks, delta} ->
           reliable(state, :voxel, {:voxel_log_transaction_payload, payload})
+
+          state = movable_delta(state, Map.get(delta.transaction, :movable_sync), n)
 
           property_batch(
             state,
@@ -5102,8 +5116,10 @@ defmodule SceneServer.Movement.Player do
                   state.updates.shard_id
                 )
               )
+
+          state
       end
-    end
+    end)
   end
 
   # 全局系统功能：同一 Player 顺序发送窗口和属性；属性不改变碰撞。
@@ -5245,7 +5261,13 @@ defmodule SceneServer.Movement.Player do
     if state.transfer == :prepared do
       if events == [], do: state, else: %{state | deferred: [{tick, events} | state.deferred]}
     else
-      emit_transactions(state, tick, events)
+      state = emit_transactions(state, tick, events)
+
+      state =
+        if state.movable_refresh_after != nil and
+             state.updates.transaction_seq >= state.movable_refresh_after,
+           do: refresh_movable(%{state | movable_refresh_after: nil}),
+           else: state
 
       if state.stream != nil and Enum.any?(events, &match?({:window, _, _}, &1)) do
         :erlang.garbage_collect(self())
@@ -5555,6 +5577,8 @@ defmodule SceneServer.Movement.Player do
     if state.stream == nil, do: put_in(state.config[:l0_box], box), else: state
   end
 
+  defp mechanism_box(%{stream: stream, window_domains: []}) when stream != nil, do: nil
+
   defp mechanism_box(state) do
     Map.get(domain_at(state, state.tick), :l0_box) || state.config[:l0]
   end
@@ -5569,6 +5593,64 @@ defmodule SceneServer.Movement.Player do
       )
     end
   end
+
+  # 固定 Scene 和流式 CollisionStream 共用同一冻结切点，禁止向 World 另取更新的状态。
+  defp movable_snapshot(state, %{movable_view: view, transaction_seq: seq}),
+    do: emit_movable(state, nil, view, seq)
+
+  defp movable_snapshot(state, _), do: state
+
+  defp refresh_movable(%{movable_view: nil} = state), do: state
+
+  # 目标可能先激活、后消费补尾。全量必须位于这些已排队的 0x79 与类型 9 之后。
+  defp refresh_movable(%{stream: nil, private_timeline: true} = state)
+       when state.updates.transaction_seq < state.queued_seq,
+       do: %{state | movable_refresh_after: state.queued_seq}
+
+  defp refresh_movable(state),
+    do: emit_movable(state, nil, state.movable_view, state.updates.transaction_seq)
+
+  defp movable_delta(state, nil, _), do: state
+
+  defp movable_delta(state, changes, seq) do
+    previous = state.movable_view || %{}
+
+    current =
+      Enum.reduce(changes, previous, fn
+        {key, nil}, acc -> Map.delete(acc, key)
+        {key, row}, acc -> Map.put(acc, key, row)
+      end)
+
+    emit_movable(state, previous, current, seq)
+  end
+
+  defp emit_movable(%{kind: 0} = state, previous, current, seq) do
+    actor = %{
+      cid: state.id,
+      guild_id: get_in(state.profile || %{}, [:guild, :id]),
+      guild_permissions: Map.get(state.profile || %{}, :guild_permissions, [])
+    }
+
+    state = %{state | movable_view: current}
+
+    case VoxelRegion.World.movable_sync(
+           previous,
+           current,
+           actor,
+           state.identity,
+           state.movable_frame + 1,
+           seq
+         ) do
+      nil ->
+        state
+
+      msg ->
+        reliable(state, :voxel, msg)
+        %{state | movable_frame: msg.frame}
+    end
+  end
+
+  defp emit_movable(state, _, _, _), do: state
 
   defp window_domain(snapshot), do: PlayerWire.window_domain(snapshot)
 
@@ -6050,6 +6132,7 @@ defmodule SceneServer.Movement.Player do
               )
             )
 
+            state = movable_snapshot(state, snapshot)
             property_batch(state, snapshot, true, {snapshot.l0_min, snapshot.l0_max_exclusive})
             fence(state)
             character_event(state, state, :session_start, %{content_version: content_version})

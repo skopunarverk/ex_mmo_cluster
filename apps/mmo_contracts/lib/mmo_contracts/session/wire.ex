@@ -359,7 +359,7 @@ defmodule MmoContracts.Session.Wire do
 
         unless valid_vec3?(arm) and valid_unit_axis?(axis) and
                  is_number(angle0) and abs(angle0) <= @max_revolute_angle0_rad and
-                 is_number(omega) and abs(omega) <= @max_revolute_omega_rad_s and
+                 valid_omega?(omega) and
                  valid_time_interval?(t0_us, t1_us) do
           raise ArgumentError, "非法 revolute SolidCollider/SolidOp：#{inspect(solid)}"
         end
@@ -426,7 +426,7 @@ defmodule MmoContracts.Session.Wire do
       t1_us >= t0_us and
         valid_unit_axis?({ax, ay, az}) and
         abs(angle0_rad) <= @max_revolute_angle0_rad and
-        abs(omega_rad_s) <= @max_revolute_omega_rad_s
+        valid_omega?(omega_rad_s)
 
     {Map.merge(base, %{
        motion_kind: :revolute,
@@ -473,15 +473,19 @@ defmodule MmoContracts.Session.Wire do
       is_integer(t0_us) and t0_us >= 0 and t0_us <= @u64_max and
         is_integer(t1_us) and t1_us >= t0_us and t1_us <= @u64_max
 
-  defp valid_linear_vel?({vx, vy, vz})
-       when is_number(vx) and is_number(vy) and is_number(vz) do
+  @doc "共享实体与可动部件的线速度上界。"
+  def valid_linear_vel?({vx, vy, vz})
+      when is_number(vx) and is_number(vy) and is_number(vz) do
     abs(vx) <= @max_linear_vel_mps and
       abs(vy) <= @max_linear_vel_mps and
       abs(vz) <= @max_linear_vel_mps and
       :math.sqrt(vx * vx + vy * vy + vz * vz) <= @max_linear_vel_mps
   end
 
-  defp valid_linear_vel?(_), do: false
+  def valid_linear_vel?(_), do: false
+
+  @doc "共享实体与可动部件的角速度上界。"
+  def valid_omega?(omega), do: is_number(omega) and abs(omega) <= @max_revolute_omega_rad_s
 
   defp valid_unit_axis?({ax, ay, az})
        when is_number(ax) and is_number(ay) and is_number(az) do

@@ -17,7 +17,19 @@ defmodule VoxelRegion.World.Residency do
   """
   require Logger
   alias VoxelRegion.CollisionSource
-  alias VoxelRegion.World.{Beacons, ServiceAnchors, Casting, Clock, Liquids, PageLoad, Pages, Projectiles, SimulationWindows, Thermal}
+
+  alias VoxelRegion.World.{
+    Beacons,
+    ServiceAnchors,
+    Casting,
+    Clock,
+    Liquids,
+    PageLoad,
+    Pages,
+    Projectiles,
+    SimulationWindows,
+    Thermal
+  }
 
   # 需长于单个操作内两段读之间的最长空档（信标读条 6.86 s 加提交到目的地窗口登记）。
   @idle_retain_s 30
@@ -40,24 +52,50 @@ defmodule VoxelRegion.World.Residency do
     （非 Linux 环境回退 `:erlang.memory(:total)`），测试可注入确定性读数。
   """
   def new(opts \\ []) do
-    idle_s = Keyword.get(opts, :residency_idle_s, Application.get_env(:voxel_region, :residency_idle_s, @idle_retain_s))
+    idle_s =
+      Keyword.get(
+        opts,
+        :residency_idle_s,
+        Application.get_env(:voxel_region, :residency_idle_s, @idle_retain_s)
+      )
+
     idle_ms = round(idle_s * 1000)
 
     max_idle_pages =
       opts
-      |> Keyword.get(:residency_max_idle_pages, Application.get_env(:voxel_region, :residency_max_idle_pages))
+      |> Keyword.get(
+        :residency_max_idle_pages,
+        Application.get_env(:voxel_region, :residency_max_idle_pages)
+      )
       |> normalize_positive_int()
 
     pressure_bytes =
       opts
-      |> Keyword.get(:residency_pressure_bytes, Application.get_env(:voxel_region, :residency_pressure_bytes))
+      |> Keyword.get(
+        :residency_pressure_bytes,
+        Application.get_env(:voxel_region, :residency_pressure_bytes)
+      )
       |> normalize_positive_int()
 
     memory_fun = Keyword.get(opts, :residency_memory_fun, &__MODULE__.process_memory_bytes/0)
 
-    %{wanted: false, retired_pages: 0, last: %{status: :idle}, idle_ms: idle_ms, sample_ms: min(idle_ms, @sample_ms),
-      max_idle_pages: max_idle_pages, pressure_bytes: pressure_bytes, memory_fun: memory_fun,
-      idle: %{}, timer: nil, timer_at: nil, sampled_at: nil, pressure_checked_at: nil, referenced: [], evaluations: 0}
+    %{
+      wanted: false,
+      retired_pages: 0,
+      last: %{status: :idle},
+      idle_ms: idle_ms,
+      sample_ms: min(idle_ms, @sample_ms),
+      max_idle_pages: max_idle_pages,
+      pressure_bytes: pressure_bytes,
+      memory_fun: memory_fun,
+      idle: %{},
+      timer: nil,
+      timer_at: nil,
+      sampled_at: nil,
+      pressure_checked_at: nil,
+      referenced: [],
+      evaluations: 0
+    }
   end
 
   @doc """
@@ -161,25 +199,47 @@ defmodule VoxelRegion.World.Residency do
     with {:thermal, {:ok, thermal}} <- {:thermal, Thermal.residency_dependencies(state)},
          {:preparing, {:ok, preparing}} <- {:preparing, PageLoad.residency_dependencies(state)},
          {:liquid, {:ok, liquid}} <- {:liquid, Liquids.residency_dependencies(state)},
-         {:projectiles, {:ok, projectiles}} <- {:projectiles, Projectiles.residency_dependencies(state)},
+         {:projectiles, {:ok, projectiles}} <-
+           {:projectiles, Projectiles.residency_dependencies(state)},
          {:casting, {:ok, casting}} <- {:casting, Casting.residency_dependencies(state)} do
       boxes = Map.values(state.canonical_subs)
-      observations = {Enum.flat_map(boxes, fn box -> Enum.map(CollisionSource.regions(box), &{0, &1}) end),
-        Enum.map(SimulationWindows.pages(state.simulation_windows), &{0, &1}), []}
-      inputs = :queue.to_list(state.input_ready) ++ if(state.input_current, do: [state.input_current], else: [])
+
+      observations =
+        {Enum.flat_map(boxes, fn box -> Enum.map(CollisionSource.regions(box), &{0, &1}) end),
+         Enum.map(SimulationWindows.pages(state.simulation_windows), &{0, &1}), []}
+
+      inputs =
+        :queue.to_list(state.input_ready) ++
+          if(state.input_current, do: [state.input_current], else: [])
+
       ready = Enum.map(inputs, &PageLoad.input_dependencies(state, &1))
-      sources = [observation: observations, preparing: preparing, ready: ready,
-        thermal: thermal, liquid: liquid, projectiles: projectiles, casting: casting,
+
+      sources = [
+        observation: observations,
+        preparing: preparing,
+        ready: ready,
+        thermal: thermal,
+        liquid: liquid,
+        projectiles: projectiles,
+        casting: casting,
+        movable_parts: VoxelRegion.World.MovableParts.dependencies(state),
         mechanisms: VoxelRegion.World.Mechanisms.dependencies(state),
         service_anchors: ServiceAnchors.residency_dependencies(state),
-        beacons: Beacons.residency_dependencies(state)]
+        beacons: Beacons.residency_dependencies(state)
+      ]
 
       Enum.reduce_while(sources, {:ok, MapSet.new(), %{}}, fn
         {owner, needs}, {:ok, pages, reasons} ->
           case project(state, needs) do
-            {:ok, :all} -> {:halt, {:ok, :all, Map.put(reasons, owner, :all)}}
-            {:ok, keys} -> {:cont, {:ok, MapSet.union(pages, keys), Map.put(reasons, owner, MapSet.size(keys))}}
-            {:error, reason} -> {:halt, {:error, {owner, reason}}}
+            {:ok, :all} ->
+              {:halt, {:ok, :all, Map.put(reasons, owner, :all)}}
+
+            {:ok, keys} ->
+              {:cont,
+               {:ok, MapSet.union(pages, keys), Map.put(reasons, owner, MapSet.size(keys))}}
+
+            {:error, reason} ->
+              {:halt, {:error, {owner, reason}}}
           end
       end)
     else
@@ -218,9 +278,15 @@ defmodule VoxelRegion.World.Residency do
   end
 
   @doc "只投影一次维护结果，不导出canonical页、逐槽或全state。"
-  def observe(state), do: Map.merge(state.residency.last, %{retired_pages: state.residency.retired_pages,
-    retire_epoch: Map.get(state, :retire_epoch, 0), preparations: map_size(state.page_load.preparations),
-    idle_pages: map_size(state.residency.idle), evaluations: state.residency.evaluations})
+  def observe(state),
+    do:
+      Map.merge(state.residency.last, %{
+        retired_pages: state.residency.retired_pages,
+        retire_epoch: Map.get(state, :retire_epoch, 0),
+        preparations: map_size(state.page_load.preparations),
+        idle_pages: map_size(state.residency.idle),
+        evaluations: state.residency.evaluations
+      })
 
   @doc """
   有维护请求时在当前World合法回合中固定退休和generation，再开放后续输入；装页任务在途时保留请求，待整批装页收口后再执行。
@@ -237,7 +303,10 @@ defmodule VoxelRegion.World.Residency do
   def maintain(%{residency: residency} = state) do
     now = Clock.monotonic(state)
     due = if residency.sampled_at, do: residency.sampled_at + residency.sample_ms, else: now
-    if now >= due, do: maintain_now(put_in(state.residency.wanted, false), residency.idle_ms, now), else: arm(state, due)
+
+    if now >= due,
+      do: maintain_now(put_in(state.residency.wanted, false), residency.idle_ms, now),
+      else: arm(state, due)
   end
 
   @doc "显式维护入口（`World.maintain_residency/1`）：立即执行一次驻留闭包评估与退页，不因在途装页推迟、不等工作集窗口或采样周期。"
@@ -285,7 +354,11 @@ defmodule VoxelRegion.World.Residency do
           if count == 0 do
             state
           else
-            state = %{state | resident: resident} |> Pages.retire(candidates) |> Thermal.release_residency(candidates)
+            state =
+              %{state | resident: resident}
+              |> Pages.retire(candidates)
+              |> Thermal.release_residency(candidates)
+
             :erlang.garbage_collect(self())
 
             Logger.info(
@@ -345,37 +418,86 @@ defmodule VoxelRegion.World.Residency do
   defp maintain_now(state, idle_ms, now) do
     started = System.monotonic_time(:microsecond)
     referenced = state.residency.referenced
+
     # 引用位每次采样清空（含阻退结果），规模不超过一个采样周期内结束的准备作用域数。
-    state = %{state | residency: %{state.residency | referenced: [], sampled_at: now,
-      evaluations: state.residency.evaluations + 1}}
+    state = %{
+      state
+      | residency: %{
+          state.residency
+          | referenced: [],
+            sampled_at: now,
+            evaluations: state.residency.evaluations + 1
+        }
+    }
 
     with {:ok, required, reasons} when required != :all <- required(state),
          {:ok, blocked} <- Pages.residency_closure(state, persistence_pages(state), []),
          {:ok, recent} <- project(state, Enum.map(referenced, &elem(&1, 0))) do
       # 全量迁移只在首个已发布边界转为有限页集；其后一直由装页owner登记。
-      resident = if state.resident == :all, do: MapSet.union(Pages.loaded_keys(state), required), else: state.resident
-      unneeded = resident |> MapSet.union(state.page_load.staged) |> MapSet.difference(required) |> MapSet.difference(blocked)
-      {candidates, idle, pressure_evicted, cap_evicted} = settle_idle(state, unneeded, idle_ms, now, recent, referenced)
+      resident =
+        if state.resident == :all,
+          do: MapSet.union(Pages.loaded_keys(state), required),
+          else: state.resident
+
+      unneeded =
+        resident
+        |> MapSet.union(state.page_load.staged)
+        |> MapSet.difference(required)
+        |> MapSet.difference(blocked)
+
+      {candidates, idle, pressure_evicted, cap_evicted} =
+        settle_idle(state, unneeded, idle_ms, now, recent, referenced)
+
       state = %{state | resident: resident}
       count = MapSet.size(candidates)
-      state = if count == 0, do: state, else: state |> Pages.retire(candidates) |> Thermal.release_residency(candidates)
-      if pressure_evicted > 0 or count >= @gc_retire_threshold, do: :erlang.garbage_collect(self())
-      if count > 0, do: Logger.info("voxel_page_retire pages=#{count} resident=#{MapSet.size(state.resident)} idle=#{map_size(idle)} pressure=#{pressure_evicted} cap=#{cap_evicted} published=#{state.page_store.published}")
-      state = %{state | residency: %{state.residency | retired_pages: state.residency.retired_pages + count, idle: idle,
-        last: %{status: :ready, required_pages: MapSet.size(required), reasons: reasons,
-          persistent_blocked_pages: MapSet.size(blocked), retired_last: count,
-          pressure_evicted: pressure_evicted, cap_evicted: cap_evicted,
-          resident_pages: MapSet.size(state.resident),
-          evaluate_us: System.monotonic_time(:microsecond) - started}}}
+
+      state =
+        if count == 0,
+          do: state,
+          else: state |> Pages.retire(candidates) |> Thermal.release_residency(candidates)
+
+      if pressure_evicted > 0 or count >= @gc_retire_threshold,
+        do: :erlang.garbage_collect(self())
+
+      if count > 0,
+        do:
+          Logger.info(
+            "voxel_page_retire pages=#{count} resident=#{MapSet.size(state.resident)} idle=#{map_size(idle)} pressure=#{pressure_evicted} cap=#{cap_evicted} published=#{state.page_store.published}"
+          )
+
+      state = %{
+        state
+        | residency: %{
+            state.residency
+            | retired_pages: state.residency.retired_pages + count,
+              idle: idle,
+              last: %{
+                status: :ready,
+                required_pages: MapSet.size(required),
+                reasons: reasons,
+                persistent_blocked_pages: MapSet.size(blocked),
+                retired_last: count,
+                pressure_evicted: pressure_evicted,
+                cap_evicted: cap_evicted,
+                resident_pages: MapSet.size(state.resident),
+                evaluate_us: System.monotonic_time(:microsecond) - started
+              }
+          }
+      }
+
       # 仍有等待中的无需求页时按最早到期时刻排一次唤醒，安静世界也会按时收回内存。
       if map_size(idle) > 0, do: arm(state, Enum.min(Map.values(idle)) + idle_ms), else: state
     else
-      {:ok, :all, reasons} -> put_in(state.residency.last, %{status: :blocked, reason: :all_required, reasons: reasons})
+      {:ok, :all, reasons} ->
+        put_in(state.residency.last, %{status: :blocked, reason: :all_required, reasons: reasons})
+
       {:error, reason} ->
         reason = inspect(reason)
+
         # last只记录当前维护结果：连续同因不重复告警，恢复或原因变化后重新记录。
         unless match?(%{status: :blocked, reason: ^reason}, state.residency.last),
           do: Logger.warning("voxel_page_retire_blocked reason=#{reason}")
+
         put_in(state.residency.last, %{status: :blocked, reason: reason})
     end
   end
@@ -401,13 +523,20 @@ defmodule VoxelRegion.World.Residency do
       end)
 
     {due, waiting} = Enum.split_with(since, fn {_page, at} -> now - at >= idle_ms end)
-    {due, waiting, pressure_evicted, cap_evicted} = apply_idle_bounds(state.residency, due, waiting)
+
+    {due, waiting, pressure_evicted, cap_evicted} =
+      apply_idle_bounds(state.residency, due, waiting)
+
     {MapSet.new(due, &elem(&1, 0)), Map.new(waiting), pressure_evicted, cap_evicted}
   end
 
   defp apply_idle_bounds(_residency, due, []), do: {due, [], 0, 0}
 
-  defp apply_idle_bounds(%{pressure_bytes: pressure, max_idle_pages: cap, memory_fun: memory_fun}, due, waiting) do
+  defp apply_idle_bounds(
+         %{pressure_bytes: pressure, max_idle_pages: cap, memory_fun: memory_fun},
+         due,
+         waiting
+       ) do
     under_pressure? = is_integer(pressure) and pressure > 0 and memory_fun.() >= pressure
 
     cond do
@@ -416,7 +545,10 @@ defmodule VoxelRegion.World.Residency do
 
       is_integer(cap) and length(waiting) > cap ->
         excess = length(waiting) - cap
-        {evict, keep} = waiting |> Enum.sort_by(fn {page, at} -> {at, page} end) |> Enum.split(excess)
+
+        {evict, keep} =
+          waiting |> Enum.sort_by(fn {page, at} -> {at, page} end) |> Enum.split(excess)
+
         {evict ++ due, keep, 0, excess}
 
       true ->
@@ -425,18 +557,30 @@ defmodule VoxelRegion.World.Residency do
   end
 
   # 单一唤醒定时器：已排的唤醒不晚于 `at` 时保留，否则改排到 `at`（旧定时器到达时按过期忽略）。
-  defp arm(%{residency: %{timer: ref, timer_at: armed}} = state, at) when ref != nil and armed <= at, do: state
+  defp arm(%{residency: %{timer: ref, timer_at: armed}} = state, at)
+       when ref != nil and armed <= at, do: state
 
   defp arm(state, at) do
     ref = make_ref()
-    Clock.send_after(state, self(), {:timeout, ref, :residency_idle}, max(at - Clock.monotonic(state), 0))
+
+    Clock.send_after(
+      state,
+      self(),
+      {:timeout, ref, :residency_idle},
+      max(at - Clock.monotonic(state), 0)
+    )
+
     %{state | residency: %{state.residency | timer: ref, timer_at: at}}
   end
 
   # 当前dirty和未发布cut各自拥有同一页内容的未持久版本；cut清空前不能将dirty=[]当持久确认。
   defp persistence_pages(state) do
-    frozen = case state.page_store.cut do nil -> []; cut -> Pages.units_pages(cut.frozen, cut.units) end
+    frozen =
+      case state.page_store.cut do
+        nil -> []
+        cut -> Pages.units_pages(cut.frozen, cut.units)
+      end
+
     Enum.uniq(Pages.units_pages(state, Pages.dirty(state)) ++ frozen)
   end
-
 end

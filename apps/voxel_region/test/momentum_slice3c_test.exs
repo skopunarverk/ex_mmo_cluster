@@ -90,6 +90,7 @@ defmodule VoxelRegion.MomentumSlice3cTest do
       pending_casts: %{},
       volleys: %{},
       climate_zones: [],
+      movable_parts: %{},
       canonical_deltas: [],
       canonical_subs: Keyword.get(opts, :canonical_subs, %{}),
       canonical_feeds: Keyword.get(opts, :canonical_feeds, %{}),
@@ -257,6 +258,10 @@ defmodule VoxelRegion.MomentumSlice3cTest do
 
     assert [%CanonicalDelta{transaction_seq: 301, solid_ops: all} | _] = world1.canonical_deltas
 
+    [tail] = Observation.window_tail(world1.canonical_deltas, box)
+    assert tail.solid_ops == ops_sub
+    assert tail.solid_casters == %{shield_id => 10}
+
     assert length(all) == 2
     assert Observation.project_solid_ops(all, %{}, box) == ops_sub
     assert [%SolidOp{seq: 301}] = Observation.project_solid_ops(all, %{}, far_box)
@@ -317,6 +322,9 @@ defmodule VoxelRegion.MomentumSlice3cTest do
     assert [%CanonicalDelta{transaction_seq: 302, solid_ops: ^ops_off} | _] =
              world2.canonical_deltas
 
+    [removed | _] = Observation.window_tail(world2.canonical_deltas, box)
+    assert removed.solid_ops == ops_off
+    assert removed.solid_casters == %{}
     refute Map.has_key?(world2.published_contact_solids, shield_id)
 
     # 5. 重新启用后再崩解删除，同样产出 :remove
@@ -600,5 +608,4 @@ defmodule VoxelRegion.MomentumSlice3cTest do
 
     assert Mechanisms.projectile_limit(state, 0, 50_000) == 25_000
   end
-
 end

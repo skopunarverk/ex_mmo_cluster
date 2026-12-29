@@ -6,7 +6,19 @@ defmodule VoxelRegion.World.Fine do
   require Logger
   alias MmoContracts.Voxel.Fine, as: Wire
   alias VoxelRegion.{Access, Attachments, Prefab, Spatial}
-  alias VoxelRegion.World.{BodyAdmission, Canonical, Edits, Interactions, Observation, Pages, Prefabs, Production, Tools}
+
+  alias VoxelRegion.World.{
+    BodyAdmission,
+    Canonical,
+    Edits,
+    Interactions,
+    Observation,
+    Pages,
+    Prefabs,
+    Production,
+    Tools
+  }
+
   @chunk Spatial.chunk_size() * Spatial.micro_resolution()
   @region Spatial.region_size() * Spatial.micro_resolution()
 
@@ -49,6 +61,8 @@ defmodule VoxelRegion.World.Fine do
   end
 
   @doc "将单条 Fine 记录同步进派生索引（同记录幂等短路；非 Fine 记录忽略）。"
+  def index_put(idx, id, %{in_transit: true}), do: index_delete(idx, id)
+
   def index_put(idx, id, %{fine: _} = row) do
     case Map.get(idx.by_id, id) do
       %{row: ^row} ->
@@ -63,14 +77,22 @@ defmodule VoxelRegion.World.Fine do
         core_regions = Map.keys(region_counts)
         solid = solid?(row)
 
-        {decor_points, solid_macros, solid_points, decor_micros, solid_by_cell, solid_micros, solid_brick_meta} =
+        {decor_points, solid_macros, solid_points, decor_micros, solid_by_cell, solid_micros,
+         solid_brick_meta} =
           if solid do
             brick_entries = live_brick_entries(row)
 
             {macro_slots, brick_meta, micros} =
-              Enum.reduce(brick_entries, {%{}, idx.solid_brick_meta, []}, fn {micro, mat, brick_idx, mass_frac}, {ms_acc, bm_acc, m_acc} ->
+              Enum.reduce(brick_entries, {%{}, idx.solid_brick_meta, []}, fn {micro, mat,
+                                                                              brick_idx,
+                                                                              mass_frac},
+                                                                             {ms_acc, bm_acc,
+                                                                              m_acc} ->
                 {cell, slot} = Prefab.macro_slot(micro)
-                ms_acc = Map.update(ms_acc, cell, %{slot => {mat, id}}, &Map.put(&1, slot, {mat, id}))
+
+                ms_acc =
+                  Map.update(ms_acc, cell, %{slot => {mat, id}}, &Map.put(&1, slot, {mat, id}))
+
                 bm_acc = Map.put(bm_acc, micro, {mat, id, brick_idx, mass_frac})
                 {ms_acc, bm_acc, [micro | m_acc]}
               end)
@@ -209,8 +231,17 @@ defmodule VoxelRegion.World.Fine do
         is_solid = solid?(row)
 
         with true <- Prefab.Fine.official?(row.definition_id) || {:error, :fine_unsupported},
-             true <- (not is_solid or rem(row.units_per_micro, 512) == 0) || {:error, :fine_unsupported},
-             :ok <- if(is_solid, do: Prefab.Fine.validate_solid_properties(Map.keys(row.fine.counts), state.properties), else: :ok),
+             true <-
+               (not is_solid or rem(row.units_per_micro, 512) == 0) || {:error, :fine_unsupported},
+             :ok <-
+               if(is_solid,
+                 do:
+                   Prefab.Fine.validate_solid_properties(
+                     Map.keys(row.fine.counts),
+                     state.properties
+                   ),
+                 else: :ok
+               ),
              {:ok, _, _} <- footprint(row.fine, row.anchor, row.orientation),
              {:ok, _} <- quantities(row.fine, row.units_per_micro) do
           {:cont, :ok}
@@ -234,6 +265,7 @@ defmodule VoxelRegion.World.Fine do
   end
 
   defp delete_indexed(state, id) do
+    state = VoxelRegion.World.MovableParts.drop(state, [id])
     instances = Map.delete(state.instances, id)
 
     case state do
@@ -247,7 +279,11 @@ defmodule VoxelRegion.World.Fine do
 
   @doc "返回与给定 L0 区域集合相交（任一足迹微格落入该区 core）的全部 Fine 实例身份（O(1) 查表）。"
   def ids(state, [region]) do
-    state |> index() |> Map.fetch!(:region_ids) |> Map.get(region, MapSet.new()) |> MapSet.to_list()
+    state
+    |> index()
+    |> Map.fetch!(:region_ids)
+    |> Map.get(region, MapSet.new())
+    |> MapSet.to_list()
   end
 
   def ids(state, regions) do
@@ -327,7 +363,9 @@ defmodule VoxelRegion.World.Fine do
       |> Enum.reverse()
 
     MmoContracts.Voxel.Refined.footprint(pairs, a, o)
-    |> Enum.map(fn {world_micro, {mat, bit_idx, mass_frac}} -> {world_micro, mat, bit_idx, mass_frac} end)
+    |> Enum.map(fn {world_micro, {mat, bit_idx, mass_frac}} ->
+      {world_micro, mat, bit_idx, mass_frac}
+    end)
   end
 
   @doc "按砖位下标 `brick_bit_idx` 返回该砖的精确分材质精格计数 `%{mat_id => count}`。"
@@ -589,9 +627,14 @@ defmodule VoxelRegion.World.Fine do
 
     actor = if source == :author, do: nil, else: source
 
-    with true <- enabled?(state) and Prefab.Fine.official?(id) || {:error, :fine_unsupported},
-         true <- (not is_solid or rem(row.units_per_micro, 512) == 0) || {:error, :fine_unsupported},
-         :ok <- if(is_solid, do: Prefab.Fine.validate_solid_properties(Map.keys(fine.counts), state.properties), else: :ok),
+    with true <- (enabled?(state) and Prefab.Fine.official?(id)) || {:error, :fine_unsupported},
+         true <-
+           (not is_solid or rem(row.units_per_micro, 512) == 0) || {:error, :fine_unsupported},
+         :ok <-
+           if(is_solid,
+             do: Prefab.Fine.validate_solid_properties(Map.keys(fine.counts), state.properties),
+             else: :ok
+           ),
          {:ok, cells, ms} <- footprint(fine, anchor, o),
          {:ok, state} <- admit(state, [row], MapSet.new(), actor),
          {:ok, bill} <- quantities(fine, row.units_per_micro) do
@@ -634,12 +677,17 @@ defmodule VoxelRegion.World.Fine do
       units_per_micro: state.material_units_per_micro
     }
 
-    with true <- enabled?(state) and Prefab.Fine.official?(id) || {:error, :fine_unsupported},
+    with true <- (enabled?(state) and Prefab.Fine.official?(id)) || {:error, :fine_unsupported},
          true <- not Wire.damaged?(old_row) || {:error, :instance_damaged},
          true <- Wire.flags(old_row) == Wire.flags(new_row) || {:error, :fine_unsupported},
          true <- old_row.placed_by == actor.cid || {:error, :forbidden},
-         true <- (not is_solid or rem(new_row.units_per_micro, 512) == 0) || {:error, :fine_unsupported},
-         :ok <- if(is_solid, do: Prefab.Fine.validate_solid_properties(Map.keys(fine.counts), state.properties), else: :ok),
+         true <-
+           (not is_solid or rem(new_row.units_per_micro, 512) == 0) || {:error, :fine_unsupported},
+         :ok <-
+           if(is_solid,
+             do: Prefab.Fine.validate_solid_properties(Map.keys(fine.counts), state.properties),
+             else: :ok
+           ),
          {:ok, new_cells, new_macros} <- footprint(fine, new_row.anchor, new_row.orientation),
          {:ok, old_bill} <- live_quantities(state, old_key, old_row),
          {:ok, new_bill} <- quantities(fine, new_row.units_per_micro),
@@ -654,7 +702,17 @@ defmodule VoxelRegion.World.Fine do
 
       old_macros = macros(old_row)
       solid_cells = if solid?(new_row), do: Enum.uniq(old_macros ++ new_macros), else: []
-      commit(state, next, [{old_key, old_row}, {new_key, new_row}], new_key, new_cells, actor, deltas, solid_cells)
+
+      commit(
+        state,
+        next,
+        [{old_key, old_row}, {new_key, new_row}],
+        new_key,
+        new_cells,
+        actor,
+        deltas,
+        solid_cells
+      )
     else
       {:error, _} = e -> {:reply, e, state}
     end
@@ -666,14 +724,19 @@ defmodule VoxelRegion.World.Fine do
         if Map.has_key?(s.instances, id), do: delete_indexed(s, id), else: s
       end)
 
-    with {:ok, next, principal, settlement} <- settle(before, next, sight_state, feedback_key, cells, source, deltas) do
+    with {:ok, next, principal, settlement} <-
+           settle(before, next, sight_state, feedback_key, cells, source, deltas) do
       {next, keys} = view(next, changes)
       extra = settlement |> Map.put(:fine_keys, keys) |> Map.put(:fine_solid_cells, solid_cells)
+
       # 已知未落盘的存储错误对外收口为 :fine_commit_failed，同时在日志保留原始底因（决策稿 §3.2）。
       case Prefabs.prefab_reply(before, next, principal, [], extra) do
         {:reply, {:error, reason}, state}
         when reason not in [:protected_region, :protected_region_frozen] ->
-          Logger.error("fine_commit_failed instance=#{inspect(feedback_key)} reason=#{inspect(reason)}")
+          Logger.error(
+            "fine_commit_failed instance=#{inspect(feedback_key)} reason=#{inspect(reason)}"
+          )
+
           {:reply, {:error, :fine_commit_failed}, state}
 
         reply ->
@@ -691,13 +754,14 @@ defmodule VoxelRegion.World.Fine do
     primary_mat = cells |> hd() |> elem(1)
     creative? = VoxelRegion.World.ProfileGate.creative_supply?(before)
 
-    with true <- Enum.all?(mats, &(&1 in before.production_materials)) || {:error, :unknown_resource},
+    with true <-
+           Enum.all?(mats, &(&1 in before.production_materials)) || {:error, :unknown_resource},
          {:ok, micro} <- visible(sight_state, actor.eye, cells),
          true <-
-           creative? or
-             Enum.all?(deltas, fn {m, d} ->
-               Production.balance_state(before, actor.cid, m).balance + d >= 0
-             end) || {:error, :insufficient_material} do
+           (creative? or
+              Enum.all?(deltas, fn {m, d} ->
+                Production.balance_state(before, actor.cid, m).balance + d >= 0
+              end)) || {:error, :insufficient_material} do
       {next, paid_balances} =
         if creative? do
           {next, %{}}
@@ -774,15 +838,42 @@ defmodule VoxelRegion.World.Fine do
     removed_entries =
       for id <- removed, {:ok, entry} <- [Map.fetch(idx.by_id, id)], do: entry
 
-    if unit_quota_ok?(idx.chunk_usage, :chunk_counts, expanded, removed_entries, @chunk, 256, 4096, 65536) and
-         unit_quota_ok?(idx.region_usage, :region_counts, expanded, removed_entries, @region, 1024, 32768, 262144) do
+    if unit_quota_ok?(
+         idx.chunk_usage,
+         :chunk_counts,
+         expanded,
+         removed_entries,
+         @chunk,
+         256,
+         4096,
+         65536
+       ) and
+         unit_quota_ok?(
+           idx.region_usage,
+           :region_counts,
+           expanded,
+           removed_entries,
+           @region,
+           1024,
+           32768,
+           262_144
+         ) do
       :ok
     else
       {:error, :density_exceeded}
     end
   end
 
-  defp unit_quota_ok?(base_usage, count_field, expanded, removed_entries, size, max_count, max_slots, max_quads) do
+  defp unit_quota_ok?(
+         base_usage,
+         count_field,
+         expanded,
+         removed_entries,
+         size,
+         max_count,
+         max_slots,
+         max_quads
+       ) do
     incoming_deltas =
       Enum.reduce(expanded, %{}, fn {row, cells}, acc ->
         quads = elem(row.fine.quads, 0)
@@ -790,7 +881,9 @@ defmodule VoxelRegion.World.Fine do
         cells
         |> Enum.frequencies_by(fn {p, _} -> Wire.bucket(p, size) end)
         |> Enum.reduce(acc, fn {unit, slots}, inner ->
-          Map.update(inner, unit, {1, slots, quads}, fn {c, s, q} -> {c + 1, s + slots, q + quads} end)
+          Map.update(inner, unit, {1, slots, quads}, fn {c, s, q} ->
+            {c + 1, s + slots, q + quads}
+          end)
         end)
       end)
 
@@ -851,7 +944,14 @@ defmodule VoxelRegion.World.Fine do
     else
       macro_set = MapSet.new(solid_macros)
       regions = solid_macros |> Enum.map(&Canonical.region_of/1) |> Enum.uniq()
-      near_regions = for {rx, ry, rz} <- regions, dx <- -1..1, dy <- -1..1, dz <- -1..1, uniq: true, do: {rx + dx, ry + dy, rz + dz}
+
+      near_regions =
+        for {rx, ry, rz} <- regions,
+            dx <- -1..1,
+            dy <- -1..1,
+            dz <- -1..1,
+            uniq: true,
+            do: {rx + dx, ry + dy, rz + dz}
 
       attachment_conflict? =
         Enum.any?(near_regions, fn r ->
@@ -865,13 +965,17 @@ defmodule VoxelRegion.World.Fine do
       if attachment_conflict? do
         {:error, :occupied}
       else
-        Enum.reduce_while(solid_slots_by_cell, {:ok, state}, fn {cell, incoming_slots}, {:ok, s} ->
+        Enum.reduce_while(solid_slots_by_cell, {:ok, state}, fn {cell, incoming_slots},
+                                                                {:ok, s} ->
           cond do
             Map.has_key?(s.liquid_units, cell) or Map.has_key?(s.macro_owners, cell) ->
               {:halt, {:error, :occupied}}
 
             Map.has_key?(s.refined, cell) and
-                Enum.any?(incoming_slots, &(VoxelRegion.RefinedSlots.fetch(s.refined[cell], &1) != :error)) ->
+                Enum.any?(
+                  incoming_slots,
+                  &(VoxelRegion.RefinedSlots.fetch(s.refined[cell], &1) != :error)
+                ) ->
               {:halt, {:error, :occupied}}
 
             true ->

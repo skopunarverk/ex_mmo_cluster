@@ -46,7 +46,8 @@ defmodule MmoContracts.Session.Codec do
   # Hello 76：可靠控制流新增 71 ForgeProgress，制作请求号从 1 起。
   # Hello 77：可靠控制流新增 72 远距首面查询、73 首面观察结果。
   # Hello 78：可靠控制流 41 的每名乘员追加甲板局部位置和偏航。
-  @protocol_version 78
+  # 可动件 VXPD 13、上行 0x8B、M1 域 3 类型 9；合并时对齐主线更高版本。
+  @protocol_version 79
   @max_weather_frame_span_us 86_400_000_000
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()

@@ -17,6 +17,8 @@ defmodule VoxelRegion.World.Closure do
       {:launch_meteor, 2},
       {:halo_projectile_prepare, 5},
       {:halo_projectile_border, 2},
+      {:movable_due, 2},
+      {:movable_part_intent, 4},
       {:mechanism_tick, 2},
       {:prepare, 2},
       {:adopt_liquid, 2},
@@ -136,6 +138,7 @@ defmodule VoxelRegion.World.Closure do
       {:publish_prefabs, 2},
       {:prefab_catalog, 0},
       {:mechanism_intent, 3},
+      {:movable_window, 5},
       {:mechanism_window, 4},
       {:mechanism_accounting, 0},
       {:mechanism_supply, 4},
@@ -552,6 +555,11 @@ defmodule VoxelRegion.World.Closure do
     {impact, reads} = VoxelRegion.World.Projectiles.result_pages(state, results)
     {Pages.with_ancestors(impact), reads, []}
   end
+
+  defp seeds(state, {:movable_part_intent, _, r, _}),
+    do: VoxelRegion.World.MovableParts.needs(state, {r.parent_id, r.child_slot})
+
+  defp seeds(state, {:movable_due, seq}), do: VoxelRegion.World.MovableParts.due_needs(state, seq)
 
   defp seeds(state, {:mechanism_tick, _}) do
     {_, keys, ids} = VoxelRegion.World.Mechanisms.dependencies(state)

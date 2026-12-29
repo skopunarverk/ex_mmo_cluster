@@ -24,6 +24,16 @@ defmodule VoxelRegion.World.Log do
     metadata = journal(state, txn)
 
     metadata =
+      if before.movable_parts == state.movable_parts,
+        do: metadata,
+        else:
+          Map.put(
+            metadata,
+            :movable_parts_delta,
+            delta(before.movable_parts, state.movable_parts)
+          )
+
+    metadata =
       if before.mechanisms == state.mechanisms do
         metadata
       else
@@ -486,6 +496,7 @@ defmodule VoxelRegion.World.Log do
       :overlay,
       :overlay_regions,
       :mechanisms,
+      :movable_parts,
       :mechanism_ledger,
       :snapshots,
       :refined,
@@ -572,6 +583,7 @@ defmodule VoxelRegion.World.Log do
         item_balances: state.item_balances,
         equipped_loadouts: state.equipped_loadouts,
         prefab_licenses: state.prefab_licenses,
+        movable_parts: state.movable_parts,
         mechanisms: VoxelRegion.World.Mechanisms.persisted(state.mechanisms),
         mechanism_ledger: state.mechanism_ledger,
         caster_energy: state.caster_energy,
@@ -725,6 +737,11 @@ defmodule VoxelRegion.World.Log do
             Map.get(txn, :service_anchors, %{})
           ),
         instances: instances_after(state, txn),
+        movable_parts:
+          merge_delta(
+            Map.get(txn, :movable_parts, state.movable_parts),
+            Map.get(txn, :movable_parts_delta, %{})
+          ),
         mechanisms:
           merge_delta(
             Map.get(txn, :mechanisms, state.mechanisms),

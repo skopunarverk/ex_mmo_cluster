@@ -235,7 +235,7 @@ defmodule WorldServer.Movement.VoximTransferTest do
                ] = applied
 
         assert second_tick > cut.published_tick and third_tick > second_tick
-        assert_transaction_order(publications)
+        assert_transaction_order(publications, new)
 
         last_seq = third_tick - input_start.origin_tick + 4
         await(fn -> Player.observe(target).processed_input_seq >= last_seq end)
@@ -263,8 +263,10 @@ defmodule WorldServer.Movement.VoximTransferTest do
     end
   end
 
-  defp assert_transaction_order(events, baseline \\ 1) do
-    Enum.reduce(events, {nil, baseline}, fn
+  defp assert_transaction_order(events, identity) do
+    assert Enum.count(events, &match?(%MmoContracts.Voxel.MovablePartSync{}, &1)) == 1
+
+    Enum.reduce(events, {nil, 1}, fn
       {:voxel_log_transaction_payload, bytes}, {_, applied} ->
         {:ok, transaction} = MmoContracts.Voxel.Codec.decode_transaction(bytes)
         {transaction.seq, applied}
@@ -276,6 +278,17 @@ defmodule WorldServer.Movement.VoximTransferTest do
       %MmoContracts.Voxel.CollisionApplied{transaction_seq: seq}, {logged, _} ->
         assert logged == seq
         {logged, seq}
+
+      # 移交补尾的第 2 笔碰撞生效后，新身份才可刷新空的可动部件全量。
+      %MmoContracts.Voxel.MovablePartSync{
+        identity: ^identity,
+        frame: 2,
+        full_replace: 1,
+        locks: [],
+        transitions: []
+      },
+      {2, 2} ->
+        {2, 2}
 
       %MmoContracts.Voxel.TimelineFence{transaction_seq: seq}, {logged, applied} ->
         assert seq <= applied

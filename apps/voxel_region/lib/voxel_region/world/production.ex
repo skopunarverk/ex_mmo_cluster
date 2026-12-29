@@ -263,7 +263,7 @@ defmodule VoxelRegion.World.Production do
       nil ->
         result = commit.()
 
-        if match?({:error, {:pages_missing, _}}, result) do
+        if match?({:error, {:pages_missing, _}}, result) or match?({:prepare_movable, _}, result) do
           {:reply, result, before}
         else
           {reply, state} =

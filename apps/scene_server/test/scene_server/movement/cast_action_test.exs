@@ -532,6 +532,7 @@ defmodule SceneServer.Movement.CastActionTest do
     Map.merge(state, %{
       baseline: {0, 1},
       private_timeline: false,
+      movable_refresh_after: nil,
       updates: %SceneServer.Movement.CollisionUpdates{revision: 1},
       simulation_tick: 40
     })

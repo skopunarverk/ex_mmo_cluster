@@ -1045,7 +1045,7 @@ defmodule SceneServer.Movement.Scene do
         weather_ets_table: state.weather_ets_table,
         import: cut,
         tick: state.tick,
-        tail: tail
+        tail: VoxelRegion.World.window_tail(tail, state.config.l0)
       ]
 
       case DynamicSupervisor.start_child(state.players, {Player, opts}) do

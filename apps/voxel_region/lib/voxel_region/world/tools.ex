@@ -87,7 +87,8 @@ defmodule VoxelRegion.World.Tools do
               else: {:outside_shard, s}
           end
 
-        _ -> at
+        _ ->
+          at
       end
 
     case Damage.raycast(actor.eye, r.direction, tool["range_macro"], state, at) do
@@ -1046,19 +1047,6 @@ defmodule VoxelRegion.World.Tools do
 
     thermal =
       if state.thermal do
-        removed_j =
-          Enum.reduce(removed, 0.0, fn t, sum ->
-            if Map.has_key?(t, :temperature_kelvin) and not phase_target?(before, t) and
-                 not MapSet.member?(preserved_phase, Damage.key(t)),
-               do:
-                 sum +
-                   state.properties.materials[t.material]["heat_capacity_per_macro"] *
-                     Damage.volume(t.granularity) * finite_volume(before, t) *
-                     Map.get(t, :mass_fraction, 1.0) *
-                     (t.temperature_kelvin - ambient_at(state, Damage.macro(t))),
-               else: sum
-          end)
-
         sources =
           Map.reject(state.thermal.sources, fn {cell, source} ->
             if MapSet.member?(cells, cell) do
@@ -1076,18 +1064,9 @@ defmodule VoxelRegion.World.Tools do
           |> Enum.sort()
           |> Enum.reduce(0.0, fn {_, s}, sum -> sum + s.remaining_j end)
 
-        # 蓄能石随格移除时储能不进库存（材料单位不带电），记入移除账。
-        stored_j = Enum.reduce(removed, 0.0, fn t, sum -> sum + Map.get(t, :stored_j, 0.0) end)
-
         %{state.thermal | active: true, sources: sources}
-        |> Map.update(:removed_j, removed_j, &(&1 + removed_j))
-        |> Map.update(:circuit_removed_j, stored_j, &(&1 + stored_j))
         |> Map.update(:discarded_source_j, discarded, &(&1 + discarded))
-        |> Map.update(
-          :discarded_fuel_j,
-          discarded_fuel(removed, preserved_phase),
-          &(&1 + discarded_fuel(removed, preserved_phase))
-        )
+        |> account_removal(removal_cost(before, removed, preserved_phase))
       end
 
     {state, attachment_states} =
@@ -1159,7 +1138,10 @@ defmodule VoxelRegion.World.Tools do
       {:error, :no_target, state} ->
         faces =
           faces ||
-            Attachments.faces_crossed(eye, MechanismVector.add(eye, MechanismVector.scale(direction, distance)))
+            Attachments.faces_crossed(
+              eye,
+              MechanismVector.add(eye, MechanismVector.scale(direction, distance))
+            )
 
         {Enum.any?(faces, &Map.has_key?(state.attachments, &1)), state}
     end
@@ -1224,4 +1206,37 @@ defmodule VoxelRegion.World.Tools do
         rz <- floor((z - range) / 64)..floor((z + range) / 64),
         do: {0, {rx, ry, rz}}
   end
+
+  @doc "以移除前的热环境和真实材料量计算弃置值。保留行由相态库存或在途包持有。"
+  def removal_cost(before, removed, preserved_phase) do
+    removed_j =
+      Enum.reduce(removed, 0.0, fn t, sum ->
+        if Map.has_key?(t, :temperature_kelvin) and not phase_target?(before, t) and
+             not MapSet.member?(preserved_phase, Damage.key(t)),
+           do:
+             sum +
+               before.properties.materials[t.material]["heat_capacity_per_macro"] *
+                 Damage.volume(t.granularity) * finite_volume(before, t) *
+                 Map.get(t, :mass_fraction, 1.0) *
+                 (t.temperature_kelvin - ambient_at(before, Damage.macro(t))),
+           else: sum
+      end)
+
+    stored_j =
+      Enum.reduce(removed, 0.0, fn t, sum ->
+        if MapSet.member?(preserved_phase, Damage.key(t)),
+          do: sum,
+          else: sum + Map.get(t, :stored_j, 0.0)
+      end)
+
+    %{
+      removed_j: removed_j,
+      circuit_removed_j: stored_j,
+      discarded_fuel_j: discarded_fuel(removed, preserved_phase)
+    }
+  end
+
+  @doc "仅在几何永久退出时记一次热、燃料与储能移除账。"
+  def account_removal(thermal, cost),
+    do: Map.merge(thermal, cost, fn _, total, value -> total + value end)
 end

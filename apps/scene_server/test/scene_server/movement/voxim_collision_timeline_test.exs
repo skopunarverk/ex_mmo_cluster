@@ -228,6 +228,19 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
 
   defp collision_output?(_), do: true
 
+  # 该世界没有可动部件，加入时仍须在首个围栏前收到同一身份的空全量。
+  defp assert_empty_movable_baseline(who, epoch \\ nil) do
+    assert {:mmo_reliable, ^who, 2,
+            %Voxel.MovablePartSync{
+              identity: ^who,
+              frame: 1,
+              full_replace: 1,
+              locks: [],
+              transitions: []
+            }} =
+             next_output(epoch)
+  end
+
   defp outputs(acc \\ []) do
     receive do
       message when elem(message, 0) in [:mmo_reliable, :mmo_datagram, :mmo_close] ->
@@ -251,6 +264,7 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
     info = advance(ctx, observe(ctx.scene).tick + 1)
     assert {:mmo_reliable, _, 1, %Session.SessionStart{} = start} = next_output(epoch)
     assert {:mmo_reliable, _, 2, %Voxel.CanonicalBootstrap{} = bootstrap} = next_output(epoch)
+    assert_empty_movable_baseline(bootstrap.identity, epoch)
     assert {:mmo_reliable, _, 2, %Voxel.TimelineFence{} = fence} = next_output(epoch)
 
     assert {:mmo_reliable, _, 1, %Session.BodyState{status: 0, life: 100, protein_g: 100.0}} =
@@ -480,6 +494,8 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
       assert {:mmo_reliable, ^who, 2, %Voxel.CanonicalBootstrap{transaction_seq: 1}} =
                next_output()
 
+      assert_empty_movable_baseline(who)
+
       assert {:mmo_reliable, ^who, 2, %Voxel.TimelineFence{server_tick: 1, transaction_seq: 1}} =
                next_output()
 
@@ -509,6 +525,8 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
 
       assert {:mmo_reliable, ^who, 2, %Voxel.CanonicalBootstrap{transaction_seq: 2}} =
                next_output()
+
+      assert_empty_movable_baseline(who)
 
       assert {:mmo_reliable, ^who, 2, %Voxel.TimelineFence{server_tick: 2, transaction_seq: 2}} =
                next_output()
@@ -572,6 +590,7 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
              next_output()
 
     assert {:mmo_reliable, _, 2, %Voxel.CanonicalBootstrap{transaction_seq: 1}} = next_output()
+    assert_empty_movable_baseline(identity(2))
     assert {:mmo_reliable, _, 2, %Voxel.TimelineFence{transaction_seq: 1}} = next_output()
 
     assert {:mmo_reliable, _, 1, %Session.BodyState{status: 0, life: 100, protein_g: 100.0}} =

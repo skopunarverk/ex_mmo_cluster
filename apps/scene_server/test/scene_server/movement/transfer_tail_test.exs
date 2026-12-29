@@ -1,7 +1,12 @@
+for file <- ~w(world_fixtures world_clock blueprint_fixture movable_fixture) do
+  Code.require_file("../../../../voxel_region/test/support/#{file}.exs", __DIR__)
+end
+
 defmodule SceneServer.Movement.TransferTailTest do
   @moduledoc """
   只测试：无 stream 移交时，canonical 副本已退休 cut 之后的历史（m2a §6.3）。时钟、canonical 来源与身体持久化用本例独占替身；
   Scene、Player 与碰撞 NIF 为真实模块，cut 经真实移动与 `Player.seal` 产生。
+  可动件用例额外使用真实 World、文件日志和 canonical 订阅，移交前后只有角色存档、时钟及底图用替身。
   """
   use ExUnit.Case, async: false
   alias MmoContracts.{Movement, Session, Voxel}
@@ -80,7 +85,20 @@ defmodule SceneServer.Movement.TransferTailTest do
     }
 
     clock = :atomics.new(1, signed: true)
-    source = start_supervised!({Source, snapshot})
+
+    door =
+      if tags[:movable] do
+        c = VoxelRegion.TestSupport.Movable.door(tags)
+
+        {:ok, _} =
+          VoxelRegion.World.apply_edits(c.w, for(x <- 0..12, z <- 0..5, do: {{x, 0, z}, 11}))
+
+        {:ok, _} = VoxelRegion.World.claim_units(c.w, c.actor, :character, [{0, 0}])
+        :ok = VoxelRegion.World.compact(c.w)
+        c
+      end
+
+    source = if door, do: door.w, else: start_supervised!({Source, snapshot})
     store = start_supervised!({MmoTest.BodyStore, []})
 
     # 两个相邻 Scene 以 x = 3 m 为界；源 Scene 只在界内出生。
@@ -103,7 +121,7 @@ defmodule SceneServer.Movement.TransferTailTest do
                scene_id: id,
                scene_epoch: 7,
                world_ref: source,
-               world_api: Source,
+               world_api: if(door, do: VoxelRegion.World, else: Source),
                config: config,
                clock: {Clock, clock},
                body_store: {MmoTest.BodyStore, store: store}
@@ -116,7 +134,7 @@ defmodule SceneServer.Movement.TransferTailTest do
     for s <- [scene, other], do: await(fn -> Scene.observe(s).initialized end)
     {:ok, endpoint} = Scene.neighbour_endpoint(other)
     :ok = Scene.connect_neighbour(scene, endpoint.pid, 0, endpoint)
-    %{scene: scene, other: other, clock: clock}
+    %{scene: scene, other: other, clock: clock, door: door}
   end
 
   test "无 stream 移交遇到已退休的增量历史：目标 Scene 显式拒绝、不建 Player、自身照常运行", ctx do
@@ -273,5 +291,188 @@ defmodule SceneServer.Movement.TransferTailTest do
     tick(%{ctx | scene: ctx.other})
     assert Player.observe(target).simulation_tick == cut.published_tick + 1
     assert {:ok, %{id: 10}} = Player.hit_context(target)
+  end
+
+  @tag movable: true
+  test "固定窗封口后的改锁、起步和落定补尾按同一窗口交付", ctx do
+    assert_movable_tail(ctx, false)
+  end
+
+  @tag movable: true
+  test "目标首拍前激活不重发旧门态，首拍消费尾段后再发全量", ctx do
+    assert_movable_tail(ctx, true)
+  end
+
+  @tag movable: true
+  test "窗外滑门补尾起步、实时落定，移交与正常时间线的碰撞表和修订一致", ctx do
+    alias VoxelRegion.{World, Prefab, TestSupport}
+    alias SceneServer.Movement.CollisionUpdates
+    alias SceneServer.Native.VoximMovement
+
+    c = ctx.door
+    # 独立订阅远窗，确保该笔既有运动碰撞也有真实的窗外 chunk 后像。
+    far = {{1, 0, 0}, {2, 1, 1}}
+    :ok = World.canonical_snapshot_and_subscribe(c.w, far, self(), :far, true)
+    assert_receive {:canonical_snapshot, :far, _}, 5000
+
+    {:ok, leaf} =
+      World.publish_prefab(
+        c.w,
+        c.actor,
+        Prefab.encode(%{cells: [{{0, 0, 0}, 11}], children: []}),
+        "slider"
+      )
+
+    joint = %{
+      kind: :linear,
+      delta_micro: {8, 0, 0},
+      child_slot: 1,
+      trigger_mode: :manual,
+      group_id: 0,
+      label: "",
+      duration_ms: 500
+    }
+
+    bytes =
+      Prefab.encode(%{
+        cells: [{{-1, 0, 0}, 11}],
+        children: [%{slot: 1, definition_id: leaf, anchor: {0, 0, 0}, orientation: 0}],
+        movable_joints: [joint]
+      })
+
+    {:ok, id} = World.publish_prefab(c.w, c.actor, bytes, "outside")
+    {:ok, birth} = World.place_prefab(c.w, id, {640, 8, 8}, 0)
+    GenServer.call(c.actor.player, {:position, {80.5, 1.5, 1.5}, {80.5, 2.0, 1.5}})
+    await(fn -> Scene.observe(ctx.scene).queue_length > 0 end)
+    tick(ctx)
+    {old, player} = crossing(ctx, false)
+    {:ok, cut} = Player.seal(player, old)
+    fresh = %{old | scene_id: 2, session_epoch: 2}
+
+    {:ok, start} =
+      World.movable_part_intent(c.w, c.actor, %{
+        parent_id: {birth, 0},
+        child_slot: 1,
+        request_id: 1,
+        client_intent_seq: 1,
+        action: 1,
+        param: 0
+      })
+
+    assert start == cut.transaction_seq + 1
+
+    assert_receive {:canonical_delta,
+                    %{
+                      transaction_seq: ^start,
+                      chunks: [_ | _],
+                      solid_ops: [%{op: :set, seq: ^start, n: 0, vel_mps: vel}]
+                    } = far_set}
+
+    assert vel == {2.0, 0.0, 0.0}
+    history = World.canonical_deltas_after(c.w, cut.transaction_seq)
+    [far_tail] = World.window_tail(history, far)
+    assert far_tail.solid_ops == far_set.solid_ops
+    assert far_tail.chunks == far_set.chunks
+    await(fn -> Scene.observe(ctx.other).queue_length >= 2 end)
+    for _ <- 1..cut.published_tick, do: send(ctx.other, :tick)
+    assert Scene.observe(ctx.other).tick == cut.published_tick
+    assert {:ok, target} = Scene.prepare_transfer(ctx.other, fresh, cut, self())
+    assert {:ok, observer} = Scene.detach_transfer(ctx.scene, old, fresh)
+    :ok = Scene.activate_transfer(ctx.other, fresh, observer)
+    tick(%{ctx | scene: ctx.other})
+    Player.observe(target)
+    TestSupport.WorldClock.advance(c.clock, 500)
+    # 同时到期的热步也会提交，以同一碰撞身份的实际撤除序号为准。
+    assert_receive {:canonical_delta,
+                    %{transaction_seq: last, solid_ops: [%{op: :remove, seq: ^start, n: 0}]}}
+
+    await(fn -> Scene.observe(ctx.other).queue_length >= last - start end)
+    tick(%{ctx | scene: ctx.other})
+    Player.observe(target)
+    live = :sys.get_state(ctx.other).updates
+    moved = :sys.get_state(target).updates
+
+    for u <- [live, moved] do
+      assert u.transaction_seq == last
+      assert CollisionUpdates.solids(u) == %{}
+      assert CollisionUpdates.solid_casters_at(u, u.revision) == %{}
+      assert u.revision == live.revision
+      assert VoximMovement.kinematic_dv_bound(u.world) == 0.0
+    end
+  end
+
+  defp assert_movable_tail(ctx, early) do
+    alias VoxelRegion.World
+    {old, player} = crossing(ctx, false)
+    assert {:ok, cut} = Player.seal(player, old)
+    assert is_nil(cut.stream)
+    fresh = %{old | scene_id: 2, session_epoch: 2}
+    c = ctx.door
+    key = {{c.b, 0}, 1}
+
+    action = fn i, a, p ->
+      World.movable_part_intent(c.w, c.actor, %{
+        request_id: i,
+        client_intent_seq: i,
+        parent_id: {c.b, 0},
+        child_slot: 1,
+        action: a,
+        param: p
+      })
+    end
+
+    assert {:ok, lock} = action.(1, 3, 3)
+    assert lock == cut.transaction_seq + 1
+    assert {:ok, start} = action.(2, 1, 0)
+    VoxelRegion.TestSupport.WorldClock.advance(c.clock, 250)
+    last = World.seq(c.w)
+    assert last == start + 1
+    # 同一发布区间不能把别处的关节投给不相交的目标窗。
+    history = World.canonical_deltas_after(c.w, cut.transaction_seq)
+    outside = World.window_tail(history, {{2, 0, 0}, {3, 1, 1}})
+    assert length(outside) == 3
+
+    assert Enum.all?(outside, fn d ->
+             d.chunks == [] and d.solid_ops == [] and d.solid_casters == %{} and
+               not Map.has_key?(d.transaction, :movable_sync) and
+               not Map.has_key?(d.transaction, :movable_windows) and
+               not Map.has_key?(d.transaction, :collision_windows)
+           end)
+
+    await(fn -> Scene.observe(ctx.other).queue_length >= 3 end)
+    for _ <- 1..cut.published_tick, do: send(ctx.other, :tick)
+    assert Scene.observe(ctx.other).tick == cut.published_tick
+    assert {:ok, target} = Scene.prepare_transfer(ctx.other, fresh, cut, self())
+
+    unless early do
+      tick(%{ctx | scene: ctx.other})
+      Player.observe(target)
+    end
+
+    assert {:ok, observer} = Scene.detach_transfer(ctx.scene, old, fresh)
+    assert :ok = Scene.activate_transfer(ctx.other, fresh, observer)
+
+    if early do
+      refute_received {:mmo_reliable, ^fresh, 2,
+                       %Voxel.MovablePartSync{full_replace: 1, locks: []}}
+
+      tick(%{ctx | scene: ctx.other})
+      Player.observe(target)
+    end
+
+    frames =
+      for _ <- 1..4 do
+        assert_receive {:mmo_reliable, ^fresh, 2, %Voxel.MovablePartSync{} = msg}
+        msg
+      end
+
+    assert [
+             %{full_replace: 0, locks: [%{key: ^key, lock_mode: 3, flags: 0}], transitions: []},
+             %{full_replace: 0, transitions: [%{key: ^key, phase: 1, start_seq: ^start}]},
+             %{full_replace: 0, transitions: [%{key: ^key, phase: 2, end_seq: ^last}]},
+             %{full_replace: 1, locks: [%{key: ^key, lock_mode: 3, flags: 4}], transitions: []}
+           ] = frames
+
+    assert :sys.get_state(target).queued_seq == last
   end
 end

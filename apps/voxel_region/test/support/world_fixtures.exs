@@ -307,9 +307,18 @@ defmodule VoxelRegion.TestSupport do
     end
 
     def append(path, txn) do
-      if File.exists?(path <> ".reject"),
-        do: {:error, :test_disk_failure},
-        else: OverlayLog.File.append(path, txn)
+      cond do
+        File.exists?(path <> ".reject") ->
+          {:error, :test_disk_failure}
+
+        # 只测试：模拟角色资产版本校验回滚，拒绝笔不追加正文。
+        File.exists?(path <> ".stale_once") ->
+          File.rm!(path <> ".stale_once")
+          {:error, :stale_character_material}
+
+        true ->
+          OverlayLog.File.append(path, txn)
+      end
     end
   end
 

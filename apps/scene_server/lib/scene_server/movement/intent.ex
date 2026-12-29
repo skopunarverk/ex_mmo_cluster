@@ -22,6 +22,7 @@ defmodule SceneServer.Movement.Intent do
 
   @type kind ::
           :voxel_tool_intent
+          | :voxel_movable_part_intent
           | :voxel_blueprint_action_intent
           | :voxel_production_intent
           | :voxel_attachment_intent
@@ -79,7 +80,11 @@ defmodule SceneServer.Movement.Intent do
           |> maybe_attach_body_capsules(kind, request)
 
         {world_call(session.world_ref, actor, kind, request),
-         kind not in [:voxel_prefab_publish_v1, :voxel_mechanism_intent]}
+         kind not in [
+           :voxel_prefab_publish_v1,
+           :voxel_mechanism_intent,
+           :voxel_movable_part_intent
+         ]}
 
       error ->
         {error, false}
@@ -144,6 +149,9 @@ defmodule SceneServer.Movement.Intent do
   catch
     :exit, _ -> {:error, :scene_unavailable}
   end
+
+  defp world_call(world, actor, :voxel_movable_part_intent, request),
+    do: World.movable_part_intent(world, actor, request)
 
   defp world_call(world, actor, :voxel_mechanism_intent, request),
     do: World.mechanism_intent(world, actor, request)

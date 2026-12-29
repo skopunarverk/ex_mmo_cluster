@@ -229,8 +229,10 @@ defmodule WorldServer.Session do
               owner = build_owner(claim, player)
 
               if Process.alive?(claim.pid) and not expired? and not queued_next? do
+                # lookup_online 直接读 ETS，成功回复前必须完成发布。
+                state = put_character(state, cid, owner)
                 GenServer.reply(claim.from, {claim.identity, result})
-                put_character(state, cid, owner)
+                state
               else
                 if not claim.cancelled and Process.alive?(claim.pid) do
                   GenServer.reply(claim.from, {claim.identity, {:error, :stale_owner}})
@@ -307,14 +309,15 @@ defmodule WorldServer.Session do
                 player: commit.player
             }
 
-            GenServer.reply(commit.from, :ok)
+            state =
+              if commit[:disconnected] do
+                start_down_eviction(delete_character(state, commit.cid), commit.cid, owner)
+              else
+                put_character(state, commit.cid, owner)
+              end
 
-            if commit[:disconnected] do
-              {:noreply,
-               start_down_eviction(delete_character(state, commit.cid), commit.cid, owner)}
-            else
-              {:noreply, maybe_drain_next(put_character(state, commit.cid, owner), commit.cid)}
-            end
+            GenServer.reply(commit.from, :ok)
+            {:noreply, maybe_drain_next(state, commit.cid)}
 
           {:ok, _} ->
             # 提交期间原 owner 已变更：目标已激活 Player，纳入 draining 等待确认退场。

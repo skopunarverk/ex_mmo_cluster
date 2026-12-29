@@ -31,17 +31,27 @@ defmodule VoxelRegion.OverlayLog do
   @doc "新增切点的一批段和实体（发布前不可见）。"
   @callback write_pages(handle :: term(), cut_seq :: non_neg_integer(), rows :: [map()]) :: :ok
   @doc "同一原子单位里写最后一批段、实体、全局行并推进前缀；前缀已不低于切点时 `{:error, {:prefix, p}}`。"
-  @callback publish(handle :: term(), cut_seq :: non_neg_integer(), rows :: [map()], globals :: binary()) :: :ok | {:error, term()}
+  @callback publish(
+              handle :: term(),
+              cut_seq :: non_neg_integer(),
+              rows :: [map()],
+              globals :: binary()
+            ) :: :ok | {:error, term()}
   @doc "恢复读取：`%{prefix: nil}` 或 `%{prefix, segments, world_state, globals, txns}`（txns = 前缀之后的日志事务）。"
   @callback load(handle :: term()) :: map()
   @doc "按前缀渐进删除一批，返回删掉的行数（0 = 已清完）。"
-  @callback collect(handle :: term(), prefix :: non_neg_integer(), limit :: pos_integer()) :: non_neg_integer()
+  @callback collect(handle :: term(), prefix :: non_neg_integer(), limit :: pos_integer()) ::
+              non_neg_integer()
 
   # M2b 按需装页（`m2b-on-demand-pages.md`）：启动只读头部，页由装页任务按键读。
   @doc "启动读取：`%{prefix: nil}` 或 `%{prefix, globals, world_state, txns, activity: [%{region, payload}]}`（活动索引段的可见版本）。"
   @callback load_head(handle :: term(), activity_segment :: integer()) :: map()
   @doc "当前前缀下这些页（`{level, region}`）的可见段行与粗层片段行：`%{prefix, rows}`。"
-  @callback read_pages(handle :: term(), keys :: [{integer(), tuple()}], fragment_segments :: [integer()]) :: map()
+  @callback read_pages(
+              handle :: term(),
+              keys :: [{integer(), tuple()}],
+              fragment_segments :: [integer()]
+            ) :: map()
   @doc "身份定位：`[{kind, a, b}]` → `%{{kind, a, b} => %{root, home}}`。"
   @callback locate(handle :: term(), ids :: [tuple()]) :: map()
   @doc "当前前缀下有可见段的全部 `{level, region, segment}`。"
@@ -54,25 +64,98 @@ defmodule VoxelRegion.OverlayLog do
   （`World.SemblanceMigration`）还读其中几项；旧存档的拟态记录带着全部这些键，回放解码时都要已在原子表里。退出条件同该迁移模块。
   """
   def historical_atoms,
-    do: [:circuit, :tool_id, :kind, :size, :anchor, :closed, :fault, :remaining_j, :voltage_v, :current_a, :power_w,
-         :circuit_fed_j, :circuit_rejected_j, :circuit_cooling_j,
-         :semblances, :mass_kg, :radius_m, :capacity, :temperature_k, :glow_w, :lifetime_s, :age_s, :kinetic_j,
-         :origin, :velocity, :t0_us, :flight_s, :rest, :contact, :caster, :shape, :no_gravity, :break_on_hit,
-         :projectile_source, :impact_delivery, :semblance_created_j, :semblance_exchanged_j, :semblance_light_j,
-         :forge_exchange_j,
-         :semblance_released_j, :local_damage, :fine_damaged_mask, :fine_brick, :mass_fraction, :brick_volumes,
-         :brick_counts,
-         # Slice 1 迁出至 character_server 的历史角色资产原子（兼容回放旧版 r8 生产库日志与切点快照）。
-         :material_balances, :material_supplies, :phase_inventory, :item_balances, :loadouts,
-         :caster_state, :caster_energy, :beacon_attunements, :food_receipts, :food_ledger,
-         :prefab_licenses, :escrows, :material_receipts, :item_receipts, :trade_receipts,
-         :craft_ledger, :service_anchors, :holders, :public_free, :private, :commercial]
+    do: [
+      :circuit,
+      :tool_id,
+      :kind,
+      :size,
+      :anchor,
+      :closed,
+      :fault,
+      :remaining_j,
+      :voltage_v,
+      :current_a,
+      :power_w,
+      :circuit_fed_j,
+      :circuit_rejected_j,
+      :circuit_cooling_j,
+      :semblances,
+      :mass_kg,
+      :radius_m,
+      :capacity,
+      :temperature_k,
+      :glow_w,
+      :lifetime_s,
+      :age_s,
+      :kinetic_j,
+      :origin,
+      :velocity,
+      :t0_us,
+      :flight_s,
+      :rest,
+      :contact,
+      :caster,
+      :shape,
+      :no_gravity,
+      :break_on_hit,
+      :projectile_source,
+      :impact_delivery,
+      :semblance_created_j,
+      :semblance_exchanged_j,
+      :semblance_light_j,
+      :forge_exchange_j,
+      :semblance_released_j,
+      :local_damage,
+      :fine_damaged_mask,
+      :fine_brick,
+      :mass_fraction,
+      :brick_volumes,
+      :brick_counts,
+      # Slice 1 迁出至 character_server 的历史角色资产原子（兼容回放旧版 r8 生产库日志与切点快照）。
+      :material_balances,
+      :material_supplies,
+      :phase_inventory,
+      :item_balances,
+      :loadouts,
+      :caster_state,
+      :caster_energy,
+      :beacon_attunements,
+      :food_receipts,
+      :food_ledger,
+      :prefab_licenses,
+      :escrows,
+      :material_receipts,
+      :item_receipts,
+      :trade_receipts,
+      :craft_ledger,
+      :service_anchors,
+      :holders,
+      :public_free,
+      :private,
+      :commercial
+    ]
 
   # 元数据的写入方：World 与它的状态模块（`world/*.ex`，按文件名得模块名）、结构的持久化记录（`Magic.Structure.to_record/1`）。
   # 八槽与服务锚点枚举分别由装备和服务契约定义，冷进程可在加载物品目录前读取实体行。
-  @metadata_modules [VoxelRegion.Prefab.Fine, MmoContracts.Equipment, MmoContracts.Services, VoxelRegion.World, VoxelRegion.World.Mechanisms, VoxelRegion.World.MechanismEnergy, VoxelRegion.MechanismPower, VoxelRegion.CoupledMechanism, VoxelRegion.RigidMotion, VoxelRegion.Magic.Structure |
-    for(file <- Path.wildcard(Path.join(__DIR__, "world/*.ex")),
-      do: Module.concat(VoxelRegion.World, Macro.camelize(Path.basename(file, ".ex"))))]
+  # 在途包包含 SolidCollider 结构和锁档原子。冷 VM 在安全解码前也要先加载这两个契约。
+  @metadata_modules [
+    MmoContracts.MovableParts,
+    MmoContracts.Voxel.SolidCollider,
+    VoxelRegion.Prefab.Fine,
+    MmoContracts.Equipment,
+    MmoContracts.Services,
+    VoxelRegion.World,
+    VoxelRegion.World.Mechanisms,
+    VoxelRegion.World.MechanismEnergy,
+    VoxelRegion.MechanismPower,
+    VoxelRegion.CoupledMechanism,
+    VoxelRegion.RigidMotion,
+    VoxelRegion.Magic.Structure
+    | for(
+        file <- Path.wildcard(Path.join(__DIR__, "world/*.ex")),
+        do: Module.concat(VoxelRegion.World, Macro.camelize(Path.basename(file, ".ex")))
+      )
+  ]
 
   @doc """
   日志元数据解码（两个后端共用）：调用本模块即保证上面的历史原子已在原子表里。元数据的键是写入方模块里的字面量原子
@@ -89,31 +172,111 @@ defmodule VoxelRegion.OverlayLog do
   end
 
   @doc "事务 → 行（legacy 裸条目先归一成事务）。"
-  def rows(%{seq: seq, coord: _} = legacy), do: rows(Map.merge(%{seq: seq, entries: [%{legacy | coarse: []}], coarse: legacy.coarse}, Map.drop(legacy,[:seq,:coord,:material,:coarse])))
+  def rows(%{seq: seq, coord: _} = legacy),
+    do:
+      rows(
+        Map.merge(
+          %{seq: seq, entries: [%{legacy | coarse: []}], coarse: legacy.coarse},
+          Map.drop(legacy, [:seq, :coord, :material, :coarse])
+        )
+      )
 
-  def rows(%{seq: seq, entries: entries, coarse: coarse}=txn) do
+  def rows(%{seq: seq, entries: entries, coarse: coarse} = txn) do
     entry_rows =
       Enum.map(entries, fn
-        %{structure: _,level: level,cell: cell}=entry ->
-          %{seq: seq,kind: 4,level: level,region: region_of(cell),payload: IO.iodata_to_binary(Codec.encode_entry(entry))}
+        %{structure: _, level: level, cell: cell} = entry ->
+          %{
+            seq: seq,
+            kind: 4,
+            level: level,
+            region: region_of(cell),
+            payload: IO.iodata_to_binary(Codec.encode_entry(entry))
+          }
+
         %{payload: bytes} ->
           {:ok, h} = Codec.decode_payload_header(bytes)
           %{seq: seq, kind: 1, level: h.level, region: h.region, payload: bytes}
 
         cell ->
-          %{seq: seq, kind: 0, level: 0, region: region_of(cell.coord), payload: IO.iodata_to_binary(Codec.encode_entry(cell))}
+          %{
+            seq: seq,
+            kind: 0,
+            level: 0,
+            region: region_of(cell.coord),
+            payload: IO.iodata_to_binary(Codec.encode_entry(cell))
+          }
       end)
 
     coarse_rows =
       Enum.map(coarse, fn c ->
-        %{seq: seq, kind: 2, level: c.level, region: region_of(c.cell), payload: IO.iodata_to_binary(Codec.encode_coarse(c))}
+        %{
+          seq: seq,
+          kind: 2,
+          level: c.level,
+          region: region_of(c.cell),
+          payload: IO.iodata_to_binary(Codec.encode_coarse(c))
+        }
       end)
 
-    metadata = Map.take(txn,[:prepared_projectiles,:property_states,:epochs,:material_balances,:item_balances,:equipped_loadouts,:prefab_licenses,:caster_energy,:anima,:anima_ledger,:material_supplies,:craft_ledger,:food_ledger,:food_receipts,:placed_by,:macro_owners,:protection,:beacons,:beacon_attunements,:service_anchors,:prefab_instances,:instances_delta,:mechanisms,:mechanisms_delta,:mechanism_ledger,:phase_inventory,:thermal,:attachment_serial,:attachment_owners,:attachment_owners_delta,:material_units_per_micro,:liquid_active,:liquid_units,:interaction,:interaction_history,:interaction_floor])
-    state_rows = if map_size(metadata)>0, do: [%{seq: seq,kind: 3,level: 0,region: {0,0,0},
-      # ETF 自带压缩标记，旧 binary_to_term 读方直接恢复同一元数据。
-      payload: :erlang.term_to_binary(metadata,[{:compressed,1}])}],else: []
-    (entry_rows ++ coarse_rows ++ state_rows) |> Enum.with_index() |> Enum.map(fn {row, ordinal} -> Map.put(row, :ordinal, ordinal) end)
+    metadata =
+      Map.take(txn, [
+        :prepared_projectiles,
+        :property_states,
+        :epochs,
+        :material_balances,
+        :item_balances,
+        :equipped_loadouts,
+        :prefab_licenses,
+        :caster_energy,
+        :anima,
+        :anima_ledger,
+        :material_supplies,
+        :craft_ledger,
+        :food_ledger,
+        :food_receipts,
+        :placed_by,
+        :macro_owners,
+        :protection,
+        :beacons,
+        :beacon_attunements,
+        :service_anchors,
+        :prefab_instances,
+        :instances_delta,
+        :movable_parts,
+        :movable_parts_delta,
+        :mechanisms,
+        :mechanisms_delta,
+        :mechanism_ledger,
+        :phase_inventory,
+        :thermal,
+        :attachment_serial,
+        :attachment_owners,
+        :attachment_owners_delta,
+        :material_units_per_micro,
+        :liquid_active,
+        :liquid_units,
+        :interaction,
+        :interaction_history,
+        :interaction_floor
+      ])
+
+    state_rows =
+      if map_size(metadata) > 0,
+        do: [
+          %{
+            seq: seq,
+            kind: 3,
+            level: 0,
+            region: {0, 0, 0},
+            # ETF 自带压缩标记，旧 binary_to_term 读方直接恢复同一元数据。
+            payload: :erlang.term_to_binary(metadata, [{:compressed, 1}])
+          }
+        ],
+        else: []
+
+    (entry_rows ++ coarse_rows ++ state_rows)
+    |> Enum.with_index()
+    |> Enum.map(fn {row, ordinal} -> Map.put(row, :ordinal, ordinal) end)
   end
 
   @doc "按 (seq, ordinal) 升序的行 → 事务列表（seq 升序）。"
@@ -123,10 +286,19 @@ defmodule VoxelRegion.OverlayLog do
     |> Enum.map(fn [%{seq: seq} | _] = chunk ->
       # 行已按 ordinal 升序：前插后整体反转，保持行序且每笔 O(行数)（逐行 `++ [x]` 为 O(行数²)）。
       Enum.reduce(chunk, %{seq: seq, entries: [], coarse: []}, fn
-        %{kind: 1, payload: bytes}, txn -> %{txn | entries: [%{seq: seq, payload: bytes} | txn.entries]}
-        %{kind: kind, payload: bytes}, txn when kind in [0,4] -> {:ok, cell} = Codec.decode_entry(bytes); %{txn | entries: [cell | txn.entries]}
-        %{kind: 3, payload: bytes}, txn -> Map.merge(txn,term(bytes))
-        %{kind: 2, payload: bytes}, txn -> {:ok, c} = Codec.decode_coarse(bytes); %{txn | coarse: [c | txn.coarse]}
+        %{kind: 1, payload: bytes}, txn ->
+          %{txn | entries: [%{seq: seq, payload: bytes} | txn.entries]}
+
+        %{kind: kind, payload: bytes}, txn when kind in [0, 4] ->
+          {:ok, cell} = Codec.decode_entry(bytes)
+          %{txn | entries: [cell | txn.entries]}
+
+        %{kind: 3, payload: bytes}, txn ->
+          Map.merge(txn, term(bytes))
+
+        %{kind: 2, payload: bytes}, txn ->
+          {:ok, c} = Codec.decode_coarse(bytes)
+          %{txn | coarse: [c | txn.coarse]}
       end)
       |> then(&%{&1 | entries: Enum.reverse(&1.entries), coarse: Enum.reverse(&1.coarse)})
     end)
@@ -212,8 +384,11 @@ defmodule VoxelRegion.OverlayLog do
       {cv, opts} = unpack(handle)
 
       case PageStore.load(cv, opts) do
-        %{prefix: nil} = none -> none
-        loaded -> loaded |> Map.put(:txns, OverlayLog.transactions(loaded.log)) |> Map.delete(:log)
+        %{prefix: nil} = none ->
+          none
+
+        loaded ->
+          loaded |> Map.put(:txns, OverlayLog.transactions(loaded.log)) |> Map.delete(:log)
       end
     end
 
@@ -228,8 +403,11 @@ defmodule VoxelRegion.OverlayLog do
       {cv, opts} = unpack(handle)
 
       case PageStore.load_head(cv, activity_segment, opts) do
-        %{prefix: nil} = none -> none
-        loaded -> loaded |> Map.put(:txns, OverlayLog.transactions(loaded.log)) |> Map.delete(:log)
+        %{prefix: nil} = none ->
+          none
+
+        loaded ->
+          loaded |> Map.put(:txns, OverlayLog.transactions(loaded.log)) |> Map.delete(:log)
       end
     end
 
@@ -294,8 +472,11 @@ defmodule VoxelRegion.OverlayLog do
     @impl true
     def replay(path) do
       case read_frames(path <> ".checkpoint") do
-        [checkpoint] -> [checkpoint | for(next <- read_frames(path), next.seq > checkpoint.seq, do: next)]
-        [] -> read_frames(path)
+        [checkpoint] ->
+          [checkpoint | for(next <- read_frames(path), next.seq > checkpoint.seq, do: next)]
+
+        [] ->
+          read_frames(path)
       end
     end
 
@@ -320,8 +501,13 @@ defmodule VoxelRegion.OverlayLog do
         :ok
       else
         keep = fn versions -> Map.filter(versions, fn {c, _} -> c <= floor end) end
-        write_pages_file(path, %{pages | segments: filter_versions(pages.segments, keep),
-          world_state: filter_versions(pages.world_state, keep), globals: keep.(pages.globals)})
+
+        write_pages_file(path, %{
+          pages
+          | segments: filter_versions(pages.segments, keep),
+            world_state: filter_versions(pages.world_state, keep),
+            globals: keep.(pages.globals)
+        })
       end
     end
 
@@ -339,22 +525,35 @@ defmodule VoxelRegion.OverlayLog do
         {:error, {:prefix, pages.prefix}}
       else
         pages = put_rows(pages, cut_seq, rows)
-        write_pages_file(path, %{pages | prefix: cut_seq, globals: Map.put(pages.globals, cut_seq, globals)})
+
+        write_pages_file(path, %{
+          pages
+          | prefix: cut_seq,
+            globals: Map.put(pages.globals, cut_seq, globals)
+        })
       end
     end
 
     @impl true
     def load(path) do
       case read_pages(path) do
-        %{prefix: nil} -> %{prefix: nil}
+        %{prefix: nil} ->
+          %{prefix: nil}
 
         %{prefix: p} = pages ->
           visible =
-            for {key, versions} <- pages.segments, {cut, payload} = visible(versions, p),
-                cut != nil, do: Map.put(key, :payload, payload)
+            for {key, versions} <- pages.segments,
+                {cut, payload} = visible(versions, p),
+                cut != nil,
+                do: Map.put(key, :payload, payload)
 
-          %{prefix: p, segments: visible, globals: Map.fetch!(pages.globals, p), world_state: visible_entities(pages),
-            txns: for(txn <- read_frames(path), txn.seq > p, do: txn)}
+          %{
+            prefix: p,
+            segments: visible,
+            globals: Map.fetch!(pages.globals, p),
+            world_state: visible_entities(pages),
+            txns: for(txn <- read_frames(path), txn.seq > p, do: txn)
+          }
       end
     end
 
@@ -367,9 +566,13 @@ defmodule VoxelRegion.OverlayLog do
         Map.filter(versions, fn {c, _} -> c == keep or c > prefix end)
       end
 
-      next = %{pages | segments: filter_versions(pages.segments, retain),
-        world_state: filter_versions(pages.world_state, retain),
-        globals: Map.filter(pages.globals, fn {c, _} -> c >= prefix end)}
+      next = %{
+        pages
+        | segments: filter_versions(pages.segments, retain),
+          world_state: filter_versions(pages.world_state, retain),
+          globals: Map.filter(pages.globals, fn {c, _} -> c >= prefix end)
+      }
+
       removed = count(pages) - count(next)
       if removed > 0, do: write_pages_file(path, next)
       removed
@@ -384,10 +587,17 @@ defmodule VoxelRegion.OverlayLog do
         %{prefix: p} = pages ->
           activity =
             for {%{level: 0, segment: ^activity_segment} = key, versions} <- pages.segments,
-                {cut, payload} = visible(versions, p), cut != nil, do: %{region: key.region, payload: payload}
+                {cut, payload} = visible(versions, p),
+                cut != nil,
+                do: %{region: key.region, payload: payload}
 
-          %{prefix: p, globals: Map.fetch!(pages.globals, p), world_state: visible_entities(pages), activity: activity,
-            txns: for(txn <- read_frames(path), txn.seq > p, do: txn)}
+          %{
+            prefix: p,
+            globals: Map.fetch!(pages.globals, p),
+            world_state: visible_entities(pages),
+            activity: activity,
+            txns: for(txn <- read_frames(path), txn.seq > p, do: txn)
+          }
       end
     end
 
@@ -451,15 +661,23 @@ defmodule VoxelRegion.OverlayLog do
     @impl true
     def page_keys(path) do
       case read_pages(path) do
-        %{prefix: nil} -> []
+        %{prefix: nil} ->
+          []
+
         %{prefix: p} = pages ->
-          for {key, versions} <- pages.segments, {cut, _} = visible(versions, p), cut != nil,
-              uniq: true, do: {key.level, key.region, key.segment}
+          for {key, versions} <- pages.segments,
+              {cut, _} = visible(versions, p),
+              cut != nil,
+              uniq: true,
+              do: {key.level, key.region, key.segment}
       end
     end
 
     defp visible(versions, p),
-      do: versions |> Enum.filter(&(elem(&1, 0) <= p)) |> Enum.max_by(&elem(&1, 0), fn -> {nil, nil} end)
+      do:
+        versions
+        |> Enum.filter(&(elem(&1, 0) <= p))
+        |> Enum.max_by(&elem(&1, 0), fn -> {nil, nil} end)
 
     defp visible_entities(pages) do
       for {{domain, key}, versions} <- pages.world_state,
@@ -469,11 +687,17 @@ defmodule VoxelRegion.OverlayLog do
     end
 
     defp filter_versions(rows, keep) do
-      for {key, versions} <- rows, kept = keep.(versions), map_size(kept) > 0, into: %{}, do: {key, kept}
+      for {key, versions} <- rows,
+          kept = keep.(versions),
+          map_size(kept) > 0,
+          into: %{},
+          do: {key, kept}
     end
 
     defp count(pages) do
-      for rows <- [pages.segments, pages.world_state], {_, versions} <- rows, reduce: map_size(pages.globals) do
+      for rows <- [pages.segments, pages.world_state],
+          {_, versions} <- rows,
+          reduce: map_size(pages.globals) do
         total -> total + map_size(versions)
       end
     end
@@ -486,8 +710,11 @@ defmodule VoxelRegion.OverlayLog do
         Map.update(acc, key, %{cut_seq => payload}, &Map.put(&1, cut_seq, payload))
       end
 
-      segments = Enum.reduce(rows, pages.segments, &put.(Map.delete(&1, :payload), &1.payload, &2))
-      world_state = Enum.reduce(entities, pages.world_state, &put.(&1.world_state, &1.payload, &2))
+      segments =
+        Enum.reduce(rows, pages.segments, &put.(Map.delete(&1, :payload), &1.payload, &2))
+
+      world_state =
+        Enum.reduce(entities, pages.world_state, &put.(&1.world_state, &1.payload, &2))
 
       # 定位行只插入（与 PG 的 ON CONFLICT DO NOTHING 同义）。
       found = Map.get(pages, :locators, %{})
@@ -672,5 +899,4 @@ defmodule VoxelRegion.OverlayLog do
     @impl true
     def page_keys(_handle), do: []
   end
-
 end

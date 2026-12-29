@@ -906,7 +906,13 @@ defmodule VoxelRegion.World.Payloads do
 
   @doc "整个世界仍有微格、宏格或精细件的实例及其祖先：微格持有者直接读部件索引，与逐槽扫描整表的集合相同。"
   def live_instance_ids(state) do
-    fine_ids = Map.keys(VoxelRegion.World.Fine.index(state).by_id)
+    transit =
+      for {_, %{transit: t, leaf_id: id}} <- Map.get(state, :movable_parts, %{}),
+          t != nil,
+          Map.has_key?(state.instances, id),
+          do: id
+
+    fine_ids = transit ++ Map.keys(VoxelRegion.World.Fine.index(state).by_id)
 
     MmoContracts.Voxel.Refined.ancestors(
       state.instances,
@@ -943,7 +949,10 @@ defmodule VoxelRegion.World.Payloads do
 
   @doc "几何提交裁掉实例时同步退休对应机构。回放只按日志增量恢复，不重复结算。"
   def drop_instances(state, dead) do
-    state = VoxelRegion.World.MechanismEnergy.retire(state, dead)
+    state =
+      VoxelRegion.World.MechanismEnergy.retire(state, dead)
+      |> VoxelRegion.World.MovableParts.drop(dead)
+
     %{state | instances: Map.drop(state.instances, Enum.to_list(dead))}
   end
 

@@ -172,6 +172,7 @@ defmodule MmoContracts.Voxel.Codec do
     encode_m1(%{msg | preencoded_payload: encode_property_batch_payload(msg)})
   end
 
+  def encode_m1(%Voxel.MovablePartSync{} = msg), do: Voxel.MovablePartSync.encode(msg)
   def encode_m1(%Voxel.MechanismSnapshot{} = msg), do: Voxel.MechanismSnapshot.encode(msg)
   def encode_m1(message), do: MmoContracts.Session.Wire.encode(3, @m1_messages, message)
 
@@ -204,6 +205,9 @@ defmodule MmoContracts.Voxel.Codec do
     end
   end
 
+  def decode_m1(<<255, 1::16, 3, 9, size::32, body::binary-size(size)>>),
+    do: Voxel.MovablePartSync.decode(body)
+
   def decode_m1(<<255, 1::16, 3, 8, size::32, body::binary-size(size)>>),
     do: Voxel.MechanismSnapshot.decode(body)
 
@@ -235,7 +239,8 @@ defmodule MmoContracts.Voxel.Codec do
                   0x81,
                   0x82,
                   0x88,
-                  0x89
+                  0x89,
+                  0x8B
                 ]
 
   @doc "当前下行消息的归属，用于 Gate 纯路由选择。"
@@ -323,6 +328,7 @@ defmodule MmoContracts.Voxel.Codec do
   def intent?({:voxel_prefab_remove_v1, request}), do: prefab_remove?(request)
   def intent?({:voxel_prefab_replace_v1, request}), do: prefab_replace?(request)
   def intent?({:voxel_spell_intent, request}), do: spell_intent?(request)
+  def intent?({:voxel_movable_part_intent, r}), do: MmoContracts.MovableParts.intent?(r)
   def intent?({:voxel_blueprint_action_intent, request}), do: blueprint_action_intent?(request)
 
   @doc """
@@ -744,6 +750,7 @@ defmodule MmoContracts.Voxel.Codec do
   def decode(<<@msg_voxel_batch_edit_intent, _::binary>>), do: {:error, :invalid_message}
 
   def decode(<<0x88, _::binary>> = bytes), do: Voxel.MechanismSnapshot.decode_intent(bytes)
+  def decode(<<0x8B, _::binary>> = bytes), do: MmoContracts.MovableParts.decode_intent(bytes)
   def decode(<<0x89, _::binary>> = bytes), do: MmoContracts.BlueprintActions.decode_intent(bytes)
 
   def decode(<<type::8, _::binary>>), do: {:error, {:unknown_message_type, type}}
@@ -909,6 +916,7 @@ defmodule MmoContracts.Voxel.Codec do
     end
   end
 
+  def encode({:voxel_movable_part_intent, r}), do: MmoContracts.MovableParts.encode_intent(r)
   def encode({:voxel_mechanism_intent, r}), do: Voxel.MechanismSnapshot.encode_intent(r)
 
   def encode({:voxel_blueprint_action_intent, r}),
